@@ -9,16 +9,17 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import luaparse from "luaparse";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+import { readClientChunk, readServerChunk, CLIENT_CHUNK, SERVER_CHUNK } from "./lua-chunk-paths.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
 
-const read = (relativePath) =>
-  fs.readFileSync(path.join(ROOT, relativePath), "utf8").replace(/\r\n?/g, "\n");
+const toLf = (text) => text.replace(/\r\n?/g, "\n");
+const read = (relativePath) => toLf(fs.readFileSync(path.join(ROOT, relativePath), "utf8"));
 
 const manifest = read("Wails/fxmanifest.lua");
-const client = read("Wails/stuff/client/client.lua");
-const server = read("Wails/stuff/server/server.lua");
+const client = toLf(readClientChunk());
+const server = toLf(readServerChunk());
 const sharedLua = read("Wails/stuff/shared/shared.lua");
 const sharedJs = read("Wails/stuff/shared/shared.js");
 const nodeTransport = read("Wails/stuff/server/ingress.js");
@@ -5045,20 +5046,22 @@ assert.ok(
 // Early warning: the caps have to keep real headroom over the built artifact, because Luraph and
 // the bundled `ws` runtime inflate these sources well past their repository size. The 2026-08-30
 // outage was exactly this - the unobfuscated sources alone had already outgrown the base64 budget.
+// client.lua and server.lua are assembled into dist/lua/ rather than committed, so they are named
+// by their absolute assembled paths here; the rest ship straight from the source tree.
 const RELEASE_SOURCE_PATHS = [
-  "Wails/fxmanifest.lua",
-  "Wails/stuff/server/ingress.js",
-  "Wails/stuff/server/server.lua",
-  "Wails/stuff/client/client.lua",
-  "Wails/stuff/clientloader/clientloader.lua",
-  "Wails/stuff/shared/shared.lua",
-  "Wails/stuff/shared/shared.js",
-  "Wails/web/ui.html",
-  "Wails/web/ui.js",
+  path.join(ROOT, "Wails", "fxmanifest.lua"),
+  path.join(ROOT, "Wails", "stuff", "server", "ingress.js"),
+  SERVER_CHUNK,
+  CLIENT_CHUNK,
+  path.join(ROOT, "Wails", "stuff", "clientloader", "clientloader.lua"),
+  path.join(ROOT, "Wails", "stuff", "shared", "shared.lua"),
+  path.join(ROOT, "Wails", "stuff", "shared", "shared.js"),
+  path.join(ROOT, "Wails", "web", "ui.html"),
+  path.join(ROOT, "Wails", "web", "ui.js"),
 ];
 const OBFUSCATION_GROWTH_HEADROOM = 4;
 const releaseSourceBytes = RELEASE_SOURCE_PATHS.reduce(
-  (total, relativePath) => total + fs.statSync(path.join(ROOT, relativePath)).size,
+  (total, absolutePath) => total + fs.statSync(absolutePath).size,
   0,
 );
 assert.ok(

@@ -9,6 +9,7 @@ import path from "node:path";
 import {
   REPO, MAIN, readOrder, listPartsOnDisk, findManifestProblems, assemble, compileProblem,
 } from "./build-lua-sources.mjs";
+import { assembledPathFor, LUA_CHUNKS } from "./lua-chunk-paths.mjs";
 
 const order = readOrder();
 const readPart = (p) => fs.readFileSync(path.join(MAIN, p), "utf8");
@@ -28,11 +29,11 @@ assert.deepEqual(
   ["order.json lists client/gone.lua, which does not exist"],
   "a listed-but-absent part must be caught");
 
-// --- byte identity: the assembled chunk IS the shipped chunk -------------------------------------
+// --- byte identity: the assembled chunk IS what gets shipped -------------------------------------
 for (const [relative, parts] of Object.entries(order)) {
   const assembled = assemble(parts, readPart);
-  const shipped = fs.readFileSync(path.join(REPO, "Wails", relative), "utf8");
-  assert.equal(assembled, shipped,
+  const written = fs.readFileSync(assembledPathFor(relative), "utf8");
+  assert.equal(assembled, written,
     `${relative} must equal the concatenation of its ${parts.length} parts, byte for byte`);
   assert.equal(compileProblem(assembled, relative), null,
     `${relative} must compile in a real Lua VM`);
@@ -42,7 +43,7 @@ for (const [relative, parts] of Object.entries(order)) {
 // equality above would still hold for a freshly written file - so pin the joining rule itself.
 for (const [relative, parts] of Object.entries(order)) {
   const total = parts.reduce((n, p) => n + Buffer.byteLength(readPart(p)), 0);
-  assert.equal(total, Buffer.byteLength(fs.readFileSync(path.join(REPO, "Wails", relative))),
+  assert.equal(total, Buffer.byteLength(fs.readFileSync(assembledPathFor(relative))),
     `${relative}: parts must account for every byte - the assembler adds nothing between them`);
 }
 
@@ -95,6 +96,28 @@ for (const [relative, prefix] of [["stuff/client/client.lua", "client/"], ["stuf
     "build-resource.mjs must declare Wails/main as source-only");
   assert.ok(/SOURCE_ONLY_DIR_RELS\.some\(withinDirectory\)/.test(build),
     "shouldCopyResourceEntry must actually apply the source-only exclusion");
+}
+
+// --- the generated chunks must not exist in the source tree --------------------------------------
+// A committed copy made every one-line detection change carry a second, 900 KB diff in the fused
+// chunk, which is most of what the split was for. They are assembled into dist/lua/ instead, and
+// build-resource.mjs places them at their real artifact paths.
+for (const chunk of LUA_CHUNKS) {
+  const inSourceTree = path.join(REPO, "Wails", chunk.key);
+  assert.ok(!fs.existsSync(inSourceTree),
+    `${chunk.key} must not exist in the source tree - it is generated into dist/lua/`);
+  assert.ok(fs.existsSync(assembledPathFor(chunk.key)),
+    `${chunk.key} must be assembled into dist/lua/ - run: npm run build:lua`);
+}
+
+// build-resource.mjs is the only thing allowed to put them back at their artifact paths, and it
+// must fail loudly rather than emit a resource that is missing its two Lua chunks.
+{
+  const build = fs.readFileSync(path.join(REPO, "scripts", "build-resource.mjs"), "utf8");
+  assert.ok(/assembledPathFor/.test(build),
+    "build-resource.mjs must source the chunks from the assembled output, not from Wails/");
+  assert.ok(/has not been assembled|npm run build:lua/.test(build),
+    "build-resource.mjs must tell the operator to assemble rather than ship an incomplete artifact");
 }
 
 // The artifact still consists of exactly the two assembled chunks; the split must not have invented

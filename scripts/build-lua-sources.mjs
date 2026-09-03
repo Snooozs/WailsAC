@@ -10,7 +10,11 @@
 // THE INVARIANT. Concatenating the parts in order.json order must reproduce each output file
 // byte-for-byte. Nothing is inserted between parts: no headers, no separators, no trailing newline
 // fixups. That equality is the whole safety argument for the split - it proves no detection
-// semantics moved - so `--check` is wired into `npm run test:security` and in front of every build.
+// semantics moved - so the check is wired into `npm run test:security` and in front of every build.
+//
+// WHERE THE OUTPUT GOES. Into dist/lua/, never back into Wails/. The source tree carries no
+// generated file, so a one-line change to a detection produces a one-line diff instead of also
+// rewriting a 900 KB chunk. See scripts/lua-chunk-paths.mjs for why dist/lua/ and not dist/Wails/.
 //
 // ORDER IS SECURITY-CRITICAL. The native invoker must be the first thing in the client chunk and the
 // coroutine-enrollment seal the last (see AGENTS.md). order.json is the single authority for that
@@ -19,8 +23,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { lua, lauxlib, to_luastring, to_jsstring } from "fengari";
+import { REPO, ASSEMBLED_DIR, assembledPathFor } from "./lua-chunk-paths.mjs";
 
-export const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+export { REPO };
 export const MAIN = path.join(REPO, "Wails", "main");
 
 export function readOrder() {
@@ -95,27 +100,29 @@ function main() {
       continue;
     }
 
-    const target = path.join(REPO, "Wails", relative);
+    const target = assembledPathFor(relative);
+    const shown = path.relative(REPO, target);
     const current = fs.existsSync(target) ? fs.readFileSync(target, "utf8") : null;
 
     if (write) {
-      if (current === assembled) console.log(`  ${relative} unchanged (${parts.length} parts)`);
+      if (current === assembled) console.log(`  ${shown} unchanged (${parts.length} parts)`);
       else {
+        fs.mkdirSync(ASSEMBLED_DIR, { recursive: true });
         fs.writeFileSync(target, assembled);
-        console.log(`  ${relative} written from ${parts.length} parts`);
+        console.log(`  ${shown} written from ${parts.length} parts (${relative})`);
       }
       continue;
     }
 
     if (current !== assembled) {
-      console.error(`  !! ${relative} differs from its parts - run: npm run build:lua`);
+      console.error(`  !! ${shown} is missing or stale - run: npm run build:lua`);
       if (current !== null) {
         const { byte, line } = firstDifference(current, assembled);
         console.error(`     first difference at byte ${byte} (line ${line}); on disk ${current.length} B, parts ${assembled.length} B`);
       }
       failed = true;
     } else {
-      console.log(`  ${relative} matches its ${parts.length} parts (${assembled.length} B)`);
+      console.log(`  ${shown} matches its ${parts.length} parts (${assembled.length} B)`);
     }
   }
   process.exit(failed ? 1 : 0);

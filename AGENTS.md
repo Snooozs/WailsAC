@@ -90,12 +90,9 @@ Wails/
 │                           2026-07-22 eine Datei — vorher zwei separate <script>-Tags)
 ├── main/                – QUELLE der beiden fusionierten Lua-Chunks (siehe eigener Abschnitt
 │                           unten). Wird NICHT ausgeliefert.
-└── stuff/
-    ├── client/
-    │   └── client.lua        – GENERIERT aus Wails/main/. Gebündelter Client: [1] Native-Invoker
-    │                           (lädt zuerst) + [2] main (Session-Token/Config/Report) +
-    │                           [3] WebRTC-NUI-Glue + [4] alle vom USER geschriebenen Detections
-    │                           (Regel Nr. 2)
+└── stuff/                – NUR handgepflegte Dateien. client.lua und server.lua liegen hier
+    │                       bewusst NICHT: sie werden nach dist/lua/ generiert und erst vom
+    │                       Build an ihre Artefakt-Pfade unter dist/Wails/stuff/ kopiert.
     ├── clientloader/
     │   └── clientloader.lua  – installierbarer Beta-Lua-Loader; wartet auf geschützte Wails-
     │                           Initialisierung und lädt Ziel-Resource-Skripte in deren Kontext
@@ -104,10 +101,10 @@ Wails/
     │   │                       Script-Aktionen (Client-Beobachtung/Server-Grant)
     │   └── shared.js         – gleichwertige JS-Instrumentierung + isolierter Installer-Worker
     └── server/
-        ├── ingress.js        – einziger Server-JS-Layer: Auth/Ingress + AES-GCM/HKDF-Transport
-        └── server.lua        – GENERIERT aus Wails/main/. Gebündelter Server: main
-                                (Auth/Heartbeat/Ban) + live-state (OneSync-Trusted-Reads) +
-                                WebRTC-Relay + Remote-Konsole
+        └── ingress.js        – einziger Server-JS-Layer: Auth/Ingress + AES-GCM/HKDF-Transport
+dist/lua/             – GENERIERT: client.lua + server.lua, aus Wails/main/ zusammengesetzt.
+                        Nicht im Git, kein Resource-Ordner (kein fxmanifest).
+dist/Wails/           – das fertige Artefakt; hier landen die beiden Chunks unter stuff/
 Panel/                – Web-Dashboard + Backend, voll funktionsfähiges Monorepo (siehe unten)
 ```
 
@@ -130,13 +127,30 @@ Panel/                – Web-Dashboard + Backend, voll funktionsfähiges Monore
 
 ### `Wails/main/` — Quell-Split der beiden Chunks (Stand 2026-09-02)
 
-`stuff/client/client.lua` und `stuff/server/server.lua` sind **generierte Dateien**. Bearbeitet
-wird ausschließlich `Wails/main/**`; `npm run build:lua` (oder `dist/build-wails-lua.bat`) setzt sie
-in der Reihenfolge aus `Wails/main/order.json` wieder zusammen.
+`stuff/client/client.lua` und `stuff/server/server.lua` sind **generierte Dateien und liegen nicht
+im Repo**. Bearbeitet wird ausschließlich `Wails/main/**`; `npm run build:lua` (oder
+`dist/build-wails-lua.bat`) setzt sie in der Reihenfolge aus `Wails/main/order.json` nach
+`dist/lua/{client,server}.lua` zusammen. `scripts/build-resource.mjs` kopiert sie von dort an ihre
+echten Artefakt-Pfade unter `dist/Wails/stuff/` und bricht ab, falls sie fehlen.
+
+**Warum `dist/lua/` und nicht zurück nach `Wails/stuff/` (Stand 2026-09-03):** eine committete Kopie
+ließ jeden Einzeiler an einer Detection den Diff doppelt tragen — einmal im Teil und einmal im
+943-KB-Chunk. Genau das, wofür der Split da ist. Der Nebeneffekt ist eine echte Härtung: `client.lua`
+existiert im Quellbaum nicht mehr, kann also auch nicht mehr versehentlich von Hand editiert werden
+statt der Quelle.
+
+**Warum `dist/lua/` und nicht `dist/Wails/`:** ein Testlauf assembliert die Chunks. Schriebe er sie
+in ein bereits fertiges `dist/Wails`, stünde frisch zusammengesetztes Lua neben der **alten**
+obfuskierten JS aus dem vorherigen Build — ein Mischartefakt, das weiterhin deploybar aussieht.
+`dist/lua/` ist flach, hat keine `fxmanifest.lua` und kann deshalb nie für einen Resource-Ordner
+gehalten werden.
+
+**Folge:** `Wails/` allein ist kein lauffähiger Resource-Ordner mehr. Was auf einen Testserver geht,
+ist `dist/Wails` — wie vor jedem Deploy ohnehin, weil dort erst die Obfuskation stattfindet.
 
 ```
 Wails/main/
-├── order.json            – die einzige Autorität über die Concat-Reihenfolge
+├── order.json            – die einzige Autorität über die Concat-Reihenfolge (Ziel: dist/lua/)
 ├── core/client/          – invoker, execguard, main, webrtc, nativewatch, seal
 ├── core/server/          – session, input, ingressbridge, offlinespool, auth, envcheck,
 │                           integrity, reverify, playersession, ban, heartbeat, clientloader,
@@ -158,8 +172,9 @@ damit nicht verhandelbar; der Split kann nur davor stattfinden.
 **Die Invariante:** Concat der Teile == die ausgelieferte Datei, **byte-genau**. Zwischen den Teilen
 wird nichts eingefügt — keine Header, keine Trenner. Genau diese Gleichheit ist das
 Sicherheitsargument des Splits: sie beweist, dass keine Detection-Semantik verschoben wurde.
-`scripts/test-lua-sources.mjs` prüft sie (inkl. Negativkontrollen) und hängt in `test:security`;
-`build:resource` bricht ab, bevor es ein veraltetes Artefakt baut.
+`scripts/test-lua-sources.mjs` prüft sie (inkl. Negativkontrollen) und hängt in `test:security`.
+Alle Test- und Build-Skripte lesen die Chunks über `scripts/lua-chunk-paths.mjs`; wer einen neuen
+Leser schreibt, nimmt `readClientChunk()`/`readServerChunk()` statt eines eigenen Pfads.
 
 **Zwei Dinge, die man wissen muss, bevor man hier arbeitet:**
 
@@ -1744,10 +1759,10 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
 
 - Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
   anwenden.
-- **Vor jedem Build steht der Quell-Zusammenbau.** `client.lua`/`server.lua` sind generiert (siehe
-  `Wails/main/`); `build:resource` und `build:resource:dev` rufen `scripts/build-lua-sources.mjs`
-  selbst auf und brechen ab, statt ein veraltetes Artefakt zu bauen. Wer die Chunks direkt
-  editiert, verliert die Änderung beim nächsten `npm run build:lua`.
+- **Vor jedem Build steht der Quell-Zusammenbau.** `client.lua`/`server.lua` sind generiert und
+  liegen nicht im Repo (siehe `Wails/main/`); `build:resource`, `build:resource:dev` und
+  `test:security` rufen `scripts/build-lua-sources.mjs --write` selbst auf, `build-resource.mjs`
+  bricht zusätzlich ab, falls `dist/lua/` fehlt. Deployt wird `dist/Wails`, nie `Wails/`.
 - `npm run build:resource` bettet zuerst die exakt gelockte Pure-JS-Implementierung von `ws`
   per esbuild direkt in `ingress.js` ein und obfuskiert danach alle drei JS-Runtimes (`ingress.js`,
   `stuff/shared/shared.js` und `ui.js` – enthält seit 2026-07-22 auch den Secure-Transport-

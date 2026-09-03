@@ -19,6 +19,7 @@
 
 import assert from "node:assert";
 import fs from "node:fs";
+import { readClientChunk, readServerChunk } from "./lua-chunk-paths.mjs";
 
 const WALKED = [
   "nativeInvariant", "vanity", "legacyLocalGuard", "executorSampler", "legacyMain",
@@ -226,7 +227,7 @@ for (let seed = 1; seed <= 200; seed += 1) {
 }
 
 // --- 4. Source pins: the roster stays literal, and the two lists keep their sizes --------------
-const client = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8");
+const client = readClientChunk();
 const blockStart = client.indexOf("local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function()");
 const blockEnd = client.indexOf("-- No internal detection code needs the compatibility-facing Wait function any longer");
 assert.ok(blockStart > 0 && blockEnd > blockStart);

@@ -10,6 +10,7 @@
 // Only chunk-level (top-level) declarations are checked. A name declared inside a function or loop
 // body is scoped there and cannot be referenced before it in a way that reaches the bootstrap.
 import { readFileSync } from "node:fs";
+import { readClientChunk, readServerChunk } from "./lua-chunk-paths.mjs";
 import assert from "node:assert";
 
 function findProblems(lines, symbols) {
@@ -60,7 +61,7 @@ function findProblems(lines, symbols) {
   assert.deepEqual(findProblems(["local ok = 1", "print(ok)"], ["ok"]), []);
 }
 
-const source = readFileSync("Wails/stuff/client/client.lua", "utf8");
+const source = readClientChunk();
 const lines = source.split(/\r?\n/);
 
 const symbols = [

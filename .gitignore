@@ -1,4 +1,6 @@
 /dist/Wails
+# Assembled from Wails/main/** by scripts/build-lua-sources.mjs; never committed.
+/dist/lua
 /node_modules
 /AGENTS.md
 /.claude/

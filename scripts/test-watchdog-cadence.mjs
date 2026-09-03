@@ -14,8 +14,9 @@
 import assert from "node:assert";
 import fs from "node:fs";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+import { readClientChunk, readServerChunk } from "./lua-chunk-paths.mjs";
 
-const client = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8");
+const client = readClientChunk();
 
 // --- 1. banPlayer authority vote, exhaustively, in a real Lua VM -------------------------------
 

@@ -8,18 +8,19 @@ import {
   LEGACY_RUNTIME_SUPPLEMENTAL_KEYS,
   LEGACY_SPECIAL_PATH_MATRIX,
 } from "./legacy-detection-matrix.mjs";
+import { readClientChunk, readServerChunk } from "./lua-chunk-paths.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Every source goes through one normaliser. Several assertions below match multi-line string
 // literals that carry a newline escape, and on a CRLF working copy (git autocrlf on Windows) those
 // silently become -1 lookups that fail as if the resource itself had regressed.
-const read = (relativePath) =>
-  fs.readFileSync(path.join(root, relativePath), "utf8").replace(/\r\n?/g, "\n");
+const toLf = (text) => text.replace(/\r\n?/g, "\n");
+const read = (relativePath) => toLf(fs.readFileSync(path.join(root, relativePath), "utf8"));
 const sharedTypes = read("Panel/packages/types/src/index.ts");
 const legacyPolicy = read("Panel/packages/types/src/legacy-detection-policy.ts");
 const settings = read("Panel/apps/server/src/lib/license-configuration.ts");
-const client = read("Wails/stuff/client/client.lua");
-const server = read("Wails/stuff/server/server.lua");
+const client = toLf(readClientChunk());
+const server = toLf(readServerChunk());
 const sharedLua = read("Wails/stuff/shared/shared.lua");
 const sharedJs = read("Wails/stuff/shared/shared.js");
 

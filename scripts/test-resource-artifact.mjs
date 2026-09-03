@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { builtinModules, createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib, to_jsstring, to_luastring } from "fengari";
+import { readServerChunk, LUA_CHUNKS, assembledPathFor } from "./lua-chunk-paths.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (relativePath) => fs.readFileSync(path.join(repoRoot, relativePath), "utf8");
@@ -22,7 +23,7 @@ function blockBetween(source, startMarker, endMarker) {
   return source.slice(start, end);
 }
 
-const server = read("Wails/stuff/server/server.lua");
+const server = readServerChunk();
 const ingress = read("Wails/stuff/server/ingress.js");
 const manifest = read("Wails/fxmanifest.lua");
 const buildScript = read("scripts/build-resource.mjs");
@@ -335,11 +336,20 @@ assert.match(
   /lastProgressAt = GetGameTimer\(\)[\s\S]*while not loaded and not failed do/,
   "clientloader request loop must set lastProgressAt before its first request",
 );
+// client.lua and server.lua are generated into dist/lua/ and are absent from the source tree;
+// shared.lua is hand-maintained and still ships straight from Wails/. Resolve each to wherever it
+// actually comes from, so the "the build copies Lua verbatim" contract below still measures the
+// real input rather than a path that happens to exist.
+const luraphSourcePath = (relativePath) => (
+  LUA_CHUNKS.some((chunk) => chunk.key === relativePath)
+    ? assembledPathFor(relativePath)
+    : path.join(repoRoot, "Wails", relativePath)
+);
 const sourceLuaHashes = () => Object.fromEntries(
   luraphPaths.map((relativePath) => [
     relativePath,
     crypto.createHash("sha256")
-      .update(fs.readFileSync(path.join(repoRoot, "Wails", relativePath)))
+      .update(fs.readFileSync(luraphSourcePath(relativePath)))
       .digest("hex"),
   ]),
 );

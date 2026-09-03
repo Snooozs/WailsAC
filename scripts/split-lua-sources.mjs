@@ -6,12 +6,14 @@
 // file byte-for-byte - that equality is what makes this refactor provably free of behaviour change
 // and is enforced on every run by scripts/build-lua-sources.mjs.
 //
-// This script is not part of the build. It exists so the split is reproducible and reviewable.
+// This script is not part of the build. It exists so the split is reproducible and reviewable: it
+// reads the assembled chunks back out of dist/lua/ (they are no longer committed under Wails/) and
+// re-derives the same parts, which is exactly the round trip build-lua-sources.mjs then verifies.
 import fs from "node:fs";
 import path from "node:path";
 import luaparse from "luaparse";
+import { REPO, assembledPathFor, readChunk } from "./lua-chunk-paths.mjs";
 
-const REPO = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const MAIN = path.join(REPO, "Wails", "main");
 
 // `hint` is where the section reads as starting (usually its header comment). The real cut is
@@ -104,8 +106,7 @@ let failures = 0;
 const order = {};
 
 for (const [relative, spec] of Object.entries(SPEC)) {
-  const absolute = path.join(REPO, "Wails", relative);
-  const source = fs.readFileSync(absolute, "utf8");
+  const source = readChunk(assembledPathFor(relative));
   // Keep the line terminators attached so slicing and joining is byte-exact.
   const lines = source.split(/(?<=\n)/);
   const { top, iife, iifeNode } = bodies(source, spec.scopes.iife);

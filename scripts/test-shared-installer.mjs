@@ -10,6 +10,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import luaparse from "luaparse";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+import { readClientChunk, readServerChunk } from "./lua-chunk-paths.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sharedJsPath = path.join(repoRoot, "Wails", "stuff", "shared", "shared.js");
@@ -34,8 +35,8 @@ const clientloaderLua = fs.readFileSync(
   "utf8",
 );
 const ingressJs = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server", "ingress.js"), "utf8");
-const clientLua = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "client", "client.lua"), "utf8");
-const serverLua = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server", "server.lua"), "utf8");
+const clientLua = readClientChunk();
+const serverLua = readServerChunk();
 
 luaparse.parse(sharedLua, { luaVersion: "5.3" });
 luaparse.parse(clientloaderLua, { luaVersion: "5.3" });

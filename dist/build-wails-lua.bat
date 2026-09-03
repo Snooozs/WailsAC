@@ -2,7 +2,7 @@
 setlocal
 cd /d "%~dp0.."
 
-echo Assembling Wails\main\** into stuff\client\client.lua and stuff\server\server.lua ...
+echo Assembling Wails\main\** into dist\lua\client.lua and dist\lua\server.lua ...
 call npm run build:lua
 if errorlevel 1 (
     echo.
@@ -14,6 +14,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo Done. Edit the sources under Wails\main\ and re-run this before building or deploying.
-echo build-wails-resource.bat runs this check on its own and refuses a stale artifact.
+echo Done. The two chunks are NOT written back into Wails\ - that folder holds only
+echo hand-maintained files. build-wails-resource.bat runs this step itself and copies
+echo the result into dist\Wails\stuff\ at the paths the integrity list expects.
 pause

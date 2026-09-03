@@ -4,10 +4,11 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readClientChunk, readServerChunk } from "./lua-chunk-paths.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const client = fs.readFileSync(path.join(root, "Wails", "stuff", "client", "client.lua"), "utf8");
-const server = fs.readFileSync(path.join(root, "Wails", "stuff", "server", "server.lua"), "utf8");
+const client = readClientChunk();
+const server = readServerChunk();
 
 // Sampling is deliberately bounded, not frame-wide. This frustrates a fixed restore cadence while
 // keeping the established confirmation windows and ignore conditions unchanged.
