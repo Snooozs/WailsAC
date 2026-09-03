@@ -138,26 +138,20 @@
       Deklaration passiert — Default muss fail-open sein, sonst bannt der erste Server ohne
       Integration seine eigenen Spieler.
 
-- [x] **NUI-Fokus ohne verantwortliche Resource (Notiz des Owners).** Umgesetzt als `AntiNuiFocus`,
-      Panel-Toggle standardmässig aus. `SetNuiFocus` ist jetzt in beiden `installedActionNative`-
-      `Categories`-Tabellen (`ui`) und wird in `shared.lua` gewrappt — nur der Aufruf, der Fokus
-      *nimmt*, meldet sich, das Freigeben nicht. Der `hasGrant('ui')`-Weg allein trug nicht: ein
-      client-only Native kann serverseitig kein Action-Window erzeugen, derselbe Grund, aus dem
-      AntiPedModelChange am Appearance-Witness hängt. Es gibt daher einen dritten Witness
-      (`clientNuiFocusWitness`, 12s TTL, 12/60s, single-use, epochgebunden), den ausschliesslich die
-      `AntiNuiFocus`-Lane in beiden Report-Trägern verbrauchen darf. Client urteilt nur auf der
-      steigenden Flanke und erst nach einer zweiten bestätigenden Probe; bereits gehaltener Fokus
-      beim Start setzt die Baseline, statt gebannt zu werden.
+- [ ] **NUI-Fokus ohne verantwortliche Resource (Notiz des Owners).** Ist NUI-Fokus aktiv, aber
+      keine instrumentierte Resource hat ihn gesetzt, spricht das für ein Menü, das nicht zum Server
+      gehört. Der Installer liefert dafür die Grundlage: `shared.lua` wrappt Natives in jeder
+      instrumentierten Resource und meldet sie über `ObserveInstalledAction`, was ein 3000ms-Fenster
+      öffnet. `SetNuiFocus` steht aktuell **nicht** in `Trusted.installedActionNativeCategories`
+      (`client.lua:7595`) — der Native müsste also erst in die `ui`-Kategorie aufgenommen und im
+      Installer gewrappt werden. Grösstes Risiko und vor jedem Scharfschalten zu klären: Resources
+      auf `IgnoredScripts`/`wails_ignore`, verschlüsselte `.fxap`-Resources und alles, was der
+      Installer nicht anfassen konnte, setzen Fokus ohne Meldung — jede davon wäre sonst ein
+      Fehlban. Braucht also nachweisbare Abdeckung und einen fail-open-Default, bis sie belegt ist.
 
-      **Offen bleibt genau das Risiko aus der Notiz:** Resources auf `IgnoredScripts`/`wails_ignore`,
-      verschlüsselte `.fxap`-Resources und alles, was der Installer nicht anfassen konnte, melden
-      keinen Fokus. Die Abdeckung ist damit die einzige Voraussetzung fürs Scharfschalten — der
-      Panel-Schalter sagt das an der Zeile. Vor dem Einschalten Installer-Report prüfen und auf einem
-      Testserver gegen Inventar/Handy/Shop/Spawn gegenchecken.
-
-      Der verbleibende Punkt oben ist Detection-Logik im Sinne von Regel Nr. 2 (siehe AGENTS.md):
-      ein Agent setzt ihn erst nach der ausdrücklichen Doppelbestätigung des Owners um, und neue
-      Detections bleiben bis zum kontrollierten Test deaktiviert.
+      Beide Punkte sind Detection-Logik im Sinne von Regel Nr. 2 (siehe AGENTS.md): ein Agent setzt
+      sie erst nach der ausdrücklichen Doppelbestätigung des Owners um, und neue Detections bleiben
+      bis zum kontrollierten Test deaktiviert.
 
 ## Claudes Ideen
 
@@ -165,8 +159,8 @@ Vorschläge, nicht beschlossen. Alles hier ist Detection-Logik im Sinne von Rege
 kein Agent setzt davon etwas ohne die ausdrückliche Doppelbestätigung des Owners um. Sortiert nach
 dem, wie viel vorhandene Infrastruktur schon trägt. Server beobachtet bereits `weaponDamageEvent`,
 `giveWeaponEvent`, `removeWeaponEvent`, `explosionEvent`, `ptFxEvent`, `clearPedTasksEvent` und
-`entityCreating` (`Wails/main/server/entities.lua:244` ff.); `shared.lua:1254` ff. setzt
-Intent-Hooks auf `CreateObject`, `CreateVehicle`, `CreatePed`, `ClonePed` und `AddExplosion`.
+`entityCreating` (`server.lua:13793` ff.); `shared.lua:1254` ff. setzt Intent-Hooks auf
+`CreateObject`, `CreateVehicle`, `CreatePed`, `ClonePed` und `AddExplosion`.
 
 - [ ] **Entity-Spawn ohne Verursacher.** Dieselbe Form wie die NUI-Fokus-Notiz, nur für Entities —
       und die Zuordnung existiert bereits vollständig: `installEntityIntentHook` hinterlegt pro

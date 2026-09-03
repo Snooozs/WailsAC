@@ -304,24 +304,6 @@ local WailsSessionSecurityPrivate = {
     clientAppearanceWitnessTtlMs = 9000,
     clientAppearanceWitnessBudget = 3,
     clientAppearanceWitnessWindowMs = 60000,
-    -- Client-observed NUI focus witnesses. Third instance of the construction above and for the
-    -- identical structural reason: `SetNuiFocus` exists only in the client VM, so shared.lua's
-    -- server-side wrapper never sees it and no `ui` action window can ever be issued for a menu.
-    -- Without this, AntiNuiFocus would report every inventory, phone and shop a framework opens.
-    -- Only the AntiNuiFocus lane may consume one, and only a SetNuiFocus that actually TAKES focus
-    -- records one - the release call is filtered in shared.lua's predicate, so closing a menu
-    -- cannot mint a credit for the next one.
-    --
-    -- Bounds differ from the two above in one direction on purpose: menus are opened far more often
-    -- than a player changes skin or gets teleported, so a three-per-minute budget would ban an
-    -- ordinary player rather than a cheater. Twelve is still a hard cap - a forged witness before
-    -- each menu exhausts it and the lane adjudicates normally again - while sitting far above any
-    -- realistic play pattern. The TTL covers the detector's own two-sample confirmation plus the
-    -- worker's ~2s cadence, so the observation always has time to arrive before the report does.
-    clientNuiFocusWitnesses = {},
-    clientNuiFocusWitnessTtlMs = 12000,
-    clientNuiFocusWitnessBudget = 12,
-    clientNuiFocusWitnessWindowMs = 60000,
     -- Latest authenticated client ped identity sample per player, for the OneSync cross-check.
     -- Client-authored by definition: that is the point, the lane compares this claim against the
     -- server's own replicated read. It is never used as a positive assertion about anything.
@@ -388,7 +370,6 @@ local WailsSessionSecurityPrivate = {
         AntiInvincible = { protection = true }, AntiOverrideHealthStats = { protection = true },
         AntiInfiniteRefill = { protection = true }, AntiNoCombatDamages = { protection = true },
         AntiInfiniteStamina = { stamina = true }, AntiInputBox = { ui = true },
-        AntiNuiFocus = { ui = true },
         AntiLuaMenu = { ui = true }, AntiVoiceExploits = { voice = true },
         AimBot = { camera = true }, SilentAim = { camera = true, weapon = true },
         ExplosiveBullets = { weapon = true }, AntiNoRecoil = { weapon = true },
@@ -448,7 +429,6 @@ local WailsSessionSecurityPrivate = {
         DisplayOnscreenKeyboard = 'ui', DisplayOnscreenKeyboardWithLongerInitialString = 'ui',
         UpdateOnscreenKeyboard = 'ui', SetMouseCursorActiveThisFrame = 'ui',
         ShowCursorThisFrame = 'ui', DisableAllControlActions = 'ui', DisableControlAction = 'ui',
-        SetNuiFocus = 'ui',
         RequestStreamedTextureDict = 'ui', DrawSprite = 'ui', CreateRuntimeTxd = 'ui',
         RequestScaleformMovie = 'ui', RequestScaleformMovie_2 = 'ui',
         MumbleSetTalkerProximity = 'voice', NetworkSetTalkerProximity = 'voice',
@@ -1892,73 +1872,6 @@ function WailsSessionSecurityPrivate.consumeClientAppearanceWitness(target)
     logPlayerDev(target, ('appearance witness consumed (%d/%d in window, from %s)'):format(
         state.spent,
         WailsSessionSecurityPrivate.clientAppearanceWitnessBudget,
-        tostring(state.resource or 'unknown')
-    ))
-    return true
-end
--- NUI focus counterpart of the two pairs above. Kept as its own pair for the same reason they are
--- kept apart: the three categories must not be able to spend each other's budget, and this one has
--- a deliberately larger budget that must not leak into the movement or appearance lanes.
-function WailsSessionSecurityPrivate.recordClientNuiFocusWitness(target, originResource)
-    local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
-    if epoch == nil then return false end
-    local now = GetGameTimer()
-    local state = WailsSessionSecurityPrivate.clientNuiFocusWitnesses[target]
-    if type(state) ~= 'table' or state.connectionEpoch ~= epoch
-        or WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
-            >= WailsSessionSecurityPrivate.clientNuiFocusWitnessWindowMs
-    then
-        state = { connectionEpoch = epoch, windowStartedAt = now, spent = 0 }
-        WailsSessionSecurityPrivate.clientNuiFocusWitnesses[target] = state
-    end
-    state.expiresAt = (now + WailsSessionSecurityPrivate.clientNuiFocusWitnessTtlMs)
-        % WailsSessionSecurityPrivate.timerModulus
-    state.resource = type(originResource) == 'string' and originResource:sub(1, 128) or nil
-    return true
-end
-function WailsSessionSecurityPrivate.consumeClientNuiFocusWitness(target)
-    local function refuse(reason)
-        logPlayerDev(target, 'nui focus witness refused: ' .. reason)
-        return false
-    end
-    local state = WailsSessionSecurityPrivate.clientNuiFocusWitnesses[target]
-    if type(state) ~= 'table'
-        or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[target]
-        or type(state.expiresAt) ~= 'number'
-    then
-        return refuse('none recorded (the resource taking NUI focus is not shared-instrumented, is on IgnoredScripts/wails_ignore, or is an encrypted .fxap resource)')
-    end
-    local now = GetGameTimer()
-    if WailsSessionSecurityPrivate.timerReached(now, state.expiresAt) then
-        state.expiresAt = nil
-        return refuse(('expired after %dms TTL'):format(
-            WailsSessionSecurityPrivate.clientNuiFocusWitnessTtlMs
-        ))
-    end
-    if type(state.resource) == 'string'
-        and not WailsSessionSecurityPrivate.isInstalledIntegrationResource(state.resource)
-    then
-        state.expiresAt = nil
-        return refuse('observing resource ' .. tostring(state.resource) .. ' is no longer instrumented')
-    end
-    if WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
-        >= WailsSessionSecurityPrivate.clientNuiFocusWitnessWindowMs
-    then
-        state.windowStartedAt = now
-        state.spent = 0
-    end
-    if state.spent >= WailsSessionSecurityPrivate.clientNuiFocusWitnessBudget then
-        state.expiresAt = nil
-        return refuse(('budget exhausted (%d per %dms)'):format(
-            WailsSessionSecurityPrivate.clientNuiFocusWitnessBudget,
-            WailsSessionSecurityPrivate.clientNuiFocusWitnessWindowMs
-        ))
-    end
-    state.spent = state.spent + 1
-    state.expiresAt = nil
-    logPlayerDev(target, ('nui focus witness consumed (%d/%d in window, from %s)'):format(
-        state.spent,
-        WailsSessionSecurityPrivate.clientNuiFocusWitnessBudget,
         tostring(state.resource or 'unknown')
     ))
     return true

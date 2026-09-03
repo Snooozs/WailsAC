@@ -859,44 +859,6 @@
                         state.afkNextCheckAt = 0
                     end
 
-                    -- NUI focus that no instrumented resource took. A cheat menu has to hold
-                    -- focus to be usable, and unlike its Lua chunk that focus is observable.
-                    --
-                    -- Three properties carry this and none of them are padding. First, only the
-                    -- RISING edge is judged: focus already held when this detector starts (spawn
-                    -- screens and multicharacter UIs routinely take it before the client is
-                    -- initialised, when no observation can be sent yet) establishes the baseline
-                    -- instead of being adjudicated. `nuiFocusHeld == nil` is that first sample and
-                    -- reports nothing whatever it finds. A settle window DROPS the baseline rather
-                    -- than carrying it across the gap, which is the same distinction the NoClip
-                    -- V1-V15 settle makes: resuming with a stale `false` would read a framework's
-                    -- own respawn menu as a fresh rising edge and ban it. Second, the edge only
-                    -- arms a candidate; the report needs focus to survive to the next cycle, which
-                    -- gives the resource's own observation the ~2s it needs to reach the server
-                    -- ahead of the report. Third, enforcement is not here at all - the server
-                    -- consumes a bounded witness the client cannot mint, because a locally
-                    -- mirrored grant is attacker-controlled.
-                    if not enabled('AntiNuiFocus') or transitionSettling then
-                        state.nuiFocusHeld = nil
-                        state.nuiFocusCandidate = false
-                    else
-                        local focused = native('IsNuiFocused', false) == true
-                        if not focused then
-                            state.nuiFocusCandidate = false
-                        elseif state.nuiFocusCandidate then
-                            state.nuiFocusCandidate = false
-                            if not hasGrant('ui') then
-                                report(
-                                    'AntiNuiFocus',
-                                    'NUI focus held without any instrumented resource taking it'
-                                )
-                            end
-                        elseif state.nuiFocusHeld == false then
-                            state.nuiFocusCandidate = true
-                        end
-                        state.nuiFocusHeld = focused
-                    end
-
                     if enabled('AntiInputBox') and not hasGrant('ui')
                         and native('UpdateOnscreenKeyboard', 1) == 0
                     then

@@ -2015,7 +2015,7 @@ Trusted.installedActionNativeCategories = {
     UpdateOnscreenKeyboard = 'ui', SetMouseCursorActiveThisFrame = 'ui',
     ShowCursorThisFrame = 'ui', DisableAllControlActions = 'ui', DisableControlAction = 'ui',
     RequestStreamedTextureDict = 'ui', DrawSprite = 'ui', CreateRuntimeTxd = 'ui',
-    RequestScaleformMovie = 'ui', RequestScaleformMovie_2 = 'ui', SetNuiFocus = 'ui',
+    RequestScaleformMovie = 'ui', RequestScaleformMovie_2 = 'ui',
     MumbleSetTalkerProximity = 'voice', NetworkSetTalkerProximity = 'voice',
     MumbleSetAudioOutputDistance = 'voice',
 }
