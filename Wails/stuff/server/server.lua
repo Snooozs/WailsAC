@@ -16887,7 +16887,9 @@ end)
             local targetPed = NetworkGetEntityFromNetworkId(data.hitGlobalId)
             local target = targetPed and targetPed ~= 0 and DoesEntityExist(targetPed)
                 and IsPedAPlayer(targetPed) and validPlayer(NetworkGetEntityOwner(targetPed)) or nil
-            if target and target ~= sender and not IsEntityDead(targetPed)
+            -- IsEntityDead is client-only (nil server-side). Server ped health is ~0-200 with
+            -- 100 = dead (see readTrustedPlayerState), so alive is > 100, not > 0.
+            if target and target ~= sender and GetEntityHealth(targetPed) > 100
                 and activeFor(target, 'Anti-Invincible V2')
                 and not WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
             then
@@ -16925,7 +16927,7 @@ end)
                         or WailsSessionSecurityPrivate.connectionEpochs[target] ~= targetEpoch
                         or GetPlayerName(target) == nil
                         or not DoesEntityExist(targetPed)
-                        or IsEntityDead(targetPed)
+                        or GetEntityHealth(targetPed) <= 100
                         or WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
                     then
                         return
