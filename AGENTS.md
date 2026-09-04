@@ -1038,6 +1038,11 @@ deployed/getestet.
   Loadout. Hart bleiben zwei Dinge: `WeaponBlacklist` wird in `client.lua` **vor** jeder Attribution
   entschieden, ein Witness kann also keine gelistete Waffe legitimieren, und die Weapon-State-
   Contradiction-Checks derselben Detection sind davon unberührt.
+  Besitz-Widersprüche `#2`/`#8` brauchen zwei aufeinanderfolgende gültige Worker-Samples desselben
+  Ped-/Current-Weapon-/Selected-Weapon-/Policy-Kontexts. Native-Fehler sind kein negativer
+  Besitznachweis. Der Kontext bleibt privat in der Worker-Coroutine; saubere/ungültige Samples,
+  frühe Rückkehr und Tickfehler verwerfen nur diesen Verdacht. Es gibt keine zusätzliche
+  Client-Grant-Ausnahme oder pauschale Fade-/Kauf-Schonzeit.
   Grund für die Ausnahme: Frameworks, die Waffen **client-seitig** vergeben (QBCore-Inventory/
   -Weapons, Teile von ESX), erreichen den serverseitigen Attributionspfad nie. Für sie war jede
   Waffe per Konstruktion unattributiert.

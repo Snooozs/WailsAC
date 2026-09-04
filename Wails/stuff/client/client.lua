@@ -14411,8 +14411,10 @@ end)
 
 
     threadRuntime.create(function()
+        local weaponOwnershipContext
         while true do
             waitForGameplayDetection('legacyMain', Trusted.math.random(950, 1050))
+            local nextWeaponOwnershipContext
             local cycleOk, cycleError = Trusted.pcall(function()
                     local state = suite.states
                     syncLegacyPolicyRevision()
@@ -15469,6 +15471,17 @@ end)
                     if enabled('AntiWeaponSpawner') and weaponCallOk then
                         local armed = native('IsPedArmed', false, ped, 7)
                         local bestWeapon = native('GetBestPedWeapon', 0, ped, false)
+                        local ownershipReason
+                        local currentWeaponValid = Trusted.type(currentWeapon) == 'number'
+                            and currentWeapon >= -2147483648 and currentWeapon <= 4294967295
+                            and currentWeapon == Trusted.math.floor(currentWeapon)
+                            and currentWeapon ~= 0 and currentWeapon ~= -1569615261
+                            and currentWeapon ~= 2725352035
+                        local ownsCurrentWeapon
+                        if holding and currentWeaponValid then
+                            ownsCurrentWeapon = native('HasPedGotWeapon', nil, ped, currentWeapon, false)
+                        end
+                        local currentWeaponUnowned = ownsCurrentWeapon == false or ownsCurrentWeapon == 0
                         local validHoldingType = Trusted.type(weaponHolding) == 'boolean'
                             or Trusted.type(weaponHolding) == 'number'
                                 and (weaponHolding == 0 or weaponHolding == 1)
@@ -15476,18 +15489,18 @@ end)
                             report('AntiWeaponSpawner', 'Weapon state contradiction #7: invalid holding result')
                         elseif holding and weapon == -1569615261 then
                             report('AntiWeaponSpawner', 'Weapon state contradiction #1: held weapon resolved as unarmed')
-                        elseif holding and not native('HasPedGotWeapon', false, ped, weapon, false)
+                        elseif holding and currentWeaponUnowned
                             and not dead and not inVehicle
                             and native('IsPlayerFreeForAmbientTask', false, playerId) and armed
                         then
-                            report('AntiWeaponSpawner', 'Weapon state contradiction #2: held weapon is not owned')
+                            ownershipReason = 'Weapon state contradiction #2: held weapon is not owned'
                         elseif not holding and weapon == -1569615261 and armed then
                             report('AntiWeaponSpawner', 'Weapon state contradiction #3: armed state without held weapon')
                         elseif holding and selectedWeapon == -1569615261 and weapon ~= 0
                             and weapon ~= selectedWeapon
-                            and not native('HasPedGotWeapon', false, ped, weapon, false)
+                            and currentWeaponUnowned
                         then
-                            report('AntiWeaponSpawner', 'Weapon state contradiction #8: hidden unowned current weapon')
+                            ownershipReason = 'Weapon state contradiction #8: hidden unowned current weapon'
                         elseif not holding and weapon == 0 and selectedWeapon ~= weapon
                             and bestWeapon ~= weapon and selectedWeapon == -1569615261
                         then
@@ -15499,6 +15512,24 @@ end)
                                 'AntiWeaponSpawner', 'weapon-spoof-object', 2, 10000,
                                 'Weapon state contradiction #5: weapon object remained while unarmed'
                             )
+                        end
+                        if ownershipReason and previousPed == ped
+                            and native('PlayerPedId', 0) == ped
+                            and native('DoesEntityExist', false, ped) == true
+                            and Trusted.type(selectedWeapon) == 'number'
+                            and selectedWeapon >= -2147483648 and selectedWeapon <= 4294967295
+                            and selectedWeapon == Trusted.math.floor(selectedWeapon) and selectedWeapon ~= 0
+                        then
+                            -- One inconsistent equip sample is not proof; keep the context private
+                            -- and require the same state on the next regular worker tick.
+                            nextWeaponOwnershipContext = Trusted.tostring(ped) .. ':'
+                                .. Trusted.tostring(normalizedWeaponHash(currentWeapon)) .. ':'
+                                .. Trusted.tostring(normalizedWeaponHash(selectedWeapon)) .. ':'
+                                .. Trusted.tostring(detectionConfigRevision) .. ':' .. ownershipReason
+                            if weaponOwnershipContext ~= nextWeaponOwnershipContext then
+                                resetStrike('weapon-state-ownership')
+                            end
+                            confirm('AntiWeaponSpawner', 'weapon-state-ownership', 2, 10000, ownershipReason)
                         end
                     end
                     if holding and weapon ~= 0 and weapon ~= -1569615261 then
@@ -16112,6 +16143,15 @@ end)
                         end
                     end
                 end)
+            if not cycleOk or nextWeaponOwnershipContext == nil then
+                if weaponOwnershipContext ~= nil or nextWeaponOwnershipContext ~= nil then
+                    local resetOk, resetError = Trusted.pcall(resetStrike, 'weapon-state-ownership')
+                    if not resetOk then cycleOk, cycleError = false, resetError end
+                end
+                weaponOwnershipContext = nil
+            else
+                weaponOwnershipContext = nextWeaponOwnershipContext
+            end
             commitGameplayDetection('legacyMain', cycleOk, cycleError)
         end
     end, 'legacyMain')
