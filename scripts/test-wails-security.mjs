@@ -126,6 +126,87 @@ function blockBetween(source, start, end) {
   return source.slice(startIndex, endIndex);
 }
 
+const resourceCatalogDeliveryBlock = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.buildStartedResourceCatalog()",
+  "function WailsSessionSecurityPrivate.hasActionGrant",
+);
+assert.match(resourceCatalogDeliveryBlock, /function WailsSessionSecurityPrivate\.pushResourceCatalog\(target, catalog\)/);
+assert.match(
+  resourceCatalogDeliveryBlock,
+  /catalog or WailsSessionSecurityPrivate\.buildStartedResourceCatalog\(\)/,
+  "single-player init may build a catalog while broadcasts reuse one immutable snapshot",
+);
+const resourceCatalogBroadcastBlock = blockBetween(
+  server,
+  "function WailsSessionSecurityPrivate.scheduleResourceCatalogBroadcast()",
+  "function WailsSessionSecurityPrivate.noteResourceLifecycleChange()",
+);
+assert.match(
+  resourceCatalogBroadcastBlock,
+  /local catalog = nil[\s\S]*local target = tonumber\(player\)[\s\S]*if target and sessionTokens\[target\] then\s*\n\s*catalog = catalog or WailsSessionSecurityPrivate\.buildStartedResourceCatalog\(\)[\s\S]*pushResourceCatalog\(target, catalog\)/,
+  "a resource lifecycle broadcast must scan once, lazily, for authenticated recipients only",
+);
+
+assert.equal(
+  (nodeTransport.match(/new Set\(\['v', 'sid', 'e', 'q', 'l', 'i', 'c'\]\)/g) || []).length,
+  1,
+  "the secure frame envelope allowlist must be allocated once per resource boot",
+);
+assert.equal(
+  (nodeTransport.match(/new Set\(\['t', 'b', 'p'\]\)/g) || []).length,
+  1,
+  "the secure message allowlist must be allocated once per resource boot",
+);
+assert.match(nodeTransport, /hasOnlyKeys\(frame, CLIENT_FRAME_KEYS\)/);
+assert.match(nodeTransport, /hasOnlyKeys\(message, CLIENT_MESSAGE_KEYS\)/);
+
+const liveStateTelemetryBlock = blockBetween(
+  client,
+  "-- Display-only live telemetry.",
+  "--- Requests a confirmed player ban from the server",
+);
+assert.match(
+  liveStateTelemetryBlock,
+  /local removeCount = Trusted\.math\.min\(queuedDevLogCount, pendingCount\)[\s\S]*pendingLiveStateDevLogs\[index\] = pendingLiveStateDevLogs\[index \+ removeCount\][\s\S]*pendingLiveStateDevLogs\[index\] = nil/,
+  "accepted live-state diagnostics must be discarded with one linear prefix compaction",
+);
+assert.doesNotMatch(liveStateTelemetryBlock, /Trusted\.table\.remove\(pendingLiveStateDevLogs, 1\)/);
+
+const playerDevLogFlushBlock = blockBetween(
+  server,
+  "local function flushPlayerDevLogBuffer(playerLicense)",
+  "local function flushPlayerDevLogForSource(src)",
+);
+assert.match(
+  playerDevLogFlushBlock,
+  /local removeCount = math\.min\(batchCount, entryCount\)[\s\S]*buffer\.entries\[index\] = buffer\.entries\[index \+ removeCount\][\s\S]*buffer\.entries\[index\] = nil/,
+);
+assert.doesNotMatch(playerDevLogFlushBlock, /table\.remove\(buffer\.entries, 1\)/);
+const serverDevLogFlushBlock = blockBetween(
+  server,
+  "local DEVLOG_FLUSH_INTERVAL_MS = 30000",
+  "local function lockProtectionGate(reason, hard)",
+);
+assert.match(
+  serverDevLogFlushBlock,
+  /DEVLOG_STATE\.serverBuffer\[index\] = DEVLOG_STATE\.serverBuffer\[index \+ removeCount\][\s\S]*DEVLOG_STATE\.serverBuffer\[index\] = nil/,
+);
+assert.doesNotMatch(serverDevLogFlushBlock, /table\.remove\(DEVLOG_STATE\.serverBuffer, 1\)/);
+
+for (const [label, overlay] of [
+  ["admin message", blockBetween(nui, "// === WAILS PRIVATE ADMIN MESSAGE (browser) START ===", "// === WAILS PRIVATE ADMIN MESSAGE (browser) END ===")],
+  ["ban notification", blockBetween(nui, "// === WAILS BAN/KICK NOTIFY (browser) START ===", "// === WAILS BAN/KICK NOTIFY (browser) END ===")],
+]) {
+  const waitBlock = blockBetween(overlay, "  function wait(ms) {", "  function applyScale() {");
+  assert.match(
+    waitBlock,
+    /setTimeout\(\(\) => requestAnimationFrame\(resolve\), ms\)/,
+    `${label} phases must use one timer and resume on one renderable frame`,
+  );
+  assert.doesNotMatch(waitBlock, /performance\.now|function frame/, `${label} waits must not poll elapsed time every frame`);
+}
+
 // GetEntityProofs exposes a native success result before its eight proof outputs; pcall adds its
 // own success result in front again. A one-slot shift here previously treated the native result as
 // bulletProof, fireProof as explosionProof and collisionProof as meleeProof, making ordinary
@@ -12413,9 +12494,10 @@ assert.match(
 );
 assert.match(
   nativeWatchWorkerBlock,
-  /if secureSend\('native_watch', \{\s*\n\s*changes = report,\s*\n\s*snapshot = snapshot,\s*\n\s*snapshotStart = snapshotStart,\s*\n\s*\}, 'normal'\) then\s*\n\s*for _ = 1, count do Trusted\.table\.remove\(pending, 1\) end/,
-  "native-watch entries must remain queued until they are accepted by the local encrypted transport",
+  /if secureSend\('native_watch', \{\s*\n\s*changes = report,\s*\n\s*snapshot = snapshot,\s*\n\s*snapshotStart = snapshotStart,\s*\n\s*\}, 'normal'\) then\s*\n\s*local pendingCount = #pending\s*\n\s*local removeCount = Trusted\.math\.min\(count, pendingCount\)\s*\n\s*local remaining = pendingCount - removeCount\s*\n\s*for index = 1, remaining do pending\[index\] = pending\[index \+ removeCount\] end\s*\n\s*for index = remaining \+ 1, pendingCount do pending\[index\] = nil end/,
+  "accepted native-watch entries must be discarded with one linear prefix compaction",
 );
+assert.doesNotMatch(nativeWatchWorkerBlock, /Trusted\.table\.remove\(pending, 1\)/);
 assert.match(nativeWatchWorkerBlock, /nativeWatchBaseline\.__snapshotInProgress = true/);
 assert.match(nativeWatchWorkerBlock, /nativeWatchBaseline\.__nextResyncAt = \(now \+ 15000\) % 4294967296/);
 assert.match(server, /function Wails\.NativeWatch\.sendReport\(serverId, changes, snapshot, snapshotStart\)/);

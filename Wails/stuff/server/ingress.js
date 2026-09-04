@@ -3020,6 +3020,8 @@ const WailsTransportV2 = (() => {
     const MAX_FRAMES_PER_WINDOW = 1200;
     const MAX_FRAME_BYTES_PER_WINDOW = 4 * 1024 * 1024;
     const FRAME_RATE_WINDOW_MS = 10000;
+    const CLIENT_FRAME_KEYS = new Set(['v', 'sid', 'e', 'q', 'l', 'i', 'c']);
+    const CLIENT_MESSAGE_KEYS = new Set(['t', 'b', 'p']);
     const KIND_LIMITS = Object.freeze({
         transport_ready: Object.freeze({ maxBytes: 8 * 1024, burst: 6 }),
         live_state: Object.freeze({ maxBytes: 64 * 1024, burst: 20 }),
@@ -3353,7 +3355,7 @@ const WailsTransportV2 = (() => {
         try { frame = JSON.parse(frameJson); } catch (_) {
             return { ok: false, authenticated: false, error: 'invalid_frame_json' };
         }
-        if (!hasOnlyKeys(frame, new Set(['v', 'sid', 'e', 'q', 'l', 'i', 'c']))) {
+        if (!hasOnlyKeys(frame, CLIENT_FRAME_KEYS)) {
             return { ok: false, authenticated: false, error: 'invalid_frame_envelope' };
         }
         if (!frame || frame.v !== PROTOCOL_VERSION || frame.sid !== session.sessionId || frame.e !== session.epoch) {
@@ -3400,7 +3402,7 @@ const WailsTransportV2 = (() => {
             return { ok: false, authenticated: true, error: 'invalid_plaintext' };
         }
         if (
-            !hasOnlyKeys(message, new Set(['t', 'b', 'p']))
+            !hasOnlyKeys(message, CLIENT_MESSAGE_KEYS)
             || typeof message.p !== 'string'
             || typeof message.t !== 'string'
             || !/^[a-z0-9_:-]{1,64}$/.test(message.t)

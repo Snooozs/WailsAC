@@ -1499,13 +1499,13 @@ function WailsSessionSecurityPrivate.buildStartedResourceCatalog()
     table.sort(resources)
     return resources
 end
-function WailsSessionSecurityPrivate.pushResourceCatalog(target)
+function WailsSessionSecurityPrivate.pushResourceCatalog(target, catalog)
     if not target or not sessionTokens[target] then return false end
     TriggerClientEvent(
         'wails:resource-catalog:update',
         target,
         sessionTokens[target],
-        WailsSessionSecurityPrivate.buildStartedResourceCatalog()
+        catalog or WailsSessionSecurityPrivate.buildStartedResourceCatalog()
     )
     return true
 end
@@ -3680,7 +3680,13 @@ local function flushPlayerDevLogBuffer(playerLicense)
                 buffer.playerName
             )
             if result.ok then
-                for _ = 1, batchCount do table.remove(buffer.entries, 1) end
+                local entryCount = #buffer.entries
+                local removeCount = math.min(batchCount, entryCount)
+                local remaining = entryCount - removeCount
+                for index = 1, remaining do
+                    buffer.entries[index] = buffer.entries[index + removeCount]
+                end
+                for index = remaining + 1, entryCount do buffer.entries[index] = nil end
                 if #buffer.entries == 0 then
                     DEVLOG_STATE.playerBuffers[playerLicense] = nil
                     DEVLOG_STATE.playerBufferCount = DEVLOG_STATE.playerBufferCount - 1
@@ -3715,7 +3721,14 @@ CreateThread(function()
                 if result.ok then
                     -- Only drop entries this exact flush actually sent - pushDevLog may have
                     -- appended more to the server buffer while callIngress was awaiting the response.
-                    for _ = 1, #batch do table.remove(DEVLOG_STATE.serverBuffer, 1) end
+                    local batchCount = #batch
+                    local entryCount = #DEVLOG_STATE.serverBuffer
+                    local removeCount = math.min(batchCount, entryCount)
+                    local remaining = entryCount - removeCount
+                    for index = 1, remaining do
+                        DEVLOG_STATE.serverBuffer[index] = DEVLOG_STATE.serverBuffer[index + removeCount]
+                    end
+                    for index = remaining + 1, entryCount do DEVLOG_STATE.serverBuffer[index] = nil end
                 end
             else
                 -- Can't buffer this failure into the server buffer itself (json.encode failing on the
@@ -8329,8 +8342,13 @@ function WailsSessionSecurityPrivate.scheduleResourceCatalogBroadcast()
     WailsSessionSecurityPrivate.resourceCatalogBroadcastPending = true
     SetTimeout(250, function()
         WailsSessionSecurityPrivate.resourceCatalogBroadcastPending = false
+        local catalog = nil
         for _, player in ipairs(GetPlayers()) do
-            WailsSessionSecurityPrivate.pushResourceCatalog(tonumber(player))
+            local target = tonumber(player)
+            if target and sessionTokens[target] then
+                catalog = catalog or WailsSessionSecurityPrivate.buildStartedResourceCatalog()
+                WailsSessionSecurityPrivate.pushResourceCatalog(target, catalog)
+            end
         end
     end)
 end

@@ -1377,12 +1377,23 @@ function isIgnoredEvent(eventName) {
         else if (Array.isArray(value) || (value && typeof value === "object")) {
           if (seen.has(value)) { valid = false; return; }
           seen.add(value);
-          const entries = Array.isArray(value) ? value.map((child, index) => [index, child]) : Object.entries(value);
-          if (entries.length > 256) { valid = false; seen.delete(value); return; }
-          for (const [key, child] of entries) {
-            visit(key, level + 1);
-            visit(child, level + 1);
-            if (bytes > 65536) { valid = false; break; }
+          if (Array.isArray(value)) {
+            const entryCount = value.length;
+            if (entryCount > 256) { valid = false; seen.delete(value); return; }
+            for (let index = 0; index < entryCount; index += 1) {
+              if (!(index in value)) throw new TypeError("sparse array payload");
+              visit(index, level + 1);
+              visit(value[index], level + 1);
+              if (bytes > 65536) { valid = false; break; }
+            }
+          } else {
+            const entries = Object.entries(value);
+            if (entries.length > 256) { valid = false; seen.delete(value); return; }
+            for (const [key, child] of entries) {
+              visit(key, level + 1);
+              visit(child, level + 1);
+              if (bytes > 65536) { valid = false; break; }
+            }
           }
           seen.delete(value);
         } else valid = false;
@@ -1929,9 +1940,11 @@ function isIgnoredEvent(eventName) {
     globalThis[name] = function (...args) {
       let matches = false;
       try { matches = predicate ? predicate(...args) : true; } catch (_) {}
-      let detail;
-      try { detail = detailResolver ? detailResolver(...args) : undefined; } catch (_) {}
-      if (matches) observe(action, name, matches, detail);
+      if (matches) {
+        let detail;
+        try { detail = detailResolver ? detailResolver(...args) : undefined; } catch (_) {}
+        observe(action, name, matches, detail);
+      }
       return original(...args);
     };
   }

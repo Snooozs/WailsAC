@@ -668,13 +668,7 @@
   const queue = [];
 
   function wait(ms) {
-    return new Promise((resolve) => {
-      const startedAt = performance.now();
-      (function frame(now) {
-        if (now - startedAt >= ms) resolve();
-        else requestAnimationFrame(frame);
-      })(startedAt);
-    });
+    return new Promise((resolve) => setTimeout(() => requestAnimationFrame(resolve), ms));
   }
 
   function applyScale() {
@@ -893,13 +887,7 @@
   const queue = [];
 
   function wait(ms) {
-    return new Promise((resolve) => {
-      const startedAt = performance.now();
-      (function frame(now) {
-        if (now - startedAt >= ms) resolve();
-        else requestAnimationFrame(frame);
-      })(startedAt);
-    });
+    return new Promise((resolve) => setTimeout(() => requestAnimationFrame(resolve), ms));
   }
 
   function applyScale() {

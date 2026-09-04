@@ -9531,7 +9531,13 @@ threadRuntime.create(function()
                 end
                 if secureSend('live_state', state, 'normal') then
                     liveStateCounter = nextLiveStateCounter
-                    for _ = 1, queuedDevLogCount do Trusted.table.remove(pendingLiveStateDevLogs, 1) end
+                    local pendingCount = #pendingLiveStateDevLogs
+                    local removeCount = Trusted.math.min(queuedDevLogCount, pendingCount)
+                    local remaining = pendingCount - removeCount
+                    for index = 1, remaining do
+                        pendingLiveStateDevLogs[index] = pendingLiveStateDevLogs[index + removeCount]
+                    end
+                    for index = remaining + 1, pendingCount do pendingLiveStateDevLogs[index] = nil end
                 end
             end)
             Trusted.clientProfiler.record('live-state', profileStartedAt)
@@ -10583,7 +10589,11 @@ threadRuntime.create(function()
                         snapshot = snapshot,
                         snapshotStart = snapshotStart,
                     }, 'normal') then
-                        for _ = 1, count do Trusted.table.remove(pending, 1) end
+                        local pendingCount = #pending
+                        local removeCount = Trusted.math.min(count, pendingCount)
+                        local remaining = pendingCount - removeCount
+                        for index = 1, remaining do pending[index] = pending[index + removeCount] end
+                        for index = remaining + 1, pendingCount do pending[index] = nil end
                         if snapshot then
                             nativeWatchBaseline.__snapshotStartPending = false
                             if #pending == 0 then

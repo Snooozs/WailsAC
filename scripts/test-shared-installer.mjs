@@ -214,6 +214,16 @@ assert.match(serverLua, /entry\.group == rule\.group/);
 assert.match(serverLua, /SetVehicleHandlingFloat = \{ detection = 'AntiHandlingModifier'/);
 assert.match(sharedLua, /local detail = vehicleStateDetail\(vehicle, value\)[\s\S]*detail\.field = field/);
 assert.match(sharedJs, /\.\.\.vehicleStateDetail\(vehicle, value\), field/);
+assert.match(
+  sharedLua,
+  /if target then\s*local detail = nil[\s\S]*observe\(action, nativeName, target, detail\)\s*end/,
+  "Lua hooks must resolve optional details only for matched local targets",
+);
+assert.match(
+  sharedJs,
+  /if \(matches\) \{\s*let detail;[\s\S]*observe\(action, name, matches, detail\);\s*\}/,
+  "JS hooks must resolve optional details only for matched local targets",
+);
 assert.match(serverLua, /scope = 'vehicle'/);
 assert.match(serverLua, /currentPlayerVehicleNetworkId/);
 assert.match(serverLua, /currentNetworkId == entry\.entityNetId/);
@@ -1905,6 +1915,7 @@ assert.deepEqual([jsLateResourceSent, jsLateResourceBridgeRequests], [2, 0],
 const observations = [];
 let fixedVehicle = null;
 let now = 1000;
+let networkIdReads = 0;
 const runtime = {
   Date,
   Map,
@@ -1918,7 +1929,10 @@ const runtime = {
     },
   },
   GetGameTimer: () => now,
-  NetworkGetNetworkIdFromEntity: (entity) => entity + 1000,
+  NetworkGetNetworkIdFromEntity(entity) {
+    networkIdReads += 1;
+    return entity + 1000;
+  },
   GetVehiclePedIsIn: () => 77,
   IsDuplicityVersion: () => false,
   PlayerId: () => 5,
@@ -1941,7 +1955,11 @@ const vehicleModifierObservation = observations.shift();
 assert.equal(vehicleModifierObservation.nativeName, "SetVehicleEnginePowerMultiplier");
 assert.equal(vehicleModifierObservation.detail.entityNetId, 1077);
 assert.equal(vehicleModifierObservation.detail.value, 2.5);
+assert.equal(networkIdReads, 1);
 now += 300;
+runtime.SetVehicleEnginePowerMultiplier(88, 3.5);
+assert.equal(networkIdReads, 1,
+  "a non-local vehicle must not pay for discarded detail resolution");
 runtime.SetVehicleFixed(88);
 assert.equal(observations.length, 0, "non-local vehicles must not create a bypass observation");
 runtime.SetEntityCoords(12, 1, 2, 3);
@@ -2502,6 +2520,7 @@ let consumeAllowed = false;
 let consumeCalls = 0;
 let protectedCallbackCalls = 0;
 let protectedRpcCallbackCalls = 0;
+let protectedArrayCallbackCalls = 0;
 let protectedExportCallbackCalls = 0;
 let serverBootstrapCallbackCalls = 0;
 let nativeRemoveCalls = 0;
@@ -2538,12 +2557,19 @@ const serverEventRuntime = {
           assert.equal(eventName, "esx:triggerServerCallback");
           assert.equal(payload.rpcName, "inventory:get");
           assert.equal(payload.count, 2);
+          assert.equal(payload.depth, 1);
+        } else if (eventName === "inventory:array") {
+          assert.equal(payload.bytes, 19);
+          assert.equal(payload.count, 1);
+          assert.equal(payload.rpcName, null);
+          assert.equal(payload.depth, 2);
         } else {
           assert.equal(eventName, "__cfx_export_Wails_forged");
           assert.equal(payload.rpcName, null);
           assert.equal(payload.count, 1);
+          assert.equal(payload.depth, 1);
         }
-        assert.equal(payload.depth, 1);
+        if (eventName === "inventory:take") assert.equal(payload.depth, 1);
         return consumeAllowed;
       },
     },
@@ -2586,6 +2612,11 @@ consumeAllowed = true;
 serverNow += 1;
 for (const callback of netHandlers.get("esx:triggerServerCallback")) callback("inventory:get", 7);
 assert.equal(protectedRpcCallbackCalls, 1, "a concrete RPC route must retain its callback name");
+serverEventRuntime.onNet("inventory:array", () => { protectedArrayCallbackCalls += 1; });
+serverNow += 1;
+for (const callback of netHandlers.get("inventory:array")) callback([true, "ä"]);
+assert.equal(protectedArrayCallbackCalls, 1,
+  "dense array payloads must retain their byte and depth accounting without temporary tuples");
 const consumeCallsBeforeBootstrap = consumeCalls;
 serverEventRuntime.onNet("mapmanager:roundComplete", () => { serverBootstrapCallbackCalls += 1; });
 for (const callback of netHandlers.get("mapmanager:roundComplete")) callback(7);

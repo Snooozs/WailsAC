@@ -1419,12 +1419,14 @@ local function installHook(nativeName, action, predicate, detailResolver)
             local ok, result = pcall(predicate, ...)
             target = ok and result or nil
         end
-        local detail = nil
-        if detailResolver then
-            local detailOk, resolvedDetail = pcall(detailResolver, ...)
-            if detailOk then detail = resolvedDetail end
+        if target then
+            local detail = nil
+            if detailResolver then
+                local detailOk, resolvedDetail = pcall(detailResolver, ...)
+                if detailOk then detail = resolvedDetail end
+            end
+            observe(action, nativeName, target, detail)
         end
-        if target then observe(action, nativeName, target, detail) end
         return original(...)
     end
 end
