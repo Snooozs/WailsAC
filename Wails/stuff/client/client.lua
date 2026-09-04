@@ -11135,6 +11135,7 @@ end)
             lastOnFootCoords = nil,
             transitionSettleUntil = 0,
             settleFromPedChange = false,
+            disarmedWeaponAmmo = {},
             weaponMissStreak = {},
             lastOnFootAt = 0,
             wasInVehicleSample = false,
@@ -11398,6 +11399,15 @@ end)
     local function removeWeaponFromPed(ped, weaponHash)
         if Trusted.type(privatePinnedNative('RemoveWeaponFromPed')) ~= 'function' then return end
         privatePinnedNative('RemoveWeaponFromPed')(ped, weaponHash)
+    end
+
+    local function setWeaponAmmo(ped, weaponHash, ammo)
+        -- Direct call for the same reason removeWeaponFromPed makes one: SetPedAmmo sits on the
+        -- native-exec guarded list, and routing it through native()'s pcall would present a
+        -- source-less C frame to the stack gate and latch exec-direct-source on a clean client.
+        if Trusted.type(privatePinnedNative('SetPedAmmo')) ~= 'function' then return false end
+        privatePinnedNative('SetPedAmmo')(ped, weaponHash, ammo)
+        return true
     end
 
     local function clearLastWeaponDamage(entity)
@@ -12607,6 +12617,7 @@ end)
         state.lastOnFootCoords = nil
         state.transitionSettleUntil = 0
         state.settleFromPedChange = false
+        state.disarmedWeaponAmmo = {}
         state.weaponMissStreak = {}
         state.lastOnFootAt = 0
         state.wasInVehicleSample = false
@@ -15158,6 +15169,11 @@ end)
                         if inventoryBaselineIntact ~= true and reportTamper then
                             reportTamper('wails-private-state-leak', 'weapon-inventory-baseline')
                         end
+                        local disarmedAmmo = state.disarmedWeaponAmmo
+                        if Trusted.type(disarmedAmmo) ~= 'table' then
+                            disarmedAmmo = {}
+                            state.disarmedWeaponAmmo = disarmedAmmo
+                        end
                         local observedWeapons = {}
                         -- Both natives were resolved through a table lookup on every iteration of a
                         -- catalog that is well over a hundred entries, and native() adds its own
@@ -15183,6 +15199,38 @@ end)
                                 end
                                 if ownsWeapon then
                                     observedWeapons[candidate.normalized] = true
+                                    -- Nothing can be adjudicated while a transition settles, and
+                                    -- until now nothing was prevented either: a weapon spawned
+                                    -- inside the window was freely usable for eight seconds and
+                                    -- only then judged. Take its ammo for the duration instead.
+                                    -- The case this is for is the death-armed window, the one an
+                                    -- executor arms for free - what it spawns there cannot be
+                                    -- fired before the window ends and the lane reports it.
+                                    --
+                                    -- The spared set is exactly the judging branch's: local
+                                    -- baseline or installed attribution, nothing else. If those
+                                    -- two ever diverge, this disarms weapons the lane would have
+                                    -- accepted.
+                                    if transitionSettling and enabled('AntiWeaponSpawner')
+                                        and disarmedAmmo[candidate.normalized] == nil
+                                    then
+                                        local sparedLocally = allowedWeaponsAuthority(
+                                            'contains', state, candidate.normalized
+                                        )
+                                        if not sparedLocally
+                                            and not Trusted.IsInstalledWeaponAllowed(candidate.normalized)
+                                        then
+                                            local ammo = native(
+                                                'GetAmmoInPedWeapon', -1, ped, candidate.hash
+                                            )
+                                            if Trusted.type(ammo) == 'number' and ammo > 0
+                                                and setWeaponAmmo(ped, candidate.hash, 0)
+                                            then
+                                                disarmedAmmo[candidate.normalized] =
+                                                    { hash = candidate.hash, ammo = ammo }
+                                            end
+                                        end
+                                    end
                                     -- Blacklist policy is authoritative even on the first inventory
                                     -- pass. The previous nesting silently promoted a blacklisted
                                     -- weapon into the trusted baseline whenever it existed at join.
@@ -15305,6 +15353,18 @@ end)
                         -- admitting. It could equally re-arm the window every eight seconds under
                         -- any other rule, so this trades no detection for the join it fixes.
                         if not transitionSettling then
+                            -- Give back what the window took. Unconditional on purpose: a weapon
+                            -- that is still unattributed is removed from the ped by the judging
+                            -- branch anyway, so filtering here would only add an authority call
+                            -- per entry to change nothing. SetPedAmmo on a weapon the ped no
+                            -- longer owns is a no-op.
+                            for _, entry in Trusted.pairs(disarmedAmmo) do
+                                if Trusted.type(entry) == 'table' then
+                                    setWeaponAmmo(ped, entry.hash, entry.ammo)
+                                end
+                            end
+                            disarmedAmmo = {}
+                            state.disarmedWeaponAmmo = disarmedAmmo
                             local baselineMarked, baselineMarkIntact =
                                 weaponInventoryBaselineLatch('mark', state)
                             if (baselineMarked ~= true or baselineMarkIntact ~= true) and reportTamper then

@@ -562,7 +562,26 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
 //      executor, so a window armed only by those would hand a spawned weapon permanent
 //      attribution for the price of dying on purpose.
 assert.match(client, /elseif not inventoryBaselineReady\s*\n\s*or \(transitionSettling and state\.settleFromPedChange == true\)/);
-assert.match(client, /if not transitionSettling then\s*\n\s*local baselineMarked, baselineMarkIntact =\s*\n\s*weaponInventoryBaselineLatch\('mark', state\)/);
+assert.equal(client.split("weaponInventoryBaselineLatch('mark', state)").length - 1, 1);
+assert.match(client, /if not transitionSettling then[\s\S]{0,2000}weaponInventoryBaselineLatch\('mark', state\)/);
+// Nothing is adjudicated while the window is open, so nothing was prevented there either. The ammo
+// of an unattributed weapon is taken for the duration and given back when the window closes. What
+// this is for is the death-armed window: an executor arms that one for free, and what it spawns
+// inside cannot be fired before the lane reports it.
+//
+// The spared set must stay exactly the judging branch's - local baseline or installed attribution.
+// Divergence here disarms weapons the lane itself would have accepted, which is a silent failure:
+// the player is not banned, their gun just stops working.
+assert.match(
+  client,
+  /if transitionSettling and enabled\('AntiWeaponSpawner'\)[\s\S]{0,600}?allowedWeaponsAuthority\(\s*'contains', state, candidate\.normalized\s*\)[\s\S]{0,400}?not Trusted\.IsInstalledWeaponAllowed\(candidate\.normalized\)[\s\S]{0,600}?setWeaponAmmo\(ped, candidate\.hash, 0\)/,
+);
+assert.match(client, /if not transitionSettling then[\s\S]{0,900}setWeaponAmmo\(ped, entry\.hash, entry\.ammo\)/);
+// SetPedAmmo is on the native-exec guarded list: through native()'s pcall the stack gate sees a
+// source-less C frame and latches exec-direct-source on a clean client, the same trap the pickup
+// toggle documents. The helper must call the pinned native directly.
+assert.match(client, /privatePinnedNative\('SetPedAmmo'\)\(ped, weaponHash, ammo\)/);
+assert.doesNotMatch(client, /native\('SetPedAmmo'/);
 // Sticky for the life of the window: a fade re-arming an in-progress character switch must not
 // downgrade it, and an expired window must not leave the flag standing for the next one.
 assert.match(client, /if previousPed ~= ped then\s*\n\s*state\.settleFromPedChange = true\s*\n\s*elseif state\.transitionSettleUntil == 0 then\s*\n\s*state\.settleFromPedChange = false/);
