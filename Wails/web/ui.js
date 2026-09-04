@@ -2063,9 +2063,12 @@
   }
 
   function createEvidenceStreamUploader(captureId) {
-    let carry = new Uint8Array(0);
+    const carry = new Uint8Array(EVIDENCE_UPLOAD_CHUNK_BYTES);
+    let carryLength = 0;
     let chunkIndex = 0;
     let videoBytes = 0;
+    let busy = false;
+    let closed = false;
 
     const sendChunk = async (bytes) => {
       if (!gameplayProofEnabled) throw new Error('gameplay_proof_disabled');
@@ -2097,58 +2100,74 @@
 
     return {
       async append(blob) {
-        const incoming = new Uint8Array(await blob.arrayBuffer());
-        if (videoBytes + incoming.byteLength > EVIDENCE_MAX_UPLOAD_BYTES) {
-          // MediaRecorder's bitrate option is only a hint in FiveM CEF. A high-motion scene can
-          // therefore make the next complete 500ms recorder slice cross the 4MiB spool ceiling
-          // even though the already-uploaded prefix is a valid, useful WebM from the same recorder
-          // instance. Keep that valid prefix and finalize it instead of aborting the whole capture.
-          // Never split `incoming`: cutting a recorder slice at an arbitrary byte can corrupt the
-          // EBML stream, whereas stopping at the previous dataavailable boundary remains playable.
-          evidenceLog(
-            'evidence byte ceiling reached; finalizing valid prefix',
-            'acceptedBytes=' + videoBytes,
-            'skippedSliceBytes=' + incoming.byteLength,
-          );
-          incoming.fill(0);
-          return false;
-        }
-        videoBytes += incoming.byteLength;
-
-        let combined = incoming;
-        if (carry.byteLength > 0) {
-          combined = new Uint8Array(carry.byteLength + incoming.byteLength);
-          combined.set(carry, 0);
-          combined.set(incoming, carry.byteLength);
-          carry.fill(0);
-          incoming.fill(0);
-        }
-
-        const fullBytes = Math.floor(combined.byteLength / EVIDENCE_UPLOAD_CHUNK_BYTES)
-          * EVIDENCE_UPLOAD_CHUNK_BYTES;
+        if (closed) throw new Error('evidence_uploader_closed');
+        if (busy) throw new Error('evidence_uploader_busy');
+        busy = true;
+        let incoming;
         try {
-          for (let offset = 0; offset < fullBytes; offset += EVIDENCE_UPLOAD_CHUNK_BYTES) {
-            await sendChunk(combined.subarray(offset, offset + EVIDENCE_UPLOAD_CHUNK_BYTES));
+          incoming = new Uint8Array(await blob.arrayBuffer());
+          if (videoBytes + incoming.byteLength > EVIDENCE_MAX_UPLOAD_BYTES) {
+            // MediaRecorder's bitrate option is only a hint in FiveM CEF. A high-motion scene can
+            // therefore make the next complete 500ms recorder slice cross the 4MiB spool ceiling
+            // even though the already-uploaded prefix is a valid, useful WebM from the same recorder
+            // instance. Keep that valid prefix and finalize it instead of aborting the whole capture.
+            // Never split `incoming`: cutting a recorder slice at an arbitrary byte can corrupt the
+            // EBML stream, whereas stopping at the previous dataavailable boundary remains playable.
+            evidenceLog(
+              'evidence byte ceiling reached; finalizing valid prefix',
+              'acceptedBytes=' + videoBytes,
+              'skippedSliceBytes=' + incoming.byteLength,
+            );
+            return false;
           }
-          carry = combined.slice(fullBytes);
+          videoBytes += incoming.byteLength;
+
+          let offset = 0;
+          if (carryLength > 0) {
+            offset = Math.min(EVIDENCE_UPLOAD_CHUNK_BYTES - carryLength, incoming.byteLength);
+            carry.set(incoming.subarray(0, offset), carryLength);
+            carryLength += offset;
+            if (carryLength === EVIDENCE_UPLOAD_CHUNK_BYTES) {
+              await sendChunk(carry);
+              carry.fill(0);
+              carryLength = 0;
+            }
+          }
+          // Complete chunks can travel straight from the recorder slice. Only its final partial
+          // chunk needs copying; the single private remainder buffer survives the next append.
+          for (; offset + EVIDENCE_UPLOAD_CHUNK_BYTES <= incoming.byteLength; offset += EVIDENCE_UPLOAD_CHUNK_BYTES) {
+            await sendChunk(incoming.subarray(offset, offset + EVIDENCE_UPLOAD_CHUNK_BYTES));
+          }
+          if (offset < incoming.byteLength) {
+            carry.set(incoming.subarray(offset), 0);
+            carryLength = incoming.byteLength - offset;
+          }
+          return true;
+        } catch (error) {
+          closed = true;
+          carry.fill(0);
+          carryLength = 0;
+          throw error;
         } finally {
-          combined.fill(0);
+          if (incoming) incoming.fill(0);
+          busy = false;
         }
-        return true;
       },
 
       async finalize() {
-        if (videoBytes === 0) throw new Error('evidence_clip_size_0');
-        if (carry.byteLength > 0) {
-          const finalChunk = carry;
-          carry = new Uint8Array(0);
-          try {
-            await sendChunk(finalChunk);
-          } finally {
-            finalChunk.fill(0);
-          }
+        if (closed) throw new Error('evidence_uploader_closed');
+        if (busy) throw new Error('evidence_uploader_busy');
+        busy = true;
+        closed = true;
+        try {
+          if (videoBytes === 0) throw new Error('evidence_clip_size_0');
+          if (carryLength > 0) await sendChunk(carry.subarray(0, carryLength));
+          return { totalChunks: chunkIndex, videoBytes };
+        } finally {
+          carry.fill(0);
+          carryLength = 0;
+          busy = false;
         }
-        return { totalChunks: chunkIndex, videoBytes };
       },
     };
   }
@@ -2465,7 +2484,6 @@
   }
 
   function sendToClientScript(eventType, data) {
-    log('-> client script:', eventType, JSON.stringify(data).slice(0, 200));
     fetch(`https://${GetParentResourceName()}/webrtc_event`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json; charset=UTF-8' },
@@ -2488,8 +2506,6 @@
     ];
 
     const finalIceServers = iceServers && iceServers.length ? [...stunServers, ...iceServers] : stunServers;
-    log('Creating RTCPeerConnection for', streamId, 'with ice servers:', JSON.stringify(finalIceServers));
-
     const pc = new RTCPeerConnection({
       iceServers: finalIceServers,
       iceTransportPolicy: 'all',

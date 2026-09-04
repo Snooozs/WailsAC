@@ -1877,17 +1877,35 @@ function isIgnoredEvent(eventName) {
 
   function observe(action, nativeName, target, detail) {
     if (!wailsRuntimeExportsReady) return;
+    let now, observationKey, detailKey, previous;
+    let observationFailed = false;
+    let observationError;
+    try {
+      now = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
+      if (action !== "entity") {
+        observationKey = `${action}\0${nativeName}`;
+        detailKey = observationDetailKey(detail);
+        previous = lastObservation.get(observationKey);
+        const minimumInterval = persistentObservationNatives.has(nativeName) ? 1000 : 250;
+        if (previous && previous.detail === detailKey && now >= previous.at
+            && now - previous.at < minimumInterval) return;
+      }
+    } catch (error) {
+      observationFailed = true;
+      observationError = error;
+    }
+    // Duplicate observations need no Cfx export lookup. A missing export must still leave the
+    // throttle untouched and suppress calculation errors, as it did before the lookup moved.
     const wailsExports = globalThis.exports && globalThis.exports.Wails;
     if (!wailsExports || typeof wailsExports.ObserveInstalledAction !== "function") return;
-    const now = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
+    if (observationFailed) throw observationError;
     if (action !== "entity") {
-      const observationKey = `${action}\0${nativeName}`;
-      const detailKey = observationDetailKey(detail);
-      const previous = lastObservation.get(observationKey);
-      const minimumInterval = persistentObservationNatives.has(nativeName) ? 1000 : 250;
-      if (previous && previous.detail === detailKey && now >= previous.at
-          && now - previous.at < minimumInterval) return;
-      lastObservation.set(observationKey, { at: now, detail: detailKey });
+      if (previous) {
+        previous.at = now;
+        previous.detail = detailKey;
+      } else {
+        lastObservation.set(observationKey, { at: now, detail: detailKey });
+      }
     }
     if (isServer) {
       if (action === "entity") {

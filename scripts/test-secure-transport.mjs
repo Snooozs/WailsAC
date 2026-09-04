@@ -55,7 +55,7 @@ function loadTransportCore(bindings = {}) {
   };
   try {
     execute(
-      require,
+      bindings.require || require,
       cjsModule,
       bindings.exports || (() => {}),
       bindings.global || { WebSocket: function TestWebSocket() {} },
@@ -79,6 +79,69 @@ function loadTransportCore(bindings = {}) {
 }
 
 const transport = loadTransportCore();
+
+// Deterministic entropy shows that batching changes only the number of CSPRNG calls. Each key
+// must cover its exact, non-overlapping 32-byte range, and all temporary/retired session bytes
+// must still be wiped without touching another player's batch.
+const entropyCalls = [];
+let entropyCallId = 0;
+const keyBatchExports = new Map();
+const keyBatchTransport = loadTransportCore({
+  require: (name) => name === "node:crypto" ? {
+    ...crypto,
+    randomBytes(size) {
+      const bytes = Buffer.alloc(size);
+      const callId = ++entropyCallId;
+      for (let index = 0; index < size; index += 1) {
+        bytes[index] = (callId * 37 + index * 17 + (index >>> 8)) & 255;
+      }
+      entropyCalls.push({ size, bytes, expected: Buffer.from(bytes) });
+      return bytes;
+    },
+  } : require(name),
+  exports: (name, callback) => keyBatchExports.set(name, callback),
+  global: {
+    GetCurrentResourceName: () => "Wails",
+    GetInvokingResource: () => "Wails",
+  },
+});
+entropyCalls.length = 0;
+const batchSession = keyBatchTransport.newSession(201);
+assert.deepEqual(entropyCalls.map(({ size }) => size), [32, 16, 6, 6, 4, 4, 4, 320 * 32]);
+const initialEntropy = entropyCalls.at(-1);
+assert.equal(batchSession.heartbeatKeyBatch.length, 320);
+for (const [index, key] of batchSession.heartbeatKeyBatch.entries()) {
+  assert.equal(key.length, 32);
+  assert.equal(key.buffer, initialEntropy.bytes.buffer);
+  assert.equal(key.byteOffset, initialEntropy.bytes.byteOffset + index * 32);
+  assert.deepEqual(key, initialEntropy.expected.subarray(index * 32, (index + 1) * 32));
+}
+const initialBatchJson = keyBatchExports.get("wailsHeartbeatKeyBatch")(201);
+assert.equal(keyBatchExports.get("wailsHeartbeatKeyBatch")(201), initialBatchJson);
+assert.equal(entropyCalls.length, 8, "repeated init must retain the existing keys without new entropy");
+const secondBatchSession = keyBatchTransport.newSession(202);
+const secondEntropy = entropyCalls.at(-1);
+assert.notEqual(secondEntropy.bytes.buffer, initialEntropy.bytes.buffer);
+for (let refill = 0; refill < 2; refill += 1) {
+  const callsBefore = entropyCalls.length;
+  const refillKeys = JSON.parse(keyBatchExports.get("wailsHeartbeatKeyRefill")(201));
+  assert.equal(entropyCalls.length, callsBefore + 1);
+  const fresh = entropyCalls.at(-1);
+  assert.equal(fresh.size, 320 * 32);
+  assert.equal(refillKeys.length, 320);
+  assert.deepEqual(Buffer.concat(refillKeys.map((key) => Buffer.from(key, "hex"))), fresh.expected);
+  assert.notEqual(fresh.bytes.buffer, entropyCalls.at(-2).bytes.buffer);
+  assert.ok(fresh.bytes.every((byte) => byte === 0), "serialized refill material must be fully wiped");
+  assert.deepEqual(initialEntropy.bytes, initialEntropy.expected);
+  assert.equal(keyBatchExports.get("wailsHeartbeatKeyBatch")(201), initialBatchJson);
+}
+assert.equal(keyBatchTransport.destroySession(201), true);
+assert.ok(initialEntropy.bytes.every((byte) => byte === 0), "destroy must wipe the complete initial batch");
+assert.ok(batchSession.heartbeatKeyBatch.every((key) => key.every((byte) => byte === 0)));
+assert.deepEqual(secondEntropy.bytes, secondEntropy.expected, "another player's keys must survive");
+assert.equal(keyBatchTransport.destroySession(202), true);
+assert.ok(secondBatchSession.heartbeatKeyBatch.every((key) => key.every((byte) => byte === 0)));
+
 const baseRuntimeSettings = {
   EnableBans: true,
   BanIpAddress: false,
@@ -300,6 +363,22 @@ const serverPlaintext = await crypto.webcrypto.subtle.decrypt(
 const serverMessage = JSON.parse(decoder.decode(serverPlaintext));
 assert.equal(serverMessage.t, "heartbeat_challenge");
 assert.equal(serverMessage.b.nonce, "server-nonce");
+// Independently re-encrypt the exact produced plaintext with WebCrypto. This compares every
+// ciphertext/tag byte, including padded, unpadded, Unicode and multi-block messages on all lanes.
+const s2cEncryptKey = await crypto.webcrypto.subtle.importKey("raw", session.s2cKey, "AES-GCM", false, ["encrypt"]);
+for (const body of [{ nonce: "a" }, { text: "Grüße\\n🙂" }, { text: "x".repeat(4096) }]) {
+  for (let lane = 0; lane < 3; lane += 1) {
+    const frame = JSON.parse(transport.encryptServerFrame(session, "heartbeat_challenge", body, lane));
+    const iv = Buffer.from(frame.i, "base64");
+    const aad = encoder.encode(`2|${config.sessionId}|${config.epoch}|${frame.q}|${lane}`);
+    const options = { name: "AES-GCM", iv, additionalData: aad, tagLength: 128 };
+    const actual = Buffer.from(frame.c, "base64");
+    const plaintext = await crypto.webcrypto.subtle.decrypt(options, s2cKey, actual);
+    assert.deepEqual(JSON.parse(decoder.decode(plaintext)).b, body);
+    const expected = await crypto.webcrypto.subtle.encrypt(options, s2cEncryptKey, plaintext);
+    assert.deepEqual(actual, Buffer.from(expected));
+  }
+}
 assert.equal(
   transport.encryptServerFrame(
     session,

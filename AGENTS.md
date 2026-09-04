@@ -976,8 +976,14 @@ deployed/getestet.
   Core laufen kann. Ein abgelaufenes Delivery-Deadline setzt `deadlineExpired` und gibt die Queue
   frei, damit ein stummer Client den Worker nicht dauerhaft blockiert. Der kleine installierte Client-Bootstrap fragt ausschließlich den zentralen
   Broker in Wails ab; dieser liest und cached die manifest-deklarierten Lua-Dateien serverseitig.
-  Payloads werden erst nach offenem Protection-Gate und gültiger Wails-Session geliefert. Fehlt
-  die Bereitschaft, der erste Request oder der Load-ACK 60s,
+  Payloads werden erst nach offenem Protection-Gate und gültiger Wails-Session geliefert.
+  Chunk-Prüfsummen werden am privaten, unveränderlichen Datei-Snapshot geteilt und nur beim ersten
+  Senden berechnet, nicht erneut pro Spieler oder Wiederholung. Resource-Start/-Stop verwerfen
+  sie mit dem bestehenden Payload-Cache; Chunkgröße, ACK-Reihenfolge und Client-Prüfungen bleiben
+  unverändert. Ein Resource-Neustart beendet nur die alte Delivery: Chunk-, Resend- und
+  Ausführungs-ACK-Wartepfade prüfen ihre Identität erneut, sodass der gemeinsame Spieler-Worker
+  die übrige Queue und die neue Generation weiter abarbeitet.
+  Fehlt die Bereitschaft, der erste Request oder der Load-ACK 60s,
   folgt nur ein kontrollierter Reconnect-Kick, niemals ein Ban. Aktivieren und Deaktivieren nutzen
   denselben vollständigen FXServer-Neustart nach fünf Sekunden wie andere Manifeständerungen.
   Direkt vor dem Ausführen eines Payloads bestätigt der zentrale Wails-Broker dessen einmaligen
@@ -1607,9 +1613,20 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       außerhalb des Gates stehen).
       Bei aktiven Scopes lesen Begin/End den vorhandenen Native-Cache direkt; auch ein fehlendes
       Native-Paar bleibt als `false` gecacht. Tiefenzähler, Coroutine-Zuordnung und End-Latch ändern
-      sich nicht. Die installierte, nicht Luraph-virtualisierte `shared.lua` ersetzt Zeichen beim
+      sich nicht. Die installierte `shared.lua` ersetzt Zeichen beim
       Event-Tokenisieren ebenfalls mit einer `gsub`-Ersetzungstabelle statt einer Lua-Byte-Schleife;
       das Datenformat bleibt bytegleich und die Funktion liefert weiterhin genau einen Wert.
+      Der Legacy-Report-Wrapper hat wie `enabled` einen Agreement-Fastpath über seine fünf
+      Funktionszellen; der gewählte Report-Target bleibt vor dem Toggle-Aufruf lokal gebunden.
+      Serverseitige Heartbeat-Key-Batches verwenden je einen frischen CSPRNG-Puffer mit disjunkten
+      32-Byte-Sichten, die beim bisherigen Key-Wipe vollständig gelöscht werden. Der NUI-Evidence-
+      Uploader hält nur einen 32-KiB-Restpuffer; vollständige Recorder-Chunks werden bis zum ACK als
+      Sichten übertragen. Byte-Limit, Slice-Grenzen, Capture-Qualität und Übertragungsreihenfolge
+      bleiben gleich. Bei geänderter Config-Schlüsselmenge endet ein ungültiger Sortierplan sofort;
+      der Neuaufbau validiert weiterhin alle Schlüssel und liest die Werte frisch.
+      `shared.js` verwirft bereits gedrosselte Duplikate vor der Cfx-Export-Auflösung und verwendet
+      seinen privaten Observation-Eintrag erneut. Schlüssel, Zielspieler und Zeitgrenzen bleiben
+      unverändert; ein fehlender Export verbraucht weiterhin keinen Drossel-Slot.
    4. **Offen und noch nicht gemessen: `LPH_JIT_MAX` auf Detection-Bodies.** Der Satz „Bodies
       bleiben voll virtualisiert und ohne JIT" wurde für `executorDetection` und `aimBot` in der
       Hälfte aufgeweicht, die seine eigene Begründung trägt — der genannte Grund ist, dass ein Body

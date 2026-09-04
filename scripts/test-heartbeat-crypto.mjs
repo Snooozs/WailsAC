@@ -528,6 +528,81 @@ for (const [label, block, isServer] of [
   }
 }
 
+// A new key is not necessarily last in next/pairs order. The previous invalidation set plan=nil
+// and then dereferenced plan.lookup on the next key, killing a heartbeat instead of rebuilding.
+// Exercise every insertion position using the real iterator, and compare warm plans with fresh
+// tables. Nested policy tables need the same invalidation as the top-level detection config.
+function fingerprintMutationVector(fingerprintBlock, isServer) {
+  return runLua(`
+local Trusted = {
+    next = next, type = type, tostring = tostring,
+    table = { sort = table.sort }, string = { byte = string.byte, format = string.format },
+    detectionFingerprintKeyPlans = {},
+}
+local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
+local function LPH_JIT_MAX(fn) return fn end
+local function LPH_NO_VIRTUALIZE(...) return ... end
+${fingerprintBlock}
+local fingerprint = ${isServer ? "WailsSessionSecurityPrivate.detectionConfigFingerprint" : "detectionConfigFingerprint"}
+local function copy(value)
+    if type(value) ~= 'table' then return value end
+    local result = {}
+    for key, child in pairs(value) do result[key] = copy(child) end
+    return result
+end
+local checks, positions = 0, {}
+for targetIndex = 1, 2 do
+    for moved = 0, 4 do
+        local config, policy = {}, { List = {} }
+        local target = targetIndex == 1 and config or policy.List
+        for index = 1, 4 do target['Known' .. index] = true end
+        local first = fingerprint(config, policy)
+        target.Extra = true
+        for index = 1, moved do
+            local key = 'Known' .. index
+            target[key] = nil
+            target[key] = true
+        end
+        local position = 0
+        for key in pairs(target) do
+            position = position + 1
+            if key == 'Extra' then positions[position] = true end
+        end
+        local function assertFresh(previous)
+            local current = fingerprint(config, policy)
+            assert(current ~= nil and current ~= previous, 'live mutation must change fingerprint')
+            assert(current == fingerprint(copy(config), copy(policy)), 'warm plan must equal fresh walk')
+            checks = checks + 1
+            return current
+        end
+        local changed = assertFresh(first)
+        target.Extra = false
+        changed = assertFresh(changed)
+        target.Known2 = nil
+        changed = assertFresh(changed)
+        -- Same count, different membership, including more than one unknown key.
+        target.Known1, target.Known3 = nil, nil
+        target.ReplacementA, target.ReplacementB = true, false
+        changed = assertFresh(changed)
+        target.NewBeforeInvalid = true
+        target[true] = false
+        assert(fingerprint(config, policy) == nil, 'rebuild must still reject unsupported later keys')
+        checks = checks + 1
+    end
+end
+for position = 1, 5 do assert(positions[position], 'unreached enumeration position ' .. position) end
+return tostring(checks)
+`);
+}
+
+for (const [label, block, isServer] of [
+  ["client", clientFingerprintBlock, false],
+  ["server", serverFingerprintBlock, true],
+]) {
+  assert.equal(fingerprintMutationVector(block, isServer), "50",
+    `${label} fingerprint invalidation must cover all key positions without stale values`);
+}
+
 function serializeV9WithProductionLua() {
   const script = `
 local Trusted = {

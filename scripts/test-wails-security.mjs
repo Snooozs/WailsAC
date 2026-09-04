@@ -194,6 +194,66 @@ assert.match(
 );
 assert.doesNotMatch(serverDevLogFlushBlock, /table\.remove\(DEVLOG_STATE\.serverBuffer, 1\)/);
 
+const playerDevLogLookupBlock = blockBetween(
+  server,
+  "local function flushPlayerDevLogForSource(src)",
+  "local DEVLOG_FLUSH_INTERVAL_MS = 30000",
+);
+const playerDevLogLookupVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(playerDevLogLookupVm);
+const playerDevLogLookupVector = `
+  local DEVLOG_STATE = {
+    playerBufferCount = 0, playerBuffers = {}, playerLicenseBySource = {}, playerFlushInFlight = {},
+  }
+  local connected, delivered, identifierCalls, uploadedLicense = true, false, 0, nil
+  local currentLicense = 'license:old'
+  local scheduled = {}
+  local json = { encode = function() return '[]' end }
+  local function ingress() return { wailsIsConnected = function() return connected end } end
+  function GetPlayerIdentifierByType()
+    identifierCalls = identifierCalls + 1
+    return currentLicense
+  end
+  function CreateThread(callback) scheduled[#scheduled + 1] = callback end
+  local function callIngress(_, _, _, _, playerLicense)
+    uploadedLicense = playerLicense
+    return { ok = delivered }
+  end
+  ${playerDevLogFlushBlock}
+  ${playerDevLogLookupBlock}
+  for source = 1, 64 do flushPlayerDevLogForSource(source) end
+  assert(identifierCalls == 0 and #scheduled == 0, 'empty diagnostics must not probe every player')
+  local buffer = { playerLicense = 'license:old', playerName = 'Old', entries = { { message = 'pending' } } }
+  DEVLOG_STATE.playerBuffers['license:old'] = buffer
+  DEVLOG_STATE.playerLicenseBySource[12] = 'license:old'
+  DEVLOG_STATE.playerBufferCount = 1
+  flushPlayerDevLogForSource(12)
+  flushPlayerDevLogForSource(12)
+  assert(#scheduled == 1 and identifierCalls == 0, 'mapped live buffers still flush exactly once')
+  scheduled[1]()
+  assert(uploadedLicense == 'license:old' and #buffer.entries == 1 and DEVLOG_STATE.playerBufferCount == 1)
+  connected = false
+  flushPlayerDevLogForSource(12)
+  assert(#scheduled == 1, 'offline buffers must remain pending')
+  connected = true
+  DEVLOG_STATE.playerLicenseBySource[12] = nil -- playerDropped clears this binding
+  currentLicense = 'license:new'
+  flushPlayerDevLogForSource(12)
+  assert(#scheduled == 1 and identifierCalls == 1, 'a reused source must not flush another license')
+  currentLicense = 'license:old' -- the original player reconnects
+  delivered = true
+  flushPlayerDevLogForSource(12)
+  assert(#scheduled == 2 and identifierCalls == 2, 'a reconnect must resolve and flush its pending buffer')
+  scheduled[2]()
+  assert(DEVLOG_STATE.playerBufferCount == 0 and DEVLOG_STATE.playerBuffers['license:old'] == nil)
+  flushPlayerDevLogForSource(12)
+  assert(identifierCalls == 2 and #scheduled == 2, 'a drained buffer must return to the empty fast path')
+`;
+assert.equal(lauxlib.luaL_loadstring(playerDevLogLookupVm, to_luastring(playerDevLogLookupVector)), lua.LUA_OK);
+assert.equal(lua.lua_pcall(playerDevLogLookupVm, 0, 0, 0), lua.LUA_OK,
+  `player devlog lookup vector failed: ${lua.lua_tojsstring(playerDevLogLookupVm, -1)}`);
+lua.lua_close(playerDevLogLookupVm);
+
 for (const [label, overlay] of [
   ["admin message", blockBetween(nui, "// === WAILS PRIVATE ADMIN MESSAGE (browser) START ===", "// === WAILS PRIVATE ADMIN MESSAGE (browser) END ===")],
   ["ban notification", blockBetween(nui, "// === WAILS BAN/KICK NOTIFY (browser) START ===", "// === WAILS BAN/KICK NOTIFY (browser) END ===")],
@@ -7793,8 +7853,9 @@ assert.match(server, /secure transport ready for/);
 // AES-GCM transport carriers.
 assert.match(
   nodeTransport,
-  /heartbeatKeyBatch: Array\.from\(\{ length: HEARTBEAT_KEY_INITIAL_BATCH_SIZE \}, \(\) => nodeCrypto\.randomBytes\(32\)\)/,
+  /heartbeatKeyBatch: randomHeartbeatKeyBatch\(HEARTBEAT_KEY_INITIAL_BATCH_SIZE\)/,
 );
+assert.match(nodeTransport, /const bytes = nodeCrypto\.randomBytes\(count \* 32\)/);
 assert.match(nodeTransport, /registerPrivateExport\('wailsHeartbeatKeyBatch'/);
 assert.match(nodeTransport, /registerPrivateExport\('wailsHeartbeatKeyRefill'/);
 const nodeHeartbeatRefillBlock = blockBetween(
@@ -7802,7 +7863,7 @@ const nodeHeartbeatRefillBlock = blockBetween(
   "registerPrivateExport('wailsHeartbeatKeyRefill'",
   "registerPrivateExport('wailsTransportDestroySession'",
 );
-assert.match(nodeHeartbeatRefillBlock, /const fresh = Array\.from\(\{ length: HEARTBEAT_KEY_REFILL_BATCH_SIZE \}/);
+assert.match(nodeHeartbeatRefillBlock, /const fresh = randomHeartbeatKeyBatch\(HEARTBEAT_KEY_REFILL_BATCH_SIZE\)/);
 assert.match(nodeHeartbeatRefillBlock, /for \(const key of fresh\) key\.fill\(0\)/);
 assert.doesNotMatch(
   nodeHeartbeatRefillBlock,
@@ -11130,9 +11191,7 @@ const evidenceUploaderSource = blockBetween(
   "function createEvidenceStreamUploader(captureId)",
   "async function uploadEvidence(captureId)",
 );
-const evidenceUploadPackets = [];
-const evidenceUploaderLogs = [];
-const createEvidenceUploaderForTest = Function(
+const loadEvidenceUploaderForTest = Function(
   "EVIDENCE_UPLOAD_CHUNK_BYTES",
   "EVIDENCE_MAX_UPLOAD_BYTES",
   "EVIDENCE_ACK_WINDOW_CHUNKS",
@@ -11142,28 +11201,121 @@ const createEvidenceUploaderForTest = Function(
   "postEvidenceUpload",
   "waitForEvidenceServerAck",
   "evidenceLog",
-  `"use strict"; ${evidenceUploaderSource}; return createEvidenceStreamUploader;`,
-)(
-  4,
-  10,
-  1,
-  64,
-  true,
-  (bytes) => Buffer.from(bytes).toString("base64"),
-  async (packet) => evidenceUploadPackets.push(packet),
-  async () => {},
-  (...args) => evidenceUploaderLogs.push(args.join(" ")),
+  "Uint8Array",
+  `"use strict"; ${evidenceUploaderSource}; return {
+    create: createEvidenceStreamUploader,
+    disable: () => { gameplayProofEnabled = false; },
+  };`,
 );
-const evidenceUploader = createEvidenceUploaderForTest("1-2-3");
-assert.equal(await evidenceUploader.append(new Blob([new Uint8Array(6)])), true);
-assert.equal(await evidenceUploader.append(new Blob([new Uint8Array(5)])), false);
-assert.deepEqual(await evidenceUploader.finalize(), { totalChunks: 2, videoBytes: 6 });
+function evidenceUploaderHarness({ chunkBytes = 4, maxBytes = 64, post = async () => {}, ack = async () => {} } = {}) {
+  const packets = [], logs = [], buffers = [], acknowledgements = [];
+  let allocatedBytes = 0;
+  class TrackedBytes extends Uint8Array {
+    constructor(...args) {
+      super(...args);
+      buffers.push(this);
+      // ArrayBuffer/subarray views allocate no byte storage. Numeric lengths and slice() do.
+      if (typeof args[0] === "number" || ArrayBuffer.isView(args[0])) allocatedBytes += this.byteLength;
+    }
+  }
+  const runtime = loadEvidenceUploaderForTest(
+    chunkBytes, maxBytes, 1, 64, true,
+    (bytes) => Buffer.from(bytes).toString("base64"),
+    async (packet) => { packets.push(packet); await post(packet); },
+    async (captureId, target) => { acknowledgements.push(target); await ack(captureId, target); },
+    (...args) => logs.push(args.join(" ")),
+    TrackedBytes,
+  );
+  return {
+    uploader: runtime.create("1-2-3"), disable: runtime.disable, packets, logs, acknowledgements,
+    bytes: () => Buffer.concat(packets.map((packet) => Buffer.from(packet.chunkBase64, "base64"))),
+    assertWiped: () => assert.ok(buffers.every((bytes) => bytes.every((byte) => byte === 0))),
+    allocatedBytes: () => allocatedBytes,
+  };
+}
+const evidenceCap = evidenceUploaderHarness({ maxBytes: 10 });
+assert.equal(await evidenceCap.uploader.append(new Blob([Uint8Array.from([1, 2, 3, 4, 5, 6])])), true);
+assert.equal(await evidenceCap.uploader.append(new Blob([Uint8Array.from([7, 8, 9, 10, 11])])), false);
+assert.deepEqual(await evidenceCap.uploader.finalize(), { totalChunks: 2, videoBytes: 6 });
 assert.deepEqual(
-  evidenceUploadPackets.map((packet) => ({ chunkIndex: packet.chunkIndex, bytes: Buffer.from(packet.chunkBase64, "base64").length })),
+  evidenceCap.packets.map((packet) => ({ chunkIndex: packet.chunkIndex, bytes: Buffer.from(packet.chunkBase64, "base64").length })),
   [{ chunkIndex: 0, bytes: 4 }, { chunkIndex: 1, bytes: 2 }],
   "overflow handling must finalize only the complete recorder data accepted before the byte ceiling",
 );
-assert.ok(evidenceUploaderLogs.some((entry) => entry.includes("finalizing valid prefix")));
+assert.deepEqual(evidenceCap.bytes(), Buffer.from([1, 2, 3, 4, 5, 6]));
+assert.ok(evidenceCap.logs.some((entry) => entry.includes("finalizing valid prefix")));
+evidenceCap.assertWiped();
+let lateEvidenceReads = 0;
+const lateEvidenceBlob = { arrayBuffer() { lateEvidenceReads += 1; throw new Error("late read"); } };
+await assert.rejects(evidenceCap.uploader.append(lateEvidenceBlob), /evidence_uploader_closed/);
+await assert.rejects(evidenceCap.uploader.finalize(), /evidence_uploader_closed/);
+assert.equal(lateEvidenceReads, 0, "completed uploaders must not consume late recorder slices");
+
+// Recorder boundaries must never affect wire chunks or byte order, including an empty slice
+// between partial chunks. The final case measures buffer storage using realistic slice sizes.
+for (const lengths of [[0], [1], [4], [5], [2, 2], [2, 9, 1], [7, 0, 7], [1, 2, 3, 4, 5], [0, 4, 0, 4, 1],
+  [46750, 48123, 44901, 49417, 46875, 47113, 47789, 48221, 9831]]) {
+  const total = lengths.reduce((sum, length) => sum + length, 0);
+  const chunkBytes = total > 64 ? 32 * 1024 : 4;
+  const test = evidenceUploaderHarness({ chunkBytes, maxBytes: Math.max(64, total) });
+  const expected = Uint8Array.from({ length: total }, (_, index) => (index * 37 + 1) % 256);
+  let offset = 0;
+  for (const length of lengths) {
+    assert.equal(await test.uploader.append(new Blob([expected.subarray(offset, offset + length)])), true);
+    offset += length;
+  }
+  if (total === 0) {
+    await assert.rejects(test.uploader.finalize(), /evidence_clip_size_0/);
+  } else {
+    const totalChunks = Math.ceil(total / chunkBytes);
+    assert.deepEqual(await test.uploader.finalize(), { totalChunks, videoBytes: total });
+    assert.deepEqual(test.bytes(), Buffer.from(expected));
+    assert.deepEqual(test.packets.map((packet) => packet.chunkIndex), Array.from({ length: totalChunks }, (_, index) => index));
+    assert.deepEqual(test.acknowledgements, Array.from({ length: totalChunks }, (_, index) => index + 1));
+    assert.deepEqual(test.packets.map((packet) => Buffer.from(packet.chunkBase64, "base64").length),
+      Array.from({ length: totalChunks }, (_, index) => Math.min(chunkBytes, total - index * chunkBytes)));
+  }
+  assert.equal(test.allocatedBytes(), chunkBytes, "only one chunk-sized remainder buffer may be allocated");
+  test.assertWiped();
+}
+
+let unlockEvidenceAck, evidenceAckReached;
+const evidenceAckGate = new Promise((resolve) => { unlockEvidenceAck = resolve; });
+const evidenceAckEntered = new Promise((resolve) => { evidenceAckReached = resolve; });
+const blockedEvidence = evidenceUploaderHarness({ ack: async (_, target) => {
+  if (target === 1) { evidenceAckReached(); await evidenceAckGate; }
+} });
+const blockedEvidenceAppend = blockedEvidence.uploader.append(new Blob([Uint8Array.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10])]));
+await evidenceAckEntered;
+assert.equal(blockedEvidence.packets.length, 1, "chunk two must wait for the durable ACK for chunk one");
+await assert.rejects(blockedEvidence.uploader.append(lateEvidenceBlob), /evidence_uploader_busy/);
+await assert.rejects(blockedEvidence.uploader.finalize(), /evidence_uploader_busy/);
+assert.equal(lateEvidenceReads, 0, "reentrant calls must not read or overwrite the active byte buffers");
+unlockEvidenceAck();
+await blockedEvidenceAppend;
+assert.deepEqual(await blockedEvidence.uploader.finalize(), { totalChunks: 3, videoBytes: 10 });
+assert.deepEqual(blockedEvidence.bytes(), Buffer.from([1, 2, 3, 4, 5, 6, 7, 8, 9, 10]));
+blockedEvidence.assertWiped();
+
+// Failures must wipe both the previous remainder and incoming bytes, including failures that
+// occur after the transport accepted a chunk but before its durable server ACK.
+for (const phase of ["post", "ack", "read", "disabled", "finalize"]) {
+  const fail = async () => { throw new Error("evidence test failure"); };
+  const test = evidenceUploaderHarness({
+    post: phase === "post" || phase === "finalize" ? fail : undefined,
+    ack: phase === "ack" ? fail : undefined,
+  });
+  await test.uploader.append(new Blob([Uint8Array.from([11, 12])]));
+  if (phase === "disabled") test.disable();
+  const operation = phase === "finalize" ? test.uploader.finalize()
+    : test.uploader.append(phase === "read" ? { arrayBuffer: fail }
+      : new Blob([Uint8Array.from([13, 14, 15, 16, 17, 18])]));
+  await assert.rejects(operation, /evidence test failure|gameplay_proof_disabled/);
+  test.assertWiped();
+  await assert.rejects(test.uploader.append(lateEvidenceBlob), /evidence_uploader_closed/);
+  await assert.rejects(test.uploader.finalize(), /evidence_uploader_closed/);
+}
+assert.equal(lateEvidenceReads, 0);
 assert.doesNotMatch(nui, /canvasScreenshotBlob/);
 assert.doesNotMatch(nui, /screenshotBase64/);
 assert.doesNotMatch(server, /screenshotBase64/);

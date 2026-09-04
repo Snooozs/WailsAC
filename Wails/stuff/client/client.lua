@@ -7056,7 +7056,7 @@ local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPoli
             for key in Trusted.next, value do
                 if Trusted.type(key) ~= 'string' and Trusted.type(key) ~= 'number' then return nil end
                 count = count + 1
-                if plan.lookup[key] ~= true then plan = nil end
+                if plan.lookup[key] ~= true then plan = nil break end
             end
             if plan and count == plan.count then return plan.keys end
         end
@@ -11493,7 +11493,16 @@ end)
 
     local report = (function(authorityA, authorityB, authorityC, authorityD, authorityE)
         return function(name, reason)
-            local candidate, balance = authorityA, 1
+            local candidate = authorityA
+            if Trusted.type(candidate) == 'function'
+                and candidate == authorityB and candidate == authorityC
+                and candidate == authorityD and candidate == authorityE
+                and trustedBanPlayer == candidate
+            then
+                if not enabled(name) then return false end
+                return candidate(name, reason) == true
+            end
+            local balance = 1
             if authorityB == candidate then balance = balance + 1 else balance = balance - 1 end
             if balance == 0 then candidate, balance = authorityB, 1 end
             if authorityC == candidate then balance = balance + 1 else balance = balance - 1 end

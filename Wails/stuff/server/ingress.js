@@ -3059,6 +3059,12 @@ const WailsTransportV2 = (() => {
     const HEARTBEAT_KEY_INITIAL_BATCH_SIZE = 320;
     const HEARTBEAT_KEY_REFILL_BATCH_SIZE = 320;
 
+    function randomHeartbeatKeyBatch(count) {
+        // Disjoint views of fresh CSPRNG bytes; wiping every key also wipes the full batch.
+        const bytes = nodeCrypto.randomBytes(count * 32);
+        return Array.from({ length: count }, (_, index) => bytes.subarray(index * 32, (index + 1) * 32));
+    }
+
     function randomEventName(length) {
         let value = '';
         while (value.length < length) value += nodeCrypto.randomBytes(length).toString('hex');
@@ -3184,7 +3190,7 @@ const WailsTransportV2 = (() => {
             // sendClientInit re-fire (see wailsHeartbeatKeyBatch below) returns the same batch
             // instead of silently rotating it out from under an already-running heartbeat thread -
             // the same bug class server.lua's own comment on this describes for the old design.
-            heartbeatKeyBatch: Array.from({ length: HEARTBEAT_KEY_INITIAL_BATCH_SIZE }, () => nodeCrypto.randomBytes(32)),
+            heartbeatKeyBatch: randomHeartbeatKeyBatch(HEARTBEAT_KEY_INITIAL_BATCH_SIZE),
         };
         sessions.set(src, session);
         return session;
@@ -3308,8 +3314,7 @@ const WailsTransportV2 = (() => {
         if (plaintext.length > MAX_PLAINTEXT_BYTES) return null;
         const cipher = nodeCrypto.createCipheriv('aes-256-gcm', session.s2cKey, iv, { authTagLength: AUTH_TAG_BYTES });
         cipher.setAAD(aad);
-        const encrypted = Buffer.concat([cipher.update(plaintext), cipher.final()]);
-        const ciphertext = Buffer.concat([encrypted, cipher.getAuthTag()]);
+        const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
         if (ciphertext.length > MAX_CIPHERTEXT_BYTES) return null;
         const frameJson = JSON.stringify({
             v: PROTOCOL_VERSION,
@@ -3487,7 +3492,7 @@ const WailsTransportV2 = (() => {
     registerPrivateExport('wailsHeartbeatKeyRefill', (sourceValue) => {
         const session = sessions.get(Number(sourceValue));
         if (!session) return null;
-        const fresh = Array.from({ length: HEARTBEAT_KEY_REFILL_BATCH_SIZE }, () => nodeCrypto.randomBytes(32));
+        const fresh = randomHeartbeatKeyBatch(HEARTBEAT_KEY_REFILL_BATCH_SIZE);
         const payload = JSON.stringify(fresh.map((k) => k.toString('hex')));
         for (const key of fresh) key.fill(0);
         return payload;

@@ -882,7 +882,7 @@ WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(co
             for key in pairs(value) do
                 if type(key) ~= 'string' and type(key) ~= 'number' then return nil end
                 count = count + 1
-                if plan.lookup[key] ~= true then plan = nil end
+                if plan.lookup[key] ~= true then plan = nil break end
             end
             if plan and count == plan.count then return plan.keys end
         end
@@ -3698,6 +3698,7 @@ local function flushPlayerDevLogBuffer(playerLicense)
 end
 
 local function flushPlayerDevLogForSource(src)
+    if DEVLOG_STATE.playerBufferCount == 0 then return end
     local playerLicense = DEVLOG_STATE.playerLicenseBySource[tonumber(src)] or GetPlayerIdentifierByType(src, 'license')
     if type(playerLicense) == 'string' then flushPlayerDevLogBuffer(playerLicense) end
 end
@@ -11862,6 +11863,7 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                 )
                 local responseEvent = '__wails_clientloader:payload-chunk:' .. targetResource
                 while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+                    and state.delivered[targetResource] == delivery
                     and state.completed[targetResource] ~= true
                     and not WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(delivery)
                 do
@@ -11880,6 +11882,12 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                             break
                         end
                         delivery.ackedChunks[fileIndex] = delivery.ackedChunks[fileIndex] or {}
+                        -- Prepared files are shared, immutable server snapshots; cache only hashes.
+                        local chunkChecksums = entry.chunkChecksums
+                        if chunkChecksums == nil then
+                            chunkChecksums = {}
+                            entry.chunkChecksums = chunkChecksums
+                        end
                         for chunkIndex = 1, chunkCount do
                             if delivery.ackedChunks[fileIndex][chunkIndex] ~= true then
                                 local firstByte = (chunkIndex - 1) * broker.chunkBytes + 1
@@ -11887,6 +11895,11 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                                     firstByte,
                                     firstByte + broker.chunkBytes - 1
                                 )
+                                local chunkChecksum = chunkChecksums[chunkIndex]
+                                if chunkChecksum == nil then
+                                    chunkChecksum = WailsSessionSecurityPrivate.autoClientLoaderHash(chunkData)
+                                    chunkChecksums[chunkIndex] = chunkChecksum
+                                end
                                 TriggerClientEvent(
                                     responseEvent,
                                     targetId,
@@ -11898,14 +11911,14 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                                     chunkIndex,
                                     chunkCount,
                                     chunkData,
-                                    WailsSessionSecurityPrivate.autoClientLoaderHash(chunkData)
+                                    chunkChecksum
                                 )
                                 sent = sent + 1
                                 Wait(chunkDelayMs)
                                 if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(
                                     targetId,
                                     state
-                                ) then
+                                ) or state.delivered[targetResource] ~= delivery then
                                     break
                                 end
                             end
@@ -11913,7 +11926,7 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                         if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(
                             targetId,
                             state
-                        ) then
+                        ) or state.delivered[targetResource] ~= delivery then
                             break
                         end
                     end
@@ -11925,6 +11938,7 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                     local waited = 0
                     while waited < broker.resendMs
                         and WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+                        and state.delivered[targetResource] == delivery
                         and state.completed[targetResource] ~= true
                         and not WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(delivery)
                     do
@@ -11936,6 +11950,7 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                 -- that the payload executed, so the next resource cannot run before this one - which
                 -- is the whole point of preserving request order.
                 while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+                    and state.delivered[targetResource] == delivery
                     and state.completed[targetResource] ~= true
                     and delivery.deadlineExpired ~= true
                 do

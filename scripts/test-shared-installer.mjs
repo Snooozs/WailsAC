@@ -2032,6 +2032,137 @@ assert.equal(observations.shift().nativeName, "SetEntityCoords");
 assert.equal(runtime.CreateVehicle("adder"), "adder");
 assert.deepEqual(observations.shift(), { nativeName: "CreateVehicle", detail: "adder" });
 
+// Execute the complete installed JS runtime: throttled hooks must avoid Cfx export getters,
+// without moving missing-export failures into the original framework native's execution path.
+{
+  function observationRuntime({ isServer = false, withGameTimer = true } = {}) {
+    const state = {
+      now: 1000, nativeCalls: 0, wailsReads: 0, methodReads: 0, recordWrites: 0,
+      exportMode: "ready", timerThrows: false, timerError: new Error("timer failed"),
+      observations: [], records: new Map(),
+    };
+    class ObservationMap extends Map {
+      set(key, value) {
+        if (typeof key === "string" && key.includes("\0")) {
+          state.recordWrites += 1;
+          state.records.set(key, value);
+        }
+        return super.set(key, value);
+      }
+    }
+    const api = {
+      get ObserveInstalledAction() {
+        state.methodReads += 1;
+        if (state.exportMode === "getterThrows") throw new Error("export getter failed");
+        if (state.exportMode === "methodMissing") return undefined;
+        return function (...args) {
+          assert.equal(this, api, "ObserveInstalledAction must retain its Cfx export receiver");
+          if (state.exportMode === "callThrows") throw new Error("export call failed");
+          state.observations.push(args);
+        };
+      },
+    };
+    const readTimer = () => { if (state.timerThrows) throw state.timerError; return state.now; };
+    const runtime = {
+      Date: { now: readTimer }, Map: ObservationMap,
+      exports: { get Wails() {
+        state.wailsReads += 1;
+        if (state.exportMode === "wailsThrows") throw new Error("Wails getter failed");
+        return state.exportMode === "missing" ? undefined : api;
+      } },
+      ...(withGameTimer ? { GetGameTimer: readTimer } : {}),
+      IsDuplicityVersion: () => isServer,
+      PlayerId: () => 5, PlayerPedId: () => 12,
+      IsPedAPlayer: (ped) => ped === 12, NetworkGetEntityOwner: () => 42,
+      GetPlayerName: (playerId) => playerId === 42 ? "Player" : null,
+      SetEntityVisible(_ped, toggle) { state.nativeCalls += 1; return toggle; },
+      SetEntityCoords(...args) { state.nativeCalls += 1; return args[0]; },
+      CreateVehicle(model) { state.nativeCalls += 1; return model; },
+    };
+    runtime.globalThis = runtime;
+    vm.runInNewContext(sharedJs, runtime, { filename: sharedJsPath, timeout: 5000 });
+    return { state, runtime };
+  }
+
+  for (const isServer of [false, true]) {
+    const { state, runtime } = observationRuntime({ isServer });
+    for (let index = 0; index < 1000; index += 1) assert.equal(runtime.SetEntityVisible(12, true), true);
+    assert.deepEqual([state.wailsReads, state.methodReads, state.nativeCalls, state.observations.length], [1, 2, 1000, 1]);
+    assert.deepEqual(state.observations[0], isServer ? ["SetEntityVisible", 42, true] : ["SetEntityVisible", true]);
+    const record = state.records.get("appearance\0SetEntityVisible");
+    state.now = 1999; runtime.SetEntityVisible(12, true);
+    assert.equal(state.observations.length, 1, "persistent duplicates stay suppressed before 1000ms");
+    state.now = 2000; runtime.SetEntityVisible(12, true);
+    state.now = 2001; runtime.SetEntityVisible(12, false);
+    state.exportMode = "missing";
+    state.now = 2002; runtime.SetEntityVisible(12, true);
+    assert.deepEqual([record.at, record.detail], [2001, "boolean:false"], "a missing export must not consume the throttle slot");
+    state.exportMode = "ready"; runtime.SetEntityVisible(12, true);
+    state.now = 2; runtime.SetEntityVisible(12, true);
+    assert.equal(state.observations.length, 5, "boundary, changed detail, late export and clock rollback still report");
+    assert.equal(state.nativeCalls, 1006);
+    assert.equal(state.recordWrites, 1, "accepted updates reuse their one private observation record");
+    assert.equal(state.records.get("appearance\0SetEntityVisible"), record);
+
+    state.now = 3000; runtime.SetEntityCoords(12, 1, 2, 3);
+    state.now = 3249; runtime.SetEntityCoords(12, 1, 2, 3);
+    assert.equal(state.observations.length, 6);
+    state.now = 3250; runtime.SetEntityCoords(12, 1, 2, 3);
+    assert.equal(state.observations.length, 7, "ordinary observations keep their exact 250ms boundary");
+    runtime.CreateVehicle("adder"); runtime.CreateVehicle("adder");
+    assert.equal(state.observations.length, 9, "entity creation remains unthrottled");
+    assert.deepEqual(state.observations.slice(-2), [["CreateVehicle", "adder"], ["CreateVehicle", "adder"]]);
+    assert.deepEqual([...state.records.keys()], ["appearance\0SetEntityVisible", "movement\0SetEntityCoords"],
+      "this performance change must not alter client or server throttle keys");
+    const beforeNonPlayer = state.wailsReads;
+    runtime.SetEntityVisible(88, true);
+    assert.equal(state.wailsReads, beforeNonPlayer, "non-player targets must still bypass observation");
+    assert.equal(state.nativeCalls, 1012);
+  }
+
+  const fallback = observationRuntime({ withGameTimer: false });
+  fallback.runtime.SetEntityVisible(12, true);
+  fallback.state.now += 1000;
+  fallback.runtime.SetEntityVisible(12, true);
+  assert.equal(fallback.state.observations.length, 2, "Date.now remains the timer fallback");
+
+  const { state, runtime } = observationRuntime();
+  const unserializable = { toJSON() { throw new Error("toJSON failed"); } };
+  assert.equal(runtime.SetEntityVisible(12, unserializable), unserializable);
+  assert.equal(runtime.SetEntityVisible(12, unserializable), unserializable);
+  assert.equal(state.observations.length, 1, "failed JSON serialization retains its duplicate key and original native calls");
+  const writesBeforeFailure = state.recordWrites;
+  state.timerThrows = true;
+  for (const exportMode of ["missing", "methodMissing"]) {
+    state.exportMode = exportMode;
+    assert.equal(runtime.SetEntityVisible(12, true), true, "missing exports still suppress unusable timer errors");
+  }
+  assert.equal(state.nativeCalls, 4);
+  assert.equal(state.recordWrites, writesBeforeFailure);
+  state.exportMode = "ready";
+  assert.throws(() => runtime.SetEntityVisible(12, true), /timer failed/);
+  state.exportMode = "getterThrows";
+  assert.throws(() => runtime.SetEntityVisible(12, true), /export getter failed/);
+  state.exportMode = "wailsThrows";
+  assert.throws(() => runtime.SetEntityVisible(12, true), /Wails getter failed/);
+  assert.equal(state.nativeCalls, 4, "available-export timer failures and export getter failures remain visible");
+  state.exportMode = "ready";
+  state.timerError = undefined;
+  let undefinedTimerThrown = false;
+  try { runtime.SetEntityVisible(12, true); } catch (error) { undefinedTimerThrown = true; assert.equal(error, undefined); }
+  assert.equal(undefinedTimerThrown, true, "throw undefined must not be mistaken for a successful calculation");
+  state.timerThrows = false;
+  const unprintable = function () {};
+  unprintable[Symbol.toPrimitive] = () => { throw new Error("detail key failed"); };
+  state.exportMode = "missing";
+  assert.equal(runtime.SetEntityVisible(12, unprintable), unprintable);
+  state.exportMode = "ready";
+  assert.throws(() => runtime.SetEntityVisible(12, unprintable), /detail key failed/);
+  state.exportMode = "callThrows";
+  assert.equal(runtime.SetEntityVisible(12, true), true, "export invocation errors remain best-effort after the throttle commit");
+  assert.equal(state.nativeCalls, 6);
+}
+
 const lateObservations = [];
 const lateRuntime = {
   Date,

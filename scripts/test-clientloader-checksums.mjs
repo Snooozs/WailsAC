@@ -1,0 +1,298 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { lua, lauxlib, lualib, to_luastring } from "fengari";
+
+const server = readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8");
+function extract(start, end) {
+  const first = server.indexOf(start, server.indexOf("WailsSessionSecurityPrivate.autoClientLoaderBroker = {"));
+  const last = server.indexOf(end, first);
+  assert.ok(first >= 0 && last > first, start);
+  return server.slice(first, last);
+}
+const prepare = extract("WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function", "WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady = function");
+const acknowledgements = extract("WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount = function", "WailsSessionSecurityPrivate.sendAutoClientLoaderStatus = function");
+const worker = extract("WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function", "WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function");
+const lifecycle = extract("AddEventHandler('onResourceStop', function(stoppedResource)", "-- Compatibility exports remain");
+const stateFunctions = extract("WailsSessionSecurityPrivate.forgetAutoClientLoaderResource = function", "WailsSessionSecurityPrivate.failAutoClientLoaderPlayer = function");
+const deadline = extract("WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline = function", "WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount = function");
+// The cache lifetime follows private prepared files; changing chunk size would require another key.
+assert.equal((server.match(/\bchunkBytes\s*=/g) || []).length, 1);
+assert.match(server, /chunkBytes = 64 \* 1024/);
+assert.doesNotMatch(server, /\bentry\.fileCode\s*=(?!=)/);
+
+const vector = `
+local chunkBytes = 65536
+local broker = { chunkBytes = chunkBytes, maxChunksPerFile = 4096,
+  latentBps = 1048576, resendMs = 100, maxFiles = 1024, maxPayloadBytes = 209715200,
+  payloads = {}, players = {} }
+local WailsSessionSecurityPrivate = { autoClientLoaderBroker = broker }
+local private = WailsSessionSecurityPrivate
+local sources = {
+  ['large.lua'] = string.rep('abcdef', 21846),
+  ['exact.lua'] = string.rep('x', chunkBytes),
+  ['empty.lua'] = '',
+}
+local filenames = { 'large.lua', 'exact.lua', 'empty.lua' }
+local hashCalls, reads, sends, executionWaits, hashInputs = 0, 0, 0, 0, {}
+-- Instrument the unchanged checksum boundary, not an alternative production algorithm.
+local function checksum(value)
+  local result = 0
+  for index = 1, #value do result = (result * 31 + string.byte(value, index)) % 1000003 end
+  return result
+end
+private.autoClientLoaderHash = function(value)
+  hashCalls = hashCalls + 1
+  hashInputs[#hashInputs + 1] = value
+  return checksum(value)
+end
+private.isAutoClientLoaderResource = function(name) return name == 'fixture' end
+private.autoClientLoaderSafePath = function(name) return sources[name] ~= nil end
+local trustedPcall = pcall
+local function GetNumResourceMetadata() return #filenames end
+local function GetResourceMetadata(_, _, index) return filenames[index + 1] end
+local function trustedLoadResourceFile(_, name) reads = reads + 1; return sources[name] end
+${prepare}
+${acknowledgements}
+local handlers, threads = {}, {}
+local function AddEventHandler(name, fn) handlers[name] = fn end
+private.forgetAutoClientLoaderResource = function()
+  for _, state in pairs(broker.players) do state.current = false end
+end
+${lifecycle}
+private.autoClientLoaderStateCurrent = function(id, state)
+  return state.current and broker.players[id] == state
+end
+private.startAutoClientLoaderDeliveryDeadline = function() end
+private.failAutoClientLoaderPlayer = function() error('unexpected transfer failure') end
+local runningId
+local function CreateThread(fn) threads[#threads + 1] = { co = coroutine.create(fn) } end
+local function Wait(ms)
+  local state = broker.players[runningId]
+  if ms == 100 and private.autoClientLoaderAllChunksAcknowledged(state.delivered.fixture) then
+    assert(state.completed.fixture ~= true, 'execution wait must follow chunk delivery')
+    executionWaits = executionWaits + 1
+    state.completed.fixture = true
+  end
+  coroutine.yield(ms)
+end
+local function TriggerClientEvent(event, id, token, fileCount, fileIndex, fileName,
+  fileChecksum, chunkIndex, chunkCount, data, chunkChecksum)
+  sends = sends + 1
+  local state = broker.players[id]
+  local delivery = state.delivered.fixture
+  local entry = delivery.prepared.files[fileIndex]
+  assert(event == '__wails_clientloader:payload-chunk:fixture' and token == 'token-' .. id)
+  assert(fileCount == #filenames and fileName == entry.fileName and fileChecksum == entry.checksum)
+  assert(chunkCount == private.autoClientLoaderFileChunkCount(entry.fileCode))
+  assert(data == entry.fileCode:sub((chunkIndex - 1) * chunkBytes + 1, chunkIndex * chunkBytes))
+  assert(chunkChecksum == checksum(data), 'cached hash must cover exactly the sent bytes')
+  assert(type(chunkChecksum) == 'number')
+  local key = fileIndex .. ':' .. chunkIndex
+  state.attempts[key] = (state.attempts[key] or 0) + 1
+  if not (id == 1 and fileIndex == 1 and chunkIndex == 1 and state.attempts[key] == 1) then
+    delivery.ackedChunks[fileIndex][chunkIndex] = true
+  end
+end
+${worker}
+local function start(id, prepared)
+  local state = { current = true, transferQueue = { 'fixture' }, queuedResources = { fixture = true },
+    completed = {}, attempts = {}, delivered = { fixture = {
+      prepared = prepared, token = 'token-' .. id, ackedChunks = {} } } }
+  broker.players[id] = state
+  private.startAutoClientLoaderTransferWorker(id, state)
+  threads[#threads].id = id
+  return state
+end
+local function drain()
+  for tick = 1, 200 do
+    local alive = false
+    for _, thread in ipairs(threads) do
+      if coroutine.status(thread.co) ~= 'dead' then
+        alive = true
+        runningId = thread.id
+        local ok, message = coroutine.resume(thread.co)
+        assert(ok, message)
+      end
+    end
+    if not alive then threads = {}; return end
+  end
+  error('transfer did not drain')
+end
+local prepared = assert(private.prepareAutoClientLoaderPayload('fixture'))
+assert(hashCalls == 3 and reads == 3)
+local first, second = start(1, prepared), start(2, private.prepareAutoClientLoaderPayload('fixture'))
+assert(first.delivered.fixture.prepared == second.delivered.fixture.prepared)
+drain()
+assert(hashCalls == 8 and reads == 3, 'three file hashes plus five unique chunk hashes, not per player/resend')
+assert(sends == 11 and executionWaits == 2)
+assert(first.attempts['1:1'] == 2 and second.attempts['1:1'] == 1)
+assert(first.completed.fixture and second.completed.fixture)
+assert(not first.transferWorkerRunning and not second.transferWorkerRunning)
+assert(prepared.files[3].chunkChecksums[1] == 0, 'zero checksum must be a cache hit')
+start(3, prepared)
+drain()
+assert(hashCalls == 8 and sends == 16)
+
+-- Execute the production stop/start handlers: the same resource name must not retain old hashes.
+handlers.onResourceStop('fixture')
+assert(broker.payloads.fixture == nil)
+sources['large.lua'] = string.rep('q', chunkBytes + 7)
+local fresh = assert(private.prepareAutoClientLoaderPayload('fixture'))
+assert(fresh ~= prepared and fresh.files[1].chunkChecksums == nil)
+start(4, fresh)
+drain()
+assert(hashCalls == 15 and sends == 20, 'new generation needs three file hashes and four chunk hashes')
+handlers.onResourceStart('fixture')
+assert(broker.payloads.fixture == nil)
+local restarted = assert(private.prepareAutoClientLoaderPayload('fixture'))
+assert(restarted ~= fresh and restarted.files[1].chunkChecksums == nil)
+start(5, restarted)
+drain()
+assert(hashCalls == 22 and sends == 24 and executionWaits == 5)
+return 'PASS'
+`;
+const state = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(state);
+try {
+  const status = lauxlib.luaL_dostring(state, to_luastring(vector));
+  assert.equal(status, lua.LUA_OK, lua.lua_tojsstring(state, -1));
+} finally {
+  lua.lua_close(state);
+}
+console.log("Clientloader checksum cache: shared players, retransmit, empty/tail chunks, execution ACK and restart invalidation passed.");
+
+const restartVector = `
+for _, phase in ipairs({ 'chunk', 'resend', 'execution' }) do
+  local broker = { chunkBytes = 65536, latentBps = 1048576, maxChunksPerFile = 4096,
+    resendMs = 100, timeoutMs = 80000, maxFiles = 1024, maxPayloadBytes = 209715200,
+    players = {}, payloads = {} }
+  local WailsSessionSecurityPrivate = { autoClientLoaderBroker = broker }
+  local private = WailsSessionSecurityPrivate
+  local sources = { fixture = { string.rep('a', 65543), 'old tail' }, other = { 'other bytes' } }
+  local filenames = { 'main.lua', 'tail.lua' }
+  local hashCalls, reads = 0, 0
+  local function checksum(value)
+    return #value * 31 + (string.byte(value, 1) or 0) + (string.byte(value, -1) or 0)
+  end
+  private.autoClientLoaderHash = function(value) hashCalls = hashCalls + 1; return checksum(value) end
+  private.isAutoClientLoaderResource = function(name) return sources[name] ~= nil end
+  private.autoClientLoaderSafePath = function(name) return name == filenames[1] or name == filenames[2] end
+  local trustedPcall = pcall
+  local function GetNumResourceMetadata(name) return #sources[name] end
+  local function GetResourceMetadata(_, _, index) return filenames[index + 1] end
+  local function trustedLoadResourceFile(name, file)
+    reads = reads + 1
+    return sources[name][file == filenames[1] and 1 or 2]
+  end
+  local handlers, threads, sent, deliveries, restarted = {}, {}, {}, {}, false
+  local function AddEventHandler(name, fn) handlers[name] = fn end
+  local function GetPlayerName() return 'fixture player' end
+  local function GetGameTimer() return 1 end
+  local function CreateThread(fn) threads[#threads + 1] = coroutine.create(fn) end
+  local function Wait(ms) coroutine.yield(ms) end
+  private.failAutoClientLoaderPlayer = function() error('unexpected transfer failure: ' .. phase) end
+  ${prepare}
+  ${acknowledgements}
+  ${stateFunctions}
+  ${deadline}
+  ${lifecycle}
+  local activeToken
+  local function TriggerClientEvent(...)
+    assert(select('#', ...) == 11, 'cache fields must never enter the wire payload')
+    local event, id, token, fileCount, fileIndex, fileName,
+      fileChecksum, chunkIndex, chunkCount, data, chunkChecksum = ...
+    assert(not restarted or token ~= 'old', 'invalidated delivery sent another chunk: ' .. phase)
+    local delivery = deliveries[token]
+    local resource = token == 'other' and 'other' or 'fixture'
+    local entry = delivery.prepared.files[fileIndex]
+    assert(event == '__wails_clientloader:payload-chunk:' .. resource and id == 1)
+    assert(fileCount == #delivery.prepared.files and fileName == entry.fileName)
+    assert(fileChecksum == entry.checksum and chunkChecksum == checksum(data))
+    assert(chunkCount == private.autoClientLoaderFileChunkCount(entry.fileCode))
+    assert(data == entry.fileCode:sub((chunkIndex - 1) * broker.chunkBytes + 1, chunkIndex * broker.chunkBytes))
+    sent[#sent + 1] = token
+    activeToken = token
+    if token ~= 'old' or phase == 'execution' then
+      delivery.ackedChunks[fileIndex][chunkIndex] = true
+    end
+  end
+  ${worker}
+  local prepared = assert(private.prepareAutoClientLoaderPayload('fixture'))
+  local otherPrepared = assert(private.prepareAutoClientLoaderPayload('other'))
+  local oldDelivery = { token = 'old', prepared = prepared, ackedChunks = {} }
+  local otherDelivery = { token = 'other', prepared = otherPrepared, ackedChunks = {} }
+  deliveries.old, deliveries.other = oldDelivery, otherDelivery
+  local state = { expected = { fixture = true, other = true }, completed = {},
+    requested = { fixture = true, other = true }, delivered = { fixture = oldDelivery, other = otherDelivery },
+    queuedResources = { fixture = true, other = true }, transferQueue = { 'fixture', 'other' } }
+  broker.players[1] = state
+  private.startAutoClientLoaderTransferWorker(1, state)
+  local transfer = threads[1]
+  local wantedWait = phase == 'chunk' and 63 or phase == 'resend' and 50 or 100
+  local found = false
+  for step = 1, 20 do
+    local ok, wait = coroutine.resume(transfer)
+    assert(ok, wait)
+    if wait == wantedWait then found = true; break end
+  end
+  assert(found, 'could not reach requested restart phase: ' .. phase)
+  assert(#threads == 2 and oldDelivery.transferStarted == true)
+  assert(#sent == (phase == 'chunk' and 1 or 3))
+  local oldDeadline = threads[2]
+  local oldHashCalls, oldReads, oldSends = hashCalls, reads, #sent
+  handlers.onResourceStop('fixture')
+  handlers.onResourceStart('fixture')
+  restarted = true
+  assert(private.autoClientLoaderStateCurrent(1, state), 'restart must retain the shared player worker')
+  assert(state.delivered.fixture == nil and broker.payloads.fixture == nil)
+  assert(state.delivered.other == otherDelivery and broker.payloads.other == otherPrepared)
+  sources.fixture = { string.rep('q', 65545), 'new tail bytes' }
+  local fresh = assert(private.prepareAutoClientLoaderPayload('fixture'))
+  assert(fresh ~= prepared and fresh.files[1].chunkChecksums == nil)
+  local replacement = { token = 'new', prepared = fresh, ackedChunks = {} }
+  deliveries.new, state.delivered.fixture = replacement, replacement
+  state.queuedResources.fixture = true
+  state.transferQueue[#state.transferQueue + 1] = 'fixture'
+  private.startAutoClientLoaderTransferWorker(1, state)
+  assert(#threads == 2, 'existing queue worker must resume, not create a parallel worker')
+  assert(coroutine.resume(oldDeadline))
+  assert(coroutine.resume(oldDeadline))
+  assert(coroutine.status(oldDeadline) == 'dead' and oldDelivery.deadlineExpired ~= true)
+  for step = 1, 30 do
+    if coroutine.status(transfer) == 'dead' then break end
+    local ok, wait = coroutine.resume(transfer)
+    assert(ok, wait)
+    assert(wait ~= 50, 'invalidated delivery must not keep its resend wait: ' .. phase)
+    if wait == 100 then
+      assert(activeToken ~= 'old', 'invalidated delivery kept its execution wait: ' .. phase)
+      local resource = activeToken == 'other' and 'other' or 'fixture'
+      assert(private.autoClientLoaderAllChunksAcknowledged(state.delivered[resource]))
+      state.completed[resource], state.delivered[resource] = true, nil
+    end
+  end
+  assert(coroutine.status(transfer) == 'dead' and state.transferWorkerRunning == false)
+  assert(state.completed.fixture and state.completed.other and #state.transferQueue == 0)
+  assert(#sent == oldSends + 4 and sent[oldSends + 1] == 'other')
+  assert(sent[oldSends + 2] == 'new' and sent[#sent] == 'new')
+  assert(hashCalls == oldHashCalls + 6 and reads == oldReads + 2,
+    'fresh snapshot requires two file hashes and three chunk hashes; unrelated payload needs one chunk hash')
+  assert(fresh.files[1].chunkChecksums[1] == checksum(sources.fixture[1]:sub(1, broker.chunkBytes)))
+  assert(fresh.files[1].chunkChecksums[2] == checksum(sources.fixture[1]:sub(broker.chunkBytes + 1)))
+  assert(prepared.files[1].chunkChecksums[1] ~= fresh.files[1].chunkChecksums[1])
+  for index = 3, #threads do
+    assert(coroutine.resume(threads[index]))
+    assert(coroutine.resume(threads[index]))
+    assert(coroutine.status(threads[index]) == 'dead', 'completed delivery deadline must exit')
+  end
+end
+return 'PASS'
+`;
+const restartState = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(restartState);
+try {
+  const status = lauxlib.luaL_dostring(restartState, to_luastring(restartVector));
+  assert.equal(status, lua.LUA_OK, lua.lua_tojsstring(restartState, -1));
+} finally {
+  lua.lua_close(restartState);
+}
+console.log("Clientloader in-flight restart: production lifecycle/deadlines, chunk/resend/execution waits, fresh hashes and unrelated queue order passed.");
