@@ -1452,11 +1452,13 @@ assert.deepEqual(
 // An invited dashboard member must never turn a normal permission into control of the FXServer or
 // mint a stronger member role. Both operations are owner/platform-admin-only trust boundaries.
 assert.match(licenseAccess, /export async function getLicenseForOwnerOrPlatformAdmin\(/);
+assert.match(licenseAccess, /export async function getLicenseForExplicitPlatformAdminMembership\(/);
 assert.match(consoleRoute, /getLicenseForOwnerOrPlatformAdmin\(req\.params\.id, req\.user!\)/);
 assert.doesNotMatch(consoleRoute, /getLicenseForPermission\(req\.params\.id, req\.user!, "RUN_COMMANDS"\)/);
 assert.match(membersRoute, /const PERMISSION_VALUES = \["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION"\] as const/);
 assert.doesNotMatch(membersRoute, /getLicenseForPermission\(/);
 assert.match(membersRoute, /getLicenseForOwnerOrPlatformAdmin\(/);
+assert.match(membersRoute, /getLicenseForExplicitPlatformAdminMembership\(/);
 const sharedPermissionType = sharedTypes.match(/export type Permission = ([^;]+);/)?.[1] ?? "";
 const databasePermissionEnum = blockBetween(databaseSchema, "enum Permission {", "model Member {");
 const adminPermissionOptions = blockBetween(adminsPage, "const PERMISSION_OPTIONS", "const DELEGATABLE_PERMISSIONS");

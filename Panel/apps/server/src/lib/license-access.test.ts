@@ -14,6 +14,7 @@ const { dbMock } = vi.hoisted(() => ({
 vi.mock("@wails/database", () => ({ db: dbMock }));
 
 import {
+  getLicenseForExplicitPlatformAdminMembership,
   getLicenseForPermission,
   getOwnedLicense,
   getRealtimeLicenseAccess,
@@ -154,6 +155,41 @@ describe("realtime license access snapshots", () => {
     } as never;
 
     await expect(getLicenseForPermission("license-1", admin, "VIEW_LOGS")).resolves.toBeNull();
+  });
+
+  it("limits explicit membership management to assigned platform staff", async () => {
+    dbMock.user.findUnique.mockResolvedValue({ isAdmin: true, isBanned: false });
+    dbMock.account.findMany.mockResolvedValue([{ accountId: "discord-admin-1" }]);
+    dbMock.license.findFirst.mockResolvedValue({ id: "license-1" });
+    const admin = {
+      id: "admin-1",
+      username: "admin",
+      email: "admin@example.test",
+      isAdmin: true,
+    } as never;
+
+    await expect(getLicenseForExplicitPlatformAdminMembership("license-1", admin))
+      .resolves.toEqual({ id: "license-1" });
+    expect(dbMock.license.findFirst).toHaveBeenCalledWith({
+      where: {
+        id: "license-1",
+        members: {
+          some: {
+            OR: [
+              { userId: "admin-1" },
+              { discordId: { in: ["discord-admin-1"] } },
+            ],
+            permissions: { isEmpty: false },
+          },
+        },
+      },
+    });
+  });
+
+  it("never treats an ordinary membership as membership-management authority", async () => {
+    await expect(getLicenseForExplicitPlatformAdminMembership("license-1", member))
+      .resolves.toBeNull();
+    expect(dbMock.license.findFirst).not.toHaveBeenCalled();
   });
 
   it("fails closed for a banned account before resolving license access", async () => {

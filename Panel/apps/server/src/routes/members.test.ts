@@ -2,7 +2,7 @@ import type { Server } from "node:http";
 import express from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { dbMock, getLicenseMock, getLicenseForPermissionMock, lookupDiscordGuildUserMock, lookupDiscordUserMock } = vi.hoisted(() => ({
+const { dbMock, getLicenseMock, getExplicitStaffLicenseMock, lookupDiscordGuildUserMock, lookupDiscordUserMock } = vi.hoisted(() => ({
   dbMock: {
     member: {
       findMany: vi.fn(),
@@ -15,14 +15,14 @@ const { dbMock, getLicenseMock, getLicenseForPermissionMock, lookupDiscordGuildU
     account: { findFirst: vi.fn() },
   },
   getLicenseMock: vi.fn(),
-  getLicenseForPermissionMock: vi.fn(),
+  getExplicitStaffLicenseMock: vi.fn(),
   lookupDiscordGuildUserMock: vi.fn(),
   lookupDiscordUserMock: vi.fn(),
 }));
 
 vi.mock("../lib/license-access.js", () => ({
+  getLicenseForExplicitPlatformAdminMembership: getExplicitStaffLicenseMock,
   getLicenseForOwnerOrPlatformAdmin: getLicenseMock,
-  getLicenseForPermission: getLicenseForPermissionMock,
 }));
 vi.mock("../lib/discord.js", () => ({
   lookupDiscordGuildUser: lookupDiscordGuildUserMock,
@@ -88,19 +88,19 @@ describe("Discord member lookup scope", () => {
   });
 
   it("lets platform staff with explicit server permissions use the lookup", async () => {
-    getLicenseForPermissionMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
+    getLicenseMock.mockResolvedValue(null);
+    getExplicitStaffLicenseMock.mockResolvedValue({ id: "license-1", ownerId: "owner-1" });
 
     const response = await fetch(
       `${await startServer(true)}/licenses/license-1/discord/lookup?query=1263091979307454496`,
     );
 
     expect(response.status).toBe(200);
-    expect(getLicenseForPermissionMock).toHaveBeenCalledWith(
+    expect(getExplicitStaffLicenseMock).toHaveBeenCalledWith(
       "license-1",
       expect.objectContaining({ id: "user-1", isAdmin: true }),
-      "ANY",
     );
-    expect(getLicenseMock).not.toHaveBeenCalled();
+    expect(getLicenseMock).toHaveBeenCalled();
   });
 
   it("looks up a linked Wails account locally before calling Discord", async () => {

@@ -1,7 +1,10 @@
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { db, type Permission as DbPermission } from "@wails/database";
-import { getLicenseForOwnerOrPlatformAdmin, getLicenseForPermission } from "../lib/license-access.js";
+import {
+  getLicenseForExplicitPlatformAdminMembership,
+  getLicenseForOwnerOrPlatformAdmin,
+} from "../lib/license-access.js";
 import { lookupDiscordGuildUser, lookupDiscordUser, type DiscordUserPreview } from "../lib/discord.js";
 import { serializeMember } from "../serialize.js";
 
@@ -54,10 +57,9 @@ async function getLicenseForMembershipManagement(
   licenseId: string,
   user: NonNullable<Request["user"]>,
 ) {
-  // Platform staff still need explicit server access: either a membership with at least one
-  // permission or a temporary access window. Admin status alone never exposes a customer server.
-  if (user.isAdmin) return getLicenseForPermission(licenseId, user, "ANY");
-  return getLicenseForOwnerOrPlatformAdmin(licenseId, user);
+  const privilegedLicense = await getLicenseForOwnerOrPlatformAdmin(licenseId, user);
+  if (privilegedLicense || !user.isAdmin) return privilegedLicense;
+  return getLicenseForExplicitPlatformAdminMembership(licenseId, user);
 }
 
 function discordLookupFailure(res: Response, error: unknown): void {

@@ -98,6 +98,35 @@ export async function getLicenseForOwnerOrPlatformAdmin(
   });
 }
 
+/** Membership management stays non-delegable, but explicitly assigned platform staff may use it
+ * without opening a second temporary access window. Platform-admin status alone is insufficient. */
+export async function getLicenseForExplicitPlatformAdminMembership(
+  licenseId: string,
+  user: NonNullable<Request["user"]>,
+) {
+  if (!user.isAdmin) return null;
+  const securityState = await db.user.findUnique({
+    where: { id: user.id },
+    select: { isAdmin: true, isBanned: true },
+  });
+  if (!securityState?.isAdmin || securityState.isBanned) return null;
+  const discordIds = await resolveDiscordIds(user.id);
+  return db.license.findFirst({
+    where: {
+      id: licenseId,
+      members: {
+        some: {
+          OR: [
+            { userId: user.id },
+            ...(discordIds.length > 0 ? [{ discordId: { in: discordIds } }] : []),
+          ],
+          permissions: { isEmpty: false },
+        },
+      },
+    },
+  });
+}
+
 /** Returns a license for its owner, a member holding the requested permission, or a platform
  * admin with an active temporary access window. Admin status alone never bypasses this gate. */
 export async function getLicenseForPermission(
