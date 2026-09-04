@@ -11779,21 +11779,30 @@ const publicInstalledObservation = blockBetween(
 assert.match(publicInstalledObservation, /bounded telemetry/);
 assert.doesNotMatch(publicInstalledObservation, /grantPlayerAction\(|recordInstalledPersistentState\(|recordInstalledEntityIntent\(/);
 // The only thing a client observation may do is record a bounded witness. It still creates no
-// grant, intent or persistent state. Exactly two witnesses exist and each is narrowly keyed:
-// movement by category, appearance by the single native SetPlayerModel.
+// grant, intent or persistent state. Exactly three witnesses exist and each is narrowly keyed:
+// movement by category, appearance by the single native SetPlayerModel, weapon by the single
+// native GiveWeaponToPed. The trailing `end` is part of the last pin on purpose - it is what makes
+// this an exhaustive list rather than a list of the branches someone remembered to pin.
 assert.match(
   publicInstalledObservation,
   /if action == 'movement' then\s*WailsSessionSecurityPrivate\.recordClientMovementWitness\(src, originResource\)/,
 );
 assert.match(
   publicInstalledObservation,
-  /elseif nativeName == 'SetPlayerModel' then[\s\S]*WailsSessionSecurityPrivate\.recordClientAppearanceWitness\(src, originResource\)\s*end/,
+  /elseif nativeName == 'SetPlayerModel' then[\s\S]*WailsSessionSecurityPrivate\.recordClientAppearanceWitness\(src, originResource\)/,
+);
+assert.match(
+  publicInstalledObservation,
+  /elseif nativeName == 'GiveWeaponToPed' then[\s\S]*WailsSessionSecurityPrivate\.recordClientWeaponWitness\(src, originResource, detail\)\s*end/,
 );
 // The quiet failure mode is widening this to `action == 'appearance'`: SetEntityVisible,
 // SetEntityAlpha, ResetEntityAlpha, SetPedCanRagdoll and both plate setters share that category
 // and ordinary framework code calls them constantly, which would turn a narrow ped-model escape
 // into a steady witness supply for anything running inside an instrumented resource.
 assert.doesNotMatch(publicInstalledObservation, /action == 'appearance'/);
+// Same failure mode, same reason, for the weapon witness: AddAmmoToPed, AddPedAmmo, SetPedAmmo,
+// SetAmmoInClip and RefillAmmoInstantly all share the `weapon` category and run constantly.
+assert.doesNotMatch(publicInstalledObservation, /action == 'weapon'/);
 assert.match(
   publicInstalledObservation,
   /matchesCurrentPublicSession\([\s\S]*allowRequest\(src, 'installed'\)[\s\S]*isInstalledIntegrationResource\(originResource\)[\s\S]*recordClientMovementWitness/,

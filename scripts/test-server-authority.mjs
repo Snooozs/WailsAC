@@ -405,6 +405,76 @@ assert.equal(
   `client movement witness vector failed: ${lua.lua_tojsstring(witnessVm, -1)}`,
 );
 
+// The client weapon witness. It is deliberately weaker than the two above - it issues a persistent
+// attribution rather than suppressing one adjudication - so what the vector pins is the shape that
+// keeps it from being worse than that: the exact native, a bounded claim, a rolling budget, and an
+// epoch that a reconnect invalidates.
+//
+// Keyed on the native, not on its category: AddAmmoToPed and friends share `weapon` and are called
+// continuously by ordinary framework code, so a category-wide mint would be a standing supply.
+assert.match(
+  server,
+  /elseif nativeName == 'GiveWeaponToPed' then\s*\n(?:\s*--[^\n]*\n)*\s*WailsSessionSecurityPrivate\.recordClientWeaponWitness\(src, originResource, detail\)/,
+);
+assert.match(server, /WailsSessionSecurityPrivate\.clientWeaponWitnessBudget = 6\b/);
+assert.match(server, /WailsSessionSecurityPrivate\.clientWeaponWitnessWindowMs = 60000\b/);
+const weaponWitnessSource = server.slice(
+  server.indexOf("function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originResource, detail)"),
+  server.indexOf("function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)"),
+);
+assert.ok(weaponWitnessSource.length > 0, "the weapon witness must stay greppable");
+const weaponVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(weaponVm);
+const weaponVector = `
+  local now = 0
+  function GetGameTimer() return now end
+  function logPlayerDev() end
+  local pushed = {}
+  WailsSessionSecurityPrivate = {
+    clientWeaponWitnesses = {}, clientWeaponWitnessBudget = 6, clientWeaponWitnessWindowMs = 60000,
+    connectionEpochs = { [1] = 7 }, timerModulus = 4294967296,
+    timerElapsed = function(a, b) return (a - b) % 4294967296 end,
+    pushInstalledWeaponUpdate = function(target, nativeName, detail, resource)
+      pushed[#pushed + 1] = { target = target, nativeName = nativeName, detail = detail, resource = resource }
+      return true
+    end,
+  }
+${weaponWitnessSource}
+  local P = WailsSessionSecurityPrivate
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', 'WEAPON_PISTOL') == true)
+  assert(#pushed == 1 and pushed[1].nativeName == 'GiveWeaponToPed', 'a weapon observation must issue the attribution')
+  assert(pushed[1].detail == 'WEAPON_PISTOL' and pushed[1].resource == 'qb-weapons')
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', 453432689) == true, 'a raw hash is a valid claim')
+  -- A malformed claim must be refused before it reaches the client, and must not spend budget.
+  local spentBefore = P.clientWeaponWitnesses[1].spent
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', {}) == false, 'a table is not a weapon')
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', 0/0) == false, 'NaN is not a weapon')
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', 1.5) == false, 'a fractional hash is not a weapon')
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', 4294967296) == false, 'an out-of-range hash is refused')
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', string.rep('a', 97)) == false, 'an unbounded name is refused')
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', 'WEAPON\\nPISTOL') == false, 'framing bytes are refused')
+  assert(P.clientWeaponWitnesses[1].spent == spentBefore, 'a refused claim must not spend budget')
+  for index = 3, 6 do
+    assert(P.recordClientWeaponWitness(1, 'qb-weapons', 'WEAPON_' .. index) == true, 'claim ' .. index .. ' is inside the budget')
+  end
+  local pushedAtBudget = #pushed
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', 'WEAPON_RPG') == false, 'an exhausted budget must fail closed')
+  assert(#pushed == pushedAtBudget, 'a refused claim must not reach the client')
+  now = now + 60001
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', 'WEAPON_RPG') == true, 'the budget window must roll over')
+  P.connectionEpochs[1] = 8
+  assert(P.clientWeaponWitnesses[1].connectionEpoch == 7)
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', 'WEAPON_PISTOL') == true)
+  assert(P.clientWeaponWitnesses[1].spent == 1, 'a reconnect must start a fresh budget')
+  assert(P.recordClientWeaponWitness(2, 'qb-weapons', 'WEAPON_PISTOL') == false, 'an unknown player must be rejected')
+`;
+assert.equal(lauxlib.luaL_loadstring(weaponVm, to_luastring(weaponVector)), 0);
+assert.equal(
+  lua.lua_pcall(weaponVm, 0, 0, 0),
+  0,
+  `client weapon witness vector failed: ${lua.lua_tojsstring(weaponVm, -1)}`,
+);
+
 assert.match(ingressHandlers, /serverMatch \|\| clientMatchCount >= 2/);
 assert.match(ingressHandlers, /banIdentifierAlias\.upsert/);
 

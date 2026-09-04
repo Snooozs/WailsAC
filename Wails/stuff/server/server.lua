@@ -1877,6 +1877,77 @@ function WailsSessionSecurityPrivate.consumeClientAppearanceWitness(target)
     ))
     return true
 end
+-- Weapon counterpart, and the one that differs in kind from the two above - read this before
+-- touching the budget, because the budget is not what makes it safe.
+--
+-- Structural reason it has to exist: AntiWeaponSpawner's inventory lane bans a weapon nobody can
+-- be shown to have granted, and the only attribution it has is the server-side ObserveInstalledAction
+-- path. Frameworks that hand out weapons client-side - QBCore's inventory/weapon resources, parts of
+-- ESX - never reach that path, so every weapon they give is unattributed by construction and the
+-- lane banned honest players for owning their own loadout.
+--
+-- What is different: a movement or appearance witness suppresses exactly one adjudication and then
+-- is gone, so a forged one buys a single hop. This one issues the same persistent attribution the
+-- server-side export issues, because the weapon stays owned - a time-boxed attribution would simply
+-- move the false ban to the moment it expired. The budget therefore bounds spam, NOT a determined
+-- attacker: anyone who can send this event names one weapon hash and keeps it. Treat the inventory
+-- lane as advisory from here on; it still catches every menu that does not emit the event, which is
+-- what it caught before, and it no longer bans players for their own loadout.
+--
+-- Two things do stay hard, and must stay hard. WeaponBlacklist is adjudicated before attribution is
+-- ever consulted in client.lua, so no witness can legitimise a blacklisted weapon. And every mint is
+-- logged with the naming resource, so a bypass is visible in the dev log rather than silent.
+WailsSessionSecurityPrivate.clientWeaponWitnesses = {}
+WailsSessionSecurityPrivate.clientWeaponWitnessBudget = 6
+WailsSessionSecurityPrivate.clientWeaponWitnessWindowMs = 60000
+function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originResource, detail)
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
+    if epoch == nil then return false end
+    -- Bound the claim before it is forwarded. The client normalises names to hashes itself, so both
+    -- forms are accepted, but neither may be unbounded or carry framing bytes.
+    if type(detail) == 'string' then
+        if #detail < 1 or #detail > 96 or detail:find('[%z\r\n]') then return false end
+    elseif type(detail) == 'number' then
+        if detail ~= detail or detail ~= math.floor(detail)
+            or detail < -2147483648 or detail > 4294967295
+        then
+            return false
+        end
+    else
+        return false
+    end
+    local now = GetGameTimer()
+    local state = WailsSessionSecurityPrivate.clientWeaponWitnesses[target]
+    if type(state) ~= 'table' or state.connectionEpoch ~= epoch
+        or WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
+            >= WailsSessionSecurityPrivate.clientWeaponWitnessWindowMs
+    then
+        state = { connectionEpoch = epoch, windowStartedAt = now, spent = 0 }
+        WailsSessionSecurityPrivate.clientWeaponWitnesses[target] = state
+    end
+    if state.spent >= WailsSessionSecurityPrivate.clientWeaponWitnessBudget then
+        logPlayerDev(target, ('weapon witness refused: budget exhausted (%d per %dms)'):format(
+            WailsSessionSecurityPrivate.clientWeaponWitnessBudget,
+            WailsSessionSecurityPrivate.clientWeaponWitnessWindowMs
+        ))
+        return false
+    end
+    -- Unlike the two witnesses above there is no separate consume step: the attribution is the
+    -- effect, so the budget is spent where it is issued.
+    state.spent = state.spent + 1
+    logPlayerDev(target, ('weapon attributed to client observation from %s (%d/%d in window): %s'):format(
+        tostring(originResource),
+        state.spent,
+        WailsSessionSecurityPrivate.clientWeaponWitnessBudget,
+        tostring(detail)
+    ))
+    return WailsSessionSecurityPrivate.pushInstalledWeaponUpdate(
+        target,
+        'GiveWeaponToPed',
+        detail,
+        originResource
+    )
+end
 function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)
     return type(detectionType) == 'string'
         and WailsSessionSecurityPrivate.alwaysOnClientReportTypes[detectionType] == true
@@ -11370,6 +11441,13 @@ AddEventHandler('wails:installedActionObservation', function(
         -- steady supply of them. Only a ped model replacement records one, and only the
         -- AntiPedModelChange lane may spend it.
         WailsSessionSecurityPrivate.recordClientAppearanceWitness(src, originResource)
+    elseif nativeName == 'GiveWeaponToPed' then
+        -- Third exception, same unreachable-grant reason, and keyed on the exact native for the
+        -- same argument the SetPlayerModel branch makes: the `weapon` category also carries
+        -- AddAmmoToPed, SetPedAmmo and RefillAmmoInstantly, which ordinary framework code calls
+        -- continuously. Only handing over a weapon may attribute one. See
+        -- recordClientWeaponWitness for why its budget bounds spam rather than an attacker.
+        WailsSessionSecurityPrivate.recordClientWeaponWitness(src, originResource, detail)
     end
 end)
 

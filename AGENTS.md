@@ -994,8 +994,8 @@ deployed/getestet.
   begrenzt sie zusätzlich auf den eigenen Ped/Player bzw. dessen aktuelles Fahrzeug. Relevante
   aktuelle und Legacy-Detections (einschließlich beider NoClip-Pfade) respektieren dieses kurze
   Fenster. Der separat manuell nutzbare `GrantPlayerAction`-Export bleibt ACE-geschützt.
-- **Client-Beobachtungen erzeugen weiterhin keinen Action-Grant — mit genau einer Ausnahme
-  (2026-08-28, von Claude, vom Owner freigegeben).** Nur eine serverseitige `ObserveInstalledAction`
+- **Client-Beobachtungen erzeugen weiterhin keinen Action-Grant — mit genau drei Ausnahmen, jede
+  einzeln vom Owner freigegeben.** Nur eine serverseitige `ObserveInstalledAction`
   erzeugt einen Grant; der Client-Pfad (`wails:installedActionObservation`) bleibt Telemetrie und
   darf nach wie vor weder `grantPlayerAction`, `recordInstalledPersistentState` noch
   `recordInstalledEntityIntent` aufrufen. Für die Kategorie `movement` hinterlegt er zusätzlich
@@ -1010,6 +1010,29 @@ deployed/getestet.
   durch die unveränderten SpeedHack-/NoClip-Lanes. Das lockert bewusst einen Teil des am 2026-08-14
   geschlossenen Client-Observation-Bypasses — nicht ohne Rückfrage weiter aufweichen (Budget
   erhöhen, TTL verlängern, weitere Kategorien oder Lanes anschließen).
+  Zwei weitere Ausnahmen derselben Bauart, beide an das **exakte Native** gebunden statt an dessen
+  Kategorie: `SetPlayerModel` hinterlegt einen Appearance-Witness (9s TTL, 3 pro 60s, nur von
+  AntiPedModelChange konsumierbar) — `SetPlayerModel` ist client-only, der serverseitige Wrapper
+  kann es also nie sehen. Und `GiveWeaponToPed` stellt die Waffen-Attribution aus, die sonst nur
+  der serverseitige Export erzeugt (6 pro 60s pro Spieler, Epoch-gebunden, jede Ausstellung mit
+  Resource im Dev-Log). Bei beiden wäre eine kategorieweite Ausnahme der stille Fehler: an
+  `appearance` hängen `SetEntityVisible`/`SetEntityAlpha`/`SetPedCanRagdoll`/die Plate-Setter, an
+  `weapon` `AddAmmoToPed`/`SetPedAmmo`/`RefillAmmoInstantly` — alle laufen im Normalbetrieb
+  dauernd.
+- **Die Waffen-Ausnahme ist qualitativ schwächer als die beiden anderen — das ist bekannt und
+  akzeptiert (2026-09-04, vom Owner freigegeben).** Movement und Appearance unterdrücken je genau
+  eine Bewertung und sind danach weg; ein gefälschter Witness kauft einen Sprung. Die Waffen-Variante
+  stellt dagegen eine **dauerhafte** Attribution aus, weil die Waffe dauerhaft im Inventar bleibt —
+  eine zeitlich begrenzte Attribution würde den Fehlban nur auf ihren Ablauf verschieben. Das Budget
+  begrenzt damit Spam, nicht einen Angreifer: wer das Event senden kann, nennt einen Waffen-Hash und
+  behält ihn. Die AntiWeaponSpawner-**Inventory**-Lane ist dadurch faktisch beratend; sie erkennt
+  weiterhin jedes Menü, das das Event nicht sendet, und bannt keine Spieler mehr für ihr eigenes
+  Loadout. Hart bleiben zwei Dinge: `WeaponBlacklist` wird in `client.lua` **vor** jeder Attribution
+  entschieden, ein Witness kann also keine gelistete Waffe legitimieren, und die Weapon-State-
+  Contradiction-Checks derselben Detection sind davon unberührt.
+  Grund für die Ausnahme: Frameworks, die Waffen **client-seitig** vergeben (QBCore-Inventory/
+  -Weapons, Teile von ESX), erreichen den serverseitigen Attributionspfad nie. Für sie war jede
+  Waffe per Konstruktion unattributiert.
 - **Die OneSync-Teleport-Lane urteilt über eine Geschwindigkeits-/Zeit-Hülle statt über eine feste
   Distanz.** Ein fallender Ped behält Status `ON_FOOT` und legt pro Sekunden-Sample 50–60 m zurück;
   die alte `distance > 50`-Regel stufte damit jeden Fallschirmsprung als Teleport ein. Die Hülle
