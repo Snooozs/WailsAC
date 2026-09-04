@@ -8118,7 +8118,7 @@ const weaponInventoryBlock = blockBetween(
 );
 assert.ok(
   weaponInventoryBlock.indexOf("if enabled('WeaponBlacklist') and blacklistedWeapon then")
-    < weaponInventoryBlock.indexOf("elseif not inventoryBaselineReady then"),
+    < weaponInventoryBlock.indexOf("elseif not inventoryBaselineReady"),
   "blacklisted weapons must be rejected before the initial inventory baseline is admitted",
 );
 assert.match(weaponInventoryBlock, /local observedWeapons = \{\}/);

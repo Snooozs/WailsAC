@@ -549,9 +549,25 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     "eviction must be gated before a weapon is queued for removal",
   );
 }
-// Adding a weapon must still report immediately - the fix may not open a window in which a spawned
-// weapon goes unnoticed. Only the report path skips transitions, and only because the weapon stays
-// owned and unattributed, so the very next scan after the window reports it anyway.
+// The window has to admit, not merely spare. Sparing only the report left a weapon that first
+// appeared inside the window out of the baseline entirely, so the first scan after it expired
+// reported the spawn loadout as unattributed - the same WEAPON_PISTOL join ban, eight seconds
+// later. Two separate reasons to admit, and they are not interchangeable:
+//
+//   1. The join, which is the open latch. It must stay open across the whole transition - closing
+//      it behind the loading screen captures an empty inventory as the baseline, which is what
+//      produced the ban. So the mark is deferred until a scan sees a settled world.
+//   2. A later reopen on an already-closed latch, which must prove a ped replacement. Every other
+//      trigger of this window - death, cutscene, screen fade - is one native call away from an
+//      executor, so a window armed only by those would hand a spawned weapon permanent
+//      attribution for the price of dying on purpose.
+assert.match(client, /elseif not inventoryBaselineReady\s*\n\s*or \(transitionSettling and state\.settleFromPedChange == true\)/);
+assert.match(client, /if not transitionSettling then\s*\n\s*local baselineMarked, baselineMarkIntact =\s*\n\s*weaponInventoryBaselineLatch\('mark', state\)/);
+// Sticky for the life of the window: a fade re-arming an in-progress character switch must not
+// downgrade it, and an expired window must not leave the flag standing for the next one.
+assert.match(client, /if previousPed ~= ped then\s*\n\s*state\.settleFromPedChange = true\s*\n\s*elseif state\.transitionSettleUntil == 0 then\s*\n\s*state\.settleFromPedChange = false/);
+assert.match(client, /state\.transitionSettleUntil = 0\s*\n\s*state\.settleFromPedChange = false/);
+// The report path keeps skipping transitions; only the admitting path gained the window.
 assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSettling then/);
 assert.match(client, /report\('AntiWeaponSpawner', 'Unattributed weapon appeared: ' \.\. candidate\.name\)/);
 

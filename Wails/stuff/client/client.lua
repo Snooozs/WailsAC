@@ -11134,6 +11134,7 @@ end)
             lastAmmoTotal = nil,
             lastOnFootCoords = nil,
             transitionSettleUntil = 0,
+            settleFromPedChange = false,
             weaponMissStreak = {},
             lastOnFootAt = 0,
             wasInVehicleSample = false,
@@ -12605,6 +12606,7 @@ end)
         state.lastAmmoTotal = nil
         state.lastOnFootCoords = nil
         state.transitionSettleUntil = 0
+        state.settleFromPedChange = false
         state.weaponMissStreak = {}
         state.lastOnFootAt = 0
         state.wasInVehicleSample = false
@@ -14399,6 +14401,20 @@ end)
                         or native('IsScreenFadedOut', false) == true
                         or native('IsScreenFadingIn', false) == true
                     then
+                        -- Which trigger armed the window decides whether it may also attribute a
+                        -- weapon, because the weapon baseline is the only lane where the window
+                        -- grants something permanent rather than just skipping a sample. Death and
+                        -- a screen fade are one native call away from any executor, so a window
+                        -- armed only by those must never admit. A ped replacement is the one
+                        -- trigger that cannot be faked quietly: it runs the generation transition
+                        -- and replicates a new entity the server sees. The flag is sticky for the
+                        -- life of the window - a fade re-arming the same window must not downgrade
+                        -- a character switch that is still in progress.
+                        if previousPed ~= ped then
+                            state.settleFromPedChange = true
+                        elseif state.transitionSettleUntil == 0 then
+                            state.settleFromPedChange = false
+                        end
                         state.transitionSettleUntil = (native('GetGameTimer', 0) + 8000) % 4294967296
                     end
                     local transitionSettling = false
@@ -14408,6 +14424,7 @@ end)
                             transitionSettling = true
                         else
                             state.transitionSettleUntil = 0
+                            state.settleFromPedChange = false
                         end
                     end
 
@@ -15177,7 +15194,21 @@ end)
                                         removeWeaponFromPed(ped, candidate.hash)
                                         report('WeaponBlacklist', 'Blacklisted weapon owned: ' .. blacklistedWeapon)
                                         break
-                                    elseif not inventoryBaselineReady then
+                                    elseif not inventoryBaselineReady
+                                        or (transitionSettling and state.settleFromPedChange == true)
+                                    then
+                                        -- A weapon that first appears inside the window has to be
+                                        -- attributed, not merely spared. Sparing only the report
+                                        -- left the spawn loadout out of the baseline entirely, so
+                                        -- the first scan after the window reported it as
+                                        -- unattributed - the WEAPON_PISTOL join ban this window was
+                                        -- added to prevent, moved eight seconds later.
+                                        --
+                                        -- The join needs no trigger check: the latch is still open
+                                        -- there, and it stays open until the world has settled (see
+                                        -- the deferred mark below). Only a window that reopens
+                                        -- admission on an already-closed latch has to prove it was
+                                        -- a ped replacement.
                                         local _, allowedStateIntact = allowedWeaponsAuthority(
                                             'allow', state, candidate.normalized, allowedWeaponsMutation
                                         )
@@ -15263,10 +15294,22 @@ end)
                                 reportTamper('wails-private-state-leak', 'allowed-weapon-remove')
                             end
                         end
-                        local baselineMarked, baselineMarkIntact =
-                            weaponInventoryBaselineLatch('mark', state)
-                        if (baselineMarked ~= true or baselineMarkIntact ~= true) and reportTamper then
-                            reportTamper('wails-private-state-leak', 'weapon-inventory-baseline-mark')
+                        -- Closing the latch mid-transition is what made the join ban possible: the
+                        -- first scan runs behind the loading screen with an empty inventory, so the
+                        -- baseline it captured was empty and everything the framework handed over a
+                        -- moment later was already too late. The latch closes on the first scan
+                        -- that sees a settled world instead.
+                        --
+                        -- Residual: an executor that keeps re-arming the window (a screen fade
+                        -- costs one native call) keeps the latch open and therefore keeps
+                        -- admitting. It could equally re-arm the window every eight seconds under
+                        -- any other rule, so this trades no detection for the join it fixes.
+                        if not transitionSettling then
+                            local baselineMarked, baselineMarkIntact =
+                                weaponInventoryBaselineLatch('mark', state)
+                            if (baselineMarked ~= true or baselineMarkIntact ~= true) and reportTamper then
+                                reportTamper('wails-private-state-leak', 'weapon-inventory-baseline-mark')
+                            end
                         end
                     elseif not (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist')) then
                         state.weaponInventoryNextCheckAt = 0
