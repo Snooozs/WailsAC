@@ -10092,6 +10092,21 @@ WailsSessionSecurityPrivate.enforceAuthenticatedClientTamper = function(src, sum
         )
     end
 
+    -- The ban reason carries ONE finding - the first server-classifiable one the client latched -
+    -- while the summary holds up to sixteen. When a single shared cause trips several checks at
+    -- once, the reason names whichever happened to be reached first and the rest are never written
+    -- down anywhere, which is how a fifteen-finding runtime incompatibility arrives looking like a
+    -- one-line accusation. The inconclusive path above already prints the whole summary; there is
+    -- no reason the path that actually bans someone should print less.
+    logPlayerWarn(
+        src,
+        ('banning %s for client integrity finding via %s: %s (full authenticated summary: %s)'):format(
+            tostring(src),
+            tostring(carrier),
+            tostring(evidence),
+            tostring(summary)
+        )
+    )
     reportAndBanPlayer(
         src,
         'AntiCheatTamper',

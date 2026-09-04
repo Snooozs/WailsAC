@@ -650,6 +650,49 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   eine auf diesem Client-Build nicht vorhandene Native wird gar nicht erst in die Baseline
   aufgenommen. Das schützt Lua-Slots, weiterhin ausdrücklich nicht den Native-Dispatcher unterhalb
   der Lua-VM.
+- **FiveMs `debug.getmetatable` IST `getmetatable` — gemessen, nicht angenommen (2026-09-04).**
+  Am echten Client (`fivem_exec`, LuaGLM 5.4):
+
+  ```
+  _VERSION                            = LuaGLM 5.4
+  debug.getmetatable == getmetatable  = true      -- die einfache Variante, respektiert __metatable
+  debug.getmetatable(vergiftet)       = false     -- der Poison-Wert, nicht die Metatable
+  debug.setmetatable(vergiftet, m)    = error "cannot change a protected metatable"
+  getmetatable(obj) mit Sentinel-Table = liefert exakt das Sentinel zurück
+  ```
+
+  Fünfzehn Objekte tragen ein absichtlich vergiftetes `__metatable` — die Metatable von `_G`, die
+  `Wails`-Tabelle, der `Native`-Proxy, Transport- und DetectionConfig-View und alle zehn
+  tiefgefrorenen Stdlib-Proxies — und wurden über `debug.getmetatable(obj) == <private Referenz>`
+  verifiziert. Auf FiveM schlägt dieser Vergleich also **immer** fehl, auf jedem sauberen Client,
+  jeden Sweep. Jeder dieser Kontexte steht in `provenClientTamperContexts`: das war der gemeldete
+  Fehlban (`global-environment-metatable:identity` — der erste der fünfzehn, den der Sweep erreicht
+  und der einzige, der `identity` statt `repair-failed` meldet, weil er den Repair-Rückgabewert
+  ignoriert; zwölf Findings tief beim zwölften Heartbeat). Gleiche Klasse wie der
+  Luraph-`debug.getupvalue`-Massenfehlban in Falle Nr. 3: eine Introspektions-Primitive, die sich
+  anders verhält als angenommen.
+
+  Zwei Konsequenzen, beide gemessen:
+  1. **Der Identity-Check bewachte etwas, das die Runtime ohnehin verbietet.** Weder `setmetatable`
+     noch `debug.setmetatable` können eine geschützte Metatable tauschen — der `__metatable`-Poison
+     selbst ist hier der Schutz. Der Check wird deshalb ersatzlos übersprungen, wenn ein
+     Boot-Probe auf einer Wegwerf-Tabelle (`Trusted.metatableIntrospectionTrusted`) feststellt, dass
+     die Runtime die Frage nicht beantworten kann. Kein Sentinel-Umbau: er würde nichts abwehren.
+  2. **Der Feld-Walk lief auf FiveM noch nie.** Ein Identity-Mismatch kehrte früh zurück und nahm
+     die `extra:`/`field:`-Läufe mit — also genau die Prüfungen, die ein ersetztes `__index`
+     erkennen und reparieren, die über die private Referenz laufen und die `__metatable` nie
+     berührt hat. Am echten Client verifiziert: Angriff wird erkannt, repariert, Wirkung
+     wiederhergestellt. Der Mismatch-Zweig greift jetzt nur noch bei **beantworteter** Frage, sonst
+     fällt die Funktion in den Feld-Walk durch.
+
+  Ein fehlgeschlagener **Lesevorgang** (`not mtOk`) ist zusätzlich vom **beobachteten Tausch**
+  getrennt — beide liefen vorher in dasselbe `identity`-Finding, eine nicht verfügbare Primitive
+  beschuldigte den Spieler also, seine Runtime umgeschrieben zu haben. In einer transparenten
+  Runtime wird ein echter Tausch unverändert sofort gemeldet und gebannt; liefert FiveM je ein
+  echtes `debug.getmetatable`, schaltet der Probe von selbst zurück, ohne Codeänderung. Die
+  Beziehung ist in `test-wails-security.mjs` als Verhaltensvektor gepinnt (echte Lua-VM,
+  ausgelieferte Quelle, beide Runtime-Arten, inkl. „blinde Runtime + echtes `__index`-Tampering →
+  Fund"), nicht als Textsuche.
 - **Aggregierter, dauerhafter Tamper-Latch.** Der Watchdog sendet nicht mehr pro überschriebenem Slot
   einzelne konkurrierende Ban-Events (bei denen `banInProgress` nur den ersten Grund sichtbar machte),
   sondern pro Tick einen sortierten und längengeklemmten Aggregate-Report. Bis zu 16 eindeutige

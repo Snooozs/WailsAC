@@ -1579,6 +1579,51 @@ if Trusted.type(Trusted.debug.getmetatable) == 'function' then
     end
 end
 
+-- Can this runtime actually answer the question every metatable identity check below asks?
+--
+-- Fifteen objects carry a deliberately poisoned __metatable - _G's metatable, the Wails table, the
+-- Native proxy, the transport and detection-config views, and all ten deep-frozen stdlib proxies -
+-- and every one is then verified by comparing debug.getmetatable(obj) against a privately held
+-- reference. That comparison only means anything while debug.getmetatable IGNORES __metatable.
+-- Stock Lua does. FiveM is not stock Lua, it was never checked, and it does not:
+--
+--   _VERSION                        = LuaGLM 5.4
+--   debug.getmetatable == getmetatable = true      <- the plain one; honours __metatable
+--   debug.getmetatable(poisoned)    = false        <- the poison value, not the metatable
+--   debug.setmetatable(poisoned, m) = error "cannot change a protected metatable"
+--
+-- (measured on a live client, 2026-09-04). So all fifteen mismatched at once, on a completely clean
+-- client, every sweep - and every one of those contexts is durable-ban evidence server-side. That
+-- is the reported ban: `global-environment-metatable:identity`, the first of the fifteen the sweep
+-- reaches, twelve findings deep by heartbeat 12. AGENTS.md already records one mass false-ban of
+-- exactly this class (`library-semantics:debug.getupvalue` under Luraph). Testing the assumption
+-- costs three lines; assuming it cost the whole player base.
+--
+-- What this does NOT cost, and the reason the identity half is simply dropped rather than rebuilt
+-- on a sentinel: the third line above means no code in this Lua state can swap a protected
+-- metatable in the first place. setmetatable and debug.setmetatable both refuse it. The identity
+-- comparison was watching for something the __metatable poison already makes impossible here, while
+-- the field walks - which read through the private reference and never involved __metatable at all
+-- - are the ones that catch a replaced __index, and they keep running in both runtimes.
+--
+-- The probe uses a throwaway table, so it settles the primitive's behaviour without touching
+-- anything protected. A false result is NOT a tamper signal: it says nothing about the player, only
+-- about the runtime. If FiveM ever ships a transparent debug.getmetatable, this flips back to true
+-- on its own and the identity checks light up again with no code change.
+Trusted.metatableIntrospectionTrusted = false
+do
+    if Trusted.type(Trusted.debug.getmetatable) == 'function'
+        and Trusted.type(Trusted.debug.setmetatable) == 'function'
+    then
+        local probe = {}
+        local probeMetatable = { __metatable = false }
+        local setOk = Trusted.pcall(Trusted.debug.setmetatable, probe, probeMetatable)
+        local readOk, seen = Trusted.pcall(Trusted.debug.getmetatable, probe)
+        Trusted.metatableIntrospectionTrusted = setOk == true and readOk == true
+            and seen == probeMetatable
+    end
+end
+
 local function readClientTimer()
     if Trusted.type(Trusted.GetGameTimer) ~= 'function' then return 0 end
     local ok, value = Trusted.pcall(Trusted.GetGameTimer)
@@ -3626,8 +3671,19 @@ local function repairProtectedMetatable(object, expectedMetatable, expectedField
         return
     end
 
+    -- Take the mismatch branch only when the identity question was actually ANSWERED, and answered
+    -- wrong. Two things used to land here that are not mutations: a failed read (`not mtOk`), and a
+    -- comparison this runtime cannot answer at all - see the metatableIntrospectionTrusted probe.
+    -- Both fire on a completely clean client, and this context is durable-ban evidence server-side.
+    --
+    -- The early return is the other half, and the more damaging one: it skipped the field walks
+    -- below. Those compare and repair through the private metatable reference this function already
+    -- holds, so __metatable never affected them - they are the part that still works, and the part
+    -- that actually catches a mutation (a replaced __index is the attack; a replaced metatable
+    -- object is not even reachable on FiveM, where setmetatable and debug.setmetatable both refuse
+    -- a protected metatable). Falling through keeps them running in every runtime.
     local mtOk, currentMetatable = Trusted.pcall(Trusted.debug.getmetatable, object)
-    if not mtOk or currentMetatable ~= expectedMetatable then
+    if mtOk and Trusted.metatableIntrospectionTrusted and currentMetatable ~= expectedMetatable then
         local repaired = Trusted.pcall(Trusted.debug.setmetatable, object, expectedMetatable)
         if reportTamper then
             reportTamper(context, repaired and 'identity' or 'repair-failed')
@@ -3709,8 +3765,16 @@ threadRuntime.create(LPH_JIT_MAX(function()
         local sweepGlobalMetatable = sweepMetatableSnapshots.globalMetatable
         if sweepGlobalMetatable then
             local sweepGlobalFields = sweepMetatableSnapshots.globalFields
+            -- Same rule as repairProtectedMetatable, and this is the site that actually fired: _G's
+            -- metatable carries __metatable=false from initNativeExecValidation, and it is the
+            -- first of the fifteen the sweep reaches, so it is what landed in
+            -- latchedHardTamperFinding and became the ban reason. The else branch below is the
+            -- field walk, which works in every runtime and must not be skipped over an identity
+            -- comparison the runtime cannot answer.
             local globalMtOk, currentGlobalMetatable = Trusted.pcall(Trusted.debug.getmetatable, globalEnvironment)
-            if not globalMtOk or currentGlobalMetatable ~= sweepGlobalMetatable then
+            if globalMtOk and Trusted.metatableIntrospectionTrusted
+                and currentGlobalMetatable ~= sweepGlobalMetatable
+            then
                 Trusted.pcall(Trusted.debug.setmetatable, globalEnvironment, sweepGlobalMetatable)
                 if reportTamper then reportTamper('global-environment-metatable', 'identity') end
             else
@@ -4049,8 +4113,12 @@ threadRuntime.create(LPH_JIT_MAX(function()
         -- Public getmetatable(Wails) intentionally returns only WAILS_METATABLE_LOCK. Use the
         -- privately captured debug primitive for identity/field repair so poisoning __metatable
         -- cannot make setmetatable throw and kill this watchdog.
+        -- Same rule again. trustedWailsTable's __metatable is WAILS_METATABLE_LOCK rather than
+        -- false, which changes nothing: a runtime whose debug.getmetatable honours __metatable
+        -- hands back the lock instead of wailsMetatable, so this mismatched too - and took the
+        -- wails-metatable-field walk in the else branch down with it.
         local mtOk, currentWailsMetatable = Trusted.pcall(Trusted.debug.getmetatable, trustedWailsTable)
-        if not mtOk or currentWailsMetatable ~= wailsMetatable then
+        if mtOk and Trusted.metatableIntrospectionTrusted and currentWailsMetatable ~= wailsMetatable then
             local repaired = Trusted.pcall(Trusted.debug.setmetatable, trustedWailsTable, wailsMetatable)
             if reportTamper then
                 reportTamper('wails-metatable', repaired and 'identity' or 'repair-failed')

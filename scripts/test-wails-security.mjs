@@ -16569,4 +16569,143 @@ for (const [key, minimum] of [["BlackListedObjects", 200], ["BlackListedVehicles
   );
 }
 
+// ---------------------------------------------------------------------------
+// Metatable identity findings have to be evidence, not an unanswerable question.
+//
+// Fifteen objects in the client carry a deliberately poisoned __metatable and are then verified by
+// comparing debug.getmetatable(obj) against a privately held reference. That only works while
+// debug.getmetatable ignores __metatable - and the chunk never checked whether the runtime it was
+// dropped into actually does. In a runtime that honours it, all fifteen mismatch at once, on a
+// clean client, every sweep, and every one of them is durable-ban evidence server-side. The
+// reported ban was exactly that: `global-environment-metatable:identity` (the first of the fifteen
+// the sweep reaches) with twelve findings latched behind it.
+//
+// This runs the SHIPPED probe and the SHIPPED repairProtectedMetatable, not a paraphrase of them,
+// against both kinds of runtime. The load-bearing pair is case 2 against case 3: a real swap must
+// still be reported, and a runtime that cannot answer the question must not accuse anybody.
+{
+  const probeBlock = blockBetween(
+    client,
+    "Trusted.metatableIntrospectionTrusted = false",
+    "\nlocal function readClientTimer()",
+  );
+  const repairBlock = blockBetween(
+    client,
+    "local function repairProtectedMetatable(",
+    "\n-- PRESET(FAST)",
+  );
+
+  // All three identity sites must take their mismatch branch only on an ANSWERED comparison.
+  // Losing that on one site is silent: it starts banning clean clients again while the other two
+  // stay quiet, which is how this reached production in the first place.
+  for (const [site, pattern] of [
+    ["repairProtectedMetatable", /if mtOk and Trusted\.metatableIntrospectionTrusted and currentMetatable ~= expectedMetatable then/],
+    ["global-environment", /if globalMtOk and Trusted\.metatableIntrospectionTrusted\s*\n\s*and currentGlobalMetatable ~= sweepGlobalMetatable\s*\n\s*then/],
+    ["wails-metatable", /if mtOk and Trusted\.metatableIntrospectionTrusted and currentWailsMetatable ~= wailsMetatable then/],
+  ]) {
+    assert.match(client, pattern, `${site} must only branch on an answerable identity comparison`);
+  }
+  // The `not mtOk or ...` shape is what folded an unanswerable question into a ban AND skipped the
+  // field walk behind it. Neither may come back at any of the three sites.
+  assert.doesNotMatch(
+    client,
+    /if not mtOk or current(Metatable|WailsMetatable) ~=/,
+    "an unreadable metatable must not re-enter the mismatch branch",
+  );
+  assert.doesNotMatch(
+    client,
+    /if not globalMtOk or currentGlobalMetatable ~=/,
+    "an unreadable _G metatable must not re-enter the mismatch branch",
+  );
+
+  const vector = `
+local realGetmetatable = debug.getmetatable
+local reported = {}
+local reportTamper = function(context, key) reported[#reported + 1] = context .. ':' .. key end
+local Trusted = {
+  type = type, pcall = pcall, next = next, tostring = tostring,
+  rawget = rawget, rawset = rawset, print = function() end,
+  debug = { getmetatable = realGetmetatable, setmetatable = debug.setmetatable },
+}
+
+-- A runtime whose debug.getmetatable honours __metatable. Every protected object then reads back
+-- as its own poison value instead of its metatable, on a completely clean client.
+local function opaqueGetmetatable(object)
+  local mt = realGetmetatable(object)
+  if type(mt) == 'table' then
+    local declared = rawget(mt, '__metatable')
+    if declared ~= nil then return declared end
+  end
+  return mt
+end
+
+local function brokenGetmetatable() error('primitive unavailable') end
+
+local function runCase(probeImpl, checkImpl, tamper)
+  reported = {}
+  Trusted.debug.getmetatable = probeImpl
+${probeBlock.replace(/^/gm, "  ")}
+  local probeTrusted = Trusted.metatableIntrospectionTrusted
+  Trusted.debug.getmetatable = checkImpl
+${repairBlock.replace(/^/gm, "  ")}
+  local trustedIndex = function() end
+  local expectedMetatable = { __metatable = false, __index = trustedIndex }
+  local fields = { __metatable = false, __index = trustedIndex }
+  local object = {}
+  debug.setmetatable(object, expectedMetatable)
+  if tamper == 'swap' then
+    debug.setmetatable(object, { __metatable = false, __index = function() end })
+  elseif tamper == 'field' then
+    expectedMetatable.__index = function() end
+  end
+  repairProtectedMetatable(object, expectedMetatable, fields, 'ctx')
+  return 'probe=' .. tostring(probeTrusted)
+    .. '|found=' .. table.concat(reported, ',')
+    .. '|index-repaired=' .. tostring(expectedMetatable.__index == trustedIndex)
+end
+
+return table.concat({
+  runCase(realGetmetatable, realGetmetatable, 'none'),
+  runCase(realGetmetatable, realGetmetatable, 'swap'),
+  runCase(opaqueGetmetatable, opaqueGetmetatable, 'none'),
+  runCase(opaqueGetmetatable, opaqueGetmetatable, 'field'),
+  runCase(realGetmetatable, brokenGetmetatable, 'field'),
+}, '\\n')
+`;
+
+  const vm = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(vm);
+  assert.equal(
+    lauxlib.luaL_loadstring(vm, to_luastring(vector)),
+    lua.LUA_OK,
+    "metatable identity gate vector must compile",
+  );
+  assert.equal(
+    lua.lua_pcall(vm, 0, 1, 0),
+    lua.LUA_OK,
+    `metatable identity gate vector must run: ${to_jsstring(lua.lua_tostring(vm, -1))}`,
+  );
+  const lines = to_jsstring(lua.lua_tostring(vm, -1)).split("\n");
+  lua.lua_close(vm);
+
+  assert.deepEqual(lines, [
+    // 1. Transparent runtime, nothing touched: silent.
+    "probe=true|found=|index-repaired=true",
+    // 2. Transparent runtime, metatable genuinely swapped: still reported. The change must not have
+    //    bought quiet by giving up the detection where it actually works.
+    "probe=true|found=ctx:identity|index-repaired=true",
+    // 3. The false ban: a runtime that cannot see past __metatable makes every protected object
+    //    look swapped. Nobody is accused.
+    "probe=false|found=|index-repaired=true",
+    // 4. The one that matters most. Same blind runtime, but __index really was replaced - the field
+    //    walk reads through the private reference, never touches __metatable, and still catches and
+    //    repairs it. Before this, the identity mismatch returned early and took this walk with it,
+    //    so on FiveM the field checks had never run at all.
+    "probe=false|found=ctx:field:__index|index-repaired=true",
+    // 5. Read failure, real tampering behind it: an unavailable primitive is not evidence of a
+    //    swap, but it must not suppress the field walk either.
+    "probe=true|found=ctx:field:__index|index-repaired=true",
+  ]);
+}
+
 console.log("Wails security regression contracts: PASS");
