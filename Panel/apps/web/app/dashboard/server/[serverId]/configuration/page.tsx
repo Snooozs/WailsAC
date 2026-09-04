@@ -224,7 +224,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "SpawnVehicle", "SpawnVehicleAI", "AntiSpawnIsolatedVehicles", "VehicleBlacklist",
       "VehicleWhitelist", "VehicleLimiter", "AntiThrowVehicles", "AntiTeleportInVehicle",
-      "AntiSpeedModifier", "AntiHandlingModifier", "AntiVehiclePlateChanger",
+      "AntiSpeedIncreaser", "AntiSpeedModifier", "AntiHandlingModifier", "AntiVehiclePlateChanger",
       "AntiVehicleRepair", "AntiVehicleGodmode", "AntiVehicleFuel",
       "AntiVehicleParachute", "AntiBulletproofTires", "AntiRainbowVehicle",
     ],
@@ -373,6 +373,7 @@ const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   AimBot: "Aimbot",
   AntiPlayerCrasher: "Anti-Player Crasher",
   AntiSoloSession: "Anti-Solo Session",
+  AntiSpeedIncreaser: "Anti Speed Increaser",
 });
 
 function detectionLabel(value: string) {

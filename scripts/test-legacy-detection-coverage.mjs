@@ -292,8 +292,8 @@ for (const disabledByDefault of [
   "SpawnObject", "SpawnExplosion", "InvisibleExplosion", "SpawnParticle", "AttachedParticle",
   "SilentAim", "AntiLuaMenu", "AntiInfiniteStamina", "AntiWeaponSpawner",
   "AntiWeaponComponentModifier", "AntiWeaponDamagesModifier", "AntiNoReload", "AntiPickupSpawn",
-  "AntiRequestControl", "AntiSpawnIsolatedVehicles", "AntiAttachVehicles", "AntiSpeedModifier",
-  "AntiHandlingModifier", "AntiVoiceExploits", "ChatCrashPayload", "StateBagCrashPayload",
+  "AntiRequestControl", "AntiSpawnIsolatedVehicles", "AntiAttachVehicles", "AntiSpeedIncreaser",
+  "AntiSpeedModifier", "AntiHandlingModifier", "AntiVoiceExploits", "ChatCrashPayload", "StateBagCrashPayload",
   "AntiPlayerCrasher",
   "AntiSoloSession",
 ]) {

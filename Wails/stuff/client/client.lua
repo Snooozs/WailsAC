@@ -15596,6 +15596,21 @@ end)
                             )
                         end
                         if native('GetPedInVehicleSeat', 0, vehicle, -1) == ped then
+                            if enabled('AntiSpeedIncreaser') then
+                                local estimatedMaxSpeed = native('GetVehicleEstimatedMaxSpeed', 0.0, vehicle)
+                                if vehicleSpeedFinite and Trusted.type(estimatedMaxSpeed) == 'number'
+                                    and estimatedMaxSpeed == estimatedMaxSpeed
+                                    and Trusted.math.abs(estimatedMaxSpeed) < Trusted.math.huge
+                                    and estimatedMaxSpeed > 1.0
+                                    and vehicleSpeed > estimatedMaxSpeed + 18.0
+                                then
+                                    report('AntiSpeedIncreaser', Trusted.string.format(
+                                        'Vehicle speed %.1f km/h, estimated max %.1f km/h',
+                                        vehicleSpeed * 3.6,
+                                        estimatedMaxSpeed * 3.6
+                                    ))
+                                end
+                            end
                             if enabled('AntiSpeedModifier') then
                                 local modifier = native('GetVehicleTopSpeedModifier', 1.0, vehicle)
                                 local power = native('GetVehicleCheatPowerIncrease', 1.0, vehicle)

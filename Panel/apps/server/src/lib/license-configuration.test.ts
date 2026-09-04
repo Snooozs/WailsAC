@@ -17,10 +17,13 @@ import {
 } from "./license-configuration.js";
 
 describe("license settings", () => {
-  it("keeps Anti-Solo Session disabled by default and accepts its explicit toggle", () => {
-    expect(defaultLicenseConfiguration()).toMatchObject({ AntiSoloSession: false });
-    expect(withLicenseConfigurationDefaults({ AntiSoloSession: true }))
-      .toMatchObject({ AntiSoloSession: true });
+  it("keeps new detections disabled by default and accepts their explicit toggles", () => {
+    expect(defaultLicenseConfiguration()).toMatchObject({
+      AntiSoloSession: false,
+      AntiSpeedIncreaser: false,
+    });
+    expect(withLicenseConfigurationDefaults({ AntiSoloSession: true, AntiSpeedIncreaser: true }))
+      .toMatchObject({ AntiSoloSession: true, AntiSpeedIncreaser: true });
   });
 
   it("strips non-configurable self-protection keys from customer policy", () => {

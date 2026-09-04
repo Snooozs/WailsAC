@@ -623,7 +623,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.45['"]/, "resource version must be 0.2.45");
+assert.match(manifest, /version\s+['"]0\.2\.46['"]/, "resource version must be 0.2.46");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -8077,6 +8077,18 @@ assert.ok(
 );
 assert.match(speedModifierBlock, /confirm\(\s*'AntiSpeedModifier', 'vehicle-speed-modifier', 3, 6000,/);
 assert.doesNotMatch(speedModifierBlock, /> 1\.25|math\.floor\(power\)|report\('AntiSpeedModifier'/);
+
+const speedIncreaserBlock = blockBetween(
+  legacyClientDetectionSuite,
+  "if enabled('AntiSpeedIncreaser') then",
+  "if enabled('AntiSpeedModifier') then",
+);
+assert.match(speedIncreaserBlock, /native\('GetVehicleEstimatedMaxSpeed', 0\.0, vehicle\)/);
+assert.match(speedIncreaserBlock, /estimatedMaxSpeed > 1\.0/);
+assert.match(speedIncreaserBlock, /vehicleSpeed > estimatedMaxSpeed \+ 18\.0/);
+assert.match(speedIncreaserBlock, /report\('AntiSpeedIncreaser'/);
+assert.doesNotMatch(speedIncreaserBlock, /FIREAC|SpeedPunishment|clearEvidence/);
+assert.match(server, /AntiSpeedIncreaser = \{ vehicle = true \}/);
 
 // Ped replacement must not erase the previous model before AntiPedModelChange can inspect it, and
 // a ped/death/policy reset must not reopen the weapon inventory's one-time baseline.
@@ -16255,7 +16267,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 93, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 94, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
@@ -16264,6 +16276,7 @@ const defaultDetectionBlock = blockBetween(
 );
 assert.match(defaultDetectionBlock, /NoClip:\s*false,/);
 assert.match(defaultDetectionBlock, /AntiSoloSession:\s*false,/);
+assert.match(defaultDetectionBlock, /AntiSpeedIncreaser:\s*false,/);
 assert.match(databaseSchema, /\\"NoClip\\":false/);
 assert.match(databaseSchema, /\\"AntiSoloSession\\":false/);
 assert.match(antiSoloSessionMigration, /ALTER TABLE "licenses"/);
@@ -16323,6 +16336,12 @@ assert.match(
   "Anti-Solo Session must appear directly below Anti-Input Box in Main configuration",
 );
 assert.match(configurationPage, /AntiSoloSession:\s*"Anti-Solo Session"/);
+assert.match(
+  configurationSectionsBlock,
+  /"AntiTeleportInVehicle",\s*\n\s*"AntiSpeedIncreaser",/,
+  "Anti Speed Increaser must appear directly below Anti-Teleport in Vehicle",
+);
+assert.match(configurationPage, /AntiSpeedIncreaser:\s*"Anti Speed Increaser"/);
 for (const protectionKey of nonConfigurableProtectionKeys) {
   assert.doesNotMatch(defaultDetectionBlock, new RegExp(`${protectionKey}:`));
   assert.doesNotMatch(detectionGroupsBlock, new RegExp(`"${protectionKey}"`));
