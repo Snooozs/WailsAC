@@ -400,13 +400,9 @@ local function generateSubstitution(key)
 end
 
 local function substituteString(value, table_)
-    value = originalTostring(value)
-    local parts = {}
-    for index = 1, #value do
-        local char = originalStringSub(value, index, index)
-        parts[index] = table_[char] or char
-    end
-    return table.concat(parts)
+    -- Table replacement preserves unmapped bytes and literal percent signs in one C call.
+    -- Parentheses keep the original single-result contract (gsub also returns a match count).
+    return (originalStringGsub(originalTostring(value), '.', table_))
 end
 
 local function eventTokenizationReady()

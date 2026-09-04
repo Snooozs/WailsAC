@@ -1570,6 +1570,71 @@ assert.deepEqual(luaCfxDoubleAtSourceResults, [
   "__clientloader_managed_resource|clientloader/clientloader.lua|1",
 ]);
 
+// Run the shipped substitution against its former byte loop. Every byte, unmapped controls,
+// percent replacements and tostring inputs must survive exactly, with only one return value.
+const luaEventSubstitutionSource = sharedLua.slice(
+  sharedLua.indexOf("local function generateSubstitution(key)"),
+  sharedLua.indexOf("local function eventTokenizationReady()"),
+);
+assert.ok(luaEventSubstitutionSource.includes("local function substituteString(value, table_)"));
+const luaEventSubstitutionResults = runLuaVector(`
+  local originalTostring = tostring
+  local subCalls, gsubCalls, checked = 0, 0, 0
+  local originalStringSub = function(...)
+    subCalls = subCalls + 1
+    return string.sub(...)
+  end
+  local originalStringGsub = function(...)
+    gsubCalls = gsubCalls + 1
+    return string.gsub(...)
+  end
+  ${luaEventSubstitutionSource}
+  local function reference(value, mapping)
+    value = tostring(value)
+    local parts = {}
+    for index = 1, #value do
+      local char = string.sub(value, index, index)
+      parts[index] = mapping[char] or char
+    end
+    return table.concat(parts)
+  end
+  local function check(value, mapping)
+    local expected = reference(value, mapping)
+    local result = table.pack(substituteString(value, mapping))
+    assert(result.n == 1, 'substitution leaked the gsub match count')
+    assert(result[1] == expected, 'substitution changed the exact bytes')
+    checked = checked + 1
+  end
+  local bytes = {}
+  for byte = 0, 255 do bytes[#bytes + 1] = string.char(byte) end
+  local allBytes = table.concat(bytes)
+  local maps = { { ['a'] = '%1', ['%'] = '%%', ['b'] = false, ['c'] = '' }, {} }
+  for _, seed in ipairs({ string.rep('ab', 32), '0123456789abcdef', string.rep('%', 32) }) do
+    local forward, inverse = generateSubstitution(seed)
+    maps[#maps + 1] = forward
+    maps[#maps + 1] = inverse
+    assert(substituteString(substituteString(allBytes, forward), inverse) == allBytes)
+  end
+  subCalls, gsubCalls = 0, 0
+  for _, mapping in ipairs(maps) do
+    for byte = 0, 255 do check(string.char(byte), mapping) end
+    check(allBytes, mapping)
+    check('', mapping)
+    check('_WS:inventory:take%0%1%%', mapping)
+    check(string.rep('a:b%', 64), mapping)
+    check(string.char(0, 10, 13, 92, 94, 195, 164, 240, 159, 142, 174), mapping)
+    check(nil, mapping)
+    check(false, mapping)
+    check(true, mapping)
+    check(12345, mapping)
+    check(setmetatable({}, { __tostring = function() return 'a%b:c' end }), mapping)
+  end
+  assert(subCalls == 0, 'event substitution returned to a virtualized per-byte substring loop')
+  assert(gsubCalls == checked, 'each substitution must use exactly one captured C call')
+  return checked
+`, 1);
+assert.deepEqual(luaEventSubstitutionResults, [2128]);
+
 // The server route is tokenized now, so this vector covers the switchover rather than the old
 // consume policy: while no seed exists the plaintext name is still the real route and must stay
 // open, and once the seed lands the plaintext name becomes a honeypot while legitimate traffic

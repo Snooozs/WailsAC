@@ -1713,7 +1713,8 @@ Trusted.resolveProfilerScopeNatives = function()
     return Trusted.profilerScopeNatives
 end
 Trusted.profilerScopeBegin = function(name)
-    local natives = Trusted.resolveProfilerScopeNatives()
+    local natives = Trusted.profilerScopeNatives
+    if natives == nil then natives = Trusted.resolveProfilerScopeNatives() end
     if not natives then return end
     if not Trusted.pcall(natives.enter, name) then return end
     -- Latch the End gate only once a scope has actually opened, so Ends can drain a Begin that
@@ -1726,7 +1727,8 @@ Trusted.profilerScopeEnd = function()
     local co = Trusted.coroutine.running and Trusted.coroutine.running() or nil
     local depth = co and Trusted.profilerScopeDepth[co] or 0
     if depth <= 0 then return end
-    local natives = Trusted.resolveProfilerScopeNatives()
+    local natives = Trusted.profilerScopeNatives
+    if natives == nil then natives = Trusted.resolveProfilerScopeNatives() end
     if not natives then return end
     if not Trusted.pcall(natives.exit) then return end
     Trusted.profilerScopeDepth[co] = depth - 1
@@ -1943,33 +1945,35 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
         local validA, nameA, threadA, callerA, generationA = decode(capsuleA)
         local validB, nameB, threadB, callerB, generationB = decode(capsuleB)
         local validC, nameC, threadC, callerC, generationC = decode(capsuleC)
-        local function same(validLeft, nameLeft, threadLeft, callerLeft, generationLeft,
-                            validRight, nameRight, threadRight, callerRight, generationRight)
-            return validLeft == true and validRight == true
-                and nameLeft == nameRight and threadLeft == threadRight
-                and callerLeft == callerRight and generationLeft == generationRight
-        end
-
         local nameValue, threadValue, callerValue, generationValue
-        if same(validA, nameA, threadA, callerA, generationA,
-                validB, nameB, threadB, callerB, generationB) then
+        if validA == true and validB == true
+            and nameA == nameB and threadA == threadB
+            and callerA == callerB and generationA == generationB
+        then
             nameValue, threadValue, callerValue, generationValue = nameA, threadA, callerA, generationA
-        elseif same(validA, nameA, threadA, callerA, generationA,
-                validC, nameC, threadC, callerC, generationC) then
+        elseif validA == true and validC == true
+            and nameA == nameC and threadA == threadC
+            and callerA == callerC and generationA == generationC
+        then
             nameValue, threadValue, callerValue, generationValue = nameA, threadA, callerA, generationA
-        elseif same(validB, nameB, threadB, callerB, generationB,
-                validC, nameC, threadC, callerC, generationC) then
+        elseif validB == true and validC == true
+            and nameB == nameC and threadB == threadC
+            and callerB == callerC and generationB == generationC
+        then
             nameValue, threadValue, callerValue, generationValue = nameB, threadB, callerB, generationB
         else
             return nil, nil, nil, nil, true, false
         end
 
-        local fullyIntact = same(validA, nameA, threadA, callerA, generationA,
-            true, nameValue, threadValue, callerValue, generationValue)
-            and same(validB, nameB, threadB, callerB, generationB,
-                true, nameValue, threadValue, callerValue, generationValue)
-            and same(validC, nameC, threadC, callerC, generationC,
-                true, nameValue, threadValue, callerValue, generationValue)
+        local fullyIntact = validA == true
+            and nameA == nameValue and threadA == threadValue
+            and callerA == callerValue and generationA == generationValue
+            and validB == true
+            and nameB == nameValue and threadB == threadValue
+            and callerB == callerValue and generationB == generationValue
+            and validC == true
+            and nameC == nameValue and threadC == threadValue
+            and callerC == callerValue and generationC == generationValue
         if not fullyIntact then
             -- Declared in the branch that uses it, not at the top of the body. A clean client
             -- never repairs, so the top-level form allocated a closure on every single read and
@@ -3682,7 +3686,10 @@ local function repairProtectedMetatable(object, expectedMetatable, expectedField
     -- that actually catches a mutation (a replaced __index is the attack; a replaced metatable
     -- object is not even reachable on FiveM, where setmetatable and debug.setmetatable both refuse
     -- a protected metatable). Falling through keeps them running in every runtime.
-    local mtOk, currentMetatable = Trusted.pcall(Trusted.debug.getmetatable, object)
+    local mtOk, currentMetatable
+    if Trusted.metatableIntrospectionTrusted then
+        mtOk, currentMetatable = Trusted.pcall(Trusted.debug.getmetatable, object)
+    end
     if mtOk and Trusted.metatableIntrospectionTrusted and currentMetatable ~= expectedMetatable then
         local repaired = Trusted.pcall(Trusted.debug.setmetatable, object, expectedMetatable)
         if reportTamper then
@@ -3771,7 +3778,10 @@ threadRuntime.create(LPH_JIT_MAX(function()
             -- latchedHardTamperFinding and became the ban reason. The else branch below is the
             -- field walk, which works in every runtime and must not be skipped over an identity
             -- comparison the runtime cannot answer.
-            local globalMtOk, currentGlobalMetatable = Trusted.pcall(Trusted.debug.getmetatable, globalEnvironment)
+            local globalMtOk, currentGlobalMetatable
+            if Trusted.metatableIntrospectionTrusted then
+                globalMtOk, currentGlobalMetatable = Trusted.pcall(Trusted.debug.getmetatable, globalEnvironment)
+            end
             if globalMtOk and Trusted.metatableIntrospectionTrusted
                 and currentGlobalMetatable ~= sweepGlobalMetatable
             then
@@ -4117,7 +4127,10 @@ threadRuntime.create(LPH_JIT_MAX(function()
         -- false, which changes nothing: a runtime whose debug.getmetatable honours __metatable
         -- hands back the lock instead of wailsMetatable, so this mismatched too - and took the
         -- wails-metatable-field walk in the else branch down with it.
-        local mtOk, currentWailsMetatable = Trusted.pcall(Trusted.debug.getmetatable, trustedWailsTable)
+        local mtOk, currentWailsMetatable
+        if Trusted.metatableIntrospectionTrusted then
+            mtOk, currentWailsMetatable = Trusted.pcall(Trusted.debug.getmetatable, trustedWailsTable)
+        end
         if mtOk and Trusted.metatableIntrospectionTrusted and currentWailsMetatable ~= wailsMetatable then
             local repaired = Trusted.pcall(Trusted.debug.setmetatable, trustedWailsTable, wailsMetatable)
             if reportTamper then
@@ -10378,83 +10391,75 @@ end
 -- these may not exist on a given build; buildAvailableNativeWatchList() below silently drops any
 -- entry whose native isn't a function at watch-start, and every call is still pcall-guarded on top
 -- of that (a wrong signature just means that one entry never contributes a value, never a crash).
-local function callPinnedWatchNative(name, ...)
-    local fn = protectedDynamicFunctions[name]
-    if Trusted.type(fn) ~= 'function' then return nil end
-    return fn(...)
-end
-
 local NATIVE_WATCH_LIST = {
     -- Movement / locomotion
-    { name = 'IsPedFalling', call = function(ctx) return callPinnedWatchNative('IsPedFalling', ctx.ped) end },
-    { name = 'IsPedRagdoll', call = function(ctx) return callPinnedWatchNative('IsPedRagdoll', ctx.ped) end },
-    { name = 'IsPedRunning', call = function(ctx) return callPinnedWatchNative('IsPedRunning', ctx.ped) end },
-    { name = 'IsPedSprinting', call = function(ctx) return callPinnedWatchNative('IsPedSprinting', ctx.ped) end },
-    { name = 'IsPedStrafing', call = function(ctx) return callPinnedWatchNative('IsPedStrafing', ctx.ped) end },
-    { name = 'IsPedWalking', call = function(ctx) return callPinnedWatchNative('IsPedWalking', ctx.ped) end },
-    { name = 'IsPedStopped', call = function(ctx) return callPinnedWatchNative('IsPedStopped', ctx.ped) end },
-    { name = 'IsPedSwimming', call = function(ctx) return callPinnedWatchNative('IsPedSwimming', ctx.ped) end },
-    { name = 'IsPedSwimmingUnderWater', call = function(ctx) return callPinnedWatchNative('IsPedSwimmingUnderWater', ctx.ped) end },
-    { name = 'IsPedJumping', call = function(ctx) return callPinnedWatchNative('IsPedJumping', ctx.ped) end },
-    { name = 'IsPedDiving', call = function(ctx) return callPinnedWatchNative('IsPedDiving', ctx.ped) end },
-    { name = 'IsPedClimbing', call = function(ctx) return callPinnedWatchNative('IsPedClimbing', ctx.ped) end },
-    { name = 'IsPedVaulting', call = function(ctx) return callPinnedWatchNative('IsPedVaulting', ctx.ped) end },
-    { name = 'IsPedOnFoot', call = function(ctx) return callPinnedWatchNative('IsPedOnFoot', ctx.ped) end },
-    { name = 'IsPedOnVehicle', call = function(ctx) return callPinnedWatchNative('IsPedOnVehicle', ctx.ped) end },
-    { name = 'IsPedInParachuteFreeFall', call = function(ctx) return callPinnedWatchNative('IsPedInParachuteFreeFall', ctx.ped) end },
-    { name = 'IsPedInFlyingVehicle', call = function(ctx) return callPinnedWatchNative('IsPedInFlyingVehicle', ctx.ped) end },
-    { name = 'IsPedDucking', call = function(ctx) return callPinnedWatchNative('IsPedDucking', ctx.ped) end },
-    { name = 'IsPedGettingUp', call = function(ctx) return callPinnedWatchNative('IsPedGettingUp', ctx.ped) end },
-    { name = 'IsPedGettingIntoAVehicle', call = function(ctx) return callPinnedWatchNative('IsPedGettingIntoAVehicle', ctx.ped) end },
+    { name = 'IsPedFalling', context = 'ped' },
+    { name = 'IsPedRagdoll', context = 'ped' },
+    { name = 'IsPedRunning', context = 'ped' },
+    { name = 'IsPedSprinting', context = 'ped' },
+    { name = 'IsPedStrafing', context = 'ped' },
+    { name = 'IsPedWalking', context = 'ped' },
+    { name = 'IsPedStopped', context = 'ped' },
+    { name = 'IsPedSwimming', context = 'ped' },
+    { name = 'IsPedSwimmingUnderWater', context = 'ped' },
+    { name = 'IsPedJumping', context = 'ped' },
+    { name = 'IsPedDiving', context = 'ped' },
+    { name = 'IsPedClimbing', context = 'ped' },
+    { name = 'IsPedVaulting', context = 'ped' },
+    { name = 'IsPedOnFoot', context = 'ped' },
+    { name = 'IsPedOnVehicle', context = 'ped' },
+    { name = 'IsPedInParachuteFreeFall', context = 'ped' },
+    { name = 'IsPedInFlyingVehicle', context = 'ped' },
+    { name = 'IsPedDucking', context = 'ped' },
+    { name = 'IsPedGettingUp', context = 'ped' },
+    { name = 'IsPedGettingIntoAVehicle', context = 'ped' },
 
     -- Combat / weapon state
-    { name = 'IsPedShooting', call = function(ctx) return callPinnedWatchNative('IsPedShooting', ctx.ped) end },
-    { name = 'IsPedReloading', call = function(ctx) return callPinnedWatchNative('IsPedReloading', ctx.ped) end },
-    { name = 'IsPedInMeleeCombat', call = function(ctx) return callPinnedWatchNative('IsPedInMeleeCombat', ctx.ped) end },
-    { name = 'IsPedDoingDriveby', call = function(ctx) return callPinnedWatchNative('IsPedDoingDriveby', ctx.ped) end },
-    { name = 'IsPedAimingFromCover', call = function(ctx) return callPinnedWatchNative('IsPedAimingFromCover', ctx.ped) end },
-    { name = 'IsPedInCover', call = function(ctx) return callPinnedWatchNative('IsPedInCover', ctx.ped) end },
-    { name = 'IsPedArmed', call = function(ctx) return callPinnedWatchNative('IsPedArmed', ctx.ped, 7) end }, -- 7 = all weapon types bitmask
-    { name = 'IsPedCurrentWeaponSilenced', call = function(ctx) return callPinnedWatchNative('IsPedCurrentWeaponSilenced', ctx.ped) end },
-    { name = 'IsPedGoingIntoCover', call = function(ctx) return callPinnedWatchNative('IsPedGoingIntoCover', ctx.ped) end },
-    { name = 'IsPlayerFreeAiming', call = function(ctx) return callPinnedWatchNative('IsPlayerFreeAiming', ctx.playerId) end },
-    { name = 'IsPlayerTargettingAnything', call = function(ctx) return callPinnedWatchNative('IsPlayerTargettingAnything', ctx.playerId) end },
+    { name = 'IsPedShooting', context = 'ped' },
+    { name = 'IsPedReloading', context = 'ped' },
+    { name = 'IsPedInMeleeCombat', context = 'ped' },
+    { name = 'IsPedDoingDriveby', context = 'ped' },
+    { name = 'IsPedAimingFromCover', context = 'ped' },
+    { name = 'IsPedInCover', context = 'ped' },
+    { name = 'IsPedArmed', context = 'ped', extra = 7 }, -- 7 = all weapon types bitmask
+    { name = 'IsPedCurrentWeaponSilenced', context = 'ped' },
+    { name = 'IsPedGoingIntoCover', context = 'ped' },
+    { name = 'IsPlayerFreeAiming', context = 'playerId' },
+    { name = 'IsPlayerTargettingAnything', context = 'playerId' },
 
     -- Health / status
-    { name = 'IsPedDeadOrDying', call = function(ctx) return callPinnedWatchNative('IsPedDeadOrDying', ctx.ped, true) end },
-    { name = 'IsEntityDead', call = function(ctx) return callPinnedWatchNative('IsEntityDead', ctx.ped) end },
-    { name = 'IsPedFatallyInjured', call = function(ctx) return callPinnedWatchNative('IsPedFatallyInjured', ctx.ped) end },
-    { name = 'IsPedInjured', call = function(ctx) return callPinnedWatchNative('IsPedInjured', ctx.ped) end },
-    { name = 'IsPedHuman', call = function(ctx) return callPinnedWatchNative('IsPedHuman', ctx.ped) end },
-    { name = 'IsPedCuffed', call = function(ctx) return callPinnedWatchNative('IsPedCuffed', ctx.ped) end },
-    { name = 'IsPedBeingArrested', call = function(ctx) return callPinnedWatchNative('IsPedBeingArrested', ctx.ped) end },
-    { name = 'IsPedBeingJacked', call = function(ctx) return callPinnedWatchNative('IsPedBeingJacked', ctx.ped) end },
-    { name = 'IsPedJacking', call = function(ctx) return callPinnedWatchNative('IsPedJacking', ctx.ped) end },
-    { name = 'IsEntityInvincible', call = function(ctx) return callPinnedWatchNative('IsEntityInvincible', ctx.ped) end },
+    { name = 'IsPedDeadOrDying', context = 'ped', extra = true },
+    { name = 'IsEntityDead', context = 'ped' },
+    { name = 'IsPedFatallyInjured', context = 'ped' },
+    { name = 'IsPedInjured', context = 'ped' },
+    { name = 'IsPedHuman', context = 'ped' },
+    { name = 'IsPedCuffed', context = 'ped' },
+    { name = 'IsPedBeingArrested', context = 'ped' },
+    { name = 'IsPedBeingJacked', context = 'ped' },
+    { name = 'IsPedJacking', context = 'ped' },
+    { name = 'IsEntityInvincible', context = 'ped' },
 
     -- Vehicle-related
-    { name = 'IsPedInAnyVehicle', call = function(ctx) return callPinnedWatchNative('IsPedInAnyVehicle', ctx.ped, false) end },
-    { name = 'IsPedInAnyPoliceVehicle', call = function(ctx) return callPinnedWatchNative('IsPedInAnyPoliceVehicle', ctx.ped) end },
-    { name = 'IsPedInAnyHeli', call = function(ctx) return callPinnedWatchNative('IsPedInAnyHeli', ctx.ped) end },
-    { name = 'IsPedInAnyPlane', call = function(ctx) return callPinnedWatchNative('IsPedInAnyPlane', ctx.ped) end },
-    { name = 'IsPedInAnyBoat', call = function(ctx) return callPinnedWatchNative('IsPedInAnyBoat', ctx.ped) end },
-    { name = 'IsPedInAnySub', call = function(ctx) return callPinnedWatchNative('IsPedInAnySub', ctx.ped) end },
-    { name = 'IsPedInAnyTaxi', call = function(ctx) return callPinnedWatchNative('IsPedInAnyTaxi', ctx.ped) end },
-    { name = 'IsPedHangingOnToVehicle', call = function(ctx) return callPinnedWatchNative('IsPedHangingOnToVehicle', ctx.ped) end },
-    { name = 'IsPedOnMount', call = function(ctx) return callPinnedWatchNative('IsPedOnMount', ctx.ped) end },
+    { name = 'IsPedInAnyVehicle', context = 'ped', extra = false },
+    { name = 'IsPedInAnyPoliceVehicle', context = 'ped' },
+    { name = 'IsPedInAnyHeli', context = 'ped' },
+    { name = 'IsPedInAnyPlane', context = 'ped' },
+    { name = 'IsPedInAnyBoat', context = 'ped' },
+    { name = 'IsPedInAnySub', context = 'ped' },
+    { name = 'IsPedInAnyTaxi', context = 'ped' },
+    { name = 'IsPedHangingOnToVehicle', context = 'ped' },
+    { name = 'IsPedOnMount', context = 'ped' },
 
     -- Camera (client-only — no server equivalent, still useful telemetry)
-    { name = 'IsAimCamActive', call = function() return callPinnedWatchNative('IsAimCamActive') end },
-    { name = 'IsFirstPersonAimCamActive', call = function() return callPinnedWatchNative('IsFirstPersonAimCamActive') end },
-    { name = 'IsGameplayCamRendering', call = function() return callPinnedWatchNative('IsGameplayCamRendering') end },
+    { name = 'IsAimCamActive' },
+    { name = 'IsFirstPersonAimCamActive' },
+    { name = 'IsGameplayCamRendering' },
 
     -- Numeric getters (still worth diffing on change)
-    { name = 'GetEntityHealth', call = function(ctx) return callPinnedWatchNative('GetEntityHealth', ctx.ped) end },
-    { name = 'GetPedArmour', call = function(ctx) return callPinnedWatchNative('GetPedArmour', ctx.ped) end },
-    { name = 'GetEntitySpeed', call = function(ctx) return callPinnedWatchNative('GetEntitySpeed', ctx.ped) end },
-    { name = 'GetSelectedPedWeapon', call = function(ctx)
-        return Trusted.tostring(callPinnedWatchNative('GetSelectedPedWeapon', ctx.ped))
-    end },
+    { name = 'GetEntityHealth', context = 'ped' },
+    { name = 'GetPedArmour', context = 'ped' },
+    { name = 'GetEntitySpeed', context = 'ped' },
+    { name = 'GetSelectedPedWeapon', context = 'ped', stringify = true },
 }
 
 local NATIVE_WATCH_INTERVAL_MS = 250
@@ -10553,7 +10558,7 @@ threadRuntime.create(function()
 
             -- pcall around the whole tick: a single misbehaving native/metatable must not be able
             -- to kill this loop (or, worse, propagate into an uncaught client-side error).
-            local tickOk, tickError = Trusted.pcall(function()
+            local tickOk, tickError = Trusted.pcall(LPH_JIT_MAX(function()
                 -- PlayerPedId/PlayerId are game natives too (bare, same reasoning as the watch list).
                 local ctx = {
                     ped = protectedDynamicFunctions.PlayerPedId(),
@@ -10563,7 +10568,25 @@ threadRuntime.create(function()
                 local pending = nativeWatchBaseline.__pending
                 local callErrors = 0
                 for _, entry in Trusted.ipairs(nativeWatchAvailable) do
-                    local callOk, value = Trusted.pcall(entry.call, ctx)
+                    -- Read the live private slot; only string conversion needs a Lua callback.
+                    local fn = protectedDynamicFunctions[entry.name]
+                    local callOk, value = true, nil
+                    if entry.stringify then
+                        callOk, value = Trusted.pcall(function()
+                            if Trusted.type(fn) ~= 'function' then return Trusted.tostring(nil) end
+                            return Trusted.tostring(fn(ctx[entry.context]))
+                        end)
+                    elseif Trusted.type(fn) == 'function' then
+                        if entry.context then
+                            if entry.extra ~= nil then
+                                callOk, value = Trusted.pcall(fn, ctx[entry.context], entry.extra)
+                            else
+                                callOk, value = Trusted.pcall(fn, ctx[entry.context])
+                            end
+                        else
+                            callOk, value = Trusted.pcall(fn)
+                        end
+                    end
                     if callOk then
                         local prev = nativeWatchBaseline[entry.name]
                         if prev == nil then
@@ -10637,7 +10660,7 @@ threadRuntime.create(function()
                 elseif #pending > 0 and clientDevMode then
                     Trusted.devLog('native-watch has pending changes but no session token')
                 end
-            end)
+            end))
             if clientDevMode and not tickOk then
                 Trusted.devLog(Trusted.string.format('native-watch tick failed: %s', Trusted.tostring(tickError)))
             elseif tickOk and nativeWatchContextOk then

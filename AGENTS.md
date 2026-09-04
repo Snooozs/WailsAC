@@ -678,6 +678,8 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
      selbst ist hier der Schutz. Der Check wird deshalb ersatzlos übersprungen, wenn ein
      Boot-Probe auf einer Wegwerf-Tabelle (`Trusted.metatableIntrospectionTrusted`) feststellt, dass
      die Runtime die Frage nicht beantworten kann. Kein Sentinel-Umbau: er würde nichts abwehren.
+     In diesem Fall entfällt auch der unbrauchbare `pcall(debug.getmetatable)` selbst; die
+     Feldprüfungen über die privaten Metatable-Referenzen laufen unverändert weiter.
   2. **Der Feld-Walk lief auf FiveM noch nie.** Ein Identity-Mismatch kehrte früh zurück und nahm
      die `extra:`/`field:`-Läufe mit — also genau die Prüfungen, die ein ersetztes `__index`
      erkennen und reparieren, die über die private Referenz laufen und die `__metatable` nie
@@ -1589,6 +1591,13 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       virtualisiert. Ihre Namenssuche teilt sich nur innerhalb eines synchronen Prüfdurchlaufs
       einen Index pro Closure; Werte werden frisch gelesen, der Index verfällt vor dem nächsten
       Tick. Prüftakte, Reparaturen und die positionsgebundenen Callback-Prüfungen bleiben erhalten.
+      Der Gameplay-Cycle-Fence vergleicht die drei frisch gelesenen Kapseln ohne zusätzliche
+      Vergleichs-Closure. Reihenfolge und Wiederholung der Vergleiche bleiben unverändert,
+      einschließlich fehlerhafter Werte mit zustandsabhängigem `__eq`.
+      Der optionale Native-Watch ruft seine 57 Getter direkt aus derselben privaten Tabelle auf,
+      ohne die bisherige Wrapper-Kette; nur die Waffen-ID-Konvertierung behält ihren Lua-Callback.
+      Nur sein aktiver Mess-Tick trägt zusätzlich `LPH_JIT_MAX`;
+      Signaturen, Fehlergrenzen, Prüftakt und Aktivierung bleiben gleich.
    3. **Temporäre Instrumentierung darf nicht mitlaufen.** Die 51 Profiler-Scopes hängen jetzt an
       `Trusted.PROFILER_SCOPES` (ausgeliefert `false`). Vorher kostete jeder Scope einen Aufruf in
       `resolveProfilerScopeNatives`, einen `Trusted`-Index, einen `pcall` in die Native, ein
@@ -1596,6 +1605,11 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       aufzuzeichnen. Für einen Messbuild die Flagge auf `true` setzen, obfuskieren, profilen,
       zurücksetzen. Beides ist gepinnt (Flagge muss `false` ausliefern, kein Scope-Aufruf darf
       außerhalb des Gates stehen).
+      Bei aktiven Scopes lesen Begin/End den vorhandenen Native-Cache direkt; auch ein fehlendes
+      Native-Paar bleibt als `false` gecacht. Tiefenzähler, Coroutine-Zuordnung und End-Latch ändern
+      sich nicht. Die installierte, nicht Luraph-virtualisierte `shared.lua` ersetzt Zeichen beim
+      Event-Tokenisieren ebenfalls mit einer `gsub`-Ersetzungstabelle statt einer Lua-Byte-Schleife;
+      das Datenformat bleibt bytegleich und die Funktion liefert weiterhin genau einen Wert.
    4. **Offen und noch nicht gemessen: `LPH_JIT_MAX` auf Detection-Bodies.** Der Satz „Bodies
       bleiben voll virtualisiert und ohne JIT" wurde für `executorDetection` und `aimBot` in der
       Hälfte aufgeweicht, die seine eigene Begründung trägt — der genannte Grund ist, dass ein Body

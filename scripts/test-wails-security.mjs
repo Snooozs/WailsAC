@@ -12661,6 +12661,102 @@ const nativeWatchWorkerBlock = blockBetween(
   "local nativeWatchAvailable = nil",
   "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.nativeWatchUpdate)",
 );
+const nativeWatchListBlock = blockBetween(client, "local NATIVE_WATCH_LIST = {", "local NATIVE_WATCH_INTERVAL_MS");
+const nativeWatchSampleBlock = blockBetween(
+  nativeWatchWorkerBlock,
+  "local fn = protectedDynamicFunctions[entry.name]",
+  "                    if callOk then",
+);
+assert.doesNotMatch(nativeWatchListBlock, /function\s*\(/);
+for (const [, name] of nativeWatchListBlock.matchAll(/name = '([^']+)'/g)) {
+  assert.ok(!protectedExecNames.includes(name), `${name}: diagnostic getter must not enter the stack-sensitive execution guard`);
+}
+assert.doesNotMatch(nativeWatchWorkerBlock, /entry\.call|callPinnedWatchNative/);
+assert.match(nativeWatchWorkerBlock, /local tickOk, tickError = Trusted\.pcall\(LPH_JIT_MAX\(function\(\)/);
+const nativeWatchSamplingVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(nativeWatchSamplingVm);
+const nativeWatchSamplingVector = `
+  local Trusted = { type = type, tostring = tostring, pcall = pcall }
+  local protectedDynamicFunctions = {}
+  ${nativeWatchListBlock}
+  local function sample(entry, ctx)
+    ${nativeWatchSampleBlock}
+    return callOk, value
+  end
+  -- Independent calling convention of the former 57 closures.
+  local expectedNames = [[IsPedFalling IsPedRagdoll IsPedRunning IsPedSprinting IsPedStrafing
+    IsPedWalking IsPedStopped IsPedSwimming IsPedSwimmingUnderWater IsPedJumping IsPedDiving
+    IsPedClimbing IsPedVaulting IsPedOnFoot IsPedOnVehicle IsPedInParachuteFreeFall
+    IsPedInFlyingVehicle IsPedDucking IsPedGettingUp IsPedGettingIntoAVehicle IsPedShooting
+    IsPedReloading IsPedInMeleeCombat IsPedDoingDriveby IsPedAimingFromCover IsPedInCover
+    IsPedArmed IsPedCurrentWeaponSilenced IsPedGoingIntoCover IsPlayerFreeAiming
+    IsPlayerTargettingAnything IsPedDeadOrDying IsEntityDead IsPedFatallyInjured IsPedInjured
+    IsPedHuman IsPedCuffed IsPedBeingArrested IsPedBeingJacked IsPedJacking IsEntityInvincible
+    IsPedInAnyVehicle IsPedInAnyPoliceVehicle IsPedInAnyHeli IsPedInAnyPlane IsPedInAnyBoat
+    IsPedInAnySub IsPedInAnyTaxi IsPedHangingOnToVehicle IsPedOnMount IsAimCamActive
+    IsFirstPersonAimCamActive IsGameplayCamRendering GetEntityHealth GetPedArmour
+    GetEntitySpeed GetSelectedPedWeapon]]
+  local playerNames = { IsPlayerFreeAiming = true, IsPlayerTargettingAnything = true }
+  local cameraNames = { IsAimCamActive = true, IsFirstPersonAimCamActive = true, IsGameplayCamRendering = true }
+  local extra = { IsPedArmed = 7, IsPedDeadOrDying = true, IsPedInAnyVehicle = false }
+  local ctx = { ped = 123, playerId = 456 }
+  local index, nativeCalls = 0, 0
+  for name in expectedNames:gmatch('%S+') do
+    index = index + 1
+    local entry = NATIVE_WATCH_LIST[index]
+    assert(entry and entry.name == name, 'watch list changed')
+    local function valueNative(...)
+      nativeCalls = nativeCalls + 1
+      local args = table.pack(...)
+      local expectedCount = cameraNames[name] and 0 or (extra[name] ~= nil and 2 or 1)
+      assert(args.n == expectedCount, name .. ': wrong argument count')
+      if expectedCount > 0 then assert(args[1] == (playerNames[name] and ctx.playerId or ctx.ped)) end
+      if expectedCount == 2 then assert(args[2] == extra[name]) end
+      return 17, 'ignored second return'
+    end
+    protectedDynamicFunctions[name] = valueNative
+    local ok, value = sample(entry, ctx)
+    assert(ok and value == (name == 'GetSelectedPedWeapon' and '17' or 17))
+    for _, returned in ipairs({ false, true, 0 }) do
+      protectedDynamicFunctions[name] = function() return returned end
+      ok, value = sample(entry, ctx)
+      local expected = returned
+      if name == 'GetSelectedPedWeapon' then expected = tostring(expected) end
+      assert(ok and value == expected, 'valid false/zero result was lost')
+    end
+    for _, unavailable in ipairs({ false, {}, 42 }) do
+      protectedDynamicFunctions[name] = unavailable
+      ok, value = sample(entry, ctx)
+      assert(ok and value == (name == 'GetSelectedPedWeapon' and 'nil' or nil))
+    end
+    protectedDynamicFunctions[name] = nil
+    ok, value = sample(entry, ctx)
+    assert(ok and value == (name == 'GetSelectedPedWeapon' and 'nil' or nil))
+    protectedDynamicFunctions[name] = function() end
+    ok, value = sample(entry, ctx)
+    if name == 'GetSelectedPedWeapon' then
+      assert(not ok, 'tostring must still reject a native with zero return values')
+    else
+      assert(ok and value == nil, 'zero native returns must remain an empty sample')
+    end
+    protectedDynamicFunctions[name] = function() return nil end
+    ok, value = sample(entry, ctx)
+    assert(ok and value == (name == 'GetSelectedPedWeapon' and 'nil' or nil), 'explicit nil differs from zero returns')
+    protectedDynamicFunctions[name] = function() error('native failed') end
+    assert(not sample(entry, ctx), 'native errors must stay contained per entry')
+    protectedDynamicFunctions[name] = valueNative
+    assert(sample(entry, ctx), 'native replacement must be read on the next sample')
+  end
+  assert(index == 57 and #NATIVE_WATCH_LIST == 57 and nativeCalls == 114)
+  Trusted.tostring = function() error('format failed') end
+  assert(not sample(NATIVE_WATCH_LIST[57], ctx), 'format errors must stay contained')
+  return 'PASS'
+`;
+assert.equal(lauxlib.luaL_loadstring(nativeWatchSamplingVm, to_luastring(nativeWatchSamplingVector)), lua.LUA_OK);
+const nativeWatchSamplingStatus = lua.lua_pcall(nativeWatchSamplingVm, 0, 1, 0);
+assert.equal(nativeWatchSamplingStatus, lua.LUA_OK, to_jsstring(lua.lua_tostring(nativeWatchSamplingVm, -1)));
+console.log("Native-watch direct sampling (real Lua VM): PASS (57 native signatures)");
+lua.lua_close(nativeWatchSamplingVm);
 assert.doesNotMatch(nativeWatchWorkerBlock, /local nativeWatchWorkerGeneration/);
 assert.match(
   nativeWatchWorkerBlock,
@@ -16915,6 +17011,16 @@ for (const [key, minimum] of [["BlackListedObjects", 200], ["BlackListedVehicles
     "local function repairProtectedMetatable(",
     "\n-- PRESET(FAST)",
   );
+  const globalRepairBlock = blockBetween(
+    client,
+    "        if sweepGlobalMetatable then",
+    "\n        if sweepRawget(globalEnvironment, '_G')",
+  );
+  const wailsRepairBlock = blockBetween(
+    client,
+    "        -- Public getmetatable(Wails)",
+    "\n        if verifyTrustedPublicClosures then",
+  );
 
   // All three identity sites must take their mismatch branch only on an ANSWERED comparison.
   // Losing that on one site is silent: it starts banning clean clients again while the other two
@@ -16962,12 +17068,16 @@ end
 
 local function brokenGetmetatable() error('primitive unavailable') end
 
-local function runCase(probeImpl, checkImpl, tamper)
+local function runCase(site, probeImpl, checkImpl, tamper)
   reported = {}
   Trusted.debug.getmetatable = probeImpl
 ${probeBlock.replace(/^/gm, "  ")}
   local probeTrusted = Trusted.metatableIntrospectionTrusted
-  Trusted.debug.getmetatable = checkImpl
+  local reads = 0
+  Trusted.debug.getmetatable = function(object)
+    reads = reads + 1
+    return checkImpl(object)
+  end
 ${repairBlock.replace(/^/gm, "  ")}
   local trustedIndex = function() end
   local expectedMetatable = { __metatable = false, __index = trustedIndex }
@@ -16979,19 +17089,35 @@ ${repairBlock.replace(/^/gm, "  ")}
   elseif tamper == 'field' then
     expectedMetatable.__index = function() end
   end
-  repairProtectedMetatable(object, expectedMetatable, fields, 'ctx')
-  return 'probe=' .. tostring(probeTrusted)
+  if site == 'helper' then
+    repairProtectedMetatable(object, expectedMetatable, fields, 'ctx')
+  elseif site == 'global' then
+    local globalEnvironment = object
+    local sweepGlobalMetatable = expectedMetatable
+    local sweepMetatableSnapshots = { globalFields = fields }
+    local sweepNext, sweepRawget, sweepRawset, sweepTostring = next, rawget, rawset, tostring
+${globalRepairBlock}
+  else
+    local trustedWailsTable = object
+    local wailsMetatable, trustedWailsMetatableFields = expectedMetatable, fields
+    local sweepNext, sweepRawget, sweepRawset, sweepTostring = next, rawget, rawset, tostring
+${wailsRepairBlock}
+  end
+  return site .. '|probe=' .. tostring(probeTrusted)
     .. '|found=' .. table.concat(reported, ',')
     .. '|index-repaired=' .. tostring(expectedMetatable.__index == trustedIndex)
+    .. '|reads=' .. reads
 end
 
-return table.concat({
-  runCase(realGetmetatable, realGetmetatable, 'none'),
-  runCase(realGetmetatable, realGetmetatable, 'swap'),
-  runCase(opaqueGetmetatable, opaqueGetmetatable, 'none'),
-  runCase(opaqueGetmetatable, opaqueGetmetatable, 'field'),
-  runCase(realGetmetatable, brokenGetmetatable, 'field'),
-}, '\\n')
+local results = {}
+for _, site in ipairs({ 'helper', 'global', 'wails' }) do
+  results[#results + 1] = runCase(site, realGetmetatable, realGetmetatable, 'none')
+  results[#results + 1] = runCase(site, realGetmetatable, realGetmetatable, 'swap')
+  results[#results + 1] = runCase(site, opaqueGetmetatable, opaqueGetmetatable, 'none')
+  results[#results + 1] = runCase(site, opaqueGetmetatable, opaqueGetmetatable, 'field')
+  results[#results + 1] = runCase(site, realGetmetatable, brokenGetmetatable, 'field')
+end
+return table.concat(results, '\\n')
 `;
 
   const vm = lauxlib.luaL_newstate();
@@ -17009,24 +17135,29 @@ return table.concat({
   const lines = to_jsstring(lua.lua_tostring(vm, -1)).split("\n");
   lua.lua_close(vm);
 
-  assert.deepEqual(lines, [
+  const sites = [
+    ["helper", "ctx:identity", "ctx:field:__index"],
+    ["global", "global-environment-metatable:identity", "global-environment-metatable:__index"],
+    ["wails", "wails-metatable:identity", "wails-metatable-field:__index"],
+  ];
+  assert.deepEqual(lines, sites.flatMap(([site, identityFinding, fieldFinding]) => [
     // 1. Transparent runtime, nothing touched: silent.
-    "probe=true|found=|index-repaired=true",
+    `${site}|probe=true|found=|index-repaired=true|reads=1`,
     // 2. Transparent runtime, metatable genuinely swapped: still reported. The change must not have
     //    bought quiet by giving up the detection where it actually works.
-    "probe=true|found=ctx:identity|index-repaired=true",
+    `${site}|probe=true|found=${identityFinding}|index-repaired=true|reads=1`,
     // 3. The false ban: a runtime that cannot see past __metatable makes every protected object
     //    look swapped. Nobody is accused.
-    "probe=false|found=|index-repaired=true",
+    `${site}|probe=false|found=|index-repaired=true|reads=0`,
     // 4. The one that matters most. Same blind runtime, but __index really was replaced - the field
     //    walk reads through the private reference, never touches __metatable, and still catches and
     //    repairs it. Before this, the identity mismatch returned early and took this walk with it,
     //    so on FiveM the field checks had never run at all.
-    "probe=false|found=ctx:field:__index|index-repaired=true",
+    `${site}|probe=false|found=${fieldFinding}|index-repaired=true|reads=0`,
     // 5. Read failure, real tampering behind it: an unavailable primitive is not evidence of a
     //    swap, but it must not suppress the field walk either.
-    "probe=true|found=ctx:field:__index|index-repaired=true",
-  ]);
+    `${site}|probe=true|found=${fieldFinding}|index-repaired=true|reads=1`,
+  ]));
 }
 
 console.log("Wails security regression contracts: PASS");
