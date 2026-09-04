@@ -471,17 +471,27 @@ assert.match(client, /local maxSpeed, action = 9\.5, 'Default'/);
 assert.match(client, /maxSpeed, action = 60\.0, 'Falling'/);
 assert.match(client, /maxSpeed, action = 18\.0, 'Swimming'/);
 
-// Threshold and window are one decision, not two numbers. The lane gates itself on a 2000ms timer
-// inside a worker that ticks every 1900-2100ms, so two consecutive checks can be a full extra tick
-// apart. A window that cannot span (threshold - 1) of those worst-case gaps makes the detection
+// Threshold and window are one decision, not two numbers. The lane gates itself on its own timer
+// inside a worker with its own poll, so two consecutive checks can be a full extra tick apart;
+// both of those are read from the source below rather than restated as literals. A window that
+// cannot span (threshold - 1) of those worst-case gaps makes the detection
 // unreachable rather than stricter - the exact failure mode AGENTS.md records for antiPlayerCrasher.
 const speedStrike = client.match(/'SpeedHack', 'speed-hack:' \.\. action, (\d+), (\d+),/);
 assert.ok(speedStrike, "the SpeedHack confirm call must remain greppable");
 {
   const threshold = Number(speedStrike[1]);
   const windowMs = Number(speedStrike[2]);
-  const workerTickMaxMs = 2100;
-  const gateMs = 2000;
+  // Both read from the source, never restated here. These used to be literals mirroring the
+  // shipped values, which is the same drift trap the numbers themselves are: halving the poll or
+  // the gate left the assertion passing against a cadence the client no longer runs at.
+  const legacyTick = client.match(
+    /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\(\d+, (\d+)\)\)/,
+  );
+  assert.ok(legacyTick, "legacyMain must keep a randomized poll interval");
+  const speedGate = client.match(/state\.speedNextCheckAt = \(speedNow \+ (\d+)\)/);
+  assert.ok(speedGate, "the SpeedHack lane must keep its own gate");
+  const workerTickMaxMs = Number(legacyTick[1]);
+  const gateMs = Number(speedGate[1]);
   // A check happens on the first tick at or after the gate expires, so the worst case is the gate
   // plus a whole tick.
   const worstCaseGapMs = gateMs + workerTickMaxMs;

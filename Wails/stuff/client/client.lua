@@ -14154,7 +14154,7 @@ end)
             -- five native calls. Owner-approved trade (2026-08-30): ~5 cycles per second instead
             -- of 15, at the cost of confirming an invalid rappel task in up to ~2s instead of
             -- ~0.2s, and three samples counting as one incident across a wider span.
-            waitForGameplayDetection('antiPlayerCrasher', Trusted.math.random(1900, 2100))
+            waitForGameplayDetection('antiPlayerCrasher', Trusted.math.random(950, 1050))
             local antiPlayerCrasherActive = enabled('AntiPlayerCrasher')
             local cycleOk, cycleError = Trusted.pcall(function()
                 if not antiPlayerCrasherActive then
@@ -14209,9 +14209,12 @@ end)
                 local now = native('GetGameTimer', 0)
                 -- Sample window, coupled to the poll interval above: it must stay comfortably
                 -- larger than twice the slowest poll, or the third sample always arrives after
-                -- the reset and the counter never reaches three. The poll moved from 500-1000ms
-                -- to ~2000ms, so twice the slowest poll is now 4200ms and the old 2500ms window
-                -- would have made this detection unreachable rather than merely slower.
+                -- the reset and the counter never reaches three. The poll has been 500-1000ms,
+                -- then ~2000ms, and is now ~1000ms again; at the widest of those twice the slowest
+                -- poll was 4200ms, which is why the window sits at 6000ms rather than the original
+                -- 2500ms. Kept at 6000 across the move back down: shrinking it buys nothing and
+                -- every reduction risks the unreachable-detection failure mode. The confirmation
+                -- now spans roughly two seconds of sustained invalid task instead of four.
                 if invalidSamples == 0
                     or (now - invalidSince) % 4294967296 > 6000
                 then
@@ -14377,7 +14380,7 @@ end)
 
     threadRuntime.create(function()
         while true do
-            waitForGameplayDetection('legacyMain', Trusted.math.random(1900, 2100))
+            waitForGameplayDetection('legacyMain', Trusted.math.random(950, 1050))
             local cycleOk, cycleError = Trusted.pcall(function()
                     local state = suite.states
                     syncLegacyPolicyRevision()
@@ -14601,11 +14604,15 @@ end)
                                 observedSpeed = Trusted.math.min(observedSpeed, maximumTrustedSpeed)
                                 -- The cap must stay above the slowest poll of this worker, or a
                                 -- legitimately fast player is judged against an envelope covering
-                                -- less time than actually elapsed. At the previous ~1000ms poll a
-                                -- 1500ms cap never bound; at ~2000ms it would have allowed a
-                                -- vehicle only 200m for two seconds of travel that can legitimately
-                                -- cover 240m, banning fast aircraft on sight. Raise this together
-                                -- with the poll interval above, never independently.
+                                -- less time than actually elapsed - a 1500ms cap at a ~2000ms poll
+                                -- would have allowed a vehicle only 200m for two seconds of travel
+                                -- that can legitimately cover 240m, banning fast aircraft on sight.
+                                -- The poll is back at ~1000ms, so 3000ms no longer binds in steady
+                                -- state and only limits forgiveness after a scheduler hitch.
+                                -- Deliberately not lowered with the poll: this direction is the
+                                -- lenient one, and every metre taken off it is a false ban on a
+                                -- player whose sample was late. Only ever raise it with the poll,
+                                -- never independently.
                                 local envelopeElapsedMs = Trusted.math.min(elapsedMs, 3000)
                                 local allowedDistance = Trusted.math.max(
                                     50.0,
@@ -14636,7 +14643,7 @@ end)
                     if enabled('SpeedHack') and (state.speedNextCheckAt == 0
                         or (speedNow - state.speedNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.speedNextCheckAt = (speedNow + 2000) % 4294967296
+                        state.speedNextCheckAt = (speedNow + 1000) % 4294967296
                         local climbing = native('IsPedClimbing', false, ped)
                         local validSpeedState = (
                             not inVehicle and not native('IsPedOnVehicle', false, ped)
@@ -14695,7 +14702,7 @@ end)
                     if enabled('AntiFreeCam') and (state.freecamNextCheckAt == 0
                         or (freecamNow - state.freecamNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.freecamNextCheckAt = (freecamNow + 3000) % 4294967296
+                        state.freecamNextCheckAt = (freecamNow + 1500) % 4294967296
                         local renderingCam = native('GetRenderingCam', -1)
                         local camera = native('GetFinalRenderedCamCoord', nil)
                         local distanceFromCam = camera and #(camera - coords) or 0.0
@@ -14850,7 +14857,7 @@ end)
                     if enabled('AntiInvincible') and (state.protectionNextCheckAt == 0
                         or (detectionNow - state.protectionNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.protectionNextCheckAt = (detectionNow + 3000) % 4294967296
+                        state.protectionNextCheckAt = (detectionNow + 1500) % 4294967296
                         local invincibleStateValid = not hasGrant('protection') and not dead
                             and not native('IsEntityPositionFrozen', false, ped)
                             and not native('IsPlayerCamControlDisabled', false, playerId)
@@ -14989,7 +14996,7 @@ end)
                     if enabled('AntiNoCombatDamages') and (state.combatProofNextCheckAt == 0
                         or (detectionNow - state.combatProofNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.combatProofNextCheckAt = (detectionNow + 3000) % 4294967296
+                        state.combatProofNextCheckAt = (detectionNow + 1500) % 4294967296
                     if not hasGrant('protection') and not dead then
                         -- GetEntityProofs returns its own success value before the eight proof
                         -- outputs. pcall adds another value in front of that. Keep both layers
@@ -15049,7 +15056,12 @@ end)
                     else
                         state.spectate = 0
                     end
-                    if state.spectate >= 2 then report('AntiSpectate', 'Network spectator mode stayed active') end
+                    -- A consecutive-sample counter, so it is coupled to this worker's poll and
+                    -- must move with it: two samples meant roughly four seconds of held spectator
+                    -- mode at the old ~2000ms poll, and leaving the threshold alone across the
+                    -- halving would have silently cut the required persistence in half. Four
+                    -- samples at ~1000ms restores the original four seconds.
+                    if state.spectate >= 4 then report('AntiSpectate', 'Network spectator mode stayed active') end
 
                     if enabled('AntiSuperJump') and not hasGrant('movement')
                         and native('IsPedDoingBeastJump', false, ped)
@@ -15065,6 +15077,10 @@ end)
                     else
                         state.stamina = 0
                     end
+                    -- Also a consecutive-sample counter. Unlike spectate above, eight samples at
+                    -- the current ~1000ms poll is exactly the eight seconds the reason string
+                    -- claims; at the previous ~2000ms poll it was sixteen. Left at eight on
+                    -- purpose - the halving made the message true rather than breaking it.
                     if state.stamina >= 8 then report('AntiInfiniteStamina', 'Sprint stamina remained full for eight seconds') end
 
                     if enabled('AntiNightVisions') and (state.nightVisionNextCheckAt == 0
@@ -15087,7 +15103,7 @@ end)
                     if enabled('AntiPedModelChange') and (state.pedModelNextCheckAt == 0
                         or (detectionNow - state.pedModelNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.pedModelNextCheckAt = (detectionNow + 3000) % 4294967296
+                        state.pedModelNextCheckAt = (detectionNow + 1500) % 4294967296
                         local model = native('GetEntityModel', 0, ped)
                         local pendingTransition = state.pendingModelTransition
                         if pendingTransition then
@@ -15194,7 +15210,7 @@ end)
                         and (state.weaponInventoryNextCheckAt == 0
                             or (detectionNow - state.weaponInventoryNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.weaponInventoryNextCheckAt = (detectionNow + 3000) % 4294967296
+                        state.weaponInventoryNextCheckAt = (detectionNow + 1500) % 4294967296
                         if Trusted.type(state.weaponCatalog) ~= 'table' then
                             state.weaponCatalog = buildWeaponCatalog()
                         end
@@ -16389,7 +16405,7 @@ threadRuntime.create(function()
     while true do
         waitForGameplayDetection(
             'noClipV1V15',
-            Trusted.math.random(1900, 2100)
+            Trusted.math.random(950, 1050)
         )
         local cycleOk, cycleError = true, nil
         local noClipActive = isDetectionEnabled('NoClip')
@@ -16801,7 +16817,7 @@ end, 'noClipV1V15')
         while true do
             waitForGameplayDetection(
                 'noClipLegacy',
-                Trusted.math.random(1700, 2300)
+                Trusted.math.random(850, 1150)
             )
             local cycleOk, cycleError = true, nil
             local noClipActive = legacyNcEnabled()

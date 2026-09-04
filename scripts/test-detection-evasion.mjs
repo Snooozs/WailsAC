@@ -18,11 +18,11 @@ assert.match(client, /waitForGameplayDetection\('nativeInvariant', Trusted\.math
 // anyway. One cadence, always.
 assert.match(
   client,
-  /waitForGameplayDetection\(\s*'noClipV1V15',\s*Trusted\.math\.random\(1900, 2100\)\s*\)/,
+  /waitForGameplayDetection\(\s*'noClipV1V15',\s*Trusted\.math\.random\(950, 1050\)\s*\)/,
 );
 assert.match(
   client,
-  /waitForGameplayDetection\(\s*'noClipLegacy',\s*Trusted\.math\.random\(1700, 2300\)\s*\)/,
+  /waitForGameplayDetection\(\s*'noClipLegacy',\s*Trusted\.math\.random\(850, 1150\)\s*\)/,
 );
 // The rule, not just the two instances: no worker may poll faster before the session is ready than
 // after it. A bootstrap fast-path is invisible in steady state and only shows up as a join stutter.

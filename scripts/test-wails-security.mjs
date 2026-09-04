@@ -379,7 +379,7 @@ for (const nativeName of [
 ]) {
   assert.match(client, new RegExp(`'${nativeName}'`), `${nativeName} must be bootstrap-pinned`);
 }
-assert.match(client, /freecamNextCheckAt = \(freecamNow \+ 3000\) % 4294967296/);
+assert.match(client, /freecamNextCheckAt = \(freecamNow \+ 1500\) % 4294967296/);
 assert.match(client, /'freecam-occluded-foot', 2, 9000/);
 assert.match(client, /'freecam-occluded', 2, 9000/);
 assert.match(client, /'freecam-distance-fov', 2, 9000/);
@@ -390,10 +390,10 @@ assert.match(client, /'invisible', 2, 15000/);
 assert.match(client, /state\.ragdollNextCheckAt = \(detectionNow \+ 5000\) % 4294967296/);
 assert.match(client, /'no-ragdoll', 2, 15000/);
 assert.match(client, /state\.nightVisionNextCheckAt = \(detectionNow \+ 10000\) % 4294967296/);
-assert.match(client, /state\.pedModelNextCheckAt = \(detectionNow \+ 3000\) % 4294967296/);
+assert.match(client, /state\.pedModelNextCheckAt = \(detectionNow \+ 1500\) % 4294967296/);
 assert.match(client, /state\.afkNextCheckAt = \(detectionNow \+ 10000\) % 4294967296/);
 assert.match(client, /state\.weaponAmmoNextCheckAt = \(detectionNow \+ 5000\) % 4294967296/);
-assert.match(client, /state\.combatProofNextCheckAt = \(detectionNow \+ 3000\) % 4294967296/);
+assert.match(client, /state\.combatProofNextCheckAt = \(detectionNow \+ 1500\) % 4294967296/);
 
 // Every behavior changed in this port must begin disabled for newly-created licenses. Existing
 // customer policy is deliberately untouched and must be enabled only after a controlled FXServer
@@ -10434,7 +10434,7 @@ assert.match(noclipDraft, /if preserveEvidence == true then return end/);
 assert.match(noclipDraft, /resetCurrentNoClip\(ped, true\)/);
 assert.match(
   noclipDraft,
-  /waitForGameplayDetection\(\s*'noClipV1V15',\s*Trusted\.math\.random\(1900, 2100\)[\s\S]*local noClipActive = isDetectionEnabled\('NoClip'\)[\s\S]*commitGameplayDetection\('noClipV1V15'[\s\S]*Trusted\.Citizen\.Wait\(9000\)/,
+  /waitForGameplayDetection\(\s*'noClipV1V15',\s*Trusted\.math\.random\(950, 1050\)[\s\S]*local noClipActive = isDetectionEnabled\('NoClip'\)[\s\S]*commitGameplayDetection\('noClipV1V15'[\s\S]*Trusted\.Citizen\.Wait\(9000\)/,
   "NoClip must decide policy after its trusted boundary and retain a post-commit disabled idle",
 );
 assert.match(predecessorNoClip, /local noClipActive = legacyNcEnabled\(\)/);
@@ -10445,7 +10445,7 @@ assert.match(
   "a live ped generation change must preserve legacy NoClip movement continuity",
 );
 assert.doesNotMatch(client, /waitForNoClipActivation/);
-assert.match(client, /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\(1900, 2100\)\)/);
+assert.match(client, /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\(950, 1050\)\)/);
 assert.match(client, /waitForGameplayDetection\('luaMenu', Trusted\.math\.random\(8500, 11500\)\)/);
 assert.match(
   client,
