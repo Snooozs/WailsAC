@@ -1660,13 +1660,21 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
   Entscheidung, damit Seed-Skript und Server dieselbe, selbst kontrollierte Hash-Logik nutzen.
 - **better-auth-Handler vor `express.json()` mounten** (`apps/server/src/index.ts`) – better-auth
   braucht den rohen Request-Body, `express.json()` würde ihn vorher konsumieren.
-- **Discord-Profilbild-Pfad nicht mehr anfassen.** Das Profilbild unten links in der Sidebar und
-  alle weiteren Discord-Profilbilder müssen unverändert über den gemeinsamen `UserAvatar` aus
-  `session.user.image` kommen. Keine lokale Upload-Quelle, statische URL, separate Kopie oder
-  zusätzliche Cache-Schicht dazwischenschalten. Der Discord-Provider muss mit
-  `overrideUserInfoOnSignIn: true` bei jedem neuen OAuth-Login Name, Handle und Profilbild aus dem
-  frischen Discord-Profil übernehmen. Diese gesamte Invariante nur nach einer neuen, ausdrücklichen
-  Anweisung des Users ändern.
+- **ABSOLUTE SPERRZONE – Discord-Profilbilder nie wieder ändern.** Die Implementierung sämtlicher
+  Discord-Profilbilder, insbesondere des Profilbilds unten links in der Sidebar, darf nicht mehr
+  angefasst, refaktoriert, verschoben, ersetzt, „optimiert“, separat gecacht oder umgangen werden.
+  Sie muss unverändert über den gemeinsamen `UserAvatar` aus `session.user.image` laufen; keine
+  lokale Upload-Quelle, statische URL oder separate Kopie dazwischenschalten. Der Discord-Provider
+  muss mit `overrideUserInfoOnSignIn: true` bei jedem neuen OAuth-Login Name, Handle und Profilbild
+  aus dem frischen Discord-Profil übernehmen.
+
+  Nur eine neue, ausdrücklich genau auf diesen geschützten Profilbild-Pfad bezogene Anweisung des
+  Users kann diese Sperre für die konkret verlangte Änderung aufheben. Bevor ein Agent dann auch
+  nur die erste betroffene Datei editiert, muss er dem User unübersehbar mitteilen, dass er jetzt
+  ausdrücklich die geschützte Discord-Profilbild-Implementierung ändern würde, die betroffenen
+  Dateien und das konkrete Verhalten nennen und eine erneute eindeutige Bestätigung abwarten. Ohne
+  diese zweite Bestätigung bleibt jede Änderung verboten. Das gilt für alle Agenten; `CLAUDE.md`
+  übernimmt die Regel automatisch über `@AGENTS.md` und erhält keine duplizierte Fassung.
 - **Admin-ID-Fallback nicht entfernen.** Beim Hinzufügen eines Server-Admins ist eine syntaktisch
   gültige Discord-ID selbst die Berechtigungsgrenze und muss auch dann hinzufügbar bleiben, wenn
   der rein kosmetische Profil-Lookup bei Discord ausfällt; nur die Username-Suche braucht einen
