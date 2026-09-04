@@ -623,7 +623,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.44['"]/, "resource version must be 0.2.44");
+assert.match(manifest, /version\s+['"]0\.2\.45['"]/, "resource version must be 0.2.45");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -10654,6 +10654,16 @@ assert.match(
   /function stopStream[\s\S]*requestedStreams\.delete\(streamId\)[\s\S]*if \(requestedStreams\.size === 0 && activeConnections\.size === 0\)/,
   "stopping an old stream must not downgrade capture while a replacement is starting",
 );
+assert.match(
+  nuiWebrtcLifecycle,
+  /function stopStream[\s\S]*if \(requestedStreams\.size === 0 && activeConnections\.size === 0\) \{\n\s*scheduleMultistreamIdleRelease\(\);/,
+  "the last viewer must arm the idle grace period, never release the warm capture immediately",
+);
+assert.match(
+  nuiWebrtcLifecycle,
+  /async function handleStartStream\(streamId, iceServers, probeId\) \{\n\s*requestedStreams\.add\(streamId\);\n\s*cancelMultistreamIdleRelease\(\);/,
+  "a replacement start inside the grace window must keep the warm capture",
+);
 const createNuiWebrtcLifecycleForTest = Function(
   "fetch",
   "GetParentResourceName",
@@ -10661,8 +10671,10 @@ const createNuiWebrtcLifecycleForTest = Function(
   "setCaptureQuality",
   "stopCapturingIfIdle",
   "releaseMultistreamCaptureWhenIdle",
+  "setTimeout",
+  "clearTimeout",
   '"use strict";\n' + nuiWebrtcLifecycle +
-    "\nreturn { activeConnections, requestedStreams, pendingRemoteIceCandidates, handleStartStream, handleOffer, handleIceCandidate, stopStream };",
+    "\nreturn { activeConnections, requestedStreams, pendingRemoteIceCandidates, handleStartStream, handleOffer, handleIceCandidate, stopStream, MULTISTREAM_IDLE_RELEASE_DELAY_MS };",
 );
 const testCaptureStream = { getVideoTracks: () => [] };
 let releaseStoppedWarmup;
@@ -10679,6 +10691,8 @@ const stoppedWarmupLifecycle = createNuiWebrtcLifecycleForTest(
     : Promise.resolve(testCaptureStream),
   () => {},
   () => Promise.resolve(),
+  () => 1,
+  () => {},
 );
 const stoppedWarmup = stoppedWarmupLifecycle.handleStartStream("stopped-during-warmup", [], undefined);
 await Promise.resolve();
@@ -10708,6 +10722,8 @@ const replacementLifecycle = createNuiWebrtcLifecycleForTest(
   },
   () => {},
   () => Promise.resolve(),
+  () => 1,
+  () => {},
 );
 const supersededStart = replacementLifecycle.handleStartStream("superseded", [], undefined);
 const replacementStart = replacementLifecycle.handleStartStream("replacement", [], undefined);
@@ -10736,6 +10752,42 @@ assert.equal(
   true,
   "the replacement stream must continue starting without a page refresh",
 );
+// The whole point of the grace window is that an off/on toggle reuses the warm capture instead of
+// rebuilding canvas + WebGL hook + captureStream, so prove all three legs: a stop only arms a timer,
+// a restart inside the window disarms it, and a client nobody watches still releases.
+const graceTimers = new Map();
+let graceTimerId = 0;
+let graceReleases = 0;
+const graceLifecycle = createNuiWebrtcLifecycleForTest(
+  async () => ({ status: 204 }),
+  () => "Wails",
+  "test-capability",
+  async () => testCaptureStream,
+  () => { throw new Error("stopCapturingIfIdle tore down a capture inside the grace window"); },
+  async () => { graceReleases += 1; },
+  (callback, delay) => {
+    graceTimerId += 1;
+    graceTimers.set(graceTimerId, { callback, delay });
+    return graceTimerId;
+  },
+  (id) => graceTimers.delete(id),
+);
+await graceLifecycle.handleStartStream("first", [], undefined);
+graceLifecycle.stopStream("first", "requested");
+assert.equal(graceReleases, 0, "the last viewer must not release the capture synchronously");
+assert.equal(graceTimers.size, 1, "the last viewer must arm exactly one idle release");
+assert.equal(
+  [...graceTimers.values()][0].delay,
+  graceLifecycle.MULTISTREAM_IDLE_RELEASE_DELAY_MS,
+  "the idle release must be armed with the documented grace period",
+);
+await graceLifecycle.handleStartStream("second", [], undefined);
+assert.equal(graceTimers.size, 0, "a restart inside the grace window must disarm the pending release");
+graceLifecycle.stopStream("second", "requested");
+const [pendingGraceRelease] = [...graceTimers.values()];
+pendingGraceRelease.callback();
+await Promise.resolve();
+assert.equal(graceReleases, 1, "an expired grace window must still release a capture nobody watches");
 assert.doesNotMatch(
   blockBetween(nui, "function stopCapturingIfIdle()", "// =========================================================================\n  // WebRTC:"),
   /gameplayProofEnabled/,

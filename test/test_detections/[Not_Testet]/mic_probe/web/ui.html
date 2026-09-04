@@ -1,0 +1,112 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>micprobe</title>
+<script>
+(() => {
+  const RES = (typeof GetParentResourceName === 'function') ? GetParentResourceName() : 'mic_probe';
+
+  function report(line) {
+    fetch(`https://${RES}/report`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ line: String(line) }),
+    }).catch(() => {});
+  }
+
+  let stream = null;
+  let ctx = null;
+  let timer = null;
+
+  async function start() {
+    if (stream) return;
+
+    // Der eigentliche Befund. Fehlt mediaDevices komplett, ist die Frage hier schon beantwortet.
+    report(`api: mediaDevices=${!!navigator.mediaDevices}`
+      + ` getUserMedia=${!!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)}`
+      + ` legacy=${!!navigator.getUserMedia}`
+      + ` secureContext=${window.isSecureContext}`
+      + ` origin=${location.origin}`);
+
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      report('ERGEBNIS: getUserMedia in dieser CEF nicht vorhanden -- Ende');
+      return;
+    }
+
+    // Labels sind vor erteilter Permission leer. Genau das ist die Info.
+    try {
+      const devs = await navigator.mediaDevices.enumerateDevices();
+      const ins = devs.filter((d) => d.kind === 'audioinput');
+      report(`devices: ${ins.length} audioinput, labels=[${ins.map((d) => d.label || '<leer>').join(', ')}]`);
+    } catch (err) {
+      report(`enumerateDevices fehlgeschlagen: ${err.name}: ${err.message}`);
+    }
+
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    } catch (err) {
+      // NotAllowedError = CEF-Permission-Handler lehnt ab, NotFoundError = kein Geraet,
+      // TypeError/undefined = API gar nicht bedienbar. Die Unterscheidung ist der Testwert.
+      report(`ERGEBNIS: getUserMedia abgelehnt -- ${err.name}: ${err.message}`);
+      return;
+    }
+
+    const track = stream.getAudioTracks()[0];
+    if (!track) {
+      report('ERGEBNIS: Stream ohne Audiotrack');
+      stop();
+      return;
+    }
+    report(`ERGEBNIS: Audiotrack da -- label="${track.label}" state=${track.readyState}`);
+    try {
+      report(`settings: ${JSON.stringify(track.getSettings())}`);
+    } catch (err) {
+      report(`getSettings fehlgeschlagen: ${err.name}`);
+    }
+    track.addEventListener('ended', () => report('track ended'));
+
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) {
+      report('kein AudioContext -- Pegel nicht messbar, Track existiert aber');
+      return;
+    }
+    ctx = new AudioContextClass();
+    if (ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch (err) { report(`resume fehlgeschlagen: ${err.name}`); }
+    }
+    report(`audioContext: state=${ctx.state} sampleRate=${ctx.sampleRate}`);
+
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    ctx.createMediaStreamSource(stream).connect(analyser);
+    const buf = new Float32Array(analyser.fftSize);
+
+    timer = setInterval(() => {
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      let peak = 0;
+      for (let i = 0; i < buf.length; i += 1) {
+        const v = buf[i];
+        sum += v * v;
+        const a = Math.abs(v);
+        if (a > peak) peak = a;
+      }
+      const rms = Math.sqrt(sum / buf.length);
+      const db = rms > 0 ? (20 * Math.log10(rms)) : -Infinity;
+      const bars = '#'.repeat(Math.min(20, Math.round(rms * 200)));
+      report(`pegel rms=${rms.toFixed(4)} peak=${peak.toFixed(4)} db=${db === -Infinity ? '-inf' : db.toFixed(1)} |${bars}`);
+    }, 250);
+  }
+
+  function stop() {
+    if (timer) { clearInterval(timer); timer = null; }
+    if (ctx) { ctx.close().catch(() => {}); ctx = null; }
+    if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+  }
+
+  window.addEventListener('message', (event) => {
+    const action = event.data && event.data.action;
+    if (action === 'start') start();
+    else if (action === 'stop') stop();
+  });
+})();
+</script>

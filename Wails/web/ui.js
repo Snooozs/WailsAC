@@ -2443,6 +2443,32 @@
   // Only heartbeat-recovery streams carry a probe id. Keeping it alongside the connection means
   // normal staff multistreams never emit liveness evidence by accident.
   const heartbeatProbeStreams = new Map(); // streamId -> { probeId, healthChecks }
+  // Toggling a card off and straight back on is the normal Multistream workflow. Releasing the
+  // shared capture the instant the last viewer leaves made every such restart pay a full canvas +
+  // WebGL hook + captureStream rebuild - and the hook needs its own warmup before it delivers real
+  // frames again, so the second connect was always slower than the first. Past the Panel's connect
+  // deadline it retried, and each retry stopped the stream and paid the rebuild once more, which is
+  // how "slower" turned into "never connects". The release is already cancellation-aware; it was
+  // just never given any time to be cancelled. Hold the warm capture for a grace period instead -
+  // releaseMultistreamCaptureWhenIdle still re-checks the live stream sets when it finally runs, so
+  // a client nobody is watching always ends up releasing it.
+  const MULTISTREAM_IDLE_RELEASE_DELAY_MS = 30000;
+  let multistreamIdleReleaseTimer = null;
+
+  function cancelMultistreamIdleRelease() {
+    if (multistreamIdleReleaseTimer === null) return;
+    clearTimeout(multistreamIdleReleaseTimer);
+    multistreamIdleReleaseTimer = null;
+  }
+
+  function scheduleMultistreamIdleRelease() {
+    cancelMultistreamIdleRelease();
+    multistreamIdleReleaseTimer = setTimeout(() => {
+      multistreamIdleReleaseTimer = null;
+      releaseMultistreamCaptureWhenIdle(requestedStreams, activeConnections)
+        .catch((err) => console.error('[Wails] Failed to release idle multistream capture:', err));
+    }, MULTISTREAM_IDLE_RELEASE_DELAY_MS);
+  }
 
   function log(...args) {
     // WebRTC signaling test/debug prints, silenced 2026-07-23 - every call site below routes
@@ -2582,6 +2608,7 @@
 
   async function handleStartStream(streamId, iceServers, probeId) {
     requestedStreams.add(streamId);
+    cancelMultistreamIdleRelease();
     if (iceServers && iceServers.length) streamIceServers.set(streamId, iceServers);
     if (!pendingRemoteIceCandidates.has(streamId)) pendingRemoteIceCandidates.set(streamId, []);
     if (typeof probeId === 'string' && probeId.length > 0 && probeId.length <= 128) {
@@ -2721,11 +2748,11 @@
       reason: reason || 'stopped',
     });
 
-    // Last viewer gone: queue one cancellation-aware release. If a replacement start arrives
-    // before it executes, requestedStreams makes the release a no-op and the warm capture survives.
+    // Last viewer gone: arm the grace period instead of releasing now. A replacement start inside
+    // the window cancels it and reuses the warm 1080p capture; otherwise the queued release runs
+    // and still re-checks both stream sets before tearing anything down.
     if (requestedStreams.size === 0 && activeConnections.size === 0) {
-      releaseMultistreamCaptureWhenIdle(requestedStreams, activeConnections)
-        .catch((err) => console.error('[Wails] Failed to release idle multistream capture:', err));
+      scheduleMultistreamIdleRelease();
       return;
     }
     stopCapturingIfIdle();
