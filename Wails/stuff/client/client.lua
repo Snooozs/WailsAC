@@ -9789,12 +9789,30 @@ local publicClosureBaselines = {
     },
 }
 
-local function restoreNamedUpvalue(fn, functionName, targetName, expectedValue)
+-- Share only name-to-index discovery within one non-yielding watchdog pass. Values are always
+-- read live, including previously found cells; no layout or integrity verdict survives a tick.
+local restoreNamedUpvalue = LPH_JIT_MAX(function(fn, functionName, targetName, expectedValue, scans)
     if Trusted.type(Trusted.debug.getupvalue) ~= 'function' then return true end
-    for i = 1, 30 do
+    if Trusted.type(fn) ~= 'function' then return false end
+    local scan = scans[fn]
+    if not scan then
+        scan = { indices = {}, nextIndex = 1 }
+        scans[fn] = scan
+    end
+    local knownIndex = scan.indices[targetName]
+    for i = knownIndex or scan.nextIndex, knownIndex or 30 do
         local readOk, name, value = Trusted.pcall(Trusted.debug.getupvalue, fn, i)
         if not readOk then return false end
-        if not name then return true end
+        if knownIndex and name ~= targetName then return false end
+        if not name then
+            scan.nextIndex = 31
+            return true
+        end
+        if not knownIndex then
+            -- Keep the first occurrence, matching the original per-name search.
+            if scan.indices[name] == nil then scan.indices[name] = i end
+            scan.nextIndex = i + 1
+        end
         if name == targetName then
             if value ~= expectedValue then
                 if reportTamper then reportTamper('closure-upvalue', functionName .. '.' .. targetName) end
@@ -9808,9 +9826,9 @@ local function restoreNamedUpvalue(fn, functionName, targetName, expectedValue)
         end
     end
     return true
-end
+end)
 
-verifyTrustedPublicClosures = function()
+verifyTrustedPublicClosures = LPH_JIT_MAX(function()
     verifyTrustedDebugReferences()
     local executionContextOk = verifySecurityCoroutineContext('wails-watchdog')
     local closureIntegrityOk = true
@@ -9872,80 +9890,90 @@ verifyTrustedPublicClosures = function()
         if reportTamper then reportTamper('closure-upvalue', 'evidence.gameplayProofEnabled') end
     end
 
+    local upvalueScans = {}
     closureIntegrityOk = restoreNamedUpvalue(
-        trustedBanPlayerBody, 'BanPlayer', 'sessionToken', trustedSessionState.token
+        trustedBanPlayerBody, 'BanPlayer', 'sessionToken', trustedSessionState.token, upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
-        trustedBanPlayerBody, 'BanPlayer', 'secureSend', trustedSecureSend
+        trustedBanPlayerBody, 'BanPlayer', 'secureSend', trustedSecureSend, upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
-        trustedBanPlayerBody, 'BanPlayer', 'detectionReportAlreadySent', trustedDetectionReportAlreadySent
+        trustedBanPlayerBody, 'BanPlayer', 'detectionReportAlreadySent', trustedDetectionReportAlreadySent, upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         trustedBanPlayerBody,
         'BanPlayer',
         'trustedDetectionReportAlreadySent',
-        trustedDetectionReportAlreadySent
+        trustedDetectionReportAlreadySent,
+        upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
-        trustedBanPlayerBody, 'BanPlayer', 'clientFullyInitialized', trustedClientFullyInitialized
+        trustedBanPlayerBody, 'BanPlayer', 'clientFullyInitialized', trustedClientFullyInitialized, upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         trustedBanPlayerBody,
         'BanPlayer',
         'trustedClientFullyInitialized',
-        trustedClientFullyInitialized
+        trustedClientFullyInitialized,
+        upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
-        trustedBanPlayerBody, 'BanPlayer', 'detectionConfigRevision', trustedDetectionConfigRevision
+        trustedBanPlayerBody, 'BanPlayer', 'detectionConfigRevision', trustedDetectionConfigRevision, upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         trustedBanPlayerBody,
         'BanPlayer',
         'trustedDetectionConfigRevision',
-        trustedDetectionConfigRevision
+        trustedDetectionConfigRevision,
+        upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
-        trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig
+        trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig, upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         trustedIsEnabledBody,
         'IsEnabled',
         'trustedDetectionConfig',
-        trustedSessionState.detectionConfig
+        trustedSessionState.detectionConfig,
+        upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         trustedIsEnabledBody,
         'IsEnabled',
         'trustedDetectionConfigSnapshot',
-        trustedSessionState.detectionConfigSnapshot
+        trustedSessionState.detectionConfigSnapshot,
+        upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
-        trustedIsEnabledBody, 'IsEnabled', 'clientFullyInitialized', trustedClientFullyInitialized
+        trustedIsEnabledBody, 'IsEnabled', 'clientFullyInitialized', trustedClientFullyInitialized, upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         trustedIsEnabledBody,
         'IsEnabled',
         'trustedClientFullyInitialized',
-        trustedClientFullyInitialized
+        trustedClientFullyInitialized,
+        upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         trustedSecureSend,
         'secureSend',
         'transportSessionId',
-        trustedSessionState.transportSessionId
+        trustedSessionState.transportSessionId,
+        upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         trustedSecureSend,
         'secureSend',
         'transportEpoch',
-        trustedSessionState.transportEpoch
+        trustedSessionState.transportEpoch,
+        upvalueScans
     ) and closureIntegrityOk
     closureIntegrityOk = restoreNamedUpvalue(
         heartbeatTamperReason,
         'heartbeatTamperReason',
         'sessionToken',
-        trustedSessionState.token
+        trustedSessionState.token,
+        upvalueScans
     ) and closureIntegrityOk
 
     -- Restore in-place edits such as `for k in pairs(config) do config[k] = false end`.
@@ -9998,7 +10026,7 @@ verifyTrustedPublicClosures = function()
 
     local hookOk = clearCurrentDebugHook('wails-watchdog')
     return executionContextOk and hookOk and closureIntegrityOk
-end
+end)
 
 -- ----------------------------------------------------------------------------
 -- [3/3] Client WebRTC glue — thin relay between the NUI page (web/ui.js) and the
@@ -11371,13 +11399,9 @@ end)
     -- most valuable thing in the chunk to locate and stub, and it would disable every detection at
     -- once.
     local native = LPH_JIT_MAX(function(name, fallback, ...)
-        -- privatePinnedNative already returns nil for anything that is not a function, so the
-        -- second type() call was a pure duplicate on the hottest path in the client: every native
-        -- call in every detection body paid an extra table lookup plus call, and under the VM that
-        -- is not free. `fn == nil` is exactly as strict, because nil is the only other value that
-        -- helper can produce.
-        local fn = privatePinnedNative(name)
-        if fn == nil then return fallback end
+        -- Same private root and type guard as privatePinnedNative, without another VM call.
+        local fn = protectedDynamicFunctions[name]
+        if Trusted.type(fn) ~= 'function' then return fallback end
         local ok, value = Trusted.pcall(fn, ...)
         if not ok then return fallback end
         return value
@@ -16565,15 +16589,15 @@ end, 'noClipV1V15')
         return isDetectionEnabled('NoClip')
     end
 
-    local function legacyNcNative(name, fallback, ...)
+    local legacyNcNative = LPH_JIT_MAX(function(name, fallback, ...)
         -- This predecessor family is intentionally additive, but it must not
         -- read the public compatibility proxy: an executor can shadow that
         -- surface for one tick without changing the bootstrap-pinned native.
-        local fn = privatePinnedNative(name)
+        local fn = protectedDynamicFunctions[name]
         if Trusted.type(fn) ~= 'function' then return fallback end
         local ok, value = Trusted.pcall(fn, ...)
         return ok and value or fallback
-    end
+    end)
 
     local function legacyNcStrike(name, threshold, windowMs, reason)
         local now = legacyNcNative('GetGameTimer', 0)

@@ -267,7 +267,60 @@ const legacyExtendedCallerFenceBlock = blockBetween(
   "local function repairLegacyLocal(name)",
 );
 assert.doesNotMatch(legacyClientDetectionSuite, /\bWails\.Native\b|\bWails\.BanPlayer\b/);
-assert.match(legacyClientDetectionSuite, /local fn = privatePinnedNative\(name\)/);
+const legacyNativeDispatch = blockBetween(
+  legacyClientDetectionSuite,
+  "local native = LPH_JIT_MAX(function(name, fallback, ...)",
+  "-- These side-effect natives",
+);
+const noClipNativeDispatch = blockBetween(
+  client,
+  "local legacyNcNative = LPH_JIT_MAX(function(name, fallback, ...)",
+  "local function legacyNcStrike",
+);
+for (const dispatcher of [legacyNativeDispatch, noClipNativeDispatch]) {
+  assert.match(dispatcher, /local fn = protectedDynamicFunctions\[name\]/);
+  assert.match(dispatcher, /if Trusted\.type\(fn\) ~= 'function' then return fallback end/);
+  assert.doesNotMatch(dispatcher, /privatePinnedNative\(name\)/);
+}
+const nativeDispatchVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(nativeDispatchVm);
+const nativeDispatchVector = `
+  local function LPH_JIT_MAX(fn) return fn end
+  local Trusted = { type = type, pcall = pcall }
+  local protectedDynamicFunctions = {}
+  ${legacyNativeDispatch}
+  ${noClipNativeDispatch}
+  local function oldNative(legacy, name, fallback, ...)
+    local fn = protectedDynamicFunctions[name]
+    if type(fn) ~= 'function' then return fallback end
+    local ok, value = pcall(fn, ...)
+    if legacy then return ok and value or fallback end
+    if not ok then return fallback end
+    return value
+  end
+  local variants = {
+    false, 12, {}, setmetatable({}, { __call = function() return 'must not call' end }),
+    function() error('native failed') end,
+    function() return nil end, function() return false end, function() return 0 end,
+    function(...) assert(select('#', ...) == 4); return select(4, ...) end,
+  }
+  local function compare()
+    assert(native('test', 'fallback', 1, nil, false, 'last')
+      == oldNative(false, 'test', 'fallback', 1, nil, false, 'last'))
+    assert(legacyNcNative('test', 'fallback', 1, nil, false, 'last')
+      == oldNative(true, 'test', 'fallback', 1, nil, false, 'last'))
+  end
+  compare()
+  for _, fn in ipairs(variants) do protectedDynamicFunctions.test = fn; compare() end
+  protectedDynamicFunctions.test = nil
+  compare() -- Each dispatch must resolve the live private slot again.
+  return 'PASS'
+`;
+assert.equal(lauxlib.luaL_loadstring(nativeDispatchVm, to_luastring(nativeDispatchVector)), lua.LUA_OK);
+const nativeDispatchStatus = lua.lua_pcall(nativeDispatchVm, 0, 1, 0);
+assert.equal(nativeDispatchStatus, lua.LUA_OK, to_jsstring(lua.lua_tostring(nativeDispatchVm, -1)));
+console.log("Pinned native dispatch (real Lua VM): PASS");
+lua.lua_close(nativeDispatchVm);
 assert.match(legacyReportAuthorityBlock, /return candidate\(name, reason\) == true/);
 assert.match(legacyEnabledAuthorityBlock, /enabled-inline-local/);
 assert.match(legacyReportAuthorityBlock, /report-inline-local/);
@@ -289,7 +342,7 @@ assert.match(legacyClientDetectionSuite, /waitForGameplayDetection\(/);
 assert.match(legacyClientDetectionSuite, /privatePinnedNative\('GetEntityProofs'\)/);
 const predecessorNoClip = client.slice(client.indexOf("-- The predecessor NoClip family remains a separate worker"));
 assert.doesNotMatch(predecessorNoClip, /local fn = Wails\.Native\[name\]/);
-assert.match(predecessorNoClip, /local fn = privatePinnedNative\(name\)/);
+assert.match(predecessorNoClip, /local fn = protectedDynamicFunctions\[name\]/);
 
 // The WaveShield port keeps its own client honeypots inside the private Wails event bridge. These
 // must remain mandatory trust-boundary controls; a Panel configuration update must never turn a
@@ -4664,18 +4717,18 @@ assert.doesNotMatch(client, /LPH_NO_UPVALUES\(trusted(?:BanPlayerBody|IsEnabledB
 assert.match(client, /local publicClosureBaselines = \{/);
 assert.match(
   client,
-  /restoreNamedUpvalue\(\s*trustedBanPlayerBody, 'BanPlayer', 'sessionToken', trustedSessionState\.token\s*\)/,
+  /restoreNamedUpvalue\(\s*trustedBanPlayerBody, 'BanPlayer', 'sessionToken', trustedSessionState\.token, upvalueScans\s*\)/,
 );
-assert.match(client, /restoreNamedUpvalue\(\s*trustedBanPlayerBody, 'BanPlayer', 'secureSend', trustedSecureSend\s*\)/);
-assert.match(client, /restoreNamedUpvalue\(\s*trustedBanPlayerBody, 'BanPlayer', 'detectionConfigRevision', trustedDetectionConfigRevision\s*\)/);
-assert.match(client, /restoreNamedUpvalue\(\s*trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig\s*\)/);
+assert.match(client, /restoreNamedUpvalue\(\s*trustedBanPlayerBody, 'BanPlayer', 'secureSend', trustedSecureSend, upvalueScans\s*\)/);
+assert.match(client, /restoreNamedUpvalue\(\s*trustedBanPlayerBody, 'BanPlayer', 'detectionConfigRevision', trustedDetectionConfigRevision, upvalueScans\s*\)/);
+assert.match(client, /restoreNamedUpvalue\(\s*trustedIsEnabledBody, 'IsEnabled', 'detectionConfig', trustedDetectionConfig, upvalueScans\s*\)/);
 assert.match(
   client,
-  /restoreNamedUpvalue\(\s*trustedSecureSend,\s*'secureSend',\s*'transportSessionId',\s*trustedSessionState\.transportSessionId\s*\)/,
+  /restoreNamedUpvalue\(\s*trustedSecureSend,\s*'secureSend',\s*'transportSessionId',\s*trustedSessionState\.transportSessionId,\s*upvalueScans\s*\)/,
 );
 assert.match(
   client,
-  /restoreNamedUpvalue\(\s*trustedSecureSend,\s*'secureSend',\s*'transportEpoch',\s*trustedSessionState\.transportEpoch\s*\)/,
+  /restoreNamedUpvalue\(\s*trustedSecureSend,\s*'secureSend',\s*'transportEpoch',\s*trustedSessionState\.transportEpoch,\s*upvalueScans\s*\)/,
 );
 assert.match(
   client,
@@ -4885,7 +4938,7 @@ assert.match(
 );
 const trustedPublicClosureVerifier = blockBetween(
   client,
-  "verifyTrustedPublicClosures = function()",
+  "verifyTrustedPublicClosures = LPH_JIT_MAX(function()",
   "-- [3/3] Client WebRTC glue",
 );
 assert.match(
@@ -4896,6 +4949,164 @@ assert.match(trustedPublicClosureVerifier, /local hookOk = clearCurrentDebugHook
 assert.match(trustedPublicClosureVerifier, /local closureIntegrityOk = true/);
 assert.match(trustedPublicClosureVerifier, /Trusted\.type\(Trusted\.debug\.setupvalue\) == 'function'/);
 assert.match(trustedPublicClosureVerifier, /return executionContextOk and hookOk and closureIntegrityOk/);
+
+// The search index lasts one verifier call. A cached VALUE or a cross-tick cache would conceal
+// a later upvalue swap; exercise the production helper with real Lua closures, not just a regex.
+const namedUpvalueRepair = blockBetween(
+  client,
+  "local restoreNamedUpvalue = LPH_JIT_MAX(function(",
+  "verifyTrustedPublicClosures = LPH_JIT_MAX(function()",
+);
+assert.match(trustedPublicClosureVerifier, /local upvalueScans = \{\}/);
+assert.equal(
+  [...trustedPublicClosureVerifier.matchAll(/restoreNamedUpvalue\([\s\S]*?,\s*upvalueScans\s*\)/g)].length,
+  16,
+  "every live-state repair must use this pass's search index",
+);
+const upvalueScanVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(upvalueScanVm);
+const upvalueScanVector = `
+  local function LPH_JIT_MAX(fn) return fn end
+  local Trusted = { type = type, pcall = pcall, debug = {} }
+  local findings, reads, stripped, failedIndex, repairMode = {}, 0, false, nil, nil
+  local function reportTamper(context, detail)
+    findings[#findings + 1] = context .. ':' .. detail
+  end
+  local function readCell(fn, index)
+    reads = reads + 1
+    if index == failedIndex then error('unreadable cell') end
+    local name, value = debug.getupvalue(fn, index)
+    if stripped and name then name = '(upvalue)' end
+    return name, value
+  end
+  local function writeCell(fn, index, value)
+    if repairMode == 'throw' then error('unwritable cell') end
+    if repairMode == 'noop' then return end
+    return debug.setupvalue(fn, index, value)
+  end
+  Trusted.debug.getupvalue, Trusted.debug.setupvalue = readCell, writeCell
+  ${namedUpvalueRepair}
+
+  -- Original implementation, retained as the behavior oracle.
+  local function referenceRepair(fn, functionName, targetName, expectedValue)
+    if Trusted.type(Trusted.debug.getupvalue) ~= 'function' then return true end
+    for i = 1, 30 do
+      local readOk, name, value = Trusted.pcall(Trusted.debug.getupvalue, fn, i)
+      if not readOk then return false end
+      if not name then return true end
+      if name == targetName then
+        if value ~= expectedValue then
+          if reportTamper then reportTamper('closure-upvalue', functionName .. '.' .. targetName) end
+          if Trusted.type(Trusted.debug.setupvalue) ~= 'function' then return false end
+          local repairOk = Trusted.pcall(Trusted.debug.setupvalue, fn, i, expectedValue)
+          local verifyOk, verifyName, verifyValue = Trusted.pcall(Trusted.debug.getupvalue, fn, i)
+          return repairOk and verifyOk and verifyName == targetName and verifyValue == expectedValue
+        end
+        return true
+      end
+    end
+    return true
+  end
+
+  local function expected(i)
+    if i == 1 then return false end
+    if i == 2 then return nil end
+    return i
+  end
+  local function fixture(count)
+    local declarations, names = {}, {}
+    for i = 1, count do
+      names[i] = 'v' .. i
+      declarations[i] = 'local v' .. i .. ' = ' .. tostring(expected(i))
+    end
+    return assert(load(table.concat(declarations, '\\n') .. '\\nreturn function() return '
+      .. table.concat(names, ',') .. ' end'))()
+  end
+  local targets = { 8, 1, 5, 3, 12, 2, 7, 30, 4, 6, 9, 10, 11, 31, 1, 2 }
+  local checked = 0
+  for _, count in ipairs({ 0, 1, 2, 12, 30, 31 }) do
+    for _, hideNames in ipairs({ false, true }) do
+      for _, tamper in ipairs({ false, true }) do
+        stripped = hideNames
+        local function run(repair)
+          local fn, scans, verdicts = fixture(count), {}, {}
+          if tamper then for i = 1, count do debug.setupvalue(fn, i, 'tampered') end end
+          findings, reads = {}, 0
+          for _, i in ipairs(targets) do
+            verdicts[#verdicts + 1] = tostring(repair(fn, 'fixture', 'v' .. i, expected(i), scans))
+          end
+          for i = 1, count do
+            local _, value = debug.getupvalue(fn, i)
+            verdicts[#verdicts + 1] = tostring(value)
+          end
+          return table.concat(verdicts, ','), table.concat(findings, ','), reads
+        end
+        local oldValues, oldFindings, oldReads = run(referenceRepair)
+        local newValues, newFindings, newReads = run(restoreNamedUpvalue)
+        assert(oldValues == newValues and oldFindings == newFindings, 'repair behavior changed')
+        assert(newReads <= oldReads, 'search increased primitive calls')
+        checked = checked + 1
+      end
+    end
+  end
+
+  stripped = false
+  assert(not restoreNamedUpvalue(nil, 'fixture', 'v1', false, {}))
+  assert(not restoreNamedUpvalue(0 / 0, 'fixture', 'v1', false, {}))
+  local fn, scans = fixture(12), {}
+  assert(restoreNamedUpvalue(fn, 'fixture', 'v8', 8, scans))
+  -- v1 was encountered while finding v8; its current value must still be read and repaired.
+  debug.setupvalue(fn, 1, 'tampered')
+  assert(restoreNamedUpvalue(fn, 'fixture', 'v1', false, scans))
+  local _, value = debug.getupvalue(fn, 1)
+  assert(value == false)
+  debug.setupvalue(fn, 2, 'tampered')
+  assert(restoreNamedUpvalue(fn, 'fixture', 'v2', nil, scans))
+  _, value = debug.getupvalue(fn, 2)
+  assert(value == nil)
+  local other = fixture(12)
+  debug.setupvalue(other, 8, 'tampered')
+  assert(restoreNamedUpvalue(other, 'fixture', 'v8', 8, scans), 'closures must not share discovery')
+
+  failedIndex = 1
+  assert(not restoreNamedUpvalue(fn, 'fixture', 'v1', false, scans), 'cached reads must fail closed')
+  local fresh = {}
+  assert(not restoreNamedUpvalue(fn, 'fixture', 'v8', 8, fresh), 'new scans must fail closed')
+  failedIndex = nil
+  assert(restoreNamedUpvalue(fn, 'fixture', 'v8', 8, fresh), 'read failure must not skip a cell')
+  for _, mode in ipairs({ 'throw', 'noop', 'unavailable' }) do
+    repairMode = mode
+    Trusted.debug.setupvalue = mode ~= 'unavailable' and writeCell or nil
+    debug.setupvalue(fn, 1, 'tampered')
+    assert(not restoreNamedUpvalue(fn, 'fixture', 'v1', false, scans), 'failed repair must fail closed')
+  end
+  repairMode, Trusted.debug.setupvalue = nil, writeCell
+  assert(restoreNamedUpvalue(fn, 'fixture', 'v1', false, {}), 'next tick must find and repair tamper')
+
+  -- Duplicate names resolve to their first occurrence; stripped/missing names retain the old
+  -- bounded-search behavior. Never assume a Luraph dispatcher exposes source-level cell names.
+  Trusted.debug.getupvalue = function(f, i)
+    local name, v = readCell(f, i)
+    return name and 'duplicate', v
+  end
+  assert(restoreNamedUpvalue(fn, 'fixture', 'absent', nil, scans))
+  assert(restoreNamedUpvalue(fn, 'fixture', 'duplicate', false, scans))
+  Trusted.debug.getupvalue = readCell
+  stripped, reads = true, 0
+  scans = {}
+  for i = 1, 8 do assert(restoreNamedUpvalue(fn, 'fixture', 'v' .. i, expected(i), scans)) end
+  local optimizedReads = reads
+  reads = 0
+  for i = 1, 8 do assert(referenceRepair(fn, 'fixture', 'v' .. i, expected(i))) end
+  assert(optimizedReads == 13 and reads == 104, 'one scan must replace eight identical scans')
+  return 'PASS (' .. checked .. ' equivalence cases; stripped fixture reads ' .. reads .. ' -> ' .. optimizedReads .. ')'
+`;
+assert.equal(lauxlib.luaL_loadstring(upvalueScanVm, to_luastring(upvalueScanVector)), lua.LUA_OK,
+  "named-upvalue search vector must compile");
+const upvalueScanStatus = lua.lua_pcall(upvalueScanVm, 0, 1, 0);
+assert.equal(upvalueScanStatus, lua.LUA_OK, to_jsstring(lua.lua_tostring(upvalueScanVm, -1)));
+console.log("Luraph closure search (real Lua VM): " + to_jsstring(lua.lua_tostring(upvalueScanVm, -1)));
+lua.lua_close(upvalueScanVm);
 
 // loadCall auto-pass fix (found during adversarial self-review 2026-07-23, fixed 2026-07-24): a
 // caller whose own containing function comes from an anonymous/dynamically-loaded chunk (no real

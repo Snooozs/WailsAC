@@ -1583,6 +1583,12 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       **Ausdrücklich nicht `LPH_NO_VIRTUALIZE`:** ein devirtualisierter Native-Dispatcher ist das
       Wertvollste im Chunk zum Auffinden und Stubben, ein Patch dort legt alle Detections auf
       einmal still.
+      `native` und `legacyNcNative` lesen direkt dieselbe private `protectedDynamicFunctions`-
+      Tabelle mit Typprüfung und `pcall`, ohne einen zusätzlichen Aufruf in `privatePinnedNative`.
+      `verifyTrustedPublicClosures` und `restoreNamedUpvalue` bleiben ebenfalls per `LPH_JIT_MAX`
+      virtualisiert. Ihre Namenssuche teilt sich nur innerhalb eines synchronen Prüfdurchlaufs
+      einen Index pro Closure; Werte werden frisch gelesen, der Index verfällt vor dem nächsten
+      Tick. Prüftakte, Reparaturen und die positionsgebundenen Callback-Prüfungen bleiben erhalten.
    3. **Temporäre Instrumentierung darf nicht mitlaufen.** Die 51 Profiler-Scopes hängen jetzt an
       `Trusted.PROFILER_SCOPES` (ausgeliefert `false`). Vorher kostete jeder Scope einen Aufruf in
       `resolveProfilerScopeNatives`, einen `Trusted`-Index, einen `pcall` in die Native, ein
