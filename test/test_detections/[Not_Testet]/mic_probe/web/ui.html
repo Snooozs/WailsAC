@@ -13,26 +13,161 @@
     }).catch(() => {});
   }
 
+  function verdict(kind) {
+    report(`verdict: ${kind}`);
+    fetch(`https://${RES}/verdict`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ verdict: kind }),
+    }).catch(() => {});
+  }
+
+  // Nur NotAllowedError heisst "will nicht". Alles andere heisst "kann nicht" und
+  // darf keinen Kick ausloesen -- kein Mikro, oder das Geraet haengt in Discord/TS.
+  function classify(err) {
+    const name = err && err.name;
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') return 'denied';
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError' || name === 'OverconstrainedError') return 'nodevice';
+    if (name === 'NotReadableError' || name === 'TrackStartError' || name === 'AbortError') return 'busy';
+    return 'unavailable';
+  }
+
   let stream = null;
   let ctx = null;
   let timer = null;
+  let starting = false;
+  let permStatus = null; // festhalten, sonst kann der onchange-Listener wegoptimiert werden
+
+  // Fragt den Permission-Stand ab, OHNE den F8-Allow-Dialog auszuloesen.
+  async function permissionState() {
+    if (navigator.permissions && navigator.permissions.query) {
+      try {
+        const status = await navigator.permissions.query({ name: 'microphone' });
+        permStatus = status;
+        status.onchange = () => report(`permission wechselt -> ${status.state}`);
+        return status.state; // 'granted' | 'denied' | 'prompt'
+      } catch (err) {
+        report(`permissions.query('microphone') nicht unterstuetzt: ${err.name}: ${err.message}`);
+      }
+    }
+    // Fallback ohne Prompt: Geraetelabels sind nur bei erteilter Permission gefuellt.
+    try {
+      const ins = (await navigator.mediaDevices.enumerateDevices()).filter((d) => d.kind === 'audioinput');
+      if (!ins.length) return 'unbekannt (kein audioinput sichtbar)';
+      return ins.some((d) => d.label) ? 'granted (aus Labels abgeleitet)' : 'prompt-oder-denied (Labels leer)';
+    } catch (err) {
+      return `unbekannt (${err.name})`;
+    }
+  }
+
+  async function reportPermission() {
+    if (!navigator.mediaDevices) {
+      report('permission: mediaDevices fehlt komplett');
+      return null;
+    }
+    const state = await permissionState();
+    report(`permission: ${state}`);
+    return state;
+  }
+
+  // Gemeinsamer Pegelmesser fuer beide Quellen (Mikro und Desktop-Audio).
+  async function startMeter(srcStream, tag) {
+    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContextClass) {
+      report('kein AudioContext -- Pegel nicht messbar, Track existiert aber');
+      return;
+    }
+    ctx = new AudioContextClass();
+    if (ctx.state === 'suspended') {
+      try { await ctx.resume(); } catch (err) { report(`resume fehlgeschlagen: ${err.name}`); }
+    }
+    report(`audioContext: state=${ctx.state} sampleRate=${ctx.sampleRate}`);
+
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 2048;
+    ctx.createMediaStreamSource(srcStream).connect(analyser);
+    const buf = new Float32Array(analyser.fftSize);
+
+    timer = setInterval(() => {
+      analyser.getFloatTimeDomainData(buf);
+      let sum = 0;
+      let peak = 0;
+      for (let i = 0; i < buf.length; i += 1) {
+        const v = buf[i];
+        sum += v * v;
+        const a = Math.abs(v);
+        if (a > peak) peak = a;
+      }
+      const rms = Math.sqrt(sum / buf.length);
+      const db = rms > 0 ? (20 * Math.log10(rms)) : -Infinity;
+      const bars = '#'.repeat(Math.min(20, Math.round(rms * 200)));
+      report(`${tag} rms=${rms.toFixed(4)} peak=${peak.toFixed(4)} db=${db === -Infinity ? '-inf' : db.toFixed(1)} |${bars}`);
+    }, 250);
+  }
+
+  // Der eigentlich interessante Pfad: Desktop-Audio wuerde Spiel-SFX UND Mumble
+  // in einem Stream liefern, weil beides am OS-Endpunkt zusammenlaeuft.
+  // Bekannter offener FiveM-Bug (citizenfx/fivem#3241): Allow wird geklickt, die
+  // Promise rejected trotzdem. Genau das misst dieser Test auf DEINEM Build.
+  async function probeDisplay() {
+    if (stream) stop();
+    const has = !!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+    report(`getDisplayMedia vorhanden=${has}`);
+    if (!has) {
+      report('ERGEBNIS: getDisplayMedia in dieser CEF nicht vorhanden -- Ende');
+      return;
+    }
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: true });
+    } catch (err) {
+      report(`ERGEBNIS: getDisplayMedia gescheitert -- ${err.name}: ${err.message}`);
+      return;
+    }
+    const audio = stream.getAudioTracks();
+    report(`ERGEBNIS: getDisplayMedia ok -- video=${stream.getVideoTracks().length} audio=${audio.length}`);
+    if (!audio.length) {
+      report('ERGEBNIS: Stream OHNE Audiotrack -- Desktop-Sound nicht mitgeliefert');
+      stop();
+      return;
+    }
+    report(`audiotrack: label="${audio[0].label}" settings=${JSON.stringify(audio[0].getSettings())}`);
+    // Nur den Audioteil messen; das Videobild interessiert hier nicht.
+    await startMeter(new MediaStream(audio), 'desktop');
+  }
 
   async function start() {
-    if (stream) return;
+    if (stream || starting) return;
+    starting = true;
+    try {
+      await runProbe();
+    } finally {
+      starting = false;
+    }
+  }
 
-    // Der eigentliche Befund. Fehlt mediaDevices komplett, ist die Frage hier schon beantwortet.
+  async function runProbe() {
+
     report(`api: mediaDevices=${!!navigator.mediaDevices}`
       + ` getUserMedia=${!!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)}`
-      + ` legacy=${!!navigator.getUserMedia}`
+      + ` permissions=${!!(navigator.permissions && navigator.permissions.query)}`
       + ` secureContext=${window.isSecureContext}`
       + ` origin=${location.origin}`);
 
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       report('ERGEBNIS: getUserMedia in dieser CEF nicht vorhanden -- Ende');
+      verdict('unavailable');
       return;
     }
 
-    // Labels sind vor erteilter Permission leer. Genau das ist die Info.
+    const state = await reportPermission();
+    if (state === 'prompt') report('hinweis: getUserMedia loest jetzt den F8-Allow-Dialog aus');
+    if (state === 'denied') {
+      // Persistiertes Nein aus einer frueheren Sitzung: kein Dialog mehr noetig.
+      report('hinweis: bereits denied -- kein neuer Dialog, Urteil steht');
+      verdict('denied');
+      return;
+    }
+
     try {
       const devs = await navigator.mediaDevices.enumerateDevices();
       const ins = devs.filter((d) => d.kind === 'audioinput');
@@ -44,9 +179,10 @@
     try {
       stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
     } catch (err) {
-      // NotAllowedError = CEF-Permission-Handler lehnt ab, NotFoundError = kein Geraet,
-      // TypeError/undefined = API gar nicht bedienbar. Die Unterscheidung ist der Testwert.
-      report(`ERGEBNIS: getUserMedia abgelehnt -- ${err.name}: ${err.message}`);
+      // NotAllowedError = abgelehnt bzw. weggeklickt, NotFoundError = kein Geraet.
+      report(`ERGEBNIS: getUserMedia gescheitert -- ${err.name}: ${err.message}`);
+      await reportPermission();
+      verdict(classify(err));
       return;
     }
 
@@ -63,38 +199,10 @@
       report(`getSettings fehlgeschlagen: ${err.name}`);
     }
     track.addEventListener('ended', () => report('track ended'));
+    await reportPermission();
+    verdict('granted');
 
-    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContextClass) {
-      report('kein AudioContext -- Pegel nicht messbar, Track existiert aber');
-      return;
-    }
-    ctx = new AudioContextClass();
-    if (ctx.state === 'suspended') {
-      try { await ctx.resume(); } catch (err) { report(`resume fehlgeschlagen: ${err.name}`); }
-    }
-    report(`audioContext: state=${ctx.state} sampleRate=${ctx.sampleRate}`);
-
-    const analyser = ctx.createAnalyser();
-    analyser.fftSize = 2048;
-    ctx.createMediaStreamSource(stream).connect(analyser);
-    const buf = new Float32Array(analyser.fftSize);
-
-    timer = setInterval(() => {
-      analyser.getFloatTimeDomainData(buf);
-      let sum = 0;
-      let peak = 0;
-      for (let i = 0; i < buf.length; i += 1) {
-        const v = buf[i];
-        sum += v * v;
-        const a = Math.abs(v);
-        if (a > peak) peak = a;
-      }
-      const rms = Math.sqrt(sum / buf.length);
-      const db = rms > 0 ? (20 * Math.log10(rms)) : -Infinity;
-      const bars = '#'.repeat(Math.min(20, Math.round(rms * 200)));
-      report(`pegel rms=${rms.toFixed(4)} peak=${peak.toFixed(4)} db=${db === -Infinity ? '-inf' : db.toFixed(1)} |${bars}`);
-    }, 250);
+    await startMeter(stream, 'mic');
   }
 
   function stop() {
@@ -103,10 +211,16 @@
     if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
   }
 
+  // Laeuft von selbst, sobald die NUI-Seite geladen ist. /micprobe bleibt als
+  // manueller Wiederholungs-Trigger bestehen.
+  start();
+
   window.addEventListener('message', (event) => {
     const action = event.data && event.data.action;
     if (action === 'start') start();
     else if (action === 'stop') stop();
+    else if (action === 'perm') reportPermission();
+    else if (action === 'display') probeDisplay();
   });
 })();
 </script>
