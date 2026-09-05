@@ -1614,6 +1614,8 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       aus demselben Aufrufbeginn. Die laufenden Caller- und Herkunftsprüfungen bleiben frisch.
       Die gesunde Coroutine-Kontextprüfung löscht ihre drei alten Anomalieeinträge direkt;
       Fehlerpfade, aufeinanderfolgende Fehlbeobachtungen und Meldeschwelle bleiben unverändert.
+      Die beiden nachgeschalteten Legacy-Fences melden Fehler direkt im jeweiligen Fehlerzweig;
+      ein gesunder Durchlauf erzeugt dafür keine Hilfs-Closures mehr.
       Der Gameplay-Roster erzeugt seine Capture-Closure nur bei einem fälligen Walk und greift
       direkt auf seine wiederverwendeten Snapshot-Slots zu. Die heißen Ledger-Operationen
       `record`/`active` dekodieren direkt; jede Kapsel behält ihren frischen `pcall`, die bisherige
@@ -1663,6 +1665,8 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       Zustandsfortschreibung und Readiness-Prüfung bleiben getrennt und in derselben Reihenfolge.
       Live-State-Identifier-Signaturen verketten die drei bereits validierten und sortierten
       Strings direkt, ohne zusätzliche Hilfstabelle; Prüfung und Sortierung bleiben unverändert.
+      Der vertrauenswürdige Player-State-Reader liest seinen bestehenden optionalen Native-Cache
+      direkt; First-Use-Auflösung und Fehlergrenzen bleiben unverändert.
    4. **Offen und noch nicht gemessen: `LPH_JIT_MAX` auf Detection-Bodies.** Der Satz „Bodies
       bleiben voll virtualisiert und ohne JIT" wurde für `executorDetection` und `aimBot` in der
       Hälfte aufgeweicht, die seine eigene Begründung trägt — der genannte Grund ist, dass ein Body

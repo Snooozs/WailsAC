@@ -14387,14 +14387,11 @@ end)
                     + (valueE == candidate and 1 or 0)
                 return candidate, votes
             end
-            local function fail(name)
-                if reportTamper then
-                    reportTamper('wails-private-state-leak', 'late-legacy-majority:' .. name)
-                end
+            local expectedBase, baseVotes = gameplayMajorityFive(baseA, baseB, baseC, baseD, baseE)
+            if baseVotes < 3 or Trusted.type(expectedBase) ~= 'function' then
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-majority:base') end
                 return false
             end
-            local expectedBase, baseVotes = gameplayMajorityFive(baseA, baseB, baseC, baseD, baseE)
-            if baseVotes < 3 or Trusted.type(expectedBase) ~= 'function' then return fail('base') end
             if baseA ~= expectedBase or baseB ~= expectedBase or baseC ~= expectedBase
                 or baseD ~= expectedBase or baseE ~= expectedBase
             then
@@ -14403,13 +14400,17 @@ end)
                 if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-base-drift') end
             end
             local baseOk, baseResult = Trusted.pcall(expectedBase, context)
-            if not baseOk or baseResult ~= true then return fail('base-call') end
+            if not baseOk or baseResult ~= true then
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-majority:base-call') end
+                return false
+            end
 
             local expectedGameEvent, gameEventVotes = gameplayMajorityFive(
                 gameEventA, gameEventB, gameEventC, gameEventD, gameEventE
             )
             if gameEventVotes < 3 or Trusted.type(expectedGameEvent) ~= 'function' then
-                return fail('handleLegacyGameEvent')
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-majority:handleLegacyGameEvent') end
+                return false
             end
             if gameEventA ~= expectedGameEvent or gameEventB ~= expectedGameEvent
                 or gameEventC ~= expectedGameEvent or gameEventD ~= expectedGameEvent
@@ -14430,7 +14431,8 @@ end)
                 destroyedVehicleD, destroyedVehicleE
             )
             if destroyedVehicleVotes < 3 or Trusted.type(expectedDestroyedVehicle) ~= 'function' then
-                return fail('deleteOwnedDestroyedVehicle')
+                if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-majority:deleteOwnedDestroyedVehicle') end
+                return false
             end
             if destroyedVehicleA ~= expectedDestroyedVehicle or destroyedVehicleB ~= expectedDestroyedVehicle
                 or destroyedVehicleC ~= expectedDestroyedVehicle or destroyedVehicleD ~= expectedDestroyedVehicle
@@ -16818,14 +16820,11 @@ end, 'noClipV1V15')
                     + (valueE == candidate and 1 or 0)
                 return candidate, votes
             end
-            local function fail(name)
-                if reportTamper then
-                    reportTamper('wails-private-state-leak', 'legacy-noclip-majority:' .. name)
-                end
+            local expectedBase, baseVotes = gameplayMajorityFive(baseA, baseB, baseC, baseD, baseE)
+            if baseVotes < 3 or Trusted.type(expectedBase) ~= 'function' then
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-majority:base') end
                 return false
             end
-            local expectedBase, baseVotes = gameplayMajorityFive(baseA, baseB, baseC, baseD, baseE)
-            if baseVotes < 3 or Trusted.type(expectedBase) ~= 'function' then return fail('base') end
             if baseA ~= expectedBase or baseB ~= expectedBase or baseC ~= expectedBase
                 or baseD ~= expectedBase or baseE ~= expectedBase
             then
@@ -16834,13 +16833,17 @@ end, 'noClipV1V15')
                 if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-base-drift') end
             end
             local baseOk, baseResult = Trusted.pcall(expectedBase, context)
-            if not baseOk or baseResult ~= true then return fail('base-call') end
+            if not baseOk or baseResult ~= true then
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-majority:base-call') end
+                return false
+            end
 
             local expectedEnabled, enabledVotes = gameplayMajorityFive(
                 enabledA, enabledB, enabledC, enabledD, enabledE
             )
             if enabledVotes < 3 or Trusted.type(expectedEnabled) ~= 'function' then
-                return fail('legacyNcEnabled')
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-majority:legacyNcEnabled') end
+                return false
             end
             if enabledA ~= expectedEnabled or enabledB ~= expectedEnabled or enabledC ~= expectedEnabled
                 or enabledD ~= expectedEnabled or enabledE ~= expectedEnabled
@@ -16856,7 +16859,8 @@ end, 'noClipV1V15')
 
             local expectedNative, nativeVotes = gameplayMajorityFive(nativeA, nativeB, nativeC, nativeD, nativeE)
             if nativeVotes < 3 or Trusted.type(expectedNative) ~= 'function' then
-                return fail('legacyNcNative')
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-majority:legacyNcNative') end
+                return false
             end
             if nativeA ~= expectedNative or nativeB ~= expectedNative or nativeC ~= expectedNative
                 or nativeD ~= expectedNative or nativeE ~= expectedNative
@@ -16872,7 +16876,8 @@ end, 'noClipV1V15')
 
             local expectedStrike, strikeVotes = gameplayMajorityFive(strikeA, strikeB, strikeC, strikeD, strikeE)
             if strikeVotes < 3 or Trusted.type(expectedStrike) ~= 'function' then
-                return fail('legacyNcStrike')
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-majority:legacyNcStrike') end
+                return false
             end
             if strikeA ~= expectedStrike or strikeB ~= expectedStrike or strikeC ~= expectedStrike
                 or strikeD ~= expectedStrike or strikeE ~= expectedStrike
@@ -16888,7 +16893,8 @@ end, 'noClipV1V15')
 
             local expectedReset, resetVotes = gameplayMajorityFive(resetA, resetB, resetC, resetD, resetE)
             if resetVotes < 3 or Trusted.type(expectedReset) ~= 'function' then
-                return fail('resetLegacyNc')
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-majority:resetLegacyNc') end
+                return false
             end
             if resetA ~= expectedReset or resetB ~= expectedReset or resetC ~= expectedReset
                 or resetD ~= expectedReset or resetE ~= expectedReset
@@ -16906,7 +16912,8 @@ end, 'noClipV1V15')
                 movementA, movementB, movementC, movementD, movementE
             )
             if movementVotes < 3 or Trusted.type(expectedMovement) ~= 'function' then
-                return fail('legitimateLegacyMovement')
+                if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-majority:legitimateLegacyMovement') end
+                return false
             end
             if movementA ~= expectedMovement or movementB ~= expectedMovement
                 or movementC ~= expectedMovement or movementD ~= expectedMovement

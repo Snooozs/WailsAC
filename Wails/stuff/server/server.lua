@@ -13522,7 +13522,8 @@ local readTrustedPlayerState = (function()
     -- live player into an empty dashboard snapshot even though the heartbeat still counted them.
     local targetId = tonumber(playerId)
     if not targetId or targetId < 1 then return nil end
-    local natives = optionalNatives()
+    local natives = optional
+    if natives == nil then natives = optionalNatives() end
 
     local pedOk, ped = trustedPcall(GetPlayerPed, targetId)
     if not pedOk or type(ped) ~= 'number' or ped ~= ped

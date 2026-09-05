@@ -9621,6 +9621,123 @@ assert.equal(
 assert.equal(lua.lua_toboolean(trustedPlayerStateVehicleVm, -1), true);
 lua.lua_close(trustedPlayerStateVehicleVm);
 
+const optionalNativeFastpath = "local natives = optional\n    if natives == nil then natives = optionalNatives() end";
+assert.equal(trustedPlayerStateReader.split(optionalNativeFastpath).length, 2);
+assert.equal((trustedPlayerStateReader.match(/optionalNatives\(/g) || []).length, 2);
+const optionalReaderFactory = (source) => `function(context)
+    local base = _ENV
+    local _ENV = setmetatable({
+        trustedPcall = function(...) context.trace[#context.trace + 1] = 'pcall'; return pcall(...) end,
+        WailsSessionSecurityPrivate = { resourceBootId = 'boot', ensureConnectionEpoch = function(src)
+            context.trace[#context.trace + 1] = 'epoch:' .. src; return 9
+        end },
+        _G = setmetatable({}, { __index = function(_, name)
+            context.probes = context.probes + 1
+            context.trace[#context.trace + 1] = 'probe:' .. name
+            if context.probes == context.failAt then error(context.token, 0) end
+            if context.missing then return false end
+            return context.api[name]
+        end }),
+    }, { __index = function(_, name) return context.api[name] or base[name] end })
+    ${source.replace("local function optionalNatives()", "local function optionalNatives()\n        context.calls = context.calls + 1")}
+    return readTrustedPlayerState
+end`;
+const optionalNativeVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(optionalNativeVm);
+const optionalNativeVector = `
+local factories = {
+    ${optionalReaderFactory(trustedPlayerStateReader.replace(optionalNativeFastpath, "local natives = optionalNatives()"))},
+    ${optionalReaderFactory(trustedPlayerStateReader)},
+}
+local function encode(value, token)
+    if value == token then return 'error-token' end
+    if type(value) ~= 'table' then
+        if type(value) == 'string' then value = value:gsub('^.-:%d+: ', '') end
+        return type(value) .. ':' .. tostring(value)
+    end
+    local keys, parts = {}, {}
+    for key in pairs(value) do keys[#keys + 1] = key end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    for _, key in ipairs(keys) do parts[#parts + 1] = tostring(key) .. '=' .. encode(value[key], token) end
+    return '{' .. table.concat(parts, ',') .. '}'
+end
+local function execute(factory, old, mode, failAt)
+    local context = { api = {}, trace = {}, calls = 0, probes = 0, token = {}, failAt = failAt,
+        missing = mode == 'missing' }
+    local function setApi(generation)
+        for _, name in ipairs({ 'GetPlayerPed', 'GetEntityCoords', 'GetEntityHealth', 'GetVehiclePedIsIn',
+            'IsPedInAnyVehicle', 'IsPedSwimming', 'GetEntitySpeed', 'GetEntityVelocity', 'GetSelectedPedWeapon',
+            'GetAmmoInPedWeapon', 'GetEntityModel', 'GetPlayerName', 'GetPlayerIdentifierByType',
+            'GetPlayerPing', 'GetPedArmour', 'GetEntityHeading' }) do
+            context.api[name] = function(...)
+                context.trace[#context.trace + 1] = name .. ':' .. generation .. ':' .. encode(table.pack(...), context.token)
+                if mode == name then error(context.token, 0) end
+                if name == 'GetPlayerPed' then return 100 end
+                if name == 'GetEntityCoords' then
+                    local x = 1
+                    if mode == 'bad-coords' then x = false end
+                    return { x = x, y = 2, z = 3 }
+                end
+                if name == 'GetEntityHealth' then return 200 end
+                if name == 'GetVehiclePedIsIn' then return mode == 'vehicle' and 777 or 0 end
+                if name == 'IsPedInAnyVehicle' or name == 'IsPedSwimming' then return false end
+                if name == 'GetEntityVelocity' then return { z = -3 } end
+                if name == 'GetSelectedPedWeapon' then return 453432689 end
+                if name == 'GetPlayerName' then return 'Player-' .. generation end
+                if name == 'GetPlayerIdentifierByType' then return 'license:test' end
+                return generation
+            end
+        end
+    end
+    setApi(1)
+    local reader, results = factory(context), {}
+    local targets = table.pack(nil, false, 0, -1, 'bad', 42, 43, '44')
+    for index = 1, targets.n do
+        if index == 7 then setApi(2); context.missing = false end
+        local result = table.pack(pcall(reader, targets[index]))
+        results[#results + 1] = encode(result, context.token)
+        if index <= 5 then assert(context.calls == 0 and context.probes == 0 and result.n == 2 and result[2] == nil) end
+        if mode == 'healthy' and failAt == 0 and index >= 6 then
+            assert(result[1] and result[2].id == tonumber(targets[index]))
+            assert(result[2].speed == 1 and result[2].name == 'Player-' .. (index == 6 and 1 or 2),
+                'optional natives remain the first snapshot; ordinary native calls stay fresh')
+        end
+        if index == 6 and failAt > 0 then
+            assert(result.n == 2 and result[1] == false and result[2] == context.token,
+                'an interrupted first snapshot propagates the original error')
+        end
+        if mode == 'missing' and index >= 6 and (failAt == 0 or index > 6) then
+            assert(result[1] and result[2])
+            if failAt == 0 then
+                assert(result[2].speed == nil and result[2].verticalVelocity == nil,
+                    'missing optional natives remain false-memoized after their globals appear')
+            else
+                assert(result[2].speed == 2 and result[2].verticalVelocity == -3,
+                    'an interrupted first snapshot retries against the now available natives')
+            end
+        end
+    end
+    assert(context.calls == (old and 3 or (failAt > 0 and 2 or 1)), 'warm getter calls removed; failed initialization retries')
+    assert(context.probes == 10 + failAt, 'identical first-use native probes and retry order')
+    return table.concat(results, '|') .. '/' .. table.concat(context.trace, '|')
+end
+local cases = 0
+for _, mode in ipairs({ 'healthy', 'missing', 'vehicle', 'bad-coords', 'GetPlayerPed', 'GetEntityCoords',
+    'GetEntityVelocity', 'GetEntitySpeed', 'GetPlayerName' }) do
+    for _, failAt in ipairs({ 0, 1, 5, 10 }) do
+        assert(execute(factories[1], true, mode, failAt) == execute(factories[2], false, mode, failAt),
+            mode .. '/' .. failAt)
+        cases = cases + 1
+    end
+end
+return cases
+`;
+const optionalNativeStatus = lauxlib.luaL_dostring(optionalNativeVm, to_luastring(optionalNativeVector));
+assert.equal(optionalNativeStatus, lua.LUA_OK,
+  `optional native cache fastpath must preserve the complete reader: ${lua.lua_tojsstring(optionalNativeVm, -1)}`);
+assert.equal(lua.lua_tointeger(optionalNativeVm, -1), 36);
+lua.lua_close(optionalNativeVm);
+
 const requestInitHandler = blockBetween(
   server,
   "RegisterNetEvent('wails:requestInit')",
