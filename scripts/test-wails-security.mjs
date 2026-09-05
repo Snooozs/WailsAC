@@ -873,13 +873,13 @@ assert.ok(
 );
 assert.match(
   reportHandler.slice(normalReportBypassStart, normalReportPersistStart),
-  /acknowledgeDurableDetectionReport\(src, reportId\)[\s\S]*return/,
+  /acknowledgeDurableDetectionReport\(src, reportId, detectionType, reason, reportRevision\)[\s\S]*return/,
   "a bypassed admitted report must be acknowledged without entering the ban pipeline",
 );
 assert.doesNotMatch(reportHandler, /TriggerClientEvent\(\s*'wails:detection-report:ack'/);
 assert.match(
   server,
-  /local function acknowledgeDurableDetectionReport\(src, reportId\)[\s\S]*markReceivedDetectionReportId\(src, reportId\)[\s\S]*TriggerClientEvent\(\s*'wails:detection-report:ack'/,
+  /local function acknowledgeDurableDetectionReport\(src, reportId, detectionType, reason, reportRevision\)[\s\S]*markReceivedDetectionReportId\(src, reportId\)[\s\S]*TriggerClientEvent\(\s*'wails:detection-report:ack'/,
 );
 assert.match(reportHandler, /local reportRevision = tonumber\(body\.configRevision\)/);
 assert.doesNotMatch(server, /RegisterServerEvent\('wails:reportDetection'\)/);
@@ -1022,7 +1022,7 @@ assert.ok(
 );
 assert.match(
   heartbeatReportWitness.slice(heartbeatBypassGate, heartbeatGameplayBan),
-  /acknowledgeDurableDetectionReport\(src, reportId\)[\s\S]*return true/,
+  /acknowledgeDurableDetectionReport\(src, reportId, detectionType, reasonText, reportRevision\)[\s\S]*return true/,
 );
 
 const legacyDetectionSuite = server.slice(server.indexOf("-- Legacy server-authoritative detection suite"));
@@ -4708,8 +4708,17 @@ assert.match(
   /reportWitness:match\('\^\(%d\+\),\(%d\+\),\(\[\^,\]\+\),\(\[\^,\]\*\)\$'\)/,
   "the fallback witness must bind the report to its detection-policy revision",
 );
-assert.match(serverDetectionWitnessHandler, /if hasReceivedDetectionReportId\(src, reportId\) then/);
+assert.match(
+  serverDetectionWitnessHandler,
+  /if hasReceivedDetectionReportId\(src, reportId\) and not healthRefillReplay\s*and not WailsSessionSecurityPrivate\.healthRefillReportKey\(detectionType, reason\)\s*then/,
+  "health report ACKs must not bypass canonical reason and policy revision matching",
+);
 assert.match(serverDetectionWitnessHandler, /reportState\.ackWitnessCounts\[reportId\] >= 5/);
+assert.match(
+  serverDetectionWitnessHandler,
+  /if healthRefillReplay and healthRefillReplay\.revision == reportRevision\s*and healthRefillReplay\.canonicalReason == WailsSessionSecurityPrivate\.healthRefillReportKey\(detectionType, reason\)[\s\S]*receivedState\.ackWitnessCounts\[reportId\] >= 5/,
+  "matching health report replays retain the existing heartbeat ACK stall limit",
+);
 assert.match(serverDetectionWitnessHandler, /Client protection acknowledgement stalled/);
 assert.match(
   serverDetectionWitnessHandler,
@@ -12579,9 +12588,9 @@ const publicInstalledObservation = blockBetween(
 assert.match(publicInstalledObservation, /bounded telemetry/);
 assert.doesNotMatch(publicInstalledObservation, /grantPlayerAction\(|recordInstalledPersistentState\(|recordInstalledEntityIntent\(/);
 // The only thing a client observation may do is record a bounded witness. It still creates no
-// grant, intent or persistent state. Exactly three witnesses exist and each is narrowly keyed:
+// grant, intent or persistent state. Exactly four witnesses exist and each is narrowly keyed:
 // movement by category, appearance by the single native SetPlayerModel, weapon by the single
-// native GiveWeaponToPed. The trailing `end` is part of the last pin on purpose - it is what makes
+// native GiveWeaponToPed, health refill by four healing natives. The trailing `end` makes
 // this an exhaustive list rather than a list of the branches someone remembered to pin.
 assert.match(
   publicInstalledObservation,
@@ -12593,7 +12602,11 @@ assert.match(
 );
 assert.match(
   publicInstalledObservation,
-  /elseif nativeName == 'GiveWeaponToPed' then[\s\S]*WailsSessionSecurityPrivate\.recordClientWeaponWitness\(src, originResource, detail\)\s*end/,
+  /elseif nativeName == 'GiveWeaponToPed' then[\s\S]*WailsSessionSecurityPrivate\.recordClientWeaponWitness\(src, originResource, detail\)\s*elseif nativeName == 'SetEntityHealth'/,
+);
+assert.match(
+  publicInstalledObservation,
+  /elseif nativeName == 'SetEntityHealth' or nativeName == 'ResurrectPed'\s*or nativeName == 'ReviveInjuredPed' or nativeName == 'NetworkResurrectLocalPlayer'\s*then\s*WailsSessionSecurityPrivate\.recordClientHealthRefillWitness\(src, originResource, nativeName\)\s*end/,
 );
 // The quiet failure mode is widening this to `action == 'appearance'`: SetEntityVisible,
 // SetEntityAlpha, ResetEntityAlpha, SetPedCanRagdoll and both plate setters share that category
@@ -12603,6 +12616,7 @@ assert.doesNotMatch(publicInstalledObservation, /action == 'appearance'/);
 // Same failure mode, same reason, for the weapon witness: AddAmmoToPed, AddPedAmmo, SetPedAmmo,
 // SetAmmoInClip and RefillAmmoInstantly all share the `weapon` category and run constantly.
 assert.doesNotMatch(publicInstalledObservation, /action == 'weapon'/);
+assert.doesNotMatch(publicInstalledObservation, /action == 'protection'/);
 assert.match(
   publicInstalledObservation,
   /matchesCurrentPublicSession\([\s\S]*allowRequest\(src, 'installed'\)[\s\S]*isInstalledIntegrationResource\(originResource\)[\s\S]*recordClientMovementWitness/,
@@ -12795,7 +12809,7 @@ const secureDetectionHandler = blockBetween(
 );
 assert.match(
   secureDetectionHandler,
-  /hasClientReportActionWindow\(src, detectionType\)[\s\S]*?acknowledgeDurableDetectionReport\(src, reportId\)/,
+  /hasClientReportActionWindow\(src, detectionType\)[\s\S]*?acknowledgeDurableDetectionReport\(src, reportId, detectionType, reason, reportRevision\)/,
 );
 const heartbeatDetectionWitnessHandler = blockBetween(
   server,
@@ -12804,7 +12818,7 @@ const heartbeatDetectionWitnessHandler = blockBetween(
 );
 assert.match(
   heartbeatDetectionWitnessHandler,
-  /hasClientReportActionWindow\(src, detectionType\)[\s\S]*?acknowledgeDurableDetectionReport\(src, reportId\)/,
+  /hasClientReportActionWindow\(src, detectionType\)[\s\S]*?acknowledgeDurableDetectionReport\(src, reportId, detectionType, reasonText, reportRevision\)/,
 );
 assert.match(client, /local trustedLegacyLocalGuard = \{[\s\S]*?hasGrant = hasGrant,[\s\S]*?confirm = confirm/);
 assert.match(client, /enabledAuthorityA = enabled,[\s\S]*enabledAuthorityE = enabled/);

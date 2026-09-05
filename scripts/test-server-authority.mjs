@@ -566,4 +566,301 @@ assert.equal(lua.lua_pcall(liveStateVm, 0, 0, 0), 0,
 lua.lua_close(liveStateVm);
 console.log("Live-state signatures: PASS (133 cases; one temporary table, loop and concat call removed)");
 
+// Execute the production witness, ACK ledger and both admitted report carriers together.
+const healthBlock = (start, end) => {
+  const from = server.indexOf(start);
+  const to = server.indexOf(end, from + start.length);
+  assert.ok(from >= 0 && to > from, `missing health-refill source boundary: ${start}`);
+  return server.slice(from, to);
+};
+const healthWitnessSource = healthBlock(
+  "function WailsSessionSecurityPrivate.recordClientHealthRefillWitness(", "-- Weapon counterpart,");
+const healthAckSource = healthBlock("local function normalizeDetectionReportId(",
+  "WailsSessionSecurityPrivate.disconnectClientSession = function(");
+const healthHeartbeatSource = healthBlock("local function handleHeartbeatDetectionReportWitness(",
+  "-- Never log packet contents here:");
+const healthSecureSource = healthBlock("local function isClientDetectionReady(",
+  "-- handleNativeProvenanceObservation / native_provenance_observation REMOVED");
+const healthObservationSource = healthBlock("RegisterNetEvent('wails:installedActionObservation')",
+  "-- Managed client resources must announce");
+const healthTimerSource = healthBlock("function WailsSessionSecurityPrivate.timerDelta(",
+  "function WailsSessionSecurityPrivate.ensureConnectionEpoch(");
+const healthCategories = healthBlock("    installedActionNativeCategories = {", "    installedIntentNativeKinds = {");
+const healthConstants = ["clientHealthRefillWitnessTtlMs", "clientHealthRefillWitnessBudget",
+  "clientHealthRefillWitnessWindowMs", "maxReceivedDetectionReportIds", "timerModulus", "timerHalfRange"]
+  .map((key) => {
+    const entry = server.match(new RegExp(`^    ${key} = ([0-9]+),$`, "m"));
+    assert.ok(entry, `missing ${key}`);
+    return `${key} = ${entry[1]},`;
+  }).join("\n");
+for (const carrier of [healthHeartbeatSource, healthSecureSource]) {
+  for (const gate of ["resolveDetectionConfig(", "clientReadyIssued", "reportConfig[detectionType] ~= true",
+    "hasGameplayBypass(src, detectionType)", "hasClientReportActionWindow(src, detectionType)"]) {
+    assertOrdered(carrier, gate, "suppressInstalledHealthRefillReport(");
+  }
+}
+assertOrdered(healthObservationSource, "matchesCurrentPublicSession(", "recordClientHealthRefillWitness(");
+assertOrdered(healthObservationSource, "isInstalledIntegrationResource(originResource)", "recordClientHealthRefillWitness(");
+const healthOuterSecure = healthBlock("AddEventHandler('wails:transport:v2:message',",
+  "-- Fired when the first client admission pass");
+for (const gate of ["guardInternalEvent(", "meta.sessionId ~= state.transportSessionId",
+  "meta.epoch ~= state.transportSessionEpoch", "state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[src]"]) {
+  assertOrdered(healthOuterSecure, gate, "handler(src, body, meta)");
+}
+const healthOuterHeartbeat = healthBlock("AddEventHandler('machmaldieseseinedingoderso',",
+  "AddEventHandler('wails:transport:v2:violation',");
+assertOrdered(healthOuterHeartbeat, "matchesCurrentPublicSession(", "handleHeartbeatDetectionReportWitness(src, reportWitness)");
+assertOrdered(healthOuterHeartbeat, "if not expectedTag or expectedTag ~= tag then",
+  "handleHeartbeatDetectionReportWitness(src, reportWitness)");
+const healthDrop = healthBlock("AddEventHandler('playerDropped', function()",
+  "function WailsSessionSecurityPrivate.reviveRecentVictims(");
+const healthCleanup = healthBlock("    local function clearPlayerState(src)", "    local function strikeState(");
+const healthDropLines = ["WailsSessionSecurityPrivate.clientHealthRefillWitnesses[src] = nil",
+  "receivedDetectionReportIds[src] = nil"].map((line) => {
+  assert.ok(healthDrop.includes(line), `missing disconnect cleanup: ${line}`);
+  return line;
+}).join("\n");
+assert.ok(healthCleanup.includes("WailsSessionSecurityPrivate.clientHealthRefillWitnesses[src] = nil"));
+const healthVector = `
+  local now, installed, allowed, sessionValid, bypass, grant, missingPolicy
+  local acks, bans, faults, suppressCalls, observed
+  local receivedDetectionReportIds, sessionTokens, crossChannelLiveness, detectionConfig
+  local WailsSessionSecurityPrivate = { ${healthConstants} ${healthCategories} }
+  local P = WailsSessionSecurityPrivate
+  function GetGameTimer() return now end
+  function logPlayerDev() end
+  function allowRequest() return allowed end
+  function TriggerClientEvent(event, src, token, id)
+    assert(event == 'wails:detection-report:ack' and token == sessionTokens[src])
+    acks[#acks + 1] = { src = src, id = id }
+  end
+  function reportAndBanPlayer(src, kind, reason, flag, callback)
+    assert(flag == false and type(callback) == 'function')
+    bans[#bans + 1] = { src = src, kind = kind, reason = reason }
+  end
+  P.isInstalledIntegrationResource = function(resource) return installed[resource] == true end
+  P.matchesCurrentPublicSession = function(src, token, id, epoch)
+    return sessionValid and src == 1 and token == 'token' and id == 'transport' and epoch == 7
+  end
+  P.resolveDetectionConfig = function() if not missingPolicy then return detectionConfig end end
+  P.hasGameplayBypass = function() return bypass end
+  P.hasClientReportActionWindow = function() return grant end
+  P.isAlwaysOnClientReport = function() return false end
+  P.boundedPublicDiagnostic = function(value) return value end
+  P.disconnectClientSession = function(src, why) faults[#faults + 1] = why; return false end
+  P.recordClientMovementWitness = function() end
+  P.recordClientAppearanceWitness = function() end
+  P.recordClientWeaponWitness = function() end
+  function RegisterNetEvent() end
+  function AddEventHandler(name, callback) assert(name == 'wails:installedActionObservation'); observed = callback end
+  ${healthTimerSource}
+  ${healthWitnessSource}
+  ${healthAckSource}
+  ${healthHeartbeatSource}
+  ${healthSecureSource}
+  ${healthObservationSource}
+  local suppress = P.suppressInstalledHealthRefillReport
+  P.suppressInstalledHealthRefillReport = function(...)
+    suppressCalls = suppressCalls + 1
+    return suppress(...)
+  end
+  local function reset()
+    now, installed, allowed, sessionValid = 0, { framework = true }, true, true
+    bypass, grant, missingPolicy = false, false, false
+    acks, bans, faults, suppressCalls = {}, {}, {}, 0
+    P.clientHealthRefillWitnesses, P.connectionEpochs = {}, { [1] = 7, [2] = 8 }
+    P.detectionConfigRevision = 2
+    receivedDetectionReportIds, sessionTokens = {}, { [1] = 'token', [2] = 'other' }
+    crossChannelLiveness = { [1] = { clientReadyIssued = true } }
+    detectionConfig = { AntiInfiniteRefill = true, GodMode = true }
+    source = 1
+  end
+  local function record(native)
+    if native == nil then native = 'SetEntityHealth' end
+    return P.recordClientHealthRefillWitness(1, 'framework', native)
+  end
+  local function spent() return P.clientHealthRefillWitnesses[1].spent end
+  local function reason(delta) return 'Repeated health increase by ' .. (delta or '40') .. ' in one second' end
+  local function deliver(carrier, id, text, revision, kind)
+    id, text, revision, kind = id or '1', text or reason(), revision or 1, kind or 'AntiInfiniteRefill'
+    if carrier == 'secure' then
+      return handleSecureDetectionReport(1, { reportId = id, detectionType = kind,
+        reason = text, configRevision = revision })
+    end
+    return handleHeartbeatDetectionReportWitness(1, id .. ',' .. revision .. ',' .. kind .. ',' .. text:gsub(' ', '?'))
+  end
+  assert(P.clientHealthRefillWitnessTtlMs == 8000 and P.clientHealthRefillWitnessBudget == 6
+    and P.clientHealthRefillWitnessWindowMs == 60000 and P.maxReceivedDetectionReportIds == 64)
+  for _, native in ipairs({ 'SetEntityHealth', 'ResurrectPed', 'ReviveInjuredPed', 'NetworkResurrectLocalPlayer' }) do
+    reset(); observed('framework', native, false, 'token', 'transport', 7)
+    assert(spent() == 0 and P.consumeClientHealthRefillWitness(1) and spent() == 1)
+    assert(not P.consumeClientHealthRefillWitness(1), 'single observation must be single-use')
+  end
+  for _, native in ipairs({ false, 42, {}, '', 'SetPedArmour', 'AddArmourToPed', 'SetEntityInvincible',
+      'SetPlayerInvincible', 'SetEntityProofs', 'SetEntityCanBeDamaged', 'SetPedMaxHealth' }) do
+    reset(); assert(not record(native)); observed('framework', native, {}, 'token', 'transport', 7)
+    assert(P.clientHealthRefillWitnesses[1] == nil and not P.consumeClientHealthRefillWitness(1))
+  end
+  reset(); assert(not P.recordClientHealthRefillWitness(1, 'framework', nil))
+  assert(not P.recordClientHealthRefillWitness(3, 'framework', 'SetEntityHealth'))
+  for _, invalid in ipairs({ 'session', 'rate', 'resource', 'token', 'transport', 'epoch' }) do
+    reset(); sessionValid = invalid ~= 'session'; allowed = invalid ~= 'rate'
+    if invalid == 'resource' then installed.framework = false end
+    observed('framework', 'SetEntityHealth', {}, invalid == 'token' and 'bad' or 'token',
+      invalid == 'transport' and 'bad' or 'transport', invalid == 'epoch' and 8 or 7)
+    assert(P.clientHealthRefillWitnesses[1] == nil, invalid .. ' must fail before recording')
+  end
+  for _, resource in ipairs({ false, 23, {}, '', 'uninstalled' }) do
+    reset(); observed(resource, 'SetEntityHealth', {}, 'token', 'transport', 7)
+    assert(P.clientHealthRefillWitnesses[1] == nil)
+  end
+  reset(); observed(nil, 'SetEntityHealth', {}, 'token', 'transport', 7)
+  assert(P.clientHealthRefillWitnesses[1] == nil)
+  for _, delay in ipairs({ 7999, 8000, 8001 }) do
+    for _, start in ipairs({ 0, 4294963296, -4000 }) do
+      reset(); now = start; assert(record()); now = (start + delay) % P.timerModulus
+      assert(P.consumeClientHealthRefillWitness(1) == (delay < 8000), 'TTL including wrap')
+      assert(not P.consumeClientHealthRefillWitness(1))
+    end
+  end
+  reset(); assert(record()); local same = P.clientHealthRefillWitnesses[1]
+  for i = 1, 20 do now = i * 100; assert(record()); assert(P.clientHealthRefillWitnesses[1] == same) end
+  now = 9000; assert(P.consumeClientHealthRefillWitness(1) and spent() == 1)
+  assert(not P.consumeClientHealthRefillWitness(1), 'refresh must not stack')
+  for _, boundary in ipairs({ 59999, 60000 }) do
+    reset()
+    for i = 1, 6 do assert(record() and P.consumeClientHealthRefillWitness(1)) end
+    assert(spent() == 6); assert(record()); assert(not P.consumeClientHealthRefillWitness(1))
+    now = boundary; assert(record())
+    assert(P.consumeClientHealthRefillWitness(1) == (boundary == 60000), 'budget reset boundary')
+  end
+  reset(); for i = 1, 6 do assert(record() and P.consumeClientHealthRefillWitness(1)) end
+  now = 59999; assert(record()); now = 60000
+  assert(P.consumeClientHealthRefillWitness(1) and spent() == 1, 'consumer must reset elapsed window too')
+  reset(); assert(record()); installed.framework = false
+  assert(not P.consumeClientHealthRefillWitness(1)); installed.framework = true
+  assert(not P.consumeClientHealthRefillWitness(1), 'resource restart cannot resurrect spent/invalidated witness')
+  reset(); assert(record()); P.connectionEpochs[1] = 9
+  assert(not P.consumeClientHealthRefillWitness(1)); assert(record())
+  assert(P.consumeClientHealthRefillWitness(1) and spent() == 1)
+  reset(); assert(record()); assert(not P.consumeClientHealthRefillWitness(2)); P.connectionEpochs[1] = nil
+  assert(not P.consumeClientHealthRefillWitness(1))
+  for _, delta in ipairs({ '40', '41', '200' }) do
+    for _, sanitized in ipairs({ false, true }) do
+      reset(); assert(record()); local text = reason(delta); if sanitized then text = text:gsub(' ', '?') end
+      assert(suppress(1, 'AntiInfiniteRefill', text, '1', 1) and #acks == 1 and spent() == 1)
+      assert(receivedDetectionReportIds[1].healthRefillReports['1'].canonicalReason == reason(delta))
+    end
+  end
+  for _, text in ipairs({ false, 12, {}, '', reason('39'), reason('201'), reason('40.0'), reason('-40'),
+      reason('+40'), reason('1e2'), reason() .. ' ', 'prefix ' .. reason(),
+      'Repeated?health increase by 40 in one second', 'Repeated armour increase by 40 in one second',
+      string.rep('a', 129) }) do
+    reset(); assert(record()); assert(not suppress(1, 'AntiInfiniteRefill', text, '1', 1))
+    assert(#acks == 0 and spent() == 0 and P.consumeClientHealthRefillWitness(1))
+  end
+  for _, invalid in ipairs({ { false, 1 }, { '', 1 }, { 'a', 1 }, { string.rep('1', 21), 1 },
+      { '1', false }, { '1', '1' }, { '1', 0 }, { '1', 1.5 }, { '1', 1000000000001 } }) do
+    reset(); assert(record()); assert(not suppress(1, 'AntiInfiniteRefill', reason(), invalid[1], invalid[2]))
+    assert(#acks == 0 and spent() == 0)
+  end
+  reset(); assert(record()); assert(not suppress(1, 'GodMode', reason(), '1', 1))
+  assert(not suppress(1, 'AntiInfiniteRefill', nil, '1', 1)); assert(spent() == 0)
+  for _, first in ipairs({ 'secure', 'heartbeat' }) do
+    local second = first == 'secure' and 'heartbeat' or 'secure'
+    reset(); assert(record()); deliver(first); assert(#bans == 0 and #acks == 1 and spent() == 1)
+    assert(record()); now = 9000; deliver(second)
+    assert(#bans == 0 and #acks == 2 and spent() == 1, 'cross-carrier replay needs no live witness')
+    for _, mismatch in ipairs({ 'reason', 'revision', 'kind' }) do
+      reset(); assert(record()); deliver(first); assert(record())
+      deliver(second, '1', mismatch == 'reason' and reason('41') or reason(),
+        mismatch == 'revision' and 2 or 1, mismatch == 'kind' and 'GodMode' or 'AntiInfiniteRefill')
+      assert(#bans == 1 and #acks == 1 and spent() == 1, 'ACK ID must bind reason, revision and type')
+      assert(P.consumeClientHealthRefillWitness(1), 'mismatch must not consume another witness')
+    end
+    for _, exemption in ipairs({ 'grant', 'bypass' }) do
+      reset(); grant, bypass = exemption == 'grant', exemption == 'bypass'; deliver(first)
+      assert(#acks == 1 and suppressCalls == 0 and P.clientHealthRefillWitnesses[1] == nil)
+      grant, bypass, now = false, false, 9000; deliver(second)
+      assert(#acks == 2 and #bans == 0 and receivedDetectionReportIds[1].healthRefillReports['1'],
+        'server grant/bypass ACK remains bound after grant expires')
+    end
+    reset(); markReceivedDetectionReportId(1, '1'); assert(record()); deliver(first)
+    assert(#bans == 1 and #acks == 0 and spent() == 0, 'foreign ACK ID cannot silence health report')
+    for _, text in ipairs({ reason(), 'Repeated armour increase by 40 in one second' }) do
+      reset(); if text ~= reason() then assert(record()) end
+      deliver(first, '1', text); assert(#bans == 1 and #acks == 0)
+      if text ~= reason() then assert(spent() == 0) end
+    end
+    for _, gate in ipairs({ 'ready', 'policy', 'missing', 'future' }) do
+      reset(); assert(record())
+      if gate == 'ready' then crossChannelLiveness[1].clientReadyIssued = false end
+      if gate == 'policy' then detectionConfig.AntiInfiniteRefill = false end
+      if gate == 'missing' then missingPolicy = true end
+      deliver(first, '1', reason(), gate == 'future' and 3 or 1)
+      assert(suppressCalls == 0 and spent() == 0 and #acks == 0 and #bans == 0, gate .. ' must precede exception')
+    end
+    for _, gate in ipairs({ 'ready', 'policy', 'missing' }) do
+      reset(); assert(record()); deliver(first); suppressCalls = 0
+      if gate == 'ready' then crossChannelLiveness[1].clientReadyIssued = false end
+      if gate == 'policy' then detectionConfig.AntiInfiniteRefill = false end
+      if gate == 'missing' then missingPolicy = true end
+      deliver(second)
+      assert(suppressCalls == 0 and spent() == 1 and #acks == 1 and #bans == 0,
+        'previous health ACK must not bypass fresh readiness/policy checks')
+    end
+  end
+  reset(); assert(record()); allowed = false; deliver('secure')
+  assert(suppressCalls == 0 and spent() == 0 and #acks == 0 and #bans == 0)
+  reset(); assert(record()); deliver('secure')
+  for i = 1, 5 do
+    local ok = deliver('heartbeat'); assert(ok == (i < 5))
+    assert(#faults == (i == 5 and 1 or 0) and spent() == 1 and #acks == i + 1)
+  end
+  assert(faults[1]:find('acknowledgement stalled', 1, true))
+  reset(); markReceivedDetectionReportId(1, '1')
+  for i = 1, 5 do
+    assert(deliver('heartbeat', '1', 'ordinary', 1, 'GodMode') == (i < 5))
+  end
+  assert(#faults == 1 and #acks == 5 and #bans == 0, 'non-health ACK stall remains unchanged')
+  reset(); assert(record()); deliver('secure')
+  for i = 2, 65 do markReceivedDetectionReportId(1, tostring(i)) end
+  local ledger = receivedDetectionReportIds[1]
+  assert(#ledger.order == 64 and ledger.ids['1'] == nil and ledger.healthRefillReports['1'] == nil
+    and ledger.ackWitnessCounts['1'] == nil and ledger.ids['2'] and ledger.ids['65'])
+  deliver('heartbeat'); assert(#bans == 1 and #acks == 1, 'evicted IDs no longer authorize replay')
+  reset(); assert(record()); deliver('secure'); assert(record()); local src = 1
+  ${healthDropLines}
+  assert(receivedDetectionReportIds[1] == nil and not P.consumeClientHealthRefillWitness(1))
+  assert(record())
+  ${healthCleanup.match(/WailsSessionSecurityPrivate\.clientHealthRefillWitnesses\[src\] = nil/)[0]}
+  assert(not P.consumeClientHealthRefillWitness(1))
+`;
+const healthVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(healthVm);
+assert.equal(lauxlib.luaL_loadstring(healthVm, to_luastring(healthVector)), 0,
+  `health-refill vector failed to compile: ${lua.lua_tojsstring(healthVm, -1)}`);
+const healthStatus = lua.lua_pcall(healthVm, 0, 0, 0);
+const healthError = healthStatus ? lua.lua_tojsstring(healthVm, -1) : "";
+const healthErrorLine = Number(healthError.match(/\]:(\d+):/)?.[1]);
+assert.equal(healthStatus, 0,
+  `health-refill installer/ACK regression: ${healthError}\n${healthVector.split("\n").slice(healthErrorLine - 2, healthErrorLine + 1).join("\n")}`);
+lua.lua_close(healthVm);
+for (const [label, original, mutation] of [
+  ["TTL boundary", "state.expiresAt = (now + WailsSessionSecurityPrivate.clientHealthRefillWitnessTtlMs)",
+    "state.expiresAt = (now + WailsSessionSecurityPrivate.clientHealthRefillWitnessTtlMs + 1)"],
+  ["budget boundary", "if state.spent >= WailsSessionSecurityPrivate.clientHealthRefillWitnessBudget then",
+    "if state.spent > WailsSessionSecurityPrivate.clientHealthRefillWitnessBudget then"],
+  ["reason binding", "previous.canonicalReason ~= canonicalReason or ", ""],
+  ["health-only type", "detectionType ~= 'AntiInfiniteRefill' or ", ""],
+]) {
+  assert.equal(healthVector.split(original).length, 2, `mutation target must be unique: ${label}`);
+  const mutationVm = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(mutationVm);
+  assert.equal(lauxlib.luaL_loadstring(mutationVm, to_luastring(healthVector.replace(original, mutation))), 0);
+  assert.notEqual(lua.lua_pcall(mutationVm, 0, 0, 0), 0, `health-refill vector missed mutation: ${label}`);
+  lua.lua_close(mutationVm);
+}
+console.log("Health-refill installer witnesses: PASS (real observers, TTL/budget, both carriers, ACK binding/eviction/cleanup)");
+
 console.log("server authority, attribution, low-rate and ban-alias vectors: PASS");

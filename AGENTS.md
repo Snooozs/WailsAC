@@ -1002,7 +1002,7 @@ deployed/getestet.
   begrenzt sie zusätzlich auf den eigenen Ped/Player bzw. dessen aktuelles Fahrzeug. Relevante
   aktuelle und Legacy-Detections (einschließlich beider NoClip-Pfade) respektieren dieses kurze
   Fenster. Der separat manuell nutzbare `GrantPlayerAction`-Export bleibt ACE-geschützt.
-- **Client-Beobachtungen erzeugen weiterhin keinen Action-Grant — mit genau drei Ausnahmen, jede
+- **Client-Beobachtungen erzeugen weiterhin keinen Action-Grant — mit genau vier Ausnahmen, jede
   einzeln vom Owner freigegeben.** Nur eine serverseitige `ObserveInstalledAction`
   erzeugt einen Grant; der Client-Pfad (`wails:installedActionObservation`) bleibt Telemetrie und
   darf nach wie vor weder `grantPlayerAction`, `recordInstalledPersistentState` noch
@@ -1027,7 +1027,18 @@ deployed/getestet.
   `appearance` hängen `SetEntityVisible`/`SetEntityAlpha`/`SetPedCanRagdoll`/die Plate-Setter, an
   `weapon` `AddAmmoToPed`/`SetPedAmmo`/`RefillAmmoInstantly` — alle laufen im Normalbetrieb
   dauernd.
-- **Die Waffen-Ausnahme ist qualitativ schwächer als die beiden anderen — das ist bekannt und
+- Die vierte Ausnahme gilt ausschließlich für Health-Refill: `SetEntityHealth`, `ResurrectPed`,
+  `ReviveInjuredPed` und `NetworkResurrectLocalPlayer` hinterlegen einen Health-Witness (8s TTL,
+  höchstens sechs unterdrückte Reports pro 60s und Spieler, einmal verbrauchbar). Wiederholte
+  Beobachtungen aktualisieren den wartenden Witness, ohne Freigaben anzusammeln. Connection-Epoch
+  und lebender Installer-Marker werden beim Verbrauch geprüft. Nur der exakt passende Health-
+  Grund von `AntiInfiniteRefill` darf ihn verbrauchen; Armour, Godmode und allgemeine `protection`-
+  Grants bleiben davon unabhängig. Beide Reportträger binden die Health-Bestätigung an Report-ID,
+  normalisierten Grund und Policy-Revision innerhalb des vorhandenen begrenzten ACK-Ledgers.
+  Der Witness ist bewusst kein Beweis einer konkreten Heilung: eine gefälschte oder zeitlich
+  benachbarte Client-Beobachtung kann innerhalb dieser Grenzen einen Health-Report unterdrücken.
+  Client-Samples, Schwellen und Strike-Zähler werden durch die Ausnahme nicht verändert.
+- **Die Waffen-Ausnahme ist qualitativ schwächer als die einmaligen Ausnahmen — das ist bekannt und
   akzeptiert (2026-09-04, vom Owner freigegeben).** Movement und Appearance unterdrücken je genau
   eine Bewertung und sind danach weg; ein gefälschter Witness kauft einen Sprung. Die Waffen-Variante
   stellt dagegen eine **dauerhafte** Attribution aus, weil die Waffe dauerhaft im Inventar bleibt —

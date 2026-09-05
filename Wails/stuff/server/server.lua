@@ -304,6 +304,11 @@ local WailsSessionSecurityPrivate = {
     clientAppearanceWitnessTtlMs = 9000,
     clientAppearanceWitnessBudget = 3,
     clientAppearanceWitnessWindowMs = 60000,
+    -- ponytail: Bounded client claims only; server-confirmed heal attribution would provide stronger proof.
+    clientHealthRefillWitnesses = {},
+    clientHealthRefillWitnessTtlMs = 8000,
+    clientHealthRefillWitnessBudget = 6,
+    clientHealthRefillWitnessWindowMs = 60000,
     -- Latest authenticated client ped identity sample per player, for the OneSync cross-check.
     -- Client-authored by definition: that is the point, the lane compares this claim against the
     -- server's own replicated read. It is never used as a positive assertion about anything.
@@ -1881,7 +1886,69 @@ function WailsSessionSecurityPrivate.consumeClientAppearanceWitness(target)
     ))
     return true
 end
--- Weapon counterpart, and the one that differs in kind from the two above - read this before
+function WailsSessionSecurityPrivate.recordClientHealthRefillWitness(target, originResource, nativeName)
+    if nativeName ~= 'SetEntityHealth' and nativeName ~= 'ResurrectPed'
+        and nativeName ~= 'ReviveInjuredPed' and nativeName ~= 'NetworkResurrectLocalPlayer'
+    then
+        return false
+    end
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
+    if epoch == nil then return false end
+    local now = GetGameTimer()
+    local state = WailsSessionSecurityPrivate.clientHealthRefillWitnesses[target]
+    if type(state) ~= 'table' or state.connectionEpoch ~= epoch
+        or WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
+            >= WailsSessionSecurityPrivate.clientHealthRefillWitnessWindowMs
+    then
+        state = { connectionEpoch = epoch, windowStartedAt = now, spent = 0 }
+        WailsSessionSecurityPrivate.clientHealthRefillWitnesses[target] = state
+    end
+    state.expiresAt = (now + WailsSessionSecurityPrivate.clientHealthRefillWitnessTtlMs)
+        % WailsSessionSecurityPrivate.timerModulus
+    state.resource = type(originResource) == 'string' and originResource:sub(1, 128) or nil
+    return true
+end
+function WailsSessionSecurityPrivate.consumeClientHealthRefillWitness(target)
+    local function refuse(reason)
+        logPlayerDev(target, 'health refill witness refused: ' .. reason)
+        return false
+    end
+    local state = WailsSessionSecurityPrivate.clientHealthRefillWitnesses[target]
+    if type(state) ~= 'table'
+        or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[target]
+        or type(state.expiresAt) ~= 'number'
+    then
+        return refuse('none recorded for this connection')
+    end
+    local now = GetGameTimer()
+    if WailsSessionSecurityPrivate.timerReached(now, state.expiresAt) then
+        state.expiresAt = nil
+        return refuse('expired')
+    end
+    if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(state.resource) then
+        state.expiresAt = nil
+        return refuse('observing resource is no longer instrumented')
+    end
+    if WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
+        >= WailsSessionSecurityPrivate.clientHealthRefillWitnessWindowMs
+    then
+        state.windowStartedAt = now
+        state.spent = 0
+    end
+    if state.spent >= WailsSessionSecurityPrivate.clientHealthRefillWitnessBudget then
+        state.expiresAt = nil
+        return refuse('budget exhausted')
+    end
+    state.spent = state.spent + 1
+    state.expiresAt = nil
+    logPlayerDev(target, ('health refill witness consumed (%d/%d in window, from %s)'):format(
+        state.spent,
+        WailsSessionSecurityPrivate.clientHealthRefillWitnessBudget,
+        state.resource
+    ))
+    return true
+end
+-- Weapon counterpart, and the one that differs in kind from the others above - read this before
 -- touching the budget, because the budget is not what makes it safe.
 --
 -- Structural reason it has to exist: AntiWeaponSpawner's inventory lane bans a weapon nobody can
@@ -8849,6 +8916,7 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.clientReportActionWindows[src] = nil
     WailsSessionSecurityPrivate.clientMovementWitnesses[src] = nil
     WailsSessionSecurityPrivate.clientAppearanceWitnesses[src] = nil
+    WailsSessionSecurityPrivate.clientHealthRefillWitnesses[src] = nil
     WailsSessionSecurityPrivate.pedIdentitySamples[src] = nil
     WailsSessionSecurityPrivate.installedPersistentStates[src] = nil
     WailsSessionSecurityPrivate.deadPlayersByAttacker[src] = nil
@@ -10076,6 +10144,7 @@ local function markReceivedDetectionReportId(src, reportId)
             if removed then
                 state.ids[removed] = nil
                 state.ackWitnessCounts[removed] = nil
+                if state.healthRefillReports then state.healthRefillReports[removed] = nil end
             end
         end
     end
@@ -10083,9 +10152,29 @@ local function markReceivedDetectionReportId(src, reportId)
     return reportId
 end
 
-local function acknowledgeDurableDetectionReport(src, reportId)
+function WailsSessionSecurityPrivate.healthRefillReportKey(detectionType, reason)
+    if detectionType ~= 'AntiInfiniteRefill' or type(reason) ~= 'string' or #reason > 128 then return nil end
+    local delta = tonumber(reason:match('^Repeated health increase by (%d+) in one second$')
+        or reason:match('^Repeated%?health%?increase%?by%?(%d+)%?in%?one%?second$'))
+    if not delta or delta ~= math.floor(delta) or delta < 40 or delta > 200 then return nil end
+    return ('Repeated health increase by %d in one second'):format(delta)
+end
+
+local function acknowledgeDurableDetectionReport(src, reportId, detectionType, reason, reportRevision)
+    reportId = normalizeDetectionReportId(reportId)
+    if not reportId then return false end
+    local state = receivedDetectionReportIds[src]
+    local alreadyReceived = state and state.ids[reportId] == true
     reportId = markReceivedDetectionReportId(src, reportId)
     if not reportId then return false end
+    local canonicalReason = WailsSessionSecurityPrivate.healthRefillReportKey(detectionType, reason)
+    if canonicalReason and not alreadyReceived and type(reportRevision) == 'number'
+        and reportRevision == math.floor(reportRevision) and reportRevision >= 1 and reportRevision <= 1000000000000
+    then
+        state = receivedDetectionReportIds[src]
+        state.healthRefillReports = state.healthRefillReports or {}
+        state.healthRefillReports[reportId] = { canonicalReason = canonicalReason, revision = reportRevision }
+    end
     TriggerClientEvent('wails:detection-report:ack', src, sessionTokens[src], reportId)
     return true
 end
@@ -10094,6 +10183,29 @@ local function hasReceivedDetectionReportId(src, reportId)
     reportId = normalizeDetectionReportId(reportId)
     local state = reportId and receivedDetectionReportIds[src] or nil
     return state ~= nil and state.ids[reportId] == true
+end
+
+function WailsSessionSecurityPrivate.suppressInstalledHealthRefillReport(
+    src, detectionType, reason, reportId, reportRevision
+)
+    local canonicalReason = WailsSessionSecurityPrivate.healthRefillReportKey(detectionType, reason)
+    if not canonicalReason then return false end
+    reportId = normalizeDetectionReportId(reportId)
+    if not reportId or type(reportRevision) ~= 'number' or reportRevision ~= math.floor(reportRevision)
+        or reportRevision < 1 or reportRevision > 1000000000000
+    then
+        return false
+    end
+    local state = receivedDetectionReportIds[src]
+    if state and state.ids[reportId] then
+        local previous = state.healthRefillReports and state.healthRefillReports[reportId]
+        if not previous or previous.canonicalReason ~= canonicalReason or previous.revision ~= reportRevision then
+            return false
+        end
+        return acknowledgeDurableDetectionReport(src, reportId)
+    end
+    if not WailsSessionSecurityPrivate.consumeClientHealthRefillWitness(src) then return false end
+    return acknowledgeDurableDetectionReport(src, reportId, detectionType, reason, reportRevision)
 end
 
 WailsSessionSecurityPrivate.disconnectClientSession = function(src, message)
@@ -10242,7 +10354,12 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
         )
     end
 
-    if hasReceivedDetectionReportId(src, reportId) then
+    local receivedState = receivedDetectionReportIds[src]
+    local healthRefillReplay = receivedState and receivedState.healthRefillReports
+        and receivedState.healthRefillReports[reportId]
+    if hasReceivedDetectionReportId(src, reportId) and not healthRefillReplay
+        and not WailsSessionSecurityPrivate.healthRefillReportKey(detectionType, reason)
+    then
         local reportState = receivedDetectionReportIds[src]
         reportState.ackWitnessCounts = reportState.ackWitnessCounts or {}
         reportState.ackWitnessCounts[reportId] = (reportState.ackWitnessCounts[reportId] or 0) + 1
@@ -10306,11 +10423,24 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
         )
     end
 
+    if healthRefillReplay and healthRefillReplay.revision == reportRevision
+        and healthRefillReplay.canonicalReason == WailsSessionSecurityPrivate.healthRefillReportKey(detectionType, reason)
+    then
+        receivedState.ackWitnessCounts[reportId] = (receivedState.ackWitnessCounts[reportId] or 0) + 1
+        if receivedState.ackWitnessCounts[reportId] >= 5 then
+            acknowledgeDurableDetectionReport(src, reportId)
+            return WailsSessionSecurityPrivate.disconnectClientSession(
+                src,
+                '[WailsAC]\nClient protection acknowledgement stalled.\nPlease reconnect.'
+            )
+        end
+    end
+
     -- ACE bypass is an enforcement exemption for admitted gameplay detections only. The report
     -- still had to cross the authenticated heartbeat carrier and match an enabled policy revision.
     -- Always-on self-protection reports intentionally never reach this branch.
     if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) then
-        acknowledgeDurableDetectionReport(src, reportId)
+        acknowledgeDurableDetectionReport(src, reportId, detectionType, reasonText, reportRevision)
         return true
     end
     -- The client deliberately never suppresses a gameplay detector from its locally mirrored grant:
@@ -10320,7 +10450,13 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
     if not alwaysOnReport
         and WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detectionType)
     then
-        acknowledgeDurableDetectionReport(src, reportId)
+        acknowledgeDurableDetectionReport(src, reportId, detectionType, reasonText, reportRevision)
+        return true
+    end
+
+    if WailsSessionSecurityPrivate.suppressInstalledHealthRefillReport(
+        src, detectionType, reasonText, reportId, reportRevision
+    ) then
         return true
     end
 
@@ -11477,6 +11613,10 @@ AddEventHandler('wails:installedActionObservation', function(
         -- continuously. Only handing over a weapon may attribute one. See
         -- recordClientWeaponWitness for why its budget bounds spam rather than an attacker.
         WailsSessionSecurityPrivate.recordClientWeaponWitness(src, originResource, detail)
+    elseif nativeName == 'SetEntityHealth' or nativeName == 'ResurrectPed'
+        or nativeName == 'ReviveInjuredPed' or nativeName == 'NetworkResurrectLocalPlayer'
+    then
+        WailsSessionSecurityPrivate.recordClientHealthRefillWitness(src, originResource, nativeName)
     end
 end)
 
@@ -12403,7 +12543,7 @@ local function handleSecureDetectionReport(src, body)
     -- Keep transport, readiness, rate-limit and policy validation authoritative even for ACE
     -- holders. Only the final gameplay enforcement is bypassed; self-protection remains always-on.
     if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) then
-        acknowledgeDurableDetectionReport(src, reportId)
+        acknowledgeDurableDetectionReport(src, reportId, detectionType, reason, reportRevision)
         return
     end
     -- Client-side action grants are not a permission bit. The local detector always reports; only
@@ -12411,7 +12551,13 @@ local function handleSecureDetectionReport(src, body)
     if not alwaysOnReport
         and WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detectionType)
     then
-        acknowledgeDurableDetectionReport(src, reportId)
+        acknowledgeDurableDetectionReport(src, reportId, detectionType, reason, reportRevision)
+        return
+    end
+
+    if WailsSessionSecurityPrivate.suppressInstalledHealthRefillReport(
+        src, detectionType, reason, reportId, reportRevision
+    ) then
         return
     end
 
@@ -16252,6 +16398,7 @@ end)
         bypassScopeCache[src] = nil
         WailsSessionSecurityPrivate.clientMovementWitnesses[src] = nil
         WailsSessionSecurityPrivate.clientAppearanceWitnesses[src] = nil
+        WailsSessionSecurityPrivate.clientHealthRefillWitnesses[src] = nil
         WailsSessionSecurityPrivate.pedIdentitySamples[src] = nil
     end
 
