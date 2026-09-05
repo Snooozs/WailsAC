@@ -19,6 +19,7 @@
 
 import assert from "node:assert";
 import fs from "node:fs";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 
 const WALKED = [
   "nativeInvariant", "vanity", "legacyLocalGuard", "executorSampler", "legacyMain",
@@ -226,7 +227,7 @@ for (let seed = 1; seed <= 200; seed += 1) {
 }
 
 // --- 4. Source pins: the roster stays literal, and the two lists keep their sizes --------------
-const client = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8");
+const client = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 const blockStart = client.indexOf("local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function()");
 const blockEnd = client.indexOf("-- No internal detection code needs the compatibility-facing Wait function any longer");
 assert.ok(blockStart > 0 && blockEnd > blockStart);
@@ -279,7 +280,198 @@ assert.match(
   );
 }
 
+// Run the actual scan against its pre-inlining capture body; no checkout history is needed.
+const scanStart = block.indexOf("            local rosterScanDue =");
+const scanEnd = block.indexOf("            if allAdvanced then", scanStart);
+assert.ok(scanStart >= 0 && scanEnd > scanStart);
+const scan = block.slice(scanStart, scanEnd);
+const gate = "            if rosterScanDue then\n                allAdvanced = true\n";
+const captureStart = scan.indexOf("                local function captureProgress(name)");
+const captureEnd = scan.indexOf("                captureProgress('nativeInvariant')", captureStart);
+assert.ok(captureStart > 0 && captureEnd > captureStart);
+assert.ok(scan.slice(0, captureStart).endsWith(gate), "allocate the capture closure only inside the scan gate");
+assert.equal((block.match(/local function captureProgress\(/g) || []).length, 1);
+assert.doesNotMatch(block, /gameplayRosterSlot/, "the slot helper and its per-worker call must stay removed");
+const oldSlot = `
+local function gameplayRosterSlot(name)
+    local slot = gameplayRosterSnapshots[name]
+    if slot == nil then
+        slot = { pulse = 0, committed = 0 }
+        gameplayRosterSnapshots[name] = slot
+    end
+    return slot
+end
+`;
+const oldCapture = `
+local function captureProgress(name)
+    local currentPulse, currentCommitted, currentPresent,
+        canonicalIntact, mirrorIntact = progressReader(name)
+    if not currentPresent or currentPulse == nil then
+        rosterComplete = false
+        allAdvanced = false
+        if advancedWorkers[name] then
+            advancedWorkers[name] = nil
+            advancedWorkerCount = advancedWorkerCount - 1
+        end
+        return
+    end
+    if canonicalIntact ~= true or mirrorIntact ~= true then progressDrift = true end
+    local slot = gameplayRosterSlot(name)
+    slot.pulse, slot.committed = currentPulse, currentCommitted
+    local workerAdvanced = currentPulse > currentCommitted
+    if workerAdvanced ~= (advancedWorkers[name] == true) then
+        advancedWorkers[name] = workerAdvanced or nil
+        advancedWorkerCount = advancedWorkerCount + (workerAdvanced and 1 or -1)
+    end
+    if not workerAdvanced then allAdvanced = false end
+end
+`;
+const oldScan = scan.slice(0, captureStart - gate.length) + oldCapture + gate + scan.slice(captureEnd);
+function scanRunner(source, helper = "") {
+  return `function(state)
+    local gameplayRosterSnapshots, advancedWorkers = state.slots, state.advanced
+    local advancedWorkerCount, rosterScanCountdown = state.count, state.countdown
+    local securityThreadPulses, knownWorkerMirrors = state.pulses, state.known
+    local progressReader, reportTamper = state.reader, state.report
+    ${helper}
+    local function run()
+        ${source}
+        return allAdvanced, rosterComplete, progressDrift
+    end
+    local result = table.pack(pcall(run))
+    state.count, state.countdown, state.known = advancedWorkerCount, rosterScanCountdown, knownWorkerMirrors
+    return result
+end`;
+}
+const vector = `
+local Trusted = { rawget = rawget, type = type, error = function(message) error(message, 0) end }
+local names = { ${WALKED.map((name) => `'${name}'`).join(", ")} }
+local before, after = ${scanRunner(oldScan, oldSlot)}, ${scanRunner(scan)}
+local function encode(value)
+    if type(value) == 'table' then return 'table' end
+    return type(value) .. ':' .. tostring(value)
+end
+local function exercise(runner, mode, kind, target)
+    local initialMirror, replacementMirror = {}, {}
+    local s = { slots = {}, initialSlots = {}, advanced = {}, count = 0,
+        countdown = mode == 'period' and 0 or 2, pulses = { gameplayWorkers = initialMirror },
+        known = initialMirror, trace = {}, reports = {}, round = 0 }
+    if mode == 'swapped' then s.pulses.gameplayWorkers = {} end
+    if mode == 'hint' then
+        s.count = 11
+        for _, name in ipairs(names) do s.advanced[name] = true end
+    end
+    for index, name in ipairs(names) do
+        if index % 2 == 1 then s.slots[name] = { pulse = -1, committed = -2 } end
+        s.initialSlots[name] = s.slots[name]
+    end
+    s.report = function(context, detail) s.reports[#s.reports + 1] = context .. ':' .. detail end
+    s.reader = function(name)
+        s.trace[#s.trace + 1] = name
+        local index = #s.trace
+        if mode == 'rebuilt' and index == 1 then s.pulses.gameplayWorkers = replacementMirror end
+        local pulse, committed, present, canonical, mirror = 100 + index + s.round, index, true, true, true
+        if index == target then
+            if kind == 'not-advanced' then pulse = committed end
+            if kind == 'false-present' then present = false end
+            if kind == 'nil-present' then present = nil end
+            if kind == 'nil-pulse' then pulse = nil end
+            if kind == 'false-pulse' then pulse = false end
+            if kind == 'nil-committed' then committed = nil end
+            if kind == 'canonical-drift' then canonical = false end
+            if kind == 'mirror-drift' then mirror = nil end
+            if kind == 'error' then error('reader failed', 0) end
+            if kind == 'error-nil' then error(nil, 0) end
+            if kind == 'error-table' then error({}, 0) end
+        end
+        return pulse, committed, present, canonical, mirror, 'ignored extra result'
+    end
+    if mode == 'rebuilt' then s.countdown = 0 end
+    local result = runner(s)
+    local skipped = mode == 'skip'
+    local throws = kind == 'false-pulse' or kind == 'nil-committed'
+        or kind == 'error' or kind == 'error-nil' or kind == 'error-table'
+    local missing = kind == 'false-present' or kind == 'nil-present' or kind == 'nil-pulse'
+    local drift = kind == 'canonical-drift' or kind == 'mirror-drift'
+    local readCount = skipped and 0 or (throws and target or 11)
+    assert(#s.trace == readCount, mode .. '/' .. kind .. ': reader count')
+    for index, name in ipairs(s.trace) do assert(name == names[index], 'literal reader order') end
+    assert(s.countdown == (skipped and 1 or 3), 'scan cadence changed')
+    if skipped then
+        assert(result.n == 4 and result[1] and not result[2] and result[3] and not result[4])
+        assert(s.count == 0 and #s.reports == 0)
+        for _, name in ipairs(names) do assert(s.slots[name] == s.initialSlots[name]) end
+    elseif missing then
+        assert(result.n == 2 and not result[1] and result[2] == 'gameplay worker roster incomplete')
+        assert(s.advanced[names[target]] == nil and s.count == 10 and #s.reports == 1)
+        assert(s.reports[1] == 'wails-private-state-leak:gameplay-roster')
+    elseif not throws then
+        assert(result.n == 4 and result[1] and result[2] == (kind ~= 'not-advanced')
+            and result[3] and result[4] == drift)
+        assert(s.count == (kind == 'not-advanced' and 10 or 11), 'reconcile both directions of the hint')
+        assert(#s.reports == (drift and 1 or 0))
+        if drift then assert(s.reports[1] == 'wails-private-state-leak:gameplay-progress-mirror') end
+        assert(s.known == s.pulses.gameplayWorkers, 'remember the post-reader mirror')
+        for index, name in ipairs(names) do
+            local slot = s.slots[name]
+            assert(slot.pulse == (kind == 'not-advanced' and index == target and index or 100 + index))
+            assert(slot.committed == index)
+            if s.initialSlots[name] then assert(slot == s.initialSlots[name], 'retain reusable slot identity') end
+        end
+    else
+        assert(result.n == 2 and not result[1] and #s.reports == 0)
+    end
+    local out = { tostring(result.n), tostring(s.count), tostring(s.countdown),
+        tostring(s.known == s.pulses.gameplayWorkers), table.concat(s.trace, ','), table.concat(s.reports, ',') }
+    for index = 1, result.n do
+        local value = result[index]
+        -- Native Lua arithmetic errors include different source lines in the old/new closures.
+        if not result[1] and index == 2 and (kind == 'false-pulse' or kind == 'nil-committed') then
+            assert(type(value) == 'string' and value:find('compare', 1, true)); value = 'comparison error'
+        end
+        out[#out + 1] = encode(value)
+    end
+    for _, name in ipairs(names) do
+        local slot = s.slots[name]
+        out[#out + 1] = encode(s.advanced[name]) .. '/' .. tostring(slot == s.initialSlots[name])
+            .. '/' .. encode(slot and slot.pulse) .. '/' .. encode(slot and slot.committed)
+    end
+    if kind == 'healthy' and not skipped then
+        local slots = {}; for _, name in ipairs(names) do slots[name] = s.slots[name] end
+        s.trace, s.round, s.countdown = {}, 1000, 0
+        local fresh = runner(s)
+        assert(fresh[1] and fresh[2] and #s.trace == 11)
+        for index, name in ipairs(names) do
+            assert(s.trace[index] == name and s.slots[name] == slots[name]
+                and s.slots[name].pulse == 1100 + index and s.slots[name].committed == index,
+                'reused slots must contain the current scan, never a cached progress value')
+        end
+    end
+    return table.concat(out, '|')
+end
+local cases = 0
+for _, mode in ipairs({ 'skip', 'period', 'hint', 'swapped', 'rebuilt' }) do
+    for _, kind in ipairs({ 'healthy', 'not-advanced', 'false-present', 'nil-present', 'nil-pulse',
+        'false-pulse', 'nil-committed', 'canonical-drift', 'mirror-drift', 'error', 'error-nil', 'error-table' }) do
+        for target = 1, #names do
+            assert(exercise(after, mode, kind, target) == exercise(before, mode, kind, target),
+                mode .. '/' .. kind .. '/' .. target .. ': scan equivalence')
+            cases = cases + 1
+        end
+    end
+end
+return cases
+`;
+const state = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(state);
+const compiled = lauxlib.luaL_loadstring(state, to_luastring(vector));
+assert.equal(compiled, lua.LUA_OK, compiled === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(state, -1)));
+const ran = lua.lua_pcall(state, 0, 1, 0);
+assert.equal(ran, lua.LUA_OK, ran === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(state, -1)));
+assert.equal(lua.lua_tointeger(state, -1), 660);
+lua.lua_close(state);
+
 console.log(
   `gameplay roster walk cadence vs aggregate timing: PASS `
-  + `(200 schedules, ${totalAggregates} aggregate advances, hint corruption both directions)`,
+  + `(200 schedules, ${totalAggregates} aggregate advances, hint corruption both directions; 660 Lua scan cases)`,
 );

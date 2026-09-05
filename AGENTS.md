@@ -1610,6 +1610,10 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       direkt berechnet; Prüfumfang und Kadenz bleiben gleich. Worker-Source-Metadaten dienen
       nur der Fehlerdiagnose und werden erst im Fehlerpfad gelesen; die Referenzen stammen
       aus demselben Aufrufbeginn. Die laufenden Caller- und Herkunftsprüfungen bleiben frisch.
+      Der Gameplay-Roster erzeugt seine Capture-Closure nur bei einem fälligen Walk und greift
+      direkt auf seine wiederverwendeten Snapshot-Slots zu. Die heißen Ledger-Operationen
+      `record`/`active` dekodieren direkt; jede Kapsel behält ihren frischen `pcall`, die bisherige
+      Validierung und die Reihenfolge bis zum ersten Treffer bzw. beschädigten Eintrag.
       Der optionale Native-Watch ruft seine 57 Getter direkt aus derselben privaten Tabelle auf,
       ohne die bisherige Wrapper-Kette; nur die Waffen-ID-Konvertierung behält ihren Lua-Callback.
       Nur sein aktiver Mess-Tick trägt zusätzlich `LPH_JIT_MAX`;

@@ -2333,14 +2333,6 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
     -- public workerMirrors entries are still built fresh, so nothing that outlives the commit can
     -- alias a slot a later commit will overwrite.
     local gameplayRosterSnapshots = {}
-    local function gameplayRosterSlot(name)
-        local slot = gameplayRosterSnapshots[name]
-        if slot == nil then
-            slot = { pulse = 0, committed = 0 }
-            gameplayRosterSnapshots[name] = slot
-        end
-        return slot
-    end
 
     -- Every crossing built three strings from the worker name: the fence's own witness label and,
     -- while the temporary profiler instrumentation is in place, one scope name per half. There are
@@ -2692,34 +2684,38 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             local allAdvanced = false
             local rosterComplete = true
             local progressDrift = false
-            local function captureProgress(name)
-                local currentPulse, currentCommitted, currentPresent,
-                    canonicalIntact, mirrorIntact = progressReader(name)
-                if not currentPresent or currentPulse == nil then
-                    rosterComplete = false
-                    allAdvanced = false
-                    if advancedWorkers[name] then
-                        advancedWorkers[name] = nil
-                        advancedWorkerCount = advancedWorkerCount - 1
-                    end
-                    return
-                end
-                if canonicalIntact ~= true or mirrorIntact ~= true then progressDrift = true end
-                local slot = gameplayRosterSlot(name)
-                slot.pulse, slot.committed = currentPulse, currentCommitted
-                -- The walk is the authority; the hint is reconciled to whatever it observes, and
-                -- silently. A disagreement is deliberately NOT a tamper finding: the hint is a
-                -- private optimisation cell with no security meaning of its own, and treating a
-                -- stale one as evidence would manufacture findings out of ordinary scheduling.
-                local workerAdvanced = currentPulse > currentCommitted
-                if workerAdvanced ~= (advancedWorkers[name] == true) then
-                    advancedWorkers[name] = workerAdvanced or nil
-                    advancedWorkerCount = advancedWorkerCount + (workerAdvanced and 1 or -1)
-                end
-                if not workerAdvanced then allAdvanced = false end
-            end
             if rosterScanDue then
                 allAdvanced = true
+                local function captureProgress(name)
+                    local currentPulse, currentCommitted, currentPresent,
+                        canonicalIntact, mirrorIntact = progressReader(name)
+                    if not currentPresent or currentPulse == nil then
+                        rosterComplete = false
+                        allAdvanced = false
+                        if advancedWorkers[name] then
+                            advancedWorkers[name] = nil
+                            advancedWorkerCount = advancedWorkerCount - 1
+                        end
+                        return
+                    end
+                    if canonicalIntact ~= true or mirrorIntact ~= true then progressDrift = true end
+                    local slot = gameplayRosterSnapshots[name]
+                    if slot == nil then
+                        slot = { pulse = 0, committed = 0 }
+                        gameplayRosterSnapshots[name] = slot
+                    end
+                    slot.pulse, slot.committed = currentPulse, currentCommitted
+                    -- The walk is the authority; the hint is reconciled to whatever it observes, and
+                    -- silently. A disagreement is deliberately NOT a tamper finding: the hint is a
+                    -- private optimisation cell with no security meaning of its own, and treating a
+                    -- stale one as evidence would manufacture findings out of ordinary scheduling.
+                    local workerAdvanced = currentPulse > currentCommitted
+                    if workerAdvanced ~= (advancedWorkers[name] == true) then
+                        advancedWorkers[name] = workerAdvanced or nil
+                        advancedWorkerCount = advancedWorkerCount + (workerAdvanced and 1 or -1)
+                    end
+                    if not workerAdvanced then allAdvanced = false end
+                end
                 captureProgress('nativeInvariant')
                 captureProgress('vanity')
                 captureProgress('legacyLocalGuard')
@@ -6155,14 +6151,35 @@ protectedHandlerLedger = (function()
         -- synchronous passes yields. Reuse that validation for the per-record reads instead of
         -- rescanning both 512-slot journals twice for every protected callback.
         if operation == 'record' then
-            return readRecordCapsule(Trusted.rawget(records, value))
+            local capsule = Trusted.rawget(records, value)
+            if Trusted.type(capsule) ~= 'function' then return nil, false end
+            local ok, eventName, entry, handlers, key, callback, innerCallback, callbackCells,
+                registration, networked, hadSafeForNet, safeForNet, retirable, intact =
+                Trusted.pcall(capsule)
+            if not ok or intact ~= true then return nil, false end
+            return {
+                eventName = eventName,
+                entry = entry,
+                handlers = handlers,
+                key = key,
+                callback = callback,
+                innerCallback = innerCallback,
+                callbackCells = callbackCells,
+                registration = registration,
+                networked = networked,
+                hadSafeForNet = hadSafeForNet,
+                safeForNet = safeForNet,
+                retirable = retirable,
+            }, true
         end
         if operation == 'active' then
             for index = 1, retirementCount do
-                local registration, retirementIntact = readRetirementCapsule(
-                    Trusted.rawget(retirements, index)
-                )
-                if retirementIntact ~= true then return true, false end
+                local capsule = Trusted.rawget(retirements, index)
+                if Trusted.type(capsule) ~= 'function' then return true, false end
+                local ok, registration, intact = Trusted.pcall(capsule)
+                if not ok or intact ~= true or Trusted.type(registration) ~= 'table' then
+                    return true, false
+                end
                 if registration == value then return false, true end
             end
             return true, true
