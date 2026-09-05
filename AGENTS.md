@@ -1638,10 +1638,13 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       Die installierte `shared.lua` ersetzt Zeichen beim
       Event-Tokenisieren ebenfalls mit einer `gsub`-Ersetzungstabelle statt einer Lua-Byte-Schleife;
       das Datenformat bleibt bytegleich und die Funktion liefert weiterhin genau einen Wert.
+      Der Event-Namenskonverter führt Bereitschaftsprüfung und Ersetzung direkt aus; beide
+      `tostring`-Aufrufe und der dazwischen gelesene Substitution-Snapshot bleiben erhalten.
       Der Legacy-Report-Wrapper hat wie `enabled` einen Agreement-Fastpath über seine fünf
       Funktionszellen; der gewählte Report-Target bleibt vor dem Toggle-Aufruf lokal gebunden.
       Serverseitige Heartbeat-Key-Batches verwenden je einen frischen CSPRNG-Puffer mit disjunkten
-      32-Byte-Sichten, die beim bisherigen Key-Wipe vollständig gelöscht werden. Der NUI-Evidence-
+      32-Byte-Sichten, die beim bisherigen Key-Wipe vollständig gelöscht werden. Der Lua-Refill hängt
+      Schlüssel über einen einmal gelesenen Offset an die private dichte Liste an. Der NUI-Evidence-
       Uploader hält nur einen 32-KiB-Restpuffer; vollständige Recorder-Chunks werden bis zum ACK als
       Sichten übertragen. Byte-Limit, Slice-Grenzen, Capture-Qualität und Übertragungsreihenfolge
       bleiben gleich. Bei geänderter Config-Schlüsselmenge endet ein ungültiger Sortierplan sofort;

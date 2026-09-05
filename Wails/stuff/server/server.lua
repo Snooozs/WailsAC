@@ -10014,9 +10014,10 @@ local function maybeRefillHeartbeatKeys(src, batch, counter)
         logDev('malformed heartbeat key refill entry for ' .. tostring(src))
         return
     end
-    local firstCounter = batch.startCounter + #batch.keys + 1
+    local keyCount = #batch.keys
+    local firstCounter = batch.startCounter + keyCount + 1
     for i = 1, #rawKeys do
-        batch.keys[#batch.keys + 1] = rawKeys[i]
+        batch.keys[keyCount + i] = rawKeys[i]
     end
     -- Drop the keys this session has already consumed. ingress.js says outright that "Lua owns the
     -- live append/compaction state" and deliberately keeps no history of its own, and client.lua

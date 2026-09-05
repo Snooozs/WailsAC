@@ -410,8 +410,9 @@ end
 
 -- The plaintext name never appears on the wire once this resolves.
 local function convertEvent(eventName)
-    if not eventTokenizationReady() then return nil end
-    return substituteString('_WS:' .. originalTostring(eventName), eventSubstitution)
+    if not (eventSubstitution ~= nil and eventInverseSubstitution ~= nil) then return nil end
+    local tokenName, substitution = '_WS:' .. originalTostring(eventName), eventSubstitution
+    return (originalStringGsub(originalTostring(tokenName), '.', substitution))
 end
 
 local function unconvertEvent(tokenName)

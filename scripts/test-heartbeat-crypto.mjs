@@ -1078,6 +1078,189 @@ return tostring(cases)
 assert.equal(pulseLoopResult, "1440");
 console.log("Server pulse iterator removal: PASS (1440 two-round value/error/state/log-order cases; 3 ipairs + 24 iterator calls removed per healthy heartbeat)");
 
+// The batch is private: init stores only the decoder's fresh dense 32-byte-string array;
+// rotation/drop discard it, and only append plus the two fresh-array compactions write keys.
+const refillSource = extract(server, "local function maybeRefillHeartbeatKeys(",
+  "local function normalizeDetectionReportId(").replace(/\r\n/g, "\n");
+const offsetAppend = "    local keyCount = #batch.keys\n"
+  + "    local firstCounter = batch.startCounter + keyCount + 1\n"
+  + "    for i = 1, #rawKeys do\n        batch.keys[keyCount + i] = rawKeys[i]\n    end\n";
+const previousAppend = "    local firstCounter = batch.startCounter + #batch.keys + 1\n"
+  + "    for i = 1, #rawKeys do\n        batch.keys[#batch.keys + 1] = rawKeys[i]\n    end\n";
+assert.equal(refillSource.split(offsetAppend).length, 2);
+const oldRefillSource = refillSource.replace(offsetAppend, previousAppend);
+assert.doesNotMatch(refillSource, /table\.move/);
+assert.equal((server.match(/heartbeatKeyBatches\[src\]\s*=/g) || []).length, 4);
+assert.match(server, /heartbeatKeyBatches\[src\] = \{\s*keys = decodedKeys,/);
+assert.equal((server.match(/(?:batch|heartbeatBatch)\.keys(?:\[[^\n]*\])?\s*=/g) || []).length, 3);
+const keyDecoderSource = extract(server, "local function decodeHeartbeatKeyBatchJson(",
+  "local function decodeTransportSessionIdentity(");
+const acceptedKeyCompaction = extract(server, "    local usedKeyIndex = heartbeatBatch and",
+  "    maybeRefillHeartbeatKeys(src, heartbeatBatch, counter)");
+const refillFactory = (source) => `function(context)
+    local sessionTokens = context.tokens
+    local HEARTBEAT_KEY_REFILL_THRESHOLD, HEARTBEAT_KEY_REFILL_EVENT = 60, 'key-refill'
+    local function keyLength(keys) context.lengthReads = context.lengthReads + 1; return #keys end
+    local function GetGameTimer()
+        context.note('clock'); if context.mode == 'clock-error' then error(context.token, 0) end
+        return context.now
+    end
+    local WailsSessionSecurityPrivate = { timerElapsed = function(later, earlier)
+        context.note('elapsed:' .. later .. ':' .. earlier)
+        if context.mode == 'timer-error' then error(context.token, 0) end
+        return elapsed(later, earlier)
+    end }
+    local function logDev(message)
+        context.note('log:' .. message)
+        if context.mode == 'log-error' then error(context.token, 0) end
+    end
+    local function TriggerClientEvent(...)
+        local args = table.pack(...)
+        context.note('send:' .. args.n .. ':' .. table.concat(args, '|', 1, args.n))
+        if context.mode == 'send-error' then error(context.token, 0) end
+    end
+    local function ingress()
+        context.note('resolve')
+        if context.mode == 'resolve-error' then error(context.token, 0) end
+        return { wailsHeartbeatKeyRefill = function(_, src)
+            context.note('ingress:' .. src); context.issued = context.issued + 1
+            if context.mode == 'ingress-error' then error(context.token, 0) end
+            if context.mode == 'ingress-nil' then return nil end
+            if context.mode == 'ingress-false' then return false end
+            return 'packet:' .. context.issued, 'unused-extra-result'
+        end }
+    end
+    -- Substitute only Cfx's JSON boundary. The real production decoder validates every key.
+    local json = { decode = function(value)
+        context.note('decode:' .. value)
+        if context.mode == 'decode-error' or context.mode == 'log-error' then error(context.token, 0) end
+        if context.mode == 'decoded-nil' then return nil end
+        if context.mode == 'decoded-scalar' then return 123 end
+        if context.mode == 'decoded-empty' then return {} end
+        local values = {}
+        for index = 1, context.added do
+            local key = makeKey(index + context.issued * 641)
+            values[index] = (key:gsub('.', function(byte) return string.format('%02x', string.byte(byte)) end))
+        end
+        if context.mode == 'decoded-gap' then values = { values[1], nil, values[1], values[1] } end
+        if context.mode == 'bad-hex' then values[1] = 'zz' .. values[1]:sub(3) end
+        if context.mode == 'short-key' then values[1] = values[1]:sub(3) end
+        if context.mode == 'long-key' then values[1] = values[1] .. '00' end
+        return values
+    end }
+    ${keyDecoderSource}
+    ${source}
+    return maybeRefillHeartbeatKeys
+end`;
+const refillResult = runLua(`
+local function LPH_NO_VIRTUALIZE(fn) return fn end
+${extract(server, "local hexToBytesServer = (function()", "-- ingress.js hands back a JSON array")}
+local WailsSessionSecurityPrivate = { timerModulus = 4294967296, timerHalfRange = 2147483648 }
+${timerSource}
+local elapsed = WailsSessionSecurityPrivate.timerElapsed
+local function makeKey(index) return string.rep(string.char(index % 256), 31) .. string.char(math.floor(index / 256) % 256) end
+local factories = { ${refillFactory(oldRefillSource)}, ${refillFactory(refillSource)},
+    ${refillFactory(oldRefillSource.replaceAll("#batch.keys", "keyLength(batch.keys)"))},
+    ${refillFactory(refillSource.replaceAll("#batch.keys", "keyLength(batch.keys)"))} }
+local function execute(factory, options)
+    local originalKeys, metadata = {}, {}
+    for index = 1, options.count do originalKeys[index] = makeKey(index) end
+    local batch = { keys = originalKeys, startCounter = options.start or 0, fingerprint = 'unchanged',
+        securityPulses = metadata, issuedAt = 12, refillAttemptAt = options.attempt }
+    if options.pending then
+        batch.pendingRefill = { firstCounter = options.pending, lastSentAt = options.sent or 100, json = 'original-json' }
+    end
+    local context = { mode = options.mode or 'good', added = options.added or 320,
+        tokens = {}, token = {}, issued = 0, lengthReads = 0, trace = {} }
+    local aliases, pendingAliases = { originalKeys }, {}
+    local function id(list, value)
+        if not value then return 0 end
+        for index = 1, #list do if list[index] == value then return index end end
+        list[#list + 1] = value; return #list
+    end
+    local function snapshot()
+        assert(batch.securityPulses == metadata and batch.fingerprint == 'unchanged' and batch.issuedAt == 12)
+        local parts = { tostring(batch.startCounter), tostring(batch.refillAttemptAt),
+            'keys:' .. id(aliases, batch.keys), 'pending:' .. id(pendingAliases, batch.pendingRefill) }
+        for _, keys in ipairs(aliases) do
+            assert(getmetatable(keys) == nil)
+            for index = 1, #keys do assert(type(keys[index]) == 'string' and #keys[index] == 32) end
+            parts[#parts + 1] = #keys .. ':' .. table.concat(keys)
+        end
+        for _, pending in ipairs(pendingAliases) do
+            parts[#parts + 1] = pending.firstCounter .. ':' .. pending.lastSentAt .. ':' .. pending.json
+        end
+        return table.concat(parts, '/')
+    end
+    context.note = function(label) context.trace[#context.trace + 1] = label .. '/' .. snapshot() end
+    local fn, steps = factory(context), options.steps or { { options.now or 10000, options.counter or 1 } }
+    for index, step in ipairs(steps) do
+        context.now = step[1]; context.tokens[7] = 'current-token-' .. index
+        local counter, heartbeatBatch = step[2], batch
+        if options.missing then heartbeatBatch = nil end
+        if options.accepted then ${acceptedKeyCompaction} end
+        local result = table.pack(pcall(fn, 7, heartbeatBatch, counter))
+        if options.missing then assert(result.n == 1 and result[1] == true and #context.trace == 0) end
+        local values = { tostring(result.n) }
+        for slot = 1, result.n do
+            local value = result[slot]
+            if value == context.token then value = 'error-token'
+            elseif type(value) == 'string' then value = value:gsub('^.-:%d+: ', '') end
+            values[#values + 1] = type(value) .. ':' .. tostring(value)
+        end
+        context.note('result:' .. table.concat(values, '|'))
+    end
+    return table.concat(context.trace, '\\n'), context.lengthReads, batch
+end
+local cases = 0
+local function check(options)
+    assert(execute(factories[1], options) == execute(factories[2], options),
+        (options.mode or 'good') .. ':' .. options.count .. ':' .. tostring(options.counter))
+    cases = cases + 1
+end
+for _, count in ipairs({ 0, 1, 59, 60, 255, 256, 320, 640 }) do
+    for _, consumed in ipairs({ 0, 1, 255, 256, count }) do
+        if consumed <= count then for _, added in ipairs({ 1, 320 }) do
+            check({ count = count, start = 1000, counter = 1000 + consumed, added = added })
+        end end
+    end
+end
+for _, mode in ipairs({ 'clock-error', 'resolve-error', 'ingress-error', 'ingress-nil', 'ingress-false',
+    'decode-error', 'decoded-nil', 'decoded-scalar', 'decoded-empty', 'decoded-gap', 'bad-hex',
+    'short-key', 'long-key', 'send-error', 'log-error' }) do
+    for _, accepted in ipairs({ false, true }) do
+        check({ count = 320, counter = 261, mode = mode, accepted = accepted })
+    end
+end
+check({ count = 0, missing = true, mode = 'clock-error' })
+for _, mode in ipairs({ 'good', 'timer-error', 'send-error' }) do
+    for _, now in ipairs({ 5099, 5100, 10099, 10100 }) do
+        check({ count = 320, counter = 261, pending = 321, sent = 100, now = now, mode = mode })
+        check({ count = 320, counter = 261, attempt = 100, now = now, mode = mode })
+    end
+end
+check({ count = 640, counter = 321, pending = 321 })
+check({ count = 320, counter = 261, attempt = 4294967200.0, now = 50 })
+check({ count = 320, counter = 261, pending = 321, sent = 4294967200.0, now = 50 })
+for _, accepted in ipairs({ false, true }) do
+    check({ count = 320, accepted = accepted, steps = {
+        { 522000, 261 }, { 526999, 262 }, { 527000, 264 }, { 642000, 321 },
+        { 1162000, 581 }, { 1282000, 641 }, { 1802000, 901 },
+    } })
+end
+local options = { count = 320, counter = 261 }
+local oldTrace, oldReads = execute(factories[3], options)
+local newTrace, newReads, result = execute(factories[4], options)
+assert(oldTrace == execute(factories[1], options) and newTrace == execute(factories[2], options))
+assert(oldReads == 323 and newReads == 3, 'exactly 320 length reads removed without metatables on key arrays')
+assert(result.startCounter == 261 and #result.keys == 379 and result.pendingRefill.firstCounter == 321)
+for index = 1, 59 do assert(result.keys[index] == makeKey(index + 261)) end
+for index = 1, 320 do assert(result.keys[59 + index] == makeKey(index + 641)) end
+return cases .. ':320'
+`);
+assert.equal(refillResult, "120:320");
+console.log("Server heartbeat refill offset append: PASS (120 complete refill/lifecycle cases; 320 length reads removed per 320-key append)");
+
 const serverPolicyHistoryBlock = extract(
   server,
   "function WailsSessionSecurityPrivate.timerDelta",

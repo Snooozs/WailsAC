@@ -1963,6 +1963,105 @@ const luaEventSubstitutionResults = runLuaVector(`
 `, 1);
 assert.deepEqual(luaEventSubstitutionResults, [2128]);
 
+const convertEventSource = rpcBlock('local function convertEvent(eventName)', '\nlocal function unconvertEvent');
+const previousConvertEventSource = `local function convertEvent(eventName)
+    if not eventTokenizationReady() then return nil end
+    return substituteString('_WS:' .. originalTostring(eventName), eventSubstitution)
+end
+`;
+assert.match(convertEventSource, /local tokenName, substitution = '_WS:' \.\. originalTostring\(eventName\), eventSubstitution/);
+assert.match(convertEventSource, /return \(originalStringGsub\(originalTostring\(tokenName\), '\.', substitution\)\)/);
+assert.doesNotMatch(convertEventSource, /eventTokenizationReady\(|substituteString\(/);
+const convertHelpers = rpcBlock('local function substituteString(value, table_)', '\nlocal function unconvertEvent');
+const convertFactory = (source) => `function()
+    local eventSubstitution, eventInverseSubstitution
+    local counts, trace, mode, token
+    local function replacementGsub(value, pattern, mapping)
+        counts.gsub = counts.gsub + 1
+        trace[#trace + 1] = 'replacement-gsub'
+        return string.gsub(value, pattern, mapping)
+    end
+    local originalStringGsub
+    local function originalTostring(value)
+        counts.tostring = counts.tostring + 1
+        return tostring(value)
+    end
+    ${source.replace('local function substituteString(value, table_)',
+      'local function substituteString(value, table_)\n    counts.substitute = counts.substitute + 1')
+      .replace('local function eventTokenizationReady()',
+        'local function eventTokenizationReady()\n    counts.ready = counts.ready + 1')}
+    return function(value, forward, inverse, selectedMode)
+        eventSubstitution, eventInverseSubstitution = forward, inverse
+        counts, trace, mode, token = { ready = 0, substitute = 0, tostring = 0, gsub = 0, meta = 0 }, {}, selectedMode, {}
+        originalStringGsub = function(text, pattern, mapping)
+            counts.gsub = counts.gsub + 1
+            trace[#trace + 1] = 'original-gsub'
+            return string.gsub(text, pattern, mapping)
+        end
+        local stringMeta = debug.getmetatable('')
+        local previousStringTostring = stringMeta.__tostring
+        if mode ~= 'plain' then
+            stringMeta.__tostring = function(text)
+                counts.meta = counts.meta + 1
+                trace[#trace + 1] = 'tostring:' .. counts.meta
+                local first = counts.meta == 1
+                if (mode == 'error-first' and first) or (mode == 'error-second' and not first) then error(token, 0) end
+                if (mode == 'map-first' and first) or (mode == 'map-second' and not first) then
+                    eventSubstitution = { ['e'] = 'CHANGED', ['%'] = '%%' }
+                end
+                if (mode == 'gsub-first' and first) or (mode == 'gsub-second' and not first) then
+                    originalStringGsub = replacementGsub
+                end
+                if mode == 'inverse-first' then eventInverseSubstitution = nil end
+                return text .. '%'
+            end
+        end
+        local result = table.pack(pcall(convertEvent, value))
+        stringMeta.__tostring = previousStringTostring
+        if result[2] == token then result[2] = 'error-token'
+        elseif not result[1] and type(result[2]) == 'string' then result[2] = result[2]:gsub('^.-:%d+: ', '') end
+        return result, counts, table.concat(trace, '|')
+    end
+end`;
+const convertEventResults = runLuaVector(`
+  local factories = { ${convertFactory(convertHelpers.replace(convertEventSource, previousConvertEventSource))},
+      ${convertFactory(convertHelpers)} }
+  local previous, current, cases = factories[1](), factories[2](), 0
+  local bytes = {}
+  for index = 0, 255 do bytes[#bytes + 1] = string.char(index) end
+  local inputs = { {}, { false }, { true }, { 17 }, { '' }, { 'inventory:take' },
+      { 'esx:triggerServerCallback' }, { '_WS:percent%0%1%%' }, { table.concat(bytes) },
+      { string.rep('e', 160) }, { string.rep('e', 161) }, { 'bad' .. string.char(0, 10, 13) },
+      { setmetatable({}, { __tostring = function() return 'object:event' end }) },
+      { setmetatable({}, { __tostring = function() error('object tostring failed', 0) end }) } }
+  for _, mapping in ipairs({ {}, { ['e'] = '%1', ['%'] = '%%', ['a'] = false }, false }) do
+    for readiness = 0, 3 do
+      local forward, inverse
+      if readiness % 2 == 1 then forward = mapping end
+      if readiness >= 2 then inverse = {} end
+      for _, mode in ipairs({ 'plain', 'suffix', 'error-first', 'error-second', 'map-first', 'map-second',
+          'gsub-first', 'gsub-second', 'inverse-first' }) do
+        for _, input in ipairs(inputs) do
+          local oldResult, oldCounts, oldTrace = previous(input[1], forward, inverse, mode)
+          local newResult, newCounts, newTrace = current(input[1], forward, inverse, mode)
+          assert(oldResult.n == newResult.n and oldResult.n == 2, 'exactly one return or error value')
+          assert(oldResult[1] == newResult[1] and oldResult[2] == newResult[2], 'token bytes or error changed')
+          assert(oldTrace == newTrace, 'tostring/mapping/gsub order changed')
+          for _, key in ipairs({ 'tostring', 'gsub', 'meta' }) do assert(oldCounts[key] == newCounts[key], key) end
+          assert(oldCounts.ready == 1 and newCounts.ready == 0 and newCounts.substitute == 0)
+          if readiness == 3 and mode == 'plain' and oldCounts.tostring == 2 then
+            assert(oldCounts.substitute == 1 and newCounts.tostring == 2 and newCounts.gsub == 1)
+          end
+          cases = cases + 1
+        end
+      end
+    end
+  end
+  return cases
+`, 1);
+assert.deepEqual(convertEventResults, [1512]);
+console.log('Shared event conversion: PASS (1512 byte/readiness/metamethod/error-order cases; two helper calls removed, both tostring calls retained)');
+
 // The server route is tokenized now, so this vector covers the switchover rather than the old
 // consume policy: while no seed exists the plaintext name is still the real route and must stay
 // open, and once the seed lands the plaintext name becomes a honeypot while legitimate traffic
