@@ -842,18 +842,30 @@ const healthVector = `
   ${reportActionWindowSource}
   P.clientReportActionCategories = ({ ${reportActionCategories} }).clientReportActionCategories
   for _, carrier in ipairs({ 'secure', 'heartbeat' }) do
-    for _, persistent in ipairs({ false, true }) do
+    for _, case in ipairs({
+      { name = 'absent', suppress = false },
+      { name = 'persistent', persistent = true, suppress = true },
+      { name = 'short vehicle grant', expiresAt = 3000, epoch = 7, suppress = true },
+      { name = 'expired vehicle grant', expiresAt = 0, epoch = 7, suppress = false },
+      { name = 'old connection grant', expiresAt = 3000, epoch = 6, suppress = false },
+    }) do
       reset()
-      P.hasInstalledPersistentDetection = function() return persistent end
-      P.clientReportActionWindows = { [1] = { vehicle = { connectionEpoch = 7, expiresAt = 3000 } } }
+      P.hasInstalledPersistentDetection = function() return case.persistent == true end
+      P.clientReportActionWindows = { [1] = {} }
+      if case.expiresAt ~= nil then
+        P.clientReportActionWindows[1].vehicle = { connectionEpoch = case.epoch, expiresAt = case.expiresAt }
+      end
       detectionConfig.AntiVehicleModifications = true
       deliver(carrier, '1', 'Vehicle modification: Top Speed', 1, 'AntiVehicleModifications')
-      assert(#bans == 1 and #acks == 0 and #faults == 0,
-        'vehicle modification report must enforce despite installer state: ' .. carrier)
+      assert(#bans == (case.suppress and 0 or 1) and #acks == (case.suppress and 1 or 0) and #faults == 0,
+        'vehicle modification installer scope: ' .. carrier .. '/' .. case.name)
+      P.clientReportActionWindows[1].vehicle = { connectionEpoch = 7, expiresAt = 3000 }
       assert(P.hasClientReportActionWindow(1, 'AntiVehicleRepair'), 'other installer exceptions must remain')
       reset(); bypass = true; detectionConfig.AntiVehicleModifications = true
+      P.hasInstalledPersistentDetection = function() return false end
+      P.clientReportActionWindows = {}
       deliver(carrier, '1', 'Vehicle modification: Top Speed', 1, 'AntiVehicleModifications')
-      assert(#bans == 0 and #acks == 1, 'explicit Panel bypass must remain')
+      assert(#bans == 0 and #acks == 1 and #faults == 0, 'explicit Panel bypass must remain')
     end
   end
 `;
@@ -892,13 +904,22 @@ const vehicleSource = (start, end, from = 0) => {
 };
 const vehiclePrefix = vehicleSource("    threadRuntime.create(function()\n        local weaponOwnershipContext",
   "                    local state = suite.states");
-const vehicleBody = vehicleSource("                    if enabled('AntiVehicleModifications') and vehicle ~= 0 then",
+const vehicleBody = vehicleSource("                    do\n                        local vehicleDetectionEnabled = enabled('AntiVehicleModifications')",
   "                    if inVehicle then");
+const vehicleNative = vehicleSource("    local native = LPH_JIT_MAX(function(name, fallback, ...)",
+  "    -- These side-effect natives");
 const vehicleSuffix = vehicleSource("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then",
   "\n\n    -- Adaptive poll rate.", client.indexOf(vehicleBody));
 const vehicleVector = `
 local input, worker, reports, commits, detectionConfigRevision = {}, nil, {}, {}, 1
-local Trusted = { type = type, math = math, string = string, pcall = pcall }
+local nativeWatchExpectedEnabled, calls, logs = false, {}, {}
+local Trusted = { type = type, math = math, string = string, table = table, pcall = pcall, tostring = tostring }
+local function LPH_JIT_MAX(fn) return fn end
+local function queueLiveStateDevLog(severity, message)
+  if input.logError then error('diagnostic sink failed') end
+  assert(severity == 'dev' and #message <= 512)
+  logs[#logs + 1] = message
+end
 local threadRuntime = { create = function(fn) worker = coroutine.create(fn) end }
 local function waitForGameplayDetection(name, delay)
   assert(name == 'legacyMain' and delay >= 950 and delay <= 1050)
@@ -909,33 +930,45 @@ local function enabled(name) assert(name == 'AntiVehicleModifications'); return 
 local function report(name, reason)
   assert(name == 'AntiVehicleModifications')
   reports[#reports + 1] = reason:find('Top Speed', 1, true) and 'Top Speed' or 'Acceleration'
+  return input.accepted ~= false
 end
 local fields = { IsVehicleRocketBoostActive = 'boost', GetEntityModel = 'model', GetEntityPitch = 'pitch',
   GetPedInVehicleSeat = 'driver', IsEntityDead = 'dead', IsThisModelACar = 'car', IsThisModelABike = 'bike',
   IsVehicleOnAllWheels = 'wheels', HasEntityCollidedWithAnything = 'collision', GetEntitySpeed = 'speed',
   GetVehicleModelEstimatedMaxSpeed = 'max', GetGameTimer = 'now' }
-local function native(name, fallback, target)
-  assert(fields[name], name)
-  if name == 'GetVehicleModelEstimatedMaxSpeed' then assert(target == input.model) end
-  local value = input[fields[name]]
-  if input.failure == name or value == nil then return fallback end
-  return value
-end
+local protectedDynamicFunctions = {}
+${vehicleNative}
 ${vehiclePrefix}
-  local ped, vehicle = input.ped, input.vehicle
+  local ped, vehicle, inVehicle = input.ped, input.vehicle, input.inVehicle
   if input.early then return end
   ${vehicleBody}
   if input.throw then error('worker fault') end
 ${vehicleSuffix}
 local defaults = { ped = 1, vehicle = 10, driver = 1, model = 101, pitch = 0.0, boost = false,
   dead = false, car = true, bike = false, wheels = true, collision = false, speed = 20.0, max = 60.0,
-  now = 0, enabled = true }
+  now = 0, enabled = true, inVehicle = true }
 local clock = 0
 local function step(values)
   input = {}; for k, v in pairs(defaults) do input[k] = v end
   clock = clock + 1000; input.now = clock
   for k, v in pairs(values or {}) do input[k] = v end
   detectionConfigRevision = input.revision or 1
+  nativeWatchExpectedEnabled = input.watch == true
+  calls, logs = {}, {}
+  for name, field in pairs(fields) do
+    protectedDynamicFunctions[name] = nil
+    if input.missing ~= name then
+      protectedDynamicFunctions[name] = function(...)
+        local arguments = { name, tostring(select('#', ...)) }
+        for i = 1, select('#', ...) do arguments[#arguments + 1] = tostring(select(i, ...)) end
+        calls[#calls + 1] = table.concat(arguments, ':')
+        if name == 'GetVehicleModelEstimatedMaxSpeed' then assert((...) == input.model) end
+        if input.failure == name then error('native failed: ' .. name) end
+        if input.nilResult == name then return nil end
+        return input[field]
+      end
+    end
+  end
   local before = #reports
   local ok, err = coroutine.resume(worker); assert(ok, err)
   return #reports - before, reports[#reports]
@@ -1004,6 +1037,55 @@ for i = 1, 1200 do
   local n, actual = step(values); local expected = reference(input)
   assert(n == (expected and 1 or 0) and (not expected or actual == expected), 'owner sample mismatch ' .. i)
 end
+
+local probeSamples = {
+  {speed = 20}, {speed = 100}, {speed = 100, accepted = false},
+  {boost = true}, {boost = false}, {car = false, bike = true},
+  {driver = 2}, {dead = true}, {wheels = false}, {collision = true}, {pitch = 5.0},
+  {nilResult = 'IsVehicleRocketBoostActive'}, {nilResult = 'IsEntityDead'},
+  {nilResult = 'HasEntityCollidedWithAnything'}, {nilResult = 'GetVehicleModelEstimatedMaxSpeed'},
+  {missing = 'IsVehicleRocketBoostActive'}, {failure = 'IsVehicleRocketBoostActive'},
+  {failure = 'GetEntitySpeed'}, {speed = 100}, {speed = 100},
+  {vehicle = 0, inVehicle = false}, {enabled = false},
+}
+local withoutProbe = {}
+for _, watch in ipairs({false, true}) do
+  fresh()
+  for i, sample in ipairs(probeSamples) do
+    local values = { watch = watch, now = i * 1000 }
+    for k, v in pairs(sample) do values[k] = v end
+    local n, why = step(values)
+    assert(commits[#commits], 'diagnostics must not fail the worker')
+    local outcome = table.concat(calls, '|') .. '/' .. n .. '/' .. tostring(n > 0 and why)
+    if watch then
+      assert(outcome == withoutProbe[i], 'probe changed native calls or report at sample ' .. i)
+      assert(#logs > 0)
+    else
+      withoutProbe[i] = outcome
+      assert(#logs == 0, 'disabled diagnostics must not emit')
+    end
+    if sample.vehicle == 0 or sample.enabled == false then
+      assert(#calls == 0, 'disabled/vehicle-zero must not add diagnostic measurements')
+    end
+  end
+end
+for _, case in ipairs({
+  { {}, 'boolean:false' },
+  { {nilResult = 'IsVehicleRocketBoostActive'}, 'nil' },
+  { {missing = 'IsVehicleRocketBoostActive'}, 'missing' },
+  { {failure = 'IsVehicleRocketBoostActive'}, 'error' },
+}) do
+  case[1].watch = true; step(case[1])
+  assert(table.concat(logs, ' '):find('IsVehicleRocketBoostActive=' .. case[2], 1, true))
+end
+fresh(); step({watch = true, speed = 10, logError = true})
+assert(commits[#commits], 'failed diagnostic queue must not invalidate baseline')
+assert(step({watch = true, speed = 100}) == 1)
+assert(table.concat(logs, ' '):find('report=boolean:true', 1, true))
+assert(step({watch = true, speed = 100, accepted = false}) == 1)
+assert(table.concat(logs, ' '):find('report=boolean:false', 1, true))
+step({watch = true, vehicle = 0, inVehicle = false})
+assert(table.concat(logs, ' '):find('enabled=true inVehicle=false vehicle=0', 1, true))
 `;
 const vehicleVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(vehicleVm);
@@ -1037,13 +1119,16 @@ for _, name in ipairs({ 'ModifyVehicleTopSpeed', 'SetVehicleEnginePowerMultiplie
   P.installedPersistentStates = {}; P.connectionEpochs[1] = 1; live = true; networkId = 100
   assert(P.recordInstalledPersistentState(1, name, {entityNetId = 100, value = 30}, 'tuning'))
   assert(P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
-  assert(not P.hasClientReportActionWindow(1, 'AntiVehicleModifications'), 'installer cannot suppress this detection')
+  assert(P.hasClientReportActionWindow(1, 'AntiVehicleModifications'), 'matching installed vehicle state must suppress')
   assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleGodmode'))
   networkId = 101; assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
+  assert(not P.hasClientReportActionWindow(1, 'AntiVehicleModifications'), 'another vehicle must not be exempt')
   networkId = 100; P.connectionEpochs[1] = 2
   assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
+  assert(not P.hasClientReportActionWindow(1, 'AntiVehicleModifications'), 'another connection must not be exempt')
   P.connectionEpochs[1] = 1; live = false
   assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
+  assert(not P.hasClientReportActionWindow(1, 'AntiVehicleModifications'), 'stopped resource must not grant an exemption')
   live = true; assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
   assert(not P.recordInstalledPersistentState(1, name, {entityNetId = 0, value = 30}, 'tuning'))
   assert(P.recordInstalledPersistentState(1, name, {entityNetId = 100, value = 30}, 'tuning'))
@@ -1051,6 +1136,7 @@ for _, name in ipairs({ 'ModifyVehicleTopSpeed', 'SetVehicleEnginePowerMultiplie
     assert(P.recordInstalledPersistentState(1, name,
       {entityNetId = 100, value = name == 'SetVehicleGravityAmount' and 9.8 or 1.0}, 'tuning'))
     assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'), 'restored native must revoke exception')
+    assert(not P.hasClientReportActionWindow(1, 'AntiVehicleModifications'), 'revoked native state must not suppress')
   end
 end
 `;
@@ -1060,6 +1146,6 @@ assert.equal(lauxlib.luaL_loadstring(vehicleInstallerVm, to_luastring(vehicleIns
   lua.lua_tojsstring(vehicleInstallerVm, -1));
 assert.equal(lua.lua_pcall(vehicleInstallerVm, 0, 0, 0), 0, lua.lua_tojsstring(vehicleInstallerVm, -1));
 lua.lua_close(vehicleInstallerVm);
-console.log("Vehicle modifications: PASS (production worker, boundaries/boost/faults, 1200 owner-reference samples, installer exclusion)");
+console.log("Vehicle modifications: PASS (worker context, boundaries/boost/faults, 1200 owner-reference samples, probe call/report parity and sink faults, installer scope)");
 
 console.log("server authority, attribution, low-rate and ban-alias vectors: PASS");

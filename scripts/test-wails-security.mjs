@@ -8665,7 +8665,7 @@ assert.doesNotMatch(infiniteStaminaBlock, /remained exhausted|staminaSampleValid
 
 const vehicleModificationsBlock = blockBetween(
   legacyClientDetectionSuite,
-  "if enabled('AntiVehicleModifications') and vehicle ~= 0 then",
+  "local vehicleDetectionEnabled = enabled('AntiVehicleModifications')",
   "                    if inVehicle then",
 );
 assert.match(vehicleModificationsBlock, /native\('GetVehicleModelEstimatedMaxSpeed', nil, model\)/);
@@ -8673,6 +8673,8 @@ assert.match(vehicleModificationsBlock, /currentSpeed > maxSpeed \* 1\.5/);
 assert.match(vehicleModificationsBlock, /local tooQuick = acceleration > 15\.0/);
 assert.match(vehicleModificationsBlock, /elapsed > 0\.0 and elapsed < 2\.0/);
 assert.match(vehicleModificationsBlock, /report\('AntiVehicleModifications'/);
+assert.match(vehicleModificationsBlock, /if nativeWatchExpectedEnabled then/);
+assert.match(vehicleModificationsBlock, /queueLiveStateDevLog\('dev', 'vehicle-probe '/);
 assert.doesNotMatch(vehicleModificationsBlock, /print\(|confirm\(|hasGrant\(|FIREAC|LPH_NO_VIRTUALIZE/);
 for (const match of vehicleModificationsBlock.matchAll(/native\('([^']+)'/g)) {
   assert.ok(protectedDynamicNames.has(match[1]), `vehicle detection native must be captured at bootstrap: ${match[1]}`);

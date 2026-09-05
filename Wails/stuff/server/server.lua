@@ -1647,7 +1647,6 @@ function WailsSessionSecurityPrivate.hasInstalledPersistentDetection(target, det
     return false
 end
 function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detectionType)
-    if detectionType == 'AntiVehicleModifications' then return false end
     if WailsSessionSecurityPrivate.hasInstalledPersistentDetection(target, detectionType) then
         return true
     end

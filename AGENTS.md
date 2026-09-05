@@ -894,9 +894,12 @@ deployed/getestet.
   `legacyMain`-Worker prüft den vom Owner gelieferten Geschwindigkeits-/Beschleunigungsvergleich
   im 950–1050ms-Takt, mit dessen Rocket-Boost-, Fahrzeugtyp-, Fahrer-, Kollisions- und Pitch-Filtern.
   Der Sample-Kontext bleibt privat; Ped-/Policy-Wechsel, ungültige Messungen und Workerfehler
-  unterbrechen die Messbaseline. Für diese Detection werden weder persistente Installer-Freigaben
-  noch Fahrzeug-Aktionsfenster zur Report-Unterdrückung verwendet; explizite Panel-Bypässe bleiben
-  unverändert. Installer-Freigaben anderer Detections bleiben erhalten. Die neue Detection startet deaktiviert;
+  unterbrechen die Messbaseline. Persistente Installer-Freigaben bleiben serverautoritativ und
+  fahrzeuggebunden; kurze Fahrzeug-Aktionsfenster bleiben erhalten. Client-Beobachtungen erzeugen
+  dafür keine neue Ausnahme. Bei aktiviertem Native Watch protokolliert
+  derselbe Messdurchlauf seine Native-Ergebnisse, Baseline und Report-Annahme als `vehicle-probe`
+  über den vorhandenen Devlog-Pfad; ohne Native Watch gibt es keine Zusatzmessungen oder Logs.
+  Die Diagnose verändert keine Detection-Entscheidung. Die neue Detection startet deaktiviert;
   alte Schalter und ihre expliziten Bypass-Einträge werden entfernt, nicht automatisch übernommen.
 - Der Selbstschutz des Anticheats ist niemals Kunden-Policy: Bootstrap-/Native-/Upvalue-Tamper,
   Native-Execution-Guards, Heartbeat/Liveness, Transport/Auth/Replay-Schutz, Policy-/Artefakt-

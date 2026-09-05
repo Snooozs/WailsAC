@@ -15813,63 +15813,117 @@ end)
                         native('RequestModel', nil, 1885233650)
                     end
 
-                    if enabled('AntiVehicleModifications') and vehicle ~= 0 then
-                        local sample = vehicleModificationContext
-                        if not sample or sample.ped ~= ped or sample.revision ~= detectionConfigRevision then
-                            sample = { ped = ped, revision = detectionConfigRevision,
-                                lastVehicle = 0, lastSpeed = 0.0, lastTime = 0, boostVehicle = 0 }
-                        end
-                        if vehicle ~= sample.boostVehicle then sample.boostVehicle = 0 end
-                        local boostActive = native('IsVehicleRocketBoostActive', nil, vehicle)
-                        local model = native('GetEntityModel', 0, vehicle)
-                        local pitch = native('GetEntityPitch', nil, vehicle)
-                        if boostActive == true then
-                            sample.boostVehicle = vehicle
-                            sample.lastVehicle = 0
-                        elseif boostActive == false
-                            and native('GetPedInVehicleSeat', 0, vehicle, -1) == ped
-                            and native('IsEntityDead', true, ped) == false
-                            and (native('IsThisModelACar', false, model)
-                                or native('IsThisModelABike', false, model))
-                            and native('IsVehicleOnAllWheels', false, vehicle) == true
-                            and native('HasEntityCollidedWithAnything', true, vehicle) == false
-                            and Trusted.type(pitch) == 'number' and Trusted.math.abs(pitch) < 5.0
-                        then
-                            local currentSpeed = native('GetEntitySpeed', nil, vehicle)
-                            local maxSpeed = native('GetVehicleModelEstimatedMaxSpeed', nil, model)
-                            local now = native('GetGameTimer', nil)
-                            if Trusted.type(currentSpeed) == 'number' and currentSpeed == currentSpeed
-                                and currentSpeed >= 0.0 and currentSpeed < Trusted.math.huge
-                                and Trusted.type(maxSpeed) == 'number' and maxSpeed == maxSpeed
-                                and Trusted.math.abs(maxSpeed) < Trusted.math.huge
-                                and Trusted.type(now) == 'number' and now == now
-                                and Trusted.math.abs(now) < Trusted.math.huge
-                            then
-                                local elapsed = ((now - sample.lastTime) % 4294967296) / 1000.0
-                                if maxSpeed > 0.0 and currentSpeed <= maxSpeed * 1.5 then
-                                    sample.boostVehicle = 0
-                                end
-                                if vehicle == sample.lastVehicle and elapsed > 0.0 and elapsed < 2.0 then
-                                    local acceleration = (currentSpeed - sample.lastSpeed) / elapsed
-                                    local tooFast = sample.boostVehicle ~= vehicle
-                                        and maxSpeed > 0.0 and currentSpeed > maxSpeed * 1.5
-                                    local tooQuick = acceleration > 15.0
-                                    if tooFast or tooQuick then
-                                        report('AntiVehicleModifications', Trusted.string.format(
-                                            'Vehicle modification: %s (%.1f km/h, model max %.1f km/h, %.2f m/s2)',
-                                            tooFast and 'Top Speed' or 'Acceleration',
-                                            currentSpeed * 3.6, maxSpeed * 3.6, acceleration
-                                        ))
+                    do
+                        local vehicleDetectionEnabled = enabled('AntiVehicleModifications')
+                        local native, report = native, report
+                        local vehicleTrace
+                        if nativeWatchExpectedEnabled then
+                            local previous = vehicleModificationContext
+                            vehicleTrace = { Trusted.string.format(
+                                'enabled=%s inVehicle=%s vehicle=%s ped=%s revision=%s previous=%s/%s/%s boost=%s',
+                                Trusted.tostring(vehicleDetectionEnabled), Trusted.tostring(inVehicle),
+                                Trusted.tostring(vehicle), Trusted.tostring(ped), Trusted.tostring(detectionConfigRevision),
+                                Trusted.tostring(previous and previous.lastVehicle),
+                                Trusted.tostring(previous and previous.lastSpeed),
+                                Trusted.tostring(previous and previous.lastTime),
+                                Trusted.tostring(previous and previous.boostVehicle)
+                            ) }
+                            local function traceValue(name, status, value)
+                                local kind = Trusted.type(value)
+                                local detail = status
+                                if status == 'ok' then
+                                    detail = kind
+                                    if kind == 'boolean' or kind == 'number' then
+                                        detail = detail .. ':' .. Trusted.tostring(value)
                                     end
                                 end
-                                sample.lastVehicle, sample.lastSpeed, sample.lastTime = vehicle, currentSpeed, now
+                                vehicleTrace[#vehicleTrace + 1] = name .. '=' .. detail
+                            end
+                            native = function(name, fallback, ...)
+                                local fn = protectedDynamicFunctions[name]
+                                if Trusted.type(fn) ~= 'function' then
+                                    Trusted.pcall(traceValue, name, 'missing')
+                                    return fallback
+                                end
+                                local ok, value = Trusted.pcall(fn, ...)
+                                Trusted.pcall(traceValue, name, ok and 'ok' or 'error', value)
+                                if not ok then return fallback end
+                                return value
+                            end
+                            local reportTarget = report
+                            report = function(name, reason)
+                                local accepted = reportTarget(name, reason)
+                                Trusted.pcall(traceValue, 'report', 'ok', accepted)
+                                return accepted
+                            end
+                        end
+
+                        if vehicleDetectionEnabled and vehicle ~= 0 then
+                            local sample = vehicleModificationContext
+                            if not sample or sample.ped ~= ped or sample.revision ~= detectionConfigRevision then
+                                sample = { ped = ped, revision = detectionConfigRevision,
+                                    lastVehicle = 0, lastSpeed = 0.0, lastTime = 0, boostVehicle = 0 }
+                            end
+                            if vehicle ~= sample.boostVehicle then sample.boostVehicle = 0 end
+                            local boostActive = native('IsVehicleRocketBoostActive', nil, vehicle)
+                            local model = native('GetEntityModel', 0, vehicle)
+                            local pitch = native('GetEntityPitch', nil, vehicle)
+                            if boostActive == true then
+                                sample.boostVehicle = vehicle
+                                sample.lastVehicle = 0
+                            elseif boostActive == false
+                                and native('GetPedInVehicleSeat', 0, vehicle, -1) == ped
+                                and native('IsEntityDead', true, ped) == false
+                                and (native('IsThisModelACar', false, model)
+                                    or native('IsThisModelABike', false, model))
+                                and native('IsVehicleOnAllWheels', false, vehicle) == true
+                                and native('HasEntityCollidedWithAnything', true, vehicle) == false
+                                and Trusted.type(pitch) == 'number' and Trusted.math.abs(pitch) < 5.0
+                            then
+                                local currentSpeed = native('GetEntitySpeed', nil, vehicle)
+                                local maxSpeed = native('GetVehicleModelEstimatedMaxSpeed', nil, model)
+                                local now = native('GetGameTimer', nil)
+                                if Trusted.type(currentSpeed) == 'number' and currentSpeed == currentSpeed
+                                    and currentSpeed >= 0.0 and currentSpeed < Trusted.math.huge
+                                    and Trusted.type(maxSpeed) == 'number' and maxSpeed == maxSpeed
+                                    and Trusted.math.abs(maxSpeed) < Trusted.math.huge
+                                    and Trusted.type(now) == 'number' and now == now
+                                    and Trusted.math.abs(now) < Trusted.math.huge
+                                then
+                                    local elapsed = ((now - sample.lastTime) % 4294967296) / 1000.0
+                                    if maxSpeed > 0.0 and currentSpeed <= maxSpeed * 1.5 then
+                                        sample.boostVehicle = 0
+                                    end
+                                    if vehicle == sample.lastVehicle and elapsed > 0.0 and elapsed < 2.0 then
+                                        local acceleration = (currentSpeed - sample.lastSpeed) / elapsed
+                                        local tooFast = sample.boostVehicle ~= vehicle
+                                            and maxSpeed > 0.0 and currentSpeed > maxSpeed * 1.5
+                                        local tooQuick = acceleration > 15.0
+                                        if tooFast or tooQuick then
+                                            report('AntiVehicleModifications', Trusted.string.format(
+                                                'Vehicle modification: %s (%.1f km/h, model max %.1f km/h, %.2f m/s2)',
+                                                tooFast and 'Top Speed' or 'Acceleration',
+                                                currentSpeed * 3.6, maxSpeed * 3.6, acceleration
+                                            ))
+                                        end
+                                    end
+                                    sample.lastVehicle, sample.lastSpeed, sample.lastTime = vehicle, currentSpeed, now
+                                else
+                                    sample.lastVehicle = 0
+                                end
                             else
                                 sample.lastVehicle = 0
                             end
-                        else
-                            sample.lastVehicle = 0
+                            nextVehicleModificationContext = sample
                         end
-                        nextVehicleModificationContext = sample
+                        if vehicleTrace then
+                            Trusted.pcall(function()
+                                local message = Trusted.table.concat(vehicleTrace, ' ')
+                                for offset = 1, Trusted.math.min(#message, 960), 480 do
+                                    queueLiveStateDevLog('dev', 'vehicle-probe ' .. Trusted.string.sub(message, offset, offset + 479))
+                                end
+                            end)
+                        end
                     end
 
                     if inVehicle then
