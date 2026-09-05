@@ -1227,19 +1227,21 @@ threadRuntime.wrap = function(
                 return
             end
         end
-        local sourceLabel = 'unknown'
-        if Trusted.debug.getinfo then
-            local infoOk, info = Trusted.pcall(Trusted.debug.getinfo, fn, 'S')
-            if infoOk and Trusted.type(info) == 'table' and info.short_src then
-                sourceLabel = Trusted.tostring(info.short_src) .. ':' .. Trusted.tostring(info.linedefined)
-            end
-        end
+        -- Keep entry identities across yields; source metadata is only needed after a failure.
+        local sourceFn, sourceGetInfo, sourcePcall = fn, Trusted.debug.getinfo, Trusted.pcall
         -- pcall is provenance-admitted before any private closure exists. Passing `fn` through a
         -- merely behavior-probed xpcall wrapper let a preboot forwarder retain every Wails worker
         -- closure and recursively inspect its session/native state.
-        local results = Trusted.table.pack(Trusted.pcall(fn, ...))
+        local results = Trusted.table.pack(sourcePcall(sourceFn, ...))
         if runningThread then Trusted.WailsCoroutines[runningThread] = nil end
         if results[1] ~= true then
+            local sourceLabel = 'unknown'
+            if sourceGetInfo then
+                local infoOk, info = sourcePcall(sourceGetInfo, sourceFn, 'S')
+                if infoOk and Trusted.type(info) == 'table' and info.short_src then
+                    sourceLabel = Trusted.tostring(info.short_src) .. ':' .. Trusted.tostring(info.linedefined)
+                end
+            end
             reportScriptError(sourceLabel, results[2])
             return
         end
@@ -1929,22 +1931,30 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             return nil, nil, nil, nil, false, true
         end
 
-        local function decode(capsule)
-            if Trusted.type(capsule) ~= 'function' then return false end
-            local ok, nameValue, threadValue, callerValue, generationValue = Trusted.pcall(capsule)
-            if not ok or nameValue ~= workerName or Trusted.type(callerValue) ~= 'function'
-                or Trusted.type(generationValue) ~= 'number'
-                or generationValue ~= Trusted.math.floor(generationValue)
-                or generationValue < 0 or generationValue > 2147483646
-            then
-                return false
-            end
-            return true, nameValue, threadValue, callerValue, generationValue
+        local validA, nameA, threadA, callerA, generationA = false
+        if Trusted.type(capsuleA) == 'function' then
+            validA, nameA, threadA, callerA, generationA = Trusted.pcall(capsuleA)
+            validA = not (not validA or nameA ~= workerName or Trusted.type(callerA) ~= 'function'
+                or Trusted.type(generationA) ~= 'number'
+                or generationA ~= Trusted.math.floor(generationA)
+                or generationA < 0 or generationA > 2147483646)
         end
-
-        local validA, nameA, threadA, callerA, generationA = decode(capsuleA)
-        local validB, nameB, threadB, callerB, generationB = decode(capsuleB)
-        local validC, nameC, threadC, callerC, generationC = decode(capsuleC)
+        local validB, nameB, threadB, callerB, generationB = false
+        if Trusted.type(capsuleB) == 'function' then
+            validB, nameB, threadB, callerB, generationB = Trusted.pcall(capsuleB)
+            validB = not (not validB or nameB ~= workerName or Trusted.type(callerB) ~= 'function'
+                or Trusted.type(generationB) ~= 'number'
+                or generationB ~= Trusted.math.floor(generationB)
+                or generationB < 0 or generationB > 2147483646)
+        end
+        local validC, nameC, threadC, callerC, generationC = false
+        if Trusted.type(capsuleC) == 'function' then
+            validC, nameC, threadC, callerC, generationC = Trusted.pcall(capsuleC)
+            validC = not (not validC or nameC ~= workerName or Trusted.type(callerC) ~= 'function'
+                or Trusted.type(generationC) ~= 'number'
+                or generationC ~= Trusted.math.floor(generationC)
+                or generationC < 0 or generationC > 2147483646)
+        end
         local nameValue, threadValue, callerValue, generationValue
         if validA == true and validB == true
             and nameA == nameB and threadA == threadB
@@ -2005,25 +2015,42 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             return nil, nil, false, true, true
         end
 
-        local function decode(capsule)
-            if Trusted.type(capsule) ~= 'function' then return false end
-            local ok, nameValue, pulseValue, committedValue = Trusted.pcall(capsule)
-            if not ok or nameValue ~= workerName
-                or Trusted.type(pulseValue) ~= 'number'
-                or pulseValue ~= Trusted.math.floor(pulseValue)
-                or pulseValue < 0 or pulseValue > 2147483646
-                or Trusted.type(committedValue) ~= 'number'
-                or committedValue ~= Trusted.math.floor(committedValue)
-                or committedValue < 0 or committedValue > pulseValue
-            then
-                return false
-            end
-            return true, pulseValue, committedValue
+        local validA, pulseA, committedA = false
+        if Trusted.type(capsuleA) == 'function' then
+            local nameValue
+            validA, nameValue, pulseA, committedA = Trusted.pcall(capsuleA)
+            validA = not (not validA or nameValue ~= workerName
+                or Trusted.type(pulseA) ~= 'number'
+                or pulseA ~= Trusted.math.floor(pulseA)
+                or pulseA < 0 or pulseA > 2147483646
+                or Trusted.type(committedA) ~= 'number'
+                or committedA ~= Trusted.math.floor(committedA)
+                or committedA < 0 or committedA > pulseA)
         end
-
-        local validA, pulseA, committedA = decode(capsuleA)
-        local validB, pulseB, committedB = decode(capsuleB)
-        local validC, pulseC, committedC = decode(capsuleC)
+        local validB, pulseB, committedB = false
+        if Trusted.type(capsuleB) == 'function' then
+            local nameValue
+            validB, nameValue, pulseB, committedB = Trusted.pcall(capsuleB)
+            validB = not (not validB or nameValue ~= workerName
+                or Trusted.type(pulseB) ~= 'number'
+                or pulseB ~= Trusted.math.floor(pulseB)
+                or pulseB < 0 or pulseB > 2147483646
+                or Trusted.type(committedB) ~= 'number'
+                or committedB ~= Trusted.math.floor(committedB)
+                or committedB < 0 or committedB > pulseB)
+        end
+        local validC, pulseC, committedC = false
+        if Trusted.type(capsuleC) == 'function' then
+            local nameValue
+            validC, nameValue, pulseC, committedC = Trusted.pcall(capsuleC)
+            validC = not (not validC or nameValue ~= workerName
+                or Trusted.type(pulseC) ~= 'number'
+                or pulseC ~= Trusted.math.floor(pulseC)
+                or pulseC < 0 or pulseC > 2147483646
+                or Trusted.type(committedC) ~= 'number'
+                or committedC ~= Trusted.math.floor(committedC)
+                or committedC < 0 or committedC > pulseC)
+        end
         local pulse, committed
         if validA and validB and pulseA == pulseB and committedA == committedB then
             pulse, committed = pulseA, committedA
@@ -3738,14 +3765,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
     -- writes them; the other three phases read a fixed prefix of what phase 0 recorded.
     local publicBaselineKeys, publicBaselineKeyCount = {}, 0
     local publicBackingKeys, publicBackingKeyCount = {}, 0
-    -- Splits a 1..count range into the slice belonging to this phase. Ranges are derived from the
-    -- phase rather than carried in a cursor so a list that changes length cannot leave a gap.
-    local function integritySlice(count, phase)
-        if count <= 0 then return 1, 0 end
-        local first = Trusted.math.floor(count * phase / INTEGRITY_PHASES) + 1
-        local last = Trusted.math.floor(count * (phase + 1) / INTEGRITY_PHASES)
-        return first, last
-    end
+    -- Derive each range directly from its phase; no cursor or helper call is needed.
     while true do
         if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         Trusted.Citizen.Wait(integrityInterval)
@@ -3848,7 +3868,9 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 publicBackingKeys[publicBackingKeyCount] = name
             end
         end
-        local baselineFirst, baselineLast = integritySlice(publicBaselineKeyCount, phase)
+        local baselineCount = publicBaselineKeyCount
+        local baselineFirst = baselineCount <= 0 and 1 or Trusted.math.floor(baselineCount * phase / INTEGRITY_PHASES) + 1
+        local baselineLast = baselineCount <= 0 and 0 or Trusted.math.floor(baselineCount * (phase + 1) / INTEGRITY_PHASES)
         for keyIndex = baselineFirst, baselineLast do
             local name = publicBaselineKeys[keyIndex]
             local expected = name ~= nil and sweepRawget(publicNativeBaseline, name) or nil
@@ -3859,7 +3881,9 @@ threadRuntime.create(LPH_JIT_MAX(function()
                 if reportTamper then reportTamper('public-native-backing', sweepTostring(name)) end
             end
         end
-        local backingFirst, backingLast = integritySlice(publicBackingKeyCount, phase)
+        local backingCount = publicBackingKeyCount
+        local backingFirst = backingCount <= 0 and 1 or Trusted.math.floor(backingCount * phase / INTEGRITY_PHASES) + 1
+        local backingLast = backingCount <= 0 and 0 or Trusted.math.floor(backingCount * (phase + 1) / INTEGRITY_PHASES)
         for keyIndex = backingFirst, backingLast do
             local name = publicBackingKeys[keyIndex]
             if name ~= nil and sweepRawget(publicNativeBacking, name) ~= nil
@@ -3873,7 +3897,9 @@ threadRuntime.create(LPH_JIT_MAX(function()
         -- Lua wrapper cannot selectively spare heartbeat traffic without touching one of these.
         if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:globalFunctions') end -- DEBUG-PROFILERSCOPE
-        local globalFirst, globalLast = integritySlice(#protectedGlobalFunctions, phase)
+        local globalCount = #protectedGlobalFunctions
+        local globalFirst = globalCount <= 0 and 1 or Trusted.math.floor(globalCount * phase / INTEGRITY_PHASES) + 1
+        local globalLast = globalCount <= 0 and 0 or Trusted.math.floor(globalCount * (phase + 1) / INTEGRITY_PHASES)
         for globalIndex = globalFirst, globalLast do
             local name = protectedGlobalFunctions[globalIndex]
             local trusted = sweepGlobalOverrides[name] or nativeSnapshot[name]
@@ -3884,7 +3910,9 @@ threadRuntime.create(LPH_JIT_MAX(function()
         end
         if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:dynamicNames') end -- DEBUG-PROFILERSCOPE
-        local dynamicFirst, dynamicLast = integritySlice(#PROTECTED_DYNAMIC_FUNCTION_NAMES, phase)
+        local dynamicCount = #PROTECTED_DYNAMIC_FUNCTION_NAMES
+        local dynamicFirst = dynamicCount <= 0 and 1 or Trusted.math.floor(dynamicCount * phase / INTEGRITY_PHASES) + 1
+        local dynamicLast = dynamicCount <= 0 and 0 or Trusted.math.floor(dynamicCount * (phase + 1) / INTEGRITY_PHASES)
         for dynamicIndex = dynamicFirst, dynamicLast do
             local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[dynamicIndex]
             -- nativeSnapshot is updated together with every legitimate private wrapper install and
@@ -3918,7 +3946,9 @@ threadRuntime.create(LPH_JIT_MAX(function()
         if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:deepFreeze') end -- DEBUG-PROFILERSCOPE
         -- Sliced by table, which carries the four member walks inside each one with it.
-        local freezeFirst, freezeLast = integritySlice(#DEEP_FREEZE_TABLE_NAMES, phase)
+        local freezeCount = #DEEP_FREEZE_TABLE_NAMES
+        local freezeFirst = freezeCount <= 0 and 1 or Trusted.math.floor(freezeCount * phase / INTEGRITY_PHASES) + 1
+        local freezeLast = freezeCount <= 0 and 0 or Trusted.math.floor(freezeCount * (phase + 1) / INTEGRITY_PHASES)
         for freezeIndex = freezeFirst, freezeLast do
             local tableName = DEEP_FREEZE_TABLE_NAMES[freezeIndex]
             local original = originalTableIdentities[tableName]

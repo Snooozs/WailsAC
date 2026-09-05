@@ -3778,13 +3778,15 @@ assert.match(wrappedThreadBlock, /Trusted\.WailsCoroutines\[runningThread\] = tr
 assert.match(wrappedThreadBlock, /Trusted\.WailsCoroutines\[runningThread\] = nil/);
 assert.doesNotMatch(wrappedThreadBlock, /Trusted\.xpcall\(fn/);
 assert.match(wrappedThreadBlock, /registerOwner\('bind', gameplayWorkerName, runningThread, fn\)/);
+assert.match(wrappedThreadBlock, /local sourceFn, sourceGetInfo, sourcePcall = fn, Trusted\.debug\.getinfo, Trusted\.pcall/);
+assert.match(wrappedThreadBlock, /sourcePcall\(sourceFn, \.\.\.\)/);
 assert.ok(
   wrappedThreadBlock.indexOf("Trusted.WailsCoroutines[runningThread] = true")
-    < wrappedThreadBlock.indexOf("Trusted.pcall(fn"),
+    < wrappedThreadBlock.indexOf("sourcePcall(sourceFn"),
   "the private coroutine lease must be established before the Wails thread body runs",
 );
 assert.ok(
-  wrappedThreadBlock.indexOf("Trusted.pcall(fn")
+  wrappedThreadBlock.indexOf("sourcePcall(sourceFn")
     < wrappedThreadBlock.lastIndexOf("Trusted.WailsCoroutines[runningThread] = nil"),
   "the private coroutine lease must cover the complete yielding Wails thread body",
 );
@@ -16022,8 +16024,8 @@ assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)[\s\S]{0,2
 // indexed by phase after that, because an array index cannot be invalidated by a later deletion.
 assert.match(client, /if phase == 0 then\s*\n\s*publicBaselineKeyCount = 0\s*\n\s*for name in (?:Trusted\.next|sweepNext|tickNext), publicNativeBaseline do/);
 assert.match(client, /for name in (?:Trusted\.next|sweepNext|tickNext), publicNativeBacking do/);
-assert.match(client, /local baselineFirst, baselineLast = integritySlice\(publicBaselineKeyCount, phase\)/);
-assert.match(client, /local backingFirst, backingLast = integritySlice\(publicBackingKeyCount, phase\)/);
+assert.match(client, /local baselineCount = publicBaselineKeyCount\s+local baselineFirst = baselineCount <= 0 and 1 or Trusted\.math\.floor\(baselineCount \* phase \/ INTEGRITY_PHASES\) \+ 1\s+local baselineLast = baselineCount <= 0 and 0 or Trusted\.math\.floor\(baselineCount \* \(phase \+ 1\) \/ INTEGRITY_PHASES\)/);
+assert.match(client, /local backingCount = publicBackingKeyCount\s+local backingFirst = backingCount <= 0 and 1 or Trusted\.math\.floor\(backingCount \* phase \/ INTEGRITY_PHASES\) \+ 1\s+local backingLast = backingCount <= 0 and 0 or Trusted\.math\.floor\(backingCount \* \(phase \+ 1\) \/ INTEGRITY_PHASES\)/);
 
 // ---------------------------------------------------------------------------
 // The public-native walks, sliced by key snapshot, in a real Lua VM.
@@ -16112,9 +16114,9 @@ assert.match(client, /local expected = name ~= nil and (?:Trusted\.rawget|sweepR
 assert.match(client, /if expected ~= nil and (?:Trusted\.rawget|sweepRawget|tickRawget)\(publicNativeBacking, name\) ~= expected then/);
 // The sliced loops must be index-addressed, so a list that changes length cannot leave a gap the
 // way a carried `next` cursor would.
-assert.match(client, /local dynamicFirst, dynamicLast = integritySlice\(#PROTECTED_DYNAMIC_FUNCTION_NAMES, phase\)/);
-assert.match(client, /local globalFirst, globalLast = integritySlice\(#protectedGlobalFunctions, phase\)/);
-assert.match(client, /local freezeFirst, freezeLast = integritySlice\(#DEEP_FREEZE_TABLE_NAMES, phase\)/);
+assert.match(client, /local dynamicCount = #PROTECTED_DYNAMIC_FUNCTION_NAMES\s+local dynamicFirst = dynamicCount <= 0 and 1 or Trusted\.math\.floor\(dynamicCount \* phase \/ INTEGRITY_PHASES\) \+ 1\s+local dynamicLast = dynamicCount <= 0 and 0 or Trusted\.math\.floor\(dynamicCount \* \(phase \+ 1\) \/ INTEGRITY_PHASES\)/);
+assert.match(client, /local globalCount = #protectedGlobalFunctions\s+local globalFirst = globalCount <= 0 and 1 or Trusted\.math\.floor\(globalCount \* phase \/ INTEGRITY_PHASES\) \+ 1\s+local globalLast = globalCount <= 0 and 0 or Trusted\.math\.floor\(globalCount \* \(phase \+ 1\) \/ INTEGRITY_PHASES\)/);
+assert.match(client, /local freezeCount = #DEEP_FREEZE_TABLE_NAMES\s+local freezeFirst = freezeCount <= 0 and 1 or Trusted\.math\.floor\(freezeCount \* phase \/ INTEGRITY_PHASES\) \+ 1\s+local freezeLast = freezeCount <= 0 and 0 or Trusted\.math\.floor\(freezeCount \* \(phase \+ 1\) \/ INTEGRITY_PHASES\)/);
 assert.match(client, /local SWEEP_PHASES = 4/);
 assert.match(client, /(?:Trusted\.next|sweepNext|tickNext)\(wrappedNativeWrappers, sweepCursor\)/);
 // The gate no longer returns: the sections it used to skip measured 0.028ms, 0.018ms, 0.110ms and

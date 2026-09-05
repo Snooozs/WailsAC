@@ -1605,6 +1605,11 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       Der Gameplay-Cycle-Fence vergleicht die drei frisch gelesenen Kapseln ohne zusätzliche
       Vergleichs-Closure. Reihenfolge und Wiederholung der Vergleiche bleiben unverändert,
       einschließlich fehlerhafter Werte mit zustandsabhängigem `__eq`.
+      Die Cycle-/Progress-Reader dekodieren ihre drei Kapseln direkt, weiterhin mit drei
+      unabhängigen `pcall`-Grenzen und unveränderter Validierung. Watchdog-Phasengrenzen werden
+      direkt berechnet; Prüfumfang und Kadenz bleiben gleich. Worker-Source-Metadaten dienen
+      nur der Fehlerdiagnose und werden erst im Fehlerpfad gelesen; die Referenzen stammen
+      aus demselben Aufrufbeginn. Die laufenden Caller- und Herkunftsprüfungen bleiben frisch.
       Der optionale Native-Watch ruft seine 57 Getter direkt aus derselben privaten Tabelle auf,
       ohne die bisherige Wrapper-Kette; nur die Waffen-ID-Konvertierung behält ihren Lua-Callback.
       Nur sein aktiver Mess-Tick trägt zusätzlich `LPH_JIT_MAX`;
@@ -1632,6 +1637,8 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       `shared.js` verwirft bereits gedrosselte Duplikate vor der Cfx-Export-Auflösung und verwendet
       seinen privaten Observation-Eintrag erneut. Schlüssel, Zielspieler und Zeitgrenzen bleiben
       unverändert; ein fehlender Export verbraucht weiterhin keinen Drossel-Slot.
+      Der Lua-Event-Authorizer übernimmt ausschließlich Status und erstes Ergebnis aus `pcall`
+      direkt; der eigentliche Event-Dispatch bewahrt weiterhin sämtliche Rückgabewerte.
    4. **Offen und noch nicht gemessen: `LPH_JIT_MAX` auf Detection-Bodies.** Der Satz „Bodies
       bleiben voll virtualisiert und ohne JIT" wurde für `executorDetection` und `aimBot` in der
       Hälfte aufgeweicht, die seine eigene Begründung trägt — der genannte Grund ist, dass ein Body

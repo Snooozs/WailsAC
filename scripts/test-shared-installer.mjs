@@ -389,6 +389,73 @@ function runLuaVector(source, resultCount) {
   return results;
 }
 
+// The bridge consumes only pcall's status and first result. Extra results must not change
+// authorization, pending/restart handling or return arity, and must not allocate a packed table.
+const luaEventAuthorizerStart = sharedLua.indexOf("local function authorizeInstalledServerEvent(");
+const luaEventAuthorizerEnd = sharedLua.indexOf("local generateRoutingSignature", luaEventAuthorizerStart);
+assert.ok(luaEventAuthorizerStart >= 0 && luaEventAuthorizerEnd > luaEventAuthorizerStart);
+const luaEventAuthorizerResults = runLuaVector(`
+  local packCalls, calls, checked = 0, 0, 0
+  local originalTablePack = function(...) packCalls = packCalls + 1; return table.pack(...) end
+  local originalTableUnpack, originalPcall = table.unpack, pcall
+  local installedEventAuthorizer, lastInstalledEventAuthorizerProbeAt
+  local rpcName = 'framework:reply'
+  local function validEventName(name) return name == 'framework:request' end
+  local function installedRpcName(name, ...)
+    assert(name == 'framework:request')
+    local args = table.pack(...)
+    assert(args.n == 3 and args[1] == 'payload' and args[2] == nil and args[3] == 7)
+    return rpcName
+  end
+  local function acquireInstalledEventAuthorizer() return installedEventAuthorizer end
+  ${sharedLua.slice(luaEventAuthorizerStart, luaEventAuthorizerEnd)}
+  local caller, args = { file = 'client/main.lua', line = 17 }, table.pack('payload', nil, 7)
+  local function verify(expected)
+    local actual = table.pack(authorizeInstalledServerEvent('framework:request', caller, args))
+    assert(actual.n == expected.n, 'bridge return arity changed')
+    for index = 1, actual.n do assert(actual[index] == expected[index], 'bridge result changed') end
+    checked = checked + 1
+  end
+  for _, reply in ipairs({
+    table.pack(), table.pack(nil), table.pack(false), table.pack(true), table.pack('pending'),
+    table.pack(1), table.pack('true'), table.pack(true, nil, 'tail', nil),
+    table.pack(nil, true), table.pack(false, 'pending'), table.pack('pending', false, 'tail'),
+  }) do
+    installedEventAuthorizer = function(...)
+      calls = calls + 1
+      assert(select('#', ...) == 4)
+      local event, file, line, rpc = ...
+      assert(event == 'framework:request' and file == caller.file and line == caller.line)
+      assert(rpc == (rpcName or ''))
+      return table.unpack(reply, 1, reply.n)
+    end
+    local retained = installedEventAuthorizer
+    lastInstalledEventAuthorizerProbeAt = 99
+    rpcName = checked % 2 == 0 and 'framework:reply' or nil
+    verify(reply[1] == 'pending' and table.pack(nil, 'pending') or table.pack(reply[1] == true))
+    assert(installedEventAuthorizer == retained and lastInstalledEventAuthorizerProbeAt == 99)
+  end
+  for _, thrown in ipairs({ table.pack('bridge failure'), table.pack(nil), table.pack({}) }) do
+    installedEventAuthorizer = function() calls = calls + 1; error(thrown[1], 0) end
+    lastInstalledEventAuthorizerProbeAt = 99
+    verify(table.pack(nil, 'pending'))
+    assert(installedEventAuthorizer == nil and lastInstalledEventAuthorizerProbeAt == nil,
+      'failed bridge must invalidate both cached authorizer and retry timestamp')
+  end
+  verify(table.pack(nil, 'pending')) -- Unavailable bridge stays on the pending bootstrap route.
+  installedEventAuthorizer = function() calls = calls + 1; return true, nil, 'ignored' end
+  verify(table.pack(true)) -- A replacement bridge must be usable after failure.
+  local beforeInvalid = calls
+  rpcName = false
+  verify(table.pack(false))
+  assert(authorizeInstalledServerEvent('invalid', caller, args) == false)
+  rpcName = nil
+  assert(authorizeInstalledServerEvent('framework:request', nil, args) == false)
+  assert(calls == beforeInvalid, 'invalid requests must never call the bridge')
+  return checked, calls, packCalls
+`, 3);
+assert.deepEqual(luaEventAuthorizerResults, [17, 15, 0]);
+
 const clientloaderRuntimeResults = runLuaVector(`
   local handlers, threads = {}, {}
   local timer, requests, bootstraps, successes, failures = 0, 0, 0, 0, 0

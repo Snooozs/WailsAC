@@ -1116,8 +1116,8 @@ else
         -- onward the caller is proven and may temporarily retain its route only while the live
         -- provider finishes exposing its opaque bridge.
         if type(authorizer) ~= 'function' then return nil, 'pending' end
-        local results = originalTablePack(originalPcall(authorizer, eventName, caller.file, caller.line, rpcName or ''))
-        if results[1] ~= true then
+        local ok, result = originalPcall(authorizer, eventName, caller.file, caller.line, rpcName or '')
+        if ok ~= true then
             -- A Wails resource restart invalidates the previously returned closure while target
             -- resource VMs keep running. Drop the stale cache and preserve this startup call; the
             -- next invocation probes the new bridge.
@@ -1125,8 +1125,8 @@ else
             lastInstalledEventAuthorizerProbeAt = nil
             return nil, 'pending'
         end
-        if results[2] == true then return true end
-        if results[2] == 'pending' then return nil, 'pending' end
+        if result == true then return true end
+        if result == 'pending' then return nil, 'pending' end
         return false
     end
 

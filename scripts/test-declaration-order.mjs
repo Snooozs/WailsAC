@@ -69,7 +69,7 @@ const symbols = [
   // Legacy authority batch
   "allowedWeaponsBatch",
   // Integrity sweep slicing
-  "integritySlice", "integrityEmptySet", "INTEGRITY_PHASES", "integrityInterval", "integrityPhase",
+  "integrityEmptySet", "INTEGRITY_PHASES", "integrityInterval", "integrityPhase",
   "sweepRawget", "sweepRawset", "sweepNext",
   // Native-exec record audit slicing
   "auditCount", "auditExpected", "auditPending", "auditPendingCount", "auditRecordKeys", "auditMirrorKeys", "auditEmptySet",
@@ -81,6 +81,7 @@ const symbols = [
 ];
 
 const problems = findProblems(lines, symbols);
+assert.doesNotMatch(source, /\bintegritySlice\s*\(/, "the removed slice helper must not remain as a global call");
 
 assert.deepEqual(problems, [], "chunk-level symbols must be declared before first use:\n  " + problems.join("\n  "));
 console.log(`declaration order (client chunk): PASS (${symbols.length} symbols)`);
