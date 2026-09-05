@@ -894,8 +894,9 @@ deployed/getestet.
   `legacyMain`-Worker prüft den vom Owner gelieferten Geschwindigkeits-/Beschleunigungsvergleich
   im 950–1050ms-Takt, mit dessen Rocket-Boost-, Fahrzeugtyp-, Fahrer-, Kollisions- und Pitch-Filtern.
   Der Sample-Kontext bleibt privat; Ped-/Policy-Wechsel, ungültige Messungen und Workerfehler
-  unterbrechen die Messbaseline. Installer-Freigaben bleiben serverautoritativ und fahrzeuggebunden;
-  Client-Beobachtungen erzeugen dafür keine neue Ausnahme. Die neue Detection startet deaktiviert;
+  unterbrechen die Messbaseline. Für diese Detection werden weder persistente Installer-Freigaben
+  noch Fahrzeug-Aktionsfenster zur Report-Unterdrückung verwendet; explizite Panel-Bypässe bleiben
+  unverändert. Installer-Freigaben anderer Detections bleiben erhalten. Die neue Detection startet deaktiviert;
   alte Schalter und ihre expliziten Bypass-Einträge werden entfernt, nicht automatisch übernommen.
 - Der Selbstschutz des Anticheats ist niemals Kunden-Policy: Bootstrap-/Native-/Upvalue-Tamper,
   Native-Execution-Guards, Heartbeat/Liveness, Transport/Auth/Replay-Schutz, Policy-/Artefakt-

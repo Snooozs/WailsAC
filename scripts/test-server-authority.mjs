@@ -585,6 +585,9 @@ const healthObservationSource = healthBlock("RegisterNetEvent('wails:installedAc
   "-- Managed client resources must announce");
 const healthTimerSource = healthBlock("function WailsSessionSecurityPrivate.timerDelta(",
   "function WailsSessionSecurityPrivate.ensureConnectionEpoch(");
+const reportActionWindowSource = healthBlock("function WailsSessionSecurityPrivate.hasClientReportActionWindow(",
+  "-- Owner-curated ped models");
+const reportActionCategories = healthBlock("    clientReportActionCategories = {", "    installedActionNativeCategories = {");
 const healthCategories = healthBlock("    installedActionNativeCategories = {", "    installedIntentNativeKinds = {");
 const healthConstants = ["clientHealthRefillWitnessTtlMs", "clientHealthRefillWitnessBudget",
   "clientHealthRefillWitnessWindowMs", "maxReceivedDetectionReportIds", "timerModulus", "timerHalfRange"]
@@ -835,6 +838,24 @@ const healthVector = `
   assert(record())
   ${healthCleanup.match(/WailsSessionSecurityPrivate\.clientHealthRefillWitnesses\[src\] = nil/)[0]}
   assert(not P.consumeClientHealthRefillWitness(1))
+
+  ${reportActionWindowSource}
+  P.clientReportActionCategories = ({ ${reportActionCategories} }).clientReportActionCategories
+  for _, carrier in ipairs({ 'secure', 'heartbeat' }) do
+    for _, persistent in ipairs({ false, true }) do
+      reset()
+      P.hasInstalledPersistentDetection = function() return persistent end
+      P.clientReportActionWindows = { [1] = { vehicle = { connectionEpoch = 7, expiresAt = 3000 } } }
+      detectionConfig.AntiVehicleModifications = true
+      deliver(carrier, '1', 'Vehicle modification: Top Speed', 1, 'AntiVehicleModifications')
+      assert(#bans == 1 and #acks == 0 and #faults == 0,
+        'vehicle modification report must enforce despite installer state: ' .. carrier)
+      assert(P.hasClientReportActionWindow(1, 'AntiVehicleRepair'), 'other installer exceptions must remain')
+      reset(); bypass = true; detectionConfig.AntiVehicleModifications = true
+      deliver(carrier, '1', 'Vehicle modification: Top Speed', 1, 'AntiVehicleModifications')
+      assert(#bans == 0 and #acks == 1, 'explicit Panel bypass must remain')
+    end
+  end
 `;
 const healthVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(healthVm);
@@ -998,6 +1019,7 @@ const vehicleInstallerVector = `
 local networkId, live = 100, true
 local WailsSessionSecurityPrivate = {
   ${healthBlock("    installedPersistentNativeRules = {", "    maxConcurrentEvidenceCaptures =")}
+  ${reportActionCategories}
   installedPersistentStates = {}, connectionEpochs = { [1] = 1 }, clientReportActionWindows = {},
 }
 local P = WailsSessionSecurityPrivate
@@ -1009,11 +1031,13 @@ function GetVehiclePedIsIn() return 21 end
 function NetworkGetNetworkIdFromEntity() return networkId end
 ${healthBlock("function WailsSessionSecurityPrivate.evaluateInstalledPersistentState(",
   "function WailsSessionSecurityPrivate.hasClientReportActionWindow(")}
+${reportActionWindowSource}
 for _, name in ipairs({ 'ModifyVehicleTopSpeed', 'SetVehicleEnginePowerMultiplier', 'SetVehicleCheatPowerIncrease',
   'SetVehicleEngineTorqueMultiplier', 'SetVehicleGravityAmount', 'SetVehicleHandlingFloat' }) do
   P.installedPersistentStates = {}; P.connectionEpochs[1] = 1; live = true; networkId = 100
   assert(P.recordInstalledPersistentState(1, name, {entityNetId = 100, value = 30}, 'tuning'))
   assert(P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
+  assert(not P.hasClientReportActionWindow(1, 'AntiVehicleModifications'), 'installer cannot suppress this detection')
   assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleGodmode'))
   networkId = 101; assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
   networkId = 100; P.connectionEpochs[1] = 2
@@ -1036,6 +1060,6 @@ assert.equal(lauxlib.luaL_loadstring(vehicleInstallerVm, to_luastring(vehicleIns
   lua.lua_tojsstring(vehicleInstallerVm, -1));
 assert.equal(lua.lua_pcall(vehicleInstallerVm, 0, 0, 0), 0, lua.lua_tojsstring(vehicleInstallerVm, -1));
 lua.lua_close(vehicleInstallerVm);
-console.log("Vehicle modifications: PASS (production worker, boundaries/boost/faults, 1200 owner-reference samples, installer scope)");
+console.log("Vehicle modifications: PASS (production worker, boundaries/boost/faults, 1200 owner-reference samples, installer exclusion)");
 
 console.log("server authority, attribution, low-rate and ban-alias vectors: PASS");
