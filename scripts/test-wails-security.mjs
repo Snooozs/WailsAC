@@ -8663,33 +8663,24 @@ const infiniteStaminaBlock = blockBetween(
 assert.match(infiniteStaminaBlock, /state\.stamina >= 8[\s\S]*Sprint stamina remained full for eight seconds/);
 assert.doesNotMatch(infiniteStaminaBlock, /remained exhausted|staminaSampleValid|MP0_STAMINA/);
 
-// Model-specific speed allowances must be selected before suspicion is confirmed. Avoid the old
-// generic 1.25 pre-check and floor(power) comparison, which respectively ignored model limits and
-// missed the entire 1.10..1.99 interval.
-const speedModifierBlock = blockBetween(
+const vehicleModificationsBlock = blockBetween(
   legacyClientDetectionSuite,
-  "if enabled('AntiSpeedModifier') then",
-  "if enabled('AntiHandlingModifier') then",
+  "if enabled('AntiVehicleModifications') and vehicle ~= 0 then",
+  "                    if inVehicle then",
 );
-assert.ok(
-  speedModifierBlock.indexOf("local boostLimit = 2.1")
-    < speedModifierBlock.indexOf("if modifier > boostLimit or power > 1.1001 then"),
-  "the model-specific boost limit must be selected before the confirmation gate",
-);
-assert.match(speedModifierBlock, /confirm\(\s*'AntiSpeedModifier', 'vehicle-speed-modifier', 3, 6000,/);
-assert.doesNotMatch(speedModifierBlock, /> 1\.25|math\.floor\(power\)|report\('AntiSpeedModifier'/);
-
-const speedIncreaserBlock = blockBetween(
-  legacyClientDetectionSuite,
-  "if enabled('AntiSpeedIncreaser') then",
-  "if enabled('AntiSpeedModifier') then",
-);
-assert.match(speedIncreaserBlock, /native\('GetVehicleEstimatedMaxSpeed', 0\.0, vehicle\)/);
-assert.match(speedIncreaserBlock, /estimatedMaxSpeed > 1\.0/);
-assert.match(speedIncreaserBlock, /vehicleSpeed > estimatedMaxSpeed \+ 18\.0/);
-assert.match(speedIncreaserBlock, /report\('AntiSpeedIncreaser'/);
-assert.doesNotMatch(speedIncreaserBlock, /FIREAC|SpeedPunishment|clearEvidence/);
-assert.match(server, /AntiSpeedIncreaser = \{ vehicle = true \}/);
+assert.match(vehicleModificationsBlock, /native\('GetVehicleModelEstimatedMaxSpeed', nil, model\)/);
+assert.match(vehicleModificationsBlock, /currentSpeed > maxSpeed \* 1\.5/);
+assert.match(vehicleModificationsBlock, /local tooQuick = acceleration > 15\.0/);
+assert.match(vehicleModificationsBlock, /elapsed > 0\.0 and elapsed < 2\.0/);
+assert.match(vehicleModificationsBlock, /report\('AntiVehicleModifications'/);
+assert.doesNotMatch(vehicleModificationsBlock, /print\(|confirm\(|hasGrant\(|FIREAC|LPH_NO_VIRTUALIZE/);
+for (const match of vehicleModificationsBlock.matchAll(/native\('([^']+)'/g)) {
+  assert.ok(protectedDynamicNames.has(match[1]), `vehicle detection native must be captured at bootstrap: ${match[1]}`);
+}
+assert.match(server, /AntiVehicleModifications = \{ vehicle = true \}/);
+for (const retired of ["AntiSpeedIncreaser", "AntiSpeedModifier", "AntiHandlingModifier"]) {
+  assert.ok(!client.includes(retired) && !server.includes(retired), `${retired} must have no runtime path`);
+}
 
 // Ped replacement must not erase the previous model before AntiPedModelChange can inspect it, and
 // a ped/death/policy reset must not reopen the weapon inventory's one-time baseline.
@@ -17187,7 +17178,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 94, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 92, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
@@ -17196,7 +17187,7 @@ const defaultDetectionBlock = blockBetween(
 );
 assert.match(defaultDetectionBlock, /NoClip:\s*false,/);
 assert.match(defaultDetectionBlock, /AntiSoloSession:\s*false,/);
-assert.match(defaultDetectionBlock, /AntiSpeedIncreaser:\s*false,/);
+assert.match(defaultDetectionBlock, /AntiVehicleModifications:\s*false,/);
 assert.match(databaseSchema, /\\"NoClip\\":false/);
 assert.match(databaseSchema, /\\"AntiSoloSession\\":false/);
 assert.match(antiSoloSessionMigration, /ALTER TABLE "licenses"/);
@@ -17258,10 +17249,10 @@ assert.match(
 assert.match(configurationPage, /AntiSoloSession:\s*"Anti-Solo Session"/);
 assert.match(
   configurationSectionsBlock,
-  /"AntiTeleportInVehicle",\s*\n\s*"AntiSpeedIncreaser",/,
-  "Anti Speed Increaser must appear directly below Anti-Teleport in Vehicle",
+  /"AntiTeleportInVehicle",\s*\n\s*"AntiVehicleModifications",/,
+  "Anti-Vehicle Modifications must appear directly below Anti-Teleport in Vehicle",
 );
-assert.match(configurationPage, /AntiSpeedIncreaser:\s*"Anti Speed Increaser"/);
+assert.match(configurationPage, /AntiVehicleModifications:\s*"Anti-Vehicle Modifications"/);
 for (const protectionKey of nonConfigurableProtectionKeys) {
   assert.doesNotMatch(defaultDetectionBlock, new RegExp(`${protectionKey}:`));
   assert.doesNotMatch(detectionGroupsBlock, new RegExp(`"${protectionKey}"`));

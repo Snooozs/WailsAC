@@ -890,6 +890,13 @@ deployed/getestet.
 - Es gibt keinen Legacy-Rollout-Master mehr. Jede Gameplay-/Cheat-Detection wird ausschließlich
   durch ihren eigenen Config-Schalter gesteuert; bestehende und übernommene NoClip-Pfade laufen
   additiv über denselben `NoClip`-Schalter.
+- `AntiVehicleModifications` ersetzt die drei alten Speed-/Handling-Schalter. Der vorhandene
+  `legacyMain`-Worker prüft den vom Owner gelieferten Geschwindigkeits-/Beschleunigungsvergleich
+  im 950–1050ms-Takt, mit dessen Rocket-Boost-, Fahrzeugtyp-, Fahrer-, Kollisions- und Pitch-Filtern.
+  Der Sample-Kontext bleibt privat; Ped-/Policy-Wechsel, ungültige Messungen und Workerfehler
+  unterbrechen die Messbaseline. Installer-Freigaben bleiben serverautoritativ und fahrzeuggebunden;
+  Client-Beobachtungen erzeugen dafür keine neue Ausnahme. Die neue Detection startet deaktiviert;
+  alte Schalter und ihre expliziten Bypass-Einträge werden entfernt, nicht automatisch übernommen.
 - Der Selbstschutz des Anticheats ist niemals Kunden-Policy: Bootstrap-/Native-/Upvalue-Tamper,
   Native-Execution-Guards, Heartbeat/Liveness, Transport/Auth/Replay-Schutz, Policy-/Artefakt-
   Integrität, Protection-Gate, Anti-Crack sowie Report-/Ban-Pipeline-Härtung laufen permanent,

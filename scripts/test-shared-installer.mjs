@@ -211,7 +211,7 @@ assert.match(serverLua, /AddEventHandler\('onResourceStarting', WailsSessionSecu
 assert.match(ingressJs, /registerPrivateExport\('wailsIsTrustedMysqlProvider'/);
 assert.match(serverLua, /exports\('IsInstalledEventIgnored'/);
 assert.match(serverLua, /entry\.group == rule\.group/);
-assert.match(serverLua, /SetVehicleHandlingFloat = \{ detection = 'AntiHandlingModifier'/);
+assert.match(serverLua, /SetVehicleHandlingFloat = \{ detection = 'AntiVehicleModifications'/);
 assert.match(sharedLua, /local detail = vehicleStateDetail\(vehicle, value\)[\s\S]*detail\.field = field/);
 assert.match(sharedJs, /\.\.\.vehicleStateDetail\(vehicle, value\), field/);
 assert.match(

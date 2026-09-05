@@ -802,7 +802,8 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'IsEntityVisible', 'IsEntityVisibleToScript', 'GetEntityAlpha', 'GetUsingnightvision',
     'GetUsingseethrough', 'GetEntityMaxHealth', 'GetPlayerSprintStaminaRemaining',
     'GetEntityProofs', 'IsEntityPositionFrozen', 'GetPedInVehicleSeat',
-    'GetVehicleTopSpeedModifier', 'GetVehicleCheatPowerIncrease', 'GetVehicleGravityAmount',
+    'GetVehicleModelEstimatedMaxSpeed', 'IsVehicleRocketBoostActive', 'GetEntityPitch',
+    'IsThisModelACar', 'IsThisModelABike', 'HasEntityCollidedWithAnything',
     'GetCurrentPedWeapon', 'GetBestPedWeapon', 'GetWeaponObjectFromPed',
     'GetWeaponRecoilShakeAmplitude', 'GetAmmoInClip', 'GetMaxAmmo',
     'GetEntityPlayerIsFreeAimingAt', 'NetworkGetPlayerIndexFromPed', 'IsEntityAPed',
@@ -14470,9 +14471,11 @@ end)
 
     threadRuntime.create(function()
         local weaponOwnershipContext
+        local vehicleModificationContext
         while true do
             waitForGameplayDetection('legacyMain', Trusted.math.random(950, 1050))
             local nextWeaponOwnershipContext
+            local nextVehicleModificationContext
             local cycleOk, cycleError = Trusted.pcall(function()
                     local state = suite.states
                     syncLegacyPolicyRevision()
@@ -15810,6 +15813,65 @@ end)
                         native('RequestModel', nil, 1885233650)
                     end
 
+                    if enabled('AntiVehicleModifications') and vehicle ~= 0 then
+                        local sample = vehicleModificationContext
+                        if not sample or sample.ped ~= ped or sample.revision ~= detectionConfigRevision then
+                            sample = { ped = ped, revision = detectionConfigRevision,
+                                lastVehicle = 0, lastSpeed = 0.0, lastTime = 0, boostVehicle = 0 }
+                        end
+                        if vehicle ~= sample.boostVehicle then sample.boostVehicle = 0 end
+                        local boostActive = native('IsVehicleRocketBoostActive', nil, vehicle)
+                        local model = native('GetEntityModel', 0, vehicle)
+                        local pitch = native('GetEntityPitch', nil, vehicle)
+                        if boostActive == true then
+                            sample.boostVehicle = vehicle
+                            sample.lastVehicle = 0
+                        elseif boostActive == false
+                            and native('GetPedInVehicleSeat', 0, vehicle, -1) == ped
+                            and native('IsEntityDead', true, ped) == false
+                            and (native('IsThisModelACar', false, model)
+                                or native('IsThisModelABike', false, model))
+                            and native('IsVehicleOnAllWheels', false, vehicle) == true
+                            and native('HasEntityCollidedWithAnything', true, vehicle) == false
+                            and Trusted.type(pitch) == 'number' and Trusted.math.abs(pitch) < 5.0
+                        then
+                            local currentSpeed = native('GetEntitySpeed', nil, vehicle)
+                            local maxSpeed = native('GetVehicleModelEstimatedMaxSpeed', nil, model)
+                            local now = native('GetGameTimer', nil)
+                            if Trusted.type(currentSpeed) == 'number' and currentSpeed == currentSpeed
+                                and currentSpeed >= 0.0 and currentSpeed < Trusted.math.huge
+                                and Trusted.type(maxSpeed) == 'number' and maxSpeed == maxSpeed
+                                and Trusted.math.abs(maxSpeed) < Trusted.math.huge
+                                and Trusted.type(now) == 'number' and now == now
+                                and Trusted.math.abs(now) < Trusted.math.huge
+                            then
+                                local elapsed = ((now - sample.lastTime) % 4294967296) / 1000.0
+                                if maxSpeed > 0.0 and currentSpeed <= maxSpeed * 1.5 then
+                                    sample.boostVehicle = 0
+                                end
+                                if vehicle == sample.lastVehicle and elapsed > 0.0 and elapsed < 2.0 then
+                                    local acceleration = (currentSpeed - sample.lastSpeed) / elapsed
+                                    local tooFast = sample.boostVehicle ~= vehicle
+                                        and maxSpeed > 0.0 and currentSpeed > maxSpeed * 1.5
+                                    local tooQuick = acceleration > 15.0
+                                    if tooFast or tooQuick then
+                                        report('AntiVehicleModifications', Trusted.string.format(
+                                            'Vehicle modification: %s (%.1f km/h, model max %.1f km/h, %.2f m/s2)',
+                                            tooFast and 'Top Speed' or 'Acceleration',
+                                            currentSpeed * 3.6, maxSpeed * 3.6, acceleration
+                                        ))
+                                    end
+                                end
+                                sample.lastVehicle, sample.lastSpeed, sample.lastTime = vehicle, currentSpeed, now
+                            else
+                                sample.lastVehicle = 0
+                            end
+                        else
+                            sample.lastVehicle = 0
+                        end
+                        nextVehicleModificationContext = sample
+                    end
+
                     if inVehicle then
                         local vehicle = native('GetVehiclePedIsIn', 0, ped, false)
                         local vehicleCoords = vehicle ~= 0 and native('GetEntityCoords', nil, vehicle) or nil
@@ -15826,67 +15888,6 @@ end)
                                 ), 'movement'
                             )
                         end
-                        if native('GetPedInVehicleSeat', 0, vehicle, -1) == ped then
-                            if enabled('AntiSpeedIncreaser') then
-                                local estimatedMaxSpeed = native('GetVehicleEstimatedMaxSpeed', 0.0, vehicle)
-                                if vehicleSpeedFinite and Trusted.type(estimatedMaxSpeed) == 'number'
-                                    and estimatedMaxSpeed == estimatedMaxSpeed
-                                    and Trusted.math.abs(estimatedMaxSpeed) < Trusted.math.huge
-                                    and estimatedMaxSpeed > 1.0
-                                    and vehicleSpeed > estimatedMaxSpeed + 18.0
-                                then
-                                    report('AntiSpeedIncreaser', Trusted.string.format(
-                                        'Vehicle speed %.1f km/h, estimated max %.1f km/h',
-                                        vehicleSpeed * 3.6,
-                                        estimatedMaxSpeed * 3.6
-                                    ))
-                                end
-                            end
-                            if enabled('AntiSpeedModifier') then
-                                local modifier = native('GetVehicleTopSpeedModifier', 1.0, vehicle)
-                                local power = native('GetVehicleCheatPowerIncrease', 1.0, vehicle)
-                                local vehicleModel = native('GetEntityModel', 0, vehicle)
-                                local boostLimit = 2.1
-                                if vehicleModel == native('GetHashKey', 0, 'sanchez')
-                                    or vehicleModel == native('GetHashKey', 0, 'sanchez2')
-                                then
-                                    boostLimit = 18.0
-                                elseif vehicleModel == native('GetHashKey', 0, 'banshee2') then
-                                    boostLimit = 20.0
-                                end
-                                if modifier > boostLimit or power > 1.1001 then
-                                    confirm(
-                                        'AntiSpeedModifier', 'vehicle-speed-modifier', 3, 6000,
-                                        Trusted.string.format(
-                                            'Vehicle speed/power modifier repeatedly exceeded limits '
-                                                .. '(speed %.2f/%.2f, power %.4f/1.1001)',
-                                            modifier,
-                                            boostLimit,
-                                            power
-                                        ), 'vehicle'
-                                    )
-                                end
-                            end
-                            if enabled('AntiHandlingModifier') then
-                                local gravity = native('GetVehicleGravityAmount', 9.8, vehicle)
-                                if gravity < 1.0 or gravity > 20.0 then
-                                    confirm(
-                                        'AntiHandlingModifier', 'vehicle-handling', 3, 6000,
-                                        Trusted.string.format(
-                                            'Vehicle gravity stayed outside the expected range (%.2f)',
-                                            gravity
-                                        ), 'vehicle'
-                                    )
-                                end
-                                if Trusted.math.floor(gravity) > Trusted.math.floor(25.0) then
-                                    report('AntiHandlingModifier', Trusted.string.format(
-                                        'Vehicle gravity modifier %.2f exceeded 25.0',
-                                        gravity
-                                    ))
-                                end
-                            end
-                        end
-
                         -- New vehicle detections share this sampler instead of each spawning their
                         -- own thread: the obfuscated client is thread-cost sensitive, and vehicle,
                         -- vehicleCoords and previousVehicle are already resolved here.
@@ -16210,6 +16211,7 @@ end)
             else
                 weaponOwnershipContext = nextWeaponOwnershipContext
             end
+            vehicleModificationContext = cycleOk and nextVehicleModificationContext or nil
             commitGameplayDetection('legacyMain', cycleOk, cycleError)
         end
     end, 'legacyMain')

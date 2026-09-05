@@ -20,10 +20,21 @@ describe("license settings", () => {
   it("keeps new detections disabled by default and accepts their explicit toggles", () => {
     expect(defaultLicenseConfiguration()).toMatchObject({
       AntiSoloSession: false,
-      AntiSpeedIncreaser: false,
+      AntiVehicleModifications: false,
     });
-    expect(withLicenseConfigurationDefaults({ AntiSoloSession: true, AntiSpeedIncreaser: true }))
-      .toMatchObject({ AntiSoloSession: true, AntiSpeedIncreaser: true });
+    expect(withLicenseConfigurationDefaults({ AntiSoloSession: true, AntiVehicleModifications: true }))
+      .toMatchObject({ AntiSoloSession: true, AntiVehicleModifications: true });
+  });
+
+  it("removes the three retired vehicle toggles without enabling their replacement", () => {
+    const normalized = withLicenseConfigurationDefaults({
+      AntiSpeedIncreaser: true, AntiSpeedModifier: true, AntiHandlingModifier: true,
+      AntiTeleportInVehicle: true,
+    });
+    expect(normalized).not.toHaveProperty("AntiSpeedIncreaser");
+    expect(normalized).not.toHaveProperty("AntiSpeedModifier");
+    expect(normalized).not.toHaveProperty("AntiHandlingModifier");
+    expect(normalized).toMatchObject({ AntiVehicleModifications: false, AntiTeleportInVehicle: true });
   });
 
   it("strips non-configurable self-protection keys from customer policy", () => {

@@ -863,4 +863,179 @@ for (const [label, original, mutation] of [
 }
 console.log("Health-refill installer witnesses: PASS (real observers, TTL/budget, both carriers, ACK binding/eviction/cleanup)");
 
+const vehicleSource = (start, end, from = 0) => {
+  const first = client.indexOf(start, from);
+  const last = client.indexOf(end, first + start.length);
+  assert.ok(first >= 0 && last > first, `missing vehicle source: ${start}`);
+  return client.slice(first, last);
+};
+const vehiclePrefix = vehicleSource("    threadRuntime.create(function()\n        local weaponOwnershipContext",
+  "                    local state = suite.states");
+const vehicleBody = vehicleSource("                    if enabled('AntiVehicleModifications') and vehicle ~= 0 then",
+  "                    if inVehicle then");
+const vehicleSuffix = vehicleSource("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then",
+  "\n\n    -- Adaptive poll rate.", client.indexOf(vehicleBody));
+const vehicleVector = `
+local input, worker, reports, commits, detectionConfigRevision = {}, nil, {}, {}, 1
+local Trusted = { type = type, math = math, string = string, pcall = pcall }
+local threadRuntime = { create = function(fn) worker = coroutine.create(fn) end }
+local function waitForGameplayDetection(name, delay)
+  assert(name == 'legacyMain' and delay >= 950 and delay <= 1050)
+  coroutine.yield()
+end
+local function commitGameplayDetection(name, ok) commits[#commits + 1] = ok end
+local function enabled(name) assert(name == 'AntiVehicleModifications'); return input.enabled end
+local function report(name, reason)
+  assert(name == 'AntiVehicleModifications')
+  reports[#reports + 1] = reason:find('Top Speed', 1, true) and 'Top Speed' or 'Acceleration'
+end
+local fields = { IsVehicleRocketBoostActive = 'boost', GetEntityModel = 'model', GetEntityPitch = 'pitch',
+  GetPedInVehicleSeat = 'driver', IsEntityDead = 'dead', IsThisModelACar = 'car', IsThisModelABike = 'bike',
+  IsVehicleOnAllWheels = 'wheels', HasEntityCollidedWithAnything = 'collision', GetEntitySpeed = 'speed',
+  GetVehicleModelEstimatedMaxSpeed = 'max', GetGameTimer = 'now' }
+local function native(name, fallback, target)
+  assert(fields[name], name)
+  if name == 'GetVehicleModelEstimatedMaxSpeed' then assert(target == input.model) end
+  local value = input[fields[name]]
+  if input.failure == name or value == nil then return fallback end
+  return value
+end
+${vehiclePrefix}
+  local ped, vehicle = input.ped, input.vehicle
+  if input.early then return end
+  ${vehicleBody}
+  if input.throw then error('worker fault') end
+${vehicleSuffix}
+local defaults = { ped = 1, vehicle = 10, driver = 1, model = 101, pitch = 0.0, boost = false,
+  dead = false, car = true, bike = false, wheels = true, collision = false, speed = 20.0, max = 60.0,
+  now = 0, enabled = true }
+local clock = 0
+local function step(values)
+  input = {}; for k, v in pairs(defaults) do input[k] = v end
+  clock = clock + 1000; input.now = clock
+  for k, v in pairs(values or {}) do input[k] = v end
+  detectionConfigRevision = input.revision or 1
+  local before = #reports
+  local ok, err = coroutine.resume(worker); assert(ok, err)
+  return #reports - before, reports[#reports]
+end
+local function fresh()
+  step({ enabled = false }); reports = {}
+end
+assert(coroutine.resume(worker))
+fresh(); assert(step({speed = 90.0}) == 0); assert(step({speed = 90.0}) == 0)
+local count, why = step({speed = 90.01}); assert(count == 1 and why == 'Top Speed')
+fresh(); step(); assert(step({speed = 35.0}) == 0)
+fresh(); step(); count, why = step({speed = 35.01}); assert(count == 1 and why == 'Acceleration')
+fresh(); step({speed = 100, boost = true}); assert(step({speed = 100}) == 0)
+assert(step({speed = 100}) == 0, 'rocket coast preserves top-speed exemption')
+count, why = step({speed = 116}); assert(count == 1 and why == 'Acceleration')
+step({speed = 80}); count, why = step({speed = 100}); assert(count == 1 and why == 'Top Speed')
+for _, invalid in ipairs({ {driver = 2}, {dead = true}, {car = false}, {wheels = false},
+  {collision = true}, {pitch = 5.0}, {pitch = -5.0}, {vehicle = 0}, {enabled = false}, {early = true},
+  {speed = 0/0}, {speed = math.huge}, {speed = -1}, {max = 0/0}, {max = math.huge}, {now = 0/0},
+  {failure = 'GetEntitySpeed'}, {failure = 'GetVehicleModelEstimatedMaxSpeed'}, {failure = 'GetGameTimer'},
+  {failure = 'IsVehicleRocketBoostActive'}, {failure = 'GetEntityPitch'} }) do
+  fresh(); step({speed = 10}); assert(step(invalid) == 0)
+  assert(step({speed = 100}) == 0, 'invalid sample must break speed baseline')
+end
+fresh(); step({speed = 10}); assert(step({speed = 20, throw = true}) == 0)
+assert(commits[#commits] == false); assert(step({speed = 100}) == 0, 'later worker fault clears private baseline')
+for _, changed in ipairs({ {vehicle = 11, speed = 100}, {ped = 2, driver = 2, speed = 100},
+  {revision = 2, speed = 100} }) do
+  fresh(); step({speed = 10}); assert(step(changed) == 0, 'entity/policy continuity')
+end
+fresh(); step({speed = 10, now = 10000}); assert(step({speed = 100, now = 12000}) == 0)
+fresh(); step({speed = 10, now = 10000}); assert(step({speed = 100, now = 10000}) == 0)
+fresh(); step({speed = 10, now = 10000}); assert(step({speed = 100, now = 9999}) == 0)
+fresh(); step({speed = 10, now = 4294966796}); assert(step({speed = 30, now = 500}) == 1)
+fresh(); step({car = false, bike = true}); assert(step({car = false, bike = true, speed = 36}) == 1)
+fresh(); step({max = 0}); count, why = step({max = 0, speed = 36}); assert(count == 1 and why == 'Acceleration')
+fresh(); step({speed = 10, now = 10000}); assert(step({speed = 25.0, now = 10950}) == 1)
+fresh(); step({speed = 10, now = 10000}); assert(step({speed = 25.0, now = 11050}) == 0)
+
+-- Independent transcription of the owner's sample, compared over ordinary native results.
+local lastVehicle, lastSpeed, lastTime, boostVehicle = 0, 0.0, 0, 0
+local function reference(s)
+  local result
+  if s.vehicle ~= boostVehicle then boostVehicle = 0 end
+  if s.vehicle ~= 0 and s.boost then
+    boostVehicle, lastVehicle = s.vehicle, 0
+  elseif s.vehicle ~= 0 and s.driver == s.ped and not s.dead and (s.car or s.bike)
+    and s.wheels and not s.collision and math.abs(s.pitch) < 5.0 then
+    local elapsed = (s.now - lastTime) / 1000.0
+    if s.max > 0.0 and s.speed <= s.max * 1.5 then boostVehicle = 0 end
+    if s.vehicle == lastVehicle and elapsed > 0.0 and elapsed < 2.0 then
+      local acceleration = (s.speed - lastSpeed) / elapsed
+      local tooFast = boostVehicle ~= s.vehicle and s.max > 0.0 and s.speed > s.max * 1.5
+      if tooFast or acceleration > 15.0 then result = tooFast and 'Top Speed' or 'Acceleration' end
+    end
+    lastVehicle, lastSpeed, lastTime = s.vehicle, s.speed, s.now
+  else lastVehicle = 0 end
+  return result
+end
+fresh(); local seed = 1234
+local function choose(max) seed = (seed * 16807.0) % 2147483647; return seed % max end
+for i = 1, 1200 do
+  local values = { vehicle = choose(5) == 0 and 0 or 10 + choose(2), speed = choose(130) + 0.1,
+    max = choose(3) == 0 and 0.0 or 60.0, boost = choose(8) == 0, driver = choose(8) == 0 and 2 or 1,
+    dead = choose(12) == 0, wheels = choose(8) ~= 0, collision = choose(8) == 0, pitch = choose(7) * 1.0 }
+  local n, actual = step(values); local expected = reference(input)
+  assert(n == (expected and 1 or 0) and (not expected or actual == expected), 'owner sample mismatch ' .. i)
+end
+`;
+const vehicleVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(vehicleVm);
+assert.equal(lauxlib.luaL_loadstring(vehicleVm, to_luastring(vehicleVector)), 0, lua.lua_tojsstring(vehicleVm, -1));
+assert.equal(lua.lua_pcall(vehicleVm, 0, 0, 0), 0, lua.lua_tojsstring(vehicleVm, -1));
+lua.lua_close(vehicleVm);
+for (const native of ["ModifyVehicleTopSpeed", "SetVehicleEnginePowerMultiplier", "SetVehicleCheatPowerIncrease",
+  "SetVehicleEngineTorqueMultiplier", "SetVehicleGravityAmount", "SetVehicleHandlingFloat"]) {
+  assert.match(server, new RegExp(`${native} = \\{ detection = 'AntiVehicleModifications', [^\\n]+scope = 'vehicle'`));
+}
+assert.doesNotMatch(healthObservationSource, /AntiVehicleModifications|recordInstalledPersistentState\(/);
+const vehicleInstallerVector = `
+local networkId, live = 100, true
+local WailsSessionSecurityPrivate = {
+  ${healthBlock("    installedPersistentNativeRules = {", "    maxConcurrentEvidenceCaptures =")}
+  installedPersistentStates = {}, connectionEpochs = { [1] = 1 }, clientReportActionWindows = {},
+}
+local P = WailsSessionSecurityPrivate
+P.ensureConnectionEpoch = function(id) return P.connectionEpochs[id] end
+P.isInstalledIntegrationResource = function(resource) return live and resource == 'tuning' end
+function GetResourceState() return live and 'started' or 'stopped' end
+function GetPlayerPed() return 11 end
+function GetVehiclePedIsIn() return 21 end
+function NetworkGetNetworkIdFromEntity() return networkId end
+${healthBlock("function WailsSessionSecurityPrivate.evaluateInstalledPersistentState(",
+  "function WailsSessionSecurityPrivate.hasClientReportActionWindow(")}
+for _, name in ipairs({ 'ModifyVehicleTopSpeed', 'SetVehicleEnginePowerMultiplier', 'SetVehicleCheatPowerIncrease',
+  'SetVehicleEngineTorqueMultiplier', 'SetVehicleGravityAmount', 'SetVehicleHandlingFloat' }) do
+  P.installedPersistentStates = {}; P.connectionEpochs[1] = 1; live = true; networkId = 100
+  assert(P.recordInstalledPersistentState(1, name, {entityNetId = 100, value = 30}, 'tuning'))
+  assert(P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
+  assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleGodmode'))
+  networkId = 101; assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
+  networkId = 100; P.connectionEpochs[1] = 2
+  assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
+  P.connectionEpochs[1] = 1; live = false
+  assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
+  live = true; assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'))
+  assert(not P.recordInstalledPersistentState(1, name, {entityNetId = 0, value = 30}, 'tuning'))
+  assert(P.recordInstalledPersistentState(1, name, {entityNetId = 100, value = 30}, 'tuning'))
+  if name ~= 'SetVehicleHandlingFloat' then
+    assert(P.recordInstalledPersistentState(1, name,
+      {entityNetId = 100, value = name == 'SetVehicleGravityAmount' and 9.8 or 1.0}, 'tuning'))
+    assert(not P.hasInstalledPersistentDetection(1, 'AntiVehicleModifications'), 'restored native must revoke exception')
+  end
+end
+`;
+const vehicleInstallerVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(vehicleInstallerVm);
+assert.equal(lauxlib.luaL_loadstring(vehicleInstallerVm, to_luastring(vehicleInstallerVector)), 0,
+  lua.lua_tojsstring(vehicleInstallerVm, -1));
+assert.equal(lua.lua_pcall(vehicleInstallerVm, 0, 0, 0), 0, lua.lua_tojsstring(vehicleInstallerVm, -1));
+lua.lua_close(vehicleInstallerVm);
+console.log("Vehicle modifications: PASS (production worker, boundaries/boost/faults, 1200 owner-reference samples, installer scope)");
+
 console.log("server authority, attribution, low-rate and ban-alias vectors: PASS");

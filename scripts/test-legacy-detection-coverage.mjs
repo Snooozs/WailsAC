@@ -134,8 +134,7 @@ assert.match(client, /local stamina = native\('GetPlayerSprintStaminaRemaining',
 assert.match(client, /state\.stamina = stamina >= 99\.5 and \(state\.stamina \+ 1\) or 0/);
 assert.match(client, /state\.stamina >= 8 then report\('AntiInfiniteStamina'/);
 for (const strikeKey of [
-  "ammo-total:", "health-refill", "vehicle-teleport", "vehicle-speed-modifier",
-  "vehicle-handling", "vehicle-plate", "voice-range",
+  "ammo-total:", "health-refill", "vehicle-teleport", "vehicle-plate", "voice-range",
 ]) {
   assert.doesNotMatch(
     client,
@@ -149,8 +148,8 @@ assert.match(client, /state\.ownedVehicles\[vehicle\] = detectionNow/);
 assert.doesNotMatch(client, /authorizedIsolatedVehicles/);
 assert.doesNotMatch(client, /Trusted\.ConsumeInstalledEntityObservation\(model\)/);
 assert.match(client, /native\('IsVehiclePreviouslyOwnedByPlayer'/);
-assert.match(client, /modifier > boostLimit/);
-assert.match(client, /Trusted\.math\.floor\(gravity\) > Trusted\.math\.floor\(25\.0\)/);
+assert.match(client, /currentSpeed > maxSpeed \* 1\.5/);
+assert.match(client, /local tooQuick = acceleration > 15\.0/);
 assert.match(client, /Trusted\.IsInstalledTextureAllowed\(texture\)/);
 assert.match(client, /allowedWeaponsAuthority\(\s*'contains', state, candidate\.normalized/);
 assert.match(client, /textureBaselineAuthority\(\s*'contains', suite\.states, texture/);
@@ -177,7 +176,7 @@ assert.match(
 assert.match(server, /consumeInstalledEntityIntent\(sender, 'explosion', explosionType\)/);
 assert.match(server, /mode == 'weapon-modifier'/);
 assert.match(server, /mode == 'voice-range'/);
-assert.match(server, /SetVehicleHandlingFloat = \{ detection = 'AntiHandlingModifier'/);
+assert.match(server, /SetVehicleHandlingFloat = \{ detection = 'AntiVehicleModifications'/);
 assert.match(sharedLua, /installEntityIntentHook\('AddExplosion'/);
 
 // A server-side observation is per player, so its throttle must be keyed per player. Keyed by
@@ -292,8 +291,8 @@ for (const disabledByDefault of [
   "SpawnObject", "SpawnExplosion", "InvisibleExplosion", "SpawnParticle", "AttachedParticle",
   "SilentAim", "AntiLuaMenu", "AntiInfiniteStamina", "AntiWeaponSpawner",
   "AntiWeaponComponentModifier", "AntiWeaponDamagesModifier", "AntiNoReload", "AntiPickupSpawn",
-  "AntiRequestControl", "AntiSpawnIsolatedVehicles", "AntiAttachVehicles", "AntiSpeedIncreaser",
-  "AntiSpeedModifier", "AntiHandlingModifier", "AntiVoiceExploits", "ChatCrashPayload", "StateBagCrashPayload",
+  "AntiRequestControl", "AntiSpawnIsolatedVehicles", "AntiAttachVehicles", "AntiVehicleModifications",
+  "AntiVoiceExploits", "ChatCrashPayload", "StateBagCrashPayload",
   "AntiPlayerCrasher",
   "AntiSoloSession",
 ]) {
