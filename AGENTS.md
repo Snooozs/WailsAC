@@ -890,6 +890,15 @@ deployed/getestet.
 - Es gibt keinen Legacy-Rollout-Master mehr. Jede Gameplay-/Cheat-Detection wird ausschließlich
   durch ihren eigenen Config-Schalter gesteuert; bestehende und übernommene NoClip-Pfade laufen
   additiv über denselben `NoClip`-Schalter.
+- `AntiSoloSession` prüft `NetworkIsInTutorialSession` über den privaten Native-Verweis im
+  `legacyMain`-Worker, frühestens alle fünf Sekunden. `true` und `1` melden denselben Eintritt;
+  erst ein angenommener Report setzt den privaten Merker. Negative Messungen, Ped-/Policy-Wechsel
+  und Workerfehler setzen ihn zurück. Der Panel-Schalter startet deaktiviert; die Migration
+  deaktiviert auch zuvor eingeschaltete Platzhalter. Lua-/JS-Installer beobachten Start/Ende der
+  Tutorial-Session. Dauerhafte Ausnahmen entstehen ausschließlich über serverseitiges
+  `ObserveInstalledAction` für die installierte Resource; `NetworkEndTutorialSession` widerruft
+  deren Zustand. Zeitlich begrenzte Freigaben verwenden die eigene Aktion `tutorial`, keine
+  allgemeine Bewegungsfreigabe. Client-Beobachtungen erteilen keine Ausnahme.
 - `AntiVehicleModifications` ersetzt die drei alten Speed-/Handling-Schalter. Der vorhandene
   `legacyMain`-Worker prüft den vom Owner gelieferten Geschwindigkeits-/Beschleunigungsvergleich
   im 950–1050ms-Takt, mit dessen Rocket-Boost-, Fahrzeugtyp-, Fahrer-, Kollisions- und Pitch-Filtern.
@@ -930,7 +939,7 @@ deployed/getestet.
   `exports.Wails:GrantPlayerAction(serverId, action, durationMs)` aufrufen. Dafür ist ausdrücklich
   `add_ace resource.<name> wails.integration.grace allow` nötig. Zulässige Aktionen sind
   `movement`, `appearance`, `protection`, `vehicle`, `entity`, `resource`, `weapon`, `camera`,
-  `stamina`, `ui`, `voice`; maximal 60s, ziel- und Connection-Epoch-gebunden. Es existiert
+  `stamina`, `ui`, `voice`, `tutorial`; maximal 60s, ziel- und Connection-Epoch-gebunden. Es existiert
   absichtlich kein Client-Request dafür.
 - Der authentifizierte Boot-Flow startet den Shared-Installer ausschließlich als isolierten
   Node-Worker. Er setzt in nicht ignorierten Lua-/JS-Resources einen verwalteten

@@ -780,7 +780,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'ToggleUsePickupsForPlayer',
     'GetGameplayCamRot', 'GetGameplayCamCoord', 'IsControlPressed',
     'IsPedArmed', 'IsPedJumping', 'IsPedDoingBeastJump',
-    'NetworkIsInSpectatorMode', 'HasPedGotWeapon', 'GetVehicleNumberPlateText', 'GetWeaponDamageType',
+    'NetworkIsInSpectatorMode', 'NetworkIsInTutorialSession', 'HasPedGotWeapon', 'GetVehicleNumberPlateText', 'GetWeaponDamageType',
     'GetIsTaskActive', 'IsEntityPlayingAnim', 'GetPedConfigFlag', 'DoesVehicleHaveWeapons',
     'DisableVehicleWeapon', 'GetEntityVelocity', 'GetEntityCoords', 'CancelEvent',
     'SetEntityAsMissionEntity', 'DeleteVehicle', 'IsPedStill', 'DeleteObject', 'DeletePed',
@@ -8751,6 +8751,7 @@ end)
 
 Trusted.allowedActionGrants = {
     movement = true,
+    tutorial = true,
     appearance = true,
     protection = true,
     vehicle = true,
@@ -8763,6 +8764,7 @@ Trusted.allowedActionGrants = {
     voice = true,
 }
 Trusted.installedActionNativeCategories = {
+    NetworkStartSoloTutorialSession = 'tutorial', NetworkEndTutorialSession = 'tutorial',
     SetEntityCoords = 'movement', SetEntityCoordsNoOffset = 'movement',
     SetPedCoordsKeepVehicle = 'movement', SetPedIntoVehicle = 'movement',
     TaskWarpPedIntoVehicle = 'movement', StartPlayerTeleport = 'movement',
@@ -9016,6 +9018,7 @@ end)
 Trusted.registerInstalledActionExport = nativeSnapshot.exports
 if Trusted.registerInstalledActionExport then
     Trusted.InstalledPersistentObservationNatives = {
+        NetworkStartSoloTutorialSession = true, NetworkEndTutorialSession = true,
         SetEntityVisible = true, SetEntityAlpha = true, ResetEntityAlpha = true,
         SetEntityInvincible = true, SetPlayerInvincible = true,
         SetEntityCanBeDamaged = true, SetEntityProofs = true,
@@ -14472,10 +14475,12 @@ end)
     threadRuntime.create(function()
         local weaponOwnershipContext
         local vehicleModificationContext
+        local soloSessionContext
         while true do
             waitForGameplayDetection('legacyMain', Trusted.math.random(950, 1050))
             local nextWeaponOwnershipContext
             local nextVehicleModificationContext
+            local nextSoloSessionContext
             local cycleOk, cycleError = Trusted.pcall(function()
                     local state = suite.states
                     syncLegacyPolicyRevision()
@@ -15813,6 +15818,27 @@ end)
                         native('RequestModel', nil, 1885233650)
                     end
 
+                    if enabled('AntiSoloSession') then
+                        local sample = soloSessionContext
+                        local now = native('GetGameTimer', nil)
+                        if Trusted.type(now) == 'number' and now == now and Trusted.math.abs(now) < Trusted.math.huge then
+                            if not sample or sample.ped ~= ped or sample.revision ~= detectionConfigRevision then
+                                sample = { ped = ped, revision = detectionConfigRevision,
+                                    lastCheck = (now - 5000) % 4294967296, wasDetected = false }
+                            end
+                            if (now - sample.lastCheck) % 4294967296 >= 5000 then
+                                sample.lastCheck = now
+                                local detected = native('NetworkIsInTutorialSession', nil)
+                                if detected == false or detected == 0 then
+                                    sample.wasDetected = false
+                                elseif (detected == true or detected == 1) and not sample.wasDetected then
+                                    sample.wasDetected = report('AntiSoloSession', 'Tutorial session detected')
+                                end
+                            end
+                            nextSoloSessionContext = sample
+                        end
+                    end
+
                     do
                         local vehicleDetectionEnabled = enabled('AntiVehicleModifications')
                         local native, report = native, report
@@ -16266,6 +16292,7 @@ end)
                 weaponOwnershipContext = nextWeaponOwnershipContext
             end
             vehicleModificationContext = cycleOk and nextVehicleModificationContext or nil
+            soloSessionContext = cycleOk and nextSoloSessionContext or nil
             commitGameplayDetection('legacyMain', cycleOk, cycleError)
         end
     end, 'legacyMain')

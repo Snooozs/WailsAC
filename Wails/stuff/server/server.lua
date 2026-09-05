@@ -349,6 +349,7 @@ local WailsSessionSecurityPrivate = {
     trustedMysqlConvarReads = {},
     allowedActionGrants = {
         movement = true,
+        tutorial = true,
         appearance = true,
         protection = true,
         vehicle = true,
@@ -361,6 +362,7 @@ local WailsSessionSecurityPrivate = {
         voice = true,
     },
     clientReportActionCategories = {
+        AntiSoloSession = { tutorial = true },
         AntiResourceInjection = { resource = true },
         AntiResourceStop = { resource = true },
         E1 = { ui = true, camera = true }, E2 = { ui = true, camera = true },
@@ -391,6 +393,7 @@ local WailsSessionSecurityPrivate = {
         AntiSpawnIsolatedVehicles = { entity = true },
     },
     installedActionNativeCategories = {
+        NetworkStartSoloTutorialSession = 'tutorial', NetworkEndTutorialSession = 'tutorial',
         SetEntityCoords = 'movement', SetEntityCoordsNoOffset = 'movement',
         SetPedCoordsKeepVehicle = 'movement', SetPedIntoVehicle = 'movement',
         TaskWarpPedIntoVehicle = 'movement', StartPlayerTeleport = 'movement',
@@ -451,6 +454,8 @@ local WailsSessionSecurityPrivate = {
         AddExplosion = 'explosion', AddOwnedExplosion = 'explosion',
     },
     installedPersistentNativeRules = {
+        NetworkStartSoloTutorialSession = { detection = 'AntiSoloSession', group = 'tutorial-session', mode = 'always' },
+        NetworkEndTutorialSession = { detection = 'AntiSoloSession', group = 'tutorial-session', mode = 'never' },
         SetEntityVisible = { detection = 'Invisible', group = 'visibility', mode = 'false-toggle' },
         SetEntityAlpha = { detection = 'Invisible', group = 'alpha', mode = 'low-alpha' },
         ResetEntityAlpha = { detection = 'Invisible', group = 'alpha', mode = 'never' },

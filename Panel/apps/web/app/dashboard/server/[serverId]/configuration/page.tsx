@@ -428,7 +428,7 @@ function optionDescription(key: string) {
     return "Detects major player-crashing methods used by cheaters.";
   }
   if (key === "AntiSoloSession") {
-    return "Checks whether a protected player is in the same dimension as the other ready players.";
+    return "Detects players entering tutorial sessions without a server-authorized exception.";
   }
   if (key.endsWith("WindowMs")) return "Rolling observation window in milliseconds.";
   if (key.endsWith("LimitIn5Seconds")) return "Maximum allowed actions inside the configured window.";

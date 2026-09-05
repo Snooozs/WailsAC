@@ -1857,6 +1857,7 @@ function isIgnoredEvent(eventName) {
   }
 
   const persistentObservationNatives = new Set([
+    "NetworkStartSoloTutorialSession", "NetworkEndTutorialSession",
     "SetEntityVisible", "SetEntityAlpha", "ResetEntityAlpha", "SetEntityProofs",
     "SetEntityCanBeDamaged", "SetEntityInvincible", "SetPlayerInvincible",
     "SetPedCanRagdoll", "SetPedCanRagdollFromPlayerImpact", "NetworkSetInSpectatorMode",
@@ -1995,6 +1996,10 @@ function isIgnoredEvent(eventName) {
     wrap(name, "movement", playerPedTarget);
   }
   wrap("StartPlayerTeleport", "movement", playerTarget);
+  if (!isServer) {
+    wrap("NetworkStartSoloTutorialSession", "tutorial", undefined, () => true);
+    wrap("NetworkEndTutorialSession", "tutorial", undefined, () => false);
+  }
   wrap("SetPlayerModel", "appearance", playerTarget);
   wrap("SetVehicleNumberPlateText", "appearance", vehicleTarget);
   if (!isServer) wrap("SetDefaultVehicleNumberPlateTextPattern", "appearance");

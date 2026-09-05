@@ -17201,7 +17201,6 @@ assert.match(antiSoloSessionMigration, /"updatedAt" = CURRENT_TIMESTAMP/);
 assert.match(disableNoClipMigration, /jsonb_set\([\s\S]*'\{NoClip\}'[\s\S]*'false'::jsonb/);
 assert.match(disableNoClipMigration, /"policyRevision" = "policyRevision" \+ 1/);
 assert.match(disableNoClipMigration, /"updatedAt" = CURRENT_TIMESTAMP/);
-const panelOnlyDetectionPlaceholders = new Set(["AntiSoloSession"]);
 for (const item of legacyDetectionItems) {
   const escaped = item.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   assert.match(
@@ -17211,11 +17210,7 @@ for (const item of legacyDetectionItems) {
   );
   const hasRuntimeReference = client.includes(`'${item}'`) || client.includes(`"${item}"`)
     || server.includes(`'${item}'`) || server.includes(`"${item}"`);
-  if (panelOnlyDetectionPlaceholders.has(item)) {
-    assert.equal(hasRuntimeReference, false, `Panel-only placeholder leaked into the resource: ${item}`);
-  } else {
-    assert.equal(hasRuntimeReference, true, `missing client/server implementation reference for detection catalog item: ${item}`);
-  }
+  assert.equal(hasRuntimeReference, true, `missing client/server implementation reference for detection catalog item: ${item}`);
   assert.ok(configurationPage.includes(`"${item}"`), `missing editable Panel control for detection: ${item}`);
 }
 for (const category of ["Main", "Weapons", "Entities", "Explosions", "Premium", "Beta", "Settings"]) {

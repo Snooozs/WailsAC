@@ -2207,6 +2207,7 @@ const luaYieldingSiblingResults = runLuaVector(`
 assert.deepEqual(luaYieldingSiblingResults, ["ab", "abc", 0, 1]);
 
 const legacyActionMappings = {
+  tutorial: ["NetworkStartSoloTutorialSession", "NetworkEndTutorialSession"],
   movement: ["SetEntityCoords", "SetEntityCoordsNoOffset", "SetPedCoordsKeepVehicle", "SetPedIntoVehicle", "TaskWarpPedIntoVehicle", "StartPlayerTeleport"],
   appearance: ["SetPlayerModel", "SetEntityVisible", "SetVehicleNumberPlateText", "SetDefaultVehicleNumberPlateTextPattern"],
   protection: ["SetEntityHealth", "ResurrectPed", "NetworkResurrectLocalPlayer", "ReviveInjuredPed", "SetEntityProofs", "SetEntityCanBeDamaged", "SetPlayerInvincible", "SetEntityInvincible"],
@@ -2232,6 +2233,41 @@ for (const [action, nativeNames] of Object.entries(legacyActionMappings)) {
     );
   }
 }
+
+const tutorialLuaHooks = rpcBlock("if not isServer then\n    installHook('NetworkStartSoloTutorialSession'", "\n\ninstallHook('SetPlayerModel'");
+runLuaVector(`
+  local isServer = false
+  local events = {}
+  local function observe(action, name, target, detail)
+    assert(action == 'tutorial' and target == true)
+    events[#events + 1] = name .. ':' .. tostring(detail)
+  end
+  function NetworkStartSoloTutorialSession() events[#events + 1] = 'start'; return 7 end
+  function NetworkEndTutorialSession() events[#events + 1] = 'end'; return 8 end
+  ${rpcBlock('local function installHook(', '\nlocal function installEntityIntentHook(')}
+  ${tutorialLuaHooks}
+  assert(NetworkStartSoloTutorialSession() == 7)
+  assert(NetworkEndTutorialSession() == 8)
+  assert(table.concat(events, '|') == 'NetworkStartSoloTutorialSession:true|start|NetworkEndTutorialSession:false|end')
+`, 0);
+const tutorialJsEvents = [];
+const tutorialJsRuntime = {
+  isServer: false,
+  observe(action, name, target, detail) {
+    assert.equal(action, "tutorial"); assert.equal(target, true);
+    tutorialJsEvents.push(`${name}:${detail}`);
+  },
+  NetworkStartSoloTutorialSession() { tutorialJsEvents.push("start"); return 7; },
+  NetworkEndTutorialSession() { tutorialJsEvents.push("end"); return 8; },
+};
+const jsWrapStart = sharedJs.indexOf("  function wrap(name,");
+const jsTutorialStart = sharedJs.indexOf('  if (!isServer) {\n    wrap("NetworkStartSoloTutorialSession"');
+assert.ok(jsWrapStart >= 0 && jsTutorialStart >= 0);
+vm.runInNewContext(sharedJs.slice(jsWrapStart, sharedJs.indexOf("  function wrapEntityIntent(", jsWrapStart))
+  + sharedJs.slice(jsTutorialStart, sharedJs.indexOf('  wrap("SetPlayerModel"', jsTutorialStart)), tutorialJsRuntime);
+assert.equal(tutorialJsRuntime.NetworkStartSoloTutorialSession(), 7);
+assert.equal(tutorialJsRuntime.NetworkEndTutorialSession(), 8);
+assert.deepEqual(tutorialJsEvents, ["NetworkStartSoloTutorialSession:true", "start", "NetworkEndTutorialSession:false", "end"]);
 
 const jsManifestCallbacks = new Map();
 let jsManifestIgnoreCalls = 0;

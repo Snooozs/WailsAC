@@ -48,10 +48,12 @@ for (const contract of [
   assert.match(ingressHandlers, contract);
 }
 
-// The Panel deliberately keeps the AntiSoloSession option for a future replacement, but the
-// current resource must not run the removed routing-bucket worker or expose its ban path.
-assert.doesNotMatch(server, /AntiSoloSession/);
-assert.doesNotMatch(client, /AntiSoloSession/);
+assert.match(client, /native\('NetworkIsInTutorialSession', nil\)/);
+assert.match(server, /AntiSoloSession = \{ tutorial = true \}/);
+const soloResetMigration = fs.readFileSync(path.join(root, "Panel/packages/database/prisma/migrations/20260905130000_enable_tutorial_session_detection/migration.sql"), "utf8");
+assert.match(soloResetMigration, /jsonb_set\([\s\S]*'\{AntiSoloSession\}', 'false'::jsonb/);
+assert.match(soloResetMigration, /"policyRevision" = "policyRevision" \+ 1/);
+assert.match(soloResetMigration, /IS DISTINCT FROM 'false'::jsonb/);
 
 function assertOrdered(haystack, earlier, later) {
   const first = haystack.indexOf(earlier);
@@ -842,6 +844,23 @@ const healthVector = `
   ${reportActionWindowSource}
   P.clientReportActionCategories = ({ ${reportActionCategories} }).clientReportActionCategories
   for _, carrier in ipairs({ 'secure', 'heartbeat' }) do
+    for _, action in ipairs({ 'none', 'movement', 'vehicle', 'tutorial' }) do
+      reset(); detectionConfig.AntiSoloSession = true
+      P.hasInstalledPersistentDetection = function() return false end
+      P.clientReportActionWindows = { [1] = { [action] = { connectionEpoch = 7, expiresAt = 3000 } } }
+      deliver(carrier, '1', 'Tutorial session detected', 1, 'AntiSoloSession')
+      assert(#bans == (action == 'tutorial' and 0 or 1), 'only the tutorial grant suppresses Solo Session')
+    end
+    reset(); detectionConfig.AntiSoloSession = true; bypass = true
+    P.hasInstalledPersistentDetection = function() return false end; P.clientReportActionWindows = {}
+    deliver(carrier, '1', 'Tutorial session detected', 1, 'AntiSoloSession')
+    assert(#bans == 0 and #acks == 1, 'Solo Session respects Panel bypass')
+    reset(); detectionConfig.AntiSoloSession = true
+    P.hasInstalledPersistentDetection = function(_, name) return name == 'AntiSoloSession' end
+    deliver(carrier, '1', 'Tutorial session detected', 1, 'AntiSoloSession')
+    assert(#bans == 0 and #acks == 1, 'Solo Session respects installed tutorial state')
+  end
+  for _, carrier in ipairs({ 'secure', 'heartbeat' }) do
     for _, case in ipairs({
       { name = 'absent', suppress = false },
       { name = 'persistent', persistent = true, suppress = true },
@@ -912,6 +931,82 @@ const vehicleGate = vehicleSource("                    local inVehicle = ",
   "                    local vehicleSpeed =", client.indexOf(vehiclePrefix));
 const vehicleSuffix = vehicleSource("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then",
   "\n\n    -- Adaptive poll rate.", client.indexOf(vehicleBody));
+const soloBody = vehicleSource("                    if enabled('AntiSoloSession') then",
+  "                    do\n                        local vehicleDetectionEnabled");
+assert.doesNotMatch(soloBody, /print\(|confirm\(|RoutingBucket|TriggerServerEvent|hasGrant\(/);
+const soloVector = `
+local input, worker, detectionConfigRevision, now = {}, nil, 1, 0
+local reports, reads, commits = 0, 0, {}
+local Trusted = { type = type, math = math, pcall = pcall }
+local function LPH_JIT_MAX(fn) return fn end
+local protectedDynamicFunctions = {
+  GetGameTimer = function() return now end,
+  NetworkIsInTutorialSession = function()
+    reads = reads + 1
+    if input.fault then error('native failure') end
+    return input.detected
+  end,
+}
+local function enabled(name) assert(name == 'AntiSoloSession'); return input.enabled ~= false end
+local function report(name, reason)
+  assert(name == 'AntiSoloSession' and reason == 'Tutorial session detected')
+  reports = reports + 1
+  return input.accepted ~= false
+end
+local threadRuntime = { create = function(fn) worker = coroutine.create(fn) end }
+local function waitForGameplayDetection(name, delay)
+  assert(name == 'legacyMain' and delay >= 950 and delay <= 1050); coroutine.yield()
+end
+local function commitGameplayDetection(name, ok) commits[#commits + 1] = ok end
+${vehicleNative}
+${vehiclePrefix}
+  local ped = input.ped or 1
+  if input.early then return end
+  ${soloBody}
+  if input.workerFault then error('worker failure') end
+${vehicleSuffix}
+assert(coroutine.resume(worker))
+local function step(values, elapsed)
+  input = values or {}; now = (now + (elapsed or 5000)) % 4294967296
+  detectionConfigRevision = input.revision or 1
+  local before = reports; local ok, err = coroutine.resume(worker); assert(ok, err)
+  return reports - before
+end
+local function fresh() step({enabled = false}); reports, reads = 0, 0 end
+for _, positive in ipairs({true, 1}) do
+  fresh(); assert(step({detected = positive}) == 1)
+  assert(step({detected = positive}) == 0, 'one report per continuous tutorial session')
+  assert(step({detected = positive == true and 1 or true}) == 0, 'representation changes are not a new session')
+  assert(step({detected = false}) == 0); assert(step({detected = positive}) == 1)
+  assert(step({detected = 0}) == 0); assert(step({detected = positive}) == 1)
+  fresh(); assert(step({detected = positive, accepted = false}) == 1)
+  assert(step({detected = positive}) == 1, 'rejected reports must retry')
+  assert(step({detected = positive}) == 0)
+end
+fresh(); step({detected = false})
+for i = 1, 4 do assert(step({detected = true}, 1000) == 0) end
+assert(reads == 1); assert(step({detected = true}, 1000) == 1); assert(reads == 2)
+for _, invalid in ipairs({ {}, {fault = true}, {detected = 'true'}, {detected = {}}, {detected = 2} }) do
+  fresh(); assert(step(invalid) == 0); assert(step({detected = true}) == 1)
+  assert(step(invalid) == 0); assert(step({detected = true}) == 0, 'invalid reads must not rearm an accepted report')
+end
+for _, reset in ipairs({ {enabled = false}, {early = true}, {workerFault = true} }) do
+  fresh(); assert(step({detected = true}) == 1); step(reset)
+  assert(step({detected = true}) == 1, 'interrupted worker must not retain a stale latch')
+end
+fresh(); step({detected = true}); assert(step({detected = true, revision = 2}) == 1)
+fresh(); step({detected = true}); assert(step({detected = true, ped = 2}) == 1)
+fresh(); now = 4294966296; step({detected = false}, 1)
+assert(step({detected = true}, 4999) == 0); assert(step({detected = true}, 1) == 1)
+fresh(); step({detected = true, enabled = false}); assert(reads == 0)
+assert(step({detected = true}) == 1, 'enabling during an active session must detect it')
+`;
+const soloVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(soloVm);
+assert.equal(lauxlib.luaL_loadstring(soloVm, to_luastring(soloVector)), 0, lua.lua_tojsstring(soloVm, -1));
+assert.equal(lua.lua_pcall(soloVm, 0, 0, 0), 0, lua.lua_tojsstring(soloVm, -1));
+lua.lua_close(soloVm);
+console.log("Tutorial session: PASS (native booleans, timing, edge/retry, context resets, both report carriers)");
 const vehicleVector = `
 local input, worker, reports, commits, detectionConfigRevision = {}, nil, {}, {}, 1
 local nativeWatchExpectedEnabled, calls, logs = false, {}, {}
@@ -1124,7 +1219,7 @@ for (const native of ["ModifyVehicleTopSpeed", "SetVehicleEnginePowerMultiplier"
   "SetVehicleEngineTorqueMultiplier", "SetVehicleGravityAmount", "SetVehicleHandlingFloat"]) {
   assert.match(server, new RegExp(`${native} = \\{ detection = 'AntiVehicleModifications', [^\\n]+scope = 'vehicle'`));
 }
-assert.doesNotMatch(healthObservationSource, /AntiVehicleModifications|recordInstalledPersistentState\(/);
+assert.doesNotMatch(healthObservationSource, /AntiVehicleModifications|AntiSoloSession|recordInstalledPersistentState\(/);
 const vehicleInstallerVector = `
 local networkId, live = 100, true
 local WailsSessionSecurityPrivate = {
@@ -1167,6 +1262,15 @@ for _, name in ipairs({ 'ModifyVehicleTopSpeed', 'SetVehicleEnginePowerMultiplie
     assert(not P.hasClientReportActionWindow(1, 'AntiVehicleModifications'), 'revoked native state must not suppress')
   end
 end
+P.installedPersistentStates = {}; P.connectionEpochs[1] = 1; live = true
+assert(P.recordInstalledPersistentState(1, 'NetworkStartSoloTutorialSession', true, 'tuning'))
+assert(P.hasClientReportActionWindow(1, 'AntiSoloSession'))
+assert(not P.hasClientReportActionWindow(1, 'AntiVehicleModifications'))
+assert(P.recordInstalledPersistentState(1, 'NetworkEndTutorialSession', false, 'tuning'))
+assert(not P.hasClientReportActionWindow(1, 'AntiSoloSession'), 'tutorial end revokes the installed state')
+assert(P.recordInstalledPersistentState(1, 'NetworkStartSoloTutorialSession', true, 'tuning'))
+P.connectionEpochs[1] = 2; assert(not P.hasClientReportActionWindow(1, 'AntiSoloSession'))
+P.connectionEpochs[1] = 1; live = false; assert(not P.hasClientReportActionWindow(1, 'AntiSoloSession'))
 `;
 const vehicleInstallerVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(vehicleInstallerVm);

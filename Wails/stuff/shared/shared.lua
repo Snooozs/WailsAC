@@ -1272,6 +1272,7 @@ else
 end
 
 local persistentObservationNatives = {
+    NetworkStartSoloTutorialSession = true, NetworkEndTutorialSession = true,
     SetEntityVisible = true, SetEntityAlpha = true, ResetEntityAlpha = true,
     SetEntityProofs = true, SetEntityCanBeDamaged = true, SetEntityInvincible = true,
     SetPlayerInvincible = true, SetPedCanRagdoll = true, SetPedCanRagdollFromPlayerImpact = true,
@@ -1453,6 +1454,10 @@ for _, nativeName in ipairs({
     installHook(nativeName, 'movement', playerPedTarget)
 end
 installHook('StartPlayerTeleport', 'movement', playerTarget)
+if not isServer then
+    installHook('NetworkStartSoloTutorialSession', 'tutorial', nil, function() return true end)
+    installHook('NetworkEndTutorialSession', 'tutorial', nil, function() return false end)
+end
 
 installHook('SetPlayerModel', 'appearance', playerTarget)
 installHook('SetVehicleNumberPlateText', 'appearance', vehicleTarget)
