@@ -822,6 +822,132 @@ for (const [label, invalidPlaintext] of [
 
 // --- Part 6: exact bounded policy-history semantics (multiple updates, copy, TTL, wrap) --------
 
+const timerSource = extract(server, "function WailsSessionSecurityPrivate.timerDelta(",
+  "function WailsSessionSecurityPrivate.ensureConnectionEpoch(").replace(/\r\n/g, "\n");
+const deltaBody = extract(timerSource, "    local delta =", "    return delta\nend");
+assert.ok(timerSource.includes("function WailsSessionSecurityPrivate.timerElapsed(later, earlier)\n"
+  + deltaBody + "    return delta >= 0 and delta or 0\nend"),
+"elapsed must retain exactly the delta arithmetic and all live modulus/half-range reads");
+assert.equal((server.match(/function WailsSessionSecurityPrivate\.timerDelta\(/g) || []).length, 1);
+assert.doesNotMatch(server, /timerDelta\s*=|rawset\([^\n]*['"]timerDelta['"]/,
+  "timerDelta must not become a replaceable policy hook behind the inlined arithmetic");
+const pulseValidator = extract(server, "local HEARTBEAT_SECURITY_PULSE_MAX =",
+  "local function validateNativeWatchPulse(");
+const timerEquivalenceResult = runLua(`
+local WailsSessionSecurityPrivate = {}
+${timerSource}
+local newElapsed = WailsSessionSecurityPrivate.timerElapsed
+local originalDelta = WailsSessionSecurityPrivate.timerDelta
+local function oldElapsed(later, earlier)
+    local delta = WailsSessionSecurityPrivate.timerDelta(later, earlier)
+    return delta >= 0 and delta or 0
+end
+local trace, calls, failAt, token = {}, 0, 0, {}
+WailsSessionSecurityPrivate.timerDelta = function(...)
+    calls = calls + 1
+    return originalDelta(...)
+end
+local function note(label)
+    trace[#trace + 1] = label
+    if #trace == failAt then error(token, 0) end
+end
+setmetatable(WailsSessionSecurityPrivate, { __index = function(_, key)
+    note(key)
+    if key == 'timerModulus' then return 4294967296 end
+    if key == 'timerHalfRange' then return 2147483648 end
+end })
+local function encode(value)
+    if value == token then return 'error-token' end
+    if type(value) == 'table' then return 'boxed:' .. tostring(value.value) end
+    if type(value) == 'string' then value = value:gsub('^.-:%d+: ', '') end
+    return type(value) .. ':' .. tostring(value)
+end
+local function resultText(result)
+    local out = { tostring(result.n) }
+    for index = 1, result.n do out[#out + 1] = encode(result[index]) end
+    return table.concat(out, '|')
+end
+local boxMeta, box = {}, nil
+local function number(value) return type(value) == 'table' and value.value or value end
+box = function(value) return setmetatable({ value = value }, boxMeta) end
+boxMeta.__mod = function(a, b) note('mod'); return box(number(a) % number(b)) end
+boxMeta.__sub = function(a, b) note('sub'); return box(number(a) - number(b)) end
+boxMeta.__le = function(a, b) note('le'); return number(a) <= number(b) end
+local function execute(fn, later, earlier, failure)
+    trace, calls, failAt = {}, 0, failure
+    local result = table.pack(pcall(fn, later, earlier))
+    assert(calls == (fn == oldElapsed and 1 or 0), 'one forwarding call removed even on error paths')
+    return resultText(result) .. '/' .. table.concat(trace, ',')
+end
+local values = table.pack(nil, false, true, {}, function() end, 'bad', '12',
+    -8589934593.0, -4294967296.0, -2147483648.0, -1, -0.5, 0, 0.5, 1,
+    2147483647.0, 2147483648.0, 2147483649.0, 4294967295.0, 4294967296.0,
+    4294967297.0, 8589934592.0, 9007199254740991.0, math.huge, -math.huge, 0 / 0,
+    math.mininteger, math.maxinteger)
+local scalarCases = 0
+for a = 1, values.n do for b = 1, values.n do
+    assert(execute(newElapsed, values[a], values[b], 0) == execute(oldElapsed, values[a], values[b], 0),
+        'elapsed value/error equivalence: ' .. a .. '/' .. b)
+    scalarCases = scalarCases + 1
+end end
+for _, pair in ipairs({ { 5, 2 }, { 2, 5 }, { 0, 2147483648.0 }, { 50, 4294967200.0 } }) do
+    for failure = 0, 13 do
+        assert(execute(newElapsed, box(pair[1]), box(pair[2]), failure)
+            == execute(oldElapsed, box(pair[1]), box(pair[2]), failure), 'metamethod/field-read order')
+        scalarCases = scalarCases + 1
+    end
+end
+failAt = 0
+assert(newElapsed(50, 4294967200.0) == 146 and newElapsed(1, 2) == 0)
+assert(newElapsed(2147483648.0, 0) == 0 and newElapsed(2147483647.0, 0) == 2147483647.0)
+assert(newElapsed(1.5, 0.25) == 1.25 and newElapsed(0 / 0, 0) == 0)
+
+local heartbeatKeyBatches, DEV, logs = {}, true, {}
+local function logPlayerDev(src, message) logs[#logs + 1] = src .. ':' .. message end
+${pulseValidator}
+local function pulseRun(fn, target, change, acceptedAt, invalidStamp)
+    WailsSessionSecurityPrivate.timerElapsed = fn
+    heartbeatKeyBatches, logs, trace, calls, failAt = { [1] = {} }, {}, {}, 0, 0
+    local pulses = {}; for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do pulses[field.key] = 10 end
+    assert(validateHeartbeatSecurityPulses(1, 100, pulses))
+    local state = heartbeatKeyBatches[1].securityPulses
+    local originals = {}; for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do originals[field.key] = state[field.key] end
+    for index, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+        pulses[field.key] = 11
+        if index == target then
+            pulses[field.key] = 10 + change
+            if invalidStamp then state[field.key].lastAdvancedAt = 'invalid' end
+        end
+    end
+    local result = table.pack(pcall(validateHeartbeatSecurityPulses, 1, acceptedAt, pulses))
+    if target == 0 then
+        assert(result.n == 5 and result[1] and result[2] and result[5], 'seven healthy lanes advance')
+        assert(calls == (fn == oldElapsed and 7 or 0), 'seven forwarding calls removed per healthy heartbeat')
+    end
+    local out = { resultText(result), table.concat(logs, ','), table.concat(trace, ',') }
+    for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+        local entry = state[field.key]
+        assert(entry == originals[field.key], 'pulse-state identity changed')
+        out[#out + 1] = field.key .. ':' .. tostring(entry.value) .. ':'
+            .. tostring(entry.lastAdvancedAt) .. ':' .. tostring(entry.advanced)
+    end
+    return table.concat(out, '|')
+end
+local pulseCases = 0
+for target = 0, 7 do for _, change in ipairs({ -1, 0, 1 }) do
+    for _, acceptedAt in ipairs({ 200, 30100, 30101, 75101, 4294967290.0, 50 }) do
+        for _, invalidStamp in ipairs({ false, true }) do
+            assert(pulseRun(newElapsed, target, change, acceptedAt, invalidStamp)
+                == pulseRun(oldElapsed, target, change, acceptedAt, invalidStamp), 'pulse result/state/error changed')
+            pulseCases = pulseCases + 1
+        end
+    end
+end end
+return scalarCases .. ',' .. pulseCases
+`);
+assert.equal(timerEquivalenceResult, "840,288");
+console.log("Server elapsed timer arithmetic: PASS (840 value/error/metamethod cases + 288 heartbeat pulse cases; seven inner calls removed per healthy heartbeat)");
+
 const serverPolicyHistoryBlock = extract(
   server,
   "function WailsSessionSecurityPrivate.timerDelta",

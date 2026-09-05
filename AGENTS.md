@@ -1633,7 +1633,9 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       Native-Paar bleibt als `false` gecacht. Tiefenzähler, Coroutine-Zuordnung und End-Latch ändern
       sich nicht. Die fünf Diagnose-`record`-Aufrufe für Heartbeat/Live-State prüfen den
       Native-Watch-Schalter bereits am Aufrufort; Scope-End und der Heartbeat-Abschlusszeitpunkt
-      bleiben davon unabhängig. Die installierte `shared.lua` ersetzt Zeichen beim
+      bleiben davon unabhängig. Aktive Diagnose-Samples berechnen beide Zeitdifferenzen direkt;
+      Timer-Überlauf, Fenster-Reset und die Reihenfolge der Sample-Schreibzugriffe bleiben gleich.
+      Die installierte `shared.lua` ersetzt Zeichen beim
       Event-Tokenisieren ebenfalls mit einer `gsub`-Ersetzungstabelle statt einer Lua-Byte-Schleife;
       das Datenformat bleibt bytegleich und die Funktion liefert weiterhin genau einen Wert.
       Der Legacy-Report-Wrapper hat wie `enabled` einen Agreement-Fastpath über seine fünf
@@ -1650,6 +1652,10 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       Der Lua-Event-Authorizer übernimmt ausschließlich Status und erstes Ergebnis aus `pcall`
       direkt. Die RPC-Namensprüfung liest nur das erste Argument der privaten Argumenttabelle;
       der eigentliche Event-Dispatch bewahrt weiterhin sämtliche Argumente und Rückgabewerte.
+      Der serverseitige `timerElapsed` berechnet dieselbe vorzeichenbehaftete Zeitdifferenz direkt,
+      ohne einen weiteren Lua-Aufruf; alle Timer-Feldzugriffe und Zeitgrenzen bleiben erhalten.
+      Live-State-Identifier-Signaturen verketten die drei bereits validierten und sortierten
+      Strings direkt, ohne zusätzliche Hilfstabelle; Prüfung und Sortierung bleiben unverändert.
    4. **Offen und noch nicht gemessen: `LPH_JIT_MAX` auf Detection-Bodies.** Der Satz „Bodies
       bleiben voll virtualisiert und ohne JIT" wurde für `executorDetection` und `aimBot` in der
       Hälfte aufgeweicht, die seine eigene Begründung trägt — der genannte Grund ist, dass ein Body

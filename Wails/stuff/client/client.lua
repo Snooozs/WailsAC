@@ -7997,11 +7997,6 @@ do
         end
     end
 
-    local function elapsed(startedAt, endedAt)
-        if endedAt >= startedAt then return endedAt - startedAt end
-        return profileState.timerWrapMs - startedAt + endedAt
-    end
-
     Trusted.clientProfiler = {
         -- The gameplay cycle sits above nativeWatchExpectedEnabled's declaration and cannot read
         -- it directly. Expose the same gate so those clocks cost nothing while profiling is off.
@@ -8017,14 +8012,26 @@ do
 
             local sample = profileState.samples[lane]
             if not sample then return end
-            local elapsedMs = elapsed(startedAt, endedAt)
+            local elapsedMs
+            if endedAt >= startedAt then
+                elapsedMs = endedAt - startedAt
+            else
+                elapsedMs = profileState.timerWrapMs - startedAt + endedAt
+            end
             if elapsedMs < 0 or elapsedMs > profileState.windowMs then return end
 
             sample.count = sample.count + 1
             sample.totalMs = sample.totalMs + elapsedMs
             if elapsedMs > sample.maxMs then sample.maxMs = elapsedMs end
 
-            if elapsed(profileState.windowStartedAt, endedAt) < profileState.windowMs then return end
+            local windowStartedAt = profileState.windowStartedAt
+            local windowElapsedMs
+            if endedAt >= windowStartedAt then
+                windowElapsedMs = endedAt - windowStartedAt
+            else
+                windowElapsedMs = profileState.timerWrapMs - windowStartedAt + endedAt
+            end
+            if windowElapsedMs < profileState.windowMs then return end
 
             local parts = {}
             for _, profileLane in Trusted.ipairs(profileState.lanes) do

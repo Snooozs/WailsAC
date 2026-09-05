@@ -478,4 +478,92 @@ assert.equal(
 assert.match(ingressHandlers, /serverMatch \|\| clientMatchCount >= 2/);
 assert.match(ingressHandlers, /banIdentifierAlias\.upsert/);
 
+// The signature consumes exactly three fresh, validated, sorted string identifiers.
+const liveStateSource = server.slice(server.indexOf("local function sanitizeClientLiveState(data)"),
+  server.indexOf("\n-- Client telemetry payload values are display-only"));
+const directSignature = "state.identifierSignature = identifiers[1].value .. '|' .. identifiers[2].value\n"
+  + "                .. '|' .. identifiers[3].value";
+assert.ok(liveStateSource.includes(directSignature));
+const previousLiveState = liveStateSource.replace("sanitizeClientLiveState", "previousSanitizeClientLiveState")
+  .replace(directSignature, "local signatureParts = {}\n"
+    + "            for index = 1, #identifiers do signatureParts[index] = identifiers[index].value end\n"
+    + "            state.identifierSignature = table.concat(signatureParts, '|')");
+const liveStateVector = `
+  local standardTable = table
+  local concatCalls, comparisons = 0, 0
+  local table = {
+    sort = function(values, compare)
+      return standardTable.sort(values, function(a, b)
+        comparisons = comparisons + 1
+        return compare(a, b)
+      end)
+    end,
+    concat = function(...) concatCalls = concatCalls + 1; return standardTable.concat(...) end,
+  }
+  ${liveStateSource}
+  ${previousLiveState}
+  local function equal(a, b)
+    if type(a) ~= type(b) then return false end
+    if type(a) ~= 'table' then return a == b end
+    for k, v in pairs(a) do if not equal(v, b[k]) then return false end end
+    for k in pairs(b) do if a[k] == nil then return false end end
+    return true
+  end
+  local cases = 0
+  local function check(data, expectedSignature, rejected)
+    concatCalls, comparisons = 0, 0
+    local previous = previousSanitizeClientLiveState(data)
+    local oldConcat, oldComparisons = concatCalls, comparisons
+    concatCalls, comparisons = 0, 0
+    local current = sanitizeClientLiveState(data)
+    assert(equal(previous, current), 'all sanitized fields must remain identical')
+    assert(concatCalls == 0 and comparisons == oldComparisons, 'sorting remains unchanged')
+    assert(oldConcat == (expectedSignature and 1 or 0), 'remove only the signature concat call')
+    if rejected then assert(current == nil) else
+      assert(current.identifierSignature == expectedSignature)
+      if expectedSignature then
+        assert(#current.extraIdentifiers == 3 and current.extraIdentifiers ~= data.extraIdentifiers)
+        for _, entry in ipairs(current.extraIdentifiers) do
+          for _, input in ipairs(data.extraIdentifiers) do assert(entry ~= input, 'retain fresh identifier records') end
+        end
+      else assert(current.extraIdentifiers == nil) end
+    end
+    cases = cases + 1
+  end
+  local ids = {}
+  for _, prefix in ipairs({ 'fid:', 'sid:', 'sid2:' }) do
+    for _, digit in ipairs({ '0', 'f' }) do
+      ids[#ids + 1] = { type = prefix == 'fid:' and 'HWID' or 'OTHER', value = prefix .. string.rep(digit, 64) }
+    end
+  end
+  for a = 1, #ids do for b = 1, #ids do for c = 1, #ids do
+    if a ~= b and a ~= c and b ~= c then
+      local sorted = { ids[a].value, ids[b].value, ids[c].value }
+      standardTable.sort(sorted)
+      check({ fps = 144.9, speed = 12.5, weapon = 'WEAPON_PISTOL', ammo = 9.8,
+        vehicle = { model = 'adder', speed = 10, health = 997.5 },
+        extraIdentifiers = { ids[a], ids[b], ids[c] } }, standardTable.concat(sorted, '|'))
+    end
+  end end end
+  check({}, nil)
+  check({ extraIdentifiers = {} }, nil)
+  check({ extraIdentifiers = { ids[1] } }, nil)
+  check({ extraIdentifiers = { ids[1], ids[2] } }, nil)
+  check({ extraIdentifiers = { ids[1], ids[2], ids[3], ids[4] } }, nil)
+  check({ extraIdentifiers = { ids[1], ids[1], ids[2] } }, nil, true)
+  for _, invalid in ipairs({ false, 42, {}, { type = 'HWID', value = 'fid:' },
+      { type = 'OTHER', value = ids[1].value }, { type = 'HWID', value = 'fid:' .. string.rep('G', 64) } }) do
+    check({ extraIdentifiers = { ids[3], invalid, ids[4] } }, nil, true)
+  end
+  check(false, nil, true)
+  assert(cases == 133)
+`;
+const liveStateVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(liveStateVm);
+assert.equal(lauxlib.luaL_loadstring(liveStateVm, to_luastring(liveStateVector)), 0);
+assert.equal(lua.lua_pcall(liveStateVm, 0, 0, 0), 0,
+  `live-state signature equivalence failed: ${lua.lua_tojsstring(liveStateVm, -1)}`);
+lua.lua_close(liveStateVm);
+console.log("Live-state signatures: PASS (133 cases; one temporary table, loop and concat call removed)");
+
 console.log("server authority, attribution, low-rate and ban-alias vectors: PASS");

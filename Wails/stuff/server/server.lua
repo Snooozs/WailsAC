@@ -707,7 +707,11 @@ function WailsSessionSecurityPrivate.timerDelta(later, earlier)
     return delta
 end
 function WailsSessionSecurityPrivate.timerElapsed(later, earlier)
-    local delta = WailsSessionSecurityPrivate.timerDelta(later, earlier)
+    local delta = ((later % WailsSessionSecurityPrivate.timerModulus) - (earlier % WailsSessionSecurityPrivate.timerModulus))
+        % WailsSessionSecurityPrivate.timerModulus
+    if delta >= WailsSessionSecurityPrivate.timerHalfRange then
+        delta = delta - WailsSessionSecurityPrivate.timerModulus
+    end
     return delta >= 0 and delta or 0
 end
 function WailsSessionSecurityPrivate.timerReached(now, deadline)
@@ -14223,9 +14227,8 @@ local function sanitizeClientLiveState(data)
         if #identifiers == 3 then
             table.sort(identifiers, function(a, b) return a.value < b.value end)
             state.extraIdentifiers = identifiers
-            local signatureParts = {}
-            for index = 1, #identifiers do signatureParts[index] = identifiers[index].value end
-            state.identifierSignature = table.concat(signatureParts, '|')
+            state.identifierSignature = identifiers[1].value .. '|' .. identifiers[2].value
+                .. '|' .. identifiers[3].value
         end
     end
     return state
