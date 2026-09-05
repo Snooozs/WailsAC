@@ -1652,8 +1652,12 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       Der Lua-Event-Authorizer übernimmt ausschließlich Status und erstes Ergebnis aus `pcall`
       direkt. Die RPC-Namensprüfung liest nur das erste Argument der privaten Argumenttabelle;
       der eigentliche Event-Dispatch bewahrt weiterhin sämtliche Argumente und Rückgabewerte.
+      Ohne ein für die jeweilige Resource-VM freigeschaltetes Callback-Protokoll entfällt der
+      Framework-Ignore-Helfer; Namensvalidierung, Ignore-Regeln und aktive Herkunftsprüfungen bleiben.
       Der serverseitige `timerElapsed` berechnet dieselbe vorzeichenbehaftete Zeitdifferenz direkt,
       ohne einen weiteren Lua-Aufruf; alle Timer-Feldzugriffe und Zeitgrenzen bleiben erhalten.
+      Die sieben privaten Heartbeat-Pulse-Felder werden numerisch durchlaufen; Validierung,
+      Zustandsfortschreibung und Readiness-Prüfung bleiben getrennt und in derselben Reihenfolge.
       Live-State-Identifier-Signaturen verketten die drei bereits validierten und sortierten
       Strings direkt, ohne zusätzliche Hilfstabelle; Prüfung und Sortierung bleiben unverändert.
    4. **Offen und noch nicht gemessen: `LPH_JIT_MAX` auf Detection-Bodies.** Der Satz „Bodies

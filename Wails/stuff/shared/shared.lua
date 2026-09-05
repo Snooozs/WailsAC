@@ -436,7 +436,12 @@ end
 
 local function isIgnoredEvent(eventName)
     if not validEventName(eventName) then return false end
-    if ignoredEventExact[eventName] == true or isTrustedFrameworkCallbackEvent(eventName) then return true end
+    if ignoredEventExact[eventName] == true
+        or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
+            and isTrustedFrameworkCallbackEvent(eventName))
+    then
+        return true
+    end
     for index = 1, #ignoredEventPrefixes do
         local prefix = ignoredEventPrefixes[index]
         if originalStringSub(eventName, 1, #prefix) == prefix then return true end

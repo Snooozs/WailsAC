@@ -1499,6 +1499,123 @@ assert.deepEqual(luaDeclaredExternalResults, [
   "framework:ready|@ox_lib/modules/init.lua",
 ], "only exact or wildcard manifest-declared external Lua chunks may create bridge intents");
 
+const frameworkIgnoreHelper = rpcBlock('local function isTrustedFrameworkCallbackEvent(eventName)',
+  '\n-- Cfx exports are resolved over the local event bus.');
+const ignoredEventTables = rpcBlock('local ignoredEventExact = {', '\n-- ox_lib/esx_lib callbacks');
+const ignoredEventHelper = rpcBlock('local function isIgnoredEvent(eventName)', '\n-- Framework callback systems');
+const frameworkIgnoreGate = `    if ignoredEventExact[eventName] == true
+        or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
+            and isTrustedFrameworkCallbackEvent(eventName))
+    then
+        return true
+    end`;
+assert.ok(ignoredEventHelper.includes(frameworkIgnoreGate));
+assert.equal([...rpcSource.matchAll(/isTrustedFrameworkCallbackEvent\(/g)].length, 2,
+  'the framework helper must have only the guarded caller');
+const previousIgnoredEventHelper = ignoredEventHelper.replace(frameworkIgnoreGate,
+  '    if ignoredEventExact[eventName] == true or isTrustedFrameworkCallbackEvent(eventName) then return true end');
+const frameworkIgnoreGateResults = runLuaVector(`
+  local function build(previous)
+    local nativeType = type
+    local trace, counters, stackMode, exportMode = {}, {}, nil, nil
+    local trustedOxCallbackProtocol, trustedXlibCallbackProtocol, wailsRuntimeExportsReady = false, false, false
+    local function type(value) counters.types = counters.types + 1; return nativeType(value) end
+    local originalType, originalStringSub, originalStringGsub = nativeType, string.sub, string.gsub
+    local function originalStringLower(value)
+      counters.lower = counters.lower + 1
+      return string.lower(value)
+    end
+    local function validationFind(value, pattern)
+      counters.find = counters.find + 1
+      return string.find(value, pattern)
+    end
+    local function originalPcall(fn, ...)
+      trace[#trace + 1] = 'pcall'
+      return pcall(fn, ...)
+    end
+    local function stackReader(level, options)
+      assert(level >= 3 and level <= 16 and options == 'S', 'unchanged stack window')
+      trace[#trace + 1] = 'info:' .. level .. ':' .. options
+      if stackMode == 'missing' then return nil end
+      if stackMode == 'throw' then error('stack failure', 0) end
+      if (stackMode == 'ox' and level == 3) or (stackMode == 'ox16' and level == 16) then
+        return { short_src = '@@OX_LIB/imports/callback/client.lua', source = '@forged.lua' }
+      end
+      if (stackMode == 'xlib' and level == 3) or (stackMode == 'xlib16' and level == 16) then
+        return { source = '@esx_lib/imports/callback/server.lua' }
+      end
+      if stackMode == 'validation' and level == 3 then
+        return { short_src = '@ox_lib/resource/callbacks/shared.lua' }
+      end
+      if stackMode == 'at17' and level == 17 then error('must never inspect level 17') end
+      return { short_src = '@ox_lib/imports/callback/forged.lua' }
+    end
+    local originalDebugGetInfo = stackReader
+    local exports = { Wails = {} }
+    function exports.Wails:IsInstalledEventIgnored(name)
+      assert(self == exports.Wails, 'export receiver identity')
+      trace[#trace + 1] = 'export:' .. name
+      if exportMode == 'throw' then error('export failure', 0) end
+      return exportMode == 'true' or (exportMode == 'configured' and name == 'configured:event')
+    end
+    ${rpcValidator.replace('local function validEventName(eventName)',
+      'local function validEventName(eventName)\n    counters.valid = counters.valid + 1')
+      .replace('eventName:find(', 'validationFind(eventName, ')}
+    ${ignoredEventTables}
+    ${frameworkIgnoreHelper.replace('local function isTrustedFrameworkCallbackEvent(eventName)',
+      'local function isTrustedFrameworkCallbackEvent(eventName)\n    counters.helper = counters.helper + 1')}
+    local ignore
+    if previous then ${previousIgnoredEventHelper} ignore = isIgnoredEvent
+    else ${ignoredEventHelper} ignore = isIgnoredEvent end
+    return function(flags, event, ready, mode, stack)
+      trustedOxCallbackProtocol, trustedXlibCallbackProtocol = flags % 2 == 1, flags >= 2
+      wailsRuntimeExportsReady, exportMode, stackMode = ready, mode, stack
+      if stack == 'unavailable' then originalDebugGetInfo = nil else originalDebugGetInfo = stackReader end
+      trace, counters = {}, { valid = 0, helper = 0, types = 0, find = 0, lower = 0 }
+      local result = table.pack(pcall(ignore, event))
+      local verdict = tostring(result[1]) .. ':' .. result.n .. ':' .. tostring(result[2])
+      local valid = nativeType(event) == 'string' and #event >= 1 and #event <= 160
+        and string.find(event, '[%z\\r\\n]') == nil
+      local skipped = flags == 0 and valid and ignoredEventExact[event] ~= true
+      return verdict, table.concat(trace, '|'), counters, skipped
+    end
+  end
+  local old, current, cases, skipped = build(true), build(false), 0, 0
+  local events = {
+    {}, { false }, { 17 }, { {} }, { '' }, { string.rep('a', 161) },
+    { 'bad' .. string.char(0) .. 'name' }, { 'bad\\rname' }, { 'bad\\nname' },
+    { 'ordinary:event' }, { 'configured:event' }, { 'onClientResourceStart' }, { '__cfx_nui:probe' },
+    { 'ox_lib:validateCallback' }, { '__ox_cb_inventory:take' },
+    { 'xLib:validateCallback' }, { '__xLib_cb_inventory:take' }, { string.rep('a', 160) },
+  }
+  for _, ready in ipairs({ false, true }) do
+    for _, mode in ipairs({ 'true', 'false', 'throw', 'configured' }) do
+      for _, stack in ipairs({ 'ox', 'ox16', 'xlib', 'xlib16', 'validation', 'forged', 'missing', 'unavailable', 'throw', 'at17' }) do
+        -- Mutate both captured flags between calls: the gate must never cache their first value.
+        for _, flags in ipairs({ 0, 1, 2, 3, 0, 3, 1, 0 }) do
+          for _, event in ipairs(events) do
+            local oldResult, oldTrace, oldCounts, shouldSkip = old(flags, event[1], ready, mode, stack)
+            local newResult, newTrace, newCounts = current(flags, event[1], ready, mode, stack)
+            assert(oldResult == newResult and oldTrace == newTrace, 'ignore result/export/stack trace changed')
+            for _, counter in ipairs({ 'valid', 'helper', 'types', 'find', 'lower' }) do
+              assert(oldCounts[counter] - newCounts[counter] == (shouldSkip and 1 or 0),
+                counter .. ': only the impossible framework path may disappear')
+            end
+            if shouldSkip then
+              assert(oldCounts.helper == 1 and newCounts.helper == 0 and newCounts.valid == 1)
+              assert(not oldTrace:find('info:', 1, true), 'disabled protocols never inspect the stack')
+              skipped = skipped + 1
+            end
+            cases = cases + 1
+          end
+        end
+      end
+    end
+  end
+  return cases, skipped
+`, 2);
+assert.deepEqual(frameworkIgnoreGateResults, [11520, 1920]);
+
 const luaFrameworkCallbackProtocolResults = runLuaVector(`
   local sent, bridgeCalls = {}, 0
   function IsDuplicityVersion() return false end

@@ -948,6 +948,136 @@ return scalarCases .. ',' .. pulseCases
 assert.equal(timerEquivalenceResult, "840,288");
 console.log("Server elapsed timer arithmetic: PASS (840 value/error/metamethod cases + 288 heartbeat pulse cases; seven inner calls removed per healthy heartbeat)");
 
+// Only the iterator headers change: the private seven-lane list never escapes or gains holes.
+const numericPulseLoop = /for index = 1, #HEARTBEAT_SECURITY_PULSE_FIELDS do\r?\n\s+local field = HEARTBEAT_SECURITY_PULSE_FIELDS\[index\]/g;
+assert.equal([...pulseValidator.matchAll(numericPulseLoop)].length, 5);
+assert.doesNotMatch(pulseValidator, /ipairs\(HEARTBEAT_SECURITY_PULSE_FIELDS\)/);
+assert.equal((server.match(/HEARTBEAT_SECURITY_PULSE_FIELDS/g) || []).length, 11,
+  "the private dense lane list must remain confined to its declaration and five read-only walks");
+const oldPulseValidator = pulseValidator.replace(numericPulseLoop,
+  "for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do");
+const pulseFactory = (source) => `function(context)
+    local heartbeatKeyBatches, DEV = context.batches, context.dev
+    local function logPlayerDev(src, message)
+        context.logs[#context.logs + 1] = src .. ':' .. message
+        if context.mode == 'log-error' then error(context.token, 0) end
+    end
+    local function ipairs(values)
+        context.starts = context.starts + 1
+        local iterator, state, index = originalIpairs(values)
+        return function(...)
+            context.steps = context.steps + 1
+            return iterator(...)
+        end, state, index
+    end
+    local WailsSessionSecurityPrivate = { timerElapsed = function(later, earlier)
+        context.timers = context.timers + 1
+        context.trace[#context.trace + 1] = 'timer:' .. tostring(earlier)
+        if context.mode == 'timer-error' and context.timers == context.lane then error(context.token, 0) end
+        return elapsed(later, earlier)
+    end }
+    ${source}
+    assert(#HEARTBEAT_SECURITY_PULSE_FIELDS == 7)
+    for index = 1, 7 do assert(HEARTBEAT_SECURITY_PULSE_FIELDS[index].key == names[index]) end
+    return validateHeartbeatSecurityPulses
+end`;
+const pulseLoopResult = runLua(`
+local originalIpairs = ipairs
+local names = { 'heartbeat', 'chunk', 'global', 'nativeExec', 'crossCheck', 'gameplay', 'gameplayDecision' }
+local WailsSessionSecurityPrivate = { timerModulus = 4294967296, timerHalfRange = 2147483648 }
+${timerSource}
+local elapsed = WailsSessionSecurityPrivate.timerElapsed
+local factories = { ${pulseFactory(oldPulseValidator)}, ${pulseFactory(pulseValidator)} }
+local function execute(factory, old, mode, lane, dev, now)
+    local context = { batches = { [1] = { securityPulses = {} } }, mode = mode, lane = lane,
+        dev = dev, starts = 0, steps = 0, timers = 0, trace = {}, logs = {}, token = {} }
+    local state, pulses, originals, backings = context.batches[1].securityPulses, {}, {}, {}
+    for index, name in originalIpairs(names) do
+        pulses[name] = (mode == 'pending' or mode == 'log-error') and 10 or 11
+        local backing = { value = 10, lastAdvancedAt = 100, advanced = false }
+        backings[name] = backing
+        state[name] = setmetatable({}, {
+            __index = function(_, key)
+                context.trace[#context.trace + 1] = 'read:' .. name .. ':' .. key
+                return backing[key]
+            end,
+            __newindex = function(_, key, value)
+                context.trace[#context.trace + 1] = 'write:' .. name .. ':' .. key .. ':' .. tostring(value)
+                if mode == 'write-error' and index == lane and key == 'value' then error(context.token, 0) end
+                backing[key] = value
+            end,
+        })
+        originals[name] = state[name]
+        if index == lane then
+            if mode == 'missing-lane' then state[name] = nil end
+            if mode == 'nil-pulse' or mode == 'read-error' then pulses[name] = nil end
+            if mode == 'false-pulse' then pulses[name] = false end
+            if mode == 'bad-pulse' then pulses[name] = 'bad' end
+            if mode == 'regression' then pulses[name] = 9 end
+            if mode == 'stationary' then pulses[name] = 10 end
+            if mode == 'bad-stamp' then backing.lastAdvancedAt = 'bad' end
+        end
+    end
+    setmetatable(pulses, { __index = function(_, key)
+        context.trace[#context.trace + 1] = 'pulse-read:' .. key
+        if mode == 'read-error' then error(context.token, 0) end
+    end })
+    if mode == 'missing-batch' then context.batches[1] = nil end
+    if mode == 'initialize' then context.batches[1].securityPulses = nil end
+    local fn, output = factory(context), {}
+    for round = 1, 2 do
+        local result = table.pack(pcall(fn, 1, now, pulses))
+        if mode == 'healthy' and round == 1 then
+            assert(result.n == 5 and result[1] == true and result[2] == true and result[5] == true)
+            assert(context.starts == (old and 3 or 0) and context.steps == (old and 24 or 0),
+                'three iterator factories and 24 iterator calls disappear on an established healthy heartbeat')
+        end
+        if mode == 'initialize' and round == 1 then
+            assert(result.n == 5 and result[1] == true and result[2] == true and result[5] == false)
+            assert(context.starts == (old and 2 or 0) and context.steps == (old and 9 or 0))
+        end
+        output[#output + 1] = tostring(result.n)
+        for index = 1, result.n do
+            local value = result[index]
+            if value == context.token then value = 'error-token'
+            elseif type(value) == 'string' then value = value:gsub('^.-:%d+: ', '') end
+            output[#output + 1] = type(value) .. ':' .. tostring(value)
+        end
+    end
+    local current = context.batches[1] and context.batches[1].securityPulses
+    if mode ~= 'initialize' and mode ~= 'missing-batch' then assert(current == state) end
+    for _, name in originalIpairs(names) do
+        local entry = current and current[name]
+        if entry then
+            if mode ~= 'initialize' then assert(entry == originals[name]); entry = backings[name] end
+            output[#output + 1] = name .. ':' .. tostring(entry.value) .. ':' .. tostring(entry.lastAdvancedAt)
+                .. ':' .. tostring(entry.advanced)
+        else output[#output + 1] = name .. ':missing' end
+    end
+    if mode == 'pending' and dev then assert(#context.logs <= 1, 'unchanged pending lanes log only once') end
+    output[#output + 1] = 'announced:' .. tostring(current and current.announcedPendingLanes)
+    output[#output + 1] = table.concat(context.logs, ',')
+    output[#output + 1] = table.concat(context.trace, ',')
+    return table.concat(output, '|')
+end
+local cases = 0
+for _, mode in originalIpairs({ 'healthy', 'missing-batch', 'initialize', 'pending', 'missing-lane',
+    'nil-pulse', 'false-pulse', 'bad-pulse', 'regression', 'stationary', 'bad-stamp', 'timer-error',
+    'read-error', 'write-error', 'log-error' }) do
+    for lane = 0, 7 do for _, dev in originalIpairs({ false, true }) do
+        for _, now in originalIpairs({ 200, 30100, 30101, 75100, 75101, 50 }) do
+            assert(execute(factories[1], true, mode, lane, dev, now)
+                == execute(factories[2], false, mode, lane, dev, now),
+                mode .. '/' .. lane .. '/' .. tostring(dev) .. '/' .. now)
+            cases = cases + 1
+        end
+    end end
+end
+return tostring(cases)
+`);
+assert.equal(pulseLoopResult, "1440");
+console.log("Server pulse iterator removal: PASS (1440 two-round value/error/state/log-order cases; 3 ipairs + 24 iterator calls removed per healthy heartbeat)");
+
 const serverPolicyHistoryBlock = extract(
   server,
   "function WailsSessionSecurityPrivate.timerDelta",

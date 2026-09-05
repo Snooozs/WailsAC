@@ -10412,7 +10412,8 @@ local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
     local state = batch.securityPulses
     if not state then
         state = {}
-        for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+        for index = 1, #HEARTBEAT_SECURITY_PULSE_FIELDS do
+            local field = HEARTBEAT_SECURITY_PULSE_FIELDS[index]
             state[field.key] = {
                 value = pulseValues[field.key],
                 lastAdvancedAt = acceptedTimer,
@@ -10423,7 +10424,8 @@ local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
         end
         batch.securityPulses = state
         local allAdvanced = true
-        for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+        for index = 1, #HEARTBEAT_SECURITY_PULSE_FIELDS do
+            local field = HEARTBEAT_SECURITY_PULSE_FIELDS[index]
             if not state[field.key].advanced then allAdvanced = false; break end
         end
         return true, nil, nil, allAdvanced
@@ -10431,7 +10433,8 @@ local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
 
     -- Inspect the complete authenticated tuple before mutating any field. This keeps a rejected
     -- packet from partially advancing the server baseline.
-    for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+    for index = 1, #HEARTBEAT_SECURITY_PULSE_FIELDS do
+        local field = HEARTBEAT_SECURITY_PULSE_FIELDS[index]
         local previous = state[field.key]
         local current = pulseValues[field.key]
         if not previous then
@@ -10449,7 +10452,8 @@ local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
         end
     end
 
-    for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+    for index = 1, #HEARTBEAT_SECURITY_PULSE_FIELDS do
+        local field = HEARTBEAT_SECURITY_PULSE_FIELDS[index]
         local previous = state[field.key]
         local current = pulseValues[field.key]
         if current > previous.value then
@@ -10461,7 +10465,8 @@ local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
 
     local allAdvanced = true
     local pendingLanes = nil
-    for _, field in ipairs(HEARTBEAT_SECURITY_PULSE_FIELDS) do
+    for index = 1, #HEARTBEAT_SECURITY_PULSE_FIELDS do
+        local field = HEARTBEAT_SECURITY_PULSE_FIELDS[index]
         if not state[field.key].advanced then
             allAdvanced = false
             -- Name the lanes instead of only reporting that readiness is withheld. This gate holds
