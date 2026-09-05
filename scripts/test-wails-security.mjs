@@ -5019,6 +5019,8 @@ const namedUpvalueRepair = blockBetween(
   "local restoreNamedUpvalue = LPH_JIT_MAX(function(",
   "verifyTrustedPublicClosures = LPH_JIT_MAX(function()",
 );
+assert.equal([...namedUpvalueRepair.matchAll(/\{\}/g)].length, 1,
+  "each newly encountered closure must allocate only its name-index table");
 assert.match(trustedPublicClosureVerifier, /local upvalueScans = \{\}/);
 assert.equal(
   [...trustedPublicClosureVerifier.matchAll(/restoreNamedUpvalue\([\s\S]*?,\s*upvalueScans\s*\)/g)].length,
@@ -5031,23 +5033,63 @@ const upvalueScanVector = `
   local function LPH_JIT_MAX(fn) return fn end
   local Trusted = { type = type, pcall = pcall, debug = {} }
   local findings, reads, stripped, failedIndex, repairMode = {}, 0, false, nil, nil
+  local trace = {}
   local function reportTamper(context, detail)
     findings[#findings + 1] = context .. ':' .. detail
+    trace[#trace + 1] = 'report:' .. context .. ':' .. detail
   end
   local function readCell(fn, index)
     reads = reads + 1
+    trace[#trace + 1] = 'read:' .. index
     if index == failedIndex then error('unreadable cell') end
     local name, value = debug.getupvalue(fn, index)
     if stripped and name then name = '(upvalue)' end
     return name, value
   end
   local function writeCell(fn, index, value)
+    trace[#trace + 1] = 'write:' .. index
     if repairMode == 'throw' then error('unwritable cell') end
     if repairMode == 'noop' then return end
     return debug.setupvalue(fn, index, value)
   end
   Trusted.debug.getupvalue, Trusted.debug.setupvalue = readCell, writeCell
   ${namedUpvalueRepair}
+
+  -- Exact previous two-level representation, kept independent of the production source.
+  local function twoLevelRepair(fn, functionName, targetName, expectedValue, scans)
+    if Trusted.type(Trusted.debug.getupvalue) ~= 'function' then return true end
+    if Trusted.type(fn) ~= 'function' then return false end
+    local scan = scans[fn]
+    if not scan then
+      scan = { indices = {}, nextIndex = 1 }
+      scans[fn] = scan
+    end
+    local knownIndex = scan.indices[targetName]
+    for i = knownIndex or scan.nextIndex, knownIndex or 30 do
+      local readOk, name, value = Trusted.pcall(Trusted.debug.getupvalue, fn, i)
+      if not readOk then return false end
+      if knownIndex and name ~= targetName then return false end
+      if not name then
+        scan.nextIndex = 31
+        return true
+      end
+      if not knownIndex then
+        if scan.indices[name] == nil then scan.indices[name] = i end
+        scan.nextIndex = i + 1
+      end
+      if name == targetName then
+        if value ~= expectedValue then
+          if reportTamper then reportTamper('closure-upvalue', functionName .. '.' .. targetName) end
+          if Trusted.type(Trusted.debug.setupvalue) ~= 'function' then return false end
+          local repairOk = Trusted.pcall(Trusted.debug.setupvalue, fn, i, expectedValue)
+          local verifyOk, verifyName, verifyValue = Trusted.pcall(Trusted.debug.getupvalue, fn, i)
+          return repairOk and verifyOk and verifyName == targetName and verifyValue == expectedValue
+        end
+        return true
+      end
+    end
+    return true
+  end
 
   -- Original implementation, retained as the behavior oracle.
   local function referenceRepair(fn, functionName, targetName, expectedValue)
@@ -5093,7 +5135,7 @@ const upvalueScanVector = `
         local function run(repair)
           local fn, scans, verdicts = fixture(count), {}, {}
           if tamper then for i = 1, count do debug.setupvalue(fn, i, 'tampered') end end
-          findings, reads = {}, 0
+          findings, reads, trace = {}, 0, {}
           for _, i in ipairs(targets) do
             verdicts[#verdicts + 1] = tostring(repair(fn, 'fixture', 'v' .. i, expected(i), scans))
           end
@@ -5101,12 +5143,15 @@ const upvalueScanVector = `
             local _, value = debug.getupvalue(fn, i)
             verdicts[#verdicts + 1] = tostring(value)
           end
-          return table.concat(verdicts, ','), table.concat(findings, ','), reads
+          return table.concat(verdicts, ','), table.concat(findings, ','), reads, table.concat(trace, ',')
         end
         local oldValues, oldFindings, oldReads = run(referenceRepair)
-        local newValues, newFindings, newReads = run(restoreNamedUpvalue)
+        local priorValues, priorFindings, priorReads, priorTrace = run(twoLevelRepair)
+        local newValues, newFindings, newReads, newTrace = run(restoreNamedUpvalue)
         assert(oldValues == newValues and oldFindings == newFindings, 'repair behavior changed')
         assert(newReads <= oldReads, 'search increased primitive calls')
+        assert(priorValues == newValues and priorFindings == newFindings
+          and priorReads == newReads and priorTrace == newTrace, 'table layout changed live operations')
         checked = checked + 1
       end
     end
@@ -5161,7 +5206,98 @@ const upvalueScanVector = `
   reads = 0
   for i = 1, 8 do assert(referenceRepair(fn, 'fixture', 'v' .. i, expected(i))) end
   assert(optimizedReads == 13 and reads == 104, 'one scan must replace eight identical scans')
-  return 'PASS (' .. checked .. ' equivalence cases; stripped fixture reads ' .. reads .. ' -> ' .. optimizedReads .. ')'
+  local referenceReads = reads
+
+  -- Native boundary variants include hostile names without reserving a key in their index map.
+  local shapeCases = 0
+  local savedReport = reportTamper
+  for _, firstName in ipairs({ 'nextIndex', 'indices', '', 0, 1, true, false, {},
+      function() end, coroutine.create(function() end), 0 / 0, 'function-key' }) do
+    for _, readMode in ipairs({ 'normal', 'stripped', 'duplicate', 'throw', 'throw-nil', 'missing', 'replace' }) do
+      for _, writeMode in ipairs({ 'normal', 'throw', 'noop', 'missing' }) do
+        for _, mutation in ipairs({ 'none', 'rename', 'report' }) do
+          local function run(repair)
+            local a, b, registry, events = fixture(7), fixture(7), {}, {}
+            local names = { firstName == 'function-key' and a or firstName,
+              'wanted', 'nextIndex', 'indices', 'duplicate', 'duplicate', '' }
+            local cells = { [a] = { false, false, 3, 4, 5, 6, 7 }, [b] = { false, false, 3, 4, 5, 6, 7 } }
+            local function read(f, i)
+              events[#events + 1] = 'read:' .. (f == a and 'a' or 'b') .. ':' .. i
+              if i == 2 and readMode == 'throw' then error('read failure') end
+              if i == 2 and readMode == 'throw-nil' then error(nil) end
+              local name = names[i]
+              if name and readMode == 'stripped' then name = '(upvalue)' end
+              if name and readMode == 'duplicate' then name = 'duplicate' end
+              return name, cells[f][i]
+            end
+            Trusted.debug.getupvalue = readMode ~= 'missing' and function(f, i)
+              if readMode == 'replace' and i == 1 then
+                Trusted.debug.getupvalue = function(g, j)
+                  events[#events + 1] = 'replacement'
+                  return read(g, j)
+                end
+              end
+              return read(f, i)
+            end or nil
+            Trusted.debug.setupvalue = writeMode ~= 'missing' and function(f, i, value)
+              events[#events + 1] = 'write:' .. (f == a and 'a' or 'b') .. ':' .. i
+              if writeMode == 'throw' then error('write failure') end
+              if writeMode ~= 'noop' then cells[f][i] = value end
+            end or nil
+            reportTamper = function(context, detail)
+              events[#events + 1] = 'report:' .. context .. ':' .. detail
+              if mutation == 'report' then cells[a][3] = 'callback tamper' end
+            end
+            local function call(f, name, value, scans)
+              local result = table.pack(pcall(repair, f, 'fixture', name, value, scans or registry))
+              local valueText = tostring(result[2]):gsub('^.-:%d+: ', '')
+              events[#events + 1] = 'return:' .. tostring(result[1]) .. ':' .. result.n .. ':' .. valueText
+            end
+            call(a, 'wanted', false)
+            cells[a][2] = 'later tamper'
+            call(a, 'wanted', false)
+            call(a, 'indices', 4)
+            call(a, 'nextIndex', 3)
+            call(b, 'wanted', false)
+            if mutation == 'rename' then names[2] = 'renamed' end
+            call(a, 'wanted', false)
+            call(a, 'duplicate', 5)
+            call(a, '', 7)
+            call(a, 'absent', nil)
+            cells[a][2] = 'next tick tamper'
+            call(a, 'wanted', false, {})
+            call(nil, 'wanted', false)
+            for _, f in ipairs({ a, b }) do
+              for i = 1, 7 do events[#events + 1] = 'value:' .. tostring(cells[f][i]) end
+            end
+            return table.concat(events, ',')
+          end
+          assert(run(twoLevelRepair) == run(restoreNamedUpvalue), 'name/callback/error trace changed')
+          shapeCases = shapeCases + 1
+        end
+      end
+    end
+  end
+  reportTamper, Trusted.debug.getupvalue, Trusted.debug.setupvalue = savedReport, readCell, writeCell
+  stripped = false
+  local function tableCount(repair)
+    local registry, seen, count = {}, {}, 0
+    for _, fields in ipairs({ 8, 5, 2, 1 }) do
+      local closure = fixture(12)
+      for i = 1, fields do assert(repair(closure, 'fixture', 'v' .. i, expected(i), registry)) end
+    end
+    local function visit(value)
+      if type(value) ~= 'table' or seen[value] then return end
+      seen[value], count = true, count + 1
+      for k, v in next, value do visit(k); visit(v) end
+    end
+    visit(registry)
+    return count
+  end
+  assert(tableCount(twoLevelRepair) == 9 and tableCount(restoreNamedUpvalue) == 5,
+    'four closures must retain only one name-index table each plus the pass registry')
+  return 'PASS (' .. checked .. ' real closure cases; ' .. shapeCases .. ' exact shape traces; tables 9 -> 5; stripped reads '
+    .. referenceReads .. ' -> ' .. optimizedReads .. ')'
 `;
 assert.equal(lauxlib.luaL_loadstring(upvalueScanVm, to_luastring(upvalueScanVector)), lua.LUA_OK,
   "named-upvalue search vector must compile");

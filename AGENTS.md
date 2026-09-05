@@ -1601,7 +1601,9 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       `verifyTrustedPublicClosures` und `restoreNamedUpvalue` bleiben ebenfalls per `LPH_JIT_MAX`
       virtualisiert. Ihre Namenssuche teilt sich nur innerhalb eines synchronen Prüfdurchlaufs
       einen Index pro Closure; Werte werden frisch gelesen, der Index verfällt vor dem nächsten
-      Tick. Prüftakte, Reparaturen und die positionsgebundenen Callback-Prüfungen bleiben erhalten.
+      Tick. Pro Closure entsteht nur eine Indextabelle; ihre Suchposition liegt getrennt von
+      den Upvalue-Namen in der passlokalen Registry. Prüftakte, Reparaturen und die
+      positionsgebundenen Callback-Prüfungen bleiben erhalten.
       Der Gameplay-Cycle-Fence vergleicht die drei frisch gelesenen Kapseln ohne zusätzliche
       Vergleichs-Closure. Reihenfolge und Wiederholung der Vergleiche bleiben unverändert,
       einschließlich fehlerhafter Werte mit zustandsabhängigem `__eq`.
@@ -1627,7 +1629,9 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       außerhalb des Gates stehen).
       Bei aktiven Scopes lesen Begin/End den vorhandenen Native-Cache direkt; auch ein fehlendes
       Native-Paar bleibt als `false` gecacht. Tiefenzähler, Coroutine-Zuordnung und End-Latch ändern
-      sich nicht. Die installierte `shared.lua` ersetzt Zeichen beim
+      sich nicht. Die fünf Diagnose-`record`-Aufrufe für Heartbeat/Live-State prüfen den
+      Native-Watch-Schalter bereits am Aufrufort; Scope-End und der Heartbeat-Abschlusszeitpunkt
+      bleiben davon unabhängig. Die installierte `shared.lua` ersetzt Zeichen beim
       Event-Tokenisieren ebenfalls mit einer `gsub`-Ersetzungstabelle statt einer Lua-Byte-Schleife;
       das Datenformat bleibt bytegleich und die Funktion liefert weiterhin genau einen Wert.
       Der Legacy-Report-Wrapper hat wie `enabled` einen Agreement-Fastpath über seine fünf

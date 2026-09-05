@@ -8544,7 +8544,7 @@ local function ensureHeartbeatThreadStarted()
                     end
                 end
                 if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:config)
-                Trusted.clientProfiler.record('heartbeat-config', configProfileStartedAt)
+                if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('heartbeat-config', configProfileStartedAt) end
                 local plaintext = 'v9|' .. Trusted.table.concat({
                     sessionToken,
                     transportSessionId,
@@ -8583,12 +8583,12 @@ local function ensureHeartbeatThreadStarted()
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:mac') end -- DEBUG-PROFILERSCOPE
                 local tag = bytesToHex(poly1305Mac(plaintext, key))
                 if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:mac)
-                Trusted.clientProfiler.record('heartbeat-mac', macProfileStartedAt)
+                if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('heartbeat-mac', macProfileStartedAt) end
                 local sendProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:send') end -- DEBUG-PROFILERSCOPE
                 Trusted.pcall(zumserver, 'machmaldieseseinedingoderso', plaintext, tag)
                 if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:send)
-                Trusted.clientProfiler.record('heartbeat-send', sendProfileStartedAt)
+                if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('heartbeat-send', sendProfileStartedAt) end
 
                 -- Used one-time keys can never authenticate a future counter or a replay. Compact
                 -- in bounded chunks so multi-day sessions do not retain tens of thousands of dead
@@ -8608,7 +8608,7 @@ local function ensureHeartbeatThreadStarted()
             -- reads as a slightly longer heartbeat interval, not a replay/desync - see
             -- HEARTBEAT_FIRST_MISS_GRACE_MS/the miss-check thread in server.lua for what happens if
             -- this genuinely never recovers.
-            Trusted.clientProfiler.record('heartbeat', profileStartedAt)
+            if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('heartbeat', profileStartedAt) end
             Trusted.lastHeartbeatCompletedAt = readClientTimer()
             if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
             Trusted.Citizen.Wait(HEARTBEAT_SEND_INTERVAL_MS)
@@ -9600,7 +9600,7 @@ threadRuntime.create(function()
                     for index = remaining + 1, pendingCount do pendingLiveStateDevLogs[index] = nil end
                 end
             end)
-            Trusted.clientProfiler.record('live-state', profileStartedAt)
+            if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('live-state', profileStartedAt) end
             if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
         end
     end
@@ -9856,22 +9856,24 @@ local restoreNamedUpvalue = LPH_JIT_MAX(function(fn, functionName, targetName, e
     if Trusted.type(fn) ~= 'function' then return false end
     local scan = scans[fn]
     if not scan then
-        scan = { indices = {}, nextIndex = 1 }
+        -- Function keys hold name indices; table keys hold their next unread index.
+        scan = {}
+        scans[scan] = 1
         scans[fn] = scan
     end
-    local knownIndex = scan.indices[targetName]
-    for i = knownIndex or scan.nextIndex, knownIndex or 30 do
+    local knownIndex = scan[targetName]
+    for i = knownIndex or scans[scan], knownIndex or 30 do
         local readOk, name, value = Trusted.pcall(Trusted.debug.getupvalue, fn, i)
         if not readOk then return false end
         if knownIndex and name ~= targetName then return false end
         if not name then
-            scan.nextIndex = 31
+            scans[scan] = 31
             return true
         end
         if not knownIndex then
             -- Keep the first occurrence, matching the original per-name search.
-            if scan.indices[name] == nil then scan.indices[name] = i end
-            scan.nextIndex = i + 1
+            if scan[name] == nil then scan[name] = i end
+            scans[scan] = i + 1
         end
         if name == targetName then
             if value ~= expectedValue then
