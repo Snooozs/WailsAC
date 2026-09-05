@@ -908,6 +908,8 @@ const vehicleBody = vehicleSource("                    do\n                     
   "                    if inVehicle then");
 const vehicleNative = vehicleSource("    local native = LPH_JIT_MAX(function(name, fallback, ...)",
   "    -- These side-effect natives");
+const vehicleGate = vehicleSource("                    local inVehicle = ",
+  "                    local vehicleSpeed =", client.indexOf(vehiclePrefix));
 const vehicleSuffix = vehicleSource("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then",
   "\n\n    -- Adaptive poll rate.", client.indexOf(vehicleBody));
 const vehicleVector = `
@@ -932,15 +934,17 @@ local function report(name, reason)
   reports[#reports + 1] = reason:find('Top Speed', 1, true) and 'Top Speed' or 'Acceleration'
   return input.accepted ~= false
 end
-local fields = { IsVehicleRocketBoostActive = 'boost', GetEntityModel = 'model', GetEntityPitch = 'pitch',
+local fields = { IsPedInAnyVehicle = 'inVehicle', GetVehiclePedIsIn = 'vehicle',
+  IsVehicleRocketBoostActive = 'boost', GetEntityModel = 'model', GetEntityPitch = 'pitch',
   GetPedInVehicleSeat = 'driver', IsEntityDead = 'dead', IsThisModelACar = 'car', IsThisModelABike = 'bike',
   IsVehicleOnAllWheels = 'wheels', HasEntityCollidedWithAnything = 'collision', GetEntitySpeed = 'speed',
   GetVehicleModelEstimatedMaxSpeed = 'max', GetGameTimer = 'now' }
 local protectedDynamicFunctions = {}
 ${vehicleNative}
 ${vehiclePrefix}
-  local ped, vehicle, inVehicle = input.ped, input.vehicle, input.inVehicle
+  local ped = input.ped
   if input.early then return end
+  ${vehicleGate}
   ${vehicleBody}
   if input.throw then error('worker fault') end
 ${vehicleSuffix}
@@ -985,8 +989,29 @@ fresh(); step({speed = 100, boost = true}); assert(step({speed = 100}) == 0)
 assert(step({speed = 100}) == 0, 'rocket coast preserves top-speed exemption')
 count, why = step({speed = 116}); assert(count == 1 and why == 'Acceleration')
 step({speed = 80}); count, why = step({speed = 100}); assert(count == 1 and why == 'Top Speed')
+for _, watch in ipairs({false, true}) do
+  for _, inVehicle in ipairs({true, 1}) do
+    for _, wheels in ipairs({true, 1}) do
+      fresh()
+      assert(step({watch = watch, inVehicle = inVehicle, wheels = wheels, car = 1, speed = 100}) == 0)
+      assert(step({watch = watch, inVehicle = inVehicle, wheels = wheels, car = 1, speed = 100}) == 1,
+        'positive native integers must reach the vehicle report')
+      fresh()
+      step({watch = watch, inVehicle = inVehicle, wheels = wheels, car = false, bike = 1, speed = 20})
+      assert(step({watch = watch, inVehicle = inVehicle, wheels = wheels, car = false, bike = 1, speed = 36}) == 1,
+        'positive native integers must reach the acceleration report')
+    end
+  end
+  fresh(); step({watch = watch, speed = 100, boost = 1})
+  assert(step({watch = watch, speed = 100}) == 0)
+  assert(step({watch = watch, speed = 100}) == 0, 'integer rocket boost must preserve the coast exemption')
+  assert(step({watch = watch, speed = 116}) == 1, 'rocket coast still checks acceleration')
+end
 for _, invalid in ipairs({ {driver = 2}, {dead = true}, {car = false}, {wheels = false},
-  {collision = true}, {pitch = 5.0}, {pitch = -5.0}, {vehicle = 0}, {enabled = false}, {early = true},
+  {collision = true}, {pitch = 5.0}, {pitch = -5.0}, {vehicle = 0}, {inVehicle = false},
+  {nilResult = 'IsPedInAnyVehicle'}, {failure = 'IsPedInAnyVehicle'}, {missing = 'IsPedInAnyVehicle'},
+  {nilResult = 'IsVehicleOnAllWheels'}, {failure = 'IsVehicleOnAllWheels'}, {missing = 'IsVehicleOnAllWheels'},
+  {enabled = false}, {early = true},
   {speed = 0/0}, {speed = math.huge}, {speed = -1}, {max = 0/0}, {max = math.huge}, {now = 0/0},
   {failure = 'GetEntitySpeed'}, {failure = 'GetVehicleModelEstimatedMaxSpeed'}, {failure = 'GetGameTimer'},
   {failure = 'IsVehicleRocketBoostActive'}, {failure = 'GetEntityPitch'} }) do
@@ -1065,7 +1090,10 @@ for _, watch in ipairs({false, true}) do
       assert(#logs == 0, 'disabled diagnostics must not emit')
     end
     if sample.vehicle == 0 or sample.enabled == false then
-      assert(#calls == 0, 'disabled/vehicle-zero must not add diagnostic measurements')
+      for _, call in ipairs(calls) do
+        assert(call:match('^IsPedInAnyVehicle:') or call:match('^GetVehiclePedIsIn:'),
+          'disabled/vehicle-zero must not add diagnostic measurements beyond the shared gate')
+      end
     end
   end
 end

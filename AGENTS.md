@@ -893,6 +893,8 @@ deployed/getestet.
 - `AntiVehicleModifications` ersetzt die drei alten Speed-/Handling-Schalter. Der vorhandene
   `legacyMain`-Worker prüft den vom Owner gelieferten Geschwindigkeits-/Beschleunigungsvergleich
   im 950–1050ms-Takt, mit dessen Rocket-Boost-, Fahrzeugtyp-, Fahrer-, Kollisions- und Pitch-Filtern.
+  Fahrzeugstatus, Bodenkontakt und Rocket-Boost akzeptieren positive Native-BOOLs auch als Zahl
+  `1`; der gemeinsame `inVehicle`-Wert wird dafür in einen echten Lua-Boolean umgewandelt.
   Der Sample-Kontext bleibt privat; Ped-/Policy-Wechsel, ungültige Messungen und Workerfehler
   unterbrechen die Messbaseline. Persistente Installer-Freigaben bleiben serverautoritativ und
   fahrzeuggebunden; kurze Fahrzeug-Aktionsfenster bleiben erhalten. Client-Beobachtungen erzeugen

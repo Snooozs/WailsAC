@@ -14571,7 +14571,7 @@ end)
                         end
                     end
 
-                    local inVehicle = native('IsPedInAnyVehicle', false, ped, false) == true
+                    local inVehicle = not not native('IsPedInAnyVehicle', false, ped, false)
 
                     local vehicle = inVehicle and native('GetVehiclePedIsIn', 0, ped, false) or 0
                     local vehicleSpeed = vehicle ~= 0 and native('GetEntitySpeed', 0.0, vehicle) or 0.0
@@ -15868,7 +15868,7 @@ end)
                             local boostActive = native('IsVehicleRocketBoostActive', nil, vehicle)
                             local model = native('GetEntityModel', 0, vehicle)
                             local pitch = native('GetEntityPitch', nil, vehicle)
-                            if boostActive == true then
+                            if boostActive then
                                 sample.boostVehicle = vehicle
                                 sample.lastVehicle = 0
                             elseif boostActive == false
@@ -15876,7 +15876,7 @@ end)
                                 and native('IsEntityDead', true, ped) == false
                                 and (native('IsThisModelACar', false, model)
                                     or native('IsThisModelABike', false, model))
-                                and native('IsVehicleOnAllWheels', false, vehicle) == true
+                                and native('IsVehicleOnAllWheels', false, vehicle)
                                 and native('HasEntityCollidedWithAnything', true, vehicle) == false
                                 and Trusted.type(pitch) == 'number' and Trusted.math.abs(pitch) < 5.0
                             then
