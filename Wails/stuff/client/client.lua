@@ -2951,9 +2951,9 @@ local function verifySecurityCoroutineContext(context)
         return false
     end
 
-    clearWeakExecutionAnomaly(context, 'coroutine-prerequisite')
-    clearWeakExecutionAnomaly(context, 'coroutine-running')
-    clearWeakExecutionAnomaly(context, 'coroutine-status')
+    weakExecutionAnomalies[context .. ':' .. 'coroutine-prerequisite'] = nil
+    weakExecutionAnomalies[context .. ':' .. 'coroutine-running'] = nil
+    weakExecutionAnomalies[context .. ':' .. 'coroutine-status'] = nil
     return true
 end
 

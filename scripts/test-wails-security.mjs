@@ -4849,10 +4849,111 @@ for (const rejectedContext of [
     `${rejectedContext} must immediately return false so its caller cannot advance a liveness pulse`,
   );
 }
-assert.match(securityCoroutineContextBlock, /clearWeakExecutionAnomaly\(context, 'coroutine-status'\)\s*\n\s*return true/);
+assert.match(securityCoroutineContextBlock, /weakExecutionAnomalies\[context \.\. ':' \.\. 'coroutine-prerequisite'\] = nil\s*\n\s*weakExecutionAnomalies\[context \.\. ':' \.\. 'coroutine-running'\] = nil\s*\n\s*weakExecutionAnomalies\[context \.\. ':' \.\. 'coroutine-status'\] = nil\s*\n\s*return true/);
 assert.match(client, /verifySecurityCoroutineContext\('chunk-environment'\)/);
 assert.match(client, /verifyTrustedDebugReferences\(\)/);
 assert.match(client, /verifySecurityCoroutineContext\('wails-watchdog'\)/);
+
+const weakAnomalyHelpers = blockBetween(client, 'local WEAK_EXECUTION_ANOMALY_THRESHOLD = 3',
+  '-- This observes only the currently-running Wails security coroutine.');
+const securityContextSource = blockBetween(client, 'local function verifySecurityCoroutineContext(context)',
+  '-- Re-check the private debug roots');
+const contextResetPattern = /weakExecutionAnomalies\[context \.\. ':' \.\. '(coroutine-[^']+)'\] = nil/g;
+assert.equal([...securityContextSource.matchAll(contextResetPattern)].length, 3);
+const previousSecurityContext = securityContextSource
+  .replace(contextResetPattern, "clearWeakExecutionAnomaly(context, '$1')")
+  .replace('local function verifySecurityCoroutineContext', 'local function previousSecurityCoroutineContext');
+const contextResetVector = `
+  local function run(reference, fault, customContext, writeFault)
+    local events, reports, resets, writeCount, concatCount = {}, 0, 0, 0, 0
+    local mode = fault
+    local Trusted = { type = type, coroutine = {} }
+    Trusted.pcall = function(fn, ...)
+      events[#events + 1] = 'pcall'
+      local result = table.pack(pcall(fn, ...))
+      events[#events + 1] = 'pcall-result:' .. tostring(result[1]) .. ':' .. result.n
+      return table.unpack(result, 1, result.n)
+    end
+    local function reportTamper(context, detail)
+      reports = reports + 1
+      events[#events + 1] = 'report:' .. context .. ':' .. detail
+    end
+    ${weakAnomalyHelpers.replace('local function clearWeakExecutionAnomaly(context, key)',
+      'local function clearWeakExecutionAnomaly(context, key)\n    resets = resets + 1')}
+    setmetatable(weakExecutionAnomalies, { __newindex = function(t, k, v)
+      writeCount = writeCount + 1
+      events[#events + 1] = 'write:' .. k .. ':' .. tostring(v)
+      if writeCount == writeFault then error('write failure') end
+      rawset(t, k, v)
+    end })
+    local context = customContext and setmetatable({}, { __concat = function(left, right)
+      concatCount = concatCount + 1
+      events[#events + 1] = 'concat:' .. concatCount .. ':' .. right
+      return 'context' .. right
+    end }) or 'context'
+    ${securityContextSource}
+    ${previousSecurityContext}
+    local verify = reference and previousSecurityCoroutineContext or verifySecurityCoroutineContext
+    local function call(nextMode)
+      mode = nextMode
+      Trusted.coroutine.running = function()
+        events[#events + 1] = 'running'
+        if mode == 'running-error' then error('running failure') end
+        if mode == 'nil-thread' then return nil end
+        return 'thread', mode == 'main'
+      end
+      Trusted.coroutine.status = function(thread)
+        events[#events + 1] = 'status:' .. tostring(thread)
+        if mode == 'status-error' then error('status failure') end
+        if mode == 'nil-status' then return nil end
+        return mode == 'suspended' and 'suspended' or 'running'
+      end
+      if mode == 'missing-running' then Trusted.coroutine.running = nil end
+      if mode == 'false-running' then Trusted.coroutine.running = false end
+      if mode == 'missing-status' then Trusted.coroutine.status = nil end
+      local result = table.pack(pcall(verify, context))
+      local value = tostring(result[2]):gsub('^.-:%d+: ', '')
+      events[#events + 1] = 'return:' .. tostring(result[1]) .. ':' .. result.n .. ':' .. value
+    end
+    for i = 1, 3 do call(fault) end
+    for i = 1, 2 do call(fault) end
+    call('good')
+    call(fault)
+    call('good')
+    local state = {}
+    for k, v in next, weakExecutionAnomalies do state[#state + 1] = k .. ':' .. tostring(v) end
+    table.sort(state)
+    return table.concat(events, ','), table.concat(state, ','), reports, resets
+  end
+  local cases = 0
+  for _, fault in ipairs({ 'good', 'missing-running', 'false-running', 'missing-status', 'running-error',
+      'nil-thread', 'main', 'status-error', 'nil-status', 'suspended' }) do
+    for _, customContext in ipairs({ false, true }) do
+      for _, writeFault in ipairs({ 0, 2 }) do
+        local oldTrace, oldState, oldReports, oldResets = run(true, fault, customContext, writeFault)
+        local newTrace, newState, newReports, newResets = run(false, fault, customContext, writeFault)
+        assert(oldTrace == newTrace and oldState == newState and oldReports == newReports,
+          'context reset changed errors, calls, writes, concatenation or anomaly state')
+        assert(newResets == 0, 'healthy reset must not call the clear helper')
+        if writeFault == 0 then
+          assert(oldResets == (fault == 'good' and 24 or 6), 'healthy reset helper count changed')
+          assert(newReports == (fault == 'good' and 0 or 1), 'threshold or healthy reset changed')
+          assert(newState == '', 'healthy reset must clear every anomaly category')
+        end
+        cases = cases + 1
+      end
+    end
+  end
+  return 'PASS (' .. cases .. ' source-derived cases; healthy helper calls 3 -> 0)'
+`;
+const contextResetVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(contextResetVm);
+assert.equal(lauxlib.luaL_loadstring(contextResetVm, to_luastring(contextResetVector)), lua.LUA_OK,
+  'context-reset vector must compile');
+assert.equal(lua.lua_pcall(contextResetVm, 0, 1, 0), lua.LUA_OK,
+  to_jsstring(lua.lua_tostring(contextResetVm, -1)));
+console.log('Coroutine context reset (real Lua VM): ' + to_jsstring(lua.lua_tostring(contextResetVm, -1)));
+lua.lua_close(contextResetVm);
 
 // Server-to-client NetEvents may also be invoked locally. The init and dynamically registered
 // transport lanes must reject every caller except FiveM's reserved server source before parsing

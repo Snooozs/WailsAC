@@ -1612,6 +1612,8 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       direkt berechnet; Prüfumfang und Kadenz bleiben gleich. Worker-Source-Metadaten dienen
       nur der Fehlerdiagnose und werden erst im Fehlerpfad gelesen; die Referenzen stammen
       aus demselben Aufrufbeginn. Die laufenden Caller- und Herkunftsprüfungen bleiben frisch.
+      Die gesunde Coroutine-Kontextprüfung löscht ihre drei alten Anomalieeinträge direkt;
+      Fehlerpfade, aufeinanderfolgende Fehlbeobachtungen und Meldeschwelle bleiben unverändert.
       Der Gameplay-Roster erzeugt seine Capture-Closure nur bei einem fälligen Walk und greift
       direkt auf seine wiederverwendeten Snapshot-Slots zu. Die heißen Ledger-Operationen
       `record`/`active` dekodieren direkt; jede Kapsel behält ihren frischen `pcall`, die bisherige
@@ -1646,7 +1648,8 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       seinen privaten Observation-Eintrag erneut. Schlüssel, Zielspieler und Zeitgrenzen bleiben
       unverändert; ein fehlender Export verbraucht weiterhin keinen Drossel-Slot.
       Der Lua-Event-Authorizer übernimmt ausschließlich Status und erstes Ergebnis aus `pcall`
-      direkt; der eigentliche Event-Dispatch bewahrt weiterhin sämtliche Rückgabewerte.
+      direkt. Die RPC-Namensprüfung liest nur das erste Argument der privaten Argumenttabelle;
+      der eigentliche Event-Dispatch bewahrt weiterhin sämtliche Argumente und Rückgabewerte.
    4. **Offen und noch nicht gemessen: `LPH_JIT_MAX` auf Detection-Bodies.** Der Satz „Bodies
       bleiben voll virtualisiert und ohne JIT" wurde für `executorDetection` und `aimBot` in der
       Hälfte aufgeweicht, die seine eigene Begründung trägt — der genannte Grund ist, dass ein Body

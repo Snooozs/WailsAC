@@ -404,7 +404,7 @@ const luaEventAuthorizerResults = runLuaVector(`
   local function installedRpcName(name, ...)
     assert(name == 'framework:request')
     local args = table.pack(...)
-    assert(args.n == 3 and args[1] == 'payload' and args[2] == nil and args[3] == 7)
+    assert(args.n == 1 and args[1] == 'payload')
     return rpcName
   end
   local function acquireInstalledEventAuthorizer() return installedEventAuthorizer end
@@ -455,6 +455,150 @@ const luaEventAuthorizerResults = runLuaVector(`
   return checked, calls, packCalls
 `, 3);
 assert.deepEqual(luaEventAuthorizerResults, [17, 15, 0]);
+
+// RPC classification needs only arg 1; the real send wrappers must still preserve every argument.
+const rpcSource = sharedLua.replace(/\r\n/g, "\n");
+function rpcBlock(start, end) {
+  const first = rpcSource.indexOf(start);
+  const last = rpcSource.indexOf(end, first);
+  assert.ok(first >= 0 && last > first);
+  return rpcSource.slice(first, last);
+}
+const rpcValidator = rpcBlock("local function validEventName(eventName)", "\n-- Keep FiveM's bootstrap/control-plane");
+const rpcHelper = rpcBlock("local function installedRpcName(", "\nif isServer then");
+const rpcDispatch = rpcBlock("    local function authorizeInstalledServerEvent(", "\n    -- WaveShield's GenerateEventSignature.");
+const rpcWrappers = rpcBlock("    if type(originalTriggerServerEvent) == 'function' then", "\nend\n\nlocal persistentObservationNatives");
+assert.doesNotMatch(rpcSource, /\boriginalSelect\b/);
+assert.match(rpcHelper, /installedRpcName\(eventName, name\)/);
+assert.match(rpcDispatch, /installedRpcName\(eventName, packedArgs\[1\]\)/);
+const oldRpcHelper = rpcHelper.replace("installedRpcName(eventName, name)", "installedRpcName(eventName, ...)")
+  .replace("    if originalType(name)", "    local name = originalSelect(1, ...)\n    if originalType(name)");
+const oldRpcDispatch = rpcDispatch.replace("installedRpcName(eventName, packedArgs[1])",
+  "installedRpcName(eventName, originalTableUnpack(packedArgs, 1, packedArgs.n))");
+const rpcProjectionResults = runLuaVector(`
+  local originalType, originalStringLower, originalStringFind = type, string.lower, string.find
+  local originalPcall, originalError = pcall, error
+  ${rpcValidator}
+  local function build(helperVersion)
+    return function(event, payload, latent, tokenized, mode)
+      local originalTableUnpack, originalSelect, originalTablePack
+      local unpackCalls, selectCalls, bridgeCalls, sends, probes, packs = 0, 0, 0, 0, 0, {}
+      originalTableUnpack = function(...) unpackCalls = unpackCalls + 1; return table.unpack(...) end
+      originalSelect = function(...) selectCalls = selectCalls + 1; return select(...) end
+      originalTablePack = function(...) local t = table.pack(...); packs[#packs + 1] = t; return t end
+      local caller = { file = 'client/main.lua', line = 17 }
+      local expectedRpc = event.rpc and payload.valid and payload.args[1] or ''
+      local bridge = function(...)
+        bridgeCalls = bridgeCalls + 1
+        local args = table.pack(...)
+        assert(args.n == 4 and args[1] == event.name and args[2] == caller.file
+          and args[3] == caller.line and args[4] == expectedRpc, 'exact bridge arguments')
+        if mode == 'error' then error('stale bridge', 0) end
+        if mode == 'deny' then return false, true end
+        if mode == 'pending' then return 'pending', false end
+        return true, nil, false
+      end
+      local installedEventAuthorizer = mode ~= 'missing' and bridge or nil
+      local lastInstalledEventAuthorizerProbeAt = 99
+      local function acquireInstalledEventAuthorizer() probes = probes + 1; return installedEventAuthorizer end
+      local function rawSend(...)
+        sends = sends + 1
+        local args, prefix = table.pack(...), 1
+        assert(args[1] == (tokenized and 'token:' .. event.name or event.name), 'routing name')
+        if latent then prefix = prefix + 1; assert(args[prefix] == 12345, 'latent bps') end
+        if tokenized then prefix = prefix + 1; assert(args[prefix] == 'signature', 'routing signature') end
+        assert(args.n == prefix + payload.args.n, 'all event arguments, including trailing nils')
+        for i = 1, payload.args.n do assert(args[prefix + i] == payload.args[i], 'event argument identity') end
+        if mode == 'send-error' then error('native send failed', 0) end
+        return nil, false, 'tail', nil
+      end
+      local originalTriggerServerEvent, originalTriggerLatentServerEvent = rawSend, rawSend
+      local wailsRuntimeExportsReady = true
+      local function wailsRuntimeBootstrapPending() return false end
+      local function isIgnoredEvent() return false end
+      local function managedCallerInfo() return caller end
+      local function refreshEventSubstitution() end
+      local function eventTokenizationReady() return tokenized end
+      local function convertEvent(name) return 'token:' .. name end
+      local TriggerServerEvent, TriggerLatentServerEvent
+      if helperVersion == 'old' then
+        ${oldRpcHelper}
+        ${oldRpcDispatch}
+        generateRoutingSignature = function() return 'signature' end
+        ${rpcWrappers}
+      else
+        ${rpcHelper}
+        ${rpcDispatch}
+        generateRoutingSignature = function() return 'signature' end
+        ${rpcWrappers}
+      end
+      local result
+      if latent then
+        result = table.pack(pcall(TriggerLatentServerEvent, event.name, 12345,
+          table.unpack(payload.args, 1, payload.args.n)))
+      else
+        result = table.pack(pcall(TriggerServerEvent, event.name, table.unpack(payload.args, 1, payload.args.n)))
+      end
+      assert(packs[1] ~= payload.args and getmetatable(packs[1]) == nil and packs[1].n == payload.args.n)
+      for i = 1, payload.args.n do assert(packs[1][i] == payload.args[i], 'fresh private packed arguments') end
+      local valid = event.valid and (not event.rpc or payload.valid)
+      local sent = valid and mode ~= 'deny'
+      assert(probes == (valid and 1 or 0) and bridgeCalls == (valid and mode ~= 'missing' and 1 or 0))
+      assert(sends == (sent and 1 or 0))
+      assert(unpackCalls == (sent and (mode == 'send-error' and 1 or 2) or 0)
+        + (helperVersion == 'old' and event.valid and 1 or 0), 'unpack only the actual event and its returns')
+      assert(selectCalls == (helperVersion == 'old' and event.valid and event.rpc and 1 or 0))
+      if valid and mode == 'error' then
+        assert(installedEventAuthorizer == nil and lastInstalledEventAuthorizerProbeAt == nil)
+      else
+        assert(installedEventAuthorizer == (mode ~= 'missing' and bridge or nil)
+          and lastInstalledEventAuthorizerProbeAt == 99)
+      end
+      if sent and mode == 'send-error' then
+        assert(result.n == 2 and result[1] == false and result[2] == 'native send failed')
+      elseif sent then
+        assert(result.n == 5 and result[1] == true and result[2] == nil
+          and result[3] == false and result[4] == 'tail' and result[5] == nil)
+      else
+        assert(result.n == 2 and result[1] == true and result[2] == nil)
+      end
+      return table.concat({ bridgeCalls, sends, probes, result.n, tostring(result[1]), tostring(result[2]) }, '|')
+    end
+  end
+  local old, new = build('old'), build('new')
+  local payloads = {
+    { args = table.pack(), valid = false }, { args = table.pack(nil, 'later', nil), valid = false },
+    { args = table.pack(false, 'later'), valid = false }, { args = table.pack(42), valid = false },
+    { args = table.pack({}), valid = false }, { args = table.pack(''), valid = false },
+    { args = table.pack('x'), valid = true }, { args = table.pack('rpc', nil, false, {}, nil), valid = true },
+    { args = table.pack(string.rep('x', 160)), valid = true },
+    { args = table.pack(string.rep('x', 161)), valid = false },
+    { args = table.pack('a' .. string.char(0) .. 'b'), valid = false },
+    { args = table.pack('a' .. string.char(10) .. 'b'), valid = false },
+    { args = table.pack('a' .. string.char(13) .. 'b'), valid = false },
+  }
+  local many = { 'rpc' }; for i = 2, 512 do if i % 3 ~= 0 then many[i] = i end end
+  payloads[#payloads + 1] = { args = table.pack(table.unpack(many, 1, 513)), valid = true }
+  local events = {
+    { name = 'esx:triggerServerCallback', rpc = true, valid = true },
+    { name = 'QBCORE:SERVER:TRIGGERCALLBACK', rpc = true, valid = true },
+    { name = 'ox_lib:validateCallback', rpc = true, valid = true },
+    { name = 'ordinary:event', valid = true }, { name = string.rep('x', 160), valid = true },
+    { name = string.rep('x', 161), valid = false }, { name = '', valid = false },
+    { name = 'bad' .. string.char(0), valid = false }, { name = false, valid = false }, { valid = false },
+  }
+  local cases = 0
+  for _, event in ipairs(events) do for _, payload in ipairs(payloads) do
+    for _, latent in ipairs({ false, true }) do for _, tokenized in ipairs({ false, true }) do
+      for _, mode in ipairs({ 'allow', 'deny', 'pending', 'error', 'missing', 'send-error' }) do
+        assert(new(event, payload, latent, tokenized, mode) == old(event, payload, latent, tokenized, mode))
+        cases = cases + 1
+      end
+    end end
+  end end
+  return cases
+`, 1);
+assert.deepEqual(rpcProjectionResults, [3360]);
 
 const clientloaderRuntimeResults = runLuaVector(`
   local handlers, threads = {}, {}

@@ -28,7 +28,6 @@ local originalStringLower = string.lower
 local originalMathFloor = math.floor
 local originalTablePack = table.pack
 local originalTableUnpack = table.unpack
-local originalSelect = select
 local originalGetGameTimer = GetGameTimer
 local originalCreateThread = CreateThread
 local originalWait = Wait
@@ -454,14 +453,13 @@ end
 -- Framework callback systems multiplex many business actions over one Cfx event. Bind the
 -- concrete callback name as a route discriminator; authorizing esx:triggerServerCallback alone
 -- must never authorize every ESX callback. Unknown transports remain ordinary events.
-local function installedRpcName(eventName, ...)
+local function installedRpcName(eventName, name)
     if not validEventName(eventName) then return nil end
     local normalized = originalStringLower(eventName)
     local isRpcTransport = normalized == 'esx:triggerservercallback'
         or normalized == 'qbcore:server:triggercallback'
         or normalized == 'ox_lib:validatecallback'
     if not isRpcTransport then return nil end
-    local name = originalSelect(1, ...)
     if originalType(name) ~= 'string' or #name < 1 or #name > 160
         or originalStringFind(name, '[%z\r\n]') ~= nil
     then
@@ -1108,7 +1106,7 @@ else
 
     local function authorizeInstalledServerEvent(eventName, caller, packedArgs)
         if not validEventName(eventName) then return false end
-        local rpcName = installedRpcName(eventName, originalTableUnpack(packedArgs, 1, packedArgs.n))
+        local rpcName = installedRpcName(eventName, packedArgs[1])
         if rpcName == false then return false end
         if type(caller) ~= 'table' then return false end
         local authorizer = acquireInstalledEventAuthorizer()
