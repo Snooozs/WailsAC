@@ -33,9 +33,11 @@ const banDateFormatter = new Intl.DateTimeFormat("en-GB", {
 export function StreamPlayerStats({
   licenseId,
   player,
+  boundary,
 }: {
   licenseId: string;
   player: StreamStatsTarget;
+  boundary?: HTMLElement | null;
 }) {
   const [open, setOpen] = useState(false);
   const stats = useLivePlayerStats(
@@ -70,7 +72,9 @@ export function StreamPlayerStats({
         side="bottom"
         align="end"
         sideOffset={6}
-        className="w-[30rem] max-w-[calc(100vw_-_2rem)] rounded-none border-border bg-background/80 p-3 backdrop-blur-md"
+        collisionBoundary={boundary ?? undefined}
+        collisionPadding={8}
+        className="@container max-h-(--available-height) w-[30rem] max-w-(--available-width) overflow-y-auto overscroll-contain rounded-none border-border bg-background/80 p-3 backdrop-blur-md *:shrink-0"
       >
         <PopoverHeader>
           <PopoverTitle className="truncate">{player.name}</PopoverTitle>
@@ -88,14 +92,14 @@ export function StreamPlayerStats({
           </p>
         ) : (
           <>
-            <div className="grid grid-cols-1 border sm:grid-cols-3">
-              <div className="border-b p-2 sm:border-b-0 sm:border-r">
+            <div className="grid grid-cols-1 border @[24rem]:grid-cols-3">
+              <div className="border-b p-2 @[24rem]:border-b-0 @[24rem]:border-r">
                 <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Global Wails bans</p>
                 <p className="mt-1 inline-flex min-w-8 items-center justify-center border px-2 py-1 text-lg font-semibold tabular-nums">
                   {stats.data.globalBanCount}
                 </p>
               </div>
-              <div className="border-b p-2 sm:border-b-0 sm:border-r">
+              <div className="border-b p-2 @[24rem]:border-b-0 @[24rem]:border-r">
                 <p className="text-[10px] uppercase tracking-wide text-muted-foreground">Playtime here</p>
                 <p className="mt-1 inline-flex items-center border px-2 py-1 text-lg font-semibold tabular-nums">
                   {formatPlaytime(Math.floor(stats.data.playTimeSeconds / 60))}
@@ -122,8 +126,8 @@ export function StreamPlayerStats({
               ) : (
                 <div className="max-h-40 divide-y overflow-y-auto border">
                   {stats.data.recentBans.map((ban, index) => (
-                    <div key={`${ban.bannedAt}:${index}`} className="flex items-start justify-between gap-2 p-2 text-xs">
-                      <span className="min-w-0 break-words">{ban.reason}</span>
+                    <div key={`${ban.bannedAt}:${index}`} className="flex flex-col items-start justify-between gap-2 p-2 text-xs @[24rem]:flex-row">
+                      <span className="min-w-0 max-w-full break-words">{ban.reason}</span>
                       <span
                         className={
                           ban.active

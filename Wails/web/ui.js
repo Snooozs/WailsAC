@@ -753,7 +753,7 @@
     }
 
     senderEl.textContent = `Server Admin (${normalizedSender(next.sender)}) has sent you a Message`;
-    messageEl.textContent = `\u201c${next.message}\u201d`;
+    messageEl.textContent = next.message;
     messageEl.dataset.long = next.message.length > 56 ? '1' : '0';
 
     card.className = 'wam';

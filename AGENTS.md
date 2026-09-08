@@ -326,6 +326,9 @@ Panel/
   Der letzte NUI-Viewer plant eine serialisierte Idle-Freigabe mit erneuter Prüfung der aktiven
   und anlaufenden Streams, statt die Capture-Quelle unnötig auf 720p umzubauen.
 
+  Das Fragezeichen-Popover begrenzt Position und Größe auf die jeweilige Stream-Karte;
+  bei wenig Platz ordnen sich die Statistiken untereinander an und der Inhalt ist scrollbar.
+
 **Payments (Heleket, nicht Stripe):** Shop (`/dashboard/shop`) und API-Key-Upgrades laufen über
 Heleket, einen Krypto-only-Payment-Gateway – bewusste Entscheidung gegen Stripe/generische
 Anbieter (alte Vorgabe des Nutzers). `apps/server/src/lib/heleket.ts` übernimmt Signing
@@ -353,7 +356,8 @@ Spieler, bevor `server.lua` handelt; eine alte Browserkarte kann nach Wiederverw
 numerischen FiveM-ID kein neues Ziel treffen. `player:message` liefert höchstens 300 Zeichen über
 die verschlüsselte, spielergebundene S2C-Control-Session an genau diesen Client. `client.lua`
 validiert Absender und Text erneut und reicht beides ausschließlich an die lokale NUI weiter;
-`web/ui.js` zeigt die Figma-basierte Wails-Nachrichtenkarte drei Sekunden lang an. Es gibt weder
+`web/ui.js` zeigt die Figma-basierte Wails-Nachrichtenkarte drei Sekunden lang an, ohne zusätzliche
+Anführungszeichen um den Nachrichtentext. Es gibt weder
 `chat:addMessage` noch einen `-1`-/Server-Broadcast.
 
 **Ban-/Kick-Notify für ACE-Admins:** Jeder durch `reportAndBanPlayer` tatsächlich vollzogene Ban,
