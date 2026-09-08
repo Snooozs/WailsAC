@@ -307,6 +307,33 @@ console.log(
     + `PASS (${oracleChecked} lengths x2, every block boundary 0-80 plus heartbeat sizes)`,
 );
 
+// Reuse the same loaded MAC closures across alternating keys and odd/even block counts.
+// The block scratch buffers must stay local to a call, including zero/maximal carry cases.
+const scratchCases = [];
+for (const byte of [0, 255, 85]) {
+  for (const length of [0, 1, 15, 16, 17, 32, 33, 450, 512, 513, 2048]) {
+    const key = Buffer.alloc(32, byte);
+    const message = Buffer.alloc(length, 255 - byte);
+    scratchCases.push(`{ ${luaStringLiteral(message)}, ${luaStringLiteral(key)}, ${luaStringLiteral(poly1305Reference(message, key))} }`);
+  }
+}
+for (const source of [clientPolyBlock, serverPolyAndLookup]) {
+  assert.equal(runLua(`
+    local function LPH_NO_VIRTUALIZE(fn) return fn end
+    local Trusted = { string = string, math = math, table = table }
+    ${source}
+    local cases = { ${scratchCases.join(",")} }
+    for pass = 1, 2 do
+      for index = 1, #cases do
+        local case = cases[pass == 1 and index or (#cases - index + 1)]
+        assert(poly1305Mac(case[1], case[2]) == case[3], 'scratch reuse case ' .. index)
+      end
+    end
+    return 'ok'
+  `), "ok");
+}
+console.log("Poly1305 scratch reuse: PASS (both runtimes, alternating keys/lengths, zero/maximal carries)");
+
 // --- Part 3: heartbeatKeyForCounter position-based indexing (server.lua, new logic) ----------
 
 function callHeartbeatKeyForCounter(batchKeysHex, startCounter, counter) {

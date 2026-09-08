@@ -9854,17 +9854,20 @@ local polyLimbsToBytes16 = LPH_NO_VIRTUALIZE(function(limbs)
         bitBuffer = bitBuffer + limbs[i] * (2 ^ bitCount)
         bitCount = bitCount + POLY_LIMB_BITS
         while bitCount >= 8 and byteIndex <= 16 do
-            bytes[byteIndex] = string.char(bitBuffer % 256)
+            bytes[byteIndex] = bitBuffer % 256
             bitBuffer = math.floor(bitBuffer / 256)
             bitCount = bitCount - 8
             byteIndex = byteIndex + 1
         end
     end
     while byteIndex <= 16 do
-        bytes[byteIndex] = string.char(0)
+        bytes[byteIndex] = 0
         byteIndex = byteIndex + 1
     end
-    return table.concat(bytes)
+    return string.char(
+        bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
+        bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16]
+    )
 end)
 
 -- Same clamp, two C calls instead of thirty-four: one multi-return string.byte in, one
@@ -9932,7 +9935,7 @@ local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, d, out,
             idx = idx + 1
         end
     end
-    for i = 1, numLimbs do h[i] = out[i] end
+    return out
 end)
 
 local polyLimbsGE = LPH_NO_VIRTUALIZE(function(a, b)
@@ -9975,8 +9978,9 @@ local poly1305Mac = LPH_NO_VIRTUALIZE(function(msg, otk)
     while pos <= n do
         local last = pos + math.min(16, n - pos + 1) - 1
         polyBytesToLimbs(blockLimbs, msg, pos, last, true)
-        polyBlock(h, blockLimbs, scratchD, scratchOut,
-            r1, r2, r3, r4, r5, r6, r7, r8, r9, r10)
+        -- The next block overwrites every limb in the previous accumulator's buffer.
+        h, scratchOut = polyBlock(h, blockLimbs, scratchD, scratchOut,
+            r1, r2, r3, r4, r5, r6, r7, r8, r9, r10), h
         pos = last + 1
     end
 
