@@ -334,6 +334,57 @@ for (const source of [clientPolyBlock, serverPolyAndLookup]) {
 }
 console.log("Poly1305 scratch reuse: PASS (both runtimes, alternating keys/lengths, zero/maximal carries)");
 
+// Exercise every convolution term independently, including wrapped terms multiplied by five.
+// BigInt is independent of the Lua limb layout; poisoned scratch catches reads before writes.
+{
+  const modulus = (1n << 130n) - 5n;
+  const integer = limbs => limbs.reduce((value, limb, index) => value + (BigInt(limb) << BigInt(13 * index)), 0n);
+  const cases = [];
+  function addCase(h, block, r) {
+    let expected = ((integer(h) + integer(block)) * integer(r)) % modulus;
+    const limbs = [];
+    for (let index = 0; index < 10; index++) {
+      limbs.push(Number(expected & 8191n));
+      expected >>= 13n;
+    }
+    // Production limb splitting uses float modulus. Match that subtype: Fengari integers are 32-bit.
+    cases.push(`{${[h, block, r, limbs].map(values => `{${values.map(value => `${value}.0`).join(",")}}`).join(",")}}`);
+  }
+  for (let i = 0; i < 10; i++) {
+    for (let j = 0; j < 10; j++) {
+      const h = Array(10).fill(0), block = Array(10).fill(0), r = Array(10).fill(0);
+      h[i] = block[i] = r[j] = 8191;
+      addCase(h, block, r);
+    }
+  }
+  for (const value of [0, 1, 8190, 8191]) {
+    addCase(Array(10).fill(value), Array(10).fill(value), Array(10).fill(value));
+  }
+  for (let sample = 0; sample < 64; sample++) {
+    const limbs = () => Array.from({length: 10}, () => crypto.randomInt(8192));
+    addCase(limbs(), limbs(), limbs());
+  }
+  for (const [side, source] of [["client", clientPolyBlock], ["server", serverPolyAndLookup]]) {
+    assert.equal(runLua(`
+      local function LPH_NO_VIRTUALIZE(fn) return fn end
+      local Trusted = { math = math, string = string, table = table }
+      ${source}
+      local scratch, out = {}, {}
+      for index = 0, 18 do scratch[index] = -999 end
+      for caseIndex, case in ipairs({${cases.join(",\n")}}) do
+        polyBlock(case[1], case[2], scratch, out, table.unpack(case[3]))
+        for index = 1, 10 do
+          assert(out[index] >= 0 and out[index] < 8192 and out[index] == math.floor(out[index]))
+        end
+        local reduced = polyLimbsGE(out, POLY_P_LIMBS) and polyLimbsSub(out, POLY_P_LIMBS) or out
+        for index = 1, 10 do assert(reduced[index] == case[4][index], '${side}: block product ' .. caseIndex) end
+      end
+      return 'ok'
+    `), "ok");
+  }
+  console.log(`Poly1305 block multiplication: PASS (${cases.length} BigInt cases x2; all 100 limb pairs, carries and scratch reuse)`);
+}
+
 // --- Part 3: heartbeatKeyForCounter position-based indexing (server.lua, new logic) ----------
 
 function callHeartbeatKeyForCounter(batchKeysHex, startCounter, counter) {

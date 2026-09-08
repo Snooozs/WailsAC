@@ -1692,7 +1692,10 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
       32-Byte-Sichten, die beim bisherigen Key-Wipe vollständig gelöscht werden. Die Poly1305-
       Berechnung tauscht pro Block ihre zwei aufruflokalen Limb-Puffer statt zehn Werte zu kopieren;
       die Ausgabe packt alle 16 Bytes mit einem `string.char`-Aufruf. Arithmetik, Schlüssel und
-      Authentifizierungsformat bleiben unverändert. `scripts/bench-heartbeat-mac.mjs <Commit>`
+      Authentifizierungsformat bleiben unverändert. Die Block-Multiplikation faltet dieselben
+      100 Teilprodukte direkt in zehn Akkumulatoren. Die 13-Bit-Float-Limbs und die Carry-Kette bleiben erhalten;
+      ein BigInt-Test prüft alle 100 Limb-Paare sowie Randwerte und wiederverwendete Puffer.
+      `scripts/bench-heartbeat-mac.mjs <Commit>`
       vergleicht beide Quellstände in Fengari; das ersetzt keine FXServer-Messung. Der Lua-Refill hängt
       Schlüssel über einen einmal gelesenen Offset an die private dichte Liste an. Der NUI-Evidence-
       Uploader hält nur einen 32-KiB-Restpuffer; vollständige Recorder-Chunks werden bis zum ACK als

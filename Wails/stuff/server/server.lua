@@ -9767,29 +9767,9 @@ end
 -- heartbeat has no use for since it authenticates a single plaintext message directly, exactly
 -- Bernstein's original one-time-authenticator usage.
 -- ----------------------------------------------------------------------------
--- 26-bit limbs in Lua 5.4 INTEGERS, five of them (5 x 26 = 130 bits).
---
--- The previous layout was 13-bit limbs, ten of them, and its stated reason was that "plain Lua
--- numbers cannot represent exactly (53-bit mantissa)". That was true of the code as written, but it
--- was self-inflicted: `2 ^ n` in Lua 5.4 always yields a FLOAT, so POLY_LIMB_SIZE was 8192.0 and
--- every limb operation downstream of it was double arithmetic. Written with integer shifts and
--- floor division the whole accumulator stays in the 64-bit integer subtype, where 26-bit limbs are
--- exact.
---
--- The point of the change is the multiply-accumulate in polyBlock, which is numLimbs squared: 100
--- partial products per 16-byte block before, 25 now. That is the dominant server cost, because the
--- MAC runs per player per heartbeat and cannot be cached (every player and counter authenticates a
--- different plaintext).
---
--- Worst-case magnitude, which is what makes 26 bits safe: h[i] < 2^27 after the block add, r[j] <
--- 2^26 after clamping, so a partial product is < 2^53; five accumulate into one d[k] (< 2^55.4);
--- the x5 reduction adds < 5 x 2^55.4, so d stays below 2^58. Comfortably inside int64, and nowhere
--- near the 2^53 that made the float layout unusable.
---
--- Every arithmetic site below must stay integer. `//` not math.floor(a / b) - `/` is float
--- division in 5.4 and would silently reintroduce the exact problem this layout exists to avoid -
--- and `1 << n` not `2 ^ n`. scripts/test-heartbeat-crypto.mjs pins both the integer subtype and
--- the tags against an independent RFC 8439 oracle.
+-- Keep ten 13-bit float limbs: Lua 5.4 supports wider integers, but the repository's Fengari
+-- oracle does not. Every partial product and folded sum stays below 2^40, exactly representable
+-- in both runtimes. Tests compare the resulting tags and block products with a BigInt RFC oracle.
 local POLY_LIMB_BITS = 13
 local POLY_LIMB_SIZE = 2 ^ POLY_LIMB_BITS
 local POLY_NUM_LIMBS = 10
@@ -9894,25 +9874,22 @@ local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, d, out,
     local limbSize, numLimbs = POLY_LIMB_SIZE, POLY_NUM_LIMBS
     for i = 1, numLimbs do h[i] = h[i] + blockLimbs[i] end
 
-    for k = 0, 2 * numLimbs - 2 do d[k] = 0 end
-    for i = 0, numLimbs - 1 do
-        local hi = h[i + 1]
-        if hi ~= 0 then
-            d[i]     = d[i]     + hi * r1
-            d[i + 1] = d[i + 1] + hi * r2
-            d[i + 2] = d[i + 2] + hi * r3
-            d[i + 3] = d[i + 3] + hi * r4
-            d[i + 4] = d[i + 4] + hi * r5
-            d[i + 5] = d[i + 5] + hi * r6
-            d[i + 6] = d[i + 6] + hi * r7
-            d[i + 7] = d[i + 7] + hi * r8
-            d[i + 8] = d[i + 8] + hi * r9
-            d[i + 9] = d[i + 9] + hi * r10
-        end
-    end
-    for k = 2 * numLimbs - 2, numLimbs, -1 do
-        d[k - numLimbs] = d[k - numLimbs] + d[k] * 5
-    end
+    local h1, h2, h3, h4, h5 = h[1], h[2], h[3], h[4], h[5]
+    local h6, h7, h8, h9, h10 = h[6], h[7], h[8], h[9], h[10]
+    local s2, s3, s4, s5 = r2 * 5, r3 * 5, r4 * 5, r5 * 5
+    local s6, s7, s8, s9, s10 = r6 * 5, r7 * 5, r8 * 5, r9 * 5, r10 * 5
+    -- Fold terms above bit 129 as they are multiplied: 2^130 = 5 modulo p.
+    -- All sums stay below 2^40, exactly representable with the existing 13-bit float limbs.
+    d[0] = h1*r1  + h2*s10 + h3*s9  + h4*s8  + h5*s7  + h6*s6  + h7*s5  + h8*s4  + h9*s3  + h10*s2
+    d[1] = h1*r2  + h2*r1  + h3*s10 + h4*s9  + h5*s8  + h6*s7  + h7*s6  + h8*s5  + h9*s4  + h10*s3
+    d[2] = h1*r3  + h2*r2  + h3*r1  + h4*s10 + h5*s9  + h6*s8  + h7*s7  + h8*s6  + h9*s5  + h10*s4
+    d[3] = h1*r4  + h2*r3  + h3*r2  + h4*r1  + h5*s10 + h6*s9  + h7*s8  + h8*s7  + h9*s6  + h10*s5
+    d[4] = h1*r5  + h2*r4  + h3*r3  + h4*r2  + h5*r1  + h6*s10 + h7*s9  + h8*s8  + h9*s7  + h10*s6
+    d[5] = h1*r6  + h2*r5  + h3*r4  + h4*r3  + h5*r2  + h6*r1  + h7*s10 + h8*s9  + h9*s8  + h10*s7
+    d[6] = h1*r7  + h2*r6  + h3*r5  + h4*r4  + h5*r3  + h6*r2  + h7*r1  + h8*s10 + h9*s9  + h10*s8
+    d[7] = h1*r8  + h2*r7  + h3*r6  + h4*r5  + h5*r4  + h6*r3  + h7*r2  + h8*r1  + h9*s10 + h10*s9
+    d[8] = h1*r9  + h2*r8  + h3*r7  + h4*r6  + h5*r5  + h6*r4  + h7*r3  + h8*r2  + h9*r1  + h10*s10
+    d[9] = h1*r10 + h2*r9  + h3*r8  + h4*r7  + h5*r6  + h6*r5  + h7*r4  + h8*r3  + h9*r2  + h10*r1
 
     local carry = 0
     for i = 0, numLimbs - 1 do
