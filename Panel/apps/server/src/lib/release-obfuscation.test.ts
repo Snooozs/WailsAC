@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import type { UpdateBundleFile } from "@wails/types";
 import { findUnobfuscatedLuaFiles } from "./release-obfuscation.js";
@@ -14,7 +15,7 @@ describe("release Lua obfuscation gate", () => {
     expect(findUnobfuscatedLuaFiles([
       bundleFile("fxmanifest.lua", "fx_version 'cerulean'"),
       bundleFile("stuff/clientloader/clientloader.lua", readFileSync(
-        new URL("../../../../../Wails/stuff/clientloader/clientloader.lua", import.meta.url), "utf8",
+        resolve(__dirname, "../../../../../Wails/stuff/clientloader/clientloader.lua"), "utf8",
       )),
       bundleFile("stuff/client/client.lua", luraphOutput),
       bundleFile("stuff/server/server.LUA", `\ufeff${luraphOutput.replace("  return", "\r\nreturn")}`),
