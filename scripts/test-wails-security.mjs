@@ -2974,6 +2974,7 @@ for (const [label, value] of [
   ["json.encode", "json.encode"],
   ["json.decode", "json.decode"],
   ["Citizen.CreateThread", "Citizen.CreateThread"],
+  ["Citizen.CreateThreadNow", "Citizen.CreateThreadNow"],
   ["Citizen.Wait", "Citizen.Wait"],
 ]) {
   assert.match(
@@ -3359,7 +3360,7 @@ const privateNativeKeysBlock = blockBetween(
 for (const privateNative of [
   // Event/NUI trust-boundary surfaces.
   "TriggerServerEvent", "TriggerLatentServerEvent", "TriggerEvent", "RegisterNetEvent",
-  "AddEventHandler", "RegisterNUICallback", "RemoveEventHandler", "SendNUIMessage",
+  "AddEventHandler", "RegisterNUICallback", "RegisterNuiCallback", "RemoveEventHandler", "SendNUIMessage",
   "RegisterNuiCallbackType", "SendNuiMessage", "CancelEvent", "TriggerEventInternal",
   "TriggerServerEventInternal", "TriggerLatentServerEventInternal", "RegisterResourceAsEventHandler",
   // Runtime, loader and introspection roots.
@@ -3456,7 +3457,7 @@ assert.match(publicInternalApiDenyBlock, /updatePublicNativeEntry\(name, blocked
 assert.match(publicInternalApiDenyBlock, /Trusted\.rawset\(globalEnvironment, name, blockedInternalApi\)/);
 for (const deniedPublicApi of [
   "TriggerServerEvent", "RegisterNetEvent", "AddEventHandler", "RemoveEventHandler",
-  "RegisterNUICallback", "SendNUIMessage", "RegisterNuiCallbackType", "SendNuiMessage",
+  "RegisterNUICallback", "RegisterNuiCallback", "SendNUIMessage", "RegisterNuiCallbackType", "SendNuiMessage",
 ]) {
   assert.match(
     publicInternalApiDenyBlock,
@@ -3763,7 +3764,7 @@ assert.doesNotMatch(
 
 // Exact line tuples inside private Cfx scheduler files are not a stable security contract.
 assert.doesNotMatch(nativeExecBlock, /SCHEDULER_CALL_PATTERNS|schedulerPatternConfirmations|exec#6:/);
-assert.match(nativeExecBlock, /Trusted\.debug\.getinfo\(i, 'SnlLt'\)/);
+assert.match(nativeExecBlock, /Trusted\.debug\.getinfo\(i, i == startLevel \+ 2 and 'SnlLt' or 'Snlt'\)/);
 
 // Rejected calls are blocked (never fall through to the real native) and reported through the
 // existing aggregate tamper pipeline, not a new/separate reporting path.

@@ -413,11 +413,22 @@ Ein Bootstrap-Selbstcheck ganz am Anfang des Invoker-Blocks prüft, ob
 `setmetatable`/`pairs`/`next`/`rawget`/`rawset`/`type`/`tostring`/`ipairs`/`pcall` überhaupt noch
 echte Funktionen sind, *bevor* der Snapshot-Loop sie benutzt. Schlägt das fehl, feuert
 `TriggerServerEvent('wails:bootstrapCompromised', primitiveName)` (bare Global, da der Snapshot an
-dieser Stelle noch nicht existiert). Der Server-Handler dafür bannt **ohne Session-Token-Prüfung**
-(unnötig, da `source` server-seitig ohnehin nicht fälschbar ist) und ohne `Wails.IsEnabled`-Gate –
-dieses eine Signal ist eindeutig genug, um immer zu bannen, anders als die optionalen
-Gameplay-Detection-Typen. Bleibt eine strukturelle Grenze: läuft die Injection vor unserem Code,
+dieser Stelle noch nicht existiert). Der Server-Handler weist die Verbindung ohne Session-Token
+ab und verlangt einen Reconnect; dieses vor der Authentifizierung gesendete Signal erzeugt keinen
+dauerhaften Ban. Die Herkunftsprüfung umfasst auch `Citizen.CreateThreadNow`, den unmittelbaren
+Scheduler-Einstieg für Events und Funktionsreferenzen: Ein vor dem Bootstrap eingesetzter
+Lua-Forwarder darf nicht als ursprüngliche Runtime-Funktion übernommen werden. Bleibt eine
+strukturelle Grenze: läuft die Injection vor unserem Code und verfälscht auch die Introspektion,
 kann sich selbst der Invoker nicht mehr korrekt aufbauen.
+
+Die öffentlichen NUI-Registrierungen `RegisterNUICallback` und `RegisterNuiCallback` sind beide
+deny-only und aus der `Wails.Native`-Ansicht ausgeschlossen; interne Registrierungen nutzen den
+privaten Event-/NUI-Pfad. Der Native-Execution-Stack erfasst weiterhin bis zu 25 Frames frisch,
+fordert deren aktive Codezeilen aber nur für den tatsächlich geprüften dritten Frame an.
+Der Quellcode-Zeilencache sucht direkt nach Zeilenumbrüchen. Beide Optimierungen betreffen den
+Quellcode-Prüfpfad des Entwicklungsbuilds; der Coroutine-Schutz bleibt in beiden Build-Modi aktiv.
+`scripts/test-native-execution.mjs` prüft diese Grenzen und bietet mit `--bench <Commit>` einen
+lokalen Quellstandvergleich; das ersetzt keine FXServer-/Luraph-Messung.
 
 **Server-autoritative Trusted-State (`Wails.GetTrustedPlayerState`).** Die meisten echten Cheats
 (Teleport/SpeedHack/Invincibility/InfiniteAmmo) ändern den *echten* Spielzustand über legitime

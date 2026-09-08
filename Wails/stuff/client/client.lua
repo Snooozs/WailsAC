@@ -381,9 +381,9 @@ do
     -- A pre-bootstrap executor can replace a core primitive with a Lua closure that faithfully
     -- forwards ordinary calls and only filters Wails later (for example a debug wrapper).
     -- Category and behavior probes alone cannot distinguish that closure from the original. For
-    -- the Lua standard-library primitives below, however, the origin is
+    -- the standard-library primitives and Cfx scheduler bindings below, however, the origin is
     -- deterministic: they must be non-dumpable C/runtime closures and debug.getinfo must describe
-    -- them as C code. This is deliberately limited to Lua's own stable primitives, not FiveM game
+    -- them as C code. This is deliberately limited to stable runtime primitives, not FiveM game
     -- natives: Cfx can implement public bridges differently across artifacts, so asserting a C
     -- source for those would create a false-ban risk without adding a real trust boundary.
     --
@@ -446,6 +446,7 @@ do
         { 'json.encode', json.encode },
         { 'json.decode', json.decode },
         { 'Citizen.CreateThread', Citizen.CreateThread },
+        { 'Citizen.CreateThreadNow', Citizen.CreateThreadNow },
         { 'Citizen.Wait', Citizen.Wait },
         { 'debug.getinfo', bootstrapDebugGetInfo },
         { 'debug.getupvalue', debug.getupvalue },
@@ -619,6 +620,7 @@ local PRIVATE_NATIVE_KEYS = {
     RegisterNetEvent = true,
     AddEventHandler = true,
     RegisterNUICallback = true,
+    RegisterNuiCallback = true,
     RemoveEventHandler = true,
     SendNUIMessage = true,
     RegisterNuiCallbackType = true,
@@ -4469,21 +4471,21 @@ local function initNativeExecValidation()
         local lineNum = 1
         local start = 1
         local contentLen = #content
-        for i = 1, contentLen do
-            if Trusted.string.sub(content, i, i) == '\n' then
-                local line = Trusted.string.sub(content, start, i - 1)
-                lines[lineNum] = line
-                if not hasComments then
-                    local trimmed = Trusted.string.match(line, '^%s*(.-)%s*$') or ''
-                    if not Trusted.string.match(trimmed, '^%-%-')
-                        and Trusted.string.find(trimmed, C_COMMENT_OPEN, 1, true)
-                    then
-                        hasComments = true
-                    end
+        while true do
+            local newline = Trusted.string.find(content, '\n', start, true)
+            if not newline then break end
+            local line = Trusted.string.sub(content, start, newline - 1)
+            lines[lineNum] = line
+            if not hasComments then
+                local trimmed = Trusted.string.match(line, '^%s*(.-)%s*$') or ''
+                if not Trusted.string.match(trimmed, '^%-%-')
+                    and Trusted.string.find(trimmed, C_COMMENT_OPEN, 1, true)
+                then
+                    hasComments = true
                 end
-                lineNum = lineNum + 1
-                start = i + 1
             end
+            lineNum = lineNum + 1
+            start = newline + 1
         end
         if start <= contentLen then lines[lineNum] = Trusted.string.sub(content, start) end
 
@@ -4842,9 +4844,8 @@ local function initNativeExecValidation()
         for i = 1, stackBufferSize do stackBuffer[i] = nil end
         stackBufferSize = 0
         for i = startLevel, startLevel + 24 do
-            -- Capital L requests the active-line table used by validateActiveLines. Lowercase `l`
-            -- only supplies currentline and made the later boundary proof fail by construction.
-            local info = Trusted.debug.getinfo(i, 'SnlLt')
+            -- Only frame 3 feeds validateActiveLines; all frames still need source/name/line/tail data.
+            local info = Trusted.debug.getinfo(i, i == startLevel + 2 and 'SnlLt' or 'Snlt')
             if not info then break end
             stackBuffer[i - startLevel + 1] = info
             stackBufferSize = i - startLevel + 1
@@ -5098,6 +5099,7 @@ local function initNativeExecValidation()
         'AddEventHandler',
         'RemoveEventHandler',
         'RegisterNUICallback',
+        'RegisterNuiCallback',
         'SendNUIMessage',
         'RegisterNuiCallbackType',
         'SendNuiMessage',
