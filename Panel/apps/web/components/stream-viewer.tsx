@@ -80,7 +80,6 @@ export function StreamViewer({
   const [displayedFps, setDisplayedFps] = useState<number | null>(() => displayableFps(fps));
   const [displayedPing, setDisplayedPing] = useState(() => displayablePing(ping));
   const [renderedStream, setRenderedStream] = useState<MediaStream | null>(null);
-  const [statsBoundary, setStatsBoundary] = useState<HTMLDivElement | null>(null);
   const streamUnavailable = status === "disconnected" || status === "error";
   const shouldMountVideo = Boolean(stream && !streamUnavailable);
   const videoHasRenderedFrame = Boolean(stream && renderedStream === stream && !streamUnavailable);
@@ -148,7 +147,6 @@ export function StreamViewer({
   return (
     <Card className="p-0">
       <CardContent
-        ref={setStatsBoundary}
         className={
           "relative flex items-center justify-center bg-black/50 p-0 " +
           (large ? "h-[70vh] min-h-80 w-full" : "aspect-video")
@@ -189,7 +187,6 @@ export function StreamViewer({
         <div className="absolute right-2 top-2 z-20 flex items-center gap-1">
           <StreamPlayerStats
             licenseId={licenseId}
-            boundary={statsBoundary}
             player={{
               id: playerId,
               license: playerLicense,

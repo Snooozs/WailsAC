@@ -233,58 +233,6 @@ describe("useStreamViewer restart lifecycle", () => {
     viewer.unmount();
   });
 
-  it("replaces a reconnect stuck after ICE succeeds without waiting for the full video timeout", async () => {
-    vi.useFakeTimers();
-    vi.spyOn(api, "requestStream")
-      .mockResolvedValueOnce({ streamId: FIRST_STREAM_ID, iceServers: [] })
-      .mockResolvedValueOnce({ streamId: SECOND_STREAM_ID, iceServers: [] })
-      .mockResolvedValueOnce({ streamId: "33333333-3333-4333-8333-333333333333", iceServers: [] });
-    vi.spyOn(api, "stopStream").mockResolvedValue();
-    const first = renderHook(() => useStreamViewer("license-1", TARGET, true));
-    await act(async () => vi.advanceTimersByTimeAsync(0));
-    const firstPc = FakePeerConnection.instances[0];
-    const firstStream = { getTracks: () => [] } as unknown as MediaStream;
-    act(() => {
-      firstPc.ontrack?.({ streams: [firstStream], track: { readyState: "live" } } as unknown as RTCTrackEvent);
-      firstPc.connectionState = "connected";
-      firstPc.onconnectionstatechange?.();
-      first.result.current.markVideoFrameReady(firstStream);
-    });
-    expect(first.result.current.status).toBe("connected");
-    first.unmount();
-
-    const replacement = renderHook(() => useStreamViewer("license-1", TARGET, true));
-    await act(async () => vi.advanceTimersByTimeAsync(0));
-    const stalledPc = FakePeerConnection.instances[1];
-    act(() => {
-      stalledPc.iceConnectionState = "connected";
-      stalledPc.oniceconnectionstatechange?.();
-      stalledPc.connectionState = "connecting";
-      stalledPc.onconnectionstatechange?.();
-    });
-    await act(async () => vi.advanceTimersByTimeAsync(3_999));
-    expect(api.requestStream).toHaveBeenCalledTimes(2);
-    // ICE may go from connected to completed; this must not restart the stall deadline.
-    act(() => {
-      stalledPc.iceConnectionState = "completed";
-      stalledPc.oniceconnectionstatechange?.();
-    });
-    await act(async () => vi.advanceTimersByTimeAsync(1));
-    expect(stalledPc.connectionState).toBe("closed");
-    expect(api.stopStream).toHaveBeenCalledWith("license-1", SECOND_STREAM_ID);
-    expect(api.requestStream).toHaveBeenCalledTimes(3);
-    const recoveredPc = FakePeerConnection.instances[2];
-    const recoveredStream = { getTracks: () => [] } as unknown as MediaStream;
-    act(() => {
-      recoveredPc.ontrack?.({ streams: [recoveredStream], track: { readyState: "live" } } as unknown as RTCTrackEvent);
-      recoveredPc.connectionState = "connected";
-      recoveredPc.onconnectionstatechange?.();
-      replacement.result.current.markVideoFrameReady(recoveredStream);
-    });
-    expect(replacement.result.current.status).toBe("connected");
-    replacement.unmount();
-  });
-
   it("retries a connected peer that never produces a decoded video frame", async () => {
     vi.useFakeTimers();
     vi.spyOn(api, "requestStream")
@@ -297,15 +245,10 @@ describe("useStreamViewer restart lifecycle", () => {
     });
     const pc = FakePeerConnection.instances[0];
     act(() => {
-      pc.iceConnectionState = "connected";
-      pc.connectionState = "connecting";
-      pc.oniceconnectionstatechange?.();
       pc.connectionState = "connected";
       pc.onconnectionstatechange?.();
     });
-    await act(async () => vi.advanceTimersByTimeAsync(11_999));
-    expect(api.requestStream).toHaveBeenCalledTimes(1);
-    await act(async () => vi.advanceTimersByTimeAsync(1));
+    await act(async () => vi.advanceTimersByTimeAsync(12_000));
 
     expect(api.stopStream).toHaveBeenCalledWith("license-1", FIRST_STREAM_ID);
     expect(api.requestStream).toHaveBeenCalledTimes(2);
@@ -314,66 +257,16 @@ describe("useStreamViewer restart lifecycle", () => {
   });
 
   it("preserves the transport-only contract of hidden heartbeat probes", async () => {
-    vi.useFakeTimers();
     vi.spyOn(api, "stopStream").mockResolvedValue();
     const probe = { streamId: FIRST_STREAM_ID, iceServers: [] };
     const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true, probe));
-    await act(async () => vi.advanceTimersByTimeAsync(0));
-    expect(api.sendStreamOffer).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(api.sendStreamOffer).toHaveBeenCalledTimes(1));
     const pc = FakePeerConnection.instances[0];
-    act(() => {
-      pc.iceConnectionState = "connected";
-      pc.connectionState = "connecting";
-      pc.onconnectionstatechange?.();
-    });
-    await act(async () => vi.advanceTimersByTimeAsync(4_000));
-    expect(viewer.result.current.status).toBe("connecting");
-    expect(api.stopStream).not.toHaveBeenCalled();
     act(() => {
       pc.connectionState = "connected";
       pc.onconnectionstatechange?.();
     });
     expect(viewer.result.current.status).toBe("connected");
     viewer.unmount();
-  });
-
-  it("keeps the full connection deadline while ICE is still checking", async () => {
-    vi.useFakeTimers();
-    vi.spyOn(api, "requestStream")
-      .mockResolvedValueOnce({ streamId: FIRST_STREAM_ID, iceServers: [] })
-      .mockResolvedValueOnce({ streamId: SECOND_STREAM_ID, iceServers: [] });
-    vi.spyOn(api, "stopStream").mockResolvedValue();
-    const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
-    await act(async () => vi.advanceTimersByTimeAsync(0));
-    const pc = FakePeerConnection.instances[0];
-    act(() => {
-      pc.iceConnectionState = "checking";
-      pc.connectionState = "connecting";
-      pc.onconnectionstatechange?.();
-    });
-    await act(async () => vi.advanceTimersByTimeAsync(11_999));
-    expect(api.requestStream).toHaveBeenCalledTimes(1);
-    await act(async () => vi.advanceTimersByTimeAsync(1));
-    expect(api.requestStream).toHaveBeenCalledTimes(2);
-    viewer.unmount();
-  });
-
-  it("cancels the transport deadline when the viewer is stopped", async () => {
-    vi.useFakeTimers();
-    vi.spyOn(api, "requestStream").mockResolvedValue({ streamId: FIRST_STREAM_ID, iceServers: [] });
-    vi.spyOn(api, "stopStream").mockResolvedValue();
-    const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
-    await act(async () => vi.advanceTimersByTimeAsync(0));
-    const pc = FakePeerConnection.instances[0];
-    act(() => {
-      pc.iceConnectionState = "connected";
-      pc.connectionState = "connecting";
-      pc.oniceconnectionstatechange?.();
-    });
-    viewer.unmount();
-    await act(async () => vi.advanceTimersByTimeAsync(12_000));
-    expect(api.requestStream).toHaveBeenCalledTimes(1);
-    expect(api.stopStream).toHaveBeenCalledExactlyOnceWith("license-1", FIRST_STREAM_ID);
-    expect(vi.getTimerCount()).toBe(0);
   });
 });

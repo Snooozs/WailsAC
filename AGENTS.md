@@ -319,15 +319,9 @@ Panel/
 
   Sichtbare Multistream-Karten bleiben bis zum ersten decodierten Videoframe im Ladezustand;
   ein SDP-Track oder eine verbundene PeerConnection allein beendet den zwölfsekündigen
-  Verbindungsversuch nicht. Steht ICE bereits, während die PeerConnection weitere vier Sekunden
-  auf `connecting` bleibt, starten sichtbare Karten über den bestehenden begrenzten Retry-Pfad
-  eine neue Verbindung. Versteckte Heartbeat-Probes behalten ihren Transport-only-Vertrag und
-  ihre bisherige Frist.
+  Verbindungsversuch nicht. Versteckte Heartbeat-Probes behalten ihren Transport-only-Vertrag.
   Der letzte NUI-Viewer plant eine serialisierte Idle-Freigabe mit erneuter Prüfung der aktiven
   und anlaufenden Streams, statt die Capture-Quelle unnötig auf 720p umzubauen.
-
-  Das Fragezeichen-Popover begrenzt Position und Größe auf die jeweilige Stream-Karte;
-  bei wenig Platz ordnen sich die Statistiken untereinander an und der Inhalt ist scrollbar.
 
 **Payments (Heleket, nicht Stripe):** Shop (`/dashboard/shop`) und API-Key-Upgrades laufen über
 Heleket, einen Krypto-only-Payment-Gateway – bewusste Entscheidung gegen Stripe/generische

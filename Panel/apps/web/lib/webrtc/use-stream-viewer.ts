@@ -24,7 +24,6 @@ const STUN_SERVERS: RTCIceServer[] = [
 
 const WEBRTC_DISCONNECT_GRACE_MS = 8_000;
 const WEBRTC_CONNECT_TIMEOUT_MS = 12_000;
-const WEBRTC_TRANSPORT_CONNECT_TIMEOUT_MS = 4_000;
 const MAX_AUTOMATIC_RETRIES = 2;
 const MAX_PENDING_ICE_CANDIDATES = 64;
 
@@ -136,7 +135,6 @@ export function useStreamViewer(
     let retryRequested = false;
     let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let connectTimer: ReturnType<typeof setTimeout> | null = null;
-    let transportTimer: ReturnType<typeof setTimeout> | null = null;
     let offerPublished = false;
     let receivedStream: MediaStream | null = null;
     let requestedStreamId: string | null = null;
@@ -160,10 +158,8 @@ export function useStreamViewer(
     const clearConnectionTimers = () => {
       if (disconnectTimer !== null) clearTimeout(disconnectTimer);
       if (connectTimer !== null) clearTimeout(connectTimer);
-      if (transportTimer !== null) clearTimeout(transportTimer);
       disconnectTimer = null;
       connectTimer = null;
-      transportTimer = null;
     };
     const confirmConnected = () => {
       const pc = pcRef.current;
@@ -191,25 +187,6 @@ export function useStreamViewer(
       automaticRetriesRef.current += 1;
       setCurrentStatus("connecting");
       setAttempt((current) => current + 1);
-    };
-    const updateTransportTimer = (pc: RTCPeerConnection) => {
-      if (cancelled || preauthorizedStream || pcRef.current !== pc) return;
-      const awaitingTransport = () => pc.connectionState === "connecting"
-        && (pc.iceConnectionState === "connected" || pc.iceConnectionState === "completed");
-      if (!awaitingTransport()) {
-        if (transportTimer !== null) clearTimeout(transportTimer);
-        transportTimer = null;
-        return;
-      }
-      if (transportTimer !== null) return;
-      // ICE can succeed while the subsequent transport handshake stalls on a reconnect. A fresh
-      // peer can recover that state without spending the full first-video deadline on each retry.
-      transportTimer = setTimeout(() => {
-        transportTimer = null;
-        if (!cancelled && pcRef.current === pc && awaitingTransport()) {
-          retryOrFail("transport_connection_timeout");
-        }
-      }, WEBRTC_TRANSPORT_CONNECT_TIMEOUT_MS);
     };
 
     function onAnswer(event: Event) {
@@ -327,15 +304,11 @@ export function useStreamViewer(
             setCurrentStream(receivedStream);
           }
         };
-        pc.oniceconnectionstatechange = () => {
-          log("ICE connection state ->", pc.iceConnectionState);
-          updateTransportTimer(pc);
-        };
+        pc.oniceconnectionstatechange = () => log("ICE connection state ->", pc.iceConnectionState);
         pc.onsignalingstatechange = () => log("signaling state ->", pc.signalingState);
         pc.onconnectionstatechange = () => {
           log("connection state ->", pc.connectionState);
           if (cancelled) return;
-          updateTransportTimer(pc);
           if (pc.connectionState === "connected") {
             confirmConnected();
           } else if (pc.connectionState === "disconnected") {
