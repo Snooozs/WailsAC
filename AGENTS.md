@@ -1915,7 +1915,9 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
   von Luraph und wird bytegleich ins Artefakt kopiert. Eine pro Zielresource vervielfachte Luraph-VM
   kann bereits den ersten Broker-Request verzögern oder komplett verschlucken und dadurch
   `Awaiting scripts` verursachen. Security- und Payload-Logik liegt zentral in `server.lua`, nicht
-  im Bootstrap.
+  im Bootstrap. Panel und Release-API verwenden deshalb dieselbe Obfuskationsregel: Nur
+  `fxmanifest.lua` und der exakte Pfad `stuff/clientloader/clientloader.lua` sind ausgenommen;
+  alle anderen Lua-Dateien brauchen weiterhin den erkannten Luraph-Output.
 - Der Boot-Updater aktiviert ein signiertes Bundle in zwei Phasen: exakte Snapshots der aktiven
   Dateien, bytegenau gelesene `*.wails-update-stage`-Siblings, danach einzeln byteverifizierte
   Aktivierung mit Rückwärts-Rollback bei jedem Fehler und abschließender Vollsatz-Prüfung.

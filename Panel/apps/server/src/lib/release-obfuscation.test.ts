@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import type { UpdateBundleFile } from "@wails/types";
 import { findUnobfuscatedLuaFiles } from "./release-obfuscation.js";
@@ -9,9 +10,12 @@ function bundleFile(path: string, source: string): UpdateBundleFile {
 }
 
 describe("release Lua obfuscation gate", () => {
-  it("accepts recognized Luraph output and exempts only the root fxmanifest", () => {
+  it("accepts recognized Luraph output and exempts the manifest and installed loader", () => {
     expect(findUnobfuscatedLuaFiles([
       bundleFile("fxmanifest.lua", "fx_version 'cerulean'"),
+      bundleFile("stuff/clientloader/clientloader.lua", readFileSync(
+        new URL("../../../../../Wails/stuff/clientloader/clientloader.lua", import.meta.url), "utf8",
+      )),
       bundleFile("stuff/client/client.lua", luraphOutput),
       bundleFile("stuff/server/server.LUA", `\ufeff${luraphOutput.replace("  return", "\r\nreturn")}`),
       bundleFile("web/ui.js", "console.log('ok')"),
@@ -34,5 +38,22 @@ describe("release Lua obfuscation gate", () => {
     expect(findUnobfuscatedLuaFiles([
       bundleFile("nested/fxmanifest.lua", "fx_version 'cerulean'"),
     ])).toEqual(["nested/fxmanifest.lua"]);
+  });
+
+  it("limits the loader exception to its complete path, with existing path normalization", () => {
+    const source = "CreateThread(function() Wait(0) end)";
+    expect(findUnobfuscatedLuaFiles([
+      bundleFile(".\\stuff\\clientloader\\clientloader.lua", source),
+      bundleFile("STUFF/CLIENTLOADER/CLIENTLOADER.LUA", source),
+      bundleFile("clientloader.lua", source),
+      bundleFile("stuff/client/clientloader.lua", source),
+      bundleFile("nested/stuff/clientloader/clientloader.lua", source),
+      bundleFile("stuff/clientloader/other.lua", source),
+    ])).toEqual([
+      "clientloader.lua",
+      "nested/stuff/clientloader/clientloader.lua",
+      "stuff/client/clientloader.lua",
+      "stuff/clientloader/other.lua",
+    ]);
   });
 });

@@ -72,7 +72,8 @@ function LuaObfuscationWarning({ files }: { files: string[] }) {
         <div className="min-w-0 space-y-1">
           <p className="text-sm font-medium">Upload blocked: Lua files are not Luraph-obfuscated.</p>
           <p className="text-xs">
-            Protect every .lua file before publishing. Only the root fxmanifest.lua may remain readable.
+            Protect all Lua files except fxmanifest.lua and stuff/clientloader/clientloader.lua.
+            Keep the clientloader unchanged; it runs separately in each installed resource.
           </p>
           <p className="break-all font-mono text-xs">{files.join(", ")}</p>
         </div>
