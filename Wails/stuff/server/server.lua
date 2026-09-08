@@ -665,7 +665,6 @@ function WailsSessionSecurityPrivate.applyBlockedNetGameEvents(configuration)
             local token = useNames and rule.name or tostring(rule.hash)
             if pcall(ExecuteCommand, 'block_net_game_event ' .. token) then
                 WailsSessionSecurityPrivate.blockedNetGameEventsApplied[rule.name] = true
-                print(('[Wails] Blocked net game event %s for %s.'):format(rule.name, rule.detection))
             else
                 print(('[Wails] Could not block net game event %s for %s.'):format(rule.name, rule.detection))
             end
@@ -3822,12 +3821,10 @@ local function lockProtectionGate(reason, hard)
     end
     local wasOpen = protectionGateOpen
     protectionGateOpen = false
-    -- Log once per lockdown episode (not on every call while already locked) so a flapping
-    -- connection doesn't spam the console, but the operator ALWAYS sees why players got dropped —
-    -- previously `reason` was accepted and silently discarded, making a real outage invisible.
+    -- Keep the reason in the dev log once per lockdown episode without a console print.
     if wasOpen or not protectionLockdownAnnounced then
         protectionLockdownAnnounced = true
-        logWarn('Protection gate closed: ' .. reason)
+        pushDevLog('warn', 'Protection gate closed: ' .. reason)
     end
 
     -- Do not leave already-connected players on an unprotected server. This also handles a
