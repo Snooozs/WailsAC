@@ -14961,6 +14961,7 @@ const controlPlaneVector = `
   local dropped = {}
   local disconnectReasons = {}
   local warnings = {}
+  local devLogs = {}
   local okLogs = 0
   local transportWatch = {
     [11] = { banning = false },
@@ -14988,6 +14989,9 @@ const controlPlaneVector = `
     dropped[#dropped + 1] = { src = src, reason = reason }
   end
   local function logWarn(message) warnings[#warnings + 1] = message end
+  local function pushDevLog(severity, message)
+    devLogs[#devLogs + 1] = { severity = severity, message = message }
+  end
   local function logOk() okLogs = okLogs + 1 end
   local ingressClient = {
     wailsIsConnected = function() return true end,
@@ -15026,6 +15030,14 @@ const controlPlaneVector = `
   assert(not openProtectionGate())
   assert(protectionGateOpen == false)
   assert(okLogs == 0)
+  assert(#devLogs == 2, "gate reasons must remain once per lockdown episode")
+  assert(devLogs[1].severity == "warn")
+  assert(devLogs[1].message == "Protection gate closed: malformed authenticated push")
+  assert(devLogs[2].severity == "warn")
+  assert(devLogs[2].message == "Protection gate closed: first fatal cause")
+  for _, warning in ipairs(warnings) do
+    assert(not string.find(warning, "Protection gate closed:", 1, true), "gate must stay console-silent")
+  end
   return true
 `;
 assert.equal(
