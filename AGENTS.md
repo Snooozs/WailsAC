@@ -319,7 +319,10 @@ Panel/
 
   Sichtbare Multistream-Karten bleiben bis zum ersten decodierten Videoframe im Ladezustand;
   ein SDP-Track oder eine verbundene PeerConnection allein beendet den zwölfsekündigen
-  Verbindungsversuch nicht. Versteckte Heartbeat-Probes behalten ihren Transport-only-Vertrag.
+  Verbindungsversuch nicht. Steht ICE bereits, während die PeerConnection weitere vier Sekunden
+  auf `connecting` bleibt, starten sichtbare Karten über den bestehenden begrenzten Retry-Pfad
+  eine neue Verbindung. Versteckte Heartbeat-Probes behalten ihren Transport-only-Vertrag und
+  ihre bisherige Frist.
   Der letzte NUI-Viewer plant eine serialisierte Idle-Freigabe mit erneuter Prüfung der aktiven
   und anlaufenden Streams, statt die Capture-Quelle unnötig auf 720p umzubauen.
 
