@@ -7,6 +7,7 @@ import {
   FileWarning,
   Info,
   Loader2,
+  Pencil,
   RotateCcw,
   Search,
   Server,
@@ -18,7 +19,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useParams } from "next/navigation";
-import { useState, type ClipboardEvent, type KeyboardEvent } from "react";
+import { useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
@@ -45,6 +46,7 @@ import {
 } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -314,6 +316,7 @@ const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | str
   ConnectionsWebhook: "",
   CommunityLogsWebhook: "",
   EnableBans: true,
+  TeleportDetectionThreshold: 2,
   BanDuration: 0,
   BanIpAddress: false,
   BanMessage: "You have been banned from this server.",
@@ -495,6 +498,7 @@ function BooleanOption({
   checked,
   beta = false,
   warning,
+  details,
   onCheckedChange,
 }: {
   id: string;
@@ -508,6 +512,7 @@ function BooleanOption({
    * hovering anything.
    */
   warning?: string;
+  details?: ReactNode;
   onCheckedChange: (checked: boolean) => void;
 }) {
   return (
@@ -524,6 +529,7 @@ function BooleanOption({
             </Badge>
           ) : null}
           <InfoHint label={label} description={description} />
+          {details}
         </div>
         {warning ? (
           <p className="text-xs leading-snug text-amber-500/90">{warning}</p>
@@ -880,6 +886,34 @@ export default function ConfigurationPage() {
             description={optionDescription(item)}
             beta={BETA_DETECTION_TYPES.has(item)}
             warning={detectionWarning(item)}
+            details={item === "Teleport" ? (
+              <Popover>
+                <PopoverTrigger
+                  aria-label="Edit Teleport settings"
+                  className="rounded-sm p-1 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                >
+                  <Pencil className="size-3.5" />
+                </PopoverTrigger>
+                <PopoverContent align="start">
+                  <PopoverTitle>Teleport settings</PopoverTitle>
+                  <PopoverDescription>
+                    Confirmed detections within 8 seconds. Requires Wails 0.2.47 or newer.
+                  </PopoverDescription>
+                  <Label htmlFor="teleport-detection-threshold">Detections before ban</Label>
+                  <select
+                    id="teleport-detection-threshold"
+                    className="h-9 w-full border border-input bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring"
+                    value={Number(mergedSettings.TeleportDetectionThreshold ?? 2)}
+                    onChange={(event) => setSetting("TeleportDetectionThreshold", "number", event.target.value)}
+                  >
+                    {[1, 2, 3, 4, 5].map((count) => (
+                      <option key={count} value={count}>{count}</option>
+                    ))}
+                  </select>
+                  <p className="text-xs text-muted-foreground">The selected detection triggers the ban. Use Save changes to apply.</p>
+                </PopoverContent>
+              </Popover>
+            ) : undefined}
             checked={state[item] ?? false}
             onCheckedChange={(checked) => setDetection(item, checked)}
           />

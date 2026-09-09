@@ -77,6 +77,20 @@ describe("authoritative ingress policy snapshots", () => {
     await expect(loadLicensePolicySnapshot("missing")).resolves.toBeNull();
   });
 
+  it("sends the Teleport threshold only to a compatible authenticated resource version", async () => {
+    dbMock.license.findUnique.mockResolvedValue({
+      policyRevision: 3,
+      configuration: { Teleport: true },
+      settings: { TeleportDetectionThreshold: 4 },
+      gameplayProofEnabled: false,
+    });
+    const older = await loadLicensePolicySnapshot("license-1", "0.2.46");
+    const current = await loadLicensePolicySnapshot("license-1", "0.2.47");
+    expect(older?.runtimeSettings).not.toHaveProperty("TeleportDetectionThreshold");
+    expect(current?.runtimeSettings.TeleportDetectionThreshold).toBe(4);
+    expect(older?.configuration).toEqual(current?.configuration);
+  });
+
   it("refreshes the active License row when trust-boundary fields still match", async () => {
     const current = {
       id: "license-1",

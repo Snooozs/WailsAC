@@ -899,6 +899,12 @@ deployed/getestet.
 
 ### Legacy-Detection-Härtung und autorisierte Spielaktionen (2026-08-01, aktualisiert 2026-08-02)
 
+- Nur `Teleport` hat neben dem Info-Symbol einen Stift für `TeleportDetectionThreshold`:
+  1–5 serverbestätigte Treffer bis zum Ban, Standard 2 im bestehenden 8-Sekunden-Fenster.
+  Der Wert wird mit den übrigen Einstellungen gespeichert und ab Resource `0.2.47` über den
+  authentifizierten Policy-Snapshot angewandt. Ingress lässt ihn für ältere Verbindungen auf
+  allen Snapshot-Pfaden weg; deren bisheriger Schwellwert bleibt erhalten. Die Distanzprüfung,
+  Aktionsfreigaben, Bypässe und Schwellwerte anderer Detections sind davon unberührt.
 - Es gibt keinen Legacy-Rollout-Master mehr. Jede Gameplay-/Cheat-Detection wird ausschließlich
   durch ihren eigenen Config-Schalter gesteuert; bestehende und übernommene NoClip-Pfade laufen
   additiv über denselben `NoClip`-Schalter.

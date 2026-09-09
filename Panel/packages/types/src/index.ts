@@ -732,6 +732,8 @@ export const BYPASS_GROUP_LIMITS = Object.freeze({
 
 export type RuntimeLicenseSettings = {
   EnableBans: boolean;
+  /** Teleport strikes within the existing eight-second window. Absent means two. */
+  TeleportDetectionThreshold?: number;
   BanDuration: number;
   BanIpAddress: boolean;
   BanMessage: string;
@@ -851,6 +853,11 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
       ? settings as Record<string, unknown>
       : {};
   const result = { ...RUNTIME_LICENSE_SETTINGS_DEFAULTS } as Record<string, unknown>;
+  if (Number.isInteger(input.TeleportDetectionThreshold)
+    && Number(input.TeleportDetectionThreshold) >= 1
+    && Number(input.TeleportDetectionThreshold) <= 5) {
+    result.TeleportDetectionThreshold = input.TeleportDetectionThreshold;
+  }
   // Ahead of the primitive loop below: that loop's Array branch coerces every element to a
   // string, which would flatten these objects into nothing.
   //
@@ -903,7 +910,7 @@ export function toLicensePolicySnapshot(license: {
   configuration: unknown;
   settings: unknown;
   gameplayProofEnabled: boolean;
-}): LicensePolicySnapshot {
+}, clientVersion?: string): LicensePolicySnapshot {
   if (!Number.isSafeInteger(license.policyRevision) || license.policyRevision < 1) {
     throw new TypeError("invalid_policy_revision");
   }
@@ -926,10 +933,17 @@ export function toLicensePolicySnapshot(license: {
     )
   ) as LicenseConfiguration;
 
+  const runtimeSettings = toRuntimeLicenseSettings(license.settings);
+  // Older resources reject unknown runtime keys before Lua receives the policy. The version
+  // comes from the authenticated connection, not potentially stale ServerInfo telemetry.
+  if (!clientVersion || compareWailsVersions(clientVersion, "0.2.47") < 0) {
+    delete runtimeSettings.TeleportDetectionThreshold;
+  }
+
   return {
     policyRevision: license.policyRevision,
     configuration,
-    runtimeSettings: toRuntimeLicenseSettings(license.settings),
+    runtimeSettings,
     gameplayProofEnabled: license.gameplayProofEnabled,
     legacyDetectionPolicy: toLegacyDetectionPolicy(license.settings),
   };

@@ -1028,6 +1028,10 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
         if booleanKeys[key] then
             if type(value) ~= 'boolean' then return nil end
             clean[key] = value
+        elseif key == 'TeleportDetectionThreshold' then
+            if type(value) ~= 'number' or value ~= math.floor(value)
+                or value < 1 or value > 5 then return nil end
+            clean[key] = value
         elseif key == 'BanDuration' then
             if type(value) ~= 'number'
                 or value ~= math.floor(value)
@@ -1158,7 +1162,7 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     -- malformed" - which is exactly what shipping DevMode/AutoUpdate ahead of this did on
     -- 2026-08-30. Deploy order must be resource first, Panel second; this range is what makes a
     -- mistake there survivable instead of fatal.
-    if seen < 16 or seen > 21 then return nil end
+    if seen < 16 or seen > 22 then return nil end
     if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
     -- Additive staff switches. An older Panel omits them, so they default here rather than failing
     -- the snapshot: absent means "diagnostics off, updates on", which is the shipped behaviour.
@@ -16676,7 +16680,8 @@ end)
                                     -- does not erase an already recorded strike: the two-hop
                                     -- pattern stays detectable across a single forged witness.
                                     if not WailsSessionSecurityPrivate.consumeClientMovementWitness(src) then
-                                        local confirmed = strikeState(serverMovementStrikes, src, 'teleport', 2, 8000)
+                                        local threshold = Wails.RuntimeSettings.TeleportDetectionThreshold or 2
+                                        local confirmed = strikeState(serverMovementStrikes, src, 'teleport', threshold, 8000)
                                         if confirmed then
                                             ban(src, 'Teleport', ('Server confirmed repeated %.1fm on-foot displacement'):format(distance))
                                         end

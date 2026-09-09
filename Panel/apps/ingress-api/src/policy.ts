@@ -8,7 +8,8 @@ import { findLicenseByCallerIp } from "./lib/license-check.js";
 /** Always reads all policy components and their revision in one Postgres statement. Neither
  * Redis payloads nor the License object captured during WebSocket upgrade are authoritative. */
 export async function loadLicensePolicySnapshot(
-  licenseId: string
+  licenseId: string,
+  clientVersion?: string,
 ): Promise<LicensePolicySnapshot | null> {
   const license = await db.license.findUnique({
     where: { id: licenseId },
@@ -19,7 +20,7 @@ export async function loadLicensePolicySnapshot(
       gameplayProofEnabled: true,
     },
   });
-  return license ? toLicensePolicySnapshot(license) : null;
+  return license ? toLicensePolicySnapshot(license, clientVersion) : null;
 }
 
 /** Re-checks the trust-boundary fields captured at WebSocket upgrade. This is called on every

@@ -817,7 +817,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.46['"]/, "resource version must be 0.2.46");
+assert.match(manifest, /version\s+['"]0\.2\.47['"]/, "resource version must be 0.2.47");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -1831,7 +1831,7 @@ assert.match(ingressPolicy, /db\.license\.findUnique\(\{[\s\S]*policyRevision: t
 assert.match(ingressPolicy, /configuration: true/);
 assert.match(ingressPolicy, /settings: true/);
 assert.match(ingressPolicy, /gameplayProofEnabled: true/);
-assert.match(ingressPolicy, /toLicensePolicySnapshot\(license\)/);
+assert.match(ingressPolicy, /toLicensePolicySnapshot\(license, clientVersion\)/);
 const v4AuthStart = ingressAuth.indexOf(
   '  if (protocolError(res, parsed.data.protocolVersion, parsed.data.policySchemaVersion)) return;',
   ingressAuth.indexOf('authRouter.post("/auth"'),
@@ -1978,10 +1978,10 @@ assert.match(
   ingressWsProtocol,
   /const MESSAGE_TYPES_WITHOUT_PAYLOAD = new Set\(\["getBans", "getPolicy"\] as const\)/,
 );
-assert.match(ingressWs, /case "getPolicy":\s*return handlePolicyReconciliation\(license\.id\)/);
+assert.match(ingressWs, /case "getPolicy":\s*return handlePolicyReconciliation\(license\.id, clientVersion\)/);
 assert.match(
   ingressWs,
-  /case "heartbeat": \{[\s\S]*handleHeartbeat\(license, message\.payload\)[\s\S]*toLicensePolicySnapshot\(license\)[\s\S]*return \{ ok: true, data: snapshot \}/,
+  /case "heartbeat": \{[\s\S]*handleHeartbeat\(license, message\.payload\)[\s\S]*toLicensePolicySnapshot\(license, clientVersion\)[\s\S]*return \{ ok: true, data: snapshot \}/,
 );
 
 // The authenticated WebSocket routing envelope is bounded before parsing and validated strictly
@@ -2198,11 +2198,11 @@ assert.match(policySyncFailureBlock, /state\.inboundFence\.seal\(\)/);
 assert.match(policySyncFailureBlock, /state\.ws\.terminate\(\)/);
 assert.match(
   ingressWs,
-  /const snapshot = await loadLicensePolicySnapshot\(state\.licenseId\)[\s\S]*type: "configuration:update",\s*\.\.\.snapshot/,
+  /const snapshot = await loadLicensePolicySnapshot\(state\.licenseId, state\.clientVersion\)[\s\S]*type: "configuration:update",\s*\.\.\.snapshot/,
 );
 assert.match(
   ingressWs,
-  /const snapshot = await loadLicensePolicySnapshot\(license\.id\)[\s\S]*type: "connected",[\s\S]*\.\.\.snapshot/,
+  /const snapshot = await loadLicensePolicySnapshot\(license\.id, authenticatedSession\.clientVersion\)[\s\S]*type: "connected",[\s\S]*\.\.\.snapshot/,
 );
 
 const configurationPushHandler = blockBetween(
@@ -2254,7 +2254,7 @@ assert.match(
 );
 assert.match(
   server,
-  /if seen < 16 or seen > 21 then return nil end/,
+  /if seen < 16 or seen > 22 then return nil end/,
   "the runtime settings key count must tolerate a Panel with or without the additive keys",
 );
 // An additive runtime setting has to be optional in ingress.js's allowlist too. It validates the
@@ -9478,7 +9478,7 @@ assert.doesNotMatch(
   /local previous = trustedMovement\[src\][\s\S]*local granted = WailsSessionSecurityPrivate\.hasActionGrant/,
   "a movement grant must not be consumed before a concrete OneSync candidate exists",
 );
-assert.match(serverMovementMirror, /elseif teleportCandidate then[\s\S]*'teleport', 2, 8000/);
+assert.match(serverMovementMirror, /elseif teleportCandidate then[\s\S]*Wails\.RuntimeSettings\.TeleportDetectionThreshold or 2[\s\S]*'teleport', threshold, 8000/);
 assert.doesNotMatch(
   serverMovementMirror,
   /serverMovementStrikes\[src\]\.teleport = nil/,
@@ -9487,7 +9487,7 @@ assert.doesNotMatch(
 // The bounded client movement witness may suppress one Teleport adjudication, and nothing else.
 assert.match(
   serverMovementMirror,
-  /if not WailsSessionSecurityPrivate\.consumeClientMovementWitness\(src\) then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'teleport', 2, 8000\)/,
+  /if not WailsSessionSecurityPrivate\.consumeClientMovementWitness\(src\) then\s*local threshold = Wails\.RuntimeSettings\.TeleportDetectionThreshold or 2\s*local confirmed = strikeState\(serverMovementStrikes, src, 'teleport', threshold, 8000\)/,
   "the client movement witness may only gate the Teleport strike, never the ban call directly",
 );
 const movementWitnessLanes = serverMovementMirror.match(/consumeClientMovementWitness/g) ?? [];

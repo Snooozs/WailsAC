@@ -572,6 +572,48 @@ describe("license settings authorization", () => {
     expect(publishLicensePolicySnapshotMock).toHaveBeenCalledOnce();
   });
 
+  it("persists the Teleport threshold through policy saves and rejects invalid thresholds before writing", async () => {
+    const configuration = withLicenseConfigurationDefaults({ Teleport: true });
+    const settings = { ...defaultLicenseSettings(), TeleportDetectionThreshold: 4 };
+    updateLicenseWithPolicyRevisionMock.mockResolvedValue({ configuration, settings, policyRevision: 2 });
+    publishLicensePolicySnapshotMock.mockResolvedValue(1);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.user = { id: "member-1", username: "member", email: "member@example.test", isAdmin: false };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => error ? reject(error) : resolve());
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+    const url = `http://127.0.0.1:${address.port}/licenses/license-1`;
+    const saved = await fetch(`${url}/policy`, {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ configuration, settings }),
+    });
+    expect(saved.status).toBe(200);
+    await expect(saved.json()).resolves.toMatchObject({ settings: { TeleportDetectionThreshold: 4 } });
+    expect(updateLicenseWithPolicyRevisionMock).toHaveBeenCalledWith(
+      "license-1", { configuration, settings }, true,
+    );
+    updateLicenseWithPolicyRevisionMock.mockClear();
+    for (const threshold of [0, 6, 2.5, "3", null, true]) {
+      const invalidSettings = { ...settings, TeleportDetectionThreshold: threshold };
+      for (const endpoint of ["policy", "settings"]) {
+        const rejected = await fetch(`${url}/${endpoint}`, {
+          method: "PATCH", headers: { "content-type": "application/json" },
+          body: JSON.stringify(endpoint === "policy"
+            ? { configuration, settings: invalidSettings } : invalidSettings),
+        });
+        expect(rejected.status).toBe(400);
+      }
+    }
+    expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
+  });
+
   // A dashboard bundle one deploy behind this API keeps posting a detection or setting that has
   // since been retired, because the configuration page merges its own shipped defaults into every
   // save. That skew must not fail the save: the retired key is stripped before Postgres either way.

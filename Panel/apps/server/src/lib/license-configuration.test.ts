@@ -17,6 +17,19 @@ import {
 } from "./license-configuration.js";
 
 describe("license settings", () => {
+  it("preserves valid Teleport thresholds and defaults older or malformed settings to two", () => {
+    expect(defaultLicenseSettings().TeleportDetectionThreshold).toBe(2);
+    expect(licenseSettingKeys.has("TeleportDetectionThreshold")).toBe(true);
+    for (const threshold of [1, 2, 3, 4, 5]) {
+      expect(withLicenseSettingsDefaults({ TeleportDetectionThreshold: threshold }).TeleportDetectionThreshold)
+        .toBe(threshold);
+    }
+    for (const value of [0, 6, 1.5, "3", null, NaN]) {
+      expect(withLicenseSettingsDefaults({ TeleportDetectionThreshold: value }).TeleportDetectionThreshold)
+        .toBe(2);
+    }
+  });
+
   it("keeps new detections disabled by default and accepts their explicit toggles", () => {
     expect(defaultLicenseConfiguration()).toMatchObject({
       AntiSoloSession: false,

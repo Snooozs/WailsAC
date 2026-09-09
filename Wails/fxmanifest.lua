@@ -5,7 +5,7 @@ node_version '22'
 
 author 'Wails'
 description 'Wails Anticheat'
-version '0.2.46'
+version '0.2.47'
 
 ui_page 'web/ui.html'
 

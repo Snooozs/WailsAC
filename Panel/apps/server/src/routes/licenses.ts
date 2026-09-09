@@ -361,6 +361,14 @@ function stripUnknownKeys(known: ReadonlySet<string>, kind: string) {
 const settingsRecordSchema = z
   .record(z.string().min(1).max(64), settingValueSchema)
   .superRefine((settings, ctx) => {
+    if (settings.TeleportDetectionThreshold !== undefined
+      && !z.number().int().min(1).max(5).safeParse(settings.TeleportDetectionThreshold).success) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["TeleportDetectionThreshold"],
+        message: "Teleport detections before ban must be an integer from 1 to 5.",
+      });
+    }
     for (const [key, value] of Object.entries(settings)) {
       if (!isLicenseWebhookSetting(key)) continue;
       if (typeof value !== "string" || (value !== "" && !isDiscordWebhookUrl(value))) {

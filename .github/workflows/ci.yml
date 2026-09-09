@@ -17,6 +17,7 @@ jobs:
           node-version: 24
       - run: npm install
       - run: npm run test:security
+      - run: npm run test:teleport
 
   panel:
     name: Panel tests & type-check

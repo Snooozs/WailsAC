@@ -173,6 +173,7 @@ const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     // a license has no groups, but the moment somebody creates one it appears on every snapshot
     // for that license, and a resource that does not list it here fails auth outright.
     'BypassGroups',
+    'TeleportDetectionThreshold',
 ]);
 
 function validRuntimeSettings(value) {
@@ -187,6 +188,10 @@ function validRuntimeSettings(value) {
         && Number.isSafeInteger(value.BanDuration)
         && value.BanDuration >= 0
         && value.BanDuration <= 36500
+        && (value.TeleportDetectionThreshold === undefined
+            || (Number.isSafeInteger(value.TeleportDetectionThreshold)
+                && value.TeleportDetectionThreshold >= 1
+                && value.TeleportDetectionThreshold <= 5))
         && typeof value.BanMessage === 'string'
         && value.BanMessage.length >= 1
         && value.BanMessage.length <= 512

@@ -47,6 +47,7 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   LogUnbansToDiscord: false,
   LogConnectionsToDiscord: false,
   ...RUNTIME_LICENSE_SETTINGS_DEFAULTS,
+  TeleportDetectionThreshold: 2,
   // Storage, not wire. RUNTIME_LICENSE_SETTINGS_DEFAULTS deliberately omits this so an empty
   // list never travels to a resource that predates the field - but this registry is what decides
   // whether the key may be written and read back at all, so it has to be here. Without it the
@@ -76,6 +77,11 @@ export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseS
   return {
     ...SETTINGS_DEFAULTS,
     ...supportedSettings,
+    TeleportDetectionThreshold: Number.isInteger(supportedSettings.TeleportDetectionThreshold)
+      && Number(supportedSettings.TeleportDetectionThreshold) >= 1
+      && Number(supportedSettings.TeleportDetectionThreshold) <= 5
+      ? Number(supportedSettings.TeleportDetectionThreshold)
+      : 2,
     IgnoredScripts: Array.isArray(supportedSettings.IgnoredScripts)
       ? supportedSettings.IgnoredScripts.filter((entry): entry is string => typeof entry === "string")
       : [],

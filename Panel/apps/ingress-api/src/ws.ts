@@ -174,6 +174,7 @@ const fivemSockets = new Map<string, import("ws").WebSocket>();
 
 type SocketPolicyState = {
   licenseId: string;
+  clientVersion: string;
   bootId: string;
   sessionMode: IngressSessionMode;
   ws: import("ws").WebSocket;
@@ -370,7 +371,7 @@ async function drainPolicyRefreshes(state: SocketPolicyState): Promise<void> {
   ) {
     const target = state.refreshRequested;
     if (!(await verifySocketOwnership(state))) return;
-    const snapshot = await loadLicensePolicySnapshot(state.licenseId);
+    const snapshot = await loadLicensePolicySnapshot(state.licenseId, state.clientVersion);
     if (!snapshot) throw new Error("license_not_found");
     if (!(await verifySocketOwnership(state))) return;
 
@@ -631,8 +632,8 @@ downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
   );
 });
 
-async function handlePolicyReconciliation(licenseId: string): Promise<HandlerResult> {
-  const snapshot = await loadLicensePolicySnapshot(licenseId);
+async function handlePolicyReconciliation(licenseId: string, clientVersion: string): Promise<HandlerResult> {
+  const snapshot = await loadLicensePolicySnapshot(licenseId, clientVersion);
   if (!snapshot) return { ok: false, error: "license_not_found" };
   setGameplayProofEnabled(licenseId, snapshot.gameplayProofEnabled);
   return { ok: true, data: snapshot };
@@ -642,7 +643,8 @@ async function routeMessage(
   license: License,
   message: IncomingMessage,
   sessionMode: IngressSessionMode,
-  protocolVersion: number
+  protocolVersion: number,
+  clientVersion: string,
 ): Promise<HandlerResult> {
   if (sessionMode === "update_only" && message.type !== "getUpdate") {
     return { ok: false, error: "update_only_session" };
@@ -653,7 +655,7 @@ async function routeMessage(
       if (!heartbeat.ok) return heartbeat;
       // A full authoritative snapshot on every normal heartbeat repairs a completely lost Redis
       // notification without requiring the client to notice a revision gap first.
-      const snapshot = toLicensePolicySnapshot(license);
+      const snapshot = toLicensePolicySnapshot(license, clientVersion);
       setGameplayProofEnabled(license.id, snapshot.gameplayProofEnabled);
       return { ok: true, data: snapshot };
     }
@@ -694,7 +696,7 @@ async function routeMessage(
     case "getEventRoutes":
       return handleGetEventRoutes(license);
     case "getPolicy":
-      return handlePolicyReconciliation(license.id);
+      return handlePolicyReconciliation(license.id, clientVersion);
     case "getUpdate": {
       const update = await handleGetUpdate(license, message.payload);
       if (
@@ -889,6 +891,7 @@ export function attachIngressWebSocket(server: Server) {
       fivemSockets.set(license.id, ws);
       const policyState: SocketPolicyState = {
         licenseId: license.id,
+        clientVersion: authenticatedSession.clientVersion,
         bootId: authenticatedSession.bootId,
         sessionMode: authenticatedSession.sessionMode,
         ws,
@@ -1010,7 +1013,7 @@ export function attachIngressWebSocket(server: Server) {
           // A second read after local socket registration supplies the freshest policy for the
           // mandatory first `connected` frame. Redis events received around either read remain
           // queued for reconciliation once the FXServer proves its Lua auth path has resumed.
-          const snapshot = await loadLicensePolicySnapshot(license.id);
+          const snapshot = await loadLicensePolicySnapshot(license.id, authenticatedSession.clientVersion);
           if (!snapshot) {
             policyState.inboundFence.seal();
             ws.terminate();
@@ -1249,7 +1252,8 @@ export function attachIngressWebSocket(server: Server) {
               activeLicense,
               message,
               authenticatedSession.sessionMode,
-              authenticatedSession.protocolVersion
+              authenticatedSession.protocolVersion,
+              authenticatedSession.clientVersion,
             );
           } catch (error) {
             // A database/network failure must still settle the FiveM request. Leaving it to the
