@@ -47,6 +47,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Popover, PopoverContent, PopoverDescription, PopoverTitle, PopoverTrigger } from "@/components/ui/popover";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -406,6 +407,12 @@ function detectionWarning(key: string) {
 }
 
 function optionDescription(key: string) {
+  if (key === "AntiLuaMenu") {
+    return "Detects known cheat-menu texture dictionaries that stay loaded across repeated checks. Legitimate baseline, installed-script exceptions and your exact-name whitelist are excluded.";
+  }
+  if (key === "AntiVehicleModifications") {
+    return "Checks the driver's vehicle for excessive speed above the model maximum or excessive acceleration. The pencil adjusts only the speed margin; acceleration and existing driving-safety checks stay unchanged.";
+  }
   if (key === "AntiNetEventAbuse") {
     return "Blocks four net game events that no legitimate client sends: taunt spam, air-defense fire, forced weapon-selection blocking and special-fire equipped weapon. Requires FXServer build 16276 or newer.";
   }
@@ -546,6 +553,7 @@ function ListOptionEditor({
   description,
   values,
   numberList,
+  textureNames = false,
   onChange,
 }: {
   id: string;
@@ -553,6 +561,7 @@ function ListOptionEditor({
   description: string;
   values: Array<string | number>;
   numberList: boolean;
+  textureNames?: boolean;
   onChange: (values: Array<string | number>) => void;
 }) {
   const [newItem, setNewItem] = useState("");
@@ -562,9 +571,11 @@ function ListOptionEditor({
     const existing = new Set(values.map((value) => String(value).toLowerCase()));
     const additions: Array<string | number> = [];
     for (const rawItem of rawItems) {
+      if (values.length + additions.length >= maxItems) break;
       const trimmed = rawItem.trim();
       if (!trimmed || trimmed.length > 128) continue;
-      const value = numberList ? Number(trimmed) : trimmed;
+      if (textureNames && !/^[a-zA-Z0-9_.:/-]+$/.test(trimmed)) continue;
+      const value = numberList ? Number(trimmed) : textureNames ? trimmed.toLowerCase() : trimmed;
       if (numberList && (!Number.isSafeInteger(value) || Number(value) < -2_147_483_648 || Number(value) > 4_294_967_295)) {
         continue;
       }
@@ -572,7 +583,6 @@ function ListOptionEditor({
       if (existing.has(identity)) continue;
       existing.add(identity);
       additions.push(value);
-      if (values.length + additions.length >= maxItems) break;
     }
     if (additions.length === 0) {
       if (rawItems.some((item) => item.trim())) toast.error(`No valid ${numberList ? "integer" : "list"} entries were added.`);
@@ -603,14 +613,14 @@ function ListOptionEditor({
         <InfoHint label={label} description={description} />
       </div>
       <div className="space-y-2 p-3">
-        <div className="flex flex-col gap-2 sm:flex-row">
+        <div className={textureNames ? "flex flex-wrap gap-2" : "flex flex-col gap-2 sm:flex-row"}>
           <Input
             id={id}
             value={newItem}
             onChange={(event) => setNewItem(event.target.value)}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
-            placeholder="Add a model name or hash, or paste a comma/newline separated list..."
+            placeholder={textureNames ? "Exact texture name, e.g. commonmenu" : "Add a model name or hash, or paste a comma/newline separated list..."}
             className="flex-1"
           />
           <Button type="button" variant="outline" size="sm" onClick={() => addItems([newItem])}>Add</Button>
@@ -729,7 +739,9 @@ export default function ConfigurationPage() {
       value = Boolean(raw);
     } else if (typeof template === "number") {
       const minimum = key.endsWith("LimitIn5Seconds") || key.endsWith("WindowMs") ? 1 : 0;
-      value = Math.max(minimum, Number(raw) || minimum);
+      value = key === "VehicleSpeedToleranceKmh"
+        ? raw === "" ? -1 : Number(raw)
+        : Math.max(minimum, Number(raw) || minimum);
     } else if (Array.isArray(template)) {
       const entries = String(raw).split(/[\n,]/).map((entry) => entry.trim()).filter(Boolean);
       value = (template.length > 0 && typeof template[0] === "number"
@@ -797,6 +809,11 @@ export default function ConfigurationPage() {
 
   const saveChanges = async () => {
     if (isLoading) return;
+    if (!Number.isInteger(legacyPolicy.VehicleSpeedToleranceKmh)
+      || legacyPolicy.VehicleSpeedToleranceKmh < -1 || legacyPolicy.VehicleSpeedToleranceKmh > 500) {
+      toast.error("Enter a whole speed margin from 0 to 500 km/h, or clear it to use the default.");
+      return;
+    }
     try {
       if (hasServerChanges) {
         await updateSettings.mutateAsync({
@@ -886,31 +903,65 @@ export default function ConfigurationPage() {
             description={optionDescription(item)}
             beta={BETA_DETECTION_TYPES.has(item)}
             warning={detectionWarning(item)}
-            details={item === "Teleport" ? (
+            details={["Teleport", "AntiLuaMenu", "AntiVehicleModifications"].includes(item) ? (
               <Popover>
                 <PopoverTrigger
-                  aria-label="Edit Teleport settings"
-                  className="rounded-sm p-1 text-muted-foreground hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                  aria-label={`Edit ${detectionLabel(item)} settings`}
+                  className="rounded-sm p-1 text-muted-foreground transition-colors hover:bg-primary/10 hover:text-primary data-popup-open:bg-primary/10 data-popup-open:text-primary focus-visible:outline-2 focus-visible:outline-ring"
                 >
                   <Pencil className="size-3.5" />
                 </PopoverTrigger>
-                <PopoverContent align="start">
-                  <PopoverTitle>Teleport settings</PopoverTitle>
+                <PopoverContent align="start" className={`${item === "Teleport" ? "w-80" : "w-96"} max-w-[calc(100vw-2rem)] gap-3 rounded-md border border-primary/25 p-4 shadow-xl`}>
+                  <PopoverTitle>{detectionLabel(item)} settings</PopoverTitle>
+                  {item === "Teleport" ? <>
                   <PopoverDescription>
                     Confirmed detections within 8 seconds. Requires Wails 0.2.47 or newer.
                   </PopoverDescription>
                   <Label htmlFor="teleport-detection-threshold">Detections before ban</Label>
-                  <select
-                    id="teleport-detection-threshold"
-                    className="h-9 w-full border border-input bg-background px-3 text-sm focus-visible:outline-2 focus-visible:outline-ring"
+                  <Select
                     value={Number(mergedSettings.TeleportDetectionThreshold ?? 2)}
-                    onChange={(event) => setSetting("TeleportDetectionThreshold", "number", event.target.value)}
+                    onValueChange={(value) => { if (value !== null) setSetting("TeleportDetectionThreshold", "number", String(value)); }}
                   >
-                    {[1, 2, 3, 4, 5].map((count) => (
-                      <option key={count} value={count}>{count}</option>
-                    ))}
-                  </select>
-                  <p className="text-xs text-muted-foreground">The selected detection triggers the ban. Use Save changes to apply.</p>
+                    <SelectTrigger id="teleport-detection-threshold" className="h-9 w-full rounded-md data-popup-open:border-primary [&_svg]:-rotate-90 [&_svg]:transition-transform data-popup-open:[&_svg]:rotate-0 data-popup-open:[&_svg]:text-primary">
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent align="start" alignItemWithTrigger={false} className="rounded-md border border-primary/30 bg-background p-1">
+                      {[1, 2, 3, 4, 5].map((count) => (
+                        <SelectItem key={count} value={count} className="rounded-sm px-3 py-2 data-[selected]:bg-primary/20 data-[selected]:text-primary hover:bg-primary hover:text-primary-foreground data-[highlighted]:bg-primary data-[highlighted]:text-primary-foreground focus:bg-primary focus:text-primary-foreground">
+                          {count}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                  <p className="text-xs text-muted-foreground">The selected detection triggers the ban.</p>
+                  </> : item === "AntiLuaMenu" ? <>
+                    <PopoverDescription>{optionDescription(item)}</PopoverDescription>
+                    <ListOptionEditor
+                      id="lua-menu-whitelist"
+                      label="Whitelisted texture names"
+                      description="Exact names only, case-insensitive. No partial matches or wildcards."
+                      values={legacyPolicy.LuaMenuWhitelist}
+                      numberList={false}
+                      textureNames
+                      onChange={(entries) => setLegacyPolicyList("LuaMenuWhitelist", entries)}
+                    />
+                    <p className="text-xs text-muted-foreground">Requires Wails 0.2.48 or newer.</p>
+                  </> : <>
+                    <PopoverDescription>{optionDescription(item)}</PopoverDescription>
+                    <Label htmlFor="vehicle-speed-tolerance">Extra speed above model maximum (km/h)</Label>
+                    <Input
+                      id="vehicle-speed-tolerance"
+                      type="number"
+                      min={0}
+                      max={500}
+                      step={1}
+                      placeholder="Default: model maximum + 50%"
+                      value={legacyPolicy.VehicleSpeedToleranceKmh === -1 ? "" : legacyPolicy.VehicleSpeedToleranceKmh}
+                      onChange={(event) => setLegacyPolicyValue("VehicleSpeedToleranceKmh", event.target.value)}
+                    />
+                    <p className="text-xs text-muted-foreground">0–500 extra km/h. Leave empty to keep the original 50% margin. Requires Wails 0.2.48 or newer.</p>
+                  </>}
+                  <p className="border-t border-border pt-3 text-xs text-muted-foreground">Use Save changes to apply.</p>
                 </PopoverContent>
               </Popover>
             ) : undefined}

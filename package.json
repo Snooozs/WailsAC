@@ -5,6 +5,7 @@
   "description": "Build tooling for the Wails FiveM resource (Wails/) — stages dist/Wails with bundled/obfuscated JS; manual Luraph replacement is still required before deployment. Independent of Panel/'s npm workspaces on purpose (do not merge).",
   "type": "module",
   "scripts": {
+    "test:detection-settings": "node scripts/test-detection-settings.mjs",
     "test:teleport": "node scripts/test-teleport-settings.mjs",
     "build:resource": "node scripts/build-resource.mjs",
     "build:resource:dev": "node scripts/build-resource.mjs --dev",

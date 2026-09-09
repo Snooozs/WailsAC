@@ -899,12 +899,22 @@ deployed/getestet.
 
 ### Legacy-Detection-Härtung und autorisierte Spielaktionen (2026-08-01, aktualisiert 2026-08-02)
 
-- Nur `Teleport` hat neben dem Info-Symbol einen Stift für `TeleportDetectionThreshold`:
+- `Teleport` hat neben dem Info-Symbol einen Stift für `TeleportDetectionThreshold`:
   1–5 serverbestätigte Treffer bis zum Ban, Standard 2 im bestehenden 8-Sekunden-Fenster.
   Der Wert wird mit den übrigen Einstellungen gespeichert und ab Resource `0.2.47` über den
   authentifizierten Policy-Snapshot angewandt. Ingress lässt ihn für ältere Verbindungen auf
   allen Snapshot-Pfaden weg; deren bisheriger Schwellwert bleibt erhalten. Die Distanzprüfung,
   Aktionsfreigaben, Bypässe und Schwellwerte anderer Detections sind davon unberührt.
+- `AntiLuaMenu` und `AntiVehicleModifications` haben ebenfalls einen Stift. Ihre Optionen laufen
+  im bestehenden `LegacyDetectionPolicy`-Snapshot erst ab Resource `0.2.48`; ältere Versionen
+  erhalten beide Schlüssel nicht. `LuaMenuWhitelist` enthält maximal 512 exakte Textur-Namen
+  (je 1–128 ASCII-Zeichen, ohne Wildcards, Vergleich ohne Groß-/Kleinschreibung), standardmäßig
+  leer. Sie nimmt nur die Anti-Lua-Menü-Texturprüfung aus, nicht den Selbstschutz.
+  `VehicleSpeedToleranceKmh` erlaubt 0–500 zusätzliche km/h über dem Modellmaximum; `-1` bzw.
+  ein leeres Panel-Feld behält den bisherigen Faktor 1,5. Beschleunigungsgrenze, Fahrfilter,
+  Boost-Behandlung und Installer-Freigaben bleiben erhalten. Speichern/Abbrechen/Reset nutzen
+  den bestehenden Policy-Editor. Der Teleport-Select nutzt das rote Panel-Design; sein Pfeil
+  zeigt geschlossen nach rechts und geöffnet nach unten.
 - Es gibt keinen Legacy-Rollout-Master mehr. Jede Gameplay-/Cheat-Detection wird ausschließlich
   durch ihren eigenen Config-Schalter gesteuert; bestehende und übernommene NoClip-Pfade laufen
   additiv über denselben `NoClip`-Schalter.

@@ -1206,6 +1206,7 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
         MaxParticleScale = 'number', LogParticleSpawnsToConsole = 'boolean',
         SuspiciousDropReasons = 'stringList', ChatPayloadFragments = 'stringList',
         BlackListedAnimations = 'stringList', AllowedPedModels = 'stringList',
+        LuaMenuWhitelist = 'stringList', VehicleSpeedToleranceKmh = 'number',
     }
     -- Additive keys. This contract is otherwise exact, and during the rollout of an additive field
     -- a newer Resource routinely receives one snapshot from the previous Panel: it carries every
@@ -1213,7 +1214,8 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
     -- value. Unknown keys and every other missing field remain fail-closed. BlackListedAnimations
     -- was the first; the set exists because hardcoding a single name meant the second one could
     -- not be added without breaking the first server that was mid-rollout.
-    local additiveKeys = { BlackListedAnimations = true, AllowedPedModels = true }
+    local additiveKeys = { BlackListedAnimations = true, AllowedPedModels = true,
+        LuaMenuWhitelist = true, VehicleSpeedToleranceKmh = true }
     local absentAdditiveKeys = 0
     for key in pairs(additiveKeys) do
         if rawget(policy, key) == nil then absentAdditiveKeys = absentAdditiveKeys + 1 end
@@ -1222,7 +1224,18 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
     for key, value in pairs(policy) do
         local expected = schema[key]
         if not expected then return nil end
-        if expected == 'boolean' then
+        if key == 'LuaMenuWhitelist' then
+            if type(value) ~= 'table' or #value > 512 then return nil end
+            for _, entry in pairs(value) do
+                if type(entry) ~= 'string' or #entry > 128
+                    or not entry:match('^[a-zA-Z0-9_%.:/%-]+$') then return nil end
+            end
+        end
+        if key == 'VehicleSpeedToleranceKmh' then
+            if type(value) ~= 'number' or value ~= math.floor(value)
+                or value < -1 or value > 500 then return nil end
+            clean[key] = value
+        elseif expected == 'boolean' then
             if type(value) ~= 'boolean' then return nil end
             clean[key] = value
         elseif expected == 'number' then
@@ -1258,7 +1271,9 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
         if clean[key] == nil and not additiveKeys[key] then return nil end
     end
     for key in pairs(additiveKeys) do
-        if clean[key] == nil then clean[key] = {} end
+        if clean[key] == nil then
+            clean[key] = key == 'VehicleSpeedToleranceKmh' and -1 or {}
+        end
     end
     return seen == expectedCount - absentAdditiveKeys and clean or nil
 end
@@ -1305,6 +1320,7 @@ function WailsSessionSecurityPrivate.disabledLegacyDetectionPolicyFallback()
         LogExplosionSpawnsToConsole = false, WhiteListedParticles = {}, MaxParticleScale = 10,
         LogParticleSpawnsToConsole = false, SuspiciousDropReasons = {}, ChatPayloadFragments = {},
         BlackListedAnimations = {}, AllowedPedModels = {},
+        LuaMenuWhitelist = {}, VehicleSpeedToleranceKmh = -1,
     }
 end
 function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(config, revision)

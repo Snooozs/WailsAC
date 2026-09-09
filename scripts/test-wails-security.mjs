@@ -817,7 +817,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.47['"]/, "resource version must be 0.2.47");
+assert.match(manifest, /version\s+['"]0\.2\.48['"]/, "resource version must be 0.2.48");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -8670,7 +8670,9 @@ const vehicleModificationsBlock = blockBetween(
   "                    if inVehicle then",
 );
 assert.match(vehicleModificationsBlock, /native\('GetVehicleModelEstimatedMaxSpeed', nil, model\)/);
-assert.match(vehicleModificationsBlock, /currentSpeed > maxSpeed \* 1\.5/);
+assert.match(vehicleModificationsBlock, /currentSpeed > speedLimit/);
+assert.match(vehicleModificationsBlock, /maxSpeed \+ tolerance \/ 3\.6/);
+assert.match(vehicleModificationsBlock, /or \(maxSpeed \* 1\.5\)/);
 assert.match(vehicleModificationsBlock, /local tooQuick = acceleration > 15\.0/);
 assert.match(vehicleModificationsBlock, /elapsed > 0\.0 and elapsed < 2\.0/);
 assert.match(vehicleModificationsBlock, /report\('AntiVehicleModifications'/);

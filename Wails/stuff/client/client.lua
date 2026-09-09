@@ -6886,13 +6886,15 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
         MaxParticleScale = 'number', LogParticleSpawnsToConsole = 'boolean',
         SuspiciousDropReasons = 'stringList', ChatPayloadFragments = 'stringList',
         BlackListedAnimations = 'stringList', AllowedPedModels = 'stringList',
+        LuaMenuWhitelist = 'stringList', VehicleSpeedToleranceKmh = 'number',
     }
-    -- Keep this side compatible with the immediately previous Panel contract. Only an additive
-    -- list may be absent, and absence means the mitigation is disabled. Every unknown key and
+    -- Keep this side compatible with the immediately previous Panel contract. Additive fields
+    -- may be absent and retain their previous behavior. Every unknown key and
     -- every other missing field still rejects the init envelope, which is why this set has to be
     -- kept in lockstep with server.lua's copy: a key the Panel can send but this validator does
     -- not know is not a tolerated extra, it rejects the whole policy snapshot.
-    local additiveKeys = { BlackListedAnimations = true, AllowedPedModels = true }
+    local additiveKeys = { BlackListedAnimations = true, AllowedPedModels = true,
+        LuaMenuWhitelist = true, VehicleSpeedToleranceKmh = true }
     local absentAdditiveKeys = 0
     for key in Trusted.next, additiveKeys do
         if Trusted.rawget(policy, key) == nil then absentAdditiveKeys = absentAdditiveKeys + 1 end
@@ -6901,7 +6903,18 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
     for key, value in Trusted.next, policy do
         local expected = schema[key]
         if not expected then return nil end
-        if expected == 'boolean' then
+        if key == 'LuaMenuWhitelist' then
+            if Trusted.type(value) ~= 'table' or #value > 512 then return nil end
+            for _, entry in Trusted.next, value do
+                if Trusted.type(entry) ~= 'string' or #entry > 128
+                    or not Trusted.string.match(entry, '^[a-zA-Z0-9_%.:/%-]+$') then return nil end
+            end
+        end
+        if key == 'VehicleSpeedToleranceKmh' then
+            if Trusted.type(value) ~= 'number' or value ~= Trusted.math.floor(value)
+                or value < -1 or value > 500 then return nil end
+            clean[key] = value
+        elseif expected == 'boolean' then
             if Trusted.type(value) ~= 'boolean' then return nil end
             clean[key] = value
         elseif expected == 'number' then
@@ -6943,7 +6956,9 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
         if clean[key] == nil and not additiveKeys[key] then return nil end
     end
     for key in Trusted.next, additiveKeys do
-        if clean[key] == nil then clean[key] = {} end
+        if clean[key] == nil then
+            clean[key] = key == 'VehicleSpeedToleranceKmh' and -1 or {}
+        end
     end
     return seen == expectedCount - absentAdditiveKeys and clean or nil
 end
@@ -15897,13 +15912,16 @@ end)
                                     and Trusted.math.abs(now) < Trusted.math.huge
                                 then
                                     local elapsed = ((now - sample.lastTime) % 4294967296) / 1000.0
-                                    if maxSpeed > 0.0 and currentSpeed <= maxSpeed * 1.5 then
+                                    local tolerance = trustedSessionState.legacyDetectionPolicy.VehicleSpeedToleranceKmh
+                                    local speedLimit = tolerance and tolerance >= 0
+                                        and (maxSpeed + tolerance / 3.6) or (maxSpeed * 1.5)
+                                    if maxSpeed > 0.0 and currentSpeed <= speedLimit then
                                         sample.boostVehicle = 0
                                     end
                                     if vehicle == sample.lastVehicle and elapsed > 0.0 and elapsed < 2.0 then
                                         local acceleration = (currentSpeed - sample.lastSpeed) / elapsed
                                         local tooFast = sample.boostVehicle ~= vehicle
-                                            and maxSpeed > 0.0 and currentSpeed > maxSpeed * 1.5
+                                            and maxSpeed > 0.0 and currentSpeed > speedLimit
                                         local tooQuick = acceleration > 15.0
                                         if tooFast or tooQuick then
                                             report('AntiVehicleModifications', Trusted.string.format(
@@ -16468,6 +16486,12 @@ end)
                         )
                         if textureStateIntact ~= true and reportTamper then
                             reportTamper('wails-private-state-leak', 'texture-baseline-read')
+                        end
+                        for _, allowed in Trusted.ipairs(trustedSessionState.legacyDetectionPolicy.LuaMenuWhitelist or {}) do
+                            if Trusted.string.lower(allowed) == texture then
+                                textureAllowed = true
+                                break
+                            end
                         end
                         if not textureAllowed
                             and not Trusted.IsInstalledTextureAllowed(texture)

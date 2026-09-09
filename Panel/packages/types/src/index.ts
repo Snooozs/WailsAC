@@ -939,13 +939,18 @@ export function toLicensePolicySnapshot(license: {
   if (!clientVersion || compareWailsVersions(clientVersion, "0.2.47") < 0) {
     delete runtimeSettings.TeleportDetectionThreshold;
   }
+  const legacyDetectionPolicy = toLegacyDetectionPolicy(license.settings);
+  if (!clientVersion || compareWailsVersions(clientVersion, "0.2.48") < 0) {
+    delete (legacyDetectionPolicy as Partial<LegacyDetectionPolicy>).LuaMenuWhitelist;
+    delete (legacyDetectionPolicy as Partial<LegacyDetectionPolicy>).VehicleSpeedToleranceKmh;
+  }
 
   return {
     policyRevision: license.policyRevision,
     configuration,
     runtimeSettings,
     gameplayProofEnabled: license.gameplayProofEnabled,
-    legacyDetectionPolicy: toLegacyDetectionPolicy(license.settings),
+    legacyDetectionPolicy,
   };
 }
 

@@ -243,6 +243,14 @@ function validLegacyDetectionPolicy(value) {
     if (!isPlainObject(value) || Object.keys(value).length > 64) return false;
     return Object.entries(value).every(([key, entry]) => {
         if (key.length < 1 || key.length > 64) return false;
+        if (key === 'VehicleSpeedToleranceKmh') {
+            return Number.isSafeInteger(entry) && entry >= -1 && entry <= 500;
+        }
+        if (key === 'LuaMenuWhitelist') {
+            return Array.isArray(entry) && entry.length <= 512
+                && entry.every((name) => typeof name === 'string' && name.length <= 128
+                    && /^[a-zA-Z0-9_.:/-]+$/.test(name));
+        }
         if (typeof entry === 'boolean') return true;
         if (typeof entry === 'number') {
             return Number.isFinite(entry) && entry >= -2147483648 && entry <= 4294967295;

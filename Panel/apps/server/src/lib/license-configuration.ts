@@ -1,7 +1,7 @@
 import {
   DEFAULT_LICENSE_CONFIGURATION,
   defaultLegacyDetectionPolicy,
-  isLegacyDetectionPolicy,
+  toLegacyDetectionPolicy,
   RUNTIME_LICENSE_SETTINGS_DEFAULTS,
   type BypassGroup,
   type LicenseConfiguration,
@@ -95,9 +95,7 @@ export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseS
           (entry): entry is BypassGroup => !!entry && typeof entry === "object" && !Array.isArray(entry),
         )
       : [],
-    LegacyDetectionPolicy: isLegacyDetectionPolicy(supportedSettings.LegacyDetectionPolicy)
-      ? supportedSettings.LegacyDetectionPolicy
-      : defaultLegacyDetectionPolicy(),
+    LegacyDetectionPolicy: toLegacyDetectionPolicy(supportedSettings),
   };
 }
 

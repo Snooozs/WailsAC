@@ -574,7 +574,9 @@ describe("license settings authorization", () => {
 
   it("persists the Teleport threshold through policy saves and rejects invalid thresholds before writing", async () => {
     const configuration = withLicenseConfigurationDefaults({ Teleport: true });
-    const settings = { ...defaultLicenseSettings(), TeleportDetectionThreshold: 4 };
+    const settings = { ...defaultLicenseSettings(), TeleportDetectionThreshold: 4,
+      LegacyDetectionPolicy: { ...defaultLegacyDetectionPolicy(), LuaMenuWhitelist: ["commonmenu"], VehicleSpeedToleranceKmh: 75 },
+    };
     updateLicenseWithPolicyRevisionMock.mockResolvedValue({ configuration, settings, policyRevision: 2 });
     publishLicensePolicySnapshotMock.mockResolvedValue(1);
     const app = express();
@@ -609,6 +611,18 @@ describe("license settings authorization", () => {
             ? { configuration, settings: invalidSettings } : invalidSettings),
         });
         expect(rejected.status).toBe(400);
+      }
+    }
+    for (const fields of [
+      { VehicleSpeedToleranceKmh: -2 }, { VehicleSpeedToleranceKmh: 501 },
+      { VehicleSpeedToleranceKmh: 1.5 }, { VehicleSpeedToleranceKmh: "75" },
+      { LuaMenuWhitelist: ["*"] }, { LuaMenuWhitelist: ["commonmenu", 7] },
+      { LuaMenuWhitelist: Array(513).fill("menu") },
+    ]) {
+      const invalid = { ...settings, LegacyDetectionPolicy: { ...settings.LegacyDetectionPolicy, ...fields } };
+      for (const [path, body] of [["policy", { configuration, settings: invalid }], ["settings", invalid]] as const) {
+        const response = await fetch(`${url}/${path}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        expect(response.status).toBe(400);
       }
     }
     expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();

@@ -18,6 +18,7 @@ jobs:
       - run: npm install
       - run: npm run test:security
       - run: npm run test:teleport
+      - run: npm run test:detection-settings
 
   panel:
     name: Panel tests & type-check

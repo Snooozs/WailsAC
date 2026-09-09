@@ -1009,6 +1009,7 @@ lua.lua_close(soloVm);
 console.log("Tutorial session: PASS (native booleans, timing, edge/retry, context resets, both report carriers)");
 const vehicleVector = `
 local input, worker, reports, commits, detectionConfigRevision = {}, nil, {}, {}, 1
+local trustedSessionState = { legacyDetectionPolicy = {} }
 local nativeWatchExpectedEnabled, calls, logs = false, {}, {}
 local Trusted = { type = type, math = math, string = string, table = table, pcall = pcall, tostring = tostring }
 local function LPH_JIT_MAX(fn) return fn end
@@ -1053,6 +1054,7 @@ local function step(values)
   for k, v in pairs(values or {}) do input[k] = v end
   detectionConfigRevision = input.revision or 1
   nativeWatchExpectedEnabled = input.watch == true
+  trustedSessionState.legacyDetectionPolicy.VehicleSpeedToleranceKmh = input.tolerance
   calls, logs = {}, {}
   for name, field in pairs(fields) do
     protectedDynamicFunctions[name] = nil
@@ -1078,6 +1080,18 @@ end
 assert(coroutine.resume(worker))
 fresh(); assert(step({speed = 90.0}) == 0); assert(step({speed = 90.0}) == 0)
 local count, why = step({speed = 90.01}); assert(count == 1 and why == 'Top Speed')
+for _, tolerance in ipairs({0, 36, 180, 500}) do
+  local limit = 60 + tolerance / 3.6
+  fresh(); step({speed = limit, tolerance = tolerance})
+  assert(step({speed = limit, tolerance = tolerance}) == 0, 'exact configured limit is allowed')
+  count, why = step({speed = limit + 0.01, tolerance = tolerance})
+  assert(count == 1 and why == 'Top Speed', 'exceeding configured km/h margin must report')
+end
+fresh(); step({speed = 90, tolerance = -1}); assert(step({speed = 90, tolerance = -1}) == 0)
+assert(step({speed = 90.01, tolerance = -1}) == 1, 'default retains original margin')
+fresh(); step({speed = 20, tolerance = 500})
+count, why = step({speed = 36, tolerance = 500})
+assert(count == 1 and why == 'Acceleration', 'speed tolerance must not disable acceleration checks')
 fresh(); step(); assert(step({speed = 35.0}) == 0)
 fresh(); step(); count, why = step({speed = 35.01}); assert(count == 1 and why == 'Acceleration')
 fresh(); step({speed = 100, boost = true}); assert(step({speed = 100}) == 0)

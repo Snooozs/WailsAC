@@ -17,6 +17,17 @@ import {
 } from "./license-configuration.js";
 
 describe("license settings", () => {
+  it("keeps existing policy values when adding the optional detection settings", () => {
+    const policy = defaultLegacyDetectionPolicy();
+    const { LuaMenuWhitelist: _list, VehicleSpeedToleranceKmh: _speed, ...previous } = policy;
+    previous.BlackListedVehicles = ["custom_vehicle"];
+    expect(isLegacyDetectionPolicy(previous)).toBe(true);
+    expect(withLicenseSettingsDefaults({ LegacyDetectionPolicy: previous as typeof policy }).LegacyDetectionPolicy)
+      .toMatchObject({ BlackListedVehicles: ["custom_vehicle"], LuaMenuWhitelist: [], VehicleSpeedToleranceKmh: -1 });
+    expect(withLicenseSettingsDefaults({ LegacyDetectionPolicy: {
+      ...policy, LuaMenuWhitelist: ["commonmenu"], VehicleSpeedToleranceKmh: 75,
+    } }).LegacyDetectionPolicy).toMatchObject({ LuaMenuWhitelist: ["commonmenu"], VehicleSpeedToleranceKmh: 75 });
+  });
   it("preserves valid Teleport thresholds and defaults older or malformed settings to two", () => {
     expect(defaultLicenseSettings().TeleportDetectionThreshold).toBe(2);
     expect(licenseSettingKeys.has("TeleportDetectionThreshold")).toBe(true);

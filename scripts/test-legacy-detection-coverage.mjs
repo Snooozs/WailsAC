@@ -148,7 +148,9 @@ assert.match(client, /state\.ownedVehicles\[vehicle\] = detectionNow/);
 assert.doesNotMatch(client, /authorizedIsolatedVehicles/);
 assert.doesNotMatch(client, /Trusted\.ConsumeInstalledEntityObservation\(model\)/);
 assert.match(client, /native\('IsVehiclePreviouslyOwnedByPlayer'/);
-assert.match(client, /currentSpeed > maxSpeed \* 1\.5/);
+assert.match(client, /currentSpeed > speedLimit/);
+assert.match(client, /maxSpeed \+ tolerance \/ 3\.6/);
+assert.match(client, /or \(maxSpeed \* 1\.5\)/);
 assert.match(client, /local tooQuick = acceleration > 15\.0/);
 assert.match(client, /Trusted\.IsInstalledTextureAllowed\(texture\)/);
 assert.match(client, /allowedWeaponsAuthority\(\s*'contains', state, candidate\.normalized/);
@@ -375,8 +377,13 @@ assert.deepEqual(
   serverAdditiveKeys,
   "client and server must tolerate exactly the same absent additive policy keys",
 );
-assert.deepEqual(serverAdditiveKeys, ["AllowedPedModels", "BlackListedAnimations"]);
+assert.deepEqual(serverAdditiveKeys, ["AllowedPedModels", "BlackListedAnimations", "LuaMenuWhitelist", "VehicleSpeedToleranceKmh"]);
 for (const key of serverAdditiveKeys) {
+  if (key === "VehicleSpeedToleranceKmh") {
+    for (const source of [server, client]) assert.match(source, /VehicleSpeedToleranceKmh = 'number'/);
+    assert.match(server, /VehicleSpeedToleranceKmh = -1,/);
+    continue;
+  }
   assert.match(server, new RegExp(`${key} = 'stringList',`));
   assert.match(client, new RegExp(`${key} = 'stringList',`));
   // The disabled-rollout fallback has to carry it too, or a resource that is newer than its
@@ -387,7 +394,7 @@ for (const key of serverAdditiveKeys) {
 // The earlier single-key form (`seen == expectedCount - 1`) silently rejected a snapshot that
 // omitted two of them, which is exactly what a two-step Panel rollout produces.
 for (const source of [server, client]) {
-  assert.match(source, /if clean\[key\] == nil then clean\[key\] = \{\} end/);
+  assert.match(source, /if clean\[key\] == nil then\s+clean\[key\] = key == 'VehicleSpeedToleranceKmh' and -1 or \{\}/);
   assert.match(source, /seen == expectedCount - absentAdditiveKeys and clean or nil/);
 }
 

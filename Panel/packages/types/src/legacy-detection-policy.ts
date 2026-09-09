@@ -40,6 +40,9 @@ export type LegacyDetectionPolicy = {
   SuspiciousDropReasons: string[];
   ChatPayloadFragments: string[];
   BlackListedAnimations: string[];
+  LuaMenuWhitelist: string[];
+  /** -1 preserves the existing 50% margin; otherwise extra km/h above the model maximum. */
+  VehicleSpeedToleranceKmh: number;
 };
 
 export const DEFAULT_LEGACY_DETECTION_POLICY: Readonly<LegacyDetectionPolicy> = Object.freeze({
@@ -199,6 +202,8 @@ export const DEFAULT_LEGACY_DETECTION_POLICY: Readonly<LegacyDetectionPolicy> = 
   // LEGACY_LIST_REQUIREMENTS - the owner curates what counts as a forced animation on their
   // server, because every framework ships its own legitimate emote and task dictionaries.
   BlackListedAnimations: [],
+  LuaMenuWhitelist: [],
+  VehicleSpeedToleranceKmh: -1,
 });
 
 export const LEGACY_POLICY_GROUPS = [
@@ -232,12 +237,25 @@ export function isLegacyDetectionPolicy(value: unknown): value is LegacyDetectio
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const input = value as Record<string, unknown>;
   const expectedKeys = Object.keys(DEFAULT_LEGACY_DETECTION_POLICY);
-  if (Object.keys(input).length !== expectedKeys.length) return false;
+  if (Object.keys(input).some((key) => !OWN.call(DEFAULT_LEGACY_DETECTION_POLICY, key))) return false;
 
   for (const key of expectedKeys) {
-    if (!OWN.call(input, key)) return false;
+    if (!OWN.call(input, key)) {
+      if (key === "LuaMenuWhitelist" || key === "VehicleSpeedToleranceKmh") continue;
+      return false;
+    }
     const expected = DEFAULT_LEGACY_DETECTION_POLICY[key as keyof LegacyDetectionPolicy];
     const candidate = input[key];
+    if (key === "VehicleSpeedToleranceKmh") {
+      if (!Number.isInteger(candidate) || Number(candidate) < -1 || Number(candidate) > 500) return false;
+      continue;
+    }
+    if (key === "LuaMenuWhitelist") {
+      if (!Array.isArray(candidate) || candidate.length > 512
+        || candidate.some((entry) => typeof entry !== "string" || entry.length > 128
+          || !/^[a-zA-Z0-9_.:/-]+$/.test(entry))) return false;
+      continue;
+    }
     if (typeof expected === "boolean") {
       if (typeof candidate !== "boolean") return false;
     } else if (typeof expected === "number") {
@@ -263,6 +281,7 @@ export function toLegacyDetectionPolicy(settings: unknown): LegacyDetectionPolic
     ? (settings as Record<string, unknown>).LegacyDetectionPolicy
     : undefined;
   return isLegacyDetectionPolicy(input) ? {
+    ...defaultLegacyDetectionPolicy(),
     ...input,
     ...Object.fromEntries(Object.entries(input).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
   } as LegacyDetectionPolicy : defaultLegacyDetectionPolicy();

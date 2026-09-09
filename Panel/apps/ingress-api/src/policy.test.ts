@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { defaultLegacyDetectionPolicy } from "@wails/types";
 
 const { dbMock } = vi.hoisted(() => ({
   dbMock: {
@@ -19,6 +20,17 @@ import {
 } from "./policy.js";
 
 describe("authoritative ingress policy snapshots", () => {
+  it("gates the new client detection settings on the authenticated resource version", async () => {
+    dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1,
+      configuration: { AntiLuaMenu: true, AntiVehicleModifications: true }, gameplayProofEnabled: false,
+      settings: { LegacyDetectionPolicy: { ...defaultLegacyDetectionPolicy(), LuaMenuWhitelist: ["commonmenu"], VehicleSpeedToleranceKmh: 75 } },
+    });
+    const older = await loadLicensePolicySnapshot("license-1", "0.2.47");
+    const current = await loadLicensePolicySnapshot("license-1", "0.2.48");
+    expect(older?.legacyDetectionPolicy).not.toHaveProperty("LuaMenuWhitelist");
+    expect(older?.legacyDetectionPolicy).not.toHaveProperty("VehicleSpeedToleranceKmh");
+    expect(current?.legacyDetectionPolicy).toMatchObject({ LuaMenuWhitelist: ["commonmenu"], VehicleSpeedToleranceKmh: 75 });
+  });
   beforeEach(() => {
     vi.clearAllMocks();
   });
