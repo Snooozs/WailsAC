@@ -6804,6 +6804,7 @@ local trustedSessionState = {
     installedNetworkObservationTimes = {},
     installedAllowedWeapons = {},
     installedAllowedTextures = {},
+    installedCameras = {},
     expectedResources = {},
     resourceHeartbeats = {},
     resourceCatalogReady = false,
@@ -6887,6 +6888,7 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
         SuspiciousDropReasons = 'stringList', ChatPayloadFragments = 'stringList',
         BlackListedAnimations = 'stringList', AllowedPedModels = 'stringList',
         LuaMenuWhitelist = 'stringList', VehicleSpeedToleranceKmh = 'number',
+        FreeCamWhitelist = 'stringList',
     }
     -- Keep this side compatible with the immediately previous Panel contract. Additive fields
     -- may be absent and retain their previous behavior. Every unknown key and
@@ -6894,7 +6896,7 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
     -- kept in lockstep with server.lua's copy: a key the Panel can send but this validator does
     -- not know is not a tolerated extra, it rejects the whole policy snapshot.
     local additiveKeys = { BlackListedAnimations = true, AllowedPedModels = true,
-        LuaMenuWhitelist = true, VehicleSpeedToleranceKmh = true }
+        LuaMenuWhitelist = true, VehicleSpeedToleranceKmh = true, FreeCamWhitelist = true }
     local absentAdditiveKeys = 0
     for key in Trusted.next, additiveKeys do
         if Trusted.rawget(policy, key) == nil then absentAdditiveKeys = absentAdditiveKeys + 1 end
@@ -6903,6 +6905,13 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
     for key, value in Trusted.next, policy do
         local expected = schema[key]
         if not expected then return nil end
+        if key == 'FreeCamWhitelist' then
+            if Trusted.type(value) ~= 'table' or #value > 512 then return nil end
+            for _, entry in Trusted.next, value do
+                if Trusted.type(entry) ~= 'string' or #entry > 128
+                    or not Trusted.string.match(entry, '^[a-zA-Z0-9_%.%-]+:[a-zA-Z0-9_]+$') then return nil end
+            end
+        end
         if key == 'LuaMenuWhitelist' then
             if Trusted.type(value) ~= 'table' or #value > 512 then return nil end
             for _, entry in Trusted.next, value do
@@ -8883,6 +8892,69 @@ Trusted.NormalizeInstalledIntentValue = function(value)
     return value % 4294967296
 end
 
+Trusted.TrackInstalledCamera = function(resource, nativeName, detail)
+    local cameras = trustedSessionState.installedCameras
+    if nativeName == 'DestroyAllCams' then
+        for handle, camera in Trusted.pairs(cameras) do
+            if camera.resource == resource then cameras[handle] = nil end
+        end
+        return
+    end
+    if nativeName == 'DestroyCam' then
+        if cameras[detail] and cameras[detail].resource == resource then cameras[detail] = nil end
+        return
+    end
+    if nativeName ~= 'CreateCam' and nativeName ~= 'CreateCamera'
+        and nativeName ~= 'CreateCamWithParams' and nativeName ~= 'CreateCameraWithParams'
+    then return end
+    if Trusted.type(detail) ~= 'table' then return end
+    local handle = detail.handle
+    if Trusted.type(handle) ~= 'number' or handle ~= Trusted.math.floor(handle)
+        or handle < 1 or handle > 2147483647 then return end
+    local cameraType = Trusted.NormalizeInstalledIntentValue(detail.cameraType)
+    if not cameraType then return end
+    local existsOk, exists = Trusted.pcall(privatePinnedNative('DoesCamExist'), handle)
+    if not existsOk or exists ~= true and exists ~= 1 then return end
+    local count = 0
+    for tracked, _ in Trusted.pairs(cameras) do
+        local ok, alive = Trusted.pcall(privatePinnedNative('DoesCamExist'), tracked)
+        if not ok or alive ~= true and alive ~= 1 then cameras[tracked] = nil
+        else count = count + 1 end
+    end
+    if count >= 512 and not cameras[handle] then return end
+    cameras[handle] = { resource = resource, cameraType = cameraType }
+end
+
+Trusted.IsWhitelistedFreeCamera = function(handle)
+    local camera = trustedSessionState.installedCameras[handle]
+    if not camera then return false end
+    local renderingOk, rendering = Trusted.pcall(privatePinnedNative('GetRenderingCam'))
+    if not renderingOk or rendering ~= handle then return false end
+    local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, camera.resource)
+    local existsOk, exists = Trusted.pcall(privatePinnedNative('DoesCamExist'), handle)
+    if not stateOk or resourceState ~= 'started' or not existsOk or exists ~= true and exists ~= 1 then
+        trustedSessionState.installedCameras[handle] = nil
+        return false
+    end
+    local policy = trustedSessionState.legacyDetectionPolicy
+    if trustedSessionState.cameraWhitelistPolicy ~= policy then
+        local allowed = {}
+        for _, entry in Trusted.ipairs(policy.FreeCamWhitelist or {}) do
+            local resource, name = Trusted.string.match(entry, '^([a-zA-Z0-9_%.%-]+):([a-zA-Z0-9_]+)$')
+            local hash = name and Trusted.NormalizeInstalledIntentValue(name)
+            if resource and hash then
+                local key = Trusted.string.lower(resource)
+                allowed[key] = allowed[key] or {}
+                allowed[key][hash] = true
+            end
+        end
+        trustedSessionState.cameraWhitelist = allowed
+        trustedSessionState.cameraWhitelistPolicy = policy
+    end
+    local allowed = trustedSessionState.cameraWhitelist[Trusted.string.lower(camera.resource)]
+    return allowed ~= nil and allowed[camera.cameraType] == true
+end
+
 Trusted.UpdateInstalledWeaponAuthorization = function(nativeName, detail, resource)
     if Trusted.type(resource) ~= 'string' or resource == '' then return false end
     if nativeName == 'RemoveAllPedWeapons' then
@@ -9176,8 +9248,10 @@ if Trusted.registerInstalledActionExport then
         end
         bucket.count = bucket.count + 1
         if bucket.count > 80 then return false end
-        -- Forward the observation for bounded diagnostics only. Do not mutate any local ignore,
-        -- weapon, texture or entity-authorization state from a client-callable export.
+        -- Camera attribution is opt-in through an exact authenticated resource:type whitelist.
+        -- It never creates a generic action grant or suppresses any other detection.
+        if action == 'camera' then Trusted.TrackInstalledCamera(invokingResource, nativeName, detail) end
+        -- All other observations remain diagnostics, not weapon/texture/entity authorization.
         local intentKind = Trusted.installedIntentNativeKinds[nativeName]
         if intentKind ~= nil then
             local normalizedDetail = Trusted.NormalizeInstalledIntentValue(detail)
@@ -9259,6 +9333,7 @@ end
 
 internalAddEventHandler('onClientResourceStop', function(stoppedResource)
     if Trusted.type(stoppedResource) ~= 'string' or stoppedResource == '' then return end
+    Trusted.TrackInstalledCamera(stoppedResource, 'DestroyAllCams')
     for _, runtimeKind in Trusted.ipairs({ 'lua', 'js' }) do
         local bridgeKey = stoppedResource .. '\0' .. runtimeKind
         trustedSessionState.installedEventBridges[bridgeKey] = nil
@@ -10356,7 +10431,9 @@ end
 -- reads no state and returns no value to the server, so a client that drops or fakes it changes
 -- nothing. Admission itself stays server-authoritative in server.lua's spawn isolation.
 secureControlHandlers.session_gate = function(data)
-    if data.phase ~= 'loading' and data.phase ~= 'admitted' then return false, 'invalid_phase' end
+    if data.phase ~= 'loading' and data.phase ~= 'admitted' and data.phase ~= 'hidden' then
+        return false, 'invalid_phase'
+    end
     return internalSendNUIMessage({ type = 'wails_session_toast', phase = data.phase })
 end
 
@@ -14824,7 +14901,14 @@ end)
                         local sameRotation = camRotation and previousRotation
                             and camRotation.x == previousRotation.x and camRotation.y == previousRotation.y
                             and camRotation.z == previousRotation.z
-                        local common = not hasGrant('camera') and not dead
+                        local whitelistedCamera = renderingCam ~= -1 and Trusted.IsWhitelistedFreeCamera(renderingCam)
+                        if whitelistedCamera then
+                            resetStrike('freecam-rendering-camera')
+                            resetStrike('freecam-occluded-foot')
+                            resetStrike('freecam-occluded')
+                            resetStrike('freecam-distance-fov')
+                        end
+                        local common = not whitelistedCamera and not hasGrant('camera') and not dead
                             and not transitionSettling
                             and not native('NetworkIsInSpectatorMode', true)
                             and not native('IsPlayerSwitchInProgress', true)
@@ -14915,7 +14999,7 @@ end)
                                 'Repeated detached gameplay camera outside the allowed distance', 'camera'
                             )
                         end
-                        state.freecamLastRotation = camRotation
+                        state.freecamLastRotation = not whitelistedCamera and camRotation or nil
                     elseif not enabled('AntiFreeCam') then
                         state.freecamNextCheckAt = 0
                         state.freecamLastRotation = nil

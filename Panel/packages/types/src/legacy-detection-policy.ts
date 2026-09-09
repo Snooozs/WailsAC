@@ -41,6 +41,7 @@ export type LegacyDetectionPolicy = {
   ChatPayloadFragments: string[];
   BlackListedAnimations: string[];
   LuaMenuWhitelist: string[];
+  FreeCamWhitelist: string[];
   /** -1 preserves the existing 50% margin; otherwise extra km/h above the model maximum. */
   VehicleSpeedToleranceKmh: number;
 };
@@ -203,6 +204,7 @@ export const DEFAULT_LEGACY_DETECTION_POLICY: Readonly<LegacyDetectionPolicy> = 
   // server, because every framework ships its own legitimate emote and task dictionaries.
   BlackListedAnimations: [],
   LuaMenuWhitelist: [],
+  FreeCamWhitelist: [],
   VehicleSpeedToleranceKmh: -1,
 });
 
@@ -241,13 +243,19 @@ export function isLegacyDetectionPolicy(value: unknown): value is LegacyDetectio
 
   for (const key of expectedKeys) {
     if (!OWN.call(input, key)) {
-      if (key === "LuaMenuWhitelist" || key === "VehicleSpeedToleranceKmh") continue;
+      if (key === "LuaMenuWhitelist" || key === "FreeCamWhitelist" || key === "VehicleSpeedToleranceKmh") continue;
       return false;
     }
     const expected = DEFAULT_LEGACY_DETECTION_POLICY[key as keyof LegacyDetectionPolicy];
     const candidate = input[key];
     if (key === "VehicleSpeedToleranceKmh") {
       if (!Number.isInteger(candidate) || Number(candidate) < -1 || Number(candidate) > 500) return false;
+      continue;
+    }
+    if (key === "FreeCamWhitelist") {
+      if (!Array.isArray(candidate) || candidate.length > 512
+        || candidate.some((entry) => typeof entry !== "string" || entry.length > 128
+          || !/^[a-zA-Z0-9_.-]+:[a-zA-Z0-9_]+$/.test(entry))) return false;
       continue;
     }
     if (key === "LuaMenuWhitelist") {

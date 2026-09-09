@@ -3193,6 +3193,8 @@
 
   function apply(phase) {
     if (!toast) { pendingPhase = phase; return; }
+    stage.hidden = phase === 'hidden';
+    if (phase === 'hidden') { reset(); return; }
     if (phase === 'loading') showLoading();
     else if (phase === 'admitted') finishAndClose();
   }
@@ -3219,7 +3221,7 @@
   window.addEventListener('message', (event) => {
     const message = event.data;
     if (!message || message.type !== 'wails_session_toast') return;
-    if (message.phase !== 'loading' && message.phase !== 'admitted') return;
+    if (message.phase !== 'loading' && message.phase !== 'admitted' && message.phase !== 'hidden') return;
     apply(message.phase);
   });
 })();

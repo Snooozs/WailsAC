@@ -17,13 +17,20 @@ import {
 } from "./license-configuration.js";
 
 describe("license settings", () => {
+  it("defaults the connection toast on, preserves explicit off and registers the setting", () => {
+    expect(defaultLicenseSettings().WailsConnectionLogs).toBe(true);
+    expect(licenseSettingKeys.has("WailsConnectionLogs")).toBe(true);
+    expect(withLicenseSettingsDefaults({}).WailsConnectionLogs).toBe(true);
+    expect(withLicenseSettingsDefaults({ WailsConnectionLogs: false }).WailsConnectionLogs).toBe(false);
+    expect(withLicenseSettingsDefaults({ WailsConnectionLogs: "false" }).WailsConnectionLogs).toBe(true);
+  });
   it("keeps existing policy values when adding the optional detection settings", () => {
     const policy = defaultLegacyDetectionPolicy();
-    const { LuaMenuWhitelist: _list, VehicleSpeedToleranceKmh: _speed, ...previous } = policy;
+    const { LuaMenuWhitelist: _list, FreeCamWhitelist: _cameras, VehicleSpeedToleranceKmh: _speed, ...previous } = policy;
     previous.BlackListedVehicles = ["custom_vehicle"];
     expect(isLegacyDetectionPolicy(previous)).toBe(true);
     expect(withLicenseSettingsDefaults({ LegacyDetectionPolicy: previous as typeof policy }).LegacyDetectionPolicy)
-      .toMatchObject({ BlackListedVehicles: ["custom_vehicle"], LuaMenuWhitelist: [], VehicleSpeedToleranceKmh: -1 });
+      .toMatchObject({ BlackListedVehicles: ["custom_vehicle"], LuaMenuWhitelist: [], FreeCamWhitelist: [], VehicleSpeedToleranceKmh: -1 });
     expect(withLicenseSettingsDefaults({ LegacyDetectionPolicy: {
       ...policy, LuaMenuWhitelist: ["commonmenu"], VehicleSpeedToleranceKmh: 75,
     } }).LegacyDetectionPolicy).toMatchObject({ LuaMenuWhitelist: ["commonmenu"], VehicleSpeedToleranceKmh: 75 });

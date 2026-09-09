@@ -174,6 +174,7 @@ const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     // for that license, and a resource that does not list it here fails auth outright.
     'BypassGroups',
     'TeleportDetectionThreshold',
+    'WailsConnectionLogs',
 ]);
 
 function validRuntimeSettings(value) {
@@ -188,6 +189,7 @@ function validRuntimeSettings(value) {
         && Number.isSafeInteger(value.BanDuration)
         && value.BanDuration >= 0
         && value.BanDuration <= 36500
+        && (value.WailsConnectionLogs === undefined || typeof value.WailsConnectionLogs === 'boolean')
         && (value.TeleportDetectionThreshold === undefined
             || (Number.isSafeInteger(value.TeleportDetectionThreshold)
                 && value.TeleportDetectionThreshold >= 1
@@ -245,6 +247,11 @@ function validLegacyDetectionPolicy(value) {
         if (key.length < 1 || key.length > 64) return false;
         if (key === 'VehicleSpeedToleranceKmh') {
             return Number.isSafeInteger(entry) && entry >= -1 && entry <= 500;
+        }
+        if (key === 'FreeCamWhitelist') {
+            return Array.isArray(entry) && entry.length <= 512
+                && entry.every((name) => typeof name === 'string' && name.length <= 128
+                    && /^[a-zA-Z0-9_.-]+:[a-zA-Z0-9_]+$/.test(name));
         }
         if (key === 'LuaMenuWhitelist') {
             return Array.isArray(entry) && entry.length <= 512

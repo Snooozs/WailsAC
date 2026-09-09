@@ -77,6 +77,8 @@ export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseS
   return {
     ...SETTINGS_DEFAULTS,
     ...supportedSettings,
+    WailsConnectionLogs: typeof supportedSettings.WailsConnectionLogs === "boolean"
+      ? supportedSettings.WailsConnectionLogs : true,
     TeleportDetectionThreshold: Number.isInteger(supportedSettings.TeleportDetectionThreshold)
       && Number(supportedSettings.TeleportDetectionThreshold) >= 1
       && Number(supportedSettings.TeleportDetectionThreshold) <= 5

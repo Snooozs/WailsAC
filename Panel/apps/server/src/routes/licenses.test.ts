@@ -574,8 +574,8 @@ describe("license settings authorization", () => {
 
   it("persists the Teleport threshold through policy saves and rejects invalid thresholds before writing", async () => {
     const configuration = withLicenseConfigurationDefaults({ Teleport: true });
-    const settings = { ...defaultLicenseSettings(), TeleportDetectionThreshold: 4,
-      LegacyDetectionPolicy: { ...defaultLegacyDetectionPolicy(), LuaMenuWhitelist: ["commonmenu"], VehicleSpeedToleranceKmh: 75 },
+    const settings = { ...defaultLicenseSettings(), TeleportDetectionThreshold: 4, WailsConnectionLogs: false,
+      LegacyDetectionPolicy: { ...defaultLegacyDetectionPolicy(), LuaMenuWhitelist: ["commonmenu"], VehicleSpeedToleranceKmh: 75, FreeCamWhitelist: ["shop:DEFAULT_SCRIPTED_CAMERA"] },
     };
     updateLicenseWithPolicyRevisionMock.mockResolvedValue({ configuration, settings, policyRevision: 2 });
     publishLicensePolicySnapshotMock.mockResolvedValue(1);
@@ -597,11 +597,19 @@ describe("license settings authorization", () => {
       body: JSON.stringify({ configuration, settings }),
     });
     expect(saved.status).toBe(200);
-    await expect(saved.json()).resolves.toMatchObject({ settings: { TeleportDetectionThreshold: 4 } });
+    await expect(saved.json()).resolves.toMatchObject({ settings: { TeleportDetectionThreshold: 4, WailsConnectionLogs: false,
+      LegacyDetectionPolicy: { FreeCamWhitelist: ["shop:DEFAULT_SCRIPTED_CAMERA"] } } });
     expect(updateLicenseWithPolicyRevisionMock).toHaveBeenCalledWith(
       "license-1", { configuration, settings }, true,
     );
     updateLicenseWithPolicyRevisionMock.mockClear();
+    for (const value of ["false", 0, null, []]) {
+      const invalid = { ...settings, WailsConnectionLogs: value };
+      for (const [path, body] of [["policy", { configuration, settings: invalid }], ["settings", invalid]] as const) {
+        const response = await fetch(`${url}/${path}`, { method: "PATCH", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+        expect(response.status).toBe(400);
+      }
+    }
     for (const threshold of [0, 6, 2.5, "3", null, true]) {
       const invalidSettings = { ...settings, TeleportDetectionThreshold: threshold };
       for (const endpoint of ["policy", "settings"]) {
@@ -618,6 +626,8 @@ describe("license settings authorization", () => {
       { VehicleSpeedToleranceKmh: 1.5 }, { VehicleSpeedToleranceKmh: "75" },
       { LuaMenuWhitelist: ["*"] }, { LuaMenuWhitelist: ["commonmenu", 7] },
       { LuaMenuWhitelist: Array(513).fill("menu") },
+      { FreeCamWhitelist: ["camera"] }, { FreeCamWhitelist: ["*:camera"] },
+      { FreeCamWhitelist: Array(513).fill("shop:camera") },
     ]) {
       const invalid = { ...settings, LegacyDetectionPolicy: { ...settings.LegacyDetectionPolicy, ...fields } };
       for (const [path, body] of [["policy", { configuration, settings: invalid }], ["settings", invalid]] as const) {

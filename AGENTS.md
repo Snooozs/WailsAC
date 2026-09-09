@@ -899,6 +899,23 @@ deployed/getestet.
 
 ### Legacy-Detection-Härtung und autorisierte Spielaktionen (2026-08-01, aktualisiert 2026-08-02)
 
+- `AntiFreeCam` hat einen Stift für `FreeCamWhitelist`: standardmäßig leer, maximal 512 exakte
+  `resource:kameratyp`-Paare (ASCII, höchstens 128 Zeichen, ohne Wildcards, Vergleich ohne
+  Groß-/Kleinschreibung). Die aktualisierte Lua-/JS-Instrumentierung ordnet die Rückgabewerte
+  der vier Kamera-Konstruktoren ihrer aufrufenden Resource und ihrem Typ/Hash zu. Nur der aktuell
+  rendernde, noch existierende Handle einer laufenden integrierten Resource darf bei einem
+  passenden Policy-Eintrag alle Freecam-Zweige ausnehmen. Zerstören/Resource-Stop entfernt die
+  Zuordnung; Wechsel der Kamera oder Entfernen des Eintrags beendet die Ausnahme. Es entsteht
+  kein allgemeiner Camera-Grant und keine Ausnahme für andere Detections oder Selbstschutz.
+  Dies ist eine ausdrückliche lokale Opt-in-Vertrauensausnahme, kein serverautoritativ bewiesener
+  Kamera-Ursprung: Code innerhalb einer freigegebenen Resource kann die Zuordnung deklarieren.
+  Deshalb nur eigene vertrauenswürdige Resources eintragen. Alte Installer bzw. nicht instrumentierte
+  Kameras erhalten keine Ausnahme; nach dem Resource-Release die Integration aktualisieren.
+- `WailsConnectionLogs` steht unter System settings und ist auch bei fehlendem gespeicherten
+  Wert eingeschaltet. `false` versteckt ausschließlich den oberen NUI-Join-Hinweis über die
+  kosmetische `session_gate`-Phase `hidden`; Admission, Schutz und echte Logs bleiben unverändert.
+  Dieser Runtime-Schlüssel und `FreeCamWhitelist` werden erst ab authentifizierter Resource-Version
+  `0.2.49` übertragen. Ältere Verbindungen bekommen die neuen Schlüssel nicht.
 - `Teleport` hat neben dem Info-Symbol einen Stift für `TeleportDetectionThreshold`:
   1–5 serverbestätigte Treffer bis zum Ban, Standard 2 im bestehenden 8-Sekunden-Fenster.
   Der Wert wird mit den übrigen Einstellungen gespeichert und ab Resource `0.2.47` über den

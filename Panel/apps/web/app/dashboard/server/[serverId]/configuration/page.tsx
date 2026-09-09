@@ -116,6 +116,7 @@ const SETTINGS_GROUPS = [
     title: "System settings",
     description: "General server and resource behavior",
     fields: [
+      ["WailsConnectionLogs", "Wails Connection Logs", "boolean"],
       ["EnableAntiBackdoors", "Enable anti-backdoors", "boolean"],
       ["StopServerWhenDetected", "Stop server on backdoor detection", "boolean"],
       ["IgnoredScripts", "Ignored scripts (comma separated)", "list"],
@@ -307,6 +308,7 @@ const CONFIGURATION_CATEGORY_ICONS: Record<string, LucideIcon> = Object.fromEntr
 ) as Record<string, LucideIcon>;
 
 const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | string[]>> = Object.freeze({
+  WailsConnectionLogs: true,
   EnableDiscordLogs: false,
   ShowIpAddress: true,
   MainWebhook: "",
@@ -434,6 +436,12 @@ function optionDescription(key: string) {
   if (key === "AutoClientLoader") {
     return "Loads compatible Lua client scripts through Wails after protected client initialization.";
   }
+  if (key === "WailsConnectionLogs") {
+    return "Shows the Wails connection notification at the top of the player's screen when joining. Enabled by default. Turning it off only hides this NUI message; protection and connection logs are unchanged. Requires Wails 0.2.49 or newer.";
+  }
+  if (key === "AntiFreeCam") {
+    return "Detects detached or contradictory camera views. The pencil lets you exempt exact resource:camera-type pairs while their registered camera is rendering. Requires the Wails Lua/JS integration in that resource; other detections remain active.";
+  }
   if (key === "AntiPlayerCrasher") {
     return "Detects major player-crashing methods used by cheaters.";
   }
@@ -554,6 +562,7 @@ function ListOptionEditor({
   values,
   numberList,
   textureNames = false,
+  cameraNames = false,
   onChange,
 }: {
   id: string;
@@ -562,6 +571,7 @@ function ListOptionEditor({
   values: Array<string | number>;
   numberList: boolean;
   textureNames?: boolean;
+  cameraNames?: boolean;
   onChange: (values: Array<string | number>) => void;
 }) {
   const [newItem, setNewItem] = useState("");
@@ -575,7 +585,8 @@ function ListOptionEditor({
       const trimmed = rawItem.trim();
       if (!trimmed || trimmed.length > 128) continue;
       if (textureNames && !/^[a-zA-Z0-9_.:/-]+$/.test(trimmed)) continue;
-      const value = numberList ? Number(trimmed) : textureNames ? trimmed.toLowerCase() : trimmed;
+      if (cameraNames && !/^[a-zA-Z0-9_.-]+:[a-zA-Z0-9_]+$/.test(trimmed)) continue;
+      const value = numberList ? Number(trimmed) : textureNames || cameraNames ? trimmed.toLowerCase() : trimmed;
       if (numberList && (!Number.isSafeInteger(value) || Number(value) < -2_147_483_648 || Number(value) > 4_294_967_295)) {
         continue;
       }
@@ -613,14 +624,14 @@ function ListOptionEditor({
         <InfoHint label={label} description={description} />
       </div>
       <div className="space-y-2 p-3">
-        <div className={textureNames ? "flex flex-wrap gap-2" : "flex flex-col gap-2 sm:flex-row"}>
+        <div className={textureNames || cameraNames ? "flex flex-wrap gap-2" : "flex flex-col gap-2 sm:flex-row"}>
           <Input
             id={id}
             value={newItem}
             onChange={(event) => setNewItem(event.target.value)}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
-            placeholder={textureNames ? "Exact texture name, e.g. commonmenu" : "Add a model name or hash, or paste a comma/newline separated list..."}
+            placeholder={cameraNames ? "resource:CAMERA_TYPE" : textureNames ? "Exact texture name, e.g. commonmenu" : "Add a model name or hash, or paste a comma/newline separated list..."}
             className="flex-1"
           />
           <Button type="button" variant="outline" size="sm" onClick={() => addItems([newItem])}>Add</Button>
@@ -903,7 +914,7 @@ export default function ConfigurationPage() {
             description={optionDescription(item)}
             beta={BETA_DETECTION_TYPES.has(item)}
             warning={detectionWarning(item)}
-            details={["Teleport", "AntiLuaMenu", "AntiVehicleModifications"].includes(item) ? (
+            details={["Teleport", "AntiLuaMenu", "AntiFreeCam", "AntiVehicleModifications"].includes(item) ? (
               <Popover>
                 <PopoverTrigger
                   aria-label={`Edit ${detectionLabel(item)} settings`}
@@ -934,6 +945,18 @@ export default function ConfigurationPage() {
                     </SelectContent>
                   </Select>
                   <p className="text-xs text-muted-foreground">The selected detection triggers the ban.</p>
+                  </> : item === "AntiFreeCam" ? <>
+                    <PopoverDescription>{optionDescription(item)}</PopoverDescription>
+                    <ListOptionEditor
+                      id="freecam-whitelist"
+                      label="Whitelisted cameras"
+                      description="Exact resource:camera-type pairs, case-insensitive. No wildcards. Starts empty."
+                      values={legacyPolicy.FreeCamWhitelist}
+                      numberList={false}
+                      cameraNames
+                      onChange={(entries) => setLegacyPolicyList("FreeCamWhitelist", entries)}
+                    />
+                    <p className="text-xs text-muted-foreground">Trust only your own camera resources. Any matching camera created inside that resource is exempt from Freecam. Requires Wails 0.2.49 or newer and updated Lua/JS integration.</p>
                   </> : item === "AntiLuaMenu" ? <>
                     <PopoverDescription>{optionDescription(item)}</PopoverDescription>
                     <ListOptionEditor
@@ -980,7 +1003,7 @@ export default function ConfigurationPage() {
     return (
       <SectionCard key={group.title} title={group.title} description={group.description} icon={Settings}>
         {fields.map(([key, label, type]) => {
-          const value = mergedSettings[key];
+          const value = mergedSettings[key] ?? SETTINGS_DEFAULTS[key];
           if (type === "boolean") {
             return (
               <BooleanOption

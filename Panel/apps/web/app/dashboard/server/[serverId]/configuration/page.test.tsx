@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import { DEFAULT_LICENSE_CONFIGURATION, defaultLegacyDetectionPolicy } from "@/lib/types";
@@ -16,17 +16,53 @@ vi.mock("@/lib/queries", () => ({
   useUpdateLicenseSettings: () => ({ mutateAsync: vi.fn(), isPending: false }),
   useUpdatePolicy: () => ({ mutateAsync: save, isPending: false }),
 }));
-afterEach(() => { cleanup(); vi.clearAllMocks(); });
+afterEach(() => { cleanup(); vi.clearAllMocks(); vi.unstubAllGlobals(); });
 async function openSettings(user: ReturnType<typeof userEvent.setup>, label: string) {
   const trigger = screen.getByLabelText(label);
   if (trigger.getAttribute("aria-expanded") !== "true") await user.click(trigger);
 }
 
 describe("Detection settings", () => {
+  it("starts with an empty camera whitelist, saves exact pairs and clears them", async () => {
+    const user = userEvent.setup();
+    render(<ConfigurationPage />);
+    await openSettings(user, "Edit Anti FreeCam settings");
+    const input = await screen.findByLabelText("Whitelisted cameras");
+    expect(input).toHaveValue("");
+    expect(within(screen.getByRole("dialog")).getByText("No items added")).toBeInTheDocument();
+    fireEvent.paste(input, { clipboardData: { getData: () => "shop:DEFAULT_SCRIPTED_CAMERA, shop:default_scripted_camera, *:camera" } });
+    await user.click(screen.getByText("Save changes", { selector: "button" }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({
+      settings: expect.objectContaining({ LegacyDetectionPolicy: expect.objectContaining({ FreeCamWhitelist: ["shop:default_scripted_camera"] }) }),
+    })));
+    await waitFor(() => expect(screen.getByText("Save changes", { selector: "button" })).toBeDisabled());
+    await openSettings(user, "Edit Anti FreeCam settings");
+    const restored = await screen.findByLabelText("Whitelisted cameras");
+    fireEvent.change(restored, { target: { value: "shop:DEFAULT_SCRIPTED_CAMERA" } });
+    fireEvent.keyDown(restored, { key: "Enter" });
+    await openSettings(user, "Edit Anti FreeCam settings");
+    await user.click(within(screen.getByRole("dialog")).getByText("Clear All", { selector: "button" }));
+    await openSettings(user, "Edit Anti FreeCam settings");
+    expect(within(screen.getByRole("dialog")).getByText("No items added")).toBeInTheDocument();
+  }, 10_000);
+
+  it("defaults the connection toast on and persists an explicit off value", async () => {
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    const user = userEvent.setup();
+    render(<ConfigurationPage />);
+    fireEvent.change(screen.getByPlaceholderText("Search configuration options..."), { target: { value: "Wails Connection Logs" } });
+    const toggle = screen.getByRole("switch", { name: "Wails Connection Logs" });
+    expect(toggle).toBeChecked();
+    expect(screen.getByLabelText("More information about Wails Connection Logs")).toBeInTheDocument();
+    await user.click(toggle);
+    await user.click(screen.getByText("Save changes", { selector: "button" }));
+    await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({ settings: expect.objectContaining({ WailsConnectionLogs: false }) })));
+  });
+
   it("uses a themed Teleport select, saves the threshold, and restores saved values on cancel", async () => {
     const user = userEvent.setup();
     render(<ConfigurationPage />);
-    expect(screen.getAllByLabelText(/^Edit .* settings$/)).toHaveLength(2);
+    expect(screen.getAllByLabelText(/^Edit .* settings$/)).toHaveLength(3);
     await openSettings(user, "Edit Teleport settings");
     const threshold = await screen.findByLabelText("Detections before ban");
     expect(threshold).toHaveTextContent("2");

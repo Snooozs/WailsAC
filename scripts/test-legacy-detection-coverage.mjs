@@ -377,7 +377,7 @@ assert.deepEqual(
   serverAdditiveKeys,
   "client and server must tolerate exactly the same absent additive policy keys",
 );
-assert.deepEqual(serverAdditiveKeys, ["AllowedPedModels", "BlackListedAnimations", "LuaMenuWhitelist", "VehicleSpeedToleranceKmh"]);
+assert.deepEqual(serverAdditiveKeys, ["AllowedPedModels", "BlackListedAnimations", "FreeCamWhitelist", "LuaMenuWhitelist", "VehicleSpeedToleranceKmh"]);
 for (const key of serverAdditiveKeys) {
   if (key === "VehicleSpeedToleranceKmh") {
     for (const source of [server, client]) assert.match(source, /VehicleSpeedToleranceKmh = 'number'/);
@@ -641,6 +641,6 @@ assert.match(client, /report\('AntiWeaponSpawner', 'Unattributed weapon appeared
 // reads as legitimate. Inverting that default would turn a failed native read into a ban.
 assert.match(client, /local distanceFromCam = camera and #\(camera - coords\) or 0\.0/);
 // All three AntiFreeCam branches skip spawn, respawn, switch and fade transitions.
-assert.match(client, /local common = not hasGrant\('camera'\) and not dead\s*\n\s*and not transitionSettling/);
+assert.match(client, /local common = not whitelistedCamera and not hasGrant\('camera'\) and not dead\s*\n\s*and not transitionSettling/);
 
 console.log("Legacy detection Alt->Neu coverage matrix: PASS");

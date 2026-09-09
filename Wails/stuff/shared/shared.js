@@ -2065,9 +2065,18 @@ function isIgnoredEvent(eventName) {
       "StartNetworkedParticleFxNonLoopedOnEntityBone", "StartNetworkedParticleFxNonLoopedOnPedBone",
     ]) wrapEntityIntent(name, (effectName) => effectName);
     for (const name of [
-      "CreateCam", "CreateCamera", "CreateCamWithParams", "CreateCameraWithParams", "DestroyCam",
-      "DestroyAllCams",
-    ]) wrap(name, "camera");
+      "CreateCam", "CreateCamera", "CreateCamWithParams", "CreateCameraWithParams",
+    ]) {
+      const original = globalThis[name];
+      if (typeof original !== "function") continue;
+      globalThis[name] = function (cameraType, ...args) {
+        const handle = original(cameraType, ...args);
+        try { observe("camera", name, true, { handle, cameraType }); } catch (_) {}
+        return handle;
+      };
+    }
+    wrap("DestroyCam", "camera", undefined, (handle) => handle);
+    wrap("DestroyAllCams", "camera");
     wrap("RenderScriptCams", "camera", undefined, (render, ease, easeTime) => ({
       toggle: render, ease, easeTime,
     }));

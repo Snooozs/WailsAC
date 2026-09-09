@@ -20,6 +20,17 @@ import {
 } from "./policy.js";
 
 describe("authoritative ingress policy snapshots", () => {
+  it("keeps camera settings away from pre-0.2.49 connections", async () => {
+    dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1, configuration: { AntiFreeCam: true }, gameplayProofEnabled: false,
+      settings: { WailsConnectionLogs: false, LegacyDetectionPolicy: { ...defaultLegacyDetectionPolicy(), FreeCamWhitelist: ["shop:DEFAULT_SCRIPTED_CAMERA"] } },
+    });
+    const older = await loadLicensePolicySnapshot("license-1", "0.2.48");
+    const current = await loadLicensePolicySnapshot("license-1", "0.2.49");
+    expect(older?.legacyDetectionPolicy).not.toHaveProperty("FreeCamWhitelist");
+    expect(older?.runtimeSettings).not.toHaveProperty("WailsConnectionLogs");
+    expect(current?.legacyDetectionPolicy.FreeCamWhitelist).toEqual(["shop:DEFAULT_SCRIPTED_CAMERA"]);
+    expect(current?.runtimeSettings.WailsConnectionLogs).toBe(false);
+  });
   it("gates the new client detection settings on the authenticated resource version", async () => {
     dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1,
       configuration: { AntiLuaMenu: true, AntiVehicleModifications: true }, gameplayProofEnabled: false,

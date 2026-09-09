@@ -23,7 +23,9 @@ for (const version of [undefined, "0.2.46", "0.2.47", "0.2.48-beta.1"]) {
   assert.equal(snapshot.legacyDetectionPolicy.VehicleSpeedToleranceKmh, undefined);
   assert.deepEqual(snapshot.legacyDetectionPolicy.BlackListedVehicles, policy.BlackListedVehicles);
 }
-for (const version of ["0.2.48", "0.2.49"]) {
+const previousPolicy = { ...policy }; delete previousPolicy.FreeCamWhitelist;
+assert.deepEqual(toLicensePolicySnapshot(fixture, "0.2.48").legacyDetectionPolicy, previousPolicy);
+for (const version of ["0.2.49", "0.2.50"]) {
   assert.deepEqual(toLicensePolicySnapshot(fixture, version).legacyDetectionPolicy, policy);
 }
 for (const validate of [isLegacyDetectionPolicy, jsValidator]) {

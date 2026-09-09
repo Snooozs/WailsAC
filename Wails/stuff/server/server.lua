@@ -1006,6 +1006,7 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
         EnableBans = true,
         BanIpAddress = true,
         LogConnectionsToConsole = true,
+        WailsConnectionLogs = true,
         LogOnConnect = true,
         LogOnDisconnect = true,
         AntiVPN = true,
@@ -1162,7 +1163,8 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     -- malformed" - which is exactly what shipping DevMode/AutoUpdate ahead of this did on
     -- 2026-08-30. Deploy order must be resource first, Panel second; this range is what makes a
     -- mistake there survivable instead of fatal.
-    if seen < 16 or seen > 22 then return nil end
+    if seen < 16 or seen > 23 then return nil end
+    if clean.WailsConnectionLogs == nil then clean.WailsConnectionLogs = true end
     if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
     -- Additive staff switches. An older Panel omits them, so they default here rather than failing
     -- the snapshot: absent means "diagnostics off, updates on", which is the shipped behaviour.
@@ -1207,6 +1209,7 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
         SuspiciousDropReasons = 'stringList', ChatPayloadFragments = 'stringList',
         BlackListedAnimations = 'stringList', AllowedPedModels = 'stringList',
         LuaMenuWhitelist = 'stringList', VehicleSpeedToleranceKmh = 'number',
+        FreeCamWhitelist = 'stringList',
     }
     -- Additive keys. This contract is otherwise exact, and during the rollout of an additive field
     -- a newer Resource routinely receives one snapshot from the previous Panel: it carries every
@@ -1215,7 +1218,7 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
     -- was the first; the set exists because hardcoding a single name meant the second one could
     -- not be added without breaking the first server that was mid-rollout.
     local additiveKeys = { BlackListedAnimations = true, AllowedPedModels = true,
-        LuaMenuWhitelist = true, VehicleSpeedToleranceKmh = true }
+        LuaMenuWhitelist = true, VehicleSpeedToleranceKmh = true, FreeCamWhitelist = true }
     local absentAdditiveKeys = 0
     for key in pairs(additiveKeys) do
         if rawget(policy, key) == nil then absentAdditiveKeys = absentAdditiveKeys + 1 end
@@ -1224,6 +1227,13 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
     for key, value in pairs(policy) do
         local expected = schema[key]
         if not expected then return nil end
+        if key == 'FreeCamWhitelist' then
+            if type(value) ~= 'table' or #value > 512 then return nil end
+            for _, entry in pairs(value) do
+                if type(entry) ~= 'string' or #entry > 128
+                    or not entry:match('^[a-zA-Z0-9_%.%-]+:[a-zA-Z0-9_]+$') then return nil end
+            end
+        end
         if key == 'LuaMenuWhitelist' then
             if type(value) ~= 'table' or #value > 512 then return nil end
             for _, entry in pairs(value) do
@@ -1321,6 +1331,7 @@ function WailsSessionSecurityPrivate.disabledLegacyDetectionPolicyFallback()
         LogParticleSpawnsToConsole = false, SuspiciousDropReasons = {}, ChatPayloadFragments = {},
         BlackListedAnimations = {}, AllowedPedModels = {},
         LuaMenuWhitelist = {}, VehicleSpeedToleranceKmh = -1,
+        FreeCamWhitelist = {},
     }
 end
 function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot(config, revision)
@@ -9759,7 +9770,9 @@ local function handleSecureTransportReady(src)
     -- carrier only just became usable, so this is the earliest point we can tell them why they are
     -- briefly alone. A failed send means no toast, never a changed admission decision.
     if state.spawnIsolation then
-        sendSecureControl(src, 'session_gate', { phase = 'loading' })
+        sendSecureControl(src, 'session_gate', {
+            phase = Wails.RuntimeSettings.WailsConnectionLogs == false and 'hidden' or 'loading',
+        })
     end
 end
 
@@ -11198,7 +11211,9 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
             state.spawnIsolation = nil
             -- The player is in their real routing bucket from here on; let the toast finish and
             -- close. Cosmetic, and deliberately after the release actually succeeded above.
-            sendSecureControl(src, 'session_gate', { phase = 'admitted' })
+            sendSecureControl(src, 'session_gate', {
+                phase = Wails.RuntimeSettings.WailsConnectionLogs == false and 'hidden' or 'admitted',
+            })
             WailsSessionSecurityPrivate.logBootstrapStage(
                 src,
                 state,

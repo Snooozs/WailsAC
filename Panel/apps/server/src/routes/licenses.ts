@@ -361,6 +361,9 @@ function stripUnknownKeys(known: ReadonlySet<string>, kind: string) {
 const settingsRecordSchema = z
   .record(z.string().min(1).max(64), settingValueSchema)
   .superRefine((settings, ctx) => {
+    if (settings.WailsConnectionLogs !== undefined && typeof settings.WailsConnectionLogs !== "boolean") {
+      ctx.addIssue({ code: "custom", path: ["WailsConnectionLogs"], message: "Wails Connection Logs must be a boolean." });
+    }
     if (settings.TeleportDetectionThreshold !== undefined
       && !z.number().int().min(1).max(5).safeParse(settings.TeleportDetectionThreshold).success) {
       ctx.addIssue({

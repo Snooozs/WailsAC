@@ -817,7 +817,7 @@ assert.match(browserTransport, /function announceBrowserReady\(attempt = 0\)/);
 assert.match(browserTransport, /if \(attempt >= 240\)/);
 assert.match(browserTransport, /setTimeout\(\(\) => announceBrowserReady\(attempt \+ 1\), 250\)/);
 
-assert.match(manifest, /version\s+['"]0\.2\.48['"]/, "resource version must be 0.2.48");
+assert.match(manifest, /version\s+['"]0\.2\.49['"]/, "resource version must be 0.2.49");
 assert.match(manifest, /stuff\/server\/ingress\.js/);
 assert.doesNotMatch(manifest, /stuff\/server\/transport\.js/);
 assert.doesNotMatch(manifest, /web\/secure-transport\.js/, "secure-transport.js was merged into ui.js and no longer ships as its own file");
@@ -2254,7 +2254,7 @@ assert.match(
 );
 assert.match(
   server,
-  /if seen < 16 or seen > 22 then return nil end/,
+  /if seen < 16 or seen > 23 then return nil end/,
   "the runtime settings key count must tolerate a Panel with or without the additive keys",
 );
 // An additive runtime setting has to be optional in ingress.js's allowlist too. It validates the
@@ -12567,7 +12567,8 @@ const clientObservationExportStart = client.indexOf("Trusted.pcall(Trusted.regis
 const clientObservationExportEnd = client.indexOf("internalAddEventHandler('onClientResourceStop'", clientObservationExportStart);
 assert.ok(clientObservationExportStart >= 0 && clientObservationExportEnd > clientObservationExportStart);
 const clientObservationExport = client.slice(clientObservationExportStart, clientObservationExportEnd);
-assert.match(clientObservationExport, /Forward the observation for bounded diagnostics only/);
+assert.match(clientObservationExport, /All other observations remain diagnostics/);
+assert.match(clientObservationExport, /if action == 'camera' then Trusted\.TrackInstalledCamera\(invokingResource, nativeName, detail\) end/);
 assert.doesNotMatch(clientObservationExport, /installedActionObservations|lastInstalledTeleportAt|lastInstalledCamEaseAt/);
 assert.doesNotMatch(clientObservationExport, /UpdateInstalledWeaponAuthorization|UpdateInstalledTextureAuthorization/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);

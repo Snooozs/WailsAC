@@ -1553,10 +1553,18 @@ if not isServer then
 
     for _, nativeName in ipairs({
         'CreateCam', 'CreateCamera', 'CreateCamWithParams', 'CreateCameraWithParams',
-        'DestroyCam', 'DestroyAllCams',
     }) do
-        installHook(nativeName, 'camera')
+        local original = _G[nativeName]
+        if type(original) == 'function' then
+            _G[nativeName] = function(cameraType, ...)
+                local handle = original(cameraType, ...)
+                pcall(observe, 'camera', nativeName, true, { handle = handle, cameraType = cameraType })
+                return handle
+            end
+        end
     end
+    installHook('DestroyCam', 'camera', nil, function(handle) return handle end)
+    installHook('DestroyAllCams', 'camera')
     installHook('RenderScriptCams', 'camera', nil, function(render, ease, easeTime)
         return { toggle = render, ease = ease, easeTime = easeTime }
     end)

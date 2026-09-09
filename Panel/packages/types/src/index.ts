@@ -734,6 +734,7 @@ export type RuntimeLicenseSettings = {
   EnableBans: boolean;
   /** Teleport strikes within the existing eight-second window. Absent means two. */
   TeleportDetectionThreshold?: number;
+  WailsConnectionLogs?: boolean;
   BanDuration: number;
   BanIpAddress: boolean;
   BanMessage: string;
@@ -786,6 +787,7 @@ export type LicensePolicySnapshot = {
 
 export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings> = Object.freeze({
   EnableBans: true,
+  WailsConnectionLogs: true,
   BanDuration: 0,
   BanIpAddress: false,
   BanMessage: "You have been banned from this server.",
@@ -940,6 +942,10 @@ export function toLicensePolicySnapshot(license: {
     delete runtimeSettings.TeleportDetectionThreshold;
   }
   const legacyDetectionPolicy = toLegacyDetectionPolicy(license.settings);
+  if (!clientVersion || compareWailsVersions(clientVersion, "0.2.49") < 0) {
+    delete runtimeSettings.WailsConnectionLogs;
+    delete (legacyDetectionPolicy as Partial<LegacyDetectionPolicy>).FreeCamWhitelist;
+  }
   if (!clientVersion || compareWailsVersions(clientVersion, "0.2.48") < 0) {
     delete (legacyDetectionPolicy as Partial<LegacyDetectionPolicy>).LuaMenuWhitelist;
     delete (legacyDetectionPolicy as Partial<LegacyDetectionPolicy>).VehicleSpeedToleranceKmh;
