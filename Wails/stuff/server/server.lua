@@ -23,6 +23,7 @@ end
 Wails = Wails or {}
 
 local resourceName = GetCurrentResourceName()
+local logPlayerDev
 local trustedGetInvokingResource = GetInvokingResource
 local trustedPcall = pcall
 local trustedRawget = rawget
@@ -3353,7 +3354,7 @@ function WailsSessionSecurityPrivate.logPolicySnapshot(snapshot, label)
         tostring(snapshot.gameplayProofEnabled)
     ))
 end
-local function logPlayerDev(src, msg) logDev(msg); pushPlayerDevLog(src, 'dev', msg) end
+logPlayerDev = function(src, msg) logDev(msg); pushPlayerDevLog(src, 'dev', msg) end
 local function logPlayerWarn(src, msg) logWarn(msg); pushPlayerDevLog(src, 'warn', msg) end
 WailsSessionSecurityPrivate.logProtectionChannelDesync = function(src, code, details)
     logPlayerDev(src, ('protection channel reconnect: code=%s %s'):format(
@@ -8560,7 +8561,7 @@ function Wails.SyncPlayerIdentifiers(src, includeClientFingerprints)
     }
 
     CreateThread(function()
-        local encoded, payload = pcall(json.encode, roster)
+        local encoded, payload = pcall(json.encode, roster.players)
         if not encoded then
             logDev('player identifier sync encode failed for src=' .. tostring(src))
             return

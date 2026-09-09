@@ -15,6 +15,48 @@ const server = toLf(fs.readFileSync(path.join(root, "Wails", "stuff", "server", 
 const client = toLf(fs.readFileSync(path.join(root, "Wails", "stuff", "client", "client.lua"), "utf8"));
 const ingressHandlers = toLf(fs.readFileSync(path.join(root, "Panel", "apps", "ingress-api", "src", "handlers.ts"), "utf8"));
 
+// The JS export wraps this JSON array in { players: ... }; Lua must not wrap it too.
+const playerSyncSource = server.slice(server.indexOf("function Wails.SyncPlayerIdentifiers("),
+  server.indexOf("-- Ban enforcement at the door:"));
+const playerSyncVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(playerSyncVm);
+const playerSyncVector = `
+  local forwarded, encodedPlayers
+  local identifiers = { { type = 'LICENSE', value = 'license:test' } }
+  local expectedJson = '[{"playerLicense":"license:test","playerName":"Test player","identifiers":[{"type":"LICENSE","value":"license:test"}]}]'
+  Wails = { GetPlayerSecurityIdentifiers = function() return identifiers end }
+  WailsSessionSecurityPrivate = { ensureConnectionEpoch = function() return 1 end }
+  function GetPlayerName() return 'Test player' end
+  function GetPlayerIdentifierByType() return 'license:test' end
+  function CreateThread(fn) fn() end
+  function logDev(message) error(message) end
+  json = { encode = function(players)
+    assert(#players == 1 and players.players == nil, 'the export needs a player array')
+    assert(players[1].playerLicense == 'license:test' and players[1].playerName == 'Test player')
+    assert(players[1].identifiers == identifiers, 'identifier data must survive serialization')
+    encodedPlayers = true
+    return expectedJson
+  end }
+  function ingress() return {
+    wailsIsConnected = function() return true end,
+    wailsSyncPlayers = function(_, payload, requestId)
+      assert(requestId == 'sync-test')
+      forwarded = payload
+    end,
+  } end
+  function callIngress(fn, timeout, payload)
+    assert(timeout == 10000)
+    fn(payload, 'sync-test')
+    return { ok = true }
+  end
+${playerSyncSource}
+  Wails.SyncPlayerIdentifiers(1, false)
+  assert(encodedPlayers and forwarded == expectedJson, 'the array must reach the JS export')
+`;
+assert.equal(lauxlib.luaL_loadstring(playerSyncVm, to_luastring(playerSyncVector)), 0);
+const playerSyncStatus = lua.lua_pcall(playerSyncVm, 0, 0, 0);
+assert.equal(playerSyncStatus, 0, `player identifier sync failed: ${lua.lua_tojsstring(playerSyncVm, -1)}`);
+
 for (const contract of [
   /validateAdmissionIdentifiers/,
   /missing-license-identifier/,
@@ -358,14 +400,20 @@ const witnessSource = server.slice(
   server.indexOf("function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)"),
 );
 assert.ok(witnessSource.includes("consumeClientMovementWitness"));
+// Preserve the logger's real declaration order: a global no-op hides Lua forward-reference bugs.
+const loggerStatements = [...server.matchAll(/^(?:local (?:function )?)?logPlayerDev\b[^\n]*$/gm)];
+assert.ok(loggerStatements.length > 0);
+const witnessStart = server.indexOf(witnessSource);
+const loggerBeforeWitness = loggerStatements.filter((entry) => entry.index < witnessStart).map((entry) => entry[0]).join("\n");
+const loggerAfterWitness = loggerStatements.filter((entry) => entry.index >= witnessStart).map((entry) => entry[0]).join("\n");
 const witnessVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(witnessVm);
 const witnessVector = `
   local now = 0
   function GetGameTimer() return now end
-  -- consumeClientMovementWitness names its refusal reason on the dev channel now; the vector
-  -- only cares about the decision, so a sink is enough.
-  function logPlayerDev() end
+  function logDev() end
+  function pushPlayerDevLog() end
+${loggerBeforeWitness}
   WailsSessionSecurityPrivate = {
     clientMovementWitnesses = {}, clientMovementWitnessTtlMs = 5000,
     clientMovementWitnessBudget = 4, clientMovementWitnessWindowMs = 60000,
@@ -375,6 +423,7 @@ const witnessVector = `
     isInstalledIntegrationResource = function(name) return name == 'esx' end,
   }
 ${witnessSource}
+${loggerAfterWitness}
   local P = WailsSessionSecurityPrivate
   assert(P.recordClientMovementWitness(1, 'esx') == true)
   assert(P.consumeClientMovementWitness(1) == true, 'fresh witness consumable')
