@@ -10755,7 +10755,7 @@ assert.equal(
 // halves of the fence drifted apart in the first place.
 assert.doesNotMatch(client, /local readers = \{ readerA, readerB, readerC, readerD, readerE \}/);
 assert.equal(
-  client.match(/local function gameplayMajorityFive\(/g).length,
+  client.match(/local (?:function gameplayMajorityFive\(|gameplayMajorityFive = LPH_JIT_MAX\(function\()/g).length,
   3,
   "gameplayMajorityFive must exist once in the fence plus the two legacy authority fences",
 );

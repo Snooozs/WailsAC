@@ -13000,13 +13000,13 @@ end)
         -- resolved instead of all of them up front. Equivalent because this body never yields, so
         -- no value can change between the old snapshot point and the resolve point.
         local function makeReader()
-            return function(name) return Trusted.rawget(guard, name) end
+            return LPH_JIT_MAX(function(name) return Trusted.rawget(guard, name) end)
         end
 
         local readerA = makeReader()
         local readerB = makeReader()
         local readerC = makeReader()
-        return function(context)
+        return LPH_JIT_MAX(function(context)
             -- The accessors are checked once per crossing rather than pcall-wrapped per name: 37
             -- names times three readers would otherwise be 111 pcalls on this path. A reader that
             -- throws still fails closed - runAuthorityFence calls this whole function through a
@@ -13023,7 +13023,7 @@ end)
             end
 
             local intact = true
-            local function resolve(name, expectedType)
+            local resolve = LPH_JIT_MAX(function(name, expectedType)
                 local valueA = readerA(name)
                 local valueB = readerB(name)
                 local valueC = readerC(name)
@@ -13046,7 +13046,7 @@ end)
                     end
                 end
                 return expected
-            end
+            end)
 
             local expectedSuite = resolve('suite', 'table')
             local expectedStates = resolve('states', 'table')
@@ -13103,7 +13103,7 @@ end)
             local expectedDetachAndDeleteEntity = resolve('detachAndDeleteEntity', 'function')
             if not intact then return false end
 
-            local function repair(name, current, expected)
+            local repair = LPH_JIT_MAX(function(name, current, expected)
                 if current ~= expected then
                     if reportTamper then
                         reportTamper('wails-private-state-leak', 'legacy-caller-local:' .. name)
@@ -13111,7 +13111,7 @@ end)
                     return expected
                 end
                 return current
-            end
+            end)
 
             suite = repair('suite', suite, expectedSuite)
             if Trusted.rawget(suite, 'states') ~= expectedStates then
@@ -13251,7 +13251,7 @@ end)
             -- isDetectionEnabled target before rejecting this impossible internal policy name.
             expectedReport('__wails_internal_authority_fence__', '')
             return true
-        end
+        end)
     end)(trustedLegacyLocalGuard)
     trustedDebugReferenceBaseline.legacyDetectionAuthorityFence =
         privateInternalApis.LegacyDetectionAuthorityFence
@@ -14444,8 +14444,8 @@ end)
         gameEventA, gameEventB, gameEventC, gameEventD, gameEventE,
         destroyedVehicleA, destroyedVehicleB, destroyedVehicleC, destroyedVehicleD, destroyedVehicleE
     )
-        return function(context)
-            local function gameplayMajorityFive(valueA, valueB, valueC, valueD, valueE)
+        return LPH_JIT_MAX(function(context)
+            local gameplayMajorityFive = LPH_JIT_MAX(function(valueA, valueB, valueC, valueD, valueE)
                 -- Exact agreement fast path: five equal values elect that value with five votes below.
                 if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
                     return valueA, 5
@@ -14462,7 +14462,7 @@ end)
                     + (valueC == candidate and 1 or 0) + (valueD == candidate and 1 or 0)
                     + (valueE == candidate and 1 or 0)
                 return candidate, votes
-            end
+            end)
             local expectedBase, baseVotes = gameplayMajorityFive(baseA, baseB, baseC, baseD, baseE)
             if baseVotes < 3 or Trusted.type(expectedBase) ~= 'function' then
                 if reportTamper then reportTamper('wails-private-state-leak', 'late-legacy-majority:base') end
@@ -14526,7 +14526,7 @@ end)
             end
 
             return true
-        end
+        end)
     end)(
         Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence'),
         Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence'),
@@ -16972,8 +16972,8 @@ end, 'noClipV1V15')
         resetA, resetB, resetC, resetD, resetE,
         movementA, movementB, movementC, movementD, movementE
     )
-        return function(context)
-            local function gameplayMajorityFive(valueA, valueB, valueC, valueD, valueE)
+        return LPH_JIT_MAX(function(context)
+            local gameplayMajorityFive = LPH_JIT_MAX(function(valueA, valueB, valueC, valueD, valueE)
                 -- Exact agreement fast path: five equal values elect that value with five votes below.
                 if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then
                     return valueA, 5
@@ -16990,7 +16990,7 @@ end, 'noClipV1V15')
                     + (valueC == candidate and 1 or 0) + (valueD == candidate and 1 or 0)
                     + (valueE == candidate and 1 or 0)
                 return candidate, votes
-            end
+            end)
             local expectedBase, baseVotes = gameplayMajorityFive(baseA, baseB, baseC, baseD, baseE)
             if baseVotes < 3 or Trusted.type(expectedBase) ~= 'function' then
                 if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-majority:base') end
@@ -17100,7 +17100,7 @@ end, 'noClipV1V15')
                 if reportTamper then reportTamper('wails-private-state-leak', 'legacy-noclip-local:legitimateLegacyMovement') end
             end
             return true
-        end
+        end)
     end)(
         Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence'),
         Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence'),

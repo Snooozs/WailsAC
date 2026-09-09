@@ -273,6 +273,7 @@ for (const { prefix, groups, helpers } of fences) {
     end)()`;
   }
   const fenceVector = `
+    local function LPH_JIT_MAX(fn) return fn end
     local current, previous = ${fenceRunner(current)}, ${fenceRunner(previous)}
     local cases, seen = 0, {}
     for group = 1, ${groups.length} do
