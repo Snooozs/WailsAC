@@ -2004,7 +2004,13 @@ end
 -- ever consulted in client.lua, so no witness can legitimise a blacklisted weapon. And every mint is
 -- logged with the naming resource, so a bypass is visible in the dev log rather than silent.
 WailsSessionSecurityPrivate.clientWeaponWitnesses = {}
-WailsSessionSecurityPrivate.clientWeaponWitnessBudget = 6
+-- Sized against a real loadout, not against an attacker - per the paragraph above, the budget was
+-- never the thing standing between a determined one and an attribution. Six was below the honest
+-- worst case: a full framework loadout plus a sidearm already exceeds it, and every weapon past the
+-- sixth got no attribution and was banned as unattributed. The remaining spam ceiling is the
+-- `installed` rate bucket (80/10s), which every one of these messages passes through first and
+-- which sits far below this number over the same window.
+WailsSessionSecurityPrivate.clientWeaponWitnessBudget = 24
 WailsSessionSecurityPrivate.clientWeaponWitnessWindowMs = 60000
 function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originResource, detail)
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
@@ -9773,6 +9779,7 @@ local function handleSecureTransportReady(src)
     if state.spawnIsolation then
         sendSecureControl(src, 'session_gate', {
             phase = Wails.RuntimeSettings.WailsConnectionLogs == false and 'hidden' or 'loading',
+            admitted = false,
         })
     end
 end
@@ -11212,8 +11219,13 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
             state.spawnIsolation = nil
             -- The player is in their real routing bucket from here on; let the toast finish and
             -- close. Cosmetic, and deliberately after the release actually succeeded above.
+            -- `admitted` is deliberately independent of the cosmetic phase: with connection logs
+            -- disabled the phase is 'hidden' at both sends, so the client cannot tell the release
+            -- from the loading notice by phase alone. The weapon inventory baseline waits on this
+            -- flag, and it is only correct here - after restorePlayerFromSoloSession succeeded.
             sendSecureControl(src, 'session_gate', {
                 phase = Wails.RuntimeSettings.WailsConnectionLogs == false and 'hidden' or 'admitted',
+                admitted = true,
             })
             WailsSessionSecurityPrivate.logBootstrapStage(
                 src,

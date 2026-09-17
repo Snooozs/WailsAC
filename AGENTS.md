@@ -1124,6 +1124,53 @@ deployed/getestet.
   Grund für die Ausnahme: Frameworks, die Waffen **client-seitig** vergeben (QBCore-Inventory/
   -Weapons, Teile von ESX), erreichen den serverseitigen Attributionspfad nie. Für sie war jede
   Waffe per Konstruktion unattributiert.
+- **Die Inventory-Lane urteilt über zwei Samples, und das Erstsample entwaffnet statt zu entfernen
+  (Stand 2026-09-17).** Der alte Pfad bannte auf einem einzigen Sample — er konnte gar nicht anders,
+  weil er die Waffe im selben Schritt vom Ped nahm und damit die eigene Evidenz löschte. Jetzt nimmt
+  die erste Sichtung nur die Munition (`state.suspectWeaponAmmo`, getrennt vom Settle-Disarm in
+  `disarmedWeaponAmmo`, weil der auf einem Timer ausläuft und dieser auf einem Ergebnis), und erst
+  die zweite unattributierte Sichtung innerhalb von `weaponBaselineLimits.confirmWindowMs` entfernt
+  und meldet. Das Fenster dazwischen ist genau das, was der Attributions-Round-Trip (Client-
+  Beobachtung → Server → Push zurück) braucht. Verschwindet die Waffe, werden Verdacht **und Strike**
+  gelöscht — ohne das würde dieselbe Waffe bei legitimer Rückkehr auf ihrer ersten Sichtung
+  verurteilt, also genau der Einzel-Sample-Ban auf dem Drop-and-Restore-Pfad.
+- **Die Baseline-Latch wartet auf die serverseitig bestätigte Admission, nicht auf „Welt sieht
+  ruhig aus".** `session_gate` trägt dafür ein eigenes Feld `admitted`; die kosmetische `phase`
+  kann das nicht leisten, weil sie bei `WailsConnectionLogs == false` an beiden Sendestellen
+  `hidden` ist. Der Client setzt `trustedSessionState.sessionAdmittedAt` genau einmal pro Session.
+  Markiert wird erst nach `weaponBaselineLimits.admitGraceMs`, und ein toter Ped markiert nie (sein
+  leeres Inventar war die zweite Hälfte des Join-Bans: ein Wails-Restart, während der Spieler tot
+  war, latchte eine leere Baseline). Ein Client, der das Frame zurückhält, wird von
+  `weaponBaselineLimits.deadlineMs` gedeckelt; `state.weaponBaselineDeadlineAt` gehört deshalb
+  **nicht** in `resetRuntimeState` — sonst verlängert jeder Ped-/Tod-/Policy-Reset den Deckel
+  beliebig, was die Latch durch die Hintertür wieder öffnet.
+- **Eine gültige Attribution wird in die lokale Baseline gepinnt.** `IsInstalledWeaponAllowed`
+  verwirft Owner, deren Resource nicht mehr `started` ist, und ein `RemoveAllPedWeapons` derselben
+  Resource löscht deren gesamtes Set — beides sagt nichts darüber, ob die Waffe legitim war. Ohne
+  den Pin war ein `restart ox_inventory` ein Massenban über alle, die eine Waffe trugen. Ablaufen
+  tut der Pin über die Miss-Streak-Eviction, die auf `weaponBaselineLimits.evictionMisses`
+  angehoben wurde: zwei verpasste Beobachtungen (~3 s) liegen innerhalb ganz normaler Transienten
+  (Weapon-Asset-Streaming, Holster-/Safezone-Script, und vor allem ein Downed-but-not-dead-
+  Revive-Zustand, bei dem `IsPedDeadOrDying` false bleibt und der `not dead`-Guard nie greift).
+- **Ein abgebrochener Katalog-Walk trifft keine Entscheidung mehr über den Rest.** Beide
+  urteilenden Zweige `break`en aus dem Walk, womit `observedWeapons` nur noch ein Teilbild ist —
+  und sowohl die Eviction als auch der einmalige Latch-Mark lesen es als „alles, was hier nicht
+  drinsteht, ist nicht besessen". Am teuersten war das dort, wo dem `break` kein Kick folgt: ein
+  abgelehnter Report (Bypass-Gruppe, Rate-Bucket, laufende Ban-Pipeline) bricht trotzdem ab, also
+  verlor ein Spieler mit `WeaponBlacklist`-Bypass, der eine gelistete Waffe trug, bei **jedem**
+  Scan den Rest seiner Baseline. `scanInterrupted` überspringt jetzt Eviction und Mark; jeder
+  `break` im Walk muss ihn setzen, was der Test als Zählung über alle `break`s pinnt.
+- **Zwei Fehlban-Pfade sind bekannt und bewusst NICHT gefixt (2026-09-17).** Beide sind
+  owner-ausgelöste Einmalereignisse, und beide Fixes kosten mehr, als sie wert sind:
+  (1) Ein neuer Eintrag in `AddonWeapons`/`BlackListedWeapons` vergrößert den Katalog; die Waffe
+  stand nie in der Baseline und wird bei allen, die sie tragen, sofort geurteilt. Ein Fix bräuchte
+  einen vertrauenswürdigen Speicher „welche Katalogeinträge existierten beim Latch-Mark" — als rohe
+  Tabelle wäre das ein Admissions-Gate, das ein Angreifer leeren kann, also müsste es eine sechste
+  5-Mirror-Authority werden. (2) `AntiWeaponSpawner` aus- und wieder einschalten: während der
+  Aus-Phase läuft der Scan nicht, also wächst die Baseline nicht mit, und beim Einschalten urteilt
+  ein veralteter Stand. Der Fix wäre ein Latch-Reset im Disable-Block — den verbietet
+  `test-wails-security.mjs` ausdrücklich, weil die Latch einmalig pro Session sein muss. Wer einen
+  dieser beiden angeht, kippt eine bewusste Entscheidung und muss den jeweiligen Pin mit ändern.
 - **Die OneSync-Teleport-Lane urteilt über eine Geschwindigkeits-/Zeit-Hülle statt über eine feste
   Distanz.** Ein fallender Ped behält Status `ON_FOOT` und legt pro Sekunden-Sample 50–60 m zurück;
   die alte `distance > 50`-Regel stufte damit jeden Fallschirmsprung als Teleport ein. Die Hülle

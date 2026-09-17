@@ -6812,6 +6812,10 @@ local trustedSessionState = {
     installedEventBridges = {},
     installedEventBridgeBuckets = {},
     installedEventBridgeSequences = {},
+    -- Game timer at which the server confirmed this player left the bootstrap solo bucket, or 0
+    -- while that confirmation has not arrived. The weapon inventory baseline reads it; see the
+    -- latch guard in the legacy suite for why a missing confirmation is capped rather than trusted.
+    sessionAdmittedAt = 0,
 }
 
 -- detectionConfig is the actual source of truth IsEnabled reads from - never exposed directly on
@@ -10434,6 +10438,19 @@ secureControlHandlers.session_gate = function(data)
     if data.phase ~= 'loading' and data.phase ~= 'admitted' and data.phase ~= 'hidden' then
         return false, 'invalid_phase'
     end
+    -- `phase` alone cannot carry this: with WailsConnectionLogs disabled both the loading and the
+    -- release send arrive as 'hidden', so the cosmetic string is not a usable admission signal.
+    -- The separate flag is, and it is set once per session - a later frame cannot revoke it.
+    --
+    -- Only reachable from an authenticated, session-bound control frame, so this cannot be forged.
+    -- It can be withheld by a fully controlled client, which is why the consumer caps the wait
+    -- instead of blocking on it forever.
+    if data.admitted == true and trustedSessionState.sessionAdmittedAt == 0 then
+        local timerOk, admittedAt = Trusted.pcall(privatePinnedNative('GetGameTimer'))
+        if timerOk and Trusted.type(admittedAt) == 'number' then
+            trustedSessionState.sessionAdmittedAt = admittedAt % 4294967296
+        end
+    end
     return internalSendNUIMessage({ type = 'wails_session_toast', phase = data.phase })
 end
 
@@ -11287,6 +11304,12 @@ end)
             weaponAmmoNextCheckAt = 0,
             weaponInventoryNextCheckAt = 0,
             weaponInventoryBaselineReady = false,
+            -- Deliberately outside resetRuntimeState: the baseline deadline has to run monotonically
+            -- from the first scan of the session. Clearing it on a ped/death/policy reset would let
+            -- anything that triggers one extend the admitting window indefinitely, which is the same
+            -- reopening the baseline latch itself refuses.
+            weaponBaselineDeadlineAt = 0,
+            suspectWeaponAmmo = {},
             pickupNextCheckAt = 0,
             pickupHashes = nil,
             pickupSuppressionApplied = false,
@@ -12368,6 +12391,30 @@ end)
         return value
     end
 
+    -- Kept together because three of these four only make sense in relation to each other and to
+    -- the ~1500ms inventory scan cadence; see the pinned relationships in the test suite.
+    local weaponBaselineLimits = {
+        -- Grace after the server confirms the solo-bucket release. The loadout restore a framework
+        -- runs on spawn has no relationship to that moment, so the baseline has to outlast it.
+        admitGraceMs = 10000,
+        -- Hard cap for the whole wait. The release confirmation travels inside this resource's own
+        -- authenticated control session, so it is not a cross-version contract and normally always
+        -- arrives; this only covers a player who never got isolated, or a client that withholds the
+        -- frame. A withholding client buys a longer first admitting window and nothing else - the
+        -- 8s settle window it could already re-arm at will (one native call) has the same effect.
+        deadlineMs = 90000,
+        -- An unattributed weapon is disarmed on sight and only adjudicated if the next scan still
+        -- sees it unattributed. That second scan is what the round trip behind
+        -- IsInstalledWeaponAllowed needs: observation -> server -> push back. The window must span
+        -- several scans so a single skipped sample does not silently drop the suspicion.
+        confirmSamples = 2,
+        confirmWindowMs = 10000,
+        -- A legitimately owned weapon can read as absent for a sample or two: weapon-asset
+        -- streaming, a holster or safe-zone script, a downed-but-not-dead revive state. Evicting
+        -- its attribution that early is what turned an ordinary restore into "newly appeared".
+        evictionMisses = 4,
+    }
+
     local function buildWeaponCatalog()
         local catalog, seen = {}, {}
         local function append(name, defaultDamage)
@@ -12816,6 +12863,7 @@ end)
         state.transitionSettleUntil = 0
         state.settleFromPedChange = false
         state.disarmedWeaponAmmo = {}
+        state.suspectWeaponAmmo = {}
         state.weaponMissStreak = {}
         state.lastOnFootAt = 0
         state.wasInVehicleSample = false
@@ -15403,6 +15451,42 @@ end)
                             disarmedAmmo = {}
                             state.disarmedWeaponAmmo = disarmedAmmo
                         end
+                        local suspectAmmo = state.suspectWeaponAmmo
+                        if Trusted.type(suspectAmmo) ~= 'table' then
+                            suspectAmmo = {}
+                            state.suspectWeaponAmmo = suspectAmmo
+                        end
+                        -- Closing the latch on the first settled sample was still too early. That
+                        -- sample runs while the framework is very often not finished handing over
+                        -- the loadout: the settle window is armed by transients (screen fade, player
+                        -- switch) sampled at this worker's ~1s cadence, so a fade that opens and
+                        -- closes between two samples arms nothing at all, and a restore that lands
+                        -- more than 8s after the last observed transient lands on a closed latch.
+                        -- Both produced exactly the WEAPON_PISTOL join ban this lane keeps getting
+                        -- reported for.
+                        --
+                        -- The server already knows the one moment that is not a guess: the player
+                        -- left the bootstrap solo bucket. Wait for that plus a grace, and cap the
+                        -- wait so a client that never reports it cannot hold the latch open forever.
+                        if state.weaponBaselineDeadlineAt == 0 then
+                            state.weaponBaselineDeadlineAt =
+                                (detectionNow + weaponBaselineLimits.deadlineMs) % 4294967296
+                        end
+                        local admittedAt = trustedSessionState.sessionAdmittedAt
+                        local baselineGateOpen = (detectionNow - state.weaponBaselineDeadlineAt)
+                            % 4294967296 < 2147483648
+                        if not baselineGateOpen and Trusted.type(admittedAt) == 'number'
+                            and admittedAt ~= 0
+                        then
+                            local admittedFor = (detectionNow - admittedAt) % 4294967296
+                            baselineGateOpen = admittedFor < 2147483648
+                                and admittedFor >= weaponBaselineLimits.admitGraceMs
+                        end
+                        -- A dead ped owns nothing, so its inventory is never a usable baseline.
+                        -- Capturing it produced the other half of the join ban: a Wails restart
+                        -- while the player happened to be dead latched an empty set, and the real
+                        -- loadout returning on respawn was then "unattributed".
+                        if dead then baselineGateOpen = false end
                         local observedWeapons = {}
                         -- Both natives were resolved through a table lookup on every iteration of a
                         -- catalog that is well over a hundred entries, and native() adds its own
@@ -15413,6 +15497,15 @@ end)
                         -- reported as owned.
                         local hasPedGotWeaponFn = privatePinnedNative('HasPedGotWeapon')
                         local getAmmoInClipFn = privatePinnedNative('GetAmmoInClip')
+                        -- Both adjudicating branches below break out of the catalog walk, so
+                        -- observedWeapons is only a complete picture when the walk ran to the end.
+                        -- Eviction reads it as "everything not in here is not owned", which is the
+                        -- same mistake the ledger cross-check documents: acting on a partial set
+                        -- removes live entries. It bit hardest where the break is not followed by a
+                        -- kick - a report that is refused (bypass group, rate bucket, a ban already
+                        -- in progress) still breaks, so a bypassed player carrying a blacklisted
+                        -- weapon lost the rest of their baseline on every single scan.
+                        local scanInterrupted = false
                         for index = 1, #state.weaponCatalog do
                             local candidate = state.weaponCatalog[index]
                             if candidate.hash ~= -1569615261 then
@@ -15470,6 +15563,7 @@ end)
                                     if enabled('WeaponBlacklist') and blacklistedWeapon then
                                         removeWeaponFromPed(ped, candidate.hash)
                                         report('WeaponBlacklist', 'Blacklisted weapon owned: ' .. blacklistedWeapon)
+                                        scanInterrupted = true
                                         break
                                     elseif not inventoryBaselineReady
                                         or (transitionSettling and state.settleFromPedChange == true)
@@ -15499,12 +15593,72 @@ end)
                                         if allowedStateIntact ~= true and reportTamper then
                                             reportTamper('wails-private-state-leak', 'allowed-weapon-read')
                                         end
-                                        if not locallyAllowed
-                                            and not Trusted.IsInstalledWeaponAllowed(candidate.normalized)
+                                        local attributed = locallyAllowed
+                                        if not attributed
+                                            and Trusted.IsInstalledWeaponAllowed(candidate.normalized)
                                         then
-                                            removeWeaponFromPed(ped, candidate.hash)
-                                            report('AntiWeaponSpawner', 'Unattributed weapon appeared: ' .. candidate.name)
-                                            break
+                                            -- An attribution proves the ownership period it was
+                                            -- issued in, but it evaporates for reasons that say
+                                            -- nothing about the weapon: IsInstalledWeaponAllowed
+                                            -- drops owners whose resource is no longer started, and
+                                            -- that resource calling RemoveAllPedWeapons clears its
+                                            -- whole set. Restarting an inventory script therefore
+                                            -- turned every weapon it had handed out into a ban.
+                                            -- Pin it into the local baseline, where the miss-streak
+                                            -- eviction below is what expires it instead.
+                                            local _, pinIntact = allowedWeaponsAuthority(
+                                                'allow', state, candidate.normalized, allowedWeaponsMutation
+                                            )
+                                            if pinIntact ~= true and reportTamper then
+                                                reportTamper(
+                                                    'wails-private-state-leak', 'allowed-weapon-attribution-pin'
+                                                )
+                                            end
+                                            attributed = true
+                                        end
+                                        local suspect = suspectAmmo[candidate.normalized]
+                                        local strikeKey = 'weapon-unattributed:'
+                                            .. Trusted.tostring(candidate.normalized)
+                                        if attributed then
+                                            if suspect ~= nil then
+                                                -- Suspicion resolved, and in practice this is the
+                                                -- common exit: the attribution round trip
+                                                -- (client observation -> server -> push back) lands
+                                                -- between the two scans. Give the ammo back.
+                                                setWeaponAmmo(ped, suspect.hash, suspect.ammo)
+                                                suspectAmmo[candidate.normalized] = nil
+                                                resetStrike(strikeKey)
+                                            end
+                                        else
+                                            -- One sample was never enough here, and removing the
+                                            -- weapon on that sample is why: the evidence deleted
+                                            -- itself, so a second look was impossible and the lane
+                                            -- had no choice but to ban immediately. Take the ammo
+                                            -- instead. The weapon stays observable and unusable,
+                                            -- and the scan after this one decides.
+                                            if suspect == nil then
+                                                local ammo = native(
+                                                    'GetAmmoInPedWeapon', -1, ped, candidate.hash
+                                                )
+                                                suspectAmmo[candidate.normalized] = {
+                                                    hash = candidate.hash,
+                                                    ammo = Trusted.type(ammo) == 'number'
+                                                        and ammo > 0 and ammo or 0,
+                                                }
+                                                setWeaponAmmo(ped, candidate.hash, 0)
+                                            end
+                                            if confirm(
+                                                'AntiWeaponSpawner',
+                                                strikeKey,
+                                                weaponBaselineLimits.confirmSamples,
+                                                weaponBaselineLimits.confirmWindowMs,
+                                                'Unattributed weapon appeared: ' .. candidate.name
+                                            ) then
+                                                removeWeaponFromPed(ped, candidate.hash)
+                                                suspectAmmo[candidate.normalized] = nil
+                                                scanInterrupted = true
+                                                break
+                                            end
                                         end
                                     end
                                 end
@@ -15520,10 +15674,21 @@ end)
                         -- once and still verifies every key individually, so no cell is checked less
                         -- often than before and a single tampered one still reports.
                         local unownedWeapons = {}
-                        for index = 1, #state.weaponCatalog do
+                        for index = 1, scanInterrupted and 0 or #state.weaponCatalog do
                             local normalized = state.weaponCatalog[index].normalized
                             if normalized ~= nil and observedWeapons[normalized] ~= true then
                                 unownedWeapons[#unownedWeapons + 1] = normalized
+                                -- A suspicion is about a weapon that is present. Once it is gone
+                                -- the suspicion has to go with it, strike included, and this is
+                                -- load-bearing rather than tidiness: a retained strike means the
+                                -- weapon coming back legitimately would be adjudicated on its
+                                -- FIRST sighting - reinstating exactly the single-sample ban the
+                                -- confirmation above exists to remove, and doing it on the
+                                -- drop-and-restore path that already produced false bans.
+                                if suspectAmmo[normalized] ~= nil then
+                                    suspectAmmo[normalized] = nil
+                                    resetStrike('weapon-unattributed:' .. Trusted.tostring(normalized))
+                                end
                             end
                         end
                         -- Eviction, not detection, is what produced the AntiWeaponSpawner false
@@ -15535,10 +15700,16 @@ end)
                         -- GiveWeaponToPed on the client, which is not how a server-side or
                         -- pre-existing loadout arrives.
                         --
-                        -- Two guards, both only on the removal path. Adding a weapon still reports
-                        -- immediately, so this opens no window in which a spawned weapon goes
-                        -- unnoticed: a cheater who drops and re-takes a weapon buys one extra scan
-                        -- of grace, which is worth trading for a class of ban on honest players.
+                        -- Two guards, both only on the removal path. Adding a weapon still enters
+                        -- adjudication immediately, so this opens no window in which a spawned
+                        -- weapon goes unnoticed: a cheater who drops and re-takes a weapon buys a
+                        -- few extra scans of grace, which is worth trading for a class of ban on
+                        -- honest players.
+                        --
+                        -- Two misses (~3s) was still inside the normal transient: weapon-asset
+                        -- streaming, a holster or safe-zone script, and above all a downed-but-not-
+                        -- dead revive state, which strips weapons while IsPedDeadOrDying stays
+                        -- false so the `not dead` guard below never engages.
                         local missStreak = state.weaponMissStreak
                         if Trusted.type(missStreak) ~= 'table' then
                             missStreak = {}
@@ -15556,9 +15727,9 @@ end)
                                 local normalized = unownedWeapons[index]
                                 local misses = (missStreak[normalized] or 0) + 1
                                 missStreak[normalized] = misses
-                                -- A genuine removal stays absent, so it still loses attribution on
-                                -- the following scan. A single missed observation does not.
-                                if misses >= 2 then
+                                -- A genuine removal stays absent, so it still loses attribution a
+                                -- few scans later. A short run of missed observations does not.
+                                if misses >= weaponBaselineLimits.evictionMisses then
                                     evictableWeapons[#evictableWeapons + 1] = normalized
                                 end
                             end
@@ -15574,19 +15745,23 @@ end)
                         -- Closing the latch mid-transition is what made the join ban possible: the
                         -- first scan runs behind the loading screen with an empty inventory, so the
                         -- baseline it captured was empty and everything the framework handed over a
-                        -- moment later was already too late. The latch closes on the first scan
-                        -- that sees a settled world instead.
+                        -- moment later was already too late. A settled world is now the first of
+                        -- two conditions; baselineGateOpen above is the second, because "settled"
+                        -- is inferred from client-visible transients and says nothing about whether
+                        -- the framework has finished handing over the loadout.
                         --
-                        -- Residual: an executor that keeps re-arming the window (a screen fade
-                        -- costs one native call) keeps the latch open and therefore keeps
-                        -- admitting. It could equally re-arm the window every eight seconds under
-                        -- any other rule, so this trades no detection for the join it fixes.
+                        -- Residual, unchanged in kind: an executor that keeps re-arming the window
+                        -- (a screen fade costs one native call) keeps the latch open and therefore
+                        -- keeps admitting. It could equally re-arm the window every eight seconds
+                        -- under the old rule, so waiting on the server's admission confirmation
+                        -- widens the first window without adding a way to hold it open forever -
+                        -- that is what weaponBaselineLimits.deadlineMs caps.
                         if not transitionSettling then
-                            -- Give back what the window took. Unconditional on purpose: a weapon
-                            -- that is still unattributed is removed from the ped by the judging
-                            -- branch anyway, so filtering here would only add an authority call
-                            -- per entry to change nothing. SetPedAmmo on a weapon the ped no
-                            -- longer owns is a no-op.
+                            -- Give back what the settle window took. Unconditional on purpose, and
+                            -- deliberately separate from suspectAmmo: this container is emptied on
+                            -- a timer (the window ended), the suspicion container is emptied on an
+                            -- outcome (attributed, gone, or adjudicated). Sharing one container
+                            -- would make the settle timer silently re-arm a suspect weapon.
                             for _, entry in Trusted.pairs(disarmedAmmo) do
                                 if Trusted.type(entry) == 'table' then
                                     setWeaponAmmo(ped, entry.hash, entry.ammo)
@@ -15594,10 +15769,17 @@ end)
                             end
                             disarmedAmmo = {}
                             state.disarmedWeaponAmmo = disarmedAmmo
-                            local baselineMarked, baselineMarkIntact =
-                                weaponInventoryBaselineLatch('mark', state)
-                            if (baselineMarked ~= true or baselineMarkIntact ~= true) and reportTamper then
-                                reportTamper('wails-private-state-leak', 'weapon-inventory-baseline-mark')
+                            -- An interrupted walk never reached the rest of the catalog, so latching
+                            -- here would freeze a baseline containing only the entries before the
+                            -- break and every weapon after it would read as newly appeared on the
+                            -- next complete scan. The latch is one-shot, so this has to be right the
+                            -- first time; waiting for a complete walk costs at most one scan.
+                            if baselineGateOpen and not scanInterrupted then
+                                local baselineMarked, baselineMarkIntact =
+                                    weaponInventoryBaselineLatch('mark', state)
+                                if (baselineMarked ~= true or baselineMarkIntact ~= true) and reportTamper then
+                                    reportTamper('wails-private-state-leak', 'weapon-inventory-baseline-mark')
+                                end
                             end
                         end
                     elseif not (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist')) then

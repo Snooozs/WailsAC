@@ -2,7 +2,11 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { lua, lauxlib, lualib, to_luastring } from "fengari";
 
-const client = readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8");
+// Normalised because the comparisons below are exact multi-line template literals: on a CRLF
+// working copy (git autocrlf on Windows) every one of them silently matches nothing and reports as
+// if the wrapper had regressed. The text is only ever compared and compiled, never hashed.
+const client = readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8")
+  .replace(/\r\n?/g, "\n");
 const first = client.indexOf("threadRuntime.wrap = function(");
 const last = client.indexOf("-- The private runtime owns every Wails thread callsite", first);
 assert.ok(first >= 0 && last > first);

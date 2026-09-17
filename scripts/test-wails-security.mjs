@@ -8695,6 +8695,26 @@ assert.match(legacyClientDetectionSuite, /if not aliveReplacement and not resurr
 assert.match(legacyClientDetectionSuite, /if transitionAge < 500 then[\s\S]*elseif transitionStillValid then/);
 assert.match(legacyClientDetectionSuite, /Player ped generation changed model from %s to %s without an appearance grant/);
 assert.doesNotMatch(legacyRuntimeReset, /state\.weaponInventoryBaselineReady = false|state\.allowedWeapons = \{\}/);
+// Same invariant, second lever. The baseline deadline caps how long the latch can stay open while
+// waiting for the server's admission confirmation, so it has to run monotonically from the first
+// scan of the session. Clearing it on a ped/death/policy reset would let anything that triggers one
+// re-arm the cap indefinitely, which reopens the admitting window by the back door - the exact
+// effect the assertion above refuses on the front door.
+assert.doesNotMatch(legacyRuntimeReset, /weaponBaselineDeadlineAt/);
+// The admission flag is set once per session from an authenticated control frame and never
+// revoked. A settable-and-clearable flag would hand a controlled client the latch timing.
+assert.match(
+  client,
+  /if data\.admitted == true and trustedSessionState\.sessionAdmittedAt == 0 then/,
+);
+assert.doesNotMatch(client, /trustedSessionState\.sessionAdmittedAt = 0\s*\n/);
+// Server side: the confirmation is only truthful after the solo-bucket release actually succeeded,
+// and the cosmetic phase cannot carry it (with connection logs disabled both sends are 'hidden').
+assert.match(
+  server,
+  /restorePlayerFromSoloSession\(src, state\.spawnIsolation\)[\s\S]{0,1200}?sendSecureControl\(src, 'session_gate', \{[\s\S]{0,300}?admitted = true,/,
+);
+assert.match(server, /phase = Wails\.RuntimeSettings\.WailsConnectionLogs == false and 'hidden' or 'loading',\s*\n\s*admitted = false,/);
 const legacyGunshotGenerationGate = blockBetween(
   legacyClientDetectionSuite,
   "local policyChanged = syncLegacyPolicyRevision()",
@@ -8752,6 +8772,21 @@ assert.doesNotMatch(weaponInventoryBlock, /state\.allowedWeapons\[/);
 assert.match(weaponInventoryBlock, /weaponInventoryBaselineLatch\('read', state\)/);
 assert.match(weaponInventoryBlock, /weaponInventoryBaselineLatch\('mark', state\)/);
 assert.doesNotMatch(weaponInventoryBlock, /not state\.weaponInventoryBaselineReady/);
+// The latch may only be marked once the gate agrees. Without this the mark reverts to closing on
+// the first settled sample, and "settled" is inferred from client-visible transients that say
+// nothing about whether the framework has finished handing over the loadout - the join ban.
+assert.match(
+  weaponInventoryBlock,
+  /if baselineGateOpen and not scanInterrupted then\s*\n(?:\s*--[^\n]*\n)*\s*local baselineMarked, baselineMarkIntact =\s*\n\s*weaponInventoryBaselineLatch\('mark', state\)/,
+);
+// Two disarm containers, two different expiry rules: the settle window's empties on a timer, the
+// suspicion's empties on an outcome. Merging them lets the settle timer silently re-arm a weapon
+// that is still under adjudication.
+assert.match(weaponInventoryBlock, /local suspectAmmo = state\.suspectWeaponAmmo/);
+assert.ok(
+  !/for _, entry in Trusted\.pairs\(suspectAmmo\)/.test(weaponInventoryBlock),
+  "the suspicion container must not be bulk-restored on the settle timer",
+);
 const weaponDisableBlock = blockBetween(
   legacyClientDetectionSuite,
   "elseif not (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist')) then",

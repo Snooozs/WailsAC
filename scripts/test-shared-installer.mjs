@@ -14,8 +14,12 @@ import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const sharedJsPath = path.join(repoRoot, "Wails", "stuff", "shared", "shared.js");
 const sharedLuaPath = path.join(repoRoot, "Wails", "stuff", "shared", "shared.lua");
-const sharedJs = fs.readFileSync(sharedJsPath, "utf8");
-const sharedLua = fs.readFileSync(sharedLuaPath, "utf8");
+// Normalised for the same reason test-legacy-detection-coverage.mjs documents: several assertions
+// below look up multi-line literals containing a \n escape, and on a CRLF working copy (git
+// autocrlf on Windows) every one of those becomes a silent -1 that fails as if the resource had
+// regressed. Neither string is ever hashed or measured, so this only affects the lookups.
+const sharedJs = fs.readFileSync(sharedJsPath, "utf8").replace(/\r\n?/g, "\n");
+const sharedLua = fs.readFileSync(sharedLuaPath, "utf8").replace(/\r\n?/g, "\n");
 const activateLuaInstalledRuntime = `
   __wailsTestInvokingResource = 'Wails'
   if type(TriggerEventInternal) == 'function' then

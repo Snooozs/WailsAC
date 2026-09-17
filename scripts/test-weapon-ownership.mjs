@@ -240,3 +240,95 @@ for (const [original, broken, expectedFailure] of [
   execute(vector.replace(original, broken), expectedFailure);
 }
 console.log(`Weapon ownership source regressions: PASS (${ticks} worker ticks, 4 rejected mutations; native errors, private strikes, context continuity and unchanged sibling detections)`);
+
+// ---------------------------------------------------------------------------
+// Inventory baseline gate. This decides the single most consequential moment in the lane: when the
+// snapshot of "weapons this player legitimately had" is frozen. Both failure directions are
+// expensive and neither is visible without running it.
+//
+//   too early  -> the framework has not finished the loadout, and the restore is adjudicated as a
+//                 spawned weapon. That is the reported WEAPON_PISTOL join ban.
+//   never      -> a client that withholds the admission frame keeps admitting forever, which is a
+//                 permanent bypass rather than a slow one.
+//
+// The arithmetic is unsigned 32-bit wrapping throughout, so the wrap cases are part of the vector
+// rather than an afterthought: a comparison that happens to work for small timers and inverts
+// across the wrap is the classic silent version of both failures above.
+const gateLimits = extract("    local weaponBaselineLimits = {", "\n    }");
+const gateBlock = extract(
+  "                        if state.weaponBaselineDeadlineAt == 0 then",
+  "                        local observedWeapons = {}",
+);
+const gateVector = `
+local Trusted = { type = type }
+${gateLimits}
+}
+local function gate(now, deadlineAt, admittedAt, dead)
+    local state = { weaponBaselineDeadlineAt = deadlineAt }
+    local trustedSessionState = { sessionAdmittedAt = admittedAt }
+    local detectionNow = now
+${gateBlock}
+    return baselineGateOpen, state.weaponBaselineDeadlineAt
+end
+
+local grace = weaponBaselineLimits.admitGraceMs
+local deadline = weaponBaselineLimits.deadlineMs
+local cases = 0
+local function check(label, actual, expected)
+    cases = cases + 1
+    assert(actual == expected, label)
+end
+
+-- First scan arms the deadline and does not mark: the world is provably not settled yet.
+local open, armed = gate(1000, 0, 0, false)
+check('first scan must not open the gate', open, false)
+check('first scan arms the deadline', armed, (1000 + deadline) % 4294967296)
+
+-- No admission confirmation: closed until the cap, open after it. This is the fallback path for a
+-- player who was never isolated, and the only thing bounding a withheld frame.
+check('before the cap without admission', (gate(1000 + deadline - 1, (1000 + deadline) % 4294967296, 0, false)), false)
+check('at the cap without admission', (gate(1000 + deadline, (1000 + deadline) % 4294967296, 0, false)), true)
+
+-- Admission confirmed: the grace after it is what outlasts the framework's spawn loadout restore.
+check('admitted but inside the grace', (gate(5000, 900000, 5000 - grace + 1, false)), false)
+check('admitted past the grace', (gate(5000, 900000, 5000 - grace, false)), true)
+
+-- A dead ped owns nothing, so its inventory can never be the baseline - regardless of which of the
+-- two paths above would otherwise have opened the gate.
+check('dead ped past the cap', (gate(1000 + deadline, (1000 + deadline) % 4294967296, 0, true)), false)
+check('dead ped past the grace', (gate(5000, 900000, 5000 - grace, true)), false)
+
+-- Timer wrap. GetGameTimer wraps at 2^32 and every comparison here is modular; a naive subtraction
+-- reads as an enormous elapsed time immediately after the wrap and opens the gate early.
+local nearMax = 4294967296 - 5000
+check('deadline armed across the wrap', select(2, gate(nearMax, 0, 0, false)), (nearMax + deadline) % 4294967296)
+check('wrapped deadline not yet reached', (gate((nearMax + deadline - 1) % 4294967296, (nearMax + deadline) % 4294967296, 0, false)), false)
+check('wrapped deadline reached', (gate((nearMax + deadline) % 4294967296, (nearMax + deadline) % 4294967296, 0, false)), true)
+check('wrapped grace not yet elapsed', (gate((nearMax + grace - 1) % 4294967296, 900000, nearMax, false)), false)
+check('wrapped grace elapsed', (gate((nearMax + grace) % 4294967296, 900000, nearMax, false)), true)
+
+-- A non-numeric admission value must not be treated as an admission.
+check('garbage admission value', (gate(5000, 900000, 'yes', false)), false)
+return cases
+`;
+const gateCases = execute(gateVector);
+for (const [original, broken, expectedFailure] of [
+  // Without the cap a client that never reports admission holds the latch open for the whole
+  // session and can keep feeding weapons into the baseline. That is the bypass direction.
+  [
+    "local baselineGateOpen = (detectionNow - state.weaponBaselineDeadlineAt)\n                            % 4294967296 < 2147483648",
+    "local baselineGateOpen = false",
+    /at the cap without admission/,
+  ],
+  // Without the grace the gate opens on the admission frame itself, before the framework has
+  // restored the loadout - the false-ban direction this change exists to remove.
+  ["and admittedFor >= weaponBaselineLimits.admitGraceMs", "and true", /admitted but inside the grace/],
+  // A dead ped's empty inventory latched as the baseline is the Wails-restart-while-dead ban.
+  ["if dead then baselineGateOpen = false end", "", /dead ped/],
+  // Modular comparison, not a raw one.
+  ["local admittedFor = (detectionNow - admittedAt) % 4294967296", "local admittedFor = detectionNow - admittedAt", /wrapped grace/],
+]) {
+  assert.ok(gateVector.includes(original), `gate mutation anchor: ${original}`);
+  execute(gateVector.replace(original, broken), expectedFailure);
+}
+console.log(`Weapon inventory baseline gate (real Lua VM): PASS (${gateCases} cases, 4 rejected mutations; cap, admission grace, dead ped and 32-bit timer wrap)`);

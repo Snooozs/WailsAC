@@ -467,8 +467,23 @@ assert.match(
   server,
   /elseif nativeName == 'GiveWeaponToPed' then\s*\n(?:\s*--[^\n]*\n)*\s*WailsSessionSecurityPrivate\.recordClientWeaponWitness\(src, originResource, detail\)/,
 );
-assert.match(server, /WailsSessionSecurityPrivate\.clientWeaponWitnessBudget = 6\b/);
-assert.match(server, /WailsSessionSecurityPrivate\.clientWeaponWitnessWindowMs = 60000\b/);
+// The budget is a relationship, not a free number, and it is bounded on both sides. Per the comment
+// above it was never what stood between a determined attacker and an attribution, so sizing it below
+// the honest worst case only produced false bans: at six, a full framework loadout plus a sidearm
+// already exhausted it and every weapon past the sixth was adjudicated as unattributed. The ceiling
+// is the `installed` rate bucket every one of these messages passes through first - a budget above
+// that would be unreachable and therefore meaningless.
+{
+  const budget = Number(/clientWeaponWitnessBudget = (\d+)\b/.exec(server)?.[1]);
+  const windowMs = Number(/clientWeaponWitnessWindowMs = (\d+)\b/.exec(server)?.[1]);
+  const bucket = /installed = \{ burst = (\d+), window = (\d+) \}/.exec(server);
+  assert.ok(Number.isInteger(budget) && Number.isInteger(windowMs), "weapon witness budget must stay greppable");
+  assert.ok(bucket, "the installed rate bucket must stay greppable");
+  assert.equal(windowMs, 60000);
+  assert.ok(budget >= 12, "a full framework loadout must fit inside the budget");
+  const bucketOverWindow = (Number(bucket[1]) * windowMs) / Number(bucket[2]);
+  assert.ok(budget < bucketOverWindow, "the rate bucket, not this budget, is the spam ceiling");
+}
 const weaponWitnessSource = server.slice(
   server.indexOf("function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originResource, detail)"),
   server.indexOf("function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)"),

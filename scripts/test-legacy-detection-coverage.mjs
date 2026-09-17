@@ -23,6 +23,30 @@ const server = read("Wails/stuff/server/server.lua");
 const sharedLua = read("Wails/stuff/shared/shared.lua");
 const sharedJs = read("Wails/stuff/shared/shared.js");
 
+function blockBetween(source, start, end) {
+  const startIndex = source.indexOf(start);
+  assert.notEqual(startIndex, -1, `missing block start: ${start}`);
+  const endIndex = source.indexOf(end, startIndex + start.length);
+  assert.notEqual(endIndex, -1, `missing block end after ${start}: ${end}`);
+  return source.slice(startIndex, endIndex);
+}
+
+// Read from the source rather than restated here. These numbers only mean anything relative to one
+// another and to the ~1500ms scan cadence, and a second copy in the test is exactly how a pinned
+// relationship quietly turns into two magic numbers that drift apart.
+const weaponBaselineLimits = (() => {
+  const block = /local weaponBaselineLimits = \{([\s\S]*?)\n    \}/.exec(client);
+  assert.ok(block, "weaponBaselineLimits must stay greppable in client.lua");
+  const values = {};
+  for (const [, key, value] of block[1].matchAll(/^\s*(\w+) = (\d+),/gm)) {
+    values[key] = Number(value);
+  }
+  for (const key of ["admitGraceMs", "deadlineMs", "confirmSamples", "confirmWindowMs", "evictionMisses"]) {
+    assert.equal(typeof values[key], "number", `weaponBaselineLimits.${key} must exist`);
+  }
+  return values;
+})();
+
 const entries = Object.entries(LEGACY_CONFIG_MATRIX);
 assert.equal(LEGACY_PANEL_V2_DEFAULT_KEYS.length, 152, "frozen legacy Panel inventory changed");
 assert.equal(new Set(LEGACY_PANEL_V2_DEFAULT_KEYS).size, 152, "duplicate legacy Panel key");
@@ -559,10 +583,19 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   const body = client.slice(start, start + 2000);
   // Both guards sit on the removal path only.
   assert.match(body, /if not transitionSettling and not dead then/);
-  assert.match(body, /if misses >= 2 then/);
   assert.ok(
     body.indexOf("if not transitionSettling and not dead then") < body.indexOf("evictableWeapons[#evictableWeapons + 1]"),
     "eviction must be gated before a weapon is queued for removal",
+  );
+  // The threshold is a relationship to the ~1500ms scan cadence, not a free number: it has to
+  // outlast the ordinary transients that make an owned weapon read as absent (asset streaming, a
+  // holster or safe-zone script, a downed-but-not-dead revive state, which keeps IsPedDeadOrDying
+  // false so the guard above never engages). Pinned as "several scans", which is what makes it
+  // hysteresis rather than a one-sample flap.
+  assert.match(body, /if misses >= weaponBaselineLimits\.evictionMisses then/);
+  assert.ok(
+    weaponBaselineLimits.evictionMisses >= 3,
+    "fewer than three misses is inside the normal transient and evicts weapons that are still owned",
   );
 }
 // The window has to admit, not merely spare. Sparing only the report left a weapon that first
@@ -604,7 +637,86 @@ assert.match(client, /if previousPed ~= ped then\s*\n\s*state\.settleFromPedChan
 assert.match(client, /state\.transitionSettleUntil = 0\s*\n\s*state\.settleFromPedChange = false/);
 // The report path keeps skipping transitions; only the admitting path gained the window.
 assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSettling then/);
-assert.match(client, /report\('AntiWeaponSpawner', 'Unattributed weapon appeared: ' \.\. candidate\.name\)/);
+
+// An unattributed weapon is adjudicated across two scans, not one, and the single-sample version is
+// specifically what must not come back. It could not have worked: the ban path removed the weapon,
+// so the second look had nothing left to see. The first sighting therefore takes the ammo and the
+// weapon stays on the ped; only the confirmed sighting removes it.
+{
+  const judging = blockBetween(
+    client,
+    "elseif enabled('AntiWeaponSpawner') and not transitionSettling then",
+    "-- A baseline/grant covers one continuous ownership period",
+  );
+  assert.match(
+    judging,
+    /confirm\(\s*\n\s*'AntiWeaponSpawner',\s*\n\s*strikeKey,\s*\n\s*weaponBaselineLimits\.confirmSamples,\s*\n\s*weaponBaselineLimits\.confirmWindowMs,\s*\n\s*'Unattributed weapon appeared: ' \.\. candidate\.name/,
+  );
+  assert.doesNotMatch(
+    judging,
+    /report\('AntiWeaponSpawner', 'Unattributed weapon appeared/,
+    "a direct report here is the single-sample ban; it must go through confirm()",
+  );
+  assert.ok(
+    weaponBaselineLimits.confirmSamples >= 2,
+    "one sample is not a confirmation",
+  );
+  // The window has to span several ~1500ms scans. Too short and a single skipped sample silently
+  // drops the suspicion; that is the failure mode with no symptom.
+  assert.ok(
+    weaponBaselineLimits.confirmWindowMs >= weaponBaselineLimits.confirmSamples * 3000,
+    "the confirmation window must outlast several scan periods",
+  );
+  assert.ok(
+    judging.indexOf("setWeaponAmmo(ped, candidate.hash, 0)") < judging.indexOf("removeWeaponFromPed(ped, candidate.hash)"),
+    "the first sighting must disarm; removing the weapon before confirmation destroys the evidence",
+  );
+  // An attribution proves the ownership period it was issued in. It disappears when the attributing
+  // resource restarts (IsInstalledWeaponAllowed drops owners whose resource is no longer started) or
+  // when that resource calls RemoveAllPedWeapons - neither of which says the weapon stopped being
+  // legitimate. Pinning it into the local baseline is what makes restarting an inventory script stop
+  // being a mass ban; the miss-streak eviction is then what expires it.
+  assert.match(
+    judging,
+    /Trusted\.IsInstalledWeaponAllowed\(candidate\.normalized\)\s*\n\s*then[\s\S]{0,1200}?allowedWeaponsAuthority\(\s*\n?\s*'allow', state, candidate\.normalized, allowedWeaponsMutation/,
+  );
+}
+
+// Both adjudicating branches break out of the catalog walk, which leaves observedWeapons a partial
+// picture. Eviction and the one-shot latch both read it as "everything not in here is not owned", so
+// acting on a partial walk evicts live entries and can freeze a truncated baseline. The failure is
+// worst where the break is NOT followed by a kick: a refused report (bypass group, rate bucket, ban
+// already in progress) still breaks, so a bypassed player carrying a blacklisted weapon lost the
+// rest of their baseline on every scan. Every break in the walk must record the interruption.
+{
+  const walk = blockBetween(
+    client,
+    "local scanInterrupted = false",
+    "local unownedWeapons = {}",
+  );
+  const breaks = walk.match(/^\s*break$/gm) ?? [];
+  assert.ok(breaks.length >= 2, "the catalog walk must still break out on adjudication");
+  assert.equal(
+    (walk.match(/scanInterrupted = true\s*\n\s*break/g) ?? []).length,
+    breaks.length,
+    "every break out of the catalog walk must mark the observation incomplete",
+  );
+  assert.match(client, /for index = 1, scanInterrupted and 0 or #state\.weaponCatalog do/);
+  assert.match(client, /if baselineGateOpen and not scanInterrupted then/);
+}
+
+// Load-bearing, and the reason is not tidiness: a strike that outlives the weapon means the same
+// weapon returning legitimately is adjudicated on its FIRST sighting, which reinstates the
+// single-sample ban on exactly the drop-and-restore path that produced false bans.
+{
+  const collect = blockBetween(
+    client,
+    "local unownedWeapons = {}",
+    "local missStreak = state.weaponMissStreak",
+  );
+  assert.match(collect, /suspectAmmo\[normalized\] = nil/);
+  assert.match(collect, /resetStrike\('weapon-unattributed:' \.\. Trusted\.tostring\(normalized\)\)/);
+}
 
 // Regression from the batch this fix follows: the vehicle-entry witness referenced detectionNow,
 // which is only declared further down the same function, so it resolved to a nil global and stored
