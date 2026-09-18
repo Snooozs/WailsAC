@@ -2005,6 +2005,42 @@ end
 -- ever consulted in client.lua, so no witness can legitimise a blacklisted weapon. And every mint is
 -- logged with the naming resource, so a bypass is visible in the dev log rather than silent.
 WailsSessionSecurityPrivate.clientWeaponWitnesses = {}
+-- Which resources have already been announced to the operator this boot. The client attribution is
+-- the one client-driven path that can legitimise a weapon permanently, so WHO uses it has to be
+-- visible without DevMode - a menu abusing it looks exactly like a framework otherwise. One line
+-- per resource per boot, not per weapon: at this budget per player that would be a flood, and a
+-- flood is what makes an abusing resource invisible.
+WailsSessionSecurityPrivate.announcedWeaponAttributionResources = {}
+-- Strict mode kills the client attribution path for weapons entirely. Off by default, because
+-- turning it on without server-side attribution in place bans every player for their own loadout.
+--
+-- Deliberately an ACE on Wails' own resource and NOT a RuntimeLicenseSettings key: an additive
+-- settings key is a four-place contract where three places fail closed, and it has taken a
+-- customer's protection gate down twice (2026-08-30, 2026-08-31). This switch is local to one
+-- server, so it does not need to travel and must not be able to break a fleet.
+--
+-- Resolved ONCE and cached, never per call. A runtime ACE read is not dependable here: on a real
+-- customer server IsPrincipalAceAllowed answered `no` for resource.Wails/command minutes after
+-- boot where it had demonstrably been true (see the bypass section in AGENTS.md). One early read
+-- plus a cache is the shape that survives that, and a switch flipping mid-session is the one thing
+-- it must never do - it would start banning honest loadouts halfway through a session.
+WailsSessionSecurityPrivate.strictWeaponAttributionResolved = nil
+function WailsSessionSecurityPrivate.strictWeaponAttribution()
+    local cached = WailsSessionSecurityPrivate.strictWeaponAttributionResolved
+    if cached ~= nil then return cached end
+    local ok, allowed = pcall(
+        IsPrincipalAceAllowed,
+        'resource.' .. resourceName,
+        'wails.strict.weapon-attribution'
+    )
+    local strict = ok and allowed == true
+    WailsSessionSecurityPrivate.strictWeaponAttributionResolved = strict
+    if strict then
+        log('Strict weapon attribution is ON: client observations no longer attribute weapons. '
+            .. 'Loadouts must use exports.Wails:AttributeWeapon(serverId, weaponHash).')
+    end
+    return strict
+end
 -- Sized against a real loadout, not against an attacker - per the paragraph above, the budget was
 -- never the thing standing between a determined one and an attribution. Six was below the honest
 -- worst case: a full framework loadout plus a sidearm already exceeds it, and every weapon past the
@@ -2027,6 +2063,11 @@ function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originRes
             return false
         end
     else
+        return false
+    end
+    if WailsSessionSecurityPrivate.strictWeaponAttribution() then
+        -- The whole point of the switch. Refused before any budget is touched, so forged
+        -- observations cannot even be used to reason about budget state.
         return false
     end
     local now = GetGameTimer()
@@ -13645,6 +13686,67 @@ end)
 -- ---------------------------------------------------------------------------
 -- Exports for detections/other resources that want to log without banning
 -- ---------------------------------------------------------------------------
+-- Server-side weapon attribution. The client path (wails:installedActionObservation) cannot prove
+-- which resource actually called the native: FiveM gives a server no way to resolve the invoking
+-- CLIENT resource of a net event, so `originResource` there is a claim, and a signature would not
+-- help because shared.lua runs in the same client VM as the attacker. Here it is provable -
+-- GetInvokingResource runs inside the server VM - so an integration that attributes through this
+-- export cannot be impersonated by a player at all.
+--
+-- This export alone hardens nothing; it is the alternative. What closes the client path is the
+-- strict switch below, which a server only sets once its loadouts attribute through here.
+exports('AttributeWeapon', function(serverId, weaponHash)
+    local invokingResource = trustedGetInvokingResource()
+    if not WailsSessionSecurityPrivate.integrationAuthorized(
+        invokingResource,
+        'wails.integration.weapon'
+    ) then
+        return false, 'resource_not_authorized'
+    end
+    if not WailsSessionSecurityPrivate.allowIntegrationRequest(
+        invokingResource,
+        'weapon-attribution',
+        120,
+        10000
+    ) then
+        return false, 'rate_limited'
+    end
+    local target = tonumber(serverId)
+    if not target or target ~= math.floor(target) or target <= 0
+        or GetPlayerName(target) == nil
+    then
+        return false, 'invalid_target'
+    end
+    -- Same bounds the client witness enforces on its claim, for the same reason: both forms are
+    -- accepted because the client normalises names to hashes itself, neither may be unbounded.
+    if type(weaponHash) == 'string' then
+        if #weaponHash < 1 or #weaponHash > 96 or weaponHash:find('[%c]') then
+            return false, 'invalid_weapon'
+        end
+    elseif type(weaponHash) == 'number' then
+        if weaponHash ~= weaponHash or weaponHash ~= math.floor(weaponHash)
+            or weaponHash < -2147483648 or weaponHash > 4294967295
+        then
+            return false, 'invalid_weapon'
+        end
+    else
+        return false, 'invalid_weapon'
+    end
+    if WailsSessionSecurityPrivate.connectionEpochs[target] == nil then
+        return false, 'invalid_target'
+    end
+    logPlayerDev(target, ('weapon attributed by server export from %s: %s'):format(
+        tostring(invokingResource),
+        tostring(weaponHash)
+    ))
+    return WailsSessionSecurityPrivate.pushInstalledWeaponUpdate(
+        target,
+        'GiveWeaponToPed',
+        weaponHash,
+        invokingResource
+    ) == true
+end)
+
 exports('WailsLog', function(severity, category, message, playerName)
     local invokingResource = trustedGetInvokingResource()
     if not WailsSessionSecurityPrivate.integrationAuthorized(

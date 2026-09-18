@@ -513,6 +513,28 @@ const weaponWitnessSource = server.slice(
   server.indexOf("function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)"),
 );
 assert.ok(weaponWitnessSource.length > 0, "the weapon witness must stay greppable");
+// The vector below supplies these on its fixture table, which means a missing declaration in the
+// real source would run green here and throw "attempt to index a nil value" on a live server. That
+// exact miss already happened once. Assert the production declarations directly.
+for (const field of ['clientWeaponWitnesses', 'announcedWeaponAttributionResources']) {
+  assert.match(
+    server,
+    new RegExp(`WailsSessionSecurityPrivate\.${field} = \{\}`),
+    `${field} must be declared in server.lua, not only on the test fixture`,
+  );
+}
+// Strict mode is the switch that closes the client attribution path. Resolved once and cached: a
+// per-call ACE read is not dependable (see AGENTS.md) and a switch that flips mid-session would
+// start banning honest loadouts. It must also refuse before the budget is touched.
+assert.match(server, /WailsSessionSecurityPrivate\.strictWeaponAttributionResolved = nil/);
+assert.match(
+  weaponWitnessSource,
+  /if WailsSessionSecurityPrivate\.strictWeaponAttribution\(\) then[\s\S]{0,400}?return false/,
+);
+assert.ok(
+  weaponWitnessSource.indexOf('strictWeaponAttribution()') < weaponWitnessSource.indexOf('state.spent'),
+  'strict mode must refuse before any budget state is read or written',
+);
 const weaponVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(weaponVm);
 const weaponVector = `
@@ -522,9 +544,11 @@ const weaponVector = `
   function GetPlayerName(id) return 'player' .. tostring(id) end
   local pushed = {}
   local panelLogs = {}
+  local strictMode = false
   WailsSessionSecurityPrivate = {
     clientWeaponWitnesses = {}, clientWeaponWitnessBudget = 6, clientWeaponWitnessWindowMs = 60000,
     announcedWeaponAttributionResources = {},
+    strictWeaponAttribution = function() return strictMode end,
     emitPanelLog = function(severity, category, message)
       panelLogs[#panelLogs + 1] = { severity = severity, category = category, message = message }
       return true
@@ -584,6 +608,17 @@ ${weaponWitnessSource}
     if entry.severity == 'warning' then warnings = warnings + 1 end
   end
   assert(warnings == 1, 'budget exhaustion must warn exactly once per window, got ' .. tostring(warnings))
+  -- Strict mode is what actually closes the client attribution path: a forged observation must not
+  -- mint anything, and it must be refused before any budget state is touched, so a flood cannot
+  -- even be used to probe the budget.
+  strictMode = true
+  local pushedBeforeStrict = #pushed
+  P.clientWeaponWitnesses[1] = nil
+  assert(P.recordClientWeaponWitness(1, 'qb-weapons', 'WEAPON_CARBINERIFLE') == false,
+    'strict mode must refuse the client attribution')
+  assert(#pushed == pushedBeforeStrict, 'a refused claim must not reach the client')
+  assert(P.clientWeaponWitnesses[1] == nil, 'strict mode must refuse before any budget state exists')
+  strictMode = false
 `;
 assert.equal(lauxlib.luaL_loadstring(weaponVm, to_luastring(weaponVector)), 0);
 assert.equal(

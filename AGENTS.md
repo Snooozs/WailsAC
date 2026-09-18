@@ -1144,6 +1144,28 @@ deployed/getestet.
   eine Flut ist genau das, was eine missbrauchende Resource unsichtbar macht. `emitPanelLog` ist
   non-blocking (`CreateThread`), weil `callIngress` yieldet und kein Detection-Pfad auf das Panel
   warten darf; eine verlorene Zeile ist Diagnostik, kein Enforcement.
+- **`wails:installedActionObservation` ist nicht fälschungssicher zu machen — der Ausweg ist ein
+  zweiter, beweisbarer Pfad (Stand 2026-09-18).** FiveM gibt einem Server keine Möglichkeit, die
+  aufrufende **Client**-Resource eines Netzwerk-Events zu ermitteln; `GetInvokingResource` gilt nur
+  für Exports und serverseitige Events. `originResource` ist dort also eine Behauptung, und eine
+  Signatur hilft nicht, weil `shared.lua` in derselben Client-VM läuft wie der Angreifer. Nicht
+  erneut versuchen, das Event selbst abzusichern.
+  Stattdessen `exports.Wails:AttributeWeapon(serverId, weaponHash)` hinter
+  `add_ace resource.<name> wails.integration.weapon allow`: dort läuft `GetInvokingResource` im
+  Server-VM, ist also beweisbar. Der Export allein härtet nichts, er ist die Alternative.
+  Geschlossen wird der Client-Pfad durch `add_ace resource.Wails wails.strict.weapon-attribution
+  allow`: dann lehnt `recordClientWeaponWitness` **vor jedem Budget-Zugriff** ab. Standard ist aus,
+  weil Einschalten ohne migrierte Loadouts jeden Spieler für sein eigenes Loadout bannt.
+  Bewusst eine ACE und **kein** `RuntimeLicenseSettings`-Schlüssel: ein additiver Settings-Key ist
+  der Vier-Stellen-Vertrag aus dem Bypass-Abschnitt, der zweimal ein Kunden-Protection-Gate
+  geschlossen hat. Dieser Schalter ist lokal zu einem Server, muss also nicht reisen und darf keine
+  Flotte brechen können. Er wird **einmal** aufgelöst und gecacht — eine Laufzeit-ACE-Prüfung ist
+  laut demselben Abschnitt nicht verlässlich, und ein mitten in der Session kippender Schalter wäre
+  genau der Fall, der ehrliche Loadouts zu bannen beginnt.
+- **Ein Test-Fixture darf keinen Produktionszustand erfinden.** `announcedWeaponAttributionResources`
+  wurde indiziert, aber nie deklariert; der Vektor setzte das Feld auf seiner eigenen Fixture-Tabelle
+  und lief grün, während ein echter Server `attempt to index a nil value` geworfen hätte. Die
+  Deklarationen werden deshalb jetzt zusätzlich **in der Quelle** geprüft, nicht nur im Fixture.
 - **Die Inventory-Lane urteilt über zwei Samples, und das Erstsample entwaffnet statt zu entfernen
   (Stand 2026-09-17).** Der alte Pfad bannte auf einem einzigen Sample — er konnte gar nicht anders,
   weil er die Waffe im selben Schritt vom Ped nahm und damit die eigene Evidenz löschte. Jetzt nimmt
