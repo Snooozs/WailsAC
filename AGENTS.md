@@ -1144,6 +1144,28 @@ deployed/getestet.
   eine Flut ist genau das, was eine missbrauchende Resource unsichtbar macht. `emitPanelLog` ist
   non-blocking (`CreateThread`), weil `callIngress` yieldet und kein Detection-Pfad auf das Panel
   warten darf; eine verlorene Zeile ist Diagnostik, kein Enforcement.
+- **Zwei server-autoritative Waffenpfade, beide an bestehenden Schaltern (Stand 2026-09-18).**
+  Bewusst **kein** neuer Config-Key: beide sind derselbe Detection-Gedanke auf einem zweiten Pfad,
+  und ein additiver Schlüssel wäre ein Schema-Rollout ohne semantischen Gewinn. Damit starten sie
+  automatisch deaktiviert — beide Trägerschalter tun das schon.
+  * **Projektil-Carrier an `AntiSpoofedBullets`.** `startProjectileEvent` verglich bisher nichts
+    mit dem replizierten Waffenzustand; ein Menü, das Raketen spawnt während der Ped eine Pistole
+    hält, war serverseitig unsichtbar. Drei Guards sind tragend, nicht defensiv: **Fahrzeuge**
+    (ein Jet erzeugt Projektile, während der Ped gar keine Waffe hält — ohne den Guard scheitert
+    jeder Insasse bei jedem Schuss), die **750ms-`weaponHistory`** der Bullet-Lane (Wurfwaffen
+    schalten direkt nach dem Wurf zurück, die replizierte Waffe ist zum Urteilszeitpunkt also
+    regelmäßig die *nächste*), und der **Action-Grant**. `projectileOwnerLimits` hält Cancel- und
+    Ban-Schwelle zusammen; der Test pinnt `banStrikes > cancelStrikes` als Beziehung, damit die
+    Eskalation nicht umkippt, und ein Fenster, das mehrere Würfe überspannt.
+  * **`WeaponBlacklist` auf der replizierten Waffe.** Die Liste lief ausschließlich clientseitig,
+    ein unterhalb der Lua-VM stummgeschalteter Chunk trug also jede gelistete Waffe unbehelligt.
+    Derselbe owner-kuratierte `BlackListedWeapons`-Satz, jetzt zusätzlich dort durchgesetzt, wo ein
+    Mod-Menü im anderen Prozess nicht hinkommt. Drei Treffer in 15s, weil Replikation kurzzeitig
+    eine nicht mehr gehaltene Waffe melden kann; ein sauberes Sample löscht die Serie. **Nur
+    Gehaltenes ist hier sichtbar** — eine gelistete Waffe, die im Inventar liegt und nie gezogen
+    wird, sieht dieser Pfad nicht, und das ist akzeptiert.
+  Beides ist **nicht auf einem echten FXServer verifiziert**: zu prüfen sind Granate/Molotov/
+  Raketenwerfer zu Fuß, ein Projektil aus einem Fahrzeug, und ein echter Gegentest.
 - **`wails:installedActionObservation` ist nicht fälschungssicher zu machen — der Ausweg ist ein
   zweiter, beweisbarer Pfad (Stand 2026-09-18).** FiveM gibt einem Server keine Möglichkeit, die
   aufrufende **Client**-Resource eines Netzwerk-Events zu ermitteln; `GetInvokingResource` gilt nur

@@ -15660,6 +15660,18 @@ end)
     local entityCounts = {}
     local invincibleShots = {}
     local spoofedBulletStrikes = {}
+    local projectileOwnerStrikes = {}
+    local weaponBlacklistStrikes = {}
+    -- Kept together because the two thresholds only mean anything relative to each other: the
+    -- lower one cancels, the higher one bans, and a ban must never be reachable on fewer samples
+    -- than a cancel. The window has to span several throws - projectiles are far rarer than
+    -- bullets, so a window sized like the bullet check would expire between two legitimate ones
+    -- and the strike series could never complete.
+    local projectileOwnerLimits = {
+        cancelStrikes = 3,
+        banStrikes = 6,
+        windowMs = 15000,
+    }
     local spoofedBulletChallengeSequences = {}
     local weaponHistory = {}
     local trustedMovement = {}
@@ -16580,6 +16592,8 @@ end)
         entityCounts[src] = nil
         invincibleShots[src] = nil
         spoofedBulletStrikes[src] = nil
+        projectileOwnerStrikes[src] = nil
+        weaponBlacklistStrikes[src] = nil
         spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
         trustedMovement[src] = nil
@@ -16642,6 +16656,8 @@ end)
                 entityCounts = {}
                 invincibleShots = {}
                 spoofedBulletStrikes = {}
+                projectileOwnerStrikes = {}
+                weaponBlacklistStrikes = {}
                 spoofedBulletChallengeSequences = {}
                 weaponHistory = {}
                 trustedMovement = {}
@@ -16675,6 +16691,41 @@ end)
                                     changedAt = now,
                                     connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[src],
                                 }
+                            end
+                        end
+                        -- WeaponBlacklist, server-authoritative. The client lane removes the weapon
+                        -- and reports, but it lives in the client VM: a chunk silenced below the Lua
+                        -- level carries any listed weapon untouched. GetSelectedPedWeapon is
+                        -- replicated by OneSync and is reachable for a mod menu in another process,
+                        -- so this is the same owner-curated policy enforced where it cannot be
+                        -- silenced. No new switch: same list, same detection, second path.
+                        --
+                        -- Strikes rather than one sample because replication can briefly report a
+                        -- weapon the player no longer holds, and because this judges possession
+                        -- over time - the client lane already handles the immediate removal.
+                        -- Only what is HELD is visible here; a listed weapon sitting unused in an
+                        -- inventory is invisible to this path and that is accepted.
+                        if sampleMovement and activeFor(src, 'WeaponBlacklist', now) then
+                            local heldOk, held = pcall(GetSelectedPedWeapon, ped)
+                            local listed, listedName = false, nil
+                            if heldOk and type(held) == 'number' and held ~= 0 then
+                                listed, listedName = policyHashContains('BlackListedWeapons', held)
+                            end
+                            if listed then
+                                local confirmed, evidence = strikeState(
+                                    weaponBlacklistStrikes, src, 'held', 3, 15000
+                                )
+                                logPlayerDev(src, ('server-side blacklisted weapon %s held %d/3'):format(
+                                    tostring(listedName or held),
+                                    evidence
+                                ))
+                                if confirmed then
+                                    ban(src, 'WeaponBlacklist', ('Blacklisted weapon %s replicated by the server'):format(
+                                        tostring(listedName or held)
+                                    ))
+                                end
+                            elseif weaponBlacklistStrikes[src] then
+                                weaponBlacklistStrikes[src]['held'] = nil
                             end
                         end
                         -- Client/server ped cross-check. AntiPedModelChange itself runs entirely
@@ -16997,6 +17048,12 @@ end)
         if not sender or type(data) ~= 'table' then return end
         local projectileWhitelistActive = activeFor(sender, 'ProjectileWhitelist')
         local projectileLimiterActive = activeFor(sender, 'ProjectileLimiter')
+        -- Hung on AntiSpoofedBullets rather than a new switch: this is the same judgment that
+        -- detection already makes for bullets - the client claims a weapon, OneSync says
+        -- otherwise - applied to the projectile carrier. A separate config key would be an
+        -- additive schema change for no semantic gain, and the owner has already decided
+        -- whether they want this comparison.
+        local projectileOwnerActive = activeFor(sender, 'AntiSpoofedBullets')
         local weaponHash = data.weaponHash
         local projectileAllowed = policyHashContains('WhiteListedProjectiles', weaponHash)
         if projectileWhitelistActive and not projectileAllowed then
@@ -17005,7 +17062,7 @@ end)
         end
         -- Constant-time allowlist verdict first, guard second: a burst of allowlisted projectiles
         -- must not silence the ban for a non-allowlisted one later in the same window.
-        if (projectileWhitelistActive or projectileLimiterActive)
+        if (projectileWhitelistActive or projectileLimiterActive or projectileOwnerActive)
             and aggregateRateExceeded(sender, 'projectile', 72)
         then
             CancelEvent()
@@ -17021,6 +17078,68 @@ end)
             if exceeded then
                 CancelEvent()
                 return ban(sender, 'ProjectileLimiter', ('Created %d projectiles in five seconds'):format(count))
+            end
+        end
+        -- Projectile carrier vs replicated weapon. The bullet lane compares these for
+        -- weaponDamageEvent; a projectile carries the same claim and had no comparison at all, so
+        -- a menu that spawns rockets while holding a pistol was invisible to the server.
+        --
+        -- Three guards, and every one of them is load-bearing rather than defensive padding:
+        --   * vehicles. A jet firing missiles produces projectiles while the ped holds no weapon
+        --     at all, so an occupant would fail this comparison on every single shot.
+        --   * the 750ms weapon history the bullet lane already maintains. Throwables switch the
+        --     ped back to the previous weapon immediately after the throw, so the replicated
+        --     weapon at judgment time is routinely the NEXT one, not the thrower.
+        --   * an action grant, same as the bullet lane, so a scripted throw is not evidence.
+        if projectileOwnerActive and type(weaponHash) == 'number'
+            and not WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon')
+        then
+            local senderPed = GetPlayerPed(sender)
+            local inVehicle = false
+            if senderPed and senderPed ~= 0 and DoesEntityExist(senderPed) then
+                local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, senderPed, false)
+                inVehicle = vehicleOk and type(vehicle) == 'number' and vehicle ~= 0
+            else
+                senderPed = nil
+            end
+            if senderPed and not inVehicle then
+                local selectedOk, selected = pcall(GetSelectedPedWeapon, senderPed)
+                if selectedOk and type(selected) == 'number' and selected ~= 0 then
+                    local normalizedSelected = selected < 0 and selected + 4294967296 or selected
+                    local normalizedCarrier = weaponHash < 0 and weaponHash + 4294967296 or weaponHash
+                    local history = weaponHistory[sender]
+                    local previous = history and history.previous or selected
+                    local normalizedPrevious = previous < 0 and previous + 4294967296 or previous
+                    local previousFresh = history
+                        and history.connectionEpoch == WailsSessionSecurityPrivate.connectionEpochs[sender]
+                        and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), history.changedAt) <= 750
+                    local mismatch = normalizedCarrier ~= normalizedSelected
+                        and (not previousFresh or normalizedCarrier ~= normalizedPrevious)
+                    if mismatch then
+                        local _, evidence = strikeState(
+                            projectileOwnerStrikes,
+                            sender,
+                            'projectile-carrier',
+                            projectileOwnerLimits.banStrikes,
+                            projectileOwnerLimits.windowMs
+                        )
+                        if evidence >= projectileOwnerLimits.cancelStrikes then CancelEvent() end
+                        if evidence >= projectileOwnerLimits.banStrikes then
+                            return ban(sender, 'AntiSpoofedBullets', ('Projectile carrier %s does not match the replicated weapon %s'):format(
+                                tostring(normalizedCarrier),
+                                tostring(normalizedSelected)
+                            ))
+                        end
+                        logPlayerDev(sender, ('projectile carrier mismatch %d/%d: payload %s, server %s'):format(
+                            evidence,
+                            projectileOwnerLimits.banStrikes,
+                            tostring(normalizedCarrier),
+                            tostring(normalizedSelected)
+                        ))
+                    elseif projectileOwnerStrikes[sender] then
+                        projectileOwnerStrikes[sender]['projectile-carrier'] = nil
+                    end
+                end
             end
         end
         if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogProjectileSpawnsToConsole == true then

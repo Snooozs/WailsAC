@@ -315,4 +315,66 @@ for (const [signature, guard] of [
   assertOrdered(signature, guard);
 }
 
+function blockBetween(source, start, end) {
+  const startIndex = source.indexOf(start);
+  assert.notEqual(startIndex, -1, `missing block start: ${start}`);
+  const endIndex = source.indexOf(end, startIndex + start.length);
+  assert.notEqual(endIndex, -1, `missing block end after ${start}: ${end}`);
+  return source.slice(startIndex, endIndex);
+}
+
+// Projectile carrier vs replicated weapon. Three guards carry this lane, and losing any one of them
+// is a mass false ban rather than a missed detection - which is why they are pinned as relations
+// and not just greppable strings.
+{
+  const lane = blockBetween(
+    server,
+    'if projectileOwnerActive and type(weaponHash) == ',
+    'LogProjectileSpawnsToConsole',
+  );
+  // A jet firing missiles produces projectiles while the ped holds no weapon at all, so without
+  // the vehicle guard every occupant fails this comparison on every single shot.
+  assert.match(lane, /GetVehiclePedIsIn/);
+  assert.ok(
+    lane.indexOf('inVehicle') < lane.indexOf('GetSelectedPedWeapon'),
+    'the vehicle guard must be decided before the weapon comparison',
+  );
+  // Throwables switch the ped back to the previous weapon immediately after the throw, so the
+  // replicated weapon at judgment time is routinely the next one rather than the thrower.
+  assert.match(lane, /previousFresh/);
+  assert.match(lane, /<= 750/);
+  // A scripted throw is not evidence, same as the bullet lane.
+  assert.match(lane, /hasActionGrant\(sender, 'weapon'\)/);
+  // Cancel before ban, and a ban must never be reachable on fewer samples than a cancel.
+  const limits = /local projectileOwnerLimits = \{([\s\S]*?)\}/.exec(server);
+  assert.ok(limits, 'projectileOwnerLimits must stay greppable');
+  const values = {};
+  for (const [, key, value] of limits[1].matchAll(/(\w+) = (\d+),/g)) values[key] = Number(value);
+  assert.ok(
+    values.banStrikes > values.cancelStrikes,
+    'banning on fewer samples than cancelling inverts the escalation',
+  );
+  // Projectiles are far rarer than bullets; a bullet-sized window would expire between two
+  // legitimate throws and the series could never complete.
+  assert.ok(values.windowMs >= 10000, 'the window must span several throws');
+}
+
+// WeaponBlacklist enforced on the replicated weapon. The client lane lives in the client VM, so a
+// silenced chunk carries any listed weapon untouched; this is the same owner-curated list enforced
+// where a mod menu in another process cannot reach it.
+{
+  const lane = blockBetween(
+    server,
+    "if sampleMovement and activeFor(src, 'WeaponBlacklist', now) then",
+    'Client/server ped cross-check',
+  );
+  assert.match(lane, /policyHashContains\('BlackListedWeapons', held\)/);
+  // Replication can briefly report a weapon the player no longer holds, so one sample is not a
+  // verdict - and a clean sample has to clear the series, or strikes accumulate across a session.
+  assert.match(lane, /strikeState\([\s\S]{0,120}?weaponBlacklistStrikes, src, 'held', 3, 15000/);
+  assert.match(lane, /weaponBlacklistStrikes\[src\]\['held'\] = nil/);
+  // Same list as the client lane, not a second copy that can drift.
+  assert.doesNotMatch(lane, /BlackListedWeapons'\]\s*=|local blacklist = \{/);
+}
+
 console.log("detection evasion, jitter, whitelist and low-and-slow vectors: PASS");
