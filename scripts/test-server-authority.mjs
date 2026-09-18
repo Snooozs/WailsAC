@@ -463,10 +463,34 @@ assert.equal(
 //
 // Keyed on the native, not on its category: AddAmmoToPed and friends share `weapon` and are called
 // continuously by ordinary framework code, so a category-wide mint would be a standing supply.
-assert.match(
-  server,
-  /elseif nativeName == 'GiveWeaponToPed' then\s*\n(?:\s*--[^\n]*\n)*\s*WailsSessionSecurityPrivate\.recordClientWeaponWitness\(src, originResource, detail\)/,
-);
+// Read the guarded native set out of the source rather than restating it: the silent failure is a
+// native JOINING this branch, not leaving it. Both entries must actually hand a weapon over -
+// GiveDelayedWeaponToPed has the same first two parameters and meaning as GiveWeaponToPed, and
+// framework spawn loadouts use it just as often, so omitting it made those unattributable.
+{
+  const marker = 'WailsSessionSecurityPrivate.recordClientWeaponWitness(src, originResource, detail)';
+  const at = server.indexOf(marker);
+  assert.ok(at > -1, 'the weapon witness call must stay greppable');
+  const before = server.slice(0, at);
+  const branchStart = before.lastIndexOf('elseif nativeName ==');
+  assert.ok(branchStart > -1, 'the weapon witness branch must stay greppable');
+  const condition = before.slice(branchStart, before.indexOf(' then', branchStart));
+  const natives = [...condition.matchAll(/'([A-Za-z0-9_]+)'/g)].map((m) => m[1]);
+  assert.deepEqual(
+    natives.slice().sort(),
+    ['GiveDelayedWeaponToPed', 'GiveWeaponToPed'],
+    'only natives that hand a weapon over may mint an attribution; the wider `weapon` category'
+      + ' (AddAmmoToPed, SetPedAmmo, RefillAmmoInstantly) is called continuously by ordinary'
+      + ' framework code and would be a standing supply',
+  );
+  for (const nativeName of natives) {
+    assert.match(
+      server,
+      new RegExp(nativeName + " = 'weapon'"),
+      nativeName + ' must also be declared in installedActionNativeCategories',
+    );
+  }
+}
 // The budget is a relationship, not a free number, and it is bounded on both sides. Per the comment
 // above it was never what stood between a determined attacker and an attribution, so sizing it below
 // the honest worst case only produced false bans: at six, a full framework loadout plus a sidearm
@@ -495,9 +519,16 @@ const weaponVector = `
   local now = 0
   function GetGameTimer() return now end
   function logPlayerDev() end
+  function GetPlayerName(id) return 'player' .. tostring(id) end
   local pushed = {}
+  local panelLogs = {}
   WailsSessionSecurityPrivate = {
     clientWeaponWitnesses = {}, clientWeaponWitnessBudget = 6, clientWeaponWitnessWindowMs = 60000,
+    announcedWeaponAttributionResources = {},
+    emitPanelLog = function(severity, category, message)
+      panelLogs[#panelLogs + 1] = { severity = severity, category = category, message = message }
+      return true
+    end,
     connectionEpochs = { [1] = 7 }, timerModulus = 4294967296,
     timerElapsed = function(a, b) return (a - b) % 4294967296 end,
     pushInstalledWeaponUpdate = function(target, nativeName, detail, resource)
@@ -533,6 +564,26 @@ ${weaponWitnessSource}
   assert(P.recordClientWeaponWitness(1, 'qb-weapons', 'WEAPON_PISTOL') == true)
   assert(P.clientWeaponWitnesses[1].spent == 1, 'a reconnect must start a fresh budget')
   assert(P.recordClientWeaponWitness(2, 'qb-weapons', 'WEAPON_PISTOL') == false, 'an unknown player must be rejected')
+  -- Operator visibility: one line per resource per boot, not per weapon. At this budget per player
+  -- a per-weapon line would be a flood, and a flood is what makes an abusing resource invisible.
+  local announcements = 0
+  for _, entry in ipairs(panelLogs) do
+    if entry.severity == 'info' and entry.message:find('qb-weapons', 1, true) then
+      announcements = announcements + 1
+    end
+  end
+  assert(announcements == 1, 'a resource must be announced exactly once, got ' .. tostring(announcements))
+  assert(P.recordClientWeaponWitness(1, 'ox_inventory', 'WEAPON_BAT') == true)
+  local second = 0
+  for _, entry in ipairs(panelLogs) do
+    if entry.message:find('ox_inventory', 1, true) then second = second + 1 end
+  end
+  assert(second == 1, 'each resource gets its own announcement')
+  local warnings = 0
+  for _, entry in ipairs(panelLogs) do
+    if entry.severity == 'warning' then warnings = warnings + 1 end
+  end
+  assert(warnings == 1, 'budget exhaustion must warn exactly once per window, got ' .. tostring(warnings))
 `;
 assert.equal(lauxlib.luaL_loadstring(weaponVm, to_luastring(weaponVector)), 0);
 assert.equal(

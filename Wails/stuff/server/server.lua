@@ -414,7 +414,8 @@ local WailsSessionSecurityPrivate = {
         SetVehicleGravityAmount = 'vehicle', SetVehicleHandlingFloat = 'vehicle',
         AddAmmoToPed = 'weapon', AddAmmoToPedByType = 'weapon', RefillAmmoInstantly = 'weapon',
         SetAmmoInClip = 'weapon', SetPedAmmo = 'weapon', SetPedAmmoByType = 'weapon',
-        GiveWeaponToPed = 'weapon', RemoveAllPedWeapons = 'weapon', RemoveWeaponFromPed = 'weapon',
+        GiveWeaponToPed = 'weapon', GiveDelayedWeaponToPed = 'weapon',
+        RemoveAllPedWeapons = 'weapon', RemoveWeaponFromPed = 'weapon',
         AddPedAmmo = 'weapon', PedSkipNextReloading = 'weapon', CreateWeaponObject = 'weapon',
         SetWeaponDamageModifier = 'weapon', SetWeaponDamageModifierThisFrame = 'weapon',
         N_0x4757f00bc6323cfe = 'weapon',
@@ -2038,6 +2039,22 @@ function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originRes
         WailsSessionSecurityPrivate.clientWeaponWitnesses[target] = state
     end
     if state.spent >= WailsSessionSecurityPrivate.clientWeaponWitnessBudget then
+        -- Operator-visible once per window, not per refusal: a resource burning through a budget
+        -- sized for a full loadout is the shape worth looking at, and the refusals that follow it
+        -- carry no extra information.
+        if not state.budgetAnnounced then
+            state.budgetAnnounced = true
+            WailsSessionSecurityPrivate.emitPanelLog(
+                'warning',
+                'Weapon attribution',
+                ('%s exhausted the weapon attribution budget for %s (%d per %dms); further weapons are unattributed'):format(
+                    tostring(originResource),
+                    tostring(GetPlayerName(target) or ('#' .. tostring(target))),
+                    WailsSessionSecurityPrivate.clientWeaponWitnessBudget,
+                    WailsSessionSecurityPrivate.clientWeaponWitnessWindowMs
+                )
+            )
+        end
         logPlayerDev(target, ('weapon witness refused: budget exhausted (%d per %dms)'):format(
             WailsSessionSecurityPrivate.clientWeaponWitnessBudget,
             WailsSessionSecurityPrivate.clientWeaponWitnessWindowMs
@@ -2047,6 +2064,18 @@ function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originRes
     -- Unlike the two witnesses above there is no separate consume step: the attribution is the
     -- effect, so the budget is spent where it is issued.
     state.spent = state.spent + 1
+    if type(originResource) == 'string' and originResource ~= ''
+        and not WailsSessionSecurityPrivate.announcedWeaponAttributionResources[originResource]
+    then
+        WailsSessionSecurityPrivate.announcedWeaponAttributionResources[originResource] = true
+        WailsSessionSecurityPrivate.emitPanelLog(
+            'info',
+            'Weapon attribution',
+            ('Resource %s attributes weapons for players; what it hands over is exempt from AntiWeaponSpawner'):format(
+                tostring(originResource)
+            )
+        )
+    end
     logPlayerDev(target, ('weapon attributed to client observation from %s (%d/%d in window): %s'):format(
         tostring(originResource),
         state.spent,
@@ -3739,6 +3768,33 @@ local function callIngress(exportFn, timeoutMs, ...)
     end)
 
     return Citizen.Await(p)
+end
+
+-- Operator-visible log for things staff must be able to see WITHOUT DevMode. Deliberately not a
+-- second log pipeline: same wailsReportLogs call the remote console and command output already
+-- use. Non-blocking on purpose - callIngress yields, and no caller here may stall a detection
+-- path waiting on the panel. A dropped line is acceptable; this is diagnostics, not enforcement.
+function WailsSessionSecurityPrivate.emitPanelLog(severity, category, message)
+    if severity ~= 'info' and severity ~= 'warning' then severity = 'info' end
+    if type(category) ~= 'string' or category == '' or type(message) ~= 'string' or message == '' then
+        return false
+    end
+    message = message:gsub('[%c]', ' ')
+    if #message > 512 then message = message:sub(1, 512) end
+    local encodeOk, payload = pcall(json.encode, {
+        { severity = severity, category = category, message = message },
+    })
+    if not encodeOk or type(payload) ~= 'string' then return false end
+    CreateThread(function()
+        if not ingress():wailsIsConnected() then return end
+        local result = callIngress(function(logsJson, requestId)
+            ingress():wailsReportLogs(logsJson, requestId)
+        end, 10000, payload)
+        if not result.ok then
+            logDev('failed to report panel log: ' .. tostring(result.error or 'unknown error'))
+        end
+    end)
+    return true
 end
 
 -- Exposed on the Wails global so later blocks (live-state, webrtc, console) can reuse this exact
@@ -11636,11 +11692,14 @@ AddEventHandler('wails:installedActionObservation', function(
         -- steady supply of them. Only a ped model replacement records one, and only the
         -- AntiPedModelChange lane may spend it.
         WailsSessionSecurityPrivate.recordClientAppearanceWitness(src, originResource)
-    elseif nativeName == 'GiveWeaponToPed' then
+    elseif nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed' then
         -- Third exception, same unreachable-grant reason, and keyed on the exact native for the
         -- same argument the SetPlayerModel branch makes: the `weapon` category also carries
         -- AddAmmoToPed, SetPedAmmo and RefillAmmoInstantly, which ordinary framework code calls
-        -- continuously. Only handing over a weapon may attribute one. See
+        -- continuously. Only the two natives that actually hand over a weapon may attribute
+        -- one - GiveDelayedWeaponToPed has the same first two parameters and the same meaning
+        -- as GiveWeaponToPed, and framework spawn loadouts use it just as often, so leaving it
+        -- out made those loadouts unattributable by construction. See
         -- recordClientWeaponWitness for why its budget bounds spam rather than an attacker.
         WailsSessionSecurityPrivate.recordClientWeaponWitness(src, originResource, detail)
     elseif nativeName == 'SetEntityHealth' or nativeName == 'ResurrectPed'

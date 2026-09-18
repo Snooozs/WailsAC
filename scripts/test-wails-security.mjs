@@ -12634,7 +12634,7 @@ assert.match(
 );
 assert.match(
   publicInstalledObservation,
-  /elseif nativeName == 'GiveWeaponToPed' then[\s\S]*WailsSessionSecurityPrivate\.recordClientWeaponWitness\(src, originResource, detail\)\s*elseif nativeName == 'SetEntityHealth'/,
+  /elseif nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed' then[\s\S]*WailsSessionSecurityPrivate\.recordClientWeaponWitness\(src, originResource, detail\)\s*elseif nativeName == 'SetEntityHealth'/,
 );
 assert.match(
   publicInstalledObservation,

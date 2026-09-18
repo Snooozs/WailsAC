@@ -1124,6 +1124,26 @@ deployed/getestet.
   Grund für die Ausnahme: Frameworks, die Waffen **client-seitig** vergeben (QBCore-Inventory/
   -Weapons, Teile von ESX), erreichen den serverseitigen Attributionspfad nie. Für sie war jede
   Waffe per Konstruktion unattributiert.
+- **Zwei Natives dürfen attribuieren, nicht eines (Stand 2026-09-18).** `GiveDelayedWeaponToPed` hat
+  dieselben ersten zwei Parameter und dieselbe Bedeutung wie `GiveWeaponToPed` und wird von
+  Framework-Spawn-Loadouts (besonders ESX-Jobscripts) genauso oft benutzt. Ohne Hook war jede so
+  übergebene Waffe **per Konstruktion** unattributiert, der Spieler wurde also für sein eigenes
+  Loadout gebannt. Beide Natives laufen in `shared.lua`/`shared.js`, in
+  `installedActionNativeCategories` und im Witness-Zweig; der Server normalisiert vor dem Push auf
+  `GiveWeaponToPed`, der Client braucht deshalb keine zweite Fallunterscheidung. Die stille
+  Fehlerrichtung ist ein Native, das dieser Liste **beitritt** — `AddAmmoToPed`, `SetPedAmmo` und
+  `RefillAmmoInstantly` teilen sich die Kategorie `weapon` und laufen im Normalbetrieb dauernd, ein
+  kategorieweiter Mint wäre eine stehende Quelle. Der Test liest die Menge deshalb **aus der
+  Quelle** und vergleicht sie gegen genau diese zwei Namen.
+- **Wer Waffen attribuiert, ist ohne DevMode sichtbar (Stand 2026-09-18).** Die Client-Attribution
+  ist der eine client-getriebene Pfad, der eine Waffe dauerhaft legitimieren kann — ein Menü, das
+  ihn missbraucht, sieht sonst exakt aus wie ein Framework. `emitPanelLog` schreibt deshalb über
+  denselben `wailsReportLogs`-Pfad wie Remote-Konsole und Command-Output in die Panel-Konsole:
+  **eine Zeile pro Resource pro Boot** (`Weapon attribution`, info) und eine **Warnung pro Fenster**
+  bei erschöpftem Budget. Bewusst nicht pro Waffe — bei 24/60s pro Spieler wäre das eine Flut, und
+  eine Flut ist genau das, was eine missbrauchende Resource unsichtbar macht. `emitPanelLog` ist
+  non-blocking (`CreateThread`), weil `callIngress` yieldet und kein Detection-Pfad auf das Panel
+  warten darf; eine verlorene Zeile ist Diagnostik, kein Enforcement.
 - **Die Inventory-Lane urteilt über zwei Samples, und das Erstsample entwaffnet statt zu entfernen
   (Stand 2026-09-17).** Der alte Pfad bannte auf einem einzigen Sample — er konnte gar nicht anders,
   weil er die Waffe im selben Schritt vom Ped nahm und damit die eigene Evidenz löschte. Jetzt nimmt

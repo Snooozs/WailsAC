@@ -1864,7 +1864,7 @@ function isIgnoredEvent(eventName) {
     "NetworkSetInSpectatorModeExtended", "RenderScriptCams", "SetNightvision", "SetSeethrough",
     "ModifyVehicleTopSpeed", "SetVehicleEnginePowerMultiplier", "SetVehicleCheatPowerIncrease",
     "SetVehicleEngineTorqueMultiplier", "SetVehicleGravityAmount", "SetVehicleHandlingFloat",
-    "GiveWeaponToPed", "RemoveWeaponFromPed", "RemoveAllPedWeapons",
+    "GiveWeaponToPed", "GiveDelayedWeaponToPed", "RemoveWeaponFromPed", "RemoveAllPedWeapons",
     "SetWeaponDamageModifier", "SetWeaponDamageModifierThisFrame", "N_0x4757f00bc6323cfe",
     "MumbleSetTalkerProximity", "NetworkSetTalkerProximity", "MumbleSetAudioOutputDistance",
   ]);
@@ -2039,6 +2039,9 @@ function isIgnoredEvent(eventName) {
     wrap(name, "weapon", playerPedTarget);
   }
   wrap("GiveWeaponToPed", "weapon", playerPedTarget, (_ped, weaponHash) => weaponHash);
+  // Same first two parameters and the same meaning as GiveWeaponToPed; framework spawn loadouts
+  // use it constantly, and without the hook those weapons were unattributed by construction.
+  wrap("GiveDelayedWeaponToPed", "weapon", playerPedTarget, (_ped, weaponHash) => weaponHash);
   wrap("RemoveWeaponFromPed", "weapon", playerPedTarget, (_ped, weaponHash) => weaponHash);
   wrap("RemoveAllPedWeapons", "weapon", playerPedTarget, () => true);
   for (const [name, resolver] of [

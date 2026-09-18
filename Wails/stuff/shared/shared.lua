@@ -1281,7 +1281,8 @@ local persistentObservationNatives = {
     ModifyVehicleTopSpeed = true, SetVehicleEnginePowerMultiplier = true,
     SetVehicleCheatPowerIncrease = true, SetVehicleEngineTorqueMultiplier = true,
     SetVehicleGravityAmount = true, SetVehicleHandlingFloat = true,
-    GiveWeaponToPed = true, RemoveWeaponFromPed = true, RemoveAllPedWeapons = true,
+    GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,
+    RemoveWeaponFromPed = true, RemoveAllPedWeapons = true,
     SetWeaponDamageModifier = true, SetWeaponDamageModifierThisFrame = true,
     N_0x4757f00bc6323cfe = true, MumbleSetTalkerProximity = true,
     NetworkSetTalkerProximity = true, MumbleSetAudioOutputDistance = true,
@@ -1518,6 +1519,11 @@ for _, nativeName in ipairs({
     installHook(nativeName, 'weapon', playerPedTarget)
 end
 installHook('GiveWeaponToPed', 'weapon', playerPedTarget, function(_, weaponHash) return weaponHash end)
+-- Same first two parameters as GiveWeaponToPed and the same meaning. Framework spawn loadouts
+-- reach for it constantly (ESX job scripts in particular), and without the hook every weapon
+-- handed over this way was unattributed by construction - the player was then banned for their
+-- own loadout. The server normalises it back to GiveWeaponToPed before pushing the attribution.
+installHook('GiveDelayedWeaponToPed', 'weapon', playerPedTarget, function(_, weaponHash) return weaponHash end)
 installHook('RemoveWeaponFromPed', 'weapon', playerPedTarget, function(_, weaponHash) return weaponHash end)
 installHook('RemoveAllPedWeapons', 'weapon', playerPedTarget, function() return true end)
 
