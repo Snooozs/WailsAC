@@ -473,6 +473,16 @@ end`}</CodeBlock>
                     </p>
                   </div>
                   <div className="border p-4">
+                    <p className="font-mono text-xs font-bold">wails.integration.weapon</p>
+                    <p className="mt-2 text-sm leading-6 text-muted-foreground">
+                      Authorizes <code className="font-mono text-foreground">exports.Wails:AttributeWeapon(serverId, weaponHash)</code>.
+                      Marks a weapon your resource just handed out as legitimate, so
+                      AntiWeaponSpawner does not treat it as spawned. Unlike the automatic
+                      client-side detection, the calling resource is proven here rather than
+                      claimed, which is what makes strict mode below possible.
+                    </p>
+                  </div>
+                  <div className="border p-4">
                     <p className="font-mono text-xs font-bold">wails.integration.log</p>
                     <p className="mt-2 text-sm leading-6 text-muted-foreground">
                       Authorizes <code className="font-mono text-foreground">exports.Wails:WailsLog(...)</code>,
@@ -481,6 +491,47 @@ end`}</CodeBlock>
                     </p>
                   </div>
                 </div>
+
+                <div className="border border-destructive/40 bg-destructive/5 p-4">
+                  <p className="text-sm font-semibold">Strict weapon attribution</p>
+                  <p className="mt-2 text-sm leading-6 text-muted-foreground">
+                    By default Wails also accepts weapon attributions observed on the client, so
+                    frameworks that hand out weapons client-side keep working without any changes.
+                    That path cannot be made forgery-proof: a network event carries no provable
+                    sender resource, so anyone able to send it can mark a weapon as legitimate.
+                    Strict mode switches the client path off entirely and leaves only the export
+                    above, where the calling resource is verified inside the server.
+                  </p>
+                  <p className="mt-3 text-sm font-semibold text-destructive">
+                    Migrate first, then enable. In this order.
+                  </p>
+                  <ol className="mt-2 list-decimal space-y-1 pl-5 text-sm leading-6 text-muted-foreground">
+                    <li>
+                      Find every place that gives a player a weapon: loadouts, job scripts,
+                      inventories, weapon shops, admin commands.
+                    </li>
+                    <li>
+                      Call <code className="font-mono text-foreground">AttributeWeapon</code> from
+                      the server right after each one, and give that resource the
+                      <code className="font-mono text-foreground"> wails.integration.weapon </code>
+                      ACE.
+                    </li>
+                    <li>
+                      Watch the live console. Every resource that still attributes weapons through
+                      the client path reports itself there once per restart under
+                      <code className="font-mono text-foreground"> Weapon attribution</code>. Keep
+                      going until that list is empty.
+                    </li>
+                    <li>Only then add the line below and restart.</li>
+                  </ol>
+                  <p className="mt-3 text-sm leading-6 text-muted-foreground">
+                    Enabling it while a single weapon still arrives through the client path means
+                    that weapon counts as spawned, and the players carrying it are banned for a
+                    loadout your own server gave them. The switch is local to this server and is
+                    read once at startup, so it never changes mid-session.
+                  </p>
+                </div>
+                <CodeBlock label="server.cfg">{`add_ace resource.Wails wails.strict.weapon-attribution allow`}</CodeBlock>
               </div>
             </DocsSection>
 

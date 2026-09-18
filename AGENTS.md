@@ -1144,6 +1144,12 @@ deployed/getestet.
   eine Flut ist genau das, was eine missbrauchende Resource unsichtbar macht. `emitPanelLog` ist
   non-blocking (`CreateThread`), weil `callIngress` yieldet und kein Detection-Pfad auf das Panel
   warten darf; eine verlorene Zeile ist Diagnostik, kein Enforcement.
+- **Owner-sichtbare Integrations-Doku lebt in `Panel/apps/web/app/docs/page.tsx`.** Wer einen
+  ACE-geschützten Export hinzufügt, trägt ihn dort ein — sonst weiß kein Kunde, dass es ihn gibt,
+  und der Pfad liegt brach. `AttributeWeapon` und `wails.strict.weapon-attribution` stehen dort
+  inklusive der **Reihenfolge** (erst migrieren, Live-Konsole leerlaufen lassen, dann ACE setzen);
+  die umgekehrte Reihenfolge bannt jeden Spieler für ein Loadout, das der Server selbst vergeben
+  hat.
 - **Zwei server-autoritative Waffenpfade, beide an bestehenden Schaltern (Stand 2026-09-18).**
   Bewusst **kein** neuer Config-Key: beide sind derselbe Detection-Gedanke auf einem zweiten Pfad,
   und ein additiver Schlüssel wäre ein Schema-Rollout ohne semantischen Gewinn. Damit starten sie
