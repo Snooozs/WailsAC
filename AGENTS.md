@@ -1144,6 +1144,20 @@ deployed/getestet.
   eine Flut ist genau das, was eine missbrauchende Resource unsichtbar macht. `emitPanelLog` ist
   non-blocking (`CreateThread`), weil `callIngress` yieldet und kein Detection-Pfad auf das Panel
   warten darf; eine verlorene Zeile ist Diagnostik, kein Enforcement.
+- **`AntiSpawnIsolatedVehicles` hatte zwei bauartbedingte blinde Flecken (Stand 2026-09-18).** Der
+  urspruengliche Zweig braucht einen nicht-leeren Scriptnamen, um ihn gegen den Resource-Katalog
+  zu pruefen - ein Fahrzeug, das ausserhalb jedes Resource-Kontexts erzeugt wurde, fiel also
+  komplett durch. Zweitens wurde nie geprueft, ob das Fahrzeug ueberhaupt am Netzwerk registriert
+  ist. Beide neuen Pfade **melden nur**, der alte Ban-Pfad bleibt unveraendert:
+  * **Kein besitzendes Script** (Population-Type 6/7): geloescht und geloggt, kein Ban. Nichts
+    Legitimes beansprucht diese Kombination, aber der Pfad ist ungelaufen.
+  * **Nicht networked**: ausdruecklich **nicht** geloescht. Autohaus-, Garagen- und
+    Tuning-Vorschauen haben exakt diese Form, und eine escrowte Resource hinterlaesst keinen
+    Entity-Intent, an dem sie zu unterscheiden waere. Ein geloeschtes Preview ist sichtbarer
+    Schaden bei einem zahlenden Kunden; Beobachten kostet nichts. Hochstufen erst mit Livedaten.
+  **Serverseitig loeschen ist strukturell unmoeglich**: ein nicht repliziertes Fahrzeug existiert
+  fuer den Server nicht - kein Handle, keine NetId. Die Detection sitzt deshalb clientseitig und
+  hat die bekannte Grenze; sie faengt jedes Menue, das unseren Chunk mitlaufen laesst.
 - **`Invisible` ueberspringt NUI-Fokus und Uebergaenge (Stand 2026-09-18).** Die Lane hatte als
   einzige Ausnahme den `appearance`-Action-Grant mit 3000ms, waehrend ein Character-Creator Minuten
   dauert - der erste Sample ueberlebte, der zweite zehn Sekunden spaeter bannte. Von einem

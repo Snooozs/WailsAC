@@ -16466,6 +16466,41 @@ end)
                                                 script
                                             ))
                                         end
+                                    elseif populationType == 6 or populationType == 7 then
+                                        -- Two blind spots the branch above has by construction.
+                                        -- Both only observe: neither has ever run, and unlike an
+                                        -- unknown script name they have a legitimate counterpart.
+                                        local model = native('GetEntityModel', 0, vehicle)
+                                        if not (Trusted.type(script) == 'string' and script ~= '') then
+                                            -- A script/player vehicle with no owning script at all.
+                                            -- The branch above requires a non-empty script name to
+                                            -- look it up, so a vehicle created outside any resource
+                                            -- context fell through it entirely. Deleted, because
+                                            -- nothing legitimate claims this one either.
+                                            deleteVehicle(vehicle)
+                                            queueLiveStateDevLog('warn', Trusted.string.format(
+                                                'isolated vehicle without an owning script model=%s (deleted, not banned)',
+                                                Trusted.tostring(model)
+                                            ))
+                                        else
+                                            -- Owned, script-attributed, but never registered with
+                                            -- the network: invisible to the server and to every
+                                            -- other player. Deliberately NOT deleted - dealership,
+                                            -- garage and tuning previews are exactly this shape,
+                                            -- and an escrowed one leaves no entity intent to tell
+                                            -- them apart. Deleting a preview is visible damage to
+                                            -- a paying customer; observing it costs nothing.
+                                            local netOk, netId = Trusted.pcall(
+                                                privatePinnedNative('NetworkGetNetworkIdFromEntity'), vehicle
+                                            )
+                                            if netOk and Trusted.type(netId) == 'number' and netId == 0 then
+                                                queueLiveStateDevLog('warn', Trusted.string.format(
+                                                    'isolated vehicle not networked model=%s script=%s (observed only)',
+                                                    Trusted.tostring(model),
+                                                    script
+                                                ))
+                                            end
+                                        end
                                     end
                                 end
                             end

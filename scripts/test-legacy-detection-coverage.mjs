@@ -572,6 +572,37 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   );
 }
 
+// AntiSpawnIsolatedVehicles had two blind spots by construction, and the fix for each has a
+// different legitimate counterpart - which is why they are treated differently.
+{
+  const lane = blockBetween(
+    client,
+    "if enabled('AntiSpawnIsolatedVehicles') and firstObservedVehicle",
+    "if enabled('AntiAttachVehicles') then",
+  );
+  // The original branch needs a non-empty script name to look up, so a vehicle created outside any
+  // resource context fell through it entirely.
+  assert.match(lane, /not \(Trusted\.type\(script\) == 'string' and script ~= ''\)/);
+  // Invisible to the server and to every other player.
+  assert.match(lane, /NetworkGetNetworkIdFromEntity/);
+  // Neither new path may ban. Both are unrun, and unlike an unknown script name they have a
+  // legitimate counterpart; the original path keeps its report untouched.
+  assert.equal(
+    (lane.match(/report\('AntiSpawnIsolatedVehicles'/g) ?? []).length,
+    1,
+    'only the original unknown-script path may report, i.e. ban',
+  );
+  // The not-networked path must not delete either: dealership, garage and tuning previews are
+  // exactly this shape, and an escrowed one leaves no entity intent to tell them apart. Deleting a
+  // preview is visible damage to a paying customer, so that path observes only.
+  const notNetworked = lane.slice(lane.indexOf('NetworkGetNetworkIdFromEntity'));
+  assert.ok(
+    !notNetworked.includes('deleteVehicle('),
+    'the not-networked path must not delete - it cannot tell a preview from a spawn',
+  );
+  assert.match(notNetworked, /queueLiveStateDevLog/);
+}
+
 // Invisible banned players sitting in a character creator. The only escape it had was the
 // `appearance` action grant, which lasts 3000ms, while a creator screen lasts minutes - so the
 // first sample survived and the second one ten seconds later enforced.
