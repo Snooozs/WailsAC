@@ -1144,6 +1144,32 @@ deployed/getestet.
   eine Flut ist genau das, was eine missbrauchende Resource unsichtbar macht. `emitPanelLog` ist
   non-blocking (`CreateThread`), weil `callIngress` yieldet und kein Detection-Pfad auf das Panel
   warten darf; eine verlorene Zeile ist Diagnostik, kein Enforcement.
+- **`Invisible` ueberspringt NUI-Fokus und Uebergaenge (Stand 2026-09-18).** Die Lane hatte als
+  einzige Ausnahme den `appearance`-Action-Grant mit 3000ms, waehrend ein Character-Creator Minuten
+  dauert - der erste Sample ueberlebte, der zweite zehn Sekunden spaeter bannte. Von einem
+  Livesystem gemeldet. `IsNuiFocused` ist derselbe Skip, den `AntiFreeCam` schon nutzt; das
+  Restrisiko ist bekannt und selbstbegrenzend: wer NUI-Fokus haelt, bekommt seine Eingaben in die
+  NUI geroutet und kann sich nicht bewegen. Unsichtbar **und** spielunfaehig ist kein kaufenswerter
+  Zustand. Der `resetStrike` im Skip ist tragend, nicht kosmetisch: ohne ihn ueberlebt ein vor dem
+  Menue gesetzter Strike das Menue, und das erste Sample nach dem Schliessen ist der zweite - der
+  Ban wuerde nur auf den Moment des Verlassens verschoben.
+- **`AntiPedModelChange`: Witness-Budget 3 -> 20, plus die zwei Freemode-Modelle als Seed.** Der
+  alte Kommentar nannte drei Wechsel pro Minute weit oberhalb jedes legitimen Skin-Flows - das war
+  falsch und hat auf einem Livesystem gebannt: ein Character-Creator **ist** ein Fluss von
+  Modellwechseln (Geschlecht, Heritage, Vorschau) und ueberschreitet drei binnen Sekunden; jeder
+  weitere kam unattributiert an. Da `SetPlayerModel` client-only ist, ist der `appearance`-Grant
+  strukturell unerreichbar, der Witness war also die einzige verbliebene Ausnahme. Wie beim
+  Waffen-Witness begrenzt dieses Budget Spam und nie einen Angreifer, wird also am ehrlichen
+  Worst Case bemessen.
+  Zusaetzlich seedet `isAllowedPedModel` unbedingt `mp_m_freemode_01`/`mp_f_freemode_01`: die
+  Owner-Liste `AllowedPedModels` startet leer, womit der Client-Witness die ganze Last trug. Das
+  kostet keine Abdeckung - Freemode **ist** der Normalzustand eines Spielers, ein Wechsel dorthin
+  ist nicht das, wonach die Detection sucht; ein Wechsel zu Tier, NPC oder Prop wird unveraendert
+  geurteilt. Der Seed steht vor dem Owner-Loop, der erste Schreiber gewinnt.
+- **Jede in der Doku gezeigte `add_ace`-Zeile wird gegen die Quelle geprueft**, nicht gegen eine
+  zweite Liste im Test. Eine hartkodierte Roster-Liste muss bei jeder neuen ACE mitgepflegt werden,
+  und die vergessene Pflege laesst den Test fehlschlagen, obwohl die Doku korrekt war - genau das
+  ist beim Strict-Schalter passiert.
 - **Owner-sichtbare Integrations-Doku lebt in `Panel/apps/web/app/docs/page.tsx`.** Wer einen
   ACE-geschützten Export hinzufügt, trägt ihn dort ein — sonst weiß kein Kunde, dass es ihn gibt,
   und der Pfad liegt brach. `AttributeWeapon` und `wails.strict.weapon-attribution` stehen dort
