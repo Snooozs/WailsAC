@@ -1727,14 +1727,18 @@ for (const protection of ["Anti-tamper", "heartbeat", "transport"]) {
     .filter((line) => line.includes("add_ace "))
     .map((line) => line.slice(line.indexOf("add_ace ")))
     .map((line) => line.split("`")[0].trim());
-  const permitted = [
-    "add_ace resource.Wails command allow",
-    "add_ace resource.my_resource wails.integration.grace allow",
-  ];
   assert.ok(documentedAces.length > 0, "the docs must still show how to grant the required ACEs");
+  // Derived from the source rather than kept as a second list. A hardcoded roster has to be
+  // edited every time an ACE is added, and the edit that gets forgotten is the one that makes
+  // this assertion look like a failure when the documentation was in fact correct.
   for (const ace of documentedAces) {
+    const parts = ace.split(/\s+/);
+    assert.equal(parts.length, 4, `unparseable add_ace line in the docs: ${ace}`);
+    const [, principal, object, verb] = parts;
+    assert.equal(verb, "allow", `the docs must only show granting ACEs: ${ace}`);
+    assert.match(principal, /^resource\./, `an ACE in the docs must target a resource: ${ace}`);
     assert.ok(
-      permitted.includes(ace),
+      server.includes(`'${object}'`),
       `the docs show an ACE Wails does not honour: ${ace}`,
     );
   }

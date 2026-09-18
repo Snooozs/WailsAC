@@ -15068,7 +15068,25 @@ end)
                         local invisible = not native('IsEntityVisibleToScript', true, ped)
                             or not native('IsEntityVisible', true, ped)
                             or native('GetEntityAlpha', 255, ped) < 180
-                        if invisible and not hasGrant('appearance') and not dead
+                        -- A character creator holds the ped invisible for minutes, and the only
+                        -- escape this lane had was the `appearance` action grant, which lasts
+                        -- 3000ms. So the creator survived the first sample and was banned by the
+                        -- second one ten seconds later - reported from a live server.
+                        --
+                        -- Same skip AntiFreeCam already uses, for the same reason and with the same
+                        -- residual: NUI focus is client-side and a cheat can set it. It is
+                        -- self-limiting though - holding focus routes input to the NUI, so the
+                        -- player cannot move or look around. Invisible AND unable to play is not a
+                        -- state worth buying.
+                        --
+                        -- The strike reset is load-bearing, not tidiness: without it a strike set
+                        -- before the menu opened survives it, and the first sample after closing
+                        -- the creator is the second strike - the ban simply moves to the moment the
+                        -- player leaves the menu.
+                        local menuFocused = native('IsNuiFocused', true) == true
+                        if menuFocused or transitionSettling then
+                            resetStrike('invisible')
+                        elseif invisible and not hasGrant('appearance') and not dead
                             and not native('IsEntityAttached', false, ped)
                         then
                             confirm(

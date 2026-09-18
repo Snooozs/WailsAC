@@ -572,6 +572,53 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   );
 }
 
+// Invisible banned players sitting in a character creator. The only escape it had was the
+// `appearance` action grant, which lasts 3000ms, while a creator screen lasts minutes - so the
+// first sample survived and the second one ten seconds later enforced.
+{
+  const start = client.indexOf("local invisible = not native('IsEntityVisibleToScript'");
+  assert.ok(start > -1, 'the Invisible lane must stay greppable');
+  const lane = client.slice(start, start + 2200);
+  // Same skip AntiFreeCam already uses. Self-limiting: holding NUI focus routes input to the
+  // menu, so the player cannot move or look around while it is held.
+  assert.match(lane, /IsNuiFocused/);
+  assert.match(lane, /transitionSettling/);
+  // Load-bearing, not tidiness: a strike set before the menu opened otherwise survives it, and
+  // the first sample after closing the creator is the second strike. Without the reset the ban
+  // just moves to the moment the player leaves the menu.
+  assert.ok(
+    lane.indexOf("resetStrike('invisible')") < lane.indexOf("confirm("),
+    'the skip must clear the strike series, not merely skip the sample',
+  );
+  assert.ok(
+    lane.includes("if menuFocused or transitionSettling then"),
+    'the skip has to gate the evaluation itself, not sit beside it',
+  );
+}
+
+// AntiPedModelChange banned players during character creation. SetPlayerModel is client-only, so
+// the `appearance` grant is structurally unreachable and the client witness was the only escape -
+// and a creator exhausts it by design, because a creator IS a flow of model changes.
+{
+  const budget = Number(/clientAppearanceWitnessBudget = (\d+)/.exec(server)?.[1]);
+  assert.ok(Number.isInteger(budget), 'the appearance witness budget must stay greppable');
+  assert.ok(
+    budget >= 10,
+    'a character creator pages through more models than this before the player even spawns',
+  );
+  // Server-authoritative escape, seeded unconditionally because the owner list ships empty. Costs
+  // no coverage: freemode IS the normal player state, so arriving at it is not what this detection
+  // looks for - a swap to an animal, an NPC or a prop is still adjudicated.
+  const seed = blockBetween(server, 'function WailsSessionSecurityPrivate.isAllowedPedModel', 'local values =');
+  for (const model of ['mp_m_freemode_01', 'mp_f_freemode_01']) {
+    assert.ok(seed.includes(model), `${model} must be seeded into the allowed ped models`);
+  }
+  assert.ok(
+    seed.indexOf('GetHashKey') > -1,
+    'seeded model names must be resolved rather than hardcoded as hashes',
+  );
+}
+
 // AntiWeaponSpawner banned a legitimately owned WEAPON_PISTOL. The cause was eviction, not
 // detection: a momentarily unobserved weapon lost its baseline entry, and the restored weapon then
 // had no installer attribution to fall back on, because that attribution only exists when an

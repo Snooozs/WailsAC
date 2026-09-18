@@ -298,12 +298,18 @@ local WailsSessionSecurityPrivate = {
     -- unreachable in practice and every framework character load - the mp_f_freemode_01 ->
     -- mp_m_freemode_01 pair a spawn/multicharacter flow produces - reached enforcement ungranted.
     -- Bounds are deliberately tighter than the movement witness: only the AntiPedModelChange lane
-    -- may consume one, three per rolling minute is far above any legitimate skin flow, and the TTL
-    -- covers the detector's own two-sample confirmation (a transition is observed, then re-checked
-    -- up to 5s later) without leaving a standing exemption.
+    -- may consume one, and the TTL covers the detector's own two-sample confirmation (a transition
+    -- is observed, then re-checked up to 5s later) without leaving a standing exemption.
+    --
+    -- The budget said three per rolling minute was "far above any legitimate skin flow". That was
+    -- wrong and it banned players on a live server: a character creator is exactly a flow of model
+    -- changes - switch gender, page through heritage, preview a few - and passes three within
+    -- seconds. Every change past the third arrived unattributed and reached enforcement. Like the
+    -- weapon witness, this budget bounds spam and never bounded an attacker, so it is sized against
+    -- the honest worst case instead.
     clientAppearanceWitnesses = {},
     clientAppearanceWitnessTtlMs = 9000,
-    clientAppearanceWitnessBudget = 3,
+    clientAppearanceWitnessBudget = 20,
     clientAppearanceWitnessWindowMs = 60000,
     -- ponytail: Bounded client claims only; server-confirmed heal attribution would provide stronger proof.
     clientHealthRefillWitnesses = {},
@@ -1718,6 +1724,19 @@ function WailsSessionSecurityPrivate.isAllowedPedModel(hash)
     local cache = WailsSessionSecurityPrivate.allowedPedModelCache
     if cache.policy ~= policy then
         local set = {}
+        -- The two GTA Online freemode bodies are seeded unconditionally. They are what every
+        -- framework character creator and multicharacter flow switches between, and the owner
+        -- list ships empty, so without this the only escape left was the client witness - which
+        -- a creator exhausts by design. Seeding costs no coverage: freemode IS the normal player
+        -- state, so arriving at it is not what this detection is looking for. A swap TO an animal,
+        -- an NPC or a prop is still adjudicated exactly as before.
+        for _, seedName in ipairs({ 'mp_m_freemode_01', 'mp_f_freemode_01' }) do
+            local seedOk, seedHash = pcall(GetHashKey, seedName)
+            if seedOk and type(seedHash) == 'number' then
+                if seedHash < 0 then seedHash = seedHash + 4294967296 end
+                set[seedHash] = seedName
+            end
+        end
         local values = type(policy) == 'table' and policy.AllowedPedModels or nil
         if type(values) == 'table' then
             for index = 1, #values do
