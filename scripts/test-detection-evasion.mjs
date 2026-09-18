@@ -335,10 +335,29 @@ function blockBetween(source, start, end) {
   // A jet firing missiles produces projectiles while the ped holds no weapon at all, so without
   // the vehicle guard every occupant fails this comparison on every single shot.
   assert.match(lane, /GetVehiclePedIsIn/);
+  // Two natives, same pair readTrustedPlayerState has been reading server-side for a long time:
+  // GetVehiclePedIsIn alone returns 0 during parts of an entry/exit animation.
+  assert.match(lane, /IsPedInAnyVehicle/);
+  // The unknown is the load-bearing half. A failed read is not evidence of being on foot, and
+  // treating it as such is the difference between a missed detection and banning every pilot.
+  assert.match(lane, /local onFootKnown = false/);
   assert.ok(
-    lane.indexOf('inVehicle') < lane.indexOf('GetSelectedPedWeapon'),
+    !/inVehicle = vehicleOk and/.test(lane),
+    'a failed vehicle read must not resolve to on-foot',
+  );
+  assert.ok(
+    lane.indexOf('onFootKnown') < lane.indexOf('GetSelectedPedWeapon'),
     'the vehicle guard must be decided before the weapon comparison',
   );
+  // Prevention is live, enforcement is not. Both lanes cancel or warn but must not ban until live
+  // data exists: a published bundle reaches every customer at once, so a wrong assumption here is
+  // a simultaneous mass false ban rather than a missed cheat. Cancelling already removes the
+  // effect, so holding the ban back costs prevention nothing.
+  assert.ok(
+    !/ban\(sender, 'AntiSpoofedBullets', \('Projectile carrier/.test(server),
+    'the projectile lane must not enforce before it has run on a real server',
+  );
+  assert.match(lane, /emitPanelLog\(/);
   // Throwables switch the ped back to the previous weapon immediately after the throw, so the
   // replicated weapon at judgment time is routinely the next one rather than the thrower.
   assert.match(lane, /previousFresh/);
@@ -373,6 +392,13 @@ function blockBetween(source, start, end) {
   // verdict - and a clean sample has to clear the series, or strikes accumulate across a session.
   assert.match(lane, /strikeState\([\s\S]{0,120}?weaponBlacklistStrikes, src, 'held', 3, 15000/);
   assert.match(lane, /weaponBlacklistStrikes\[src\]\['held'\] = nil/);
+  // Same holding pattern. Nothing to cancel here, so this is purely an operator signal for now -
+  // the client lane still removes the weapon and reports exactly as before.
+  assert.ok(
+    !/ban\(src, 'WeaponBlacklist', \('Blacklisted weapon/.test(server),
+    'the server blacklist lane must not enforce before it has run on a real server',
+  );
+  assert.match(lane, /emitPanelLog\(/);
   // Same list as the client lane, not a second copy that can drift.
   assert.doesNotMatch(lane, /BlackListedWeapons'\]\s*=|local blacklist = \{/);
 }

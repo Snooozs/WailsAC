@@ -16738,10 +16738,22 @@ end)
                                     tostring(listedName or held),
                                     evidence
                                 ))
+                                -- Same reasoning as the projectile lane above: never run live,
+                                -- and a published bundle hits every customer at once. Unlike that
+                                -- lane there is nothing to cancel here, so this is purely an
+                                -- operator signal for now - the client lane still removes the
+                                -- weapon and reports exactly as before, this only covers the case
+                                -- where the client has been silenced. Promote to ban once live
+                                -- data shows it firing only on real carriers.
                                 if confirmed then
-                                    ban(src, 'WeaponBlacklist', ('Blacklisted weapon %s replicated by the server'):format(
-                                        tostring(listedName or held)
-                                    ))
+                                    WailsSessionSecurityPrivate.emitPanelLog(
+                                        'warning',
+                                        'Blacklisted weapon',
+                                        ('%s is holding blacklisted weapon %s according to the server (not banned)'):format(
+                                            tostring(GetPlayerName(src) or ('#' .. tostring(src))),
+                                            tostring(listedName or held)
+                                        )
+                                    )
                                 end
                             elseif weaponBlacklistStrikes[src] then
                                 weaponBlacklistStrikes[src]['held'] = nil
@@ -17114,14 +17126,24 @@ end)
             and not WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon')
         then
             local senderPed = GetPlayerPed(sender)
-            local inVehicle = false
+            -- Two natives and an explicit unknown, both copied from readTrustedPlayerState, which
+            -- has been reading this server-side for a long time. GetVehiclePedIsIn alone returns 0
+            -- during parts of an entry/exit animation while the ped is very much in the vehicle.
+            --
+            -- The unknown is the important half. A failed read is not evidence of being on foot,
+            -- and treating it as such is the difference between a missed detection and banning
+            -- every pilot on a server whose natives answer differently than assumed.
+            local onFootKnown = false
             if senderPed and senderPed ~= 0 and DoesEntityExist(senderPed) then
                 local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, senderPed, false)
-                inVehicle = vehicleOk and type(vehicle) == 'number' and vehicle ~= 0
+                local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, senderPed, false)
+                if vehicleOk and anyOk and type(vehicle) == 'number' then
+                    onFootKnown = vehicle == 0 and anyVehicle ~= true and anyVehicle ~= 1
+                end
             else
                 senderPed = nil
             end
-            if senderPed and not inVehicle then
+            if senderPed and onFootKnown then
                 local selectedOk, selected = pcall(GetSelectedPedWeapon, senderPed)
                 if selectedOk and type(selected) == 'number' and selected ~= 0 then
                     local normalizedSelected = selected < 0 and selected + 4294967296 or selected
@@ -17143,11 +17165,27 @@ end)
                             projectileOwnerLimits.windowMs
                         )
                         if evidence >= projectileOwnerLimits.cancelStrikes then CancelEvent() end
+                        -- Prevention now, enforcement later. This lane has never run on a real
+                        -- FXServer, and a published bundle reaches the whole fleet at once, so a
+                        -- wrong assumption here is a simultaneous mass false ban rather than a
+                        -- missed cheat. Cancelling already removes the effect - the projectile
+                        -- does not spawn - so holding the ban back costs prevention nothing.
+                        --
+                        -- Same treatment AntiRequestControl's ownership branch documents for its
+                        -- own ambiguous replicated signal. Promote to ban once live data shows the
+                        -- warning below firing only on real carriers; that is a one-line change.
                         if evidence >= projectileOwnerLimits.banStrikes then
-                            return ban(sender, 'AntiSpoofedBullets', ('Projectile carrier %s does not match the replicated weapon %s'):format(
-                                tostring(normalizedCarrier),
-                                tostring(normalizedSelected)
-                            ))
+                            WailsSessionSecurityPrivate.emitPanelLog(
+                                'warning',
+                                'Projectile carrier',
+                                ('%s fired a projectile carried by %s while the server replicates %s (%d samples, blocked, not banned)'):format(
+                                    tostring(GetPlayerName(sender) or ('#' .. tostring(sender))),
+                                    tostring(normalizedCarrier),
+                                    tostring(normalizedSelected),
+                                    evidence
+                                )
+                            )
+                            return
                         end
                         logPlayerDev(sender, ('projectile carrier mismatch %d/%d: payload %s, server %s'):format(
                             evidence,

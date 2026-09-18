@@ -1196,6 +1196,23 @@ deployed/getestet.
     eine nicht mehr gehaltene Waffe melden kann; ein sauberes Sample löscht die Serie. **Nur
     Gehaltenes ist hier sichtbar** — eine gelistete Waffe, die im Inventar liegt und nie gezogen
     wird, sieht dieser Pfad nicht, und das ist akzeptiert.
+  **Beide Lanes praevenieren, aber bannen (noch) nicht (Stand 2026-09-18).** Der Projektil-Pfad
+  cancelt ab `cancelStrikes` und meldet ab `banStrikes` eine Panel-Warnung statt zu bannen; der
+  Blacklist-Pfad meldet nur. Grund: keine der beiden ist je auf einem FXServer gelaufen, und ein
+  veroeffentlichtes Bundle erreicht die gesamte Flotte gleichzeitig - eine falsche Annahme waere
+  also ein zeitgleicher Massen-Fehlban statt eines verpassten Cheats. Das Cancel entfernt die
+  Wirkung ohnehin (das Projektil entsteht nicht), Praevention kostet der Aufschub also nichts.
+  Dieselbe Behandlung, die der Ownership-Zweig von `AntiRequestControl` fuer sein eigenes
+  mehrdeutiges repliziertes Signal dokumentiert. Hochstufen auf Ban, sobald Livedaten zeigen, dass
+  die Warnungen nur auf echte Traeger feuern - das ist je eine Zeile, und der Test pinnt aktuell
+  ausdruecklich die Abwesenheit des Bans.
+  **Die Fahrzeugpruefung nutzt zwei Natives und kennt ein explizites Unbekannt.**
+  `GetVehiclePedIsIn` allein liefert waehrend Teilen einer Ein-/Ausstiegsanimation 0, obwohl der
+  Ped im Fahrzeug sitzt - deshalb zusaetzlich `IsPedInAnyVehicle`, dasselbe Paar, das
+  `readTrustedPlayerState` serverseitig seit Langem liest. Die tragende Haelfte ist das Unbekannt:
+  ein fehlgeschlagener Read ist **kein** Nachweis, zu Fuss zu sein. Die erste Fassung setzte dort
+  `inVehicle = false` und urteilte - das ist der Unterschied zwischen einer verpassten Detection
+  und dem Bannen jedes Piloten auf einem Server, dessen Natives anders antworten als angenommen.
   Beides ist **nicht auf einem echten FXServer verifiziert**: zu prüfen sind Granate/Molotov/
   Raketenwerfer zu Fuß, ein Projektil aus einem Fahrzeug, und ein echter Gegentest.
 - **`wails:installedActionObservation` ist nicht fälschungssicher zu machen — der Ausweg ist ein
