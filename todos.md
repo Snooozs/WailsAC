@@ -199,7 +199,7 @@ der Panel-Konsole. Ein ❌ in A blockt den Release.
 | A8 | Nach A7 mit geändertem Identifier-Set reconnecten (Alias-Treffer, ≥2 Fingerprints) — bleibt gesperrt | | |
 | A9 | Ingress-Ausfall, **nur lokaler/Staging-Stack, nie Produktion**: Ingress stoppen → Offline-Modus, nach 2 Min werden alle gedroppt; Ingress zurück → Rejoin klappt, ein währenddessen vollzogener Ban wird nachgereicht | | |
 | A10 | Multistream: 1/4/16 Streams, Qualitätswechsel 720p↔1080p, letzter Viewer geht, Evidence während laufendem Stream | | |
-| A11 | Update-Pfad: ältere Resource gegen aktuelles Panel → Selbstheilung mit genau einem Neustart, zweiter Fehlversuch löst **keinen** weiteren aus („Already restarted once for version …“). Danach Roll-forward-Probe (Panel → Versionen → „Roll forward“ auf eine ältere Version): ein Server auf der neueren Version zieht das neue Bundle, kein `UPDATE_REQUIRED`-Lock | | |
+| A11 | Update-Pfad: ältere Resource gegen aktuelles Panel → Selbstheilung mit genau einem Neustart, zweiter Fehlversuch löst **keinen** weiteren aus („Already restarted once for version …“). Danach Roll-forward-Probe (Panel → Versionen → „Roll forward“ auf eine ältere Version) **nur auf einem lokalen Panel-Stack, nie in Prod** — dort ist jedes Roll-forward und jeder Hotfix ein echtes Release für die ganze Flotte: ein Server auf der neueren Version zieht das neue Bundle, kein `UPDATE_REQUIRED`-Lock | | |
 | A12 | Auto Clientloader bleibt aus (Default) — eigene 9-Punkte-Liste in `TODO.md` | | |
 
 B. Positive Kontrollen — eigener Test-Executor, nur Testserver, Test-Account **ohne** Bypass:
