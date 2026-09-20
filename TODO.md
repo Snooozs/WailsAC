@@ -22,8 +22,9 @@
       nicht mehr optional.** Die Selbstheilung bei fehlgeschlagener Auth kann nur greifen, wenn das
       Panel ein neueres signiertes Bundle anzubieten hat. Ist keins registriert, hat das Control
       Plane nichts auszuliefern und der Server bleibt genauso unten wie vorher — die Bremse gegen
-      Neustartschleifen greift dann korrekt, aber der Kunde steht trotzdem. Konkret offen:
-      `0.2.0` und alle seither gebauten Stände sind nicht registriert. Vor jedem Rollout gilt:
+      Neustartschleifen greift dann korrekt, aber der Kunde steht trotzdem. Stand 2026-09-20
+      (Prod-DB gelesen): Bundles sind bis `0.2.51` registriert und aktiv, `0.2.30`–`0.2.38` stehen
+      inaktiv aus einem alten Rollback. Vor jedem Rollout gilt:
       erst Bundle registrieren, dann ausrollen. Davor steht die Release-Candidate-Abnahme
       (`todos.md`, „Finale Abnahme“). „Rollback“ im Panel ist seit 2026-09-20 ein Roll-forward
       (siehe AGENTS.md): eine schlechte Version wird nie zurückgeschaltet, sondern überholt.
@@ -169,6 +170,11 @@
       4. **Heleket-Testkauf** Ende zu Ende (Webhook → Lizenz → Ablauf) mit echten API-Keys und
          öffentlicher Callback-URL. Zahlung und Auszahlung führt der Owner selbst aus.
       5. `DISCORD_BOT_TOKEN`, Bot-Rechte und Support-Prozess prüfen.
+      6. **Globale Discord-Webhooks in Prod.** Alle neun `DISCORD_WEBHOOK_*`-Variablen sind in
+         `.env.production` leer oder fehlen (verifiziert 2026-09-20; die Compose-Warnungen bei jedem
+         Deploy kommen daher). Anti-Crack-Meldungen haben nur dieses eine Ziel
+         (`DISCORD_WEBHOOK_ANTI_CRACK`) und gehen damit derzeit an niemanden. Die Pro-Lizenz-Webhooks
+         der Kunden sind davon unberührt.
 
 ## Claudes Ideen
 
