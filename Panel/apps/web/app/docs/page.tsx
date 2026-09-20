@@ -545,7 +545,7 @@ end`}</CodeBlock>
                 {[
                   ["No license for this IP", "Put the caller IP that Wails printed on the right license under Server Details. A first request never binds itself to a license automatically."],
                   ["Protocol or policy upgrade required", "Install the latest signed release. Until the upgrade succeeds the server receives only a strictly newer signed update."],
-                  ["License server unavailable", "Check outbound HTTPS and WebSocket connectivity and give it a moment. Repeated restarts run into the authentication rate limit and slow the recovery down."],
+                  ["License server unavailable", "Check outbound HTTPS and WebSocket connectivity and give it a moment. Repeated restarts run into the authentication rate limit and slow the recovery down. If the connection drops while players are online, Wails keeps them in the game for two minutes and queues any ban made in the meantime. If it has not come back by then, protection can no longer be verified and every player is removed with \"Server protection is temporarily unavailable\"; new joins wait until the connection and the ban list are back."],
                   ["Required permission missing", "Put all three capability lines above ensure Wails and restart the whole FXServer process."],
                   ["Installer changed manifests", "Let the txAdmin monitor restart FXServer, or restart it yourself when Wails reports that no monitor is available."],
                   ["Installer reports manifest errors", "Fix the first resource it names, or add it to IgnoredScripts if it should not be instrumented, then run wails install again."],
