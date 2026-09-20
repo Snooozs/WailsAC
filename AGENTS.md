@@ -1526,6 +1526,36 @@ deployed/getestet.
   mitgeführt und keine Variante bewertet wird. Die Fix-Richtung ist bewusst „Übergänge ausschließen"
   statt „Prädikate aufweichen"; wer hier Strikes wieder einführen will, kippt eine dokumentierte
   Entscheidung und muss die beiden Test-Pins mit ändern.
+- **V6 entfernt, V10 bestaetigt jetzt (Stand 2026-09-20).** Die Einzel-Sample-Entscheidung vom
+  2026-08-10 gilt weiter fuer V1/V2/V4/V5/V7/V8/V9/V11/V13/V15 - fuer diese zwei wurde sie
+  bewusst gekippt, weil ihre Signaturen normales Spielverhalten beschreiben statt eines
+  unmoeglichen Zustands. Beide Test-Pins sind entsprechend mitgeaendert.
+  * **V6 ist geloescht.** Es bannte auf `IsPedFalling and not GetIsTaskActive(ped, 423)`. Task 423
+    ist `CTaskNMHighFall`, der Natural-Motion-Task fuer einen **hohen** Sturz; ein normaler
+    Sprung, ein Schritt von der Bordsteinkante, ein Sturz aus dem Fahrzeug und ein Fallschirm-
+    sprung setzen `IsPedFalling` ohne 423. Die Signatur war also schlicht Springen, und sie traf
+    nur gelegentlich, weil die meisten Spruenge zwischen zwei Samples des ~1s-Workers liegen -
+    daher wirkte der Fehlban zufaellig. Keine Abdeckung verloren: `noClipLegacy` laeuft am selben
+    `NoClip`-Schalter und macht denselben Vergleich als `fall-bypass`, mit zwei Absicherungen,
+    die V6 nie hatte - Ragdoll-Ausschluss und eine Bestaetigungsserie.
+  * **V10 zaehlt aufeinanderfolgende Samples** (`NOCLIP_RAGDOLL_MOTION_SAMPLES`), kein
+    Zeitfenster. `CanPedRagdoll` ist bei jedem normalen Spieler `true` und filtert nichts; was
+    bleibt - bewegt sich UND faellt UND ragdollt - ist exakt ein Stolpern (angefahren, gegen
+    Geometrie gelaufen, getasert, Explosionsdruck), bei dem der Bewegungstask noch laeuft waehrend
+    der Ragdoll schon uebernommen hat. Die **Lauflaenge** ist dabei tragend und kein Detail: ein
+    Zeitfenster liesse zwei getrennte Stolperer Minuten auseinander zusammenzaehlen, und ein
+    Fenster in der Groessenordnung des eigenen ~1s-Polls wird von Scheduler-Drift lautlos
+    ausgehebelt. Der `else`-Reset ist deshalb Teil des Vertrags und gepinnt.
+- **Die direkten `legacyNcStrike`-Fenster haengen an der Poll-Rate, nicht an einer Zahl.**
+  `LEGACY_NC_CONFIRM_WINDOW_MS` ersetzt die frueheren 8-10s fuer die neun Checks, bei denen jeder
+  Sample-Treffer direkt zaehlt. Hergeleitet: `noClipLegacy` pollt 850-1150ms, die hoechste
+  Schwelle (3) braucht zwei Intervalle, also bis zu 2300ms bis zum entscheidenden Treffer - ein
+  Fenster nahe dieser Zahl setzt den Zaehler bei einem einzigen langen Tick jedes Mal knapp vor
+  der Schwelle zurueck, und die Detection feuert dann nie mehr, ohne dass irgendetwas das sagt.
+  Der Test pinnt genau diese Ungleichung, nicht den Wert.
+  **Ausdruecklich ausgenommen** sind `displacement-mismatch`, `universal-height` und
+  `universal-envelope`: die gaten vorher auf einen inneren Zaehler bzw. auf eine akkumulierte
+  Zeitspanne, ein kurzes Fenster wuerde deren Serie mitten in der Bestaetigung abschneiden.
 - NoClip-Proben dürfen den Spielerzustand nicht verändern. Insbesondere kein `SetEntityCoords` als
   Detection-Test. Einzelne Client-Native-Mismatches brauchen zeitliche Bestätigung; Teleport,
   Speed und der replizierte NoClip-Movement-Mismatch werden bei aktivem Legacy-Rollout zusätzlich

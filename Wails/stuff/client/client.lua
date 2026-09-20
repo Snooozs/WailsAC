@@ -16905,6 +16905,7 @@ threadRuntime.create(function()
         lastCoordsAt = nil,
         settleUntil = 0,
         armed = false,
+        ragdollMotionRun = 0,
     }
 
     -- Every variant below reads a single sample and bans on it. That is only defensible while the
@@ -16915,6 +16916,12 @@ threadRuntime.create(function()
     -- bans on legitimate ESX joins. Arm a settle window whenever the ped leaves steady state and
     -- evaluate nothing until it is back, instead of weakening the individual predicates.
     local SETTLE_MS = 8000
+    -- Consecutive samples, deliberately not a time window. At this worker's ~1s poll three
+    -- unbroken samples is roughly three seconds of the state actually holding, which a stumble
+    -- does not survive. A window of a comparable size would be measured against a poll that
+    -- jitters and drifts, so a single long tick would reset the count just short of the
+    -- threshold every time - the detection would stop firing and nothing would say so.
+    local NOCLIP_RAGDOLL_MOTION_SAMPLES = 3
 
     local function beginSettleWindow()
         state.settleUntil = privatePinnedNative('GetGameTimer')() + SETTLE_MS
@@ -16930,6 +16937,9 @@ threadRuntime.create(function()
 
     local function resetCurrentNoClip(ped, preserveEvidence)
         state.ped = ped or 0
+        -- An unbroken run cannot span a ped replacement or a transition; restarting it is the
+        -- whole point of counting consecutively.
+        state.ragdollMotionRun = 0
         if preserveEvidence == true then return end
         state.safeCoords = nil
         state.universalWarns = 0
@@ -17024,9 +17034,17 @@ threadRuntime.create(function()
                 if not privatePinnedNative('IsEntityInWater')(ped) and privatePinnedNative('IsPedSwimming')(ped) then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V5)')
                 end
-                if privatePinnedNative('IsPedFalling')(ped) and not privatePinnedNative('GetIsTaskActive')(ped, 423) then
-                    trustedBanPlayer('NoClip', 'Player tried to use noclip (V6)')
-                end
+                -- V6 removed. It banned on `IsPedFalling and not GetIsTaskActive(ped, 423)`, but
+                -- task 423 is CTaskNMHighFall - the natural-motion task for a HIGH fall. An
+                -- ordinary jump, a step off a kerb, falling out of a vehicle and a parachute
+                -- descent all set IsPedFalling without ever running 423, so the signature was
+                -- plain jumping. It only banned intermittently because most jumps fall between
+                -- two samples of this ~1s worker, which is what made it look random on a live
+                -- server.
+                --
+                -- No coverage is lost: noClipLegacy runs off the same NoClip switch and makes the
+                -- identical comparison as its `fall-bypass` strike, with two guards V6 never had -
+                -- a ragdoll exclusion and a confirmation series instead of a single sample.
                 if privatePinnedNative('IsPedFalling')(ped) and privatePinnedNative('IsPedRagdoll')(ped)
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and not privatePinnedNative('CanPedRagdoll')(ped)
@@ -17047,12 +17065,29 @@ threadRuntime.create(function()
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V9)')
                 end
+                -- V10 needs consecutive samples, not a single one. CanPedRagdoll is true for
+                -- every normal player, so it filters nothing, and what remains - moving AND
+                -- falling AND ragdolling - is exactly a stumble: clipped by a car, walking into
+                -- geometry, tased, caught by an explosion. The movement task is still running
+                -- while the ragdoll has already taken over.
+                --
+                -- Counted as an unbroken run rather than hits inside a time window, and that is
+                -- the point: a stumble resolves within a sample or two and resets the run, while
+                -- a noclip ragdoll holds. A time window would instead let two separate stumbles
+                -- minutes apart add up. It is also immune to scheduler drift - a window sized
+                -- near this worker's own ~1s poll silently never completes when a tick runs long.
                 if (privatePinnedNative('IsPedRunning')(ped) or privatePinnedNative('IsPedWalking')(ped))
                     and privatePinnedNative('IsPedFalling')(ped) and privatePinnedNative('IsPedRagdoll')(ped)
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and privatePinnedNative('CanPedRagdoll')(ped)
                 then
-                    trustedBanPlayer('NoClip', 'Player tried to use noclip (V10 / Eulen)')
+                    state.ragdollMotionRun = (state.ragdollMotionRun or 0) + 1
+                    if state.ragdollMotionRun >= NOCLIP_RAGDOLL_MOTION_SAMPLES then
+                        state.ragdollMotionRun = 0
+                        trustedBanPlayer('NoClip', 'Player tried to use noclip (V10 / Eulen)')
+                    end
+                else
+                    state.ragdollMotionRun = 0
                 end
                 if not privatePinnedNative('IsEntityInAir')(ped) and privatePinnedNative('IsPedFalling')(ped)
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
@@ -17150,6 +17185,19 @@ end, 'noClipV1V15')
         local ok, value = Trusted.pcall(fn, ...)
         return ok and value or fallback
     end)
+
+    -- Confirmation window for the direct per-sample legacy checks. Derived, not picked: this
+    -- worker polls at 850-1150ms, so the highest threshold here (3) needs two intervals, i.e.
+    -- up to 2300ms before the deciding hit even arrives. A window near that figure leaves no
+    -- room for FiveM's thread wake-ups drifting under load, and the failure is silent: the
+    -- counter resets just short of the threshold every time and the check simply stops firing.
+    -- This keeps a margin over one long tick while still confirming far faster than the 10s it
+    -- replaced - the poll rate, not this number, is what bounds how quickly a real hit lands.
+    --
+    -- Deliberately NOT applied to displacement-mismatch, universal-height or universal-envelope:
+    -- those gate on an inner counter or on an accumulated time span before they ever call in
+    -- here, so a short window would cut their series off mid-confirmation.
+    local LEGACY_NC_CONFIRM_WINDOW_MS = 4000
 
     local function legacyNcStrike(name, threshold, windowMs, reason)
         local now = legacyNcNative('GetGameTimer', 0)
@@ -17428,7 +17476,7 @@ end, 'noClipV1V15')
                             legacyNcStrike(
                                 'height-bypass',
                                 3,
-                                10000,
+                                LEGACY_NC_CONFIRM_WINDOW_MS,
                                 Trusted.string.format(
                                     'Legacy NoClip height bypass (stable difference %.3f)',
                                     heightDifference
@@ -17438,24 +17486,24 @@ end, 'noClipV1V15')
                     end
 
                     if inVehicle and vehicle == 0 and not legacyNcNative('GetPedConfigFlag', false, ped, 62, true) then
-                        legacyNcStrike('vehicle-bypass', 2, 10000, 'Legacy NoClip vehicle handle bypass')
+                        legacyNcStrike('vehicle-bypass', 2, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip vehicle handle bypass')
                     end
                     if inVehicle and legacyNcNative('GetVehiclePedIsIn', 0, ped, false) == 0 then
-                        legacyNcStrike('vehicle-state-bypass', 3, 10000, 'Legacy NoClip vehicle-state bypass')
+                        legacyNcStrike('vehicle-state-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip vehicle-state bypass')
                     end
                     if falling and not legacyNcNative('GetIsTaskActive', false, ped, 423)
                         and (not runningRagdoll or not ragdoll)
                     then
-                        legacyNcStrike('fall-bypass', 3, 10000, 'Legacy NoClip fall-task bypass')
+                        legacyNcStrike('fall-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip fall-task bypass')
                     end
                     if falling and ragdoll and runningRagdoll and not legacyNcNative('CanPedRagdoll', true, ped) then
-                        legacyNcStrike('ragdoll-bypass', 3, 10000, 'Legacy NoClip ragdoll bypass')
+                        legacyNcStrike('ragdoll-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip ragdoll bypass')
                     end
                     if falling and not legacyNcNative('GetPedConfigFlag', true, ped, 76)
                         and (runningRagdoll or ragdoll)
                         and not legacyNcNative('CanPedRagdoll', true, ped)
                     then
-                        legacyNcStrike('fall-config-bypass', 3, 10000, 'Legacy NoClip fall/config-flag bypass')
+                        legacyNcStrike('fall-config-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip fall/config-flag bypass')
                     end
 
                     local previous = legacyNc.lastSample
@@ -17474,7 +17522,7 @@ end, 'noClipV1V15')
                         if onVehicle and displacement > 5.0 and speed < 1.5
                             and legacyNcNative('GetClosestVehicle', 0, coords.x, coords.y, coords.z, 8.0, 0, 70) == 0
                         then
-                            legacyNcStrike('on-vehicle-bypass', 3, 8000, 'Legacy NoClip on-vehicle spoof')
+                            legacyNcStrike('on-vehicle-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip on-vehicle spoof')
                         end
                     else
                         if previous and displacement > 5.0 and speed < 1.5 then
@@ -17551,7 +17599,7 @@ end, 'noClipV1V15')
                             == legacyNcNative('NetworkGetNetworkIdFromEntity', -2, ped)
                     then
                         legacyNcStrike(
-                            'attached-entity', 3, 10000,
+                            'attached-entity', 3, LEGACY_NC_CONFIRM_WINDOW_MS,
                             'Legacy attached-entity NoClip bypass'
                         )
                     end
@@ -17587,7 +17635,7 @@ end, 'noClipV1V15')
                         and #(legacyNc.lastCoords - coords) > 15
                     then
                         legacyNcStrike(
-                            'frozen-collision', 2, 10000,
+                            'frozen-collision', 2, LEGACY_NC_CONFIRM_WINDOW_MS,
                             'Legacy frozen/collision-state NoClip displacement'
                         )
                     end

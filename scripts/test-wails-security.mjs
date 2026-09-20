@@ -4752,7 +4752,18 @@ assert.match(noclipDraft, /universalWindowAt = privatePinnedNative\('GetGameTime
 assert.match(noclipDraft, /local now = privatePinnedNative\('GetGameTimer'\)\(\)/);
 assert.match(noclipDraft, /if \(now - state\.universalWindowAt\) % 4294967296 >= 30000/);
 assert.doesNotMatch(noclipDraft, /currentNoClipStrike|state\.strikes|state\.strikeTimes/);
-for (const variant of ["V1", "V2", "V4", "V5", "V6", "V7", "V8", "V9", "V10 / Eulen", "V11", "V13", "V15 / Susano"]) {
+// V6 is gone and V10 now confirms, so the single-sample contract covers the rest. Both were
+// removed from this list deliberately, not by omission:
+//
+//   V6 banned on `IsPedFalling and not GetIsTaskActive(ped, 423)`. Task 423 is CTaskNMHighFall,
+//   the natural-motion task for a HIGH fall - an ordinary jump, a step off a kerb, falling out
+//   of a vehicle and a parachute descent all set IsPedFalling without it, so the signature was
+//   plain jumping. noClipLegacy makes the same comparison off the same switch with a ragdoll
+//   exclusion and a confirmation series, so deleting V6 costs no coverage.
+//
+//   V10 requires CanPedRagdoll, which is true for every normal player and therefore filters
+//   nothing; what is left describes a stumble. It is confirmed over consecutive samples below.
+for (const variant of ["V1", "V2", "V4", "V5", "V7", "V8", "V9", "V11", "V13", "V15 / Susano"]) {
   assert.match(
     noclipDraft,
     new RegExp(`trustedBanPlayer\\('NoClip', 'Player tried to use noclip \\(${variant.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}\\)'\\)`),
@@ -4768,6 +4779,19 @@ assert.match(noclipDraft, /IsPedFalling'\)\(ped\)[\s\S]*IsPedRagdoll'\)\(ped\)[\
 assert.match(noclipDraft, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
 assert.match(noclipDraft, /IsPedRunning'\)\(ped\) or privatePinnedNative\('IsPedWalking'\)\(ped\)/);
 assert.match(noclipDraft, /IsPedRunningRagdollTask'\)\(ped\)[\s\S]*privatePinnedNative\('CanPedRagdoll'\)\(ped\)[\s\S]*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V10 \/ Eulen\)'\)/);
+// V6 must not come back, in either spelling.
+assert.doesNotMatch(noclipDraft, /noclip \(V6\)/);
+assert.doesNotMatch(noclipDraft, /GetIsTaskActive'\)\(ped, 423\)/);
+// V10 counts an unbroken run and must reset it the moment the state stops holding. Without that
+// reset two separate stumbles minutes apart would add up, which is the failure a plain time
+// window has and the reason this is a run rather than a window.
+assert.match(noclipDraft, /state\.ragdollMotionRun = \(state\.ragdollMotionRun or 0\) \+ 1/);
+assert.match(noclipDraft, /if state\.ragdollMotionRun >= NOCLIP_RAGDOLL_MOTION_SAMPLES then/);
+assert.match(noclipDraft, /else[\s\S]{0,60}?state\.ragdollMotionRun = 0[\s\S]{0,60}?end/);
+{
+  const samples = Number(/local NOCLIP_RAGDOLL_MOTION_SAMPLES = (\d+)/.exec(client)?.[1]);
+  assert.ok(Number.isInteger(samples) && samples >= 2, 'one sample is not a confirmation');
+}
 assert.match(noclipDraft, /lastCoords = nil/);
 assert.match(noclipDraft, /privatePinnedNative\('GetEntityCollisionDisabled'\)\(ped\)/);
 // V15's threshold is a speed, not a per-sample distance. It was written as a bare `movement >= 1.0`

@@ -52,7 +52,21 @@ assert.match(client, /armed = pinned\('IsPedArmed', ctx\.ped, 7\) == true/);
 assert.match(client, /selectedWeaponPresent = finiteNumber\(selectedWeapon\) and selectedWeapon ~= 0/);
 const invariantBlock = client.match(/-- Native invariant engine[\s\S]*?-- Legacy gameplay detection suite/)?.[0] ?? "";
 assert.doesNotMatch(invariantBlock, /RemoveAllPedWeapons|SetEntityCoords/);
-assert.match(client, /legacyNcStrike\('fall-config-bypass', 3, 10000,/);
+// The window is derived from this worker's own 850-1150ms poll, not written out here: three
+// hits need two intervals, so a window near that figure resets just short of the threshold
+// whenever a tick runs long and the check silently stops firing. Assert the relation instead.
+assert.match(client, /legacyNcStrike\('fall-config-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS,/);
+{
+  const windowMs = Number(/local LEGACY_NC_CONFIRM_WINDOW_MS = (\d+)/.exec(client)?.[1]);
+  const poll = /waitForGameplayDetection\(\s*'noClipLegacy',\s*Trusted\.math\.random\((\d+), (\d+)\)/.exec(client);
+  assert.ok(Number.isInteger(windowMs), 'the legacy confirmation window must stay greppable');
+  assert.ok(poll, "noClipLegacy's poll must stay greppable");
+  const worstCase = 2 * Number(poll[2]);
+  assert.ok(
+    windowMs > worstCase,
+    `a ${windowMs}ms window cannot confirm three hits that take up to ${worstCase}ms to arrive`,
+  );
+}
 assert.match(server, /nativeinvariant = \{ burst = 12, window = 60000 \}/);
 assert.match(server, /Native-invariant findings are client telemetry, not ban proof/);
 assert.match(server, /serverPed=%s owner=%s bucket=%s/);
