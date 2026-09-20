@@ -314,21 +314,36 @@ adminRouter.get("/admin/versions", async (_req, res) => {
   res.json(versions.map(serializeVersion));
 });
 
+// "Rollback" is a roll-forward. A resource only pulls a strictly newer version (handleGetUpdate)
+// and the integrity check accepts only the newest active one, so re-activating an older row would
+// leave every server that already updated hard-locked on UPDATE_REQUIRED with nothing on offer.
+// The old files are republished under the next patch number instead, which every server can take.
 adminRouter.post("/admin/versions/:version/rollback", async (req, res) => {
-  const version = await db.version.findUnique({ where: { version: req.params.version }, include: { bundle: true } });
-  if (!version) return res.status(404).json({ error: "not_found" });
-  if (!version.bundle) return res.status(400).json({ error: "version_not_published" });
-  await db.$transaction([
-    db.version.updateMany({ where: { isActive: true }, data: { isActive: false } }),
-    db.version.update({ where: { id: version.id }, data: { isActive: true } }),
-  ]);
-  res.json({ version: version.version, rolledBack: true });
+  if (!isUpdateSigningConfigured()) {
+    return res.status(500).json({ error: "signing_key_not_configured" });
+  }
+  const target = await db.version.findUnique({ where: { version: req.params.version }, include: { bundle: true } });
+  if (!target) return res.status(404).json({ error: "not_found" });
+  if (!target.bundle) return res.status(400).json({ error: "version_not_published" });
+  const latest = await latestPublishedRelease();
+  if (latest?.id === target.id) return res.status(409).json({ error: "already_current" });
+
+  const result = await publishNextPatch(
+    target.bundle.files as UpdateBundleFile[],
+    [],
+    [],
+    `Roll forward to ${target.version}`
+  );
+  if (!result.ok) return res.status(result.status).json(result.body);
+  res.status(201).json({ version: result.version, rolledForwardFrom: target.version });
 });
 
 adminRouter.delete("/admin/versions/:version", async (req, res) => {
   const version = await db.version.findUnique({ where: { version: req.params.version }, include: { bundle: true } });
   if (!version) return res.status(404).json({ error: "not_found" });
-  if (version.isActive && version.bundle) return res.status(409).json({ error: "active_version" });
+  // A published version may still be running on customer servers. Without its row the integrity
+  // check reads the reported string as fabricated and blacklists the license (handleReportIntegrity).
+  if (version.bundle) return res.status(409).json({ error: "published_version" });
   await db.version.delete({ where: { id: version.id } });
   res.status(204).end();
 });
@@ -525,6 +540,88 @@ async function latestPublishedRelease(excludeId?: string) {
   return latestWailsVersion(releases);
 }
 
+type PublishNextResult =
+  | { ok: true; version: string; files: UpdateBundleFile[] }
+  | { ok: false; status: number; body: Record<string, unknown> };
+
+/**
+ * Publishes `existingFiles` (plus optional uploaded overrides) as the next patch after the HIGHEST
+ * published version, active or not: a server can still run a version that an older rollback
+ * deactivated, and it only ever updates to something strictly newer. Shared by the hotfix and
+ * roll-forward endpoints.
+ */
+async function publishNextPatch(
+  existingFiles: UpdateBundleFile[],
+  uploaded: Express.Multer.File[],
+  paths: string[],
+  changelog: string
+): Promise<PublishNextResult> {
+  const highest = latestWailsVersion(
+    await db.version.findMany({ where: { bundle: { isNot: null } }, select: { version: true } })
+  );
+  const next = highest ? nextWailsPatchVersion(highest.version) : null;
+  if (!next) return { ok: false, status: 400, body: { error: "invalid_current_version" } };
+  if (await db.version.findUnique({ where: { version: next } })) {
+    return { ok: false, status: 409, body: { error: "next_version_exists", version: next } };
+  }
+
+  const version = await db.version.create({ data: { version: next, changelog } });
+  const result = await publishRelease(version, existingFiles, uploaded, paths);
+  if (!result.ok) {
+    // Otherwise a failed publish leaves a bundleless draft on exactly the number a retry needs.
+    await db.version.delete({ where: { id: version.id } });
+    return result;
+  }
+  return { ok: true, version: next, files: result.files };
+}
+
+/**
+ * One-click hotfix publish: admin uploads just the changed file(s), the Panel assigns the next
+ * patch version itself (no manual version-number entry) and publishes it as a normal new,
+ * immutable release seeded from the current latest published release. This is the deliberate
+ * alternative to letting an already-published version's content change in place — same practical
+ * effect (a fix reaches every server without hand-picking a version string), but every server
+ * still sees a genuinely new version to pull, so the updater and the integrity check never
+ * disagree about what "this version" contains.
+ *
+ * Registered BEFORE "/admin/versions/:version/files": Express takes the first match, and behind
+ * it the literal "hotfix" segment was read as a version number, so every hotfix answered 404.
+ */
+adminRouter.post(
+  "/admin/versions/hotfix/files",
+  releaseFileUpload.array("files", MAX_RELEASE_FILES),
+  async (req, res) => {
+    if (!isUpdateSigningConfigured()) {
+      return res.status(500).json({ error: "signing_key_not_configured" });
+    }
+    const latest = await latestPublishedRelease();
+    if (!latest?.bundle) return res.status(400).json({ error: "no_published_version" });
+
+    const parsed = uploadReleaseFieldsSchema.safeParse(req.body);
+    const uploaded = (req.files as Express.Multer.File[] | undefined) ?? [];
+    if (!parsed.success || uploaded.length === 0 || parsed.data.paths.length !== uploaded.length) {
+      return res.status(400).json({ error: "invalid_upload" });
+    }
+    const normalizedPaths = parsed.data.paths.map(normalizeReleasePath);
+    if (normalizedPaths.some((path) => path === null)) {
+      return res.status(400).json({ error: "invalid_file_path" });
+    }
+    const paths = normalizedPaths as string[];
+    if (new Set(paths).size !== paths.length) {
+      return res.status(400).json({ error: "duplicate_file_path" });
+    }
+
+    const result = await publishNextPatch(
+      (latest.bundle.files as UpdateBundleFile[]) ?? [],
+      uploaded,
+      paths,
+      `Hotfix for ${latest.version}`
+    );
+    if (!result.ok) return res.status(result.status).json(result.body);
+    res.status(201).json({ version: result.version, files: releaseFileInfo(result.files) });
+  }
+);
+
 adminRouter.post(
   "/admin/versions/:version/files",
   releaseFileUpload.array("files", MAX_RELEASE_FILES),
@@ -577,51 +674,6 @@ adminRouter.post(
     const result = await publishRelease(version, existing, uploaded, paths);
     if (!result.ok) return res.status(result.status).json(result.body);
     res.status(201).json(releaseFileInfo(result.files));
-  }
-);
-
-/**
- * One-click hotfix publish: admin uploads just the changed file(s), the Panel assigns the next
- * patch version itself (no manual version-number entry) and publishes it as a normal new,
- * immutable release seeded from the current latest published release. This is the deliberate
- * alternative to letting an already-published version's content change in place — same practical
- * effect (a fix reaches every server without hand-picking a version string), but every server
- * still sees a genuinely new version to pull, so the updater and the integrity check never
- * disagree about what "this version" contains.
- */
-adminRouter.post(
-  "/admin/versions/hotfix/files",
-  releaseFileUpload.array("files", MAX_RELEASE_FILES),
-  async (req, res) => {
-    if (!isUpdateSigningConfigured()) {
-      return res.status(500).json({ error: "signing_key_not_configured" });
-    }
-    const latest = await latestPublishedRelease();
-    if (!latest?.bundle) return res.status(400).json({ error: "no_published_version" });
-    const nextVersion = nextWailsPatchVersion(latest.version);
-    if (!nextVersion) return res.status(400).json({ error: "invalid_current_version" });
-
-    const parsed = uploadReleaseFieldsSchema.safeParse(req.body);
-    const uploaded = (req.files as Express.Multer.File[] | undefined) ?? [];
-    if (!parsed.success || uploaded.length === 0 || parsed.data.paths.length !== uploaded.length) {
-      return res.status(400).json({ error: "invalid_upload" });
-    }
-    const normalizedPaths = parsed.data.paths.map(normalizeReleasePath);
-    if (normalizedPaths.some((path) => path === null)) {
-      return res.status(400).json({ error: "invalid_file_path" });
-    }
-    const paths = normalizedPaths as string[];
-    if (new Set(paths).size !== paths.length) {
-      return res.status(400).json({ error: "duplicate_file_path" });
-    }
-
-    const version = await db.version.create({
-      data: { version: nextVersion, changelog: `Hotfix for ${latest.version}` },
-    });
-    const existing = (latest.bundle.files as UpdateBundleFile[]) ?? [];
-    const result = await publishRelease(version, existing, uploaded, paths);
-    if (!result.ok) return res.status(result.status).json(result.body);
-    res.status(201).json({ version: nextVersion, files: releaseFileInfo(result.files) });
   }
 );
 

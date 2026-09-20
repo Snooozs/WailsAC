@@ -5,6 +5,17 @@ import { useState, type DragEvent } from "react";
 import { toast } from "sonner";
 
 import { PageHeader } from "@/components/page-header";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+  AlertDialogTrigger,
+} from "@/components/ui/alert-dialog";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import {
@@ -513,8 +524,40 @@ export default function AdminVersionsPage() {
                 </div>
                 <div className="flex shrink-0 items-center gap-3">
                   <span className="text-xs text-muted-foreground">{formatDate(version.updatedAt)}</span>
-                  {version.hasBundle && !version.isActive && <Button size="sm" variant="outline" className="rounded-none" onClick={() => rollback.mutate(version.version, { onSuccess: () => toast.success(`Rolled back to v${version.version}`), onError: () => toast.error("Rollback failed") })}>Rollback</Button>}
-                  {(!version.isActive || !version.hasBundle) && <Button size="icon-sm" variant="outline" className="rounded-none text-destructive" onClick={() => deleteVersion.mutate(version.version, { onSuccess: () => toast.success(`Deleted v${version.version}`), onError: () => toast.error("Could not delete version") })}><Trash2 className="size-3.5" /></Button>}
+                  {version.hasBundle && current?.id !== version.id && (
+                    <AlertDialog>
+                      <AlertDialogTrigger render={<Button size="sm" variant="outline" className="rounded-none" />}>
+                        Roll forward
+                      </AlertDialogTrigger>
+                      <AlertDialogContent>
+                        <AlertDialogHeader>
+                          <AlertDialogTitle>Roll forward to v{version.version}?</AlertDialogTitle>
+                          <AlertDialogDescription>
+                            Publishes this version&apos;s files again as the next patch version. Every server on any
+                            other version updates to it on its next start. Nothing is deactivated or deleted, and
+                            this cannot be undone. Servers can only move to a newer version, which is why this
+                            never goes back to the old number.
+                          </AlertDialogDescription>
+                        </AlertDialogHeader>
+                        <AlertDialogFooter>
+                          <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+                          <AlertDialogAction
+                            className="rounded-none"
+                            onClick={() =>
+                              rollback.mutate(version.version, {
+                                onSuccess: (result) => toast.success(`Published v${result.version} from v${version.version}`),
+                                onError: () => toast.error("Roll forward failed"),
+                              })
+                            }
+                          >
+                            Publish
+                          </AlertDialogAction>
+                        </AlertDialogFooter>
+                      </AlertDialogContent>
+                    </AlertDialog>
+                  )}
+                  {/* Published versions can still be running on customer servers; deleting the row would make the integrity check read the reported version as fabricated. */}
+                  {!version.hasBundle && <Button size="icon-sm" variant="outline" className="rounded-none text-destructive" onClick={() => deleteVersion.mutate(version.version, { onSuccess: () => toast.success(`Deleted v${version.version}`), onError: () => toast.error("Could not delete version") })}><Trash2 className="size-3.5" /></Button>}
                   <ReleaseFilesDialog version={version} />
                 </div>
               </CardContent>

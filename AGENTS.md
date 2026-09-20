@@ -740,6 +740,18 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Anti-Crack-Signale. Die Pfad-Allowlist hängt weiterhin von der serverseitig ausgewählten
   aktuellen Referenz ab: 0.1.x prüft die drei Legacy-Dateien, ab 0.2.0 zusätzlich `client.lua`
   und `web/ui.js`.
+  **Folge für die Versionsverwaltung im Panel (2026-09-20):** Ein Server zieht per `getUpdate` nur
+  eine strikt neuere Version, und ein Server auf einer nicht-aktuellen Version ist per
+  `UPDATE_REQUIRED` hart gesperrt. „Rollback“ (`POST /admin/versions/:version/rollback`) ist deshalb
+  ein **Roll-forward**: die Dateien der Zielversion werden unter der nächsten Patch-Nummer über der
+  höchsten je veröffentlichten Version neu signiert und veröffentlicht, nichts wird (de)aktiviert —
+  ein älteres Release zu reaktivieren ließe jeden Server, der die neuere Version schon hat, ohne
+  angebotenes Update im Lock stehen. Eine veröffentlichte Version ist nicht löschbar: ein Server,
+  der sie noch fährt, würde ohne ihre Zeile als „unknown version“ gemeldet und seine Lizenz gesperrt.
+  Hotfix (`POST /admin/versions/hotfix/files`) und Roll-forward teilen `publishNextPatch`; die
+  Hotfix-Route muss vor `/admin/versions/:version/files` registriert bleiben, sonst wird `hotfix`
+  als Versionsnummer gelesen (404). Abgesichert durch
+  `Panel/apps/server/src/routes/admin-versions.test.ts`.
 - **Offline Mode (2026-07-23, User-Design, `server.lua`).** Ein Ingress-Verbindungsverlust während
   einer laufenden Session (Heartbeat-Fehlschlag, Socket-Drop) führt nicht sofort zum harten
   `lockProtectionGate`, sondern zuerst über `enterOfflineModeOrLockGate` in eine Gnadenfrist von

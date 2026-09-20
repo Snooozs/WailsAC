@@ -618,8 +618,8 @@ export async function getAdminVersions(): Promise<Version[]> {
   return request("/admin/versions");
 }
 
-export async function rollbackVersion(version: string): Promise<void> {
-  await request(`/admin/versions/${encodeURIComponent(version)}/rollback`, { method: "POST" });
+export async function rollbackVersion(version: string): Promise<{ version: string; rolledForwardFrom: string }> {
+  return request(`/admin/versions/${encodeURIComponent(version)}/rollback`, { method: "POST" });
 }
 
 export async function deleteVersion(version: string): Promise<void> {
