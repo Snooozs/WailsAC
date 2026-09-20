@@ -390,8 +390,12 @@ function detectionLabel(value: string) {
  * A few detections do not only decide whether one player is banned: they reconfigure the FXServer
  * itself, for everyone, and two of them cannot be undone without a restart. Those consequences are
  * not discoverable from the toggle name, so they are stated on the row instead of hidden in a hint.
+ * AntiWeaponSpawner is the other kind: your own list change is judged against players who are
+ * already carrying the weapon.
  */
 const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
+  AntiWeaponSpawner:
+    "Judges every weapon a player carries. After switching this back on, or after adding a weapon to the addon or blacklisted weapon lists, players who already carry that weapon can be banned, because the scan has no record that they owned it legitimately. Make the change while the server is empty or right before a restart.",
   AntiRequestControl:
     "Sets sv_filterRequestControl=4 and disables networked script entity states for the whole server. Scripts that replicate entity state bags (Entity(x).state:set(..., true)) or hand control of an entity between clients will stop working. Test on a staging server first.",
   AntiSoundExploits: "Disables networked sounds for the whole server.",
