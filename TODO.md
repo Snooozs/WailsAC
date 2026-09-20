@@ -24,7 +24,9 @@
       Plane nichts auszuliefern und der Server bleibt genauso unten wie vorher — die Bremse gegen
       Neustartschleifen greift dann korrekt, aber der Kunde steht trotzdem. Konkret offen:
       `0.2.0` und alle seither gebauten Stände sind nicht registriert. Vor jedem Rollout gilt:
-      erst Bundle registrieren, dann ausrollen.
+      erst Bundle registrieren, dann ausrollen. Davor steht die Release-Candidate-Abnahme
+      (`todos.md`, „Finale Abnahme“). „Rollback“ im Panel ist seit 2026-09-20 ein Roll-forward
+      (siehe AGENTS.md): eine schlechte Version wird nie zurückgeschaltet, sondern überholt.
 - [x] Evidence-Clips aus dem lokalen Dateisystem der `ingress-api` in externen Objektspeicher
       auslagern (Serverplatte entlasten) — umgesetzt als Google Drive (`EVIDENCE_BACKEND=drive`,
       Owner-Entscheidung 2026-08-26 gegen die hier ursprünglich empfohlene S3-Variante). Upload
@@ -71,15 +73,15 @@
          zugreift. Der Core wird als Shim-Anbieter nicht konvertiert, das sollte also halten — genau
          das ist hier zu bestätigen.
 
-- [ ] **FiveM-Test-MCP bauen (`test/MCP/`).** Ein MCP-Server auf dem Windows-Rechner des Owners plus
-      eine gepaarte FiveM-Resource, damit ein Agent den Client selbst starten, joinen, steuern und
-      beobachten kann — Ziel ist, die Live-Test-Checkliste oben ohne Handarbeit abzuarbeiten.
-      Aufteilung: `test/MCP/server` (MCP über stdio, HTTP-Bridge auf Loopback, Tail der
-      `CitizenFX.log`), `test/MCP/resource` (Client-Lua + NUI, die den Bridge-Port pollt).
-      **Sicherheitsauflage:** die Resource ist ein Remote-Code-Execution-Kanal in den Client. Sie
-      bindet ausschließlich auf `127.0.0.1`, verlangt ein Shared Token, startet nur mit explizit
-      gesetztem Dev-Schalter und darf niemals in ein Release-Artefakt gelangen. Nur auf dem eigenen
-      Testserver, dort per `Wails.Bypass`-ACE freigestellt, sonst schlägt der eigene Anticheat
+- [x] **FiveM-Test-MCP (`test/MCP/`) — gebaut, Setup in `test/MCP/README.md`.** MCP-Server (stdio,
+      Loopback-Bridge, Tail der `CitizenFX_log_*.log`) plus gepaarte FiveM-Resource, damit ein Agent
+      den Client selbst starten, joinen, steuern und beobachten kann.
+      **Sicherheitsauflage bleibt:** die Resource ist ein Remote-Code-Execution-Kanal in den Client.
+      Sie bindet ausschließlich auf `127.0.0.1`, verlangt ein Shared Token, startet nur mit explizit
+      gesetztem Dev-Schalter und darf niemals in ein Release-Artefakt gelangen
+      (`scripts/test-resource-artifact.mjs` prüft das). Nur auf dem eigenen Testserver; der eigene
+      Account steht dort in einer Panel-Bypass-Gruppe (Seite „Bypass“, `allDetections`) — die
+      `Wails.Bypass`-ACE gibt es seit 2026-09-01 nicht mehr, sonst schlägt der eigene Anticheat
       korrekt zu. Plan: `docs/superpowers/plans/2026-08-26-fivem-test-mcp.md`.
 
 - [ ] **Offene Livetests vom 2026-08-27** (alles bisher nur statisch verifiziert, Owner war nicht zu
@@ -146,6 +148,27 @@
       Beide Punkte sind Detection-Logik im Sinne von Regel Nr. 2 (siehe AGENTS.md): ein Agent setzt
       sie erst nach der ausdrücklichen Doppelbestätigung des Owners um, und neue Detections bleiben
       bis zum kontrollierten Test deaktiviert.
+
+- [ ] **Release-Blocker vor dem Verkauf (Review vom 2026-09-20).** Reihenfolge: Abnahmeprotokoll in
+      `todos.md` → `VersionBundle` registrieren → ausrollen. Offen sind die Punkte, die nur der Owner
+      lösen kann:
+      1. **Datenschutzerklärung, Impressum, AVV-Vorlage.** Im Panel gibt es weder Datenschutz- noch
+         Impressumstext, und die ToS haben keinen Abschnitt zur Datenverarbeitung. Faktenbasis und die
+         offenen Entscheidungen: `docs/datenschutz-bestandsaufnahme.md`. Kein Agent formuliert
+         Rechtstexte ohne Betreiberdaten und anwaltliche Prüfung.
+      2. **Ingress-Verfügbarkeit.** Fällt der Ingress länger als 2 Minuten aus, droppt jeder
+         Kundenserver alle Spieler (`lockProtectionGate`, bewusst fail-closed). Dafür braucht es
+         Uptime-Alerting (siehe Status-Embed unten) und Deploys, die ihn kürzer als 2 Minuten
+         wegnehmen: `dist/Panel/deploy-remote.sh` ersetzt `ingress-api` per `--force-recreate`, die
+         tatsächliche Ausfallzeit ist nicht gemessen. Der Hinweis für Kunden steht in der
+         Troubleshooting-Tabelle der Docs.
+      3. **Backups.** Im Repo sichtbar ist nur der `pg_dump` pro Deploy (`/srv/wails-panel/backups`).
+         Offen: regelmäßiges Backup unabhängig von Deploys, eine Kopie außerhalb des Servers,
+         Evidence-Sicherung (Drive-Kontingent) und einmal eine **Restore-Probe** — ein nie
+         wiederhergestelltes Backup ist keins.
+      4. **Heleket-Testkauf** Ende zu Ende (Webhook → Lizenz → Ablauf) mit echten API-Keys und
+         öffentlicher Callback-URL. Zahlung und Auszahlung führt der Owner selbst aus.
+      5. `DISCORD_BOT_TOKEN`, Bot-Rechte und Support-Prozess prüfen.
 
 ## Claudes Ideen
 

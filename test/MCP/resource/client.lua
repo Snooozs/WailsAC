@@ -2,9 +2,9 @@
 --
 -- This is remote code execution into the game by design. It is gated three ways: the resource is
 -- never shipped, it refuses to start without an explicit server convar, and the loopback server it
--- talks to requires a shared token. On a Wails-protected test server it also needs
---   add_ace resource.wails_testbridge Wails.Bypass allow
--- or the anticheat will correctly treat it as what it looks like.
+-- talks to requires a shared token. On a Wails-protected test server the account doing the testing
+-- must be in a Panel Bypass group (see README), or the anticheat will correctly treat this as
+-- what it looks like.
 
 if IsDuplicityVersion() then return end
 

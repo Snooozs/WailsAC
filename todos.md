@@ -3,6 +3,9 @@
 Stand: 2026-08-02. `[x]` bedeutet, dass der Quellcode und die dazugehörigen automatischen
 Regressionstests vorhanden sind. Ein automatischer Test wird nicht als FXServer-Livetest gewertet.
 
+Diese Datei hält das Sicherheits-Ledger und die Live-Abnahme (ganz unten). Offene Feature-, Ops- und
+Clientloader-Punkte stehen in [TODO.md](TODO.md).
+
 ## `Wails.MenuPerms` – bewusst nicht Teil dieses Arbeitspakets
 
 - [ ] Die ACE-Permission `Wails.MenuPerms` für ein zukünftiges Ingame-Adminmenü implementieren.
@@ -158,5 +161,53 @@ Diese Punkte lassen sich nicht seriös durch einen Quelltest ersetzen.
 ### Finale Abnahme
 
 - [ ] Einen echten FXServer-Livetest mit Version, exaktem Resource-Hash und allen getesteten
-  Angriffspfaden protokollieren.
+  Angriffspfaden protokollieren (Vorlage unten).
 - [ ] Erst danach Executor-/FXServer-Liveschutz oder fehlerfreie Gameplay-Kompatibilität behaupten.
+
+#### Abnahmeprotokoll (Vorlage — pro Release-Candidate hier eintragen, ältere Läufe stehen in `git log`)
+
+Ein Release-Candidate ist ein Commit, auf dem `npm run test:security`, `npm run test:teleport` und
+`npm run test:detection-settings` grün sind und der **obfuskiert** gebaut wurde (`npm run
+build:resource`, danach Luraph v14 mit Disable Line Information). Abgenommen wird das obfuskierte
+Artefakt, nie der Quellstand — die Fehlbans vom 2026-08-27 und 2026-09-04 traten erst dort bzw. erst
+am echten Client auf. **Erst nach bestandener Abnahme wird das `VersionBundle` im Panel
+registriert**, denn ein veröffentlichtes Bundle trifft die ganze Flotte auf einmal.
+
+Kopf: Version (`fxmanifest.lua`) ___ · Commit ___ · SHA-256 von `client.lua`, `server.lua`,
+`web/ui.js`, `stuff/server/ingress.js` aus dem Artefakt (`Get-FileHash`) ___ · FXServer-/Client-Build
+___ · Frameworks und Escrow-Scripts auf dem Testserver ___ · Datum/Tester ___
+
+Rahmen: eigener Testserver, eigene Lizenz, die zu testenden Detections im Panel eingeschaltet,
+`EnableBans=true` (ein Fehlalarm soll als Ban sichtbar werden; jeden Ban per `wails unban`
+aufheben). **Abschnitt A ohne Bypass-Gruppe und ohne Bridge-Resource spielen** — ein Bypass würde
+genau die Fehlalarme verstecken, die hier gesucht werden. Das Rig (`test/MCP`) startet/joint und
+liest dann nur die Konsole (`fivem_launch`/`fivem_join`/`fivem_console`/`fivem_screenshot`); gespielt
+wird von Hand.
+
+A. Sauberer Betrieb — Erwartung überall: kein Ban, kein Kick, keine `AntiCheatTamper`-Meldung in
+der Panel-Konsole. Ein ❌ in A blockt den Release.
+
+| # | Test | Ergebnis | Beobachtung |
+|---|------|----------|-------------|
+| A1 | Join mit obfuskiertem Build (Client und Server), 10 Min idle, `heartbeatVerified` im Serverlog | | |
+| A2 | Serverneustart mit Spielern online, Reconnect | | |
+| A3 | ESX: Spawn/Charakterwahl, Character-Creator (Modell-/Geschlechtswechsel), Garage rein/raus, Fahrzeugshop + Probefahrt, Waffenkauf, Tod/Revive, Teleport per Job-Marker/Interior, Heli-Absprung + Fallschirm, Schwimmen/Tauchen, Klettern, Fahrzeugwechsel (Boot/Heli/Motorrad), Cutscene, Tuning, NUI-Menüs | | |
+| A4 | Dasselbe mit QBCore | | |
+| A5 | A3 verkürzt bei 150 ms Ping und 5 % Paketverlust (z. B. `clumsy`) | | |
+| A6 | Nie live gelaufene Server-Lanes (AGENTS.md): Heli-Absprung/Gleitflug/Sturz ohne Fund (Teleport-/Speed-Fallhülle); Granate, Molotov, Raketenwerfer zu Fuß und Projektil aus Fahrzeug ohne Cancel/Meldung (`AntiSpoofedBullets`); gelistete Waffe ziehen meldet nur, bannt nicht (`WeaponBlacklist`); Autohaus-/Garagen-/Tuning-Vorschau bleibt bestehen (`AntiSpawnIsolatedVehicles`) | | |
+| A7 | `wails ban <id>`: Ban, Evidence-Clip (3 s Vorlauf + 2 s Nachlauf) und Screenshot im Ban-Detail, Reconnect blockiert, `wails unban <banId>` gibt frei | | |
+| A8 | Nach A7 mit geändertem Identifier-Set reconnecten (Alias-Treffer, ≥2 Fingerprints) — bleibt gesperrt | | |
+| A9 | Ingress-Ausfall, **nur lokaler/Staging-Stack, nie Produktion**: Ingress stoppen → Offline-Modus, nach 2 Min werden alle gedroppt; Ingress zurück → Rejoin klappt, ein währenddessen vollzogener Ban wird nachgereicht | | |
+| A10 | Multistream: 1/4/16 Streams, Qualitätswechsel 720p↔1080p, letzter Viewer geht, Evidence während laufendem Stream | | |
+| A11 | Update-Pfad: ältere Resource gegen aktuelles Panel → Selbstheilung mit genau einem Neustart, zweiter Fehlversuch löst **keinen** weiteren aus („Already restarted once for version …“). Danach Roll-forward-Probe (Panel → Versionen → „Roll forward“ auf eine ältere Version): ein Server auf der neueren Version zieht das neue Bundle, kein `UPDATE_REQUIRED`-Lock | | |
+| A12 | Auto Clientloader bleibt aus (Default) — eigene 9-Punkte-Liste in `TODO.md` | | |
+
+B. Positive Kontrollen — eigener Test-Executor, nur Testserver, Test-Account **ohne** Bypass:
+NoClip, Teleport, Speedhack (auch als Gegenprobe zu A6), Godmode, Waffen-Spawn,
+Explosions-/Entity-Spam, Native-Hook (`scripts/executor-bypass-payload.lua`, loopback-gesichert).
+Jeder Fall muss die in AGENTS.md dokumentierte Reaktion auslösen; ein ausbleibender Fund ist ein
+Befund, kein Randvermerk. Ein ❌ in B blockt nur dann, wenn die Detection beworben wird.
+
+| # | Kontrolle | Erwartete Reaktion | Ergebnis |
+|---|-----------|--------------------|----------|
+| B1 | | | |

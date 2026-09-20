@@ -45,7 +45,6 @@ npm run build
 setr wails_testbridge_enabled 1
 setr wails_testbridge_port 39100
 setr wails_testbridge_token "the same value as WAILS_MCP_TOKEN"
-add_ace identifier.license:<your own license identifier> Wails.Bypass allow
 ensure wails_testbridge
 ```
 
@@ -54,9 +53,13 @@ the server, so the bridge would report itself disabled no matter what the config
 is therefore replicated to everyone on that server - one more reason this belongs on a test
 server only.
 
-The bypass is a *player* ACE: `server.lua` resolves it with `IsPlayerAceAllowed(source,
-"Wails.Bypass")`, which never consults a `resource.` principal. Granting it to the resource does
-nothing; it has to name the identifier of the account doing the testing.
+The bypass is no longer an ACE. `Wails.Bypass` was removed on 2026-09-01 (an ACE that held at boot
+did not hold at runtime on a real server), so an `add_ace ... Wails.Bypass` line does nothing.
+Exempt your own account in the Panel instead: server → **Bypass**, add a group with your
+identifier and `allDetections`. It takes effect with the next policy snapshot, no restart. Tamper,
+Anti-Vanity, event triggers and manual bans can never be exempted, and the bridge has not been
+re-checked against those since the ACE went away — if `fivem_exec` gets you flagged, read the exact
+reason in the server console instead of widening anything.
 
 Leaving `wails_testbridge_enabled` at `0` — or simply not setting it — makes the resource a no-op,
 which is what every other server should have.
