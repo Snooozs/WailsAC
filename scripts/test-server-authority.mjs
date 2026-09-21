@@ -806,6 +806,9 @@ const healthVector = `
   P.recordClientMovementWitness = function() end
   P.recordClientAppearanceWitness = function() end
   P.recordClientWeaponWitness = function() end
+  -- Defined ahead of the extracted region; it returns false for every type but AntiWeaponSpawner,
+  -- and this vector only reports health types (test-weapon-arbitration.mjs runs the real one).
+  P.arbitrateWeaponInventoryReport = function(_, kind) assert(kind ~= 'AntiWeaponSpawner'); return false end
   function RegisterNetEvent() end
   function AddEventHandler(name, callback) assert(name == 'wails:installedActionObservation'); observed = callback end
   ${healthTimerSource}

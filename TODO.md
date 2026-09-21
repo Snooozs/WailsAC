@@ -150,6 +150,18 @@
       sie erst nach der ausdrücklichen Doppelbestätigung des Owners um, und neue Detections bleiben
       bis zum kontrollierten Test deaktiviert.
 
+- [ ] **Waffen-Attribution auf dem ESX-Testserver live prüfen (Stand 2026-09-21).** Auf der
+      Test-Lizenz wurde nie eine Waffen-Attribution aufgezeichnet, obwohl Loadouts vergeben werden —
+      deshalb ist die Inventory-Lane dort seit der Server-Arbitration beratend (AGENTS.md, „Der
+      Client-Report der Inventory-Lane ist ein Kandidat“). Mit dem fivem-test-Rig klären:
+      (1) erreicht ein `GiveWeaponToPed` aus `es_extended` überhaupt `ObserveInstalledAction`
+      (Marker `wails_shared_integration`, gewrappte Resource, Ignore-Listen)? (2) fasst das
+      500-ms-Throttle pro (Aktion, Native) ein Mehrwaffen-Loadout auf eine Attribution zusammen?
+      (3) Gegentest: eine per Menü gespawnte Waffe muss nach zehn Sekunden gebannt werden, sobald ein
+      Geber beobachtet wird. Erst wenn (1)–(3) stimmen, taugt die Lane wieder als Ban-Pfad. Die
+      Arbitration und der Held-Weapon-Abgleich (nur Warnung) sind bisher nur in fengari getestet,
+      nie auf einem FXServer.
+
 - [ ] **Release-Blocker vor dem Verkauf (Review vom 2026-09-20).** Reihenfolge: Abnahmeprotokoll in
       `todos.md` → `VersionBundle` registrieren → ausrollen. Offen sind die Punkte, die nur der Owner
       lösen kann:
@@ -220,6 +232,8 @@ dem, wie viel vorhandene Infrastruktur schon trägt. Server beobachtet bereits `
       zu lassen. Die *anhaltende Abweichung* beider ist aber keine Gameplay-Aussage, sondern Beleg
       dafür, dass der Client über sich selbst lügt — gehört damit zum Tamper-Pfad, nicht zu den
       Gameplay-Typen. Braucht großzügige Toleranz und Mindestdauer, weil normaler Desync existiert.
+      Für die gehaltene Waffe ist genau das seit 2026-09-21 als reine Panel-Warnung umgesetzt
+      (`observeHeldWeaponClaim`, AGENTS.md); Position, Health und Speed sind offen.
 
 - Bewusst **nicht** vorgeschlagen: alles rein Visuelle. ESP, Chams und Aimbot-Overlays hinterlassen
   keinen replizierten Zustand — dieselbe strukturelle Grenze, die AGENTS.md schon für

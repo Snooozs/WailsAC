@@ -41,7 +41,7 @@ const weaponBaselineLimits = (() => {
   for (const [, key, value] of block[1].matchAll(/^\s*(\w+) = (\d+),/gm)) {
     values[key] = Number(value);
   }
-  for (const key of ["admitGraceMs", "deadlineMs", "confirmSamples", "confirmWindowMs", "evictionMisses"]) {
+  for (const key of ["admitGraceMs", "deadlineMs", "confirmSamples", "confirmWindowMs", "evictionMisses", "reportRepeatMs"]) {
     assert.equal(typeof values[key], "number", `weaponBaselineLimits.${key} must exist`);
   }
   return values;
@@ -746,8 +746,31 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
     "the confirmation window must outlast several scan periods",
   );
   assert.ok(
-    judging.indexOf("setWeaponAmmo(ped, candidate.hash, 0)") < judging.indexOf("removeWeaponFromPed(ped, candidate.hash)"),
-    "the first sighting must disarm; removing the weapon before confirmation destroys the evidence",
+    judging.includes("setWeaponAmmo(ped, candidate.hash, 0)"),
+    "the first sighting must disarm the weapon",
+  );
+  // The confirmed report is a candidate. The server judges it and either resolves it with an
+  // attribution or bans; the client used to remove the weapon itself as the last step before a ban it
+  // executed alone. With a server verdict that removal would strip an honest player's weapon before
+  // the verdict has even arrived, so it must not come back.
+  assert.doesNotMatch(
+    judging,
+    /removeWeaponFromPed\(ped, candidate\.hash\)/,
+    "the client must not remove a reported weapon; the server decides",
+  );
+  assert.match(judging, /if not awaitingVerdict and confirm\(/);
+  assert.match(
+    judging,
+    /local awaitingVerdict = lastReportedAt ~= nil\s*\n\s*and \(detectionNow - lastReportedAt\) % 4294967296\s*\n\s*< weaponBaselineLimits\.reportRepeatMs/,
+  );
+  assert.match(judging, /reportedAt\[candidate\.normalized\] = detectionNow/);
+  // Read from the server rather than restated: a client that repeats its report before the
+  // server's grace has run out answers a slow verdict with a second report.
+  const arbitrationGraceMs = Number(/weaponArbitration = \{[\s\S]*?graceMs = (\d+),/.exec(server)?.[1]);
+  assert.ok(Number.isFinite(arbitrationGraceMs), "server.lua weaponArbitration.graceMs must stay greppable");
+  assert.ok(
+    weaponBaselineLimits.reportRepeatMs > arbitrationGraceMs,
+    "the client's report repeat interval must outlast the server's arbitration grace",
   );
   // An attribution proves the ownership period it was issued in. It disappears when the attributing
   // resource restarts (IsInstalledWeaponAllowed drops owners whose resource is no longer started) or
@@ -760,8 +783,9 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
   );
 }
 
-// Both adjudicating branches break out of the catalog walk, which leaves observedWeapons a partial
-// picture. Eviction and the one-shot latch both read it as "everything not in here is not owned", so
+// An adjudicating branch that breaks out of the catalog walk leaves observedWeapons a partial
+// picture (today only the blacklist does). Eviction and the one-shot latch both read it as
+// "everything not in here is not owned", so
 // acting on a partial walk evicts live entries and can freeze a truncated baseline. The failure is
 // worst where the break is NOT followed by a kick: a refused report (bypass group, rate bucket, ban
 // already in progress) still breaks, so a bypassed player carrying a blacklisted weapon lost the
@@ -773,7 +797,9 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
     "local unownedWeapons = {}",
   );
   const breaks = walk.match(/^\s*break$/gm) ?? [];
-  assert.ok(breaks.length >= 2, "the catalog walk must still break out on adjudication");
+  // One branch left that breaks: the blacklist. The inventory branch used to break after removing
+  // the weapon it had just reported; it now reports and keeps scanning.
+  assert.ok(breaks.length >= 1, "the catalog walk must still break out on adjudication");
   assert.equal(
     (walk.match(/scanInterrupted = true\s*\n\s*break/g) ?? []).length,
     breaks.length,

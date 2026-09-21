@@ -938,9 +938,10 @@ assert.doesNotMatch(gameplayBypassHelper, /ownerId|Member|isAdmin|state\[/);
 assert.doesNotMatch(antiTamperReportBlock, /hasGameplayBypass/);
 assert.equal(
   (server.match(/hasGameplayBypass\(/g) ?? []).length,
-  8,
+  10,
   "exemption checks must stay confined to the helper, moderation notifier, admission policy, two "
-    + "report lanes, the legacy gameplay suite and the read-only console diagnostic",
+    + "report lanes, the legacy gameplay suite, the read-only console diagnostic and the weapon "
+    + "inventory arbitration (at report time and again when its deferred decision falls due)",
 );
 // Every enforcement site must carry the detection type in, or a group scoped to one detection
 // silences all of them. The two report lanes are pinned by the ordering assertions above; this
@@ -8407,10 +8408,12 @@ assert.match(clientHeartbeatRefillHandler, /'gapped-heartbeat-refill'/);
 assert.match(clientHeartbeatRefillHandler, /'invalid-heartbeat-refill'/);
 assert.match(clientHeartbeatRefillHandler, /heartbeatKeyBatch\[#heartbeatKeyBatch \+ 1\] = decodedKeys\[i\]/);
 
+// The weapon arbitration blocks sit between this handler and isClientDetectionReady and legitimately
+// call reportAndBanPlayer; the pin covers the handler and what followed it before they existed.
 const clientProtocolFailureHandler = blockBetween(
   server,
   "RegisterNetEvent('wails:clientProtocolFailure')",
-  "local function isClientDetectionReady",
+  "-- BEGIN weapon inventory arbitration",
 );
 assert.match(clientProtocolFailureHandler, /local src = source/);
 assert.match(clientProtocolFailureHandler, /Client protection update failed/);

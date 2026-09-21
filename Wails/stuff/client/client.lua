@@ -9607,7 +9607,10 @@ end)
 
 -- Display-only live telemetry. Some OneSync builds expose speed/ammo/model natives unreliably
 -- on the server, so the server may use this authenticated, rate-limited snapshot as a fallback
--- for the Panel's live player card. This is never used as an anti-cheat signal.
+-- for the Panel's live player card. It is never a ban signal. The one narrow exception is the
+-- server's warning-only comparison of the held weapon against what OneSync replicates for the same
+-- ped (server.lua, "held weapon claim comparison"): there the contradiction is the signal, and it
+-- can only produce a Panel warning.
 --
 -- Sampled every two seconds because that is the rate the Panel actually consumes: live-state.lua
 -- broadcasts each player's position/health/ping to the license channel on a 2s cadence, so a 1s
@@ -11310,6 +11313,7 @@ end)
             -- reopening the baseline latch itself refuses.
             weaponBaselineDeadlineAt = 0,
             suspectWeaponAmmo = {},
+            weaponReportedAt = {},
             pickupNextCheckAt = 0,
             pickupHashes = nil,
             pickupSuppressionApplied = false,
@@ -12413,6 +12417,13 @@ end)
         -- streaming, a holster or safe-zone script, a downed-but-not-dead revive state. Evicting
         -- its attribution that early is what turned an ordinary restore into "newly appeared".
         evictionMisses = 4,
+        -- The report of an unattributed weapon is a CANDIDATE: the server judges it on its own
+        -- clock (server.lua weaponArbitration, currently a 10s grace) and answers with an
+        -- attribution that resolves it or with a ban. Until then the weapon stays on the ped with
+        -- its ammo taken. This is how long the client waits before it would report the same weapon
+        -- again, and it has to outlast that grace: a verdict that is merely slow must not be
+        -- answered with a second report.
+        reportRepeatMs = 20000,
     }
 
     local function buildWeaponCatalog()
@@ -12864,6 +12875,7 @@ end)
         state.settleFromPedChange = false
         state.disarmedWeaponAmmo = {}
         state.suspectWeaponAmmo = {}
+        state.weaponReportedAt = {}
         state.weaponMissStreak = {}
         state.lastOnFootAt = 0
         state.wasInVehicleSample = false
@@ -15474,6 +15486,11 @@ end)
                             suspectAmmo = {}
                             state.suspectWeaponAmmo = suspectAmmo
                         end
+                        local reportedAt = state.weaponReportedAt
+                        if Trusted.type(reportedAt) ~= 'table' then
+                            reportedAt = {}
+                            state.weaponReportedAt = reportedAt
+                        end
                         -- Closing the latch on the first settled sample was still too early. That
                         -- sample runs while the framework is very often not finished handing over
                         -- the loadout: the settle window is armed by transients (screen fade, player
@@ -15515,7 +15532,8 @@ end)
                         -- reported as owned.
                         local hasPedGotWeaponFn = privatePinnedNative('HasPedGotWeapon')
                         local getAmmoInClipFn = privatePinnedNative('GetAmmoInClip')
-                        -- Both adjudicating branches below break out of the catalog walk, so
+                        -- The blacklist branch below breaks out of the catalog walk (the unattributed
+                        -- branch no longer does: it reports and leaves the weapon in place), so
                         -- observedWeapons is only a complete picture when the walk ran to the end.
                         -- Eviction reads it as "everything not in here is not owned", which is the
                         -- same mistake the ledger cross-check documents: acting on a partial set
@@ -15645,6 +15663,7 @@ end)
                                                 -- between the two scans. Give the ammo back.
                                                 setWeaponAmmo(ped, suspect.hash, suspect.ammo)
                                                 suspectAmmo[candidate.normalized] = nil
+                                                reportedAt[candidate.normalized] = nil
                                                 resetStrike(strikeKey)
                                             end
                                         else
@@ -15665,17 +15684,25 @@ end)
                                                 }
                                                 setWeaponAmmo(ped, candidate.hash, 0)
                                             end
-                                            if confirm(
+                                            -- The report is a candidate that the server judges (see
+                                            -- weaponBaselineLimits.reportRepeatMs). The weapon stays
+                                            -- where it is, disarmed. Removing it here used to be the
+                                            -- last step before a ban this client executed on its own;
+                                            -- with the server now able to resolve the suspicion, the
+                                            -- same removal would strip an honest player's weapon before
+                                            -- that verdict has even arrived.
+                                            local lastReportedAt = reportedAt[candidate.normalized]
+                                            local awaitingVerdict = lastReportedAt ~= nil
+                                                and (detectionNow - lastReportedAt) % 4294967296
+                                                    < weaponBaselineLimits.reportRepeatMs
+                                            if not awaitingVerdict and confirm(
                                                 'AntiWeaponSpawner',
                                                 strikeKey,
                                                 weaponBaselineLimits.confirmSamples,
                                                 weaponBaselineLimits.confirmWindowMs,
                                                 'Unattributed weapon appeared: ' .. candidate.name
                                             ) then
-                                                removeWeaponFromPed(ped, candidate.hash)
-                                                suspectAmmo[candidate.normalized] = nil
-                                                scanInterrupted = true
-                                                break
+                                                reportedAt[candidate.normalized] = detectionNow
                                             end
                                         end
                                     end
@@ -15707,6 +15734,7 @@ end)
                                     suspectAmmo[normalized] = nil
                                     resetStrike('weapon-unattributed:' .. Trusted.tostring(normalized))
                                 end
+                                if reportedAt[normalized] ~= nil then reportedAt[normalized] = nil end
                             end
                         end
                         -- Eviction, not detection, is what produced the AntiWeaponSpawner false

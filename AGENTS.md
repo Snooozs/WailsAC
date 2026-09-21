@@ -441,9 +441,11 @@ Mod-Menü unerreichbar, da anderer Prozess) und trifft dabei bewusst kein Cheat-
 vertrauenswürdige Lesefunktion, exportiert für künftige serverseitige Checks. Getrennt davon:
 `readPlayerState()` für reine Panel-Anzeige darf fehlende OneSync-Werte durch begrenzte
 client-gemeldete Display-Telemetrie ergänzen – dieser Fallback fließt NIE in
-`Wails.GetTrustedPlayerState` und darf nie für Detections/Bans verwendet werden. Rein lokaler, nie
-replizierter Zustand (z.B. `GetGameplayCamRot`) hat strukturell keinen server-autoritativen
-Gegencheck.
+`Wails.GetTrustedPlayerState` und darf nie für Detections/Bans verwendet werden. Einzige Ausnahme
+(2026-09-21): der reine Warn-Abgleich der gehaltenen Waffe (`observeHeldWeaponClaim`, siehe
+„Held-Weapon-Abgleich“ im Waffen-Abschnitt) liest `live_state.weapon` und hat keinen Ban-Pfad. Rein
+lokaler, nie replizierter Zustand (z.B. `GetGameplayCamRot`) hat strukturell keinen
+server-autoritativen Gegencheck.
 
 **Persistenz-/Integrations-Härtung (2026-07-26):**
 - `License.settings` wird bei Auth und Hot-Updates als strikt gesäubertes
@@ -1268,11 +1270,73 @@ deployed/getestet.
   weil er die Waffe im selben Schritt vom Ped nahm und damit die eigene Evidenz löschte. Jetzt nimmt
   die erste Sichtung nur die Munition (`state.suspectWeaponAmmo`, getrennt vom Settle-Disarm in
   `disarmedWeaponAmmo`, weil der auf einem Timer ausläuft und dieser auf einem Ergebnis), und erst
-  die zweite unattributierte Sichtung innerhalb von `weaponBaselineLimits.confirmWindowMs` entfernt
-  und meldet. Das Fenster dazwischen ist genau das, was der Attributions-Round-Trip (Client-
+  die zweite unattributierte Sichtung innerhalb von `weaponBaselineLimits.confirmWindowMs` meldet
+  (seit 2026-09-21 entfernt der Client die Waffe dabei nicht mehr; der Server urteilt, siehe nächster
+  Punkt). Das Fenster dazwischen ist genau das, was der Attributions-Round-Trip (Client-
   Beobachtung → Server → Push zurück) braucht. Verschwindet die Waffe, werden Verdacht **und Strike**
   gelöscht — ohne das würde dieselbe Waffe bei legitimer Rückkehr auf ihrer ersten Sichtung
   verurteilt, also genau der Einzel-Sample-Ban auf dem Drop-and-Restore-Pfad.
+- **Der Client-Report der Inventory-Lane ist ein Kandidat, den der Server urteilt (Stand 2026-09-21,
+  von Claude, Owner-Freigabe nach Regel Nr. 2 für genau diese Aufgabe; nicht live getestet).**
+  Vorher bannte der Server auf das Wort des Clients: zwei Scans im Abstand von 1,5 s in dessen
+  eigenen Frames, kürzer als der Attributions-Round-Trip auf einem langsamen Rechner. Auf einem Server
+  ohne beobachtete Waffen-Geber entschied dann nur die Wiederherstellungsgeschwindigkeit, ob ein
+  Loadout ein Ban war (Belege im Commit-Body). Der Ablauf:
+  * **Server-Spiegel.** `pushInstalledWeaponUpdate` ist die einzige Stelle, die
+    `wails:installed-weapon:update` an einen Client sendet, und schreibt jede Attribution zuerst in
+    `weaponAttributionMirror` (pro Session/Connection-Epoch, Semantik wie das Client-Set: Owner pro
+    Waffe, zählt solange die Resource `started` ist, `RemoveWeaponFromPed`/`RemoveAllPedWeapons`
+    entfernen den Owner). Der Spiegel ist ausschließlich eine **Ausnahmequelle**: er kann einen
+    Report entschärfen, nie einen erzeugen. Ein Fehler dort blockiert die Zustellung an den Client nie.
+  * **Liveness-Gate `weaponAttributionSeenAt`.** Gesetzt, sobald irgendeine Resource **außer Wails
+    selbst** seit dem Boot eine Waffe attribuiert hat. Ohne das ist das Attributionsverfahren auf
+    diesem Server unbewiesen und ein Framework-Loadout nicht von einer gespawnten Waffe zu
+    unterscheiden: der Report wird **nicht durchgesetzt**, der Owner bekommt höchstens alle zehn
+    Minuten eine Panel-Warnung. Die synthetischen Attributionen, mit denen Wails einen Verdacht beim
+    Client auflöst, zählen bewusst nicht — sonst würde der erste unbewiesene Report das Gate selbst
+    öffnen.
+  * **`arbitrateWeaponInventoryReport`** sitzt in beiden Report-Lanes (verschlüsselt und
+    Heartbeat-Fallback) vor der Bypass-Prüfung, weil es die Ausnahmen selbst anwendet. Behandelt wird
+    nur der Grund `Unattributed weapon appeared: <name>` (`[%w_%-]+`, ≤ 64 Zeichen); jede andere
+    AntiWeaponSpawner-Form und ein unerwartetes Format laufen unverändert den alten Pfad.
+    Reihenfolge: Attribution im Spiegel → Bypass-Gruppe/offenes Grant-Fenster → Liveness-Gate →
+    sonst zehn Sekunden Gnadenfrist auf der **Server-Uhr** ab dem ersten Report derselben Waffe
+    (`weaponArbitration.graceMs`, wrap-sicher über `timerElapsed`/`timerReached`, an die
+    Connection-Epoch gebunden, höchstens 16 offene Waffen pro Spieler — der Überlauf läuft den alten
+    Pfad, weil das kein Latenzartefakt mehr ist). Nach Ablauf werden Attribution, Ausnahme und
+    Config erneut geprüft, erst dann folgt `reportAndBanPlayer` mit dem Zusatz „(server arbitration:
+    …)“. Jeder Ausgang außer „weiter warten“ schickt dem Client eine synthetische Attribution
+    (`resolveWeaponSuspicionOnClient`, unter Wails' eigenem Resourcennamen), weil dieser die Munition
+    der Waffe genommen hat: erst die Attribution lässt ihn sie zurückgeben und aufhören zu melden.
+    Der Report wird sofort ACKed, damit der Client nicht neu sendet.
+  * **Client.** Entfernt die gemeldete Waffe nicht mehr und meldet dieselbe Waffe erst nach
+    `weaponBaselineLimits.reportRepeatMs` (20 s) erneut. Diese Zahl muss die Server-Gnadenfrist
+    übertreffen; `test-legacy-detection-coverage.mjs` pinnt die Beziehung, nicht die Zahlen, sonst
+    beantwortet der Client ein nur langsames Urteil mit einem zweiten Report.
+  * **Bekannter, akzeptierter Kompromiss.** Auf einem Server ohne beobachtete Waffen-Geber (bisher
+    der ESX-Testserver) ist diese Lane **beratend**: gespawnte Waffen bannt sie dort nicht mehr —
+    weniger Recall statt Fehlbans. Die übrigen Waffenpfade (WeaponBlacklist client- und
+    serverseitig, Projektil-Carrier, Weapon-State-Widersprüche) bleiben unberührt. Auf gemischten
+    Servern (irgendeine Resource attribuiert, das Loadout-Framework nicht) bleibt ein Ban nach zehn
+    Sekunden möglich: gleiche Art wie vorher, nur später und mit der Chance auf eine verspätete
+    Attribution.
+  * **Offen.** Warum auf dem ESX-Testserver nie eine Client-Beobachtung von `GiveWeaponToPed` den
+    Server erreicht, ist ungeklärt (Live-Check mit dem fivem-test-Rig; verdächtig ist auch das
+    500-ms-Throttle pro (Aktion, Native), das Mehrwaffen-Loadouts zusammenfasst). Tests:
+    `scripts/test-weapon-arbitration.mjs` fährt den ausgelieferten Server-Code in einer echten Lua-VM
+    (Mutationen inklusive), aber kein FXServer.
+- **Held-Weapon-Abgleich: nur Warnung, nie Ban (Stand 2026-09-21).** `observeHeldWeaponClaim`
+  vergleicht die per `live_state` gemeldete Waffe (`GetSelectedPedWeapon`, dieselbe Native wie beim
+  Server) mit der OneSync-replizierten des Peds. Er läuft im 250-ms-`weaponHistory`-Sampler und damit
+  nur, solange `AntiSpoofedBullets` für den Spieler aktiv ist (Standard aus; bewusst kein neuer
+  Config-Key, additive Settings-Schlüssel sind der Vier-Stellen-Vertrag). Er hat keinen Zugang zu
+  `reportAndBanPlayer` — der Test scannt den Block darauf. Fehlende, alte (> 3,5 s) oder unlesbare
+  Claims und Fahrzeuge sind „kein Vergleich“, nie ein Mismatch; beide Seiten müssen drei Sekunden
+  stabil sein, der Unterschied sechs Sekunden ununterbrochen bestehen, und zehn Sekunden nach einer
+  Attribution (Waffe in Übergabe) wird ausgesetzt. Ergebnis ist höchstens eine Panel-Warnung pro
+  Spieler und zehn Minuten. Sichtbar wird damit nur ein Client, dessen Natives eine andere Waffe
+  melden, als OneSync sieht; unsichtbar bleiben eine Waffe, die niemand hält, und ein Client, der
+  nichts meldet. Auf Ban hochstufen erst mit Livedaten, dass Warnungen nur echte Träger treffen.
 - **Die Baseline-Latch wartet auf die serverseitig bestätigte Admission, nicht auf „Welt sieht
   ruhig aus".** `session_gate` trägt dafür ein eigenes Feld `admitted`; die kosmetische `phase`
   kann das nicht leisten, weil sie bei `WailsConnectionLogs == false` an beiden Sendestellen
@@ -1291,8 +1355,9 @@ deployed/getestet.
   angehoben wurde: zwei verpasste Beobachtungen (~3 s) liegen innerhalb ganz normaler Transienten
   (Weapon-Asset-Streaming, Holster-/Safezone-Script, und vor allem ein Downed-but-not-dead-
   Revive-Zustand, bei dem `IsPedDeadOrDying` false bleibt und der `not dead`-Guard nie greift).
-- **Ein abgebrochener Katalog-Walk trifft keine Entscheidung mehr über den Rest.** Beide
-  urteilenden Zweige `break`en aus dem Walk, womit `observedWeapons` nur noch ein Teilbild ist —
+- **Ein abgebrochener Katalog-Walk trifft keine Entscheidung mehr über den Rest.** Der urteilende
+  Blacklist-Zweig `break`t aus dem Walk (der Inventory-Zweig seit 2026-09-21 nicht mehr, er meldet
+  nur), womit `observedWeapons` nur noch ein Teilbild ist —
   und sowohl die Eviction als auch der einmalige Latch-Mark lesen es als „alles, was hier nicht
   drinsteht, ist nicht besessen". Am teuersten war das dort, wo dem `break` kein Kick folgt: ein
   abgelehnter Report (Bypass-Gruppe, Rate-Bucket, laufende Ban-Pipeline) bricht trotzdem ab, also
