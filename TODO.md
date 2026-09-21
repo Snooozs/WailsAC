@@ -170,11 +170,11 @@
       4. **Heleket-Testkauf** Ende zu Ende (Webhook → Lizenz → Ablauf) mit echten API-Keys und
          öffentlicher Callback-URL. Zahlung und Auszahlung führt der Owner selbst aus.
       5. `DISCORD_BOT_TOKEN`, Bot-Rechte und Support-Prozess prüfen.
-      6. **Globale Discord-Webhooks in Prod.** Alle neun `DISCORD_WEBHOOK_*`-Variablen sind in
-         `.env.production` leer oder fehlen (verifiziert 2026-09-20; die Compose-Warnungen bei jedem
-         Deploy kommen daher). Anti-Crack-Meldungen haben nur dieses eine Ziel
-         (`DISCORD_WEBHOOK_ANTI_CRACK`) und gehen damit derzeit an niemanden. Die Pro-Lizenz-Webhooks
-         der Kunden sind davon unberührt.
+      6. **Globale Discord-Webhooks in Prod — erledigt am 2026-09-21.** Alle neun
+         `DISCORD_WEBHOOK_*` stehen in `.env.production` und sind im `server`-Container mit gültigem
+         Format angekommen (vorher fehlten sie komplett, auch in allen Env-Sicherungen seit dem
+         13.08.). Offen ist nur ein echtes Test-Event pro Kanal; jedes Event sendet `@everyone`. Eine
+         Änderung an der Env greift nur per Container-Recreate, nicht per `restart`.
 
 ## Claudes Ideen
 
