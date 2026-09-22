@@ -560,6 +560,14 @@
       enqueueSend(message.data);
     } else if (message.type === 'secure_transport_control') {
       enqueueControl(() => decryptControl(message.data), 'control_failed');
+    } else if (message.type === 'secure_transport_liveness_challenge') {
+      // Plain echo, no crypto: this channel intentionally carries no secrets (see client.lua's
+      // comment above HEARTBEAT_KEY_REFILL_EVENT). It only proves the postMessage listener and the
+      // NUI callback fetch route are both still alive in this exact document; client.lua is the
+      // one that judges freshness/session binding on the way back in.
+      const nonce = message.data && message.data.nonce;
+      if (typeof nonce !== 'string' || nonce.length === 0 || nonce.length > 128) return;
+      nuiCallback('secure_transport_liveness_confirm', { nonce }).catch(() => {});
     }
   });
 

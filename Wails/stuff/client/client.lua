@@ -8705,6 +8705,79 @@ internalAddEventHandler(HEARTBEAT_READY_EVENT, function(token, successCount)
     end
 end)
 
+-- NUI liveness watchdog. Rides the C2S heartbeat's own 2s cadence instead of inventing a new
+-- interval (see "Ein Sample-Intervall ist nie allein änderbar"). ui.js holds no heartbeat secrets
+-- by design (see the comment above HEARTBEAT_KEY_REFILL_EVENT); this check therefore only proves
+-- that SendNUIMessage still reaches the actually-loaded document and that document still answers,
+-- bound to the already-proven browserCapability from the one-time bootstrap handshake above
+-- (issueTransportBrowserChallenge). It is NOT a cryptographic proof against a script that already
+-- runs inside that same loaded page (same accepted limit as every other client-side self-check in
+-- this file) - it catches a dead/frozen/replaced NUI process and a hook that blocks this specific
+-- message, not a same-page script that can already observe and answer the challenge honestly.
+--
+-- Armed: a confirmed miss streak calls reportTamper(), which lands in the same aggregate latch as
+-- every other tamper finding and flushes into the unconditional wails:nativeTampered ban path
+-- (flushTamperReport, no server-side threshold beyond "this event arrived"). missStrikes is
+-- therefore deliberately wider than the heartbeat's own retry budget: 5 consecutive misses on the
+-- 2s cadence is 10s of total NUI silence after at least one earlier confirm this session, giving a
+-- transient CEF/loading-screen stall real room before this becomes irreversible. Tighten only
+-- after live-server data shows 10s is still generous.
+local nuiLiveness = {
+    capability = nil,
+    pending = nil, -- { nonce = string }
+    nonceCounter = 0,
+    missStreak = 0,
+    everConfirmed = false,
+    missStrikes = 5,
+}
+
+internalRegisterNUICallback('secure_transport_liveness_confirm', function(data, cb)
+    local pending = nuiLiveness.pending
+    if Trusted.type(data) ~= 'table'
+        or transportBrowserReady ~= true
+        or Trusted.type(transportBrowserCapability) ~= 'string'
+        or data.browserCapability ~= transportBrowserCapability
+        or Trusted.type(pending) ~= 'table'
+        or data.nonce ~= pending.nonce
+    then
+        cb({ success = false, error = 'invalid_liveness_confirm' })
+        return
+    end
+    nuiLiveness.pending = nil
+    nuiLiveness.missStreak = 0
+    nuiLiveness.everConfirmed = true
+    cb({ success = true })
+end)
+
+threadRuntime.create(function()
+    while true do
+        Trusted.Citizen.Wait(HEARTBEAT_SEND_INTERVAL_MS)
+        if nuiLiveness.capability ~= transportBrowserCapability then
+            -- A fresh bootstrap handshake (first boot or NUI reload) already proved the roundtrip
+            -- once on its own; do not blame the new document for a challenge the old one never got.
+            nuiLiveness.capability = transportBrowserCapability
+            nuiLiveness.pending = nil
+            nuiLiveness.missStreak = 0
+        end
+        if transportBrowserReady == true and Trusted.type(transportBrowserCapability) == 'string' then
+            if Trusted.type(nuiLiveness.pending) == 'table' then
+                nuiLiveness.missStreak = nuiLiveness.missStreak + 1
+                if nuiLiveness.everConfirmed and nuiLiveness.missStreak == nuiLiveness.missStrikes then
+                    reportTamper('nui-liveness', 'confirm-timeout')
+                end
+            end
+            nuiLiveness.nonceCounter = nuiLiveness.nonceCounter + 1
+            local nonce = Trusted.tostring(transportEpoch) .. ':' .. Trusted.tostring(nuiLiveness.nonceCounter)
+            nuiLiveness.pending = { nonce = nonce }
+            internalSendNUIMessage({
+                type = 'secure_transport_liveness_challenge',
+                browserCapability = transportBrowserCapability,
+                data = { nonce = nonce },
+            })
+        end
+    end
+end)
+
 internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck)
 internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck, function(token, reportId)
     if not isAuthoritativeServerEvent('detection-report-ack') or token ~= sessionToken then return end

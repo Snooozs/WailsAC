@@ -78,6 +78,8 @@ const symbols = [
   "hasPedGotWeaponFn", "getAmmoInClipFn", "componentHudStatsFn", "componentDamageEnabled",
   "isPedAPlayerFn", "isEntityDeadFn", "getEntityCoordsFn",
   "resourceByIndexFn", "resourceStateFn",
+  // NUI liveness watchdog
+  "nuiLiveness",
 ];
 
 const problems = findProblems(lines, symbols);
