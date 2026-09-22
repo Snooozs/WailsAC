@@ -8224,6 +8224,35 @@ function WailsSessionSecurityPrivate.notifyGameplayBypassHolders(action, playerN
     end
 end
 
+-- Purely cosmetic ban-pipeline side effect: every OTHER connected player near the ban position sees
+-- a floating hologram over the (about to be dropped) banned player, regardless of bypass/ACE status
+-- - unlike notifyGameplayBypassHolders above, which is staff-only. Distance is filtered off each
+-- recipient's own server-autoritative OneSync position (Wails.GetTrustedPlayerState), never off
+-- anything a client claims about itself. Fire-and-forget: no acknowledgement, no retry, and a
+-- recipient whose control session is not ready or who is mid-ban just silently gets nothing.
+function WailsSessionSecurityPrivate.broadcastBanHologram(excludeSrc, position)
+    if type(position) ~= 'table'
+        or type(position.x) ~= 'number' or type(position.y) ~= 'number' or type(position.z) ~= 'number'
+    then
+        return
+    end
+    local radiusSq = 60.0 * 60.0
+    for _, playerId in ipairs(GetPlayers()) do
+        local recipient = tonumber(playerId)
+        if recipient and recipient ~= excludeSrc then
+            local recipientState = Wails.GetTrustedPlayerState(recipient)
+            if recipientState and recipientState.position then
+                local dx = recipientState.position.x - position.x
+                local dy = recipientState.position.y - position.y
+                local dz = recipientState.position.z - position.z
+                if (dx * dx + dy * dy + dz * dz) <= radiusSq then
+                    sendSecureControl(recipient, 'ban_hologram', { x = position.x, y = position.y, z = position.z })
+                end
+            end
+        end
+    end
+end
+
 --- Creates the per-player watchdog state. `src` is used to check whether this player's ped
 --- already exists: if it does, this is a resource-restart/reconnect-recovery call for someone who
 --- was already playing before our bookkeeping got wiped (playerJoining doesn't fire again for an
@@ -9637,6 +9666,15 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE, 'ban', 300)
     banIsolatedAt = GetGameTimer()
     WailsSessionSecurityPrivate.reviveRecentVictims(src)
+    -- Cosmetic only, never allowed to affect the ban itself: pcall-guarded and reads the
+    -- still-live trusted position at the exact isolation instant, before anything below can drop
+    -- or move the player.
+    do
+        local banPositionOk, banPositionState = pcall(Wails.GetTrustedPlayerState, src)
+        if banPositionOk and banPositionState and banPositionState.position then
+            pcall(WailsSessionSecurityPrivate.broadcastBanHologram, src, banPositionState.position)
+        end
+    end
     local enforcedImmediately = not gameplayProofEnabled
         or detectionType == 'AntiCheatTamper'
         or not banIsolation.active

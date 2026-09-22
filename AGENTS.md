@@ -441,6 +441,70 @@ Server→Client-Control-Session und wird lokal als `wails_ban_notify` gerendert.
 Bootstrap-/Heartbeat-Fehler erzeugen bewusst keine Moderationskarte. Die UI sitzt unten rechts,
 fährt seitlich ein, bleibt drei Sekunden sichtbar und nutzt eine auf acht Einträge begrenzte Queue.
 
+**Ban-Hologramm (Stand 2026-09-22, von Claude; kein Detection-Feature, rein kosmetischer
+Ban-Pipeline-Side-Effect, deshalb ohne Doppelbestätigung nach Regel Nr. 2 umgesetzt; nie auf einem
+FXServer gelaufen).** Adaptiert aus dem visuell abgenommenen Prototyp in
+`test/test_detections/[Not_Testet]/ban_hologram/`: schwebendes Wails-Logo + roter Text
+`[WAILS-AC]`/„This Player was banned by our anticheat system" über einem eingesunkenen
+Clown-Hologramm (`s_m_y_clown_01`, invincible/frozen/collision aus) mit zwei rotierenden Scan-Ringen,
+10s sichtbar, letzte 1,8s faden gemeinsam aus. Anders als `ban_notify` oben geht das an **alle**
+verbundenen Spieler in Reichweite, nicht nur an Bypass-Holder.
+- **Trigger/Position:** `reportAndBanPlayer` liest direkt nach `placePlayerInSoloSession(...)` per
+  `Wails.GetTrustedPlayerState(src)` die server-autoritative OneSync-Position im Isolations-Moment
+  (nicht client-reported) und ruft pcall-gewrappt `WailsSessionSecurityPrivate.broadcastBanHologram
+  (src, position)` auf — vollständig fire-and-forget, kann Timing/Evidence/Ban-Entscheidung nicht
+  beeinflussen.
+- **Broadcast:** `broadcastBanHologram` iteriert `GetPlayers()`, verwirft den gebannten Spieler
+  selbst, liest für jeden anderen ebenfalls dessen `Wails.GetTrustedPlayerState(...)`-Position und
+  sendet bei ≤60m Abstand (Quadratvergleich, kein `sqrt`) per bestehendem `sendSecureControl(...,
+  'ban_hologram', {x,y,z})` — neuer Message-Kind-Name über den vorhandenen verschlüsselten
+  Dynamic-Carrier, kein neues statisches Event, kein Rate-Bucket (gleiches Muster wie
+  `notifyGameplayBypassHolders`, seltenes reines Server-Push).
+- **Client:** `secureControlHandlers.ban_hologram` (NUI-Callback-Kontext) validiert nur NaN/Inf auf
+  x/y/z (dieselbe Regel wie `readTrustedPlayerState` serverseitig) und schreibt ausschließlich
+  `H.pendingPosition` — **keine** Native-Aufrufe. Grund: der NUI-Callback läuft in einer eigenen
+  Event-Handler-Coroutine, nicht in einem der über `threadRuntime.create` registrierten
+  Wails-Threads; `protectNative`s `native-exec-unisolated`-Check hätte jeden direkten
+  `CreatePed`/`DeleteEntity`-Aufruf von dort aus abgelehnt. Der einzige `threadRuntime.create`-Thread
+  des Features liest `H.pendingPosition` auf seinem nächsten Tick, löscht den alten Clown, setzt
+  `H.active` und spawnt den neuen — alles innerhalb derselben registrierten Coroutine, dadurch
+  race-frei (ein während des Model-Ladens eintreffendes zweites `ban_hologram` überschreibt
+  `H.pendingPosition` einfach erneut, der Thread verarbeitet es beim übernächsten Tick).
+- **Native-Exec-Guard beachtet:** `CreateRuntimeTxd`, `CreatePed`, `SetEntityInvincible`,
+  `SetEntityCollision`, `FreezeEntityPosition`, `SetEntityAlpha` und `DeleteEntity` stehen bereits in
+  `PROTECTED_EXEC_NATIVES` — jeder Aufruf ist ein **literaler** `privatePinnedNative('Name')(...)`
+  auf einer eigenen Zeile (nie `native()`s generischer Pcall-Wrapper, dessen zusätzlicher C-Frame den
+  Stack-Source-Gate scheitern ließe, und der dateiinhaltbasierte Call-Site-Check in
+  `isCallSiteValid`/`doesLineContainString` braucht den Namen als Klartext exakt auf der aufrufenden
+  Zeile — ein generischer `H.guarded(name, ...)`-Helfer wäre daran gescheitert, deshalb bewusst nicht
+  gebaut). Alle neuen Natives (auch die reinen Render-Aufrufe wie `DrawMarker`/`DrawSprite`/
+  `World3dToScreen2d`/Text-Natives) stehen zusätzlich in `PROTECTED_DYNAMIC_FUNCTION_NAMES` (reine
+  Array-Erweiterung, kostet keinen der knappen Top-Level-Locals).
+- **200-Locals-Falle real getroffen, nicht nur zitiert:** Der erste Entwurf (6 State- + 7
+  Funktions-Locals, alle in einem `do...end` block-gescoped) ließ einen echten fengari-Compile mit
+  `too many local variables (limit is 200) in main function` fehlschlagen — die Datei steht schon
+  vor dieser Änderung an der Grenze, ein `do...end` reicht allein nicht, wenn der umgebende Stand
+  bereits knapp ist. Fix nach AGENTS.md's eigenem Rezept: alles (Konstanten, mutable State, jeder
+  Helfer als `function H.name(...)`) auf EIN Feld-Table `H` hinter GENAU EINEM block-gescopten
+  Local. `Trusted.math.pi` fehlte zusätzlich im `Trusted`-Capture-Block und musste dort ergänzt
+  werden (von `scripts/test-wails-security.mjs` erzwungen: jede `Trusted.math.X`-Referenz im Chunk
+  muss einen Boot-Capture haben).
+- **Logo-Asset:** `Logos/wails_logo_transparent_weie_schrift.png` 1:1 nach
+  `Wails/stuff/client/wails-hologram.png` kopiert, als `files`-Eintrag in `fxmanifest.lua` — reines
+  Bild-Asset, nicht von Luraph angefasst. **Nicht** in `UPDATE_REQUIRED_FILES`/den signierten
+  Update-Bundle-Vertrag (`server.lua`) aufgenommen — bewusst außerhalb des mit dem User
+  abgestimmten Scopes gelassen. Folge: ein frischer Install/manuelles Redeploy bekommt die Datei,
+  eine bereits laufende Installation über den Boot-Self-Update-Pfad (`getUpdate`) **nicht** — dafür
+  müssten `UPDATE_REQUIRED_FILES` in `server.lua`, die Panel-seitige Bundle-Validierung
+  (`publishRelease`) und der Integritätsbericht synchron erweitert werden, das ist eine eigene,
+  hier nicht getroffene Entscheidung.
+- **Verifiziert:** `npm run test:security` (voller Lauf, alle Teilskripte grün) plus ein
+  eigenständiger fengari-`luaL_loadstring`-Compile beider Chunks. **Nicht verifiziert:** alles, was
+  nur ein echter FXServer zeigen kann — ob das Logo-Sprite/die Textur tatsächlich rendert, ob die
+  Clown-Ped-Sink-Optik wie im Prototyp aussieht, das 60m-Distanzgefühl in der Praxis, und ob der
+  Native-Exec-Guard sich unter echtem Luraph-Obfuskat identisch verhält wie im unobfuskierten
+  Quellstand (Regel Nr. 3 — nur statisch/fengari geprüft, kein Livetest).
+
 **Wails-Konsolenbefehle und Ban-IDs (2026-08-02):** `wails` ohne Argument ist identisch zu
 `wails help` und zeigt Resource-Version sowie `ban`, `unban`, `install` und `uninstall`. Die
 Antworten werden sowohl in die FXServer-Konsole geschrieben als auch über den authentifizierten

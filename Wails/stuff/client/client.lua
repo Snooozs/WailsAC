@@ -854,6 +854,12 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'SetResourceKvp', 'SetResourceKvpNoSync', 'SetResourceKvpInt', 'SetResourceKvpIntNoSync',
     'SetResourceKvpFloat', 'SetResourceKvpFloatNoSync', 'DeleteResourceKvp',
     'StartFindKvp', 'FindKvp', 'EndFindKvp',
+    -- Ban-hologram rendering (cosmetic only, see the secureControlHandlers.ban_hologram block).
+    'CreateRuntimeTxd', 'CreateRuntimeTextureFromImage', 'DrawSprite', 'World3dToScreen2d',
+    'SetTextScale', 'SetTextFont', 'SetTextProportional', 'SetTextColour', 'SetTextDropshadow',
+    'SetTextEdge', 'SetTextEntry', 'SetTextCentre', 'AddTextComponentString', 'DrawText', 'DrawMarker',
+    'CreatePed', 'SetEntityInvincible', 'SetBlockingOfNonTemporaryEvents', 'SetEntityCollision',
+    'FreezeEntityPosition', 'TaskStartScenarioInPlace', 'SetModelAsNoLongerNeeded', 'SetEntityAlpha',
 }
 local protectedDynamicFunctions = {}
 do
@@ -1034,6 +1040,7 @@ local Trusted = {
         max = nativeSnapshot.math.max,
         abs = nativeSnapshot.math.abs,
         huge = nativeSnapshot.math.huge,
+        pi = nativeSnapshot.math.pi,
         sin = nativeSnapshot.math.sin,
         cos = nativeSnapshot.math.cos,
         sqrt = nativeSnapshot.math.sqrt,
@@ -10714,6 +10721,182 @@ secureControlHandlers.vehicle_lock_result = function(data)
     end
     if Trusted.type(data.ok) ~= 'boolean' then return false, 'invalid_ok' end
     return true
+end
+
+-- Ban hologram: purely cosmetic ban-pipeline side effect (server.lua's broadcastBanHologram). A
+-- floating Wails logo + red ban text over a small clown hologram with two rotating scan rings, at
+-- the server-reported ban position, for every OTHER connected player near it. Adapted from the
+-- visually-approved prototype in test/test_detections/[Not_Testet]/ban_hologram/ - no detection
+-- logic, no ban decision, no client acknowledgement that could feed back into anything server-side.
+-- Everything (constants, mutable state, every helper) lives as fields on ONE table behind ONE
+-- block-scoped local: this file sits right at the 200-active-locals ceiling (see AGENTS.md), so
+-- even a handful of separate `local function` helpers here was enough to tip it over - measured,
+-- not guessed (a real fengari compile failed at 13 separate locals before this consolidation).
+do
+    local H = {
+        DURATION_MS = 10000,
+        FADE_OUT_MS = 1800,
+        active = nil, -- { x=, y=, z=, expiresAt=, clownPed=entity|nil }
+    }
+    H.CLOWN_MODEL = native('GetHashKey', 0, 's_m_y_clown_01')
+    -- CreateRuntimeTxd is on the native-exec guarded list (PROTECTED_EXEC_NATIVES): it must be a
+    -- literal privatePinnedNative('CreateRuntimeTxd') call on its own line, never routed through
+    -- native()'s generic pcall wrapper - that extra C frame fails the stack-source gate, and the
+    -- file-content call-site check below needs the literal name text on the exact calling line.
+    if Trusted.type(privatePinnedNative('CreateRuntimeTxd')) == 'function' then
+        H.txd = privatePinnedNative('CreateRuntimeTxd')('wails_ban_hologram')
+    end
+    H.texture = H.txd
+        and native('CreateRuntimeTextureFromImage', nil, H.txd, 'logo', 'stuff/client/wails-hologram.png')
+
+    function H.isFiniteCoordinate(value)
+        -- Same NaN/Inf guard readTrustedPlayerState uses server-side for the same kind of value.
+        return Trusted.type(value) == 'number' and value == value and Trusted.math.abs(value) < Trusted.math.huge
+    end
+
+    function H.worldToScreen(x, y, z)
+        -- Multi-return native: native()'s single-value wrapper would silently drop sx/sy, so this
+        -- goes through privatePinnedNative directly, same convention as the GetActiveScreenResolution
+        -- call further down.
+        local ok, onScreen, sx, sy = Trusted.pcall(privatePinnedNative('World3dToScreen2d'), x, y, z)
+        if not ok or onScreen ~= true then return nil end
+        return sx, sy
+    end
+
+    -- DeleteEntity/CreatePed/SetEntityInvincible/SetEntityCollision/FreezeEntityPosition/
+    -- SetEntityAlpha below are all on the same native-exec guarded list as CreateRuntimeTxd above -
+    -- every one of them is a literal privatePinnedNative('Name') call, never native().
+    function H.deleteClown()
+        local active = H.active
+        if active and active.clownPed and native('DoesEntityExist', false, active.clownPed) then
+            if Trusted.type(privatePinnedNative('DeleteEntity')) == 'function' then
+                privatePinnedNative('DeleteEntity')(active.clownPed)
+            end
+        end
+    end
+
+    function H.spawnClown(x, y, z)
+        native('RequestModel', nil, H.CLOWN_MODEL)
+        local attempts = 0
+        while not native('HasModelLoaded', false, H.CLOWN_MODEL) and attempts < 100 do
+            Trusted.Citizen.Wait(10)
+            attempts = attempts + 1
+        end
+        if not native('HasModelLoaded', false, H.CLOWN_MODEL) then return nil end
+        if Trusted.type(privatePinnedNative('CreatePed')) ~= 'function' then return nil end
+        -- No ped scale native exists (only objects/vehicles have one); sinking the ped into the
+        -- marker socket stands in for a "smaller" clown, same trick as the prototype.
+        local ped = privatePinnedNative('CreatePed')(4, H.CLOWN_MODEL, x, y, z - 1.4, 0.0, false, false)
+        if Trusted.type(ped) ~= 'number' or ped == 0 then return nil end
+        if Trusted.type(privatePinnedNative('SetEntityInvincible')) == 'function' then
+            privatePinnedNative('SetEntityInvincible')(ped, true)
+        end
+        native('SetBlockingOfNonTemporaryEvents', nil, ped, true)
+        if Trusted.type(privatePinnedNative('SetEntityCollision')) == 'function' then
+            privatePinnedNative('SetEntityCollision')(ped, false, false)
+        end
+        if Trusted.type(privatePinnedNative('FreezeEntityPosition')) == 'function' then
+            privatePinnedNative('FreezeEntityPosition')(ped, true)
+        end
+        native('TaskStartScenarioInPlace', nil, ped, 'WORLD_HUMAN_STAND_IMPATIENT', 0, true)
+        native('SetModelAsNoLongerNeeded', nil, H.CLOWN_MODEL)
+        return ped
+    end
+
+    function H.drawLogo(x, y, z, size, r, g, b, a)
+        if not H.texture then return end
+        local sx, sy = H.worldToScreen(x, y, z)
+        if not sx then return end
+        local resOk, resX, resY = Trusted.pcall(privatePinnedNative('GetActiveScreenResolution'))
+        if not resOk or Trusted.type(resX) ~= 'number' or Trusted.type(resY) ~= 'number' or resY == 0 then
+            return
+        end
+        native('DrawSprite', nil, 'wails_ban_hologram', 'logo', sx, sy, size, size * (resX / resY), 0.0, r, g, b, a)
+    end
+
+    function H.drawText3D(x, y, z, text, scale, r, g, b, a)
+        local sx, sy = H.worldToScreen(x, y, z)
+        if not sx then return end
+        native('SetTextScale', nil, scale, scale)
+        native('SetTextFont', nil, 4)
+        native('SetTextProportional', nil, true)
+        native('SetTextColour', nil, r, g, b, a)
+        native('SetTextDropshadow', nil, 0, 0, 0, 0, 255)
+        native('SetTextEdge', nil, 2, 0, 0, 0, 150)
+        native('SetTextEntry', nil, 'STRING')
+        native('SetTextCentre', nil, true)
+        native('AddTextComponentString', nil, text)
+        native('DrawText', nil, sx, sy)
+    end
+
+    -- Flat spinning disc for the traveling scan rings; rotate=true lets the engine spin it, no
+    -- manual angle math needed.
+    function H.drawRing(x, y, z, radius, r, g, b, a)
+        native('DrawMarker', nil, 1, x, y, z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            radius, radius, 0.06, r, g, b, a, false, true, 2, true, nil, nil, false)
+    end
+
+    -- The NUI-callback dispatch this handler runs on is its OWN event-handler coroutine, never one
+    -- of threadRuntime's registered Wails threads - protectNative's native-exec-unisolated check
+    -- would reject CreatePed/DeleteEntity/etc. called directly from here. So this only ever writes
+    -- a plain data field; the render thread below (which IS a registered thread) does the actual
+    -- delete-old/spawn-new work on its own next tick.
+    secureControlHandlers.ban_hologram = function(data)
+        if not H.isFiniteCoordinate(data.x) or not H.isFiniteCoordinate(data.y) or not H.isFiniteCoordinate(data.z) then
+            return false, 'invalid_position'
+        end
+        -- Single active slot, same as the prototype: a new ban_hologram message replaces whatever
+        -- is currently showing instead of stacking multiple hologram instances.
+        H.pendingPosition = { x = data.x, y = data.y, z = data.z }
+        return true
+    end
+
+    threadRuntime.create(function()
+        while true do
+            if H.pendingPosition then
+                local pos = H.pendingPosition
+                H.pendingPosition = nil
+                H.deleteClown()
+                local now = privatePinnedNative('GetGameTimer')()
+                H.active = { x = pos.x, y = pos.y, z = pos.z, expiresAt = now + H.DURATION_MS, clownPed = nil }
+                H.active.clownPed = H.spawnClown(pos.x, pos.y, pos.z)
+            end
+            if H.active then
+                Trusted.Citizen.Wait(0)
+                local now = privatePinnedNative('GetGameTimer')()
+                if now >= H.active.expiresAt then
+                    H.deleteClown()
+                    H.active = nil
+                else
+                    local x, y, z = H.active.x, H.active.y, H.active.z
+                    local remaining = H.active.expiresAt - now
+                    local fade = remaining < H.FADE_OUT_MS and (remaining / H.FADE_OUT_MS) or 1.0
+                    local clownAlpha = Trusted.math.floor(230 * fade)
+                    local baseZ = z - 0.9
+                    local beamHeight = 1.4
+                    local scanT1 = (now % 1400) / 1400
+                    local scanT2 = (scanT1 + 0.5) % 1.0
+                    local scanAlpha1 = Trusted.math.floor(Trusted.math.sin(scanT1 * Trusted.math.pi) * 180 * fade)
+                    local scanAlpha2 = Trusted.math.floor(Trusted.math.sin(scanT2 * Trusted.math.pi) * 180 * fade)
+                    H.drawRing(x, y, baseZ + scanT1 * beamHeight, 1.0, 120, 240, 255, scanAlpha1)
+                    H.drawRing(x, y, baseZ + scanT2 * beamHeight, 1.0, 120, 240, 255, scanAlpha2)
+                    if H.active.clownPed and native('DoesEntityExist', false, H.active.clownPed) then
+                        if Trusted.type(privatePinnedNative('SetEntityAlpha')) == 'function' then
+                            privatePinnedNative('SetEntityAlpha')(H.active.clownPed, clownAlpha, false)
+                        end
+                    end
+                    H.drawLogo(x, y, z + 1.75, 0.18, 80, 220, 255, Trusted.math.floor(235 * fade))
+                    H.drawText3D(x, y, z + 1.5, '[WAILS-AC]', 0.4, 255, 60, 60, Trusted.math.floor(235 * fade))
+                    H.drawText3D(
+                        x, y, z + 1.3, 'This Player was banned by our anticheat system',
+                        0.3, 210, 240, 255, Trusted.math.floor(220 * fade)
+                    )
+                end
+            else
+                Trusted.Citizen.Wait(400)
+            end
+        end
+    end)
 end
 
 -- ----------------------------------------------------------------------------
