@@ -1579,20 +1579,14 @@ deployed/getestet.
   Vier-Stellen-Vertrag-Änderung. Tests: `scripts/test-noclip-and-telemetry.mjs` (echte Lua-VM für
   `observeTelemetryDivergence`, strukturelle Regressionsanker für die übrigen drei), Teil von
   `npm run test:security`.
-  1. **Server-seitiger Akkumulator gegen langsames NoClip** (`server.lua`, `sampleMovement`-Block).
-     `verticalNoClipCandidate`/`horizontalNoClipCandidate` brauchen pro ~1s-Sample schon
-     `movementRate > 8` bzw. `> 12` m/s bei OneSync-`speed < 1.5` — wer bewusst langsamer (4-6 m/s)
-     durch Geometrie läuft, blieb unter beiden Schwellen, und das 10s-Strike-Fenster akkumulierte
-     nie, weil kein Einzelsample je zündete. `driftUnexplained` akkumuliert stattdessen die
-     Pro-Sample-Distanz, die weder von einem der beiden Kandidaten oben noch von
-     Speed≈Distanz-Übereinstimmung erklärt wird; jeder erklärte oder bereits erfasste Sample setzt
-     den Akkumulator auf 0 zurück, wächst also nur über einen anhaltenden Widerspruch. Auslöser:
-     `noClipDriftDistance > 15m` bei `noClipDriftMs` zwischen 3s und 15s (Obergrenze verhindert,
-     dass ein extrem langsames, potenziell legitimes Szenario — z.B. eine bewegte Plattform, auf der
-     `IsPedOnFoot` bleibt, ohne dass der Ped selbst Tempo macht — nach Minuten noch zuschlägt; dieser
-     Rand ist bewusst ungelöst, dieselbe strukturelle Lücke hat auch `verticalNoClipCandidate`/
-     `horizontalNoClipCandidate` schon). Teilt sich Grant-Gate (`movement`) und Reset-Verhalten mit
-     den bestehenden Kandidaten, eigener Strike-Key `noclip-drift` (2 Treffer/6s).
+  1. **Server-seitiger Akkumulator gegen langsames NoClip — entfernt (2026-09-22).** Bannte über
+     eine akkumulierte Pro-Sample-Distanz, die weder `verticalNoClipCandidate`/
+     `horizontalNoClipCandidate` noch Speed≈Distanz-Übereinstimmung erklärten. Produzierte trotz
+     eines Post-Incident-Fixes (10s Admission-Grace, siehe unten) einen zweiten bestätigten Fehlban
+     auf einem sauberen Spieler und wurde ersatzlos gestrichen statt erneut nachjustiert.
+     `noClipDriftDistance`/`noClipDriftMs`/`noClipDriftCandidate`/der Strike-Key `noclip-drift`
+     existieren nicht mehr. Die 10s-Admission-Grace (`noClipStableOnFoot`) bleibt bestehen — sie
+     gate weiterhin `verticalNoClipCandidate`/`horizontalNoClipCandidate`.
   2. **Client-seitiger Wall-Probe, „V16"** (`client.lua`, `noClipV1V15`-Zyklus). Alle 15 bisherigen
      Signaturen hängen an Kollisions-/Ragdoll-/Fall-Flags oder Envelope-Vergleichen — keine prüft,
      ob zwischen letzter validierter Position und jetzt überhaupt feste Geometrie lag. Ein Menü, das

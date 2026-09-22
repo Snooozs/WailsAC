@@ -17880,35 +17880,8 @@ end)
                                     and type(current.speed) == 'number'
                                     and distance > 10 and movementRate > 12 and current.speed < 1.5
                                     and math.abs(dz) <= 1.5
-                                -- Both candidates above need a single sample to already clear an
-                                -- 8-12 m/s rate. A deliberately slower creep through geometry (e.g.
-                                -- 4-6 m/s) never clears either gate, and the 10s strike window never
-                                -- accumulates because no single sample ever sets a strike. Accumulate
-                                -- the per-sample distance that OneSync speed does NOT account for
-                                -- instead of gating on one sample's rate: a sample that already trips
-                                -- a candidate above, or one where speed and displacement agree, resets
-                                -- the run, so this only grows across a sustained mismatch - never
-                                -- across ordinary movement followed by standing still.
-                                local driftUnexplained = noClipActive and noClipStableOnFoot
-                                    and type(current.speed) == 'number' and current.speed < 1.5
-                                    and distance > 0.3 and movementRate <= 12
-                                if driftUnexplained then
-                                    current.noClipDriftDistance =
-                                        (type(previous.noClipDriftDistance) == 'number' and previous.noClipDriftDistance or 0)
-                                        + distance
-                                    current.noClipDriftMs =
-                                        (type(previous.noClipDriftMs) == 'number' and previous.noClipDriftMs or 0)
-                                        + elapsedMs
-                                else
-                                    current.noClipDriftDistance = 0
-                                    current.noClipDriftMs = 0
-                                end
-                                local noClipDriftCandidate = noClipActive
-                                    and current.noClipDriftDistance > 15.0
-                                    and current.noClipDriftMs >= 3000 and current.noClipDriftMs <= 15000
                                 local movementCandidate = teleportCandidate or speedCandidate
                                     or verticalNoClipCandidate or horizontalNoClipCandidate
-                                    or noClipDriftCandidate
                                 -- Grants are one-shot capabilities for an actual protected action.
                                 -- Do not consume one on a baseline or clean sample before the
                                 -- framework's delayed client teleport has replicated to OneSync.
@@ -17916,8 +17889,6 @@ end)
                                     and WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
                                 if granted then
                                     serverMovementStrikes[src] = nil
-                                    current.noClipDriftDistance = 0
-                                    current.noClipDriftMs = 0
                                 elseif teleportCandidate then
                                     -- Only the Teleport lane may fall back to the bounded client
                                     -- movement witness. SpeedHack and NoClip keep the server-issued
@@ -17970,16 +17941,6 @@ end)
                                     end
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src]['noclip-horizontal'] = nil
-                                end
-                                if not granted and noClipDriftCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'noclip-drift', 2, 6000)
-                                    if confirmed then
-                                        ban(src, 'NoClip', ('Server confirmed sustained low-speed displacement %.1fm over %.1fs'):format(
-                                            current.noClipDriftDistance, current.noClipDriftMs / 1000
-                                        ))
-                                    end
-                                elseif not granted and serverMovementStrikes[src] then
-                                    serverMovementStrikes[src]['noclip-drift'] = nil
                                 end
                                 current.sampledAt = now
                                 trustedMovement[src] = current

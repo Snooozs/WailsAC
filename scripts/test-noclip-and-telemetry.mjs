@@ -13,45 +13,18 @@ function extract(source, start, end, label) {
   return source.slice(first, last + end.length);
 }
 
-// ---- Idea 1: server-side sustained low-speed NoClip drift accumulator ---------------------------
-assert.match(
-  server,
-  /local driftUnexplained = noClipActive and noClipStableOnFoot[\s\S]*?current\.speed < 1\.5[\s\S]*?distance > 0\.3 and movementRate <= 12/,
-  "the drift accumulator must only run below the existing single-sample rate gates (<=12 m/s)",
-);
-assert.match(
-  server,
-  /if driftUnexplained then[\s\S]*?current\.noClipDriftDistance =[\s\S]*?\+ distance[\s\S]*?else\s*current\.noClipDriftDistance = 0\s*current\.noClipDriftMs = 0\s*end/,
-  "an explained sample (already caught above, or speed\\/displacement agree) must reset the drift run to zero",
-);
-assert.match(
-  server,
-  /local noClipDriftCandidate = noClipActive[\s\S]*?current\.noClipDriftDistance > 15\.0[\s\S]*?current\.noClipDriftMs >= 3000 and current\.noClipDriftMs <= 15000/,
-  "the drift candidate must require both a minimum accumulated distance and a minimum/maximum accumulation time",
-);
-assert.match(
-  server,
-  /local movementCandidate = teleportCandidate or speedCandidate[\s\S]*?or noClipDriftCandidate/,
-  "the drift candidate must participate in the same action-grant gate as the other movement candidates",
-);
-assert.match(
-  server,
-  /if granted then\s*serverMovementStrikes\[src\] = nil\s*current\.noClipDriftDistance = 0\s*current\.noClipDriftMs = 0/,
-  "a consumed movement grant must also clear the drift accumulator, matching the existing strike-table reset",
-);
-assert.match(
-  server,
-  /if not granted and noClipDriftCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'noclip-drift', 2, 6000\)[\s\S]*?ban\(src, 'NoClip',/,
-  "the drift candidate must require a second confirming sample before banning, same pattern as the other NoClip strikes",
-);
+// ---- Idea 1: server-side sustained low-speed NoClip drift accumulator -----------------------------
+// Removed 2026-09-22: kept producing false bans on clean players (first "19.6m over 4.4s", patched
+// with a post-admission grace below; then "23.0m over 4.8s" on an already-settled player) and was
+// pulled entirely rather than tuned again. `noClipDriftDistance`/`noClipDriftMs`/
+// `noClipDriftCandidate`/the `noclip-drift` strike key no longer exist in server.lua.
+assert.doesNotMatch(server, /noClipDriftDistance|noClipDriftCandidate|noclip-drift/,
+  "the sustained low-speed drift accumulator was removed after repeated false bans - it must not come back");
 
-// ---- Post-incident fix: admission grace for the on-foot NoClip correlation ----------------------
-// A live false ban (2026-09-22, ban reason "Server confirmed sustained low-speed displacement
-// 19.6m over 4.4s") fired on a player who had only just spawned/loaded in and been teleported to
-// their start position once. The spawn/character-load sequence resolved over several sub-12m/s
-// samples while OneSync-replicated speed still read near zero, which is exactly the driftUnexplained
-// shape. Fixed by folding a 10s post-admission grace into noClipStableOnFoot, the single gate all
-// three OneSync on-foot candidates (vertical/horizontal/drift) already share.
+// ---- Admission grace for the on-foot NoClip correlation -----------------------------------------
+// The grace itself predates and outlives the drift accumulator above: it still gates the vertical/
+// horizontal OneSync on-foot candidates via noClipStableOnFoot, so it stays even though the drift
+// candidate that motivated it is gone.
 assert.match(
   server,
   /admittedAt = \{\},/,
@@ -75,7 +48,7 @@ assert.match(
 assert.match(
   server,
   /\) >= 3000\s*and pastAdmissionGrace/,
-  "the admission grace must be folded into noClipStableOnFoot itself, so it gates vertical/horizontal/drift together rather than needing a separate check at each of the three call sites",
+  "the admission grace must be folded into noClipStableOnFoot itself, so it gates vertical/horizontal together rather than needing a separate check at each call site",
 );
 
 // ---- Idea 2: client-side wall-probe (V16) -------------------------------------------------------
