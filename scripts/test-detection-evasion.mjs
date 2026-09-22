@@ -68,6 +68,11 @@ assert.match(server, /math\.min\(replicatedSpeed, 90\.0\) \* math\.min\(elapsed,
 assert.match(server, /distance > teleportAllowedDistance/);
 assert.match(
   server,
+  /distance > teleportAllowedDistance\s*and not \(fallVelocityObserved or descentVelocityInconclusive\)/,
+  "a confirmed or inconclusive descent must exclude the Teleport candidate, not just raise the SpeedHack ceiling",
+);
+assert.match(
+  server,
   /current\.speed > \(\(fallVelocityObserved[^]*or descentVelocityInconclusive\) and 60 or 15\)/,
 );
 
@@ -82,8 +87,14 @@ function movementFindings(sample) {
     50,
     Math.min(replicatedSpeed, 90) * Math.min(sample.elapsedSeconds, 2) + 25,
   );
-  if (sample.distance > teleportAllowedDistance) findings.push("teleport");
-  const speedCeiling = classifyVerticalDescent(sample) === "not-descending" ? 15 : 60;
+  const descentClass = classifyVerticalDescent(sample);
+  // GetEntitySpeed can still lag GetEntityCoords during a fall/dive, so replicatedSpeed alone is
+  // not trustworthy enough to bound the envelope - a confirmed or inconclusive descent is excluded
+  // outright instead of relying on the (possibly stale) speed clamp above.
+  if (sample.distance > teleportAllowedDistance && descentClass === "not-descending") {
+    findings.push("teleport");
+  }
+  const speedCeiling = descentClass === "not-descending" ? 15 : 60;
   if (sample.speed > speedCeiling && movementRate > 12) findings.push("speed");
   const noClipEligible = sample.vehicleStateKnown === true && sample.stableOnFootMs >= 3000;
   if (noClipEligible && movementRate > 8 && sample.speed < 1.5 && sample.dz > 1.5) {
@@ -133,6 +144,27 @@ assert.equal(
   movementFindings(freeFallSample).includes("teleport"),
   false,
   "a parachute/free-fall descent must not register as a teleport candidate",
+);
+// Reported live false ban: GetEntitySpeed lagged behind GetEntityCoords during a dive, so
+// replicatedSpeed stayed near zero while the ped actually covered 64m in one sample. The envelope
+// alone (floor 50m) could not absorb that; only the descent exclusion does.
+assert.equal(
+  movementFindings({
+    ...base, distance: 64, dz: -64, speed: 0.5, previousSpeed: 0.3,
+    verticalVelocity: -60, previousVerticalVelocity: -58,
+  }).includes("teleport"),
+  false,
+  "a confirmed fall with lagging replicated speed must not register as a teleport candidate",
+);
+// Same lag, but with stale/unavailable vertical velocity - the inconclusive-descent path must
+// exclude it too, not just a confirmed fall.
+assert.equal(
+  movementFindings({
+    ...base, distance: 64, dz: -64, speed: 0.5, previousSpeed: 0.3,
+    verticalVelocity: 0, previousVerticalVelocity: 0,
+  }).includes("teleport"),
+  false,
+  "an inconclusive descent with lagging replicated speed must not register as a teleport candidate",
 );
 // The same descent must not become a speed candidate either. Four consecutive samples confirm the
 // SpeedHack lane, and a parachute jump produces them in under five seconds, so the missing falling

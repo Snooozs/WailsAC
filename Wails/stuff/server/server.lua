@@ -12878,9 +12878,10 @@ end)
 -- Only the "Unattributed weapon appeared: <name>" reason is handled here. Every other
 -- AntiWeaponSpawner reason - and any unexpected shape of this one - keeps the existing path.
 WailsSessionSecurityPrivate.weaponArbitration = {
-    -- Sized against the slowest honest machine, not the fastest. Measured from the first report,
-    -- which itself trails the weapon by at least one client scan.
-    graceMs = 10000,
+    -- Measured from the first report, which itself trails the weapon by at least one client scan.
+    -- Lowered from 10000 to 5000 (2026-09-22, owner-authorized after risk disclosure): a legitimate
+    -- attribution round-trip that takes longer than this now loses the race and gets banned.
+    graceMs = 5000,
     tickMs = 1000,
     -- One pending entry per distinct weapon. A player who produces more than this is not a latency
     -- artefact, so the overflow report is judged immediately instead of being queued.
@@ -17795,15 +17796,29 @@ end)
                                 local dz = current.position.z - previous.position.z
                                 local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
                                 local movementRate = distance / elapsed
+                                local descending = dz < -1.5
+                                local fallVelocityObserved = descending
+                                    and ((type(current.verticalVelocity) == 'number'
+                                            and current.verticalVelocity < -1.5)
+                                        or (type(previous.verticalVelocity) == 'number'
+                                            and previous.verticalVelocity < -1.5))
+                                local descentVelocityInconclusive = descending and not fallVelocityObserved
                                 -- A fixed 50m threshold had no time or physics component at all,
                                 -- so ordinary free fall qualified: a falling ped keeps status
                                 -- ON_FOOT and covers 50-60m per one second sample, which reached
                                 -- the two-strike threshold without any teleport. Judge the
                                 -- displacement against what the replicated velocity could actually
                                 -- have produced instead. Both speeds come from OneSync, never from
-                                -- client telemetry. The clamp bounds how far a spoofed replicated
-                                -- speed can stretch its own envelope, and a speed high enough to
-                                -- matter there is itself adjudicated by the SpeedHack lane below.
+                                -- client telemetry.
+                                -- The clamp alone was not enough: GetEntitySpeed can still lag behind
+                                -- GetEntityCoords during a fall/dive (same OneSync desync noted on
+                                -- verticalVelocity above), so a confirmed or inconclusive descent -
+                                -- including the moment a ped plunges into water, before IsPedSwimming
+                                -- has replicated and status is still ON_FOOT - is excluded outright
+                                -- instead of trusting the lagging speed clamp to cover it. Actual
+                                -- swimming never reaches this branch at all: it requires
+                                -- current.status == 'ON_FOOT' for both samples above, and
+                                -- IsPedSwimming flips status to SWIMMING and resets the baseline.
                                 local replicatedSpeed = math.max(
                                     type(previous.speed) == 'number'
                                         and math.abs(previous.speed) or 0.0,
@@ -17816,13 +17831,7 @@ end)
                                 )
                                 local teleportCandidate = teleportActive
                                     and distance > teleportAllowedDistance
-                                local descending = dz < -1.5
-                                local fallVelocityObserved = descending
-                                    and ((type(current.verticalVelocity) == 'number'
-                                            and current.verticalVelocity < -1.5)
-                                        or (type(previous.verticalVelocity) == 'number'
-                                            and previous.verticalVelocity < -1.5))
-                                local descentVelocityInconclusive = descending and not fallVelocityObserved
+                                    and not (fallVelocityObserved or descentVelocityInconclusive)
                                 -- Gravity inflates scalar speed with no hack involved: a falling ped
                                 -- keeps status ON_FOOT and reaches terminal velocity, so every sample
                                 -- of a parachute jump cleared the on-foot ceiling and the four strike
