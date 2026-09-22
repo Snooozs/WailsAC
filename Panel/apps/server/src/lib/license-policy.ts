@@ -5,6 +5,7 @@ import {
 } from "@wails/types";
 
 import { publishDownstreamWakeupRequired } from "../realtime/hub.js";
+import { invalidateLicensePermission } from "./permission-cache.js";
 
 /** Applies a License-row mutation and, when it changes runtime policy, increments the revision in
  * the exact same atomic SQL UPDATE. Concurrent writers therefore receive distinct, ordered
@@ -14,7 +15,7 @@ export async function updateLicenseWithPolicyRevision(
   data: Prisma.LicenseUpdateInput,
   policyChanged: boolean
 ): Promise<DbLicense> {
-  return db.license.update({
+  const updated = await db.license.update({
     where: { id: licenseId },
     data: policyChanged
       ? {
@@ -23,6 +24,8 @@ export async function updateLicenseWithPolicyRevision(
         }
       : data,
   });
+  invalidateLicensePermission(licenseId);
+  return updated;
 }
 
 export function licensePolicySnapshot(license: DbLicense): LicensePolicySnapshot {

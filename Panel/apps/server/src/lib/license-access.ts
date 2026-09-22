@@ -1,15 +1,22 @@
 import { db, type Prisma } from "@wails/database";
 import { hasPermission, type Permission } from "@wails/types";
 import type { Request } from "express";
+import {
+  getCachedDiscordIds,
+  getCachedLicensePermission,
+  LICENSE_PERMISSION_TTL_MS,
+} from "./permission-cache.js";
 
 type LicenseUser = Pick<NonNullable<Request["user"]>, "id" | "isAdmin">;
 
 async function resolveDiscordIds(userId: string): Promise<string[]> {
-  const accounts = await db.account.findMany({
-    where: { userId, providerId: "discord" },
-    select: { accountId: true },
+  return getCachedDiscordIds(userId, async () => {
+    const accounts = await db.account.findMany({
+      where: { userId, providerId: "discord" },
+      select: { accountId: true },
+    });
+    return accounts.map((account) => account.accountId);
   });
-  return accounts.map((account) => account.accountId);
 }
 
 function permanentLicenseWhere(userId: string, discordIds: string[]): Prisma.LicenseWhereInput {
@@ -38,6 +45,14 @@ function temporaryAdminAccessWhere(
       },
     },
   };
+}
+
+/** Caps a cache TTL at how much longer a temporary access window has left, so a grant that was
+ * about to expire can never be served from cache past its real `expiresAt`. Owner/member access
+ * never depends on this window, so callers only need this for the admin-only temporary branch. */
+function ttlForTemporaryAccess(expiresAt: Date | undefined): number {
+  if (!expiresAt) return LICENSE_PERMISSION_TTL_MS;
+  return Math.min(LICENSE_PERMISSION_TTL_MS, Math.max(0, expiresAt.getTime() - Date.now()));
 }
 
 /** Scope granted by ownership or explicit membership only. Platform-admin status is irrelevant. */
@@ -77,9 +92,26 @@ export async function hasActiveAccessibleLicense(user: LicenseUser): Promise<boo
 
 /** Returns a license only when it is in the requesting user's regular dashboard scope. */
 export async function getOwnedLicense(licenseId: string, user: NonNullable<Request["user"]>) {
-  return db.license.findFirst({
-    where: { id: licenseId, ...(await getAccessibleLicenseWhere(user)) },
-  });
+  return getCachedLicensePermission(
+    `${user.id}:${licenseId}:OWNED`,
+    async () => {
+      return db.license.findFirst({
+        where: { id: licenseId, ...(await getAccessibleLicenseWhere(user)) },
+        include: {
+          // Only used to cap this cache entry's TTL below - empty for anyone whose access
+          // doesn't depend on a temporary window (owner, permanent member, no active grant).
+          temporaryServerAccesses: {
+            where: { userId: user.id, expiresAt: { gt: new Date() } },
+            select: { expiresAt: true },
+          },
+        },
+      });
+    },
+    (license) => {
+      if (!license || license.ownerId === user.id) return LICENSE_PERMISSION_TTL_MS;
+      return ttlForTemporaryAccess(license.temporaryServerAccesses[0]?.expiresAt);
+    }
+  );
 }
 
 /** Privileged server-control operations are owner-only, except for a platform admin holding an
@@ -134,42 +166,51 @@ export async function getLicenseForPermission(
   user: NonNullable<Request["user"]>,
   permission: Permission | "ANY",
 ) {
-  const now = new Date();
-  const discordIds = await resolveDiscordIds(user.id);
-  const permanent = permanentLicenseWhere(user.id, discordIds);
-  const temporary = temporaryAdminAccessWhere(user, now);
-  const memberWhere = {
-    OR: [
-      { userId: user.id },
-      ...(discordIds.length > 0 ? [{ discordId: { in: discordIds } }] : []),
-    ],
-  };
+  return getCachedLicensePermission(
+    `${user.id}:${licenseId}:${permission}`,
+    async () => {
+      const now = new Date();
+      const discordIds = await resolveDiscordIds(user.id);
+      const permanent = permanentLicenseWhere(user.id, discordIds);
+      const temporary = temporaryAdminAccessWhere(user, now);
+      const memberWhere = {
+        OR: [
+          { userId: user.id },
+          ...(discordIds.length > 0 ? [{ discordId: { in: discordIds } }] : []),
+        ],
+      };
 
-  const license = await db.license.findFirst({
-    where: {
-      id: licenseId,
-      ...(temporary ? { OR: [permanent, temporary] } : permanent),
-    },
-    include: {
-      members: {
-        where: memberWhere,
-        select: { permissions: true },
-      },
-      temporaryServerAccesses: {
+      const license = await db.license.findFirst({
         where: {
-          userId: user.id,
-          expiresAt: { gt: now },
-          user: { isAdmin: true, isBanned: false },
+          id: licenseId,
+          ...(temporary ? { OR: [permanent, temporary] } : permanent),
         },
-        select: { id: true },
-      },
+        include: {
+          members: {
+            where: memberWhere,
+            select: { permissions: true },
+          },
+          temporaryServerAccesses: {
+            where: {
+              userId: user.id,
+              expiresAt: { gt: now },
+              user: { isAdmin: true, isBanned: false },
+            },
+            select: { id: true, expiresAt: true },
+          },
+        },
+      });
+      if (!license) return null;
+      if (license.ownerId === user.id) return license;
+      if (user.isAdmin && license.temporaryServerAccesses.length > 0) return license;
+      if (!hasPermission(license.members[0]?.permissions ?? [], permission)) return null;
+      return license;
     },
-  });
-  if (!license) return null;
-  if (license.ownerId === user.id) return license;
-  if (user.isAdmin && license.temporaryServerAccesses.length > 0) return license;
-  if (!hasPermission(license.members[0]?.permissions ?? [], permission)) return null;
-  return license;
+    (license) => {
+      if (!license || license.ownerId === user.id) return LICENSE_PERMISSION_TTL_MS;
+      return ttlForTemporaryAccess(license.temporaryServerAccesses[0]?.expiresAt);
+    }
+  );
 }
 
 /** Detail-visibility tier for a license already returned by getLicenseForPermission. */

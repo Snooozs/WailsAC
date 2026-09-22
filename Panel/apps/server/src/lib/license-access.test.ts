@@ -20,6 +20,7 @@ import {
   getRealtimeLicenseAccess,
   hasActiveAccessibleLicense,
 } from "./license-access.js";
+import { resetPermissionCaches } from "./permission-cache.js";
 
 const member = {
   id: "member-1",
@@ -28,6 +29,7 @@ const member = {
 
 describe("realtime license access snapshots", () => {
   beforeEach(() => {
+    resetPermissionCaches();
     vi.clearAllMocks();
     dbMock.account.findMany.mockResolvedValue([]);
     dbMock.user.findUnique.mockResolvedValue({ isAdmin: false, isBanned: false });
@@ -222,5 +224,70 @@ describe("realtime license access snapshots", () => {
     await expect(hasActiveAccessibleLicense({ id: "admin-1", isAdmin: true }))
       .resolves.toBe(true);
     expect(dbMock.license.findFirst).not.toHaveBeenCalled();
+  });
+
+  it("caches getOwnedLicense and invalidates correctly", async () => {
+    dbMock.license.findFirst.mockResolvedValue({ id: "license-1", ownerId: "member-1" });
+    const user = { id: "member-1", isAdmin: false } as never;
+
+    const res1 = await getOwnedLicense("license-1", user);
+    expect(res1).toEqual({ id: "license-1", ownerId: "member-1" });
+
+    const res2 = await getOwnedLicense("license-1", user);
+    expect(res2).toEqual({ id: "license-1", ownerId: "member-1" });
+
+    // DB query only executed once due to cache
+    expect(dbMock.license.findFirst).toHaveBeenCalledTimes(1);
+
+    const { invalidateLicensePermission } = await import("./permission-cache.js");
+    invalidateLicensePermission("license-1");
+
+    const res3 = await getOwnedLicense("license-1", user);
+    expect(res3).toEqual({ id: "license-1", ownerId: "member-1" });
+    expect(dbMock.license.findFirst).toHaveBeenCalledTimes(2);
+  });
+
+  it("caches getLicenseForPermission and collapses parallel queries", async () => {
+    dbMock.license.findFirst.mockResolvedValue({
+      id: "license-1",
+      ownerId: "member-1",
+      members: [{ permissions: ["MANAGE_BANS"] }],
+      temporaryServerAccesses: [],
+    });
+    const user = { id: "member-1", isAdmin: false } as never;
+
+    const [p1, p2] = await Promise.all([
+      getLicenseForPermission("license-1", user, "MANAGE_BANS"),
+      getLicenseForPermission("license-1", user, "MANAGE_BANS"),
+    ]);
+    expect(p1).toBeTruthy();
+    expect(p2).toBeTruthy();
+
+    expect(dbMock.license.findFirst).toHaveBeenCalledTimes(1);
+  });
+
+  it("expires a temporary-access grant from cache no later than its own expiresAt", async () => {
+    vi.useFakeTimers();
+    try {
+      const expiresAt = new Date(Date.now() + 2000);
+      dbMock.license.findFirst.mockResolvedValue({
+        id: "license-1",
+        ownerId: "owner-1",
+        members: [],
+        temporaryServerAccesses: [{ id: "temp-1", expiresAt }],
+      });
+      const admin = { id: "admin-1", isAdmin: true } as never;
+
+      await getLicenseForPermission("license-1", admin, "VIEW_LOGS");
+      expect(dbMock.license.findFirst).toHaveBeenCalledTimes(1);
+
+      // Still well inside the normal 15s TTL, but past the grant's own expiresAt.
+      vi.advanceTimersByTime(2001);
+
+      await getLicenseForPermission("license-1", admin, "VIEW_LOGS");
+      expect(dbMock.license.findFirst).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

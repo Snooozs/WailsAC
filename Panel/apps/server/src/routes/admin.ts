@@ -22,6 +22,10 @@ import {
 } from "../serialize.js";
 import { getSystemMetrics } from "../lib/system-metrics.js";
 import { getAccessibleLicenseWhere, getOwnedLicense } from "../lib/license-access.js";
+import {
+  invalidateLicensePermission,
+  invalidateUserSecurity,
+} from "../lib/permission-cache.js";
 import { isUpdateSigningConfigured, signUpdateBundle } from "../lib/update-signing.js";
 import { findUnobfuscatedLuaFiles } from "../lib/release-obfuscation.js";
 import {
@@ -29,7 +33,7 @@ import {
   publishDownstreamEventRequired,
 } from "../realtime/hub.js";
 import { decryptDevLogBatch, isDevLogDecryptionConfigured } from "../lib/devlog-crypto.js";
-import { computeHealthStatus } from "../lib/health-status.js";
+import { computeHealthStatuses } from "../lib/health-status.js";
 import {
   matchesLivePlayerTarget,
   resolveLivePlayerTarget,
@@ -85,24 +89,29 @@ adminRouter.get("/admin/server-health", async (req, res) => {
   const latest = latestWailsVersion(releases);
   const latestVersion = latest?.version ?? null;
 
-  const servers = await Promise.all(
-    infos.map(async (info) => {
-      const checks = (info.health as Record<string, boolean> | null) ?? {};
-      return {
-        licenseId: info.licenseId,
-        serverName: info.license.serverName,
-        version: info.version,
-        onLatest: info.version === latestVersion,
-        checks,
-        allPassed: Object.values(checks).every(Boolean),
-        // Combined status (2026-07-24): also factors in recent devlog severityCounts - see
-        // lib/health-status.ts. Never decrypts anything, only uses the plain severity counts.
-        status: await computeHealthStatus(info.licenseId, checks),
-        playerCount: info.playerCount,
-        lastActiveAt: (info.lastActiveAt ?? info.updatedAt).toISOString(),
-      };
-    })
-  );
+  const infoChecks = infos.map((info) => ({
+    licenseId: info.licenseId,
+    checks: (info.health as Record<string, boolean> | null) ?? {},
+  }));
+  // Combined status (2026-07-24): also factors in recent devlog severityCounts - see
+  // lib/health-status.ts. Never decrypts anything, only uses the plain severity counts. One
+  // query for every server here instead of one per server (see computeHealthStatuses).
+  const statuses = await computeHealthStatuses(infoChecks);
+
+  const servers = infos.map((info) => {
+    const checks = (info.health as Record<string, boolean> | null) ?? {};
+    return {
+      licenseId: info.licenseId,
+      serverName: info.license.serverName,
+      version: info.version,
+      onLatest: info.version === latestVersion,
+      checks,
+      allPassed: Object.values(checks).every(Boolean),
+      status: statuses.get(info.licenseId)!,
+      playerCount: info.playerCount,
+      lastActiveAt: (info.lastActiveAt ?? info.updatedAt).toISOString(),
+    };
+  });
 
   const total = servers.length;
   const onLatest = servers.filter((s) => s.onLatest).length;
@@ -780,6 +789,7 @@ adminRouter.patch("/admin/users/:id/toggle-ban", async (req, res) => {
     ...(banning ? [db.session.deleteMany({ where: { userId: user.id } })] : []),
     ...(banning ? [db.temporaryServerAccess.deleteMany({ where: { userId: user.id } })] : []),
   ]);
+  invalidateUserSecurity(user.id);
   res.status(204).end();
 });
 
@@ -793,6 +803,7 @@ adminRouter.patch("/admin/users/:id/toggle-admin", async (req, res) => {
     ...(!promoting ? [db.session.deleteMany({ where: { userId: user.id } })] : []),
     ...(!promoting ? [db.temporaryServerAccess.deleteMany({ where: { userId: user.id } })] : []),
   ]);
+  invalidateUserSecurity(user.id);
   res.status(204).end();
 });
 
@@ -809,6 +820,7 @@ adminRouter.delete("/admin/users/:id", async (req, res) => {
   if (ownedLicenseCount > 0) return res.status(409).json({ error: "user_has_licenses" });
 
   await db.user.delete({ where: { id: user.id } });
+  invalidateUserSecurity(user.id);
   res.status(204).end();
 });
 
@@ -842,6 +854,7 @@ adminRouter.patch("/admin/licenses/:id/toggle-ban", async (req, res) => {
     where: { id: license.id },
     data: { isBanned: banning, banReason: banning ? parsed.data.banReason! : null },
   });
+  invalidateLicensePermission(license.id);
   // A currently-open ingress WebSocket was authenticated before the ban and is never re-checked
   // against the DB afterward (see apps/ingress-api/src/ws.ts) - without this it would keep running
   // right through the ban until it happened to disconnect on its own.
@@ -862,6 +875,7 @@ adminRouter.delete("/admin/licenses/:id", async (req, res) => {
     return res.status(409).json({ error: "server_has_history", playerCount, banCount });
   }
   await db.license.delete({ where: { id: license.id } });
+  invalidateLicensePermission(license.id);
   res.status(204).end();
 });
 
@@ -880,6 +894,7 @@ adminRouter.post("/admin/licenses/:id/reset-ip", async (req, res) => {
       },
     }),
   ]);
+  invalidateLicensePermission(license.id);
   // Same reasoning as toggle-ban above: an already-open session was authenticated against the old
   // pinned IP and is never re-checked afterward.
   if (license.serverIp) {
@@ -913,6 +928,7 @@ adminRouter.post("/admin/licenses/:id/modify-duration", async (req, res) => {
     // pick a concrete new expiry via "add" afterwards instead of us guessing one.
     if (action === "remove") return res.status(400).json({ error: "cannot_remove_lifetime" });
     await db.license.update({ where: { id: license.id }, data: { expiresAt: null, licenseType: "LIFETIME" } });
+    invalidateLicensePermission(license.id);
     return res.status(204).end();
   }
 
@@ -925,6 +941,7 @@ adminRouter.post("/admin/licenses/:id/modify-duration", async (req, res) => {
   const newExpiresAt = new Date(base.getTime() + deltaMs);
 
   await db.license.update({ where: { id: license.id }, data: { expiresAt: newExpiresAt } });
+  invalidateLicensePermission(license.id);
   res.status(204).end();
 });
 

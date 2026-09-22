@@ -87,12 +87,25 @@ systemctl list-timers wails-prune-releases.timer
 /usr/local/sbin/wails-prune-releases.sh --dry-run
 ```
 
-Docker's build cache is the other half of the problem and is not covered by the timer - it reached
-28 GB on the same host. Reclaim it manually after a few deploys; it only costs build time:
+Docker's build cache and old `wails-panel-*` image tags (`before-<sha>`, `rollback-<sha>`,
+`deploy-<sha>`, ... - every build the deploy flow leaves around for manual rollback) were the other
+half of the problem: 27 GB of orphaned build cache plus dozens of image tags going back six weeks
+had pushed the same 79 GB disk to 85% by 2026-09-22, even after release-directory pruning was
+already running daily. `scripts/prune-docker-images.sh` clears the build cache and dangling images
+outright (never backs a running container, only costs a future build recomputing layers) and keeps
+`:latest` plus the two newest other tags per `wails-panel-*` repository, same retention shape as
+`prune-releases.sh`. Installed at `/usr/local/sbin/wails-prune-docker-images.sh`, runs daily via
+`wails-prune-docker-images.timer` (offset to 03:30 so it doesn't land on the same second as the
+release-prune's midnight run); `--dry-run` prints the plan without deleting.
 
 ```bash
-docker builder prune -f
+systemctl list-timers wails-prune-docker-images.timer
+/usr/local/sbin/wails-prune-docker-images.sh --dry-run
 ```
+
+Note: this host's Docker uses the containerd image store, so image/build-cache data lives under
+`/var/lib/containerd`, not the classic `/var/lib/docker/overlay2` - `du` on `/var/lib/docker` alone
+will badly undercount it. Trust `docker system df` for the real picture.
 
 Never commit or print `.env.production`; it contains production credentials and
 signing material.

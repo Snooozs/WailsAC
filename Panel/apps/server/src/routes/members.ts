@@ -5,6 +5,7 @@ import {
   getLicenseForExplicitPlatformAdminMembership,
   getLicenseForOwnerOrPlatformAdmin,
 } from "../lib/license-access.js";
+import { invalidateLicensePermission } from "../lib/permission-cache.js";
 import { lookupDiscordGuildUser, lookupDiscordUser, type DiscordUserPreview } from "../lib/discord.js";
 import { serializeMember } from "../serialize.js";
 
@@ -185,6 +186,7 @@ membersRouter.post("/licenses/:id/members", async (req, res) => {
       permissions: parsed.data.permissions as DbPermission[],
     },
   });
+  invalidateLicensePermission(license.id, discordAccount?.userId ?? undefined);
   res.status(201).json(serializeMember(member));
 });
 
@@ -203,6 +205,7 @@ membersRouter.patch("/members/:id", async (req, res) => {
     where: { id: member.id },
     data: { permissions: parsed.data.permissions as DbPermission[] },
   });
+  invalidateLicensePermission(member.licenseId, member.userId ?? undefined);
   res.json(serializeMember(updated));
 });
 
@@ -212,5 +215,6 @@ membersRouter.delete("/members/:id", async (req, res) => {
   const license = await getLicenseForMembershipManagement(member.licenseId, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
   await db.member.delete({ where: { id: member.id } });
+  invalidateLicensePermission(member.licenseId, member.userId ?? undefined);
   res.status(204).end();
 });

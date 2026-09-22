@@ -11,6 +11,7 @@ vi.mock("../auth.js", () => ({ auth: { api: { getSession: getSessionMock } } }))
 vi.mock("@wails/database", () => ({ db: dbMock }));
 
 import { requireAuth } from "./require-auth.js";
+import { resetPermissionCaches } from "../lib/permission-cache.js";
 
 let server: Server | null = null;
 
@@ -35,6 +36,7 @@ async function startServer(): Promise<string> {
 
 describe("authoritative session security flags", () => {
   beforeEach(() => {
+    resetPermissionCaches();
     vi.clearAllMocks();
     getSessionMock.mockResolvedValue({ user: { id: "user-1", isAdmin: true } });
     dbMock.user.findUnique.mockResolvedValue({
@@ -63,5 +65,24 @@ describe("authoritative session security flags", () => {
     const response = await fetch(`${await startServer()}/whoami`);
     expect(response.status).toBe(403);
     await expect(response.json()).resolves.toEqual({ error: "account_banned" });
+  });
+
+  it("caches user security state across multiple requests and re-queries after invalidation", async () => {
+    const url = `${await startServer()}/whoami`;
+    const res1 = await fetch(url);
+    expect(res1.status).toBe(200);
+    const res2 = await fetch(url);
+    expect(res2.status).toBe(200);
+
+    // Only one DB query was made despite two requests
+    expect(dbMock.user.findUnique).toHaveBeenCalledTimes(1);
+
+    // After invalidation, a new DB query is made
+    const { invalidateUserSecurity } = await import("../lib/permission-cache.js");
+    invalidateUserSecurity("user-1");
+
+    const res3 = await fetch(url);
+    expect(res3.status).toBe(200);
+    expect(dbMock.user.findUnique).toHaveBeenCalledTimes(2);
   });
 });

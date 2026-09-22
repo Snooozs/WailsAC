@@ -1,6 +1,7 @@
 import type { NextFunction, Request, Response } from "express";
 import { db } from "@wails/database";
 import { auth } from "../auth.js";
+import { getCachedUserSecurity } from "../lib/permission-cache.js";
 
 declare module "express-serve-static-core" {
   interface Request {
@@ -23,12 +24,14 @@ export async function requireAuth(req: Request, res: Response, next: NextFunctio
     res.status(401).json({ error: "unauthorized" });
     return;
   }
-  // Never trust role/ban flags cached in an existing session cookie. This DB read is the
-  // authoritative security state, so demotion and bans take effect on the next request.
-  const user = await db.user.findUnique({
-    where: { id: session.user.id },
-    select: { id: true, username: true, email: true, isAdmin: true, isBanned: true },
-  });
+  // Short-lived in-memory caching (15s) collapses concurrent requests on page navigation
+  // while keeping demotions/bans reactive and explicitly invalidated on admin actions.
+  const user = await getCachedUserSecurity(session.user.id, () =>
+    db.user.findUnique({
+      where: { id: session.user.id },
+      select: { id: true, username: true, email: true, isAdmin: true, isBanned: true },
+    })
+  );
   if (!user) {
     res.status(401).json({ error: "unauthorized" });
     return;

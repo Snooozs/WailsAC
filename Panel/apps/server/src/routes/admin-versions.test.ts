@@ -35,7 +35,7 @@ vi.mock("../lib/devlog-crypto.js", () => ({
   decryptDevLogBatch: vi.fn(),
   isDevLogDecryptionConfigured: vi.fn(),
 }));
-vi.mock("../lib/health-status.js", () => ({ computeHealthStatus: vi.fn() }));
+vi.mock("../lib/health-status.js", () => ({ computeHealthStatus: vi.fn(), computeHealthStatuses: vi.fn() }));
 vi.mock("../lib/live-player-target.js", () => ({
   matchesLivePlayerTarget: vi.fn(),
   resolveLivePlayerTarget: vi.fn(),

@@ -2,6 +2,7 @@ import { Router, type Request } from "express";
 import { z } from "zod";
 import { db } from "@wails/database";
 import { getPermanentAccessibleLicenseWhere } from "../lib/license-access.js";
+import { invalidateLicensePermission } from "../lib/permission-cache.js";
 
 export const adminAccessRouter = Router({ caseSensitive: true });
 
@@ -64,6 +65,7 @@ adminAccessRouter.post("/admin/licenses/:id/temporary-access", async (req, res) 
     create: { userId: req.user!.id, licenseId: req.params.id, expiresAt },
     update: { expiresAt },
   });
+  invalidateLicensePermission(req.params.id, req.user!.id);
 
   res.set("Cache-Control", "no-store");
   res.status(201).json({
@@ -83,5 +85,6 @@ adminAccessRouter.delete("/admin/licenses/:id/temporary-access", async (req, res
   await db.temporaryServerAccess.deleteMany({
     where: { userId: req.user!.id, licenseId: license.id },
   });
+  invalidateLicensePermission(license.id, req.user!.id);
   res.status(204).end();
 });

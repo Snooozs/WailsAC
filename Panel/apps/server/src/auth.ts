@@ -74,6 +74,12 @@ export const auth = betterAuth({
     },
   } : undefined,
   plugins: [twoFactor()],
+  session: {
+    cookieCache: {
+      enabled: true,
+      maxAge: 5 * 60,
+    },
+  },
   hooks: {
     after: createAuthMiddleware(async (ctx) => {
       if (ctx.path !== "/get-session" && ctx.path !== "/list-sessions") return;
