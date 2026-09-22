@@ -748,13 +748,18 @@ export type RuntimeLicenseSettings = {
    * Steam's public GetPlayerBans API from ingress-api, never from the distributed resource itself -
    * the Steam Web API key must not ship inside every customer's FXServer). No-op when the connecting
    * client has no `steam:` identifier at all (direct Rockstar launcher, Epic, etc.) - absence of
-   * Steam is not evidence of anything. */
-  AntiSteamBan: boolean;
+   * Steam is not evidence of anything.
+   * Omitted entirely when false, same reasoning and mechanism as BypassGroups below: no
+   * currently-installed resource recognizes this key at all (it shipped after every fleet
+   * install), so sending `AntiSteamBan: false` to one would still close its protection gate with
+   * malformed_authenticated_configuration. Absence reads as "disabled" to every version. */
+  AntiSteamBan?: boolean;
   /** Blocks the connection if the `discord:` identifier's account-creation timestamp (decoded from
    * the Discord snowflake, pure arithmetic, no API call) is within the last 24h. A weak signal alone
    * - kept as a soft, tunable threshold rather than anything stronger. No-op with no `discord:`
-   * identifier present. */
-  AntiNewDiscordAccount: boolean;
+   * identifier present.
+   * Omitted entirely when false - see AntiSteamBan above, same reasoning. */
+  AntiNewDiscordAccount?: boolean;
   RequireDiscord: boolean;
   RequireAlphanumericName: boolean;
   EnableAntiBackdoors: boolean;
@@ -808,8 +813,6 @@ export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings>
   AntiVPN: true,
   AntiXSSInjections: true,
   AntiConnectionDupe: true,
-  AntiSteamBan: false,
-  AntiNewDiscordAccount: false,
   RequireDiscord: false,
   RequireAlphanumericName: false,
   EnableAntiBackdoors: true,
@@ -883,6 +886,20 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
     result.BypassGroups = bypassGroups;
   } else {
     delete result.BypassGroups;
+  }
+
+  // Same reasoning and mechanism as BypassGroups above: no currently-installed resource
+  // recognizes these two key names, so they are deleted rather than sent as `false` - every
+  // reader, old or new, treats absence as disabled. Only set once a license actually enables one.
+  if (input.AntiSteamBan === true) {
+    result.AntiSteamBan = true;
+  } else {
+    delete result.AntiSteamBan;
+  }
+  if (input.AntiNewDiscordAccount === true) {
+    result.AntiNewDiscordAccount = true;
+  } else {
+    delete result.AntiNewDiscordAccount;
   }
 
   for (const [key, defaultValue] of Object.entries(RUNTIME_LICENSE_SETTINGS_DEFAULTS)) {

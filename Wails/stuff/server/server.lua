@@ -1182,6 +1182,10 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     -- the snapshot: absent means "diagnostics off, updates on", which is the shipped behaviour.
     if clean.DevMode == nil then clean.DevMode = false end
     if clean.AutoUpdate == nil then clean.AutoUpdate = true end
+    -- Additive like DevMode/AutoUpdate above, for the same reason: the Panel omits both until a
+    -- license actually enables one (see toRuntimeLicenseSettings), so absent means disabled here.
+    if clean.AntiSteamBan == nil then clean.AntiSteamBan = false end
+    if clean.AntiNewDiscordAccount == nil then clean.AntiNewDiscordAccount = false end
     -- Additive like AutoClientLoader before it: one rolling snapshot from the previous Panel may
     -- still omit the key. An absent blacklist means "exclude nothing", which is what the Panel
     -- sends once it is deployed.

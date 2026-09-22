@@ -151,8 +151,6 @@ const baseRuntimeSettings = {
   AntiVPN: false,
   AntiXSSInjections: true,
   AntiConnectionDupe: true,
-  AntiSteamBan: false,
-  AntiNewDiscordAccount: false,
   RequireDiscord: false,
   RequireAlphanumericName: false,
   EnableAntiBackdoors: true,

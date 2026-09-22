@@ -143,8 +143,6 @@ const RUNTIME_BOOLEAN_SETTING_KEYS = new Set([
     'AntiVPN',
     'AntiXSSInjections',
     'AntiConnectionDupe',
-    'AntiSteamBan',
-    'AntiNewDiscordAccount',
     'RequireDiscord',
     'RequireAlphanumericName',
     'EnableAntiBackdoors',
@@ -177,6 +175,11 @@ const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     'BypassGroups',
     'TeleportDetectionThreshold',
     'WailsConnectionLogs',
+    // Same reasoning again: no currently-installed resource recognizes these two key names at
+    // all (they shipped after every fleet install), so the Panel omits them until a license
+    // actually enables one - see toRuntimeLicenseSettings in @wails/types.
+    'AntiSteamBan',
+    'AntiNewDiscordAccount',
 ]);
 
 function validRuntimeSettings(value) {
@@ -213,6 +216,8 @@ function validRuntimeSettings(value) {
                     typeof entry === 'string' && entry.length >= 1 && entry.length <= 128)))
         && (value.DisableBypassesForAdmins === undefined
             || typeof value.DisableBypassesForAdmins === 'boolean')
+        && (value.AntiSteamBan === undefined || typeof value.AntiSteamBan === 'boolean')
+        && (value.AntiNewDiscordAccount === undefined || typeof value.AntiNewDiscordAccount === 'boolean')
         // Bounds mirror the Panel's zod schema and the Lua validator. Absent is the normal case:
         // the Panel only sends this once a license actually has a group.
         && (value.BypassGroups === undefined

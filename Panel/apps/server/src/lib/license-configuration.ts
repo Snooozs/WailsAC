@@ -54,6 +54,11 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   // groups were dropped by the write allowlist and again by the read filter, and the page looked
   // like it had saved nothing.
   BypassGroups: [],
+  // Same reasoning as BypassGroups above: RUNTIME_LICENSE_SETTINGS_DEFAULTS omits these two so
+  // `toRuntimeLicenseSettings` never sends `false` to a resource that doesn't recognize the key
+  // name at all, but the dashboard still needs to store and read the toggle back.
+  AntiSteamBan: false,
+  AntiNewDiscordAccount: false,
   LegacyDetectionPolicy: defaultLegacyDetectionPolicy(),
 });
 
