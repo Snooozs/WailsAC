@@ -805,6 +805,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetUsingseethrough', 'GetEntityMaxHealth', 'GetPlayerSprintStaminaRemaining',
     'GetEntityProofs', 'IsEntityPositionFrozen', 'GetPedInVehicleSeat',
     'GetVehicleModelEstimatedMaxSpeed', 'IsVehicleRocketBoostActive', 'GetEntityPitch',
+    'GetVehicleTopSpeedModifier', 'GetVehicleCheatPowerIncrease', 'GetVehicleGravityAmount',
     'IsThisModelACar', 'IsThisModelABike', 'HasEntityCollidedWithAnything',
     'GetCurrentPedWeapon', 'GetBestPedWeapon', 'GetWeaponObjectFromPed',
     'GetWeaponRecoilShakeAmplitude', 'GetAmmoInClip', 'GetMaxAmmo',
@@ -1677,6 +1678,16 @@ end
 Trusted.PROFILER_SCOPES_BUILD = false
 Trusted.PROFILER_SCOPES = Trusted.PROFILER_SCOPES_BUILD
 Trusted.PROFILER_SCOPES_ANY = Trusted.PROFILER_SCOPES_BUILD
+
+-- VEHICLE-MODIFIER-PROBE (temporary, flip only for a controlled livetest): gates the
+-- GetVehicleTopSpeedModifier/GetVehicleCheatPowerIncrease/GetVehicleGravityAmount direct-read
+-- checks in the AntiVehicleModifications cycle below. WaveShield's own version bans
+-- unconditionally on these three natives with no exemption mechanism, which would flag any
+-- nitro/tuning script that never calls this codebase's GrantPlayerAction('vehicle', ...).
+-- Ships false until a real FXServer test with real tuning/nitro resources running confirms the
+-- thresholds do not false-positive; the checks themselves are otherwise fully wired (confirm(),
+-- the 'vehicle' grant, the same strike pattern as every sibling vehicle check).
+Trusted.VEHICLE_MODIFIER_PROBE_ENABLED = false
 
 -- DEBUG-PROFILERSCOPE (temporary, strip before release, pairs with DEBUG-THREADPRINT): names a
 -- region for FiveM's own profiler (`profiler record N` / `profiler view`). Needed because the whole
@@ -16252,6 +16263,70 @@ end)
                             if vehicle ~= sample.boostVehicle then sample.boostVehicle = 0 end
                             local boostActive = native('IsVehicleRocketBoostActive', nil, vehicle)
                             local model = native('GetEntityModel', 0, vehicle)
+
+                            -- Vehicle stat-modifier probe (WaveShield-derived, owner-confirmed
+                            -- 2026-09-22). Unlike the speed/acceleration check below, this reads
+                            -- the vehicle's configured stat multipliers directly, so it catches a
+                            -- modification the instant it is set instead of waiting for it to
+                            -- show up in observed physics. Deliberately independent of the
+                            -- boost/pitch preconditions below - a raw native read needs none of
+                            -- that noise filtering. Thresholds and the three per-model overrides
+                            -- (bikes/muscle cars with a higher vanilla top-speed modifier) are
+                            -- WaveShield's own calibrated values, kept as-is rather than
+                            -- re-derived from guesswork. confirm() checks enabled(name) and the
+                            -- 'vehicle' grant on every call, same as every sibling vehicle check
+                            -- in this cycle - the build flag below is the only extra gate.
+                            if Trusted.VEHICLE_MODIFIER_PROBE_ENABLED
+                                and native('GetPedInVehicleSeat', 0, vehicle, -1) == ped
+                            then
+                                local topSpeedMod = native('GetVehicleTopSpeedModifier', 1.0, vehicle)
+                                local cheatPower = native('GetVehicleCheatPowerIncrease', 1.0, vehicle)
+                                local gravityAmount = native('GetVehicleGravityAmount', 25.0, vehicle)
+                                if Trusted.type(topSpeedMod) == 'number' and topSpeedMod == topSpeedMod
+                                    and Trusted.math.abs(topSpeedMod) < Trusted.math.huge
+                                then
+                                    local topSpeedLimit = 2.1
+                                    if model == native('GetHashKey', 0, 'sanchez')
+                                        or model == native('GetHashKey', 0, 'sanchez2')
+                                    then
+                                        topSpeedLimit = 18.0
+                                    elseif model == native('GetHashKey', 0, 'banshee2') then
+                                        topSpeedLimit = 20.0
+                                    end
+                                    if topSpeedMod > topSpeedLimit then
+                                        confirm(
+                                            'AntiVehicleModifications', 'vehicle-modifier-topspeed', 3, 6000,
+                                            Trusted.string.format(
+                                                'Vehicle top speed modifier %.2f exceeded expected range',
+                                                topSpeedMod
+                                            ), 'vehicle'
+                                        )
+                                    end
+                                end
+                                if Trusted.type(cheatPower) == 'number' and cheatPower == cheatPower
+                                    and Trusted.math.abs(cheatPower) < Trusted.math.huge
+                                    and Trusted.math.floor(cheatPower) > 1
+                                then
+                                    confirm(
+                                        'AntiVehicleModifications', 'vehicle-modifier-power', 3, 6000,
+                                        Trusted.string.format(
+                                            'Vehicle cheat power increase %.2f exceeded expected range', cheatPower
+                                        ), 'vehicle'
+                                    )
+                                end
+                                if Trusted.type(gravityAmount) == 'number' and gravityAmount == gravityAmount
+                                    and Trusted.math.abs(gravityAmount) < Trusted.math.huge
+                                    and Trusted.math.floor(gravityAmount) > 25
+                                then
+                                    confirm(
+                                        'AntiVehicleModifications', 'vehicle-modifier-gravity', 3, 6000,
+                                        Trusted.string.format(
+                                            'Vehicle gravity amount %.2f exceeded expected range', gravityAmount
+                                        ), 'vehicle'
+                                    )
+                                end
+                            end
+
                             local pitch = native('GetEntityPitch', nil, vehicle)
                             if boostActive then
                                 sample.boostVehicle = vehicle

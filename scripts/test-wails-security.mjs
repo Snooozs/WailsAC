@@ -8710,7 +8710,36 @@ assert.match(vehicleModificationsBlock, /elapsed > 0\.0 and elapsed < 2\.0/);
 assert.match(vehicleModificationsBlock, /report\('AntiVehicleModifications'/);
 assert.match(vehicleModificationsBlock, /if nativeWatchExpectedEnabled then/);
 assert.match(vehicleModificationsBlock, /queueLiveStateDevLog\('dev', 'vehicle-probe '/);
-assert.doesNotMatch(vehicleModificationsBlock, /print\(|confirm\(|hasGrant\(|FIREAC|LPH_NO_VIRTUALIZE/);
+
+// Direct-read vehicle-modifier probe (WaveShield-derived, owner-confirmed 2026-09-22): reads
+// GetVehicleTopSpeedModifier/CheatPowerIncrease/GravityAmount directly instead of waiting for
+// the physics envelope above to see an effect. Gated behind a build flag (ships false) because,
+// unlike the physics check, a raw modifier read has no exemption for legitimate nitro/tuning
+// scripts that never call GrantPlayerAction('vehicle', ...) - confirm() still supplies the
+// enabled()/'vehicle'-grant check and the multi-sample strike pattern every sibling vehicle
+// check in this cycle uses.
+assert.match(client, /Trusted\.VEHICLE_MODIFIER_PROBE_ENABLED = false/);
+assert.match(vehicleModificationsBlock, /if Trusted\.VEHICLE_MODIFIER_PROBE_ENABLED/);
+assert.match(vehicleModificationsBlock, /native\('GetPedInVehicleSeat', 0, vehicle, -1\) == ped/);
+assert.match(vehicleModificationsBlock, /native\('GetVehicleTopSpeedModifier', 1\.0, vehicle\)/);
+assert.match(vehicleModificationsBlock, /native\('GetVehicleCheatPowerIncrease', 1\.0, vehicle\)/);
+assert.match(vehicleModificationsBlock, /native\('GetVehicleGravityAmount', 25\.0, vehicle\)/);
+assert.match(vehicleModificationsBlock, /local topSpeedLimit = 2\.1/);
+assert.match(vehicleModificationsBlock, /topSpeedLimit = 18\.0/);
+assert.match(vehicleModificationsBlock, /topSpeedLimit = 20\.0/);
+assert.match(vehicleModificationsBlock, /native\('GetHashKey', 0, 'sanchez'\)/);
+assert.match(vehicleModificationsBlock, /native\('GetHashKey', 0, 'sanchez2'\)/);
+assert.match(vehicleModificationsBlock, /native\('GetHashKey', 0, 'banshee2'\)/);
+assert.match(vehicleModificationsBlock, /Trusted\.math\.floor\(cheatPower\) > 1/);
+assert.match(vehicleModificationsBlock, /Trusted\.math\.floor\(gravityAmount\) > 25/);
+assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-topspeed', 3, 6000/);
+assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-power', 3, 6000/);
+assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-gravity', 3, 6000/);
+for (const key of ["vehicle-modifier-topspeed", "vehicle-modifier-power", "vehicle-modifier-gravity"]) {
+  const confirmCall = new RegExp(`confirm\\(\\s*'AntiVehicleModifications', '${key}', 3, 6000,[\\s\\S]{0,400}?, 'vehicle'\\s*\\)`);
+  assert.match(vehicleModificationsBlock, confirmCall, `${key} must pass the 'vehicle' grant to confirm()`);
+}
+assert.doesNotMatch(vehicleModificationsBlock, /print\(|hasGrant\(|FIREAC|LPH_NO_VIRTUALIZE/);
 for (const match of vehicleModificationsBlock.matchAll(/native\('([^']+)'/g)) {
   assert.ok(protectedDynamicNames.has(match[1]), `vehicle detection native must be captured at bootstrap: ${match[1]}`);
 }
