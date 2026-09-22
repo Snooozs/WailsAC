@@ -12739,7 +12739,7 @@ assert.doesNotMatch(clientObservationExport, /installedActionObservations|lastIn
 assert.doesNotMatch(clientObservationExport, /UpdateInstalledWeaponAuthorization|UpdateInstalledTextureAuthorization/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
 assert.doesNotMatch(sharedJs, /GrantPlayerAction/);
-assert.match(sharedLua, /exports\.Wails:ObserveInstalledAction\(nativeName, target, detail\)/);
+assert.match(sharedLua, /originalExports\.Wails:ObserveInstalledAction\(nativeName, target, detail\)/);
 assert.match(sharedJs, /wailsExports\.ObserveInstalledAction\(nativeName, playerId, detail\)/);
 assert.match(server, /durationMs < 0 or durationMs > 5000/);
 assert.match(server, /remainingUses = 1,[\s\S]*?resource = invokingResource/);

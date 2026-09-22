@@ -39,6 +39,38 @@ local originalGetNumResourceMetadata = GetNumResourceMetadata
 local originalGetResourceMetadata = GetResourceMetadata
 local originalGetResourceState = GetResourceState
 local originalRegisterNuiCallback = RegisterNuiCallback
+-- Every exports.Wails:X(...) call below (including the tamper reports the watcher at the end of
+-- this file sends) previously went through the LIVE `exports` global at call time. A cheat that
+-- hooks `exports` inside this resource could silently swallow or spoof any of them - capturing the
+-- raw reference here, before anything else in this resource has run, closes that hole for free.
+local originalExports = exports
+local originalCitizenInternals = {}
+local originalCitizenWrappedApi = {}
+if originalType(Citizen) == 'table' then
+    for _, memberName in ipairs({
+        -- Internal native-dispatch/marshalling primitives: normal resource/framework code has no
+        -- legitimate reason to reassign these, only the generated native wrappers and the runtime
+        -- itself call them. See AGENTS.md's shared.lua cross-resource watcher plan, Tier A.
+        'InvokeNative', 'InvokeNative2', 'SubmitBoundaryStart', 'SubmitBoundaryEnd',
+        'CanonicalizeRef', 'GetFunctionReference', 'InvokeFunctionReference',
+        'DuplicateFunctionReference', 'DeleteFunctionReference', 'Graph',
+        'PointerValueFloat', 'PointerValueFloatInitialized', 'PointerValueInt',
+        'PointerValueIntInitialized', 'PointerValueVector', 'ResultAsFloat', 'ResultAsInteger',
+        'ResultAsLong', 'ResultAsObject2', 'ResultAsString', 'ResultAsVector', 'ReturnResultAnyway',
+    }) do
+        local original = originalRawget(Citizen, memberName)
+        if originalType(original) == 'function' then originalCitizenInternals[memberName] = original end
+    end
+    for _, memberName in ipairs({
+        -- Occasionally wrapped by legitimate debounce/promise/logging utilities, so these need
+        -- live-server false-positive data before their guard flag can flip to true. Same plan,
+        -- Tier B.
+        'Await', 'SetTimeout', 'ClearTimeout', 'Trace',
+    }) do
+        local original = originalRawget(Citizen, memberName)
+        if originalType(original) == 'function' then originalCitizenWrappedApi[memberName] = original end
+    end
+end
 
 -- FiveM starts a resource's NUI page while its manifest scripts are still being initialized.
 -- Because this installed hook is deliberately the first client script, the ESX multicharacter
@@ -451,7 +483,7 @@ local function isIgnoredEvent(eventName)
     if not wailsRuntimeExportsReady then return false end
     local configuredIgnored = false
     originalPcall(function()
-        configuredIgnored = exports.Wails:IsInstalledEventIgnored(eventName) == true
+        configuredIgnored = originalExports.Wails:IsInstalledEventIgnored(eventName) == true
     end)
     if configuredIgnored then return true end
     return false
@@ -556,7 +588,7 @@ if isServer then
 
     local function reportEventViolation(sender, violation, eventName)
         originalPcall(function()
-            exports.Wails:ReportInstalledEventViolation(sender, violation, eventName)
+            originalExports.Wails:ReportInstalledEventViolation(sender, violation, eventName)
         end)
     end
 
@@ -778,7 +810,7 @@ if isServer then
             if not wailsRuntimeExportsReady then return '' end
             local blocked = false
             originalPcall(function()
-                blocked = exports.Wails:CheckInstalledConvarAccess(varName, 'lua') == true
+                blocked = originalExports.Wails:CheckInstalledConvarAccess(varName, 'lua') == true
             end)
             if blocked then return '' end
             return originalGetConvar(varName, ...)
@@ -792,7 +824,7 @@ if isServer then
             if not wailsRuntimeExportsReady then return nil end
             local blocked = false
             originalPcall(function()
-                blocked = exports.Wails:CheckInstalledHttpRequest(url) == true
+                blocked = originalExports.Wails:CheckInstalledHttpRequest(url) == true
             end)
             if blocked then return nil end
             return originalPerformHttpRequest(url, callback, method, data, headers, ...)
@@ -1102,7 +1134,7 @@ else
             if type(now) == 'number' then lastInstalledEventAuthorizerProbeAt = now end
         end
         local ok, authorizer = pcall(function()
-            return exports.Wails:RegisterInstalledEventBridge('lua')
+            return originalExports.Wails:RegisterInstalledEventBridge('lua')
         end)
         if ok and type(authorizer) == 'function' then
             installedEventAuthorizer = authorizer
@@ -1352,19 +1384,19 @@ local function observe(action, nativeName, target, detail)
     if isServer then
         if action == 'entity' then
             pcall(function()
-                exports.Wails:ObserveInstalledAction(nativeName, detail)
+                originalExports.Wails:ObserveInstalledAction(nativeName, detail)
             end)
             return
         end
         target = tonumber(target)
         if not target or target <= 0 or GetPlayerName(target) == nil then return end
         pcall(function()
-            exports.Wails:ObserveInstalledAction(nativeName, target, detail)
+            originalExports.Wails:ObserveInstalledAction(nativeName, target, detail)
         end)
         return
     end
     pcall(function()
-        exports.Wails:ObserveInstalledAction(nativeName, detail ~= nil and detail or target)
+        originalExports.Wails:ObserveInstalledAction(nativeName, detail ~= nil and detail or target)
     end)
 end
 
@@ -1599,7 +1631,7 @@ if not isServer then
 
     local wailsAliveHeartbeat = type(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
     originalPcall(function()
-        exports('WailsIsAlive', function()
+        originalExports('WailsIsAlive', function()
             return true, wailsAliveHeartbeat
         end)
     end)
@@ -1613,66 +1645,94 @@ if not isServer then
         end)
     end
 
-    -- Anti-executor scheduler watch (client-only, 2026-09-22, user-authorized per AGENTS.md Regel
-    -- Nr. 2 after an explicit risk callout). A cheat/mod-menu injected into a resource's own Lua
-    -- environment can reassign THAT resource's CreateThread/Citizen.CreateThread/
-    -- Citizen.CreateThreadNow to smuggle its own coroutine in under the cover of a legitimate
-    -- resource. originalCreateThread/originalWait/originalCitizenCreateThread/
-    -- originalCitizenCreateThreadNow near the top of this file were captured as the very first
-    -- statements this installed script runs - before this resource's own scripts (which load after
-    -- this file in the manifest) get a chance to touch them - so they are the pristine identities to
-    -- diff against, the same precondition Wails' own client.lua self-protection relies on for its
-    -- own environment.
+    -- Anti-executor Citizen watch, three independently gated tiers (2026-09-22, user-authorized
+    -- per AGENTS.md Regel Nr. 2 after an explicit per-tier risk callout). A cheat/mod-menu injected
+    -- into a resource's own Lua environment can reassign that resource's scheduler/native-dispatch
+    -- primitives to smuggle its own code in under the cover of a legitimate resource. Every
+    -- `original*`/`originalCitizen*` reference used below was captured at the very top of this
+    -- file, before this resource's own scripts (which load after this file in the manifest) get a
+    -- chance to touch them - so they are the pristine identities to diff against, the same
+    -- precondition Wails' own client.lua self-protection relies on for its own environment.
     --
-    -- Known, accepted trade-off, called out to and accepted by the user before this was built:
-    -- unlike Wails' own environment, this file does not control what a THIRD-PARTY resource
-    -- legitimately does with its own scheduler - some frameworks/utilities wrap CreateThread
-    -- themselves (thread pools, promise/task-queue helpers), and there is no reliable signal here
-    -- that tells that apart from an executor hook. SCHEDULER_HOOK_GUARD_ENABLED therefore starts
-    -- false and must stay false until a controlled FXServer test against real, popular resources
-    -- confirms an acceptable false-positive rate (Regel Nr. 2: neue Detections muessen
-    -- standardmaessig deaktiviert bleiben, bis sie in einer kontrollierten Testumgebung geprueft
-    -- wurden). This deliberately does NOT restore the reassigned slot: unlike Wails' own chunk, this
-    -- file cannot know whether the resource's OWN later code depends on its wrapper staying in
-    -- place, so writing over it risks breaking a legitimate resource outright instead of just
-    -- missing a cheat. This is detection only; enforcement is the existing unconditional
-    -- wails:nativeTampered -> AntiCheatTamper pipeline on the server, unchanged.
+    -- Known, accepted trade-off for ALL three tiers, called out to and accepted by the user before
+    -- any of this was built: unlike Wails' own environment, this file does not control what a
+    -- THIRD-PARTY resource legitimately does with these slots, and there is no reliable signal here
+    -- that tells a legitimate wrapper apart from an executor hook. Each tier therefore starts
+    -- disabled and may only flip to true after a controlled FXServer test against real, popular
+    -- resources confirms an acceptable false-positive rate for THAT tier specifically (Regel Nr. 2:
+    -- neue Detections muessen standardmaessig deaktiviert bleiben, bis sie in einer kontrollierten
+    -- Testumgebung geprueft wurden) - three flags instead of one so a low-risk tier can graduate to
+    -- enabled without forcing a higher-risk one along with it. None of the three restores the
+    -- reassigned slot: this file cannot know whether the resource's OWN later code depends on its
+    -- wrapper staying in place, so writing over it risks breaking a legitimate resource outright
+    -- instead of just missing a cheat. This is detection only; enforcement is the existing
+    -- unconditional wails:nativeTampered -> AntiCheatTamper pipeline on the server, unchanged.
+
+    -- Tier "scheduler": CreateThread/Citizen.CreateThread/Citizen.CreateThreadNow. Some
+    -- frameworks/utilities legitimately wrap these (thread pools, promise/task-queue helpers).
     local SCHEDULER_HOOK_GUARD_ENABLED = false
-    if not isServer and SCHEDULER_HOOK_GUARD_ENABLED
+    -- Tier A: originalCitizenInternals above (InvokeNative and its neighbours) - internal
+    -- native-dispatch/marshalling primitives normal resource/framework code has no legitimate
+    -- reason to reassign. Lowest false-positive risk of the three tiers.
+    local CITIZEN_INTERNALS_GUARD_ENABLED = false
+    -- Tier B: Wait plus originalCitizenWrappedApi above. Occasionally wrapped by legitimate
+    -- debounce/promise/logging utilities - needs live-server data before enabling.
+    local CITIZEN_WRAPPED_API_GUARD_ENABLED = false
+
+    local schedulerWatchTargets = {}
+    local function watchGlobal(name, original, read)
+        if original == nil then return end
+        schedulerWatchTargets[#schedulerWatchTargets + 1] =
+            { name = name, misses = 0, original = original, read = read }
+    end
+    local function watchCitizenMembers(members)
+        for memberName, original in pairs(members) do
+            watchGlobal(memberName, original, function()
+                return originalType(Citizen) == 'table' and originalRawget(Citizen, memberName) or nil
+            end)
+        end
+    end
+
+    if SCHEDULER_HOOK_GUARD_ENABLED then
+        watchGlobal('CreateThread', originalCreateThread, function() return _G.CreateThread end)
+        watchGlobal('CreateThread', originalCitizenCreateThread, function()
+            return originalType(Citizen) == 'table' and originalRawget(Citizen, 'CreateThread') or nil
+        end)
+        watchGlobal('CreateThreadNow', originalCitizenCreateThreadNow, function()
+            return originalType(Citizen) == 'table' and originalRawget(Citizen, 'CreateThreadNow') or nil
+        end)
+    end
+    if CITIZEN_INTERNALS_GUARD_ENABLED then watchCitizenMembers(originalCitizenInternals) end
+    if CITIZEN_WRAPPED_API_GUARD_ENABLED then
+        watchGlobal('Wait', originalWait, function() return _G.Wait end)
+        watchCitizenMembers(originalCitizenWrappedApi)
+    end
+
+    if #schedulerWatchTargets > 0
         and originalType(originalCreateThread) == 'function' and originalType(originalWait) == 'function'
     then
-        -- 3 consecutive confirming samples, the same threshold client.lua's own weak-signal gate
-        -- uses (WEAK_EXECUTION_ANOMALY_THRESHOLD). A sample COUNT, not a time window, so it can't be
-        -- silently detuned by changing SCHEDULER_HOOK_POLL_INTERVAL_MS - see AGENTS.md's "Ein
-        -- Sample-Intervall ist nie allein aenderbar".
+        -- 3 consecutive confirming samples per slot, the same threshold client.lua's own
+        -- weak-signal gate uses (WEAK_EXECUTION_ANOMALY_THRESHOLD). A sample COUNT, not a time
+        -- window, so it can't be silently detuned by changing SCHEDULER_HOOK_POLL_INTERVAL_MS -
+        -- see AGENTS.md's "Ein Sample-Intervall ist nie allein aenderbar".
         local SCHEDULER_HOOK_CONFIRM_SAMPLES = 3
         local SCHEDULER_HOOK_POLL_INTERVAL_MS = 1000
-        local schedulerWatchTargets = {
-            { name = 'CreateThread', misses = 0, original = originalCreateThread,
-                read = function() return _G.CreateThread end },
-            { name = 'CreateThread', misses = 0, original = originalCitizenCreateThread,
-                read = function() return originalType(Citizen) == 'table' and Citizen.CreateThread or nil end },
-            { name = 'CreateThreadNow', misses = 0, original = originalCitizenCreateThreadNow,
-                read = function() return originalType(Citizen) == 'table' and Citizen.CreateThreadNow or nil end },
-        }
         originalCreateThread(function()
             while true do
                 originalWait(SCHEDULER_HOOK_POLL_INTERVAL_MS)
                 if wailsRuntimeExportsReady then
                     for _, watched in ipairs(schedulerWatchTargets) do
-                        if watched.original ~= nil then
-                            local ok, current = originalPcall(watched.read)
-                            if ok and current ~= watched.original then
-                                watched.misses = watched.misses + 1
-                                if watched.misses >= SCHEDULER_HOOK_CONFIRM_SAMPLES then
-                                    watched.misses = 0
-                                    originalPcall(function()
-                                        exports.Wails:ReportInstalledSchedulerTamper(watched.name)
-                                    end)
-                                end
-                            else
+                        local ok, current = originalPcall(watched.read)
+                        if ok and current ~= watched.original then
+                            watched.misses = watched.misses + 1
+                            if watched.misses >= SCHEDULER_HOOK_CONFIRM_SAMPLES then
                                 watched.misses = 0
+                                originalPcall(function()
+                                    originalExports.Wails:ReportInstalledSchedulerTamper(watched.name)
+                                end)
                             end
+                        else
+                            watched.misses = 0
                         end
                     end
                 end

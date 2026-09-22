@@ -9391,16 +9391,33 @@ if Trusted.registerInstalledActionExport then
         return true
     end)
 
-    -- Counterpart to the scheduler watch in shared.lua (SCHEDULER_HOOK_GUARD_ENABLED, default off
-    -- until a controlled FXServer test clears it - see that file for the full false-positive
-    -- trade-off this was explicitly authorized against under AGENTS.md Regel Nr. 2). shared.lua
-    -- already requires 3 consecutive confirming samples per watched slot before it ever calls this,
-    -- so the bucket ceiling here only needs to absorb that natural cadence (3 watched slots,
-    -- confirmation resets after every report), not act as the primary confirmation gate.
+    -- Counterpart to the three anti-executor Citizen watch tiers in shared.lua
+    -- (SCHEDULER_HOOK_GUARD_ENABLED / CITIZEN_INTERNALS_GUARD_ENABLED /
+    -- CITIZEN_WRAPPED_API_GUARD_ENABLED, each default off until a controlled FXServer test clears
+    -- that specific tier - see that file for the full per-tier false-positive trade-off this was
+    -- explicitly authorized against under AGENTS.md Regel Nr. 2). shared.lua already requires 3
+    -- consecutive confirming samples per watched slot before it ever calls this, so the bucket
+    -- ceiling here only needs to absorb that natural cadence (confirmation resets after every
+    -- report), not act as the primary confirmation gate.
+    Trusted.InstalledSchedulerTamperNativeNames = {
+        -- Tier "scheduler"
+        CreateThread = true, CreateThreadNow = true,
+        -- Tier A: internal native-dispatch/marshalling primitives
+        InvokeNative = true, InvokeNative2 = true, SubmitBoundaryStart = true, SubmitBoundaryEnd = true,
+        CanonicalizeRef = true, GetFunctionReference = true, InvokeFunctionReference = true,
+        DuplicateFunctionReference = true, DeleteFunctionReference = true, Graph = true,
+        PointerValueFloat = true, PointerValueFloatInitialized = true, PointerValueInt = true,
+        PointerValueIntInitialized = true, PointerValueVector = true, ResultAsFloat = true,
+        ResultAsInteger = true, ResultAsLong = true, ResultAsObject2 = true, ResultAsString = true,
+        ResultAsVector = true, ReturnResultAnyway = true,
+        -- Tier B: occasionally-wrapped scheduling/logging API
+        Wait = true, Await = true, SetTimeout = true, ClearTimeout = true, Trace = true,
+    }
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledSchedulerTamper', function(nativeName)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
-            or nativeName ~= 'CreateThread' and nativeName ~= 'CreateThreadNow'
+            or Trusted.type(nativeName) ~= 'string'
+            or Trusted.InstalledSchedulerTamperNativeNames[nativeName] ~= true
         then
             return false
         end
