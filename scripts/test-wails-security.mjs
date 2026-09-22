@@ -9515,7 +9515,7 @@ assert.doesNotMatch(
 );
 const serverMovementMirror = blockBetween(
   server,
-  "if sampleMovement and (teleportActive or speedHackActive or noClipActive) then",
+  "if sampleMovement\n                            and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive)\n                        then",
   "local function foreignPlayerPed(sender, networkId)",
 );
 assert.match(

@@ -1391,6 +1391,82 @@ deployed/getestet.
   pinnt `scripts/test-detection-evasion.mjs` als Beziehung, damit aus der Decke kein Skip wird.
   **Noch nicht auf einem echten FXServer verifiziert** (Heli-Absprung, Gleitflug, Sturz, danach ein
   echter Speedhack-Gegentest).
+- **Vier neue NoClip-/Tamper-Checks (Stand 2026-09-22, von Claude, Owner-Freigabe nach Regel Nr. 2;
+  nur statisch/fengari getestet, nie auf einem FXServer).** Umgesetzt in einem isolierten Git-
+  Worktree (`worktree-noclip-detections`, Basis `main`@`023cb6b`) parallel zur damals pausierten,
+  uncommitteten Waffen-Arbitration-Session — beide Arbeitsstände sind unabhängig und wurden separat
+  gemerged. Alle vier laufen ausschließlich unter bereits vorhandenen Schaltern (`NoClip`,
+  `SpeedHack`, `Teleport`, `AntiInfiniteRefill`) — kein neuer Config-Key, also auch keine
+  Vier-Stellen-Vertrag-Änderung. Tests: `scripts/test-noclip-and-telemetry.mjs` (echte Lua-VM für
+  `observeTelemetryDivergence`, strukturelle Regressionsanker für die übrigen drei), Teil von
+  `npm run test:security`.
+  1. **Server-seitiger Akkumulator gegen langsames NoClip** (`server.lua`, `sampleMovement`-Block).
+     `verticalNoClipCandidate`/`horizontalNoClipCandidate` brauchen pro ~1s-Sample schon
+     `movementRate > 8` bzw. `> 12` m/s bei OneSync-`speed < 1.5` — wer bewusst langsamer (4-6 m/s)
+     durch Geometrie läuft, blieb unter beiden Schwellen, und das 10s-Strike-Fenster akkumulierte
+     nie, weil kein Einzelsample je zündete. `driftUnexplained` akkumuliert stattdessen die
+     Pro-Sample-Distanz, die weder von einem der beiden Kandidaten oben noch von
+     Speed≈Distanz-Übereinstimmung erklärt wird; jeder erklärte oder bereits erfasste Sample setzt
+     den Akkumulator auf 0 zurück, wächst also nur über einen anhaltenden Widerspruch. Auslöser:
+     `noClipDriftDistance > 15m` bei `noClipDriftMs` zwischen 3s und 15s (Obergrenze verhindert,
+     dass ein extrem langsames, potenziell legitimes Szenario — z.B. eine bewegte Plattform, auf der
+     `IsPedOnFoot` bleibt, ohne dass der Ped selbst Tempo macht — nach Minuten noch zuschlägt; dieser
+     Rand ist bewusst ungelöst, dieselbe strukturelle Lücke hat auch `verticalNoClipCandidate`/
+     `horizontalNoClipCandidate` schon). Teilt sich Grant-Gate (`movement`) und Reset-Verhalten mit
+     den bestehenden Kandidaten, eigener Strike-Key `noclip-drift` (2 Treffer/6s).
+  2. **Client-seitiger Wall-Probe, „V16"** (`client.lua`, `noClipV1V15`-Zyklus). Alle 15 bisherigen
+     Signaturen hängen an Kollisions-/Ragdoll-/Fall-Flags oder Envelope-Vergleichen — keine prüft,
+     ob zwischen letzter validierter Position und jetzt überhaupt feste Geometrie lag. Ein Menü, das
+     den Ped ausschließlich über einen rohen Koordinaten-Teleport-Native versetzt, ohne je Kollision
+     oder einen Task-/Ragdoll-Flag anzufassen, kommt an jeder bestehenden Prüfung vorbei. V16 castet
+     zwischen dem letzten und dem aktuellen Sample (demselben Paar, aus dem V15 schon seine
+     Geschwindigkeit ableitet) einen Capsule-Shape-Test. **Ausdrücklich unverifiziert gegen echte
+     GTA-Geometrie** (Regel Nr. 3): `StartShapeTestCapsule`/`GetShapeTestResult`s genaue
+     Trace-Flags/Rückgabeform sind eine plausible, keine belegte Lesart und müssen vor jedem
+     Kundeneinsatz an einem echten FXServer geprüft werden. Deshalb defensiv gebaut: jeder
+     unerwartete Fehler, ein noch nicht abgeschlossener Test oder ein fehlendes `hit` zählt als
+     „kein Treffer", nie als Treffer, und ein Bann braucht drei aufeinanderfolgende bestätigende
+     Samples statt eines einzelnen. `StartShapeTestCapsule`/`GetShapeTestResult` mussten zusätzlich
+     in `PROTECTED_DYNAMIC_FUNCTION_NAMES` aufgenommen werden — ohne diesen Eintrag liefert
+     `privatePinnedNative` für beide `nil` und V16 wäre ein stiller No-Op gewesen.
+  3. **Vehicle-NoClip.** Bisher wurde `GetEntityCollisionDisabled` nur je auf dem Ped geprüft;
+     `AntiVehicleModifications` deckt Top-Speed/Beschleunigung/Rocket-Boost ab, nie Kollision — ein
+     Fahrzeug, dessen eigene Kollision deaktiviert wird, um damit durch Geometrie zu fahren, war
+     komplett unabgedeckt. Client: neuer Check im bestehenden besetzten-Fahrzeug-Sampler
+     (`client.lua`, dieselbe Stelle wie `AntiVehicleGodmode`/`AntiVehicleRepair`), gebunden an
+     Fahrersitz + `vehicle`-Grant, `confirm('NoClip', 'vehicle-noclip', 3, 10000, ...)`. Server:
+     `readTrustedPlayerState()` liefert jetzt zusätzlich `vehicle.position` (rein additiv, gleiches
+     NaN/Inf-Guard-Muster wie die Ped-Position; ein fehlgeschlagener Read lässt nur dieses eine
+     Feld `nil`, nicht den ganzen Datensatz), und der `sampleMovement`-Block bekommt eine zur
+     Ped-Korrelation parallele (nicht darin verschachtelte) Vehicle-Korrelation mit eigenem
+     Stabilitäts-Latch (`vehicleNoClipStableSince`) und eigenem Strike-Key (`vehicle-noclip`,
+     3/10s) — bewusst NICHT in das bestehende ON_FOOT-only if/else eingebaut, um dessen
+     Bedingungen/Reset-Semantik nicht anzufassen.
+  4. **Client-Telemetrie vs. OneSync (Speed/Position/Health).** `live_state` trug bisher nur
+     `speed`/`weapon`/`ammo`/`vehicle{model,speed,health}` — kein Ped-`position`, kein Ped-`health`;
+     beides wurde für diese Aufgabe ergänzt (Client: `client.lua`s 2s-Live-State-Sampler;
+     Sanitizer: `sanitizeClientLiveState`, gleiches NaN/Inf-Guard-Muster). Neuer generischer
+     Baustein `WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now)`
+     neben dem Held-Weapon-Vergleich: verwaltet nur noch Settle-Span-Rejudge-Bookkeeping
+     (`spanMs=8000`, `rejudgeMs=60000`) für einen vom Aufrufer bereits entschiedenen
+     `isDifferent`-Boolean — Position (Vektordistanz) und Speed/Health (Skalarschwelle) haben
+     grundverschiedene Vorstellungen von „unterschiedlich", die deshalb bewusst NICHT in eine
+     gemeinsame Vergleichsfunktion gezwungen wurden. Vier Aufrufstellen im `sampleMovement`-Block
+     (läuft jetzt auch bei alleinigem `AntiInfiniteRefill`, dafür wurde das äußere Gate erweitert):
+     - `speed`/`vehicleSpeed` unter `SpeedHack`: bannt nur, wenn OneSync hohes Tempo repliziert
+       (`>8m/s`) UND der Client selbst niedriges Tempo behauptet (`<2m/s`) — die Gegenrichtung ist
+       gewöhnlicher Replikationsvorlauf und wird nie bewertet.
+     - `position` unter `Teleport`: nur bewertet, während der Server den Spieler selbst als nahezu
+       stationär sieht (`current.speed < 2.0`) — sonst sähe ein schneller, aber ehrlicher Spieler
+       mit einem nur wenige Sekunden alten Client-Claim identisch aus wie eine Lüge. Bannt nur, wenn
+       der Client-Claim stabil bleibt, während OneSync über 40m wegbewegt und dort bleibt.
+     - `health` unter `AntiInfiniteRefill`: `live.health` ist roh (0-200ish) und wird vor dem
+       Vergleich über dieselbe `max(0, raw-100)`-Regel wie `readTrustedPlayerState` normalisiert.
+       Bannt nur, wenn OneSync kritischen Schaden zeigt (`<30`) UND der Client sich selbst als
+       gesund meldet (`>70` normalisiert).
+     Alle vier respektieren ein offenes Action-Grant-Fenster (`movement` bzw. `protection`) und
+     bannen über `ban(...)`, das Bypass-Gruppen/Enabled-Status bereits zentral prüft — keine
+     zusätzliche Bypass-Prüfung an den Aufrufstellen nötig.
 - Der Anti-Backdoor-Wrapper gibt `mysql_connection_string` nicht pauschal fuer Framework-Namen
   frei. Der Installer inventarisiert stattdessen bytegenau bekannte, eingebettete oxmysql-Builds.
   Zur Bootstrap-Zeit verifiziert der isolierte Node-Layer denselben SHA-256 erneut, verlangt den

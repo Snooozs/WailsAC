@@ -12961,6 +12961,59 @@ function WailsSessionSecurityPrivate.observeHeldWeaponClaim(src, serverHeld, ser
 end
 -- END held weapon claim comparison
 
+-- BEGIN client telemetry vs. OneSync divergence (speed/position/health)
+--
+-- Same principle as the held weapon claim comparison above, generalized across three kinds: a
+-- persistent contradiction between what the client's own display-only live_state claims about
+-- itself and what the server's OneSync read shows for the same ped/vehicle is evidence the client
+-- is lying to its own reporting channel, never a gameplay statement by itself - actual
+-- speed/teleport judgment already happens above from OneSync alone. Only one direction is ever
+-- judged per kind (documented at each call site below, in the sampleMovement block); the reverse
+-- looks exactly like ordinary replication lag and ping and is never acted on.
+--
+-- observeTelemetryDivergence only tracks "has the caller's own isDifferent predicate held
+-- continuously for spanMs, without judging the same src+kind again inside rejudgeMs" - it does not
+-- itself know what "different" means for a given kind. Position (vector distance) and speed/health
+-- (scalar threshold) have genuinely different notions of "settled", so that decision stays at each
+-- call site rather than being forced into one shared comparison.
+WailsSessionSecurityPrivate.telemetryClaimLimits = {
+    freshMs = 4000,
+    spanMs = 8000,
+    rejudgeMs = 60000,
+}
+WailsSessionSecurityPrivate.telemetryClaimState = {} -- [src][kind] = { connectionEpoch, mismatchSince, judgedAt }
+function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now)
+    local P = WailsSessionSecurityPrivate
+    local limits = P.telemetryClaimLimits
+    local epoch = P.connectionEpochs[src]
+    local bySrc = P.telemetryClaimState[src]
+    if type(bySrc) ~= 'table' then
+        bySrc = {}
+        P.telemetryClaimState[src] = bySrc
+    end
+    local state = bySrc[kind]
+    if type(state) ~= 'table' or state.connectionEpoch ~= epoch then
+        state = { connectionEpoch = epoch }
+        bySrc[kind] = state
+    end
+    if not isDifferent then
+        state.mismatchSince = nil
+        return false
+    end
+    if state.mismatchSince == nil then
+        state.mismatchSince = now
+        return false
+    end
+    if P.timerElapsed(now, state.mismatchSince) < limits.spanMs then return false end
+    if state.judgedAt ~= nil and P.timerElapsed(now, state.judgedAt) < limits.rejudgeMs then
+        return false
+    end
+    state.judgedAt = now
+    state.mismatchSince = nil
+    return true
+end
+-- END client telemetry vs. OneSync divergence
+
 local function isClientDetectionReady(src)
     local state = crossChannelLiveness[src]
     return state ~= nil and state.clientReadyIssued == true
@@ -14367,10 +14420,26 @@ local readTrustedPlayerState = (function()
         local modelOk, model = pcall(GetEntityModel, vehicleEntity)
         local vSpeedOk, vSpeed = pcall(GetEntitySpeed, vehicleEntity)
         local vHealthOk, vHealth = pcall(GetEntityHealth, vehicleEntity)
+        -- Additive: readTrustedPlayerState's own comment above says future server-side checks may
+        -- rely on every returned field. Same NaN/Inf guard as the ped position above, but a failed
+        -- read only drops this one optional field instead of the whole record - consistent with
+        -- model/speed/health right below, which already tolerate a missing native independently.
+        local vPositionOk, vx, vy, vz = pcall(function()
+            local coords = GetEntityCoords(vehicleEntity)
+            return coords.x, coords.y, coords.z
+        end)
+        local vehiclePosition = nil
+        if vPositionOk and type(vx) == 'number' and type(vy) == 'number' and type(vz) == 'number'
+            and vx == vx and vy == vy and vz == vz
+            and math.abs(vx) < math.huge and math.abs(vy) < math.huge and math.abs(vz) < math.huge
+        then
+            vehiclePosition = { x = vx, y = vy, z = vz }
+        end
         vehicle = {
             model = modelOk and tostring(model) or nil,
             speed = vSpeedOk and vSpeed or nil,
             health = vHealthOk and vHealth or nil,
+            position = vehiclePosition,
         }
     end
 
@@ -14931,6 +15000,23 @@ local function sanitizeClientLiveState(data)
     end
     if type(data.ammo) == 'number' and data.ammo == data.ammo and data.ammo >= 0 and data.ammo <= 100000 then
         state.ammo = math.floor(data.ammo)
+    end
+    -- Raw GetEntityHealth range (0-200ish, 100 = dead baseline), left unnormalized here just like
+    -- weapon/ammo above; the telemetry-divergence comparison normalizes both sides together with
+    -- the same max(0, raw-100) rule readTrustedPlayerState already uses.
+    if type(data.health) == 'number' and data.health == data.health
+        and data.health >= 0 and data.health <= 1000
+    then
+        state.health = data.health
+    end
+    if type(data.position) == 'table' then
+        local px, py, pz = data.position.x, data.position.y, data.position.z
+        if type(px) == 'number' and type(py) == 'number' and type(pz) == 'number'
+            and px == px and py == py and pz == pz
+            and math.abs(px) <= 20000 and math.abs(py) <= 20000 and math.abs(pz) <= 20000
+        then
+            state.position = { x = px, y = py, z = pz }
+        end
     end
     if data.vehicle == false then
         state.vehicle = false
@@ -17259,7 +17345,13 @@ end)
                         local teleportActive = activeFor(src, 'Teleport', now)
                         local speedHackActive = activeFor(src, 'SpeedHack', now)
                         local noClipActive = activeFor(src, 'NoClip', now)
-                        if sampleMovement and (teleportActive or speedHackActive or noClipActive) then
+                        -- AntiInfiniteRefill added solely so `current` gets computed for the
+                        -- health-telemetry-divergence check below; it does not otherwise
+                        -- participate in this block's existing Teleport/SpeedHack/NoClip candidates.
+                        local healthTelemetryActive = activeFor(src, 'AntiInfiniteRefill', now)
+                        if sampleMovement
+                            and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive)
+                        then
                             local current = readTrustedPlayerState(src)
                             local previous = trustedMovement[src]
                             if not current or current.status ~= 'ON_FOOT'
@@ -17343,8 +17435,35 @@ end)
                                     and type(current.speed) == 'number'
                                     and distance > 10 and movementRate > 12 and current.speed < 1.5
                                     and math.abs(dz) <= 1.5
+                                -- Both candidates above need a single sample to already clear an
+                                -- 8-12 m/s rate. A deliberately slower creep through geometry (e.g.
+                                -- 4-6 m/s) never clears either gate, and the 10s strike window never
+                                -- accumulates because no single sample ever sets a strike. Accumulate
+                                -- the per-sample distance that OneSync speed does NOT account for
+                                -- instead of gating on one sample's rate: a sample that already trips
+                                -- a candidate above, or one where speed and displacement agree, resets
+                                -- the run, so this only grows across a sustained mismatch - never
+                                -- across ordinary movement followed by standing still.
+                                local driftUnexplained = noClipActive and noClipStableOnFoot
+                                    and type(current.speed) == 'number' and current.speed < 1.5
+                                    and distance > 0.3 and movementRate <= 12
+                                if driftUnexplained then
+                                    current.noClipDriftDistance =
+                                        (type(previous.noClipDriftDistance) == 'number' and previous.noClipDriftDistance or 0)
+                                        + distance
+                                    current.noClipDriftMs =
+                                        (type(previous.noClipDriftMs) == 'number' and previous.noClipDriftMs or 0)
+                                        + elapsedMs
+                                else
+                                    current.noClipDriftDistance = 0
+                                    current.noClipDriftMs = 0
+                                end
+                                local noClipDriftCandidate = noClipActive
+                                    and current.noClipDriftDistance > 15.0
+                                    and current.noClipDriftMs >= 3000 and current.noClipDriftMs <= 15000
                                 local movementCandidate = teleportCandidate or speedCandidate
                                     or verticalNoClipCandidate or horizontalNoClipCandidate
+                                    or noClipDriftCandidate
                                 -- Grants are one-shot capabilities for an actual protected action.
                                 -- Do not consume one on a baseline or clean sample before the
                                 -- framework's delayed client teleport has replicated to OneSync.
@@ -17352,6 +17471,8 @@ end)
                                     and WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
                                 if granted then
                                     serverMovementStrikes[src] = nil
+                                    current.noClipDriftDistance = 0
+                                    current.noClipDriftMs = 0
                                 elseif teleportCandidate then
                                     -- Only the Teleport lane may fall back to the bounded client
                                     -- movement witness. SpeedHack and NoClip keep the server-issued
@@ -17405,10 +17526,142 @@ end)
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src]['noclip-horizontal'] = nil
                                 end
+                                if not granted and noClipDriftCandidate then
+                                    local confirmed = strikeState(serverMovementStrikes, src, 'noclip-drift', 2, 6000)
+                                    if confirmed then
+                                        ban(src, 'NoClip', ('Server confirmed sustained low-speed displacement %.1fm over %.1fs'):format(
+                                            current.noClipDriftDistance, current.noClipDriftMs / 1000
+                                        ))
+                                    end
+                                elseif not granted and serverMovementStrikes[src] then
+                                    serverMovementStrikes[src]['noclip-drift'] = nil
+                                end
                                 current.sampledAt = now
                                 trustedMovement[src] = current
                             end
                             if current and current.sampledAt == nil then current.sampledAt = now end
+                            -- Vehicle-side sibling of the ped NoClip correlation above. Deliberately
+                            -- a separate, parallel block rather than folded into the ON_FOOT-only
+                            -- if/else above it: that branch's condition, reset semantics and strike
+                            -- keys are load-bearing and already exercised, and mixing vehicle state
+                            -- into it risks the exact kind of regression AGENTS.md's "Fünf
+                            -- bestätigte Fallen" warns about. current/previous are still the same
+                            -- readTrustedPlayerState snapshots from above; current is a table, so
+                            -- fields added here are visible through the same trustedMovement[src]
+                            -- reference the branch above already stored - no reassignment needed.
+                            if current and current.status == 'IN_VEHICLE' and current.vehicle
+                                and current.vehicle.position
+                                and previous and previous.connectionEpoch == current.connectionEpoch
+                                and previous.ped == current.ped and previous.status == 'IN_VEHICLE'
+                                and previous.vehicle and previous.vehicle.position
+                            then
+                                current.vehicleNoClipStableSince =
+                                    type(previous.vehicleNoClipStableSince) == 'number'
+                                    and previous.vehicleNoClipStableSince or now
+                                local vehicleStable = WailsSessionSecurityPrivate.timerElapsed(
+                                    now, current.vehicleNoClipStableSince
+                                ) >= 3000
+                                local vElapsed = math.max(
+                                    0.001, WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt) / 1000
+                                )
+                                local vdx = current.vehicle.position.x - previous.vehicle.position.x
+                                local vdy = current.vehicle.position.y - previous.vehicle.position.y
+                                local vdz = current.vehicle.position.z - previous.vehicle.position.z
+                                local vDistance = math.sqrt(vdx * vdx + vdy * vdy + vdz * vdz)
+                                local vRate = vDistance / vElapsed
+                                local vehicleNoClipCandidate = noClipActive and vehicleStable
+                                    and type(current.vehicle.speed) == 'number'
+                                    and current.vehicle.speed < 1.5
+                                    and vDistance > 10 and vRate > 12
+                                if vehicleNoClipCandidate
+                                    and WailsSessionSecurityPrivate.hasActionGrant(src, 'vehicle')
+                                then
+                                    if serverMovementStrikes[src] then
+                                        serverMovementStrikes[src]['vehicle-noclip'] = nil
+                                    end
+                                elseif vehicleNoClipCandidate then
+                                    local confirmed = strikeState(serverMovementStrikes, src, 'vehicle-noclip', 3, 10000)
+                                    if confirmed then
+                                        ban(src, 'NoClip', ('Server confirmed vehicle movement/replication mismatch %.2fm/s (vehicle)'):format(vRate))
+                                    end
+                                elseif serverMovementStrikes[src] then
+                                    serverMovementStrikes[src]['vehicle-noclip'] = nil
+                                end
+                            elseif current then
+                                current.vehicleNoClipStableSince = nil
+                            end
+                            -- Client-telemetry-vs-OneSync divergence (speed/position/health). See
+                            -- "BEGIN client telemetry vs. OneSync divergence" above. Independent of
+                            -- the ped/vehicle correlation blocks above it - no previous-sample
+                            -- continuity needed, just this tick's current vs. the client's own
+                            -- live_state claim - so it runs whenever `current` is available at all.
+                            if current then
+                                local live = clientLiveState[src]
+                                local liveFresh = type(live) == 'table' and type(live.receivedAt) == 'number'
+                                    and WailsSessionSecurityPrivate.timerElapsed(now, live.receivedAt)
+                                        <= WailsSessionSecurityPrivate.telemetryClaimLimits.freshMs
+                                if speedHackActive then
+                                    -- Only direction judged: OneSync replicates real speed, the
+                                    -- client's own claim about itself says otherwise. The reverse
+                                    -- (claim high, OneSync low) is what a stale/laggy claim looks
+                                    -- like and is never evidence.
+                                    local speedDifferent = liveFresh and type(live.speed) == 'number'
+                                        and current.status == 'ON_FOOT' and type(current.speed) == 'number'
+                                        and current.speed > 8.0 and live.speed < 2.0
+                                        and not WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
+                                    if WailsSessionSecurityPrivate.observeTelemetryDivergence(src, 'speed', speedDifferent, now) then
+                                        ban(src, 'SpeedHack', ('Client telemetry claims %.1fm/s while OneSync replicates %.1fm/s'):format(
+                                            live.speed, current.speed
+                                        ))
+                                    end
+                                    local vehicleSpeedDifferent = liveFresh and type(live.vehicle) == 'table'
+                                        and type(live.vehicle.speed) == 'number'
+                                        and current.status == 'IN_VEHICLE' and current.vehicle
+                                        and type(current.vehicle.speed) == 'number'
+                                        and current.vehicle.speed > 8.0 and live.vehicle.speed < 2.0
+                                        and not WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
+                                    if WailsSessionSecurityPrivate.observeTelemetryDivergence(src, 'vehicleSpeed', vehicleSpeedDifferent, now) then
+                                        ban(src, 'SpeedHack', ('Client telemetry claims vehicle speed %.1fm/s while OneSync replicates %.1fm/s (vehicle)'):format(
+                                            live.vehicle.speed, current.vehicle.speed
+                                        ))
+                                    end
+                                end
+                                if teleportActive then
+                                    -- Only judged while the server itself sees the player roughly
+                                    -- stationary: a fast-moving player naturally has a claim that
+                                    -- trails OneSync by this much, which is replication lag, not a
+                                    -- lie. Only direction judged: the client's claim stays put while
+                                    -- OneSync moved away and stayed there.
+                                    local positionDifferent = liveFresh and type(live.position) == 'table'
+                                        and current.status == 'ON_FOOT' and type(current.speed) == 'number'
+                                        and current.speed < 2.0 and type(current.position) == 'table'
+                                        and not WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
+                                        and (function()
+                                            local dx = current.position.x - live.position.x
+                                            local dy = current.position.y - live.position.y
+                                            local dz = current.position.z - live.position.z
+                                            return math.sqrt(dx * dx + dy * dy + dz * dz) > 40.0
+                                        end)()
+                                    if WailsSessionSecurityPrivate.observeTelemetryDivergence(src, 'position', positionDifferent, now) then
+                                        ban(src, 'Teleport', 'Client telemetry position persistently contradicts OneSync while the server shows the player stationary')
+                                    end
+                                end
+                                if healthTelemetryActive then
+                                    -- live.health is raw (see sanitizeClientLiveState); normalize
+                                    -- through the same max(0, raw-100) rule as current.health before
+                                    -- comparing. Only direction judged: OneSync shows real damage,
+                                    -- the client's own claim says healthy.
+                                    local liveHealthNormalized = type(live) == 'table' and type(live.health) == 'number'
+                                        and math.max(0, live.health - 100) or nil
+                                    local healthDifferent = liveFresh and liveHealthNormalized ~= nil
+                                        and current.status == 'ON_FOOT' and type(current.health) == 'number'
+                                        and current.health < 30 and liveHealthNormalized > 70
+                                        and not WailsSessionSecurityPrivate.hasActionGrant(src, 'protection')
+                                    if WailsSessionSecurityPrivate.observeTelemetryDivergence(src, 'health', healthDifferent, now) then
+                                        ban(src, 'AntiInfiniteRefill', ('Client telemetry claims healthy while OneSync shows %.0f%% health'):format(current.health))
+                                    end
+                                end
+                            end
                         end
                     elseif src then
                         clearPlayerState(src)

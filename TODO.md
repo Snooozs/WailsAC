@@ -188,6 +188,29 @@
          13.08.). Offen ist nur ein echtes Test-Event pro Kanal; jedes Event sendet `@everyone`. Eine
          Änderung an der Env greift nur per Container-Recreate, nicht per `restart`.
 
+- [ ] **Vier neue NoClip-/Tamper-Checks auf einem echten FXServer verifizieren (Stand 2026-09-22).**
+      Siehe AGENTS.md, „Vier neue NoClip-/Tamper-Checks" — alles nur statisch/fengari getestet, nie
+      auf einem FXServer. Vor jedem Kundeneinsatz nötig, in dieser Reihenfolge:
+      1. **V16 Wall-Probe (client-seitig).** `StartShapeTestCapsule`/`GetShapeTestResult`s
+         Rückgabeform ist eine plausible, keine belegte Lesart. Auf dem Testserver: normal laufen/
+         springen/klettern/schwimmen/Auto fahren, keine False-Positives; danach mit einem Menü durch
+         eine Wand clippen, Ban nach drei aufeinanderfolgenden Samples erwarten.
+      2. **Server-Drift-Akkumulator.** Mit einem künstlich gedrosselten Client (4-6 m/s) durch
+         Geometrie clippen — muss jetzt greifen, wo die alten Einzelsample-Schwellen (8/12 m/s)
+         durchgelassen hätten. Gegenprobe: normales Gehen/Joggen darf nie 15m Drift akkumulieren.
+      3. **Vehicle-NoClip.** Ein Fahrzeug mit deaktivierter Kollision durch Geometrie fahren (Fahrer,
+         nicht Beifahrer) — Ban erwarten. Gegenprobe: normales Fahren, Ein-/Aussteigen, ein Server-
+         Script, das kurzzeitig Fahrzeugkollision abschaltet (z.B. für eine Colshape-Transition).
+      4. **Telemetrie-Divergenz.** Für jede der drei Kinds einen Gegentest fahren: (a) ein Client, der
+         `live_state.speed` künstlich niedrig meldet während er tatsächlich schnell fährt/läuft, (b)
+         ein Client, dessen gemeldete Position stabil bleibt, während der Server ihn klar an anderer
+         Stelle sieht, (c) ein Client, der volle Gesundheit meldet, während der Server kritischen
+         Schaden sieht. Bei allen dreien: kein Ban vor ~8s anhaltendem Widerspruch, kein Ban bei
+         normalem Ping-/Replikationsjitter, kein Ban während eines offenen `movement`/`protection`-
+         Grants.
+      Alle vier liegen auf `worktree-noclip-detections` (Basis `main`@`023cb6b`) und sind noch nicht
+      nach `main` gemerged.
+
 ## Claudes Ideen
 
 Vorschläge, nicht beschlossen. Alles hier ist Detection-Logik im Sinne von Regel Nr. 2 (AGENTS.md):
@@ -233,7 +256,10 @@ dem, wie viel vorhandene Infrastruktur schon trägt. Server beobachtet bereits `
       dafür, dass der Client über sich selbst lügt — gehört damit zum Tamper-Pfad, nicht zu den
       Gameplay-Typen. Braucht großzügige Toleranz und Mindestdauer, weil normaler Desync existiert.
       Für die gehaltene Waffe ist genau das seit 2026-09-21 als reine Panel-Warnung umgesetzt
-      (`observeHeldWeaponClaim`, AGENTS.md); Position, Health und Speed sind offen.
+      (`observeHeldWeaponClaim`, AGENTS.md). Position, Health und Speed sind seit 2026-09-22 über
+      den generischen `observeTelemetryDivergence`-Baustein umgesetzt und bannen (unter Teleport/
+      AntiInfiniteRefill/SpeedHack) — siehe AGENTS.md, „Vier neue NoClip-/Tamper-Checks". Nur
+      statisch getestet, siehe den Livetest-Punkt oben.
 
 - Bewusst **nicht** vorgeschlagen: alles rein Visuelle. ESP, Chams und Aimbot-Overlays hinterlassen
   keinen replizierten Zustand — dieselbe strukturelle Grenze, die AGENTS.md schon für

@@ -1,0 +1,241 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+
+const server = readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8").replace(/\r\n?/g, "\n");
+const client = readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8").replace(/\r\n?/g, "\n");
+
+function extract(source, start, end, label) {
+  const first = source.indexOf(start);
+  assert.ok(first >= 0, `missing start marker (${label}): ${start}`);
+  const last = source.indexOf(end, first + start.length);
+  assert.ok(last > first, `missing end marker (${label}): ${end}`);
+  return source.slice(first, last + end.length);
+}
+
+// ---- Idea 1: server-side sustained low-speed NoClip drift accumulator ---------------------------
+assert.match(
+  server,
+  /local driftUnexplained = noClipActive and noClipStableOnFoot[\s\S]*?current\.speed < 1\.5[\s\S]*?distance > 0\.3 and movementRate <= 12/,
+  "the drift accumulator must only run below the existing single-sample rate gates (<=12 m/s)",
+);
+assert.match(
+  server,
+  /if driftUnexplained then[\s\S]*?current\.noClipDriftDistance =[\s\S]*?\+ distance[\s\S]*?else\s*current\.noClipDriftDistance = 0\s*current\.noClipDriftMs = 0\s*end/,
+  "an explained sample (already caught above, or speed\\/displacement agree) must reset the drift run to zero",
+);
+assert.match(
+  server,
+  /local noClipDriftCandidate = noClipActive[\s\S]*?current\.noClipDriftDistance > 15\.0[\s\S]*?current\.noClipDriftMs >= 3000 and current\.noClipDriftMs <= 15000/,
+  "the drift candidate must require both a minimum accumulated distance and a minimum/maximum accumulation time",
+);
+assert.match(
+  server,
+  /local movementCandidate = teleportCandidate or speedCandidate[\s\S]*?or noClipDriftCandidate/,
+  "the drift candidate must participate in the same action-grant gate as the other movement candidates",
+);
+assert.match(
+  server,
+  /if granted then\s*serverMovementStrikes\[src\] = nil\s*current\.noClipDriftDistance = 0\s*current\.noClipDriftMs = 0/,
+  "a consumed movement grant must also clear the drift accumulator, matching the existing strike-table reset",
+);
+assert.match(
+  server,
+  /if not granted and noClipDriftCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'noclip-drift', 2, 6000\)[\s\S]*?ban\(src, 'NoClip',/,
+  "the drift candidate must require a second confirming sample before banning, same pattern as the other NoClip strikes",
+);
+
+// ---- Idea 2: client-side wall-probe (V16) -------------------------------------------------------
+assert.match(client, /'GetSeatPedIsTryingToEnter', 'StartShapeTestCapsule', 'GetShapeTestResult',/,
+  "StartShapeTestCapsule/GetShapeTestResult must be registered in PROTECTED_DYNAMIC_FUNCTION_NAMES, or privatePinnedNative silently returns nil for them and V16 can never fire");
+assert.match(client, /state\.wallProbeRun = 0\s*if preserveEvidence == true then return end/,
+  "wallProbeRun must reset unconditionally in resetCurrentNoClip, like ragdollMotionRun, since a run cannot span a ped/transition reset");
+const v16Block = extract(client, "-- V16: geometry-aware", "end, true)", "V16 wall-probe");
+assert.doesNotMatch(v16Block, /SetEntityCoords/, "a NoClip probe must never move the player (Regel: no SetEntityCoords as a detection test)");
+assert.match(v16Block, /local probeOk, probeHit = Trusted\.pcall\(function\(\)/,
+  "the shape test must be pcall-wrapped: its exact native behaviour is unverified against real geometry");
+assert.match(v16Block, /if probeOk and probeHit then\s*state\.wallProbeRun = \(state\.wallProbeRun or 0\) \+ 1\s*if state\.wallProbeRun >= 3 then/,
+  "V16 must require three consecutive confirming samples, not a single one, given the native behaviour is unverified");
+assert.match(v16Block, /else\s*state\.wallProbeRun = 0\s*end/,
+  "any inconclusive/failed probe sample must reset the run rather than counting as a miss-tolerant streak");
+assert.match(v16Block, /and not legitimate\s*then/, "V16 must respect the same climbing/vaulting/jumping/falling/ragdoll/swimming/getting-up exemption as V15");
+
+// ---- Idea 3: vehicle NoClip ----------------------------------------------------------------------
+assert.match(
+  client,
+  /if enabled\('NoClip'\) and driver and not hasGrant\('vehicle'\)\s*and native\('GetEntityCollisionDisabled', false, vehicle\) == true[\s\S]*?confirm\(\s*'NoClip', 'vehicle-noclip', 3, 10000,/,
+  "the client vehicle-noclip check must ride the NoClip switch, require the driver's seat and respect the 'vehicle' grant, same as its AntiVehicleGodmode/AntiVehicleRepair siblings",
+);
+assert.match(
+  server,
+  /vehiclePosition = \{ x = vx, y = vy, z = vz \}/,
+  "readTrustedPlayerState must expose vehicle.position for the server-side vehicle-noclip correlation",
+);
+assert.match(
+  server,
+  /current\.status == 'IN_VEHICLE' and current\.vehicle\s*and current\.vehicle\.position[\s\S]*?vehicleNoClipStableSince/,
+  "the vehicle correlation must gate on IN_VEHICLE + a known vehicle position, mirroring the ped on-foot stability latch",
+);
+assert.match(
+  server,
+  /elseif vehicleNoClipCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'vehicle-noclip', 3, 10000\)[\s\S]*?ban\(src, 'NoClip',/,
+  "a vehicle-noclip candidate must go through the same strikeState confirmation and ban() (bypass/enabled-aware) path as every other server movement candidate",
+);
+
+// ---- Idea 4: client telemetry vs. OneSync divergence ---------------------------------------------
+assert.match(client, /health = protectedDynamicFunctions\.GetEntityHealth\(ped\),/,
+  "the live_state sender must send the ped's own health for the telemetry-divergence comparison");
+assert.match(client, /state\.position = \{ x = pedCoords\.x, y = pedCoords\.y, z = pedCoords\.z \}/,
+  "the live_state sender must send the ped's own position for the telemetry-divergence comparison");
+assert.match(
+  server,
+  /if type\(data\.health\) == 'number' and data\.health == data\.health[\s\S]*?state\.health = data\.health/,
+  "sanitizeClientLiveState must validate health with the same NaN guard as its other numeric fields",
+);
+assert.match(
+  server,
+  /if type\(data\.position\) == 'table' then[\s\S]*?px == px and py == py and pz == pz[\s\S]*?state\.position = \{ x = px, y = py, z = pz \}/,
+  "sanitizeClientLiveState must validate position with a NaN/Inf guard before accepting it",
+);
+
+const telemetryDivergenceBlock = extract(
+  server,
+  "-- BEGIN client telemetry vs. OneSync divergence",
+  "-- END client telemetry vs. OneSync divergence",
+  "telemetry divergence helper",
+);
+assert.match(telemetryDivergenceBlock, /freshMs = 4000,\s*spanMs = 8000,\s*rejudgeMs = 60000,/);
+assert.match(telemetryDivergenceBlock, /function WailsSessionSecurityPrivate\.observeTelemetryDivergence\(src, kind, isDifferent, now\)/);
+
+// Only one direction may ever ban per kind - the reverse looks like replication lag/ping and must
+// never be part of the comparison at all.
+assert.match(server, /current\.speed > 8\.0 and live\.speed < 2\.0/,
+  "speed divergence must only judge OneSync-high/claim-low, never the reverse");
+assert.doesNotMatch(server, /live\.speed > [\d.]+ and current\.speed < /,
+  "speed divergence must never also judge claim-high/OneSync-low (that is what replication lag looks like)");
+assert.match(server, /current\.vehicle\.speed > 8\.0 and live\.vehicle\.speed < 2\.0/);
+assert.match(server, /current\.health < 30 and liveHealthNormalized > 70/,
+  "health divergence must only judge OneSync-low/claim-high, never the reverse");
+assert.doesNotMatch(server, /liveHealthNormalized < [\d.]+ and current\.health > /);
+assert.match(
+  server,
+  /current\.status == 'ON_FOOT' and type\(current\.speed\) == 'number'\s*and current\.speed < 2\.0 and type\(current\.position\) == 'table'/,
+  "position divergence must only be judged while the server itself sees the player roughly stationary, or a fast-moving player's stale claim would look identical to a lie",
+);
+
+for (const [kind, grantCategory, detectionType] of [
+  ["speed", "'movement'", "'SpeedHack'"],
+  ["vehicleSpeed", "'movement'", "'SpeedHack'"],
+  ["position", "'movement'", "'Teleport'"],
+  ["health", "'protection'", "'AntiInfiniteRefill'"],
+]) {
+  assert.match(
+    server,
+    new RegExp(`hasActionGrant\\(src, ${grantCategory}\\)[\\s\\S]*?observeTelemetryDivergence\\(src, '${kind}',`),
+    `${kind} must respect an open ${grantCategory} action grant before ever reaching observeTelemetryDivergence`,
+  );
+  assert.match(
+    server,
+    new RegExp(`observeTelemetryDivergence\\(src, '${kind}',[\\s\\S]*?ban\\(src, ${detectionType},`),
+    `${kind} must ban through ban() (bypass/enabled-aware) under ${detectionType}, not a raw reportAndBanPlayer`,
+  );
+}
+
+// ---- Behavioural test: observeTelemetryDivergence in a real Lua VM ------------------------------
+const timerHelpers = extract(
+  server,
+  "function WailsSessionSecurityPrivate.timerDelta(later, earlier)",
+  "    return epoch\nend",
+  "timer/epoch helpers",
+);
+
+const program = `
+local cases = 0
+local function check(label, actual, expected)
+    cases = cases + 1
+    if actual ~= expected then
+        error(label .. ': got ' .. tostring(actual) .. ', expected ' .. tostring(expected), 0)
+    end
+end
+
+local WailsSessionSecurityPrivate = {
+    timerModulus = 4294967296,
+    timerHalfRange = 2147483648,
+    connectionEpochs = {},
+    nextConnectionEpoch = 0,
+}
+
+${timerHelpers}
+${telemetryDivergenceBlock}
+
+local P = WailsSessionSecurityPrivate
+P.ensureConnectionEpoch(1)
+P.ensureConnectionEpoch(2)
+
+-- Never different: never judges.
+for now = 1000, 1000 + P.telemetryClaimLimits.spanMs + 5000, 1000 do
+    check('never-different', P.observeTelemetryDivergence(1, 'speed', false, now), false)
+end
+
+-- Different, but for less than spanMs: must not judge yet.
+local base = 50000
+check('short-run-1', P.observeTelemetryDivergence(1, 'speed', true, base), false)
+check('short-run-2', P.observeTelemetryDivergence(1, 'speed', true, base + P.telemetryClaimLimits.spanMs - 1), false)
+
+-- Continuing past spanMs judges exactly once, then enters the rejudge cooldown. Firing resets
+-- mismatchSince, so the very next sample starts a fresh accumulation window (mirrors
+-- observeHeldWeaponClaim's noticeAt/mismatchSince shape exactly).
+local confirmedAt = base + P.telemetryClaimLimits.spanMs
+check('confirmed', P.observeTelemetryDivergence(1, 'speed', true, confirmedAt), true)
+check('post-ban-fresh-window-starts', P.observeTelemetryDivergence(1, 'speed', true, confirmedAt + 1), false)
+
+-- The new window's own span (from confirmedAt+1) is long satisfied by the time the rejudge
+-- cooldown (from confirmedAt) is one tick from expiring, so only the cooldown is still blocking.
+local justBeforeCooldownExpires = confirmedAt + P.telemetryClaimLimits.rejudgeMs - 1
+check('cooldown-still-blocks', P.observeTelemetryDivergence(1, 'speed', true, justBeforeCooldownExpires), false)
+
+-- Once the rejudge cooldown clears, a divergence that has persisted continuously the whole time
+-- fires again immediately - mismatchSince was never cleared while the cooldown blocked it, so it
+-- does not need to restart its span from the moment the cooldown cleared.
+local cooldownExpires = confirmedAt + P.telemetryClaimLimits.rejudgeMs
+check('fires-again-once-cooldown-clears', P.observeTelemetryDivergence(1, 'speed', true, cooldownExpires), true)
+
+-- A single clean sample mid-run resets the accumulation entirely. The clean sample itself only
+-- clears mismatchSince; the next true call establishes a brand new baseline (and itself still
+-- returns false) rather than resuming the 6000ms that had already elapsed before the clean sample.
+local resetBase = 200000
+check('reset-run-1', P.observeTelemetryDivergence(2, 'speed', true, resetBase), false)
+check('reset-run-2', P.observeTelemetryDivergence(2, 'speed', true, resetBase + 4000), false)
+check('reset-clean-sample', P.observeTelemetryDivergence(2, 'speed', false, resetBase + 6000), false)
+local newBaseline = resetBase + 6000 + 1000
+check('reset-run-establishes-new-baseline', P.observeTelemetryDivergence(2, 'speed', true, newBaseline), false)
+check('reset-run-must-not-confirm-early', P.observeTelemetryDivergence(2, 'speed', true, newBaseline + P.telemetryClaimLimits.spanMs - 1), false)
+check('reset-run-confirms-after-full-span', P.observeTelemetryDivergence(2, 'speed', true, newBaseline + P.telemetryClaimLimits.spanMs), true)
+
+-- Different kinds for the same src are independent state machines: 'speed' having already
+-- accumulated a full spanMs must not let a brand new 'position' run fire on its very first sample.
+local kindBase = 400000
+check('kind-speed-1', P.observeTelemetryDivergence(1, 'speed', true, kindBase), false)
+check('kind-position-does-not-inherit-speed-time', P.observeTelemetryDivergence(1, 'position', true, kindBase + P.telemetryClaimLimits.spanMs), false)
+check('kind-speed-confirms-on-its-own-schedule', P.observeTelemetryDivergence(1, 'speed', true, kindBase + P.telemetryClaimLimits.spanMs), true)
+
+-- A connection-epoch change (reconnect under the same numeric source id) must not inherit a
+-- half-accumulated run from the previous connection.
+local epochBase = 600000
+check('epoch-run-1', P.observeTelemetryDivergence(1, 'health', true, epochBase), false)
+P.connectionEpochs[1] = P.connectionEpochs[1] + 1
+check('epoch-reset-must-not-inherit', P.observeTelemetryDivergence(1, 'health', true, epochBase + P.telemetryClaimLimits.spanMs), false)
+
+return cases
+`;
+
+const L = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(L);
+const status = lauxlib.luaL_dostring(L, to_luastring(program));
+if (status !== lua.LUA_OK) {
+  throw new Error(`observeTelemetryDivergence vector failed: ${to_jsstring(lua.lua_tostring(L, -1))}`);
+}
+const caseCount = lua.lua_tonumber(L, -1);
+assert.ok(caseCount >= 15, `expected at least 15 cases, ran ${caseCount}`);
+
+console.log(`NoClip drift/wall-probe/vehicle structural checks and observeTelemetryDivergence: PASS (${caseCount} VM cases)`);
