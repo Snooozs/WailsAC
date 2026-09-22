@@ -830,7 +830,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'IsCinematicCamInputActive', 'IsPlayerFreeForAmbientTask', 'IsPedJumpingOutOfVehicle',
     'IsEntityOnScreen', 'IsEntityOccluded', 'IsVehicleStopped', 'IsVehicleOnAllWheels',
     'GetVehiclePedIsEntering', 'GetPedParachuteState', 'IsEntityAttached', 'GetClosestVehicle',
-    'GetSeatPedIsTryingToEnter', 'StartShapeTestCapsule', 'GetShapeTestResult',
+    'GetSeatPedIsTryingToEnter',
     'NetworkGetNetworkIdFromEntity', 'GetNetworkTime', 'SetEntityCoords',
     'GetControlNormal', 'GetTimeSinceLastInput', 'GetNuiCursorPosition', 'GetActiveScreenResolution',
     'SetCursorLocation', 'IsNuiFocused', 'IsHudComponentActive', 'IsDisabledControlPressed',
@@ -17349,7 +17349,6 @@ threadRuntime.create(function()
         -- An unbroken run cannot span a ped replacement or a transition; restarting it is the
         -- whole point of counting consecutively.
         state.ragdollMotionRun = 0
-        state.wallProbeRun = 0
         if preserveEvidence == true then return end
         state.safeCoords = nil
         state.universalWarns = 0
@@ -17541,7 +17540,6 @@ threadRuntime.create(function()
                 -- two-second cadence a fixed 1.0m threshold would have meant 0.5m/s instead of the
                 -- 1.0m/s this check was written for - a walking pace either side of the line.
                 -- Derive the speed explicitly and keep the original 1.0m/s intent intact.
-                local wallProbeFrom = state.lastCoords
                 local movement = state.lastCoords and #(coords - state.lastCoords) or 0
                 local movedForMs = state.lastCoordsAt
                     and (now - state.lastCoordsAt) % 4294967296 or 0
@@ -17554,43 +17552,6 @@ threadRuntime.create(function()
                     and movement / (movedForMs / 1000.0) >= 1.0
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V15 / Susano)')
-                end
-                -- V16: geometry-aware, independent of every flag-based check above. A menu that
-                -- moves the ped only via a raw coordinate-teleport native, never touching
-                -- collision or any task/ragdoll flag, passes every V1-V15 and legacy check because
-                -- all of them key off collision/ragdoll/fall flags or envelope math, never off
-                -- whether solid geometry was actually in the way. Cast a capsule between the last
-                -- sample and this one - the same pair V15 already derives its speed from.
-                --
-                -- UNVERIFIED against real GTA geometry (Regel Nr. 3): StartShapeTestCapsule's
-                -- trace-flag/options arguments and GetShapeTestResult's exact return shape here are
-                -- a plausible reading of the native, not a confirmed one, and must be checked
-                -- against a real FXServer before this ever reaches a customer. Guarded accordingly:
-                -- any unexpected error, a still-pending test or a missing `hit` is "no evidence this
-                -- sample", never a hit, and a ban needs three consecutive confirming samples, not one.
-                if wallProbeFrom and movedForMs > 0 and movedForMs < 10000
-                    and movement > 0.5
-                    and privatePinnedNative('IsPedOnFoot')(ped)
-                    and not legitimate
-                then
-                    local probeOk, probeHit = Trusted.pcall(function()
-                        local rayHandle = privatePinnedNative('StartShapeTestCapsule')(
-                            wallProbeFrom.x, wallProbeFrom.y, wallProbeFrom.z,
-                            coords.x, coords.y, coords.z,
-                            0.3, -1, ped, 7
-                        )
-                        local _, hit = privatePinnedNative('GetShapeTestResult')(rayHandle)
-                        return hit == true or hit == 1
-                    end)
-                    if probeOk and probeHit then
-                        state.wallProbeRun = (state.wallProbeRun or 0) + 1
-                        if state.wallProbeRun >= 3 then
-                            state.wallProbeRun = 0
-                            trustedBanPlayer('NoClip', 'Player tried to use noclip (V16 / wall-probe)')
-                        end
-                    else
-                        state.wallProbeRun = 0
-                    end
                 end
             end, true)
         end

@@ -52,19 +52,11 @@ assert.match(
 );
 
 // ---- Idea 2: client-side wall-probe (V16) -------------------------------------------------------
-assert.match(client, /'GetSeatPedIsTryingToEnter', 'StartShapeTestCapsule', 'GetShapeTestResult',/,
-  "StartShapeTestCapsule/GetShapeTestResult must be registered in PROTECTED_DYNAMIC_FUNCTION_NAMES, or privatePinnedNative silently returns nil for them and V16 can never fire");
-assert.match(client, /state\.wallProbeRun = 0\s*if preserveEvidence == true then return end/,
-  "wallProbeRun must reset unconditionally in resetCurrentNoClip, like ragdollMotionRun, since a run cannot span a ped/transition reset");
-const v16Block = extract(client, "-- V16: geometry-aware", "end, true)", "V16 wall-probe");
-assert.doesNotMatch(v16Block, /SetEntityCoords/, "a NoClip probe must never move the player (Regel: no SetEntityCoords as a detection test)");
-assert.match(v16Block, /local probeOk, probeHit = Trusted\.pcall\(function\(\)/,
-  "the shape test must be pcall-wrapped: its exact native behaviour is unverified against real geometry");
-assert.match(v16Block, /if probeOk and probeHit then\s*state\.wallProbeRun = \(state\.wallProbeRun or 0\) \+ 1\s*if state\.wallProbeRun >= 3 then/,
-  "V16 must require three consecutive confirming samples, not a single one, given the native behaviour is unverified");
-assert.match(v16Block, /else\s*state\.wallProbeRun = 0\s*end/,
-  "any inconclusive/failed probe sample must reset the run rather than counting as a miss-tolerant streak");
-assert.match(v16Block, /and not legitimate\s*then/, "V16 must respect the same climbing/vaulting/jumping/falling/ragdoll/swimming/getting-up exemption as V15");
+// Removed 2026-09-22: never verified against real GTA geometry and pulled before any customer
+// exposure. StartShapeTestCapsule/GetShapeTestResult, wallProbeRun and the V16 block no longer
+// exist in client.lua.
+assert.doesNotMatch(client, /StartShapeTestCapsule|GetShapeTestResult|wallProbeRun|V16/,
+  "the geometry-aware wall-probe (V16) was removed and must not come back");
 
 // ---- Idea 3: vehicle NoClip ----------------------------------------------------------------------
 assert.match(
