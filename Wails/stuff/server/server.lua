@@ -12885,33 +12885,13 @@ WailsSessionSecurityPrivate.weaponArbitration = {
     -- One pending entry per distinct weapon. A player who produces more than this is not a latency
     -- artefact, so the overflow report is judged immediately instead of being queued.
     maxPending = 16,
-    noticeIntervalMs = 600000,
 }
 WailsSessionSecurityPrivate.pendingWeaponSuspicions = {} -- [src] = { connectionEpoch, byHash = { [hash] = entry }, count }
-WailsSessionSecurityPrivate.weaponArbitrationNoticeAt = nil
 function WailsSessionSecurityPrivate.resolveWeaponSuspicionOnClient(src, hash)
     -- Same push the real attributions use, under this resource's own name. The client accepts it
     -- while the resource is started, and recordWeaponAttribution does not count it as proof that
     -- attribution works.
     return WailsSessionSecurityPrivate.pushInstalledWeaponUpdate(src, 'GiveWeaponToPed', hash, resourceName)
-end
-function WailsSessionSecurityPrivate.noteUnprovenWeaponReport(src, weaponName)
-    local now = GetGameTimer()
-    local last = WailsSessionSecurityPrivate.weaponArbitrationNoticeAt
-    if last ~= nil and WailsSessionSecurityPrivate.timerElapsed(now, last)
-        < WailsSessionSecurityPrivate.weaponArbitration.noticeIntervalMs
-    then
-        return
-    end
-    WailsSessionSecurityPrivate.weaponArbitrationNoticeAt = now
-    WailsSessionSecurityPrivate.emitPanelLog(
-        'warning',
-        'Weapon inventory',
-        ('AntiWeaponSpawner saw an unattributed weapon (%s) on %s, but no resource has attributed a weapon on this server since it started, so a framework loadout cannot be told apart from a spawned weapon. Not enforced. Integrate the resources that hand out weapons (wails install) or attribute loadouts with exports.Wails:AttributeWeapon.'):format(
-            tostring(weaponName),
-            tostring(GetPlayerName(src) or ('#' .. tostring(src)))
-        )
-    )
 end
 function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detectionType, reason, acknowledge)
     if detectionType ~= 'AntiWeaponSpawner' or type(reason) ~= 'string' then return false end
@@ -12952,19 +12932,10 @@ function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detecti
     end
     if pending.byHash[hash] == nil then
         if pending.count >= P.weaponArbitration.maxPending then
-            -- Overflow is judged now instead of queued (see maxPending's own comment), but "now"
-            -- must still mean arbitration's judgment, not a silent drop to the pre-fix unconditional
-            -- ban path with none of this function's protection. The liveness gate is the one check
-            -- that still applies immediately; only it, not the 10s grace, since the whole point of
-            -- the cap is to not wait on a player already producing more distinct weapons than one
-            -- legitimate loadout does.
-            if P.weaponAttributionSeenAt == nil then
-                logPlayerDev(src, ('weapon report %s not enforced: pending queue full and no weapon attribution has been seen on this server since it started'):format(weaponName))
-                P.noteUnprovenWeaponReport(src, weaponName)
-                acknowledge()
-                P.resolveWeaponSuspicionOnClient(src, hash)
-                return true
-            end
+            -- Overflow is judged now instead of queued (see maxPending's own comment): a player
+            -- already producing more distinct weapons than one legitimate loadout does isn't worth
+            -- waiting on. No liveness gate here anymore either (2026-09-22, owner-authorized) - see
+            -- decideWeaponSuspicion for the reasoning and the accepted false-positive trade-off.
             return false
         end
         pending.byHash[hash] = {
@@ -13000,16 +12971,11 @@ function WailsSessionSecurityPrivate.decideWeaponSuspicion(src, hash, entry)
         P.resolveWeaponSuspicionOnClient(src, hash)
         return
     end
-    -- Liveness gate. If nothing but Wails itself has attributed a weapon since this server booted,
-    -- the channel that legitimises a weapon has not been shown to work here, an unattributed
-    -- weapon cannot be told from a framework loadout, and banning would ban the loadouts. This is
-    -- a fault of the integration, not a mode: the first real attribution opens it for good.
-    if P.weaponAttributionSeenAt == nil then
-        logPlayerDev(src, ('weapon report %s not enforced: no weapon attribution has been seen on this server since it started'):format(entry.name))
-        P.noteUnprovenWeaponReport(src, entry.name)
-        P.resolveWeaponSuspicionOnClient(src, hash)
-        return
-    end
+    -- No liveness gate: an unattributed weapon is judged and banned even if this server has never
+    -- seen a proven attribution since boot (2026-09-22, owner-authorized after risk disclosure -
+    -- see the git log for this change). Accepted trade-off: a server whose weapon-granting
+    -- resources are not Wails-integrated (wails install / exports.Wails:AttributeWeapon) will ban
+    -- legitimate framework loadouts here, same as any other unattributed weapon.
     logPlayerDev(src, ('weapon report %s confirmed: still no attribution after %dms'):format(
         entry.name, P.weaponArbitration.graceMs
     ))
@@ -13161,10 +13127,6 @@ function WailsSessionSecurityPrivate.judgeHeldWeaponMismatch(src, mismatch, serv
         skipped = 'the weapon the server sees is attributed'
     elseif P.hasGameplayBypass(src, 'AntiWeaponSpawner') or P.hasClientReportActionWindow(src, 'AntiWeaponSpawner') then
         skipped = 'exempt player or open grant window'
-    elseif P.weaponAttributionSeenAt == nil then
-        -- Same liveness gate as the inventory lane: without a proven attribution channel an
-        -- unattributed weapon says nothing about where it came from.
-        skipped = 'no weapon attribution has been seen on this server since it started'
     end
     if skipped ~= nil then
         logPlayerDev(src, ('held weapon mismatch (client %s, server %s) not enforced: %s'):format(

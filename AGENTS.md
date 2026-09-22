@@ -1376,6 +1376,20 @@ deployed/getestet.
   existieren, zeigt erst ein Live-Lauf. **Falle bei der Ursachenforschung:** `server_logs` in der
   Produktions-DB speichert nur die Kategorien „Wails Command“, „Remote-Konsole“ und „ADMIN“ — dass
   dort keine „Weapon attribution“-Zeile steht, beweist nicht, dass nie attribuiert wurde.
+- **Die Liveness-Gate (`weaponAttributionSeenAt` als Ban-Bedingung) ist entfernt (Stand 2026-09-22,
+  von Claude, nach Regel Nr. 2 zweifach vom Owner autorisiert; nur statisch/fengari verifiziert,
+  nie auf einem FXServer).** Weder `arbitrateWeaponInventoryReport`/`decideWeaponSuspicion` noch
+  `judgeHeldWeaponMismatch` prüfen noch, ob seit Boot überhaupt eine Waffe attribuiert wurde — ein
+  unattribuierter Waffen-Report bannt jetzt auch auf einem Server, der die Attributionsstrecke nie
+  bewiesen hat. Bewusst in Kauf genommener Trade-off (Risikoabwägung im Detail: Git-Log dieses
+  Commits): ein Server, dessen waffenvergebende Resources nicht Wails-integriert sind
+  (`wails install` / `exports.Wails:AttributeWeapon`), bannt dort künftig auch legitime
+  Framework-Loadouts. `noteUnprovenWeaponReport` und die zugehörige Panel-Warnung sind entfernt
+  (keine Aufrufstelle mehr). Die folgenden Absätze beschreiben zusätzlich den historischen Zustand
+  MIT Gate (Kontext, warum das ursprünglich so gebaut wurde) — jede Erwähnung von „Liveness-Gate“ /
+  `weaponAttributionSeenAt` darin als Ban-Bedingung ist überholt. `weaponAttributionSeenAt` selbst
+  existiert weiterhin, aber nur noch für die Wails-Platzhalter-Gültigkeitsfrage in
+  `weaponAttributedFor` (unverändert, siehe Fund 4 im Review unten).
 - **Der Client-Report der Inventory-Lane ist ein Kandidat, den der Server urteilt (Stand 2026-09-21,
   von Claude, Owner-Freigabe nach Regel Nr. 2 für genau diese Aufgabe; nicht live getestet).**
   Vorher bannte der Server auf das Wort des Clients: zwei Scans im Abstand von 1,5 s in dessen
@@ -1587,21 +1601,16 @@ deployed/getestet.
      `noClipDriftDistance`/`noClipDriftMs`/`noClipDriftCandidate`/der Strike-Key `noclip-drift`
      existieren nicht mehr. Die 10s-Admission-Grace (`noClipStableOnFoot`) bleibt bestehen — sie
      gate weiterhin `verticalNoClipCandidate`/`horizontalNoClipCandidate`.
-  2. **Client-seitiger Wall-Probe, „V16"** (`client.lua`, `noClipV1V15`-Zyklus). Alle 15 bisherigen
-     Signaturen hängen an Kollisions-/Ragdoll-/Fall-Flags oder Envelope-Vergleichen — keine prüft,
-     ob zwischen letzter validierter Position und jetzt überhaupt feste Geometrie lag. Ein Menü, das
-     den Ped ausschließlich über einen rohen Koordinaten-Teleport-Native versetzt, ohne je Kollision
-     oder einen Task-/Ragdoll-Flag anzufassen, kommt an jeder bestehenden Prüfung vorbei. V16 castet
-     zwischen dem letzten und dem aktuellen Sample (demselben Paar, aus dem V15 schon seine
-     Geschwindigkeit ableitet) einen Capsule-Shape-Test. **Ausdrücklich unverifiziert gegen echte
-     GTA-Geometrie** (Regel Nr. 3): `StartShapeTestCapsule`/`GetShapeTestResult`s genaue
-     Trace-Flags/Rückgabeform sind eine plausible, keine belegte Lesart und müssen vor jedem
-     Kundeneinsatz an einem echten FXServer geprüft werden. Deshalb defensiv gebaut: jeder
-     unerwartete Fehler, ein noch nicht abgeschlossener Test oder ein fehlendes `hit` zählt als
-     „kein Treffer", nie als Treffer, und ein Bann braucht drei aufeinanderfolgende bestätigende
-     Samples statt eines einzelnen. `StartShapeTestCapsule`/`GetShapeTestResult` mussten zusätzlich
-     in `PROTECTED_DYNAMIC_FUNCTION_NAMES` aufgenommen werden — ohne diesen Eintrag liefert
-     `privatePinnedNative` für beide `nil` und V16 wäre ein stiller No-Op gewesen.
+  2. **Client-seitiger Wall-Probe, „V16" — entfernt (2026-09-22).** Castete zwischen dem letzten
+     und dem aktuellen Sample (demselben Paar, aus dem V15 schon seine Geschwindigkeit ableitet)
+     einen `StartShapeTestCapsule`-Test gegen feste Geometrie. Nie an einem echten FXServer
+     verifiziert (Regel Nr. 3) und ersatzlos rausgenommen, bevor die Native-Annahme je geprüft
+     wurde. `StartShapeTestCapsule`/`GetShapeTestResult` sind aus
+     `PROTECTED_DYNAMIC_FUNCTION_NAMES` entfernt, `state.wallProbeRun` existiert nicht mehr. Die
+     übrigen V1–V15-Signaturen (Kollisions-/Ragdoll-/Fall-Flags, Envelope-Vergleiche) sind
+     unverändert; die Lücke, die V16 schließen sollte — ein Menü, das den Ped ausschließlich über
+     einen rohen Koordinaten-Teleport-Native versetzt, ohne Kollision oder einen Task-/Ragdoll-Flag
+     anzufassen — bleibt offen.
   3. **Vehicle-NoClip.** Bisher wurde `GetEntityCollisionDisabled` nur je auf dem Ped geprüft;
      `AntiVehicleModifications` deckt Top-Speed/Beschleunigung/Rocket-Boost ab, nie Kollision — ein
      Fahrzeug, dessen eigene Kollision deaktiviert wird, um damit durch Geometrie zu fahren, war

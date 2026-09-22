@@ -178,7 +178,7 @@ local function reset()
     bans, pushes, panelLogs, devLogs, bypass, window = {}, {}, {}, {}, {}, {}
     P.connectionEpochs, P.nextConnectionEpoch = {}, 0
     P.weaponAttributionMirror, P.weaponAttributionSeenAt = {}, nil
-    P.pendingWeaponSuspicions, P.weaponArbitrationNoticeAt = {}, nil
+    P.pendingWeaponSuspicions = {}
     P.heldWeaponClaims = {}
 end
 local function join(src)
@@ -247,6 +247,10 @@ reset(); join(7)
 P.recordWeaponAttribution(7, 'GiveWeaponToPed', 'WEAPON_PISTOL', 'Wails')
 check('own-resource attribution is recorded', P.weaponAttributedFor(7, pistol), true)
 check('...but does not prove the channel works', P.weaponAttributionSeenAt, nil)
+-- ...and a Wails-owned entry only counts as valid while the channel stays unproven: once a real
+-- attribution is seen elsewhere, it stops covering for the weapon it was a placeholder for.
+join(99); P.recordWeaponAttribution(99, 'GiveWeaponToPed', 'WEAPON_NIGHTSTICK', 'es_extended')
+check('...and a Wails-owned entry is re-armed once the channel is proven', P.weaponAttributedFor(7, pistol), false)
 
 -- pushInstalledWeaponUpdate must feed the mirror, and keep pushing if the mirror fails.
 reset(); join(7)
@@ -285,45 +289,39 @@ handled, acked = report(7, 'WEAPON_PISTOL')
 check('grant window: handled and acknowledged', handled and acked == 1, true)
 check('grant window: no ban', #bans, 0)
 
--- 2c. no resource other than Wails has attributed a weapon since boot: when the grace runs out the
--- report cannot be told from a loadout. The gate is applied at the DECISION, not at the report.
+-- 2c. no resource other than Wails has attributed a weapon since boot: the report is judged and
+-- banned exactly like any other unattributed report once the grace runs out. There is no liveness
+-- gate anymore (2026-09-22, owner-authorized after risk disclosure): a server that has never seen
+-- a proven attribution bans a spawned weapon the same as one where the channel is proven.
 reset(); join(7)
 handled, acked = report(7, 'WEAPON_PISTOL')
 check('unproven: handled and acknowledged', handled and acked == 1, true)
 check('unproven: waits like every other report', P.pendingWeaponSuspicions[7].count, 1)
-check('unproven: nothing decided before the grace', #panelLogs + #bans, 0)
+check('unproven: nothing decided before the grace', #bans, 0)
 clock = clock + grace; P.processWeaponSuspicions()
-check('unproven: not enforced', #bans, 0)
+check('unproven: banned even though the channel was never proven', #bans, 1)
+check('unproven: under the weapon detection', bans[1].detectionType, 'AntiWeaponSpawner')
 check('unproven: nothing left queued', next(P.pendingWeaponSuspicions), nil)
-check('unproven: operator told', #panelLogs, 1)
-check('unproven: as a warning', panelLogs[1].severity, 'warning')
-check('unproven: the client is resolved', pushes[#pushes].resource, 'Wails')
-check('unproven: resolving does not switch the gate', P.weaponAttributionSeenAt, nil)
-report(7, 'WEAPON_MICROSMG'); clock = clock + grace; P.processWeaponSuspicions()
-check('unproven: a second weapon does not repeat the notice', #panelLogs, 1)
-clock = clock + P.weaponArbitration.noticeIntervalMs + 1
-report(7, 'WEAPON_BAT'); clock = clock + grace; P.processWeaponSuspicions()
-check('unproven: the notice repeats after its interval', #panelLogs, 2)
--- ...and it stays unproven no matter how many were resolved: the same weapon later is attributed.
-check('unproven: the resolved weapon is attributed afterwards', P.weaponAttributedFor(7, pistol), true)
--- ...but only WHILE it stays unproven. A synthetic (Wails-owned) resolution is a fail-open
--- placeholder for an unproven channel, not proof; once the gate opens, the mechanism it stood in
--- for is shown to work, and it must not outlive that - "the first real attribution opens it for
--- good" has to apply to weapons resolved before it too, or a player who is first to hold an
--- unattributed weapon right after a restart keeps it exempt forever, on a server that a moment
--- later proves attribution works for everyone else.
-join(99); P.recordWeaponAttribution(99, 'GiveWeaponToPed', 'WEAPON_NIGHTSTICK', 'es_extended')
-check('gate opened afterwards: the same weapon is re-armed', P.weaponAttributedFor(7, pistol), false)
 
--- 2c'. a report that arrives before the first attribution since boot is not waved through: if the
--- channel is proven while it waits (the first player's loadout arrives), the weapon is judged.
+-- 2c'. a late attribution of the SAME weapon still spares it, proven channel or not - only the
+-- attribution matters, never whether the channel has ever been proven.
+reset(); join(7)
+report(7, 'WEAPON_PISTOL')
+clock = clock + grace - 2000
+P.recordWeaponAttribution(7, 'GiveWeaponToPed', 'WEAPON_PISTOL', 'es_extended')
+clock = clock + 2000
+P.processWeaponSuspicions()
+check('unproven channel, late attribution: no ban', #bans, 0)
+check('unproven channel, late attribution: the client is resolved', pushes[#pushes].resource, 'Wails')
+
+-- 2c''. a proven channel with a DIFFERENT weapon never spares the one that is still unattributed -
+-- proving the channel is not itself an exemption.
 reset(); join(7)
 report(7, 'WEAPON_PISTOL')
 clock = clock + 1000
 join(99); P.recordWeaponAttribution(99, 'GiveWeaponToPed', 'WEAPON_NIGHTSTICK', 'es_extended')
-check('gate opened while waiting: the channel is proven', P.weaponAttributionSeenAt ~= nil, true)
 clock = clock + grace - 1000; P.processWeaponSuspicions()
-check('gate opened while waiting: the still-unattributed weapon is judged', #bans, 1)
+check('channel proven meanwhile by another weapon: the still-unattributed weapon is judged', #bans, 1)
 -- ...and the weapon its own loadout attributed in the meantime is spared.
 reset(); join(7)
 report(7, 'WEAPON_PISTOL')
@@ -410,17 +408,13 @@ handled, acked = report(7, 'WEAPON_OVERFLOW')
 check('overflow is not swallowed: the caller keeps the report', handled, false)
 check('overflow: not acknowledged here', acked, 0)
 
--- 2h'. overflow on an UNPROVEN channel does not fall through to the old unconditional ban path -
--- it gets exactly the same liveness-gate protection every other report in the window gets, and
--- immediately rather than after a grace, since maxPending's whole point is not to wait on a
--- player already producing more distinct weapons than one legitimate loadout does.
+-- 2h'. overflow behaves the same whether or not the channel has ever been proven - there is no
+-- liveness gate anymore, so an unproven channel gets no special treatment on overflow either.
 reset(); join(7)
 for i = 1, P.weaponArbitration.maxPending do report(7, 'WEAPON_Y' .. i) end
 handled, acked = report(7, 'WEAPON_OVERFLOW')
-check('unproven overflow: handled and acknowledged here, not left to the caller', handled and acked == 1, true)
-check('unproven overflow: not enforced', #bans, 0)
-check('unproven overflow: the client is resolved', pushes[#pushes].resource, 'Wails')
-check('unproven overflow: queue still at its bound, no entry created for it', P.pendingWeaponSuspicions[7].count, P.weaponArbitration.maxPending)
+check('unproven overflow: not swallowed here either', handled, false)
+check('unproven overflow: not acknowledged here', acked, 0)
 
 -- 2i. anything that is not exactly this reason keeps the existing path.
 reset(); join(7); proveAttributionWorks()
@@ -535,13 +529,10 @@ check('the difference is signed-hash agnostic', runFor(8, 30000, -1569615261, 27
 local W = P.normalizeWeaponHash(GetHashKey('WEAPON_PISTOL'))
 local function contradiction(replicated) return { claimed = 111, replicated = replicated or W, persistedMs = 9000 } end
 
+-- No liveness gate: a fresh server (nothing attributed since boot) still bans an unattributed held
+-- weapon (2026-09-22, owner-authorized after risk disclosure).
 reset(); join(7)
-check('judge: gate closed, nothing enforced', P.judgeHeldWeaponMismatch(7, contradiction(), true, true), false)
-check('judge: gate closed, no ban', #bans, 0)
-check('judge: the skip is explained', devLogs[#devLogs]:find('no weapon attribution has been seen', 1, true) ~= nil, true)
-
-reset(); join(7); proveAttributionWorks()
-check('judge: an unattributed weapon the server sees held is banned', P.judgeHeldWeaponMismatch(7, contradiction(), true, true), true)
+check('judge: bans even on a fresh, never-proven channel', P.judgeHeldWeaponMismatch(7, contradiction(), true, true), true)
 check('judge: one ban', #bans, 1)
 check('judge: under the weapon detection', bans[1].detectionType, 'AntiWeaponSpawner')
 check('judge: the reason names the contradiction', bans[1].reason:find('Held weapon contradicts the client report', 1, true) ~= nil, true)
@@ -669,10 +660,6 @@ const mutations = [
     // before execution ever reaches the two checks below it - a second, earlier witness of the same
     // reintroduced bug, not a different one.
     /own-resource attribution is recorded|does not prove the channel works|resolving does not switch the gate/],
-  // The gate is what keeps an unobserved server from banning every loadout.
-  ["    if P.weaponAttributionSeenAt == nil then\n        logPlayerDev(src, ('weapon report %s not enforced",
-    "    if false then\n        logPlayerDev(src, ('weapon report %s not enforced",
-    /unproven/],
   // The grace is the whole point: a late observation has to be able to attribute the weapon.
   ["if entry ~= nil and P.timerReached(now, entry.dueAt) then", "if entry ~= nil and true then",
     /no ban yet|one millisecond early|late attribution/],
@@ -696,30 +683,15 @@ const mutations = [
   ["if pending.byHash[hash] == nil then\n        if pending.count >= P.weaponArbitration.maxPending then",
     "do\n        if pending.count >= P.weaponArbitration.maxPending then",
     /repeated report/],
-  // Unbounded queueing would swallow the report of a player producing dozens of weapons, and
-  // overflow must still get the liveness gate rather than falling to the pre-fix ban path.
+  // Unbounded queueing would swallow the report of a player producing dozens of weapons.
   [`        if pending.count >= P.weaponArbitration.maxPending then
-            -- Overflow is judged now instead of queued (see maxPending's own comment), but "now"
-            -- must still mean arbitration's judgment, not a silent drop to the pre-fix unconditional
-            -- ban path with none of this function's protection. The liveness gate is the one check
-            -- that still applies immediately; only it, not the 10s grace, since the whole point of
-            -- the cap is to not wait on a player already producing more distinct weapons than one
-            -- legitimate loadout does.
-            if P.weaponAttributionSeenAt == nil then
-                logPlayerDev(src, ('weapon report %s not enforced: pending queue full and no weapon attribution has been seen on this server since it started'):format(weaponName))
-                P.noteUnprovenWeaponReport(src, weaponName)
-                acknowledge()
-                P.resolveWeaponSuspicionOnClient(src, hash)
-                return true
-            end
+            -- Overflow is judged now instead of queued (see maxPending's own comment): a player
+            -- already producing more distinct weapons than one legitimate loadout does isn't worth
+            -- waiting on. No liveness gate here anymore either (2026-09-22, owner-authorized) - see
+            -- decideWeaponSuspicion for the reasoning and the accepted false-positive trade-off.
             return false
         end
 `, "", /overflow|queue fills to its bound/],
-  // On overflow, the liveness gate must still be applied - removing just that check reverts to the
-  // pre-fix behaviour of banning immediately regardless of whether the channel is even proven.
-  ["            if P.weaponAttributionSeenAt == nil then\n                logPlayerDev(src, ('weapon report %s not enforced: pending queue full",
-    "            if false then\n                logPlayerDev(src, ('weapon report %s not enforced: pending queue full",
-    /unproven overflow/],
   // Modular arithmetic on the game timer.
   ["function WailsSessionSecurityPrivate.timerReached(now, deadline)\n    return WailsSessionSecurityPrivate.timerDelta(now, deadline) >= 0\nend",
     "function WailsSessionSecurityPrivate.timerReached(now, deadline)\n    return now >= deadline\nend",
@@ -729,8 +701,6 @@ const mutations = [
     "    elseif false then\n        skipped = 'the server sees nothing held'", /server sees nothing held/],
   ["    elseif P.weaponAttributedFor(src, mismatch.replicated) then\n        skipped = 'the weapon the server sees is attributed'",
     "    elseif false then\n        skipped = 'the weapon the server sees is attributed'", /is attributed/],
-  ["    elseif P.weaponAttributionSeenAt == nil then\n        -- Same liveness gate",
-    "    elseif false then\n        -- Same liveness gate", /gate closed/],
   ["    if serverOnFoot ~= true or serverAlive ~= true then", "    if false then", /SERVER|unknown vehicle/],
   // The snapshot at each level of processWeaponSuspicions is what keeps a concurrent insert from
   // corrupting an in-progress pairs() traversal (real Lua 5.4 throws for this; fengari tolerates
@@ -773,5 +743,5 @@ for (const [index, [original, broken, expectedFailure]] of mutations.entries()) 
 }
 
 console.log(
-  `Weapon inventory arbitration and held-weapon comparison (real Lua VM): PASS (${cases} cases, ${mutations.length} rejected mutations; mirror, decision-time liveness gate, server-clock grace, epoch/wrap handling, held-weapon verdict, source relations)`,
+  `Weapon inventory arbitration and held-weapon comparison (real Lua VM): PASS (${cases} cases, ${mutations.length} rejected mutations; mirror, no liveness gate, server-clock grace, epoch/wrap handling, held-weapon verdict, source relations)`,
 );

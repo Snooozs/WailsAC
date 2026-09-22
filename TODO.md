@@ -164,6 +164,14 @@
       ehrlicher darf nie beurteilt werden. Erst wenn (1)–(4) stimmen, gilt die Lane als belegt.
       Bekannt: der Rig läuft nur mit Bypass-Gruppe für den eigenen Account, sonst bannt er sich selbst.
 
+      **(5) Zusätzlich seit Entfernung der Liveness-Gate (Stand 2026-09-22, AGENTS.md „Waffen-
+      Arbitration“): auf einem FRISCH GESTARTETEN Server, auf dem noch KEIN Geber beobachtet wurde,
+      muss (a) eine per Menü gespawnte Waffe trotzdem nach zehn Sekunden gebannt werden (das war der
+      ursprüngliche Report, der zur Entfernung geführt hat), UND (b) das erste `es_extended`-Loadout
+      nach dem Neustart darf NICHT gebannt werden, bevor dessen eigene Attribution durchgelaufen ist
+      — das ist jetzt der kritischste Einzeltest, weil ohne Gate nichts mehr abfängt, falls die
+      Attribution langsamer ist als die 10s-Gnadenfrist.
+
 - [ ] **Release-Blocker vor dem Verkauf (Review vom 2026-09-20).** Reihenfolge: Abnahmeprotokoll in
       `todos.md` → `VersionBundle` registrieren → ausrollen. Offen sind die Punkte, die nur der Owner
       lösen kann:
@@ -190,27 +198,24 @@
          13.08.). Offen ist nur ein echtes Test-Event pro Kanal; jedes Event sendet `@everyone`. Eine
          Änderung an der Env greift nur per Container-Recreate, nicht per `restart`.
 
-- [ ] **Vier neue NoClip-/Tamper-Checks auf einem echten FXServer verifizieren (Stand 2026-09-22).**
+- [ ] **NoClip-/Tamper-Checks auf einem echten FXServer verifizieren (Stand 2026-09-22).**
       Siehe AGENTS.md, „Vier neue NoClip-/Tamper-Checks" — alles nur statisch/fengari getestet, nie
-      auf einem FXServer. Vor jedem Kundeneinsatz nötig, in dieser Reihenfolge:
-      1. **V16 Wall-Probe (client-seitig).** `StartShapeTestCapsule`/`GetShapeTestResult`s
-         Rückgabeform ist eine plausible, keine belegte Lesart. Auf dem Testserver: normal laufen/
-         springen/klettern/schwimmen/Auto fahren, keine False-Positives; danach mit einem Menü durch
-         eine Wand clippen, Ban nach drei aufeinanderfolgenden Samples erwarten.
-      2. **Server-Drift-Akkumulator.** Mit einem künstlich gedrosselten Client (4-6 m/s) durch
+      auf einem FXServer. Der V16-Wall-Probe-Check ist entfernt (unverifizierte Native-Annahme,
+      nie ausgeliefert). Vor jedem Kundeneinsatz nötig, in dieser Reihenfolge:
+      1. **Server-Drift-Akkumulator.** Mit einem künstlich gedrosselten Client (4-6 m/s) durch
          Geometrie clippen — muss jetzt greifen, wo die alten Einzelsample-Schwellen (8/12 m/s)
          durchgelassen hätten. Gegenprobe: normales Gehen/Joggen darf nie 15m Drift akkumulieren.
-      3. **Vehicle-NoClip.** Ein Fahrzeug mit deaktivierter Kollision durch Geometrie fahren (Fahrer,
+      2. **Vehicle-NoClip.** Ein Fahrzeug mit deaktivierter Kollision durch Geometrie fahren (Fahrer,
          nicht Beifahrer) — Ban erwarten. Gegenprobe: normales Fahren, Ein-/Aussteigen, ein Server-
          Script, das kurzzeitig Fahrzeugkollision abschaltet (z.B. für eine Colshape-Transition).
-      4. **Telemetrie-Divergenz.** Für jede der drei Kinds einen Gegentest fahren: (a) ein Client, der
+      3. **Telemetrie-Divergenz.** Für jede der drei Kinds einen Gegentest fahren: (a) ein Client, der
          `live_state.speed` künstlich niedrig meldet während er tatsächlich schnell fährt/läuft, (b)
          ein Client, dessen gemeldete Position stabil bleibt, während der Server ihn klar an anderer
          Stelle sieht, (c) ein Client, der volle Gesundheit meldet, während der Server kritischen
          Schaden sieht. Bei allen dreien: kein Ban vor ~8s anhaltendem Widerspruch, kein Ban bei
          normalem Ping-/Replikationsjitter, kein Ban während eines offenen `movement`/`protection`-
          Grants.
-      Alle vier liegen auf `worktree-noclip-detections` (Basis `main`@`023cb6b`) und sind noch nicht
+      Alle liegen auf `worktree-noclip-detections` (Basis `main`@`023cb6b`) und sind noch nicht
       nach `main` gemerged.
 
 ## Claudes Ideen
