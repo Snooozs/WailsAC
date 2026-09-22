@@ -31,7 +31,13 @@ export function NavMain({ items, title }: { items: NavMainItem[]; title?: string
           return (
             <SidebarMenuItem key={item.url}>
               <SidebarMenuButton
-                render={<Link href={item.url} />}
+                // The sidebar keeps ~17 of these links visible at once across every dashboard
+                // page. Next's default Link prefetch fires for each one the moment it's in the
+                // viewport, which on this page turned into 100+ requests for routes nobody
+                // clicked and froze the tab. prefetch={false} still prefetches on hover, so a
+                // deliberate click stays fast - it just stops firing for links nobody's about to
+                // use. The single "go home" logo link in app-sidebar.tsx keeps the default.
+                render={<Link href={item.url} prefetch={false} />}
                 tooltip={item.title}
                 isActive={isActive}
               >

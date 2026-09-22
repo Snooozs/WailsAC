@@ -89,7 +89,10 @@ function NavServerCollapsible({
           <SidebarMenuSub>
             {server.items.map((item) => (
               <SidebarMenuSubItem key={item.url}>
-                <SidebarMenuSubButton render={<Link href={item.url} />} isActive={pathname === item.url}>
+                {/* Same reasoning as nav-main.tsx: up to 10 of these become visible at once when
+                    a server section is open, and the sidebar persists across every dashboard
+                    page. */}
+                <SidebarMenuSubButton render={<Link href={item.url} prefetch={false} />} isActive={pathname === item.url}>
                   <item.icon />
                   <span>{item.title}</span>
                 </SidebarMenuSubButton>
