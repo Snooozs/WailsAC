@@ -16521,6 +16521,27 @@ end)
                                 end
                                 local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7
                                 local previouslyOwned = native('IsVehiclePreviouslyOwnedByPlayer', true, vehicle)
+
+                                -- Second Magneto signature: an NPC-origin vehicle the local client
+                                -- currently network-owns, forced airborne or inverted (the "vehicle
+                                -- magnet" hook that grabs ambient traffic, distinct from the
+                                -- attach-to-ped signature above). Reuses owner/previouslyOwned
+                                -- already computed for AntiAttachVehicles instead of a second pool
+                                -- walk. Fail-safe defaults on every native keep a failed read from
+                                -- ever looking like evidence.
+                                if enabled('Magneto') and owner == playerId and not previouslyOwned then
+                                    local inAir = native('IsEntityInAir', false, vehicle)
+                                    local onAllWheels = native('IsVehicleOnAllWheels', true, vehicle)
+                                    local upsideDown = native('IsEntityUpsidedown', false, vehicle)
+                                    local heightAboveGround = native('GetEntityHeightAboveGround', 0.0, vehicle)
+                                    if ((inAir and not onAllWheels) or upsideDown) and heightAboveGround >= 1.1 then
+                                        confirm(
+                                            'Magneto', 'magneto-airborne', 3, 6000,
+                                            'Locally-owned NPC vehicle stayed airborne or inverted', 'entity'
+                                        )
+                                    end
+                                end
+
                                 if isPlayerOrScriptVehicle and owner == playerId and not previouslyOwned then
                                     if enabled('AntiAttachVehicles') then
                                         state.ownedVehicles[vehicle] = detectionNow
