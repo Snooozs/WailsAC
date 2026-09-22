@@ -2260,7 +2260,7 @@ assert.match(
 );
 assert.match(
   server,
-  /if seen < 16 or seen > 23 then return nil end/,
+  /if seen < 16 or seen > 25 then return nil end/,
   "the runtime settings key count must tolerate a Panel with or without the additive keys",
 );
 // An additive runtime setting has to be optional in ingress.js's allowlist too. It validates the

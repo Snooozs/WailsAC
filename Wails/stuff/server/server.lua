@@ -1171,9 +1171,11 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     -- The upper bound has to move with every additive key, or a Panel that already sends the new
     -- field takes the whole fleet's protection gate down with "control-plane protocol was
     -- malformed" - which is exactly what shipping DevMode/AutoUpdate ahead of this did on
-    -- 2026-08-30. Deploy order must be resource first, Panel second; this range is what makes a
-    -- mistake there survivable instead of fatal.
-    if seen < 16 or seen > 23 then return nil end
+    -- 2026-08-30, and shipping AntiSteamBan/AntiNewDiscordAccount without moving this bound did
+    -- again on 2026-09-22 (malformed_authenticated_configuration, this time on the resource side
+    -- of the exact same class of mistake). Deploy order must be resource first, Panel second; this
+    -- range is what makes a mistake there survivable instead of fatal.
+    if seen < 16 or seen > 25 then return nil end
     if clean.WailsConnectionLogs == nil then clean.WailsConnectionLogs = true end
     if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
     -- Additive staff switches. An older Panel omits them, so they default here rather than failing
