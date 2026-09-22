@@ -442,8 +442,9 @@ vertrauenswürdige Lesefunktion, exportiert für künftige serverseitige Checks.
 `readPlayerState()` für reine Panel-Anzeige darf fehlende OneSync-Werte durch begrenzte
 client-gemeldete Display-Telemetrie ergänzen – dieser Fallback fließt NIE in
 `Wails.GetTrustedPlayerState` und darf nie für Detections/Bans verwendet werden. Einzige Ausnahme
-(2026-09-21): der reine Warn-Abgleich der gehaltenen Waffe (`observeHeldWeaponClaim`, siehe
-„Held-Weapon-Abgleich“ im Waffen-Abschnitt) liest `live_state.weapon` und hat keinen Ban-Pfad. Rein
+(2026-09-21): der Held-Weapon-Abgleich (`observeHeldWeaponClaim`/`judgeHeldWeaponMismatch`, siehe
+„Held-Weapon-Abgleich“ im Waffen-Abschnitt) liest `live_state.weapon`; zählen kann nur der
+Widerspruch des Claims durch die eigenen Server-Reads, der Claim selbst nie. Rein
 lokaler, nie replizierter Zustand (z.B. `GetGameplayCamRot`) hat strukturell keinen
 server-autoritativen Gegencheck.
 
@@ -510,9 +511,11 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
 - **Rate-Limiting pro Event-Klasse.** `allowRequest(src, class)` nutzt getrennte Token-Buckets,
   damit ein WebRTC-Signaling-Burst (Trickle-ICE) keine Detection-Reports aushungert und umgekehrt.
   Ein voller Window refillt auf `burst` (keine fraktionale Akkumulation). `RATE_LIMITS` in
-  `server.lua` ist die einzige Quelle der Werte und umfasst inzwischen elf Klassen (u.a.
+  `server.lua` ist die einzige Quelle der Werte und umfasst inzwischen zwölf Klassen (u.a.
   `detection` 12/10s, `webrtc` 32/10s, `nativewatch` 60/10s, `livestate` 12/10s, `heartbeat`
-  15/10s, `evidence` 264/10s, `init` 2/10s, `nativeinvariant` 12/60s) – beim Hinzufügen eines
+  15/10s, `evidence` 264/10s, `init` 2/10s, `nativeinvariant` 12/60s, `installedweapon` 48/10s —
+  nur für `GiveWeaponToPed`/`GiveDelayedWeaponToPed`, damit andere Beobachtungen eine Attribution
+  nicht verdrängen) – beim Hinzufügen eines
   neuen Message-Kinds gehört die passende Klasse dort hinein, nicht in einen der bestehenden
   Buckets mit anderer Semantik.
 - **Tamper-/Bootstrap-Signale sind unverwerfbar.** `wails:bootstrapCompromised` und
@@ -1142,9 +1145,12 @@ deployed/getestet.
   dieselben ersten zwei Parameter und dieselbe Bedeutung wie `GiveWeaponToPed` und wird von
   Framework-Spawn-Loadouts (besonders ESX-Jobscripts) genauso oft benutzt. Ohne Hook war jede so
   übergebene Waffe **per Konstruktion** unattributiert, der Spieler wurde also für sein eigenes
-  Loadout gebannt. Beide Natives laufen in `shared.lua`/`shared.js`, in
+  Loadout gebannt. Beide Natives laufen in `shared.lua`/`shared.js`, in `server.lua`s
   `installedActionNativeCategories` und im Witness-Zweig; der Server normalisiert vor dem Push auf
-  `GiveWeaponToPed`, der Client braucht deshalb keine zweite Fallunterscheidung. Die stille
+  `GiveWeaponToPed`, der Client braucht deshalb keine zweite Fallunterscheidung. **Ungenau war diese
+  Zeile für `client.lua`s eigene, gleichnamige Tabelle** — die hatte die Delayed-Native nie, ein am
+  2026-09-22 vom Review gefundener und behobener Fehler (siehe „Adversariales Review" im
+  Waffen-Abschnitt). Die stille
   Fehlerrichtung ist ein Native, das dieser Liste **beitritt** — `AddAmmoToPed`, `SetPedAmmo` und
   `RefillAmmoInstantly` teilen sich die Kategorie `weapon` und laufen im Normalbetrieb dauernd, ein
   kategorieweiter Mint wäre eine stehende Quelle. Der Test liest die Menge deshalb **aus der
@@ -1276,67 +1282,162 @@ deployed/getestet.
   Beobachtung → Server → Push zurück) braucht. Verschwindet die Waffe, werden Verdacht **und Strike**
   gelöscht — ohne das würde dieselbe Waffe bei legitimer Rückkehr auf ihrer ersten Sichtung
   verurteilt, also genau der Einzel-Sample-Ban auf dem Drop-and-Restore-Pfad.
+- **Ursache der Loadout-Fehlbans war die Client-Drossel (Stand 2026-09-21, von Claude; behoben, nicht
+  live verifiziert).** `Trusted.InstalledPersistentObservationNatives` in `client.lua` enthielt
+  `GiveWeaponToPed`/`GiveDelayedWeaponToPed` nicht, der Satz `persistentObservationNatives` in
+  `shared.lua` schon. Der Client drosselt Beobachtungen pro (Kategorie, Native) auf 500 ms **ohne
+  Rücksicht auf die Waffe**: ein Loadout mit N Waffen in einer Schleife (ESX vergibt es so) erreichte
+  den Server als EINE Beobachtung, die Waffen 2..N kamen unattribuiert beim Inventory-Lane an und
+  wurden gebannt. Beide Natives stehen jetzt im Client-Satz; `test-weapon-arbitration.mjs` hält das als
+  Relation fest (jede Native aus dem `shared.lua`-Satz muss im Client-Satz stehen, bis auf drei
+  dokumentierte Ausnahmen: `RemoveWeaponFromPed`/`RemoveAllPedWeapons` — der Server ignoriert
+  Client-Remove-Beobachtungen — und `SetWeaponDamageModifierThisFrame`, das jeden Frame läuft).
+  Zusätzlich hat der Server für die beiden Natives einen eigenen Rate-Bucket (`installedweapon`,
+  48/10 s), und jede Ablehnung einer Waffen-Beobachtung steht im Dev-Log des Spielers (vorher
+  verschwand sie lautlos). Das ist der einzige gefundene *deterministische* Verlustpunkt; ob weitere
+  existieren, zeigt erst ein Live-Lauf. **Falle bei der Ursachenforschung:** `server_logs` in der
+  Produktions-DB speichert nur die Kategorien „Wails Command“, „Remote-Konsole“ und „ADMIN“ — dass
+  dort keine „Weapon attribution“-Zeile steht, beweist nicht, dass nie attribuiert wurde.
 - **Der Client-Report der Inventory-Lane ist ein Kandidat, den der Server urteilt (Stand 2026-09-21,
   von Claude, Owner-Freigabe nach Regel Nr. 2 für genau diese Aufgabe; nicht live getestet).**
   Vorher bannte der Server auf das Wort des Clients: zwei Scans im Abstand von 1,5 s in dessen
-  eigenen Frames, kürzer als der Attributions-Round-Trip auf einem langsamen Rechner. Auf einem Server
-  ohne beobachtete Waffen-Geber entschied dann nur die Wiederherstellungsgeschwindigkeit, ob ein
-  Loadout ein Ban war (Belege im Commit-Body). Der Ablauf:
+  eigenen Frames, kürzer als der Attributions-Round-Trip auf einem langsamen Rechner. Der Ablauf:
   * **Server-Spiegel.** `pushInstalledWeaponUpdate` ist die einzige Stelle, die
     `wails:installed-weapon:update` an einen Client sendet, und schreibt jede Attribution zuerst in
     `weaponAttributionMirror` (pro Session/Connection-Epoch, Semantik wie das Client-Set: Owner pro
     Waffe, zählt solange die Resource `started` ist, `RemoveWeaponFromPed`/`RemoveAllPedWeapons`
     entfernen den Owner). Der Spiegel ist ausschließlich eine **Ausnahmequelle**: er kann einen
     Report entschärfen, nie einen erzeugen. Ein Fehler dort blockiert die Zustellung an den Client nie.
-  * **Liveness-Gate `weaponAttributionSeenAt`.** Gesetzt, sobald irgendeine Resource **außer Wails
-    selbst** seit dem Boot eine Waffe attribuiert hat. Ohne das ist das Attributionsverfahren auf
-    diesem Server unbewiesen und ein Framework-Loadout nicht von einer gespawnten Waffe zu
-    unterscheiden: der Report wird **nicht durchgesetzt**, der Owner bekommt höchstens alle zehn
-    Minuten eine Panel-Warnung. Die synthetischen Attributionen, mit denen Wails einen Verdacht beim
-    Client auflöst, zählen bewusst nicht — sonst würde der erste unbewiesene Report das Gate selbst
-    öffnen.
   * **`arbitrateWeaponInventoryReport`** sitzt in beiden Report-Lanes (verschlüsselt und
     Heartbeat-Fallback) vor der Bypass-Prüfung, weil es die Ausnahmen selbst anwendet. Behandelt wird
-    nur der Grund `Unattributed weapon appeared: <name>` (`[%w_%-]+`, ≤ 64 Zeichen); jede andere
+    nur der Grund `Unattributed weapon appeared: <name>` (`[^%z\r\n]+`, ≤ 64 Zeichen — nur
+    Steuerbytes ausgeschlossen, siehe „Adversariales Review" unten für den Grund); jede andere
     AntiWeaponSpawner-Form und ein unerwartetes Format laufen unverändert den alten Pfad.
-    Reihenfolge: Attribution im Spiegel → Bypass-Gruppe/offenes Grant-Fenster → Liveness-Gate →
-    sonst zehn Sekunden Gnadenfrist auf der **Server-Uhr** ab dem ersten Report derselben Waffe
+    Reihenfolge: Attribution im Spiegel → Bypass-Gruppe/offenes Grant-Fenster → sonst zehn Sekunden
+    Gnadenfrist auf der **Server-Uhr** ab dem ersten Report derselben Waffe
     (`weaponArbitration.graceMs`, wrap-sicher über `timerElapsed`/`timerReached`, an die
-    Connection-Epoch gebunden, höchstens 16 offene Waffen pro Spieler — der Überlauf läuft den alten
-    Pfad, weil das kein Latenzartefakt mehr ist). Nach Ablauf werden Attribution, Ausnahme und
-    Config erneut geprüft, erst dann folgt `reportAndBanPlayer` mit dem Zusatz „(server arbitration:
-    …)“. Jeder Ausgang außer „weiter warten“ schickt dem Client eine synthetische Attribution
+    Connection-Epoch gebunden, höchstens 16 offene Waffen pro Spieler — der Überlauf wird sofort
+    geurteilt statt zu warten, durchläuft dabei aber weiterhin das Liveness-Gate, siehe unten). Nach
+    Ablauf (`decideWeaponSuspicion`) werden Attribution, Ausnahme und Config erneut geprüft, dann das
+    Liveness-Gate, erst dann folgt `reportAndBanPlayer` mit dem Zusatz „(server arbitration: …)“.
+    Jeder Ausgang außer „weiter warten“ schickt dem Client eine synthetische Attribution
     (`resolveWeaponSuspicionOnClient`, unter Wails' eigenem Resourcennamen), weil dieser die Munition
     der Waffe genommen hat: erst die Attribution lässt ihn sie zurückgeben und aufhören zu melden.
     Der Report wird sofort ACKed, damit der Client nicht neu sendet.
+  * **Liveness-Gate `weaponAttributionSeenAt`, angewandt zum Entscheidungszeitpunkt, nicht beim
+    Eintreffen.** Gesetzt, sobald irgendeine Resource **außer Wails selbst** seit dem Boot eine
+    Waffe attribuiert hat. Es ist ein Schutz gegen einen **fehlenden oder defekten
+    Integrationszustand**, kein Betriebsmodus: auf einem Server, auf dem die Attributionsstrecke nie
+    etwas geliefert hat, ist ein unattribuierter Report nicht von einem Framework-Loadout zu
+    unterscheiden, und Bannen würde die Loadouts bannen. Dort wird nicht durchgesetzt und der Owner
+    bekommt höchstens alle zehn Minuten eine Panel-Warnung, die Integration zu reparieren. Die erste
+    echte Attribution öffnet das Gate für den Rest des Boots — auch für Reports, die schon warten
+    (der erste Spieler nach einem Neustart wird also nicht durchgewunken). Die synthetischen
+    Attributionen zählen bewusst nicht, sonst würde der erste unbewiesene Report das Gate selbst
+    öffnen.
   * **Client.** Entfernt die gemeldete Waffe nicht mehr und meldet dieselbe Waffe erst nach
     `weaponBaselineLimits.reportRepeatMs` (20 s) erneut. Diese Zahl muss die Server-Gnadenfrist
     übertreffen; `test-legacy-detection-coverage.mjs` pinnt die Beziehung, nicht die Zahlen, sonst
     beantwortet der Client ein nur langsames Urteil mit einem zweiten Report.
-  * **Bekannter, akzeptierter Kompromiss.** Auf einem Server ohne beobachtete Waffen-Geber (bisher
-    der ESX-Testserver) ist diese Lane **beratend**: gespawnte Waffen bannt sie dort nicht mehr —
-    weniger Recall statt Fehlbans. Die übrigen Waffenpfade (WeaponBlacklist client- und
-    serverseitig, Projektil-Carrier, Weapon-State-Widersprüche) bleiben unberührt. Auf gemischten
-    Servern (irgendeine Resource attribuiert, das Loadout-Framework nicht) bleibt ein Ban nach zehn
-    Sekunden möglich: gleiche Art wie vorher, nur später und mit der Chance auf eine verspätete
-    Attribution.
-  * **Offen.** Warum auf dem ESX-Testserver nie eine Client-Beobachtung von `GiveWeaponToPed` den
-    Server erreicht, ist ungeklärt (Live-Check mit dem fivem-test-Rig; verdächtig ist auch das
-    500-ms-Throttle pro (Aktion, Native), das Mehrwaffen-Loadouts zusammenfasst). Tests:
+  * **Grenzen.** Ein Loadout, das eine nicht instrumentierbare Resource (escrow, ignoriert, dynamisch
+    geladen) auf einem sonst funktionierenden Server vergibt, bleibt nach der Gnadenfrist bannbar:
+    gleiche Art wie vorher, nur später. Abhilfe für den Owner sind Bypass-Gruppe oder
+    `exports.Wails:AttributeWeapon`. Die übrigen Waffenpfade (WeaponBlacklist client- und
+    serverseitig, Projektil-Carrier, Weapon-State-Widersprüche) sind unberührt. Tests:
     `scripts/test-weapon-arbitration.mjs` fährt den ausgelieferten Server-Code in einer echten Lua-VM
     (Mutationen inklusive), aber kein FXServer.
-- **Held-Weapon-Abgleich: nur Warnung, nie Ban (Stand 2026-09-21).** `observeHeldWeaponClaim`
-  vergleicht die per `live_state` gemeldete Waffe (`GetSelectedPedWeapon`, dieselbe Native wie beim
-  Server) mit der OneSync-replizierten des Peds. Er läuft im 250-ms-`weaponHistory`-Sampler und damit
-  nur, solange `AntiSpoofedBullets` für den Spieler aktiv ist (Standard aus; bewusst kein neuer
-  Config-Key, additive Settings-Schlüssel sind der Vier-Stellen-Vertrag). Er hat keinen Zugang zu
-  `reportAndBanPlayer` — der Test scannt den Block darauf. Fehlende, alte (> 3,5 s) oder unlesbare
-  Claims und Fahrzeuge sind „kein Vergleich“, nie ein Mismatch; beide Seiten müssen drei Sekunden
-  stabil sein, der Unterschied sechs Sekunden ununterbrochen bestehen, und zehn Sekunden nach einer
-  Attribution (Waffe in Übergabe) wird ausgesetzt. Ergebnis ist höchstens eine Panel-Warnung pro
-  Spieler und zehn Minuten. Sichtbar wird damit nur ein Client, dessen Natives eine andere Waffe
-  melden, als OneSync sieht; unsichtbar bleiben eine Waffe, die niemand hält, und ein Client, der
-  nichts meldet. Auf Ban hochstufen erst mit Livedaten, dass Warnungen nur echte Träger treffen.
+- **Held-Weapon-Abgleich bannt nur über den Widerspruch der Server-Reads (Stand 2026-09-21).**
+  `observeHeldWeaponClaim` vergleicht die per `live_state` gemeldete Waffe (`GetSelectedPedWeapon`,
+  dieselbe Native wie beim Server) mit der OneSync-replizierten des Peds und meldet nur einen
+  **anhaltenden** Widerspruch (beide Seiten drei Sekunden stabil, Unterschied sechs Sekunden
+  ununterbrochen, Claim jünger als 3,5 s, laut Client nicht im Fahrzeug, zehn Sekunden Ruhe nach einer
+  Attribution). Der Beobachter hat keinen Ban-Pfad — der Test scannt ihn darauf. Das Urteil
+  (`judgeHeldWeaponMismatch`) bannt (`AntiWeaponSpawner`) nur, wenn **alle** Bedingungen aus den
+  eigenen Server-Reads stammen und halten: Spieler laut Server am Leben (Health > 101) und zu Fuß,
+  die vom Server gesehene Waffe ist nicht `WEAPON_UNARMED`, im Spiegel **nicht** attribuiert, der
+  Spieler nicht ausgenommen und das Liveness-Gate offen. Genau eine Richtung kann bannen: „der Server
+  sieht eine unattribuierte Waffe gehalten, der Client meldet etwas anderes“. Die Gegenrichtung
+  (Client meldet eine Waffe, die der Server nicht sieht) ist das, was Replikationsverzug aussieht, und
+  wird nie beurteilt. Jede übersprungene Beurteilung steht mit Grund im Dev-Log; dasselbe Urteil pro
+  Spieler höchstens einmal pro Minute. Läuft im 250-ms-`weaponHistory`-Sampler unter demselben
+  Schalter (`AntiWeaponSpawner`, Standard aus), denselben Bypass-Gruppen und ohne neuen Config-Key
+  (additive Settings-Schlüssel sind der Vier-Stellen-Vertrag). Sichtbar wird damit ein Client, dessen
+  Natives eine andere Waffe melden, als OneSync sieht; unsichtbar bleiben ein Client, der nichts
+  meldet, und eine Waffe, die niemand hält. Nie auf einem FXServer gelaufen.
+- **Adversariales Review der Waffen-Arbitration, fünf bestätigte Funde behoben (Stand 2026-09-22,
+  von Claude; ausschließlich statisch/fengari verifiziert).** Vor dem Livetest hat ein
+  Multi-Agent-Review (vier unabhängige Lesarten: Fehlban, Cheater, Lua-Korrektheit, echter
+  ESX-Ablauf; je Fund zwei unabhängige Skeptiker) den obigen Entwurf gegen den Diff seit `b7c9fa8`
+  geprüft. Nur Funde, die **beide** Skeptiker nachvollzogen haben, wurden umgesetzt; Funde mit
+  geteiltem Urteil (z.B. eine Behauptung über ESX-Ped-Caching, die shared.lua betrifft – unverändert
+  seit `b7c9fa8` – und nie am echten es_extended-Quellcode verifiziert werden konnte) blieben
+  bewusst unangetastet.
+  1. **`GiveDelayedWeaponToPed` fehlte in der Client-eigenen `installedActionNativeCategories`
+     (`client.lua`).** Der neue Eintrag im ungedrosselten Beobachtungssatz
+     (`InstalledPersistentObservationNatives`) war wirkungslos, weil der Export
+     `ObserveInstalledAction` selbst die Native zuerst gegen `installedActionNativeCategories`
+     nachschlägt und bei `nil` sofort ablehnt — genau die Native, die Framework-Jobscripts laut
+     Commit-Body am häufigsten benutzen, blieb also weiterhin für jeden Aufrufer unattribuierbar.
+     Serverseitig normalisiert `pushInstalledWeaponUpdate` jetzt zusätzlich am zentralen
+     Übergabepunkt `GiveDelayedWeaponToPed` → `GiveWeaponToPed` (bevor die Namens-Allowlist prüft),
+     damit auch ein direkter Server-VM-Aufruf über `ObserveInstalledAction` (nicht nur der
+     Client-Witness-Pfad) korrekt attribuiert — der Client kennt beim Empfang ohnehin nur noch
+     `GiveWeaponToPed`.
+  2. **Warteschlangen-Überlauf (>16 gleichzeitig offene Waffen) fiel auf den alten,
+     ungeschützten Ban-Pfad zurück — genau die Fehlerklasse, die dieser Umbau schließen sollte.**
+     `arbitrateWeaponInventoryReport` gab bei vollem `pendingWeaponSuspicions`-Slot einfach `false`
+     zurück, der Aufrufer landete dadurch ohne Gnadenfrist **und ohne Liveness-Gate** direkt bei
+     `reportAndBanPlayer`. Ein Admin-„gib alle Waffen"-Kommando oder ein SWAT-Loadout mit mehr als
+     16 unterschiedlichen Waffentypen auf einem frisch gestarteten, noch unbewiesenen Server hätte
+     also trotz aller neuen Schutzmechanismen sofort gebannt. Fix: der Überlauf-Zweig prüft jetzt
+     dasselbe Liveness-Gate sofort (statt der 10s-Gnadenfrist — genau das ist der Sinn von
+     `maxPending`, sofort zu urteilen statt zu warten) und löst bei unbewiesenem Kanal genauso auf
+     wie jeder andere unbewiesene Report.
+  3. **`processWeaponSuspicions` konnte den einzigen treibenden Thread dauerhaft töten.** Die
+     Funktion lief mit `for src, pending in pairs(...)`/`for hash, entry in pairs(pending.byHash)`,
+     während `decideWeaponSuspicion` → `reportAndBanPlayer` bei aktivierter Evidence-Capture
+     mehrere Sekunden yieldet. Ein währenddessen eintreffender Report (andere Coroutine) schreibt
+     direkt in dieselbe, gerade traversierte Tabelle — ein Insert während einer `pairs()`/`next()`-
+     Traversierung ist in Lua 5.4 undefiniert und wirft in der Praxis `"invalid key to 'next'"`
+     **außerhalb** des `pcall` um `decideWeaponSuspicion`, was den einzigen `CreateThread`
+     permanent beendet: keine Waffen-Inventory- oder Held-Weapon-Urteile mehr, für niemanden, bis
+     zum nächsten Resource-Neustart. **In fengari reproduziert** (mit numerischen Hash-Keys, nicht
+     mit den String-Keys aus einem ersten Handtest — Tabellen behandeln beide Kinds intern
+     unterschiedlich): `scripts/test-weapon-arbitration.mjs` löst den echten `"invalid key to
+     'next'"`-Fehler aus und pinnt zusätzlich die VM-unabhängige Eigenschaft „ein während eines
+     Durchlaufs eingefügter Eintrag wird in diesem Durchlauf nie geurteilt, aber unbeschädigt beim
+     nächsten". Fix: beide Ebenen (Spieler-Liste, Waffen-Liste pro Spieler) werden vor jedem
+     möglichen Yield-Punkt in eine flache Array-Snapshot kopiert und per `ipairs` durchlaufen;
+     ein `next()`-Aufruf auf der lebenden Tabelle passiert dadurch nie mehr, nachdem potenziell
+     yield-fähiger Code lief. Ergänzt um eine Identitätsprüfung vor dem Aufräumen
+     (`P.pendingWeaponSuspicions[src] == pending`), damit ein während des Yields neu angelegter
+     Eintrag (Reconnect mit neuer Connection-Epoch) nicht versehentlich mitgelöscht wird.
+  4. **Eine während geschlossenem Gate aufgelöste Waffe blieb dauerhaft „attribuiert" — auch
+     nachdem das Gate öffnete, entgegen dem eigenen Kommentar „die erste echte Attribution öffnet
+     es für immer".** `decideWeaponSuspicion`s Fail-open-Pfad schreibt über `recordWeaponAttribution`
+     einen normalen Spiegel-Eintrag unter Wails' eigenem Resourcennamen, und `weaponAttributedFor`
+     behandelte diesen wie jeden echten Eintrag als dauerhaft `'started'`. Fix: `weaponAttributedFor`
+     wertet einen Wails-eigenen Eintrag nur noch als gültig, solange `weaponAttributionSeenAt == nil`
+     ist — sobald das Gate öffnet, zählt er nicht mehr, und der Held-Weapon-Abgleich (der den Client
+     nie fragt) kann dieselbe Waffe wieder beurteilen. **Bekannte, akzeptierte Restlücke:** die
+     Client-seitige Inventory-Lane bleibt für dieses eine Waffe/Spieler-Paar dennoch für den Rest der
+     Verbindung still, weil der Client seine eigene `installedAllowedWeapons`-Kopie über denselben
+     Resourcennamen-Trick (`GetResourceState('Wails')` ist immer `'started'`) ebenfalls nie verfällt
+     und deshalb nie erneut scannt/meldet. Ein vollständiger Fix bräuchte eine neue
+     Server→Client-„Attribution widerrufen"-Nachricht — ein neues Protokoll-Element mit genau der Art
+     Risiko, vor der der Vier-Stellen-Vertrag-Abschnitt warnt. Bewusst nicht gebaut, bis Livedaten
+     zeigen, dass das Zeitfenster (muss als Erster nach einem Neustart eine Waffe halten, bevor
+     irgendwo sonst attribuiert wurde) real ausgenutzt wird — Session-gebunden, nicht persistent.
+  5. **`decideWeaponSuspicion` löste den Client bei abgeschalteter Detection nicht auf.** Der Zweig
+     `if detectionConfig['AntiWeaponSpawner'] ~= true then return end` kehrte anders als seine beiden
+     Nachbarzweige (attribuiert/ausgenommen, Gate geschlossen) ohne `resolveWeaponSuspicionOnClient`
+     zurück. Der Client hatte die Munition der Waffe beim Report bereits auf 0 gesetzt — ohne den
+     Push blieb sie **dauerhaft** entwaffnet, auch nach erneutem Einschalten der Detection (kein
+     Code-Pfad meldet die Waffe rückwirkend erneut). Fix: derselbe Resolve-Call wie in den
+     Nachbarzweigen.
+  Alle fünf Fixes sind in `scripts/test-weapon-arbitration.mjs` als eigene Vektor-Fälle plus
+  Mutationstests gepinnt (138 Fälle, 21 Mutationen). `npm run test:security` grün. Nichts davon lief
+  auf einem FXServer — vor dem ersten Kundeneinsatz gilt weiterhin der Livetest-Punkt in TODO.md.
 - **Die Baseline-Latch wartet auf die serverseitig bestätigte Admission, nicht auf „Welt sieht
   ruhig aus".** `session_gate` trägt dafür ein eigenes Feld `admitted`; die kosmetische `phase`
   kann das nicht leisten, weil sie bei `WailsConnectionLogs == false` an beiden Sendestellen

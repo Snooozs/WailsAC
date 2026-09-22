@@ -150,17 +150,19 @@
       sie erst nach der ausdrücklichen Doppelbestätigung des Owners um, und neue Detections bleiben
       bis zum kontrollierten Test deaktiviert.
 
-- [ ] **Waffen-Attribution auf dem ESX-Testserver live prüfen (Stand 2026-09-21).** Auf der
-      Test-Lizenz wurde nie eine Waffen-Attribution aufgezeichnet, obwohl Loadouts vergeben werden —
-      deshalb ist die Inventory-Lane dort seit der Server-Arbitration beratend (AGENTS.md, „Der
-      Client-Report der Inventory-Lane ist ein Kandidat“). Mit dem fivem-test-Rig klären:
-      (1) erreicht ein `GiveWeaponToPed` aus `es_extended` überhaupt `ObserveInstalledAction`
-      (Marker `wails_shared_integration`, gewrappte Resource, Ignore-Listen)? (2) fasst das
-      500-ms-Throttle pro (Aktion, Native) ein Mehrwaffen-Loadout auf eine Attribution zusammen?
+- [ ] **Waffen-Lane auf dem ESX-Testserver live verifizieren (Stand 2026-09-21).** Die Ursache der
+      Loadout-Fehlbans ist gefunden und behoben (Client-Drossel, AGENTS.md „Ursache der
+      Loadout-Fehlbans“), aber nur statisch und in fengari getestet. Nach dem Release auf dem
+      Testserver (DevMode an, damit `weapon attributed to client observation from …` und die
+      `weapon handover observation refused: …`-Zeilen im Dev-Log stehen; die Panel-Logs speichern
+      diese Kategorien nicht) prüfen: (1) Charakter mit **mindestens zwei** Waffen im Loadout laden,
+      jede Waffe muss eine Attribution von `es_extended` bekommen und niemand darf gebannt werden;
+      auch mit einem künstlich langsamen Client. (2) Kaufen im `esx_weaponshop` und Polizei-Armory.
       (3) Gegentest: eine per Menü gespawnte Waffe muss nach zehn Sekunden gebannt werden, sobald ein
-      Geber beobachtet wird. Erst wenn (1)–(3) stimmen, taugt die Lane wieder als Ban-Pfad. Die
-      Arbitration und der Held-Weapon-Abgleich (nur Warnung) sind bisher nur in fengari getestet,
-      nie auf einem FXServer.
+      Geber beobachtet wurde. (4) Held-Weapon-Abgleich: ein Client, dessen `GetSelectedPedWeapon`
+      etwas anderes meldet, als OneSync sieht, muss nach ca. neun Sekunden gebannt werden, ein
+      ehrlicher darf nie beurteilt werden. Erst wenn (1)–(4) stimmen, gilt die Lane als belegt.
+      Bekannt: der Rig läuft nur mit Bypass-Gruppe für den eigenen Account, sonst bannt er sich selbst.
 
 - [ ] **Release-Blocker vor dem Verkauf (Review vom 2026-09-20).** Reihenfolge: Abnahmeprotokoll in
       `todos.md` → `VersionBundle` registrieren → ausrollen. Offen sind die Punkte, die nur der Owner
@@ -255,11 +257,12 @@ dem, wie viel vorhandene Infrastruktur schon trägt. Server beobachtet bereits `
       zu lassen. Die *anhaltende Abweichung* beider ist aber keine Gameplay-Aussage, sondern Beleg
       dafür, dass der Client über sich selbst lügt — gehört damit zum Tamper-Pfad, nicht zu den
       Gameplay-Typen. Braucht großzügige Toleranz und Mindestdauer, weil normaler Desync existiert.
-      Für die gehaltene Waffe ist genau das seit 2026-09-21 als reine Panel-Warnung umgesetzt
-      (`observeHeldWeaponClaim`, AGENTS.md). Position, Health und Speed sind seit 2026-09-22 über
-      den generischen `observeTelemetryDivergence`-Baustein umgesetzt und bannen (unter Teleport/
-      AntiInfiniteRefill/SpeedHack) — siehe AGENTS.md, „Vier neue NoClip-/Tamper-Checks". Nur
-      statisch getestet, siehe den Livetest-Punkt oben.
+      Für die gehaltene Waffe ist genau das seit 2026-09-21 umgesetzt und bannt nur über den
+      Widerspruch der Server-Reads (`observeHeldWeaponClaim`/`judgeHeldWeaponMismatch`, AGENTS.md).
+      Position, Health und Speed sind seit 2026-09-22 über den generischen
+      `observeTelemetryDivergence`-Baustein umgesetzt und bannen (unter Teleport/AntiInfiniteRefill/
+      SpeedHack) — siehe AGENTS.md, „Vier neue NoClip-/Tamper-Checks". Beide Bausteine nur statisch
+      getestet, siehe den Livetest-Punkt oben.
 
 - Bewusst **nicht** vorgeschlagen: alles rein Visuelle. ESP, Chams und Aimbot-Overlays hinterlassen
   keinen replizierten Zustand — dieselbe strukturelle Grenze, die AGENTS.md schon für

@@ -1442,7 +1442,7 @@ local crossChannelLiveness = {} -- [playerSrc] = per-session authenticated liven
 local CROSS_CHANNEL_REQUIRED_SUCCESSES = 4
 local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 3500 -- live_state is sent every 1s; tolerate scheduling jitter
 WailsSessionSecurityPrivate.heartbeatMonitorLastCheckAt = GetGameTimer()
-local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for bans. The one reader outside the Panel display is the warning-only held-weapon comparison.
+local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for bans. The one reader outside the Panel display is the held-weapon comparison, which only counts a contradiction of the claim by the server's own reads.
 local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
 local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
 -- Fail closed until the authenticated Panel configuration arrives. Evidence is optional; bans are
@@ -1521,6 +1521,11 @@ function WailsSessionSecurityPrivate.pushActionGrant(target, action, durationMs,
 end
 function WailsSessionSecurityPrivate.pushInstalledWeaponUpdate(target, nativeName, detail, resource)
     if not target or not sessionTokens[target] then return false end
+    -- Same first two parameters and meaning as GiveWeaponToPed; normalised here, the one choke
+    -- point every caller of this function shares, so a server-VM ObserveInstalledAction call
+    -- (the only caller that can still pass the raw native name through) attributes exactly like
+    -- the client-witness path already does instead of being silently refused below.
+    if nativeName == 'GiveDelayedWeaponToPed' then nativeName = 'GiveWeaponToPed' end
     if nativeName ~= 'GiveWeaponToPed' and nativeName ~= 'RemoveWeaponFromPed'
         and nativeName ~= 'RemoveAllPedWeapons'
     then
@@ -2253,7 +2258,20 @@ function WailsSessionSecurityPrivate.weaponAttributedFor(target, hash)
     local owners = state.owners[hash]
     if type(owners) ~= 'table' then return false end
     for resource in pairs(owners) do
-        local resourceState = resource == resourceName and 'started' or GetResourceState(resource)
+        local resourceState
+        if resource == resourceName then
+            -- A Wails-authored entry is written by the arbitration's own fail-open resolution
+            -- while the liveness gate is closed (see decideWeaponSuspicion): a placeholder, not
+            -- proof. Treating it as started forever would let a weapon that was merely waved
+            -- through during an unproven window outlive the gate opening, contradicting "the
+            -- first real attribution opens it for good" for exactly the weapons that resolution
+            -- touched. Once the gate is open the mechanism it stood in for is proven to work, so
+            -- it stops counting - the held-weapon comparison (which never asks the client) is then
+            -- free to judge that weapon like any other unattributed one again.
+            resourceState = WailsSessionSecurityPrivate.weaponAttributionSeenAt == nil and 'started' or nil
+        else
+            resourceState = GetResourceState(resource)
+        end
         if resourceState == 'started' or resourceState == 'starting' then return true end
         owners[resource] = nil
     end
@@ -3774,6 +3792,10 @@ local banInProgress = {}
 local RATE_LIMITS = {
     detection = { burst = 12, window = 10000 },
     installed = { burst = 80, window = 10000 },
+    -- Weapon handover observations only (GiveWeaponToPed/GiveDelayedWeaponToPed), so that nothing
+    -- else a player's resources report can use up the allowance an attribution needs. Sized above
+    -- the 24-per-60s attribution budget, which stays the real spam ceiling.
+    installedweapon = { burst = 48, window = 10000 },
     installedEvent = { burst = 512, window = 10000 },
     webrtc = { burst = 32, window = 10000 }, -- bounded trickle ICE; active/in-flight caps apply too
     nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
@@ -11848,9 +11870,24 @@ AddEventHandler('wails:installedActionObservation', function(
         token,
         transportSessionId,
         transportSessionEpoch
-    ) or not allowRequest(src, 'installed') or type(nativeName) ~= 'string'
-        or not WailsSessionSecurityPrivate.isInstalledIntegrationResource(originResource)
-    then
+    ) or type(nativeName) ~= 'string' then
+        return
+    end
+    -- A weapon handover is the one observation whose loss becomes a ban: an attribution that never
+    -- arrives leaves a legitimate weapon unattributed. It therefore has its own bucket, so movement,
+    -- appearance and health chatter from the same player cannot use up the shared 'installed' one
+    -- first, and every refusal is visible in the player's dev log instead of vanishing silently.
+    local weaponHandover = nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed'
+    if not allowRequest(src, weaponHandover and 'installedweapon' or 'installed') then
+        if weaponHandover then logPlayerDev(src, 'weapon handover observation refused: rate limit') end
+        return
+    end
+    if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(originResource) then
+        if weaponHandover then
+            logPlayerDev(src, ('weapon handover observation refused: %s is not an integrated resource (manifest marker, resource state or IgnoredScripts)'):format(
+                type(originResource) == 'string' and originResource:sub(1, 64):gsub('[^%w_.%-]', '?') or 'unknown'
+            ))
+        end
         return
     end
     local action = WailsSessionSecurityPrivate.installedActionNativeCategories[nativeName]
@@ -12726,10 +12763,11 @@ end)
 -- The client report is now a CANDIDATE, judged here, on the server clock:
 --   1. an attribution on record (mirror) resolves it;
 --   2. an exempt player or an open grant window resolves it;
---   3. if no resource has ever attributed a weapon on this server since boot, the report cannot be
---      told apart from a framework loadout and is not enforced - the operator is told once;
---   4. otherwise the decision waits `graceMs` from the first report and is taken again then, so an
---      observation that was merely late still attributes the weapon.
+--   3. otherwise the decision waits `graceMs` from the first report and is taken again then, so an
+--      observation that was merely late still attributes the weapon;
+--   4. at that point, if no resource other than Wails has attributed a weapon since boot, the
+--      channel is unproven here and the report is not enforced (the operator is told, at most every
+--      ten minutes): an integration fault, not a mode - the first real attribution ends it.
 -- Every outcome except "keep waiting" hands the client a synthetic attribution, because the client
 -- has taken that weapon's ammo while it waits: the attribution is what makes it give the ammo back
 -- and stop reporting.
@@ -12774,7 +12812,12 @@ function WailsSessionSecurityPrivate.noteUnprovenWeaponReport(src, weaponName)
 end
 function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detectionType, reason, acknowledge)
     if detectionType ~= 'AntiWeaponSpawner' or type(reason) ~= 'string' then return false end
-    local weaponName = reason:match('^Unattributed weapon appeared: ([%w_%-]+)$')
+    -- AddonWeapons is owner-curated free text (Panel, no charset restriction) and reaches this
+    -- reason verbatim via candidate.name; a name outside [%w_%-] - a space is realistic for a
+    -- human-typed label - must not silently fall back to the old unconditional ban path. Only
+    -- control bytes are excluded, matching normalizeWeaponAttributionDetail's own guard against
+    -- them reaching a log line.
+    local weaponName = reason:match('^Unattributed weapon appeared: ([^%z\r\n]+)$')
     if weaponName == nil or #weaponName > 64 then return false end
     local hashOk, rawHash = pcall(GetHashKey, weaponName)
     local hash = hashOk and WailsSessionSecurityPrivate.normalizeWeaponHash(rawHash) or nil
@@ -12793,13 +12836,10 @@ function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detecti
         P.resolveWeaponSuspicionOnClient(src, hash)
         return true
     end
-    if P.weaponAttributionSeenAt == nil then
-        logPlayerDev(src, ('weapon report %s not enforced: no weapon attribution has ever been seen on this server'):format(weaponName))
-        P.noteUnprovenWeaponReport(src, weaponName)
-        acknowledge()
-        P.resolveWeaponSuspicionOnClient(src, hash)
-        return true
-    end
+    -- The liveness gate is NOT checked here but when the grace runs out. A report that arrives
+    -- before the first attribution since boot (the first player to join a restarted server) would
+    -- otherwise be waved through at once, although the attributions that prove the channel and
+    -- resolve this very weapon are typically only seconds away.
 
     local epoch = P.ensureConnectionEpoch(src)
     local pending = P.pendingWeaponSuspicions[src]
@@ -12808,7 +12848,22 @@ function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detecti
         P.pendingWeaponSuspicions[src] = pending
     end
     if pending.byHash[hash] == nil then
-        if pending.count >= P.weaponArbitration.maxPending then return false end
+        if pending.count >= P.weaponArbitration.maxPending then
+            -- Overflow is judged now instead of queued (see maxPending's own comment), but "now"
+            -- must still mean arbitration's judgment, not a silent drop to the pre-fix unconditional
+            -- ban path with none of this function's protection. The liveness gate is the one check
+            -- that still applies immediately; only it, not the 10s grace, since the whole point of
+            -- the cap is to not wait on a player already producing more distinct weapons than one
+            -- legitimate loadout does.
+            if P.weaponAttributionSeenAt == nil then
+                logPlayerDev(src, ('weapon report %s not enforced: pending queue full and no weapon attribution has been seen on this server since it started'):format(weaponName))
+                P.noteUnprovenWeaponReport(src, weaponName)
+                acknowledge()
+                P.resolveWeaponSuspicionOnClient(src, hash)
+                return true
+            end
+            return false
+        end
         pending.byHash[hash] = {
             name = weaponName,
             reason = reason,
@@ -12825,13 +12880,30 @@ function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detecti
 end
 function WailsSessionSecurityPrivate.decideWeaponSuspicion(src, hash, entry)
     local P = WailsSessionSecurityPrivate
-    -- The policy or the player's standing may have changed while the report waited.
-    if detectionConfig['AntiWeaponSpawner'] ~= true then return end
+    -- The policy or the player's standing may have changed while the report waited. Every exit
+    -- from this function must resolve the client, same as the two branches below it: the client
+    -- zeroed this weapon's ammo the moment it reported, and only a resolution push gives it back.
+    -- Silently returning here left it disarmed forever with nothing to undo it, whether or not the
+    -- detection is switched back on later.
+    if detectionConfig['AntiWeaponSpawner'] ~= true then
+        P.resolveWeaponSuspicionOnClient(src, hash)
+        return
+    end
     if P.weaponAttributedFor(src, hash)
         or P.hasGameplayBypass(src, 'AntiWeaponSpawner')
         or P.hasClientReportActionWindow(src, 'AntiWeaponSpawner')
     then
         logPlayerDev(src, ('weapon report %s resolved while waiting: attributed or exempt'):format(entry.name))
+        P.resolveWeaponSuspicionOnClient(src, hash)
+        return
+    end
+    -- Liveness gate. If nothing but Wails itself has attributed a weapon since this server booted,
+    -- the channel that legitimises a weapon has not been shown to work here, an unattributed
+    -- weapon cannot be told from a framework loadout, and banning would ban the loadouts. This is
+    -- a fault of the integration, not a mode: the first real attribution opens it for good.
+    if P.weaponAttributionSeenAt == nil then
+        logPlayerDev(src, ('weapon report %s not enforced: no weapon attribution has been seen on this server since it started'):format(entry.name))
+        P.noteUnprovenWeaponReport(src, entry.name)
         P.resolveWeaponSuspicionOnClient(src, hash)
         return
     end
@@ -12851,19 +12923,41 @@ end
 function WailsSessionSecurityPrivate.processWeaponSuspicions()
     local P = WailsSessionSecurityPrivate
     local now = GetGameTimer()
-    for src, pending in pairs(P.pendingWeaponSuspicions) do
-        if GetPlayerName(src) == nil or pending.connectionEpoch ~= P.connectionEpochs[src] then
-            P.pendingWeaponSuspicions[src] = nil
-        else
-            for hash, entry in pairs(pending.byHash) do
-                if P.timerReached(now, entry.dueAt) then
-                    pending.byHash[hash] = nil
-                    pending.count = pending.count - 1
-                    local ok, failure = pcall(P.decideWeaponSuspicion, src, hash, entry)
-                    if not ok then logDev('weapon arbitration failed: ' .. tostring(failure)) end
+    -- decideWeaponSuspicion can reach reportAndBanPlayer's evidence capture, which yields this
+    -- coroutine for seconds. While it is suspended, a concurrent report for the same or another
+    -- player runs arbitrateWeaponInventoryReport and inserts a new key straight into a pending
+    -- entry's byHash, or a new player's entry into pendingWeaponSuspicions - inserting into a table
+    -- while it is mid-pairs()-traversal is undefined in Lua and in practice throws "invalid key to
+    -- 'next'" on the very next step, outside the pcall below, killing this single driving thread
+    -- for good: every weapon-inventory and held-weapon verdict for every player, forever, until a
+    -- resource restart. Snapshot the keys to visit into plain arrays before anything can yield;
+    -- ipairs over a snapshot never calls next() on the live table, so a concurrent insert is picked
+    -- up on the next tick instead of corrupting this one.
+    local srcs = {}
+    for src in pairs(P.pendingWeaponSuspicions) do srcs[#srcs + 1] = src end
+    for _, src in ipairs(srcs) do
+        local pending = P.pendingWeaponSuspicions[src]
+        if type(pending) == 'table' then
+            if GetPlayerName(src) == nil or pending.connectionEpoch ~= P.connectionEpochs[src] then
+                -- Only clear the slot if it still holds the entry the snapshot saw; a concurrent
+                -- reconnect during the yield below may already have replaced it with a fresh one.
+                if P.pendingWeaponSuspicions[src] == pending then P.pendingWeaponSuspicions[src] = nil end
+            else
+                local hashes = {}
+                for hash in pairs(pending.byHash) do hashes[#hashes + 1] = hash end
+                for _, hash in ipairs(hashes) do
+                    local entry = pending.byHash[hash]
+                    if entry ~= nil and P.timerReached(now, entry.dueAt) then
+                        pending.byHash[hash] = nil
+                        pending.count = pending.count - 1
+                        local ok, failure = pcall(P.decideWeaponSuspicion, src, hash, entry)
+                        if not ok then logDev('weapon arbitration failed: ' .. tostring(failure)) end
+                    end
+                end
+                if pending.count <= 0 and P.pendingWeaponSuspicions[src] == pending then
+                    P.pendingWeaponSuspicions[src] = nil
                 end
             end
-            if pending.count <= 0 then P.pendingWeaponSuspicions[src] = nil end
         end
     end
 end
@@ -12879,27 +12973,34 @@ end)
 
 -- BEGIN held weapon claim comparison
 --
--- live_state already carries the weapon the client believes it holds (display telemetry, every ~2s).
--- This compares that claim with what OneSync replicates for the same ped. It is a WARNING and
--- nothing else: it never reaches reportAndBanPlayer, and it is the one place a live_state field is
--- read by a detection-adjacent lane, so it is deliberately narrow.
---   * ped_identity is the precedent: an authenticated client claim that only the server's own read
---     may contradict. The contradiction is the signal, never the claim.
+-- live_state carries the weapon the client says it holds (GetSelectedPedWeapon, every ~2s). This
+-- compares that claim with what OneSync replicates for the same ped: the server-side half of
+-- catching a client that lies to its own anti-cheat chunk. A menu that hooks the native the
+-- inventory lane reads can hide a spawned weapon from that lane, but not from OneSync.
+--   * The contradiction is the signal, never the claim. ped_identity is the precedent: an
+--     authenticated client claim that only the server's own read may contradict.
+--   * Only ONE direction can ban: the server sees an UNATTRIBUTED weapon held while the client says
+--     it holds something else. The reverse - the client claims a weapon the server does not see -
+--     is what replication lag looks like and is never acted on.
 --   * A claim that is missing, stale or unparsable means "no comparison", never a mismatch. A
---     client that says nothing is not evidence of anything.
+--     client that says nothing is not evidence of anything, and is invisible to this lane.
 --   * Both sides must be unchanged for settleMs before a difference counts, it must persist for
---     spanMs without a matching or skipped sample in between, and vehicles and weapon handovers in
---     flight are skipped. Replication lag and a weapon switch are shorter than all of that.
--- What it can see: a client whose natives report a weapon the server does not see held (or the
--- reverse). What it cannot: a weapon nobody holds, or a client that never reports.
+--     spanMs without a matching or skipped sample in between, and weapon handovers in flight are
+--     skipped. Replication lag and a weapon switch are shorter than all of that.
+--   * The verdict reads the SERVER's own vehicle and health state and the attribution mirror. The
+--     client's vehicle flag only decides whether a comparison is attempted at all.
+-- Runs under AntiWeaponSpawner: same switch, same bypass groups, same default (off).
 WailsSessionSecurityPrivate.heldWeaponClaimLimits = {
     freshMs = 3500,
     settleMs = 3000,
     spanMs = 6000,
     quietAfterGiveMs = 10000,
-    noticeIntervalMs = 600000,
+    -- A player whose mismatch was judged is not judged again before this has passed.
+    rejudgeMs = 60000,
 }
-WailsSessionSecurityPrivate.heldWeaponClaims = {} -- [src] = { connectionEpoch, claim, claimSince, mismatchSince, noticeAt }
+WailsSessionSecurityPrivate.heldWeaponClaims = {} -- [src] = { connectionEpoch, claim, claimSince, mismatchSince, judgedAt }
+WailsSessionSecurityPrivate.unarmedWeaponHash = 2725352035 -- GetHashKey('WEAPON_UNARMED'), unsigned
+-- Returns a table describing a persistent contradiction, or false. It never acts on it.
 function WailsSessionSecurityPrivate.observeHeldWeaponClaim(src, serverHeld, serverChangedAt, now)
     local P = WailsSessionSecurityPrivate
     local limits = P.heldWeaponClaimLimits
@@ -12938,24 +13039,47 @@ function WailsSessionSecurityPrivate.observeHeldWeaponClaim(src, serverHeld, ser
         return false
     end
     if P.timerElapsed(now, state.mismatchSince) < limits.spanMs then return false end
-    if state.noticeAt ~= nil and P.timerElapsed(now, state.noticeAt) < limits.noticeIntervalMs then
+    if state.judgedAt ~= nil and P.timerElapsed(now, state.judgedAt) < limits.rejudgeMs then
         return false
     end
-    state.noticeAt = now
+    state.judgedAt = now
     state.mismatchSince = nil
-    local persistedMs = P.timerElapsed(now, serverChangedAt)
-    logPlayerDev(src, ('held weapon mismatch: client reports %s, server sees %s (stable %dms)'):format(
-        tostring(claimed), tostring(replicated), persistedMs
+    return { claimed = claimed, replicated = replicated, persistedMs = P.timerElapsed(now, serverChangedAt) }
+end
+-- The verdict. Every skip is logged, so a mismatch that did not ban is still explainable.
+function WailsSessionSecurityPrivate.judgeHeldWeaponMismatch(src, mismatch, serverOnFoot, serverAlive)
+    local P = WailsSessionSecurityPrivate
+    local skipped = nil
+    if serverOnFoot ~= true or serverAlive ~= true then
+        skipped = 'the server does not see the player alive and on foot'
+    elseif mismatch.replicated == P.unarmedWeaponHash then
+        skipped = 'the server sees nothing held'
+    elseif P.weaponAttributedFor(src, mismatch.replicated) then
+        skipped = 'the weapon the server sees is attributed'
+    elseif P.hasGameplayBypass(src, 'AntiWeaponSpawner') or P.hasClientReportActionWindow(src, 'AntiWeaponSpawner') then
+        skipped = 'exempt player or open grant window'
+    elseif P.weaponAttributionSeenAt == nil then
+        -- Same liveness gate as the inventory lane: without a proven attribution channel an
+        -- unattributed weapon says nothing about where it came from.
+        skipped = 'no weapon attribution has been seen on this server since it started'
+    end
+    if skipped ~= nil then
+        logPlayerDev(src, ('held weapon mismatch (client %s, server %s) not enforced: %s'):format(
+            tostring(mismatch.claimed), tostring(mismatch.replicated), skipped
+        ))
+        return false
+    end
+    logPlayerDev(src, ('held weapon mismatch confirmed: client says %s, server sees %s held for %ds'):format(
+        tostring(mismatch.claimed), tostring(mismatch.replicated), math.floor(mismatch.persistedMs / 1000)
     ))
-    P.emitPanelLog(
-        'warning',
-        'Weapon check',
-        ('%s: the client reports weapon %s but the server has seen %s held for %d seconds. No action taken.'):format(
-            tostring(GetPlayerName(src) or ('#' .. tostring(src))),
-            tostring(claimed),
-            tostring(replicated),
-            math.floor(persistedMs / 1000)
-        )
+    reportAndBanPlayer(
+        src,
+        'AntiWeaponSpawner',
+        ('Held weapon contradicts the client report: the client says %s, OneSync shows an unattributed %s held for %ds'):format(
+            tostring(mismatch.claimed), tostring(mismatch.replicated), math.floor(mismatch.persistedMs / 1000)
+        ),
+        false,
+        nil
     )
     return true
 end
@@ -17132,7 +17256,8 @@ end)
     -- A 250ms server-only weapon history absorbs normal OneSync replication skew between a shot
     -- payload and GetSelectedPedWeapon. Movement judgment remains at one second and uses only the
     -- trusted state reader above; client telemetry never enters these decisions. The one thing this
-    -- loop does with it is the warning-only held-weapon comparison, which has no ban path.
+    -- loop does with it is the held-weapon comparison, where only a contradiction of the client's
+    -- claim by the server's own reads can count.
     CreateThread(function()
         local lastMovementAt = 0
         local nextMovementDelayMs = math.random(850, 1150)
@@ -17169,7 +17294,8 @@ end)
                     end
                     local ped = src and GetPlayerPed(src) or 0
                     if src and ped and ped ~= 0 and DoesEntityExist(ped) then
-                        if activeFor(src, 'AntiSpoofedBullets', now) then
+                        local heldWeaponActive = activeFor(src, 'AntiWeaponSpawner', now)
+                        if heldWeaponActive or activeFor(src, 'AntiSpoofedBullets', now) then
                             local selected = GetSelectedPedWeapon(ped)
                             local history = weaponHistory[src]
                             if not history or history.current ~= selected then
@@ -17180,16 +17306,34 @@ end)
                                     connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[src],
                                 }
                             end
-                            -- Warning only, never enforcement; see the held weapon claim block.
+                            -- Client claim against what OneSync replicates; see the held weapon claim
+                            -- block. The observer only reports a persistent contradiction. The verdict
+                            -- is taken from the server's own vehicle and health reads, never from
+                            -- the client's.
                             local heldRecord = weaponHistory[src]
-                            if heldRecord.connectionEpoch == WailsSessionSecurityPrivate.connectionEpochs[src] then
-                                pcall(
+                            if heldWeaponActive
+                                and heldRecord.connectionEpoch == WailsSessionSecurityPrivate.connectionEpochs[src]
+                            then
+                                local observedOk, mismatch = pcall(
                                     WailsSessionSecurityPrivate.observeHeldWeaponClaim,
                                     src,
                                     heldRecord.current,
                                     heldRecord.changedAt,
                                     now
                                 )
+                                if observedOk and type(mismatch) == 'table' then
+                                    local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+                                    local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, ped, false)
+                                    local healthOk, health = pcall(GetEntityHealth, ped)
+                                    pcall(
+                                        WailsSessionSecurityPrivate.judgeHeldWeaponMismatch,
+                                        src,
+                                        mismatch,
+                                        vehicleOk and anyOk and vehicle == 0
+                                            and anyVehicle ~= true and anyVehicle ~= 1,
+                                        healthOk and type(health) == 'number' and health > 101
+                                    )
+                                end
                             end
                         end
                         -- WeaponBlacklist, server-authoritative. The client lane removes the weapon

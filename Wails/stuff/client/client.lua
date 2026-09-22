@@ -8792,7 +8792,8 @@ Trusted.installedActionNativeCategories = {
     SetVehicleGravityAmount = 'vehicle', SetVehicleHandlingFloat = 'vehicle',
     AddAmmoToPed = 'weapon', AddAmmoToPedByType = 'weapon', RefillAmmoInstantly = 'weapon',
     SetAmmoInClip = 'weapon', SetPedAmmo = 'weapon', SetPedAmmoByType = 'weapon',
-    GiveWeaponToPed = 'weapon', RemoveAllPedWeapons = 'weapon', RemoveWeaponFromPed = 'weapon',
+    GiveWeaponToPed = 'weapon', GiveDelayedWeaponToPed = 'weapon',
+    RemoveAllPedWeapons = 'weapon', RemoveWeaponFromPed = 'weapon',
     AddPedAmmo = 'weapon', PedSkipNextReloading = 'weapon', CreateWeaponObject = 'weapon',
     SetWeaponDamageModifier = 'weapon', SetWeaponDamageModifierThisFrame = 'weapon',
     N_0x4757f00bc6323cfe = 'weapon',
@@ -9102,6 +9103,15 @@ if Trusted.registerInstalledActionExport then
         SetWeaponDamageModifier = true, N_0x4757f00bc6323cfe = true,
         MumbleSetTalkerProximity = true, NetworkSetTalkerProximity = true,
         MumbleSetAudioOutputDistance = true,
+        -- Every call hands over a DIFFERENT weapon, and the observation below is throttled per
+        -- (action, native) with no regard for the weapon. Left out of this set, a loadout of N
+        -- weapons given in one pass (ESX hands out its whole loadout in a single loop) reached the
+        -- server as ONE observation: the first weapon was attributed, the other N-1 arrived at the
+        -- inventory lane unattributed and were banned. shared.lua already keeps these natives in its
+        -- own persistent set and de-duplicates per weapon there, so nothing is lost by not
+        -- throttling a second time here; the per-resource 80/10s bucket and the server's own
+        -- weapon-observation bucket still bound a resource that floods.
+        GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,
     }
 
     Trusted.MatchesConfiguredEventPattern = function(eventName, pattern)
@@ -9608,9 +9618,9 @@ end)
 -- Display-only live telemetry. Some OneSync builds expose speed/ammo/model natives unreliably
 -- on the server, so the server may use this authenticated, rate-limited snapshot as a fallback
 -- for the Panel's live player card. It is never a ban signal. The one narrow exception is the
--- server's warning-only comparison of the held weapon against what OneSync replicates for the same
--- ped (server.lua, "held weapon claim comparison"): there the contradiction is the signal, and it
--- can only produce a Panel warning.
+-- server's comparison of the held weapon against what OneSync replicates for the same ped
+-- (server.lua, "held weapon claim comparison"): there the contradiction is the signal, never the
+-- claim, and the verdict rests on the server's own reads of the ped.
 --
 -- Sampled every two seconds because that is the rate the Panel actually consumes: live-state.lua
 -- broadcasts each player's position/health/ping to the license channel on a 2s cadence, so a 1s

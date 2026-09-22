@@ -938,10 +938,11 @@ assert.doesNotMatch(gameplayBypassHelper, /ownerId|Member|isAdmin|state\[/);
 assert.doesNotMatch(antiTamperReportBlock, /hasGameplayBypass/);
 assert.equal(
   (server.match(/hasGameplayBypass\(/g) ?? []).length,
-  10,
+  11,
   "exemption checks must stay confined to the helper, moderation notifier, admission policy, two "
-    + "report lanes, the legacy gameplay suite, the read-only console diagnostic and the weapon "
-    + "inventory arbitration (at report time and again when its deferred decision falls due)",
+    + "report lanes, the legacy gameplay suite, the read-only console diagnostic, the weapon "
+    + "inventory arbitration (at report time and again when its deferred decision falls due) and "
+    + "the held-weapon verdict",
 );
 // Every enforcement site must carry the detection type in, or a group scoped to one detection
 // silences all of them. The two report lanes are pinned by the ordering assertions above; this
@@ -11897,7 +11898,14 @@ assert.match(server, /exports\('GrantPlayerAction'/);
 assert.doesNotMatch(server, /RegisterNetEvent\('wails:action-grant/);
 assert.match(server, /installedActionDurationMs\s*=\s*3000/);
 assert.match(server, /RegisterNetEvent\('wails:installedActionObservation'/);
-assert.match(server, /matchesCurrentPublicSession\([\s\S]*?allowRequest\(src, 'installed'\)/);
+// Session identity first, then a rate bucket: the shared 'installed' one, or the dedicated one for
+// weapon handovers so other observation traffic cannot starve an attribution.
+assert.match(
+  server,
+  /matchesCurrentPublicSession\([\s\S]*?allowRequest\(src, weaponHandover and 'installedweapon' or 'installed'\)/,
+);
+assert.match(server, /installed = \{ burst = 80, window = 10000 \}/);
+assert.match(server, /installedweapon = \{ burst = 48, window = 10000 \}/);
 assert.match(server, /exports\('ObserveInstalledAction'/);
 assert.match(server, /isInstalledIntegrationResource\(invokingResource\)/);
 assert.match(server, /installedActionNativeCategories\[nativeName\]/);
@@ -12682,7 +12690,7 @@ assert.doesNotMatch(publicInstalledObservation, /action == 'weapon'/);
 assert.doesNotMatch(publicInstalledObservation, /action == 'protection'/);
 assert.match(
   publicInstalledObservation,
-  /matchesCurrentPublicSession\([\s\S]*allowRequest\(src, 'installed'\)[\s\S]*isInstalledIntegrationResource\(originResource\)[\s\S]*recordClientMovementWitness/,
+  /matchesCurrentPublicSession\([\s\S]*allowRequest\(src, weaponHandover and 'installedweapon' or 'installed'\)[\s\S]*isInstalledIntegrationResource\(originResource\)[\s\S]*recordClientMovementWitness/,
   "the witness must sit behind the full source/session/resource validation chain",
 );
 // AntiPedModelChange is the only consumer of the appearance witness, and its suppression path is
