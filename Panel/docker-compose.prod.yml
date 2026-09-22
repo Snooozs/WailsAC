@@ -95,6 +95,9 @@ services:
       GOOGLE_DRIVE_REFRESH_TOKEN: ${GOOGLE_DRIVE_REFRESH_TOKEN:-}
       PANEL_API_URL: ${API_URL}
       TRUSTED_PROXY_SUBNET: ${TRUSTED_PROXY_SUBNET}
+      # Deliberately only here, not in the `server` service below — see .env.production.example's
+      # comment on this variable for why it must not share apps/server's UPDATE_SIGNING_PRIVATE_KEY.
+      CONTROL_PLANE_SIGNING_PRIVATE_KEY: ${CONTROL_PLANE_SIGNING_PRIVATE_KEY}
     volumes:
       - evidence_data:/var/lib/wails/evidence
     depends_on:

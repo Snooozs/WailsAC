@@ -44,6 +44,12 @@ import {
   sessionCredentialFromUpgradeHeaders,
 } from "./session-token.js";
 import {
+  createControlPlaneWebSocketState,
+  openControlPlaneWebSocketFrame,
+  sealControlPlaneWebSocketFrame,
+  type ControlPlaneWebSocketState,
+} from "./control-plane-crypto.js";
+import {
   acquireSocketOwnership,
   enforceSocketOwnership,
   publishIfSocketOwnerCurrent,
@@ -169,6 +175,22 @@ function rawDataByteLength(raw: RawData): number {
   return raw.byteLength;
 }
 
+/** Every outbound frame on this socket goes through here — the one place that decides whether a
+ *  message is sent sealed (binary, current protocol) or plain (text, legacy-update session). A
+ *  send call site that forgets this and calls ws.send(json) directly would silently ship
+ *  plaintext on an otherwise-encrypted session; centralizing it makes that a compile error
+ *  instead (CallbackWebSocket/ws.send both accept string | Buffer, but nothing else in this file
+ *  should construct the Buffer form). */
+function encodeOutboundFrame(controlPlane: ControlPlaneWebSocketState | null, json: string): string | Buffer {
+  return controlPlane ? sealControlPlaneWebSocketFrame(controlPlane, json) : json;
+}
+
+function rawDataToBuffer(raw: RawData): Buffer {
+  if (Buffer.isBuffer(raw)) return raw;
+  if (Array.isArray(raw)) return Buffer.concat(raw);
+  return Buffer.from(raw);
+}
+
 /** Currently-connected FiveM sockets, keyed by license id — lets a downstream event (browser ->
  *  FiveM, e.g. a WebRTC offer) reach the one open connection for that license. Populated on
  *  successful connect below, cleared on close. */
@@ -180,6 +202,10 @@ type SocketPolicyState = {
   bootId: string;
   sessionMode: IngressSessionMode;
   ws: import("ws").WebSocket;
+  // Present for every session on the current AUTH_PROTOCOL_VERSION (the /auth exchange always
+  // derives it); null only for a LEGACY_UPDATE_PROTOCOL_VERSION session, which never runs the key
+  // exchange at all. Set once at connect time in the upgrade handler below and never reassigned.
+  controlPlane: ControlPlaneWebSocketState | null;
   ownership: SocketOwnership;
   ownershipLost: boolean;
   ownershipRenewalTimer: NodeJS.Timeout | null;
@@ -382,10 +408,10 @@ async function drainPolicyRefreshes(state: SocketPolicyState): Promise<void> {
       snapshot.policyRevision > state.lastSentRevision
       && state.ws.readyState === state.ws.OPEN
     ) {
-      state.ws.send(JSON.stringify({
+      state.ws.send(encodeOutboundFrame(state.controlPlane, JSON.stringify({
         type: "configuration:update",
         ...snapshot,
-      }));
+      })));
       state.lastSentRevision = snapshot.policyRevision;
     }
     state.refreshApplied = target;
@@ -489,7 +515,7 @@ async function forwardToCurrentSocket(
     return false;
   }
 
-  const sendError = await sendWithCallbackTimeout(state.ws, message);
+  const sendError = await sendWithCallbackTimeout(state.ws, encodeOutboundFrame(state.controlPlane, message));
   if (sendError) {
     console.warn(`Failed to send downstream event for license ${state.licenseId}`, sendError);
     if (
@@ -831,6 +857,34 @@ export function attachIngressWebSocket(server: Server) {
       return;
     }
 
+    // A current-protocol session always completed the control-plane key exchange at /auth (see
+    // auth.ts's handleEncryptedAuth) — controlPlane is set there and nowhere else. A legacy-update
+    // session never runs that exchange and must stay unencrypted (see control-plane-crypto.ts's
+    // module comment for why there is no key to encrypt with in that path). Either shape other
+    // than these two means the session record does not match the protocol it claims and must be
+    // refused before a socket carrying no real confidentiality/authentication is ever handed out.
+    let controlPlaneState: ControlPlaneWebSocketState | null = null;
+    if (legacyUpdateSession) {
+      if (authenticatedSession.controlPlane) {
+        console.warn(`[ingress-auth] rejected legacy session with unexpected control-plane keys for license ${license.id}`);
+        rejectIngressUpgrade(socket, "session_binding_rejected");
+        return;
+      }
+    } else {
+      if (!authenticatedSession.controlPlane) {
+        console.warn(`[ingress-auth] rejected session missing control-plane keys for license ${license.id}`);
+        rejectIngressUpgrade(socket, "session_binding_rejected");
+        return;
+      }
+      try {
+        controlPlaneState = createControlPlaneWebSocketState(authenticatedSession.controlPlane);
+      } catch (error) {
+        console.error(`[ingress-auth] failed to initialize control-plane state for license ${license.id}`, error);
+        rejectIngressUpgrade(socket, "session_binding_rejected");
+        return;
+      }
+    }
+
     // Successful redemption is now bound atomically to this already-validated license id.
     // A different resource boot cannot take the lease over while the previous one is still held.
     // That is deliberate, but it is a routine, self-healing condition on restart - not a fault -
@@ -901,6 +955,7 @@ export function attachIngressWebSocket(server: Server) {
         bootId: authenticatedSession.bootId,
         sessionMode: authenticatedSession.sessionMode,
         ws,
+        controlPlane: controlPlaneState,
         ownership,
         ownershipLost: false,
         ownershipRenewalTimer: null,
@@ -1030,7 +1085,7 @@ export function attachIngressWebSocket(server: Server) {
             || ws.readyState !== ws.OPEN
           ) return;
           setGameplayProofEnabled(license.id, snapshot.gameplayProofEnabled);
-          ws.send(JSON.stringify(legacyUpdateSession
+          ws.send(encodeOutboundFrame(policyState.controlPlane, JSON.stringify(legacyUpdateSession
             ? {
               type: "connected",
               serverName: current.serverName,
@@ -1043,7 +1098,7 @@ export function attachIngressWebSocket(server: Server) {
               policySchemaVersion: POLICY_SCHEMA_VERSION,
               sessionMode: authenticatedSession.sessionMode,
               ...snapshot,
-            }));
+            })));
           policyState.lastSentRevision = snapshot.policyRevision;
           policyState.ready = true;
           // Do not emit any push yet. `connected` resolving inside ingress.js precedes delivery of
@@ -1132,7 +1187,7 @@ export function attachIngressWebSocket(server: Server) {
       let messageQueue: Promise<void> = connectionReady;
       let acceptingMessages = true;
 
-      ws.on("message", (raw) => {
+      ws.on("message", (raw, isBinary) => {
         if (!acceptingMessages || !policyState.inboundFence.isOpen()) return;
         if (!connectionInitialized || !isCurrentPolicySocket(policyState)) {
           acceptingMessages = false;
@@ -1142,8 +1197,10 @@ export function attachIngressWebSocket(server: Server) {
 
         const rawBytes = rawDataByteLength(raw);
         // The WebSocket receiver already caps frames at 3 MiB. Refuse anything beyond the largest
-        // 2 MiB application exception before paying JSON.parse cost; the parsed message below
-        // then selects the tighter per-message limit.
+        // 2 MiB application exception before paying decrypt/JSON.parse cost; the parsed message
+        // below then selects the tighter per-message limit. The control-plane wire format's
+        // per-frame overhead (one version byte + a 16-byte GCM tag) is negligible against this
+        // ceiling, so it needs no separate accounting here.
         if (
           rawBytes
           > Math.max(
@@ -1155,7 +1212,29 @@ export function attachIngressWebSocket(server: Server) {
           if (ws.readyState === ws.OPEN) ws.close(1009, "message_too_large");
           return;
         }
-        const parsedMessage = parseIncomingMessage(raw.toString());
+
+        // A current-protocol session must speak exclusively binary/encrypted frames from here on;
+        // a legacy-update session must speak exclusively plaintext/text ones, exactly as before
+        // this layer existed. Either session type receiving the other frame kind is rejected
+        // below, same as a decrypt failure.
+        const plaintext: string | null = policyState.controlPlane
+          ? (isBinary ? openControlPlaneWebSocketFrame(policyState.controlPlane, rawDataToBuffer(raw)) : null)
+          : (isBinary ? null : raw.toString());
+        if (plaintext === null) {
+          acceptingMessages = false;
+          // Deliberately NOT anti-crack tamper evidence (unlike the invalid_json case just below,
+          // which operates on payload this step has already cryptographically authenticated).
+          // This layer has not yet been through a live FXServer rollout; a bug on this side
+          // producing a spurious decrypt failure must not blacklist every connecting license at
+          // once. A genuinely malicious client gains nothing from this beyond a forced reconnect
+          // either way — it cannot recover this session, and a fresh one needs a fresh key
+          // exchange. Revisit promoting this to a blacklist trigger once proven in production.
+          console.warn(`[control-plane] rejected malformed inbound frame for license ${activeLicense.id}`);
+          if (ws.readyState === ws.OPEN) ws.close(1008, "control_plane_frame_rejected");
+          return;
+        }
+
+        const parsedMessage = parseIncomingMessage(plaintext);
         if (!parsedMessage.ok) {
           acceptingMessages = false;
           void (async () => {
@@ -1272,7 +1351,7 @@ export function attachIngressWebSocket(server: Server) {
               ok: false,
               error: "internal_error",
             });
-            if (response) ws.send(JSON.stringify(response));
+            if (response) ws.send(encodeOutboundFrame(policyState.controlPlane, JSON.stringify(response)));
             return;
           }
           if (!policyState.inboundFence.isOpen()) return;
@@ -1285,7 +1364,7 @@ export function attachIngressWebSocket(server: Server) {
               && "antiCrackEnforced" in result.data
               && result.data.antiCrackEnforced === true;
             const response = createRequestResponse(message, result);
-            if (response) ws.send(JSON.stringify(response));
+            if (response) ws.send(encodeOutboundFrame(policyState.controlPlane, JSON.stringify(response)));
             if (antiCrackEnforced) {
               // The DB verdict is already committed. End the authenticated trust session as
               // defense in depth so a blacklisted resource cannot keep fetching fresh state.
@@ -1295,7 +1374,7 @@ export function attachIngressWebSocket(server: Server) {
           }
 
           const response = createRequestResponse(message, result);
-          if (response) ws.send(JSON.stringify(response));
+          if (response) ws.send(encodeOutboundFrame(policyState.controlPlane, JSON.stringify(response)));
 
           if (isTamperError(result.error)) {
             // Only codes backed by an unambiguous tamper signal belong here. Unsupported message

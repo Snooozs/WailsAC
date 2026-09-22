@@ -22,7 +22,7 @@ function session(licenseId = "license-1"): PendingSessionRecord {
     licenseId,
     callerIp: "203.0.113.10",
     bootId: BOOT_ID,
-    protocolVersion: 4,
+    protocolVersion: 5,
     policySchemaVersion: 1,
     clientVersion: "0.2.0",
     sessionMode: "full",
@@ -117,14 +117,14 @@ describe("single-use ingress session tokens", () => {
     expect(redis.client.eval).not.toHaveBeenCalled();
   });
 
-  it("accepts exact v4 and migration-only v3 header credentials and rejects ambiguity", () => {
+  it("accepts exact v5 and migration-only v3 header credentials and rejects ambiguity", () => {
     const authorization = `Bearer ${TOKEN_A}`;
-    const protocol = `wails-v4.auth.${TOKEN_A}`;
+    const protocol = `wails-v5.auth.${TOKEN_A}`;
     expect(sessionTokenFromAuthorizationHeader(authorization)).toBe(TOKEN_A);
     expect(sessionTokenFromProtocolHeader(protocol)).toEqual({
       token: TOKEN_A,
       protocol,
-      protocolVersion: 4,
+      protocolVersion: 5,
     });
     const legacyProtocol = `wails-v3.auth.${TOKEN_A}`;
     expect(sessionTokenFromProtocolHeader(legacyProtocol)).toEqual({
@@ -137,7 +137,7 @@ describe("single-use ingress session tokens", () => {
     expect(sessionCredentialFromUpgradeHeaders(undefined, protocol)).toEqual({
       token: TOKEN_A,
       protocol,
-      protocolVersion: 4,
+      protocolVersion: 5,
     });
     expect(sessionCredentialFromUpgradeHeaders(authorization, protocol)).toBeNull();
   });

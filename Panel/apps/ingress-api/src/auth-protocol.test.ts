@@ -8,14 +8,15 @@ import {
 } from "./auth-protocol.js";
 
 describe("IP-pinned ingress authentication protocol", () => {
-  it("advertises the direct-auth protocol without an installation binding", () => {
-    expect(AUTH_PROTOCOL_VERSION).toBe(4);
+  it("advertises the control-plane-encrypted direct-auth protocol", () => {
+    expect(AUTH_PROTOCOL_VERSION).toBe(5);
     expect(LEGACY_UPDATE_PROTOCOL_VERSION).toBe(3);
     expect(POLICY_SCHEMA_VERSION).toBe(1);
     expect(AUTH_CAPABILITIES).toEqual([
       "policy-over-websocket-v1",
       "signed-update-only-v1",
       "evidence-one-shot-v1",
+      "control-plane-crypto-v1",
     ]);
   });
 

@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import express, { Router, type NextFunction, type Request, type Response } from "express";
 import { z } from "zod";
 import Redis from "ioredis";
-import { db } from "@wails/database";
+import { db, type License } from "@wails/database";
 import { generateSessionToken } from "@wails/crypto";
 import {
   compareWailsVersions,
@@ -20,6 +20,15 @@ import {
   hashRedisIdentifier,
   type IngressSessionMode,
 } from "../auth-protocol.js";
+import {
+  createControlPlaneKeyExchange,
+  deriveControlPlaneSessionKeys,
+  isControlPlaneCryptoConfigured,
+  looksLikeControlPlaneEnvelope,
+  openControlPlaneAuthRequest,
+  parseControlPlaneKeyExchangeRequest,
+  sealControlPlaneAuthResponse,
+} from "../control-plane-crypto.js";
 import { resolveCallerIp } from "../lib/client-ip.js";
 import { findLicenseByCallerIp, normalizeIp } from "../lib/license-check.js";
 import { resolveCallerRateLimitKey } from "../lib/rate-limit-key.js";
@@ -50,14 +59,6 @@ const legacyUpdateAuthSchema = z.object({
   serverName: z.string().trim().min(1).max(100).optional(),
 }).strict();
 
-// Existing v4 resources call the former two-step endpoint before POST /auth. Keep a stateless
-// compatibility response for that rolling-update window; no key, signature, challenge record or
-// database binding is read or created. New resources call POST /auth directly.
-const LEGACY_PROOF_CAPABILITIES = Object.freeze([
-  "installation-ed25519-v1",
-  ...AUTH_CAPABILITIES,
-]);
-
 function noStore(_req: Request, res: Response, next: NextFunction): void {
   res.setHeader("Cache-Control", "no-store, private");
   res.setHeader("Pragma", "no-cache");
@@ -68,8 +69,14 @@ function rateLimitKey(scope: string, value: string): string {
   return `ingress:rate:${scope}:${hashRedisIdentifier(value)}`;
 }
 
+/** Writes one JSON response for a request, plaintext or sealed inside a control-plane envelope —
+ *  the only difference between the two auth branches below. Headers (rate-limit counters, the
+ *  evidence-upload protocol marker) are never secret and stay outside the envelope either way. */
+type Responder = (status: number, body: Record<string, unknown>) => void;
+
 async function consumeRateLimit(
   res: Response,
+  respond: Responder,
   scope: string,
   value: string,
   limit: number
@@ -84,7 +91,7 @@ async function consumeRateLimit(
   res.setHeader("RateLimit-Remaining", String(result.remaining));
   if (result.allowed) return true;
   res.setHeader("Retry-After", String(Math.ceil(result.retryAfterMs / 1_000)));
-  res.status(429).json({ error: "rate_limited" });
+  respond(429, { error: "rate_limited" });
   return false;
 }
 
@@ -92,6 +99,7 @@ async function preparseRateLimit(req: Request, res: Response, next: NextFunction
   try {
     if (!await consumeRateLimit(
       res,
+      (status, body) => res.status(status).json(body),
       "auth-ip",
       resolveCallerRateLimitKey(req),
       AUTH_IP_LIMIT
@@ -119,19 +127,26 @@ function protocolError(res: Response, protocolVersion: number, policySchemaVersi
   return true;
 }
 
-async function resolveLicense(req: Request, res: Response) {
-  const callerIp = resolveCallerIp(req);
+/** Shared by every auth path (plaintext /auth/challenge, the legacy update-only fallback, and the
+ *  decrypted control-plane body) — `respond` is how each of those wants its own error shape sent:
+ *  a direct `res.json` for the plaintext callers, a sealed envelope for the encrypted one. */
+async function resolveLicense(
+  req: Request,
+  res: Response,
+  respond: Responder,
+  callerIp: string
+): Promise<{ callerIp: string; license: License } | null> {
   const check = await findLicenseByCallerIp(callerIp);
   if (!check.ok) {
     const failureKey = normalizeIp(callerIp) ?? resolveCallerRateLimitKey(req);
-    if (!await consumeRateLimit(res, "auth-failure", failureKey, AUTH_FAILURE_LIMIT)) return null;
-    res.status(check.status).json({
+    if (!await consumeRateLimit(res, respond, "auth-failure", failureKey, AUTH_FAILURE_LIMIT)) return null;
+    respond(check.status, {
       error: check.error,
       ...(check.callerIp ? { callerIp: check.callerIp } : {}),
     });
     return null;
   }
-  if (!await consumeRateLimit(res, "auth-license", check.license.id, AUTH_LICENSE_LIMIT)) {
+  if (!await consumeRateLimit(res, respond, "auth-license", check.license.id, AUTH_LICENSE_LIMIT)) {
     return null;
   }
   return { callerIp, license: check.license };
@@ -146,30 +161,158 @@ async function resolveAuthenticatedSessionMode(
   return owner?.isAdmin ? "full" : "update_only";
 }
 
-const authJson = express.json({ limit: "8kb", strict: true });
+// The control-plane envelope's ciphertext (up to control-plane-crypto.ts's MAX_HTTP_CIPHERTEXT_BYTES,
+// base64-expanded) is comfortably larger than the ~200-byte plaintext auth body it wraps ever needs
+// to be, but still small — this is a login handshake, not a data channel. 8kb was fine for the old
+// plain body; 16kb leaves headroom for the envelope without opening a real payload-size gap.
+const authJson = express.json({ limit: "16kb", strict: true });
 authRouter.use(noStore);
 
 authRouter.post("/auth/challenge", preparseRateLimit, authJson, async (req, res) => {
-  const parsed = authSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
-  if (protocolError(res, parsed.data.protocolVersion, parsed.data.policySchemaVersion)) return;
-  const resolved = await resolveLicense(req, res);
+  const respond: Responder = (status, body) => res.status(status).json(body);
+  if (!isControlPlaneCryptoConfigured()) {
+    return respond(503, { error: "control_plane_unavailable" });
+  }
+  const request = parseControlPlaneKeyExchangeRequest(req.body, AUTH_PROTOCOL_VERSION);
+  if (!request) return respond(400, { error: "invalid_body" });
+
+  const callerIp = normalizeIp(resolveCallerIp(req));
+  if (!callerIp) return respond(403, { error: "no_license_for_ip", callerIp: "unknown" });
+  const resolved = await resolveLicense(req, res, respond, callerIp);
   if (!resolved) return;
-  res.json({
-    challenge: randomBytes(32).toString("hex"),
-    expiresInSeconds: 30,
-    protocolVersion: AUTH_PROTOCOL_VERSION,
-    policySchemaVersion: POLICY_SCHEMA_VERSION,
-  });
+
+  try {
+    const response = await createControlPlaneKeyExchange(authRedis, callerIp, request);
+    respond(200, response);
+  } catch (error) {
+    console.error("[control-plane] failed to create key exchange", error);
+    respond(503, { error: "control_plane_unavailable" });
+  }
 });
 
+/**
+ * The one encrypted round trip of the handshake. Every response on this path — success AND every
+ * error — goes back sealed in the same envelope: once a caller has proven it can encrypt a
+ * request, replying in plaintext would both be undecryptable to it and would leak whichever of
+ * "rate limited" / "no license for this IP" / "you need to update" applied, over a channel this
+ * whole layer exists to keep opaque to an on-path observer.
+ */
+async function handleEncryptedAuth(req: Request, res: Response): Promise<void> {
+  const callerIp = normalizeIp(resolveCallerIp(req));
+  if (!callerIp) {
+    res.status(400).json({ error: "invalid_body" });
+    return;
+  }
+
+  const opened = await openControlPlaneAuthRequest(authRedis, callerIp, req.body);
+  if (!opened) {
+    // No master key was ever recovered here — an expired/unknown/replayed exchange, a caller-IP
+    // mismatch against the one the exchange was bound to, or a corrupt ciphertext. There is
+    // nothing to encrypt a response with, so this one answer is necessarily plaintext; it reveals
+    // only "the handshake itself didn't work", the same as any other connection failure.
+    res.status(400).json({ error: "control_plane_exchange_invalid" });
+    return;
+  }
+  const { context } = opened;
+  let responded = false;
+  const respond: Responder = (status, body) => {
+    if (responded) return;
+    responded = true;
+    try {
+      const envelope = sealControlPlaneAuthResponse(context, status, body);
+      res.status(200).json(envelope);
+    } catch (error) {
+      console.error("[control-plane] failed to seal /auth response", error);
+      if (!res.headersSent) res.status(500).json({ error: "internal_error" });
+    }
+  };
+
+  try {
+    const parsed = authSchema.safeParse(opened.body);
+    if (!parsed.success || parsed.data.protocolVersion !== AUTH_PROTOCOL_VERSION) {
+      respond(400, { error: "invalid_body" });
+      return;
+    }
+    if (parsed.data.policySchemaVersion !== POLICY_SCHEMA_VERSION) {
+      respond(426, {
+        error: "policy_schema_upgrade_required",
+        protocolVersion: AUTH_PROTOCOL_VERSION,
+        policySchemaVersion: POLICY_SCHEMA_VERSION,
+        supportedProtocolVersions: SUPPORTED_AUTH_PROTOCOL_VERSIONS,
+        supportedPolicySchemaVersions: SUPPORTED_POLICY_SCHEMA_VERSIONS,
+      });
+      return;
+    }
+
+    const resolved = await resolveLicense(req, res, respond, callerIp);
+    if (!resolved) return;
+
+    let license = resolved.license;
+    if (parsed.data.serverName && parsed.data.serverName !== license.serverName) {
+      license = await db.license.update({
+        where: { id: license.id },
+        data: { serverName: parsed.data.serverName },
+      });
+    }
+
+    const releases = await db.version.findMany({
+      where: { bundle: { isNot: null }, isActive: true },
+      select: { version: true },
+    });
+    const latest = latestWailsVersion(releases);
+    const updateRequired = Boolean(
+      latest && compareWailsVersions(latest.version, parsed.data.version) > 0
+    );
+    const latestVersion = updateRequired ? latest!.version : parsed.data.version;
+    const sessionMode = await resolveAuthenticatedSessionMode(license.ownerId, updateRequired);
+    const sessionToken = generateSessionToken();
+    // deriveControlPlaneSessionKeys must run before respond() zeroes context.masterKey below —
+    // both read the same buffer, neither mutates it, order between them only matters relative to
+    // the zeroing in the finally block.
+    const controlPlane = deriveControlPlaneSessionKeys(context);
+    await issuePendingSessionToken(authRedis, sessionToken, {
+      licenseId: license.id,
+      callerIp,
+      bootId: parsed.data.bootId,
+      protocolVersion: AUTH_PROTOCOL_VERSION,
+      policySchemaVersion: POLICY_SCHEMA_VERSION,
+      clientVersion: parsed.data.version,
+      sessionMode,
+      ...(parsed.data.serverName ? { serverName: parsed.data.serverName } : {}),
+      controlPlane,
+    }, PENDING_SESSION_TTL_SECONDS);
+
+    res.setHeader("X-Wails-Evidence-Upload", "one-shot-v1");
+    respond(200, {
+      sessionToken,
+      latestVersion,
+      protocolVersion: AUTH_PROTOCOL_VERSION,
+      policySchemaVersion: POLICY_SCHEMA_VERSION,
+      sessionMode,
+      capabilities: AUTH_CAPABILITIES,
+    });
+  } catch (error) {
+    console.error("[control-plane] /auth handler failed", error);
+    respond(500, { error: "internal_error" });
+  } finally {
+    context.masterKey.fill(0);
+  }
+}
+
 authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
+  if (looksLikeControlPlaneEnvelope(req.body)) {
+    return handleEncryptedAuth(req, res);
+  }
+
   const parsed = authSchema.safeParse(req.body);
   if (!parsed.success) {
     const legacy = legacyUpdateAuthSchema.safeParse(req.body);
     if (!legacy.success) return res.status(400).json({ error: "invalid_body" });
 
-    const resolved = await resolveLicense(req, res);
+    const respond: Responder = (status, body) => res.status(status).json(body);
+    const callerIp = normalizeIp(resolveCallerIp(req));
+    if (!callerIp) return respond(403, { error: "no_license_for_ip", callerIp: "unknown" });
+    const resolved = await resolveLicense(req, res, respond, callerIp);
     if (!resolved) return;
     const releases = await db.version.findMany({
       where: { bundle: { isNot: null }, isActive: true },
@@ -183,7 +326,7 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
     const sessionToken = generateSessionToken();
     await issuePendingSessionToken(authRedis, sessionToken, {
       licenseId: resolved.license.id,
-      callerIp: normalizeIp(resolved.callerIp)!,
+      callerIp,
       bootId: randomBytes(32).toString("hex"),
       protocolVersion: LEGACY_UPDATE_PROTOCOL_VERSION,
       policySchemaVersion: 0,
@@ -199,53 +342,18 @@ authRouter.post("/auth", preparseRateLimit, authJson, async (req, res) => {
       sessionToken,
     });
   }
-  if (protocolError(res, parsed.data.protocolVersion, parsed.data.policySchemaVersion)) return;
 
-  const resolved = await resolveLicense(req, res);
-  if (!resolved) return;
-  const callerIp = normalizeIp(resolved.callerIp);
-  if (!callerIp) return res.status(403).json({ error: "no_license_for_ip" });
-
-  let license = resolved.license;
-  if (parsed.data.serverName && parsed.data.serverName !== license.serverName) {
-    license = await db.license.update({
-      where: { id: license.id },
-      data: { serverName: parsed.data.serverName },
-    });
+  // The current protocol version may only ever arrive through the encrypted envelope handled
+  // above — never as a plain body, even one that is otherwise well-formed. A plaintext request
+  // claiming it is either a downgrade attempt or a build that skipped the key exchange; treating
+  // it as legitimate would make the whole control-plane layer optional for an attacker who simply
+  // declines to use it. protocolError() below cannot catch this case on its own: it only compares
+  // protocolVersion against the constant, and this is the one value where they match.
+  if (parsed.data.protocolVersion === AUTH_PROTOCOL_VERSION) {
+    return res.status(400).json({ error: "control_plane_required" });
   }
-
-  const releases = await db.version.findMany({
-    where: { bundle: { isNot: null }, isActive: true },
-    select: { version: true },
-  });
-  const latest = latestWailsVersion(releases);
-  const updateRequired = Boolean(
-    latest && compareWailsVersions(latest.version, parsed.data.version) > 0
-  );
-  const latestVersion = updateRequired ? latest!.version : parsed.data.version;
-  const sessionMode = await resolveAuthenticatedSessionMode(license.ownerId, updateRequired);
-  const sessionToken = generateSessionToken();
-  await issuePendingSessionToken(authRedis, sessionToken, {
-    licenseId: license.id,
-    callerIp,
-    bootId: parsed.data.bootId,
-    protocolVersion: AUTH_PROTOCOL_VERSION,
-    policySchemaVersion: POLICY_SCHEMA_VERSION,
-    clientVersion: parsed.data.version,
-    sessionMode,
-    ...(parsed.data.serverName ? { serverName: parsed.data.serverName } : {}),
-  }, PENDING_SESSION_TTL_SECONDS);
-
-  const legacyProofPayload = typeof req.body?.signature === "string"
-    && typeof req.body?.keyId === "string"
-    && typeof req.body?.publicKey === "string";
-  res.setHeader("X-Wails-Evidence-Upload", "one-shot-v1");
-  res.json({
-    sessionToken,
-    latestVersion,
-    protocolVersion: AUTH_PROTOCOL_VERSION,
-    policySchemaVersion: POLICY_SCHEMA_VERSION,
-    sessionMode,
-    capabilities: legacyProofPayload ? LEGACY_PROOF_CAPABILITIES : AUTH_CAPABILITIES,
-  });
+  // Every other protocolVersion is answered by protocolError's existing 426, which drives the
+  // resource's own self-healing legacy-update path — unchanged from before this file's crypto
+  // layer existed.
+  protocolError(res, parsed.data.protocolVersion, parsed.data.policySchemaVersion);
 });

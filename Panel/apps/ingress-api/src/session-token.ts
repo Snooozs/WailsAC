@@ -6,6 +6,10 @@ import {
   hashRedisIdentifier,
   type IngressSessionMode,
 } from "./auth-protocol.js";
+import {
+  isControlPlaneSessionKeys,
+  type ControlPlaneSessionKeys,
+} from "./control-plane-crypto.js";
 
 const REDEEMED_SESSION_TTL_SECONDS = 300;
 const SESSION_TOKEN_PATTERN = /^[a-f0-9]{64}$/;
@@ -23,6 +27,13 @@ export type PendingSessionRecord = {
   clientVersion: string;
   sessionMode: IngressSessionMode;
   serverName?: string;
+  // Present exactly when protocolVersion === AUTH_PROTOCOL_VERSION (a session that completed the
+  // control-plane key exchange at /auth). Absent for a LEGACY_UPDATE_PROTOCOL_VERSION session,
+  // which never runs the exchange at all — see control-plane-crypto.ts's module comment for why a
+  // raw update-only bootstrap has no key to encrypt with in the first place. ws.ts's upgrade
+  // handler enforces the presence/absence invariant itself; isPendingSessionRecord below only
+  // validates the shape of whatever is there.
+  controlPlane?: ControlPlaneSessionKeys;
 };
 
 export function isValidSessionToken(token: string): boolean {
@@ -57,7 +68,9 @@ function isPendingSessionRecord(value: unknown): value is PendingSessionRecord {
     "clientVersion",
     "sessionMode",
     "serverName",
+    "controlPlane",
   ]).has(key))
+    && (record.controlPlane === undefined || isControlPlaneSessionKeys(record.controlPlane))
     && typeof record.licenseId === "string"
     && record.licenseId.length >= 1
     && record.licenseId.length <= 128
