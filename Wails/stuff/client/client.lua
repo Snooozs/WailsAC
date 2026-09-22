@@ -8705,6 +8705,79 @@ internalAddEventHandler(HEARTBEAT_READY_EVENT, function(token, successCount)
     end
 end)
 
+-- NUI liveness watchdog (Phase 1: dev-log only, no report()/reportTamper()/ban path wired yet).
+-- Rides the C2S heartbeat's own 2s cadence instead of inventing a new interval (see "Ein
+-- Sample-Intervall ist nie allein änderbar"). ui.js holds no heartbeat secrets by design (see the
+-- comment above HEARTBEAT_KEY_REFILL_EVENT); this check therefore only proves that SendNUIMessage
+-- still reaches the actually-loaded document and that document still answers, bound to the
+-- already-proven browserCapability from the one-time bootstrap handshake above (issueTransport-
+-- BrowserChallenge). It is NOT a cryptographic proof against a script that already runs inside
+-- that same loaded page (same accepted limit as every other client-side self-check in this file) -
+-- it catches a dead/frozen/replaced NUI process and a hook that blocks this specific message, not
+-- a same-page script that can already observe and answer the challenge honestly.
+-- ponytail: missStrikes debounces on plain tick count, no fast-retry sub-lane like heartbeat v9's
+-- "second, shorter attempt on the same lane" - Phase 1 only logs, never bans. Add the fast-retry
+-- lane before this ever feeds reportTamper/reportAndBanPlayer.
+local nuiLiveness = {
+    capability = nil,
+    pending = nil, -- { nonce = string }
+    nonceCounter = 0,
+    missStreak = 0,
+    everConfirmed = false,
+    missStrikes = 3,
+}
+
+internalRegisterNUICallback('secure_transport_liveness_confirm', function(data, cb)
+    local pending = nuiLiveness.pending
+    if Trusted.type(data) ~= 'table'
+        or transportBrowserReady ~= true
+        or Trusted.type(transportBrowserCapability) ~= 'string'
+        or data.browserCapability ~= transportBrowserCapability
+        or Trusted.type(pending) ~= 'table'
+        or data.nonce ~= pending.nonce
+    then
+        cb({ success = false, error = 'invalid_liveness_confirm' })
+        return
+    end
+    nuiLiveness.pending = nil
+    nuiLiveness.missStreak = 0
+    nuiLiveness.everConfirmed = true
+    cb({ success = true })
+end)
+
+threadRuntime.create(function()
+    while true do
+        Trusted.Citizen.Wait(HEARTBEAT_SEND_INTERVAL_MS)
+        if nuiLiveness.capability ~= transportBrowserCapability then
+            -- A fresh bootstrap handshake (first boot or NUI reload) already proved the roundtrip
+            -- once on its own; do not blame the new document for a challenge the old one never got.
+            nuiLiveness.capability = transportBrowserCapability
+            nuiLiveness.pending = nil
+            nuiLiveness.missStreak = 0
+        end
+        if transportBrowserReady == true and Trusted.type(transportBrowserCapability) == 'string' then
+            if Trusted.type(nuiLiveness.pending) == 'table' then
+                nuiLiveness.missStreak = nuiLiveness.missStreak + 1
+                if nuiLiveness.everConfirmed and nuiLiveness.missStreak == nuiLiveness.missStrikes then
+                    queueLiveStateDevLog(
+                        'warn',
+                        'nui liveness check failed: no confirm for ' ..
+                            Trusted.tostring(nuiLiveness.missStreak) .. ' consecutive challenges'
+                    )
+                end
+            end
+            nuiLiveness.nonceCounter = nuiLiveness.nonceCounter + 1
+            local nonce = Trusted.tostring(transportEpoch) .. ':' .. Trusted.tostring(nuiLiveness.nonceCounter)
+            nuiLiveness.pending = { nonce = nonce }
+            internalSendNUIMessage({
+                type = 'secure_transport_liveness_challenge',
+                browserCapability = transportBrowserCapability,
+                data = { nonce = nonce },
+            })
+        end
+    end
+end)
+
 internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck)
 internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck, function(token, reportId)
     if not isAuthoritativeServerEvent('detection-report-ack') or token ~= sessionToken then return end
@@ -17447,6 +17520,8 @@ end, 'noClipV1V15')
         ped = 0,
         wasInVehicle = false,
         lastSampleAt = 0,
+        heightFreezeValue = nil,
+        heightFreezeZ = nil,
     }
 
     local function legacyNcEnabled()
@@ -17506,6 +17581,8 @@ end, 'noClipV1V15')
         legacyNc.ped = 0
         legacyNc.wasInVehicle = false
         legacyNc.lastSampleAt = 0
+        legacyNc.heightFreezeValue = nil
+        legacyNc.heightFreezeZ = nil
     end
 
     local function legitimateLegacyMovement(ped)
@@ -17760,6 +17837,43 @@ end, 'noClipV1V15')
                                 )
                             )
                         end
+                    end
+
+                    -- Frozen-height signature: height-bypass above only catches a native that
+                    -- disagrees with a raycast. A native that is hooked/stubbed to just keep
+                    -- returning its last (or a fixed 0.00) value defeats that comparison outright,
+                    -- since heightDifference then tracks the raycast's OWN drift, not the hook. This
+                    -- catches the hook directly instead: the native stops moving while the ped's
+                    -- actual world Z keeps moving away from where the native last changed. Same
+                    -- exemption set as height-bypass, plus water/swimming, which legitimately hold a
+                    -- near-static height-above-ground reading.
+                    local waterExempt = legacyNcNative('IsPedSwimming', false, ped)
+                        or legacyNcNative('IsPedSwimmingUnderWater', false, ped)
+                        or legacyNcNative('IsEntityInWater', false, ped)
+                    if not inVehicle and not dead and not onVehicle and not jumping and not climbing
+                        and not falling and not ragdoll and not waterExempt
+                    then
+                        if legacyNc.heightFreezeValue == nil
+                            or Trusted.math.abs(height - legacyNc.heightFreezeValue) >= 0.05
+                        then
+                            legacyNc.heightFreezeValue = height
+                            legacyNc.heightFreezeZ = coords.z
+                        elseif legacyNc.heightFreezeZ
+                            and Trusted.math.abs(coords.z - legacyNc.heightFreezeZ) > 1.0
+                        then
+                            legacyNcStrike(
+                                'height-freeze',
+                                3,
+                                LEGACY_NC_CONFIRM_WINDOW_MS,
+                                Trusted.string.format(
+                                    'Legacy NoClip frozen height-above-ground (value %.3f, dz %.3f)',
+                                    height, coords.z - legacyNc.heightFreezeZ
+                                )
+                            )
+                        end
+                    else
+                        legacyNc.heightFreezeValue = nil
+                        legacyNc.heightFreezeZ = nil
                     end
 
                     if inVehicle and vehicle == 0 and not legacyNcNative('GetPedConfigFlag', false, ped, 62, true) then

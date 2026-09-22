@@ -174,6 +174,91 @@ for (const [kind, grantCategory, detectionType] of [
   );
 }
 
+// ---- Idea 5: client-side frozen-height signature + server-side OneSync corroboration -------------
+// A hooked/stubbed GetEntityHeightAboveGround can defeat the existing height-bypass check (which
+// only compares the native to a raycast) by simply always returning the same value. This catches
+// the hook directly: the native stops moving while the ped's actual world Z keeps moving away from
+// where the native last changed. Corroborated server-side against OneSync before it can ever ban,
+// same shape as the existing AntiVehicleGodmode branch.
+assert.match(
+  client,
+  /if legacyNc\.heightFreezeValue == nil\s*or Trusted\.math\.abs\(height - legacyNc\.heightFreezeValue\) >= 0\.05\s*then\s*legacyNc\.heightFreezeValue = height\s*legacyNc\.heightFreezeZ = coords\.z/,
+  "the frozen-height baseline must only move while the native's own reading actually changes - otherwise every cycle would rebaseline and dz could never accumulate",
+);
+assert.match(
+  client,
+  /elseif legacyNc\.heightFreezeZ\s*and Trusted\.math\.abs\(coords\.z - legacyNc\.heightFreezeZ\) > 1\.0\s*then\s*legacyNcStrike\(\s*'height-freeze',\s*3,\s*LEGACY_NC_CONFIRM_WINDOW_MS,/,
+  "the frozen-height strike must require the real Z to have moved more than 1m away from the frozen native reading, and use the same 3-in-window confirmation as height-bypass",
+);
+assert.match(
+  client,
+  /not inVehicle and not dead and not onVehicle and not jumping and not climbing\s*and not falling and not ragdoll and not waterExempt/,
+  "the frozen-height check must use the same exemption set as height-bypass, plus water/swimming (both legitimately hold a near-static height-above-ground reading)",
+);
+assert.match(
+  client,
+  /else\s*legacyNc\.heightFreezeValue = nil\s*legacyNc\.heightFreezeZ = nil\s*end\s*\n\s*if inVehicle and vehicle == 0/,
+  "leaving the exempt-free state must drop the frozen-height baseline instead of letting it carry across an exemption (e.g. a vehicle entry)",
+);
+assert.match(
+  client,
+  /legacyNc\.heightFreezeValue = nil\s*legacyNc\.heightFreezeZ = nil\s*end\s*\n\s*local function legitimateLegacyMovement/,
+  "resetLegacyNc must also clear the frozen-height baseline, like every other legacyNc field",
+);
+
+assert.match(
+  server,
+  /if detectionType == 'NoClip' and type\(reason\) == 'string'\s*and reason:find\('frozen height-above-ground', 1, true\)\s*then/,
+  "the server must single out the frozen-height reason specifically, not corroborate every 'NoClip' report - the other legacy NoClip signatures are unaffected by this gate",
+);
+const heightFreezeCorroboration = extract(
+  server,
+  "if detectionType == 'NoClip' and type(reason) == 'string'",
+  "\n    end\n\n    -- AntiCheatTamper returned",
+  "frozen-height corroboration branch",
+);
+assert.match(
+  heightFreezeCorroboration,
+  /cached\.connectionEpoch == WailsSessionSecurityPrivate\.ensureConnectionEpoch\(src\)/,
+  "a cached sample from a previous connection (reconnect under the same numeric source id) must never corroborate a report from the new one",
+);
+assert.match(
+  heightFreezeCorroboration,
+  /WailsSessionSecurityPrivate\.timerElapsed\(GetGameTimer\(\), cached\.sampledAt\) <= 6000/,
+  "a stale cached sample must not corroborate - it would compare against a position from long before this specific NoClip episode",
+);
+assert.match(
+  heightFreezeCorroboration,
+  /observedDz = fresh\.position\.z - cached\.position\.z\s*corroborated = math\.abs\(observedDz\) > 1\.0/,
+  "corroboration must require the server's own OneSync Z (cached-then-fresh) to have actually moved, mirroring the client's own 1m threshold",
+);
+assert.match(
+  heightFreezeCorroboration,
+  /if not corroborated then\s*logPlayerDev\(/,
+  "an uncorroborated report must be visible in dev logs, same as the AntiVehicleGodmode/Teleport candidates",
+);
+assert.match(
+  heightFreezeCorroboration,
+  /acknowledgeDurableDetectionReport\(src, reportId\)\s*return\s*end/,
+  "an uncorroborated report must ACK the client's durable witness and return before the generic reportAndBanPlayer fallthrough - it must never ban on the client's word alone",
+);
+assert.doesNotMatch(
+  heightFreezeCorroboration.split("if not corroborated then")[0],
+  /reportAndBanPlayer|ban\(/,
+  "the branch must not be able to ban before the corroboration check itself has run",
+);
+
+assert.match(
+  server,
+  /local trustedMovement = \{\}[\s\S]{0,300}WailsSessionSecurityPrivate\.trustedMovement = trustedMovement/,
+  "trustedMovement must be exposed by reference so handleSecureDetectionReport (defined earlier in the file, unable to see this later local) can read the sampleMovement loop's cached snapshot",
+);
+assert.match(
+  server,
+  /local trustedGetTrustedPlayerState = readTrustedPlayerState[\s\S]{0,300}WailsSessionSecurityPrivate\.trustedGetTrustedPlayerState = trustedGetTrustedPlayerState/,
+  "trustedGetTrustedPlayerState must be exposed by reference too, using the trusted alias (not the public, later-frozen Wails.GetTrustedPlayerState slot) for the fresh 'after' read",
+);
+
 // ---- Behavioural test: observeTelemetryDivergence in a real Lua VM ------------------------------
 const timerHelpers = extract(
   server,
