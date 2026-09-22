@@ -1517,13 +1517,13 @@ function postAuthJson(pathname, bodyValue) {
 // to check. This layer authenticates the real ingress server independently of the TLS/CA chain,
 // the same way WAILS_UPDATE_PUBLIC_KEY already authenticates update bundles independently of it.
 //
-// DEV/TEST PLACEHOLDER KEY. This must be regenerated before any real deployment — see
-// Panel/.env.production.example's CONTROL_PLANE_SIGNING_PRIVATE_KEY comment for the exact command.
-// Never ship a build signed to trust a key whose private half was ever printed to a chat
-// transcript, a log, or anywhere outside the production secret store.
+// Matches the private half in Panel/apps/ingress-api/.env (gitignored, local-dev only — see
+// .env.production.example's CONTROL_PLANE_SIGNING_PRIVATE_KEY comment for how it was generated).
+// The production ingress-api instance needs its own copy of that same private key in its own
+// secret store before it can speak this protocol; this file only ever carries the public half.
 // =============================================================================
 const CONTROL_PLANE_SIGNING_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEATn2AEK44uKxOTrQNOmDWbAGPlk6gm7eYL4/Gi503t34=
+MCowBQYDK2VwAyEArhWbYM2qJv0ftiBa/06qFgO6YBs5jqFJ9zp0YDKqaLA=
 -----END PUBLIC KEY-----`;
 const CONTROL_PLANE_ENVELOPE_VERSION = 1;
 const CONTROL_PLANE_WS_FRAME_FORMAT_VERSION = 1;

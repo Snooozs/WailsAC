@@ -44,19 +44,34 @@ const transportFile = process.argv[2]
   ? path.resolve(ROOT, process.argv[2])
   : path.join(ROOT, "Wails/stuff/server/ingress.js");
 
-// The exact dev/test keypair hardcoded as CONTROL_PLANE_SIGNING_PUBLIC_KEY in ingress.js as of
-// this writing — see that constant's own comment. If ingress.js's hardcoded public key is ever
-// rotated (including to a real production key before shipping), this private key must be rotated
-// to match, or every signature-verification assertion below starts failing loudly, which is the
-// point: a silent mismatch here would mean a silent mismatch against the real client too.
-const DEV_SIGNING_PRIVATE_KEY_PEM = `-----BEGIN PRIVATE KEY-----
-MC4CAQAwBQYDK2VwBCIEIODmQVuvAEpLBwLd0svRTn5To51VI/Vx5+RanlztWXch
------END PRIVATE KEY-----`;
+// Generated fresh on every run and spliced into ingress.js's CONTROL_PLANE_SIGNING_PUBLIC_KEY
+// constant below (loadTransportCore) before execution — never the same value as whatever is
+// actually committed there. This test must keep passing across a real key rotation with zero
+// edits: hardcoding a matching private key here once caused exactly the wrong instinct (this
+// file's own prior comment literally said to update it to "a real production key" on rotation,
+// which would have meant committing a real private key into git). Signature-verification
+// coverage lives entirely in the "wrong key" negative test below, which already generates its
+// own throwaway keypair independently of this one.
+const testSigningKeyPair = generateKeyPairSync("ed25519", {
+  privateKeyEncoding: { type: "pkcs8", format: "pem" },
+  publicKeyEncoding: { type: "spki", format: "pem" },
+});
+const DEV_SIGNING_PRIVATE_KEY_PEM = testSigningKeyPair.privateKey;
 
 function loadTransportCore() {
   const source = fs.readFileSync(transportFile, "utf8");
+  const publicKeyBlockPattern = /const CONTROL_PLANE_SIGNING_PUBLIC_KEY = `[\s\S]*?`;/;
+  assert.match(
+    source,
+    publicKeyBlockPattern,
+    "ingress.js's CONTROL_PLANE_SIGNING_PUBLIC_KEY constant shape changed — update the splice pattern above"
+  );
+  const patchedSource = source.replace(
+    publicKeyBlockPattern,
+    `const CONTROL_PLANE_SIGNING_PUBLIC_KEY = \`${testSigningKeyPair.publicKey.trim()}\`;`
+  );
   const cjsModule = { exports: {} };
-  const execute = new Function("require", "module", "exports", "global", "onNet", "emit", "emitNet", source);
+  const execute = new Function("require", "module", "exports", "global", "onNet", "emit", "emitNet", patchedSource);
   const processListenersBefore = {
     unhandledRejection: new Set(process.listeners("unhandledRejection")),
     uncaughtException: new Set(process.listeners("uncaughtException")),
@@ -86,13 +101,13 @@ function loadTransportCore() {
 const { controlPlane: client } = loadTransportCore();
 assert.ok(client, "ingress.js did not export a controlPlane test surface");
 
-// The signing key ingress.js actually verifies against must be exactly the dev keypair this test
-// signs with, or every test below would be exercising the wrong thing without saying so.
+// Confirms the splice in loadTransportCore actually landed — the signing key ingress.js verifies
+// against must be exactly the fresh keypair this test signs with, or every test below would be
+// exercising the wrong thing without saying so.
 assert.equal(
   client.CONTROL_PLANE_SIGNING_PUBLIC_KEY.trim(),
-  createPublicKey(createPrivateKey(DEV_SIGNING_PRIVATE_KEY_PEM)).export({ type: "spki", format: "pem" }).trim(),
-  "ingress.js's hardcoded CONTROL_PLANE_SIGNING_PUBLIC_KEY does not match this test's known private key — " +
-  "update DEV_SIGNING_PRIVATE_KEY_PEM above to match if the hardcoded key was intentionally rotated."
+  testSigningKeyPair.publicKey.trim(),
+  "the public-key splice in loadTransportCore did not take effect"
 );
 
 // ===== Plain-Node "server" simulation, mirroring control-plane-crypto.ts's algorithm =====
