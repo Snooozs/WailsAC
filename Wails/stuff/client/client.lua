@@ -12443,13 +12443,37 @@ end)
         return false
     end
 
+    -- Rebuilt only when the policy table is replaced (applyPolicySnapshot swaps it wholesale),
+    -- same identity-keyed cache shape as cameraWhitelistPolicy/FreeCamWhitelist above and the
+    -- server's own policyHashSet. The previous shape re-hashed every list entry on every single
+    -- call - with a weapon held every ~1s tick and rescanned again during the inventory pass, a
+    -- 20-entry blacklist meant 20 GetHashKey calls per lookup for no reason, since the list only
+    -- changes on a policy update. Not caching on a failed GetHashKey resolve (returns nil instead
+    -- of an empty set) so a transient tamper/repair window is retried next call rather than
+    -- permanently latched empty - native() re-checked the same slot on every call before this.
+    local policyHashNameCache = { policy = nil, sets = {} }
     local function policyHashName(listName, hash)
-        local values = trustedSessionState.legacyDetectionPolicy[listName]
+        local policy = trustedSessionState.legacyDetectionPolicy
+        local values = policy[listName]
         if Trusted.type(values) ~= 'table' then return nil end
-        for index = 1, #values do
-            if native('GetHashKey', nil, values[index]) == hash then return values[index] end
+        if policyHashNameCache.policy ~= policy then
+            policyHashNameCache = { policy = policy, sets = {} }
         end
-        return nil
+        local set = policyHashNameCache.sets[listName]
+        if not set then
+            local getHashKey = privatePinnedNative('GetHashKey')
+            if not getHashKey then return nil end
+            set = {}
+            for index = 1, #values do
+                local entry = values[index]
+                local ok, entryHash = Trusted.pcall(getHashKey, entry)
+                if ok and entryHash ~= nil and set[entryHash] == nil then
+                    set[entryHash] = entry
+                end
+            end
+            policyHashNameCache.sets[listName] = set
+        end
+        return set[hash]
     end
 
     local function normalizedWeaponHash(value)
@@ -15292,20 +15316,28 @@ end)
                     if enabled('ForcedAnimationBlock') and not dead then
                         local blacklist = trustedSessionState.legacyDetectionPolicy.BlackListedAnimations
                         if Trusted.type(blacklist) == 'table' then
-                            for index = 1, #blacklist do
-                                local entry = blacklist[index]
-                                if Trusted.type(entry) == 'string' then
-                                    local separator = Trusted.string.find(entry, '|', 1, true)
-                                    local dictionary = separator and Trusted.string.sub(entry, 1, separator - 1)
-                                    local clip = separator and Trusted.string.sub(entry, separator + 1)
-                                    if dictionary and clip and #dictionary > 0 and #clip > 0
-                                        and native('IsEntityPlayingAnim', false, ped, dictionary, clip, 3) == true
-                                    then
-                                        native('ClearPedTasks', nil, ped)
-                                        Trusted.devLog(Trusted.string.format(
-                                            'ForcedAnimationBlock cleared blacklisted animation %s', entry
-                                        ))
-                                        break
+                            -- Hoisted once per tick instead of resolved through native() on every
+                            -- blacklist entry: the repeated cost was the protectedDynamicFunctions
+                            -- lookup, not the varying dictionary/clip args, same shape already fixed
+                            -- for hexToBytes/policyHashContains.
+                            local isPlayingAnim = privatePinnedNative('IsEntityPlayingAnim')
+                            if isPlayingAnim then
+                                for index = 1, #blacklist do
+                                    local entry = blacklist[index]
+                                    if Trusted.type(entry) == 'string' then
+                                        local separator = Trusted.string.find(entry, '|', 1, true)
+                                        local dictionary = separator and Trusted.string.sub(entry, 1, separator - 1)
+                                        local clip = separator and Trusted.string.sub(entry, separator + 1)
+                                        if dictionary and clip and #dictionary > 0 and #clip > 0 then
+                                            local ok, playing = Trusted.pcall(isPlayingAnim, ped, dictionary, clip, 3)
+                                            if ok and playing == true then
+                                                native('ClearPedTasks', nil, ped)
+                                                Trusted.devLog(Trusted.string.format(
+                                                    'ForcedAnimationBlock cleared blacklisted animation %s', entry
+                                                ))
+                                                break
+                                            end
+                                        end
                                     end
                                 end
                             end
@@ -16988,11 +17020,25 @@ end)
     end), 'aimBot')
 
     threadRuntime.create(function()
+        -- Rebuilt only when the policy table is replaced, same identity-keyed shape as
+        -- cameraWhitelistPolicy/policyHashNameCache above. Previously every cycle lower-cased and
+        -- compared every LuaMenuWhitelist entry against every suite.menuTextures entry -
+        -- O(textures x whitelist) string.lower calls where only the whitelist side ever changes.
+        local luaMenuWhitelistCache = { policy = nil, set = {} }
         while true do
             waitForGameplayDetection('luaMenu', Trusted.math.random(8500, 11500))
             local cycleOk, cycleError = true, nil
             if enabled('AntiLuaMenu') then
                 cycleOk, cycleError = Trusted.pcall(function()
+                    local policy = trustedSessionState.legacyDetectionPolicy
+                    if luaMenuWhitelistCache.policy ~= policy then
+                        local set = {}
+                        for _, allowed in Trusted.ipairs(policy.LuaMenuWhitelist or {}) do
+                            set[Trusted.string.lower(allowed)] = true
+                        end
+                        luaMenuWhitelistCache = { policy = policy, set = set }
+                    end
+                    local whitelistSet = luaMenuWhitelistCache.set
                     for i = 1, #suite.menuTextures do
                         local texture = suite.menuTextures[i]
                         local textureAllowed, textureStateIntact = textureBaselineAuthority(
@@ -17001,11 +17047,8 @@ end)
                         if textureStateIntact ~= true and reportTamper then
                             reportTamper('wails-private-state-leak', 'texture-baseline-read')
                         end
-                        for _, allowed in Trusted.ipairs(trustedSessionState.legacyDetectionPolicy.LuaMenuWhitelist or {}) do
-                            if Trusted.string.lower(allowed) == texture then
-                                textureAllowed = true
-                                break
-                            end
+                        if whitelistSet[texture] then
+                            textureAllowed = true
                         end
                         if not textureAllowed
                             and not Trusted.IsInstalledTextureAllowed(texture)
