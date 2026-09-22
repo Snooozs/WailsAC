@@ -85,6 +85,12 @@ local function sample(list)
   trustedSessionState.legacyDetectionPolicy.LuaMenuWhitelist = list
   local before = reports
   local cycleOk, cycleError
+  -- client.lua declares this once outside its while-loop (persists across ticks, keyed on policy
+  -- table identity); the extraction below starts after that declaration, so this test recreates
+  -- it fresh per sample() call instead - exercises the same whitelist-matching semantics without
+  -- needing the fixture to replace trustedSessionState.legacyDetectionPolicy's identity on every
+  -- sample() the way a real policy push would.
+  local luaMenuWhitelistCache = { policy = nil, set = {} }
   ${extract(client, "            if enabled('AntiLuaMenu') then", "            commitGameplayDetection('luaMenu'")}
   assert(cycleOk, cycleError)
   return reports - before
