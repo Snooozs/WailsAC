@@ -29,16 +29,29 @@ const ingressHeaders = Object.freeze({
     'User-Agent': 'WAILSONTOPBABY',
     'X-Wails-Verify': '1'
 });
-const AUTH_PROTOCOL_VERSION = 4;
+// v5: the /auth handshake and every WebSocket frame after it are wrapped in the control-plane
+// crypto layer below (X25519 ECDH, Ed25519-signed by the server, AES-256-GCM) — see
+// Panel/apps/ingress-api/src/control-plane-crypto.ts for the server half and the full threat
+// model. An older resource (still plaintext v4) self-heals through the exact same
+// protocol_upgrade_required -> legacy-update-only -> signed-bundle-download path any older
+// version has always used; nothing about that path changes here.
+const AUTH_PROTOCOL_VERSION = 5;
 const POLICY_SCHEMA_VERSION = 1;
 const AUTH_CAPABILITIES = Object.freeze([
     'policy-over-websocket-v1',
     'signed-update-only-v1',
-    'evidence-one-shot-v1'
+    'evidence-one-shot-v1',
+    'control-plane-crypto-v1'
 ]);
 
 let socket = null;
 let sessionInfo = null;
+// The current socket's control-plane WebSocket crypto state (see performControlPlaneKeyExchange
+// and connect() below) — null exactly when `socket` is a legacy-update (protocolVersion 3)
+// connection, which never runs the key exchange and stays plaintext by design. Reset alongside
+// `socket`/`sessionInfo` at every one of their reset sites so the three can never point at
+// different connections.
+let controlPlaneState = null;
 let activeConnectAttempt = null;
 const MAX_BUFFERED_PRECOMMIT_PUSHES = 64;
 const MAX_BUFFERED_PRECOMMIT_PUSH_BYTES = 2 * 1024 * 1024;
@@ -443,6 +456,25 @@ function websocketMessageText(data) {
         return null;
     }
     return bytes <= MAX_INGRESS_WS_MESSAGE_BYTES ? text : null;
+}
+
+// Same size-checked normalization as websocketMessageText, but returns raw bytes instead of
+// forcing a UTF-8 decode — used for control-plane frames, whose ciphertext is not valid UTF-8 and
+// would be corrupted by the string round-trip websocketMessageText performs.
+function websocketMessageBuffer(data) {
+    let buffer;
+    if (typeof data === 'string') {
+        buffer = Buffer.from(data, 'utf8');
+    } else if (Buffer.isBuffer(data)) {
+        buffer = data;
+    } else if (data instanceof ArrayBuffer) {
+        buffer = Buffer.from(data);
+    } else if (ArrayBuffer.isView(data)) {
+        buffer = Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    } else {
+        return null;
+    }
+    return buffer.length <= MAX_INGRESS_WS_MESSAGE_BYTES ? buffer : null;
 }
 
 // CFX exports are process-local but callable by every server resource. Wails' ingress exports are
@@ -1333,7 +1365,10 @@ const AUTH_ERROR_CODES = new Set([
     'rate_limited',
     'service_unavailable',
     'protocol_upgrade_required',
-    'policy_schema_upgrade_required'
+    'policy_schema_upgrade_required',
+    'control_plane_required',
+    'control_plane_exchange_invalid',
+    'control_plane_unavailable'
 ]);
 
 // Mirrors UPGRADE_REJECT_STATUS in the panel's ws-protocol.ts. A reason missing here is not an
@@ -1470,20 +1505,346 @@ function postAuthJson(pathname, bodyValue) {
     });
 }
 
+// =============================================================================
+// Control-plane crypto (X25519 ECDH signed by Ed25519, AES-256-GCM) — mirrors
+// Panel/apps/ingress-api/src/control-plane-crypto.ts byte-for-byte (same pattern already used for
+// WAILS_UPDATE_PUBLIC_KEY/canonicalBundleBytes below: two independent implementations of the same
+// deterministic encoding, not a shared module, because this file and the Panel are separate
+// deployable artifacts). Threat model: TLS alone does not protect this handshake against an
+// attacker who already controls the machine this resource runs on (a cracked/rented FXServer box
+// with a rogue root CA installed, or an HTTPS-intercepting proxy) — that attacker can mint their
+// own trusted certificate for ingress.wailsac.eu locally, and generic TLS trust has nothing left
+// to check. This layer authenticates the real ingress server independently of the TLS/CA chain,
+// the same way WAILS_UPDATE_PUBLIC_KEY already authenticates update bundles independently of it.
+//
+// DEV/TEST PLACEHOLDER KEY. This must be regenerated before any real deployment — see
+// Panel/.env.production.example's CONTROL_PLANE_SIGNING_PRIVATE_KEY comment for the exact command.
+// Never ship a build signed to trust a key whose private half was ever printed to a chat
+// transcript, a log, or anywhere outside the production secret store.
+// =============================================================================
+const CONTROL_PLANE_SIGNING_PUBLIC_KEY = `-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEATn2AEK44uKxOTrQNOmDWbAGPlk6gm7eYL4/Gi503t34=
+-----END PUBLIC KEY-----`;
+const CONTROL_PLANE_ENVELOPE_VERSION = 1;
+const CONTROL_PLANE_WS_FRAME_FORMAT_VERSION = 1;
+const CONTROL_PLANE_KEY_BYTES = 32;
+const CONTROL_PLANE_NONCE_BYTES = 12;
+const CONTROL_PLANE_NONCE_PREFIX_BYTES = 4;
+const CONTROL_PLANE_AUTH_TAG_BYTES = 16;
+// Matches control-plane-crypto.ts's MAX_HTTP_CIPHERTEXT_BYTES exactly; the real auth payload is a
+// few hundred bytes, this is just the shared upper bound both sides validate against.
+const CONTROL_PLANE_MAX_HTTP_CIPHERTEXT_BYTES = 8 * 1024 + CONTROL_PLANE_AUTH_TAG_BYTES;
+
+function controlPlaneDeriveKey(masterKey, purpose, byteLength) {
+    // node:crypto's hkdfSync returns a plain ArrayBuffer, not a Buffer — callers rely on Buffer
+    // methods (.fill(0) to wipe it, .copy() to build nonces), so wrap it immediately.
+    return Buffer.from(nodeCrypto.hkdfSync(
+        'sha256',
+        masterKey,
+        Buffer.alloc(0),
+        Buffer.from('wails-control-plane-v1:' + purpose, 'utf8'),
+        byteLength || CONTROL_PLANE_KEY_BYTES
+    ));
+}
+
+function controlPlaneExportPublicKey(key) {
+    const der = key.export({ format: 'der', type: 'spki' });
+    if (!Buffer.isBuffer(der) || der.length !== 44) throw new Error('invalid_x25519_public_key');
+    return der.toString('base64');
+}
+
+function controlPlaneCanonicalKeyExchangeBytes(fields) {
+    return Buffer.from(JSON.stringify({
+        purpose: 'wails-control-plane-key-exchange-v1',
+        version: fields.version,
+        protocolVersion: fields.protocolVersion,
+        exchangeId: fields.exchangeId,
+        requestId: fields.requestId,
+        clientPublicKey: fields.clientPublicKey,
+        serverPublicKey: fields.serverPublicKey,
+        salt: fields.salt,
+        expiresInSeconds: fields.expiresInSeconds
+    }), 'utf8');
+}
+
+function exactBase64Bytes(value, exactBytes) {
+    const decoded = canonicalBase64Bytes(value, exactBytes, false);
+    return decoded && decoded.length === exactBytes ? decoded : null;
+}
+
+function validControlPlaneKeyExchangeResponse(value, expectedProtocolVersion, expectedRequestId, expectedClientPublicKey) {
+    return hasOnlyKeys(value, new Set([
+        'version', 'protocolVersion', 'exchangeId', 'requestId',
+        'clientPublicKey', 'serverPublicKey', 'salt', 'expiresInSeconds', 'signature'
+    ]))
+        && value.version === CONTROL_PLANE_ENVELOPE_VERSION
+        && value.protocolVersion === expectedProtocolVersion
+        && typeof value.exchangeId === 'string'
+        && /^[a-f0-9]{48}$/.test(value.exchangeId)
+        && value.requestId === expectedRequestId
+        && value.clientPublicKey === expectedClientPublicKey
+        && Boolean(exactBase64Bytes(value.serverPublicKey, 44))
+        && Boolean(exactBase64Bytes(value.salt, 32))
+        && Number.isSafeInteger(value.expiresInSeconds)
+        && value.expiresInSeconds >= 1
+        && value.expiresInSeconds <= 120
+        && Boolean(exactBase64Bytes(value.signature, 64));
+}
+
+// One key exchange per connection attempt: generates an ephemeral X25519 keypair, posts it to
+// /auth/challenge, verifies the server's Ed25519 signature over the response transcript (proving
+// the response came from the holder of CONTROL_PLANE_SIGNING_PUBLIC_KEY's private half, not
+// whoever is currently sitting on the TLS connection), then derives the shared master key via
+// ECDH + HKDF — the exact mirror of createControlPlaneKeyExchange server-side.
+// Split out from performControlPlaneKeyExchange below so the crypto-sensitive part (signature
+// verification + ECDH + HKDF) is directly unit-testable against a simulated server response,
+// without needing a live network round trip through the hardcoded ingressUrl.
+function verifyControlPlaneKeyExchangeResponse(clientKeyPair, protocolVersion, requestId, clientPublicKey, body) {
+    if (!validControlPlaneKeyExchangeResponse(body, protocolVersion, requestId, clientPublicKey)) {
+        throw codedAuthError('auth_protocol_malformed', 'key exchange response was malformed');
+    }
+    const fields = {
+        version: body.version,
+        protocolVersion: body.protocolVersion,
+        exchangeId: body.exchangeId,
+        requestId: body.requestId,
+        clientPublicKey: body.clientPublicKey,
+        serverPublicKey: body.serverPublicKey,
+        salt: body.salt,
+        expiresInSeconds: body.expiresInSeconds
+    };
+    const canonical = controlPlaneCanonicalKeyExchangeBytes(fields);
+    const signatureBytes = Buffer.from(body.signature, 'base64');
+    let signatureValid = false;
+    try {
+        signatureValid = nodeCrypto.verify(null, canonical, CONTROL_PLANE_SIGNING_PUBLIC_KEY, signatureBytes);
+    } catch (_) {
+        signatureValid = false;
+    }
+    if (!signatureValid) {
+        throw codedAuthError('control_plane_exchange_invalid', 'key exchange signature did not verify');
+    }
+    let serverPublicKey;
+    try {
+        serverPublicKey = nodeCrypto.createPublicKey({
+            key: Buffer.from(fields.serverPublicKey, 'base64'),
+            format: 'der',
+            type: 'spki'
+        });
+    } catch (_) {
+        throw codedAuthError('control_plane_exchange_invalid', 'server key was malformed');
+    }
+    if (serverPublicKey.asymmetricKeyType !== 'x25519') {
+        throw codedAuthError('control_plane_exchange_invalid', 'server key was not x25519');
+    }
+    const sharedSecret = nodeCrypto.diffieHellman({ privateKey: clientKeyPair.privateKey, publicKey: serverPublicKey });
+    const salt = nodeCrypto.createHash('sha256').update(canonical).digest();
+    const masterKey = Buffer.from(nodeCrypto.hkdfSync(
+        'sha256',
+        sharedSecret,
+        salt,
+        Buffer.from('wails-control-plane-master-v1', 'utf8'),
+        CONTROL_PLANE_KEY_BYTES
+    ));
+    sharedSecret.fill(0);
+    return { exchangeId: fields.exchangeId, masterKey };
+}
+
+async function performControlPlaneKeyExchange(protocolVersion) {
+    let clientKeyPair;
+    try {
+        clientKeyPair = nodeCrypto.generateKeyPairSync('x25519');
+    } catch (err) {
+        throw codedAuthError('control_plane_unavailable', 'failed to generate x25519 keypair: ' + (err && err.message));
+    }
+    const requestId = nodeCrypto.randomBytes(16).toString('hex');
+    const clientPublicKey = controlPlaneExportPublicKey(clientKeyPair.publicKey);
+    const response = await postAuthJson('/auth/challenge', {
+        version: CONTROL_PLANE_ENVELOPE_VERSION,
+        protocolVersion,
+        requestId,
+        clientPublicKey
+    });
+    return verifyControlPlaneKeyExchangeResponse(clientKeyPair, protocolVersion, requestId, clientPublicKey, response.body);
+}
+
+function controlPlaneHttpAad(direction, exchangeId) {
+    return Buffer.from(JSON.stringify({
+        purpose: 'wails-control-plane-http-v1',
+        direction,
+        exchangeId
+    }), 'utf8');
+}
+
+function controlPlaneEncryptAuthRequest(masterKey, exchangeId, body) {
+    const key = controlPlaneDeriveKey(masterKey, 'http:request', CONTROL_PLANE_KEY_BYTES);
+    const nonce = nodeCrypto.randomBytes(CONTROL_PLANE_NONCE_BYTES);
+    const cipher = nodeCrypto.createCipheriv('aes-256-gcm', key, nonce, { authTagLength: CONTROL_PLANE_AUTH_TAG_BYTES });
+    cipher.setAAD(controlPlaneHttpAad('request', exchangeId));
+    const plaintext = Buffer.from(JSON.stringify(body), 'utf8');
+    const ciphertext = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+    key.fill(0);
+    return {
+        version: CONTROL_PLANE_ENVELOPE_VERSION,
+        exchangeId,
+        nonce: nonce.toString('base64'),
+        ciphertext: ciphertext.toString('base64')
+    };
+}
+
+// Decrypts the /auth response envelope. The real status travels INSIDE the ciphertext as
+// {status, body} — every response to an encrypted request arrives as one outer HTTP 200 (see
+// ingress-api's handleEncryptedAuth), so there is nothing to bind a status into the AAD with
+// before decrypting; see control-plane-crypto.ts's sealControlPlaneAuthResponse for the reasoning.
+function controlPlaneDecryptAuthResponse(masterKey, exchangeId, envelope) {
+    if (!hasOnlyKeys(envelope, new Set(['version', 'exchangeId', 'nonce', 'ciphertext']))
+        || envelope.version !== CONTROL_PLANE_ENVELOPE_VERSION
+        || envelope.exchangeId !== exchangeId) {
+        throw codedAuthError('auth_protocol_malformed', 'auth response envelope was malformed');
+    }
+    const nonce = exactBase64Bytes(envelope.nonce, CONTROL_PLANE_NONCE_BYTES);
+    const combined = canonicalBase64Bytes(envelope.ciphertext, CONTROL_PLANE_MAX_HTTP_CIPHERTEXT_BYTES, true);
+    if (!nonce || !combined || combined.length <= CONTROL_PLANE_AUTH_TAG_BYTES) {
+        throw codedAuthError('auth_protocol_malformed', 'auth response envelope had an invalid field');
+    }
+    const key = controlPlaneDeriveKey(masterKey, 'http:response', CONTROL_PLANE_KEY_BYTES);
+    try {
+        const ciphertext = combined.subarray(0, combined.length - CONTROL_PLANE_AUTH_TAG_BYTES);
+        const tag = combined.subarray(combined.length - CONTROL_PLANE_AUTH_TAG_BYTES);
+        const decipher = nodeCrypto.createDecipheriv('aes-256-gcm', key, nonce, { authTagLength: CONTROL_PLANE_AUTH_TAG_BYTES });
+        decipher.setAAD(controlPlaneHttpAad('response', exchangeId));
+        decipher.setAuthTag(tag);
+        const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+        const decoded = JSON.parse(plaintext.toString('utf8'));
+        if (!isPlainObject(decoded) || !Number.isSafeInteger(decoded.status)) {
+            throw new Error('control_plane_response_shape_invalid');
+        }
+        return decoded;
+    } catch (_) {
+        throw codedAuthError('control_plane_exchange_invalid', 'auth response failed to decrypt');
+    } finally {
+        key.fill(0);
+    }
+}
+
+function controlPlaneSequenceNonce(prefix, sequence) {
+    const nonce = Buffer.alloc(CONTROL_PLANE_NONCE_BYTES);
+    prefix.copy(nonce, 0);
+    nonce.writeBigUInt64BE(BigInt(sequence), CONTROL_PLANE_NONCE_PREFIX_BYTES);
+    return nonce;
+}
+
+function controlPlaneWsAad(direction, sequence) {
+    return Buffer.from(JSON.stringify({
+        purpose: 'wails-control-plane-websocket-v1',
+        direction,
+        sequence
+    }), 'utf8');
+}
+
+// Derives the four directional WebSocket keys from the same master key the HTTP exchange used —
+// pure function, no network I/O, the exact mirror of deriveControlPlaneSessionKeys server-side.
+// Client encrypts outbound with c2sKey/c2sNoncePrefix, decrypts inbound with s2cKey/s2cNoncePrefix
+// — the reverse of ws.ts, which encrypts s2c and decrypts c2s.
+function controlPlaneDeriveWebSocketState(masterKey) {
+    return {
+        c2sKey: controlPlaneDeriveKey(masterKey, 'ws:c2s', CONTROL_PLANE_KEY_BYTES),
+        s2cKey: controlPlaneDeriveKey(masterKey, 'ws:s2c', CONTROL_PLANE_KEY_BYTES),
+        c2sNoncePrefix: controlPlaneDeriveKey(masterKey, 'ws:c2s:nonce', CONTROL_PLANE_NONCE_PREFIX_BYTES),
+        s2cNoncePrefix: controlPlaneDeriveKey(masterKey, 'ws:s2c:nonce', CONTROL_PLANE_NONCE_PREFIX_BYTES),
+        sendSequence: 0,
+        receiveSequence: 0
+    };
+}
+
+// Wire format: one format-version byte, then ciphertext||tag — raw binary, not base64-in-JSON.
+// The largest message on this channel is the signed update bundle (tens of MiB); base64's 4/3
+// expansion alone would push that past this resource's own receive ceiling
+// (MAX_INGRESS_WS_MESSAGE_BYTES). The sequence number is never transmitted: both sides derive it
+// from their own running counter, so there is nothing on the wire for a tamperer to lie about — a
+// wrong counter on either side simply fails to decrypt, it can never desync onto a still-valid
+// frame.
+function controlPlaneSealFrame(state, plaintext) {
+    const bytes = Buffer.from(plaintext, 'utf8');
+    const sequence = state.sendSequence;
+    const cipher = nodeCrypto.createCipheriv(
+        'aes-256-gcm',
+        state.c2sKey,
+        controlPlaneSequenceNonce(state.c2sNoncePrefix, sequence),
+        { authTagLength: CONTROL_PLANE_AUTH_TAG_BYTES }
+    );
+    cipher.setAAD(controlPlaneWsAad('c2s', sequence));
+    const ciphertext = Buffer.concat([cipher.update(bytes), cipher.final(), cipher.getAuthTag()]);
+    state.sendSequence += 1;
+    return Buffer.concat([Buffer.from([CONTROL_PLANE_WS_FRAME_FORMAT_VERSION]), ciphertext]);
+}
+
+// Returns the decrypted plaintext string, or null on any decrypt/format failure (wrong sequence,
+// tampered ciphertext, wrong frame-version byte). Callers must treat null exactly like a malformed
+// legacy message — close/reconnect — never blindly retry the same frame.
+function controlPlaneOpenFrame(state, raw) {
+    if (!Buffer.isBuffer(raw)
+        || raw.length < 1 + CONTROL_PLANE_AUTH_TAG_BYTES
+        || raw[0] !== CONTROL_PLANE_WS_FRAME_FORMAT_VERSION) {
+        return null;
+    }
+    const combined = raw.subarray(1);
+    const ciphertext = combined.subarray(0, combined.length - CONTROL_PLANE_AUTH_TAG_BYTES);
+    const tag = combined.subarray(combined.length - CONTROL_PLANE_AUTH_TAG_BYTES);
+    const sequence = state.receiveSequence;
+    try {
+        const decipher = nodeCrypto.createDecipheriv(
+            'aes-256-gcm',
+            state.s2cKey,
+            controlPlaneSequenceNonce(state.s2cNoncePrefix, sequence),
+            { authTagLength: CONTROL_PLANE_AUTH_TAG_BYTES }
+        );
+        decipher.setAAD(controlPlaneWsAad('s2c', sequence));
+        decipher.setAuthTag(tag);
+        const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+        state.receiveSequence += 1;
+        return plaintext.toString('utf8');
+    } catch (_) {
+        return null;
+    }
+}
+
 async function authRequest(version) {
     const rawServerName = String(GetConvar('sv_hostname', '') || '').trim().slice(0, 100);
-    const response = await postAuthJson('/auth', {
+    const exchange = await performControlPlaneKeyExchange(AUTH_PROTOCOL_VERSION);
+    const requestEnvelope = controlPlaneEncryptAuthRequest(exchange.masterKey, exchange.exchangeId, {
         version,
         protocolVersion: AUTH_PROTOCOL_VERSION,
         policySchemaVersion: POLICY_SCHEMA_VERSION,
         bootId: resourceBootId,
         ...(rawServerName ? { serverName: rawServerName } : {})
     });
-    if (!validAuthResponse(response.body)) {
+    const response = await postAuthJson('/auth', requestEnvelope);
+    const decrypted = controlPlaneDecryptAuthResponse(exchange.masterKey, exchange.exchangeId, response.body);
+    if (decrypted.status < 200 || decrypted.status >= 300) {
+        const decryptedBody = decrypted.body;
+        const suppliedCode = isPlainObject(decryptedBody) && typeof decryptedBody.error === 'string'
+            ? decryptedBody.error
+            : '';
+        const callerIp = isPlainObject(decryptedBody)
+            && typeof decryptedBody.callerIp === 'string'
+            && decryptedBody.callerIp.length <= 64
+            ? decryptedBody.callerIp
+            : undefined;
+        throw codedAuthError(
+            AUTH_ERROR_CODES.has(suppliedCode) ? suppliedCode : `auth_http_${decrypted.status}`,
+            `auth failed: ${suppliedCode || decrypted.status}`,
+            { callerIp }
+        );
+    }
+    if (!validAuthResponse(decrypted.body)) {
         throw codedAuthError('auth_protocol_malformed', 'auth response was malformed');
     }
     selectCachedEvidenceUploadProtocol(response.headers);
-    return response.body;
+    return {
+        ...decrypted.body,
+        controlPlaneWebSocketState: controlPlaneDeriveWebSocketState(exchange.masterKey)
+    };
 }
 
 // The control plane answers a legacy body with an update-only session. Everything except the token
@@ -1515,6 +1876,9 @@ async function legacyUpdateAuthRequest(version) {
 function send(type, payload) {
     return new Promise((resolve, reject) => {
         const targetSocket = socket;
+        // Snapshotted together with targetSocket, not read again later — controlPlaneState is
+        // only ever reassigned in lockstep with `socket` (see its declaration comment above).
+        const targetControlPlane = controlPlaneState;
         if (!targetSocket || targetSocket.readyState !== 1 /* OPEN */) {
             reject(new Error('not_connected'));
             return;
@@ -1575,7 +1939,7 @@ function send(type, payload) {
         }, ackTimeoutMs);
         pendingById.set(requestId, { type, socket: targetSocket, resolve, reject, expiresAt });
         try {
-            targetSocket.send(serialized);
+            targetSocket.send(targetControlPlane ? controlPlaneSealFrame(targetControlPlane, serialized) : serialized);
         } catch (error) {
             pendingById.delete(requestId);
             clearTimeout(expiresAt);
@@ -2352,6 +2716,7 @@ function abortConnectAttempt(attempt, reason) {
     if (socket === attempt.ws) {
         socket = null;
         sessionInfo = null;
+        controlPlaneState = null;
         rejectAllPending('socket_closed');
     }
     if (attempt.ws) {
@@ -2373,6 +2738,7 @@ function abortSocketIfCurrent(targetSocket, reason) {
     if (socket !== targetSocket) return false;
     socket = null;
     sessionInfo = null;
+    controlPlaneState = null;
     rejectAllPending('socket_closed');
     try {
         targetSocket.close(1011, String(reason || 'socket_fault').slice(0, 100));
@@ -2401,6 +2767,10 @@ function connect(version, mode) {
     const operation = (legacyUpdate ? legacyUpdateAuthRequest(version) : authRequest(version)).then((auth) => {
         if (activeConnectAttempt !== attempt) throw new Error('connect_attempt_superseded');
         log('auth ok, session token acquired, opening websocket', `${wsUrl}/ws`);
+        // Ready before the socket even opens: the server's very first frame (`connected`) is
+        // already sealed at WS sequence 0, so the keys must exist before onFirstMessage runs.
+        // null for a legacy-update connection, which never runs the key exchange at all.
+        const controlPlaneWsState = auth.controlPlaneWebSocketState || null;
         return new Promise((resolve, reject) => {
             let ws;
             const expectedProtocol = `wails-v${AUTH_PROTOCOL_VERSION}.auth.${auth.sessionToken}`;
@@ -2490,7 +2860,13 @@ function connect(version, mode) {
                     try { ws.close(1000, 'stale_connect_attempt'); } catch (_) {}
                     return;
                 }
-                const rawMessage = websocketMessageText(event.data);
+                let rawMessage;
+                if (controlPlaneWsState) {
+                    const buffer = websocketMessageBuffer(event.data);
+                    rawMessage = buffer === null ? null : controlPlaneOpenFrame(controlPlaneWsState, buffer);
+                } else {
+                    rawMessage = websocketMessageText(event.data);
+                }
                 if (rawMessage === null) {
                     abortConnectAttempt(attempt, 'first_message_too_large');
                     reject(new Error('first websocket message exceeded limit'));
@@ -2539,6 +2915,7 @@ function connect(version, mode) {
                     legacyDetectionPolicy: message.legacyDetectionPolicy
                 };
                 socket = ws;
+                controlPlaneState = controlPlaneWsState;
                 resolve({
                     connectionAttemptId: attempt.id,
                     serverName: sessionInfo.serverName,
@@ -2586,7 +2963,13 @@ function connect(version, mode) {
                     return;
                 }
                 let message;
-                const rawMessage = websocketMessageText(event.data);
+                let rawMessage;
+                if (controlPlaneWsState) {
+                    const buffer = websocketMessageBuffer(event.data);
+                    rawMessage = buffer === null ? null : controlPlaneOpenFrame(controlPlaneWsState, buffer);
+                } else {
+                    rawMessage = websocketMessageText(event.data);
+                }
                 if (rawMessage === null) {
                     log('websocket: rejected oversized or unsupported message');
                     abortConnectAttempt(attempt, 'message_too_large');
@@ -2686,6 +3069,7 @@ function connect(version, mode) {
                 if (socket === ws) {
                     socket = null;
                     sessionInfo = null;
+                    controlPlaneState = null;
                     rejectAllPending('socket_closed');
                 }
             });
@@ -2857,6 +3241,7 @@ registerPrivateExport('wailsDisconnect', (reason) => {
     const active = socket;
     socket = null;
     sessionInfo = null;
+    controlPlaneState = null;
     rejectAllPending('socket_closed');
     if (!active) return true;
     try {
@@ -3588,7 +3973,22 @@ const WailsTransportV2 = (() => {
     });
 })();
 
-// Node-only regression-test surface. CFX uses the exports registered above.
+// Node-only regression-test surface. CFX uses the exports registered above. A fresh plain object
+// (not WailsTransportV2 itself, which stays frozen) so both this file's unrelated crypto layers —
+// the per-player WailsTransportV2 above and the FXServer<->ingress-api control-plane layer below —
+// can be tested from the same loaded module without either clobbering the other's surface.
 if (typeof module !== 'undefined' && module.exports) {
-    module.exports = WailsTransportV2;
+    module.exports = Object.assign({}, WailsTransportV2, {
+        controlPlane: {
+            CONTROL_PLANE_SIGNING_PUBLIC_KEY,
+            controlPlaneCanonicalKeyExchangeBytes,
+            controlPlaneExportPublicKey,
+            verifyControlPlaneKeyExchangeResponse,
+            controlPlaneEncryptAuthRequest,
+            controlPlaneDecryptAuthResponse,
+            controlPlaneDeriveWebSocketState,
+            controlPlaneSealFrame,
+            controlPlaneOpenFrame,
+        },
+    });
 }

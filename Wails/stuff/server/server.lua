@@ -5587,7 +5587,7 @@ local function connect()
         or type(result.connectionAttemptId) ~= 'string'
         or #result.connectionAttemptId ~= 24
         or not result.connectionAttemptId:match('^[0-9a-f]+$')
-        or result.protocolVersion ~= 4
+        or result.protocolVersion ~= 5
         or result.policySchemaVersion ~= 1
         or (result.sessionMode ~= 'full' and result.sessionMode ~= 'update_only')
         or (WailsSessionSecurityPrivate.controlPlanePolicyRevision > 0
