@@ -115,6 +115,13 @@ local WailsSessionSecurityPrivate = {
     clientBrowserGenerations = {},
     connectionEpochs = {},
     nextConnectionEpoch = 0,
+    -- GetGameTimer() at the moment session_gate's admitted=true was sent (the same server-
+    -- authoritative moment the weapon inventory baseline already keys its own admission grace on,
+    -- see weaponAttributionSeenAt/admitGraceMs in client.lua). Used to give the OneSync on-foot
+    -- NoClip correlation below a settle window: a normal spawn/character-load teleport can
+    -- reposition a ped over several sub-12m/s samples while OneSync-replicated speed still reads
+    -- near zero, which looks identical to the slow-creep drift this block exists to catch.
+    admittedAt = {},
     resourceBootId = nil,
     detectionConfigRevision = 1,
     gameplayProofRevision = 1,
@@ -11585,6 +11592,7 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
                 phase = Wails.RuntimeSettings.WailsConnectionLogs == false and 'hidden' or 'admitted',
                 admitted = true,
             })
+            WailsSessionSecurityPrivate.admittedAt[src] = acceptedAt
             WailsSessionSecurityPrivate.logBootstrapStage(
                 src,
                 state,
@@ -17399,6 +17407,7 @@ end)
         trustedMovement[src] = nil
         serverMovementStrikes[src] = nil
         pedIdentityStrikes[src] = nil
+        WailsSessionSecurityPrivate.admittedAt[src] = nil
         soundDedup[src] = nil
         bypassScopeCache[src] = nil
         WailsSessionSecurityPrivate.clientMovementWitnesses[src] = nil
@@ -17708,12 +17717,24 @@ end)
                                 else
                                     current.noClipOnFootStableSince = nil
                                 end
+                                -- A normal post-connect spawn/character-load teleport can resolve
+                                -- over several sub-12m/s samples while OneSync-replicated speed
+                                -- still reads near zero (streaming-safe placement, ground-snap,
+                                -- eased position finalization) - indistinguishable at this layer
+                                -- from the slow-creep drift these candidates exist to catch. 10s
+                                -- mirrors the weapon-baseline admission grace (admitGraceMs in
+                                -- client.lua); unset admittedAt (pre-fix reconnect state after a
+                                -- resource restart) does not grant an exemption.
+                                local admittedAt = WailsSessionSecurityPrivate.admittedAt[src]
+                                local pastAdmissionGrace = type(admittedAt) ~= 'number'
+                                    or WailsSessionSecurityPrivate.timerElapsed(now, admittedAt) >= 10000
                                 local noClipStableOnFoot =
                                     type(current.noClipOnFootStableSince) == 'number'
                                     and WailsSessionSecurityPrivate.timerElapsed(
                                         now,
                                         current.noClipOnFootStableSince
                                     ) >= 3000
+                                    and pastAdmissionGrace
                                 local elapsedMs = WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt)
                                 local elapsed = math.max(0.001, elapsedMs / 1000)
                                 local dx = current.position.x - previous.position.x

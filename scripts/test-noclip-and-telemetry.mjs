@@ -45,6 +45,39 @@ assert.match(
   "the drift candidate must require a second confirming sample before banning, same pattern as the other NoClip strikes",
 );
 
+// ---- Post-incident fix: admission grace for the on-foot NoClip correlation ----------------------
+// A live false ban (2026-09-22, ban reason "Server confirmed sustained low-speed displacement
+// 19.6m over 4.4s") fired on a player who had only just spawned/loaded in and been teleported to
+// their start position once. The spawn/character-load sequence resolved over several sub-12m/s
+// samples while OneSync-replicated speed still read near zero, which is exactly the driftUnexplained
+// shape. Fixed by folding a 10s post-admission grace into noClipStableOnFoot, the single gate all
+// three OneSync on-foot candidates (vertical/horizontal/drift) already share.
+assert.match(
+  server,
+  /admittedAt = \{\},/,
+  "WailsSessionSecurityPrivate must track a per-source admission timestamp",
+);
+assert.match(
+  server,
+  /admitted = true,\s*\}\)\s*WailsSessionSecurityPrivate\.admittedAt\[src\] = acceptedAt/,
+  "admittedAt must be stamped at the same server-authoritative moment session_gate's admitted=true is sent, after restorePlayerFromSoloSession succeeded - not on connect or on first heartbeat",
+);
+assert.match(
+  server,
+  /trustedMovement\[src\] = nil\s*serverMovementStrikes\[src\] = nil\s*pedIdentityStrikes\[src\] = nil\s*WailsSessionSecurityPrivate\.admittedAt\[src\] = nil/,
+  "admittedAt must be cleared alongside the other movement-correlation state on disconnect (clearPlayerState), or a reconnecting source id could reuse a stale grace window",
+);
+assert.match(
+  server,
+  /local admittedAt = WailsSessionSecurityPrivate\.admittedAt\[src\]\s*local pastAdmissionGrace = type\(admittedAt\) ~= 'number'\s*or WailsSessionSecurityPrivate\.timerElapsed\(now, admittedAt\) >= 10000/,
+  "an unset admittedAt (e.g. a pre-fix connection still active across a resource restart) must NOT grant an exemption - only a recorded, recent admission does",
+);
+assert.match(
+  server,
+  /\) >= 3000\s*and pastAdmissionGrace/,
+  "the admission grace must be folded into noClipStableOnFoot itself, so it gates vertical/horizontal/drift together rather than needing a separate check at each of the three call sites",
+);
+
 // ---- Idea 2: client-side wall-probe (V16) -------------------------------------------------------
 assert.match(client, /'GetSeatPedIsTryingToEnter', 'StartShapeTestCapsule', 'GetShapeTestResult',/,
   "StartShapeTestCapsule/GetShapeTestResult must be registered in PROTECTED_DYNAMIC_FUNCTION_NAMES, or privatePinnedNative silently returns nil for them and V16 can never fire");
