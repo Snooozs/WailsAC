@@ -1838,15 +1838,29 @@ assert.match(ingressPolicy, /configuration: true/);
 assert.match(ingressPolicy, /settings: true/);
 assert.match(ingressPolicy, /gameplayProofEnabled: true/);
 assert.match(ingressPolicy, /toLicensePolicySnapshot\(license, clientVersion\)/);
-const v4AuthStart = ingressAuth.indexOf(
-  '  if (protocolError(res, parsed.data.protocolVersion, parsed.data.policySchemaVersion)) return;',
-  ingressAuth.indexOf('authRouter.post("/auth"'),
+// /auth/challenge now performs a real X25519 key exchange (control-plane-crypto.ts) instead of the
+// old stateless no-op compatibility shim, and the encrypted /auth body is opened by the dedicated
+// handleEncryptedAuth() function, defined ahead of the route registrations below.
+const challengeRouteStart = ingressAuth.indexOf('authRouter.post("/auth/challenge"');
+assert.notEqual(challengeRouteStart, -1, "missing /auth/challenge route");
+const handleEncryptedAuthStart = ingressAuth.indexOf("async function handleEncryptedAuth(", challengeRouteStart);
+assert.notEqual(handleEncryptedAuthStart, -1, "missing encrypted /auth handler");
+assert.match(
+  ingressAuth.slice(challengeRouteStart, handleEncryptedAuthStart),
+  /isControlPlaneCryptoConfigured\(\)[\s\S]*parseControlPlaneKeyExchangeRequest\(req\.body, AUTH_PROTOCOL_VERSION\)[\s\S]*createControlPlaneKeyExchange\(authRedis, callerIp, request\)/,
+  "the key-exchange step must refuse to run without a configured signing key and must bind the exchange to the caller IP",
 );
-assert.notEqual(v4AuthStart, -1, "missing v4 IP-auth branch");
+const plainAuthRouteStart = ingressAuth.indexOf('authRouter.post("/auth"', handleEncryptedAuthStart);
+assert.notEqual(plainAuthRouteStart, -1, "missing plaintext /auth route after handleEncryptedAuth");
 assert.doesNotMatch(
-  ingressAuth.slice(v4AuthStart),
+  ingressAuth.slice(handleEncryptedAuthStart, plainAuthRouteStart),
   /toLicensePolicySnapshot|configuration:\s*license\.configuration|settings:\s*license\.settings/,
-  "v4 HTTP authentication must return only bootstrap data; policy crosses the authenticated socket",
+  "the encrypted /auth response must return only bootstrap data; policy crosses the authenticated socket",
+);
+assert.match(
+  ingressAuth.slice(plainAuthRouteStart),
+  /looksLikeControlPlaneEnvelope\(req\.body\)/,
+  "control-plane envelopes must be detected before any plaintext body parsing",
 );
 assert.match(ingressAuth, /compareWailsVersions\(latest\.version, legacy\.data\.version\) <= 0/);
 assert.match(
@@ -1854,10 +1868,31 @@ assert.match(
   /protocolVersion: LEGACY_UPDATE_PROTOCOL_VERSION,[\s\S]*policySchemaVersion: 0,[\s\S]*sessionMode: "update_only"/,
   "legacy auth may exist only as a signed-update bridge",
 );
-assert.match(ingressAuth, /const resolved = await resolveLicense\(req, res\)/);
-assert.match(ingressAuth, /callerIp: normalizeIp\(resolved\.callerIp\)!/);
-assert.match(ingressAuth, /authRouter\.post\("\/auth\/challenge"/);
-assert.match(ingressAuth, /Keep a stateless[\s\S]*no key, signature, challenge record or[\s\S]*database binding/);
+// A body that decodes as a full (non-legacy) auth request is hard-rejected unless it arrived
+// through the encrypted envelope above — the current protocol version may never be answered in
+// plaintext, matching or not, which is why protocolError() alone (a straight number comparison)
+// cannot express this guard.
+const downgradeGuardStart = ingressAuth.indexOf(
+  "if (parsed.data.protocolVersion === AUTH_PROTOCOL_VERSION) {",
+  plainAuthRouteStart,
+);
+assert.notEqual(downgradeGuardStart, -1, "missing plaintext downgrade guard on /auth");
+assert.match(
+  ingressAuth.slice(downgradeGuardStart, downgradeGuardStart + 200),
+  /control_plane_required/,
+  "a plaintext request claiming the current protocol version must be rejected, not answered",
+);
+assert.doesNotMatch(
+  ingressAuth.slice(downgradeGuardStart),
+  /toLicensePolicySnapshot|configuration:\s*license\.configuration|settings:\s*license\.settings/,
+  "the plaintext /auth fallback (old-but-non-legacy protocol versions) must never return policy data",
+);
+assert.match(ingressAuth, /const resolved = await resolveLicense\(req, res, respond, callerIp\)/);
+assert.match(
+  ingressAuth,
+  /const callerIp = normalizeIp\(resolveCallerIp\(req\)\)/,
+  "caller IP must be normalized once before any license lookup",
+);
 assert.doesNotMatch(ingressAuth, /verifyAuthProof|parseInstallationIdentity|installationKeyId|installationPublicKey|installationRotationPending/);
 assert.match(ingressAuth, /issuePendingSessionToken\(authRedis, sessionToken, \{/);
 assert.match(
@@ -1869,13 +1904,25 @@ assert.match(
   ingressAuth,
   /resolveAuthenticatedSessionMode\(license\.ownerId, updateRequired\)/,
 );
-assert.match(ingressAuthProtocol, /AUTH_PROTOCOL_VERSION = 4/);
+assert.match(ingressAuthProtocol, /AUTH_PROTOCOL_VERSION = 5/);
 assert.doesNotMatch(ingressAuthProtocol, /createPublicKey|canonicalAuthProofBytes|verifyAuthProof|installation-ed25519/);
 assert.match(ingressReadiness, /SELECT "id" FROM "licenses" LIMIT 0/);
 assert.match(ingressReadiness, /ingressRedis\.ping\(\)/);
 assert.match(ingressReadiness, /authRedis\.ping\(\)/);
-assert.match(nodeTransport, /async function authRequest\(version\)[\s\S]*postAuthJson\('\/auth', \{[\s\S]*bootId: resourceBootId/);
-assert.doesNotMatch(nodeTransport, /auth\/challenge|installation[-_ ]identity|installationIdentity|installationKeyId|canonicalAuthProofBytes|nodeCrypto\.sign/);
+assert.match(
+  nodeTransport,
+  /async function authRequest\(version\)[\s\S]*const exchange = await performControlPlaneKeyExchange\(AUTH_PROTOCOL_VERSION\)[\s\S]*bootId: resourceBootId[\s\S]*postAuthJson\('\/auth', requestEnvelope\)/,
+);
+assert.match(
+  nodeTransport,
+  /async function performControlPlaneKeyExchange\(protocolVersion\)[\s\S]*postAuthJson\('\/auth\/challenge', \{[\s\S]*verifyControlPlaneKeyExchangeResponse\(/,
+  "the key exchange must go out over /auth/challenge and its response must be signature-verified before any master key is trusted",
+);
+assert.match(
+  nodeTransport,
+  /signatureValid = nodeCrypto\.verify\(null, canonical, CONTROL_PLANE_SIGNING_PUBLIC_KEY, signatureBytes\)/,
+);
+assert.doesNotMatch(nodeTransport, /installation[-_ ]identity|installationIdentity|installationKeyId|canonicalAuthProofBytes|nodeCrypto\.sign\(/);
 assert.match(nodeTransport, /process\.on\('unhandledRejection'[\s\S]*latchNodeRuntimeFault/);
 assert.match(nodeTransport, /process\.on\('uncaughtException'[\s\S]*latchNodeRuntimeFault/);
 assert.match(nodeTransport, /TriggerEvent\('wails:internal:fatal', internalEventCapability/);
@@ -1894,7 +1941,7 @@ assert.doesNotMatch(serverDetailsPage, /InstallationIdentityCard|Cryptographic i
 assert.doesNotMatch(serverDetailsPage, /cryptographic identity|installation identity/i);
 assert.doesNotMatch(docsPage, /Authorize enrollment|installation enrollment|Ed25519 identity/);
 assert.doesNotMatch(server, /installation_enrollment_required|installation_identity_mismatch|installation_identity_storage_invalid/);
-assert.match(server, /result\.protocolVersion ~= 4/);
+assert.match(server, /result\.protocolVersion ~= 5/);
 assert.match(server, /result\.policySchemaVersion ~= 1/);
 assert.match(server, /result\.sessionMode ~= 'full' and result\.sessionMode ~= 'update_only'/);
 assert.match(
@@ -2056,7 +2103,17 @@ assert.match(
   "raw upgrade error ownership must transfer immediately before ws.handleUpgrade",
 );
 assert.match(ingressWs, /attachWebSocketErrorCleanup\(ws\)/);
-assert.match(ingressWs, /const parsedMessage = parseIncomingMessage\(raw\.toString\(\)\)/);
+assert.match(
+  ingressWs,
+  /const plaintext: string \| null = policyState\.controlPlane[\s\S]*\? \(isBinary \? openControlPlaneWebSocketFrame\(policyState\.controlPlane, rawDataToBuffer\(raw\)\) : null\)[\s\S]*: \(isBinary \? null : raw\.toString\(\)\)/,
+  "a control-plane session must speak only encrypted binary frames; a legacy session only plaintext text frames",
+);
+assert.match(
+  ingressWs,
+  /if \(plaintext === null\) \{[\s\S]*ws\.close\(1008, "control_plane_frame_rejected"\)/,
+  "a decrypt/frame-kind failure must close the socket, not fall through to JSON.parse on garbage",
+);
+assert.match(ingressWs, /const parsedMessage = parseIncomingMessage\(plaintext\)/);
 const invalidEnvelopeBlock = blockBetween(
   ingressWs,
   "if (!parsedMessage.ok) {",
@@ -2575,7 +2632,8 @@ assert.match(
 assert.match(nodeConnectBlock, /settlePending\(ws, message\.requestId/);
 assert.match(
   nodeConnectBlock,
-  /const rawMessage = websocketMessageText\(event\.data\)[\s\S]*JSON\.parse\(rawMessage\)[\s\S]*catch \(_\) \{[\s\S]*abortConnectAttempt\(attempt, 'invalid_json'\)[\s\S]*return/,
+  /if \(controlPlaneWsState\) \{[\s\S]*controlPlaneOpenFrame\(controlPlaneWsState, buffer\)[\s\S]*\} else \{[\s\S]*rawMessage = websocketMessageText\(event\.data\)[\s\S]*\}[\s\S]*JSON\.parse\(rawMessage\)[\s\S]*catch \(_\) \{[\s\S]*abortConnectAttempt\(attempt, 'invalid_json'\)[\s\S]*return/,
+  "a control-plane session must decrypt before JSON.parse; a legacy-update session must still fall back to plaintext",
 );
 assert.match(
   nodeConnectBlock,
@@ -5774,7 +5832,12 @@ assert.match(
 );
 assert.match(
   ingressWs,
-  /const response = createRequestResponse\(message, result\);\s*\n\s*if \(response\) ws\.send\(JSON\.stringify\(response\)\)/,
+  /const response = createRequestResponse\(message, result\);\s*\n\s*if \(response\) ws\.send\(encodeOutboundFrame\(policyState\.controlPlane, JSON\.stringify\(response\)\)\)/,
+);
+assert.match(
+  ingressWs,
+  /function encodeOutboundFrame\(controlPlane: ControlPlaneWebSocketState \| null, json: string\)[\s\S]*controlPlane \? sealControlPlaneWebSocketFrame\(controlPlane, json\) : json/,
+  "a legacy (non-control-plane) session must still be able to send plaintext frames unchanged",
 );
 const banPipeline = blockBetween(
   server,
