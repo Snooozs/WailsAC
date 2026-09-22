@@ -8961,7 +8961,7 @@ assert.doesNotMatch(
 );
 const spoofedBulletServerBlock = blockBetween(
   server,
-  "local selectedWeapon = senderPed and senderPed ~= 0 and GetSelectedPedWeapon(senderPed) or 0",
+  "local senderPedExists = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)",
   "if enabled('Anti-Invincible V2')",
 );
 assert.match(spoofedBulletServerBlock, /local stableWeaponMismatch = normalizedPayload ~= normalizedSelected/);
@@ -8972,6 +8972,32 @@ assert.match(spoofedBulletServerBlock, /local challengeId = \(spoofedBulletChall
 assert.doesNotMatch(spoofedBulletServerBlock, /normalizedPayload,[\s\S]*damageTime/);
 assert.doesNotMatch(spoofedBulletServerBlock, /return ban\(sender, 'AntiSpoofedBullets'/);
 assert.match(server, /AntiSpoofedBullets = \{ weapon = true \}/);
+// selectedWeaponOk (not `selectedWeapon ~= 0`) gates the mismatch branch: an unarmed ped already
+// reads as WEAPON_UNARMED and mismatches any real gun payload through the ordinary branch, so a
+// literal 0 read has no special exclusion left - only an unconfirmed read (pcall failed, or the
+// ped did not exist) may skip the branch.
+assert.match(spoofedBulletServerBlock, /if antiSpoofedBulletsActive and spoofCandidate and selectedWeaponOk/);
+assert.doesNotMatch(spoofedBulletServerBlock, /and selectedWeapon ~= 0\b/);
+{
+  const unaimedMarkerIndex = spoofedBulletServerBlock.indexOf('Independent of the weapon-identity check above');
+  assert.notEqual(unaimedMarkerIndex, -1, 'missing unaimed-shot block marker');
+  const unaimedBlock = spoofedBulletServerBlock.slice(unaimedMarkerIndex);
+  // Never tested live: IsPlayerFreeAiming is not called server-side anywhere else in this
+  // codebase, so this stays cancel-and-warn, exactly like the projectile carrier lane, until a
+  // real FXServer run confirms the native answers meaningfully for a remote ped.
+  assert.match(unaimedBlock, /IsPlayerFreeAiming/);
+  assert.match(unaimedBlock, /aimOk and aiming == false/);
+  assert.match(unaimedBlock, /CancelEvent\(\)/);
+  assert.match(unaimedBlock, /emitPanelLog\(/);
+  assert.doesNotMatch(unaimedBlock, /return ban\(sender, 'AntiSpoofedBullets'/);
+  assert.doesNotMatch(unaimedBlock, /\bban\(sender, 'AntiSpoofedBullets'/);
+  // Drive-by has its own aim state this native was never confirmed to represent - vehicle
+  // occupants must be excluded outright, same guard the projectile carrier lane already uses.
+  assert.match(unaimedBlock, /GetVehiclePedIsIn/);
+  assert.match(unaimedBlock, /IsPedInAnyVehicle/);
+  assert.match(unaimedBlock, /local onFootKnown = /);
+  assert.match(unaimedBlock, /hasActionGrant\(sender, 'weapon'\)/);
+}
 
 // Every expected resource needs a state check. Only the optional WailsIsAlive export is gated by
 // the installer marker; otherwise one ordinary stop event could never satisfy the old 2-hit rule.

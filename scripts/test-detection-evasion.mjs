@@ -364,6 +364,14 @@ function blockBetween(source, start, end) {
   assert.match(lane, /<= 750/);
   // A scripted throw is not evidence, same as the bullet lane.
   assert.match(lane, /hasActionGrant\(sender, 'weapon'\)/);
+  // An unarmed ped already reads as WEAPON_UNARMED and mismatches any real carrier hash on its
+  // own; a confirmed literal 0 read has no more excuse than that. This lane stays cancel-and-warn
+  // only (asserted above), so widening what feeds it does not change its risk profile.
+  assert.doesNotMatch(
+    lane,
+    /and selected ~= 0\b/,
+    'a confirmed literal-0 weapon read must not be excluded from the projectile carrier check',
+  );
   // Cancel before ban, and a ban must never be reachable on fewer samples than a cancel.
   const limits = /local projectileOwnerLimits = \{([\s\S]*?)\}/.exec(server);
   assert.ok(limits, 'projectileOwnerLimits must stay greppable');

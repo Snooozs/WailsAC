@@ -18160,7 +18160,12 @@ end)
             end
             if senderPed and onFootKnown then
                 local selectedOk, selected = pcall(GetSelectedPedWeapon, senderPed)
-                if selectedOk and type(selected) == 'number' and selected ~= 0 then
+                -- No `~= 0` exclusion here (see the matching comment on the weaponDamageEvent
+                -- bullet lane): an unarmed ped already reads as WEAPON_UNARMED and mismatches any
+                -- real carrier hash on its own, and a confirmed literal 0 has no more excuse here
+                -- than it does there. This lane is already cancel-and-warn only (see below), so
+                -- widening what feeds it does not change its risk profile.
+                if selectedOk and type(selected) == 'number' then
                     local normalizedSelected = selected < 0 and selected + 4294967296 or selected
                     local normalizedCarrier = weaponHash < 0 and weaponHash + 4294967296 or weaponHash
                     local history = weaponHistory[sender]
@@ -18479,13 +18484,27 @@ end)
             end
         end
 
-        local selectedWeapon = senderPed and senderPed ~= 0 and GetSelectedPedWeapon(senderPed) or 0
+        local senderPedExists = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)
+        local selectedWeaponOk, selectedWeapon = false, 0
+        if senderPedExists then
+            local weaponOk, weaponValue = pcall(GetSelectedPedWeapon, senderPed)
+            if weaponOk and type(weaponValue) == 'number' then
+                selectedWeaponOk, selectedWeapon = true, weaponValue
+            end
+        end
         local normalizedSelected = selectedWeapon < 0 and selectedWeapon + 4294967296 or selectedWeapon
         local normalizedPayload = weaponType < 0 and weaponType + 4294967296 or weaponType
         local spoofCandidate = parentGlobalId == 0 and (damageType == 3 or damageType == 10)
             and (flags == 513 or flags == 1 or normalizedPayload == 911657153)
             and data.f133 ~= true and ignoredSpoofedBulletWeapons[normalizedPayload] ~= true
-        if antiSpoofedBulletsActive and spoofCandidate and selectedWeapon ~= 0
+        -- Gated on selectedWeaponOk rather than `selectedWeapon ~= 0`: an unarmed ped already reads
+        -- as WEAPON_UNARMED (2725352035, the `fists` hash above), which mismatches any real gun
+        -- payload through the ordinary branch below without any change here. What the old
+        -- `~= 0` guard actually excluded was a literal 0 read, which this file treats everywhere
+        -- else as "read failed / ped unknown" (see onFootKnown in the projectile carrier check
+        -- above), not as confirmed-unarmed. A CONFIRMED 0 - pcall succeeded, ped existed - has no
+        -- such excuse and is now judged like any other mismatch.
+        if antiSpoofedBulletsActive and spoofCandidate and selectedWeaponOk
             and not WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon')
         then
             local history = weaponHistory[sender]
@@ -18530,6 +18549,50 @@ end)
                 end
             else
                 spoofedBulletStrikes[sender] = nil
+            end
+        end
+
+        -- Independent of the weapon-identity check above: even when the replicated weapon and the
+        -- payload agree, GTA only produces gun damage from an aim state (drive-by excepted), so a
+        -- gun-shaped hit while OneSync reads no free-aim at all is not something ordinary fire
+        -- input produces. IsPlayerFreeAiming is not called anywhere else server-side in this
+        -- codebase, so whether OneSync keeps it meaningful for a REMOTE ped (as opposed to the
+        -- local player it is normally read for) is a plausible assumption, not a verified fact
+        -- (AGENTS.md Regel Nr. 3) - same trust level the projectile-carrier lane above already
+        -- documents for its own untested signal, so it gets the same treatment: cancel and strike
+        -- now, promote the confirmed branch to reportAndBanPlayer only once a live FXServer run
+        -- shows it does not fire on ordinary combat. Vehicle occupants are excluded outright:
+        -- drive-by has its own aim state this native was never confirmed to represent, and a
+        -- misread there would cancel every drive-by shot.
+        if antiSpoofedBulletsActive and spoofCandidate and senderPedExists
+            and not WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon')
+        then
+            local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, senderPed, false)
+            local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, senderPed, false)
+            local onFootKnown = vehicleOk and anyOk and type(vehicle) == 'number'
+                and vehicle == 0 and anyVehicle ~= true and anyVehicle ~= 1
+            if onFootKnown then
+                local aimOk, aiming = pcall(IsPlayerFreeAiming, sender)
+                if aimOk and aiming == false then
+                    CancelEvent()
+                    local confirmed, evidenceCount = strikeState(
+                        spoofedBulletStrikes,
+                        sender,
+                        'not-aiming',
+                        2,
+                        4000
+                    )
+                    if confirmed then
+                        WailsSessionSecurityPrivate.emitPanelLog(
+                            'warning',
+                            'Unaimed shot',
+                            ('%s fired a weapon damage event while the server reads no free-aim (%d samples, blocked, not banned - promote once live-verified)'):format(
+                                tostring(GetPlayerName(sender) or ('#' .. tostring(sender))),
+                                evidenceCount
+                            )
+                        )
+                    end
+                end
             end
         end
 
