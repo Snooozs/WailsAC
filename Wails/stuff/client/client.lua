@@ -6813,6 +6813,7 @@ local trustedSessionState = {
     actionGrants = {},
     actionGrantRevision = 0,
     installedActionBuckets = {},
+    installedSchedulerTamperBuckets = {},
     installedNetworkObservationTimes = {},
     installedAllowedWeapons = {},
     installedAllowedTextures = {},
@@ -9389,6 +9390,44 @@ if Trusted.registerInstalledActionExport then
         end
         return true
     end)
+
+    -- Counterpart to the scheduler watch in shared.lua (SCHEDULER_HOOK_GUARD_ENABLED, default off
+    -- until a controlled FXServer test clears it - see that file for the full false-positive
+    -- trade-off this was explicitly authorized against under AGENTS.md Regel Nr. 2). shared.lua
+    -- already requires 3 consecutive confirming samples per watched slot before it ever calls this,
+    -- so the bucket ceiling here only needs to absorb that natural cadence (3 watched slots,
+    -- confirmation resets after every report), not act as the primary confirmation gate.
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledSchedulerTamper', function(nativeName)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or nativeName ~= 'CreateThread' and nativeName ~= 'CreateThreadNow'
+        then
+            return false
+        end
+        local markerOk, marker = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceMetadata,
+            invokingResource,
+            'wails_shared_integration',
+            0
+        )
+        if not markerOk or marker ~= '6' then return false end
+        local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
+        if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
+
+        local now = privatePinnedNative('GetGameTimer')()
+        local bucket = trustedSessionState.installedSchedulerTamperBuckets[invokingResource]
+        if not bucket or (now - bucket.startedAt) % 4294967296 > 10000 then
+            bucket = { startedAt = now, count = 0 }
+            trustedSessionState.installedSchedulerTamperBuckets[invokingResource] = bucket
+        end
+        bucket.count = bucket.count + 1
+        if bucket.count > 16 then return false end
+
+        if reportTamper then
+            reportTamper('installed-scheduler-hook', invokingResource .. ':' .. nativeName)
+        end
+        return true
+    end)
 end
 
 -- `GetResourceState('Wails') == 'started'` can become visible to dependent client resources while
@@ -9617,6 +9656,7 @@ internalAddEventHandler('wails:init', function(
         trustedSessionState.actionGrants = {}
         trustedSessionState.actionGrantRevision = 0
         trustedSessionState.installedActionBuckets = {}
+        trustedSessionState.installedSchedulerTamperBuckets = {}
         trustedSessionState.installedNetworkObservationTimes = {}
         trustedSessionState.installedAllowedWeapons = {}
         trustedSessionState.installedAllowedTextures = {}

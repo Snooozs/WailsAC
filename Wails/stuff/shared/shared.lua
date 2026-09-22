@@ -32,6 +32,7 @@ local originalGetGameTimer = GetGameTimer
 local originalCreateThread = CreateThread
 local originalWait = Wait
 local originalCitizenCreateThreadNow = originalType(Citizen) == 'table' and Citizen.CreateThreadNow or nil
+local originalCitizenCreateThread = originalType(Citizen) == 'table' and Citizen.CreateThread or nil
 local originalGetConvar = GetConvar
 local originalPerformHttpRequest = PerformHttpRequest
 local originalGetNumResourceMetadata = GetNumResourceMetadata
@@ -1608,6 +1609,73 @@ if not isServer then
                 originalWait(1000)
                 wailsAliveHeartbeat = originalType(originalGetGameTimer) == 'function'
                     and originalGetGameTimer() or 0
+            end
+        end)
+    end
+
+    -- Anti-executor scheduler watch (client-only, 2026-09-22, user-authorized per AGENTS.md Regel
+    -- Nr. 2 after an explicit risk callout). A cheat/mod-menu injected into a resource's own Lua
+    -- environment can reassign THAT resource's CreateThread/Citizen.CreateThread/
+    -- Citizen.CreateThreadNow to smuggle its own coroutine in under the cover of a legitimate
+    -- resource. originalCreateThread/originalWait/originalCitizenCreateThread/
+    -- originalCitizenCreateThreadNow near the top of this file were captured as the very first
+    -- statements this installed script runs - before this resource's own scripts (which load after
+    -- this file in the manifest) get a chance to touch them - so they are the pristine identities to
+    -- diff against, the same precondition Wails' own client.lua self-protection relies on for its
+    -- own environment.
+    --
+    -- Known, accepted trade-off, called out to and accepted by the user before this was built:
+    -- unlike Wails' own environment, this file does not control what a THIRD-PARTY resource
+    -- legitimately does with its own scheduler - some frameworks/utilities wrap CreateThread
+    -- themselves (thread pools, promise/task-queue helpers), and there is no reliable signal here
+    -- that tells that apart from an executor hook. SCHEDULER_HOOK_GUARD_ENABLED therefore starts
+    -- false and must stay false until a controlled FXServer test against real, popular resources
+    -- confirms an acceptable false-positive rate (Regel Nr. 2: neue Detections muessen
+    -- standardmaessig deaktiviert bleiben, bis sie in einer kontrollierten Testumgebung geprueft
+    -- wurden). This deliberately does NOT restore the reassigned slot: unlike Wails' own chunk, this
+    -- file cannot know whether the resource's OWN later code depends on its wrapper staying in
+    -- place, so writing over it risks breaking a legitimate resource outright instead of just
+    -- missing a cheat. This is detection only; enforcement is the existing unconditional
+    -- wails:nativeTampered -> AntiCheatTamper pipeline on the server, unchanged.
+    local SCHEDULER_HOOK_GUARD_ENABLED = false
+    if not isServer and SCHEDULER_HOOK_GUARD_ENABLED
+        and originalType(originalCreateThread) == 'function' and originalType(originalWait) == 'function'
+    then
+        -- 3 consecutive confirming samples, the same threshold client.lua's own weak-signal gate
+        -- uses (WEAK_EXECUTION_ANOMALY_THRESHOLD). A sample COUNT, not a time window, so it can't be
+        -- silently detuned by changing SCHEDULER_HOOK_POLL_INTERVAL_MS - see AGENTS.md's "Ein
+        -- Sample-Intervall ist nie allein aenderbar".
+        local SCHEDULER_HOOK_CONFIRM_SAMPLES = 3
+        local SCHEDULER_HOOK_POLL_INTERVAL_MS = 1000
+        local schedulerWatchTargets = {
+            { name = 'CreateThread', misses = 0, original = originalCreateThread,
+                read = function() return _G.CreateThread end },
+            { name = 'CreateThread', misses = 0, original = originalCitizenCreateThread,
+                read = function() return originalType(Citizen) == 'table' and Citizen.CreateThread or nil end },
+            { name = 'CreateThreadNow', misses = 0, original = originalCitizenCreateThreadNow,
+                read = function() return originalType(Citizen) == 'table' and Citizen.CreateThreadNow or nil end },
+        }
+        originalCreateThread(function()
+            while true do
+                originalWait(SCHEDULER_HOOK_POLL_INTERVAL_MS)
+                if wailsRuntimeExportsReady then
+                    for _, watched in ipairs(schedulerWatchTargets) do
+                        if watched.original ~= nil then
+                            local ok, current = originalPcall(watched.read)
+                            if ok and current ~= watched.original then
+                                watched.misses = watched.misses + 1
+                                if watched.misses >= SCHEDULER_HOOK_CONFIRM_SAMPLES then
+                                    watched.misses = 0
+                                    originalPcall(function()
+                                        exports.Wails:ReportInstalledSchedulerTamper(watched.name)
+                                    end)
+                                end
+                            else
+                                watched.misses = 0
+                            end
+                        end
+                    end
+                end
             end
         end)
     end
