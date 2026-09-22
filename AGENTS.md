@@ -218,6 +218,84 @@ Panel/
   (`wails:selfheal:version`), gelöscht erst nach einer erfolgreichen vollen Session. Ohne die
   zweite Bremse würde ein defektes Bundle die gesamte Flotte in eine Update-Neustart-Schleife
   legen.
+- **Control-Plane-Crypto v5 (Stand 2026-09-22, von Claude; noch nie gegen einen echten FXServer
+  getestet).** `AUTH_PROTOCOL_VERSION` ist 4→5. Ab v5 sind der `/auth`-Handshake und jeder
+  WebSocket-Frame danach zusätzlich TLS-unabhängig verschlüsselt/authentifiziert
+  (`Panel/apps/ingress-api/src/control-plane-crypto.ts`, gespiegelt in `ingress.js`). Grund: das
+  realistische Bedrohungsmodell hier ist kein Man-in-the-middle auf der Leitung (das deckt TLS
+  bereits ab), sondern ein Angreifer, der die FXServer-Box selbst schon kontrolliert (gecrackte/
+  gemietete Box, HTTPS-Intercepting-Proxy) und sich dort eine eigene, vom OS als vertrauenswürdig
+  akzeptierte Root-CA installiert — TLS gibt so einem Angreifer nichts entgegenzusetzen, er
+  mintet sich einfach ein gültiges Zertifikat für `ingress.wailsac.eu` lokal. Das ändert an der
+  bestehenden v3-Architektur (kein dauerhaftes Secret, kein License-Key, IP-Pinning als
+  Trust-Boundary, Session-Token weiterhin single-use per `GETDEL`) nichts — diese Schicht kommt
+  zusätzlich obendrauf, nicht anstelle davon.
+  - **Ablauf.** `POST /auth/challenge`: Client erzeugt ein flüchtiges X25519-Schlüsselpaar und
+    schickt seinen Public Key + eine `requestId` (32 Hex-Zeichen). `ingress-api` erzeugt ebenfalls
+    ein flüchtiges X25519-Paar, berechnet das ECDH-Shared-Secret und signiert seine Exchange-
+    Antwort mit einem **separaten** Ed25519-Schlüssel (`CONTROL_PLANE_SIGNING_PRIVATE_KEY`,
+    bewusst nicht derselbe wie `UPDATE_SIGNING_PRIVATE_KEY` fürs signierte Bundle — der stärker
+    exponierte `ingress-api`-Prozess braucht den Release-Signing-Key nie zu kennen). Der Client
+    verifiziert diese Signatur gegen ein fest im ausgelieferten `ingress.js` verdrahtetes
+    `CONTROL_PLANE_SIGNING_PUBLIC_KEY`, **bevor** er dem Exchange überhaupt vertraut — das ist der
+    Schritt, der die Root-CA-MITM-Lücke schließt: selbst mit vollständig kompromittiertem TLS kann
+    der Angreifer keine gültige Ed25519-Signatur fälschen, ohne den Private Key zu besitzen. Beide
+    Seiten leiten aus demselben ECDH-Master-Secret per HKDF-SHA256 getrennte Richtungsschlüssel ab:
+    je ein Schlüsselpaar für den einen HTTP-`/auth`-Request/Response-Roundtrip
+    (`http:request`/`http:response`) und für die laufende WS-Session in beide Richtungen
+    (`ws:c2s`/`ws:s2c`, inkl. eigener Nonce-Präfixe).
+  - **`/auth` selbst.** Der eigentliche Auth-Body (`version`, `protocolVersion`,
+    `policySchemaVersion`, `bootId`, optional `serverName`) wird client-seitig AES-256-GCM-
+    verschlüsselt und als Envelope `{version, exchangeId, nonce, ciphertext}` gepostet;
+    `handleEncryptedAuth` öffnet ihn serverseitig. Der reale HTTP-Status und Body jeder Antwort —
+    Erfolg UND jeder Fehler (`rate_limited`, `no_license_for_ip`, `policy_schema_upgrade_required`,
+    ...) — reist INNERHALB desselben verschlüsselten Envelopes; die äußere HTTP-Antwort ist immer
+    200, ein passiver Beobachter sieht am Auth-Ausgang nichts. Bewusste Design-Entscheidung
+    innerhalb dieser Session (selbst gefundener Fehler, korrigiert): der Status steht im
+    verschlüsselten Body, nicht in der AAD — eine AAD ist per Definition ungeschützt lesbar, ein
+    Status dort hätte einem Beobachter erlaubt, Erfolg/Fehlerarten allein an der AAD-Struktur zu
+    unterscheiden, ohne je zu entschlüsseln.
+  - **WS-Frames danach.** Jeder Frame in beide Richtungen läuft durch `controlPlaneSealFrame`/
+    `controlPlaneOpenFrame` (Client) bzw. das `ws.ts`-Gegenstück: ein Format-Versionsbyte plus
+    rohes AES-256-GCM-Ciphertext+Tag, **binär**, bewusst nicht Base64-in-JSON (der 4/3-Overhead
+    hätte die größte Nachricht auf diesem Kanal — das signierte Update-Bundle, s.u. der
+    Vier-Zahlen-Vertrag zur Bundle-Größe — an die bestehende Empfangsgrenze gedrückt). Die
+    Sequenznummer wird nie übertragen — beide Seiten zählen unabhängig mit, ein Angreifer hat also
+    nichts auf der Leitung, worüber er sich auf einen noch gültigen Frame zurückdesynchronisieren
+    könnte; ein falscher Zähler auf einer Seite lässt die Entschlüsselung schlicht fehlschlagen.
+  - **Downgrade-Schutz.** Ein Klartext-Request, der `protocolVersion === AUTH_PROTOCOL_VERSION`
+    (5) behauptet, aber außerhalb des verschlüsselten Envelopes ankommt, gilt als aktiver
+    Downgrade-Versuch: `control_plane_required` (400), NICHT der normale 426
+    `protocol_upgrade_required`-Pfad, und liefert nie Session-/Policy-Daten. Erst dieser Guard
+    macht die Schicht für die aktuelle Protokollversion verpflichtend statt optional für einen
+    Build, der den Key-Exchange schlicht überspringt. `protocolError()` allein (ein reiner
+    Zahlenvergleich) kann das nicht ausdrücken — genau der Grund, warum der Guard als eigene
+    `if`-Verzweigung vor `protocolError()` sitzt statt darin.
+  - **Der v3-Legacy-Update-Pfad bleibt unverändert.** `LEGACY_UPDATE_PROTOCOL_VERSION = 3` und der
+    strikte `{version, serverName?}`-Body sind von dieser Schicht unberührt — eine echt alte
+    (Vor-Crypto-)Resource heilt weiterhin exakt wie oben beschrieben über den Klartextpfad,
+    bekommt `protocol_upgrade_required`, lädt das neue signierte Bundle und meldet sich danach mit
+    v5. `ingress.js` synthetisiert für diesen Pfad `protocolVersion: AUTH_PROTOCOL_VERSION` in das
+    `result`, das an `server.lua` geht, damit dessen Hard-Check unten auch für eine frische
+    `update_only`-Session durchläuft.
+  - **Kein-Config-Server-Fangnetz, gefunden in dieser Session.** `server.lua`s `connect()`
+    validiert hart `result.protocolVersion ~= 5` (vorher `~= 4`) — dieser Literal muss synchron
+    mit `AUTH_PROTOCOL_VERSION` in `auth-protocol.ts` UND `ingress.js` bleiben. Ein Auseinanderlaufen
+    lässt JEDE Authentifizierung mit `malformed_authenticated_configuration` scheitern und
+    `resyncAfterControlPlaneFault` auslösen — dieselbe Fehlerklasse wie die additive-Settings-Key-
+    Geschichte im Bypass-Abschnitt weiter unten, nur an einer Protokoll-**Zahl** statt einem
+    Settings-Key. Beim nächsten Versionsbump alle drei Stellen grep-prüfen, nicht nur zwei.
+  - **Getestet:** Node-Interop-Test `scripts/test-control-plane-crypto.mjs` (simuliert die
+    Serverseite in reinem Node-Crypto gegen das echte, per sandboxed `new Function` geladene
+    `ingress.js` — Happy Path, falscher Signaturschlüssel, manipuliertes Feld, WS-Sequenz-Replay,
+    Bit-Flip) sowie die ingress-api-Vitest-Suite (222 Tests, gemockte Redis/DB) und
+    `tsc --noEmit`. **Nie gegen einen echten FXServer gelaufen.** Vor jedem Kundeneinsatz zwingend:
+    (1) echter FXServer-Livetest des vollständigen `/auth/challenge` → `/auth` → WS-Handshakes,
+    (2) ein echtes `CONTROL_PLANE_SIGNING_PRIVATE_KEY`/`_PUBLIC_KEY`-Paar erzeugen und ausrollen —
+    das aktuell im Code/`.env.production.example` hinterlegte Paar ist ein in dieser Session
+    generierter Entwicklungs-Platzhalter, ausdrücklich nicht für Produktivbetrieb, (3) danach
+    Luraph/js-confuser wie üblich anwenden und die Handshake-Logik am obfuskierten Build erneut
+    sanity-prüfen (der Interop-Test selbst läuft nur gegen den unobfuskierten Quellstand).
 - **Admin-Update-Ausnahme:**
     Eine absichtlich ältere oder unveröffentlichte lokale Resource erhält nur dann trotzdem eine
     volle Ingress-Session, wenn ihre Lizenz einem in der Datenbank als Admin markierten
