@@ -810,7 +810,8 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetWeaponRecoilShakeAmplitude', 'GetAmmoInClip', 'GetMaxAmmo',
     'GetEntityPlayerIsFreeAimingAt', 'NetworkGetPlayerIndexFromPed', 'IsEntityAPed',
     'IsPedAPlayer', 'IsPlayerFreeAiming', 'GetPedLastWeaponImpactCoord', 'IsBulletInArea',
-    'GetVehicleEngineHealth', 'GetVehicleFuelLevel', 'IsVehicleParachuteActive',
+    'GetVehicleEngineHealth', 'GetVehicleFuelLevel', 'IsVehicleParachuteActive', 'GetVehicleDoorLockStatus',
+    'RegisterCommand', 'RegisterKeyMapping',
     'IsScreenFadedOut', 'IsScreenFadingIn',
     'GetVehicleTyresCanBurst', 'GetVehicleCustomPrimaryColour', 'ClearPedTasks',
     'GetWeapontypeGroup', 'GetDisabledControlNormal', 'GetGameplayCamRelativeHeading',
@@ -9713,6 +9714,26 @@ threadRuntime.create(function()
     end
 end)
 
+-- Vehicle lock/unlock trigger (v1: driver seat only - GetClosestVehicle-based proximity trigger is
+-- a separable follow-up, not built here). This only SELECTS a vehicle and asks the server; the
+-- server is the sole authority on whether the request is honoured (server.lua,
+-- secureMessageHandlers.vehicle_lock_request) via NetworkGetFirstEntityOwner or the 'vehicle'
+-- action grant, exactly like every other client claim in this file. A hooked client can at most ask
+-- to (un)lock a vehicle it doesn't own; it cannot make the server believe that it does.
+protectedDynamicFunctions.RegisterCommand('wailsvehiclelock', function()
+    Trusted.pcall(function()
+        local ped = protectedDynamicFunctions.PlayerPedId()
+        if not protectedDynamicFunctions.IsPedInAnyVehicle(ped, false) then return end
+        local vehicle = protectedDynamicFunctions.GetVehiclePedIsIn(ped, false)
+        if not vehicle or vehicle == 0 then return end
+        if protectedDynamicFunctions.GetPedInVehicleSeat(vehicle, -1) ~= ped then return end
+        local netId = protectedDynamicFunctions.NetworkGetNetworkIdFromEntity(vehicle)
+        local wantLocked = protectedDynamicFunctions.GetVehicleDoorLockStatus(vehicle) ~= 2
+        secureSend('vehicle_lock_request', { entityNetId = netId, locked = wantLocked }, 'normal')
+    end)
+end, false)
+protectedDynamicFunctions.RegisterKeyMapping('wailsvehiclelock', 'Toggle vehicle lock (Wails)', 'keyboard', '')
+
 --- Requests a confirmed player ban from the server for validation + enforcement.
 --- @param detectionType string one of the categories from CLAUDE.md (e.g. "Teleport", "NoClip")
 --- @param reason string human-readable reason shown in the Panel's ban list
@@ -10538,6 +10559,18 @@ secureControlHandlers.ban_notify = function(data)
         reason = data.reason,
         occurredAt = data.occurredAt,
     })
+end
+
+-- Server-authoritative result of a vehicle_lock_request (server.lua,
+-- secureMessageHandlers.vehicle_lock_request). The actual lock/unlock already happened
+-- server-side, or didn't - this arrives after the fact and cannot influence it. No NUI surface for
+-- it yet, so this is a validated no-op until one exists.
+secureControlHandlers.vehicle_lock_result = function(data)
+    if Trusted.type(data.netId) ~= 'number' or data.netId ~= Trusted.math.floor(data.netId) or data.netId <= 0 then
+        return false, 'invalid_net_id'
+    end
+    if Trusted.type(data.ok) ~= 'boolean' then return false, 'invalid_ok' end
+    return true
 end
 
 -- ----------------------------------------------------------------------------

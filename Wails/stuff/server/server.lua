@@ -265,6 +265,12 @@ local WailsSessionSecurityPrivate = {
     nextIsolationClaimId = 0,
     integrationRateBuckets = {},
     actionGrants = {},
+    -- Per-vehicle lock/unlock authority: [netId] = { ownerSrc, ownerEpoch, allowedStatus, updatedAt }.
+    -- Opt-in by construction - a vehicle only gets an entry once someone successfully locks/unlocks
+    -- it through this feature, so the correction sampler near the transport dispatcher below never
+    -- fights a server's own framework lock script on a vehicle nobody has ever touched through Wails.
+    vehicleLockState = {},
+    vehicleLockTrackedCount = 0,
     -- Reports from client-only detections must never trust the client's mirrored action grant.
     -- This server-owned short grace window is deliberately separate from actionGrants: a server
     -- event can consume the single-use grant while a coincident client observation still needs to
@@ -3840,6 +3846,9 @@ local RATE_LIMITS = {
     -- Chunk acknowledgements are paced by the server's own send rate, but a client must not be
     -- able to spin them faster than that on its own.
     clientloaderack = { burst = 512, window = 10000 },
+    -- Own-vehicle lock/unlock toggling. Generous for spam-clicking; the real ceiling on state growth
+    -- is vehicleLockMaxTracked in the handler, not request volume.
+    vehiclelock = { burst = 8, window = 10000 },
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
 
@@ -13450,6 +13459,75 @@ local secureMessageHandlers = {
     detection_report = function(src, body)
         handleSecureDetectionReport(src, body)
     end,
+    -- Server-authoritative vehicle lock/unlock. The client only selects a netId + desired state;
+    -- authorization is decided entirely here, never trusted from the client. A vehicle with no
+    -- recorded lock authority yet is claimable only by its actual engine-tracked first network
+    -- owner (NetworkGetFirstEntityOwner - the same native entityCreating already uses for spawn
+    -- attribution at line ~18796) or by a trusted resource's short-lived 'vehicle' action grant
+    -- (the same grant AntiVehicleModifications already consumes for legitimate script edits). Once
+    -- claimed, only that exact connection (src + connectionEpoch, not the bare numeric id - ids get
+    -- recycled) may change it again without a fresh grant.
+    vehicle_lock_request = function(src, body)
+        if not allowRequest(src, 'vehiclelock') then return end
+        if type(body) ~= 'table' then return end
+        local netId = tonumber(body.entityNetId)
+        local locked = body.locked
+        if not netId or netId ~= math.floor(netId) or netId <= 0 or type(locked) ~= 'boolean' then
+            return
+        end
+
+        local vehicle = NetworkGetEntityFromNetworkId(netId)
+        if not vehicle or vehicle == 0 or not DoesEntityExist(vehicle) or GetEntityType(vehicle) ~= 2 then
+            sendSecureControl(src, 'vehicle_lock_result', { netId = netId, ok = false, reason = 'invalid_vehicle' })
+            return
+        end
+
+        local state = WailsSessionSecurityPrivate.vehicleLockState[netId]
+        local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+        local authorized, isNewRecord
+
+        if state then
+            authorized = (state.ownerSrc == src and state.ownerEpoch == epoch)
+                or WailsSessionSecurityPrivate.hasActionGrant(src, 'vehicle')
+            isNewRecord = false
+        else
+            authorized = NetworkGetFirstEntityOwner(vehicle) == src
+                or WailsSessionSecurityPrivate.hasActionGrant(src, 'vehicle')
+            isNewRecord = true
+        end
+
+        if not authorized then
+            sendSecureControl(src, 'vehicle_lock_result', { netId = netId, ok = false, reason = 'not_authorized' })
+            return
+        end
+        -- ponytail: NetworkGetFirstEntityOwner is a raw source id captured at creation. If that
+        -- player disconnects and the id gets recycled to an unrelated new connection before this
+        -- vehicle is ever locked/unlocked through Wails, the recycled holder passes the check above
+        -- once. Low severity (retargets one stale vehicle's lock authority, no ban/bypass impact);
+        -- closing it fully needs an entityCreating-time capture keyed by license, not just id reuse.
+        if isNewRecord
+            and WailsSessionSecurityPrivate.vehicleLockTrackedCount >= 512
+        then
+            sendSecureControl(src, 'vehicle_lock_result', { netId = netId, ok = false, reason = 'capacity' })
+            return
+        end
+
+        local status = locked and 2 or 1
+        if not pcall(SetVehicleDoorsLocked, vehicle, status) then
+            sendSecureControl(src, 'vehicle_lock_result', { netId = netId, ok = false, reason = 'native_failed' })
+            return
+        end
+
+        if isNewRecord then
+            WailsSessionSecurityPrivate.vehicleLockState[netId] =
+                { ownerSrc = src, ownerEpoch = epoch, allowedStatus = status, updatedAt = GetGameTimer() }
+            WailsSessionSecurityPrivate.vehicleLockTrackedCount = WailsSessionSecurityPrivate.vehicleLockTrackedCount + 1
+        else
+            state.allowedStatus = status
+            state.updatedAt = GetGameTimer()
+        end
+        sendSecureControl(src, 'vehicle_lock_result', { netId = netId, ok = true, locked = locked })
+    end,
 }
 
 AddEventHandler('wails:transport:v2:message', function(capability, src, messageType, bodyJson, metaJson)
@@ -13482,6 +13560,31 @@ AddEventHandler('wails:transport:v2:message', function(capability, src, messageT
         return
     end
     handler(src, body, meta)
+end)
+
+-- Reverts a vehicle's replicated door-lock status if it drifts from the last state Wails itself
+-- authorized (e.g. a mod menu toggling it directly, bypassing vehicle_lock_request entirely). Only
+-- walks vehicleLockState, never every vehicle server-wide - see the opt-in comment on that table.
+-- No native call in this body yields, so deleting the current key mid-traversal is the one mutation
+-- Lua's `next` explicitly allows during pairs() (setting an existing field to nil is fine; adding a
+-- new key mid-traversal is not) - no snapshot copy needed here, unlike the weapon-arbitration walk
+-- that yields via reportAndBanPlayer.
+CreateThread(function()
+    while true do
+        Citizen.Wait(1000)
+        for netId, lockState in pairs(WailsSessionSecurityPrivate.vehicleLockState) do
+            local vehicle = NetworkGetEntityFromNetworkId(netId)
+            if not vehicle or vehicle == 0 or not DoesEntityExist(vehicle) then
+                WailsSessionSecurityPrivate.vehicleLockState[netId] = nil
+                WailsSessionSecurityPrivate.vehicleLockTrackedCount = WailsSessionSecurityPrivate.vehicleLockTrackedCount - 1
+            else
+                local ok, actual = pcall(GetVehicleDoorLockStatus, vehicle)
+                if ok and actual ~= lockState.allowedStatus then
+                    pcall(SetVehicleDoorsLocked, vehicle, lockState.allowedStatus)
+                end
+            end
+        end
+    end
 end)
 
 -- Fired when the first client admission pass cannot establish a trustworthy runtime. This event
