@@ -82,6 +82,8 @@ import {
   handleBan,
   handleUnban,
   handleBlacklist,
+  handleCheckSteamBan,
+  handleGetBanEvidence,
   handleGetBans,
   handleGetEventRoutes,
   handleProposeEventRoutes,
@@ -691,6 +693,10 @@ async function routeMessage(
       return handleEvidenceUpload(license, message.payload);
     case "getBans":
       return handleGetBans(license);
+    case "checkSteamBan":
+      return handleCheckSteamBan(license, message.payload);
+    case "getBanEvidence":
+      return handleGetBanEvidence(license, message.payload);
     case "proposeEventRoutes":
       return handleProposeEventRoutes(license, message.payload);
     case "getEventRoutes":

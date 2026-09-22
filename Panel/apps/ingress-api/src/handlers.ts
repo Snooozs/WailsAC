@@ -28,6 +28,7 @@ import {
   evidenceFilePath,
   getEvidenceStore,
   offloadEvidenceCapture,
+  readEvidenceFile,
 } from "./evidence-store/index.js";
 
 /**
@@ -38,6 +39,7 @@ import {
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
 const redis = new Redis(REDIS_URL);
+const STEAM_API_KEY = process.env.STEAM_API_KEY ?? "";
 
 /** apps/server builds the identical key to read the snapshot back — see routes/live-players.ts. */
 export function livePlayersKey(licenseId: string): string {
@@ -781,6 +783,62 @@ export async function handleGetBans(license: License): Promise<HandlerResult> {
       appealDiscordUrl: b.appealDiscordUrl,
     })),
   };
+}
+
+const checkSteamBanSchema = z.object({
+  steamId64: z.string().min(1).max(32).regex(/^\d+$/),
+}).strict();
+
+// AntiSteamBan (server.lua) round-trips here rather than calling Steam directly from the
+// distributed Lua resource: Steam's GetPlayerBans needs a registered API key, unlike AntiVPN's
+// keyless ipinfo.app lookup, and that key must never ship inside every customer's FXServer.
+export async function handleCheckSteamBan(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = checkSteamBanSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+  if (!STEAM_API_KEY) return { ok: true, data: { vacBanned: false } };
+
+  try {
+    const response = await fetch(
+      `https://api.steampowered.com/ISteamUser/GetPlayerBans/v1/?key=${STEAM_API_KEY}&steamids=${parsed.data.steamId64}`,
+    );
+    if (!response.ok) return { ok: true, data: { vacBanned: false } };
+    const body = (await response.json()) as { players?: Array<{ VACBanned?: boolean }> };
+    return { ok: true, data: { vacBanned: body.players?.[0]?.VACBanned === true } };
+  } catch {
+    // A down/slow Steam API must never become a connection outage - fail open to "not banned",
+    // same direction server.lua's own hasActiveSteamBan already fails on any doubt.
+    return { ok: true, data: { vacBanned: false } };
+  }
+}
+
+const getBanEvidenceSchema = z.object({
+  banId: z.string().min(1).max(128).regex(/^[A-Za-z0-9_-]+$/),
+}).strict();
+
+// On-demand by banId rather than threaded through the periodically-refreshed getBans snapshot /
+// bannedIdentifiers cache: a screenshot is only ever needed the moment a banned identity actually
+// tries to reconnect, so fetching it here is far cheaper than carrying image-adjacent data through
+// a cache that refreshes for every ban regardless of whether anyone ever retries.
+export async function handleGetBanEvidence(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = getBanEvidenceSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+
+  const ban = await db.ban.findUnique({ where: { id: parsed.data.banId } });
+  if (!ban || ban.licenseId !== license.id || ban.revokedAt !== null || !ban.evidenceUrl) {
+    return { ok: false, error: "not_found" };
+  }
+
+  // Same extraction as handleUnban above - don't reinvent it.
+  const match = /\/api\/licenses\/[^/]+\/evidence\/([^/?#]+)$/.exec(ban.evidenceUrl);
+  const captureId = match?.[1] ? decodeURIComponent(match[1]) : null;
+  if (!captureId || !EVIDENCE_CAPTURE_ID_REGEX.test(captureId)) {
+    return { ok: false, error: "not_found" };
+  }
+
+  const bytes = await readEvidenceFile(license.id, captureId, "screenshot.webp");
+  if (!bytes) return { ok: false, error: "not_found" };
+
+  return { ok: true, data: { imageBase64: bytes.toString("base64") } };
 }
 
 const logEntrySchema = z.object({

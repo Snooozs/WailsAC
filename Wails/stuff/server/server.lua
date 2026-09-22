@@ -1020,6 +1020,8 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
         AntiVPN = true,
         AntiXSSInjections = true,
         AntiConnectionDupe = true,
+        AntiSteamBan = true,
+        AntiNewDiscordAccount = true,
         RequireDiscord = true,
         RequireAlphanumericName = true,
         EnableAntiBackdoors = true,
@@ -8730,22 +8732,32 @@ AddEventHandler('onResourceStop', WailsSessionSecurityPrivate.noteResourceLifecy
 -- detectionType category, banId and appealDiscordUrl (see refreshBanList/reportAndBanPlayer). No
 -- evidence screenshot: Ban.evidenceUrl is a Panel route gated behind an authenticated dashboard
 -- session (see routes/evidence.ts), so an anonymous FiveM client can never load it as an image.
-local function buildBanCardPayload(category, ban)
+local function buildBanCardPayload(category, ban, evidenceImageBase64)
     local body = {
         {
             type = 'TextBlock',
-            text = 'You are banned from this server',
+            text = 'Banned by Wails',
             weight = 'Bolder',
             size = 'Large',
             wrap = true,
             color = 'Attention',
         },
-        {
-            type = 'TextBlock',
-            text = 'Reason category: ' .. tostring(category),
-            wrap = true,
-            spacing = 'Medium',
-        },
+    }
+
+    if type(evidenceImageBase64) == 'string' and evidenceImageBase64 ~= '' then
+        body[#body + 1] = {
+            type = 'Image',
+            url = 'data:image/webp;base64,' .. evidenceImageBase64,
+            size = 'Medium',
+            horizontalAlignment = 'Center',
+        }
+    end
+
+    body[#body + 1] = {
+        type = 'TextBlock',
+        text = 'Detected: ' .. tostring(category),
+        wrap = true,
+        spacing = 'Medium',
     }
 
     local actions = {}
@@ -8788,7 +8800,7 @@ local function buildBanCardPayload(category, ban)
         ['$schema'] = 'http://adaptivecards.io/schemas/adaptive-card.json',
         version = '1.5',
         body = body,
-        fallbackText = ('You are banned from this server. Reason category: %s'):format(tostring(category)),
+        fallbackText = ('Banned by Wails. Detected: %s'):format(tostring(category)),
     }
 
     if #actions > 0 then
@@ -8941,6 +8953,43 @@ function WailsSessionSecurityPrivate.connectionUsesVpn(src, deferrals)
     return Citizen.Await(result) == true
 end
 
+-- Discord snowflakes encode their creation timestamp in the high bits (pure arithmetic, no API
+-- call). A weak signal alone -- kept as a soft, tunable threshold rather than anything stronger.
+-- No-op (false) with no discord: identifier, a malformed value, or anything that doesn't parse as
+-- a real Lua integer (fails closed to "don't block" on doubt, never the other direction).
+function WailsSessionSecurityPrivate.discordAccountTooNew(src, thresholdMs)
+    local raw = GetPlayerIdentifierByType(src, 'discord')
+    if type(raw) ~= 'string' or raw == '' then return false end
+    local idStr = raw:match('^discord:(%d+)$') or (raw:match('^%d+$') and raw) or nil
+    if not idStr then return false end
+    local id = tonumber(idStr)
+    if type(id) ~= 'number' or math.type(id) ~= 'integer' then return false end
+    local DISCORD_EPOCH_MS = 1420070400000 -- 2015-01-01T00:00:00.000Z
+    local createdAtMs = (id >> 22) + DISCORD_EPOCH_MS
+    return (os.time() * 1000 - createdAtMs) < thresholdMs
+end
+
+-- Steam's GetPlayerBans needs a registered API key, unlike AntiVPN's keyless ipinfo.app lookup --
+-- that key lives in ingress-api's environment, never in the distributed resource, so this round-
+-- trips through the same authenticated ingress session as getBans/heartbeat/etc. Fails closed to
+-- "not banned" on any missing identifier, malformed value, timeout, or ingress error -- a down
+-- Steam API must never become a server-wide connection outage.
+function WailsSessionSecurityPrivate.hasActiveSteamBan(src)
+    local raw = GetPlayerIdentifierByType(src, 'steam')
+    if type(raw) ~= 'string' or raw == '' then return false end
+    local hex = raw:match('^steam:(%x+)$') or (raw:match('^%x+$') and raw) or nil
+    if not hex then return false end
+    local steamId64 = tonumber(hex, 16)
+    if type(steamId64) ~= 'number' or math.type(steamId64) ~= 'integer' then return false end
+
+    local result = callIngress(function(requestId)
+        ingress():wailsCheckSteamBan(('%d'):format(steamId64), requestId)
+    end, 4000)
+
+    return type(result) == 'table' and result.ok == true
+        and type(result.data) == 'table' and result.data.vacBanned == true
+end
+
 AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
     local src = source
     deferrals.defer()
@@ -8975,6 +9024,18 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
             and WailsSessionSecurityPrivate.connectionUsesVpn(src, deferrals)
         then
             WailsSessionSecurityPrivate.connectionPolicyReject(deferrals, src, name, 'VPN or proxy connections are not allowed on this server.')
+            return
+        end
+        if Wails.RuntimeSettings.AntiSteamBan == true
+            and WailsSessionSecurityPrivate.hasActiveSteamBan(src)
+        then
+            WailsSessionSecurityPrivate.connectionPolicyReject(deferrals, src, name, 'Your Steam account has an active VAC ban.')
+            return
+        end
+        if Wails.RuntimeSettings.AntiNewDiscordAccount == true
+            and WailsSessionSecurityPrivate.discordAccountTooNew(src, 86400000) -- 24h
+        then
+            WailsSessionSecurityPrivate.connectionPolicyReject(deferrals, src, name, 'Your Discord account is too new to join this server.')
             return
         end
         if Wails.RuntimeSettings.RequireDiscord == true
@@ -9018,7 +9079,26 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
             -- player; ingress attaches the complete current set to this already-active ban.
             Wails.SyncPlayerIdentifiers(src, false)
 
-            local cardOk, card = pcall(buildBanCardPayload, category, type(ban) == 'table' and ban or nil)
+            -- Best-effort: a failed/slow/missing evidence fetch must never delay or block the
+            -- rejection itself (callIngress already fails closed to {ok=false} on timeout; pcall
+            -- guards against ingress() erroring before the resource has finished booting).
+            local evidenceImage = nil
+            if type(ban) == 'table' and ban.banId then
+                local evidenceOk, evidenceResult = pcall(function()
+                    return callIngress(function(requestId)
+                        ingress():wailsGetBanEvidence(tostring(ban.banId), requestId)
+                    end, 3500)
+                end)
+                if evidenceOk and type(evidenceResult) == 'table' and evidenceResult.ok == true
+                    and type(evidenceResult.data) == 'table'
+                    and type(evidenceResult.data.imageBase64) == 'string'
+                    and evidenceResult.data.imageBase64 ~= ''
+                then
+                    evidenceImage = evidenceResult.data.imageBase64
+                end
+            end
+
+            local cardOk, card = pcall(buildBanCardPayload, category, type(ban) == 'table' and ban or nil, evidenceImage)
             if cardOk then
                 local encodeOk, cardJson = pcall(json.encode, card)
                 if encodeOk then

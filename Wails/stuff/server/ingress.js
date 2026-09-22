@@ -143,6 +143,8 @@ const RUNTIME_BOOLEAN_SETTING_KEYS = new Set([
     'AntiVPN',
     'AntiXSSInjections',
     'AntiConnectionDupe',
+    'AntiSteamBan',
+    'AntiNewDiscordAccount',
     'RequireDiscord',
     'RequireAlphanumericName',
     'EnableAntiBackdoors',
@@ -2905,6 +2907,17 @@ registerPrivateExport('wailsFetchBans', (requestId) =>
 );
 registerPrivateExport('wailsGetPolicy', (requestId) =>
     deliver(requestId, withTimeout(send('getPolicy'), 10000, 'getPolicy'))
+);
+// AntiSteamBan: the Steam Web API key lives in ingress-api's environment, never in this
+// distributed resource, so the check round-trips through the same authenticated session as
+// everything else here instead of calling Steam directly from Lua.
+registerPrivateExport('wailsCheckSteamBan', (steamId64, requestId) =>
+    deliver(requestId, withTimeout(send('checkSteamBan', { steamId64 }), 4000, 'checkSteamBan'))
+);
+// Ban-screen evidence screenshot, fetched on demand only when a banned identity actually tries to
+// reconnect (see server.lua's ban-check loop) - never bulk-fetched with the ban list itself.
+registerPrivateExport('wailsGetBanEvidence', (banId, requestId) =>
+    deliver(requestId, withTimeout(send('getBanEvidence', { banId }), 4000, 'getBanEvidence'))
 );
 registerPrivateExport('wailsReportLogs', (logsJson, requestId) =>
     deliver(requestId, withTimeout(send('logs', { logs: JSON.parse(logsJson) }), 10000, 'logs'))

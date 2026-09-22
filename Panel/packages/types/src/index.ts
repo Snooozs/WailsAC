@@ -744,6 +744,17 @@ export type RuntimeLicenseSettings = {
   AntiVPN: boolean;
   AntiXSSInjections: boolean;
   AntiConnectionDupe: boolean;
+  /** Blocks the connection if the account's Steam identifier has an active VAC ban (checked via
+   * Steam's public GetPlayerBans API from ingress-api, never from the distributed resource itself -
+   * the Steam Web API key must not ship inside every customer's FXServer). No-op when the connecting
+   * client has no `steam:` identifier at all (direct Rockstar launcher, Epic, etc.) - absence of
+   * Steam is not evidence of anything. */
+  AntiSteamBan: boolean;
+  /** Blocks the connection if the `discord:` identifier's account-creation timestamp (decoded from
+   * the Discord snowflake, pure arithmetic, no API call) is within the last 24h. A weak signal alone
+   * - kept as a soft, tunable threshold rather than anything stronger. No-op with no `discord:`
+   * identifier present. */
+  AntiNewDiscordAccount: boolean;
   RequireDiscord: boolean;
   RequireAlphanumericName: boolean;
   EnableAntiBackdoors: boolean;
@@ -794,9 +805,11 @@ export const RUNTIME_LICENSE_SETTINGS_DEFAULTS: Readonly<RuntimeLicenseSettings>
   LogConnectionsToConsole: true,
   LogOnConnect: true,
   LogOnDisconnect: true,
-  AntiVPN: false,
+  AntiVPN: true,
   AntiXSSInjections: true,
   AntiConnectionDupe: true,
+  AntiSteamBan: false,
+  AntiNewDiscordAccount: false,
   RequireDiscord: false,
   RequireAlphanumericName: false,
   EnableAntiBackdoors: true,

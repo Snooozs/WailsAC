@@ -26,4 +26,11 @@ export const MESSAGE_WORK_RATE_LIMITS = {
   // The local FXServer spool holds 205 captures, so 240/min drains a full outage backlog plus
   // retries without forcing a reconnect while remaining far below the generic evidence burst.
   evidenceUpload: { capacity: 240, windowMs: 60_000 },
+  // One external Steam API call per connecting player with a steam: identifier. Generous enough
+  // for normal join traffic, bounded so a repeatedly-reconnecting banned player can't turn this
+  // into an unlimited external-API-call path.
+  checkSteamBan: { capacity: 30, windowMs: 60_000 },
+  // Only reachable when bannedIdentifiers already matched - i.e. only a banned identity retrying
+  // reconnects can trigger this at all. Bounded so that retry loop can't hammer the evidence store.
+  getBanEvidence: { capacity: 20, windowMs: 60_000 },
 } as const;
