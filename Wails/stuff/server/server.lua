@@ -13449,8 +13449,10 @@ local function handleSecureDetectionReport(src, body)
     -- Matched by reason text, not a dedicated detectionType: 'NoClip' already covers a dozen other
     -- client-side legacy signatures that are not corroborated this way, same precedent as
     -- arbitrateWeaponInventoryReport matching one specific reason shape under 'AntiWeaponSpawner'.
+    -- The exact 'Legacy NoClip' prefix keeps this from also swallowing the vehicle sibling branch
+    -- right below, whose reason text shares the same 'frozen height-above-ground' suffix.
     if detectionType == 'NoClip' and type(reason) == 'string'
-        and reason:find('frozen height-above-ground', 1, true)
+        and reason:find('Legacy NoClip frozen height-above-ground', 1, true)
     then
         local corroborated = false
         local observedDz = nil
@@ -13471,6 +13473,46 @@ local function handleSecureDetectionReport(src, body)
             logPlayerDev(
                 src,
                 ('client NoClip height-freeze candidate without OneSync corroboration (dz %s): %s'):format(
+                    tostring(observedDz),
+                    WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
+                )
+            )
+            acknowledgeDurableDetectionReport(src, reportId)
+            return
+        end
+        reason = ('%s (server-observed dz %.2f)'):format(reason, observedDz)
+    end
+
+    -- Vehicle mirror of the frozen-height corroboration above (client.lua's vehicle-noclip
+    -- sampler's 'vehicle-height-freeze' strike): same idea, but the "before"/"after" Z must come
+    -- from the occupied vehicle's own OneSync position, not the ped's - readTrustedPlayerState
+    -- already exposes this via current.vehicle.position for the existing vehicle-noclip lane, so
+    -- reusing the ped's position here would silently corroborate against the wrong entity.
+    if detectionType == 'NoClip' and type(reason) == 'string'
+        and reason:find('Occupied vehicle frozen height-above-ground', 1, true)
+    then
+        local corroborated = false
+        local observedDz = nil
+        local cached = WailsSessionSecurityPrivate.trustedMovement[src]
+        if type(cached) == 'table' and cached.status == 'IN_VEHICLE'
+            and type(cached.vehicle) == 'table' and type(cached.vehicle.position) == 'table'
+            and type(cached.vehicle.position.z) == 'number'
+            and cached.connectionEpoch == WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
+            and type(cached.sampledAt) == 'number'
+            and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), cached.sampledAt) <= 6000
+        then
+            local fresh = WailsSessionSecurityPrivate.trustedGetTrustedPlayerState(src)
+            if fresh and fresh.status == 'IN_VEHICLE' and type(fresh.vehicle) == 'table'
+                and type(fresh.vehicle.position) == 'table' and type(fresh.vehicle.position.z) == 'number'
+            then
+                observedDz = fresh.vehicle.position.z - cached.vehicle.position.z
+                corroborated = math.abs(observedDz) > 1.0
+            end
+        end
+        if not corroborated then
+            logPlayerDev(
+                src,
+                ('client NoClip vehicle-height-freeze candidate without OneSync corroboration (dz %s): %s'):format(
                     tostring(observedDz),
                     WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
                 )

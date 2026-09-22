@@ -11486,6 +11486,8 @@ end)
             lastVehicleColour = nil,
             vehicleColourChanges = 0,
             vehicleColourWindowAt = 0,
+            vehicleHeightFreezeValue = nil,
+            vehicleHeightFreezeZ = nil,
             lastArmourValue = nil,
             lastAmmoTotal = nil,
             lastOnFootCoords = nil,
@@ -13028,6 +13030,8 @@ end)
         state.lastVehicleColour = nil
         state.vehicleColourChanges = 0
         state.vehicleColourWindowAt = 0
+        state.vehicleHeightFreezeValue = nil
+        state.vehicleHeightFreezeZ = nil
         state.lastArmourValue = nil
         state.lastAmmoTotal = nil
         state.lastOnFootCoords = nil
@@ -16566,6 +16570,37 @@ end)
                                     )
                                 end
 
+                                -- Vehicle mirror of the ped 'height-freeze' signature (client.lua's
+                                -- legacyNc worker): the vehicle-noclip check above only catches a
+                                -- native that disagrees with displacement. A native hooked/stubbed to
+                                -- just keep returning its last (or a fixed 0.00) value defeats that
+                                -- comparison outright without needing to also fake this one. Same
+                                -- idea as the ped check, applied to the vehicle entity: the native
+                                -- stops moving while the vehicle's actual world Z keeps moving away
+                                -- from where it last changed.
+                                if enabled('NoClip') and driver and not hasGrant('vehicle') and vehicleCoords then
+                                    local vehicleHeight = native('GetEntityHeightAboveGround', 0.0, vehicle)
+                                    if state.vehicleHeightFreezeValue == nil
+                                        or Trusted.math.abs(vehicleHeight - state.vehicleHeightFreezeValue) >= 0.05
+                                    then
+                                        state.vehicleHeightFreezeValue = vehicleHeight
+                                        state.vehicleHeightFreezeZ = vehicleCoords.z
+                                    elseif state.vehicleHeightFreezeZ
+                                        and Trusted.math.abs(vehicleCoords.z - state.vehicleHeightFreezeZ) > 1.0
+                                    then
+                                        confirm(
+                                            'NoClip', 'vehicle-height-freeze', 3, 10000,
+                                            Trusted.string.format(
+                                                'Occupied vehicle frozen height-above-ground (value %.3f, dz %.3f)',
+                                                vehicleHeight, vehicleCoords.z - state.vehicleHeightFreezeZ
+                                            ), 'vehicle'
+                                        )
+                                    end
+                                else
+                                    state.vehicleHeightFreezeValue = nil
+                                    state.vehicleHeightFreezeZ = nil
+                                end
+
                                 if enabled('AntiVehicleFuel') and driver and not hasGrant('vehicle') then
                                     local fuel = native('GetVehicleFuelLevel', -1.0, vehicle)
                                     -- Servers running a statebag fuel script never write this native
@@ -16650,6 +16685,8 @@ end)
                             state.lastVehicleColour = nil
                             state.vehicleColourChanges = 0
                             state.vehicleColourWindowAt = detectionNow
+                            state.vehicleHeightFreezeValue = nil
+                            state.vehicleHeightFreezeZ = nil
                         end
 
                         if enabled('AntiVehiclePlateChanger') then
@@ -16678,6 +16715,8 @@ end)
                         state.lastVehicle = 0
                         state.lastVehicleCoords = nil
                         state.lastVehiclePlate = nil
+                        state.vehicleHeightFreezeValue = nil
+                        state.vehicleHeightFreezeZ = nil
                     end
 
                     if enabled('Magneto') or enabled('AntiAttachVehicles')

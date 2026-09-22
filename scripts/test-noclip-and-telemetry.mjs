@@ -208,13 +208,13 @@ assert.match(
 
 assert.match(
   server,
-  /if detectionType == 'NoClip' and type\(reason\) == 'string'\s*and reason:find\('frozen height-above-ground', 1, true\)\s*then/,
-  "the server must single out the frozen-height reason specifically, not corroborate every 'NoClip' report - the other legacy NoClip signatures are unaffected by this gate",
+  /if detectionType == 'NoClip' and type\(reason\) == 'string'\s*and reason:find\('Legacy NoClip frozen height-above-ground', 1, true\)\s*then/,
+  "the server must single out the ped frozen-height reason specifically (by its exact 'Legacy NoClip' prefix), not corroborate every 'NoClip' report or the vehicle sibling below - the other legacy NoClip signatures are unaffected by this gate",
 );
 const heightFreezeCorroboration = extract(
   server,
   "if detectionType == 'NoClip' and type(reason) == 'string'",
-  "\n    end\n\n    -- AntiCheatTamper returned",
+  "\n    end\n\n    -- Vehicle mirror of the frozen-height corroboration above",
   "frozen-height corroboration branch",
 );
 assert.match(
@@ -257,6 +257,103 @@ assert.match(
   server,
   /local trustedGetTrustedPlayerState = readTrustedPlayerState[\s\S]{0,300}WailsSessionSecurityPrivate\.trustedGetTrustedPlayerState = trustedGetTrustedPlayerState/,
   "trustedGetTrustedPlayerState must be exposed by reference too, using the trusted alias (not the public, later-frozen Wails.GetTrustedPlayerState slot) for the fresh 'after' read",
+);
+
+// ---- Idea 6: vehicle mirror of the frozen-height signature ---------------------------------------
+// Same hook-defeats-a-single-comparison problem as Idea 5, but for the occupied vehicle: the
+// existing vehicle-noclip check only catches a native that disagrees with one-tick displacement,
+// so a native frozen at its last (or a fixed 0.00) reading defeats it without lying about anything
+// else.
+assert.match(
+  client,
+  /if state\.vehicleHeightFreezeValue == nil\s*or Trusted\.math\.abs\(vehicleHeight - state\.vehicleHeightFreezeValue\) >= 0\.05\s*then\s*state\.vehicleHeightFreezeValue = vehicleHeight\s*state\.vehicleHeightFreezeZ = vehicleCoords\.z/,
+  "the vehicle frozen-height baseline must only move while the native's own reading actually changes, same rule as the ped version",
+);
+assert.match(
+  client,
+  /elseif state\.vehicleHeightFreezeZ\s*and Trusted\.math\.abs\(vehicleCoords\.z - state\.vehicleHeightFreezeZ\) > 1\.0\s*then\s*confirm\(\s*'NoClip', 'vehicle-height-freeze', 3, 10000,/,
+  "the vehicle strike must require the vehicle's real Z to have moved more than 1m away from the frozen native reading, gated through confirm() (bypass/grant-aware) like every other vehicle check in this sampler",
+);
+assert.match(
+  client,
+  /if enabled\('NoClip'\) and driver and not hasGrant\('vehicle'\) and vehicleCoords then[\s\S]{0,80}local vehicleHeight = native\('GetEntityHeightAboveGround', 0\.0, vehicle\)/,
+  "the vehicle check must require the driver's seat, an open 'vehicle' grant check and a valid coordinate read before ever sampling the native, same guard shape as its vehicle-noclip sibling",
+);
+assert.match(
+  client,
+  /else\s*state\.vehicleHeightFreezeValue = nil\s*state\.vehicleHeightFreezeZ = nil\s*end\s*\n\s*if enabled\('AntiVehicleFuel'\)/,
+  "leaving the guarded state (no driver seat, an active grant, or a failed coordinate read) must drop the baseline instead of letting it carry across",
+);
+// The baseline must also be dropped on every path that already resets the sibling vehicle-tracking
+// fields (lastVehicleEngineHealth/lastVehicleColour): a vehicle swap, leaving the vehicle entirely,
+// and the ped-generation reset. Three distinct reset sites, one assertion each - this is exactly the
+// kind of state-carry-across-a-reset mistake AGENTS.md's "Fünf bestätigte Fallen" warns about.
+assert.match(
+  client,
+  /state\.vehicleColourWindowAt = detectionNow\s*state\.vehicleHeightFreezeValue = nil\s*state\.vehicleHeightFreezeZ = nil\s*end/,
+  "a vehicle swap (vehicle ~= previousVehicle) must drop the vehicle frozen-height baseline, like the engine-health/colour tracking it sits next to",
+);
+assert.match(
+  client,
+  /state\.lastVehiclePlate = nil\s*state\.vehicleHeightFreezeValue = nil\s*state\.vehicleHeightFreezeZ = nil\s*end/,
+  "leaving the vehicle entirely must drop the vehicle frozen-height baseline",
+);
+assert.match(
+  client,
+  /state\.vehicleColourWindowAt = 0\s*state\.vehicleHeightFreezeValue = nil\s*state\.vehicleHeightFreezeZ = nil\s*state\.lastArmourValue = nil/,
+  "the ped-generation reset path must also drop the vehicle frozen-height baseline, or it survives a character switch into a different vehicle context",
+);
+
+assert.match(
+  server,
+  /if detectionType == 'NoClip' and type\(reason\) == 'string'\s*and reason:find\('Occupied vehicle frozen height-above-ground', 1, true\)\s*then/,
+  "the server must single out the vehicle frozen-height reason specifically, by its exact 'Occupied vehicle' prefix",
+);
+const vehicleHeightFreezeCorroboration = extract(
+  server,
+  "-- Vehicle mirror of the frozen-height corroboration above",
+  "\n    end\n\n    -- AntiCheatTamper returned",
+  "vehicle frozen-height corroboration branch",
+);
+assert.match(
+  vehicleHeightFreezeCorroboration,
+  /cached\.status == 'IN_VEHICLE'[\s\S]{0,200}cached\.vehicle\.position\.z/,
+  "the cached snapshot must actually be an IN_VEHICLE sample with a known vehicle position before it can corroborate anything",
+);
+assert.match(
+  vehicleHeightFreezeCorroboration,
+  /fresh\.status == 'IN_VEHICLE'[\s\S]{0,200}fresh\.vehicle\.position\.z/,
+  "the fresh read must also be IN_VEHICLE with a known vehicle position - a player who has since exited the vehicle cannot corroborate a vehicle-height claim",
+);
+assert.match(
+  vehicleHeightFreezeCorroboration,
+  /observedDz = fresh\.vehicle\.position\.z - cached\.vehicle\.position\.z\s*corroborated = math\.abs\(observedDz\) > 1\.0/,
+  "corroboration must compare the vehicle's own OneSync Z (cached-then-fresh), not the ped's - the ped can sit still inside a vehicle whose own Z is moving, and vice versa while jumping out",
+);
+assert.match(
+  vehicleHeightFreezeCorroboration,
+  /cached\.connectionEpoch == WailsSessionSecurityPrivate\.ensureConnectionEpoch\(src\)/,
+  "a cached sample from a previous connection must never corroborate a report from a new one, same as the ped branch",
+);
+assert.match(
+  vehicleHeightFreezeCorroboration,
+  /WailsSessionSecurityPrivate\.timerElapsed\(GetGameTimer\(\), cached\.sampledAt\) <= 6000/,
+  "a stale cached sample must not corroborate, same freshness bound as the ped branch",
+);
+assert.match(
+  vehicleHeightFreezeCorroboration,
+  /if not corroborated then\s*logPlayerDev\(/,
+  "an uncorroborated vehicle candidate must be dev-logged, same as every other corroborated branch here",
+);
+assert.match(
+  vehicleHeightFreezeCorroboration,
+  /acknowledgeDurableDetectionReport\(src, reportId\)\s*return\s*end/,
+  "an uncorroborated vehicle candidate must ACK and return before the generic reportAndBanPlayer fallthrough, never ban on the client's word alone",
+);
+assert.doesNotMatch(
+  vehicleHeightFreezeCorroboration.split("if not corroborated then")[0],
+  /reportAndBanPlayer|ban\(/,
+  "the vehicle branch must not be able to ban before its own corroboration check has run",
 );
 
 // ---- Behavioural test: observeTelemetryDivergence in a real Lua VM ------------------------------
