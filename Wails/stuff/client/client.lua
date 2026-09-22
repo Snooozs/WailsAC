@@ -11486,6 +11486,8 @@ end)
             lastVehicleColour = nil,
             vehicleColourChanges = 0,
             vehicleColourWindowAt = 0,
+            vehicleHeightFreezeValue = nil,
+            vehicleHeightFreezeZ = nil,
             lastArmourValue = nil,
             lastAmmoTotal = nil,
             lastOnFootCoords = nil,
@@ -13028,6 +13030,8 @@ end)
         state.lastVehicleColour = nil
         state.vehicleColourChanges = 0
         state.vehicleColourWindowAt = 0
+        state.vehicleHeightFreezeValue = nil
+        state.vehicleHeightFreezeZ = nil
         state.lastArmourValue = nil
         state.lastAmmoTotal = nil
         state.lastOnFootCoords = nil
@@ -16566,6 +16570,37 @@ end)
                                     )
                                 end
 
+                                -- Vehicle mirror of the ped 'height-freeze' signature (client.lua's
+                                -- legacyNc worker): the vehicle-noclip check above only catches a
+                                -- native that disagrees with displacement. A native hooked/stubbed to
+                                -- just keep returning its last (or a fixed 0.00) value defeats that
+                                -- comparison outright without needing to also fake this one. Same
+                                -- idea as the ped check, applied to the vehicle entity: the native
+                                -- stops moving while the vehicle's actual world Z keeps moving away
+                                -- from where it last changed.
+                                if enabled('NoClip') and driver and not hasGrant('vehicle') and vehicleCoords then
+                                    local vehicleHeight = native('GetEntityHeightAboveGround', 0.0, vehicle)
+                                    if state.vehicleHeightFreezeValue == nil
+                                        or Trusted.math.abs(vehicleHeight - state.vehicleHeightFreezeValue) >= 0.05
+                                    then
+                                        state.vehicleHeightFreezeValue = vehicleHeight
+                                        state.vehicleHeightFreezeZ = vehicleCoords.z
+                                    elseif state.vehicleHeightFreezeZ
+                                        and Trusted.math.abs(vehicleCoords.z - state.vehicleHeightFreezeZ) > 1.0
+                                    then
+                                        confirm(
+                                            'NoClip', 'vehicle-height-freeze', 3, 10000,
+                                            Trusted.string.format(
+                                                'Occupied vehicle frozen height-above-ground (value %.3f, dz %.3f)',
+                                                vehicleHeight, vehicleCoords.z - state.vehicleHeightFreezeZ
+                                            ), 'vehicle'
+                                        )
+                                    end
+                                else
+                                    state.vehicleHeightFreezeValue = nil
+                                    state.vehicleHeightFreezeZ = nil
+                                end
+
                                 if enabled('AntiVehicleFuel') and driver and not hasGrant('vehicle') then
                                     local fuel = native('GetVehicleFuelLevel', -1.0, vehicle)
                                     -- Servers running a statebag fuel script never write this native
@@ -16650,6 +16685,8 @@ end)
                             state.lastVehicleColour = nil
                             state.vehicleColourChanges = 0
                             state.vehicleColourWindowAt = detectionNow
+                            state.vehicleHeightFreezeValue = nil
+                            state.vehicleHeightFreezeZ = nil
                         end
 
                         if enabled('AntiVehiclePlateChanger') then
@@ -16678,6 +16715,8 @@ end)
                         state.lastVehicle = 0
                         state.lastVehicleCoords = nil
                         state.lastVehiclePlate = nil
+                        state.vehicleHeightFreezeValue = nil
+                        state.vehicleHeightFreezeZ = nil
                     end
 
                     if enabled('Magneto') or enabled('AntiAttachVehicles')
@@ -17520,6 +17559,8 @@ end, 'noClipV1V15')
         ped = 0,
         wasInVehicle = false,
         lastSampleAt = 0,
+        heightFreezeValue = nil,
+        heightFreezeZ = nil,
     }
 
     local function legacyNcEnabled()
@@ -17579,6 +17620,8 @@ end, 'noClipV1V15')
         legacyNc.ped = 0
         legacyNc.wasInVehicle = false
         legacyNc.lastSampleAt = 0
+        legacyNc.heightFreezeValue = nil
+        legacyNc.heightFreezeZ = nil
     end
 
     local function legitimateLegacyMovement(ped)
@@ -17833,6 +17876,43 @@ end, 'noClipV1V15')
                                 )
                             )
                         end
+                    end
+
+                    -- Frozen-height signature: height-bypass above only catches a native that
+                    -- disagrees with a raycast. A native that is hooked/stubbed to just keep
+                    -- returning its last (or a fixed 0.00) value defeats that comparison outright,
+                    -- since heightDifference then tracks the raycast's OWN drift, not the hook. This
+                    -- catches the hook directly instead: the native stops moving while the ped's
+                    -- actual world Z keeps moving away from where the native last changed. Same
+                    -- exemption set as height-bypass, plus water/swimming, which legitimately hold a
+                    -- near-static height-above-ground reading.
+                    local waterExempt = legacyNcNative('IsPedSwimming', false, ped)
+                        or legacyNcNative('IsPedSwimmingUnderWater', false, ped)
+                        or legacyNcNative('IsEntityInWater', false, ped)
+                    if not inVehicle and not dead and not onVehicle and not jumping and not climbing
+                        and not falling and not ragdoll and not waterExempt
+                    then
+                        if legacyNc.heightFreezeValue == nil
+                            or Trusted.math.abs(height - legacyNc.heightFreezeValue) >= 0.05
+                        then
+                            legacyNc.heightFreezeValue = height
+                            legacyNc.heightFreezeZ = coords.z
+                        elseif legacyNc.heightFreezeZ
+                            and Trusted.math.abs(coords.z - legacyNc.heightFreezeZ) > 1.0
+                        then
+                            legacyNcStrike(
+                                'height-freeze',
+                                3,
+                                LEGACY_NC_CONFIRM_WINDOW_MS,
+                                Trusted.string.format(
+                                    'Legacy NoClip frozen height-above-ground (value %.3f, dz %.3f)',
+                                    height, coords.z - legacyNc.heightFreezeZ
+                                )
+                            )
+                        end
+                    else
+                        legacyNc.heightFreezeValue = nil
+                        legacyNc.heightFreezeZ = nil
                     end
 
                     if inVehicle and vehicle == 0 and not legacyNcNative('GetPedConfigFlag', false, ped, 62, true) then

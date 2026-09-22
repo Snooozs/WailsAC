@@ -13440,6 +13440,89 @@ local function handleSecureDetectionReport(src, body)
         )
     end
 
+    -- Frozen-height NoClip candidate (client.lua's noClipLegacy 'height-freeze' strike): a hooked
+    -- GetEntityHeightAboveGround can lie about itself without ever touching replicated position,
+    -- so this cannot be trusted on the client's word alone. Corroborate against the server's own
+    -- OneSync Z before it can persist a ban - same shape as AntiVehicleGodmode above. The
+    -- sampleMovement loop's last snapshot (WailsSessionSecurityPrivate.trustedMovement, exposed by
+    -- reference where that loop declares it) is the "before" point; a fresh read here is "after".
+    -- Matched by reason text, not a dedicated detectionType: 'NoClip' already covers a dozen other
+    -- client-side legacy signatures that are not corroborated this way, same precedent as
+    -- arbitrateWeaponInventoryReport matching one specific reason shape under 'AntiWeaponSpawner'.
+    -- The exact 'Legacy NoClip' prefix keeps this from also swallowing the vehicle sibling branch
+    -- right below, whose reason text shares the same 'frozen height-above-ground' suffix.
+    if detectionType == 'NoClip' and type(reason) == 'string'
+        and reason:find('Legacy NoClip frozen height-above-ground', 1, true)
+    then
+        local corroborated = false
+        local observedDz = nil
+        local cached = WailsSessionSecurityPrivate.trustedMovement[src]
+        if type(cached) == 'table' and type(cached.position) == 'table'
+            and type(cached.position.z) == 'number'
+            and cached.connectionEpoch == WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
+            and type(cached.sampledAt) == 'number'
+            and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), cached.sampledAt) <= 6000
+        then
+            local fresh = WailsSessionSecurityPrivate.trustedGetTrustedPlayerState(src)
+            if fresh and type(fresh.position) == 'table' and type(fresh.position.z) == 'number' then
+                observedDz = fresh.position.z - cached.position.z
+                corroborated = math.abs(observedDz) > 1.0
+            end
+        end
+        if not corroborated then
+            logPlayerDev(
+                src,
+                ('client NoClip height-freeze candidate without OneSync corroboration (dz %s): %s'):format(
+                    tostring(observedDz),
+                    WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
+                )
+            )
+            acknowledgeDurableDetectionReport(src, reportId)
+            return
+        end
+        reason = ('%s (server-observed dz %.2f)'):format(reason, observedDz)
+    end
+
+    -- Vehicle mirror of the frozen-height corroboration above (client.lua's vehicle-noclip
+    -- sampler's 'vehicle-height-freeze' strike): same idea, but the "before"/"after" Z must come
+    -- from the occupied vehicle's own OneSync position, not the ped's - readTrustedPlayerState
+    -- already exposes this via current.vehicle.position for the existing vehicle-noclip lane, so
+    -- reusing the ped's position here would silently corroborate against the wrong entity.
+    if detectionType == 'NoClip' and type(reason) == 'string'
+        and reason:find('Occupied vehicle frozen height-above-ground', 1, true)
+    then
+        local corroborated = false
+        local observedDz = nil
+        local cached = WailsSessionSecurityPrivate.trustedMovement[src]
+        if type(cached) == 'table' and cached.status == 'IN_VEHICLE'
+            and type(cached.vehicle) == 'table' and type(cached.vehicle.position) == 'table'
+            and type(cached.vehicle.position.z) == 'number'
+            and cached.connectionEpoch == WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
+            and type(cached.sampledAt) == 'number'
+            and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), cached.sampledAt) <= 6000
+        then
+            local fresh = WailsSessionSecurityPrivate.trustedGetTrustedPlayerState(src)
+            if fresh and fresh.status == 'IN_VEHICLE' and type(fresh.vehicle) == 'table'
+                and type(fresh.vehicle.position) == 'table' and type(fresh.vehicle.position.z) == 'number'
+            then
+                observedDz = fresh.vehicle.position.z - cached.vehicle.position.z
+                corroborated = math.abs(observedDz) > 1.0
+            end
+        end
+        if not corroborated then
+            logPlayerDev(
+                src,
+                ('client NoClip vehicle-height-freeze candidate without OneSync corroboration (dz %s): %s'):format(
+                    tostring(observedDz),
+                    WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
+                )
+            )
+            acknowledgeDurableDetectionReport(src, reportId)
+            return
+        end
+        reason = ('%s (server-observed dz %.2f)'):format(reason, observedDz)
+    end
+
     -- AntiCheatTamper returned through the unconditional containment branch above. The shared
     -- self-protection set is admitted independently of customer policy; all other types need config.
     reportAndBanPlayer(
@@ -14828,6 +14911,10 @@ Wails.NativeWatch = Wails.NativeWatch or {}
 -- it so same-environment code cannot silently replace the trusted OneSync reader while keeping the
 -- public table identity unchanged.
 local trustedGetTrustedPlayerState = readTrustedPlayerState
+-- Exposed for handleSecureDetectionReport, defined earlier in this file and unable to see this
+-- local directly. Prefer this trusted alias over the public Wails.GetTrustedPlayerState slot for
+-- the same reason the periodic restore below exists: this reference cannot be replaced later.
+WailsSessionSecurityPrivate.trustedGetTrustedPlayerState = trustedGetTrustedPlayerState
 local trustedServerWailsTable = Wails
 local SERVER_WAILS_METATABLE_LOCK = 'Wails:server-locked'
 local serverWailsMetatable = {
@@ -16483,6 +16570,10 @@ end)
     local spoofedBulletChallengeSequences = {}
     local weaponHistory = {}
     local trustedMovement = {}
+    -- Exposed by reference so handleSecureDetectionReport (defined earlier in this file, before
+    -- this local exists) can read the last OneSync sample this loop already took, without
+    -- reimplementing its own polling. See the 'NoClip' + 'frozen height-above-ground' branch there.
+    WailsSessionSecurityPrivate.trustedMovement = trustedMovement
     local serverMovementStrikes = {}
     -- Deliberately not sharing serverMovementStrikes: several movement branches clear that whole
     -- player entry as a side effect of a clean or granted movement sample, which would silently
