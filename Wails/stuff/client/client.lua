@@ -9402,7 +9402,9 @@ if Trusted.registerInstalledActionExport then
     Trusted.InstalledSchedulerTamperNativeNames = {
         -- Tier "scheduler"
         CreateThread = true, CreateThreadNow = true,
-        -- Tier A: internal native-dispatch/marshalling primitives
+        -- Tier A: the Citizen table object itself, plus internal native-dispatch/marshalling
+        -- primitives
+        Citizen = true,
         InvokeNative = true, InvokeNative2 = true, SubmitBoundaryStart = true, SubmitBoundaryEnd = true,
         CanonicalizeRef = true, GetFunctionReference = true, InvokeFunctionReference = true,
         DuplicateFunctionReference = true, DeleteFunctionReference = true, Graph = true,

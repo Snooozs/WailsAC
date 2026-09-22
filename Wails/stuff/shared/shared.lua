@@ -33,6 +33,10 @@ local originalCreateThread = CreateThread
 local originalWait = Wait
 local originalCitizenCreateThreadNow = originalType(Citizen) == 'table' and Citizen.CreateThreadNow or nil
 local originalCitizenCreateThread = originalType(Citizen) == 'table' and Citizen.CreateThread or nil
+-- The Citizen table object itself, not one of its members: no legitimate script ever has a reason
+-- to reassign the global `Citizen` wholesale, unlike some of its individual members (Tier B below),
+-- so this is even less ambiguous than Tier A - see the watcher block at the end of this file.
+local originalCitizenTable = Citizen
 local originalGetConvar = GetConvar
 local originalPerformHttpRequest = PerformHttpRequest
 local originalGetNumResourceMetadata = GetNumResourceMetadata
@@ -1671,9 +1675,10 @@ if not isServer then
     -- Tier "scheduler": CreateThread/Citizen.CreateThread/Citizen.CreateThreadNow. Some
     -- frameworks/utilities legitimately wrap these (thread pools, promise/task-queue helpers).
     local SCHEDULER_HOOK_GUARD_ENABLED = false
-    -- Tier A: originalCitizenInternals above (InvokeNative and its neighbours) - internal
-    -- native-dispatch/marshalling primitives normal resource/framework code has no legitimate
-    -- reason to reassign. Lowest false-positive risk of the three tiers.
+    -- Tier A: the Citizen table object itself (originalCitizenTable - no legitimate script ever
+    -- reassigns it wholesale) plus originalCitizenInternals above (InvokeNative and its
+    -- neighbours) - internal native-dispatch/marshalling primitives normal resource/framework code
+    -- has no legitimate reason to reassign either. Lowest false-positive risk of the three tiers.
     local CITIZEN_INTERNALS_GUARD_ENABLED = false
     -- Tier B: Wait plus originalCitizenWrappedApi above. Occasionally wrapped by legitimate
     -- debounce/promise/logging utilities - needs live-server data before enabling.
@@ -1702,7 +1707,10 @@ if not isServer then
             return originalType(Citizen) == 'table' and originalRawget(Citizen, 'CreateThreadNow') or nil
         end)
     end
-    if CITIZEN_INTERNALS_GUARD_ENABLED then watchCitizenMembers(originalCitizenInternals) end
+    if CITIZEN_INTERNALS_GUARD_ENABLED then
+        watchGlobal('Citizen', originalCitizenTable, function() return _G.Citizen end)
+        watchCitizenMembers(originalCitizenInternals)
+    end
     if CITIZEN_WRAPPED_API_GUARD_ENABLED then
         watchGlobal('Wait', originalWait, function() return _G.Wait end)
         watchCitizenMembers(originalCitizenWrappedApi)
