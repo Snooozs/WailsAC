@@ -66,10 +66,16 @@ assert.match(server, /local descentVelocityInconclusive = descending and not fal
 assert.match(server, /current\.speed < 1\.5 and dz > 1\.5/);
 assert.match(server, /math\.min\(replicatedSpeed, 90\.0\) \* math\.min\(elapsed, 2\.0\) \+ 25\.0/);
 assert.match(server, /distance > teleportAllowedDistance/);
+assert.match(server, /local horizontalDistance = math\.sqrt\(dx \* dx \+ dy \* dy\)/);
 assert.match(
   server,
-  /distance > teleportAllowedDistance\s*and not \(fallVelocityObserved or descentVelocityInconclusive\)/,
-  "a confirmed or inconclusive descent must exclude the Teleport candidate, not just raise the SpeedHack ceiling",
+  /local descentIsFallShaped = fallVelocityObserved\s*or \(descentVelocityInconclusive\s*and math\.abs\(dz\) >= horizontalDistance\)/,
+  "the Teleport exemption for an inconclusive descent must require vertical dominance (a real fall drops at least as much as it moves sideways); a downward warp with a large horizontal component must NOT be waved through",
+);
+assert.match(
+  server,
+  /distance > teleportAllowedDistance\s*and not descentIsFallShaped/,
+  "the Teleport candidate is gated on the vertical-dominance-aware descentIsFallShaped, not the raw descent flags (which stay untouched for the SpeedHack ceiling and noclip clear)",
 );
 assert.match(
   server,
@@ -89,11 +95,19 @@ function movementFindings(sample) {
   );
   const descentClass = classifyVerticalDescent(sample);
   // GetEntitySpeed can still lag GetEntityCoords during a fall/dive, so replicatedSpeed alone is
-  // not trustworthy enough to bound the envelope - a confirmed or inconclusive descent is excluded
-  // outright instead of relying on the (possibly stale) speed clamp above.
-  if (sample.distance > teleportAllowedDistance && descentClass === "not-descending") {
+  // not trustworthy enough to bound the envelope - a confirmed fall is excluded outright. But an
+  // inconclusive descent only earns the exemption when the displacement is vertical-dominated
+  // (a real fall drops at least as much as it moves sideways). A downward warp with a large
+  // horizontal component is NOT fall-shaped and stays a teleport candidate (F1 fix). distance
+  // folds in dz, so horizontalDistance = sqrt(distance^2 - dz^2).
+  const horizontalDistance = Math.sqrt(Math.max(0, sample.distance * sample.distance - sample.dz * sample.dz));
+  const descentIsFallShaped = descentClass === "fall"
+    || (descentClass === "inconclusive-descent" && Math.abs(sample.dz) >= horizontalDistance);
+  if (sample.distance > teleportAllowedDistance && !descentIsFallShaped) {
     findings.push("teleport");
   }
+  // The SpeedHack ceiling deliberately still keys on the raw descent class (any descent raises it
+  // to 60), not descentIsFallShaped: narrowing it would drop the 60m/s ceiling on a forward glide.
   const speedCeiling = descentClass === "not-descending" ? 15 : 60;
   if (sample.speed > speedCeiling && movementRate > 12) findings.push("speed");
   const noClipEligible = sample.vehicleStateKnown === true && sample.stableOnFootMs >= 3000;
@@ -165,6 +179,27 @@ assert.equal(
   }).includes("teleport"),
   false,
   "an inconclusive descent with lagging replicated speed must not register as a teleport candidate",
+);
+// F1 fix: a downward WARP - large horizontal displacement, ends only slightly lower, replicated
+// speed ~0 (a warp produces no velocity) - is NOT vertical-dominated and must stay a teleport
+// candidate. Before the fix any dz < -1.5 exempted it, making downward teleports invisible to
+// every server movement lane.
+assert.equal(
+  movementFindings({
+    ...base, distance: 500, dz: -2, speed: 0, previousSpeed: 0,
+    verticalVelocity: 0, previousVerticalVelocity: 0,
+  }).includes("teleport"),
+  true,
+  "a downward warp with a large horizontal component must register as a teleport candidate",
+);
+// A genuinely vertical inconclusive descent (drop dominates horizontal) stays exempt.
+assert.equal(
+  movementFindings({
+    ...base, distance: 60, dz: -59, speed: 0.5, previousSpeed: 0.3,
+    verticalVelocity: 0, previousVerticalVelocity: 0,
+  }).includes("teleport"),
+  false,
+  "a vertical-dominated inconclusive descent must still be exempt from the teleport candidate",
 );
 // The same descent must not become a speed candidate either. Four consecutive samples confirm the
 // SpeedHack lane, and a parachute jump produces them in under five seconds, so the missing falling

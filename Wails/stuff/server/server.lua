@@ -17867,9 +17867,26 @@ end)
                                     50.0,
                                     math.min(replicatedSpeed, 90.0) * math.min(elapsed, 2.0) + 25.0
                                 )
+                                -- A real fall/descent is vertical-dominated; a warp-teleport that
+                                -- merely ends >1.5m lower is not. Only the vertical-dominated case
+                                -- earns the teleport exemption, so a large horizontal displacement
+                                -- with a small downward bias is no longer waved through (the former
+                                -- `not (... or descentVelocityInconclusive)` exempted ANY descent,
+                                -- which made a downward warp invisible to every movement lane).
+                                -- The shared descentVelocityInconclusive is intentionally left
+                                -- untouched for the speed ceiling and noclip clear below: narrowing
+                                -- it there would drop the 60m/s fall ceiling on a forward glide and
+                                -- false-ban it. Residual: a warp steeper than ~45deg down still
+                                -- exempts, but it can barely traverse horizontally, and an
+                                -- upward/level hop is still caught. horizontalDistance is derived
+                                -- from dx/dy (distance already folds in dz).
+                                local horizontalDistance = math.sqrt(dx * dx + dy * dy)
+                                local descentIsFallShaped = fallVelocityObserved
+                                    or (descentVelocityInconclusive
+                                        and math.abs(dz) >= horizontalDistance)
                                 local teleportCandidate = teleportActive
                                     and distance > teleportAllowedDistance
-                                    and not (fallVelocityObserved or descentVelocityInconclusive)
+                                    and not descentIsFallShaped
                                 -- Gravity inflates scalar speed with no hack involved: a falling ped
                                 -- keeps status ON_FOOT and reaches terminal velocity, so every sample
                                 -- of a parachute jump cleared the on-foot ceiling and the four strike
@@ -18649,9 +18666,20 @@ end)
             local targetPed = NetworkGetEntityFromNetworkId(data.hitGlobalId)
             local target = targetPed and targetPed ~= 0 and DoesEntityExist(targetPed)
                 and IsPedAPlayer(targetPed) and validPlayer(NetworkGetEntityOwner(targetPed)) or nil
+            -- The attacker fully controls data.hitGlobalId, so a cross-map spoofed damage event
+            -- could otherwise frame any target as invincible. Require the sender ped to be within a
+            -- generous weapon range of the target (both reads are server-authoritative). A failed
+            -- read counts as not-plausible and simply does not contribute: missing a far-sniper
+            -- godmode is the safe direction, false-banning an innocent target is not.
+            local plausibleHit = false
+            if target and senderPed and senderPed ~= 0 and DoesEntityExist(senderPed) then
+                local okS, sPos = pcall(GetEntityCoords, senderPed)
+                local okT, tPos = pcall(GetEntityCoords, targetPed)
+                plausibleHit = okS and okT and #(sPos - tPos) <= 250.0
+            end
             -- IsEntityDead is client-only (nil server-side). Server ped health is ~0-200 with
             -- 100 = dead (see readTrustedPlayerState), so alive is > 100, not > 0.
-            if target and target ~= sender and GetEntityHealth(targetPed) > 100
+            if target and target ~= sender and plausibleHit and GetEntityHealth(targetPed) > 100
                 and activeFor(target, 'Anti-Invincible V2')
                 and not WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
             then
@@ -18678,6 +18706,8 @@ end)
                         lastCounted = 0,
                         startedAt = GetGameTimer(),
                         count = 0,
+                        senders = {},
+                        senderCount = 0,
                     }
                     invincibleShots[target] = state
                 end
@@ -18706,10 +18736,22 @@ end)
                         if now < currentState.startedAt or now - currentState.startedAt > 8000 then
                             currentState.startedAt = now
                             currentState.count = 0
+                            currentState.senders = {}
+                            currentState.senderCount = 0
                         end
                         currentState.lastCounted = sequence
                         currentState.count = currentState.count + 1
-                        if currentState.count >= 4 then
+                        -- Require the no-damage observations to come from >= 2 distinct attackers
+                        -- before banning. A single griefer/spoofer - or a lone troll shooting a
+                        -- legitimately safezoned player - can no longer flag anyone; a real godmode
+                        -- cheater on a populated server is shot by many. `sender` is the outer
+                        -- handler's authenticated source, captured by this thread closure.
+                        currentState.senders = currentState.senders or {}
+                        if not currentState.senders[sender] then
+                            currentState.senders[sender] = true
+                            currentState.senderCount = (currentState.senderCount or 0) + 1
+                        end
+                        if currentState.count >= 4 and currentState.senderCount >= 2 then
                             invincibleShots[target] = nil
                             ban(
                                 target,
