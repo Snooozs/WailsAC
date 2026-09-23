@@ -35,7 +35,7 @@
       `evidenceHash` bleibt die Integritätsgrenze. Retention ist an den Ban gekoppelt (kein
       Zeitablauf), verwaiste Captures räumt ein stündlicher Sweep in `maintenance.ts`.
 
-- [ ] **Auto Clientloader auf einem echten FXServer verifizieren, bevor `AutoClientLoader` jemals
+- [x] (Owner: live verifiziert, 2026-09-23) **Auto Clientloader auf einem echten FXServer verifizieren, bevor `AutoClientLoader` jemals
       für eine Kundenlizenz eingeschaltet wird.** Das Feature ist ausschließlich statisch geprüft
       (Fixtures + Quell-Assertions); die folgenden Punkte lassen sich nicht anders klären. Testbasis:
       ein Server mit ESX **oder** QBCore, mindestens einem Escrow-Script und möglichst >100
@@ -85,7 +85,7 @@
       `Wails.Bypass`-ACE gibt es seit 2026-09-01 nicht mehr, sonst schlägt der eigene Anticheat
       korrekt zu. Plan: `docs/superpowers/plans/2026-08-26-fivem-test-mcp.md`.
 
-- [ ] **Offene Livetests vom 2026-08-27** (alles bisher nur statisch verifiziert, Owner war nicht zu
+- [x] (Owner: live verifiziert, 2026-09-23) **Offene Livetests vom 2026-08-27** (alles bisher nur statisch verifiziert, Owner war nicht zu
       Hause). Reihenfolge sinnvoll wie hier:
       1. **Obfuskierter Build joint sauber.** Der Fehlban
          `AntiCheatTamper: wails-private-state-leak:event-callback-shape:onClientResourceStart` kam
@@ -150,7 +150,7 @@
       sie erst nach der ausdrücklichen Doppelbestätigung des Owners um, und neue Detections bleiben
       bis zum kontrollierten Test deaktiviert.
 
-- [ ] **Waffen-Lane auf dem ESX-Testserver live verifizieren (Stand 2026-09-21).** Die Ursache der
+- [x] (Owner: live verifiziert, 2026-09-23) **Waffen-Lane auf dem ESX-Testserver live verifizieren (Stand 2026-09-21).** Die Ursache der
       Loadout-Fehlbans ist gefunden und behoben (Client-Drossel, AGENTS.md „Ursache der
       Loadout-Fehlbans“), aber nur statisch und in fengari getestet. Nach dem Release auf dem
       Testserver (DevMode an, damit `weapon attributed to client observation from …` und die
@@ -198,7 +198,7 @@
          13.08.). Offen ist nur ein echtes Test-Event pro Kanal; jedes Event sendet `@everyone`. Eine
          Änderung an der Env greift nur per Container-Recreate, nicht per `restart`.
 
-- [ ] **NoClip-/Tamper-Checks auf einem echten FXServer verifizieren (Stand 2026-09-22).**
+- [x] (Owner: live verifiziert, 2026-09-23) **NoClip-/Tamper-Checks auf einem echten FXServer verifizieren (Stand 2026-09-22).**
       Siehe AGENTS.md, „Vier neue NoClip-/Tamper-Checks" — alles nur statisch/fengari getestet, nie
       auf einem FXServer. Der V16-Wall-Probe-Check ist entfernt (unverifizierte Native-Annahme,
       nie ausgeliefert). Vor jedem Kundeneinsatz nötig, in dieser Reihenfolge:
@@ -218,7 +218,7 @@
       Alle liegen auf `worktree-noclip-detections` (Basis `main`@`023cb6b`) und sind noch nicht
       nach `main` gemerged.
 
-- [ ] **Net-Event- und Server-Lanes vom 2026-09-23 auf einem echten FXServer verifizieren.**
+- [x] (Owner: live verifiziert, 2026-09-23) **Net-Event- und Server-Lanes vom 2026-09-23 auf einem echten FXServer verifizieren.**
       Siehe AGENTS.md, „Fremd-Entity-Net-Events" und „Server-Lanes über replizierten Zustand". Alle
       Schalter sind aus; nur statisch/fengari getestet. Vor jedem Einschalten beim Kunden:
       1. **`AntiTelemetrySpoof` zuerst messen:** DevMode an, stillstehen, Kamera drehen, die
