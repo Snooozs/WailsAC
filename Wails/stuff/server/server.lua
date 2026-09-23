@@ -184,10 +184,11 @@ local WailsSessionSecurityPrivate = {
     fxServerDetectionProtectionsReady = true,
     -- WaveShield additionally blocks seven net game events outright. Wails has no Lua handler for
     -- four of them, so without this there is no coverage at all; the other three map onto existing
-    -- switches. Deliberately NOT part of fxServerDetectionProtections: `block_net_game_event` is
-    -- one-way. FXServer has no unblock counterpart and no way to read the current block set back,
-    -- so this can neither be reconciled, restored on resource stop, nor verified by readback. That
-    -- also means a failure here must not close the protection gate -- an unverifiable layer cannot
+    -- switches. Deliberately NOT part of fxServerDetectionProtections: FXServer does have
+    -- `unblock_net_game_event`, but no way to read the current block set back, so Wails cannot
+    -- tell whether server.cfg blocks the same event. Unblocking on disable or resource stop would
+    -- silently remove such an admin block, so Wails treats its own blocks as one-way. That also
+    -- means a failure here must not close the protection gate -- an unverifiable layer cannot
     -- fail closed in a meaningful way, so it logs loudly instead.
     --
     -- RAGDOLL_REQUEST_EVENT note: Wails' `WS_wails_ragdollRequestEvent` handler only ever fires on
@@ -202,6 +203,9 @@ local WailsSessionSecurityPrivate = {
         { detection = 'AntiNetEventAbuse', hash = 2639765290, name = 'NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT' },
         { detection = 'AntiNetEventAbuse', hash = 1992295566, name = 'BLOCK_WEAPON_SELECTION' },
         { detection = 'AntiNetEventAbuse', hash = 2654380799, name = 'NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON' },
+        -- No Lua hook exists for sequences, so without this TaskPerformSequence steps around the
+        -- givePedScriptedTaskEvent check.
+        { detection = 'AntiPedTaskHijack', hash = 3746913983, name = 'GIVE_PED_SEQUENCE_TASK_EVENT' },
     },
     blockedNetGameEventsApplied = {},
     -- Bumped whenever a resource starts or stops. The seeded model allowlists are merged only for
@@ -696,7 +700,7 @@ function WailsSessionSecurityPrivate.applyBlockedNetGameEvents(configuration)
             -- needs to know which event stays blocked, not that "something" does.
             WailsSessionSecurityPrivate.blockedNetGameEventRestartAnnounced[rule.name] = true
             print((
-                '[Wails] %s was disabled, but FXServer cannot unblock %s. Restart the server to restore it.'
+                '[Wails] %s was disabled, but Wails does not unblock %s (a server.cfg block would be lost). Restart the server to restore it.'
             ):format(rule.detection, rule.name))
         end
     end
@@ -16559,6 +16563,27 @@ end)
     local projectileOwnerStrikes = {}
     local weaponBlacklistStrikes = {}
     local burnPlayerStrikes = {}
+    -- Shared by the net-event checks that act on an entity the sender does not own. One table,
+    -- keyed per concern inside, because every separate local costs a slot against this closure's
+    -- 200-local limit.
+    local foreignEntityEventStrikes = {}
+    local pedTaskHijackLimits = {
+        playerStrikes = 3,
+        -- Distinct NPCs, not events: a heist/guard script legitimately re-tasks a handful of
+        -- migrated guards, a puppeteering menu sweeps the whole ped pool.
+        npcDistinctPedsForBan = 8,
+        windowMs = 10000,
+        -- eTaskType indices (alloc8or eTaskType). givePedScriptedTaskEvent's taskId is documented
+        -- by CFX as the GetIsTaskActive id. Only tasks that turn a ped against someone: combat,
+        -- shooting/aiming, melee, arrest, vehicle attacks. If the id space ever differs, this set
+        -- simply never matches and the NPC lane fails open.
+        aggressionTasks = {
+            [62] = true, [63] = true, [128] = true, [200] = true, [286] = true, [289] = true,
+            [290] = true, [295] = true, [296] = true, [307] = true, [314] = true, [343] = true,
+            [352] = true, [356] = true, [361] = true, [369] = true, [372] = true, [375] = true,
+            [485] = true, [486] = true,
+        },
+    }
     -- Kept together because the two thresholds only mean anything relative to each other: the
     -- lower one cancels, the higher one bans, and a ban must never be reachable on fewer samples
     -- than a cancel. The window has to span several throws - projectiles are far rarer than
@@ -17495,6 +17520,8 @@ end)
         spoofedBulletStrikes[src] = nil
         projectileOwnerStrikes[src] = nil
         weaponBlacklistStrikes[src] = nil
+        burnPlayerStrikes[src] = nil
+        foreignEntityEventStrikes[src] = nil
         spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
         trustedMovement[src] = nil
@@ -17563,6 +17590,7 @@ end)
                 projectileOwnerStrikes = {}
                 weaponBlacklistStrikes = {}
                 burnPlayerStrikes = {}
+                foreignEntityEventStrikes = {}
                 spoofedBulletChallengeSequences = {}
                 weaponHistory = {}
                 trustedMovement = {}
@@ -18121,6 +18149,83 @@ end)
         if not owner then return end
         CancelEvent()
         ban(sender, 'AntiClearTasks', ('Attempted to clear player %s tasks'):format(tostring(owner)))
+    end)
+
+    -- GIVE_PED_SCRIPTED_TASK_EVENT only exists when the task target is owned by someone else.
+    -- CFX added the hook (citizenfx/fivem PR 3096) because menus use TaskCombatPed/
+    -- TaskShootAtEntity on NPCs they do not own to attack players. Payload fields entityNetId and
+    -- taskId are CFX-documented. A player ped is never owned by anyone but its player, so a task on
+    -- a foreign one has no legitimate origin; the strike series only absorbs the unverified live
+    -- behaviour. The NPC lane cannot tell a migrated guard from a puppet, so it cancels
+    -- aggression tasks and bans only a sweep across many distinct NPCs.
+    AddEventHandler('givePedScriptedTaskEvent', function(sender, data)
+        if type(data) ~= 'table' then return end
+        sender = validPlayer(sender)
+        if not sender or not activeFor(sender, 'AntiPedTaskHijack') then return end
+        local limits = pedTaskHijackLimits
+        local owner = foreignPlayerPed(sender, data.entityNetId)
+        if owner then
+            CancelEvent()
+            local confirmed, count = strikeState(
+                foreignEntityEventStrikes, sender, 'player-task', limits.playerStrikes, limits.windowMs
+            )
+            logPlayerDev(sender, ('scripted task %s on foreign player %s %d/%d'):format(
+                tostring(data.taskId), tostring(owner), count, limits.playerStrikes
+            ))
+            if confirmed then
+                ban(sender, 'AntiPedTaskHijack', ('Gave scripted task %s to player %s %d times'):format(
+                    tostring(data.taskId), tostring(owner), count
+                ))
+            end
+            return
+        end
+        if limits.aggressionTasks[tonumber(data.taskId)] ~= true then return end
+        local netId = data.entityNetId
+        local ped = type(netId) == 'number' and NetworkGetEntityFromNetworkId(netId) or 0
+        if not ped or ped == 0 or not DoesEntityExist(ped) or GetEntityType(ped) ~= 1 then return end
+        local npcOwner = NetworkGetEntityOwner(ped)
+        if type(npcOwner) ~= 'number' or npcOwner <= 0 or npcOwner == sender then return end
+        CancelEvent()
+        local now = GetGameTimer()
+        local playerState = foreignEntityEventStrikes[sender] or {}
+        foreignEntityEventStrikes[sender] = playerState
+        local window = playerState.npcTask
+        if not window or now < window.startedAt or now - window.startedAt > limits.windowMs then
+            window = { startedAt = now, peds = {}, count = 0 }
+            playerState.npcTask = window
+        end
+        if not window.peds[netId] then
+            window.peds[netId] = true
+            window.count = window.count + 1
+        end
+        logPlayerDev(sender, ('cancelled aggression task %s on foreign NPC %s (%d distinct/%d)'):format(
+            tostring(data.taskId), tostring(netId), window.count, limits.npcDistinctPedsForBan
+        ))
+        if window.count >= limits.npcDistinctPedsForBan then
+            playerState.npcTask = nil
+            ban(sender, 'AntiPedTaskHijack', ('Gave aggression tasks to %d foreign NPCs within %dms'):format(
+                window.count, limits.windowMs
+            ))
+        end
+    end)
+
+    -- pedGlobalId is the ped asking for the seat/door; the ped being jacked travels separately in
+    -- pedInSeat, so only the requester is judged. A foreign player ped as requester has no
+    -- legitimate sender. Field meaning is inferred from FXServer's parser, hence the series.
+    AddEventHandler('vehicleComponentControlEvent', function(sender, data)
+        if type(data) ~= 'table' then return end
+        sender = validPlayer(sender)
+        if not sender or not activeFor(sender, 'AntiForeignNetEvents') then return end
+        local owner = foreignPlayerPed(sender, data.pedGlobalId)
+        if not owner then return end
+        CancelEvent()
+        local confirmed, count = strikeState(foreignEntityEventStrikes, sender, 'vehicle-component', 3, 10000)
+        logPlayerDev(sender, ('vehicle component request on behalf of player %s %d/3'):format(tostring(owner), count))
+        if confirmed then
+            ban(sender, 'AntiForeignNetEvents', ('Requested vehicle components as player %s %d times'):format(
+                tostring(owner), count
+            ))
+        end
     end)
 
     AddEventHandler('giveWeaponEvent', function(sender, data)
@@ -19404,6 +19509,24 @@ end)
             end
         end
     end)
+
+    -- FiveM allocates synced-scene ids per player: (serverId - 1) * 64 + slot
+    -- (gta-net-five NetworkSynchronisedSceneHacks.cpp). Only the scene's owner updates or stops it,
+    -- so a foreign id is someone stopping another player's animation. Prevention only: the owner
+    -- derivation comes from client code, not from a live capture, so it never bans.
+    local function handleForeignSyncedSceneControl(sender, data)
+        if type(data) ~= 'table' then return end
+        sender = validPlayer(sender)
+        if not sender or not activeFor(sender, 'AntiForeignNetEvents') then return end
+        local sceneId = tonumber(data.sceneId)
+        if not sceneId or sceneId < 0 or sceneId ~= math.floor(sceneId) then return end
+        local sceneOwner = validPlayer(math.floor(sceneId / 64) + 1)
+        if not sceneOwner or sceneOwner == sender then return end
+        CancelEvent()
+        logPlayerDev(sender, ('cancelled synced-scene control of scene %d owned by player %d'):format(sceneId, sceneOwner))
+    end
+    AddEventHandler('updateNetworkSyncedSceneEvent', handleForeignSyncedSceneControl)
+    AddEventHandler('stopNetworkSyncedSceneEvent', handleForeignSyncedSceneControl)
 
     local function handleSoundExploit(sender, data)
         sender = validPlayer(sender)

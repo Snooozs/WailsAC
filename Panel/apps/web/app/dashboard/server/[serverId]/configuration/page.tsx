@@ -188,7 +188,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Misc Detections",
     description: "Resource, task and voice protection",
     detections: [
-      "AntiResourceStop", "AntiResourceInjection", "AntiClearTasks", "AntiVoiceExploits",
+      "AntiResourceStop", "AntiResourceInjection", "AntiClearTasks", "AntiBurnPlayer", "AntiVoiceExploits",
       "ForcedAnimationBlock",
     ],
     policy: ["BlackListedAnimations"],
@@ -287,7 +287,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     description: "Advanced protection features",
     detections: [
       "AntiRequestControl", "AntiSoundExploits", "AntiRagdollExploit", "AntiBombVehicles",
-      "AntiNetEventAbuse",
+      "AntiNetEventAbuse", "AntiPedTaskHijack", "AntiForeignNetEvents",
     ],
   },
   {
@@ -405,11 +405,15 @@ const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
   AntiSoundExploits: "Disables networked sounds for the whole server.",
   AntiBombVehicles: "Disables networked phone explosions for the whole server.",
   AntiRagdollExploit:
-    "Enables the ragdoll event sanitizer and permanently blocks RAGDOLL_REQUEST_EVENT for this server run. FXServer has no unblock command, so turning this off only takes effect after a restart.",
+    "Enables the ragdoll event sanitizer and permanently blocks RAGDOLL_REQUEST_EVENT for this server run. Wails never unblocks it (a block in your server.cfg would be lost silently), so turning this off only takes effect after a restart.",
   AntiPickupSpawn:
-    "Also blocks GIVE_PICKUP_REWARDS_EVENT and NETWORK_GIVE_PICKUP_REWARDS_EVENT for this server run. FXServer has no unblock command, so turning this off only takes effect after a restart.",
+    "Also blocks GIVE_PICKUP_REWARDS_EVENT and NETWORK_GIVE_PICKUP_REWARDS_EVENT for this server run. Wails never unblocks it (a block in your server.cfg would be lost silently), so turning this off only takes effect after a restart.",
+  AntiPedTaskHijack:
+    "Cancels combat, shooting and arrest tasks that a player gives to NPCs owned by someone else. That also stops legitimate scripts that task migrated NPCs (heist guards, gang AI). Also blocks GIVE_PED_SEQUENCE_TASK_EVENT for everyone; Wails never unblocks it, so turning this off only takes effect after a restart. Test on a staging server first.",
+  AntiForeignNetEvents:
+    "Cancels synced-scene updates and stops for scenes another player owns. If a script legitimately controls another player's scene, that scene will no longer stop or change speed for others. Test on a staging server first.",
   AntiNetEventAbuse:
-    "Blocks PLAYER_TAUNT_EVENT, NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT, BLOCK_WEAPON_SELECTION and NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON engine-side for everyone. FXServer has no unblock command, so turning this off only takes effect after a restart.",
+    "Blocks PLAYER_TAUNT_EVENT, NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT, BLOCK_WEAPON_SELECTION and NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON engine-side for everyone. Wails never unblocks it (a block in your server.cfg would be lost silently), so turning this off only takes effect after a restart.",
 });
 
 function detectionWarning(key: string) {
@@ -422,6 +426,15 @@ function optionDescription(key: string) {
   }
   if (key === "AntiVehicleModifications") {
     return "Checks the driver's vehicle for excessive speed above the model maximum or excessive acceleration. The pencil adjusts only the speed margin; acceleration and existing driving-safety checks stay unchanged.";
+  }
+  if (key === "AntiPedTaskHijack") {
+    return "Bans a player who gives scripted tasks to another player's ped, or aggression tasks to many NPCs they do not own (NPC puppeteering). Needs an FXServer artifact from February 2025 or newer.";
+  }
+  if (key === "AntiForeignNetEvents") {
+    return "Bans a player who requests vehicle seats or doors on behalf of another player's ped, and cancels control of synced scenes owned by someone else.";
+  }
+  if (key === "AntiBurnPlayer") {
+    return "Bans a player who repeatedly ignites another player's ped with a fire event without owning it.";
   }
   if (key === "AntiNetEventAbuse") {
     return "Blocks four net game events that no legitimate client sends: taunt spam, air-defense fire, forced weapon-selection blocking and special-fire equipped weapon. Requires FXServer build 16276 or newer.";

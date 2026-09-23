@@ -1061,8 +1061,9 @@ assert.match(
   /\{[^{}]*convar = 'game_sanitizeRagdollEvents'[^{}]*enabledValue = 'true'[^{}]*defaultValue = 'true'[^{}]*forceWriteWhenEnabled = true[^{}]*\}/,
   "the ragdoll sanitizer must preserve Cfx's secure default and still force server replication",
 );
-// block_net_game_event is the one FXServer protection that cannot be reconciled: there is no
-// unblock command and no way to read the current block set back. It therefore lives outside
+// block_net_game_event is the one FXServer protection that cannot be reconciled: FXServer has
+// unblock_net_game_event, but no way to read the current block set back, so an unblock could
+// silently remove an admin's own server.cfg block. It therefore lives outside
 // fxServerDetectionProtections, which exists precisely to capture, verify and restore.
 assert.doesNotMatch(
   fxServerDetectionProtections,
@@ -1086,9 +1087,32 @@ assert.deepEqual(
     ["AntiNetEventAbuse", "2639765290", "NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT"],
     ["AntiNetEventAbuse", "1992295566", "BLOCK_WEAPON_SELECTION"],
     ["AntiNetEventAbuse", "2654380799", "NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON"],
+    ["AntiPedTaskHijack", "3746913983", "GIVE_PED_SEQUENCE_TASK_EVENT"],
   ],
   "every blocked net game event must stay bound to exactly the reviewed detection switch",
 );
+// Builds 16276-16562 take the hash, not the name. A wrong hash blocks nothing and says nothing,
+// so derive it from the name instead of trusting the literal.
+{
+  const joaat = (text) => {
+    let hash = 0;
+    for (const byte of Buffer.from(text)) {
+      hash = (hash + byte) >>> 0;
+      hash = (hash + (hash << 10)) >>> 0;
+      hash = (hash ^ (hash >>> 6)) >>> 0;
+    }
+    hash = (hash + (hash << 3)) >>> 0;
+    hash = (hash ^ (hash >>> 11)) >>> 0;
+    return (hash + (hash << 15)) >>> 0;
+  };
+  for (const [, hash, name] of blockedNetGameEvents.matchAll(
+    /hash = (\d+),\s*name = '([^']+)'/g,
+  )) {
+    assert.equal(String(joaat(name)), hash, `${name} must carry its own joaat hash for pre-16563 builds`);
+  }
+}
+// Wails never issues the unblock: it cannot see whether server.cfg blocks the same event.
+assert.doesNotMatch(server, /['"]unblock_net_game_event/, "an unblock would silently drop an admin's own block");
 const blockedNetGameEventApply = blockBetween(
   server,
   "function WailsSessionSecurityPrivate.applyBlockedNetGameEvents(configuration)",
@@ -1524,6 +1548,9 @@ for (const [blockStart, detection] of [
   ["local function handleEntityStateChange", "AntiRequestControl"],
   ["local function checkChatCrashPayload", "ChatCrashPayload"],
   ["AddEventHandler('fireEvent'", "AntiBurnPlayer"],
+  ["AddEventHandler('givePedScriptedTaskEvent'", "AntiPedTaskHijack"],
+  ["AddEventHandler('vehicleComponentControlEvent'", "AntiForeignNetEvents"],
+  ["local function handleForeignSyncedSceneControl", "AntiForeignNetEvents"],
 ]) {
   assert.match(
     legacyDetectionSuite.slice(legacyDetectionSuite.indexOf(blockStart)),
@@ -1541,6 +1568,64 @@ assert.match(
   /foreignPlayerPed\(sender, targetNetId\)[\s\S]*?strikeState\(burnPlayerStrikes, sender, 'burn', 3, 15000\)/,
   "AntiBurnPlayer must require a 3-strike series via foreignPlayerPed + strikeState, not an instant ban",
 );
+// Per-source strike state must not outlive the session: a reused server id would inherit it.
+{
+  const clearPlayerStateBody = legacyDetectionSuite.slice(
+    legacyDetectionSuite.indexOf("local function clearPlayerState(src)"),
+    legacyDetectionSuite.indexOf("local function strikeState("),
+  );
+  for (const table of ["burnPlayerStrikes", "foreignEntityEventStrikes"]) {
+    assert.match(clearPlayerStateBody, new RegExp(`${table}\\[src\\] = nil`), `${table} must be cleared on drop`);
+  }
+}
+// givePedScriptedTaskEvent: a foreign PLAYER ped is judged on attribution alone (player peds never
+// migrate), NPCs only on aggression tasks across distinct peds. Pin the shape and the relation,
+// not the numbers: a ban must never need fewer NPC samples than player samples.
+{
+  const taskHandler = legacyDetectionSuite.slice(
+    legacyDetectionSuite.indexOf("AddEventHandler('givePedScriptedTaskEvent'"),
+    legacyDetectionSuite.indexOf("AddEventHandler('vehicleComponentControlEvent'"),
+  );
+  assert.match(
+    taskHandler,
+    /foreignPlayerPed\(sender, data\.entityNetId\)[\s\S]*?CancelEvent\(\)[\s\S]*?strikeState\([\s\S]*?'player-task', limits\.playerStrikes/,
+    "a task on a foreign player ped must cancel and ban only through a strike series",
+  );
+  assert.match(
+    taskHandler,
+    /aggressionTasks\[tonumber\(data\.taskId\)\] ~= true then return end[\s\S]*npcOwner <= 0 or npcOwner == sender then return end[\s\S]*CancelEvent\(\)/,
+    "the NPC lane must fail open on non-aggression tasks, unknown and own NPCs",
+  );
+  assert.match(taskHandler, /if not window\.peds\[netId\] then/, "NPC sweeps must count distinct peds, not re-tasks");
+  const limitsBlock = legacyDetectionSuite.slice(
+    legacyDetectionSuite.indexOf("local pedTaskHijackLimits = {"),
+    legacyDetectionSuite.indexOf("aggressionTasks = {"),
+  );
+  const player = Number(limitsBlock.match(/playerStrikes = (\d+)/)[1]);
+  const npc = Number(limitsBlock.match(/npcDistinctPedsForBan = (\d+)/)[1]);
+  assert.ok(npc > player, "an NPC sweep ban must require more evidence than the unambiguous player-ped lane");
+}
+// The vehicle lane judges the requester, never pedInSeat (the ped being jacked is legitimately foreign).
+assert.match(
+  legacyDetectionSuite.slice(legacyDetectionSuite.indexOf("AddEventHandler('vehicleComponentControlEvent'")),
+  /foreignPlayerPed\(sender, data\.pedGlobalId\)[\s\S]*?strikeState\(foreignEntityEventStrikes, sender, 'vehicle-component', 3, 10000\)/,
+);
+assert.doesNotMatch(
+  legacyDetectionSuite.slice(
+    legacyDetectionSuite.indexOf("AddEventHandler('vehicleComponentControlEvent'"),
+    legacyDetectionSuite.indexOf("AddEventHandler('giveWeaponEvent'"),
+  ),
+  /pedInSeat/,
+);
+// Synced-scene ownership is derived from client code, not a live capture: prevention only.
+{
+  const sceneHandler = legacyDetectionSuite.slice(
+    legacyDetectionSuite.indexOf("local function handleForeignSyncedSceneControl"),
+    legacyDetectionSuite.indexOf("local function handleSoundExploit"),
+  );
+  assert.match(sceneHandler, /validPlayer\(math\.floor\(sceneId \/ 64\) \+ 1\)/);
+  assert.doesNotMatch(sceneHandler, /\bban\(/, "the synced-scene lane must never ban");
+}
 assert.match(legacyDetectionSuite, /target and target ~= sender[\s\S]*activeFor\(target, 'Anti-Invincible V2'\)/);
 assert.match(
   legacyDetectionSuite,
@@ -17399,7 +17484,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 92, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 95, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,

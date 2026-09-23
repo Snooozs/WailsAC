@@ -1663,10 +1663,15 @@ deployed/getestet.
   `RAGDOLL_REQUEST_EVENT`, `AntiPickupSpawn` -> die beiden Pickup-Reward-Events, und der neue
   Schalter `AntiNetEventAbuse` -> `PLAYER_TAUNT_EVENT`, `NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT`,
   `BLOCK_WEAPON_SELECTION`, `NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON`. Fuer diese vier hat Wails
-  ueberhaupt keinen Lua-Handler, ohne den Block gibt es also gar keine Abdeckung. Bewusst **nicht**
-  in `fxServerDetectionProtections`: FXServer hat kein Unblock-Kommando und keinen Weg, das aktuelle
-  Block-Set zurueckzulesen. Nichts davon laesst sich also reconcilen, beim Resource-Stop
-  restaurieren oder per Readback verifizieren. Daraus folgt beides: pro Boot wird jedes Event
+  ueberhaupt keinen Lua-Handler, ohne den Block gibt es also gar keine Abdeckung. Dazu
+  `AntiPedTaskHijack` -> `GIVE_PED_SEQUENCE_TASK_EVENT`. Bewusst **nicht** in
+  `fxServerDetectionProtections`: FXServer hat zwar `unblock_net_game_event` (seit demselben
+  Commit wie der Block), aber keinen Weg, das aktuelle Block-Set zurueckzulesen. Wails kann also
+  nicht erkennen, ob die `server.cfg` dasselbe Event sperrt, und ein Unblock beim Ausschalten oder
+  Resource-Stop wuerde diesen Admin-Block still entfernen. Wails ruft `unblock_net_game_event`
+  deshalb nie auf (in `test-wails-security.mjs` gepinnt, ebenso der joaat-Hash jedes Eintrags fuer
+  Builds vor 16563). Nichts davon laesst sich reconcilen oder per Readback verifizieren. Daraus
+  folgt beides: pro Boot wird jedes Event
   hoechstens einmal ausgestellt, und ein Fehlschlag darf das Protection-Gate **nicht** schliessen -
   eine unverifizierbare Schicht kann nicht sinnvoll fail-closed sein und loggt stattdessen laut.
   Wird ein solcher Schalter spaeter ausgeschaltet, bleibt das Event bis zum naechsten Serverstart
@@ -1680,7 +1685,31 @@ deployed/getestet.
   Ragdoll-Abdeckung, die es gibt; auf einem Custom-Build tauscht er dessen Ban gegen Prevention.
   Dasselbe gilt fuer `WS_wails_requestPhoneExplosionEvent` und
   `WS_wails_scriptEntityStateChangeEvent` - auch die sind auf Stock-Builds tote Handler, und ihre
-  Abdeckung kommt dort allein aus den Convars.
+  Abdeckung kommt dort allein aus den Convars. Das gilt ebenso fuer die unpraefixierten Namen
+  `playSoundEvent`, `startNetworkedSoundEvent`, `ragdollRequestEvent`, `requestPhoneExplosionEvent`
+  und `scriptEntityStateChangeEvent`: Stock-FXServer (`ServerGameState.cpp`,
+  `GetGameEventHandlerWithEvent`) loest nur `weaponDamage`, `respawnPlayerPed`, `giveWeapon`,
+  `removeWeapon`, `removeAllWeapons`, `vehicleComponentControl`, `fire`, `explosion`,
+  `startProjectile`, `clearPedTasks`, `ptFx`, die vier Synced-Scene-Events und `givePedScriptedTask`
+  als Lua-Event aus. Jedes andere Net-Game-Event wird ungefiltert geroutet, solange es nicht
+  geblockt ist - dort gibt es nur Block oder nichts, nie einen Ban. `BLOW_UP_VEHICLE_EVENT`,
+  `GIVE_CONTROL_EVENT`, `KICK_VOTES_EVENT` und die CRC-Events verwirft FiveM schon selbst
+  (Server bzw. Client-Blacklist in `netGameEvent.cpp`).
+- **Fremd-Entity-Net-Events (Stand 2026-09-23, von Claude; nach Regel Nr. 2 autorisiert; nie auf
+  einem FXServer gelaufen).** `AntiPedTaskHijack`: `givePedScriptedTaskEvent` auf den Ped eines
+  fremden Spielers -> Cancel + 3er-Serie -> Ban; Angriffs-Tasks (`aggressionTasks`, eTaskType) auf
+  NPCs eines anderen Owners -> Cancel, Ban erst ab 8 **verschiedenen** NPCs in 10 s (ein
+  migrierter Heist-Guard ist legitim, ein Sweep ueber den Ped-Pool nicht). `AntiForeignNetEvents`:
+  `vehicleComponentControlEvent` mit fremdem Spieler-Ped als `pedGlobalId` -> Cancel + 3er-Serie
+  -> Ban (bewusst nie `pedInSeat`, der gejackte Ped ist legitim fremd); `update/stopNetworkSynced
+  SceneEvent` fuer eine Scene eines anderen Spielers -> nur Cancel, nie Ban, weil der Owner aus
+  FiveMs Client-Hook `(serverId - 1) * 64 + slot` abgeleitet ist, nicht aus einem Live-Mitschnitt.
+  Offen fuer den Livetest: ob `taskId` wirklich eTaskType ist, welche Task-Typen `TaskCombatPed`/
+  `TaskShootAtEntity` tatsaechlich senden, ob der Empfaenger Tasks auf Spieler-Peds ueberhaupt
+  annimmt, und ob die Scene-ID-Ableitung stimmt. `respawnPlayerPedEvent` hat kein Zielfeld und
+  bleibt ungeprueft; `SCRIPT_WORLD_STATE_EVENT` (Looped Networked PtFX, citizenfx/fivem#4212) hat
+  keinen Lua-Hook; laut dem Reporter bricht ein Block legitime World-State-Nutzung (Fahrzeuge
+  verschwinden beim Fahrer), deshalb bewusst nicht geblockt.
 - **Die serverweiten Nebenwirkungen stehen sichtbar am Panel-Schalter, nicht im Tooltip.**
   `AntiRequestControl` schaltet `sv_enableNetworkedScriptEntityStates` ab und trifft damit jedes
   Script, das Entity-Statebags repliziert; das ist aus dem Schalternamen nicht ableitbar. Solche
