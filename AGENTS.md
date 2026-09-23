@@ -860,6 +860,16 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   weiterhin erreichbaren Spieler `AntiCheatTamper` auslösen. Tamper-Enforcement cached die vorher
   erfassten Identifiers und droppt lokal vor dem externen Ingress-Roundtrip; die Panel-Persistierung
   läuft danach weiter, sodass API-Latenz die Entfernung nicht verzögert.
+- **Admission-Handshake schnell getaktet, Entscheidung bleibt am Heartbeat (Stand 2026-09-23).**
+  Bis zur Admission sendet der Client Heartbeat **und** `live_state` im 1-s-Takt statt 2 s (danach
+  wieder 2 s). Der Server schickt `wails:heartbeat:now` (server-source + Session-Token, ohne Daten),
+  sobald `live_state` etabliert ist und sobald der Clientloader fertig ist; der Client sendet nach
+  `ready` sofort. Ein vorgezogener Heartbeat liegt mindestens 250 ms nach dem vorigen. Ready,
+  Bestätigung und Freigabe werden weiter ausschließlich im MAC-geprüften Heartbeat-Handler
+  entschieden; die Schwellen (3 Heartbeats, 4 `live_state`-Frames) sind unverändert. Der Takt passt
+  in die bestehenden Buckets (`livestate` 12/10 s, ingress 20/10 s, `heartbeat` 15/10 s); der
+  Zähler-Budget-Check und die Pulse-Stall-Timeouts sind zeitbasiert. `test-wails-security.mjs`
+  pinnt die Beziehungen. Nicht auf einem echten FXServer gemessen.
 - **NUI-Start ist ein bestätigter Handshake.** `ui.js`s Secure-Transport-Block meldet sich erst nach
   installiertem Browser-Message-Listener über `secure_transport_browser_ready`; Lua puffert die
   Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach

@@ -8187,6 +8187,7 @@ local HEARTBEAT_SEND_INTERVAL_MS = 2000
 local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'
 local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'
 local AUTHORITATIVE_CLIENT_EVENTS = {
+    heartbeatNow = 'wails:heartbeat:now',
     detectionReportAck = 'wails:detection-report:ack',
     detectionConfigUpdate = 'wails:detection-config:update',
     gameplayProofUpdate = 'wails:gameplay-proof:update',
@@ -8661,7 +8662,24 @@ local function ensureHeartbeatThreadStarted()
             if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('heartbeat', profileStartedAt) end
             Trusted.lastHeartbeatCompletedAt = readClientTimer()
             if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
-            Trusted.Citizen.Wait(HEARTBEAT_SEND_INTERVAL_MS)
+            -- Admission is decided on authenticated heartbeats only (ready, then its confirmation,
+            -- then the release). Until admitted, the server's nudge and the ready handler pull the
+            -- next heartbeat forward instead of leaving each step to the 2s cadence, and the base
+            -- cadence is 1s (ready needs three heartbeats). The counter still advances by one per
+            -- packet, never more often than every 250ms; the server's counter budget, heartbeat
+            -- bucket (15/10s) and pulse stall timeouts are time-based and allow this.
+            Trusted.heartbeatWakeRequested = false
+            if trustedSessionState.sessionAdmittedAt ~= 0 then
+                Trusted.Citizen.Wait(HEARTBEAT_SEND_INTERVAL_MS)
+            else
+                local waited = 0
+                while waited < 1000
+                    and not (Trusted.heartbeatWakeRequested and waited >= 250)
+                do
+                    Trusted.Citizen.Wait(50)
+                    waited = waited + 50
+                end
+            end
         end
     end)
 end
@@ -8728,6 +8746,17 @@ internalAddEventHandler(HEARTBEAT_READY_EVENT, function(token, successCount)
     elseif preReadyPending and Trusted.type(trustedBanPlayer) == 'function' then
         trustedBanPlayer('AntiTriggerClientEvent', preReadyReason)
     end
+    -- The server confirms readiness from this client's next heartbeat; send it now.
+    Trusted.heartbeatWakeRequested = true
+end)
+
+-- Server nudge while the player is held in spawn isolation: send the next heartbeat early. Only
+-- moves a genuine heartbeat forward; it carries no data and cannot change what is authenticated.
+internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.heartbeatNow)
+internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.heartbeatNow, function(token)
+    if not isAuthoritativeServerEvent('heartbeat-now') then return end
+    if token ~= sessionToken then return end
+    Trusted.heartbeatWakeRequested = true
 end)
 
 -- NUI liveness watchdog. Rides the C2S heartbeat's own 2s cadence instead of inventing a new
@@ -9804,7 +9833,11 @@ end)
 -- client sample had every second snapshot discarded before it reached a browser.
 threadRuntime.create(function()
     while true do
-        Trusted.Citizen.Wait(2000)
+        -- Until admitted, once a second: the server establishes this lane after four frames and
+        -- holds the player in spawn isolation until then. Gameplay verdicts are off before
+        -- admission (reportAndBanPlayer), and 1/s is what the livestate buckets already allow
+        -- (server.lua 12/10s, ingress.js 20/10s).
+        Trusted.Citizen.Wait(trustedSessionState.sessionAdmittedAt == 0 and 1000 or 2000)
         -- Trusted.threadPrint('liveState') -- DEBUG-THREADPRINT
         if sessionToken then
             -- This snapshot is display-only. Keep it away from the heartbeat's current and next

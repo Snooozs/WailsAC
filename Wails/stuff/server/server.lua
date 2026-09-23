@@ -1463,6 +1463,9 @@ local HEARTBEAT_COUNTER_INITIAL_MAX = 8
 local HEARTBEAT_KEY_REFILL_THRESHOLD = 60
 local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'
 local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'
+-- Asks a client held in spawn isolation for its next heartbeat right away (client.lua). Every
+-- admission step is decided on an authenticated heartbeat; this only removes the 2s wait for it.
+WailsSessionSecurityPrivate.heartbeatNowEvent = 'wails:heartbeat:now'
 local REQUIRED_HEARTBEAT_SUCCESSES = 3
 local crossChannelLiveness = {} -- [playerSrc] = per-session authenticated liveness history
 local CROSS_CHANNEL_REQUIRED_SUCCESSES = 4
@@ -3417,6 +3420,8 @@ local function noteAcceptedLiveState(src, acceptedAt)
                 'live_state_established',
                 ('frames=%d'):format(state.liveStateTotal)
             )
+            -- ready is issued on a heartbeat; do not leave it to the client's 2s cadence.
+            TriggerClientEvent(WailsSessionSecurityPrivate.heartbeatNowEvent, src, sessionTokens[src])
         end
         state.liveStateEstablished = true
     end
@@ -11402,6 +11407,9 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         )
         return
     end
+    if securityPulsesReady then
+        WailsSessionSecurityPrivate.logBootstrapStage(src, transportWatch[src], 'security_pulses_ready')
+    end
 
     local expectedNativeWatchRevision =
         (Wails.NativeWatch and Wails.NativeWatch.revisions and Wails.NativeWatch.revisions[src]) or 0
@@ -12429,6 +12437,8 @@ WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer = function(targetId, st
     state.transferQueue = {}
     state.delivered = {}
     logPlayerDev(targetId, 'auto clientloader verified all resources; broker stopped for this player')
+    -- The spawn-isolation release is decided on the next authenticated heartbeat; ask for it now.
+    TriggerClientEvent(WailsSessionSecurityPrivate.heartbeatNowEvent, targetId, sessionTokens[targetId])
     return true
 end
 

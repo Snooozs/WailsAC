@@ -4698,6 +4698,42 @@ assert.match(
 );
 assert.match(client, /if not clientFullyInitialized then return false end/);
 assert.match(client, /local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'/);
+// Admission handshake speed-up: before admission the client heartbeats and sends live_state once a
+// second, and the server nudges the next heartbeat. Every admission decision still happens on an
+// authenticated heartbeat; the nudge is server-source and session-token bound and carries no data.
+assert.match(
+  client,
+  /internalAddEventHandler\(AUTHORITATIVE_CLIENT_EVENTS\.heartbeatNow, function\(token\)\s*\n\s*if not isAuthoritativeServerEvent\('heartbeat-now'\) then return end\s*\n\s*if token ~= sessionToken then return end\s*\n\s*Trusted\.heartbeatWakeRequested = true\s*\n\s*end\)/,
+  "the heartbeat nudge must be server-source and session-token bound and only set the wake flag",
+);
+assert.match(
+  client,
+  /if trustedSessionState\.sessionAdmittedAt ~= 0 then\s*\n\s*Trusted\.Citizen\.Wait\(HEARTBEAT_SEND_INTERVAL_MS\)/,
+  "after admission the heartbeat keeps its normal cadence",
+);
+assert.match(client, /not \(Trusted\.heartbeatWakeRequested and waited >= 250\)/, "early heartbeats stay at least 250ms apart");
+assert.match(
+  client,
+  /Trusted\.Citizen\.Wait\(trustedSessionState\.sessionAdmittedAt == 0 and 1000 or 2000\)/,
+  "live_state runs at 1s only before admission",
+);
+assert.equal(
+  (server.match(/TriggerClientEvent\(WailsSessionSecurityPrivate\.heartbeatNowEvent, (src|targetId), sessionTokens\[\1\]\)/g) || []).length,
+  2,
+  "the server nudges exactly on live_state establishment and on the finished clientloader",
+);
+{
+  // 1/s before admission must fit the buckets that guard both lanes (a relation, not the numbers).
+  const bucket = (name) => {
+    const match = server.match(new RegExp(name + String.raw` = \{ burst = (\d+), window = (\d+) \}`));
+    assert.ok(match, name + " bucket must exist");
+    return Number(match[1]) / (Number(match[2]) / 1000);
+  };
+  assert.ok(bucket("livestate") >= 1, "the livestate bucket must allow one frame per second");
+  assert.ok(bucket("heartbeat") >= 1.25, "the heartbeat bucket must allow 1/s plus nudged heartbeats");
+  const ingressLiveState = read("Wails/stuff/server/ingress.js").match(/live_state: Object\.freeze\(\{ maxBytes: [^,]+, burst: (\d+) \}\)/);
+  assert.ok(ingressLiveState && Number(ingressLiveState[1]) >= 10, "ingress must allow ten live_state frames per window");
+}
 assert.match(client, /local REQUIRED_HEARTBEAT_SUCCESSES = 3/);
 assert.match(client, /isAuthoritativeServerEvent\('heartbeat-ready'\)/);
 assert.match(client, /clientFullyInitialized = true/);
