@@ -1523,6 +1523,7 @@ for (const [blockStart, detection] of [
   ["local function handleRagdollExploit", "AntiRagdollExploit"],
   ["local function handleEntityStateChange", "AntiRequestControl"],
   ["local function checkChatCrashPayload", "ChatCrashPayload"],
+  ["AddEventHandler('fireEvent'", "AntiBurnPlayer"],
 ]) {
   assert.match(
     legacyDetectionSuite.slice(legacyDetectionSuite.indexOf(blockStart)),
@@ -1530,6 +1531,16 @@ for (const [blockStart, detection] of [
     `${blockStart} must check the exact ${detection} scope before cancellation`,
   );
 }
+// AntiBurnPlayer deliberately differs from its clearPedTasksEvent/giveWeaponEvent siblings: those
+// ban on the first foreign-ped hit because their attribution is certain, but FIRE_EVENT's payload
+// field name is reconstructed from community reverse-engineering (AGENTS.md Regel Nr. 3), so a
+// strike series - not an instant ban - absorbs that uncertainty. Pin the series, not the instant
+// pattern, so a future edit cannot silently tighten this back to a first-hit ban.
+assert.match(
+  legacyDetectionSuite.slice(legacyDetectionSuite.indexOf("AddEventHandler('fireEvent'")),
+  /foreignPlayerPed\(sender, targetNetId\)[\s\S]*?strikeState\(burnPlayerStrikes, sender, 'burn', 3, 15000\)/,
+  "AntiBurnPlayer must require a 3-strike series via foreignPlayerPed + strikeState, not an instant ban",
+);
 assert.match(legacyDetectionSuite, /target and target ~= sender[\s\S]*activeFor\(target, 'Anti-Invincible V2'\)/);
 assert.match(
   legacyDetectionSuite,

@@ -269,6 +269,24 @@ dem, wie viel vorhandene Infrastruktur schon trägt. Server beobachtet bereits `
       SpeedHack) — siehe AGENTS.md, „Vier neue NoClip-/Tamper-Checks". Beide Bausteine nur statisch
       getestet, siehe den Livetest-Punkt oben.
 
+- [ ] **NUI-Mousedown-Executor-Check (aus dem Vorgänger-AC, Owner hat ihn bewusst NICHT übernommen).**
+      Alte Technik (`antiinternalcheatv1`): periodisch kurz `SetNuiFocus(true, false)` erzwingen und
+      per `RegisterNUICallback('mousedown', ...)` prüfen, ob ein Linksklick bei der NUI ankommt, ohne
+      dass Control 24 (Feuern/Klicken) kurz vorher im Spiel registriert wurde — ein Hinweis auf
+      Input-Injection statt echtem Spielinput (Executor/Overlay-Cheat), unabhängig vom
+      Kamera-Snap-Signal, das `AimBot` schon abdeckt. Owner-Grund für den Ausschluss: Fehlban-Risiko,
+      und zu Recht — die Originalimplementierung hat einen zusätzlichen, unabhängigen Bug: die äußere
+      Schleife (`client/client.lua:1206-1223` im Vorgänger-Repo) läuft **ungeachtet des
+      Config-Flags** und klaut jedem Spieler alle paar Sekunden kurz den Eingabefokus, nicht nur zu
+      Testzwecken — spürbare Gameplay-Störung für alle, ganz unabhängig von der Erkennungsfrage.
+      Vor jeder Umsetzung zu klären: (1) ob das Signal (Klick ohne vorheriges Control 24) auf
+      aktuellem FiveM/CEF überhaupt noch trennscharf ist oder ob legitime Eingabepfade (Controller,
+      Steam-Overlay, manche Maus-Software) es unbeabsichtigt auslösen, (2) eine Variante, die NICHT
+      periodisch jedem Spieler den Fokus stiehlt, sondern nur kurz und selten genug samplet, um
+      Gameplay nicht zu stören, (3) Strike-Serie statt Einzel-Sample, wie bei den übrigen client-only
+      Detections in diesem Repo üblich. Ohne Livetest bleibt unklar, ob das Signal überhaupt noch
+      etwas Reales von normalem Spielverhalten trennt.
+
 - Bewusst **nicht** vorgeschlagen: alles rein Visuelle. ESP, Chams und Aimbot-Overlays hinterlassen
   keinen replizierten Zustand — dieselbe strukturelle Grenze, die AGENTS.md schon für
   `GetGameplayCamRot` festhält. Aimbot ließe sich statistisch über Trefferquoten aus

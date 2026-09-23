@@ -16558,6 +16558,7 @@ end)
     local spoofedBulletStrikes = {}
     local projectileOwnerStrikes = {}
     local weaponBlacklistStrikes = {}
+    local burnPlayerStrikes = {}
     -- Kept together because the two thresholds only mean anything relative to each other: the
     -- lower one cancels, the higher one bans, and a ban must never be reachable on fewer samples
     -- than a cancel. The window has to span several throws - projectiles are far rarer than
@@ -17561,6 +17562,7 @@ end)
                 spoofedBulletStrikes = {}
                 projectileOwnerStrikes = {}
                 weaponBlacklistStrikes = {}
+                burnPlayerStrikes = {}
                 spoofedBulletChallengeSequences = {}
                 weaponHistory = {}
                 trustedMovement = {}
@@ -18376,12 +18378,50 @@ end)
         end
     end)
 
-    AddEventHandler('fireEvent', function(sender)
-        if WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllFires ~= true then
+    AddEventHandler('fireEvent', function(sender, data)
+        -- CancelAllFires is the pre-existing, unconditional, owner-controlled global switch. Kept
+        -- byte-for-byte the same condition and CancelEvent() call as before (same `sender`
+        -- reassignment idiom clearPedTasksEvent/giveWeaponEvent already use below); it just no
+        -- longer returns early, so the per-attacker check below still runs when the switch is off
+        -- (the default) or when this specific sender is bypassed from it.
+        sender = validPlayer(sender)
+        if WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllFires == true
+            and sender and not bypassed(sender, 'CancelAllFires')
+        then
+            CancelEvent()
+        end
+        -- AntiBurnPlayer: unlike CancelAllFires (all-or-nothing, defaults off), this attributes a
+        -- fire specifically ignited on a player-owned ped the sender does not own - the "burn
+        -- player" griefing exploit - the same shape as the existing clearPedTasksEvent/
+        -- giveWeaponEvent foreign-ped checks right above, reusing foreignPlayerPed().
+        --
+        -- Field-name caveat (AGENTS.md Regel Nr. 3): FIRE_EVENT's payload is not officially
+        -- documented by CFX; the entity field name is reconstructed from community reverse-
+        -- engineering, not verified against a live FXServer. Both plausible names are tried. If
+        -- neither is present/numeric, foreignPlayerPed() returns nil and this simply never fires -
+        -- the same fail-open behavior every other handler in this file already has for a
+        -- malformed/unexpected payload, so a wrong field name costs missed coverage, never a
+        -- false ban.
+        --
+        -- A strike series (not an instant ban like the sibling foreign-ped checks) absorbs that
+        -- same uncertainty plus ordinary fire spread from a legitimate throw touching a bystander
+        -- once. CancelEvent() still fires immediately on every candidate regardless of the strike
+        -- count, protecting the targeted player right away; only the ban is deferred.
+        if not sender or not activeFor(sender, 'AntiBurnPlayer') or type(data) ~= 'table' then
             return
         end
-        sender = validPlayer(sender)
-        if sender and not bypassed(sender, 'CancelAllFires') then CancelEvent() end
+        local targetNetId = data.entityId
+        if type(targetNetId) ~= 'number' then targetNetId = data.entityGlobalId end
+        local owner = foreignPlayerPed(sender, targetNetId)
+        if not owner then return end
+        CancelEvent()
+        local confirmed, count = strikeState(burnPlayerStrikes, sender, 'burn', 3, 15000)
+        logPlayerDev(sender, ('fire event ignited foreign player %s %d/3'):format(tostring(owner), count))
+        if confirmed then
+            ban(sender, 'AntiBurnPlayer', ('Ignited player %s with a fire event %d times without owning that ped'):format(
+                tostring(owner), count
+            ))
+        end
     end)
 
     AddEventHandler('ptFxEvent', function(sender, data)
