@@ -107,5 +107,31 @@ Note: this host's Docker uses the containerd image store, so image/build-cache d
 `/var/lib/containerd`, not the classic `/var/lib/docker/overlay2` - `du` on `/var/lib/docker` alone
 will badly undercount it. Trust `docker system df` for the real picture.
 
+## Uptime alerts and database backups
+
+`scripts/uptime-check.sh` (installed at `/usr/local/sbin/wails-uptime-check.sh`, every minute via
+`wails-uptime-check.timer`) probes ingress `/readyz`, api `/healthz` and the website through
+Cloudflare. Two failures in a row post `@everyone` to the `DISCORD_WEBHOOK_SERVER` channel, recovery
+posts once more with the downtime; for the ingress it also says whether the container still answers
+on `127.0.0.1:3002`. State lives in `/var/lib/wails-uptime`. It runs on the host it watches, so a
+dead host stays silent. A deploy that takes the ingress away for more than a minute alerts too.
+
+`scripts/drive-backup.sh` (installed at `/usr/local/sbin/wails-drive-backup.sh`, daily at 04:15 via
+`wails-drive-backup.timer`) dumps `wails_panel` in custom format, checks it with `pg_restore --list`,
+uploads it to the Drive folder `Wails-DB-Backups` using the evidence store's `GOOGLE_DRIVE_*`
+credentials and trashes all but the newest 14 dumps. Any failure posts to the same Discord channel.
+Both scripts read their secrets from `current/Panel/.env.production`.
+
+```bash
+systemctl list-timers 'wails-*'
+systemctl start wails-drive-backup.service && journalctl -u wails-drive-backup -n 5
+```
+
+Restore: download a dump from the Drive folder, then
+`docker exec -i wails-panel-postgres-1 pg_restore -U wails -d <db> --no-owner --exit-on-error < dump`.
+Probed on 2026-09-23 against a scratch database: 32 of 33 tables identical, the one difference being
+rows `dev_log_batches` gained after the dump. `.env.production` (including the signing keys) is not
+part of this backup.
+
 Never commit or print `.env.production`; it contains production credentials and
 signing material.
