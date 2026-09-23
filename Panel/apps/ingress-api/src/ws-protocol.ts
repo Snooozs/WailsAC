@@ -192,6 +192,26 @@ export function createIngressWebSocketServer(): WebSocketServer {
   });
 }
 
+/** RFC 6455 1012 "Service Restart": tells every connected FXServer that the panel is being updated,
+ * so the resource can say so instead of reporting a lost connection. The close frame is not
+ * authenticated, so the resource treats it as log wording only, never as a trust signal. */
+export const PANEL_UPDATE_CLOSE_CODE = 1012;
+export const PANEL_UPDATE_CLOSE_REASON = "panel_update";
+
+export function closeSocketsForPanelUpdate(wss: WebSocketServer): number {
+  let closed = 0;
+  for (const ws of wss.clients) {
+    if (ws.readyState !== WebSocket.OPEN) continue;
+    try {
+      ws.close(PANEL_UPDATE_CLOSE_CODE, PANEL_UPDATE_CLOSE_REASON);
+      closed += 1;
+    } catch {
+      ws.terminate();
+    }
+  }
+  return closed;
+}
+
 /** Every accepted socket gets an Error listener immediately. OPEN sockets receive a controlled
  * 1011 close; protocol errors already in CLOSING retain their specific RFC close code. */
 export function attachWebSocketErrorCleanup(

@@ -4,6 +4,7 @@ import express from "express";
 import { authRouter } from "./routes/auth.js";
 import { evidenceRouter } from "./routes/evidence.js";
 import { attachIngressWebSocket } from "./ws.js";
+import { closeSocketsForPanelUpdate } from "./ws-protocol.js";
 import { startIngressMaintenance } from "./maintenance.js";
 import { startEvidenceOffload } from "./evidence-store/index.js";
 import { ingressSecurityHeaders } from "./security-headers.js";
@@ -64,10 +65,27 @@ app.use((error: unknown, _req: express.Request, res: express.Response, next: exp
 });
 
 const server = createServer(app);
-attachIngressWebSocket(server);
+const wss = attachIngressWebSocket(server);
 startIngressMaintenance();
 startEvidenceOffload();
 
 server.listen(PORT, () => {
   console.log(`@wails/ingress-api listening on http://localhost:${PORT}`);
 });
+
+// Node runs as PID 1 in the container, where an unhandled SIGTERM is ignored: Docker waited its
+// full 10s stop timeout and then SIGKILLed, and every FXServer saw an unexplained drop. Close each
+// socket with 1012 instead so the resource can report a panel update, then exit once the close
+// frames have had time to leave through Apache and Cloudflare.
+const PANEL_UPDATE_EXIT_DELAY_MS = 1500;
+let shuttingDown = false;
+function shutdownForPanelUpdate(signal: NodeJS.Signals) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  const closed = closeSocketsForPanelUpdate(wss);
+  console.log(`${signal}: closed ${closed} FXServer connection(s) for a panel update`);
+  server.close();
+  setTimeout(() => process.exit(0), PANEL_UPDATE_EXIT_DELAY_MS);
+}
+process.on("SIGTERM", shutdownForPanelUpdate);
+process.on("SIGINT", shutdownForPanelUpdate);

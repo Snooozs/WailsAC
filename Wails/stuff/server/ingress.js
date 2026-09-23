@@ -46,6 +46,9 @@ const AUTH_CAPABILITIES = Object.freeze([
 
 let socket = null;
 let sessionInfo = null;
+// True after the panel closed the current socket with 1012 (Service Restart) because it is being
+// updated. The close frame is not authenticated, so this only changes console wording in server.lua.
+let lastCloseWasPanelUpdate = false;
 // The current socket's control-plane WebSocket crypto state (see performControlPlaneKeyExchange
 // and connect() below) — null exactly when `socket` is a legacy-update (protocolVersion 3)
 // connection, which never runs the key exchange and stays plaintext by design. Reset alongside
@@ -2915,6 +2918,7 @@ function connect(version, mode) {
                     legacyDetectionPolicy: message.legacyDetectionPolicy
                 };
                 socket = ws;
+                lastCloseWasPanelUpdate = false;
                 controlPlaneState = controlPlaneWsState;
                 resolve({
                     connectionAttemptId: attempt.id,
@@ -3067,6 +3071,7 @@ function connect(version, mode) {
                 // completed while its close event was still queued.
                 if (activeConnectAttempt === attempt) activeConnectAttempt = null;
                 if (socket === ws) {
+                    lastCloseWasPanelUpdate = !!event && event.code === 1012;
                     socket = null;
                     sessionInfo = null;
                     controlPlaneState = null;
@@ -3203,6 +3208,7 @@ registerPrivateExport(
     (version, requestId) => deliver(requestId, connect(version, 'legacy-update'))
 );
 registerPrivateExport('wailsIsConnected', () => socket !== null && socket.readyState === 1);
+registerPrivateExport('wailsLastCloseWasPanelUpdate', () => socket === null && lastCloseWasPanelUpdate);
 registerPrivateExport('wailsResourceBootId', () => resourceBootId);
 registerPrivateExport('wailsMarkAuthReady', (attemptId) => {
     const attempt = activeConnectAttempt;

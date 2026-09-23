@@ -1,6 +1,6 @@
 import type { Server } from "node:http";
 import Redis from "ioredis";
-import type { RawData } from "ws";
+import type { RawData, WebSocketServer } from "ws";
 import { db, type License } from "@wails/database";
 import {
   AUTH_PROTOCOL_VERSION,
@@ -759,7 +759,7 @@ async function routeMessage(
  * lifetime, no further signing needed per message. Closing the socket ends the session; the
  * FiveM client must re-auth to get a fresh token for a new connection (see AGENTS.md).
  */
-export function attachIngressWebSocket(server: Server) {
+export function attachIngressWebSocket(server: Server): WebSocketServer {
   const wss = createIngressWebSocketServer();
   const preauthUpgradeLimiter = createBoundedKeyedFixedWindow(
     PREAUTH_UPGRADE_RATE_BURST,
@@ -1451,4 +1451,5 @@ export function attachIngressWebSocket(server: Server) {
     }
   });
   });
+  return wss;
 }

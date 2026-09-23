@@ -969,6 +969,15 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   `lockProtectionGate`-Aufrufer angehängt: fehlende `server.cfg`-Permissions und Server-Tamper
   sind Konfigurations-/Sicherheitsprobleme, keine Konnektivitäts-Blips, und springen direkt in den
   harten Lockdown – eine Gnadenfrist wäre dort eine echte Regression.
+  **Panel-Update (Stand 2026-09-23, von Claude; nie gegen einen echten FXServer getestet).**
+  `ingress-api` fängt SIGTERM/SIGINT ab (Node läuft im Container als PID 1 und ignorierte SIGTERM
+  bisher, Docker killte erst nach 10s), schließt jeden offenen Socket mit **1012** (`panel_update`)
+  und beendet sich nach 1,5s. `ingress.js` merkt sich den 1012-Close des aktuellen Sockets
+  (`wailsLastCloseWasPanelUpdate`), `server.lua` zeigt dann „The Wails panel is being updated…“ statt
+  „License server connection lost“. Der Close-Frame ist **unauthentifiziert**: er darf nur den
+  Konsolentext ändern, nie Offline-Mode, Gnadenfrist oder Gate — `test-wails-security.mjs` pinnt
+  genau drei Vergleiche gegen `PANEL_UPDATE_REASON`. Der Panel-Teil wirkt ab Deploy, der neue Text
+  erst nach einem Resource-Release.
 - **Native-Cross-Check (Stand 2026-07-25, scharf).** `nativeCrossCheckConfig` in `client.lua`
   (`enabled = true`, `intervalMs = 15000`, 12 Targets) vergleicht rotierend je eine benannte
   Getter-Native gegen einen rohen `Citizen.InvokeNative(hash, ...)`-Aufruf mit demselben echten

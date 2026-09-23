@@ -5331,6 +5331,16 @@ end
 -- Soft counterpart to lockProtectionGate for a transient connectivity loss during an already-open
 -- session. If the gate is already closed (or was never opened - e.g. still starting up), there is
 -- no session continuity worth preserving, so this just defers straight to the hard lockdown.
+-- The panel closes every socket with 1012 while it is being updated (ingress.js tracks it). That
+-- close frame is not authenticated, so it only changes the wording below - offline mode, grace
+-- period and gate behave exactly as for any other connection loss.
+WailsSessionSecurityPrivate.PANEL_UPDATE_REASON = 'panel update in progress'
+WailsSessionSecurityPrivate.connectionLostReason = function()
+    local ok, panelUpdate = pcall(function() return ingress():wailsLastCloseWasPanelUpdate() end)
+    if ok and panelUpdate == true then return WailsSessionSecurityPrivate.PANEL_UPDATE_REASON end
+    return 'license server connection lost'
+end
+
 WailsSessionSecurityPrivate.announceControlPlaneInterruption = function(now)
     if not OFFLINE_STATE.interruptionActive or OFFLINE_STATE.announced then
         return false
@@ -5341,6 +5351,10 @@ WailsSessionSecurityPrivate.announceControlPlaneInterruption = function(now)
     )
     if elapsed < OFFLINE_STATE.briefInterruptionThresholdMs then return false end
     OFFLINE_STATE.announced = true
+    if OFFLINE_STATE.interruptionReason == WailsSessionSecurityPrivate.PANEL_UPDATE_REASON then
+        logWarn('The Wails panel is being updated. Reconnecting automatically...')
+        return true
+    end
     logWarn(('License server connection lost; waiting for recovery (%s).'):format(
         tostring(OFFLINE_STATE.interruptionReason or 'unknown reason')
     ))
@@ -5361,7 +5375,9 @@ WailsSessionSecurityPrivate.finishControlPlaneInterruption = function()
     OFFLINE_STATE.interruptionStartedAt = 0
     OFFLINE_STATE.interruptionReason = nil
     OFFLINE_STATE.announced = false
-    if wasAnnounced then
+    if wasAnnounced and reason == WailsSessionSecurityPrivate.PANEL_UPDATE_REASON then
+        logOk(('Panel update finished; reconnected after %.1f seconds.'):format(elapsed / 1000))
+    elseif wasAnnounced then
         logOk(('Reconnected after %.1f seconds.'):format(elapsed / 1000))
     else
         logDev(('brief license-server interruption recovered in %dms: %s'):format(
@@ -5645,7 +5661,7 @@ local function connect()
         printConnectedBanner(result.serverName or '?')
     elseif OFFLINE_STATE.interruptionActive and not OFFLINE_STATE.announced then
         logDev('license-server socket restored during brief-interruption window')
-    else
+    elseif OFFLINE_STATE.interruptionReason ~= WailsSessionSecurityPrivate.PANEL_UPDATE_REASON then
         logOk('Trying to reconnect to the license server...')
     end
     return true
@@ -5779,7 +5795,7 @@ end)
 -- ---------------------------------------------------------------------------
 local function heartbeat()
     if not ingress():wailsIsConnected() then
-        enterOfflineModeOrLockGate('license server connection lost')
+        enterOfflineModeOrLockGate(WailsSessionSecurityPrivate.connectionLostReason())
         if not connect() then return false end
     end
     if not WailsSessionSecurityPrivate.completeBootPreflight() then return false end
@@ -7318,7 +7334,7 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
         return false
     end
     if not ingress():wailsIsConnected() then
-        enterOfflineModeOrLockGate('license server connection lost')
+        enterOfflineModeOrLockGate(WailsSessionSecurityPrivate.connectionLostReason())
         return false
     end
 

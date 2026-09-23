@@ -19,6 +19,9 @@ import {
   runUpgradeSafely,
   rejectIngressUpgrade,
   attachWebSocketErrorCleanup,
+  closeSocketsForPanelUpdate,
+  PANEL_UPDATE_CLOSE_CODE,
+  PANEL_UPDATE_CLOSE_REASON,
   UPGRADE_REJECT_STATUS,
 } from "./ws-protocol.js";
 
@@ -342,6 +345,40 @@ describe("ingress WebSocket protocol shell", () => {
     client.send(Buffer.alloc(INGRESS_WS_MAX_PAYLOAD_BYTES + 1));
 
     await expect(closeCode).resolves.toBe(1009);
+    await new Promise<void>((resolve) => wss.close(() => resolve()));
+    await new Promise<void>((resolve, reject) => {
+      httpServer.close((error) => (error ? reject(error) : resolve()));
+    });
+  }, 10_000);
+
+  it("tells every open FXServer socket about a panel update with 1012", async () => {
+    const httpServer: Server = createServer();
+    const wss = createIngressWebSocketServer();
+    httpServer.on("upgrade", (req, socket, head) => {
+      wss.handleUpgrade(req, socket, head, (ws) => {
+        attachWebSocketErrorCleanup(ws, () => {});
+        wss.emit("connection", ws, req);
+      });
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", resolve));
+    const address = httpServer.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+    const clients = [0, 1].map(() => new WebSocket(`ws://127.0.0.1:${address.port}`));
+    const closes = clients.map((client) => new Promise<[number, string]>((resolve) => {
+      client.on("error", () => {});
+      client.on("close", (code, reason) => resolve([code, reason.toString()]));
+    }));
+    await Promise.all(clients.map((client) => new Promise<void>((resolve) => client.on("open", () => resolve()))));
+    await vi.waitFor(() => expect(wss.clients.size).toBe(2));
+
+    expect(closeSocketsForPanelUpdate(wss)).toBe(2);
+    for (const close of closes) {
+      await expect(close).resolves.toEqual([PANEL_UPDATE_CLOSE_CODE, PANEL_UPDATE_CLOSE_REASON]);
+    }
+    expect(PANEL_UPDATE_CLOSE_CODE).toBe(1012);
+    expect(closeSocketsForPanelUpdate(wss)).toBe(0);
+
     await new Promise<void>((resolve) => wss.close(() => resolve()));
     await new Promise<void>((resolve, reject) => {
       httpServer.close((error) => (error ? reject(error) : resolve()));

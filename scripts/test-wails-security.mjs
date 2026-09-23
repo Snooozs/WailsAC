@@ -7113,15 +7113,32 @@ assert.match(
 );
 // Connectivity-loss triggers use the soft entry point...
 for (const snippet of [
-  "enterOfflineModeOrLockGate('license server connection lost')",
+  "enterOfflineModeOrLockGate(WailsSessionSecurityPrivate.connectionLostReason())",
   "enterOfflineModeOrLockGate('license server heartbeat failed')",
 ]) {
   assert.ok(server.includes(snippet), `expected connectivity-loss trigger to use offline mode: ${snippet}`);
 }
 assert.equal(
-  server.split("enterOfflineModeOrLockGate('license server connection lost')").length - 1,
+  server.split("enterOfflineModeOrLockGate(WailsSessionSecurityPrivate.connectionLostReason())").length - 1,
   2,
   "both connection-lost call sites (heartbeat + refreshBanList) must use offline mode",
+);
+// A panel update (1012 close frame, unauthenticated) may only change wording. Its reason is read in
+// exactly the three log sites and nowhere that decides anything.
+assert.match(
+  server,
+  /connectionLostReason = function\(\)[\s\S]{0,300}wailsLastCloseWasPanelUpdate\(\)[\s\S]{0,200}return 'license server connection lost'/,
+);
+assert.equal(
+  server.split("== WailsSessionSecurityPrivate.PANEL_UPDATE_REASON").length - 1
+    + server.split("~= WailsSessionSecurityPrivate.PANEL_UPDATE_REASON").length - 1,
+  3,
+  "PANEL_UPDATE_REASON must only select log wording (announce, finish, connect)",
+);
+assert.match(nodeTransport, /lastCloseWasPanelUpdate = !!event && event\.code === 1012;/);
+assert.match(
+  nodeTransport,
+  /registerPrivateExport\('wailsLastCloseWasPanelUpdate', \(\) => socket === null && lastCloseWasPanelUpdate\)/,
 );
 // ...security/config triggers must NOT be softened by offline mode.
 for (const snippet of [
