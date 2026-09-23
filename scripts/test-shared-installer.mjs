@@ -653,20 +653,33 @@ assert.ok(serverBase64Block.includes("base64Encode"), "the server base64 encoder
 const clientloaderRuntime = (scenario) => runLuaVector(`
   local scenario = '${scenario}'
   local timer, invoking, stubInvoking = 0, nil, nil
-  local wailsHandlers, wailsExports, coroutines = {}, {}, {}
+  local wailsHandlers, wailsExports, coroutines, stubEvents = {}, {}, {}, {}
   local counts = { requests = 0, chunkAcks = 0, bootstraps = 0, successes = 0, failures = 0 }
   local progressLines = {}
-  local failureReason = ''
+  local failureReason, lastSuccessAt = '', -1
+  executionOrder = {}
   local managed = { generic = true }
-  if scenario == 'ordered' then managed.zeta = true; managed.alpha = true end
+  if scenario == 'ordered' or scenario == 'blocked' then managed.zeta = true; managed.alpha = true end
   local requestOrder, requested = {}, {}
-  local payloadCode = '--' .. string.rep('x', 70000)
-    .. '\\nclientloaderExecuted = (clientloaderExecuted or 0) + 1\\n'
+  local function payloadFor(resource)
+    return '--' .. string.rep('x', 70000)
+      .. '\\nclientloaderExecuted = (clientloaderExecuted or 0) + 1\\n'
+      .. 'executionOrder[#executionOrder + 1] = "' .. resource .. '"\\n'
+  end
   local token = 'abcdef0123456789abcdef0123456789'
   local function djb2(value)
     local hash = 5381
     for index = 1, #value do hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF end
     return hash
+  end
+  -- Honours Wait durations, so a stub that is not woken really waits for its fallback poll.
+  local function spawn(fn) coroutines[#coroutines + 1] = { co = coroutine.create(fn), wakeAt = 0 } end
+  local function emitStubEvent(name, ...)
+    for _, callback in ipairs(stubEvents[name] or {}) do
+      stubInvoking = 'Wails'
+      callback(...)
+      stubInvoking = nil
+    end
   end
 
   -- Wails client chunk environment (only what the transfer block touches).
@@ -675,6 +688,9 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
     type = type, pairs = pairs, pcall = pcall, tostring = tostring,
     string = string, table = table, math = math,
     Citizen = { Wait = function(ms) coroutine.yield(ms) end },
+    SignalClientLoaderReady = function(resource)
+      emitStubEvent('__cfx_internal:wails:clientloader-ready', resource)
+    end,
   }
   local secureControlHandlers = {}
   local LPH_NO_VIRTUALIZE = function(fn) return fn end
@@ -702,9 +718,10 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
   local function readClientTimer() return timer end
   local function internalRegisterNetEvent() end
   local function internalAddEventHandler(name, callback) wailsHandlers[name] = callback end
-  local threadRuntime = { create = function(fn) coroutines[#coroutines + 1] = coroutine.create(fn) end }
+  local threadRuntime = { create = spawn }
   ${exportHelper}
   local function deliverChunk(resource, chunkIndex)
+    local payloadCode = payloadFor(resource)
     local chunkData = payloadCode:sub((chunkIndex - 1) * 65536 + 1, chunkIndex * 65536)
     -- Chunks arrive only through the encrypted control channel, base64 on the wire.
     assert(wailsHandlers['__wails_clientloader:payload-chunk'] == nil, 'no plaintext chunk event')
@@ -724,7 +741,12 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
       if resource == 'generic' then
         counts.requests = counts.requests + 1
         if counts.requests == 1 then
+          -- Pipelined server: payloads arrive in any order, ahead of execution.
           deliverChunk(resource, 2); deliverChunk(resource, 2); deliverChunk(resource, 1)
+          if scenario == 'ordered' or scenario == 'blocked' then
+            deliverChunk('alpha', 1); deliverChunk('alpha', 2)
+          end
+          if scenario == 'ordered' then deliverChunk('zeta', 2); deliverChunk('zeta', 1) end
         end
       end
     elseif name == '__wails_clientloader:chunk-ack' then
@@ -732,12 +754,14 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
     elseif name == '__wails_clientloader:bootstrap' then
       counts.bootstraps = counts.bootstraps + 1
       assert(second == token)
+      assert(#executionOrder == counts.successes, 'a bootstrap must follow the previous success')
       if scenario ~= 'no-bootstrap-ack' then
         wailsHandlers['__wails_clientloader:bootstrap-ack'](resource, second)
       end
     elseif name == '__wails_clientloader:success' then
       counts.successes = counts.successes + 1
-      assert(resource == 'generic' and second == token)
+      assert(second == token and executionOrder[counts.successes] == resource)
+      lastSuccessAt = timer
     elseif name == '__wails_clientloader:failure' then
       counts.failures = counts.failures + 1
       failureReason = second
@@ -747,26 +771,26 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
   ${clientloaderTransferBlock}
 
   -- Target resource environment: the shipped stub, with exports resolving through the invoker.
-  do
-    local stubHandlers = {}
+  local function loadStub(resourceName)
     local stubEnv = setmetatable({
       IsDuplicityVersion = function() return false end,
-      GetCurrentResourceName = function() return 'generic' end,
+      GetCurrentResourceName = function() return resourceName end,
       GetInvokingResource = function() return stubInvoking end,
-      AddEventHandler = function(name, callback) stubHandlers[name] = callback end,
-      CreateThread = function(fn) coroutines[#coroutines + 1] = coroutine.create(fn) end,
+      AddEventHandler = function(name, callback)
+        stubEvents[name] = stubEvents[name] or {}
+        table.insert(stubEvents[name], callback)
+      end,
+      CreateThread = spawn,
       Wait = function(ms) coroutine.yield(ms) end,
       print = function() end,
       TriggerEvent = function(name)
         if name == '__cfx_internal:wails:installed-runtime-probe' then
-          stubInvoking = 'Wails'
-          stubHandlers['__cfx_internal:wails:installed-runtime-ready']()
-          stubInvoking = nil
+          emitStubEvent('__cfx_internal:wails:installed-runtime-ready')
         end
       end,
       exports = { Wails = setmetatable({}, { __index = function(_, exportName)
         return function(_, ...)
-          invoking = 'generic'
+          invoking = resourceName
           local result = resolveExport(exportName)(...)
           invoking = nil
           return result
@@ -776,10 +800,13 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
     assert(load(${JSON.stringify(clientloaderLua)}, '@clientloader.lua', 't', stubEnv))()
   end
 
-  if scenario == 'ordered' then
+  if scenario == 'ordered' or scenario == 'blocked' then
     for _, started in ipairs({ 'zeta', 'alpha', 'generic', 'unmanaged' }) do
+      if managed[started] then loadStub(started) end
       wailsHandlers['onClientResourceStart'](started)
     end
+  else
+    loadStub('generic')
   end
 
   -- An unmanaged resource must never be served, and must not create transfer state.
@@ -788,36 +815,50 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
   invoking = nil
 
   for _ = 1, 400 do
-    local alive = false
     for index = 1, #coroutines do
       local thread = coroutines[index]
-      if coroutine.status(thread) ~= 'dead' then
-        alive = true
-        local ok, err = coroutine.resume(thread)
-        assert(ok, err)
+      if coroutine.status(thread.co) ~= 'dead' and timer >= thread.wakeAt then
+        local ok, waitMs = coroutine.resume(thread.co)
+        assert(ok, waitMs)
+        thread.wakeAt = timer + (tonumber(waitMs) or 0)
       end
     end
     timer = timer + 100
-    if not alive then break end
   end
   return counts.requests, counts.chunkAcks, counts.bootstraps, counts.successes, counts.failures,
     clientloaderExecuted or 0, failureReason,
-    table.concat(requestOrder, ','), table.concat(progressLines, '|')
-`, 9);
+    table.concat(requestOrder, ','), table.concat(progressLines, '|'),
+    table.concat(executionOrder, ','), lastSuccessAt
+`, 11);
 
 assert.deepEqual(
-  clientloaderRuntime("happy"),
+  clientloaderRuntime("happy").slice(0, 10),
   [1, 3, 1, 1, 0, 1, "", "generic",
-    "active|loading:generic|loaded:generic|initialized"],
+    "active|loading:generic|loaded:generic|initialized", "generic"],
   "out-of-order and duplicate chunks must be acknowledged, reassembled, bootstrapped and executed exactly once",
 );
 {
   // Requests go out in resource START order (FiveM's dependency order), not hash order, and an
-  // unmanaged resource never gets one. Unfinished resources keep "initialized" from being shown.
+  // unmanaged resource never gets one. Payloads arrive pipelined and in reverse; execution still
+  // follows start order, one bootstrap at a time.
   const ordered = clientloaderRuntime("ordered");
   assert.equal(ordered[7], "zeta,alpha,generic");
-  assert.equal(ordered[5], 1, "the served resource must still run exactly once");
-  assert.doesNotMatch(ordered[8], /initialized/);
+  assert.equal(ordered[9], "zeta,alpha,generic", "execution must follow start order, not arrival order");
+  assert.equal(ordered[5], 3);
+  assert.equal(ordered[3], 3);
+  assert.equal(
+    ordered[8],
+    "active|loading:zeta|loaded:zeta|loading:alpha|loaded:alpha|loading:generic|loaded:generic|initialized",
+  );
+  // The stubs' fallback poll is 1s; all three finishing well before it proves the ready signal
+  // woke each stub the moment its bootstrap was acknowledged.
+  assert.ok(ordered[10] >= 0 && ordered[10] < 1000, `three resources took ${ordered[10]}ms`);
+}
+{
+  // A fully received resource never overtakes an earlier one that is still missing.
+  const blocked = clientloaderRuntime("blocked");
+  assert.deepEqual([blocked[2], blocked[3], blocked[5], blocked[9]], [0, 0, 0, ""]);
+  assert.doesNotMatch(blocked[8], /loading|initialized/);
 }
 {
   const [, , bootstraps, successes, failures, executed, reason] = clientloaderRuntime("no-bootstrap-ack");

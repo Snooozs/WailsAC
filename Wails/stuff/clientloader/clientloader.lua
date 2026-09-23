@@ -4,29 +4,13 @@ if IsDuplicityVersion() then return end
 
 local resourceName = GetCurrentResourceName()
 local wailsReady = false
+local started = false
 
 AddEventHandler('__cfx_internal:wails:installed-runtime-ready', function()
     if GetInvokingResource() == 'Wails' then wailsReady = true end
 end)
 
-local function poll()
-    local ok, result = pcall(function() return exports.Wails:ClientLoaderPoll() end)
-    if ok then return result end
-end
-
-CreateThread(function()
-    TriggerEvent('__cfx_internal:wails:installed-runtime-probe')
-    local files
-    while type(files) ~= 'table' do
-        Wait(wailsReady and 100 or 250)
-        if not wailsReady then
-            TriggerEvent('__cfx_internal:wails:installed-runtime-probe')
-        else
-            files = poll()
-            if files == 'failed' then return end
-        end
-    end
-
+local function run(files)
     for index = 1, #files do
         local file = files[index]
         local chunk, loadError = load(file.code, '@@clientloader: ' .. file.name, 'bt')
@@ -49,4 +33,33 @@ CreateThread(function()
         end
     end
     pcall(function() exports.Wails:ClientLoaderDone() end)
+end
+
+-- The export hands the files out exactly once, so a wake and a fallback poll cannot both run them.
+local function tryLoad()
+    if started then return end
+    local ok, files = pcall(function() return exports.Wails:ClientLoaderPoll() end)
+    if not ok then return end
+    if files == 'failed' then
+        started = true
+    elseif type(files) == 'table' then
+        started = true
+        run(files)
+    end
+end
+
+AddEventHandler('__cfx_internal:wails:clientloader-ready', function(target)
+    if GetInvokingResource() == 'Wails' and target == resourceName then CreateThread(tryLoad) end
+end)
+
+CreateThread(function()
+    TriggerEvent('__cfx_internal:wails:installed-runtime-probe')
+    while not started do
+        Wait(wailsReady and 1000 or 250)
+        if not wailsReady then
+            TriggerEvent('__cfx_internal:wails:installed-runtime-probe')
+        else
+            tryLoad()
+        end
+    end
 end)

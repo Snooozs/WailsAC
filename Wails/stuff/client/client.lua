@@ -1358,6 +1358,7 @@ do
     local eventSourceValid = eventSource == 'citizen:/scripting/lua/scheduler.lua'
     Trusted.eventBridgeReady = false
     Trusted.SignalInstalledRuntimeReady = Trusted.PublicSurface.deny
+    Trusted.SignalClientLoaderReady = Trusted.PublicSurface.deny
     if Trusted.type(Trusted.debug.getupvalue) == 'function'
         and Trusted.type(trustedTriggerServerEvent) == 'function'
     then
@@ -1409,6 +1410,16 @@ do
             local payload = trustedMsgpackPackArgs()
             return trustedTriggerEventInternal(
                 '__cfx_internal:wails:installed-runtime-ready',
+                payload,
+                payload:len()
+            )
+        end
+        -- Same discipline: one fixed local event, whose only argument is the resource name the
+        -- managed stubs compare against their own. It wakes the stub whose payload is ready.
+        Trusted.SignalClientLoaderReady = function(resource)
+            local payload = trustedMsgpackPackArgs(Trusted.tostring(resource))
+            return trustedTriggerEventInternal(
+                '__cfx_internal:wails:clientloader-ready',
                 payload,
                 payload:len()
             )
@@ -10958,7 +10969,7 @@ end
 -- Auto Clientloader transfer (Beta). Each managed target resource carries only a readable stub
 -- (stuff/clientloader/clientloader.lua) that pulls its finished Lua from the two exports below and
 -- runs it in its own resource. Everything else - broker requests, chunk validation and ACKs,
--- checksums, the delivery-token bootstrap handshake and all deadlines - happens here, inside the
+-- checksums, execution order, the delivery-token bootstrap handshake and all deadlines - happens here, inside the
 -- obfuscated chunk, once for all resources. server.lua's broker is unchanged apart from sending to
 -- fixed event names with the target resource as the first argument. Nothing here is detection
 -- logic, and nothing here executes payload code: that stays in the target resource.
@@ -10974,6 +10985,7 @@ do
         successEvent = '__wails_clientloader:success',
         timeoutMs = 80000,
         bootstrapTimeoutMs = 5000,
+        bootstrapResendMs = 500,
         runTimeoutMs = 60000,
         maxFiles = 1024,
         maxPayloadBytes = 200 * 1024 * 1024,
@@ -11132,6 +11144,27 @@ do
         return state
     end
 
+    -- The server streams payloads ahead of execution; execution order is decided only here. The
+    -- first unfinished entry in start order is the only one that may bootstrap, so a fully received
+    -- resource ('loaded') waits for every resource that started before it. A failed entry stops the
+    -- chain: the server drops the player for it anyway.
+    function CL.advance()
+        for index = 1, #CL.order do
+            local entry = CL.order[index]
+            local resource, state = entry.resource, entry.state
+            if CL.resources[resource] == state and state.phase ~= 'finished' then
+                if state.phase == 'loaded' then
+                    state.phase = 'bootstrapping'
+                    state.phaseStartedAt = readClientTimer()
+                    state.nextSendAt = state.phaseStartedAt + CL.bootstrapResendMs
+                    CL.progress('loading', resource)
+                    CL.send(CL.bootstrapEvent, resource, state.token)
+                end
+                return
+            end
+        end
+    end
+
     function CL.onChunk(resource, deliveryToken, fileCount, fileIndex, fileName, fileChecksum,
         chunkIndex, chunkCount, chunkData, chunkChecksum)
         local state = CL.resources[resource]
@@ -11161,7 +11194,6 @@ do
                 CL.announced = true
                 CL.progress('active')
             end
-            CL.progress('loading', resource)
         elseif transfer.token ~= deliveryToken or transfer.fileCount ~= fileCount then
             CL.fail(resource, state, 'chunk_conflict', fileName)
             return
@@ -11221,9 +11253,8 @@ do
         state.transfer = nil
         state.files = files
         state.token = deliveryToken
-        state.phase = 'bootstrapping'
-        state.phaseStartedAt = readClientTimer()
-        state.nextSendAt = 0
+        state.phase = 'loaded'
+        CL.advance()
     end
 
     internalRegisterNetEvent(CL.statusEvent)
@@ -11261,6 +11292,7 @@ do
         end
         state.phase = 'ready'
         state.phaseStartedAt = readClientTimer()
+        Trusted.pcall(Trusted.SignalClientLoaderReady, resource)
     end)
 
     -- Managed resources only ever start after Wails (the installer never converts one that started
@@ -11276,7 +11308,6 @@ do
 
     if Trusted.registerInstalledActionExport then
         -- Returns nil while the payload is not ready yet, the file list exactly once, or 'failed'.
-        -- Only mutates state; every network send happens on the worker below.
         Trusted.registerInstalledActionExport('ClientLoaderPoll', function()
             local resource = CL.invokingManagedResource()
             if not resource then return 'failed' end
@@ -11298,13 +11329,20 @@ do
         Trusted.registerInstalledActionExport('ClientLoaderDone', function()
             local resource = CL.invokingManagedResource()
             local state = resource and CL.resources[resource] or nil
-            if Trusted.type(state) == 'table' and state.phase == 'running' then state.phase = 'done' end
+            if Trusted.type(state) ~= 'table' or state.phase ~= 'running' then return end
+            -- success before the next bootstrap: both are ordered net events from this client.
+            state.phase = 'finished'
+            CL.send(CL.successEvent, resource, state.token)
+            CL.progress('loaded', resource)
+            CL.advance()
         end)
     end
 
     threadRuntime.create(function()
         while true do
             local active = false
+            -- Safety net for a head entry that went stale (resource stopped) while others wait.
+            CL.advance()
             local now = readClientTimer()
             for index = 1, #CL.order do
                 local entry = CL.order[index]
@@ -11324,23 +11362,22 @@ do
                         state.nextSendAt = now + (state.acknowledged and 15000 or 1000)
                         CL.send(CL.requestEvent, resource)
                     end
+                elseif phase == 'loaded' then
+                    active = true
                 elseif phase == 'bootstrapping' then
+                    -- CL.advance sent the first bootstrap; this only retries a lost one.
                     active = true
                     if now - state.phaseStartedAt >= CL.bootstrapTimeoutMs then
                         CL.fail(resource, state, 'bootstrap_timeout', resource)
                     elseif now >= state.nextSendAt then
                         CL.send(CL.bootstrapEvent, resource, state.token)
-                        state.nextSendAt = now + 100
+                        state.nextSendAt = now + CL.bootstrapResendMs
                     end
                 elseif phase == 'ready' or phase == 'running' then
                     active = true
                     if now - state.phaseStartedAt >= CL.runTimeoutMs then
                         CL.fail(resource, state, 'stub_timeout', resource)
                     end
-                elseif phase == 'done' then
-                    state.phase = 'finished'
-                    CL.send(CL.successEvent, resource, state.token)
-                    CL.progress('loaded', resource)
                 end
             end
             if CL.announced and not active and not CL.initialized then

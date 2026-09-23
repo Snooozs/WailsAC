@@ -1272,14 +1272,19 @@ deployed/getestet.
   ausführt — also auch vor unserem Bootstrap. Diese Resources erscheinen im Installer-Report als
   `partially_converted_shim_provider`. Die Regel deckt damit auch `ox_lib`, `oxmysql` und künftige
   Shim-Anbieter ab.
-- **Zustellung ist eine geordnete Queue pro Spieler (Stand 2026-08-26).** Es gibt keine
-  Größen-Abkürzung mehr (`wails_clientloader_threshold` und der Direktversand sind entfernt): jedes
-  Payload läuft durch `state.transferQueue` in Request-Reihenfolge, und der Worker rückt erst weiter,
-  wenn der Client den Ausführungs-ACK gemeldet hat — Chunk-ACKs allein beweisen nur Zustellung. Die
-  Request-Reihenfolge ist FiveMs eigene Resource-Startreihenfolge und damit Abhängigkeitsreihenfolge;
-  genau die zu erhalten ist der Grund, warum ein abhängiges Script nicht mehr vor seinem Framework-
-  Core laufen kann. Ein abgelaufenes Delivery-Deadline setzt `deadlineExpired` und gibt die Queue
-  frei, damit ein stummer Client den Worker nicht dauerhaft blockiert. Die Client-Seite des
+- **Übertragung gepipelinet, Ausführung geordnet (Stand 2026-09-23).** Es gibt keine
+  Größen-Abkürzung (`wails_clientloader_threshold` und der Direktversand sind entfernt): jedes
+  Payload läuft durch `state.transferQueue` in Request-Reihenfolge, der Worker wartet aber nur auf
+  die Chunk-ACKs, **nicht** auf die Ausführung — die nächste Resource streamt, während die vorige
+  läuft. Die Ausführungsreihenfolge erzwingt allein der Client: `CL.advance()` bootstrappt nur den
+  ersten nicht fertigen Eintrag in `CL.order` (Startreihenfolge = Abhängigkeitsreihenfolge), ein
+  vollständig empfangenes Payload (`loaded`) wartet auf jede früher gestartete Resource. Bootstrap
+  und `success` gehen sofort beim Zustandswechsel raus; der Stub wird über das feste lokale Event
+  `__cfx_internal:wails:clientloader-ready` (`Trusted.SignalClientLoaderReady`) geweckt und fragt
+  nur als Fallback sekündlich. Weil eine späte Resource legitim hinter allen früheren wartet, schlägt
+  das Delivery-Deadline nur bei Stillstand zu: jede abgeschlossene Resource desselben Spielers
+  (`state.completions`) startet es neu. `success` wird nie wiederholt; die Buckets `clientloader`/
+  `clientloaderack` sind deshalb für einen ganzen Join innerhalb eines Fensters bemessen. Die Client-Seite des
   Protokolls (Broker-Requests, Chunk-Validierung und -ACKs, Prüfsummen, Delivery-Token-Bootstrap,
   alle Deadlines) läuft seit 2026-09-23 einmal zentral im Block „Auto Clientloader transfer“ in
   `client.lua`; der Server sendet dafür an feste Event-Namen mit der Zielresource als erstem

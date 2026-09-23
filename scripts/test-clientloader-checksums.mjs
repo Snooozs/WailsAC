@@ -65,15 +65,10 @@ private.autoClientLoaderStateCurrent = function(id, state)
 end
 private.startAutoClientLoaderDeliveryDeadline = function() end
 private.failAutoClientLoaderPlayer = function() error('unexpected transfer failure') end
-local runningId
 local function CreateThread(fn) threads[#threads + 1] = { co = coroutine.create(fn) } end
+-- The worker must not park on the client's execution ACK any more; transfers are pipelined.
 local function Wait(ms)
-  local state = broker.players[runningId]
-  if ms == 100 and private.autoClientLoaderAllChunksAcknowledged(state.delivered.fixture) then
-    assert(state.completed.fixture ~= true, 'execution wait must follow chunk delivery')
-    executionWaits = executionWaits + 1
-    state.completed.fixture = true
-  end
+  if ms == 100 then executionWaits = executionWaits + 1 end
   coroutine.yield(ms)
 end
 local LPH_NO_VIRTUALIZE = function(fn) return fn end
@@ -115,7 +110,6 @@ local function drain()
     for _, thread in ipairs(threads) do
       if coroutine.status(thread.co) ~= 'dead' then
         alive = true
-        runningId = thread.id
         local ok, message = coroutine.resume(thread.co)
         assert(ok, message)
       end
@@ -130,9 +124,10 @@ local first, second = start(1, prepared), start(2, private.prepareAutoClientLoad
 assert(first.delivered.fixture.prepared == second.delivered.fixture.prepared)
 drain()
 assert(hashCalls == 8 and reads == 3, 'three file hashes plus five unique chunk hashes, not per player/resend')
-assert(sends == 11 and executionWaits == 2)
+assert(sends == 11 and executionWaits == 0)
 assert(first.attempts['1:1'] == 2 and second.attempts['1:1'] == 1)
-assert(first.completed.fixture and second.completed.fixture)
+assert(private.autoClientLoaderAllChunksAcknowledged(first.delivered.fixture))
+assert(private.autoClientLoaderAllChunksAcknowledged(second.delivered.fixture))
 assert(not first.transferWorkerRunning and not second.transferWorkerRunning)
 assert(prepared.files[3].chunkChecksums[1] == 0, 'zero checksum must be a cache hit')
 start(3, prepared)
@@ -154,7 +149,7 @@ local restarted = assert(private.prepareAutoClientLoaderPayload('fixture'))
 assert(restarted ~= fresh and restarted.files[1].chunkChecksums == nil)
 start(5, restarted)
 drain()
-assert(hashCalls == 22 and sends == 24 and executionWaits == 5)
+assert(hashCalls == 22 and sends == 24 and executionWaits == 0)
 return 'PASS'
 `;
 const state = lauxlib.luaL_newstate();
@@ -165,10 +160,10 @@ try {
 } finally {
   lua.lua_close(state);
 }
-console.log("Clientloader checksum cache: shared players, retransmit, empty/tail chunks, execution ACK and restart invalidation passed.");
+console.log("Clientloader checksum cache: shared players, retransmit, empty/tail chunks, no execution wait and restart invalidation passed.");
 
 const restartVector = `
-for _, phase in ipairs({ 'chunk', 'resend', 'execution' }) do
+for _, phase in ipairs({ 'chunk', 'resend' }) do
   local broker = { chunkBytes = 65536, latentBps = 1048576, maxChunksPerFile = 4096,
     resendMs = 100, chunkWindow = 16, timeoutMs = 80000, maxFiles = 1024, maxPayloadBytes = 209715200,
     players = {}, payloads = {} }
@@ -230,7 +225,7 @@ for _, phase in ipairs({ 'chunk', 'resend', 'execution' }) do
     assert(payload.data == private.base64Encode(data))
     sent[#sent + 1] = token
     activeToken = token
-    if token ~= 'old' or phase == 'execution' then
+    if token ~= 'old' then
       delivery.ackedChunks[fileIndex][chunkIndex] = true
     end
     return true
@@ -247,7 +242,7 @@ for _, phase in ipairs({ 'chunk', 'resend', 'execution' }) do
   broker.players[1] = state
   private.startAutoClientLoaderTransferWorker(1, state)
   local transfer = threads[1]
-  local wantedWait = phase == 'chunk' and 63 or phase == 'resend' and 50 or 100
+  local wantedWait = phase == 'chunk' and 63 or 50
   local found = false
   for step = 1, 20 do
     local ok, wait = coroutine.resume(transfer)
@@ -276,21 +271,17 @@ for _, phase in ipairs({ 'chunk', 'resend', 'execution' }) do
   assert(#threads == 2, 'existing queue worker must resume, not create a parallel worker')
   assert(coroutine.resume(oldDeadline))
   assert(coroutine.resume(oldDeadline))
-  assert(coroutine.status(oldDeadline) == 'dead' and oldDelivery.deadlineExpired ~= true)
+  assert(coroutine.status(oldDeadline) == 'dead')
   for step = 1, 30 do
     if coroutine.status(transfer) == 'dead' then break end
     local ok, wait = coroutine.resume(transfer)
     assert(ok, wait)
     assert(wait ~= 50, 'invalidated delivery must not keep its resend wait: ' .. phase)
-    if wait == 100 then
-      assert(activeToken ~= 'old', 'invalidated delivery kept its execution wait: ' .. phase)
-      local resource = activeToken == 'other' and 'other' or 'fixture'
-      assert(private.autoClientLoaderAllChunksAcknowledged(state.delivered[resource]))
-      state.completed[resource], state.delivered[resource] = true, nil
-    end
+    assert(wait ~= 100, 'the worker must not wait for execution: ' .. phase)
   end
   assert(coroutine.status(transfer) == 'dead' and state.transferWorkerRunning == false)
-  assert(state.completed.fixture and state.completed.other and #state.transferQueue == 0)
+  assert(private.autoClientLoaderAllChunksAcknowledged(state.delivered.fixture))
+  assert(private.autoClientLoaderAllChunksAcknowledged(state.delivered.other) and #state.transferQueue == 0)
   assert(#sent == oldSends + 4 and sent[oldSends + 1] == 'other')
   assert(sent[oldSends + 2] == 'new' and sent[#sent] == 'new')
   assert(hashCalls == oldHashCalls + 6 and reads == oldReads + 2,
@@ -298,11 +289,23 @@ for _, phase in ipairs({ 'chunk', 'resend', 'execution' }) do
   assert(fresh.files[1].chunkChecksums[1] == checksum(sources.fixture[1]:sub(1, broker.chunkBytes)))
   assert(fresh.files[1].chunkChecksums[2] == checksum(sources.fixture[1]:sub(broker.chunkBytes + 1)))
   assert(prepared.files[1].chunkChecksums[1] ~= fresh.files[1].chunkChecksums[1])
-  for index = 3, #threads do
+  -- Deadlines of pipelined deliveries ('other', then 'new'): progress re-arms them, a stall fails
+  -- exactly the one still pending, a completed one exits.
+  assert(#threads == 4)
+  for index = 3, 4 do assert(coroutine.resume(threads[index])) end
+  state.completions = 1
+  for index = 3, 4 do
     assert(coroutine.resume(threads[index]))
-    assert(coroutine.resume(threads[index]))
-    assert(coroutine.status(threads[index]) == 'dead', 'completed delivery deadline must exit')
+    assert(coroutine.status(threads[index]) == 'suspended', 'progress must re-arm the deadline')
   end
+  state.completed.other = true
+  local stalled
+  private.failAutoClientLoaderPlayer = function(_, _, _, resources) stalled = resources[1] end
+  for index = 3, 4 do
+    assert(coroutine.resume(threads[index]))
+    assert(coroutine.status(threads[index]) == 'dead', 'expired or completed delivery deadline must exit')
+  end
+  assert(stalled == 'fixture', 'only the stalled delivery may fail the player')
 end
 return 'PASS'
 `;

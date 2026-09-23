@@ -270,15 +270,13 @@ assert.match(buildScript, /clientloader\/clientloader\.lua must remain verbatim/
 // it takes exports from at file scope.
 assert.doesNotMatch(server, /latentThreshold/, "the size-based delivery bypass must be gone");
 assert.doesNotMatch(server, /wails_clientloader_threshold/, "the bypass convar must be gone");
+// Transfers are pipelined: the worker never parks on execution (the client orders that), so a late
+// resource waits behind every earlier one and its deadline may only fire on a stall.
+assert.doesNotMatch(server, /deadlineExpired|Hold the queue/, "the transfer worker must not wait for execution");
 assert.match(
   server,
-  /and state\.completed\[targetResource\] ~= true\s*\n\s*and delivery\.deadlineExpired ~= true/,
-  "the transfer worker must block on the executed-ACK before taking the next queue entry",
-);
-assert.match(
-  server,
-  /delivery\.deadlineExpired = true\s*\n\s*WailsSessionSecurityPrivate\.failAutoClientLoaderPlayer/,
-  "a timed-out delivery must release the queue instead of parking the worker",
+  /until state\.completions == completions\s*\n\s*WailsSessionSecurityPrivate\.failAutoClientLoaderPlayer/,
+  "the delivery deadline must restart whenever any resource of the player completes",
 );
 
 // AGENTS.md requires a rate class per message kind. The broker's five client-driven events are the

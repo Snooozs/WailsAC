@@ -3854,11 +3854,14 @@ local RATE_LIMITS = {
     -- Auto Clientloader broker. A converted resource polls once a second until the broker confirms
     -- it, then every 15s as a safety net, so a large base produces a real burst while a player's
     -- resources start. `request` is the expensive kind (resource-state and metadata reads plus a
-    -- reply), which is exactly why it may not be unbounded.
-    clientloader = { burst = 240, window = 10000 },
+    -- reply), which is exactly why it may not be unbounded. The same bucket carries `success`, which
+    -- is sent once and never retried: a dropped one stalls the player until the delivery deadline.
+    -- Since transfers are pipelined, a whole base can finish inside one window, so the budget
+    -- covers ~2 requests plus 1 success for a few hundred resources.
+    clientloader = { burst = 1024, window = 10000 },
     -- Chunk acknowledgements are paced by the server's own send rate, but a client must not be
-    -- able to spin them faster than that on its own.
-    clientloaderack = { burst = 512, window = 10000 },
+    -- able to spin them faster than that on its own. Also carries bootstrap (retried every 500ms).
+    clientloaderack = { burst = 2048, window = 10000 },
     -- Own-vehicle lock/unlock toggling. Generous for spam-clicking; the real ceiling on state growth
     -- is vehicleLockMaxTracked in the handler, not request volume.
     vehiclelock = { burst = 8, window = 10000 },
@@ -12461,16 +12464,20 @@ WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline = function(
     delivery.deadlineStarted = true
     delivery.startedAt = GetGameTimer()
     CreateThread(function()
-        Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.timeoutMs)
-        if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
-            or state.completed[targetResource] == true
-            or state.delivered[targetResource] ~= delivery
-        then
-            return
-        end
-        -- The transfer worker blocks on this delivery until the client reports it executed. Mark
-        -- the timeout before failing so that wait can never outlive the player it belongs to.
-        delivery.deadlineExpired = true
+        -- Transfers run ahead of the client's strictly ordered execution, so a late resource
+        -- legitimately waits for every earlier one. Only a stall fails it: any completion of this
+        -- player's resources during the interval restarts the deadline.
+        local completions
+        repeat
+            completions = state.completions
+            Wait(WailsSessionSecurityPrivate.autoClientLoaderBroker.timeoutMs)
+            if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+                or state.completed[targetResource] == true
+                or state.delivered[targetResource] ~= delivery
+            then
+                return
+            end
+        until state.completions == completions
         WailsSessionSecurityPrivate.failAutoClientLoaderPlayer(
             targetId,
             state,
@@ -12655,16 +12662,9 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                         waited = waited + 50
                     end
                 end
-                -- Chunks acknowledged only proves delivery. Hold the queue until the client reports
-                -- that the payload executed, so the next resource cannot run before this one - which
-                -- is the whole point of preserving request order.
-                while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
-                    and state.delivered[targetResource] == delivery
-                    and state.completed[targetResource] ~= true
-                    and delivery.deadlineExpired ~= true
-                do
-                    Wait(100)
-                end
+                -- No wait for execution: the next payload streams while this one runs. The client
+                -- executes strictly in start order (CL.advance in client.lua), so pipelining the
+                -- transfer cannot let a dependent resource run before its core.
             end
         end
         state.transferWorkerRunning = false
@@ -12686,6 +12686,7 @@ WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function(targetId)
         expected = WailsSessionSecurityPrivate.collectAutoClientLoaderResources(),
         delivered = {},
         completed = {},
+        completions = 0,
         requested = {},
         transferQueue = {},
         queuedResources = {},
@@ -12746,10 +12747,9 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
     prepared = delivery.prepared
     WailsSessionSecurityPrivate.sendAutoClientLoaderStatus(targetId, targetResource, delivery)
 
-    -- Every payload is queued, regardless of size. Request arrival order is FiveM's own resource
-    -- start order, which is dependency order, so preserving it is what keeps a dependent resource
-    -- from running before the core whose exports it takes at file scope. The small-payload direct
-    -- send that used to live here overtook the queue and inverted exactly that.
+    -- Every payload is queued, regardless of size, in request arrival order (FiveM's resource start
+    -- order), so the transfer runs ahead in the order the client will execute. Execution order
+    -- itself is enforced by the client (CL.advance), not by this queue.
     if delivery.transferStarted ~= true and state.queuedResources[targetResource] ~= true then
         state.queuedResources[targetResource] = true
         state.transferQueue[#state.transferQueue + 1] = targetResource
@@ -12836,6 +12836,7 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
         return
     end
     state.completed[targetResource] = true
+    state.completions = state.completions + 1
     state.delivered[targetResource] = nil
     state.queuedResources[targetResource] = nil
     logPlayerDev(targetId, ('auto clientloader completed %s'):format(targetResource))
