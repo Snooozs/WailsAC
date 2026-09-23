@@ -1276,9 +1276,11 @@ deployed/getestet.
   Größen-Abkürzung (`wails_clientloader_threshold` und der Direktversand sind entfernt): jedes
   Payload läuft durch `state.transferQueue` in Request-Reihenfolge, der Worker wartet aber weder auf
   die Chunk-ACKs einer Resource noch auf ihre Ausführung: ein gemeinsames Fenster von `chunkWindow`
-  unbestätigten Chunks gilt über alle Resources des Spielers, Resends laufen nach `resendMs`. Ein
-  ACK-Umlauf pro Resource (Server → NUI-Entschlüsselung → Lua-Callback → ACK) kostete live
-  0,1–0,9 s und war nach dem Pipelining der Ausführung der kritische Pfad. Die Ausführungsreihenfolge erzwingt allein der Client: `CL.advance()` bootstrappt nur den
+  unbestätigten Frames gilt über alle Resources des Spielers, Resends laufen nach `resendMs`. Ein
+  Frame trägt mehrere Chunks (bis `frameBytes` = 100 KiB geschätztes JSON), auch über
+  Resource-Grenzen: `ui.js` entschlüsselt Control-Frames strikt nacheinander, jeder wartet auf seinen
+  Lua-Callback (~50 ms). Ein Frame pro Datei kostete live 550–850 ms für jede Resource mit
+  `locales/*.lua` als Client-Scripts, die Ausführung selbst nur 50–100 ms. Die Ausführungsreihenfolge erzwingt allein der Client: `CL.advance()` bootstrappt nur den
   ersten nicht fertigen Eintrag in `CL.order` (Startreihenfolge = Abhängigkeitsreihenfolge), ein
   vollständig empfangenes Payload (`loaded`) wartet auf jede früher gestartete Resource. Bootstrap
   und `success` gehen sofort beim Zustandswechsel raus; der Stub wird über das feste lokale Event
@@ -1296,7 +1298,7 @@ deployed/getestet.
   und meldet `ClientLoaderDone()`. Pull statt Push, weil `TriggerEvent` in `client.lua` bewusst
   versiegelt ist. Der zentrale Broker liest und cached die manifest-deklarierten Lua-Dateien serverseitig.
   **Chunks nur verschlüsselt (Stand 2026-09-23).** Payload-Chunks reisen ausschließlich als
-  `clientloader_chunk` über den AES-GCM-Control-Kanal (`sendSecureControl`), nie als Klartext-Net-Event
+  `clientloader_chunks` über den AES-GCM-Control-Kanal (`sendSecureControl`), nie als Klartext-Net-Event
   — ein Event-Logger hätte sonst genau die Scripts mitschneiden können, die der Clientloader schützen
   soll. Die Bytes gehen base64-kodiert (JSON kann beliebigen Quelltext nicht tragen: ANSI-Dateien,
   Steuerzeichen), die Kodierung wird wie die Prüfsummen einmal pro Datei-Chunk gecacht. Grenzen, die

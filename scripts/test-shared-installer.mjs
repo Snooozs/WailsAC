@@ -720,17 +720,21 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
   local function internalAddEventHandler(name, callback) wailsHandlers[name] = callback end
   local threadRuntime = { create = spawn }
   ${exportHelper}
-  local function deliverChunk(resource, chunkIndex)
+  local function chunkEntry(resource, chunkIndex)
     local payloadCode = payloadFor(resource)
     local chunkData = payloadCode:sub((chunkIndex - 1) * 65536 + 1, chunkIndex * 65536)
-    -- Chunks arrive only through the encrypted control channel, base64 on the wire.
-    assert(wailsHandlers['__wails_clientloader:payload-chunk'] == nil, 'no plaintext chunk event')
-    assert(secureControlHandlers.clientloader_chunk({
+    return {
       resource = resource, token = token, fileCount = 1, fileIndex = 1, fileName = 'client/main.lua',
       fileChecksum = djb2(payloadCode), chunkIndex = chunkIndex, chunkCount = 2,
       data = WailsSessionSecurityPrivate.base64Encode(chunkData), chunkChecksum = djb2(chunkData),
-    }) == true)
+    }
   end
+  -- Chunks arrive only through the encrypted control channel, base64 on the wire, several per frame.
+  local function deliverFrame(entries)
+    assert(wailsHandlers['__wails_clientloader:payload-chunk'] == nil, 'no plaintext chunk event')
+    assert(secureControlHandlers.clientloader_chunks({ chunks = entries }) == true)
+  end
+  local function deliverChunk(resource, chunkIndex) deliverFrame({ chunkEntry(resource, chunkIndex) }) end
   local function trustedTriggerServerEvent(name, resource, second)
     if name == '__wails_clientloader:request' then
       if not requested[resource] then
@@ -744,9 +748,9 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
           -- Pipelined server: payloads arrive in any order, ahead of execution.
           deliverChunk(resource, 2); deliverChunk(resource, 2); deliverChunk(resource, 1)
           if scenario == 'ordered' or scenario == 'blocked' then
-            deliverChunk('alpha', 1); deliverChunk('alpha', 2)
+            deliverFrame({ chunkEntry('alpha', 1), chunkEntry('alpha', 2) })
           end
-          if scenario == 'ordered' then deliverChunk('zeta', 2); deliverChunk('zeta', 1) end
+          if scenario == 'ordered' then deliverFrame({ chunkEntry('zeta', 2), chunkEntry('zeta', 1) }) end
         end
       end
     elseif name == '__wails_clientloader:chunk-ack' then

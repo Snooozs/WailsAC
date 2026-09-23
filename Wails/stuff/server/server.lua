@@ -12211,9 +12211,12 @@ WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     timeoutMs = 80000,
     resendMs = 3000,
     -- Chunks go through the encrypted control channel, whose NUI queue holds 128 frames and treats
-    -- an overflow as a protocol failure (session replaced). Never keep more than this many chunks
+    -- an overflow as a protocol failure (session replaced). Never keep more than this many frames
     -- unacknowledged, so one large resource cannot flood it.
     chunkWindow = 16,
+    -- Estimated JSON bytes per frame. One full chunk (64 KiB, ~87 KiB as base64) fits alone; small
+    -- files share a frame. Stays below the transport's 120 KiB plaintext limit.
+    frameBytes = 100 * 1024,
     maxFiles = 1024,
     maxPayloadBytes = 200 * 1024 * 1024,
     chunkBytes = 64 * 1024,
@@ -12545,11 +12548,13 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
     CreateThread(function()
         local broker = WailsSessionSecurityPrivate.autoClientLoaderBroker
         local safeBps = math.max(1024, tonumber(broker.latentBps) or 1024)
-        -- One chunk window across every resource of this player. Waiting for each resource's ACK
-        -- round trip (server -> NUI decrypt -> Lua callback -> ACK) before sending the next one made
-        -- the transfer the critical path: 0.1-0.9s per resource, 6.5s for bob74_ipl's many small
-        -- files, measured live on 44 ESX resources while execution itself took 50-100ms each.
+        -- One frame window across every resource of this player, and several chunks per frame.
+        -- The client's NUI decrypts control frames strictly one after another, each waiting for its
+        -- Lua callback (~50ms, frame-gated). Measured live on 44 ESX resources: one frame per file
+        -- cost 550-850ms for every resource that loads locales/*.lua as client scripts, while
+        -- execution itself took 50-100ms.
         local inFlight = {}
+        local pending, pendingBytes = {}, 0
         local function playerCurrent()
             return WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
         end
@@ -12562,22 +12567,34 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
             for index = 1, #inFlight do inFlight[index].age = inFlight[index].age + ms end
         end
         -- Payload chunks never travel as a plaintext net event: an event logger could reassemble
-        -- the scripts the clientloader exists to keep off the client's disk. Paced by the bytes
-        -- actually sent, so a small file does not pay a full chunk's delay.
-        local function send(item)
-            item.age = 0
-            sendSecureControl(targetId, 'clientloader_chunk', item.payload)
-            pause(math.max(1, math.ceil((#item.payload.data * 1000) / safeBps)))
+        -- the scripts the clientloader exists to keep off the client's disk. Split by frameBytes so
+        -- every frame stays under the transport's plaintext limit; paced by the bytes sent.
+        local function sendFrames(items)
+            local index = 1
+            while index <= #items do
+                local frame, chunks, bytes = {}, {}, 0
+                while index <= #items and (#chunks == 0 or bytes + items[index].bytes <= broker.frameBytes) do
+                    local item = items[index]
+                    item.age = 0
+                    item.frame = frame
+                    chunks[#chunks + 1] = item.payload
+                    bytes = bytes + item.bytes
+                    index = index + 1
+                end
+                sendSecureControl(targetId, 'clientloader_chunks', { chunks = chunks })
+                pause(math.max(1, math.ceil((bytes * 1000) / safeBps)))
+            end
         end
-        -- Drops acknowledged and superseded chunks, resends overdue ones, returns how many are
-        -- still outstanding.
+        -- Drops acknowledged and superseded chunks, resends overdue ones, returns how many frames
+        -- are still outstanding.
         local function settle()
-            local outstanding = {}
+            local outstanding, overdue = {}, {}
             for _, item in ipairs(inFlight) do
                 if wanted(item) then
                     local acknowledged = item.delivery.ackedChunks[item.fileIndex]
                     if not (acknowledged and acknowledged[item.chunkIndex] == true) then
                         outstanding[#outstanding + 1] = item
+                        if item.age >= broker.resendMs then overdue[#overdue + 1] = item end
                     elseif item.delivery.transferLogged ~= true
                         and WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(item.delivery)
                     then
@@ -12587,17 +12604,40 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                 end
             end
             inFlight = outstanding
-            for _, item in ipairs(outstanding) do
-                if item.age >= broker.resendMs and playerCurrent() and wanted(item) then send(item) end
+            if #overdue > 0 and playerCurrent() then sendFrames(overdue) end
+            local frames, count = {}, 0
+            for _, item in ipairs(inFlight) do
+                if not frames[item.frame] then
+                    frames[item.frame] = true
+                    count = count + 1
+                end
             end
-            return #inFlight
+            return count
+        end
+        -- Keep the NUI control queue bounded (128 frames; an overflow replaces the session): never
+        -- more than chunkWindow frames outstanding.
+        local function flush()
+            while playerCurrent() and settle() >= broker.chunkWindow do pause(50) end
+            local items = {}
+            for _, item in ipairs(pending) do
+                if wanted(item) then items[#items + 1] = item end
+            end
+            pending, pendingBytes = {}, 0
+            if #items == 0 or not playerCurrent() then return end
+            for _, item in ipairs(items) do inFlight[#inFlight + 1] = item end
+            sendFrames(items)
         end
 
         while playerCurrent() do
             local targetResource = table.remove(state.transferQueue, 1)
             if targetResource == nil then
-                if settle() == 0 then break end
-                pause(50)
+                if #pending > 0 then
+                    flush()
+                elseif settle() == 0 then
+                    break
+                else
+                    pause(50)
+                end
             else
                 state.queuedResources[targetResource] = nil
                 local delivery = state.delivered[targetResource]
@@ -12637,10 +12677,6 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                         end
                         for chunkIndex = 1, chunkCount do
                             if delivery.ackedChunks[fileIndex][chunkIndex] ~= true then
-                                -- Keep the NUI control queue bounded (128 frames; an overflow
-                                -- replaces the session): never more than chunkWindow outstanding.
-                                while playerCurrent() and settle() >= broker.chunkWindow do pause(50) end
-                                if not playerCurrent() or state.delivered[targetResource] ~= delivery then break end
                                 local firstByte = (chunkIndex - 1) * broker.chunkBytes + 1
                                 local chunkData = entry.fileCode:sub(
                                     firstByte,
@@ -12662,6 +12698,9 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                                     fileIndex = fileIndex,
                                     chunkIndex = chunkIndex,
                                     age = 0,
+                                    -- JSON field names, numbers and escaping, generously.
+                                    bytes = #encoded + #entry.fileName + #targetResource
+                                        + #delivery.token + 256,
                                     payload = {
                                         resource = targetResource,
                                         token = delivery.token,
@@ -12675,8 +12714,9 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                                         chunkChecksum = chunkChecksum,
                                     },
                                 }
-                                inFlight[#inFlight + 1] = item
-                                send(item)
+                                if #pending > 0 and pendingBytes + item.bytes > broker.frameBytes then flush() end
+                                pending[#pending + 1] = item
+                                pendingBytes = pendingBytes + item.bytes
                             end
                         end
                         if not playerCurrent() or state.delivered[targetResource] ~= delivery then break end

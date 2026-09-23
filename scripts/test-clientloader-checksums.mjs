@@ -24,7 +24,7 @@ assert.doesNotMatch(server, /\bentry\.fileCode\s*=(?!=)/);
 const vector = `
 local chunkBytes = 65536
 local broker = { chunkBytes = chunkBytes, maxChunksPerFile = 4096,
-  latentBps = 1048576, resendMs = 100, chunkWindow = 16, maxFiles = 1024, maxPayloadBytes = 209715200,
+  latentBps = 1048576, resendMs = 100, chunkWindow = 16, frameBytes = 102400, maxFiles = 1024, maxPayloadBytes = 209715200,
   payloads = {}, players = {} }
 local WailsSessionSecurityPrivate = { autoClientLoaderBroker = broker }
 local private = WailsSessionSecurityPrivate
@@ -75,8 +75,8 @@ local function Wait(ms)
 end
 local LPH_NO_VIRTUALIZE = function(fn) return fn end
 ${base64}
-local function sendSecureControl(id, kind, payload)
-  assert(kind == 'clientloader_chunk', 'chunks travel only on the encrypted control channel')
+local frames = 0
+local function sendChunk(id, payload)
   sends = sends + 1
   local fileIndex, chunkIndex, chunkChecksum = payload.fileIndex, payload.chunkIndex, payload.chunkChecksum
   local state = broker.players[id]
@@ -94,6 +94,12 @@ local function sendSecureControl(id, kind, payload)
   if id ~= 6 and not (id == 1 and fileIndex == 1 and chunkIndex == 1 and state.attempts[key] == 1) then
     delivery.ackedChunks[fileIndex][chunkIndex] = true
   end
+end
+local function sendSecureControl(id, kind, frame)
+  assert(kind == 'clientloader_chunks', 'chunks travel only on the encrypted control channel')
+  assert(type(frame.chunks) == 'table' and #frame.chunks >= 1)
+  frames = frames + 1
+  for _, payload in ipairs(frame.chunks) do sendChunk(id, payload) end
   return true
 end
 ${worker}
@@ -127,6 +133,7 @@ assert(first.delivered.fixture.prepared == second.delivered.fixture.prepared)
 drain()
 assert(hashCalls == 8 and reads == 3, 'three file hashes plus five unique chunk hashes, not per player/resend')
 assert(sends == 11 and executionWaits == 0)
+assert(frames == 7, 'small chunks share a frame: 3 frames per player plus one resend')
 assert(first.attempts['1:1'] == 2 and second.attempts['1:1'] == 1)
 assert(private.autoClientLoaderAllChunksAcknowledged(first.delivered.fixture))
 assert(private.autoClientLoaderAllChunksAcknowledged(second.delivered.fixture))
@@ -156,6 +163,7 @@ assert(transferredLogs == 5, 'one transfer timing line per fully acknowledged de
 
 -- The window bounds unacknowledged chunks for the whole player, not per resource.
 broker.chunkWindow = 2
+broker.frameBytes = 1 -- one chunk per frame, so the frame window equals the chunk count
 local silent = start(6, restarted)
 for _ = 1, 20 do
   local ok, message = coroutine.resume(threads[1].co)
@@ -187,7 +195,7 @@ console.log("Clientloader checksum cache: shared players, retransmit, empty/tail
 const restartVector = `
 for _, phase in ipairs({ 'chunk', 'resend' }) do
   local broker = { chunkBytes = 65536, latentBps = 1048576, maxChunksPerFile = 4096,
-    resendMs = 100, chunkWindow = 16, timeoutMs = 80000, maxFiles = 1024, maxPayloadBytes = 209715200,
+    resendMs = 100, chunkWindow = 16, frameBytes = 102400, timeoutMs = 80000, maxFiles = 1024, maxPayloadBytes = 209715200,
     players = {}, payloads = {} }
   local WailsSessionSecurityPrivate = { autoClientLoaderBroker = broker }
   local private = WailsSessionSecurityPrivate
@@ -223,8 +231,8 @@ for _, phase in ipairs({ 'chunk', 'resend' }) do
   local activeToken
   local LPH_NO_VIRTUALIZE = function(fn) return fn end
   ${base64}
-  local function sendSecureControl(id, kind, payload)
-    assert(kind == 'clientloader_chunk')
+  local frames = 0
+  local function sendChunk(id, payload)
     local fields = 0
     for field in pairs(payload) do
       fields = fields + 1
@@ -251,6 +259,12 @@ for _, phase in ipairs({ 'chunk', 'resend' }) do
     if token ~= 'old' then
       delivery.ackedChunks[fileIndex][chunkIndex] = true
     end
+  end
+  local function sendSecureControl(id, kind, frame)
+    assert(kind == 'clientloader_chunks' and type(frame.chunks) == 'table')
+    for field in pairs(frame) do assert(field == 'chunks', 'unexpected frame field ' .. field) end
+    frames = frames + 1
+    for _, payload in ipairs(frame.chunks) do sendChunk(id, payload) end
     return true
   end
   ${worker}
@@ -265,22 +279,18 @@ for _, phase in ipairs({ 'chunk', 'resend' }) do
   broker.players[1] = state
   private.startAutoClientLoaderTransferWorker(1, state)
   local transfer = threads[1]
-  -- The first chunk's pacing wait (a full base64 chunk), or the first ACK wait.
-  local chunkWait = math.ceil(4 * math.ceil(broker.chunkBytes / 3) * 1000 / broker.latentBps)
-  local wantedWait = phase == 'chunk' and chunkWait or 50
+  -- Restart during the first frame's pacing wait, or during the first ACK wait.
   local found = false
   for step = 1, 20 do
     local ok, wait = coroutine.resume(transfer)
     assert(ok, wait)
-    if wait == wantedWait then found = true; break end
+    if (phase == 'chunk') == (wait ~= 50) then found = true; break end
   end
   assert(found, 'could not reach requested restart phase: ' .. phase)
-  local startedThreads = phase == 'chunk' and 2 or 3
+  local startedThreads = 3
   assert(#threads == startedThreads and oldDelivery.transferStarted == true)
-  assert(#sent == (phase == 'chunk' and 1 or 4))
-  if phase == 'resend' then
-    assert(sent[4] == 'other', 'the next resource must stream while the previous one is unacknowledged')
-  end
+  assert(#sent == 4 and sent[4] == 'other', 'the next resource must stream while the previous one is unacknowledged')
+  assert(frames == 1, 'chunks of several resources share one frame')
   local oldDeadline = threads[2]
   local oldHashCalls, oldReads, oldSends = hashCalls, reads, #sent
   handlers.onResourceStop('fixture')
@@ -311,11 +321,9 @@ for _, phase in ipairs({ 'chunk', 'resend' }) do
   assert(coroutine.status(transfer) == 'dead' and state.transferWorkerRunning == false)
   assert(private.autoClientLoaderAllChunksAcknowledged(state.delivered.fixture))
   assert(private.autoClientLoaderAllChunksAcknowledged(state.delivered.other) and #state.transferQueue == 0)
-  local firstNew = oldSends + (phase == 'chunk' and 2 or 1)
-  assert(#sent == firstNew + 2 and (phase == 'resend' or sent[oldSends + 1] == 'other'))
-  assert(sent[firstNew] == 'new' and sent[#sent] == 'new')
-  assert(hashCalls == oldHashCalls + (phase == 'chunk' and 6 or 5) and reads == oldReads + 2,
-    'fresh snapshot requires two file hashes and three chunk hashes; unrelated payload needs one chunk hash')
+  assert(#sent == oldSends + 3 and sent[oldSends + 1] == 'new' and sent[#sent] == 'new')
+  assert(hashCalls == oldHashCalls + 5 and reads == oldReads + 2,
+    'fresh snapshot requires two file hashes and three chunk hashes')
   assert(fresh.files[1].chunkChecksums[1] == checksum(sources.fixture[1]:sub(1, broker.chunkBytes)))
   assert(fresh.files[1].chunkChecksums[2] == checksum(sources.fixture[1]:sub(broker.chunkBytes + 1)))
   assert(prepared.files[1].chunkChecksums[1] ~= fresh.files[1].chunkChecksums[1])

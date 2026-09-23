@@ -11270,15 +11270,29 @@ do
     -- Payload chunks: only through the encrypted, session-bound control channel, never a plaintext
     -- net event an event logger could record. Anything well-formed is accepted (true) even when it
     -- is stale or rejected by onChunk: a false here is reported as control_failed and replaces the
-    -- whole transport session.
-    secureControlHandlers.clientloader_chunk = function(data)
-        if not CL.validResourceName(data.resource) or Trusted.type(data.data) ~= 'string' then
+    -- whole transport session. One frame carries several chunks: the NUI decrypts frames strictly
+    -- one after another, so one frame per file made small-file resources the slowest part of a join.
+    secureControlHandlers.clientloader_chunks = function(data)
+        local chunks = data.chunks
+        if Trusted.type(chunks) ~= 'table' or #chunks < 1 or #chunks > 512 then
             return false, 'invalid_clientloader_chunk'
         end
-        local chunkData = CL.base64Decode(data.data)
-        if chunkData == nil then return false, 'invalid_clientloader_chunk' end
-        CL.onChunk(data.resource, data.token, data.fileCount, data.fileIndex, data.fileName,
-            data.fileChecksum, data.chunkIndex, data.chunkCount, chunkData, data.chunkChecksum)
+        local decoded = {}
+        for index = 1, #chunks do
+            local chunk = chunks[index]
+            if Trusted.type(chunk) ~= 'table' or not CL.validResourceName(chunk.resource)
+                or Trusted.type(chunk.data) ~= 'string'
+            then
+                return false, 'invalid_clientloader_chunk'
+            end
+            decoded[index] = CL.base64Decode(chunk.data)
+            if decoded[index] == nil then return false, 'invalid_clientloader_chunk' end
+        end
+        for index = 1, #chunks do
+            local chunk = chunks[index]
+            CL.onChunk(chunk.resource, chunk.token, chunk.fileCount, chunk.fileIndex, chunk.fileName,
+                chunk.fileChecksum, chunk.chunkIndex, chunk.chunkCount, decoded[index], chunk.chunkChecksum)
+        end
         return true
     end
 
