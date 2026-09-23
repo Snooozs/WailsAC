@@ -36,7 +36,14 @@ if [ -z "$PREV_PANEL" ] || [ ! -d "$PREV_PANEL" ]; then
   echo "server container gave no usable working_dir, falling back to current -> $PREV_PANEL"
 fi
 [ -f "$PREV_PANEL/.env.production" ] || fail "no .env.production in $PREV_PANEL"
+# Services can run out of different releases, and their env files can differ: on 2026-09-23 the
+# server release lacked CONTROL_PLANE_SIGNING_PRIVATE_KEY that only the ingress release carried.
+# ENV_SOURCE picks another release's Panel directory as the env source; the check after staging
+# refuses any env that misses a variable the compose file requires.
+ENV_PANEL="${ENV_SOURCE:-$PREV_PANEL}"
+[ -f "$ENV_PANEL/.env.production" ] || fail "no .env.production in $ENV_PANEL"
 echo "previous release: $PREV_PANEL"
+echo "env source:       $ENV_PANEL"
 echo "new release:      $NEW/Panel"
 
 # --------------------------------------------------------------------- stage
@@ -47,7 +54,17 @@ rm -f "$TARBALL"
 [ -f "$NEW/Panel/$COMPOSE_FILE" ] || fail "archive did not contain Panel/$COMPOSE_FILE"
 
 # Never in git and never printed: it holds production credentials and signing material.
-cp -a "$PREV_PANEL/.env.production" "$NEW/Panel/.env.production"
+cp -a "$ENV_PANEL/.env.production" "$NEW/Panel/.env.production"
+# Every ${VAR} without a default in the compose file must be defined, otherwise Compose starts the
+# container with an empty value and only warns. Names only, values are never printed.
+MISSING=""
+for var in $(grep -oE '\$\{[A-Za-z0-9_]+\}' "$NEW/Panel/$COMPOSE_FILE" | tr -d '${}' | sort -u); do
+  grep -qE "^$var=" "$NEW/Panel/.env.production" || MISSING="$MISSING $var"
+done
+if [ -n "$MISSING" ]; then
+  rm -rf "$NEW"
+  fail ".env.production from $ENV_PANEL lacks:$MISSING (set ENV_SOURCE to a release that has them)"
+fi
 
 # 318 MB of static image tiles that never change. Hardlinked from the previous release rather than
 # uploaded, which is the whole reason a deploy moves 12 MB instead of 340 MB.
