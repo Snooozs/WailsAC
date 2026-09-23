@@ -2115,16 +2115,27 @@ wird und nie die aufrufende Resource.
   erneut vor Tool-/Antwortausgabe. Nur Nachrichten des Ticket-Owners triggern AI; Bots, Webhooks,
   Staff und fremde Mitglieder werden ignoriert. Human-Tickets behalten Close/sonstige Bot-Funktionen,
   aber erzeugen exakt null AI-Aufrufe und null AI-Antworten.
-- Nemotron erhaelt ausschliesslich das serverseitige Tool `request_human_support` mit einem festen
+- Das Modell erhaelt ausschliesslich das serverseitige Tool `request_human_support` mit einem festen
   Reason-Enum. Das Modell kann keine Guild-/Channel-/Kategorie-/Rollen-IDs waehlen und erhaelt weder
   generisches HTTP/SQL/Code-Execution noch Panel-Schreibtools. Die vorhandenen Wails-API-Aufrufe
   bleiben feste read-only Slash-Commands und werden nicht automatisch Modell-Tools.
-- NVIDIA-Aufrufe verwenden standardmaessig 30 (maximal 100) Discord-Nachrichten Kontext, 8192
-  Ausgabetokens inklusive 2048 Reasoning-Tokens und 120 Sekunden Timeout. Ein
+- Der Chat-Client (`nvidia-client.js`) spricht jeden OpenAI-kompatiblen Endpoint; die `NVIDIA_*`-
+  Env-Namen sind Legacy. Produktiv laeuft Gemini (`NVIDIA_BASE_URL=https://generativelanguage.
+  googleapis.com/v1beta/openai`, `NVIDIA_MODEL=gemini-3.6-flash`), weil das NVIDIA-Modell
+  `deepseek-ai/deepseek-v4.1-flash` am 2026-09-23 gar nicht antwortete. Nur `*.nvidia.com` bekommt
+  `chat_template_kwargs` (Gemini lehnt das Feld mit HTTP 400 ab), alle anderen `reasoning_effort:
+  "minimal"`. Ein Timeout wird nie wiederholt, 429/5xx/Netzwerkfehler schon.
+- Aufrufe verwenden standardmaessig 30 (maximal 100) Discord-Nachrichten Kontext, 8192
+  Ausgabetokens und 120 Sekunden Timeout (Prod: 90 s, Mindestwert der Config 60 s). Ein
   `finish_reason: length` wird hoechstens zweimal mit einer serverseitigen Fortsetzungsanweisung
   weitergefuehrt. Im Ticket wird waehrenddessen eine Platzhalternachricht angelegt und danach
   bearbeitet; laengere Antworten werden begrenzt auf mehrere Discord-Nachrichten aufgeteilt statt
   nach 1900 Zeichen mitten im Satz abgeschnitten.
+- **`src/support-knowledge.js` enthaelt nie Detection-/Schutz-Interna** (Funktionsweise, Schwellen,
+  Transport, Selbstschutz): nur Preise, Links, Setup und Faehigkeiten auf Kategorie-Ebene. Das Modell
+  soll Nachfragen dazu ablehnen; `test/support-knowledge.test.js` prueft die Preise gegen
+  `Panel/apps/server/src/lib/plans.ts` und sucht Interna-Begriffe. Preisaenderung im Panel heisst
+  Anpassung dort.
 - Benoetigte Gateway-Intents: Guilds, GuildMembers, GuildMessageReactions, GuildMessages und
   MessageContent. Keine Administrator-Rolle verlangen; `ManageChannels` nur fuer Tickets/Handoff,
   `ManageRoles` nur fuer Verifikation, dazu View/Read/Send/Embed/Attach.
