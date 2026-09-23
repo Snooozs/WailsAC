@@ -193,10 +193,16 @@ try {
   status = lua.lua_pcall(state,0,0,0);
   assert.equal(status, lua.LUA_OK, status === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(state,-1)));
 } finally { lua.lua_close(state); }
-const toastState = new Function(`${extract(ui, "  function apply(phase)", "  function boot()")}
-let toast={}, stage={hidden:false}, pendingPhase=null, loading=0, admitted=0, resets=0;
+const toastState = new Function(`${extract(ui, "  function apply(phase, text)", "  function boot()")}
+let toast={}, stage={hidden:false}, pendingPhase=null, loading=0, admitted=0, resets=0, lines=[];
 function showLoading(){ loading++; } function finishAndClose(){ admitted++; } function reset(){ resets++; }
-return {apply,stage,counts:()=>({loading,admitted,resets})};`)();
+function progress(text){ lines.push(text); }
+return {apply,stage,lines,counts:()=>({loading,admitted,resets})};`)();
+// Auto Clientloader lines are queued without touching visibility or the phase counters.
+toastState.apply('progress', 'es_extended loading..');
+assert.deepEqual(toastState.lines, ['es_extended loading..']);
+assert.equal(toastState.stage.hidden, false);
+assert.deepEqual(toastState.counts(), {loading:0,admitted:0,resets:0});
 toastState.apply('hidden'); assert.equal(toastState.stage.hidden,true);
 assert.deepEqual(toastState.counts(),{loading:0,admitted:0,resets:1});
 toastState.apply('loading'); assert.equal(toastState.stage.hidden,false);
