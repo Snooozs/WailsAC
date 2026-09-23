@@ -12545,43 +12545,70 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
     CreateThread(function()
         local broker = WailsSessionSecurityPrivate.autoClientLoaderBroker
         local safeBps = math.max(1024, tonumber(broker.latentBps) or 1024)
-        local chunkDelayMs = math.max(1, math.ceil((broker.chunkBytes * 1000) / safeBps))
-        while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state) do
-            local targetResource = table.remove(state.transferQueue, 1)
-            if targetResource == nil then break end
-            state.queuedResources[targetResource] = nil
-            local delivery = state.delivered[targetResource]
-            if type(delivery) == 'table' and state.completed[targetResource] ~= true then
-                delivery.transferStarted = true
-                WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline(
-                    targetId,
-                    state,
-                    targetResource,
-                    delivery
-                )
-                -- Payload chunks never travel as a plaintext net event: an event logger could
-                -- reassemble the scripts the clientloader exists to keep off the client's disk.
-                local function current()
-                    return WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
-                        and state.delivered[targetResource] == delivery
-                end
-                local inFlight = {}
-                local function unacknowledgedInFlight()
-                    local count = 0
-                    for index = 1, #inFlight do
-                        local sentChunk = inFlight[index]
-                        local acknowledged = delivery.ackedChunks[sentChunk[1]]
-                        if not (acknowledged and acknowledged[sentChunk[2]] == true) then count = count + 1 end
+        -- One chunk window across every resource of this player. Waiting for each resource's ACK
+        -- round trip (server -> NUI decrypt -> Lua callback -> ACK) before sending the next one made
+        -- the transfer the critical path: 0.1-0.9s per resource, 6.5s for bob74_ipl's many small
+        -- files, measured live on 44 ESX resources while execution itself took 50-100ms each.
+        local inFlight = {}
+        local function playerCurrent()
+            return WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+        end
+        local function wanted(item)
+            return state.delivered[item.resource] == item.delivery and state.completed[item.resource] ~= true
+        end
+        -- Every wait ages the outstanding chunks; no timer, so a resend follows resendMs of waiting.
+        local function pause(ms)
+            Wait(ms)
+            for index = 1, #inFlight do inFlight[index].age = inFlight[index].age + ms end
+        end
+        -- Payload chunks never travel as a plaintext net event: an event logger could reassemble
+        -- the scripts the clientloader exists to keep off the client's disk. Paced by the bytes
+        -- actually sent, so a small file does not pay a full chunk's delay.
+        local function send(item)
+            item.age = 0
+            sendSecureControl(targetId, 'clientloader_chunk', item.payload)
+            pause(math.max(1, math.ceil((#item.payload.data * 1000) / safeBps)))
+        end
+        -- Drops acknowledged and superseded chunks, resends overdue ones, returns how many are
+        -- still outstanding.
+        local function settle()
+            local outstanding = {}
+            for _, item in ipairs(inFlight) do
+                if wanted(item) then
+                    local acknowledged = item.delivery.ackedChunks[item.fileIndex]
+                    if not (acknowledged and acknowledged[item.chunkIndex] == true) then
+                        outstanding[#outstanding + 1] = item
+                    elseif item.delivery.transferLogged ~= true
+                        and WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(item.delivery)
+                    then
+                        item.delivery.transferLogged = true
+                        WailsSessionSecurityPrivate.logAutoClientLoaderStep(targetId, state, 'transferred', item.resource)
                     end
-                    return count
                 end
-                while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
-                    and state.delivered[targetResource] == delivery
-                    and state.completed[targetResource] ~= true
-                    and not WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(delivery)
-                do
-                    local stalled = false
-                    inFlight = {}
+            end
+            inFlight = outstanding
+            for _, item in ipairs(outstanding) do
+                if item.age >= broker.resendMs and playerCurrent() and wanted(item) then send(item) end
+            end
+            return #inFlight
+        end
+
+        while playerCurrent() do
+            local targetResource = table.remove(state.transferQueue, 1)
+            if targetResource == nil then
+                if settle() == 0 then break end
+                pause(50)
+            else
+                state.queuedResources[targetResource] = nil
+                local delivery = state.delivered[targetResource]
+                if type(delivery) == 'table' and state.completed[targetResource] ~= true then
+                    delivery.transferStarted = true
+                    WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline(
+                        targetId,
+                        state,
+                        targetResource,
+                        delivery
+                    )
                     for fileIndex, entry in ipairs(delivery.prepared.files) do
                         local chunkCount = WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount(
                             entry.fileCode
@@ -12610,6 +12637,10 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                         end
                         for chunkIndex = 1, chunkCount do
                             if delivery.ackedChunks[fileIndex][chunkIndex] ~= true then
+                                -- Keep the NUI control queue bounded (128 frames; an overflow
+                                -- replaces the session): never more than chunkWindow outstanding.
+                                while playerCurrent() and settle() >= broker.chunkWindow do pause(50) end
+                                if not playerCurrent() or state.delivered[targetResource] ~= delivery then break end
                                 local firstByte = (chunkIndex - 1) * broker.chunkBytes + 1
                                 local chunkData = entry.fileCode:sub(
                                     firstByte,
@@ -12625,60 +12656,36 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                                     encoded = WailsSessionSecurityPrivate.base64Encode(chunkData)
                                     chunkEncoded[chunkIndex] = encoded
                                 end
-                                -- Keep the NUI control queue bounded: wait for acknowledgements
-                                -- before exceeding the window, and resend later if they stall.
-                                local windowWaited = 0
-                                while current() and unacknowledgedInFlight() >= broker.chunkWindow
-                                    and windowWaited < broker.resendMs
-                                do
-                                    Wait(50)
-                                    windowWaited = windowWaited + 50
-                                end
-                                if not current() or unacknowledgedInFlight() >= broker.chunkWindow then
-                                    stalled = true
-                                    break
-                                end
-                                if sendSecureControl(targetId, 'clientloader_chunk', {
+                                local item = {
                                     resource = targetResource,
-                                    token = delivery.token,
-                                    fileCount = #delivery.prepared.files,
+                                    delivery = delivery,
                                     fileIndex = fileIndex,
-                                    fileName = entry.fileName,
-                                    fileChecksum = entry.checksum,
                                     chunkIndex = chunkIndex,
-                                    chunkCount = chunkCount,
-                                    data = encoded,
-                                    chunkChecksum = chunkChecksum,
-                                }) then
-                                    inFlight[#inFlight + 1] = { fileIndex, chunkIndex }
-                                end
-                                Wait(chunkDelayMs)
-                                if not current() then break end
+                                    age = 0,
+                                    payload = {
+                                        resource = targetResource,
+                                        token = delivery.token,
+                                        fileCount = #delivery.prepared.files,
+                                        fileIndex = fileIndex,
+                                        fileName = entry.fileName,
+                                        fileChecksum = entry.checksum,
+                                        chunkIndex = chunkIndex,
+                                        chunkCount = chunkCount,
+                                        data = encoded,
+                                        chunkChecksum = chunkChecksum,
+                                    },
+                                }
+                                inFlight[#inFlight + 1] = item
+                                send(item)
                             end
                         end
-                        if stalled or not current() then break end
-                    end
-                    -- Resend after the interval, but stop idling the moment the client is done.
-                    -- Waiting the full interval unconditionally cost every resource ~3s even when
-                    -- it had acknowledged and executed within milliseconds, which turned join time
-                    -- into O(resources x resendMs) once delivery became strictly serial.
-                    local waited = 0
-                    while waited < broker.resendMs
-                        and WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
-                        and state.delivered[targetResource] == delivery
-                        and state.completed[targetResource] ~= true
-                        and not WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(delivery)
-                    do
-                        Wait(50)
-                        waited = waited + 50
+                        if not playerCurrent() or state.delivered[targetResource] ~= delivery then break end
                     end
                 end
-                if current() and WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(delivery) then
-                    WailsSessionSecurityPrivate.logAutoClientLoaderStep(targetId, state, 'transferred', targetResource)
-                end
-                -- No wait for execution: the next payload streams while this one runs. The client
-                -- executes strictly in start order (CL.advance in client.lua), so pipelining the
-                -- transfer cannot let a dependent resource run before its core.
+                -- No wait for this resource's ACKs or its execution: the next payload streams
+                -- right away. The client executes strictly in start order (CL.advance in
+                -- client.lua), so pipelining the transfer cannot let a dependent resource run
+                -- before its core.
             end
         end
         state.transferWorkerRunning = false

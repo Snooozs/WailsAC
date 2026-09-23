@@ -1274,9 +1274,11 @@ deployed/getestet.
   Shim-Anbieter ab.
 - **Übertragung gepipelinet, Ausführung geordnet (Stand 2026-09-23).** Es gibt keine
   Größen-Abkürzung (`wails_clientloader_threshold` und der Direktversand sind entfernt): jedes
-  Payload läuft durch `state.transferQueue` in Request-Reihenfolge, der Worker wartet aber nur auf
-  die Chunk-ACKs, **nicht** auf die Ausführung — die nächste Resource streamt, während die vorige
-  läuft. Die Ausführungsreihenfolge erzwingt allein der Client: `CL.advance()` bootstrappt nur den
+  Payload läuft durch `state.transferQueue` in Request-Reihenfolge, der Worker wartet aber weder auf
+  die Chunk-ACKs einer Resource noch auf ihre Ausführung: ein gemeinsames Fenster von `chunkWindow`
+  unbestätigten Chunks gilt über alle Resources des Spielers, Resends laufen nach `resendMs`. Ein
+  ACK-Umlauf pro Resource (Server → NUI-Entschlüsselung → Lua-Callback → ACK) kostete live
+  0,1–0,9 s und war nach dem Pipelining der Ausführung der kritische Pfad. Die Ausführungsreihenfolge erzwingt allein der Client: `CL.advance()` bootstrappt nur den
   ersten nicht fertigen Eintrag in `CL.order` (Startreihenfolge = Abhängigkeitsreihenfolge), ein
   vollständig empfangenes Payload (`loaded`) wartet auf jede früher gestartete Resource. Bootstrap
   und `success` gehen sofort beim Zustandswechsel raus; der Stub wird über das feste lokale Event

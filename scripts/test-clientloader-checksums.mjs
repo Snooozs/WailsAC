@@ -91,7 +91,7 @@ local function sendSecureControl(id, kind, payload)
   assert(type(chunkChecksum) == 'number')
   local key = fileIndex .. ':' .. chunkIndex
   state.attempts[key] = (state.attempts[key] or 0) + 1
-  if not (id == 1 and fileIndex == 1 and chunkIndex == 1 and state.attempts[key] == 1) then
+  if id ~= 6 and not (id == 1 and fileIndex == 1 and chunkIndex == 1 and state.attempts[key] == 1) then
     delivery.ackedChunks[fileIndex][chunkIndex] = true
   end
   return true
@@ -153,6 +153,25 @@ start(5, restarted)
 drain()
 assert(hashCalls == 22 and sends == 24 and executionWaits == 0)
 assert(transferredLogs == 5, 'one transfer timing line per fully acknowledged delivery')
+
+-- The window bounds unacknowledged chunks for the whole player, not per resource.
+broker.chunkWindow = 2
+local silent = start(6, restarted)
+for _ = 1, 20 do
+  local ok, message = coroutine.resume(threads[1].co)
+  assert(ok, message)
+  local distinct = 0
+  for _ in pairs(silent.attempts) do distinct = distinct + 1 end
+  assert(distinct <= 2, 'more chunks outstanding than the window allows')
+end
+for fileIndex, entry in ipairs(restarted.files) do
+  for chunkIndex = 1, private.autoClientLoaderFileChunkCount(entry.fileCode) do
+    silent.delivered.fixture.ackedChunks[fileIndex] = silent.delivered.fixture.ackedChunks[fileIndex] or {}
+    silent.delivered.fixture.ackedChunks[fileIndex][chunkIndex] = true
+  end
+end
+drain()
+assert(transferredLogs == 6 and not silent.transferWorkerRunning)
 return 'PASS'
 `;
 const state = lauxlib.luaL_newstate();
@@ -246,7 +265,9 @@ for _, phase in ipairs({ 'chunk', 'resend' }) do
   broker.players[1] = state
   private.startAutoClientLoaderTransferWorker(1, state)
   local transfer = threads[1]
-  local wantedWait = phase == 'chunk' and 63 or 50
+  -- The first chunk's pacing wait (a full base64 chunk), or the first ACK wait.
+  local chunkWait = math.ceil(4 * math.ceil(broker.chunkBytes / 3) * 1000 / broker.latentBps)
+  local wantedWait = phase == 'chunk' and chunkWait or 50
   local found = false
   for step = 1, 20 do
     local ok, wait = coroutine.resume(transfer)
@@ -254,8 +275,12 @@ for _, phase in ipairs({ 'chunk', 'resend' }) do
     if wait == wantedWait then found = true; break end
   end
   assert(found, 'could not reach requested restart phase: ' .. phase)
-  assert(#threads == 2 and oldDelivery.transferStarted == true)
-  assert(#sent == (phase == 'chunk' and 1 or 3))
+  local startedThreads = phase == 'chunk' and 2 or 3
+  assert(#threads == startedThreads and oldDelivery.transferStarted == true)
+  assert(#sent == (phase == 'chunk' and 1 or 4))
+  if phase == 'resend' then
+    assert(sent[4] == 'other', 'the next resource must stream while the previous one is unacknowledged')
+  end
   local oldDeadline = threads[2]
   local oldHashCalls, oldReads, oldSends = hashCalls, reads, #sent
   handlers.onResourceStop('fixture')
@@ -272,7 +297,7 @@ for _, phase in ipairs({ 'chunk', 'resend' }) do
   state.queuedResources.fixture = true
   state.transferQueue[#state.transferQueue + 1] = 'fixture'
   private.startAutoClientLoaderTransferWorker(1, state)
-  assert(#threads == 2, 'existing queue worker must resume, not create a parallel worker')
+  assert(#threads == startedThreads, 'existing queue worker must resume, not create a parallel worker')
   assert(coroutine.resume(oldDeadline))
   assert(coroutine.resume(oldDeadline))
   assert(coroutine.status(oldDeadline) == 'dead')
@@ -286,9 +311,10 @@ for _, phase in ipairs({ 'chunk', 'resend' }) do
   assert(coroutine.status(transfer) == 'dead' and state.transferWorkerRunning == false)
   assert(private.autoClientLoaderAllChunksAcknowledged(state.delivered.fixture))
   assert(private.autoClientLoaderAllChunksAcknowledged(state.delivered.other) and #state.transferQueue == 0)
-  assert(#sent == oldSends + 4 and sent[oldSends + 1] == 'other')
-  assert(sent[oldSends + 2] == 'new' and sent[#sent] == 'new')
-  assert(hashCalls == oldHashCalls + 6 and reads == oldReads + 2,
+  local firstNew = oldSends + (phase == 'chunk' and 2 or 1)
+  assert(#sent == firstNew + 2 and (phase == 'resend' or sent[oldSends + 1] == 'other'))
+  assert(sent[firstNew] == 'new' and sent[#sent] == 'new')
+  assert(hashCalls == oldHashCalls + (phase == 'chunk' and 6 or 5) and reads == oldReads + 2,
     'fresh snapshot requires two file hashes and three chunk hashes; unrelated payload needs one chunk hash')
   assert(fresh.files[1].chunkChecksums[1] == checksum(sources.fixture[1]:sub(1, broker.chunkBytes)))
   assert(fresh.files[1].chunkChecksums[2] == checksum(sources.fixture[1]:sub(broker.chunkBytes + 1)))
