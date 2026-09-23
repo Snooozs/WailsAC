@@ -2120,9 +2120,11 @@ wird und nie die aufrufende Resource.
   generisches HTTP/SQL/Code-Execution noch Panel-Schreibtools. Die vorhandenen Wails-API-Aufrufe
   bleiben feste read-only Slash-Commands und werden nicht automatisch Modell-Tools.
 - Der Chat-Client (`nvidia-client.js`) spricht jeden OpenAI-kompatiblen Endpoint; die `NVIDIA_*`-
-  Env-Namen sind Legacy. Produktiv laeuft Gemini (`NVIDIA_BASE_URL=https://generativelanguage.
-  googleapis.com/v1beta/openai`, `NVIDIA_MODEL=gemini-3.6-flash`), weil das NVIDIA-Modell
-  `deepseek-ai/deepseek-v4.1-flash` am 2026-09-23 gar nicht antwortete. Nur `*.nvidia.com` bekommt
+  Env-Namen sind Legacy. Produktiv laeuft `nvidia/nemotron-3-super-120b-a12b` auf NVIDIA (2,5-5 s
+  pro Antwort, gelegentliche HTTP-500 fangen die Retries ab, Prod: `NVIDIA_MAX_RETRIES=4`).
+  Verworfen am 2026-09-23: `deepseek-ai/deepseek-v4.1-flash` auf NVIDIA antwortete gar nicht, und
+  Gemini (`https://generativelanguage.googleapis.com/v1beta/openai`) hat im Free-Tier nur 20
+  Anfragen pro Modell und ist sonst 20-80 s langsam bzw. 503. Nur `*.nvidia.com` bekommt
   `chat_template_kwargs` (Gemini lehnt das Feld mit HTTP 400 ab), alle anderen `reasoning_effort:
   "minimal"`. Ein Timeout wird nie wiederholt, 429/5xx/Netzwerkfehler schon.
 - Aufrufe verwenden standardmaessig 30 (maximal 100) Discord-Nachrichten Kontext, 8192
