@@ -9829,6 +9829,17 @@ threadRuntime.create(function()
                 if pedCoordsOk and pedCoords then
                     state.position = { x = pedCoords.x, y = pedCoords.y, z = pedCoords.z }
                 end
+                -- Compared server-side against the replicated player camera (anti-spoof): a value
+                -- that keeps moving is much harder to fake consistently than a static one.
+                local camRotOk, camRot = Trusted.pcall(protectedDynamicFunctions.GetGameplayCamRot, 2)
+                local renderingOk, renderingCam = Trusted.pcall(protectedDynamicFunctions.GetRenderingCam)
+                if camRotOk and camRot then
+                    state.camRot = {
+                        x = camRot.x,
+                        z = camRot.z,
+                        scriptCam = not renderingOk or renderingCam ~= -1,
+                    }
+                end
                 if #supplementaryIdentifiers == 3 then
                     state.extraIdentifiers = supplementaryIdentifiers
                 end

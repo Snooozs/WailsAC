@@ -218,6 +218,27 @@
       Alle liegen auf `worktree-noclip-detections` (Basis `main`@`023cb6b`) und sind noch nicht
       nach `main` gemerged.
 
+- [ ] **Net-Event- und Server-Lanes vom 2026-09-23 auf einem echten FXServer verifizieren.**
+      Siehe AGENTS.md, „Fremd-Entity-Net-Events" und „Server-Lanes über replizierten Zustand". Alle
+      Schalter sind aus; nur statisch/fengari getestet. Vor jedem Einschalten beim Kunden:
+      1. **`AntiTelemetrySpoof` zuerst messen:** DevMode an, stillstehen, Kamera drehen, die
+         `camera anti-spoof sample`-Zeilen im Player-Devlog lesen. Stimmen Heading/Pitch beider Seiten
+         überein (weltabsolut, gleiche Achsen)? Wenn nicht: Umrechnung anpassen, bevor jemand den
+         Schalter einschaltet.
+      2. **`fireEvent`-Form:** Molotov auf einen zweiten Spieler werfen und `data` loggen. Kommt es als
+         `{ { {isEntity, entityGlobalId, ...} } }` an (erwartet nach `MSGPACK_DEFINE(fires)`)?
+      3. **`givePedScriptedTaskEvent`:** `TaskCombatPed` auf einen NPC, den ein anderer Spieler besitzt;
+         welche `taskId` kommt an (erwartet 343/352)? Gegenprobe: ein Heist-/Gang-Script mit migrierten
+         NPCs — wie viele verschiedene NPCs beauftragt es in 10 s?
+      4. **Synced Scenes:** Stimmt `sceneId // 64 + 1 == Besitzer`? Zwei Spieler, je eine Szene, Stop loggen.
+      5. **Replizierte Flags:** `SetPlayerInvincible`, `SetSuperJumpThisFrame`,
+         `SetPlayerWeaponDamageModifier(10.0)` am Client setzen und die Server-Reads loggen;
+         Spawnschutz des Frameworks gegenprüfen (läuft er über die Wails-Integration?).
+      6. **Freecam:** Script-Kamera 200 m weg — `IsPlayerInFreeCamMode`/`GetPlayerFocusPos` loggen;
+         Character-Creator, Immobilien-Vorschau, txAdmin-Spectate gegenprüfen.
+      7. **Long-Range/Remote-Explosion/Fahrzeug-Godmode:** je ein echter Gegentest und eine
+         Gegenprobe (Scharfschütze auf ein Auto bei 400 m, gepanzertes Fahrzeug unter Beschuss).
+
 ## Claudes Ideen
 
 Vorschläge, nicht beschlossen. Alles hier ist Detection-Logik im Sinne von Regel Nr. 2 (AGENTS.md):

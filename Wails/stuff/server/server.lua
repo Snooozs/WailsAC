@@ -412,6 +412,7 @@ local WailsSessionSecurityPrivate = {
         AntiVehicleParachute = { vehicle = true }, AntiBulletproofTires = { vehicle = true },
         AntiRainbowVehicle = { vehicle = true, appearance = true },
         AntiVehicleGodmode = { vehicle = true, protection = true },
+        AntiRemoteExplosions = { entity = true },
         AntiAmmoGive = { weapon = true }, AntiKill = { weapon = true },
         AntiAttachVehicles = { entity = true }, Magneto = { entity = true },
         AntiSpawnIsolatedVehicles = { entity = true },
@@ -13214,7 +13215,9 @@ WailsSessionSecurityPrivate.telemetryClaimLimits = {
     rejudgeMs = 60000,
 }
 WailsSessionSecurityPrivate.telemetryClaimState = {} -- [src][kind] = { connectionEpoch, mismatchSince, judgedAt }
-function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now)
+-- spanMs is optional: the replicated-state lanes need their own settle time (a legitimate
+-- scripted camera or spawn protection outlasts the 8s telemetry default).
+function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now, spanMs)
     local P = WailsSessionSecurityPrivate
     local limits = P.telemetryClaimLimits
     local epoch = P.connectionEpochs[src]
@@ -13236,7 +13239,7 @@ function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDif
         state.mismatchSince = now
         return false
     end
-    if P.timerElapsed(now, state.mismatchSince) < limits.spanMs then return false end
+    if P.timerElapsed(now, state.mismatchSince) < (spanMs or limits.spanMs) then return false end
     if state.judgedAt ~= nil and P.timerElapsed(now, state.judgedAt) < limits.rejudgeMs then
         return false
     end
@@ -15446,6 +15449,15 @@ local function sanitizeClientLiveState(data)
         end
         if next(vehicle) then state.vehicle = vehicle end
     end
+    -- GetGameplayCamRot(2) in degrees, only for the camera anti-spoof comparison.
+    if type(data.camRot) == 'table' then
+        local cx, cz = data.camRot.x, data.camRot.z
+        if type(cx) == 'number' and type(cz) == 'number' and cx == cx and cz == cz
+            and math.abs(cx) <= 360 and math.abs(cz) <= 360
+        then
+            state.camRot = { x = cx, z = cz, scriptCam = data.camRot.scriptCam == true }
+        end
+    end
     if type(data.extraIdentifiers) == 'table' and #data.extraIdentifiers <= 3 then
         local identifiers = {}
         local seen = {}
@@ -16584,6 +16596,92 @@ end)
             [485] = true, [486] = true,
         },
     }
+    -- Server lanes over values the game client synchronises to the server (player game-state and
+    -- camera sync nodes, OneSync positions, vehicle health). A hook that lies to Wails' own client
+    -- checks does not change them. One table: every separate local costs a slot against this
+    -- closure's 200-local limit.
+    local serverLaneState = {
+        admissionGraceMs = 30000,
+        flagSpanMs = 10000,
+        -- Legitimate global buffs stay far below this; menus offer 2x-1000x.
+        damageModifierCeiling = 5.0,
+        freeCamDistance = 150.0,
+        freeCamSpanMs = 20000,
+        cameraSpanMs = 10000,
+        cameraStableDegrees = 2.0,
+        cameraDivergenceDegrees = 20.0,
+        cameraLogIntervalMs = 10000,
+        camera = {},
+        -- Vanilla weapons.meta WeaponRange (CyCoSnag/snag_weapon_metas, cross-checked against two
+        -- independent copies for WEAPON_ASSAULTRIFLE_MK2 and WEAPON_SNSPISTOL). The largest
+        -- component RangeModifier in every vanilla component meta is 1.25. Snipers, launchers and
+        -- vehicle weapons are absent on purpose: an unknown hash is never judged.
+        weaponRangeNames = {
+            [120] = {
+                'WEAPON_PISTOL', 'WEAPON_PISTOL_MK2', 'WEAPON_COMBATPISTOL', 'WEAPON_APPISTOL',
+                'WEAPON_PISTOL50', 'WEAPON_SNSPISTOL', 'WEAPON_SNSPISTOL_MK2', 'WEAPON_HEAVYPISTOL',
+                'WEAPON_VINTAGEPISTOL', 'WEAPON_MARKSMANPISTOL', 'WEAPON_REVOLVER', 'WEAPON_REVOLVER_MK2',
+                'WEAPON_DOUBLEACTION', 'WEAPON_CERAMICPISTOL', 'WEAPON_NAVYREVOLVER', 'WEAPON_GADGETPISTOL',
+                'WEAPON_PISTOLXM3', 'WEAPON_TECPISTOL', 'WEAPON_MICROSMG', 'WEAPON_SMG', 'WEAPON_SMG_MK2',
+                'WEAPON_ASSAULTSMG', 'WEAPON_COMBATPDW', 'WEAPON_MACHINEPISTOL', 'WEAPON_MINISMG',
+                'WEAPON_ASSAULTRIFLE', 'WEAPON_ASSAULTRIFLE_MK2', 'WEAPON_CARBINERIFLE',
+                'WEAPON_CARBINERIFLE_MK2', 'WEAPON_ADVANCEDRIFLE', 'WEAPON_SPECIALCARBINE',
+                'WEAPON_SPECIALCARBINE_MK2', 'WEAPON_BULLPUPRIFLE', 'WEAPON_BULLPUPRIFLE_MK2',
+                'WEAPON_COMPACTRIFLE', 'WEAPON_MILITARYRIFLE', 'WEAPON_HEAVYRIFLE', 'WEAPON_TACTICALRIFLE',
+                'WEAPON_BATTLERIFLE', 'WEAPON_MG', 'WEAPON_COMBATMG', 'WEAPON_COMBATMG_MK2',
+                'WEAPON_GUSENBERG', 'WEAPON_MINIGUN',
+            },
+            [50] = { 'WEAPON_HEAVYSHOTGUN' },
+            [40] = {
+                'WEAPON_PUMPSHOTGUN', 'WEAPON_PUMPSHOTGUN_MK2', 'WEAPON_SAWNOFFSHOTGUN',
+                'WEAPON_ASSAULTSHOTGUN', 'WEAPON_BULLPUPSHOTGUN', 'WEAPON_AUTOSHOTGUN', 'WEAPON_COMBATSHOTGUN',
+            },
+            [30] = { 'WEAPON_DBSHOTGUN' },
+        },
+        componentRangeModifier = 1.25,
+        -- Desync and modest custom weapons.meta tuning. A server that streams much longer ranges
+        -- must keep AntiLongRangeHits off (stated on the Panel toggle).
+        rangeFactor = 2.0,
+        rangeSlack = 30.0,
+        -- Held weapons that legitimately cause damage or explosions far from the shooter.
+        longRangeWeaponNames = {
+            'WEAPON_SNIPERRIFLE', 'WEAPON_HEAVYSNIPER', 'WEAPON_HEAVYSNIPER_MK2', 'WEAPON_MARKSMANRIFLE',
+            'WEAPON_MARKSMANRIFLE_MK2', 'WEAPON_PRECISIONRIFLE', 'WEAPON_MUSKET', 'WEAPON_RPG',
+            'WEAPON_HOMINGLAUNCHER', 'WEAPON_GRENADELAUNCHER', 'WEAPON_GRENADELAUNCHER_SMOKE',
+            'WEAPON_COMPACTLAUNCHER', 'WEAPON_FIREWORK', 'WEAPON_RAILGUN', 'WEAPON_RAILGUNXM3',
+            'WEAPON_EMPLAUNCHER',
+        },
+        -- eExplosionTag (alloc8or) entries with no legitimate cause far from the sender: vehicles,
+        -- props and hand-held effects. Weapon, bomb, mine, cannon and projectile tags are left out
+        -- (remote detonation, air drops, long-range fire), so an unknown tag is never judged.
+        remoteExplosionTypes = {
+            [6] = true, [7] = true, [8] = true, [9] = true, [10] = true, [12] = true, [13] = true,
+            [14] = true, [15] = true, [16] = true, [17] = true, [23] = true, [26] = true, [27] = true,
+            [28] = true, [30] = true, [31] = true, [34] = true, [35] = true, [37] = true, [39] = true,
+        },
+        remoteExplosionDistance = 300.0,
+        remoteExplosionVictimRadius = 8.0,
+        vehicleGodmodeHits = 8,
+        vehicleGodmodeSenders = 2,
+        vehicleGodmodeMinMs = 3000,
+        vehicleGodmodeWindowMs = 20000,
+        vehicleShooterRadius = 250.0,
+        vehicleHits = {},
+    }
+    -- Resolves weapon hashes lazily: GetHashKey is not guaranteed before the first event.
+    local function serverLaneWeaponInfo(weaponType)
+        local lane = serverLaneState
+        if not lane.weaponRanges then
+            local ranges, longRange = {}, {}
+            for range, names in pairs(lane.weaponRangeNames) do
+                for _, name in ipairs(names) do ranges[GetHashKey(name) % 4294967296] = range end
+            end
+            for _, name in ipairs(lane.longRangeWeaponNames) do longRange[GetHashKey(name) % 4294967296] = true end
+            lane.weaponRanges, lane.longRangeWeapons = ranges, longRange
+        end
+        local normalized = (tonumber(weaponType) or 0) % 4294967296
+        return lane.weaponRanges[normalized], lane.longRangeWeapons[normalized] == true
+    end
     -- Kept together because the two thresholds only mean anything relative to each other: the
     -- lower one cancels, the higher one bans, and a ban must never be reachable on fewer samples
     -- than a cancel. The window has to span several throws - projectiles are far rarer than
@@ -17522,6 +17620,8 @@ end)
         weaponBlacklistStrikes[src] = nil
         burnPlayerStrikes[src] = nil
         foreignEntityEventStrikes[src] = nil
+        serverLaneState.camera[src] = nil
+        serverLaneState.vehicleHits[src] = nil
         spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
         trustedMovement[src] = nil
@@ -17552,6 +17652,105 @@ end)
         if state.count < threshold then return false, state.count end
         playerState[key] = nil
         return true, state.count
+    end
+
+    -- Sampled once per movement tick. Every lane has its own switch (off by default) and also
+    -- honours the bypass groups and installer exceptions of the client detection it mirrors, so an
+    -- admin exempted from AntiInvincible is not banned by its server-side twin.
+    local function judgeReplicatedPlayerState(src, ped, now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        local admittedAt = P.admittedAt[src]
+        if type(admittedAt) ~= 'number' or P.timerElapsed(now, admittedAt) < lane.admissionGraceMs then return end
+        local healthOk, rawHealth = pcall(GetEntityHealth, ped)
+        local alive = healthOk and type(rawHealth) == 'number' and rawHealth > 100
+        local function exempt(detection)
+            return bypassed(src, detection, now) or P.hasClientReportActionWindow(src, detection)
+        end
+        local function truthy(ok, value) return ok and (value == true or value == 1) end
+
+        if activeFor(src, 'AntiReplicatedPlayerFlags', now) then
+            local invincible = alive and truthy(pcall(GetPlayerInvincible, src)) and not exempt('AntiInvincible')
+            if P.observeTelemetryDivergence(src, 'replicated-invincible', invincible, now, lane.flagSpanMs) then
+                ban(src, 'AntiReplicatedPlayerFlags', 'Replicated player state stayed invincible')
+            end
+            local superJump = alive and truthy(pcall(IsPlayerUsingSuperJump, src)) and not exempt('AntiSuperJump')
+            if P.observeTelemetryDivergence(src, 'replicated-superjump', superJump, now, lane.flagSpanMs) then
+                ban(src, 'AntiReplicatedPlayerFlags', 'Replicated player state kept super jump enabled')
+            end
+            local weaponOk, weaponModifier = pcall(GetPlayerWeaponDamageModifier, src)
+            local meleeOk, meleeModifier = pcall(GetPlayerMeleeWeaponDamageModifier, src)
+            local modifier = math.max(
+                weaponOk and tonumber(weaponModifier) or 1.0,
+                meleeOk and tonumber(meleeModifier) or 1.0
+            )
+            local boosted = modifier > lane.damageModifierCeiling and not exempt('AntiWeaponDamagesModifier')
+            if P.observeTelemetryDivergence(src, 'replicated-damage-modifier', boosted, now, lane.flagSpanMs) then
+                ban(src, 'AntiReplicatedPlayerFlags', ('Replicated damage modifier stayed at %.2f'):format(modifier))
+            end
+        end
+
+        local freeCamOk, inFreeCam = pcall(IsPlayerInFreeCamMode, src)
+        local freeCam = truthy(freeCamOk, inFreeCam)
+        if activeFor(src, 'AntiReplicatedFreeCam', now) then
+            local focusOk, focus = pcall(GetPlayerFocusPos, src)
+            local distance = 0.0
+            if freeCam and focusOk and focus and (focus.x ~= 0.0 or focus.y ~= 0.0) then
+                distance = #(focus - GetEntityCoords(ped))
+            end
+            local away = alive and distance > lane.freeCamDistance
+                and not exempt('AntiFreeCam') and not exempt('AntiSpectate')
+            if P.observeTelemetryDivergence(src, 'replicated-freecam', away, now, lane.freeCamSpanMs) then
+                ban(src, 'AntiReplicatedFreeCam', ('Replicated free camera stayed %.0fm away from the player'):format(distance))
+            end
+        end
+
+        -- Camera anti-spoof. Whether the replicated rotation is world-absolute like
+        -- GetGameplayCamRot(2) is unmeasured, so DevMode logs both sides before anyone enables it.
+        local live = clientLiveState[src]
+        local claim = type(live) == 'table' and live.camRot or nil
+        if not claim or type(live.receivedAt) ~= 'number'
+            or P.timerElapsed(now, live.receivedAt) > P.telemetryClaimLimits.freshMs
+        then
+            return
+        end
+        local previous = lane.camera[src]
+        local epoch = P.connectionEpochs[src]
+        if previous and previous.epoch == epoch and previous.receivedAt == live.receivedAt then return end
+        local rotOk, rotation = pcall(GetPlayerCameraRotation, src)
+        if not rotOk or not rotation then return end
+        local serverPitch, serverHeading = math.deg(rotation.x), math.deg(rotation.z)
+        local function angle(a, b) return math.abs((a - b + 180) % 360 - 180) end
+        local sample = {
+            epoch = epoch, receivedAt = live.receivedAt, claimX = claim.x, claimZ = claim.z,
+            serverPitch = serverPitch, serverHeading = serverHeading,
+            loggedAt = previous and previous.epoch == epoch and previous.loggedAt or nil,
+        }
+        lane.camera[src] = sample
+        if DEV and (sample.loggedAt == nil or P.timerElapsed(now, sample.loggedAt) >= lane.cameraLogIntervalMs) then
+            sample.loggedAt = now
+            local headingOk, pedHeading = pcall(GetEntityHeading, ped)
+            logPlayerDev(src, ('camera anti-spoof sample client pitch=%.1f heading=%.1f server pitch=%.1f heading=%.1f ped heading=%.1f scriptCam=%s freeCam=%s'):format(
+                claim.x, claim.z, serverPitch, serverHeading, headingOk and tonumber(pedHeading) or -1,
+                tostring(claim.scriptCam), tostring(freeCam)
+            ))
+        end
+        if not activeFor(src, 'AntiTelemetrySpoof', now) then return end
+        local stable = previous and previous.epoch == epoch
+            and angle(claim.z, previous.claimZ) <= lane.cameraStableDegrees
+            and math.abs(claim.x - previous.claimX) <= lane.cameraStableDegrees
+            and angle(serverHeading, previous.serverHeading) <= lane.cameraStableDegrees
+            and math.abs(serverPitch - previous.serverPitch) <= lane.cameraStableDegrees
+        local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+        local different = stable and alive and not claim.scriptCam and not freeCam
+            and vehicleOk and vehicle == 0 and not exempt('AntiFreeCam')
+            and (angle(claim.z, serverHeading) > lane.cameraDivergenceDegrees
+                or math.abs(claim.x - serverPitch) > lane.cameraDivergenceDegrees)
+        if P.observeTelemetryDivergence(src, 'camera-spoof', different, now, lane.cameraSpanMs) then
+            ban(src, 'AntiTelemetrySpoof', ('Reported camera heading %.0f/pitch %.0f contradicts replicated %.0f/%.0f'):format(
+                claim.z, claim.x, serverHeading, serverPitch
+            ))
+        end
     end
 
     local function captureDropSnapshot(src)
@@ -17591,6 +17790,8 @@ end)
                 weaponBlacklistStrikes = {}
                 burnPlayerStrikes = {}
                 foreignEntityEventStrikes = {}
+                serverLaneState.camera = {}
+                serverLaneState.vehicleHits = {}
                 spoofedBulletChallengeSequences = {}
                 weaponHistory = {}
                 trustedMovement = {}
@@ -18125,6 +18326,10 @@ end)
                                 end
                             end
                         end
+                        if sampleMovement then
+                            local laneOk, laneError = pcall(judgeReplicatedPlayerState, src, ped, now)
+                            if not laneOk then logDev('replicated state lane failed: ' .. tostring(laneError)) end
+                        end
                     elseif src then
                         clearPlayerState(src)
                     end
@@ -18408,6 +18613,7 @@ end)
         local inaudibleExplosionActive = activeFor(sender, 'InaudibleExplosion')
         local explosionLimiterActive = activeFor(sender, 'ExplosionLimiter')
         local spawnExplosionActive = activeFor(sender, 'SpawnExplosion')
+        local remoteExplosionActive = activeFor(sender, 'AntiRemoteExplosions')
         local explosionType = tonumber(data.explosionType)
         if not explosionType then return end
         if tonumber(data.damageScale or 0) <= 0
@@ -18439,7 +18645,7 @@ end)
         -- stateful limiter and the provenance-consuming spawn lane below stay behind the guard,
         -- which is what it was built to bound.
         if (explosionBlacklistActive or invisibleExplosionActive or inaudibleExplosionActive
-            or explosionLimiterActive or spawnExplosionActive)
+            or explosionLimiterActive or spawnExplosionActive or remoteExplosionActive)
             and aggregateRateExceeded(sender, 'explosion', 60)
         then
             CancelEvent()
@@ -18459,6 +18665,53 @@ end)
         end
         local weaponHash = tonumber(data.f164) or 0
         if weaponHash < 0 then weaponHash = weaponHash + 4294967296 end
+        -- An explosion of a type with no legitimate remote cause, next to another player, while the
+        -- sender stands far away on foot without a long-range weapon. The installer's entity window
+        -- is only read, never consumed: SpawnExplosion below owns the one-shot intents.
+        if serverLaneState.remoteExplosionTypes[explosionType] == true
+            and ignoredExplosionWeaponHashes[weaponHash] ~= true
+            and remoteExplosionActive
+            and not WailsSessionSecurityPrivate.hasClientReportActionWindow(sender, 'AntiRemoteExplosions')
+        then
+            local lane = serverLaneState
+            local senderPed = GetPlayerPed(sender)
+            local px, py, pz = tonumber(data.posX), tonumber(data.posY), tonumber(data.posZ)
+            local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, senderPed, false)
+            local weaponOk, heldWeapon = pcall(GetSelectedPedWeapon, senderPed)
+            local _, longRangeWeapon = serverLaneWeaponInfo(weaponOk and heldWeapon or 0)
+            -- Near the origin the position is most likely an entity-relative offset, not a world
+            -- position: never judged.
+            if senderPed and senderPed ~= 0 and px and py and pz and (math.abs(px) > 1.0 or math.abs(py) > 1.0)
+                and vehicleOk and vehicle == 0 and weaponOk and not longRangeWeapon
+            then
+                local explosion = vector3(px, py, pz)
+                local senderDistance = #(GetEntityCoords(senderPed) - explosion)
+                local victim = nil
+                if senderDistance > lane.remoteExplosionDistance then
+                    for _, playerId in ipairs(GetPlayers()) do
+                        local other = tonumber(playerId)
+                        local otherPed = other and other ~= sender and GetPlayerPed(other) or 0
+                        if otherPed ~= 0 and #(GetEntityCoords(otherPed) - explosion) <= lane.remoteExplosionVictimRadius then
+                            victim = other
+                            break
+                        end
+                    end
+                end
+                if victim then
+                    CancelEvent()
+                    local confirmed, count = strikeState(foreignEntityEventStrikes, sender, 'remote-explosion', 3, 20000)
+                    logPlayerDev(sender, ('explosion type %d next to player %d, %.0fm from the sender %d/3'):format(
+                        explosionType, victim, senderDistance, count
+                    ))
+                    if confirmed then
+                        return ban(sender, 'AntiRemoteExplosions', ('Exploded type %d next to player %d from %.0fm away %d times'):format(
+                            explosionType, victim, senderDistance, count
+                        ))
+                    end
+                    return
+                end
+            end
+        end
         if spawnExplosionActive
             and explosionType ~= 34
             and ignoredExplosionWeaponHashes[weaponHash] ~= true
@@ -18500,13 +18753,10 @@ end)
         -- player" griefing exploit - the same shape as the existing clearPedTasksEvent/
         -- giveWeaponEvent foreign-ped checks right above, reusing foreignPlayerPed().
         --
-        -- Field-name caveat (AGENTS.md Regel Nr. 3): FIRE_EVENT's payload is not officially
-        -- documented by CFX; the entity field name is reconstructed from community reverse-
-        -- engineering, not verified against a live FXServer. Both plausible names are tried. If
-        -- neither is present/numeric, foreignPlayerPed() returns nil and this simply never fires -
-        -- the same fail-open behavior every other handler in this file already has for a
-        -- malformed/unexpected payload, so a wrong field name costs missed coverage, never a
-        -- false ban.
+        -- Payload shape (FXServer ServerGameState.cpp): CFireEvent is MSGPACK_DEFINE(fires), an
+        -- array, so Lua receives { fires } with one entry per fire carrying isEntity and
+        -- entityGlobalId. data.fires is accepted as well. Anything else is ignored - a wrong shape
+        -- costs missed coverage, never a false ban. Not yet seen on a live FXServer.
         --
         -- A strike series (not an instant ban like the sibling foreign-ped checks) absorbs that
         -- same uncertainty plus ordinary fire spread from a legitimate throw touching a bystander
@@ -18515,9 +18765,16 @@ end)
         if not sender or not activeFor(sender, 'AntiBurnPlayer') or type(data) ~= 'table' then
             return
         end
-        local targetNetId = data.entityId
-        if type(targetNetId) ~= 'number' then targetNetId = data.entityGlobalId end
-        local owner = foreignPlayerPed(sender, targetNetId)
+        local fires = type(data.fires) == 'table' and data.fires or data[1]
+        if type(fires) ~= 'table' then return end
+        local owner = nil
+        for index = 1, math.min(#fires, 16) do
+            local fire = fires[index]
+            if type(fire) == 'table' and (fire.isEntity == true or fire.isEntity == 1) then
+                owner = foreignPlayerPed(sender, fire.entityGlobalId)
+                if owner then break end
+            end
+        end
         if not owner then return end
         CancelEvent()
         local confirmed, count = strikeState(burnPlayerStrikes, sender, 'burn', 3, 15000)
@@ -18690,6 +18947,76 @@ end)
             if impossiblePlayerPunch or impossibleVehiclePunch then
                 CancelEvent()
                 return ban(sender, 'AntiSuperPunch', 'Unarmed impact exceeded the legacy entity threshold: ' .. tostring(damage))
+            end
+        end
+
+        local lane = serverLaneState
+        local hitExists = hitEntity ~= 0 and DoesEntityExist(hitEntity)
+        local senderPedValid = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)
+        -- A player hit farther than the weapon can reach, from OneSync positions on both sides.
+        if hitExists and senderPedValid and IsPedAPlayer(hitEntity) and activeFor(sender, 'AntiLongRangeHits') then
+            local range = serverLaneWeaponInfo(weaponType)
+            if range then
+                local distance = #(GetEntityCoords(senderPed) - GetEntityCoords(hitEntity))
+                local cap = range * lane.componentRangeModifier * lane.rangeFactor + lane.rangeSlack
+                if distance > cap then
+                    CancelEvent()
+                    local confirmed, count = strikeState(foreignEntityEventStrikes, sender, 'long-range-hit', 3, 15000)
+                    logPlayerDev(sender, ('hit a player at %.0fm with weapon %s (cap %.0fm) %d/3'):format(
+                        distance, tostring(weaponType), cap, count
+                    ))
+                    if confirmed then
+                        return ban(sender, 'AntiLongRangeHits', ('Hit players at %.0fm with a %.0fm weapon %d times'):format(
+                            distance, range, count
+                        ))
+                    end
+                    return
+                end
+            end
+        end
+        -- Vehicle godmode, judged on the driver: several players keep hitting their vehicle and its
+        -- replicated body+engine health never drops. Same framing guards as Anti-Invincible V2 (at
+        -- least two distinct shooters, each within range of the vehicle).
+        if hitExists and senderPedValid and damage > 0 and GetEntityType(hitEntity) == 2 then
+            local driverPed = GetPedInVehicleSeat(hitEntity, -1)
+            local driver = driverPed and driverPed ~= 0 and IsPedAPlayer(driverPed)
+                and validPlayer(NetworkGetEntityOwner(driverPed)) or nil
+            if driver and driver ~= sender and NetworkGetEntityOwner(hitEntity) == driver
+                and activeFor(driver, 'AntiReplicatedVehicleGodmode')
+                and not bypassed(driver, 'AntiVehicleGodmode')
+                and not WailsSessionSecurityPrivate.hasClientReportActionWindow(driver, 'AntiVehicleGodmode')
+                and #(GetEntityCoords(senderPed) - GetEntityCoords(hitEntity)) <= lane.vehicleShooterRadius
+            then
+                local bodyOk, body = pcall(GetVehicleBodyHealth, hitEntity)
+                local engineOk, engine = pcall(GetVehicleEngineHealth, hitEntity)
+                if bodyOk and engineOk and tonumber(body) and tonumber(engine) then
+                    local health = tonumber(body) + tonumber(engine)
+                    local now = GetGameTimer()
+                    local epoch = WailsSessionSecurityPrivate.connectionEpochs[driver]
+                    local window = lane.vehicleHits[driver]
+                    if not window or window.vehicle ~= hitEntity or window.epoch ~= epoch
+                        or WailsSessionSecurityPrivate.timerElapsed(now, window.startedAt) > lane.vehicleGodmodeWindowMs
+                        or health < window.health - 1.0
+                    then
+                        window = { vehicle = hitEntity, epoch = epoch, startedAt = now, health = health, hits = 0, senders = {}, senderCount = 0 }
+                        lane.vehicleHits[driver] = window
+                    end
+                    -- A repair raises the baseline; it never counts as the godmode signature.
+                    if health > window.health then window.health = health end
+                    window.hits = window.hits + 1
+                    if not window.senders[sender] then
+                        window.senders[sender] = true
+                        window.senderCount = window.senderCount + 1
+                    end
+                    if window.hits >= lane.vehicleGodmodeHits and window.senderCount >= lane.vehicleGodmodeSenders
+                        and WailsSessionSecurityPrivate.timerElapsed(now, window.startedAt) >= lane.vehicleGodmodeMinMs
+                    then
+                        lane.vehicleHits[driver] = nil
+                        ban(driver, 'AntiReplicatedVehicleGodmode', ('Vehicle took %d hits from %d players without losing health'):format(
+                            window.hits, window.senderCount
+                        ))
+                    end
+                end
             end
         end
 

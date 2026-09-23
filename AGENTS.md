@@ -984,7 +984,7 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   auf FXServer ist **jede** benannte Native eine generierte Lua-Funktion, der Check konnte
   strukturell nie einen True Positive haben.
 - **Regressionstests:** `npm run test:security` fährt die in `package.json` gelistete Kette aus
-  `scripts/test-*.mjs` (Stand 2026-09-23: 29 Skripte, u.a. `test-wails-security`,
+  `scripts/test-*.mjs` (Stand 2026-09-23: 30 Skripte, u.a. `test-wails-security`, `test-server-lanes`,
   `test-legacy-detection-coverage`, `test-shared-installer`, `test-server-authority`,
   `test-detection-evasion`, `test-secure-transport`, `test-heartbeat-crypto`,
   `test-control-plane-crypto`, `test-resource-artifact`, `test-weapon-arbitration`,
@@ -1710,6 +1710,44 @@ deployed/getestet.
   bleibt ungeprueft; `SCRIPT_WORLD_STATE_EVENT` (Looped Networked PtFX, citizenfx/fivem#4212) hat
   keinen Lua-Hook; laut dem Reporter bricht ein Block legitime World-State-Nutzung (Fahrzeuge
   verschwinden beim Fahrer), deshalb bewusst nicht geblockt.
+- **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
+  `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
+  `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden
+  `data[1]` und `data.fires`, hoechstens 16 Eintraege.
+- **Server-Lanes ueber replizierten Zustand (Stand 2026-09-23, von Claude; nach Regel Nr. 2
+  autorisiert; nie auf einem FXServer gelaufen).** Sechs eigene Schalter, alle standardmaessig aus
+  und in der Panel-Sektion „Server-side Checks". Bewusst **nicht** an die bestehenden Client-Schalter
+  gehaengt: sonst waeren sie bei jedem Kunden mit eingeschaltetem `AntiInvincible` usw. mit dem
+  naechsten Bundle ungetestet scharf. Jede Lane respektiert zusaetzlich Bypass-Gruppen und
+  Installer-Fenster (`hasClientReportActionWindow`, nicht verbrauchend) der Client-Detection, die sie
+  spiegelt. Quelle der Werte: die Sync-Nodes, die der Spiel-Client an den Server schickt
+  (`ServerGameState_Scripting.cpp`); ein Hook, der Wails' eigene Client-Checks beluegt, aendert sie
+  nicht, ein Cheat, der die Sync-Daten selbst faelscht, schon.
+  - `AntiReplicatedPlayerFlags`: `GetPlayerInvincible`, `IsPlayerUsingSuperJump`,
+    Weapon/Melee-Damage-Modifier > 5,0 jeweils 10 s ununterbrochen -> Ban. 30 s Admission-Grace,
+    tote Spieler nie.
+  - `AntiReplicatedFreeCam`: `IsPlayerInFreeCamMode` + `GetPlayerFocusPos` > 150 m vom Ped fuer 20 s.
+    Admin-Spectate (auch txAdmin) sieht identisch aus -> Staff in eine Bypass-Gruppe.
+  - `AntiLongRangeHits` (`weaponDamageEvent`): Treffer auf einen Spieler jenseits
+    `WeaponRange * 1,25 (max. Komponenten-RangeModifier) * 2 + 30 m` -> Cancel, 3 in 15 s -> Ban.
+    Reichweiten aus vanilla `weapons.meta` (Pistolen/SMGs/Gewehre/MGs 120 m, Schrotflinten 30-50 m),
+    Scharfschuetzen, Werfer und Fahrzeugwaffen nie. Server mit laengeren Reichweiten im eigenen
+    `weapons.meta` muessen den Schalter auslassen.
+  - `AntiRemoteExplosions` (`explosionEvent`): nur Fahrzeug-, Prop- und Handeffekt-Tags
+    (`remoteExplosionTypes`), neben einem anderen Spieler (8 m), Sender > 300 m entfernt, zu Fuss,
+    ohne Scharfschuetzen-/Werferwaffe -> Cancel, 3 in 20 s -> Ban. Liest das `entity`-Fenster nur,
+    verbraucht keinen Intent (der gehoert `SpawnExplosion`). Position nahe dem Ursprung = vermutlich
+    Offset, nie geurteilt.
+  - `AntiReplicatedVehicleGodmode` (`weaponDamageEvent`): bannt den **Fahrer**, wenn sein eigenes
+    Fahrzeug 8 Treffer von mindestens 2 Schuetzen (je <= 250 m) in 20 s (mindestens 3 s) nimmt und
+    Body+Engine-Health nie sinken. Skript-unverwundbare Fahrzeuge ohne Wails-Integration sehen gleich aus.
+  - `AntiTelemetrySpoof`: `live_state.camRot` (Client, `GetGameplayCamRot(2)`, Grad) gegen
+    `GetPlayerCameraRotation` (Server, Radiant, 10 Bit ~ 0,7 Grad). Ob der Server-Wert weltabsolut
+    ist, ist **ungemessen**: im DevMode loggt jeder Spieler alle 10 s `camera anti-spoof sample` mit
+    beiden Seiten. Geurteilt wird nur, wenn beide Seiten zwischen zwei Frames stillstehen, ohne
+    Script-/Freecam und zu Fuss: > 20 Grad fuer 10 s -> Ban. Erst nach DevMode-Messung einschalten.
+  `observeTelemetryDivergence` hat dafuer einen optionalen `spanMs`. Verhaltenstest:
+  `scripts/test-server-lanes.mjs` (echte Lua-VM, ausgelieferte Bloecke, gestubbte Welt).
 - **Die serverweiten Nebenwirkungen stehen sichtbar am Panel-Schalter, nicht im Tooltip.**
   `AntiRequestControl` schaltet `sv_enableNetworkedScriptEntityStates` ab und trifft damit jedes
   Script, das Entity-Statebags repliziert; das ist aus dem Schalternamen nicht ableitbar. Solche

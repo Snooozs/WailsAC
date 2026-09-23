@@ -1565,7 +1565,7 @@ for (const [blockStart, detection] of [
 // pattern, so a future edit cannot silently tighten this back to a first-hit ban.
 assert.match(
   legacyDetectionSuite.slice(legacyDetectionSuite.indexOf("AddEventHandler('fireEvent'")),
-  /foreignPlayerPed\(sender, targetNetId\)[\s\S]*?strikeState\(burnPlayerStrikes, sender, 'burn', 3, 15000\)/,
+  /foreignPlayerPed\(sender, fire\.entityGlobalId\)[\s\S]*?strikeState\(burnPlayerStrikes, sender, 'burn', 3, 15000\)/,
   "AntiBurnPlayer must require a 3-strike series via foreignPlayerPed + strikeState, not an instant ban",
 );
 // Per-source strike state must not outlive the session: a reused server id would inherit it.
@@ -17484,7 +17484,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 95, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 101, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,

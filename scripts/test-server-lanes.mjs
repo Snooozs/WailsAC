@@ -1,0 +1,453 @@
+// Behaviour of the server lanes over replicated state and foreign-entity net events, run from the
+// shipped server.lua blocks in a real Lua VM against a small stubbed world. Static only: nothing
+// here is a live FXServer result (field shapes and native semantics are taken from the FXServer
+// source, see the comments at each lane).
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+
+const server = readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8").replace(/\r\n?/g, "\n");
+
+function between(start, end, label, inclusiveEnd = false) {
+  const first = server.indexOf(start);
+  assert.ok(first >= 0, `missing start marker (${label}): ${start}`);
+  const last = server.indexOf(end, first + start.length);
+  assert.ok(last > first, `missing end marker (${label}): ${end}`);
+  return server.slice(first, inclusiveEnd ? last + end.length : last);
+}
+
+const timerHelpers = between("function WailsSessionSecurityPrivate.timerDelta(later, earlier)", "    return epoch\nend", "timers", true);
+const telemetryBlock = between("WailsSessionSecurityPrivate.telemetryClaimLimits = {", "-- END client telemetry vs. OneSync divergence", "telemetry");
+const strikeState = between("    local function strikeState(storage, src, key, threshold, windowMs)", "        return true, state.count\n    end", "strikeState", true);
+const laneTables = between("    local pedTaskHijackLimits = {", "        return lane.weaponRanges[normalized], lane.longRangeWeapons[normalized] == true\n    end", "lane tables", true);
+const judge = between("    local function judgeReplicatedPlayerState(src, ped, now)", "    local function captureDropSnapshot(src)", "judge");
+const foreignPlayerPed = between("    local function foreignPlayerPed(sender, networkId)", "        return owner, ped\n    end", "foreignPlayerPed", true);
+const taskHandlers = between("    AddEventHandler('givePedScriptedTaskEvent'", "    AddEventHandler('giveWeaponEvent'", "task handlers");
+const sceneHandler = between("    local function handleForeignSyncedSceneControl", "    local function handleSoundExploit", "scene handler");
+const fireHandler = between("    AddEventHandler('fireEvent'", "    AddEventHandler('ptFxEvent'", "fire handler");
+const damageBlock = between("        local lane = serverLaneState\n        local hitExists", "        local senderPedExists = ", "damage lanes");
+const explosionBlock = between("        -- An explosion of a type with no legitimate remote cause", "        if spawnExplosionActive", "explosion lane");
+
+const program = `
+local cases = 0
+local function check(label, actual, expected)
+    cases = cases + 1
+    if actual ~= expected then
+        error(label .. ': got ' .. tostring(actual) .. ', expected ' .. tostring(expected), 0)
+    end
+end
+
+local clock = 100000
+function GetGameTimer() return clock end
+local V = {}
+local function vec(x, y, z) return setmetatable({ x = x, y = y, z = z }, V) end
+V.__sub = function(a, b) return vec(a.x - b.x, a.y - b.y, a.z - b.z) end
+V.__len = function(a) return math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z) end
+function vector3(x, y, z) return vec(x, y, z) end
+
+function GetHashKey(text)
+    local h = 0
+    for i = 1, #text do
+        h = (h + text:byte(i)) & 0xFFFFFFFF
+        h = (h + (h << 10)) & 0xFFFFFFFF
+        h = h ~ (h >> 6)
+    end
+    h = (h + (h << 3)) & 0xFFFFFFFF
+    h = h ~ (h >> 11)
+    return (h + (h << 15)) & 0xFFFFFFFF
+end
+
+local entities, players = {}, {}
+local function ped(handle, fields) entities[handle] = fields; return handle end
+local function player(src, handle, fields)
+    fields.player = true
+    fields.owner = src
+    fields.health = fields.health or 200
+    players[src] = { ped = ped(handle, fields) }
+    WailsSessionSecurityPrivate.connectionEpochs[src] = WailsSessionSecurityPrivate.connectionEpochs[src] or src
+end
+
+function GetPlayerName(src) return players[tonumber(src)] and 'p' or nil end
+function GetPlayerPed(src) local p = players[tonumber(src)] return p and p.ped or 0 end
+function GetPlayers()
+    local list = {}
+    for src in pairs(players) do list[#list + 1] = src end
+    table.sort(list)
+    for i = 1, #list do list[i] = tostring(list[i]) end
+    return list
+end
+function DoesEntityExist(e) return entities[e] ~= nil end
+function IsPedAPlayer(e) return entities[e] ~= nil and entities[e].player == true end
+function GetEntityCoords(e) return entities[e] and entities[e].pos or vec(0, 0, 0) end
+function GetEntityType(e) return entities[e] and entities[e].type or 0 end
+function NetworkGetEntityOwner(e) return entities[e] and entities[e].owner or -1 end
+function NetworkGetEntityFromNetworkId(id)
+    for handle, e in pairs(entities) do if e.netId == id then return handle end end
+    return 0
+end
+function GetPedInVehicleSeat(v) return entities[v] and entities[v].driver or 0 end
+function GetVehicleBodyHealth(v) return entities[v].body end
+function GetVehicleEngineHealth(v) return entities[v].engine end
+function GetEntityHealth(e) return entities[e].health end
+function GetEntityHeading() return 0.0 end
+function GetVehiclePedIsIn(p) return entities[p].vehicle or 0 end
+function GetSelectedPedWeapon(p) return entities[p].weapon or GetHashKey('WEAPON_UNARMED') end
+local function playerField(src, key, default)
+    local p = players[tonumber(src)]
+    local e = p and entities[p.ped]
+    if e == nil or e[key] == nil then return default end
+    return e[key]
+end
+function GetPlayerInvincible(src) return playerField(src, 'invincible', false) end
+function IsPlayerUsingSuperJump(src) return playerField(src, 'superJump', false) end
+function GetPlayerWeaponDamageModifier(src) return playerField(src, 'weaponModifier', 1.0) end
+function GetPlayerMeleeWeaponDamageModifier(src) return playerField(src, 'meleeModifier', 1.0) end
+function IsPlayerInFreeCamMode(src) return playerField(src, 'freeCam', false) end
+function GetPlayerFocusPos(src) return playerField(src, 'focus', vec(0, 0, 0)) end
+function GetPlayerCameraRotation(src) return playerField(src, 'camera', vec(0, 0, 0)) end
+
+cancelled, bans, enabledSet, bypass = 0, {}, {}, {}
+function CancelEvent() cancelled = cancelled + 1 end
+local function ban(src, detection, reason) bans[#bans + 1] = { src = src, detection = detection, reason = reason } return true end
+local function bypassed(src, detection) return bypass[detection] == true end
+local function activeFor(src, detection) return enabledSet[detection] == true and not bypassed(src, detection) end
+local function validPlayer(src) src = tonumber(src) return src and src > 0 and players[src] and src or nil end
+local function logPlayerDev() end
+local function logDev() end
+local DEV = false
+clientLiveState = {}
+
+WailsSessionSecurityPrivate = {
+    timerModulus = 4294967296, timerHalfRange = 2147483648,
+    connectionEpochs = {}, nextConnectionEpoch = 0, admittedAt = {}, windows = {},
+    legacyDetectionPolicy = {},
+}
+function WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detection)
+    return WailsSessionSecurityPrivate.windows[detection] == true
+end
+
+${timerHelpers}
+${telemetryBlock}
+foreignEntityEventStrikes, burnPlayerStrikes = {}, {}
+${strikeState}
+${laneTables}
+${judge}
+${foreignPlayerPed}
+local handlers = {}
+local function AddEventHandler(name, fn) handlers[name] = fn end
+${taskHandlers}
+${sceneHandler}
+${fireHandler}
+local function damageLane(sender, data)
+    sender = validPlayer(sender)
+    local weaponType = tonumber(data.weaponType) or 0
+    local damage = tonumber(data.weaponDamage) or 0
+    local senderPed = GetPlayerPed(sender)
+    local hitEntity = type(data.hitGlobalId) == 'number' and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
+${damageBlock}
+end
+local function explosionLane(sender, data, remoteExplosionActive)
+    sender = validPlayer(sender)
+    local explosionType = tonumber(data.explosionType)
+    local weaponHash = 0
+    local ignoredExplosionWeaponHashes = {}
+${explosionBlock}
+end
+
+local function reset()
+    entities, players = {}, {}
+    cancelled, bans = 0, {}
+    enabledSet, bypass = {}, {}
+    WailsSessionSecurityPrivate.windows = {}
+    WailsSessionSecurityPrivate.admittedAt = {}
+    WailsSessionSecurityPrivate.telemetryClaimState = {}
+    foreignEntityEventStrikes = {}
+    burnPlayerStrikes = {}
+    serverLaneState.camera = {}
+    serverLaneState.vehicleHits = {}
+    clientLiveState = {}
+    clock = clock + 1000000
+end
+local PISTOL = GetHashKey('WEAPON_PISTOL')
+local SNIPER = GetHashKey('WEAPON_HEAVYSNIPER')
+
+-- ---- AntiLongRangeHits: cap = 120 * 1.25 * 2 + 30 = 330m for a pistol ----
+reset()
+enabledSet.AntiLongRangeHits = true
+player(1, 101, { netId = 1001, pos = vec(0, 0, 0) })
+player(2, 102, { netId = 1002, pos = vec(400, 0, 0) })
+damageLane(1, { weaponType = PISTOL, weaponDamage = 20, hitGlobalId = 1002 })
+check('long-range cancels', cancelled, 1)
+check('long-range no ban on first hit', #bans, 0)
+damageLane(1, { weaponType = PISTOL, weaponDamage = 20, hitGlobalId = 1002 })
+damageLane(1, { weaponType = PISTOL, weaponDamage = 20, hitGlobalId = 1002 })
+check('long-range bans after three', #bans, 1)
+check('long-range ban type', bans[1].detection, 'AntiLongRangeHits')
+reset()
+enabledSet.AntiLongRangeHits = true
+player(1, 101, { netId = 1001, pos = vec(0, 0, 0) })
+player(2, 102, { netId = 1002, pos = vec(320, 0, 0) })
+for _ = 1, 5 do damageLane(1, { weaponType = PISTOL, weaponDamage = 20, hitGlobalId = 1002 }) end
+check('within cap never cancels', cancelled, 0)
+entities[102].pos = vec(1400, 0, 0)
+for _ = 1, 5 do damageLane(1, { weaponType = SNIPER, weaponDamage = 100, hitGlobalId = 1002 }) end
+check('unlisted weapon never judged', cancelled + #bans, 0)
+enabledSet.AntiLongRangeHits = false
+for _ = 1, 5 do damageLane(1, { weaponType = PISTOL, weaponDamage = 20, hitGlobalId = 1002 }) end
+check('switch off never judges', cancelled + #bans, 0)
+
+-- ---- AntiReplicatedVehicleGodmode: 8 hits, 2 shooters, >= 3s, health unchanged ----
+local function vehicleWorld()
+    reset()
+    enabledSet.AntiReplicatedVehicleGodmode = true
+    player(1, 101, { netId = 1001, pos = vec(0, 0, 0) })
+    player(2, 102, { netId = 1002, pos = vec(50, 0, 0) })
+    player(3, 103, { netId = 1003, pos = vec(0, 50, 0) })
+    ped(200, { type = 2, netId = 2000, pos = vec(60, 0, 0), owner = 2, driver = 102, body = 1000, engine = 1000 })
+end
+vehicleWorld()
+for hit = 1, 8 do
+    clock = clock + 500
+    damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 })
+end
+check('vehicle godmode bans driver', #bans, 1)
+check('vehicle godmode bans the driver, not a shooter', bans[1] and bans[1].src, 2)
+vehicleWorld()
+for hit = 1, 8 do
+    clock = clock + 500
+    entities[200].body = entities[200].body - 10
+    damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 })
+end
+check('damage taken never bans', #bans, 0)
+vehicleWorld()
+for _ = 1, 12 do clock = clock + 500 damageLane(1, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('one shooter never bans', #bans, 0)
+vehicleWorld()
+for hit = 1, 8 do damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('burst under the minimum span never bans', #bans, 0)
+vehicleWorld()
+bypass.AntiVehicleGodmode = true
+for hit = 1, 8 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('AntiVehicleGodmode bypass exempts the server twin', #bans, 0)
+vehicleWorld()
+entities[103].pos = vec(0, 400, 0)
+for hit = 1, 8 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('a shooter out of range does not count', #bans, 0)
+
+-- ---- AntiRemoteExplosions ----
+local function explosionWorld()
+    reset()
+    player(1, 101, { netId = 1001, pos = vec(0, 0, 0), weapon = PISTOL })
+    player(2, 102, { netId = 1002, pos = vec(400, 0, 0) })
+end
+explosionWorld()
+explosionLane(1, { explosionType = 7, posX = 402, posY = 0, posZ = 0 }, true)
+check('remote car explosion cancels', cancelled, 1)
+explosionLane(1, { explosionType = 7, posX = 402, posY = 0, posZ = 0 }, true)
+explosionLane(1, { explosionType = 7, posX = 402, posY = 0, posZ = 0 }, true)
+check('remote explosion bans after three', #bans, 1)
+explosionWorld()
+entities[101].weapon = SNIPER
+for _ = 1, 4 do explosionLane(1, { explosionType = 7, posX = 402, posY = 0, posZ = 0 }, true) end
+check('long-range weapon held never judged', cancelled + #bans, 0)
+entities[101].weapon = PISTOL
+entities[101].vehicle = 999
+for _ = 1, 4 do explosionLane(1, { explosionType = 7, posX = 402, posY = 0, posZ = 0 }, true) end
+check('sender in a vehicle never judged', cancelled + #bans, 0)
+entities[101].vehicle = nil
+for _ = 1, 4 do explosionLane(1, { explosionType = 2, posX = 402, posY = 0, posZ = 0 }, true) end
+check('sticky bomb never judged', cancelled + #bans, 0)
+for _ = 1, 4 do explosionLane(1, { explosionType = 7, posX = 0.5, posY = 0.5, posZ = 0 }, true) end
+check('near-origin offset never judged', cancelled + #bans, 0)
+for _ = 1, 4 do explosionLane(1, { explosionType = 7, posX = 450, posY = 0, posZ = 0 }, true) end
+check('no player next to it never judged', cancelled + #bans, 0)
+WailsSessionSecurityPrivate.windows.AntiRemoteExplosions = true
+for _ = 1, 4 do explosionLane(1, { explosionType = 7, posX = 402, posY = 0, posZ = 0 }, true) end
+check('integration entity window exempts', cancelled + #bans, 0)
+
+-- ---- judgeReplicatedPlayerState ----
+local function stateWorld(fields)
+    reset()
+    fields.pos = fields.pos or vec(0, 0, 0)
+    player(1, 101, fields)
+    WailsSessionSecurityPrivate.admittedAt[1] = clock - 60000
+end
+local function tickFor(ms)
+    for _ = 1, ms // 1000 do
+        clock = clock + 1000
+        judgeReplicatedPlayerState(1, 101, clock)
+    end
+end
+stateWorld({ invincible = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(12000)
+check('invincible for 10s bans', #bans, 1)
+check('invincible ban type', bans[1] and bans[1].detection, 'AntiReplicatedPlayerFlags')
+stateWorld({ invincible = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+WailsSessionSecurityPrivate.admittedAt[1] = clock
+tickFor(12000)
+check('admission grace suppresses', #bans, 0)
+stateWorld({ invincible = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+WailsSessionSecurityPrivate.windows.AntiInvincible = true
+tickFor(12000)
+check('integration invincible state exempts', #bans, 0)
+stateWorld({ invincible = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+bypass.AntiInvincible = true
+tickFor(12000)
+check('AntiInvincible bypass exempts', #bans, 0)
+stateWorld({ invincible = true, health = 100 })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(12000)
+check('a dead player is never judged', #bans, 0)
+stateWorld({ weaponModifier = 10.0 })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(12000)
+check('damage modifier above ceiling bans', #bans, 1)
+stateWorld({ weaponModifier = 3.0, meleeModifier = 0.3 })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(12000)
+check('a moderate buff never bans', #bans, 0)
+stateWorld({ superJump = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(5000)
+check('super jump shorter than the span never bans', #bans, 0)
+tickFor(7000)
+check('super jump for the span bans', #bans, 1)
+stateWorld({ freeCam = true, focus = vec(200, 0, 0) })
+enabledSet.AntiReplicatedFreeCam = true
+tickFor(15000)
+check('free cam under 20s never bans', #bans, 0)
+tickFor(7000)
+check('free cam far away for 20s bans', #bans, 1)
+stateWorld({ freeCam = true, focus = vec(100, 0, 0) })
+enabledSet.AntiReplicatedFreeCam = true
+tickFor(25000)
+check('free cam near the ped never bans', #bans, 0)
+stateWorld({ freeCam = true, focus = vec(200, 0, 0) })
+enabledSet.AntiReplicatedFreeCam = true
+bypass.AntiSpectate = true
+tickFor(25000)
+check('AntiSpectate bypass exempts free cam', #bans, 0)
+
+-- Camera anti-spoof: the client claims degrees, the server replicates radians.
+local function cameraTicks(claimHeading, serverHeading, ms, scriptCam)
+    for _ = 1, ms // 1000 do
+        clock = clock + 1000
+        clientLiveState[1] = { receivedAt = clock, camRot = { x = 0.0, z = claimHeading, scriptCam = scriptCam == true } }
+        entities[101].camera = vec(0, 0, math.rad(serverHeading))
+        judgeReplicatedPlayerState(1, 101, clock)
+    end
+end
+stateWorld({})
+enabledSet.AntiTelemetrySpoof = true
+cameraTicks(90, 0, 14000)
+check('persistent camera contradiction bans', #bans, 1)
+check('camera ban type', bans[1] and bans[1].detection, 'AntiTelemetrySpoof')
+stateWorld({})
+enabledSet.AntiTelemetrySpoof = true
+cameraTicks(-179, 179, 14000)
+check('heading wrap-around is not a contradiction', #bans, 0)
+stateWorld({})
+enabledSet.AntiTelemetrySpoof = true
+cameraTicks(90, 0, 14000, true)
+check('script camera never judged', #bans, 0)
+stateWorld({})
+enabledSet.AntiTelemetrySpoof = true
+for step = 1, 14 do
+    clock = clock + 1000
+    clientLiveState[1] = { receivedAt = clock, camRot = { x = 0.0, z = step * 20 } }
+    entities[101].camera = vec(0, 0, math.rad(step * 20 + 90))
+    judgeReplicatedPlayerState(1, 101, clock)
+end
+check('a moving camera is never judged', #bans, 0)
+stateWorld({})
+cameraTicks(90, 0, 14000)
+check('switch off only measures', #bans, 0)
+
+-- ---- AntiBurnPlayer: FIRE_EVENT arrives as { fires } (MSGPACK_DEFINE(fires)) ----
+reset()
+enabledSet.AntiBurnPlayer = true
+player(1, 101, { netId = 1001 })
+player(2, 102, { netId = 1002 })
+for _ = 1, 3 do handlers.fireEvent('1', { { { isEntity = true, entityGlobalId = 1002 } } }) end
+check('fire on a foreign player ped bans after three', #bans, 1)
+reset()
+enabledSet.AntiBurnPlayer = true
+player(1, 101, { netId = 1001 })
+player(2, 102, { netId = 1002 })
+for _ = 1, 3 do handlers.fireEvent('1', { fires = { { isEntity = true, entityGlobalId = 1002 } } }) end
+check('data.fires shape is read too', #bans, 1)
+reset()
+enabledSet.AntiBurnPlayer = true
+player(1, 101, { netId = 1001 })
+player(2, 102, { netId = 1002 })
+for _ = 1, 3 do handlers.fireEvent('1', { { { isEntity = true, entityGlobalId = 1001 } } }) end
+for _ = 1, 3 do handlers.fireEvent('1', { { { isEntity = false, entityGlobalId = 1002 } } }) end
+check('own ped or a ground fire is never judged', cancelled + #bans, 0)
+
+-- ---- AntiPedTaskHijack ----
+reset()
+enabledSet.AntiPedTaskHijack = true
+player(1, 101, { netId = 1001 })
+player(2, 102, { netId = 1002 })
+for _ = 1, 3 do handlers.givePedScriptedTaskEvent('1', { entityNetId = 1002, taskId = 4 }) end
+check('tasks on a foreign player ped ban after three', #bans, 1)
+reset()
+enabledSet.AntiPedTaskHijack = true
+player(1, 101, { netId = 1001 })
+player(2, 102, { netId = 1002 })
+for npc = 1, 7 do ped(300 + npc, { type = 1, netId = 3000 + npc, owner = 2 }) end
+for npc = 1, 7 do handlers.givePedScriptedTaskEvent('1', { entityNetId = 3000 + npc, taskId = 343 }) end
+check('aggression tasks on foreign NPCs are cancelled', cancelled, 7)
+check('seven distinct NPCs never ban', #bans, 0)
+ped(308, { type = 1, netId = 3008, owner = 2 })
+handlers.givePedScriptedTaskEvent('1', { entityNetId = 3008, taskId = 343 })
+check('eight distinct NPCs ban', #bans, 1)
+reset()
+enabledSet.AntiPedTaskHijack = true
+player(1, 101, { netId = 1001 })
+player(2, 102, { netId = 1002 })
+ped(301, { type = 1, netId = 3001, owner = 2 })
+for _ = 1, 20 do handlers.givePedScriptedTaskEvent('1', { entityNetId = 3001, taskId = 343 }) end
+check('re-tasking one NPC never bans', #bans, 0)
+handlers.givePedScriptedTaskEvent('1', { entityNetId = 3001, taskId = 35 })
+check('non-aggression tasks are not cancelled', cancelled, 20)
+
+-- ---- AntiForeignNetEvents ----
+reset()
+enabledSet.AntiForeignNetEvents = true
+player(1, 101, { netId = 1001 })
+player(2, 102, { netId = 1002 })
+for _ = 1, 3 do handlers.vehicleComponentControlEvent('1', { pedGlobalId = 1002, pedInSeat = 0 }) end
+check('vehicle components as a foreign player ban after three', #bans, 1)
+reset()
+enabledSet.AntiForeignNetEvents = true
+player(1, 101, { netId = 1001 })
+player(2, 102, { netId = 1002 })
+for _ = 1, 3 do handlers.vehicleComponentControlEvent('1', { pedGlobalId = 1001, pedInSeat = 1002 }) end
+check('jacking a foreign player is never judged', cancelled + #bans, 0)
+handleForeignSyncedSceneControl('1', { sceneId = 5 })
+check('own synced scene is never cancelled', cancelled, 0)
+handleForeignSyncedSceneControl('1', { sceneId = 64 + 5 })
+check('foreign synced scene is cancelled', cancelled, 1)
+check('synced scene lane never bans', #bans, 0)
+
+return cases
+`;
+
+// The client side of the camera anti-spoof reads the pinned private native, never a public global.
+const client = readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8").replace(/\r\n?/g, "\n");
+assert.match(client, /Trusted\.pcall\(protectedDynamicFunctions\.GetGameplayCamRot, 2\)[\s\S]{0,400}state\.camRot = \{/);
+
+const L = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(L);
+const status = lauxlib.luaL_dostring(L, to_luastring(program));
+if (status !== lua.LUA_OK) {
+  throw new Error(`server lane vector failed: ${to_jsstring(lua.lua_tostring(L, -1))}`);
+}
+const caseCount = lua.lua_tonumber(L, -1);
+assert.ok(caseCount >= 50, `expected at least 50 cases, ran ${caseCount}`);
+console.log(`Server replicated-state and foreign-entity lanes (real Lua VM): PASS (${caseCount} cases)`);

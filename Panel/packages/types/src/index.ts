@@ -480,6 +480,17 @@ export const DETECTION_GROUPS = [
     ],
   },
   {
+    title: "Server-side checks",
+    items: [
+      "AntiReplicatedPlayerFlags",
+      "AntiReplicatedFreeCam",
+      "AntiLongRangeHits",
+      "AntiRemoteExplosions",
+      "AntiReplicatedVehicleGodmode",
+      "AntiTelemetrySpoof",
+    ],
+  },
+  {
     title: "Weapons",
     items: [
       "GiveWeapon",
@@ -614,6 +625,12 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiResourceInjection: false,
   AntiClearTasks: false,
   AntiBurnPlayer: false,
+  AntiReplicatedPlayerFlags: false,
+  AntiReplicatedFreeCam: false,
+  AntiLongRangeHits: false,
+  AntiRemoteExplosions: false,
+  AntiReplicatedVehicleGodmode: false,
+  AntiTelemetrySpoof: false,
   AntiVoiceExploits: false,
   AntiWeaponSpawner: false,
   AntiRemoveWeapons: false,

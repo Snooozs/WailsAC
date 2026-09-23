@@ -103,7 +103,7 @@ const telemetryDivergenceBlock = extract(
   "telemetry divergence helper",
 );
 assert.match(telemetryDivergenceBlock, /freshMs = 4000,\s*spanMs = 8000,\s*rejudgeMs = 60000,/);
-assert.match(telemetryDivergenceBlock, /function WailsSessionSecurityPrivate\.observeTelemetryDivergence\(src, kind, isDifferent, now\)/);
+assert.match(telemetryDivergenceBlock, /function WailsSessionSecurityPrivate\.observeTelemetryDivergence\(src, kind, isDifferent, now, spanMs\)/);
 
 // Only one direction may ever ban per kind - the reverse looks like replication lag/ping and must
 // never be part of the comparison at all.
@@ -391,6 +391,16 @@ local newBaseline = resetBase + 6000 + 1000
 check('reset-run-establishes-new-baseline', P.observeTelemetryDivergence(2, 'speed', true, newBaseline), false)
 check('reset-run-must-not-confirm-early', P.observeTelemetryDivergence(2, 'speed', true, newBaseline + P.telemetryClaimLimits.spanMs - 1), false)
 check('reset-run-confirms-after-full-span', P.observeTelemetryDivergence(2, 'speed', true, newBaseline + P.telemetryClaimLimits.spanMs), true)
+
+-- An explicit spanMs (replicated-state lanes) replaces the default in both directions, and a kind
+-- with its own span never shares state with another kind of the same player.
+local longSpan = P.telemetryClaimLimits.spanMs * 2
+local spanBase = 400000
+check('custom-span-start', P.observeTelemetryDivergence(1, 'freecam', true, spanBase, longSpan), false)
+check('custom-span-default-not-enough', P.observeTelemetryDivergence(1, 'freecam', true, spanBase + P.telemetryClaimLimits.spanMs, longSpan), false)
+check('custom-span-confirms', P.observeTelemetryDivergence(1, 'freecam', true, spanBase + longSpan, longSpan), true)
+check('short-span-start', P.observeTelemetryDivergence(1, 'flag', true, spanBase, 1000), false)
+check('short-span-confirms-early', P.observeTelemetryDivergence(1, 'flag', true, spanBase + 1000, 1000), true)
 
 -- Different kinds for the same src are independent state machines: 'speed' having already
 -- accumulated a full spanMs must not let a brand new 'position' run fire on its very first sample.

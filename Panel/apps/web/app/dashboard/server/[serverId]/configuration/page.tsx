@@ -179,6 +179,15 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
   },
   {
     category: "Main",
+    title: "Server-side Checks",
+    description: "Judged from state the game client synchronises to the server, not from Wails' own client checks",
+    detections: [
+      "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
+      "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof",
+    ],
+  },
+  {
+    category: "Main",
     title: "Events Detections",
     description: "Protect against event triggering exploits",
     policy: ["IgnoredEvents"],
@@ -408,6 +417,14 @@ const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
     "Enables the ragdoll event sanitizer and permanently blocks RAGDOLL_REQUEST_EVENT for this server run. Wails never unblocks it (a block in your server.cfg would be lost silently), so turning this off only takes effect after a restart.",
   AntiPickupSpawn:
     "Also blocks GIVE_PICKUP_REWARDS_EVENT and NETWORK_GIVE_PICKUP_REWARDS_EVENT for this server run. Wails never unblocks it (a block in your server.cfg would be lost silently), so turning this off only takes effect after a restart.",
+  AntiLongRangeHits:
+    "Judged against vanilla weapon ranges (pistols, SMGs, rifles and MGs 120m, shotguns 30-50m; snipers and launchers are never judged). If your server streams a weapons.meta with longer ranges, leave this off.",
+  AntiReplicatedFreeCam:
+    "Admin spectate tools (including txAdmin) move the camera the same way. Put your staff in a bypass group for AntiFreeCam or AntiSpectate before enabling this.",
+  AntiReplicatedVehicleGodmode:
+    "Bans the driver, not the shooter. Vehicles a script makes invulnerable (job, event or showroom vehicles) look the same unless the script runs through the Wails integration. Test on a staging server first.",
+  AntiTelemetrySpoof:
+    "Not yet calibrated on a live server. Enable DevMode first and check the 'camera anti-spoof sample' lines in the player dev log: the client and server values must match while standing still. Only then turn this on.",
   AntiPedTaskHijack:
     "Cancels combat, shooting and arrest tasks that a player gives to NPCs owned by someone else. That also stops legitimate scripts that task migrated NPCs (heist guards, gang AI). Also blocks GIVE_PED_SEQUENCE_TASK_EVENT for everyone; Wails never unblocks it, so turning this off only takes effect after a restart. Test on a staging server first.",
   AntiForeignNetEvents:
@@ -426,6 +443,24 @@ function optionDescription(key: string) {
   }
   if (key === "AntiVehicleModifications") {
     return "Checks the driver's vehicle for excessive speed above the model maximum or excessive acceleration. The pencil adjusts only the speed margin; acceleration and existing driving-safety checks stay unchanged.";
+  }
+  if (key === "AntiReplicatedPlayerFlags") {
+    return "Bans a player whose synchronised player state stays invincible, keeps super jump on, or keeps a weapon or melee damage modifier above 5x for 10 seconds. Honours the bypass groups and integrated-script exceptions of AntiInvincible, AntiSuperJump and AntiWeaponDamagesModifier.";
+  }
+  if (key === "AntiReplicatedFreeCam") {
+    return "Bans a player whose synchronised camera stays in free-cam mode more than 150m from their ped for 20 seconds.";
+  }
+  if (key === "AntiLongRangeHits") {
+    return "Cancels hits on players from beyond the weapon's range and bans after three within 15 seconds.";
+  }
+  if (key === "AntiRemoteExplosions") {
+    return "Cancels vehicle, prop and hand-held explosion types that go off next to another player while the sender stands more than 300m away on foot without a sniper or launcher; bans after three within 20 seconds.";
+  }
+  if (key === "AntiReplicatedVehicleGodmode") {
+    return "Bans a driver whose vehicle takes eight hits from at least two players within 20 seconds without losing any synchronised body or engine health.";
+  }
+  if (key === "AntiTelemetrySpoof") {
+    return "Compares the camera rotation the Wails client reports with the one the game synchronises to the server, and bans when they disagree by more than 20 degrees for 10 seconds while both stand still.";
   }
   if (key === "AntiPedTaskHijack") {
     return "Bans a player who gives scripted tasks to another player's ped, or aggression tasks to many NPCs they do not own (NPC puppeteering). Needs an FXServer artifact from February 2025 or newer.";
