@@ -11134,11 +11134,9 @@ do
     -- Join toast lines, cosmetic only: admission and detections are decided by the server. Sent from
     -- the first received chunk on, when the NUI is certainly up (the broker delivers only after the
     -- secure transport handshake, which requires it).
-    -- kind: 'active' | 'loading' | 'loaded' | 'failed'; the NUI renders the text.
-    function CL.progress(kind, resource)
-        Trusted.pcall(internalSendNUIMessage, {
-            type = 'wails_session_toast', phase = 'progress', kind = kind, resource = resource,
-        })
+    -- kind: 'active' (first chunk) | 'loading' (first bootstrap); the NUI renders the text.
+    function CL.progress(kind)
+        Trusted.pcall(internalSendNUIMessage, { type = 'wails_session_toast', phase = 'progress', kind = kind })
     end
 
     function CL.fail(resource, state, reason, fileName)
@@ -11146,7 +11144,6 @@ do
         state.phase = 'failed'
         state.files = nil
         state.transfer = nil
-        CL.progress('failed', resource)
         CL.send(CL.failureEvent, resource, Trusted.tostring(reason or 'unknown'),
             Trusted.tostring(fileName or '?'))
     end
@@ -11214,7 +11211,10 @@ do
                     state.phase = 'bootstrapping'
                     state.phaseStartedAt = readClientTimer()
                     state.nextSendAt = state.phaseStartedAt + CL.bootstrapResendMs
-                    CL.progress('loading', resource)
+                    if not CL.loadingShown then
+                        CL.loadingShown = true
+                        CL.progress('loading')
+                    end
                     CL.send(CL.bootstrapEvent, resource, state.token)
                 end
                 return
@@ -11429,7 +11429,6 @@ do
             state.successSentAt = readClientTimer()
             state.successSends = 1
             CL.send(CL.successEvent, resource, state.token)
-            CL.progress('loaded', resource)
             CL.advance()
         end)
     end

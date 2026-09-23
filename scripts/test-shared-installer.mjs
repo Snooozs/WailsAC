@@ -697,7 +697,8 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
   local WailsSessionSecurityPrivate = {}
   ${serverBase64Block}
   local internalSendNUIMessage = function(message)
-    progressLines[#progressLines + 1] = message.kind .. (message.resource and (':' .. message.resource) or '')
+    assert(message.resource == nil, 'the toast shows no resource names')
+    progressLines[#progressLines + 1] = message.kind
   end
   -- Resolve an export exactly like Cfx's scheduler.lua: trigger __cfx_export_<res>_<name> with a
   -- setter and use whatever the handler hands back. No handler = "No such export".
@@ -848,7 +849,7 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
 assert.deepEqual(
   clientloaderRuntime("happy").slice(0, 10),
   [1, 3, 1, 1, 0, 1, "", "generic",
-    "active|loading:generic|loaded:generic", "generic"],
+    "active|loading", "generic"],
   "out-of-order and duplicate chunks must be acknowledged, reassembled, bootstrapped and executed exactly once",
 );
 {
@@ -862,7 +863,7 @@ assert.deepEqual(
   assert.equal(ordered[3], 3);
   assert.equal(
     ordered[8],
-    "active|loading:zeta|loaded:zeta|loading:alpha|loaded:alpha|loading:generic|loaded:generic",
+    "active|loading",
   );
   // The stubs' fallback poll is 1s; all three finishing well before it proves the ready signal
   // woke each stub the moment its bootstrap was acknowledged.

@@ -2993,12 +2993,7 @@
   const progressQueue = [];
   let progressRunning = false;
   const PROGRESS_TIMING = { deletePerChar: 12, typePerChar: 18, hold: 150, maxBacklog: 2 };
-  const PROGRESS_KINDS = new Set(['active', 'loading', 'loaded', 'failed']);
-  const LOADER_PREFIX = 'loading ';
-  const LOADER_NAME_MAX_CHARS = 22;
-  const LOADER_DONE_COLOR = '#32d800';
-  const LOADER_FAILED_COLOR = '#ff3b3b';
-  const LOADER_MARK_HOLD_MS = 250;
+  const PROGRESS_LINES = { active: 'Clientloader active', loading: 'clientloading resources..' };
 
   // Time-driven instead of one setTimeout per character. Throttled timers would
   // let the text lag behind the CSS transitions, and the ring closing while the
@@ -3165,11 +3160,6 @@
     }
   }
 
-  // "loading <resource>": while the loader runs the label is a fixed prefix span plus a name span.
-  // Only the name is deleted and retyped between resources, and only the name turns green once
-  // that resource ran.
-  let loaderName = null;
-
   function deleteText(el) {
     const current = el.textContent;
     return typeChars(current, -1, current.length * PROGRESS_TIMING.deletePerChar, el);
@@ -3181,33 +3171,7 @@
 
   async function showPlainLine(text) {
     await deleteText(textEl);
-    loaderName = null;
     await typeText(text, textEl);
-  }
-
-  async function showLoaderResource(resource) {
-    if (!loaderName) {
-      await deleteText(textEl);
-      const prefix = document.createElement('span');
-      loaderName = document.createElement('span');
-      loaderName.style.transition = 'color 150ms ease-out';
-      textEl.textContent = '';
-      textEl.append(prefix, loaderName);
-      await typeText(LOADER_PREFIX, prefix);
-    } else {
-      await deleteText(loaderName);
-    }
-    loaderName.style.color = '';
-    loaderName.dataset.resource = resource;
-    await typeText(resource.length > LOADER_NAME_MAX_CHARS
-      ? resource.slice(0, LOADER_NAME_MAX_CHARS - 1) + '…'
-      : resource, loaderName);
-  }
-
-  async function markLoaderResource(resource, color) {
-    if (!loaderName || loaderName.dataset.resource !== resource) return;
-    loaderName.style.color = color;
-    await wait(LOADER_MARK_HOLD_MS);
   }
 
   async function runProgress() {
@@ -3217,10 +3181,7 @@
       while (progressQueue.length > PROGRESS_TIMING.maxBacklog) progressQueue.shift();
       const item = progressQueue.shift();
       toast.dataset.typing = '1';
-      if (item.kind === 'active') await showPlainLine('Clientloader active');
-      else if (item.kind === 'loading') await showLoaderResource(item.resource);
-      else if (item.kind === 'loaded') await markLoaderResource(item.resource, LOADER_DONE_COLOR);
-      else if (item.kind === 'failed') await markLoaderResource(item.resource, LOADER_FAILED_COLOR);
+      await showPlainLine(PROGRESS_LINES[item.kind]);
       toast.dataset.typing = '0';
       await wait(PROGRESS_TIMING.hold);
     }
@@ -3237,7 +3198,6 @@
   function reset() {
     busy = false;
     progressQueue.length = 0;
-    loaderName = null;
     toast.classList.add('wst--instant');
     toast.dataset.phase = 'hidden';
     toast.dataset.state = 'loading';
@@ -3270,7 +3230,6 @@
       const current = textEl.textContent;
       toast.dataset.typing = '1';
       await typeChars(current, -1, current.length * TIMING.deletePerChar);
-      loaderName = null;
       await wait(TIMING.pauseBetween);
       toast.dataset.state = 'done';
       await typeChars(DONE_TEXT, 1, DONE_TEXT.length * TIMING.typePerChar);
@@ -3320,11 +3279,8 @@
     const message = event.data;
     if (!message || message.type !== 'wails_session_toast') return;
     if (message.phase === 'progress') {
-      if (!PROGRESS_KINDS.has(message.kind)) return;
-      const needsResource = message.kind !== 'active';
-      if (needsResource && (typeof message.resource !== 'string'
-        || !/^[A-Za-z0-9_.-]{1,128}$/.test(message.resource))) return;
-      apply('progress', { kind: message.kind, resource: needsResource ? message.resource : undefined });
+      if (!Object.hasOwn(PROGRESS_LINES, message.kind)) return;
+      apply('progress', { kind: message.kind });
       return;
     }
     if (message.phase !== 'loading' && message.phase !== 'admitted' && message.phase !== 'hidden') return;
