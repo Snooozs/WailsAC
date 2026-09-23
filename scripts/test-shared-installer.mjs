@@ -598,22 +598,32 @@ assert.deepEqual(rpcProjectionResults, [3360]);
 // pulls and runs its payload. Run BOTH shipped halves together in one real Lua VM against a
 // simulated broker: out-of-order and duplicate chunks, bootstrap handshake, exactly-once execution,
 // success report, and that a resource only ever gets its own payload.
+function eolOf(text) { return text.includes("\r\n") ? "\r\n" : "\n"; }
 const clientloaderTransferBlock = clientLua.slice(
   clientLua.indexOf("-- Auto Clientloader transfer (Beta)."),
   clientLua.indexOf("-- [4/4] Native value watcher"),
 );
 assert.ok(clientloaderTransferBlock.length > 1000, "the client-side clientloader block must be locatable");
-assert.doesNotMatch(clientloaderTransferBlock, /registerInstalledActionExport/,
-  "exports() registers through the sealed public AddEventHandler and silently never exists");
-assert.match(clientloaderTransferBlock, /internalAddEventHandler\('__cfx_export_Wails_' \.\. name/);
+// Every Wails client export goes through one helper that registers the export event on the
+// private bridge. Cfx's exports() uses the sealed public AddEventHandler and silently never exists.
+const exportHelperStart = clientLua.indexOf("Trusted.registerInstalledActionExport = function(name, fn)");
+assert.ok(exportHelperStart > 0, "the private export helper must exist");
+const exportHelper = clientLua.slice(exportHelperStart, clientLua.indexOf(eolOf(clientLua) + "end", exportHelperStart) + 4);
+assert.match(exportHelper, /internalAddEventHandler\('__cfx_export_Wails_' \.\. name/);
+assert.doesNotMatch(clientLua, /nativeSnapshot\.exports\s*\n/, "nativeSnapshot.exports must not register anything");
+assert.doesNotMatch(clientLua, /registerInstalledActionExport = nativeSnapshot\.exports/);
+assert.match(clientloaderTransferBlock, /Trusted\.registerInstalledActionExport\('ClientLoaderPoll'/);
 
 const clientloaderRuntime = (scenario) => runLuaVector(`
   local scenario = '${scenario}'
   local timer, invoking, stubInvoking = 0, nil, nil
   local wailsHandlers, wailsExports, coroutines = {}, {}, {}
   local counts = { requests = 0, chunkAcks = 0, bootstraps = 0, successes = 0, failures = 0 }
+  local progressLines = {}
   local failureReason = ''
   local managed = { generic = true }
+  if scenario == 'ordered' then managed.zeta = true; managed.alpha = true end
+  local requestOrder, requested = {}, {}
   local payloadCode = '--' .. string.rep('x', 70000)
     .. '\\nclientloaderExecuted = (clientloaderExecuted or 0) + 1\\n'
   local token = 'abcdef0123456789abcdef0123456789'
@@ -630,6 +640,7 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
     string = string, table = table, math = math,
     Citizen = { Wait = function(ms) coroutine.yield(ms) end },
   }
+  local internalSendNUIMessage = function(message) progressLines[#progressLines + 1] = message.text end
   -- Resolve an export exactly like Cfx's scheduler.lua: trigger __cfx_export_<res>_<name> with a
   -- setter and use whatever the handler hands back. No handler = "No such export".
   local function resolveExport(exportName)
@@ -650,6 +661,7 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
   local function internalRegisterNetEvent() end
   local function internalAddEventHandler(name, callback) wailsHandlers[name] = callback end
   local threadRuntime = { create = function(fn) coroutines[#coroutines + 1] = coroutine.create(fn) end }
+  ${exportHelper}
   local function deliverChunk(resource, chunkIndex)
     local chunkData = payloadCode:sub((chunkIndex - 1) * 65536 + 1, chunkIndex * 65536)
     wailsHandlers['__wails_clientloader:payload-chunk'](resource, token, 1, 1, 'client/main.lua',
@@ -657,10 +669,16 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
   end
   local function trustedTriggerServerEvent(name, resource, second)
     if name == '__wails_clientloader:request' then
-      counts.requests = counts.requests + 1
+      if not requested[resource] then
+        requested[resource] = true
+        requestOrder[#requestOrder + 1] = resource
+      end
       wailsHandlers['__wails_clientloader:status'](resource, token)
-      if counts.requests == 1 then
-        deliverChunk(resource, 2); deliverChunk(resource, 2); deliverChunk(resource, 1)
+      if resource == 'generic' then
+        counts.requests = counts.requests + 1
+        if counts.requests == 1 then
+          deliverChunk(resource, 2); deliverChunk(resource, 2); deliverChunk(resource, 1)
+        end
       end
     elseif name == '__wails_clientloader:chunk-ack' then
       counts.chunkAcks = counts.chunkAcks + 1
@@ -711,6 +729,12 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
     assert(load(${JSON.stringify(clientloaderLua)}, '@clientloader.lua', 't', stubEnv))()
   end
 
+  if scenario == 'ordered' then
+    for _, started in ipairs({ 'zeta', 'alpha', 'generic', 'unmanaged' }) do
+      wailsHandlers['onClientResourceStart'](started)
+    end
+  end
+
   -- An unmanaged resource must never be served, and must not create transfer state.
   invoking = 'intruder'
   assert(resolveExport('ClientLoaderPoll')() == 'failed')
@@ -730,14 +754,24 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
     if not alive then break end
   end
   return counts.requests, counts.chunkAcks, counts.bootstraps, counts.successes, counts.failures,
-    clientloaderExecuted or 0, failureReason
-`, 7);
+    clientloaderExecuted or 0, failureReason,
+    table.concat(requestOrder, ','), table.concat(progressLines, '|')
+`, 9);
 
 assert.deepEqual(
   clientloaderRuntime("happy"),
-  [1, 3, 1, 1, 0, 1, ""],
+  [1, 3, 1, 1, 0, 1, "", "generic",
+    "Clientloader active|generic loading..|generic started|Clientloader initialized"],
   "out-of-order and duplicate chunks must be acknowledged, reassembled, bootstrapped and executed exactly once",
 );
+{
+  // Requests go out in resource START order (FiveM's dependency order), not hash order, and an
+  // unmanaged resource never gets one. Unfinished resources keep "initialized" from being shown.
+  const ordered = clientloaderRuntime("ordered");
+  assert.equal(ordered[7], "zeta,alpha,generic");
+  assert.equal(ordered[5], 1, "the served resource must still run exactly once");
+  assert.doesNotMatch(ordered[8], /Clientloader initialized/);
+}
 {
   const [, , bootstraps, successes, failures, executed, reason] = clientloaderRuntime("no-bootstrap-ack");
   assert.ok(bootstraps > 1, "the bootstrap must be retried while no ACK arrives");
@@ -3599,7 +3633,7 @@ function runInstaller(
 assert.match(sharedJs, /HARD_IGNORED_RESOURCES\.has\(normalizedName\)\s*\n\s*&& \(next !== baseManifest/);
 assert.match(sharedJs, /throw new Error\("hard_ignored_resource_write_refused"\)/);
 assert.match(serverLua, /if value:lower\(\) == 'monitor' then return nil end/);
-assert.match(clientLua, /Trusted\.string\.lower\(invoking\) == 'monitor'/);
+assert.match(clientLua, /Trusted\.string\.lower\(resource\) == 'monitor'/);
 // The boot-order snapshot is taken at ingress.js load (Wails' first script), survives a Wails hot
 // restart through GlobalState, and reaches the installer; null (unknown) refuses every conversion.
 assert.match(ingressJs, /const STARTED_BEFORE_WAILS_KEY = 'wails:startedBeforeWails';/);

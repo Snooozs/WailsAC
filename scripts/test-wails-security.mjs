@@ -10415,14 +10415,24 @@ assert.match(restartPlayerPreseedBlock, /transportWatch\[src\] = newTransportWat
 const serverLineEnding = server.includes("\r\n") ? "\r\n" : "\n";
 const readyIsolationReleaseBlock = blockBetween(
   heartbeatEventHandler,
-  "if livenessState.clientReadyConfirmed and policyCurrent then",
+  "if livenessState.clientReadyConfirmed and policyCurrent",
   `end)${serverLineEnding}end`,
 );
 assert.match(readyIsolationReleaseBlock, /restorePlayerFromSoloSession\(src, state\.spawnIsolation\)/);
+// With the Auto Clientloader on, admission (solo-bucket release) waits for every managed resource.
+assert.match(
+  heartbeatEventHandler,
+  /if livenessState\.clientReadyConfirmed and policyCurrent\s*\n\s*and WailsSessionSecurityPrivate\.autoClientLoaderReleaseReady\(src\)\s*\n\s*then/,
+);
+// Gameplay reports before admission are ignored; self-protection, manual and external bans are not.
+assert.match(
+  server,
+  /nonExemptibleDetections\[detectionType\] ~= true\s*\n\s*and detectionType ~= 'ExternalResource'\s*\n\s*and WailsSessionSecurityPrivate\.admittedAt\[src\] == nil/,
+);
 assert.match(readyIsolationReleaseBlock, /logBootstrapStage\([\s\S]*'bucket_released'/);
 assert.ok(
   heartbeatEventHandler.indexOf("if tamperCount > 0 then")
-    < heartbeatEventHandler.indexOf("if livenessState.clientReadyConfirmed and policyCurrent then"),
+    < heartbeatEventHandler.indexOf("if livenessState.clientReadyConfirmed and policyCurrent"),
   "an authenticated tamper finding must enter server-side classification before bootstrap isolation can be released",
 );
 assert.equal(

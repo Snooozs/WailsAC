@@ -1288,6 +1288,18 @@ deployed/getestet.
   und den `wails_auto_clientloader`-Marker, eine Resource bekommt nie fremden Code), führt sie aus
   und meldet `ClientLoaderDone()`. Pull statt Push, weil `TriggerEvent` in `client.lua` bewusst
   versiegelt ist. Der zentrale Broker liest und cached die manifest-deklarierten Lua-Dateien serverseitig.
+  **Reihenfolge = Startreihenfolge.** `client.lua` legt den Transfer-Zustand im eigenen
+  `onClientResourceStart` an (verwaltete Resources starten garantiert nach Wails) und schickt die
+  Requests in dieser Reihenfolge (`CL.order`), nie in Hash-Reihenfolge — sonst lief
+  `esx_multicharacter` vor `esx_skin`/`esx_identity`/`esx_context` und der Spieler blieb schwarz.
+  **Zulassung wartet auf den Clientloader (Owner-Vorgabe 2026-09-23).** Der Spieler bleibt im
+  Spawn-Solo-Bucket, bis `autoClientLoaderReleaseReady` true ist; bis zur Zulassung liefert
+  `trustedIsEnabledBody` für Gameplay-Detections `false` (Selbstschutz nicht; Worker laufen und pulsen
+  weiter, weil die Zulassung auf diese Pulse wartet — ein Anhalten der Threads wäre ein Deadlock; Deckel
+  5 min gegen ein zurückgehaltenes Freigabe-Frame), und `reportAndBanPlayer` ignoriert Gameplay-Typen
+  vor `admittedAt` (nicht `nonExemptibleDetections`, nicht `ExternalResource`). Der Join-Toast zeigt
+  dazu `Clientloader active` → `<resource> loading..`/`<resource> started` → `Clientloader
+  initialized` → `Done, Have Fun!` (`progress`-Phase in `ui.js`, rein kosmetisch).
   Payloads werden erst nach offenem Protection-Gate und gültiger Wails-Session geliefert.
   Chunk-Prüfsummen werden am privaten, unveränderlichen Datei-Snapshot geteilt und nur beim ersten
   Senden berechnet, nicht erneut pro Spieler oder Wiederholung. Resource-Start/-Stop verwerfen
@@ -1306,6 +1318,15 @@ deployed/getestet.
   Threads. Der erste passende authentifizierte Event-Intent gilt als Bridge-Handshake und schaltet
   die Resource sofort dauerhaft auf die strikte Intent-Prüfung. Abgelaufene, fehlgeschlagene,
   fremde, dynamische, kritische und RPC-Routen bleiben fail-closed.
+- **Client-Exports nur über `Trusted.registerInstalledActionExport` (Stand 2026-09-23).** Cfx'
+  `exports(name, fn)` registriert über das öffentliche `AddEventHandler`, das
+  `initNativeExecValidation()` versiegelt — danach ist es ein stiller No-op. Bis 2026-09-23 existierten
+  `IsInstalledEventIgnored`, `RegisterInstalledEventBridge`, `ObserveInstalledAction` und
+  `ReportInstalledSchedulerTamper` deshalb auf dem Client nie (live gemessen: „No such export“): die
+  Client-Witnesses, die Event-Bridge und der Framework-Ignore-Helfer waren nie aktiv, `shared.lua` fiel
+  per `pcall` still auf den Kompatibilitätsmodus zurück. Der Helfer registriert jetzt das Export-Event
+  `__cfx_export_Wails_<name>` selbst über `internalAddEventHandler`. **Damit sind diese Pfade erstmals
+  scharf und noch nicht live verifiziert.**
 - Installierte Client-/Server-Instrumentierung ruft den eigenen schmalen
   `ObserveInstalledAction(nativeName, detail)`-Export auf und braucht dafür **keine zusätzliche
   Resource-ACE**. Der Aufrufer kann weder Aktionskategorie noch Dauer wählen: Wails leitet die

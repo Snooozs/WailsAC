@@ -2988,6 +2988,12 @@
   let checkPath = null;
   let busy = false;
   let pendingPhase = null;
+  // Auto Clientloader lines ("es_extended loading..", ...), typed one after another while the toast
+  // is open. When they arrive faster than they can be typed, older lines are skipped.
+  const progressQueue = [];
+  let progressRunning = false;
+  const PROGRESS_MAX_CHARS = 30;
+  const PROGRESS_TIMING = { deletePerChar: 12, typePerChar: 18, hold: 150, maxBacklog: 2 };
 
   // Time-driven instead of one setTimeout per character. Throttled timers would
   // let the text lag behind the CSS transitions, and the ring closing while the
@@ -3154,8 +3160,32 @@
     }
   }
 
+  async function runProgress() {
+    if (progressRunning || !toast || toast.dataset.phase !== 'open') return;
+    progressRunning = true;
+    while (progressQueue.length && toast.dataset.phase === 'open' && toast.dataset.state !== 'done') {
+      while (progressQueue.length > PROGRESS_TIMING.maxBacklog) progressQueue.shift();
+      const text = progressQueue.shift();
+      const current = textEl.textContent;
+      toast.dataset.typing = '1';
+      await typeChars(current, -1, current.length * PROGRESS_TIMING.deletePerChar);
+      await typeChars(text, 1, text.length * PROGRESS_TIMING.typePerChar);
+      toast.dataset.typing = '0';
+      await wait(PROGRESS_TIMING.hold);
+    }
+    progressRunning = false;
+  }
+
+  function progress(text) {
+    progressQueue.push(text.length > PROGRESS_MAX_CHARS ? text.slice(0, PROGRESS_MAX_CHARS - 1) + '…' : text);
+    // With connection logs hidden the toast never opens; keep the queue bounded anyway.
+    if (progressQueue.length > 64) progressQueue.shift();
+    runProgress();
+  }
+
   function reset() {
     busy = false;
+    progressQueue.length = 0;
     toast.classList.add('wst--instant');
     toast.dataset.phase = 'hidden';
     toast.dataset.state = 'loading';
@@ -3171,6 +3201,7 @@
     if (toast.dataset.state === 'done' || toast.dataset.phase === 'open') reset();
     toast.dataset.phase = 'open';
     await wait(TIMING.expand + TIMING.fade);
+    runProgress();
   }
 
   async function finishAndClose() {
@@ -3180,9 +3211,13 @@
       toast.dataset.phase = 'open';
       await wait(TIMING.expand + TIMING.fade);
     }
+    // Let the loader lines finish ("Clientloader initialized" is the last one) before "Done".
+    while (progressRunning) await wait(50);
+    await runProgress();
     if (toast.dataset.state !== 'done') {
+      const current = textEl.textContent;
       toast.dataset.typing = '1';
-      await typeChars(LOADING_TEXT, -1, LOADING_TEXT.length * TIMING.deletePerChar);
+      await typeChars(current, -1, current.length * TIMING.deletePerChar);
       await wait(TIMING.pauseBetween);
       toast.dataset.state = 'done';
       await typeChars(DONE_TEXT, 1, DONE_TEXT.length * TIMING.typePerChar);
@@ -3199,7 +3234,9 @@
     busy = false;
   }
 
-  function apply(phase) {
+  function apply(phase, text) {
+    // Queued even before the toast exists or opens; the loading phase plays the queue.
+    if (phase === 'progress') { progress(text); return; }
     if (!toast) { pendingPhase = phase; return; }
     stage.hidden = phase === 'hidden';
     if (phase === 'hidden') { reset(); return; }
@@ -3229,6 +3266,12 @@
   window.addEventListener('message', (event) => {
     const message = event.data;
     if (!message || message.type !== 'wails_session_toast') return;
+    if (message.phase === 'progress') {
+      const text = message.text;
+      if (typeof text !== 'string' || text.length < 1 || text.length > 160 || /[\u0000-\u001f]/.test(text)) return;
+      apply('progress', text);
+      return;
+    }
     if (message.phase !== 'loading' && message.phase !== 'admitted' && message.phase !== 'hidden') return;
     apply(message.phase);
   });

@@ -6836,6 +6836,9 @@ local trustedSessionState = {
     -- while that confirmation has not arrived. The weapon inventory baseline reads it; see the
     -- latch guard in the legacy suite for why a missing confirmation is capped rather than trusted.
     sessionAdmittedAt = 0,
+    -- Game timer of the heartbeat-ready transition (clientFullyInitialized), 0 before it. Caps how
+    -- long gameplay detections wait for the admission frame; see trustedIsEnabledBody.
+    fullyInitializedAt = 0,
 }
 
 -- detectionConfig is the actual source of truth IsEnabled reads from - never exposed directly on
@@ -8705,6 +8708,9 @@ internalAddEventHandler(HEARTBEAT_READY_EVENT, function(token, successCount)
     end
     clientFullyInitialized = true
     trustedClientFullyInitialized = true
+    if trustedSessionState.fullyInitializedAt == 0 then
+        trustedSessionState.fullyInitializedAt = readClientTimer()
+    end
     local preReadyPending, preReadyReason, preReadyIntact = takePreReadyMandatoryReport()
     if preReadyIntact ~= true then
         reportTamper('wails-private-state-leak', 'pre-ready-mandatory-report')
@@ -9180,7 +9186,16 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.resourceCatalogUpdate, funct
     trustedSessionState.resourceCatalogGraceUntil = (privatePinnedNative('GetGameTimer')() + 30000) % 4294967296
 end)
 
-Trusted.registerInstalledActionExport = nativeSnapshot.exports
+-- Cfx's exports(name, fn) registers through the PUBLIC AddEventHandler at call time
+-- (citizen/scripting/lua/scheduler.lua), which initNativeExecValidation() has already sealed to a
+-- no-op by the time this runs: every export registered that way silently never existed (measured
+-- live 2026-09-23: "No such export" for all four below). Register the export event itself through
+-- the private bridge - exactly what exports() would have added, with a ledger record.
+Trusted.registerInstalledActionExport = function(name, fn)
+    return internalAddEventHandler('__cfx_export_Wails_' .. name, function(setCallback)
+        Trusted.pcall(setCallback, fn)
+    end) ~= nil
+end
 if Trusted.registerInstalledActionExport then
     Trusted.InstalledPersistentObservationNatives = {
         NetworkStartSoloTutorialSession = true, NetworkEndTutorialSession = true,
@@ -9881,19 +9896,23 @@ end)
 -- secureMessageHandlers.vehicle_lock_request) via NetworkGetFirstEntityOwner or the 'vehicle'
 -- action grant, exactly like every other client claim in this file. A hooked client can at most ask
 -- to (un)lock a vehicle it doesn't own; it cannot make the server believe that it does.
-protectedDynamicFunctions.RegisterCommand('wailsvehiclelock', function()
-    Trusted.pcall(function()
-        local ped = protectedDynamicFunctions.PlayerPedId()
-        if not protectedDynamicFunctions.IsPedInAnyVehicle(ped, false) then return end
-        local vehicle = protectedDynamicFunctions.GetVehiclePedIsIn(ped, false)
-        if not vehicle or vehicle == 0 then return end
-        if protectedDynamicFunctions.GetPedInVehicleSeat(vehicle, -1) ~= ped then return end
-        local netId = protectedDynamicFunctions.NetworkGetNetworkIdFromEntity(vehicle)
-        local wantLocked = protectedDynamicFunctions.GetVehicleDoorLockStatus(vehicle) ~= 2
-        secureSend('vehicle_lock_request', { entityNetId = netId, locked = wantLocked }, 'normal')
-    end)
-end, false)
-protectedDynamicFunctions.RegisterKeyMapping('wailsvehiclelock', 'Toggle vehicle lock (Wails)', 'keyboard', '')
+-- RegisterCommand is exec-guarded: at chunk load it ran outside every Wails thread and was reported
+-- as native-exec-unisolated on every join, so the registration happens once inside a Wails thread.
+threadRuntime.create(function()
+    protectedDynamicFunctions.RegisterCommand('wailsvehiclelock', function()
+        Trusted.pcall(function()
+            local ped = protectedDynamicFunctions.PlayerPedId()
+            if not protectedDynamicFunctions.IsPedInAnyVehicle(ped, false) then return end
+            local vehicle = protectedDynamicFunctions.GetVehiclePedIsIn(ped, false)
+            if not vehicle or vehicle == 0 then return end
+            if protectedDynamicFunctions.GetPedInVehicleSeat(vehicle, -1) ~= ped then return end
+            local netId = protectedDynamicFunctions.NetworkGetNetworkIdFromEntity(vehicle)
+            local wantLocked = protectedDynamicFunctions.GetVehicleDoorLockStatus(vehicle) ~= 2
+            secureSend('vehicle_lock_request', { entityNetId = netId, locked = wantLocked }, 'normal')
+        end)
+    end, false)
+    protectedDynamicFunctions.RegisterKeyMapping('wailsvehiclelock', 'Toggle vehicle lock (Wails)', 'keyboard', '')
+end)
 
 --- Requests a confirmed player ban from the server for validation + enforcement.
 --- @param detectionType string one of the categories from CLAUDE.md (e.g. "Teleport", "NoClip")
@@ -9983,6 +10002,17 @@ local trustedIsEnabledBody = function(detectionType)
     end
     if detectionType == 'AntiCheatTamper' or detectionType == 'AntiVanity' then return true end
     if not clientFullyInitialized then return false end
+    -- Gameplay detections wait for admission: the server releases the player from the spawn solo
+    -- bucket only after the Auto Clientloader ran everything (and otherwise right after the
+    -- heartbeat is confirmed), so until then nothing a detection sees can affect anyone. Worker
+    -- threads keep running and pulsing - only the answer is "off" - because admission itself waits
+    -- on those pulses. A client that withholds the admission frame gets detections back after the
+    -- cap; the server additionally ignores gameplay reports before it admitted the player.
+    -- ponytail: fixed 5 min cap, tie it to the loader's own deadline if joins ever take longer.
+    if trustedSessionState.sessionAdmittedAt == 0 then
+        local initializedAt = trustedSessionState.fullyInitializedAt
+        if initializedAt == 0 or readClientTimer() - initializedAt < 300000 then return false end
+    end
     return expected == true
 end
 trustedWailsTable.IsEnabled = trustedIsEnabledBody
@@ -10764,11 +10794,15 @@ do
     -- literal privatePinnedNative('CreateRuntimeTxd') call on its own line, never routed through
     -- native()'s generic pcall wrapper - that extra C frame fails the stack-source gate, and the
     -- file-content call-site check below needs the literal name text on the exact calling line.
-    if Trusted.type(privatePinnedNative('CreateRuntimeTxd')) == 'function' then
-        H.txd = privatePinnedNative('CreateRuntimeTxd')('wails_ban_hologram')
+    -- It must also run inside a registered Wails thread: called at chunk load it was reported as
+    -- native-exec-unisolated on every join. The hologram thread below calls this once at its start.
+    function H.createTexture()
+        if Trusted.type(privatePinnedNative('CreateRuntimeTxd')) == 'function' then
+            H.txd = privatePinnedNative('CreateRuntimeTxd')('wails_ban_hologram')
+        end
+        H.texture = H.txd
+            and H.native('CreateRuntimeTextureFromImage', nil, H.txd, 'logo', 'web/logo.png')
     end
-    H.texture = H.txd
-        and H.native('CreateRuntimeTextureFromImage', nil, H.txd, 'logo', 'web/logo.png')
 
     function H.isFiniteCoordinate(value)
         -- Same NaN/Inf guard readTrustedPlayerState uses server-side for the same kind of value.
@@ -10873,6 +10907,7 @@ do
     end
 
     threadRuntime.create(function()
+        H.createTexture()
         while true do
             if H.pendingPosition then
                 local pos = H.pendingPosition
@@ -10990,32 +11025,58 @@ do
         Trusted.pcall(trustedTriggerServerEvent, eventName, ...)
     end
 
+    -- Join toast lines, cosmetic only: admission and detections are decided by the server. Sent from
+    -- the first received chunk on, when the NUI is certainly up (the broker delivers only after the
+    -- secure transport handshake, which requires it).
+    function CL.progress(text)
+        Trusted.pcall(internalSendNUIMessage, { type = 'wails_session_toast', phase = 'progress', text = text })
+    end
+
     function CL.fail(resource, state, reason, fileName)
         if state.phase == 'failed' or state.phase == 'finished' then return end
         state.phase = 'failed'
         state.files = nil
         state.transfer = nil
+        CL.progress(resource .. ' failed')
         CL.send(CL.failureEvent, resource, Trusted.tostring(reason or 'unknown'),
             Trusted.tostring(fileName or '?'))
     end
 
     -- The invoking resource is the only identity a stub has. It must be a managed Auto Clientloader
     -- resource, and it only ever receives its own payload.
-    function CL.invokingManagedResource()
-        local ok, invoking = Trusted.pcall(protectedDynamicFunctions.GetInvokingResource)
-        if not ok or not CL.validResourceName(invoking) or invoking == 'Wails'
-            or Trusted.string.lower(invoking) == 'monitor'
+    function CL.isManagedResource(resource)
+        if not CL.validResourceName(resource) or resource == 'Wails'
+            or Trusted.string.lower(resource) == 'monitor'
         then
-            return nil
+            return false
         end
         local markerOk, marker = Trusted.pcall(
             protectedDynamicFunctions.GetResourceMetadata,
-            invoking,
+            resource,
             'wails_auto_clientloader',
             0
         )
-        if not markerOk or marker ~= '1' then return nil end
+        return markerOk and marker == '1'
+    end
+
+    function CL.invokingManagedResource()
+        local ok, invoking = Trusted.pcall(protectedDynamicFunctions.GetInvokingResource)
+        if not ok or not CL.isManagedResource(invoking) then return nil end
         return invoking
+    end
+
+    -- Transfers must run in resource START order: that is FiveM's dependency order, and the broker
+    -- executes strictly in request order. Iterating a hash table instead sent esx_multicharacter
+    -- before esx_skin/esx_identity/esx_context and left the player on a black screen. CL.order keeps
+    -- creation order; a restarted resource gets a fresh entry at the end.
+    CL.order = {}
+    function CL.ensureState(resource)
+        local state = CL.resources[resource]
+        if Trusted.type(state) == 'table' then return state end
+        state = { phase = 'requesting', lastProgressAt = readClientTimer(), nextSendAt = 0 }
+        CL.resources[resource] = state
+        CL.order[#CL.order + 1] = { resource = resource, state = state }
+        return state
     end
 
     function CL.currentState(resource, token)
@@ -11050,6 +11111,11 @@ do
             transfer = { token = deliveryToken, fileCount = fileCount, files = {}, completedFiles = 0,
                 totalBytes = 0 }
             state.transfer = transfer
+            if not CL.announced then
+                CL.announced = true
+                CL.progress('Clientloader active')
+            end
+            CL.progress(resource .. ' loading..')
         elseif transfer.token ~= deliveryToken or transfer.fileCount ~= fileCount then
             CL.fail(resource, state, 'chunk_conflict', fileName)
             return
@@ -11139,31 +11205,27 @@ do
         state.phaseStartedAt = readClientTimer()
     end)
 
+    -- Managed resources only ever start after Wails (the installer never converts one that started
+    -- earlier), so this handler sees every one of them, in start order.
+    internalAddEventHandler('onClientResourceStart', function(resource)
+        if CL.isManagedResource(resource) then CL.ensureState(resource) end
+    end)
+
     -- A restarted resource starts a fresh delivery; server.lua ends the old one on its side.
     internalAddEventHandler('onClientResourceStop', function(resource)
         if Trusted.type(resource) == 'string' then CL.resources[resource] = nil end
     end)
 
-    -- Cfx's exports(name, fn) registers through the PUBLIC AddEventHandler at call time
-    -- (citizen/scripting/lua/scheduler.lua), which initNativeExecValidation() has already sealed to a
-    -- no-op by the time this runs - an export registered that way silently never exists. Register the
-    -- export event itself through the private bridge instead; it is exactly what exports() would add.
-    function CL.registerExport(name, fn)
-        internalAddEventHandler('__cfx_export_Wails_' .. name, function(setCallback)
-            Trusted.pcall(setCallback, fn)
-        end)
-    end
-
-    do
+    if Trusted.registerInstalledActionExport then
         -- Returns nil while the payload is not ready yet, the file list exactly once, or 'failed'.
         -- Only mutates state; every network send happens on the worker below.
-        CL.registerExport('ClientLoaderPoll', function()
+        Trusted.registerInstalledActionExport('ClientLoaderPoll', function()
             local resource = CL.invokingManagedResource()
             if not resource then return 'failed' end
             local state = CL.resources[resource]
             if Trusted.type(state) ~= 'table' then
-                local now = readClientTimer()
-                CL.resources[resource] = { phase = 'requesting', lastProgressAt = now, nextSendAt = 0 }
+                -- Only if the start event was missed; ordering then falls back to first contact.
+                CL.ensureState(resource)
                 return nil
             end
             if state.phase == 'failed' or state.phase == 'finished' then return 'failed' end
@@ -11175,7 +11237,7 @@ do
             return files
         end)
 
-        CL.registerExport('ClientLoaderDone', function()
+        Trusted.registerInstalledActionExport('ClientLoaderDone', function()
             local resource = CL.invokingManagedResource()
             local state = resource and CL.resources[resource] or nil
             if Trusted.type(state) == 'table' and state.phase == 'running' then state.phase = 'done' end
@@ -11186,8 +11248,11 @@ do
         while true do
             local active = false
             local now = readClientTimer()
-            for resource, state in Trusted.pairs(CL.resources) do
-                local phase = state.phase
+            for index = 1, #CL.order do
+                local entry = CL.order[index]
+                local resource, state = entry.resource, entry.state
+                -- A stopped or restarted resource leaves a stale entry behind; skip it.
+                local phase = CL.resources[resource] == state and state.phase or 'stale'
                 if phase == 'requesting' then
                     active = true
                     if now - state.lastProgressAt >= CL.timeoutMs then
@@ -11217,7 +11282,12 @@ do
                 elseif phase == 'done' then
                     state.phase = 'finished'
                     CL.send(CL.successEvent, resource, state.token)
+                    CL.progress(resource .. ' started')
                 end
+            end
+            if CL.announced and not active and not CL.initialized then
+                CL.initialized = true
+                CL.progress('Clientloader initialized')
             end
             Trusted.Citizen.Wait(active and 100 or 1000)
         end

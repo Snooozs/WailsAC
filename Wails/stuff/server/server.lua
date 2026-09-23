@@ -9582,6 +9582,17 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     src = tonumber(src)
     if not src or GetPlayerName(src) == nil then return end
     reason = sanitizeReason(reason) -- single choke point: every ban path is length/UTF-8 clamped here
+    -- Gameplay detections start only once the player is admitted (released from the spawn solo
+    -- bucket, which with the Auto Clientloader also waits for every managed resource). Until then
+    -- the player cannot affect anyone else. Self-protection, manual bans and authorized bans from
+    -- other server resources (BanPlayer export) are never deferred.
+    if WailsSessionSecurityPrivate.nonExemptibleDetections[detectionType] ~= true
+        and detectionType ~= 'ExternalResource'
+        and WailsSessionSecurityPrivate.admittedAt[src] == nil
+    then
+        logPlayerDev(src, ('gameplay detection before admission ignored: type=%s'):format(tostring(detectionType)))
+        return
+    end
     local playerName = GetPlayerName(src) or ('#' .. src)
     local notificationReason = detectionType == 'Manuell' and reason or tostring(detectionType)
     local notificationSent = false
@@ -11631,7 +11642,13 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
 
     -- Release only after the client has MAC-confirmed the repeated ready event. That state also
     -- requires both authenticated client lanes and all protection-thread pulses to have advanced.
-    if livenessState.clientReadyConfirmed and policyCurrent then
+    -- With the Auto Clientloader on, admission also waits until every managed resource ran: the
+    -- player stays in the spawn solo bucket and gameplay detections stay off until then (owner
+    -- requirement 2026-09-23). The broker drops a player whose delivery fails, so this cannot hold
+    -- anyone isolated forever.
+    if livenessState.clientReadyConfirmed and policyCurrent
+        and WailsSessionSecurityPrivate.autoClientLoaderReleaseReady(src)
+    then
         local state = transportWatch[src]
         if state and state.spawnIsolation then
             local releasedBucket = tonumber(state.spawnIsolation.soloBucket) or -1
@@ -12360,6 +12377,16 @@ WailsSessionSecurityPrivate.failAutoClientLoaderPlayer = function(targetId, stat
     ))
     DropPlayer(targetId, '[WailsAC]\nAuto Clientloader could not initialize this server.\nPlease reconnect.')
     return true
+end
+
+-- True once this player's clientloader has nothing left to run. Called on every confirmed heartbeat
+-- while the player is still isolated, so admission follows within one heartbeat of the last ACK.
+WailsSessionSecurityPrivate.autoClientLoaderReleaseReady = function(targetId)
+    if Wails.RuntimeSettings.AutoClientLoader ~= true then return true end
+    local state = WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer(targetId)
+    if not state then return true end
+    if state.failed then return false end
+    return state.finished == true or next(state.expected) == nil
 end
 
 WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer = function(targetId, state)

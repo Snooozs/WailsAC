@@ -323,7 +323,7 @@ assert.match(bootstrapSource, /'onClientResourceStart', 'onResourceStart'/);
 const clientChunk = read("Wails/stuff/client/client.lua");
 assert.match(
   clientChunk,
-  /CL\.resources\[resource\] = \{ phase = 'requesting', lastProgressAt = now, nextSendAt = 0 \}/,
+  /state = \{ phase = 'requesting', lastProgressAt = readClientTimer\(\), nextSendAt = 0 \}/,
   "clientloader request loop must set lastProgressAt before its first request",
 );
 assert.match(
