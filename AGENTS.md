@@ -1793,10 +1793,14 @@ deployed/getestet.
     Fahrzeug 8 Treffer von mindestens 2 Schuetzen (je <= 250 m) in 20 s (mindestens 3 s) nimmt und
     Body+Engine-Health nie sinken. Skript-unverwundbare Fahrzeuge ohne Wails-Integration sehen gleich aus.
   - `AntiTelemetrySpoof`: `live_state.camRot` (Client, `GetGameplayCamRot(2)`, Grad) gegen
-    `GetPlayerCameraRotation` (Server, Radiant, 10 Bit ~ 0,7 Grad). Ob der Server-Wert weltabsolut
-    ist, ist **ungemessen**: im DevMode loggt jeder Spieler alle 10 s `camera anti-spoof sample` mit
-    beiden Seiten. Geurteilt wird nur, wenn beide Seiten zwischen zwei Frames stillstehen, ohne
-    Script-/Freecam und zu Fuss: > 20 Grad fuer 10 s -> Ban. Erst nach DevMode-Messung einschalten.
+    `GetPlayerCameraRotation` (Server, Radiant, 10 Bit ~ 0,7 Grad). **Erste Live-Messung (2026-09-23):**
+    Heading weltabsolut und gleich (-172 vs. 187,4, 0,6 Grad), der Server-**Pitch liegt 90 Grad hoeher**
+    (Client -13,6 vs. Server 76,0). Roh verglichen bannte das jeden Spieler, der 10 s zu Fuss stillstand
+    (Owner-Fehlban nach Alt-Tab); der Server-Pitch wird deshalb um 90 Grad zurueckgerechnet. Das beruht
+    auf **einem** sauberen Messpunkt: bleibt aus, bis weitere Samples (nach oben/unten schauen) denselben
+    Versatz zeigen. Das DevMode-Sample loggt den korrigierten und den rohen Server-Pitch. Geurteilt wird
+    nur, wenn beide Seiten zwischen zwei Frames stillstehen, ohne Script-/Freecam und zu Fuss: > 20 Grad
+    fuer 10 s -> Ban.
   `observeTelemetryDivergence` hat dafuer einen optionalen `spanMs`. Verhaltenstest:
   `scripts/test-server-lanes.mjs` (echte Lua-VM, ausgelieferte Bloecke, gestubbte Welt).
 - **Die serverweiten Nebenwirkungen stehen sichtbar am Panel-Schalter, nicht im Tooltip.**

@@ -332,15 +332,32 @@ bypass.AntiSpectate = true
 tickFor(25000)
 check('AntiSpectate bypass exempts free cam', #bans, 0)
 
--- Camera anti-spoof: the client claims degrees, the server replicates radians.
-local function cameraTicks(claimHeading, serverHeading, ms, scriptCam)
+-- Camera anti-spoof: the client claims degrees, the server replicates radians, and the server's
+-- pitch sits 90 degrees above the client's (measured live: client -13.6 = server 76.0).
+local function cameraTicks(claimHeading, serverHeading, ms, scriptCam, claimPitch, serverPitch)
+    claimPitch = claimPitch or 0.0
+    serverPitch = serverPitch or claimPitch
     for _ = 1, ms // 1000 do
         clock = clock + 1000
-        clientLiveState[1] = { receivedAt = clock, camRot = { x = 0.0, z = claimHeading, scriptCam = scriptCam == true } }
-        entities[101].camera = vec(0, 0, math.rad(serverHeading))
+        clientLiveState[1] = { receivedAt = clock, camRot = { x = claimPitch, z = claimHeading, scriptCam = scriptCam == true } }
+        entities[101].camera = vec(math.rad(serverPitch + 90.0), 0, math.rad(serverHeading))
         judgeReplicatedPlayerState(1, 101, clock)
     end
 end
+-- The live sample that banned an honest, idle player before the offset was applied.
+stateWorld({})
+enabledSet.AntiTelemetrySpoof = true
+for _ = 1, 14 do
+    clock = clock + 1000
+    clientLiveState[1] = { receivedAt = clock, camRot = { x = -13.6, z = -172.0 } }
+    entities[101].camera = vec(math.rad(76.0), 0, math.rad(187.4))
+    judgeReplicatedPlayerState(1, 101, clock)
+end
+check('live idle sample (client -13.6/-172, server raw 76/187.4) is not a contradiction', #bans, 0)
+stateWorld({})
+enabledSet.AntiTelemetrySpoof = true
+cameraTicks(0, 0, 14000, false, -10.0, 40.0)
+check('a real pitch contradiction still bans', #bans, 1)
 stateWorld({})
 enabledSet.AntiTelemetrySpoof = true
 cameraTicks(90, 0, 14000)

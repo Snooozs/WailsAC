@@ -17781,7 +17781,12 @@ end)
         if previous and previous.epoch == epoch and previous.receivedAt == live.receivedAt then return end
         local rotOk, rotation = pcall(GetPlayerCameraRotation, src)
         if not rotOk or not rotation then return end
-        local serverPitch, serverHeading = math.deg(rotation.x), math.deg(rotation.z)
+        -- GetPlayerCameraRotation's pitch sits 90 degrees above GetGameplayCamRot's: measured live
+        -- 2026-09-23, client -13.6 vs server 76.0 (89.6 apart) with the heading matching within 0.6.
+        -- Compared raw, every player standing still on foot for 10s was banned. Headings share one
+        -- convention. ponytail: one clean sample; confirm with more before trusting the offset.
+        local rawServerPitch = math.deg(rotation.x)
+        local serverPitch, serverHeading = rawServerPitch - 90.0, math.deg(rotation.z)
         local function angle(a, b) return math.abs((a - b + 180) % 360 - 180) end
         local sample = {
             epoch = epoch, receivedAt = live.receivedAt, claimX = claim.x, claimZ = claim.z,
@@ -17792,8 +17797,8 @@ end)
         if DEV and (sample.loggedAt == nil or P.timerElapsed(now, sample.loggedAt) >= lane.cameraLogIntervalMs) then
             sample.loggedAt = now
             local headingOk, pedHeading = pcall(GetEntityHeading, ped)
-            logPlayerDev(src, ('camera anti-spoof sample client pitch=%.1f heading=%.1f server pitch=%.1f heading=%.1f ped heading=%.1f scriptCam=%s freeCam=%s'):format(
-                claim.x, claim.z, serverPitch, serverHeading, headingOk and tonumber(pedHeading) or -1,
+            logPlayerDev(src, ('camera anti-spoof sample client pitch=%.1f heading=%.1f server pitch=%.1f (raw %.1f) heading=%.1f ped heading=%.1f scriptCam=%s freeCam=%s'):format(
+                claim.x, claim.z, serverPitch, rawServerPitch, serverHeading, headingOk and tonumber(pedHeading) or -1,
                 tostring(claim.scriptCam), tostring(freeCam)
             ))
         end
