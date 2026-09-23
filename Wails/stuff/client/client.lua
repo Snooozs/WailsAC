@@ -10749,7 +10749,17 @@ do
         FADE_OUT_MS = 1800,
         active = nil, -- { x=, y=, z=, expiresAt=, clownPed=entity|nil }
     }
-    H.CLOWN_MODEL = native('GetHashKey', 0, 's_m_y_clown_01')
+    -- The generic native() helper is a local of the later legacy-detection closure and is NOT in
+    -- scope here; a bare `native(...)` resolves to a nil global and kills the whole chunk at load.
+    -- Same body as native(), on H so it costs no top-level local.
+    function H.native(name, fallback, ...)
+        local fn = protectedDynamicFunctions[name]
+        if Trusted.type(fn) ~= 'function' then return fallback end
+        local ok, value = Trusted.pcall(fn, ...)
+        if not ok then return fallback end
+        return value
+    end
+    H.CLOWN_MODEL = H.native('GetHashKey', 0, 's_m_y_clown_01')
     -- CreateRuntimeTxd is on the native-exec guarded list (PROTECTED_EXEC_NATIVES): it must be a
     -- literal privatePinnedNative('CreateRuntimeTxd') call on its own line, never routed through
     -- native()'s generic pcall wrapper - that extra C frame fails the stack-source gate, and the
@@ -10758,7 +10768,7 @@ do
         H.txd = privatePinnedNative('CreateRuntimeTxd')('wails_ban_hologram')
     end
     H.texture = H.txd
-        and native('CreateRuntimeTextureFromImage', nil, H.txd, 'logo', 'web/logo.png')
+        and H.native('CreateRuntimeTextureFromImage', nil, H.txd, 'logo', 'web/logo.png')
 
     function H.isFiniteCoordinate(value)
         -- Same NaN/Inf guard readTrustedPlayerState uses server-side for the same kind of value.
@@ -10779,7 +10789,7 @@ do
     -- every one of them is a literal privatePinnedNative('Name') call, never native().
     function H.deleteClown()
         local active = H.active
-        if active and active.clownPed and native('DoesEntityExist', false, active.clownPed) then
+        if active and active.clownPed and H.native('DoesEntityExist', false, active.clownPed) then
             if Trusted.type(privatePinnedNative('DeleteEntity')) == 'function' then
                 privatePinnedNative('DeleteEntity')(active.clownPed)
             end
@@ -10787,13 +10797,13 @@ do
     end
 
     function H.spawnClown(x, y, z)
-        native('RequestModel', nil, H.CLOWN_MODEL)
+        H.native('RequestModel', nil, H.CLOWN_MODEL)
         local attempts = 0
-        while not native('HasModelLoaded', false, H.CLOWN_MODEL) and attempts < 100 do
+        while not H.native('HasModelLoaded', false, H.CLOWN_MODEL) and attempts < 100 do
             Trusted.Citizen.Wait(10)
             attempts = attempts + 1
         end
-        if not native('HasModelLoaded', false, H.CLOWN_MODEL) then return nil end
+        if not H.native('HasModelLoaded', false, H.CLOWN_MODEL) then return nil end
         if Trusted.type(privatePinnedNative('CreatePed')) ~= 'function' then return nil end
         -- No ped scale native exists (only objects/vehicles have one); sinking the ped into the
         -- marker socket stands in for a "smaller" clown, same trick as the prototype.
@@ -10802,15 +10812,15 @@ do
         if Trusted.type(privatePinnedNative('SetEntityInvincible')) == 'function' then
             privatePinnedNative('SetEntityInvincible')(ped, true)
         end
-        native('SetBlockingOfNonTemporaryEvents', nil, ped, true)
+        H.native('SetBlockingOfNonTemporaryEvents', nil, ped, true)
         if Trusted.type(privatePinnedNative('SetEntityCollision')) == 'function' then
             privatePinnedNative('SetEntityCollision')(ped, false, false)
         end
         if Trusted.type(privatePinnedNative('FreezeEntityPosition')) == 'function' then
             privatePinnedNative('FreezeEntityPosition')(ped, true)
         end
-        native('TaskStartScenarioInPlace', nil, ped, 'WORLD_HUMAN_STAND_IMPATIENT', 0, true)
-        native('SetModelAsNoLongerNeeded', nil, H.CLOWN_MODEL)
+        H.native('TaskStartScenarioInPlace', nil, ped, 'WORLD_HUMAN_STAND_IMPATIENT', 0, true)
+        H.native('SetModelAsNoLongerNeeded', nil, H.CLOWN_MODEL)
         return ped
     end
 
@@ -10822,28 +10832,28 @@ do
         if not resOk or Trusted.type(resX) ~= 'number' or Trusted.type(resY) ~= 'number' or resY == 0 then
             return
         end
-        native('DrawSprite', nil, 'wails_ban_hologram', 'logo', sx, sy, size, size * (resX / resY), 0.0, r, g, b, a)
+        H.native('DrawSprite', nil, 'wails_ban_hologram', 'logo', sx, sy, size, size * (resX / resY), 0.0, r, g, b, a)
     end
 
     function H.drawText3D(x, y, z, text, scale, r, g, b, a)
         local sx, sy = H.worldToScreen(x, y, z)
         if not sx then return end
-        native('SetTextScale', nil, scale, scale)
-        native('SetTextFont', nil, 4)
-        native('SetTextProportional', nil, true)
-        native('SetTextColour', nil, r, g, b, a)
-        native('SetTextDropshadow', nil, 0, 0, 0, 0, 255)
-        native('SetTextEdge', nil, 2, 0, 0, 0, 150)
-        native('SetTextEntry', nil, 'STRING')
-        native('SetTextCentre', nil, true)
-        native('AddTextComponentString', nil, text)
-        native('DrawText', nil, sx, sy)
+        H.native('SetTextScale', nil, scale, scale)
+        H.native('SetTextFont', nil, 4)
+        H.native('SetTextProportional', nil, true)
+        H.native('SetTextColour', nil, r, g, b, a)
+        H.native('SetTextDropshadow', nil, 0, 0, 0, 0, 255)
+        H.native('SetTextEdge', nil, 2, 0, 0, 0, 150)
+        H.native('SetTextEntry', nil, 'STRING')
+        H.native('SetTextCentre', nil, true)
+        H.native('AddTextComponentString', nil, text)
+        H.native('DrawText', nil, sx, sy)
     end
 
     -- Flat spinning disc for the traveling scan rings; rotate=true lets the engine spin it, no
     -- manual angle math needed.
     function H.drawRing(x, y, z, radius, r, g, b, a)
-        native('DrawMarker', nil, 1, x, y, z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+        H.native('DrawMarker', nil, 1, x, y, z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
             radius, radius, 0.06, r, g, b, a, false, true, 2, true, nil, nil, false)
     end
 
@@ -10891,7 +10901,7 @@ do
                     local scanAlpha2 = Trusted.math.floor(Trusted.math.sin(scanT2 * Trusted.math.pi) * 180 * fade)
                     H.drawRing(x, y, baseZ + scanT1 * beamHeight, 1.0, 120, 240, 255, scanAlpha1)
                     H.drawRing(x, y, baseZ + scanT2 * beamHeight, 1.0, 120, 240, 255, scanAlpha2)
-                    if H.active.clownPed and native('DoesEntityExist', false, H.active.clownPed) then
+                    if H.active.clownPed and H.native('DoesEntityExist', false, H.active.clownPed) then
                         if Trusted.type(privatePinnedNative('SetEntityAlpha')) == 'function' then
                             privatePinnedNative('SetEntityAlpha')(H.active.clownPed, clownAlpha, false)
                         end

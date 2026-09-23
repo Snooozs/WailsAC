@@ -2090,7 +2090,8 @@ function WailsSessionSecurityPrivate.strictWeaponAttribution()
     local strict = ok and allowed == true
     WailsSessionSecurityPrivate.strictWeaponAttributionResolved = strict
     if strict then
-        log('Strict weapon attribution is ON: client observations no longer attribute weapons. '
+        -- Not log(): that local is declared ~1500 lines further down and is a nil global here.
+        print('^0[^1Wails^0] Strict weapon attribution is ON: client observations no longer attribute weapons. '
             .. 'Loadouts must use exports.Wails:AttributeWeapon(serverId, weaponHash).')
     end
     return strict

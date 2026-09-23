@@ -11,6 +11,7 @@
 // body is scoped there and cannot be referenced before it in a way that reaches the bootstrap.
 import { readFileSync } from "node:fs";
 import assert from "node:assert";
+import { lua, lauxlib, to_luastring, to_jsstring } from "fengari";
 
 function findProblems(lines, symbols) {
   // A `local a, b,\n    c, d = ...` list spans lines, so the name-carrying line has no `local` on
@@ -87,3 +88,55 @@ assert.doesNotMatch(source, /\bintegritySlice\s*\(/, "the removed slice helper m
 
 assert.deepEqual(problems, [], "chunk-level symbols must be declared before first use:\n  " + problems.join("\n  "));
 console.log(`declaration order (client chunk): PASS (${symbols.length} symbols)`);
+
+// Scope leaks, found by the compiler instead of a symbol list. A name that is declared `local`
+// somewhere in the file but compiles to a global read at another site is almost always a local used
+// outside its scope (declared later, or inside a different block/closure): it compiles cleanly and is
+// a nil global at runtime. The ban hologram called the legacy closure's `native()` from outside that
+// closure and killed the whole client chunk at load ("client.lua:3: attempt to call a nil value
+// (field '?')" under Luraph). Reads fengari's Lua 5.3 bytecode: GETTABUP _ENV <constant name>.
+const OP_GETTABUP = 6;
+const BITRK = 256;
+// Globals that are legitimately also used as local names somewhere: FiveM's event `source`.
+const INTENTIONAL_GLOBALS = new Set(["source"]);
+const luaString = (ts) => Buffer.from(ts.realstring).toString("latin1");
+
+function scopeLeaks(chunk) {
+  const L = lauxlib.luaL_newstate();
+  if (lauxlib.luaL_loadstring(L, to_luastring(chunk)) !== lua.LUA_OK) {
+    throw new Error(to_jsstring(lua.lua_tostring(L, -1)));
+  }
+  const protos = [];
+  (function walk(proto) { protos.push(proto); proto.p.forEach(walk); })(L.stack[L.top - 1].value.p);
+  const localNames = new Set(protos.flatMap((proto) => proto.locvars.map((v) => luaString(v.varname))));
+  const leaks = [];
+  for (const proto of protos) {
+    proto.code.forEach((ins, pc) => {
+      if (ins.opcode !== OP_GETTABUP || !(ins.C & BITRK)) return;
+      if (luaString(proto.upvalues[ins.B].name) !== "_ENV") return;
+      const key = proto.k[ins.C & ~BITRK].value;
+      if (!key || !key.realstring) return;
+      const name = luaString(key);
+      if (localNames.has(name) && !INTENTIONAL_GLOBALS.has(name)) leaks.push(`${name} @ line ${proto.lineinfo[pc]}`);
+    });
+  }
+  return leaks;
+}
+
+// Negative control: the exact shape of the hologram bug, plus a use-before-declaration.
+assert.deepEqual(
+  scopeLeaks("do local function native() end end\nlocal H = native('x')\nlog('a')\nlocal function log() end"),
+  ["native @ line 2", "log @ line 3"],
+);
+assert.deepEqual(scopeLeaks("local a = 1\nprint(a)\nlocal x = source"), []);
+
+for (const file of [
+  "Wails/stuff/client/client.lua",
+  "Wails/stuff/server/server.lua",
+  "Wails/stuff/shared/shared.lua",
+  "Wails/stuff/clientloader/clientloader.lua",
+]) {
+  const leaks = scopeLeaks(readFileSync(file, "utf8"));
+  assert.deepEqual(leaks, [], `${file}: local names read as globals (out of scope):\n  ` + leaks.join("\n  "));
+}
+console.log("scope leaks (all Lua chunks): PASS");
