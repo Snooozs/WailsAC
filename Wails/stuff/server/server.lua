@@ -12511,6 +12511,17 @@ WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged = function(del
     return true
 end
 
+-- DevMode timing per resource (ms since this player's first accepted request), so a slow join can
+-- be split into transfer, waiting for earlier resources, bootstrap and execution.
+WailsSessionSecurityPrivate.logAutoClientLoaderStep = function(targetId, state, step, targetResource)
+    if state.firstRequestAt == nil then state.firstRequestAt = GetGameTimer() end
+    logPlayerDev(targetId, ('auto clientloader %s %s at=%dms'):format(
+        step,
+        targetResource,
+        WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), state.firstRequestAt)
+    ))
+end
+
 WailsSessionSecurityPrivate.sendAutoClientLoaderStatus = function(
     targetId,
     targetResource,
@@ -12662,6 +12673,9 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                         waited = waited + 50
                     end
                 end
+                if current() and WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(delivery) then
+                    WailsSessionSecurityPrivate.logAutoClientLoaderStep(targetId, state, 'transferred', targetResource)
+                end
                 -- No wait for execution: the next payload streams while this one runs. The client
                 -- executes strictly in start order (CL.advance in client.lua), so pipelining the
                 -- transfer cannot let a dependent resource run before its core.
@@ -12742,7 +12756,7 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
             ackedChunks = {},
         }
         state.delivered[targetResource] = delivery
-        logPlayerDev(targetId, ('auto clientloader request accepted for %s'):format(targetResource))
+        WailsSessionSecurityPrivate.logAutoClientLoaderStep(targetId, state, 'request accepted for', targetResource)
     end
     prepared = delivery.prepared
     WailsSessionSecurityPrivate.sendAutoClientLoaderStatus(targetId, targetResource, delivery)
@@ -12808,6 +12822,7 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.bootstrapEven
     if delivery.bootstrapStarted ~= true then
         if not WailsSessionSecurityPrivate.beginAutoClientLoaderBootstrap(targetId, targetResource) then return end
         delivery.bootstrapStarted = true
+        WailsSessionSecurityPrivate.logAutoClientLoaderStep(targetId, state, 'bootstrap', targetResource)
     end
     TriggerClientEvent(
         WailsSessionSecurityPrivate.autoClientLoaderBroker.bootstrapAckEvent,
@@ -12839,7 +12854,7 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
     state.completions = state.completions + 1
     state.delivered[targetResource] = nil
     state.queuedResources[targetResource] = nil
-    logPlayerDev(targetId, ('auto clientloader completed %s'):format(targetResource))
+    WailsSessionSecurityPrivate.logAutoClientLoaderStep(targetId, state, 'completed', targetResource)
     WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer(targetId, state)
 end)
 

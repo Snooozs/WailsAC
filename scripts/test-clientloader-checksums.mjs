@@ -54,6 +54,8 @@ local function GetResourceMetadata(_, _, index) return filenames[index + 1] end
 local function trustedLoadResourceFile(_, name) reads = reads + 1; return sources[name] end
 ${prepare}
 ${acknowledgements}
+local transferredLogs = 0
+private.logAutoClientLoaderStep = function(_, _, step) if step == 'transferred' then transferredLogs = transferredLogs + 1 end end
 local handlers, threads = {}, {}
 local function AddEventHandler(name, fn) handlers[name] = fn end
 private.forgetAutoClientLoaderResource = function()
@@ -150,6 +152,7 @@ assert(restarted ~= fresh and restarted.files[1].chunkChecksums == nil)
 start(5, restarted)
 drain()
 assert(hashCalls == 22 and sends == 24 and executionWaits == 0)
+assert(transferredLogs == 5, 'one transfer timing line per fully acknowledged delivery')
 return 'PASS'
 `;
 const state = lauxlib.luaL_newstate();
@@ -194,6 +197,7 @@ for _, phase in ipairs({ 'chunk', 'resend' }) do
   private.failAutoClientLoaderPlayer = function() error('unexpected transfer failure: ' .. phase) end
   ${prepare}
   ${acknowledgements}
+  private.logAutoClientLoaderStep = function() end
   ${stateFunctions}
   ${deadline}
   ${lifecycle}
