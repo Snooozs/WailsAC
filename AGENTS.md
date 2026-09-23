@@ -1288,6 +1288,17 @@ deployed/getestet.
   und den `wails_auto_clientloader`-Marker, eine Resource bekommt nie fremden Code), führt sie aus
   und meldet `ClientLoaderDone()`. Pull statt Push, weil `TriggerEvent` in `client.lua` bewusst
   versiegelt ist. Der zentrale Broker liest und cached die manifest-deklarierten Lua-Dateien serverseitig.
+  **Chunks nur verschlüsselt (Stand 2026-09-23).** Payload-Chunks reisen ausschließlich als
+  `clientloader_chunk` über den AES-GCM-Control-Kanal (`sendSecureControl`), nie als Klartext-Net-Event
+  — ein Event-Logger hätte sonst genau die Scripts mitschneiden können, die der Clientloader schützen
+  soll. Die Bytes gehen base64-kodiert (JSON kann beliebigen Quelltext nicht tragen: ANSI-Dateien,
+  Steuerzeichen), die Kodierung wird wie die Prüfsummen einmal pro Datei-Chunk gecacht. Grenzen, die
+  zusammenhängen: 64-KiB-Chunk → ~88 KB Klartext unter `MAX_PLAINTEXT_BYTES` (120 KiB); höchstens
+  `chunkWindow` = 16 unbestätigte Chunks, weil die NUI-Control-Queue 128 Frames fasst und ein Überlauf
+  (`control_queue_overflow`) die Session ersetzt; der Client-Handler liefert für alles Wohlgeformte
+  `true` (ein `false` wird `control_failed` → Session-Neuaufbau). Requests werden erst bei
+  `transportState.ready` angenommen. Status und Bootstrap-ACK bleiben Klartext (kein Code darin).
+  Nicht verschlüsselbar ist, was danach passiert: der Code läuft per `load()` in der Ziel-Resource.
   **Reihenfolge = Startreihenfolge.** `client.lua` legt den Transfer-Zustand im eigenen
   `onClientResourceStart` an (verwaltete Resources starten garantiert nach Wails) und schickt die
   Requests in dieser Reihenfolge (`CL.order`), nie in Hash-Reihenfolge — sonst lief

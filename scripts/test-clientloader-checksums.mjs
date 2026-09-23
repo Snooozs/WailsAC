@@ -14,6 +14,7 @@ const acknowledgements = extract("WailsSessionSecurityPrivate.autoClientLoaderFi
 const worker = extract("WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function", "WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function");
 const lifecycle = extract("AddEventHandler('onResourceStop', function(stoppedResource)", "-- Compatibility exports remain");
 const stateFunctions = extract("WailsSessionSecurityPrivate.forgetAutoClientLoaderResource = function", "WailsSessionSecurityPrivate.failAutoClientLoaderPlayer = function");
+const base64 = extract("WailsSessionSecurityPrivate.base64Alphabet =", "WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function");
 const deadline = extract("WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline = function", "WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount = function");
 // The cache lifetime follows private prepared files; changing chunk size would require another key.
 assert.equal((server.match(/\bchunkBytes\s*=/g) || []).length, 1);
@@ -23,7 +24,7 @@ assert.doesNotMatch(server, /\bentry\.fileCode\s*=(?!=)/);
 const vector = `
 local chunkBytes = 65536
 local broker = { chunkBytes = chunkBytes, maxChunksPerFile = 4096,
-  latentBps = 1048576, resendMs = 100, maxFiles = 1024, maxPayloadBytes = 209715200,
+  latentBps = 1048576, resendMs = 100, chunkWindow = 16, maxFiles = 1024, maxPayloadBytes = 209715200,
   payloads = {}, players = {} }
 local WailsSessionSecurityPrivate = { autoClientLoaderBroker = broker }
 local private = WailsSessionSecurityPrivate
@@ -75,16 +76,20 @@ local function Wait(ms)
   end
   coroutine.yield(ms)
 end
-local function TriggerClientEvent(event, id, resource, token, fileCount, fileIndex, fileName,
-  fileChecksum, chunkIndex, chunkCount, data, chunkChecksum)
+local LPH_NO_VIRTUALIZE = function(fn) return fn end
+${base64}
+local function sendSecureControl(id, kind, payload)
+  assert(kind == 'clientloader_chunk', 'chunks travel only on the encrypted control channel')
   sends = sends + 1
+  local fileIndex, chunkIndex, chunkChecksum = payload.fileIndex, payload.chunkIndex, payload.chunkChecksum
   local state = broker.players[id]
   local delivery = state.delivered.fixture
   local entry = delivery.prepared.files[fileIndex]
-  assert(event == '__wails_clientloader:payload-chunk' and resource == 'fixture' and token == 'token-' .. id)
-  assert(fileCount == #filenames and fileName == entry.fileName and fileChecksum == entry.checksum)
-  assert(chunkCount == private.autoClientLoaderFileChunkCount(entry.fileCode))
-  assert(data == entry.fileCode:sub((chunkIndex - 1) * chunkBytes + 1, chunkIndex * chunkBytes))
+  assert(payload.resource == 'fixture' and payload.token == 'token-' .. id)
+  assert(payload.fileCount == #filenames and payload.fileName == entry.fileName and payload.fileChecksum == entry.checksum)
+  assert(payload.chunkCount == private.autoClientLoaderFileChunkCount(entry.fileCode))
+  local data = entry.fileCode:sub((chunkIndex - 1) * chunkBytes + 1, chunkIndex * chunkBytes)
+  assert(payload.data == private.base64Encode(data), 'the wire carries exactly the base64 of the chunk bytes')
   assert(chunkChecksum == checksum(data), 'cached hash must cover exactly the sent bytes')
   assert(type(chunkChecksum) == 'number')
   local key = fileIndex .. ':' .. chunkIndex
@@ -92,6 +97,7 @@ local function TriggerClientEvent(event, id, resource, token, fileCount, fileInd
   if not (id == 1 and fileIndex == 1 and chunkIndex == 1 and state.attempts[key] == 1) then
     delivery.ackedChunks[fileIndex][chunkIndex] = true
   end
+  return true
 end
 ${worker}
 local function start(id, prepared)
@@ -164,7 +170,7 @@ console.log("Clientloader checksum cache: shared players, retransmit, empty/tail
 const restartVector = `
 for _, phase in ipairs({ 'chunk', 'resend', 'execution' }) do
   local broker = { chunkBytes = 65536, latentBps = 1048576, maxChunksPerFile = 4096,
-    resendMs = 100, timeoutMs = 80000, maxFiles = 1024, maxPayloadBytes = 209715200,
+    resendMs = 100, chunkWindow = 16, timeoutMs = 80000, maxFiles = 1024, maxPayloadBytes = 209715200,
     players = {}, payloads = {} }
   local WailsSessionSecurityPrivate = { autoClientLoaderBroker = broker }
   local private = WailsSessionSecurityPrivate
@@ -197,24 +203,37 @@ for _, phase in ipairs({ 'chunk', 'resend', 'execution' }) do
   ${deadline}
   ${lifecycle}
   local activeToken
-  local function TriggerClientEvent(...)
-    assert(select('#', ...) == 12, 'cache fields must never enter the wire payload')
-    local event, id, targetResource, token, fileCount, fileIndex, fileName,
-      fileChecksum, chunkIndex, chunkCount, data, chunkChecksum = ...
+  local LPH_NO_VIRTUALIZE = function(fn) return fn end
+  ${base64}
+  local function sendSecureControl(id, kind, payload)
+    assert(kind == 'clientloader_chunk')
+    local fields = 0
+    for field in pairs(payload) do
+      fields = fields + 1
+      assert(({ resource = 1, token = 1, fileCount = 1, fileIndex = 1, fileName = 1, fileChecksum = 1,
+        chunkIndex = 1, chunkCount = 1, data = 1, chunkChecksum = 1 })[field], 'unexpected wire field ' .. field)
+    end
+    assert(fields == 10, 'cache fields must never enter the wire payload')
+    local targetResource, token, fileCount, fileIndex, fileName = payload.resource, payload.token,
+      payload.fileCount, payload.fileIndex, payload.fileName
+    local fileChecksum, chunkIndex, chunkCount, chunkChecksum = payload.fileChecksum,
+      payload.chunkIndex, payload.chunkCount, payload.chunkChecksum
     assert(not restarted or token ~= 'old', 'invalidated delivery sent another chunk: ' .. phase)
     local delivery = deliveries[token]
     local resource = token == 'other' and 'other' or 'fixture'
     local entry = delivery.prepared.files[fileIndex]
-    assert(event == '__wails_clientloader:payload-chunk' and targetResource == resource and id == 1)
+    local data = entry.fileCode:sub((chunkIndex - 1) * broker.chunkBytes + 1, chunkIndex * broker.chunkBytes)
+    assert(targetResource == resource and id == 1)
     assert(fileCount == #delivery.prepared.files and fileName == entry.fileName)
     assert(fileChecksum == entry.checksum and chunkChecksum == checksum(data))
     assert(chunkCount == private.autoClientLoaderFileChunkCount(entry.fileCode))
-    assert(data == entry.fileCode:sub((chunkIndex - 1) * broker.chunkBytes + 1, chunkIndex * broker.chunkBytes))
+    assert(payload.data == private.base64Encode(data))
     sent[#sent + 1] = token
     activeToken = token
     if token ~= 'old' or phase == 'execution' then
       delivery.ackedChunks[fileIndex][chunkIndex] = true
     end
+    return true
   end
   ${worker}
   local prepared = assert(private.prepareAutoClientLoaderPayload('fixture'))

@@ -10967,7 +10967,6 @@ do
     local CL = {
         requestEvent = '__wails_clientloader:request',
         statusEvent = '__wails_clientloader:status',
-        chunkEvent = '__wails_clientloader:payload-chunk',
         chunkAckEvent = '__wails_clientloader:chunk-ack',
         bootstrapEvent = '__wails_clientloader:bootstrap',
         bootstrapAckEvent = '__wails_clientloader:bootstrap-ack',
@@ -10993,6 +10992,50 @@ do
             hash = ((hash * 33) + byte(value, index)) % 0xFFFFFFFF
         end
         return hash
+    end)
+
+    -- Payload chunks arrive base64-encoded inside the encrypted control channel (JSON cannot carry
+    -- arbitrary source bytes). Strict: any character outside the alphabet or misplaced padding
+    -- rejects the whole chunk, never a partial decode.
+    CL.base64Values = {}
+    do
+        local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+        for index = 1, 64 do CL.base64Values[Trusted.string.byte(alphabet, index)] = index - 1 end
+    end
+    CL.base64Decode = LPH_NO_VIRTUALIZE(function(value)
+        local length = #value
+        if length % 4 ~= 0 then return nil end
+        local values, byte, char, floor = CL.base64Values, Trusted.string.byte, Trusted.string.char,
+            Trusted.math.floor
+        local out, count = {}, 0
+        for index = 1, length, 4 do
+            local a, b, c, d = byte(value, index, index + 3)
+            local va, vb = values[a], values[b]
+            if not va or not vb then return nil end
+            local n = va * 262144 + vb * 4096
+            local last = index + 3 == length
+            if c == 61 then
+                if d ~= 61 or not last then return nil end
+                count = count + 1
+                out[count] = char(floor(n / 65536))
+            else
+                local vc = values[c]
+                if not vc then return nil end
+                n = n + vc * 64
+                if d == 61 then
+                    if not last then return nil end
+                    count = count + 1
+                    out[count] = char(floor(n / 65536), floor(n / 256) % 256)
+                else
+                    local vd = values[d]
+                    if not vd then return nil end
+                    n = n + vd
+                    count = count + 1
+                    out[count] = char(floor(n / 65536), floor(n / 256) % 256, n % 256)
+                end
+            end
+        end
+        return Trusted.table.concat(out)
     end)
 
     function CL.validResourceName(value)
@@ -11193,8 +11236,20 @@ do
         state.lastProgressAt = readClientTimer()
     end)
 
-    internalRegisterNetEvent(CL.chunkEvent)
-    internalAddEventHandler(CL.chunkEvent, CL.onChunk)
+    -- Payload chunks: only through the encrypted, session-bound control channel, never a plaintext
+    -- net event an event logger could record. Anything well-formed is accepted (true) even when it
+    -- is stale or rejected by onChunk: a false here is reported as control_failed and replaces the
+    -- whole transport session.
+    secureControlHandlers.clientloader_chunk = function(data)
+        if not CL.validResourceName(data.resource) or Trusted.type(data.data) ~= 'string' then
+            return false, 'invalid_clientloader_chunk'
+        end
+        local chunkData = CL.base64Decode(data.data)
+        if chunkData == nil then return false, 'invalid_clientloader_chunk' end
+        CL.onChunk(data.resource, data.token, data.fileCount, data.fileIndex, data.fileName,
+            data.fileChecksum, data.chunkIndex, data.chunkCount, chunkData, data.chunkChecksum)
+        return true
+    end
 
     internalRegisterNetEvent(CL.bootstrapAckEvent)
     internalAddEventHandler(CL.bootstrapAckEvent, function(resource, deliveryToken)

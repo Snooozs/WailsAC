@@ -12207,6 +12207,10 @@ WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     successEvent = '__wails_clientloader:success',
     timeoutMs = 80000,
     resendMs = 3000,
+    -- Chunks go through the encrypted control channel, whose NUI queue holds 128 frames and treats
+    -- an overflow as a protocol failure (session replaced). Never keep more than this many chunks
+    -- unacknowledged, so one large resource cannot flood it.
+    chunkWindow = 16,
     maxFiles = 1024,
     maxPayloadBytes = 200 * 1024 * 1024,
     chunkBytes = 64 * 1024,
@@ -12250,6 +12254,26 @@ WailsSessionSecurityPrivate.autoClientLoaderHash = function(value)
     end
     return hash
 end
+
+-- Chunks travel inside the encrypted control channel, whose body is JSON. Raw Lua source is not
+-- guaranteed to be valid UTF-8 (old ANSI locale files), and JSON would also blow control bytes up
+-- to \uXXXX, so the bytes go base64-encoded. No secret and no decision in here: out of the VM.
+WailsSessionSecurityPrivate.base64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+WailsSessionSecurityPrivate.base64Encode = LPH_NO_VIRTUALIZE(function(value)
+    local alphabet = WailsSessionSecurityPrivate.base64Alphabet
+    local sub, byte, floor = string.sub, string.byte, math.floor
+    local out, length = {}, #value
+    for index = 1, length, 3 do
+        local a, b, c = byte(value, index, index + 2)
+        local n = a * 65536 + (b or 0) * 256 + (c or 0)
+        local c1, c2 = floor(n / 262144) % 64, floor(n / 4096) % 64
+        local c3, c4 = floor(n / 64) % 64, n % 64
+        out[#out + 1] = sub(alphabet, c1 + 1, c1 + 1) .. sub(alphabet, c2 + 1, c2 + 1)
+            .. (b and sub(alphabet, c3 + 1, c3 + 1) or '=')
+            .. (c and sub(alphabet, c4 + 1, c4 + 1) or '=')
+    end
+    return table.concat(out)
+end)
 
 WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function(targetResource)
     local cached = WailsSessionSecurityPrivate.autoClientLoaderBroker.payloads[targetResource]
@@ -12314,6 +12338,7 @@ WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady = function(targetId)
     end
     local transportState = transportWatch[targetId]
     return transportState ~= nil
+        and transportState.ready == true
         and transportState.banning ~= true
         and transportState.connectionEpoch == WailsSessionSecurityPrivate.connectionEpochs[targetId]
 end
@@ -12516,13 +12541,29 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                     targetResource,
                     delivery
                 )
-                local responseEvent = '__wails_clientloader:payload-chunk'
+                -- Payload chunks never travel as a plaintext net event: an event logger could
+                -- reassemble the scripts the clientloader exists to keep off the client's disk.
+                local function current()
+                    return WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
+                        and state.delivered[targetResource] == delivery
+                end
+                local inFlight = {}
+                local function unacknowledgedInFlight()
+                    local count = 0
+                    for index = 1, #inFlight do
+                        local sentChunk = inFlight[index]
+                        local acknowledged = delivery.ackedChunks[sentChunk[1]]
+                        if not (acknowledged and acknowledged[sentChunk[2]] == true) then count = count + 1 end
+                    end
+                    return count
+                end
                 while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
                     and state.delivered[targetResource] == delivery
                     and state.completed[targetResource] ~= true
                     and not WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged(delivery)
                 do
-                    local sent = 0
+                    local stalled = false
+                    inFlight = {}
                     for fileIndex, entry in ipairs(delivery.prepared.files) do
                         local chunkCount = WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount(
                             entry.fileCode
@@ -12537,11 +12578,17 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                             break
                         end
                         delivery.ackedChunks[fileIndex] = delivery.ackedChunks[fileIndex] or {}
-                        -- Prepared files are shared, immutable server snapshots; cache only hashes.
+                        -- Prepared files are shared, immutable server snapshots; cache only hashes
+                        -- and the base64 form, never per player.
                         local chunkChecksums = entry.chunkChecksums
                         if chunkChecksums == nil then
                             chunkChecksums = {}
                             entry.chunkChecksums = chunkChecksums
+                        end
+                        local chunkEncoded = entry.chunkEncoded
+                        if chunkEncoded == nil then
+                            chunkEncoded = {}
+                            entry.chunkEncoded = chunkEncoded
                         end
                         for chunkIndex = 1, chunkCount do
                             if delivery.ackedChunks[fileIndex][chunkIndex] ~= true then
@@ -12555,38 +12602,44 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                                     chunkChecksum = WailsSessionSecurityPrivate.autoClientLoaderHash(chunkData)
                                     chunkChecksums[chunkIndex] = chunkChecksum
                                 end
-                                TriggerClientEvent(
-                                    responseEvent,
-                                    targetId,
-                                    targetResource,
-                                    delivery.token,
-                                    #delivery.prepared.files,
-                                    fileIndex,
-                                    entry.fileName,
-                                    entry.checksum,
-                                    chunkIndex,
-                                    chunkCount,
-                                    chunkData,
-                                    chunkChecksum
-                                )
-                                sent = sent + 1
-                                Wait(chunkDelayMs)
-                                if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(
-                                    targetId,
-                                    state
-                                ) or state.delivered[targetResource] ~= delivery then
+                                local encoded = chunkEncoded[chunkIndex]
+                                if encoded == nil then
+                                    encoded = WailsSessionSecurityPrivate.base64Encode(chunkData)
+                                    chunkEncoded[chunkIndex] = encoded
+                                end
+                                -- Keep the NUI control queue bounded: wait for acknowledgements
+                                -- before exceeding the window, and resend later if they stall.
+                                local windowWaited = 0
+                                while current() and unacknowledgedInFlight() >= broker.chunkWindow
+                                    and windowWaited < broker.resendMs
+                                do
+                                    Wait(50)
+                                    windowWaited = windowWaited + 50
+                                end
+                                if not current() or unacknowledgedInFlight() >= broker.chunkWindow then
+                                    stalled = true
                                     break
                                 end
+                                if sendSecureControl(targetId, 'clientloader_chunk', {
+                                    resource = targetResource,
+                                    token = delivery.token,
+                                    fileCount = #delivery.prepared.files,
+                                    fileIndex = fileIndex,
+                                    fileName = entry.fileName,
+                                    fileChecksum = entry.checksum,
+                                    chunkIndex = chunkIndex,
+                                    chunkCount = chunkCount,
+                                    data = encoded,
+                                    chunkChecksum = chunkChecksum,
+                                }) then
+                                    inFlight[#inFlight + 1] = { fileIndex, chunkIndex }
+                                end
+                                Wait(chunkDelayMs)
+                                if not current() then break end
                             end
                         end
-                        if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(
-                            targetId,
-                            state
-                        ) or state.delivered[targetResource] ~= delivery then
-                            break
-                        end
+                        if stalled or not current() then break end
                     end
-                    if sent == 0 then break end
                     -- Resend after the interval, but stop idling the moment the client is done.
                     -- Waiting the full interval unconditionally cost every resource ~3s even when
                     -- it had acknowledged and executed within milliseconds, which turned join time

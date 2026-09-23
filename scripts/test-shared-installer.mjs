@@ -614,6 +614,42 @@ assert.doesNotMatch(clientLua, /nativeSnapshot\.exports\s*\n/, "nativeSnapshot.e
 assert.doesNotMatch(clientLua, /registerInstalledActionExport = nativeSnapshot\.exports/);
 assert.match(clientloaderTransferBlock, /Trusted\.registerInstalledActionExport\('ClientLoaderPoll'/);
 
+const serverBase64Block = serverLua.slice(
+  serverLua.indexOf("WailsSessionSecurityPrivate.base64Alphabet ="),
+  serverLua.indexOf("WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function"),
+);
+assert.ok(serverBase64Block.includes("base64Encode"), "the server base64 encoder must be locatable");
+
+// Every byte value, every tail length and malformed input: the shipped encoder and decoder agree
+// exactly and a malformed chunk is rejected whole, never partially decoded.
+{
+  const [roundTrips] = runLuaVector(`
+    local LPH_NO_VIRTUALIZE = function(fn) return fn end
+    local WailsSessionSecurityPrivate = {}
+    ${serverBase64Block}
+    local Trusted = { string = string, table = table, math = math }
+    local CL = {}
+    ${clientloaderTransferBlock.slice(clientloaderTransferBlock.indexOf('    CL.base64Values = {}'), clientloaderTransferBlock.indexOf('    function CL.validResourceName(value)'))}
+    local encode, decode = WailsSessionSecurityPrivate.base64Encode, CL.base64Decode
+    local all = {}
+    for byte = 0, 255 do all[#all + 1] = string.char(byte) end
+    all = table.concat(all)
+    local cases = 0
+    for length = 0, 70 do
+      local sample = (all .. all):sub(1 + length, length * 2)
+      assert(decode(encode(sample)) == sample, 'round trip failed at length ' .. length)
+      cases = cases + 1
+    end
+    assert(decode(encode(all .. string.rep('\\255\\0', 40000))) == all .. string.rep('\\255\\0', 40000))
+    for _, bad in ipairs({ 'A', 'AB=', 'A===', 'AB=C', '====', 'AB\\0D', 'AB*D', 'QQ==QQ==' }) do
+      assert(decode(bad) == nil, 'malformed input must be rejected: ' .. bad)
+      cases = cases + 1
+    end
+    return cases
+  `, 1);
+  assert.equal(roundTrips, 79);
+}
+
 const clientloaderRuntime = (scenario) => runLuaVector(`
   local scenario = '${scenario}'
   local timer, invoking, stubInvoking = 0, nil, nil
@@ -640,6 +676,10 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
     string = string, table = table, math = math,
     Citizen = { Wait = function(ms) coroutine.yield(ms) end },
   }
+  local secureControlHandlers = {}
+  local LPH_NO_VIRTUALIZE = function(fn) return fn end
+  local WailsSessionSecurityPrivate = {}
+  ${serverBase64Block}
   local internalSendNUIMessage = function(message)
     progressLines[#progressLines + 1] = message.kind .. (message.resource and (':' .. message.resource) or '')
   end
@@ -666,8 +706,13 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
   ${exportHelper}
   local function deliverChunk(resource, chunkIndex)
     local chunkData = payloadCode:sub((chunkIndex - 1) * 65536 + 1, chunkIndex * 65536)
-    wailsHandlers['__wails_clientloader:payload-chunk'](resource, token, 1, 1, 'client/main.lua',
-      djb2(payloadCode), chunkIndex, 2, chunkData, djb2(chunkData))
+    -- Chunks arrive only through the encrypted control channel, base64 on the wire.
+    assert(wailsHandlers['__wails_clientloader:payload-chunk'] == nil, 'no plaintext chunk event')
+    assert(secureControlHandlers.clientloader_chunk({
+      resource = resource, token = token, fileCount = 1, fileIndex = 1, fileName = 'client/main.lua',
+      fileChecksum = djb2(payloadCode), chunkIndex = chunkIndex, chunkCount = 2,
+      data = WailsSessionSecurityPrivate.base64Encode(chunkData), chunkChecksum = djb2(chunkData),
+    }) == true)
   end
   local function trustedTriggerServerEvent(name, resource, second)
     if name == '__wails_clientloader:request' then
