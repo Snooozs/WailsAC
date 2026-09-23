@@ -1294,7 +1294,13 @@ deployed/getestet.
   Frame trägt mehrere Chunks (bis `frameBytes` = 100 KiB geschätztes JSON), auch über
   Resource-Grenzen: `ui.js` entschlüsselt Control-Frames strikt nacheinander, jeder wartet auf seinen
   Lua-Callback (~50 ms). Ein Frame pro Datei kostete live 550–850 ms für jede Resource mit
-  `locales/*.lua` als Client-Scripts, die Ausführung selbst nur 50–100 ms. Die Ausführungsreihenfolge erzwingt allein der Client: `CL.advance()` bootstrappt nur den
+  `locales/*.lua` als Client-Scripts, die Ausführung selbst nur 50–100 ms.
+  **ACKs gehen als eine Liste pro Frame, nie ein Event pro Chunk, und `success` wird bestätigt.** FXServer
+  drosselt eingehende Net-Events pro Spieler und verwirft den Überschuss still. Mit Chunk-ACKs pro Chunk riss
+  ein Frame voller kleiner Dateien das Limit und nahm den `success` einer Resource mit; der Spieler blieb für
+  immer im Solo-Bucket (live: esx_skin, esx_accessories). Deshalb: `chunk-ack` trägt eine Liste (≤ 512), und
+  der Client wiederholt `success` jede Sekunde (max. 30×), bis `success-ack` kommt. Jeder neue Pfad, der viele
+  Client→Server-Events auf einmal auslöst, muss genauso bündeln. Die Ausführungsreihenfolge erzwingt allein der Client: `CL.advance()` bootstrappt nur den
   ersten nicht fertigen Eintrag in `CL.order` (Startreihenfolge = Abhängigkeitsreihenfolge), ein
   vollständig empfangenes Payload (`loaded`) wartet auf jede früher gestartete Resource. Bootstrap
   und `success` gehen sofort beim Zustandswechsel raus; der Stub wird über das feste lokale Event

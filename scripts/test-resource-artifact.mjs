@@ -300,6 +300,14 @@ for (const [eventField, rateClass] of [
 }
 assert.match(server, /clientloader = \{ burst = \d+, window = \d+ \}/);
 assert.match(server, /clientloaderack = \{ burst = \d+, window = \d+ \}/);
+// FXServer silently drops a player's net events past its rate limit. Chunk ACKs travel as one list
+// per control frame (never one event per chunk), and success is repeated until the server confirms.
+assert.match(server, /autoClientLoaderBroker\.chunkAckEvent, function\(acks\)/);
+assert.match(server, /#acks > 512/);
+assert.match(
+  server,
+  /state\.completed\[targetResource\] == true then\s*\n\s*TriggerClientEvent\(\s*\n\s*WailsSessionSecurityPrivate\.autoClientLoaderBroker\.successAckEvent/,
+);
 
 // A restarted resource has to be servable again, or its fresh bootstrap waits for a payload the
 // broker will never send and the player is dropped when the client-side deadline fires.

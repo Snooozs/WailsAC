@@ -12216,6 +12216,7 @@ WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     bootstrapAckEvent = '__wails_clientloader:bootstrap-ack',
     failureEvent = '__wails_clientloader:failure',
     successEvent = '__wails_clientloader:success',
+    successAckEvent = '__wails_clientloader:success-ack',
     timeoutMs = 80000,
     resendMs = 3000,
     -- Chunks go through the encrypted control channel, whose NUI queue holds 128 frames and treats
@@ -12829,38 +12830,40 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
 end)
 
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkAckEvent)
-AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkAckEvent, function(
-    resourceValue,
-    deliveryToken,
-    fileIndex,
-    chunkIndex
-)
+AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkAckEvent, function(acks)
+    -- One event per control frame carrying every chunk it acknowledged: per-chunk events burst past
+    -- FXServer's per-player net event rate limit, which silently drops the excess.
     local targetId = tonumber(source)
     if not targetId or not allowRequest(targetId, 'clientloaderack') then return end
-    local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
-    local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
-    local delivery = state and targetResource and state.delivered[targetResource] or nil
-    if not targetId or targetId <= 0 or not targetResource
+    local state = WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId]
+    if type(acks) ~= 'table' or #acks < 1 or #acks > 512
         or not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
-        or type(delivery) ~= 'table' or delivery.transferStarted ~= true
-        or type(deliveryToken) ~= 'string' or deliveryToken ~= delivery.token
-        or type(fileIndex) ~= 'number' or fileIndex ~= math.floor(fileIndex)
-        or type(chunkIndex) ~= 'number' or chunkIndex ~= math.floor(chunkIndex)
         or not WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady(targetId)
     then
         return
     end
-    local entry = delivery.prepared.files[fileIndex]
-    local chunkCount = entry
-        and WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount(entry.fileCode) or nil
-    if not chunkCount or fileIndex < 1 or fileIndex > #delivery.prepared.files
-        or chunkIndex < 1 or chunkIndex > chunkCount
-    then
-        return
+    local now = GetGameTimer()
+    for index = 1, #acks do
+        local ack = acks[index]
+        local targetResource = type(ack) == 'table'
+            and WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(ack[1]) or nil
+        local delivery = targetResource and state.delivered[targetResource] or nil
+        local fileIndex, chunkIndex = type(ack) == 'table' and ack[3] or nil, type(ack) == 'table' and ack[4] or nil
+        if type(delivery) == 'table' and delivery.transferStarted == true
+            and type(ack[2]) == 'string' and ack[2] == delivery.token
+            and type(fileIndex) == 'number' and fileIndex == math.floor(fileIndex)
+            and type(chunkIndex) == 'number' and chunkIndex == math.floor(chunkIndex)
+        then
+            local entry = delivery.prepared.files[fileIndex]
+            local chunkCount = entry
+                and WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount(entry.fileCode) or nil
+            if chunkCount and chunkIndex >= 1 and chunkIndex <= chunkCount then
+                delivery.ackedChunks[fileIndex] = delivery.ackedChunks[fileIndex] or {}
+                delivery.ackedChunks[fileIndex][chunkIndex] = true
+                delivery.lastProgressAt = now
+            end
+        end
     end
-    delivery.ackedChunks[fileIndex] = delivery.ackedChunks[fileIndex] or {}
-    delivery.ackedChunks[fileIndex][chunkIndex] = true
-    delivery.lastProgressAt = GetGameTimer()
 end)
 
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.bootstrapEvent)
@@ -12900,6 +12903,16 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
     local delivery = state and targetResource and state.delivered[targetResource] or nil
+    -- The client repeats success until it is confirmed; a repeat only needs the confirmation again.
+    if type(state) == 'table' and targetResource and state.completed[targetResource] == true then
+        TriggerClientEvent(
+            WailsSessionSecurityPrivate.autoClientLoaderBroker.successAckEvent,
+            targetId,
+            targetResource,
+            deliveryToken
+        )
+        return
+    end
     if not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
         or not delivery or delivery.bootstrapStarted ~= true
         or type(deliveryToken) ~= 'string' or deliveryToken ~= delivery.token
@@ -12924,6 +12937,12 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
     state.delivered[targetResource] = nil
     state.queuedResources[targetResource] = nil
     WailsSessionSecurityPrivate.logAutoClientLoaderStep(targetId, state, 'completed', targetResource)
+    TriggerClientEvent(
+        WailsSessionSecurityPrivate.autoClientLoaderBroker.successAckEvent,
+        targetId,
+        targetResource,
+        deliveryToken
+    )
     WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer(targetId, state)
 end)
 

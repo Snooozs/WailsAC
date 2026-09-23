@@ -11016,6 +11016,9 @@ do
         bootstrapAckEvent = '__wails_clientloader:bootstrap-ack',
         failureEvent = '__wails_clientloader:failure',
         successEvent = '__wails_clientloader:success',
+        successAckEvent = '__wails_clientloader:success-ack',
+        successResendMs = 1000,
+        pendingAcks = {},
         timeoutMs = 80000,
         bootstrapTimeoutMs = 5000,
         bootstrapResendMs = 500,
@@ -11111,6 +11114,21 @@ do
 
     function CL.send(eventName, ...)
         Trusted.pcall(trustedTriggerServerEvent, eventName, ...)
+    end
+
+    -- One ACK event per control frame, never one per chunk. FXServer rate-limits incoming net
+    -- events per player and silently drops the excess; a frame of thirty small files acknowledged
+    -- chunk by chunk burst past that limit and took the resource's success event down with it,
+    -- which held the player in spawn isolation for good (live, esx_skin and esx_accessories).
+    function CL.queueAck(resource, deliveryToken, fileIndex, chunkIndex)
+        CL.pendingAcks[#CL.pendingAcks + 1] = { resource, deliveryToken, fileIndex, chunkIndex }
+    end
+
+    function CL.flushAcks()
+        if #CL.pendingAcks == 0 then return end
+        local acks = CL.pendingAcks
+        CL.pendingAcks = {}
+        CL.send(CL.chunkAckEvent, acks)
     end
 
     -- Join toast lines, cosmetic only: admission and detections are decided by the server. Sent from
@@ -11255,7 +11273,7 @@ do
                 CL.fail(resource, state, 'chunk_conflict', fileName)
                 return
             end
-            CL.send(CL.chunkAckEvent, resource, deliveryToken, fileIndex, chunkIndex)
+            CL.queueAck(resource, deliveryToken, fileIndex, chunkIndex)
             return
         end
 
@@ -11266,7 +11284,7 @@ do
         end
         file.chunks[chunkIndex] = chunkData
         file.received = file.received + 1
-        CL.send(CL.chunkAckEvent, resource, deliveryToken, fileIndex, chunkIndex)
+        CL.queueAck(resource, deliveryToken, fileIndex, chunkIndex)
 
         if file.received == file.chunkCount then
             local code = Trusted.table.concat(file.chunks)
@@ -11332,8 +11350,21 @@ do
             CL.onChunk(chunk.resource, chunk.token, chunk.fileCount, chunk.fileIndex, chunk.fileName,
                 chunk.fileChecksum, chunk.chunkIndex, chunk.chunkCount, decoded[index], chunk.chunkChecksum)
         end
+        CL.flushAcks()
         return true
     end
+
+    -- The server confirms each success; until then the worker below repeats it. One lost success
+    -- used to hold the player in spawn isolation until the delivery deadline dropped them.
+    internalRegisterNetEvent(CL.successAckEvent)
+    internalAddEventHandler(CL.successAckEvent, function(resource, deliveryToken)
+        local state = CL.resources[resource]
+        if Trusted.type(state) == 'table' and state.phase == 'finished'
+            and CL.validToken(deliveryToken) and deliveryToken == state.token
+        then
+            state.confirmed = true
+        end
+    end)
 
     internalRegisterNetEvent(CL.bootstrapAckEvent)
     internalAddEventHandler(CL.bootstrapAckEvent, function(resource, deliveryToken)
@@ -11395,6 +11426,8 @@ do
             end
             -- success before the next bootstrap: both are ordered net events from this client.
             state.phase = 'finished'
+            state.successSentAt = readClientTimer()
+            state.successSends = 1
             CL.send(CL.successEvent, resource, state.token)
             CL.progress('loaded', resource)
             CL.advance()
@@ -11440,6 +11473,13 @@ do
                     active = true
                     if now - state.phaseStartedAt >= CL.runTimeoutMs then
                         CL.fail(resource, state, 'stub_timeout', resource)
+                    end
+                elseif phase == 'finished' and not state.confirmed and state.successSends < 30 then
+                    active = true
+                    if now - state.successSentAt >= CL.successResendMs then
+                        state.successSentAt = now
+                        state.successSends = state.successSends + 1
+                        CL.send(CL.successEvent, resource, state.token)
                     end
                 end
             end

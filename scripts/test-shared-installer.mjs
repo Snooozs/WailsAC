@@ -656,7 +656,7 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
   local wailsHandlers, wailsExports, coroutines, stubEvents = {}, {}, {}, {}
   local counts = { requests = 0, chunkAcks = 0, bootstraps = 0, successes = 0, failures = 0 }
   local progressLines = {}
-  local failureReason, lastSuccessAt = '', -1
+  local failureReason, lastSuccessAt, successOrder, succeeded = '', -1, {}, {}
   executionOrder = {}
   local managed = { generic = true }
   if scenario == 'ordered' or scenario == 'blocked' then managed.zeta = true; managed.alpha = true end
@@ -754,17 +754,27 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
         end
       end
     elseif name == '__wails_clientloader:chunk-ack' then
+      -- One event per frame, carrying every chunk that frame acknowledged.
+      assert(type(resource) == 'table' and #resource >= 1 and second == nil, 'acks travel as one list per frame')
       counts.chunkAcks = counts.chunkAcks + 1
     elseif name == '__wails_clientloader:bootstrap' then
       counts.bootstraps = counts.bootstraps + 1
       assert(second == token)
-      assert(#executionOrder == counts.successes, 'a bootstrap must follow the previous success')
+      assert(#executionOrder == #successOrder, 'a bootstrap must follow the previous success')
       if scenario ~= 'no-bootstrap-ack' then
         wailsHandlers['__wails_clientloader:bootstrap-ack'](resource, second)
       end
     elseif name == '__wails_clientloader:success' then
       counts.successes = counts.successes + 1
-      assert(second == token and executionOrder[counts.successes] == resource)
+      assert(second == token)
+      if not succeeded[resource] then
+        succeeded[resource] = true
+        successOrder[#successOrder + 1] = resource
+        assert(executionOrder[#successOrder] == resource)
+      end
+      -- FXServer silently drops net events over its rate limit; the client must repeat success.
+      if scenario == 'lost-success' and counts.successes == 1 then return end
+      wailsHandlers['__wails_clientloader:success-ack'](resource, second)
       lastSuccessAt = timer
     elseif name == '__wails_clientloader:failure' then
       counts.failures = counts.failures + 1
@@ -857,6 +867,11 @@ assert.deepEqual(
   // The stubs' fallback poll is 1s; all three finishing well before it proves the ready signal
   // woke each stub the moment its bootstrap was acknowledged.
   assert.ok(ordered[10] >= 0 && ordered[10] < 1000, `three resources took ${ordered[10]}ms`);
+}
+{
+  const [, , , successes, failures, executed] = clientloaderRuntime("lost-success");
+  assert.deepEqual([successes, failures, executed], [2, 0, 1],
+    "a success lost in the network must be repeated until confirmed, without running the payload again");
 }
 {
   // A fully received resource never overtakes an earlier one that is still missing.
