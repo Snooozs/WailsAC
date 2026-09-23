@@ -10857,8 +10857,11 @@ do
         -- Multi-return native: native()'s single-value wrapper would silently drop sx/sy, so this
         -- goes through privatePinnedNative directly, same convention as the GetActiveScreenResolution
         -- call further down.
+        -- BOOL natives can come back as the number 1 instead of true (same as the vehicle probes),
+        -- so a strict `== true` hid the logo and both text lines on every frame.
         local ok, onScreen, sx, sy = Trusted.pcall(privatePinnedNative('World3dToScreen2d'), x, y, z)
-        if not ok or onScreen ~= true then return nil end
+        if not ok or (onScreen ~= true and onScreen ~= 1) then return nil end
+        if Trusted.type(sx) ~= 'number' or Trusted.type(sy) ~= 'number' then return nil end
         return sx, sy
     end
 
