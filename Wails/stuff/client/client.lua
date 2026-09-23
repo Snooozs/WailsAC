@@ -11003,7 +11003,11 @@ do
     -- resource, and it only ever receives its own payload.
     function CL.invokingManagedResource()
         local ok, invoking = Trusted.pcall(protectedDynamicFunctions.GetInvokingResource)
-        if not ok or not CL.validResourceName(invoking) or invoking == 'Wails' then return nil end
+        if not ok or not CL.validResourceName(invoking) or invoking == 'Wails'
+            or Trusted.string.lower(invoking) == 'monitor'
+        then
+            return nil
+        end
         local markerOk, marker = Trusted.pcall(
             protectedDynamicFunctions.GetResourceMetadata,
             invoking,

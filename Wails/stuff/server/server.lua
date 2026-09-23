@@ -12203,6 +12203,8 @@ WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource = function(value)
     if type(value) ~= 'string' or #value < 1 or #value > 128 or value:find('[^%w_.%-]') then
         return nil
     end
+    -- txAdmin's monitor is never served, whatever its manifest says (the installer refuses it too).
+    if value:lower() == 'monitor' then return nil end
     return value
 end
 

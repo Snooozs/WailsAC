@@ -22,6 +22,34 @@ const websocketSupportsHeaders = true;
 // server.cfg.
 const ingressUrl = 'https://ingress.wailsac.eu';
 const wsUrl = ingressUrl.replace(/^http/, 'ws');
+
+// Resources already running while this file loads (Wails' first script) were started before Wails:
+// earlier in server.cfg, or as a dependency. The Auto Clientloader never converts those. Recorded
+// once per server boot: GlobalState outlives a `restart Wails` - when everything is running - but
+// not a server restart, so a hot restart reuses the real boot order. null = unknown, which makes
+// the installer refuse every conversion.
+const STARTED_BEFORE_WAILS_KEY = 'wails:startedBeforeWails';
+const startedBeforeWails = (() => {
+    const validName = (name) => typeof name === 'string' && /^[A-Za-z0-9_.-]{1,128}$/.test(name);
+    try {
+        const stored = global.GlobalState ? global.GlobalState[STARTED_BEFORE_WAILS_KEY] : undefined;
+        if (Array.isArray(stored) && stored.length <= 2048 && stored.every(validName)) return stored;
+        const self = global.GetCurrentResourceName();
+        const total = Number(global.GetNumResources());
+        if (!Number.isSafeInteger(total) || total < 0 || total > 2048) return null;
+        const names = [];
+        for (let index = 0; index < total; index += 1) {
+            const name = global.GetResourceByFindIndex(index);
+            if (!validName(name) || name === self) continue;
+            const state = global.GetResourceState(name);
+            if (state === 'started' || state === 'starting') names.push(name);
+        }
+        if (global.GlobalState) global.GlobalState[STARTED_BEFORE_WAILS_KEY] = names;
+        return names;
+    } catch (_) {
+        return null;
+    }
+})();
 // Cloudflare's machine-ingress allow rule recognises the same client identity used by the
 // previous Wails resource. Keep these headers on BOTH the HTTP auth request and the WebSocket
 // upgrade; otherwise auth can succeed while the subsequent /ws handshake is challenged.
@@ -1158,6 +1186,7 @@ registerPrivateExport('wailsRunSharedInstaller', (mode, ignoredResourcesJson, au
             mode,
             autoClientLoader: mode === 'install' && autoClientLoaderEnabled,
             clientLoaderBlacklist,
+            startedBeforeWails,
         };
         const input = JSON.stringify(inventory);
         if (Buffer.byteLength(input, 'utf8') > SHARED_INSTALLER_MAX_INPUT_BYTES) {

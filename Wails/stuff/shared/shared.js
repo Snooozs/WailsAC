@@ -750,6 +750,20 @@ async function runInstaller(input) {
   if (!Array.isArray(input.resources) || input.resources.length > 2048) {
     throw new Error("invalid_resource_inventory");
   }
+  // Resources that were already running when Wails loaded (server.cfg order, or started as a
+  // dependency) are never converted, and a stale conversion is restored. Without the snapshot the
+  // order is unknown, so nothing may be converted at all.
+  if (autoClientLoaderEnabled && !Array.isArray(input.startedBeforeWails)) {
+    throw new Error("started_before_wails_unavailable");
+  }
+  const startedBeforeWailsInput = Array.isArray(input.startedBeforeWails) ? input.startedBeforeWails : [];
+  if (startedBeforeWailsInput.length > 2048) throw new Error("started_before_wails_too_large");
+  const startedBeforeWails = new Set();
+  for (const value of startedBeforeWailsInput) {
+    const name = normalizeInstallerResourceName(value);
+    if (!name) throw new Error("invalid_started_before_wails");
+    startedBeforeWails.add(name.toLowerCase());
+  }
 
   const summary = {
     installed: 0, updated: 0, removed: 0, unchanged: 0, skipped: 0, errors: [],
@@ -953,12 +967,20 @@ async function runInstaller(input) {
         trustedBootstrapIgnored: status === "ignored" && HARD_IGNORED_RESOURCES.has(normalizedName),
         ...catalogScan,
       });
-      const wantsAutoClientLoader = autoClientLoaderEnabled
+      const eligibleForAutoClientLoader = autoClientLoaderEnabled
         && status === "instrumented"
         && !ignoredResource
         && !clientLoaderBlacklist.has(normalizedName)
         && !crossReferencedResources.has(normalizedName)
         && !AUTO_CLIENTLOADER_IGNORED_RESOURCES.has(normalizedName);
+      const wantsAutoClientLoader = eligibleForAutoClientLoader
+        && !startedBeforeWails.has(normalizedName);
+      if (eligibleForAutoClientLoader && !wantsAutoClientLoader) {
+        summary.clientLoader.skipped += 1;
+        if (summary.clientLoader.warnings.length < 64) {
+          summary.clientLoader.warnings.push({ resource: name, reason: "started_before_wails" });
+        }
+      }
       let transformedManifest = baseManifest;
       let autoClientLoaderManaged = false;
       if (wantsAutoClientLoader) {
@@ -1014,6 +1036,12 @@ async function runInstaller(input) {
         continue;
       }
       const hadManagedEntry = /@Wails\/stuff\//i.test(original) || /wails_shared_integration/i.test(original);
+      // Last line of defence, independent of every decision above: a hard-ignored resource
+      // (txAdmin's monitor) may only ever be written back to its verified original manifest.
+      if (HARD_IGNORED_RESOURCES.has(normalizedName)
+          && (next !== baseManifest || /@Wails\/|wails_auto_clientloader|wails_shared_integration/i.test(next))) {
+        throw new Error("hard_ignored_resource_write_refused");
+      }
       replaceFileWithRollback(nodeFs, nodePath, manifestPath, next);
       if (!autoClientLoaderManaged && clientLoaderState) nodeFs.rmSync(statePath, { force: true });
       if (ignoredResource || !managedRuntimePlanHasScripts(runtimePlan)) summary.removed += 1;

@@ -3569,16 +3569,31 @@ assert.doesNotMatch(bootInstaller, /CreateThread\(function\(\)[\s\S]*ensureShare
   "boot installation must not race player admission in a detached thread");
 assert.match(serverLua, /sharedInstallerAdmissionState ~= 'strict_ready'[\s\S]*'compatibility_ready'/);
 
-function runInstaller(resources, ignoredResources = [], mode = "install", autoClientLoader = false) {
+function runInstaller(
+  resources, ignoredResources = [], mode = "install", autoClientLoader = false, startedBeforeWails = [],
+) {
   const child = spawnSync(process.execPath, [sharedJsPath, "--wails-install"], {
     cwd: repoRoot,
     encoding: "utf8",
-    input: JSON.stringify({ mode, resources, ignoredResources, autoClientLoader }),
+    input: JSON.stringify({ mode, resources, ignoredResources, autoClientLoader, startedBeforeWails }),
     maxBuffer: 1024 * 1024,
   });
   assert.equal(child.status, 0, `installer child failed:\n${child.stdout}\n${child.stderr}`);
   return JSON.parse(child.stdout);
 }
+
+// monitor has three independent refusals: the installer decision, a last check right before any
+// manifest write, and the runtime broker on both sides. Losing one must fail here.
+assert.match(sharedJs, /HARD_IGNORED_RESOURCES\.has\(normalizedName\)\s*\n\s*&& \(next !== baseManifest/);
+assert.match(sharedJs, /throw new Error\("hard_ignored_resource_write_refused"\)/);
+assert.match(serverLua, /if value:lower\(\) == 'monitor' then return nil end/);
+assert.match(clientLua, /Trusted\.string\.lower\(invoking\) == 'monitor'/);
+// The boot-order snapshot is taken at ingress.js load (Wails' first script), survives a Wails hot
+// restart through GlobalState, and reaches the installer; null (unknown) refuses every conversion.
+assert.match(ingressJs, /const STARTED_BEFORE_WAILS_KEY = 'wails:startedBeforeWails';/);
+assert.match(ingressJs, /state === 'started' \|\| state === 'starting'/);
+assert.match(ingressJs, /clientLoaderBlacklist,\s*\n\s*startedBeforeWails,\s*\n\s*\};/);
+assert.match(sharedJs, /autoClientLoaderEnabled && !Array\.isArray\(input\.startedBeforeWails\)/);
 
 const fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-shared-installer-"));
 try {
@@ -4099,7 +4114,7 @@ try {
   assert.ok(!fs.existsSync(path.join(monitorPath, ".wails-clientloader-state.json")),
     "restored monitor state must be removed");
 
-  const monitorSecond = runInstaller([monitorResource], [], "install", true);
+  const monitorSecond = runInstaller([monitorResource], [], "install", true, []);
   assert.deepEqual(monitorSecond.errors, []);
   assert.equal(monitorSecond.clientLoader.installed, 0);
   assert.equal(monitorSecond.coverage.resources[0]?.status, "ignored");
@@ -4156,6 +4171,33 @@ try {
   const genericSecond = runInstaller([genericResource], [], "install", true);
   assert.deepEqual(genericSecond.errors, []);
   assert.equal(genericSecond.clientLoader.unchanged, 1);
+  assert.equal(fs.readFileSync(path.join(genericPath, "fxmanifest.lua"), "utf8"), genericInstalledManifest);
+
+  // A resource that was already running when Wails loaded is never converted, and an existing
+  // conversion is restored; it keeps its shared instrumentation.
+  const genericStartedBefore = runInstaller([genericResource], [], "install", true, ["generic"]);
+  assert.deepEqual(genericStartedBefore.errors, []);
+  assert.equal(genericStartedBefore.clientLoader.installed, 0);
+  assert.equal(genericStartedBefore.clientLoader.restored, 1);
+  assert.deepEqual(genericStartedBefore.clientLoader.warnings, [{
+    resource: "generic", reason: "started_before_wails",
+  }]);
+  const genericStartedBeforeManifest = fs.readFileSync(path.join(genericPath, "fxmanifest.lua"), "utf8");
+  assert.doesNotMatch(genericStartedBeforeManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
+  assert.match(genericStartedBeforeManifest, /@Wails\/stuff\/shared\/shared\.lua/);
+  const genericReinstall = runInstaller([genericResource], [], "install", true, []);
+  assert.deepEqual(genericReinstall.errors, []);
+  assert.equal(genericReinstall.clientLoader.installed, 1);
+  assert.equal(fs.readFileSync(path.join(genericPath, "fxmanifest.lua"), "utf8"), genericInstalledManifest);
+
+  // Without the boot-order snapshot nothing may be converted.
+  const noSnapshot = spawnSync(process.execPath, [sharedJsPath, "--wails-install"], {
+    cwd: repoRoot,
+    encoding: "utf8",
+    input: JSON.stringify({ mode: "install", resources: [genericResource], ignoredResources: [], autoClientLoader: true }),
+    maxBuffer: 1024 * 1024,
+  });
+  assert.match(noSnapshot.stdout + noSnapshot.stderr, /started_before_wails_unavailable/);
   assert.equal(fs.readFileSync(path.join(genericPath, "fxmanifest.lua"), "utf8"), genericInstalledManifest);
 
   const genericDisabled = runInstaller([genericResource], [], "install", false);

@@ -48,6 +48,7 @@ function runInstaller(options = {}) {
       ignoredResources: [],
       clientLoaderBlacklist: options.clientLoaderBlacklist ?? [],
       autoClientLoader: true,
+      startedBeforeWails: [],
     }),
     maxBuffer: 1024 * 1024,
   });

@@ -1230,7 +1230,21 @@ deployed/getestet.
   Instrumentierung noch Auto Clientloader dürfen unabhängig von Panel-Config oder Remote-Ignore-
   Liste jemals dort installiert werden. Findet ein neuer Installer einen gültigen alten
   `.wails-clientloader-state.json`-Stand in `monitor`, stellt er das Originalmanifest wieder her
-  und entfernt den verwalteten State.
+  und entfernt den verwalteten State. **Owner-Vorgabe (2026-09-23): auf gar keinen Fall.** Deshalb
+  drei unabhängige Sperren: die Installer-Entscheidung, eine letzte Prüfung direkt vor jedem
+  Manifest-Schreiben (`hard_ignored_resource_write_refused`, erlaubt nur den Rückbau aufs verifizierte
+  Original) und der Laufzeit-Broker auf beiden Seiten (`normalizeAutoClientLoaderResource`,
+  `CL.invokingManagedResource`). Keine davon entfernen, weil eine andere sie „schon abdeckt“.
+- **Der Auto Clientloader konvertiert keine Resource, die vor Wails gestartet ist** (Owner-Vorgabe
+  2026-09-23). `ingress.js` hält beim Laden (erstes Wails-Script) fest, welche Resources schon
+  `started`/`starting` sind — `server.cfg` davor oder als Abhängigkeit vorher gestartet — und merkt
+  sich das in `GlobalState['wails:startedBeforeWails']`: überlebt `restart Wails` (wo sonst alles
+  als „vorher“ gälte), aber keinen Server-Neustart. Der Installer überspringt diese Resources mit
+  Warnung `started_before_wails` und baut eine bestehende Konvertierung zurück; ohne Snapshot
+  (`null`) verweigert er jede Konvertierung. Offen für den Livetest: Weil die Shared-Instrumentierung
+  `dependency 'Wails'` setzt, startet eine in der `server.cfg` frühere Resource ab dem zweiten Boot
+  Wails als Abhängigkeit — sie muss dabei als `starting` gemeldet werden, sonst wird sie eine Runde
+  später doch konvertiert.
 - `RuntimeLicenseSettings.AutoClientLoader` ist ein standardmäßig deaktiviertes Beta-Feature. Das
   Panel verlangt bei jedem Einschalten eine ausdrückliche Lua-only-Bestätigung. Der Installer
   konvertiert ausschließlich statische lokale Lua-`client_script(s)`; JS, C#, NUI und Shared-Skripte
