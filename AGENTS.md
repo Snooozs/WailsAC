@@ -1298,8 +1298,10 @@ deployed/getestet.
   weiter, weil die Zulassung auf diese Pulse wartet — ein Anhalten der Threads wäre ein Deadlock; Deckel
   5 min gegen ein zurückgehaltenes Freigabe-Frame), und `reportAndBanPlayer` ignoriert Gameplay-Typen
   vor `admittedAt` (nicht `nonExemptibleDetections`, nicht `ExternalResource`). Der Join-Toast zeigt
-  dazu `Clientloader active` → `<resource> loading..`/`<resource> started` → `Clientloader
-  initialized` → `Done, Have Fun!` (`progress`-Phase in `ui.js`, rein kosmetisch).
+  dazu `Clientloader active` → `loading <resource>` (Name wird grün, sobald die Resource lief; nur
+  der Name wird gelöscht und neu getippt) → `Clientloader initialized` → `Done, Have Fun!`.
+  `client.lua` schickt dafür nur strukturierte Ereignisse (`kind` + `resource`), den Text baut
+  `ui.js` (`progress`-Phase, rein kosmetisch).
   Payloads werden erst nach offenem Protection-Gate und gültiger Wails-Session geliefert.
   Chunk-Prüfsummen werden am privaten, unveränderlichen Datei-Snapshot geteilt und nur beim ersten
   Senden berechnet, nicht erneut pro Spieler oder Wiederholung. Resource-Start/-Stop verwerfen

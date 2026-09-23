@@ -11028,8 +11028,11 @@ do
     -- Join toast lines, cosmetic only: admission and detections are decided by the server. Sent from
     -- the first received chunk on, when the NUI is certainly up (the broker delivers only after the
     -- secure transport handshake, which requires it).
-    function CL.progress(text)
-        Trusted.pcall(internalSendNUIMessage, { type = 'wails_session_toast', phase = 'progress', text = text })
+    -- kind: 'active' | 'loading' | 'loaded' | 'failed' | 'initialized'; the NUI renders the text.
+    function CL.progress(kind, resource)
+        Trusted.pcall(internalSendNUIMessage, {
+            type = 'wails_session_toast', phase = 'progress', kind = kind, resource = resource,
+        })
     end
 
     function CL.fail(resource, state, reason, fileName)
@@ -11037,7 +11040,7 @@ do
         state.phase = 'failed'
         state.files = nil
         state.transfer = nil
-        CL.progress(resource .. ' failed')
+        CL.progress('failed', resource)
         CL.send(CL.failureEvent, resource, Trusted.tostring(reason or 'unknown'),
             Trusted.tostring(fileName or '?'))
     end
@@ -11113,9 +11116,9 @@ do
             state.transfer = transfer
             if not CL.announced then
                 CL.announced = true
-                CL.progress('Clientloader active')
+                CL.progress('active')
             end
-            CL.progress(resource .. ' loading..')
+            CL.progress('loading', resource)
         elseif transfer.token ~= deliveryToken or transfer.fileCount ~= fileCount then
             CL.fail(resource, state, 'chunk_conflict', fileName)
             return
@@ -11282,12 +11285,12 @@ do
                 elseif phase == 'done' then
                     state.phase = 'finished'
                     CL.send(CL.successEvent, resource, state.token)
-                    CL.progress(resource .. ' started')
+                    CL.progress('loaded', resource)
                 end
             end
             if CL.announced and not active and not CL.initialized then
                 CL.initialized = true
-                CL.progress('Clientloader initialized')
+                CL.progress('initialized')
             end
             Trusted.Citizen.Wait(active and 100 or 1000)
         end

@@ -640,7 +640,9 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
     string = string, table = table, math = math,
     Citizen = { Wait = function(ms) coroutine.yield(ms) end },
   }
-  local internalSendNUIMessage = function(message) progressLines[#progressLines + 1] = message.text end
+  local internalSendNUIMessage = function(message)
+    progressLines[#progressLines + 1] = message.kind .. (message.resource and (':' .. message.resource) or '')
+  end
   -- Resolve an export exactly like Cfx's scheduler.lua: trigger __cfx_export_<res>_<name> with a
   -- setter and use whatever the handler hands back. No handler = "No such export".
   local function resolveExport(exportName)
@@ -761,7 +763,7 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
 assert.deepEqual(
   clientloaderRuntime("happy"),
   [1, 3, 1, 1, 0, 1, "", "generic",
-    "Clientloader active|generic loading..|generic started|Clientloader initialized"],
+    "active|loading:generic|loaded:generic|initialized"],
   "out-of-order and duplicate chunks must be acknowledged, reassembled, bootstrapped and executed exactly once",
 );
 {
@@ -770,7 +772,7 @@ assert.deepEqual(
   const ordered = clientloaderRuntime("ordered");
   assert.equal(ordered[7], "zeta,alpha,generic");
   assert.equal(ordered[5], 1, "the served resource must still run exactly once");
-  assert.doesNotMatch(ordered[8], /Clientloader initialized/);
+  assert.doesNotMatch(ordered[8], /initialized/);
 }
 {
   const [, , bootstraps, successes, failures, executed, reason] = clientloaderRuntime("no-bootstrap-ack");
