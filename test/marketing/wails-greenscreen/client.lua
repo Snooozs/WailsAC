@@ -2,6 +2,7 @@
 -- /gscam full|half|close        framing
 -- /gsside front|left|right      camera angle around the character
 -- /gsanim <gesture>|idle|stop   hello point shrug why nope comehere bringiton
+-- /gsauto                       toggle random gestures while you speak (default on)
 -- /gstalk auto|on|off           mouth movement (auto = while you speak in voice chat)
 -- /gslight                      toggle the front key light
 
@@ -26,6 +27,7 @@ local GESTURES = {
     bringiton = 'gesture_bring_it_on',
 }
 local GESTURE_DICT = 'gestures@m@standing@casual'
+local AUTO_GESTURES = { 'gesture_point', 'gesture_shrug_hard', 'gesture_why', 'gesture_no_way', 'gesture_hello' }
 local IDLE_DICT, IDLE_ANIM = 'anim@heists@heist_corona@single_team', 'single_team_loop_boss'
 
 local state = {
@@ -34,6 +36,9 @@ local state = {
     side = 'front',
     talk = 'auto',
     light = true,
+    autoGesture = true,
+    nextLookAt = 0,
+    nextGestureAt = 0,
 }
 
 local function notify(text)
@@ -134,6 +139,7 @@ local function start(size)
     state.active = true
     loadDict('mp_facial')
     loadDict('facials@gen_male@variations@normal')
+    loadDict(GESTURE_DICT)
 
     SetCurrentPedWeapon(ped, `WEAPON_UNARMED`, true)
     FreezeEntityPosition(ped, true)
@@ -160,6 +166,18 @@ local function start(size)
                 setMouth(NetworkIsPlayerTalking(PlayerId()))
             elseif state.talk == 'on' then
                 setMouth(true)
+            end
+            local now, ped = GetGameTimer(), PlayerPedId()
+            if now >= state.nextLookAt then
+                local p = state.camPosition
+                TaskLookAtCoord(ped, p.x, p.y, p.z, 3000, 2048, 3)
+                state.nextLookAt = now + 2000
+            end
+            if state.autoGesture and state.mouthTalking and now >= state.nextGestureAt
+                and HasAnimDictLoaded(GESTURE_DICT) and not IsEntityPlayingAnim(ped, IDLE_DICT, IDLE_ANIM, 3) then
+                local anim = AUTO_GESTURES[math.random(#AUTO_GESTURES)]
+                TaskPlayAnim(ped, GESTURE_DICT, anim, 4.0, -4.0, -1, 48, 0.0, false, false, false)
+                state.nextGestureAt = now + math.random(5000, 9000)
             end
             Wait(0)
         end
@@ -195,6 +213,11 @@ RegisterCommand('gstalk', function(_, args)
     if mode ~= 'auto' and mode ~= 'on' and mode ~= 'off' then return notify('Use: /gstalk auto | on | off') end
     state.talk = mode
     if mode ~= 'auto' then setMouth(mode == 'on') end
+end, false)
+
+RegisterCommand('gsauto', function()
+    state.autoGesture = not state.autoGesture
+    notify('Auto gestures ' .. (state.autoGesture and 'on' or 'off'))
 end, false)
 
 RegisterCommand('gslight', function()
