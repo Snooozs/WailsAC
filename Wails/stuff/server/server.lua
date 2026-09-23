@@ -14953,6 +14953,19 @@ setmetatable(trustedServerWailsTable, serverWailsMetatable)
 CreateThread(function()
     local trustedDebugGetMetatable = debug and debug.getmetatable
     local trustedDebugSetMetatable = debug and debug.setmetatable
+    -- FiveM's debug.getmetatable IS getmetatable and honours __metatable, so it returns the lock
+    -- string, never serverWailsMetatable: the identity check below would "restore" every second
+    -- forever. Same boot probe as the client (Trusted.metatableIntrospectionTrusted): only compare
+    -- when the runtime can answer. A blind runtime also refuses to swap a protected metatable, so
+    -- the lock itself is the protection there.
+    if trustedDebugGetMetatable then
+        local probeMetatable = { __metatable = false }
+        local probe = setmetatable({}, probeMetatable)
+        local ok, seen = trustedPcall(trustedDebugGetMetatable, probe)
+        if not ok or seen ~= probeMetatable then
+            trustedDebugGetMetatable = nil
+        end
+    end
     while true do
         Wait(1000)
         if trustedRawget(trustedServerWailsTable, 'GetTrustedPlayerState') ~= trustedGetTrustedPlayerState then

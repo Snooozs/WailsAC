@@ -17991,4 +17991,45 @@ return table.concat(results, '\\n')
   ]));
 }
 
+// Server Wails metatable watchdog. FiveM's debug.getmetatable IS getmetatable and returns the
+// __metatable lock string, so an identity check there "restored" every second forever (log spam,
+// no protection). The boot probe must disable the comparison on such a blind runtime, and must
+// still detect and repair a real swap on a runtime that can answer.
+{
+  const serverSource = fs.readFileSync(path.join(HERE, "..", "Wails/stuff/server/server.lua"), "utf8");
+  const start = serverSource.indexOf("local trustedServerWailsTable = Wails");
+  const end = serverSource.indexOf("-- Panel-only view model");
+  assert.ok(start > 0 && end > start, "server Wails metatable block must be locatable");
+  const block = serverSource.slice(start, end);
+  const run = (blind, swap) => {
+    const L = lauxlib.luaL_newstate();
+    lualib.luaL_openlibs(L);
+    const harness = `
+      local logs = {}
+      function logDev(m) logs[#logs + 1] = m end
+      trustedRawget, trustedRawset, trustedPcall = rawget, rawset, pcall
+      Wails = {}
+      local readTrustedPlayerState = function() end
+      local thread
+      function CreateThread(fn) thread = coroutine.create(fn) end
+      function Wait() coroutine.yield() end
+      if ${blind} then debug.getmetatable = getmetatable end
+      ${block}
+      for _ = 1, 3 do assert(coroutine.resume(thread)) end
+      if ${swap} then debug.setmetatable(trustedServerWailsTable, { __metatable = 'fake' }) end
+      assert(coroutine.resume(thread))
+      local restored = 0
+      for _, m in ipairs(logs) do if m == 'restored server Wails metatable' then restored = restored + 1 end end
+      return restored .. '|' .. tostring(debug.getmetatable(trustedServerWailsTable) == serverWailsMetatable)
+    `;
+    const fail = () => to_jsstring(lua.lua_tostring(L, -1));
+    if (lauxlib.luaL_loadstring(L, to_luastring(harness)) !== lua.LUA_OK) assert.fail(fail());
+    if (lua.lua_pcall(L, 0, 1, 0) !== lua.LUA_OK) assert.fail(fail());
+    return to_jsstring(lua.lua_tostring(L, -1));
+  };
+  assert.equal(run(true, false), "0|false", "blind runtime (FiveM) must not restore every tick");
+  assert.equal(run(false, false), "0|true", "honest runtime, untouched metatable: nothing to restore");
+  assert.equal(run(false, true), "1|true", "honest runtime must detect and repair a real metatable swap");
+}
+
 console.log("Wails security regression contracts: PASS");
