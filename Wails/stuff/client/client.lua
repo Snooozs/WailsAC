@@ -11134,7 +11134,7 @@ do
     -- Join toast lines, cosmetic only: admission and detections are decided by the server. Sent from
     -- the first received chunk on, when the NUI is certainly up (the broker delivers only after the
     -- secure transport handshake, which requires it).
-    -- kind: 'active' | 'loading' | 'loaded' | 'failed' | 'initialized'; the NUI renders the text.
+    -- kind: 'active' | 'loading' | 'loaded' | 'failed'; the NUI renders the text.
     function CL.progress(kind, resource)
         Trusted.pcall(internalSendNUIMessage, {
             type = 'wails_session_toast', phase = 'progress', kind = kind, resource = resource,
@@ -11482,10 +11482,6 @@ do
                         CL.send(CL.successEvent, resource, state.token)
                     end
                 end
-            end
-            if CL.announced and not active and not CL.initialized then
-                CL.initialized = true
-                CL.progress('initialized')
             end
             Trusted.Citizen.Wait(active and 100 or 1000)
         end

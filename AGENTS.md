@@ -1347,7 +1347,7 @@ deployed/getestet.
   5 min gegen ein zurückgehaltenes Freigabe-Frame), und `reportAndBanPlayer` ignoriert Gameplay-Typen
   vor `admittedAt` (nicht `nonExemptibleDetections`, nicht `ExternalResource`). Der Join-Toast zeigt
   dazu `Clientloader active` → `loading <resource>` (Name wird grün, sobald die Resource lief; nur
-  der Name wird gelöscht und neu getippt) → `Clientloader initialized` → `Done, Have Fun!`.
+  der Name wird gelöscht und neu getippt) → `Done, Have Fun!`.
   `client.lua` schickt dafür nur strukturierte Ereignisse (`kind` + `resource`), den Text baut
   `ui.js` (`progress`-Phase, rein kosmetisch).
   Payloads werden erst nach offenem Protection-Gate und gültiger Wails-Session geliefert.

@@ -848,7 +848,7 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
 assert.deepEqual(
   clientloaderRuntime("happy").slice(0, 10),
   [1, 3, 1, 1, 0, 1, "", "generic",
-    "active|loading:generic|loaded:generic|initialized", "generic"],
+    "active|loading:generic|loaded:generic", "generic"],
   "out-of-order and duplicate chunks must be acknowledged, reassembled, bootstrapped and executed exactly once",
 );
 {
@@ -862,7 +862,7 @@ assert.deepEqual(
   assert.equal(ordered[3], 3);
   assert.equal(
     ordered[8],
-    "active|loading:zeta|loaded:zeta|loading:alpha|loaded:alpha|loading:generic|loaded:generic|initialized",
+    "active|loading:zeta|loaded:zeta|loading:alpha|loaded:alpha|loading:generic|loaded:generic",
   );
   // The stubs' fallback poll is 1s; all three finishing well before it proves the ready signal
   // woke each stub the moment its bootstrap was acknowledged.
@@ -877,7 +877,7 @@ assert.deepEqual(
   // A fully received resource never overtakes an earlier one that is still missing.
   const blocked = clientloaderRuntime("blocked");
   assert.deepEqual([blocked[2], blocked[3], blocked[5], blocked[9]], [0, 0, 0, ""]);
-  assert.doesNotMatch(blocked[8], /loading|initialized/);
+  assert.doesNotMatch(blocked[8], /loading/);
 }
 {
   const [, , bootstraps, successes, failures, executed, reason] = clientloaderRuntime("no-bootstrap-ack");

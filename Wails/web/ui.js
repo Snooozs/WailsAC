@@ -2993,7 +2993,7 @@
   const progressQueue = [];
   let progressRunning = false;
   const PROGRESS_TIMING = { deletePerChar: 12, typePerChar: 18, hold: 150, maxBacklog: 2 };
-  const PROGRESS_KINDS = new Set(['active', 'loading', 'loaded', 'failed', 'initialized']);
+  const PROGRESS_KINDS = new Set(['active', 'loading', 'loaded', 'failed']);
   const LOADER_PREFIX = 'loading ';
   const LOADER_NAME_MAX_CHARS = 22;
   const LOADER_DONE_COLOR = '#32d800';
@@ -3218,7 +3218,6 @@
       const item = progressQueue.shift();
       toast.dataset.typing = '1';
       if (item.kind === 'active') await showPlainLine('Clientloader active');
-      else if (item.kind === 'initialized') await showPlainLine('Clientloader initialized');
       else if (item.kind === 'loading') await showLoaderResource(item.resource);
       else if (item.kind === 'loaded') await markLoaderResource(item.resource, LOADER_DONE_COLOR);
       else if (item.kind === 'failed') await markLoaderResource(item.resource, LOADER_FAILED_COLOR);
@@ -3264,7 +3263,7 @@
       toast.dataset.phase = 'open';
       await wait(TIMING.expand + TIMING.fade);
     }
-    // Let the loader lines finish ("Clientloader initialized" is the last one) before "Done".
+    // Let the loader lines finish before "Done".
     while (progressRunning) await wait(50);
     await runProgress();
     if (toast.dataset.state !== 'done') {
@@ -3322,7 +3321,7 @@
     if (!message || message.type !== 'wails_session_toast') return;
     if (message.phase === 'progress') {
       if (!PROGRESS_KINDS.has(message.kind)) return;
-      const needsResource = message.kind !== 'active' && message.kind !== 'initialized';
+      const needsResource = message.kind !== 'active';
       if (needsResource && (typeof message.resource !== 'string'
         || !/^[A-Za-z0-9_.-]{1,128}$/.test(message.resource))) return;
       apply('progress', { kind: message.kind, resource: needsResource ? message.resource : undefined });
