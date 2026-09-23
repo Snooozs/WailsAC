@@ -131,7 +131,8 @@ Restore: download a dump from the Drive folder, then
 `docker exec -i wails-panel-postgres-1 pg_restore -U wails -d <db> --no-owner --exit-on-error < dump`.
 Probed on 2026-09-23 against a scratch database: 32 of 33 tables identical, the one difference being
 rows `dev_log_batches` gained after the dump. `.env.production` (including the signing keys) is not
-part of this backup.
+part of this backup; a copy of it lives in the KeePass file `wails-prod.kdbx` (Drive folder
+`WailsAC-Backups`). Update that entry whenever the env changes.
 
 Never commit or print `.env.production`; it contains production credentials and
 signing material.
