@@ -489,9 +489,9 @@ verbundenen Spieler in Reichweite, nicht nur an Bypass-Holder.
   Local. `Trusted.math.pi` fehlte zusätzlich im `Trusted`-Capture-Block und musste dort ergänzt
   werden (von `scripts/test-wails-security.mjs` erzwungen: jede `Trusted.math.X`-Referenz im Chunk
   muss einen Boot-Capture haben).
-- **Logo-Asset:** `Logos/wails_logo_transparent_weie_schrift.png` 1:1 nach
-  `Wails/stuff/client/wails-hologram.png` kopiert, als `files`-Eintrag in `fxmanifest.lua` — reines
-  Bild-Asset, nicht von Luraph angefasst. **Nicht** in `UPDATE_REQUIRED_FILES`/den signierten
+- **Logo-Asset:** `Logos/wails_logo_transparent_weie_schrift.png` 1:1 nach `Wails/web/logo.png`
+  kopiert (liegt bewusst neben `ui.html`/`ui.js`, nicht in `stuff/client/`), als `files`-Eintrag in
+  `fxmanifest.lua` — reines Bild-Asset, nicht von Luraph angefasst. **Nicht** in `UPDATE_REQUIRED_FILES`/den signierten
   Update-Bundle-Vertrag (`server.lua`) aufgenommen — bewusst außerhalb des mit dem User
   abgestimmten Scopes gelassen. Folge: ein frischer Install/manuelles Redeploy bekommt die Datei,
   eine bereits laufende Installation über den Boot-Self-Update-Pfad (`getUpdate`) **nicht** — dafür

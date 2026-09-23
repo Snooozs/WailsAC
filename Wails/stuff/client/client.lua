@@ -10747,7 +10747,7 @@ do
         H.txd = privatePinnedNative('CreateRuntimeTxd')('wails_ban_hologram')
     end
     H.texture = H.txd
-        and native('CreateRuntimeTextureFromImage', nil, H.txd, 'logo', 'stuff/client/wails-hologram.png')
+        and native('CreateRuntimeTextureFromImage', nil, H.txd, 'logo', 'web/logo.png')
 
     function H.isFiniteCoordinate(value)
         -- Same NaN/Inf guard readTrustedPlayerState uses server-side for the same kind of value.

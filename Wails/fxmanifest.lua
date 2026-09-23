@@ -15,7 +15,7 @@ files {
     'stuff/clientloader/clientloader.lua',
     'stuff/shared/shared.lua',
     'stuff/shared/shared.js',
-    'stuff/client/wails-hologram.png',
+    'web/logo.png',
 }
 
 client_scripts {
