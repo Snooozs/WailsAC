@@ -183,6 +183,11 @@ die Quelle, `CLAUDE.md` importiert sie nur (siehe Regel Nr. 1 ganz oben). Wer et
   deshalb einen anderen Weg (Drive-Client auf einer Maschine mit Checkout, oder ein zweites
   Git-Remote), nicht diesen Connector.
 
+## Marketing-Videos
+
+Wie Shorts aus den Maskottchen-Aufnahmen geschnitten werden (Take-Auswahl, Claims, die nicht ins
+Video dürfen, Look, Audio, Builder, Fallen): [test/marketing/VIDEO-SCHNITT.md](test/marketing/VIDEO-SCHNITT.md).
+
 ## Was dieses Projekt NICHT ist
 
 - Kein Open-Source-Projekt (kommerziell, lizenzpflichtig)
