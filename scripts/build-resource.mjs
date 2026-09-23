@@ -102,18 +102,25 @@ function countFiles(dir) {
   return count;
 }
 
-// Moderate js-confuser config for code that runs inside FXServer's embedded Node runtime.
-// Deliberately NOT using the "high" preset (rgf, aggressive lock/tamperProtection, pack, etc.) —
-// those transforms are known to be more likely to break under non-standard Node embeddings.
-// Revisit/tune this after real-server testing (see AGENTS.md ingress.js notes on the JS<->Lua
-// bridge being finicky about async timing — an overly aggressive transform that changes timing
-// or throws in edge cases is exactly the kind of thing that could reintroduce that class of bug).
+// js-confuser config for code that runs inside FXServer's embedded Node runtime.
+// Still deliberately NOT using rgf/lock/tamperProtection/pack — those transforms are known to be
+// more likely to break under non-standard Node embeddings (see AGENTS.md ingress.js notes on the
+// JS<->Lua bridge being finicky about async timing). controlFlowFlattening/deadCode are pinned at
+// their original moderate ratios on purpose: raising them (tried 0.75/0.4) made the obfuscated
+// ingress.js hang indefinitely when run — scripts/test-resource-artifact.mjs catches this by
+// actually executing the built artifact in a sandboxed vm context, do not skip that test after
+// touching this config. Don't raise these two ratios again without re-running it.
 const JS_CONFUSER_OPTIONS = {
   target: "node",
   stringEncoding: true,
-  stringSplitting: false,
+  stringSplitting: true,
+  stringConcealing: true,
   controlFlowFlattening: 0.5,
   deadCode: 0.2,
+  opaquePredicates: 0.5,
+  duplicateLiteralsRemoval: true,
+  dispatcher: true,
+  globalConcealing: true,
   identifierGenerator: "randomized",
   renameVariables: true,
   calculator: true,
@@ -121,11 +128,16 @@ const JS_CONFUSER_OPTIONS = {
 };
 
 // Lighter than JS_CONFUSER_OPTIONS on purpose: browser code includes the timing-sensitive WebGL path.
-// controlFlowFlattening/deadCode are left off (execution-order-sensitive WebGL sequence).
+// controlFlowFlattening/deadCode/dispatcher/rgf/flatten are left off (anything that restructures the
+// call graph or execution order). Only literal/predicate/name-obscuring transforms are added here.
 const JS_CONFUSER_BROWSER_OPTIONS = {
   target: "browser",
   stringEncoding: true,
-  stringSplitting: false,
+  stringSplitting: true,
+  stringConcealing: true,
+  opaquePredicates: 0.5,
+  duplicateLiteralsRemoval: true,
+  globalConcealing: true,
   identifierGenerator: "randomized",
   renameVariables: true,
   calculator: true,
