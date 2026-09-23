@@ -246,6 +246,13 @@ test("normal owner messages receive one safe NVIDIA response", async () => {
   assert.equal(incoming.channelMessages.some((entry) => /thinking/i.test(entry.content)), false);
 });
 
+test("the system prompt tells the model to answer in the user's language", async () => {
+  const fixture = service();
+  const messages = await fixture.ai.conversation(message("Hallo"), fixture.ticket);
+  assert.equal(messages[0].role, "system");
+  assert.match(messages[0].content, /same language as the user's latest message/);
+});
+
 test("only the final answer is sent when the model wraps private thinking in content", async () => {
   const fixture = service({ assistant: { content: "<think>internal chain of thought</think>The final answer." } });
   const incoming = message("Please answer this.");
