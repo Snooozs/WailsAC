@@ -11144,10 +11144,20 @@ do
         if Trusted.type(resource) == 'string' then CL.resources[resource] = nil end
     end)
 
-    if Trusted.registerInstalledActionExport then
+    -- Cfx's exports(name, fn) registers through the PUBLIC AddEventHandler at call time
+    -- (citizen/scripting/lua/scheduler.lua), which initNativeExecValidation() has already sealed to a
+    -- no-op by the time this runs - an export registered that way silently never exists. Register the
+    -- export event itself through the private bridge instead; it is exactly what exports() would add.
+    function CL.registerExport(name, fn)
+        internalAddEventHandler('__cfx_export_Wails_' .. name, function(setCallback)
+            Trusted.pcall(setCallback, fn)
+        end)
+    end
+
+    do
         -- Returns nil while the payload is not ready yet, the file list exactly once, or 'failed'.
         -- Only mutates state; every network send happens on the worker below.
-        Trusted.pcall(Trusted.registerInstalledActionExport, 'ClientLoaderPoll', function()
+        CL.registerExport('ClientLoaderPoll', function()
             local resource = CL.invokingManagedResource()
             if not resource then return 'failed' end
             local state = CL.resources[resource]
@@ -11165,7 +11175,7 @@ do
             return files
         end)
 
-        Trusted.pcall(Trusted.registerInstalledActionExport, 'ClientLoaderDone', function()
+        CL.registerExport('ClientLoaderDone', function()
             local resource = CL.invokingManagedResource()
             local state = resource and CL.resources[resource] or nil
             if Trusted.type(state) == 'table' and state.phase == 'running' then state.phase = 'done' end

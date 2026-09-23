@@ -603,6 +603,9 @@ const clientloaderTransferBlock = clientLua.slice(
   clientLua.indexOf("-- [4/4] Native value watcher"),
 );
 assert.ok(clientloaderTransferBlock.length > 1000, "the client-side clientloader block must be locatable");
+assert.doesNotMatch(clientloaderTransferBlock, /registerInstalledActionExport/,
+  "exports() registers through the sealed public AddEventHandler and silently never exists");
+assert.match(clientloaderTransferBlock, /internalAddEventHandler\('__cfx_export_Wails_' \.\. name/);
 
 const clientloaderRuntime = (scenario) => runLuaVector(`
   local scenario = '${scenario}'
@@ -626,8 +629,17 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
     type = type, pairs = pairs, pcall = pcall, tostring = tostring,
     string = string, table = table, math = math,
     Citizen = { Wait = function(ms) coroutine.yield(ms) end },
-    registerInstalledActionExport = function(name, fn) wailsExports[name] = fn end,
   }
+  -- Resolve an export exactly like Cfx's scheduler.lua: trigger __cfx_export_<res>_<name> with a
+  -- setter and use whatever the handler hands back. No handler = "No such export".
+  local function resolveExport(exportName)
+    local handler = wailsHandlers['__cfx_export_Wails_' .. exportName]
+    assert(handler, 'No such export ' .. exportName .. ' in resource Wails')
+    local resolved
+    handler(function(fn) resolved = fn end)
+    assert(type(resolved) == 'function', 'export handler did not hand back a function')
+    return resolved
+  end
   local protectedDynamicFunctions = {
     GetInvokingResource = function() return invoking end,
     GetResourceMetadata = function(resource, key)
@@ -690,7 +702,7 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
       exports = { Wails = setmetatable({}, { __index = function(_, exportName)
         return function(_, ...)
           invoking = 'generic'
-          local result = wailsExports[exportName](...)
+          local result = resolveExport(exportName)(...)
           invoking = nil
           return result
         end
@@ -701,7 +713,7 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
 
   -- An unmanaged resource must never be served, and must not create transfer state.
   invoking = 'intruder'
-  assert(wailsExports.ClientLoaderPoll() == 'failed')
+  assert(resolveExport('ClientLoaderPoll')() == 'failed')
   invoking = nil
 
   for _ = 1, 400 do
