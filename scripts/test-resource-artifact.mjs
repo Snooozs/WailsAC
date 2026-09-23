@@ -319,12 +319,20 @@ assert.doesNotMatch(bootstrapSource, /reportFailure\('runtime_error'/);
 // AddEventHandler('onResourceStart', ...) initialiser in the payload is dead code.
 assert.match(bootstrapSource, /'onClientResourceStart', 'onResourceStart'/);
 
-const bootstrapRequestLoop = blockBetween(bootstrapSource, "CreateThread(function()", "end)");
+// The request loop now lives in Wails' client chunk; the stub only pulls its finished payload.
+const clientChunk = read("Wails/stuff/client/client.lua");
 assert.match(
-  bootstrapRequestLoop,
-  /lastProgressAt = GetGameTimer\(\)[\s\S]*while not loaded and not failed do/,
+  clientChunk,
+  /CL\.resources\[resource\] = \{ phase = 'requesting', lastProgressAt = now, nextSendAt = 0 \}/,
   "clientloader request loop must set lastProgressAt before its first request",
 );
+assert.match(
+  clientChunk,
+  /now - state\.lastProgressAt >= CL\.timeoutMs then\s*\n\s*CL\.fail\(resource, state, 'initialization_timeout'/,
+);
+// The stub must carry no protocol: no server events, no token handling, no checksums.
+assert.doesNotMatch(bootstrapSource, /TriggerServerEvent|RegisterNetEvent|deliveryToken|checksum/);
+assert.match(bootstrapSource, /exports\.Wails:ClientLoaderPoll\(\)/);
 const sourceLuaHashes = () => Object.fromEntries(
   luraphPaths.map((relativePath) => [
     relativePath,

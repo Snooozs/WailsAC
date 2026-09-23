@@ -12173,8 +12173,10 @@ function WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
     return allowed == true
 end
 
--- Auto Clientloader uses one server broker in Wails. Target resources contain only a tiny client
--- bootstrap; the server reads and caches the manifest-declared Lua files centrally. This avoids one
+-- Auto Clientloader uses one server broker in Wails. Target resources contain only a tiny stub; the
+-- client side of the protocol runs in Wails' own client chunk, so every client event goes to a
+-- fixed name with the target resource as its first argument. The server reads and caches the
+-- manifest-declared Lua files centrally. This avoids one
 -- Luraph/server VM per managed resource. Small payloads keep the direct path; larger payloads use
 -- checksummed 64-KiB chunks, one ordered transfer per player, and acknowledge/resend only missing
 -- chunks. Discovery starts after the authenticated Wails session is ready, while each transfer gets
@@ -12454,7 +12456,7 @@ WailsSessionSecurityPrivate.sendAutoClientLoaderStatus = function(
     delivery
 )
     TriggerClientEvent(
-        '__wails_clientloader:status:' .. targetResource,
+        '__wails_clientloader:status',
         targetId,
         targetResource,
         delivery.token
@@ -12485,7 +12487,7 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                     targetResource,
                     delivery
                 )
-                local responseEvent = '__wails_clientloader:payload-chunk:' .. targetResource
+                local responseEvent = '__wails_clientloader:payload-chunk'
                 while WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state)
                     and state.delivered[targetResource] == delivery
                     and state.completed[targetResource] ~= true
@@ -12527,6 +12529,7 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                                 TriggerClientEvent(
                                     responseEvent,
                                     targetId,
+                                    targetResource,
                                     delivery.token,
                                     #delivery.prepared.files,
                                     fileIndex,

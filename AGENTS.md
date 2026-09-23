@@ -1265,8 +1265,15 @@ deployed/getestet.
   Request-Reihenfolge ist FiveMs eigene Resource-Startreihenfolge und damit Abhängigkeitsreihenfolge;
   genau die zu erhalten ist der Grund, warum ein abhängiges Script nicht mehr vor seinem Framework-
   Core laufen kann. Ein abgelaufenes Delivery-Deadline setzt `deadlineExpired` und gibt die Queue
-  frei, damit ein stummer Client den Worker nicht dauerhaft blockiert. Der kleine installierte Client-Bootstrap fragt ausschließlich den zentralen
-  Broker in Wails ab; dieser liest und cached die manifest-deklarierten Lua-Dateien serverseitig.
+  frei, damit ein stummer Client den Worker nicht dauerhaft blockiert. Die Client-Seite des
+  Protokolls (Broker-Requests, Chunk-Validierung und -ACKs, Prüfsummen, Delivery-Token-Bootstrap,
+  alle Deadlines) läuft seit 2026-09-23 einmal zentral im Block „Auto Clientloader transfer“ in
+  `client.lua`; der Server sendet dafür an feste Event-Namen mit der Zielresource als erstem
+  Argument. Der installierte Stub in jeder Zielresource holt sich nur noch per
+  `exports.Wails:ClientLoaderPoll()` seine eigene fertige Payload (Wails prüft `GetInvokingResource`
+  und den `wails_auto_clientloader`-Marker, eine Resource bekommt nie fremden Code), führt sie aus
+  und meldet `ClientLoaderDone()`. Pull statt Push, weil `TriggerEvent` in `client.lua` bewusst
+  versiegelt ist. Der zentrale Broker liest und cached die manifest-deklarierten Lua-Dateien serverseitig.
   Payloads werden erst nach offenem Protection-Gate und gültiger Wails-Session geliefert.
   Chunk-Prüfsummen werden am privaten, unveränderlichen Datei-Snapshot geteilt und nur beim ersten
   Senden berechnet, nicht erneut pro Spieler oder Wiederholung. Resource-Start/-Stop verwerfen
@@ -2286,11 +2293,14 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
   ausführbares `node_modules` neben `ingress.js`; die MIT-Attribution bleibt separat in
   `THIRD-PARTY-NOTICES.txt` erhalten. `npm run build:resource:dev` bündelt denselben Runtime-Code,
   lässt ihn aber bewusst unobfuskiert.
-- `stuff/clientloader/clientloader.lua` bleibt absichtlich als kleiner lesbarer Bootstrap außerhalb
-  von Luraph und wird bytegleich ins Artefakt kopiert. Eine pro Zielresource vervielfachte Luraph-VM
-  kann bereits den ersten Broker-Request verzögern oder komplett verschlucken und dadurch
-  `Awaiting scripts` verursachen. Security- und Payload-Logik liegt zentral in `server.lua`, nicht
-  im Bootstrap. Panel und Release-API verwenden deshalb dieselbe Obfuskationsregel: Nur
+- `stuff/clientloader/clientloader.lua` bleibt absichtlich außerhalb von Luraph und wird bytegleich
+  ins Artefakt kopiert. Eine pro Zielresource vervielfachte Luraph-VM kann bereits den ersten
+  Broker-Request verzögern oder komplett verschlucken und dadurch `Awaiting scripts` verursachen.
+  **Owner-Vorgabe (2026-09-23): unser Code darf dort nicht offenliegen.** Deshalb enthält der Stub
+  kein Protokoll mehr — keine Server-Events, keine Tokens, keine Prüfsummen, keine
+  Protokoll-Kommentare (`test-shared-installer.mjs`/`test-resource-artifact.mjs` pinnen das); die
+  Logik steht im obfuskierten `client.lua` bzw. `server.lua`. Wer dem Stub wieder Logik gibt,
+  verletzt diese Vorgabe. Panel und Release-API verwenden deshalb dieselbe Obfuskationsregel: Nur
   `fxmanifest.lua` und der exakte Pfad `stuff/clientloader/clientloader.lua` sind ausgenommen;
   alle anderen Lua-Dateien brauchen weiterhin den erkannten Luraph-Output.
 - Der Boot-Updater aktiviert ein signiertes Bundle in zwei Phasen: exakte Snapshots der aktiven

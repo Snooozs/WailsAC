@@ -44,23 +44,13 @@ const serverLua = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server"
 luaparse.parse(sharedLua, { luaVersion: "5.3" });
 luaparse.parse(clientloaderLua, { luaVersion: "5.3" });
 assert.match(clientloaderLua, /if IsDuplicityVersion\(\) then return end/);
-assert.match(clientloaderLua, /local requestEvent = '__wails_clientloader:request'/);
-assert.match(clientloaderLua, /local timeoutMs = 80000/);
-assert.match(clientloaderLua, /local maxPayloadBytes = 200 \* 1024 \* 1024/);
-assert.match(clientloaderLua, /local chunkBytes = 64 \* 1024/);
-assert.match(clientloaderLua, /payload-chunk:/);
-assert.match(clientloaderLua, /chunkAckEvent/);
-assert.match(clientloaderLua, /local lastProgressAt = nil/);
-assert.match(clientloaderLua,
-  /type\(lastProgressAt\) == 'number' and GetGameTimer\(\) - lastProgressAt >= timeoutMs/,
-  "the tiny client bootstrap must not expire before the authenticated server starts delivery");
-assert.match(clientloaderLua, /TriggerServerEvent\(requestEvent, resourceName\)/);
-assert.match(clientloaderLua, /TriggerServerEvent\(successEvent, resourceName, deliveryToken\)/);
-assert.match(clientloaderLua, /TriggerServerEvent\(bootstrapEvent, resourceName, deliveryToken\)/);
-assert.match(clientloaderLua, /acknowledgedBootstrapToken ~= deliveryToken/);
-assert.match(clientloaderLua, /bootstrap_timeout/);
-assert.match(clientloaderLua, /if loaded or loading or failed/);
-assert.doesNotMatch(clientloaderLua, /GetNumResourceMetadata|DropPlayer|exports\.Wails|\bLPH_[A-Z_]+\b/);
+// The stub is shipped readable in every managed resource, so it carries no protocol at all: it only
+// pulls its own finished payload from Wails' exports and runs it.
+assert.match(clientloaderLua, /exports\.Wails:ClientLoaderPoll\(\)/);
+assert.match(clientloaderLua, /exports\.Wails:ClientLoaderDone\(\)/);
+assert.match(clientloaderLua, /GetInvokingResource\(\) == 'Wails'/);
+assert.doesNotMatch(clientloaderLua, /TriggerServerEvent|RegisterNetEvent|__wails_clientloader|deliveryToken|checksum|hash/i);
+assert.doesNotMatch(clientloaderLua, /GetNumResourceMetadata|DropPlayer|\bLPH_[A-Z_]+\b/);
 assert.doesNotMatch(clientloaderLua, /Ban|reportDetection|QuitGame/i);
 assert.match(sharedLua, /SetVehicleFixed/);
 assert.match(sharedLua, /ObserveInstalledAction/);
@@ -604,138 +594,147 @@ const rpcProjectionResults = runLuaVector(`
 `, 1);
 assert.deepEqual(rpcProjectionResults, [3360]);
 
-const clientloaderRuntimeResults = runLuaVector(`
-  local handlers, threads = {}, {}
-  local timer, requests, bootstraps, successes, failures = 0, 0, 0, 0, 0
-  local payloadCode = "clientloaderTestExecuted = (clientloaderTestExecuted or 0) + 1\\n"
-  local function payloadHash(value)
-    local hash = 5381
-    for index = 1, #value do
-      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
-    end
-    return hash
-  end
-  function IsDuplicityVersion() return false end
-  function GetCurrentResourceName() return 'generic' end
-  function GetInvokingResource() return nil end
-  function GetGameTimer() return timer end
-  function Wait(milliseconds) timer = timer + milliseconds end
-  function RegisterNetEvent(_) end
-  function AddEventHandler(name, callback) handlers[name] = callback end
-  function CreateThread(callback) threads[#threads + 1] = callback end
-  function print(_) end
-  source = 0
-  function TriggerServerEvent(name, first, second)
-    if name == '__wails_clientloader:request' then
-      requests = requests + 1
-      source = 65535
-      handlers['__wails_clientloader:payload:generic']({{
-        fileName = 'client/main.lua',
-        fileCode = payloadCode,
-        checksum = payloadHash(payloadCode),
-      }}, '0123456789abcdef0123456789abcdef')
-      source = 0
-    elseif name == '__wails_clientloader:bootstrap' then
-      bootstraps = bootstraps + 1
-      source = 65535
-      handlers['__wails_clientloader:bootstrap-ack'](
-        first,
-        second
-      )
-      source = 0
-    elseif name == '__wails_clientloader:success' then
-      successes = successes + 1
-      source = 65535
-      handlers['__wails_clientloader:payload:generic']({{
-        fileName = 'client/main.lua',
-        fileCode = payloadCode,
-        checksum = payloadHash(payloadCode),
-      }}, second)
-      source = 0
-    elseif name == '__wails_clientloader:failure' then
-      failures = failures + 1
-    end
-  end
-  ${clientloaderLua}
-  assert(#threads == 1)
-  threads[1]()
-  return requests, bootstraps, successes, failures, clientloaderTestExecuted or 0
-`, 5);
-assert.deepEqual(
-  clientloaderRuntimeResults,
-  [1, 1, 1, 0, 1],
-  "the tiny client bootstrap must request, ACK, execute exactly once, and report success",
+// The Auto Clientloader protocol runs in Wails' client chunk; the stub in each target resource only
+// pulls and runs its payload. Run BOTH shipped halves together in one real Lua VM against a
+// simulated broker: out-of-order and duplicate chunks, bootstrap handshake, exactly-once execution,
+// success report, and that a resource only ever gets its own payload.
+const clientloaderTransferBlock = clientLua.slice(
+  clientLua.indexOf("-- Auto Clientloader transfer (Beta)."),
+  clientLua.indexOf("-- [4/4] Native value watcher"),
 );
+assert.ok(clientloaderTransferBlock.length > 1000, "the client-side clientloader block must be locatable");
 
-const clientloaderChunkRuntimeResults = runLuaVector(`
-  local handlers, threads = {}, {}
-  local timer, requests, chunkAcks, bootstraps, successes, failures = 0, 0, 0, 0, 0, 0
+const clientloaderRuntime = (scenario) => runLuaVector(`
+  local scenario = '${scenario}'
+  local timer, invoking, stubInvoking = 0, nil, nil
+  local wailsHandlers, wailsExports, coroutines = {}, {}, {}
+  local counts = { requests = 0, chunkAcks = 0, bootstraps = 0, successes = 0, failures = 0 }
+  local failureReason = ''
+  local managed = { generic = true }
   local payloadCode = '--' .. string.rep('x', 70000)
-    .. '\\nclientloaderChunkExecuted = (clientloaderChunkExecuted or 0) + 1\\n'
-  local deliveryToken = 'abcdef0123456789abcdef0123456789'
-  local function payloadHash(value)
+    .. '\\nclientloaderExecuted = (clientloaderExecuted or 0) + 1\\n'
+  local token = 'abcdef0123456789abcdef0123456789'
+  local function djb2(value)
     local hash = 5381
-    for index = 1, #value do
-      hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF
-    end
+    for index = 1, #value do hash = ((hash * 33) + string.byte(value, index)) % 0xFFFFFFFF end
     return hash
   end
-  function IsDuplicityVersion() return false end
-  function GetCurrentResourceName() return 'chunked' end
-  function GetInvokingResource() return nil end
-  function GetGameTimer() return timer end
-  function Wait(milliseconds) timer = timer + milliseconds end
-  function RegisterNetEvent(_) end
-  function AddEventHandler(name, callback) handlers[name] = callback end
-  function CreateThread(callback) threads[#threads + 1] = callback end
-  function print(_) end
-  source = 0
-  local function deliverChunk(chunkIndex)
+
+  -- Wails client chunk environment (only what the transfer block touches).
+  local LPH_NO_VIRTUALIZE = function(fn) return fn end
+  local Trusted = {
+    type = type, pairs = pairs, pcall = pcall, tostring = tostring,
+    string = string, table = table, math = math,
+    Citizen = { Wait = function(ms) coroutine.yield(ms) end },
+    registerInstalledActionExport = function(name, fn) wailsExports[name] = fn end,
+  }
+  local protectedDynamicFunctions = {
+    GetInvokingResource = function() return invoking end,
+    GetResourceMetadata = function(resource, key)
+      return key == 'wails_auto_clientloader' and managed[resource] and '1' or nil
+    end,
+  }
+  local function readClientTimer() return timer end
+  local function internalRegisterNetEvent() end
+  local function internalAddEventHandler(name, callback) wailsHandlers[name] = callback end
+  local threadRuntime = { create = function(fn) coroutines[#coroutines + 1] = coroutine.create(fn) end }
+  local function deliverChunk(resource, chunkIndex)
     local chunkData = payloadCode:sub((chunkIndex - 1) * 65536 + 1, chunkIndex * 65536)
-    source = 65535
-    handlers['__wails_clientloader:payload-chunk:chunked'](
-      deliveryToken,
-      1,
-      1,
-      'client/main.lua',
-      payloadHash(payloadCode),
-      chunkIndex,
-      2,
-      chunkData,
-      payloadHash(chunkData)
-    )
-    source = 0
+    wailsHandlers['__wails_clientloader:payload-chunk'](resource, token, 1, 1, 'client/main.lua',
+      djb2(payloadCode), chunkIndex, 2, chunkData, djb2(chunkData))
   end
-  function TriggerServerEvent(name, first, second)
+  local function trustedTriggerServerEvent(name, resource, second)
     if name == '__wails_clientloader:request' then
-      requests = requests + 1
-      deliverChunk(2)
-      deliverChunk(2)
-      deliverChunk(1)
+      counts.requests = counts.requests + 1
+      wailsHandlers['__wails_clientloader:status'](resource, token)
+      if counts.requests == 1 then
+        deliverChunk(resource, 2); deliverChunk(resource, 2); deliverChunk(resource, 1)
+      end
     elseif name == '__wails_clientloader:chunk-ack' then
-      chunkAcks = chunkAcks + 1
+      counts.chunkAcks = counts.chunkAcks + 1
     elseif name == '__wails_clientloader:bootstrap' then
-      bootstraps = bootstraps + 1
-      source = 65535
-      handlers['__wails_clientloader:bootstrap-ack'](first, second)
-      source = 0
+      counts.bootstraps = counts.bootstraps + 1
+      assert(second == token)
+      if scenario ~= 'no-bootstrap-ack' then
+        wailsHandlers['__wails_clientloader:bootstrap-ack'](resource, second)
+      end
     elseif name == '__wails_clientloader:success' then
-      successes = successes + 1
+      counts.successes = counts.successes + 1
+      assert(resource == 'generic' and second == token)
     elseif name == '__wails_clientloader:failure' then
-      failures = failures + 1
+      counts.failures = counts.failures + 1
+      failureReason = second
     end
   end
-  ${clientloaderLua}
-  assert(#threads == 1)
-  threads[1]()
-  return requests, chunkAcks, bootstraps, successes, failures,
-    clientloaderChunkExecuted or 0
-`, 6);
+
+  ${clientloaderTransferBlock}
+
+  -- Target resource environment: the shipped stub, with exports resolving through the invoker.
+  do
+    local stubHandlers = {}
+    local stubEnv = setmetatable({
+      IsDuplicityVersion = function() return false end,
+      GetCurrentResourceName = function() return 'generic' end,
+      GetInvokingResource = function() return stubInvoking end,
+      AddEventHandler = function(name, callback) stubHandlers[name] = callback end,
+      CreateThread = function(fn) coroutines[#coroutines + 1] = coroutine.create(fn) end,
+      Wait = function(ms) coroutine.yield(ms) end,
+      print = function() end,
+      TriggerEvent = function(name)
+        if name == '__cfx_internal:wails:installed-runtime-probe' then
+          stubInvoking = 'Wails'
+          stubHandlers['__cfx_internal:wails:installed-runtime-ready']()
+          stubInvoking = nil
+        end
+      end,
+      exports = { Wails = setmetatable({}, { __index = function(_, exportName)
+        return function(_, ...)
+          invoking = 'generic'
+          local result = wailsExports[exportName](...)
+          invoking = nil
+          return result
+        end
+      end }) },
+    }, { __index = _G })
+    assert(load(${JSON.stringify(clientloaderLua)}, '@clientloader.lua', 't', stubEnv))()
+  end
+
+  -- An unmanaged resource must never be served, and must not create transfer state.
+  invoking = 'intruder'
+  assert(wailsExports.ClientLoaderPoll() == 'failed')
+  invoking = nil
+
+  for _ = 1, 400 do
+    local alive = false
+    for index = 1, #coroutines do
+      local thread = coroutines[index]
+      if coroutine.status(thread) ~= 'dead' then
+        alive = true
+        local ok, err = coroutine.resume(thread)
+        assert(ok, err)
+      end
+    end
+    timer = timer + 100
+    if not alive then break end
+  end
+  return counts.requests, counts.chunkAcks, counts.bootstraps, counts.successes, counts.failures,
+    clientloaderExecuted or 0, failureReason
+`, 7);
+
 assert.deepEqual(
-  clientloaderChunkRuntimeResults,
-  [1, 3, 1, 1, 0, 1],
-  "out-of-order and duplicate chunks must be acknowledged, reassembled and executed exactly once",
+  clientloaderRuntime("happy"),
+  [1, 3, 1, 1, 0, 1, ""],
+  "out-of-order and duplicate chunks must be acknowledged, reassembled, bootstrapped and executed exactly once",
 );
+{
+  const [, , bootstraps, successes, failures, executed, reason] = clientloaderRuntime("no-bootstrap-ack");
+  assert.ok(bootstraps > 1, "the bootstrap must be retried while no ACK arrives");
+  assert.deepEqual(
+    [successes, failures, executed, reason],
+    [0, 1, 0, "bootstrap_timeout"],
+    "a missing bootstrap ACK must fail the delivery without ever running the payload",
+  );
+}
 
 const autoBootstrapStart = serverLua.indexOf(
   "function WailsSessionSecurityPrivate.isAutoClientLoaderResource",

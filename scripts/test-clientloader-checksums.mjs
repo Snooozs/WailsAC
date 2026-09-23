@@ -75,13 +75,13 @@ local function Wait(ms)
   end
   coroutine.yield(ms)
 end
-local function TriggerClientEvent(event, id, token, fileCount, fileIndex, fileName,
+local function TriggerClientEvent(event, id, resource, token, fileCount, fileIndex, fileName,
   fileChecksum, chunkIndex, chunkCount, data, chunkChecksum)
   sends = sends + 1
   local state = broker.players[id]
   local delivery = state.delivered.fixture
   local entry = delivery.prepared.files[fileIndex]
-  assert(event == '__wails_clientloader:payload-chunk:fixture' and token == 'token-' .. id)
+  assert(event == '__wails_clientloader:payload-chunk' and resource == 'fixture' and token == 'token-' .. id)
   assert(fileCount == #filenames and fileName == entry.fileName and fileChecksum == entry.checksum)
   assert(chunkCount == private.autoClientLoaderFileChunkCount(entry.fileCode))
   assert(data == entry.fileCode:sub((chunkIndex - 1) * chunkBytes + 1, chunkIndex * chunkBytes))
@@ -198,14 +198,14 @@ for _, phase in ipairs({ 'chunk', 'resend', 'execution' }) do
   ${lifecycle}
   local activeToken
   local function TriggerClientEvent(...)
-    assert(select('#', ...) == 11, 'cache fields must never enter the wire payload')
-    local event, id, token, fileCount, fileIndex, fileName,
+    assert(select('#', ...) == 12, 'cache fields must never enter the wire payload')
+    local event, id, targetResource, token, fileCount, fileIndex, fileName,
       fileChecksum, chunkIndex, chunkCount, data, chunkChecksum = ...
     assert(not restarted or token ~= 'old', 'invalidated delivery sent another chunk: ' .. phase)
     local delivery = deliveries[token]
     local resource = token == 'other' and 'other' or 'fixture'
     local entry = delivery.prepared.files[fileIndex]
-    assert(event == '__wails_clientloader:payload-chunk:' .. resource and id == 1)
+    assert(event == '__wails_clientloader:payload-chunk' and targetResource == resource and id == 1)
     assert(fileCount == #delivery.prepared.files and fileName == entry.fileName)
     assert(fileChecksum == entry.checksum and chunkChecksum == checksum(data))
     assert(chunkCount == private.autoClientLoaderFileChunkCount(entry.fileCode))

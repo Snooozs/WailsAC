@@ -10920,6 +10920,296 @@ do
     end)
 end
 
+-- Auto Clientloader transfer (Beta). Each managed target resource carries only a readable stub
+-- (stuff/clientloader/clientloader.lua) that pulls its finished Lua from the two exports below and
+-- runs it in its own resource. Everything else - broker requests, chunk validation and ACKs,
+-- checksums, the delivery-token bootstrap handshake and all deadlines - happens here, inside the
+-- obfuscated chunk, once for all resources. server.lua's broker is unchanged apart from sending to
+-- fixed event names with the target resource as the first argument. Nothing here is detection
+-- logic, and nothing here executes payload code: that stays in the target resource.
+-- One table behind one local, because of the 200-active-locals ceiling (AGENTS.md trap 1).
+do
+    local CL = {
+        requestEvent = '__wails_clientloader:request',
+        statusEvent = '__wails_clientloader:status',
+        chunkEvent = '__wails_clientloader:payload-chunk',
+        chunkAckEvent = '__wails_clientloader:chunk-ack',
+        bootstrapEvent = '__wails_clientloader:bootstrap',
+        bootstrapAckEvent = '__wails_clientloader:bootstrap-ack',
+        failureEvent = '__wails_clientloader:failure',
+        successEvent = '__wails_clientloader:success',
+        timeoutMs = 80000,
+        bootstrapTimeoutMs = 5000,
+        runTimeoutMs = 60000,
+        maxFiles = 1024,
+        maxPayloadBytes = 200 * 1024 * 1024,
+        chunkBytes = 64 * 1024,
+        maxChunksPerFile = 4096,
+        resources = {},
+    }
+
+    -- djb2, identical to server.lua's autoClientLoaderHash. A per-byte loop over every 64 KiB chunk:
+    -- no secret and no detection semantics, the same criterion as the Poly1305 helpers, so it is
+    -- kept out of the VM (AGENTS.md trap 3) rather than paying the per-instruction dispatch.
+    CL.hash = LPH_NO_VIRTUALIZE(function(value)
+        local hash = 5381
+        local byte = Trusted.string.byte
+        for index = 1, #value do
+            hash = ((hash * 33) + byte(value, index)) % 0xFFFFFFFF
+        end
+        return hash
+    end)
+
+    function CL.validResourceName(value)
+        return Trusted.type(value) == 'string' and #value >= 1 and #value <= 128
+            and Trusted.string.find(value, '[^%w_.%-]') == nil
+    end
+
+    function CL.validToken(value)
+        return Trusted.type(value) == 'string' and #value >= 16 and #value <= 160
+    end
+
+    function CL.integer(value)
+        return Trusted.type(value) == 'number' and value == Trusted.math.floor(value)
+    end
+
+    function CL.safePath(value)
+        if Trusted.type(value) ~= 'string' or #value < 1 or #value > 1024
+            or Trusted.string.find(value, '[%z\r\n]') ~= nil
+            or Trusted.string.sub(value, 1, 1) == '@' or Trusted.string.sub(value, 1, 1) == '/'
+            or Trusted.string.match(value, '^%a:[/\\]') ~= nil
+        then
+            return false
+        end
+        local normalized = Trusted.string.gsub(value, '\\', '/')
+        if Trusted.string.find('/' .. normalized .. '/', '/../', 1, true) then return false end
+        return Trusted.string.sub(Trusted.string.lower(normalized), -4) == '.lua'
+    end
+
+    function CL.send(eventName, ...)
+        Trusted.pcall(trustedTriggerServerEvent, eventName, ...)
+    end
+
+    function CL.fail(resource, state, reason, fileName)
+        if state.phase == 'failed' or state.phase == 'finished' then return end
+        state.phase = 'failed'
+        state.files = nil
+        state.transfer = nil
+        CL.send(CL.failureEvent, resource, Trusted.tostring(reason or 'unknown'),
+            Trusted.tostring(fileName or '?'))
+    end
+
+    -- The invoking resource is the only identity a stub has. It must be a managed Auto Clientloader
+    -- resource, and it only ever receives its own payload.
+    function CL.invokingManagedResource()
+        local ok, invoking = Trusted.pcall(protectedDynamicFunctions.GetInvokingResource)
+        if not ok or not CL.validResourceName(invoking) or invoking == 'Wails' then return nil end
+        local markerOk, marker = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceMetadata,
+            invoking,
+            'wails_auto_clientloader',
+            0
+        )
+        if not markerOk or marker ~= '1' then return nil end
+        return invoking
+    end
+
+    function CL.currentState(resource, token)
+        local state = CL.resources[resource]
+        if Trusted.type(state) ~= 'table' then return nil end
+        if token ~= nil and state.token ~= nil and state.token ~= token then return nil end
+        return state
+    end
+
+    function CL.onChunk(resource, deliveryToken, fileCount, fileIndex, fileName, fileChecksum,
+        chunkIndex, chunkCount, chunkData, chunkChecksum)
+        local state = CL.resources[resource]
+        if Trusted.type(state) ~= 'table' or state.phase ~= 'requesting' then return end
+        if not CL.validToken(deliveryToken)
+            or not CL.integer(fileCount) or fileCount < 1 or fileCount > CL.maxFiles
+            or not CL.integer(fileIndex) or fileIndex < 1 or fileIndex > fileCount
+            or not CL.safePath(fileName)
+            or Trusted.type(fileChecksum) ~= 'number'
+            or not CL.integer(chunkIndex) or not CL.integer(chunkCount)
+            or chunkIndex < 1 or chunkCount < 1 or chunkIndex > chunkCount
+            or chunkCount > CL.maxChunksPerFile
+            or Trusted.type(chunkData) ~= 'string' or #chunkData > CL.chunkBytes
+            or (chunkIndex < chunkCount and #chunkData ~= CL.chunkBytes)
+            or Trusted.type(chunkChecksum) ~= 'number' or CL.hash(chunkData) ~= chunkChecksum
+        then
+            CL.fail(resource, state, 'invalid_chunk', fileName)
+            return
+        end
+
+        local transfer = state.transfer
+        if transfer == nil then
+            transfer = { token = deliveryToken, fileCount = fileCount, files = {}, completedFiles = 0,
+                totalBytes = 0 }
+            state.transfer = transfer
+        elseif transfer.token ~= deliveryToken or transfer.fileCount ~= fileCount then
+            CL.fail(resource, state, 'chunk_conflict', fileName)
+            return
+        end
+
+        local file = transfer.files[fileIndex]
+        if file == nil then
+            file = { fileName = fileName, checksum = fileChecksum, chunkCount = chunkCount, chunks = {},
+                received = 0 }
+            transfer.files[fileIndex] = file
+            transfer.totalBytes = transfer.totalBytes + #fileName + 64
+        elseif file.fileName ~= fileName or file.checksum ~= fileChecksum or file.chunkCount ~= chunkCount then
+            CL.fail(resource, state, 'chunk_conflict', fileName)
+            return
+        end
+
+        state.lastProgressAt = readClientTimer()
+        if file.code ~= nil or file.chunks[chunkIndex] ~= nil then
+            if file.code == nil and file.chunks[chunkIndex] ~= chunkData then
+                CL.fail(resource, state, 'chunk_conflict', fileName)
+                return
+            end
+            CL.send(CL.chunkAckEvent, resource, deliveryToken, fileIndex, chunkIndex)
+            return
+        end
+
+        transfer.totalBytes = transfer.totalBytes + #chunkData
+        if transfer.totalBytes > CL.maxPayloadBytes then
+            CL.fail(resource, state, 'payload_too_large', fileName)
+            return
+        end
+        file.chunks[chunkIndex] = chunkData
+        file.received = file.received + 1
+        CL.send(CL.chunkAckEvent, resource, deliveryToken, fileIndex, chunkIndex)
+
+        if file.received == file.chunkCount then
+            local code = Trusted.table.concat(file.chunks)
+            if CL.hash(code) ~= file.checksum then
+                CL.fail(resource, state, 'integrity_failed', fileName)
+                return
+            end
+            file.code = code
+            file.chunks = nil
+            transfer.completedFiles = transfer.completedFiles + 1
+        end
+        if transfer.completedFiles ~= transfer.fileCount then return end
+
+        local files = {}
+        for index = 1, transfer.fileCount do
+            local completed = transfer.files[index]
+            if completed == nil or Trusted.type(completed.code) ~= 'string' then
+                CL.fail(resource, state, 'missing_chunk', resource)
+                return
+            end
+            files[index] = { name = completed.fileName, code = completed.code }
+        end
+        state.transfer = nil
+        state.files = files
+        state.token = deliveryToken
+        state.phase = 'bootstrapping'
+        state.phaseStartedAt = readClientTimer()
+        state.nextSendAt = 0
+    end
+
+    internalRegisterNetEvent(CL.statusEvent)
+    internalAddEventHandler(CL.statusEvent, function(resource, deliveryToken)
+        local state = CL.resources[resource]
+        if Trusted.type(state) ~= 'table' or state.phase ~= 'requesting' or not CL.validToken(deliveryToken) then
+            return
+        end
+        state.acknowledged = true
+        state.lastProgressAt = readClientTimer()
+    end)
+
+    internalRegisterNetEvent(CL.chunkEvent)
+    internalAddEventHandler(CL.chunkEvent, CL.onChunk)
+
+    internalRegisterNetEvent(CL.bootstrapAckEvent)
+    internalAddEventHandler(CL.bootstrapAckEvent, function(resource, deliveryToken)
+        local state = CL.resources[resource]
+        if Trusted.type(state) ~= 'table' or state.phase ~= 'bootstrapping'
+            or not CL.validToken(deliveryToken) or deliveryToken ~= state.token
+        then
+            return
+        end
+        state.phase = 'ready'
+        state.phaseStartedAt = readClientTimer()
+    end)
+
+    -- A restarted resource starts a fresh delivery; server.lua ends the old one on its side.
+    internalAddEventHandler('onClientResourceStop', function(resource)
+        if Trusted.type(resource) == 'string' then CL.resources[resource] = nil end
+    end)
+
+    if Trusted.registerInstalledActionExport then
+        -- Returns nil while the payload is not ready yet, the file list exactly once, or 'failed'.
+        -- Only mutates state; every network send happens on the worker below.
+        Trusted.pcall(Trusted.registerInstalledActionExport, 'ClientLoaderPoll', function()
+            local resource = CL.invokingManagedResource()
+            if not resource then return 'failed' end
+            local state = CL.resources[resource]
+            if Trusted.type(state) ~= 'table' then
+                local now = readClientTimer()
+                CL.resources[resource] = { phase = 'requesting', lastProgressAt = now, nextSendAt = 0 }
+                return nil
+            end
+            if state.phase == 'failed' or state.phase == 'finished' then return 'failed' end
+            if state.phase ~= 'ready' then return nil end
+            local files = state.files
+            state.files = nil
+            state.phase = 'running'
+            state.phaseStartedAt = readClientTimer()
+            return files
+        end)
+
+        Trusted.pcall(Trusted.registerInstalledActionExport, 'ClientLoaderDone', function()
+            local resource = CL.invokingManagedResource()
+            local state = resource and CL.resources[resource] or nil
+            if Trusted.type(state) == 'table' and state.phase == 'running' then state.phase = 'done' end
+        end)
+    end
+
+    threadRuntime.create(function()
+        while true do
+            local active = false
+            local now = readClientTimer()
+            for resource, state in Trusted.pairs(CL.resources) do
+                local phase = state.phase
+                if phase == 'requesting' then
+                    active = true
+                    if now - state.lastProgressAt >= CL.timeoutMs then
+                        CL.fail(resource, state, 'initialization_timeout', resource)
+                    elseif now >= state.nextSendAt then
+                        -- Once the broker knows this resource the request is only a safety net
+                        -- against a lost status event; repeating it every second per resource would
+                        -- flood the server on a large base. Scheduled BEFORE the send: a transfer
+                        -- that completes during it moves to the bootstrap phase, whose own schedule
+                        -- this must not overwrite.
+                        state.nextSendAt = now + (state.acknowledged and 15000 or 1000)
+                        CL.send(CL.requestEvent, resource)
+                    end
+                elseif phase == 'bootstrapping' then
+                    active = true
+                    if now - state.phaseStartedAt >= CL.bootstrapTimeoutMs then
+                        CL.fail(resource, state, 'bootstrap_timeout', resource)
+                    elseif now >= state.nextSendAt then
+                        CL.send(CL.bootstrapEvent, resource, state.token)
+                        state.nextSendAt = now + 100
+                    end
+                elseif phase == 'ready' or phase == 'running' then
+                    active = true
+                    if now - state.phaseStartedAt >= CL.runTimeoutMs then
+                        CL.fail(resource, state, 'stub_timeout', resource)
+                    end
+                elseif phase == 'done' then
+                    state.phase = 'finished'
+                    CL.send(CL.successEvent, resource, state.token)
+                end
+            end
+            Trusted.Citizen.Wait(active and 100 or 1000)
+        end
+    end)
+end
+
 -- ----------------------------------------------------------------------------
 -- [4/4] Native value watcher — Panel-triggered, admin/dev-only diagnostic tool.
 --
