@@ -54,6 +54,14 @@ class NvidiaClient {
       : `HTTP_${status}`;
   }
 
+  // Any OpenAI-compatible endpoint works (the NVIDIA_* env names are legacy); Gemini rejects
+  // chat_template_kwargs with HTTP 400, NVIDIA does not understand reasoning_effort.
+  thinkingParams() {
+    return /(^|\.)nvidia\.com$/.test(new URL(this.config.baseUrl).hostname)
+      ? { chat_template_kwargs: { enable_thinking: false, force_nonempty_content: true } }
+      : { reasoning_effort: "minimal" };
+  }
+
   async requestCompletion(messages, tools) {
     let response;
     try {
@@ -71,10 +79,7 @@ class NvidiaClient {
           temperature: 1,
           top_p: 0.95,
           max_tokens: this.config.maxTokens,
-          chat_template_kwargs: {
-            enable_thinking: false,
-            force_nonempty_content: true,
-          },
+          ...this.thinkingParams(),
           stream: false,
         }),
         signal: AbortSignal.timeout(this.config.timeoutMs),
@@ -83,7 +88,8 @@ class NvidiaClient {
       const timedOut = error?.name === "AbortError" || error?.name === "TimeoutError";
       throw new NvidiaApiError(
         timedOut ? "NVIDIA support request timed out." : "NVIDIA support could not be reached.",
-        { code: timedOut ? "timeout" : "network_error", retryable: true },
+        // A timed-out request already burned the whole timeout; retrying multiplies the user's wait.
+        { code: timedOut ? "timeout" : "network_error", retryable: !timedOut },
       );
     }
 

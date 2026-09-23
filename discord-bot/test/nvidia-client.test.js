@@ -17,6 +17,23 @@ function config() {
   };
 }
 
+test("Non-NVIDIA OpenAI-compatible endpoints get reasoning_effort instead of chat_template_kwargs", async () => {
+  let body;
+  const client = new NvidiaClient(
+    { ...config(), baseUrl: "https://generativelanguage.googleapis.com/v1beta/openai", model: "gemini-3.6-flash" },
+    async (url, options) => {
+      assert.equal(url, "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions");
+      body = JSON.parse(options.body);
+      return { ok: true, json: async () => ({ choices: [{ message: { role: "assistant", content: "Hello" } }] }) };
+    },
+  );
+  await client.chat([{ role: "user", content: "Hello" }], []);
+
+  assert.equal(body.model, "gemini-3.6-flash");
+  assert.equal(body.reasoning_effort, "minimal");
+  assert.equal(Object.hasOwn(body, "chat_template_kwargs"), false);
+});
+
 test("NVIDIA requests use the fixed OpenAI-compatible endpoint and tool schema", async () => {
   let request;
   const fetchImpl = async (url, options) => {
@@ -109,6 +126,22 @@ test("transient NVIDIA network failures retry with exponential backoff", async (
 
 test("NVIDIA retry exhaustion reports a safe machine-readable cause and attempt count", async () => {
   const client = new NvidiaClient(config(), async () => {
+    throw new TypeError("fetch failed with secret socket details");
+  }, async () => undefined);
+
+  await assert.rejects(
+    () => client.chat([{ role: "user", content: "Help" }], []),
+    (error) => error instanceof NvidiaApiError
+      && error.code === "network_error"
+      && error.attempts === 3
+      && error.message === "NVIDIA support could not be reached.",
+  );
+});
+
+test("NVIDIA timeouts fail after a single attempt instead of multiplying the wait", async () => {
+  let calls = 0;
+  const client = new NvidiaClient(config(), async () => {
+    calls += 1;
     const error = new Error("request expired");
     error.name = "TimeoutError";
     throw error;
@@ -118,9 +151,10 @@ test("NVIDIA retry exhaustion reports a safe machine-readable cause and attempt 
     () => client.chat([{ role: "user", content: "Help" }], []),
     (error) => error instanceof NvidiaApiError
       && error.code === "timeout"
-      && error.attempts === 3
+      && error.attempts === 1
       && error.message === "NVIDIA support request timed out.",
   );
+  assert.equal(calls, 1);
 });
 
 test("NVIDIA rate limits honor Retry-After before retrying", async () => {
