@@ -11212,7 +11212,12 @@ assert.match(
 );
 assert.doesNotMatch(client, /waitForNoClipActivation/);
 assert.match(client, /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\(950, 1050\)\)/);
-assert.match(client, /waitForGameplayDetection\('luaMenu', Trusted\.math\.random\(8500, 11500\)\)/);
+// Before admission luaMenu only cycles (1s, no check) so the gameplay pulse cannot hold a join.
+assert.match(
+  client,
+  /waitForGameplayDetection\(\s*'luaMenu',\s*trustedSessionState\.sessionAdmittedAt == 0 and 1000 or Trusted\.math\.random\(8500, 11500\)\s*\)/,
+);
+assert.match(client, /if trustedSessionState\.sessionAdmittedAt ~= 0 and enabled\('AntiLuaMenu'\) then/);
 assert.match(
   client,
   /waitForGameplayDetection\('executorSampler', Trusted\.math\.random\(1900, 2100\)\)[\s\S]*local active = trustedSessionState\.legacyDetectionPolicy\.NoCarKill == true[\s\S]*commitGameplayDetection\('executorSampler', true\)[\s\S]*if not active then Trusted\.Citizen\.Wait\(9000\) end/,

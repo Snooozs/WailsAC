@@ -70,7 +70,7 @@ for _, validate in ipairs({WailsSessionSecurityPrivate.validateLegacyDetectionPo
   assert(old and #old.LuaMenuWhitelist == 0 and old.VehicleSpeedToleranceKmh == -1)
   assert(old.BlackListedVehicles[1] == input.BlackListedVehicles[1], 'old policy must be retained')
 end
-local trustedSessionState = { legacyDetectionPolicy = {} }
+local trustedSessionState = { legacyDetectionPolicy = {}, sessionAdmittedAt = 1 }
 local suite = { menuTextures = {'commonmenu', 'other_menu'}, states = {} }
 local reports, textureLoaded, baselineAllowed, installedAllowed = 0, 'commonmenu', false, false
 local function enabled(name) return name == 'AntiLuaMenu' end
@@ -84,14 +84,14 @@ Trusted.IsInstalledTextureAllowed = function() return installedAllowed end
 local function sample(list)
   trustedSessionState.legacyDetectionPolicy.LuaMenuWhitelist = list
   local before = reports
-  local cycleOk, cycleError
+  local cycleOk, cycleError = true, nil
   -- client.lua declares this once outside its while-loop (persists across ticks, keyed on policy
   -- table identity); the extraction below starts after that declaration, so this test recreates
   -- it fresh per sample() call instead - exercises the same whitelist-matching semantics without
   -- needing the fixture to replace trustedSessionState.legacyDetectionPolicy's identity on every
   -- sample() the way a real policy push would.
   local luaMenuWhitelistCache = { policy = nil, set = {} }
-  ${extract(client, "            if enabled('AntiLuaMenu') then", "            commitGameplayDetection('luaMenu'")}
+  ${extract(client, "            if trustedSessionState.sessionAdmittedAt ~= 0 and enabled('AntiLuaMenu') then", "            commitGameplayDetection('luaMenu'")}
   assert(cycleOk, cycleError)
   return reports - before
 end
@@ -103,6 +103,8 @@ textureLoaded = 'commonmenu'; assert(sample({'commonmenu'}) == 0)
 assert(sample({}) == 1, 'removing whitelist entry takes effect immediately')
 baselineAllowed = true; assert(sample({}) == 0)
 baselineAllowed, installedAllowed = false, true; assert(sample({}) == 0)
+installedAllowed = false; assert(sample({}) == 1)
+trustedSessionState.sessionAdmittedAt = 0; assert(sample({}) == 0, 'no texture verdict before admission')
 `;
 const state = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(state);

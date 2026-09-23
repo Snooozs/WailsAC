@@ -870,6 +870,10 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   in die bestehenden Buckets (`livestate` 12/10 s, ingress 20/10 s, `heartbeat` 15/10 s); der
   Zähler-Budget-Check und die Pulse-Stall-Timeouts sind zeitbasiert. `test-wails-security.mjs`
   pinnt die Beziehungen. Nicht auf einem echten FXServer gemessen.
+  Der Gameplay-Puls rückt erst vor, wenn **jeder** Gameplay-Worker einen Zyklus geschafft hat; `luaMenu`
+  (8,5–11,5 s) hielt damit jeden Join ~10 s fest. Vor der Admission zykelt `luaMenu` deshalb jede Sekunde
+  **ohne** Prüfung (Gameplay-Urteile zählen vorher ohnehin nicht), danach unverändert — so bleibt der
+  2-in-25-s-Abstand von `confirm()` erhalten. Ein neuer langsamer Gameplay-Worker braucht dieselbe Behandlung.
 - **NUI-Start ist ein bestätigter Handshake.** `ui.js`s Secure-Transport-Block meldet sich erst nach
   installiertem Browser-Message-Listener über `secure_transport_browser_ready`; Lua puffert die
   Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach

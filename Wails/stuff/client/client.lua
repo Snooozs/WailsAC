@@ -17933,9 +17933,18 @@ end)
         -- O(textures x whitelist) string.lower calls where only the whitelist side ever changes.
         local luaMenuWhitelistCache = { policy = nil, set = {} }
         while true do
-            waitForGameplayDetection('luaMenu', Trusted.math.random(8500, 11500))
+            -- The heartbeat's gameplay pulse advances only once every gameplay worker has cycled,
+            -- and admission waits for that pulse. At 8.5-11.5s this worker alone held every join
+            -- ~10s in spawn isolation. Before admission it therefore only cycles, once a second,
+            -- without checking: gameplay verdicts are ignored until admission anyway
+            -- (reportAndBanPlayer), and skipping keeps the two-sightings-in-25s evidence of
+            -- AntiLuaMenu's confirm() at its normal spacing instead of 1s.
+            waitForGameplayDetection(
+                'luaMenu',
+                trustedSessionState.sessionAdmittedAt == 0 and 1000 or Trusted.math.random(8500, 11500)
+            )
             local cycleOk, cycleError = true, nil
-            if enabled('AntiLuaMenu') then
+            if trustedSessionState.sessionAdmittedAt ~= 0 and enabled('AntiLuaMenu') then
                 cycleOk, cycleError = Trusted.pcall(function()
                     local policy = trustedSessionState.legacyDetectionPolicy
                     if luaMenuWhitelistCache.policy ~= policy then
