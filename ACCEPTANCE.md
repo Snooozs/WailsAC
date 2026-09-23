@@ -1,4 +1,4 @@
-# Wails TODOs
+# Wails – Sicherheits-Ledger & Release-Abnahme
 
 Stand: 2026-08-02. `[x]` bedeutet, dass der Quellcode und die dazugehörigen automatischen
 Regressionstests vorhanden sind. Ein automatischer Test wird nicht als FXServer-Livetest gewertet.

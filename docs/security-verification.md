@@ -41,7 +41,7 @@ a substitute for business authorization.
 ## Required live acceptance
 
 Before describing the event hooks or detections as live-verified, perform the checklist in
-`todos.md` after a complete FXServer restart. Record at least:
+`ACCEPTANCE.md` after a complete FXServer restart. Record at least:
 
 - FXServer artifact and Wails version;
 - SHA-256 hashes of the exact `dist/Wails` files under test;

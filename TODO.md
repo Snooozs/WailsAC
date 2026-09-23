@@ -26,7 +26,7 @@
       (Prod-DB gelesen): Bundles sind bis `0.2.51` registriert und aktiv, `0.2.30`–`0.2.38` stehen
       inaktiv aus einem alten Rollback. Vor jedem Rollout gilt:
       erst Bundle registrieren, dann ausrollen. Davor steht die Release-Candidate-Abnahme
-      (`todos.md`, „Finale Abnahme“). „Rollback“ im Panel ist seit 2026-09-20 ein Roll-forward
+      (`ACCEPTANCE.md`, „Finale Abnahme“). „Rollback“ im Panel ist seit 2026-09-20 ein Roll-forward
       (siehe AGENTS.md): eine schlechte Version wird nie zurückgeschaltet, sondern überholt.
 - [x] Evidence-Clips aus dem lokalen Dateisystem der `ingress-api` in externen Objektspeicher
       auslagern (Serverplatte entlasten) — umgesetzt als Google Drive (`EVIDENCE_BACKEND=drive`,
@@ -173,7 +173,7 @@
       Attribution langsamer ist als die 10s-Gnadenfrist.
 
 - [ ] **Release-Blocker vor dem Verkauf (Review vom 2026-09-20).** Reihenfolge: Abnahmeprotokoll in
-      `todos.md` → `VersionBundle` registrieren → ausrollen. Offen sind die Punkte, die nur der Owner
+      `ACCEPTANCE.md` → `VersionBundle` registrieren → ausrollen. Offen sind die Punkte, die nur der Owner
       lösen kann:
       1. **Datenschutzerklärung, Impressum, AVV-Vorlage.** Im Panel gibt es weder Datenschutz- noch
          Impressumstext, und die ToS haben keinen Abschnitt zur Datenverarbeitung. Faktenbasis und die

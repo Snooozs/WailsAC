@@ -62,7 +62,7 @@ const commandPalette = read("Panel/apps/web/components/command-palette.tsx");
 const bansPage = read("Panel/apps/web/app/dashboard/server/[serverId]/bans/page.tsx");
 const evidenceVideoPlayer = read("Panel/apps/web/components/evidence-video-player.tsx");
 const executorPayload = read("scripts/executor-bypass-payload.lua");
-const todos = read("todos.md");
+const todos = read("ACCEPTANCE.md");
 
 for (const [name, source] of [
   ["client.lua", client],
