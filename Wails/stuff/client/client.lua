@@ -11185,7 +11185,13 @@ do
         for index = 1, #CL.order do
             local entry = CL.order[index]
             local resource, state = entry.resource, entry.state
-            if CL.resources[resource] == state and state.phase ~= 'finished' then
+            if CL.resources[resource] ~= state then
+                if state.phase ~= 'finished' and state.phase ~= 'failed' and not entry.reported then
+                    entry.reported = true
+                    queueLiveStateDevLog('dev', 'clientloader: skipped stopped ' .. resource .. ' in phase '
+                        .. Trusted.tostring(state.phase))
+                end
+            elseif state.phase ~= 'finished' then
                 if state.phase == 'loaded' then
                     state.phase = 'bootstrapping'
                     state.phaseStartedAt = readClientTimer()
@@ -11350,7 +11356,13 @@ do
 
     -- A restarted resource starts a fresh delivery; server.lua ends the old one on its side.
     internalAddEventHandler('onClientResourceStop', function(resource)
-        if Trusted.type(resource) == 'string' then CL.resources[resource] = nil end
+        if Trusted.type(resource) ~= 'string' then return end
+        local state = CL.resources[resource]
+        if Trusted.type(state) == 'table' and state.phase ~= 'finished' and state.phase ~= 'failed' then
+            queueLiveStateDevLog('dev', 'clientloader: ' .. resource .. ' stopped in phase '
+                .. Trusted.tostring(state.phase))
+        end
+        CL.resources[resource] = nil
     end)
 
     if Trusted.registerInstalledActionExport then
@@ -11376,7 +11388,11 @@ do
         Trusted.registerInstalledActionExport('ClientLoaderDone', function()
             local resource = CL.invokingManagedResource()
             local state = resource and CL.resources[resource] or nil
-            if Trusted.type(state) ~= 'table' or state.phase ~= 'running' then return end
+            if Trusted.type(state) ~= 'table' or state.phase ~= 'running' then
+                queueLiveStateDevLog('dev', 'clientloader: done from ' .. Trusted.tostring(resource) .. ' in phase '
+                    .. Trusted.tostring(Trusted.type(state) == 'table' and state.phase or 'none'))
+                return
+            end
             -- success before the next bootstrap: both are ordered net events from this client.
             state.phase = 'finished'
             CL.send(CL.successEvent, resource, state.token)

@@ -132,6 +132,63 @@ then
     end
 end
 
+-- Auto Clientloader resources go further: their client scripts arrive seconds after the NUI page
+-- loaded, so a page that announces itself once on load (esx_identity's `ready`) reaches no callback
+-- and its script waits forever. The installer records the literal callback names of the converted
+-- scripts as `clientloader_nui`. Hold those requests here, with their original responder, and hand
+-- them to the real callback once the delivered script registers it. Local NUI bootstrap
+-- compatibility only, like the block above; nothing here reaches the server.
+if not isServer
+    and originalType(originalGetNumResourceMetadata) == 'function'
+    and originalType(originalGetResourceMetadata) == 'function'
+then
+    local markerOk, marker = originalPcall(originalGetResourceMetadata, currentResourceName, 'wails_auto_clientloader', 0)
+    local countOk, count = originalPcall(originalGetNumResourceMetadata, currentResourceName, 'clientloader_nui')
+    local registerUpper = RegisterNUICallback
+    local registerLower = RegisterNuiCallback
+    local register = originalType(registerUpper) == 'function' and registerUpper or registerLower
+    if markerOk and marker == '1' and countOk and originalType(count) == 'number' and count > 0
+        and originalType(register) == 'function'
+    then
+        local held = {}
+        for index = 0, (count > 64 and 64 or count) - 1 do
+            local nameOk, name = originalPcall(originalGetResourceMetadata, currentResourceName, 'clientloader_nui', index)
+            -- esx_multicharacter's nuiReady already has its own handling above.
+            if nameOk and originalType(name) == 'string' and #name >= 1 and #name <= 64 and held[name] == nil
+                and not (name == 'nuiReady' and originalStringLower(currentResourceName) == 'esx_multicharacter')
+            then
+                local slot = { pending = {} }
+                held[name] = slot
+                register(name, function(body, respond)
+                    if originalType(slot.callback) == 'function' then return slot.callback(body, respond) end
+                    if #slot.pending >= 8 then
+                        originalPcall(respond, { ok = false, error = 'nui_callback_pending_overflow' })
+                        return nil
+                    end
+                    slot.pending[#slot.pending + 1] = { body = body, respond = respond }
+                    return nil
+                end)
+            end
+        end
+        local function holdUntilRegistered(original)
+            if originalType(original) ~= 'function' then return original end
+            return function(callbackType, callback)
+                local slot = held[callbackType]
+                if slot == nil or slot.callback ~= nil or originalType(callback) ~= 'function' then
+                    return original(callbackType, callback)
+                end
+                slot.callback = callback
+                local queued = slot.pending
+                slot.pending = {}
+                for index = 1, #queued do originalPcall(callback, queued[index].body, queued[index].respond) end
+                return nil
+            end
+        end
+        RegisterNUICallback = holdUntilRegistered(registerUpper)
+        RegisterNuiCallback = holdUntilRegistered(registerLower)
+    end
+end
+
 -- Cfx marks a resource as `started` before every queued client chunk has necessarily reached its
 -- export declarations. Treating GetResourceState('Wails') as export readiness made every injected
 -- manifest synchronously resolve an event-backed export while Wails was still initializing and

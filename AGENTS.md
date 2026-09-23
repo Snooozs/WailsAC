@@ -1298,7 +1298,15 @@ deployed/getestet.
   nur als Fallback sekündlich. Weil eine späte Resource legitim hinter allen früheren wartet, schlägt
   das Delivery-Deadline nur bei Stillstand zu: jede abgeschlossene Resource desselben Spielers
   (`state.completions`) startet es neu. `success` wird nie wiederholt; die Buckets `clientloader`/
-  `clientloaderack` sind deshalb für einen ganzen Join innerhalb eines Fensters bemessen. Die Client-Seite des
+  `clientloaderack` sind deshalb für einen ganzen Join innerhalb eines Fensters bemessen.
+- **NUI-Requests vor dem Payload werden gehalten (Stand 2026-09-23).** Die NUI-Seite einer konvertierten
+  Resource lädt beim Resource-Start, ihre Client-Scripts kommen Sekunden später. Eine Seite, die sich
+  einmal beim Laden meldet (esx_identity `fetch("http://esx_identity/ready")`), traf keinen Callback und
+  das Script wartete für immer (sichtbar nur bei neuem Charakter). Der Installer schreibt die literalen
+  `RegisterNUICallback`/`RegisterNuiCallback`-Namen der konvertierten Dateien als `clientloader_nui`
+  in den verwalteten Block; `shared.lua` registriert dafür sofort einen Platzhalter, hält frühe Requests
+  samt Original-Responder (max. 8 pro Name) und übergibt sie dem echten Callback, sobald das Script ihn
+  registriert. Dynamische Namen werden nicht erfasst. Der Stub bleibt unverändert. Die Client-Seite des
   Protokolls (Broker-Requests, Chunk-Validierung und -ACKs, Prüfsummen, Delivery-Token-Bootstrap,
   alle Deadlines) läuft seit 2026-09-23 einmal zentral im Block „Auto Clientloader transfer“ in
   `client.lua`; der Server sendet dafür an feste Event-Namen mit der Zielresource als erstem

@@ -12892,7 +12892,11 @@ end)
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent)
 AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent, function(resourceValue, deliveryToken)
     local targetId = tonumber(source)
-    if not targetId or not allowRequest(targetId, 'clientloader') then return end
+    if not targetId then return end
+    if not allowRequest(targetId, 'clientloader') then
+        logPlayerDev(targetId, ('auto clientloader success rate-limited for %s'):format(tostring(resourceValue)))
+        return
+    end
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
     local delivery = state and targetResource and state.delivered[targetResource] or nil
@@ -12900,6 +12904,14 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
         or not delivery or delivery.bootstrapStarted ~= true
         or type(deliveryToken) ~= 'string' or deliveryToken ~= delivery.token
     then
+        -- A lost success holds the player in spawn isolation until the delivery deadline.
+        logPlayerDev(targetId, ('auto clientloader success ignored for %s: %s'):format(
+            tostring(targetResource),
+            not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state) and 'state not current'
+                or not delivery and ((state.completed[targetResource] and 'already completed') or 'no delivery')
+                or delivery.bootstrapStarted ~= true and 'bootstrap not started'
+                or 'token mismatch'
+        ))
         return
     end
     if not WailsSessionSecurityPrivate.completeAutoClientLoaderBootstrap(targetId, targetResource, false) then
@@ -15700,6 +15712,11 @@ local function collectLiveStateDevLogs(src, entries)
             -- Keep client text explicitly marked and server-timestamped. It is diagnostic data,
             -- never a detection input, and only reaches the staff-only player-devlog stream.
             pushPlayerDevLog(src, entry.severity, 'client: ' .. entry.message:sub(1, PLAYER_LIVE_STATE_DEVLOG.maxMessageLength))
+            -- Clientloader anomalies are what a stuck join is diagnosed from; show them on the
+            -- console too (DevMode only), next to the server-side clientloader timings.
+            if entry.message:sub(1, 13) == 'clientloader:' then
+                logDev(('client %s %s'):format(tostring(src), entry.message:sub(1, PLAYER_LIVE_STATE_DEVLOG.maxMessageLength)))
+            end
         end
     end
 end

@@ -1140,6 +1140,50 @@ const luaNuiBootstrapResults = runLuaVector(`
 assert.deepEqual(luaNuiBootstrapResults, [1, 1, 2, 1, 1],
   "an early ESX nuiReady request must finish immediately and still set Lua readiness after registration");
 
+// A converted resource's NUI page loads before its scripts arrive. An early request for a recorded
+// callback name is held with its original responder and delivered once the script registers it.
+const luaClientLoaderNuiResults = runLuaVector(`
+  local registered, replies, bodies = {}, {}, {}
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'esx_identity' end
+  function GetInvokingResource() return 'esx_identity' end
+  function GetResourceState() return 'started' end
+  function GetNumResourceMetadata(_, key)
+    if key == 'ui_page' or key == 'clientloader_nui' then return 1 end
+    return 0
+  end
+  function GetResourceMetadata(_, key)
+    if key == 'ui_page' then return 'web/dist/index.html' end
+    if key == 'wails_auto_clientloader' then return '1' end
+    if key == 'clientloader_nui' then return 'ready' end
+    return nil
+  end
+  function RegisterNUICallback(callbackType, callback)
+    registered[callbackType] = (registered[callbackType] or 0) + 1
+    registered['fn:' .. callbackType] = callback
+  end
+  function AddEventHandler() return 1 end
+  function RegisterNetEvent() return true end
+  ${sharedLua}
+
+  local function request(callbackType, phase)
+    registered['fn:' .. callbackType]({ phase = phase }, function(value) replies[#replies + 1] = phase .. '=' .. tostring(value) end)
+  end
+  request('ready', 'early')
+  local repliesBeforeScript = #replies
+  RegisterNUICallback('ready', function(body, respond)
+    bodies[#bodies + 1] = body.phase
+    respond(1)
+  end)
+  request('ready', 'later')
+  RegisterNUICallback('unlisted', function() end)
+  return repliesBeforeScript, table.concat(replies, ','), table.concat(bodies, ','),
+    registered.ready, registered.unlisted or 0
+`, 5);
+assert.deepEqual(luaClientLoaderNuiResults, [0, "early=1,later=1", "early,later", 1, 1],
+  "an early clientloader NUI request must wait for, then reach, the delivered callback exactly once");
+
 const luaClientGateResults = runLuaVector(`
   local sent, intents = {}, {}
   local callbacks = {}
@@ -4000,7 +4044,13 @@ try {
   }
 
   fs.mkdirSync(path.join(genericPath, "client"));
-  fs.writeFileSync(path.join(genericPath, "client", "a.lua"), "print('a')\n");
+  fs.writeFileSync(path.join(genericPath, "client", "a.lua"), [
+    "print('a')",
+    "RegisterNUICallback('ready', function(_, cb) cb(1) end)",
+    "RegisterNuiCallback(\"close\", function(_, cb) cb(1) end)",
+    "RegisterNUICallback(dynamicName, function() end)",
+    "",
+  ].join("\n"));
   fs.writeFileSync(path.join(genericPath, "client", "b.lua"), "print('b')\n");
   fs.writeFileSync(path.join(genericPath, "client.js"), "console.log('js');\n");
   const genericOriginal = [
@@ -4302,6 +4352,9 @@ try {
   assert.doesNotMatch(genericInstalledManifest, /wails_clientloader_compat/);
   assert.match(genericInstalledManifest, /client_script '@Wails\/stuff\/clientloader\/clientloader\.lua'/);
   assert.match(genericInstalledManifest, /clientloader \{[\s\S]*'client\/a\.lua'[\s\S]*'client\/b\.lua'/);
+  // Literal NUI callback names of the converted scripts, for shared.lua's early-request hold.
+  assert.match(genericInstalledManifest, /clientloader_nui \{\s*'close',\s*'ready',\s*\}/);
+  assert.doesNotMatch(genericInstalledManifest, /dynamicName/);
   assert.match(genericInstalledManifest, /client_scripts \{[\s\S]*'client\.js'/);
   assert.match(genericInstalledManifest, /ui_page 'web\/index\.html'/);
   assert.ok(fs.existsSync(path.join(genericPath, ".wails-clientloader-state.json")));

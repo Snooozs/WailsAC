@@ -605,15 +605,31 @@ function removeAutoClientLoaderBlock(source) {
   ).replace(/^\s*(?:\r?\n)+/, "");
 }
 
-function buildAutoClientLoaderBlock(entries, newline) {
+function buildAutoClientLoaderBlock(entries, newline, nuiCallbacks = []) {
   return [
     CLIENTLOADER_BLOCK_START,
     `wails_auto_clientloader '${CLIENTLOADER_MARKER}'`,
     `client_script '${CLIENTLOADER_PATH}'`,
     manifestListDeclaration("clientloader", entries, newline).trimEnd(),
+    ...(nuiCallbacks.length > 0 ? [manifestListDeclaration("clientloader_nui", nuiCallbacks, newline).trimEnd()] : []),
     CLIENTLOADER_BLOCK_END,
     "",
   ].join(newline);
+}
+
+// The NUI page of a converted resource loads long before its client scripts arrive, so a page that
+// announces itself once on load (esx_identity's `ready`) reaches no callback. shared.lua holds the
+// requests for these literal callback names until the delivered script registers them.
+const CLIENTLOADER_NUI_CALLBACK_PATTERN = /\bRegister(?:NUI|Nui)Callback\s*\(\s*(["'])([A-Za-z0-9_:.\/-]{1,64})\1/g;
+function collectNuiCallbackNames(nodeFs, nodePath, resourcePath, files) {
+  const names = new Set();
+  for (const file of files) {
+    const filePath = nodePath.join(resourcePath, file);
+    if (nodeFs.statSync(filePath).size > 4 * 1024 * 1024) continue;
+    const source = nodeFs.readFileSync(filePath, "utf8");
+    for (const match of source.matchAll(CLIENTLOADER_NUI_CALLBACK_PATTERN)) names.add(match[2]);
+  }
+  return [...names].sort().slice(0, 64);
 }
 
 function expandLuaClientReferences(nodeFs, nodePath, resourcePath, references) {
@@ -655,7 +671,11 @@ function buildGenericAutoClientLoader(nodeFs, nodePath, source, resourcePath) {
   const replacement = manifestListDeclaration("client_scripts", expanded.remaining, newline);
   const withoutClientDeclarations = replaceStaticManifestDeclarations(source, clientScan, replacement);
   if (withoutClientDeclarations === null) throw new Error("auto_clientloader_manifest_rewrite_failed");
-  const block = buildAutoClientLoaderBlock(expanded.converted, newline);
+  const block = buildAutoClientLoaderBlock(
+    expanded.converted,
+    newline,
+    collectNuiCallbackNames(nodeFs, nodePath, resourcePath, expanded.converted),
+  );
   return { content: `${block}${removeAutoClientLoaderBlock(withoutClientDeclarations)}`, entries: expanded.converted, changed: true };
 }
 
