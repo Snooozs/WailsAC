@@ -184,7 +184,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof",
-      "AntiSkipStateSpoof",
+      "AntiSkipStateSpoof", "AntiVehicleStateSpoof", "AntiDeathStateSpoof",
     ],
   },
   {
@@ -425,7 +425,11 @@ const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
   AntiReplicatedVehicleGodmode:
     "Bans the driver, not the shooter. Vehicles a script makes invulnerable (job, event or showroom vehicles) look the same unless the script runs through the Wails integration. Test on a staging server first.",
   AntiSkipStateSpoof:
-    "Not yet verified on a live server. Test on a staging server first, including any script that plays a cutscene or player switch.",
+    "Not yet verified on a live server. Test on a staging server first, including any script that plays a cutscene or player switch. Admin spectate counts too: put staff in a bypass group for this detection.",
+  AntiVehicleStateSpoof:
+    "Not yet verified on a live server. Test on a staging server first, including dealership previews, test drives and scripts that warp players into vehicles.",
+  AntiDeathStateSpoof:
+    "Not yet verified on a live server. Test on a staging server first, including your ambulance, downed or last-stand scripts.",
   AntiTelemetrySpoof:
     "Not yet calibrated on a live server. Enable DevMode first and check the 'camera anti-spoof sample' lines in the player dev log: the client and server values must match while standing still. Only then turn this on.",
   AntiPedTaskHijack:
@@ -463,7 +467,13 @@ function optionDescription(key: string) {
     return "Bans a driver whose vehicle takes eight hits from at least two players within 20 seconds without losing any synchronised body or engine health.";
   }
   if (key === "AntiSkipStateSpoof") {
-    return "Bans a player whose Wails client keeps reporting a cutscene or player switch (states in which the client checks stand down) while the player hits peds with a hand weapon. Three hits between such claims within 30 seconds.";
+    return "Bans a player whose Wails client keeps reporting a cutscene, player switch or spectator mode (states in which the client checks stand down) while the player hits peds with a hand weapon. Three hits between such claims within 30 seconds.";
+  }
+  if (key === "AntiVehicleStateSpoof") {
+    return "Bans a player whose Wails client keeps reporting that they sit in a vehicle for 10 seconds while the game synchronises their ped to the server on foot. The client on-foot checks stand down in vehicles.";
+  }
+  if (key === "AntiDeathStateSpoof") {
+    return "Bans a player whose Wails client keeps reporting a dead ped for 10 seconds while the game synchronises it to the server alive. Nearly every client check stands down while dead.";
   }
   if (key === "AntiTelemetrySpoof") {
     return "Compares the camera rotation the Wails client reports with the one the game synchronises to the server, and bans when they disagree by more than 20 degrees for 10 seconds while both stand still.";

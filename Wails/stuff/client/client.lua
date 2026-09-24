@@ -770,7 +770,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'TriggerEventInternal', 'TriggerServerEventInternal', 'TriggerLatentServerEventInternal',
     'RegisterResourceAsEventHandler', 'RegisterNuiCallbackType', 'SendNuiMessage',
     'DuplicateFunctionReference', 'DeleteFunctionReference',
-    'GetVehiclePedIsIn', 'NetworkGetEntityOwner', 'GetEntityModel', 'GetResourceState',
+    'GetVehiclePedIsIn', 'NetworkGetEntityIsNetworked', 'NetworkGetEntityOwner', 'GetEntityModel', 'GetResourceState',
     'ClearPedTasksImmediately',
     'GetVehicleCauseOfDestruction', 'SetWeaponDamageModifier',
     'SetRandomEventFlag', 'DisableVehicleDistantlights', 'SetPedPopulationBudget',
@@ -9908,6 +9908,26 @@ threadRuntime.create(function()
                     cutscene = cutsceneOk and (cutscene == true or cutscene == 1),
                     playerSwitch = switchOk and (playerSwitch == true or playerSwitch == 1),
                 }
+                do
+                    local spectatorOk, spectator = Trusted.pcall(protectedDynamicFunctions.NetworkIsInSpectatorMode)
+                    state.skip.spectator = spectatorOk and (spectator == true or spectator == 1)
+                    local dyingOk, dying = Trusted.pcall(protectedDynamicFunctions.IsPedDeadOrDying, ped, true)
+                    local deadOk, dead = Trusted.pcall(protectedDynamicFunctions.IsEntityDead, ped)
+                    state.skip.dead = (dyingOk and (dying == true or dying == 1))
+                        or (deadOk and (dead == true or dead == 1))
+                    local inVehicleOk, inVehicle = Trusted.pcall(protectedDynamicFunctions.IsPedInAnyVehicle, ped, false)
+                    local vehicleClaim = inVehicleOk and (inVehicle == true or inVehicle == 1)
+                    if vehicleClaim then
+                        -- A local vehicle (dealership preview) does not exist server-side, so the
+                        -- server legitimately sees the player on foot. Never claim one.
+                        local handleOk, handle = Trusted.pcall(protectedDynamicFunctions.GetVehiclePedIsIn, ped, false)
+                        if handleOk and Trusted.type(handle) == 'number' and handle ~= 0 then
+                            local networkedOk, networked = Trusted.pcall(protectedDynamicFunctions.NetworkGetEntityIsNetworked, handle)
+                            vehicleClaim = networkedOk and (networked == true or networked == 1)
+                        end
+                    end
+                    state.skip.inVehicle = vehicleClaim
+                end
                 if #supplementaryIdentifiers == 3 then
                     state.extraIdentifiers = supplementaryIdentifiers
                 end

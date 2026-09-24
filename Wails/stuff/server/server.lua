@@ -15679,7 +15679,13 @@ local function sanitizeClientLiveState(data)
     end
     -- Skip conditions the client's gameplay lanes exempt on, only for AntiSkipStateSpoof.
     if type(data.skip) == 'table' then
-        state.skip = { cutscene = data.skip.cutscene == true, playerSwitch = data.skip.playerSwitch == true }
+        state.skip = {
+            cutscene = data.skip.cutscene == true,
+            playerSwitch = data.skip.playerSwitch == true,
+            spectator = data.skip.spectator == true,
+            dead = data.skip.dead == true,
+            inVehicle = data.skip.inVehicle == true,
+        }
     end
     if type(data.extraIdentifiers) == 'table' and #data.extraIdentifiers <= 3 then
         local identifiers = {}
@@ -16856,6 +16862,9 @@ end)
         skipStrikes = 3,
         skipWindowMs = 30000,
         skipJudged = {},
+        -- AntiVehicleStateSpoof/AntiDeathStateSpoof: a claim the server contradicts directly, held
+        -- well past replication lag and enter/exit animations.
+        skipClaimSpanMs = 10000,
         -- Vanilla weapons.meta WeaponRange (CyCoSnag/snag_weapon_metas, cross-checked against two
         -- independent copies for WEAPON_ASSAULTRIFLE_MK2 and WEAPON_SNSPISTOL). The largest
         -- component RangeModifier in every vanilla component meta is 1.25. Snipers, launchers and
@@ -17960,7 +17969,8 @@ end)
                 local before, after = live.previousSkip, live.skip
                 local claimed = type(before) == 'table' and type(after) == 'table'
                     and ((before.cutscene and after.cutscene and 'cutscene')
-                        or (before.playerSwitch and after.playerSwitch and 'player switch'))
+                        or (before.playerSwitch and after.playerSwitch and 'player switch')
+                        or (before.spectator and after.spectator and 'spectator mode'))
                 if claimed and alive
                     and type(live.previousHitAt) == 'number' and type(live.previousReceivedAt) == 'number'
                     and P.timerElapsed(live.receivedAt, live.previousReceivedAt) <= lane.skipClaimGapMs
@@ -17976,6 +17986,34 @@ end)
                             claimed, count
                         ))
                     end
+                end
+            end
+        end
+
+        -- Claims the server reads the truth of itself. "In a vehicle" silences the on-foot lanes
+        -- and "dead" nearly all of them; a client that keeps making either while its own replicated
+        -- ped is on foot, or alive, is lying about itself.
+        do
+            local live = clientLiveState[src]
+            local skip = type(live) == 'table' and live.skip or nil
+            local fresh = type(skip) == 'table' and type(live.receivedAt) == 'number'
+                and P.timerElapsed(now, live.receivedAt) <= P.telemetryClaimLimits.freshMs
+            if activeFor(src, 'AntiVehicleStateSpoof', now) then
+                local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+                local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, ped, false)
+                local onFoot = vehicleOk and anyOk and vehicle == 0 and anyVehicle ~= true and anyVehicle ~= 1
+                local different = fresh and skip.inVehicle == true and onFoot and alive
+                if P.observeTelemetryDivergence(src, 'vehicle-claim', different, now, lane.skipClaimSpanMs) then
+                    ban(src, 'AntiVehicleStateSpoof', 'Client kept reporting a vehicle while the replicated ped was on foot')
+                end
+            end
+            if activeFor(src, 'AntiDeathStateSpoof', now) then
+                local different = fresh and skip.dead == true and healthOk and type(rawHealth) == 'number'
+                    and rawHealth > 101
+                if P.observeTelemetryDivergence(src, 'death-claim', different, now, lane.skipClaimSpanMs) then
+                    ban(src, 'AntiDeathStateSpoof', ('Client kept reporting a dead ped while the replicated ped had %d health'):format(
+                        math.floor(rawHealth)
+                    ))
                 end
             end
         end

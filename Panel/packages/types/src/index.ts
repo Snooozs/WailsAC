@@ -489,6 +489,8 @@ export const DETECTION_GROUPS = [
       "AntiReplicatedVehicleGodmode",
       "AntiTelemetrySpoof",
       "AntiSkipStateSpoof",
+      "AntiVehicleStateSpoof",
+      "AntiDeathStateSpoof",
     ],
   },
   {
@@ -633,6 +635,8 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiReplicatedVehicleGodmode: false,
   AntiTelemetrySpoof: false,
   AntiSkipStateSpoof: false,
+  AntiVehicleStateSpoof: false,
+  AntiDeathStateSpoof: false,
   AntiVoiceExploits: false,
   AntiWeaponSpawner: false,
   AntiRemoveWeapons: false,

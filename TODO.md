@@ -244,6 +244,15 @@
       auf einen Ped -> Ban. (2) Gegenprobe: echte Cutscene (`StartCutscene`) und `StartPlayerSwitch`
       mit Waffe in der Hand, Schießen versuchen -> kein Treffer, kein Ban. (3) Multichar-/Intro-Scripts
       des Test-Frameworks durchlaufen, Dev-Log auf `while reporting a cutscene`-Zeilen prüfen.
+      (4) Spectator: txAdmin-Spectate mit Waffe, schießen versuchen — kommt ein Treffer an? Staff
+      gehört ohnehin in eine Bypass-Gruppe.
+- [ ] **`AntiVehicleStateSpoof`/`AntiDeathStateSpoof` live verifizieren (Stand 2026-09-24).** Nur
+      statisch/fengari getestet, Schalter aus. Fahrzeug: (1) Gegentest `IsPedInAnyVehicle` auf `true`
+      spoofen und zu Fuß laufen -> Ban nach ~10 s. (2) Gegenproben: Autohaus-Vorschau
+      (`esx_vehicleshop`), Probefahrt, Ein-/Aussteigen im Dauerlauf, Script-Warp in ein Fahrzeug,
+      Zug/Tram, Fahrzeug, das unter dem Spieler gelöscht wird. Tod: (3) Gegentest
+      `IsPedDeadOrDying` auf `true` spoofen -> Ban nach ~10 s. (4) Gegenproben: normaler Tod und
+      Respawn, `esx_ambulancejob`/QB-Laststand/Downed-Scripts, Revive durch einen Sanitäter.
 
 ## Claudes Ideen
 

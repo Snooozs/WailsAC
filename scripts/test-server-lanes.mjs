@@ -27,6 +27,7 @@ const sceneHandler = between("    local function handleForeignSyncedSceneControl
 const fireHandler = between("    AddEventHandler('fireEvent'", "    AddEventHandler('ptFxEvent'", "fire handler");
 const damageBlock = between("        local lane = serverLaneState\n        local hitExists", "        local senderPedExists = ", "damage lanes");
 const claimPairing = between("        if previous then\n            state.previousSkip", "            state.previousHitAt = previous.hitAt\n        end", "skip claim pairing", true);
+const sanitizeLiveState = between("local function sanitizeClientLiveState(data)", "\n    return state\nend", "sanitizeClientLiveState", true);
 const explosionBlock = between("        -- An explosion of a type with no legitimate remote cause", "        if spawnExplosionActive", "explosion lane");
 
 const program = `
@@ -92,6 +93,7 @@ function GetVehicleEngineHealth(v) return entities[v].engine end
 function GetEntityHealth(e) return entities[e].health end
 function GetEntityHeading() return 0.0 end
 function GetVehiclePedIsIn(p) return entities[p].vehicle or 0 end
+function IsPedInAnyVehicle(p) return (entities[p].vehicle or 0) ~= 0 end
 function GetSelectedPedWeapon(p) return entities[p].weapon or GetHashKey('WEAPON_UNARMED') end
 local function playerField(src, key, default)
     local p = players[tonumber(src)]
@@ -133,6 +135,7 @@ foreignEntityEventStrikes, burnPlayerStrikes = {}, {}
 ${strikeState}
 ${laneTables}
 ${judge}
+${sanitizeLiveState}
 ${foreignPlayerPed}
 local handlers = {}
 local function AddEventHandler(name, fn) handlers[name] = fn end
@@ -465,6 +468,91 @@ for _ = 1, 3 do
     entities[101].health = 200
 end
 check('a dead player is never judged by the skip-state lane', #bans, 0)
+local SPECTATOR = { spectator = true }
+skipWorld()
+for _ = 1, 3 do skipPair(SPECTATOR, SPECTATOR) end
+check('spectator mode claims ban too', #bans, 1)
+
+-- ---- AntiVehicleStateSpoof / AntiDeathStateSpoof: claims the server contradicts directly ----
+local function claimTicks(skip, ms)
+    for _ = 1, ms // 1000 do
+        clock = clock + 1000
+        clientLiveState[1] = { receivedAt = clock, skip = skip }
+        judgeReplicatedPlayerState(1, 101, clock)
+    end
+end
+stateWorld({})
+enabledSet.AntiVehicleStateSpoof = true
+claimTicks({ inVehicle = true }, 8000)
+check('vehicle claim under the span never bans', #bans, 0)
+claimTicks({ inVehicle = true }, 4000)
+check('vehicle claim on foot for the span bans', #bans, 1)
+check('vehicle claim ban type', bans[1] and bans[1].detection, 'AntiVehicleStateSpoof')
+stateWorld({ vehicle = 500 })
+enabledSet.AntiVehicleStateSpoof = true
+claimTicks({ inVehicle = true }, 14000)
+check('vehicle claim matching the server never bans', #bans, 0)
+stateWorld({})
+enabledSet.AntiVehicleStateSpoof = true
+claimTicks({ inVehicle = false }, 14000)
+check('no vehicle claim never bans', #bans, 0)
+stateWorld({})
+enabledSet.AntiVehicleStateSpoof = true
+for _ = 1, 14 do
+    clock = clock + 1000
+    clientLiveState[1] = { receivedAt = clock - 5000, skip = { inVehicle = true } }
+    judgeReplicatedPlayerState(1, 101, clock)
+end
+check('a stale vehicle claim never bans', #bans, 0)
+stateWorld({})
+enabledSet.AntiVehicleStateSpoof = true
+claimTicks({ inVehicle = true }, 6000)
+claimTicks({ inVehicle = false }, 1000)
+claimTicks({ inVehicle = true }, 6000)
+check('an interrupted vehicle claim restarts the span', #bans, 0)
+stateWorld({})
+claimTicks({ inVehicle = true }, 14000)
+check('vehicle claim switch off never judges', #bans, 0)
+
+stateWorld({})
+enabledSet.AntiDeathStateSpoof = true
+claimTicks({ dead = true }, 12000)
+check('dead claim while replicated alive bans', #bans, 1)
+check('dead claim ban type', bans[1] and bans[1].detection, 'AntiDeathStateSpoof')
+stateWorld({ health = 100 })
+enabledSet.AntiDeathStateSpoof = true
+claimTicks({ dead = true }, 14000)
+check('dead claim matching the server never bans', #bans, 0)
+stateWorld({ health = 101 })
+enabledSet.AntiDeathStateSpoof = true
+claimTicks({ dead = true }, 14000)
+check('dead claim at the health boundary never bans', #bans, 0)
+stateWorld({})
+enabledSet.AntiDeathStateSpoof = true
+bypass.AntiDeathStateSpoof = true
+claimTicks({ dead = true }, 14000)
+check('bypass exempts the dead claim lane', #bans, 0)
+stateWorld({})
+enabledSet.AntiDeathStateSpoof = true
+WailsSessionSecurityPrivate.admittedAt[1] = clock
+claimTicks({ dead = true }, 14000)
+check('dead claim admission grace suppresses', #bans, 0)
+stateWorld({})
+enabledSet.AntiDeathStateSpoof = true
+for _ = 1, 14 do
+    clock = clock + 1000
+    clientLiveState[1] = { receivedAt = clock - 5000, skip = { dead = true } }
+    judgeReplicatedPlayerState(1, 101, clock)
+end
+check('a stale dead claim never bans', #bans, 0)
+
+-- Only a literal true survives sanitizing; anything else a client sends is no claim.
+local cleaned = sanitizeClientLiveState({ skip = { dead = 1, inVehicle = 'yes', spectator = {}, cutscene = true } })
+check('sanitize keeps a literal true', cleaned.skip.cutscene, true)
+check('sanitize drops a numeric dead claim', cleaned.skip.dead, false)
+check('sanitize drops a string vehicle claim', cleaned.skip.inVehicle, false)
+check('sanitize drops a table spectator claim', cleaned.skip.spectator, false)
+check('sanitize ignores a non-table skip', sanitizeClientLiveState({ skip = true }).skip, nil)
 skipWorld()
 receiveClaim(1, CUTSCENE)
 clock = clock + 1000
@@ -548,6 +636,9 @@ return cases
 // The client side of the camera anti-spoof reads the pinned private native, never a public global.
 const client = readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8").replace(/\r\n?/g, "\n");
 assert.match(client, /Trusted\.pcall\(protectedDynamicFunctions\.GetGameplayCamRot, 2\)[\s\S]{0,400}state\.camRot = \{/);
+// A local (non-networked) vehicle must never become an in-vehicle claim: the server cannot see it.
+assert.match(client, /IsPedInAnyVehicle, ped, false\)[\s\S]{0,700}NetworkGetEntityIsNetworked, handle\)[\s\S]{0,200}state\.skip\.inVehicle = vehicleClaim/);
+assert.match(client, /'GetVehiclePedIsIn', 'NetworkGetEntityIsNetworked',/, "NetworkGetEntityIsNetworked must be pinned");
 // The skip claims must come from the same pinned references the gameplay lanes skip on.
 assert.match(client, /Trusted\.pcall\(protectedDynamicFunctions\.IsCutscenePlaying\)[\s\S]{0,200}Trusted\.pcall\(protectedDynamicFunctions\.IsPlayerSwitchInProgress\)[\s\S]{0,120}state\.skip = \{/);
 
