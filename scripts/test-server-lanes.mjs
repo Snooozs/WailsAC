@@ -809,7 +809,7 @@ pedWorld({ released = true, player = true })
 check('player ped is untouched', handleUnattributedReleasedPed(400, 1), false)
 check('no ban on any untouched ped', cancelled + #bans, 0)
 
--- ---- Teleport: warp from foot into a vehicle ----
+-- ---- Teleport: warp from foot into a vehicle (10m floor + own/vehicle speed) ----
 local function warpWorld(vehicleFields)
     reset()
     grants = {}
@@ -838,8 +838,15 @@ check('warp into an own vehicle never bans', #bans, 0)
 warpWorld({ firstOwner = 2, owner = 1 })
 warp(10)
 check('entering a nearby foreign vehicle never bans', #bans, 0)
-warp(45)
-check('within the 50m floor never bans', #bans, 0)
+warp(9)
+check('within the 10m floor never bans', #bans, 0)
+warp(15)
+check('a 15m warp into a foreign vehicle bans', #bans, 1)
+warpWorld({ firstOwner = 2, owner = 1 })
+local sprinting = warpState(0, clock - 1000, 'ON_FOOT')
+sprinting.speed = 7.0
+warpLane(1, sprinting, warpState(16, clock, 'IN_VEHICLE'), true)
+check('sprinting into a foreign vehicle never bans', #bans, 0)
 grants.movement = true
 warp(300)
 check('a server movement grant excuses the warp', #bans, 0)

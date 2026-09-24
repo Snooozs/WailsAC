@@ -1828,7 +1828,7 @@ deployed/getestet.
   **Delete Vehicle** lief über einen Warp: Der Cheater teleportiert sich in das Fahrzeug eines anderen
   Spielers, wird Owner und löscht es als ganz normaler Owner (`entityRemoved` ist nicht cancelbar). Die
   OneSync-Teleport-Lane setzte ihre Baseline bei jedem Statuswechsel zurück und sah den Sprung
-  ON_FOOT → IN_VEHICLE nie. Jetzt gilt für diesen Übergang dieselbe Hülle (≥ 50 m, Fahrzeuggeschwindigkeit).
+  ON_FOOT → IN_VEHICLE nie. Jetzt gilt für diesen Übergang eine eigene Hülle: `max(10 m, max(Ped-, Fahrzeuggeschwindigkeit) × Zeit + 10 m)`; Ped-Speed, damit Hinsprinten (~7 m/s) nicht zählt.
   Ist das Fahrzeug von einem anderen verbundenen Spieler erzeugt (`NetworkGetFirstEntityOwner`) oder sitzt
   einer darin → sofort Ban unter `Teleport`. Nur ein serverseitiger `movement`-Grant entschuldigt das,
   bewusst **nicht** der Client-Movement-Witness. Warp ins eigene oder unbesessene Fahrzeug: nur Dev-Log.

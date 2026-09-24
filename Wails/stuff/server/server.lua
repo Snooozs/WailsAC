@@ -18398,9 +18398,12 @@ end)
                                     local warpDistance = math.sqrt(wx * wx + wy * wy + wz * wz)
                                     local warpElapsed = math.min(2.0, math.max(0.001,
                                         WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt) / 1000))
+                                    -- Sprinting to a door covers ~7m/s, so the ped's own last speed
+                                    -- is part of the envelope next to the vehicle's.
                                     local vehicleSpeed = current.vehicle and type(current.vehicle.speed) == 'number'
                                         and math.abs(current.vehicle.speed) or 0.0
-                                    if warpDistance > math.max(50.0, math.min(vehicleSpeed, 90.0) * warpElapsed + 25.0)
+                                    local pedSpeed = type(previous.speed) == 'number' and math.abs(previous.speed) or 0.0
+                                    if warpDistance > math.max(10.0, math.min(math.max(vehicleSpeed, pedSpeed), 90.0) * warpElapsed + 10.0)
                                         and not WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
                                     then
                                         local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, current.ped, false)

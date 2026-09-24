@@ -305,6 +305,18 @@ const magnetoOwnedStart = client.indexOf("if isPlayerOrScriptVehicle and owner =
 const magnetoOwnedEnd = client.indexOf("if enabled('AntiSpawnIsolatedVehicles')", magnetoOwnedStart);
 assert.ok(magnetoOwnedStart >= 0 && magnetoOwnedEnd > magnetoOwnedStart, "missing owned-vehicle Magneto boundary");
 assert.doesNotMatch(client.slice(magnetoOwnedStart, magnetoOwnedEnd), /deleteVehicle\(vehicle\)/);
+// Magneto airborne: one strike per pass (not per pooled vehicle), and a car lying on its roof
+// after a crash is never evidence - both were false bans.
+const magnetoPoolStart = client.indexOf("local airborneStreaks = {}");
+const magnetoPoolEnd = client.indexOf("state.magnetoAirborneStreaks = airborneStreaks", magnetoPoolStart);
+assert.ok(magnetoPoolStart >= 0 && magnetoPoolEnd > magnetoPoolStart, "missing Magneto airborne pool boundary");
+const magnetoPoolLoop = client.slice(magnetoPoolStart, magnetoPoolEnd);
+assert.doesNotMatch(magnetoPoolLoop, /'magneto-airborne'/, "Magneto airborne must not strike per vehicle");
+assert.doesNotMatch(magnetoPoolLoop, /IsEntityUpsidedown/, "an inverted car is not Magneto evidence");
+assert.match(
+  client.slice(magnetoPoolEnd, magnetoPoolEnd + 800),
+  /if magnetoHeld then\s+confirm\(\s+'Magneto', 'magneto-airborne', 3, 6000,/,
+);
 assert.match(server, /return state\.count >= limit, state\.count/);
 assert.match(server, /stageDisconnectedBan/);
 assert.match(server, /GrantPlayerAction/);

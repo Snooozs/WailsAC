@@ -12339,6 +12339,7 @@ end)
             knownResources = {},
             knownVehicles = {},
             ownedVehicles = {},
+            magnetoAirborneStreaks = {},
             textureBaseline = {},
             aimSnap = 0,
             silentAim = 0,
@@ -13957,6 +13958,7 @@ end)
         state.weaponCatalog = nil
         state.knownVehicles = {}
         state.ownedVehicles = {}
+        state.magnetoAirborneStreaks = {}
         state.vehiclePoolBaselineReady = false
         state.lastShotAt = 0
         state.lastShotPed = 0
@@ -17607,6 +17609,8 @@ end)
                         local vehicles = native('GetGamePool', {}, 'CVehicle')
                         if Trusted.type(vehicles) == 'table' then
                             local currentVehicles = {}
+                            local airborneStreaks = {}
+                            local magnetoHeld = false
                             for _, vehicle in Trusted.ipairs(vehicles) do
                                 currentVehicles[vehicle] = true
                                 if enabled('Magneto') and native('GetEntityAttachedTo', 0, vehicle) == ped then
@@ -17624,22 +17628,22 @@ end)
                                 local previouslyOwned = native('IsVehiclePreviouslyOwnedByPlayer', true, vehicle)
 
                                 -- Second Magneto signature: an NPC-origin vehicle the local client
-                                -- currently network-owns, forced airborne or inverted (the "vehicle
-                                -- magnet" hook that grabs ambient traffic, distinct from the
-                                -- attach-to-ped signature above). Reuses owner/previouslyOwned
-                                -- already computed for AntiAttachVehicles instead of a second pool
-                                -- walk. Fail-safe defaults on every native keep a failed read from
-                                -- ever looking like evidence.
+                                -- currently network-owns, held airborne (the "vehicle magnet" hook
+                                -- that grabs ambient traffic, distinct from the attach-to-ped
+                                -- signature above). Ownership migrates to whoever rams an ambient
+                                -- car, so "inverted" alone is a crashed car lying on its roof and
+                                -- never evidence. Only the SAME handle airborne on consecutive
+                                -- samples marks this pass: a jump or a fall lands within a sample,
+                                -- a magnet holds it up. Fail-safe defaults on every native keep a
+                                -- failed read from ever looking like evidence.
                                 if enabled('Magneto') and owner == playerId and not previouslyOwned then
                                     local inAir = native('IsEntityInAir', false, vehicle)
                                     local onAllWheels = native('IsVehicleOnAllWheels', true, vehicle)
-                                    local upsideDown = native('IsEntityUpsidedown', false, vehicle)
                                     local heightAboveGround = native('GetEntityHeightAboveGround', 0.0, vehicle)
-                                    if ((inAir and not onAllWheels) or upsideDown) and heightAboveGround >= 1.1 then
-                                        confirm(
-                                            'Magneto', 'magneto-airborne', 3, 6000,
-                                            'Locally-owned NPC vehicle stayed airborne or inverted', 'entity'
-                                        )
+                                    if inAir == true and onAllWheels == false and heightAboveGround >= 1.1 then
+                                        local streak = (state.magnetoAirborneStreaks[vehicle] or 0) + 1
+                                        airborneStreaks[vehicle] = streak
+                                        if streak >= 3 then magnetoHeld = true end
                                     end
                                 end
 
@@ -17725,6 +17729,15 @@ end)
                                     end
                                 end
                             end
+                            state.magnetoAirborneStreaks = airborneStreaks
+                            -- One strike per pass, never per vehicle: a crash scene with several
+                            -- matching cars in one sample must not satisfy the threshold at once.
+                            if magnetoHeld then
+                                confirm(
+                                    'Magneto', 'magneto-airborne', 3, 6000,
+                                    'Locally-owned NPC vehicle stayed airborne', 'entity'
+                                )
+                            end
                             if enabled('AntiAttachVehicles') then
                                 for vehicle, firstOwnedAt in Trusted.pairs(state.ownedVehicles) do
                                     local stillExists = native('DoesEntityExist', false, vehicle)
@@ -17762,6 +17775,7 @@ end)
                     else
                         state.knownVehicles = {}
                         state.ownedVehicles = {}
+                        state.magnetoAirborneStreaks = {}
                         state.vehiclePoolBaselineReady = false
                         resetStrike('isolated-vehicle')
                     end
