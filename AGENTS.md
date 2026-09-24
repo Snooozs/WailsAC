@@ -1490,22 +1490,21 @@ deployed/getestet.
   Spieler für ein Loadout, das der Server selbst vergeben hat.
 - **Server-autoritative Waffenpfade an bestehenden Schaltern, kein neuer Config-Key** (Begründung
   `fc3fa28`, `8054a92`, `9f55ad9`; ein additiver Schlüssel wäre der Vier-Stellen-Vertrag ohne Gewinn;
-  beide Trägerschalter starten deaktiviert). **Sie präventieren, bannen aber (noch) nicht**, weil keiner
-  je auf einem FXServer lief und ein Bundle die ganze Flotte gleichzeitig erreicht. Hochstufen auf Ban,
-  sobald Livedaten zeigen, dass die Warnungen nur echte Träger treffen (je eine Zeile; der Test pinnt
-  aktuell ausdrücklich die **Abwesenheit** des Bans).
+  beide Trägerschalter starten deaktiviert). **Seit 2026-09-24 bannen alle drei** (Owner-Entscheidung
+  nach Regel Nr. 2), obwohl keiner je auf einem FXServer lief — ein Bundle erreicht die ganze Flotte
+  gleichzeitig, eine falsche Annahme wäre ein Massen-Fehlban. Bei Fehlbans zuerst hier zurückstufen.
   * **Projektil-Carrier an `AntiSpoofedBullets`** (`startProjectileEvent` gegen den replizierten
     Waffenzustand). Tragende Guards: **Fahrzeuge** (ein Jet erzeugt Projektile ohne gehaltene Waffe), die
     **750ms-`weaponHistory`** (Wurfwaffen schalten direkt zurück) und der **Action-Grant**. Cancel ab
-    `cancelStrikes`, ab `banStrikes` nur Panel-Warnung; `projectileOwnerLimits` hält beide zusammen, der
+    `cancelStrikes`, Ban ab `banStrikes`; `projectileOwnerLimits` hält beide zusammen, der
     Test pinnt `banStrikes > cancelStrikes` als Beziehung und ein Fenster über mehrere Würfe.
   * **Bullet-Lane (`9f55ad9`):** ein Schadens-/Projektil-Event, dessen replizierter Waffen-Read bestätigt
     0 ergibt (`selectedWeaponOk`), wird wie jeder Mismatch geurteilt; ein unaufgelöster Read bleibt
-    fail-open. Ein Schuss-Event ohne OneSync-`IsPlayerFreeAiming` cancelt und strikt, bannt aber nicht
-    (Native serverseitig unverifiziert). Nicht auf den Wurfpfad erweitert.
+    fail-open. Ein besitzerloser Schuss ohne OneSync-`IsPlayerFreeAiming` wird immer gecancelt, drei in 5 s
+    → Ban (Native serverseitig unverifiziert). Nicht auf den Wurfpfad erweitert.
   * **`WeaponBlacklist` auf der replizierten Waffe** (derselbe owner-kuratierte `BlackListedWeapons`-Satz,
-    dort durchgesetzt, wo ein Mod-Menü im anderen Prozess nicht hinkommt): drei Treffer in 15 s, ein
-    sauberes Sample löscht die Serie; meldet nur. **Nur Gehaltenes ist sichtbar** — akzeptiert.
+    dort durchgesetzt, wo ein Mod-Menü im anderen Prozess nicht hinkommt): drei Treffer in 15 s → Ban, ein
+    sauberes Sample löscht die Serie. **Nur Gehaltenes ist sichtbar** — akzeptiert.
   * **Fahrzeugprüfung** mit `GetVehiclePedIsIn` **und** `IsPedInAnyVehicle` (ersteres liefert während
     Ein-/Ausstiegsanimationen 0). Ein fehlgeschlagener Read ist ein explizites **Unbekannt**, kein
     Nachweis „zu Fuß“ — dort wird nicht geurteilt.
@@ -1829,9 +1828,16 @@ deployed/getestet.
   Spielers, wird Owner und löscht es als ganz normaler Owner (`entityRemoved` ist nicht cancelbar). Die
   OneSync-Teleport-Lane setzte ihre Baseline bei jedem Statuswechsel zurück und sah den Sprung
   ON_FOOT → IN_VEHICLE nie. Jetzt gilt für diesen Übergang eine eigene Hülle: `max(10 m, max(Ped-, Fahrzeuggeschwindigkeit) × Zeit + 10 m)`; Ped-Speed, damit Hinsprinten (~7 m/s) nicht zählt.
+  **Fahrzeug-Teleport (IN_VEHICLE → IN_VEHICLE, IN_VEHICLE ↔ ON_FOOT):** vorher ungeprüft („mit Auto zum
+  Wegpunkt"). Hülle `max(50 m, schnellste Ped-/Fahrzeuggeschwindigkeit beider Samples × Zeit × 1,5 + 25 m)`,
+  derselbe Grant-/Witness-/Strike-Pfad wie zu Fuß (`TeleportDetectionThreshold`, 8 s); ein angehängtes
+  Fahrzeug (Cargobob, Abschlepper) wird nie beurteilt. Der Teleport-Strike überlebt Statuswechsel jetzt
+  (Zwei-Hop über Einsteigen), Speed/NoClip-Serien werden weiter zurückgesetzt. `shared.lua` meldet
+  `SetEntityCoords(NoOffset)` auf das eigene Fahrzeug (Client) bzw. dessen Fahrer (Server) als `movement`,
+  damit Garagen-/Interior-Teleports mit Auto entschuldigt sind.
   Ist das Fahrzeug von einem anderen verbundenen Spieler erzeugt (`NetworkGetFirstEntityOwner`) oder sitzt
   einer darin → sofort Ban unter `Teleport`. Nur ein serverseitiger `movement`-Grant entschuldigt das,
-  bewusst **nicht** der Client-Movement-Witness. Warp ins eigene oder unbesessene Fahrzeug: nur Dev-Log.
+  bewusst **nicht** der Client-Movement-Witness. Warp ins eigene oder unbesessene Fahrzeug läuft über die Fahrzeug-Teleport-Hülle oben (Strike statt Sofort-Ban).
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

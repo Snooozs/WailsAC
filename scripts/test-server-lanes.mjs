@@ -174,6 +174,12 @@ end
 function NetworkGetFirstEntityOwner(e) return entities[e] and (entities[e].firstOwner or entities[e].owner) or -1 end
 function HasEntityBeenMarkedAsNoLongerNeeded(e) return entities[e].released == true end
 ${releasedPedHelpers}
+Wails = { RuntimeSettings = {} }
+serverMovementStrikes, witnesses = {}, 0
+function WailsSessionSecurityPrivate.consumeClientMovementWitness()
+    if witnesses > 0 then witnesses = witnesses - 1 return true end
+    return false
+end
 local function warpLane(src, previous, current, teleportActive)
     local now = clock
 ${warpBlock}
@@ -818,6 +824,7 @@ local function warpWorld(vehicleFields)
     vehicleFields.type = 2
     ped(500, vehicleFields)
     entities[101].vehicle = 500
+    serverMovementStrikes, witnesses = {}, 0
 end
 local function warpState(x, sampledAt, status)
     return { status = status, connectionEpoch = 1, ped = 101, sampledAt = sampledAt, health = 100,
@@ -853,6 +860,42 @@ check('a server movement grant excuses the warp', #bans, 0)
 grants.movement = nil
 warp(300, false)
 check('Teleport off never judges the warp', #bans, 0)
+
+-- ---- Teleport with or out of a vehicle (strike path, threshold 2) ----
+local function hop(fromX, toX, fromStatus, toStatus, speed)
+    local before = warpState(fromX, clock - 1000, fromStatus)
+    local after = warpState(toX, clock, toStatus)
+    if speed then before.vehicle, after.vehicle = { speed = speed }, { speed = speed } end
+    warpLane(1, before, after, true)
+end
+warpWorld({ owner = 1, firstOwner = 1 })
+hop(0, 800, 'IN_VEHICLE', 'IN_VEHICLE')
+check('one car teleport is a strike, not a ban', #bans, 0)
+hop(800, 1600, 'IN_VEHICLE', 'IN_VEHICLE')
+check('two car teleports ban', bans[1] and bans[1].detection, 'Teleport')
+warpWorld({ owner = 1, firstOwner = 1 })
+for _ = 1, 4 do hop(0, 70, 'IN_VEHICLE', 'IN_VEHICLE', 60.0) end
+check('a fast car is never a teleport', #bans, 0)
+warpWorld({ owner = 1, firstOwner = 1 })
+entities[101].vehicle = nil
+hop(0, 500, 'IN_VEHICLE', 'ON_FOOT')
+hop(500, 1000, 'IN_VEHICLE', 'ON_FOOT')
+check('teleporting out of a car twice bans', #bans, 1)
+warpWorld({ owner = 1, firstOwner = 1 })
+hop(0, 60, 'ON_FOOT', 'IN_VEHICLE')
+hop(0, 60, 'ON_FOOT', 'IN_VEHICLE')
+check('a far warp into an own car twice bans', #bans, 1)
+warpWorld({ owner = 1, firstOwner = 1, attachedTo = 777 })
+for _ = 1, 4 do hop(0, 800, 'IN_VEHICLE', 'IN_VEHICLE') end
+check('a carried (attached) vehicle is never judged', #bans, 0)
+warpWorld({ owner = 1, firstOwner = 1 })
+witnesses = 2
+hop(0, 800, 'IN_VEHICLE', 'IN_VEHICLE')
+hop(800, 1600, 'IN_VEHICLE', 'IN_VEHICLE')
+check('client movement witnesses excuse framework car teleports', #bans, 0)
+warpWorld({ firstOwner = 2, owner = 1 })
+warp(300)
+check('a foreign warp-in bans exactly once', #bans, 1)
 
 return cases
 `;

@@ -9119,7 +9119,12 @@ assert.match(spoofedBulletServerBlock, /if confirmed then[\s\S]*CancelEvent\(\)/
 assert.match(spoofedBulletServerBlock, /if evidenceCount >= 2[\s\S]*TriggerClientEvent\(/);
 assert.match(spoofedBulletServerBlock, /local challengeId = \(spoofedBulletChallengeSequences\[sender\] or 0\) \+ 1/);
 assert.doesNotMatch(spoofedBulletServerBlock, /normalizedPayload,[\s\S]*damageTime/);
-assert.doesNotMatch(spoofedBulletServerBlock, /return ban\(sender, 'AntiSpoofedBullets'/);
+// The weapon-identity lane itself never bans; only its client corroboration can. The unaimed-shot
+// lane after it bans on its own (owner decision 2026-09-24), so the check stops at its marker.
+assert.doesNotMatch(
+  spoofedBulletServerBlock.slice(0, spoofedBulletServerBlock.indexOf('Independent of the weapon-identity check above')),
+  /\bban\(sender, 'AntiSpoofedBullets'/,
+);
 assert.match(server, /AntiSpoofedBullets = \{ weapon = true \}/);
 // selectedWeaponOk (not `selectedWeapon ~= 0`) gates the mismatch branch: an unarmed ped already
 // reads as WEAPON_UNARMED and mismatches any real gun payload through the ordinary branch, so a
@@ -9131,15 +9136,14 @@ assert.doesNotMatch(spoofedBulletServerBlock, /and selectedWeapon ~= 0\b/);
   const unaimedMarkerIndex = spoofedBulletServerBlock.indexOf('Independent of the weapon-identity check above');
   assert.notEqual(unaimedMarkerIndex, -1, 'missing unaimed-shot block marker');
   const unaimedBlock = spoofedBulletServerBlock.slice(unaimedMarkerIndex);
-  // Never tested live: IsPlayerFreeAiming is not called server-side anywhere else in this
-  // codebase, so this stays cancel-and-warn, exactly like the projectile carrier lane, until a
-  // real FXServer run confirms the native answers meaningfully for a remote ped.
+  // Promoted to ban on owner request 2026-09-24, still unverified live: every shot is cancelled,
+  // but the ban needs a strike series of at least three, never a single sample.
   assert.match(unaimedBlock, /IsPlayerFreeAiming/);
   assert.match(unaimedBlock, /aimOk and aiming == false/);
   assert.match(unaimedBlock, /CancelEvent\(\)/);
-  assert.match(unaimedBlock, /emitPanelLog\(/);
-  assert.doesNotMatch(unaimedBlock, /return ban\(sender, 'AntiSpoofedBullets'/);
-  assert.doesNotMatch(unaimedBlock, /\bban\(sender, 'AntiSpoofedBullets'/);
+  const unaimedStrikes = Number(/'not-aiming',\s*(\d+),/.exec(unaimedBlock)?.[1]);
+  assert.ok(unaimedStrikes >= 3, 'the unaimed-shot ban needs at least three strikes');
+  assert.match(unaimedBlock, /if confirmed then\s*return ban\(sender, 'AntiSpoofedBullets'/);
   // Drive-by has its own aim state this native was never confirmed to represent - vehicle
   // occupants must be excluded outright, same guard the projectile carrier lane already uses.
   assert.match(unaimedBlock, /GetVehiclePedIsIn/);
@@ -9826,12 +9830,17 @@ assert.match(
   /if not WailsSessionSecurityPrivate\.consumeClientMovementWitness\(src\) then\s*local threshold = Wails\.RuntimeSettings\.TeleportDetectionThreshold or 2\s*local confirmed = strikeState\(serverMovementStrikes, src, 'teleport', threshold, 8000\)/,
   "the client movement witness may only gate the Teleport strike, never the ban call directly",
 );
-const movementWitnessLanes = serverMovementMirror.match(/consumeClientMovementWitness/g) ?? [];
-assert.equal(
-  movementWitnessLanes.length,
-  1,
-  "SpeedHack and NoClip must keep the server-issued grant as their only movement authority",
-);
+// Two Teleport lanes (on foot, and with/out of a vehicle) may spend it; every use must feed the
+// Teleport strike right after it, never a SpeedHack/NoClip verdict.
+const movementWitnessLanes = [...serverMovementMirror.matchAll(/consumeClientMovementWitness/g)];
+assert.ok(movementWitnessLanes.length >= 1);
+for (const use of movementWitnessLanes) {
+  assert.match(
+    serverMovementMirror.slice(use.index, use.index + 400),
+    /Wails\.RuntimeSettings\.TeleportDetectionThreshold or 2\s*local confirmed(?:, count)? = strikeState\(serverMovementStrikes, src, 'teleport', threshold, 8000\)/,
+    "SpeedHack and NoClip must keep the server-issued grant as their only movement authority",
+  );
+}
 assert.doesNotMatch(
   blockBetween(serverMovementMirror, "if not granted and speedCandidate then", "current.sampledAt = now"),
   /consumeClientMovementWitness/,

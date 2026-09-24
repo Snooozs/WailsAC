@@ -18238,22 +18238,14 @@ end)
                                     tostring(listedName or held),
                                     evidence
                                 ))
-                                -- Same reasoning as the projectile lane above: never run live,
-                                -- and a published bundle hits every customer at once. Unlike that
-                                -- lane there is nothing to cancel here, so this is purely an
-                                -- operator signal for now - the client lane still removes the
-                                -- weapon and reports exactly as before, this only covers the case
-                                -- where the client has been silenced. Promote to ban once live
-                                -- data shows it firing only on real carriers.
+                                -- Covers a silenced client: the owner-curated list enforced on the
+                                -- replicated weapon. Promoted to ban on owner request 2026-09-24,
+                                -- not yet run on a live FXServer.
                                 if confirmed then
-                                    WailsSessionSecurityPrivate.emitPanelLog(
-                                        'warning',
-                                        'Blacklisted weapon',
-                                        ('%s is holding blacklisted weapon %s according to the server (not banned)'):format(
-                                            tostring(GetPlayerName(src) or ('#' .. tostring(src))),
-                                            tostring(listedName or held)
-                                        )
-                                    )
+                                    ban(src, 'WeaponBlacklist', ('Server replicated blacklisted weapon %s held %d times'):format(
+                                        tostring(listedName or held),
+                                        evidence
+                                    ))
                                 end
                             elseif weaponBlacklistStrikes[src] then
                                 weaponBlacklistStrikes[src]['held'] = nil
@@ -18387,6 +18379,7 @@ end)
                                 -- player created or sits in, one warp bans: that is the take-over
                                 -- used to delete or steal it. Only a server-issued movement grant
                                 -- excuses it; the forgeable client witness does not.
+                                local warpedIntoForeignVehicle = false
                                 if current and previous and teleportActive
                                     and current.status == 'IN_VEHICLE' and previous.status == 'ON_FOOT'
                                     and previous.connectionEpoch == current.connectionEpoch
@@ -18425,11 +18418,64 @@ end)
                                             end
                                         end
                                         if victim then
+                                            warpedIntoForeignVehicle = true
                                             ban(src, 'Teleport', ('Warped %.0fm into a vehicle of player %s'):format(
                                                 warpDistance, tostring(victim)
                                             ))
+                                        end
+                                    end
+                                end
+                                -- Teleport with or out of a vehicle. The on-foot lane only judges
+                                -- ON_FOOT -> ON_FOOT, so "teleport to waypoint" in a car, a warp
+                                -- from car to car and a jump out of a car were never judged. Same
+                                -- grant/witness/strike path as the on-foot lane; the envelope uses
+                                -- the fastest replicated ped or vehicle speed of both samples with
+                                -- 1.5x headroom for speed lagging behind coordinates. A vehicle
+                                -- attached to something (Cargobob, tow) can report zero speed
+                                -- while carried, so it is never judged.
+                                if current and previous and teleportActive and not warpedIntoForeignVehicle
+                                    and (current.status == 'IN_VEHICLE' or previous.status == 'IN_VEHICLE')
+                                    and (current.status == 'IN_VEHICLE' or current.status == 'ON_FOOT')
+                                    and (previous.status == 'IN_VEHICLE' or previous.status == 'ON_FOOT')
+                                    and previous.connectionEpoch == current.connectionEpoch
+                                    and previous.ped == current.ped
+                                then
+                                    local function fastest(state)
+                                        local pedSpeed = type(state.speed) == 'number' and math.abs(state.speed) or 0.0
+                                        local carSpeed = state.vehicle and type(state.vehicle.speed) == 'number'
+                                            and math.abs(state.vehicle.speed) or 0.0
+                                        return math.max(pedSpeed, carSpeed)
+                                    end
+                                    local jx = current.position.x - previous.position.x
+                                    local jy = current.position.y - previous.position.y
+                                    local jz = current.position.z - previous.position.z
+                                    local jump = math.sqrt(jx * jx + jy * jy + jz * jz)
+                                    local jumpElapsed = math.min(5.0, math.max(0.001,
+                                        WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt) / 1000))
+                                    local speed = math.min(250.0, math.max(fastest(previous), fastest(current)))
+                                    if jump > math.max(50.0, speed * jumpElapsed * 1.5 + 25.0)
+                                        and not WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
+                                    then
+                                        local carOk, car = pcall(GetVehiclePedIsIn, current.ped, false)
+                                        local attachedOk, attachedTo = false, 0
+                                        if carOk and type(car) == 'number' and car ~= 0 then
+                                            attachedOk, attachedTo = pcall(GetEntityAttachedTo, car)
                                         else
-                                            logPlayerDev(src, ('warped %.0fm into an own/unowned vehicle (not judged)'):format(warpDistance))
+                                            attachedOk = carOk
+                                        end
+                                        if attachedOk and attachedTo == 0
+                                            and not WailsSessionSecurityPrivate.consumeClientMovementWitness(src)
+                                        then
+                                            local threshold = Wails.RuntimeSettings.TeleportDetectionThreshold or 2
+                                            local confirmed, count = strikeState(serverMovementStrikes, src, 'teleport', threshold, 8000)
+                                            logPlayerDev(src, ('%s -> %s jump of %.0fm at %.0fm/s %d/%d'):format(
+                                                previous.status, current.status, jump, speed, count, threshold
+                                            ))
+                                            if confirmed then
+                                                ban(src, 'Teleport', ('Server confirmed repeated %.1fm %s -> %s displacement'):format(
+                                                    jump, previous.status, current.status
+                                                ))
+                                            end
                                         end
                                     end
                                 end
@@ -18438,7 +18484,10 @@ end)
                                         and current.vehicleStateKnown == true and now or nil
                                 end
                                 trustedMovement[src] = current
-                                serverMovementStrikes[src] = nil
+                                -- Teleport strikes span status changes: a two-hop pattern across
+                                -- getting into a car must still add up. Speed/NoClip series reset.
+                                local teleportStrike = serverMovementStrikes[src] and serverMovementStrikes[src].teleport
+                                serverMovementStrikes[src] = teleportStrike and { teleport = teleportStrike } or nil
                             else
                                 if current.vehicleStateKnown == true
                                     and previous.vehicleStateKnown == true
@@ -18970,27 +19019,14 @@ end)
                             projectileOwnerLimits.windowMs
                         )
                         if evidence >= projectileOwnerLimits.cancelStrikes then CancelEvent() end
-                        -- Prevention now, enforcement later. This lane has never run on a real
-                        -- FXServer, and a published bundle reaches the whole fleet at once, so a
-                        -- wrong assumption here is a simultaneous mass false ban rather than a
-                        -- missed cheat. Cancelling already removes the effect - the projectile
-                        -- does not spawn - so holding the ban back costs prevention nothing.
-                        --
-                        -- Same treatment AntiRequestControl's ownership branch documents for its
-                        -- own ambiguous replicated signal. Promote to ban once live data shows the
-                        -- warning below firing only on real carriers; that is a one-line change.
+                        -- Cancel from cancelStrikes, ban from banStrikes. Promoted to ban on owner
+                        -- request 2026-09-24, not yet run on a live FXServer.
                         if evidence >= projectileOwnerLimits.banStrikes then
-                            WailsSessionSecurityPrivate.emitPanelLog(
-                                'warning',
-                                'Projectile carrier',
-                                ('%s fired a projectile carried by %s while the server replicates %s (%d samples, blocked, not banned)'):format(
-                                    tostring(GetPlayerName(sender) or ('#' .. tostring(sender))),
-                                    tostring(normalizedCarrier),
-                                    tostring(normalizedSelected),
-                                    evidence
-                                )
-                            )
-                            return
+                            return ban(sender, 'AntiSpoofedBullets', ('Projectile carrier %s fired while the server replicates %s, %d times'):format(
+                                tostring(normalizedCarrier),
+                                tostring(normalizedSelected),
+                                evidence
+                            ))
                         end
                         logPlayerDev(sender, ('projectile carrier mismatch %d/%d: payload %s, server %s'):format(
                             evidence,
@@ -19576,18 +19612,15 @@ end)
                         spoofedBulletStrikes,
                         sender,
                         'not-aiming',
-                        2,
-                        4000
+                        3,
+                        5000
                     )
+                    -- Promoted to ban on owner request 2026-09-24; one strike more than the old
+                    -- warning because the remote free-aim read is still unverified live.
                     if confirmed then
-                        WailsSessionSecurityPrivate.emitPanelLog(
-                            'warning',
-                            'Unaimed shot',
-                            ('%s fired a weapon damage event while the server reads no free-aim (%d samples, blocked, not banned - promote once live-verified)'):format(
-                                tostring(GetPlayerName(sender) or ('#' .. tostring(sender))),
-                                evidenceCount
-                            )
-                        )
+                        return ban(sender, 'AntiSpoofedBullets', ('Owner-less shot without server free-aim, %d times'):format(
+                            evidenceCount
+                        ))
                     end
                 end
             end

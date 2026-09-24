@@ -416,15 +416,12 @@ function blockBetween(source, start, end) {
     lane.indexOf('onFootKnown') < lane.indexOf('GetSelectedPedWeapon'),
     'the vehicle guard must be decided before the weapon comparison',
   );
-  // Prevention is live, enforcement is not. Both lanes cancel or warn but must not ban until live
-  // data exists: a published bundle reaches every customer at once, so a wrong assumption here is
-  // a simultaneous mass false ban rather than a missed cheat. Cancelling already removes the
-  // effect, so holding the ban back costs prevention nothing.
-  assert.ok(
-    !/ban\(sender, 'AntiSpoofedBullets', \('Projectile carrier/.test(server),
-    'the projectile lane must not enforce before it has run on a real server',
+  // Promoted to ban on owner request 2026-09-24 (not yet live-verified). The ban sits behind the
+  // banStrikes gate, which the limits check below keeps above cancelStrikes.
+  assert.match(
+    lane,
+    /if evidence >= projectileOwnerLimits\.banStrikes then\s*return ban\(sender, 'AntiSpoofedBullets', \('Projectile carrier/,
   );
-  assert.match(lane, /emitPanelLog\(/);
   // Throwables switch the ped back to the previous weapon immediately after the throw, so the
   // replicated weapon at judgment time is routinely the next one rather than the thrower.
   assert.match(lane, /previousFresh/);
@@ -467,13 +464,9 @@ function blockBetween(source, start, end) {
   // verdict - and a clean sample has to clear the series, or strikes accumulate across a session.
   assert.match(lane, /strikeState\([\s\S]{0,120}?weaponBlacklistStrikes, src, 'held', 3, 15000/);
   assert.match(lane, /weaponBlacklistStrikes\[src\]\['held'\] = nil/);
-  // Same holding pattern. Nothing to cancel here, so this is purely an operator signal for now -
-  // the client lane still removes the weapon and reports exactly as before.
-  assert.ok(
-    !/ban\(src, 'WeaponBlacklist', \('Blacklisted weapon/.test(server),
-    'the server blacklist lane must not enforce before it has run on a real server',
-  );
-  assert.match(lane, /emitPanelLog\(/);
+  // Promoted to ban on owner request 2026-09-24 (not yet live-verified), only once the strike
+  // series above is confirmed.
+  assert.match(lane, /if confirmed then\s*ban\(src, 'WeaponBlacklist'/);
   // Same list as the client lane, not a second copy that can drift.
   assert.doesNotMatch(lane, /BlackListedWeapons'\]\s*=|local blacklist = \{/);
 }

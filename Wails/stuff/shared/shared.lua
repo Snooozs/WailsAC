@@ -1543,10 +1543,21 @@ local function entityModel(entity)
 end
 
 for _, nativeName in ipairs({
-    'SetEntityCoords', 'SetEntityCoordsNoOffset', 'SetPedCoordsKeepVehicle',
-    'SetPedIntoVehicle', 'TaskWarpPedIntoVehicle',
+    'SetPedCoordsKeepVehicle', 'SetPedIntoVehicle', 'TaskWarpPedIntoVehicle',
 }) do
     installHook(nativeName, 'movement', playerPedTarget)
+end
+-- A script moving the player's own vehicle moves the player with it (garage, interior, impound).
+-- Server side only the driver counts: an empty car's network owner is just whoever stands nearby.
+local function movedPlayerTarget(entity)
+    local target = playerPedTarget(entity)
+    if target or not entity or entity == 0 then return target end
+    if not isServer then return vehicleTarget(entity) end
+    if type(GetPedInVehicleSeat) ~= 'function' then return nil end
+    return serverPlayerForPed(GetPedInVehicleSeat(entity, -1))
+end
+for _, nativeName in ipairs({ 'SetEntityCoords', 'SetEntityCoordsNoOffset' }) do
+    installHook(nativeName, 'movement', movedPlayerTarget)
 end
 installHook('StartPlayerTeleport', 'movement', playerTarget)
 if not isServer then
