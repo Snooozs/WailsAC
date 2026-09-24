@@ -94,6 +94,9 @@ function GetEntityHealth(e) return entities[e].health end
 function GetEntityHeading() return 0.0 end
 function GetVehiclePedIsIn(p) return entities[p].vehicle or 0 end
 function IsPedInAnyVehicle(p) return (entities[p].vehicle or 0) ~= 0 end
+function IsPedSwimming(p) return entities[p].swimming == true end
+function GetEntityModel(e) return entities[e] and entities[e].model or 0 end
+function GetEntityAttachedTo(e) return entities[e] and entities[e].attachedTo or 0 end
 function GetSelectedPedWeapon(p) return entities[p].weapon or GetHashKey('WEAPON_UNARMED') end
 local function playerField(src, key, default)
     local p = players[tonumber(src)]
@@ -546,6 +549,78 @@ for _ = 1, 14 do
 end
 check('a stale dead claim never bans', #bans, 0)
 
+-- ---- AntiSwimStateSpoof / AntiModelStateSpoof / AntiAttachStateSpoof ----
+stateWorld({})
+enabledSet.AntiSwimStateSpoof = true
+claimTicks({ swimming = true }, 8000)
+check('swim claim under the span never bans', #bans, 0)
+claimTicks({ swimming = true }, 4000)
+check('swim claim on land for the span bans', #bans, 1)
+check('swim claim ban type', bans[1] and bans[1].detection, 'AntiSwimStateSpoof')
+stateWorld({ swimming = true })
+enabledSet.AntiSwimStateSpoof = true
+claimTicks({ swimming = true }, 14000)
+check('swim claim matching the server never bans', #bans, 0)
+stateWorld({ vehicle = 500 })
+enabledSet.AntiSwimStateSpoof = true
+claimTicks({ swimming = true }, 14000)
+check('swim claim while the server sees a vehicle never bans', #bans, 0)
+
+local FREEMODE, ANIMAL = 1885233650, 3462393972
+local function modelTicks(claims, ms)
+    for step = 1, ms // 1000 do
+        clock = clock + 1000
+        receiveClaim(1, { model = type(claims) == 'table' and claims[(step - 1) % #claims + 1] or claims })
+        judgeReplicatedPlayerState(1, 101, clock)
+    end
+end
+stateWorld({ model = ANIMAL })
+enabledSet.AntiModelStateSpoof = true
+modelTicks(FREEMODE, 13000)
+check('stable model claim contradicting the server bans', #bans, 1)
+check('model claim ban type', bans[1] and bans[1].detection, 'AntiModelStateSpoof')
+stateWorld({ model = FREEMODE })
+enabledSet.AntiModelStateSpoof = true
+modelTicks(FREEMODE, 14000)
+check('matching model never bans', #bans, 0)
+stateWorld({ model = ANIMAL })
+enabledSet.AntiModelStateSpoof = true
+modelTicks({ FREEMODE, 1885233651, 1885233652 }, 20000)
+check('a model changing every claim is never judged', #bans, 0)
+stateWorld({ model = ANIMAL - 4294967296 })
+enabledSet.AntiModelStateSpoof = true
+modelTicks(ANIMAL, 14000)
+check('a signed server hash equals its unsigned claim', #bans, 0)
+
+stateWorld({})
+enabledSet.AntiAttachStateSpoof = true
+claimTicks({ attached = true }, 12000)
+check('attach claim while replicated free bans', #bans, 1)
+check('attach claim ban type', bans[1] and bans[1].detection, 'AntiAttachStateSpoof')
+stateWorld({ attachedTo = 777 })
+enabledSet.AntiAttachStateSpoof = true
+claimTicks({ attached = true }, 14000)
+check('attach claim matching the server never bans', #bans, 0)
+stateWorld({ vehicle = 500 })
+enabledSet.AntiAttachStateSpoof = true
+claimTicks({ attached = true }, 14000)
+check('attach claim in a vehicle never bans', #bans, 0)
+
+for _, case in ipairs({
+    { 'AntiSwimStateSpoof', { swimming = true }, {} },
+    { 'AntiAttachStateSpoof', { attached = true }, {} },
+    { 'AntiModelStateSpoof', { model = FREEMODE }, { model = ANIMAL } },
+}) do
+    stateWorld(case[3])
+    enabledSet[case[1]] = true
+    for _ = 1, 14 do
+        clock = clock + 1000
+        clientLiveState[1] = { receivedAt = clock - 5000, skip = case[2], previousSkip = case[2] }
+        judgeReplicatedPlayerState(1, 101, clock)
+    end
+    check('a stale claim never bans ' .. case[1], #bans, 0)
+end
+
 -- Only a literal true survives sanitizing; anything else a client sends is no claim.
 local cleaned = sanitizeClientLiveState({ skip = { dead = 1, inVehicle = 'yes', spectator = {}, cutscene = true } })
 check('sanitize keeps a literal true', cleaned.skip.cutscene, true)
@@ -553,6 +628,11 @@ check('sanitize drops a numeric dead claim', cleaned.skip.dead, false)
 check('sanitize drops a string vehicle claim', cleaned.skip.inVehicle, false)
 check('sanitize drops a table spectator claim', cleaned.skip.spectator, false)
 check('sanitize ignores a non-table skip', sanitizeClientLiveState({ skip = true }).skip, nil)
+check('sanitize keeps an unsigned model', sanitizeClientLiveState({ skip = { model = 3462393972 } }).skip.model, 3462393972)
+check('sanitize drops a fractional model', sanitizeClientLiveState({ skip = { model = 1.5 } }).skip.model, nil)
+check('sanitize drops a negative model', sanitizeClientLiveState({ skip = { model = -1 } }).skip.model, nil)
+check('sanitize drops a model beyond 32 bits', sanitizeClientLiveState({ skip = { model = 4294967296 } }).skip.model, nil)
+check('sanitize drops a numeric attached claim', sanitizeClientLiveState({ skip = { attached = 1 } }).skip.attached, false)
 skipWorld()
 receiveClaim(1, CUTSCENE)
 clock = clock + 1000
@@ -639,6 +719,8 @@ assert.match(client, /Trusted\.pcall\(protectedDynamicFunctions\.GetGameplayCamR
 // A local (non-networked) vehicle must never become an in-vehicle claim: the server cannot see it.
 assert.match(client, /IsPedInAnyVehicle, ped, false\)[\s\S]{0,700}NetworkGetEntityIsNetworked, handle\)[\s\S]{0,200}state\.skip\.inVehicle = vehicleClaim/);
 assert.match(client, /'GetVehiclePedIsIn', 'NetworkGetEntityIsNetworked',/, "NetworkGetEntityIsNetworked must be pinned");
+// An attachment inside a vehicle or to a local parent is never claimed; a parentless one is.
+assert.match(client, /IsEntityAttached, ped\)\s*local attachClaim = [^\n]*\n\s*and not \(inVehicleOk and \(inVehicle == true or inVehicle == 1\)\)[\s\S]{0,200}GetEntityAttachedTo, ped\)[\s\S]{0,200}NetworkGetEntityIsNetworked, parent\)[\s\S]{0,200}state\.skip\.attached = attachClaim/);
 // The skip claims must come from the same pinned references the gameplay lanes skip on.
 assert.match(client, /Trusted\.pcall\(protectedDynamicFunctions\.IsCutscenePlaying\)[\s\S]{0,200}Trusted\.pcall\(protectedDynamicFunctions\.IsPlayerSwitchInProgress\)[\s\S]{0,120}state\.skip = \{/);
 

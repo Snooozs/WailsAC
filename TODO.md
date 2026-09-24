@@ -253,6 +253,14 @@
       Zug/Tram, Fahrzeug, das unter dem Spieler gelöscht wird. Tod: (3) Gegentest
       `IsPedDeadOrDying` auf `true` spoofen -> Ban nach ~10 s. (4) Gegenproben: normaler Tod und
       Respawn, `esx_ambulancejob`/QB-Laststand/Downed-Scripts, Revive durch einen Sanitäter.
+- [ ] **`AntiSwimStateSpoof`/`AntiModelStateSpoof`/`AntiAttachStateSpoof` live verifizieren (Stand
+      2026-09-24).** Nur statisch/fengari, Schalter aus. Zuerst messen (DevMode, alle drei aus):
+      liefern serverseitig `IsPedSwimming` und `GetEntityAttachedTo` für einen Spieler-Ped überhaupt
+      die erwarteten Werte (schwimmen, tauchen; von einem zweiten Spieler getragen/eskortiert)? Dann
+      je Gegentest (Native auf den falschen Wert spoofen -> Ban nach ~10 s) und Gegenproben:
+      Schwimmen: Tauchen, Jetski, Aus-dem-Wasser-Klettern. Modell: Character-Creator, Kleidungsladen,
+      Ped-Menü für Admins. Angehängt: Carry/Huckepack, Handschellen/Eskortieren, Kofferraum,
+      Sitz-Scripts, Tow-Truck.
 
 ## Claudes Ideen
 

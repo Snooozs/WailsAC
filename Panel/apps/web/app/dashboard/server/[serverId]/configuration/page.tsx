@@ -185,6 +185,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof",
       "AntiSkipStateSpoof", "AntiVehicleStateSpoof", "AntiDeathStateSpoof",
+      "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
     ],
   },
   {
@@ -430,6 +431,12 @@ const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
     "Not yet verified on a live server. Test on a staging server first, including dealership previews, test drives and scripts that warp players into vehicles.",
   AntiDeathStateSpoof:
     "Not yet verified on a live server. Test on a staging server first, including your ambulance, downed or last-stand scripts.",
+  AntiSwimStateSpoof:
+    "Not yet verified on a live server. Test on a staging server first, including diving, jet skis and leaving the water.",
+  AntiModelStateSpoof:
+    "Not yet verified on a live server. Test on a staging server first, including the character creator, clothing shops and any script that changes the player model.",
+  AntiAttachStateSpoof:
+    "Not yet verified on a live server. Test on a staging server first, including carry, piggyback, cuff/escort, trunk and sit scripts.",
   AntiTelemetrySpoof:
     "Not yet calibrated on a live server. Enable DevMode first and check the 'camera anti-spoof sample' lines in the player dev log: the client and server values must match while standing still. Only then turn this on.",
   AntiPedTaskHijack:
@@ -474,6 +481,15 @@ function optionDescription(key: string) {
   }
   if (key === "AntiDeathStateSpoof") {
     return "Bans a player whose Wails client keeps reporting a dead ped for 10 seconds while the game synchronises it to the server alive. Nearly every client check stands down while dead.";
+  }
+  if (key === "AntiSwimStateSpoof") {
+    return "Bans a player whose Wails client keeps reporting swimming for 10 seconds while the game synchronises their ped to the server on land. The client movement checks stand down while swimming.";
+  }
+  if (key === "AntiModelStateSpoof") {
+    return "Bans a player whose Wails client keeps reporting a different ped model for 10 seconds than the one the game synchronises to the server. Model changes in progress are never judged.";
+  }
+  if (key === "AntiAttachStateSpoof") {
+    return "Bans a player whose Wails client keeps reporting that their ped is attached to something for 10 seconds while the game synchronises it to the server unattached and on foot. The client movement checks stand down while attached.";
   }
   if (key === "AntiTelemetrySpoof") {
     return "Compares the camera rotation the Wails client reports with the one the game synchronises to the server, and bans when they disagree by more than 20 degrees for 10 seconds while both stand still.";

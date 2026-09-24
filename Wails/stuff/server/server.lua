@@ -15685,7 +15685,13 @@ local function sanitizeClientLiveState(data)
             spectator = data.skip.spectator == true,
             dead = data.skip.dead == true,
             inVehicle = data.skip.inVehicle == true,
+            swimming = data.skip.swimming == true,
+            attached = data.skip.attached == true,
         }
+        local model = data.skip.model
+        if type(model) == 'number' and model >= 0 and model < 4294967296 and model == math.floor(model) then
+            state.skip.model = model
+        end
     end
     if type(data.extraIdentifiers) == 'table' and #data.extraIdentifiers <= 3 then
         local identifiers = {}
@@ -16862,8 +16868,8 @@ end)
         skipStrikes = 3,
         skipWindowMs = 30000,
         skipJudged = {},
-        -- AntiVehicleStateSpoof/AntiDeathStateSpoof: a claim the server contradicts directly, held
-        -- well past replication lag and enter/exit animations.
+        -- AntiVehicle/Death/Swim/Model/AttachStateSpoof: a claim the server contradicts directly,
+        -- held well past replication lag and enter/exit animations.
         skipClaimSpanMs = 10000,
         -- Vanilla weapons.meta WeaponRange (CyCoSnag/snag_weapon_metas, cross-checked against two
         -- independent copies for WEAPON_ASSAULTRIFLE_MK2 and WEAPON_SNSPISTOL). The largest
@@ -17998,10 +18004,10 @@ end)
             local skip = type(live) == 'table' and live.skip or nil
             local fresh = type(skip) == 'table' and type(live.receivedAt) == 'number'
                 and P.timerElapsed(now, live.receivedAt) <= P.telemetryClaimLimits.freshMs
+            local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+            local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, ped, false)
+            local onFoot = vehicleOk and anyOk and vehicle == 0 and anyVehicle ~= true and anyVehicle ~= 1
             if activeFor(src, 'AntiVehicleStateSpoof', now) then
-                local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
-                local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, ped, false)
-                local onFoot = vehicleOk and anyOk and vehicle == 0 and anyVehicle ~= true and anyVehicle ~= 1
                 local different = fresh and skip.inVehicle == true and onFoot and alive
                 if P.observeTelemetryDivergence(src, 'vehicle-claim', different, now, lane.skipClaimSpanMs) then
                     ban(src, 'AntiVehicleStateSpoof', 'Client kept reporting a vehicle while the replicated ped was on foot')
@@ -18014,6 +18020,36 @@ end)
                     ban(src, 'AntiDeathStateSpoof', ('Client kept reporting a dead ped while the replicated ped had %d health'):format(
                         math.floor(rawHealth)
                     ))
+                end
+            end
+            if activeFor(src, 'AntiSwimStateSpoof', now) then
+                local swimmingOk, swimming = pcall(IsPedSwimming, ped)
+                local different = fresh and skip.swimming == true and swimmingOk
+                    and swimming ~= true and swimming ~= 1 and onFoot and alive
+                if P.observeTelemetryDivergence(src, 'swim-claim', different, now, lane.skipClaimSpanMs) then
+                    ban(src, 'AntiSwimStateSpoof', 'Client kept reporting swimming while the replicated ped was not')
+                end
+            end
+            if activeFor(src, 'AntiModelStateSpoof', now) then
+                -- Only a model the client reported twice in a row: a character creator cycling
+                -- through models is always ahead of replication and must never count.
+                local claimed = fresh and type(skip.model) == 'number'
+                    and type(live.previousSkip) == 'table' and live.previousSkip.model == skip.model
+                    and skip.model or nil
+                local modelOk, model = pcall(GetEntityModel, ped)
+                local serverModel = modelOk and type(model) == 'number' and model % 4294967296 or nil
+                local different = claimed ~= nil and serverModel ~= nil and serverModel ~= claimed and alive
+                if P.observeTelemetryDivergence(src, 'model-claim', different, now, lane.skipClaimSpanMs) then
+                    ban(src, 'AntiModelStateSpoof', ('Client kept reporting model %.0f while the replicated ped was %.0f'):format(
+                        claimed, serverModel
+                    ))
+                end
+            end
+            if activeFor(src, 'AntiAttachStateSpoof', now) then
+                local parentOk, parent = pcall(GetEntityAttachedTo, ped)
+                local different = fresh and skip.attached == true and parentOk and parent == 0 and onFoot and alive
+                if P.observeTelemetryDivergence(src, 'attach-claim', different, now, lane.skipClaimSpanMs) then
+                    ban(src, 'AntiAttachStateSpoof', 'Client kept reporting an attached ped while the replicated ped was free')
                 end
             end
         end

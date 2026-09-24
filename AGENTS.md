@@ -1877,6 +1877,17 @@ deployed/getestet.
     setzen den Spieler in ein nicht vernetztes Fahrzeug, das der Server nie sieht — ohne diese
     Ausnahme ein sicherer Fehlban. Ein Cheat, der zusätzlich `GetVehiclePedIsIn` auf ein lokales
     Handle fälscht, entgeht dem bewusst.
+  - `AntiSwimStateSpoof`/`AntiModelStateSpoof`/`AntiAttachStateSpoof` (Stand 2026-09-24, Owner-
+    Freigabe nach Regel Nr. 2), gleiches Schema, 10 s: `skip.swimming` gegen serverseitiges
+    `IsPedSwimming` (nur zu Fuß); `skip.model` gegen `GetEntityModel % 2^32`, **nur wenn zwei
+    Claims hintereinander dasselbe Modell nennen** (ein Character-Creator ist der Replikation immer
+    voraus); `skip.attached` gegen `GetEntityAttachedTo == 0`, nur zu Fuß — clientseitig nie
+    im Fahrzeug und nie an einen lokalen Parent (Sitz-/Emote-Props), aber ein Attach **ohne** Parent
+    zählt, das ist der reine Spoof. Modell-Hashes in Ban-Reasons mit `%.0f`, nicht `%d`: fengari hat
+    keine 64-Bit-Integer und wirft bei Hashes über 2^31. **Bewusst nicht gebaut:** Ragdoll (kippt
+    im Schusswechsel mehrfach, die Paar-Prüfung setzt einen durchgehenden Zustand voraus),
+    `IsPedFalling`/Fallschirm (keine Server-Native), `IsEntityPositionFrozen` (Server-Native
+    unverifiziert).
   `observeTelemetryDivergence` hat dafuer einen optionalen `spanMs`. Verhaltenstest:
   `scripts/test-server-lanes.mjs` (echte Lua-VM, ausgelieferte Bloecke, gestubbte Welt).
 - **Die serverweiten Nebenwirkungen stehen sichtbar am Panel-Schalter, nicht im Tooltip.**

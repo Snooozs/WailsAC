@@ -9927,6 +9927,26 @@ threadRuntime.create(function()
                         end
                     end
                     state.skip.inVehicle = vehicleClaim
+                    local swimmingOk, swimming = Trusted.pcall(protectedDynamicFunctions.IsPedSwimming, ped)
+                    state.skip.swimming = swimmingOk and (swimming == true or swimming == 1)
+                    local modelOk, model = Trusted.pcall(protectedDynamicFunctions.GetEntityModel, ped)
+                    if modelOk and Trusted.type(model) == 'number' and model == Trusted.math.floor(model) then
+                        state.skip.model = model % 4294967296
+                    end
+                    -- Seated in a vehicle the ped is attached to it, and the server reads vehicle
+                    -- occupancy separately; a local parent (sit/emote prop) does not exist
+                    -- server-side. Neither is claimed. A spoofed attachment with no parent at all is.
+                    local attachedOk, attached = Trusted.pcall(protectedDynamicFunctions.IsEntityAttached, ped)
+                    local attachClaim = attachedOk and (attached == true or attached == 1)
+                        and not (inVehicleOk and (inVehicle == true or inVehicle == 1))
+                    if attachClaim then
+                        local parentOk, parent = Trusted.pcall(protectedDynamicFunctions.GetEntityAttachedTo, ped)
+                        if parentOk and Trusted.type(parent) == 'number' and parent ~= 0 then
+                            local networkedOk, networked = Trusted.pcall(protectedDynamicFunctions.NetworkGetEntityIsNetworked, parent)
+                            attachClaim = networkedOk and (networked == true or networked == 1)
+                        end
+                    end
+                    state.skip.attached = attachClaim
                 end
                 if #supplementaryIdentifiers == 3 then
                     state.extraIdentifiers = supplementaryIdentifiers
