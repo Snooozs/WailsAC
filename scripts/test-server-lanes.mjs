@@ -28,6 +28,8 @@ const fireHandler = between("    AddEventHandler('fireEvent'", "    AddEventHand
 const damageBlock = between("        local lane = serverLaneState\n        local hitExists", "        local senderPedExists = ", "damage lanes");
 const claimPairing = between("        if previous then\n            state.previousSkip", "            state.previousHitAt = previous.hitAt\n        end", "skip claim pairing", true);
 const sanitizeLiveState = between("local function sanitizeClientLiveState(data)", "\n    return state\nend", "sanitizeClientLiveState", true);
+const killBlock = between("        -- Kill Player (magic bullet)", "        if antiSuperPunchActive and fists then", "kill lane");
+const releasedPedHelpers = between("    local function entityRemainsAttributedToPlayer(entity, sender)", "    local function readAntiThrowVehicleSpeed(", "released ped helpers");
 const explosionBlock = between("        -- An explosion of a type with no legitimate remote cause", "        if spawnExplosionActive", "explosion lane");
 
 const program = `
@@ -153,6 +155,24 @@ local function damageLane(sender, data)
     local hitEntity = type(data.hitGlobalId) == 'number' and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
 ${damageBlock}
 end
+weaponHistory, ignoredSpoofedBulletWeapons, grants, intents = {}, {}, {}, {}
+function WailsSessionSecurityPrivate.hasActionGrant(src, action) return grants[action] == true end
+function WailsSessionSecurityPrivate.consumeInstalledEntityIntent(src, kind, model)
+    if intents[model] then intents[model] = nil return true end
+    return false
+end
+local function killLane(sender, data, antiKillActive)
+    sender = validPlayer(sender)
+    local weaponType = tonumber(data.weaponType) or 0
+    local damageType = tonumber(data.damageType) or 0
+    local fists = weaponType == 2725352035
+    local senderPed = GetPlayerPed(sender)
+    local hitEntity = type(data.hitGlobalId) == 'number' and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
+${killBlock}
+end
+function NetworkGetFirstEntityOwner(e) return entities[e] and (entities[e].firstOwner or entities[e].owner) or -1 end
+function HasEntityBeenMarkedAsNoLongerNeeded(e) return entities[e].released == true end
+${releasedPedHelpers}
 local function explosionLane(sender, data, remoteExplosionActive)
     sender = validPlayer(sender)
     local explosionType = tonumber(data.explosionType)
@@ -709,6 +729,80 @@ check('own synced scene is never cancelled', cancelled, 0)
 handleForeignSyncedSceneControl('1', { sceneId = 64 + 5 })
 check('foreign synced scene is cancelled', cancelled, 1)
 check('synced scene lane never bans', #bans, 0)
+
+-- ---- AntiKill: gun hit on a player with a weapon the shooter is not holding ----
+local UNARMED = GetHashKey('WEAPON_UNARMED')
+local function killWorld()
+    reset()
+    weaponHistory, grants = {}, {}
+    player(1, 101, { netId = 1001, pos = vec(0, 0, 0), weapon = PISTOL })
+    player(2, 102, { netId = 1002, pos = vec(20, 0, 0) })
+end
+killWorld()
+killLane(1, { weaponType = SNIPER, damageType = 3, hitGlobalId = 1002 }, true)
+check('magic bullet cancels on the first hit', cancelled, 1)
+check('magic bullet no ban on the first hit', #bans, 0)
+killLane(1, { weaponType = SNIPER, damageType = 3, hitGlobalId = 1002 }, true)
+killLane(1, { weaponType = SNIPER, damageType = 3, hitGlobalId = 1002 }, true)
+check('magic bullet bans after three', #bans, 1)
+check('magic bullet ban type', bans[1] and bans[1].detection, 'AntiKill')
+killWorld()
+entities[101].weapon = UNARMED
+for _ = 1, 3 do killLane(1, { weaponType = PISTOL, damageType = 3, hitGlobalId = 1002 }, true) end
+check('unarmed shooter with a gun payload bans', #bans, 1)
+killWorld()
+for _ = 1, 5 do killLane(1, { weaponType = PISTOL, damageType = 3, hitGlobalId = 1002 }, true) end
+check('held weapon never judged', cancelled + #bans, 0)
+weaponHistory[1] = { previous = SNIPER, changedAt = clock - 300, connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[1] }
+for _ = 1, 5 do killLane(1, { weaponType = SNIPER, damageType = 3, hitGlobalId = 1002 }, true) end
+check('a switch inside 750ms is excused', cancelled + #bans, 0)
+weaponHistory[1].changedAt = clock - 2000
+killLane(1, { weaponType = SNIPER, damageType = 3, hitGlobalId = 1002 }, true)
+check('an old switch is no excuse', cancelled, 1)
+killWorld()
+entities[101].vehicle = 999
+for _ = 1, 5 do killLane(1, { weaponType = SNIPER, damageType = 3, hitGlobalId = 1002 }, true) end
+check('shooter in a vehicle never judged', cancelled + #bans, 0)
+killWorld()
+ped(300, { type = 1, netId = 3000, owner = 2, pos = vec(10, 0, 0) })
+for _ = 1, 5 do killLane(1, { weaponType = SNIPER, damageType = 3, hitGlobalId = 3000 }, true) end
+check('NPC target never judged', cancelled + #bans, 0)
+for _ = 1, 5 do killLane(1, { weaponType = SNIPER, damageType = 5, hitGlobalId = 1002 }, true) end
+check('explosive damage never judged', cancelled + #bans, 0)
+grants.weapon = true
+for _ = 1, 5 do killLane(1, { weaponType = SNIPER, damageType = 3, hitGlobalId = 1002 }, true) end
+check('weapon grant exempts', cancelled + #bans, 0)
+grants.weapon = nil
+for _ = 1, 5 do killLane(1, { weaponType = SNIPER, damageType = 3, hitGlobalId = 1002 }, false) end
+check('AntiKill off never judges', cancelled + #bans, 0)
+
+-- ---- SpawnPed on the released (Type-5) lane ----
+local function pedWorld(fields)
+    reset()
+    grants, intents = {}, {}
+    player(1, 101, { netId = 1001 })
+    fields.type, fields.owner, fields.model = 1, fields.owner or 1, 1234
+    ped(400, fields)
+end
+pedWorld({ released = true })
+check('released unattributed ped is handled', handleUnattributedReleasedPed(400, 1), true)
+check('released unattributed ped is cancelled', cancelled, 1)
+check('released unattributed ped bans SpawnPed', bans[1] and bans[1].detection, 'SpawnPed')
+pedWorld({ released = false })
+check('ambient ped without the released marker is untouched', handleUnattributedReleasedPed(400, 1), false)
+check('ambient ped never cancelled or banned', cancelled + #bans, 0)
+pedWorld({ released = true })
+intents[1234] = true
+check('server script intent attributes the ped', handleUnattributedReleasedPed(400, 1), false)
+check('server script intent is consumed', intents[1234], nil)
+pedWorld({ released = true })
+grants.entity = true
+check('entity grant attributes the ped', handleUnattributedReleasedPed(400, 1), false)
+pedWorld({ released = true, firstOwner = 2 })
+check('migrated ownership is untouched', handleUnattributedReleasedPed(400, 1), false)
+pedWorld({ released = true, player = true })
+check('player ped is untouched', handleUnattributedReleasedPed(400, 1), false)
+check('no ban on any untouched ped', cancelled + #bans, 0)
 
 return cases
 `;

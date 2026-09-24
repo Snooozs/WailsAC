@@ -19295,6 +19295,45 @@ end)
                 return ban(sender, 'AntiKill', 'Repeated impossible-distance unarmed hits')
             end
         end
+        -- Kill Player (magic bullet): a gun hit on another player with a weapon the shooter's
+        -- replicated ped is not holding. Unlike the spoofed-bullet lane this also covers bullets
+        -- that name the shooter as owner (parentGlobalId ~= 0). Every such hit is cancelled; a
+        -- switch inside the last 750ms is the only excuse. On foot only: vehicle weapons are
+        -- never the selected weapon.
+        if antiKillActive and (damageType == 3 or damageType == 10) and not fists
+            and hitEntity ~= 0 and DoesEntityExist(hitEntity) and IsPedAPlayer(hitEntity)
+            and validPlayer(NetworkGetEntityOwner(hitEntity)) ~= sender
+            and senderPed ~= 0 and DoesEntityExist(senderPed)
+            and not WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon')
+        then
+            local payload = weaponType % 4294967296
+            local heldOk, held = pcall(GetSelectedPedWeapon, senderPed)
+            local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, senderPed, false)
+            local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, senderPed, false)
+            if heldOk and type(held) == 'number' and payload ~= held % 4294967296
+                and vehicleOk and vehicle == 0 and anyOk and anyVehicle ~= true and anyVehicle ~= 1
+                and ignoredSpoofedBulletWeapons[payload] ~= true
+            then
+                local history = weaponHistory[sender]
+                local justSwitched = history and type(history.previous) == 'number'
+                    and history.connectionEpoch == WailsSessionSecurityPrivate.connectionEpochs[sender]
+                    and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), history.changedAt) <= 750
+                    and history.previous % 4294967296 == payload
+                if not justSwitched then
+                    CancelEvent()
+                    local confirmed, count = strikeState(foreignEntityEventStrikes, sender, 'kill-weapon-mismatch', 3, 10000)
+                    logPlayerDev(sender, ('hit a player with weapon %.0f while holding %.0f %d/3'):format(
+                        payload, held % 4294967296, count
+                    ))
+                    if confirmed then
+                        return ban(sender, 'AntiKill', ('Hit players with weapon %.0f while holding %.0f, %d times'):format(
+                            payload, held % 4294967296, count
+                        ))
+                    end
+                    return
+                end
+            end
+        end
         if antiSuperPunchActive and fists then
             local impossiblePlayerPunch = parentGlobalId == 0 and damageType == 3 and damage > 500
             local impossibleVehiclePunch = data.hasImpactDir == true and damageType == 1 and damage > 400
@@ -19765,6 +19804,26 @@ end)
         return markedReadOk and nativeResultIsTrue(markedNoLongerNeeded)
     end
 
+    -- SpawnPed on the released lane. A menu that spawns a networked ped and releases it at once
+    -- lands here as population type 5 and never meets the type-6/7 check. Ambient peds are type 5
+    -- as well but never carry the released marker, which is why the same stable-owner + marker
+    -- evidence as AIv2 is required. Only a server-side intent or entity grant attributes the ped;
+    -- a client script that networks and releases its own ped is banned exactly like on 6/7.
+    local function handleUnattributedReleasedPed(ped, sender)
+        if not hasPedAiV2Evidence(ped, sender) then return false end
+        local modelOk, model = pcall(GetEntityModel, ped)
+        if not modelOk or type(model) ~= 'number' or model == 0 then return false end
+        if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') == true
+            or WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 1, model) == true
+        then
+            return false
+        end
+        if not DoesEntityExist(ped) or not entityRemainsAttributedToPlayer(ped, sender) then return false end
+        CancelEvent()
+        ban(sender, 'SpawnPed', 'Created a ped and released it immediately without a script: ' .. tostring(model))
+        return true
+    end
+
     local function readAntiThrowVehicleSpeed(vehicle, sender, expectedConnectionEpoch)
         if WailsSessionSecurityPrivate.connectionEpochs[sender] ~= expectedConnectionEpoch
             or not activeFor(sender, 'AntiThrowVehicles') or not DoesEntityExist(vehicle)
@@ -19895,6 +19954,7 @@ end)
                     return handleReleasedVehicleCreation(entity, sender, spawnVehicleAiActive)
                 end
 
+                if activeFor(sender, 'SpawnPed') and handleUnattributedReleasedPed(entity, sender) then return end
                 if not spawnPedAiActive then return end
                 local hasAiEvidence = hasPedAiV2Evidence(entity, sender)
                 local evidenceKind

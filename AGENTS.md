@@ -1815,6 +1815,16 @@ deployed/getestet.
   bleibt ungeprueft; `SCRIPT_WORLD_STATE_EVENT` (Looped Networked PtFX, citizenfx/fivem#4212) hat
   keinen Lua-Hook; laut dem Reporter bricht ein Block legitime World-State-Nutzung (Fahrzeuge
   verschwinden beim Fahrer), deshalb bewusst nicht geblockt.
+- **SpawnPed auf der Released-Lane und AntiKill-Magic-Bullet (Stand 2026-09-24, von Claude; nach
+  Regel Nr. 2 autorisiert; nie auf einem FXServer gelaufen).** Ein Menü-Ped, der sofort
+  `SetPedAsNoLongerNeeded` bekommt, kommt als Population-Type 5 an und lief an SpawnPed (nur 6/7)
+  vorbei. `handleUnattributedReleasedPed` bannt ihn jetzt unter `SpawnPed`, wenn die AIv2-Evidenz
+  (stabiler Owner + Released-Marker) hält und weder serverseitiger Intent noch Entity-Grant existiert.
+  Ambient-Peds tragen den Marker nicht. Wie auf 6/7 zählt ein client-seitig vernetzter und freigegebener
+  Script-Ped als unattributiert. AntiKill cancelt zusätzlich jeden Kugeltreffer (`damageType` 3/10) auf
+  einen fremden Spieler, dessen Payload-Waffe der Schütze laut Replikation nicht hält, auch mit
+  `parentGlobalId ~= 0`; einzige Ausnahme ist ein Wechsel innerhalb von 750 ms (`weaponHistory`), im
+  Fahrzeug wird nicht geurteilt. Drei in 10 s → Ban. Tests: `test-server-lanes.mjs`.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden
