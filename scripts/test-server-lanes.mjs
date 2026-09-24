@@ -30,6 +30,7 @@ const claimPairing = between("        if previous then\n            state.previo
 const sanitizeLiveState = between("local function sanitizeClientLiveState(data)", "\n    return state\nend", "sanitizeClientLiveState", true);
 const killBlock = between("        -- Kill Player (magic bullet)", "        if antiSuperPunchActive and fists then", "kill lane");
 const releasedPedHelpers = between("    local function entityRemainsAttributedToPlayer(entity, sender)", "    local function readAntiThrowVehicleSpeed(", "released ped helpers");
+const releasedVehicleBan = between("    local function banUnattributedReleasedVehicle", "    local function handleReleasedVehicleCreation", "released vehicle ban");
 const warpBlock = between("                                -- Warp into a vehicle.", "                                if current then\n", "vehicle warp lane");
 const explosionBlock = between("        -- An explosion of a type with no legitimate remote cause", "        if spawnExplosionActive", "explosion lane");
 
@@ -174,6 +175,7 @@ end
 function NetworkGetFirstEntityOwner(e) return entities[e] and (entities[e].firstOwner or entities[e].owner) or -1 end
 function HasEntityBeenMarkedAsNoLongerNeeded(e) return entities[e].released == true end
 ${releasedPedHelpers}
+${releasedVehicleBan}
 Wails = { RuntimeSettings = {} }
 serverMovementStrikes, witnesses = {}, 0
 function WailsSessionSecurityPrivate.consumeClientMovementWitness()
@@ -814,6 +816,28 @@ check('migrated ownership is untouched', handleUnattributedReleasedPed(400, 1), 
 pedWorld({ released = true, player = true })
 check('player ped is untouched', handleUnattributedReleasedPed(400, 1), false)
 check('no ban on any untouched ped', cancelled + #bans, 0)
+
+-- ---- SpawnVehicle on the released (Type-5) lane ----
+local function carWorld(fields)
+    reset()
+    grants, intents = {}, {}
+    player(1, 101, { netId = 1001 })
+    fields.type, fields.owner, fields.model = 2, fields.owner or 1, 5678
+    ped(600, fields)
+end
+carWorld({})
+check('unattributed released vehicle is handled', banUnattributedReleasedVehicle(600, 1, 'released-player-owned'), true)
+check('unattributed released vehicle bans SpawnVehicle', bans[1] and bans[1].detection, 'SpawnVehicle')
+check('unattributed released vehicle is cancelled', cancelled, 1)
+carWorld({})
+intents[5678] = true
+check('server script intent attributes the vehicle', banUnattributedReleasedVehicle(600, 1, 'released-player-owned'), false)
+carWorld({})
+grants.entity = true
+check('entity grant attributes the vehicle', banUnattributedReleasedVehicle(600, 1, 'released-player-owned'), false)
+carWorld({ firstOwner = 2 })
+check('migrated vehicle ownership is untouched', banUnattributedReleasedVehicle(600, 1, 'released-player-owned'), false)
+check('no ban on any attributed vehicle', cancelled + #bans, 0)
 
 -- ---- Teleport: warp from foot into a vehicle (10m floor + own/vehicle speed) ----
 local function warpWorld(vehicleFields)

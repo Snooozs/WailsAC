@@ -583,7 +583,21 @@ assert.doesNotMatch(
   /hasActionGrant|consumeInstalledEntityIntent/,
   "the released lane must not spend one-shot provenance belonging to a later script spawn",
 );
-// Both AIv2 verdicts here are replicated engine state, so they may cancel and log but never ban.
+// SpawnVehicle bans on the released lane only through banUnattributedReleasedVehicle, which is
+// only reached once a released signature holds; provenance is spent there and nowhere earlier.
+assert.match(
+  releasedVehicleHandler,
+  /if spawnActive and banUnattributedReleasedVehicle\(vehicle, sender, releasedOwnedKind\) then return end/,
+);
+assert.match(
+  releasedVehicleHandler,
+  /hasStagedVehicleSpawnEvidence\(vehicle, sender\)\s*if staged and spawnActive and banUnattributedReleasedVehicle\(vehicle, sender, stagedKind\)/,
+);
+assert.match(
+  blockBetween(server, "local function banUnattributedReleasedVehicle", "local function handleReleasedVehicleCreation"),
+  /hasActionGrant\(sender, 'entity'\)[\s\S]*consumeInstalledEntityIntent\(sender, 2, model\)[\s\S]*entityRemainsAttributedToPlayer\(vehicle, sender\)[\s\S]*CancelEvent\(\)[\s\S]*ban\(sender, 'SpawnVehicle'/,
+);
+// The AIv2 verdicts themselves are replicated engine state, so they may cancel and log but never ban.
 for (const evidence of ["releasedOwnedKind", "stagedKind"]) {
   const aiV2Verdict = releasedVehicleHandler.slice(
     releasedVehicleHandler.indexOf(`tostring(sender), tostring(${evidence})`) - 400,

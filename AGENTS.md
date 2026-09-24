@@ -1465,9 +1465,11 @@ deployed/getestet.
   **Warnung pro Fenster** bei erschöpftem Budget — bewusst nicht pro Waffe (eine Flut macht eine
   missbrauchende Resource unsichtbar). Non-blocking (`CreateThread`), weil `callIngress` yieldet und kein
   Detection-Pfad auf das Panel warten darf; eine verlorene Zeile ist Diagnostik, kein Enforcement.
-- **`AntiSpawnIsolatedVehicles` hat zwei zusätzliche Pfade, die nur melden** (der ursprüngliche
-  Ban-Pfad bleibt unverändert; Begründung `5d8436c`). **Kein besitzendes Script** (Population-Type 6/7):
-  gelöscht und geloggt, kein Ban (der Pfad ist ungelaufen). **Nicht networked:** ausdrücklich **nicht** gelöscht — Autohaus-,
+- **`AntiSpawnIsolatedVehicles` hat zwei zusätzliche Pfade** (der ursprüngliche Ban-Pfad bleibt
+  unverändert; Begründung `5d8436c`). **Kein besitzendes Script** (Population-Type 6/7): immer gelöscht;
+  seit 2026-09-24 (Owner-Entscheidung, ungelaufen) auch **Ban**, aber nur wenn das Fahrzeug beim ersten
+  Sichten ≤ 15 m vom Spieler auftaucht. Ein fremdes geparktes Auto, das beim Streamen an uns migriert,
+  erscheint in Scope-Distanz und wird nur gelöscht + geloggt. **Nicht networked:** ausdrücklich **nicht** gelöscht — Autohaus-,
   Garagen- und Tuning-Vorschauen haben exakt diese Form, und eine escrowte Resource hinterlässt keinen
   Entity-Intent zur Unterscheidung. Hochstufen erst mit Livedaten. Serverseitig löschen ist strukturell
   unmöglich (ein nicht repliziertes Fahrzeug hat dort weder Handle noch NetId); die Detection sitzt
@@ -1755,8 +1757,10 @@ deployed/getestet.
   `SetEntityAsNoLongerNeeded` ist der Standardweg, ein gelistetes Modell an einer Pruefung
   vorbeizubekommen, die nur Type 6/7 ansieht - also erreicht `VehicleBlacklist` diese Lane, und
   `AntiThrowVehicles` bekommt hier seine Einzelprobe fuer ein Fahrzeug, das schon bei der Erzeugung
-  unmoeglich schnell ist. Nur diese beiden owner-kuratierten, nicht-heuristischen Urteile duerfen
-  auf der Lane bannen; die beiden AIv2-Signaturen bleiben Cancel plus DEV-Log. Der Einzelproben-Ban
+  unmoeglich schnell ist. Dazu bannt seit 2026-09-24 `SpawnVehicle` (`banUnattributedReleasedVehicle`),
+  wenn eine der beiden AIv2-Signaturen haelt und weder Entity-Grant noch serverseitiger Intent existiert;
+  der Intent wird erst dort verbraucht, nie vorher. Unter `SpawnVehicleAI` allein bleiben die beiden
+  AIv2-Signaturen Cancel plus DEV-Log. Der Einzelproben-Ban
   traegt dieselben Guards wie die verzoegerte Lane (leer, stabil zugeordnet) und seine Schwelle
   liegt ueber der Vier-Sample-Schwelle - `releasedVehicleLimits` haelt beide zusammen, damit die
   Beziehung nicht driftet. Der Test pinnt die Beziehung, nicht die Zahlen.

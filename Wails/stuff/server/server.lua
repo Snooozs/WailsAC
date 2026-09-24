@@ -19938,10 +19938,31 @@ end)
     -- reading, and the two AIv2 shapes. The blacklist matters most -- spawning a vehicle and
     -- immediately marking it as no longer needed is the standard way to walk a blacklisted model
     -- past a check that only looks at population types 6/7.
+    -- SpawnVehicle on the released lane, the vehicle twin of handleUnattributedReleasedPed: a menu
+    -- car spawned and released at once arrives as type 5 and never met the 6/7 check, so AIv2 only
+    -- cancelled it. Called only once a released signature already holds; provenance is spent
+    -- here and nowhere earlier, so an unjudged entity never takes a later script spawn's intent.
+    local function banUnattributedReleasedVehicle(vehicle, sender, evidenceKind)
+        local modelOk, model = pcall(GetEntityModel, vehicle)
+        if not modelOk or type(model) ~= 'number' or model == 0 then return false end
+        if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') == true
+            or WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 2, model) == true
+        then
+            return false
+        end
+        if not DoesEntityExist(vehicle) or not entityRemainsAttributedToPlayer(vehicle, sender) then return false end
+        CancelEvent()
+        ban(sender, 'SpawnVehicle', ('Created a vehicle and released it immediately without a script (%s): %s'):format(
+            tostring(evidenceKind), tostring(model)
+        ))
+        return true
+    end
+
     local function handleReleasedVehicleCreation(vehicle, sender, aiV2Active)
         local blacklistActive = activeFor(sender, 'VehicleBlacklist')
         local throwActive = activeFor(sender, 'AntiThrowVehicles')
-        if not blacklistActive and not throwActive and not aiV2Active then return end
+        local spawnActive = activeFor(sender, 'SpawnVehicle')
+        if not blacklistActive and not throwActive and not aiV2Active and not spawnActive then return end
 
         local releasedOwned, releasedOwnedKind = hasReleasedPlayerOwnedVehicle(vehicle, sender)
         if releasedOwned then
@@ -19973,6 +19994,7 @@ end)
                     ):format(speed))
                 end
             end
+            if spawnActive and banUnattributedReleasedVehicle(vehicle, sender, releasedOwnedKind) then return end
             if aiV2Active and DoesEntityExist(vehicle)
                 and entityRemainsAttributedToPlayer(vehicle, sender)
             then
@@ -19984,8 +20006,10 @@ end)
             return
         end
 
-        if not aiV2Active then return end
+        if not aiV2Active and not spawnActive then return end
         local staged, stagedKind = hasStagedVehicleSpawnEvidence(vehicle, sender)
+        if staged and spawnActive and banUnattributedReleasedVehicle(vehicle, sender, stagedKind) then return end
+        if not aiV2Active then return end
         -- Rebind immediately before cancellation: the reads above are an external boundary and
         -- ownership may migrate independently of this handler.
         if staged and DoesEntityExist(vehicle)

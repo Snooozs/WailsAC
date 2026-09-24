@@ -17701,12 +17701,27 @@ end)
                                             -- The branch above requires a non-empty script name to
                                             -- look it up, so a vehicle created outside any resource
                                             -- context fell through it entirely. Deleted, because
-                                            -- nothing legitimate claims this one either.
+                                            -- nothing legitimate claims this one either. Reported
+                                            -- (ban) only when it appeared within reach of the
+                                            -- player: a menu spawns at the player, while a parked
+                                            -- car of someone else that migrates to us on stream-in
+                                            -- first shows up at scope distance.
+                                            local pedCoords = native('GetEntityCoords', nil, ped)
+                                            local vehicleCoords = native('GetEntityCoords', nil, vehicle)
+                                            local spawnedAtPlayer = pedCoords ~= nil and vehicleCoords ~= nil
+                                                and #(pedCoords - vehicleCoords) <= 15.0
                                             deleteVehicle(vehicle)
-                                            queueLiveStateDevLog('warn', Trusted.string.format(
-                                                'isolated vehicle without an owning script model=%s (deleted, not banned)',
-                                                Trusted.tostring(model)
-                                            ))
+                                            if spawnedAtPlayer then
+                                                report('AntiSpawnIsolatedVehicles', Trusted.string.format(
+                                                    'Vehicle without an owning script appeared at the player model=%s',
+                                                    Trusted.tostring(model)
+                                                ))
+                                            else
+                                                queueLiveStateDevLog('warn', Trusted.string.format(
+                                                    'isolated vehicle without an owning script model=%s (deleted, far away, not banned)',
+                                                    Trusted.tostring(model)
+                                                ))
+                                            end
                                         else
                                             -- Owned, script-attributed, but never registered with
                                             -- the network: invisible to the server and to every

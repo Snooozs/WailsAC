@@ -597,13 +597,19 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   assert.match(lane, /not \(Trusted\.type\(script\) == 'string' and script ~= ''\)/);
   // Invisible to the server and to every other player.
   assert.match(lane, /NetworkGetNetworkIdFromEntity/);
-  // Neither new path may ban. Both are unrun, and unlike an unknown script name they have a
-  // legitimate counterpart; the original path keeps its report untouched.
+  // The no-owning-script path bans since 2026-09-24 (owner decision, unrun), but only for a vehicle
+  // that first appears within reach of the player: a remote parked car migrating to us on
+  // stream-in shows up at scope distance. The not-networked path never reports.
   assert.equal(
     (lane.match(/report\('AntiSpawnIsolatedVehicles'/g) ?? []).length,
-    1,
-    'only the original unknown-script path may report, i.e. ban',
+    2,
+    'the unknown-script path and the near-player no-script path report, nothing else',
   );
+  const noScript = lane.slice(
+    lane.indexOf("not (Trusted.type(script) == 'string' and script ~= '')"),
+    lane.indexOf('NetworkGetNetworkIdFromEntity'),
+  );
+  assert.match(noScript, /#\(pedCoords - vehicleCoords\) <= 15\.0[\s\S]*if spawnedAtPlayer then\s*report\('AntiSpawnIsolatedVehicles'/);
   // The not-networked path must not delete either: dealership, garage and tuning previews are
   // exactly this shape, and an escrowed one leaves no entity intent to tell them apart. Deleting a
   // preview is visible damage to a paying customer, so that path observes only.
