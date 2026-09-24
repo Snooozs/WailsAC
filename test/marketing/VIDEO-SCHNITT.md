@@ -169,6 +169,24 @@ Skript, B-Roll, Slams, Zoom-Punches und optional eine Pop-Liste.
   euros“. `MERGE` macht daraus wieder WAILSAC.EU bzw. €15.
 - **Ausgabe:** `Videos\Wails\en\<name>.mp4`. Mit `--dry` wird nichts gerendert, dann siehst du nur
   die Untertitel-Blöcke und das B-Roll-Timing.
+- **TikTok-Serie (30 Videos):** Steht ein Video in der `order`-Liste von `tts_videos.json`, landet es
+  als `Videos\Wails\tiktok\NN-<thema>.mp4`. Dort liegt auch `POSTING-PLAN.md` mit Captions und Hashtags.
+- **Pro Video ein `style`-Block**, damit hintereinander gepostete Videos nicht gleich aussehen:
+  - `music`: `house`, `trap`, `phonk`, `lofi` oder `dark`, dazu `key` als Transposition in Halbtönen.
+  - `mascot`: `center`, `left` oder `right` (gespiegelt).
+  - `captions`: `words` für Wort-für-Wort in Impact; sonst die Phrasen-Untertitel.
+  - `hook`: eine deckende Hook-Tafel in den ersten ~1,5 s.
+  - `xf`: eines von drei Übergangs-Sets.
+  - `grade`: `red`, `dark` oder `hot`.
+  - `border`: Rahmenfarbe der B-Roll-Box.
+  Zwei direkt aufeinanderfolgende Videos bekommen nie denselben Musikstil.
+- **Token-Treffer prüfen:** `broll`/`slams` treffen das *erste* Vorkommen eines Worts. Bei „AND“,
+  „THE“, „YOU“, „IF“ usw. fast immer mit Zählindex (`["AND", "bild.png", 2]`) arbeiten und im
+  `--dry`-Output kontrollieren, ob die Zeiten aufsteigen und zur Stelle passen.
+- **Nur belegte Aussagen:** Vor jedem neuen Skript das Feature im Code bzw. auf der Website
+  nachprüfen (Preise in `Panel/apps/server/src/lib/plans.ts`, Rechte im Prisma-Enum `Permission`,
+  Webhook-Kanäle in `license-configuration.ts`). Nie live getestete Features (z. B. das
+  Ban-Hologramm) kommen nicht in die Werbung.
 
 ## 7. Qualitätscheck vor der Abgabe
 
@@ -190,3 +208,6 @@ Skript, B-Roll, Slams, Zoom-Punches und optional eine Pop-Liste.
 | True Peak > 0 dB am Anfang | Sound startet hart bei t = 0 | 3 ms Fade-in, Intro-Impact bei 0,03 s |
 | B-Roll „laggt“ | Pan in ganzen Pixeln | statische Bilder |
 | DaVinci Resolve per MCP | Free-Version sperrt externes Scripting | nicht verwenden |
+| Texttafel: „No option name near …“ | `:` im Tafeltext, trotz Anführungszeichen | Doppelpunkt vermeiden (`=`, `·`, `→`) |
+| Texttafel bricht bei Apostroph ab | `'` beendet den drawtext-Text | typografisches `’` verwenden |
+| synth.py: „expected non-negative integer“ | negative Tonart im Zufalls-Seed | Seed mit `abs(...)` |
