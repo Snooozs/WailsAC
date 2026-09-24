@@ -152,6 +152,24 @@ Python ist das SmartCut-venv, darin sind SmartCut und numpy installiert:
 3. `python build3.py` rendert (rund 1 Minute für 90 s).
 4. Für die Handy-Vorschau eine Kopie unter 30 MB (`-crf 26`). Hochgeladen wird das Original.
 
+### Variante: englische Videos mit KI-Stimme (ElevenLabs)
+
+`build_tts.py` + `tts_videos.json` im selben Arbeitsordner. Pro Video stehen dort das gesprochene
+Skript, B-Roll, Slams, Zoom-Punches und optional eine Pop-Liste.
+
+- **Stimme:** Die Stimme kommt aus ElevenLabs, Account des Owners (Premium, kommerzielle Nutzung
+  erlaubt). Verwendet wird „Marcus – Bright, Upbeat and Clear“ (`y0s2ExEMuum3muUnA6Zd`) mit
+  `eleven_multilingual_v2` und **einer** Generierung pro Video (jede weitere kostet Credits). Die
+  Datei wird als `voice/<name>.mp3` gespeichert.
+- **Untertitel:** Der Untertitel-Text ist das Skript selbst, deshalb gibt es keine Verhörer.
+  faster-whisper (`small.en`, im SmartCut-venv) liefert nur die Wort-Zeitpunkte, die per `difflib` dem
+  Skript zugeordnet werden.
+- **Maskottchen:** die Sprech-Passagen der Aufnahme `0923 (1)`, der Reihe nach.
+- **Aussprache:** `wailsac.eu` wird als „Wails A C dot E U“ geschrieben, Preise als „fifteen
+  euros“. `MERGE` macht daraus wieder WAILSAC.EU bzw. €15.
+- **Ausgabe:** `Videos\Wails\en\<name>.mp4`. Mit `--dry` wird nichts gerendert, dann siehst du nur
+  die Untertitel-Blöcke und das B-Roll-Timing.
+
 ## 7. Qualitätscheck vor der Abgabe
 
 - Standbilder an Übergängen, Slams und CTA ziehen und ansehen: keine UI-Reste, nichts verdeckt den
