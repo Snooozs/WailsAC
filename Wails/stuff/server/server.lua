@@ -18379,6 +18379,57 @@ end)
                                 or previous.connectionEpoch ~= current.connectionEpoch
                                 or previous.ped ~= current.ped or previous.status ~= 'ON_FOOT'
                             then
+                                -- Warp into a vehicle. The on-foot baseline resets on any status
+                                -- change, so a teleport straight into a seat was never judged. A
+                                -- ped has to stand next to a vehicle to enter it and the vehicle
+                                -- cannot move before it is seated, so the on-foot envelope applies
+                                -- with the vehicle's replicated speed. Into a vehicle another
+                                -- player created or sits in, one warp bans: that is the take-over
+                                -- used to delete or steal it. Only a server-issued movement grant
+                                -- excuses it; the forgeable client witness does not.
+                                if current and previous and teleportActive
+                                    and current.status == 'IN_VEHICLE' and previous.status == 'ON_FOOT'
+                                    and previous.connectionEpoch == current.connectionEpoch
+                                    and previous.ped == current.ped
+                                then
+                                    local wx = current.position.x - previous.position.x
+                                    local wy = current.position.y - previous.position.y
+                                    local wz = current.position.z - previous.position.z
+                                    local warpDistance = math.sqrt(wx * wx + wy * wy + wz * wz)
+                                    local warpElapsed = math.min(2.0, math.max(0.001,
+                                        WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt) / 1000))
+                                    local vehicleSpeed = current.vehicle and type(current.vehicle.speed) == 'number'
+                                        and math.abs(current.vehicle.speed) or 0.0
+                                    if warpDistance > math.max(50.0, math.min(vehicleSpeed, 90.0) * warpElapsed + 25.0)
+                                        and not WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
+                                    then
+                                        local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, current.ped, false)
+                                        local victim = nil
+                                        if vehicleOk and type(vehicle) == 'number' and vehicle ~= 0 then
+                                            local firstOk, first = pcall(NetworkGetFirstEntityOwner, vehicle)
+                                            if firstOk and validPlayer(first) and validPlayer(first) ~= src then
+                                                victim = validPlayer(first)
+                                            end
+                                            for seat = -1, 31 do
+                                                if victim then break end
+                                                local seatOk, occupant = pcall(GetPedInVehicleSeat, vehicle, seat)
+                                                if seatOk and type(occupant) == 'number' and occupant ~= 0
+                                                    and occupant ~= current.ped and IsPedAPlayer(occupant)
+                                                then
+                                                    local occupantOwner = validPlayer(NetworkGetEntityOwner(occupant))
+                                                    if occupantOwner and occupantOwner ~= src then victim = occupantOwner end
+                                                end
+                                            end
+                                        end
+                                        if victim then
+                                            ban(src, 'Teleport', ('Warped %.0fm into a vehicle of player %s'):format(
+                                                warpDistance, tostring(victim)
+                                            ))
+                                        else
+                                            logPlayerDev(src, ('warped %.0fm into an own/unowned vehicle (not judged)'):format(warpDistance))
+                                        end
+                                    end
+                                end
                                 if current then
                                     current.noClipOnFootStableSince = current.status == 'ON_FOOT'
                                         and current.vehicleStateKnown == true and now or nil

@@ -1825,6 +1825,13 @@ deployed/getestet.
   einen fremden Spieler, dessen Payload-Waffe der Schütze laut Replikation nicht hält, auch mit
   `parentGlobalId ~= 0`; einzige Ausnahme ist ein Wechsel innerhalb von 750 ms (`weaponHistory`), im
   Fahrzeug wird nicht geurteilt. Drei in 10 s → Ban. Tests: `test-server-lanes.mjs`.
+  **Delete Vehicle** lief über einen Warp: Der Cheater teleportiert sich in das Fahrzeug eines anderen
+  Spielers, wird Owner und löscht es als ganz normaler Owner (`entityRemoved` ist nicht cancelbar). Die
+  OneSync-Teleport-Lane setzte ihre Baseline bei jedem Statuswechsel zurück und sah den Sprung
+  ON_FOOT → IN_VEHICLE nie. Jetzt gilt für diesen Übergang dieselbe Hülle (≥ 50 m, Fahrzeuggeschwindigkeit).
+  Ist das Fahrzeug von einem anderen verbundenen Spieler erzeugt (`NetworkGetFirstEntityOwner`) oder sitzt
+  einer darin → sofort Ban unter `Teleport`. Nur ein serverseitiger `movement`-Grant entschuldigt das,
+  bewusst **nicht** der Client-Movement-Witness. Warp ins eigene oder unbesessene Fahrzeug: nur Dev-Log.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

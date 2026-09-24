@@ -30,6 +30,7 @@ const claimPairing = between("        if previous then\n            state.previo
 const sanitizeLiveState = between("local function sanitizeClientLiveState(data)", "\n    return state\nend", "sanitizeClientLiveState", true);
 const killBlock = between("        -- Kill Player (magic bullet)", "        if antiSuperPunchActive and fists then", "kill lane");
 const releasedPedHelpers = between("    local function entityRemainsAttributedToPlayer(entity, sender)", "    local function readAntiThrowVehicleSpeed(", "released ped helpers");
+const warpBlock = between("                                -- Warp into a vehicle.", "                                if current then\n", "vehicle warp lane");
 const explosionBlock = between("        -- An explosion of a type with no legitimate remote cause", "        if spawnExplosionActive", "explosion lane");
 
 const program = `
@@ -173,6 +174,10 @@ end
 function NetworkGetFirstEntityOwner(e) return entities[e] and (entities[e].firstOwner or entities[e].owner) or -1 end
 function HasEntityBeenMarkedAsNoLongerNeeded(e) return entities[e].released == true end
 ${releasedPedHelpers}
+local function warpLane(src, previous, current, teleportActive)
+    local now = clock
+${warpBlock}
+end
 local function explosionLane(sender, data, remoteExplosionActive)
     sender = validPlayer(sender)
     local explosionType = tonumber(data.explosionType)
@@ -803,6 +808,44 @@ check('migrated ownership is untouched', handleUnattributedReleasedPed(400, 1), 
 pedWorld({ released = true, player = true })
 check('player ped is untouched', handleUnattributedReleasedPed(400, 1), false)
 check('no ban on any untouched ped', cancelled + #bans, 0)
+
+-- ---- Teleport: warp from foot into a vehicle ----
+local function warpWorld(vehicleFields)
+    reset()
+    grants = {}
+    player(1, 101, { netId = 1001, pos = vec(0, 0, 0) })
+    player(2, 102, { netId = 1002, pos = vec(300, 0, 0) })
+    vehicleFields.type = 2
+    ped(500, vehicleFields)
+    entities[101].vehicle = 500
+end
+local function warpState(x, sampledAt, status)
+    return { status = status, connectionEpoch = 1, ped = 101, sampledAt = sampledAt, health = 100,
+        position = { x = x, y = 0, z = 0 }, vehicle = status == 'IN_VEHICLE' and { speed = 0.0 } or nil }
+end
+local function warp(distance, active)
+    warpLane(1, warpState(0, clock - 1000, 'ON_FOOT'), warpState(distance, clock, 'IN_VEHICLE'), active ~= false)
+end
+warpWorld({ firstOwner = 2, owner = 1 })
+warp(300)
+check('warp into a vehicle another player created bans', bans[1] and bans[1].detection, 'Teleport')
+warpWorld({ owner = 1, firstOwner = 1, driver = 102 })
+warp(300)
+check('warp into a vehicle another player sits in bans', #bans, 1)
+warpWorld({ owner = 1, firstOwner = 1 })
+warp(300)
+check('warp into an own vehicle never bans', #bans, 0)
+warpWorld({ firstOwner = 2, owner = 1 })
+warp(10)
+check('entering a nearby foreign vehicle never bans', #bans, 0)
+warp(45)
+check('within the 50m floor never bans', #bans, 0)
+grants.movement = true
+warp(300)
+check('a server movement grant excuses the warp', #bans, 0)
+grants.movement = nil
+warp(300, false)
+check('Teleport off never judges the warp', #bans, 0)
 
 return cases
 `;
