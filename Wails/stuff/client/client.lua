@@ -9899,6 +9899,15 @@ threadRuntime.create(function()
                         scriptCam = not renderingOk or renderingCam ~= -1,
                     }
                 end
+                -- The same skip conditions the gameplay lanes exempt on, read through the same
+                -- pinned references. A cheat that forces one to true to silence those lanes also
+                -- reports it here, and the server checks it against the player's own weapon hits.
+                local cutsceneOk, cutscene = Trusted.pcall(protectedDynamicFunctions.IsCutscenePlaying)
+                local switchOk, playerSwitch = Trusted.pcall(protectedDynamicFunctions.IsPlayerSwitchInProgress)
+                state.skip = {
+                    cutscene = cutsceneOk and (cutscene == true or cutscene == 1),
+                    playerSwitch = switchOk and (playerSwitch == true or playerSwitch == 1),
+                }
                 if #supplementaryIdentifiers == 3 then
                     state.extraIdentifiers = supplementaryIdentifiers
                 end

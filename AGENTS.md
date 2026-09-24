@@ -1855,6 +1855,17 @@ deployed/getestet.
     Versatz zeigen. Das DevMode-Sample loggt den korrigierten und den rohen Server-Pitch. Geurteilt wird
     nur, wenn beide Seiten zwischen zwei Frames stillstehen, ohne Script-/Freecam und zu Fuss: > 20 Grad
     fuer 10 s -> Ban.
+  - `AntiSkipStateSpoof` (Stand 2026-09-24, Owner-Freigabe nach Regel Nr. 2): Die Client-Lanes
+    pausieren bei `IsCutscenePlaying`/`IsPlayerSwitchInProgress` — ein Cheat, der eine davon auf
+    `true` spooft, legt sie still. `live_state.skip` meldet beide über dieselben gepinnten Referenzen.
+    Geurteilt wird ein Paar **aufeinanderfolgender** Claims desselben Zustands mit einem Treffer des
+    Spielers per Handwaffe (`serverLaneWeaponInfo`) auf einen Ped **dazwischen**, je ≥ 500 ms Abstand
+    zu beiden Claims, Claims ≤ 5 s auseinander; 3 in 30 s -> Ban. Beide Zustände lassen keinen Schuss
+    zu. Das Paaren kopiert Felder (`previousSkip`/`previousReceivedAt`/`previousHitAt`), nie die
+    Tabelle — sonst hängt jede Session eine Claim-Kette. Bewusst nicht abgedeckt: `IsScreenFadedOut`
+    (Controls bleiben aktiv, Schießen im Fade ist legitim möglich) und `IsEntityPositionFrozen`
+    (eingefrorene Peds können schießen, Bewegung bräuchte Attach-Prüfung). Ein Hook, der **nur**
+    Wails' Aufrufe belügt und den `live_state`-Read verschont, bleibt unsichtbar.
   `observeTelemetryDivergence` hat dafuer einen optionalen `spanMs`. Verhaltenstest:
   `scripts/test-server-lanes.mjs` (echte Lua-VM, ausgelieferte Bloecke, gestubbte Welt).
 - **Die serverweiten Nebenwirkungen stehen sichtbar am Panel-Schalter, nicht im Tooltip.**

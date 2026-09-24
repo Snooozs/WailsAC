@@ -184,6 +184,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof",
+      "AntiSkipStateSpoof",
     ],
   },
   {
@@ -423,6 +424,8 @@ const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
     "Admin spectate tools (including txAdmin) move the camera the same way. Put your staff in a bypass group for AntiFreeCam or AntiSpectate before enabling this.",
   AntiReplicatedVehicleGodmode:
     "Bans the driver, not the shooter. Vehicles a script makes invulnerable (job, event or showroom vehicles) look the same unless the script runs through the Wails integration. Test on a staging server first.",
+  AntiSkipStateSpoof:
+    "Not yet verified on a live server. Test on a staging server first, including any script that plays a cutscene or player switch.",
   AntiTelemetrySpoof:
     "Not yet calibrated on a live server. Enable DevMode first and check the 'camera anti-spoof sample' lines in the player dev log: the client and server values must match while standing still. Only then turn this on.",
   AntiPedTaskHijack:
@@ -458,6 +461,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiReplicatedVehicleGodmode") {
     return "Bans a driver whose vehicle takes eight hits from at least two players within 20 seconds without losing any synchronised body or engine health.";
+  }
+  if (key === "AntiSkipStateSpoof") {
+    return "Bans a player whose Wails client keeps reporting a cutscene or player switch (states in which the client checks stand down) while the player hits peds with a hand weapon. Three hits between such claims within 30 seconds.";
   }
   if (key === "AntiTelemetrySpoof") {
     return "Compares the camera rotation the Wails client reports with the one the game synchronises to the server, and bans when they disagree by more than 20 degrees for 10 seconds while both stand still.";

@@ -15677,6 +15677,10 @@ local function sanitizeClientLiveState(data)
             state.camRot = { x = cx, z = cz, scriptCam = data.camRot.scriptCam == true }
         end
     end
+    -- Skip conditions the client's gameplay lanes exempt on, only for AntiSkipStateSpoof.
+    if type(data.skip) == 'table' then
+        state.skip = { cutscene = data.skip.cutscene == true, playerSwitch = data.skip.playerSwitch == true }
+    end
     if type(data.extraIdentifiers) == 'table' and #data.extraIdentifiers <= 3 then
         local identifiers = {}
         local seen = {}
@@ -15765,12 +15769,20 @@ local function handleSecureLiveState(src, data)
 
     local state = sanitizeClientLiveState(data)
     if state then
-        local previousIdentifierSignature = clientLiveState[src] and clientLiveState[src].identifierSignature or nil
+        local previous = clientLiveState[src]
+        local previousIdentifierSignature = previous and previous.identifierSignature or nil
         secureLiveStateCounters[src] = luaCounter
         clientLiveState[src] = state
         local acceptedAt = GetGameTimer()
         -- When this claim arrived, for the held-weapon comparison: an old claim is "no comparison".
         state.receivedAt = acceptedAt
+        -- AntiSkipStateSpoof judges a pair of consecutive claims. Copy the fields, never the table:
+        -- a reference would chain every claim of the session.
+        if previous then
+            state.previousSkip = previous.skip
+            state.previousReceivedAt = previous.receivedAt
+            state.previousHitAt = previous.hitAt
+        end
         WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(acceptedAt)
         noteAcceptedLiveState(src, acceptedAt)
         collectLiveStateDevLogs(src, data.devLogs)
@@ -16836,6 +16848,14 @@ end)
         cameraDivergenceDegrees = 20.0,
         cameraLogIntervalMs = 10000,
         camera = {},
+        -- AntiSkipStateSpoof. A hand-weapon hit must sit clearly between two consecutive claims
+        -- of the same skip state, so ordinary skew between the live_state and game-event lanes
+        -- at a cutscene boundary cannot place it inside. One such pair is not proof; three are.
+        skipHitMarginMs = 500,
+        skipClaimGapMs = 5000,
+        skipStrikes = 3,
+        skipWindowMs = 30000,
+        skipJudged = {},
         -- Vanilla weapons.meta WeaponRange (CyCoSnag/snag_weapon_metas, cross-checked against two
         -- independent copies for WEAPON_ASSAULTRIFLE_MK2 and WEAPON_SNSPISTOL). The largest
         -- component RangeModifier in every vanilla component meta is 1.25. Snipers, launchers and
@@ -17845,6 +17865,7 @@ end)
         burnPlayerStrikes[src] = nil
         foreignEntityEventStrikes[src] = nil
         serverLaneState.camera[src] = nil
+        serverLaneState.skipJudged[src] = nil
         serverLaneState.vehicleHits[src] = nil
         spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
@@ -17926,6 +17947,36 @@ end)
                 and not exempt('AntiFreeCam') and not exempt('AntiSpectate')
             if P.observeTelemetryDivergence(src, 'replicated-freecam', away, now, lane.freeCamSpanMs) then
                 ban(src, 'AntiReplicatedFreeCam', ('Replicated free camera stayed %.0fm away from the player'):format(distance))
+            end
+        end
+
+        -- Skip-state anti-spoof. The client's gameplay lanes stand down during a cutscene or a
+        -- player switch; neither lets a player fire. Two consecutive claims of the same state with
+        -- the player's own hand-weapon hit on a ped between them is a claim the client made up.
+        if activeFor(src, 'AntiSkipStateSpoof', now) then
+            local live = clientLiveState[src]
+            if type(live) == 'table' and lane.skipJudged[src] ~= live then
+                lane.skipJudged[src] = live
+                local before, after = live.previousSkip, live.skip
+                local claimed = type(before) == 'table' and type(after) == 'table'
+                    and ((before.cutscene and after.cutscene and 'cutscene')
+                        or (before.playerSwitch and after.playerSwitch and 'player switch'))
+                if claimed and alive
+                    and type(live.previousHitAt) == 'number' and type(live.previousReceivedAt) == 'number'
+                    and P.timerElapsed(live.receivedAt, live.previousReceivedAt) <= lane.skipClaimGapMs
+                    and P.timerElapsed(live.receivedAt, live.previousHitAt) >= lane.skipHitMarginMs
+                then
+                    local confirmed, count = strikeState(foreignEntityEventStrikes, src, 'skip-state-spoof',
+                        lane.skipStrikes, lane.skipWindowMs)
+                    logPlayerDev(src, ('hit a ped with a hand weapon while reporting a %s %d/%d'):format(
+                        claimed, count, lane.skipStrikes
+                    ))
+                    if confirmed then
+                        ban(src, 'AntiSkipStateSpoof', ('Hit peds with a hand weapon while reporting a %s, %d times'):format(
+                            claimed, count
+                        ))
+                    end
+                end
             end
         end
 
@@ -18020,6 +18071,7 @@ end)
                 burnPlayerStrikes = {}
                 foreignEntityEventStrikes = {}
                 serverLaneState.camera = {}
+                serverLaneState.skipJudged = {}
                 serverLaneState.vehicleHits = {}
                 spoofedBulletChallengeSequences = {}
                 weaponHistory = {}
@@ -19182,6 +19234,19 @@ end)
         local lane = serverLaneState
         local hitExists = hitEntity ~= 0 and DoesEntityExist(hitEntity)
         local senderPedValid = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)
+        -- Evidence for AntiSkipStateSpoof: the first hand-weapon hit on a ped clearly after the
+        -- current claim arrived. Recorded on the claim itself, so the next claim inherits it.
+        if hitExists and senderPedValid and GetEntityType(hitEntity) == 1 and serverLaneWeaponInfo(weaponType)
+            and activeFor(sender, 'AntiSkipStateSpoof')
+        then
+            local live = clientLiveState[sender]
+            local hitAt = GetGameTimer()
+            if type(live) == 'table' and live.hitAt == nil and type(live.receivedAt) == 'number'
+                and WailsSessionSecurityPrivate.timerElapsed(hitAt, live.receivedAt) >= lane.skipHitMarginMs
+            then
+                live.hitAt = hitAt
+            end
+        end
         -- A player hit farther than the weapon can reach, from OneSync positions on both sides.
         if hitExists and senderPedValid and IsPedAPlayer(hitEntity) and activeFor(sender, 'AntiLongRangeHits') then
             local range = serverLaneWeaponInfo(weaponType)

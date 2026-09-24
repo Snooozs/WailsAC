@@ -239,6 +239,12 @@
       7. **Long-Range/Remote-Explosion/Fahrzeug-Godmode:** je ein echter Gegentest und eine
          Gegenprobe (Scharfschütze auf ein Auto bei 400 m, gepanzertes Fahrzeug unter Beschuss).
 
+- [ ] **`AntiSkipStateSpoof` live verifizieren (Stand 2026-09-24).** Nur statisch/fengari getestet,
+      Schalter aus. (1) Gegentest: Menü spooft `IsCutscenePlaying` auf `true`, Spieler schießt drei Mal
+      auf einen Ped -> Ban. (2) Gegenprobe: echte Cutscene (`StartCutscene`) und `StartPlayerSwitch`
+      mit Waffe in der Hand, Schießen versuchen -> kein Treffer, kein Ban. (3) Multichar-/Intro-Scripts
+      des Test-Frameworks durchlaufen, Dev-Log auf `while reporting a cutscene`-Zeilen prüfen.
+
 ## Claudes Ideen
 
 Vorschläge, nicht beschlossen. Alles hier ist Detection-Logik im Sinne von Regel Nr. 2 (AGENTS.md):

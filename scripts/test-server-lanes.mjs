@@ -26,6 +26,7 @@ const taskHandlers = between("    AddEventHandler('givePedScriptedTaskEvent'", "
 const sceneHandler = between("    local function handleForeignSyncedSceneControl", "    local function handleSoundExploit", "scene handler");
 const fireHandler = between("    AddEventHandler('fireEvent'", "    AddEventHandler('ptFxEvent'", "fire handler");
 const damageBlock = between("        local lane = serverLaneState\n        local hitExists", "        local senderPedExists = ", "damage lanes");
+const claimPairing = between("        if previous then\n            state.previousSkip", "            state.previousHitAt = previous.hitAt\n        end", "skip claim pairing", true);
 const explosionBlock = between("        -- An explosion of a type with no legitimate remote cause", "        if spawnExplosionActive", "explosion lane");
 
 const program = `
@@ -154,6 +155,13 @@ local function explosionLane(sender, data, remoteExplosionActive)
 ${explosionBlock}
 end
 
+local function receiveClaim(src, skip)
+    local previous = clientLiveState[src]
+    local state = { skip = skip, receivedAt = clock }
+${claimPairing}
+    clientLiveState[src] = state
+end
+
 local function reset()
     entities, players = {}, {}
     cancelled, bans = 0, {}
@@ -164,6 +172,7 @@ local function reset()
     foreignEntityEventStrikes = {}
     burnPlayerStrikes = {}
     serverLaneState.camera = {}
+    serverLaneState.skipJudged = {}
     serverLaneState.vehicleHits = {}
     clientLiveState = {}
     clock = clock + 1000000
@@ -384,6 +393,87 @@ stateWorld({})
 cameraTicks(90, 0, 14000)
 check('switch off only measures', #bans, 0)
 
+-- ---- AntiSkipStateSpoof: a hand-weapon hit on a ped between two claims of the same skip state ----
+local CUTSCENE, SWITCH, CLEAR = { cutscene = true, playerSwitch = false }, { cutscene = false, playerSwitch = true }, { cutscene = false, playerSwitch = false }
+local function skipWorld()
+    stateWorld({ netId = 1001 })
+    player(2, 102, { netId = 1002, pos = vec(10, 0, 0), type = 1 })
+    ped(300, { type = 2, netId = 3000, pos = vec(5, 0, 0) })
+    enabledSet.AntiSkipStateSpoof = true
+end
+-- One claim pair: claim, 1s, hit, hitToNextMs, claim, judge.
+local function skipPair(first, second, weapon, target, hitToNextMs)
+    receiveClaim(1, first)
+    clock = clock + 1000
+    damageLane(1, { weaponType = weapon or PISTOL, weaponDamage = 20, hitGlobalId = target or 1002 })
+    clock = clock + (hitToNextMs or 1000)
+    receiveClaim(1, second)
+    judgeReplicatedPlayerState(1, 101, clock)
+end
+skipWorld()
+skipPair(CUTSCENE, CUTSCENE)
+skipPair(CUTSCENE, CUTSCENE)
+check('two cutscene pairs do not ban yet', #bans, 0)
+skipPair(CUTSCENE, CUTSCENE)
+check('three hits inside cutscene claims ban', #bans, 1)
+check('skip-state ban type', bans[1] and bans[1].detection, 'AntiSkipStateSpoof')
+skipWorld()
+for _ = 1, 3 do skipPair(SWITCH, SWITCH) end
+check('player switch claims ban too', #bans, 1)
+skipWorld()
+for _ = 1, 3 do skipPair(CLEAR, CLEAR) end
+check('hits without a skip claim never judged', #bans, 0)
+skipWorld()
+for _ = 1, 3 do skipPair(CUTSCENE, CLEAR) end
+check('a cutscene that ended before the next claim never judged', #bans, 0)
+skipWorld()
+for _ = 1, 3 do skipPair(CUTSCENE, SWITCH) end
+check('different skip states on both sides never judged', #bans, 0)
+skipWorld()
+for _ = 1, 3 do skipPair(CUTSCENE, CUTSCENE, PISTOL, 1002, 300) end
+check('a hit within the margin of the next claim never judged', #bans, 0)
+skipWorld()
+for _ = 1, 3 do skipPair(CUTSCENE, CUTSCENE, SNIPER) end
+check('unlisted weapon never counts', #bans, 0)
+skipWorld()
+for _ = 1, 3 do skipPair(CUTSCENE, CUTSCENE, PISTOL, 3000) end
+check('a vehicle hit never counts', #bans, 0)
+skipWorld()
+for _ = 1, 3 do skipPair(CUTSCENE, CUTSCENE, PISTOL, 1002, 5000) end
+check('claims too far apart never judged', #bans, 0)
+skipWorld()
+bypass.AntiSkipStateSpoof = true
+for _ = 1, 3 do skipPair(CUTSCENE, CUTSCENE) end
+check('bypass exempts skip-state lane', #bans, 0)
+skipWorld()
+enabledSet.AntiSkipStateSpoof = false
+for _ = 1, 3 do skipPair(CUTSCENE, CUTSCENE) end
+check('skip-state switch off never judges', #bans, 0)
+skipWorld()
+WailsSessionSecurityPrivate.admittedAt[1] = clock
+for _ = 1, 3 do skipPair(CUTSCENE, CUTSCENE) end
+check('skip-state admission grace suppresses', #bans, 0)
+skipWorld()
+for _ = 1, 3 do
+    receiveClaim(1, CUTSCENE)
+    clock = clock + 1000
+    damageLane(1, { weaponType = PISTOL, weaponDamage = 20, hitGlobalId = 1002 })
+    clock = clock + 1000
+    receiveClaim(1, CUTSCENE)
+    entities[101].health = 100
+    judgeReplicatedPlayerState(1, 101, clock)
+    entities[101].health = 200
+end
+check('a dead player is never judged by the skip-state lane', #bans, 0)
+skipWorld()
+receiveClaim(1, CUTSCENE)
+clock = clock + 1000
+damageLane(1, { weaponType = PISTOL, weaponDamage = 20, hitGlobalId = 1002 })
+clock = clock + 1000
+receiveClaim(1, CUTSCENE)
+for _ = 1, 3 do judgeReplicatedPlayerState(1, 101, clock) end
+check('one claim pair is judged once', foreignEntityEventStrikes[1] and foreignEntityEventStrikes[1]['skip-state-spoof'].count, 1)
+
 -- ---- AntiBurnPlayer: FIRE_EVENT arrives as { fires } (MSGPACK_DEFINE(fires)) ----
 reset()
 enabledSet.AntiBurnPlayer = true
@@ -458,6 +548,8 @@ return cases
 // The client side of the camera anti-spoof reads the pinned private native, never a public global.
 const client = readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8").replace(/\r\n?/g, "\n");
 assert.match(client, /Trusted\.pcall\(protectedDynamicFunctions\.GetGameplayCamRot, 2\)[\s\S]{0,400}state\.camRot = \{/);
+// The skip claims must come from the same pinned references the gameplay lanes skip on.
+assert.match(client, /Trusted\.pcall\(protectedDynamicFunctions\.IsCutscenePlaying\)[\s\S]{0,200}Trusted\.pcall\(protectedDynamicFunctions\.IsPlayerSwitchInProgress\)[\s\S]{0,120}state\.skip = \{/);
 
 const L = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(L);
