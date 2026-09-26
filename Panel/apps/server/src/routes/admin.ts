@@ -484,6 +484,14 @@ async function publishRelease(
     if (path.endsWith("OBFUSCATION-TODO.txt")) return;
     merged.set(path, { path, contentBase64: file.buffer.toString("base64") });
   });
+  // server.lua's validateUpdateFiles takes exactly these paths and rejects the whole bundle on any
+  // other one, so an extra file (web/logo.png, THIRD-PARTY-NOTICES.txt from a full dist upload)
+  // made every server fail its boot preflight with "signed update preflight unavailable". Such a
+  // file can never reach a server over the updater anyway; drop it before signing.
+  const resourceAccepted = new Set<string>(REQUIRED_RELEASE_FILES);
+  for (const path of [...merged.keys()]) {
+    if (!resourceAccepted.has(path)) merged.delete(path);
+  }
   let files = [...merged.values()].sort((a, b) => a.path.localeCompare(b.path));
   const missingRequired = REQUIRED_RELEASE_FILES.filter((path) => !merged.has(path));
   if (missingRequired.length > 0) {

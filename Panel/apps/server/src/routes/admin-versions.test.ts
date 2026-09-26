@@ -243,6 +243,25 @@ describe("admin hotfix publish", () => {
     );
   });
 
+  it("drops files the resource updater would reject, including ones inherited from the latest release", async () => {
+    const latest = published("v49", "0.3.49");
+    latest.bundle.files.push({ path: "web/logo.png", contentBase64: Buffer.from("png").toString("base64") });
+    seedVersions([latest], ["0.3.49"]);
+    const body = new FormData();
+    body.append("paths", JSON.stringify(["web/ui.js", "THIRD-PARTY-NOTICES.txt"]));
+    body.append("files", new Blob(["patched ui"]), "ui.js");
+    body.append("files", new Blob(["notices"]), "THIRD-PARTY-NOTICES.txt");
+
+    const response = await fetch(`${await startServer()}/admin/versions/hotfix/files`, { method: "POST", body });
+
+    expect(response.status).toBe(201);
+    const stored = dbMock.versionBundle.create.mock.calls[0]![0].data as {
+      files: Array<{ path: string; contentBase64: string }>;
+    };
+    expect(stored.files.map((file) => file.path).sort()).toEqual([...REQUIRED_FILES].sort());
+    expect(signMock).toHaveBeenCalledWith("0.3.50", stored.files);
+  });
+
   it("does not block the retry after a rejected hotfix", async () => {
     seedVersions([published("v49", "0.2.49", ["web/ui.html"])], ["0.2.49"]);
 

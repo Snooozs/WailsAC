@@ -609,6 +609,9 @@ an Bypass-Holder. Prototyp: `test/test_detections/[Not_Testet]/ban_hologram/`.
   `UPDATE_REQUIRED_FILES`/dem signierten Bundle-Vertrag: ein Boot-Self-Update (`getUpdate`) liefert es
   nicht aus, nur Neuinstallation/Redeploy. Aufnahme bräuchte `UPDATE_REQUIRED_FILES`, `publishRelease`
   und den Integritätsbericht synchron — eine eigene, hier nicht getroffene Entscheidung.
+  `publishRelease` wirft deshalb jede Datei außerhalb von `REQUIRED_RELEASE_FILES` vor dem Signieren
+  raus: `validateUpdateFiles` lehnt sonst das ganze Bundle ab, und jeder Server hängt in „signed update
+  preflight unavailable" (passiert mit 0.3.50, `logo.png` im Upload).
 - **Verifiziert:** `npm run test:security` + fengari-Compile beider Chunks. **Offen (nur Livetest):**
   Rendering von Logo/Textur, Clown-Optik, 60-m-Distanz in der Praxis, Native-Exec-Guard unter echtem
   Luraph-Build.
