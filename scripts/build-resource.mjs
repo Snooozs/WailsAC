@@ -110,17 +110,17 @@ function countFiles(dir) {
 // ingress.js hang indefinitely when run — scripts/test-resource-artifact.mjs catches this by
 // actually executing the built artifact in a sandboxed vm context, do not skip that test after
 // touching this config. Don't raise these two ratios again without re-running it.
+// stringSplitting/stringConcealing/opaquePredicates/duplicateLiteralsRemoval/dispatcher/
+// globalConcealing are off too: they added a fixed per-call cost to every export server.lua invokes
+// (wailsIsConnected: 3.8us with this config, 139us in 0.3.54, 1106us in a rebuild - it varies per
+// build). server.lua polls exports several times a second, so a real server spent ~13ms per poll
+// and hitched for seconds with nobody online. Time an export before adding any of them back.
 const JS_CONFUSER_OPTIONS = {
   target: "node",
   stringEncoding: true,
-  stringSplitting: true,
-  stringConcealing: true,
+  stringSplitting: false,
   controlFlowFlattening: 0.5,
   deadCode: 0.2,
-  opaquePredicates: 0.5,
-  duplicateLiteralsRemoval: true,
-  dispatcher: true,
-  globalConcealing: true,
   identifierGenerator: "randomized",
   renameVariables: true,
   calculator: true,
