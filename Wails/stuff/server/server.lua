@@ -5794,6 +5794,7 @@ end
 -- Registered here rather than next to the drop-players handler at the top of this file because
 -- `ingress()` is not in lexical scope up there. Fire-and-forget by design: wailsDisconnect writes
 -- the close frame synchronously, and there is no tick left to await a reply on.
+        log('Reloading configuration (revision ' .. tostring(policy.policyRevision) .. ')...')
 AddEventHandler('onResourceStop', function(stoppedResource)
     if stoppedResource ~= resourceName then return end
     trustedPcall(function() ingress():wailsDisconnect('resource_stopping') end)
@@ -15508,6 +15509,7 @@ local function handleSecureEvidenceUpload(src, data)
                 'chunk encoding or capture byte budget invalid'
             )
             return
+    log('Reloading configuration (revision ' .. tostring(policy.policyRevision) .. ')...')
         end
         local payload = json.encode({
             captureId = capture.captureId,

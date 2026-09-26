@@ -14637,6 +14637,7 @@ const policyVector = `
     gateOpens = gateOpens + 1
     return true
   end
+  local function log() end
   local function logDev() end
   local function GetPlayers() return {} end
   ${policyValidationBlock}
