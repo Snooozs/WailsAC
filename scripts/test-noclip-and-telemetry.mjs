@@ -157,8 +157,8 @@ assert.match(
 );
 assert.match(
   client,
-  /not inVehicle and not dead and not onVehicle and not jumping and not climbing\s*and not falling and not ragdoll and not waterExempt/,
-  "the frozen-height check must use the same exemption set as height-bypass, plus water/swimming (both legitimately hold a near-static height-above-ground reading)",
+  /not inVehicle and not dead and not onVehicle and not jumping and not climbing\s*and not falling and not ragdoll and not waterExempt\s*and legacyNcNative\('IsEntityInAir', false, ped\) == true\s*then/,
+  "the frozen-height check must use the same exemption set as height-bypass, plus water/swimming, and only judge an airborne ped: on the ground the reading is constant by definition, so any ramp was a false ban",
 );
 assert.match(
   client,
@@ -241,8 +241,8 @@ assert.match(
 );
 assert.match(
   client,
-  /if enabled\('NoClip'\) and driver and not hasGrant\('vehicle'\) and vehicleCoords then[\s\S]{0,80}local vehicleHeight = native\('GetEntityHeightAboveGround', 0\.0, vehicle\)/,
-  "the vehicle check must require the driver's seat, an open 'vehicle' grant check and a valid coordinate read before ever sampling the native, same guard shape as its vehicle-noclip sibling",
+  /if enabled\('NoClip'\) and driver and not hasGrant\('vehicle'\) and vehicleCoords\s*and native\('IsEntityInAir', false, vehicle\) == true\s*and native\('IsVehicleOnAllWheels', true, vehicle\) == false\s*then[\s\S]{0,80}local vehicleHeight = native\('GetEntityHeightAboveGround', 0\.0, vehicle\)/,
+  "the vehicle check must require the driver's seat, an open 'vehicle' grant check, a valid coordinate read and an airborne vehicle before ever sampling the native: a vehicle on its wheels holds a constant reading by definition, so driving any slope was a false ban",
 );
 assert.match(
   client,

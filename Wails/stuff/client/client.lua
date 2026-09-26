@@ -17462,7 +17462,15 @@ end)
                                 -- idea as the ped check, applied to the vehicle entity: the native
                                 -- stops moving while the vehicle's actual world Z keeps moving away
                                 -- from where it last changed.
-                                if enabled('NoClip') and driver and not hasGrant('vehicle') and vehicleCoords then
+                                -- Airborne only: a vehicle on its wheels holds a constant
+                                -- height-above-ground by definition, so on any slope (LA river
+                                -- channel ramps) its Z moves while the reading stays put - the exact
+                                -- signature, from a clean driver. OneSync sees the same real slope,
+                                -- so the server corroboration cannot filter it out either.
+                                if enabled('NoClip') and driver and not hasGrant('vehicle') and vehicleCoords
+                                    and native('IsEntityInAir', false, vehicle) == true
+                                    and native('IsVehicleOnAllWheels', true, vehicle) == false
+                                then
                                     local vehicleHeight = native('GetEntityHeightAboveGround', 0.0, vehicle)
                                     if state.vehicleHeightFreezeValue == nil
                                         or Trusted.math.abs(vehicleHeight - state.vehicleHeightFreezeValue) >= 0.05
@@ -18766,12 +18774,16 @@ end, 'noClipV1V15')
                     -- catches the hook directly instead: the native stops moving while the ped's
                     -- actual world Z keeps moving away from where the native last changed. Same
                     -- exemption set as height-bypass, plus water/swimming, which legitimately hold a
-                    -- near-static height-above-ground reading.
+                    -- near-static height-above-ground reading. Airborne only, for the same reason:
+                    -- a ped standing on ground holds a constant reading by definition, so walking up
+                    -- any ramp moves Z while the native stays put. In the air but neither falling nor
+                    -- jumping is the hover the signature is actually after.
                     local waterExempt = legacyNcNative('IsPedSwimming', false, ped)
                         or legacyNcNative('IsPedSwimmingUnderWater', false, ped)
                         or legacyNcNative('IsEntityInWater', false, ped)
                     if not inVehicle and not dead and not onVehicle and not jumping and not climbing
                         and not falling and not ragdoll and not waterExempt
+                        and legacyNcNative('IsEntityInAir', false, ped) == true
                     then
                         if legacyNc.heightFreezeValue == nil
                             or Trusted.math.abs(height - legacyNc.heightFreezeValue) >= 0.05
