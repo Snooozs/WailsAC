@@ -129,15 +129,15 @@ const JS_CONFUSER_OPTIONS = {
 
 // Lighter than JS_CONFUSER_OPTIONS on purpose: browser code includes the timing-sensitive WebGL path.
 // controlFlowFlattening/deadCode/dispatcher/rgf/flatten are left off (anything that restructures the
-// call graph or execution order). Only literal/predicate/name-obscuring transforms are added here.
+// call graph or execution order). stringSplitting/stringConcealing/opaquePredicates/
+// duplicateLiteralsRemoval/globalConcealing are off too: the same set made the shared.js installer
+// 100x slower, and in ui.js it sits on the NUI transport that carries heartbeats and every Auto
+// Clientloader chunk (0.3.50-0.3.54: lagging join toast, first clientloader joiner kicked for
+// desynchronized protection channels).
 const JS_CONFUSER_BROWSER_OPTIONS = {
   target: "browser",
   stringEncoding: true,
-  stringSplitting: true,
-  stringConcealing: true,
-  opaquePredicates: 0.5,
-  duplicateLiteralsRemoval: true,
-  globalConcealing: true,
+  stringSplitting: false,
   identifierGenerator: "randomized",
   renameVariables: true,
   calculator: true,
