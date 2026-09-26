@@ -144,9 +144,18 @@ const JS_CONFUSER_BROWSER_OPTIONS = {
   minify: true,
 };
 
+// shared.js is also the manifest installer worker, which ingress.js kills after 30s. With the
+// stringSplitting/stringConcealing/opaquePredicates/duplicateLiteralsRemoval/globalConcealing set
+// from JS_CONFUSER_BROWSER_OPTIONS a 120-resource install took 34.8s instead of 0.35s, so every
+// real server failed with shared_installer_timeout (0.3.50-0.3.54). Keep this at the light config.
 const JS_CONFUSER_SHARED_OPTIONS = {
-  ...JS_CONFUSER_BROWSER_OPTIONS,
   target: "node",
+  stringEncoding: true,
+  stringSplitting: false,
+  identifierGenerator: "randomized",
+  renameVariables: true,
+  calculator: true,
+  minify: true,
 };
 
 const NODE_BUILTINS = new Set(
