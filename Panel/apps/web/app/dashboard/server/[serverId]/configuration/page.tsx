@@ -185,8 +185,8 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
       "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse",
-      "AntiNoClipDescent", "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible",
-      "AntiAttachToPlayer",
+      "AntiNoClipDescent", "AntiSlowNoClip", "AntiBlinkTeleport", "AntiReplicatedFastRun",
+      "AntiReplicatedInvisible", "AntiAttachToPlayer",
     ],
   },
   {
@@ -449,7 +449,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiStateBagCrash",
   "AntiRemoteVehicleControl", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
-  "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection",
+  "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip",
 ]);
 
 function detectionWarning(key: string) {
@@ -507,6 +507,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiNoClipDescent") {
     return "Detects noclip flying downwards: three descents in a row without the fall speed gravity would produce.";
+  }
+  if (key === "AntiSlowNoClip") {
+    return "Detects slow noclip on the server: a frozen or collision-less ped that keeps moving on two consecutive one-second samples. Scripts that freeze the player and move them by coordinates must be instrumented.";
   }
   if (key === "AntiBlinkTeleport") {
     return "Detects teleporting to another player and straight back within seconds (kick from vehicle, launch player, steal vehicle). Resources that teleport in and out quickly must be instrumented; two round trips in two minutes ban.";

@@ -344,6 +344,12 @@
       und Clientloader an, 30 min spielen -> kein Report; Menü-Payload in `any` -> Report.
       `MachoInjectThread` getrennt testen. (3) Resmon mit und ohne die erweiterte Guard-Liste
       (`SetEntityVisible`/`NetworkRequestControlOfEntity` laufen in manchen Scripts jeden Frame).
+- [ ] **`AntiSlowNoClip` live verifizieren (Stand 2026-09-27).** (1) Liefern
+      `IsEntityPositionFrozen`/`GetEntityCollisionDisabled` serverseitig den replizierten Zustand?
+      Ped per Script einfrieren bzw. Kollision aus -> DevMode/Konsole prüfen. (2) Menü-Noclip auf
+      langsamster Stufe (Frozen-Variante und Kollision-aus-Variante) -> Ban nach ~2 s. (3) Normales
+      Spielen mit ESX/QBCore: Spawn-Selector, Charakter-Creator, Aufzüge, Cutscenes, Admin-Freeze,
+      Carry-/Handcuff-Scripts -> kein Ban.
 
 ## Claudes Ideen
 

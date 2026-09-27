@@ -232,6 +232,11 @@ WailsSessionSecurityPrivate.unarmedWeaponHash = 2725352035
 ${weaponSpoofJudge}
 function IsEntityVisible(e) return entities[e] == nil or entities[e].visible ~= false end
 function IsPedRagdoll(e) return entities[e] ~= nil and entities[e].ragdoll == true end
+function IsEntityPositionFrozen(e) return entities[e] ~= nil and entities[e].frozen == true end
+function GetEntityCollisionDisabled(e)
+    if entities[e] ~= nil and entities[e].collisionError then error('collision read failed') end
+    return entities[e] ~= nil and entities[e].noCollision == true
+end
 witnessRecent = false
 function WailsSessionSecurityPrivate.clientMovementWitnessRecent() return witnessRecent == true end
 installedResources = { drugs = true }
@@ -1751,6 +1756,21 @@ entities[800].speed = 12.0
 entities[800].pos = vec(serverLaneState.fastRunVehicleRadius + 10, 0, 0)
 check('a moving vehicle far away does not', serverLaneState.fastRunUnexplained(101), true)
 
+-- ---- AntiSlowNoClip: the replicated signal a walking player never carries ----
+reset()
+player(1, 101, { pos = vec(0, 0, 0) })
+check('a normal ped carries no slow-noclip signal', serverLaneState.slowNoClipSignal(101), nil)
+entities[101].frozen = true
+check('a frozen ped is a signal', serverLaneState.slowNoClipSignal(101), 'frozen')
+entities[101].frozen = false
+entities[101].noCollision = true
+check('a collision-less ped is a signal', serverLaneState.slowNoClipSignal(101), 'collision disabled')
+entities[101].noCollision = false
+entities[101].collisionError = true
+check('a failed read is no signal', serverLaneState.slowNoClipSignal(101), nil)
+entities[101].collisionError = nil
+check('an unknown ped is no signal', serverLaneState.slowNoClipSignal(999), nil)
+
 -- ---- AntiWeaponSpoof: empty hands claimed, a weapon replicated ----
 local UNARMED = 2725352035
 local function spoofVerdict(claimed, replicated, onFoot, alive)
@@ -1976,6 +1996,27 @@ assert.match(server, /local fastRunCandidate = noClipStableOnFoot\s*and not \(fa
 assert.match(server, /or descentNoClipCandidate or fastRunCandidate/, "a fast run spends a movement grant like every other movement candidate");
 assert.match(server, /if not granted and fastRunCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'fast-run',[\s\S]{0,400}ban\(src, 'AntiReplicatedFastRun'[\s\S]{0,300}elseif not granted and serverMovementStrikes\[src\] then\s*serverMovementStrikes\[src\]\['fast-run'\] = nil/,
   "the fast-run series must reset on any sample that is not one");
+// AntiSlowNoClip. Flag every sample, ban on the second consecutive one (owner: never slower than
+// ~2s). The window must hold two samples at the slowest 1150ms cadence, and the signal must be the
+// replicated frozen/collision state: the removed drift lane judged displacement against replicated
+// speed alone and banned clean players.
+{
+  const num = (key) => Number(server.match(new RegExp(`\\b${key} = ([\\d.]+),`))[1]);
+  const cadence = server.match(/nextMovementDelayMs = math\.random\((\d+), (\d+)\)/);
+  assert.ok(cadence, "movement cadence not found");
+  const slowestSample = Number(cadence[2]);
+  assert.equal(num("slowNoClipStrikes"), 2, "slow noclip bans on the second flag");
+  assert.ok(num("slowNoClipWindowMs") > 2 * slowestSample, "the window must hold two samples at the slowest cadence");
+  assert.ok(num("slowNoClipWindowMs") <= 3 * slowestSample, "the window must not reach a third sample");
+  assert.ok(num("slowNoClipMinRate") >= 2, "slow noclip starts at 2m/s");
+  assert.ok(num("slowNoClipMinRate") < num("fastRunLowRate"), "slow noclip must cover the band below every rate lane");
+}
+assert.match(server, /local slowNoClipSignal = nil\s*if slowNoClipActive and noClipStableOnFoot and not fallVelocityObserved\s*and movementRate >= serverLaneState\.slowNoClipMinRate\s*then\s*slowNoClipSignal = serverLaneState\.slowNoClipSignal\(current\.ped\)\s*if slowNoClipSignal and \(not serverLaneState\.fastRunUnexplained\(current\.ped\)\s*or WailsSessionSecurityPrivate\.clientMovementWitnessRecent\(\s*src, serverLaneState\.slowNoClipWitnessMs\s*\)\)/,
+  "slow noclip needs the replicated signal, no gravity, no attachment/ragdoll/vehicle and no recent movement witness");
+assert.match(server, /or descentNoClipCandidate or fastRunCandidate or slowNoClipCandidate/, "a server movement grant excuses slow noclip");
+assert.match(server, /if not granted and slowNoClipCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'slow-noclip',[\s\S]{0,400}ban\(src, 'AntiSlowNoClip'[\s\S]{0,600}elseif not granted and serverMovementStrikes\[src\] then\s*serverMovementStrikes\[src\]\['slow-noclip'\] = nil/,
+  "the slow-noclip flags must be consecutive");
+assert.match(server, /or descentNoClipActive or slowNoClipActive/, "the movement sample must run for slow noclip alone");
 assert.match(server, /local recordCreator = enabled\('AntiSpawnIsolatedVehicles'\) or enabled\('AntiMonitorInjection'\)\s*or enabled\('AntiAttachToPlayer'\)/);
 assert.match(server, /Wait\(serverLaneState\.attachScanMs\)\s*local scanOk, scanError = pcall\(serverLaneState\.scanAttachedToPlayers, GetGameTimer\(\)\)/);
 assert.match(server, /if weaponSpoofActive and not \(judgedOk and spawnerBanned == true\) then\s*pcall\(WailsSessionSecurityPrivate\.judgeWeaponSpoof, src, mismatch, serverOnFoot, serverAlive\)/);

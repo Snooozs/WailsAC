@@ -2169,6 +2169,20 @@ deployed/getestet.
   - **Gemeinsame Grenze:** Chunk-Namen sind fälschbar (`load(code, '@resource/client.lua')`), und ein
   Tail-Call `return Native(...)` ohne weiteren Resource-Frame sieht aus wie injiziert. Kein legitimer
   `return CreateThread(...)` in 58 Thread-Starts der ESX-/QBCore-Quellen.
+- **`AntiSlowNoClip` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, aus; nie auf einem
+  FXServer gelaufen).** Die Rate-Lanes (`NoClip` horizontal ab 12 m/s, vertikal ab 8 m/s,
+  `AntiReplicatedFastRun` ab 9,5 m/s) sehen langsames Noclip nicht. Diese Lane urteilt im
+  `sampleMovement`-Takt: zu Fuß, ≥ 2 m/s (3D), keine beobachtete Fallgeschwindigkeit, und der Ped ist
+  laut Replikation **eingefroren** (`IsEntityPositionFrozen`) **oder ohne Kollision**
+  (`GetEntityCollisionDisabled`, beide CFX-Server-Natives). Jedes Sample ist ein Flag, das zweite in
+  Folge bannt (Owner-Vorgabe: max. ~2 s); jedes andere Sample löscht die Serie. Entschuldigt:
+  Server-`movement`-Grant, ein in den letzten 5 s angekündigter Client-Movement-Witness (nur gelesen,
+  Spawn-Selector frieren ein und setzen Koordinaten), Ragdoll, Attach und ein fahrendes Fahrzeug
+  ≤ 20 m (`fastRunUnexplained`). **Nicht der entfernte Drift-Akkumulator:** der urteilte Distanz gegen
+  replizierten Speed allein und bannte zwei saubere Spieler; ein laufender Spieler ist nie eingefroren
+  und hat immer Kollision. Risiko bleibt bei escrowten Scripts, die den Spieler einfrieren und ohne
+  Instrumentierung per Koordinaten bewegen (Cutscene-Kamerafahrt, Aufzug-Animation). Offen für den
+  Livetest: ob beide Natives den replizierten Zustand auf dem Server wirklich liefern.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

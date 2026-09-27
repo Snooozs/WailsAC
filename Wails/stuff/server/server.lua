@@ -17691,6 +17691,15 @@ end)
         fastRunWindowMs = 8000,
         fastRunVehicleRadius = 20.0,
         fastRunVehicleSpeed = 5.0,
+        -- AntiSlowNoClip: a ped the replicated state shows frozen or without collision that keeps
+        -- moving. Neither ever holds for a walking player, which is what the removed drift lane
+        -- lacked: it judged displacement against replicated speed alone and banned two clean
+        -- players. Each ~1s sample is one flag; two consecutive flags ban. The window has to cover
+        -- two samples at the slowest 1150ms cadence, so it is kept above 2 * 1150ms.
+        slowNoClipMinRate = 2.0,
+        slowNoClipStrikes = 2,
+        slowNoClipWindowMs = 3000,
+        slowNoClipWitnessMs = 5000,
         -- AntiAttachToPlayer: a prop, vehicle or ped one player created, still owned by that player,
         -- attached to another player's ped (cages, objects on the head, a car on the player). The
         -- owner check is what separates it from picking something up: to attach, the picker must
@@ -19020,6 +19029,18 @@ end)
         lane.jackSeats[src] = drivenVehicle
     end
 
+    -- AntiSlowNoClip signal. Frozen or collision-less, read from the replicated entity, never from
+    -- the client. A failed read is no signal: missing a noclip is the safe direction.
+    function serverLaneState.slowNoClipSignal(ped)
+        local frozenOk, frozen = pcall(IsEntityPositionFrozen, ped)
+        if frozenOk and (frozen == true or frozen == 1) then return 'frozen' end
+        local collisionOk, collisionDisabled = pcall(GetEntityCollisionDisabled, ped)
+        if collisionOk and (collisionDisabled == true or collisionDisabled == 1) then
+            return 'collision disabled'
+        end
+        return nil
+    end
+
     -- Only evaluated for a sample that already runs faster than a sprint, so the vehicle scan is
     -- rare. A read that fails counts as explained: missing a fast run is the safe direction.
     function serverLaneState.fastRunUnexplained(ped)
@@ -19636,9 +19657,11 @@ end)
                         -- participate in this block's existing Teleport/SpeedHack/NoClip candidates.
                         local healthTelemetryActive = activeFor(src, 'AntiInfiniteRefill', now)
                         local descentNoClipActive = activeFor(src, 'AntiNoClipDescent', now)
+                        local slowNoClipActive = activeFor(src, 'AntiSlowNoClip', now)
                         if sampleMovement
                             and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive
-                                or descentNoClipActive or activeFor(src, 'AntiReplicatedFastRun', now))
+                                or descentNoClipActive or slowNoClipActive
+                                or activeFor(src, 'AntiReplicatedFastRun', now))
                         then
                             local current = readTrustedPlayerState(src)
                             local previous = trustedMovement[src]
@@ -19896,9 +19919,29 @@ end)
                                             src, serverLaneState.fastRunWitnessMs
                                         ))
                                     and serverLaneState.fastRunUnexplained(current.ped)
+                                -- AntiSlowNoClip: the slow flight below every rate lane above. Gravity
+                                -- is excluded (a collision-less ped falls through the map with real
+                                -- velocity), as are attachments, ragdolls and moving vehicles next to
+                                -- the ped. A movement witness an instrumented resource announced in the
+                                -- last seconds excuses it read-only (spawn selectors freeze the ped and
+                                -- move it by coordinates).
+                                local slowNoClipSignal = nil
+                                if slowNoClipActive and noClipStableOnFoot and not fallVelocityObserved
+                                    and movementRate >= serverLaneState.slowNoClipMinRate
+                                then
+                                    slowNoClipSignal = serverLaneState.slowNoClipSignal(current.ped)
+                                    if slowNoClipSignal and (not serverLaneState.fastRunUnexplained(current.ped)
+                                        or WailsSessionSecurityPrivate.clientMovementWitnessRecent(
+                                            src, serverLaneState.slowNoClipWitnessMs
+                                        ))
+                                    then
+                                        slowNoClipSignal = nil
+                                    end
+                                end
+                                local slowNoClipCandidate = slowNoClipSignal ~= nil
                                 local movementCandidate = teleportCandidate or speedCandidate
                                     or verticalNoClipCandidate or horizontalNoClipCandidate
-                                    or descentNoClipCandidate or fastRunCandidate
+                                    or descentNoClipCandidate or fastRunCandidate or slowNoClipCandidate
                                 -- Grants are one-shot capabilities for an actual protected action.
                                 -- Do not consume one on a baseline or clean sample before the
                                 -- framework's delayed client teleport has replicated to OneSync.
@@ -19964,6 +20007,17 @@ end)
                                     end
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src]['noclip-descent'] = nil
+                                end
+                                if not granted and slowNoClipCandidate then
+                                    local confirmed = strikeState(serverMovementStrikes, src, 'slow-noclip',
+                                        serverLaneState.slowNoClipStrikes, serverLaneState.slowNoClipWindowMs)
+                                    if confirmed then
+                                        ban(src, 'AntiSlowNoClip', ('Server confirmed a %s ped moving %.2fm/s on %d consecutive samples'):format(
+                                            slowNoClipSignal, movementRate, serverLaneState.slowNoClipStrikes
+                                        ))
+                                    end
+                                elseif not granted and serverMovementStrikes[src] then
+                                    serverMovementStrikes[src]['slow-noclip'] = nil
                                 end
                                 -- A horizontal toggle-and-restore path can keep dz close to zero.
                                 -- Repeated large coordinate deltas with nearly stationary replicated
