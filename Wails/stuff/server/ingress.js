@@ -3474,6 +3474,15 @@ registerPrivateExport('wailsHashIntegrityContent', (content) => {
     return nodeCrypto.createHash('sha256').update(content, 'utf8').digest('hex');
 });
 
+// send() resolves with the envelope { data: verdict }, the shape server.lua reads as result.data.
+// Same two verdicts, same field checks, as server.lua's verifyIntegrity() acceptance.
+function integrityVerdictGrantsSessions(ack) {
+    const data = ack && ack.data;
+    return Boolean(data && data.antiCrackEnforced === false
+        && ((data.integrityVerdict === 'VERIFIED' && data.verified === true)
+            || (data.integrityVerdict === 'ADMIN_EXEMPTED' && data.verified === false)));
+}
+
 registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) => {
     let payload;
     try {
@@ -3495,17 +3504,12 @@ registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) => {
     }
     deliver(
         requestId,
-        withTimeout(send('reportIntegrity', payload), 15000, 'reportIntegrity').then((data) => {
+        withTimeout(send('reportIntegrity', payload), 15000, 'reportIntegrity').then((ack) => {
             // Key coupling: no player transport session exists until the Panel has answered an
             // integrity report of THIS boot. Never reset on reconnect - an offline-mode grace
             // period must keep refilling the sessions it already issued.
-            // Same two verdicts, same field checks, as server.lua's verifyIntegrity() acceptance.
-            if (data && data.antiCrackEnforced === false
-                && ((data.integrityVerdict === 'VERIFIED' && data.verified === true)
-                    || (data.integrityVerdict === 'ADMIN_EXEMPTED' && data.verified === false))) {
-                integrityVerifiedThisBoot = true;
-            }
-            return data;
+            if (integrityVerdictGrantsSessions(ack)) integrityVerifiedThisBoot = true;
+            return ack;
         })
     );
 });
@@ -4117,6 +4121,7 @@ if (typeof module !== 'undefined' && module.exports) {
         // up a mocked reportIntegrity round trip. Unreachable in the real FXServer runtime - this
         // whole object only exists behind the module.exports check above.
         setIntegrityVerifiedForTests: () => { integrityVerifiedThisBoot = true; },
+        integrityVerdictGrantsSessions,
         controlPlane: {
             CONTROL_PLANE_SIGNING_PUBLIC_KEY,
             controlPlaneCanonicalKeyExchangeBytes,

@@ -116,10 +116,11 @@ function loadIngress(root, { named = true } = {}) {
     "process", "setTimeout", "setInterval", "clearInterval", "console", "TriggerEvent", "Date", "on",
     ingressJs,
   );
+  const moduleObject = { exports: {} };
   try {
     execute(
       require,
-      { exports: {} },
+      moduleObject,
       (name, handler) => handlers.set(name, handler),
       fakeGlobal,
       undefined, undefined, undefined,
@@ -146,7 +147,7 @@ function loadIngress(root, { named = true } = {}) {
     tick.callback();
     for (const timer of timeouts.splice(0)) if (timer.delay === 2000) timer.callback();
   };
-  return { handlers, tick, advance, cleared, stopHandlers, calls, invoking };
+  return { handlers, tick, advance, cleared, stopHandlers, calls, invoking, moduleExports: moduleObject.exports };
 }
 
 { // A: silent server.lua -> exit first, then junk over ingress.js only
@@ -249,12 +250,29 @@ for (const peer of jsPeers) { // D: a peer that vanishes after boot is caught by
     ingressJs.indexOf("setIntegrityVerifiedForTests") > ingressJs.indexOf("if (typeof module !== 'undefined' && module.exports) {"),
     "the test hook must sit behind the Node-only module.exports gate, unreachable in the real FXServer runtime",
   );
-  assert.ok(
-    ingressJs.slice(setAt - 500, setAt).includes("data.antiCrackEnforced === false")
-      && ingressJs.slice(setAt - 500, setAt).includes("data.integrityVerdict === 'VERIFIED' && data.verified === true")
-      && ingressJs.slice(setAt - 500, setAt).includes("data.integrityVerdict === 'ADMIN_EXEMPTED' && data.verified === false"),
-    "it may only be granted by the same two verdicts server.lua accepts",
-  );
+  // The grant reads the verdict through the same envelope send() resolves with. Checking the
+  // envelope itself (data.antiCrackEnforced on { data }) never granted and dropped every joining
+  // player with "Secure transport initialization failed" (2026-09-27).
+  assert.match(ingressJs, /if \(integrityVerdictGrantsSessions\(ack\)\) integrityVerifiedThisBoot = true;/);
+  assert.match(ingressJs, /send\('reportIntegrity', payload\), 15000, 'reportIntegrity'\)\.then\(\(ack\) => \{/);
+  assert.match(ingressJs, /pending\.resolve\(\{ data: value \}\);/, "send() must still resolve with the { data } envelope");
+  const { integrityVerdictGrantsSessions } = loadIngress(makeResource()).moduleExports;
+  const envelope = (data) => ({ data });
+  assert.equal(integrityVerdictGrantsSessions(envelope({ integrityVerdict: "VERIFIED", verified: true, antiCrackEnforced: false })), true);
+  assert.equal(integrityVerdictGrantsSessions(envelope({ integrityVerdict: "ADMIN_EXEMPTED", verified: false, antiCrackEnforced: false })), true);
+  for (const data of [
+    { integrityVerdict: "VERIFIED", verified: true, antiCrackEnforced: true },
+    { integrityVerdict: "VERIFIED", verified: false, antiCrackEnforced: false },
+    { integrityVerdict: "ADMIN_EXEMPTED", verified: true, antiCrackEnforced: false },
+    { integrityVerdict: "UPDATE_REQUIRED", verified: false, antiCrackEnforced: false, requiredVersion: "0.3.60" },
+    { integrityVerdict: "REFERENCE_MISSING", verified: false, antiCrackEnforced: false },
+    { integrityVerdict: "BLACKLISTED", verified: false, antiCrackEnforced: true },
+  ]) {
+    assert.equal(integrityVerdictGrantsSessions(envelope(data)), false, `must not grant for ${JSON.stringify(data)}`);
+  }
+  // The bare verdict (no envelope) is not what send() delivers and must not grant either.
+  assert.equal(integrityVerdictGrantsSessions({ integrityVerdict: "VERIFIED", verified: true, antiCrackEnforced: false }), false);
+  assert.equal(integrityVerdictGrantsSessions(undefined), false);
   assert.equal(
     ingressJs.split("integrityVerifiedThisBoot = false").length - 1, 1,
     "the flag's only 'false' assignment must be its initial declaration - it is never reset, so offline-mode grace keeps refilling sessions it already issued",
