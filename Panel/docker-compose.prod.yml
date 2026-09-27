@@ -153,6 +153,7 @@ services:
       DISCORD_GUILD_ID: ${DISCORD_GUILD_ID}
       UPDATE_SIGNING_PRIVATE_KEY: ${UPDATE_SIGNING_PRIVATE_KEY}
       DEVLOG_PRIVATE_KEY: ${DEVLOG_PRIVATE_KEY}
+      WATERMARK_HMAC_KEY: ${WATERMARK_HMAC_KEY}
     depends_on:
       postgres:
         condition: service_healthy
