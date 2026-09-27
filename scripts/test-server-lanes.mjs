@@ -39,6 +39,7 @@ const detonationBlock = between("    function serverLaneState.recordProjectileLa
 const ramScan = between("    function serverLaneState.scanRemoteVehicleControl(now)", "    CreateThread(function()\n        while true do\n            Wait(1000)\n            local scanOk", "ram scan");
 const creatorArbitration = between("WailsSessionSecurityPrivate.entityCreatorLimits = {", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "creator arbitration");
 const attachScan = between("    function serverLaneState.scanAttachedToPlayers(now)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.attachScanMs)", "attach scan");
+const sprintWitness = between("WailsSessionSecurityPrivate.clientSprintWitnesses = {}", "-- Single-use. Consuming outside the TTL", "sprint witness");
 const weaponSpoofJudge = between("WailsSessionSecurityPrivate.weaponSpoofIgnoredHeld = {", "-- END held weapon claim comparison", "weapon spoof judge");
 
 const program = `
@@ -129,7 +130,8 @@ local function ban(src, detection, reason) bans[#bans + 1] = { src = src, detect
 local function bypassed(src, detection) return bypass[detection] == true end
 local function activeFor(src, detection) return enabledSet[detection] == true and not bypassed(src, detection) end
 local function validPlayer(src) src = tonumber(src) return src and src > 0 and players[src] and src or nil end
-local function logPlayerDev() end
+devLogs = {}
+local function logPlayerDev(src, text) devLogs[#devLogs + 1] = text end
 local function logDev() end
 local DEV = false
 clientLiveState = {}
@@ -232,6 +234,12 @@ function IsEntityVisible(e) return entities[e] == nil or entities[e].visible ~= 
 function IsPedRagdoll(e) return entities[e] ~= nil and entities[e].ragdoll == true end
 witnessRecent = false
 function WailsSessionSecurityPrivate.clientMovementWitnessRecent() return witnessRecent == true end
+installedResources = { drugs = true }
+function WailsSessionSecurityPrivate.isInstalledIntegrationResource(name) return installedResources[name] == true end
+${sprintWitness}
+taskTypes, scriptCommands = {}, {}
+function GetPedSpecificTaskType(ped, index) return (taskTypes[ped] or {})[index + 1] end
+function GetPedScriptTaskCommand(ped) return scriptCommands[ped] or 0 end
 Wails = { RuntimeSettings = {} }
 serverMovementStrikes, witnesses = {}, 0
 function WailsSessionSecurityPrivate.consumeClientMovementWitness()
@@ -1324,7 +1332,15 @@ check('creator standing there a moment later never strikes', #bans, 0)
 check('but the spawns are still cancelled', cancelled, 4)
 spawnWorld()
 check('ambient population is never judged', create(2, vec(502, 0, 0), 4), false)
-check('a mission train is never judged', create(2, vec(502, 0, 0), 7, { vehicleType = 'train' }), false)
+-- A train next to a player from far away is cancelled and logged, never struck: legitimate metro
+-- scripts create one per carriage wherever their host client is.
+for _ = 1, 6 do
+    check('a remote train is cancelled', create(2, vec(502, 0, 0), 7, { vehicleType = 'train' }), true)
+    clock = clock + 5000
+    settle()
+end
+check('remote trains never strike or ban', #bans + (foreignEntityEventStrikes[1] and 1 or 0), 0)
+check('a train near nobody is never judged', create(2, vec(530, 0, 0), 7, { vehicleType = 'train' }), false)
 check('near the creator is never judged', create(2, vec(100, 0, 0)), false)
 check('no player next to it is never judged', create(2, vec(530, 0, 0)), false)
 check('far above the victim is never judged', create(2, vec(500, 0, 90)), false)
@@ -1842,6 +1858,79 @@ created(396, { type = 3, netId = 3960, attachedTo = 102 })
 serverLaneState.scanAttachedToPlayers(clock)
 check('two props outside the window do not ban', #bans, 0)
 
+-- ---- AntiReplicatedFastRun lower band: the sprint witness ----
+reset()
+player(1, 101, { pos = vec(0, 0, 0) })
+check('no witness recorded', WailsSessionSecurityPrivate.clientSprintWitnessRecent(1, serverLaneState.fastRunWitnessMs), false)
+WailsSessionSecurityPrivate.recordClientSprintWitness(1, 'drugs')
+clock = clock + serverLaneState.fastRunWitnessMs - 1000
+check('a witness holds for the window', WailsSessionSecurityPrivate.clientSprintWitnessRecent(1, serverLaneState.fastRunWitnessMs), true)
+clock = clock + 2000
+check('a witness expires after the window', WailsSessionSecurityPrivate.clientSprintWitnessRecent(1, serverLaneState.fastRunWitnessMs), false)
+WailsSessionSecurityPrivate.recordClientSprintWitness(1, 'drugs')
+WailsSessionSecurityPrivate.connectionEpochs[1] = 99
+check('a reconnect drops the witness', WailsSessionSecurityPrivate.clientSprintWitnessRecent(1, serverLaneState.fastRunWitnessMs), false)
+WailsSessionSecurityPrivate.recordClientSprintWitness(1, 'drugs')
+installedResources.drugs = nil
+check('a resource that is no longer instrumented drops it', WailsSessionSecurityPrivate.clientSprintWitnessRecent(1, serverLaneState.fastRunWitnessMs), false)
+installedResources.drugs = true
+
+-- ---- Kick from vehicle: the DevMode logger records, never judges ----
+local ENTER_COMMAND = GetHashKey('SCRIPT_TASK_ENTER_VEHICLE')
+local function jackWorld()
+    reset()
+    devLogs = {}
+    taskTypes, scriptCommands = {}, {}
+    serverLaneState.jackSeenAt, serverLaneState.jackSeats = nil, {}
+    player(1, 101, { pos = vec(0, 0, 0) })
+    player(2, 102, { pos = vec(300, 0, 0), vehicle = 900 })
+    ped(900, { type = 2, pos = vec(300, 0, 0), driver = 102, netId = 9000 })
+end
+local function logged(fragment)
+    for _, text in ipairs(devLogs) do if text:find(fragment, 1, true) then return true end end
+    return false
+end
+jackWorld()
+serverLaneState.logRemoteJack(2, 102, clock)
+taskTypes[101] = { 160 }
+serverLaneState.logRemoteJack(1, 101, clock)
+check('an enter-vehicle task with no vehicle near is logged', logged('enter-vehicle task with no vehicle within'), true)
+clock = clock + 500
+entities[102].vehicle = nil
+entities[900].driver = 0
+serverLaneState.logRemoteJack(2, 102, clock)
+check('the driver losing the seat right after is logged', logged('lost the driver seat of vehicle netId 9000'), true)
+check('the logger never bans or cancels', #bans + cancelled, 0)
+jackWorld()
+ped(901, { type = 2, pos = vec(5, 0, 0) })
+taskTypes[101] = { 160 }
+serverLaneState.logRemoteJack(1, 101, clock)
+check('entering a vehicle next to you is never logged', #devLogs, 0)
+jackWorld()
+scriptCommands[101] = ENTER_COMMAND
+serverLaneState.logRemoteJack(1, 101, clock)
+check('the script task command alone is logged', logged('enter-vehicle task'), true)
+jackWorld()
+taskTypes[101] = { 1, 2 }
+serverLaneState.logRemoteJack(1, 101, clock)
+check('other tasks are never logged', #devLogs, 0)
+jackWorld()
+serverLaneState.logRemoteJack(2, 102, clock)
+clock = clock + 500
+entities[102].vehicle = nil
+entities[900].driver = 0
+serverLaneState.logRemoteJack(2, 102, clock)
+check('an ordinary exit with no remote task is never logged', #devLogs, 0)
+jackWorld()
+serverLaneState.logRemoteJack(2, 102, clock)
+taskTypes[101] = { 160 }
+serverLaneState.logRemoteJack(1, 101, clock)
+clock = clock + serverLaneState.jackCorrelationMs + 500
+entities[102].vehicle = nil
+entities[900].driver = 0
+serverLaneState.logRemoteJack(2, 102, clock)
+check('an exit long after the remote task is not correlated', logged('lost the driver seat'), false)
+
 return cases
 `;
 
@@ -1877,9 +1966,13 @@ assert.match(server, /if activeFor\(src, 'AntiBlinkTeleport', now\) then\s*local
   // Above a boosted sprint (7.1m/s x the 1.49 multiplier cap), below the 15m/s SpeedHack ceiling.
   assert.ok(num("fastRunMinRate") > 7.1 * 1.49 && num("fastRunMinRate") < 15, "fastRunMinRate out of band");
   assert.ok(num("fastRunStrikes") >= 3, "fast run needs a sustained series");
+  // The lower band starts where the client lane's on-foot ceiling does, never below a real sprint.
+  assert.ok(num("fastRunLowRate") >= 9.5 && num("fastRunLowRate") < num("fastRunMinRate"), "fastRunLowRate out of band");
+  assert.ok(num("fastRunWitnessMs") >= 300000, "a drug effect lasts minutes; the witness must outlive it");
   assert.ok(num("attachStrikes") >= 2, "one attached prop alone must never ban");
 }
-assert.match(server, /local fastRunCandidate = noClipStableOnFoot\s*and not \(fallVelocityObserved or descentVelocityInconclusive\)\s*and horizontalDistance \/ elapsed >= serverLaneState\.fastRunMinRate\s*and activeFor\(src, 'AntiReplicatedFastRun', now\)\s*and serverLaneState\.fastRunUnexplained\(current\.ped\)/);
+assert.match(server, /local fastRunCandidate = noClipStableOnFoot\s*and not \(fallVelocityObserved or descentVelocityInconclusive\)\s*and horizontalDistance \/ elapsed >= serverLaneState\.fastRunLowRate\s*and activeFor\(src, 'AntiReplicatedFastRun', now\)\s*and \(horizontalDistance \/ elapsed >= serverLaneState\.fastRunMinRate\s*or not WailsSessionSecurityPrivate\.clientSprintWitnessRecent\(\s*src, serverLaneState\.fastRunWitnessMs\s*\)\)\s*and serverLaneState\.fastRunUnexplained\(current\.ped\)/,
+  "the lower band only applies without a recent sprint witness; the upper band never looks at one");
 assert.match(server, /or descentNoClipCandidate or fastRunCandidate/, "a fast run spends a movement grant like every other movement candidate");
 assert.match(server, /if not granted and fastRunCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'fast-run',[\s\S]{0,400}ban\(src, 'AntiReplicatedFastRun'[\s\S]{0,300}elseif not granted and serverMovementStrikes\[src\] then\s*serverMovementStrikes\[src\]\['fast-run'\] = nil/,
   "the fast-run series must reset on any sample that is not one");
@@ -1891,6 +1984,17 @@ for (const key of ["blink", "invisiblePos", "attachStruck"]) {
   assert.match(server, new RegExp(`serverLaneState\\.${key}\\[src\\] = nil`), `${key} must be cleared when a player drops`);
   assert.match(server, new RegExp(`serverLaneState\\.${key} = \\{\\}`), `${key} must be cleared on a policy revision`);
 }
+// The kick-from-vehicle logger is a DevMode measurement: only under DEV, and it can never judge.
+assert.match(server, /if DEV then\s*local jackOk, jackError = pcall\(serverLaneState\.logRemoteJack, src, ped, now\)/);
+{
+  const start = server.indexOf("function serverLaneState.logRemoteJack(src, ped, now)");
+  const body = server.slice(start, server.indexOf("\n    end\n", server.indexOf("lane.jackSeats[src] = drivenVehicle", start)));
+  assert.doesNotMatch(body, /\bban\(|reportAndBanPlayer|CancelEvent|strikeState/, "the jack logger must only log");
+}
+// A remote train is cancelled and logged and returns before any strike is scheduled.
+assert.match(server, /isTrain and 'train' or 'entity'[\s\S]{0,200}if isTrain then return true end\s*local pending = lane\.remoteSpawnPending\[sender\]/);
+// The sprint witness only comes from the three multiplier natives and is never a grant.
+assert.match(server, /elseif nativeName == 'SetRunSprintMultiplierForPlayer' or nativeName == 'SetSwimMultiplierForPlayer'\s*or nativeName == 'SetPedMoveRateOverride'\s*then[\s\S]{0,200}recordClientSprintWitness\(src, originResource\)\s*elseif/);
 // The blink excuse reads the witness without spending it; the Teleport lane keeps the single use.
 {
   const recent = server.slice(server.indexOf("function WailsSessionSecurityPrivate.clientMovementWitnessRecent(target, withinMs)"));

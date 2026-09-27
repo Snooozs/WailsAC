@@ -1254,6 +1254,72 @@ assert.deepEqual(witnessProvenanceResults, [
   1, 1, "esx_ambulancejob:revive@monitor,esx_ambulancejob:revive@ghost_runtime", 1,
 ], "injected witness natives are flagged and reported; only monitor and non-running senders of a blocked net event are");
 
+// Sprint, swim and move-rate multipliers: observed only above the default and at most once per 5s
+// per native (SetPedMoveRateOverride runs every frame); injected ones are flagged and reported.
+const sprintHookResults = runLuaVector(`
+  local callbacks, deferredThread = {}, nil
+  local invokingResource = 'executor_resource'
+  local clock = 1000
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return invokingResource end
+  function GetResourceState() return 'started' end
+  function GetGameTimer() return clock end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return #callbacks[eventName]
+  end
+  function RegisterNetEvent() return true end
+  function TriggerEvent(eventName, ...)
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback(...) end
+  end
+  function TriggerServerEvent() end
+  function CreateThread(callback) deferredThread = callback end
+  function Wait() end
+  function PlayerPedId() return 5 end
+  function PlayerId() return 0 end
+  function SetRunSprintMultiplierForPlayer() return 'sprint' end
+  function SetPedMoveRateOverride() return 'rate' end
+  Citizen = { InvokeNative = function() return 'native' end }
+  exports = { Wails = {} }
+  function exports.Wails:IsInstalledEventIgnored() return false end
+  function exports.Wails:RegisterInstalledEventBridge() return function() return true end end
+  local observed, reports = {}, {}
+  function exports.Wails:ObserveInstalledAction(nativeName, detail, unmanaged)
+    observed[#observed + 1] = nativeName .. '=' .. tostring(unmanaged)
+    return true
+  end
+  function exports.Wails:ReportInstalledInjection(nativeName) reports[#reports + 1] = nativeName return true end
+  ${sharedLua}
+  invokingResource = 'Wails'
+  TriggerEvent('__cfx_internal:wails:installed-runtime-ready')
+  invokingResource = 'executor_resource'
+  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback('managed_resource') end
+  if deferredThread then deferredThread() end
+  local sprint = load("return function(value) local result = SetRunSprintMultiplierForPlayer(0, value) return result end",
+    "@@managed_resource/client/drugs.lua")()
+  local passthrough = sprint(1.0)
+  sprint(1.49)
+  clock = clock + 1000
+  sprint(1.49)
+  clock = clock + 5000
+  sprint(1.3)
+  local rate = load("return function(ped, value) local result = SetPedMoveRateOverride(ped, value) return result end",
+    "@@managed_resource/client/drugs.lua")()
+  rate(5, 1.0)
+  rate(99, 2.0)
+  clock = clock + 6000
+  load("SetPedMoveRateOverride(5, 2.0)", "?[")()
+  return passthrough, table.concat(observed, ','), table.concat(reports, ',')
+`, 3);
+assert.deepEqual(sprintHookResults, [
+  "sprint",
+  "SetRunSprintMultiplierForPlayer=nil,SetRunSprintMultiplierForPlayer=nil,SetPedMoveRateOverride=true",
+  "SetPedMoveRateOverride",
+], "multipliers are observed above the default, once per 5s per native, and flagged when injected");
+
 const luaLateResourceStartResults = runLuaVector(`
   local sent, bridgeRequests, deferredThread = 0, 0, nil
   local invokingResource = 'executor_resource'

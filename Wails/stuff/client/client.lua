@@ -1359,6 +1359,7 @@ do
     Trusted.eventBridgeReady = false
     Trusted.SignalInstalledRuntimeReady = Trusted.PublicSurface.deny
     Trusted.SignalClientLoaderReady = Trusted.PublicSurface.deny
+    Trusted.SignalEventCanary = Trusted.PublicSurface.deny
     if Trusted.type(Trusted.debug.getupvalue) == 'function'
         and Trusted.type(trustedTriggerServerEvent) == 'function'
     then
@@ -1423,6 +1424,12 @@ do
                 payload,
                 payload:len()
             )
+        end
+        -- AntiEventBlock: one local gameEventTriggered under a fresh name, whose only argument is a
+        -- nonce only Wails knows. Wails' own handler must see it.
+        Trusted.SignalEventCanary = function(name, nonce)
+            local payload = trustedMsgpackPackArgs(Trusted.tostring(name), { Trusted.tostring(nonce) })
+            return trustedTriggerEventInternal('gameEventTriggered', payload, payload:len())
         end
         Trusted.eventBridgeReady = true
     else
@@ -8999,6 +9006,8 @@ Trusted.installedActionNativeCategories = {
     RenderScriptCams = 'camera', NetworkSetInSpectatorMode = 'camera',
     NetworkSetInSpectatorModeExtended = 'camera', SetNightvision = 'camera', SetSeethrough = 'camera',
     RestorePlayerStamina = 'stamina', ResetPlayerStamina = 'stamina',
+    SetRunSprintMultiplierForPlayer = 'stamina', SetSwimMultiplierForPlayer = 'stamina',
+    SetPedMoveRateOverride = 'stamina',
     DisplayOnscreenKeyboard = 'ui', DisplayOnscreenKeyboardWithLongerInitialString = 'ui',
     UpdateOnscreenKeyboard = 'ui', SetMouseCursorActiveThisFrame = 'ui',
     ShowCursorThisFrame = 'ui', DisableAllControlActions = 'ui', DisableControlAction = 'ui',
@@ -9438,6 +9447,7 @@ if Trusted.registerInstalledActionExport then
         SetPedIntoVehicle = true, TaskWarpPedIntoVehicle = true, StartPlayerTeleport = true,
         SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
         NetworkResurrectLocalPlayer = true,
+        SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
     }
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail, unmanaged)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
@@ -15384,6 +15394,13 @@ end)
         end
     end
     internalAddEventHandler('gameEventTriggered', function(eventName, eventData)
+        local canary = suite.states.eventCanary
+        if Trusted.type(canary) == 'table' and canary.nonce ~= nil and eventName == canary.name
+            and Trusted.type(eventData) == 'table' and eventData[1] == canary.nonce
+        then
+            canary.received = canary.nonce
+            return
+        end
         handleLegacyGameEvent(eventName, eventData, nil)
     end)
     internalAddEventHandler('CEventGunShot', function(witnesses, shooter)
@@ -15421,6 +15438,7 @@ end)
         SetPedIntoVehicle = true, TaskWarpPedIntoVehicle = true, StartPlayerTeleport = true,
         SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
         NetworkResurrectLocalPlayer = true,
+        SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
     }
     -- The reporting resource must be a running instrumented one; eight reports per resource per 10s.
     function Trusted.admitInstalledInjectionReport(invokingResource)
@@ -17409,6 +17427,44 @@ end)
                         end
                     elseif enabled('AntiHitboxModifier') then
                         native('RequestModel', nil, 1885233650)
+                    end
+
+                    -- AntiEventBlock. Menus switch gameEventTriggered off (MachoBlockEvent) before a
+                    -- silent kill so damage-driven client checks never see it. Wails sends itself a
+                    -- local probe every 10-20s and judges it one cycle later: a probe its own
+                    -- handler never received is a blocked dispatcher. Three in a row report.
+                    if enabled('AntiEventBlock') then
+                        local now = native('GetGameTimer', nil)
+                        if Trusted.type(now) == 'number' and now == now and Trusted.math.abs(now) < Trusted.math.huge then
+                            local canary = state.eventCanary
+                            if Trusted.type(canary) ~= 'table' or canary.revision ~= detectionConfigRevision then
+                                canary = { revision = detectionConfigRevision, nextAt = (now + 5000) % 4294967296 }
+                                state.eventCanary = canary
+                            end
+                            if canary.nonce ~= nil and (now - canary.sentAt) % 4294967296 >= 900 then
+                                if canary.received == canary.nonce then
+                                    resetStrike('event-canary')
+                                else
+                                    confirm(
+                                        'AntiEventBlock', 'event-canary', 3, 90000,
+                                        'A local gameEventTriggered probe never reached the handler three times in a row'
+                                    )
+                                end
+                                canary.nonce, canary.received = nil, nil
+                            end
+                            if canary.nonce == nil and (now - canary.nextAt) % 4294967296 < 2147483648 then
+                                local letters = {}
+                                for index = 1, 12 do letters[index] = Trusted.string.char(Trusted.math.random(97, 122)) end
+                                canary.name = 'CEvent' .. Trusted.table.concat(letters, '', 1, 6)
+                                canary.nonce = Trusted.table.concat(letters, '', 7, 12) .. Trusted.tostring(Trusted.math.random(100000, 999999))
+                                canary.sentAt = now
+                                canary.nextAt = (now + Trusted.math.random(10000, 20000)) % 4294967296
+                                Trusted.pcall(Trusted.SignalEventCanary, canary.name, canary.nonce)
+                            end
+                        end
+                    elseif state.eventCanary ~= nil then
+                        state.eventCanary = nil
+                        resetStrike('event-canary')
                     end
 
                     if enabled('AntiSoloSession') then

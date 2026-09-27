@@ -479,6 +479,8 @@ local WailsSessionSecurityPrivate = {
         NetworkSetInSpectatorModeExtended = 'camera',
         SetNightvision = 'camera', SetSeethrough = 'camera',
         RestorePlayerStamina = 'stamina', ResetPlayerStamina = 'stamina',
+        SetRunSprintMultiplierForPlayer = 'stamina', SetSwimMultiplierForPlayer = 'stamina',
+        SetPedMoveRateOverride = 'stamina',
         DisplayOnscreenKeyboard = 'ui', DisplayOnscreenKeyboardWithLongerInitialString = 'ui',
         UpdateOnscreenKeyboard = 'ui', SetMouseCursorActiveThisFrame = 'ui',
         ShowCursorThisFrame = 'ui', DisableAllControlActions = 'ui', DisableControlAction = 'ui',
@@ -1898,6 +1900,31 @@ function WailsSessionSecurityPrivate.clientMovementWitnessRecent(target, withinM
     if type(state) ~= 'table' or state.connectionEpoch ~= P.connectionEpochs[target]
         or type(state.recordedAt) ~= 'number'
         or P.timerElapsed(GetGameTimer(), state.recordedAt) > withinMs
+    then
+        return false
+    end
+    return type(state.resource) ~= 'string' or P.isInstalledIntegrationResource(state.resource)
+end
+-- AntiReplicatedFastRun: an instrumented resource set a sprint, swim or move-rate multiplier for the
+-- player (drug and job scripts). Only ever read, never spent, and it only widens the lane's lower
+-- band back to the 11.5m/s floor; it cannot excuse anything above that or any other lane.
+WailsSessionSecurityPrivate.clientSprintWitnesses = {}
+function WailsSessionSecurityPrivate.recordClientSprintWitness(target, originResource)
+    local P = WailsSessionSecurityPrivate
+    local epoch = P.connectionEpochs[target]
+    if epoch == nil then return false end
+    P.clientSprintWitnesses[target] = {
+        connectionEpoch = epoch,
+        at = GetGameTimer(),
+        resource = type(originResource) == 'string' and originResource:sub(1, 128) or nil,
+    }
+    return true
+end
+function WailsSessionSecurityPrivate.clientSprintWitnessRecent(target, withinMs)
+    local P = WailsSessionSecurityPrivate
+    local state = P.clientSprintWitnesses[target]
+    if type(state) ~= 'table' or state.connectionEpoch ~= P.connectionEpochs[target]
+        or type(state.at) ~= 'number' or P.timerElapsed(GetGameTimer(), state.at) > withinMs
     then
         return false
     end
@@ -12308,6 +12335,11 @@ AddEventHandler('wails:installedActionObservation', function(
     -- the sampler adjudicated every one of them as an ungranted displacement.
     if action == 'movement' then
         WailsSessionSecurityPrivate.recordClientMovementWitness(src, originResource)
+    elseif nativeName == 'SetRunSprintMultiplierForPlayer' or nativeName == 'SetSwimMultiplierForPlayer'
+        or nativeName == 'SetPedMoveRateOverride'
+    then
+        -- Not a grant: it only keeps AntiReplicatedFastRun's lower band quiet for this player.
+        WailsSessionSecurityPrivate.recordClientSprintWitness(src, originResource)
     elseif nativeName == 'SetPlayerModel' then
         -- Same exception, same shape, for the same unreachable-grant reason - but keyed on the
         -- exact native, not on its `appearance` category. Six other natives share that category
@@ -17651,6 +17683,10 @@ end)
         -- AntiReplicatedFastRun: an on-foot horizontal rate above what sprinting produces even with
         -- the 1.49 sprint multiplier drug scripts set (~10.6m/s), on four consecutive 1s samples.
         fastRunMinRate = 11.5,
+        -- Below fastRunMinRate only while no instrumented resource set a sprint, swim or move-rate
+        -- multiplier for the player in the last fastRunWitnessMs: that is what drug scripts do.
+        fastRunLowRate = 9.5,
+        fastRunWitnessMs = 900000,
         fastRunStrikes = 4,
         fastRunWindowMs = 8000,
         fastRunVehicleRadius = 20.0,
@@ -17665,6 +17701,13 @@ end)
         attachStrikes = 2,
         attachWindowMs = 30000,
         attachStruck = {},
+        -- DevMode-only measurement for "kick from vehicle": an enter-vehicle task with no vehicle
+        -- anywhere near, and a driver losing the seat right after. No verdict until a live run
+        -- shows what OneSync replicates of it.
+        jackLogRadius = 15.0,
+        jackCorrelationMs = 2000,
+        jackSeenAt = nil,
+        jackSeats = {},
         vehicleWeaponNames = {
             'VEHICLE_WEAPON_ROTORS', 'VEHICLE_WEAPON_TANK', 'VEHICLE_WEAPON_SPACE_ROCKET',
             'VEHICLE_WEAPON_PLANE_ROCKET', 'VEHICLE_WEAPON_PLAYER_LASER', 'VEHICLE_WEAPON_PLAYER_BULLET',
@@ -18692,6 +18735,8 @@ end)
         serverLaneState.blink[src] = nil
         serverLaneState.invisiblePos[src] = nil
         serverLaneState.attachStruck[src] = nil
+        serverLaneState.jackSeats[src] = nil
+        WailsSessionSecurityPrivate.clientSprintWitnesses[src] = nil
         spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
         trustedMovement[src] = nil
@@ -18740,10 +18785,15 @@ end)
         if entityType == 1 then
             local playerOk, isPlayer = pcall(IsPedAPlayer, entity)
             if not playerOk or isPlayer == true or isPlayer == 1 then return false end
-        elseif entityType == 2 then
-            -- A mission train arrives as one creation per carriage, wherever the hosting client is.
+        end
+        -- A mission train arrives as one creation per carriage, wherever the hosting client is, so
+        -- a legitimate metro script can create one far away next to a player at a station. A train
+        -- is therefore cancelled and logged, never struck.
+        local isTrain = false
+        if entityType == 2 then
             local typeOk, vehicleType = pcall(GetVehicleType, entity)
-            if not typeOk or vehicleType == 'train' then return false end
+            if not typeOk then return false end
+            isTrain = vehicleType == 'train'
         end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') == true then return false end
         local senderPed = GetPlayerPed(sender)
@@ -18778,9 +18828,10 @@ end)
         CancelEvent()
         local modelOk, model = pcall(GetEntityModel, entity)
         model = modelOk and type(model) == 'number' and model % 4294967296 or 0
-        logPlayerDev(sender, ('cancelled entity type=%d model=%.0f created next to player %d, %.0fm from the creator'):format(
-            entityType, model, victim, senderDistance
+        logPlayerDev(sender, ('cancelled %s type=%d model=%.0f created next to player %d, %.0fm from the creator'):format(
+            isTrain and 'train' or 'entity', entityType, model, victim, senderDistance
         ))
+        if isTrain then return true end
         local pending = lane.remoteSpawnPending[sender] or 0
         if pending >= lane.remoteSpawnMaxPending then return true end
         lane.remoteSpawnPending[sender] = pending + 1
@@ -18913,6 +18964,60 @@ end)
             pcall(RemoveStateBagChangeHandler, lane.stateBagCookie)
             lane.stateBagCookie = nil
         end
+    end
+
+    -- DevMode only. Logs raw values, judges nothing.
+    function serverLaneState.logRemoteJack(src, ped, now)
+        local lane = serverLaneState
+        local taskTypes, entering = {}, false
+        for index = 0, 3 do
+            local taskOk, taskType = pcall(GetPedSpecificTaskType, ped, index)
+            if not taskOk or type(taskType) ~= 'number' then break end
+            taskTypes[#taskTypes + 1] = tostring(taskType)
+            if taskType >= 160 and taskType <= 167 then entering = true end
+        end
+        lane.enterVehicleCommand = lane.enterVehicleCommand or GetHashKey('SCRIPT_TASK_ENTER_VEHICLE') % 4294967296
+        local commandOk, command = pcall(GetPedScriptTaskCommand, ped)
+        if commandOk and type(command) == 'number' and command % 4294967296 == lane.enterVehicleCommand then
+            entering = true
+        end
+        local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+        if not vehicleOk or type(vehicle) ~= 'number' then vehicle = -1 end
+        if entering and vehicle == 0 then
+            local posOk, pos = pcall(GetEntityCoords, ped)
+            local vehiclesOk, vehicles = pcall(GetAllVehicles)
+            local nearest = math.huge
+            if posOk and pos ~= nil and vehiclesOk and type(vehicles) == 'table' then
+                for _, candidate in ipairs(vehicles) do
+                    local candidateOk, candidatePos = pcall(GetEntityCoords, candidate)
+                    if candidateOk and candidatePos ~= nil then
+                        local distance = #(candidatePos - pos)
+                        if distance < nearest then nearest = distance end
+                    end
+                end
+            end
+            if nearest > lane.jackLogRadius then
+                lane.jackSeenAt = now
+                logPlayerDev(src, ('enter-vehicle task with no vehicle within %.0fm (nearest %.0fm) tasks=%s command=%s'):format(
+                    lane.jackLogRadius, nearest, table.concat(taskTypes, ','), tostring(command)
+                ))
+            end
+        end
+        local drivenVehicle = 0
+        if vehicle > 0 then
+            local driverOk, driver = pcall(GetPedInVehicleSeat, vehicle, -1)
+            if driverOk and driver == ped then drivenVehicle = vehicle end
+        end
+        local previous = lane.jackSeats[src]
+        if previous and previous ~= 0 and drivenVehicle ~= previous and lane.jackSeenAt
+            and WailsSessionSecurityPrivate.timerElapsed(now, lane.jackSeenAt) <= lane.jackCorrelationMs
+        then
+            local netOk, netId = pcall(NetworkGetNetworkIdFromEntity, previous)
+            logPlayerDev(src, ('lost the driver seat of vehicle netId %s within %dms of a remote enter-vehicle task'):format(
+                netOk and tostring(netId) or '?', WailsSessionSecurityPrivate.timerElapsed(now, lane.jackSeenAt)
+            ))
+        end
+        lane.jackSeats[src] = drivenVehicle
     end
 
     -- Only evaluated for a sample that already runs faster than a sprint, so the vehicle scan is
@@ -19278,6 +19383,7 @@ end)
                 serverLaneState.blink = {}
                 serverLaneState.invisiblePos = {}
                 serverLaneState.attachStruck = {}
+                serverLaneState.jackSeats = {}
                 serverLaneState.skipJudged = {}
                 serverLaneState.vehicleHits = {}
                 spoofedBulletChallengeSequences = {}
@@ -19375,6 +19481,10 @@ end)
                             if not blinkOk then logDev('blink sampler failed: ' .. tostring(blinkError)) end
                         elseif serverLaneState.blink[src] then
                             serverLaneState.blink[src] = nil
+                        end
+                        if DEV then
+                            local jackOk, jackError = pcall(serverLaneState.logRemoteJack, src, ped, now)
+                            if not jackOk then logDev('jack logger failed: ' .. tostring(jackError)) end
                         end
                         -- WeaponBlacklist, server-authoritative. The client lane removes the weapon
                         -- and reports, but it lives in the client VM: a chunk silenced below the Lua
@@ -19779,8 +19889,12 @@ end)
                                 -- attachment or a ped riding a moving vehicle it stands on.
                                 local fastRunCandidate = noClipStableOnFoot
                                     and not (fallVelocityObserved or descentVelocityInconclusive)
-                                    and horizontalDistance / elapsed >= serverLaneState.fastRunMinRate
+                                    and horizontalDistance / elapsed >= serverLaneState.fastRunLowRate
                                     and activeFor(src, 'AntiReplicatedFastRun', now)
+                                    and (horizontalDistance / elapsed >= serverLaneState.fastRunMinRate
+                                        or not WailsSessionSecurityPrivate.clientSprintWitnessRecent(
+                                            src, serverLaneState.fastRunWitnessMs
+                                        ))
                                     and serverLaneState.fastRunUnexplained(current.ped)
                                 local movementCandidate = teleportCandidate or speedCandidate
                                     or verticalNoClipCandidate or horizontalNoClipCandidate

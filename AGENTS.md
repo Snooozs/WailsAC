@@ -2110,6 +2110,36 @@ deployed/getestet.
     Resource-Frame (Handler/Thread, der nur daraus besteht), wirkt legitimer Code wie injizierter.
     0 Treffer in 333 ESX/QBCore/txAdmin-Dateien, deshalb nicht aufgeweicht (ein „Tail-Call = unbekannt“
     wäre für jedes gegen Wails geschriebene Menü eine triviale Umgehung).
+- **Macho-Menü-Lanes, Runde 5 (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert; nie auf
+  einem FXServer gelaufen).**
+  - **`AntiEventBlock`** (Client, im `legacyMain`-Worker, neuer Schalter, aus): Menüs schalten
+    `gameEventTriggered` per `MachoBlockEvent` ab. Wails schickt sich alle 10–20 s über die gepinnte
+    Raw-Bridge (`Trusted.SignalEventCanary`) ein lokales `gameEventTriggered` mit frischem Namen und
+    privatem Nonce; der eigene Handler quittiert es vor `handleLegacyGameEvent`. Nicht angekommen nach
+    einem Zyklus = Miss, 3 in Folge (`confirm`, 90 s) -> Report, jeder Treffer löscht die Serie.
+    **Grenze:** erkennt nur einen Block auf Dispatcher-Ebene; filtert Macho engine-seitig vor der
+    Lua-Zustellung, sieht der Canary nichts (Livetest). Einen Block nur von
+    `CEventNetworkEntityDamage` probt er bewusst nicht: ein gefälschtes Damage-Event würde Tod- und
+    Killfeed-Scripts anderer Resources auslösen.
+  - **`AntiReplicatedFastRun`, Unterband:** 9,5–11,5 m/s zählt nur, wenn in den letzten 15 min keine
+    instrumentierte Resource `SetRunSprintMultiplierForPlayer`/`SetSwimMultiplierForPlayer`/
+    `SetPedMoveRateOverride` über 1,0 gesetzt hat (`clientSprintWitnessRecent`, nur gelesen, nie ein
+    Grant). `shared.lua` beobachtet die drei als `stamina`, nur über dem Default und höchstens alle
+    5 s pro Native (MoveRate läuft jeden Frame); injizierte Aufrufe werden gemeldet und verworfen.
+    **Bekanntes Risiko:** escrowte Drogen-/Job-Scripts setzen den Multiplikator ohne Witness.
+  - **`AntiRemoteSpawn` und Züge:** ein Zug fern vom Ersteller neben einem Spieler wird gecancelt und
+    geloggt, nie gestriket. Metro-Scripts mit fernem Host können dadurch an einer Station einen Zug
+    verlieren.
+  - **Kick from Vehicle, Methode 1 (nur DevMode, kein Schalter, kein Urteil):** `logRemoteJack` loggt
+    im 250-ms-Takt ein Enter-Vehicle-Task (`GetPedSpecificTaskType` 160–167 oder
+    `SCRIPT_TASK_ENTER_VEHICLE`) ohne Fahrzeug im Umkreis von 15 m und einen Fahrer, der binnen 2 s
+    danach seinen Sitz verliert. Ob die 100-ms-Task überhaupt repliziert und welche Werte sie trägt,
+    zeigt erst der Livetest; danach eine Entscheidung über ein Urteil.
+  - **Bewusst nicht gebaut (nicht generisch erkennbar):** Item-/Geld-/Playtime-Events escrowter
+    Resources (Köder-Netzevents würden fremde lokale Events netzfähig machen), Code-Dump per
+    `LoadResourceFile` (Gegenmittel: Auto-Clientloader), Voice-Abhören, No-Recoil, Stamina.
+    MachoResourceStop gegen andere Resources deckt `AntiResourceStop` bereits ab (Katalog = alle
+    serverseitig gestarteten Resources).
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

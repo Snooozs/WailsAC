@@ -713,6 +713,36 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   assert.match(guarded.slice(0, 1600), /localEventDispatchActive\[eventName\] ~= true\s*then\s*reportForeignLocalTrigger\(eventName\)\s*return\s*end/);
 }
 
+// AntiEventBlock: Wails sends itself a local gameEventTriggered with a fresh name and a private nonce
+// through the pinned raw bridge, and judges it one legacyMain cycle later; three misses in a row
+// report, any received probe clears the series.
+{
+  assert.match(client, /Trusted\.SignalEventCanary = Trusted\.PublicSurface\.deny/);
+  assert.match(client, /Trusted\.SignalEventCanary = function\(name, nonce\)\s*local payload = trustedMsgpackPackArgs\(Trusted\.tostring\(name\), \{ Trusted\.tostring\(nonce\) \}\)\s*return trustedTriggerEventInternal\('gameEventTriggered', payload, payload:len\(\)\)/);
+  assert.match(client, /internalAddEventHandler\('gameEventTriggered', function\(eventName, eventData\)\s*local canary = suite\.states\.eventCanary\s*if Trusted\.type\(canary\) == 'table' and canary\.nonce ~= nil and eventName == canary\.name\s*and Trusted\.type\(eventData\) == 'table' and eventData\[1\] == canary\.nonce\s*then\s*canary\.received = canary\.nonce\s*return\s*end\s*handleLegacyGameEvent\(eventName, eventData, nil\)/);
+  const lane = client.slice(client.indexOf("if enabled('AntiEventBlock') then"));
+  const body = lane.slice(0, 2600);
+  assert.match(body, /if canary\.received == canary\.nonce then\s*resetStrike\('event-canary'\)\s*else\s*confirm\(\s*'AntiEventBlock', 'event-canary', 3, 90000,/);
+  assert.match(body, /\(now - canary\.sentAt\) % 4294967296 >= 900/);
+  assert.match(body, /canary\.nextAt = \(now \+ Trusted\.math\.random\(10000, 20000\)\) % 4294967296/);
+  assert.match(body, /Trusted\.pcall\(Trusted\.SignalEventCanary, canary\.name, canary\.nonce\)/);
+  assert.match(body, /elseif state\.eventCanary ~= nil then\s*state\.eventCanary = nil\s*resetStrike\('event-canary'\)/);
+  // The canary lives in the existing legacyMain worker: a new gameplay worker would hold every
+  // admission pulse behind its own cycle.
+  const legacyMainStart = client.lastIndexOf("threadRuntime.create(function()", client.indexOf("if enabled('AntiEventBlock') then"));
+  assert.ok(client.slice(legacyMainStart, legacyMainStart + 600).includes("waitForGameplayDetection('legacyMain'"), "the canary must run inside legacyMain");
+}
+// Sprint, swim and move-rate multipliers are observed only above the default, at most once per 5s
+// per native, under the stamina category (telemetry plus the fast-run witness, never a grant).
+{
+  for (const name of ['SetRunSprintMultiplierForPlayer', 'SetSwimMultiplierForPlayer', 'SetPedMoveRateOverride']) {
+    assert.match(client, new RegExp(`${name} = 'stamina'`), `${name} must be an accepted client category`);
+    assert.match(server, new RegExp(`${name} = 'stamina'`), `${name} must be an accepted server category`);
+  }
+  assert.match(sharedLua, /if not target or not value or value <= 1\.0 then return nil end/);
+  assert.match(sharedLua, /if last and now >= last and now - last < 5000 then return nil end/);
+}
+
 // AntiTxAdminSpoof: the Macho menus inject TriggerEvent('txcl:setPlayerMode', 'noclip') into
 // monitor. txAdmin only sends these from its server, so the lane admits local triggers on a network
 // registration and lets exactly the server-provenance ones through.

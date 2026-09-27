@@ -196,7 +196,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "AntiNativeSpoof", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
       "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
-      "AntiWeaponSpoof",
+      "AntiWeaponSpoof", "AntiEventBlock",
     ],
   },
   {
@@ -449,6 +449,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiStateBagCrash",
   "AntiRemoteVehicleControl", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
+  "AntiEventBlock",
 ]);
 
 function detectionWarning(key: string) {
@@ -475,7 +476,7 @@ function optionDescription(key: string) {
     return "Detects hits from further away than the weapon can shoot.";
   }
   if (key === "AntiRemoteSpawn") {
-    return "Detects vehicles, peds and objects spawned next to another player from far away (vehicle rain, spawn on player). The spawn is always blocked; bans need three separate bursts.";
+    return "Detects vehicles, peds and objects spawned next to another player from far away (vehicle rain, spawn on player). The spawn is always blocked; bans need three separate bursts. Trains are only blocked, never banned; a metro script whose host is far away can lose a train at a station.";
   }
   if (key === "AntiRemoteKill") {
     return "Detects kill-player menus: bullets with impossible damage, vehicle weapons fired on foot, bullets credited to another player and hits far off a steady camera. The hit is always blocked.";
@@ -511,13 +512,16 @@ function optionDescription(key: string) {
     return "Detects teleporting to another player and straight back within seconds (kick from vehicle, launch player, steal vehicle). Resources that teleport in and out quickly must be instrumented; two round trips in two minutes ban.";
   }
   if (key === "AntiReplicatedFastRun") {
-    return "Detects running faster than 11.5 m/s on foot for four seconds (fast run, move-rate menus). Falling, ragdolls and standing on moving vehicles are excluded.";
+    return "Detects running faster than 11.5 m/s on foot for four seconds (fast run, move-rate menus), or faster than 9.5 m/s when no instrumented script set a sprint multiplier. Escrowed drug scripts can trip the lower band. Falling, ragdolls and standing on moving vehicles are excluded.";
   }
   if (key === "AntiReplicatedInvisible") {
     return "Detects players who move on foot, or ride another player, while invisible for five seconds. Put staff who use a noclip or txAdmin tools in a bypass group.";
   }
   if (key === "AntiAttachToPlayer") {
     return "Detects props, peds and vehicles a player spawns and attaches to another player (cages, objects on the head, cars on players). The entities are deleted; a vehicle or a second entity bans.";
+  }
+  if (key === "AntiEventBlock") {
+    return "Detects menus that switch off game event delivery (gameEventTriggered) before a silent kill: Wails sends itself a probe every 10-20 seconds, three lost in a row report.";
   }
   if (key === "AntiWeaponSpoof") {
     return "Detects menus that make the anticheat see empty hands: the player reports no weapon while the server sees one held for six seconds.";

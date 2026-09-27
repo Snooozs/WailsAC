@@ -329,6 +329,14 @@
       Menü Fast Run (Move-Rate 2.0) -> Ban. (6) Mit `AntiCodeInjection`/`AntiMonitorInjection` an:
       Framework-Teleports, Revive, Charakter-Creator, txAdmin-Suggestions -> kein Report; Menü
       „Revive“ über `monitor` -> Ban.
+- [ ] **Macho-Lanes Runde 5 live verifizieren (Stand 2026-09-27).** (1) `AntiEventBlock`: ob der
+      Canary-Handler auf dem echten Client synchron ankommt und keine Resource über den fremden
+      `CEvent…`-Namen stolpert; Menü mit `MachoBlockEvent('gameEventTriggered')` -> Report? Wenn nicht,
+      blockt Macho engine-seitig und der Canary ist wirkungslos. (2) Fast-Run-Unterband: Drogen-Scripts
+      (instrumentiert und escrowt), vMenu „Fast Run“ -> Bypass-Gruppe nötig; Menü-Sprint 1.49 -> Ban.
+      (3) Metro-/Zug-Scripts mit Spielern an Stationen -> werden Züge gecancelt? (4) DevMode an, Menü
+      „Kick from Vehicle Method 1“ mehrfach -> tauchen `enter-vehicle task`-/`lost the driver seat`-
+      Zeilen im Dev-Log auf, und mit welchen Task-Typen? Erst danach über ein Urteil entscheiden.
 
 ## Claudes Ideen
 

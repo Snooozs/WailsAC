@@ -1465,6 +1465,7 @@ local provenanceCheckedNatives = {
     SetPedIntoVehicle = true, TaskWarpPedIntoVehicle = true, StartPlayerTeleport = true,
     SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
     NetworkResurrectLocalPlayer = true,
+    SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
 }
 
 local function observe(action, nativeName, target, detail)
@@ -1670,6 +1671,30 @@ installHook('SetPlayerInvincible', 'protection', playerTarget, function(_, toggl
 
 for _, nativeName in ipairs({ 'RestorePlayerStamina', 'ResetPlayerStamina' }) do
     installHook(nativeName, 'stamina', playerTarget)
+end
+-- A sprint, swim or move-rate multiplier above the default keeps AntiReplicatedFastRun's lower band
+-- quiet for the player. SetPedMoveRateOverride has to be called every frame to hold, so each is
+-- observed at most once per 5s: the witness window is minutes long.
+if not isServer then
+    local speedObservedAt = {}
+    local function boostedTarget(nativeName, target, value)
+        value = tonumber(value)
+        if not target or not value or value <= 1.0 then return nil end
+        local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+        local last = speedObservedAt[nativeName]
+        if last and now >= last and now - last < 5000 then return nil end
+        speedObservedAt[nativeName] = now
+        return target
+    end
+    installHook('SetRunSprintMultiplierForPlayer', 'stamina', function(player, multiplier)
+        return boostedTarget('SetRunSprintMultiplierForPlayer', clientPlayer(player), multiplier)
+    end)
+    installHook('SetSwimMultiplierForPlayer', 'stamina', function(player, multiplier)
+        return boostedTarget('SetSwimMultiplierForPlayer', clientPlayer(player), multiplier)
+    end)
+    installHook('SetPedMoveRateOverride', 'stamina', function(ped, rate)
+        return boostedTarget('SetPedMoveRateOverride', clientPed(ped), rate)
+    end)
 end
 
 for _, nativeName in ipairs({
