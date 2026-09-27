@@ -1037,6 +1037,143 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   erzwingt inzwischen strukturell die Signatur `publishLicenseEvent(licenseId, type, data)` und
   baut den Envelope selbst; ein künftiger Handler kann client-kontrollierte Daten dadurch nicht
   mehr in den Routing-Slot spreaden.
+- **Resource-Interlock: die Wails-Dateien laufen nur zusammen (Stand 2026-09-26, von Claude;
+  Owner-Auftrag; Selbstschutz-Infrastruktur, keine Detection im Sinne von Regel Nr. 2; nur
+  statisch/fengari getestet, `scripts/test-interlock.mjs`, nie auf einem echten FXServer).**
+  Betrifft die neun Dateien aus `INTEGRITY_CHECK_FILES` oben.
+  - **Server-Paar (`server.lua` ↔ `ingress.js`).** Beide prüfen beim Boot, dass jede Peer-Datei
+    lesbar und nicht leer ist, und danach fortlaufend: `server.lua` pingt `ingress.js` alle 8s über
+    `wailsLuaAttach()` (muss vor der ACE-Preflight-Prüfung stehen, sonst würde ein fehlendes
+    `add_ace` selbst den Prozess stoppen); bleibt der Ping über `INTERLOCK_MAX_SILENCE_MS` (90s)
+    aus, hält `ingress.js` das für einen fehlenden/entfernten `server.lua`. Umgekehrt rotiert
+    `server.lua` alle 8s durch `interlockFiles` und liest jede Datei einmal pro Zyklus erneut;
+    ein Treffer bekommt einen zweiten Blick nach 2s (der Self-Updater schreibt Dateien neu, ein
+    kurzer Leerzustand ist kein Befund), erst ein zweimal in Folge fehlender/leerer Inhalt zählt.
+    Beide Seiten reagieren auf einen bestätigten Verstoß identisch: zuerst `process.exit`/`os.exit`,
+    schlägt das fehl, überschreibt jede Seite **ausschließlich ihre eigene Datei** mit
+    generiertem, nicht kompilierbarem Lua/JS – nie die Peer-Datei, nie eine dritte Datei. Grund für
+    „nur die eigene“: beide haben echten Schreibzugriff auf denselben Server-Ordner, eine
+    Fremdschreibung wäre unnötig riskant, wenn Selbstschreiben denselben Zweck erfüllt.
+  - **Kopplung an die Session-Krypto.** `ingress.js` gibt `wailsTransportCreateSession`/
+    `wailsHeartbeatKeyBatch` erst heraus, nachdem der Integrity-Report **dieses Boots** vom Panel
+    mit `VERIFIED`/`ADMIN_EXEMPTED` beantwortet wurde (`integrityVerifiedThisBoot`, nie
+    zurückgesetzt – eine Offline-Mode-Gnadenfrist darf bereits ausgestellte Sessions weiter
+    auffüllen). Deckungsgleich mit `WailsSessionSecurityPrivate.isProtectionReadyForAdmission`s
+    bestehendem `integrityAccepted`-Gate, das `sendClientInit` ohnehin schon davon abhängig macht –
+    kein neuer Ablauf, nur eine zweite, unabhängige Durchsetzung derselben Reihenfolge auf der
+    ingress.js-Seite. Ohne bestätigte Integrität bekommt kein Spieler eine Session: Manipulation
+    bricht damit die Verschlüsselung, nicht nur eine if-Prüfung.
+  - **Client-Hälfte (`client.lua`).** Prüft beim Boot per `LoadResourceFile`, dass die fünf an den
+    Client ausgelieferten Peers (`clientloader.lua`, `shared.lua`, `shared.js`, `ui.html`, `ui.js` –
+    `server.lua`/`ingress.js` sind dem Client unsichtbar) lesbar und nicht leer sind.
+    **Wichtig, nach Rückfrage korrigiert:** ein fehlender Peer darf den Chunk nicht per `return`
+    anhalten, bevor Session/Heartbeat überhaupt existieren – sonst hätte der Fund nur einen
+    einzigen, unauthentifizierten, namentlich bekannten `TriggerServerEvent` als Kanal, den ein
+    Same-Environment-Hook gezielt blocken könnte (genau die Klasse Angriff, gegen die
+    `ensureHeartbeatThreadStarted`s zweiter, unabhängiger `wails:nativeTampered`-Heartbeat-Kanal
+    schon existiert). Stattdessen: sofortiger Best-Effort-`TriggerServerEvent('wails:bootstrapCompromised',
+    'resource-interlock')` (kann geblockt werden) **und** `reportTamper('resource-interlock',
+    <fehlende Datei>)` (`'resource-interlock'` steht in `reportTamper`s `provenContext`-Liste als
+    harter Fund). Der Boot läuft danach normal weiter, damit Transport/Session/Heartbeat
+    tatsächlich aufgebaut werden – der gelatchte Fund reitet dann zusätzlich auf jedem folgenden
+    authentifizierten, Poly1305-gesicherten Heartbeat-Probe mit rotierendem Pro-Boot-Zufallsnamen
+    mit, den ein Hook nicht mehr gezielt anhand eines bekannten Namens blocken kann. Die
+    Ban-Entscheidung bleibt beim Server (Architektur-Prinzip 1) – der Client hält nur weiter am
+    Laufen fest, statt sich selbst lahmzulegen.
+  - **`clientloader.lua`.** Seit 2026-09-26 genauso obfuskiert wie die anderen Lua-Dateien (siehe
+    „Build & Obfuscation“). Startet einen `PROBE_DEADLINE_MS`=300000ms-Timer (`GetGameTimer()`,
+    client-lokal, kein Wrap-Risiko bei diesem Horizont): antwortet Wails nie mit
+    `installed-runtime-ready`, gibt der Stub nach 5 Minuten endgültig auf (`ClientLoaderPoll` wird
+    nie mehr aufgerufen) statt für immer zu pollen. Strukturell bereits abgesichert, weil
+    `ClientLoaderPoll` serverseitig über `GetInvokingResource` an die echte Wails-Resource
+    gebunden ist – eine vom Netz getrennte Kopie des Stubs kann so oder so nie an echtes Payload
+    kommen; die Deadline ist zusätzliche Sauberkeit, kein neu geschlossenes Loch.
+  - **Bewusst nicht angetastet:** `shared.lua`/`shared.js` laufen in fremden Kundenresourcen (vom
+    Installer dorthin kopiert) – ein Selbstüberschreiben dort würde die Resource eines Kunden
+    beschädigen, nicht nur Wails selbst. Sie behalten ihr bestehendes, rein passives
+    Fail-Closed-Verhalten (kein Hook wird installiert, solange Wails nicht bestätigt bereit ist);
+    kein neuer Mechanismus für diese beiden Dateien.
+  - **„Anti-Loop-Heartbeat" (Owner-Klärung: Replay-Loop, Flood/Rate und Downgrade-Loop, alle drei;
+    `scripts/test-admission-loop.mjs`).** Erst nach Prüfung des tatsächlichen Codes (Regel Nr. 3):
+    Replay ist bereits gedeckt (`counter <= lastCounter` verwirft jede erneut gesendete
+    Heartbeat-Zählung, plus Sprung-Bound gegen „einen Schlüssel ernten, weit in die Zukunft
+    springen"). Flood ist bereits gedeckt (`RATE_LIMITS.heartbeat` 15/10s pro `src`,
+    Panel-seitig `work-rate-limits.ts`). **Downgrade-Loop war die echte Lücke:** jeder
+    Heartbeat-/Liveness-Zustand hängt an `src` und wird bei jedem Reconnect gelöscht – nichts
+    verhinderte, dass ein Script beliebig oft neu verbindet, um nie eine vollständige
+    Heartbeat-Bestätigung zu erreichen. Fix: `WailsSessionSecurityPrivate.admissionFailureLog`
+    (persistent pro Lizenz, übersteht Reconnects innerhalb dieses FXServer-Boots) zählt
+    Trennungen, bevor `state.clientReadyIssued` je `true` wurde (`disconnectClientSession`, der
+    gemeinsame Choke-Point aller Heartbeat-/Liveness-Kicks). Ab `admissionLoopLimits.failureThreshold`
+    (8) innerhalb von `failureWindowMs` (15 Min) greift ein `cooldownMs` (10 Min) direkt am
+    `playerConnecting`-Gate (`admissionCoolingDown`, vor den bypass-ausnehmbaren Checks wie
+    `AntiConnectionDupe` – dieselbe Nicht-ausnehmbar-Grenze wie Heartbeat/Liveness selbst). **Bannt
+    bewusst nicht**: eine schlechte Verbindung kann legitim wiederholt an der Zulassung scheitern,
+    ein neuer automatischer Ban-Pfad ist eine größere Entscheidung als eine Retry-Bremse. Eine
+    erfolgreiche Zulassung (`state.clientReadyIssued = true`) löscht den Zähler der Lizenz.
+- **Periodischer Debug-Tool-Scan + DevMode-bewusstes `reportServerTamper` (Stand 2026-09-26, von
+  Claude; Owner-Auftrag; `scripts/test-debug-tool-scan.mjs`).**
+  - **Periodisch statt nur Boot.** `wailsCheckDebugTools()` (Wireshark/Fiddler/HTTPDebuggerUI/
+    Charles/mitmproxy via `tasklist`) lief bisher nur einmal beim Start – ein erst nach dem Boot
+    gestartetes Tool blieb für den Rest der Session unsichtbar. Läuft jetzt zusätzlich alle 90s
+    erneut (`scanDebugToolsPeriodically`, self-rescheduling `Citizen.SetTimeout`-Kette, lokal zum
+    Boot-Thread statt neuer Top-Level-Local wegen der 200-Locals-Grenze). Dieselbe, bereits
+    permission-geprüfte Node-Export-Funktion, kein neuer Check.
+  - **`reportServerTamper` respektiert jetzt DevMode.** Anti-Crack hatte bereits genau eine
+    Ausnahme (Panel-seitig, `blacklistUnlessDevMode` unterdrückt den Ban) – aber die LOKALE,
+    sofortige Folge (`lockProtectionGate`, jeder aktuell verbundene Spieler fliegt) hat diese
+    Ausnahme bisher nicht respektiert. Ein Dev, der die eigene Testbox absichtlich mit
+    Debug-Tools/abweichendem Setup betreibt (DevMode dafür an), bekam trotzdem den vollen
+    Kick-Impact. Jetzt: `WailsSessionSecurityPrivate.devModeConfirmed()` verlangt **zwei
+    unabhängig geschriebene Signale** (`DEV`-Local UND `Wails.RuntimeSettings.DevMode`-Tabelle,
+    an komplett getrennten Stellen gesetzt – `applyRuntimeAdminSettings` bzw. `applyPolicySnapshot`)
+    – eine Manipulation nur EINES davon reicht nicht, um die Unterdrückung zu erschleichen. Bei
+    beiden `true`: kein `lockProtectionGate`, kein Netzwerk-Roundtrip zum Panel (der würde ohnehin
+    unterdrückt) – nur `logDev(...)` mit dem echten Grund, sichtbar wie jeder andere DevMode-Log
+    (F8-Konsole aller Spieler, siehe „Client-devLog" oben). Betrifft alle zehn bestehenden
+    `reportServerTamper`-Aufrufstellen (Resource umbenannt, Artefakt-/Skript-Mismatch,
+    Sequenz-Probe, Debug-Tool, `Citizen.Trace`, ...) – konsistent mit der bereits bestehenden
+    Anti-Crack-Ausnahme, keine neue Grenze.
+  - **Bewusst nicht weiter verschärft:** ein Angreifer mit vollem Schreibzugriff auf `server.lua`
+    (der `DEV`-Local direkt patchen könnte) hat ohnehin schon jede andere Schutzschicht umgangen –
+    dagegen hilft keine Client/Server-Prüfung mehr, das ist dieselbe strukturelle Grenze wie beim
+    Native-Invoker weiter oben.
+- **Code-/Daten-Watermarking (Stand 2026-09-26, von Claude; Owner-Auftrag; rein forensisch, keine
+  Detection im Sinne von Regel Nr. 2; `scripts/test-license-watermark.mjs`, Panel-Tests
+  `console.test.ts`/`license-watermark.test.ts`; nie auf einem echten FXServer).**
+  - **Warum kein automatischer Push pro Session.** `server.lua`/`ingress.js` kennen ihre eigene
+    Lizenz nicht – der `/auth`-Response enthält nur `sessionToken`/`latestVersion`/
+    `protocolVersion`/`sessionMode`; `licenseId` bleibt serverseitig in Redis (bewusstes
+    IP-Pinning-Design, kein Lizenz-Key-Auth mehr, siehe Ingress-Auth v3 oben). Ein
+    `licenseId`→Resource-Push müsste entweder in den strikt validierten Policy-Snapshot (der
+    Vier-Stellen-Vertrag oben) oder über den bestehenden `license:{id}:downstream`-Kanal laufen.
+    Letzteres reicht, aber nur owner-getriggert: die atomare Redis-Ownership-Handshake dahinter
+    (`publishDownstreamEventRequired`, `PUBLISH_REQUIRED_TO_OWNER_SCRIPT`) lebt vollständig in
+    `apps/server`; ein zweiter Prozess (z.B. `ingress-api` direkt nach einem WS-Connect), der
+    dieselbe Atomarität nachbaut, wäre ein eigenes Race-Risiko ohne echten Zusatznutzen.
+  - **Ablauf.** `POST /licenses/:id/watermark/push` (owner/platform-admin, derselbe
+    `getLicenseForOwnerOrPlatformAdmin`-Guard wie `console/execute`) → Panel berechnet
+    `HMAC-SHA256(WATERMARK_HMAC_KEY, license.id)` (`apps/server/src/lib/license-watermark.ts`) →
+    `publishDownstreamEventRequired(license.id, { type: 'license_watermark', value })` – derselbe
+    Kanal wie Remote-Konsole, kein neuer Ownership-Mechanismus. `ALLOWED_DOWNSTREAM_PUSH_TYPES` in
+    `ingress.js` und `REQUIRED_DOWNSTREAM_TYPES` in `apps/server/src/realtime/hub.ts` müssen den
+    Typ beide kennen (Dreiervertrag, wie an anderer Stelle bei Push-Typen). `server.lua`s
+    `wails:push:license_watermark`-Handler validiert `value` (exakt 64 Hex-Zeichen) und schreibt
+    ihn per `trustedSaveResourceFile` in `stuff/server/.wails-watermark`, danach Readback-Verifikation.
+  - **`.wails-watermark` ist bewusst NIE Teil eines geprüften/verwalteten Dateisatzes** –
+    `INTEGRITY_CHECK_FILES`, `UPDATE_REQUIRED_FILES` und `WailsSessionSecurityPrivate.interlockFiles`
+    (Resource-Interlock oben) enthalten ihn nicht und dürfen ihn nie enthalten: der Anti-Crack-
+    SHA-256-Abgleich vergleicht gegen ein fest signiertes `VersionBundle` – eine pro Installation
+    unterschiedliche Datei dort würde jeden Server sofort als „manipuliert" melden.
+  - **Der HMAC-Schlüssel (`WATERMARK_HMAC_KEY`, `apps/server/.env`) lebt ausschließlich in
+    `apps/server`.** `ingress-api`/FXServer sehen nur den fertigen Hash, nie den Schlüssel und nie
+    die rohe `licenseId` – eine geleakte/gerippte Resourcen-Kopie verrät damit nur einen Fingerprint,
+    den nur Wails (mit dem Schlüssel, gegen jede bekannte `License.id`) auflösen kann.
+    **Noch offen:** `WATERMARK_HMAC_KEY` ist in `.env.production.example` dokumentiert, aber in
+    der echten Produktions-`.env` noch nicht gesetzt – ohne ihn antwortet die Route mit
+    `503 watermark_not_configured` (fail-closed, kein stiller No-op).
+  - **Rein forensisch, kein Enforcement:** verhindert kein Leak, gate't nichts, kann nichts banen –
+    beweist nur nachträglich, aus welcher Lizenz eine aufgetauchte Kopie stammt.
 
 ## Security-Härtung 2026-07-29
 
@@ -2462,16 +2599,18 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
   ausführbares `node_modules` neben `ingress.js`; die MIT-Attribution bleibt separat in
   `THIRD-PARTY-NOTICES.txt` erhalten. `npm run build:resource:dev` bündelt denselben Runtime-Code,
   lässt ihn aber bewusst unobfuskiert.
-- `stuff/clientloader/clientloader.lua` bleibt absichtlich außerhalb von Luraph und wird bytegleich
-  ins Artefakt kopiert. Eine pro Zielresource vervielfachte Luraph-VM kann bereits den ersten
-  Broker-Request verzögern oder komplett verschlucken und dadurch `Awaiting scripts` verursachen.
-  **Owner-Vorgabe (2026-09-23): unser Code darf dort nicht offenliegen.** Deshalb enthält der Stub
-  kein Protokoll mehr — keine Server-Events, keine Tokens, keine Prüfsummen, keine
-  Protokoll-Kommentare (`test-shared-installer.mjs`/`test-resource-artifact.mjs` pinnen das); die
-  Logik steht im obfuskierten `client.lua` bzw. `server.lua`. Wer dem Stub wieder Logik gibt,
-  verletzt diese Vorgabe. Panel und Release-API verwenden deshalb dieselbe Obfuskationsregel: Nur
-  `fxmanifest.lua` und der exakte Pfad `stuff/clientloader/clientloader.lua` sind ausgenommen;
-  alle anderen Lua-Dateien brauchen weiterhin den erkannten Luraph-Output.
+- **`stuff/clientloader/clientloader.lua` ist jetzt genauso obfuskiert wie die anderen drei
+  Lua-Dateien (Owner-Korrektur, 2026-09-26).** Bis 2026-09-23 blieb der Stub absichtlich außerhalb
+  von Luraph (eine pro Zielresource vervielfachte VM konnte den ersten Broker-Request verzögern
+  oder verschlucken und `Awaiting scripts` verursachen) — diese Ausnahme ist aufgehoben. Panel und
+  Release-API prüfen den Datei-Obfuskationsstatus entsprechend für alle Lua-Dateien außer
+  `fxmanifest.lua` (`Panel/packages/types/src/lua-obfuscation.ts`, `scripts/build-resource.mjs`s
+  `LURAPH_FILES_REL`). Unverändert bleibt: der Stub enthält kein eigenes Protokoll — keine
+  Server-Events, keine Tokens, keine Prüfsummen, keine Protokoll-Kommentare
+  (`test-shared-installer.mjs`/`test-resource-artifact.mjs` pinnen das); die Logik steht im
+  obfuskierten `client.lua` bzw. `server.lua`. Wer dem Stub wieder Logik gibt, verletzt diese
+  Vorgabe. Der Stub bekam am selben Tag zusätzlich seine eigene bounded Bereitschaftsprüfung, siehe
+  „Resource-Interlock" weiter unten.
 - Der Boot-Updater aktiviert ein signiertes Bundle in zwei Phasen: exakte Snapshots der aktiven
   Dateien, bytegenau gelesene `*.wails-update-stage`-Siblings, danach einzeln byteverifizierte
   Aktivierung mit Rückwärts-Rollback bei jedem Fehler und abschließender Vollsatz-Prüfung.
