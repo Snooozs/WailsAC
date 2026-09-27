@@ -211,7 +211,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     description: "Resource, task and voice protection",
     detections: [
       "AntiResourceStop", "AntiResourceInjection", "AntiMonitorInjection", "AntiCodeInjection",
-      "AntiTxAdminSpoof",
+      "AntiExecutorApi", "AntiThreadInjection", "AntiTxAdminSpoof",
       "AntiClearTasks", "AntiBurnPlayer", "AntiVoiceExploits", "ForcedAnimationBlock",
     ],
     policy: ["BlackListedAnimations"],
@@ -449,7 +449,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiStateBagCrash",
   "AntiRemoteVehicleControl", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
-  "AntiEventBlock",
+  "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection",
 ]);
 
 function detectionWarning(key: string) {
@@ -485,7 +485,7 @@ function optionDescription(key: string) {
     return "Detects vehicles, peds and objects created by the txAdmin monitor resource, where cheat menus inject their code, and events such as revives triggered from there. txAdmin itself spawns server-side.";
   }
   if (key === "AntiCodeInjection") {
-    return "Detects spawn, explosion, bullet, weapon, teleport, model and heal natives called by code injected into an instrumented resource instead of by its own files. Resources that load their own code under unusual names can trip it; test on staging.";
+    return "Detects spawn, explosion, bullet, weapon, teleport, model, heal, entity-control and godmode natives called by code injected into an instrumented resource instead of by its own files. Resources that load their own code under unusual names can trip it; test on staging.";
   }
   if (key === "AntiTxAdminSpoof") {
     return "Detects txAdmin noclip, godmode, heal, teleport and vehicle fix that a cheat menu triggers itself instead of txAdmin sending them after its permission check.";
@@ -519,6 +519,12 @@ function optionDescription(key: string) {
   }
   if (key === "AntiAttachToPlayer") {
     return "Detects props, peds and vehicles a player spawns and attaches to another player (cages, objects on the head, cars on players). The entities are deleted; a vehicle or a second entity bans.";
+  }
+  if (key === "AntiExecutorApi") {
+    return "Detects the Macho executor's API (MachoHookNative, MachoInjectResource and so on) in the Wails runtime, in an instrumented resource or in injected code. No legitimate script defines these names.";
+  }
+  if (key === "AntiThreadInjection") {
+    return "Detects a thread started by code injected into an instrumented resource, before the payload does anything. Resources that load their own code under unusual names can trip it; test on staging.";
   }
   if (key === "AntiEventBlock") {
     return "Detects menus that switch off game event delivery (gameEventTriggered) before a silent kill: Wails sends itself a probe every 10-20 seconds, three lost in a row report.";

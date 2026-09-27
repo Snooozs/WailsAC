@@ -1818,6 +1818,16 @@ if not isServer then
         ApplyDamageToPed = 0x697157CED63F18D4, GiveWeaponToPed = 0xBF0FD6E56C964FCB,
         GiveDelayedWeaponToPed = 0xB282DC6EBD803C75, NetworkExplodeVehicle = 0x301A42153C9AD707,
         ExplodeVehicle = 0xBA71116ADF5B514C, ExplodePedHead = 0x2D05CED3A38D0F3A,
+        -- What injected threads in the leaked Macho menus do once they run: take over entities,
+        -- throw and attach them, jack, delete, spectate, ragdoll and godmode.
+        NetworkRequestControlOfEntity = 0xB69317BF5E782347, AttachEntityToEntity = 0x6B9BBD38AB0796DF,
+        AttachEntityToEntityPhysically = 0xC3675780C92F90F9, ClearPedTasksImmediately = 0xAAA34F8A7CB32098,
+        SetEntityVelocity = 0x1C99BB7B6E96D16F, ApplyForceToEntity = 0xC5F68BE9613E2D18,
+        SetVehicleForwardSpeed = 0xAB54A438726D25D5, TaskEnterVehicle = 0xC20E50AA46D09CA8,
+        DeleteEntity = 0xAE3CBE5BF394C9C9, NetworkSetInSpectatorMode = 0x423DE3854BB50894,
+        SetPedToRagdoll = 0xAE99FB955581844A, SetEntityInvincible = 0x3882114BDE571AD4,
+        SetPlayerInvincible = 0x239528EACDC3E7DE, SetEntityProofs = 0xFAEE099C6F890BB8,
+        SetEntityVisible = 0xEA1C610A04DB6BBB, GiveWeaponComponentToPed = 0xD966D51AA5B28BB9,
     }
     local injectionGuardHashes = {}
     local injectionReportedAt = {}
@@ -1877,6 +1887,94 @@ if not isServer then
         originalCitizenInternals.InvokeNative = guardedInvokeNative
     end
 
+    -- AntiExecutorApi and AntiThreadInjection. One table, not a row of locals: this block shares the
+    -- main chunk's 200-local budget. The menus call MachoHookNative and friends inside code they
+    -- inject, so the executor hands its API to the target runtime, either as globals or in an
+    -- environment it passes along (MachoInjectResource2). No legitimate script defines these names.
+    local executorGuard = {
+        apiNames = {
+            'MachoHookNative', 'MachoUnhookNative', 'MachoInjectResource', 'MachoInjectResource2',
+            'MachoInjectResource4', 'MachoInjectResourceRaw', 'MachoInjectThread', 'MachoIsolatedInject',
+            'MachoInjectJavaScript', 'MachoResourceStop', 'MachoResourceStart', 'MachoResourceInjectable',
+            'MachoBlockEvent', 'MachoCreateDui', 'MachoSendDuiMessage', 'MachoWebRequest',
+            'MachoLockLogger', 'MachoMenuNotification', 'MachoPremiumWriteMemoryAdress', 'Macho9HookNative',
+        },
+        reported = {},
+        threadReportedAt = {},
+        resourceGlobals = _G,
+        getUpvalue = originalType(debug) == 'table' and debug.getupvalue or nil,
+    }
+    function executorGuard.report(apiName, where)
+        if not wailsRuntimeExportsReady or executorGuard.reported[apiName] then return end
+        executorGuard.reported[apiName] = true
+        originalPcall(function()
+            originalExports.Wails:ReportInstalledExecutorApi(apiName, where)
+        end)
+    end
+    function executorGuard.scan(environment, where)
+        if originalType(environment) ~= 'table' then return end
+        for index = 1, #executorGuard.apiNames do
+            local apiName = executorGuard.apiNames[index]
+            local readOk, value = originalPcall(originalRawget, environment, apiName)
+            if readOk and value ~= nil then executorGuard.report(apiName, where) end
+        end
+    end
+    -- A thread started from code with no frame of this resource's files. Most injected payloads
+    -- begin with CreateThread(function() ... end); this sees them before they do anything. The
+    -- Cfx runtime's own scripts are never injected code.
+    function executorGuard.checkThread(kind)
+        if not wailsRuntimeExportsReady or originalType(clientManagedCallerInfo) ~= 'function' then return end
+        local callerOk, caller = originalPcall(clientManagedCallerInfo)
+        if not callerOk or caller ~= false then return end
+        local info = originalType(originalDebugGetInfo) == 'function' and originalDebugGetInfo(3, 'Sf') or nil
+        local source = originalType(info) == 'table' and info.source or nil
+        if originalType(source) == 'string' and (originalStringSub(source, 1, 9) == 'citizen:/'
+            or originalStringSub(source, 1, 10) == '@citizen:/')
+        then
+            return
+        end
+        if originalType(info) == 'table' and originalType(info.func) == 'function'
+            and originalType(executorGuard.getUpvalue) == 'function'
+        then
+            for index = 1, 64 do
+                local upOk, name, value = originalPcall(executorGuard.getUpvalue, info.func, index)
+                if not upOk or name == nil then break end
+                if name == '_ENV' then
+                    if value ~= executorGuard.resourceGlobals then executorGuard.scan(value, 'env') end
+                    break
+                end
+            end
+        end
+        local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+        local last = executorGuard.threadReportedAt[kind]
+        if last and now >= last and now - last < 5000 then return end
+        executorGuard.threadReportedAt[kind] = now
+        originalPcall(function()
+            originalExports.Wails:ReportInstalledThreadInjection(kind)
+        end)
+    end
+    function executorGuard.wrap(kind, original)
+        if originalType(original) ~= 'function' then return nil end
+        return function(...)
+            executorGuard.checkThread(kind)
+            return original(...)
+        end
+    end
+    executorGuard.createThread = executorGuard.wrap('CreateThread', originalCreateThread)
+    if executorGuard.createThread then CreateThread = executorGuard.createThread end
+    executorGuard.setTimeout = executorGuard.wrap('SetTimeout', originalRawget(_G, 'SetTimeout'))
+    if executorGuard.setTimeout then SetTimeout = executorGuard.setTimeout end
+    if originalType(Citizen) == 'table' then
+        executorGuard.citizenCreateThread = executorGuard.wrap('CreateThread', originalCitizenCreateThread)
+        if executorGuard.citizenCreateThread then Citizen.CreateThread = executorGuard.citizenCreateThread end
+        executorGuard.citizenSetTimeout = executorGuard.wrap('SetTimeout', originalCitizenWrappedApi.SetTimeout)
+        if executorGuard.citizenSetTimeout then
+            Citizen.SetTimeout = executorGuard.citizenSetTimeout
+            -- The Tier B watcher below compares against this table: our wrapper is the expected slot.
+            originalCitizenWrappedApi.SetTimeout = executorGuard.citizenSetTimeout
+        end
+    end
+
     local wailsAliveHeartbeat = type(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
     originalPcall(function()
         originalExports('WailsIsAlive', function()
@@ -1885,10 +1983,13 @@ if not isServer then
     end)
     if originalType(originalCreateThread) == 'function' and originalType(originalWait) == 'function' then
         originalCreateThread(function()
+            local tick = 0
             while true do
                 originalWait(1000)
                 wailsAliveHeartbeat = originalType(originalGetGameTimer) == 'function'
                     and originalGetGameTimer() or 0
+                tick = tick + 1
+                if tick % 5 == 0 then executorGuard.scan(executorGuard.resourceGlobals, 'global') end
             end
         end)
     end
@@ -1943,8 +2044,8 @@ if not isServer then
     end
 
     if SCHEDULER_HOOK_GUARD_ENABLED then
-        watchGlobal('CreateThread', originalCreateThread, function() return _G.CreateThread end)
-        watchGlobal('CreateThread', originalCitizenCreateThread, function()
+        watchGlobal('CreateThread', executorGuard.createThread or originalCreateThread, function() return _G.CreateThread end)
+        watchGlobal('CreateThread', executorGuard.citizenCreateThread or originalCitizenCreateThread, function()
             return originalType(Citizen) == 'table' and originalRawget(Citizen, 'CreateThread') or nil
         end)
         watchGlobal('CreateThreadNow', originalCitizenCreateThreadNow, function()

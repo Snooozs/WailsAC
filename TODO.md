@@ -337,6 +337,13 @@
       (3) Metro-/Zug-Scripts mit Spielern an Stationen -> werden Züge gecancelt? (4) DevMode an, Menü
       „Kick from Vehicle Method 1“ mehrfach -> tauchen `enter-vehicle task`-/`lost the driver seat`-
       Zeilen im Dev-Log auf, und mit welchen Task-Typen? Erst danach über ein Urteil entscheiden.
+- [ ] **On-Inject-Erkennung live verifizieren (Stand 2026-09-27).** (1) `AntiExecutorApi`: Macho
+      anhängen ohne Menü zu öffnen -> Report aus Wails' eigener Runtime? Dann `MachoInjectResource`
+      in eine instrumentierte Resource -> `globals` oder `environment of injected code`? Kommt nichts,
+      legt Macho seine API woanders ab. (2) `AntiThreadInjection`: große Server mit ox_lib, ESX, QBCore
+      und Clientloader an, 30 min spielen -> kein Report; Menü-Payload in `any` -> Report.
+      `MachoInjectThread` getrennt testen. (3) Resmon mit und ohne die erweiterte Guard-Liste
+      (`SetEntityVisible`/`NetworkRequestControlOfEntity` laufen in manchen Scripts jeden Frame).
 
 ## Claudes Ideen
 

@@ -713,6 +713,37 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   assert.match(guarded.slice(0, 1600), /localEventDispatchActive\[eventName\] ~= true\s*then\s*reportForeignLocalTrigger\(eventName\)\s*return\s*end/);
 }
 
+// AntiExecutorApi / AntiThreadInjection: shared.lua and the client agree on the executor API names,
+// both exports validate every argument against fixed sets and admit only running instrumented
+// callers, and Wails scans its own runtime under the same switch.
+{
+  const sharedNames = [...sharedLua.slice(sharedLua.indexOf("apiNames = {"), sharedLua.indexOf("},", sharedLua.indexOf("apiNames = {")))
+    .matchAll(/'(\w+)'/g)].map((match) => match[1]).sort();
+  const clientList = client.slice(client.indexOf("Trusted.ExecutorApiNames = {"));
+  const clientNames = [...clientList.slice(0, clientList.indexOf("}")).matchAll(/(\w+) = true/g)].map((match) => match[1]).sort();
+  assert.ok(sharedNames.length >= 10, "executor API list unexpectedly short");
+  assert.deepEqual(sharedNames, clientNames, "shared.lua and client.lua must scan for the same executor API names");
+  assert.ok(sharedNames.every((name) => name.startsWith("Macho")), "only executor-specific names; a generic name would ban legitimate scripts");
+  const apiExport = client.slice(client.indexOf("'ReportInstalledExecutorApi', function(apiName, where)")).slice(0, 1400);
+  assert.match(apiExport, /Trusted\.ExecutorApiNames\[apiName\] ~= true\s*or \(where ~= 'global' and where ~= 'env'\)/);
+  assert.match(apiExport, /if not Trusted\.admitInstalledInjectionReport\(invokingResource\) then return false end/);
+  assert.match(apiExport, /'AntiExecutorApi'/);
+  const threadExport = client.slice(client.indexOf("'ReportInstalledThreadInjection', function(kind)")).slice(0, 1200);
+  assert.match(threadExport, /\(kind ~= 'CreateThread' and kind ~= 'SetTimeout'\)/);
+  assert.match(threadExport, /if not Trusted\.admitInstalledInjectionReport\(invokingResource\) then return false end/);
+  assert.match(threadExport, /'AntiThreadInjection'/);
+  const ownScan = client.slice(client.indexOf("if enabled('AntiExecutorApi') then")).slice(0, 1400);
+  assert.match(ownScan, /Trusted\.pcall\(Trusted\.rawget, globalEnvironment, apiName\)/);
+  assert.match(ownScan, /\(now - state\.executorApiScanAt\) % 4294967296 >= 5000/);
+  // The thread wrappers are what the scheduler watcher expects in the slots, so enabling that tier
+  // later cannot flag Wails' own wrapper.
+  assert.match(sharedLua, /watchGlobal\('CreateThread', executorGuard\.createThread or originalCreateThread,/);
+  assert.match(sharedLua, /watchGlobal\('CreateThread', executorGuard\.citizenCreateThread or originalCitizenCreateThread,/);
+  assert.match(sharedLua, /originalCitizenWrappedApi\.SetTimeout = executorGuard\.citizenSetTimeout/);
+  // Never CreateThreadNow: the Cfx scheduler dispatches every event through it.
+  assert.doesNotMatch(sharedLua, /executorGuard\.wrap\('CreateThreadNow'/);
+}
+
 // AntiEventBlock: Wails sends itself a local gameEventTriggered with a fresh name and a private nonce
 // through the pinned raw bridge, and judges it one legacyMain cycle later; three misses in a row
 // report, any received probe clears the series.

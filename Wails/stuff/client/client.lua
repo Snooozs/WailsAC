@@ -15432,6 +15432,12 @@ end)
         StartEntityFire = true, ApplyDamageToPed = true, GiveWeaponToPed = true,
         GiveDelayedWeaponToPed = true, NetworkExplodeVehicle = true, ExplodeVehicle = true,
         ExplodePedHead = true, TriggerServerEvent = true, TriggerLatentServerEvent = true,
+        NetworkRequestControlOfEntity = true, AttachEntityToEntity = true, AttachEntityToEntityPhysically = true,
+        ClearPedTasksImmediately = true, SetEntityVelocity = true, ApplyForceToEntity = true,
+        SetVehicleForwardSpeed = true, TaskEnterVehicle = true, DeleteEntity = true,
+        NetworkSetInSpectatorMode = true, SetPedToRagdoll = true, SetEntityInvincible = true,
+        SetPlayerInvincible = true, SetEntityProofs = true, SetEntityVisible = true,
+        GiveWeaponComponentToPed = true,
         -- Reported by shared.lua's observe() after its throttle: natives whose observation the
         -- server turns into a movement, appearance or health witness.
         SetEntityCoords = true, SetEntityCoordsNoOffset = true, SetPedCoordsKeepVehicle = true,
@@ -15501,6 +15507,65 @@ end)
             return false
         end
         return results[2] == true
+    end)
+
+    -- AntiExecutorApi. The leaked Macho menus call MachoHookNative and friends inside code they
+    -- inject, so the executor hands its API to the target runtime. shared.lua reports a name it finds
+    -- in an instrumented resource's globals or in the environment of injected code; Wails checks its
+    -- own runtime in legacyMain. No legitimate script defines any of these.
+    Trusted.ExecutorApiNames = {
+        MachoHookNative = true, MachoUnhookNative = true, MachoInjectResource = true,
+        MachoInjectResource2 = true, MachoInjectResource4 = true, MachoInjectResourceRaw = true,
+        MachoInjectThread = true, MachoIsolatedInject = true, MachoInjectJavaScript = true,
+        MachoResourceStop = true, MachoResourceStart = true, MachoResourceInjectable = true,
+        MachoBlockEvent = true, MachoCreateDui = true, MachoSendDuiMessage = true, MachoWebRequest = true,
+        MachoLockLogger = true, MachoMenuNotification = true, MachoPremiumWriteMemoryAdress = true,
+        Macho9HookNative = true,
+    }
+    -- Runs the report under a Wails lease, the same way the installed injection export does.
+    function Trusted.reportFromInstalledExport(exportName, detection, reason)
+        local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+        local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
+        if runningThread then Trusted.WailsCoroutines[runningThread] = true end
+        local results = Trusted.table.pack(Trusted.pcall(report, detection, reason))
+        if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
+        if results[1] ~= true then
+            reportScriptError('export:' .. exportName, results[2])
+            return false
+        end
+        return results[2] == true
+    end
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledExecutorApi', function(apiName, where)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or Trusted.type(apiName) ~= 'string' or Trusted.ExecutorApiNames[apiName] ~= true
+            or (where ~= 'global' and where ~= 'env')
+        then
+            return false
+        end
+        if not Trusted.admitInstalledInjectionReport(invokingResource) then return false end
+        return Trusted.reportFromInstalledExport('ReportInstalledExecutorApi', 'AntiExecutorApi', Trusted.string.format(
+            'Executor API %s found in the %s of resource %s',
+            apiName,
+            where == 'env' and 'environment of injected code' or 'globals',
+            invokingResource
+        ))
+    end)
+    -- AntiThreadInjection. shared.lua reports CreateThread/SetTimeout called by code with no frame of
+    -- the resource's own files: an injected payload starting its loop.
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledThreadInjection', function(kind)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or (kind ~= 'CreateThread' and kind ~= 'SetTimeout')
+        then
+            return false
+        end
+        if not Trusted.admitInstalledInjectionReport(invokingResource) then return false end
+        return Trusted.reportFromInstalledExport('ReportInstalledThreadInjection', 'AntiThreadInjection', Trusted.string.format(
+            'Injected code started a thread with %s inside resource %s',
+            kind,
+            invokingResource
+        ))
     end)
 
     -- A local trigger of a network event that shared.lua blocked, from a sender that cannot be
@@ -17427,6 +17492,26 @@ end)
                         end
                     elseif enabled('AntiHitboxModifier') then
                         native('RequestModel', nil, 1885233650)
+                    end
+
+                    -- AntiExecutorApi in Wails' own runtime, every 5s, once per name per session.
+                    if enabled('AntiExecutorApi') then
+                        local now = native('GetGameTimer', nil)
+                        if Trusted.type(now) == 'number' and now == now and Trusted.math.abs(now) < Trusted.math.huge
+                            and (Trusted.type(state.executorApiScanAt) ~= 'number'
+                                or (now - state.executorApiScanAt) % 4294967296 >= 5000)
+                        then
+                            state.executorApiScanAt = now
+                            state.executorApiReported = state.executorApiReported or {}
+                            for apiName in Trusted.pairs(Trusted.ExecutorApiNames) do
+                                local readOk, value = Trusted.pcall(Trusted.rawget, globalEnvironment, apiName)
+                                if readOk and value ~= nil and not state.executorApiReported[apiName] then
+                                    state.executorApiReported[apiName] = report('AntiExecutorApi', Trusted.string.format(
+                                        'Executor API %s found in the Wails runtime', apiName
+                                    )) == true
+                                end
+                            end
+                        end
                     end
 
                     -- AntiEventBlock. Menus switch gameEventTriggered off (MachoBlockEvent) before a

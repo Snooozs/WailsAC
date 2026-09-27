@@ -2140,6 +2140,35 @@ deployed/getestet.
     `LoadResourceFile` (Gegenmittel: Auto-Clientloader), Voice-Abhören, No-Recoil, Stamina.
     MachoResourceStop gegen andere Resources deckt `AntiResourceStop` bereits ab (Katalog = alle
     serverseitig gestarteten Resources).
+- **On-Inject-Erkennung, Runde 6 (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, zwei
+  neue Schalter, aus; nie auf einem FXServer gelaufen).** Ein DLL-Attach des Executors ist aus Lua
+  nicht sichtbar, ebenso Macho's eigene isolierte Runtime (DUI, Keybinds, `MachoWebRequest`).
+  FiveMs Lua-Scheduler hält seine Threads seit dem 5.4-Runtime in C++ (`citizen:/scripting/lua/
+  scheduler.lua` setzt nur `CreateThread = Citizen.CreateThread`), eine Thread-Liste zum Durchsuchen
+  gibt es also nicht. Sichtbar ist injizierter Code nur, wenn er einen Thread über die Globals startet
+  oder eine bewachte Native aufruft.
+  - **`AntiExecutorApi`:** Die Menüs rufen `MachoHookNative` usw. in injiziertem Code auf, der Executor
+  reicht seine API also in die Ziel-Runtime. Gesucht wird per `rawget` nach 20 exakten Macho-Namen:
+  in Wails' eigener Runtime (`legacyMain`, alle 5 s), in den Globals jeder instrumentierten Resource
+  (`shared.lua`-Heartbeat, alle 5 s) und im `_ENV` von injiziertem Code, der einen Thread startet
+  (`MachoInjectResource2` übergibt eine eigene Umgebung). Nur `Macho`-Namen, keine generischen: kein
+  legitimes Script definiert sie. Legt Macho seine API anders ab, sieht der Scan nichts (Livetest).
+  - **`AntiThreadInjection`:** `shared.lua` wrappt `CreateThread`, `Citizen.CreateThread`,
+  `SetTimeout` und `Citizen.SetTimeout` (nie `CreateThreadNow`, darüber dispatcht der Scheduler jedes
+  Event). Ein Aufruf ohne Frame aus den Dateien der Resource wird gemeldet (5-s-Drossel pro Art), der
+  Thread startet trotzdem; direkte Aufrufer aus `citizen:/` sind ausgenommen. Die Scheduler-Watch-Tier
+  vergleicht gegen diese Wrapper. `MachoInjectThread` legt seinen Thread vermutlich nativ an und läuft
+  dann an diesem Wrapper vorbei.
+  - **Injizierte Threads bei der Arbeit (unter `AntiCodeInjection`):** Die Injection-Guard-Liste
+  umfasst zusätzlich `NetworkRequestControlOfEntity`, `AttachEntityToEntity(Physically)`,
+  `ClearPedTasksImmediately`, `SetEntityVelocity`, `ApplyForceToEntity`, `SetVehicleForwardSpeed`,
+  `TaskEnterVehicle`, `DeleteEntity`, `NetworkSetInSpectatorMode`, `SetPedToRagdoll`,
+  `SetEntityInvincible`, `SetPlayerInvincible`, `SetEntityProofs`, `SetEntityVisible` und
+  `GiveWeaponComponentToPed`, auch per `Citizen.InvokeNative`-Hash. Der Stack-Walk endet beim ersten
+  Resource-Frame, bei legitimem Code nach wenigen Ebenen.
+  - **Gemeinsame Grenze:** Chunk-Namen sind fälschbar (`load(code, '@resource/client.lua')`), und ein
+  Tail-Call `return Native(...)` ohne weiteren Resource-Frame sieht aus wie injiziert. Kein legitimer
+  `return CreateThread(...)` in 58 Thread-Starts der ESX-/QBCore-Quellen.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

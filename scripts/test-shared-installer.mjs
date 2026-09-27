@@ -1320,6 +1320,94 @@ assert.deepEqual(sprintHookResults, [
   "SetPedMoveRateOverride",
 ], "multipliers are observed above the default, once per 5s per native, and flagged when injected");
 
+// AntiThreadInjection and AntiExecutorApi: a thread started by code with no frame of the resource's
+// own files is reported (throttled per kind) and still started; the Cfx runtime's own scripts and
+// the resource's files never are. The executor API is found in the resource's globals by the
+// heartbeat scan, and in the environment injected code runs under when it starts a thread.
+const threadGuardResults = runLuaVector(`
+  local callbacks, threads = {}, {}
+  local invokingResource = 'executor_resource'
+  local clock = 1000
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return invokingResource end
+  function GetResourceState() return 'started' end
+  function GetGameTimer() return clock end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return #callbacks[eventName]
+  end
+  function RegisterNetEvent() return true end
+  function TriggerEvent(eventName, ...)
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback(...) end
+  end
+  function TriggerServerEvent() end
+  local started = 0
+  local function startThread(callback)
+    started = started + 1
+    threads[#threads + 1] = coroutine.create(callback)
+  end
+  function Wait(ms) coroutine.yield(ms) end
+  CreateThread = startThread
+  SetTimeout = function(ms, callback) startThread(callback) end
+  Citizen = {
+    InvokeNative = function() return 'native' end,
+    CreateThread = startThread,
+    SetTimeout = function(ms, callback) startThread(callback) end,
+    Wait = Wait,
+  }
+  exports = { Wails = {} }
+  function exports.Wails:IsInstalledEventIgnored() return false end
+  function exports.Wails:RegisterInstalledEventBridge() return function() return true end end
+  function exports.Wails:ObserveInstalledAction() return true end
+  function exports.Wails:ReportInstalledInjection() return true end
+  local threadReports, apiReports = {}, {}
+  function exports.Wails:ReportInstalledThreadInjection(kind) threadReports[#threadReports + 1] = kind return true end
+  function exports.Wails:ReportInstalledExecutorApi(apiName, where)
+    apiReports[#apiReports + 1] = apiName .. '@' .. where
+    return true
+  end
+  local function runThreads(times)
+    for _ = 1, times do
+      for index = 1, #threads do
+        if coroutine.status(threads[index]) == 'suspended' then pcall(coroutine.resume, threads[index]) end
+      end
+    end
+  end
+  ${sharedLua}
+  invokingResource = 'Wails'
+  TriggerEvent('__cfx_internal:wails:installed-runtime-ready')
+  invokingResource = 'executor_resource'
+  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback('managed_resource') end
+  runThreads(2)
+  local baseline = started
+  load("return function() local id = CreateThread(function() end) Citizen.CreateThread(function() end) SetTimeout(10, function() end) return id end",
+    "@@managed_resource/client/main.lua")()()
+  local ownReports = #threadReports
+  load("CreateThread(function() end)", "@citizen:/scripting/lua/scheduler.lua")()
+  local citizenReports = #threadReports
+  load("CreateThread(function() end)", "?[")()
+  load("Citizen.CreateThread(function() end)", "?[")()
+  local withinThrottle = #threadReports
+  clock = clock + 6000
+  load("SetTimeout(0, function() end)", "?[")()
+  local injectedEnv = setmetatable({ MachoHookNative = function() end }, { __index = _G })
+  clock = clock + 6000
+  load("CreateThread(function() end)", "?[", "t", injectedEnv)()
+  local startedByAll = started - baseline
+  MachoInjectResource = function() end
+  runThreads(5)
+  runThreads(10)
+  return ownReports, citizenReports, withinThrottle, table.concat(threadReports, ','), startedByAll,
+    table.concat(apiReports, ',')
+`, 6);
+assert.deepEqual(threadGuardResults, [
+  0, 0, 1, "CreateThread,SetTimeout,CreateThread", 8,
+  "MachoHookNative@env,MachoInjectResource@global",
+], "injected thread starts are reported once per kind per 5s and still run; the executor API is found in globals and in an injected environment");
+
 const luaLateResourceStartResults = runLuaVector(`
   local sent, bridgeRequests, deferredThread = 0, 0, nil
   local invokingResource = 'executor_resource'
