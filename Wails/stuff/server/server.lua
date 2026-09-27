@@ -17764,6 +17764,11 @@ end)
         telekinesisDragRate = 6.0,
         telekinesisDragMaxSpeed = 1.0,
         telekinesisDragSamples = 4,
+        -- A struck car is put back to its last parking spot (still for telekinesisAnchorMs, and
+        -- forgotten once it is driven at telekinesisDriveSpeed), at each of these delays.
+        telekinesisAnchorMs = 3000,
+        telekinesisDriveSpeed = 3.0,
+        telekinesisRestoreMs = { 0, 250, 750, 1500, 3000, 5000, 8000 },
         -- Owner decision 2026-09-27: the first car bans. Deleting alone let the menu grab the next one.
         telekinesisLaunchStrikes = 1,
         telekinesisDragStrikes = 1,
@@ -21708,6 +21713,26 @@ end)
         return false
     end
 
+    -- Puts a grabbed car back where it stood, never deletes it: these are other players' cars.
+    -- SetEntityCoords/Rotation/Velocity are routed to the car's owner, and while that is still the
+    -- cheater his menu keeps moving it, so the reset repeats until the ban has dropped him and the
+    -- car has migrated. A car someone has climbed into since is left alone.
+    function serverLaneState.restoreVehicle(vehicle, target, rotation)
+        if not target then return end
+        local function apply()
+            if not DoesEntityExist(vehicle) or vehicleHasAnyOccupant(vehicle) then return end
+            pcall(SetEntityVelocity, vehicle, 0.0, 0.0, 0.0)
+            local coordsOk, coords = pcall(GetEntityCoords, vehicle)
+            if coordsOk and coords and #(coords - target) > 1.0 then
+                pcall(SetEntityCoords, vehicle, target.x, target.y, target.z, false, false, false, false)
+                if rotation then pcall(SetEntityRotation, vehicle, rotation.x, rotation.y, rotation.z, 2, true) end
+            end
+        end
+        for _, delay in ipairs(serverLaneState.telekinesisRestoreMs) do
+            if delay == 0 then pcall(apply) else Citizen.SetTimeout(delay, function() pcall(apply) end) end
+        end
+    end
+
     function serverLaneState.scanVehicleTelekinesis(now)
         local lane = serverLaneState
         if not enabled('AntiVehicleTelekinesis') then
@@ -21722,9 +21747,13 @@ end)
             local speedOk, speed = pcall(GetEntitySpeed, vehicle)
             if coordsOk and coords and speedOk and type(speed) == 'number' and speed == speed then
                 local last = lane.telekinesisLast[vehicle]
-                local sample = { handle = vehicle, pos = coords, speed = speed, at = now, dragStreak = 0 }
+                local sample = {
+                    handle = vehicle, pos = coords, speed = speed, at = now, dragStreak = 0,
+                    anchor = last and last.anchor or nil,
+                }
                 seen[vehicle] = sample
-                if lane.telekinesisStruck[vehicle] then struck[vehicle] = true end
+                local struckUntil = lane.telekinesisStruck[vehicle]
+                if struckUntil and now < struckUntil then struck[vehicle] = struckUntil end
                 if speed >= lane.telekinesisRamSpeed then fast[#fast + 1] = sample end
                 local elapsed = last and now - last.at or 0
                 if last and elapsed > 0 and elapsed <= lane.telekinesisMaxGapMs and not struck[vehicle] then
@@ -21742,14 +21771,29 @@ end)
                         -- Owner read only here: the streak must belong to one client throughout.
                         local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
                         sample.owner = ownerOk and owner or nil
-                        sample.dragStreak = (last.dragStreak > 0 and sample.owner ~= nil and sample.owner == last.owner)
-                            and last.dragStreak + 1 or 1
+                        local continued = last.dragStreak > 0 and sample.owner ~= nil and sample.owner == last.owner
+                        sample.dragStreak = continued and last.dragStreak + 1 or 1
+                        sample.dragFrom = continued and last.dragFrom or last.pos
                         sample.rate = #(coords - last.pos) * 1000 / elapsed
                         if sample.dragStreak >= lane.telekinesisDragSamples then
                             sample.kind = 'drag'
                             candidates[#candidates + 1] = sample
                         end
                     end
+                end
+                -- The parking spot a grabbed car goes back to: where it last stood still for
+                -- telekinesisAnchorMs. Driving it off forgets the spot, so a car parked somewhere
+                -- new is never sent back to where it stood an hour ago.
+                if last and speed < 0.5 and #(coords - last.pos) < 0.2 then
+                    sample.stillSince = last.stillSince or last.at
+                    if now - sample.stillSince >= lane.telekinesisAnchorMs
+                        and (sample.anchor == nil or #(coords - sample.anchor.pos) > 0.5)
+                    then
+                        local rotationOk, rotation = pcall(GetEntityRotation, vehicle)
+                        sample.anchor = { pos = coords, rot = rotationOk and rotation or nil }
+                    end
+                elseif speed >= lane.telekinesisDriveSpeed and sample.kind == nil then
+                    sample.anchor = nil
                 end
             end
         end
@@ -21771,15 +21815,20 @@ end)
                 and WailsSessionSecurityPrivate.hasActionGrant(owner, 'entity') ~= true
                 and not WailsSessionSecurityPrivate.hasClientReportActionWindow(owner, 'AntiVehicleTelekinesis')
             then
-                struck[vehicle] = true
-                pcall(DeleteEntity, vehicle)
+                struck[vehicle] = now + lane.telekinesisRestoreMs[#lane.telekinesisRestoreMs] + 1000
                 local launch = sample.kind == 'launch'
+                local anchor = sample.anchor
+                serverLaneState.restoreVehicle(
+                    vehicle,
+                    anchor and anchor.pos or (launch and sample.prev or sample.dragFrom),
+                    anchor and anchor.rot or nil
+                )
                 local confirmed, count = strikeState(
                     foreignEntityEventStrikes, owner, launch and 'telekinesis-launch' or 'telekinesis-drag',
                     launch and lane.telekinesisLaunchStrikes or lane.telekinesisDragStrikes, lane.telekinesisWindowMs
                 )
                 if launch then
-                    logPlayerDev(owner, ('deleted empty vehicle launched to %.0f m/s (+%.0f in %d ms) %d/%d'):format(
+                    logPlayerDev(owner, ('returned empty vehicle launched to %.0f m/s (+%.0f in %d ms) %d/%d'):format(
                         sample.speed, sample.gained, sample.elapsed, count, lane.telekinesisLaunchStrikes
                     ))
                     if confirmed then
@@ -21788,7 +21837,7 @@ end)
                         ))
                     end
                 else
-                    logPlayerDev(owner, ('deleted empty vehicle dragged at %.1f m/s with zero velocity %d/%d'):format(
+                    logPlayerDev(owner, ('returned empty vehicle dragged at %.1f m/s with zero velocity %d/%d'):format(
                         sample.rate, count, lane.telekinesisDragStrikes
                     ))
                     if confirmed then

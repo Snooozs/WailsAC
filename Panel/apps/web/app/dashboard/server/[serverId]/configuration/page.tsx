@@ -500,7 +500,7 @@ function optionDescription(key: string) {
     return "Detects \"ram player\": an empty vehicle controlled by a player far away, driven at someone else. The vehicle is deleted at once; the second one bans.";
   }
   if (key === "AntiVehicleTelekinesis") {
-    return "Detects menus that grab existing cars and throw, drag or pull them (Hulk, Physics Gun, Black Hole): an empty car launched faster than physics allows, or moved without any velocity. The car is deleted and the player banned on the first one; crashes and explosions are excluded.";
+    return "Detects menus that grab existing cars and throw, drag or pull them (Hulk, Physics Gun, Black Hole): an empty car launched faster than physics allows, or moved without any velocity. The car is put back where it was parked and the player banned on the first one; crashes and explosions are excluded.";
   }
   if (key === "AntiRemoteDetonation") {
     return "Detects grenades, sticky bombs, molotovs and mines exploding next to a player, set off by someone far away who never threw one there. A sticky bomb stuck to a car that then drove off can trip it.";

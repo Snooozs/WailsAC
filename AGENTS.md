@@ -2291,10 +2291,14 @@ deployed/getestet.
   daneben (`AntiRemoteVehicleControl` verlangt > 150 m). Server-Scan alle 250 ms über `GetAllVehicles`:
   **Launch** = leeres Auto gewinnt ≥ 20 m/s mit ≥ 40 m/s² auf ≥ 25 m/s (freier Fall: 10 m/s²) ->
   sofort Ban. **Drag** = 4 Samples in Folge ≥ 6 m/s Bewegung per
-  Position bei replizierter Geschwindigkeit < 1 m/s, gleicher Owner -> sofort Ban. Jedes
-  getroffene Auto wird zusätzlich gelöscht (Owner-Vorgabe 2026-09-27: schon das erste Auto bannt,
-  reines Löschen ließ das Menü einfach das nächste greifen). Blockieren vor der Bewegung geht nicht:
-  der Server sieht sie erst, wenn sie auf dem Client des Cheaters schon passiert ist. Nie beurteilt: besetzt, angehängt, Zug, kein Spieler-Owner,
+  Position bei replizierter Geschwindigkeit < 1 m/s, gleicher Owner -> sofort Ban. **Nie
+  löschen** (Owner-Vorgabe 2026-09-27: das sind Autos normaler Spieler): das Auto geht per
+  `SetEntityCoords`/`SetEntityRotation`/`SetEntityVelocity` (Server-RPC an den Owner) zurück auf seinen
+  letzten Parkplatz (3 s Stillstand, vergessen sobald es mit ≥ 3 m/s gefahren wird), ersatzweise auf
+  die Position vor dem Wurf bzw. Drag-Beginn. Wiederholt bei 0–8 s, weil das Menü bis zum Kick weiter
+  Koordinaten setzt; ein Auto, in das inzwischen jemand eingestiegen ist, bleibt, wo es ist. Schon das
+  erste Auto bannt. Blockieren vor der Bewegung geht nicht: der Server sieht sie erst, wenn sie auf dem
+  Client des Cheaters schon passiert ist. Nie beurteilt: besetzt, angehängt, Zug, kein Spieler-Owner,
   Server-`entity`-Grant, Bypass; beim Launch zusätzlich eine Explosion ≤ 20 m in den letzten 3 s
   (`explosionEvent` schreibt dafür einen 64er-Ringpuffer, vor jedem Cancel) oder ein **besetztes**
   bzw. Zug-Fahrzeug ≥ 10 m/s ≤ 20 m daneben (ein leeres zählt bewusst nicht, sonst entschuldigen sich

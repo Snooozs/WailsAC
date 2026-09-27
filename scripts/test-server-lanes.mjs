@@ -223,6 +223,11 @@ end
 function GetEntitySpeed(e) return entities[e] and entities[e].speed or 0.0 end
 deleted = {}
 function DeleteEntity(e) deleted[#deleted + 1] = e entities[e] = nil end
+restored, rotated = {}, {}
+function SetEntityCoords(e, x, y, z) restored[#restored + 1] = e entities[e].pos = vec(x, y, z) end
+function SetEntityRotation(e, x, y, z) rotated[e] = vec(x, y, z) end
+function SetEntityVelocity(e) entities[e].speed = 0.0 end
+function GetEntityRotation(e) return entities[e] and entities[e].rot or vec(0, 0, 0) end
 function vehicleHasAnyOccupant(v) return (entities[v] and entities[v].driver or 0) ~= 0 end
 ${detonationBlock}
 ${ramScan}
@@ -1612,10 +1617,11 @@ serverLaneState.scanRemoteVehicleControl(clock)
 check('switch off never scans', #deleted, 0)
 
 -- ---- AntiVehicleTelekinesis (Hulk, Physics Gun, Black Hole on existing empty cars) ----
+-- Never deleted: a struck car goes back to where it last stood, the owner is banned.
 local function tkWorld()
     reset()
     enabledSet.AntiVehicleTelekinesis = true
-    deleted = {}
+    restored, rotated, timers = {}, {}, {}
     serverLaneState.telekinesisLast, serverLaneState.telekinesisStruck = {}, {}
     serverLaneState.recentExplosions, serverLaneState.recentExplosionNext = {}, 1
     player(1, 101, { pos = vec(0, 0, 0) })
@@ -1625,118 +1631,163 @@ local function tkScan(ms)
     clock = clock + (ms or 250)
     serverLaneState.scanVehicleTelekinesis(clock)
 end
+local function park(handle, fields)
+    ped(handle, { type = 2, pos = vec(handle - 800, 5, 0), owner = 1, speed = 0.0, rot = vec(0, 0, 90) })
+    for key, value in pairs(fields or {}) do entities[handle][key] = value end
+end
 local function launch(handles, speed, fields)
-    for _, h in ipairs(handles) do
-        ped(h, { type = 2, pos = vec(h - 800, 5, 0), owner = 1, speed = 0.0 })
-        for key, value in pairs(fields or {}) do entities[h][key] = value end
-    end
+    for _, h in ipairs(handles) do park(h, fields) end
     tkScan()
     for _, h in ipairs(handles) do
         if entities[h] then entities[h].speed = speed entities[h].pos = vec(h - 800, 8, 1) end
     end
     tkScan()
 end
+local function at(h, x, y, z)
+    local p = entities[h] and entities[h].pos
+    return p ~= nil and p.x == x and p.y == y and p.z == z
+end
 tkWorld()
 launch({ 800 }, 50.0)
-check('hulk throw: a standing empty car at 50 m/s one sample later is deleted', deleted[1], 800)
+check('hulk throw: the car is put back where it stood', at(800, 0, 5, 0), true)
+check('the car is never deleted', entities[800] ~= nil and #deleted == 0, true)
+check('its velocity is cleared', entities[800].speed, 0.0)
 check('the first thrown car bans the owner', bans[1] and bans[1].src, 1)
 check('telekinesis ban type', bans[1] and bans[1].detection, 'AntiVehicleTelekinesis')
+
+tkWorld()
+park(801)
+for _ = 1, 16 do tkScan() end
+entities[801].rot = vec(0, 0, 10)
+entities[801].pos = vec(1, 9, 3)
+tkScan()
+entities[801].pos = vec(3, 9, 3)
+entities[801].speed = 50.0
+tkScan()
+check('a car held in the air first still goes back to its parking spot', at(801, 1, 5, 0), true)
+check('with the rotation it was parked with', rotated[801] and rotated[801].z, 90)
+
+tkWorld()
+park(802)
+for _ = 1, 16 do tkScan() end
+entities[802].pos = vec(30, 5, 0) entities[802].speed = 15.0 tkScan()
+entities[802].pos = vec(34, 5, 0) entities[802].speed = 0.0 tkScan()
+entities[802].speed = 50.0 entities[802].pos = vec(36, 5, 1) tkScan()
+check('a car driven off forgets its old spot: it goes back one sample', at(802, 34, 5, 0), true)
+
+tkWorld()
+launch({ 803 }, 50.0)
+entities[803].pos = vec(60, 60, 0)
+clock = clock + 1000 runTimers()
+check('the reset repeats while the menu keeps moving the car', at(803, 3, 5, 0), true)
+entities[803].driver = 999
+entities[803].pos = vec(70, 70, 0)
+clock = clock + 9000 runTimers()
+check('a car someone climbed into is left alone', at(803, 70, 70, 0), true)
+entities[803].driver = nil
+bans = {}
+entities[803].speed = 0.0 tkScan() entities[803].speed = 50.0 tkScan()
+check('once the reset window is over the car is judged again', bans[1] and bans[1].detection, 'AntiVehicleTelekinesis')
+
 tkWorld()
 launch({ 810, 811, 812, 813, 814 }, 30.0)
 check('black hole: five cars pulled at 30 m/s in one scan ban', bans[1] and bans[1].detection, 'AntiVehicleTelekinesis')
-check('every pulled car is deleted', #deleted, 5)
+local back = 0
+for h = 810, 814 do if at(h, h - 800, 5, 0) then back = back + 1 end end
+check('every pulled car goes back', back, 5)
+
 tkWorld()
-ped(820, { type = 2, pos = vec(20, 5, 0), owner = 1, speed = 0.0 })
+park(820, { pos = vec(20, 5, 0) })
 tkScan()
 entities[820].speed = 22.0
 tkScan(1000)
-check('a gain spread over a second (a roll downhill after lag) is not a launch', #deleted, 0)
+check('a gain spread over a second (a roll downhill after lag) is not a launch', #bans, 0)
 entities[820].speed = 0.0
 tkScan()
 entities[820].speed = 40.0
 tkScan(1500)
-check('a sample gap past the limit is never judged', #deleted, 0)
+check('a sample gap past the limit is never judged', #bans, 0)
 tkWorld()
 ped(830, { type = 2, pos = vec(35, 0, 0), owner = 2, speed = 25.0, driver = 999 })
 launch({ 831 }, 50.0)
-check('a car hit by a moving occupied vehicle is a collision', #deleted, 0)
+check('a car hit by a moving occupied vehicle is a collision', #bans + #restored, 0)
 tkWorld()
 ped(838, { type = 2, pos = vec(35, 0, 0), owner = 2, speed = 0.0, driver = 999 })
 launch({ 839 }, 50.0)
-check('a parked occupied car (black hole victim in a car) explains nothing', deleted[1], 839)
+check('a parked occupied car (black hole victim in a car) explains nothing', #bans, 1)
 tkWorld()
 ped(832, { type = 2, pos = vec(40, 0, 0), owner = -1, speed = 20.0, vehicleType = 'train' })
 launch({ 833 }, 40.0)
-check('a car hit by a train is a collision', #deleted, 0)
+check('a car hit by a train is a collision', #bans, 0)
 tkWorld()
 ped(834, { type = 2, pos = vec(40, 0, 0), owner = 1, speed = 30.0 })
 launch({ 835 }, 30.0)
-check('another empty car nearby does not explain a launch', deleted[1], 835)
+check('another empty car nearby does not explain a launch', #bans, 1)
 tkWorld()
 serverLaneState.recordExplosion({ posX = 36, posY = 5, posZ = 0 })
 launch({ 836 }, 40.0)
-check('a car blown away by an explosion is not a launch', #deleted, 0)
+check('a car blown away by an explosion is not a launch', #bans, 0)
 clock = clock + 5000
 launch({ 837 }, 40.0)
-check('an old explosion no longer explains a launch', deleted[1], 837)
+check('an old explosion no longer explains a launch', #bans, 1)
 tkWorld()
 launch({ 840 }, 50.0, { driver = 999 })
 launch({ 841 }, 50.0, { attachedTo = 5 })
 launch({ 842 }, 50.0, { vehicleType = 'train' })
 launch({ 843 }, 50.0, { owner = -1 })
-check('occupied, attached, train and server-owned cars are never judged', #deleted + #bans, 0)
+check('occupied, attached, train and server-owned cars are never judged', #restored + #bans, 0)
 tkWorld()
 grants.entity = true
 launch({ 844 }, 50.0)
-check('a server entity grant exempts', #deleted, 0)
+check('a server entity grant exempts', #bans + #restored, 0)
 tkWorld()
 bypass.AntiVehicleTelekinesis = true
 launch({ 845 }, 50.0)
-check('a bypass group exempts', #deleted, 0)
+check('a bypass group exempts', #bans + #restored, 0)
 tkWorld()
 enabledSet.AntiVehicleTelekinesis = false
 launch({ 846 }, 50.0)
-check('switch off never judges', #deleted, 0)
+check('switch off never judges', #bans + #restored, 0)
 
 local function drag(handle, steps, stepMeters, fields)
-    ped(handle, { type = 2, pos = vec(0, 5, 0), owner = 1, speed = 0.0 })
+    park(handle, { pos = vec(0, 5, 0) })
     for key, value in pairs(fields or {}) do entities[handle][key] = value end
     tkScan()
     for step = 1, steps do
-        if not entities[handle] then break end
         entities[handle].pos = vec(step * stepMeters, 5, 0)
         tkScan()
     end
 end
 tkWorld()
 drag(850, 3, 3.0)
-check('three dragged samples are not yet enough', #deleted, 0)
+check('three dragged samples are not yet enough', #bans, 0)
+tkWorld()
 drag(851, 4, 3.0)
-check('physic gun: moved 3m per sample with zero velocity for four samples is deleted', deleted[1], 851)
+check('physic gun: the dragged car goes back to where the drag began', at(851, 0, 5, 0), true)
 check('the first dragged car bans', bans[1] and bans[1].detection, 'AntiVehicleTelekinesis')
 tkWorld()
 drag(853, 8, 1.0)
-check('a car lift moving 4 m/s stays below the drag rate', #deleted, 0)
+check('a car lift moving 4 m/s stays below the drag rate', #bans + #restored, 0)
 tkWorld()
 drag(854, 8, 3.0, { speed = 12.0 })
-check('a car that moves with its velocity is not dragged', #deleted, 0)
+check('a car that moves with its velocity is not dragged', #bans + #restored, 0)
 tkWorld()
-ped(855, { type = 2, pos = vec(0, 5, 0), owner = 1, speed = 0.0 })
+park(855, { pos = vec(0, 5, 0) })
 tkScan()
 for step = 1, 6 do
     entities[855].pos = vec(step * 3.0, 5, 0)
     entities[855].owner = step % 2 == 0 and 1 or 2
     tkScan()
 end
-check('an owner change restarts the drag streak', #deleted, 0)
+check('an owner change restarts the drag streak', #bans, 0)
 tkWorld()
-ped(856, { type = 2, pos = vec(0, 5, 0), owner = 1, speed = 0.0 })
+park(856, { pos = vec(0, 5, 0) })
 tkScan()
 for step = 1, 3 do entities[856].pos = vec(step * 3.0, 5, 0) tkScan() end
 tkScan()
 entities[856].pos = vec(15, 5, 0)
 tkScan()
-check('a pause in the movement restarts the drag streak', #deleted, 0)
+check('a pause in the movement restarts the drag streak', #bans, 0)
 
 -- ---- AntiBlinkTeleport: out and back within the window, sampled every 250ms ----
 local A, B = vec(1000, 1000, 30), vec(1600, 1000, 30)

@@ -359,7 +359,8 @@
       `HasPedGotWeapon(WEAPON_UNARMED)` bleibt immer `true`?
 - [ ] **`AntiVehicleTelekinesis` live verifizieren (Stand 2026-09-27).** phantom (Macho): (1) Hulk
       ein Auto werfen, (2) Physic Gun (Checkbox) ein Auto fliegen, (3) Freecam Physics Gun, (4)
-      Blackhole on Player -> Auto gelöscht und Ban schon beim ersten Auto? Dev-Log zeigt Geschwindigkeit bzw. Drag-Rate. Kommt beim Drag nichts, repliziert die
+      Blackhole on Player -> Auto steht wieder auf seinem Parkplatz (richtige Rotation, nicht gelöscht) und Ban schon beim
+      ersten Auto? Greift das Zurücksetzen, solange der Cheater noch verbunden ist? Dev-Log zeigt Geschwindigkeit bzw. Drag-Rate. Kommt beim Drag nichts, repliziert die
       Velocity nicht als 0. Gegentest (darf nie auslösen): Crash mit einem Supersportwagen in ein
       parkendes Auto, Sticky Bomb/RPG auf leere Autos, Zug gegen ein Auto, Auto aus der Garage in ein
       anderes gespawnt, Abschleppen per Seil, Cargobob-Magnet, Hebebühne, Aussteigen bei Vollgas,
