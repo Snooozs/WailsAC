@@ -1,0 +1,68 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>iprobe</title>
+<body style="margin:0;background:transparent"></body>
+<script>
+(() => {
+  const RES = (typeof GetParentResourceName === 'function') ? GetParentResourceName() : 'internal_probe';
+
+  function post(name, payload) {
+    fetch(`https://${RES}/${name}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    }).catch(() => {});
+  }
+
+  // Zaehler pro Probe-Fenster. Klicks/Insert gehen zusaetzlich sofort raus, weil Lua
+  // sie zeitlich gegen die Spiel-Controls abgleicht; Moves nur gedrosselt (V3/V4
+  // brauchen nur "kam ueberhaupt etwas an", nicht jede Bewegung).
+  let win = null;
+  let lastMovePost = 0;
+
+  function begin(id) {
+    win = {
+      id, clicks: 0, keys: 0, moves: 0, blurs: 0, focuses: 0,
+      hasFocusStart: document.hasFocus(), visStart: document.visibilityState,
+    };
+  }
+
+  window.addEventListener('mousedown', (e) => {
+    if (e.button !== 0) return;
+    if (win) win.clicks++;
+    post('click');
+  });
+
+  window.addEventListener('keydown', (e) => {
+    if (e.key !== 'Insert') return;
+    if (win) win.keys++;
+    post('key');
+  });
+
+  window.addEventListener('mousemove', () => {
+    if (win) win.moves++;
+    const now = performance.now();
+    if (now - lastMovePost >= 50) {
+      lastMovePost = now;
+      post('move');
+    }
+  });
+
+  // Fokusverlust des eigenen Frames = jemand anderes hat NUI-Fokus genommen.
+  // Wird nur protokolliert: legitime UI und Lua-Menue sehen hier gleich aus.
+  window.addEventListener('blur', () => { if (win) win.blurs++; });
+  window.addEventListener('focus', () => { if (win) win.focuses++; });
+
+  window.addEventListener('message', (event) => {
+    const d = event.data || {};
+    if (d.action === 'begin') {
+      begin(d.id);
+    } else if (d.action === 'end' && win && win.id === d.id) {
+      post('stats', Object.assign({}, win, {
+        hasFocusEnd: document.hasFocus(), visEnd: document.visibilityState,
+      }));
+      win = null;
+    }
+  });
+})();
+</script>
