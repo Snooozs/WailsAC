@@ -487,6 +487,11 @@ export const DETECTION_GROUPS = [
       "AntiLongRangeHits",
       "AntiRemoteExplosions",
       "AntiReplicatedVehicleGodmode",
+    ],
+  },
+  {
+    title: "Anti-spoof",
+    items: [
       "AntiTelemetrySpoof",
       "AntiSkipStateSpoof",
       "AntiVehicleStateSpoof",

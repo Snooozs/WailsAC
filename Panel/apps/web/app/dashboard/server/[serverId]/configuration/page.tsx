@@ -180,13 +180,19 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
   {
     category: "Main",
     title: "Server-side Checks",
-    description: "Checked on the server from synchronised game state",
+    description: "Judged only on the server",
     detections: [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
-      "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof",
-      "AntiSkipStateSpoof", "AntiVehicleStateSpoof", "AntiDeathStateSpoof",
-      "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
-      "AntiNativeSpoof",
+      "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode",
+    ],
+  },
+  {
+    category: "Main",
+    title: "Anti-Spoof",
+    description: "Catch cheats that fake what the anticheat sees",
+    detections: [
+      "AntiNativeSpoof", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
+      "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
     ],
   },
   {
@@ -396,6 +402,19 @@ const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   AntiPlayerCrasher: "Anti-Player Crasher",
   AntiSoloSession: "Anti-Solo Session",
   AntiVehicleModifications: "Anti-Vehicle Modifications",
+  AntiReplicatedPlayerFlags: "Anti Godmode & Super Jump",
+  AntiReplicatedFreeCam: "Anti Freecam (Server)",
+  AntiLongRangeHits: "Anti Long-Range Hits",
+  AntiRemoteExplosions: "Anti Remote Explosions",
+  AntiReplicatedVehicleGodmode: "Anti Vehicle Godmode",
+  AntiNativeSpoof: "Anti Native Spoof",
+  AntiTelemetrySpoof: "Anti Camera Spoof",
+  AntiSkipStateSpoof: "Anti Cutscene Spoof",
+  AntiVehicleStateSpoof: "Anti Vehicle Spoof",
+  AntiDeathStateSpoof: "Anti Death Spoof",
+  AntiSwimStateSpoof: "Anti Swim Spoof",
+  AntiModelStateSpoof: "Anti Model Spoof",
+  AntiAttachStateSpoof: "Anti Attach Spoof",
 });
 
 function detectionLabel(value: string) {
@@ -430,7 +449,7 @@ function detectionWarning(key: string) {
 
 function optionDescription(key: string) {
   if (key === "AntiWeaponSpawner") {
-    return "Bans weapons a player was never given. Change the weapon lists while the server is empty: players already carrying a newly listed weapon can be banned.";
+    return "Detects spawned weapons. Change the weapon lists while the server is empty.";
   }
   if (key === "AntiLuaMenu") {
     return "Detects known cheat-menu texture dictionaries that stay loaded across repeated checks. Legitimate baseline, installed-script exceptions and your exact-name whitelist are excluded.";
@@ -439,55 +458,55 @@ function optionDescription(key: string) {
     return "Checks the driver's vehicle for excessive speed above the model maximum or excessive acceleration. The pencil adjusts only the speed margin; acceleration and existing driving-safety checks stay unchanged.";
   }
   if (key === "AntiReplicatedPlayerFlags") {
-    return "Bans when the synced player state stays invincible, keeps super jump or a damage modifier above 5x for 5 seconds.";
+    return "Detects godmode, super jump and damage boosts.";
   }
   if (key === "AntiReplicatedFreeCam") {
-    return "Bans when the synced free camera stays over 150m from the player for 5 seconds. Put staff in a bypass group: admin spectate looks the same.";
+    return "Detects a freecam far away from the player. Put staff in a bypass group.";
   }
   if (key === "AntiLongRangeHits") {
-    return "Bans after three hits within 15 seconds from beyond the weapon's vanilla range. Leave off if you stream longer weapon ranges.";
+    return "Detects hits from further away than the weapon can shoot.";
   }
   if (key === "AntiRemoteExplosions") {
-    return "Bans after three explosions within 20 seconds next to another player while the sender is over 300m away.";
+    return "Detects explosions set off next to players from far away.";
   }
   if (key === "AntiReplicatedVehicleGodmode") {
-    return "Bans a driver whose vehicle takes eight hits from two players within 20 seconds without losing health.";
+    return "Detects vehicles that take hits without damage.";
   }
   if (key === "AntiSkipStateSpoof") {
-    return "Bans after three hand-weapon hits within 30 seconds while the client reports a cutscene, player switch or spectator mode.";
+    return "Detects a faked cutscene or spectate mode.";
   }
   if (key === "AntiVehicleStateSpoof") {
-    return "Bans when the client reports a vehicle for 5 seconds while the server sees the player on foot.";
+    return "Detects faking being in a vehicle.";
   }
   if (key === "AntiDeathStateSpoof") {
-    return "Bans when the client reports a dead ped for 5 seconds while the server sees it alive.";
+    return "Detects faking being dead.";
   }
   if (key === "AntiSwimStateSpoof") {
-    return "Bans when the client reports swimming for 5 seconds while the server sees the player on land.";
+    return "Detects faking swimming.";
   }
   if (key === "AntiModelStateSpoof") {
-    return "Bans when the client reports a different ped model than the server for 5 seconds.";
+    return "Detects a faked player model.";
   }
   if (key === "AntiAttachStateSpoof") {
-    return "Bans when the client reports being attached for 5 seconds while the server sees the player free and on foot.";
+    return "Detects faking being attached to something.";
   }
   if (key === "AntiNativeSpoof") {
-    return "Bans when an independent script runtime reads different game values than the Wails client for 5 seconds, or when something forges that check.";
+    return "Detects cheats that fake game values for the anticheat.";
   }
   if (key === "AntiTelemetrySpoof") {
-    return "Bans when the reported and the synced camera disagree by more than 20 degrees for 5 seconds. Check the DevMode camera samples first.";
+    return "Detects a faked camera.";
   }
   if (key === "AntiPedTaskHijack") {
-    return "Bans players who task other players' peds or send attack tasks to many NPCs they do not own.";
+    return "Detects players controlling other players or NPCs.";
   }
   if (key === "AntiForeignNetEvents") {
-    return "Bans players who control seats or doors for another player's ped.";
+    return "Detects players controlling someone else's vehicle.";
   }
   if (key === "AntiBurnPlayer") {
     return "Bans a player who repeatedly ignites another player's ped with a fire event without owning it.";
   }
   if (key === "AntiNetEventAbuse") {
-    return "Blocks four net events no legitimate client sends. Needs FXServer build 16276 or newer.";
+    return "Blocks net events only cheats send.";
   }
   if (key === "SpawnVehicleAI" || key === "SpawnPedAI") {
     return "Cancels released (population type 5) entities that carry a menu-spawn signature. Prevention only: the evidence is replicated engine state, so this path never issues a permanent ban.";
