@@ -606,7 +606,7 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     'the unknown-script path and the near-player no-script path report, nothing else',
   );
   const notNetworkedMarker = lane.indexOf('Owned, script-attributed, but never registered');
-  const monitorMarker = lane.indexOf('-- txAdmin (monitor) spawns vehicles only');
+  const monitorMarker = lane.indexOf("-- A vehicle whose owning script is monitor");
   assert.ok(notNetworkedMarker > 0 && monitorMarker > notNetworkedMarker, 'isolated-vehicle path markers moved');
   const noScript = lane.slice(
     lane.indexOf("not (Trusted.type(script) == 'string' and script ~= '')"),
@@ -638,9 +638,11 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
 // the three wild-attack animals as peds. Every report names the entity by netId so the server can
 // ban its recorded creator instead of a player the entity migrated to.
 {
-  const vehicleCheck = client.slice(client.indexOf('-- txAdmin (monitor) spawns vehicles only'));
+  const vehicleCheck = client.slice(client.indexOf("-- A vehicle whose owning script is monitor"));
   assert.match(vehicleCheck.slice(0, 1400), /firstObservedVehicle and enabled\('AntiMonitorInjection'\)\s*and native\('GetEntityScript', nil, vehicle\) == 'monitor'/);
-  assert.match(vehicleCheck.slice(0, 1400), /if owner == playerId then deleteVehicle\(vehicle\) end/);
+  // txAdmin's own server-side spawns carry monitor on the client too: the client never deletes, the
+  // server deletes only after confirming the reporter created the entity.
+  assert.doesNotMatch(vehicleCheck.slice(0, 1400), /deleteVehicle|DeleteEntity/, 'the client never deletes a monitor-owned vehicle');
   assert.match(vehicleCheck.slice(0, 1400), /type=2 model=%s netId=%s/);
   const poolScan = client.slice(client.indexOf('-- Peds and objects for AntiMonitorInjection.'));
   assert.match(poolScan.slice(0, 3000), /native\('GetEntityScript', nil, entity\) == 'monitor'/);

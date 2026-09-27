@@ -1373,8 +1373,24 @@ check('victim report is resolved', P.arbitrateEntityCreatorReport(2, 'AntiSpawnI
 check('victim report is acknowledged without a ban', acked, 1)
 check('creator report takes the normal ban path', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles', scriptless, ack), false)
 local monitorReport = 'Entity created by the txAdmin monitor resource type=2 model=' .. model .. ' netId=4242'
-check('monitor report by the creator bans normally', P.arbitrateEntityCreatorReport(1, 'AntiMonitorInjection', monitorReport, ack), false)
+deleted = {}
 check('monitor report by a migrated-to player is resolved', P.arbitrateEntityCreatorReport(2, 'AntiMonitorInjection', monitorReport, ack), true)
+check('a monitor report by anyone but the creator never deletes', #deleted, 0)
+check('monitor report by the creator bans normally', P.arbitrateEntityCreatorReport(1, 'AntiMonitorInjection', monitorReport, ack), false)
+check('the creator-confirmed monitor entity is deleted by the server', deleted[1], rain)
+-- txAdmin spawns server-side: entityCreating never fires, so there is no record to confirm.
+deleted = {}
+local txAdminCar = spawned(2, vec(502, 0, 0), { netId = 4545 })
+check('a txAdmin server spawn is never banned', P.arbitrateEntityCreatorReport(1, 'AntiMonitorInjection',
+    'Entity created by the txAdmin monitor resource type=2 model=' .. model .. ' netId=4545', ack), true)
+check('a txAdmin server spawn is never deleted', #deleted, 0)
+-- A removed entity forgets its creator, so a reused netId never inherits a player's record.
+local reused = spawned(2, vec(502, 0, 0), { netId = 4646 })
+P.recordEntityCreator(reused, 1, 2)
+P.forgetEntityCreator(reused)
+check('a removed entity leaves no creator for its netId', P.entityCreatorFor(4646, PRIMO), nil)
+check('a reused netId is never banned', P.arbitrateEntityCreatorReport(1, 'AntiMonitorInjection',
+    'Entity created by the txAdmin monitor resource type=2 model=' .. model .. ' netId=4646', ack), true)
 check('unknown netId is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
     'Vehicle without an owning script appeared at the player model=' .. model .. ' netId=77', ack), true)
 check('a never-networked vehicle is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
@@ -2017,6 +2033,16 @@ assert.match(server, /or descentNoClipCandidate or fastRunCandidate or slowNoCli
 assert.match(server, /if not granted and slowNoClipCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'slow-noclip',[\s\S]{0,400}ban\(src, 'AntiSlowNoClip'[\s\S]{0,600}elseif not granted and serverMovementStrikes\[src\] then\s*serverMovementStrikes\[src\]\['slow-noclip'\] = nil/,
   "the slow-noclip flags must be consecutive");
 assert.match(server, /or descentNoClipActive or slowNoClipActive/, "the movement sample must run for slow noclip alone");
+// The client never deletes a monitor-owned vehicle: txAdmin's server-side spawns are attributed to
+// monitor on the client too. Deletion happens only on the server after creator confirmation.
+{
+  const monitorBranch = client.slice(client.indexOf("if firstObservedVehicle and enabled('AntiMonitorInjection')"),
+    client.indexOf("state.magnetoAirborneStreaks = airborneStreaks"));
+  assert.ok(monitorBranch.length > 0, "monitor vehicle branch not found");
+  assert.doesNotMatch(monitorBranch, /deleteVehicle|DeleteEntity|DeleteVehicle/, "the client must never delete a monitor-owned vehicle");
+}
+assert.match(server, /AddEventHandler\('entityRemoved', function\(entity\)\s*if entity and entity ~= 0 then pcall\(WailsSessionSecurityPrivate\.forgetEntityCreator, entity\) end/,
+  "creator records must be dropped when their entity is removed");
 assert.match(server, /local recordCreator = enabled\('AntiSpawnIsolatedVehicles'\) or enabled\('AntiMonitorInjection'\)\s*or enabled\('AntiAttachToPlayer'\)/);
 assert.match(server, /Wait\(serverLaneState\.attachScanMs\)\s*local scanOk, scanError = pcall\(serverLaneState\.scanAttachedToPlayers, GetGameTimer\(\)\)/);
 assert.match(server, /if weaponSpoofActive and not \(judgedOk and spawnerBanned == true\) then\s*pcall\(WailsSessionSecurityPrivate\.judgeWeaponSpoof, src, mismatch, serverOnFoot, serverAlive\)/);

@@ -2011,7 +2011,12 @@ deployed/getestet.
   - **`AntiMonitorInjection`** (Client): Fahrzeug, Ped oder Objekt mit `GetEntityScript == 'monitor'`.
     txAdmin spawnt auf FiveM Fahrzeuge nur serverseitig (`CreateVehicleServerSetter`, der
     Client-Pfad ist RedM-only) und clientseitig nur die drei Wild-Attack-Tiere
-    (`Trusted.TxAdminWildAttackModels`). `monitor` bleibt **uninstrumentiert** (Owner-Sperre
+    (`Trusted.TxAdminWildAttackModels`). **Live bestätigt (2026-09-27):** auch ein serverseitiger
+    txAdmin-Spawn trägt auf dem Client `monitor`. Der Client löscht deshalb nie, er meldet nur. Der
+    Server löscht und bannt ausschließlich, wenn der Ersteller-Record den Melder als den Client
+    bestätigt, der das Entity erzeugt hat; ein txAdmin-Spawn löst `entityCreating` nie aus und hat
+    keinen Record. `entityRemoved` löscht den Record, damit eine wiederverwendete netId nie den
+    Ersteller eines gelöschten Spieler-Entities erbt. `monitor` bleibt **uninstrumentiert** (Owner-Sperre
     2026-09-23) — das hier beobachtet nur von außen.
   - **`AntiCodeInjection`** (`shared.lua`, Client): 19 Spawn-/Kill-Natives (auch per
     `Citizen.InvokeNative`-Hash) werden gewrappt; hat der Lua-Stack keinen Frame aus einer Datei der

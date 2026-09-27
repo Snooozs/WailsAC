@@ -13484,6 +13484,16 @@ function WailsSessionSecurityPrivate.recordEntityCreator(entity, creator, entity
         at = now,
     }
 end
+-- A netId is reused after its entity is gone. Without this a txAdmin server-side spawn (no client
+-- creator, so no record) could inherit the record of a player's deleted entity of the same model.
+function WailsSessionSecurityPrivate.forgetEntityCreator(entity)
+    local store = WailsSessionSecurityPrivate.entityCreators
+    if store.count <= 0 then return end
+    local netOk, netId = pcall(NetworkGetNetworkIdFromEntity, entity)
+    if not netOk or type(netId) ~= 'number' or store.byNetId[netId] == nil then return end
+    store.byNetId[netId] = nil
+    store.count = store.count - 1
+end
 function WailsSessionSecurityPrivate.entityCreatorFor(netId, model)
     local P = WailsSessionSecurityPrivate
     local record = P.entityCreators.byNetId[netId]
@@ -13536,6 +13546,17 @@ function WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detection
         ))
         acknowledge()
         return true
+    end
+    -- The client never deletes a monitor-owned entity (a txAdmin spawn looks the same there). Only
+    -- here, with the reporter confirmed as the client that created it, is it removed.
+    if detectionType == 'AntiMonitorInjection' then
+        local entityOk, entity = pcall(NetworkGetEntityFromNetworkId, netId)
+        if entityOk and type(entity) == 'number' and entity ~= 0 and DoesEntityExist(entity) then
+            local modelOk, liveModel = pcall(GetEntityModel, entity)
+            if modelOk and type(liveModel) == 'number' and liveModel % 4294967296 == model % 4294967296 then
+                pcall(DeleteEntity, entity)
+            end
+        end
     end
     return false
 end
@@ -21816,6 +21837,10 @@ end)
             ))
         end
     end
+
+    AddEventHandler('entityRemoved', function(entity)
+        if entity and entity ~= 0 then pcall(WailsSessionSecurityPrivate.forgetEntityCreator, entity) end
+    end)
 
     AddEventHandler('entityCreating', function(entity)
         if not entity or entity == 0 or not DoesEntityExist(entity) then return end

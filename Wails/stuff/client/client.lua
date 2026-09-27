@@ -18132,11 +18132,12 @@ end)
                                         end
                                     end
                                 end
-                                -- txAdmin (monitor) spawns vehicles only server-side on FiveM
-                                -- (CreateVehicleServerSetter); its client CreateVehicle path is
-                                -- RedM-only. A vehicle whose owning script is monitor is code a menu
-                                -- injected there - the Macho menus' favourite target. The server bans
-                                -- only the creator it recorded, never a player it migrated to.
+                                -- A vehicle whose owning script is monitor is either txAdmin's own
+                                -- server-side spawn (CreateVehicleServerSetter, which the client also
+                                -- attributes to monitor) or code a menu injected there. The client
+                                -- cannot tell them apart and never deletes: the server decides, and
+                                -- deletes and bans only when the reporter itself created the entity
+                                -- client-side. A txAdmin spawn has no client creator on record.
                                 if firstObservedVehicle and enabled('AntiMonitorInjection')
                                     and native('GetEntityScript', nil, vehicle) == 'monitor'
                                 then
@@ -18144,7 +18145,6 @@ end)
                                     local netOk, netId = Trusted.pcall(
                                         privatePinnedNative('NetworkGetNetworkIdFromEntity'), vehicle
                                     )
-                                    if owner == playerId then deleteVehicle(vehicle) end
                                     report('AntiMonitorInjection', Trusted.string.format(
                                         'Entity created by the txAdmin monitor resource type=2 model=%s netId=%s',
                                         Trusted.tostring(model),
