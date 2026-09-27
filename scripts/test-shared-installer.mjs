@@ -1108,7 +1108,13 @@ const injectionGuardResults = runLuaVector(`
   exports = { Wails = {} }
   function exports.Wails:IsInstalledEventIgnored() return false end
   function exports.Wails:RegisterInstalledEventBridge() return function() return true end end
-  function exports.Wails:ObserveInstalledAction() return true end
+  local observedWeapons = {}
+  function exports.Wails:ObserveInstalledAction(nativeName, detail, unmanaged)
+    if nativeName == 'GiveWeaponToPed' then observedWeapons[#observedWeapons + 1] = tostring(unmanaged) end
+    return true
+  end
+  function PlayerPedId() return 5 end
+  function GiveWeaponToPed() return true end
   local events = {}
   function exports.Wails:ReportInstalledInjection(nativeName, eventName)
     reports[#reports + 1] = nativeName
@@ -1139,15 +1145,20 @@ const injectionGuardResults = runLuaVector(`
   local eventsAfterOwn = #events
   load("TriggerServerEvent('esx_society:withdrawMoney', 'police', 50000)", "?[")()
   load("TriggerServerEvent('esx_society:withdrawMoney', 'police', 50000)", "?[")()
+  local lastReport = reports[#reports]
+  load("return function() GiveWeaponToPed(5, 453432689, 250, false, true) end", "@@managed_resource/client/loadout.lua")()()
+  clock = clock + 6000
+  load("GiveWeaponToPed(5, 2210333304, 250, false, true)", "?[")()
   return injectedBeforeReady, reportsBeforeReady, ownVehicle, ownNative, reportsAfterOwn,
     injectedVehicle, injectedNative, reportsWithinThrottle, #reports, reports[1], reports[2], reports[3], unrelated,
-    eventsAfterOwn, #events, events[1], reports[#reports]
-`, 17);
+    eventsAfterOwn, #events, events[1], lastReport,
+    #observedWeapons .. ':' .. tostring(observedWeapons[1]) .. ':' .. tostring(observedWeapons[2])
+`, 18);
 assert.deepEqual(injectionGuardResults, [
   77, 0, 77, "native", 0,
-  77, "native", 2, 4, "CreateVehicle", "AddExplosion", "ShootSingleBulletBetweenCoords", "native",
-  0, 1, "esx_society:withdrawMoney", "TriggerServerEvent",
-], "injected callers are reported once per native/event per 5s, the resource's own files never, results pass through");
+  77, "native", 2, 5, "CreateVehicle", "AddExplosion", "ShootSingleBulletBetweenCoords", "native",
+  0, 1, "esx_society:withdrawMoney", "TriggerServerEvent", "2:nil:true",
+], "injected callers are reported once per native/event per 5s and flag their weapon gives, the resource's own files never");
 
 const luaLateResourceStartResults = runLuaVector(`
   local sent, bridgeRequests, deferredThread = 0, 0, nil

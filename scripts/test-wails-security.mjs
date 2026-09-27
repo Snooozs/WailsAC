@@ -9801,9 +9801,13 @@ assert.doesNotMatch(
 );
 const serverMovementMirror = blockBetween(
   server,
-  "if sampleMovement\n                            and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive)\n                        then",
+  "if sampleMovement\n                            and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive\n                                or descentNoClipActive)\n                        then",
   "local function foreignPlayerPed(sender, networkId)",
 );
+// AntiNoClipDescent judges only the inconclusive descent (an observed fall velocity is gravity), on
+// three consecutive samples, under its own switch and report type.
+assert.match(serverMovementMirror, /local descentNoClipCandidate = descentNoClipActive and noClipStableOnFoot\s*and descentVelocityInconclusive/);
+assert.match(serverMovementMirror, /strikeState\(serverMovementStrikes, src, 'noclip-descent', 3, 10000\)[\s\S]{0,300}ban\(src, 'AntiNoClipDescent'[\s\S]{0,300}serverMovementStrikes\[src\]\['noclip-descent'\] = nil/);
 assert.match(
   serverMovementMirror,
   /local replicatedSpeed = math\.max\([\s\S]*previous\.speed[\s\S]*current\.speed[\s\S]*\)/,
@@ -17576,7 +17580,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 115, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 119, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,

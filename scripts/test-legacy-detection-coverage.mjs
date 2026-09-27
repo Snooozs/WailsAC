@@ -701,6 +701,13 @@ assert.match(server, /AntiFrozenNoClip = \{ movement = true \}/);
   assert.match(sharedLua, /if originalType\(caller\) ~= 'table' and reportInjectedServerEvent then\s*reportInjectedServerEvent\('TriggerServerEvent', eventName\)/);
 }
 
+// A weapon handed over by injected code must not mint an attribution while AntiCodeInjection is on.
+{
+  const observe = client.slice(client.indexOf("'ObserveInstalledAction', function(nativeName, detail, unmanaged)")).slice(0, 1600);
+  assert.match(observe, /unmanaged == true and \(nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed'\)\s*and Trusted\.type\(trustedIsEnabled\) == 'function' and trustedIsEnabled\('AntiCodeInjection'\)\s*then\s*return false/);
+  assert.match(sharedLua, /originalExports\.Wails:ObserveInstalledAction\(nativeName, detail ~= nil and detail or target, unmanaged\)/);
+}
+
 // Invisible banned players sitting in a character creator. The only escape it had was the
 // `appearance` action grant, which lasts 3000ms, while a creator screen lasts minutes - so the
 // first sample survived and the second one ten seconds later enforced.

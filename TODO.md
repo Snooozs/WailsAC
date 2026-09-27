@@ -303,6 +303,17 @@
       rpemotes-Emote mit Partikeln -> kein Ban; `lib:progressProps` mit 600 Props -> Ban, Wert weg.
       (4) Server-Events: 10 Minuten normal spielen mit ESX/QB -> keine `triggered server event`-Reports.
 
+- [ ] **Macho-Lanes Runde 3 live verifizieren (Stand 2026-09-27).** Alle Schalter aus.
+      (1) `AntiRemoteVehicleControl`: Resmon mit an/aus auf einem vollen Server (Scan jede Sekunde über
+      alle Fahrzeuge); NPC-Taxi-/Abschlepp-/Autopilot-Scripts, Cargobob, Anhänger -> nichts gelöscht;
+      Menü „Ram Player“ -> Auto weg, 2. Mal Ban. (2) `AntiRemoteDetonation`: Sticky werfen, 200 m
+      weglaufen, zünden -> kein Report; Sticky an ein fahrendes Auto -> dokumentierte Grenze, prüfen wie
+      oft das im Alltag passiert; Heist-Scripts mit `AddExplosion` -> kein Report. (3)
+      `AntiFrameworkSpawnAbuse`: ESX- und QB-Garagen, Job-Fahrzeuge in der Ferne -> kein Ban; Menü
+      „Spawn On Players (Server)“ auf nicht instrumentiertem Framework -> Ban. (4) `AntiNoClipDescent`:
+      Fallschirm, Sturz vom Dach, Heli-Absprung, Wasser, Treppen herunterrollen -> kein Ban; Menü-Noclip
+      nach unten -> Ban. (5) Mit `AntiCodeInjection` an: ESX/QB-Loadout bekommt weiterhin Freigaben.
+
 ## Claudes Ideen
 
 Vorschläge, nicht beschlossen. Alles hier ist Detection-Logik im Sinne von Regel Nr. 2 (AGENTS.md):

@@ -184,7 +184,8 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
-      "AntiStateBagCrash",
+      "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse",
+      "AntiNoClipDescent",
     ],
   },
   {
@@ -444,6 +445,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
   "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
   "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiStateBagCrash",
+  "AntiRemoteVehicleControl", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
 ]);
 
 function detectionWarning(key: string) {
@@ -489,6 +491,18 @@ function optionDescription(key: string) {
   }
   if (key === "AntiStateBagCrash") {
     return "Detects oversized replicated state bags a player writes to crash nearby players (progress props, attach objects, emote particles). The value is cleared before the ban.";
+  }
+  if (key === "AntiRemoteVehicleControl") {
+    return "Detects \"ram player\": an empty vehicle controlled by a player far away, driven at someone else. The vehicle is deleted at once; the second one bans.";
+  }
+  if (key === "AntiRemoteDetonation") {
+    return "Detects grenades, sticky bombs, molotovs and mines exploding next to a player, set off by someone far away who never threw one there. A sticky bomb stuck to a car that then drove off can trip it.";
+  }
+  if (key === "AntiFrameworkSpawnAbuse") {
+    return "Detects abuse of the ESX and QBCore vehicle spawn callbacks to drop vehicles on other players from far away.";
+  }
+  if (key === "AntiNoClipDescent") {
+    return "Detects noclip flying downwards: three descents in a row without the fall speed gravity would produce.";
   }
   if (key === "AntiRemoteExplosions") {
     return "Detects explosions set off next to players from far away.";

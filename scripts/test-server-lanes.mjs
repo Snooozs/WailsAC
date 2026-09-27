@@ -35,6 +35,8 @@ const warpBlock = between("                                -- Warp into a vehicl
 const explosionBlock = between("        -- An explosion of a type with no legitimate remote cause", "        if spawnExplosionActive", "explosion lane");
 const remoteKillJudge = between("    function serverLaneState.judgeRemoteKill(", "    AddEventHandler('weaponDamageEvent'", "remote kill judge");
 const remoteSpawnJudge = between("    function serverLaneState.judgeRemoteSpawn(", "    -- Sampled once per movement tick.", "remote spawn judge");
+const detonationBlock = between("    function serverLaneState.recordProjectileLaunch(sender)", "    AddEventHandler('explosionEvent'", "detonation and framework lanes");
+const ramScan = between("    function serverLaneState.scanRemoteVehicleControl(now)", "    CreateThread(function()\n        while true do\n            Wait(1000)\n            local scanOk", "ram scan");
 const creatorArbitration = between("WailsSessionSecurityPrivate.entityCreatorLimits = {", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "creator arbitration");
 
 const program = `
@@ -206,6 +208,19 @@ function NetworkGetNetworkIdFromEntity(e) return entities[e] and entities[e].net
 ${remoteKillJudge}
 ${remoteSpawnJudge}
 ${creatorArbitration}
+function RegisterNetEvent() end
+function GetAllVehicles()
+    local list = {}
+    for handle, e in pairs(entities) do if e.type == 2 then list[#list + 1] = handle end end
+    table.sort(list)
+    return list
+end
+function GetEntitySpeed(e) return entities[e] and entities[e].speed or 0.0 end
+deleted = {}
+function DeleteEntity(e) deleted[#deleted + 1] = e entities[e] = nil end
+function vehicleHasAnyOccupant(v) return (entities[v] and entities[v].driver or 0) ~= 0 end
+${detonationBlock}
+${ramScan}
 Wails = { RuntimeSettings = {} }
 serverMovementStrikes, witnesses = {}, 0
 function WailsSessionSecurityPrivate.consumeClientMovementWitness()
@@ -1410,6 +1425,135 @@ enabledSet.AntiStateBagCrash = false
 serverLaneState.syncStateBagWatch()
 check('handler removed when switched off', removedHandlers, 1)
 check('cookie cleared', serverLaneState.stateBagCookie, nil)
+
+-- ---- AntiRemoteDetonation (sticky/grenade/molotov at a victim) ----
+local function detonationWorld()
+    reset()
+    enabledSet.AntiRemoteDetonation = true
+    player(1, 101, { netId = 1001, pos = vec(0, 0, 0) })
+    player(2, 102, { netId = 1002, pos = vec(500, 0, 0) })
+    serverLaneState.projectileLaunches = {}
+end
+local function boom(fields)
+    local data = { posX = 502, posY = 0, posZ = 0 }
+    for key, value in pairs(fields or {}) do data[key] = value end
+    return serverLaneState.judgeRemoteDetonation(1, data.type or 2, data)
+end
+detonationWorld()
+check('sticky at a victim from afar is cancelled', boom(), true)
+check('first remote detonation does not ban', #bans, 0)
+boom({ type = 0 })
+check('second remote detonation bans', bans[1] and bans[1].detection, 'AntiRemoteDetonation')
+detonationWorld()
+entities[101].pos = vec(470, 0, 0)
+serverLaneState.recordProjectileLaunch(1)
+entities[101].pos = vec(0, 0, 0)
+for _ = 1, 3 do boom() end
+check('a sticky thrown there and detonated from afar is legitimate', cancelled + #bans, 0)
+detonationWorld()
+check('no player next to it is never judged', boom({ posX = 600 }), false)
+entities[101].pos = vec(450, 0, 0)
+check('a sender close by is never judged', boom(), false)
+detonationWorld()
+grants.entity = true
+check('a server entity grant exempts', boom(), false)
+detonationWorld()
+entities[101].pos = vec(470, 0, 0)
+serverLaneState.recordProjectileLaunch(1)
+entities[101].pos = vec(0, 0, 0)
+clock = clock + serverLaneState.detonationLaunchTtlMs + 1
+check('an expired launch no longer counts', boom(), true)
+
+-- ---- AntiFrameworkSpawnAbuse (esx:spawnVehicle / QBCore spawn callbacks) ----
+local function frameworkWorld()
+    reset()
+    enabledSet.AntiFrameworkSpawnAbuse = true
+    serverLaneState.frameworkSpawnLastStrike = {}
+    player(1, 101, { netId = 1001, pos = vec(0, 0, 0) })
+    player(2, 102, { netId = 1002, pos = vec(500, 0, 0) })
+end
+local function qbSpawn(coords)
+    source = 1
+    handlers['QBCore:Server:TriggerCallback']('QBCore:Server:CreateVehicle', 'insurgent', coords, false)
+end
+frameworkWorld()
+qbSpawn(vec(500, 1, 2.5))
+check('one abusive burst does not ban', #bans, 0)
+clock = clock + 5000
+handlers['__xLib_cb_esx:spawnVehicle']('es_extended', 7, { model = 1, coords = vec(501, 0, 2.5) })
+clock = clock + 5000
+source = 1
+handlers['esx:triggerServerCallback']('esx:spawnVehicle', 3, 'x', { coords = vec(499, 0, 2.5) })
+check('three separate bursts across all transports ban', bans[1] and bans[1].detection, 'AntiFrameworkSpawnAbuse')
+frameworkWorld()
+for _ = 1, 10 do qbSpawn(vec(500, 1, 2.5)) end
+check('one burst of many spawns is one strike', #bans, 0)
+frameworkWorld()
+entities[102].pos = vec(6, 0, 0)
+for _ = 1, 4 do clock = clock + 5000 qbSpawn(vec(3, 0, 0)) end
+check('a spawn next to the requester is never judged, even with someone beside it', #bans, 0)
+entities[102].pos = vec(500, 0, 0)
+for _ = 1, 4 do clock = clock + 5000 qbSpawn(vec(900, 0, 0)) end
+check('a far spawn with nobody next to it is never judged', #bans, 0)
+source = 1
+handlers['QBCore:Server:TriggerCallback']('QBCore:Server:CreateVehicle', 'insurgent', 42, false)
+handlers['__xLib_cb_esx:spawnVehicle']('es_extended', 7, { coords = 'x' })
+handlers['QBCore:Server:TriggerCallback']('QBCore:HasItem', vec(500, 0, 0))
+check('malformed or unrelated callbacks are ignored', #bans, 0)
+enabledSet.AntiFrameworkSpawnAbuse = false
+for _ = 1, 4 do clock = clock + 5000 qbSpawn(vec(500, 1, 2.5)) end
+check('switch off never judges', #bans, 0)
+
+-- ---- AntiRemoteVehicleControl (Ram Player: hijacked car, migration off) ----
+local function ramWorld()
+    reset()
+    enabledSet.AntiRemoteVehicleControl = true
+    deleted = {}
+    serverLaneState.remoteVehicleLast, serverLaneState.remoteVehicleStruck = {}, {}
+    player(1, 101, { netId = 1001, pos = vec(0, 0, 0) })
+    player(2, 102, { netId = 1002, pos = vec(500, 0, 0) })
+end
+ramWorld()
+ped(700, { type = 2, pos = vec(505, 0, 0), owner = 1, speed = 20.0 })
+serverLaneState.scanRemoteVehicleControl(clock)
+check('a far-owned empty car racing at a player is deleted', deleted[1], 700)
+check('the first one does not ban', #bans, 0)
+ped(701, { type = 2, pos = vec(505, 2, 0), owner = 1, speed = 20.0 })
+serverLaneState.scanRemoteVehicleControl(clock)
+check('the second one bans the owner', bans[1] and bans[1].src, 1)
+check('ram ban type', bans[1] and bans[1].detection, 'AntiRemoteVehicleControl')
+ramWorld()
+local realDelete = DeleteEntity
+DeleteEntity = function(e) deleted[#deleted + 1] = e end
+ped(710, { type = 2, pos = vec(505, 0, 0), owner = 1, speed = 20.0 })
+for _ = 1, 3 do serverLaneState.scanRemoteVehicleControl(clock) end
+DeleteEntity = realDelete
+check('a car whose deletion lags is struck once, not once per scan', #bans, 0)
+ramWorld()
+ped(702, { type = 2, pos = vec(20, 0, 0), owner = 1, speed = 0.0 })
+serverLaneState.scanRemoteVehicleControl(clock)
+entities[702].pos = vec(505, 0, 0)
+serverLaneState.scanRemoteVehicleControl(clock)
+check('a car that jumped next to a player counts even standing still', deleted[1], 702)
+ramWorld()
+ped(703, { type = 2, pos = vec(505, 0, 0), owner = 1, speed = 20.0, driver = 999 })
+ped(704, { type = 2, pos = vec(505, 0, 0), owner = 1, speed = 20.0, attachedTo = 5 })
+ped(705, { type = 2, pos = vec(505, 0, 0), owner = 2, speed = 20.0 })
+ped(706, { type = 2, pos = vec(505, 0, 0), owner = 1, speed = 1.0 })
+ped(707, { type = 2, pos = vec(900, 0, 0), owner = 1, speed = 20.0 })
+serverLaneState.scanRemoteVehicleControl(clock)
+serverLaneState.scanRemoteVehicleControl(clock)
+check('occupied, towed, locally owned, parked and lonely cars are never touched', #deleted + #bans, 0)
+ramWorld()
+grants.entity = true
+ped(708, { type = 2, pos = vec(505, 0, 0), owner = 1, speed = 20.0 })
+serverLaneState.scanRemoteVehicleControl(clock)
+check('a server entity grant exempts', #deleted, 0)
+ramWorld()
+enabledSet.AntiRemoteVehicleControl = false
+ped(709, { type = 2, pos = vec(505, 0, 0), owner = 1, speed = 20.0 })
+serverLaneState.scanRemoteVehicleControl(clock)
+check('switch off never scans', #deleted, 0)
 
 return cases
 `;

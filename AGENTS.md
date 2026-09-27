@@ -2045,6 +2045,31 @@ deployed/getestet.
   - **`AntiCodeInjection` meldet jetzt auch Server-Events**: `shared.lua` verwirft
     `TriggerServerEvent` ohne verwalteten Aufrufer ohnehin (`authorizeInstalledServerEvent`), meldet
     ihn jetzt aber mit Eventnamen (≤ 96 Zeichen, 5 s Drossel pro Event, Tabelle auf 256 begrenzt).
+- **Macho-Menü-Lanes, Runde 3 (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, alle
+  vier Schalter aus; nie auf einem FXServer gelaufen).**
+  - **`AntiRemoteVehicleControl`** (Server, Scan jede Sekunde über `GetAllVehicles`, nur wenn an):
+    „Ram Player“ kapert ein vorhandenes Auto, schaltet die Migration ab, setzt es vors Opfer und
+    schiebt es. Leeres, nicht angehängtes Fahrzeug, dessen Owner > 150 m weg ist, ≤ 12 m neben einem
+    anderen Spieler und ≥ 8 m/s schnell oder > 60 m gesprungen -> `DeleteEntity`, ein Strike pro
+    Fahrzeug, 2 in 60 s -> Ban. Server-`entity`-Grant nimmt aus.
+  - **`AntiRemoteDetonation`** (Server): `startProjectileEvent` speichert die OneSync-Position des
+    Werfers (32 pro Spieler, 60 min). Eine Explosion der Typen Granate, Sticky, Molotov,
+    Programmable AR, Proximity Mine, Pipe Bomb (0/2/3/25/40/43) ≤ 8 m neben einem Spieler, Auslöser
+    > 150 m weg und nie ≤ 80 m davon geworfen -> Cancel, 2 in 60 s -> Ban. Bekannte Grenze: Sticky an
+    einem Auto, das weggefahren ist.
+  - **`AntiFrameworkSpawnAbuse`** (Server): ESX (`__xLib_cb_esx:spawnVehicle`, altes
+    `esx:triggerServerCallback`) und QBCore (`QBCore:Server:TriggerCallback` mit `SpawnVehicle`/
+    `CreateVehicle`) spawnen an Client-Koordinaten ohne Prüfung. Wails hört auf die Klartext-
+    Transporte mit: Koordinaten > 150 m vom Anfragenden, neben einem anderen Spieler -> ein Strike pro
+    3-s-Burst, 3 in 60 s -> Ban. Bei instrumentiertem Framework kommen legitime Aufrufe tokenisiert an;
+    injizierte werden dort schon von `AntiCodeInjection` gemeldet.
+  - **`AntiNoClipDescent`** (Server, `sampleMovement`): nur der Sinkflug ohne Fallgeschwindigkeit
+    (`descentVelocityInconclusive`, Speed beider Samples < 1,5, Rate > 8 m/s), 3 Samples in Folge
+    (Strike-Reset bei jedem anderen Sample) -> Ban. Eine beobachtete Fallgeschwindigkeit bleibt
+    Schwerkraft; die NoClip-Regel löscht ihre Vertikal-Strikes weiterhin bei jedem Abstieg.
+  - **Waffen-Freigaben aus injiziertem Code:** `shared.lua` markiert `GiveWeaponToPed`/
+    `GiveDelayedWeaponToPed` ohne verwalteten Aufrufer (`unmanaged`); `ObserveInstalledAction`
+    verwirft sie, solange `AntiCodeInjection` an ist. Kein eigener Schalter.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

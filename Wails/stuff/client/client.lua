@@ -9432,13 +9432,21 @@ if Trusted.registerInstalledActionExport then
         return bridge
     end)
 
-    Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail)
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail, unmanaged)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         local action = Trusted.type(nativeName) == 'string'
             and Trusted.installedActionNativeCategories[nativeName] or nil
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
             or Trusted.type(nativeName) ~= 'string'
             or Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true
+        then
+            return false
+        end
+        -- shared.lua flags a weapon given by injected code (no frame of the resource's own files).
+        -- Such a call would otherwise mint a weapon attribution for the menu's weapon; tied to
+        -- AntiCodeInjection, whose switch already accepts the chunk-name false-positive risk.
+        if unmanaged == true and (nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed')
+            and Trusted.type(trustedIsEnabled) == 'function' and trustedIsEnabled('AntiCodeInjection')
         then
             return false
         end

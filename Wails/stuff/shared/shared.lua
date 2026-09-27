@@ -1470,8 +1470,17 @@ local function observe(action, nativeName, target, detail)
         end)
         return
     end
+    -- A weapon handed over by code with no frame of this resource's files (injected code) is
+    -- flagged; Wails refuses to attribute it while AntiCodeInjection is on.
+    local unmanaged = nil
+    if (nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed')
+        and originalType(clientManagedCallerInfo) == 'function'
+    then
+        local callerOk, caller = originalPcall(clientManagedCallerInfo)
+        unmanaged = callerOk and originalType(caller) ~= 'table' or nil
+    end
     pcall(function()
-        originalExports.Wails:ObserveInstalledAction(nativeName, detail ~= nil and detail or target)
+        originalExports.Wails:ObserveInstalledAction(nativeName, detail ~= nil and detail or target, unmanaged)
     end)
 end
 

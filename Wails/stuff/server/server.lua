@@ -17545,6 +17545,35 @@ end)
         stateBagTightLimits = { topEntries = 10, nodes = 64, depth = 4, stringBytes = 8192 },
         stateBagLooseLimits = { topEntries = 2048, nodes = 16384, depth = 12, stringBytes = 262144 },
         stateBagCookie = nil,
+        -- AntiRemoteDetonation: hand-thrown/placed explosives (grenade, sticky, molotov, programmable
+        -- AR, proximity mine, pipe bomb) only explode where their thrower once stood within throwing
+        -- range. Launch positions are the thrower's OneSync position at startProjectileEvent.
+        detonationTypes = { [0] = true, [2] = true, [3] = true, [25] = true, [40] = true, [43] = true },
+        detonationSenderDistance = 150.0,
+        detonationVictimRadius = 8.0,
+        detonationLaunchRadius = 80.0,
+        detonationLaunchTtlMs = 3600000,
+        detonationLaunchLimit = 32,
+        detonationStrikes = 2,
+        detonationWindowMs = 60000,
+        projectileLaunches = {},
+        -- AntiRemoteVehicleControl (Ram Player): an empty vehicle that stays with a far-away owner
+        -- (menus switch migration off) and moves fast or jumps next to another player.
+        remoteVehicleOwnerDistance = 150.0,
+        remoteVehicleVictimRadius = 12.0,
+        remoteVehicleSpeed = 8.0,
+        remoteVehicleJump = 60.0,
+        remoteVehicleStrikes = 2,
+        remoteVehicleWindowMs = 60000,
+        remoteVehicleLast = {},
+        remoteVehicleStruck = {},
+        -- AntiFrameworkSpawnAbuse: ESX's esx:spawnVehicle and QBCore's Spawn/CreateVehicle
+        -- callbacks spawn at whatever coordinates the client sends.
+        frameworkSpawnDistance = 150.0,
+        frameworkSpawnStrikes = 3,
+        frameworkSpawnWindowMs = 60000,
+        frameworkSpawnBurstMs = 3000,
+        frameworkSpawnLastStrike = {},
         vehicleWeaponNames = {
             'VEHICLE_WEAPON_ROTORS', 'VEHICLE_WEAPON_TANK', 'VEHICLE_WEAPON_SPACE_ROCKET',
             'VEHICLE_WEAPON_PLANE_ROCKET', 'VEHICLE_WEAPON_PLAYER_LASER', 'VEHICLE_WEAPON_PLAYER_BULLET',
@@ -18565,6 +18594,8 @@ end)
         serverLaneState.killCamera[src] = nil
         serverLaneState.remoteSpawnPending[src] = nil
         serverLaneState.remoteSpawnLastStrike[src] = nil
+        serverLaneState.projectileLaunches[src] = nil
+        serverLaneState.frameworkSpawnLastStrike[src] = nil
         serverLaneState.skipJudged[src] = nil
         serverLaneState.vehicleHits[src] = nil
         spoofedBulletChallengeSequences[src] = nil
@@ -19258,8 +19289,10 @@ end)
                         -- health-telemetry-divergence check below; it does not otherwise
                         -- participate in this block's existing Teleport/SpeedHack/NoClip candidates.
                         local healthTelemetryActive = activeFor(src, 'AntiInfiniteRefill', now)
+                        local descentNoClipActive = activeFor(src, 'AntiNoClipDescent', now)
                         if sampleMovement
-                            and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive)
+                            and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive
+                                or descentNoClipActive)
                         then
                             local current = readTrustedPlayerState(src)
                             local previous = trustedMovement[src]
@@ -19492,8 +19525,20 @@ end)
                                     and type(current.speed) == 'number'
                                     and distance > 10 and movementRate > 12 and current.speed < 1.5
                                     and math.abs(dz) <= 1.5
+                                -- AntiNoClipDescent. The descent is excluded above because a fall's
+                                -- velocity can lag behind its coordinates. It cannot lag for three
+                                -- samples in a row: gravity has the ped past 1.5m/s within the first
+                                -- one. Only the inconclusive descent is judged here - an observed
+                                -- fall velocity is gravity - and the strike series resets on any
+                                -- sample that is not one, so the three must be consecutive.
+                                local descentNoClipCandidate = descentNoClipActive and noClipStableOnFoot
+                                    and descentVelocityInconclusive
+                                    and type(current.speed) == 'number' and current.speed < 1.5
+                                    and type(previous.speed) == 'number' and math.abs(previous.speed) < 1.5
+                                    and movementRate > 8
                                 local movementCandidate = teleportCandidate or speedCandidate
                                     or verticalNoClipCandidate or horizontalNoClipCandidate
+                                    or descentNoClipCandidate
                                 -- Grants are one-shot capabilities for an actual protected action.
                                 -- Do not consume one on a baseline or clean sample before the
                                 -- framework's delayed client teleport has replicated to OneSync.
@@ -19540,6 +19585,14 @@ end)
                                     end
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src].noclip = nil
+                                end
+                                if not granted and descentNoClipCandidate then
+                                    local confirmed = strikeState(serverMovementStrikes, src, 'noclip-descent', 3, 10000)
+                                    if confirmed then
+                                        ban(src, 'AntiNoClipDescent', ('Server confirmed three consecutive descents without fall velocity (%.2fm/s)'):format(movementRate))
+                                    end
+                                elseif not granted and serverMovementStrikes[src] then
+                                    serverMovementStrikes[src]['noclip-descent'] = nil
                                 end
                                 -- A horizontal toggle-and-restore path can keep dz close to zero.
                                 -- Repeated large coordinate deltas with nearly stationary replicated
@@ -19823,6 +19876,7 @@ end)
     AddEventHandler('startProjectileEvent', function(sender, data)
         sender = validPlayer(sender)
         if not sender or type(data) ~= 'table' then return end
+        if enabled('AntiRemoteDetonation') then serverLaneState.recordProjectileLaunch(sender) end
         local projectileWhitelistActive = activeFor(sender, 'ProjectileWhitelist')
         local projectileLimiterActive = activeFor(sender, 'ProjectileLimiter')
         -- Hung on AntiSpoofedBullets rather than a new switch: this is the same judgment that
@@ -19942,6 +19996,154 @@ end)
         end
     end)
 
+    function serverLaneState.recordProjectileLaunch(sender)
+        local lane = serverLaneState
+        local ped = GetPlayerPed(sender)
+        if not ped or ped == 0 then return end
+        local coordsOk, coords = pcall(GetEntityCoords, ped)
+        if not coordsOk or not coords then return end
+        local launches = lane.projectileLaunches[sender]
+        local epoch = WailsSessionSecurityPrivate.connectionEpochs[sender]
+        if type(launches) ~= 'table' or launches.epoch ~= epoch then
+            launches = { epoch = epoch, next = 1 }
+            lane.projectileLaunches[sender] = launches
+        end
+        launches[launches.next] = { pos = vector3(coords.x, coords.y, coords.z), at = GetGameTimer() }
+        launches.next = launches.next % lane.detonationLaunchLimit + 1
+    end
+
+    -- A thrown or placed explosive next to another player, set off by a sender far away who never
+    -- stood within throwing range of it. Returns true when the event was cancelled.
+    function serverLaneState.judgeRemoteDetonation(sender, explosionType, data)
+        local lane = serverLaneState
+        local px, py, pz = tonumber(data.posX), tonumber(data.posY), tonumber(data.posZ)
+        if not px or not py or not pz or (math.abs(px) <= 1.0 and math.abs(py) <= 1.0) then return false end
+        if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') == true then return false end
+        local senderPed = GetPlayerPed(sender)
+        if not senderPed or senderPed == 0 then return false end
+        local explosion = vector3(px, py, pz)
+        local senderOk, senderCoords = pcall(GetEntityCoords, senderPed)
+        if not senderOk or not senderCoords then return false end
+        local senderDistance = #(senderCoords - explosion)
+        if senderDistance <= lane.detonationSenderDistance then return false end
+        local victim = nil
+        for _, playerId in ipairs(GetPlayers()) do
+            local other = tonumber(playerId)
+            local otherPed = other and other ~= sender and GetPlayerPed(other) or 0
+            if otherPed and otherPed ~= 0 then
+                local otherOk, otherCoords = pcall(GetEntityCoords, otherPed)
+                if otherOk and otherCoords and #(otherCoords - explosion) <= lane.detonationVictimRadius then
+                    victim = other
+                    break
+                end
+            end
+        end
+        if not victim then return false end
+        local launches = lane.projectileLaunches[sender]
+        local now = GetGameTimer()
+        if type(launches) == 'table' and launches.epoch == WailsSessionSecurityPrivate.connectionEpochs[sender] then
+            for index = 1, lane.detonationLaunchLimit do
+                local launch = launches[index]
+                if launch and WailsSessionSecurityPrivate.timerElapsed(now, launch.at) <= lane.detonationLaunchTtlMs
+                    and #(launch.pos - explosion) <= lane.detonationLaunchRadius
+                then
+                    return false
+                end
+            end
+        end
+        CancelEvent()
+        local confirmed, count = strikeState(
+            foreignEntityEventStrikes, sender, 'remote-detonation', lane.detonationStrikes, lane.detonationWindowMs
+        )
+        logPlayerDev(sender, ('explosion type %d next to player %d, %.0fm away, nothing thrown there %d/%d'):format(
+            explosionType, victim, senderDistance, count, lane.detonationStrikes
+        ))
+        if confirmed then
+            ban(sender, 'AntiRemoteDetonation', ('Set off explosion type %d next to player %d from %.0fm without having thrown it there, %d times'):format(
+                explosionType, victim, senderDistance, count
+            ))
+        end
+        return true
+    end
+
+    -- AntiFrameworkSpawnAbuse, fed by the callback transports below.
+    function serverLaneState.judgeFrameworkSpawn(src, coords, callbackName)
+        local lane = serverLaneState
+        local coordsType = type(coords)
+        if coordsType ~= 'table' and coordsType ~= 'vector3' and coordsType ~= 'vector4' then return end
+        src = validPlayer(src)
+        if not src or not activeFor(src, 'AntiFrameworkSpawnAbuse') then return end
+        local cx = coords ~= nil and tonumber(coords.x) or nil
+        local cy = coords ~= nil and tonumber(coords.y) or nil
+        local cz = coords ~= nil and tonumber(coords.z) or nil
+        if not cx or not cy or not cz then return end
+        local ped = GetPlayerPed(src)
+        if not ped or ped == 0 then return end
+        local pedOk, pedCoords = pcall(GetEntityCoords, ped)
+        if not pedOk or not pedCoords then return end
+        local target = vector3(cx, cy, cz)
+        local requesterDistance = #(pedCoords - target)
+        if requesterDistance <= lane.frameworkSpawnDistance then return end
+        local victim = nil
+        local radiusSquared = lane.remoteSpawnVictimRadius * lane.remoteSpawnVictimRadius
+        for _, playerId in ipairs(GetPlayers()) do
+            local other = tonumber(playerId)
+            local otherPed = other and other ~= src and GetPlayerPed(other) or 0
+            if otherPed and otherPed ~= 0 then
+                local otherOk, otherCoords = pcall(GetEntityCoords, otherPed)
+                if otherOk and otherCoords then
+                    local dx, dy, dz = cx - otherCoords.x, cy - otherCoords.y, cz - otherCoords.z
+                    if dx * dx + dy * dy <= radiusSquared
+                        and dz >= -lane.remoteSpawnVictimBelow and dz <= lane.remoteSpawnVictimAbove
+                    then
+                        victim = other
+                        break
+                    end
+                end
+            end
+        end
+        if not victim then return end
+        logPlayerDev(src, ('%s spawn requested next to player %d, %.0fm from the requester'):format(
+            tostring(callbackName), victim, requesterDistance
+        ))
+        local now = GetGameTimer()
+        local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+        local last = lane.frameworkSpawnLastStrike[src]
+        if last and last.epoch == epoch
+            and WailsSessionSecurityPrivate.timerElapsed(now, last.at) < lane.frameworkSpawnBurstMs
+        then
+            return
+        end
+        lane.frameworkSpawnLastStrike[src] = { at = now, epoch = epoch }
+        local confirmed, count = strikeState(
+            foreignEntityEventStrikes, src, 'framework-spawn', lane.frameworkSpawnStrikes, lane.frameworkSpawnWindowMs
+        )
+        if confirmed then
+            ban(src, 'AntiFrameworkSpawnAbuse', ('Requested %s vehicles next to other players from %.0fm away in %d separate bursts'):format(
+                tostring(callbackName), requesterDistance, count
+            ))
+        end
+    end
+
+    -- The transports as the frameworks ship them. An instrumented framework sends tokenized names,
+    -- so these plain handlers see an unprotected framework's traffic, or a raw send around it.
+    RegisterNetEvent('QBCore:Server:TriggerCallback')
+    AddEventHandler('QBCore:Server:TriggerCallback', function(name, _, coords)
+        if name ~= 'QBCore:Server:SpawnVehicle' and name ~= 'QBCore:Server:CreateVehicle' then return end
+        if type(coords) ~= 'table' and type(coords) ~= 'vector3' and type(coords) ~= 'vector4' then return end
+        serverLaneState.judgeFrameworkSpawn(source, coords, name)
+    end)
+    RegisterNetEvent('__xLib_cb_esx:spawnVehicle')
+    AddEventHandler('__xLib_cb_esx:spawnVehicle', function(_, _, vehData)
+        if type(vehData) ~= 'table' then return end
+        serverLaneState.judgeFrameworkSpawn(source, vehData.coords, 'esx:spawnVehicle')
+    end)
+    RegisterNetEvent('esx:triggerServerCallback')
+    AddEventHandler('esx:triggerServerCallback', function(name, _, _, vehData)
+        if name ~= 'esx:spawnVehicle' or type(vehData) ~= 'table' then return end
+        serverLaneState.judgeFrameworkSpawn(source, vehData.coords, name)
+    end)
+
     AddEventHandler('explosionEvent', function(sender, data)
         sender = validPlayer(sender)
         if not sender or type(data) ~= 'table' then return end
@@ -20053,6 +20255,11 @@ end)
                     return
                 end
             end
+        end
+        if serverLaneState.detonationTypes[explosionType] == true and activeFor(sender, 'AntiRemoteDetonation')
+            and serverLaneState.judgeRemoteDetonation(sender, explosionType, data)
+        then
+            return
         end
         if spawnExplosionActive
             and explosionType ~= 34
@@ -20796,6 +21003,96 @@ end)
         end
         return false
     end
+
+    -- AntiRemoteVehicleControl (Ram Player). The menus grab a nearby car, request control, switch
+    -- its migration off, drop it 16m in front of the victim and push it at them. Nothing is created,
+    -- so AntiRemoteSpawn never sees it. What gives it away is ownership: an empty car stays with a
+    -- client that is nowhere near it, next to someone else, and moving. The car is deleted at once;
+    -- a second one within the window bans.
+    function serverLaneState.scanRemoteVehicleControl(now)
+        local lane = serverLaneState
+        if not enabled('AntiRemoteVehicleControl') then
+            lane.remoteVehicleLast, lane.remoteVehicleStruck = {}, {}
+            return
+        end
+        local players = GetPlayers()
+        if #players < 2 then
+            lane.remoteVehicleLast = {}
+            return
+        end
+        local pedCoords, peds = {}, {}
+        for _, playerId in ipairs(players) do
+            local src = tonumber(playerId)
+            local ped = src and GetPlayerPed(src) or 0
+            if ped and ped ~= 0 then
+                local coordsOk, coords = pcall(GetEntityCoords, ped)
+                if coordsOk and coords then
+                    pedCoords[src] = coords
+                    peds[#peds + 1] = { src = src, coords = coords }
+                end
+            end
+        end
+        local vehiclesOk, vehicles = pcall(GetAllVehicles)
+        if not vehiclesOk or type(vehicles) ~= 'table' then return end
+        local seen, struck = {}, {}
+        local ownerRadiusSquared = lane.remoteVehicleOwnerDistance * lane.remoteVehicleOwnerDistance
+        for _, vehicle in ipairs(vehicles) do
+            local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
+            local ownerCoords = ownerOk and pedCoords[owner] or nil
+            if ownerCoords then
+                local coordsOk, coords = pcall(GetEntityCoords, vehicle)
+                if coordsOk and coords then
+                    local last = lane.remoteVehicleLast[vehicle]
+                    seen[vehicle] = { pos = coords, owner = owner }
+                    if lane.remoteVehicleStruck[vehicle] then struck[vehicle] = true end
+                    local ox, oy, oz = coords.x - ownerCoords.x, coords.y - ownerCoords.y, coords.z - ownerCoords.z
+                    if ox * ox + oy * oy + oz * oz > ownerRadiusSquared and not struck[vehicle] then
+                        local victim = nil
+                        for index = 1, #peds do
+                            local other = peds[index]
+                            if other.src ~= owner and #(other.coords - coords) <= lane.remoteVehicleVictimRadius then
+                                victim = other.src
+                                break
+                            end
+                        end
+                        local attachedOk, attachedTo = pcall(GetEntityAttachedTo, vehicle)
+                        if victim and attachedOk and attachedTo == 0 and not vehicleHasAnyOccupant(vehicle) then
+                            local speedOk, speed = pcall(GetEntitySpeed, vehicle)
+                            local jumped = last and last.owner == owner and #(coords - last.pos) > lane.remoteVehicleJump
+                            if (speedOk and type(speed) == 'number' and speed >= lane.remoteVehicleSpeed) or jumped then
+                                if activeFor(owner, 'AntiRemoteVehicleControl')
+                                    and WailsSessionSecurityPrivate.hasActionGrant(owner, 'entity') ~= true
+                                then
+                                    struck[vehicle] = true
+                                    pcall(DeleteEntity, vehicle)
+                                    local confirmed, count = strikeState(
+                                        foreignEntityEventStrikes, owner, 'remote-vehicle',
+                                        lane.remoteVehicleStrikes, lane.remoteVehicleWindowMs
+                                    )
+                                    logPlayerDev(owner, ('deleted empty vehicle driven at player %d from %.0fm away (%s) %d/%d'):format(
+                                        victim, math.sqrt(ox * ox + oy * oy + oz * oz), jumped and 'jumped' or 'moving',
+                                        count, lane.remoteVehicleStrikes
+                                    ))
+                                    if confirmed then
+                                        ban(owner, 'AntiRemoteVehicleControl', ('Drove %d empty vehicles at other players from far away'):format(count))
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        lane.remoteVehicleLast, lane.remoteVehicleStruck = seen, struck
+    end
+    CreateThread(function()
+        while true do
+            Wait(1000)
+            local scanOk, scanError = pcall(serverLaneState.scanRemoteVehicleControl, GetGameTimer())
+            if not scanOk then logDev('remote vehicle scan failed: ' .. tostring(scanError)) end
+        end
+    end)
+
 
     -- Network ownership can migrate after creation. Both AIv2 prevention and AntiThrowVehicles
     -- require current and first owner to remain bound to the same connected player. A failed or
