@@ -1018,6 +1018,14 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
   return result as RuntimeLicenseSettings;
 }
 
+/** Resources up to 0.3.71 reject a policy with more than this many detection keys, and they reject
+ * it by failing auth outright (ingress.js, server.lua, client.lua); self-heal does not recover it.
+ * Every key that took the catalog past it is listed below and only reaches resources from
+ * WIDE_CONFIGURATION_MIN_VERSION on, which accept 1024. A new detection key goes into this list. */
+export const LEGACY_CONFIGURATION_KEY_LIMIT = 128;
+export const WIDE_CONFIGURATION_MIN_VERSION = "0.3.72";
+export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof"];
+
 /** Canonical serializer shared by Panel writes and ingress reads. Prisma's `Int` is JSON-safe,
  * but retain explicit runtime guards so a rolling deployment or malformed test fixture cannot
  * silently emit revision zero and make a newer client policy appear current. */
@@ -1048,6 +1056,11 @@ export function toLicensePolicySnapshot(license: {
       Object.prototype.hasOwnProperty.call(DEFAULT_LICENSE_CONFIGURATION, key)
     )
   ) as LicenseConfiguration;
+  if (!clientVersion || compareWailsVersions(clientVersion, WIDE_CONFIGURATION_MIN_VERSION) < 0) {
+    for (const key of CONFIGURATION_KEYS_SINCE_WIDE_POLICY) {
+      delete (configuration as Record<string, boolean>)[key];
+    }
+  }
 
   const runtimeSettings = toRuntimeLicenseSettings(license.settings);
   // Older resources reject unknown runtime keys before Lua receives the policy. The version

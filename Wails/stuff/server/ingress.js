@@ -322,6 +322,11 @@ function validLegacyDetectionPolicy(value) {
     });
 }
 
+// Resources up to 0.3.71 capped this at 128 and failed auth outright past it; the Panel keeps
+// keys beyond that away from them (CONFIGURATION_KEYS_SINCE_WIDE_POLICY). The connected frame's
+// byte limit is what actually bounds the payload.
+const MAX_POLICY_CONFIGURATION_KEYS = 1024;
+
 function validPolicySnapshot(value) {
     if (!isPlainObject(value)
         || !Number.isSafeInteger(value.policyRevision)
@@ -329,7 +334,7 @@ function validPolicySnapshot(value) {
         || value.policyRevision > 2147483647
         || typeof value.gameplayProofEnabled !== 'boolean'
         || !isPlainObject(value.configuration)
-        || Object.keys(value.configuration).length > 128
+        || Object.keys(value.configuration).length > MAX_POLICY_CONFIGURATION_KEYS
         || Object.entries(value.configuration).some(([key, enabled]) =>
             key.length < 1 || key.length > 64 || typeof enabled !== 'boolean')
         || !validRuntimeSettings(value.runtimeSettings)

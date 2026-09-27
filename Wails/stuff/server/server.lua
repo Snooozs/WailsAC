@@ -1032,7 +1032,8 @@ function WailsSessionSecurityPrivate.validateDetectionConfiguration(config)
             return nil
         end
         count = count + 1
-        if count > 128 then return nil end
+        -- 1024 since 0.3.72 (was 128); must match ingress.js MAX_POLICY_CONFIGURATION_KEYS.
+        if count > 1024 then return nil end
         -- Mandatory trust-boundary controls never enter editable policy. Ignore old rolling
         -- snapshots carrying these names so they cannot act as hidden self-protection switches.
         if key ~= 'AntiCheatTamper'

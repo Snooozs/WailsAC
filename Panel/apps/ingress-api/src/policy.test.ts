@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { defaultLegacyDetectionPolicy } from "@wails/types";
+import {
+  CONFIGURATION_KEYS_SINCE_WIDE_POLICY,
+  DEFAULT_LICENSE_CONFIGURATION,
+  LEGACY_CONFIGURATION_KEY_LIMIT,
+  defaultLegacyDetectionPolicy,
+} from "@wails/types";
 
 const { dbMock } = vi.hoisted(() => ({
   dbMock: {
@@ -41,6 +46,21 @@ describe("authoritative ingress policy snapshots", () => {
     expect(older?.legacyDetectionPolicy).not.toHaveProperty("LuaMenuWhitelist");
     expect(older?.legacyDetectionPolicy).not.toHaveProperty("VehicleSpeedToleranceKmh");
     expect(current?.legacyDetectionPolicy).toMatchObject({ LuaMenuWhitelist: ["commonmenu"], VehicleSpeedToleranceKmh: 75 });
+  });
+  // Resources up to 0.3.71 fail auth outright on a policy with more than 128 keys (2026-09-27 the
+  // 129th key took every connected server offline). A fully saved configuration must stay under it.
+  it("never sends a pre-0.3.72 resource more detection keys than it accepts", async () => {
+    const everyKey = Object.fromEntries(Object.keys(DEFAULT_LICENSE_CONFIGURATION).map((key) => [key, true]));
+    dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1, configuration: everyKey,
+      gameplayProofEnabled: false, settings: {} });
+    for (const version of ["0.3.70", "0.3.71", undefined]) {
+      const older = await loadLicensePolicySnapshot("license-1", version);
+      expect(Object.keys(older!.configuration).length).toBeLessThanOrEqual(LEGACY_CONFIGURATION_KEY_LIMIT);
+      for (const key of CONFIGURATION_KEYS_SINCE_WIDE_POLICY) expect(older!.configuration).not.toHaveProperty(key);
+    }
+    const current = await loadLicensePolicySnapshot("license-1", "0.3.72");
+    expect(Object.keys(current!.configuration).length).toBe(Object.keys(DEFAULT_LICENSE_CONFIGURATION).length);
+    expect(current!.configuration.AntiNativeHookSpoof).toBe(true);
   });
   beforeEach(() => {
     vi.clearAllMocks();

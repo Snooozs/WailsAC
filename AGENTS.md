@@ -211,6 +211,7 @@ Datei liest, die Verträge kennt, deren Bruch lautlos passiert:
   „Control-Plane-Crypto v5“.
 - **Bundle-Größe ist ein Vier-Zahlen-Vertrag** → „Build & Obfuscation“.
 - **Identifier-Limit (64) ist ein Dreiervertrag** → „Identifier-Limit“.
+- **Detection-Key-Zahl ist ein Vertrag mit der ausgerollten Flotte** → „Detection-Key-Grenze“.
 - **Bypass läuft über Panel-`BypassGroups`, nicht über eine ACE** → Bypass-Abschnitt.
 - **`client.lua`: 200-Locals-Grenze, private Referenzen früh capturen, keine Introspektion
   virtualisierter Closures, fengari ist kein bitgenaues Orakel, Sample-Intervall nie allein ändern** →
@@ -2459,6 +2460,20 @@ nichts, und das Panel ist die Autorität über Bans — einen, den es ablehnt, d
 weiter lokal durchsetzen, wo der Betreiber ihn weder sieht noch aufheben kann. Unbekannte Fehler
 bleiben retrybar, die Fail-Safe-Richtung ist also weiterhin Durchsetzung. Dahinter ein
 6-Stunden-Backstop. Beide Pfade loggen laut; ein verlorener Ban darf nie still sein.
+
+### Detection-Key-Grenze (Stand 2026-09-27)
+
+Resources bis `0.3.71` lehnen einen Policy-Snapshot mit mehr als **128** Detection-Keys ab, in
+`ingress.js`, `server.lua` und `client.lua`, und zwar durch einen kompletten Auth-Ausfall
+(`auth_protocol_malformed`); die Selbstheilung rettet das nicht. Am 2026-09-27 hat der 129. Key
+(`AntiNativeHookSpoof`) mit einem Panel-Deploy jeden verbundenen Server offline genommen, Rollback nötig.
+Seit `0.3.72` liegt die Grenze bei 1024 (`MAX_POLICY_CONFIGURATION_KEYS`, in beiden Lua-Dateien als
+Literal). Jeder neue Detection-Key kommt in `CONFIGURATION_KEYS_SINCE_WIDE_POLICY`
+(`packages/types/src/index.ts`); `toLicensePolicySnapshot` schickt ihn nur an Resources ab
+`WIDE_CONFIGURATION_MIN_VERSION`. Ohne Versionsangabe gilt „alt“. `test-secure-transport.mjs` prüft das
+dateiübergreifend, `policy.test.ts` mit vollem Katalog. **Folge:** Der erste Release ab `0.3.72` muss
+aus einem Stand mit der 1024er-Grenze gebaut sein, sonst trifft ein veröffentlichtes Bundle ohne sie
+auf ein Panel, das ihm 129 Keys schickt.
 
 ### E1–E6 entfernt (2026-08-31, Owner-Entscheidung)
 

@@ -6941,7 +6941,8 @@ local function sanitizeDetectionConfig(config)
         if Trusted.type(key) ~= 'string' or #key < 1 or #key > 64 then return nil end
         if value ~= true and value ~= false then return nil end
         count = count + 1
-        if count > 128 then return nil end
+        -- 1024 since 0.3.72 (was 128); must match ingress.js MAX_POLICY_CONFIGURATION_KEYS.
+        if count > 1024 then return nil end
         -- Mandatory trust-boundary controls are not customer policy. Strip rolling/legacy keys
         -- instead of allowing a stored `false` to become an off switch for self-protection.
         if key ~= 'AntiCheatTamper'

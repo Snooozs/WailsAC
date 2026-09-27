@@ -788,6 +788,49 @@ assert.equal(transport.destroySession(92), true);
   }
 }
 
+// ---------------------------------------------------------------------------
+// The detection key count is the same kind of contract. Resources up to 0.3.71 capped the policy
+// configuration at 128 keys in ingress.js, server.lua and client.lua and failed auth outright past
+// it; on 2026-09-27 the 129th catalog key took every connected server offline. The Panel may only
+// exceed 128 for resources from WIDE_CONFIGURATION_MIN_VERSION on, and all three resource limits
+// must be one number.
+// ---------------------------------------------------------------------------
+{
+  const ingress = fs.readFileSync(transportFile, "utf8").replace(/\r\n?/g, "\n");
+  const typesPath = path.join(ROOT, "Panel/packages/types/src/index.ts");
+  if (fs.existsSync(typesPath)) {
+    const types = fs.readFileSync(typesPath, "utf8").replace(/\r\n?/g, "\n");
+    const serverLua = fs.readFileSync(path.join(ROOT, "Wails/stuff/server/server.lua"), "utf8");
+    const clientLua = fs.readFileSync(path.join(ROOT, "Wails/stuff/client/client.lua"), "utf8");
+    const limit = Number(ingress.match(/const MAX_POLICY_CONFIGURATION_KEYS = (\d+);/)?.[1]);
+    assert.ok(limit > 128, "could not read ingress.js's configuration key limit");
+    assert.match(ingress, /Object\.keys\(value\.configuration\)\.length > MAX_POLICY_CONFIGURATION_KEYS/);
+    for (const [name, source] of [["server.lua", serverLua], ["client.lua", clientLua]]) {
+      assert.equal((source.match(/if count > (\d+) then return nil end/g) || []).length >= 1, true, `${name} key limit missing`);
+      assert.doesNotMatch(source, /count = count \+ 1\s*(?:--[^\n]*\n\s*)?if count > 128 then return nil end/,
+        `${name} still caps the policy at 128 keys`);
+      assert.match(source, new RegExp(`count = count \\+ 1\\s*--[^\\n]*\\n\\s*if count > ${limit} then return nil end`),
+        `${name} must use ingress.js's limit`);
+    }
+    const defaults = types.slice(
+      types.indexOf("export const DEFAULT_LICENSE_CONFIGURATION"),
+      types.indexOf("/** Non-detection server settings"),
+    );
+    const keys = [...defaults.matchAll(/^\s{2}(?:"([^"]+)"|([A-Za-z][A-Za-z0-9]*)):\s*(?:true|false),/gm)]
+      .map((m) => m[1] ?? m[2]);
+    const gated = [...(types.match(/CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string\[\] = \[([^\]]*)\]/)?.[1] ?? "")
+      .matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+    const legacyLimit = Number(types.match(/LEGACY_CONFIGURATION_KEY_LIMIT = (\d+);/)?.[1]);
+    assert.ok(keys.length > 100 && legacyLimit === 128, "could not read the Panel's detection catalog");
+    assert.ok(keys.length <= limit, `the Panel has ${keys.length} detection keys, over the resource limit ${limit}`);
+    assert.ok(
+      keys.length - gated.filter((key) => keys.includes(key)).length <= legacyLimit,
+      `a pre-0.3.72 resource would receive more than ${legacyLimit} detection keys and fail auth; `
+        + "add the newest keys to CONFIGURATION_KEYS_SINCE_WIDE_POLICY",
+    );
+  }
+}
+
 console.log(
   `Wails secure transport source/runtime vectors: PASS (${path.relative(ROOT, transportFile)}, ${path.relative(ROOT, browserTransportFile)})`,
 );
