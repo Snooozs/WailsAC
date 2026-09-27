@@ -337,6 +337,12 @@
       (3) Metro-/Zug-Scripts mit Spielern an Stationen -> werden Züge gecancelt? (4) DevMode an, Menü
       „Kick from Vehicle Method 1“ mehrfach -> tauchen `enter-vehicle task`-/`lost the driver seat`-
       Zeilen im Dev-Log auf, und mit welchen Task-Typen? Erst danach über ein Urteil entscheiden.
+- [ ] **hexmenu-Lanes live verifizieren (Stand 2026-09-27).** (1) `AntiAttachToPlayer`: hexmenu
+      „Attach Vehicle“ (BMX) auf einen zweiten Spieler -> Ban des Täters, nicht des Opfers? Wie lange
+      nach `entityCreating` hängt das Fahrzeug schon am Ped (reichen 2 s)? Gegentest: Bike-Carry-Script.
+      (2) `AntiNativeHookSpoof`: Menü laden, ein paar Schritte laufen -> Ban? Wenn nicht, wirken Machos
+      Hooks nur in `monitor`. Gegentest: Spawn, Modellwechsel, Charakter-Creator, Ragdoll, Revive ->
+      `HasPedGotWeapon(WEAPON_UNARMED)` bleibt immer `true`?
 - [ ] **On-Inject-Erkennung live verifizieren (Stand 2026-09-27).** (1) `AntiExecutorApi`: Macho
       anhängen ohne Menü zu öffnen -> Report aus Wails' eigener Runtime? Dann `MachoInjectResource`
       in eine instrumentierte Resource -> `globals` oder `environment of injected code`? Kommt nichts,

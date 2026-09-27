@@ -520,6 +520,7 @@ export const DETECTION_GROUPS = [
       "AntiNativeSpoof",
       "AntiWeaponSpoof",
       "AntiEventBlock",
+      "AntiNativeHookSpoof",
     ],
   },
   {
@@ -673,6 +674,7 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiAttachToPlayer: false,
   AntiWeaponSpoof: false,
   AntiEventBlock: false,
+  AntiNativeHookSpoof: false,
   AntiExecutorApi: false,
   AntiThreadInjection: false,
   AntiClearTasks: false,

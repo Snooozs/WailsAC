@@ -765,6 +765,22 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   const legacyMainStart = client.lastIndexOf("threadRuntime.create(function()", client.indexOf("if enabled('AntiEventBlock') then"));
   assert.ok(client.slice(legacyMainStart, legacyMainStart + 600).includes("waitForGameplayDetection('legacyMain'"), "the canary must run inside legacyMain");
 }
+// AntiNativeHookSpoof: invariants a hook below Lua breaks (hexmenu installs both at load). Client:
+// three contradicting samples in a row, any other sample (including a failed read) clears the
+// series, never while dead. Server: a claim of exactly 0.0 against replicated movement for 5s.
+{
+  const lane = client.slice(client.indexOf("if enabled('AntiNativeHookSpoof') and not dead then"));
+  const body = lane.slice(0, 4000);
+  assert.match(body, /if speed == 0 and velocityOk[\s\S]{0,120}velocitySpeed > 5\.0[\s\S]{0,120}then\s*confirm\(\s*'AntiNativeHookSpoof', 'speed-hook', 3, 10000,[\s\S]{0,240}\)\s*else\s*resetStrike\('speed-hook'\)/);
+  assert.match(body, /native\('HasPedGotWeapon', nil, ped, -1569615261, false\)\s*if hasUnarmed == false or hasUnarmed == 0 then\s*confirm\(\s*'AntiNativeHookSpoof', 'unarmed-hook', 3, 10000,[\s\S]{0,200}\)\s*else\s*resetStrike\('unarmed-hook'\)/);
+  assert.match(body, /else\s*resetStrike\('speed-hook'\)\s*resetStrike\('unarmed-hook'\)\s*end/);
+  const legacyMainStart = client.lastIndexOf("threadRuntime.create(function()", client.indexOf("if enabled('AntiNativeHookSpoof') and not dead then"));
+  assert.ok(client.slice(legacyMainStart, legacyMainStart + 600).includes("waitForGameplayDetection('legacyMain'"), "the hook probe must run inside legacyMain");
+  assert.match(server, /or activeFor\(src, 'AntiReplicatedFastRun', now\)\s*or activeFor\(src, 'AntiNativeHookSpoof', now\)\)/);
+  assert.match(server, /local pedZero = liveFresh and live\.speed == 0\s*and current\.status == 'ON_FOOT'/);
+  assert.match(server, /observeTelemetryDivergence\(\s*src, 'hookedSpeed', pedZero or vehicleZero, now, limits\.spanMs\s*\)/);
+  assert.match(server, /nativeHookSpoofLimits = \{ minServerSpeed = 3\.0, spanMs = 5000 \}/);
+}
 // Sprint, swim and move-rate multipliers are observed only above the default, at most once per 5s
 // per native, under the stamina category (telemetry plus the fast-run witness, never a grant).
 {

@@ -17514,6 +17514,42 @@ end)
                         end
                     end
 
+                    -- AntiNativeHookSpoof. Executor hooks below Lua lie to every runtime alike, so
+                    -- runtime parity cannot see them; the game's own invariants can. hexmenu hooks
+                    -- both at load, before any option is used: GetEntitySpeed reads 0.0 for every
+                    -- entity, HasPedGotWeapon false for the own ped. GetEntitySpeed is the length
+                    -- of GetEntityVelocity, and every ped always holds WEAPON_UNARMED. A failed read
+                    -- resets the streak, so only three contradicting samples in a row report.
+                    if enabled('AntiNativeHookSpoof') and not dead then
+                        local speed = native('GetEntitySpeed', nil, ped)
+                        local velocity = native('GetEntityVelocity', nil, ped)
+                        local velocityOk, velocitySpeed = Trusted.pcall(function()
+                            return Trusted.math.sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z)
+                        end)
+                        if speed == 0 and velocityOk and Trusted.type(velocitySpeed) == 'number'
+                            and velocitySpeed > 5.0 and velocitySpeed < Trusted.math.huge
+                        then
+                            confirm(
+                                'AntiNativeHookSpoof', 'speed-hook', 3, 10000,
+                                Trusted.string.format('GetEntitySpeed read 0.0 while GetEntityVelocity read %.1fm/s', velocitySpeed)
+                            )
+                        else
+                            resetStrike('speed-hook')
+                        end
+                        local hasUnarmed = native('HasPedGotWeapon', nil, ped, -1569615261, false)
+                        if hasUnarmed == false or hasUnarmed == 0 then
+                            confirm(
+                                'AntiNativeHookSpoof', 'unarmed-hook', 3, 10000,
+                                'HasPedGotWeapon denied WEAPON_UNARMED to the local ped'
+                            )
+                        else
+                            resetStrike('unarmed-hook')
+                        end
+                    else
+                        resetStrike('speed-hook')
+                        resetStrike('unarmed-hook')
+                    end
+
                     -- AntiEventBlock. Menus switch gameEventTriggered off (MachoBlockEvent) before a
                     -- silent kill so damage-driven client checks never see it. Wails sends itself a
                     -- local probe every 10-20s and judges it one cycle later: a probe its own

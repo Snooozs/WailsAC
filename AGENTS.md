@@ -2097,7 +2097,11 @@ deployed/getestet.
     Entity, das Spieler A in den letzten 15 s erzeugt hat, noch A gehört und an den Ped von Spieler B
     hängt (Cage, Objekt auf dem Kopf, Auto auf dem Spieler). Das Owner-Kriterium trennt es vom
     Aufheben: wer etwas an sich attached, muss es besitzen. Fahrzeug -> sofort löschen + Ban;
-    Props/Peds -> Ban beim zweiten in 30 s, dann alle gelöscht.
+    Props/Peds -> Ban beim zweiten in 30 s, dann alle gelöscht. **Ausnahme vom Owner-Kriterium:**
+    Ein Fahrzeug, das an einen fremden Spieler-Ped gehängt wird, migriert sofort zu diesem Spieler
+    (hexmenu „Attach Vehicle“, BMX usw.). Bis `attachMigratedVehicleMs` (2 s) nach der Erzeugung zählt
+    deshalb auch „gehört dem Opfer“. Ein Bike-Carry-Script des anderen Spielers braucht erst Control
+    und hängt später an.
   - **`AntiReplicatedInvisible`** (Server, 1-s-Judge): `IsEntityVisible` ist repliziert. Unsichtbar und
     zu Fuß in Bewegung (> 1,5 m/s) oder unsichtbar an einem anderen Spieler -> 5 s -> Ban. Stehen
     (Charakter-Creator, Cutscene) zählt nicht. Staff-Noclip/txAdmin gehört in eine Bypass-Gruppe.
@@ -2191,6 +2195,14 @@ deployed/getestet.
   und hat immer Kollision. Risiko bleibt bei escrowten Scripts, die den Spieler einfrieren und ohne
   Instrumentierung per Koordinaten bewegen (Cutscene-Kamerafahrt, Aufzug-Animation). Offen für den
   Livetest: ob beide Natives den replizierten Zustand auf dem Server wirklich liefern.
+- **`AntiNativeHookSpoof` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, Schalter
+  aus; nie auf einem FXServer gelaufen).** Hooks unterhalb von Lua (`MachoHookNative`) belügen jede
+  Runtime gleich, die Runtime-Parity-Lane sieht sie nicht. hexmenu setzt beim Laden, vor jeder
+  Menüaktion, `GetEntitySpeed` für jedes Entity auf `0.0` und `HasPedGotWeapon` für den eigenen Ped auf
+  `false`. Client (`legacyMain`): `GetEntitySpeed == 0` bei `|GetEntityVelocity| > 5` bzw.
+  `HasPedGotWeapon(ped, WEAPON_UNARMED) == false`, je drei Samples in Folge, nie tot. Server
+  (`sampleMovement`): `live_state`-Speed exakt `0.0`, während OneSync > 3 m/s repliziert, 5 s -> Ban.
+  Wirken Machos Hooks nur in der injizierten Runtime (`monitor`), bleibt die Lane stumm.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

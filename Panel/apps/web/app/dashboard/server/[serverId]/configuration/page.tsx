@@ -196,7 +196,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "AntiNativeSpoof", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
       "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
-      "AntiWeaponSpoof", "AntiEventBlock",
+      "AntiWeaponSpoof", "AntiEventBlock", "AntiNativeHookSpoof",
     ],
   },
   {
@@ -449,7 +449,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiStateBagCrash",
   "AntiRemoteVehicleControl", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
-  "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip",
+  "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
 ]);
 
 function detectionWarning(key: string) {
@@ -528,6 +528,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiThreadInjection") {
     return "Detects a thread started by code injected into an instrumented resource, before the payload does anything. Resources that load their own code under unusual names can trip it; test on staging.";
+  }
+  if (key === "AntiNativeHookSpoof") {
+    return "Detects executor hooks that lie to every script at once: speed that reads zero while the player moves, or a player missing the fists every ped always has. Menus install these the moment they load.";
   }
   if (key === "AntiEventBlock") {
     return "Detects menus that switch off game event delivery (gameEventTriggered) before a silent kill: Wails sends itself a probe every 10-20 seconds, three lost in a row report.";

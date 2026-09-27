@@ -13815,6 +13815,9 @@ WailsSessionSecurityPrivate.telemetryClaimLimits = {
     spanMs = 8000,
     rejudgeMs = 60000,
 }
+-- AntiNativeHookSpoof: a claim of exactly 0.0 m/s against real replicated movement. Walking pace
+-- is enough, because a hooked getter reads zero at any speed; spanMs stays at the 5s ceiling.
+WailsSessionSecurityPrivate.nativeHookSpoofLimits = { minServerSpeed = 3.0, spanMs = 5000 }
 WailsSessionSecurityPrivate.telemetryClaimState = {} -- [src][kind] = { connectionEpoch, mismatchSince, judgedAt }
 -- spanMs is optional: the replicated-state lanes need their own settle time (a legitimate
 -- scripted camera or spawn protection outlasts the 8s telemetry default).
@@ -17730,6 +17733,11 @@ end)
         attachFreshMs = 15000,
         attachStrikes = 2,
         attachWindowMs = 30000,
+        -- A vehicle attached to another player's ped migrates to that player at once (hexmenu
+        -- "Attach Vehicle"), so the owner check alone never fires for it. Within this window of its
+        -- creation the migrated owner is accepted too; a bike-carry script on the other player's
+        -- client needs control first and attaches well after it.
+        attachMigratedVehicleMs = 2000,
         attachStruck = {},
         -- DevMode-only measurement for "kick from vehicle": an enter-vehicle task with no vehicle
         -- anywhere near, and a driver losing the seat right after. No verdict until a live run
@@ -19682,7 +19690,8 @@ end)
                         if sampleMovement
                             and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive
                                 or descentNoClipActive or slowNoClipActive
-                                or activeFor(src, 'AntiReplicatedFastRun', now))
+                                or activeFor(src, 'AntiReplicatedFastRun', now)
+                                or activeFor(src, 'AntiNativeHookSpoof', now))
                         then
                             local current = readTrustedPlayerState(src)
                             local previous = trustedMovement[src]
@@ -20140,6 +20149,30 @@ end)
                                     if WailsSessionSecurityPrivate.observeTelemetryDivergence(src, 'vehicleSpeed', vehicleSpeedDifferent, now) then
                                         ban(src, 'SpeedHack', ('Client telemetry claims vehicle speed %.1fm/s while OneSync replicates %.1fm/s (vehicle)'):format(
                                             live.vehicle.speed, current.vehicle.speed
+                                        ))
+                                    end
+                                end
+                                -- AntiNativeHookSpoof. Executor hooks below Lua (hexmenu at load:
+                                -- GetEntitySpeed 0.0 for every entity) make every claim exactly zero.
+                                -- A moving ped never reads exactly 0.0, and the replicated speed
+                                -- comes from the sync tree, which the hook does not touch. Lower
+                                -- than SpeedHack's 8 m/s on purpose: walking is enough.
+                                if activeFor(src, 'AntiNativeHookSpoof', now) then
+                                    local limits = WailsSessionSecurityPrivate.nativeHookSpoofLimits
+                                    local pedZero = liveFresh and live.speed == 0
+                                        and current.status == 'ON_FOOT' and type(current.speed) == 'number'
+                                        and current.speed > limits.minServerSpeed
+                                    local vehicleZero = liveFresh and type(live.vehicle) == 'table'
+                                        and live.vehicle.speed == 0
+                                        and current.status == 'IN_VEHICLE' and current.vehicle
+                                        and type(current.vehicle.speed) == 'number'
+                                        and current.vehicle.speed > limits.minServerSpeed
+                                    if WailsSessionSecurityPrivate.observeTelemetryDivergence(
+                                        src, 'hookedSpeed', pedZero or vehicleZero, now, limits.spanMs
+                                    ) then
+                                        ban(src, 'AntiNativeHookSpoof', ('Client speed stayed exactly 0.0 for %ds while OneSync replicates %.1fm/s'):format(
+                                            math.floor(limits.spanMs / 1000),
+                                            vehicleZero and current.vehicle.speed or current.speed
                                         ))
                                     end
                                 end
@@ -21574,7 +21607,10 @@ end)
                 and not (record.entityType == 1 and IsPedAPlayer(entity))
             then
                 -- Still owned by its creator: whoever picks an object up has to own it to attach it.
-                if NetworkGetEntityOwner(entity) == creator
+                local owner = NetworkGetEntityOwner(entity)
+                local migratedVehicle = record.entityType == 2 and owner == victim
+                    and P.timerElapsed(now, record.at) <= lane.attachMigratedVehicleMs
+                if (owner == creator or migratedVehicle)
                     and activeFor(creator, 'AntiAttachToPlayer', now)
                     and not P.hasClientReportActionWindow(creator, 'AntiAttachToPlayer')
                 then
