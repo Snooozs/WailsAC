@@ -608,7 +608,12 @@ assert.ok(clientloaderTransferBlock.length > 1000, "the client-side clientloader
 // private bridge. Cfx's exports() uses the sealed public AddEventHandler and silently never exists.
 const exportHelperStart = clientLua.indexOf("Trusted.registerInstalledActionExport = function(name, fn)");
 assert.ok(exportHelperStart > 0, "the private export helper must exist");
-const exportHelper = clientLua.slice(exportHelperStart, clientLua.indexOf(eolOf(clientLua) + "end", exportHelperStart) + 4);
+// The terminator is "\r\nend" in a CRLF checkout (core.autocrlf), not a fixed four characters.
+const exportHelperEnd = eolOf(clientLua) + "end";
+const exportHelper = clientLua.slice(
+  exportHelperStart,
+  clientLua.indexOf(exportHelperEnd, exportHelperStart) + exportHelperEnd.length,
+);
 assert.match(exportHelper, /internalAddEventHandler\('__cfx_export_Wails_' \.\. name/);
 assert.doesNotMatch(clientLua, /nativeSnapshot\.exports\s*\n/, "nativeSnapshot.exports must not register anything");
 assert.doesNotMatch(clientLua, /registerInstalledActionExport = nativeSnapshot\.exports/);
