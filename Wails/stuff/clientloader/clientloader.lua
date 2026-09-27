@@ -5,6 +5,14 @@ if IsDuplicityVersion() then return end
 local resourceName = GetCurrentResourceName()
 local wailsReady = false
 local started = false
+-- Resource interlock (AGENTS.md "Datei-Verriegelung"): this stub is installed only into a
+-- resource that already depends on Wails, so Wails is guaranteed to start first - a real boot
+-- never needs anywhere close to this long. A manifest edited to strip that dependency is exactly
+-- the tamper case this bounds: if Wails never answers within it, stop probing for good instead of
+-- retrying forever. GetGameTimer() is per client session (resets at reconnect), so a plain
+-- subtraction is fine at this five-minute horizon - it only wraps after ~24.8 days.
+local PROBE_DEADLINE_MS = 300000
+local probeStartedAt = GetGameTimer()
 
 AddEventHandler('__cfx_internal:wails:installed-runtime-ready', function()
     if GetInvokingResource() == 'Wails' then wailsReady = true end
@@ -54,12 +62,22 @@ end)
 
 CreateThread(function()
     TriggerEvent('__cfx_internal:wails:installed-runtime-probe')
+    local deadlineHit = false
     while not started do
+        if not wailsReady and GetGameTimer() - probeStartedAt > PROBE_DEADLINE_MS then
+            deadlineHit = true
+            break
+        end
         Wait(wailsReady and 1000 or 250)
         if not wailsReady then
             TriggerEvent('__cfx_internal:wails:installed-runtime-probe')
         else
             tryLoad()
         end
+    end
+    if deadlineHit then
+        -- Never reached ClientLoaderPoll, so nothing here can run the real payload anyway - idle
+        -- instead of retrying forever.
+        while true do Wait(60000) end
     end
 end)

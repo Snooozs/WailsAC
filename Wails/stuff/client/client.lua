@@ -2921,6 +2921,7 @@ reportTamper = function(context, key)
         or contextText == 'detection-config-upvalue'
         or contextText == 'state-bag-token-write'
         or contextText == 'debug-hook'
+        or contextText == 'resource-interlock'
     if securityThreadPulses.latchedHardTamperFinding == nil and provenContext then
         securityThreadPulses.latchedHardTamperFinding = finding
     end
@@ -5941,6 +5942,52 @@ if Trusted.registrationBridgeReady ~= true then
         'event-registration-provenance'
     )
     return
+end
+
+-- Resource interlock, client half (AGENTS.md "Datei-Verriegelung"): the Wails files only run
+-- together. Every file this client downloads must be readable and non-empty; the server-only
+-- files (server.lua, ingress.js) are invisible here and are covered by the server-side mesh and
+-- the heartbeat. A missing peer means this chunk is running without its siblings.
+--
+-- This must NOT halt the chunk here (an earlier version did, with an immediate static-event
+-- report and a junk loop in place of the rest of boot): halting before session/heartbeat ever
+-- exist leaves the finding with exactly one, unauthenticated, well-known-named
+-- TriggerServerEvent as its only path to the server - precisely the kind of single blockable
+-- channel reportTamper's own heartbeat-mirrored latch exists to avoid (see ensureHeartbeatThreadStarted's
+-- "second, independent channel" comment below). Latching through reportTamper instead means the
+-- finding also rides every subsequent authenticated heartbeat probe once the session is up -
+-- a same-environment hook would have to block that Poly1305-authenticated, per-boot-random
+-- carrier too, not just one static name. Boot continues normally; the server (never the client)
+-- turns a proven latch into a ban. Block-scoped: this chunk is one main function and every
+-- top-level local counts against the 200 limit.
+do
+    local interlockOk = false
+    local missingPeer = 'unknown-resource-name'
+    local nameOk, ownName = Trusted.pcall(protectedDynamicFunctions.GetCurrentResourceName)
+    if nameOk and Trusted.type(ownName) == 'string' and #ownName > 0 then
+        interlockOk = true
+        for _, peerPath in Trusted.ipairs({
+            'stuff/client/client.lua',
+            'stuff/clientloader/clientloader.lua',
+            'stuff/shared/shared.lua',
+            'stuff/shared/shared.js',
+            'web/ui.html',
+            'web/ui.js',
+        }) do
+            local readOk, peerContent = Trusted.pcall(protectedDynamicFunctions.LoadResourceFile, ownName, peerPath)
+            if not readOk or Trusted.type(peerContent) ~= 'string' or #peerContent == 0 then
+                interlockOk = false
+                missingPeer = peerPath
+                break
+            end
+        end
+    end
+    if not interlockOk then
+        -- Best-effort immediate signal (matches wails:bootstrapCompromised's other pre-session call
+        -- sites) - may or may not survive an event blocker, hence the latch below as the real channel.
+        Trusted.pcall(trustedTriggerServerEvent, 'wails:bootstrapCompromised', 'resource-interlock')
+        reportTamper('resource-interlock', missingPeer)
+    end
 end
 
 -- Public registration/NUI globals are deny-only. Core code uses pre-captured originals that are

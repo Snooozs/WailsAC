@@ -159,6 +159,7 @@ const ALLOWED_DOWNSTREAM_PUSH_TYPES = new Set([
     'player:message',
     'player:watchNatives',
     'console:execute',
+    'license_watermark',
 ]);
 
 function isPlainObject(value) {
@@ -950,6 +951,89 @@ registerPrivateExport('wailsRestartAfterSharedInstall', () => {
     setTimeout(() => trustedProcessExit(1), SHARED_INSTALLER_RESTART_DELAY_MS);
     return true;
 });
+
+// Resource interlock (AGENTS.md "Datei-Verriegelung"): the Wails files only run together. This file
+// checks that every peer is on disk - at load and again every minute - and that server.lua keeps
+// attaching. A violation stops the FXServer process; when that is impossible (exit stubbed or
+// blocked) this file overwrites itself with junk so the copy cannot boot again. The peer list must
+// match server.lua's interlockFiles (test-interlock.mjs).
+const INTERLOCK_PEER_FILES = [
+    'fxmanifest.lua',
+    'stuff/server/server.lua',
+    'stuff/client/client.lua',
+    'stuff/clientloader/clientloader.lua',
+    'stuff/shared/shared.lua',
+    'stuff/shared/shared.js',
+    'web/ui.html',
+    'web/ui.js',
+];
+const INTERLOCK_SELF_FILE = 'stuff/server/ingress.js';
+// Silence budget: server.lua pings every few seconds once running, and at boot the first ping only
+// has to beat this window. It stays far above the worst FXServer start so slow disks never trip it.
+const INTERLOCK_MAX_SILENCE_MS = 90000;
+const INTERLOCK_TICK_MS = 10000;
+const INTERLOCK_SWEEP_INTERVAL_MS = 60000;
+// The self-updater rewrites these files in place (truncate, then write), so a miss has to survive
+// a second look before it counts.
+const INTERLOCK_RECHECK_DELAY_MS = 2000;
+let interlockLastAttachAt = Date.now();
+// Set by wailsReportIntegrity once the Panel has answered this boot's report; see the key-coupling
+// note there. Player transport sessions and heartbeat keys are not issued before it.
+let integrityVerifiedThisBoot = false;
+
+function interlockPeerMissing(resourceRoot) {
+    return INTERLOCK_PEER_FILES.some((relativePath) => {
+        try { return nodeFs.statSync(nodePath.join(resourceRoot, relativePath)).size === 0; } catch (_) { return true; }
+    });
+}
+
+function interlockFail(code) {
+    console.error(`[Wails] Fatal resource error ${code}: a Wails file is missing or not running. Reinstall Wails from the panel.`);
+    try { if (typeof trustedProcessExit === 'function') trustedProcessExit(1); } catch (_) {}
+    // Still running: exit is stubbed or blocked. Spit out junk in place of this file.
+    try {
+        const junk = [];
+        for (let index = 0; index < 256; index += 1) {
+            junk.push(`const v${nodeCrypto.randomBytes(4).toString('hex')} = (a) => a ^ 0x${nodeCrypto.randomBytes(3).toString('hex')};`);
+        }
+        junk.push('}}');
+        nodeFs.writeFileSync(
+            nodePath.join(global.GetResourcePath(currentResourceName), INTERLOCK_SELF_FILE),
+            junk.join(String.fromCharCode(10)),
+        );
+    } catch (_) {}
+    try { TriggerEvent('wails:internal:fatal', internalEventCapability, 'interlock_violation'); } catch (_) {}
+}
+
+registerPrivateExport('wailsLuaAttach', () => { interlockLastAttachAt = Date.now(); });
+registerPrivateExport('wailsInterlockFail', (code) => interlockFail(String(code).slice(0, 8)));
+if (currentResourceName && typeof global.GetResourcePath === 'function') {
+    const resourceRoot = global.GetResourcePath(currentResourceName);
+    if (interlockPeerMissing(resourceRoot)) {
+        interlockFail('E2');
+    } else {
+        let lastSweepAt = Date.now();
+        const interlockTimer = setInterval(() => {
+            const now = Date.now();
+            if (now - interlockLastAttachAt > INTERLOCK_MAX_SILENCE_MS) {
+                interlockFail('E4');
+            } else if (now - lastSweepAt >= INTERLOCK_SWEEP_INTERVAL_MS) {
+                lastSweepAt = now;
+                if (interlockPeerMissing(resourceRoot)) {
+                    setTimeout(() => { if (interlockPeerMissing(resourceRoot)) interlockFail('E5'); }, INTERLOCK_RECHECK_DELAY_MS);
+                }
+            }
+        }, INTERLOCK_TICK_MS);
+        if (interlockTimer && typeof interlockTimer.unref === 'function') interlockTimer.unref();
+        // A stopped or restarted resource must not leave this watchdog behind: the next boot has
+        // its own context and its own server.lua pings.
+        if (typeof on === 'function') {
+            on('onResourceStop', (stoppedResource) => {
+                if (stoppedResource === currentResourceName) clearInterval(interlockTimer);
+            });
+        }
+    }
+}
 
 function collectSharedInstallerInventory(ignoredResources) {
     if (typeof global.GetNumResources !== 'function'
@@ -3411,7 +3495,18 @@ registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) => {
     }
     deliver(
         requestId,
-        withTimeout(send('reportIntegrity', payload), 15000, 'reportIntegrity')
+        withTimeout(send('reportIntegrity', payload), 15000, 'reportIntegrity').then((data) => {
+            // Key coupling: no player transport session exists until the Panel has answered an
+            // integrity report of THIS boot. Never reset on reconnect - an offline-mode grace
+            // period must keep refilling the sessions it already issued.
+            // Same two verdicts, same field checks, as server.lua's verifyIntegrity() acceptance.
+            if (data && data.antiCrackEnforced === false
+                && ((data.integrityVerdict === 'VERIFIED' && data.verified === true)
+                    || (data.integrityVerdict === 'ADMIN_EXEMPTED' && data.verified === false))) {
+                integrityVerifiedThisBoot = true;
+            }
+            return data;
+        })
     );
 });
 
@@ -3926,6 +4021,7 @@ const WailsTransportV2 = (() => {
     }
 
     registerPrivateExport('wailsTransportCreateSession', (sourceValue) => {
+        if (!integrityVerifiedThisBoot) return null;
         const session = getOrCreateSession(Number(sourceValue));
         return session ? JSON.stringify(publicSessionConfig(session)) : null;
     });
@@ -3938,6 +4034,7 @@ const WailsTransportV2 = (() => {
     // fire on every normal join) must see the identical batch, or server.lua's own idempotency
     // check for "did the session actually change" would misfire (see its comment on this).
     registerPrivateExport('wailsHeartbeatKeyBatch', (sourceValue) => {
+        if (!integrityVerifiedThisBoot) return null;
         const session = getOrCreateSession(Number(sourceValue));
         return session ? JSON.stringify(session.heartbeatKeyBatch.map((k) => k.toString('hex'))) : null;
     });
@@ -4014,6 +4111,12 @@ const WailsTransportV2 = (() => {
 // can be tested from the same loaded module without either clobbering the other's surface.
 if (typeof module !== 'undefined' && module.exports) {
     module.exports = Object.assign({}, WailsTransportV2, {
+        // Test-only: flips the real closure variable the interlock's key coupling gates session/
+        // heartbeat-key issuance on (see the resource-interlock block above), so isolated transport
+        // tests can drive wailsTransportCreateSession/wailsHeartbeatKeyBatch without also standing
+        // up a mocked reportIntegrity round trip. Unreachable in the real FXServer runtime - this
+        // whole object only exists behind the module.exports check above.
+        setIntegrityVerifiedForTests: () => { integrityVerifiedThisBoot = true; },
         controlPlane: {
             CONTROL_PLANE_SIGNING_PUBLIC_KEY,
             controlPlaneCanonicalKeyExchangeBytes,

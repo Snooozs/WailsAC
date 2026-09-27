@@ -2,7 +2,7 @@
 // Build tooling ONLY — no resource runtime/detection logic lives here.
 //
 // Produces a production-staged copy of Wails/ in dist/Wails/. It is NOT deploy-ready until the
-// three protected Lua chunks have been replaced by their manually generated Luraph outputs.
+// four protected Lua chunks have been replaced by their manually generated Luraph outputs.
 //
 //   node scripts/build-resource.mjs          -> prod build (obfuscates all resource JS, default)
 //   node scripts/build-resource.mjs --prod   -> same, explicit
@@ -21,13 +21,14 @@
 //     off here.
 //   - Wails/stuff/client/client.lua
 //     Wails/stuff/server/server.lua
-//     Wails/stuff/shared/shared.lua -> Luraph, MANUAL step. The user has no Luraph API key and
-//       runs these three files through Luraph's web UI by hand before a real deploy. This script
-//       copies them verbatim into dist/ and prints/writes a checklist for that manual step; it
-//       does not attempt to call Luraph.
-//   - Wails/stuff/clientloader/clientloader.lua -> deliberately stays VERBATIM. It is a tiny
-//       bootstrap copied into every managed target resource. Virtualizing it once per target was
-//       the root cause of a silent request-loop stall and "Awaiting scripts". Do not Luraph it.
+//     Wails/stuff/shared/shared.lua
+//     Wails/stuff/clientloader/clientloader.lua -> Luraph, MANUAL step. The user has no Luraph API
+//       key and runs these four files through Luraph's web UI by hand before a real deploy. This
+//       script copies them verbatim into dist/ and prints/writes a checklist for that manual step;
+//       it does not attempt to call Luraph. clientloader.lua was exempted 2026-07 (a per-target
+//       Luraph VM stalled the auto clientloader's first broker request, "Awaiting scripts") - it
+//       now carries its own bounded readiness check instead (AGENTS.md, "Resource interlock") and
+//       is obfuscated like the rest (Owner correction, 2026-09-26).
 //
 // This script does NOT sync anything to the FVM test server — that existing workflow
 // (raw Wails/ -> resources/Wails/ for fast iteration) is unaffected and unrelated to dist/.
@@ -60,6 +61,7 @@ const LURAPH_FILES_REL = [
   path.join("stuff", "client", "client.lua"),
   path.join("stuff", "server", "server.lua"),
   path.join("stuff", "shared", "shared.lua"),
+  path.join("stuff", "clientloader", "clientloader.lua"),
 ];
 const RUNTIME_STATE_RELS = new Set([
   path.normalize(path.join("stuff", "server", ".offline-ban-spool.json")),
@@ -281,16 +283,13 @@ ingress.js (including its bundled, pure-JS ws runtime), shared.js and ui.js (whi
 the secure-transport browser runtime) in this dist/ folder have ALREADY been obfuscated
 automatically (js-confuser).
 
-The three protected Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
+The four protected Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
 service (no local API key configured for this build), so obfuscating them is a manual step:
 
   [ ] stuff/client/client.lua
   [ ] stuff/server/server.lua
   [ ] stuff/shared/shared.lua
-
-IMPORTANT: stuff/clientloader/clientloader.lua must remain verbatim and must NOT be uploaded to
-Luraph. It is intentionally a tiny bootstrap; virtualizing it once in every target resource can
-stall its first server request and leave clients at "Awaiting scripts".
+  [ ] stuff/clientloader/clientloader.lua
 
 Steps:
   1. Upload each file above to Luraph's web UI (https://luraph.com) individually.
@@ -313,7 +312,8 @@ Steps:
        dist/Wails/stuff/client/client.lua
        dist/Wails/stuff/server/server.lua
        dist/Wails/stuff/shared/shared.lua
-  4. Only after all three replacements are done is dist/Wails/ actually deploy-ready.
+       dist/Wails/stuff/clientloader/clientloader.lua
+  4. Only after all four replacements are done is dist/Wails/ actually deploy-ready.
 
 Do not deploy dist/Wails/ with the verbatim .lua files still in place — that ships unobfuscated
 client/server logic.
@@ -397,7 +397,7 @@ async function main() {
   }
   console.log("");
   console.log(`See ${path.join("dist", "Wails", "OBFUSCATION-TODO.txt")} for the full checklist.`);
-  console.log("Do NOT deploy dist/Wails/ until all three files above have been replaced.");
+  console.log("Do NOT deploy dist/Wails/ until all four files above have been replaced.");
   console.log("!".repeat(70));
 }
 

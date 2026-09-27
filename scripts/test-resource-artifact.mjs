@@ -257,9 +257,13 @@ if (fs.existsSync(artifactRoot)) {
 }
 
 const bootstrapPath = "stuff/clientloader/clientloader.lua";
+// clientloader.lua was exempted from Luraph 2026-07 (a per-target VM stalled the auto
+// clientloader's first broker request, "Awaiting scripts"). It now carries its own bounded
+// readiness check (AGENTS.md, "Resource interlock") instead and is obfuscated like the rest
+// (Owner correction, 2026-09-26) - so it belongs in the manual checklist like every other Lua file.
 const luraphListBlock = blockBetween(buildScript, "const LURAPH_FILES_REL = [", "const RUNTIME_STATE_RELS");
-assert.doesNotMatch(luraphListBlock, /clientloader[\\/]clientloader\.lua/);
-assert.match(buildScript, /clientloader\/clientloader\.lua must remain verbatim/);
+assert.match(luraphListBlock, /path\.join\("stuff", "clientloader", "clientloader\.lua"\)/);
+assert.doesNotMatch(buildScript, /clientloader\/clientloader\.lua must remain verbatim/);
 
 // The bootstrap's request loop must arm its deadline before the first request, not on the first
 // server answer. server.lua's broker stays silent while the Wails session is not ready, so a

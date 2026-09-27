@@ -423,7 +423,7 @@ const cfxGlobal = {
   GetCurrentResourceName: () => "Wails",
   GetInvokingResource: () => invokingResource,
 };
-loadTransportCore({
+const cfxModule = loadTransportCore({
   exports: (name, fn) => cfxExports.set(name, fn),
   global: cfxGlobal,
   onNet: (name, fn) => netHandlers.set(name, fn),
@@ -435,6 +435,11 @@ assert.ok(cfxExports.has("wailsTransportCreateSession"));
 assert.ok(cfxExports.has("wailsTransportSendControl"));
 assert.ok(cfxExports.has("wailsTransportSetEvidenceWindow"));
 assert.ok(cfxExports.has("wailsInternalCapability"));
+// Session/heartbeat-key issuance is gated on this boot's integrity report having come back
+// VERIFIED (see the resource-interlock's key-coupling note in ingress.js) - real production only
+// ever reaches wailsTransportCreateSession after that, but this suite tests the transport layer
+// standalone, so it drives the same closure variable directly instead of mocking a full socket.
+cfxModule.setIntegrityVerifiedForTests();
 const internalEventCapability = cfxExports.get("wailsInternalCapability")();
 const cfxConfig = JSON.parse(cfxExports.get("wailsTransportCreateSession")(77));
 assert.ok(netHandlers.has(cfxConfig.c2sLanes[0]));

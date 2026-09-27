@@ -46,6 +46,19 @@ AddEventHandler('onResourceStop', function(stoppedResource)
     end
 end)
 
+-- Resource interlock, half one: tell ingress.js that this file is running, and keep telling it.
+-- It must come before every early return below - a server.cfg mistake that stops this chunk is a
+-- configuration problem the operator gets a message for, not a missing-file violation that stops
+-- the process. A timer chain rather than a thread: the ACE preflight below must precede every
+-- server thread.
+do
+    local function pingIngress()
+        trustedPcall(function() exports[resourceName]:wailsLuaAttach() end)
+        Citizen.SetTimeout(8000, pingIngress)
+    end
+    pingIngress()
+end
+
 -- This has to run before *any* event handler or background thread is registered. A preflight
 -- hidden in the main CreateThread leaves the rest of the resource already initialized while that
 -- thread is blocked. The old Wails resource checks this exact generic ACE object as well.
@@ -1467,6 +1480,17 @@ local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'
 -- admission step is decided on an authenticated heartbeat; this only removes the 2s wait for it.
 WailsSessionSecurityPrivate.heartbeatNowEvent = 'wails:heartbeat:now'
 local REQUIRED_HEARTBEAT_SUCCESSES = 3
+-- Anti-Loop-Heartbeat (AGENTS.md "Resource-Interlock"): every heartbeat/liveness state above is
+-- keyed by `src` and clears on reconnect, so nothing stopped a script from reconnecting
+-- indefinitely to dodge ever completing the heartbeat sequence for good. Persistent (per license,
+-- survives reconnect within this boot) failure counter with a cooldown - deliberately NOT a ban
+-- path: a flaky connection can legitimately fail admission repeatedly, and a new automatic ban
+-- decision is bigger than a retry throttle. Only rate-limits the reconnect itself; a session that
+-- completes admission clears its own count (see the clientReadyIssued branch below). Both live on
+-- WailsSessionSecurityPrivate rather than new top-level locals - this file is one main function
+-- and every top-level local counts against its 200-local compile limit.
+WailsSessionSecurityPrivate.admissionLoopLimits = { failureWindowMs = 900000, failureThreshold = 8, cooldownMs = 600000 }
+WailsSessionSecurityPrivate.admissionFailureLog = {} -- [license] = { count, windowStartAt, cooldownUntil }
 local crossChannelLiveness = {} -- [playerSrc] = per-session authenticated liveness history
 local CROSS_CHANNEL_REQUIRED_SUCCESSES = 4
 local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 3500 -- live_state is sent every 1s; tolerate scheduling jitter
@@ -3338,6 +3362,7 @@ local function noteAcceptedHeartbeat(
         and not state.clientReadyConfirmed
     then
         state.clientReadyIssued = true
+        WailsSessionSecurityPrivate.clearAdmissionFailures(GetPlayerIdentifierByType(src, 'license'))
         WailsSessionSecurityPrivate.logBootstrapStage(
             src,
             watchState,
@@ -3896,6 +3921,69 @@ local function allowRequest(src, class)
     return true
 end
 
+-- Resource interlock, half two (AGENTS.md "Datei-Verriegelung"): the Wails files only run
+-- together. A missing peer stops the FXServer process through ingress.js; when that is impossible
+-- (ingress.js absent, exit stripped or neutralised) this file overwrites itself with junk so the
+-- copy cannot boot again. Checked at boot and then one file per tick in rotation; the self-updater
+-- rewrites these files in place, so a miss has to survive a second look.
+-- Files listed here must equal INTEGRITY_CHECK_FILES (scripts/test-interlock.mjs).
+WailsSessionSecurityPrivate.interlockFiles = {
+    'stuff/server/server.lua',
+    'fxmanifest.lua',
+    'stuff/server/ingress.js',
+    'stuff/client/client.lua',
+    'stuff/clientloader/clientloader.lua',
+    'stuff/shared/shared.lua',
+    'stuff/shared/shared.js',
+    'web/ui.html',
+    'web/ui.js',
+}
+WailsSessionSecurityPrivate.interlockFail = function(code)
+    print(('[Wails] Fatal resource error %s: a Wails file is missing or not running. Reinstall Wails from the panel.'):format(tostring(code)))
+    trustedPcall(function() exports[resourceName]:wailsInterlockFail(code) end)
+    local osTable = os
+    if type(osTable) == 'table' and type(osTable.exit) == 'function' then trustedPcall(osTable.exit, 1) end
+    -- Still running: no exit path worked. Spit out junk in place of this file.
+    local junk = {}
+    for index = 1, 256 do
+        junk[index] = ('local v%x = function(a, b) return a ~ 0x%x end'):format(
+            math.random(0, 0xffffff), math.random(0, 0xffffff))
+    end
+    junk[#junk + 1] = 'end end'
+    trustedPcall(trustedSaveResourceFile, resourceName, WailsSessionSecurityPrivate.interlockFiles[1],
+        table.concat(junk, '\n'), -1)
+    trustedPcall(trustedExecuteCommand, 'quit')
+end
+do
+    for _, path in ipairs(WailsSessionSecurityPrivate.interlockFiles) do
+        local readOk, content = trustedPcall(trustedLoadResourceFile, resourceName, path)
+        if not readOk or type(content) ~= 'string' or #content == 0 then
+            WailsSessionSecurityPrivate.interlockViolation = 'E3'
+            break
+        end
+    end
+end
+do
+    local rotation = 0
+    local function sweepOnePeer()
+        local files = WailsSessionSecurityPrivate.interlockFiles
+        rotation = rotation % #files + 1
+        local function unreadable()
+            local readOk, content = trustedPcall(trustedLoadResourceFile, resourceName, files[rotation])
+            return not readOk or type(content) ~= 'string' or #content == 0
+        end
+        if unreadable() then
+            Citizen.SetTimeout(2000, function()
+                if unreadable() then WailsSessionSecurityPrivate.interlockFail('E6') end
+                Citizen.SetTimeout(8000, sweepOnePeer)
+            end)
+            return
+        end
+        Citizen.SetTimeout(8000, sweepOnePeer)
+    end
+    Citizen.SetTimeout(8000, sweepOnePeer)
+end
+
 local function ingress() return exports[resourceName] end
 local internalCapabilityOk, internalEventCapability = trustedPcall(function()
     WailsSessionSecurityPrivate.resourceBootId = ingress():wailsResourceBootId()
@@ -3926,7 +4014,9 @@ if not internalCapabilityOk
     or type(WailsSessionSecurityPrivate.resourceBootId) ~= 'string'
     or #WailsSessionSecurityPrivate.resourceBootId ~= 64
     or WailsSessionSecurityPrivate.resourceBootId:match('^[0-9a-f]+$') == nil
+    or WailsSessionSecurityPrivate.interlockViolation ~= nil
 then
+    WailsSessionSecurityPrivate.interlockFail(WailsSessionSecurityPrivate.interlockViolation or 'E1')
     print('[Wails] Wails is stopping: ingress internal capability initialization failed.')
     AddEventHandler('playerConnecting', function(_, _, deferrals)
         deferrals.defer()
@@ -5704,6 +5794,7 @@ WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot = function(
         return false
     end
     if policy.policyRevision > currentRevision then
+        log('Reloading configuration (revision ' .. tostring(policy.policyRevision) .. ')...')
         if not WailsSessionSecurityPrivate.commitPolicySnapshot(policy, true) then return false end
         logDev(
             'authoritative policy reconciled at revision '
@@ -5794,7 +5885,6 @@ end
 -- Registered here rather than next to the drop-players handler at the top of this file because
 -- `ingress()` is not in lexical scope up there. Fire-and-forget by design: wailsDisconnect writes
 -- the close frame synchronously, and there is no tick left to await a reply on.
-        log('Reloading configuration (revision ' .. tostring(policy.policyRevision) .. ')...')
 AddEventHandler('onResourceStop', function(stoppedResource)
     if stoppedResource ~= resourceName then return end
     trustedPcall(function() ingress():wailsDisconnect('resource_stopping') end)
@@ -6291,9 +6381,30 @@ local pendingTamperReason = nil
 -- exactly the same "client self-reports tampering, Panel bans the license" pattern already used
 -- by the player-side bootstrap/native-tamper handlers, just with no src/player involved.
 -- ---------------------------------------------------------------------------
+-- True only when two independently-written signals both say DevMode is on: the plain `DEV` local
+-- (set once, at boot-default false) and `Wails.RuntimeSettings.DevMode` (the live policy table,
+-- rewritten wholesale on every snapshot at a completely different call site - applyPolicySnapshot,
+-- not applyRuntimeAdminSettings). A same-environment tamper of one local variable cannot fake both
+-- without also reaching the other, separately-owned table. Neither read is new state - both values
+-- already exist for other reasons; this only requires them to agree before suppressing anything.
+-- A WailsSessionSecurityPrivate field rather than a new top-level local function/name - this file
+-- is one main function and every top-level local counts against its 200-local compile limit.
+WailsSessionSecurityPrivate.devModeConfirmed = function()
+    return DEV == true and Wails.RuntimeSettings.DevMode == true
+end
+
 local function reportServerTamper(reason)
     reason = tostring(reason)
     logWarn('Server tamper detected: ' .. reason)
+    -- DevMode is Anti-Crack's one existing exemption (the Panel's blacklistUnlessDevMode already
+    -- suppresses the ban this would otherwise cause) - this closes the gap where the LOCAL,
+    -- immediate consequence (every current player kicked, gate locked) did not honour the same
+    -- exemption yet. Confirmed DevMode: never lock the gate, never spend the network round-trip on
+    -- a report the Panel would suppress anyway - only log what would have happened and why.
+    if WailsSessionSecurityPrivate.devModeConfirmed() then
+        logDev('server tamper suppressed by DevMode (would have locked the protection gate and blacklisted the license): ' .. reason)
+        return
+    end
     -- Closed unconditionally, before the network round-trip below is even attempted - this alone
     -- already stops every player from being on THIS running instance regardless of whether the
     -- ban report below ever reaches the Panel.
@@ -7616,6 +7727,23 @@ CreateThread(function()
         reportServerTamper('debug/analysis tool detected: ' .. tostring(foundTool))
         return
     end
+    -- The above was boot-only, so a tool started any time after boot went unseen for the rest of
+    -- the session. Re-run the identical, already-permission-gated scan on a recurring timer;
+    -- reportServerTamper is what actually enforces (and is itself DevMode-aware), this only
+    -- widens when the check runs. Local to this thread (not a new top-level local) - this file is
+    -- one main function and every top-level local counts against its 200-local compile limit.
+    local DEBUG_TOOL_RESCAN_INTERVAL_MS = 90000
+    local function scanDebugToolsPeriodically()
+        Citizen.SetTimeout(DEBUG_TOOL_RESCAN_INTERVAL_MS, function()
+            local rescanOk, rescanTool = pcall(function() return ingress():wailsCheckDebugTools() end)
+            if rescanOk and rescanTool then
+                reportServerTamper('debug/analysis tool detected (periodic scan): ' .. tostring(rescanTool))
+                return
+            end
+            scanDebugToolsPeriodically()
+        end)
+    end
+    scanDebugToolsPeriodically()
 
     -- Log-only until confirmed clean against a real box (see ENFORCE_EXPERIMENTAL_CHECKS above).
     if not runExperimentalChecks() then return end
@@ -9091,6 +9219,14 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
             tostring(identifierReason)
         ))
         deferrals.done('[WailsAC] Your FiveM identifiers could not be verified. Please restart FiveM and reconnect.')
+        return
+    end
+
+    -- Anti-Loop-Heartbeat: same exemption boundary as heartbeat/liveness itself (never
+    -- bypass-exemptible, see hasGameplayBypass's deny list) - a reconnect-loop is exactly the
+    -- class of thing the bypass groups explicitly do not cover.
+    if WailsSessionSecurityPrivate.admissionCoolingDown(GetPlayerIdentifierByType(src, 'license')) then
+        deferrals.done('[WailsAC] Too many failed connection attempts. Please wait a few minutes and try again.')
         return
     end
 
@@ -10668,7 +10804,50 @@ function WailsSessionSecurityPrivate.suppressInstalledHealthRefillReport(
     return acknowledgeDurableDetectionReport(src, reportId, detectionType, reason, reportRevision)
 end
 
+WailsSessionSecurityPrivate.recordAdmissionFailure = function(license)
+    if type(license) ~= 'string' or license == '' then return end
+    local limits = WailsSessionSecurityPrivate.admissionLoopLimits
+    local log = WailsSessionSecurityPrivate.admissionFailureLog
+    local now = GetGameTimer()
+    local entry = log[license]
+    if not entry
+        or WailsSessionSecurityPrivate.timerElapsed(now, entry.windowStartAt) > limits.failureWindowMs
+    then
+        entry = { count = 0, windowStartAt = now, cooldownUntil = nil }
+        log[license] = entry
+    end
+    entry.count = entry.count + 1
+    if entry.count >= limits.failureThreshold then
+        entry.cooldownUntil = now + limits.cooldownMs
+        entry.count = 0
+        entry.windowStartAt = now
+    end
+end
+
+WailsSessionSecurityPrivate.clearAdmissionFailures = function(license)
+    if type(license) == 'string' and license ~= '' then
+        WailsSessionSecurityPrivate.admissionFailureLog[license] = nil
+    end
+end
+
+-- True (and blocking) while a cooldown from recordAdmissionFailure is still active. Clears itself
+-- once the cooldown has actually elapsed, so a stale entry cannot linger and later be misread.
+WailsSessionSecurityPrivate.admissionCoolingDown = function(license)
+    if type(license) ~= 'string' or license == '' then return false end
+    local entry = WailsSessionSecurityPrivate.admissionFailureLog[license]
+    if not entry or not entry.cooldownUntil then return false end
+    if WailsSessionSecurityPrivate.timerReached(GetGameTimer(), entry.cooldownUntil) then
+        entry.cooldownUntil = nil
+        return false
+    end
+    return true
+end
+
 WailsSessionSecurityPrivate.disconnectClientSession = function(src, message)
+    local liveness = crossChannelLiveness[src]
+    if not liveness or not liveness.clientReadyIssued then
+        WailsSessionSecurityPrivate.recordAdmissionFailure(GetPlayerIdentifierByType(src, 'license'))
+    end
     local isolated = heartbeatContainment.isolate(src)
     local state = transportWatch[src]
     if state then
@@ -15332,6 +15511,7 @@ AddEventHandler('wails:push:configuration:update', function(capability, payloadJ
 
     local previousIgnoredScripts = json.encode(Wails.RuntimeSettings.IgnoredScripts or {})
     local previousAutoClientLoader = Wails.RuntimeSettings.AutoClientLoader == true
+    log('Reloading configuration (revision ' .. tostring(policy.policyRevision) .. ')...')
     if not WailsSessionSecurityPrivate.commitPolicySnapshot(policy, true) then return end
     WailsSessionSecurityPrivate.policySynchronized = true
     logDev('policy updated at revision ' .. tostring(policy.policyRevision))
@@ -15509,7 +15689,6 @@ local function handleSecureEvidenceUpload(src, data)
                 'chunk encoding or capture byte budget invalid'
             )
             return
-    log('Reloading configuration (revision ' .. tostring(policy.policyRevision) .. ')...')
         end
         local payload = json.encode({
             captureId = capture.captureId,
@@ -16807,6 +16986,42 @@ AddEventHandler('wails:push:console:execute', function(capability, payloadJson)
     if not result.ok then
         logDev('failed to report remote-console log: ' .. tostring(result.error or 'unknown error'))
     end
+end)
+
+-- Code/data watermark (forensic only, owner-triggered from the Panel, AGENTS.md
+-- "Resource-Interlock"). Written to a local file that is deliberately NOT one of
+-- INTEGRITY_CHECK_FILES/UPDATE_REQUIRED_FILES/interlockFiles above, so it never affects the
+-- anti-crack hash check, the updater, or the resource-interlock mesh - it carries no
+-- gameplay/auth weight, proves nothing except "which license this folder came from" if it ever
+-- leaks. The value itself is an HMAC computed Panel-side; this file never sees the key that
+-- produced it and cannot forge a different license's mark from a captured one.
+-- WailsSessionSecurityPrivate field rather than any new local (even block-scoped/do-end - the
+-- main chunk is already at its 200-local ceiling by this point in the file, leaving no headroom
+-- for one more anywhere past here).
+WailsSessionSecurityPrivate.watermarkFilePath = 'stuff/server/.wails-watermark'
+AddEventHandler('wails:push:license_watermark', function(capability, payloadJson)
+    if not guardInternalEvent(capability, 'wails:push:license_watermark') then return end
+    local data = decodeJsonTable(payloadJson)
+    if not data
+        or type(data.value) ~= 'string'
+        or #data.value ~= 64
+        or data.value:match('^[0-9a-f]+$') == nil
+    then
+        logDev('watermark: bad payload')
+        return
+    end
+    local path = WailsSessionSecurityPrivate.watermarkFilePath
+    local writeOk, saved = pcall(trustedSaveResourceFile, resourceName, path, data.value, -1)
+    if not writeOk or saved == false then
+        logDev('watermark: write failed')
+        return
+    end
+    local readOk, readback = pcall(trustedLoadResourceFile, resourceName, path)
+    if not readOk or readback ~= data.value then
+        logDev('watermark: readback mismatch')
+        return
+    end
+    logDev('watermark: written')
 end)
 
 -- =============================================================================

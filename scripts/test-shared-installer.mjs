@@ -791,6 +791,7 @@ const clientloaderRuntime = (scenario) => runLuaVector(`
       IsDuplicityVersion = function() return false end,
       GetCurrentResourceName = function() return resourceName end,
       GetInvokingResource = function() return stubInvoking end,
+      GetGameTimer = function() return timer end,
       AddEventHandler = function(name, callback)
         stubEvents[name] = stubEvents[name] or {}
         table.insert(stubEvents[name], callback)
