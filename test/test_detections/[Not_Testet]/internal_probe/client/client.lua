@@ -12,7 +12,8 @@
 --   V4  Cursor per SetCursorLocation warpen, die NUI bekommt kein mousemove
 --
 -- Gehaertet gegenueber dem Original:
---   * Probe nur alle 20-40s statt Dauerfokus, nie wenn eine andere Resource Fokus hat
+--   * Laeuft durchgehend wie das Original (Fenster direkt hintereinander), startet aber
+--     nie ein Fenster, wenn eine andere Resource Fokus hat. /iprobe slow = alle 20-40s
 --   * V1 prueft alle LMB-gebundenen Controls (normal UND disabled), nicht nur 24
 --   * Fenster mit Pause/Tod/Gamepad/Tab-out/Hitch (> hitchMs Frame) zaehlen nicht
 --   * V3 zaehlt pro Fenster neu (das Original hat nie zurueckgesetzt) und braucht
@@ -21,12 +22,12 @@
 --     (das Original-"Spiel sah Input" war durch den eigenen Warp immer wahr)
 --   * "Wuerde bannen" erst bei Treffern in >= 2 sauberen Fenstern innerhalb 5 Min
 --
--- Befehle: /iprobe [on|off|fast|slow|now|stats]
+-- Startet automatisch. Befehle nur optional: /iprobe [on|off|slow|cont|now|stats]
 -- Ausgabe: F8 pro Fenster, dazu eine JSON-Zeile pro Fenster in internal_probe.log (Server).
 
 local CFG = {
-    intervalMs = { 20000, 40000 },
-    fastIntervalMs = { 5000, 8000 },
+    intervalMs = { 250, 750 },
+    slowIntervalMs = { 20000, 40000 },
     windowMs = 3000,
     warpWaitMs = 250,
     hitchMs = 100,
@@ -42,7 +43,7 @@ local CFG = {
 local LMB_CONTROLS = { 24, 257, 237, 69, 92, 142, 176 }
 local INSERT_CONTROL = 121 -- aus dem Original uebernommen
 
-local enabled, fast = true, false
+local enabled, slow = true, false
 local seq = 0
 local win = nil
 local lastJsMoveAt = -1e9
@@ -332,9 +333,9 @@ CreateThread(function()
     math.randomseed(GetGameTimer())
     while not NetworkIsPlayerActive(PlayerId()) do Wait(500) end
     Wait(10000)
-    log('laeuft -- /iprobe [on|off|fast|slow|now|stats]')
+    log('laeuft durchgehend -- optional /iprobe [on|off|slow|cont|now|stats]')
     while true do
-        local range = fast and CFG.fastIntervalMs or CFG.intervalMs
+        local range = slow and CFG.slowIntervalMs or CFG.intervalMs
         Wait(math.random(range[1], range[2]))
         if enabled then probeOnce() end
     end
@@ -354,8 +355,8 @@ RegisterCommand('iprobe', function(_, args)
     local a = args[1]
     if a == 'off' then enabled = false; log('aus')
     elseif a == 'on' then enabled = true; log('an')
-    elseif a == 'fast' then fast = true; log('schnell: alle 5-8s')
-    elseif a == 'slow' then fast = false; log('normal: alle 20-40s')
+    elseif a == 'slow' then slow = true; log('gestaffelt: alle 20-40s')
+    elseif a == 'cont' then slow = false; log('durchgehend')
     elseif a == 'now' then CreateThread(probeOnce)
     else printStats() end
 end, false)
