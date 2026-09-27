@@ -337,6 +337,15 @@
       (3) Metro-/Zug-Scripts mit Spielern an Stationen -> werden Züge gecancelt? (4) DevMode an, Menü
       „Kick from Vehicle Method 1“ mehrfach -> tauchen `enter-vehicle task`-/`lost the driver seat`-
       Zeilen im Dev-Log auf, und mit welchen Task-Typen? Erst danach über ein Urteil entscheiden.
+- [ ] **Herkunftsprüfung und monitor-Guard live verifizieren (Stand 2026-09-27).** Vor dem Einschalten
+      von `AntiCodeInjection`/`AntiThreadInjection` bei Kunden: (1) Frischer Join auf ESX und QBCore mit
+      ox_lib, Auto Clientloader an und aus: kein einziger Report (sonst Fehlban-Quelle mit Datei/Zeile
+      aus dem Dev-Log bestimmen). (2) Resources mit `load()`-Konfig, obfuskierte Paid-Scripts, Scripts,
+      die Natives über Tabellen-Aliase rufen. (3) `monitor`: Installer schreibt den Guard-Block, txAdmin-
+      Menü (Noclip, Spectate, Heal, TP, Spawn, Kick/Ban) funktioniert, Restart über txAdmin geht, nach
+      einem Artifact-Update installiert Wails neu. (4) hexmenu laden und ein paar Features nutzen: Reports
+      aus `monitor`? Welchen Chunk-Namen setzt Macho (`?[` erwartet)? (5) Upgrade eines bestehenden
+      Servers: Blöcke ohne `dependency 'Wails'` neu geschrieben, einmaliger Neustart, danach Admission ok.
 - [ ] **hexmenu-Lanes live verifizieren (Stand 2026-09-27).** (1) `AntiAttachToPlayer`: hexmenu
       „Attach Vehicle“ (BMX) auf einen zweiten Spieler -> Ban des Täters, nicht des Opfers? Wie lange
       nach `entityCreating` hängt das Fahrzeug schon am Ped (reichen 2 s)? Gegentest: Bike-Carry-Script.

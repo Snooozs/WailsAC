@@ -1127,6 +1127,13 @@ function collectSharedInstallerInventory(ignoredResources) {
 }
 
 function validateSharedInstallerResult(value) {
+    // Every reason shared.js can push, including started_before_wails: accepting only the first made
+    // the whole installer result invalid, which locks the protection gate.
+    const INSTALLER_WARNING_REASONS = new Set([
+        'existing_clientloader_detected',
+        'started_before_wails',
+        'monitor_guard_unwritable',
+    ]);
     if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
     const result = {};
     for (const key of ['installed', 'updated', 'removed', 'unchanged', 'skipped']) {
@@ -1156,7 +1163,7 @@ function validateSharedInstallerResult(value) {
     for (const entry of value.clientLoader.warnings) {
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)
             || typeof entry.resource !== 'string' || !/^[A-Za-z0-9_.-]{1,128}$/.test(entry.resource)
-            || entry.reason !== 'existing_clientloader_detected') {
+            || !INSTALLER_WARNING_REASONS.has(entry.reason)) {
             return null;
         }
         result.clientLoader.warnings.push({ resource: entry.resource, reason: entry.reason });

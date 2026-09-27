@@ -7081,9 +7081,23 @@ function WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(expectEm
             return false
         end
         local entry = catalog[name]
-        if entry and entry.status == 'instrumented' then
+        if name:lower() == 'monitor' then
+            -- Either untouched, or exactly the client-only guard block under its own marker (an
+            -- unwritable artifact folder leaves it untouched). Never a "6" marker, loader or server lane.
+            local guardMatches =
+                WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'wails_shared_integration', 'guard')
+            local unguarded = markerCount == 0 and clientLua == 0
+            local guarded = markerCount == 1 and guardMatches == 1 and clientLua == 1
+            if not (unguarded or guarded) or markerMatches ~= 0
+                or clientJs ~= 0 or serverLua ~= 0 or serverJs ~= 0
+                or sharedLua ~= 0 or sharedJs ~= 0 or clientLoader ~= 0
+            then
+                return false
+            end
+        elseif entry and entry.status == 'instrumented' then
             seen[name] = true
-            if markerMatches ~= 1 or markerCount ~= 1 or dependencyMatches < 1
+            -- No dependency requirement: the managed block no longer declares one.
+            if markerMatches ~= 1 or markerCount ~= 1
                 or clientLua ~= (entry.clientLua and 1 or 0)
                 or clientJs ~= (entry.clientJs and 1 or 0)
                 or serverLua ~= (entry.serverLua and 1 or 0)
@@ -7263,6 +7277,8 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
         if type(warning) == 'table' and warning.reason == 'existing_clientloader_detected' then
             logWarn(('Auto Clientloader detected an existing loader in %s; the resource kept its own loader.')
                 :format(tostring(warning.resource)))
+        elseif type(warning) == 'table' and warning.reason == 'monitor_guard_unwritable' then
+            logWarn('Could not write the txAdmin monitor manifest; injection guard for monitor is inactive.')
         end
     end
     if #errors > 0 then

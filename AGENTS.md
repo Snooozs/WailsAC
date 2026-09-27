@@ -1386,25 +1386,52 @@ deployed/getestet.
   gesetzt, sodass der darauffolgende FXServer-Boot den normalen Auto-Installer erneut ausführt.
   `wails install` führt jederzeit einen normalen Install-/Update-Scan aus und löscht einen noch
   offenen Einmal-Skip. Beide Modi laufen im selben isolierten Worker.
-- Die txAdmin-Systemresource `monitor` ist im Installer hart ausgeschlossen. Weder Shared-
-  Instrumentierung noch Auto Clientloader dürfen unabhängig von Panel-Config oder Remote-Ignore-
-  Liste jemals dort installiert werden. Findet ein neuer Installer einen gültigen alten
+- **Der Auto Clientloader darf `monitor` nie anfassen** (Owner-Vorgabe 2026-09-23, gilt
+  **nur** für den Auto Clientloader). Findet ein neuer Installer einen gültigen alten
   `.wails-clientloader-state.json`-Stand in `monitor`, stellt er das Originalmanifest wieder her
-  und entfernt den verwalteten State. **Owner-Vorgabe (2026-09-23): auf gar keinen Fall.** Deshalb
-  drei unabhängige Sperren: die Installer-Entscheidung, eine letzte Prüfung direkt vor jedem
-  Manifest-Schreiben (`hard_ignored_resource_write_refused`, erlaubt nur den Rückbau aufs verifizierte
-  Original) und der Laufzeit-Broker auf beiden Seiten (`normalizeAutoClientLoaderResource`,
+  und entfernt den verwalteten State. Drei unabhängige Sperren: die Installer-Entscheidung, eine
+  letzte Prüfung direkt vor jedem Manifest-Schreiben (`hard_ignored_resource_write_refused`, erlaubt
+  nur das verifizierte Original oder genau Original plus Guard-Block, nie Loader oder Dependency)
+  und der Laufzeit-Broker auf beiden Seiten (`normalizeAutoClientLoaderResource`,
   `CL.invokingManagedResource`). Keine davon entfernen, weil eine andere sie „schon abdeckt“.
+- **`monitor` bekommt nur die Wächter (Owner-Entscheidung 2026-09-27).** AGENTS.md hatte die
+  Clientloader-Vorgabe vom 2026-09-23 auch auf die Shared-Instrumentierung bezogen; deren Ausschluss
+  stammte aber aus `0f43fbc` (2026-08-13) ohne Owner-Entscheidung. Die Menüs injizieren fast alles
+  in `monitor`, deshalb schreibt der Installer dort einen eigenen Block: Marker
+  `wails_shared_integration 'guard'` (nicht `6`) und nur `client_script '@Wails/stuff/shared/shared.lua'`,
+  sofern `monitor` Client-Lua hat. `shared.lua` erkennt `monitor` (`guardOnly`) und beendet sich
+  serverseitig sofort (dort läuft txAdmins Kern, und die Anti-Backdoor-Wrapper um
+  `PerformHttpRequest` würden dessen HTTP als Backdoor melden). Clientseitig laufen nur
+  Herkunftsprüfung, Thread-Wächter und Executor-API-Scan: keine Event-Brücke (txAdmins Menü-Events
+  zum Server brächen), keine Beobachtungen (txAdmins Teleports/Heals dürfen keine Witnesses prägen).
+  Der eigene Markerwert ist tragend: jede Vertrauensentscheidung, die auf Marker `6` prüft
+  (Event-Brücke, lokale Cross-Resource-Events in `shared.lua`/`shared.js`, `ObserveInstalledAction`,
+  `IsInstalledEventIgnored`, `RegisterInstalledEventBridge`, serverseitig `isLiveInstalledHookResource`),
+  schließt `monitor` damit ohne Sonderfall aus. Mit Marker `6` hätte ein aus `monitor` injiziertes
+  `TriggerEvent('esx_ambulancejob:revive')` als legitimes Cross-Resource-Event gegolten. `guard` lassen
+  nur `ReportInstalledInjection` (ohne Server-Event), `ReportInstalledExecutorApi`,
+  `ReportInstalledThreadInjection`, `ReportInstalledSchedulerTamper` und der Readiness-Probe zu, jeweils
+  nur für den Namen `monitor`. Der Katalog-Eintrag bleibt `ignored`/`trustedBootstrapIgnored` (kein
+  Event-Katalog, keine strikten Intents); `sharedInstallerLiveMetadataMatches` akzeptiert für `monitor`
+  entweder gar nichts oder genau Guard-Marker plus `client_script`. Nach jedem FXServer-Artifact-Update
+  ist `monitor` wieder original, der nächste Boot installiert neu und startet einmal neu. Ist der
+  Artifact-Ordner schreibgeschützt, gibt es nur die Warnung `monitor_guard_unwritable`, keinen
+  Installer-Fehler. `IgnoredScripts` mit `monitor` nimmt es ganz heraus.
+- **Kein `dependency 'Wails'` mehr im verwalteten Block (Stand 2026-09-27, Owner-Entscheidung).**
+  `shared.lua`/`shared.js` warten beidseitig zur Laufzeit auf Wails (Server: `onServerResourceStart`,
+  Client: Readiness-Handshake), die Dependency erzwang nur die Startreihenfolge. Bestehende Blöcke
+  werden beim nächsten Installer-Lauf ohne sie neu geschrieben (einmaliger Neustart). Der Live-Abgleich
+  verlangt sie nicht mehr. Der Validator in `ingress.js` akzeptiert jetzt alle Installer-Warnungen;
+  vorher machte `started_before_wails` bei eingeschaltetem Auto Clientloader den ganzen Bericht
+  ungültig, und `server.lua` schloss daraufhin das Protection-Gate.
 - **Der Auto Clientloader konvertiert keine Resource, die vor Wails gestartet ist** (Owner-Vorgabe
   2026-09-23). `ingress.js` hält beim Laden (erstes Wails-Script) fest, welche Resources schon
   `started`/`starting` sind — `server.cfg` davor oder als Abhängigkeit vorher gestartet — und merkt
   sich das in `GlobalState['wails:startedBeforeWails']`: überlebt `restart Wails` (wo sonst alles
   als „vorher“ gälte), aber keinen Server-Neustart. Der Installer überspringt diese Resources mit
   Warnung `started_before_wails` und baut eine bestehende Konvertierung zurück; ohne Snapshot
-  (`null`) verweigert er jede Konvertierung. Offen für den Livetest: Weil die Shared-Instrumentierung
-  `dependency 'Wails'` setzt, startet eine in der `server.cfg` frühere Resource ab dem zweiten Boot
-  Wails als Abhängigkeit — sie muss dabei als `starting` gemeldet werden, sonst wird sie eine Runde
-  später doch konvertiert.
+  (`null`) verweigert er jede Konvertierung. Seit der verwaltete Block kein `dependency 'Wails'` mehr
+  setzt, startet eine frühere Resource Wails nicht mehr als Abhängigkeit mit.
 - `RuntimeLicenseSettings.AutoClientLoader` ist ein standardmäßig deaktiviertes Beta-Feature. Das
   Panel verlangt bei jedem Einschalten eine ausdrückliche Lua-only-Bestätigung. Der Installer
   konvertiert ausschließlich statische lokale Lua-`client_script(s)`; JS, C#, NUI und Shared-Skripte
@@ -2020,13 +2047,13 @@ deployed/getestet.
     Server löscht und bannt ausschließlich, wenn der Ersteller-Record den Melder als den Client
     bestätigt, der das Entity erzeugt hat; ein txAdmin-Spawn löst `entityCreating` nie aus und hat
     keinen Record. `entityRemoved` löscht den Record, damit eine wiederverwendete netId nie den
-    Ersteller eines gelöschten Spieler-Entities erbt. `monitor` bleibt **uninstrumentiert** (Owner-Sperre
-    2026-09-23) — das hier beobachtet nur von außen.
-  - **`AntiCodeInjection`** (`shared.lua`, Client): 19 Spawn-/Kill-Natives (auch per
-    `Citizen.InvokeNative`-Hash) werden gewrappt; hat der Lua-Stack keinen Frame aus einer Datei der
-    Resource (`managedCallerInfo`), meldet `ReportInstalledInjection` (Marker `6`, ≤ 8/10 s pro
-    Resource). Stolperdraht, keine Mauer: injizierter Code teilt den Lua-State. Fehlalarm-Risiko:
-    Resources, die eigenen Code per `load()` unter fremdem Chunk-Namen nachladen. Der
+    Ersteller eines gelöschten Spieler-Entities erbt. Seit 2026-09-27 trägt `monitor` zusätzlich den
+    Guard-Block (siehe Legacy-Detection-Härtung): injizierter Code dort fällt dann direkt über
+    `AntiCodeInjection`/`AntiThreadInjection` auf, diese Lane bleibt die Außensicht.
+  - **`AntiCodeInjection`** (`shared.lua`, Client): seit 2026-09-27 jede Native, die `shared.lua`
+    hookt (Liste und Ausnahmen unter „Herkunftsprüfung über den ganzen Stack“), die 35 Spawn-/Kill-/
+    Übernahme-Natives auch per `Citizen.InvokeNative`-Hash. Meldung über `ReportInstalledInjection`
+    (≤ 8/10 s pro Resource). Stolperdraht, keine Mauer: injizierter Code teilt den Lua-State. Der
     `Citizen.InvokeNative`-Wrapper ist zugleich der erwartete Wert der Tier-A-Wache.
 - **Macho-Menü-Lanes, Runde 2 (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, alle
   drei Schalter aus; nie auf einem FXServer gelaufen).**
@@ -2179,9 +2206,41 @@ deployed/getestet.
   `SetEntityInvincible`, `SetPlayerInvincible`, `SetEntityProofs`, `SetEntityVisible` und
   `GiveWeaponComponentToPed`, auch per `Citizen.InvokeNative`-Hash. Der Stack-Walk endet beim ersten
   Resource-Frame, bei legitimem Code nach wenigen Ebenen.
-  - **Gemeinsame Grenze:** Chunk-Namen sind fälschbar (`load(code, '@resource/client.lua')`), und ein
-  Tail-Call `return Native(...)` ohne weiteren Resource-Frame sieht aus wie injiziert. Kein legitimer
-  `return CreateThread(...)` in 58 Thread-Starts der ESX-/QBCore-Quellen.
+  - **Gemeinsame Grenze:** Ein Tail-Call `return Native(...)` ohne weiteren Resource-Frame sieht aus wie
+  injiziert. Kein legitimer `return CreateThread(...)` in 58 Thread-Starts der ESX-/QBCore-Quellen.
+  Gefälschte Chunk-Namen prüft seit 2026-09-27 die Herkunftsprüfung gegen die Datei.
+- **Herkunftsprüfung über den ganzen Stack (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert;
+  läuft unter `AntiCodeInjection`/`AntiThreadInjection`, beide aus; nie auf einem FXServer gelaufen).**
+  `provenance.check` in `shared.lua` (Client) ersetzt für die Wächter den Erste-Treffer-Walk von
+  `managedCallerInfo`; der bleibt unverändert für Event-Intents, die an seiner Datei/Zeile hängen.
+  - **Jeder Lua-Frame muss erklärbar sein:** eigene, im Manifest deklarierte Datei (`client_script`,
+    `shared_script`, `file`, Globs), Dateien einer deklariert eingebundenen Resource (`@ox_lib/init.lua`
+    öffnet `@ox_lib/`), Clientloader-Chunks, der deklarierte Clientloader-Stub, `citizen:/` und
+    `shared.lua` selbst (Quelle beim Laden per `debug.getinfo` ermittelt, nicht als Name angenommen). Ein
+    fremder Frame irgendwo im Stack ist `injected`; das fängt auch injizierten Code, der eine Native über
+    einen Helfer der Resource ruft. Der direkte Aufrufer muss eine Resource-Datei sein (Thread-Starts
+    dürfen auch aus `citizen:/` kommen). Ist das Manifest nicht lesbar, wird die Deklaration nicht
+    beurteilt.
+  - **Ein Frame muss zu seiner Datei passen** (`LoadResourceFile`, beim Laden gecaptured): Pfad nicht
+    deklariert → `forged-file`; Zeile oder `linedefined` hinter dem Dateiende → `forged-line`; auf
+    `linedefined` steht kein `function` → `forged-function`; die Zeile des direkten Aufrufers nennt weder
+    die Native noch `InvokeNative` noch einen Alias, den die Datei ihr zuweist (`local spawn =
+    CreateVehicle`, `Citizen.CreateThread`) → `forged-callsite`. Nicht beurteilt wird die Aufrufstelle,
+    wenn der Wrapper per Tail-Call erreicht wurde oder die Datei die Native nirgends nennt (obfuskiert
+    oder dynamisch gebaut); eine nicht lesbare Datei bleibt ganz unbeurteilt. Urteile werden pro
+    Frame/Aufrufstelle gecacht.
+  - **Owner-Entscheidung:** auch `forged-callsite` bannt, trotz Hinweis auf Aliase in Tabellen, Wrapper
+    und obfuskierten Code, der den Namen noch irgendwo enthält.
+  - **Bewacht** sind die 35 Natives mit Hash plus jede Native, die `shared.lua` hookt, außer denen, die
+    Scripts jeden Frame rufen: `SetPedMoveRateOverride` (meldet stattdessen die gedrosselte Beobachtung),
+    `SetVehicleEngineTorqueMultiplier`, `SetWeaponDamageModifierThisFrame`, `DrawSprite`,
+    Control/Cursor/Keyboard-Update, Scaleform- und Texture-Dict-Requests. `client.lua`s
+    `InstalledInjectionNativeNames` und die Guard-Liste sind dieselbe Menge
+    (`test-legacy-detection-coverage.mjs` prüft das und dass jede neu gehookte Native bewacht wird).
+  - **Grenzen:** Aufrufe über Exports anderer Resources laufen in deren Lua-State und zeigen dort nur
+    deren Frames. Code in Machos isolierter Runtime (`MachoIsolatedInject`) und Hooks unterhalb von Lua
+    sieht keine Stack-Prüfung. Fehlalarm-Risiko: Code, der per `load()` ohne Chunk-Namen oder aus nicht
+    deklarierten Dateien läuft.
 - **`AntiSlowNoClip` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, aus; nie auf einem
   FXServer gelaufen).** Die Rate-Lanes (`NoClip` horizontal ab 12 m/s, vertikal ab 8 m/s,
   `AntiReplicatedFastRun` ab 9,5 m/s) sehen langsames Noclip nicht. Diese Lane urteilt im

@@ -13272,6 +13272,19 @@ assert.deepEqual(
   validExistingLoaderResult.clientLoader.warnings,
   "installer bridge must accept the worker's existing-loader warning contract",
 );
+// Every warning reason the worker pushes must pass; an unknown one must not. Accepting only the
+// first made the whole result invalid, which locks the protection gate.
+for (const reason of ["started_before_wails", "monitor_guard_unwritable"]) {
+  const withReason = JSON.parse(JSON.stringify(validExistingLoaderResult));
+  withReason.clientLoader.warnings = [{ resource: "monitor", reason }];
+  assert.deepEqual(validateSharedInstallerResultVector(withReason)?.clientLoader.warnings,
+    withReason.clientLoader.warnings, `installer bridge must accept the ${reason} warning`);
+}
+{
+  const unknownReason = JSON.parse(JSON.stringify(validExistingLoaderResult));
+  unknownReason.clientLoader.warnings = [{ resource: "monitor", reason: "something_else" }];
+  assert.equal(validateSharedInstallerResultVector(unknownReason), null);
+}
 const invalidMysqlProviderResult = JSON.parse(JSON.stringify(validExistingLoaderResult));
 invalidMysqlProviderResult.coverage.totals.total = 1;
 invalidMysqlProviderResult.coverage.totals.instrumented = 1;

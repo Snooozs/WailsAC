@@ -9568,7 +9568,9 @@ if Trusted.registerInstalledActionExport then
             'wails_shared_integration',
             0
         )
-        if not markerOk or marker ~= '6' then return false end
+        if not markerOk or marker ~= '6' and not (marker == 'guard' and invokingResource == 'monitor') then
+            return false
+        end
         local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
 
@@ -9615,8 +9617,8 @@ do
             protectedDynamicFunctions.GetResourceState,
             invokingResource
         )
-        if not markerOk or marker ~= '6' or not stateOk
-            or resourceState ~= 'started' and resourceState ~= 'starting'
+        if not markerOk or marker ~= '6' and not (marker == 'guard' and invokingResource == 'monitor')
+            or not stateOk or resourceState ~= 'started' and resourceState ~= 'starting'
         then
             return
         end
@@ -15446,16 +15448,50 @@ end)
         SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
         NetworkResurrectLocalPlayer = true,
         SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
+        -- Every other native shared.lua hooks is provenance-checked too (its provenanceGuardNatives;
+        -- test-legacy-detection-coverage.mjs keeps both lists equal). Per-frame natives stay out.
+        NetworkStartSoloTutorialSession = true, NetworkEndTutorialSession = true,
+        SetVehicleNumberPlateText = true, SetDefaultVehicleNumberPlateTextPattern = true, SetEntityAlpha = true,
+        ResetEntityAlpha = true, SetPedCanRagdoll = true, SetPedCanRagdollFromPlayerImpact = true,
+        SetEntityCanBeDamaged = true, RestorePlayerStamina = true, ResetPlayerStamina = true,
+        SetVehicleFixed = true, SetVehicleDeformationFixed = true, SetVehicleEngineHealth = true,
+        SetVehicleBodyHealth = true, SetVehiclePetrolTankHealth = true, ModifyVehicleTopSpeed = true,
+        SetVehicleEnginePowerMultiplier = true, SetVehicleCheatPowerIncrease = true, SetVehicleGravityAmount = true,
+        SetVehicleHandlingFloat = true, AddAmmoToPed = true, AddAmmoToPedByType = true, AddPedAmmo = true,
+        RefillAmmoInstantly = true, PedSkipNextReloading = true, SetAmmoInClip = true, SetPedAmmo = true,
+        SetPedAmmoByType = true, RemoveWeaponFromPed = true, RemoveAllPedWeapons = true, ClonePedEx = true,
+        SetWeaponDamageModifier = true, N_0x4757f00bc6323cfe = true, CreateWeaponObject = true,
+        NetworkRegisterEntityAsNetworked = true, StartNetworkedParticleFxLoopedOnEntity = true,
+        StartNetworkedParticleFxLoopedOnEntityBone = true, StartNetworkedParticleFxNonLoopedAtCoord = true,
+        StartNetworkedParticleFxNonLoopedOnEntity = true, StartNetworkedParticleFxNonLoopedOnEntityBone = true,
+        StartNetworkedParticleFxNonLoopedOnPedBone = true, CreateCam = true, CreateCamera = true,
+        CreateCamWithParams = true, CreateCameraWithParams = true, DestroyCam = true, DestroyAllCams = true,
+        RenderScriptCams = true, NetworkSetInSpectatorModeExtended = true, SetNightvision = true,
+        SetSeethrough = true, DisplayOnscreenKeyboard = true, DisplayOnscreenKeyboardWithLongerInitialString = true,
+        CreateRuntimeTxd = true, MumbleSetTalkerProximity = true, NetworkSetTalkerProximity = true,
+        MumbleSetAudioOutputDistance = true,
+    }
+    -- What shared.lua's provenance walk found. Anything but 'injected' is a frame that claims one of
+    -- the resource's own files and disagrees with it: the chunk name is an executor's choice, the
+    -- file on disk is not.
+    Trusted.InstalledInjectionFindings = {
+        injected = 'Injected code called %s inside resource %s',
+        ['forged-file'] = 'Code under a chunk name the manifest does not declare called %s inside resource %s',
+        ['forged-line'] = 'Code claiming a line past the end of its file called %s inside resource %s',
+        ['forged-function'] = 'Code claiming a function its file does not define called %s inside resource %s',
+        ['forged-callsite'] = 'Code on a line that does not call it called %s inside resource %s',
     }
     -- The reporting resource must be a running instrumented one; eight reports per resource per 10s.
-    function Trusted.admitInstalledInjectionReport(invokingResource)
+    -- allowGuard: txAdmin's monitor carries the guard marker and may only file guard reports.
+    function Trusted.admitInstalledInjectionReport(invokingResource, allowGuard)
         local markerOk, marker = Trusted.pcall(
             protectedDynamicFunctions.GetResourceMetadata,
             invokingResource,
             'wails_shared_integration',
             0
         )
-        if not markerOk or marker ~= '6' then return false end
+        local guardMarker = allowGuard == true and marker == 'guard' and invokingResource == 'monitor'
+        if not markerOk or marker ~= '6' and not guardMarker then return false end
         local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
         local now = privatePinnedNative('GetGameTimer')()
@@ -15468,11 +15504,12 @@ end)
         bucket.count = bucket.count + 1
         return bucket.count <= 8
     end
-    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledInjection', function(nativeName, eventName)
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledInjection', function(nativeName, eventName, finding)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
             or Trusted.type(nativeName) ~= 'string'
             or Trusted.InstalledInjectionNativeNames[nativeName] ~= true
+            or finding ~= nil and Trusted.InstalledInjectionFindings[finding] == nil
         then
             return false
         end
@@ -15483,7 +15520,7 @@ end)
         then
             return false
         end
-        if not Trusted.admitInstalledInjectionReport(invokingResource) then return false end
+        if not Trusted.admitInstalledInjectionReport(invokingResource, not serverEvent) then return false end
 
         local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
         local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
@@ -15497,7 +15534,7 @@ end)
                 ))
             end
             return report('AntiCodeInjection', Trusted.string.format(
-                'Injected code called %s inside resource %s',
+                Trusted.InstalledInjectionFindings[finding or 'injected'],
                 nativeName,
                 invokingResource
             ))
@@ -15544,7 +15581,7 @@ end)
         then
             return false
         end
-        if not Trusted.admitInstalledInjectionReport(invokingResource) then return false end
+        if not Trusted.admitInstalledInjectionReport(invokingResource, true) then return false end
         return Trusted.reportFromInstalledExport('ReportInstalledExecutorApi', 'AntiExecutorApi', Trusted.string.format(
             'Executor API %s found in the %s of resource %s',
             apiName,
@@ -15554,16 +15591,20 @@ end)
     end)
     -- AntiThreadInjection. shared.lua reports CreateThread/SetTimeout called by code with no frame of
     -- the resource's own files: an injected payload starting its loop.
-    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledThreadInjection', function(kind)
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledThreadInjection', function(kind, finding)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
             or (kind ~= 'CreateThread' and kind ~= 'SetTimeout')
+            or finding ~= nil and Trusted.InstalledInjectionFindings[finding] == nil
         then
             return false
         end
-        if not Trusted.admitInstalledInjectionReport(invokingResource) then return false end
+        if not Trusted.admitInstalledInjectionReport(invokingResource, true) then return false end
+        local reason = (finding == nil or finding == 'injected')
+            and 'Injected code started a thread with %s inside resource %s'
+            or Trusted.InstalledInjectionFindings[finding]
         return Trusted.reportFromInstalledExport('ReportInstalledThreadInjection', 'AntiThreadInjection', Trusted.string.format(
-            'Injected code started a thread with %s inside resource %s',
+            reason,
             kind,
             invokingResource
         ))

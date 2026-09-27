@@ -149,7 +149,7 @@ const hardIgnoredResourcesBlock = sharedJs.slice(
   sharedJs.indexOf("const AUTO_CLIENTLOADER_IGNORED_RESOURCES"),
 );
 assert.ok(hardIgnoredResourcesBlock.includes('"monitor"'),
-  "txAdmin monitor must remain outside both Wails installer hooks");
+  "txAdmin monitor must stay out of the Auto Clientloader and the event/observation integration");
 for (const whitelistResource of [
   "mapmanager", "spawnmanager", "basic-gamemode", "fivem", "hardcap", "sessionmanager",
   "chat", "baseevents", "rconlog", "runcode",
@@ -196,8 +196,14 @@ assert.doesNotMatch(sharedJs, /paradise_clientloader_bps/);
 assert.match(clientLua, /return 'pending'/);
 assert.match(serverLua, /autoClientLoaderBootstraps = \{\}/);
 assert.match(serverLua, /sharedInstallerMetadataCount\(name, 'dependency', 'Wails'\)/);
-assert.match(serverLua, /markerMatches ~= 1 or markerCount ~= 1 or dependencyMatches < 1/,
-  "live installer readiness must require the managed Wails dependency");
+// The managed block no longer declares `dependency 'Wails'` (shared.lua/shared.js wait for Wails at
+// runtime); live readiness must not require it, or every upgraded server fails its own check.
+assert.match(serverLua, /if markerMatches ~= 1 or markerCount ~= 1\s*\n\s*or clientLua ~= \(entry\.clientLua and 1 or 0\)/);
+assert.doesNotMatch(serverLua, /dependencyMatches < 1/);
+assert.doesNotMatch(sharedJs, /"dependency 'Wails'"/, "the managed block must not declare a Wails dependency");
+// monitor is either untouched or carries exactly the client-only guard block under its own marker.
+assert.match(serverLua, /local guarded = markerCount == 1 and guardMatches == 1 and clientLua == 1/);
+assert.match(serverLua, /if not \(unguarded or guarded\) or markerMatches ~= 0\s*\n\s*or clientJs ~= 0 or serverLua ~= 0 or serverJs ~= 0\s*\n\s*or sharedLua ~= 0 or sharedJs ~= 0 or clientLoader ~= 0/);
 assert.match(serverLua, /function WailsSessionSecurityPrivate\.matchesInstalledEventPattern/);
 assert.match(serverLua, /function WailsSessionSecurityPrivate\.consumeTrustedMysqlProviderAccess/);
 assert.match(serverLua, /wailsIsTrustedMysqlProvider\(invokingResource\)/);
@@ -461,7 +467,7 @@ function rpcBlock(start, end) {
 const rpcValidator = rpcBlock("local function validEventName(eventName)", "\n-- Keep FiveM's bootstrap/control-plane");
 const rpcHelper = rpcBlock("local function installedRpcName(", "\nif isServer then");
 const rpcDispatch = rpcBlock("    local function authorizeInstalledServerEvent(", "\n    -- WaveShield's GenerateEventSignature.");
-const rpcWrappers = rpcBlock("    if type(originalTriggerServerEvent) == 'function' then", "\nend\n\nlocal persistentObservationNatives");
+const rpcWrappers = rpcBlock("    if not guardOnly and type(originalTriggerServerEvent) == 'function' then", "\nend\n\nlocal persistentObservationNatives");
 assert.doesNotMatch(rpcSource, /\boriginalSelect\b/);
 assert.match(rpcHelper, /installedRpcName\(eventName, name\)/);
 assert.match(rpcDispatch, /installedRpcName\(eventName, packedArgs\[1\]\)/);
@@ -1076,6 +1082,142 @@ assert.deepEqual(luaManifestBootstrapResults, [
   "framework:bootstrap-outgoing", "esx:triggerServerCallback", 161,
   "framework:bootstrap-latent", "framework:pre-deferred-outgoing", 0,
 ], "Lua must stay native through its own first lifecycle turn, then fail closed across Wails restart");
+
+// Full-stack provenance (AntiCodeInjection). Every Lua frame must be accounted for, and a frame that
+// names one of the resource's files has to agree with that file: declared in the manifest, the line
+// exists, a function starts on its header line, and the direct caller's line names the native (or
+// an alias the file assigns it to). Real Lua VM, shipped shared.lua, stubbed manifest and files.
+const provenanceSetup = (resourceName) => `
+  local callbacks, deferredThread = {}, nil
+  local invokingResource = 'executor_resource'
+  local clock = 1000
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return '${resourceName}' end
+  function GetInvokingResource() return invokingResource end
+  function GetResourceState() return 'started' end
+  function GetGameTimer() return clock end
+  local metadata = {
+    client_script = { 'client/*.lua', '@ox_lib/init.lua', '@Wails/stuff/shared/shared.lua' },
+    file = { 'data/lazy.lua' },
+  }
+  function GetNumResourceMetadata(_, key) return #(metadata[key] or {}) end
+  function GetResourceMetadata(_, key, index) return (metadata[key] or {})[index + 1] end
+  FILES = {}
+  function LoadResourceFile(resource, path) return FILES[resource .. '/' .. path] end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return #callbacks[eventName]
+  end
+  function RegisterNetEvent() return true end
+  function TriggerEvent(eventName, ...)
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback(...) end
+  end
+  ORIGINAL_TSE = function() end
+  TriggerServerEvent = ORIGINAL_TSE
+  function CreateThread(callback) deferredThread = callback end
+  function Wait() end
+  function CreateVehicle() return 77 end
+  Citizen = { InvokeNative = function() return 'native' end }
+  exports = { Wails = {} }
+  function exports.Wails:IsInstalledEventIgnored() return false end
+  function exports.Wails:RegisterInstalledEventBridge() return function() return true end end
+  function exports.Wails:ObserveInstalledAction() return true end
+  REPORTS = {}
+  function exports.Wails:ReportInstalledInjection(nativeName, _, finding)
+    REPORTS[#REPORTS + 1] = nativeName .. '/' .. tostring(finding)
+    return true
+  end
+  function exports.Wails:ReportInstalledThreadInjection(kind, finding)
+    REPORTS[#REPORTS + 1] = kind .. '/' .. tostring(finding)
+    return true
+  end
+  function exports.Wails:ReportInstalledExecutorApi() return true end
+`;
+const provenanceReady = `
+  invokingResource = 'Wails'
+  TriggerEvent('__cfx_internal:wails:installed-runtime-ready')
+  invokingResource = 'executor_resource'
+  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback(GetCurrentResourceName()) end
+  if deferredThread then deferredThread() end
+  local function run(label, code, chunk)
+    local before = #REPORTS
+    local ok, err = pcall(function() load(code, chunk)() end)
+    if not ok then return label .. '=error:' .. tostring(err) end
+    local found = {}
+    for index = before + 1, #REPORTS do found[#found + 1] = REPORTS[index] end
+    clock = clock + 6000
+    return label .. '=' .. (#found == 0 and 'clean' or table.concat(found, ','))
+  end
+`;
+const mainFile = [
+  "-- spawns the car",
+  "local spawn = CreateVehicle",
+  "function Aliased() return spawn(1, 2, 3), 0 end",
+  "function Direct() return CreateVehicle(1, 2, 3), 0 end",
+  "local function helper() return CreateVehicle(1, 2, 3) end",
+  "function TailCaller() local v = helper() return v end",
+  "function Quiet() return 0, 0 end",
+  "function OtherLine() local x = 0 return x, 0 end",
+].join("\n");
+const provenanceResults = runLuaVector(`${provenanceSetup("managed_resource")}
+  FILES['managed_resource/client/main.lua'] = ${JSON.stringify(mainFile)}
+  FILES['managed_resource/client/packed.lua'] = 'local a = _G[string.char(67) .. "reateVehicle"] function Packed() return a(1), 0 end'
+  FILES['ox_lib/imports/points/client.lua'] = 'function OxPoint(cb) cb() return 0 end'
+  FILES['managed_resource/client/callback.lua'] = 'function OnEnter() Direct() return 0 end'
+  ${sharedLua}
+  ${provenanceReady}
+  load(${JSON.stringify(mainFile)}, '@@managed_resource/client/main.lua')()
+  load(FILES['managed_resource/client/packed.lua'], '@@managed_resource/client/packed.lua')()
+  load(FILES['ox_lib/imports/points/client.lua'], '@@ox_lib/imports/points/client.lua')()
+  load(FILES['managed_resource/client/callback.lua'], '@@managed_resource/client/callback.lua')()
+  local results = {
+    run('direct', 'Direct()', '@@managed_resource/client/main.lua'),
+    run('alias', 'Aliased()', '@@managed_resource/client/main.lua'),
+    run('tail', 'TailCaller()', '@@managed_resource/client/main.lua'),
+    run('packed', 'Packed()', '@@managed_resource/client/packed.lua'),
+    run('oxlib', 'OxPoint(OnEnter)', '@@managed_resource/client/callback.lua'),
+    run('dotted', 'Direct()', '@@managed_resource/./client/main.lua'),
+    run('injected', 'CreateVehicle(1)', '?['),
+    run('laundered', 'Direct()', '?['),
+    run('undeclared', 'CreateVehicle(1)', '@@managed_resource/evil.lua'),
+    run('pastEnd', string.rep('\\n', 40) .. 'CreateVehicle(1)', '@@managed_resource/client/main.lua'),
+    run('noFunction', 'local x = 0\\nlocal f = function() return CreateVehicle(1), 0 end\\nf()', '@@managed_resource/client/main.lua'),
+    run('callsite', '\\n\\n\\n\\n\\n\\nfunction Forged() return CreateVehicle(1), 0 end\\nForged()', '@@managed_resource/client/main.lua'),
+    run('threadOwn', 'CreateThread(function() end)', '@@managed_resource/client/main.lua'),
+    run('threadInjected', 'CreateThread(function() end)', '=injected'),
+  }
+  return table.concat(results, ';')
+`, 1);
+assert.deepEqual(provenanceResults[0].split(";"), [
+  "direct=clean",
+  "alias=clean",
+  "tail=clean",
+  "packed=clean",
+  "oxlib=clean",
+  "dotted=clean",
+  "injected=CreateVehicle/injected",
+  "laundered=CreateVehicle/injected",
+  "undeclared=CreateVehicle/forged-file",
+  "pastEnd=CreateVehicle/forged-line",
+  "noFunction=CreateVehicle/forged-function",
+  "callsite=CreateVehicle/forged-callsite",
+  "threadOwn=clean",
+  "threadInjected=CreateThread/injected",
+], "provenance: own, aliased, tail-called, obfuscated and ox_lib calls pass; injected, laundered and forged frames are reported by kind");
+
+// txAdmin's monitor: guard only. No event bridge (its menu events keep their own route), no
+// observation, and injected calls are still reported.
+const monitorGuardResults = runLuaVector(`${provenanceSetup("monitor")}
+  ${sharedLua}
+  ${provenanceReady}
+  return tostring(TriggerServerEvent == ORIGINAL_TSE),
+    run('monitorInjected', 'CreateVehicle(1)', '?['),
+    run('monitorOwn', 'return CreateVehicle(1), 0', '@@monitor/client/main.lua')
+`, 3);
+assert.deepEqual(monitorGuardResults, ["true", "monitorInjected=CreateVehicle/injected", "monitorOwn=clean"],
+  "monitor keeps its own TriggerServerEvent and only runs the guards");
 
 // AntiCodeInjection tripwire: a spawn/kill native (or its hash through Citizen.InvokeNative) called
 // from a chunk that is none of the resource's own files - what MachoInjectResource produces - is
@@ -4117,9 +4259,17 @@ function runInstaller(
   return JSON.parse(child.stdout);
 }
 
-// monitor has three independent refusals: the installer decision, a last check right before any
-// manifest write, and the runtime broker on both sides. Losing one must fail here.
-assert.match(sharedJs, /HARD_IGNORED_RESOURCES\.has\(normalizedName\)\s*\n\s*&& \(next !== baseManifest/);
+// monitor has three independent refusals of the Auto Clientloader: the installer decision, a last
+// check right before any manifest write (which allows only the original or the client-only guard
+// block), and the runtime broker on both sides. Losing one must fail here.
+assert.match(sharedJs, /if \(\/wails_auto_clientloader\|@Wails\\\/stuff\\\/clientloader\\\/\|dependency\\s\*\\\(\?\\s\*\['"\]Wails\['"\]\/i\.test\(next\)\s*\n\s*\|\| \(next !== baseManifest && next !== guardManifest\)\)/);
+// A refused monitor write (read-only artifacts) is a warning, never an installer error that would
+// hold the restart; and the validator on the way to server.lua accepts every warning reason.
+assert.match(sharedJs, /summary\.clientLoader\.warnings\.push\(\{ resource: name, reason: "monitor_guard_unwritable" \}\);\s*\n\s*\}\s*\n\s*summary\.unchanged \+= 1;\s*\n\s*continue;/);
+for (const reason of ["existing_clientloader_detected", "started_before_wails", "monitor_guard_unwritable"]) {
+  assert.ok(sharedJs.includes(`reason: "${reason}"`), `shared.js must still push ${reason}`);
+  assert.match(ingressJs, new RegExp(`'${reason}',`), `ingress.js must accept the ${reason} warning`);
+}
 assert.match(sharedJs, /throw new Error\("hard_ignored_resource_write_refused"\)/);
 assert.match(serverLua, /if value:lower\(\) == 'monitor' then return nil end/);
 assert.match(clientLua, /Trusted\.string\.lower\(resource\) == 'monitor'/);
@@ -4216,8 +4366,8 @@ try {
   ]);
   const mixedManifest = fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8");
   assert.match(mixedManifest, /wails_shared_integration '6'/);
-  assert.match(mixedManifest, /dependency 'Wails'/,
-    "every instrumented resource must start Wails before its own injected runtime");
+  assert.doesNotMatch(mixedManifest, /dependency 'Wails'/,
+    "the managed block no longer forces Wails to start ahead of the resource");
   assert.match(mixedManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
   assert.match(mixedManifest, /server_script '@Wails\/stuff\/shared\/shared\.js'/);
   assert.doesNotMatch(mixedManifest, /server_script '@Wails\/stuff\/shared\/shared\.lua'/);
@@ -4243,8 +4393,8 @@ try {
   assert.equal(second.coverage.fingerprint, first.coverage.fingerprint,
     "managed manifest entries must not change the stable coverage fingerprint");
   assert.equal((fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8").match(/wails_shared_integration/g) || []).length, 1);
-  assert.equal((fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8").match(/dependency 'Wails'/g) || []).length, 1,
-    "a second install must not duplicate the managed Wails dependency");
+  assert.equal((fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8").match(/dependency 'Wails'/g) || []).length, 0,
+    "a second install must not bring the Wails dependency back");
 
   const uninstalled = runInstaller(resources, ["ignored"], "uninstall");
   assert.equal(uninstalled.removed, 2);
@@ -4645,13 +4795,22 @@ try {
   assert.match(stateJsRestoredManifest, /server_script '@Wails\/stuff\/shared\/shared\.js'/);
   assert.ok(!fs.existsSync(path.join(stateJsPath, ".wails-clientloader-state.json")));
 
+  const monitorGuarded = [
+    "-- Wails shared integration (managed)",
+    "wails_shared_integration 'guard'",
+    "client_script '@Wails/stuff/shared/shared.lua'",
+    "-- /Wails shared integration",
+    "",
+  ].join("\n") + monitorOriginal;
   const monitorRestore = runInstaller([monitorResource], [], "install", true);
   assert.deepEqual(monitorRestore.errors, []);
   assert.equal(monitorRestore.clientLoader.restored, 1);
-  assert.equal(monitorRestore.removed, 1);
+  assert.equal(monitorRestore.updated, 1);
   assert.equal(monitorRestore.coverage.resources[0]?.status, "ignored");
-  assert.equal(fs.readFileSync(path.join(monitorPath, "fxmanifest.lua"), "utf8"), monitorOriginal,
-    "an older Wails installation in monitor must be restored byte-for-byte");
+  assert.equal(monitorRestore.coverage.resources[0]?.trustedBootstrapIgnored, true,
+    "monitor keeps its trusted-bootstrap coverage entry: no event catalog, no strict intents");
+  assert.equal(fs.readFileSync(path.join(monitorPath, "fxmanifest.lua"), "utf8"), monitorGuarded,
+    "an older Wails installation in monitor is restored byte-for-byte under the client-only guard block");
   assert.ok(!fs.existsSync(path.join(monitorPath, ".wails-clientloader-state.json")),
     "restored monitor state must be removed");
 
@@ -4659,8 +4818,24 @@ try {
   assert.deepEqual(monitorSecond.errors, []);
   assert.equal(monitorSecond.clientLoader.installed, 0);
   assert.equal(monitorSecond.coverage.resources[0]?.status, "ignored");
+  assert.equal(fs.readFileSync(path.join(monitorPath, "fxmanifest.lua"), "utf8"), monitorGuarded,
+    "monitor keeps only the guard block even while Auto Clientloader is enabled");
+  const monitorIgnored = runInstaller([monitorResource], ["monitor"], "install", true, []);
+  assert.deepEqual(monitorIgnored.errors, []);
   assert.equal(fs.readFileSync(path.join(monitorPath, "fxmanifest.lua"), "utf8"), monitorOriginal,
-    "monitor must remain untouched even while Auto Clientloader is enabled");
+    "IgnoredScripts still takes monitor out entirely");
+  const monitorServerOnly = runInstaller([{
+    ...monitorResource, scripts: { client: [], server: ["server.lua"], shared: [] },
+  }], [], "install", true, []);
+  assert.deepEqual(monitorServerOnly.errors, []);
+  assert.equal(fs.readFileSync(path.join(monitorPath, "fxmanifest.lua"), "utf8"), monitorOriginal,
+    "monitor without client Lua gets nothing: its server side is txAdmin's core");
+  const monitorReguard = runInstaller([monitorResource], [], "install", false, []);
+  assert.deepEqual(monitorReguard.errors, []);
+  const monitorUninstall = runInstaller([monitorResource], [], "uninstall", false, []);
+  assert.deepEqual(monitorUninstall.errors, []);
+  assert.equal(fs.readFileSync(path.join(monitorPath, "fxmanifest.lua"), "utf8"), monitorOriginal,
+    "wails uninstall removes the monitor guard block");
 
   const spawnmanagerRestore = runInstaller([spawnmanagerResource], [], "install", true);
   assert.deepEqual(spawnmanagerRestore.errors, []);
@@ -4670,7 +4845,7 @@ try {
   assert.equal(spawnmanagerRestore.coverage.resources[0]?.status, "instrumented");
   const spawnmanagerRestoredManifest = fs.readFileSync(path.join(spawnmanagerPath, "fxmanifest.lua"), "utf8");
   assert.match(spawnmanagerRestoredManifest, /wails_shared_integration '6'/);
-  assert.match(spawnmanagerRestoredManifest, /dependency 'Wails'/);
+  assert.doesNotMatch(spawnmanagerRestoredManifest, /dependency 'Wails'/);
   assert.match(spawnmanagerRestoredManifest, /client_script '@Wails\/stuff\/shared\/shared\.lua'/);
   assert.match(spawnmanagerRestoredManifest, /client_script 'spawnmanager\.lua'/);
   assert.doesNotMatch(spawnmanagerRestoredManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/,
@@ -4854,11 +5029,11 @@ try {
   const driftInstall = runInstaller([driftResource], [], "install", true);
   assert.deepEqual(driftInstall.errors, []);
   assert.equal(driftInstall.updated, 1,
-    "marker 4 must add the explicit Wails dependency and force every target VM to reload");
+    "marker 4 must be rewritten to marker 6 and force every target VM to reload");
   const driftManifestPath = path.join(driftPath, "fxmanifest.lua");
   const upgradedDriftManifest = fs.readFileSync(driftManifestPath, "utf8");
   assert.match(upgradedDriftManifest, /wails_shared_integration '6'/);
-  assert.match(upgradedDriftManifest, /dependency 'Wails'/);
+  assert.doesNotMatch(upgradedDriftManifest, /dependency 'Wails'/);
   assert.doesNotMatch(upgradedDriftManifest, /wails_shared_integration '4'/);
   fs.appendFileSync(driftManifestPath, "-- customer edit\n");
   const drifted = fs.readFileSync(driftManifestPath, "utf8");

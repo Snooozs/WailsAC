@@ -4,6 +4,11 @@ const INSTALLER_ARGUMENT = "--wails-install";
 const MANAGED_BLOCK_START = "-- Wails shared integration (managed)";
 const MANAGED_BLOCK_END = "-- /Wails shared integration";
 const INSTALL_MARKER = "6";
+// txAdmin's monitor only gets shared.lua as a client script, marked with its own value: every
+// trust decision keyed on marker "6" (event bridge, observations, cross-resource local events)
+// therefore excludes it by construction, and only the injection/thread/executor guards accept it.
+const GUARD_MARKER = "guard";
+const GUARD_ONLY_RESOURCE = "monitor";
 const SHARED_LUA_PATH = "@Wails/stuff/shared/shared.lua";
 const SHARED_JS_PATH = "@Wails/stuff/shared/shared.js";
 const CLIENTLOADER_BLOCK_START = "-- Wails auto clientloader (managed)";
@@ -387,13 +392,14 @@ function buildManagedRuntimePlan(resource, sourceFiles, enabled) {
   return { plan, complete };
 }
 
-function buildManagedManifest(source, plan) {
+// No `dependency 'Wails'`: shared.lua and shared.js wait for Wails at runtime on both sides, and a
+// dependency only made every earlier resource start Wails ahead of server.cfg.
+function buildManagedManifest(source, plan, marker = INSTALL_MARKER) {
   const { content, newline } = removeManagedManifestEntries(source);
   if (!managedRuntimePlanHasScripts(plan)) return content;
   const lines = [
     MANAGED_BLOCK_START,
-    `wails_shared_integration '${INSTALL_MARKER}'`,
-    "dependency 'Wails'",
+    `wails_shared_integration '${marker}'`,
   ];
   if (plan.clientLua) lines.push(`client_script '${SHARED_LUA_PATH}'`);
   if (plan.clientJs) lines.push(`client_script '${SHARED_JS_PATH}'`);
@@ -1030,7 +1036,16 @@ async function runInstaller(input) {
           summary.clientLoader.skipped += 1;
         }
       }
-      const next = buildManagedManifest(transformedManifest, runtimePlan);
+      // monitor keeps its ignored/trusted-bootstrap coverage entry (no event catalog, no strict
+      // intents) and only receives shared.lua as a client script, under the guard marker.
+      const guardPlan = normalizedName === GUARD_ONLY_RESOURCE && !uninstall
+        && resource.ignore !== true && !ignoredResources.has(normalizedName)
+        && buildManagedRuntimePlan(effectiveResource, sourceFiles, true).plan.clientLua === true
+        ? { ...emptyManagedRuntimePlan(), clientLua: true }
+        : null;
+      const next = guardPlan
+        ? buildManagedManifest(baseManifest, guardPlan, GUARD_MARKER)
+        : buildManagedManifest(transformedManifest, runtimePlan);
       const nextHash = sha256Text(nodeCrypto, next);
       if (autoClientLoaderManaged) {
         const nextState = {
@@ -1057,14 +1072,35 @@ async function runInstaller(input) {
       }
       const hadManagedEntry = /@Wails\/stuff\//i.test(original) || /wails_shared_integration/i.test(original);
       // Last line of defence, independent of every decision above: a hard-ignored resource
-      // (txAdmin's monitor) may only ever be written back to its verified original manifest.
-      if (HARD_IGNORED_RESOURCES.has(normalizedName)
-          && (next !== baseManifest || /@Wails\/|wails_auto_clientloader|wails_shared_integration/i.test(next))) {
-        throw new Error("hard_ignored_resource_write_refused");
+      // (txAdmin's monitor) may only ever be written back to its verified original manifest or to
+      // exactly that original plus the client-only guard block. Never a loader, never a dependency.
+      if (HARD_IGNORED_RESOURCES.has(normalizedName)) {
+        const guardManifest = guardPlan ? buildManagedManifest(baseManifest, guardPlan, GUARD_MARKER) : null;
+        if (/wails_auto_clientloader|@Wails\/stuff\/clientloader\/|dependency\s*\(?\s*['"]Wails['"]/i.test(next)
+            || (next !== baseManifest && next !== guardManifest)) {
+          throw new Error("hard_ignored_resource_write_refused");
+        }
       }
-      replaceFileWithRollback(nodeFs, nodePath, manifestPath, next);
+      if (normalizedName === GUARD_ONLY_RESOURCE) {
+        // Some hosts ship FXServer artifacts read-only. The guard is extra coverage, not a trust
+        // boundary: a refused write is reported, never an installer error that holds the restart.
+        try {
+          replaceFileWithRollback(nodeFs, nodePath, manifestPath, next);
+        } catch (_) {
+          if (summary.clientLoader.warnings.length < 64) {
+            summary.clientLoader.warnings.push({ resource: name, reason: "monitor_guard_unwritable" });
+          }
+          summary.unchanged += 1;
+          continue;
+        }
+      } else {
+        replaceFileWithRollback(nodeFs, nodePath, manifestPath, next);
+      }
       if (!autoClientLoaderManaged && clientLoaderState) nodeFs.rmSync(statePath, { force: true });
-      if (ignoredResource || !managedRuntimePlanHasScripts(runtimePlan)) summary.removed += 1;
+      if (guardPlan) {
+        if (hadManagedEntry) summary.updated += 1;
+        else summary.installed += 1;
+      } else if (ignoredResource || !managedRuntimePlanHasScripts(runtimePlan)) summary.removed += 1;
       else if (hadManagedEntry) summary.updated += 1;
       else summary.installed += 1;
     } catch (error) {

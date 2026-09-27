@@ -653,16 +653,28 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
 // AntiCodeInjection: the export accepts only a started, instrumented caller and a native from the
 // fixed list, is bounded per resource, and reports through the normal toggle-gated path.
 {
-  const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName)"));
+  const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName, finding)"));
   const body = exportBody.slice(0, 3200);
-  assert.match(body, /Trusted\.InstalledInjectionNativeNames\[nativeName\] ~= true/);
-  assert.match(body, /if not Trusted\.admitInstalledInjectionReport\(invokingResource\) then return false end/);
+  assert.match(body, /Trusted\.InstalledInjectionNativeNames\[nativeName\] ~= true\s*or finding ~= nil and Trusted\.InstalledInjectionFindings\[finding\] == nil/);
+  // A server-event report never comes from monitor (no event bridge there): no guard marker for it.
+  assert.match(body, /if not Trusted\.admitInstalledInjectionReport\(invokingResource, not serverEvent\) then return false end/);
   assert.match(body, /report\('AntiCodeInjection'/);
-  const admit = client.slice(client.indexOf('function Trusted.admitInstalledInjectionReport(invokingResource)'));
-  assert.match(admit.slice(0, 1400), /'wails_shared_integration',\s*0\s*\)\s*if not markerOk or marker ~= '6' then return false end/);
+  assert.match(body, /Trusted\.InstalledInjectionFindings\[finding or 'injected'\]/);
+  const findings = client.slice(client.indexOf('Trusted.InstalledInjectionFindings = {'));
+  const findingKinds = [...findings.slice(0, findings.indexOf('}')).matchAll(/(?:\['([\w-]+)'\]|(\w+)) = '/g)]
+    .map((match) => match[1] || match[2]).sort();
+  assert.deepEqual(findingKinds, ['forged-callsite', 'forged-file', 'forged-function', 'forged-line', 'injected']);
+  for (const kind of findingKinds) {
+    if (kind !== 'injected') assert.ok(sharedLua.includes(`'${kind}'`) || sharedLua.includes(`verdict = '${kind}'`),
+      `shared.lua must be able to produce ${kind}`);
+  }
+  const admit = client.slice(client.indexOf('function Trusted.admitInstalledInjectionReport(invokingResource, allowGuard)'));
+  // The guard marker is monitor's alone, and only where the caller asks for it.
+  assert.match(admit.slice(0, 1400), /local guardMarker = allowGuard == true and marker == 'guard' and invokingResource == 'monitor'\s*if not markerOk or marker ~= '6' and not guardMarker then return false end/);
   assert.match(admit.slice(0, 1400), /resourceState ~= 'started' and resourceState ~= 'starting' then return false end/);
   assert.match(admit.slice(0, 1400), /return bucket\.count <= 8/);
-  const sharedGuard = sharedLua.slice(sharedLua.indexOf('local injectionGuardNatives = {'));
+  const sharedGuardStart = sharedLua.indexOf('local injectionGuardNatives = {');
+  const sharedGuard = sharedLua.slice(sharedGuardStart, sharedLua.indexOf('\n    }\n', sharedGuardStart));
   const provenanceChecked = sharedLua.slice(sharedLua.indexOf('local provenanceCheckedNatives = {'));
   const provenanceList = provenanceChecked.slice(0, provenanceChecked.indexOf('}'));
   const clientProvenance = client.slice(client.indexOf('Trusted.ProvenanceCheckedObservationNatives = {'));
@@ -670,13 +682,33 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   const listStart = client.indexOf('Trusted.InstalledInjectionNativeNames = {');
   const injectionList = client.slice(listStart, client.indexOf('}', listStart));
   const injectionNames = [...injectionList.matchAll(/(\w+) = true/g)].map((match) => match[1]);
-  for (const name of injectionNames) {
-    // The two server-event entries are reported by shared.lua's TriggerServerEvent wrappers.
-    if (name === 'TriggerServerEvent' || name === 'TriggerLatentServerEvent') continue;
-    // Witness natives are reported by observe() after its throttle, not by a per-call wrapper.
-    if (new RegExp(`\\b${name} = true`).test(provenanceList)) continue;
-    assert.match(sharedGuard.slice(0, 2000), new RegExp(`\\b${name} = 0x`), `shared.lua must guard ${name}`);
+  // shared.lua's guard list and client.lua's accepted names are the same set, bar the two server
+  // events (reported by the TriggerServerEvent wrappers) and SetPedMoveRateOverride (every frame,
+  // reported from its throttled observation instead).
+  const guardNames = [...sharedGuard.matchAll(/(\w+) = (?:0x[0-9A-Fa-f]+|false)/g)].map((match) => match[1]);
+  assert.ok(guardNames.length > 90, 'guard list unexpectedly short');
+  assert.deepEqual(
+    injectionNames.filter((name) => !['TriggerServerEvent', 'TriggerLatentServerEvent', 'SetPedMoveRateOverride'].includes(name)).sort(),
+    [...guardNames].sort(),
+    'shared.lua guards exactly the natives client.lua accepts reports for',
+  );
+  // Every native shared.lua hooks is guarded, unless scripts call it every frame.
+  const perFrame = ['SetPedMoveRateOverride', 'SetVehicleEngineTorqueMultiplier', 'SetWeaponDamageModifierThisFrame',
+    'UpdateOnscreenKeyboard', 'SetMouseCursorActiveThisFrame', 'ShowCursorThisFrame', 'DisableAllControlActions',
+    'DisableControlAction', 'RequestScaleformMovie', 'RequestScaleformMovie_2', 'RequestStreamedTextureDict', 'DrawSprite',
+    'CreateVehicleServerSetter'];
+  const hookSource = sharedLua.slice(sharedLua.indexOf('local function installHook('), sharedGuardStart);
+  const hooked = new Set();
+  for (const match of hookSource.matchAll(/install(?:EntityIntent)?Hook\('(\w+)'/g)) hooked.add(match[1]);
+  for (const list of hookSource.matchAll(/for _, nativeName in ipairs\(\{([^}]*)\}\) do\s*\n\s*(?:installHook|installEntityIntentHook|local original)/g)) {
+    for (const match of list[1].matchAll(/'(\w+)'/g)) hooked.add(match[1]);
   }
+  assert.ok(hooked.size > 80, 'hooked native scan unexpectedly short');
+  for (const name of hooked) {
+    if (perFrame.includes(name)) continue;
+    assert.ok(guardNames.includes(name), `${name} is hooked but not provenance-guarded`);
+  }
+  for (const name of perFrame) assert.ok(!guardNames.includes(name), `${name} runs every frame and must stay out of the guard`);
   // Every provenance-checked observation is both refused by the client export and reportable.
   const sharedProvenanceNames = [...provenanceList.matchAll(/(\w+) = true/g)].map((match) => match[1]);
   assert.deepEqual(
@@ -696,11 +728,38 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   }
   const observeBody = sharedLua.slice(sharedLua.indexOf('local function observe(action, nativeName, target, detail)'));
   const clientObserve = observeBody.slice(observeBody.indexOf('local unmanaged = nil'), observeBody.indexOf('local function clientPed('));
-  assert.match(clientObserve, /provenanceCheckedNatives\[nativeName\] == true/);
-  assert.match(clientObserve, /nativeName ~= 'GiveWeaponToPed' and nativeName ~= 'GiveDelayedWeaponToPed' then\s*pcall\(function\(\)\s*originalExports\.Wails:ReportInstalledInjection\(nativeName\)/);
+  assert.match(clientObserve, /provenanceCheckedNatives\[nativeName\] == true and originalType\(clientCallerProvenance\) == 'function'/);
+  assert.match(clientObserve, /unmanaged = callerOk and finding ~= nil or nil/);
+  assert.match(clientObserve, /if unmanaged and nativeName == 'SetPedMoveRateOverride' then\s*pcall\(function\(\)\s*originalExports\.Wails:ReportInstalledInjection\(nativeName, nil, finding\)/);
   const observeExport = client.slice(client.indexOf("'ObserveInstalledAction', function(nativeName, detail, unmanaged)"));
   assert.match(observeExport.slice(0, 2400), /if unmanaged == true and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true\s*and Trusted\.type\(trustedIsEnabled\) == 'function' and trustedIsEnabled\('AntiCodeInjection'\)\s*then\s*return false/);
 }
+{
+  for (const exportName of ["'IsInstalledEventIgnored'", "'RegisterInstalledEventBridge'", "'ObserveInstalledAction'"]) {
+    const exportBody = client.slice(client.indexOf(exportName)).slice(0, 2600);
+    assert.match(exportBody, /if not markerOk or marker ~= '6' then return false end/, `${exportName} must require marker 6`);
+    assert.doesNotMatch(exportBody.slice(0, exportBody.indexOf("marker ~= '6'") + 40), /'guard'/, `${exportName} must not accept the guard marker`);
+  }
+  const scheduler = client.slice(client.indexOf("'ReportInstalledSchedulerTamper', function(nativeName)")).slice(0, 1400);
+  assert.match(scheduler, /if not markerOk or marker ~= '6' and not \(marker == 'guard' and invokingResource == 'monitor'\) then/);
+  const probe = client.slice(client.indexOf("internalAddEventHandler('__cfx_internal:wails:installed-runtime-probe'")).slice(0, 1200);
+  assert.match(probe, /if not markerOk or marker ~= '6' and not \(marker == 'guard' and invokingResource == 'monitor'\)/);
+  assert.match(sharedLua, /'wails_shared_integration',\s*0\s*\)\s*if not markerOk or marker ~= '6' then return false end/,
+    "shared.lua's cross-resource local-event trust must keep requiring marker 6");
+  assert.match(sharedJs, /originalGetResourceMetadata\(invokingResource, "wails_shared_integration", 0\) !== "6"/,
+    "shared.js's cross-resource local-event trust must keep requiring marker 6");
+  assert.match(sharedJs, /const GUARD_MARKER = "guard";/);
+  assert.match(server, /if not markerOk or marker ~= '6' then return false end\s*return true\s*end\s*\n\s*function WailsSessionSecurityPrivate\.isInstalledIntegrationResource/,
+    "server-side installed-hook trust must keep requiring marker 6");
+}
+// monitor runs shared.lua in guard-only mode: nothing server-side, no event bridge, no observations.
+assert.match(sharedLua, /local guardOnly = type\(currentResourceName\) == 'string' and currentResourceName:lower\(\) == 'monitor'\s*if isServer and guardOnly then return end/);
+for (const wrapper of ['originalAddEventHandler', 'originalRegisterNetEvent', 'originalTriggerEvent', 'originalTriggerServerEvent', 'originalTriggerLatentServerEvent']) {
+  const clientBranch = sharedLua.slice(sharedLua.indexOf('\nelse\n    local clientNetworkEvents = {}'));
+  assert.match(clientBranch, new RegExp(`if not guardOnly and type\\(${wrapper}\\) == 'function' then`), `client ${wrapper} wrapper must skip monitor`);
+}
+assert.match(sharedLua, /local function installHook\(nativeName, action, predicate, detailResolver\)\s*if guardOnly then return end/);
+assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, modelResolver\)\s*if guardOnly then return end/);
 // A blocked local trigger of a network event from the txAdmin monitor or from a resource that is
 // not running is reported; txAdmin's own chat and freecam triggers and running senders are not.
 {
@@ -728,11 +787,11 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   assert.ok(sharedNames.every((name) => name.startsWith("Macho")), "only executor-specific names; a generic name would ban legitimate scripts");
   const apiExport = client.slice(client.indexOf("'ReportInstalledExecutorApi', function(apiName, where)")).slice(0, 1400);
   assert.match(apiExport, /Trusted\.ExecutorApiNames\[apiName\] ~= true\s*or \(where ~= 'global' and where ~= 'env'\)/);
-  assert.match(apiExport, /if not Trusted\.admitInstalledInjectionReport\(invokingResource\) then return false end/);
+  assert.match(apiExport, /if not Trusted\.admitInstalledInjectionReport\(invokingResource, true\) then return false end/);
   assert.match(apiExport, /'AntiExecutorApi'/);
-  const threadExport = client.slice(client.indexOf("'ReportInstalledThreadInjection', function(kind)")).slice(0, 1200);
-  assert.match(threadExport, /\(kind ~= 'CreateThread' and kind ~= 'SetTimeout'\)/);
-  assert.match(threadExport, /if not Trusted\.admitInstalledInjectionReport\(invokingResource\) then return false end/);
+  const threadExport = client.slice(client.indexOf("'ReportInstalledThreadInjection', function(kind, finding)")).slice(0, 1400);
+  assert.match(threadExport, /\(kind ~= 'CreateThread' and kind ~= 'SetTimeout'\)\s*or finding ~= nil and Trusted\.InstalledInjectionFindings\[finding\] == nil/);
+  assert.match(threadExport, /if not Trusted\.admitInstalledInjectionReport\(invokingResource, true\) then return false end/);
   assert.match(threadExport, /'AntiThreadInjection'/);
   const ownScan = client.slice(client.indexOf("if enabled('AntiExecutorApi') then")).slice(0, 1400);
   assert.match(ownScan, /Trusted\.pcall\(Trusted\.rawget, globalEnvironment, apiName\)/);
@@ -822,7 +881,7 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
 assert.match(server, /AntiFrozenNoClip = \{ movement = true \}/);
 // Injected TriggerServerEvent: the export names the event only after bounding it.
 {
-  const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName)")).slice(0, 1800);
+  const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName, finding)")).slice(0, 1800);
   assert.match(exportBody, /#eventName < 1 or #eventName > 96/);
   assert.match(sharedLua, /if originalType\(caller\) ~= 'table' and reportInjectedServerEvent then\s*reportInjectedServerEvent\('TriggerServerEvent', eventName\)/);
 }

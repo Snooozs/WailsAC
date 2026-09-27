@@ -7,6 +7,11 @@ local lastObservation = {}
 -- traffic until the later ready milestone deadlocks FiveM on "Awaiting scripts". Local server
 -- TriggerEvent calls keep their normal source=0 path and are deliberately not gated.
 local currentResourceName = GetCurrentResourceName()
+-- txAdmin's monitor runs its core on the server and its admin menu events through its own
+-- client->server route. There this file only guards natives, threads and the executor API on the
+-- client: no event bridge, no observations, nothing server-side.
+local guardOnly = type(currentResourceName) == 'string' and currentResourceName:lower() == 'monitor'
+if isServer and guardOnly then return end
 local originalAddEventHandler = AddEventHandler
 local originalRemoveEventHandler = RemoveEventHandler
 local originalRegisterNetEvent = RegisterNetEvent
@@ -570,6 +575,9 @@ end
 
 -- Set by the client branch below: the managed-caller walk, reused by the injection guard at the end.
 local clientManagedCallerInfo = nil
+-- Set by the client branch below: the full-stack provenance check used by the injection and thread
+-- guards at the end (AntiCodeInjection / AntiThreadInjection).
+local clientCallerProvenance = nil
 -- Set by the injection guard at the end; called by the client TriggerServerEvent wrappers.
 local reportInjectedServerEvent = nil
 
@@ -1071,6 +1079,250 @@ else
 
     clientManagedCallerInfo = managedCallerInfo
 
+    -- Full-stack provenance for AntiCodeInjection. managedCallerInfo stops at the first frame of this
+    -- resource because an event intent needs only that frame; injected code that calls a native
+    -- through a framework helper puts exactly such a frame on the stack. Here every Lua frame must be
+    -- accounted for, and a frame naming a file has to agree with that file: a chunk name is whatever
+    -- the executor chose, the file this client downloaded is not. Captured at load, before any
+    -- injected code can replace LoadResourceFile or the string library.
+    local provenance = {
+        ownPrefix = '@' .. originalStringLower(currentResourceName or '') .. '/',
+        ownExact = {}, ownPatterns = {}, externalResources = {},
+        files = {}, frames = {}, frameCount = 0, callsites = {},
+        loadResourceFile = LoadResourceFile, getInfo = originalDebugGetInfo,
+        gmatch = string.gmatch, match = string.match, toNumber = tonumber,
+    }
+    -- This file's own chunk name as the runtime reports it, not as it is expected to be spelled.
+    -- Called directly: through pcall, level 1 would be pcall itself.
+    if originalType(originalDebugGetInfo) == 'function' then
+        local selfInfo = originalDebugGetInfo(1, 'S')
+        provenance.selfSource = originalType(selfInfo) == 'table' and selfInfo.source or nil
+    end
+    function provenance.globPattern(glob)
+        local escaped = originalStringGsub(glob, '[%^%$%(%)%%%.%[%]%+%-%?]', '%%%0')
+        escaped = originalStringGsub(escaped, '%*%*/?', '\1')
+        escaped = originalStringGsub(escaped, '%*', '[^/]*')
+        escaped = originalStringGsub(escaped, '\1', '.*')
+        return '^' .. escaped .. '$'
+    end
+    if originalType(originalGetNumResourceMetadata) == 'function'
+        and originalType(originalGetResourceMetadata) == 'function'
+    then
+        for _, metadataKey in ipairs({ 'client_script', 'shared_script', 'file' }) do
+            local countOk, count = originalPcall(originalGetNumResourceMetadata, currentResourceName, metadataKey)
+            if countOk and originalType(count) == 'number' and count == originalMathFloor(count)
+                and count >= 0 and count <= 1024
+            then
+                if metadataKey == 'client_script' then provenance.manifestKnown = true end
+                for index = 0, count - 1 do
+                    local valueOk, value = originalPcall(originalGetResourceMetadata, currentResourceName, metadataKey, index)
+                    if valueOk and originalType(value) == 'string' and #value >= 1 and #value <= 512 then
+                        value = originalStringLower(originalStringGsub(value, '\\', '/'))
+                        if originalStringSub(value, 1, 1) == '@' then
+                            local slash = originalStringFind(value, '/', 2, true)
+                            if value == '@wails/stuff/clientloader/clientloader.lua' then
+                                provenance.loaderStubDeclared = true
+                                value = nil
+                            elseif slash and originalStringSub(value, 1, slash) == provenance.ownPrefix then
+                                value = originalStringSub(value, slash + 1)
+                            elseif slash and originalStringSub(value, 1, 13) ~= '@wails/stuff/' then
+                                provenance.externalResources[originalStringSub(value, 1, slash)] = true
+                                value = nil
+                            else
+                                value = nil
+                            end
+                        end
+                        value = value and normalizeDeclaredClientSource(value) or nil
+                        if value and originalStringFind(value, '*', 1, true) then
+                            provenance.ownPatterns[#provenance.ownPatterns + 1] = provenance.globPattern(value)
+                        elseif value then
+                            provenance.ownExact[value] = true
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- class, resource to read the file from, path inside it
+    function provenance.classify(source)
+        if originalType(source) ~= 'string' then return 'foreign' end
+        if source == provenance.selfSource then
+            local selfName = originalStringLower(originalStringGsub(source, '\\', '/'))
+            if originalStringSub(selfName, 1, 2) == '@@' then selfName = originalStringSub(selfName, 2) end
+            if selfName == '@wails/stuff/shared/shared.lua' then return 'shared', 'Wails', 'stuff/shared/shared.lua' end
+            return 'shared'
+        end
+        if originalStringSub(source, 1, 16) == '@@clientloader: ' then
+            local relativeSource = normalizeDeclaredClientSource(originalStringSub(source, 17))
+            return relativeSource and declaredClientloaderSources[relativeSource] == true and 'loader' or 'forged-file'
+        end
+        local name = originalStringGsub(source, '\\', '/')
+        if originalStringSub(name, 1, 2) == '@@' then name = originalStringSub(name, 2) end
+        local lower = originalStringLower(name)
+        if originalStringSub(lower, 1, 10) == '@citizen:/' or originalStringSub(lower, 1, 9) == 'citizen:/' then
+            return 'runtime'
+        end
+        if lower == '@wails/stuff/shared/shared.lua' then return 'shared', 'Wails', 'stuff/shared/shared.lua' end
+        if lower == '@wails/stuff/clientloader/clientloader.lua' then
+            if not provenance.loaderStubDeclared then return 'forged-file' end
+            return 'wails', 'Wails', 'stuff/clientloader/clientloader.lua'
+        end
+        if originalStringSub(lower, 1, 1) ~= '@' then return 'foreign' end
+        local slash = originalStringFind(lower, '/', 2, true)
+        if not slash then return 'foreign' end
+        -- './client/main.lua' is declared as 'client/main.lua'; the chunk name may keep the dots.
+        local path = originalStringGsub(originalStringGsub(originalStringSub(name, slash + 1), '^%./', ''), '/%./', '/')
+        if originalStringSub(lower, 1, slash) == provenance.ownPrefix then
+            local relative = originalStringLower(path)
+            -- An unreadable manifest cannot tell a declared file from a forged one: not judged.
+            if not provenance.manifestKnown or provenance.ownExact[relative] then
+                return 'own', currentResourceName, path
+            end
+            for index = 1, #provenance.ownPatterns do
+                if originalStringFind(relative, provenance.ownPatterns[index]) then
+                    return 'own', currentResourceName, path
+                end
+            end
+            return 'forged-file'
+        end
+        if provenance.externalResources[originalStringSub(lower, 1, slash)] then
+            return 'external', originalStringSub(name, 2, slash - 1), path
+        end
+        return 'foreign'
+    end
+
+    function provenance.file(resourceName, path)
+        local key = resourceName .. '\0' .. path
+        local cached = provenance.files[key]
+        if cached ~= nil then return cached or nil end
+        local ok, text = originalPcall(provenance.loadResourceFile, resourceName, path)
+        if not ok or originalType(text) ~= 'string' or #text == 0 or #text > 8388608 then
+            provenance.files[key] = false
+            return nil
+        end
+        local lines, count, position = {}, 0, 1
+        while true do
+            local lineEnd = originalStringFind(text, '\n', position, true)
+            count = count + 1
+            lines[count] = originalStringSub(text, position, (lineEnd or (#text + 1)) - 1)
+            if not lineEnd then break end
+            position = lineEnd + 1
+        end
+        local entry = { text = text, lines = lines, count = count, names = {} }
+        provenance.files[key] = entry
+        return entry
+    end
+
+    -- A frame's claim against its file: the line exists and a function starts on its header line.
+    function provenance.frameVerdict(info, resourceName, path)
+        local currentLine = provenance.toNumber(info.currentline) or -1
+        local lineDefined = provenance.toNumber(info.linedefined) or -1
+        local byLine = provenance.frames[info.source]
+        local key = currentLine * 16777216 + lineDefined
+        if byLine and byLine[key] ~= nil then return byLine[key] end
+        local verdict = true
+        local entry = provenance.file(resourceName, path)
+        if entry and currentLine >= 1 then
+            if currentLine > entry.count or lineDefined > entry.count then
+                verdict = 'forged-line'
+            elseif info.what == 'Lua' and lineDefined >= 1
+                and not originalStringFind(entry.lines[lineDefined], 'function', 1, true)
+            then
+                verdict = 'forged-function'
+            end
+        end
+        if provenance.frameCount >= 8192 then provenance.frames, provenance.frameCount = {}, 0 end
+        if not provenance.frames[info.source] then provenance.frames[info.source] = {} end
+        provenance.frames[info.source][key] = verdict
+        provenance.frameCount = provenance.frameCount + 1
+        return verdict
+    end
+
+    -- The direct caller's line has to name the native, InvokeNative or an alias the file assigns
+    -- it to. A file that never names it at all (obfuscated or built dynamically) is not judged.
+    function provenance.callsite(resourceName, path, line, nativeName)
+        local entry = provenance.file(resourceName, path)
+        if not entry or line < 1 or line > entry.count then return true end
+        local names = entry.names[nativeName]
+        if names == nil then
+            names = false
+            if originalStringFind(entry.text, nativeName, 1, true)
+                or originalStringFind(entry.text, 'InvokeNative', 1, true)
+            then
+                names = { nativeName, 'InvokeNative' }
+                for alias in provenance.gmatch(entry.text, '([%w_%.:]+)%s*=%s*[%w_%.]-' .. nativeName .. '%f[^%w_]') do
+                    local last = provenance.match(alias, '([%w_]+)$')
+                    if last and last ~= nativeName and #names < 34 then names[#names + 1] = last end
+                end
+            end
+            entry.names[nativeName] = names
+        end
+        if names == false then return true end
+        local text = entry.lines[line]
+        for index = 1, #names do
+            if originalStringFind(text, names[index], 1, true) then return true end
+        end
+        return false
+    end
+
+    -- nil when every frame is accounted for, else the finding. allowRuntimeCaller: thread starts
+    -- whose direct caller is the Cfx runtime itself (its SetTimeout starts a thread).
+    function provenance.check(nativeName, allowRuntimeCaller)
+        local getInfo = provenance.getInfo
+        if originalType(getInfo) ~= 'function' then return nil end
+        local accounted, direct, wrapperTail = false, nil, false
+        -- Level 2 up: this file's own frames (this function, the guard, the wrapper) are skipped
+        -- by class, so the walk does not depend on how deep the guard is nested.
+        for level = 2, 100 do
+            local info = getInfo(level, 'Slt')
+            if originalType(info) ~= 'table' then break end
+            -- Native frames (C; 'J' in fengari) carry no chunk name of their own.
+            if info.what == 'Lua' or info.what == 'main' then
+                local class, resourceName, path = provenance.classify(info.source)
+                if class == 'foreign' or class == 'forged-file' then
+                    return class == 'foreign' and 'injected' or class
+                end
+                if resourceName then
+                    local verdict = provenance.frameVerdict(info, resourceName, path)
+                    if verdict ~= true then return verdict end
+                end
+                if class == 'shared' then
+                    if direct == nil then wrapperTail = info.istailcall == true end
+                elseif direct == nil then
+                    direct = { class = class, resourceName = resourceName, path = path,
+                        line = provenance.toNumber(info.currentline) or -1 }
+                end
+                if class == 'own' or class == 'external' or class == 'loader' or class == 'wails' then
+                    accounted = true
+                end
+            end
+        end
+        if direct == nil then return 'injected' end
+        if direct.class ~= 'own' and direct.class ~= 'external' and direct.class ~= 'loader'
+            and direct.class ~= 'wails' and not (allowRuntimeCaller and direct.class == 'runtime')
+        then
+            return 'injected'
+        end
+        if not accounted and not (allowRuntimeCaller and direct.class == 'runtime') then return 'injected' end
+        if not wrapperTail and (direct.class == 'own' or direct.class == 'external') then
+            local byNative = provenance.callsites[nativeName]
+            if not byNative then
+                byNative = {}
+                provenance.callsites[nativeName] = byNative
+            end
+            local siteKey = direct.path .. '\0' .. direct.line
+            local ok = byNative[siteKey]
+            if ok == nil then
+                ok = provenance.callsite(direct.resourceName, direct.path, direct.line, nativeName)
+                byNative[siteKey] = ok
+            end
+            if not ok then return 'forged-callsite' end
+        end
+        return nil
+    end
+    clientCallerProvenance = provenance.check
+
     local function authoritativeServerCallback()
         if type(originalRawget) ~= 'function' or originalRawget(_G, 'source') ~= 65535
             or type(originalGetInvokingResource) ~= 'function'
@@ -1172,7 +1424,7 @@ else
         end
     end
 
-    if type(originalAddEventHandler) == 'function' then
+    if not guardOnly and type(originalAddEventHandler) == 'function' then
         AddEventHandler = function(eventName, callback)
             if not validEventName(eventName) or isIgnoredEvent(eventName) then
                 return originalAddEventHandler(eventName, callback)
@@ -1180,7 +1432,7 @@ else
             return originalAddEventHandler(eventName, guardedClientHandler(eventName, callback))
         end
     end
-    if type(originalRegisterNetEvent) == 'function' then
+    if not guardOnly and type(originalRegisterNetEvent) == 'function' then
         RegisterNetEvent = function(eventName, callback)
             if not validEventName(eventName) or isIgnoredEvent(eventName) then
                 return originalRegisterNetEvent(eventName, callback)
@@ -1194,7 +1446,7 @@ else
         end
     end
 
-    if type(originalTriggerEvent) == 'function' then
+    if not guardOnly and type(originalTriggerEvent) == 'function' then
         TriggerEvent = function(eventName, ...)
             if wailsRuntimeBootstrapPending() then
                 return originalTriggerEvent(eventName, ...)
@@ -1384,7 +1636,7 @@ else
         return originalTrigger(tokenName, signature, ...)
     end
 
-    if type(originalTriggerServerEvent) == 'function' then
+    if not guardOnly and type(originalTriggerServerEvent) == 'function' then
         TriggerServerEvent = function(eventName, ...)
             if wailsRuntimeBootstrapPending() then
                 return bootstrapServerSend(originalTriggerServerEvent, eventName, nil, false, ...)
@@ -1400,7 +1652,7 @@ else
             return authorizeAndDispatchInstalledServerEvent(record)
         end
     end
-    if type(originalTriggerLatentServerEvent) == 'function' then
+    if not guardOnly and type(originalTriggerLatentServerEvent) == 'function' then
         TriggerLatentServerEvent = function(eventName, bps, ...)
             if wailsRuntimeBootstrapPending() then
                 return bootstrapServerSend(originalTriggerLatentServerEvent, eventName, bps, true, ...)
@@ -1517,19 +1769,20 @@ local function observe(action, nativeName, target, detail)
         end)
         return
     end
-    -- An observation the server turns into a witness or an attribution, made by code with no frame
-    -- of this resource's files (injected code), is flagged; Wails refuses it while AntiCodeInjection
-    -- is on. The weapon gives are reported by the injection guard below; the rest are reported here,
-    -- after the throttle, so a script teleporting every frame does not walk its stack every frame.
+    -- An observation the server turns into a witness or an attribution, made by code the provenance
+    -- walk does not account for (injected or forged), is flagged; Wails refuses it while
+    -- AntiCodeInjection is on. The injection guard below reports these natives itself.
     local unmanaged = nil
-    if provenanceCheckedNatives[nativeName] == true and originalType(clientManagedCallerInfo) == 'function' then
-        local callerOk, caller = originalPcall(clientManagedCallerInfo)
-        unmanaged = callerOk and originalType(caller) ~= 'table' or nil
-    end
-    if unmanaged == true and nativeName ~= 'GiveWeaponToPed' and nativeName ~= 'GiveDelayedWeaponToPed' then
-        pcall(function()
-            originalExports.Wails:ReportInstalledInjection(nativeName)
-        end)
+    if provenanceCheckedNatives[nativeName] == true and originalType(clientCallerProvenance) == 'function' then
+        local callerOk, finding = originalPcall(clientCallerProvenance, nativeName, false)
+        unmanaged = callerOk and finding ~= nil or nil
+        -- SetPedMoveRateOverride runs every frame and stays out of the per-call guard; its throttled
+        -- observation (once per 5s) is where an injected call is reported.
+        if unmanaged and nativeName == 'SetPedMoveRateOverride' then
+            pcall(function()
+                originalExports.Wails:ReportInstalledInjection(nativeName, nil, finding)
+            end)
+        end
     end
     pcall(function()
         originalExports.Wails:ObserveInstalledAction(nativeName, detail ~= nil and detail or target, unmanaged)
@@ -1581,7 +1834,10 @@ local function vehicleTarget(vehicle)
         and vehicle or nil
 end
 
+-- In monitor nothing is observed: txAdmin's own teleports and heals must never mint a witness, and
+-- the injection guard below wraps the untouched natives there.
 local function installHook(nativeName, action, predicate, detailResolver)
+    if guardOnly then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
     _G[nativeName] = function(...)
@@ -1603,6 +1859,7 @@ local function installHook(nativeName, action, predicate, detailResolver)
 end
 
 local function installEntityIntentHook(nativeName, modelResolver)
+    if guardOnly then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
     _G[nativeName] = function(...)
@@ -1765,7 +2022,7 @@ if not isServer then
         'CreateCam', 'CreateCamera', 'CreateCamWithParams', 'CreateCameraWithParams',
     }) do
         local original = _G[nativeName]
-        if type(original) == 'function' then
+        if not guardOnly and type(original) == 'function' then
             _G[nativeName] = function(cameraType, ...)
                 local handle = original(cameraType, ...)
                 pcall(observe, 'camera', nativeName, true, { handle = handle, cameraType = cameraType })
@@ -1828,19 +2085,49 @@ if not isServer then
         SetPedToRagdoll = 0xAE99FB955581844A, SetEntityInvincible = 0x3882114BDE571AD4,
         SetPlayerInvincible = 0x239528EACDC3E7DE, SetEntityProofs = 0xFAEE099C6F890BB8,
         SetEntityVisible = 0xEA1C610A04DB6BBB, GiveWeaponComponentToPed = 0xD966D51AA5B28BB9,
+        -- Every other native this file hooks, without a hash (named calls only). Natives scripts
+        -- call every frame stay out: SetPedMoveRateOverride, SetVehicleEngineTorqueMultiplier,
+        -- SetWeaponDamageModifierThisFrame, DrawSprite, the control/cursor/keyboard/scaleform/
+        -- texture-dict requests. client.lua's InstalledInjectionNativeNames mirrors this list.
+        SetEntityCoords = false, SetEntityCoordsNoOffset = false, SetPedCoordsKeepVehicle = false,
+        SetPedIntoVehicle = false, TaskWarpPedIntoVehicle = false, StartPlayerTeleport = false,
+        NetworkStartSoloTutorialSession = false, NetworkEndTutorialSession = false,
+        SetPlayerModel = false, SetVehicleNumberPlateText = false, SetDefaultVehicleNumberPlateTextPattern = false,
+        SetEntityAlpha = false, ResetEntityAlpha = false, SetPedCanRagdoll = false,
+        SetPedCanRagdollFromPlayerImpact = false, SetEntityHealth = false, ResurrectPed = false,
+        ReviveInjuredPed = false, SetEntityCanBeDamaged = false, NetworkResurrectLocalPlayer = false,
+        RestorePlayerStamina = false, ResetPlayerStamina = false, SetRunSprintMultiplierForPlayer = false,
+        SetSwimMultiplierForPlayer = false, SetVehicleFixed = false, SetVehicleDeformationFixed = false,
+        SetVehicleEngineHealth = false, SetVehicleBodyHealth = false, SetVehiclePetrolTankHealth = false,
+        ModifyVehicleTopSpeed = false, SetVehicleEnginePowerMultiplier = false, SetVehicleCheatPowerIncrease = false,
+        SetVehicleGravityAmount = false, SetVehicleHandlingFloat = false, AddAmmoToPed = false,
+        AddAmmoToPedByType = false, AddPedAmmo = false, RefillAmmoInstantly = false, PedSkipNextReloading = false,
+        SetAmmoInClip = false, SetPedAmmo = false, SetPedAmmoByType = false, RemoveWeaponFromPed = false,
+        RemoveAllPedWeapons = false, ClonePedEx = false, SetWeaponDamageModifier = false,
+        N_0x4757f00bc6323cfe = false, CreateWeaponObject = false, NetworkRegisterEntityAsNetworked = false,
+        StartNetworkedParticleFxLoopedOnEntity = false, StartNetworkedParticleFxLoopedOnEntityBone = false,
+        StartNetworkedParticleFxNonLoopedAtCoord = false, StartNetworkedParticleFxNonLoopedOnEntity = false,
+        StartNetworkedParticleFxNonLoopedOnEntityBone = false, StartNetworkedParticleFxNonLoopedOnPedBone = false,
+        CreateCam = false, CreateCamera = false, CreateCamWithParams = false, CreateCameraWithParams = false,
+        DestroyCam = false, DestroyAllCams = false, RenderScriptCams = false,
+        NetworkSetInSpectatorModeExtended = false, SetNightvision = false, SetSeethrough = false,
+        DisplayOnscreenKeyboard = false, DisplayOnscreenKeyboardWithLongerInitialString = false,
+        CreateRuntimeTxd = false, MumbleSetTalkerProximity = false, NetworkSetTalkerProximity = false,
+        MumbleSetAudioOutputDistance = false,
     }
     local injectionGuardHashes = {}
     local injectionReportedAt = {}
     local function reportInjectedCall(nativeName)
-        if not wailsRuntimeExportsReady or originalType(clientManagedCallerInfo) ~= 'function' then return end
-        local ok, managed = originalPcall(clientManagedCallerInfo)
-        if not ok or managed then return end
+        if not wailsRuntimeExportsReady or originalType(clientCallerProvenance) ~= 'function' then return end
+        local ok, finding = originalPcall(clientCallerProvenance, nativeName, false)
+        if not ok or finding == nil then return end
+        local throttleKey = nativeName .. ':' .. finding
         local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
-        local last = injectionReportedAt[nativeName]
+        local last = injectionReportedAt[throttleKey]
         if last and now >= last and now - last < 5000 then return end
-        injectionReportedAt[nativeName] = now
+        injectionReportedAt[throttleKey] = now
         originalPcall(function()
-            originalExports.Wails:ReportInstalledInjection(nativeName)
+            originalExports.Wails:ReportInstalledInjection(nativeName, nil, finding)
         end)
     end
     local injectionEventReportedAt, injectionEventCount = {}, 0
@@ -1863,7 +2150,7 @@ if not isServer then
         end)
     end
     for nativeName, hash in pairs(injectionGuardNatives) do
-        injectionGuardHashes[hash] = nativeName
+        if hash then injectionGuardHashes[hash] = nativeName end
         local original = _G[nativeName]
         if originalType(original) == 'function' then
             _G[nativeName] = function(...)
@@ -1923,9 +2210,9 @@ if not isServer then
     -- begin with CreateThread(function() ... end); this sees them before they do anything. The
     -- Cfx runtime's own scripts are never injected code.
     function executorGuard.checkThread(kind)
-        if not wailsRuntimeExportsReady or originalType(clientManagedCallerInfo) ~= 'function' then return end
-        local callerOk, caller = originalPcall(clientManagedCallerInfo)
-        if not callerOk or caller ~= false then return end
+        if not wailsRuntimeExportsReady or originalType(clientCallerProvenance) ~= 'function' then return end
+        local callerOk, finding = originalPcall(clientCallerProvenance, kind, true)
+        if not callerOk or finding == nil then return end
         local info = originalType(originalDebugGetInfo) == 'function' and originalDebugGetInfo(3, 'Sf') or nil
         local source = originalType(info) == 'table' and info.source or nil
         if originalType(source) == 'string' and (originalStringSub(source, 1, 9) == 'citizen:/'
@@ -1946,11 +2233,11 @@ if not isServer then
             end
         end
         local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
-        local last = executorGuard.threadReportedAt[kind]
+        local last = executorGuard.threadReportedAt[kind .. ':' .. finding]
         if last and now >= last and now - last < 5000 then return end
-        executorGuard.threadReportedAt[kind] = now
+        executorGuard.threadReportedAt[kind .. ':' .. finding] = now
         originalPcall(function()
-            originalExports.Wails:ReportInstalledThreadInjection(kind)
+            originalExports.Wails:ReportInstalledThreadInjection(kind, finding)
         end)
     end
     function executorGuard.wrap(kind, original)
