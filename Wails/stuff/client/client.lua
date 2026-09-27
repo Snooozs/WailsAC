@@ -9875,16 +9875,12 @@ end)
 -- (server.lua, "held weapon claim comparison"): there the contradiction is the signal, never the
 -- claim, and the verdict rests on the server's own reads of the ped.
 --
--- Sampled every two seconds because that is the rate the Panel actually consumes: live-state.lua
--- broadcasts each player's position/health/ping to the license channel on a 2s cadence, so a 1s
--- client sample had every second snapshot discarded before it reached a browser.
+-- Sampled once a second: the server's held-state lanes judge five 1s samples (never slower than
+-- 5s, owner decision 2026-09-27), and admission establishes this lane after four frames. 1/s is
+-- what the livestate buckets allow (server.lua 12/10s, ingress.js 20/10s).
 threadRuntime.create(function()
     while true do
-        -- Until admitted, once a second: the server establishes this lane after four frames and
-        -- holds the player in spawn isolation until then. Gameplay verdicts are off before
-        -- admission (reportAndBanPlayer), and 1/s is what the livestate buckets already allow
-        -- (server.lua 12/10s, ingress.js 20/10s).
-        Trusted.Citizen.Wait(trustedSessionState.sessionAdmittedAt == 0 and 1000 or 2000)
+        Trusted.Citizen.Wait(1000)
         -- Trusted.threadPrint('liveState') -- DEBUG-THREADPRINT
         if sessionToken then
             -- This snapshot is display-only. Keep it away from the heartbeat's current and next

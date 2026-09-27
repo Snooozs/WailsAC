@@ -248,16 +248,16 @@
       gehört ohnehin in eine Bypass-Gruppe.
 - [ ] **`AntiVehicleStateSpoof`/`AntiDeathStateSpoof` live verifizieren (Stand 2026-09-24).** Nur
       statisch/fengari getestet, Schalter aus. Fahrzeug: (1) Gegentest `IsPedInAnyVehicle` auf `true`
-      spoofen und zu Fuß laufen -> Ban nach ~10 s. (2) Gegenproben: Autohaus-Vorschau
+      spoofen und zu Fuß laufen -> Ban nach ~5 s. (2) Gegenproben: Autohaus-Vorschau
       (`esx_vehicleshop`), Probefahrt, Ein-/Aussteigen im Dauerlauf, Script-Warp in ein Fahrzeug,
       Zug/Tram, Fahrzeug, das unter dem Spieler gelöscht wird. Tod: (3) Gegentest
-      `IsPedDeadOrDying` auf `true` spoofen -> Ban nach ~10 s. (4) Gegenproben: normaler Tod und
+      `IsPedDeadOrDying` auf `true` spoofen -> Ban nach ~5 s. (4) Gegenproben: normaler Tod und
       Respawn, `esx_ambulancejob`/QB-Laststand/Downed-Scripts, Revive durch einen Sanitäter.
 - [ ] **`AntiSwimStateSpoof`/`AntiModelStateSpoof`/`AntiAttachStateSpoof` live verifizieren (Stand
       2026-09-24).** Nur statisch/fengari, Schalter aus. Zuerst messen (DevMode, alle drei aus):
       liefern serverseitig `IsPedSwimming` und `GetEntityAttachedTo` für einen Spieler-Ped überhaupt
       die erwarteten Werte (schwimmen, tauchen; von einem zweiten Spieler getragen/eskortiert)? Dann
-      je Gegentest (Native auf den falschen Wert spoofen -> Ban nach ~10 s) und Gegenproben:
+      je Gegentest (Native auf den falschen Wert spoofen -> Ban nach ~5 s) und Gegenproben:
       Schwimmen: Tauchen, Jetski, Aus-dem-Wasser-Klettern. Modell: Character-Creator, Kleidungsladen,
       Ped-Menü für Admins. Angehängt: Carry/Huckepack, Handschellen/Eskortieren, Kofferraum,
       Sitz-Scripts, Tow-Truck.
@@ -267,7 +267,7 @@
       beim Server ankommt (DevMode). (2) Schalter an, 5 Minuten normal spielen, Auto fahren,
       schwimmen, sterben und respawnen, Cutscene, Character-Creator, Kleidungsladen, Autohaus-Vorschau,
       Carry/Sitz-Scripts: kein Ban, kein Kick. (3) Gegentest: eine Native nur in Lua spoofen (z.B.
-      `GetEntityHealth` im Wails-Lua-Env überschreiben) -> Ban nach ~10 s. (4) Gegentest: aus Lua
+      `GetEntityHealth` im Wails-Lua-Env überschreiben) -> Ban nach ~5 s. (4) Gegentest: aus Lua
       `TriggerServerEvent('wails:runtimeParity', ...)` mit eigenem Token feuern -> Ban (zweiter
       Schreiber). (5) Nach `restart Wails` darf kein Spieler gekickt oder gebannt werden. (6) Resmon:
       Wails-Client mit JS-Runtime messen.

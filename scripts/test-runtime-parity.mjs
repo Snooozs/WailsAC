@@ -68,8 +68,20 @@ assert.equal(state.playerSwitch, false, "a numeric 0 is false");
 runNext(wails);
 assert.equal(wails.sent[1][1], token, "one token per runtime");
 assert.equal(wails.sent[1][2], 2);
+// The cadence must fit the server's bucket (an overflow counts as a second writer) and the pair gap.
 const delays = wails.timers.map((timer) => timer.ms);
-assert.ok(delays.every((ms) => ms >= 1600 && ms <= 2400), "cadence must stay inside the server's bucket and pair gap");
+const probeSource = sharedJs.match(/schedule\(tick, (\d+) \+ Math\.floor\(Math\.random\(\) \* (\d+)\)\)/);
+assert.ok(probeSource, "probe cadence must be locatable");
+const [minDelay, jitter] = [Number(probeSource[1]), Number(probeSource[2])];
+assert.ok(delays.every((ms) => ms >= minDelay && ms < minDelay + jitter));
+const bucket = server.match(/runtimeparity = \{ burst = (\d+), window = (\d+) \}/);
+const limits = (name) => Number(server.match(new RegExp(String.raw`${name} = (\d+),`))[1]);
+assert.ok(Math.floor(Number(bucket[2]) / minDelay) + 1 <= Number(bucket[1]) / 1.5,
+  "the probe alone must stay well inside its bucket, or a honest client counts as a second writer");
+assert.ok(minDelay + jitter <= limits("pairGapMs") / 2, "two probe samples must fit the pair gap");
+assert.ok(minDelay + jitter < limits("rebindSilenceMs"), "a live probe must never look silent");
+assert.ok(limits("rebindSilenceMs") / minDelay + 1 < limits("forgedFrames"),
+  "a restart's in-flight frames must stay below the second-writer threshold");
 
 // Every field the server compares is sent, and nothing else.
 const serverList = (name) => {

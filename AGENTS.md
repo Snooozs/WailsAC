@@ -870,7 +870,7 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   läuft danach weiter, sodass API-Latenz die Entfernung nicht verzögert.
 - **Admission-Handshake schnell getaktet, Entscheidung bleibt am Heartbeat (Stand 2026-09-23).**
   Bis zur Admission sendet der Client Heartbeat **und** `live_state` im 1-s-Takt statt 2 s (danach
-  wieder 2 s). Der Server schickt `wails:heartbeat:now` (server-source + Session-Token, ohne Daten),
+  Heartbeat wieder 2 s; `live_state` bleibt seit 2026-09-27 bei 1 s, siehe „Server-Lanes"). Der Server schickt `wails:heartbeat:now` (server-source + Session-Token, ohne Daten),
   sobald `live_state` etabliert ist und sobald der Clientloader fertig ist; der Client sendet nach
   `ready` sofort. Ein vorgezogener Heartbeat liegt mindestens 250 ms nach dem vorigen. Ready,
   Bestätigung und Freigabe werden weiter ausschließlich im MAC-geprüften Heartbeat-Handler
@@ -1987,8 +1987,13 @@ deployed/getestet.
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden
   `data[1]` und `data.fires`, hoechstens 16 Eintraege.
 - **Server-Lanes ueber replizierten Zustand (Stand 2026-09-23, von Claude; nach Regel Nr. 2
-  autorisiert; nie auf einem FXServer gelaufen).** Sechs eigene Schalter, alle standardmaessig aus
-  und in der Panel-Sektion „Server-side Checks". Bewusst **nicht** an die bestehenden Client-Schalter
+  autorisiert; nie auf einem FXServer gelaufen).** Eigene Schalter, alle standardmaessig aus
+  und in der Panel-Sektion „Server-side Checks". **Zustandslanes urteilen nach 5 s (Owner-Vorgabe
+  2026-09-27, nach Regel Nr. 2 freigegeben: nie langsamer als 5 s).** Dafuer senden `live_state` und die
+  Runtime-Parity-Probe im 1-s-Takt, und eine Claim bzw. ein Probe-Wert zaehlt nur 2,5 s bzw. 3 s frisch,
+  damit ein veralteter Wert die Spanne nicht allein traegt. Zaehllanes („3 Treffer in X s") behalten ihr
+  Fenster: sie bannen ohnehin beim N-ten Treffer, ein kuerzeres Fenster machte sie nur umgehbar.
+  `test-server-lanes.mjs` pinnt die 5-s-Obergrenze und die Frische als Beziehung. Bewusst **nicht** an die bestehenden Client-Schalter
   gehaengt: sonst waeren sie bei jedem Kunden mit eingeschaltetem `AntiInvincible` usw. mit dem
   naechsten Bundle ungetestet scharf. Jede Lane respektiert zusaetzlich Bypass-Gruppen und
   Installer-Fenster (`hasClientReportActionWindow`, nicht verbrauchend) der Client-Detection, die sie
@@ -1996,9 +2001,9 @@ deployed/getestet.
   (`ServerGameState_Scripting.cpp`); ein Hook, der Wails' eigene Client-Checks beluegt, aendert sie
   nicht, ein Cheat, der die Sync-Daten selbst faelscht, schon.
   - `AntiReplicatedPlayerFlags`: `GetPlayerInvincible`, `IsPlayerUsingSuperJump`,
-    Weapon/Melee-Damage-Modifier > 5,0 jeweils 10 s ununterbrochen -> Ban. 30 s Admission-Grace,
+    Weapon/Melee-Damage-Modifier > 5,0 jeweils 5 s ununterbrochen -> Ban. 30 s Admission-Grace,
     tote Spieler nie.
-  - `AntiReplicatedFreeCam`: `IsPlayerInFreeCamMode` + `GetPlayerFocusPos` > 150 m vom Ped fuer 20 s.
+  - `AntiReplicatedFreeCam`: `IsPlayerInFreeCamMode` + `GetPlayerFocusPos` > 150 m vom Ped fuer 5 s.
     Admin-Spectate (auch txAdmin) sieht identisch aus -> Staff in eine Bypass-Gruppe.
   - `AntiLongRangeHits` (`weaponDamageEvent`): Treffer auf einen Spieler jenseits
     `WeaponRange * 1,25 (max. Komponenten-RangeModifier) * 2 + 30 m` -> Cancel, 3 in 15 s -> Ban.
@@ -2021,7 +2026,7 @@ deployed/getestet.
     auf **einem** sauberen Messpunkt: bleibt aus, bis weitere Samples (nach oben/unten schauen) denselben
     Versatz zeigen. Das DevMode-Sample loggt den korrigierten und den rohen Server-Pitch. Geurteilt wird
     nur, wenn beide Seiten zwischen zwei Frames stillstehen, ohne Script-/Freecam und zu Fuss: > 20 Grad
-    fuer 10 s -> Ban.
+    fuer 5 s -> Ban.
   - `AntiSkipStateSpoof` (Stand 2026-09-24, Owner-Freigabe nach Regel Nr. 2): Die Client-Lanes
     pausieren bei `IsCutscenePlaying`/`IsPlayerSwitchInProgress`/`NetworkIsInSpectatorMode` — ein
     Cheat, der eine davon auf
@@ -2038,14 +2043,14 @@ deployed/getestet.
     dieselben Skip-Claims, aber mit direkt lesbarer Server-Wahrheit statt Waffentreffer.
     `live_state.skip.inVehicle` (`IsPedInAnyVehicle`) gegen `GetVehiclePedIsIn == 0` und
     `IsPedInAnyVehicle` serverseitig; `skip.dead` (`IsPedDeadOrDying(ped, true)` oder `IsEntityDead`)
-    gegen replizierte Health > 101. Jeweils frischer Claim, 10 s ununterbrochen
+    gegen replizierte Health > 101. Jeweils frischer Claim, 5 s ununterbrochen
     (`skipClaimSpanMs`), dann Ban. **Lokale Fahrzeuge werden clientseitig nie als Claim gemeldet**
     (`NetworkGetEntityIsNetworked`, dafür neu gepinnt): Autohaus-Vorschauen wie `esx_vehicleshop`
     setzen den Spieler in ein nicht vernetztes Fahrzeug, das der Server nie sieht — ohne diese
     Ausnahme ein sicherer Fehlban. Ein Cheat, der zusätzlich `GetVehiclePedIsIn` auf ein lokales
     Handle fälscht, entgeht dem bewusst.
   - `AntiSwimStateSpoof`/`AntiModelStateSpoof`/`AntiAttachStateSpoof` (Stand 2026-09-24, Owner-
-    Freigabe nach Regel Nr. 2), gleiches Schema, 10 s: `skip.swimming` gegen serverseitiges
+    Freigabe nach Regel Nr. 2), gleiches Schema, 5 s: `skip.swimming` gegen serverseitiges
     `IsPedSwimming` (nur zu Fuß); `skip.model` gegen `GetEntityModel % 2^32`, **nur wenn zwei
     Claims hintereinander dasselbe Modell nennen** (ein Character-Creator ist der Replikation immer
     voraus); `skip.attached` gegen `GetEntityAttachedTo == 0`, nur zu Fuß — clientseitig nie
@@ -2060,13 +2065,13 @@ deployed/getestet.
     `stuff/shared/shared.js` zusaetzlich als `client_script`; laeuft die Datei auf dem Client in der
     Resource `Wails`, verzweigt sie in einen reinen Probe-Modus (keine Hooks) und liest in V8 dieselben
     Natives wie der `live_state`-Sampler in `client.lua` (Health, Waffe, Modell, Position, Kamera und
-    alle Skip-Flags, mit denselben Local-Vehicle-/Local-Parent-Ausnahmen). Sie sendet alle 1,6-2,4 s
+    alle Skip-Flags, mit denselben Local-Vehicle-/Local-Parent-Ausnahmen). Sie sendet alle 0,8-1,2 s
     `wails:runtimeParity` direkt an den Server, unter einem Token, den sie selbst erzeugt und den Lua
     nie sieht. Ein Spoof im Lua-Runtime kann V8 nicht mitbeantworten: sind beide Seiten je ueber zwei
-    Samples stabil und widersprechen sich 10 s lang -> Ban. Ein zweiter Schreiber auf der Lane (fremder
+    Samples stabil und widersprechen sich 5 s lang -> Ban. Ein zweiter Schreiber auf der Lane (fremder
     Token, kaputte Frames oder Bucket-Ueberlauf, solange der echte Token schreibt; 8 in 30 s) -> Ban.
     Lane nie aufgebaut (60 s) oder verstummt (30 s, waehrend Lua weiterschreibt) -> nur Kick. Ein
-    Token, der 6 s geschwiegen hat, darf abgeloest werden (Frame im Flug nach `restart Wails`).
+    Token, der 3 s geschwiegen hat, darf abgeloest werden (Frame im Flug nach `restart Wails`).
     **Warum keine eigene Datei:** `validateUpdateFiles` verlangt exakt die eigene
     `UPDATE_REQUIRED_FILES`-Menge; eine neue Datei im signierten Bundle wuerde jeder ausgerollte Server
     als `invalid_update_file_count` ablehnen. Deshalb nur ein neuer Manifest-Eintrag auf eine
@@ -2083,7 +2088,9 @@ deployed/getestet.
   Script, das Entity-Statebags repliziert; das ist aus dem Schalternamen nicht ableitbar. Solche
   Schalter tragen deshalb ein `Server-wide`-Badge und eine sichtbare Warnzeile
   (`DETECTION_WARNINGS` in der Konfigurationsseite). Wer einen neuen Schalter mit Convar- oder
-  Engine-Wirkung hinzufuegt, traegt ihn dort ein.
+  Engine-Wirkung hinzufuegt, traegt ihn dort ein. **Nur diese** (Owner-Vorgabe 2026-09-27: zu viel
+  Text): die Warnzeile ist ein kurzer Satz, alles andere steht im Info-Hint, und noch nie live
+  gelaufene Detections zeigen nur das `Beta`-Badge (`UNVERIFIED_DETECTIONS`) statt eines Absatzes.
 - **Der Aggregat-Guard ist eine Arbeitsgrenze, kein Urteil - und darf deshalb kein Urteil
   ueberholen.** `aggregateRateExceeded` lief in `startProjectileEvent`, `ptFxEvent`,
   `explosionEvent`, `weaponDamageEvent` und `startNetworkSyncedSceneEvent` vor der jeweiligen

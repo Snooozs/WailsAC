@@ -3862,10 +3862,10 @@ local RATE_LIMITS = {
     -- scheduler jitter and a reconnect, nothing more - the lane judges one sample per sequence
     -- number, so extra frames cannot buy an attacker a faster verdict.
     pedidentity = { burst = 8, window = 10000 },
-    -- AntiNativeSpoof runtime parity probe (shared.js inside Wails): 1.6-2.4s, at most ~7/10s, with
+    -- AntiNativeSpoof runtime parity probe (shared.js inside Wails): 0.8-1.2s, at most 13/10s, with
     -- room for frames a network stall delivers together. The probe alone never overflows this, so
     -- an overflow counts towards the second-writer finding (noteRuntimeParityForgery).
-    runtimeparity = { burst = 12, window = 10000 },
+    runtimeparity = { burst = 24, window = 10000 },
     -- Client sends one heartbeat every 2s (~5/10s, lowered from 5s/~2 the same day the crypto got
     -- cheap enough to afford it) - a burst of 15 keeps the same 3x margin for jitter and a rapid
     -- reconnect without opening the door to sustained flooding. Also covers the occasional
@@ -13648,14 +13648,16 @@ end
 -- cover what replicates). Lua can emit the same event, but not with the probe's token while the
 -- probe keeps writing, so a second writer is itself the finding.
 WailsSessionSecurityPrivate.runtimeParityLimits = {
-    freshMs = 5000,
-    -- Two samples of one side settle the value only this close together (probe: 1.6-2.4s,
-    -- live_state: 2s).
-    pairGapMs = 6000,
-    spanMs = 10000,
+    -- Both sides send about once a second; a value older than this may not carry a contradiction
+    -- through the 5s span on its own.
+    freshMs = 3000,
+    -- Two samples of one side settle the value only this close together (probe: 0.8-1.2s,
+    -- live_state: 1s).
+    pairGapMs = 3000,
+    spanMs = 5000,
     -- The probe never goes this long without writing, so only then may another token take the lane
     -- (a frame left in flight by `restart Wails`); while it writes, any other writer is forging.
-    rebindSilenceMs = 6000,
+    rebindSilenceMs = 3000,
     -- A restart can leave at most ~4 frames on the new token before the old one counts as silent.
     forgedFrames = 8,
     forgedWindowMs = 30000,
@@ -17320,12 +17322,14 @@ end)
     -- closure's 200-local limit.
     local serverLaneState = {
         admissionGraceMs = 30000,
-        flagSpanMs = 10000,
+        -- The held-state lanes judge five 1s samples (owner decision 2026-09-27: never slower than
+        -- 5s). live_state and the runtime parity probe send once a second for that reason.
+        flagSpanMs = 5000,
         -- Legitimate global buffs stay far below this; menus offer 2x-1000x.
         damageModifierCeiling = 5.0,
         freeCamDistance = 150.0,
-        freeCamSpanMs = 20000,
-        cameraSpanMs = 10000,
+        freeCamSpanMs = 5000,
+        cameraSpanMs = 5000,
         cameraStableDegrees = 2.0,
         cameraDivergenceDegrees = 20.0,
         cameraLogIntervalMs = 10000,
@@ -17339,8 +17343,10 @@ end)
         skipWindowMs = 30000,
         skipJudged = {},
         -- AntiVehicle/Death/Swim/Model/AttachStateSpoof: a claim the server contradicts directly,
-        -- held well past replication lag and enter/exit animations.
-        skipClaimSpanMs = 10000,
+        -- held for five 1s samples. A claim older than skipClaimFreshMs no longer counts, so a
+        -- stale one cannot carry the span.
+        skipClaimSpanMs = 5000,
+        skipClaimFreshMs = 2500,
         -- Vanilla weapons.meta WeaponRange (CyCoSnag/snag_weapon_metas, cross-checked against two
         -- independent copies for WEAPON_ASSAULTRIFLE_MK2 and WEAPON_SNSPISTOL). The largest
         -- component RangeModifier in every vanilla component meta is 1.25. Snipers, launchers and
@@ -18473,7 +18479,7 @@ end)
             local live = clientLiveState[src]
             local skip = type(live) == 'table' and live.skip or nil
             local fresh = type(skip) == 'table' and type(live.receivedAt) == 'number'
-                and P.timerElapsed(now, live.receivedAt) <= P.telemetryClaimLimits.freshMs
+                and P.timerElapsed(now, live.receivedAt) <= lane.skipClaimFreshMs
             local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
             local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, ped, false)
             local onFoot = vehicleOk and anyOk and vehicle == 0 and anyVehicle ~= true and anyVehicle ~= 1

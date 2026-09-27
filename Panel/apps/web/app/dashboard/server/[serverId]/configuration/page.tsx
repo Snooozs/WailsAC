@@ -180,7 +180,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
   {
     category: "Main",
     title: "Server-side Checks",
-    description: "Judged from state the game client synchronises to the server, not from Wails' own client checks",
+    description: "Checked on the server from synchronised game state",
     detections: [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof",
@@ -403,58 +403,35 @@ function detectionLabel(value: string) {
 }
 
 /**
- * A few detections do not only decide whether one player is banned: they reconfigure the FXServer
- * itself, for everyone, and two of them cannot be undone without a restart. Those consequences are
- * not discoverable from the toggle name, so they are stated on the row instead of hidden in a hint.
- * AntiWeaponSpawner is the other kind: your own list change is judged against players who are
- * already carrying the weapon.
+ * Only switches that reconfigure the FXServer for everyone carry an inline line and the
+ * "Server-wide" badge. Everything else stays in the info hint, so the list stays readable.
  */
 const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
-  AntiWeaponSpawner:
-    "Judges every weapon a player carries. After switching this back on, or after adding a weapon to the addon or blacklisted weapon lists, players who already carry that weapon can be banned, because the scan has no record that they owned it legitimately. Make the change while the server is empty or right before a restart.",
-  AntiRequestControl:
-    "Sets sv_filterRequestControl=4 and disables networked script entity states for the whole server. Scripts that replicate entity state bags (Entity(x).state:set(..., true)) or hand control of an entity between clients will stop working. Test on a staging server first.",
-  AntiSoundExploits: "Disables networked sounds for the whole server.",
-  AntiBombVehicles: "Disables networked phone explosions for the whole server.",
-  AntiRagdollExploit:
-    "Enables the ragdoll event sanitizer and permanently blocks RAGDOLL_REQUEST_EVENT for this server run. Wails never unblocks it (a block in your server.cfg would be lost silently), so turning this off only takes effect after a restart.",
-  AntiPickupSpawn:
-    "Also blocks GIVE_PICKUP_REWARDS_EVENT and NETWORK_GIVE_PICKUP_REWARDS_EVENT for this server run. Wails never unblocks it (a block in your server.cfg would be lost silently), so turning this off only takes effect after a restart.",
-  AntiLongRangeHits:
-    "Judged against vanilla weapon ranges (pistols, SMGs, rifles and MGs 120m, shotguns 30-50m; snipers and launchers are never judged). If your server streams a weapons.meta with longer ranges, leave this off.",
-  AntiReplicatedFreeCam:
-    "Admin spectate tools (including txAdmin) move the camera the same way. Put your staff in a bypass group for AntiFreeCam or AntiSpectate before enabling this.",
-  AntiReplicatedVehicleGodmode:
-    "Bans the driver, not the shooter. Vehicles a script makes invulnerable (job, event or showroom vehicles) look the same unless the script runs through the Wails integration. Test on a staging server first.",
-  AntiSkipStateSpoof:
-    "Not yet verified on a live server. Test on a staging server first, including any script that plays a cutscene or player switch. Admin spectate counts too: put staff in a bypass group for this detection.",
-  AntiVehicleStateSpoof:
-    "Not yet verified on a live server. Test on a staging server first, including dealership previews, test drives and scripts that warp players into vehicles.",
-  AntiDeathStateSpoof:
-    "Not yet verified on a live server. Test on a staging server first, including your ambulance, downed or last-stand scripts.",
-  AntiSwimStateSpoof:
-    "Not yet verified on a live server. Test on a staging server first, including diving, jet skis and leaving the water.",
-  AntiModelStateSpoof:
-    "Not yet verified on a live server. Test on a staging server first, including the character creator, clothing shops and any script that changes the player model.",
-  AntiAttachStateSpoof:
-    "Not yet verified on a live server. Test on a staging server first, including carry, piggyback, cuff/escort, trunk and sit scripts.",
-  AntiNativeSpoof:
-    "Not yet verified on a live server. Test on a staging server first. While it is on, a player whose client never starts or stops the independent check is disconnected.",
-  AntiTelemetrySpoof:
-    "Not yet calibrated on a live server. Enable DevMode first and check the 'camera anti-spoof sample' lines in the player dev log: the client and server values must match while standing still. Only then turn this on.",
-  AntiPedTaskHijack:
-    "Cancels combat, shooting and arrest tasks that a player gives to NPCs owned by someone else. That also stops legitimate scripts that task migrated NPCs (heist guards, gang AI). Also blocks GIVE_PED_SEQUENCE_TASK_EVENT for everyone; Wails never unblocks it, so turning this off only takes effect after a restart. Test on a staging server first.",
-  AntiForeignNetEvents:
-    "Cancels synced-scene updates and stops for scenes another player owns. If a script legitimately controls another player's scene, that scene will no longer stop or change speed for others. Test on a staging server first.",
-  AntiNetEventAbuse:
-    "Blocks PLAYER_TAUNT_EVENT, NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT, BLOCK_WEAPON_SELECTION and NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON engine-side for everyone. Wails never unblocks it (a block in your server.cfg would be lost silently), so turning this off only takes effect after a restart.",
+  AntiRequestControl: "Sets sv_filterRequestControl=4 and disables networked entity state bags.",
+  AntiSoundExploits: "Disables networked sounds.",
+  AntiBombVehicles: "Disables networked phone explosions.",
+  AntiRagdollExploit: "Blocks ragdoll requests until the next restart.",
+  AntiPickupSpawn: "Blocks pickup reward events until the next restart.",
+  AntiPedTaskHijack: "Blocks ped sequence tasks until the next restart.",
+  AntiNetEventAbuse: "Blocks four engine events until the next restart.",
 });
+
+/** Not yet run on a live server: shown as a small Beta badge instead of a paragraph. */
+const UNVERIFIED_DETECTIONS = new Set<string>([
+  "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits", "AntiRemoteExplosions",
+  "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
+  "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
+  "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents",
+]);
 
 function detectionWarning(key: string) {
   return DETECTION_WARNINGS[key];
 }
 
 function optionDescription(key: string) {
+  if (key === "AntiWeaponSpawner") {
+    return "Bans weapons a player was never given. Change the weapon lists while the server is empty: players already carrying a newly listed weapon can be banned.";
+  }
   if (key === "AntiLuaMenu") {
     return "Detects known cheat-menu texture dictionaries that stay loaded across repeated checks. Legitimate baseline, installed-script exceptions and your exact-name whitelist are excluded.";
   }
@@ -462,55 +439,55 @@ function optionDescription(key: string) {
     return "Checks the driver's vehicle for excessive speed above the model maximum or excessive acceleration. The pencil adjusts only the speed margin; acceleration and existing driving-safety checks stay unchanged.";
   }
   if (key === "AntiReplicatedPlayerFlags") {
-    return "Bans a player whose synchronised player state stays invincible, keeps super jump on, or keeps a weapon or melee damage modifier above 5x for 10 seconds. Honours the bypass groups and integrated-script exceptions of AntiInvincible, AntiSuperJump and AntiWeaponDamagesModifier.";
+    return "Bans when the synced player state stays invincible, keeps super jump or a damage modifier above 5x for 5 seconds.";
   }
   if (key === "AntiReplicatedFreeCam") {
-    return "Bans a player whose synchronised camera stays in free-cam mode more than 150m from their ped for 20 seconds.";
+    return "Bans when the synced free camera stays over 150m from the player for 5 seconds. Put staff in a bypass group: admin spectate looks the same.";
   }
   if (key === "AntiLongRangeHits") {
-    return "Cancels hits on players from beyond the weapon's range and bans after three within 15 seconds.";
+    return "Bans after three hits within 15 seconds from beyond the weapon's vanilla range. Leave off if you stream longer weapon ranges.";
   }
   if (key === "AntiRemoteExplosions") {
-    return "Cancels vehicle, prop and hand-held explosion types that go off next to another player while the sender stands more than 300m away on foot without a sniper or launcher; bans after three within 20 seconds.";
+    return "Bans after three explosions within 20 seconds next to another player while the sender is over 300m away.";
   }
   if (key === "AntiReplicatedVehicleGodmode") {
-    return "Bans a driver whose vehicle takes eight hits from at least two players within 20 seconds without losing any synchronised body or engine health.";
+    return "Bans a driver whose vehicle takes eight hits from two players within 20 seconds without losing health.";
   }
   if (key === "AntiSkipStateSpoof") {
-    return "Bans a player whose Wails client keeps reporting a cutscene, player switch or spectator mode (states in which the client checks stand down) while the player hits peds with a hand weapon. Three hits between such claims within 30 seconds.";
+    return "Bans after three hand-weapon hits within 30 seconds while the client reports a cutscene, player switch or spectator mode.";
   }
   if (key === "AntiVehicleStateSpoof") {
-    return "Bans a player whose Wails client keeps reporting that they sit in a vehicle for 10 seconds while the game synchronises their ped to the server on foot. The client on-foot checks stand down in vehicles.";
+    return "Bans when the client reports a vehicle for 5 seconds while the server sees the player on foot.";
   }
   if (key === "AntiDeathStateSpoof") {
-    return "Bans a player whose Wails client keeps reporting a dead ped for 10 seconds while the game synchronises it to the server alive. Nearly every client check stands down while dead.";
+    return "Bans when the client reports a dead ped for 5 seconds while the server sees it alive.";
   }
   if (key === "AntiSwimStateSpoof") {
-    return "Bans a player whose Wails client keeps reporting swimming for 10 seconds while the game synchronises their ped to the server on land. The client movement checks stand down while swimming.";
+    return "Bans when the client reports swimming for 5 seconds while the server sees the player on land.";
   }
   if (key === "AntiModelStateSpoof") {
-    return "Bans a player whose Wails client keeps reporting a different ped model for 10 seconds than the one the game synchronises to the server. Model changes in progress are never judged.";
+    return "Bans when the client reports a different ped model than the server for 5 seconds.";
   }
   if (key === "AntiAttachStateSpoof") {
-    return "Bans a player whose Wails client keeps reporting that their ped is attached to something for 10 seconds while the game synchronises it to the server unattached and on foot. The client movement checks stand down while attached.";
+    return "Bans when the client reports being attached for 5 seconds while the server sees the player free and on foot.";
   }
   if (key === "AntiNativeSpoof") {
-    return "Reads the same game values the Wails client reports a second time from an independent script runtime and bans when the two keep disagreeing for 10 seconds, which exposes natives spoofed only for the Wails client. Also bans when something else writes to that independent check.";
+    return "Bans when an independent script runtime reads different game values than the Wails client for 5 seconds, or when something forges that check.";
   }
   if (key === "AntiTelemetrySpoof") {
-    return "Compares the camera rotation the Wails client reports with the one the game synchronises to the server, and bans when they disagree by more than 20 degrees for 10 seconds while both stand still.";
+    return "Bans when the reported and the synced camera disagree by more than 20 degrees for 5 seconds. Check the DevMode camera samples first.";
   }
   if (key === "AntiPedTaskHijack") {
-    return "Bans a player who gives scripted tasks to another player's ped, or aggression tasks to many NPCs they do not own (NPC puppeteering). Needs an FXServer artifact from February 2025 or newer.";
+    return "Bans players who task other players' peds or send attack tasks to many NPCs they do not own.";
   }
   if (key === "AntiForeignNetEvents") {
-    return "Bans a player who requests vehicle seats or doors on behalf of another player's ped, and cancels control of synced scenes owned by someone else.";
+    return "Bans players who control seats or doors for another player's ped.";
   }
   if (key === "AntiBurnPlayer") {
     return "Bans a player who repeatedly ignites another player's ped with a fire event without owning it.";
   }
   if (key === "AntiNetEventAbuse") {
-    return "Blocks four net game events that no legitimate client sends: taunt spam, air-defense fire, forced weapon-selection blocking and special-fire equipped weapon. Requires FXServer build 16276 or newer.";
+    return "Blocks four net events no legitimate client sends. Needs FXServer build 16276 or newer.";
   }
   if (key === "SpawnVehicleAI" || key === "SpawnPedAI") {
     return "Cancels released (population type 5) entities that carry a menu-spawn signature. Prevention only: the evidence is replicated engine state, so this path never issues a permanent ban.";
@@ -1006,7 +983,7 @@ export default function ConfigurationPage() {
             id={`detection-${item}`}
             label={detectionLabel(item)}
             description={optionDescription(item)}
-            beta={BETA_DETECTION_TYPES.has(item)}
+            beta={BETA_DETECTION_TYPES.has(item) || UNVERIFIED_DETECTIONS.has(item)}
             warning={detectionWarning(item)}
             details={["Teleport", "AntiLuaMenu", "AntiFreeCam", "AntiVehicleModifications"].includes(item) ? (
               <Popover>

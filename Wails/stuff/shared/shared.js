@@ -2272,7 +2272,7 @@ function runRuntimeParityProbe() {
       }
     } catch (_) {
     } finally {
-      schedule(tick, 1600 + Math.floor(Math.random() * 800));
+      schedule(tick, 800 + Math.floor(Math.random() * 400));
     }
   }
   schedule(tick, 1000);

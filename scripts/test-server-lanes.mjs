@@ -328,8 +328,8 @@ local function tickFor(ms)
 end
 stateWorld({ invincible = true })
 enabledSet.AntiReplicatedPlayerFlags = true
-tickFor(12000)
-check('invincible for 10s bans', #bans, 1)
+tickFor(serverLaneState.flagSpanMs + 2000)
+check('invincible for the span bans', #bans, 1)
 check('invincible ban type', bans[1] and bans[1].detection, 'AntiReplicatedPlayerFlags')
 stateWorld({ invincible = true })
 enabledSet.AntiReplicatedPlayerFlags = true
@@ -360,16 +360,16 @@ tickFor(12000)
 check('a moderate buff never bans', #bans, 0)
 stateWorld({ superJump = true })
 enabledSet.AntiReplicatedPlayerFlags = true
-tickFor(5000)
+tickFor(serverLaneState.flagSpanMs - 1000)
 check('super jump shorter than the span never bans', #bans, 0)
-tickFor(7000)
+tickFor(2000)
 check('super jump for the span bans', #bans, 1)
 stateWorld({ freeCam = true, focus = vec(200, 0, 0) })
 enabledSet.AntiReplicatedFreeCam = true
-tickFor(15000)
-check('free cam under 20s never bans', #bans, 0)
-tickFor(7000)
-check('free cam far away for 20s bans', #bans, 1)
+tickFor(serverLaneState.freeCamSpanMs - 1000)
+check('free cam under the span never bans', #bans, 0)
+tickFor(2000)
+check('free cam far away for the span bans', #bans, 1)
 stateWorld({ freeCam = true, focus = vec(100, 0, 0) })
 enabledSet.AntiReplicatedFreeCam = true
 tickFor(25000)
@@ -517,11 +517,24 @@ local function claimTicks(skip, ms)
         judgeReplicatedPlayerState(1, 101, clock)
     end
 end
+-- Owner decision 2026-09-27: a held-state lane never takes longer than 5s to judge.
+for _, span in ipairs({ serverLaneState.flagSpanMs, serverLaneState.freeCamSpanMs, serverLaneState.cameraSpanMs,
+    serverLaneState.skipClaimSpanMs, WailsSessionSecurityPrivate.runtimeParityLimits.spanMs }) do
+    check('held-state span at most 5s', span <= 5000, true)
+end
+-- A claim must be fresher than one missed 1s sample plus scheduling slack, or a stale claim carries
+-- half the span on its own.
+check('claim freshness below half the span', serverLaneState.skipClaimFreshMs <= serverLaneState.skipClaimSpanMs / 2, true)
 stateWorld({})
 enabledSet.AntiVehicleStateSpoof = true
-claimTicks({ inVehicle = true }, 8000)
+claimTicks({ inVehicle = true }, 2000)
+tickFor(10000)
+check('a claim that stopped after two samples never bans', #bans, 0)
+stateWorld({})
+enabledSet.AntiVehicleStateSpoof = true
+claimTicks({ inVehicle = true }, serverLaneState.skipClaimSpanMs - 1000)
 check('vehicle claim under the span never bans', #bans, 0)
-claimTicks({ inVehicle = true }, 4000)
+claimTicks({ inVehicle = true }, 2000)
 check('vehicle claim on foot for the span bans', #bans, 1)
 check('vehicle claim ban type', bans[1] and bans[1].detection, 'AntiVehicleStateSpoof')
 stateWorld({ vehicle = 500 })
@@ -542,9 +555,9 @@ end
 check('a stale vehicle claim never bans', #bans, 0)
 stateWorld({})
 enabledSet.AntiVehicleStateSpoof = true
-claimTicks({ inVehicle = true }, 6000)
+claimTicks({ inVehicle = true }, serverLaneState.skipClaimSpanMs - 1000)
 claimTicks({ inVehicle = false }, 1000)
-claimTicks({ inVehicle = true }, 6000)
+claimTicks({ inVehicle = true }, serverLaneState.skipClaimSpanMs - 1000)
 check('an interrupted vehicle claim restarts the span', #bans, 0)
 stateWorld({})
 claimTicks({ inVehicle = true }, 14000)
@@ -585,9 +598,9 @@ check('a stale dead claim never bans', #bans, 0)
 -- ---- AntiSwimStateSpoof / AntiModelStateSpoof / AntiAttachStateSpoof ----
 stateWorld({})
 enabledSet.AntiSwimStateSpoof = true
-claimTicks({ swimming = true }, 8000)
+claimTicks({ swimming = true }, serverLaneState.skipClaimSpanMs - 1000)
 check('swim claim under the span never bans', #bans, 0)
-claimTicks({ swimming = true }, 4000)
+claimTicks({ swimming = true }, 2000)
 check('swim claim on land for the span bans', #bans, 1)
 check('swim claim ban type', bans[1] and bans[1].detection, 'AntiSwimStateSpoof')
 stateWorld({ swimming = true })
@@ -955,14 +968,14 @@ local function toLive(v, at)
         },
     }
 end
--- live_state every 2s, the probe every 2s in between, the lane tick every second.
+-- live_state and the probe once a second each, the lane tick every second.
 local function parityTicks(ms, luaValues, jsValues, token)
     for step = 1, ms // 1000 do
         clock = clock + 1000
         local luaNow = type(luaValues) == 'function' and luaValues(step) or luaValues
         local jsNow = type(jsValues) == 'function' and jsValues(step) or jsValues
-        if step % 2 == 0 and luaNow then clientLiveState[1] = toLive(luaNow, clock) end
-        if step % 2 == 1 and jsNow then
+        if luaNow then clientLiveState[1] = toLive(luaNow, clock) end
+        if jsNow then
             paritySeq = paritySeq + 1
             P.acceptRuntimeParitySample(1, token or TOKEN, paritySeq, jsNow, clock)
         end
@@ -976,9 +989,10 @@ check('matching runtimes never ban', #bans, 0)
 check('matching runtimes never disconnect', disconnects, 0)
 
 parityWorld()
-parityTicks(8000, values(), values({ health = 150 }))
+-- Two samples per side settle the value (tick 2), then the span has to elapse.
+parityTicks(P.runtimeParityLimits.spanMs, values(), values({ health = 150 }))
 check('a contradiction under the span never bans', #bans, 0)
-parityTicks(12000, values(), values({ health = 150 }))
+parityTicks(2000, values(), values({ health = 150 }))
 check('a settled health contradiction bans', #bans, 1)
 check('parity ban type', bans[1] and bans[1].detection, 'AntiNativeSpoof')
 check('parity ban names the field', bans[1] and bans[1].reason:find('health=200', 1, true) ~= nil, true)
@@ -1019,7 +1033,8 @@ parityTicks(30000, values(), values({ camRot = { x = -10, z = 200, scriptCam = t
 check('a script camera is never judged', #bans, 0)
 
 parityWorld()
-parityTicks(40000, values(), function(step) return step <= 5 and values({ health = 1 }) or nil end)
+-- Two contradicting samples, then silence: the stale value may not carry the span.
+parityTicks(40000, values(), function(step) return step <= 2 and values({ health = 1 }) or nil end)
 check('a probe that went quiet is not judged on its last values', #bans, 0)
 check('a probe quiet for the silence span disconnects', disconnects, 1)
 

@@ -4728,8 +4728,8 @@ assert.match(
 assert.match(client, /not \(Trusted\.heartbeatWakeRequested and waited >= 250\)/, "early heartbeats stay at least 250ms apart");
 assert.match(
   client,
-  /Trusted\.Citizen\.Wait\(trustedSessionState\.sessionAdmittedAt == 0 and 1000 or 2000\)/,
-  "live_state runs at 1s only before admission",
+  /Trusted\.Citizen\.Wait\(1000\)\s*-- Trusted\.threadPrint\('liveState'\)/,
+  "live_state runs at 1s: the held-state server lanes judge five 1s samples",
 );
 assert.equal(
   (server.match(/TriggerClientEvent\(WailsSessionSecurityPrivate\.heartbeatNowEvent, (src|targetId), sessionTokens\[\1\]\)/g) || []).length,
