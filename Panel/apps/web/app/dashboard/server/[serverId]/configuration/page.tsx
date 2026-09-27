@@ -186,6 +186,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof",
       "AntiSkipStateSpoof", "AntiVehicleStateSpoof", "AntiDeathStateSpoof",
       "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
+      "AntiNativeSpoof",
     ],
   },
   {
@@ -437,6 +438,8 @@ const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
     "Not yet verified on a live server. Test on a staging server first, including the character creator, clothing shops and any script that changes the player model.",
   AntiAttachStateSpoof:
     "Not yet verified on a live server. Test on a staging server first, including carry, piggyback, cuff/escort, trunk and sit scripts.",
+  AntiNativeSpoof:
+    "Not yet verified on a live server. Test on a staging server first. While it is on, a player whose client never starts or stops the independent check is disconnected.",
   AntiTelemetrySpoof:
     "Not yet calibrated on a live server. Enable DevMode first and check the 'camera anti-spoof sample' lines in the player dev log: the client and server values must match while standing still. Only then turn this on.",
   AntiPedTaskHijack:
@@ -490,6 +493,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiAttachStateSpoof") {
     return "Bans a player whose Wails client keeps reporting that their ped is attached to something for 10 seconds while the game synchronises it to the server unattached and on foot. The client movement checks stand down while attached.";
+  }
+  if (key === "AntiNativeSpoof") {
+    return "Reads the same game values the Wails client reports a second time from an independent script runtime and bans when the two keep disagreeing for 10 seconds, which exposes natives spoofed only for the Wails client. Also bans when something else writes to that independent check.";
   }
   if (key === "AntiTelemetrySpoof") {
     return "Compares the camera rotation the Wails client reports with the one the game synchronises to the server, and bans when they disagree by more than 20 degrees for 10 seconds while both stand still.";

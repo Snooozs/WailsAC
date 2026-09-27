@@ -2055,6 +2055,27 @@ deployed/getestet.
     im Schusswechsel mehrfach, die Paar-Prüfung setzt einen durchgehenden Zustand voraus),
     `IsPedFalling`/Fallschirm (keine Server-Native), `IsEntityPositionFrozen` (Server-Native
     unverifiziert).
+  - `AntiNativeSpoof` (Stand 2026-09-27, von Claude; Owner-Freigabe nach Regel Nr. 2; nie auf einem
+    FXServer gelaufen): **Runtime-Parity-Lane**. Wails' eigenes `fxmanifest.lua` laedt
+    `stuff/shared/shared.js` zusaetzlich als `client_script`; laeuft die Datei auf dem Client in der
+    Resource `Wails`, verzweigt sie in einen reinen Probe-Modus (keine Hooks) und liest in V8 dieselben
+    Natives wie der `live_state`-Sampler in `client.lua` (Health, Waffe, Modell, Position, Kamera und
+    alle Skip-Flags, mit denselben Local-Vehicle-/Local-Parent-Ausnahmen). Sie sendet alle 1,6-2,4 s
+    `wails:runtimeParity` direkt an den Server, unter einem Token, den sie selbst erzeugt und den Lua
+    nie sieht. Ein Spoof im Lua-Runtime kann V8 nicht mitbeantworten: sind beide Seiten je ueber zwei
+    Samples stabil und widersprechen sich 10 s lang -> Ban. Ein zweiter Schreiber auf der Lane (fremder
+    Token, kaputte Frames oder Bucket-Ueberlauf, solange der echte Token schreibt; 8 in 30 s) -> Ban.
+    Lane nie aufgebaut (60 s) oder verstummt (30 s, waehrend Lua weiterschreibt) -> nur Kick. Ein
+    Token, der 6 s geschwiegen hat, darf abgeloest werden (Frame im Flug nach `restart Wails`).
+    **Warum keine eigene Datei:** `validateUpdateFiles` verlangt exakt die eigene
+    `UPDATE_REQUIRED_FILES`-Menge; eine neue Datei im signierten Bundle wuerde jeder ausgerollte Server
+    als `invalid_update_file_count` ablehnen. Deshalb nur ein neuer Manifest-Eintrag auf eine
+    bestehende, bereits signierte und integritaetsgepruefte Datei, plus
+    `ALLOWED_CLIENT_SCRIPTS` in `server.lua` (sonst Tamper). **Grenze:** ein Hook unterhalb beider
+    Runtimes (Native-Handler des Spiels) luegt beiden gleich; wer die Net-Events der Probe auf
+    Engine-Ebene verwirft und selbst faelscht, faellt nur ueber den Stille-Kick auf. Tests:
+    `scripts/test-runtime-parity.mjs` (shared.js in Node-vm, Feldliste gegen den Server) und
+    `scripts/test-server-lanes.mjs`.
   `observeTelemetryDivergence` hat dafuer einen optionalen `spanMs`. Verhaltenstest:
   `scripts/test-server-lanes.mjs` (echte Lua-VM, ausgelieferte Bloecke, gestubbte Welt).
 - **Die serverweiten Nebenwirkungen stehen sichtbar am Panel-Schalter, nicht im Tooltip.**

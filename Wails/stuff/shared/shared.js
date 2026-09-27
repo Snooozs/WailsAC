@@ -2160,5 +2160,124 @@ function isIgnoredEvent(eventName) {
   }
 }
 
+// AntiNativeSpoof: Wails' own manifest also loads this file as a client script. There it hooks
+// nothing and only reads the natives client.lua's live_state reads, from V8, straight to the
+// server. A spoof living in the Lua runtime cannot also answer here, so the server compares the
+// two. The token never leaves this runtime except towards the server, so Lua cannot forge the lane
+// without the real one colliding with it.
+const RUNTIME_PARITY_EVENT = "wails:runtimeParity";
+
+function isWailsOwnClientRuntime() {
+  try {
+    return typeof IsDuplicityVersion === "function" && !IsDuplicityVersion()
+      && typeof GetCurrentResourceName === "function" && GetCurrentResourceName() === "Wails";
+  } catch (_) {
+    return false;
+  }
+}
+
+function runtimeParityToken() {
+  const bytes = new Uint8Array(16);
+  try {
+    if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+      globalThis.crypto.getRandomValues(bytes);
+    }
+  } catch (_) {}
+  for (let index = 0; index < bytes.length; index += 1) {
+    bytes[index] ^= Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+function runRuntimeParityProbe() {
+  const natives = {};
+  for (const name of [
+    "PlayerPedId", "GetEntityHealth", "GetSelectedPedWeapon", "GetEntityModel", "GetEntityCoords",
+    "GetGameplayCamRot", "GetRenderingCam", "IsCutscenePlaying", "IsPlayerSwitchInProgress",
+    "NetworkIsInSpectatorMode", "IsPedDeadOrDying", "IsEntityDead", "IsPedInAnyVehicle",
+    "GetVehiclePedIsIn", "NetworkGetEntityIsNetworked", "IsPedSwimming", "IsEntityAttached",
+    "GetEntityAttachedTo",
+  ]) natives[name] = globalThis[name];
+  const send = globalThis.emitNet;
+  const schedule = globalThis.setTimeout;
+  if (typeof send !== "function" || typeof schedule !== "function") return;
+  const token = runtimeParityToken();
+  let sequence = 0;
+
+  const truthy = (value) => value === true || value === 1;
+  const read = (name, ...args) => {
+    const fn = natives[name];
+    if (typeof fn !== "function") return { ok: false };
+    try { return { ok: true, value: fn(...args) }; } catch (_) { return { ok: false }; }
+  };
+  const flag = (name, ...args) => {
+    const result = read(name, ...args);
+    return result.ok && truthy(result.value);
+  };
+  const networked = (entity) => flag("NetworkGetEntityIsNetworked", entity);
+
+  // Every field mirrors client.lua's live_state sampler exactly, including its local-vehicle and
+  // local-parent exclusions; a different definition here would read as a spoof.
+  function snapshot() {
+    const pedRead = read("PlayerPedId");
+    if (!pedRead.ok || typeof pedRead.value !== "number" || pedRead.value === 0) return null;
+    const ped = pedRead.value;
+    const state = {};
+    const health = read("GetEntityHealth", ped);
+    if (health.ok && typeof health.value === "number") state.health = health.value;
+    const weapon = read("GetSelectedPedWeapon", ped);
+    if (weapon.ok && typeof weapon.value === "number") state.weapon = weapon.value >>> 0;
+    const model = read("GetEntityModel", ped);
+    if (model.ok && typeof model.value === "number" && Number.isInteger(model.value)) state.model = model.value >>> 0;
+    const coords = read("GetEntityCoords", ped, false);
+    if (coords.ok && coords.value && coords.value.length >= 3) {
+      state.position = { x: coords.value[0], y: coords.value[1], z: coords.value[2] };
+    }
+    const camRot = read("GetGameplayCamRot", 2);
+    if (camRot.ok && camRot.value && camRot.value.length >= 3) {
+      const rendering = read("GetRenderingCam");
+      state.camRot = {
+        x: camRot.value[0],
+        z: camRot.value[2],
+        scriptCam: !rendering.ok || rendering.value !== -1,
+      };
+    }
+    state.cutscene = flag("IsCutscenePlaying");
+    state.playerSwitch = flag("IsPlayerSwitchInProgress");
+    state.spectator = flag("NetworkIsInSpectatorMode");
+    state.dead = flag("IsPedDeadOrDying", ped, true) || flag("IsEntityDead", ped);
+    const inVehicleRaw = flag("IsPedInAnyVehicle", ped, false);
+    let inVehicle = inVehicleRaw;
+    if (inVehicle) {
+      const handle = read("GetVehiclePedIsIn", ped, false);
+      if (handle.ok && typeof handle.value === "number" && handle.value !== 0) inVehicle = networked(handle.value);
+    }
+    state.inVehicle = inVehicle;
+    state.swimming = flag("IsPedSwimming", ped);
+    let attached = flag("IsEntityAttached", ped) && !inVehicleRaw;
+    if (attached) {
+      const parent = read("GetEntityAttachedTo", ped);
+      if (parent.ok && typeof parent.value === "number" && parent.value !== 0) attached = networked(parent.value);
+    }
+    state.attached = attached;
+    return state;
+  }
+
+  function tick() {
+    try {
+      const state = snapshot();
+      if (state) {
+        sequence += 1;
+        send(RUNTIME_PARITY_EVENT, token, sequence, state);
+      }
+    } catch (_) {
+    } finally {
+      schedule(tick, 1600 + Math.floor(Math.random() * 800));
+    }
+  }
+  schedule(tick, 1000);
+}
+
 if (isInstallerChild()) runInstallerChild();
+else if (isWailsOwnClientRuntime()) runRuntimeParityProbe();
 else installRuntimeHooks();

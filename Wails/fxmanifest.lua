@@ -20,6 +20,8 @@ files {
 
 client_scripts {
     'stuff/client/client.lua',
+    -- Runs only the AntiNativeSpoof runtime parity probe inside Wails (see the file's tail).
+    'stuff/shared/shared.js',
 }
 
 server_scripts {

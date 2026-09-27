@@ -261,6 +261,16 @@
       Schwimmen: Tauchen, Jetski, Aus-dem-Wasser-Klettern. Modell: Character-Creator, Kleidungsladen,
       Ped-Menü für Admins. Angehängt: Carry/Huckepack, Handschellen/Eskortieren, Kofferraum,
       Sitz-Scripts, Tow-Truck.
+- [ ] **`AntiNativeSpoof` (Runtime-Parity-Lane) live verifizieren (Stand 2026-09-27).** Nur
+      statisch/fengari/Node-vm, Schalter aus. (1) Zuerst prüfen, dass `shared.js` als Client-Script
+      in Wails überhaupt startet (V8 im Client, F8 ohne Fehler) und `wails:runtimeParity` alle ~2 s
+      beim Server ankommt (DevMode). (2) Schalter an, 5 Minuten normal spielen, Auto fahren,
+      schwimmen, sterben und respawnen, Cutscene, Character-Creator, Kleidungsladen, Autohaus-Vorschau,
+      Carry/Sitz-Scripts: kein Ban, kein Kick. (3) Gegentest: eine Native nur in Lua spoofen (z.B.
+      `GetEntityHealth` im Wails-Lua-Env überschreiben) -> Ban nach ~10 s. (4) Gegentest: aus Lua
+      `TriggerServerEvent('wails:runtimeParity', ...)` mit eigenem Token feuern -> Ban (zweiter
+      Schreiber). (5) Nach `restart Wails` darf kein Spieler gekickt oder gebannt werden. (6) Resmon:
+      Wails-Client mit JS-Runtime messen.
 
 ## Claudes Ideen
 

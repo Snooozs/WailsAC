@@ -494,6 +494,7 @@ export const DETECTION_GROUPS = [
       "AntiSwimStateSpoof",
       "AntiModelStateSpoof",
       "AntiAttachStateSpoof",
+      "AntiNativeSpoof",
     ],
   },
   {
@@ -643,6 +644,7 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiSwimStateSpoof: false,
   AntiModelStateSpoof: false,
   AntiAttachStateSpoof: false,
+  AntiNativeSpoof: false,
   AntiVoiceExploits: false,
   AntiWeaponSpawner: false,
   AntiRemoveWeapons: false,

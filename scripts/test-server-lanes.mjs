@@ -921,6 +921,182 @@ warpWorld({ firstOwner = 2, owner = 1 })
 warp(300)
 check('a foreign warp-in bans exactly once', #bans, 1)
 
+-- ---- AntiNativeSpoof (runtime parity lane) ----
+local P = WailsSessionSecurityPrivate
+local TOKEN, OTHER = string.rep('ab', 16), string.rep('cd', 16)
+local UNARMED = 2725352035
+local disconnects = 0
+function P.disconnectClientSession() disconnects = disconnects + 1 return false end
+local paritySeq = 0
+local function parityWorld()
+    stateWorld({})
+    enabledSet.AntiNativeSpoof = true
+    P.runtimeParity = {}
+    disconnects, paritySeq = 0, 0
+end
+local function values(overrides)
+    local v = {
+        health = 200, weapon = UNARMED, model = 1885233650,
+        position = { x = 10, y = 20, z = 30 }, camRot = { x = -10, z = 90, scriptCam = false },
+        cutscene = false, playerSwitch = false, spectator = false, dead = false,
+        inVehicle = false, swimming = false, attached = false,
+    }
+    for key, value in pairs(overrides or {}) do v[key] = value end
+    return v
+end
+-- client.lua sends the weapon as tostring of the signed native result, the probe as unsigned.
+local function toLive(v, at)
+    return {
+        receivedAt = at, health = v.health, weapon = tostring(v.weapon - 4294967296),
+        position = v.position, camRot = v.camRot,
+        skip = {
+            cutscene = v.cutscene, playerSwitch = v.playerSwitch, spectator = v.spectator, dead = v.dead,
+            inVehicle = v.inVehicle, swimming = v.swimming, attached = v.attached, model = v.model,
+        },
+    }
+end
+-- live_state every 2s, the probe every 2s in between, the lane tick every second.
+local function parityTicks(ms, luaValues, jsValues, token)
+    for step = 1, ms // 1000 do
+        clock = clock + 1000
+        local luaNow = type(luaValues) == 'function' and luaValues(step) or luaValues
+        local jsNow = type(jsValues) == 'function' and jsValues(step) or jsValues
+        if step % 2 == 0 and luaNow then clientLiveState[1] = toLive(luaNow, clock) end
+        if step % 2 == 1 and jsNow then
+            paritySeq = paritySeq + 1
+            P.acceptRuntimeParitySample(1, token or TOKEN, paritySeq, jsNow, clock)
+        end
+        judgeReplicatedPlayerState(1, 101, clock)
+    end
+end
+
+parityWorld()
+parityTicks(40000, values(), values())
+check('matching runtimes never ban', #bans, 0)
+check('matching runtimes never disconnect', disconnects, 0)
+
+parityWorld()
+parityTicks(8000, values(), values({ health = 150 }))
+check('a contradiction under the span never bans', #bans, 0)
+parityTicks(12000, values(), values({ health = 150 }))
+check('a settled health contradiction bans', #bans, 1)
+check('parity ban type', bans[1] and bans[1].detection, 'AntiNativeSpoof')
+check('parity ban names the field', bans[1] and bans[1].reason:find('health=200', 1, true) ~= nil, true)
+
+for _, case in ipairs({
+    { 'weapon', { weapon = 453432689 } }, { 'model', { model = 3462393972 } },
+    { 'position', { position = { x = 50, y = 20, z = 30 } } },
+    { 'camRot', { camRot = { x = -10, z = 180, scriptCam = false } } },
+    { 'cutscene', { cutscene = true } }, { 'playerSwitch', { playerSwitch = true } },
+    { 'spectator', { spectator = true } }, { 'dead', { dead = true } },
+    { 'inVehicle', { inVehicle = true } }, { 'swimming', { swimming = true } },
+    { 'attached', { attached = true } },
+}) do
+    parityWorld()
+    parityTicks(20000, values(case[2]), values())
+    check('a settled ' .. case[1] .. ' spoof bans', #bans, 1)
+    check('the ' .. case[1] .. ' ban names its field', bans[1] and bans[1].reason:find(case[1] .. '=', 1, true) ~= nil, true)
+end
+
+parityWorld()
+parityTicks(30000, function(step) return values({ health = 200 - step }) end,
+    function(step) return values({ health = 150 - step }) end)
+check('values that keep changing are never judged', #bans, 0)
+-- A legitimate change reaches one runtime a sample before the other; only both settled counts.
+parityWorld()
+parityTicks(30000, function(step) return values({ health = 200 - step }) end, values({ health = 150 }))
+check('a Lua side still changing is never judged', #bans, 0)
+parityWorld()
+parityTicks(30000, values({ health = 150 }), function(step) return values({ health = 200 - step }) end)
+check('a probe side still changing is never judged', #bans, 0)
+
+parityWorld()
+parityTicks(30000, values(), values({ position = { x = 12, y = 21, z = 30 } }))
+check('a position within the tolerance never bans', #bans, 0)
+
+parityWorld()
+parityTicks(30000, values(), values({ camRot = { x = -10, z = 200, scriptCam = true } }))
+check('a script camera is never judged', #bans, 0)
+
+parityWorld()
+parityTicks(40000, values(), function(step) return step <= 5 and values({ health = 1 }) or nil end)
+check('a probe that went quiet is not judged on its last values', #bans, 0)
+check('a probe quiet for the silence span disconnects', disconnects, 1)
+
+parityWorld()
+parityTicks(70000, values(), nil)
+check('a lane that never binds does not ban', #bans, 0)
+check('a lane that never binds disconnects once', disconnects, 1)
+
+parityWorld()
+enabledSet.AntiNativeSpoof = false
+parityTicks(70000, values(), values({ health = 1 }))
+check('switch off never judges or disconnects', #bans + disconnects, 0)
+
+parityWorld()
+bypass.AntiNativeSpoof = true
+parityTicks(30000, values(), values({ health = 1 }))
+check('bypass exempts the parity lane', #bans, 0)
+
+parityWorld()
+P.admittedAt[1] = clock
+parityTicks(20000, values(), values({ health = 1 }))
+check('admission grace suppresses the parity lane', #bans, 0)
+
+-- A second writer: Lua forging the probe's frames while the probe keeps writing.
+parityWorld()
+for step = 1, 20 do
+    clock = clock + 1000
+    if step % 2 == 0 then clientLiveState[1] = toLive(values(), clock) end
+    if step % 2 == 1 then
+        paritySeq = paritySeq + 1
+        P.acceptRuntimeParitySample(1, TOKEN, paritySeq, values(), clock)
+    end
+    P.acceptRuntimeParitySample(1, OTHER, step, values(), clock)
+    judgeReplicatedPlayerState(1, 101, clock)
+end
+check('a second writer on the lane bans once', #bans, 1)
+check('second writer reason', bans[1] and bans[1].reason:find('second source', 1, true) ~= nil, true)
+
+-- A frame left in flight by a restart binds first; the new probe takes over once it went quiet.
+parityWorld()
+clock = clock + 1000
+P.acceptRuntimeParitySample(1, OTHER, 40, values(), clock)
+parityTicks(30000, values(), values())
+check('a stale token is replaced without a ban', #bans, 0)
+check('the live probe owns the lane', P.runtimeParity[1].token, TOKEN)
+
+parityWorld()
+clock = clock + 1000
+P.acceptRuntimeParitySample(1, TOKEN, 1, values(), clock)
+for _ = 1, 8 do P.noteRuntimeParityForgery(1, clock) end
+clock = clock + 1000
+judgeReplicatedPlayerState(1, 101, clock)
+check('overflowing the probe bucket while it writes bans', #bans, 1)
+
+parityWorld()
+clock = clock + 1000
+P.acceptRuntimeParitySample(1, TOKEN, 1, values(), clock)
+for _ = 1, 8 do P.acceptRuntimeParitySample(1, 'not-a-token', 1, values(), clock) end
+clock = clock + 1000
+judgeReplicatedPlayerState(1, 101, clock)
+check('malformed frames while the probe writes ban', #bans, 1)
+
+parityWorld()
+for _ = 1, 20 do P.acceptRuntimeParitySample(1, 'not-a-token', 1, values(), clock) end
+check('malformed frames before a lane exists never count', P.runtimeParity[1].forged, nil)
+
+parityWorld()
+check('first frame accepted', P.acceptRuntimeParitySample(1, TOKEN, 5, values(), clock), true)
+check('a replayed sequence is rejected', P.acceptRuntimeParitySample(1, TOKEN, 5, values(), clock), false)
+check('an older sequence is rejected', P.acceptRuntimeParitySample(1, TOKEN, 4, values(), clock), false)
+
+local sanitizedParity = P.sanitizeRuntimeParitySample({ dead = 1, inVehicle = 'yes', health = 0 / 0, weapon = -1, model = 1.5 })
+check('parity sanitize drops a numeric flag', sanitizedParity.dead, false)
+check('parity sanitize drops NaN health', sanitizedParity.health, nil)
+check('parity sanitize drops a signed weapon', sanitizedParity.weapon, nil)
+check('parity sanitize drops a fractional model', sanitizedParity.model, nil)
+
 return cases
 `;
 
