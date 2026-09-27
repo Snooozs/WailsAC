@@ -357,6 +357,14 @@
       (2) `AntiNativeHookSpoof`: Menü laden, ein paar Schritte laufen -> Ban? Wenn nicht, wirken Machos
       Hooks nur in `monitor`. Gegentest: Spawn, Modellwechsel, Charakter-Creator, Ragdoll, Revive ->
       `HasPedGotWeapon(WEAPON_UNARMED)` bleibt immer `true`?
+- [ ] **`AntiVehicleTelekinesis` live verifizieren (Stand 2026-09-27).** phantom (Macho): (1) Hulk
+      ein Auto werfen, (2) Physic Gun (Checkbox) ein Auto fliegen, (3) Freecam Physics Gun, (4)
+      Blackhole on Player -> Autos gelöscht, Ban nach 3 Würfen / 2 gezogenen Autos / sofort beim
+      Blackhole? Dev-Log zeigt Geschwindigkeit bzw. Drag-Rate. Kommt beim Drag nichts, repliziert die
+      Velocity nicht als 0. Gegentest (darf nie auslösen): Crash mit einem Supersportwagen in ein
+      parkendes Auto, Sticky Bomb/RPG auf leere Autos, Zug gegen ein Auto, Auto aus der Garage in ein
+      anderes gespawnt, Abschleppen per Seil, Cargobob-Magnet, Hebebühne, Aussteigen bei Vollgas,
+      leeres Auto rollt einen Berg runter. Resmon mit an/aus auf einem vollen Server (Scan alle 250 ms).
 - [ ] **On-Inject-Erkennung live verifizieren (Stand 2026-09-27).** (1) `AntiExecutorApi`: Macho
       anhängen ohne Menü zu öffnen -> Report aus Wails' eigener Runtime? Dann `MachoInjectResource`
       in eine instrumentierte Resource -> `globals` oder `environment of injected code`? Kommt nichts,

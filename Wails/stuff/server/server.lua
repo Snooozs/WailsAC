@@ -17748,6 +17748,29 @@ end)
         remoteVehicleWindowMs = 60000,
         remoteVehicleLast = {},
         remoteVehicleStruck = {},
+        -- AntiVehicleTelekinesis (Hulk, Physics Gun, Black Hole): existing empty vehicles moved by a
+        -- menu. Launch: speed gained faster than any empty car can gain it on its own (a free fall
+        -- is 10 m/s^2). Drag: moved by position every frame while its velocity stays zero.
+        telekinesisScanMs = 250,
+        telekinesisMaxGapMs = 1000,
+        telekinesisLaunchDelta = 20.0,
+        telekinesisLaunchAccel = 40.0,
+        telekinesisLaunchSpeed = 25.0,
+        telekinesisRamRadius = 20.0,
+        telekinesisRamSpeed = 10.0,
+        telekinesisExplosionRadius = 20.0,
+        telekinesisExplosionMs = 3000,
+        telekinesisExplosionLimit = 64,
+        telekinesisDragRate = 6.0,
+        telekinesisDragMaxSpeed = 1.0,
+        telekinesisDragSamples = 4,
+        telekinesisLaunchStrikes = 3,
+        telekinesisDragStrikes = 2,
+        telekinesisWindowMs = 60000,
+        telekinesisLast = {},
+        telekinesisStruck = {},
+        recentExplosions = {},
+        recentExplosionNext = 1,
         -- AntiFrameworkSpawnAbuse: ESX's esx:spawnVehicle and QBCore's Spawn/CreateVehicle
         -- callbacks spawn at whatever coordinates the client sends.
         frameworkSpawnDistance = 150.0,
@@ -20694,6 +20717,8 @@ end)
     AddEventHandler('explosionEvent', function(sender, data)
         sender = validPlayer(sender)
         if not sender or type(data) ~= 'table' then return end
+        -- Before any verdict or cancel: a vehicle thrown by this blast must not read as telekinesis.
+        if enabled('AntiVehicleTelekinesis') then serverLaneState.recordExplosion(data) end
         if WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllExplosions == true
             and not bypassed(sender, 'CancelAllExplosions')
         then
@@ -21637,6 +21662,149 @@ end)
             Wait(1000)
             local scanOk, scanError = pcall(serverLaneState.scanRemoteVehicleControl, GetGameTimer())
             if not scanOk then logDev('remote vehicle scan failed: ' .. tostring(scanError)) end
+        end
+    end)
+
+    -- AntiVehicleTelekinesis. Hulk, Physics Gun and Black Hole run in the executor's own runtime,
+    -- so no client-side check sees them; they move vehicles that already exist, so the creation
+    -- lanes never see them either, and the owner stands next to the car, so the ram lane does not.
+    -- What reaches the server is the car's motion. An empty, unattached car only speeds up through
+    -- gravity, a collision or an explosion; a sudden gain far beyond free fall is a launch. A car
+    -- that keeps moving by position while its replicated velocity reads zero is being dragged.
+    -- Collisions with a moving occupied vehicle or a train and recent explosions nearby are
+    -- excluded, so is every vehicle that is occupied, attached or a train.
+    function serverLaneState.recordExplosion(data)
+        local lane = serverLaneState
+        local px, py, pz = tonumber(data.posX), tonumber(data.posY), tonumber(data.posZ)
+        if not px or not py or not pz then return end
+        lane.recentExplosions[lane.recentExplosionNext] = { pos = vector3(px, py, pz), at = GetGameTimer() }
+        lane.recentExplosionNext = lane.recentExplosionNext % lane.telekinesisExplosionLimit + 1
+    end
+
+    function serverLaneState.telekinesisExplained(sample, now, fast)
+        local lane = serverLaneState
+        for _, explosion in pairs(lane.recentExplosions) do
+            if now - explosion.at <= lane.telekinesisExplosionMs
+                and (#(explosion.pos - sample.pos) <= lane.telekinesisExplosionRadius
+                    or #(explosion.pos - sample.prev) <= lane.telekinesisExplosionRadius)
+            then
+                return true
+            end
+        end
+        for index = 1, #fast do
+            local other = fast[index]
+            if other.handle ~= sample.handle
+                and (#(other.pos - sample.pos) <= lane.telekinesisRamRadius
+                    or #(other.pos - sample.prev) <= lane.telekinesisRamRadius)
+            then
+                if other.rammer == nil then
+                    local typeOk, vehicleType = pcall(GetVehicleType, other.handle)
+                    other.rammer = (typeOk and vehicleType == 'train') or vehicleHasAnyOccupant(other.handle)
+                end
+                if other.rammer then return true end
+            end
+        end
+        return false
+    end
+
+    function serverLaneState.scanVehicleTelekinesis(now)
+        local lane = serverLaneState
+        if not enabled('AntiVehicleTelekinesis') then
+            lane.telekinesisLast, lane.telekinesisStruck, lane.recentExplosions = {}, {}, {}
+            return
+        end
+        local vehiclesOk, vehicles = pcall(GetAllVehicles)
+        if not vehiclesOk or type(vehicles) ~= 'table' then return end
+        local seen, struck, candidates, fast = {}, {}, {}, {}
+        for _, vehicle in ipairs(vehicles) do
+            local coordsOk, coords = pcall(GetEntityCoords, vehicle)
+            local speedOk, speed = pcall(GetEntitySpeed, vehicle)
+            if coordsOk and coords and speedOk and type(speed) == 'number' and speed == speed then
+                local last = lane.telekinesisLast[vehicle]
+                local sample = { handle = vehicle, pos = coords, speed = speed, at = now, dragStreak = 0 }
+                seen[vehicle] = sample
+                if lane.telekinesisStruck[vehicle] then struck[vehicle] = true end
+                if speed >= lane.telekinesisRamSpeed then fast[#fast + 1] = sample end
+                local elapsed = last and now - last.at or 0
+                if last and elapsed > 0 and elapsed <= lane.telekinesisMaxGapMs and not struck[vehicle] then
+                    sample.prev = last.pos
+                    local gained = speed - last.speed
+                    if gained >= lane.telekinesisLaunchDelta and speed >= lane.telekinesisLaunchSpeed
+                        and gained * 1000 / elapsed >= lane.telekinesisLaunchAccel
+                    then
+                        sample.kind = 'launch'
+                        sample.gained, sample.elapsed = gained, elapsed
+                        candidates[#candidates + 1] = sample
+                    elseif speed < lane.telekinesisDragMaxSpeed and last.speed < lane.telekinesisDragMaxSpeed
+                        and #(coords - last.pos) * 1000 / elapsed >= lane.telekinesisDragRate
+                    then
+                        -- Owner read only here: the streak must belong to one client throughout.
+                        local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
+                        sample.owner = ownerOk and owner or nil
+                        sample.dragStreak = (last.dragStreak > 0 and sample.owner ~= nil and sample.owner == last.owner)
+                            and last.dragStreak + 1 or 1
+                        sample.rate = #(coords - last.pos) * 1000 / elapsed
+                        if sample.dragStreak >= lane.telekinesisDragSamples then
+                            sample.kind = 'drag'
+                            candidates[#candidates + 1] = sample
+                        end
+                    end
+                end
+            end
+        end
+        lane.telekinesisLast = seen
+        -- Judged after the walk: the ban below can yield, and the verdicts need the whole scan's
+        -- fast vehicles to rule out a collision.
+        for _, sample in ipairs(candidates) do
+            local vehicle = sample.handle
+            local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
+            local ownerPed = ownerOk and type(owner) == 'number' and owner > 0 and GetPlayerPed(owner) or 0
+            local attachedOk, attachedTo = pcall(GetEntityAttachedTo, vehicle)
+            local typeOk, vehicleType = pcall(GetVehicleType, vehicle)
+            if ownerPed and ownerPed ~= 0 and attachedOk and attachedTo == 0
+                and typeOk and vehicleType ~= 'train'
+                and not struck[vehicle]
+                and not vehicleHasAnyOccupant(vehicle)
+                and (sample.kind == 'drag' or not serverLaneState.telekinesisExplained(sample, now, fast))
+                and activeFor(owner, 'AntiVehicleTelekinesis')
+                and WailsSessionSecurityPrivate.hasActionGrant(owner, 'entity') ~= true
+                and not WailsSessionSecurityPrivate.hasClientReportActionWindow(owner, 'AntiVehicleTelekinesis')
+            then
+                struck[vehicle] = true
+                pcall(DeleteEntity, vehicle)
+                local launch = sample.kind == 'launch'
+                local confirmed, count = strikeState(
+                    foreignEntityEventStrikes, owner, launch and 'telekinesis-launch' or 'telekinesis-drag',
+                    launch and lane.telekinesisLaunchStrikes or lane.telekinesisDragStrikes, lane.telekinesisWindowMs
+                )
+                if launch then
+                    logPlayerDev(owner, ('deleted empty vehicle launched to %.0f m/s (+%.0f in %d ms) %d/%d'):format(
+                        sample.speed, sample.gained, sample.elapsed, count, lane.telekinesisLaunchStrikes
+                    ))
+                    if confirmed then
+                        ban(owner, 'AntiVehicleTelekinesis', ('Launched %d empty vehicles faster than physics allows (last +%.0f m/s in %d ms)'):format(
+                            count, sample.gained, sample.elapsed
+                        ))
+                    end
+                else
+                    logPlayerDev(owner, ('deleted empty vehicle dragged at %.1f m/s with zero velocity %d/%d'):format(
+                        sample.rate, count, lane.telekinesisDragStrikes
+                    ))
+                    if confirmed then
+                        ban(owner, 'AntiVehicleTelekinesis', ('Dragged %d empty vehicles by position without velocity (last %.1f m/s)'):format(
+                            count, sample.rate
+                        ))
+                    end
+                end
+            end
+        end
+        lane.telekinesisStruck = struck
+    end
+    CreateThread(function()
+        while true do
+            Wait(serverLaneState.telekinesisScanMs)
+            local scanOk, scanError = pcall(serverLaneState.scanVehicleTelekinesis, GetGameTimer())
+            if not scanOk then logDev('vehicle telekinesis scan failed: ' .. tostring(scanError)) end
         end
     end)
 

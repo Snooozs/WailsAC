@@ -2284,6 +2284,20 @@ deployed/getestet.
   `HasPedGotWeapon(ped, WEAPON_UNARMED) == false`, je drei Samples in Folge, nie tot. Server
   (`sampleMovement`): `live_state`-Speed exakt `0.0`, während OneSync > 3 m/s repliziert, 5 s -> Ban.
   Wirken Machos Hooks nur in der injizierten Runtime (`monitor`), bleibt die Lane stumm.
+- **`AntiVehicleTelekinesis` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, Schalter
+  aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** phantom/Macho „Hulk“, „Physic(s)
+  Gun“ und „Black Hole“ laufen in Machos eigenem Runtime (kein Client-Check sieht sie), bewegen
+  **vorhandene** Autos (`AntiThrowVehicles` urteilt nur bei `entityCreating`) und der Owner steht
+  daneben (`AntiRemoteVehicleControl` verlangt > 150 m). Server-Scan alle 250 ms über `GetAllVehicles`:
+  **Launch** = leeres Auto gewinnt ≥ 20 m/s mit ≥ 40 m/s² auf ≥ 25 m/s (freier Fall: 10 m/s²), 3
+  Autos in 60 s -> Ban (Blackhole trifft sofort). **Drag** = 4 Samples in Folge ≥ 6 m/s Bewegung per
+  Position bei replizierter Geschwindigkeit < 1 m/s, gleicher Owner, 2 Autos in 60 s -> Ban. Jedes
+  getroffene Auto wird gelöscht. Nie beurteilt: besetzt, angehängt, Zug, kein Spieler-Owner,
+  Server-`entity`-Grant, Bypass; beim Launch zusätzlich eine Explosion ≤ 20 m in den letzten 3 s
+  (`explosionEvent` schreibt dafür einen 64er-Ringpuffer, vor jedem Cancel) oder ein **besetztes**
+  bzw. Zug-Fahrzeug ≥ 10 m/s ≤ 20 m daneben (ein leeres zählt bewusst nicht, sonst entschuldigen sich
+  die Blackhole-Autos gegenseitig). Restrisiko: Lag-Spike beim Rollen den Berg runter, Spawn-Überlappung
+  ohne Fahrer daneben. Tests: `test-server-lanes.mjs`.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden
