@@ -2289,10 +2289,12 @@ deployed/getestet.
   Gun“ und „Black Hole“ laufen in Machos eigenem Runtime (kein Client-Check sieht sie), bewegen
   **vorhandene** Autos (`AntiThrowVehicles` urteilt nur bei `entityCreating`) und der Owner steht
   daneben (`AntiRemoteVehicleControl` verlangt > 150 m). Server-Scan alle 250 ms über `GetAllVehicles`:
-  **Launch** = leeres Auto gewinnt ≥ 20 m/s mit ≥ 40 m/s² auf ≥ 25 m/s (freier Fall: 10 m/s²), 3
-  Autos in 60 s -> Ban (Blackhole trifft sofort). **Drag** = 4 Samples in Folge ≥ 6 m/s Bewegung per
-  Position bei replizierter Geschwindigkeit < 1 m/s, gleicher Owner, 2 Autos in 60 s -> Ban. Jedes
-  getroffene Auto wird gelöscht. Nie beurteilt: besetzt, angehängt, Zug, kein Spieler-Owner,
+  **Launch** = leeres Auto gewinnt ≥ 20 m/s mit ≥ 40 m/s² auf ≥ 25 m/s (freier Fall: 10 m/s²) ->
+  sofort Ban. **Drag** = 4 Samples in Folge ≥ 6 m/s Bewegung per
+  Position bei replizierter Geschwindigkeit < 1 m/s, gleicher Owner -> sofort Ban. Jedes
+  getroffene Auto wird zusätzlich gelöscht (Owner-Vorgabe 2026-09-27: schon das erste Auto bannt,
+  reines Löschen ließ das Menü einfach das nächste greifen). Blockieren vor der Bewegung geht nicht:
+  der Server sieht sie erst, wenn sie auf dem Client des Cheaters schon passiert ist. Nie beurteilt: besetzt, angehängt, Zug, kein Spieler-Owner,
   Server-`entity`-Grant, Bypass; beim Launch zusätzlich eine Explosion ≤ 20 m in den letzten 3 s
   (`explosionEvent` schreibt dafür einen 64er-Ringpuffer, vor jedem Cancel) oder ein **besetztes**
   bzw. Zug-Fahrzeug ≥ 10 m/s ≤ 20 m daneben (ein leeres zählt bewusst nicht, sonst entschuldigen sich

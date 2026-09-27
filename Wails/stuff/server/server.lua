@@ -17764,8 +17764,9 @@ end)
         telekinesisDragRate = 6.0,
         telekinesisDragMaxSpeed = 1.0,
         telekinesisDragSamples = 4,
-        telekinesisLaunchStrikes = 3,
-        telekinesisDragStrikes = 2,
+        -- Owner decision 2026-09-27: the first car bans. Deleting alone let the menu grab the next one.
+        telekinesisLaunchStrikes = 1,
+        telekinesisDragStrikes = 1,
         telekinesisWindowMs = 60000,
         telekinesisLast = {},
         telekinesisStruck = {},
