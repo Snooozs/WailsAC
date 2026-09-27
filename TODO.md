@@ -313,6 +313,22 @@
       „Spawn On Players (Server)“ auf nicht instrumentiertem Framework -> Ban. (4) `AntiNoClipDescent`:
       Fallschirm, Sturz vom Dach, Heli-Absprung, Wasser, Treppen herunterrollen -> kein Ban; Menü-Noclip
       nach unten -> Ban. (5) Mit `AntiCodeInjection` an: ESX/QB-Loadout bekommt weiterhin Freigaben.
+- [ ] **Macho-Lanes Runde 4 live verifizieren (Stand 2026-09-27).** Alle Schalter aus.
+      (1) `AntiBlinkTeleport`: Resmon mit an/aus (250-ms-Takt); Haus/Shell rein und sofort wieder raus
+      mit einem nicht instrumentierten (escrowed) Housing-Script -> wie oft ein Strike entsteht;
+      Menü „Kick from Vehicle“/„Launch Player“ zweimal -> Ban. Vorher prüfen, ob OneSync die
+      100-ms-Zwischenposition überhaupt repliziert. (2) `AntiWeaponSpoof`: Holster-/Inventar-Scripts
+      (ox_inventory, qb-weapons), Waffe ziehen/wegstecken, Fallschirm -> kein Ban; Menü „Spoof Weapon“
+      -> Ban. (3) `AntiAttachToPlayer`: Carry/Piggyback, Kiste/Hütchen von einem anderen aufheben,
+      Handschellen-/Headbag-Props, rpemotes-Shared-Emotes -> kein Ban; Menü „Cage Player“/„Attach
+      Object“ -> Ban. Prüfen, ob die Ownership eines angehängten Props sofort zum Opfer migriert (dann
+      verpasst die Lane alles, Fehlbans entstehen dadurch nicht). (4) `AntiReplicatedInvisible`: ob
+      `IsEntityVisible` serverseitig ein clientseitiges `SetEntityVisible(ped, false)` überhaupt sieht;
+      Multichar, Spawn-Selector, Cutscenes, Kleidungsläden -> kein Ban. (5) `AntiReplicatedFastRun`:
+      Drogen-Sprint-Scripts, auf Pickup-Ladefläche/Zugdach laufen, Hang runterrennen -> kein Ban;
+      Menü Fast Run (Move-Rate 2.0) -> Ban. (6) Mit `AntiCodeInjection`/`AntiMonitorInjection` an:
+      Framework-Teleports, Revive, Charakter-Creator, txAdmin-Suggestions -> kein Report; Menü
+      „Revive“ über `monitor` -> Ban.
 
 ## Claudes Ideen
 

@@ -185,7 +185,8 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
       "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse",
-      "AntiNoClipDescent",
+      "AntiNoClipDescent", "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible",
+      "AntiAttachToPlayer",
     ],
   },
   {
@@ -195,6 +196,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "AntiNativeSpoof", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
       "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
+      "AntiWeaponSpoof",
     ],
   },
   {
@@ -446,6 +448,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
   "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiStateBagCrash",
   "AntiRemoteVehicleControl", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
+  "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
 ]);
 
 function detectionWarning(key: string) {
@@ -478,10 +481,10 @@ function optionDescription(key: string) {
     return "Detects kill-player menus: bullets with impossible damage, vehicle weapons fired on foot, bullets credited to another player and hits far off a steady camera. The hit is always blocked.";
   }
   if (key === "AntiMonitorInjection") {
-    return "Detects vehicles, peds and objects created by the txAdmin monitor resource, where cheat menus inject their code. txAdmin itself spawns them server-side.";
+    return "Detects vehicles, peds and objects created by the txAdmin monitor resource, where cheat menus inject their code, and events such as revives triggered from there. txAdmin itself spawns server-side.";
   }
   if (key === "AntiCodeInjection") {
-    return "Detects spawn, explosion, bullet and weapon natives called by code injected into an instrumented resource instead of by its own files. Resources that load their own code under unusual names can trip it; test on staging.";
+    return "Detects spawn, explosion, bullet, weapon, teleport, model and heal natives called by code injected into an instrumented resource instead of by its own files. Resources that load their own code under unusual names can trip it; test on staging.";
   }
   if (key === "AntiTxAdminSpoof") {
     return "Detects txAdmin noclip, godmode, heal, teleport and vehicle fix that a cheat menu triggers itself instead of txAdmin sending them after its permission check.";
@@ -503,6 +506,21 @@ function optionDescription(key: string) {
   }
   if (key === "AntiNoClipDescent") {
     return "Detects noclip flying downwards: three descents in a row without the fall speed gravity would produce.";
+  }
+  if (key === "AntiBlinkTeleport") {
+    return "Detects teleporting to another player and straight back within seconds (kick from vehicle, launch player, steal vehicle). Resources that teleport in and out quickly must be instrumented; two round trips in two minutes ban.";
+  }
+  if (key === "AntiReplicatedFastRun") {
+    return "Detects running faster than 11.5 m/s on foot for four seconds (fast run, move-rate menus). Falling, ragdolls and standing on moving vehicles are excluded.";
+  }
+  if (key === "AntiReplicatedInvisible") {
+    return "Detects players who move on foot, or ride another player, while invisible for five seconds. Put staff who use a noclip or txAdmin tools in a bypass group.";
+  }
+  if (key === "AntiAttachToPlayer") {
+    return "Detects props, peds and vehicles a player spawns and attaches to another player (cages, objects on the head, cars on players). The entities are deleted; a vehicle or a second entity bans.";
+  }
+  if (key === "AntiWeaponSpoof") {
+    return "Detects menus that make the anticheat see empty hands: the player reports no weapon while the server sees one held for six seconds.";
   }
   if (key === "AntiRemoteExplosions") {
     return "Detects explosions set off next to players from far away.";

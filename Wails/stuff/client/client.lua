@@ -9432,6 +9432,13 @@ if Trusted.registerInstalledActionExport then
         return bridge
     end)
 
+    Trusted.ProvenanceCheckedObservationNatives = {
+        GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,
+        SetEntityCoords = true, SetEntityCoordsNoOffset = true, SetPedCoordsKeepVehicle = true,
+        SetPedIntoVehicle = true, TaskWarpPedIntoVehicle = true, StartPlayerTeleport = true,
+        SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
+        NetworkResurrectLocalPlayer = true,
+    }
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail, unmanaged)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         local action = Trusted.type(nativeName) == 'string'
@@ -9442,10 +9449,11 @@ if Trusted.registerInstalledActionExport then
         then
             return false
         end
-        -- shared.lua flags a weapon given by injected code (no frame of the resource's own files).
-        -- Such a call would otherwise mint a weapon attribution for the menu's weapon; tied to
-        -- AntiCodeInjection, whose switch already accepts the chunk-name false-positive risk.
-        if unmanaged == true and (nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed')
+        -- shared.lua flags a call made by injected code (no frame of the resource's own files).
+        -- A weapon give would otherwise mint an attribution for the menu's weapon, a teleport a
+        -- movement witness that excuses it, a model or health change the matching witness; tied
+        -- to AntiCodeInjection, whose switch already accepts the chunk-name false-positive risk.
+        if unmanaged == true and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true
             and Trusted.type(trustedIsEnabled) == 'function' and trustedIsEnabled('AntiCodeInjection')
         then
             return false
@@ -15407,22 +15415,15 @@ end)
         StartEntityFire = true, ApplyDamageToPed = true, GiveWeaponToPed = true,
         GiveDelayedWeaponToPed = true, NetworkExplodeVehicle = true, ExplodeVehicle = true,
         ExplodePedHead = true, TriggerServerEvent = true, TriggerLatentServerEvent = true,
+        -- Reported by shared.lua's observe() after its throttle: natives whose observation the
+        -- server turns into a movement, appearance or health witness.
+        SetEntityCoords = true, SetEntityCoordsNoOffset = true, SetPedCoordsKeepVehicle = true,
+        SetPedIntoVehicle = true, TaskWarpPedIntoVehicle = true, StartPlayerTeleport = true,
+        SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
+        NetworkResurrectLocalPlayer = true,
     }
-    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledInjection', function(nativeName, eventName)
-        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
-        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
-            or Trusted.type(nativeName) ~= 'string'
-            or Trusted.InstalledInjectionNativeNames[nativeName] ~= true
-        then
-            return false
-        end
-        -- A server event is named in the report, so it is bounded like every other reason text.
-        local serverEvent = nativeName == 'TriggerServerEvent' or nativeName == 'TriggerLatentServerEvent'
-        if serverEvent and (Trusted.type(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
-            or Trusted.string.find(eventName, '[%z\r\n]') ~= nil)
-        then
-            return false
-        end
+    -- The reporting resource must be a running instrumented one; eight reports per resource per 10s.
+    function Trusted.admitInstalledInjectionReport(invokingResource)
         local markerOk, marker = Trusted.pcall(
             protectedDynamicFunctions.GetResourceMetadata,
             invokingResource,
@@ -15440,7 +15441,24 @@ end)
             buckets[invokingResource] = bucket
         end
         bucket.count = bucket.count + 1
-        if bucket.count > 8 then return false end
+        return bucket.count <= 8
+    end
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledInjection', function(nativeName, eventName)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or Trusted.type(nativeName) ~= 'string'
+            or Trusted.InstalledInjectionNativeNames[nativeName] ~= true
+        then
+            return false
+        end
+        -- A server event is named in the report, so it is bounded like every other reason text.
+        local serverEvent = nativeName == 'TriggerServerEvent' or nativeName == 'TriggerLatentServerEvent'
+        if serverEvent and (Trusted.type(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
+            or Trusted.string.find(eventName, '[%z\r\n]') ~= nil)
+        then
+            return false
+        end
+        if not Trusted.admitInstalledInjectionReport(invokingResource) then return false end
 
         local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
         local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
@@ -15462,6 +15480,59 @@ end)
         if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
         if results[1] ~= true then
             reportScriptError('export:ReportInstalledInjection', results[2])
+            return false
+        end
+        return results[2] == true
+    end)
+
+    -- A local trigger of a network event that shared.lua blocked, from a sender that cannot be
+    -- legitimate: the txAdmin monitor (menus inject TriggerEvent calls there; txAdmin itself only
+    -- raises chat suggestions and its freecam hooks) or a resource that is not running at all. The
+    -- sender's state is read again here rather than taken from the wrapper.
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledForeignTrigger', function(eventName, senderResource)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or Trusted.type(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
+            or Trusted.string.find(eventName, '[%z\r\n]') ~= nil
+            or Trusted.type(senderResource) ~= 'string' or #senderResource < 1 or #senderResource > 64
+            or Trusted.string.find(senderResource, '[%z\r\n]') ~= nil
+        then
+            return false
+        end
+        local fromMonitor = senderResource == 'monitor'
+        if fromMonitor then
+            if Trusted.string.sub(eventName, 1, 5) == 'chat:' or Trusted.string.sub(eventName, 1, 8) == 'freecam:' then
+                return false
+            end
+        else
+            local senderOk, senderState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, senderResource)
+            if not senderOk or senderState == 'started' or senderState == 'starting' or senderState == 'stopping' then
+                return false
+            end
+        end
+        if not Trusted.admitInstalledInjectionReport(invokingResource) then return false end
+
+        local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+        local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
+        if runningThread then Trusted.WailsCoroutines[runningThread] = true end
+        local results = Trusted.table.pack(Trusted.pcall(function()
+            if fromMonitor then
+                return report('AntiMonitorInjection', Trusted.string.format(
+                    'The txAdmin monitor resource locally triggered network event %s of resource %s',
+                    eventName,
+                    invokingResource
+                ))
+            end
+            return report('AntiCodeInjection', Trusted.string.format(
+                'Network event %s of resource %s was triggered by resource %s that is not running',
+                eventName,
+                invokingResource,
+                senderResource
+            ))
+        end))
+        if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
+        if results[1] ~= true then
+            reportScriptError('export:ReportInstalledForeignTrigger', results[2])
             return false
         end
         return results[2] == true

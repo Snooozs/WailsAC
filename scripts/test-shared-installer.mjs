@@ -1160,6 +1160,100 @@ assert.deepEqual(injectionGuardResults, [
   0, 1, "esx_society:withdrawMoney", "TriggerServerEvent", "2:nil:true",
 ], "injected callers are reported once per native/event per 5s and flag their weapon gives, the resource's own files never");
 
+// Witness natives (teleport, model swap, heal) from injected code: the observation is flagged
+// unmanaged and the call itself reported, after the observation throttle. Blocked local triggers of
+// a network event are reported only when the sender is the txAdmin monitor (bar its own chat and
+// freecam events) or a resource that is not running; a running or instrumented sender never is.
+const witnessProvenanceResults = runLuaVector(`
+  local callbacks, deferredThread = {}, nil
+  local invokingResource = 'executor_resource'
+  local clock = 1000
+  local states = { Wails = 'started', managed_resource = 'started', monitor = 'started',
+    other_running = 'started', restarting = 'stopping' }
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return invokingResource end
+  function GetResourceState(name) return states[name] or 'missing' end
+  function GetResourceMetadata(name, key) if name == 'instrumented_peer' and key == 'wails_shared_integration' then return '6' end return nil end
+  states.instrumented_peer = 'started'
+  function GetGameTimer() return clock end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return #callbacks[eventName]
+  end
+  function RegisterNetEvent() return true end
+  function TriggerEvent(eventName, ...)
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback(...) end
+  end
+  function TriggerServerEvent() end
+  function CreateThread(callback) deferredThread = callback end
+  function Wait() end
+  function PlayerPedId() return 5 end
+  function PlayerId() return 0 end
+  function SetEntityCoords() return 'moved' end
+  function SetPlayerModel() return true end
+  function SetEntityHealth() return true end
+  Citizen = { InvokeNative = function() return 'native' end }
+  exports = { Wails = {} }
+  function exports.Wails:IsInstalledEventIgnored() return false end
+  function exports.Wails:RegisterInstalledEventBridge() return function() return true end end
+  local observed, reports, foreign = {}, {}, {}
+  function exports.Wails:ObserveInstalledAction(nativeName, detail, unmanaged)
+    observed[#observed + 1] = nativeName .. '=' .. tostring(unmanaged)
+    return true
+  end
+  function exports.Wails:ReportInstalledInjection(nativeName) reports[#reports + 1] = nativeName return true end
+  function exports.Wails:ReportInstalledForeignTrigger(eventName, sender)
+    foreign[#foreign + 1] = eventName .. '@' .. sender
+    return true
+  end
+  ${sharedLua}
+  invokingResource = 'Wails'
+  TriggerEvent('__cfx_internal:wails:installed-runtime-ready')
+  invokingResource = 'executor_resource'
+  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback('managed_resource') end
+  if deferredThread then deferredThread() end
+  -- Not a tail call on purpose: \`return Native(...)\` drops the resource's own frame (see AGENTS.md).
+  local ownResult = load("return function() local moved = SetEntityCoords(5, 1.0, 2.0, 3.0) return moved end", "@@managed_resource/client/main.lua")()()
+  local reportsAfterOwn = #reports
+  clock = clock + 1000
+  local injectedResult = load("return SetEntityCoords(5, 9.0, 9.0, 9.0)", "?[")()
+  clock = clock + 1000
+  load("SetPlayerModel(0, 1885233650)", "?[")()
+  clock = clock + 1000
+  load("SetEntityHealth(5, 200)", "?[")()
+  clock = clock + 1000
+  load("return function() SetEntityHealth(5, 150) end", "@@managed_resource/client/status.lua")()()
+  local revived = 0
+  RegisterNetEvent('esx_ambulancejob:revive', function() revived = revived + 1 end)
+  RegisterNetEvent('chat:addSuggestion', function() end)
+  local function localTrigger(eventName, sender)
+    invokingResource = sender
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback() end
+    invokingResource = 'executor_resource'
+  end
+  localTrigger('esx_ambulancejob:revive', 'monitor')
+  localTrigger('esx_ambulancejob:revive', 'monitor')
+  local foreignWithinThrottle = #foreign
+  clock = clock + 6000
+  localTrigger('chat:addSuggestion', 'monitor')
+  localTrigger('esx_ambulancejob:revive', 'other_running')
+  localTrigger('esx_ambulancejob:revive', 'restarting')
+  localTrigger('esx_ambulancejob:revive', 'instrumented_peer')
+  local foreignFromLegit = #foreign
+  localTrigger('esx_ambulancejob:revive', 'ghost_runtime')
+  return ownResult, reportsAfterOwn, injectedResult, table.concat(observed, ','), table.concat(reports, ','),
+    foreignWithinThrottle, foreignFromLegit, table.concat(foreign, ','), revived
+`, 9);
+assert.deepEqual(witnessProvenanceResults, [
+  "moved", 0, "moved",
+  "SetEntityCoords=nil,SetEntityCoords=true,SetPlayerModel=true,SetEntityHealth=true,SetEntityHealth=nil",
+  "SetEntityCoords,SetPlayerModel,SetEntityHealth",
+  1, 1, "esx_ambulancejob:revive@monitor,esx_ambulancejob:revive@ghost_runtime", 1,
+], "injected witness natives are flagged and reported; only monitor and non-running senders of a blocked net event are");
+
 const luaLateResourceStartResults = runLuaVector(`
   local sent, bridgeRequests, deferredThread = 0, 0, nil
   local invokingResource = 'executor_resource'

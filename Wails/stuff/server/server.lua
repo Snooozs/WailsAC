@@ -430,6 +430,11 @@ local WailsSessionSecurityPrivate = {
         AntiAttachVehicles = { entity = true }, Magneto = { entity = true },
         AntiSpawnIsolatedVehicles = { entity = true },
         AntiFrozenNoClip = { movement = true },
+        AntiBlinkTeleport = { movement = true },
+        AntiReplicatedFastRun = { movement = true },
+        AntiReplicatedInvisible = { appearance = true, protection = true },
+        AntiAttachToPlayer = { entity = true },
+        AntiWeaponSpoof = { weapon = true },
     },
     installedActionNativeCategories = {
         NetworkStartSoloTutorialSession = 'tutorial', NetworkEndTutorialSession = 'tutorial',
@@ -1881,7 +1886,22 @@ function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originR
     state.expiresAt = (now + WailsSessionSecurityPrivate.clientMovementWitnessTtlMs)
         % WailsSessionSecurityPrivate.timerModulus
     state.resource = type(originResource) == 'string' and originResource:sub(1, 128) or nil
+    state.recordedAt = now
     return true
+end
+-- AntiBlinkTeleport only: was a movement witness announced recently. Read-only on purpose. A blink
+-- is two hops, and consuming the single-use witness here would take it away from the Teleport lane
+-- that judges the same hop on its own one-second sample.
+function WailsSessionSecurityPrivate.clientMovementWitnessRecent(target, withinMs)
+    local P = WailsSessionSecurityPrivate
+    local state = P.clientMovementWitnesses[target]
+    if type(state) ~= 'table' or state.connectionEpoch ~= P.connectionEpochs[target]
+        or type(state.recordedAt) ~= 'number'
+        or P.timerElapsed(GetGameTimer(), state.recordedAt) > withinMs
+    then
+        return false
+    end
+    return type(state.resource) ~= 'string' or P.isInstalledIntegrationResource(state.resource)
 end
 -- Single-use. Consuming outside the TTL, across a reconnect, past the budget, or after the
 -- observing resource stopped being an installed integration resource all fail closed.
@@ -13683,6 +13703,43 @@ function WailsSessionSecurityPrivate.judgeHeldWeaponMismatch(src, mismatch, serv
     )
     return true
 end
+-- AntiWeaponSpoof: the direction judgeHeldWeaponMismatch never bans. Menus hook every weapon getter
+-- to answer WEAPON_UNARMED for the local ped (a "spoof weapon" toggle that kill-player features
+-- switch on), so the client's own lanes see empty hands. Here the weapon may even be attributed;
+-- the lie is the claim of empty hands while OneSync shows a weapon held for the whole span.
+WailsSessionSecurityPrivate.weaponSpoofIgnoredHeld = {
+    [4222310262] = true, -- GADGET_PARACHUTE: the chute is selected while it deploys
+    [966099553] = true,  -- WEAPON_OBJECT: props held by animations
+}
+function WailsSessionSecurityPrivate.judgeWeaponSpoof(src, mismatch, serverOnFoot, serverAlive)
+    local P = WailsSessionSecurityPrivate
+    local skipped = nil
+    if mismatch.claimed ~= P.unarmedWeaponHash then
+        skipped = 'the client does not claim empty hands'
+    elseif serverOnFoot ~= true or serverAlive ~= true then
+        skipped = 'the server does not see the player alive and on foot'
+    elseif mismatch.replicated == P.unarmedWeaponHash or mismatch.replicated == 0
+        or P.weaponSpoofIgnoredHeld[mismatch.replicated] == true
+    then
+        skipped = 'the server sees nothing a player aims with'
+    elseif P.hasGameplayBypass(src, 'AntiWeaponSpoof') or P.hasClientReportActionWindow(src, 'AntiWeaponSpoof') then
+        skipped = 'exempt player or open grant window'
+    end
+    if skipped ~= nil then
+        logPlayerDev(src, ('empty-hands claim (server %s) not enforced: %s'):format(tostring(mismatch.replicated), skipped))
+        return false
+    end
+    reportAndBanPlayer(
+        src,
+        'AntiWeaponSpoof',
+        ('The client kept reporting empty hands while OneSync showed %s held for %ds'):format(
+            tostring(mismatch.replicated), math.floor(mismatch.persistedMs / 1000)
+        ),
+        false,
+        nil
+    )
+    return true
+end
 -- END held weapon claim comparison
 
 -- BEGIN client telemetry vs. OneSync divergence (speed/position/health)
@@ -17574,6 +17631,40 @@ end)
         frameworkSpawnWindowMs = 60000,
         frameworkSpawnBurstMs = 3000,
         frameworkSpawnLastStrike = {},
+        -- AntiBlinkTeleport: menus warp next to a victim, act, and warp straight back inside one
+        -- movement sample (kick from vehicle, launch player, steal/delete vehicle), so the 1s
+        -- Teleport lane sees nothing. Sampled every 250ms: a jump beyond what the replicated speed
+        -- allows, then a jump back to within blinkReturnRadius of where it started inside
+        -- blinkWindowMs, is one blink. An ordinary teleport does not come back.
+        blinkMinJump = 25.0,
+        blinkSlack = 15.0,
+        blinkReturnRadius = 15.0,
+        blinkWindowMs = 6000,
+        blinkStrikes = 2,
+        blinkStrikeWindowMs = 120000,
+        blink = {},
+        -- AntiReplicatedInvisible: IsEntityVisible is replicated. Moving on foot, or riding another
+        -- player's ped, while invisible for five 1s samples.
+        invisibleSpanMs = 5000,
+        invisibleMinRate = 1.5,
+        invisiblePos = {},
+        -- AntiReplicatedFastRun: an on-foot horizontal rate above what sprinting produces even with
+        -- the 1.49 sprint multiplier drug scripts set (~10.6m/s), on four consecutive 1s samples.
+        fastRunMinRate = 11.5,
+        fastRunStrikes = 4,
+        fastRunWindowMs = 8000,
+        fastRunVehicleRadius = 20.0,
+        fastRunVehicleSpeed = 5.0,
+        -- AntiAttachToPlayer: a prop, vehicle or ped one player created, still owned by that player,
+        -- attached to another player's ped (cages, objects on the head, a car on the player). The
+        -- owner check is what separates it from picking something up: to attach, the picker must
+        -- own it. A vehicle on a ped is never legitimate; props and peds need two in the window.
+        attachScanMs = 500,
+        -- Menus attach right after spawning. Older records are skipped, which bounds the scan.
+        attachFreshMs = 15000,
+        attachStrikes = 2,
+        attachWindowMs = 30000,
+        attachStruck = {},
         vehicleWeaponNames = {
             'VEHICLE_WEAPON_ROTORS', 'VEHICLE_WEAPON_TANK', 'VEHICLE_WEAPON_SPACE_ROCKET',
             'VEHICLE_WEAPON_PLANE_ROCKET', 'VEHICLE_WEAPON_PLAYER_LASER', 'VEHICLE_WEAPON_PLAYER_BULLET',
@@ -18598,6 +18689,9 @@ end)
         serverLaneState.frameworkSpawnLastStrike[src] = nil
         serverLaneState.skipJudged[src] = nil
         serverLaneState.vehicleHits[src] = nil
+        serverLaneState.blink[src] = nil
+        serverLaneState.invisiblePos[src] = nil
+        serverLaneState.attachStruck[src] = nil
         spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
         trustedMovement[src] = nil
@@ -18821,6 +18915,96 @@ end)
         end
     end
 
+    -- Only evaluated for a sample that already runs faster than a sprint, so the vehicle scan is
+    -- rare. A read that fails counts as explained: missing a fast run is the safe direction.
+    function serverLaneState.fastRunUnexplained(ped)
+        local lane = serverLaneState
+        local ragdollOk, ragdoll = pcall(IsPedRagdoll, ped)
+        if not ragdollOk or ragdoll == true or ragdoll == 1 then return false end
+        local parentOk, parent = pcall(GetEntityAttachedTo, ped)
+        if not parentOk or parent ~= 0 then return false end
+        local posOk, pos = pcall(GetEntityCoords, ped)
+        local vehiclesOk, vehicles = pcall(GetAllVehicles)
+        if not posOk or pos == nil or not vehiclesOk or type(vehicles) ~= 'table' then return false end
+        for _, vehicle in ipairs(vehicles) do
+            local vehiclePosOk, vehiclePos = pcall(GetEntityCoords, vehicle)
+            if vehiclePosOk and vehiclePos ~= nil and #(vehiclePos - pos) <= lane.fastRunVehicleRadius then
+                local speedOk, speed = pcall(GetEntitySpeed, vehicle)
+                if not speedOk or type(speed) ~= 'number' or math.abs(speed) >= lane.fastRunVehicleSpeed then
+                    return false
+                end
+            end
+        end
+        return true
+    end
+
+    -- AntiBlinkTeleport, sampled every 250ms from OneSync positions. See the constants above.
+    function serverLaneState.sampleBlink(src, ped, now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        local epoch = P.connectionEpochs[src]
+        local posOk, pos = pcall(GetEntityCoords, ped)
+        local healthOk, health = pcall(GetEntityHealth, ped)
+        -- Dead peds respawn elsewhere and a ped at the map origin is a placeholder, not a position.
+        if not posOk or pos == nil or not healthOk or type(health) ~= 'number' or health <= 100
+            or (math.abs(pos.x) < 1.0 and math.abs(pos.y) < 1.0)
+        then
+            lane.blink[src] = nil
+            return false
+        end
+        local speedOk, speed = pcall(GetEntitySpeed, ped)
+        speed = speedOk and tonumber(speed) or 0.0
+        local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+        if vehicleOk and type(vehicle) == 'number' and vehicle ~= 0 then
+            local vehicleSpeedOk, vehicleSpeed = pcall(GetEntitySpeed, vehicle)
+            if vehicleSpeedOk and tonumber(vehicleSpeed) then speed = math.max(speed, tonumber(vehicleSpeed)) end
+        end
+        speed = math.abs(speed)
+        local state = lane.blink[src]
+        if type(state) ~= 'table' or state.epoch ~= epoch or state.ped ~= ped then
+            lane.blink[src] = { epoch = epoch, ped = ped, pos = pos, at = now, speed = speed }
+            return false
+        end
+        local admittedAt = P.admittedAt[src]
+        local judging = type(admittedAt) == 'number' and P.timerElapsed(now, admittedAt) >= lane.admissionGraceMs
+        local elapsed = math.min(3.0, math.max(0.001, P.timerElapsed(now, state.at) / 1000))
+        local jump = #(pos - state.pos)
+        local envelope = math.max(lane.blinkMinJump,
+            math.min(math.max(speed, state.speed), 90.0) * elapsed * 1.5 + lane.blinkSlack)
+        local out = state.out
+        if out and P.timerElapsed(now, out.at) > lane.blinkWindowMs then
+            out, state.out = nil, nil
+        end
+        local banned = false
+        if judging and jump > envelope then
+            -- Read-only excuses: the server grant window and a recent client witness. A scripted
+            -- round trip (enter and leave a shell within seconds) announces both of its hops.
+            local excused = P.hasClientReportActionWindow(src, 'AntiBlinkTeleport')
+                or P.clientMovementWitnessRecent(src, lane.blinkWindowMs)
+            if out and #(pos - out.from) <= lane.blinkReturnRadius then
+                state.out = nil
+                if out.excused or excused then
+                    logPlayerDev(src, ('blink %.0fm and back not judged: grant or movement witness'):format(out.distance))
+                else
+                    local confirmed, count = strikeState(foreignEntityEventStrikes, src, 'blink-teleport',
+                        lane.blinkStrikes, lane.blinkStrikeWindowMs)
+                    logPlayerDev(src, ('warped %.0fm and back within %dms %d/%d'):format(
+                        out.distance, P.timerElapsed(now, out.at), count, lane.blinkStrikes
+                    ))
+                    if confirmed then
+                        banned = ban(src, 'AntiBlinkTeleport', ('Warped %.0fm away and back within %.1fs, %d times'):format(
+                            out.distance, P.timerElapsed(now, out.at) / 1000, count
+                        )) ~= false
+                    end
+                end
+            elseif not out then
+                state.out = { from = state.pos, at = now, distance = jump, excused = excused }
+            end
+        end
+        state.pos, state.at, state.speed = pos, now, speed
+        return banned
+    end
+
     -- Sampled once per movement tick. Every lane has its own switch (off by default) and also
     -- honours the bypass groups and installer exceptions of the client detection it mirrors, so an
     -- admin exempted from AntiInvincible is not banned by its server-side twin.
@@ -18870,6 +19054,40 @@ end)
             if P.observeTelemetryDivergence(src, 'replicated-freecam', away, now, lane.freeCamSpanMs) then
                 ban(src, 'AntiReplicatedFreeCam', ('Replicated free camera stayed %.0fm away from the player'):format(distance))
             end
+        end
+
+        -- Invisibility is replicated (other clients stop drawing the ped), so the server reads it
+        -- directly. Standing invisible is what character creators and cutscenes do; moving on foot
+        -- or riding another player's ped while invisible is the menu feature.
+        if activeFor(src, 'AntiReplicatedInvisible', now) then
+            local visibleOk, visible = pcall(IsEntityVisible, ped)
+            local invisible = visibleOk and (visible == false or visible == 0)
+            local posOk, pos = pcall(GetEntityCoords, ped)
+            local last = lane.invisiblePos[src]
+            local moving = false
+            if posOk and pos ~= nil then
+                if type(last) == 'table' and last.ped == ped then
+                    local elapsed = math.max(0.001, P.timerElapsed(now, last.at) / 1000)
+                    moving = #(pos - last.pos) / elapsed > lane.invisibleMinRate
+                end
+                lane.invisiblePos[src] = { ped = ped, pos = pos, at = now }
+            else
+                lane.invisiblePos[src] = nil
+            end
+            local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+            local onFoot = vehicleOk and vehicle == 0
+            local parentOk, parent = pcall(GetEntityAttachedTo, ped)
+            local ridingPlayer = parentOk and type(parent) == 'number' and parent ~= 0
+                and IsPedAPlayer(parent)
+            local different = invisible and alive and ((onFoot and moving) or ridingPlayer)
+                and not exempt('Invisible')
+            if P.observeTelemetryDivergence(src, 'replicated-invisible', different, now, lane.invisibleSpanMs) then
+                ban(src, 'AntiReplicatedInvisible', ridingPlayer
+                    and 'Replicated ped stayed invisible while attached to another player'
+                    or 'Replicated ped kept moving on foot while invisible')
+            end
+        elseif lane.invisiblePos[src] then
+            lane.invisiblePos[src] = nil
         end
 
         -- Skip-state anti-spoof. The client's gameplay lanes stand down during a cutscene or a
@@ -19057,6 +19275,9 @@ end)
                 foreignEntityEventStrikes = {}
                 serverLaneState.camera = {}
                 serverLaneState.killCamera = {}
+                serverLaneState.blink = {}
+                serverLaneState.invisiblePos = {}
+                serverLaneState.attachStruck = {}
                 serverLaneState.skipJudged = {}
                 serverLaneState.vehicleHits = {}
                 spoofedBulletChallengeSequences = {}
@@ -19084,7 +19305,8 @@ end)
                     local ped = src and GetPlayerPed(src) or 0
                     if src and ped and ped ~= 0 and DoesEntityExist(ped) then
                         local heldWeaponActive = activeFor(src, 'AntiWeaponSpawner', now)
-                        if heldWeaponActive or activeFor(src, 'AntiSpoofedBullets', now) then
+                        local weaponSpoofActive = activeFor(src, 'AntiWeaponSpoof', now)
+                        if heldWeaponActive or weaponSpoofActive or activeFor(src, 'AntiSpoofedBullets', now) then
                             local selected = GetSelectedPedWeapon(ped)
                             local history = weaponHistory[src]
                             if not history or history.current ~= selected then
@@ -19100,7 +19322,7 @@ end)
                             -- is taken from the server's own vehicle and health reads, never from
                             -- the client's.
                             local heldRecord = weaponHistory[src]
-                            if heldWeaponActive
+                            if (heldWeaponActive or weaponSpoofActive)
                                 and heldRecord.connectionEpoch == WailsSessionSecurityPrivate.connectionEpochs[src]
                             then
                                 local observedOk, mismatch = pcall(
@@ -19114,14 +19336,22 @@ end)
                                     local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
                                     local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, ped, false)
                                     local healthOk, health = pcall(GetEntityHealth, ped)
-                                    pcall(
-                                        WailsSessionSecurityPrivate.judgeHeldWeaponMismatch,
-                                        src,
-                                        mismatch,
-                                        vehicleOk and anyOk and vehicle == 0
-                                            and anyVehicle ~= true and anyVehicle ~= 1,
-                                        healthOk and type(health) == 'number' and health > 101
-                                    )
+                                    local serverOnFoot = vehicleOk and anyOk and vehicle == 0
+                                        and anyVehicle ~= true and anyVehicle ~= 1
+                                    local serverAlive = healthOk and type(health) == 'number' and health > 101
+                                    local judgedOk, spawnerBanned = false, false
+                                    if heldWeaponActive then
+                                        judgedOk, spawnerBanned = pcall(
+                                            WailsSessionSecurityPrivate.judgeHeldWeaponMismatch,
+                                            src,
+                                            mismatch,
+                                            serverOnFoot,
+                                            serverAlive
+                                        )
+                                    end
+                                    if weaponSpoofActive and not (judgedOk and spawnerBanned == true) then
+                                        pcall(WailsSessionSecurityPrivate.judgeWeaponSpoof, src, mismatch, serverOnFoot, serverAlive)
+                                    end
                                 end
                             end
                         end
@@ -19139,6 +19369,12 @@ end)
                                 record.previousHeading, record.previousAt = record.heading, record.at
                                 record.heading, record.at = math.deg(rotation.z), now
                             end
+                        end
+                        if activeFor(src, 'AntiBlinkTeleport', now) then
+                            local blinkOk, blinkError = pcall(serverLaneState.sampleBlink, src, ped, now)
+                            if not blinkOk then logDev('blink sampler failed: ' .. tostring(blinkError)) end
+                        elseif serverLaneState.blink[src] then
+                            serverLaneState.blink[src] = nil
                         end
                         -- WeaponBlacklist, server-authoritative. The client lane removes the weapon
                         -- and reports, but it lives in the client VM: a chunk silenced below the Lua
@@ -19292,7 +19528,7 @@ end)
                         local descentNoClipActive = activeFor(src, 'AntiNoClipDescent', now)
                         if sampleMovement
                             and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive
-                                or descentNoClipActive)
+                                or descentNoClipActive or activeFor(src, 'AntiReplicatedFastRun', now))
                         then
                             local current = readTrustedPlayerState(src)
                             local previous = trustedMovement[src]
@@ -19536,9 +19772,19 @@ end)
                                     and type(current.speed) == 'number' and current.speed < 1.5
                                     and type(previous.speed) == 'number' and math.abs(previous.speed) < 1.5
                                     and movementRate > 8
+                                -- AntiReplicatedFastRun: the band between a boosted sprint and the
+                                -- 15m/s SpeedHack ceiling, where a sprint-multiplier or move-rate
+                                -- menu runs and a hooked client check sees nothing. Horizontal rate
+                                -- from coordinates, never a descent (gravity), never a ragdoll, an
+                                -- attachment or a ped riding a moving vehicle it stands on.
+                                local fastRunCandidate = noClipStableOnFoot
+                                    and not (fallVelocityObserved or descentVelocityInconclusive)
+                                    and horizontalDistance / elapsed >= serverLaneState.fastRunMinRate
+                                    and activeFor(src, 'AntiReplicatedFastRun', now)
+                                    and serverLaneState.fastRunUnexplained(current.ped)
                                 local movementCandidate = teleportCandidate or speedCandidate
                                     or verticalNoClipCandidate or horizontalNoClipCandidate
-                                    or descentNoClipCandidate
+                                    or descentNoClipCandidate or fastRunCandidate
                                 -- Grants are one-shot capabilities for an actual protected action.
                                 -- Do not consume one on a baseline or clean sample before the
                                 -- framework's delayed client teleport has replicated to OneSync.
@@ -19585,6 +19831,17 @@ end)
                                     end
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src].noclip = nil
+                                end
+                                if not granted and fastRunCandidate then
+                                    local confirmed = strikeState(serverMovementStrikes, src, 'fast-run',
+                                        serverLaneState.fastRunStrikes, serverLaneState.fastRunWindowMs)
+                                    if confirmed then
+                                        ban(src, 'AntiReplicatedFastRun', ('Server confirmed on-foot rate %.2fm/s on %d consecutive samples'):format(
+                                            horizontalDistance / elapsed, serverLaneState.fastRunStrikes
+                                        ))
+                                    end
+                                elseif not granted and serverMovementStrikes[src] then
+                                    serverMovementStrikes[src]['fast-run'] = nil
                                 end
                                 if not granted and descentNoClipCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'noclip-descent', 3, 10000)
@@ -21093,6 +21350,81 @@ end)
         end
     end)
 
+    -- AntiAttachToPlayer. Walks the creator records (what players created in the last minute), not
+    -- the world, so the cost follows spawn volume. Candidates are collected first: the ban below can
+    -- yield, and the record table must not be walked across a yield.
+    function serverLaneState.scanAttachedToPlayers(now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        if not enabled('AntiAttachToPlayer') then
+            if next(lane.attachStruck) ~= nil then lane.attachStruck = {} end
+            return
+        end
+        local found = {}
+        for netId, record in pairs(P.entityCreators.byNetId) do
+            if type(record) == 'table' and not record.attachJudged
+                and P.timerElapsed(now, record.at) <= lane.attachFreshMs
+                and P.connectionEpochs[record.creator] == record.epoch
+            then
+                found[#found + 1] = { netId = netId, record = record }
+            end
+        end
+        for _, candidate in ipairs(found) do
+            local record = candidate.record
+            local creator = record.creator
+            local entity = NetworkGetEntityFromNetworkId(candidate.netId)
+            local parentOk, parent = false, 0
+            if entity and entity ~= 0 and DoesEntityExist(entity) then
+                parentOk, parent = pcall(GetEntityAttachedTo, entity)
+            end
+            local victim = parentOk and type(parent) == 'number' and parent ~= 0
+                and IsPedAPlayer(parent) and validPlayer(NetworkGetEntityOwner(parent)) or nil
+            local modelOk, model = false, nil
+            if victim and victim ~= creator then modelOk, model = pcall(GetEntityModel, entity) end
+            if modelOk and type(model) == 'number' and model % 4294967296 == record.model
+                and not (record.entityType == 1 and IsPedAPlayer(entity))
+            then
+                -- Still owned by its creator: whoever picks an object up has to own it to attach it.
+                if NetworkGetEntityOwner(entity) == creator
+                    and activeFor(creator, 'AntiAttachToPlayer', now)
+                    and not P.hasClientReportActionWindow(creator, 'AntiAttachToPlayer')
+                then
+                    record.attachJudged = true
+                    local struck = lane.attachStruck[creator]
+                    if type(struck) ~= 'table' or struck.epoch ~= record.epoch
+                        or P.timerElapsed(now, struck.at) > lane.attachWindowMs
+                    then
+                        struck = { epoch = record.epoch, at = now, entities = {} }
+                        lane.attachStruck[creator] = struck
+                    end
+                    struck.entities[#struck.entities + 1] = entity
+                    local vehicle = record.entityType == 2
+                    logPlayerDev(creator, ('attached entity type=%d model=%.0f to player %d %d/%d'):format(
+                        record.entityType, record.model, victim, #struck.entities, lane.attachStrikes
+                    ))
+                    if vehicle then pcall(DeleteEntity, entity) end
+                    if vehicle or #struck.entities >= lane.attachStrikes then
+                        lane.attachStruck[creator] = nil
+                        for _, attached in ipairs(struck.entities) do
+                            if DoesEntityExist(attached) then pcall(DeleteEntity, attached) end
+                        end
+                        ban(creator, 'AntiAttachToPlayer', ('Attached %s created by the player to player %d (%d in %ds)'):format(
+                            vehicle and 'a vehicle' or 'entities', victim, #struck.entities,
+                            math.floor(P.timerElapsed(now, struck.at) / 1000)
+                        ))
+                    end
+                end
+            end
+        end
+    end
+    CreateThread(function()
+        while true do
+            Wait(serverLaneState.attachScanMs)
+            local scanOk, scanError = pcall(serverLaneState.scanAttachedToPlayers, GetGameTimer())
+            if not scanOk then logDev('attach scan failed: ' .. tostring(scanError)) end
+        end
+    end)
+
 
     -- Network ownership can migrate after creation. Both AIv2 prevention and AntiThrowVehicles
     -- require current and first owner to remain bound to the same connected player. A failed or
@@ -21325,6 +21657,7 @@ end)
         -- Creator record for the netId-based client reports, before any lane can return. Ambient
         -- population (types 1-4) is never the subject of such a report and is skipped for cost.
         local recordCreator = enabled('AntiSpawnIsolatedVehicles') or enabled('AntiMonitorInjection')
+            or enabled('AntiAttachToPlayer')
         if (entityType == 3 or entityType == 1 or entityType == 2)
             and (recordCreator or enabled('AntiRemoteSpawn'))
         then

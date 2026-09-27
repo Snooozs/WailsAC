@@ -159,7 +159,10 @@ assert.match(client, /replicated ~= true/);
 assert.match(client, /sourcePlayer ~= native\('PlayerId', -2\)/);
 assert.equal((server.match(/AddStateBagChangeHandler/g) ?? []).length, 1, "exactly one server state-bag handler");
 {
-  const watch = server.slice(server.indexOf("function serverLaneState.stateBagValueExceeds("), server.indexOf("-- Sampled once per movement tick."));
+  const watchStart = server.indexOf("function serverLaneState.stateBagValueExceeds(");
+  const syncStart = server.indexOf("function serverLaneState.syncStateBagWatch()", watchStart);
+  assert.ok(watchStart >= 0 && syncStart > watchStart, "state-bag lane functions not found");
+  const watch = server.slice(watchStart, server.indexOf("\n    end\n", syncStart) + 9);
   assert.match(watch, /pcall\(AddStateBagChangeHandler, nil, nil, function\(bagName, key, value\)/);
   assert.doesNotMatch(watch, /grantPlayerAction|recordInstalled|hasActionGrant|admittedAt/,
     "the state-bag lane must never grant or read authority from a bag value");

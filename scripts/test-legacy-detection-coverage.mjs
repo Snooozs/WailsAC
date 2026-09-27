@@ -654,16 +654,63 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName)"));
   const body = exportBody.slice(0, 3200);
   assert.match(body, /Trusted\.InstalledInjectionNativeNames\[nativeName\] ~= true/);
-  assert.match(body, /'wails_shared_integration',\s*0\s*\)\s*if not markerOk or marker ~= '6' then return false end/);
-  assert.match(body, /if bucket\.count > 8 then return false end/);
+  assert.match(body, /if not Trusted\.admitInstalledInjectionReport\(invokingResource\) then return false end/);
   assert.match(body, /report\('AntiCodeInjection'/);
+  const admit = client.slice(client.indexOf('function Trusted.admitInstalledInjectionReport(invokingResource)'));
+  assert.match(admit.slice(0, 1400), /'wails_shared_integration',\s*0\s*\)\s*if not markerOk or marker ~= '6' then return false end/);
+  assert.match(admit.slice(0, 1400), /resourceState ~= 'started' and resourceState ~= 'starting' then return false end/);
+  assert.match(admit.slice(0, 1400), /return bucket\.count <= 8/);
   const sharedGuard = sharedLua.slice(sharedLua.indexOf('local injectionGuardNatives = {'));
-  for (const name of client.slice(client.indexOf('Trusted.InstalledInjectionNativeNames = {'), client.indexOf("Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledInjection'"))
-    .matchAll(/(\w+) = true/g)) {
+  const provenanceChecked = sharedLua.slice(sharedLua.indexOf('local provenanceCheckedNatives = {'));
+  const provenanceList = provenanceChecked.slice(0, provenanceChecked.indexOf('}'));
+  const clientProvenance = client.slice(client.indexOf('Trusted.ProvenanceCheckedObservationNatives = {'));
+  const clientProvenanceList = clientProvenance.slice(0, clientProvenance.indexOf('}'));
+  const listStart = client.indexOf('Trusted.InstalledInjectionNativeNames = {');
+  const injectionList = client.slice(listStart, client.indexOf('}', listStart));
+  const injectionNames = [...injectionList.matchAll(/(\w+) = true/g)].map((match) => match[1]);
+  for (const name of injectionNames) {
     // The two server-event entries are reported by shared.lua's TriggerServerEvent wrappers.
-    if (name[1] === 'TriggerServerEvent' || name[1] === 'TriggerLatentServerEvent') continue;
-    assert.match(sharedGuard.slice(0, 2000), new RegExp(`\\b${name[1]} = 0x`), `shared.lua must guard ${name[1]}`);
+    if (name === 'TriggerServerEvent' || name === 'TriggerLatentServerEvent') continue;
+    // Witness natives are reported by observe() after its throttle, not by a per-call wrapper.
+    if (new RegExp(`\\b${name} = true`).test(provenanceList)) continue;
+    assert.match(sharedGuard.slice(0, 2000), new RegExp(`\\b${name} = 0x`), `shared.lua must guard ${name}`);
   }
+  // Every provenance-checked observation is both refused by the client export and reportable.
+  const sharedProvenanceNames = [...provenanceList.matchAll(/(\w+) = true/g)].map((match) => match[1]);
+  assert.deepEqual(
+    [...clientProvenanceList.matchAll(/(\w+) = true/g)].map((match) => match[1]).sort(),
+    [...sharedProvenanceNames].sort(),
+    'shared.lua and the client export must agree on the provenance-checked natives',
+  );
+  for (const name of sharedProvenanceNames) {
+    assert.ok(injectionNames.includes(name), `${name} must be reportable through ReportInstalledInjection`);
+  }
+  // The witness natives: the teleports behind the movement witness, the model swap behind the
+  // appearance witness and the four heals behind the health witness.
+  for (const name of ['SetEntityCoords', 'SetEntityCoordsNoOffset', 'SetPedCoordsKeepVehicle', 'StartPlayerTeleport',
+    'SetPedIntoVehicle', 'TaskWarpPedIntoVehicle', 'SetPlayerModel', 'SetEntityHealth', 'ResurrectPed',
+    'ReviveInjuredPed', 'NetworkResurrectLocalPlayer']) {
+    assert.ok(sharedProvenanceNames.includes(name), `${name} must be provenance-checked`);
+  }
+  const observeBody = sharedLua.slice(sharedLua.indexOf('local function observe(action, nativeName, target, detail)'));
+  const clientObserve = observeBody.slice(observeBody.indexOf('local unmanaged = nil'), observeBody.indexOf('local function clientPed('));
+  assert.match(clientObserve, /provenanceCheckedNatives\[nativeName\] == true/);
+  assert.match(clientObserve, /nativeName ~= 'GiveWeaponToPed' and nativeName ~= 'GiveDelayedWeaponToPed' then\s*pcall\(function\(\)\s*originalExports\.Wails:ReportInstalledInjection\(nativeName\)/);
+  const observeExport = client.slice(client.indexOf("'ObserveInstalledAction', function(nativeName, detail, unmanaged)"));
+  assert.match(observeExport.slice(0, 2400), /if unmanaged == true and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true\s*and Trusted\.type\(trustedIsEnabled\) == 'function' and trustedIsEnabled\('AntiCodeInjection'\)\s*then\s*return false/);
+}
+// A blocked local trigger of a network event from the txAdmin monitor or from a resource that is
+// not running is reported; txAdmin's own chat and freecam triggers and running senders are not.
+{
+  const foreign = client.slice(client.indexOf("'ReportInstalledForeignTrigger', function(eventName, senderResource)"));
+  const body = foreign.slice(0, 3600);
+  assert.match(body, /senderState == 'started' or senderState == 'starting' or senderState == 'stopping' then\s*return false/);
+  assert.match(body, /Trusted\.string\.sub\(eventName, 1, 5\) == 'chat:' or Trusted\.string\.sub\(eventName, 1, 8\) == 'freecam:'/);
+  assert.match(body, /if not Trusted\.admitInstalledInjectionReport\(invokingResource\) then return false end/);
+  assert.match(body, /report\('AntiMonitorInjection'/);
+  assert.match(body, /report\('AntiCodeInjection'/);
+  const guarded = sharedLua.slice(sharedLua.indexOf('local function guardedClientHandler(eventName, callback)'));
+  assert.match(guarded.slice(0, 1600), /localEventDispatchActive\[eventName\] ~= true\s*then\s*reportForeignLocalTrigger\(eventName\)\s*return\s*end/);
 }
 
 // AntiTxAdminSpoof: the Macho menus inject TriggerEvent('txcl:setPlayerMode', 'noclip') into
@@ -704,7 +751,8 @@ assert.match(server, /AntiFrozenNoClip = \{ movement = true \}/);
 // A weapon handed over by injected code must not mint an attribution while AntiCodeInjection is on.
 {
   const observe = client.slice(client.indexOf("'ObserveInstalledAction', function(nativeName, detail, unmanaged)")).slice(0, 1600);
-  assert.match(observe, /unmanaged == true and \(nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed'\)\s*and Trusted\.type\(trustedIsEnabled\) == 'function' and trustedIsEnabled\('AntiCodeInjection'\)\s*then\s*return false/);
+  assert.match(observe, /unmanaged == true and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true\s*and Trusted\.type\(trustedIsEnabled\) == 'function' and trustedIsEnabled\('AntiCodeInjection'\)\s*then\s*return false/);
+  assert.match(client, /Trusted\.ProvenanceCheckedObservationNatives = \{\s*GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,/);
   assert.match(sharedLua, /originalExports\.Wails:ObserveInstalledAction\(nativeName, detail ~= nil and detail or target, unmanaged\)/);
 }
 

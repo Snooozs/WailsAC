@@ -38,6 +38,8 @@ const remoteSpawnJudge = between("    function serverLaneState.judgeRemoteSpawn(
 const detonationBlock = between("    function serverLaneState.recordProjectileLaunch(sender)", "    AddEventHandler('explosionEvent'", "detonation and framework lanes");
 const ramScan = between("    function serverLaneState.scanRemoteVehicleControl(now)", "    CreateThread(function()\n        while true do\n            Wait(1000)\n            local scanOk", "ram scan");
 const creatorArbitration = between("WailsSessionSecurityPrivate.entityCreatorLimits = {", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "creator arbitration");
+const attachScan = between("    function serverLaneState.scanAttachedToPlayers(now)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.attachScanMs)", "attach scan");
+const weaponSpoofJudge = between("WailsSessionSecurityPrivate.weaponSpoofIgnoredHeld = {", "-- END held weapon claim comparison", "weapon spoof judge");
 
 const program = `
 local cases = 0
@@ -221,6 +223,15 @@ function DeleteEntity(e) deleted[#deleted + 1] = e entities[e] = nil end
 function vehicleHasAnyOccupant(v) return (entities[v] and entities[v].driver or 0) ~= 0 end
 ${detonationBlock}
 ${ramScan}
+${attachScan}
+function reportAndBanPlayer(src, detection, reason) bans[#bans + 1] = { src = src, detection = detection, reason = reason } end
+function WailsSessionSecurityPrivate.hasGameplayBypass(src, detection) return bypass[detection] == true end
+WailsSessionSecurityPrivate.unarmedWeaponHash = 2725352035
+${weaponSpoofJudge}
+function IsEntityVisible(e) return entities[e] == nil or entities[e].visible ~= false end
+function IsPedRagdoll(e) return entities[e] ~= nil and entities[e].ragdoll == true end
+witnessRecent = false
+function WailsSessionSecurityPrivate.clientMovementWitnessRecent() return witnessRecent == true end
 Wails = { RuntimeSettings = {} }
 serverMovementStrikes, witnesses = {}, 0
 function WailsSessionSecurityPrivate.consumeClientMovementWitness()
@@ -261,6 +272,12 @@ local function reset()
     serverLaneState.killCamera = {}
     serverLaneState.remoteSpawnPending = {}
     serverLaneState.remoteSpawnLastStrike = {}
+    serverLaneState.blink = {}
+    serverLaneState.invisiblePos = {}
+    serverLaneState.attachStruck = {}
+    WailsSessionSecurityPrivate.entityCreators = { byNetId = {}, count = 0 }
+    witnessRecent = false
+    deleted = {}
     trustedMovement = {}
     grants = {}
     clientLiveState = {}
@@ -1555,6 +1572,276 @@ ped(709, { type = 2, pos = vec(505, 0, 0), owner = 1, speed = 20.0 })
 serverLaneState.scanRemoteVehicleControl(clock)
 check('switch off never scans', #deleted, 0)
 
+-- ---- AntiBlinkTeleport: out and back within the window, sampled every 250ms ----
+local A, B = vec(1000, 1000, 30), vec(1600, 1000, 30)
+local function blinkWorld()
+    reset()
+    enabledSet.AntiBlinkTeleport = true
+    player(1, 101, { pos = A })
+    WailsSessionSecurityPrivate.admittedAt[1] = clock - 60000
+end
+local function blinkStep(pos, fields)
+    clock = clock + 250
+    entities[101].pos = pos
+    if fields then for key, value in pairs(fields) do entities[101][key] = value end end
+    serverLaneState.sampleBlink(1, 101, clock)
+end
+local function blinkOnce(outPos, dwellSamples, backPos)
+    blinkStep(entities[101].pos)
+    blinkStep(outPos)
+    for _ = 1, dwellSamples do blinkStep(outPos) end
+    blinkStep(backPos)
+end
+blinkWorld()
+blinkOnce(B, 2, A)
+check('one blink is a strike, not a ban', #bans, 0)
+check('one blink records the strike', foreignEntityEventStrikes[1] and foreignEntityEventStrikes[1]['blink-teleport'] and foreignEntityEventStrikes[1]['blink-teleport'].count, 1)
+clock = clock + 10000
+blinkOnce(B, 1, vec(1003, 1001, 31))
+check('second blink bans', #bans, 1)
+check('blink ban type', bans[1] and bans[1].detection, 'AntiBlinkTeleport')
+blinkWorld()
+blinkOnce(B, 2, B)
+clock = clock + 10000
+blinkOnce(vec(2400, 1000, 30), 2, vec(2400, 1000, 30))
+check('one-way teleports never strike', #bans, 0)
+check('one-way teleports record no strike', foreignEntityEventStrikes[1] == nil, true)
+blinkWorld()
+blinkOnce(B, math.ceil(serverLaneState.blinkWindowMs / 250) + 1, A)
+clock = clock + 10000
+blinkOnce(B, math.ceil(serverLaneState.blinkWindowMs / 250) + 1, A)
+check('a return after the window is not a blink', #bans, 0)
+blinkWorld()
+for _ = 1, 3 do
+    clock = clock + 10000
+    blinkOnce(B, 2, vec(1000 + serverLaneState.blinkReturnRadius + 20, 1000, 30))
+    clock = clock + serverLaneState.blinkWindowMs
+    blinkStep(A)
+end
+check('coming back somewhere else is not a blink', #bans, 0)
+blinkWorld()
+witnessRecent = true
+for _ = 1, 3 do clock = clock + 10000 blinkOnce(B, 2, A) end
+check('an announced movement witness excuses the round trip', #bans, 0)
+blinkWorld()
+WailsSessionSecurityPrivate.windows.AntiBlinkTeleport = true
+for _ = 1, 3 do clock = clock + 10000 blinkOnce(B, 2, A) end
+check('a server movement grant excuses the round trip', #bans, 0)
+blinkWorld()
+WailsSessionSecurityPrivate.admittedAt[1] = clock
+for _ = 1, 3 do blinkOnce(B, 2, A) end
+check('admission grace suppresses blinks', #bans, 0)
+blinkWorld()
+-- A fast vehicle turning around never jumps between two 250ms samples.
+local x = 1000
+for _ = 1, 20 do x = x + 22 blinkStep(vec(x, 1000, 30), { speed = 88.0 }) end
+for _ = 1, 20 do x = x - 22 blinkStep(vec(x, 1000, 30), { speed = 88.0 }) end
+check('a fast vehicle going out and back is not a blink', #bans + (foreignEntityEventStrikes[1] and 1 or 0), 0)
+blinkWorld()
+-- The same plane across a one-second server hitch: 88m between samples is inside the envelope.
+blinkStep(A, { speed = 88.0 })
+for _, offset in ipairs({ 88, 176, 88, 0 }) do
+    clock = clock + 750
+    blinkStep(vec(1000 + offset, 1000, 30), { speed = 88.0 })
+end
+check('a fast vehicle across a server hitch is not a blink', foreignEntityEventStrikes[1] == nil, true)
+blinkWorld()
+blinkStep(A)
+blinkStep(B)
+blinkStep(B, { health = 100 })
+blinkStep(A, { health = 200 })
+check('death resets the sampler', foreignEntityEventStrikes[1] == nil, true)
+blinkWorld()
+blinkStep(A)
+blinkStep(vec(1020, 1000, 30))
+blinkStep(A)
+check('a hop inside the minimum jump is never a blink', foreignEntityEventStrikes[1] == nil, true)
+
+-- ---- AntiReplicatedInvisible ----
+local function walkFor(ms, step)
+    for _ = 1, ms // 1000 do
+        clock = clock + 1000
+        local pos = entities[101].pos
+        entities[101].pos = vec(pos.x + step, pos.y, pos.z)
+        judgeReplicatedPlayerState(1, 101, clock)
+    end
+end
+stateWorld({ visible = false })
+enabledSet.AntiReplicatedInvisible = true
+walkFor(serverLaneState.invisibleSpanMs - 1000, 3)
+check('invisible walking under the span never bans', #bans, 0)
+walkFor(3000, 3)
+check('invisible walking for the span bans', #bans, 1)
+check('invisible ban type', bans[1] and bans[1].detection, 'AntiReplicatedInvisible')
+stateWorld({ visible = false })
+enabledSet.AntiReplicatedInvisible = true
+walkFor(20000, 0)
+check('standing invisible never bans', #bans, 0)
+stateWorld({ visible = false })
+enabledSet.AntiReplicatedInvisible = true
+walkFor(20000, 1)
+check('drifting below the rate never bans', #bans, 0)
+stateWorld({ visible = true })
+enabledSet.AntiReplicatedInvisible = true
+walkFor(20000, 3)
+check('visible walking never bans', #bans, 0)
+stateWorld({ visible = false, vehicle = 900 })
+enabledSet.AntiReplicatedInvisible = true
+walkFor(20000, 10)
+check('invisible in a vehicle never bans', #bans, 0)
+stateWorld({ visible = false, health = 100 })
+enabledSet.AntiReplicatedInvisible = true
+walkFor(20000, 3)
+check('a dead invisible ped never bans', #bans, 0)
+stateWorld({ visible = false })
+enabledSet.AntiReplicatedInvisible = true
+bypass.Invisible = true
+walkFor(20000, 3)
+check('Invisible bypass exempts the server twin', #bans, 0)
+stateWorld({ visible = false })
+enabledSet.AntiReplicatedInvisible = true
+for _ = 1, 4 do walkFor(3000, 3) walkFor(1000, 0) end
+check('stopping between strides resets the span', #bans, 0)
+stateWorld({ visible = false })
+enabledSet.AntiReplicatedInvisible = true
+player(2, 102, { pos = vec(0, 0, 0) })
+entities[101].attachedTo = 102
+walkFor(serverLaneState.invisibleSpanMs + 2000, 0)
+check('invisible and riding another player bans', #bans, 1)
+check('riding reason names the attachment', bans[1] and bans[1].reason:find('attached to another player', 1, true) ~= nil, true)
+stateWorld({})
+enabledSet.AntiReplicatedInvisible = true
+player(2, 102, { pos = vec(0, 0, 0) })
+entities[101].attachedTo = 102
+walkFor(20000, 0)
+check('a visible carried player never bans', #bans, 0)
+
+-- ---- AntiReplicatedFastRun: what excuses a fast on-foot sample ----
+reset()
+player(1, 101, { pos = vec(0, 0, 0) })
+check('a plain fast sample is unexplained', serverLaneState.fastRunUnexplained(101), true)
+entities[101].ragdoll = true
+check('a ragdoll explains it', serverLaneState.fastRunUnexplained(101), false)
+entities[101].ragdoll = false
+player(2, 102, { pos = vec(0, 0, 0) })
+entities[101].attachedTo = 102
+check('an attachment explains it', serverLaneState.fastRunUnexplained(101), false)
+entities[101].attachedTo = nil
+ped(800, { type = 2, pos = vec(serverLaneState.fastRunVehicleRadius - 1, 0, 0), speed = 12.0 })
+check('a moving vehicle underfoot explains it', serverLaneState.fastRunUnexplained(101), false)
+entities[800].speed = 0.0
+check('a parked vehicle nearby does not', serverLaneState.fastRunUnexplained(101), true)
+entities[800].speed = 12.0
+entities[800].pos = vec(serverLaneState.fastRunVehicleRadius + 10, 0, 0)
+check('a moving vehicle far away does not', serverLaneState.fastRunUnexplained(101), true)
+
+-- ---- AntiWeaponSpoof: empty hands claimed, a weapon replicated ----
+local UNARMED = 2725352035
+local function spoofVerdict(claimed, replicated, onFoot, alive)
+    bans = {}
+    WailsSessionSecurityPrivate.judgeWeaponSpoof(1, { claimed = claimed, replicated = replicated, persistedMs = 9000 }, onFoot, alive)
+    return #bans
+end
+reset()
+player(1, 101, { pos = vec(0, 0, 0) })
+check('empty hands against a replicated pistol bans', spoofVerdict(UNARMED, PISTOL, true, true), 1)
+check('weapon spoof ban type', bans[1] and bans[1].detection, 'AntiWeaponSpoof')
+check('a different weapon claimed is not this lane', spoofVerdict(SNIPER, PISTOL, true, true), 0)
+check('nothing replicated never bans', spoofVerdict(UNARMED, UNARMED, true, true), 0)
+check('a deploying parachute never bans', spoofVerdict(UNARMED, 4222310262, true, true), 0)
+check('an animation prop never bans', spoofVerdict(UNARMED, 966099553, true, true), 0)
+check('not on foot never bans', spoofVerdict(UNARMED, PISTOL, false, true), 0)
+check('dead never bans', spoofVerdict(UNARMED, PISTOL, true, false), 0)
+bypass.AntiWeaponSpoof = true
+check('bypass exempts', spoofVerdict(UNARMED, PISTOL, true, true), 0)
+bypass.AntiWeaponSpoof = nil
+WailsSessionSecurityPrivate.windows.AntiWeaponSpoof = true
+check('a weapon grant window exempts', spoofVerdict(UNARMED, PISTOL, true, true), 0)
+
+-- ---- AntiAttachToPlayer: entities one player created and attached to another ----
+local function attachWorld()
+    reset()
+    enabledSet.AntiAttachToPlayer = true
+    player(1, 101, { pos = vec(0, 0, 0) })
+    player(2, 102, { pos = vec(10, 0, 0) })
+end
+local function created(handle, fields)
+    fields.owner = fields.owner or 1
+    fields.model = fields.model or 12345
+    ped(handle, fields)
+    WailsSessionSecurityPrivate.recordEntityCreator(handle, fields.creator or 1, fields.type)
+end
+attachWorld()
+created(300, { type = 3, netId = 3000, attachedTo = 102 })
+serverLaneState.scanAttachedToPlayers(clock)
+check('one attached prop is a strike, not a ban', #bans, 0)
+check('one attached prop is kept', #deleted, 0)
+serverLaneState.scanAttachedToPlayers(clock)
+check('the same prop counts once', #bans, 0)
+created(301, { type = 3, netId = 3001, attachedTo = 102 })
+serverLaneState.scanAttachedToPlayers(clock)
+check('a second attached prop bans the creator', #bans, 1)
+check('attach ban names the creator', bans[1] and bans[1].src, 1)
+check('attach ban type', bans[1] and bans[1].detection, 'AntiAttachToPlayer')
+check('both props are deleted', #deleted, 2)
+attachWorld()
+created(310, { type = 2, netId = 3100, attachedTo = 102 })
+serverLaneState.scanAttachedToPlayers(clock)
+check('a vehicle on a player bans at once', #bans, 1)
+check('the vehicle is deleted', #deleted, 1)
+attachWorld()
+created(320, { type = 3, netId = 3200, attachedTo = 102, owner = 2 })
+created(321, { type = 3, netId = 3201, attachedTo = 102, owner = 2 })
+created(322, { type = 2, netId = 3202, attachedTo = 102, owner = 2 })
+serverLaneState.scanAttachedToPlayers(clock)
+check('what the other player picked up (and owns) is never judged', #bans + #deleted, 0)
+attachWorld()
+created(330, { type = 3, netId = 3300, attachedTo = 101 })
+created(331, { type = 2, netId = 3301, attachedTo = 101 })
+serverLaneState.scanAttachedToPlayers(clock)
+check('attached to the creator itself is never judged', #bans + #deleted, 0)
+attachWorld()
+ped(400, { type = 1, pos = vec(20, 0, 0), owner = 1 })
+created(340, { type = 3, netId = 3400, attachedTo = 400 })
+created(341, { type = 2, netId = 3401, attachedTo = 400 })
+serverLaneState.scanAttachedToPlayers(clock)
+check('attached to an NPC is never judged', #bans + #deleted, 0)
+attachWorld()
+created(350, { type = 3, netId = 3500 })
+created(351, { type = 3, netId = 3501 })
+clock = clock + serverLaneState.attachFreshMs + 1000
+entities[350].attachedTo, entities[351].attachedTo = 102, 102
+serverLaneState.scanAttachedToPlayers(clock)
+check('an entity created long ago is never judged', #bans + #deleted, 0)
+attachWorld()
+created(360, { type = 2, netId = 3600 })
+entities[360].model = 999
+entities[360].attachedTo = 102
+serverLaneState.scanAttachedToPlayers(clock)
+check('a recycled netId with another model is never judged', #bans + #deleted, 0)
+attachWorld()
+WailsSessionSecurityPrivate.windows.AntiAttachToPlayer = true
+created(370, { type = 2, netId = 3700, attachedTo = 102 })
+serverLaneState.scanAttachedToPlayers(clock)
+check('an entity grant window exempts', #bans + #deleted, 0)
+attachWorld()
+enabledSet.AntiAttachToPlayer = false
+created(380, { type = 2, netId = 3800, attachedTo = 102 })
+serverLaneState.scanAttachedToPlayers(clock)
+check('switch off never scans', #bans + #deleted, 0)
+attachWorld()
+bypass.AntiAttachToPlayer = true
+created(390, { type = 2, netId = 3900, attachedTo = 102 })
+serverLaneState.scanAttachedToPlayers(clock)
+check('a bypassed creator is never judged', #bans + #deleted, 0)
+attachWorld()
+created(395, { type = 3, netId = 3950, attachedTo = 102 })
+serverLaneState.scanAttachedToPlayers(clock)
+clock = clock + serverLaneState.attachWindowMs + 1000
+created(396, { type = 3, netId = 3960, attachedTo = 102 })
+serverLaneState.scanAttachedToPlayers(clock)
+check('two props outside the window do not ban', #bans, 0)
+
 return cases
 `;
 
@@ -1568,6 +1855,49 @@ assert.match(client, /'GetVehiclePedIsIn', 'NetworkGetEntityIsNetworked',/, "Net
 assert.match(client, /IsEntityAttached, ped\)\s*local attachClaim = [^\n]*\n\s*and not \(inVehicleOk and \(inVehicle == true or inVehicle == 1\)\)[\s\S]{0,200}GetEntityAttachedTo, ped\)[\s\S]{0,200}NetworkGetEntityIsNetworked, parent\)[\s\S]{0,200}state\.skip\.attached = attachClaim/);
 // The skip claims must come from the same pinned references the gameplay lanes skip on.
 assert.match(client, /Trusted\.pcall\(protectedDynamicFunctions\.IsCutscenePlaying\)[\s\S]{0,200}Trusted\.pcall\(protectedDynamicFunctions\.IsPlayerSwitchInProgress\)[\s\S]{0,120}state\.skip = \{/);
+
+// Wiring of the round-4 lanes into the loops the vectors above cannot reach.
+assert.match(server, /if activeFor\(src, 'AntiBlinkTeleport', now\) then\s*local blinkOk, blinkError = pcall\(serverLaneState\.sampleBlink, src, ped, now\)[\s\S]{0,200}elseif serverLaneState\.blink\[src\] then\s*serverLaneState\.blink\[src\] = nil/,
+  "the blink sampler runs on the 250ms tick only while its switch is on, and forgets its baseline when off");
+{
+  const loopStart = server.indexOf("        while true do\n            Wait(250)");
+  const sampleAt = server.indexOf("pcall(serverLaneState.sampleBlink, src, ped, now)");
+  const movementGateAt = server.indexOf("local sampleMovement = now < lastMovementAt");
+  assert.ok(loopStart > 0 && sampleAt > loopStart && movementGateAt > loopStart, "blink sampler must live in the 250ms loop");
+  const sampleBlock = server.slice(sampleAt - 200, sampleAt);
+  assert.doesNotMatch(sampleBlock, /if sampleMovement/, "blink must not be throttled to the 1s movement sample");
+}
+// A return must be distinguishable from a jump, and the window must hold a launch-player round trip
+// (15 x 200ms at the victim, ~3.3s).
+{
+  const num = (key) => Number(server.match(new RegExp(`\\b${key} = ([\\d.]+),`))[1]);
+  assert.ok(num("blinkReturnRadius") < num("blinkMinJump"), "blinkReturnRadius must stay below blinkMinJump");
+  assert.ok(num("blinkWindowMs") >= 3500, "the blink window must hold a launch-player round trip");
+  assert.ok(num("blinkStrikes") >= 2, "one blink alone must never ban");
+  // Above a boosted sprint (7.1m/s x the 1.49 multiplier cap), below the 15m/s SpeedHack ceiling.
+  assert.ok(num("fastRunMinRate") > 7.1 * 1.49 && num("fastRunMinRate") < 15, "fastRunMinRate out of band");
+  assert.ok(num("fastRunStrikes") >= 3, "fast run needs a sustained series");
+  assert.ok(num("attachStrikes") >= 2, "one attached prop alone must never ban");
+}
+assert.match(server, /local fastRunCandidate = noClipStableOnFoot\s*and not \(fallVelocityObserved or descentVelocityInconclusive\)\s*and horizontalDistance \/ elapsed >= serverLaneState\.fastRunMinRate\s*and activeFor\(src, 'AntiReplicatedFastRun', now\)\s*and serverLaneState\.fastRunUnexplained\(current\.ped\)/);
+assert.match(server, /or descentNoClipCandidate or fastRunCandidate/, "a fast run spends a movement grant like every other movement candidate");
+assert.match(server, /if not granted and fastRunCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'fast-run',[\s\S]{0,400}ban\(src, 'AntiReplicatedFastRun'[\s\S]{0,300}elseif not granted and serverMovementStrikes\[src\] then\s*serverMovementStrikes\[src\]\['fast-run'\] = nil/,
+  "the fast-run series must reset on any sample that is not one");
+assert.match(server, /local recordCreator = enabled\('AntiSpawnIsolatedVehicles'\) or enabled\('AntiMonitorInjection'\)\s*or enabled\('AntiAttachToPlayer'\)/);
+assert.match(server, /Wait\(serverLaneState\.attachScanMs\)\s*local scanOk, scanError = pcall\(serverLaneState\.scanAttachedToPlayers, GetGameTimer\(\)\)/);
+assert.match(server, /if weaponSpoofActive and not \(judgedOk and spawnerBanned == true\) then\s*pcall\(WailsSessionSecurityPrivate\.judgeWeaponSpoof, src, mismatch, serverOnFoot, serverAlive\)/);
+assert.match(server, /if \(heldWeaponActive or weaponSpoofActive\)\s*and heldRecord\.connectionEpoch == WailsSessionSecurityPrivate\.connectionEpochs\[src\]/);
+for (const key of ["blink", "invisiblePos", "attachStruck"]) {
+  assert.match(server, new RegExp(`serverLaneState\\.${key}\\[src\\] = nil`), `${key} must be cleared when a player drops`);
+  assert.match(server, new RegExp(`serverLaneState\\.${key} = \\{\\}`), `${key} must be cleared on a policy revision`);
+}
+// The blink excuse reads the witness without spending it; the Teleport lane keeps the single use.
+{
+  const recent = server.slice(server.indexOf("function WailsSessionSecurityPrivate.clientMovementWitnessRecent(target, withinMs)"));
+  const body = recent.slice(0, recent.indexOf("\nend\n"));
+  assert.doesNotMatch(body, /spent|expiresAt = nil/, "the recency check must never consume a witness");
+  assert.match(server, /state\.resource = type\(originResource\) == 'string' and originResource:sub\(1, 128\) or nil\s*state\.recordedAt = now/);
+}
 
 const L = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(L);

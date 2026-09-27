@@ -1113,6 +1113,43 @@ else
         return stateOk and (resourceState == 'started' or resourceState == 'starting')
     end
 
+    -- A local trigger this wrapper blocks is reported when its sender cannot be legitimate: the
+    -- txAdmin monitor (menus inject TriggerEvent('esx_ambulancejob:revive') and friends there; txAdmin
+    -- itself only raises chat suggestions and its freecam hooks locally), or a resource that is not
+    -- running at all. Throttled per event.
+    local foreignTriggerReportedAt = {}
+    local function reportForeignLocalTrigger(eventName)
+        if not wailsRuntimeExportsReady or type(originalGetInvokingResource) ~= 'function' then return end
+        local invokingOk, invokingResource = originalPcall(originalGetInvokingResource)
+        if not invokingOk or originalType(invokingResource) ~= 'string'
+            or #invokingResource < 1 or #invokingResource > 64
+        then
+            return
+        end
+        if invokingResource == 'monitor' then
+            if originalStringSub(eventName, 1, 5) == 'chat:' or originalStringSub(eventName, 1, 8) == 'freecam:' then
+                return
+            end
+        else
+            local stateOk, invokingState = originalPcall(originalGetResourceState, invokingResource)
+            if not stateOk or invokingState == 'started' or invokingState == 'starting'
+                or invokingState == 'stopping'
+            then
+                return
+            end
+        end
+        local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+        local last = foreignTriggerReportedAt[eventName]
+        if last and now >= last and now - last < 5000 then return end
+        local tracked = 0
+        for _ in pairs(foreignTriggerReportedAt) do tracked = tracked + 1 end
+        if tracked >= 256 then foreignTriggerReportedAt = {} end
+        foreignTriggerReportedAt[eventName] = now
+        originalPcall(function()
+            originalExports.Wails:ReportInstalledForeignTrigger(eventName, invokingResource)
+        end)
+    end
+
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
         return function(...)
@@ -1128,6 +1165,7 @@ else
                 and not installedResourceCrossResourceLocalCallback(eventName)
                 and localEventDispatchActive[eventName] ~= true
             then
+                reportForeignLocalTrigger(eventName)
                 return
             end
             return callback(...)
@@ -1421,6 +1459,14 @@ local function vehicleStateDetail(vehicle, value)
     return { entityNetId = entityNetId, value = value }
 end
 
+local provenanceCheckedNatives = {
+    GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,
+    SetEntityCoords = true, SetEntityCoordsNoOffset = true, SetPedCoordsKeepVehicle = true,
+    SetPedIntoVehicle = true, TaskWarpPedIntoVehicle = true, StartPlayerTeleport = true,
+    SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
+    NetworkResurrectLocalPlayer = true,
+}
+
 local function observe(action, nativeName, target, detail)
     if not wailsRuntimeExportsReady then return end
     local now = GetGameTimer()
@@ -1470,14 +1516,19 @@ local function observe(action, nativeName, target, detail)
         end)
         return
     end
-    -- A weapon handed over by code with no frame of this resource's files (injected code) is
-    -- flagged; Wails refuses to attribute it while AntiCodeInjection is on.
+    -- An observation the server turns into a witness or an attribution, made by code with no frame
+    -- of this resource's files (injected code), is flagged; Wails refuses it while AntiCodeInjection
+    -- is on. The weapon gives are reported by the injection guard below; the rest are reported here,
+    -- after the throttle, so a script teleporting every frame does not walk its stack every frame.
     local unmanaged = nil
-    if (nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed')
-        and originalType(clientManagedCallerInfo) == 'function'
-    then
+    if provenanceCheckedNatives[nativeName] == true and originalType(clientManagedCallerInfo) == 'function' then
         local callerOk, caller = originalPcall(clientManagedCallerInfo)
         unmanaged = callerOk and originalType(caller) ~= 'table' or nil
+    end
+    if unmanaged == true and nativeName ~= 'GiveWeaponToPed' and nativeName ~= 'GiveDelayedWeaponToPed' then
+        pcall(function()
+            originalExports.Wails:ReportInstalledInjection(nativeName)
+        end)
     end
     pcall(function()
         originalExports.Wails:ObserveInstalledAction(nativeName, detail ~= nil and detail or target, unmanaged)

@@ -2070,6 +2070,46 @@ deployed/getestet.
   - **Waffen-Freigaben aus injiziertem Code:** `shared.lua` markiert `GiveWeaponToPed`/
     `GiveDelayedWeaponToPed` ohne verwalteten Aufrufer (`unmanaged`); `ObserveInstalledAction`
     verwirft sie, solange `AntiCodeInjection` an ist. Kein eigener Schalter.
+- **Macho-Menü-Lanes, Runde 4 (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, alle
+  fünf neuen Schalter aus; nie auf einem FXServer gelaufen).** Server-Godmode war schon da
+  (`Anti-Invincible V2`) und wurde nicht dupliziert.
+  - **`AntiBlinkTeleport`** (Server, 250-ms-Takt, `serverLaneState.sampleBlink`): Menüs warpen zum
+    Opfer, handeln und warpen innerhalb einer Sekunde zurück (Kick from Vehicle, Launch Player,
+    Steal/Delete Vehicle); die 1-s-Teleport-Lane sieht das nie. Sprung über der Speed-Hülle
+    (`max(25 m, Speed × Zeit × 1,5 + 15 m)`), dann Rücksprung auf ≤ 15 m an den Startpunkt in ≤ 6 s =
+    ein Blink, 2 in 120 s -> Ban. Entschuldigt nur lesend: offenes Server-`movement`-Fenster oder ein
+    kürzlich angekündigter Client-Movement-Witness (`clientMovementWitnessRecent`, verbraucht nichts,
+    damit die Teleport-Lane ihren Single-Use-Witness behält). Tote Peds und Positionen am Ursprung
+    setzen die Baseline zurück.
+  - **`AntiWeaponSpoof`** (Server, am Held-Weapon-Observer): 12+ Menüs hooken alle Waffen-Getter auf
+    `WEAPON_UNARMED`. Die Gegenrichtung des Held-Weapon-Abgleichs: Client meldet leere Hände, OneSync
+    zeigt dieselben 6 s lang eine Waffe -> Ban, auch wenn die Waffe attribuiert ist. Fallschirm und
+    `WEAPON_OBJECT` zählen nicht. Läuft nach dem `AntiWeaponSpawner`-Urteil, nie doppelt.
+  - **`AntiAttachToPlayer`** (Server, Scan alle 500 ms über die Creator-Records, nicht die Welt):
+    Entity, das Spieler A in den letzten 15 s erzeugt hat, noch A gehört und an den Ped von Spieler B
+    hängt (Cage, Objekt auf dem Kopf, Auto auf dem Spieler). Das Owner-Kriterium trennt es vom
+    Aufheben: wer etwas an sich attached, muss es besitzen. Fahrzeug -> sofort löschen + Ban;
+    Props/Peds -> Ban beim zweiten in 30 s, dann alle gelöscht.
+  - **`AntiReplicatedInvisible`** (Server, 1-s-Judge): `IsEntityVisible` ist repliziert. Unsichtbar und
+    zu Fuß in Bewegung (> 1,5 m/s) oder unsichtbar an einem anderen Spieler -> 5 s -> Ban. Stehen
+    (Charakter-Creator, Cutscene) zählt nicht. Staff-Noclip/txAdmin gehört in eine Bypass-Gruppe.
+  - **`AntiReplicatedFastRun`** (Server, `sampleMovement`): horizontale Rate ≥ 11,5 m/s zu Fuß
+    (über 7,1 × 1,49 der Sprint-Multiplikator-Obergrenze, unter der 15-m/s-SpeedHack-Decke), 4 Samples
+    in Folge -> Ban. Nie beim Fallen, Ragdoll, Attach oder wenn ein fahrendes Fahrzeug ≤ 20 m daneben
+    ist (auf dem Autodach stehen). Ein Sprint-Multiplikator allein (≤ 10,6 m/s) ist von Drogen-Scripts
+    nicht zu unterscheiden und bleibt bewusst unbeurteilt.
+  - **Injection-Lücken (unter `AntiCodeInjection`/`AntiMonitorInjection`, kein neuer Schalter):**
+    `shared.lua`s `observe()` prüft für die Witness-Natives (Teleport, `SetPlayerModel`, Heals) den
+    Aufrufer nach dem Throttle; injizierter Code meldet sich über `ReportInstalledInjection`, und
+    `ObserveInstalledAction` verwirft die Beobachtung (vorher prägte ein injiziertes `SetEntityCoords`
+    einen Movement-Witness, der den eigenen Teleport entschuldigte). Blockiert `guardedClientHandler`
+    einen lokalen Trigger eines Net-Events, meldet `ReportInstalledForeignTrigger` ihn, wenn der
+    Absender `monitor` ist (außer `chat:`/`freecam:`, die txAdmin selbst auslöst) oder eine Resource,
+    die gar nicht läuft. **Bekannte Grenze (gilt für alle Provenienz-Checks seit Runde 1):** ein
+    Tail-Call `return Native(...)` löscht den Frame der Resource; steht im ganzen Stack sonst kein
+    Resource-Frame (Handler/Thread, der nur daraus besteht), wirkt legitimer Code wie injizierter.
+    0 Treffer in 333 ESX/QBCore/txAdmin-Dateien, deshalb nicht aufgeweicht (ein „Tail-Call = unbekannt“
+    wäre für jedes gegen Wails geschriebene Menü eine triviale Umgehung).
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

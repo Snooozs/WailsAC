@@ -37,10 +37,17 @@ assert.doesNotMatch(
   /reportAndBanPlayer|banPlayer\(|\bban\(|Wails\.BanPlayer|DropPlayer/,
   "the held weapon observer only reports a contradiction; the verdict, and the only ban, belong to the judge",
 );
+const spoofStart = heldClaim.indexOf("WailsSessionSecurityPrivate.weaponSpoofIgnoredHeld = {");
+assert.ok(spoofStart > judgeStart, "the empty-hands verdict follows the held weapon judge");
 assert.equal(
-  (codeOnly(heldClaim.slice(judgeStart)).match(/reportAndBanPlayer\(/g) ?? []).length,
+  (codeOnly(heldClaim.slice(judgeStart, spoofStart)).match(/reportAndBanPlayer\(/g) ?? []).length,
   1,
   "the held weapon judge must have exactly one ban, after every skip condition",
+);
+assert.equal(
+  (codeOnly(heldClaim.slice(spoofStart)).match(/reportAndBanPlayer\(/g) ?? []).length,
+  1,
+  "the empty-hands verdict must have exactly one ban, after every skip condition",
 );
 
 // Source relations, so a weapon handover can never again be throttled per native without regard to

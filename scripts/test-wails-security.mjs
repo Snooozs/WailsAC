@@ -952,11 +952,17 @@ assert.doesNotMatch(gameplayBypassHelper, /ownerId|Member|isAdmin|state\[/);
 assert.doesNotMatch(antiTamperReportBlock, /hasGameplayBypass/);
 assert.equal(
   (server.match(/hasGameplayBypass\(/g) ?? []).length,
-  11,
+  12,
   "exemption checks must stay confined to the helper, moderation notifier, admission policy, two "
     + "report lanes, the legacy gameplay suite, the read-only console diagnostic, the weapon "
-    + "inventory arbitration (at report time and again when its deferred decision falls due) and "
-    + "the held-weapon verdict",
+    + "inventory arbitration (at report time and again when its deferred decision falls due), "
+    + "the held-weapon verdict and the empty-hands (weapon spoof) verdict",
+);
+// The weapon spoof verdict names its own detection, so a group scoped to AntiWeaponSpawner does not
+// exempt a spoofed empty-hands claim and vice versa.
+assert.match(
+  server,
+  /P\.hasGameplayBypass\(src, 'AntiWeaponSpoof'\) or P\.hasClientReportActionWindow\(src, 'AntiWeaponSpoof'\)/,
 );
 // Every enforcement site must carry the detection type in, or a group scoped to one detection
 // silences all of them. The two report lanes are pinned by the ordering assertions above; this
@@ -9801,7 +9807,7 @@ assert.doesNotMatch(
 );
 const serverMovementMirror = blockBetween(
   server,
-  "if sampleMovement\n                            and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive\n                                or descentNoClipActive)\n                        then",
+  "if sampleMovement\n                            and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive\n                                or descentNoClipActive or activeFor(src, 'AntiReplicatedFastRun', now))\n                        then",
   "local function foreignPlayerPed(sender, networkId)",
 );
 // AntiNoClipDescent judges only the inconclusive descent (an observed fall velocity is gravity), on
@@ -17580,7 +17586,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 119, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 124, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
