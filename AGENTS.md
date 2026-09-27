@@ -1563,7 +1563,14 @@ deployed/getestet.
   darf nach wie vor weder `grantPlayerAction`, `recordInstalledPersistentState` noch
   `recordInstalledEntityIntent` aufrufen. Für die Kategorie `movement` hinterlegt er zusätzlich
   einen **Client-Movement-Witness**: einmalig verbrauchbar, 5s TTL, maximal 4 pro 60s pro Spieler,
-  an Connection-Epoch und lebenden Installer-Marker gebunden. Verbrauchen darf ihn ausschließlich
+  an Connection-Epoch und lebenden Installer-Marker gebunden. **Seit 2026-09-27 an sein Ziel
+  gebunden:** jede Movement-Native meldet, wohin sie den Spieler setzt (Koordinaten bzw. Fahrzeug-
+  position), ohne Ziel gibt es keinen Witness, und er entschuldigt nur einen Sprung, der horizontal
+  ≤ `clientMovementWitnessRadius` (12 m) von einem der letzten acht angekündigten Ziele landet (Höhe
+  bewusst frei: Teleport-Scripts setzen z=1000 und suchen dann den Boden). Ein Fehlschlag verbraucht
+  ihn nicht. Dieselbe Bindung gilt für die nur lesenden Nutzer (Blink, langsames Noclip). Außerdem wird
+  jede Beobachtung verworfen, deren Herkunft die Stack-Prüfung nicht erklärt, **unabhängig vom
+  Schalter** `AntiCodeInjection` (das verweigert nur eine Ausnahme, es bannt nichts). Verbrauchen darf ihn ausschließlich
   die serverseitige OneSync-**Teleport**-Lane; SpeedHack und NoClip behalten den Server-Grant als
   einzige Autorität, und ein verbrauchter Witness löscht keinen bereits gesetzten Strike (Zwei-Hop
   bleibt erkennbar). Grund: client-seitige Framework-Teleports (Spawn, Job-Marker, Interior) haben
@@ -2105,7 +2112,7 @@ deployed/getestet.
     Schwerkraft; die NoClip-Regel löscht ihre Vertikal-Strikes weiterhin bei jedem Abstieg.
   - **Waffen-Freigaben aus injiziertem Code:** `shared.lua` markiert `GiveWeaponToPed`/
     `GiveDelayedWeaponToPed` ohne verwalteten Aufrufer (`unmanaged`); `ObserveInstalledAction`
-    verwirft sie, solange `AntiCodeInjection` an ist. Kein eigener Schalter.
+    verwirft sie (seit 2026-09-27 immer, nicht mehr nur bei eingeschaltetem `AntiCodeInjection`).
 - **Macho-Menü-Lanes, Runde 4 (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, alle
   fünf neuen Schalter aus; nie auf einem FXServer gelaufen).** Server-Godmode war schon da
   (`Anti-Invincible V2`) und wurde nicht dupliziert.
@@ -2241,6 +2248,20 @@ deployed/getestet.
     deren Frames. Code in Machos isolierter Runtime (`MachoIsolatedInject`) und Hooks unterhalb von Lua
     sieht keine Stack-Prüfung. Fehlalarm-Risiko: Code, der per `load()` ohne Chunk-Namen oder aus nicht
     deklarierten Dateien läuft.
+  - **Slot-Wächter (`slotWatch`, ersetzt die drei 2026-09-22 gebauten, nie eingeschalteten
+    Scheduler-/Citizen-Stufen samt `ReportInstalledSchedulerTamper`).** Am Ende von `shared.lua`, nach
+    allen eigenen Wrappern, wird ein Satz globaler Slots festgehalten: `print` und die Lua-Grundfunktionen,
+    die FiveM-Event-/Thread-/NUI-Globals, jedes Funktionsmitglied von `Citizen`, `debug`, `string`,
+    `table`, `math`, `coroutine`, `os`, `io`, `utf8`, `json`, `msgpack`, alle bewachten Natives und die
+    Getter, die Menüs fälschen (Waffe, Health, Coords, Kamera…; per `rawset` in `_G` gepinnt, weil Natives
+    sonst lazy über die Metatable kommen). Die bestehende Sekunden-Schleife vergleicht sie; ändert sich ein
+    Slot, beurteilt `provenance.judgeFunction` die **ersetzende Funktion** über ihren eigenen Chunk wie
+    einen Stack-Frame (`foreign`/`forged-file`/`forged-line`/`forged-function`). Ein Wrapper aus einer
+    deklarierten Datei der Resource oder einer eingebundenen Resource (ox_lib ersetzt `require`) ist
+    legitim; eine native Ersatzfunktion (`print = Citizen.Trace`) hat keinen Chunk und wird nicht
+    beurteilt. Meldung über `ReportInstalledGlobalHook` unter `AntiCodeInjection` (schaltbar, nicht mehr
+    `AntiCheatTamper`), einmal pro Slot. Läuft auch in `monitor`. Grenze: ein Hook, der vor der nächsten
+    Sekunde wieder zurückgesetzt wird, und `MachoHookNative` unterhalb von Lua bleiben unsichtbar.
 - **`AntiSlowNoClip` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, aus; nie auf einem
   FXServer gelaufen).** Die Rate-Lanes (`NoClip` horizontal ab 12 m/s, vertikal ab 8 m/s,
   `AntiReplicatedFastRun` ab 9,5 m/s) sehen langsames Noclip nicht. Diese Lane urteilt im

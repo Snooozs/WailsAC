@@ -321,6 +321,10 @@ local WailsSessionSecurityPrivate = {
     clientMovementWitnessTtlMs = 5000,
     clientMovementWitnessBudget = 4,
     clientMovementWitnessWindowMs = 60000,
+    -- A witness excuses only a jump that lands where the script sent the player. Horizontal only:
+    -- teleport scripts set z=1000 and then search for the ground, and the client throttles repeats.
+    clientMovementWitnessRadius = 12.0,
+    clientMovementWitnessDestinations = 8,
     -- Client-observed appearance witnesses. Same construction and the same reasoning as the
     -- movement witness above, for the same structural reason: `SetPlayerModel` is a client-only
     -- native, so the server-side wrapper in shared.lua can never see it and no `appearance` action
@@ -1872,9 +1876,23 @@ end
 -- bounded, single-use suppression credit for the server's own Teleport lane. It intentionally does
 -- not touch actionGrants, clientReportActionWindows, persistent states or entity intents, so it can
 -- never widen any other detection, and it is never pushed back to the client.
-function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource)
+-- The destination the observed native sent the player to ({x, y, z}), validated here again.
+function WailsSessionSecurityPrivate.movementWitnessDestination(detail)
+    if type(detail) ~= 'table' then return nil end
+    local x, y, z = tonumber(detail.x), tonumber(detail.y), tonumber(detail.z)
+    for _, value in ipairs({ x, y, z }) do
+        if not value or value ~= value or value < -50000 or value > 50000 then return nil end
+    end
+    return { x = x, y = y, z = z }
+end
+function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource, detail)
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
     if epoch == nil then return false end
+    local destination = WailsSessionSecurityPrivate.movementWitnessDestination(detail)
+    if not destination then
+        logPlayerDev(target, 'movement witness refused: no valid destination')
+        return false
+    end
     local now = GetGameTimer()
     local state = WailsSessionSecurityPrivate.clientMovementWitnesses[target]
     if type(state) ~= 'table' or state.connectionEpoch ~= epoch
@@ -1890,17 +1908,42 @@ function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originR
         % WailsSessionSecurityPrivate.timerModulus
     state.resource = type(originResource) == 'string' and originResource:sub(1, 128) or nil
     state.recordedAt = now
+    destination.at = now
+    local destinations = state.destinations or {}
+    destinations[#destinations + 1] = destination
+    while #destinations > WailsSessionSecurityPrivate.clientMovementWitnessDestinations do
+        table.remove(destinations, 1)
+    end
+    state.destinations = destinations
     return true
+end
+-- Did the player land within the radius of a destination announced in the last withinMs.
+function WailsSessionSecurityPrivate.movementWitnessCovers(state, position, withinMs)
+    local P = WailsSessionSecurityPrivate
+    if type(state.destinations) ~= 'table' or position == nil then return false, nil end
+    local x, y = tonumber(position.x), tonumber(position.y)
+    if not x or not y then return false, nil end
+    local now, nearest = GetGameTimer(), nil
+    for _, destination in ipairs(state.destinations) do
+        if P.timerElapsed(now, destination.at) <= withinMs then
+            local dx, dy = destination.x - x, destination.y - y
+            local distance = math.sqrt(dx * dx + dy * dy)
+            if distance <= P.clientMovementWitnessRadius then return true, distance end
+            if not nearest or distance < nearest then nearest = distance end
+        end
+    end
+    return false, nearest
 end
 -- AntiBlinkTeleport only: was a movement witness announced recently. Read-only on purpose. A blink
 -- is two hops, and consuming the single-use witness here would take it away from the Teleport lane
 -- that judges the same hop on its own one-second sample.
-function WailsSessionSecurityPrivate.clientMovementWitnessRecent(target, withinMs)
+function WailsSessionSecurityPrivate.clientMovementWitnessRecent(target, withinMs, position)
     local P = WailsSessionSecurityPrivate
     local state = P.clientMovementWitnesses[target]
     if type(state) ~= 'table' or state.connectionEpoch ~= P.connectionEpochs[target]
         or type(state.recordedAt) ~= 'number'
         or P.timerElapsed(GetGameTimer(), state.recordedAt) > withinMs
+        or not P.movementWitnessCovers(state, position, withinMs)
     then
         return false
     end
@@ -1933,7 +1976,7 @@ function WailsSessionSecurityPrivate.clientSprintWitnessRecent(target, withinMs)
 end
 -- Single-use. Consuming outside the TTL, across a reconnect, past the budget, or after the
 -- observing resource stopped being an installed integration resource all fail closed.
-function WailsSessionSecurityPrivate.consumeClientMovementWitness(target)
+function WailsSessionSecurityPrivate.consumeClientMovementWitness(target, position)
     -- Five distinct reasons can refuse a witness and the caller only ever saw "false", so a
     -- legitimate scripted teleport that got banned looked identical to one that never announced
     -- itself at all. Name the reason: this is the difference between "your resource is not
@@ -1975,6 +2018,14 @@ function WailsSessionSecurityPrivate.consumeClientMovementWitness(target)
             WailsSessionSecurityPrivate.clientMovementWitnessBudget,
             WailsSessionSecurityPrivate.clientMovementWitnessWindowMs
         ))
+    end
+    -- Not spent on a miss: the witness still covers the jump to its own destination.
+    local covered, nearest = WailsSessionSecurityPrivate.movementWitnessCovers(
+        state, position, WailsSessionSecurityPrivate.clientMovementWitnessTtlMs
+    )
+    if not covered then
+        return refuse(nearest and ('landed %.0fm from the announced destination'):format(nearest)
+            or 'no announced destination')
     end
     state.spent = state.spent + 1
     state.expiresAt = nil
@@ -12351,7 +12402,7 @@ AddEventHandler('wails:installedActionObservation', function(
     -- Client-side framework teleports have no server-side native call to observe, so without this
     -- the sampler adjudicated every one of them as an ungranted displacement.
     if action == 'movement' then
-        WailsSessionSecurityPrivate.recordClientMovementWitness(src, originResource)
+        WailsSessionSecurityPrivate.recordClientMovementWitness(src, originResource, detail)
     elseif nativeName == 'SetRunSprintMultiplierForPlayer' or nativeName == 'SetSwimMultiplierForPlayer'
         or nativeName == 'SetPedMoveRateOverride'
     then
@@ -19152,7 +19203,7 @@ end)
             -- Read-only excuses: the server grant window and a recent client witness. A scripted
             -- round trip (enter and leave a shell within seconds) announces both of its hops.
             local excused = P.hasClientReportActionWindow(src, 'AntiBlinkTeleport')
-                or P.clientMovementWitnessRecent(src, lane.blinkWindowMs)
+                or P.clientMovementWitnessRecent(src, lane.blinkWindowMs, pos)
             if out and #(pos - out.from) <= lane.blinkReturnRadius then
                 state.out = nil
                 if out.excused or excused then
@@ -19810,7 +19861,7 @@ end)
                                             attachedOk = carOk
                                         end
                                         if attachedOk and attachedTo == 0
-                                            and not WailsSessionSecurityPrivate.consumeClientMovementWitness(src)
+                                            and not WailsSessionSecurityPrivate.consumeClientMovementWitness(src, current.position)
                                         then
                                             local threshold = Wails.RuntimeSettings.TeleportDetectionThreshold or 2
                                             local confirmed, count = strikeState(serverMovementStrikes, src, 'teleport', threshold, 8000)
@@ -19979,7 +20030,7 @@ end)
                                     slowNoClipSignal = serverLaneState.slowNoClipSignal(current.ped)
                                     if slowNoClipSignal and (not serverLaneState.fastRunUnexplained(current.ped)
                                         or WailsSessionSecurityPrivate.clientMovementWitnessRecent(
-                                            src, serverLaneState.slowNoClipWitnessMs
+                                            src, serverLaneState.slowNoClipWitnessMs, current.position
                                         ))
                                     then
                                         slowNoClipSignal = nil
@@ -20004,7 +20055,7 @@ end)
                                     -- witness suppresses this one adjudication and deliberately
                                     -- does not erase an already recorded strike: the two-hop
                                     -- pattern stays detectable across a single forged witness.
-                                    if not WailsSessionSecurityPrivate.consumeClientMovementWitness(src) then
+                                    if not WailsSessionSecurityPrivate.consumeClientMovementWitness(src, current.position) then
                                         local threshold = Wails.RuntimeSettings.TeleportDetectionThreshold or 2
                                         local confirmed = strikeState(serverMovementStrikes, src, 'teleport', threshold, 8000)
                                         if confirmed then

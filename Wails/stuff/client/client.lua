@@ -9460,14 +9460,23 @@ if Trusted.registerInstalledActionExport then
         then
             return false
         end
-        -- shared.lua flags a call made by injected code (no frame of the resource's own files).
+        -- shared.lua flags a call its provenance walk cannot account for (injected or forged).
         -- A weapon give would otherwise mint an attribution for the menu's weapon, a teleport a
-        -- movement witness that excuses it, a model or health change the matching witness; tied
-        -- to AntiCodeInjection, whose switch already accepts the chunk-name false-positive risk.
-        if unmanaged == true and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true
-            and Trusted.type(trustedIsEnabled) == 'function' and trustedIsEnabled('AntiCodeInjection')
-        then
+        -- movement witness that excuses it, a model or health change the matching witness. Refused
+        -- whether or not AntiCodeInjection is on: this only withholds an exemption, it bans nothing.
+        if unmanaged == true and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then
             return false
+        end
+        -- A movement witness is bound to where the script sent the player; without one it is none.
+        if action == 'movement' then
+            if Trusted.type(detail) ~= 'table' then return false end
+            local x, y, z = Trusted.tonumber(detail.x), Trusted.tonumber(detail.y), Trusted.tonumber(detail.z)
+            if not x or not y or not z or x ~= x or y ~= y or z ~= z
+                or Trusted.math.abs(x) > 50000 or Trusted.math.abs(y) > 50000 or Trusted.math.abs(z) > 50000
+            then
+                return false
+            end
+            detail = { x = x, y = y, z = z }
         end
         local markerOk, marker = Trusted.pcall(
             protectedDynamicFunctions.GetResourceMetadata,
@@ -9526,65 +9535,6 @@ if Trusted.registerInstalledActionExport then
                     )
                 end
             end
-        end
-        return true
-    end)
-
-    -- Counterpart to the three anti-executor Citizen watch tiers in shared.lua
-    -- (SCHEDULER_HOOK_GUARD_ENABLED / CITIZEN_INTERNALS_GUARD_ENABLED /
-    -- CITIZEN_WRAPPED_API_GUARD_ENABLED, each default off until a controlled FXServer test clears
-    -- that specific tier - see that file for the full per-tier false-positive trade-off this was
-    -- explicitly authorized against under AGENTS.md Regel Nr. 2). shared.lua already requires 3
-    -- consecutive confirming samples per watched slot before it ever calls this, so the bucket
-    -- ceiling here only needs to absorb that natural cadence (confirmation resets after every
-    -- report), not act as the primary confirmation gate.
-    Trusted.InstalledSchedulerTamperNativeNames = {
-        -- Tier "scheduler"
-        CreateThread = true, CreateThreadNow = true,
-        -- Tier A: the Citizen table object itself, plus internal native-dispatch/marshalling
-        -- primitives
-        Citizen = true,
-        InvokeNative = true, InvokeNative2 = true, SubmitBoundaryStart = true, SubmitBoundaryEnd = true,
-        CanonicalizeRef = true, GetFunctionReference = true, InvokeFunctionReference = true,
-        DuplicateFunctionReference = true, DeleteFunctionReference = true, Graph = true,
-        PointerValueFloat = true, PointerValueFloatInitialized = true, PointerValueInt = true,
-        PointerValueIntInitialized = true, PointerValueVector = true, ResultAsFloat = true,
-        ResultAsInteger = true, ResultAsLong = true, ResultAsObject2 = true, ResultAsString = true,
-        ResultAsVector = true, ReturnResultAnyway = true,
-        -- Tier B: occasionally-wrapped scheduling/logging API
-        Wait = true, Await = true, SetTimeout = true, ClearTimeout = true, Trace = true,
-    }
-    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledSchedulerTamper', function(nativeName)
-        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
-        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
-            or Trusted.type(nativeName) ~= 'string'
-            or Trusted.InstalledSchedulerTamperNativeNames[nativeName] ~= true
-        then
-            return false
-        end
-        local markerOk, marker = Trusted.pcall(
-            protectedDynamicFunctions.GetResourceMetadata,
-            invokingResource,
-            'wails_shared_integration',
-            0
-        )
-        if not markerOk or marker ~= '6' and not (marker == 'guard' and invokingResource == 'monitor') then
-            return false
-        end
-        local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
-        if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
-
-        local now = privatePinnedNative('GetGameTimer')()
-        local bucket = trustedSessionState.installedSchedulerTamperBuckets[invokingResource]
-        if not bucket or (now - bucket.startedAt) % 4294967296 > 10000 then
-            bucket = { startedAt = now, count = 0 }
-            trustedSessionState.installedSchedulerTamperBuckets[invokingResource] = bucket
-        end
-        bucket.count = bucket.count + 1
-        if bucket.count > 16 then return false end
-
-        if reportTamper then
-            reportTamper('installed-scheduler-hook', invokingResource .. ':' .. nativeName)
         end
         return true
     end)
@@ -15606,6 +15556,32 @@ end)
         return Trusted.reportFromInstalledExport('ReportInstalledThreadInjection', 'AntiThreadInjection', Trusted.string.format(
             reason,
             kind,
+            invokingResource
+        ))
+    end)
+
+    -- AntiCodeInjection, global slot watch. shared.lua reports a watched global (a native, print,
+    -- a Citizen/debug/stdlib member) replaced by a function its provenance walk cannot account for.
+    -- Its own wrappers and the resource's declared files never are. monitor may report it too.
+    Trusted.InstalledHookFindings = {
+        injected = 'Injected code replaced %s inside resource %s',
+        ['forged-file'] = 'Code under a chunk name the manifest does not declare replaced %s inside resource %s',
+        ['forged-line'] = 'Code claiming a line past the end of its file replaced %s inside resource %s',
+        ['forged-function'] = 'Code claiming a function its file does not define replaced %s inside resource %s',
+    }
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledGlobalHook', function(slotName, finding)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or Trusted.type(slotName) ~= 'string' or #slotName < 1 or #slotName > 64
+            or Trusted.string.find(slotName, '^[%a_][%w_]*%.?[%w_]*$') == nil
+            or Trusted.type(finding) ~= 'string' or Trusted.InstalledHookFindings[finding] == nil
+        then
+            return false
+        end
+        if not Trusted.admitInstalledInjectionReport(invokingResource, true) then return false end
+        return Trusted.reportFromInstalledExport('ReportInstalledGlobalHook', 'AntiCodeInjection', Trusted.string.format(
+            Trusted.InstalledHookFindings[finding],
+            slotName,
             invokingResource
         ))
     end)

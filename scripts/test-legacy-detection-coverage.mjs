@@ -732,7 +732,17 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   assert.match(clientObserve, /unmanaged = callerOk and finding ~= nil or nil/);
   assert.match(clientObserve, /if unmanaged and nativeName == 'SetPedMoveRateOverride' then\s*pcall\(function\(\)\s*originalExports\.Wails:ReportInstalledInjection\(nativeName, nil, finding\)/);
   const observeExport = client.slice(client.indexOf("'ObserveInstalledAction', function(nativeName, detail, unmanaged)"));
-  assert.match(observeExport.slice(0, 2400), /if unmanaged == true and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true\s*and Trusted\.type\(trustedIsEnabled\) == 'function' and trustedIsEnabled\('AntiCodeInjection'\)\s*then\s*return false/);
+  // Refused whether or not AntiCodeInjection is on: withholding an exemption bans nothing.
+  assert.match(observeExport.slice(0, 2400), /if unmanaged == true and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true then\s*return false\s*end/);
+  assert.doesNotMatch(observeExport.slice(0, 2400), /trustedIsEnabled\('AntiCodeInjection'\)/);
+  // A movement witness carries the destination the native sent the player to, or there is none.
+  assert.match(observeExport.slice(0, 3200), /if action == 'movement' then\s*if Trusted\.type\(detail\) ~= 'table' then return false end/);
+  for (const hook of ["installHook('SetPedCoordsKeepVehicle', 'movement', playerPedTarget, coordinateDestination)",
+    "installHook(nativeName, 'movement', playerPedTarget, vehicleDestination)",
+    "installHook(nativeName, 'movement', movedPlayerTarget, coordinateDestination)",
+    "installHook('StartPlayerTeleport', 'movement', playerTarget, coordinateDestination)"]) {
+    assert.ok(sharedLua.includes(hook), `${hook} must report its destination`);
+  }
 }
 {
   for (const exportName of ["'IsInstalledEventIgnored'", "'RegisterInstalledEventBridge'", "'ObserveInstalledAction'"]) {
@@ -740,8 +750,14 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     assert.match(exportBody, /if not markerOk or marker ~= '6' then return false end/, `${exportName} must require marker 6`);
     assert.doesNotMatch(exportBody.slice(0, exportBody.indexOf("marker ~= '6'") + 40), /'guard'/, `${exportName} must not accept the guard marker`);
   }
-  const scheduler = client.slice(client.indexOf("'ReportInstalledSchedulerTamper', function(nativeName)")).slice(0, 1400);
-  assert.match(scheduler, /if not markerOk or marker ~= '6' and not \(marker == 'guard' and invokingResource == 'monitor'\) then/);
+  // The old scheduler/Citizen tiers (off since 2026-09-22, reporting as unswitchable AntiCheatTamper)
+  // are replaced by the global slot watch, which reports under AntiCodeInjection.
+  assert.doesNotMatch(client, /ReportInstalledSchedulerTamper|InstalledSchedulerTamperNativeNames|installed-scheduler-hook/);
+  assert.doesNotMatch(sharedLua, /SCHEDULER_HOOK_GUARD_ENABLED|CITIZEN_INTERNALS_GUARD_ENABLED|CITIZEN_WRAPPED_API_GUARD_ENABLED|ReportInstalledSchedulerTamper/);
+  const hookExport = client.slice(client.indexOf("'ReportInstalledGlobalHook', function(slotName, finding)")).slice(0, 1400);
+  assert.match(hookExport, /Trusted\.InstalledHookFindings\[finding\] == nil/);
+  assert.match(hookExport, /if not Trusted\.admitInstalledInjectionReport\(invokingResource, true\) then return false end/);
+  assert.match(hookExport, /'ReportInstalledGlobalHook', 'AntiCodeInjection'/);
   const probe = client.slice(client.indexOf("internalAddEventHandler('__cfx_internal:wails:installed-runtime-probe'")).slice(0, 1200);
   assert.match(probe, /if not markerOk or marker ~= '6' and not \(marker == 'guard' and invokingResource == 'monitor'\)/);
   assert.match(sharedLua, /'wails_shared_integration',\s*0\s*\)\s*if not markerOk or marker ~= '6' then return false end/,
@@ -796,10 +812,16 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   const ownScan = client.slice(client.indexOf("if enabled('AntiExecutorApi') then")).slice(0, 1400);
   assert.match(ownScan, /Trusted\.pcall\(Trusted\.rawget, globalEnvironment, apiName\)/);
   assert.match(ownScan, /\(now - state\.executorApiScanAt\) % 4294967296 >= 5000/);
-  // The thread wrappers are what the scheduler watcher expects in the slots, so enabling that tier
-  // later cannot flag Wails' own wrapper.
-  assert.match(sharedLua, /watchGlobal\('CreateThread', executorGuard\.createThread or originalCreateThread,/);
-  assert.match(sharedLua, /watchGlobal\('CreateThread', executorGuard\.citizenCreateThread or originalCitizenCreateThread,/);
+  // The slot watch snapshots after every wrapper of this file, so Wails' own wrappers are the
+  // baseline, and it covers print, Citizen, debug and the stdlib members plus the natives.
+  const slotWatchBlock = sharedLua.slice(sharedLua.indexOf('local slotWatch = {'), sharedLua.indexOf('local wailsAliveHeartbeat'));
+  assert.ok(sharedLua.indexOf('local slotWatch = {') > sharedLua.indexOf("executorGuard.createThread = executorGuard.wrap('CreateThread'"));
+  assert.ok(sharedLua.indexOf('local slotWatch = {') > sharedLua.indexOf('Citizen.InvokeNative = guardedInvokeNative'));
+  for (const slot of ["'print'", "'Citizen', 'debug', 'string', 'table', 'math', 'coroutine'", "'GetCurrentPedWeapon'", "'GetEntityHealth'"]) {
+    assert.ok(slotWatchBlock.includes(slot), `slot watch must cover ${slot}`);
+  }
+  assert.match(slotWatchBlock, /for nativeName in pairs\(injectionGuardNatives\) do/);
+  assert.match(sharedLua, /tick % 5 == 0 then executorGuard\.scan\(executorGuard\.resourceGlobals, 'global'\) end\s*slotWatch\.check\(\)/);
   assert.match(sharedLua, /originalCitizenWrappedApi\.SetTimeout = executorGuard\.citizenSetTimeout/);
   // Never CreateThreadNow: the Cfx scheduler dispatches every event through it.
   assert.doesNotMatch(sharedLua, /executorGuard\.wrap\('CreateThreadNow'/);
@@ -889,7 +911,7 @@ assert.match(server, /AntiFrozenNoClip = \{ movement = true \}/);
 // A weapon handed over by injected code must not mint an attribution while AntiCodeInjection is on.
 {
   const observe = client.slice(client.indexOf("'ObserveInstalledAction', function(nativeName, detail, unmanaged)")).slice(0, 1600);
-  assert.match(observe, /unmanaged == true and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true\s*and Trusted\.type\(trustedIsEnabled\) == 'function' and trustedIsEnabled\('AntiCodeInjection'\)\s*then\s*return false/);
+  assert.match(observe, /unmanaged == true and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true then\s*return false/);
   assert.match(client, /Trusted\.ProvenanceCheckedObservationNatives = \{\s*GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,/);
   assert.match(sharedLua, /originalExports\.Wails:ObserveInstalledAction\(nativeName, detail ~= nil and detail or target, unmanaged\)/);
 }

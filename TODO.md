@@ -346,6 +346,11 @@
       einem Artifact-Update installiert Wails neu. (4) hexmenu laden und ein paar Features nutzen: Reports
       aus `monitor`? Welchen Chunk-Namen setzt Macho (`?[` erwartet)? (5) Upgrade eines bestehenden
       Servers: Blöcke ohne `dependency 'Wails'` neu geschrieben, einmaliger Neustart, danach Admission ok.
+      (6) Teleport mit Ziel-Bindung: ESX/QBCore-Spawn-Selector, Job-Marker, Interiors, Garagen mit Auto,
+      Waypoint-TP-Scripts mit Bodensuche, `SetPedIntoVehicle`: kein Teleport-Strike; Dev-Log zeigt
+      „movement witness consumed“. Fehlt das, zeigt „landed Xm from the announced destination“ warum.
+      (7) Slot-Wächter: ein Join und 10 Minuten Spiel ohne `ReportInstalledGlobalHook`-Report; hexmenu
+      laden (`setWeapon` ersetzt die Waffen-Getter in der Ziel-Resource) -> Report.
 - [ ] **hexmenu-Lanes live verifizieren (Stand 2026-09-27).** (1) `AntiAttachToPlayer`: hexmenu
       „Attach Vehicle“ (BMX) auf einen zweiten Spieler -> Ban des Täters, nicht des Opfers? Wie lange
       nach `entityCreating` hängt das Fahrzeug schon am Ped (reichen 2 s)? Gegentest: Bike-Carry-Script.

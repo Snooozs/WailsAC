@@ -9851,7 +9851,7 @@ assert.doesNotMatch(
 // The bounded client movement witness may suppress one Teleport adjudication, and nothing else.
 assert.match(
   serverMovementMirror,
-  /if not WailsSessionSecurityPrivate\.consumeClientMovementWitness\(src\) then\s*local threshold = Wails\.RuntimeSettings\.TeleportDetectionThreshold or 2\s*local confirmed = strikeState\(serverMovementStrikes, src, 'teleport', threshold, 8000\)/,
+  /if not WailsSessionSecurityPrivate\.consumeClientMovementWitness\(src, current\.position\) then\s*local threshold = Wails\.RuntimeSettings\.TeleportDetectionThreshold or 2\s*local confirmed = strikeState\(serverMovementStrikes, src, 'teleport', threshold, 8000\)/,
   "the client movement witness may only gate the Teleport strike, never the ban call directly",
 );
 // Two Teleport lanes (on foot, and with/out of a vehicle) may spend it; every use must feed the
@@ -9871,7 +9871,7 @@ assert.doesNotMatch(
 );
 const clientMovementWitnessRecorder = blockBetween(
   server,
-  "function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource)",
+  "function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originResource, detail)",
   "function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)",
 );
 assert.match(clientMovementWitnessRecorder, /if epoch == nil then return false end/);
@@ -9882,7 +9882,7 @@ assert.doesNotMatch(
   /grantPlayerAction\(|recordInstalledPersistentState\(|recordInstalledEntityIntent\(|pushActionGrant\(|clientReportActionWindows/,
   "a client observation must never widen anything beyond the single Teleport suppression credit",
 );
-assert.match(clientMovementWitnessRecorder, /function WailsSessionSecurityPrivate\.consumeClientMovementWitness\(target\)/);
+assert.match(clientMovementWitnessRecorder, /function WailsSessionSecurityPrivate\.consumeClientMovementWitness\(target, position\)/);
 assert.match(
   clientMovementWitnessRecorder,
   /state\.spent >= WailsSessionSecurityPrivate\.clientMovementWitnessBudget[\s\S]*?return refuse\(/,
@@ -12980,7 +12980,7 @@ assert.doesNotMatch(publicInstalledObservation, /grantPlayerAction\(|recordInsta
 // this an exhaustive list rather than a list of the branches someone remembered to pin.
 assert.match(
   publicInstalledObservation,
-  /if action == 'movement' then\s*WailsSessionSecurityPrivate\.recordClientMovementWitness\(src, originResource\)/,
+  /if action == 'movement' then\s*WailsSessionSecurityPrivate\.recordClientMovementWitness\(src, originResource, detail\)/,
 );
 assert.match(
   publicInstalledObservation,

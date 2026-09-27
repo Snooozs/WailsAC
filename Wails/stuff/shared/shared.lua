@@ -578,6 +578,8 @@ local clientManagedCallerInfo = nil
 -- Set by the client branch below: the full-stack provenance check used by the injection and thread
 -- guards at the end (AntiCodeInjection / AntiThreadInjection).
 local clientCallerProvenance = nil
+-- Set by the client branch below: judges the function that replaced a watched global slot.
+local clientFunctionProvenance = nil
 -- Set by the injection guard at the end; called by the client TriggerServerEvent wrappers.
 local reportInjectedServerEvent = nil
 
@@ -1323,6 +1325,30 @@ else
     end
     clientCallerProvenance = provenance.check
 
+    -- Who replaced a global slot: the replacing function's own chunk, judged like a stack frame.
+    -- A native function (C) carries no chunk and is not judged: `print = Citizen.Trace` is legal.
+    function provenance.judgeFunction(fn)
+        local getInfo = provenance.getInfo
+        if originalType(getInfo) ~= 'function' or originalType(fn) ~= 'function' then return nil end
+        local info = getInfo(fn, 'S')
+        if originalType(info) ~= 'table' or (info.what ~= 'Lua' and info.what ~= 'main') then return nil end
+        local class, resourceName, path = provenance.classify(info.source)
+        if class == 'foreign' then return 'injected' end
+        if class == 'forged-file' then return class end
+        if resourceName then
+            local lineDefined = provenance.toNumber(info.linedefined) or -1
+            local entry = provenance.file(resourceName, path)
+            if entry and lineDefined >= 1 then
+                if lineDefined > entry.count then return 'forged-line' end
+                if not originalStringFind(entry.lines[lineDefined], 'function', 1, true) then
+                    return 'forged-function'
+                end
+            end
+        end
+        return nil
+    end
+    clientFunctionProvenance = provenance.judgeFunction
+
     local function authoritativeServerCallback()
         if type(originalRawget) ~= 'function' or originalRawget(_G, 'source') ~= 65535
             or type(originalGetInvokingResource) ~= 'function'
@@ -1687,6 +1713,12 @@ local persistentObservationNatives = {
 }
 
 local function observationDetailKey(nativeName, detail)
+    -- Movement destinations on a 10m grid: a script moving the player every frame is still
+    -- throttled, a jump to somewhere new is not.
+    if originalType(detail) == 'table' and detail.x ~= nil and detail.y ~= nil then
+        return originalTostring(originalMathFloor((tonumber(detail.x) or 0) / 10)) .. ':'
+            .. originalTostring(originalMathFloor((tonumber(detail.y) or 0) / 10))
+    end
     if originalType(detail) == 'table' and detail.entityNetId ~= nil then
         return originalTostring(detail.entityNetId) .. ':' .. originalTostring(detail.value)
     end
@@ -1874,10 +1906,21 @@ local function entityModel(entity)
     return GetEntityModel(entity)
 end
 
-for _, nativeName in ipairs({
-    'SetPedCoordsKeepVehicle', 'SetPedIntoVehicle', 'TaskWarpPedIntoVehicle',
-}) do
-    installHook(nativeName, 'movement', playerPedTarget)
+-- Where the native sends the player: the server excuses a teleport only if it lands there.
+local function coordinateDestination(_, x, y, z)
+    x, y, z = tonumber(x), tonumber(y), tonumber(z)
+    if isServer or not x or not y or not z then return nil end
+    return { x = x, y = y, z = z }
+end
+local function vehicleDestination(_, vehicle)
+    if isServer or type(GetEntityCoords) ~= 'function' or not vehicle or vehicle == 0 then return nil end
+    local ok, coords = pcall(GetEntityCoords, vehicle)
+    if not ok or coords == nil then return nil end
+    return { x = coords.x, y = coords.y, z = coords.z }
+end
+installHook('SetPedCoordsKeepVehicle', 'movement', playerPedTarget, coordinateDestination)
+for _, nativeName in ipairs({ 'SetPedIntoVehicle', 'TaskWarpPedIntoVehicle' }) do
+    installHook(nativeName, 'movement', playerPedTarget, vehicleDestination)
 end
 -- A script moving the player's own vehicle moves the player with it (garage, interior, impound).
 -- Server side only the driver counts: an empty car's network owner is just whoever stands nearby.
@@ -1889,9 +1932,9 @@ local function movedPlayerTarget(entity)
     return serverPlayerForPed(GetPedInVehicleSeat(entity, -1))
 end
 for _, nativeName in ipairs({ 'SetEntityCoords', 'SetEntityCoordsNoOffset' }) do
-    installHook(nativeName, 'movement', movedPlayerTarget)
+    installHook(nativeName, 'movement', movedPlayerTarget, coordinateDestination)
 end
-installHook('StartPlayerTeleport', 'movement', playerTarget)
+installHook('StartPlayerTeleport', 'movement', playerTarget, coordinateDestination)
 if not isServer then
     installHook('NetworkStartSoloTutorialSession', 'tutorial', nil, function() return true end)
     installHook('NetworkEndTutorialSession', 'tutorial', nil, function() return false end)
@@ -2262,6 +2305,90 @@ if not isServer then
         end
     end
 
+    -- Global slot watch (AntiCodeInjection). Menus hook in Lua by replacing a slot of the resource
+    -- they were injected into: a weapon or health getter, print, Citizen.Trace, a debug function.
+    -- Every watched slot is snapshot here, after all of this file's own wrappers; a later change is
+    -- judged by the replacing function's own chunk, like a stack frame. A wrapper from a file the
+    -- resource declares is legitimate, one from injected or forged code is not. A native (C)
+    -- replacement carries no chunk and is not judged. One table, one local (200-local budget).
+    local slotWatch = { targets = {}, reported = {} }
+    function slotWatch.add(name, read)
+        local readOk, value = originalPcall(read)
+        if readOk and value ~= nil then
+            slotWatch.targets[#slotWatch.targets + 1] = { name = name, known = value, read = read }
+        end
+    end
+    for _, name in ipairs({
+        'print', 'load', 'pcall', 'xpcall', 'error', 'assert', 'tostring', 'tonumber', 'type',
+        'rawget', 'rawset', 'rawequal', 'rawlen', 'setmetatable', 'getmetatable', 'next', 'pairs',
+        'ipairs', 'select', 'require', 'collectgarbage',
+        'CreateThread', 'CreateThreadNow', 'Wait', 'SetTimeout', 'ClearTimeout', 'AddEventHandler',
+        'RemoveEventHandler', 'RegisterNetEvent', 'RegisterServerEvent', 'TriggerEvent',
+        'TriggerServerEvent', 'TriggerLatentServerEvent', 'RegisterNUICallback', 'RegisterNuiCallback',
+        'SendNUIMessage', 'SendNuiMessage', 'GetCurrentResourceName', 'GetInvokingResource',
+        'LoadResourceFile', 'GetResourceState', 'GetResourceMetadata',
+    }) do
+        slotWatch.add(name, function() return originalRawget(_G, name) end)
+    end
+    for _, libraryName in ipairs({
+        'Citizen', 'debug', 'string', 'table', 'math', 'coroutine', 'os', 'io', 'utf8', 'json', 'msgpack',
+    }) do
+        local library = originalRawget(_G, libraryName)
+        if originalType(library) == 'table' then
+            for memberName, value in pairs(library) do
+                if originalType(memberName) == 'string' and originalType(value) == 'function' then
+                    slotWatch.add(libraryName .. '.' .. memberName, function()
+                        local current = originalRawget(_G, libraryName)
+                        if originalType(current) ~= 'table' then return nil end
+                        return originalRawget(current, memberName)
+                    end)
+                end
+            end
+        end
+    end
+    -- Natives resolve lazily through _G's metatable; pin them so a replacement shows as a change.
+    slotWatch.natives = {
+        'PlayerPedId', 'GetPlayerPed', 'GetEntityCoords', 'GetEntityHealth', 'GetEntityMaxHealth',
+        'GetPedArmour', 'GetEntitySpeed', 'GetEntityVelocity', 'GetEntityHeading', 'IsEntityVisible',
+        'GetEntityAlpha', 'GetPlayerInvincible', 'GetEntityProofs', 'IsPedDeadOrDying', 'IsEntityDead',
+        'IsPedRagdoll', 'IsPedFalling', 'IsPedSwimming', 'IsPedInAnyVehicle', 'GetVehiclePedIsIn',
+        'GetCurrentPedWeapon', 'GetSelectedPedWeapon', 'HasPedGotWeapon', 'IsPedArmed',
+        'GetAmmoInPedWeapon', 'GetAmmoInClip', 'GetMaxAmmoInClip', 'GetWeaponClipSize',
+        'GetBestPedWeapon', 'GetPedAmmoTypeFromWeapon', 'GetWeaponDamage', 'GetWeaponDamageType',
+        'GetWeaponTypeGroup', 'GetPedCurrentWeaponEntityIndex', 'GetWeaponObjectFromPed',
+        'GetGameplayCamCoord', 'GetGameplayCamRot', 'GetFinalRenderedCamCoord', 'GetFinalRenderedCamRot',
+        'GetEntityHeightAboveGround', 'NetworkIsInSpectatorMode', 'IsCutsceneActive', 'IsCutscenePlaying',
+        'GetPlayerName', 'GetPlayerServerId', 'GetGameTimer', 'IsControlPressed', 'IsDisabledControlPressed',
+        'IsControlJustPressed', 'IsDisabledControlJustPressed', 'GetEntityModel', 'GetEntityAttachedTo',
+        'IsEntityAttached', 'GetEntityCollisionDisabled', 'IsEntityPositionFrozen', 'NetworkGetEntityOwner',
+    }
+    for nativeName in pairs(injectionGuardNatives) do slotWatch.natives[#slotWatch.natives + 1] = nativeName end
+    for _, nativeName in ipairs(slotWatch.natives) do
+        local resolvedOk, resolved = originalPcall(function() return _G[nativeName] end)
+        if resolvedOk and originalType(resolved) == 'function' and originalRawget(_G, nativeName) == nil then
+            rawset(_G, nativeName, resolved)
+        end
+        slotWatch.add(nativeName, function() return originalRawget(_G, nativeName) end)
+    end
+    function slotWatch.check()
+        if not wailsRuntimeExportsReady or originalType(clientFunctionProvenance) ~= 'function' then return end
+        for index = 1, #slotWatch.targets do
+            local target = slotWatch.targets[index]
+            -- The readers are rawget only and cannot raise; about 340 slots per resource per second.
+            local current = target.read()
+            if current ~= target.known then
+                target.known = current
+                local judged, finding = originalPcall(clientFunctionProvenance, current)
+                if judged and finding and not slotWatch.reported[target.name] then
+                    slotWatch.reported[target.name] = true
+                    originalPcall(function()
+                        originalExports.Wails:ReportInstalledGlobalHook(target.name, finding)
+                    end)
+                end
+            end
+        end
+    end
+
     local wailsAliveHeartbeat = type(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
     originalPcall(function()
         originalExports('WailsIsAlive', function()
@@ -2277,105 +2404,7 @@ if not isServer then
                     and originalGetGameTimer() or 0
                 tick = tick + 1
                 if tick % 5 == 0 then executorGuard.scan(executorGuard.resourceGlobals, 'global') end
-            end
-        end)
-    end
-
-    -- Anti-executor Citizen watch, three independently gated tiers (2026-09-22, user-authorized
-    -- per AGENTS.md Regel Nr. 2 after an explicit per-tier risk callout). A cheat/mod-menu injected
-    -- into a resource's own Lua environment can reassign that resource's scheduler/native-dispatch
-    -- primitives to smuggle its own code in under the cover of a legitimate resource. Every
-    -- `original*`/`originalCitizen*` reference used below was captured at the very top of this
-    -- file, before this resource's own scripts (which load after this file in the manifest) get a
-    -- chance to touch them - so they are the pristine identities to diff against, the same
-    -- precondition Wails' own client.lua self-protection relies on for its own environment.
-    --
-    -- Known, accepted trade-off for ALL three tiers, called out to and accepted by the user before
-    -- any of this was built: unlike Wails' own environment, this file does not control what a
-    -- THIRD-PARTY resource legitimately does with these slots, and there is no reliable signal here
-    -- that tells a legitimate wrapper apart from an executor hook. Each tier therefore starts
-    -- disabled and may only flip to true after a controlled FXServer test against real, popular
-    -- resources confirms an acceptable false-positive rate for THAT tier specifically (Regel Nr. 2:
-    -- neue Detections muessen standardmaessig deaktiviert bleiben, bis sie in einer kontrollierten
-    -- Testumgebung geprueft wurden) - three flags instead of one so a low-risk tier can graduate to
-    -- enabled without forcing a higher-risk one along with it. None of the three restores the
-    -- reassigned slot: this file cannot know whether the resource's OWN later code depends on its
-    -- wrapper staying in place, so writing over it risks breaking a legitimate resource outright
-    -- instead of just missing a cheat. This is detection only; enforcement is the existing
-    -- unconditional wails:nativeTampered -> AntiCheatTamper pipeline on the server, unchanged.
-
-    -- Tier "scheduler": CreateThread/Citizen.CreateThread/Citizen.CreateThreadNow. Some
-    -- frameworks/utilities legitimately wrap these (thread pools, promise/task-queue helpers).
-    local SCHEDULER_HOOK_GUARD_ENABLED = false
-    -- Tier A: the Citizen table object itself (originalCitizenTable - no legitimate script ever
-    -- reassigns it wholesale) plus originalCitizenInternals above (InvokeNative and its
-    -- neighbours) - internal native-dispatch/marshalling primitives normal resource/framework code
-    -- has no legitimate reason to reassign either. Lowest false-positive risk of the three tiers.
-    local CITIZEN_INTERNALS_GUARD_ENABLED = false
-    -- Tier B: Wait plus originalCitizenWrappedApi above. Occasionally wrapped by legitimate
-    -- debounce/promise/logging utilities - needs live-server data before enabling.
-    local CITIZEN_WRAPPED_API_GUARD_ENABLED = false
-
-    local schedulerWatchTargets = {}
-    local function watchGlobal(name, original, read)
-        if original == nil then return end
-        schedulerWatchTargets[#schedulerWatchTargets + 1] =
-            { name = name, misses = 0, original = original, read = read }
-    end
-    local function watchCitizenMembers(members)
-        for memberName, original in pairs(members) do
-            watchGlobal(memberName, original, function()
-                return originalType(Citizen) == 'table' and originalRawget(Citizen, memberName) or nil
-            end)
-        end
-    end
-
-    if SCHEDULER_HOOK_GUARD_ENABLED then
-        watchGlobal('CreateThread', executorGuard.createThread or originalCreateThread, function() return _G.CreateThread end)
-        watchGlobal('CreateThread', executorGuard.citizenCreateThread or originalCitizenCreateThread, function()
-            return originalType(Citizen) == 'table' and originalRawget(Citizen, 'CreateThread') or nil
-        end)
-        watchGlobal('CreateThreadNow', originalCitizenCreateThreadNow, function()
-            return originalType(Citizen) == 'table' and originalRawget(Citizen, 'CreateThreadNow') or nil
-        end)
-    end
-    if CITIZEN_INTERNALS_GUARD_ENABLED then
-        watchGlobal('Citizen', originalCitizenTable, function() return _G.Citizen end)
-        watchCitizenMembers(originalCitizenInternals)
-    end
-    if CITIZEN_WRAPPED_API_GUARD_ENABLED then
-        watchGlobal('Wait', originalWait, function() return _G.Wait end)
-        watchCitizenMembers(originalCitizenWrappedApi)
-    end
-
-    if #schedulerWatchTargets > 0
-        and originalType(originalCreateThread) == 'function' and originalType(originalWait) == 'function'
-    then
-        -- 3 consecutive confirming samples per slot, the same threshold client.lua's own
-        -- weak-signal gate uses (WEAK_EXECUTION_ANOMALY_THRESHOLD). A sample COUNT, not a time
-        -- window, so it can't be silently detuned by changing SCHEDULER_HOOK_POLL_INTERVAL_MS -
-        -- see AGENTS.md's "Ein Sample-Intervall ist nie allein aenderbar".
-        local SCHEDULER_HOOK_CONFIRM_SAMPLES = 3
-        local SCHEDULER_HOOK_POLL_INTERVAL_MS = 1000
-        originalCreateThread(function()
-            while true do
-                originalWait(SCHEDULER_HOOK_POLL_INTERVAL_MS)
-                if wailsRuntimeExportsReady then
-                    for _, watched in ipairs(schedulerWatchTargets) do
-                        local ok, current = originalPcall(watched.read)
-                        if ok and current ~= watched.original then
-                            watched.misses = watched.misses + 1
-                            if watched.misses >= SCHEDULER_HOOK_CONFIRM_SAMPLES then
-                                watched.misses = 0
-                                originalPcall(function()
-                                    originalExports.Wails:ReportInstalledSchedulerTamper(watched.name)
-                                end)
-                            end
-                        else
-                            watched.misses = 0
-                        end
-                    end
-                end
+                slotWatch.check()
             end
         end)
     end

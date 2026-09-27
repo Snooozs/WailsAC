@@ -1219,6 +1219,57 @@ const monitorGuardResults = runLuaVector(`${provenanceSetup("monitor")}
 assert.deepEqual(monitorGuardResults, ["true", "monitorInjected=CreateVehicle/injected", "monitorOwn=clean"],
   "monitor keeps its own TriggerServerEvent and only runs the guards");
 
+// Global slot watch: a watched slot replaced after load is judged by the replacing function's own
+// chunk. The resource's own wrapper passes, injected and forged replacements are reported, and a
+// native (C) replacement carries no chunk and is not judged. Runs the shipped one-second loop once.
+const slotWatchResults = runLuaVector(`${provenanceSetup("managed_resource")}
+  local threads = {}
+  function CreateThread(callback) threads[#threads + 1] = callback deferredThread = callback end
+  WAIT_BUDGET = math.huge
+  function Wait() WAIT_BUDGET = WAIT_BUDGET - 1 if WAIT_BUDGET < 0 then error('stop-thread') end end
+  function GetEntityHealth() return 150 end
+  function GetSelectedPedWeapon() return 0 end
+  function exports.Wails:ReportInstalledGlobalHook(slotName, finding)
+    REPORTS[#REPORTS + 1] = slotName .. '/' .. tostring(finding)
+    return true
+  end
+  FILES['managed_resource/client/logger.lua'] = 'function print(...) return ... end'
+  ${sharedLua}
+  local alive = threads[#threads]
+  ${provenanceReady}
+  local function tick(label, code, chunk)
+    local before = #REPORTS
+    if code then load(code, chunk)() end
+    WAIT_BUDGET = 1
+    pcall(alive)
+    WAIT_BUDGET = math.huge
+    local found = {}
+    for index = before + 1, #REPORTS do found[#found + 1] = REPORTS[index] end
+    return label .. '=' .. (#found == 0 and 'clean' or table.concat(found, ','))
+  end
+  local results = {
+    tick('baseline'),
+    tick('ownLogger', FILES['managed_resource/client/logger.lua'], '@@managed_resource/client/logger.lua'),
+    tick('injectedGetter', 'GetEntityHealth = function() return 200 end', '?['),
+    tick('injectedCitizen', 'Citizen.InvokeNative = function() return 0 end', '=injected'),
+    tick('injectedDebug', 'debug.getinfo = function() return nil end', '?['),
+    tick('forgedChunk', 'GetSelectedPedWeapon = function() return 0 end', '@@managed_resource/evil.lua'),
+    tick('nativeReplacement', 'print = tostring', '?['),
+    tick('reportedOnce', 'GetEntityHealth = function() return 201 end', '?['),
+  }
+  return table.concat(results, ';')
+`, 1);
+assert.deepEqual(slotWatchResults[0].split(";"), [
+  "baseline=clean",
+  "ownLogger=clean",
+  "injectedGetter=GetEntityHealth/injected",
+  "injectedCitizen=Citizen.InvokeNative/injected",
+  "injectedDebug=debug.getinfo/injected",
+  "forgedChunk=GetSelectedPedWeapon/forged-file",
+  "nativeReplacement=clean",
+  "reportedOnce=clean",
+], "slot watch: own wrappers pass, injected and forged replacements are reported once per slot");
+
 // AntiCodeInjection tripwire: a spawn/kill native (or its hash through Citizen.InvokeNative) called
 // from a chunk that is none of the resource's own files - what MachoInjectResource produces - is
 // reported to Wails; the resource's own files never are, and return values pass through untouched.
