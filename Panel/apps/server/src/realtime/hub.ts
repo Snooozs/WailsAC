@@ -69,6 +69,7 @@ const REQUIRED_DOWNSTREAM_TYPES = new Set([
   "player:message",
   "player:watchNatives",
   "console:execute",
+  "license_watermark",
 ]);
 const BEST_EFFORT_DOWNSTREAM_TYPES = new Set([
   "configuration:update",

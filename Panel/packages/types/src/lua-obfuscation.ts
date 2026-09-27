@@ -2,9 +2,10 @@ const LURAPH_OUTPUT_PREFIX = /^--\s*This file was protected using Luraph Obfusca
 
 export function requiresLuaObfuscation(path: string): boolean {
   const normalized = path.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
-  return normalized.endsWith(".lua")
-    && normalized !== "fxmanifest.lua"
-    && normalized !== "stuff/clientloader/clientloader.lua";
+  // clientloader.lua was exempted 2026-07 (a per-target Luraph VM stalled the auto clientloader's
+  // first broker request). It now carries its own bounded readiness check (see AGENTS.md, "Resource
+  // interlock") and is obfuscated like every other Lua file - Owner correction, 2026-09-26.
+  return normalized.endsWith(".lua") && normalized !== "fxmanifest.lua";
 }
 
 export function isLuraphObfuscatedLua(source: string): boolean {

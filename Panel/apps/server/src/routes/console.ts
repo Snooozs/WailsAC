@@ -2,6 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { getLicenseForOwnerOrPlatformAdmin } from "../lib/license-access.js";
 import { publishDownstreamEventRequired } from "../realtime/hub.js";
+import { computeLicenseWatermark, isLicenseWatermarkConfigured } from "../lib/license-watermark.js";
 
 export const consoleRouter = Router({ caseSensitive: true });
 
@@ -30,6 +31,31 @@ consoleRouter.post("/licenses/:id/console/execute", async (req, res) => {
     });
   } catch (error) {
     console.error(`Failed to dispatch console command for ${license.id}`, error);
+    return res.status(503).json({ error: "server_unavailable" });
+  }
+  res.json({ ok: true });
+});
+
+/**
+ * Code/data watermarking (owner-triggered, not automatic per session - the atomic Redis
+ * ownership handshake this reuses lives entirely in publishDownstreamEventRequired above and is
+ * not something a second process, e.g. ingress-api right after a connect, should reimplement).
+ * Pushes an HMAC-SHA256(license.id) down the same channel as console:execute; server.lua writes
+ * it to a local, non-integrity-checked file. Purely forensic - proves which license a leaked/
+ * ripped resource folder came from, proves nothing else and gates nothing.
+ */
+consoleRouter.post("/licenses/:id/watermark/push", async (req, res) => {
+  if (!isLicenseWatermarkConfigured()) return res.status(503).json({ error: "watermark_not_configured" });
+  const license = await getLicenseForOwnerOrPlatformAdmin(req.params.id, req.user!);
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  try {
+    await publishDownstreamEventRequired(license.id, {
+      type: "license_watermark",
+      value: computeLicenseWatermark(license.id),
+    });
+  } catch (error) {
+    console.error(`Failed to dispatch watermark push for ${license.id}`, error);
     return res.status(503).json({ error: "server_unavailable" });
   }
   res.json({ ok: true });

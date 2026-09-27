@@ -508,7 +508,7 @@ async function publishRelease(
       body: {
         error: "unobfuscated_lua_files",
         files: unobfuscatedLuaFiles,
-        message: "Protect all Lua files except fxmanifest.lua and stuff/clientloader/clientloader.lua with Luraph. Keep the installed clientloader unchanged.",
+        message: "Protect all Lua files except fxmanifest.lua with Luraph.",
       },
     };
   }
