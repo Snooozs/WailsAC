@@ -605,20 +605,63 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     2,
     'the unknown-script path and the near-player no-script path report, nothing else',
   );
+  const notNetworkedMarker = lane.indexOf('Owned, script-attributed, but never registered');
+  const monitorMarker = lane.indexOf('-- txAdmin (monitor) spawns vehicles only');
+  assert.ok(notNetworkedMarker > 0 && monitorMarker > notNetworkedMarker, 'isolated-vehicle path markers moved');
   const noScript = lane.slice(
     lane.indexOf("not (Trusted.type(script) == 'string' and script ~= '')"),
-    lane.indexOf('NetworkGetNetworkIdFromEntity'),
+    notNetworkedMarker,
   );
   assert.match(noScript, /#\(pedCoords - vehicleCoords\) <= 15\.0[\s\S]*if spawnedAtPlayer then\s*report\('AntiSpawnIsolatedVehicles'/);
+  // A vehicle a menu spawned AT this player migrates here before the first sample and has no
+  // script on this machine either, so the victim reported it and was banned. The report names the
+  // vehicle by netId and the server bans only the creator it recorded in entityCreating.
+  assert.match(noScript, /appeared at the player model=%s netId=%s/);
+  assert.equal(
+    (server.match(/WailsSessionSecurityPrivate\.arbitrateEntityCreatorReport\(src, detectionType, reason(?:Text)?, function\(\)/g) ?? []).length,
+    2,
+    'both report carriers arbitrate netId reports against the recorded creator',
+  );
   // The not-networked path must not delete either: dealership, garage and tuning previews are
   // exactly this shape, and an escrowed one leaves no entity intent to tell them apart. Deleting a
   // preview is visible damage to a paying customer, so that path observes only.
-  const notNetworked = lane.slice(lane.indexOf('NetworkGetNetworkIdFromEntity'));
+  const notNetworked = lane.slice(notNetworkedMarker, monitorMarker);
   assert.ok(
     !notNetworked.includes('deleteVehicle('),
     'the not-networked path must not delete - it cannot tell a preview from a spawn',
   );
   assert.match(notNetworked, /queueLiveStateDevLog/);
+}
+
+// AntiMonitorInjection: the Macho menus inject into txAdmin's monitor resource, which on FiveM never
+// creates a vehicle or an object client-side (vehicle spawns use CreateVehicleServerSetter) and only
+// the three wild-attack animals as peds. Every report names the entity by netId so the server can
+// ban its recorded creator instead of a player the entity migrated to.
+{
+  const vehicleCheck = client.slice(client.indexOf('-- txAdmin (monitor) spawns vehicles only'));
+  assert.match(vehicleCheck.slice(0, 1400), /firstObservedVehicle and enabled\('AntiMonitorInjection'\)\s*and native\('GetEntityScript', nil, vehicle\) == 'monitor'/);
+  assert.match(vehicleCheck.slice(0, 1400), /if owner == playerId then deleteVehicle\(vehicle\) end/);
+  assert.match(vehicleCheck.slice(0, 1400), /type=2 model=%s netId=%s/);
+  const poolScan = client.slice(client.indexOf('-- Peds and objects for AntiMonitorInjection.'));
+  assert.match(poolScan.slice(0, 3000), /native\('GetEntityScript', nil, entity\) == 'monitor'/);
+  assert.match(poolScan.slice(0, 3000), /Trusted\.TxAdminWildAttackModels\[model % 4294967296\]/);
+  assert.doesNotMatch(poolScan.slice(0, 3000), /deleteVehicle|DeleteEntity/, 'the ped/object scan only reports');
+  assert.match(client, /Trusted\.TxAdminWildAttackModels = \{ \[2825402133\] = true, \[2506301981\] = true, \[1682622302\] = true \}/);
+}
+// AntiCodeInjection: the export accepts only a started, instrumented caller and a native from the
+// fixed list, is bounded per resource, and reports through the normal toggle-gated path.
+{
+  const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName)"));
+  const body = exportBody.slice(0, 2600);
+  assert.match(body, /Trusted\.InstalledInjectionNativeNames\[nativeName\] ~= true/);
+  assert.match(body, /'wails_shared_integration',\s*0\s*\)\s*if not markerOk or marker ~= '6' then return false end/);
+  assert.match(body, /if bucket\.count > 8 then return false end/);
+  assert.match(body, /report\('AntiCodeInjection'/);
+  const sharedGuard = sharedLua.slice(sharedLua.indexOf('local injectionGuardNatives = {'));
+  for (const name of client.slice(client.indexOf('Trusted.InstalledInjectionNativeNames = {'), client.indexOf("Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledInjection'"))
+    .matchAll(/(\w+) = true/g)) {
+    assert.match(sharedGuard.slice(0, 2000), new RegExp(`\\b${name[1]} = 0x`), `shared.lua must guard ${name[1]}`);
+  }
 }
 
 // Invisible banned players sitting in a character creator. The only escape it had was the

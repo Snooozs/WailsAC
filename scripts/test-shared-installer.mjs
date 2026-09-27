@@ -1077,6 +1077,66 @@ assert.deepEqual(luaManifestBootstrapResults, [
   "framework:bootstrap-latent", "framework:pre-deferred-outgoing", 0,
 ], "Lua must stay native through its own first lifecycle turn, then fail closed across Wails restart");
 
+// AntiCodeInjection tripwire: a spawn/kill native (or its hash through Citizen.InvokeNative) called
+// from a chunk that is none of the resource's own files - what MachoInjectResource produces - is
+// reported to Wails; the resource's own files never are, and return values pass through untouched.
+const injectionGuardResults = runLuaVector(`
+  local callbacks, reports, deferredThread = {}, {}, nil
+  local invokingResource = 'executor_resource'
+  local clock = 1000
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return invokingResource end
+  function GetResourceState() return 'started' end
+  function GetGameTimer() return clock end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return #callbacks[eventName]
+  end
+  function RegisterNetEvent() return true end
+  function TriggerEvent(eventName, ...)
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback(...) end
+  end
+  function TriggerServerEvent() end
+  function CreateThread(callback) deferredThread = callback end
+  function Wait() end
+  function CreateVehicle() return 77 end
+  function ShootSingleBulletBetweenCoords() return true end
+  Citizen = { InvokeNative = function(hash) return 'native' end }
+  exports = { Wails = {} }
+  function exports.Wails:IsInstalledEventIgnored() return false end
+  function exports.Wails:RegisterInstalledEventBridge() return function() return true end end
+  function exports.Wails:ObserveInstalledAction() return true end
+  function exports.Wails:ReportInstalledInjection(nativeName) reports[#reports + 1] = nativeName return true end
+  ${sharedLua}
+  local injectedBeforeReady = load("return CreateVehicle(1, 2, 3)", "?[")()
+  local reportsBeforeReady = #reports
+  invokingResource = 'Wails'
+  TriggerEvent('__cfx_internal:wails:installed-runtime-ready')
+  invokingResource = 'executor_resource'
+  for _, callback in ipairs(callbacks['onClientResourceStart'] or {}) do callback('managed_resource') end
+  if deferredThread then deferredThread() end
+  local own = load("return function() return CreateVehicle(1, 2, 3), Citizen.InvokeNative(0xE3AD2BDBAEE269AC, 1) end",
+    "@@managed_resource/client/main.lua")()
+  local ownVehicle, ownNative = own()
+  local reportsAfterOwn = #reports
+  local injectedVehicle = load("return CreateVehicle(1, 2, 3)", "?[")()
+  local injectedNative = load("return Citizen.InvokeNative(0xE3AD2BDBAEE269AC, 1)", "=injected")()
+  load("return CreateVehicle(1, 2, 3)", "?[")()
+  local reportsWithinThrottle = #reports
+  clock = clock + 6000
+  load("return ShootSingleBulletBetweenCoords(0, 0, 0, 0, 0, 0, 999999)", "?[")()
+  local unrelated = Citizen.InvokeNative(0x1234, 1)
+  return injectedBeforeReady, reportsBeforeReady, ownVehicle, ownNative, reportsAfterOwn,
+    injectedVehicle, injectedNative, reportsWithinThrottle, #reports, reports[1], reports[2], reports[3], unrelated
+`, 13);
+assert.deepEqual(injectionGuardResults, [
+  77, 0, 77, "native", 0,
+  77, "native", 2, 3, "CreateVehicle", "AddExplosion", "ShootSingleBulletBetweenCoords", "native",
+], "injected callers are reported once per native per 5s, the resource's own files never, results pass through");
+
 const luaLateResourceStartResults = runLuaVector(`
   local sent, bridgeRequests, deferredThread = 0, 0, nil
   local invokingResource = 'executor_resource'

@@ -272,6 +272,25 @@
       Schreiber). (5) Nach `restart Wails` darf kein Spieler gekickt oder gebannt werden. (6) Resmon:
       Wails-Client mit JS-Runtime messen.
 
+- [ ] **Macho-Menü-Lanes live verifizieren (Stand 2026-09-27).** `AntiRemoteSpawn`, `AntiRemoteKill`,
+      `AntiMonitorInjection`, `AntiCodeInjection` und die Creator-Arbitrierung von
+      `AntiSpawnIsolatedVehicles` sind nur fengari-/statisch geprüft, alle vier Schalter aus.
+      (1) DevMode an, auf zwei Clients gegenseitig schießen: die `hit player ... weapon= damage=
+      override= parent=`-Zeilen im Dev-Log lesen. Klären: trägt ein normaler Pistolentreffer
+      `weaponDamage` 0 oder den echten Schaden, und kommt ein `ShootSingleBulletBetweenCoords` mit
+      999999 als ≥ 1000 an (17-Bit-Feld)? `parent` muss bei normalen Treffern der eigene Ped sein.
+      (2) Kamera: Schütze steht still, schaut nach Osten, trifft ein Ziel im Osten -> kein Strike;
+      Ziel im Westen per Magic-Bullet -> Strike. Danach PvP mit schnellen 180°-Drehungen: kein Strike.
+      (3) `AntiRemoteSpawn`: Garagen-Script, das teleportiert und im selben Frame spawnt, neben einem
+      zweiten Spieler -> Cancel ja, Strike nein. Zug-Script, Boosting-/Job-Script mit Fahrzeug+Wachen
+      in der Ferne neben einem Spieler -> höchstens ein Strike. (4) Opfer-Fix: Spieler A spawnt ein
+      Fahrzeug ohne Script direkt bei B -> B wird nicht gebannt, Dev-Log „created by player A“.
+      (5) `AntiMonitorInjection`: txAdmin-Vehicle-Spawn, Heal, Noclip, Wild Attack -> kein Report.
+      (6) `AntiCodeInjection`: 10 Minuten auf einem ESX/QB-Server mit ox_lib, ox_inventory, Garagen,
+      Jobs, Clientloader an und aus -> kein Report. Jeder Treffer: Resource und Native notieren,
+      Chunk-Name des Aufrufers prüfen. (7) Gegentest mit einem Macho-Menü: Kill Player, Vehicle Rain,
+      Spawn Ped on Player, Ram Player, Explode Player.
+
 ## Claudes Ideen
 
 Vorschläge, nicht beschlossen. Alles hier ist Detection-Logik im Sinne von Regel Nr. 2 (AGENTS.md):

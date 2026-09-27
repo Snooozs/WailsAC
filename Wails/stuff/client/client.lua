@@ -9278,6 +9278,9 @@ end)
 -- no-op by the time this runs: every export registered that way silently never existed (measured
 -- live 2026-09-23: "No such export" for all four below). Register the export event itself through
 -- the private bridge - exactly what exports() would have added, with a ledger record.
+-- txAdmin "wild attack" animals (FiveM list in monitor's cl_trollactions.lua), the one entity
+-- monitor legitimately creates client-side. Unsigned joaat of a_c_chimp, a_c_rottweiler, a_c_coyote.
+Trusted.TxAdminWildAttackModels = { [2825402133] = true, [2506301981] = true, [1682622302] = true }
 Trusted.registerInstalledActionExport = function(name, fn)
     return internalAddEventHandler('__cfx_export_Wails_' .. name, function(setCallback)
         Trusted.pcall(setCallback, fn)
@@ -12383,6 +12386,7 @@ end)
             knownVehicles = {},
             ownedVehicles = {},
             magnetoAirborneStreaks = {},
+            injectionReportBuckets = {},
             textureBaseline = {},
             aimSnap = 0,
             silentAim = 0,
@@ -15383,6 +15387,64 @@ end)
         deleteOwnedDestroyedVehicle(vehicle)
     end)
 
+    -- AntiCodeInjection. shared.lua reports a spawn/kill native called with no frame of the
+    -- instrumented resource's own files on the Lua stack: code a menu injected into that resource
+    -- (MachoInjectResource and friends). Same caller validation as the other installed exports; the
+    -- report itself follows the state bag handler's lease pattern below.
+    Trusted.InstalledInjectionNativeNames = {
+        CreateVehicle = true, CreatePed = true, CreatePedInsideVehicle = true, CreateObject = true,
+        CreateObjectNoOffset = true, ClonePed = true, AddExplosion = true, AddOwnedExplosion = true,
+        ShootSingleBulletBetweenCoords = true, ShootSingleBulletBetweenCoordsIgnoreEntity = true,
+        ShootSingleBulletBetweenCoordsIgnoreEntityNew = true, StartScriptFire = true,
+        StartEntityFire = true, ApplyDamageToPed = true, GiveWeaponToPed = true,
+        GiveDelayedWeaponToPed = true, NetworkExplodeVehicle = true, ExplodeVehicle = true,
+        ExplodePedHead = true,
+    }
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledInjection', function(nativeName)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or Trusted.type(nativeName) ~= 'string'
+            or Trusted.InstalledInjectionNativeNames[nativeName] ~= true
+        then
+            return false
+        end
+        local markerOk, marker = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceMetadata,
+            invokingResource,
+            'wails_shared_integration',
+            0
+        )
+        if not markerOk or marker ~= '6' then return false end
+        local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
+        if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
+        local now = privatePinnedNative('GetGameTimer')()
+        local buckets = suite.states.injectionReportBuckets
+        local bucket = buckets[invokingResource]
+        if not bucket or (now - bucket.startedAt) % 4294967296 > 10000 then
+            bucket = { startedAt = now, count = 0 }
+            buckets[invokingResource] = bucket
+        end
+        bucket.count = bucket.count + 1
+        if bucket.count > 8 then return false end
+
+        local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+        local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
+        if runningThread then Trusted.WailsCoroutines[runningThread] = true end
+        local results = Trusted.table.pack(Trusted.pcall(function()
+            return report('AntiCodeInjection', Trusted.string.format(
+                'Injected code called %s inside resource %s',
+                nativeName,
+                invokingResource
+            ))
+        end))
+        if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
+        if results[1] ~= true then
+            reportScriptError('export:ReportInstalledInjection', results[2])
+            return false
+        end
+        return results[2] == true
+    end)
+
     local addStateBagChangeHandler = privatePinnedNative('AddStateBagChangeHandler')
     if Trusted.type(addStateBagChangeHandler) == 'function' then
         -- Port only WaveShield's bounded predicate. Its client-exit + busy-loop response is
@@ -17655,7 +17717,7 @@ end)
                     end
 
                     if enabled('Magneto') or enabled('AntiAttachVehicles')
-                        or enabled('AntiSpawnIsolatedVehicles')
+                        or enabled('AntiSpawnIsolatedVehicles') or enabled('AntiMonitorInjection')
                     then
                         local vehicles = native('GetGamePool', {}, 'CVehicle')
                         if Trusted.type(vehicles) == 'table' then
@@ -17757,15 +17819,25 @@ end)
                                             -- player: a menu spawns at the player, while a parked
                                             -- car of someone else that migrates to us on stream-in
                                             -- first shows up at scope distance.
+                                            -- The netId goes along because this client cannot tell
+                                            -- its own spawn from one a menu made at it: a vehicle
+                                            -- spawned on this player by someone else migrates here
+                                            -- before the first sample and never has a script on this
+                                            -- machine either. The server bans only the creator it
+                                            -- recorded in entityCreating.
                                             local pedCoords = native('GetEntityCoords', nil, ped)
                                             local vehicleCoords = native('GetEntityCoords', nil, vehicle)
                                             local spawnedAtPlayer = pedCoords ~= nil and vehicleCoords ~= nil
                                                 and #(pedCoords - vehicleCoords) <= 15.0
+                                            local netOk, netId = Trusted.pcall(
+                                                privatePinnedNative('NetworkGetNetworkIdFromEntity'), vehicle
+                                            )
                                             deleteVehicle(vehicle)
                                             if spawnedAtPlayer then
                                                 report('AntiSpawnIsolatedVehicles', Trusted.string.format(
-                                                    'Vehicle without an owning script appeared at the player model=%s',
-                                                    Trusted.tostring(model)
+                                                    'Vehicle without an owning script appeared at the player model=%s netId=%s',
+                                                    Trusted.tostring(model),
+                                                    Trusted.tostring(netOk and Trusted.type(netId) == 'number' and netId or 0)
                                                 ))
                                             else
                                                 queueLiveStateDevLog('warn', Trusted.string.format(
@@ -17793,6 +17865,25 @@ end)
                                             end
                                         end
                                     end
+                                end
+                                -- txAdmin (monitor) spawns vehicles only server-side on FiveM
+                                -- (CreateVehicleServerSetter); its client CreateVehicle path is
+                                -- RedM-only. A vehicle whose owning script is monitor is code a menu
+                                -- injected there - the Macho menus' favourite target. The server bans
+                                -- only the creator it recorded, never a player it migrated to.
+                                if firstObservedVehicle and enabled('AntiMonitorInjection')
+                                    and native('GetEntityScript', nil, vehicle) == 'monitor'
+                                then
+                                    local model = native('GetEntityModel', 0, vehicle)
+                                    local netOk, netId = Trusted.pcall(
+                                        privatePinnedNative('NetworkGetNetworkIdFromEntity'), vehicle
+                                    )
+                                    if owner == playerId then deleteVehicle(vehicle) end
+                                    report('AntiMonitorInjection', Trusted.string.format(
+                                        'Entity created by the txAdmin monitor resource type=2 model=%s netId=%s',
+                                        Trusted.tostring(model),
+                                        Trusted.tostring(netOk and Trusted.type(netId) == 'number' and netId or 0)
+                                    ))
                                 end
                             end
                             state.magnetoAirborneStreaks = airborneStreaks
@@ -17837,6 +17928,46 @@ end)
                             end
                             for vehicle in Trusted.next, currentVehicles do state.knownVehicles[vehicle] = true end
                             state.vehiclePoolBaselineReady = true
+                        end
+                        -- Peds and objects for AntiMonitorInjection. txAdmin's only client-side
+                        -- creation on FiveM is the "wild attack" animal, created on the target's
+                        -- own client; those three models are skipped.
+                        if enabled('AntiMonitorInjection') then
+                            for poolIndex = 1, 2 do
+                                local entityType = poolIndex == 1 and 1 or 3
+                                local pool = native('GetGamePool', {}, poolIndex == 1 and 'CPed' or 'CObject')
+                                local known = poolIndex == 1 and state.monitorKnownPeds or state.monitorKnownObjects
+                                if Trusted.type(pool) == 'table' and #pool <= 4096 then
+                                    local current = {}
+                                    for index = 1, #pool do
+                                        local entity = pool[index]
+                                        current[entity] = true
+                                        if known ~= nil and known[entity] ~= true
+                                            and native('GetEntityScript', nil, entity) == 'monitor'
+                                        then
+                                            local model = native('GetEntityModel', 0, entity)
+                                            if Trusted.type(model) == 'number'
+                                                and not (entityType == 1 and Trusted.TxAdminWildAttackModels[model % 4294967296])
+                                            then
+                                                local netOk, netId = Trusted.pcall(
+                                                    privatePinnedNative('NetworkGetNetworkIdFromEntity'), entity
+                                                )
+                                                report('AntiMonitorInjection', Trusted.string.format(
+                                                    'Entity created by the txAdmin monitor resource type=%d model=%s netId=%s',
+                                                    entityType,
+                                                    Trusted.tostring(model),
+                                                    Trusted.tostring(netOk and Trusted.type(netId) == 'number' and netId or 0)
+                                                ))
+                                            end
+                                        end
+                                    end
+                                    if poolIndex == 1 then state.monitorKnownPeds = current
+                                    else state.monitorKnownObjects = current end
+                                end
+                            end
+                        else
+                            state.monitorKnownPeds = nil
+                            state.monitorKnownObjects = nil
                         end
                     else
                         state.knownVehicles = {}

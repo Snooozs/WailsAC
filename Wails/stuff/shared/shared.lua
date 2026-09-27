@@ -568,6 +568,9 @@ local function installedRpcName(eventName, name)
     return name
 end
 
+-- Set by the client branch below: the managed-caller walk, reused by the injection guard at the end.
+local clientManagedCallerInfo = nil
+
 if isServer then
     local networkEvents = {}
     local protectedEventCallbacks = {}
@@ -1063,6 +1066,8 @@ else
         end
         return false
     end
+
+    clientManagedCallerInfo = managedCallerInfo
 
     local function authoritativeServerCallback()
         if type(originalRawget) ~= 'function' or originalRawget(_G, 'source') ~= 65535
@@ -1699,6 +1704,64 @@ if not isServer then
         'MumbleSetTalkerProximity', 'NetworkSetTalkerProximity', 'MumbleSetAudioOutputDistance',
     }) do
         installHook(nativeName, 'voice', nil, function(distance) return distance end)
+    end
+
+    -- Injection guard (AntiCodeInjection). Spawn/kill natives are only ever called by this
+    -- resource's own files; code a menu injected into the resource (MachoInjectResource and the
+    -- like) runs in a chunk that is none of them, so no frame on the stack belongs to the resource.
+    -- Installed last so it wraps every hook above, and on Citizen.InvokeNative for menus that call
+    -- the hash directly. A tripwire, not a wall: injected code shares this Lua state. Wails decides
+    -- whether the finding counts (its own switch, off by default).
+    local injectionGuardNatives = {
+        CreateVehicle = 0xAF35D0D2583051B0, CreatePed = 0xD49F9B0955C367DE,
+        CreatePedInsideVehicle = 0x7DD959874C1FD534, CreateObject = 0x509D5878EB39E842,
+        CreateObjectNoOffset = 0x9A294B2138ABB884, ClonePed = 0xEF29A16337FACADB,
+        AddExplosion = 0xE3AD2BDBAEE269AC, AddOwnedExplosion = 0x172AA1B624FA1013,
+        ShootSingleBulletBetweenCoords = 0x867654CBC7606F2C,
+        ShootSingleBulletBetweenCoordsIgnoreEntity = 0xE3A7742E0B7A2F8B,
+        ShootSingleBulletBetweenCoordsIgnoreEntityNew = 0xBFE5756E7407064A,
+        StartScriptFire = 0x6B83617E04503888, StartEntityFire = 0xF6A9D9708F6F23DF,
+        ApplyDamageToPed = 0x697157CED63F18D4, GiveWeaponToPed = 0xBF0FD6E56C964FCB,
+        GiveDelayedWeaponToPed = 0xB282DC6EBD803C75, NetworkExplodeVehicle = 0x301A42153C9AD707,
+        ExplodeVehicle = 0xBA71116ADF5B514C, ExplodePedHead = 0x2D05CED3A38D0F3A,
+    }
+    local injectionGuardHashes = {}
+    local injectionReportedAt = {}
+    local function reportInjectedCall(nativeName)
+        if not wailsRuntimeExportsReady or originalType(clientManagedCallerInfo) ~= 'function' then return end
+        local ok, managed = originalPcall(clientManagedCallerInfo)
+        if not ok or managed then return end
+        local now = originalGetGameTimer()
+        local last = injectionReportedAt[nativeName]
+        if last and now >= last and now - last < 5000 then return end
+        injectionReportedAt[nativeName] = now
+        originalPcall(function()
+            originalExports.Wails:ReportInstalledInjection(nativeName)
+        end)
+    end
+    for nativeName, hash in pairs(injectionGuardNatives) do
+        injectionGuardHashes[hash] = nativeName
+        local original = _G[nativeName]
+        if originalType(original) == 'function' then
+            _G[nativeName] = function(...)
+                reportInjectedCall(nativeName)
+                return original(...)
+            end
+        end
+    end
+    local originalInvokeNative = originalCitizenInternals.InvokeNative
+    if originalType(originalInvokeNative) == 'function' and originalType(Citizen) == 'table' then
+        local guardedInvokeNative = function(hash, ...)
+            local nativeName = injectionGuardHashes[hash]
+            if nativeName == nil and originalType(hash) == 'string' then
+                nativeName = injectionGuardHashes[tonumber(hash)]
+            end
+            if nativeName ~= nil then reportInjectedCall(nativeName) end
+            return originalInvokeNative(hash, ...)
+        end
+        Citizen.InvokeNative = guardedInvokeNative
+        -- The Tier A watcher below compares against this table: our wrapper is the expected slot.
+        originalCitizenInternals.InvokeNative = guardedInvokeNative
     end
 
     local wailsAliveHeartbeat = type(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0

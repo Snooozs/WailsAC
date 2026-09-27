@@ -1982,6 +1982,43 @@ deployed/getestet.
   Ist das Fahrzeug von einem anderen verbundenen Spieler erzeugt (`NetworkGetFirstEntityOwner`) oder sitzt
   einer darin → sofort Ban unter `Teleport`. Nur ein serverseitiger `movement`-Grant entschuldigt das,
   bewusst **nicht** der Client-Movement-Witness. Warp ins eigene oder unbesessene Fahrzeug läuft über die Fahrzeug-Teleport-Hülle oben (Strike statt Sofort-Ban).
+- **Macho-Menü-Lanes (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, alle vier
+  Schalter standardmäßig aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Grundlage
+  ist die Analyse der geleakten Macho-Menüs (nicht im Repo). Die Menüs injizieren fast alles per
+  `MachoInjectResource(Raw)` in **`monitor`** (txAdmin) oder in eine beliebige Resource (`any`),
+  hooken Waffen-Getter per `MachoHookNative` unterhalb von Lua und töten per
+  `ShootSingleBulletBetweenCoords` 0,5 m über dem Opfer mit Schaden 999999, meist nachdem sie sich
+  `vehicle_weapon_subcar_mg` oder eine Stungun gegeben haben. Tests: `scripts/test-server-lanes.mjs`
+  (echte Lua-VM), `test-shared-installer.mjs` (Injection-Guard), `test-legacy-detection-coverage.mjs`.
+  - **Creator-Arbitrierung.** `entityCreating` merkt sich pro netId den Ersteller (60 s, max. 2048,
+    nur solange `AntiSpawnIsolatedVehicles` oder `AntiMonitorInjection` an ist). Client-Reports, die
+    ein Entity per `netId=` benennen (`Vehicle without an owning script appeared at the player …`,
+    `Entity created by the txAdmin monitor resource …`), bannt der Server nur, wenn der Melder der
+    aufgezeichnete Ersteller ist; kein Record, netId 0, Modell- oder Epoch-Abweichung heißt kein Ban.
+    Grund: ein beim Opfer gespawntes Fahrzeug migriert zum Opfer, bevor dessen Client es sieht, und
+    hat dort nie ein Script — vorher wurde das **Opfer** gebannt.
+  - **`AntiRemoteSpawn`** (Server): Ped/Fahrzeug (Population 5–7) oder Objekt, erstellt > 150 m vom
+    eigenen Ped und horizontal ≤ 10 m neben einem anderen Spieler (bis 60 m darüber, Rain) -> sofort
+    Cancel. Strike erst, wenn der Ersteller 1,5 s später immer noch > 150 m weg ist (Teleport+Spawn
+    im selben Frame), höchstens ein Strike pro 3-s-Burst, 3 in 60 s -> Ban. Züge nie. Ram-Player mit
+    einem gekaperten Bestandsfahrzeug erzeugt nichts und wird hier nicht gesehen.
+  - **`AntiRemoteKill`** (Server, `weaponDamageEvent`, Treffer auf einen anderen Spieler, Kugelschaden):
+    Schaden ≥ 1000; Fahrzeugwaffe zu Fuß (`vehicleWeaponNames`); `parentGlobalId` ist der Ped eines
+    anderen Spielers (Framing); Waffe mit Reichweite, Ziel ≥ 10 m, replizierte Kamera stabil (zwei
+    Samples ≤ 30°) und > 100° neben dem Ziel. Jeder Treffer wird gecancelt; Ban 2 (Schaden,
+    Fahrzeugwaffe) bzw. 3 (Framing, Kamera) in 20–30 s. Server-`weapon`-Grant nimmt aus. DevMode
+    loggt jeden Treffer auf Spieler mit Rohfeldern. Offen: ob normale Treffer `weaponDamage` tragen.
+  - **`AntiMonitorInjection`** (Client): Fahrzeug, Ped oder Objekt mit `GetEntityScript == 'monitor'`.
+    txAdmin spawnt auf FiveM Fahrzeuge nur serverseitig (`CreateVehicleServerSetter`, der
+    Client-Pfad ist RedM-only) und clientseitig nur die drei Wild-Attack-Tiere
+    (`Trusted.TxAdminWildAttackModels`). `monitor` bleibt **uninstrumentiert** (Owner-Sperre
+    2026-09-23) — das hier beobachtet nur von außen.
+  - **`AntiCodeInjection`** (`shared.lua`, Client): 19 Spawn-/Kill-Natives (auch per
+    `Citizen.InvokeNative`-Hash) werden gewrappt; hat der Lua-Stack keinen Frame aus einer Datei der
+    Resource (`managedCallerInfo`), meldet `ReportInstalledInjection` (Marker `6`, ≤ 8/10 s pro
+    Resource). Stolperdraht, keine Mauer: injizierter Code teilt den Lua-State. Fehlalarm-Risiko:
+    Resources, die eigenen Code per `load()` unter fremdem Chunk-Namen nachladen. Der
+    `Citizen.InvokeNative`-Wrapper ist zugleich der erwartete Wert der Tier-A-Wache.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

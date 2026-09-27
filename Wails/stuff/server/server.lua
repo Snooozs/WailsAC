@@ -11088,6 +11088,11 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
     end) then
         return true
     end
+    if WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detectionType, reasonText, function()
+        acknowledgeDurableDetectionReport(src, reportId)
+    end) then
+        return true
+    end
 
     -- ACE bypass is an enforcement exemption for admitted gameplay detections only. The report
     -- still had to cross the authenticated heartbeat carrier and match an enabled policy revision.
@@ -13388,6 +13393,99 @@ function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detecti
     acknowledge()
     return true
 end
+
+-- Who created a networked entity, captured in entityCreating where the creating client is still
+-- the owner. A menu that spawns an entity at another player lets OneSync hand it to that player
+-- before their client first sees it, and on the receiving client a migrated entity never has an
+-- owning script: the victim's own client then reported "scriptless vehicle at the player" and the
+-- victim was banned. Client reports that describe an entity by netId are therefore arbitrated here
+-- against this record, and only the creator can be banned for them. No record means no ban.
+WailsSessionSecurityPrivate.entityCreatorLimits = { ttlMs = 60000, maxRecords = 2048 }
+WailsSessionSecurityPrivate.entityCreators = { byNetId = {}, count = 0 }
+function WailsSessionSecurityPrivate.recordEntityCreator(entity, creator, entityType)
+    local P = WailsSessionSecurityPrivate
+    local netOk, netId = pcall(NetworkGetNetworkIdFromEntity, entity)
+    if not netOk or type(netId) ~= 'number' or netId <= 0 then return end
+    local modelOk, model = pcall(GetEntityModel, entity)
+    if not modelOk or type(model) ~= 'number' then return end
+    local store = P.entityCreators
+    local now = GetGameTimer()
+    if store.byNetId[netId] == nil and store.count >= P.entityCreatorLimits.maxRecords then
+        local kept, count = {}, 0
+        for id, record in pairs(store.byNetId) do
+            if P.timerElapsed(now, record.at) <= P.entityCreatorLimits.ttlMs then
+                kept[id] = record
+                count = count + 1
+            end
+        end
+        -- Still full of fresh records: forget them all. A missing record only ever means "no ban".
+        if count >= P.entityCreatorLimits.maxRecords then kept, count = {}, 0 end
+        store.byNetId, store.count = kept, count
+    end
+    if store.byNetId[netId] == nil then store.count = store.count + 1 end
+    store.byNetId[netId] = {
+        creator = creator,
+        epoch = P.connectionEpochs[creator],
+        model = model % 4294967296,
+        entityType = entityType,
+        at = now,
+    }
+end
+function WailsSessionSecurityPrivate.entityCreatorFor(netId, model)
+    local P = WailsSessionSecurityPrivate
+    local record = P.entityCreators.byNetId[netId]
+    if type(record) ~= 'table' or P.timerElapsed(GetGameTimer(), record.at) > P.entityCreatorLimits.ttlMs then
+        return nil
+    end
+    if model ~= nil and record.model ~= model % 4294967296 then return nil end
+    if P.connectionEpochs[record.creator] ~= record.epoch then return nil end
+    return record.creator
+end
+-- Report reasons that name an entity by netId. Anything else under these types (the unknown-script
+-- branch of AntiSpawnIsolatedVehicles, the in-vehicle branch) keeps the normal path.
+WailsSessionSecurityPrivate.entityCreatorReportShapes = {
+    AntiSpawnIsolatedVehicles = {
+        prefix = 'Vehicle without an owning script appeared at the player ',
+        pattern = '^Vehicle without an owning script appeared at the player model=(%-?%d+) netId=(%d+)$',
+    },
+    AntiMonitorInjection = {
+        prefix = 'Entity created by the txAdmin monitor resource ',
+        pattern = '^Entity created by the txAdmin monitor resource type=%d model=(%-?%d+) netId=(%d+)$',
+    },
+}
+function WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detectionType, reason, acknowledge)
+    local P = WailsSessionSecurityPrivate
+    local shape = P.entityCreatorReportShapes[detectionType]
+    if not shape or type(reason) ~= 'string' or reason:sub(1, #shape.prefix) ~= shape.prefix then return false end
+    local modelText, netIdText = reason:match(shape.pattern)
+    local model, netId = tonumber(modelText), tonumber(netIdText)
+    if not model or not netId then
+        logPlayerDev(src, ('%s report not banned: unreadable entity reference'):format(detectionType))
+        acknowledge()
+        return true
+    end
+    if netId == 0 then
+        logPlayerDev(src, ('%s report not banned: entity model=%.0f was never networked'):format(detectionType, model))
+        acknowledge()
+        return true
+    end
+    local creator = P.entityCreatorFor(netId, model)
+    if creator == nil then
+        logPlayerDev(src, ('%s report not banned: no creator on record for netId=%d model=%.0f'):format(
+            detectionType, netId, model
+        ))
+        acknowledge()
+        return true
+    end
+    if creator ~= src then
+        logPlayerDev(src, ('%s report not banned: netId=%d model=%.0f was created by player %s, not the reporter'):format(
+            detectionType, netId, model, tostring(creator)
+        ))
+        acknowledge()
+        return true
+    end
+    return false
+end
 function WailsSessionSecurityPrivate.decideWeaponSuspicion(src, hash, entry)
     local P = WailsSessionSecurityPrivate
     -- The policy or the player's standing may have changed while the report waited. Every exit
@@ -13978,6 +14076,13 @@ local function handleSecureDetectionReport(src, body)
     -- above). It sits before the exemptions below because it applies them itself: an exempt or
     -- granted player still has to get the client's suspicion resolved, not just ACKed.
     if WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detectionType, reason, function()
+        acknowledgeDurableDetectionReport(src, reportId)
+    end) then
+        return
+    end
+    -- A report naming an entity by netId only ever bans that entity's creator; see the creator
+    -- record above. Also before the exemptions: a non-creator is resolved, not merely exempted.
+    if WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detectionType, reason, function()
         acknowledgeDurableDetectionReport(src, reportId)
     end) then
         return
@@ -17402,6 +17507,98 @@ end)
         vehicleGodmodeWindowMs = 20000,
         vehicleShooterRadius = 250.0,
         vehicleHits = {},
+        -- AntiRemoteSpawn: an entity a player creates far from their own ped, right at another
+        -- player (vehicle rain, spawn-on-player, attacker peds, cages). The victim window reaches
+        -- well above the victim because rain drops vehicles from 20-40m. The delayed second look
+        -- is what separates "teleported to a garage and spawned there" (ped arrives) from a menu
+        -- (ped stays away); the strike count keeps a lone coincidence from banning.
+        remoteSpawnDistance = 150.0,
+        remoteSpawnVictimRadius = 10.0,
+        remoteSpawnVictimBelow = 5.0,
+        remoteSpawnVictimAbove = 60.0,
+        remoteSpawnConfirmMs = 1500,
+        remoteSpawnStrikes = 3,
+        remoteSpawnWindowMs = 60000,
+        remoteSpawnMaxPending = 8,
+        remoteSpawnBurstMs = 3000,
+        remoteSpawnPending = {},
+        remoteSpawnLastStrike = {},
+        -- AntiRemoteKill. Kill-player menus fire ShootSingleBulletBetweenCoords half a metre above
+        -- the victim with the shooter as owner and a damage override of 999999, usually after
+        -- handing themselves a vehicle weapon on foot. Each of the signatures below cancels the hit
+        -- at once (the victim survives) and bans on a short strike series.
+        killOverrideDamage = 1000,
+        killStrikes = 2,
+        killWindowMs = 30000,
+        killAimMinDistance = 10.0,
+        killAimDegrees = 100.0,
+        killAimStableDegrees = 30.0,
+        killAimStrikes = 3,
+        killAimWindowMs = 20000,
+        killCamera = {},
+        vehicleWeaponNames = {
+            'VEHICLE_WEAPON_ROTORS', 'VEHICLE_WEAPON_TANK', 'VEHICLE_WEAPON_SPACE_ROCKET',
+            'VEHICLE_WEAPON_PLANE_ROCKET', 'VEHICLE_WEAPON_PLAYER_LASER', 'VEHICLE_WEAPON_PLAYER_BULLET',
+            'VEHICLE_WEAPON_PLAYER_BUZZARD', 'VEHICLE_WEAPON_PLAYER_HUNTER', 'VEHICLE_WEAPON_PLAYER_LAZER',
+            'VEHICLE_WEAPON_ENEMY_LASER', 'VEHICLE_WEAPON_SEARCHLIGHT', 'VEHICLE_WEAPON_RADAR',
+            'VEHICLE_WEAPON_WATER_CANNON', 'VEHICLE_WEAPON_TURRET_INSURGENT', 'VEHICLE_WEAPON_TURRET_TECHNICAL',
+            'VEHICLE_WEAPON_NOSE_TURRET_VALKYRIE', 'VEHICLE_WEAPON_PLAYER_SAVAGE', 'VEHICLE_WEAPON_TURRET_LIMO',
+            'VEHICLE_WEAPON_CANNON_BLAZER', 'VEHICLE_WEAPON_TURRET_BOXVILLE', 'VEHICLE_WEAPON_RUINER_BULLET',
+            'VEHICLE_WEAPON_RUINER_ROCKET', 'VEHICLE_WEAPON_HUNTER_MG', 'VEHICLE_WEAPON_HUNTER_MISSILE',
+            'VEHICLE_WEAPON_HUNTER_CANNON', 'VEHICLE_WEAPON_HUNTER_BARRAGE', 'VEHICLE_WEAPON_TULA_NOSEMG',
+            'VEHICLE_WEAPON_TULA_MG', 'VEHICLE_WEAPON_TULA_DUALMG', 'VEHICLE_WEAPON_TULA_MINIGUN',
+            'VEHICLE_WEAPON_SEABREEZE_MG', 'VEHICLE_WEAPON_MICROLIGHT_MG', 'VEHICLE_WEAPON_DOGFIGHTER_MG',
+            'VEHICLE_WEAPON_DOGFIGHTER_MISSILE', 'VEHICLE_WEAPON_MOGUL_NOSE', 'VEHICLE_WEAPON_MOGUL_DUALNOSE',
+            'VEHICLE_WEAPON_MOGUL_TURRET', 'VEHICLE_WEAPON_MOGUL_DUALTURRET', 'VEHICLE_WEAPON_ROGUE_MG',
+            'VEHICLE_WEAPON_ROGUE_CANNON', 'VEHICLE_WEAPON_ROGUE_MISSILE', 'VEHICLE_WEAPON_BOMBUSHKA_DUALMG',
+            'VEHICLE_WEAPON_BOMBUSHKA_CANNON', 'VEHICLE_WEAPON_HAVOK_MINIGUN', 'VEHICLE_WEAPON_VIGILANTE_MG',
+            'VEHICLE_WEAPON_VIGILANTE_MISSILE', 'VEHICLE_WEAPON_TURRET_AVENGER', 'VEHICLE_WEAPON_AVENGER_CANNON',
+            'VEHICLE_WEAPON_BARRAGE_TOP_MG', 'VEHICLE_WEAPON_BARRAGE_TOP_MINIGUN', 'VEHICLE_WEAPON_BARRAGE_REAR_MG',
+            'VEHICLE_WEAPON_BARRAGE_REAR_MINIGUN', 'VEHICLE_WEAPON_BARRAGE_REAR_GL', 'VEHICLE_WEAPON_CHERNO_MISSILE',
+            'VEHICLE_WEAPON_COMET_MG', 'VEHICLE_WEAPON_DELUXO_MG', 'VEHICLE_WEAPON_DELUXO_MISSILE',
+            'VEHICLE_WEAPON_KHANJALI_CANNON', 'VEHICLE_WEAPON_KHANJALI_CANNON_HEAVY', 'VEHICLE_WEAPON_KHANJALI_MG',
+            'VEHICLE_WEAPON_KHANJALI_GL', 'VEHICLE_WEAPON_REVOLTER_MG', 'VEHICLE_WEAPON_SAVESTRA_MG',
+            'VEHICLE_WEAPON_SUBCAR_MG', 'VEHICLE_WEAPON_SUBCAR_MISSILE', 'VEHICLE_WEAPON_SUBCAR_TORPEDO',
+            'VEHICLE_WEAPON_THRUSTER_MG', 'VEHICLE_WEAPON_THRUSTER_MISSILE', 'VEHICLE_WEAPON_VISERIS_MG',
+            'VEHICLE_WEAPON_VOLATOL_DUALMG', 'VEHICLE_WEAPON_AKULA_TURRET_SINGLE', 'VEHICLE_WEAPON_AKULA_TURRET_DUAL',
+            'VEHICLE_WEAPON_AKULA_MINIGUN', 'VEHICLE_WEAPON_AKULA_MISSILE', 'VEHICLE_WEAPON_AKULA_BARRAGE',
+            'VEHICLE_WEAPON_APC_CANNON', 'VEHICLE_WEAPON_APC_MISSILE', 'VEHICLE_WEAPON_APC_MG',
+            'VEHICLE_WEAPON_ARDENT_MG', 'VEHICLE_WEAPON_CARACARA_MG', 'VEHICLE_WEAPON_CARACARA_MINIGUN',
+            'VEHICLE_WEAPON_DUNE_MG', 'VEHICLE_WEAPON_DUNE_GRENADELAUNCHER', 'VEHICLE_WEAPON_DUNE_MINIGUN',
+            'VEHICLE_WEAPON_HALFTRACK_DUALMG', 'VEHICLE_WEAPON_HALFTRACK_QUADMG', 'VEHICLE_WEAPON_INSURGENT_MINIGUN',
+            'VEHICLE_WEAPON_MENACER_MG', 'VEHICLE_WEAPON_MOBILEOPS_CANNON', 'VEHICLE_WEAPON_NIGHTSHARK_MG',
+            'VEHICLE_WEAPON_OPPRESSOR_MG', 'VEHICLE_WEAPON_OPPRESSOR_MISSILE', 'VEHICLE_WEAPON_OPPRESSOR2_MG',
+            'VEHICLE_WEAPON_OPPRESSOR2_CANNON', 'VEHICLE_WEAPON_OPPRESSOR2_MISSILE', 'VEHICLE_WEAPON_PATRIOT2_MG',
+            'VEHICLE_WEAPON_PATRIOT3_MG', 'VEHICLE_WEAPON_POUNDER2_MINI', 'VEHICLE_WEAPON_POUNDER2_MISSILE',
+            'VEHICLE_WEAPON_POUNDER2_BARRAGE', 'VEHICLE_WEAPON_POUNDER2_GL', 'VEHICLE_WEAPON_SCRAMJET_MG',
+            'VEHICLE_WEAPON_SCRAMJET_MISSILE', 'VEHICLE_WEAPON_SPEEDO4_MG', 'VEHICLE_WEAPON_SPEEDO4_TURRET_MG',
+            'VEHICLE_WEAPON_SPEEDO4_TURRET_MINI', 'VEHICLE_WEAPON_STROMBERG_MG', 'VEHICLE_WEAPON_STROMBERG_MISSILE',
+            'VEHICLE_WEAPON_TAMPA_MISSILE', 'VEHICLE_WEAPON_TAMPA_MORTAR', 'VEHICLE_WEAPON_TAMPA_FIXEDMINIGUN',
+            'VEHICLE_WEAPON_TAMPA_DUALMINIGUN', 'VEHICLE_WEAPON_TECHNICAL_MINIGUN', 'VEHICLE_WEAPON_TRAILER_QUADMG',
+            'VEHICLE_WEAPON_TRAILER_DUALAA', 'VEHICLE_WEAPON_TRAILER_MISSILE', 'VEHICLE_WEAPON_BRUISER_MG',
+            'VEHICLE_WEAPON_BRUTUS_MG', 'VEHICLE_WEAPON_DOMINATOR4_MG', 'VEHICLE_WEAPON_IMPALER2_50CAL',
+            'VEHICLE_WEAPON_IMPERATOR_50CAL', 'VEHICLE_WEAPON_ISSI4_50CAL', 'VEHICLE_WEAPON_SLAMVAN4_50CAL',
+            'VEHICLE_WEAPON_ZR380_50CAL', 'VEHICLE_WEAPON_DEATHBIKE_DUALMINIGUN', 'VEHICLE_WEAPON_DEATHBIKE2_MINIGUN_LASER',
+            'VEHICLE_WEAPON_MONSTER3_GLKIN', 'VEHICLE_WEAPON_SCARAB_50CAL', 'VEHICLE_WEAPON_MINITANK_RIFLE',
+            'VEHICLE_WEAPON_MINITANK_FLAME', 'VEHICLE_WEAPON_MINITANK_MG', 'VEHICLE_WEAPON_TOREADOR_MISSILE',
+            'VEHICLE_WEAPON_JB700_MG', 'VEHICLE_WEAPON_ANNIHILATOR2_MG', 'VEHICLE_WEAPON_ANNIHILATOR2_MISSILE',
+            'VEHICLE_WEAPON_ANNIHILATOR2_MINI', 'VEHICLE_WEAPON_PATROLBOAT_DUALMG', 'VEHICLE_WEAPON_STRIKEFORCE_MG',
+            'VEHICLE_WEAPON_STRIKEFORCE_CANNON', 'VEHICLE_WEAPON_STRIKEFORCE_MISSILE', 'VEHICLE_WEAPON_BUFFALO4_MG',
+            'VEHICLE_WEAPON_CHAMPION_MG', 'VEHICLE_WEAPON_DEITY_MG', 'VEHICLE_WEAPON_GRANGER2_MG',
+            'VEHICLE_WEAPON_JUBILEE_MG', 'VEHICLE_WEAPON_TITAN2_MG', 'VEHICLE_WEAPON_RCTANK_GUN',
+            'VEHICLE_WEAPON_RCTANK_FLAME', 'VEHICLE_WEAPON_RCTANK_ROCKET', 'VEHICLE_WEAPON_RCTANK_LAZER',
+            'VEHICLE_WEAPON_BOMB', 'VEHICLE_WEAPON_BOMB_CLUSTER', 'VEHICLE_WEAPON_BOMB_GAS',
+            'VEHICLE_WEAPON_BOMB_INCENDIARY', 'VEHICLE_WEAPON_BOMB_STANDARD_WIDE',
+            -- Seen in the leaked Macho menus (kill-player payloads).
+            'VEHICLE_WEAPON_AATANK', 'VEHICLE_WEAPON_AKULA_TURRET', 'VEHICLE_WEAPON_AVENGER3_MINIGUN',
+            'VEHICLE_WEAPON_BARRAGE_TOP_GL', 'VEHICLE_WEAPON_HACKER_MISSILE', 'VEHICLE_WEAPON_INSURGENT3_MINIGUN',
+            'VEHICLE_WEAPON_MOGUL_DUAL_NOSE', 'VEHICLE_WEAPON_MOGUL_DUAL_TURRET', 'VEHICLE_WEAPON_MULE4_MG',
+            'VEHICLE_WEAPON_MULE4_MISSILE', 'VEHICLE_WEAPON_MULE4_TURRET_GL', 'VEHICLE_WEAPON_PATRIOT3_MINIGUN',
+            'VEHICLE_WEAPON_RAIJU_CANNON', 'VEHICLE_WEAPON_STREAMER_NOSEMG', 'VEHICLE_WEAPON_STRIKEFORCE_BARRAGE',
+            'VEHICLE_WEAPON_SUBMARINECRASH', 'VEHICLE_WEAPON_SUBMARINE_MISSILES', 'VEHICLE_WEAPON_SUBMARINE_TORPEDOES',
+            'VEHICLE_WEAPON_TAMPA_FIXEDMG', 'VEHICLE_WEAPON_TECHNICAL3_MINIGUN', 'VEHICLE_WEAPON_TURRET_MINISUB',
+            'VEHICLE_WEAPON_TURRET_VALKYRIE', 'VEHICLE_WEAPON_ZR3802_50CAL_LASER',
+        },
     }
     -- Resolves weapon hashes lazily: GetHashKey is not guaranteed before the first event.
     local function serverLaneWeaponInfo(weaponType)
@@ -18356,6 +18553,9 @@ end)
         burnPlayerStrikes[src] = nil
         foreignEntityEventStrikes[src] = nil
         serverLaneState.camera[src] = nil
+        serverLaneState.killCamera[src] = nil
+        serverLaneState.remoteSpawnPending[src] = nil
+        serverLaneState.remoteSpawnLastStrike[src] = nil
         serverLaneState.skipJudged[src] = nil
         serverLaneState.vehicleHits[src] = nil
         spoofedBulletChallengeSequences[src] = nil
@@ -18388,6 +18588,109 @@ end)
         if state.count < threshold then return false, state.count end
         playerState[key] = nil
         return true, state.count
+    end
+
+    -- AntiRemoteSpawn. Vehicle rain, "spawn ped/vehicle on player" and cages from the leaked Macho
+    -- menus all create the entity right at the victim while the menu user stands somewhere else.
+    -- Population type 5 counts as well: releasing the entity at once is how those menus walk past
+    -- the 6/7 checks. Cancelled at once so the victim is never hit; the strike only lands if the
+    -- creator is still far away a moment later, which excludes "teleported to the garage and
+    -- spawned the car in the same frame" where the server still had the old ped position.
+    function serverLaneState.judgeRemoteSpawn(entity, sender, entityType, populationType)
+        local lane = serverLaneState
+        if entityType ~= 1 and entityType ~= 2 and entityType ~= 3 then return false end
+        if entityType ~= 3 and (type(populationType) ~= 'number' or populationType < 5 or populationType > 7) then
+            return false
+        end
+        if not activeFor(sender, 'AntiRemoteSpawn') then return false end
+        if entityType == 1 then
+            local playerOk, isPlayer = pcall(IsPedAPlayer, entity)
+            if not playerOk or isPlayer == true or isPlayer == 1 then return false end
+        elseif entityType == 2 then
+            -- A mission train arrives as one creation per carriage, wherever the hosting client is.
+            local typeOk, vehicleType = pcall(GetVehicleType, entity)
+            if not typeOk or vehicleType == 'train' then return false end
+        end
+        if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') == true then return false end
+        local senderPed = GetPlayerPed(sender)
+        if not senderPed or senderPed == 0 then return false end
+        local entityOk, entityCoords = pcall(GetEntityCoords, entity)
+        local senderOk, senderCoords = pcall(GetEntityCoords, senderPed)
+        if not entityOk or not senderOk or not entityCoords or not senderCoords then return false end
+        -- Near the origin the position is most likely not written yet: never judged.
+        if math.abs(entityCoords.x) <= 1.0 and math.abs(entityCoords.y) <= 1.0 then return false end
+        local senderDistance = #(entityCoords - senderCoords)
+        if senderDistance <= lane.remoteSpawnDistance then return false end
+        local victim = nil
+        local radiusSquared = lane.remoteSpawnVictimRadius * lane.remoteSpawnVictimRadius
+        for _, playerId in ipairs(GetPlayers()) do
+            local other = tonumber(playerId)
+            local otherPed = other and other ~= sender and GetPlayerPed(other) or 0
+            if otherPed and otherPed ~= 0 then
+                local otherOk, otherCoords = pcall(GetEntityCoords, otherPed)
+                if otherOk and otherCoords then
+                    local dx, dy = entityCoords.x - otherCoords.x, entityCoords.y - otherCoords.y
+                    local dz = entityCoords.z - otherCoords.z
+                    if dx * dx + dy * dy <= radiusSquared
+                        and dz >= -lane.remoteSpawnVictimBelow and dz <= lane.remoteSpawnVictimAbove
+                    then
+                        victim = other
+                        break
+                    end
+                end
+            end
+        end
+        if not victim then return false end
+        CancelEvent()
+        local modelOk, model = pcall(GetEntityModel, entity)
+        model = modelOk and type(model) == 'number' and model % 4294967296 or 0
+        logPlayerDev(sender, ('cancelled entity type=%d model=%.0f created next to player %d, %.0fm from the creator'):format(
+            entityType, model, victim, senderDistance
+        ))
+        local pending = lane.remoteSpawnPending[sender] or 0
+        if pending >= lane.remoteSpawnMaxPending then return true end
+        lane.remoteSpawnPending[sender] = pending + 1
+        local epoch = WailsSessionSecurityPrivate.connectionEpochs[sender]
+        local spawnAt = vector3(entityCoords.x, entityCoords.y, entityCoords.z)
+        Citizen.SetTimeout(lane.remoteSpawnConfirmMs, function()
+            local remaining = (lane.remoteSpawnPending[sender] or 1) - 1
+            lane.remoteSpawnPending[sender] = remaining > 0 and remaining or nil
+            if WailsSessionSecurityPrivate.connectionEpochs[sender] ~= epoch
+                or not activeFor(sender, 'AntiRemoteSpawn')
+            then
+                return
+            end
+            local ped = GetPlayerPed(sender)
+            local pedOk, pedCoords = pcall(GetEntityCoords, ped)
+            if not ped or ped == 0 or not pedOk or not pedCoords then return end
+            local laterDistance = #(pedCoords - spawnAt)
+            if laterDistance <= lane.remoteSpawnDistance then
+                logPlayerDev(sender, ('remote entity spawn not counted: creator is %.0fm from it now'):format(laterDistance))
+                return
+            end
+            -- One strike per burst: a single job that spawns a vehicle with its guards is one
+            -- event, and a lone coincidence must never reach the threshold on its own.
+            local now = GetGameTimer()
+            local last = lane.remoteSpawnLastStrike[sender]
+            if last and last.epoch == epoch
+                and WailsSessionSecurityPrivate.timerElapsed(now, last.at) < lane.remoteSpawnBurstMs
+            then
+                return
+            end
+            lane.remoteSpawnLastStrike[sender] = { at = now, epoch = epoch }
+            local confirmed, count = strikeState(
+                foreignEntityEventStrikes, sender, 'remote-spawn', lane.remoteSpawnStrikes, lane.remoteSpawnWindowMs
+            )
+            logPlayerDev(sender, ('remote entity spawn next to player %d, creator %.0fm away %d/%d'):format(
+                victim, laterDistance, count, lane.remoteSpawnStrikes
+            ))
+            if confirmed then
+                ban(sender, 'AntiRemoteSpawn', ('Spawned entities next to other players from %.0fm away in %d separate bursts (last model %.0f)'):format(
+                    laterDistance, count, model
+                ))
+            end
+        end)
+        return true
     end
 
     -- Sampled once per movement tick. Every lane has its own switch (off by default) and also
@@ -18625,6 +18928,7 @@ end)
                 burnPlayerStrikes = {}
                 foreignEntityEventStrikes = {}
                 serverLaneState.camera = {}
+                serverLaneState.killCamera = {}
                 serverLaneState.skipJudged = {}
                 serverLaneState.vehicleHits = {}
                 spoofedBulletChallengeSequences = {}
@@ -18690,6 +18994,21 @@ end)
                                         healthOk and type(health) == 'number' and health > 101
                                     )
                                 end
+                            end
+                        end
+                        -- AntiRemoteKill camera history: the aim check only judges a hit while the
+                        -- replicated camera has been steady, so it needs the previous reading.
+                        if activeFor(src, 'AntiRemoteKill', now) then
+                            local rotOk, rotation = pcall(GetPlayerCameraRotation, src)
+                            if rotOk and rotation then
+                                local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+                                local record = serverLaneState.killCamera[src]
+                                if not record or record.epoch ~= epoch then
+                                    record = { epoch = epoch }
+                                    serverLaneState.killCamera[src] = record
+                                end
+                                record.previousHeading, record.previousAt = record.heading, record.at
+                                record.heading, record.at = math.deg(rotation.z), now
                             end
                         end
                         -- WeaponBlacklist, server-authoritative. The client lane removes the weapon
@@ -19765,14 +20084,94 @@ end)
         end
     end)
 
+    -- AntiRemoteKill, judged on a bullet hit against another player. Built from the kill-player
+    -- payloads of the leaked Macho menus; every signature cancels the hit so the victim survives.
+    -- Returns true when the event was cancelled.
+    function serverLaneState.judgeRemoteKill(sender, senderPed, target, hitEntity, weaponType, damage, parentGlobalId)
+        local lane = serverLaneState
+        local payload = weaponType % 4294967296
+        if not lane.vehicleWeapons then
+            local hashes = {}
+            for _, name in ipairs(lane.vehicleWeaponNames) do hashes[GetHashKey(name) % 4294967296] = true end
+            lane.vehicleWeapons = hashes
+        end
+        if WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon') == true then return false end
+        local function strike(key, threshold, windowMs, detail)
+            CancelEvent()
+            local confirmed, count = strikeState(foreignEntityEventStrikes, sender, key, threshold, windowMs)
+            logPlayerDev(sender, ('%s against player %d %d/%d'):format(detail, target, count, threshold))
+            if confirmed then
+                ban(sender, 'AntiRemoteKill', ('%s against players, %d times'):format(detail, count))
+            end
+            return true
+        end
+        -- 1. Damage override. ShootSingleBulletBetweenCoords with 999999 damage; no gun does 1000.
+        if damage >= lane.killOverrideDamage then
+            return strike('kill-damage', lane.killStrikes, lane.killWindowMs,
+                ('Bullet hit with damage %.0f (weapon %.0f)'):format(damage, payload))
+        end
+        local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, senderPed, false)
+        local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, senderPed, false)
+        local movement = trustedMovement[sender]
+        local onFoot = vehicleOk and vehicle == 0 and anyOk and anyVehicle ~= true and anyVehicle ~= 1
+            and not (type(movement) == 'table' and movement.status == 'IN_VEHICLE')
+        -- 2. A vehicle weapon fired by a ped on foot (vehicle_weapon_subcar_mg is the favourite).
+        if onFoot and lane.vehicleWeapons[payload] == true then
+            return strike('kill-vehicle-weapon', lane.killStrikes, lane.killWindowMs,
+                ('Vehicle weapon %.0f fired on foot'):format(payload))
+        end
+        -- 3. Framing: the bullet names another player's ped as its source. Only the shooter's own
+        -- client sends the damage event for its bullets, so the source is always its own ped.
+        if parentGlobalId and parentGlobalId > 0 then
+            local parentOk, parent = pcall(NetworkGetEntityFromNetworkId, parentGlobalId)
+            if parentOk and parent and parent ~= 0 and parent ~= senderPed and DoesEntityExist(parent)
+                and GetEntityType(parent) == 1 and (IsPedAPlayer(parent) == true or IsPedAPlayer(parent) == 1)
+            then
+                return strike('kill-framing', lane.killAimStrikes, lane.killAimWindowMs,
+                    ('Bullet attributed to another player\'s ped (weapon %.0f)'):format(payload))
+            end
+        end
+        -- 4. Aim direction: a gun hit on a player behind or beside a shooter whose camera has been
+        -- steady. A magic bullet leaves the camera wherever the menu user happened to look.
+        local range, longRange = serverLaneWeaponInfo(payload)
+        if not onFoot or not (range or longRange) then return false end
+        local camera = lane.killCamera[sender]
+        if type(camera) ~= 'table' or camera.epoch ~= WailsSessionSecurityPrivate.connectionEpochs[sender]
+            or type(camera.previousHeading) ~= 'number'
+        then
+            return false
+        end
+        local rotOk, rotation = pcall(GetPlayerCameraRotation, sender)
+        local shooterOk, shooterCoords = pcall(GetEntityCoords, senderPed)
+        local victimOk, victimCoords = pcall(GetEntityCoords, hitEntity)
+        if not rotOk or not rotation or not shooterOk or not victimOk or not shooterCoords or not victimCoords then
+            return false
+        end
+        local dx, dy = victimCoords.x - shooterCoords.x, victimCoords.y - shooterCoords.y
+        if dx * dx + dy * dy < lane.killAimMinDistance * lane.killAimMinDistance then return false end
+        local function angle(a, b) return math.abs((a - b + 180) % 360 - 180) end
+        local heading = math.deg(rotation.z)
+        if angle(heading, camera.heading) > lane.killAimStableDegrees
+            or angle(camera.heading, camera.previousHeading) > lane.killAimStableDegrees
+        then
+            return false
+        end
+        local bearing = math.deg(math.atan(-dx, dy))
+        local off = angle(heading, bearing)
+        if off <= lane.killAimDegrees then return false end
+        return strike('kill-aim', lane.killAimStrikes, lane.killAimWindowMs,
+            ('Gun hit %.0f degrees away from a steady camera (weapon %.0f)'):format(off, payload))
+    end
+
     AddEventHandler('weaponDamageEvent', function(sender, data)
         sender = validPlayer(sender)
         if not sender or type(data) ~= 'table' then return end
         local antiKillActive = activeFor(sender, 'AntiKill')
         local antiSuperPunchActive = activeFor(sender, 'AntiSuperPunch')
         local antiSpoofedBulletsActive = activeFor(sender, 'AntiSpoofedBullets')
+        local remoteKillActive = activeFor(sender, 'AntiRemoteKill')
         local senderDamageAggregateCounted = antiKillActive or antiSuperPunchActive
-            or antiSpoofedBulletsActive
+            or antiSpoofedBulletsActive or remoteKillActive
         local weaponType = tonumber(data.weaponType) or 0
         local damage = tonumber(data.weaponDamage) or 0
         local flags = tonumber(data.damageFlags) or 0
@@ -19903,6 +20302,27 @@ end)
                     return
                 end
             end
+        end
+        -- DevMode: every hit on another player with its raw payload, to read the signature of a
+        -- menu we have not seen yet straight out of the player dev log.
+        local hitPlayerTarget = (DEV or remoteKillActive) and hitEntity ~= 0 and DoesEntityExist(hitEntity)
+            and IsPedAPlayer(hitEntity) and validPlayer(NetworkGetEntityOwner(hitEntity)) or nil
+        if hitPlayerTarget == sender then hitPlayerTarget = nil end
+        if DEV and hitPlayerTarget then
+            logPlayerDev(sender, ('hit player %d weapon=%.0f damage=%s override=%s flags=%s type=%s parent=%s willKill=%s held=%s'):format(
+                hitPlayerTarget, weaponType % 4294967296, tostring(damage), tostring(data.overrideDefaultDamage),
+                tostring(flags), tostring(damageType), tostring(parentGlobalId), tostring(data.willKill),
+                tostring(senderPed ~= 0 and GetSelectedPedWeapon(senderPed) or nil)
+            ))
+        end
+        if hitPlayerTarget and (damageType == 3 or damageType == 10) and not fists
+            and senderPed ~= 0 and DoesEntityExist(senderPed)
+            and remoteKillActive
+            and serverLaneState.judgeRemoteKill(
+                sender, senderPed, hitPlayerTarget, hitEntity, weaponType, damage, parentGlobalId
+            )
+        then
+            return
         end
         if antiSuperPunchActive and fists then
             local impossiblePlayerPunch = parentGlobalId == 0 and damageType == 3 and damage > 500
@@ -20507,6 +20927,18 @@ end)
         local sender = validPlayer(NetworkGetEntityOwner(entity))
         if not sender then return end
         local entityType = GetEntityType(entity)
+        -- Creator record for the netId-based client reports, before any lane can return. Ambient
+        -- population (types 1-4) is never the subject of such a report and is skipped for cost.
+        local recordCreator = enabled('AntiSpawnIsolatedVehicles') or enabled('AntiMonitorInjection')
+        if (entityType == 3 or entityType == 1 or entityType == 2)
+            and (recordCreator or enabled('AntiRemoteSpawn'))
+        then
+            local creatorPopulation = entityType == 3 and 7 or GetEntityPopulationType(entity)
+            if recordCreator and type(creatorPopulation) == 'number' and creatorPopulation >= 5 then
+                WailsSessionSecurityPrivate.recordEntityCreator(entity, sender, entityType)
+            end
+            if serverLaneState.judgeRemoteSpawn(entity, sender, entityType, creatorPopulation) then return end
+        end
         local isPed = entityType == 1
         local isVehicle = entityType == 2
         local spawnVehicleAiActive = isVehicle and activeFor(sender, 'SpawnVehicleAI')

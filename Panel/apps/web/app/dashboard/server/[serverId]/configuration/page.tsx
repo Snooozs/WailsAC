@@ -183,7 +183,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     description: "Judged only on the server",
     detections: [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
-      "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode",
+      "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
     ],
   },
   {
@@ -206,8 +206,8 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Misc Detections",
     description: "Resource, task and voice protection",
     detections: [
-      "AntiResourceStop", "AntiResourceInjection", "AntiClearTasks", "AntiBurnPlayer", "AntiVoiceExploits",
-      "ForcedAnimationBlock",
+      "AntiResourceStop", "AntiResourceInjection", "AntiMonitorInjection", "AntiCodeInjection",
+      "AntiClearTasks", "AntiBurnPlayer", "AntiVoiceExploits", "ForcedAnimationBlock",
     ],
     policy: ["BlackListedAnimations"],
   },
@@ -440,7 +440,8 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits", "AntiRemoteExplosions",
   "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
   "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
-  "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents",
+  "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
+  "AntiMonitorInjection", "AntiCodeInjection",
 ]);
 
 function detectionWarning(key: string) {
@@ -465,6 +466,18 @@ function optionDescription(key: string) {
   }
   if (key === "AntiLongRangeHits") {
     return "Detects hits from further away than the weapon can shoot.";
+  }
+  if (key === "AntiRemoteSpawn") {
+    return "Detects vehicles, peds and objects spawned next to another player from far away (vehicle rain, spawn on player). The spawn is always blocked; bans need three separate bursts.";
+  }
+  if (key === "AntiRemoteKill") {
+    return "Detects kill-player menus: bullets with impossible damage, vehicle weapons fired on foot, bullets credited to another player and hits far off a steady camera. The hit is always blocked.";
+  }
+  if (key === "AntiMonitorInjection") {
+    return "Detects vehicles, peds and objects created by the txAdmin monitor resource, where cheat menus inject their code. txAdmin itself spawns them server-side.";
+  }
+  if (key === "AntiCodeInjection") {
+    return "Detects spawn, explosion, bullet and weapon natives called by code injected into an instrumented resource instead of by its own files. Resources that load their own code under unusual names can trip it; test on staging.";
   }
   if (key === "AntiRemoteExplosions") {
     return "Detects explosions set off next to players from far away.";

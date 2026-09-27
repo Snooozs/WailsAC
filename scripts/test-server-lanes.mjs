@@ -33,6 +33,9 @@ const releasedPedHelpers = between("    local function entityRemainsAttributedTo
 const releasedVehicleBan = between("    local function banUnattributedReleasedVehicle", "    local function handleReleasedVehicleCreation", "released vehicle ban");
 const warpBlock = between("                                -- Warp into a vehicle.", "                                if current then\n", "vehicle warp lane");
 const explosionBlock = between("        -- An explosion of a type with no legitimate remote cause", "        if spawnExplosionActive", "explosion lane");
+const remoteKillJudge = between("    function serverLaneState.judgeRemoteKill(", "    AddEventHandler('weaponDamageEvent'", "remote kill judge");
+const remoteSpawnJudge = between("    function serverLaneState.judgeRemoteSpawn(", "    -- Sampled once per movement tick.", "remote spawn judge");
+const creatorArbitration = between("WailsSessionSecurityPrivate.entityCreatorLimits = {", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "creator arbitration");
 
 const program = `
 local cases = 0
@@ -166,6 +169,10 @@ end
 local function killLane(sender, data, antiKillActive)
     sender = validPlayer(sender)
     local weaponType = tonumber(data.weaponType) or 0
+    local damage = tonumber(data.weaponDamage) or 0
+    local flags = tonumber(data.damageFlags) or 0
+    local parentGlobalId = tonumber(data.parentGlobalId) or -1
+    local remoteKillActive = activeFor(sender, 'AntiRemoteKill')
     local damageType = tonumber(data.damageType) or 0
     local fists = weaponType == 2725352035
     local senderPed = GetPlayerPed(sender)
@@ -176,6 +183,21 @@ function NetworkGetFirstEntityOwner(e) return entities[e] and (entities[e].first
 function HasEntityBeenMarkedAsNoLongerNeeded(e) return entities[e].released == true end
 ${releasedPedHelpers}
 ${releasedVehicleBan}
+trustedMovement = {}
+local timers = {}
+Citizen = { SetTimeout = function(ms, fn) timers[#timers + 1] = { at = clock + ms, fn = fn } end }
+local function runTimers()
+    local due = timers
+    timers = {}
+    for _, timer in ipairs(due) do
+        if clock >= timer.at then timer.fn() else timers[#timers + 1] = timer end
+    end
+end
+function GetVehicleType(e) return entities[e] and entities[e].vehicleType or 'automobile' end
+function NetworkGetNetworkIdFromEntity(e) return entities[e] and entities[e].netId or 0 end
+${remoteKillJudge}
+${remoteSpawnJudge}
+${creatorArbitration}
 Wails = { RuntimeSettings = {} }
 serverMovementStrikes, witnesses = {}, 0
 function WailsSessionSecurityPrivate.consumeClientMovementWitness()
@@ -213,6 +235,11 @@ local function reset()
     serverLaneState.camera = {}
     serverLaneState.skipJudged = {}
     serverLaneState.vehicleHits = {}
+    serverLaneState.killCamera = {}
+    serverLaneState.remoteSpawnPending = {}
+    serverLaneState.remoteSpawnLastStrike = {}
+    trustedMovement = {}
+    grants = {}
     clientLiveState = {}
     clock = clock + 1000000
 end
@@ -1111,6 +1138,202 @@ check('parity sanitize drops a numeric flag', sanitizedParity.dead, false)
 check('parity sanitize drops NaN health', sanitizedParity.health, nil)
 check('parity sanitize drops a signed weapon', sanitizedParity.weapon, nil)
 check('parity sanitize drops a fractional model', sanitizedParity.model, nil)
+
+-- ---- AntiRemoteKill (Macho kill-player payloads) ----
+local P = WailsSessionSecurityPrivate
+local SUBCAR = GetHashKey('VEHICLE_WEAPON_SUBCAR_MG')
+local function killWorld()
+    reset()
+    timers = {}
+    enabledSet.AntiRemoteKill = true
+    -- Shooter camera faces +X (east): GTA heading -90, the bearing of the victim below.
+    player(1, 101, { type = 1, netId = 1001, pos = vec(0, 0, 0), weapon = PISTOL, camera = vec(0, 0, math.rad(-90)) })
+    player(2, 102, { type = 1, netId = 1002, pos = vec(50, 0, 0) })
+    player(3, 103, { type = 1, netId = 1003, pos = vec(0, 80, 0) })
+    serverLaneState.killCamera[1] = { epoch = P.connectionEpochs[1], heading = -90, previousHeading = -90 }
+end
+local function shot(fields)
+    local data = { weaponType = PISTOL, damageType = 3, weaponDamage = 26, hitGlobalId = 1002, parentGlobalId = 1001 }
+    for key, value in pairs(fields or {}) do data[key] = value end
+    killLane(1, data, false)
+end
+killWorld()
+for _ = 1, 5 do shot() end
+check('an aimed pistol hit is never judged', cancelled + #bans, 0)
+shot({ weaponDamage = 999999 })
+check('999999 damage cancels the hit', cancelled, 1)
+check('999999 damage alone does not ban yet', #bans, 0)
+shot({ weaponDamage = 82495 })
+check('damage override bans on the second hit', #bans, 1)
+check('damage override bans the shooter', bans[1] and bans[1].src, 1)
+check('damage override ban type', bans[1] and bans[1].detection, 'AntiRemoteKill')
+killWorld()
+shot({ weaponType = SUBCAR })
+check('vehicle weapon on foot cancels', cancelled, 1)
+shot({ weaponType = SUBCAR })
+check('vehicle weapon on foot bans on the second', #bans, 1)
+killWorld()
+entities[101].vehicle = 999
+for _ = 1, 4 do shot({ weaponType = SUBCAR }) end
+check('vehicle weapon from a vehicle is never judged', cancelled + #bans, 0)
+killWorld()
+trustedMovement[1] = { status = 'IN_VEHICLE' }
+for _ = 1, 4 do shot({ weaponType = SUBCAR }) end
+check('a shooter the last sample saw in a vehicle is not judged', cancelled + #bans, 0)
+killWorld()
+for _ = 1, 2 do shot({ parentGlobalId = 1003 }) end
+check('framing cancels', cancelled, 2)
+check('framing needs three', #bans, 0)
+shot({ parentGlobalId = 1003 })
+check('framing bans on the third', #bans, 1)
+killWorld()
+entities[101].camera = vec(0, 0, math.rad(90))
+serverLaneState.killCamera[1] = { epoch = P.connectionEpochs[1], heading = 90, previousHeading = 90 }
+for _ = 1, 2 do shot() end
+check('hit behind a steady camera cancels', cancelled, 2)
+check('aim needs three', #bans, 0)
+shot()
+check('aim bans on the third', #bans, 1)
+killWorld()
+entities[101].camera = vec(0, 0, 0)
+serverLaneState.killCamera[1] = { epoch = P.connectionEpochs[1], heading = 0, previousHeading = 0 }
+for _ = 1, 4 do shot() end
+check('a hit 90 degrees off is within the margin', cancelled + #bans, 0)
+killWorld()
+entities[101].camera = vec(0, 0, math.rad(90))
+serverLaneState.killCamera[1] = { epoch = P.connectionEpochs[1], heading = 90, previousHeading = 30 }
+for _ = 1, 4 do shot() end
+check('a flicking camera is never judged', cancelled + #bans, 0)
+killWorld()
+entities[101].camera = vec(0, 0, math.rad(90))
+serverLaneState.killCamera[1] = { epoch = P.connectionEpochs[1], heading = 90, previousHeading = 90 }
+entities[102].pos = vec(6, 0, 0)
+for _ = 1, 4 do shot() end
+check('close range is never judged for aim', cancelled + #bans, 0)
+killWorld()
+serverLaneState.killCamera[1] = nil
+entities[101].camera = vec(0, 0, math.rad(90))
+for _ = 1, 4 do shot() end
+check('no camera history, no aim verdict', cancelled + #bans, 0)
+killWorld()
+grants.weapon = true
+for _ = 1, 4 do shot({ weaponDamage = 999999 }) end
+check('a server weapon grant exempts', cancelled + #bans, 0)
+killWorld()
+enabledSet.AntiRemoteKill = false
+for _ = 1, 4 do shot({ weaponDamage = 999999 }) end
+check('switch off never judges', cancelled + #bans, 0)
+killWorld()
+for _ = 1, 4 do shot({ weaponDamage = 999999, hitGlobalId = 1001 }) end
+check('hitting yourself is never judged', cancelled + #bans, 0)
+killWorld()
+for _ = 1, 4 do shot({ weaponDamage = 999999, damageType = 5 }) end
+check('non-bullet damage is never judged', cancelled + #bans, 0)
+
+-- ---- AntiRemoteSpawn (vehicle rain / spawn on player) ----
+local PRIMO = GetHashKey('primo')
+local nextHandle = 3000
+local function spawnWorld()
+    reset()
+    timers = {}
+    enabledSet.AntiRemoteSpawn = true
+    player(1, 101, { netId = 1001, pos = vec(0, 0, 0) })
+    player(2, 102, { netId = 1002, pos = vec(500, 0, 0) })
+end
+local function spawned(entityType, pos, fields)
+    nextHandle = nextHandle + 1
+    local e = { type = entityType, pos = pos, model = PRIMO, netId = nextHandle, owner = 1 }
+    for key, value in pairs(fields or {}) do e[key] = value end
+    entities[nextHandle] = e
+    return nextHandle
+end
+local function create(entityType, pos, population, fields)
+    return serverLaneState.judgeRemoteSpawn(spawned(entityType, pos, fields), 1, entityType, population or 7)
+end
+local function settle()
+    clock = clock + serverLaneState.remoteSpawnConfirmMs
+    runTimers()
+end
+spawnWorld()
+check('rain vehicle above the victim is judged', create(2, vec(503, 2, 24)), true)
+check('rain vehicle is cancelled', cancelled, 1)
+settle()
+check('one burst is one strike, no ban', #bans, 0)
+for _ = 1, 9 do create(2, vec(503, 2, 30)) end
+settle()
+check('the rest of the same burst adds no strike', #bans, 0)
+clock = clock + 5000
+create(2, vec(501, 0, 22))
+settle()
+check('two bursts, no ban', #bans, 0)
+clock = clock + 5000
+create(1, vec(499, 1, 0), 5)
+settle()
+check('three separate bursts ban', #bans, 1)
+check('remote spawn bans the creator', bans[1] and bans[1].src, 1)
+check('remote spawn ban type', bans[1] and bans[1].detection, 'AntiRemoteSpawn')
+spawnWorld()
+for burst = 1, 4 do
+    create(2, vec(502, 0, 20))
+    entities[101].pos = vec(500, 3, 0)
+    settle()
+    entities[101].pos = vec(0, 0, 0)
+    clock = clock + 5000
+end
+check('creator standing there a moment later never strikes', #bans, 0)
+check('but the spawns are still cancelled', cancelled, 4)
+spawnWorld()
+check('ambient population is never judged', create(2, vec(502, 0, 0), 4), false)
+check('a mission train is never judged', create(2, vec(502, 0, 0), 7, { vehicleType = 'train' }), false)
+check('near the creator is never judged', create(2, vec(100, 0, 0)), false)
+check('no player next to it is never judged', create(2, vec(530, 0, 0)), false)
+check('far above the victim is never judged', create(2, vec(500, 0, 90)), false)
+check('a player ped is never judged', create(1, vec(500, 0, 0), 7, { player = true }), false)
+check('near-origin coordinates are never judged', create(3, vec(0.5, 0.5, 0)), false)
+check('an object next to a player is judged', create(3, vec(500, 1, 0)), true)
+grants.entity = true
+check('a server entity grant exempts', create(2, vec(502, 0, 0)), false)
+grants.entity = nil
+enabledSet.AntiRemoteSpawn = false
+check('switch off never judges', create(2, vec(502, 0, 0)), false)
+spawnWorld()
+for _ = 1, 20 do create(2, vec(502, 0, 0)) end
+check('pending confirmations are bounded', #timers, serverLaneState.remoteSpawnMaxPending)
+
+-- ---- Creator arbitration of netId client reports (victim is never banned) ----
+spawnWorld()
+local acked = 0
+local function ack() acked = acked + 1 end
+local rain = spawned(2, vec(502, 0, 20), { netId = 4242 })
+P.recordEntityCreator(rain, 1, 2)
+local model = tostring(PRIMO)
+local scriptless = 'Vehicle without an owning script appeared at the player model=' .. model .. ' netId=4242'
+check('victim report is resolved', P.arbitrateEntityCreatorReport(2, 'AntiSpawnIsolatedVehicles', scriptless, ack), true)
+check('victim report is acknowledged without a ban', acked, 1)
+check('creator report takes the normal ban path', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles', scriptless, ack), false)
+local monitorReport = 'Entity created by the txAdmin monitor resource type=2 model=' .. model .. ' netId=4242'
+check('monitor report by the creator bans normally', P.arbitrateEntityCreatorReport(1, 'AntiMonitorInjection', monitorReport, ack), false)
+check('monitor report by a migrated-to player is resolved', P.arbitrateEntityCreatorReport(2, 'AntiMonitorInjection', monitorReport, ack), true)
+check('unknown netId is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
+    'Vehicle without an owning script appeared at the player model=' .. model .. ' netId=77', ack), true)
+check('a never-networked vehicle is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
+    'Vehicle without an owning script appeared at the player model=' .. model .. ' netId=0', ack), true)
+check('a model mismatch is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
+    'Vehicle without an owning script appeared at the player model=12345 netId=4242', ack), true)
+check('the old reason without netId is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
+    'Vehicle without an owning script appeared at the player model=' .. model, ack), true)
+check('another AntiSpawnIsolatedVehicles reason keeps the normal path', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
+    'Locally-owned isolated vehicle model=1 script=x', ack), false)
+check('another detection keeps the normal path', P.arbitrateEntityCreatorReport(1, 'AntiKill', scriptless, ack), false)
+local signed = spawned(2, vec(502, 0, 20), { netId = 4343, model = 3000000000 })
+P.recordEntityCreator(signed, 1, 2)
+check('a signed model from the client still matches', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
+    'Vehicle without an owning script appeared at the player model=-1294967296 netId=4343', ack), false)
+P.connectionEpochs[1] = P.connectionEpochs[1] + 100
+check('a creator that reconnected is no longer the creator', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles', scriptless, ack), true)
+P.connectionEpochs[1] = P.connectionEpochs[1] - 100
+clock = clock + P.entityCreatorLimits.ttlMs + 1
+check('a stale record is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles', scriptless, ack), true)
 
 return cases
 `;
