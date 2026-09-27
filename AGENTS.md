@@ -1996,7 +1996,10 @@ deployed/getestet.
     `Entity created by the txAdmin monitor resource …`), bannt der Server nur, wenn der Melder der
     aufgezeichnete Ersteller ist; kein Record, netId 0, Modell- oder Epoch-Abweichung heißt kein Ban.
     Grund: ein beim Opfer gespawntes Fahrzeug migriert zum Opfer, bevor dessen Client es sieht, und
-    hat dort nie ein Script — vorher wurde das **Opfer** gebannt.
+    hat dort nie ein Script — vorher wurde das **Opfer** gebannt. Ersteller ist
+    `NetworkGetFirstEntityOwner`, nie der aktuelle Owner: FXServer feuert `entityCreating` verzögert
+    auf dem Main-Thread, ein sofort an einen fremden Ped gehängtes Fahrzeug gehört dann schon dem
+    Opfer. Dasselbe gilt für `judgeRemoteSpawn`.
   - **`AntiRemoteSpawn`** (Server): Ped/Fahrzeug (Population 5–7) oder Objekt, erstellt > 150 m vom
     eigenen Ped und horizontal ≤ 10 m neben einem anderen Spieler (bis 60 m darüber, Rain) -> sofort
     Cancel. Strike erst, wenn der Ersteller 1,5 s später immer noch > 150 m weg ist (Teleport+Spawn

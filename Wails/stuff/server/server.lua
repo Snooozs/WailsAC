@@ -21854,11 +21854,20 @@ end)
         if (entityType == 3 or entityType == 1 or entityType == 2)
             and (recordCreator or enabled('AntiRemoteSpawn'))
         then
-            local creatorPopulation = entityType == 3 and 7 or GetEntityPopulationType(entity)
-            if recordCreator and type(creatorPopulation) == 'number' and creatorPopulation >= 5 then
-                WailsSessionSecurityPrivate.recordEntityCreator(entity, sender, entityType)
+            -- FXServer queues entityCreating onto the main thread after the sync thread accepted the
+            -- create, so the current owner can already be someone else: a menu that attaches its
+            -- spawn to another player's ped hands it to that player at once, and the victim was
+            -- recorded as the creator and banned (hexmenu "Attach Vehicle"). The first owner is the
+            -- client that sent the create. Unresolvable means no record, which means no ban.
+            local firstOk, firstOwner = pcall(NetworkGetFirstEntityOwner, entity)
+            local creator = firstOk and validPlayer(firstOwner) or nil
+            if creator then
+                local creatorPopulation = entityType == 3 and 7 or GetEntityPopulationType(entity)
+                if recordCreator and type(creatorPopulation) == 'number' and creatorPopulation >= 5 then
+                    WailsSessionSecurityPrivate.recordEntityCreator(entity, creator, entityType)
+                end
+                if serverLaneState.judgeRemoteSpawn(entity, creator, entityType, creatorPopulation) then return end
             end
-            if serverLaneState.judgeRemoteSpawn(entity, sender, entityType, creatorPopulation) then return end
         end
         local isPed = entityType == 1
         local isVehicle = entityType == 2

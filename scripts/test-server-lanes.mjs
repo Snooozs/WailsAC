@@ -2069,6 +2069,17 @@ assert.match(server, /elseif nativeName == 'SetRunSprintMultiplierForPlayer' or 
   assert.doesNotMatch(body, /spent|expiresAt = nil/, "the recency check must never consume a witness");
   assert.match(server, /state\.resource = type\(originResource\) == 'string' and originResource:sub\(1, 128\) or nil\s*state\.recordedAt = now/);
 }
+// entityCreating runs after the create was accepted, so the current owner may already be the player
+// a menu attached its spawn to. Creator records and remote-spawn judgement use the first owner only.
+{
+  const start = server.indexOf("AddEventHandler('entityCreating', function(entity)");
+  const block = server.slice(start, server.indexOf("local isPed = entityType == 1", start));
+  assert.match(block, /local creator = firstOk and validPlayer\(firstOwner\) or nil\s*if creator then/);
+  assert.match(block, /recordEntityCreator\(entity, creator, entityType\)/);
+  assert.match(block, /judgeRemoteSpawn\(entity, creator, entityType, creatorPopulation\)/);
+  assert.doesNotMatch(block, /recordEntityCreator\(entity, sender|judgeRemoteSpawn\(entity, sender/,
+    "the migrated-to owner must never be recorded as the creator");
+}
 
 const L = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(L);
