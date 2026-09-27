@@ -161,7 +161,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Client Detections",
     description: "Prevent client-side cheats and exploits",
     detections: [
-      "AntiLuaMenu", "Teleport", "NoClip", "AntiFreeCam", "SpeedHack", "AntiNoRagdoll",
+      "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiFreeCam", "SpeedHack", "AntiNoRagdoll",
       "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
       "AntiPedModelChange", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
       "AntiSoloSession",
@@ -184,6 +184,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
+      "AntiStateBagCrash",
     ],
   },
   {
@@ -207,6 +208,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     description: "Resource, task and voice protection",
     detections: [
       "AntiResourceStop", "AntiResourceInjection", "AntiMonitorInjection", "AntiCodeInjection",
+      "AntiTxAdminSpoof",
       "AntiClearTasks", "AntiBurnPlayer", "AntiVoiceExploits", "ForcedAnimationBlock",
     ],
     policy: ["BlackListedAnimations"],
@@ -441,7 +443,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
   "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
   "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
-  "AntiMonitorInjection", "AntiCodeInjection",
+  "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiStateBagCrash",
 ]);
 
 function detectionWarning(key: string) {
@@ -478,6 +480,15 @@ function optionDescription(key: string) {
   }
   if (key === "AntiCodeInjection") {
     return "Detects spawn, explosion, bullet and weapon natives called by code injected into an instrumented resource instead of by its own files. Resources that load their own code under unusual names can trip it; test on staging.";
+  }
+  if (key === "AntiTxAdminSpoof") {
+    return "Detects txAdmin noclip, godmode, heal, teleport and vehicle fix that a cheat menu triggers itself instead of txAdmin sending them after its permission check.";
+  }
+  if (key === "AntiFrozenNoClip") {
+    return "Detects noclip menus that freeze the player and move them every frame: a frozen player that keeps moving on three samples in a row. Put staff who use a noclip in a bypass group.";
+  }
+  if (key === "AntiStateBagCrash") {
+    return "Detects oversized replicated state bags a player writes to crash nearby players (progress props, attach objects, emote particles). The value is cleared before the ban.";
   }
   if (key === "AntiRemoteExplosions") {
     return "Detects explosions set off next to players from far away.";

@@ -17576,7 +17576,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 112, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 115, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,

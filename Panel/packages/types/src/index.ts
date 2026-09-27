@@ -455,6 +455,7 @@ export const DETECTION_GROUPS = [
     items: [
       "Teleport",
       "NoClip",
+      "AntiFrozenNoClip",
       "SpeedHack",
       "Invisible",
       "AntiLuaMenu",
@@ -476,6 +477,7 @@ export const DETECTION_GROUPS = [
       "AntiResourceInjection",
       "AntiMonitorInjection",
       "AntiCodeInjection",
+      "AntiTxAdminSpoof",
       "AntiClearTasks",
       "AntiBurnPlayer",
       "AntiVoiceExploits",
@@ -491,6 +493,7 @@ export const DETECTION_GROUPS = [
       "AntiReplicatedVehicleGodmode",
       "AntiRemoteSpawn",
       "AntiRemoteKill",
+      "AntiStateBagCrash",
     ],
   },
   {
@@ -643,6 +646,9 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiCodeInjection: false,
   AntiRemoteSpawn: false,
   AntiRemoteKill: false,
+  AntiTxAdminSpoof: false,
+  AntiFrozenNoClip: false,
+  AntiStateBagCrash: false,
   AntiClearTasks: false,
   AntiBurnPlayer: false,
   AntiReplicatedPlayerFlags: false,

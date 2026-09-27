@@ -2019,6 +2019,32 @@ deployed/getestet.
     Resource). Stolperdraht, keine Mauer: injizierter Code teilt den Lua-State. Fehlalarm-Risiko:
     Resources, die eigenen Code per `load()` unter fremdem Chunk-Namen nachladen. Der
     `Citizen.InvokeNative`-Wrapper ist zugleich der erwartete Wert der Tier-A-Wache.
+- **Macho-Menü-Lanes, Runde 2 (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, alle
+  drei Schalter aus; nie auf einem FXServer gelaufen).**
+  - **`AntiTxAdminSpoof`** (Client): Die Menüs lösen `TriggerEvent('txcl:setPlayerMode', 'noclip')`,
+    `txcl:heal`, `txcl:tpToWaypoint`, `txcl:vehicle:fix` usw. lokal aus `monitor` aus und leihen sich so
+    txAdmins Noclip/Godmode. txAdmin sendet diese nur vom Server nach eigener Rechteprüfung (Quelle
+    geprüft, keine lokalen Trigger). Wails registriert sie als Netz-Lane, die lokale Trigger zulässt
+    (`internalRegisterNetEvent` + `allowLocalNetworkEvent`), lässt `source == 65535` ohne invoking
+    resource durch und meldet alles andere. Legitime Admin-Nutzung läuft über den Server und fällt
+    nie auf.
+  - **`AntiFrozenNoClip`** (Client, im `noClipLegacy`-Worker, eigener Report-Typ): Menü-Noclips
+    frieren den Ped ein und setzen jeden Frame Koordinaten. V1–V15 überspringen eingefrorene Peds,
+    `frozen-collision` sieht erst > 15 m pro Sample. Eingefroren, zu Fuß, nicht attached/tot/Cutscene/
+    Switch, Speed < 1,5, ≥ 2 m auf 3 Samples in Folge -> Report. Nutzt nie `trustedBanPlayer('NoClip')`,
+    weil der Server einen Report eines abgeschalteten Typs mit einem Session-Kick beantwortet.
+    Serverseitiger Steigflug ohne Geschwindigkeit ist schon durch `verticalNoClipCandidate` abgedeckt;
+    offen bleibt Sinkflug ohne Fallgeschwindigkeit (bewusst ausgenommen, eigener Vorschlag).
+  - **`AntiStateBagCrash`** (Server): ein Catch-all-`AddStateBagChangeHandler`, der nur existiert,
+    solange der Schalter an ist (FXServer dekodiert sonst jede Änderung für diese Runtime). Beurteilt
+    wird nur ein Client-Schreibvorgang (`GetInvokingResource` leer) auf `player:<id>` oder
+    `entity:<netId>` (Owner). `*:progressProps`, `VehTempAttachObjects` und `ptfx*` bekommen die
+    Grenzen des Client-Checks, alle anderen Keys großzügige. Überschreitung -> Wert auf nil, Ban. Der
+    einzige Server-State-Bag-Read; er vergibt nie Autorität (`test-server-authority.mjs`). Offen: ob
+    `GetInvokingResource` im Handler bei Server-Writes wirklich die Resource nennt.
+  - **`AntiCodeInjection` meldet jetzt auch Server-Events**: `shared.lua` verwirft
+    `TriggerServerEvent` ohne verwalteten Aufrufer ohnehin (`authorizeInstalledServerEvent`), meldet
+    ihn jetzt aber mit Eventnamen (≤ 96 Zeichen, 5 s Drossel pro Event, Tabelle auf 256 begrenzt).
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

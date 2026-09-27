@@ -15398,13 +15398,20 @@ end)
         ShootSingleBulletBetweenCoordsIgnoreEntityNew = true, StartScriptFire = true,
         StartEntityFire = true, ApplyDamageToPed = true, GiveWeaponToPed = true,
         GiveDelayedWeaponToPed = true, NetworkExplodeVehicle = true, ExplodeVehicle = true,
-        ExplodePedHead = true,
+        ExplodePedHead = true, TriggerServerEvent = true, TriggerLatentServerEvent = true,
     }
-    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledInjection', function(nativeName)
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledInjection', function(nativeName, eventName)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
             or Trusted.type(nativeName) ~= 'string'
             or Trusted.InstalledInjectionNativeNames[nativeName] ~= true
+        then
+            return false
+        end
+        -- A server event is named in the report, so it is bounded like every other reason text.
+        local serverEvent = nativeName == 'TriggerServerEvent' or nativeName == 'TriggerLatentServerEvent'
+        if serverEvent and (Trusted.type(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
+            or Trusted.string.find(eventName, '[%z\r\n]') ~= nil)
         then
             return false
         end
@@ -15431,6 +15438,13 @@ end)
         local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
         if runningThread then Trusted.WailsCoroutines[runningThread] = true end
         local results = Trusted.table.pack(Trusted.pcall(function()
+            if serverEvent then
+                return report('AntiCodeInjection', Trusted.string.format(
+                    'Injected code triggered server event %s inside resource %s',
+                    eventName,
+                    invokingResource
+                ))
+            end
             return report('AntiCodeInjection', Trusted.string.format(
                 'Injected code called %s inside resource %s',
                 nativeName,
@@ -15444,6 +15458,38 @@ end)
         end
         return results[2] == true
     end)
+
+    -- AntiTxAdminSpoof. txAdmin only ever sends these to a client from its server, after its own
+    -- permission check; nothing in monitor triggers them locally. The Macho menus inject
+    -- TriggerEvent('txcl:setPlayerMode', 'noclip') and friends into monitor to borrow txAdmin's
+    -- noclip, godmode, heal, teleport and vehicle fix. Registered as a network lane that also
+    -- admits local triggers, so the server's own sends pass through untouched and only a trigger
+    -- without server provenance (source 65535, no invoking resource) is reported.
+    Trusted.TxAdminClientEvents = {
+        'txcl:setPlayerMode', 'txcl:heal', 'txcl:tpToCoords', 'txcl:tpToWaypoint',
+        'txcl:vehicle:fix', 'txcl:vehicle:boost', 'txcl:spectate:start', 'txcl:seatInVehicle',
+        'txcl:clearArea', 'txcl:setAdmin', 'txcl:showPlayerIDs', 'txcl:vehicle:spawn:redm',
+    }
+    for index = 1, #Trusted.TxAdminClientEvents do
+        local eventName = Trusted.TxAdminClientEvents[index]
+        internalRegisterNetEvent(eventName)
+        internalAddEventHandler(eventName, function(detail)
+            local invoker = native('GetInvokingResource', nil)
+            if Trusted.rawget(globalEnvironment, 'source') == 65535 and (invoker == nil or invoker == false) then
+                return
+            end
+            local detailText = Trusted.type(detail) == 'string' and #detail <= 24
+                and Trusted.string.find(detail, '^[%w_%-]+$') ~= nil and detail or Trusted.type(detail)
+            local invokerText = Trusted.type(invoker) == 'string' and #invoker <= 64
+                and Trusted.string.find(invoker, '[%z\r\n]') == nil and invoker or 'unknown'
+            report('AntiTxAdminSpoof', Trusted.string.format(
+                'Locally triggered txAdmin event %s (%s) from %s',
+                eventName,
+                detailText,
+                invokerText
+            ))
+        end, false, true)
+    end
 
     local addStateBagChangeHandler = privatePinnedNative('AddStateBagChangeHandler')
     if Trusted.type(addStateBagChangeHandler) == 'function' then
@@ -18624,6 +18670,9 @@ end, 'noClipV1V15')
         lastSampleAt = 0,
         heightFreezeValue = nil,
         heightFreezeZ = nil,
+        flightPed = 0,
+        flightLast = nil,
+        flightStreak = 0,
     }
 
     local function legacyNcEnabled()
@@ -18652,6 +18701,10 @@ end, 'noClipV1V15')
     -- those gate on an inner counter or on an accumulated time span before they ever call in
     -- here, so a short window would cut their series off mid-confirmation.
     local LEGACY_NC_CONFIRM_WINDOW_MS = 4000
+    -- Per-sample, not per-second: the worker polls at 850-1150ms, so 2m is ~2m/s of flight a
+    -- frozen ped cannot produce. Three consecutive samples keep a teleport (one jump) out.
+    local FROZEN_FLIGHT_MIN_STEP = 2.0
+    local FROZEN_FLIGHT_SAMPLES = 3
 
     local function legacyNcStrike(name, threshold, windowMs, reason)
         local now = legacyNcNative('GetGameTimer', 0)
@@ -18865,6 +18918,52 @@ end, 'noClipV1V15')
                 Trusted.math.random(850, 1150)
             )
             local cycleOk, cycleError = true, nil
+            -- AntiFrozenNoClip. Menu noclips freeze the ped (FreezeEntityPosition) and move it with a
+            -- coordinate setter every frame. The V1-V15 lane skips frozen peds on purpose
+            -- (spawn, teleport, loading screens) and frozen-collision below only sees >15m per
+            -- sample, so slow flight was invisible. A frozen ped cannot walk; one that keeps moving
+            -- on three consecutive samples is flying. A teleport while frozen is a single jump.
+            -- Own switch and own report type: this block never reports NoClip.
+            if isDetectionEnabled('AntiFrozenNoClip') then
+                local flightOk, flightError = Trusted.pcall(function()
+                    local ped = legacyNcNative('PlayerPedId', 0)
+                    local coords = ped ~= 0 and legacyNcNative('GetEntityCoords', nil, ped) or nil
+                    local frozen = coords and legacyNcNative('IsEntityPositionFrozen', false, ped)
+                    local eligible = (frozen == true or frozen == 1)
+                        and not legacyNcNative('IsPedInAnyVehicle', false, ped, false)
+                        and not legacyNcNative('IsEntityAttached', false, ped)
+                        and not legacyNcNative('IsPedDeadOrDying', false, ped, true)
+                        and not legacyNcNative('IsCutscenePlaying', false)
+                        and not legacyNcNative('IsPlayerSwitchInProgress', false)
+                        and legacyNcNative('GetEntitySpeed', 0, ped) < 1.5
+                    if not eligible or legacyNc.flightPed ~= ped then
+                        legacyNc.flightPed = ped
+                        legacyNc.flightStreak = 0
+                        legacyNc.flightLast = eligible and coords or nil
+                        return
+                    end
+                    local last = legacyNc.flightLast
+                    legacyNc.flightLast = coords
+                    local step = last and #(coords - last) or 0
+                    if step < FROZEN_FLIGHT_MIN_STEP then
+                        legacyNc.flightStreak = 0
+                        return
+                    end
+                    legacyNc.flightStreak = legacyNc.flightStreak + 1
+                    if legacyNc.flightStreak >= FROZEN_FLIGHT_SAMPLES then
+                        legacyNc.flightStreak = 0
+                        trustedBanPlayer('AntiFrozenNoClip', Trusted.string.format(
+                            'Frozen ped kept moving on %d consecutive samples (last %.1fm)',
+                            FROZEN_FLIGHT_SAMPLES,
+                            step
+                        ))
+                    end
+                end)
+                if not flightOk then reportScriptError('gameplay:frozenNoClip', flightError) end
+            else
+                legacyNc.flightStreak = 0
+                legacyNc.flightLast = nil
+            end
             local noClipActive = legacyNcEnabled()
             if not noClipActive then
                 resetLegacyNc()

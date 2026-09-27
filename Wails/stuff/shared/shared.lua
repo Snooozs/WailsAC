@@ -570,6 +570,8 @@ end
 
 -- Set by the client branch below: the managed-caller walk, reused by the injection guard at the end.
 local clientManagedCallerInfo = nil
+-- Set by the injection guard at the end; called by the client TriggerServerEvent wrappers.
+local reportInjectedServerEvent = nil
 
 if isServer then
     local networkEvents = {}
@@ -1352,6 +1354,10 @@ else
             if not wailsRuntimeExportsReady then return nil end
             if isIgnoredEvent(eventName) then return originalTriggerServerEvent(eventName, ...) end
             local caller = managedCallerInfo()
+            -- No frame of this resource's files: authorizeInstalledServerEvent drops it below. Say so.
+            if originalType(caller) ~= 'table' and reportInjectedServerEvent then
+                reportInjectedServerEvent('TriggerServerEvent', eventName)
+            end
             local record = { eventName = eventName, caller = caller, args = originalTablePack(...), latent = false }
             return authorizeAndDispatchInstalledServerEvent(record)
         end
@@ -1364,6 +1370,9 @@ else
             if not wailsRuntimeExportsReady then return nil end
             if isIgnoredEvent(eventName) then return originalTriggerLatentServerEvent(eventName, bps, ...) end
             local caller = managedCallerInfo()
+            if originalType(caller) ~= 'table' and reportInjectedServerEvent then
+                reportInjectedServerEvent('TriggerLatentServerEvent', eventName)
+            end
             local record = { eventName = eventName, caller = caller, args = originalTablePack(...), bps = bps, latent = true }
             return authorizeAndDispatchInstalledServerEvent(record)
         end
@@ -1731,12 +1740,31 @@ if not isServer then
         if not wailsRuntimeExportsReady or originalType(clientManagedCallerInfo) ~= 'function' then return end
         local ok, managed = originalPcall(clientManagedCallerInfo)
         if not ok or managed then return end
-        local now = originalGetGameTimer()
+        local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
         local last = injectionReportedAt[nativeName]
         if last and now >= last and now - last < 5000 then return end
         injectionReportedAt[nativeName] = now
         originalPcall(function()
             originalExports.Wails:ReportInstalledInjection(nativeName)
+        end)
+    end
+    local injectionEventReportedAt, injectionEventCount = {}, 0
+    reportInjectedServerEvent = function(nativeName, eventName)
+        if not wailsRuntimeExportsReady or originalType(eventName) ~= 'string'
+            or #eventName < 1 or #eventName > 96
+        then
+            return
+        end
+        local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+        local last = injectionEventReportedAt[eventName]
+        if last and now >= last and now - last < 5000 then return end
+        if last == nil then
+            injectionEventCount = injectionEventCount + 1
+            if injectionEventCount > 256 then injectionEventReportedAt, injectionEventCount = {}, 1 end
+        end
+        injectionEventReportedAt[eventName] = now
+        originalPcall(function()
+            originalExports.Wails:ReportInstalledInjection(nativeName, eventName)
         end)
     end
     for nativeName, hash in pairs(injectionGuardNatives) do

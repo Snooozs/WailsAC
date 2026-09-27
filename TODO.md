@@ -291,6 +291,18 @@
       Chunk-Name des Aufrufers prüfen. (7) Gegentest mit einem Macho-Menü: Kill Player, Vehicle Rain,
       Spawn Ped on Player, Ram Player, Explode Player.
 
+- [ ] **Macho-Lanes Runde 2 live verifizieren (Stand 2026-09-27).** `AntiTxAdminSpoof`,
+      `AntiFrozenNoClip`, `AntiStateBagCrash` und die Event-Meldung von `AntiCodeInjection`, alle aus.
+      (1) txAdmin: Admin schaltet Noclip, Godmode, Heal, TP to Waypoint, Vehicle Fix über das Menü ->
+      kein Report; ein Script, das `TriggerEvent('txcl:setPlayerMode', 'noclip', true)` lokal auslöst ->
+      Report. Prüfen, ob die F8-Konsole dabei Warnungen zeigt. (2) Frozen-Noclip: Spawn, Charakterwahl
+      (ESX-Multicharacter), Aufzug-/Sitz-/Liege-Scripts, Autohaus, Handschellen/Escort -> kein Report;
+      Menü-Noclip mit Speed 1–2 -> Report. (3) State Bags: in DevMode prüfen, welchen Wert
+      `GetInvokingResource()` im Server-Handler bei einem Client-Write und bei einem
+      `Player(src).state:set` aus einer Server-Resource liefert. Danach ox_lib-Progressbar mit Props,
+      rpemotes-Emote mit Partikeln -> kein Ban; `lib:progressProps` mit 600 Props -> Ban, Wert weg.
+      (4) Server-Events: 10 Minuten normal spielen mit ESX/QB -> keine `triggered server event`-Reports.
+
 ## Claudes Ideen
 
 Vorschläge, nicht beschlossen. Alles hier ist Detection-Logik im Sinne von Regel Nr. 2 (AGENTS.md):

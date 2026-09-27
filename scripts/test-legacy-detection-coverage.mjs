@@ -651,8 +651,8 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
 // AntiCodeInjection: the export accepts only a started, instrumented caller and a native from the
 // fixed list, is bounded per resource, and reports through the normal toggle-gated path.
 {
-  const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName)"));
-  const body = exportBody.slice(0, 2600);
+  const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName)"));
+  const body = exportBody.slice(0, 3200);
   assert.match(body, /Trusted\.InstalledInjectionNativeNames\[nativeName\] ~= true/);
   assert.match(body, /'wails_shared_integration',\s*0\s*\)\s*if not markerOk or marker ~= '6' then return false end/);
   assert.match(body, /if bucket\.count > 8 then return false end/);
@@ -660,8 +660,45 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   const sharedGuard = sharedLua.slice(sharedLua.indexOf('local injectionGuardNatives = {'));
   for (const name of client.slice(client.indexOf('Trusted.InstalledInjectionNativeNames = {'), client.indexOf("Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledInjection'"))
     .matchAll(/(\w+) = true/g)) {
+    // The two server-event entries are reported by shared.lua's TriggerServerEvent wrappers.
+    if (name[1] === 'TriggerServerEvent' || name[1] === 'TriggerLatentServerEvent') continue;
     assert.match(sharedGuard.slice(0, 2000), new RegExp(`\\b${name[1]} = 0x`), `shared.lua must guard ${name[1]}`);
   }
+}
+
+// AntiTxAdminSpoof: the Macho menus inject TriggerEvent('txcl:setPlayerMode', 'noclip') into
+// monitor. txAdmin only sends these from its server, so the lane admits local triggers on a network
+// registration and lets exactly the server-provenance ones through.
+{
+  const lane = client.slice(client.indexOf('Trusted.TxAdminClientEvents = {'));
+  const body = lane.slice(0, 2400);
+  for (const eventName of ['txcl:setPlayerMode', 'txcl:heal', 'txcl:tpToCoords', 'txcl:tpToWaypoint', 'txcl:vehicle:fix']) {
+    assert.ok(body.includes(`'${eventName}'`), `txAdmin spoof lane must cover ${eventName}`);
+  }
+  assert.match(body, /internalRegisterNetEvent\(eventName\)\s*internalAddEventHandler\(eventName, function\(detail\)/);
+  assert.match(body, /Trusted\.rawget\(globalEnvironment, 'source'\) == 65535 and \(invoker == nil or invoker == false\) then\s*return\s*end/);
+  assert.match(body, /report\('AntiTxAdminSpoof'/);
+  assert.match(body, /end, false, true\)/, 'local triggers must be admitted on the network lane');
+}
+// AntiFrozenNoClip: own switch, own report type, never the NoClip one; frozen + moving on
+// consecutive samples, with vehicle/attach/death/cutscene/switch excluded.
+{
+  const block = client.slice(client.indexOf("if isDetectionEnabled('AntiFrozenNoClip') then"));
+  const body = block.slice(0, 2600);
+  assert.match(body, /IsEntityPositionFrozen/);
+  for (const skip of ['IsPedInAnyVehicle', 'IsEntityAttached', 'IsPedDeadOrDying', 'IsCutscenePlaying', 'IsPlayerSwitchInProgress']) {
+    assert.ok(body.includes(`'${skip}'`), `frozen noclip must exclude ${skip}`);
+  }
+  assert.match(body, /trustedBanPlayer\('AntiFrozenNoClip'/);
+  assert.doesNotMatch(body, /trustedBanPlayer\('NoClip'/, 'the frozen lane must never report NoClip');
+  assert.match(client, /local FROZEN_FLIGHT_MIN_STEP = 2\.0\s*local FROZEN_FLIGHT_SAMPLES = 3/);
+}
+assert.match(server, /AntiFrozenNoClip = \{ movement = true \}/);
+// Injected TriggerServerEvent: the export names the event only after bounding it.
+{
+  const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName)")).slice(0, 1800);
+  assert.match(exportBody, /#eventName < 1 or #eventName > 96/);
+  assert.match(sharedLua, /if originalType\(caller\) ~= 'table' and reportInjectedServerEvent then\s*reportInjectedServerEvent\('TriggerServerEvent', eventName\)/);
 }
 
 // Invisible banned players sitting in a character creator. The only escape it had was the

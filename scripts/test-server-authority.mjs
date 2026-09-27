@@ -147,15 +147,23 @@ assert.equal(
   "the installed spawn intent must have exactly one consumption point in entityCreating",
 );
 
-// State-bag inventory: Wails pins writes for identity protection. The sole read is a disabled-by-
+// State-bag inventory: Wails pins writes for identity protection. The client read is a disabled-by-
 // default crash-payload witness restricted to the local player's replicated bag; it never grants
-// gameplay authority. Server gameplay logic still consumes no state-bag value.
+// gameplay authority. The one server read is AntiStateBagCrash, which only judges the size of a
+// client-written value, clears it and bans the writer: server gameplay logic still takes no
+// authority from a state-bag value.
 assert.match(client, /'SetStateBagValue'/);
 assert.match(client, /AddStateBagChangeHandler/);
 assert.match(client, /'lib:progressProps'/);
 assert.match(client, /replicated ~= true/);
 assert.match(client, /sourcePlayer ~= native\('PlayerId', -2\)/);
-assert.doesNotMatch(server, /AddStateBagChangeHandler/);
+assert.equal((server.match(/AddStateBagChangeHandler/g) ?? []).length, 1, "exactly one server state-bag handler");
+{
+  const watch = server.slice(server.indexOf("function serverLaneState.stateBagValueExceeds("), server.indexOf("-- Sampled once per movement tick."));
+  assert.match(watch, /pcall\(AddStateBagChangeHandler, nil, nil, function\(bagName, key, value\)/);
+  assert.doesNotMatch(watch, /grantPlayerAction|recordInstalled|hasActionGrant|admittedAt/,
+    "the state-bag lane must never grant or read authority from a bag value");
+}
 assert.doesNotMatch(server, /GlobalState\s*\[/);
 
 // Wails.Bypass is deliberately absent from this list now. The resource no longer honours any

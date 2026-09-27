@@ -429,6 +429,7 @@ local WailsSessionSecurityPrivate = {
         AntiAmmoGive = { weapon = true }, AntiKill = { weapon = true },
         AntiAttachVehicles = { entity = true }, Magneto = { entity = true },
         AntiSpawnIsolatedVehicles = { entity = true },
+        AntiFrozenNoClip = { movement = true },
     },
     installedActionNativeCategories = {
         NetworkStartSoloTutorialSession = 'tutorial', NetworkEndTutorialSession = 'tutorial',
@@ -17536,6 +17537,14 @@ end)
         killAimStrikes = 3,
         killAimWindowMs = 20000,
         killCamera = {},
+        -- AntiStateBagCrash. "crash nearby" writes 600 props into replicated player state bags that
+        -- other clients' scripts render (lib/lation_ui/prism/lation_chopshop:progressProps,
+        -- VehTempAttachObjects, the rpemotes ptfx keys). Those families get the client check's own
+        -- tight shape bounds; every other key only the loose ones, so a server that replicates a big
+        -- table of its own is not judged by the numbers meant for a progress bar.
+        stateBagTightLimits = { topEntries = 10, nodes = 64, depth = 4, stringBytes = 8192 },
+        stateBagLooseLimits = { topEntries = 2048, nodes = 16384, depth = 12, stringBytes = 262144 },
+        stateBagCookie = nil,
         vehicleWeaponNames = {
             'VEHICLE_WEAPON_ROTORS', 'VEHICLE_WEAPON_TANK', 'VEHICLE_WEAPON_SPACE_ROCKET',
             'VEHICLE_WEAPON_PLANE_ROCKET', 'VEHICLE_WEAPON_PLAYER_LASER', 'VEHICLE_WEAPON_PLAYER_BULLET',
@@ -18693,6 +18702,94 @@ end)
         return true
     end
 
+    function serverLaneState.stateBagValueExceeds(value, limits)
+        if type(value) == 'string' then
+            return #value > limits.stringBytes, 'string length'
+        end
+        if type(value) ~= 'table' then return false end
+        local stack, stackCount = { value }, 1
+        local depths = { [value] = 1 }
+        local nodes, stringBytes = 0, 0
+        while stackCount > 0 do
+            local current = stack[stackCount]
+            stack[stackCount] = nil
+            stackCount = stackCount - 1
+            local depth = depths[current]
+            local entries = 0
+            for key, child in pairs(current) do
+                entries = entries + 1
+                nodes = nodes + 1
+                if depth == 1 and entries > limits.topEntries then return true, 'entry count' end
+                if nodes > limits.nodes then return true, 'node count' end
+                if type(key) == 'string' then stringBytes = stringBytes + #key end
+                if type(child) == 'string' then
+                    stringBytes = stringBytes + #child
+                elseif type(child) == 'table' and depths[child] == nil then
+                    if depth >= limits.depth then return true, 'depth' end
+                    depths[child] = depth + 1
+                    stackCount = stackCount + 1
+                    stack[stackCount] = child
+                end
+                if stringBytes > limits.stringBytes then return true, 'string bytes' end
+            end
+        end
+        return false
+    end
+
+    -- Only a write that arrived from a client is judged: a server resource setting the same key
+    -- runs inside that resource, so GetInvokingResource names it.
+    function serverLaneState.judgeStateBagChange(bagName, key, value)
+        local lane = serverLaneState
+        if not enabled('AntiStateBagCrash') or type(bagName) ~= 'string' or type(key) ~= 'string' then return end
+        local valueType = type(value)
+        if valueType ~= 'table' and valueType ~= 'string' then return end
+        local invokingOk, invoking = pcall(GetInvokingResource)
+        if not invokingOk or (invoking ~= nil and invoking ~= '') then return end
+        local src, entity = nil, nil
+        local playerId = tonumber(bagName:match('^player:(%d+)$'))
+        if playerId then
+            src = validPlayer(playerId)
+        else
+            local netId = tonumber(bagName:match('^entity:(%d+)$'))
+            if netId then
+                local entityOk, found = pcall(NetworkGetEntityFromNetworkId, netId)
+                if entityOk and found and found ~= 0 then
+                    entity = found
+                    src = validPlayer(NetworkGetEntityOwner(found))
+                end
+            end
+        end
+        if not src or not activeFor(src, 'AntiStateBagCrash') then return end
+        local tight = key:find(':progressProps$') ~= nil or key == 'VehTempAttachObjects' or key:sub(1, 4) == 'ptfx'
+        local exceeded, what = lane.stateBagValueExceeds(value, tight and lane.stateBagTightLimits or lane.stateBagLooseLimits)
+        if not exceeded then return end
+        -- Clear it first so it stops reaching everyone else, then ban the writer.
+        pcall(function()
+            if playerId then Player(playerId).state:set(key, nil, true) else Entity(entity).state:set(key, nil, true) end
+        end)
+        local keyText = #key <= 64 and not key:find('[%z\r\n]') and key or 'unprintable'
+        ban(src, 'AntiStateBagCrash', ('Replicated state bag %s key %s exceeded the %s limit'):format(
+            playerId and 'player' or 'entity', keyText, tostring(what)
+        ))
+    end
+
+    -- A catch-all state bag handler makes FXServer decode every change for this runtime, so it
+    -- only exists while the switch is on for the license.
+    function serverLaneState.syncStateBagWatch()
+        local lane = serverLaneState
+        local wanted = enabled('AntiStateBagCrash')
+        if wanted and lane.stateBagCookie == nil then
+            local addOk, cookie = pcall(AddStateBagChangeHandler, nil, nil, function(bagName, key, value)
+                local judgeOk, judgeError = pcall(lane.judgeStateBagChange, bagName, key, value)
+                if not judgeOk then logDev('state bag judge failed: ' .. tostring(judgeError)) end
+            end)
+            if addOk and cookie ~= nil then lane.stateBagCookie = cookie end
+        elseif not wanted and lane.stateBagCookie ~= nil then
+            pcall(RemoveStateBagChangeHandler, lane.stateBagCookie)
+            lane.stateBagCookie = nil
+        end
+    end
+
     -- Sampled once per movement tick. Every lane has its own switch (off by default) and also
     -- honours the bypass groups and installer exceptions of the client detection it mirrors, so an
     -- admin exempted from AntiInvincible is not banned by its server-side twin.
@@ -18940,6 +19037,7 @@ end)
                 bypassScopeCache = {}
                 observedConfigRevision = revision
             end
+            serverLaneState.syncStateBagWatch()
             local now = GetGameTimer()
                 local sampleMovement = now < lastMovementAt or now - lastMovementAt >= nextMovementDelayMs
                 if sampleMovement then

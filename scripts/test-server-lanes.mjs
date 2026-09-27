@@ -194,6 +194,14 @@ local function runTimers()
     end
 end
 function GetVehicleType(e) return entities[e] and entities[e].vehicleType or 'automobile' end
+function enabled(name) return enabledSet[name] == true end
+invokingResource = nil
+function GetInvokingResource() return invokingResource end
+stateSets, stateHandlers, removedHandlers = {}, 0, 0
+function Player(id) return { state = { set = function(_, key, value) stateSets[#stateSets + 1] = { bag = 'player:' .. id, key = key, value = value } end } } end
+function Entity(e) return { state = { set = function(_, key, value) stateSets[#stateSets + 1] = { bag = 'entity', key = key, value = value } end } } end
+function AddStateBagChangeHandler() stateHandlers = stateHandlers + 1 return 'cookie' .. stateHandlers end
+function RemoveStateBagChangeHandler() removedHandlers = removedHandlers + 1 end
 function NetworkGetNetworkIdFromEntity(e) return entities[e] and entities[e].netId or 0 end
 ${remoteKillJudge}
 ${remoteSpawnJudge}
@@ -1334,6 +1342,74 @@ check('a creator that reconnected is no longer the creator', P.arbitrateEntityCr
 P.connectionEpochs[1] = P.connectionEpochs[1] - 100
 clock = clock + P.entityCreatorLimits.ttlMs + 1
 check('a stale record is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles', scriptless, ack), true)
+
+-- ---- AntiStateBagCrash ("crash nearby": oversized replicated state bags) ----
+local function bagWorld()
+    reset()
+    enabledSet.AntiStateBagCrash = true
+    invokingResource = nil
+    stateSets = {}
+    player(1, 101, { netId = 1001, pos = vec(0, 0, 0) })
+    player(2, 102, { netId = 1002, pos = vec(10, 0, 0) })
+    ped(500, { type = 2, netId = 5000, pos = vec(10, 0, 0), owner = 2 })
+end
+local function props(count)
+    local list = {}
+    for i = 1, count do list[i] = { model = 'p_spinning_anus_s', coords = { x = 0, y = 0, z = 0 } } end
+    return list
+end
+local judgeBag = serverLaneState.judgeStateBagChange
+bagWorld()
+judgeBag('player:1', 'lation_ui:progressProps', props(600))
+check('600 progress props ban the writer', bans[1] and bans[1].src, 1)
+check('state bag ban type', bans[1] and bans[1].detection, 'AntiStateBagCrash')
+check('the oversized value is cleared', stateSets[1] and stateSets[1].key, 'lation_ui:progressProps')
+check('cleared to nil', stateSets[1] and stateSets[1].value, nil)
+bagWorld()
+judgeBag('player:1', 'lib:progressProps', props(2))
+judgeBag('player:1', 'ptfxAsset', 'scr_rcbarry2')
+judgeBag('player:1', 'ptfxOffset', 5)
+judgeBag('player:1', 'job', { name = 'police', grade = 2, label = 'Police' })
+check('ordinary state bag values never ban', #bans + #stateSets, 0)
+judgeBag('player:1', 'inventory', props(1500))
+check('a big table under an ordinary key stays under the loose limit', #bans, 0)
+judgeBag('player:1', 'inventory', props(3000))
+check('an absurd table under any key bans', #bans, 1)
+bagWorld()
+judgeBag('player:1', 'ptfxName', string.rep('A', 9000))
+check('an oversized ptfx string bans', #bans, 1)
+bagWorld()
+judgeBag('entity:5000', 'VehTempAttachObjects', props(40))
+check('an entity bag bans its owner', bans[1] and bans[1].src, 2)
+bagWorld()
+invokingResource = 'rpemotes'
+judgeBag('player:1', 'lib:progressProps', props(600))
+check('a write by a server resource is never judged', #bans, 0)
+bagWorld()
+bypass.AntiStateBagCrash = true
+judgeBag('player:1', 'lib:progressProps', props(600))
+check('bypass exempts', #bans, 0)
+bagWorld()
+enabledSet.AntiStateBagCrash = false
+judgeBag('player:1', 'lib:progressProps', props(600))
+check('switch off never judges', #bans, 0)
+judgeBag('player:77', 'lib:progressProps', props(600))
+check('an unknown player bag is never judged', #bans, 0)
+check('nested depth is bounded', (serverLaneState.stateBagValueExceeds({ { { { { 1 } } } } }, serverLaneState.stateBagTightLimits)), true)
+bagWorld()
+stateHandlers, removedHandlers = 0, 0
+serverLaneState.stateBagCookie = nil
+enabledSet.AntiStateBagCrash = false
+serverLaneState.syncStateBagWatch()
+check('no catch-all handler while off', stateHandlers, 0)
+enabledSet.AntiStateBagCrash = true
+serverLaneState.syncStateBagWatch()
+serverLaneState.syncStateBagWatch()
+check('one handler while on', stateHandlers, 1)
+enabledSet.AntiStateBagCrash = false
+serverLaneState.syncStateBagWatch()
+check('handler removed when switched off', removedHandlers, 1)
+check('cookie cleared', serverLaneState.stateBagCookie, nil)
 
 return cases
 `;
