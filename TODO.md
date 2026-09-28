@@ -364,7 +364,7 @@
       Velocity nicht als 0. Gegentest (darf nie auslösen): Crash mit einem Supersportwagen in ein
       parkendes Auto, Sticky Bomb/RPG auf leere Autos, Zug gegen ein Auto, Auto aus der Garage in ein
       anderes gespawnt, Abschleppen per Seil, Cargobob-Magnet, Hebebühne, Aussteigen bei Vollgas,
-      leeres Auto rollt einen Berg runter. Resmon mit an/aus auf einem vollen Server (Scan alle 250 ms).
+      leeres Auto rollt einen Berg runter. Resmon mit an/aus auf einem vollen Server (Scan alle 150 ms).
 - [ ] **Opfer-Wiederherstellung live verifizieren (Stand 2026-09-28).** Zweiter Spieler steht
       neben einem Auto, phantom Hulk/Blackhole wirft Autos auf ihn -> nach dem Ban des Cheaters: Health
       zurück, zurück an den alten Platz, Ragdoll beendet? Getötet -> Revive über `ClientReviveEvent`

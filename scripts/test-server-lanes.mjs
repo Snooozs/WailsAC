@@ -1655,7 +1655,7 @@ local function tkWorld()
     player(2, 102, { pos = vec(40, 0, 0) })
 end
 local function tkScan(ms)
-    clock = clock + (ms or 250)
+    clock = clock + (ms or serverLaneState.telekinesisScanMs)
     serverLaneState.scanVehicleTelekinesis(clock)
 end
 local function park(handle, fields)
@@ -1684,7 +1684,7 @@ check('telekinesis ban type', bans[1] and bans[1].detection, 'AntiVehicleTelekin
 
 tkWorld()
 park(801)
-for _ = 1, 16 do tkScan() end
+for _ = 1, 24 do tkScan() end
 entities[801].rot = vec(0, 0, 10)
 entities[801].pos = vec(1, 9, 3)
 tkScan()
@@ -1696,7 +1696,7 @@ check('with the rotation it was parked with', rotated[801] and rotated[801].z, 9
 
 tkWorld()
 park(802)
-for _ = 1, 16 do tkScan() end
+for _ = 1, 24 do tkScan() end
 entities[802].pos = vec(30, 5, 0) entities[802].speed = 15.0 tkScan()
 entities[802].pos = vec(34, 5, 0) entities[802].speed = 0.0 tkScan()
 entities[802].speed = 50.0 entities[802].pos = vec(36, 5, 1) tkScan()
@@ -1786,14 +1786,14 @@ local function drag(handle, steps, stepMeters, fields)
     end
 end
 tkWorld()
-drag(850, 3, 3.0)
-check('three dragged samples are not yet enough', #bans, 0)
+drag(850, 1, 3.0)
+check('one dragged sample is not yet enough', #bans, 0)
 tkWorld()
-drag(851, 4, 3.0)
+drag(851, 2, 3.0)
 check('physic gun: the dragged car goes back to where the drag began', at(851, 0, 5, 0), true)
 check('the first dragged car bans', bans[1] and bans[1].detection, 'AntiVehicleTelekinesis')
 tkWorld()
-drag(853, 8, 1.0)
+drag(853, 8, 0.6)
 check('a car lift moving 4 m/s stays below the drag rate', #bans + #restored, 0)
 tkWorld()
 drag(854, 8, 3.0, { speed = 12.0 })
@@ -1810,11 +1810,25 @@ check('an owner change restarts the drag streak', #bans, 0)
 tkWorld()
 park(856, { pos = vec(0, 5, 0) })
 tkScan()
-for step = 1, 3 do entities[856].pos = vec(step * 3.0, 5, 0) tkScan() end
+entities[856].pos = vec(3, 5, 0) tkScan()
+tkScan() tkScan() tkScan()
+entities[856].pos = vec(6, 5, 0) tkScan()
+check('a pause longer than the hold restarts the drag streak', #bans, 0)
+tkWorld()
+park(857, { pos = vec(0, 5, 0) })
 tkScan()
-entities[856].pos = vec(15, 5, 0)
+entities[857].pos = vec(3, 5, 0) tkScan()
 tkScan()
-check('a pause in the movement restarts the drag streak', #bans, 0)
+entities[857].pos = vec(6, 5, 0) tkScan()
+check('one scan without a new position from the owner holds the streak', bans[1] and bans[1].detection, 'AntiVehicleTelekinesis')
+check('and the car still goes back to where the drag began', at(857, 0, 5, 0), true)
+tkWorld()
+park(858, { pos = vec(0, 5, 0) })
+tkScan()
+entities[858].pos = vec(30, 5, 0) tkScan()
+for _ = 1, 400 do tkScan() end
+entities[858].pos = vec(60, 5, 0) tkScan()
+check('two garage teleports minutes apart are never one drag', #bans, 0)
 
 -- ---- AntiTaskSpam (phantom "Lag Players": scenario started and cleared every 10ms) ----
 local function spamWorld()

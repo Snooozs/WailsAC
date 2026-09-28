@@ -17980,7 +17980,8 @@ end)
         -- AntiVehicleTelekinesis (Hulk, Physics Gun, Black Hole): existing empty vehicles moved by a
         -- menu. Launch: speed gained faster than any empty car can gain it on its own (a free fall
         -- is 10 m/s^2). Drag: moved by position every frame while its velocity stays zero.
-        telekinesisScanMs = 250,
+        -- Owner decision 2026-09-28: 150ms and two samples, a drag is judged after about 300ms.
+        telekinesisScanMs = 150,
         telekinesisMaxGapMs = 1000,
         telekinesisLaunchDelta = 20.0,
         telekinesisLaunchAccel = 40.0,
@@ -17992,7 +17993,10 @@ end)
         telekinesisExplosionLimit = 64,
         telekinesisDragRate = 6.0,
         telekinesisDragMaxSpeed = 1.0,
-        telekinesisDragSamples = 4,
+        telekinesisDragSamples = 2,
+        -- At 150ms a scan often finds no new position from the owner yet. Such a sample neither
+        -- proves movement nor rest, so it holds the streak, for at most this long.
+        telekinesisDragHoldMs = 400,
         -- A struck car is put back to its last parking spot (still for telekinesisAnchorMs, and
         -- forgotten once it is driven at telekinesisDriveSpeed), at each of these delays.
         telekinesisAnchorMs = 3000,
@@ -22149,11 +22153,18 @@ end)
                         local continued = last.dragStreak > 0 and sample.owner ~= nil and sample.owner == last.owner
                         sample.dragStreak = continued and last.dragStreak + 1 or 1
                         sample.dragFrom = continued and last.dragFrom or last.pos
+                        sample.dragAt = now
                         sample.rate = #(coords - last.pos) * 1000 / elapsed
                         if sample.dragStreak >= lane.telekinesisDragSamples then
                             sample.kind = 'drag'
                             candidates[#candidates + 1] = sample
                         end
+                    elseif last.dragStreak > 0 and speed < lane.telekinesisDragMaxSpeed
+                        and #(coords - last.pos) < 0.05
+                        and WailsSessionSecurityPrivate.timerElapsed(now, last.dragAt) <= lane.telekinesisDragHoldMs
+                    then
+                        sample.dragStreak, sample.dragFrom, sample.dragAt = last.dragStreak, last.dragFrom, last.dragAt
+                        sample.owner, sample.rate = last.owner, last.rate
                     end
                 end
                 -- The parking spot a grabbed car goes back to: where it last stood still for

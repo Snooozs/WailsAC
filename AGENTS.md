@@ -2288,10 +2288,15 @@ deployed/getestet.
   aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** phantom/Macho „Hulk“, „Physic(s)
   Gun“ und „Black Hole“ laufen in Machos eigenem Runtime (kein Client-Check sieht sie), bewegen
   **vorhandene** Autos (`AntiThrowVehicles` urteilt nur bei `entityCreating`) und der Owner steht
-  daneben (`AntiRemoteVehicleControl` verlangt > 150 m). Server-Scan alle 250 ms über `GetAllVehicles`:
+  daneben (`AntiRemoteVehicleControl` verlangt > 150 m). Server-Scan alle 150 ms über `GetAllVehicles`
+  (Owner-Vorgabe 2026-09-28, vorher 250 ms):
   **Launch** = leeres Auto gewinnt ≥ 20 m/s mit ≥ 40 m/s² auf ≥ 25 m/s (freier Fall: 10 m/s²) ->
-  sofort Ban. **Drag** = 4 Samples in Folge ≥ 6 m/s Bewegung per
-  Position bei replizierter Geschwindigkeit < 1 m/s, gleicher Owner -> sofort Ban. **Nie
+  sofort Ban. **Drag** = 2 Samples in Folge (~300 ms) ≥ 6 m/s Bewegung per
+  Position bei replizierter Geschwindigkeit < 1 m/s, gleicher Owner -> sofort Ban. Ein Scan ohne neue
+  Position vom Owner (bei 150 ms häufig) hält die Serie, höchstens `telekinesisDragHoldMs` (400 ms)
+  nach dem letzten echten Drag-Sample; länger, und zwei einzelne Sprünge (Garage, Impound) würden zu
+  einem Drag. Restrisiko der kurzen Serie: ein Script, das ein leeres Auto zweimal kurz hintereinander
+  per Koordinaten versetzt. **Nie
   löschen** (Owner-Vorgabe 2026-09-27: das sind Autos normaler Spieler): das Auto geht per
   `SetEntityCoords`/`SetEntityRotation`/`SetEntityVelocity` (Server-RPC an den Owner) zurück auf seinen
   letzten Parkplatz (3 s Stillstand, vergessen sobald es mit ≥ 3 m/s gefahren wird), ersatzweise auf
