@@ -402,6 +402,18 @@
       wieder drin. Gegentests: normales Einsteigen, Freund fährt mein Auto, Sitzwechsel, Beifahrer
       wartet im Auto während der Fahrer weggeht, Garage einparken, `/dv`, Impound, Cleanup nach
       Disconnect, eigenes Auto per Handy-App wegschicken, Polizei setzt Gefangenen ins Auto, Cargobob.
+- [ ] **NoClip-V10-Ausnahme und `AntiPedClipping` live verifizieren (Stand 2026-09-28).** Zuerst den
+      Vorfall nachstellen, `NoClip` und `AntiPedClipping` an, DevMode an: Spieler B steht, Spieler A
+      clippt seinen Ped in B (Menü-Teleport auf B, oder Kollision aus und hineinlaufen), B fliegt -> B
+      bekommt keinen V10-Kick, A bekommt beim zweiten Mal in einer Minute den Ban, B steht danach wieder
+      an seinem Platz. Prüfen: (1) Steht A im Server-State wirklich ≤ 0,5 m in B's Startpunkt (DevLog
+      `ped inside player`)? Sonst ist `clipRadius` zu eng. (2) Kommt B's Wurf mit ≥ 12 m/s in einem
+      250-ms-Sample an und ist das Ragdoll-Flag repliziert? (3) Sieht der Client-Guard den Clipper beim
+      ersten Ragdoll-Sample (2,5 m um die alte Position)? Gegentests ohne Report und ohne Ban: normales
+      Anrempeln und Sprinten ineinander, Nahkampf, Tackle-, Carry-, Cuff- und Drag-Script, zwei Spieler
+      steigen in dasselbe Auto, Spawn und Respawn am selben Punkt, Aufzug/Interior-Teleport auf einen
+      wartenden Spieler, von einem Auto angefahren werden (V10 darf nicht bannen), echter Noclip-Ragdoll
+      ohne Fremdkontakt (V10 muss weiter bannen). Danach entscheiden, ob V10 bleibt oder wie V6 geht.
 - [ ] **On-Inject-Erkennung live verifizieren (Stand 2026-09-27).** (1) `AntiExecutorApi`: Macho
       anhängen ohne Menü zu öffnen -> Report aus Wails' eigener Runtime? Dann `MachoInjectResource`
       in eine instrumentierte Resource -> `globals` oder `environment of injected code`? Kommt nichts,

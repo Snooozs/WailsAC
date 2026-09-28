@@ -444,6 +444,7 @@ local WailsSessionSecurityPrivate = {
         AntiReplicatedFastRun = { movement = true },
         AntiReplicatedInvisible = { appearance = true, protection = true },
         AntiAttachToPlayer = { entity = true },
+        AntiPedClipping = { movement = true, protection = true },
         AntiWeaponSpoof = { weapon = true },
     },
     installedActionNativeCategories = {
@@ -9775,6 +9776,7 @@ function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now)
     if not healthOk or type(health) ~= 'number' or not posOk or not pos then return end
     local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
     local ragdollOk, ragdoll = pcall(IsPedRagdoll, ped)
+    local parentOk, parent = pcall(GetEntityAttachedTo, ped)
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
     local history = WailsSessionSecurityPrivate.victimHistory[src]
     if type(history) ~= 'table' or history.epoch ~= epoch then
@@ -9789,6 +9791,8 @@ function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now)
         at = now, pos = pos, health = health, ped = ped,
         onFoot = vehicleOk and vehicle == 0,
         ragdoll = ragdollOk and (ragdoll == true or ragdoll == 1),
+        -- Carry, cuff, drag and tackle scripts attach one ped to the other (AntiPedClipping).
+        attached = not parentOk or parent ~= 0,
     }
     while history.last - history.first + 1 > cfg.historyLimit
         or WailsSessionSecurityPrivate.timerElapsed(now, samples[history.first].at) > cfg.historyMs
@@ -9826,7 +9830,9 @@ function WailsSessionSecurityPrivate.victimSampleNearest(history, at)
     return best, gap
 end
 
-function WailsSessionSecurityPrivate.recordCheatIncident(attacker, position, victim)
+-- at defaults to now; a lane that judges an incident after the fact passes when it happened, so
+-- the victim's baseline is taken from before it.
+function WailsSessionSecurityPrivate.recordCheatIncident(attacker, position, victim, at)
     attacker = tonumber(attacker)
     if not attacker then return end
     local cfg = WailsSessionSecurityPrivate.victimRestore
@@ -9836,7 +9842,7 @@ function WailsSessionSecurityPrivate.recordCheatIncident(attacker, position, vic
         WailsSessionSecurityPrivate.cheatIncidents[attacker] = list
     end
     if #list >= cfg.incidentLimit then table.remove(list, 1) end
-    list[#list + 1] = { at = GetGameTimer(), pos = position, victim = tonumber(victim) }
+    list[#list + 1] = { at = tonumber(at) or GetGameTimer(), pos = position, victim = tonumber(victim) }
 end
 
 function WailsSessionSecurityPrivate.entityPosition(entity)
@@ -18149,6 +18155,33 @@ end)
         hijackPlayers = {},
         hijackVehicles = {},
         hijackMarked = {},
+        -- AntiPedClipping: a player who puts their ped inside another player's, so the physics throw
+        -- the other one away. Judged from the victim history (every player, every 250ms): the victim
+        -- leaves its spot faster than any ped runs and ragdolls, and the clipper stood inside that
+        -- spot right before or right after (a teleport-in shows only after, a walk-in with collision
+        -- off before). Ped capsules are about 0.3m in radius, so two peds that merely collide keep
+        -- their origins about 0.6m apart; within clipRadius one ped is inside the other.
+        clipRadius = 0.5,
+        clipHeight = 1.5,
+        -- Above a boosted sprint (10.6m/s) and at least clipLaunchMeters in one sample, so neither a
+        -- stumble after a bump nor the sync burst of one can reach it. The ragdoll flag may replicate
+        -- a sample after the jump, hence the lookback.
+        clipLaunchRate = 12.0,
+        clipLaunchMeters = 3.0,
+        clipLookbackSamples = 4,
+        clipPairGapMs = 400,
+        -- A player who arrived at the spot within clipArrivalMs (respawn, spawn point, elevator,
+        -- teleport) pushed into the other by being placed there. The victim arriving always excuses;
+        -- the clipper arriving excuses only a respawn or a witnessed teleport, because teleporting
+        -- into the victim is how menus do it.
+        clipArrivalMs = 5000,
+        clipArrivalJump = 10.0,
+        -- One launch can be a desync or an elevator; a clipper repeats it at once. The window is the
+        -- victim-restore incident window, so every launch that counts towards the ban is undone.
+        clipStrikes = 2,
+        clipWindowMs = 60000,
+        clipScanMs = 250,
+        clipJudged = {},
         -- AntiReplicatedInvisible: IsEntityVisible is replicated. Moving on foot, or riding another
         -- player's ped, while invisible for five 1s samples.
         invisibleSpanMs = 5000,
@@ -19229,6 +19262,7 @@ end)
         serverLaneState.invisiblePos[src] = nil
         serverLaneState.attachStruck[src] = nil
         serverLaneState.jackSeats[src] = nil
+        serverLaneState.clipJudged[src] = nil
         WailsSessionSecurityPrivate.clientSprintWitnesses[src] = nil
         spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
@@ -20022,6 +20056,7 @@ end)
                 serverLaneState.invisiblePos = {}
                 serverLaneState.attachStruck = {}
                 serverLaneState.jackSeats = {}
+                serverLaneState.clipJudged = {}
                 serverLaneState.skipJudged = {}
                 serverLaneState.vehicleHits = {}
                 spoofedBulletChallengeSequences = {}
@@ -22898,6 +22933,168 @@ end)
             Wait(serverLaneState.hijackScanMs)
             local scanOk, scanError = pcall(serverLaneState.scanVehicleHijack, GetGameTimer())
             if not scanOk then logDev('vehicle hijack scan failed: ' .. tostring(scanError)) end
+        end
+    end)
+
+    -- AntiPedClipping. See the constants above. The newest launch of a player within the lookback:
+    -- two on-foot samples of the same live, unattached ped far apart, the ped ragdolling from the
+    -- second one on.
+    function serverLaneState.findPedLaunch(history)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        local samples = history.samples
+        local ragdolled = false
+        for index = history.last, math.max(history.first + 1, history.last - lane.clipLookbackSamples + 1), -1 do
+            local to, from = samples[index], samples[index - 1]
+            ragdolled = ragdolled or to.ragdoll
+            if ragdolled and to.ped == from.ped and to.onFoot and from.onFoot
+                and not to.attached and not from.attached and to.health > 100 and from.health > 100
+            then
+                local elapsed = P.timerElapsed(to.at, from.at) / 1000
+                local jump = lane.horizontalDistance(to.pos, from.pos)
+                if elapsed > 0 and jump >= lane.clipLaunchMeters and jump / elapsed >= lane.clipLaunchRate then
+                    return from, to
+                end
+            end
+        end
+        return nil
+    end
+
+    function serverLaneState.horizontalDistance(a, b)
+        local dx, dy = a.x - b.x, a.y - b.y
+        return math.sqrt(dx * dx + dy * dy)
+    end
+
+    -- Why a player may have been placed where they stand, from their own history between
+    -- untilAt - clipArrivalMs and untilAt: 'respawn' (dead or a new ped), 'teleport' (a jump no ped
+    -- runs) or 'unknown' (history too short: just joined). nil when they got there on their own.
+    function serverLaneState.pedArrival(history, untilAt)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        local since = untilAt - lane.clipArrivalMs
+        local samples = history.samples
+        if history.last < history.first or P.timerDelta(samples[history.first].at, since) > 0 then
+            return 'unknown'
+        end
+        local previous = nil
+        for index = history.first, history.last do
+            local sample = samples[index]
+            if P.timerDelta(sample.at, untilAt) > 0 then break end
+            if P.timerDelta(sample.at, since) >= 0 then
+                if sample.health <= 100 or (previous and previous.ped ~= sample.ped) then return 'respawn' end
+                -- A placement, not a throw: an earlier launch of the same player is no arrival.
+                if previous and not previous.ragdoll and not sample.ragdoll
+                    and lane.horizontalDistance(sample.pos, previous.pos) >= lane.clipArrivalJump
+                then
+                    return 'teleport'
+                end
+            end
+            previous = sample
+        end
+        return nil
+    end
+
+    function serverLaneState.judgePedClipping(case, now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        local attacker, victim = case.attacker, case.victim
+        if not activeFor(attacker, 'AntiPedClipping', now) then return false end
+        local admittedAt = P.admittedAt[attacker]
+        if type(admittedAt) ~= 'number' or P.timerElapsed(now, admittedAt) < lane.admissionGraceMs then return false end
+        -- The clipper was not thrown itself: on foot, alive, not ragdolling, not attached (carry,
+        -- cuff, drag, tackle) and the same ped on both samples.
+        for _, sample in ipairs({ case.before, case.after }) do
+            if not sample.onFoot or sample.ragdoll or sample.attached or sample.health <= 100
+                or sample.ped ~= case.before.ped
+            then
+                return false
+            end
+        end
+        local function excused(why)
+            logPlayerDev(attacker, ('ped clipping on player %d not judged: %s'):format(victim, why))
+            return false
+        end
+        local victimArrival = lane.pedArrival(case.victimHistory, case.from.at)
+        if victimArrival then return excused(('player %d arrived there (%s)'):format(victim, victimArrival)) end
+        local attackerArrival = lane.pedArrival(case.attackerHistory, case.after.at)
+        if attackerArrival == 'respawn' or attackerArrival == 'unknown' then
+            return excused(('arrived there (%s)'):format(attackerArrival))
+        end
+        if attackerArrival == 'teleport'
+            and P.clientMovementWitnessRecent(attacker, lane.clipArrivalMs + 2000, case.from.pos)
+        then
+            return excused('witnessed teleport')
+        end
+        if P.hasClientReportActionWindow(attacker, 'AntiPedClipping')
+            or P.hasClientReportActionWindow(victim, 'AntiPedClipping')
+        then
+            return excused('server grant')
+        end
+        local jump = lane.horizontalDistance(case.to.pos, case.from.pos)
+        local elapsed = math.max(1, P.timerElapsed(case.to.at, case.from.at))
+        P.recordCheatIncident(attacker, case.from.pos, victim, case.from.at)
+        local confirmed, count = strikeState(foreignEntityEventStrikes, attacker, 'ped-clipping',
+            lane.clipStrikes, lane.clipWindowMs)
+        logPlayerDev(attacker, ('ped inside player %d, who was thrown %.0fm at %.0fm/s %d/%d'):format(
+            victim, jump, jump / elapsed * 1000, count, lane.clipStrikes
+        ))
+        if not confirmed then return false end
+        return ban(attacker, 'AntiPedClipping', ('Put their ped inside other players and threw them away (%d in %ds, last: player %d, %.0fm)'):format(
+            count, math.floor(lane.clipWindowMs / 1000), victim, jump
+        ))
+    end
+
+    -- Candidates are collected first: the ban can yield and the history tables must not be walked
+    -- across a yield.
+    function serverLaneState.scanPedClipping(now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        if not enabled('AntiPedClipping') then
+            if next(lane.clipJudged) ~= nil then lane.clipJudged = {} end
+            return
+        end
+        local function inside(a, b)
+            return lane.horizontalDistance(a, b) <= lane.clipRadius and math.abs(a.z - b.z) <= lane.clipHeight
+        end
+        local found = {}
+        for victim, history in pairs(P.victimHistory) do
+            if type(history) == 'table' and history.epoch == P.connectionEpochs[victim] then
+                local from, to = lane.findPedLaunch(history)
+                local judged = lane.clipJudged[victim]
+                if from and not (judged and judged.epoch == history.epoch and judged.at == from.at) then
+                    lane.clipJudged[victim] = { epoch = history.epoch, at = from.at }
+                    local admittedAt = P.admittedAt[victim]
+                    local settled = type(admittedAt) == 'number'
+                        and P.timerElapsed(now, admittedAt) >= lane.admissionGraceMs
+                    for attacker, other in pairs(P.victimHistory) do
+                        if settled and attacker ~= victim and type(other) == 'table'
+                            and other.epoch == P.connectionEpochs[attacker]
+                        then
+                            local before, gapBefore = P.victimSampleNearest(other, from.at)
+                            local after, gapAfter = P.victimSampleNearest(other, to.at)
+                            if before and after and gapBefore <= lane.clipPairGapMs and gapAfter <= lane.clipPairGapMs
+                                and (inside(before.pos, from.pos) or inside(after.pos, from.pos))
+                            then
+                                found[#found + 1] = {
+                                    victim = victim, attacker = attacker, from = from, to = to,
+                                    before = before, after = after, victimHistory = history, attackerHistory = other,
+                                }
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        for _, case in ipairs(found) do
+            local judgeOk, judgeError = pcall(lane.judgePedClipping, case, now)
+            if not judgeOk then logDev('ped clipping judge failed: ' .. tostring(judgeError)) end
+        end
+    end
+    CreateThread(function()
+        while true do
+            Wait(serverLaneState.clipScanMs)
+            local scanOk, scanError = pcall(serverLaneState.scanPedClipping, GetGameTimer())
+            if not scanOk then logDev('ped clipping scan failed: ' .. tostring(scanError)) end
         end
     end)
 

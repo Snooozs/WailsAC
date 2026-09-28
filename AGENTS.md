@@ -2412,6 +2412,22 @@ deployed/getestet.
   Unverifiziert: ob der Owner in `entityRemoved` noch lesbar ist, ob der Fahrer beim Einsteigen unter
   `sv_filterRequestControl 4` überhaupt Owner wird, ob die RPC-Setter auf dem frisch erzeugten Auto
   greifen. Tests: `test-server-lanes.mjs`.
+- **`AntiPedClipping` (Stand 2026-09-28, von Claude; nach Regel Nr. 2 autorisiert, Schalter aus; nie auf
+  einem FXServer gelaufen).** Ein Spieler steckt seinen Ped in den eines anderen, die Physik schleudert
+  den anderen weg. `scanPedClipping` (eigener 250-ms-Thread) liest nur `victimHistory`, das dafür jetzt
+  auch `attached` speichert. **Wurf:** zwei aufeinanderfolgende Samples desselben lebenden, nicht
+  angehängten Peds zu Fuß, ≥ 3 m und ≥ 12 m/s horizontal, Ragdoll ab dem zweiten (Lookback 4 Samples,
+  weil das Flag nachhinken kann). **Clipper:** ein anderer Spieler stand direkt davor oder direkt danach
+  ≤ 0,5 m horizontal (≤ 1,5 m Höhe) im Startpunkt des Opfers (Kapseln ~0,3 m, zwei kollidierende Peds
+  bleiben ~0,6 m auseinander), selbst zu Fuß, lebend, kein Ragdoll, nicht angehängt. Jeder Wurf ist ein
+  Strike und ein Incident zum Wurfzeitpunkt (`recordCheatIncident` hat dafür einen optionalen
+  `at`-Parameter), 2 in 60 s -> Ban; die Opfer setzt `reviveRecentVictims` zurück. Nie beurteilt:
+  Opfer kam in den 5 s davor per Respawn, neuem Ped oder Sprung ≥ 10 m ohne Ragdoll dorthin (Spawnpunkt,
+  Aufzug), Clipper per Respawn/neuem Ped oder per Teleport mit Movement-Witness, Admission-Grace (30 s)
+  beider, Server-Grant (`movement`/`protection`) eines der beiden, Bypass-Gruppe. **Ein unbezeugter
+  Teleport des Clippers zählt**, weil das die Menü-Technik ist; ein escrowtes Aufzug-Script, das zweimal
+  in einer Minute jemanden auf einen wartenden Spieler setzt, bannt deshalb. Tests:
+  `test-server-lanes.mjs` (echte Lua-VM, alle Gegenfälle, 9 Mutationen).
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden
@@ -2630,6 +2646,21 @@ deployed/getestet.
     **Lauflänge** ist tragend: ein Zeitfenster zählt getrennte Stolperer zusammen, und ein Fenster in
     der Größenordnung des ~1s-Polls wird von Scheduler-Drift ausgehebelt. Der `else`-Reset ist Teil des
     Vertrags und gepinnt.
+  * **Ein Ragdoll von außen ist ein Übergang (Stand 2026-09-28, von Claude; nach Regel Nr. 2
+    autorisiert; nie auf einem FXServer gelaufen).** Live-Fehlban: ein anderer Spieler clippte seinen Ped
+    in den des Owners, der flog länger als drei Samples und V10 bannte das Opfer. Beim **ersten**
+    Ragdoll-Sample prüft `externalBodyNear` die Umgebung der aktuellen und der vorigen Position (~1 s
+    alt): fremder Ped ≤ 2,5 m, Fahrzeug ≤ 8 m oder fahrendes Fahrzeug (≥ 5 m/s) ≤ 25 m. Trifft das zu,
+    armiert jedes weitere Ragdoll-Sample dieser Episode das 8-s-Settle, höchstens 20 s lang
+    (`EXTERNAL_RAGDOLL_MAX_MS`); danach urteilt V10 wieder. Nur der Beginn zählt: ein Noclip-Ragdoll, der
+    später an einem Auto vorbeifliegt, bekommt keine Ausnahme. Das Prädikat selbst ist unverändert; das
+    Settle nullt jetzt zusätzlich den V10-Lauf. Pool-Scans (`GetGamePool`) laufen nur beim Ragdoll-Beginn.
+    Grenze: ein Clipper, der sofort wegteleportiert, und ein Auto, das in einer Sekunde weiter als 25 m
+    kommt, werden nicht gesehen. Test: `test-noclip-and-telemetry.mjs` (ausgelieferter Worker, echte
+    Lua-VM, inkl. Mutation). **Offene Owner-Entscheidung:** V10 ist die einzige Client-Signatur mit
+    `CanPedRagdoll == true`, `noClipLegacy`/V7 verlangen alle `not CanPedRagdoll`; die Bewegung selbst sehen
+    die Server-Lanes (NoClip-Raten, `AntiSlowNoClip`). Ob V10 einen echten Treffer hat, den sonst nichts
+    sieht, ist nicht belegt; Streichen wie V6 ist die Alternative.
 - **Die direkten `legacyNcStrike`-Fenster hängen an der Poll-Rate, nicht an einer Zahl.**
   `LEGACY_NC_CONFIRM_WINDOW_MS` gilt für die neun Checks, bei denen jeder Sample-Treffer direkt zählt.
   Hergeleitet: `noClipLegacy` pollt 850–1150ms, die höchste Schwelle (3) braucht bis zu 2300ms bis zum

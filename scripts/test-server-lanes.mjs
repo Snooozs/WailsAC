@@ -46,6 +46,7 @@ const attachScan = between("    function serverLaneState.scanAttachedToPlayers(n
 const sprintWitness = between("WailsSessionSecurityPrivate.clientSprintWitnesses = {}", "-- Single-use. Consuming outside the TTL", "sprint witness");
 const foreignVehicle = between("    function serverLaneState.foreignVehicleVictim(vehicle, src, ped)", "    -- AntiBlinkTeleport, sampled every 250ms", "foreign vehicle helper");
 const hijackLanes = between("    function serverLaneState.readHijackSnapshot(", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.hijackScanMs)", "vehicle hijack lanes");
+const pedClippingLane = between("    function serverLaneState.findPedLaunch(history)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.clipScanMs)", "ped clipping lane");
 const weaponSpoofJudge = between("WailsSessionSecurityPrivate.weaponSpoofIgnoredHeld = {", "-- END held weapon claim comparison", "weapon spoof judge");
 
 const program = `
@@ -264,6 +265,7 @@ WailsSessionSecurityPrivate.deadPlayersByAttacker = {}
 ${victimRestoreBlock}
 ${attachScan}
 ${hijackLanes}
+${pedClippingLane}
 function reportAndBanPlayer(src, detection, reason) bans[#bans + 1] = { src = src, detection = detection, reason = reason } end
 function WailsSessionSecurityPrivate.hasGameplayBypass(src, detection) return bypass[detection] == true end
 WailsSessionSecurityPrivate.unarmedWeaponHash = 2725352035
@@ -2971,6 +2973,178 @@ hjScan()
 removeCar(900)
 check('an untracked car removal restores nothing', #created, 0)
 
+-- ---- AntiPedClipping (a ped put inside another player's, which throws that player away) ----
+-- Live 2026-09-28: the thrown victim was banned by NoClip V10 while the clipper walked away.
+local function pcWorld()
+    reset()
+    enabledSet.AntiPedClipping = true
+    serverLaneState.clipJudged = {}
+    P.victimHistory, P.cheatIncidents = {}, {}
+    player(1, 101, { pos = vec(40, 0, 0) })
+    player(2, 102, { pos = vec(10, 0, 0) })
+    P.admittedAt[1], P.admittedAt[2] = clock - 60000, clock - 60000
+end
+local function pcTick(times)
+    for _ = 1, times or 1 do
+        clock = clock + 250
+        for src, p in pairs(players) do P.recordVictimHistory(src, p.ped, clock) end
+        serverLaneState.scanPedClipping(clock)
+    end
+end
+local function settle() pcTick(24) end
+-- Teleport into the victim: the clipper lands in its spot, the victim flies off and ragdolls.
+local function clipIn(fromX)
+    entities[101].pos = vec(fromX + 0.2, 0, 0)
+    entities[102].pos = vec(fromX + 8, 0, 2)
+    entities[102].ragdoll = true
+    pcTick()
+    entities[102].pos = vec(fromX + 14, 0, 1)
+    pcTick()
+    entities[102].pos = vec(fromX + 16, 0, 0)
+    pcTick()
+    entities[102].ragdoll = false
+    pcTick(6)
+end
+local function pcBans(detection)
+    local count = 0
+    for _, entry in ipairs(bans) do if entry.detection == (detection or 'AntiPedClipping') then count = count + 1 end end
+    return count
+end
+
+pcWorld()
+settle()
+clipIn(10)
+check('one launch alone never bans', pcBans(), 0)
+check('the launch is recorded as an incident against the clipper', #(P.cheatIncidents[1] or {}), 1)
+check('the incident names the victim', P.cheatIncidents[1][1].victim, 2)
+check('the incident is dated at the launch, before the scan', P.cheatIncidents[1][1].at < clock - 1000, true)
+entities[101].pos = vec(60, 0, 0)
+pcTick(4)
+clipIn(26)
+check('a second launch within the window bans', pcBans(), 1)
+check('the clipper is banned', bans[1] and bans[1].src, 1)
+check('never the thrown player', #bans, 1)
+check('both launches are there for the victim restore', #P.cheatIncidents[1], 2)
+check('the restore baseline sits before the launch', P.cheatIncidents[1][1].pos.x, 10)
+
+-- Walk in with collision off: inside the victim already on the sample before the throw.
+pcWorld()
+entities[101].pos = vec(13, 0, 0)
+settle()
+for step = 1, 5 do
+    entities[101].pos = vec(13 - step * 0.55, 0, 0)
+    pcTick()
+end
+entities[102].pos = vec(22, 0, 1)
+entities[102].ragdoll = true
+entities[101].pos = vec(11, 0, 0)
+pcTick()
+check('a walk-in launch strikes too', foreignEntityEventStrikes[1] and foreignEntityEventStrikes[1]['ped-clipping'].count, 1)
+
+-- Counter cases.
+pcWorld()
+entities[101].pos = vec(10.7, 0, 0)
+settle()
+entities[102].pos = vec(11, 0, 0)
+entities[102].ragdoll = true
+pcTick(4)
+check('a bump that knocks the other over never counts', next(P.cheatIncidents) == nil, true)
+pcWorld()
+entities[101].pos = vec(10.8, 0, 0)
+settle()
+entities[102].pos = vec(12.5, 0, 0)
+entities[102].ragdoll = true
+pcTick(4)
+check('a melee knock-back never counts', next(P.cheatIncidents) == nil, true)
+pcWorld()
+entities[101].pos = vec(13, 0, 0)
+settle()
+entities[102].pos = vec(18, 0, 2)
+entities[102].ragdoll = true
+pcTick(4)
+check('a player standing next to someone thrown by anything else never counts', next(P.cheatIncidents) == nil, true)
+pcWorld()
+settle()
+entities[102].attachedTo = 101
+clipIn(10)
+entities[102].attachedTo = nil
+entities[101].pos, entities[102].pos = vec(40, 0, 0), vec(10, 0, 0)
+settle()
+entities[101].attachedTo = 102
+clipIn(10)
+entities[101].attachedTo = nil
+entities[101].pos, entities[102].pos = vec(40, 0, 0), vec(10, 0, 0)
+settle()
+clipIn(10)
+check('carry, cuff, drag or tackle (attached) never counts', pcBans() + #(P.cheatIncidents[1] or {}), 1)
+pcWorld()
+settle()
+entities[102].vehicle = 900
+entities[101].vehicle = 900
+clipIn(10)
+check('two players entering one vehicle never count', next(P.cheatIncidents) == nil, true)
+pcWorld()
+settle()
+entities[102].health = 100
+pcTick(4)
+entities[102].health = 200
+pcTick(2)
+clipIn(10)
+check('a victim that just respawned there is excused', next(P.cheatIncidents) == nil, true)
+pcWorld()
+settle()
+entities[101].health = 100
+pcTick(4)
+entities[101].health = 200
+pcTick(2)
+clipIn(10)
+check('a clipper that just respawned there is excused', next(P.cheatIncidents) == nil, true)
+pcWorld()
+settle()
+entities[102].pos = vec(-200, 0, 0)
+pcTick(2)
+entities[102].pos = vec(10, 0, 0)
+pcTick(2)
+clipIn(10)
+check('a victim placed on the spot (elevator, spawn) is excused', next(P.cheatIncidents) == nil, true)
+pcWorld()
+settle()
+witnessRecent = true
+clipIn(10)
+check('a witnessed teleport of the clipper is excused', next(P.cheatIncidents) == nil, true)
+pcWorld()
+P.admittedAt[1] = clock
+settle()
+clipIn(10)
+check('a clipper still in the admission grace is never judged', next(P.cheatIncidents) == nil, true)
+pcWorld()
+P.admittedAt[2] = clock
+settle()
+clipIn(10)
+check('a victim still in the admission grace is never judged', next(P.cheatIncidents) == nil, true)
+pcWorld()
+settle()
+P.windows.AntiPedClipping = true
+clipIn(10)
+check('a server movement/protection grant excuses', next(P.cheatIncidents) == nil, true)
+pcWorld()
+settle()
+bypass.AntiPedClipping = true
+clipIn(10)
+check('a bypass group exempts the clipper', next(P.cheatIncidents) == nil, true)
+pcWorld()
+settle()
+entities[101].ragdoll = true
+clipIn(10)
+check('both thrown (explosion, car) is never a clipper', next(P.cheatIncidents) == nil, true)
+pcWorld()
+enabledSet.AntiPedClipping = false
+serverLaneState.clipJudged[2] = { epoch = 2, at = 1 }
+settle()
+clipIn(10)
+check('switch off judges nothing', next(P.cheatIncidents) == nil, true)
+check('switch off forgets its state', next(serverLaneState.clipJudged), nil)
+
 return cases
 `;
 
@@ -3065,7 +3239,10 @@ assert.match(server, /local recordCreator = enabled\('AntiSpawnIsolatedVehicles'
 assert.match(server, /Wait\(serverLaneState\.attachScanMs\)\s*local scanOk, scanError = pcall\(serverLaneState\.scanAttachedToPlayers, GetGameTimer\(\)\)/);
 assert.match(server, /if weaponSpoofActive and not \(judgedOk and spawnerBanned == true\) then\s*pcall\(WailsSessionSecurityPrivate\.judgeWeaponSpoof, src, mismatch, serverOnFoot, serverAlive\)/);
 assert.match(server, /if \(heldWeaponActive or weaponSpoofActive\)\s*and heldRecord\.connectionEpoch == WailsSessionSecurityPrivate\.connectionEpochs\[src\]/);
-for (const key of ["blink", "invisiblePos", "attachStruck"]) {
+assert.match(server, /Wait\(serverLaneState\.clipScanMs\)\s*local scanOk, scanError = pcall\(serverLaneState\.scanPedClipping, GetGameTimer\(\)\)/,
+  "the ped clipping scan must run on its own thread");
+assert.match(server, /attached = not parentOk or parent ~= 0,/, "the victim history must record attachment (carry, cuff, drag)");
+for (const key of ["blink", "invisiblePos", "attachStruck", "clipJudged"]) {
   assert.match(server, new RegExp(`serverLaneState\\.${key}\\[src\\] = nil`), `${key} must be cleared when a player drops`);
   assert.match(server, new RegExp(`serverLaneState\\.${key} = \\{\\}`), `${key} must be cleared on a policy revision`);
 }

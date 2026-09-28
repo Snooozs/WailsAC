@@ -18788,6 +18788,8 @@ threadRuntime.create(function()
         settleUntil = 0,
         armed = false,
         ragdollMotionRun = 0,
+        ragdollSince = nil,
+        externalRagdoll = false,
     }
 
     -- Every variant below reads a single sample and bans on it. That is only defensible while the
@@ -18804,6 +18806,42 @@ threadRuntime.create(function()
     -- jitters and drifts, so a single long tick would reset the count just short of the
     -- threshold every time - the detection would stop firing and nothing would say so.
     local NOCLIP_RAGDOLL_MOTION_SAMPLES = 3
+    -- A ragdoll another body started is a transition too, not a noclip. The victim of a ped
+    -- clipped into its own (live 2026-09-28) tumbles through the air with the movement task still
+    -- running for longer than three samples and matched V10 exactly; so does a player a car threw.
+    -- Looked at once, on the sample the ragdoll starts, around where the ped is and where it was
+    -- one ~1s sample earlier: by then a launched ped is far from what launched it, while a clipper
+    -- stays in the spot its victim left. Onset only, so a noclip ragdoll cannot pick up the excuse
+    -- by flying past a parked car later, and capped, so a ragdoll that never ends is judged again.
+    -- Peds: 2.5m is the victim's former spot plus the clipper's drift over one sample. Vehicles:
+    -- 8m is half a long car plus slack; a moving one (5m/s and up) covers 25m in about a sample.
+    local EXTERNAL_PED_RADIUS = 2.5
+    local EXTERNAL_VEHICLE_RADIUS = 8.0
+    local EXTERNAL_MOVING_VEHICLE_RADIUS = 25.0
+    local EXTERNAL_MOVING_VEHICLE_SPEED = 5.0
+    local EXTERNAL_RAGDOLL_MAX_MS = 20000
+
+    local function externalBodyNear(ped, coords, previous)
+        local function distance(at)
+            local nearest = #(at - coords)
+            if previous then nearest = Trusted.math.min(nearest, #(at - previous)) end
+            return nearest
+        end
+        for _, other in Trusted.ipairs(privatePinnedNative('GetGamePool')('CPed') or {}) do
+            if other ~= ped and distance(privatePinnedNative('GetEntityCoords')(other)) <= EXTERNAL_PED_RADIUS then
+                return true
+            end
+        end
+        for _, vehicle in Trusted.ipairs(privatePinnedNative('GetGamePool')('CVehicle') or {}) do
+            local gap = distance(privatePinnedNative('GetEntityCoords')(vehicle))
+            if gap <= EXTERNAL_VEHICLE_RADIUS or (gap <= EXTERNAL_MOVING_VEHICLE_RADIUS
+                and privatePinnedNative('GetEntitySpeed')(vehicle) >= EXTERNAL_MOVING_VEHICLE_SPEED)
+            then
+                return true
+            end
+        end
+        return false
+    end
 
     local function beginSettleWindow()
         state.settleUntil = privatePinnedNative('GetGameTimer')() + SETTLE_MS
@@ -18822,6 +18860,8 @@ threadRuntime.create(function()
         -- An unbroken run cannot span a ped replacement or a transition; restarting it is the
         -- whole point of counting consecutively.
         state.ragdollMotionRun = 0
+        state.ragdollSince = nil
+        state.externalRagdoll = false
         if preserveEvidence == true then return end
         state.safeCoords = nil
         state.universalWarns = 0
@@ -18880,9 +18920,26 @@ threadRuntime.create(function()
                 end
                 if not state.safeCoords then state.safeCoords = coords end
 
+                if privatePinnedNative('IsPedRagdoll')(ped) then
+                    if state.ragdollSince == nil then
+                        state.ragdollSince = now
+                        state.externalRagdoll = externalBodyNear(ped, coords, state.lastCoords)
+                    end
+                    if state.externalRagdoll
+                        and (now - state.ragdollSince) % 4294967296 < EXTERNAL_RAGDOLL_MAX_MS
+                    then
+                        beginSettleWindow()
+                    end
+                else
+                    state.ragdollSince = nil
+                    state.externalRagdoll = false
+                end
+
                 if settling(now) then
                     -- Keep the continuity baselines moving with the ped so the first sample after
-                    -- the window is compared against the settled position, not a stale one.
+                    -- the window is compared against the settled position, not a stale one. An
+                    -- unbroken V10 run cannot span the window either.
+                    state.ragdollMotionRun = 0
                     state.safeCoords = coords
                     state.lastCoords = coords
                     state.lastCoordsAt = now
@@ -18958,6 +19015,8 @@ threadRuntime.create(function()
                 -- a noclip ragdoll holds. A time window would instead let two separate stumbles
                 -- minutes apart add up. It is also immune to scheduler drift - a window sized
                 -- near this worker's own ~1s poll silently never completes when a tick runs long.
+                -- A ragdoll another ped or a vehicle started never gets here: its onset arms the
+                -- settle window above (externalBodyNear).
                 if (privatePinnedNative('IsPedRunning')(ped) or privatePinnedNative('IsPedWalking')(ped))
                     and privatePinnedNative('IsPedFalling')(ped) and privatePinnedNative('IsPedRagdoll')(ped)
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
