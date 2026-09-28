@@ -44,6 +44,8 @@ const victimRestoreBlock = between("WailsSessionSecurityPrivate.victimRestore = 
 const creatorArbitration = between("WailsSessionSecurityPrivate.entityCreatorLimits = {", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "creator arbitration");
 const attachScan = between("    function serverLaneState.scanAttachedToPlayers(now)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.attachScanMs)", "attach scan");
 const sprintWitness = between("WailsSessionSecurityPrivate.clientSprintWitnesses = {}", "-- Single-use. Consuming outside the TTL", "sprint witness");
+const foreignVehicle = between("    function serverLaneState.foreignVehicleVictim(vehicle, src, ped)", "    -- AntiBlinkTeleport, sampled every 250ms", "foreign vehicle helper");
+const hijackLanes = between("    function serverLaneState.readHijackSnapshot(", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.hijackScanMs)", "vehicle hijack lanes");
 const weaponSpoofJudge = between("WailsSessionSecurityPrivate.weaponSpoofIgnoredHeld = {", "-- END held weapon claim comparison", "weapon spoof judge");
 
 const program = `
@@ -193,6 +195,7 @@ function NetworkGetFirstEntityOwner(e) return entities[e] and (entities[e].first
 function HasEntityBeenMarkedAsNoLongerNeeded(e) return entities[e].released == true end
 ${releasedPedHelpers}
 ${releasedVehicleBan}
+${foreignVehicle}
 trustedMovement = {}
 local timers = {}
 Citizen = { SetTimeout = function(ms, fn) timers[#timers + 1] = { at = clock + ms, fn = fn } end }
@@ -260,6 +263,7 @@ WailsSessionSecurityPrivate.cheatIncidents, WailsSessionSecurityPrivate.victimHi
 WailsSessionSecurityPrivate.deadPlayersByAttacker = {}
 ${victimRestoreBlock}
 ${attachScan}
+${hijackLanes}
 function reportAndBanPlayer(src, detection, reason) bans[#bans + 1] = { src = src, detection = detection, reason = reason } end
 function WailsSessionSecurityPrivate.hasGameplayBypass(src, detection) return bypass[detection] == true end
 WailsSessionSecurityPrivate.unarmedWeaponHash = 2725352035
@@ -2706,6 +2710,267 @@ entities[900].driver = 0
 serverLaneState.logRemoteJack(2, 102, clock)
 check('an exit long after the remote task is not correlated', logged('lost the driver seat'), false)
 
+-- ---- AntiVehicleHijack (warp in, take control, remote delete) and RestoreHijackedVehicles ----
+local created, plates, colours, seatedInto = {}, {}, {}, {}
+local nextVehicle = 5000
+function CreateVehicleServerSetter(model, vehicleType, x, y, z, heading)
+    nextVehicle = nextVehicle + 1
+    created[#created + 1] = { handle = nextVehicle, model = model, vehicleType = vehicleType, x = x, y = y, z = z }
+    entities[nextVehicle] = { type = 2, pos = vec(x, y, z), model = model, vehicleType = vehicleType, owner = -1 }
+    return nextVehicle
+end
+function SetVehicleNumberPlateText(v, plate) plates[v] = plate end
+function SetVehicleColours(v, a, b) colours[v] = a * 1000 + b end
+function SetPedIntoVehicle(p, v)
+    seatedInto[#seatedInto + 1] = p
+    entities[p].vehicle = v
+    entities[v].driver = p
+end
+function GetVehicleNumberPlateText(v) return entities[v].plate or 'WAILS' end
+function GetVehicleColours(v) return entities[v].primary or 0, entities[v].secondary or 0 end
+function CreateThread(fn) fn() end
+function Wait() end
+local P = WailsSessionSecurityPrivate
+local function hjWorld()
+    reset()
+    enabledSet.AntiVehicleHijack = true
+    created, plates, colours, seatedInto, actionGrants = {}, {}, {}, {}, {}
+    serverLaneState.hijackPlayers, serverLaneState.hijackVehicles, serverLaneState.hijackMarked = {}, {}, {}
+    P.cheatIncidents = {}
+    player(1, 101, { pos = vec(0, 0, 0) })
+    player(2, 102, { pos = vec(500, 0, 0) })
+    P.admittedAt[1], P.admittedAt[2] = clock - 60000, clock - 60000
+end
+local function hjScan(ms)
+    clock = clock + (ms or serverLaneState.hijackScanMs)
+    serverLaneState.scanVehicleHijack(clock)
+end
+local function car(handle, fields)
+    ped(handle, { type = 2, pos = vec(505, 0, 0), owner = 2, firstOwner = 2, speed = 0.0, model = 777,
+        plate = 'VICTIM1', primary = 12, secondary = 34 })
+    for key, value in pairs(fields or {}) do entities[handle][key] = value end
+end
+local function sit(src, handle, driver)
+    local p = players[src].ped
+    entities[p].vehicle = handle
+    entities[p].pos = entities[handle].pos
+    if driver ~= false then entities[handle].driver = p end
+end
+local function leave(src, x)
+    local p = players[src].ped
+    local v = entities[p].vehicle
+    entities[p].vehicle = nil
+    if v and entities[v] and entities[v].driver == p then entities[v].driver = 0 end
+    if x then entities[p].pos = vec(x, 3, 0) end
+end
+local function removeCar(handle)
+    local judged = serverLaneState.judgeHijackRemoval(handle, clock)
+    entities[handle] = nil
+    return judged
+end
+
+-- Lane 1: warp from foot into a foreign vehicle, faster than one Teleport sample.
+hjWorld()
+car(900)
+hjScan()
+sit(1, 900)
+hjScan()
+check('warp into a foreign car bans within one 250ms sample', bans[1] and bans[1].detection, 'AntiVehicleHijack')
+check('the warp bans the one who warped', bans[1] and bans[1].src, 1)
+check('the struck car is marked for restore', serverLaneState.hijackMarked[900] ~= nil, true)
+for _ = 1, 8 do hjScan() end
+check('the struck car is never judged a second time (victim still owns it)', #bans, 1)
+hjWorld()
+car(900, { pos = vec(3, 0, 0) })
+hjScan()
+sit(1, 900)
+hjScan()
+entities[900].owner = 1
+for _ = 1, 8 do hjScan() end
+check('entering a nearby foreign car normally never bans', #bans, 0)
+hjWorld()
+car(900, { pos = vec(3, 0, 0) })
+hjScan()
+sit(1, 900)
+for _ = 1, 12 do hjScan() end
+check('a driver who never got the car never makes its owner a hijacker', #bans, 0)
+hjWorld()
+car(900, { firstOwner = 1, owner = 1 })
+hjScan()
+sit(1, 900)
+hjScan()
+check('a warp into an own car is left to the Teleport lane', #bans, 0)
+hjWorld()
+car(900)
+hjScan()
+grants.movement = true
+sit(1, 900)
+hjScan()
+check('a server movement grant excuses the warp', #bans, 0)
+hjWorld()
+car(900, { vehicleType = 'train' })
+hjScan()
+sit(1, 900)
+hjScan()
+check('a train is never tracked or judged', #bans + (serverLaneState.hijackVehicles[900] and 1 or 0), 0)
+hjWorld()
+car(900)
+bypass.AntiVehicleHijack = true
+hjScan()
+sit(1, 900)
+hjScan()
+check('a bypass group exempts the warp', #bans, 0)
+hjWorld()
+enabledSet.AntiVehicleHijack = false
+car(900)
+hjScan()
+sit(1, 900)
+hjScan()
+check('switch off never tracks nor judges', #bans + (next(serverLaneState.hijackVehicles) and 1 or 0), 0)
+
+-- Lane 2a: the owner took the car from the player driving it.
+local function drivenWorld()
+    hjWorld()
+    car(900)
+    entities[102].pos = vec(505, 0, 0)
+    sit(2, 900)
+    hjScan()
+    hjScan()
+end
+drivenWorld()
+entities[900].owner = 1
+hjScan()
+hjScan()
+check('control taken from a driver: not before 750ms', #bans, 0)
+for _ = 1, 3 do hjScan() end
+check('control taken from a driver bans the owner', bans[1] and bans[1].src, 1)
+check('takeover ban type', bans[1] and bans[1].detection, 'AntiVehicleHijack')
+drivenWorld()
+entities[900].owner = 1
+hjScan()
+entities[900].owner = 2
+for _ = 1, 8 do hjScan() end
+check('a short ownership blip never bans', #bans, 0)
+drivenWorld()
+do
+    local uses = 1
+    local stub = P.hasActionGrant
+    P.hasActionGrant = function(src, action)
+        if action == 'entity' and uses > 0 then uses = uses - 1 return true end
+        return false
+    end
+    entities[900].owner = 1
+    for _ = 1, 12 do hjScan() end
+    P.hasActionGrant = stub
+end
+check('a single-use server entity grant exempts the whole takeover', #bans, 0)
+-- Seat swap: owner-driver 1 moves over, passenger 2 takes the wheel; migration lags.
+hjWorld()
+car(900, { owner = 1, firstOwner = 1, pos = vec(0, 0, 0) })
+sit(1, 900)
+sit(2, 900, false)
+hjScan()
+hjScan()
+entities[900].driver = 102
+for _ = 1, 3 do hjScan() end
+entities[900].owner = 2
+for _ = 1, 8 do hjScan() end
+check('a seat swap never bans', #bans, 0)
+
+-- Lane 2b: the owner took an empty car another player used, from far away, next to that player.
+local function parkedWorld()
+    drivenWorld()
+    leave(2, 507)
+    hjScan()
+end
+parkedWorld()
+entities[900].owner = 1
+hjScan()
+hjScan()
+check('far takeover: not before 750ms', #bans, 0)
+for _ = 1, 3 do hjScan() end
+check('far takeover of a used car bans the owner', bans[1] and bans[1].src, 1)
+hjWorld()
+car(900, { owner = 1, firstOwner = 1, pos = vec(0, 0, 0) })
+sit(1, 900)
+hjScan()
+leave(1)
+entities[101].pos = vec(-300, 0, 0)
+entities[102].pos = vec(3, 0, 0)
+for _ = 1, 8 do hjScan() end
+check('an owner who drove off in another car is never judged', #bans, 0)
+hjWorld()
+car(900, { owner = 1, firstOwner = 1, pos = vec(0, 0, 0) })
+sit(1, 900)
+sit(2, 900, false)
+hjScan()
+leave(1)
+entities[101].pos = vec(-300, 0, 0)
+for _ = 1, 8 do hjScan() end
+check('a passenger waiting in the car never makes the driver a hijacker', #bans, 0)
+
+-- Lane 3: removed by a far-away owner shortly after another player sat in it.
+parkedWorld()
+entities[900].owner = 1
+clock = clock + 1000
+check('remote delete bans the far owner', removeCar(900), true)
+check('remote delete ban', bans[1] and bans[1].detection, 'AntiVehicleHijack')
+check('remote delete ban src', bans[1] and bans[1].src, 1)
+check('restore off: nothing is recreated', #created, 0)
+parkedWorld()
+clock = clock + 1000
+check('the user deleting his own car is never judged', removeCar(900), false)
+parkedWorld()
+entities[900].owner = 1
+entities[101].pos = vec(530, 0, 0)
+check('an owner within 50m is never judged', removeCar(900), false)
+parkedWorld()
+entities[900].owner = 1
+clock = clock + serverLaneState.hijackRemoveMs + 1000
+check('a cleanup after the 5s window is never judged', removeCar(900), false)
+parkedWorld()
+entities[900].owner = 1
+players[2] = nil
+check('a car removed after its user dropped is never judged', removeCar(900), false)
+hjWorld()
+car(900, { owner = 1, firstOwner = 1, pos = vec(0, 0, 0) })
+sit(1, 900)
+hjScan()
+leave(1)
+entities[101].pos = vec(70, 0, 0)
+check('deleting an own car from afar is never judged', removeCar(900), false)
+check('no ban on any lane 3 counter case', #bans, 0)
+
+-- RestoreHijackedVehicles
+parkedWorld()
+enabledSet.RestoreHijackedVehicles = true
+hjScan()
+entities[900].owner = 1
+removeCar(900)
+check('restore recreates the removed car', #created, 1)
+check('with its model', created[1] and created[1].model, 777)
+check('where it stood', created[1] and created[1].x, 505)
+check('with its plate', plates[created[1] and created[1].handle], 'VICTIM1')
+check('with its colours', colours[created[1] and created[1].handle], 12034)
+check('its last driver goes back in', seatedInto[1], 102)
+check('after a movement grant', actionGrants[1], 'movement>2')
+hjWorld()
+enabledSet.RestoreHijackedVehicles = true
+car(900)
+hjScan()
+sit(1, 900)
+hjScan()
+removeCar(900)
+check('a car struck by the warp lane is recreated when the menu deletes it', #created, 1)
+check('the warp-lane restore seats nobody (no driver used it)', #seatedInto, 0)
+check('the warp lane bans once, the removal adds none', #bans, 1)
+hjWorld()
+enabledSet.RestoreHijackedVehicles = true
+car(900)
+hjScan()
+removeCar(900)
+check('an untracked car removal restores nothing', #created, 0)
+
 return cases
 `;
 
@@ -2719,6 +2984,20 @@ assert.match(client, /'GetVehiclePedIsIn', 'NetworkGetEntityIsNetworked',/, "Net
 assert.match(client, /IsEntityAttached, ped\)\s*local attachClaim = [^\n]*\n\s*and not \(inVehicleOk and \(inVehicle == true or inVehicle == 1\)\)[\s\S]{0,200}GetEntityAttachedTo, ped\)[\s\S]{0,200}NetworkGetEntityIsNetworked, parent\)[\s\S]{0,200}state\.skip\.attached = attachClaim/);
 // The skip claims must come from the same pinned references the gameplay lanes skip on.
 assert.match(client, /Trusted\.pcall\(protectedDynamicFunctions\.IsCutscenePlaying\)[\s\S]{0,200}Trusted\.pcall\(protectedDynamicFunctions\.IsPlayerSwitchInProgress\)[\s\S]{0,120}state\.skip = \{/);
+
+// AntiVehicleHijack wiring the vectors above cannot reach: the removal judge runs from entityRemoved,
+// the scan has its own 250ms thread, the per-player baseline is dropped with the player, and the
+// Teleport warp-in check shares the foreign-vehicle helper instead of a second copy.
+assert.match(server, /AddEventHandler\('entityRemoved', function\(entity\)[\s\S]{0,400}pcall\(serverLaneState\.judgeHijackRemoval, entity, GetGameTimer\(\)\)/);
+assert.match(server, /Wait\(serverLaneState\.hijackScanMs\)\s*local scanOk, scanError = pcall\(serverLaneState\.scanVehicleHijack, GetGameTimer\(\)\)/);
+assert.match(server, /serverLaneState\.hijackPlayers\[src\] = nil/);
+assert.match(warpBlock, /serverLaneState\.foreignVehicleVictim\(vehicle, src, current\.ped\)/);
+assert.doesNotMatch(warpBlock, /for seat = -1, 31 do/, "the warp-in check must use the shared helper");
+assert.equal(serverLaneStateHijackMs(), 250, "the hijack scan must sample every 250ms");
+function serverLaneStateHijackMs() {
+  const match = server.match(/hijackScanMs = (\d+),/);
+  return match ? Number(match[1]) : NaN;
+}
 
 // Wiring of the round-4 lanes into the loops the vectors above cannot reach.
 assert.match(server, /if activeFor\(src, 'AntiBlinkTeleport', now\) then\s*local blinkOk, blinkError = pcall\(serverLaneState\.sampleBlink, src, ped, now\)[\s\S]{0,200}elseif serverLaneState\.blink\[src\] then\s*serverLaneState\.blink\[src\] = nil/,

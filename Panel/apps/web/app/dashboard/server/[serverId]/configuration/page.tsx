@@ -184,7 +184,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
-      "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation",
+      "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation",
       "AntiFrameworkSpawnAbuse", "AntiNoClipDescent", "AntiSlowNoClip", "AntiBlinkTeleport", "AntiReplicatedFastRun",
       "AntiReplicatedInvisible", "AntiAttachToPlayer",
     ],
@@ -413,6 +413,8 @@ const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   AntiIllegalHits: "Anti Illegal Hits",
   AntiAimlessHits: "Anti Aimless Hits",
   AntiWallHits: "Anti Wall Hits",
+  AntiVehicleHijack: "Anti Vehicle Hijack",
+  RestoreHijackedVehicles: "Restore Hijacked Vehicles",
   AntiRemoteExplosions: "Anti Remote Explosions",
   AntiReplicatedVehicleGodmode: "Anti Vehicle Godmode",
   AntiNativeSpoof: "Anti Native Spoof",
@@ -450,7 +452,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
   "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
   "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiStateBagCrash",
-  "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
+  "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
   "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits",
@@ -514,6 +516,12 @@ function optionDescription(key: string) {
   }
   if (key === "AntiVehicleTelekinesis") {
     return "Detects menus that grab existing cars and throw, drag or pull them (Hulk, Physics Gun, Black Hole): an empty car launched faster than physics allows, or moved without any velocity. The car is put back where it was parked and the player banned on the first one; crashes and explosions are excluded.";
+  }
+  if (key === "AntiVehicleHijack") {
+    return "Detects menus that steal or delete another player's car: a warp from foot into someone else's car, holding control of a car another player drives or an empty one far away next to them, and removing a car another player just sat in from far away. Friends sharing a car and scripts that seat players into other players' cars are not verified yet; test on staging.";
+  }
+  if (key === "RestoreHijackedVehicles") {
+    return "Needs Anti Vehicle Hijack. Recreates a hijacked car that was deleted, with its model, position, plate and colours, and puts its last driver back in. Tuning and damage are lost.";
   }
   if (key === "AntiTaskSpam") {
     return "Detects menus that start and stop an animation many times a second to lag nearby players (\"Lag Players\"): sixteen task changes within ten seconds ban.";

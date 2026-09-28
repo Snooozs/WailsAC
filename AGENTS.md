@@ -2388,6 +2388,30 @@ deployed/getestet.
   `StartExpensiveSynchronousShapeTestLosProbe`/`GetShapeTestResult` sind dafür wieder gepinnt; der
   V16-Pin in `test-noclip-and-telemetry.mjs` verbietet nur noch `StartShapeTestCapsule`. Tests:
   `test-server-lanes.mjs` (echte Lua-VM), `test-legacy-detection-coverage.mjs`.
+- **`AntiVehicleHijack` / `RestoreHijackedVehicles` (Stand 2026-09-28, von Claude; nach Regel Nr. 2
+  autorisiert, zwei neue Schalter, beide aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).**
+  Menüs warpen in ein fremdes Auto, holen sich so die Kontrolle (normales RequestControl blockt
+  `AntiRequestControl`), warpen zurück und löschen oder klauen es. Server-Scan alle 250 ms
+  (`scanVehicleHijack`), verfolgt werden nur Fahrzeuge, in denen in den letzten 10 s ein Spieler saß (Züge
+  nie). **Lane 1:** zu Fuß → in einem fremden oder besetzten Fahrzeug (`serverLaneState.foreignVehicleVictim`,
+  derselbe Helfer wie der Warp-in-Check der Teleport-Lane), weiter als `max(10, Speed·dt + 10)` -> Ban;
+  nur ein Server-`movement`-Grant entschuldigt, nie der Client-Witness; 30 s Admission-Grace.
+  **Lane 2 (Übernahme, ≥ 750 ms, Server-`entity`-Grant nimmt aus):** Owner A ≠ Fahrer B, **aber nur wenn B
+  das Auto in dieser Fahrt schon selbst besessen hat** (`drivenOwned`), oder A ist > 150 m weg, das Auto
+  ist leer, ein anderer Spieler stand ≤ 15 m daneben **und** ein anderer Spieler hat es im Fenster benutzt
+  und besessen. Beide Zusätze sind Abweichungen vom Auftrag: ohne sie bannt „Fahrer bekommt das Auto nicht
+  migriert“ (Einsteigen, Sitzwechsel, Cheater sitzt im Auto des Opfers) den Owner, also oft das Opfer, und
+  ein im Auto wartender Beifahrer den weggegangenen Fahrer. **Lane 3 (`entityRemoved`, nicht abbrechbar):**
+  ein anderer, noch verbundener Spieler (gleiche Connection-Epoch) saß ≤ 5 s vorher drin, der Owner beim
+  Löschen ist nicht er und > 50 m weg -> Ban. Nie beurteilt: das eigene Auto, ein Auto, dessen Nutzer
+  gedroppt ist (Cleanup beim Disconnect), Löschen nach 5 s. **Restore** (nur mit beiden Schaltern): ein
+  von Lane 1/2 getroffenes Auto wird vor dem Ban markiert (30 s); verschwindet es oder schlägt Lane 3 an,
+  erzeugt `CreateVehicleServerSetter` es aus dem Snapshot neu (Modell, Typ, Position, Heading bei jedem
+  Scan; Kennzeichen/Farben alle 2 s, nur mit Restore an). Der letzte Fahrer (≤ 15 s, ≤ 50 m, lebt, zu Fuß)
+  kommt nach einem `movement`-Grant per `SetPedIntoVehicle` zurück. Tuning und Schaden gehen verloren.
+  Unverifiziert: ob der Owner in `entityRemoved` noch lesbar ist, ob der Fahrer beim Einsteigen unter
+  `sv_filterRequestControl 4` überhaupt Owner wird, ob die RPC-Setter auf dem frisch erzeugten Auto
+  greifen. Tests: `test-server-lanes.mjs`.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

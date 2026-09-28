@@ -391,6 +391,17 @@
       Rapid Fire, Magic Bullet durch Wände, Schießen im Noclip unsichtbar, Kill aus 1 km. Gegentest:
       Schusswechsel mit MG/Schrotflinte in eine Gruppe, Sterben mitten im Feuern, Instanz-Wechsel in
       eine Wohnung während einer Schießerei, guter Spieler mit Pistole auf Distanz.
+- [ ] **`AntiVehicleHijack`/`RestoreHijackedVehicles` live verifizieren (Stand 2026-09-28).** Beide aus,
+      zuerst auf Staging mit DevMode (`vehicle hijack: …`). Zuerst zu prüfen: (1) Wird ein Fahrer beim
+      Einsteigen in ein fremdes Auto unter `sv_filterRequestControl 4` Owner, und wie schnell? Wenn er
+      das nie wird, feuert Lane 2a nie (sicher), aber Menüs, die das auch nicht schaffen, auch nicht.
+      (2) Ist der Owner in `entityRemoved` noch lesbar, sonst ist Lane 3 stumm. (3) Greifen
+      `SetVehicleNumberPlateText`/`SetVehicleColours`/`SetPedIntoVehicle` auf dem frisch per
+      `CreateVehicleServerSetter` erzeugten Auto? Menü-Tests: Steal Vehicle, Delete Vehicle, Kick from
+      Vehicle, Warp in/out unter 1 s -> Ban, Auto kommt mit Kennzeichen/Farben zurück, Fahrer sitzt
+      wieder drin. Gegentests: normales Einsteigen, Freund fährt mein Auto, Sitzwechsel, Beifahrer
+      wartet im Auto während der Fahrer weggeht, Garage einparken, `/dv`, Impound, Cleanup nach
+      Disconnect, eigenes Auto per Handy-App wegschicken, Polizei setzt Gefangenen ins Auto, Cargobob.
 - [ ] **On-Inject-Erkennung live verifizieren (Stand 2026-09-27).** (1) `AntiExecutorApi`: Macho
       anhängen ohne Menü zu öffnen -> Report aus Wails' eigener Runtime? Dann `MachoInjectResource`
       in eine instrumentierte Resource -> `globals` oder `environment of injected code`? Kommt nichts,

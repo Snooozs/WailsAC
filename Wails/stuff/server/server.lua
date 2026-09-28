@@ -18123,6 +18123,32 @@ end)
         blinkStrikes = 2,
         blinkStrikeWindowMs = 120000,
         blink = {},
+        -- AntiVehicleHijack: menus warp into another player's car to get control of it, then warp
+        -- back and delete or steal it. Three lanes, all over replicated state: a warp from foot
+        -- into a foreign or occupied vehicle, sampled every 250ms (the 1s Teleport lane misses a
+        -- warp shorter than one sample); an owner that took a car from the player driving it, or
+        -- took an empty car another player used and stands next to from far away; and a car another player sat
+        -- in removed by a far-away owner. Only vehicles a player occupied within hijackTrackMs are
+        -- tracked. The 750ms is an estimate for the ownership migration on entering and leaving.
+        hijackScanMs = 250,
+        hijackWarpFloor = 10.0,
+        hijackTrackMs = 10000,
+        hijackTakeoverMs = 750,
+        hijackOwnerDistance = 150.0,
+        hijackVictimRadius = 15.0,
+        hijackRemoveMs = 5000,
+        hijackRemoveDistance = 50.0,
+        hijackMarkMs = 30000,
+        hijackDetailsMs = 2000,
+        -- RestoreHijackedVehicles: the removed car is recreated from its last snapshot; its last
+        -- driver goes back in if he sat in it within hijackDriverReturnMs and is still close.
+        hijackDriverReturnMs = 15000,
+        hijackDriverReturnRadius = 50.0,
+        hijackGrantMs = 5000,
+        hijackRestoreWaitSteps = 40,
+        hijackPlayers = {},
+        hijackVehicles = {},
+        hijackMarked = {},
         -- AntiReplicatedInvisible: IsEntityVisible is replicated. Moving on foot, or riding another
         -- player's ped, while invisible for five 1s samples.
         invisibleSpanMs = 5000,
@@ -19199,6 +19225,7 @@ end)
         serverLaneState.skipJudged[src] = nil
         serverLaneState.vehicleHits[src] = nil
         serverLaneState.blink[src] = nil
+        serverLaneState.hijackPlayers[src] = nil
         serverLaneState.invisiblePos[src] = nil
         serverLaneState.attachStruck[src] = nil
         serverLaneState.jackSeats[src] = nil
@@ -19519,6 +19546,25 @@ end)
             end
         end
         return true
+    end
+
+    -- The player a vehicle belongs to when it is not src's: the player who created it, else another
+    -- player sitting in it. Shared by the Teleport warp-in check and AntiVehicleHijack.
+    function serverLaneState.foreignVehicleVictim(vehicle, src, ped)
+        if type(vehicle) ~= 'number' or vehicle == 0 then return nil end
+        local firstOk, first = pcall(NetworkGetFirstEntityOwner, vehicle)
+        local creator = firstOk and validPlayer(first) or nil
+        if creator and creator ~= src then return creator end
+        for seat = -1, 31 do
+            local seatOk, occupant = pcall(GetPedInVehicleSeat, vehicle, seat)
+            if seatOk and type(occupant) == 'number' and occupant ~= 0
+                and occupant ~= ped and IsPedAPlayer(occupant)
+            then
+                local occupantOwner = validPlayer(NetworkGetEntityOwner(occupant))
+                if occupantOwner and occupantOwner ~= src then return occupantOwner end
+            end
+        end
+        return nil
     end
 
     -- AntiBlinkTeleport, sampled every 250ms from OneSync positions. See the constants above.
@@ -20280,23 +20326,8 @@ end)
                                         and not WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
                                     then
                                         local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, current.ped, false)
-                                        local victim = nil
-                                        if vehicleOk and type(vehicle) == 'number' and vehicle ~= 0 then
-                                            local firstOk, first = pcall(NetworkGetFirstEntityOwner, vehicle)
-                                            if firstOk and validPlayer(first) and validPlayer(first) ~= src then
-                                                victim = validPlayer(first)
-                                            end
-                                            for seat = -1, 31 do
-                                                if victim then break end
-                                                local seatOk, occupant = pcall(GetPedInVehicleSeat, vehicle, seat)
-                                                if seatOk and type(occupant) == 'number' and occupant ~= 0
-                                                    and occupant ~= current.ped and IsPedAPlayer(occupant)
-                                                then
-                                                    local occupantOwner = validPlayer(NetworkGetEntityOwner(occupant))
-                                                    if occupantOwner and occupantOwner ~= src then victim = occupantOwner end
-                                                end
-                                            end
-                                        end
+                                        local victim = vehicleOk
+                                            and serverLaneState.foreignVehicleVictim(vehicle, src, current.ped) or nil
                                         if victim then
                                             warpedIntoForeignVehicle = true
                                             ban(src, 'Teleport', ('Warped %.0fm into a vehicle of player %s'):format(
@@ -22542,6 +22573,334 @@ end)
         end
     end)
 
+    -- AntiVehicleHijack / RestoreHijackedVehicles. See the constants above. The snapshot is what a
+    -- removed car is recreated from: position and heading every scan, model and type once, plate
+    -- and colours every hijackDetailsMs and only while the restore switch is on. Tuning is lost.
+    function serverLaneState.readHijackSnapshot(vehicle, previous, now, details)
+        local P = WailsSessionSecurityPrivate
+        local coordsOk, coords = pcall(GetEntityCoords, vehicle)
+        if not coordsOk or not coords then return previous end
+        local headingOk, heading = pcall(GetEntityHeading, vehicle)
+        local snapshot = {
+            pos = coords,
+            heading = headingOk and tonumber(heading) or (previous and previous.heading) or 0.0,
+            model = previous and previous.model,
+            vehicleType = previous and previous.vehicleType,
+            plate = previous and previous.plate,
+            primary = previous and previous.primary,
+            secondary = previous and previous.secondary,
+            detailsAt = previous and previous.detailsAt,
+        }
+        if snapshot.model == nil then
+            local modelOk, model = pcall(GetEntityModel, vehicle)
+            local typeOk, vehicleType = pcall(GetVehicleType, vehicle)
+            snapshot.model = modelOk and tonumber(model) or nil
+            snapshot.vehicleType = typeOk and type(vehicleType) == 'string' and vehicleType or nil
+        end
+        if details and (snapshot.detailsAt == nil
+            or P.timerElapsed(now, snapshot.detailsAt) >= serverLaneState.hijackDetailsMs)
+        then
+            local plateOk, plate = pcall(GetVehicleNumberPlateText, vehicle)
+            if plateOk and type(plate) == 'string' then snapshot.plate = plate:sub(1, 8) end
+            local coloursOk, primary, secondary = pcall(GetVehicleColours, vehicle)
+            if coloursOk and type(primary) == 'number' and type(secondary) == 'number' then
+                snapshot.primary, snapshot.secondary = primary, secondary
+            end
+            snapshot.detailsAt = now
+        end
+        return snapshot
+    end
+
+    -- Recreates a hijacked car that was removed. Its last driver is put back only if he drove it
+    -- within hijackDriverReturnMs, is still in the same connection, alive, on foot and close; a
+    -- movement grant first so the warp lane and Teleport do not read the seat as a warp.
+    function serverLaneState.restoreHijackedVehicle(snapshot, attacker, driver, driverAt, driverEpoch)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        if not enabled('RestoreHijackedVehicles') or type(snapshot) ~= 'table' or not snapshot.pos
+            or type(snapshot.model) ~= 'number' or type(snapshot.vehicleType) ~= 'string'
+            or snapshot.vehicleType == 'train'
+        then
+            return false
+        end
+        CreateThread(function()
+            local createOk, vehicle = pcall(CreateVehicleServerSetter, snapshot.model, snapshot.vehicleType,
+                snapshot.pos.x, snapshot.pos.y, snapshot.pos.z, snapshot.heading or 0.0)
+            if not createOk or type(vehicle) ~= 'number' or vehicle == 0 then
+                logDev('hijacked vehicle restore failed: ' .. tostring(vehicle))
+                return
+            end
+            for _ = 1, lane.hijackRestoreWaitSteps do
+                if DoesEntityExist(vehicle) then break end
+                Wait(50)
+            end
+            if not DoesEntityExist(vehicle) then return end
+            if type(snapshot.plate) == 'string' and snapshot.plate ~= '' then
+                pcall(SetVehicleNumberPlateText, vehicle, snapshot.plate)
+            end
+            if type(snapshot.primary) == 'number' and type(snapshot.secondary) == 'number' then
+                pcall(SetVehicleColours, vehicle, snapshot.primary, snapshot.secondary)
+            end
+            local seated = false
+            driver = validPlayer(driver)
+            if driver and driver ~= attacker and driverEpoch == P.connectionEpochs[driver]
+                and type(driverAt) == 'number'
+                and P.timerElapsed(GetGameTimer(), driverAt) <= lane.hijackDriverReturnMs
+            then
+                local ped = GetPlayerPed(driver)
+                local posOk, pos = pcall(GetEntityCoords, ped)
+                local inOk, current = pcall(GetVehiclePedIsIn, ped, false)
+                local healthOk, health = pcall(GetEntityHealth, ped)
+                if ped and ped ~= 0 and posOk and pos and #(pos - snapshot.pos) <= lane.hijackDriverReturnRadius
+                    and inOk and current == 0 and healthOk and type(health) == 'number' and health > 100
+                then
+                    P.grantPlayerAction(driver, 'movement', lane.hijackGrantMs, { remainingUses = 8, resource = 'Wails' })
+                    seated = pcall(SetPedIntoVehicle, ped, vehicle, -1)
+                end
+            end
+            logPlayerDev(attacker, ('restored hijacked vehicle %s%s'):format(
+                tostring(snapshot.plate or snapshot.model), seated and (' with driver ' .. tostring(driver)) or ''
+            ))
+        end)
+        return true
+    end
+
+    function serverLaneState.scanVehicleHijack(now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        if not enabled('AntiVehicleHijack') then
+            if next(lane.hijackPlayers) ~= nil or next(lane.hijackVehicles) ~= nil or next(lane.hijackMarked) ~= nil then
+                lane.hijackPlayers, lane.hijackVehicles, lane.hijackMarked = {}, {}, {}
+            end
+            return
+        end
+        local details = enabled('RestoreHijackedVehicles')
+        local verdicts, positions, pedOwners, players = {}, {}, {}, {}
+        for _, playerId in ipairs(GetPlayers()) do
+            local src = tonumber(playerId)
+            local ped = src and GetPlayerPed(src) or 0
+            if src and ped and ped ~= 0 then
+                local posOk, pos = pcall(GetEntityCoords, ped)
+                local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+                if posOk and pos and vehicleOk and type(vehicle) == 'number' then
+                    positions[src], pedOwners[ped] = pos, src
+                    local epoch = P.connectionEpochs[src]
+                    local speedOk, speed = pcall(GetEntitySpeed, vehicle ~= 0 and vehicle or ped)
+                    speed = speedOk and tonumber(speed) and math.abs(speed) or 0.0
+                    local record = nil
+                    if vehicle ~= 0 then
+                        record = lane.hijackVehicles[vehicle]
+                        if not record then
+                            local typeOk, vehicleType = pcall(GetVehicleType, vehicle)
+                            if typeOk and vehicleType ~= 'train' then
+                                record = { occupants = {}, owners = {} }
+                                lane.hijackVehicles[vehicle] = record
+                            end
+                        end
+                        if record then
+                            record.occupants[src] = { at = now, epoch = epoch }
+                            record.occupiedAt = now
+                            local driverOk, driverPed = pcall(GetPedInVehicleSeat, vehicle, -1)
+                            if driverOk and driverPed == ped then
+                                record.driver, record.driverAt, record.driverEpoch = src, now, epoch
+                            end
+                        end
+                    end
+                    -- Lane 1: from foot into a foreign or occupied vehicle, farther than the ped's or
+                    -- the vehicle's speed covers. Only a server movement grant excuses it. Trains are
+                    -- never tracked, so a metro script seating its passengers is never judged.
+                    local last = lane.hijackPlayers[src]
+                    local admittedAt = P.admittedAt[src]
+                    if record and last and last.vehicle == 0 and last.epoch == epoch and last.ped == ped
+                        and type(admittedAt) == 'number' and P.timerElapsed(now, admittedAt) >= lane.admissionGraceMs
+                        and activeFor(src, 'AntiVehicleHijack', now)
+                    then
+                        local distance = #(pos - last.pos)
+                        local elapsed = math.min(2.0, math.max(0.001, P.timerElapsed(now, last.at) / 1000))
+                        local envelope = math.max(lane.hijackWarpFloor,
+                            math.min(math.max(speed, last.speed), 90.0) * elapsed + lane.hijackWarpFloor)
+                        if distance > envelope then
+                            local victim = lane.foreignVehicleVictim(vehicle, src, ped)
+                            if victim and not P.hasActionGrant(src, 'movement') then
+                                verdicts[#verdicts + 1] = {
+                                    offender = src, victim = victim, vehicle = vehicle, pos = pos,
+                                    reason = ('Warped %.0fm into a vehicle of player %s'):format(distance, tostring(victim)),
+                                }
+                            end
+                        end
+                    end
+                    players[src] = { epoch = epoch, ped = ped, pos = pos, at = now, speed = speed, vehicle = vehicle }
+                end
+            end
+        end
+        lane.hijackPlayers = players
+
+        -- Lane 2 over the tracked vehicles. Keys first: the removal below must not disturb the walk.
+        local handles = {}
+        for vehicle in pairs(lane.hijackVehicles) do handles[#handles + 1] = vehicle end
+        for _, vehicle in ipairs(handles) do
+            local record = lane.hijackVehicles[vehicle]
+            if not DoesEntityExist(vehicle) or P.timerElapsed(now, record.occupiedAt) > lane.hijackTrackMs then
+                lane.hijackVehicles[vehicle] = nil
+            else
+                record.snapshot = lane.readHijackSnapshot(vehicle, record.snapshot, now, details)
+                for src, seat in pairs(record.occupants) do
+                    if P.timerElapsed(now, seat.at) > lane.hijackTrackMs then record.occupants[src] = nil end
+                end
+                for src, seenAt in pairs(record.owners) do
+                    if P.timerElapsed(now, seenAt) > lane.hijackTrackMs then record.owners[src] = nil end
+                end
+                local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
+                owner = ownerOk and validPlayer(owner) or nil
+                if owner then record.owners[owner] = now end
+                local driverOk, driverPed = pcall(GetPedInVehicleSeat, vehicle, -1)
+                local driver = driverOk and pedOwners[driverPed] or nil
+                -- Who held the car while driving it in this stint. A takeover needs the driver to
+                -- have owned it first: a driver who never got the car (migration lag on entering, a
+                -- seat swap, a cheater sitting in the victim's car) never makes its owner a hijacker.
+                if not driver then
+                    record.drivenOwned = nil
+                elseif driver == owner then
+                    record.drivenOwned = driver
+                end
+                local attachedOk, attachedTo = pcall(GetEntityAttachedTo, vehicle)
+                local takeover = nil
+                if owner and not record.struck and record.snapshot and attachedOk and attachedTo == 0 then
+                    if driver and driver ~= owner and record.drivenOwned == driver then
+                        takeover = { kind = 'driver', victim = driver }
+                    elseif driverOk and driverPed == 0 and positions[owner]
+                        and #(positions[owner] - record.snapshot.pos) > lane.hijackOwnerDistance
+                    then
+                        -- Someone other than the owner used and owned this car within the window, and
+                        -- someone other than the owner stands next to it: the owner took it over from
+                        -- far away. Only empty: a passenger waiting while the driver walks off keeps
+                        -- the driver as owner up to the scope radius.
+                        local usedByOther, ownedByOther = false, false
+                        for src in pairs(record.occupants) do
+                            if src ~= owner then usedByOther = true break end
+                        end
+                        for src in pairs(record.owners) do
+                            if src ~= owner then ownedByOther = true break end
+                        end
+                        if usedByOther and ownedByOther and not vehicleHasAnyOccupant(vehicle) then
+                            for src, pos in pairs(positions) do
+                                if src ~= owner and #(pos - record.snapshot.pos) <= lane.hijackVictimRadius then
+                                    takeover = { kind = 'far', victim = src }
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+                local held = record.takeover
+                if takeover and held and held.owner == owner and held.kind == takeover.kind then
+                    -- An excused takeover stays excused for as long as it lasts: the grant is spent
+                    -- once, not once per scan.
+                    if not held.excused and P.timerElapsed(now, held.since) >= lane.hijackTakeoverMs then
+                        local distance = positions[owner] and #(positions[owner] - record.snapshot.pos) or 0.0
+                        verdicts[#verdicts + 1] = {
+                            offender = owner, victim = takeover.victim, vehicle = vehicle, pos = record.snapshot.pos,
+                            takeover = true,
+                            reason = takeover.kind == 'driver'
+                                and ('Held control of a vehicle player %s was driving for %dms'):format(
+                                    tostring(takeover.victim), P.timerElapsed(now, held.since))
+                                or ('Held control of an empty vehicle %.0fm away next to player %s for %dms'):format(
+                                    distance, tostring(takeover.victim), P.timerElapsed(now, held.since)),
+                        }
+                    end
+                else
+                    record.takeover = takeover
+                        and { owner = owner, kind = takeover.kind, since = now } or nil
+                end
+            end
+        end
+
+        local expired = {}
+        for vehicle, marked in pairs(lane.hijackMarked) do
+            if P.timerElapsed(now, marked.at) > lane.hijackMarkMs then expired[#expired + 1] = vehicle end
+        end
+        for _, vehicle in ipairs(expired) do lane.hijackMarked[vehicle] = nil end
+
+        -- Judged after the walks: the ban below can yield. The car is marked before the ban, because
+        -- the menu may delete it while the ban pipeline runs.
+        for _, verdict in ipairs(verdicts) do
+            local record = lane.hijackVehicles[verdict.vehicle]
+            local offender = verdict.offender
+            local excused = verdict.takeover and P.hasActionGrant(offender, 'entity') == true
+            if excused and record and record.takeover then record.takeover.excused = true end
+            if not excused and not (record and record.struck) and not banInProgress[offender]
+                and activeFor(offender, 'AntiVehicleHijack', now)
+            then
+                if record then record.struck = true end
+                local exists = DoesEntityExist(verdict.vehicle)
+                local snapshot = record and record.snapshot
+                    or lane.readHijackSnapshot(verdict.vehicle, nil, now, details)
+                lane.hijackMarked[verdict.vehicle] = exists and {
+                    at = now, snapshot = snapshot, attacker = offender,
+                    driver = record and record.driver, driverAt = record and record.driverAt,
+                    driverEpoch = record and record.driverEpoch,
+                } or nil
+                P.recordCheatIncident(offender, verdict.pos, verdict.victim)
+                logPlayerDev(offender, 'vehicle hijack: ' .. verdict.reason)
+                ban(offender, 'AntiVehicleHijack', verdict.reason)
+            end
+        end
+    end
+
+    -- Lane 3 and the restore of a car struck by lanes 1-2. entityRemoved cannot be cancelled, so
+    -- a remote delete is only judged afterwards: a car a still-connected other player sat in within
+    -- hijackRemoveMs, removed while its owner is farther than hijackRemoveDistance. A player whose
+    -- own car is removed is never judged, nor is a car whose last user dropped (cleanup on drop).
+    function serverLaneState.judgeHijackRemoval(vehicle, now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        local marked = lane.hijackMarked[vehicle]
+        local record = lane.hijackVehicles[vehicle]
+        lane.hijackMarked[vehicle], lane.hijackVehicles[vehicle] = nil, nil
+        if not enabled('AntiVehicleHijack') then return false end
+        if marked and P.timerElapsed(now, marked.at) <= lane.hijackMarkMs then
+            lane.restoreHijackedVehicle(marked.snapshot, marked.attacker, marked.driver, marked.driverAt, marked.driverEpoch)
+            return false
+        end
+        if not record or record.struck then return false end
+        local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
+        owner = ownerOk and validPlayer(owner) or nil
+        if not owner then return false end
+        local victim, satAt = nil, nil
+        for src, seat in pairs(record.occupants) do
+            if src ~= owner and validPlayer(src) and seat.epoch == P.connectionEpochs[src]
+                and P.timerElapsed(now, seat.at) <= lane.hijackRemoveMs
+            then
+                victim, satAt = src, seat.at
+                break
+            end
+        end
+        if not victim then return false end
+        local pos = P.entityPosition(vehicle) or (record.snapshot and record.snapshot.pos)
+        local ownerPos = P.entityPosition(GetPlayerPed(owner))
+        if not pos or not ownerPos then return false end
+        local distance = #(ownerPos - pos)
+        if distance <= lane.hijackRemoveDistance or banInProgress[owner]
+            or not activeFor(owner, 'AntiVehicleHijack', now)
+        then
+            return false
+        end
+        P.recordCheatIncident(owner, pos, victim)
+        lane.restoreHijackedVehicle(record.snapshot, owner, record.driver, record.driverAt, record.driverEpoch)
+        local reason = ('Deleted a vehicle player %s sat in %dms earlier from %.0fm away'):format(
+            tostring(victim), P.timerElapsed(now, satAt), distance
+        )
+        logPlayerDev(owner, 'vehicle hijack: ' .. reason)
+        return ban(owner, 'AntiVehicleHijack', reason)
+    end
+    CreateThread(function()
+        while true do
+            Wait(serverLaneState.hijackScanMs)
+            local scanOk, scanError = pcall(serverLaneState.scanVehicleHijack, GetGameTimer())
+            if not scanOk then logDev('vehicle hijack scan failed: ' .. tostring(scanError)) end
+        end
+    end)
+
     -- AntiAttachToPlayer. Walks the creator records (what players created in the last minute), not
     -- the world, so the cost follows spawn volume. Candidates are collected first: the ban below can
     -- yield, and the record table must not be walked across a yield.
@@ -22848,6 +23207,12 @@ end)
 
     AddEventHandler('entityRemoved', function(entity)
         if entity and entity ~= 0 then pcall(WailsSessionSecurityPrivate.forgetEntityCreator, entity) end
+        if entity and entity ~= 0
+            and (serverLaneState.hijackVehicles[entity] ~= nil or serverLaneState.hijackMarked[entity] ~= nil)
+        then
+            local judgedOk, judgeError = pcall(serverLaneState.judgeHijackRemoval, entity, GetGameTimer())
+            if not judgedOk then logDev('vehicle hijack removal failed: ' .. tostring(judgeError)) end
+        end
     end)
 
     AddEventHandler('entityCreating', function(entity)
