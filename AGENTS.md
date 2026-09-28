@@ -2284,8 +2284,9 @@ deployed/getestet.
   `HasPedGotWeapon(ped, WEAPON_UNARMED) == false`, je drei Samples in Folge, nie tot. Server
   (`sampleMovement`): `live_state`-Speed exakt `0.0`, während OneSync > 3 m/s repliziert, 5 s -> Ban.
   Wirken Machos Hooks nur in der injizierten Runtime (`monitor`), bleibt die Lane stumm.
-- **`AntiVehicleTelekinesis` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, Schalter
-  aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** phantom/Macho „Hulk“, „Physic(s)
+- **`AntiVehicleTelekinesis` (Stand 2026-09-28, von Claude; nach Regel Nr. 2 autorisiert, Schalter
+  aus; vom Owner am 2026-09-28 live mit phantom bestätigt: Erkennung, Ban und Zurücksetzen bei 150 ms/
+  2 Samples. Offen laut TODO.md: Gegentests und resmon auf einem vollen Server).** phantom/Macho „Hulk“, „Physic(s)
   Gun“ und „Black Hole“ laufen in Machos eigenem Runtime (kein Client-Check sieht sie), bewegen
   **vorhandene** Autos (`AntiThrowVehicles` urteilt nur bei `entityCreating`) und der Owner steht
   daneben (`AntiRemoteVehicleControl` verlangt > 150 m). Server-Scan alle 150 ms über `GetAllVehicles`

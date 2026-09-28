@@ -357,7 +357,9 @@
       (2) `AntiNativeHookSpoof`: Menü laden, ein paar Schritte laufen -> Ban? Wenn nicht, wirken Machos
       Hooks nur in `monitor`. Gegentest: Spawn, Modellwechsel, Charakter-Creator, Ragdoll, Revive ->
       `HasPedGotWeapon(WEAPON_UNARMED)` bleibt immer `true`?
-- [ ] **`AntiVehicleTelekinesis` live verifizieren (Stand 2026-09-27).** phantom (Macho): (1) Hulk
+- [ ] **`AntiVehicleTelekinesis` live verifizieren (Stand 2026-09-28).** Erkennung, Ban und
+      Zurücksetzen mit phantom vom Owner live bestätigt (150 ms/2 Samples). Offen bleiben die
+      Gegentests und resmon unten. Ursprüngliche Checkliste: phantom (Macho): (1) Hulk
       ein Auto werfen, (2) Physic Gun (Checkbox) ein Auto fliegen, (3) Freecam Physics Gun, (4)
       Blackhole on Player -> Auto steht wieder auf seinem Parkplatz (richtige Rotation, nicht gelöscht) und Ban schon beim
       ersten Auto? Greift das Zurücksetzen, solange der Cheater noch verbunden ist? Dev-Log zeigt Geschwindigkeit bzw. Drag-Rate. Kommt beim Drag nichts, repliziert die
