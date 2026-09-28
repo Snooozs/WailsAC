@@ -23,9 +23,9 @@ import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 
 const WALKED = [
   "nativeInvariant", "vanity", "legacyLocalGuard", "executorSampler", "legacyMain",
-  "aimBot", "luaMenu", "noClipV1V15", "noClipLegacy", "antiPlayerCrasher", "resourceLiveness",
+  "aimBot", "luaMenu", "noClipV1V15", "noClipLegacy", "antiPlayerCrasher", "resourceLiveness", "freeCam",
 ];
-// Deliberately ten, not eleven: antiPlayerCrasher is absent from the commit sweep in client.lua.
+// Deliberately one short: antiPlayerCrasher is absent from the commit sweep in client.lua.
 const RESET = WALKED.filter((n) => n !== "antiPlayerCrasher");
 
 function makeWorkers() {
@@ -81,7 +81,7 @@ function gated({ corruptHint } = {}) {
       }
       if (corruptHint) corruptHint({ advanced, set: (v) => { advancedCount = v; }, get: () => advancedCount });
 
-      const due = countdown <= 0 || advancedCount >= 11 || mirrorsSwapped;
+      const due = countdown <= 0 || advancedCount >= WALKED.length || mirrorsSwapped;
       mirrorsSwapped = false;
       countdown = due ? 3 : countdown - 1;
 
@@ -120,7 +120,7 @@ function schedule(seed, length) {
   const next = () => (x = (x * 1664525 + 1013904223) >>> 0) / 4294967296;
   // Rough real cadences: aimBot and resourceLiveness tick far more often than luaMenu.
   const weights = {
-    aimBot: 40, resourceLiveness: 12, legacyLocalGuard: 8, nativeInvariant: 5, vanity: 5,
+    aimBot: 40, freeCam: 16, resourceLiveness: 12, legacyLocalGuard: 8, nativeInvariant: 5, vanity: 5,
     legacyMain: 5, executorSampler: 5, noClipV1V15: 5, noClipLegacy: 5, antiPlayerCrasher: 5,
     luaMenu: 1,
   };
@@ -171,7 +171,7 @@ for (let seed = 1; seed <= 200; seed += 1) {
   // be the thing that decides, so the aggregate timing has to stay identical to the ungated model.
   const plan = schedule(11, 4000);
   const before = ungated();
-  const after = gated({ corruptHint: ({ advanced, set }) => { for (const n of WALKED) advanced.add(n); set(11); } });
+  const after = gated({ corruptHint: ({ advanced, set }) => { for (const n of WALKED) advanced.add(n); set(WALKED.length); } });
   for (let i = 0; i < plan.length; i += 1) {
     const a = before.commit(plan[i]);
     const b = after.commit(plan[i]);
@@ -235,8 +235,8 @@ const block = client.slice(blockStart, blockEnd);
 
 const walked = [...block.matchAll(/captureProgress\('([A-Za-z0-9]+)'\)/g)].map((m) => m[1]);
 const reset = [...block.matchAll(/commitProgress\('([A-Za-z0-9]+)'\)/g)].map((m) => m[1]);
-assert.deepEqual(walked, WALKED, "the walked roster must stay these eleven literal names, in order");
-assert.deepEqual(reset, RESET, "the commit sweep must stay these ten literal names, in order");
+assert.deepEqual(walked, WALKED, "the walked roster must stay these literal names, in order");
+assert.deepEqual(reset, RESET, "the commit sweep must stay these literal names, in order");
 
 // The anti-shrink property: the roster is spelled out as literal calls, never driven from a table
 // an attacker could replace with a one-worker subset.
@@ -255,8 +255,8 @@ assert.match(
 assert.match(block, /if rosterScanDue then\s*\n\s*allAdvanced = true/);
 assert.match(
   block,
-  /local rosterScanDue = rosterScanCountdown <= 0\s*\n\s*or advancedWorkerCount >= 11\s*\n\s*or Trusted\.rawget\(securityThreadPulses, 'gameplayWorkers'\) ~= knownWorkerMirrors/,
-  "the walk must be forced by the cadence, by the hint, and by a swapped mirror table",
+  new RegExp(`local rosterScanDue = rosterScanCountdown <= 0\\s*\\n\\s*or advancedWorkerCount >= ${WALKED.length}\\s*\\n\\s*or Trusted\\.rawget\\(securityThreadPulses, 'gameplayWorkers'\\) ~= knownWorkerMirrors`),
+  "the walk must be forced by the cadence, by the hint (at the full roster size), and by a swapped mirror table",
 );
 
 // Swapping the public gameplayWorkers mirror for a one-worker subset is the concrete shrink attack
@@ -358,7 +358,7 @@ local function exercise(runner, mode, kind, target)
         known = initialMirror, trace = {}, reports = {}, round = 0 }
     if mode == 'swapped' then s.pulses.gameplayWorkers = {} end
     if mode == 'hint' then
-        s.count = 11
+        s.count = #names
         for _, name in ipairs(names) do s.advanced[name] = true end
     end
     for index, name in ipairs(names) do
@@ -393,7 +393,7 @@ local function exercise(runner, mode, kind, target)
         or kind == 'error' or kind == 'error-nil' or kind == 'error-table'
     local missing = kind == 'false-present' or kind == 'nil-present' or kind == 'nil-pulse'
     local drift = kind == 'canonical-drift' or kind == 'mirror-drift'
-    local readCount = skipped and 0 or (throws and target or 11)
+    local readCount = skipped and 0 or (throws and target or #names)
     assert(#s.trace == readCount, mode .. '/' .. kind .. ': reader count')
     for index, name in ipairs(s.trace) do assert(name == names[index], 'literal reader order') end
     assert(s.countdown == (skipped and 1 or 3), 'scan cadence changed')
@@ -403,12 +403,12 @@ local function exercise(runner, mode, kind, target)
         for _, name in ipairs(names) do assert(s.slots[name] == s.initialSlots[name]) end
     elseif missing then
         assert(result.n == 2 and not result[1] and result[2] == 'gameplay worker roster incomplete')
-        assert(s.advanced[names[target]] == nil and s.count == 10 and #s.reports == 1)
+        assert(s.advanced[names[target]] == nil and s.count == #names - 1 and #s.reports == 1)
         assert(s.reports[1] == 'wails-private-state-leak:gameplay-roster')
     elseif not throws then
         assert(result.n == 4 and result[1] and result[2] == (kind ~= 'not-advanced')
             and result[3] and result[4] == drift)
-        assert(s.count == (kind == 'not-advanced' and 10 or 11), 'reconcile both directions of the hint')
+        assert(s.count == (kind == 'not-advanced' and #names - 1 or #names), 'reconcile both directions of the hint')
         assert(#s.reports == (drift and 1 or 0))
         if drift then assert(s.reports[1] == 'wails-private-state-leak:gameplay-progress-mirror') end
         assert(s.known == s.pulses.gameplayWorkers, 'remember the post-reader mirror')
@@ -440,7 +440,7 @@ local function exercise(runner, mode, kind, target)
         local slots = {}; for _, name in ipairs(names) do slots[name] = s.slots[name] end
         s.trace, s.round, s.countdown = {}, 1000, 0
         local fresh = runner(s)
-        assert(fresh[1] and fresh[2] and #s.trace == 11)
+        assert(fresh[1] and fresh[2] and #s.trace == #names)
         for index, name in ipairs(names) do
             assert(s.trace[index] == name and s.slots[name] == slots[name]
                 and s.slots[name].pulse == 1100 + index and s.slots[name].committed == index,
@@ -468,10 +468,10 @@ const compiled = lauxlib.luaL_loadstring(state, to_luastring(vector));
 assert.equal(compiled, lua.LUA_OK, compiled === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(state, -1)));
 const ran = lua.lua_pcall(state, 0, 1, 0);
 assert.equal(ran, lua.LUA_OK, ran === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(state, -1)));
-assert.equal(lua.lua_tointeger(state, -1), 660);
+assert.equal(lua.lua_tointeger(state, -1), 5 * 12 * WALKED.length);
 lua.lua_close(state);
 
 console.log(
   `gameplay roster walk cadence vs aggregate timing: PASS `
-  + `(200 schedules, ${totalAggregates} aggregate advances, hint corruption both directions; 660 Lua scan cases)`,
+  + `(200 schedules, ${totalAggregates} aggregate advances, hint corruption both directions; ${5 * 12 * WALKED.length} Lua scan cases)`,
 );

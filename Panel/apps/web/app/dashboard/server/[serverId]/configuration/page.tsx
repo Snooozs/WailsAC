@@ -161,7 +161,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Client Detections",
     description: "Prevent client-side cheats and exploits",
     detections: [
-      "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiFreeCam", "SpeedHack", "AntiNoRagdoll",
+      "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiFreeCam", "AntiFreeCamInput", "AntiFreeCamLookAway", "SpeedHack", "AntiNoRagdoll",
       "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
       "AntiPedModelChange", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
       "AntiSoloSession",
@@ -402,6 +402,8 @@ function humanize(value: string) {
 const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   NoClip: "NoClip",
   AntiFreeCam: "Anti FreeCam",
+  AntiFreeCamInput: "Anti FreeCam (Movement Keys)",
+  AntiFreeCamLookAway: "Anti FreeCam (Look-Away)",
   SpeedHack: "Anti SpeedHack",
   AimBot: "Aimbot",
   AntiPlayerCrasher: "Anti-Player Crasher",
@@ -456,7 +458,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
-  "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits",
+  "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiFreeCamInput", "AntiFreeCamLookAway",
 ]);
 
 function detectionWarning(key: string) {
@@ -637,6 +639,12 @@ function optionDescription(key: string) {
   }
   if (key === "AntiFreeCam") {
     return "Detects detached or contradictory camera views. The pencil lets you exempt exact resource:camera-type pairs while their registered camera is rendering. Requires the Wails Lua/JS integration in that resource; other detections remain active.";
+  }
+  if (key === "AntiFreeCamInput") {
+    return "Bans within about a second when the camera flies with the movement keys while the player stands still. Cameras created by resources with the Wails integration are exempt; while any client resource lacks it (escrow, ignored), an unattributed script camera also has to be outside the Anti FreeCam distance. Resource freecams (house decorating, photo mode) in such resources beyond that distance need a bypass group or the integration.";
+  }
+  if (key === "AntiFreeCamLookAway") {
+    return "Bans within about a second when the game camera faces away from the player (the player behind the camera and off screen). First person, aiming scopes, cinematic and hint cameras and passenger or turret seats are skipped, as are resource cameras and the two seconds after one.";
   }
   if (key === "AntiPlayerCrasher") {
     return "Detects major player-crashing methods used by cheaters.";

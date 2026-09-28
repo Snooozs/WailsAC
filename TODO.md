@@ -427,6 +427,17 @@
       langsamster Stufe (Frozen-Variante und Kollision-aus-Variante) -> Ban nach ~2 s. (3) Normales
       Spielen mit ESX/QBCore: Spawn-Selector, Charakter-Creator, Aufzüge, Cutscenes, Admin-Freeze,
       Carry-/Handcuff-Scripts -> kein Ban.
+- [ ] **`AntiFreeCamInput`/`AntiFreeCamLookAway` live verifizieren (Stand 2026-09-28).** Beide aus,
+      Ban nach 3 Samples (~0,75 s). (1) Kommt `GetDisabledControlNormal(0, 31/30)` bei einer
+      Menü-Freecam an, die die Bewegung per `DisableControlAction` sperrt? (2) Wird eine Kamera aus
+      einer instrumentierten Resource jetzt zugeordnet (`DoesCamExist` war nie in der geschützten
+      Liste, die Zuordnung lief bis heute nie)? Shop-/Death-Cam mit WASD -> kein Report. (3)
+      Menü-Tests: Macho-/Lua-Freecam, DLL-Freecam, Freecam in `monitor` injiziert. (4) Gegentests
+      Look-Away: Third Person drehen, Zielen mit Scope, Deckung, Fallschirm, Auto-Rückblick (C),
+      große Flugzeuge/Busse in Third und First Person, Beifahrer und Turret-Sitz, Handy-Kamera,
+      Cam-Hint von Scripts, Teleport mit Fade, enge Innenräume. Gegentests Input: Admin-Freeze +
+      W drücken, Handschellen, Escrow-Housing-Dekorieren (innerhalb 25 m kein Ban), txAdmin-Noclip
+      und -Spectate (Staff in Bypass-Gruppe). (5) Resmon des neuen Workers bei 200–300 ms.
 
 ## Claudes Ideen
 

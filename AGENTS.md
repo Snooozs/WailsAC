@@ -2428,6 +2428,32 @@ deployed/getestet.
   Teleport des Clippers zählt**, weil das die Menü-Technik ist; ein escrowtes Aufzug-Script, das zweimal
   in einer Minute jemanden auf einen wartenden Spieler setzt, bannt deshalb. Tests:
   `test-server-lanes.mjs` (echte Lua-VM, alle Gegenfälle, 9 Mutationen).
+- **`AntiFreeCamInput` / `AntiFreeCamLookAway` (Stand 2026-09-28, von Claude; nach Regel Nr. 2
+  autorisiert, beide aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Eigener
+  Gameplay-Worker `freeCam` (200–300 ms), steht in allen Roster-Stellen (`gameplayWorkers`,
+  `knownWorker`, `captureProgress`/`commitProgress`, Hint-Schwelle = Rostergröße 12, Profiler-Lane).
+  Ein neuer Worker muss dort überall rein, sonst meldet der Fence `gameplay-roster` als Tamper.
+  Beide urteilen nach 3 zusammenhängenden Samples (Lücke ≤ 450 ms, Fenster 1500 ms), das
+  AntiFreeCam-Grant `camera` nimmt aus. **Input:** Kamera bewegt sich horizontal ≥ 0,75 m pro Sample in
+  die Richtung, in die die Bewegungstasten zeigen (`GetDisabledControlNormal` 31/30, Ausrichtung ≥ 0,8),
+  der Ped < 0,3 m; auf der Gameplay-Cam zusätzlich ohne Maus-Look-Input (die orbitet nur damit).
+  **Look-Away:** Ped-Kopf (bzw. gefahrenes Fahrzeug, nur Fahrersitz) liegt hinter der Kamera und ist
+  nicht auf dem Bildschirm, ab 2 m (Fahrzeug 15 m); First Person, Scope und Fahrzeug-View-Mode 4 nie.
+  **Gemeinsame Ausnahmen:** tot, Spectate, Switch, Cutscene, NUI-Fokus, Fades, Cinematic/Hint-Cam,
+  eine vom Installer zugeordnete oder per `FreeCamWhitelist` freigegebene Script-Cam, 2000 ms nach
+  jeder Kamera-Aktion einer instrumentierten Resource und 2000 ms nach jeder Script-Cam (Ease zurück).
+  **Script-Cam ohne Urheber** zählt nur zusammen mit einer Signatur. Läuft irgendeine gestartete
+  Resource mit Client-Code ohne Marker `6` (Escrow, `IgnoredScripts`, C#; `monitor` zählt nicht, dort
+  sind txAdmins Kameras Noclip/Spectate und damit anders ausgenommen), urteilt nur Input und nur
+  außerhalb der AntiFreeCam-Distanz (25/50 m), weil deren Kameras nie zugeordnet werden können.
+  **Installer:** `CreateCam*`/`DestroyCam`/`DestroyAllCams`/`RenderScriptCams` sind jetzt in beiden
+  Provenance-Sets (`shared.lua` und `ProvenanceCheckedObservationNatives`); injizierter Code bekommt
+  weder Zuordnung noch Fenster. Zuordnung und Fenster laufen vor dem 80/10-s-Bucket.
+  **Bestandsfehler behoben:** `DoesCamExist` fehlte in `PROTECTED_DYNAMIC_FUNCTION_NAMES`, dadurch brach
+  `TrackInstalledCamera` immer ab und die `FreeCamWhitelist` hat nie eine Kamera freigegeben; ab jetzt
+  wirkt sie. Grenzen: ein Hook unterhalb von Lua auf `GetFinalRenderedCam*`, eine per
+  `Citizen.InvokeNative` erzeugte Kamera (nie zugeordnet), eine wiederverwendete Kamera-Handle-Nummer
+  nach nicht beobachtetem `DestroyCam`. Test: `scripts/test-freecam-v2.mjs` (echte Lua-VM, 13 Szenarien).
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

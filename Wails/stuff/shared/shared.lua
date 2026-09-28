@@ -1815,6 +1815,9 @@ local provenanceCheckedNatives = {
     SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
     NetworkResurrectLocalPlayer = true,
     SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
+    -- Attribution and the settle window excuse a camera from the freecam checks.
+    CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
+    DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
 }
 
 local function observe(action, nativeName, target, detail)

@@ -416,6 +416,7 @@ local WailsSessionSecurityPrivate = {
         Teleport = { movement = true }, SpeedHack = { movement = true }, NoClip = { movement = true },
         AntiTeleportInVehicle = { movement = true }, AntiSuperJump = { movement = true },
         AntiFreeCam = { camera = true }, AntiSpectate = { camera = true },
+        AntiFreeCamInput = { camera = true }, AntiFreeCamLookAway = { camera = true },
         AntiNightVisions = { camera = true },
         Invisible = { appearance = true }, AntiPedModelChange = { appearance = true },
         AntiNoRagdoll = { appearance = true }, AntiVehiclePlateChanger = { appearance = true },

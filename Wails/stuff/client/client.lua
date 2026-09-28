@@ -814,7 +814,8 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'IsPedAPlayer', 'IsPlayerFreeAiming', 'GetPedLastWeaponImpactCoord', 'IsBulletInArea',
     'GetVehicleEngineHealth', 'GetVehicleFuelLevel', 'IsVehicleParachuteActive', 'GetVehicleDoorLockStatus',
     'RegisterCommand', 'RegisterKeyMapping',
-    'IsScreenFadedOut', 'IsScreenFadingIn',
+    'IsScreenFadedOut', 'IsScreenFadingIn', 'IsScreenFadingOut',
+    'DoesCamExist', 'GetFollowVehicleCamViewMode', 'IsGameplayHintActive',
     'GetVehicleTyresCanBurst', 'GetVehicleCustomPrimaryColour', 'ClearPedTasks',
     'GetWeapontypeGroup', 'GetDisabledControlNormal', 'GetGameplayCamRelativeHeading',
     'GetGameplayCamFov', 'GetCollisionNormalOfLastHitForEntity', 'IsUsingKeyboard',
@@ -1847,6 +1848,7 @@ local securityThreadPulses = {
         noClipLegacy = { pulse = 0, committed = 0 },
         antiPlayerCrasher = { pulse = 0, committed = 0 },
         resourceLiveness = { pulse = 0, committed = 0 },
+        freeCam = { pulse = 0, committed = 0 },
     },
     nativeWatch = 0,
     nativeWatchGeneration = 0,
@@ -2152,7 +2154,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             or workerName == 'aimBot' or workerName == 'luaMenu'
             or workerName == 'noClipV1V15' or workerName == 'noClipLegacy'
             or workerName == 'antiPlayerCrasher'
-            or workerName == 'resourceLiveness'
+            or workerName == 'resourceLiveness' or workerName == 'freeCam'
         if not knownWorker or Trusted.type(caller) ~= 'function' then return false end
         local _, ownerThread, ownerCaller, generation, present, intact =
             readTriplet(ownersA, ownersB, ownersC, workerName)
@@ -2709,7 +2711,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 advancedWorkers[workerName] = true
                 advancedWorkerCount = advancedWorkerCount + 1
             end
-            -- The eleven literal calls below stay literal and stay sourced from the three private
+            -- The twelve literal calls below stay literal and stay sourced from the three private
             -- progress capsules - that is the anti-shrink property the comment above states, and it
             -- is about the SET being fixed in code, not about how often it is walked. Only the
             -- frequency changes: a full walk runs every fourth crossing, and unconditionally
@@ -2717,7 +2719,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             -- therefore caught within four crossings instead of one (well under a second at aimBot's
             -- cadence) rather than on every single one.
             local rosterScanDue = rosterScanCountdown <= 0
-                or advancedWorkerCount >= 11
+                or advancedWorkerCount >= 12
                 or Trusted.rawget(securityThreadPulses, 'gameplayWorkers') ~= knownWorkerMirrors
             rosterScanCountdown = rosterScanDue and 3 or (rosterScanCountdown - 1)
             -- Starts false, not true: a crossing that does not run the walk below must never reach
@@ -2768,6 +2770,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 captureProgress('noClipLegacy')
                 captureProgress('antiPlayerCrasher')
                 captureProgress('resourceLiveness')
+                captureProgress('freeCam')
                 if not rosterComplete then
                     if reportTamper then reportTamper('wails-private-state-leak', 'gameplay-roster') end
                     return Trusted.error('gameplay worker roster incomplete', 2)
@@ -2801,7 +2804,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                     )
                     -- committed now equals pulse, so this worker is no longer advanced. Mirrors
                     -- the reset into the hint. antiPlayerCrasher is deliberately absent from the
-                    -- ten calls below, exactly as it was before this change - see the note handed
+                    -- eleven calls below, exactly as it was before this change - see the note handed
                     -- to the owner about that asymmetry. It is preserved here, not introduced.
                     if advancedWorkers[name] then
                         advancedWorkers[name] = nil
@@ -2818,6 +2821,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 commitProgress('noClipV1V15')
                 commitProgress('noClipLegacy')
                 commitProgress('resourceLiveness')
+                commitProgress('freeCam')
                 local aggregate, aggregateIntact = readAggregatePulse()
                 if aggregate == nil then
                     if reportTamper then
@@ -6891,6 +6895,7 @@ local trustedSessionState = {
     installedAllowedWeapons = {},
     installedAllowedTextures = {},
     installedCameras = {},
+    installedCameraActionAt = nil,
     expectedResources = {},
     resourceHeartbeats = {},
     resourceCatalogReady = false,
@@ -8107,6 +8112,7 @@ do
             'gameplay:executorSampler', 'gameplay:legacyMain',
             'gameplay:aimBot', 'gameplay:luaMenu', 'gameplay:noClipV1V15',
             'gameplay:noClipLegacy', 'gameplay:antiPlayerCrasher', 'gameplay:resourceLiveness',
+            'gameplay:freeCam',
         },
     }
 
@@ -9450,6 +9456,10 @@ if Trusted.registerInstalledActionExport then
         SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
         NetworkResurrectLocalPlayer = true,
         SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
+        -- Camera attribution and the camera settle window excuse a script camera from the freecam
+        -- checks; a camera made by injected code must earn neither.
+        CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
+        DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
     }
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail, unmanaged)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
@@ -9490,6 +9500,14 @@ if Trusted.registerInstalledActionExport then
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
 
         local now = privatePinnedNative('GetGameTimer')()
+        -- Ahead of the bucket: a resource busy with other observed natives must not lose the
+        -- attribution of a camera it creates, or AntiFreeCamInput/LookAway would judge that camera.
+        -- The seven natives are all provenance-checked above; the rest of the camera category
+        -- (spectator, night vision) is not, so it opens no settle window.
+        if action == 'camera' and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then
+            trustedSessionState.installedCameraActionAt = now
+            Trusted.TrackInstalledCamera(invokingResource, nativeName, detail)
+        end
         local bucket = trustedSessionState.installedActionBuckets[invokingResource]
         if not bucket or (now - bucket.startedAt) % 4294967296 > 10000 then
             bucket = { startedAt = now, count = 0 }
@@ -9497,9 +9515,8 @@ if Trusted.registerInstalledActionExport then
         end
         bucket.count = bucket.count + 1
         if bucket.count > 80 then return false end
-        -- Camera attribution is opt-in through an exact authenticated resource:type whitelist.
-        -- It never creates a generic action grant or suppresses any other detection.
-        if action == 'camera' then Trusted.TrackInstalledCamera(invokingResource, nativeName, detail) end
+        -- Camera attribution (tracked above) excuses only that camera from the freecam checks and
+        -- the exact resource:type FreeCamWhitelist. It never creates a generic action grant.
         -- All other observations remain diagnostics, not weapon/texture/entity authorization.
         local intentKind = Trusted.installedIntentNativeKinds[nativeName]
         if intentKind ~= nil then
@@ -18653,6 +18670,195 @@ end)
             if not aimBotActive then Trusted.Citizen.Wait(9000) end
         end
     end), 'aimBot')
+
+    -- AntiFreeCamInput / AntiFreeCamLookAway. Own worker because both judge per-sample camera
+    -- movement at 200-300ms; AntiFreeCam's WaveShield paths keep their 1500ms/2-in-9s cadence.
+    -- Every signature needs FC.samples contiguous hits (gap <= maxGapMs), so one frame of a camera
+    -- switch never counts. Shared skips: dead, spectate, switch, cutscene, NUI focus, fades,
+    -- cinematic and hint cams, a camera the installer attributed to a resource (or whitelisted), a
+    -- managed camera action within resourceGraceMs, and scriptCamSettleMs after any script camera
+    -- (the ease back to the gameplay camera). A script camera no resource created counts as evidence
+    -- only together with a signature, and while any started resource with client code is not
+    -- instrumented (escrow, IgnoredScripts, C#) it only counts with the WASD signature and outside
+    -- the AntiFreeCam distance, since that resource's own cameras cannot be attributed.
+    do
+        local FC = {
+            pollMinMs = 200, pollMaxMs = 300, maxGapMs = 450, samples = 3, windowMs = 1500,
+            disabledWaitMs = 2000, resourceGraceMs = 2000, scriptCamSettleMs = 2000,
+            inputMin = 0.5, camStepMin = 0.75, pedStepMax = 0.3, alignMin = 0.8, lookInputMax = 0.05,
+            footMinDist = 2.0, vehicleMinDist = 15.0, footScriptCamDist = 25.0, vehicleScriptCamDist = 50.0,
+            instrumentationCacheMs = 10000,
+            prev = nil, lastScriptCamAt = nil, instrumentationCheckedAt = nil, uninstrumented = true,
+        }
+
+        function FC.elapsed(now, since)
+            return since ~= nil and (now - since) % 4294967296 or 4294967296
+        end
+
+        function FC.clear()
+            resetStrike('freecam-input')
+            resetStrike('freecam-look-away')
+        end
+
+        -- Any started resource with client code but without the shared integration marker. A failed
+        -- read counts as uninstrumented, the direction that keeps the stricter mode off.
+        function FC.uninstrumentedClientCode(now)
+            if FC.elapsed(now, FC.instrumentationCheckedAt) < FC.instrumentationCacheMs then
+                return FC.uninstrumented
+            end
+            FC.instrumentationCheckedAt = now
+            local found = false
+            local count = native('GetNumResources', 0)
+            for index = 0, count - 1 do
+                local name = native('GetResourceByFindIndex', nil, index)
+                if Trusted.type(name) == 'string' and name ~= 'Wails' and name ~= 'monitor'
+                    and native('GetResourceState', 'missing', name) == 'started'
+                    and native('GetResourceMetadata', nil, name, 'wails_shared_integration', 0) ~= '6'
+                    and (native('GetNumResourceMetadata', 1, name, 'client_script') > 0
+                        or native('GetNumResourceMetadata', 1, name, 'shared_script') > 0)
+                then
+                    found = true
+                    break
+                end
+            end
+            FC.uninstrumented = found
+            return found
+        end
+
+        function FC.sample()
+            local now = native('GetGameTimer', 0)
+            local ped = native('PlayerPedId', 0)
+            local cam = native('GetFinalRenderedCamCoord', nil)
+            local rot = native('GetFinalRenderedCamRot', nil, 2)
+            local pos = ped ~= 0 and native('GetEntityCoords', nil, ped) or nil
+            local renderingCam = native('GetRenderingCam', -1)
+            local scriptCam = renderingCam ~= -1
+            local prev = FC.prev
+            FC.prev = nil
+            if not cam or not rot or not pos then return FC.clear() end
+            FC.prev = { at = now, ped = ped, cam = cam, pos = pos }
+            local contiguous = prev ~= nil and prev.ped == ped and FC.elapsed(now, prev.at) <= FC.maxGapMs
+            if not contiguous then FC.clear() end
+            -- Read before this sample refreshes it: the gameplay camera settles after a script camera.
+            local settling = not scriptCam and FC.elapsed(now, FC.lastScriptCamAt) < FC.scriptCamSettleMs
+            if scriptCam then FC.lastScriptCamAt = now end
+
+            if settling
+                or FC.elapsed(now, trustedSessionState.installedCameraActionAt) < FC.resourceGraceMs
+                or native('IsPedDeadOrDying', true, ped, true) or native('IsEntityDead', true, ped)
+                or native('NetworkIsInSpectatorMode', true) or native('IsPlayerSwitchInProgress', true)
+                or native('IsCutscenePlaying', true) or native('IsNuiFocused', true)
+                or native('IsScreenFadedOut', true) or native('IsScreenFadingOut', true)
+                or native('IsScreenFadingIn', true)
+                or native('IsCinematicCamRendering', true) or native('IsCinematicIdleCamRendering', true)
+                or native('IsGameplayHintActive', true)
+                or scriptCam and (trustedSessionState.installedCameras[renderingCam] ~= nil
+                    or Trusted.IsWhitelistedFreeCamera(renderingCam)
+                    or native('IsCamInterpolating', true, renderingCam))
+            then
+                return FC.clear()
+            end
+
+            local inVehicle = native('IsPedInAnyVehicle', true, ped, false) == true
+            local attributionComplete = scriptCam and not FC.uninstrumentedClientCode(now)
+            local yaw = rot.z * Trusted.math.pi / 180.0
+            local pitch = rot.x * Trusted.math.pi / 180.0
+
+            -- WASD-driven camera: the camera moves horizontally along the direction the movement
+            -- input points it (forward = -INPUT_MOVE_UD, right = INPUT_MOVE_LR) while the ped stays.
+            local inputHit, inputDetail = false, nil
+            if enabled('AntiFreeCamInput') and contiguous then
+                local ud = native('GetDisabledControlNormal', 0.0, 0, 31)
+                local lr = native('GetDisabledControlNormal', 0.0, 0, 30)
+                local ex = -Trusted.math.sin(yaw) * -ud + Trusted.math.cos(yaw) * lr
+                local ey = Trusted.math.cos(yaw) * -ud + Trusted.math.sin(yaw) * lr
+                local expected = Trusted.math.sqrt(ex * ex + ey * ey)
+                local dx, dy = cam.x - prev.cam.x, cam.y - prev.cam.y
+                local camStep = Trusted.math.sqrt(dx * dx + dy * dy)
+                local px, py, pz = pos.x - prev.pos.x, pos.y - prev.pos.y, pos.z - prev.pos.z
+                local pedStep = Trusted.math.sqrt(px * px + py * py + pz * pz)
+                if Trusted.math.max(Trusted.math.abs(ud), Trusted.math.abs(lr)) >= FC.inputMin
+                    and expected > 0.01 and camStep >= FC.camStepMin and pedStep < FC.pedStepMax
+                    and (dx * ex + dy * ey) / (camStep * expected) >= FC.alignMin
+                then
+                    if scriptCam then
+                        local cx, cy, cz = cam.x - pos.x, cam.y - pos.y, cam.z - pos.z
+                        inputHit = attributionComplete or Trusted.math.sqrt(cx * cx + cy * cy + cz * cz)
+                            > (inVehicle and FC.vehicleScriptCamDist or FC.footScriptCamDist)
+                    else
+                        -- The gameplay camera only orbits with look input; without it, a moving
+                        -- camera around a standing ped is not the game's camera.
+                        inputHit = Trusted.math.abs(native('GetDisabledControlNormal', 1.0, 0, 1)) < FC.lookInputMax
+                            and Trusted.math.abs(native('GetDisabledControlNormal', 1.0, 0, 2)) < FC.lookInputMax
+                    end
+                    inputDetail = Trusted.string.format('camera %.2fm, ped %.2fm, %s', camStep, pedStep,
+                        scriptCam and 'script camera' or 'gameplay camera')
+                end
+            end
+            if inputHit then
+                confirm('AntiFreeCamInput', 'freecam-input', FC.samples, FC.windowMs,
+                    'Camera moved with the movement keys while the player stood still (' .. inputDetail .. ')',
+                    'camera')
+            else
+                resetStrike('freecam-input')
+            end
+
+            -- Look-away: the orbiting gameplay camera always has its ped (or the vehicle it drives)
+            -- in front of it. First person, the aim scope and turret or passenger seats are skipped.
+            local lookHit, lookDetail = false, nil
+            if enabled('AntiFreeCamLookAway') and (not scriptCam or attributionComplete) then
+                local target, entity, minDist = nil, ped, FC.footMinDist
+                if inVehicle then
+                    local vehicle = native('GetVehiclePedIsIn', 0, ped, false)
+                    if vehicle ~= 0 and native('GetPedInVehicleSeat', 0, vehicle, -1) == ped
+                        and (scriptCam or native('GetFollowVehicleCamViewMode', 4) ~= 4)
+                    then
+                        target, entity, minDist = native('GetEntityCoords', nil, vehicle), vehicle, FC.vehicleMinDist
+                    end
+                elseif scriptCam or native('GetFollowPedCamViewMode', 4) ~= 4
+                    and not native('IsFirstPersonAimCamActive', true)
+                then
+                    target = native('GetPedBoneCoords', nil, ped, 31086, 0.0, 0.0, 0.0)
+                end
+                if target then
+                    local tx, ty, tz = target.x - cam.x, target.y - cam.y, target.z - cam.z
+                    local distance = Trusted.math.sqrt(tx * tx + ty * ty + tz * tz)
+                    if distance >= minDist then
+                        local fx = -Trusted.math.sin(yaw) * Trusted.math.cos(pitch)
+                        local fy = Trusted.math.cos(yaw) * Trusted.math.cos(pitch)
+                        local fz = Trusted.math.sin(pitch)
+                        local facing = (fx * tx + fy * ty + fz * tz) / distance
+                        lookHit = facing < 0.0 and native('IsEntityOnScreen', true, entity) ~= true
+                        lookDetail = Trusted.string.format('%.1fm, facing %.2f, %s', distance, facing,
+                            scriptCam and 'script camera' or 'gameplay camera')
+                    end
+                end
+            end
+            if lookHit then
+                confirm('AntiFreeCamLookAway', 'freecam-look-away', FC.samples, FC.windowMs,
+                    'Camera faced away from the player (' .. lookDetail .. ')', 'camera')
+            else
+                resetStrike('freecam-look-away')
+            end
+        end
+
+        threadRuntime.create(function()
+            while true do
+                local active = isDetectionEnabled('AntiFreeCamInput') or isDetectionEnabled('AntiFreeCamLookAway')
+                waitForGameplayDetection(
+                    'freeCam',
+                    active and Trusted.math.random(FC.pollMinMs, FC.pollMaxMs) or FC.disabledWaitMs
+                )
+                local cycleOk, cycleError = true, nil
+                if active then
+                    cycleOk, cycleError = Trusted.pcall(FC.sample)
+                else
+                    FC.prev = nil
+                end
+                commitGameplayDetection('freeCam', cycleOk, cycleError)
+            end
+        end, 'freeCam')
+    end
 
     threadRuntime.create(function()
         -- Rebuilt only when the policy table is replaced, same identity-keyed shape as

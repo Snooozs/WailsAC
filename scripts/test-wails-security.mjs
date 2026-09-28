@@ -12957,7 +12957,19 @@ const clientObservationExportEnd = client.indexOf("internalAddEventHandler('onCl
 assert.ok(clientObservationExportStart >= 0 && clientObservationExportEnd > clientObservationExportStart);
 const clientObservationExport = client.slice(clientObservationExportStart, clientObservationExportEnd);
 assert.match(clientObservationExport, /All other observations remain diagnostics/);
-assert.match(clientObservationExport, /if action == 'camera' then Trusted\.TrackInstalledCamera\(invokingResource, nativeName, detail\) end/);
+assert.match(
+  clientObservationExport,
+  /if action == 'camera' and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true then\s*trustedSessionState\.installedCameraActionAt = now\s*Trusted\.TrackInstalledCamera\(invokingResource, nativeName, detail\)\s*end/,
+);
+// Camera attribution and the freecam settle window are tracked ahead of the per-resource bucket,
+// and only after the injected-call refusal, so a busy resource keeps its cameras attributed while
+// an injected camera call earns neither.
+assert.ok(
+  clientObservationExport.indexOf("if unmanaged == true and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then")
+    < clientObservationExport.indexOf("trustedSessionState.installedCameraActionAt = now")
+  && clientObservationExport.indexOf("trustedSessionState.installedCameraActionAt = now")
+    < clientObservationExport.indexOf("local bucket = trustedSessionState.installedActionBuckets[invokingResource]"),
+);
 assert.doesNotMatch(clientObservationExport, /installedActionObservations|lastInstalledTeleportAt|lastInstalledCamEaseAt/);
 assert.doesNotMatch(clientObservationExport, /UpdateInstalledWeaponAuthorization|UpdateInstalledTextureAuthorization/);
 assert.doesNotMatch(sharedLua, /GrantPlayerAction/);
@@ -17176,6 +17188,7 @@ const inlineLegacyAuthorityVector = `
     noClipLegacy = { pulse = 0, committed = 0 },
     antiPlayerCrasher = { pulse = 0, committed = 0 },
     resourceLiveness = { pulse = 0, committed = 0 },
+    freeCam = { pulse = 0, committed = 0 },
   }, gameplayThread = 0 }
   local Trusted = {
     type = type,
@@ -17329,6 +17342,7 @@ const inlineLegacyAuthorityVector = `
   registerWorker('noClipLegacy', passiveWorker('noClipLegacy'))
   registerWorker('antiPlayerCrasher', passiveWorker('antiPlayerCrasher'))
   registerWorker('resourceLiveness', nativeWorker)
+  registerWorker('freeCam', passiveWorker('freeCam'))
 
   assert(enabled('Teleport') == true and enabledCalls == 1)
   assert(poisonUpvalue(enabled, 'authorityA', function() return false end))
@@ -17392,7 +17406,7 @@ const inlineLegacyAuthorityVector = `
   for _, requiredWorker in ipairs({
     'nativeInvariant', 'vanity', 'legacyLocalGuard', 'executorSampler',
     'legacyMain', 'aimBot', 'luaMenu',
-    'noClipV1V15', 'noClipLegacy', 'antiPlayerCrasher', 'resourceLiveness',
+    'noClipV1V15', 'noClipLegacy', 'antiPlayerCrasher', 'resourceLiveness', 'freeCam',
   }) do
     assert(type(securityThreadPulses.gameplayWorkers[requiredWorker]) == 'table')
   end
@@ -17599,7 +17613,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 138, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 140, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
