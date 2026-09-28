@@ -1146,8 +1146,8 @@ else
         end
     end
 
-    -- class, resource to read the file from, path inside it
-    function provenance.classify(source)
+    -- class, resource to read the file from, path inside it. Uncached; see provenance.classify.
+    function provenance.classifyUncached(source)
         if originalType(source) ~= 'string' then return 'foreign' end
         if source == provenance.selfSource then
             local selfName = originalStringLower(originalStringGsub(source, '\\', '/'))
@@ -1192,6 +1192,22 @@ else
             return 'external', originalStringSub(name, 2, slash - 1), path
         end
         return 'foreign'
+    end
+
+    -- Every guarded native call and every local TriggerEvent classifies each frame of its stack, and
+    -- the answer depends only on the chunk name and on manifest data read once at load. Cached per
+    -- chunk name; bounded because injected code picks its own names, past the bound it is computed.
+    provenance.classified, provenance.classifiedCount = {}, 0
+    function provenance.classify(source)
+        if originalType(source) ~= 'string' then return 'foreign' end
+        local cached = provenance.classified[source]
+        if cached then return cached[1], cached[2], cached[3] end
+        local class, resourceName, path = provenance.classifyUncached(source)
+        if provenance.classifiedCount < 512 then
+            provenance.classifiedCount = provenance.classifiedCount + 1
+            provenance.classified[source] = { class, resourceName, path }
+        end
+        return class, resourceName, path
     end
 
     function provenance.file(resourceName, path)

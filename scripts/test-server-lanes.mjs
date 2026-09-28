@@ -1713,8 +1713,27 @@ clock = clock + 9000 runTimers()
 check('a car someone climbed into is left alone', at(803, 70, 70, 0), true)
 entities[803].driver = nil
 bans = {}
-entities[803].speed = 0.0 tkScan() entities[803].speed = 50.0 tkScan()
+entities[803].speed = 0.0 tkScan() entities[803].speed, entities[803].pos = 50.0, vec(9, 5, 0) tkScan()
 check('once the reset window is over the car is judged again', bans[1] and bans[1].detection, 'AntiVehicleTelekinesis')
+do
+    tkWorld()
+    for handle = 870, 879 do park(handle) end
+    local realSpeed, reads = GetEntitySpeed, 0
+    GetEntitySpeed = function(e) reads = reads + 1 return realSpeed(e) end
+    for _ = 1, 12 do tkScan() end
+    GetEntitySpeed = realSpeed
+    check('ten parked cars over twelve scans read their speed once in four scans', reads, 30)
+end
+for phase = 0, 4 do
+    tkWorld()
+    park(804)
+    for _ = 1, 1 + phase do tkScan() end
+    entities[804].speed = 40.0
+    local scans = 0
+    while #bans == 0 and scans < 10 do tkScan() scans = scans + 1 end
+    check('a speed gain without a position change is read within four scans (phase ' .. phase .. ')',
+        #bans == 1 and scans <= 4, true)
+end
 
 tkWorld()
 launch({ 810, 811, 812, 813, 814 }, 30.0)
@@ -2116,6 +2135,38 @@ banInProgress[2] = true
 WailsSessionSecurityPrivate.reviveRecentVictims(1)
 settle()
 check('a victim who is being banned themselves is left alone', sentHealth(2), nil)
+
+-- The history ring: bounded, contiguous, in time order across rebases, and the binary search
+-- finds the same nearest sample as a full scan, including before, between and after all samples.
+victimWorld()
+math.randomseed(7)
+for _ = 1, 700 do tick(200 + math.random(0, 100)) end
+local h = WailsSessionSecurityPrivate.victimHistory[2]
+local count = h.last - h.first + 1
+check('history stays bounded', count <= WailsSessionSecurityPrivate.victimRestore.historyLimit, true)
+check('indices are rebased', h.first <= 256, true)
+local ordered, contiguous = true, true
+for index = h.first, h.last do
+    if h.samples[index] == nil then contiguous = false end
+    if index > h.first and h.samples[index] and h.samples[index - 1]
+        and h.samples[index].at < h.samples[index - 1].at then ordered = false end
+end
+check('history is contiguous', contiguous, true)
+check('history is in time order', ordered, true)
+local mismatches = 0
+local oldest, newest = h.samples[h.first].at, h.samples[h.last].at
+for _ = 1, 500 do
+    local at = math.random(oldest - 2000, newest + 2000)
+    local _, gap = WailsSessionSecurityPrivate.victimSampleNearest(h, at)
+    local bestGap = math.huge
+    for index = h.first, h.last do
+        local distance = math.abs(h.samples[index].at - at)
+        if distance < bestGap then bestGap = distance end
+    end
+    if gap ~= bestGap then mismatches = mismatches + 1 end
+end
+check('binary search matches a full scan on 500 random times', mismatches, 0)
+check('an empty history has no nearest sample', WailsSessionSecurityPrivate.victimSampleNearest({ samples = {}, first = 1, last = 0 }, 5), nil)
 
 -- ---- AntiBlinkTeleport: out and back within the window, sampled every 250ms ----
 local A, B = vec(1000, 1000, 30), vec(1600, 1000, 30)

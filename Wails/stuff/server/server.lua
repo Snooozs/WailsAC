@@ -9777,20 +9777,52 @@ function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now)
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
     local history = WailsSessionSecurityPrivate.victimHistory[src]
     if type(history) ~= 'table' or history.epoch ~= epoch then
-        history = { epoch = epoch, samples = {} }
+        history = { epoch = epoch, samples = {}, first = 1, last = 0 }
         WailsSessionSecurityPrivate.victimHistory[src] = history
     end
+    -- Oldest at samples[first], newest at samples[last]. Dropping the oldest only advances first:
+    -- table.remove(samples, 1) shifted up to historyLimit entries for every player four times a second.
     local samples = history.samples
-    samples[#samples + 1] = {
+    history.last = history.last + 1
+    samples[history.last] = {
         at = now, pos = pos, health = health, ped = ped,
         onFoot = vehicleOk and vehicle == 0,
         ragdoll = ragdollOk and (ragdoll == true or ragdoll == 1),
     }
-    while #samples > cfg.historyLimit
-        or (samples[1] and WailsSessionSecurityPrivate.timerElapsed(now, samples[1].at) > cfg.historyMs)
+    while history.last - history.first + 1 > cfg.historyLimit
+        or WailsSessionSecurityPrivate.timerElapsed(now, samples[history.first].at) > cfg.historyMs
     do
-        table.remove(samples, 1)
+        samples[history.first] = nil
+        history.first = history.first + 1
     end
+    -- Rebase now and then so the indices stay small; one move per 256 samples.
+    if history.first > 256 then
+        local count = history.last - history.first + 1
+        table.move(samples, history.first, history.last, 1)
+        for index = count + 1, history.last do samples[index] = nil end
+        history.first, history.last = 1, count
+    end
+end
+
+-- The sample nearest in time to at, by binary search: samples are in time order.
+function WailsSessionSecurityPrivate.victimSampleNearest(history, at)
+    local low, high = history.first, history.last
+    if high < low then return nil, math.huge end
+    while low < high do
+        local middle = (low + high) // 2
+        if WailsSessionSecurityPrivate.timerDelta(history.samples[middle].at, at) < 0 then
+            low = middle + 1
+        else
+            high = middle
+        end
+    end
+    local best, gap = nil, math.huge
+    for index = math.max(history.first, low - 1), math.min(history.last, low) do
+        local sample = history.samples[index]
+        local distance = math.abs(WailsSessionSecurityPrivate.timerDelta(sample.at, at))
+        if distance < gap then best, gap = sample, distance end
+    end
+    return best, gap
 end
 
 function WailsSessionSecurityPrivate.recordCheatIncident(attacker, position, victim)
@@ -9828,9 +9860,10 @@ function WailsSessionSecurityPrivate.restoreVictim(victim, incidentAt, attacker,
     local cfg = P.victimRestore
     if GetPlayerName(victim) == nil or banInProgress[victim] then return end
     local history = P.victimHistory[victim]
-    local samples = type(history) == 'table' and history.epoch == P.connectionEpochs[victim] and history.samples or {}
+    local valid = type(history) == 'table' and history.epoch == P.connectionEpochs[victim]
     local baseline, ragdolled = nil, false
-    for _, sample in ipairs(samples) do
+    for index = valid and history.first or 1, valid and history.last or 0 do
+        local sample = history.samples[index]
         if P.timerDelta(sample.at, incidentAt) <= -cfg.baselineLeadMs then
             baseline = sample
         elseif sample.ragdoll then
@@ -9916,10 +9949,7 @@ function WailsSessionSecurityPrivate.collectCheatVictims(attacker, incidentList,
         if incident.pos then
             for src, history in pairs(P.victimHistory) do
                 local closest, gap = nil, math.huge
-                for _, sample in ipairs(type(history) == 'table' and history.samples or {}) do
-                    local distance = math.abs(P.timerDelta(sample.at, incident.at))
-                    if distance < gap then closest, gap = sample, distance end
-                end
+                if type(history) == 'table' then closest, gap = P.victimSampleNearest(history, incident.at) end
                 if closest and gap <= 1000 and #(closest.pos - incident.pos) <= cfg.nearRadius then
                     reached(src, incident.at)
                 end
@@ -17997,6 +18027,8 @@ end)
         -- At 150ms a scan often finds no new position from the owner yet. Such a sample neither
         -- proves movement nor rest, so it holds the streak, for at most this long.
         telekinesisDragHoldMs = 400,
+        -- Scans a stationary car may reuse its last speed before it is read again (4 x 150ms).
+        telekinesisSpeedReuse = 3,
         -- A struck car is put back to its last parking spot (still for telekinesisAnchorMs, and
         -- forgotten once it is driven at telekinesisDriveSpeed), at each of these delays.
         telekinesisAnchorMs = 3000,
@@ -21494,25 +21526,21 @@ end)
         local senderPed = GetPlayerPed(sender)
         local hitEntity = type(data.hitGlobalId) == 'number'
             and data.hitGlobalId ~= 0 and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
-        -- Victim restore: a player this sender hit is put back if the sender is banned soon after.
+        -- Victim restore: a player this sender hit is put back if the sender is banned soon after; a
+        -- killing hit is also kept for the weapon-kill revive. One owner read serves both.
         if hitEntity ~= 0 and DoesEntityExist(hitEntity) and IsPedAPlayer(hitEntity) then
-            local hitOwner = validPlayer(NetworkGetEntityOwner(hitEntity))
-            if hitOwner and hitOwner ~= sender then
-                WailsSessionSecurityPrivate.recordCheatIncident(sender, nil, hitOwner)
-            end
-        end
-        if data.willKill == true and hitEntity ~= 0 and DoesEntityExist(hitEntity)
-            and IsPedAPlayer(hitEntity)
-        then
             local targetOwner = validPlayer(NetworkGetEntityOwner(hitEntity))
             if targetOwner and targetOwner ~= sender then
-                local victims = WailsSessionSecurityPrivate.deadPlayersByAttacker[sender]
-                if type(victims) ~= 'table' then
-                    victims = {}
-                    WailsSessionSecurityPrivate.deadPlayersByAttacker[sender] = victims
+                WailsSessionSecurityPrivate.recordCheatIncident(sender, nil, targetOwner)
+                if data.willKill == true then
+                    local victims = WailsSessionSecurityPrivate.deadPlayersByAttacker[sender]
+                    if type(victims) ~= 'table' then
+                        victims = {}
+                        WailsSessionSecurityPrivate.deadPlayersByAttacker[sender] = victims
+                    end
+                    if #victims >= 32 then table.remove(victims, 1) end
+                    victims[#victims + 1] = { at = os.time(), target = targetOwner }
                 end
-                if #victims >= 32 then table.remove(victims, 1) end
-                victims[#victims + 1] = { at = os.time(), target = targetOwner }
             end
         end
         if antiKillActive and fists and flags == 522 and hitEntity ~= 0
@@ -22122,12 +22150,23 @@ end)
         if not vehiclesOk or type(vehicles) ~= 'table' then return end
         local seen, struck, candidates, fast = {}, {}, {}, {}
         for _, vehicle in ipairs(vehicles) do
+            local last = lane.telekinesisLast[vehicle]
             local coordsOk, coords = pcall(GetEntityCoords, vehicle)
-            local speedOk, speed = pcall(GetEntitySpeed, vehicle)
+            -- Most vehicles are parked. One whose position did not change since the last scan keeps
+            -- its last speed instead of a second native read, but at most telekinesisSpeedReuse
+            -- scans in a row, so a car that only gains velocity (pinned against a wall) is still
+            -- read within 600ms.
+            local speedOk, speed, speedAge = true, nil, 0
+            if coordsOk and coords and last and type(last.speed) == 'number'
+                and last.speedAge < lane.telekinesisSpeedReuse and #(coords - last.pos) < 0.05
+            then
+                speed, speedAge = last.speed, last.speedAge + 1
+            else
+                speedOk, speed = pcall(GetEntitySpeed, vehicle)
+            end
             if coordsOk and coords and speedOk and type(speed) == 'number' and speed == speed then
-                local last = lane.telekinesisLast[vehicle]
                 local sample = {
-                    handle = vehicle, pos = coords, speed = speed, at = now, dragStreak = 0,
+                    handle = vehicle, pos = coords, speed = speed, speedAge = speedAge, at = now, dragStreak = 0,
                     anchor = last and last.anchor or nil,
                 }
                 seen[vehicle] = sample

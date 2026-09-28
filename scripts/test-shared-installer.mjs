@@ -1207,6 +1207,43 @@ assert.deepEqual(provenanceResults[0].split(";"), [
   "threadInjected=CreateThread/injected",
 ], "provenance: own, aliased, tail-called, obfuscated and ox_lib calls pass; injected, laundered and forged frames are reported by kind");
 
+// The classification cache: every class answers the same on the first (uncached) and the second
+// (cached) call, and past the 512-name bound, after hundreds of injected chunk names, classification
+// still runs and answers correctly.
+const classifyCacheResults = runLuaVector(`${provenanceSetup("managed_resource")}
+  FILES['managed_resource/client/main.lua'] = ${JSON.stringify(mainFile)}
+  ${sharedLua}
+  ${provenanceReady}
+  load(${JSON.stringify(mainFile)}, '@@managed_resource/client/main.lua')()
+  local cases = {
+    { 'own', 'Direct()', '@@managed_resource/client/main.lua' },
+    { 'injected', 'CreateVehicle(1)', '?[' },
+    { 'undeclared', 'CreateVehicle(1)', '@@managed_resource/evil.lua' },
+    { 'runtime', 'CreateVehicle(1)', '@citizen:/scripting/lua/scheduler.lua' },
+  }
+  local results = {}
+  for _, c in ipairs(cases) do
+    results[#results + 1] = run(c[1] .. '1', c[2], c[3])
+    results[#results + 1] = run(c[1] .. '2', c[2], c[3])
+  end
+  for i = 1, 600 do run('flood' .. i, 'CreateVehicle(1)', '=flood' .. i) end
+  results[#results + 1] = run('ownAfterFlood', 'Direct()', '@@managed_resource/client/main.lua')
+  results[#results + 1] = run('newForgedAfterFlood', 'CreateVehicle(1)', '@@managed_resource/late_evil.lua')
+  results[#results + 1] = run('newInjectedAfterFlood', 'CreateVehicle(1)', '=late')
+  return table.concat(results, ';')
+`, 1);
+assert.deepEqual(classifyCacheResults[0].split(";"), [
+  "own1=clean", "own2=clean",
+  "injected1=CreateVehicle/injected", "injected2=CreateVehicle/injected",
+  "undeclared1=CreateVehicle/forged-file", "undeclared2=CreateVehicle/forged-file",
+  "runtime1=CreateVehicle/injected", "runtime2=CreateVehicle/injected",
+  "ownAfterFlood=clean",
+  "newForgedAfterFlood=CreateVehicle/forged-file",
+  "newInjectedAfterFlood=CreateVehicle/injected",
+], "classification cache: identical answers cached and uncached, and past its bound");
+assert.match(sharedLua, /provenance\.classified\[source\] = \{ class, resourceName, path \}/);
+assert.match(sharedLua, /if provenance\.classifiedCount < 512 then/);
+
 // txAdmin's monitor: guard only. No event bridge (its menu events keep their own route), no
 // observation, and injected calls are still reported.
 const monitorGuardResults = runLuaVector(`${provenanceSetup("monitor")}

@@ -2244,6 +2244,9 @@ deployed/getestet.
     Control/Cursor/Keyboard-Update, Scaleform- und Texture-Dict-Requests. `client.lua`s
     `InstalledInjectionNativeNames` und die Guard-Liste sind dieselbe Menge
     (`test-legacy-detection-coverage.mjs` prüft das und dass jede neu gehookte Native bewacht wird).
+  - **`provenance.classify` ist pro Chunk-Name gecacht** (höchstens 512 Namen, darüber wird gerechnet):
+    das Ergebnis hängt nur vom Chunk-Namen und von Manifest-Daten ab, die genau einmal beim Laden
+    gelesen werden. Wer künftig Klassifizierungs-Eingaben zur Laufzeit ändert, muss den Cache leeren.
   - **Grenzen:** Aufrufe über Exports anderer Resources laufen in deren Lua-State und zeigen dort nur
     deren Frames. Code in Machos isolierter Runtime (`MachoIsolatedInject`) und Hooks unterhalb von Lua
     sieht keine Stack-Prüfung. Fehlalarm-Risiko: Code, der per `load()` ohne Chunk-Namen oder aus nicht
@@ -2296,7 +2299,10 @@ deployed/getestet.
   Position bei replizierter Geschwindigkeit < 1 m/s, gleicher Owner -> sofort Ban. Ein Scan ohne neue
   Position vom Owner (bei 150 ms häufig) hält die Serie, höchstens `telekinesisDragHoldMs` (400 ms)
   nach dem letzten echten Drag-Sample; länger, und zwei einzelne Sprünge (Garage, Impound) würden zu
-  einem Drag. Restrisiko der kurzen Serie: ein Script, das ein leeres Auto zweimal kurz hintereinander
+  einem Drag. Ein Auto ohne Positionsänderung behält seinen letzten Speed statt eines zweiten
+  Native-Reads, höchstens `telekinesisSpeedReuse` (3) Scans in Folge: geparkte Autos kosten so ein
+  Viertel der Speed-Reads, und ein Auto, das nur Geschwindigkeit bekommt (an einer Wand), wird
+  trotzdem nach spätestens 4 Scans (600 ms) gelesen. Restrisiko der kurzen Serie: ein Script, das ein leeres Auto zweimal kurz hintereinander
   per Koordinaten versetzt. **Nie
   löschen** (Owner-Vorgabe 2026-09-27: das sind Autos normaler Spieler): das Auto geht per
   `SetEntityCoords`/`SetEntityRotation`/`SetEntityVelocity` (Server-RPC an den Owner) zurück auf seinen
@@ -2355,7 +2361,8 @@ deployed/getestet.
   ≤ 60 m von einem Vorfallort stand (Telekinese-, Ram- und Throw-Autos). Angefasst wird nur, wer
   danach tot war, Health verloren hat oder ragdollte; ein weitergelaufener Unbeteiligter nie.
   Ausgangszustand ist das letzte Historien-Sample ≥ 0,5 s vor dem Vorfall (`victimHistory`, 250 ms,
-  20 s). Wer schon vor dem Vorfall tot war, bleibt tot; ein namentlich getroffenes, jetzt totes Opfer
+  20 s, Ringpuffer mit `first`/`last`, Nähe per Binärsuche `victimSampleNearest`). Wer schon vor dem
+  Vorfall tot war, bleibt tot; ein namentlich getroffenes, jetzt totes Opfer
   ohne Historie (Kill > 20 s alt) wird wie früher wiederbelebt. Zwei Durchläufe (1,5 s und 5 s nach
   dem Ban); die Vorfallliste wird per Referenz gehalten und erst beim Durchlauf gelesen, weil ein
   Blackhole die meisten Autos erst nach dem Ban-Aufruf desselben Scans meldet. Tests:
