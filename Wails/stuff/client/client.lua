@@ -789,6 +789,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'DoesEntityExist', 'NetworkGetFirstEntityOwner', 'GetEntityCanBeDamaged', 'GetPlayerInvincible',
     'GetPlayerInvincible_2', 'GetEntityProofs', 'GetUsingnightvision', 'GetEntityHeightAboveGround',
     'GetSelectedPedWeapon', 'RemoveWeaponFromPed', 'GetWeaponDamage', 'HasEntityClearLosToEntity',
+    'StartExpensiveSynchronousShapeTestLosProbe', 'GetShapeTestResult',
     'GetWeaponComponentHudStats', 'GetWeaponComponentDamageModifier',
     'GetWeaponComponentAccuracyModifier', 'GetWeaponComponentRangeDamageModifier',
     'GetWeaponComponentRangeModifier', 'GetWeaponDamageModifier',
@@ -15004,7 +15005,10 @@ end)
         end
 
         if eventName == 'CEventNetworkEntityDamage' then
-            if not enabled('AntiKill') or Trusted.type(eventData) ~= 'table' then return end
+            local antiKill = enabled('AntiKill')
+            local aimlessHits = enabled('AntiAimlessHits')
+            local wallHits = enabled('AntiWallHits')
+            if not (antiKill or aimlessHits or wallHits) or Trusted.type(eventData) ~= 'table' then return end
             local ped = native('PlayerPedId', 0)
             local victim, attacker, weaponHash = eventData[1], eventData[2], eventData[7]
             if ped == 0 or attacker ~= ped or victim == ped
@@ -15027,6 +15031,59 @@ end)
             then
                 return
             end
+            -- AntiAimlessHits: this player hit another player with a bullet while neither free
+            -- aiming, locked on, in the aim camera nor shooting. Lock-on is checked here because
+            -- the server's IsPlayerFreeAiming cannot see it.
+            if aimlessHits then
+                local playerId = native('PlayerId', -1)
+                if native('IsPlayerFreeAiming', true, playerId) ~= true
+                    and native('IsPlayerTargettingAnything', true, playerId) ~= true
+                    and native('IsAimCamActive', true) ~= true
+                    and native('IsPedShooting', true, ped) ~= true
+                then
+                    confirm(
+                        'AntiAimlessHits', 'client-not-aiming', 3, 10000,
+                        'Bullet hit on a player while not aiming, locked on or shooting',
+                        'weapon'
+                    )
+                end
+            end
+            -- AntiWallHits: world geometry blocks every line from this ped's head and muzzle to the
+            -- victim's head, chest and pelvis. Only map collision counts (flag 1), so vehicles,
+            -- props and glass never block. A probe that yields no answer is never judged.
+            if wallHits then
+                local probe = privatePinnedNative('StartExpensiveSynchronousShapeTestLosProbe')
+                local result = privatePinnedNative('GetShapeTestResult')
+                local origins, targets = {}, {}
+                origins[#origins + 1] = native('GetPedBoneCoords', nil, ped, 31086, 0.0, 0.0, 0.0)
+                local weaponObject = native('GetWeaponObjectFromPed', 0, ped, false)
+                if weaponObject ~= 0 and native('DoesEntityExist', false, weaponObject) == true then
+                    origins[#origins + 1] = native('GetEntityCoords', nil, weaponObject)
+                end
+                for _, bone in Trusted.ipairs({ 31086, 24818, 11816 }) do
+                    targets[#targets + 1] = native('GetPedBoneCoords', nil, victim, bone, 0.0, 0.0, 0.0)
+                end
+                local blocked = Trusted.type(probe) == 'function' and Trusted.type(result) == 'function'
+                    and #origins > 0 and #targets == 3
+                for o = 1, #origins do
+                    for t = 1, #targets do
+                        if not blocked then break end
+                        local from, to = origins[o], targets[t]
+                        local probeOk, handle = Trusted.pcall(probe, from.x, from.y, from.z, to.x, to.y, to.z, 1, ped, 7)
+                        local resultOk, _, hit = false, nil, nil
+                        if probeOk and handle then resultOk, _, hit = Trusted.pcall(result, handle) end
+                        if not resultOk or not (hit == true or hit == 1) then blocked = false end
+                    end
+                end
+                if blocked then
+                    confirm(
+                        'AntiWallHits', 'wall-hit', 3, 20000,
+                        'Bullet hit on a player with the map blocking every line of sight',
+                        'weapon'
+                    )
+                end
+            end
+            if not antiKill then return end
             local damageNow = native('GetGameTimer', 0)
             local lastShot = suite.states.lastShotAt or 0
             if lastShot ~= 0 and (damageNow - lastShot) % 4294967296 <= 3000 then return end
@@ -15256,6 +15313,19 @@ end)
             suite.states.silentAimData.shotData = nil
         end
         local weapon = native('GetSelectedPedWeapon', 0, ped)
+        -- AntiIllegalHits: this ped fired a gun while its selected weapon reads WEAPON_UNARMED on
+        -- foot (menus fire ShootSingleBulletBetweenCoords as the player, some after hooking the
+        -- weapon getters to unarmed). Drive-by fires vehicle weapons with the hands empty.
+        if weapon == -1569615261 and directShooter == ped and enabled('AntiIllegalHits')
+            and native('IsPedInAnyVehicle', true, ped, false) ~= true
+            and native('IsPedDoingDriveby', true, ped) ~= true
+        then
+            confirm(
+                'AntiIllegalHits', 'unarmed-gunshot', 3, 10000,
+                'Gunshot fired by this ped while it held no weapon',
+                'weapon'
+            )
+        end
         if weapon == 0 or weapon == -1569615261 then return end
 
         local ammo = native('GetAmmoInPedWeapon', -1, ped, weapon)

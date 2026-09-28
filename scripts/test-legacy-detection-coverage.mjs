@@ -550,7 +550,7 @@ assert.ok(speedStrike, "the SpeedHack confirm call must remain greppable");
 const damageBranch = client.indexOf("if eventName == 'CEventNetworkEntityDamage' then");
 assert.ok(damageBranch > -1, "the damage witness needs its own event branch");
 {
-  const body = client.slice(damageBranch, damageBranch + 2200);
+  const body = client.slice(damageBranch, damageBranch + 7000);
   assert.match(body, /GetWeaponDamageType', 0, weaponHash\) ~= 3/);
   assert.match(body, /IsPedInAnyVehicle', false, ped, false\) == true/);
   assert.ok(
@@ -1186,3 +1186,18 @@ assert.match(client, /local distanceFromCam = camera and #\(camera - coords\) or
 assert.match(client, /local common = not whitelistedCamera and not hasGrant\('camera'\) and not dead\s*\n\s*and not transitionSettling/);
 
 console.log("Legacy detection Alt->Neu coverage matrix: PASS");
+// AntiAimlessHits / AntiWallHits / AntiIllegalHits client witnesses. All three are strike series
+// behind the weapon grant; the wall probe counts map collision only (flag 1) and needs every
+// origin->target line blocked, and the unarmed-gunshot check is on foot and for this ped only.
+{
+  const branch = client.slice(client.indexOf("if eventName == 'CEventNetworkEntityDamage' then"));
+  const body = branch.slice(0, 7000);
+  assert.ok(body.indexOf("GetWeaponDamageType") < body.indexOf("'client-not-aiming'"), "aim witness only on bullet damage");
+  assert.match(body, /native\('IsPlayerTargettingAnything', true, playerId\) ~= true/);
+  assert.match(body, /confirm\(\s*'AntiAimlessHits', 'client-not-aiming', 3, 10000,[\s\S]{0,120}'weapon'\s*\)/);
+  assert.match(body, /Trusted\.pcall\(probe, from\.x, from\.y, from\.z, to\.x, to\.y, to\.z, 1, ped, 7\)/);
+  assert.match(body, /if not resultOk or not \(hit == true or hit == 1\) then blocked = false end/);
+  assert.match(body, /confirm\(\s*'AntiWallHits', 'wall-hit', 3, 20000,[\s\S]{0,120}'weapon'\s*\)/);
+  assert.match(client, /if weapon == -1569615261 and directShooter == ped and enabled\('AntiIllegalHits'\)\s*and native\('IsPedInAnyVehicle', true, ped, false\) ~= true\s*and native\('IsPedDoingDriveby', true, ped\) ~= true/);
+  assert.match(client, /'StartExpensiveSynchronousShapeTestLosProbe', 'GetShapeTestResult',/);
+}

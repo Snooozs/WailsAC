@@ -380,6 +380,17 @@
       Respawn im Krankenhaus, txAdmin-Heal, Charakterwechsel im Tod. (3) `AntiTaskSpam`: „Lag Players“
       10 s an -> Ban? Wie viele Wechsel pro 10 s sieht der Server wirklich (DevMode)? Gegentest:
       Emote-Menü schnell durchklicken.
+- [ ] **Anti-Kill-Erweiterung live verifizieren (Stand 2026-09-28).** `AntiIllegalHits`,
+      `AntiAimlessHits`, `AntiWallHits`, alle aus. Unverifiziert und zuerst zu prüfen (DevMode-Log
+      `(player N, weapon …) k/n`): (1) liefert `IsPlayerFreeAiming` serverseitig beim Hüftfeuer und mit
+      Controller-Lock-on `true`? Wenn nicht, `hit-not-aiming` sofort zurückstufen. (2) Ist `hitComponent` 20
+      wirklich der Kopf? Zehn Kopf- und zehn Körpertreffer, Log vergleichen. (3) Stimmt der 90-Grad-
+      Pitch-Versatz bei Blick nach oben/unten (`hit-camera-pitch`)? (4) `IsPedRagdoll`/`IsEntityVisible`
+      serverseitig repliziert? (5) `AntiWallHits`: Schüsse durch Glas, Zäune, dünne Wände, über
+      hüfthohe Mauern und aus der Deckung um Ecken -> kein Report. Menü-Tests: Kill All (Mass-Kill),
+      Rapid Fire, Magic Bullet durch Wände, Schießen im Noclip unsichtbar, Kill aus 1 km. Gegentest:
+      Schusswechsel mit MG/Schrotflinte in eine Gruppe, Sterben mitten im Feuern, Instanz-Wechsel in
+      eine Wohnung während einer Schießerei, guter Spieler mit Pistole auf Distanz.
 - [ ] **On-Inject-Erkennung live verifizieren (Stand 2026-09-27).** (1) `AntiExecutorApi`: Macho
       anhängen ohne Menü zu öffnen -> Report aus Wails' eigener Runtime? Dann `MachoInjectResource`
       in eine instrumentierte Resource -> `globals` oder `environment of injected code`? Kommt nichts,

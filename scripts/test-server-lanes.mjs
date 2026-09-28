@@ -1313,6 +1313,173 @@ check('switch off never judges', cancelled + #bans, 0)
 killWorld()
 for _ = 1, 4 do shot({ weaponDamage = 999999, hitGlobalId = 1001 }) end
 check('hitting yourself is never judged', cancelled + #bans, 0)
+
+-- ---- AntiIllegalHits / AntiAimlessHits (gun hit the shooter's replicated state cannot explain) ----
+do
+    function GetPlayerRoutingBucket(src) return playerField(src, 'bucket', 0) end
+    function IsPlayerFreeAiming(src) return playerField(src, 'aiming', true) end
+    function GetEntityHeading(e) return entities[e] and entities[e].heading or 0.0 end
+    local SHOTGUN, MINIGUN = GetHashKey('WEAPON_PUMPSHOTGUN'), GetHashKey('WEAPON_MINIGUN')
+    local function hitWorld()
+        reset()
+        serverLaneState.hitStrikeAt, serverLaneState.hitRate = {}, {}
+        serverLaneState.massKills, serverLaneState.headshots = {}, {}
+        -- Shooter faces +X (heading 270); victims 50m east unless moved.
+        player(1, 101, { netId = 1001, pos = vec(0, 0, 0), heading = 270.0 })
+        for src = 2, 6 do player(src, 100 + src, { netId = 1000 + src, pos = vec(50, src, 0) }) end
+    end
+    local function hit(target, fields, illegal, aimless)
+        fields = fields or {}
+        return serverLaneState.judgeIllegalHit(1, 101, target or 2, 100 + (target or 2), fields.weapon or PISTOL,
+            fields.component or 0, fields.willKill == true, illegal, aimless)
+    end
+    local function illegal(target, fields) return hit(target, fields, true, false) end
+    local function aimless(target, fields) return hit(target, fields, false, true) end
+
+    hitWorld()
+    for _ = 1, 6 do clock = clock + 300 illegal() aimless() end
+    check('an ordinary aimed hit is never judged', cancelled + #bans, 0)
+
+    hitWorld()
+    entities[102].bucket = 7
+    check('a hit into another routing bucket is cancelled', illegal(), true)
+    check('one bucket hit never bans', #bans, 0)
+    illegal()
+    check('the second bucket hit bans', bans[1] and bans[1].detection, 'AntiIllegalHits')
+
+    hitWorld()
+    entities[102].pos = vec(590, 0, 0)
+    for _ = 1, 3 do illegal() end
+    check('590m is inside streaming range', cancelled + #bans, 0)
+    entities[102].pos = vec(700, 0, 0)
+    illegal() illegal()
+    check('two hits from beyond 600m ban', #bans, 1)
+
+    hitWorld()
+    entities[101].health = 100
+    for _ = 1, 6 do illegal() end
+    check('a dead shooter is always cancelled', cancelled, 6)
+    check('a burst around the death counts as one strike', #bans, 0)
+    clock = clock + 1100 illegal()
+    clock = clock + 1100 illegal()
+    check('three spaced dead-shooter strikes ban', #bans, 1)
+
+    hitWorld()
+    entities[101].ragdoll = true
+    for _ = 1, 4 do illegal() end
+    check('a ragdolled shooter burst is one strike', #bans, 0)
+    clock = clock + 1100 illegal()
+    clock = clock + 1100 illegal()
+    check('three spaced ragdoll strikes ban', #bans, 1)
+
+    hitWorld()
+    entities[101].visible = false
+    grants.appearance = true
+    for _ = 1, 3 do illegal() end
+    check('an appearance grant excuses an invisible shooter', cancelled + #bans, 0)
+    grants.appearance = nil
+    illegal() illegal()
+    check('two invisible hits ban', #bans, 1)
+
+    hitWorld()
+    for _ = 1, 25 do illegal() end
+    check('25 hits in a second are allowed', cancelled + #bans, 0)
+    for _ = 1, 10 do illegal() end
+    check('every hit past 25 is cancelled', cancelled, 10)
+    check('one fast window is one strike', #bans, 0)
+    clock = clock + 1000
+    for _ = 1, 26 do illegal() end
+    check('a second fast window bans', #bans, 1)
+    hitWorld()
+    for _ = 1, 60 do illegal(2, { weapon = SHOTGUN }) illegal(2, { weapon = MINIGUN }) end
+    check('shotgun pellets and the minigun are never rate judged', cancelled + #bans, 0)
+
+    hitWorld()
+    for target = 2, 4 do clock = clock + 500 illegal(target, { willKill = true }) end
+    check('three kills in three seconds are allowed', cancelled + #bans, 0)
+    clock = clock + 500
+    check('the fourth distinct kill is cancelled', illegal(5, { willKill = true }), true)
+    check('the fourth distinct kill bans', bans[1] and bans[1].detection, 'AntiIllegalHits')
+    hitWorld()
+    for _ = 1, 6 do illegal(2, { willKill = true }) end
+    check('killing the same player again is not a mass kill', #bans, 0)
+    hitWorld()
+    for target = 2, 6 do clock = clock + 1600 illegal(target, { willKill = true }) end
+    check('kills spread over time are not a mass kill', #bans, 0)
+
+    hitWorld()
+    grants.weapon = true
+    entities[102].bucket = 7
+    entities[101].health = 100
+    for _ = 1, 4 do clock = clock + 1100 illegal() end
+    check('a server weapon grant exempts every illegal-hit check', cancelled + #bans, 0)
+
+    hitWorld()
+    entities[101].aiming = false
+    aimless() aimless()
+    check('a hit without aiming is cancelled', cancelled, 2)
+    aimless()
+    check('three hits without aiming ban', bans[1] and bans[1].detection, 'AntiAimlessHits')
+    hitWorld()
+    entities[101].aiming = false
+    entities[102].pos = vec(8, 0, 0)
+    for _ = 1, 4 do aimless() end
+    check('close range is never judged for aiming', cancelled + #bans, 0)
+    hitWorld()
+    entities[101].aiming = false
+    entities[101].vehicle = 999
+    for _ = 1, 4 do aimless() end
+    check('a shooter in a vehicle is never aim judged', cancelled + #bans, 0)
+    hitWorld()
+    entities[101].aiming = false
+    for _ = 1, 4 do aimless(2, { weapon = SNIPER }) end
+    check('snipers are never aim judged', cancelled + #bans, 0)
+
+    hitWorld()
+    entities[101].heading = 90.0
+    for _ = 1, 3 do aimless() end
+    check('three hits behind the shooter ban', #bans, 1)
+    hitWorld()
+    entities[101].heading = 0.0
+    for _ = 1, 4 do aimless() end
+    check('a hit 90 degrees to the side is within the margin', cancelled + #bans, 0)
+
+    hitWorld()
+    serverLaneState.killCamera[1] = { epoch = P.connectionEpochs[1], pitch = 60.0, previousPitch = 60.0 }
+    for _ = 1, 3 do aimless() end
+    check('three hits under a camera pointing at the sky ban', #bans, 1)
+    hitWorld()
+    serverLaneState.killCamera[1] = { epoch = P.connectionEpochs[1], pitch = 0.0, previousPitch = 60.0 }
+    for _ = 1, 4 do aimless() end
+    check('a flicking camera pitch is never judged', cancelled + #bans, 0)
+    hitWorld()
+    serverLaneState.killCamera[1] = { epoch = P.connectionEpochs[1], pitch = -5.0, previousPitch = -5.0 }
+    for _ = 1, 4 do aimless() end
+    check('a level camera is never judged', cancelled + #bans, 0)
+
+    hitWorld()
+    for index = 1, 20 do clock = clock + 400 aimless(2, { component = index <= 16 and 20 or 3 }) end
+    check('16 of 20 headshots is below the limit', #bans, 0)
+    hitWorld()
+    for index = 1, 19 do clock = clock + 400 aimless(2, { component = 20 }) end
+    check('the headshot ratio waits for the full window', #bans, 0)
+    clock = clock + 400
+    check('the twentieth headshot is cancelled', aimless(2, { component = 20 }), true)
+    check('17 of 20 headshots ban', bans[1] and bans[1].detection, 'AntiAimlessHits')
+    hitWorld()
+    entities[102].pos = vec(15, 0, 0)
+    for _ = 1, 25 do clock = clock + 400 aimless(2, { component = 20 }) end
+    check('headshots at close range are never counted', #bans, 0)
+    hitWorld()
+    entities[102].vehicle = 998
+    for _ = 1, 25 do clock = clock + 400 aimless(2, { component = 20 }) end
+    check('headshots on a victim in a vehicle are never counted', #bans, 0)
+    hitWorld()
+    for _ = 1, 10 do clock = clock + 400 aimless(2, { component = 20 }) end
+    clock = clock + 400000
+    for _ = 1, 10 do clock = clock + 400 aimless(2, { component = 20 }) end
+    check('headshots older than five minutes drop out of the window', #bans, 0)
+end
 killWorld()
 for _ = 1, 4 do shot({ weaponDamage = 999999, damageType = 5 }) end
 check('non-bullet damage is never judged', cancelled + #bans, 0)

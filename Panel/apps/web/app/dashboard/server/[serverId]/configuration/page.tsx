@@ -222,7 +222,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     description: "Control weapon spawning and management",
     detections: [
       "AntiWeaponSpawner", "GiveWeapon", "AntiRemoveWeapons", "AntiSpoofedBullets",
-      "AntiKill", "WeaponBlacklist",
+      "AntiKill", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "WeaponBlacklist",
     ],
     policy: ["AddonWeapons", "BlackListedWeapons"],
   },
@@ -410,6 +410,9 @@ const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   AntiReplicatedPlayerFlags: "Anti Godmode & Super Jump",
   AntiReplicatedFreeCam: "Anti Freecam (Server)",
   AntiLongRangeHits: "Anti Long-Range Hits",
+  AntiIllegalHits: "Anti Illegal Hits",
+  AntiAimlessHits: "Anti Aimless Hits",
+  AntiWallHits: "Anti Wall Hits",
   AntiRemoteExplosions: "Anti Remote Explosions",
   AntiReplicatedVehicleGodmode: "Anti Vehicle Godmode",
   AntiNativeSpoof: "Anti Native Spoof",
@@ -450,6 +453,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
+  "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits",
 ]);
 
 function detectionWarning(key: string) {
@@ -480,6 +484,15 @@ function optionDescription(key: string) {
   }
   if (key === "AntiRemoteKill") {
     return "Detects kill-player menus: bullets with impossible damage, vehicle weapons fired on foot, bullets credited to another player and hits far off a steady camera. The hit is always blocked.";
+  }
+  if (key === "AntiIllegalHits") {
+    return "Blocks and bans hits a shooter cannot make: 4 kills in 3s, hits while dead, ragdolled or invisible, from another routing bucket, from over 600m, over 25 hits per second, or shots with empty hands. Servers with a raised culling radius or faster custom weapons keep it off.";
+  }
+  if (key === "AntiAimlessHits") {
+    return "Blocks and bans hits without aiming: not aiming, behind the shooter's back, the camera pointing at sky or ground, or 17 of 20 hits at range to the head. Aim-assist lock-on and hip fire are not verified yet; test on staging.";
+  }
+  if (key === "AntiWallHits") {
+    return "Reports bullet hits on players when the map blocks every line of sight from the shooter's head and gun. Thin walls some bullets pass can trip it; test on staging.";
   }
   if (key === "AntiMonitorInjection") {
     return "Detects vehicles, peds and objects created by the txAdmin monitor resource, where cheat menus inject their code, and events such as revives triggered from there. txAdmin itself spawns server-side.";

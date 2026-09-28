@@ -436,6 +436,7 @@ local WailsSessionSecurityPrivate = {
         AntiVehicleGodmode = { vehicle = true, protection = true },
         AntiRemoteExplosions = { entity = true },
         AntiAmmoGive = { weapon = true }, AntiKill = { weapon = true },
+        AntiIllegalHits = { weapon = true }, AntiAimlessHits = { weapon = true }, AntiWallHits = { weapon = true },
         AntiAttachVehicles = { entity = true }, Magneto = { entity = true },
         AntiSpawnIsolatedVehicles = { entity = true },
         AntiFrozenNoClip = { movement = true },
@@ -17977,6 +17978,50 @@ end)
         killAimStrikes = 3,
         killAimWindowMs = 20000,
         killCamera = {},
+        -- AntiIllegalHits / AntiAimlessHits: a gun hit on another player that the shooter's own
+        -- replicated state cannot explain. Every signature cancels the hit (the victim survives);
+        -- the strike series decides the ban. State checks (dead, ragdoll) only count one strike
+        -- per spacing, so a hit reordered against the health/ragdoll sync around a death or a
+        -- stumble can never fill the series on its own.
+        massKillVictims = 4,
+        massKillWindowMs = 3000,
+        -- Fastest vanilla hand gun fires ~15 rounds/s; shotguns (pellets) and the minigun are never
+        -- counted. A zero-delay rapid fire lands one hit per frame.
+        rapidFireHitsPerSecond = 25,
+        rapidFireExemptNames = { 'WEAPON_MINIGUN' },
+        rapidFireStrikes = 2,
+        rapidFireWindowMs = 10000,
+        -- Beyond the default OneSync culling radius (424m) the victim does not exist on the
+        -- shooter's client, so nothing it fires can reach them. A server with a raised culling
+        -- radius must keep AntiIllegalHits off (stated on the Panel toggle).
+        outOfScopeDistance = 600.0,
+        stateHitStrikes = 3,
+        stateHitWindowMs = 10000,
+        stateHitSpacingMs = 1000,
+        rareHitStrikes = 2,
+        rareHitWindowMs = 30000,
+        -- hitComponent is the ragdoll component; 20 is the head (the stealth-kill tuple above uses
+        -- it too). Only hand guns at range, never a victim in a vehicle (often only the head shows).
+        headComponent = 20,
+        headshotSamples = 20,
+        headshotLimit = 17,
+        headshotMinDistance = 20.0,
+        headshotMaxAgeMs = 300000,
+        notAimingMinDistance = 10.0,
+        aimStrikes = 3,
+        aimWindowMs = 20000,
+        behindBackMinDistance = 5.0,
+        behindBackDegrees = 120.0,
+        -- The server camera pitch reads 90 degrees above the client's (AntiTelemetrySpoof), and the
+        -- shooter's eye sits ~0.6m above its ped origin.
+        cameraPitchOffset = 90.0,
+        cameraPitchDegrees = 45.0,
+        cameraPitchMinDistance = 10.0,
+        cameraEyeHeight = 0.6,
+        hitStrikeAt = {},
+        hitRate = {},
+        massKills = {},
+        headshots = {},
         -- AntiStateBagCrash. "crash nearby" writes 600 props into replicated player state bags that
         -- other clients' scripts render (lib/lation_ui/prism/lation_chopshop:progressProps,
         -- VehTempAttachObjects, the rpemotes ptfx keys). Those families get the client check's own
@@ -19143,6 +19188,10 @@ end)
         foreignEntityEventStrikes[src] = nil
         serverLaneState.camera[src] = nil
         serverLaneState.killCamera[src] = nil
+        serverLaneState.hitStrikeAt[src] = nil
+        serverLaneState.hitRate[src] = nil
+        serverLaneState.massKills[src] = nil
+        serverLaneState.headshots[src] = nil
         serverLaneState.remoteSpawnPending[src] = nil
         serverLaneState.remoteSpawnLastStrike[src] = nil
         serverLaneState.projectileLaunches[src] = nil
@@ -20007,7 +20056,7 @@ end)
                         end
                         -- AntiRemoteKill camera history: the aim check only judges a hit while the
                         -- replicated camera has been steady, so it needs the previous reading.
-                        if activeFor(src, 'AntiRemoteKill', now) then
+                        if activeFor(src, 'AntiRemoteKill', now) or activeFor(src, 'AntiAimlessHits', now) then
                             local rotOk, rotation = pcall(GetPlayerCameraRotation, src)
                             if rotOk and rotation then
                                 local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
@@ -20018,6 +20067,8 @@ end)
                                 end
                                 record.previousHeading, record.previousAt = record.heading, record.at
                                 record.heading, record.at = math.deg(rotation.z), now
+                                record.previousPitch = record.pitch
+                                record.pitch = math.deg(rotation.x) - serverLaneState.cameraPitchOffset
                             end
                         end
                         if activeFor(src, 'AntiBlinkTeleport', now) then
@@ -21449,6 +21500,199 @@ end)
             ('Gun hit %.0f degrees away from a steady camera (weapon %.0f)'):format(off, payload))
     end
 
+    -- AntiIllegalHits and AntiAimlessHits, judged on a bullet hit against another player: things
+    -- the shooter's replicated state says it cannot do right now. Every signature cancels the hit
+    -- so the victim survives. Returns true when the event was cancelled.
+    function serverLaneState.judgeIllegalHit(sender, senderPed, target, hitEntity, weaponType, hitComponent,
+        willKill, illegalActive, aimlessActive)
+        local lane = serverLaneState
+        local P = WailsSessionSecurityPrivate
+        if P.hasActionGrant(sender, 'weapon') == true then return false end
+        local now = GetGameTimer()
+        local epoch = P.connectionEpochs[sender]
+        local payload = weaponType % 4294967296
+        local range = serverLaneWeaponInfo(payload)
+        local function strike(detection, key, threshold, windowMs, detail, spacingMs)
+            CancelEvent()
+            if spacingMs then
+                local spaced = lane.hitStrikeAt[sender]
+                if not spaced or spaced.epoch ~= epoch then
+                    spaced = { epoch = epoch }
+                    lane.hitStrikeAt[sender] = spaced
+                end
+                if spaced[key] and P.timerElapsed(now, spaced[key]) < spacingMs then return true end
+                spaced[key] = now
+            end
+            local confirmed, count = strikeState(foreignEntityEventStrikes, sender, key, threshold, windowMs)
+            logPlayerDev(sender, ('%s (player %d, weapon %.0f) %d/%d'):format(detail, target, payload, count, threshold))
+            if confirmed then
+                ban(sender, detection, ('%s (weapon %.0f), %d times'):format(detail, payload, count))
+            end
+            return true
+        end
+        local shooterOk, shooter = pcall(GetEntityCoords, senderPed)
+        local victimOk, victim = pcall(GetEntityCoords, hitEntity)
+        local positioned = shooterOk and victimOk and shooter ~= nil and victim ~= nil
+        local distance = positioned and #(shooter - victim) or nil
+
+        if illegalActive then
+            local senderBucketOk, senderBucket = pcall(GetPlayerRoutingBucket, sender)
+            local targetBucketOk, targetBucket = pcall(GetPlayerRoutingBucket, target)
+            if senderBucketOk and targetBucketOk and type(senderBucket) == 'number'
+                and type(targetBucket) == 'number' and senderBucket ~= targetBucket
+            then
+                return strike('AntiIllegalHits', 'hit-bucket', lane.rareHitStrikes, lane.rareHitWindowMs,
+                    ('Hit a player in routing bucket %d from bucket %d'):format(targetBucket, senderBucket))
+            end
+            if distance and distance > lane.outOfScopeDistance then
+                return strike('AntiIllegalHits', 'hit-out-of-scope', lane.rareHitStrikes, lane.rareHitWindowMs,
+                    ('Hit a player %.0fm away, beyond streaming range'):format(distance))
+            end
+            -- Server ped health is 0-200 with 100 = dead (readTrustedPlayerState).
+            local healthOk, health = pcall(GetEntityHealth, senderPed)
+            if healthOk and type(health) == 'number' and health <= 100 then
+                return strike('AntiIllegalHits', 'hit-dead-shooter', lane.stateHitStrikes, lane.stateHitWindowMs,
+                    'Hit a player while dead', lane.stateHitSpacingMs)
+            end
+            if not P.hasActionGrant(sender, 'appearance') then
+                local visibleOk, visible = pcall(IsEntityVisible, senderPed)
+                if visibleOk and (visible == false or visible == 0) then
+                    return strike('AntiIllegalHits', 'hit-invisible', lane.rareHitStrikes, lane.rareHitWindowMs,
+                        'Hit a player while invisible')
+                end
+            end
+            local ragdollOk, ragdoll = pcall(IsPedRagdoll, senderPed)
+            if ragdollOk and (ragdoll == true or ragdoll == 1) then
+                return strike('AntiIllegalHits', 'hit-ragdoll', lane.stateHitStrikes, lane.stateHitWindowMs,
+                    'Hit a player while ragdolled', lane.stateHitSpacingMs)
+            end
+            if not lane.rapidFireExempt then
+                local exempt = {}
+                for _, name in ipairs(lane.rapidFireExemptNames) do exempt[GetHashKey(name) % 4294967296] = true end
+                lane.rapidFireExempt = exempt
+            end
+            if range and range >= 120 and not lane.rapidFireExempt[payload] then
+                local rate = lane.hitRate[sender]
+                if not rate or rate.epoch ~= epoch or P.timerElapsed(now, rate.startedAt) >= 1000 then
+                    rate = { epoch = epoch, startedAt = now, count = 0 }
+                    lane.hitRate[sender] = rate
+                end
+                rate.count = rate.count + 1
+                if rate.count > lane.rapidFireHitsPerSecond then
+                    CancelEvent()
+                    if not rate.struck then
+                        rate.struck = true
+                        local confirmed, count = strikeState(foreignEntityEventStrikes, sender, 'hit-rapid-fire',
+                            lane.rapidFireStrikes, lane.rapidFireWindowMs)
+                        logPlayerDev(sender, ('more than %d player hits within 1s (weapon %.0f) %d/%d'):format(
+                            lane.rapidFireHitsPerSecond, payload, count, lane.rapidFireStrikes))
+                        if confirmed then
+                            ban(sender, 'AntiIllegalHits', ('More than %d player hits per second with weapon %.0f, %d times'):format(
+                                lane.rapidFireHitsPerSecond, payload, count))
+                        end
+                    end
+                    return true
+                end
+            end
+            if willKill then
+                local kills = lane.massKills[sender]
+                if not kills or kills.epoch ~= epoch then
+                    kills = { epoch = epoch, victims = {} }
+                    lane.massKills[sender] = kills
+                end
+                kills.victims[target] = now
+                local distinct = 0
+                for victimId, at in pairs(kills.victims) do
+                    if P.timerElapsed(now, at) > lane.massKillWindowMs then
+                        kills.victims[victimId] = nil
+                    else
+                        distinct = distinct + 1
+                    end
+                end
+                if distinct >= lane.massKillVictims then
+                    CancelEvent()
+                    lane.massKills[sender] = nil
+                    ban(sender, 'AntiIllegalHits', ('Killed %d different players within %.0fms'):format(
+                        distinct, lane.massKillWindowMs))
+                    return true
+                end
+            end
+        end
+
+        -- Aim checks: hand guns only (snipers, launchers and vehicle weapons are never judged), on
+        -- foot only (drive-by has its own aim state).
+        if not aimlessActive or not range or not positioned then return false end
+        local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, senderPed, false)
+        local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, senderPed, false)
+        local movement = trustedMovement[sender]
+        local onFoot = vehicleOk and vehicle == 0 and anyOk and anyVehicle ~= true and anyVehicle ~= 1
+            and not (type(movement) == 'table' and movement.status == 'IN_VEHICLE')
+        if not onFoot then return false end
+        local function angle(a, b) return math.abs((a - b + 180) % 360 - 180) end
+        local dx, dy, dz = victim.x - shooter.x, victim.y - shooter.y, victim.z - shooter.z
+        local horizontal = math.sqrt(dx * dx + dy * dy)
+        local bearing = math.deg(math.atan(-dx, dy))
+
+        if distance >= lane.notAimingMinDistance then
+            local aimOk, aiming = pcall(IsPlayerFreeAiming, sender)
+            if aimOk and (aiming == false or aiming == 0) then
+                return strike('AntiAimlessHits', 'hit-not-aiming', lane.aimStrikes, lane.aimWindowMs,
+                    ('Hit a player %.0fm away without aiming'):format(distance))
+            end
+        end
+        if distance >= lane.behindBackMinDistance then
+            local headingOk, heading = pcall(GetEntityHeading, senderPed)
+            if headingOk and type(heading) == 'number' and angle(heading, bearing) > lane.behindBackDegrees then
+                return strike('AntiAimlessHits', 'hit-behind-back', lane.aimStrikes, lane.aimWindowMs,
+                    ('Hit a player %.0f degrees behind the shooter'):format(angle(heading, bearing)))
+            end
+        end
+        local camera = lane.killCamera[sender]
+        if horizontal >= lane.cameraPitchMinDistance and type(camera) == 'table' and camera.epoch == epoch
+            and type(camera.pitch) == 'number' and type(camera.previousPitch) == 'number'
+            and angle(camera.pitch, camera.previousPitch) <= lane.killAimStableDegrees
+        then
+            local elevation = math.deg(math.atan(dz - lane.cameraEyeHeight, horizontal))
+            local off = math.abs(camera.pitch - elevation)
+            if off > lane.cameraPitchDegrees then
+                return strike('AntiAimlessHits', 'hit-camera-pitch', lane.aimStrikes, lane.aimWindowMs,
+                    ('Hit a player %.0f degrees above/below a steady camera'):format(off))
+            end
+        end
+        -- Headshot ratio over the last hand-gun hits at range. Judged on the full window only.
+        if range >= 120 and distance >= lane.headshotMinDistance then
+            local targetVehicleOk, targetVehicle = pcall(GetVehiclePedIsIn, hitEntity, false)
+            if targetVehicleOk and targetVehicle == 0 then
+                local ring = lane.headshots[sender]
+                if not ring or ring.epoch ~= epoch then
+                    ring = { epoch = epoch, hits = {} }
+                    lane.headshots[sender] = ring
+                end
+                local hits = ring.hits
+                hits[#hits + 1] = { at = now, head = hitComponent == lane.headComponent }
+                while #hits > lane.headshotSamples
+                    or (#hits > 0 and P.timerElapsed(now, hits[1].at) > lane.headshotMaxAgeMs)
+                do
+                    table.remove(hits, 1)
+                end
+                if #hits >= lane.headshotSamples then
+                    local heads = 0
+                    for index = 1, #hits do
+                        if hits[index].head then heads = heads + 1 end
+                    end
+                    if heads >= lane.headshotLimit then
+                        CancelEvent()
+                        lane.headshots[sender] = nil
+                        ban(sender, 'AntiAimlessHits', ('%d of the last %d player hits at %.0fm+ were headshots'):format(
+                            heads, #hits, lane.headshotMinDistance))
+                        return true
+                    end
+                end
+            end
+        end
+        return false
+    end
+
     AddEventHandler('weaponDamageEvent', function(sender, data)
         sender = validPlayer(sender)
         if not sender or type(data) ~= 'table' then return end
@@ -21456,8 +21700,10 @@ end)
         local antiSuperPunchActive = activeFor(sender, 'AntiSuperPunch')
         local antiSpoofedBulletsActive = activeFor(sender, 'AntiSpoofedBullets')
         local remoteKillActive = activeFor(sender, 'AntiRemoteKill')
+        local illegalHitsActive = activeFor(sender, 'AntiIllegalHits')
+        local aimlessHitsActive = activeFor(sender, 'AntiAimlessHits')
         local senderDamageAggregateCounted = antiKillActive or antiSuperPunchActive
-            or antiSpoofedBulletsActive or remoteKillActive
+            or antiSpoofedBulletsActive or remoteKillActive or illegalHitsActive or aimlessHitsActive
         local weaponType = tonumber(data.weaponType) or 0
         local damage = tonumber(data.weaponDamage) or 0
         local flags = tonumber(data.damageFlags) or 0
@@ -21594,7 +21840,8 @@ end)
         end
         -- DevMode: every hit on another player with its raw payload, to read the signature of a
         -- menu we have not seen yet straight out of the player dev log.
-        local hitPlayerTarget = (DEV or remoteKillActive) and hitEntity ~= 0 and DoesEntityExist(hitEntity)
+        local hitPlayerTarget = (DEV or remoteKillActive or illegalHitsActive or aimlessHitsActive)
+            and hitEntity ~= 0 and DoesEntityExist(hitEntity)
             and IsPedAPlayer(hitEntity) and validPlayer(NetworkGetEntityOwner(hitEntity)) or nil
         if hitPlayerTarget == sender then hitPlayerTarget = nil end
         if DEV and hitPlayerTarget then
@@ -21609,6 +21856,16 @@ end)
             and remoteKillActive
             and serverLaneState.judgeRemoteKill(
                 sender, senderPed, hitPlayerTarget, hitEntity, weaponType, damage, parentGlobalId
+            )
+        then
+            return
+        end
+        if hitPlayerTarget and (damageType == 3 or damageType == 10) and not fists
+            and senderPed ~= 0 and DoesEntityExist(senderPed)
+            and (illegalHitsActive or aimlessHitsActive)
+            and serverLaneState.judgeIllegalHit(
+                sender, senderPed, hitPlayerTarget, hitEntity, weaponType, hitComponent,
+                data.willKill == true, illegalHitsActive, aimlessHitsActive
             )
         then
             return

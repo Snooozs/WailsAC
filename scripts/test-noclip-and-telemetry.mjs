@@ -53,9 +53,9 @@ assert.match(
 
 // ---- Idea 2: client-side wall-probe (V16) -------------------------------------------------------
 // Removed 2026-09-22: never verified against real GTA geometry and pulled before any customer
-// exposure. StartShapeTestCapsule/GetShapeTestResult, wallProbeRun and the V16 block no longer
-// exist in client.lua.
-assert.doesNotMatch(client, /StartShapeTestCapsule|GetShapeTestResult|wallProbeRun|V16/,
+// exposure. StartShapeTestCapsule, wallProbeRun and the V16 block no longer exist in client.lua
+// (GetShapeTestResult is back, but only for the AntiWallHits line-of-sight probe on a hit).
+assert.doesNotMatch(client, /StartShapeTestCapsule|wallProbeRun|V16/,
   "the geometry-aware wall-probe (V16) was removed and must not come back");
 
 // ---- Idea 3: vehicle NoClip ----------------------------------------------------------------------

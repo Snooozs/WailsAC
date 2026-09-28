@@ -2367,6 +2367,27 @@ deployed/getestet.
   dem Ban); die Vorfallliste wird per Referenz gehalten und erst beim Durchlauf gelesen, weil ein
   Blackhole die meisten Autos erst nach dem Ban-Aufruf desselben Scans meldet. Tests:
   `test-server-lanes.mjs`.
+- **Anti-Kill-Erweiterung (Stand 2026-09-28, von Claude; nach Regel Nr. 2 autorisiert, drei neue
+  Schalter, alle aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Server:
+  `serverLaneState.judgeIllegalHit` im `weaponDamageEvent`, nur Kugeltreffer auf einen anderen Spieler,
+  direkt nach `judgeRemoteKill`; jeder Treffer wird gecancelt, ein Server-`weapon`-Grant nimmt aus.
+  `AntiIllegalHits`: anderer Routing-Bucket oder über 600 m (2 in 30 s), Schütze tot (Health ≤ 100)
+  oder im Ragdoll (3 in 10 s, höchstens ein Strike pro Sekunde, damit eine gegen die Sync umsortierte
+  Salve beim Sterben nie allein reicht), unsichtbar ohne `appearance`-Grant (2 in 30 s), mehr als 25
+  Treffer pro Sekunde mit einer bekannten Handwaffe außer Schrotflinten und Minigun (2 Fenster in 10 s),
+  4 verschiedene Spieler tödlich getroffen in 3 s (sofort Ban). `AntiAimlessHits` (nur Handwaffen aus
+  `weaponRangeNames`, nur zu Fuß): `IsPlayerFreeAiming` false ab 10 m, Opfer mehr als 120° hinter der
+  Ped-Blickrichtung ab 5 m, stabile Kamera mehr als 45° über/unter dem Opfer ab 10 m (Pitch mit dem
+  90°-Versatz aus AntiTelemetrySpoof, `killCamera` zeichnet dafür auch den Pitch auf), je 3 in 20 s;
+  17 von 20 Treffern ab 20 m am Kopf (`hitComponent` 20, nie auf ein Opfer im Fahrzeug, 5 min Fenster)
+  -> Ban. Client im `CEventNetworkEntityDamage`-Zweig, nach den bestehenden Bullet-/Fuß-Filtern:
+  `AntiAimlessHits` wenn weder Free-Aim noch Lock-on (`IsPlayerTargettingAnything`, das der Server
+  nicht sieht) noch Aim-Cam noch Schuss; `AntiWallHits` wenn Map-Kollision (Flag 1) jede Linie von Kopf
+  und Mündung zu Kopf, Brust und Becken des Opfers blockiert (je 3 in 10/20 s). `AntiIllegalHits` im
+  `CEventGunShot`-Zweig: Schuss dieses Peds mit `WEAPON_UNARMED` zu Fuß (3 in 10 s).
+  `StartExpensiveSynchronousShapeTestLosProbe`/`GetShapeTestResult` sind dafür wieder gepinnt; der
+  V16-Pin in `test-noclip-and-telemetry.mjs` verbietet nur noch `StartShapeTestCapsule`. Tests:
+  `test-server-lanes.mjs` (echte Lua-VM), `test-legacy-detection-coverage.mjs`.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden
