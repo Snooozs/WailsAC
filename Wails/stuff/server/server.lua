@@ -380,6 +380,10 @@ local WailsSessionSecurityPrivate = {
     },
     installedPersistentStates = {},
     deadPlayersByAttacker = {},
+    -- Victim restore (reviveRecentVictims): a short trusted-state history per player and the places
+    -- and players each player hit with a cheat in the last minute.
+    victimHistory = {},
+    cheatIncidents = {},
     installedEntityIntents = {},
     installedServerEventIntents = {},
     autoClientLoaderBootstraps = {},
@@ -9674,6 +9678,8 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.runtimeParity[src] = nil
     WailsSessionSecurityPrivate.installedPersistentStates[src] = nil
     WailsSessionSecurityPrivate.deadPlayersByAttacker[src] = nil
+    WailsSessionSecurityPrivate.victimHistory[src] = nil
+    WailsSessionSecurityPrivate.cheatIncidents[src] = nil
     for attacker, victims in pairs(WailsSessionSecurityPrivate.deadPlayersByAttacker) do
         if type(victims) == 'table' then
             for index = #victims, 1, -1 do
@@ -9747,24 +9753,207 @@ end)
 -- Detection reports from clients / bans
 -- ---------------------------------------------------------------------------
 
-function WailsSessionSecurityPrivate.reviveRecentVictims(attacker)
-    local victims = WailsSessionSecurityPrivate.deadPlayersByAttacker[attacker]
-    WailsSessionSecurityPrivate.deadPlayersByAttacker[attacker] = nil
-    if type(victims) ~= 'table' then return end
+-- Victim restore. When a player is banned, everyone that player hurt in the last minute is put back:
+-- revived if dead, healed to the health they had before, and returned to where they stood if a hit
+-- threw them away. Victims are the players they hit (damage events, weapon kills, attached objects)
+-- and every player near a place they used a cheat vehicle. Only a player who was actually hurt is
+-- touched: dead, lost health or ragdolled after the incident. A bystander who just walked on is
+-- left alone. Runs a moment after the ban and once more later, because a thrown car can still land
+-- after the ban and a framework revive takes a moment.
+WailsSessionSecurityPrivate.victimRestore = {
+    historyMs = 20000, historyLimit = 90, incidentMs = 60000, incidentLimit = 32, deadVictimSeconds = 300,
+    nearRadius = 60.0, displacedMeters = 3.0, healthSlack = 5, baselineLeadMs = 500,
+    passesMs = { 1500, 5000 }, grantMs = 5000,
+}
+
+-- Sampled from the 250ms lane for every player.
+function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now)
+    local cfg = WailsSessionSecurityPrivate.victimRestore
+    local healthOk, health = pcall(GetEntityHealth, ped)
+    local posOk, pos = pcall(GetEntityCoords, ped)
+    if not healthOk or type(health) ~= 'number' or not posOk or not pos then return end
+    local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+    local ragdollOk, ragdoll = pcall(IsPedRagdoll, ped)
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+    local history = WailsSessionSecurityPrivate.victimHistory[src]
+    if type(history) ~= 'table' or history.epoch ~= epoch then
+        history = { epoch = epoch, samples = {} }
+        WailsSessionSecurityPrivate.victimHistory[src] = history
+    end
+    local samples = history.samples
+    samples[#samples + 1] = {
+        at = now, pos = pos, health = health, ped = ped,
+        onFoot = vehicleOk and vehicle == 0,
+        ragdoll = ragdollOk and (ragdoll == true or ragdoll == 1),
+    }
+    while #samples > cfg.historyLimit
+        or (samples[1] and WailsSessionSecurityPrivate.timerElapsed(now, samples[1].at) > cfg.historyMs)
+    do
+        table.remove(samples, 1)
+    end
+end
+
+function WailsSessionSecurityPrivate.recordCheatIncident(attacker, position, victim)
+    attacker = tonumber(attacker)
+    if not attacker then return end
+    local cfg = WailsSessionSecurityPrivate.victimRestore
+    local list = WailsSessionSecurityPrivate.cheatIncidents[attacker]
+    if type(list) ~= 'table' then
+        list = {}
+        WailsSessionSecurityPrivate.cheatIncidents[attacker] = list
+    end
+    if #list >= cfg.incidentLimit then table.remove(list, 1) end
+    list[#list + 1] = { at = GetGameTimer(), pos = position, victim = tonumber(victim) }
+end
+
+function WailsSessionSecurityPrivate.entityPosition(entity)
+    local ok, pos = pcall(GetEntityCoords, entity)
+    return ok and pos or nil
+end
+
+function WailsSessionSecurityPrivate.fireFrameworkRevive(target)
     local reviveEvent = WailsSessionSecurityPrivate.legacyDetectionPolicy.ClientReviveEvent
     if type(reviveEvent) ~= 'string' or reviveEvent == '' then
         reviveEvent = 'esx_ambulancejob:revive'
     end
-    if #reviveEvent > 160 or reviveEvent:find('[%z\r\n]') then return end
-    local now = os.time()
-    for index = 1, #victims do
-        local entry = victims[index]
-        if type(entry) == 'table' and type(entry.target) == 'number'
-            and GetPlayerName(entry.target) ~= nil and type(entry.at) == 'number'
-            and now - entry.at >= 0 and now - entry.at <= 300
-        then
-            TriggerClientEvent(reviveEvent, entry.target)
+    if #reviveEvent > 160 or reviveEvent:find('[%z\r\n]') then return false end
+    TriggerClientEvent(reviveEvent, target)
+    return true
+end
+
+-- One victim, one pass. incidentAt is the first time the attacker reached this victim; named means
+-- the attacker hit this player directly rather than only near them.
+function WailsSessionSecurityPrivate.restoreVictim(victim, incidentAt, attacker, named)
+    local P = WailsSessionSecurityPrivate
+    local cfg = P.victimRestore
+    if GetPlayerName(victim) == nil or banInProgress[victim] then return end
+    local history = P.victimHistory[victim]
+    local samples = type(history) == 'table' and history.epoch == P.connectionEpochs[victim] and history.samples or {}
+    local baseline, ragdolled = nil, false
+    for _, sample in ipairs(samples) do
+        if P.timerDelta(sample.at, incidentAt) <= -cfg.baselineLeadMs then
+            baseline = sample
+        elseif sample.ragdoll then
+            ragdolled = true
         end
+    end
+    -- A kill older than the history: nothing to measure against, but a player the attacker hit
+    -- directly and who is dead now is revived, as before this history existed.
+    if not baseline then
+        local healthOk, health = pcall(GetEntityHealth, GetPlayerPed(victim))
+        if named and healthOk and type(health) == 'number' and health <= 100 and P.fireFrameworkRevive(victim) then
+            P.reviveWitnesses[victim] = { at = GetGameTimer(), connectionEpoch = P.connectionEpochs[victim] }
+            logPlayerDev(victim, ('restored after the ban of %s: revived'):format(tostring(attacker)))
+        end
+        return
+    end
+    -- Dead before the attacker ever reached them: nothing of theirs to give back.
+    if baseline.health <= 100 then return end
+    local ped = GetPlayerPed(victim)
+    if not ped or ped == 0 or ped ~= baseline.ped then return end
+    local healthOk, health = pcall(GetEntityHealth, ped)
+    if not healthOk or type(health) ~= 'number' then return end
+    local dead = health <= 100
+    local hurt = health < baseline.health - cfg.healthSlack
+    if not dead and not hurt and not ragdolled then return end
+
+    P.grantPlayerAction(victim, 'movement', cfg.grantMs, { remainingUses = 8, resource = 'Wails' })
+    P.grantPlayerAction(victim, 'protection', cfg.grantMs, { remainingUses = 8, resource = 'Wails' })
+    local done = {}
+    if dead then
+        if P.fireFrameworkRevive(victim) then
+            -- Our own revive, so AntiSelfRevive must not read it as a menu one.
+            P.reviveWitnesses[victim] = { at = GetGameTimer(), connectionEpoch = P.connectionEpochs[victim] }
+            done[#done + 1] = 'revived'
+        end
+    elseif hurt and sendSecureControl(victim, 'victim_restore', { health = math.min(200, math.floor(baseline.health)) }) then
+        done[#done + 1] = ('health %d -> %d'):format(math.floor(health), math.floor(baseline.health))
+    end
+    local posOk, pos = pcall(GetEntityCoords, ped)
+    local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+    if baseline.onFoot and posOk and pos and vehicleOk and vehicle == 0
+        and #(pos - baseline.pos) >= cfg.displacedMeters
+    then
+        pcall(ClearPedTasksImmediately, ped)
+        pcall(SetEntityCoords, ped, baseline.pos.x, baseline.pos.y, baseline.pos.z, false, false, false, false)
+        done[#done + 1] = ('moved back %.0fm'):format(#(pos - baseline.pos))
+    end
+    if #done > 0 then
+        logPlayerDev(victim, ('restored after the ban of %s: %s'):format(tostring(attacker), table.concat(done, ', ')))
+    end
+end
+
+-- Who the attacker reached, and when first: named victims, and every player whose own history puts
+-- them within nearRadius of an incident place at that moment (not where they are now: a thrown
+-- car can carry them far off).
+function WailsSessionSecurityPrivate.collectCheatVictims(attacker, incidentList, deadList, now)
+    local P = WailsSessionSecurityPrivate
+    local cfg = P.victimRestore
+    local incidents = {}
+    for _, incident in ipairs(incidentList) do
+        if type(incident) == 'table' and P.timerElapsed(now, incident.at) <= cfg.incidentMs then
+            incidents[#incidents + 1] = incident
+        end
+    end
+    -- Weapon kills are recorded in os.time seconds (see weaponDamageEvent).
+    local wallNow = os.time()
+    for _, entry in ipairs(deadList) do
+        if type(entry) == 'table' and type(entry.target) == 'number' and type(entry.at) == 'number'
+            and wallNow - entry.at >= 0 and wallNow - entry.at <= cfg.deadVictimSeconds
+        then
+            incidents[#incidents + 1] = { at = now - (wallNow - entry.at) * 1000, victim = entry.target }
+        end
+    end
+    local firstAt, named = {}, {}
+    local function reached(victim, at)
+        if victim and victim ~= attacker and (firstAt[victim] == nil or P.timerDelta(at, firstAt[victim]) < 0) then
+            firstAt[victim] = at
+        end
+    end
+    for _, incident in ipairs(incidents) do
+        reached(incident.victim, incident.at)
+        if incident.victim and incident.victim ~= attacker then named[incident.victim] = true end
+        if incident.pos then
+            for src, history in pairs(P.victimHistory) do
+                local closest, gap = nil, math.huge
+                for _, sample in ipairs(type(history) == 'table' and history.samples or {}) do
+                    local distance = math.abs(P.timerDelta(sample.at, incident.at))
+                    if distance < gap then closest, gap = sample, distance end
+                end
+                if closest and gap <= 1000 and #(closest.pos - incident.pos) <= cfg.nearRadius then
+                    reached(src, incident.at)
+                end
+            end
+        end
+    end
+    return firstAt, named
+end
+
+-- Called when the ban pipeline accepts a player. The incident lists are held by reference and read
+-- at each pass: a black hole records one incident per car in the scan that bans, most of them after
+-- the ban call, and the thrown cars keep landing for a moment.
+function WailsSessionSecurityPrivate.reviveRecentVictims(attacker)
+    local P = WailsSessionSecurityPrivate
+    local incidentList = P.cheatIncidents[attacker]
+    if type(incidentList) ~= 'table' then
+        incidentList = {}
+        P.cheatIncidents[attacker] = incidentList
+    end
+    local deadList = P.deadPlayersByAttacker[attacker]
+    P.deadPlayersByAttacker[attacker] = nil
+    if type(deadList) ~= 'table' then deadList = {} end
+    for _, delay in ipairs(P.victimRestore.passesMs) do
+        Citizen.SetTimeout(delay, function()
+            local collectOk, firstAt, named = pcall(P.collectCheatVictims, attacker, incidentList, deadList, GetGameTimer())
+            if not collectOk then
+                logDev('victim collection failed: ' .. tostring(firstAt))
+                return
+            end
+            for victim, at in pairs(firstAt) do
+                local restoreOk, restoreError = pcall(P.restoreVictim, victim, at, attacker, named[victim] == true)
+                if not restoreOk then logDev('victim restore failed: ' .. tostring(restoreError)) end
+            end
+        end)
     end
 end
 
@@ -19728,6 +19917,7 @@ end)
                     end
                     local ped = src and GetPlayerPed(src) or 0
                     if src and ped and ped ~= 0 and DoesEntityExist(ped) then
+                        pcall(WailsSessionSecurityPrivate.recordVictimHistory, src, ped, now)
                         local heldWeaponActive = activeFor(src, 'AntiWeaponSpawner', now)
                         local weaponSpoofActive = activeFor(src, 'AntiWeaponSpoof', now)
                         if heldWeaponActive or weaponSpoofActive or activeFor(src, 'AntiSpoofedBullets', now) then
@@ -21300,6 +21490,13 @@ end)
         local senderPed = GetPlayerPed(sender)
         local hitEntity = type(data.hitGlobalId) == 'number'
             and data.hitGlobalId ~= 0 and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
+        -- Victim restore: a player this sender hit is put back if the sender is banned soon after.
+        if hitEntity ~= 0 and DoesEntityExist(hitEntity) and IsPedAPlayer(hitEntity) then
+            local hitOwner = validPlayer(NetworkGetEntityOwner(hitEntity))
+            if hitOwner and hitOwner ~= sender then
+                WailsSessionSecurityPrivate.recordCheatIncident(sender, nil, hitOwner)
+            end
+        end
         if data.willKill == true and hitEntity ~= 0 and DoesEntityExist(hitEntity)
             and IsPedAPlayer(hitEntity)
         then
@@ -21819,6 +22016,7 @@ end)
                                     and WailsSessionSecurityPrivate.hasActionGrant(owner, 'entity') ~= true
                                 then
                                     struck[vehicle] = true
+                                    WailsSessionSecurityPrivate.recordCheatIncident(owner, coords, victim)
                                     pcall(DeleteEntity, vehicle)
                                     local confirmed, count = strikeState(
                                         foreignEntityEventStrikes, owner, 'remote-vehicle',
@@ -21995,6 +22193,8 @@ end)
                 struck[vehicle] = now + lane.telekinesisRestoreMs[#lane.telekinesisRestoreMs] + 1000
                 local launch = sample.kind == 'launch'
                 local anchor = sample.anchor
+                WailsSessionSecurityPrivate.recordCheatIncident(owner, sample.pos)
+                if sample.prev then WailsSessionSecurityPrivate.recordCheatIncident(owner, sample.prev) end
                 serverLaneState.restoreVehicle(
                     vehicle,
                     anchor and anchor.pos or (launch and sample.prev or sample.dragFrom),
@@ -22086,6 +22286,7 @@ end)
                         lane.attachStruck[creator] = struck
                     end
                     struck.entities[#struck.entities + 1] = entity
+                    P.recordCheatIncident(creator, nil, victim)
                     local vehicle = record.entityType == 2
                     logPlayerDev(creator, ('attached entity type=%d model=%.0f to player %d %d/%d'):format(
                         record.entityType, record.model, victim, #struck.entities, lane.attachStrikes
@@ -22303,6 +22504,7 @@ end)
                     and vehicleRemainsAttributedToPlayer(vehicle, sender)
                 then
                     CancelEvent()
+                    WailsSessionSecurityPrivate.recordCheatIncident(sender, WailsSessionSecurityPrivate.entityPosition(vehicle))
                     pcall(DeleteEntity, vehicle)
                     return ban(sender, 'AntiThrowVehicles', (
                         'Vehicle was created empty and already moving at %.2fm/s'
@@ -22564,6 +22766,7 @@ end)
                             and vehicleRemainsAttributedToPlayer(entity, sender)
                             and not vehicleHasAnyOccupant(entity)
                         then
+                            WailsSessionSecurityPrivate.recordCheatIncident(sender, WailsSessionSecurityPrivate.entityPosition(entity))
                             DeleteEntity(entity)
                             ban(sender, 'AntiThrowVehicles', (
                                 'Empty attributed vehicle repeatedly accelerated %.2fm/s -> %.2fm/s'

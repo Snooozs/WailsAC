@@ -771,7 +771,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'RegisterResourceAsEventHandler', 'RegisterNuiCallbackType', 'SendNuiMessage',
     'DuplicateFunctionReference', 'DeleteFunctionReference',
     'GetVehiclePedIsIn', 'NetworkGetEntityIsNetworked', 'NetworkGetEntityOwner', 'GetEntityModel', 'GetResourceState',
-    'ClearPedTasksImmediately',
+    'ClearPedTasksImmediately', 'SetEntityHealth',
     'GetVehicleCauseOfDestruction', 'SetWeaponDamageModifier',
     'SetRandomEventFlag', 'DisableVehicleDistantlights', 'SetPedPopulationBudget',
     'SetVehiclePopulationBudget', 'EnableDispatchService', 'SetRandomBoats',
@@ -11072,6 +11072,35 @@ do
             else
                 Trusted.Citizen.Wait(400)
             end
+        end
+    end)
+end
+
+-- Victim restore: the server puts back the health a banned cheater took from this player (server.lua
+-- reviveRecentVictims). Teleport and revive happen server-side; SetEntityHealth has no server RPC.
+-- Same shape as the hologram: the handler runs outside a registered thread and only stores the
+-- value, the thread applies it with the literal pinned call the native-exec guard requires.
+do
+    local V = { pendingHealth = nil }
+    secureControlHandlers.victim_restore = function(data)
+        local health = data.health
+        if Trusted.type(health) ~= 'number' or health ~= Trusted.math.floor(health) or health < 101 or health > 200 then
+            return false, 'invalid_health'
+        end
+        V.pendingHealth = health
+        return true
+    end
+    threadRuntime.create(function()
+        while true do
+            if V.pendingHealth then
+                local health = V.pendingHealth
+                V.pendingHealth = nil
+                local ped = privatePinnedNative('PlayerPedId')()
+                if Trusted.type(privatePinnedNative('SetEntityHealth')) == 'function' then
+                    privatePinnedNative('SetEntityHealth')(ped, health)
+                end
+            end
+            Trusted.Citizen.Wait(250)
         end
     end)
 end

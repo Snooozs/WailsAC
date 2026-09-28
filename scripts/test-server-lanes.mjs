@@ -40,6 +40,7 @@ const ramScan = between("    function serverLaneState.scanRemoteVehicleControl(n
 const telekinesisScan = between("    function serverLaneState.recordExplosion(data)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.telekinesisScanMs)", "telekinesis scan");
 const selfReviveLanes = between("    -- AntiTaskSpam. Counts changes of the replicated script task command", "    -- END AntiSelfRevive", "task spam and self revive");
 const reviveWitnessGate = between("WailsSessionSecurityPrivate.reviveWitnesses = {}", "function WailsSessionSecurityPrivate.consumeClientHealthRefillWitness(target)", "revive witness gate");
+const victimRestoreBlock = between("WailsSessionSecurityPrivate.victimRestore = {", "-- Evidence is best-effort and never delays a ban indefinitely.", "victim restore");
 const creatorArbitration = between("WailsSessionSecurityPrivate.entityCreatorLimits = {", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "creator arbitration");
 const attachScan = between("    function serverLaneState.scanAttachedToPlayers(now)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.attachScanMs)", "attach scan");
 const sprintWitness = between("WailsSessionSecurityPrivate.clientSprintWitnesses = {}", "-- Single-use. Consuming outside the TTL", "sprint witness");
@@ -244,6 +245,20 @@ WailsSessionSecurityPrivate.clientHealthRefillWitnessWindowMs = 60000
 WailsSessionSecurityPrivate.clientHealthRefillWitnessTtlMs = 8000
 ${reviveWitnessGate}
 ${selfReviveLanes}
+banInProgress, clientEvents, controls, actionGrants, clearedTasks = {}, {}, {}, {}, {}
+function TriggerClientEvent(name, target) clientEvents[#clientEvents + 1] = name .. '>' .. tostring(target) end
+function sendSecureControl(target, kind, payload)
+    controls[#controls + 1] = { target = target, kind = kind, payload = payload }
+    return true
+end
+function WailsSessionSecurityPrivate.grantPlayerAction(target, action)
+    actionGrants[#actionGrants + 1] = action .. '>' .. tostring(target)
+    return true
+end
+function ClearPedTasksImmediately(ped) clearedTasks[#clearedTasks + 1] = ped end
+WailsSessionSecurityPrivate.cheatIncidents, WailsSessionSecurityPrivate.victimHistory = {}, {}
+WailsSessionSecurityPrivate.deadPlayersByAttacker = {}
+${victimRestoreBlock}
 ${attachScan}
 function reportAndBanPlayer(src, detection, reason) bans[#bans + 1] = { src = src, detection = detection, reason = reason } end
 function WailsSessionSecurityPrivate.hasGameplayBypass(src, detection) return bypass[detection] == true end
@@ -1955,6 +1970,138 @@ dieAndRevive()
 enabledSet.AntiSelfRevive = false
 settle()
 check('switch off never judges', #bans, 0)
+
+-- ---- Victim restore: everyone a banned cheater hurt goes back to how they were ----
+local function victimWorld()
+    reset()
+    restored, rotated, timers = {}, {}, {}
+    clientEvents, controls, actionGrants, clearedTasks = {}, {}, {}, {}
+    banInProgress = {}
+    WailsSessionSecurityPrivate.victimHistory = {}
+    WailsSessionSecurityPrivate.cheatIncidents = {}
+    WailsSessionSecurityPrivate.deadPlayersByAttacker = {}
+    WailsSessionSecurityPrivate.reviveWitnesses = {}
+    player(1, 101, { pos = vec(0, 0, 0) })
+    player(2, 102, { pos = vec(40, 0, 0), health = 200 })
+    player(3, 103, { pos = vec(300, 0, 0), health = 200 })
+end
+local function tick(ms)
+    clock = clock + (ms or 250)
+    for src, p in pairs(players) do WailsSessionSecurityPrivate.recordVictimHistory(src, p.ped, clock) end
+end
+local function settle(ms) clock = clock + (ms or 1500) runTimers() end
+local function sentHealth(target)
+    for _, c in ipairs(controls) do
+        if c.target == target and c.kind == 'victim_restore' then return c.payload.health end
+    end
+    return nil
+end
+local function has(list, value) for _, v in ipairs(list) do if v == value then return true end end return false end
+
+victimWorld()
+for _ = 1, 8 do tick() end
+WailsSessionSecurityPrivate.recordCheatIncident(1, vec(38, 0, 0))
+tick()
+entities[102].pos, entities[102].health, entities[102].ragdoll = vec(85, 10, 4), 140, true
+tick() tick()
+WailsSessionSecurityPrivate.reviveRecentVictims(1)
+settle()
+check('hulk/black hole victim: health given back', sentHealth(2), 200)
+check('and thrown back to where they stood', at(102, 40, 0, 0), true)
+check('the ragdoll is ended first', has(clearedTasks, 102), true)
+check('movement and protection are granted for the reset', has(actionGrants, 'movement>2') and has(actionGrants, 'protection>2'), true)
+check('a player far away is untouched', sentHealth(3), nil)
+
+victimWorld()
+for _ = 1, 8 do tick() end
+WailsSessionSecurityPrivate.recordCheatIncident(1, vec(38, 0, 0))
+tick()
+entities[102].health, entities[102].ragdoll = 0, true
+tick() tick()
+WailsSessionSecurityPrivate.reviveRecentVictims(1)
+settle()
+check('a victim killed by the cheat car is revived through the framework', has(clientEvents, 'esx_ambulancejob:revive>2'), true)
+check('and the revive carries a witness so AntiSelfRevive leaves it alone', WailsSessionSecurityPrivate.reviveWitnesses[2] ~= nil, true)
+
+victimWorld()
+for _ = 1, 8 do tick() end
+WailsSessionSecurityPrivate.recordCheatIncident(1, vec(38, 0, 0))
+tick()
+entities[102].pos = vec(46, 0, 0)
+tick() tick()
+WailsSessionSecurityPrivate.reviveRecentVictims(1)
+settle()
+check('a bystander who only walked on is never moved', #restored + #controls + #clientEvents, 0)
+
+victimWorld()
+for _ = 1, 8 do tick() end
+WailsSessionSecurityPrivate.recordCheatIncident(1, nil, 3)
+tick()
+entities[103].health = 120
+tick() tick()
+WailsSessionSecurityPrivate.reviveRecentVictims(1)
+settle()
+check('a player hit directly far away is healed', sentHealth(3), 200)
+
+victimWorld()
+WailsSessionSecurityPrivate.deadPlayersByAttacker[1] = { { at = NOW_S - 100, target = 3 } }
+entities[103].health = 0
+tick()
+WailsSessionSecurityPrivate.reviveRecentVictims(1)
+settle()
+check('a weapon kill older than the history is still revived', has(clientEvents, 'esx_ambulancejob:revive>3'), true)
+
+victimWorld()
+entities[102].health = 0
+for _ = 1, 8 do tick() end
+WailsSessionSecurityPrivate.recordCheatIncident(1, vec(38, 0, 0))
+tick() tick()
+WailsSessionSecurityPrivate.reviveRecentVictims(1)
+settle()
+check('a player already dead before the cheat is not revived', #clientEvents, 0)
+
+victimWorld()
+for _ = 1, 8 do tick() end
+WailsSessionSecurityPrivate.reviveRecentVictims(1)
+WailsSessionSecurityPrivate.recordCheatIncident(1, vec(38, 0, 0))
+tick()
+entities[102].health, entities[102].ragdoll = 150, true
+tick()
+settle()
+check('a black hole car recorded after the ban call still counts', sentHealth(2), 200)
+
+victimWorld()
+entities[102].vehicle = 900
+for _ = 1, 8 do tick() end
+WailsSessionSecurityPrivate.recordCheatIncident(1, vec(38, 0, 0))
+tick()
+entities[102].pos, entities[102].health = vec(90, 0, 0), 150
+tick()
+WailsSessionSecurityPrivate.reviveRecentVictims(1)
+settle()
+check('a victim in a vehicle is healed', sentHealth(2), 200)
+check('but never pulled out of it', #restored, 0)
+
+victimWorld()
+for _ = 1, 8 do tick() end
+WailsSessionSecurityPrivate.recordCheatIncident(1, vec(2, 0, 0))
+tick()
+entities[101].health = 120
+tick()
+WailsSessionSecurityPrivate.reviveRecentVictims(1)
+settle()
+check('the banned player is never restored', sentHealth(1), nil)
+
+victimWorld()
+for _ = 1, 8 do tick() end
+WailsSessionSecurityPrivate.recordCheatIncident(1, vec(38, 0, 0))
+tick()
+entities[102].health = 140
+tick()
+banInProgress[2] = true
+WailsSessionSecurityPrivate.reviveRecentVictims(1)
+settle()
+check('a victim who is being banned themselves is left alone', sentHealth(2), nil)
 
 -- ---- AntiBlinkTeleport: out and back within the window, sampled every 250ms ----
 local A, B = vec(1000, 1000, 30), vec(1600, 1000, 30)

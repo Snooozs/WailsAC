@@ -2335,6 +2335,25 @@ deployed/getestet.
     Witness (`ProvenanceCheckedObservationNatives`). Neuer Ped (Charakterwechsel) und Reconnect vor dem
     Urteil zählen nie. Fenstervergleich vorzeichenbehaftet über `timerDelta`: `timerElapsed` klemmt
     negative Spannen auf 0 und hätte jeden alten Witness durchgelassen.
+- **Opfer-Wiederherstellung nach einem Ban (Stand 2026-09-28, von Claude; Owner-Auftrag; kein
+  Detection-Feature, sondern Ban-Pipeline-Side-Effect wie das Hologramm, kein Schalter; nie auf einem
+  FXServer gelaufen).** `reviveRecentVictims(attacker)` (aus `reportAndBanPlayer`) setzt jeden Spieler
+  zurück, den der Gebannte in der letzten Minute verletzt hat: tot -> Framework-Revive über
+  `ClientReviveEvent` (Default `esx_ambulancejob:revive`, QBCore-Server tragen `hospital:client:Revive`
+  ein) plus Eintrag in `reviveWitnesses`, damit `AntiSelfRevive` den eigenen Revive nicht wertet;
+  verletzt -> `victim_restore` (S2C, ein registrierter Thread in `client.lua` setzt `SetEntityHealth`,
+  weil es dafür kein Server-RPC gibt); weggeschleudert (≥ 3 m, vorher und jetzt zu Fuß) ->
+  `ClearPedTasksImmediately` + `SetEntityCoords` serverseitig, vorher `movement`/`protection`-Grant.
+  Opfer: direkt getroffene Spieler (jeder `weaponDamageEvent` auf einen Spieler, Attach, Ram-Lane,
+  alte `deadPlayersByAttacker`-Kills) und jeder, der laut **eigener Historie zum Vorfallzeitpunkt**
+  ≤ 60 m von einem Vorfallort stand (Telekinese-, Ram- und Throw-Autos). Angefasst wird nur, wer
+  danach tot war, Health verloren hat oder ragdollte; ein weitergelaufener Unbeteiligter nie.
+  Ausgangszustand ist das letzte Historien-Sample ≥ 0,5 s vor dem Vorfall (`victimHistory`, 250 ms,
+  20 s). Wer schon vor dem Vorfall tot war, bleibt tot; ein namentlich getroffenes, jetzt totes Opfer
+  ohne Historie (Kill > 20 s alt) wird wie früher wiederbelebt. Zwei Durchläufe (1,5 s und 5 s nach
+  dem Ban); die Vorfallliste wird per Referenz gehalten und erst beim Durchlauf gelesen, weil ein
+  Blackhole die meisten Autos erst nach dem Ban-Aufruf desselben Scans meldet. Tests:
+  `test-server-lanes.mjs`.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden
