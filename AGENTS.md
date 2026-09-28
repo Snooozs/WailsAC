@@ -2304,6 +2304,37 @@ deployed/getestet.
   bzw. Zug-Fahrzeug ≥ 10 m/s ≤ 20 m daneben (ein leeres zählt bewusst nicht, sonst entschuldigen sich
   die Blackhole-Autos gegenseitig). Restrisiko: Lag-Spike beim Rollen den Berg runter, Spawn-Überlappung
   ohne Fahrer daneben. Tests: `test-server-lanes.mjs`.
+- **phantom „Lag Players“ und beide „Revive“ (Stand 2026-09-28, von Claude; nach Regel Nr. 2
+  autorisiert; zwei neue Schalter, aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).**
+  - **Framework-Revive (`AntiCodeInjection`, kein neuer Schalter):** Die Menüs injizieren
+    `TriggerEvent('esx_ambulancejob:revive')` in `es_extended` oder das Ambulance-Script. Der Empfänger
+    vertraut einem lokalen Event einer instrumentierten Resource, der Handler belebt dann aus der echten
+    Datei mit gültigem Witness; nur der Stack des **Senders** verrät es. `shared.lua` schickt deshalb jeden
+    lokalen `TriggerEvent` durch `provenance.check` (nach den Pass-throughs für `__cfx_export_` und
+    `IgnoredEvents`, `allowRuntimeCaller`), auch im `monitor`-Guard. Ein Fund geht über
+    `ReportInstalledInjection('TriggerEvent', eventName, finding)`; der Export antwortet `true` nur bei
+    eingeschaltetem `AntiCodeInjection`, und nur dann wird das Event verworfen. Ein ausgeschalteter
+    Server verliert also nie ein Event an diese Prüfung. Meldung gedrosselt pro Event und Fund (5 s),
+    Prüfung und Block-Entscheidung pro Aufruf.
+  - **`AntiTaskSpam`** (Server, 250-ms-Takt): „Lag Players“ startet alle 10 ms ein Scenario und löscht
+    es. Gezählt werden Wechsel des replizierten `GetPedScriptTaskCommand`, jede Art, nicht nur
+    Scenarios; 16 in 10 s -> Ban. Ein Wechsel alle 700 ms (Emotes von Hand) bleibt darunter. Ein neuer
+    Ped startet die Zählung neu. Offen: wie oft der Server den Task-Stand eines eingefrorenen Peds
+    wirklich bekommt; bei seltener Sync bleibt die Lane stumm.
+  - **`AntiSelfRevive`** (Server, 1-s-Judge): replizierte Health ≥ 2 s ≤ 100, dann > 100, und 3 s später
+    (ein Witness kann nach dem Health-Update ankommen) gibt es keinen Grund: kein
+    `ResurrectPed`/`ReviveInjuredPed`/`NetworkResurrectLocalPlayer`-Witness aus einer instrumentierten
+    Resource im Fenster −15 s…+3 s (`P.reviveWitnesses`, gelesen, nie verbraucht; `SetEntityHealth`
+    zählt bewusst nicht, jedes Heil-Item ruft es), kein txAdmin-Heal (`txAdmin:events:healedPlayer`/
+    `playerHealed`, nur mit `GetInvokingResource() == 'monitor'`, `-1` = alle), kein Server-
+    `protection`-Grant -> Ban. **Gate:** geurteilt wird nur, wenn der Server in den letzten 7 Tagen
+    überhaupt einen Witness-Resurrect gezeigt hat (Resource-KVP `wails:revive:witnessedAt`, höchstens
+    stündlich geschrieben). Ein Server mit escrowtem Ambulance-Script (wasabi, ak47) liefert nie einen
+    Witness und wird deshalb nie beurteilt; wechselt ein Server dorthin, urteilt die Lane noch bis zu
+    7 Tage weiter. Ein Menü-Revive aus injiziertem Code in einer instrumentierten Resource prägt keinen
+    Witness (`ProvenanceCheckedObservationNatives`). Neuer Ped (Charakterwechsel) und Reconnect vor dem
+    Urteil zählen nie. Fenstervergleich vorzeichenbehaftet über `timerDelta`: `timerElapsed` klemmt
+    negative Spannen auf 0 und hätte jeden alten Witness durchgelassen.
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

@@ -1472,6 +1472,54 @@ else
         end
     end
 
+    -- AntiCodeInjection for local events. Menus revive through the framework by injecting
+    -- TriggerEvent('esx_ambulancejob:revive') into es_extended or the ambulance script; the receiver
+    -- trusts a local event from an instrumented resource, and the handler then revives from the
+    -- script's own file with a valid witness. Only the sender's stack tells injected code apart, so
+    -- every local trigger runs the full provenance walk. Wails answers true only while the detection
+    -- is on, and only then is the event dropped. The report is throttled per event and finding; the
+    -- walk and the block decision are per call.
+    local localTriggerDecisions = { at = {}, blocked = {}, count = 0 }
+    local function injectedLocalTriggerBlocked(eventName)
+        if not wailsRuntimeExportsReady or originalType(clientCallerProvenance) ~= 'function'
+            or originalType(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
+        then
+            return false
+        end
+        local ok, finding = originalPcall(clientCallerProvenance, 'TriggerEvent', true)
+        if not ok or finding == nil then return false end
+        local key = eventName .. '\0' .. finding
+        local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+        local last = localTriggerDecisions.at[key]
+        if last and now >= last and now - last < 5000 then return localTriggerDecisions.blocked[key] == true end
+        if last == nil then
+            localTriggerDecisions.count = localTriggerDecisions.count + 1
+            if localTriggerDecisions.count > 256 then
+                localTriggerDecisions.at, localTriggerDecisions.blocked, localTriggerDecisions.count = {}, {}, 1
+            end
+        end
+        localTriggerDecisions.at[key] = now
+        local reportOk, accepted = originalPcall(function()
+            return originalExports.Wails:ReportInstalledInjection('TriggerEvent', eventName, finding)
+        end)
+        local blocked = reportOk and accepted == true
+        localTriggerDecisions.blocked[key] = blocked
+        return blocked
+    end
+
+    -- txAdmin's monitor only carries the guard block: its own events stay untouched, injected ones
+    -- (the menus' favourite target) go through the same walk.
+    if guardOnly and type(originalTriggerEvent) == 'function' then
+        TriggerEvent = function(eventName, ...)
+            if originalType(eventName) == 'string' and not isCfxLocalExportEvent(eventName)
+                and injectedLocalTriggerBlocked(eventName)
+            then
+                return nil
+            end
+            return originalTriggerEvent(eventName, ...)
+        end
+    end
+
     if not guardOnly and type(originalTriggerEvent) == 'function' then
         TriggerEvent = function(eventName, ...)
             if wailsRuntimeBootstrapPending() then
@@ -1482,6 +1530,7 @@ else
             if isCfxLocalExportEvent(eventName) or isIgnoredEvent(eventName) then
                 return originalTriggerEvent(eventName, ...)
             end
+            if injectedLocalTriggerBlocked(eventName) then return nil end
             -- A purely local event cannot enter a network-registered handler. Preserve ordinary
             -- framework initialization even when its source is an external manifest chunk; only
             -- local dispatch into a net-safe event needs managed-caller provenance.

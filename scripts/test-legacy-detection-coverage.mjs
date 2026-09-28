@@ -682,13 +682,13 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   const listStart = client.indexOf('Trusted.InstalledInjectionNativeNames = {');
   const injectionList = client.slice(listStart, client.indexOf('}', listStart));
   const injectionNames = [...injectionList.matchAll(/(\w+) = true/g)].map((match) => match[1]);
-  // shared.lua's guard list and client.lua's accepted names are the same set, bar the two server
-  // events (reported by the TriggerServerEvent wrappers) and SetPedMoveRateOverride (every frame,
+  // shared.lua's guard list and client.lua's accepted names are the same set, bar the three events
+  // (reported by the TriggerServerEvent/TriggerEvent wrappers) and SetPedMoveRateOverride (every frame,
   // reported from its throttled observation instead).
   const guardNames = [...sharedGuard.matchAll(/(\w+) = (?:0x[0-9A-Fa-f]+|false)/g)].map((match) => match[1]);
   assert.ok(guardNames.length > 90, 'guard list unexpectedly short');
   assert.deepEqual(
-    injectionNames.filter((name) => !['TriggerServerEvent', 'TriggerLatentServerEvent', 'SetPedMoveRateOverride'].includes(name)).sort(),
+    injectionNames.filter((name) => !['TriggerServerEvent', 'TriggerLatentServerEvent', 'TriggerEvent', 'SetPedMoveRateOverride'].includes(name)).sort(),
     [...guardNames].sort(),
     'shared.lua guards exactly the natives client.lua accepts reports for',
   );
@@ -906,6 +906,19 @@ assert.match(server, /AntiFrozenNoClip = \{ movement = true \}/);
   const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName, finding)")).slice(0, 1800);
   assert.match(exportBody, /#eventName < 1 or #eventName > 96/);
   assert.match(sharedLua, /if originalType\(caller\) ~= 'table' and reportInjectedServerEvent then\s*reportInjectedServerEvent\('TriggerServerEvent', eventName\)/);
+}
+// Injected TriggerEvent (framework revive): every local trigger runs the full walk, after the
+// Cfx export and owner-ignored pass-throughs, in instrumented resources and in txAdmin's monitor.
+// Dropped only when Wails answers true, i.e. while AntiCodeInjection is on.
+{
+  const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName, finding)")).slice(0, 3200);
+  assert.match(exportBody, /local localEvent = nativeName == 'TriggerEvent'/);
+  assert.match(exportBody, /\(serverEvent or localEvent\) and \(Trusted\.type\(eventName\) ~= 'string' or #eventName < 1 or #eventName > 96/);
+  assert.match(exportBody, /if localEvent then\s*return report\('AntiCodeInjection'/);
+  assert.match(sharedLua, /originalPcall\(clientCallerProvenance, 'TriggerEvent', true\)/);
+  assert.match(sharedLua, /local blocked = reportOk and accepted == true/);
+  assert.match(sharedLua, /if isCfxLocalExportEvent\(eventName\) or isIgnoredEvent\(eventName\) then\s*return originalTriggerEvent\(eventName, \.\.\.\)\s*end\s*if injectedLocalTriggerBlocked\(eventName\) then return nil end/);
+  assert.match(sharedLua, /if guardOnly and type\(originalTriggerEvent\) == 'function' then\s*TriggerEvent = function\(eventName, \.\.\.\)\s*if originalType\(eventName\) == 'string' and not isCfxLocalExportEvent\(eventName\)\s*and injectedLocalTriggerBlocked\(eventName\)/);
 }
 
 // A weapon handed over by injected code must not mint an attribution while AntiCodeInjection is on.

@@ -417,6 +417,7 @@ local WailsSessionSecurityPrivate = {
         AntiNoRagdoll = { appearance = true }, AntiVehiclePlateChanger = { appearance = true },
         AntiInvincible = { protection = true }, AntiOverrideHealthStats = { protection = true },
         AntiInfiniteRefill = { protection = true }, AntiNoCombatDamages = { protection = true },
+        AntiSelfRevive = { protection = true },
         AntiInfiniteStamina = { stamina = true }, AntiInputBox = { ui = true },
         AntiLuaMenu = { ui = true }, AntiVoiceExploits = { voice = true },
         AimBot = { camera = true }, SilentAim = { camera = true, weapon = true },
@@ -2103,6 +2104,37 @@ function WailsSessionSecurityPrivate.consumeClientAppearanceWitness(target)
     ))
     return true
 end
+-- AntiSelfRevive's gate. A revive script that is escrowed or otherwise not instrumented never
+-- leaves a witness, so on such a server every legitimate revive would look like a menu. The lane
+-- therefore only judges while this server has shown a witnessed resurrect within the last seven
+-- days, persisted so a restart does not reopen the window for cheaters. Written at most hourly.
+WailsSessionSecurityPrivate.reviveWitnesses = {}
+WailsSessionSecurityPrivate.reviveGate = {
+    kvp = 'wails:revive:witnessedAt', maxAgeSeconds = 7 * 86400, rewriteSeconds = 3600,
+    lastSeen = nil, loaded = false,
+}
+function WailsSessionSecurityPrivate.reviveGateLastSeen()
+    local gate = WailsSessionSecurityPrivate.reviveGate
+    if not gate.loaded then
+        gate.loaded = true
+        local ok, stored = pcall(GetResourceKvpInt, gate.kvp)
+        if ok and type(stored) == 'number' and stored > 0 then gate.lastSeen = stored end
+    end
+    return gate.lastSeen
+end
+function WailsSessionSecurityPrivate.noteRevivePathWitnessed()
+    local gate = WailsSessionSecurityPrivate.reviveGate
+    local now = os.time()
+    local last = WailsSessionSecurityPrivate.reviveGateLastSeen()
+    if last and now >= last and now - last < gate.rewriteSeconds then return end
+    gate.lastSeen = now
+    pcall(SetResourceKvpInt, gate.kvp, now)
+end
+function WailsSessionSecurityPrivate.reviveGateOpen()
+    local last = WailsSessionSecurityPrivate.reviveGateLastSeen()
+    local now = os.time()
+    return last ~= nil and now >= last and now - last <= WailsSessionSecurityPrivate.reviveGate.maxAgeSeconds
+end
 function WailsSessionSecurityPrivate.recordClientHealthRefillWitness(target, originResource, nativeName)
     if nativeName ~= 'SetEntityHealth' and nativeName ~= 'ResurrectPed'
         and nativeName ~= 'ReviveInjuredPed' and nativeName ~= 'NetworkResurrectLocalPlayer'
@@ -2112,6 +2144,14 @@ function WailsSessionSecurityPrivate.recordClientHealthRefillWitness(target, ori
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
     if epoch == nil then return false end
     local now = GetGameTimer()
+    -- AntiSelfRevive reads this without consuming it: a revive the player's own instrumented
+    -- scripts performed. Only an actual resurrect counts. SetEntityHealth cannot bring a dead ped
+    -- back, every heal item calls it, and counting it would let a heal shortly before death excuse
+    -- a menu revive and open the gate on servers whose revive script is escrowed.
+    if nativeName ~= 'SetEntityHealth' then
+        WailsSessionSecurityPrivate.reviveWitnesses[target] = { at = now, connectionEpoch = epoch }
+        WailsSessionSecurityPrivate.noteRevivePathWitnessed()
+    end
     local state = WailsSessionSecurityPrivate.clientHealthRefillWitnesses[target]
     if type(state) ~= 'table' or state.connectionEpoch ~= epoch
         or WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt)
@@ -17777,6 +17817,23 @@ end)
         telekinesisStruck = {},
         recentExplosions = {},
         recentExplosionNext = 1,
+        -- AntiTaskSpam (phantom "Lag Players"): a scenario started and cleared every 10ms floods
+        -- nearby clients with task updates. The replicated script task command, sampled every
+        -- 250ms, then flips on about every second sample; a player changing tasks by hand does not
+        -- come close to taskSpamChanges within taskSpamWindowMs.
+        taskSpamWindowMs = 10000,
+        taskSpamChanges = 16,
+        taskSpam = {},
+        -- AntiSelfRevive (menu "Revive"): replicated health goes from dead to alive while no
+        -- instrumented script resurrected the player, txAdmin did not heal them and no server grant
+        -- covers it. Judged reviveJudgeDelayMs later so a witness that arrives after the health
+        -- update still counts; a witness counts from reviveWitnessBeforeMs before the revive.
+        reviveDeadMinMs = 2000,
+        reviveJudgeDelayMs = 3000,
+        reviveWitnessBeforeMs = 15000,
+        revive = {},
+        txAdminHealAt = {},
+        txAdminHealAllAt = nil,
         -- AntiFrameworkSpawnAbuse: ESX's esx:spawnVehicle and QBCore's Spawn/CreateVehicle
         -- callbacks spawn at whatever coordinates the client sends.
         frameworkSpawnDistance = 150.0,
@@ -19260,6 +19317,114 @@ end)
     -- Sampled once per movement tick. Every lane has its own switch (off by default) and also
     -- honours the bypass groups and installer exceptions of the client detection it mirrors, so an
     -- admin exempted from AntiInvincible is not banned by its server-side twin.
+    -- AntiTaskSpam. Counts changes of the replicated script task command; any change counts, not only
+    -- scenarios, so a menu that toggles another task instead is caught the same way.
+    function serverLaneState.sampleTaskSpam(src, ped, now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        local commandOk, command = pcall(GetPedScriptTaskCommand, ped)
+        if not commandOk or type(command) ~= 'number' then return end
+        command = command % 4294967296
+        local epoch = P.connectionEpochs[src]
+        local state = lane.taskSpam[src]
+        if type(state) ~= 'table' or state.epoch ~= epoch or state.ped ~= ped then
+            lane.taskSpam[src] = { epoch = epoch, ped = ped, command = command, changes = {} }
+            return
+        end
+        if command == state.command then return end
+        state.command = command
+        local kept = {}
+        for _, at in ipairs(state.changes) do
+            if P.timerElapsed(now, at) < lane.taskSpamWindowMs then kept[#kept + 1] = at end
+        end
+        kept[#kept + 1] = now
+        state.changes = kept
+        if #kept >= lane.taskSpamChanges and not P.hasClientReportActionWindow(src, 'AntiTaskSpam') then
+            state.changes = {}
+            ban(src, 'AntiTaskSpam', ('Switched scripted tasks %d times in %ds'):format(
+                #kept, math.floor(lane.taskSpamWindowMs / 1000)
+            ))
+        end
+    end
+
+    -- AntiSelfRevive. Watched once a second from judgeReplicatedPlayerState; the verdict waits
+    -- reviveJudgeDelayMs for a witness still in flight.
+    function serverLaneState.observeRevive(src, ped, now, rawHealth)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        if type(rawHealth) ~= 'number' then return end
+        local epoch = P.connectionEpochs[src]
+        local state = lane.revive[src]
+        if type(state) ~= 'table' or state.epoch ~= epoch or state.ped ~= ped then
+            -- A new ped (character switch, model change) starts alive by construction: no baseline.
+            lane.revive[src] = { epoch = epoch, ped = ped, deadSince = rawHealth <= 100 and now or nil }
+            return
+        end
+        if rawHealth <= 100 then
+            state.deadSince = state.deadSince or now
+            return
+        end
+        local deadSince = state.deadSince
+        state.deadSince = nil
+        if deadSince == nil or P.timerElapsed(now, deadSince) < lane.reviveDeadMinMs then return end
+        Citizen.SetTimeout(lane.reviveJudgeDelayMs, function()
+            local judgeOk, judgeError = pcall(serverLaneState.judgeRevive, src, epoch, now, rawHealth)
+            if not judgeOk then logDev('revive judge failed: ' .. tostring(judgeError)) end
+        end)
+    end
+
+    function serverLaneState.judgeRevive(src, epoch, revivedAt, rawHealth)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        if P.connectionEpochs[src] ~= epoch or not activeFor(src, 'AntiSelfRevive') then return end
+        -- Signed: timerElapsed clamps a negative span to 0, which would let any old witness pass.
+        local function within(at)
+            if type(at) ~= 'number' then return false end
+            local after = P.timerDelta(at, revivedAt)
+            return after >= -lane.reviveWitnessBeforeMs and after <= lane.reviveJudgeDelayMs
+        end
+        local witness = P.reviveWitnesses[src]
+        if type(witness) == 'table' and witness.connectionEpoch == epoch and within(witness.at) then
+            logPlayerDev(src, 'revive excused: witnessed resurrect')
+            return
+        end
+        if within(lane.txAdminHealAt[src]) or within(lane.txAdminHealAllAt) then
+            logPlayerDev(src, 'revive excused: txAdmin heal')
+            return
+        end
+        if P.hasActionGrant(src, 'protection') == true or P.hasClientReportActionWindow(src, 'AntiSelfRevive') then
+            logPlayerDev(src, 'revive excused: server grant')
+            return
+        end
+        if not P.reviveGateOpen() then
+            logPlayerDev(src, 'revive not judged: this server has shown no witnessed resurrect in 7 days')
+            return
+        end
+        ban(src, 'AntiSelfRevive', ('Came back to life without any revive (health %d) from a script, txAdmin or the server'):format(
+            math.floor(rawHealth)
+        ))
+    end
+
+    -- txAdmin heals from its own server code and announces it for exactly this purpose (third-party
+    -- resources that keep their own revive state). Only its own announcements count.
+    function serverLaneState.recordTxAdminHeal(target)
+        if GetInvokingResource() ~= 'monitor' then return end
+        target = tonumber(target)
+        local now = GetGameTimer()
+        if target == -1 then
+            serverLaneState.txAdminHealAllAt = now
+        elseif target and target > 0 then
+            serverLaneState.txAdminHealAt[target] = now
+        end
+    end
+    AddEventHandler('txAdmin:events:healedPlayer', function(data)
+        if type(data) == 'table' then serverLaneState.recordTxAdminHeal(data.id) end
+    end)
+    AddEventHandler('txAdmin:events:playerHealed', function(data)
+        if type(data) == 'table' then serverLaneState.recordTxAdminHeal(data.target) end
+    end)
+    -- END AntiSelfRevive
+
     local function judgeReplicatedPlayerState(src, ped, now)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
@@ -19271,6 +19436,12 @@ end)
             return bypassed(src, detection, now) or P.hasClientReportActionWindow(src, detection)
         end
         local function truthy(ok, value) return ok and (value == true or value == 1) end
+
+        if healthOk and activeFor(src, 'AntiSelfRevive', now) then
+            serverLaneState.observeRevive(src, ped, now, rawHealth)
+        elseif lane.revive[src] then
+            lane.revive[src] = nil
+        end
 
         if activeFor(src, 'AntiReplicatedPlayerFlags', now) then
             local invincible = alive and truthy(pcall(GetPlayerInvincible, src)) and not exempt('AntiInvincible')
@@ -19628,6 +19799,12 @@ end)
                             if not blinkOk then logDev('blink sampler failed: ' .. tostring(blinkError)) end
                         elseif serverLaneState.blink[src] then
                             serverLaneState.blink[src] = nil
+                        end
+                        if activeFor(src, 'AntiTaskSpam', now) then
+                            local spamOk, spamError = pcall(serverLaneState.sampleTaskSpam, src, ped, now)
+                            if not spamOk then logDev('task spam sampler failed: ' .. tostring(spamError)) end
+                        elseif serverLaneState.taskSpam[src] then
+                            serverLaneState.taskSpam[src] = nil
                         end
                         if DEV then
                             local jackOk, jackError = pcall(serverLaneState.logRemoteJack, src, ped, now)

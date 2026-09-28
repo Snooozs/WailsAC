@@ -15384,7 +15384,7 @@ end)
         ShootSingleBulletBetweenCoordsIgnoreEntityNew = true, StartScriptFire = true,
         StartEntityFire = true, ApplyDamageToPed = true, GiveWeaponToPed = true,
         GiveDelayedWeaponToPed = true, NetworkExplodeVehicle = true, ExplodeVehicle = true,
-        ExplodePedHead = true, TriggerServerEvent = true, TriggerLatentServerEvent = true,
+        ExplodePedHead = true, TriggerServerEvent = true, TriggerLatentServerEvent = true, TriggerEvent = true,
         NetworkRequestControlOfEntity = true, AttachEntityToEntity = true, AttachEntityToEntityPhysically = true,
         ClearPedTasksImmediately = true, SetEntityVelocity = true, ApplyForceToEntity = true,
         SetVehicleForwardSpeed = true, TaskEnterVehicle = true, DeleteEntity = true,
@@ -15463,9 +15463,10 @@ end)
         then
             return false
         end
-        -- A server event is named in the report, so it is bounded like every other reason text.
+        -- An event is named in the report, so it is bounded like every other reason text.
         local serverEvent = nativeName == 'TriggerServerEvent' or nativeName == 'TriggerLatentServerEvent'
-        if serverEvent and (Trusted.type(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
+        local localEvent = nativeName == 'TriggerEvent'
+        if (serverEvent or localEvent) and (Trusted.type(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
             or Trusted.string.find(eventName, '[%z\r\n]') ~= nil)
         then
             return false
@@ -15479,6 +15480,16 @@ end)
             if serverEvent then
                 return report('AntiCodeInjection', Trusted.string.format(
                     'Injected code triggered server event %s inside resource %s',
+                    eventName,
+                    invokingResource
+                ))
+            end
+            -- The return value is the block decision in shared.lua: true only while the detection
+            -- is on, so a switched-off server never loses a local event to this check.
+            if localEvent then
+                return report('AntiCodeInjection', Trusted.string.format(
+                    'Code the provenance check rejects (%s) triggered local event %s inside resource %s',
+                    finding or 'injected',
                     eventName,
                     invokingResource
                 ))

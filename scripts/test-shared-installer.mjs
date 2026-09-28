@@ -1219,6 +1219,57 @@ const monitorGuardResults = runLuaVector(`${provenanceSetup("monitor")}
 assert.deepEqual(monitorGuardResults, ["true", "monitorInjected=CreateVehicle/injected", "monitorOwn=clean"],
   "monitor keeps its own TriggerServerEvent and only runs the guards");
 
+// Framework revive: menus inject TriggerEvent('esx_ambulancejob:revive') into the framework or the
+// ambulance script, and the handler then revives from the script's own file. Only the sender's
+// stack gives it away. The resource's own trigger passes; an injected one is reported and dropped
+// while Wails answers true (AntiCodeInjection on), reported but delivered while it answers false.
+// Cfx export events are never walked. Same in txAdmin's monitor, which only carries the guards.
+const localTriggerSetup = (resourceName) => `${provenanceSetup(resourceName)}
+  ACCEPT = true
+  function exports.Wails:ReportInstalledInjection(nativeName, eventName, finding)
+    REPORTS[#REPORTS + 1] = nativeName .. '/' .. tostring(eventName) .. '/' .. tostring(finding)
+    return ACCEPT
+  end
+  FILES['${resourceName}/client/events.lua'] = "function Fire() TriggerEvent('esx_ambulancejob:revive') return 0 end"
+  ${sharedLua}
+  ${provenanceReady}
+  REVIVED = 0
+  AddEventHandler('esx_ambulancejob:revive', function() REVIVED = REVIVED + 1 end)
+  AddEventHandler('__cfx_export_ox_lib_x', function() REVIVED = REVIVED + 100 end)
+  load(FILES['${resourceName}/client/events.lua'], '@@${resourceName}/client/events.lua')()
+  local function case(label, code, chunk)
+    local before = REVIVED
+    local result = run(label, code, chunk)
+    return result .. ':' .. tostring(REVIVED - before)
+  end
+`;
+const localTriggerResults = runLuaVector(`${localTriggerSetup("es_extended")}
+  local results = {
+    case('own', 'Fire()', '@@es_extended/client/events.lua'),
+    case('injected', "TriggerEvent('esx_ambulancejob:revive')", '?['),
+    case('forgedFile', "TriggerEvent('esx_ambulancejob:revive')", '@@es_extended/evil.lua'),
+    case('exportEvent', "TriggerEvent('__cfx_export_ox_lib_x')", '?['),
+  }
+  ACCEPT = false
+  results[#results + 1] = case('switchOff', "TriggerEvent('esx_ambulancejob:revive')", '?[')
+  return table.concat(results, ';')
+`, 1);
+assert.deepEqual(localTriggerResults[0].split(";"), [
+  "own=clean:1",
+  "injected=TriggerEvent/esx_ambulancejob:revive/injected:0",
+  "forgedFile=TriggerEvent/esx_ambulancejob:revive/forged-file:0",
+  "exportEvent=clean:100",
+  "switchOff=TriggerEvent/esx_ambulancejob:revive/injected:1",
+], "local TriggerEvent: own passes, injected and forged are reported and dropped while the detection is on, exports are never walked");
+const monitorTriggerResults = runLuaVector(`${localTriggerSetup("monitor")}
+  return case('monitorOwn', 'Fire()', '@@monitor/client/events.lua'),
+    case('monitorInjected', "TriggerEvent('esx_ambulancejob:revive')", '?[')
+`, 2);
+assert.deepEqual(monitorTriggerResults, [
+  "monitorOwn=clean:1",
+  "monitorInjected=TriggerEvent/esx_ambulancejob:revive/injected:0",
+], "monitor: txAdmin's own trigger passes, an injected one is reported and dropped");
+
 // Global slot watch: a watched slot replaced after load is judged by the replacing function's own
 // chunk. The resource's own wrapper passes, injected and forged replacements are reported, and a
 // native (C) replacement carries no chunk and is not judged. Runs the shipped one-second loop once.

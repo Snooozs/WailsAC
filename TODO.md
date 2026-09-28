@@ -365,6 +365,14 @@
       parkendes Auto, Sticky Bomb/RPG auf leere Autos, Zug gegen ein Auto, Auto aus der Garage in ein
       anderes gespawnt, Abschleppen per Seil, Cargobob-Magnet, Hebebühne, Aussteigen bei Vollgas,
       leeres Auto rollt einen Berg runter. Resmon mit an/aus auf einem vollen Server (Scan alle 250 ms).
+- [ ] **phantom Revive/Lag live verifizieren (Stand 2026-09-28).** (1) „Revive (Framework)“ mit
+      `AntiCodeInjection` an: Revive bleibt aus, Report „triggered local event esx_ambulancejob:revive“,
+      Ban? Mit Schalter aus: Revive geht durch, nur Report. Gegentest: normaler Medic-Revive, txAdmin-
+      Heal, ox_lib-Menüs, die lokale Events feuern. (2) `AntiSelfRevive`: erst einen echten Revive
+      (Gate öffnet sich), dann sterben + „Revive (Native)“ -> Ban? Gegentest: Medic-Revive,
+      Respawn im Krankenhaus, txAdmin-Heal, Charakterwechsel im Tod. (3) `AntiTaskSpam`: „Lag Players“
+      10 s an -> Ban? Wie viele Wechsel pro 10 s sieht der Server wirklich (DevMode)? Gegentest:
+      Emote-Menü schnell durchklicken.
 - [ ] **On-Inject-Erkennung live verifizieren (Stand 2026-09-27).** (1) `AntiExecutorApi`: Macho
       anhängen ohne Menü zu öffnen -> Report aus Wails' eigener Runtime? Dann `MachoInjectResource`
       in eine instrumentierte Resource -> `globals` oder `environment of injected code`? Kommt nichts,

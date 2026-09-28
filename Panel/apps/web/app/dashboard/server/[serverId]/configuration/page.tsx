@@ -184,7 +184,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
-      "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiRemoteDetonation",
+      "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation",
       "AntiFrameworkSpawnAbuse", "AntiNoClipDescent", "AntiSlowNoClip", "AntiBlinkTeleport", "AntiReplicatedFastRun",
       "AntiReplicatedInvisible", "AntiAttachToPlayer",
     ],
@@ -447,7 +447,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
   "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
   "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiStateBagCrash",
-  "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
+  "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
 ]);
@@ -501,6 +501,12 @@ function optionDescription(key: string) {
   }
   if (key === "AntiVehicleTelekinesis") {
     return "Detects menus that grab existing cars and throw, drag or pull them (Hulk, Physics Gun, Black Hole): an empty car launched faster than physics allows, or moved without any velocity. The car is put back where it was parked and the player banned on the first one; crashes and explosions are excluded.";
+  }
+  if (key === "AntiTaskSpam") {
+    return "Detects menus that start and stop an animation many times a second to lag nearby players (\"Lag Players\"): sixteen task changes within ten seconds ban.";
+  }
+  if (key === "AntiSelfRevive") {
+    return "Detects a dead player coming back to life with no revive from a script, txAdmin or the server (menu \"Revive\"). Only judges once this server has shown a script revive in the last 7 days, so an escrowed ambulance script is never judged.";
   }
   if (key === "AntiRemoteDetonation") {
     return "Detects grenades, sticky bombs, molotovs and mines exploding next to a player, set off by someone far away who never threw one there. A sticky bomb stuck to a car that then drove off can trip it.";

@@ -38,6 +38,8 @@ const remoteSpawnJudge = between("    function serverLaneState.judgeRemoteSpawn(
 const detonationBlock = between("    function serverLaneState.recordProjectileLaunch(sender)", "    AddEventHandler('explosionEvent'", "detonation and framework lanes");
 const ramScan = between("    function serverLaneState.scanRemoteVehicleControl(now)", "    CreateThread(function()\n        while true do\n            Wait(1000)\n            local scanOk", "ram scan");
 const telekinesisScan = between("    function serverLaneState.recordExplosion(data)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.telekinesisScanMs)", "telekinesis scan");
+const selfReviveLanes = between("    -- AntiTaskSpam. Counts changes of the replicated script task command", "    -- END AntiSelfRevive", "task spam and self revive");
+const reviveWitnessGate = between("WailsSessionSecurityPrivate.reviveWitnesses = {}", "function WailsSessionSecurityPrivate.consumeClientHealthRefillWitness(target)", "revive witness gate");
 const creatorArbitration = between("WailsSessionSecurityPrivate.entityCreatorLimits = {", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "creator arbitration");
 const attachScan = between("    function serverLaneState.scanAttachedToPlayers(now)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.attachScanMs)", "attach scan");
 const sprintWitness = between("WailsSessionSecurityPrivate.clientSprintWitnesses = {}", "-- Single-use. Consuming outside the TTL", "sprint witness");
@@ -232,6 +234,16 @@ function vehicleHasAnyOccupant(v) return (entities[v] and entities[v].driver or 
 ${detonationBlock}
 ${ramScan}
 ${telekinesisScan}
+NOW_S = 1800000000
+os.time = function() return NOW_S end
+KVP = {}
+function GetResourceKvpInt(key) return KVP[key] or 0 end
+function SetResourceKvpInt(key, value) KVP[key] = value end
+WailsSessionSecurityPrivate.clientHealthRefillWitnesses = {}
+WailsSessionSecurityPrivate.clientHealthRefillWitnessWindowMs = 60000
+WailsSessionSecurityPrivate.clientHealthRefillWitnessTtlMs = 8000
+${reviveWitnessGate}
+${selfReviveLanes}
 ${attachScan}
 function reportAndBanPlayer(src, detection, reason) bans[#bans + 1] = { src = src, detection = detection, reason = reason } end
 function WailsSessionSecurityPrivate.hasGameplayBypass(src, detection) return bypass[detection] == true end
@@ -1788,6 +1800,161 @@ tkScan()
 entities[856].pos = vec(15, 5, 0)
 tkScan()
 check('a pause in the movement restarts the drag streak', #bans, 0)
+
+-- ---- AntiTaskSpam (phantom "Lag Players": scenario started and cleared every 10ms) ----
+local function spamWorld()
+    reset()
+    enabledSet.AntiTaskSpam = true
+    serverLaneState.taskSpam = {}
+    scriptCommands = {}
+    player(1, 101, { pos = vec(0, 0, 0) })
+end
+local function spamStep(command, extraMs)
+    clock = clock + 250 + (extraMs or 0)
+    scriptCommands[101] = command
+    serverLaneState.sampleTaskSpam(1, 101, clock)
+end
+spamWorld()
+spamStep(1)
+for i = 1, 15 do spamStep(i % 2 == 0 and 1 or 2) end
+check('fifteen task changes in four seconds are not yet spam', #bans, 0)
+spamStep(1)
+check('the sixteenth change inside ten seconds bans', bans[1] and bans[1].detection, 'AntiTaskSpam')
+spamWorld()
+spamStep(1)
+for i = 1, 80 do spamStep(i % 2 == 0 and 1 or 2, 450) end
+check('a change every 700ms (a player cycling emotes by hand) never bans', #bans, 0)
+spamWorld()
+spamStep(1)
+for i = 1, 40 do spamStep(1) end
+check('a task that stays put is never a change', #bans, 0)
+spamWorld()
+spamStep(1)
+for i = 1, 20 do
+    if i == 10 then players[1].ped = ped(102, { pos = vec(0, 0, 0) }) end
+    local handle = players[1].ped
+    clock = clock + 250
+    scriptCommands[handle] = i % 2 == 0 and 1 or 2
+    serverLaneState.sampleTaskSpam(1, handle, clock)
+end
+check('a new ped restarts the count', #bans, 0)
+
+-- ---- AntiSelfRevive (menu "Revive": dead to alive with nobody reviving) ----
+local function reviveWorld()
+    reset()
+    enabledSet.AntiSelfRevive = true
+    serverLaneState.revive, serverLaneState.txAdminHealAt, serverLaneState.txAdminHealAllAt = {}, {}, nil
+    WailsSessionSecurityPrivate.reviveWitnesses = {}
+    WailsSessionSecurityPrivate.clientHealthRefillWitnesses = {}
+    WailsSessionSecurityPrivate.reviveGate.loaded, WailsSessionSecurityPrivate.reviveGate.lastSeen = false, nil
+    KVP = { ['wails:revive:witnessedAt'] = NOW_S - 3600 }
+    timers = {}
+    invokingResource = nil
+    player(1, 101, { pos = vec(0, 0, 0), health = 200 })
+end
+local function lifeStep(health, ms)
+    clock = clock + (ms or 1000)
+    serverLaneState.observeRevive(1, players[1].ped, clock, health)
+end
+local function dieAndRevive(deadMs)
+    lifeStep(200)
+    lifeStep(0)
+    lifeStep(0, deadMs or 3000)
+    lifeStep(199)
+end
+local function settle() clock = clock + 3000 runTimers() end
+reviveWorld()
+dieAndRevive()
+settle()
+check('native revive: dead to alive with no witness bans', bans[1] and bans[1].detection, 'AntiSelfRevive')
+reviveWorld()
+lifeStep(200) lifeStep(0) lifeStep(0, 3000)
+WailsSessionSecurityPrivate.recordClientHealthRefillWitness(1, 'esx_ambulancejob', 'NetworkResurrectLocalPlayer')
+lifeStep(199)
+settle()
+check('a witnessed resurrect just before is a real revive', #bans, 0)
+check('and opens the gate for good', KVP['wails:revive:witnessedAt'], NOW_S)
+reviveWorld()
+dieAndRevive()
+clock = clock + 2000
+WailsSessionSecurityPrivate.recordClientHealthRefillWitness(1, 'esx_ambulancejob', 'ResurrectPed')
+settle()
+check('a witness that arrives after the health update still counts', #bans, 0)
+reviveWorld()
+lifeStep(200) lifeStep(0)
+WailsSessionSecurityPrivate.recordClientHealthRefillWitness(1, 'esx_ambulancejob', 'ResurrectPed')
+lifeStep(0, 20000)
+lifeStep(199)
+settle()
+check('a resurrect long before the revive excuses nothing', #bans, 1)
+reviveWorld()
+lifeStep(200) lifeStep(0) lifeStep(0, 3000)
+WailsSessionSecurityPrivate.recordClientHealthRefillWitness(1, 'food', 'SetEntityHealth')
+lifeStep(199)
+settle()
+check('a heal item is no revive witness', #bans, 1)
+reviveWorld()
+KVP = {}
+WailsSessionSecurityPrivate.recordClientHealthRefillWitness(1, 'food', 'SetEntityHealth')
+check('and never opens the gate', KVP['wails:revive:witnessedAt'], nil)
+reviveWorld()
+dieAndRevive()
+invokingResource = 'monitor'
+handlers['txAdmin:events:healedPlayer']({ id = 1 })
+invokingResource = nil
+settle()
+check('a txAdmin heal of this player excuses', #bans, 0)
+reviveWorld()
+dieAndRevive()
+invokingResource = 'monitor'
+handlers['txAdmin:events:playerHealed']({ target = -1 })
+invokingResource = nil
+settle()
+check('a txAdmin heal of everyone excuses', #bans, 0)
+reviveWorld()
+dieAndRevive()
+invokingResource = 'evil_resource'
+handlers['txAdmin:events:healedPlayer']({ id = 1 })
+invokingResource = nil
+settle()
+check('a heal announcement from any other resource excuses nothing', #bans, 1)
+reviveWorld()
+dieAndRevive()
+grants.protection = true
+settle()
+check('a server protection grant excuses', #bans, 0)
+reviveWorld()
+KVP = { ['wails:revive:witnessedAt'] = NOW_S - 8 * 86400 }
+dieAndRevive()
+settle()
+check('no witnessed resurrect on this server for a week: not judged (escrowed revive script)', #bans, 0)
+reviveWorld()
+KVP = {}
+dieAndRevive()
+settle()
+check('a server that never showed one is not judged', #bans, 0)
+reviveWorld()
+lifeStep(200) lifeStep(0) lifeStep(199)
+settle()
+check('a single dead sample (one second) is no revive', #bans, 0)
+reviveWorld()
+lifeStep(200) lifeStep(0) lifeStep(0, 3000)
+players[1].ped = ped(102, { pos = vec(0, 0, 0), health = 200 })
+lifeStep(200)
+settle()
+check('a new ped (character switch) is no revive', #bans, 0)
+reviveWorld()
+dieAndRevive()
+local epochBefore = WailsSessionSecurityPrivate.connectionEpochs[1]
+WailsSessionSecurityPrivate.connectionEpochs[1] = 77
+settle()
+check('a reconnect before the verdict drops it', #bans, 0)
+WailsSessionSecurityPrivate.connectionEpochs[1] = epochBefore
+reviveWorld()
+dieAndRevive()
+enabledSet.AntiSelfRevive = false
+settle()
+check('switch off never judges', #bans, 0)
 
 -- ---- AntiBlinkTeleport: out and back within the window, sampled every 250ms ----
 local A, B = vec(1000, 1000, 30), vec(1600, 1000, 30)
