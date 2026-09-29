@@ -2454,6 +2454,38 @@ deployed/getestet.
   wirkt sie. Grenzen: ein Hook unterhalb von Lua auf `GetFinalRenderedCam*`, eine per
   `Citizen.InvokeNative` erzeugte Kamera (nie zugeordnet), eine wiederverwendete Kamera-Handle-Nummer
   nach nicht beobachtetem `DestroyCam`. Test: `scripts/test-freecam-v2.mjs` (echte Lua-VM, 13 Szenarien).
+- **`AntiInternalCheatV1` / `V3` / `V4` (Stand 2026-09-29, von Claude; nach Regel Nr. 2 autorisiert, alle
+  drei aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Input-Sonden gegen Cheat-Overlays
+  ("Internal"-Menüs), Vorbild ist der Vorgänger-AC (`Anticheat`/FiveSecurity). Ein Worker `internalCheat`
+  (im Roster, 100 ms, 40 ms im Fenster) hält alle drei plus das gemeinsame Tab-out-Flag. Die NUI-Seite
+  (`web/ui.js`) meldet `mousedown`/`mousemove` nur, solange Lua sie per `internal_cheat_probe` scharf
+  schaltet; die Callbacks (`internal_cheat_mousedown`/`_mousemove`) prüfen die Page-Capability und
+  schreiben nur Zähler/Zeitstempel, jedes Urteil fällt im registrierten Worker.
+  * **Fokus:** höchstens 1,5 s unsichtbarer, cursorloser NUI-Fokus (`SetNuiFocus(true,false)` + KeepInput)
+    alle 6–10 s; V4 zeigt alle 20–40 s ~0,4 s einen Cursor. Nie, wenn schon ein anderes NUI fokussiert
+    ist, vor Admission + 30 s, bei Pause/Cutscene/Tod/Spectate/Fade/Script-Kamera oder getabbtem Fenster.
+    Zurückgegeben wird immer mit `KeepInput=false` (der Vorgänger ließ es an). `SetNuiFocus` steht
+    bewusst **nicht** in `PROTECTED_EXEC_NATIVES` (sonst wäre jedes fremde NUI ein Fund).
+    `trustedSessionState.nuiFocusOwned` sagt den drei bestehenden `IsNuiFocused`-Skips (AntiFreeCam,
+    Invisible, freeCam), dass dieser Fokus kein Menü ist — sonst wären sie ~1/4 der Zeit blind.
+  * **Tab-out-Flag** (Code aus dem Vorgänger): OS-Cursor bewegt sich, Gameplay-Kamera steht -> getabbt;
+    Kamera bewegt sich wieder -> nicht mehr. Es **unterdrückt** nur (der Klick, der das Fenster wieder
+    fokussiert, erreicht die NUI ohne Fire-Input) und ist kein Selbstschutz: wer den Cursor bei stehender
+    Kamera bewegt, schaltet V1 für sich ab.
+  * **V1:** NUI-Klick ohne Control 24 (gepollt alle 40 ms) innerhalb von 3 s davor bzw. 120 ms danach;
+    2 in 60 s -> Ban. **V3 (repariert):** Kamera + Cursor bewegen sich mit Mouse-Look-Input (nur Maus und
+    Tastatur), die NUI sieht ≥ 1 s keinen `mousemove`; eigener 200-ms-Takt, 8 Treffer in 30 s über mehrere
+    Fenster. Der Vorgänger-Zähler lief über die ganze Session und wurde nie zurückgesetzt (Fehlbans).
+    **V4:** Cursor-Sprung per `SetCursorLocation`; Engine muss ihn annehmen (Cursor + Spiel-Achsen 239/240),
+    dann muss die NUI ihn als `mousemove` sehen; 3 Fehlschläge in 5 min -> Ban, nie beim Zielen/Schießen.
+  * **Kalibrierung ist der Fehlban-Schutz für V3/V4** (beide urteilen über eine *Abwesenheit*): scharf erst,
+    nachdem die NUI in dieser Session mindestens einmal (V3) bzw. zweimal (V4) tatsächlich Bewegung geliefert
+    hat. Ein Client, dessen NUI das strukturell nie tut, wird nie gebannt — ein Overlay, das von Anfang an
+    offen ist, allerdings auch nie erkannt.
+  * **Bekannte Risiken:** ein fremdes NUI, das genau im Fenster den Fokus nimmt, wird beim Zurückgeben
+    geschlossen (Chat, Inventar); Steam-/Discord-/NVIDIA-Overlay und Capture-Tools liefern Eingaben
+    möglicherweise ebenfalls am Spiel vorbei; V4 unterbricht die Kameradrehung kurz. Test:
+    `scripts/test-internal-cheat.mjs` (echte Lua-VM, 11 Szenariengruppen, Mutationen geprüft).
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

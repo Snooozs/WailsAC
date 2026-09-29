@@ -439,6 +439,17 @@
       W drücken, Handschellen, Escrow-Housing-Dekorieren (innerhalb 25 m kein Ban), txAdmin-Noclip
       und -Spectate (Staff in Bypass-Gruppe). (5) Resmon des neuen Workers bei 200–300 ms.
 
+- [ ] **`AntiInternalCheatV1`/`V3`/`V4` live verifizieren (Stand 2026-09-29).** Alle drei aus. (1) Kommt
+      bei `SetNuiFocus(true,false)` überhaupt ein echter `mousedown`/`mousemove` in `ui.js` an (V3
+      kalibriert sonst nie und bleibt stumm)? (2) Steam-/Discord-/NVIDIA-Overlay, OBS, Overwolf und
+      Controller-Spieler: V1 darf nichts melden. (3) Tab-out-Flag: Alt-Tab und zurückklicken, First
+      Person im Stand, Fenstermodus; die Flagge darf V1 nie im Spiel dauerhaft stummschalten. (4) Chat
+      (T), Inventar, ESX-Menüs, Multichar: schließt der Fokus-Rückgabewert ein fremdes NUI? Ist das nach
+      Admission + 30 s häufig genug, das Fenster (1,5 s / 6–10 s) zu verkürzen? (5) V4: nimmt die Engine
+      `SetCursorLocation` an, und liefert die NUI dazu einen `mousemove`; wie stark stört die kurze
+      Kamerapause? (6) Gegentest mit einem echten Internal-Menü (V1 Klick, V3 Bewegung, V4 Sprung). (7)
+      Resmon des Workers (100/40 ms).
+
 ## Claudes Ideen
 
 Vorschläge, nicht beschlossen. Alles hier ist Detection-Logik im Sinne von Regel Nr. 2 (AGENTS.md):
@@ -490,7 +501,9 @@ dem, wie viel vorhandene Infrastruktur schon trägt. Server beobachtet bereits `
       SpeedHack) — siehe AGENTS.md, „Vier neue NoClip-/Tamper-Checks". Beide Bausteine nur statisch
       getestet, siehe den Livetest-Punkt oben.
 
-- [ ] **NUI-Mousedown-Executor-Check (aus dem Vorgänger-AC, Owner hat ihn bewusst NICHT übernommen).**
+- [x] **NUI-Mousedown-Executor-Check — am 2026-09-29 doch umgesetzt** (`AntiInternalCheatV1`/`V3`/`V4`, siehe AGENTS.md
+      und den Livetest-Punkt weiter oben; die drei Klärungspunkte unten sind dort adressiert). Ursprünglicher Stand:
+      _(aus dem Vorgänger-AC, Owner hatte ihn zuerst NICHT übernommen)_.
       Alte Technik (`antiinternalcheatv1`): periodisch kurz `SetNuiFocus(true, false)` erzwingen und
       per `RegisterNUICallback('mousedown', ...)` prüfen, ob ein Linksklick bei der NUI ankommt, ohne
       dass Control 24 (Feuern/Klicken) kurz vorher im Spiel registriert wurde — ein Hinweis auf

@@ -1,0 +1,410 @@
+// AntiInternalCheatV1 / V3 / V4 and the tab-out gate: runs the shipped `internalCheat` worker block
+// in a real Lua VM against a stubbed world and pins the relations the worker depends on.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+
+const client = fs
+  .readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8")
+  .replace(/\r\n?/g, "\n");
+const endMarker = "        end, 'internalCheat')\n    end\n";
+const blockStart = client.indexOf("    -- AntiInternalCheatV1 / V3 / V4:");
+const blockEnd = client.indexOf(endMarker, blockStart);
+assert.ok(blockStart > 0 && blockEnd > blockStart, "internalCheat worker block not found");
+const block = client.slice(blockStart, blockEnd + endMarker.length);
+
+// Timing relations (Falle Nr. 5), as relations and not as magic numbers.
+const num = (name) => Number(block.match(new RegExp(`${name} = (\\d+(?:\\.\\d+)?)`))[1]);
+assert.ok(num("maxGapMs") > num("pollMs"), "a normal poll must never break contiguity");
+assert.ok(num("pollMs") >= num("openPollMs"));
+assert.ok(num("fireGraceMs") > num("clickSettleMs"), "the fire grace must outlast the settle time");
+assert.ok(num("clickSettleMs") > num("openPollMs"), "the settle time must span at least one fire sample");
+assert.ok(num("restMinMs") >= num("focusMs"), "the focus must be given back before the next one is taken");
+assert.ok(num("probeMinMs") > num("restMaxMs"), "probes must be rarer than input windows");
+assert.ok(num("lookPollMs") >= num("openPollMs") * 2 && num("lookPollMs") <= num("maxGapMs"));
+assert.ok(num("v3Hits") * num("lookPollMs") > num("focusMs"), "V3 must need more than one window of mismatch");
+assert.ok(num("v3WindowMs") > num("restMaxMs") + num("focusMs"), "the V3 series must span several windows");
+assert.ok(num("probeCalibrations") >= 2 && num("v4Hits") >= 3 && num("v1Hits") >= 2);
+assert.ok(num("admitGraceMs") >= 30000);
+
+// The focus is always given back with KeepInput off, and every other IsNuiFocused skip knows the
+// focus can be Wails' own.
+assert.match(block, /native\('SetNuiFocus', nil, false, false\)\s*native\('SetNuiFocusKeepInput', nil, false\)/);
+assert.match(client, /not \(native\('IsNuiFocused', true\) and not trustedSessionState\.nuiFocusOwned\)/);
+assert.match(client, /native\('IsNuiFocused', true\) == true\s*and not trustedSessionState\.nuiFocusOwned/);
+assert.match(client, /or \(native\('IsNuiFocused', true\) and not trustedSessionState\.nuiFocusOwned\)/);
+assert.equal((client.match(/native\('IsNuiFocused'/g) || []).length, 4, "a new IsNuiFocused reader must decide on nuiFocusOwned");
+// Roster and protected natives.
+assert.match(client, /internalCheat = \{ pulse = 0, committed = 0 \}/);
+assert.match(client, /captureProgress\('internalCheat'\)/);
+assert.match(client, /commitProgress\('internalCheat'\)/);
+assert.match(client, /'gameplay:internalCheat'/);
+const protectedList = client.slice(
+  client.indexOf("local PROTECTED_DYNAMIC_FUNCTION_NAMES = {"),
+  client.indexOf("\n}", client.indexOf("local PROTECTED_DYNAMIC_FUNCTION_NAMES = {")),
+);
+for (const name of ["SetNuiFocus", "SetNuiFocusKeepInput", "SetCursorLocation", "GetNuiCursorPosition",
+  "IsNuiFocused", "IsPauseMenuActive", "GetGameplayCamCoord", "GetFinalRenderedCamRot", "GetControlNormal",
+  "GetDisabledControlNormal", "IsUsingKeyboard", "IsPlayerFreeAiming", "IsPedShooting", "IsControlPressed",
+  "IsDisabledControlPressed", "GetCurrentResourceName"]) {
+  assert.ok(protectedList.includes(`'${name}'`), `${name} must be in PROTECTED_DYNAMIC_FUNCTION_NAMES`);
+}
+// SetNuiFocus is not a guarded native: guarding it would flag every other resource's NUI.
+const execList = client.slice(
+  client.indexOf("PROTECTED_EXEC_NATIVES"),
+  client.indexOf("PROTECTED_EXEC_NATIVES") + 20000,
+);
+assert.doesNotMatch(execList.slice(0, execList.indexOf("\n}\n") > 0 ? execList.indexOf("\n}\n") : 20000), /'SetNuiFocus'/);
+// Callbacks only record; judgement runs in the registered worker.
+const cbStart = block.indexOf("internalRegisterNUICallback('internal_cheat_mousedown'");
+const cbEnd = block.indexOf("-- Never leave the focus behind");
+const callbacks = block.slice(cbStart, cbEnd);
+assert.doesNotMatch(callbacks, /confirm\(|report\(|native\(/);
+// The page side.
+const ui = fs.readFileSync(new URL("../Wails/web/ui.js", import.meta.url), "utf8");
+assert.match(ui, /case 'internal_cheat_probe':\s*internalCheatArmed = data\.armed === true;/);
+assert.match(ui, /if \(internalCheatArmed && event\.button === 0\) postInternalCheat\('internal_cheat_mousedown'\)/);
+assert.match(ui, /if \(!internalCheatArmed\) return;/);
+// Panel keys reach resources from the wide-policy version only.
+const types = fs.readFileSync(new URL("../Panel/packages/types/src/index.ts", import.meta.url), "utf8");
+for (const key of ["AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4"]) {
+  assert.match(types, new RegExp(`AntiInternalCheatV\\d[\\s\\S]*${key}`), key);
+  assert.ok(types.includes(`${key}: false,`), `${key} must default to off`);
+  const since = types.match(/CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string\[\] = \[([^\]]*)\]/)[1];
+  assert.ok(since.includes(`"${key}"`), `${key} must be in CONFIGURATION_KEYS_SINCE_WIDE_POLICY`);
+}
+
+const vector = `
+local now = 1000
+local world, config, reports, strikes, calls, sent = {}, {}, {}, {}, {}, {}
+local cx, cy = 500, 400
+local camX, rotZ = 0.0, 0.0
+local engineTakesJump, lookInput, drive = true, 0.0, nil
+local function v(x, y, z) return { x = x, y = y, z = z } end
+local Trusted = { type = type, pcall = pcall, math = math, string = string }
+local trustedSessionState = { nuiFocusOwned = false, sessionAdmittedAt = 1 }
+local webrtcBrowserCapability = 'cap'
+local function sendWebrtcNuiMessage(message) sent[#sent + 1] = message end
+local callbacks, handlers = {}, {}
+local function internalRegisterNUICallback(name, fn) callbacks[name] = fn end
+local function internalAddEventHandler(name, fn) handlers[name] = fn end
+local function privatePinnedNative(name)
+    if name == 'GetGameTimer' then return function() return now end end
+    local f = world[name]
+    if type(f) == 'function' then return f end
+    return nil
+end
+local function native(name, default, ...)
+    local value = world[name]
+    if type(value) == 'function' then
+        local r = value(...)
+        if r == nil then return default end
+        return r
+    end
+    if value == nil then return default end
+    return value
+end
+local function isDetectionEnabled(name) return config[name] == true end
+local enabled = isDetectionEnabled
+local function resetStrike(key) strikes[key] = nil end
+local function confirm(name, key, threshold, windowMs, reason, grant)
+    assert(grant == nil, 'no grant applies to these detections')
+    if not enabled(name) then strikes[key] = nil return false end
+    local s = strikes[key]
+    if not s or now - s.start > windowMs then s = { start = now, count = 0 } strikes[key] = s end
+    s.count = s.count + 1
+    if s.count >= threshold then reports[#reports + 1] = name strikes[key] = nil return true end
+    return false
+end
+local worker, lastWait
+local threadRuntime = { create = function(fn, name) assert(name == 'internalCheat') worker = coroutine.create(fn) end }
+local function waitForGameplayDetection(name, ms) assert(name == 'internalCheat') coroutine.yield(ms) end
+local function commitGameplayDetection(name, ok, err) assert(name == 'internalCheat') assert(ok, err) end
+
+local function loadBlock()
+${block}
+end
+
+local function base()
+    for _, t in ipairs({ world, config, reports, strikes, calls, sent }) do
+        for key in pairs(t) do t[key] = nil end
+    end
+    cx, cy, camX, rotZ, lookInput, drive, engineTakesJump = 500, 400, 0.0, 0.0, 0.0, nil, true
+    trustedSessionState.nuiFocusOwned, trustedSessionState.sessionAdmittedAt = false, 1
+    world.PlayerPedId = 7
+    world.GetGameTimer = function() return now end
+    world.GetNuiCursorPosition = function() return cx, cy end
+    world.GetGameplayCamCoord = function() return v(camX, 0, 0) end
+    world.GetFinalRenderedCamRot = function() return v(0, 0, rotZ) end
+    world.GetRenderingCam = -1
+    world.IsUsingKeyboard = true
+    world.PlayerId = 0
+    world.GetCurrentResourceName = 'Wails'
+    world.IsControlPressed = false
+    world.IsDisabledControlPressed = false
+    for _, name in ipairs({ 'IsPedDeadOrDying', 'IsEntityDead', 'NetworkIsInSpectatorMode',
+        'IsPlayerSwitchInProgress', 'IsCutscenePlaying', 'IsPauseMenuActive', 'IsScreenFadedOut',
+        'IsScreenFadingOut', 'IsScreenFadingIn', 'IsNuiFocused', 'IsPlayerFreeAiming', 'IsPedShooting' }) do
+        world[name] = false
+    end
+    world.GetDisabledControlNormal = function(_, control) return (control == 1 or control == 2) and lookInput or 0.0 end
+    world.GetControlNormal = function(_, control) return control == 239 and cx / 1000 or cy / 1000 end
+    world.SetNuiFocus = function(a, b) calls[#calls + 1] = 'focus:' .. tostring(a) .. ',' .. tostring(b) end
+    world.SetNuiFocusKeepInput = function(a) calls[#calls + 1] = 'keep:' .. tostring(a) end
+    world.SetCursorLocation = function(x, y)
+        calls[#calls + 1] = 'cursor'
+        if engineTakesJump then cx, cy = math.floor(x * 1000), math.floor(y * 1000) end
+    end
+    config.AntiInternalCheatV1, config.AntiInternalCheatV3, config.AntiInternalCheatV4 = false, false, false
+end
+local function tick(step)
+    now = now + (step or lastWait)
+    if drive then drive() end
+    local ok, ms = coroutine.resume(worker)
+    assert(ok, ms)
+    lastWait = ms
+end
+-- Ordinary play: the mouse is captured (cursor static), the gameplay camera moves with the look.
+local function walk() camX = camX + 0.1 end
+local function look() camX = camX + 0.1 rotZ = rotZ + 2.0 cx = cx + 1 lookInput = 0.3 end
+local function start()
+    base()
+    loadBlock()
+    assert(coroutine.resume(worker))
+    lastWait = 100
+end
+local function owned() return trustedSessionState.nuiFocusOwned end
+local function untilState(want, limitMs)
+    local t0 = now
+    while owned() ~= want do
+        tick()
+        assert(now - t0 <= limitMs, want and 'the focus window never opened' or 'the focus window never closed')
+    end
+end
+local function has(entry)
+    for _, c in ipairs(calls) do if c == entry then return true end end
+    return false
+end
+local function count(entry)
+    local n = 0
+    for _, c in ipairs(calls) do if c == entry then n = n + 1 end end
+    return n
+end
+local function click() callbacks.internal_cheat_mousedown({ browserCapability = 'cap' }, function() end) end
+local function move() callbacks.internal_cheat_mousemove({ browserCapability = 'cap' }, function() end) end
+local function run(ms) local t0 = now while now - t0 < ms do tick() end end
+
+-- 0. Every callback answers, an unauthorized page changes nothing.
+do
+    local answered
+    start()
+    callbacks.internal_cheat_mousedown({ browserCapability = 'other' }, function(r) answered = r end)
+    assert(answered and answered.success == false, 'wrong capability is refused')
+end
+
+-- 1. Admission grace: nothing is taken while joining, the first window opens after it.
+start(); config.AntiInternalCheatV1 = true; drive = walk
+trustedSessionState.sessionAdmittedAt = now
+run(29000)
+assert(#calls == 0 and not owned(), 'no focus inside the admission grace')
+untilState(true, 30000)
+assert(has('focus:true,false') and has('keep:true'), 'input window: invisible cursorless focus')
+assert(sent[#sent].data.armed == true and sent[#sent].type == 'internal_cheat_probe')
+untilState(false, 3000)
+assert(has('focus:false,false') and has('keep:false'), 'focus and KeepInput given back')
+assert(sent[#sent].data.armed == false and not owned())
+
+-- 2. V1: a click the game never saw counts; two in the window ban; a real click never counts.
+local windows = 0
+local function windowWithClick(realClick)
+    untilState(true, 30000)
+    windows = windows + 1
+    if realClick then world.IsControlPressed = function(_, control) return control == 24 end end
+    click()
+    tick(); tick(); tick(); tick(); tick()
+    world.IsControlPressed = false
+    untilState(false, 3000)
+end
+windowWithClick(false)
+assert(#reports == 0 and strikes['internal-cheat-v1'].count == 1, 'first stray click is a strike, not a ban')
+windowWithClick(false)
+assert(#reports == 1 and reports[1] == 'AntiInternalCheatV1', 'second stray click bans')
+windowWithClick(true)
+assert(#reports == 1 and strikes['internal-cheat-v1'] == nil, 'a click with the fire control never counts')
+-- A fire press shortly BEFORE the click (inside the grace) is a real click too.
+untilState(true, 30000)
+world.IsControlPressed = function(_, control) return control == 24 end
+tick()
+world.IsControlPressed = false
+for _ = 1, 15 do tick() end
+click(); tick(); tick(); tick(); tick(); tick()
+assert(#reports == 1 and strikes['internal-cheat-v1'] == nil, 'a fire press within the grace before the click excuses it')
+untilState(false, 3000)
+-- A click outside a window is ignored.
+click(); run(25000)
+assert(#reports == 1 and strikes['internal-cheat-v1'] == nil, 'a click without a window is ignored')
+-- A click just before the fire control press (press held during the settle time) is also real.
+untilState(true, 30000)
+click(); tick(); world.IsControlPressed = function(_, control) return control == 24 end
+tick(); tick(); tick(); tick(); world.IsControlPressed = false
+assert(#reports == 1 and strikes['internal-cheat-v1'] == nil, 'a fire press inside the settle time excuses the click')
+
+-- 3. Tab-out: the cursor moves while the camera stands still. The window closes at once, a click
+--    that re-focuses the game never counts, and nothing opens until the camera moves again.
+start(); config.AntiInternalCheatV1 = true; drive = walk
+untilState(true, 60000)
+click()
+drive = function() cx = cx + 3 end
+tick()
+assert(not owned(), 'tab-out closes the window')
+run(1000)
+assert(#reports == 0 and strikes['internal-cheat-v1'] == nil, 'no strike from a tabbed-out click')
+local opened = count('focus:true,false')
+run(40000)
+assert(count('focus:true,false') == opened, 'nothing opens while tabbed out')
+drive = walk
+tick(); tick()
+untilState(true, 30000)
+
+-- 4. Somebody else's NUI focus is never touched.
+start(); config.AntiInternalCheatV1 = true; drive = walk
+world.IsNuiFocused = true
+run(80000)
+assert(#calls == 0 and not owned(), 'a foreign focus is left alone')
+
+-- 5. Blockers keep the focus away: pause menu, script camera, dead.
+for _, key in ipairs({ 'IsPauseMenuActive', 'IsPedDeadOrDying', 'IsCutscenePlaying' }) do
+    start(); config.AntiInternalCheatV1 = true; drive = walk
+    world[key] = true
+    run(60000)
+    assert(#calls == 0, key .. ' blocks the window')
+end
+start(); config.AntiInternalCheatV1 = true; drive = walk
+world.GetRenderingCam = 12
+run(60000)
+assert(#calls == 0, 'a script camera blocks the window')
+
+-- 6. A window in progress is closed when a blocker appears, and when the switches go off.
+start(); config.AntiInternalCheatV1 = true; drive = walk
+untilState(true, 60000)
+world.IsPauseMenuActive = true
+tick()
+assert(not owned() and has('focus:false,false'), 'a blocker closes an open window')
+start(); config.AntiInternalCheatV1 = true; drive = walk
+untilState(true, 60000)
+config.AntiInternalCheatV1 = false
+tick()
+assert(not owned(), 'switching off closes the window')
+
+-- 7. Cursor read failure or a resource stop never strand the focus.
+start(); config.AntiInternalCheatV1 = true; drive = walk
+untilState(true, 60000)
+world.GetNuiCursorPosition = function() return nil end
+tick()
+assert(not owned(), 'an unreadable cursor closes the window')
+start(); config.AntiInternalCheatV1 = true; drive = walk
+untilState(true, 60000)
+handlers.onClientResourceStop('somethingElse')
+assert(owned(), 'another resource stopping leaves the window alone')
+handlers.onClientResourceStop('Wails')
+assert(not owned() and has('keep:false'), 'stopping Wails gives the focus back')
+
+-- 8. V3, NUI never delivers mouse moves: never armed, never bans, however long it looks.
+start(); config.AntiInternalCheatV3 = true; drive = look
+run(400000)
+assert(#reports == 0, 'an uncalibrated client is never banned: ' .. #reports)
+
+-- 9. V3, the NUI delivered moves once (calibrated), then stops: a series over several windows bans.
+start(); config.AntiInternalCheatV3 = true; drive = look
+untilState(true, 60000)
+tick(); tick(); tick(); tick(); tick(); tick(); tick(); tick()
+move(); tick(); tick(); tick(); tick(); tick(); tick(); tick(); tick()
+run(200000)
+assert(#reports >= 1 and reports[1] == 'AntiInternalCheatV3', 'V3 bans after calibration and silence')
+-- ... but one window of mismatch is not enough.
+start(); config.AntiInternalCheatV3 = true; drive = look
+untilState(true, 60000)
+for _ = 1, 8 do tick() end
+move(); for _ = 1, 8 do tick() end
+untilState(false, 3000)
+assert(#reports == 0 and (strikes['internal-cheat-v3'] == nil or strikes['internal-cheat-v3'].count < 8),
+    'a single window never reaches the V3 threshold')
+-- Controller look, no look input and a static camera are never judged.
+for _, setup in ipairs({
+    function() world.IsUsingKeyboard = false end,
+    function() lookInput = 0.0 drive = function() camX = camX + 0.1 rotZ = rotZ + 2.0 cx = cx + 1 end end,
+    function() drive = function() cx = cx + 1 lookInput = 0.3 end end,
+}) do
+    start(); config.AntiInternalCheatV3 = true; drive = look
+    untilState(true, 60000)
+    for _ = 1, 8 do tick() end
+    move(); for _ = 1, 8 do tick() end
+    setup()
+    run(200000)
+    assert(#reports == 0, 'V3 exclusion')
+end
+-- Delivered moves keep resetting the series.
+start(); config.AntiInternalCheatV3 = true
+drive = function() look() move() end
+run(200000)
+assert(#reports == 0, 'a NUI that keeps seeing the moves is never banned')
+
+-- 10. V4: the probe opens a visible cursor, jumps it, and only a calibrated client can be banned.
+local function probeRound()
+    untilState(true, 60000)
+    assert(has('focus:true,true'), 'probe window shows the cursor')
+    untilState(false, 3000)
+end
+start(); config.AntiInternalCheatV4 = true; drive = walk
+trustedSessionState.sessionAdmittedAt = now
+run(29000)
+assert(#calls == 0, 'no probe inside the admission grace')
+-- Never answered by the NUI: never banned.
+for _ = 1, 8 do probeRound() end
+assert(count('cursor') >= 8 and #reports == 0, 'a NUI that never answers is never banned')
+-- Answered twice (calibrated), then three misses inside five minutes ban.
+start(); config.AntiInternalCheatV4 = true; drive = walk
+for _ = 1, 2 do
+    untilState(true, 60000)
+    while not has('cursor') or count('cursor') < 1 do tick() end
+    move()
+    untilState(false, 3000)
+    for key in pairs(calls) do calls[key] = nil end
+end
+assert(#reports == 0)
+for _ = 1, 3 do probeRound() end
+assert(#reports == 1 and reports[1] == 'AntiInternalCheatV4', 'three unanswered probes ban a calibrated client')
+-- A jump the engine did not take proves nothing.
+start(); config.AntiInternalCheatV4 = true; drive = walk; engineTakesJump = false
+for _ = 1, 2 do
+    untilState(true, 60000)
+    while not has('cursor') do tick() end
+    move(); untilState(false, 3000)
+    for key in pairs(calls) do calls[key] = nil end
+end
+for _ = 1, 8 do probeRound() end
+assert(#reports == 0, 'an ignored SetCursorLocation is inconclusive')
+-- No probe while aiming or shooting.
+start(); config.AntiInternalCheatV4 = true; drive = walk
+world.IsPlayerFreeAiming = true
+run(120000)
+assert(#calls == 0, 'no probe while aiming')
+world.IsPlayerFreeAiming = false; world.IsPedShooting = true
+run(120000)
+assert(#calls == 0, 'no probe while shooting')
+
+-- 11. All switches off: the worker idles without touching anything.
+start(); drive = walk
+run(120000)
+assert(#calls == 0 and #sent == 0 and #reports == 0)
+return #reports
+`;
+
+const L = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(L);
+const compiled = lauxlib.luaL_loadstring(L, to_luastring(vector));
+assert.equal(compiled, lua.LUA_OK, compiled === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(L, -1)));
+const ran = lua.lua_pcall(L, 0, 1, 0);
+assert.equal(ran, lua.LUA_OK, ran === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(L, -1)));
+lua.lua_close(L);
+console.log("AntiInternalCheatV1 / V3 / V4 worker (real Lua VM): PASS (11 scenario groups)");

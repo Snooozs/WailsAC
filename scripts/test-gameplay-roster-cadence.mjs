@@ -23,7 +23,7 @@ import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 
 const WALKED = [
   "nativeInvariant", "vanity", "legacyLocalGuard", "executorSampler", "legacyMain",
-  "aimBot", "luaMenu", "noClipV1V15", "noClipLegacy", "antiPlayerCrasher", "resourceLiveness", "freeCam",
+  "aimBot", "luaMenu", "noClipV1V15", "noClipLegacy", "antiPlayerCrasher", "resourceLiveness", "freeCam", "internalCheat",
 ];
 // Deliberately one short: antiPlayerCrasher is absent from the commit sweep in client.lua.
 const RESET = WALKED.filter((n) => n !== "antiPlayerCrasher");
@@ -120,7 +120,7 @@ function schedule(seed, length) {
   const next = () => (x = (x * 1664525 + 1013904223) >>> 0) / 4294967296;
   // Rough real cadences: aimBot and resourceLiveness tick far more often than luaMenu.
   const weights = {
-    aimBot: 40, freeCam: 16, resourceLiveness: 12, legacyLocalGuard: 8, nativeInvariant: 5, vanity: 5,
+    aimBot: 40, freeCam: 16, internalCheat: 10, resourceLiveness: 12, legacyLocalGuard: 8, nativeInvariant: 5, vanity: 5,
     legacyMain: 5, executorSampler: 5, noClipV1V15: 5, noClipLegacy: 5, antiPlayerCrasher: 5,
     luaMenu: 1,
   };

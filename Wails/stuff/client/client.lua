@@ -836,6 +836,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'NetworkGetNetworkIdFromEntity', 'GetNetworkTime', 'SetEntityCoords',
     'GetControlNormal', 'GetTimeSinceLastInput', 'GetNuiCursorPosition', 'GetActiveScreenResolution',
     'SetCursorLocation', 'IsNuiFocused', 'IsHudComponentActive', 'IsDisabledControlPressed',
+    'SetNuiFocus', 'SetNuiFocusKeepInput',
     'IsWarningMessageActive', 'GetWarningMessageTitleHash', 'IsPlayerControlOn',
     'IsPedFalling', 'IsPedRagdoll', 'CanPedRagdoll', 'IsPedRunning', 'IsPedSprinting', 'IsPedStrafing', 'IsPedWalking',
     'IsPedStopped', 'IsPedSwimming', 'IsPedSwimmingUnderWater', 'IsPedDiving', 'IsPedClimbing',
@@ -1849,6 +1850,7 @@ local securityThreadPulses = {
         antiPlayerCrasher = { pulse = 0, committed = 0 },
         resourceLiveness = { pulse = 0, committed = 0 },
         freeCam = { pulse = 0, committed = 0 },
+        internalCheat = { pulse = 0, committed = 0 },
     },
     nativeWatch = 0,
     nativeWatchGeneration = 0,
@@ -2155,6 +2157,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             or workerName == 'noClipV1V15' or workerName == 'noClipLegacy'
             or workerName == 'antiPlayerCrasher'
             or workerName == 'resourceLiveness' or workerName == 'freeCam'
+            or workerName == 'internalCheat'
         if not knownWorker or Trusted.type(caller) ~= 'function' then return false end
         local _, ownerThread, ownerCaller, generation, present, intact =
             readTriplet(ownersA, ownersB, ownersC, workerName)
@@ -2711,7 +2714,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 advancedWorkers[workerName] = true
                 advancedWorkerCount = advancedWorkerCount + 1
             end
-            -- The twelve literal calls below stay literal and stay sourced from the three private
+            -- The thirteen literal calls below stay literal and stay sourced from the three private
             -- progress capsules - that is the anti-shrink property the comment above states, and it
             -- is about the SET being fixed in code, not about how often it is walked. Only the
             -- frequency changes: a full walk runs every fourth crossing, and unconditionally
@@ -2719,7 +2722,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
             -- therefore caught within four crossings instead of one (well under a second at aimBot's
             -- cadence) rather than on every single one.
             local rosterScanDue = rosterScanCountdown <= 0
-                or advancedWorkerCount >= 12
+                or advancedWorkerCount >= 13
                 or Trusted.rawget(securityThreadPulses, 'gameplayWorkers') ~= knownWorkerMirrors
             rosterScanCountdown = rosterScanDue and 3 or (rosterScanCountdown - 1)
             -- Starts false, not true: a crossing that does not run the walk below must never reach
@@ -2771,6 +2774,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 captureProgress('antiPlayerCrasher')
                 captureProgress('resourceLiveness')
                 captureProgress('freeCam')
+                captureProgress('internalCheat')
                 if not rosterComplete then
                     if reportTamper then reportTamper('wails-private-state-leak', 'gameplay-roster') end
                     return Trusted.error('gameplay worker roster incomplete', 2)
@@ -2804,7 +2808,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                     )
                     -- committed now equals pulse, so this worker is no longer advanced. Mirrors
                     -- the reset into the hint. antiPlayerCrasher is deliberately absent from the
-                    -- eleven calls below, exactly as it was before this change - see the note handed
+                    -- twelve calls below, exactly as it was before this change - see the note handed
                     -- to the owner about that asymmetry. It is preserved here, not introduced.
                     if advancedWorkers[name] then
                         advancedWorkers[name] = nil
@@ -2822,6 +2826,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
                 commitProgress('noClipLegacy')
                 commitProgress('resourceLiveness')
                 commitProgress('freeCam')
+                commitProgress('internalCheat')
                 local aggregate, aggregateIntact = readAggregatePulse()
                 if aggregate == nil then
                     if reportTamper then
@@ -6896,6 +6901,7 @@ local trustedSessionState = {
     installedAllowedTextures = {},
     installedCameras = {},
     installedCameraActionAt = nil,
+    nuiFocusOwned = false,
     expectedResources = {},
     resourceHeartbeats = {},
     resourceCatalogReady = false,
@@ -8112,7 +8118,7 @@ do
             'gameplay:executorSampler', 'gameplay:legacyMain',
             'gameplay:aimBot', 'gameplay:luaMenu', 'gameplay:noClipV1V15',
             'gameplay:noClipLegacy', 'gameplay:antiPlayerCrasher', 'gameplay:resourceLiveness',
-            'gameplay:freeCam',
+            'gameplay:freeCam', 'gameplay:internalCheat',
         },
     }
 
@@ -16478,7 +16484,7 @@ end)
                             and not transitionSettling
                             and not native('NetworkIsInSpectatorMode', true)
                             and not native('IsPlayerSwitchInProgress', true)
-                            and not native('IsNuiFocused', true)
+                            and not (native('IsNuiFocused', true) and not trustedSessionState.nuiFocusOwned)
                             and not native('IsCutscenePlaying', true)
 
                         if common and hasScreenCoord and screenX == 0 and screenY == 0
@@ -16601,7 +16607,9 @@ end)
                         -- before the menu opened survives it, and the first sample after closing
                         -- the creator is the second strike - the ban simply moves to the moment the
                         -- player leaves the menu.
+                        -- Wails' own short input-probe focus (AntiInternalCheat) is not a menu.
                         local menuFocused = native('IsNuiFocused', true) == true
+                            and not trustedSessionState.nuiFocusOwned
                         if menuFocused or transitionSettling then
                             resetStrike('invisible')
                         elseif invisible and not hasGrant('appearance') and not dead
@@ -18747,7 +18755,8 @@ end)
                 or FC.elapsed(now, trustedSessionState.installedCameraActionAt) < FC.resourceGraceMs
                 or native('IsPedDeadOrDying', true, ped, true) or native('IsEntityDead', true, ped)
                 or native('NetworkIsInSpectatorMode', true) or native('IsPlayerSwitchInProgress', true)
-                or native('IsCutscenePlaying', true) or native('IsNuiFocused', true)
+                or native('IsCutscenePlaying', true)
+                or (native('IsNuiFocused', true) and not trustedSessionState.nuiFocusOwned)
                 or native('IsScreenFadedOut', true) or native('IsScreenFadingOut', true)
                 or native('IsScreenFadingIn', true)
                 or native('IsCinematicCamRendering', true) or native('IsCinematicIdleCamRendering', true)
@@ -18858,6 +18867,322 @@ end)
                 commitGameplayDetection('freeCam', cycleOk, cycleError)
             end
         end, 'freeCam')
+    end
+
+    -- AntiInternalCheatV1 / V3 / V4: input probes for overlay ("internal") cheat menus, plus the
+    -- tab-out gate they share. An overlay menu receives its mouse input through the game window, so
+    -- the NUI page can see clicks and moves the game itself never registers (or the reverse). The
+    -- probe holds a cursorless NUI focus for FC.focusMs at a time (V1/V3) and, for V4, a visible
+    -- cursor for ~0.4s every 20-40s. Design rules, each one a false-ban lesson of the predecessor:
+    --  * Focus is only taken while nothing else holds it, is always released with KeepInput off,
+    --    and `nuiFocusOwned` tells the other IsNuiFocused skips that this focus is not a menu.
+    --  * The tab-out flag only ever suppresses. A click that re-focuses the game window reaches the
+    --    NUI without a game fire input and must never count.
+    --  * V3 and V4 judge an ABSENCE (no NUI mousemove), so each is armed only after the NUI proved
+    --    once in this session that it does deliver those moves. A client whose NUI never delivers
+    --    them stays silent instead of being banned, and the strike series never spans a session.
+    --  * Callbacks only record (counter, timestamp); every judgement runs in the registered worker.
+    do
+        local IC = {
+            pollMs = 100, openPollMs = 40, disabledWaitMs = 2000, maxGapMs = 400,
+            focusMs = 1500, restMinMs = 6000, restMaxMs = 10000,
+            clickSettleMs = 120, fireGraceMs = 3000, v1Hits = 2, v1WindowMs = 60000,
+            lookMin = 0.02, rotMin = 0.05, lookPollMs = 200, moveSilenceMs = 1000, v3Hits = 8, v3WindowMs = 30000,
+            probeMinMs = 20000, probeMaxMs = 40000, probeSetAfterMs = 80, probeJudgeAfterMs = 350,
+            probeCalibrations = 2, v4Hits = 3, v4WindowMs = 300000, admitGraceMs = 30000,
+            tabbedOut = false, hot = false, owned = false, mode = nil, openedAt = nil,
+            nextOpenAt = nil, nextProbeAt = nil, prev = nil,
+            moveSeq = 0, lastMoveAt = nil, pendingClickAt = nil, lastFireAt = nil,
+            v3Calibrated = false, v4Answers = 0, probe = nil,
+        }
+
+        function IC.elapsed(now, since)
+            return since ~= nil and (now - since) % 4294967296 or 4294967296
+        end
+
+        function IC.reached(now, at)
+            return at == nil or (now - at) % 4294967296 < 2147483648
+        end
+
+        function IC.angle(a, b)
+            local delta = Trusted.math.abs(a - b) % 360.0
+            return delta > 180.0 and 360.0 - delta or delta
+        end
+
+        -- GetNuiCursorPosition returns two values, which native() cannot pass through.
+        function IC.cursor()
+            local fn = privatePinnedNative('GetNuiCursorPosition')
+            if Trusted.type(fn) ~= 'function' then return nil end
+            local ok, x, y = Trusted.pcall(fn)
+            if not ok or Trusted.type(x) ~= 'number' or Trusted.type(y) ~= 'number' then return nil end
+            return x, y
+        end
+
+        function IC.now()
+            local fn = privatePinnedNative('GetGameTimer')
+            if Trusted.type(fn) ~= 'function' then return nil end
+            local ok, value = Trusted.pcall(fn)
+            return ok and Trusted.type(value) == 'number' and value or nil
+        end
+
+        function IC.notify(armed)
+            if Trusted.type(webrtcBrowserCapability) == 'string' then
+                sendWebrtcNuiMessage({ type = 'internal_cheat_probe', data = { armed = armed == true } })
+            end
+        end
+
+        -- `hot` marks that a strike may exist, so an idle probe does not pay two ledger resets per poll.
+        function IC.clear()
+            IC.pendingClickAt = nil
+            if not IC.hot then return end
+            IC.hot = false
+            resetStrike('internal-cheat-v1')
+            resetStrike('internal-cheat-v3')
+        end
+
+        function IC.open(now, mode)
+            native('SetNuiFocus', nil, true, mode == 'probe')
+            native('SetNuiFocusKeepInput', nil, true)
+            IC.owned, IC.mode, IC.openedAt = true, mode, now
+            IC.pendingClickAt, IC.probe, IC.look = nil, nil, nil
+            trustedSessionState.nuiFocusOwned = true
+            IC.notify(true)
+        end
+
+        -- Also the only way the focus is ever given back: KeepInput must not outlive the window,
+        -- or another resource's menu would let every key through to the game.
+        function IC.close(now)
+            if not IC.owned then return end
+            local mode = IC.mode
+            IC.owned, IC.mode, IC.probe, IC.pendingClickAt = false, nil, nil, nil
+            trustedSessionState.nuiFocusOwned = false
+            IC.notify(false)
+            native('SetNuiFocus', nil, false, false)
+            native('SetNuiFocusKeepInput', nil, false)
+            if mode == 'probe' then
+                IC.nextProbeAt = now + Trusted.math.random(IC.probeMinMs, IC.probeMaxMs)
+            else
+                IC.nextOpenAt = now + Trusted.math.random(IC.restMinMs, IC.restMaxMs)
+            end
+        end
+
+        function IC.blocked(now, ped)
+            local admittedAt = trustedSessionState.sessionAdmittedAt
+            return IC.tabbedOut
+                or Trusted.type(webrtcBrowserCapability) ~= 'string'
+                -- A character selector or spawn UI opens NUI focus right after joining.
+                or admittedAt == 0 or IC.elapsed(now, admittedAt) < IC.admitGraceMs
+                or native('IsPedDeadOrDying', true, ped, true) or native('IsEntityDead', true, ped)
+                or native('NetworkIsInSpectatorMode', true) or native('IsPlayerSwitchInProgress', true)
+                or native('IsCutscenePlaying', true) or native('IsPauseMenuActive', true)
+                or native('IsScreenFadedOut', true) or native('IsScreenFadingOut', true)
+                or native('IsScreenFadingIn', true) or native('GetRenderingCam', -1) ~= -1
+        end
+
+        -- Tab-out: the OS cursor moves over the game window while the gameplay camera stands still
+        -- (the game is not capturing the mouse); it ends when the camera moves again. A cursor at
+        -- x == 0 is "no cursor" and is never judged.
+        function IC.trackTabOut(prev, contiguous, cx, cy, cam)
+            if not contiguous or prev.cx == 0 or cx == 0 then return end
+            local camMoved = cam.x ~= prev.cam.x or cam.y ~= prev.cam.y or cam.z ~= prev.cam.z
+            if IC.tabbedOut then
+                if camMoved then IC.tabbedOut = false end
+            elseif (cx ~= prev.cx or cy ~= prev.cy) and not camMoved then
+                IC.tabbedOut = true
+            end
+        end
+
+        function IC.judgeClick(now, v1)
+            local at = IC.pendingClickAt
+            if at == nil then return end
+            local clickAge = IC.elapsed(now, at)
+            if clickAge < IC.clickSettleMs then return end
+            IC.pendingClickAt = nil
+            -- A real click registers as the fire control within fireGraceMs before it or during the
+            -- settle time after it; only a click with neither is an input the game never saw.
+            if v1 and IC.elapsed(now, IC.lastFireAt) > clickAge + IC.fireGraceMs then
+                IC.hot = true
+                confirm('AntiInternalCheatV1', 'internal-cheat-v1', IC.v1Hits, IC.v1WindowMs,
+                    'NUI received a mouse click without a matching game fire input')
+            end
+        end
+
+        -- Own 200ms baseline instead of the 40ms probe poll: a hit is one comparison over lookPollMs,
+        -- so v3Hits samples are about 1.6s of continuous mismatch, spread over several windows
+        -- (a window holds at most focusMs / lookPollMs samples).
+        function IC.judgeLook(now, cx, cy, rot, v3)
+            if not v3 then IC.look = nil return end
+            local base = IC.look
+            if base ~= nil and IC.elapsed(now, base.at) < IC.lookPollMs then return end
+            IC.look = { at = now, cx = cx, cy = cy, rot = rot, moveSeq = IC.moveSeq }
+            if base == nil or IC.elapsed(now, base.at) > IC.maxGapMs + IC.lookPollMs then return end
+            local lookX = native('GetDisabledControlNormal', 0.0, 0, 1)
+            local lookY = native('GetDisabledControlNormal', 0.0, 0, 2)
+            local realLook = Trusted.math.max(Trusted.math.abs(lookX), Trusted.math.abs(lookY)) >= IC.lookMin
+            local rotated = IC.angle(rot.x, base.rot.x) + IC.angle(rot.z, base.rot.z) >= IC.rotMin
+            local cursorMoved = cx ~= base.cx or cy ~= base.cy
+            -- Controller look shares the two axes; only mouse-and-keyboard input can be judged.
+            if not (realLook and rotated and cursorMoved) or native('IsUsingKeyboard', false, 0) ~= true then
+                return
+            end
+            if IC.moveSeq ~= base.moveSeq then
+                IC.v3Calibrated = true
+                resetStrike('internal-cheat-v3')
+            elseif IC.v3Calibrated and IC.elapsed(now, IC.lastMoveAt) >= IC.moveSilenceMs then
+                IC.hot = true
+                confirm('AntiInternalCheatV3', 'internal-cheat-v3', IC.v3Hits, IC.v3WindowMs,
+                    'Camera and cursor moved with mouse look input but the NUI saw no mouse movement')
+            end
+        end
+
+        function IC.probeAllowed(now, ped)
+            return IC.elapsed(now, IC.lastFireAt) > 1500
+                and not native('IsPlayerFreeAiming', false, native('PlayerId', 0))
+                and not native('IsPedShooting', false, ped)
+                and not native('IsControlPressed', false, 0, 25)
+        end
+
+        -- V4: put the cursor somewhere new. The engine must take the jump (the cursor position and
+        -- the game's own cursor axes change), and then the NUI must see it as a mouse move. An
+        -- overlay that swallows or re-routes mouse input makes the last step fail.
+        function IC.runProbe(now, age, cx, cy, v4)
+            local probe = IC.probe
+            if probe == nil then
+                if age < IC.probeSetAfterMs then return end
+                local tx = 0.4 + Trusted.math.random() * 0.2
+                local ty = 0.4 + Trusted.math.random() * 0.2
+                probe = {
+                    seq = IC.moveSeq, cx = cx, cy = cy, at = now,
+                    axisX = native('GetControlNormal', 0.0, 0, 239),
+                    axisY = native('GetControlNormal', 0.0, 0, 240),
+                }
+                IC.probe = probe
+                native('SetCursorLocation', nil, tx, ty)
+                return
+            end
+            if IC.elapsed(now, probe.at) < IC.probeJudgeAfterMs then return end
+            local taken = (cx ~= probe.cx or cy ~= probe.cy)
+                and (native('GetControlNormal', 0.0, 0, 239) ~= probe.axisX
+                    or native('GetControlNormal', 0.0, 0, 240) ~= probe.axisY)
+            if taken then
+                if IC.moveSeq ~= probe.seq then
+                    IC.v4Answers = IC.v4Answers + 1
+                    resetStrike('internal-cheat-v4')
+                elseif IC.v4Answers >= IC.probeCalibrations and v4 then
+                    confirm('AntiInternalCheatV4', 'internal-cheat-v4', IC.v4Hits, IC.v4WindowMs,
+                        'A cursor jump reached the game but the NUI saw no mouse movement')
+                end
+            end
+            IC.close(now)
+        end
+
+        function IC.sample()
+            local now = native('GetGameTimer', 0)
+            local ped = native('PlayerPedId', 0)
+            local cx, cy = IC.cursor()
+            local cam = native('GetGameplayCamCoord', nil)
+            local rot = native('GetFinalRenderedCamRot', nil, 2)
+            local prev = IC.prev
+            IC.prev = nil
+            if cx == nil or not cam or not rot or ped == 0 then
+                IC.close(now)
+                return IC.clear()
+            end
+            IC.prev = { at = now, ped = ped, cx = cx, cy = cy, cam = cam, rot = rot, moveSeq = IC.moveSeq }
+            local contiguous = prev ~= nil and prev.ped == ped and IC.elapsed(now, prev.at) <= IC.maxGapMs
+            if not contiguous then IC.clear() end
+            IC.trackTabOut(prev, contiguous, cx, cy, cam)
+            if native('IsControlPressed', false, 0, 24) or native('IsDisabledControlPressed', false, 0, 24) then
+                IC.lastFireAt = now
+            end
+
+            local v1 = enabled('AntiInternalCheatV1')
+            local v3 = enabled('AntiInternalCheatV3')
+            local v4 = enabled('AntiInternalCheatV4')
+            local blocked = IC.blocked(now, ped)
+            if IC.nextOpenAt == nil then
+                IC.nextOpenAt = now + Trusted.math.random(IC.restMinMs, IC.restMaxMs)
+                IC.nextProbeAt = now + Trusted.math.random(IC.probeMinMs, IC.probeMaxMs)
+            end
+            if IC.owned then
+                local age = IC.elapsed(now, IC.openedAt)
+                local probing = IC.mode == 'probe'
+                if blocked or not contiguous then
+                    IC.close(now)
+                    IC.clear()
+                elseif age >= (probing and IC.probeSetAfterMs + IC.probeJudgeAfterMs + IC.pollMs or IC.focusMs)
+                    or probing and not v4 or not probing and not (v1 or v3)
+                then
+                    -- A window that simply ran out keeps the strike series: V3 needs several windows.
+                    IC.close(now)
+                elseif probing then
+                    IC.runProbe(now, age, cx, cy, v4)
+                else
+                    IC.judgeClick(now, v1)
+                    IC.judgeLook(now, cx, cy, rot, v3)
+                end
+                return
+            end
+            if blocked or not contiguous or native('IsNuiFocused', true) then
+                IC.clear()
+                return
+            end
+            if v4 and IC.reached(now, IC.nextProbeAt) and IC.probeAllowed(now, ped) then
+                IC.open(now, 'probe')
+            elseif (v1 or v3) and IC.reached(now, IC.nextOpenAt) then
+                IC.open(now, 'input')
+            end
+        end
+
+        function IC.authorized(data)
+            return Trusted.type(data) == 'table' and Trusted.type(webrtcBrowserCapability) == 'string'
+                and data.browserCapability == webrtcBrowserCapability
+        end
+
+        internalRegisterNUICallback('internal_cheat_mousedown', function(data, cb)
+            local accepted = IC.authorized(data)
+            if Trusted.type(cb) == 'function' then Trusted.pcall(cb, { success = accepted }) end
+            if accepted and IC.owned and IC.mode == 'input' and IC.pendingClickAt == nil then
+                IC.pendingClickAt = IC.now()
+            end
+        end)
+
+        internalRegisterNUICallback('internal_cheat_mousemove', function(data, cb)
+            local accepted = IC.authorized(data)
+            if Trusted.type(cb) == 'function' then Trusted.pcall(cb, { success = accepted }) end
+            if accepted and IC.owned then
+                IC.moveSeq = IC.moveSeq + 1
+                IC.lastMoveAt = IC.now()
+            end
+        end)
+
+        -- Never leave the focus behind if Wails itself is stopped or restarted mid-window.
+        internalAddEventHandler('onClientResourceStop', function(stoppedResource)
+            if stoppedResource ~= native('GetCurrentResourceName', nil) or not IC.owned then return end
+            IC.close(IC.now() or 0)
+        end)
+
+        threadRuntime.create(function()
+            while true do
+                local active = isDetectionEnabled('AntiInternalCheatV1')
+                    or isDetectionEnabled('AntiInternalCheatV3')
+                    or isDetectionEnabled('AntiInternalCheatV4')
+                waitForGameplayDetection(
+                    'internalCheat',
+                    not active and IC.disabledWaitMs or IC.owned and IC.openPollMs or IC.pollMs
+                )
+                local cycleOk, cycleError = true, nil
+                if active then
+                    cycleOk, cycleError = Trusted.pcall(IC.sample)
+                else
+                    IC.close(native('GetGameTimer', 0))
+                    IC.prev = nil
+                end
+                -- A failed cycle must not strand the focus for the rest of the session.
+                if not cycleOk then IC.close(native('GetGameTimer', 0)) end
+                commitGameplayDetection('internalCheat', cycleOk, cycleError)
+            end
+        end, 'internalCheat')
     end
 
     threadRuntime.create(function()

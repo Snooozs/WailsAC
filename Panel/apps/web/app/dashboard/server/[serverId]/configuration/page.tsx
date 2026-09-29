@@ -161,7 +161,8 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Client Detections",
     description: "Prevent client-side cheats and exploits",
     detections: [
-      "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiFreeCam", "AntiFreeCamInput", "AntiFreeCamLookAway", "SpeedHack", "AntiNoRagdoll",
+      "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiFreeCam", "AntiFreeCamInput", "AntiFreeCamLookAway",
+      "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "SpeedHack", "AntiNoRagdoll",
       "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
       "AntiPedModelChange", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
       "AntiSoloSession",
@@ -404,6 +405,9 @@ const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   AntiFreeCam: "Anti FreeCam",
   AntiFreeCamInput: "Anti FreeCam (Movement Keys)",
   AntiFreeCamLookAway: "Anti FreeCam (Look-Away)",
+  AntiInternalCheatV1: "Anti Internal Cheat (Mouse Click)",
+  AntiInternalCheatV3: "Anti Internal Cheat (Mouse Move)",
+  AntiInternalCheatV4: "Anti Internal Cheat (Cursor Probe)",
   SpeedHack: "Anti SpeedHack",
   AimBot: "Aimbot",
   AntiPlayerCrasher: "Anti-Player Crasher",
@@ -459,6 +463,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
   "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiFreeCamInput", "AntiFreeCamLookAway",
+  "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4",
 ]);
 
 function detectionWarning(key: string) {
@@ -645,6 +650,15 @@ function optionDescription(key: string) {
   }
   if (key === "AntiFreeCamLookAway") {
     return "Bans within about a second when the game camera faces away from the player (the player behind the camera and off screen). First person, aiming scopes, cinematic and hint cameras and passenger or turret seats are skipped, as are resource cameras and the two seconds after one.";
+  }
+  if (key === "AntiInternalCheatV1") {
+    return "Detects cheat overlays and internal cheat menus (mouse clicks).";
+  }
+  if (key === "AntiInternalCheatV3") {
+    return "Detects cheat overlays and internal cheat menus (mouse movement).";
+  }
+  if (key === "AntiInternalCheatV4") {
+    return "Detects cheat overlays and internal cheat menus that block mouse input.";
   }
   if (key === "AntiPlayerCrasher") {
     return "Detects major player-crashing methods used by cheaters.";

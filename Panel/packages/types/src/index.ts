@@ -462,6 +462,9 @@ export const DETECTION_GROUPS = [
       "AntiFreeCam",
       "AntiFreeCamInput",
       "AntiFreeCamLookAway",
+      "AntiInternalCheatV1",
+      "AntiInternalCheatV3",
+      "AntiInternalCheatV4",
       "AntiNoRagdoll",
       "AntiSpectate",
       "AntiSuperJump",
@@ -654,6 +657,9 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiFreeCam: false,
   AntiFreeCamInput: false,
   AntiFreeCamLookAway: false,
+  AntiInternalCheatV1: false,
+  AntiInternalCheatV3: false,
+  AntiInternalCheatV4: false,
   AntiNoRagdoll: false,
   AntiSpectate: false,
   AntiSuperJump: false,
@@ -1046,7 +1052,7 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
  * WIDE_CONFIGURATION_MIN_VERSION on, which accept 1024. A new detection key goes into this list. */
 export const LEGACY_CONFIGURATION_KEY_LIMIT = 128;
 export const WIDE_CONFIGURATION_MIN_VERSION = "0.3.72";
-export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiFreeCamInput", "AntiFreeCamLookAway"];
+export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiFreeCamInput", "AntiFreeCamLookAway", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4"];
 
 /** Canonical serializer shared by Panel writes and ingress reads. Prisma's `Int` is JSON-safe,
  * but retain explicit runtime guards so a rolling deployment or malformed test fixture cannot

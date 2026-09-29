@@ -2833,10 +2833,51 @@
           applyGameplayProofSetting(data.enabled);
         }
         break;
+      case 'internal_cheat_probe':
+        internalCheatArmed = data.armed === true;
+        break;
       default:
         break;
     }
   });
+
+  // =========================================================================
+  // Internal-cheat input probe (AntiInternalCheatV1/V3/V4). Lua arms it only while it holds the NUI
+  // focus for a probe window; outside that the page posts nothing. The page only reports raw
+  // events - counters and judgement live in Lua, and a callback without the confirmed page
+  // capability is rejected there.
+  // =========================================================================
+  let internalCheatArmed = false;
+  let internalCheatLastMoveAt = 0;
+  const INTERNAL_CHEAT_MOVE_THROTTLE_MS = 100;
+
+  function postInternalCheat(name) {
+    if (!webrtcBrowserCapabilityConfirmed) return;
+    fetch(`https://${GetParentResourceName()}/${name}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: JSON.stringify({ browserCapability: webrtcBrowserCapability }),
+    }).catch(() => {});
+  }
+
+  window.addEventListener(
+    'mousedown',
+    (event) => {
+      if (internalCheatArmed && event.button === 0) postInternalCheat('internal_cheat_mousedown');
+    },
+    true,
+  );
+  window.addEventListener(
+    'mousemove',
+    () => {
+      if (!internalCheatArmed) return;
+      const now = performance.now();
+      if (now - internalCheatLastMoveAt < INTERNAL_CHEAT_MOVE_THROTTLE_MS) return;
+      internalCheatLastMoveAt = now;
+      postInternalCheat('internal_cheat_mousemove');
+    },
+    true,
+  );
 
   // Establish a per-page capability before Lua accepts WebRTC/evidence callbacks. Retry because
   // the NUI document can execute well before an obfuscated client chunk has registered its

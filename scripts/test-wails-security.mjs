@@ -17189,6 +17189,7 @@ const inlineLegacyAuthorityVector = `
     antiPlayerCrasher = { pulse = 0, committed = 0 },
     resourceLiveness = { pulse = 0, committed = 0 },
     freeCam = { pulse = 0, committed = 0 },
+    internalCheat = { pulse = 0, committed = 0 },
   }, gameplayThread = 0 }
   local Trusted = {
     type = type,
@@ -17343,6 +17344,7 @@ const inlineLegacyAuthorityVector = `
   registerWorker('antiPlayerCrasher', passiveWorker('antiPlayerCrasher'))
   registerWorker('resourceLiveness', nativeWorker)
   registerWorker('freeCam', passiveWorker('freeCam'))
+  registerWorker('internalCheat', passiveWorker('internalCheat'))
 
   assert(enabled('Teleport') == true and enabledCalls == 1)
   assert(poisonUpvalue(enabled, 'authorityA', function() return false end))
@@ -17406,7 +17408,7 @@ const inlineLegacyAuthorityVector = `
   for _, requiredWorker in ipairs({
     'nativeInvariant', 'vanity', 'legacyLocalGuard', 'executorSampler',
     'legacyMain', 'aimBot', 'luaMenu',
-    'noClipV1V15', 'noClipLegacy', 'antiPlayerCrasher', 'resourceLiveness', 'freeCam',
+    'noClipV1V15', 'noClipLegacy', 'antiPlayerCrasher', 'resourceLiveness', 'freeCam', 'internalCheat',
   }) do
     assert(type(securityThreadPulses.gameplayWorkers[requiredWorker]) == 'table')
   end
@@ -17613,7 +17615,7 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-assert.equal(legacyDetectionItems.length, 140, "legacy/current detection catalog unexpectedly changed");
+assert.equal(legacyDetectionItems.length, 143, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
