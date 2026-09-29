@@ -154,7 +154,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     category: "Main",
     title: "Executors Detections",
     description: "Detect and block cheat executors and exploits",
-    detections: ["AntiDevTools"],
+    detections: ["AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4"],
   },
   {
     category: "Main",
@@ -162,7 +162,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     description: "Prevent client-side cheats and exploits",
     detections: [
       "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiFreeCam", "AntiFreeCamInput", "AntiFreeCamLookAway",
-      "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "SpeedHack", "AntiNoRagdoll",
+      "SpeedHack", "AntiNoRagdoll",
       "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
       "AntiPedModelChange", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
       "AntiSoloSession",
@@ -212,7 +212,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     description: "Resource, task and voice protection",
     detections: [
       "AntiResourceStop", "AntiResourceInjection", "AntiMonitorInjection", "AntiCodeInjection",
-      "AntiExecutorApi", "AntiThreadInjection", "AntiTxAdminSpoof",
+      "AntiExecutorApi", "AntiThreadInjection", "AntiTxAdminSpoof", "AntiDevTools",
       "AntiClearTasks", "AntiBurnPlayer", "AntiVoiceExploits", "ForcedAnimationBlock",
     ],
     policy: ["BlackListedAnimations"],
