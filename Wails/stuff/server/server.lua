@@ -8364,12 +8364,14 @@ end
 -- window below covers initial client resource startup (NUI/WebCrypto handshake); ongoing liveness
 -- after that point is owned by the client heartbeat (see near sendClientInit further below), not
 -- by this state machine - it only has to prove the encrypted carrier ever came up at all.
--- Generous on purpose (raised from 30s 2026-07-22 after a false kick): this window only has to
--- cover the one-shot NUI/WebCrypto handshake, not anti-hook confirmation, and it now starts at a
--- real sign of life (see TRANSPORT_SPAWN_TIMEOUT_MS below) instead of at playerJoining/connect
--- time - a bypass client that skips the handshake entirely never gets a valid session either way
--- and is still caught, just later.
-local TRANSPORT_INIT_TIMEOUT_MS = 150000
+-- Generous on purpose (raised from 30s 2026-07-22 after a false kick, from 150s to 180s
+-- 2026-09-30 for slow joins through character-select screens and content-heavy servers): this
+-- window only has to cover the one-shot NUI/WebCrypto handshake, not anti-hook confirmation, and
+-- it now starts at a real sign of life (see TRANSPORT_SPAWN_TIMEOUT_MS below) instead of at
+-- playerJoining/connect time - a bypass client that skips the handshake entirely never gets a
+-- valid session either way and is still caught, just later. The player sits in the strict solo
+-- bucket for the whole window, so a longer one costs a stalled client nothing but its own join.
+local TRANSPORT_INIT_TIMEOUT_MS = 180000
 -- playerJoining (and the resource-restart recovery paths: wails:requestInit, the watchdog's own
 -- proactive re-init below) all fire long before a client on a content-heavy server has necessarily
 -- finished streaming in - counting the bootstrap window from that moment punishes ordinary
@@ -8399,7 +8401,7 @@ WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS = 3
 -- transport readiness. This bound exists so that never arriving at all (broken client, or a real
 -- bypass attempt that blocks only this one event) doesn't isolate someone forever: kicked, never
 -- banned, once it elapses - same fail-closed-not-guilty reasoning as TRANSPORT_INIT_TIMEOUT_MS.
-local HEARTBEAT_FIRST_MISS_GRACE_MS = 150000
+local HEARTBEAT_FIRST_MISS_GRACE_MS = 180000
 WailsSessionSecurityPrivate.bootstrapWatchdogLastCheckAt = GetGameTimer()
 
 WailsSessionSecurityPrivate.extendBootstrapDeadline = function(deadline, extensionMs)
@@ -23190,6 +23192,124 @@ end)
     end)
 
 
+    -- Population arrives in waves whenever the world changes under a player: the join, and every
+    -- routing-bucket move (multicharacter and housing scripts put a player into a private bucket,
+    -- where the game fills the new surroundings at once, sitting scenario peds included). Those
+    -- entities are Population type 5, and FXServer derives HasEntityBeenMarkedAsNoLongerNeeded from
+    -- `popType == POPTYPE_RANDOM_AMBIENT` itself (ServerGameState_Scripting.cpp, GH-2203), so the
+    -- "released" marker is true for every one of them: it is not evidence of a menu spawn. The
+    -- released-ped lane therefore waits out this window. Only events the server itself controls
+    -- open it (a bucket change, the admission); a teleport or respawn is client-driven and never
+    -- does, so a cheater cannot open it on demand.
+    serverLaneState.releasedPedArrival = {
+        graceMs = 180000,
+        pollMs = 500,
+        logEveryMs = 5000,
+        bucket = {},
+        epoch = {},
+        changedAt = {},
+        loggedAt = {},
+    }
+
+    -- Records the sender's routing bucket, and the moment it last changed (or was first seen). Read
+    -- lazily by the judgement as well: a ped can arrive within one poll of the bucket move.
+    function serverLaneState.refreshPedArrival(src, now)
+        local arrival = serverLaneState.releasedPedArrival
+        local bucketReadOk, bucket = pcall(GetPlayerRoutingBucket, src)
+        if not bucketReadOk or type(bucket) ~= 'number' then return end
+        local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
+        if arrival.changedAt[src] == nil or arrival.bucket[src] ~= bucket or arrival.epoch[src] ~= epoch then
+            arrival.bucket[src], arrival.epoch[src], arrival.changedAt[src] = bucket, epoch, now
+        end
+    end
+
+    function serverLaneState.pollPedArrivals(now)
+        local arrival = serverLaneState.releasedPedArrival
+        local seen = {}
+        for _, name in ipairs(GetPlayers()) do
+            local src = tonumber(name)
+            if src then
+                seen[src] = true
+                serverLaneState.refreshPedArrival(src, now)
+            end
+        end
+        for src in pairs(arrival.changedAt) do
+            if not seen[src] then
+                arrival.bucket[src], arrival.epoch[src] = nil, nil
+                arrival.changedAt[src], arrival.loggedAt[src] = nil, nil
+            end
+        end
+    end
+
+    -- True while the sender is inside a population wave. A missing record never reads as settled
+    -- (it is refreshed first), and a missing admission simply contributes nothing.
+    function serverLaneState.pedArrivalGrace(src, now)
+        local arrival = serverLaneState.releasedPedArrival
+        local P = WailsSessionSecurityPrivate
+        serverLaneState.refreshPedArrival(src, now)
+        local changedAt, admittedAt = arrival.changedAt[src], P.admittedAt[src]
+        local sinceChange = type(changedAt) == 'number' and P.timerElapsed(now, changedAt) or nil
+        local sinceAdmit = type(admittedAt) == 'number' and P.timerElapsed(now, admittedAt) or nil
+        local inGrace = (sinceChange ~= nil and sinceChange < arrival.graceMs)
+            or (sinceAdmit ~= nil and sinceAdmit < arrival.graceMs)
+        return inGrace, sinceChange, sinceAdmit
+    end
+
+    -- One line of context for a released ped, for the ban reason and the player's devlog: distance to
+    -- the sender, routing buckets, the population type the server saw, the creating script (none
+    -- for population) and how long ago the last arrival event was. Every read is best-effort.
+    function serverLaneState.describeReleasedPed(ped, sender, sinceChange, sinceAdmit)
+        local function read(fn, ...)
+            local ok, value = pcall(fn, ...)
+            if ok and value ~= nil then return value end
+            return nil
+        end
+        local pedCoords = read(GetEntityCoords, ped)
+        local senderPed = read(GetPlayerPed, sender)
+        local senderCoords = senderPed and senderPed ~= 0 and read(GetEntityCoords, senderPed) or nil
+        local distance = 'n/a'
+        if pedCoords and senderCoords then
+            local distanceOk, meters = pcall(function() return #(pedCoords - senderCoords) end)
+            if distanceOk and type(meters) == 'number' then distance = ('%.1fm'):format(meters) end
+        end
+        local function milliseconds(value)
+            if type(value) ~= 'number' or value ~= value or value == math.huge then return 'n/a' end
+            return ('%dms'):format(math.floor(value))
+        end
+        local parts = {
+            'dist=' .. distance,
+            'bucket=' .. tostring(read(GetPlayerRoutingBucket, sender)) .. '/' .. tostring(read(GetEntityRoutingBucket, ped)),
+            'pop=' .. tostring(read(GetEntityPopulationType, ped)),
+            'script=' .. tostring(read(GetEntityScript, ped)),
+            'sinceBucket=' .. milliseconds(sinceChange),
+            'sinceAdmit=' .. milliseconds(sinceAdmit),
+        }
+        return table.concat(parts, ' ')
+    end
+
+    function serverLaneState.logReleasedPedSkip(sender, ped, model, sinceChange, sinceAdmit, now)
+        local arrival = serverLaneState.releasedPedArrival
+        local lastLoggedAt = arrival.loggedAt[sender]
+        if lastLoggedAt ~= nil and WailsSessionSecurityPrivate.timerElapsed(now, lastLoggedAt) < arrival.logEveryMs then
+            return
+        end
+        arrival.loggedAt[sender] = now
+        logPlayerDev(sender, ('released ped left alone during the arrival window: model=%s %s'):format(
+            tostring(model), serverLaneState.describeReleasedPed(ped, sender, sinceChange, sinceAdmit)
+        ))
+    end
+    -- END released ped arrival window
+
+    CreateThread(function()
+        while true do
+            Wait(serverLaneState.releasedPedArrival.pollMs)
+            if enabled('SpawnPed') then
+                local pollOk, pollError = pcall(serverLaneState.pollPedArrivals, GetGameTimer())
+                if not pollOk then logDev('ped arrival poll failed: ' .. tostring(pollError)) end
+            end
+        end
+    end)
+
     -- Network ownership can migrate after creation. Both AIv2 prevention and AntiThrowVehicles
     -- require current and first owner to remain bound to the same connected player. A failed or
     -- incomplete read is inconclusive and must not cancel an entity.
@@ -23283,22 +23403,42 @@ end)
     end
 
     -- SpawnPed on the released lane. A menu that spawns a networked ped and releases it at once
-    -- lands here as population type 5 and never meets the type-6/7 check. Ambient peds are type 5
-    -- as well but never carry the released marker, which is why the same stable-owner + marker
-    -- evidence as AIv2 is required. Only a server-side intent or entity grant attributes the ped;
-    -- a client script that networks and releases its own ped is banned exactly like on 6/7.
+    -- lands here as population type 5 and never meets the type-6/7 check. The released marker adds
+    -- nothing to that: FXServer computes it from the population type (see the arrival window above),
+    -- so an ambient ped carries it as well -- the first live false ban (a multicharacter scene's
+    -- sitting ped) came from assuming otherwise. What separates the two is context, hence the
+    -- arrival window. Only a server-side intent or entity grant attributes the ped; a client script
+    -- that networks and releases its own ped is banned exactly like on 6/7. The ban reason carries
+    -- the context (distance, buckets, timings) so a repeat is diagnosable from the panel alone.
     local function handleUnattributedReleasedPed(ped, sender)
         if not hasPedAiV2Evidence(ped, sender) then return false end
         local modelOk, model = pcall(GetEntityModel, ped)
         if not modelOk or type(model) ~= 'number' or model == 0 then return false end
+        local now = GetGameTimer()
+        -- A fault in the window bookkeeping is a missed judgement, never a ban: a false ban costs
+        -- a customer more than one missed ped, and the lane is otherwise silent about it.
+        local graceOk, inGrace, sinceChange, sinceAdmit = pcall(serverLaneState.pedArrivalGrace, sender, now)
+        if not graceOk then
+            logDev('released ped arrival window failed: ' .. tostring(inGrace))
+            return false
+        end
+        if inGrace then
+            pcall(serverLaneState.logReleasedPedSkip, sender, ped, model, sinceChange, sinceAdmit, now)
+            return false
+        end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') == true
             or WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 1, model) == true
         then
             return false
         end
         if not DoesEntityExist(ped) or not entityRemainsAttributedToPlayer(ped, sender) then return false end
+        local detailOk, detail = pcall(serverLaneState.describeReleasedPed, ped, sender, sinceChange, sinceAdmit)
+        if not detailOk then detail = 'context unavailable' end
         CancelEvent()
-        ban(sender, 'SpawnPed', 'Created a ped and released it immediately without a script: ' .. tostring(model))
+        logPlayerDev(sender, ('released ped without a script: model=%s %s'):format(tostring(model), detail))
+        ban(sender, 'SpawnPed', ('Created a ped and released it immediately without a script: %s (%s)'):format(
+            tostring(model), detail
+        ))
         return true
     end
 

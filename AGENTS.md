@@ -912,6 +912,13 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   (8,5–11,5 s) hielt damit jeden Join ~10 s fest. Vor der Admission zykelt `luaMenu` deshalb jede Sekunde
   **ohne** Prüfung (Gameplay-Urteile zählen vorher ohnehin nicht), danach unverändert — so bleibt der
   2-in-25-s-Abstand von `confirm()` erhalten. Ein neuer langsamer Gameplay-Worker braucht dieselbe Behandlung.
+- **Maximale Reinladezeit in der Solo-Session: 180 s (Owner-Vorgabe 2026-09-30; 30 s → 150 s am
+  2026-08-29 → 180 s).** `TRANSPORT_INIT_TIMEOUT_MS` (Bootstrap-Fenster bis `ready`) und
+  `HEARTBEAT_FIRST_MISS_GRACE_MS` (Zeit im strikten Solo-Bucket bis zum ersten Heartbeat) sind beide
+  180000 und in `test-wails-security.mjs` gepinnt. Der Spieler sitzt die ganze Zeit im Solo-Bucket, ein
+  längeres Fenster kostet einen hängenden Client also nur den eigenen Join; der Ablauf ist weiterhin nur
+  ein Kick, nie ein Ban. Die abgeleitete Zählergrenze des ersten Heartbeats (`8 + 180000/2000`) bleibt weit
+  unter dem 320er Key-Batch.
 - **NUI-Start ist ein bestätigter Handshake.** `ui.js`s Secure-Transport-Block meldet sich erst nach
   installiertem Browser-Message-Listener über `secure_transport_browser_ready`; Lua puffert die
   Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach
@@ -2038,8 +2045,29 @@ deployed/getestet.
   `SetPedAsNoLongerNeeded` bekommt, kommt als Population-Type 5 an und lief an SpawnPed (nur 6/7)
   vorbei. `handleUnattributedReleasedPed` bannt ihn jetzt unter `SpawnPed`, wenn die AIv2-Evidenz
   (stabiler Owner + Released-Marker) hält und weder serverseitiger Intent noch Entity-Grant existiert.
-  Ambient-Peds tragen den Marker nicht. Wie auf 6/7 zählt ein client-seitig vernetzter und freigegebener
-  Script-Ped als unattributiert. AntiKill cancelt zusätzlich jeden Kugeltreffer (`damageType` 3/10) auf
+  Wie auf 6/7 zählt ein client-seitig vernetzter und freigegebener Script-Ped als unattributiert.
+  **Der Released-Marker ist kein eigenes Signal (Korrektur 2026-09-30, erster Live-Fehlban).**
+  FXServer berechnet `HasEntityBeenMarkedAsNoLongerNeeded` als `entity->deleting || popType ==
+  POPTYPE_RANDOM_AMBIENT` (`ServerGameState_Scripting.cpp`, Kommentar GH-2203: bewusst eine Näherung).
+  Die Lane läuft nur bei Population-Type 5, der Marker ist dort also immer wahr; die frühere Aussage
+  „Ambient-Peds tragen den Marker nicht" war falsch. Der erste Kunde wurde im Multichar-Bildschirm
+  gebannt (`A_M_Y_Salton_01`, ein sitzender Population-Ped; `um-multicharacter` enthält keinen einzigen
+  Ped-Spawn): der Spieler wird in einen privaten Bucket versetzt, dort füllt das Spiel die Umgebung
+  sofort mit Population. Darum wartet die Lane ein **Arrival-Fenster von 180 s** ab
+  (`serverLaneState.releasedPedArrival`): es öffnet ab dem letzten beobachteten Routing-Bucket-Wechsel
+  des Senders (oder dem ersten Sichten, poll 500 ms plus lazy im Urteil) und ab der Admission, nie durch
+  Client-Ereignisse wie Teleport oder Respawn, damit ein Cheater es nicht bei Bedarf öffnen kann. Im
+  Fenster wird weder gecancelt noch gebannt noch ein Intent verbraucht; der Ped steht gedrosselt im
+  Devlog. Ein Fehler in der Fensterlogik heißt „nicht urteilen", nie „bannen". Die Ban-Reason trägt jetzt
+  Kontext (`dist`, `bucket=Spieler/Ped`, `pop`, `script`, `sinceBucket`, `sinceAdmit`), damit ein
+  Wiederholungsfall allein aus dem Panel diagnostizierbar ist. **Offen/akzeptiert:** ein Menü-Spawn in
+  den ersten 180 s nach Join oder Bucket-Wechsel wird von dieser Lane nicht beurteilt, und auf Servern
+  mit NPC-Population kann eine spätere Population-Welle (z. B. Respawn im Krankenhaus) weiterhin einen
+  Type-5-Ped erzeugen, den der Ped selbst nicht von einem Menü-Spawn unterscheidet — Population-Nachweis
+  (Types 1–4) und Nähe-Regel wurden erwogen und vom Owner bewusst nicht gewählt; erst Livedaten aus der
+  Reason entscheiden. `SpawnVehicle` (released-Lane) teilt dieselbe Marker-Annahme, hat aber echte
+  Zusatzsignale (`HasVehicleBeenOwnedByPlayer`, Staged-Evidenz) und ist hier nicht angefasst.
+  AntiKill cancelt zusätzlich jeden Kugeltreffer (`damageType` 3/10) auf
   einen fremden Spieler, dessen Payload-Waffe der Schütze laut Replikation nicht hält, auch mit
   `parentGlobalId ~= 0`; einzige Ausnahme ist ein Wechsel innerhalb von 750 ms (`weaponHistory`), im
   Fahrzeug wird nicht geurteilt. Drei in 10 s → Ban. Tests: `test-server-lanes.mjs`.

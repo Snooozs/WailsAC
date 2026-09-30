@@ -29,6 +29,7 @@ const damageBlock = between("        local lane = serverLaneState\n        local
 const claimPairing = between("        if previous then\n            state.previousSkip", "            state.previousHitAt = previous.hitAt\n        end", "skip claim pairing", true);
 const sanitizeLiveState = between("local function sanitizeClientLiveState(data)", "\n    return state\nend", "sanitizeClientLiveState", true);
 const killBlock = between("        -- Kill Player (magic bullet)", "        if antiSuperPunchActive and fists then", "kill lane");
+const pedArrival = between("    -- Population arrives in waves whenever the world changes under a player", "    -- END released ped arrival window", "ped arrival window");
 const releasedPedHelpers = between("    local function entityRemainsAttributedToPlayer(entity, sender)", "    local function readAntiThrowVehicleSpeed(", "released ped helpers");
 const releasedVehicleBan = between("    local function banUnattributedReleasedVehicle", "    local function handleReleasedVehicleCreation", "released vehicle ban");
 const warpBlock = between("                                -- Warp into a vehicle.", "                                if current then\n", "vehicle warp lane");
@@ -194,6 +195,11 @@ ${killBlock}
 end
 function NetworkGetFirstEntityOwner(e) return entities[e] and (entities[e].firstOwner or entities[e].owner) or -1 end
 function HasEntityBeenMarkedAsNoLongerNeeded(e) return entities[e].released == true end
+function GetPlayerRoutingBucket(src) return playerField(src, 'bucket', 0) end
+function GetEntityRoutingBucket(e) return entities[e] and entities[e].bucket or 0 end
+function GetEntityPopulationType(e) return entities[e] and entities[e].popType or 5 end
+function GetEntityScript(e) return entities[e] and entities[e].script or nil end
+${pedArrival}
 ${releasedPedHelpers}
 ${releasedVehicleBan}
 ${foreignVehicle}
@@ -328,6 +334,8 @@ local function reset()
     serverLaneState.blink = {}
     serverLaneState.invisiblePos = {}
     serverLaneState.attachStruck = {}
+    serverLaneState.releasedPedArrival.bucket, serverLaneState.releasedPedArrival.epoch = {}, {}
+    serverLaneState.releasedPedArrival.changedAt, serverLaneState.releasedPedArrival.loggedAt = {}, {}
     WailsSessionSecurityPrivate.entityCreators = { byNetId = {}, count = 0 }
     witnessRecent = false
     deleted = {}
@@ -923,12 +931,21 @@ for _ = 1, 5 do killLane(1, { weaponType = SNIPER, damageType = 3, hitGlobalId =
 check('AntiKill off never judges', cancelled + #bans, 0)
 
 -- ---- SpawnPed on the released (Type-5) lane ----
-local function pedWorld(fields)
+-- A player who has been in the same bucket for a long time and was admitted long ago: nothing the
+-- arrival window could excuse. A fresh world leaves the arrival record empty, which reads as "just seen".
+local arrival = serverLaneState.releasedPedArrival
+local function settle(src, ageMs)
+    arrival.bucket[src] = playerField(src, 'bucket', 0)
+    arrival.epoch[src] = WailsSessionSecurityPrivate.connectionEpochs[src]
+    arrival.changedAt[src] = clock - (ageMs or 400000)
+end
+local function pedWorld(fields, fresh)
     reset()
     grants, intents = {}, {}
     player(1, 101, { netId = 1001 })
     fields.type, fields.owner, fields.model = 1, fields.owner or 1, 1234
     ped(400, fields)
+    if not fresh then settle(1) end
 end
 pedWorld({ released = true })
 check('released unattributed ped is handled', handleUnattributedReleasedPed(400, 1), true)
@@ -949,6 +966,110 @@ check('migrated ownership is untouched', handleUnattributedReleasedPed(400, 1), 
 pedWorld({ released = true, player = true })
 check('player ped is untouched', handleUnattributedReleasedPed(400, 1), false)
 check('no ban on any untouched ped', cancelled + #bans, 0)
+
+-- ---- The arrival window: a population wave is not a menu spawn ----
+-- FXServer computes HasEntityBeenMarkedAsNoLongerNeeded as popType == POPTYPE_RANDOM_AMBIENT, so
+-- every Type-5 ped carries the marker. The first live false ban was a multicharacter scene's
+-- sitting ped, created for a player who had just been moved into a private routing bucket.
+pedWorld({ released = true }, true)
+devLogs = {}
+check('a player first seen is inside the arrival window', handleUnattributedReleasedPed(400, 1), false)
+check('the arrival window never cancels or bans', cancelled + #bans, 0)
+check('the skipped ped is logged for the player', #devLogs, 1)
+check('the log names the model', devLogs[1]:find('model=1234', 1, true) ~= nil, true)
+check('the log carries the context', devLogs[1]:find('dist=', 1, true) ~= nil and devLogs[1]:find('bucket=', 1, true) ~= nil, true)
+pedWorld({ released = true }, true)
+intents[1234] = true
+handleUnattributedReleasedPed(400, 1)
+check('the window leaves the intent for the next real spawn', intents[1234], true)
+
+pedWorld({ released = true }, true)
+check('inside the window', handleUnattributedReleasedPed(400, 1), false)
+clock = clock + 179000
+check('still inside just before the window ends', handleUnattributedReleasedPed(400, 1), false)
+clock = clock + 2000
+check('judged once the window has passed', handleUnattributedReleasedPed(400, 1), true)
+check('the ban is the SpawnPed ban', bans[1] and bans[1].detection, 'SpawnPed')
+
+pedWorld({ released = true, pos = vec(3, 4, 0) })
+devLogs = {}
+check('a settled player is judged', handleUnattributedReleasedPed(400, 1), true)
+local reason = bans[1] and bans[1].reason or ''
+check('the ban reason still names the model', reason:find('released it immediately without a script: 1234', 1, true) ~= nil, true)
+check('the ban reason carries the distance', reason:find('dist=5.0m', 1, true) ~= nil, true)
+check('the ban reason carries the buckets', reason:find('bucket=0/0', 1, true) ~= nil, true)
+check('the ban reason carries the population type', reason:find('pop=5', 1, true) ~= nil, true)
+check('the ban reason carries the creating script', reason:find('script=nil', 1, true) ~= nil, true)
+check('the ban reason carries the arrival timings', reason:find('sinceBucket=400000ms', 1, true) ~= nil, true)
+check('the ban is written to the player devlog too', #devLogs, 1)
+
+pedWorld({ released = true })
+entities[101].bucket = 1017
+check('a bucket change opens the window', handleUnattributedReleasedPed(400, 1), false)
+check('the bucket-change window never cancels or bans', cancelled + #bans, 0)
+clock = clock + 181000
+check('and closes again', handleUnattributedReleasedPed(400, 1), true)
+
+pedWorld({ released = true })
+entities[101].bucket = 1017
+handleUnattributedReleasedPed(400, 1)
+clock = clock + 170000
+entities[101].bucket = 0
+check('leaving the bucket restarts the window', handleUnattributedReleasedPed(400, 1), false)
+clock = clock + 170000
+check('the restarted window outlasts the first one', handleUnattributedReleasedPed(400, 1), false)
+clock = clock + 20000
+check('and ends on its own', handleUnattributedReleasedPed(400, 1), true)
+
+pedWorld({ released = true })
+WailsSessionSecurityPrivate.admittedAt[1] = clock - 1000
+check('a fresh admission opens the window', handleUnattributedReleasedPed(400, 1), false)
+WailsSessionSecurityPrivate.admittedAt[1] = clock - 181000
+check('an old admission does not', handleUnattributedReleasedPed(400, 1), true)
+
+pedWorld({ released = true })
+local realElapsed = WailsSessionSecurityPrivate.timerElapsed
+WailsSessionSecurityPrivate.timerElapsed = function() error('boom') end
+check('a fault in the window bookkeeping is a missed judgement', handleUnattributedReleasedPed(400, 1), false)
+WailsSessionSecurityPrivate.timerElapsed = realElapsed
+check('and neither cancels nor bans', cancelled + #bans, 0)
+
+pedWorld({ released = true })
+local realDescribe = serverLaneState.describeReleasedPed
+serverLaneState.describeReleasedPed = function() error('boom') end
+check('a fault in the debug context never saves a ped', handleUnattributedReleasedPed(400, 1), true)
+serverLaneState.describeReleasedPed = realDescribe
+check('the ban is still issued', bans[1] and bans[1].detection, 'SpawnPed')
+check('the reason says the context is missing', bans[1].reason:find('(context unavailable)', 1, true) ~= nil, true)
+
+pedWorld({ released = true })
+entities[101].pos = vec(3000, 0, 0)
+entities[101].health = 200
+entities[400].pos = vec(3000, 2, 0)
+check('a teleport is client-driven and never opens the window', handleUnattributedReleasedPed(400, 1), true)
+
+pedWorld({ released = true })
+WailsSessionSecurityPrivate.connectionEpochs[1] = 99
+check('a new connection on a reused id opens the window', handleUnattributedReleasedPed(400, 1), false)
+WailsSessionSecurityPrivate.connectionEpochs[1] = 1
+
+pedWorld({ released = true }, true)
+devLogs = {}
+for _ = 1, 5 do handleUnattributedReleasedPed(400, 1) end
+check('skips are logged once per throttle window', #devLogs, 1)
+clock = clock + 6000
+handleUnattributedReleasedPed(400, 1)
+check('and again after it', #devLogs, 2)
+
+pedWorld({ released = true })
+entities[101].bucket = 1017
+serverLaneState.pollPedArrivals(clock)
+check('the poll notices a bucket move', arrival.changedAt[1], clock)
+check('the poll records the new bucket', arrival.bucket[1], 1017)
+players[1] = nil
+serverLaneState.pollPedArrivals(clock)
+check('the poll forgets a dropped player', arrival.changedAt[1], nil)
+check('and its bucket, epoch and log throttle', arrival.bucket[1] == nil and arrival.epoch[1] == nil and arrival.loggedAt[1] == nil, true)
 
 -- ---- SpawnVehicle on the released (Type-5) lane ----
 local function carWorld(fields)

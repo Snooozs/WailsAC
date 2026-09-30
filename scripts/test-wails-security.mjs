@@ -8276,12 +8276,13 @@ assert.equal(
 assert.equal(lua.lua_toboolean(banRefreshVm, -1), true);
 lua.lua_close(banRefreshVm);
 
-// The bootstrap retry window is 150s (owner's call, 2026-08-29), not the original 60s/30s: a
-// healthy join on a content-heavy server was measuring ~30s just to reach ready_confirmed. The
+// The bootstrap retry window is 180s (owner's call, 2026-09-30; 150s since 2026-08-29), not the
+// original 60s/30s: a healthy join on a content-heavy server was measuring ~30s just to reach
+// ready_confirmed, and a character-select screen adds its own time on top. The
 // player retries inside a strict solo bucket the whole time, so the window costs containment
 // nothing - it only decides how long a slow client gets before being told to reconnect.
-assert.match(server, /local TRANSPORT_INIT_TIMEOUT_MS = 150000/);
-assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 150000/);
+assert.match(server, /local TRANSPORT_INIT_TIMEOUT_MS = 180000/);
+assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 180000/);
 assert.match(
   server,
   /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)/,
@@ -10398,7 +10399,7 @@ assert.match(sendClientInitBlock, /crossChannelLiveness\[src\] = nil/);
 
 // A joining or already-spawned player stays isolated until the full heartbeat/live-state/security
 // readiness witness is MAC-confirmed, not merely until movement or one heartbeat is observed.
-assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 150000/);
+assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 180000/);
 const markSpawnedBlock = blockBetween(server, "local function markSpawnedIfMoved(src, state, now)", "local function sendClientInit");
 assert.doesNotMatch(
   markSpawnedBlock,
