@@ -1201,3 +1201,29 @@ console.log("Legacy detection Alt->Neu coverage matrix: PASS");
   assert.match(client, /if weapon == -1569615261 and directShooter == ped and enabled\('AntiIllegalHits'\)\s*and native\('IsPedInAnyVehicle', true, ped, false\) ~= true\s*and native\('IsPedDoingDriveby', true, ped\) ~= true/);
   assert.match(client, /'StartExpensiveSynchronousShapeTestLosProbe', 'GetShapeTestResult',/);
 }
+// AntiVehicleModifications vehicle sanitize. Only the server may order it, and only from
+// reportAndBanPlayer after the admission gate: bypass groups, grant windows and installed
+// persistent vehicle state (a legitimate nitro script) are decided before that point and must keep
+// the vehicle untouched. The client handler only latches; the guarded setters run in the thread.
+{
+  const pipeline = server.slice(server.indexOf("local function reportAndBanPlayer("));
+  const admissionGate = pipeline.indexOf("gameplay detection before admission ignored");
+  const sanitizeCall = pipeline.indexOf("pcall(WailsSessionSecurityPrivate.sanitizeDetectedVehicle, src)");
+  const kickOnly = pipeline.indexOf("kick-only detection: type=");
+  assert.ok(admissionGate > 0 && sanitizeCall > admissionGate && kickOnly > sanitizeCall,
+    "vehicle sanitize is sent after the admission gate and before the kick-only drop");
+  assert.equal(server.split("'vehicle_sanitize'").length - 1, 1, "exactly one server sender of vehicle_sanitize");
+  assert.equal(server.split("sanitizeDetectedVehicle").length - 1, 2, "sanitize is only reached from reportAndBanPlayer");
+  const block = client.slice(client.indexOf("local S = { pending = false, vehicles = {}"), client.indexOf("-- Auto Clientloader transfer (Beta)."));
+  const handler = block.slice(block.indexOf("secureControlHandlers.vehicle_sanitize"), block.indexOf("function S.flag"));
+  assert.doesNotMatch(handler, /privatePinnedNative|S\.read|S\.apply/, "the control handler never touches natives");
+  for (const name of ["SetVehicleCheatPowerIncrease", "SetVehicleEngineTorqueMultiplier", "SetVehicleEnginePowerMultiplier",
+    "ModifyVehicleTopSpeed", "SetVehicleGravityAmount", "SetVehicleMaxSpeed"]) {
+    assert.match(block, new RegExp(`privatePinnedNative\\('${name}'\\)\\(vehicle, `), `${name} is a literal pinned call`);
+    assert.match(client.slice(client.indexOf("local PROTECTED_DYNAMIC_FUNCTION_NAMES = {")), new RegExp(`'${name}'`));
+  }
+  assert.match(block, /S\.read\('GetPedInVehicleSeat', 0, vehicle, -1\) == ped/, "only the driver's vehicle is sanitized");
+  assert.match(block, /tolerance and tolerance >= 0 and \(maxSpeed \+ tolerance \/ 3\.6\) or \(maxSpeed \* 1\.5\)/,
+    "speed cap equals the detection's own top-speed limit");
+  console.log("AntiVehicleModifications vehicle sanitize: PASS");
+}

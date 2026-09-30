@@ -450,6 +450,15 @@
       Kamerapause? (6) Gegentest mit einem echten Internal-Menü (V1 Klick, V3 Bewegung, V4 Sprung). (7)
       Resmon des Workers (100/40 ms).
 
+- [ ] **`AntiVehicleModifications`-Fahrzeug-Reset live verifizieren (Stand 2026-09-30).** Mit
+      `EnableBans` an (Evidence-Fenster): Menü-Boost auslösen, nach dem Report muss das Auto sofort auf
+      Serienwerte zurückfallen und dort bleiben. Gegentest: Nitro-Script aus einer instrumentierten
+      Resource und ein Spieler in einer Bypass-Gruppe dürfen nie zurückgesetzt werden. Außerdem prüfen,
+      ob bei kick-only das Frame vor dem Disconnect ankommt. (`ModifyVehicleTopSpeed`/
+      `SetVehicleEnginePowerMultiplier` werden mit 1,0 gesetzt; ist 0,0 der neutrale Wert, bleibt
+      höchstens +1 % übrig.)
+      Offen aus der Analyse: der Beschleunigungs-Check meldet schon beim ersten Sample über 15 m/s².
+
 ## Claudes Ideen
 
 Vorschläge, nicht beschlossen. Alles hier ist Detection-Logik im Sinne von Regel Nr. 2 (AGENTS.md):

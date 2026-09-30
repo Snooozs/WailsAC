@@ -863,6 +863,9 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'SetTextEdge', 'SetTextEntry', 'SetTextCentre', 'AddTextComponentString', 'DrawText', 'DrawMarker',
     'CreatePed', 'SetEntityInvincible', 'SetBlockingOfNonTemporaryEvents', 'SetEntityCollision',
     'FreezeEntityPosition', 'TaskStartScenarioInPlace', 'SetModelAsNoLongerNeeded', 'SetEntityAlpha',
+    -- Vehicle sanitize after an enforced AntiVehicleModifications report (vehicle_sanitize block).
+    'SetVehicleCheatPowerIncrease', 'SetVehicleEngineTorqueMultiplier', 'SetVehicleEnginePowerMultiplier',
+    'ModifyVehicleTopSpeed', 'SetVehicleGravityAmount', 'SetVehicleMaxSpeed',
 }
 local protectedDynamicFunctions = {}
 do
@@ -11125,6 +11128,87 @@ do
                 end
             end
             Trusted.Citizen.Wait(250)
+        end
+    end)
+end
+
+-- Vehicle sanitize: once the server has decided to enforce an AntiVehicleModifications report
+-- (after bypass groups and installed/granted vehicle actions, which only the server knows), it
+-- tells this client to put the vehicle back to stock and keep it there. The client never decides
+-- this itself: a legitimate nitro script's report is exempted server-side and must keep working.
+-- Covers the stat multipliers and a speed cap at the detection's own limit; handling floats have
+-- no readable stock value and stay as they are. Same handler/thread split as victim_restore.
+do
+    local S = { pending = false, vehicles = {}, count = 0, maxVehicles = 8 }
+    function S.read(name, fallback, ...)
+        local fn = protectedDynamicFunctions[name]
+        if Trusted.type(fn) ~= 'function' then return fallback end
+        local ok, value = Trusted.pcall(fn, ...)
+        if not ok then return fallback end
+        return value
+    end
+    secureControlHandlers.vehicle_sanitize = function()
+        S.pending = true
+        return true
+    end
+    function S.flag(vehicle)
+        if Trusted.type(vehicle) ~= 'number' or vehicle == 0 or S.vehicles[vehicle] then return end
+        if S.count >= S.maxVehicles then return end
+        local maxSpeed = S.read('GetVehicleModelEstimatedMaxSpeed', nil, S.read('GetEntityModel', 0, vehicle))
+        local cap = nil
+        if Trusted.type(maxSpeed) == 'number' and maxSpeed == maxSpeed and maxSpeed > 0.0
+            and maxSpeed < Trusted.math.huge
+        then
+            local tolerance = trustedSessionState.legacyDetectionPolicy.VehicleSpeedToleranceKmh
+            cap = tolerance and tolerance >= 0 and (maxSpeed + tolerance / 3.6) or (maxSpeed * 1.5)
+        end
+        S.vehicles[vehicle] = { cap = cap }
+        S.count = S.count + 1
+    end
+    -- The setters are on the native-exec guarded list: each must be a literal pinned call on its
+    -- own line inside this registered thread (see the ban-hologram block for why).
+    function S.apply(vehicle, entry)
+        if Trusted.type(privatePinnedNative('SetVehicleCheatPowerIncrease')) == 'function' then
+            privatePinnedNative('SetVehicleCheatPowerIncrease')(vehicle, 1.0)
+        end
+        if Trusted.type(privatePinnedNative('SetVehicleEngineTorqueMultiplier')) == 'function' then
+            privatePinnedNative('SetVehicleEngineTorqueMultiplier')(vehicle, 1.0)
+        end
+        if Trusted.type(privatePinnedNative('SetVehicleEnginePowerMultiplier')) == 'function' then
+            privatePinnedNative('SetVehicleEnginePowerMultiplier')(vehicle, 1.0)
+        end
+        if Trusted.type(privatePinnedNative('ModifyVehicleTopSpeed')) == 'function' then
+            privatePinnedNative('ModifyVehicleTopSpeed')(vehicle, 1.0)
+        end
+        if Trusted.type(privatePinnedNative('SetVehicleGravityAmount')) == 'function' then
+            privatePinnedNative('SetVehicleGravityAmount')(vehicle, 9.8)
+        end
+        if entry.cap and Trusted.type(privatePinnedNative('SetVehicleMaxSpeed')) == 'function' then
+            privatePinnedNative('SetVehicleMaxSpeed')(vehicle, entry.cap)
+        end
+    end
+    threadRuntime.create(function()
+        while true do
+            local ped = S.read('PlayerPedId', 0)
+            if S.pending then
+                S.pending = false
+                S.flag(S.read('GetVehiclePedIsIn', 0, ped, false))
+                S.flag(S.read('GetVehiclePedIsIn', 0, ped, true))
+            end
+            local vehicle = S.count > 0 and S.read('GetVehiclePedIsIn', 0, ped, false) or 0
+            local entry = vehicle ~= 0 and S.vehicles[vehicle] or nil
+            if entry and S.read('GetPedInVehicleSeat', 0, vehicle, -1) == ped then
+                S.apply(vehicle, entry)
+                Trusted.Citizen.Wait(0)
+            else
+                for flagged in Trusted.pairs(S.vehicles) do
+                    if S.read('DoesEntityExist', false, flagged) ~= true then
+                        S.vehicles[flagged] = nil
+                        S.count = S.count - 1
+                    end
+                end
+                Trusted.Citizen.Wait(250)
+            end
         end
     end)
 end

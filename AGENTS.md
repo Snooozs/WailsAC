@@ -1370,6 +1370,17 @@ deployed/getestet.
   über den vorhandenen Devlog-Pfad; ohne Native Watch gibt es keine Zusatzmessungen oder Logs.
   Die Diagnose verändert keine Detection-Entscheidung. Die neue Detection startet deaktiviert;
   alte Schalter und ihre expliziten Bypass-Einträge werden entfernt, nicht automatisch übernommen.
+  **Fahrzeug-Reset nach einem durchgesetzten Report (Stand 2026-09-30, von Claude; nach Regel Nr. 2
+  autorisiert; nie auf einem FXServer gelaufen).** Nur der Server entscheidet: `reportAndBanPlayer`
+  schickt nach dem Admission-Gate und vor dem Kick-only-Drop `vehicle_sanitize`, also erst, wenn
+  Bypass-Gruppen, Grant-Fenster und installierte Fahrzeug-Zustände (legitimes Nitro-Script)
+  ausgeschlossen sind; der Client kennt beides nicht und setzt deshalb nie selbst zurück. Der Client
+  merkt sich das aktuelle und das letzte Fahrzeug (höchstens 8) und setzt jeden Frame, solange der
+  Spieler es fährt, Cheat-Power, Torque, Engine-Power und Top-Speed auf 1,0, Gravity auf 9,8 und die
+  Höchstgeschwindigkeit auf die Grenze der Detection (Toleranz bzw. Modellmaximum × 1,5). Handling-Floats
+  bleiben, es gibt keinen lesbaren Originalwert. Bei kick-only folgt der Drop sofort; der Reset greift
+  dann nur, wenn das Frame vor dem Disconnect ankommt. Ein Menü, das die Werte jeden Frame neu setzt
+  oder unterhalb von Lua hookt, kann gegenhalten.
 - Der Selbstschutz des Anticheats ist niemals Kunden-Policy: Bootstrap-/Native-/Upvalue-Tamper,
   Native-Execution-Guards, Heartbeat/Liveness, Transport/Auth/Replay-Schutz, Policy-/Artefakt-
   Integrität, Protection-Gate, Anti-Crack sowie Report-/Ban-Pipeline-Härtung laufen permanent,

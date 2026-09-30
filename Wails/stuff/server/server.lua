@@ -8551,6 +8551,14 @@ function WailsSessionSecurityPrivate.notifyGameplayBypassHolders(action, playerN
     end
 end
 
+-- Enforced AntiVehicleModifications report: tell the client to put the vehicle back to stock and
+-- keep it there (client.lua vehicle_sanitize). Sent only from reportAndBanPlayer, i.e. after bypass
+-- groups, grant windows and installed persistent vehicle state were already ruled out, so a
+-- legitimate nitro script is never touched. Fire-and-forget; with kick-only the drop follows at once.
+function WailsSessionSecurityPrivate.sanitizeDetectedVehicle(src)
+    return sendSecureControl(src, 'vehicle_sanitize', {})
+end
+
 -- Purely cosmetic ban-pipeline side effect: every OTHER connected player near the ban position sees
 -- a floating hologram over the (about to be dropped) banned player, regardless of bypass/ACE status
 -- - unlike notifyGameplayBypassHolders above, which is staff-only. Distance is filtered off each
@@ -10126,6 +10134,9 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     then
         logPlayerDev(src, ('gameplay detection before admission ignored: type=%s'):format(tostring(detectionType)))
         return
+    end
+    if detectionType == 'AntiVehicleModifications' then
+        pcall(WailsSessionSecurityPrivate.sanitizeDetectedVehicle, src)
     end
     local playerName = GetPlayerName(src) or ('#' .. src)
     local notificationReason = detectionType == 'Manuell' and reason or tostring(detectionType)
