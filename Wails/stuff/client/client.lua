@@ -18183,9 +18183,18 @@ end)
                                     end
                                 end
 
-                                if enabled('AntiRainbowVehicle') and not hasGrant('vehicle')
-                                    and not hasGrant('appearance')
-                                then
+                                -- Driver and network owner only. A colour change replicates to
+                                -- every occupant, so a passenger counted the driver's cycle and
+                                -- was kicked for it. Ownership covers the inverse: a cheater who
+                                -- takes control of someone's car to cycle its colour owns it at
+                                -- that moment, so the driver no longer does and is not judged.
+                                local rainbowJudged = enabled('AntiRainbowVehicle') and driver
+                                    and native('NetworkGetEntityOwner', -2, vehicle) == native('PlayerId', -1)
+                                if not rainbowJudged then
+                                    state.lastVehicleColour = nil
+                                    state.vehicleColourChanges = 0
+                                    state.vehicleColourWindowAt = detectionNow
+                                elseif not hasGrant('vehicle') and not hasGrant('appearance') then
                                     local colourOk, red, green, blue = Trusted.pcall(
                                         privatePinnedNative('GetVehicleCustomPrimaryColour'), vehicle
                                     )

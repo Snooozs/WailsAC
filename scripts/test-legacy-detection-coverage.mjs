@@ -374,6 +374,37 @@ for (const toggle of [
   );
 }
 
+// AntiRainbowVehicle judges only the driver who network-owns the car. The colour replicates to
+// every occupant, so without the gate a passenger was kicked for the driver's cycle; without the
+// ownership check a driver was kicked for a cheater who took control of the car to cycle it.
+{
+  const rainbowAt = client.indexOf("local rainbowJudged = enabled('AntiRainbowVehicle')");
+  assert.notEqual(rainbowAt, -1, "AntiRainbowVehicle must be gated through rainbowJudged");
+  const rainbowGate = client.slice(rainbowAt, client.indexOf("then", rainbowAt));
+  assert.match(rainbowGate, /\band driver\b/, "AntiRainbowVehicle must only judge the driver");
+  assert.match(
+    rainbowGate,
+    /native\('NetworkGetEntityOwner', -2, vehicle\) == native\('PlayerId', -1\)/,
+    "AntiRainbowVehicle must only judge the vehicle's network owner",
+  );
+  const rainbowReset = client.slice(rainbowAt, client.indexOf("elseif", rainbowAt));
+  for (const field of ["lastVehicleColour = nil", "vehicleColourChanges = 0", "vehicleColourWindowAt = detectionNow"]) {
+    assert.ok(
+      rainbowReset.includes("state." + field),
+      "AntiRainbowVehicle must drop its " + field.split(" ")[0] + " while not judged",
+    );
+  }
+  assert.equal(
+    (client.match(/report\('AntiRainbowVehicle'/g) || []).length,
+    1,
+    "AntiRainbowVehicle must have exactly one report site, behind the gate",
+  );
+  assert.ok(
+    client.indexOf("report('AntiRainbowVehicle'") > rainbowAt,
+    "the AntiRainbowVehicle report must sit behind the driver/owner gate",
+  );
+}
+
 // ForcedAnimationBlock is mitigation, never enforcement. Which client started an animation is not
 // observable from Lua, so a player carrying a blacklisted clip is as likely to be the victim of a
 // forced animation as its author. The predecessor banned on this and would have banned the victim.
