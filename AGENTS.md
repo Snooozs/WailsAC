@@ -45,6 +45,35 @@ Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventio
 > bestätigt werden können. Antworten sollen die konkrete Frage direkt und verständlich
 > beantworten, dabei aber wichtige Bedingungen, Risiken, Nebenwirkungen und Grenzen nennen.
 
+> **Regel Nr. 4 (Produktivbetrieb, Owner-Vorgabe 2026-09-30):** Wails ist released. Ab jetzt laufen
+> echte, zahlende Kunden-Server gegen Panel und Ingress. Jeder Fehler trifft nicht mehr nur Testboxen,
+> sondern fremde FiveM-Server und deren Spieler. Daraus folgt:
+>
+> - **Keine Produktionsaktion ohne ausdrücklichen Auftrag in der laufenden Aufgabe.** Panel-/Ingress-
+>   Deploy (`dist/Panel/deploy-remote.sh`), Container-Restart/-Recreate, Prisma-Migration gegen die
+>   Prod-DB, Env-Änderungen, Release veröffentlichen/aktivieren und jeder Schreibzugriff auf
+>   Kundendaten (Lizenzen, Bans, Settings, Member) laufen nur, wenn der Owner es für genau diesen
+>   Schritt sagt. Vorher kurz nennen, was passiert und was es für verbundene Server bedeutet.
+>   Ein Push auf `main` ist kein Deploy (CI testet nur) und bleibt der normale Weg.
+> - **Panel-Deploys sind Flotten-Eingriffe.** `ingress-api` wird per `--force-recreate` ersetzt; fällt
+>   der Ingress länger als die 2-Minuten-Gnadenfrist aus, droppt jeder Kundenserver alle Spieler.
+>   Deploys deshalb gezielt (nur die geänderten Services), mit `pg_dump` vorher, nicht zur Stoßzeit,
+>   und danach prüfen, dass die Server wieder verbunden sind.
+> - **Panel muss mit der ältesten ausgerollten Resource kompatibel bleiben.** Neue Settings-/
+>   Detection-Keys, Protokollfelder und Grenzen sind additiv und versions-gegatet (Vier-Stellen-
+>   Vertrag, Detection-Key-Grenze). Der Rollback vom 2026-09-27 (129. Detection-Key hat jeden Server
+>   offline genommen) darf sich nicht wiederholen. Im Zweifel erst Resource ausrollen, dann Panel.
+> - **Migrationen nur additiv und rückwärtskompatibel.** Nichts löschen, umbenennen oder verengen,
+>   was der laufende Code oder ältere Resources noch lesen, ohne Rückfrage.
+> - **Releases erreichen die ganze Flotte gleichzeitig.** Reihenfolge bleibt `ACCEPTANCE.md` →
+>   `VersionBundle` registrieren → ausrollen. Neue Detections starten deaktiviert, und kein Default
+>   wird für bestehende Lizenzen auf „an“ gedreht. Ein Fehlban bei einem Kunden ist teurer als eine
+>   verpasste Erkennung.
+> - **Keine Testdaten gegen Prod** (`simulate`, Seed, Test-Redemption-Keys, Test-Bans), außer der
+>   Owner verlangt es ausdrücklich.
+> - **Kundendaten bleiben privat.** Keine Kunden-IPs, Lizenzdaten, Identifier oder Logs in Commits,
+>   Tests, Doku, Drive-Backups ohne Bedarf oder Chat-Ausgaben, die über die konkrete Aufgabe hinausgehen.
+
 ## Was NICHT ändern ohne Rückfrage
 
 - **Kein dauerhaftes Ingress-Secret wieder einführen.** Das alte HMAC-per-Request-Schema
