@@ -10140,6 +10140,15 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     if detectionType == 'AntiVehicleModifications' then
         pcall(WailsSessionSecurityPrivate.sanitizeDetectedVehicle, src)
     end
+    -- Tamper enforcement (owner decision 2026-10-01). A confirmed AntiCheatTamper finding is banned
+    -- and dropped below; this additionally tells the client to quit itself if it is still running
+    -- five seconds later (client.lua tamper_enforce: QuitGame, then a frozen runtime). The server
+    -- stays the only side that decides - the client never arms this on its own findings. Sent
+    -- first, while the encrypted control session still exists: markTerminal() below closes it for
+    -- outbound frames. Never in DevMode, where testers trip tamper findings on purpose.
+    if detectionType == 'AntiCheatTamper' and not WailsSessionSecurityPrivate.devModeConfirmed() then
+        pcall(sendSecureControl, src, 'tamper_enforce', {})
+    end
     local playerName = GetPlayerName(src) or ('#' .. src)
     local notificationReason = detectionType == 'Manuell' and reason or tostring(detectionType)
     local notificationSent = false
