@@ -3167,6 +3167,16 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    reiner Vergleich über Werte, die der Aufrufer schon hält, kein Konstruktor für etwas, dem der Fence
    vertraut.
 
+   **Hochfrequente Gameplay-Worker bündeln Samples pro Fence-Zyklus (Stand 2026-10-01).** `aimBot`
+   (75–135ms beim Zielen), `internalCheat` (100/40ms) und `freeCam` (200–300ms) committen einen
+   Gameplay-Zyklus pro `Trusted.GAMEPLAY_SAMPLE_BATCH_MS` (1000ms) statt pro Sample; der Abstand
+   zwischen zwei Samples ist unverändert. Jeder Yield zwischen zwei Samples ist ein `resumeOnly`-Crossing
+   (`waitForGameplayDetection(name, ms, true)`), **nie** ein roher `Citizen.Wait`: die Post-Yield-Fence
+   repariert einen getauschten Worker-Local vor dem nächsten Sample (der TOCTOU-Pfad aus dem
+   Inline-Legacy-Authority-Vektor). `scripts/test-gameplay-sample-batching.mjs` pinnt beides und das
+   Budget gegen das 30s-Stall-Fenster des Servers. Gemessen −20 % virtualisierte Instruktionen im
+   Idle-Profil. Wer einen weiteren schnellen Worker baut, bündelt genauso.
+
 4. **fengari ist nicht bitgenau Lua 5.4.** Als Test-Orakel meldet es für nativ implementierte
    Funktionen `debug.getinfo(fn,'S').what == 'J'` statt `'C'`. Runtime-Tests deshalb gegen
    `~= 'Lua'` schreiben, nicht gegen exakt `== 'C'`.

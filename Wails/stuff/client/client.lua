@@ -1669,6 +1669,18 @@ local function readClientTimer()
     return value
 end
 
+-- High-rate gameplay workers (aimBot at 75-135ms while aiming, internalCheat at 100/40ms, freeCam
+-- at 200-300ms) used to cross the full gameplay cycle fence - owner/pending capsule votes, ticket
+-- capsules, progress capsules, the legacy authority fence twice and a roster walk - once per
+-- SAMPLE, ~20 times a second between them. They now take several samples per fence cycle, with
+-- exactly the same wait between samples, and commit one fence cycle per this budget. Every wait
+-- between two samples is a resumeOnly crossing (the shape resourceLiveness already uses), so the
+-- post-yield authority fence still repairs a swapped worker local before the next sample reads it;
+-- what is no longer paid per sample is the commit half, its ticket/progress capsules and the
+-- roster walk. Each worker still proves a cycle about once a second, far inside the heartbeat's 30s
+-- stall window, and nothing a sample reads or decides changes.
+Trusted.GAMEPLAY_SAMPLE_BATCH_MS = 1000
+
 -- DEBUG-THREADPRINT (temporary, strip before release): one line per loop iteration of every Wails
 -- thread, tagged with that thread's own name. Timing it from inside Lua turned out not to be
 -- possible - GetGameTimer is a per-frame cached value, so a body that never yields always measures
@@ -18630,138 +18642,155 @@ end)
                 aimIntervalFast and Trusted.math.random(75, 135) or Trusted.math.random(400, 600)
             )
             local cycleOk, cycleError = true, nil
-            local aimBotActive = isDetectionEnabled('AimBot')
-            if aimBotActive then
-                cycleOk, cycleError = Trusted.pcall(function()
-                    local ped = native('PlayerPedId', 0)
-                    local playerId = native('PlayerId', -1)
-                    if ped == 0 or playerId < 0 then return end
-                    local state = suite.states
-                    local now = native('GetGameTimer', 0)
-                    local weapon = native('GetSelectedPedWeapon', -1569615261, ped)
-                    local rotation = native('GetGameplayCamRot', nil, 2)
-                    local freeAiming = native('IsPlayerFreeAiming', false, playerId)
-                    -- Cadence decision for the NEXT cycle, plus whether this sample may be judged.
-                    -- Both detection paths need one of these two, so neither being true means this
-                    -- sample could not have produced a finding anyway.
-                    local aimingNow = freeAiming == true or native('IsAimCamActive', false) == true
-                    if not aimingNow then
-                        aimPollFast = false
-                        aimFastSince = 0
-                    else
-                        if not aimPollFast or aimFastSince == 0 then aimFastSince = now end
-                        aimPollFast = true
-                    end
-                    -- Judged only on a sample that followed a fast wait, and only once the fast
-                    -- phase has lasted a full suppression window. Both conditions are required: the
-                    -- first because the snap threshold is a per-sample delta, the second because a
-                    -- recoil, collision or weapon change during the slow phase was never recorded
-                    -- and so could not suppress the aim that follows it.
-                    local aimMayJudge = aimIntervalFast and aimFastSince ~= 0
-                        and (now - aimFastSince) % 4294967296 >= 1000
-                    if freeAiming and rotation and state.lastCamRot and aimMayJudge then
-                        local yawDelta = Trusted.math.abs((rotation.z - state.lastCamRot.z + 180.0) % 360.0 - 180.0)
-                        local pitchDelta = Trusted.math.abs((rotation.x - state.lastCamRot.x + 180.0) % 360.0 - 180.0)
-                        local delta = yawDelta + pitchDelta
-                        local inputX = Trusted.math.max(
-                            Trusted.math.abs(native('GetControlNormal', 0, 0, 1)),
-                            Trusted.math.abs(native('GetDisabledControlNormal', 0, 0, 1))
-                        )
-                        local inputY = Trusted.math.max(
-                            Trusted.math.abs(native('GetControlNormal', 0, 0, 2)),
-                            Trusted.math.abs(native('GetDisabledControlNormal', 0, 0, 2))
-                        )
-                        local input = inputX + inputY
-                        state.aimSnap = delta > 12.0 and input < 0.001 and (state.aimSnap + 1) or 0
-                        if state.aimSnap >= 3 then
-                            report('AimBot', Trusted.string.format(
-                                'Repeated camera snap without matching aim input (delta %.2f)',
-                                delta
-                            ))
+            local aimBotActive
+            -- One fence cycle per GAMEPLAY_SAMPLE_BATCH_MS. Each sample still waits exactly the
+            -- interval it waited before (fast or slow), and aimIntervalFast still names the wait
+            -- that preceded the sample it gates, so the adaptive-cadence rules below are unchanged.
+            local batchStartedAt = native('GetGameTimer', 0)
+            while true do
+                aimBotActive = isDetectionEnabled('AimBot')
+                if aimBotActive then
+                    cycleOk, cycleError = Trusted.pcall(function()
+                        local ped = native('PlayerPedId', 0)
+                        local playerId = native('PlayerId', -1)
+                        if ped == 0 or playerId < 0 then return end
+                        local state = suite.states
+                        local now = native('GetGameTimer', 0)
+                        local weapon = native('GetSelectedPedWeapon', -1569615261, ped)
+                        local rotation = native('GetGameplayCamRot', nil, 2)
+                        local freeAiming = native('IsPlayerFreeAiming', false, playerId)
+                        -- Cadence decision for the NEXT cycle, plus whether this sample may be judged.
+                        -- Both detection paths need one of these two, so neither being true means this
+                        -- sample could not have produced a finding anyway.
+                        local aimingNow = freeAiming == true or native('IsAimCamActive', false) == true
+                        if not aimingNow then
+                            aimPollFast = false
+                            aimFastSince = 0
+                        else
+                            if not aimPollFast or aimFastSince == 0 then aimFastSince = now end
+                            aimPollFast = true
                         end
-                    elseif not freeAiming then
-                        state.aimSnap = 0
-                        state.lastCamRot = nil
-                    elseif not aimMayJudge then
-                        -- Aiming, but this sample is not comparable. Drop the streak rather than
-                        -- carry it across a gap it was never measured over.
-                        state.aimSnap = 0
-                    end
-                    if rotation then state.lastCamRot = rotation end
+                        -- Judged only on a sample that followed a fast wait, and only once the fast
+                        -- phase has lasted a full suppression window. Both conditions are required: the
+                        -- first because the snap threshold is a per-sample delta, the second because a
+                        -- recoil, collision or weapon change during the slow phase was never recorded
+                        -- and so could not suppress the aim that follows it.
+                        local aimMayJudge = aimIntervalFast and aimFastSince ~= 0
+                            and (now - aimFastSince) % 4294967296 >= 1000
+                        if freeAiming and rotation and state.lastCamRot and aimMayJudge then
+                            local yawDelta = Trusted.math.abs((rotation.z - state.lastCamRot.z + 180.0) % 360.0 - 180.0)
+                            local pitchDelta = Trusted.math.abs((rotation.x - state.lastCamRot.x + 180.0) % 360.0 - 180.0)
+                            local delta = yawDelta + pitchDelta
+                            local inputX = Trusted.math.max(
+                                Trusted.math.abs(native('GetControlNormal', 0, 0, 1)),
+                                Trusted.math.abs(native('GetDisabledControlNormal', 0, 0, 1))
+                            )
+                            local inputY = Trusted.math.max(
+                                Trusted.math.abs(native('GetControlNormal', 0, 0, 2)),
+                                Trusted.math.abs(native('GetDisabledControlNormal', 0, 0, 2))
+                            )
+                            local input = inputX + inputY
+                            state.aimSnap = delta > 12.0 and input < 0.001 and (state.aimSnap + 1) or 0
+                            if state.aimSnap >= 3 then
+                                report('AimBot', Trusted.string.format(
+                                    'Repeated camera snap without matching aim input (delta %.2f)',
+                                    delta
+                                ))
+                            end
+                        elseif not freeAiming then
+                            state.aimSnap = 0
+                            state.lastCamRot = nil
+                        elseif not aimMayJudge then
+                            -- Aiming, but this sample is not comparable. Drop the streak rather than
+                            -- carry it across a gap it was never measured over.
+                            state.aimSnap = 0
+                        end
+                        if rotation then state.lastCamRot = rotation end
 
-                    if native('GetIsTaskActive', false, ped, 299) then state.aimLastWeaponBlocked = now end
-                    local collisionNormal = native('GetCollisionNormalOfLastHitForEntity', nil, ped)
-                    if collisionNormal and #collisionNormal > 0 then state.aimLastCollision = now end
-                    if state.aimLastWeapon ~= weapon then state.aimLastWeaponChanged = now end
-                    state.aimLastWeapon = weapon
+                        if native('GetIsTaskActive', false, ped, 299) then state.aimLastWeaponBlocked = now end
+                        local collisionNormal = native('GetCollisionNormalOfLastHitForEntity', nil, ped)
+                        if collisionNormal and #collisionNormal > 0 then state.aimLastCollision = now end
+                        if state.aimLastWeapon ~= weapon then state.aimLastWeaponChanged = now end
+                        state.aimLastWeapon = weapon
 
-                    -- The suppression timestamps above are refreshed on every cycle, fast or slow,
-                    -- so they stay usable. The steady-FOV path below is not evaluated on a sample
-                    -- that may not be judged, and its accumulators are cleared so a streak measured
-                    -- before the gap cannot be completed after it.
-                    if not aimMayJudge then
-                        state.aimSteadyFrames = 0
-                        state.aimLastFov = 0
-                        return
-                    end
+                        -- The suppression timestamps above are refreshed on every cycle, fast or slow,
+                        -- so they stay usable. The steady-FOV path below is not evaluated on a sample
+                        -- that may not be judged, and its accumulators are cleared so a streak measured
+                        -- before the gap cannot be completed after it.
+                        if not aimMayJudge then
+                            state.aimSteadyFrames = 0
+                            state.aimLastFov = 0
+                            return
+                        end
 
-                    if not native('IsAimCamActive', false)
-                        or not native('GetPedConfigFlag', false, ped, 78, true)
-                        or native('IsPedInCover', false, ped, 0)
-                        or (now - state.aimLastWeaponBlocked) % 4294967296 <= 1000
-                        or (now - state.aimLastWeaponChanged) % 4294967296 <= 1000
-                        or (now - state.aimLastCollision) % 4294967296 <= 1000
-                        or native('IsGameplayCamShaking', false)
-                            and (native('IsPedInAnyVehicle', false, ped, false)
-                                or native('GetFollowPedCamViewMode', 0) ~= 4
-                                or not freeAiming)
-                        or not native('IsUsingKeyboard', false, 0)
-                        or native('IsEntityInAir', false, ped)
-                    then
-                        return
-                    end
-                    local weaponGroup = native('GetWeapontypeGroup', 0, weapon)
-                    if weaponGroup == -1212426201 or weaponGroup == -1569042529 or not rotation then return end
-                    local heading = native('GetGameplayCamRelativeHeading', 0.0)
-                    local currentFov = native('GetGameplayCamFov', 0.0)
-                    local input = Trusted.math.abs(native('GetDisabledControlNormal', 0.0, 0, 1))
-                        + Trusted.math.abs(native('GetDisabledControlNormal', 0.0, 0, 2))
-                    if state.aimLastFov ~= 0 and Trusted.math.abs(currentFov - state.aimLastFov) < 0.05 then
-                        state.aimSteadyFrames = state.aimSteadyFrames + 1
-                    else
-                        state.aimSteadyFrames = 0
-                    end
-                    if state.aimReferenceCamRot and state.aimSteadyFrames > 3 then
-                        local yawDelta = Trusted.math.abs(rotation.z - state.aimReferenceCamRot.z)
-                        local headingDelta = Trusted.math.abs(heading - state.aimReferenceHeading)
-                        if yawDelta > 0.005 and headingDelta == 0.0 and input == 0.0
-                            and state.aimLastInput == 0.0
+                        if not native('IsAimCamActive', false)
+                            or not native('GetPedConfigFlag', false, ped, 78, true)
+                            or native('IsPedInCover', false, ped, 0)
+                            or (now - state.aimLastWeaponBlocked) % 4294967296 <= 1000
+                            or (now - state.aimLastWeaponChanged) % 4294967296 <= 1000
+                            or (now - state.aimLastCollision) % 4294967296 <= 1000
+                            or native('IsGameplayCamShaking', false)
+                                and (native('IsPedInAnyVehicle', false, ped, false)
+                                    or native('GetFollowPedCamViewMode', 0) ~= 4
+                                    or not freeAiming)
+                            or not native('IsUsingKeyboard', false, 0)
+                            or native('IsEntityInAir', false, ped)
                         then
-                            state.aimInternalStrikes = state.aimInternalStrikes + 1
+                            return
+                        end
+                        local weaponGroup = native('GetWeapontypeGroup', 0, weapon)
+                        if weaponGroup == -1212426201 or weaponGroup == -1569042529 or not rotation then return end
+                        local heading = native('GetGameplayCamRelativeHeading', 0.0)
+                        local currentFov = native('GetGameplayCamFov', 0.0)
+                        local input = Trusted.math.abs(native('GetDisabledControlNormal', 0.0, 0, 1))
+                            + Trusted.math.abs(native('GetDisabledControlNormal', 0.0, 0, 2))
+                        if state.aimLastFov ~= 0 and Trusted.math.abs(currentFov - state.aimLastFov) < 0.05 then
+                            state.aimSteadyFrames = state.aimSteadyFrames + 1
+                        else
+                            state.aimSteadyFrames = 0
+                        end
+                        if state.aimReferenceCamRot and state.aimSteadyFrames > 3 then
+                            local yawDelta = Trusted.math.abs(rotation.z - state.aimReferenceCamRot.z)
+                            local headingDelta = Trusted.math.abs(heading - state.aimReferenceHeading)
+                            if yawDelta > 0.005 and headingDelta == 0.0 and input == 0.0
+                                and state.aimLastInput == 0.0
+                            then
+                                state.aimInternalStrikes = state.aimInternalStrikes + 1
+                            else
+                                state.aimInternalStrikes = 0
+                            end
                         else
                             state.aimInternalStrikes = 0
                         end
-                    else
-                        state.aimInternalStrikes = 0
-                    end
-                    if state.aimInternalStrikes >= 10 then
-                        confirm(
-                            'AimBot', 'aimbot-steady-fov', 5, 8000,
-                            'Repeated camera yaw changed without heading or input movement'
-                        )
-                        state.aimInternalStrikes = 0
-                    end
-                    state.aimLastInput = input
-                    state.aimLastFov = currentFov
-                    state.aimReferenceCamRot = rotation
-                    state.aimReferenceHeading = heading
-                end)
-            else
-                suite.states.aimSnap = 0
-                suite.states.lastCamRot = nil
-                suite.states.aimReferenceCamRot = nil
-                suite.states.aimSteadyFrames = 0
-                suite.states.aimInternalStrikes = 0
+                        if state.aimInternalStrikes >= 10 then
+                            confirm(
+                                'AimBot', 'aimbot-steady-fov', 5, 8000,
+                                'Repeated camera yaw changed without heading or input movement'
+                            )
+                            state.aimInternalStrikes = 0
+                        end
+                        state.aimLastInput = input
+                        state.aimLastFov = currentFov
+                        state.aimReferenceCamRot = rotation
+                        state.aimReferenceHeading = heading
+                    end)
+                else
+                    suite.states.aimSnap = 0
+                    suite.states.lastCamRot = nil
+                    suite.states.aimReferenceCamRot = nil
+                    suite.states.aimSteadyFrames = 0
+                    suite.states.aimInternalStrikes = 0
+                end
+                if not cycleOk or not aimBotActive then break end
+                aimIntervalFast = aimPollFast
+                local nextWaitMs = aimIntervalFast and Trusted.math.random(75, 135)
+                    or Trusted.math.random(400, 600)
+                if (native('GetGameTimer', 0) - batchStartedAt) % 4294967296 + nextWaitMs
+                    > Trusted.GAMEPLAY_SAMPLE_BATCH_MS
+                then
+                    break
+                end
+                waitForGameplayDetection('aimBot', nextWaitMs, true)
             end
             commitGameplayDetection('aimBot', cycleOk, cycleError)
             -- The same disabled-backoff antiPlayerCrasher, executorSampler and
@@ -18953,7 +18982,24 @@ end)
                 )
                 local cycleOk, cycleError = true, nil
                 if active then
-                    cycleOk, cycleError = Trusted.pcall(FC.sample)
+                    -- Same 200-300ms sample spacing, one fence cycle per GAMEPLAY_SAMPLE_BATCH_MS.
+                    local batchStartedAt = native('GetGameTimer', 0)
+                    while true do
+                        cycleOk, cycleError = Trusted.pcall(FC.sample)
+                        if not cycleOk then break end
+                        if not (isDetectionEnabled('AntiFreeCamInput')
+                            or isDetectionEnabled('AntiFreeCamLookAway'))
+                        then
+                            break
+                        end
+                        local nextWaitMs = Trusted.math.random(FC.pollMinMs, FC.pollMaxMs)
+                        if (native('GetGameTimer', 0) - batchStartedAt) % 4294967296 + nextWaitMs
+                            > Trusted.GAMEPLAY_SAMPLE_BATCH_MS
+                        then
+                            break
+                        end
+                        waitForGameplayDetection('freeCam', nextWaitMs, true)
+                    end
                 else
                     FC.prev = nil
                 end
@@ -19266,7 +19312,26 @@ end)
                 )
                 local cycleOk, cycleError = true, nil
                 if active then
-                    cycleOk, cycleError = Trusted.pcall(IC.sample)
+                    -- Same 100ms/40ms sample spacing as before, but one fence cycle per
+                    -- GAMEPLAY_SAMPLE_BATCH_MS instead of one per sample (see the constant).
+                    local batchStartedAt = native('GetGameTimer', 0)
+                    while true do
+                        cycleOk, cycleError = Trusted.pcall(IC.sample)
+                        if not cycleOk then break end
+                        if not (isDetectionEnabled('AntiInternalCheatV1')
+                            or isDetectionEnabled('AntiInternalCheatV3')
+                            or isDetectionEnabled('AntiInternalCheatV4'))
+                        then
+                            break
+                        end
+                        local nextWaitMs = IC.owned and IC.openPollMs or IC.pollMs
+                        if (native('GetGameTimer', 0) - batchStartedAt) % 4294967296 + nextWaitMs
+                            > Trusted.GAMEPLAY_SAMPLE_BATCH_MS
+                        then
+                            break
+                        end
+                        waitForGameplayDetection('internalCheat', nextWaitMs, true)
+                    end
                 else
                     IC.close(native('GetGameTimer', 0))
                     IC.prev = nil

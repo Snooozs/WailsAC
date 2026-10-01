@@ -81,7 +81,7 @@ local cx, cy = 500, 400
 local camX, rotZ = 0.0, 0.0
 local engineTakesJump, lookInput, drive = true, 0.0, nil
 local function v(x, y, z) return { x = x, y = y, z = z } end
-local Trusted = { type = type, pcall = pcall, math = math, string = string }
+local Trusted = { type = type, pcall = pcall, math = math, string = string, GAMEPLAY_SAMPLE_BATCH_MS = 1000 }
 local trustedSessionState = { nuiFocusOwned = false, sessionAdmittedAt = 1 }
 local webrtcBrowserCapability = 'cap'
 local function sendWebrtcNuiMessage(message) sent[#sent + 1] = message end

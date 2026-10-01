@@ -53,6 +53,7 @@ local function v(x, y, z) return { x = x, y = y, z = z } end
 local Trusted = {
     type = type, pcall = pcall, math = math, string = string,
     IsWhitelistedFreeCamera = function() return false end,
+    GAMEPLAY_SAMPLE_BATCH_MS = 1000,
 }
 local trustedSessionState = { installedCameras = {}, installedCameraActionAt = nil }
 local function native(name, default, ...)
