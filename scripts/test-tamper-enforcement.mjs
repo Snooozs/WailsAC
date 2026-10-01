@@ -61,12 +61,11 @@ local Trusted = { type = type, Citizen = { Wait = function(ms) coroutine.yield(m
 ${block}
 assert(type(threadFn) == 'function' and type(secureControlHandlers.tamper_enforce) == 'function')
 
-local function scenario(armAt, devMode, devModeAfterArm, untilMs)
+local function scenario(armAt, devMode, devModeAfterArm, untilMs, secondArmAt)
   now, quits, clientDevMode = 1000, 0, devMode
   -- fresh block state per scenario
   secureControlHandlers = {}
   threadFn = nil
-  local env = { }
   local chunk = assert(load([==[${block.replace(/\]==\]/g, "")}]==], 'block', 't', setmetatable({
     TE = nil,
     secureControlHandlers = secureControlHandlers,
@@ -82,12 +81,16 @@ local function scenario(armAt, devMode, devModeAfterArm, untilMs)
   local co = coroutine.create(threadFn)
   local frozen = false
   debug.sethook(co, function() error('frozen-runtime', 0) end, '', 200000)
-  local armed = false
+  local armed, rearmed = false, false
   while now < untilMs do
     if not armed and armAt and now >= armAt then
       assert(secureControlHandlers.tamper_enforce({}) == true)
       armed = true
       if devModeAfterArm then clientDevMode = true end
+    end
+    if armed and not rearmed and secondArmAt and now >= secondArmAt then
+      assert(secureControlHandlers.tamper_enforce({}) == true)
+      rearmed = true
     end
     local ok, waited = coroutine.resume(co)
     if not ok then
@@ -121,8 +124,11 @@ local q7, f7, t7 = scenario(2000, false, false, 2000 + 20000)
 assert(q7 == 1 and f7 == true, 'frozen from 7s on')
 assert(t7 - 2000 >= 7000 and t7 - 2000 < 7500, 'froze at ' .. (t7 - 2000))
 
--- A second frame does not re-arm or delay anything.
-now, quits = 1000, 0
+-- A second frame neither re-arms nor delays anything: still one QuitGame, still frozen 7s after
+-- the FIRST frame.
+local q8, f8, t8 = scenario(2000, false, false, 2000 + 20000, 2000 + 4000)
+assert(q8 == 1 and f8 == true, 'second frame must not add a QuitGame')
+assert(t8 - 2000 >= 7000 and t8 - 2000 < 7500, 'second frame delayed the freeze to ' .. (t8 - 2000))
 return 'PASS'
 `;
 const L = lauxlib.luaL_newstate();
