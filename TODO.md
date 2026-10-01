@@ -440,6 +440,14 @@
       langsamster Stufe (Frozen-Variante und Kollision-aus-Variante) -> Ban nach ~2 s. (3) Normales
       Spielen mit ESX/QBCore: Spawn-Selector, Charakter-Creator, Aufzüge, Cutscenes, Admin-Freeze,
       Carry-/Handcuff-Scripts -> kein Ban.
+- [ ] **`AntiMovementStateAbuse` live verifizieren (Stand 2026-10-01).** Aus; alle Limits (`STATE_CAPS`
+      in `client.lua`) sind geschätzt, nicht gemessen. (1) Bunny-Hop 2 min am Stück (Space gehalten beim
+      Laufen) -> kein Ban (der Luft-und-flach-Filter ist genau dafür). (2) Sturz von einem Hochhaus,
+      Fallschirm aus Flugzeug/Heli, Ragdoll nach Unfall/Taser/Explosion, „Taste drücken zum Ragdollen“
+      -> kein Ban. (3) Lange Leiter und Kran, Parkour-Vault-Kette -> kein Ban (`climb` 20 s, `vault`
+      8 s sind Schätzungen). (4) Menü-Noclip, das `IsPedJumping` hält -> Ban nach ~5 s. Es gibt kein
+      Dev-Log der Haltezeiten: vor jeder Senkung eines Limits erst reale Werte messen (z. B. kurz einen
+      Log-Hook einbauen), nicht raten.
 - [ ] **`AntiFreeCamInput`/`AntiFreeCamLookAway` live verifizieren (Stand 2026-09-28).** Beide aus,
       Ban nach 3 Samples (~0,75 s). (1) Kommt `GetDisabledControlNormal(0, 31/30)` bei einer
       Menü-Freecam an, die die Bewegung per `DisableControlAction` sperrt? (2) Wird eine Kamera aus

@@ -18872,6 +18872,8 @@ end, 'noClipV1V15')
         flightPed = 0,
         flightLast = nil,
         flightStreak = 0,
+        statePed = 0,
+        stateRuns = {},
     }
 
     local function legacyNcEnabled()
@@ -18904,6 +18906,37 @@ end, 'noClipV1V15')
     -- frozen ped cannot produce. Three consecutive samples keep a teleport (one jump) out.
     local FROZEN_FLIGHT_MIN_STEP = 2.0
     local FROZEN_FLIGHT_SAMPLES = 3
+
+    -- AntiMovementStateAbuse. Every "legitimate movement" state the NoClip lanes excuse (V13/V14
+    -- skip jumping/falling/ragdoll, V15 and the legacy lane skip all of them) is only legitimate
+    -- for as long as the state can physically last. Left unbounded, holding any one of them - by a
+    -- hook, or by a menu that keeps re-asserting it - silences the NoClip checks for good. Each
+    -- state therefore gets a ceiling: `ms` of unbroken presence AND `samples` consecutive samples
+    -- (the sample count is what keeps one long worker stall from looking like a long state).
+    -- Caps are deliberately generous, estimated and not yet measured on a live server:
+    --   jump    4s   A jump is under a second. Counted only while airborne with ~no vertical
+    --                velocity: bunny-hopping lands every ~1.3s and a ~1s poll would otherwise
+    --                catch four airborne samples in a row by chance and ban an honest player.
+    --   fall    20s  Without a parachute (a parachute state is not tracked here at all).
+    --   ragdoll 15s  Only while the ped is actually travelling (>= 3m/s). Lying ragdolled on the
+    --                ground is what a "press X to ragdoll" script does for minutes, so a still
+    --                ragdoll is never evidence.
+    --   climb   20s, vault 8s (a parkour chain), getup 8s.
+    local STATE_CAPS = {
+        jump = { ms = 4000, samples = 5 },
+        fall = { ms = 20000, samples = 10 },
+        ragdoll = { ms = 15000, samples = 8 },
+        climb = { ms = 20000, samples = 10 },
+        vault = { ms = 8000, samples = 4 },
+        getup = { ms = 8000, samples = 4 },
+    }
+    local STATE_RUN_MAX_GAP_MS = 3000
+    local STATE_JUMP_MAX_VERTICAL = 2.0
+    local STATE_RAGDOLL_MIN_SPEED = 3.0
+
+    local function stateFlag(value)
+        return value == true or value == 1
+    end
 
     local function legacyNcStrike(name, threshold, windowMs, reason)
         local now = legacyNcNative('GetGameTimer', 0)
@@ -19061,6 +19094,70 @@ end, 'noClipV1V15')
             else
                 legacyNc.flightStreak = 0
                 legacyNc.flightLast = nil
+            end
+            -- AntiMovementStateAbuse: how long a "legitimate movement" state may hold (STATE_CAPS
+            -- above). Same ineligible set as AntiFrozenNoClip; a run never spans a ped change, a
+            -- skipped state, or a gap longer than STATE_RUN_MAX_GAP_MS. Own switch, own report
+            -- type: this block never reports NoClip.
+            if isDetectionEnabled('AntiMovementStateAbuse') then
+                local stateOk, stateError = Trusted.pcall(function()
+                    local ped = legacyNcNative('PlayerPedId', 0)
+                    local now = legacyNcNative('GetGameTimer', 0)
+                    local eligible = ped ~= 0
+                        and legacyNcNative('DoesEntityExist', false, ped)
+                        and not legacyNcNative('IsPedInAnyVehicle', false, ped, false)
+                        and not legacyNcNative('IsEntityAttached', false, ped)
+                        and not legacyNcNative('IsPedDeadOrDying', false, ped, true)
+                        and not legacyNcNative('IsCutscenePlaying', false)
+                        and not legacyNcNative('IsPlayerSwitchInProgress', false)
+                    if not eligible or legacyNc.statePed ~= ped then
+                        legacyNc.stateRuns = {}
+                        legacyNc.statePed = eligible and ped or 0
+                        return
+                    end
+                    local velocity = legacyNcNative('GetEntityVelocity', nil, ped)
+                    local speed = legacyNcNative('GetEntitySpeed', 0, ped)
+                    local parachuting = stateFlag(legacyNcNative('IsPedInParachuteFreeFall', false, ped))
+                        or legacyNcNative('GetPedParachuteState', 0, ped) > 0
+                    local active = {
+                        jump = stateFlag(legacyNcNative('IsPedJumping', false, ped))
+                            and stateFlag(legacyNcNative('IsEntityInAir', false, ped))
+                            and velocity ~= nil
+                            and Trusted.math.abs(velocity.z) < STATE_JUMP_MAX_VERTICAL,
+                        fall = stateFlag(legacyNcNative('IsPedFalling', false, ped)) and not parachuting,
+                        ragdoll = stateFlag(legacyNcNative('IsPedRagdoll', false, ped))
+                            and speed >= STATE_RAGDOLL_MIN_SPEED,
+                        climb = stateFlag(legacyNcNative('IsPedClimbing', false, ped)),
+                        vault = stateFlag(legacyNcNative('IsPedVaulting', false, ped)),
+                        getup = stateFlag(legacyNcNative('IsPedGettingUp', false, ped)),
+                    }
+                    local runs = legacyNc.stateRuns
+                    for name, cap in Trusted.pairs(STATE_CAPS) do
+                        local run = runs[name]
+                        if active[name] ~= true then
+                            runs[name] = nil
+                        elseif run == nil or (now - run.lastAt) % 4294967296 > STATE_RUN_MAX_GAP_MS then
+                            runs[name] = { since = now, lastAt = now, samples = 1 }
+                        else
+                            run.lastAt = now
+                            run.samples = run.samples + 1
+                            local heldMs = (now - run.since) % 4294967296
+                            if run.samples >= cap.samples and heldMs >= cap.ms then
+                                runs[name] = nil
+                                trustedBanPlayer('AntiMovementStateAbuse', Trusted.string.format(
+                                    'Movement state %s held for %dms on %d consecutive samples',
+                                    name,
+                                    heldMs,
+                                    run.samples
+                                ))
+                            end
+                        end
+                    end
+                end)
+                if not stateOk then reportScriptError('gameplay:movementStateAbuse', stateError) end
+            else
+                legacyNc.stateRuns = {}
+                legacyNc.statePed = 0
             end
             local noClipActive = legacyNcEnabled()
             if not noClipActive then

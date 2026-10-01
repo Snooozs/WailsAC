@@ -932,6 +932,41 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   assert.match(client, /local FROZEN_FLIGHT_MIN_STEP = 2\.0\s*local FROZEN_FLIGHT_SAMPLES = 3/);
 }
 assert.match(server, /AntiFrozenNoClip = \{ movement = true \}/);
+// AntiMovementStateAbuse: every "legitimate movement" state that excuses the NoClip lanes has a
+// ceiling. Own switch, own report type, never NoClip; same ineligible set as the frozen lane.
+{
+  const block = client.slice(client.indexOf("if isDetectionEnabled('AntiMovementStateAbuse') then"));
+  const body = block.slice(0, 4200);
+  for (const skip of ['IsPedInAnyVehicle', 'IsEntityAttached', 'IsPedDeadOrDying', 'IsCutscenePlaying', 'IsPlayerSwitchInProgress']) {
+    assert.ok(body.includes(`'${skip}'`), `state abuse must exclude ${skip}`);
+  }
+  for (const state of ['IsPedJumping', 'IsPedFalling', 'IsPedRagdoll', 'IsPedClimbing', 'IsPedVaulting', 'IsPedGettingUp']) {
+    assert.ok(body.includes(`'${state}'`), `state abuse must watch ${state}`);
+  }
+  assert.match(body, /trustedBanPlayer\('AntiMovementStateAbuse'/);
+  assert.doesNotMatch(body, /trustedBanPlayer\('NoClip'/, 'the state lane must never report NoClip');
+  // A fall under a parachute is legitimate for far longer than any cap here; it is never tracked.
+  assert.match(body, /fall = stateFlag\(legacyNcNative\('IsPedFalling', false, ped\)\) and not parachuting/);
+  // A still ragdoll ("press X to ragdoll") is never evidence; only a travelling one counts.
+  assert.match(body, /ragdoll = stateFlag\(legacyNcNative\('IsPedRagdoll', false, ped\)\)\s*and speed >= STATE_RAGDOLL_MIN_SPEED/);
+  // Bunny-hopping must not be able to fill a jump run by chance: airborne with ~no vertical speed.
+  assert.match(body, /jump = stateFlag\(legacyNcNative\('IsPedJumping', false, ped\)\)\s*and stateFlag\(legacyNcNative\('IsEntityInAir', false, ped\)\)[\s\S]{0,200}STATE_JUMP_MAX_VERTICAL/);
+  const caps = client.slice(client.indexOf('local STATE_CAPS = {'), client.indexOf('local STATE_RUN_MAX_GAP_MS'));
+  const entries = [...caps.matchAll(/(\w+) = \{ ms = (\d+), samples = (\d+) \}/g)];
+  assert.deepEqual(entries.map((entry) => entry[1]).sort(), ['climb', 'fall', 'getup', 'jump', 'ragdoll', 'vault']);
+  for (const [, name, ms, samples] of entries) {
+    // One long worker stall must never look like a long state: several samples are always required.
+    assert.ok(Number(samples) >= 4, `${name} needs at least four consecutive samples`);
+    assert.ok(Number(ms) >= 4000, `${name} cap must not drop below the 4s jump ceiling`);
+  }
+  // The gap that ends a run must exceed two polls of the slowest worker cadence (850-1150ms), or a
+  // single late tick would reset every run and the lane would silently never fire.
+  const gap = Number(client.match(/local STATE_RUN_MAX_GAP_MS = (\d+)/)[1]);
+  assert.ok(gap >= 2 * 1150, 'run gap must exceed two slow polls');
+}
+assert.match(server, /AntiMovementStateAbuse = \{ movement = true \}/);
+assert.match(sharedTypes, /AntiMovementStateAbuse: false,/, 'a new detection starts disabled');
+assert.match(sharedTypes, /CONFIGURATION_KEYS_SINCE_WIDE_POLICY[^\n]*"AntiMovementStateAbuse"/, 'new keys are version-gated (detection-key limit)');
 // Injected TriggerServerEvent: the export names the event only after bounding it.
 {
   const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName, finding)")).slice(0, 1800);

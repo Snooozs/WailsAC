@@ -2334,6 +2334,29 @@ deployed/getestet.
   und hat immer Kollision. Risiko bleibt bei escrowten Scripts, die den Spieler einfrieren und ohne
   Instrumentierung per Koordinaten bewegen (Cutscene-Kamerafahrt, Aufzug-Animation). Offen für den
   Livetest: ob beide Natives den replizierten Zustand auf dem Server wirklich liefern.
+- **`AntiMovementStateAbuse` (Stand 2026-10-01, von Claude; nach Regel Nr. 2 autorisiert, Schalter
+  aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Jeder „legitime Bewegungszustand“, den
+  die NoClip-Lanes entschuldigen (V13/V14 überspringen Jumping/Falling/Ragdoll, V15 und die Legacy-Lane
+  alle davon), war unbegrenzt: wer einen davon hält — per Hook oder weil ein Menü ihn dauernd neu setzt —
+  legt die NoClip-Checks dauerhaft still. Die Lane sitzt als Geschwisterblock von `AntiFrozenNoClip` im
+  `noClipLegacy`-Worker (kein neuer Gameplay-Worker, sonst müsste das Roster an allen Stellen mit),
+  eigener Schalter, eigener Report-Typ, nie `NoClip`. `STATE_CAPS` (Client): `jump` 4 s, `fall` 20 s,
+  `ragdoll` 15 s, `climb` 20 s, `vault` 8 s, `getup` 8 s, jeweils **und** eine Mindestzahl aufeinander-
+  folgender Samples (ein langer Worker-Stall darf nie wie ein langer Zustand aussehen); ein Lauf endet
+  bei Ped-Wechsel, Skip-Zustand (Fahrzeug, attached, tot, Cutscene, Switch) oder Lücke > 3 s. Die Limits
+  sind **geschätzt, nicht gemessen.** Drei bewusste Einschränkungen, jede ein Fehlban-Schutz:
+  * **Jump zählt nur in der Luft mit kaum vertikaler Geschwindigkeit** (`IsEntityInAir`, |vz| < 2 m/s).
+    Ein Bunny-Hopper landet alle ~1,3 s; mit ~1-s-Takt träfe er rein zufällig vier Luft-Samples in Folge
+    und würde ohne diese Bedingung bei Dauerhüpfen irgendwann gebannt.
+  * **Ragdoll zählt nur in Bewegung (≥ 3 m/s).** Ein „Taste drücken zum Ragdollen“-Script lässt Spieler
+    minutenlang am Boden liegen; ein stiller Ragdoll ist nie Evidenz.
+  * **Fallschirm wird nicht verfolgt** (`IsPedInParachuteFreeFall` oder `GetPedParachuteState > 0` →
+    kein Fall-Lauf); ein Fallschirmflug dauert weit länger als jede Obergrenze hier.
+  Neuer Schlüssel steht in `CONFIGURATION_KEYS_SINCE_WIDE_POLICY` (Detection-Key-Grenze). Der Server
+  trägt ihn nur in `clientReportActionCategories` (`movement`, ein offenes Grant-Fenster nimmt aus); es
+  gibt keinen serverseitigen Gegenpart, das Urteil bleibt clientseitig und ist damit spoofbar (ein Hook
+  auf `IsPedJumping` & Co. belügt auch diese Lane; der Gegenpart wären OneSync-Reads, nicht gebaut).
+  Test: `test-legacy-detection-coverage.mjs`.
 - **`AntiNativeHookSpoof` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, Schalter
   aus; nie auf einem FXServer gelaufen).** Hooks unterhalb von Lua (`MachoHookNative`) belügen jede
   Runtime gleich, die Runtime-Parity-Lane sieht sie nicht. hexmenu setzt beim Laden, vor jeder

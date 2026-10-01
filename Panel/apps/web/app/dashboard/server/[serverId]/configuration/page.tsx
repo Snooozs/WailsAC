@@ -161,7 +161,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Client Detections",
     description: "Prevent client-side cheats and exploits",
     detections: [
-      "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiFreeCam", "AntiFreeCamInput", "AntiFreeCamLookAway",
+      "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiFreeCam", "AntiFreeCamInput", "AntiFreeCamLookAway",
       "SpeedHack", "AntiNoRagdoll",
       "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
       "AntiPedModelChange", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
@@ -458,7 +458,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
   "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
   "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
-  "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiStateBagCrash",
+  "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiStateBagCrash",
   "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
@@ -515,6 +515,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiFrozenNoClip") {
     return "Detects noclip menus that freeze the player and move them every frame: a frozen player that keeps moving on three samples in a row. Put staff who use a noclip in a bypass group.";
+  }
+  if (key === "AntiMovementStateAbuse") {
+    return "Bans a player whose \"legitimate movement\" state never ends: jumping for 4+ seconds in mid-air, falling for 20+ seconds without a parachute, a moving ragdoll for 15+ seconds, climbing for 20+ seconds. Those states excuse the NoClip checks, so holding one is a way around them. Limits are estimates, not yet measured on a live server.";
   }
   if (key === "AntiStateBagCrash") {
     return "Detects oversized replicated state bags a player writes to crash nearby players (progress props, attach objects, emote particles). The value is cleared before the ban.";
