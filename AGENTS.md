@@ -3167,6 +3167,18 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    reiner Vergleich über Werte, die der Aufrufer schon hält, kein Konstruktor für etwas, dem der Fence
    vertraut.
 
+   **Messen statt raten: `npm run bench:client` (Stand 2026-10-01).** Bootet das echte `client.lua` in
+   einer nachgebauten FiveM-Client-Runtime (Cfx' eigene `scheduler.lua`/`natives_loader.lua`/
+   `deferred.lua`, Host-Primitive als echte C-Closures, Fake-Server und Klartext-NUI bis zur Admission,
+   alle Detections an) und zählt **VM-Instruktionen pro Thread und Funktion**, getrennt nach
+   virtualisiert/`LPH_JIT_MAX`/`LPH_NO_VIRTUALIZE`. Unter Luraph ist das der brauchbare Kostenproxy,
+   nicht die Wandzeit des unobfuskierten Chunks. `--compare <rev>` misst zusätzlich eine andere Revision.
+   Lua 5.4 und die Cfx-Dateien landen nur im Cache (`node_modules/.cache`), nichts davon ist committed.
+   Grenzen: Idle-Spieler zu Fuß, keine Kampf-Events, keine Export-Aufrufe anderer Resources, kein V8 —
+   zum Vergleichen zweier Stände, nicht als absolute resmon-Vorhersage. Kostenverteilung beim ersten
+   Lauf (virtualisierte Instruktionen): Legacy-Authority-Fence ~37 %, Gameplay-Cycle-Fence ~21 %,
+   Integritäts-Watchdog ~11 %, Native-Exec-Watchdog ~8 %; die Detection-Bodies selbst unter 20 %.
+
    **Hochfrequente Gameplay-Worker bündeln Samples pro Fence-Zyklus (Stand 2026-10-01).** `aimBot`
    (75–135ms beim Zielen), `internalCheat` (100/40ms) und `freeCam` (200–300ms) committen einen
    Gameplay-Zyklus pro `Trusted.GAMEPLAY_SAMPLE_BATCH_MS` (1000ms) statt pro Sample; der Abstand

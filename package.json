@@ -19,6 +19,7 @@
     "test:control-plane": "node scripts/test-control-plane-crypto.mjs",
     "test:weapon-arbitration": "node scripts/test-weapon-arbitration.mjs",
     "bench:shapes": "node scripts/bench-hot-shapes.mjs",
+    "bench:client": "node scripts/bench-client-runtime.mjs",
     "test:declaration-order": "node scripts/test-declaration-order.mjs"
   },
   "devDependencies": {
