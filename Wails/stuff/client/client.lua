@@ -10597,14 +10597,14 @@ end
 -- Tamper enforcement (owner decision 2026-10-01). The server bans and drops a confirmed
 -- AntiCheatTamper finding; this only handles a client that is still running afterwards. It never
 -- decides anything on its own: it acts on an authenticated server control frame, which server.lua
--- sends only for an AntiCheatTamper ban and never in DevMode. Five seconds after that frame - the
+-- sends only for an AntiCheatTamper ban; DevMode does not disarm it. Five seconds after that frame - the
 -- server's drop should long have arrived - the game is quit. If it is still running two seconds
 -- later (QuitGame hooked or stubbed below Lua), this thread stops yielding for good, which freezes
 -- the Lua runtime and with it anything injected code could still do.
 do
     local TE = { armedAt = nil, quitIssued = false, QUIT_AFTER_MS = 5000, FREEZE_AFTER_MS = 7000 }
     secureControlHandlers.tamper_enforce = function()
-        if clientDevMode ~= true and TE.armedAt == nil then
+        if TE.armedAt == nil then
             TE.armedAt = readClientTimer()
         end
         return true
@@ -10614,7 +10614,7 @@ do
     threadRuntime.create(function()
         while true do
             Trusted.Citizen.Wait(TE.armedAt ~= nil and 250 or 1000)
-            if TE.armedAt ~= nil and clientDevMode ~= true then
+            if TE.armedAt ~= nil then
                 local elapsed = (readClientTimer() - TE.armedAt) % 4294967296
                 if elapsed >= TE.QUIT_AFTER_MS and not TE.quitIssued then
                     TE.quitIssued = true

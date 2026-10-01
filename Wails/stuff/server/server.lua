@@ -10145,8 +10145,9 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     -- five seconds later (client.lua tamper_enforce: QuitGame, then a frozen runtime). The server
     -- stays the only side that decides - the client never arms this on its own findings. Sent
     -- first, while the encrypted control session still exists: markTerminal() below closes it for
-    -- outbound frames. Never in DevMode, where testers trip tamper findings on purpose.
-    if detectionType == 'AntiCheatTamper' and not WailsSessionSecurityPrivate.devModeConfirmed() then
+    -- outbound frames. DevMode does not disarm it (owner decision 2026-10-01): self-protection has
+    -- no exemption.
+    if detectionType == 'AntiCheatTamper' then
         pcall(sendSecureControl, src, 'tamper_enforce', {})
     end
     local playerName = GetPlayerName(src) or ('#' .. src)

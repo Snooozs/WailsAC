@@ -3156,11 +3156,13 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    überspringen findet nichts, ein veralteter Lauf löscht lebende Handler.
 
    **Tamper-Kill (Owner-Entscheidung 2026-10-01, nur AntiCheatTamper).** `reportAndBanPlayer` schickt
-   bei einem AntiCheatTamper-Ban außerhalb von DevMode zuerst ein verschlüsseltes `tamper_enforce`
+   bei einem AntiCheatTamper-Ban zuerst ein verschlüsseltes `tamper_enforce`
    (vor `markTerminal()`, danach nimmt `sendSecureControl` nichts mehr an) und bannt/droppt wie bisher.
    Der Client handelt **nur** auf dieses Server-Frame, nie auf eigene Findings: 5s danach `QuitGame`
    (gepinnte Native, registrierter Thread), läuft er 2s später noch, hört der Thread auf zu yielden und
-   friert die Lua-Runtime ein. Client-DevMode entschärft jeden Schritt. Gameplay-Bans lösen das nie aus.
+   friert die Lua-Runtime ein. **DevMode nimmt davon nichts aus** (Owner-Entscheidung 2026-10-01: Selbstschutz
+   hat keine Ausnahme; Tester, die absichtlich Tamper auslösen, werden gekickt und der Client beendet).
+   Gameplay-Bans lösen das nie aus.
    `scripts/test-tamper-enforcement.mjs`. **Nie auf einem echten Client gelaufen.**
 
    **Messen statt raten: `npm run bench:client` (Stand 2026-10-01).** Bootet das echte `client.lua` in

@@ -2,11 +2,11 @@
 // the client to quit itself if it is still running 5s later, and to freeze its Lua runtime 2s after
 // that. The properties that keep this from ever hitting a clean player:
 //
-//   1. Only the server arms it, only for AntiCheatTamper, never in DevMode - the client never arms
-//      it from its own findings.
+//   1. Only the server arms it, only for AntiCheatTamper - the client never arms it from its own
+//      findings. DevMode is deliberately no exemption (owner decision).
 //   2. The frame is sent before the ban pipeline closes the encrypted control session.
 //   3. On the client: nothing happens until 5s after the frame, QuitGame is issued exactly once, the
-//      freeze only after 7s, and DevMode disarms it at every step.
+//      freeze only after 7s, regardless of DevMode.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
@@ -24,8 +24,8 @@ const sendAt = banBody.indexOf("'tamper_enforce'");
 assert.ok(sendAt > 0, "tamper_enforce must be sent from reportAndBanPlayer");
 assert.match(
   banBody,
-  /if detectionType == 'AntiCheatTamper' and not WailsSessionSecurityPrivate\.devModeConfirmed\(\) then\s*\n\s*pcall\(sendSecureControl, src, 'tamper_enforce', \{\}\)/,
-  "only an AntiCheatTamper ban outside DevMode arms the client",
+  /if detectionType == 'AntiCheatTamper' then\s*\n\s*pcall\(sendSecureControl, src, 'tamper_enforce', \{\}\)/,
+  "only an AntiCheatTamper ban arms the client, and DevMode does not exempt it",
 );
 for (const later of ["local function markTerminal()", "dropForDetection(detectionType, 'kick')", "placePlayerInSoloSession("]) {
   const at = banBody.indexOf(later);
@@ -107,13 +107,12 @@ end
 local q, f = scenario(nil, false, false, 60000)
 assert(q == 0 and f == false)
 
--- DevMode at arm time: the frame is acknowledged but ignored.
+-- DevMode is no exemption (owner decision): armed in DevMode, or DevMode switched on after
+-- arming, the game still quits once and the runtime still freezes.
 q, f = scenario(2000, true, false, 60000)
-assert(q == 0 and f == false)
-
--- DevMode switched on after arming: disarmed at every step.
+assert(q == 1 and f == true, 'DevMode at arm time must not disarm')
 q, f = scenario(2000, false, true, 60000)
-assert(q == 0 and f == false)
+assert(q == 1 and f == true, 'DevMode after arming must not disarm')
 
 -- Armed: no quit before 5s, exactly one QuitGame, freeze only from 7s on.
 local q4, f4 = scenario(2000, false, false, 2000 + 4999)
@@ -138,4 +137,4 @@ assert.equal(loaded, lua.LUA_OK, loaded === lua.LUA_OK ? "" : to_jsstring(lua.lu
 const ran = lua.lua_pcall(L, 0, 1, 0);
 assert.equal(ran, lua.LUA_OK, ran === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(L, -1)));
 lua.lua_close(L);
-console.log("Tamper enforcement: PASS (server-armed AntiCheatTamper only, sent before the session closes, never in DevMode; client quits once after 5s and freezes after 7s)");
+console.log("Tamper enforcement: PASS (server-armed AntiCheatTamper only, sent before the session closes, DevMode is no exemption; client quits once after 5s and freezes after 7s)");
