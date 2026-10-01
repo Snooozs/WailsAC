@@ -943,9 +943,19 @@ WailsSessionSecurityPrivate.detectionFingerprintKeyPlans = setmetatable({}, { __
 WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
     if type(config) ~= 'table' or type(legacyPolicy) ~= 'table' then return nil end
     local hash1, hash2 = 104729, 130363
-    local function mix(value)
-        hash1 = (hash1 * 131 + value) % 2147483647
-        hash2 = (hash2 * 137 + value) % 2147483629
+    -- Same digests and folds as client.lua's detectionConfigFingerprint, which caches the per-value
+    -- digests because it walks the live tables on every heartbeat. This side is computed once per
+    -- policy (cachedDetectionConfigFingerprint), so it simply recomputes them.
+    local function digestBytes(value, digest1, digest2)
+        local length = #value
+        digest1 = (digest1 * 131 + length) % 2147483647
+        digest2 = (digest2 * 137 + length) % 2147483629
+        for index = 1, length do
+            local byte = string.byte(value, index)
+            digest1 = (digest1 * 131 + byte) % 2147483647
+            digest2 = (digest2 * 137 + byte) % 2147483629
+        end
+        return digest1, digest2
     end
     local function orderedKeys(value)
         local plan = WailsSessionSecurityPrivate.detectionFingerprintKeyPlans[value]
@@ -977,20 +987,27 @@ WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(co
     end
     local function visit(value)
         local valueType = type(value)
-        if valueType == 'boolean' then
-            mix(value and 257 or 263)
+        if valueType == 'string' then
+            local digest1, digest2 = digestBytes(value, 104729, 130363)
+            hash1 = (hash1 * 131 + digest1) % 2147483647
+            hash2 = (hash2 * 137 + digest2) % 2147483629
         elseif valueType == 'number' then
-            local encoded = string.format('%.6f', value)
-            for index = 1, #encoded do mix(string.byte(encoded, index)) end
-        elseif valueType == 'string' then
-            mix(#value)
-            for index = 1, #value do mix(string.byte(value, index)) end
+            local digest1, digest2 = digestBytes(string.format('%.6f', value), 7919, 7927)
+            hash1 = (hash1 * 131 + digest1) % 2147483647
+            hash2 = (hash2 * 137 + digest2) % 2147483629
+        elseif valueType == 'boolean' then
+            local tag = value and 257 or 263
+            hash1 = (hash1 * 131 + tag) % 2147483647
+            hash2 = (hash2 * 137 + tag) % 2147483629
         elseif valueType == 'table' then
             local keys = orderedKeys(value)
             if not keys then return false end
-            mix(#keys)
-            for index = 1, #keys do
-                if not visit(keys[index]) or not visit(value[keys[index]]) then return false end
+            local count = #keys
+            hash1 = (hash1 * 131 + count) % 2147483647
+            hash2 = (hash2 * 137 + count) % 2147483629
+            for index = 1, count do
+                local key = keys[index]
+                if not visit(key) or not visit(value[key]) then return false end
             end
         else
             return false

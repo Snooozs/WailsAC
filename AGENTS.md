@@ -1207,12 +1207,14 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   authentifizierte Payload führt zusätzlich Thread-Pulse, Tamper-Latch, Detection-Report-Witness,
   Native-Watch- und Config-Witness zusammen. Ein formal ungültiges Paket wird verworfen und öffnet
   keinen alternativen Legacy-Pfad.
-- **Heartbeat-Hotpath unter Luraph:** Poly1305, Hex-Encoding und der vollständige Config-Witness
-  laufen über `LPH_JIT_MAX`; Control-Flow und Enforcement bleiben virtualisiert. Der Config-Witness
-  enumeriert und hasht weiterhin bei jedem Zwei-Sekunden-Heartbeat die tatsächlich aktiven Tabellen,
-  cached aber deren validierte kanonische Key-Reihenfolge pro Tabellenidentität. Unveränderte
-  Black-/Whitelists werden dadurch nicht erneut alloziert/sortiert; Key-Änderungen invalidieren den
-  Plan und bleiben im authentifizierten Fingerprint sichtbar. Das Panel-Live-State-Sampling wird
+- **Heartbeat-Hotpath unter Luraph:** Poly1305 und der Config-Witness laufen unvirtualisiert
+  (`LPH_NO_VIRTUALIZE`), Hex-Encoding über `LPH_JIT_MAX`; Control-Flow und Enforcement bleiben
+  virtualisiert. Der Config-Witness enumeriert bei jedem Heartbeat die tatsächlich aktiven Tabellen,
+  cached aber deren validierte kanonische Key-Reihenfolge pro Tabellenidentität und den Digest jedes
+  Strings bzw. jeder Zahl **pro Wert** (ein Wert ist unveränderlich, ein manipulierter Eintrag ist ein
+  anderer Wert und verfehlt den Cache). Unveränderte Black-/Whitelists werden dadurch weder neu
+  sortiert noch Byte für Byte gehasht; Key- und Wertänderungen bleiben im authentifizierten
+  Fingerprint sichtbar. Das Panel-Live-State-Sampling wird
   rein zeitlich vom Heartbeat-Arbeitsfenster getrennt. Bei aktivem Native-Watch erscheinen im
   60-Sekunden-Profil zusätzlich `heartbeat-config`, `heartbeat-mac` und `heartbeat-send`.
 - **Transport- und Heartbeat-Sessionbindung:** Heartbeat v9 MACt Token, AES-Transport-Session-ID
@@ -3126,8 +3128,8 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      (13-Bit-Float-Limbs und Carry-Kette unverändert; ein BigInt-Test prüft alle 100 Limb-Paare).
    - Der NUI-Evidence-Uploader hält nur einen 32-KiB-Restpuffer; Byte-Limit, Slice-Grenzen,
      Capture-Qualität und Übertragungsreihenfolge bleiben gleich. Der Config-Witness cached die
-     kanonische Key-Reihenfolge pro Tabellenidentität, validiert beim Neuaufbau aber alle Schlüssel und
-     liest Werte frisch.
+     kanonische Key-Reihenfolge pro Tabellenidentität (validiert beim Neuaufbau alle Schlüssel) und die
+     Digests pro Wert; die Werte selbst liest er bei jedem Heartbeat frisch aus der Tabelle.
    Vergleichswerkzeuge (fengari, nur das Verhältnis ist aussagekräftig, ersetzt keine FXServer-Messung):
    `npm run bench:shapes` (`native()` pro Iteration vs. gehobene Referenz **3,6×**, Authority-Aufruf pro
    Key vs. Batch **2,0×**), `scripts/bench-heartbeat-mac.mjs <Commit>`.
@@ -3200,7 +3202,9 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Lauf (virtualisierte Instruktionen): Legacy-Authority-Fence ~37 %, Gameplay-Cycle-Fence ~21 %,
    Integritäts-Watchdog ~11 %, Native-Exec-Watchdog ~8 %; die Detection-Bodies selbst unter 20 %.
    Nach Batching und dem Detect-only-Umbau (2026-10-01): 449.100 → 94.270 virtualisierte Instruktionen/s
-   (−79 %), kein Tamper-Fund auf dem sauberen Client. Der Harness meldet jeden Heartbeat, der einen
+   (−79 %), kein Tamper-Fund auf dem sauberen Client. Danach der Config-Witness mit Digest-Cache pro
+   Wert: gesamte gemessene Client-Zeit 11,8 → 6,0 ms/s, unvirtualisierte Instruktionen 299.720 →
+   78.560/s (der Heartbeat-Thread allein 6,9 → 1,4 ms/s), virtualisierte unverändert. Der Harness meldet jeden Heartbeat, der einen
    gelatchten Tamper-Fund trägt (`[server] heartbeat tamper count=…`) — ein Lauf mit Fund ist kein Gewinn.
 
    **Hochfrequente Gameplay-Worker bündeln Samples pro Fence-Zyklus (Stand 2026-10-01).** `aimBot`
@@ -3226,15 +3230,19 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Client/Server-Übereinstimmung also nicht mehr prüfen, und ein Fehler dort bricht jeden Heartbeat der
    gesamten Flotte gleichzeitig. **Die 13-Bit-Float-Limbs bleiben** — Begründung ist „das Orakel kann es
    nicht nachrechnen“, nicht „Lua kann das nicht“. Wer den Faktor 4 will, braucht zuerst ein zweites,
-   integer-exaktes Lua-Orakel; ohne das nicht erneut versuchen. Ebenso verworfen: ein Closed-Form-Fold in
-   `detectionConfigFingerprint` (Ertrag ~0,3 ms/s gegen das Risiko einer Fingerprint-Abweichung —
-   „fingerprint mismatched" trennt jede Sitzung). Am 2026-10-01 erneut geprüft, diesmal mit auf 2⁴⁸
-   begrenzten Zwischenwerten (Split-Multiplikation an 2¹⁶) und Cache pro String — scheitert trotzdem am
-   Orakel: **fengaris Integer sind 32 Bit und laufen über** (`2147483646 * 131` ergibt dort
-   `2147483386`), die per-Byte-Faltung im Test rechnet also bereits modulo 2³², und jede algebraische
-   Umformung weicht davon ab, obwohl sie in echtem Lua 5.4 exakt gleich wäre. Client und Server sind im
-   Test nur deshalb gleich, weil beide dieselbe Schleife laufen. Nicht noch einmal versuchen ohne ein
-   Orakel mit echten 64-Bit-Integern.
+   integer-exaktes Lua-Orakel; ohne das nicht erneut versuchen. Das echte Lua 5.4, das
+   `npm run bench:client` baut, ist so ein Orakel, aber nur lokal und nicht in CI; für etwas, das bei
+   einem Fehler jeden Heartbeat der Flotte bricht, reicht ein optionaler lokaler Check nicht.
+   **fengaris Integer sind 32 Bit und laufen über** (`2147483646 * 131` ergibt dort `2147483386`), und
+   `-0.0` formatiert es als `0.000000`. Deshalb blieb ein Closed-Form-Fold des alten
+   `detectionConfigFingerprint` verworfen: er hätte äquivalent zur per-Byte-Schleife sein müssen, und
+   genau das kann fengari nicht prüfen. Gelöst ist der Fingerprint seit 2026-10-01 anders: ein **neuer**
+   Algorithmus (jeder String und jede Zahl wird als eigener Digest gefaltet, der Client cached ihn pro
+   Wert), den Client und Server mit **textgleicher** Arithmetik rechnen. `test-wails-security.mjs`
+   vergleicht `digestBytes` beider Seiten wörtlich, damit stimmen sie in jeder VM überein; die
+   Signed-Zero-Ausnahme des Caches ist textuell gepinnt, und `test-heartbeat-crypto.mjs` prüft sie
+   zusätzlich im echten Lua 5.4, wenn der Bench-Cache existiert. Wer die Arithmetik einer Seite ändert,
+   ändert beide gleich.
 5. **Ein Sample-Intervall ist nie allein änderbar.** Mehrere Worker koppeln stillschweigend
    Schwellen und Fenster an ihre Poll-Rate, und beide Fehlerrichtungen sind lautlos: ein Fenster,
    das kleiner wird als zwei Polls, macht die Detection **unerreichbar** (`antiPlayerCrasher`s

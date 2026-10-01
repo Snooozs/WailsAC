@@ -502,6 +502,7 @@ local Trusted = {
     string = { byte = string.byte, format = string.format },
 }
 Trusted.detectionFingerprintKeyPlans = {}
+Trusted.detectionFingerprintDigests = { count = 0 }
 local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
 local function LPH_JIT_MAX(fn) return fn end
 local function LPH_NO_VIRTUALIZE(...) return ... end
@@ -561,6 +562,7 @@ local Trusted = {
     table = { sort = countedSort },
     string = { byte = string.byte, format = string.format },
     detectionFingerprintKeyPlans = {},
+    detectionFingerprintDigests = { count = 0 },
 }
 local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
 local function LPH_JIT_MAX(fn) return fn end
@@ -616,6 +618,7 @@ local Trusted = {
     next = next, type = type, tostring = tostring,
     table = { sort = table.sort }, string = { byte = string.byte, format = string.format },
     detectionFingerprintKeyPlans = {},
+    detectionFingerprintDigests = { count = 0 },
 }
 local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
 local function LPH_JIT_MAX(fn) return fn end
@@ -681,6 +684,103 @@ for (const [label, block, isServer] of [
     `${label} fingerprint invalidation must cover all key positions without stale values`);
 }
 
+// The client caches each string/number digest by value; the server recomputes. On a config the
+// size of the real defaults, a warm client, a cold client and the server must agree, a changed
+// entry (same length, swapped order, other number) must change all three alike, a string and a
+// number with the same text must differ, and a cache reset must not move the result.
+assert.equal(runLua(`
+local Trusted = {
+    next = next, type = type, tostring = tostring,
+    table = { sort = table.sort }, string = { byte = string.byte, format = string.format },
+    detectionFingerprintKeyPlans = {},
+    detectionFingerprintDigests = { count = 0 },
+}
+local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
+local function LPH_JIT_MAX(fn) return fn end
+local function LPH_NO_VIRTUALIZE(...) return ... end
+${clientFingerprintBlock}
+${serverFingerprintBlock}
+local server = WailsSessionSecurityPrivate.detectionConfigFingerprint
+local config, policy = {}, { Objects = {}, Vehicles = {}, Nested = { Inner = { 'a', 'bb', 1.5, -2, 0, true } } }
+for index = 1, 140 do config['Detection' .. index] = index % 3 == 0 end
+for index = 1, 212 do policy.Objects[index] = 'prop_object_' .. (100 + index) end
+for index = 1, 146 do policy.Vehicles[index] = 'VEHICLE_' .. (index * 7) end
+policy.Threshold, policy.Tolerance, policy.Ratio, policy.Big = 2, -1, 1.25, 4294967295
+policy.Zero, policy.NegativeZero, policy.NotANumber = 0, -0.0, 0 / 0
+local function agree(label)
+    local warm = detectionConfigFingerprint(config, policy)
+    local countAfterWarm = Trusted.detectionFingerprintDigests.count
+    assert(detectionConfigFingerprint(config, policy) == warm, label .. ': repeated warm call')
+    assert(Trusted.detectionFingerprintDigests.count == countAfterWarm, label .. ': a warm call must only hit the cache')
+    local saved = Trusted.detectionFingerprintDigests
+    Trusted.detectionFingerprintDigests = { count = 0 }
+    local cold = detectionConfigFingerprint(config, policy)
+    Trusted.detectionFingerprintDigests = saved
+    assert(warm ~= nil and warm == cold, label .. ': warm ' .. tostring(warm) .. ' vs cold ' .. tostring(cold))
+    assert(warm == server(config, policy), label .. ': client ' .. warm .. ' vs server ' .. tostring(server(config, policy)))
+    return warm
+end
+local seen = {}
+local function changed(label)
+    local value = agree(label)
+    assert(not seen[value], label .. ': must change the fingerprint')
+    seen[value] = true
+end
+changed('baseline')
+policy.Objects[100] = 'prop_object_999'
+changed('same-length string replaced')
+policy.Objects[1], policy.Objects[2] = policy.Objects[2], policy.Objects[1]
+changed('two list entries swapped')
+policy.Ratio = 1.5
+changed('number changed')
+policy.Threshold = '2.000000'
+changed('number replaced by its own formatted text')
+config.Detection7 = not config.Detection7
+changed('boolean flipped')
+policy.Nested.Inner[2] = 'cc'
+changed('nested string changed')
+Trusted.detectionFingerprintDigests.count = 99999
+local beforeReset = detectionConfigFingerprint(config, policy)
+assert(Trusted.detectionFingerprintDigests.count < 99999, 'an oversized digest cache must be dropped')
+assert(beforeReset == server(config, policy), 'a cache reset must not move the fingerprint')
+return 'PASS'
+`), "PASS");
+console.log("Config fingerprint digest cache (warm == cold == server on default-sized lists): PASS");
+
+// fengari wraps integers at 32 bits and formats -0.0 as "0.000000"; Lua 5.4 does neither. When the
+// real Lua 5.4 that `npm run bench:client` builds is present, run the same client/server comparison
+// there too, including the signed-zero case only it can observe. CI usually has no such binary.
+{
+  const realLua = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "node_modules", ".cache",
+    "wails-bench-client", "lua-5.4.7", "src", "lua");
+  if (fs.existsSync(realLua)) {
+    const { execFileSync } = await import("node:child_process");
+    const output = execFileSync(realLua, ["-"], { encoding: "utf8", input: `
+local Trusted = { next = next, type = type, tostring = tostring, string = { byte = string.byte, format = string.format },
+    detectionFingerprintKeyPlans = {}, detectionFingerprintDigests = { count = 0 } }
+local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
+local function LPH_JIT_MAX(fn) return fn end
+local function LPH_NO_VIRTUALIZE(fn) return fn end
+${clientFingerprintBlock}
+${serverFingerprintBlock}
+assert(math.type(1) == 'integer' and string.format('%.6f', -0.0) == '-0.000000', 'not a real Lua 5.4')
+local server = WailsSessionSecurityPrivate.detectionConfigFingerprint
+local config, policy = { NoClip = true, AimBot = false }, { Objects = {}, Values = { 1.25, -1, 2^62 } }
+for index = 1, 212 do policy.Objects[index] = 'prop_object_' .. index end
+policy.NegativeZero, policy.Zero = -0.0, 0
+for round = 1, 3 do
+    assert(detectionConfigFingerprint(config, policy) == server(config, policy), 'round ' .. round)
+    policy.Objects[round] = 'changed_' .. round
+end
+io.write('PASS')
+` });
+    assert.equal(output, "PASS");
+    console.log("Config fingerprint client == server in real Lua 5.4 (exact integers, signed zero): PASS");
+  } else {
+    console.log("Config fingerprint in real Lua 5.4: skipped (run `npm run bench:client` once to build it)");
+  }
+}
+
 function serializeV9WithProductionLua() {
   const script = `
 local Trusted = {
@@ -698,6 +798,7 @@ local Trusted = {
     profilerScopeEnd = function() end,
 }
 Trusted.detectionFingerprintKeyPlans = {}
+Trusted.detectionFingerprintDigests = { count = 0 }
 local function LPH_JIT_MAX(fn) return fn end
 local function LPH_NO_VIRTUALIZE(...) return ... end
 ${clientFingerprintBlock}

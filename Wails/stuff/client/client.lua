@@ -6571,6 +6571,15 @@ end
 -- addition/removal invalidates and rebuilds the plan, so this changes allocation cost, not the
 -- authenticated integrity semantics.
 Trusted.detectionFingerprintKeyPlans = Trusted.setmetatable({}, { __mode = 'k' })
+-- Every string and number is folded as a digest of its own bytes, and that digest is cached by the
+-- VALUE. A value is immutable, so a cache hit is exactly the digest a fresh walk would compute; a
+-- tampered entry is a different value and misses. What still runs per heartbeat is the walk over the
+-- live tables, one lookup and one fold per entry - not one fold per byte of every list entry, which
+-- had become most of the client's executed Lua once the default model lists grew to hundreds of
+-- names. Signed zero and NaN are never cached by value (0 and -0.0 share a table key but format
+-- differently; NaN is not a valid key), so they are formatted every time. Bounded: the cache is
+-- dropped when it passes 16384 entries.
+Trusted.detectionFingerprintDigests = { count = 0 }
 -- LPH_NO_VIRTUALIZE, not LPH_JIT_MAX. A profiler trace of a real obfuscated build put this single
 -- call at 7.783ms average inside every two-second heartbeat - 78% of the whole heartbeat and the
 -- largest single frame contributor in the client. That is roughly 2.8us per elementary operation
@@ -6584,49 +6593,46 @@ Trusted.detectionFingerprintKeyPlans = Trusted.setmetatable({}, { __mode = 'k' }
 -- keyed part of the heartbeat is the Poly1305 tag over the plaintext, which stays virtualized.
 -- Nothing introspects this closure, so trap 3 in AGENTS.md does not apply in either direction.
 local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPolicy)
-    local hash1, hash2 = 104729, 130363
-    local function mix(value)
-        hash1 = (hash1 * 131 + value) % 2147483647
-        hash2 = (hash2 * 137 + value) % 2147483629
+    local fingerprintType, fingerprintNext = Trusted.type, Trusted.next
+    local fingerprintStringByte, fingerprintFormat = Trusted.string.byte, Trusted.string.format
+    local digests = Trusted.detectionFingerprintDigests
+    if digests.string1 == nil or digests.count > 16384 then
+        digests.string1, digests.string2, digests.number1, digests.number2 = {}, {}, {}, {}
+        digests.count = 0
     end
-    -- Byte-for-byte the same arithmetic as `mix`, in the same order, deliberately. The cost of this
-    -- fingerprint was never the four operations - it was calling a closure and indexing
-    -- `Trusted.string` once per byte, roughly 2780 times per heartbeat for a config whose ~163 key
-    -- names never change. Inlining removes the call and the table index while leaving the computed
-    -- value identical, which matters because the server recomputes this fingerprint from its own
-    -- copy and compares.
-    --
-    -- A closed-form fold (each string collapsed to one multiply-add via the linear recurrence) was
-    -- tried and rejected: it is exact in Lua 5.4's 64-bit integers but needs products near 4.6e18,
-    -- which the fengari-based test oracle cannot represent. That would have left the client/server
-    -- agreement unverifiable by this repo's own tests. Do not reintroduce it without an oracle that
-    -- is exact at that magnitude.
-    local fingerprintStringByte = Trusted.string.byte
-    local function mixString(value)
+    local string1, string2 = digests.string1, digests.string2
+    local number1, number2 = digests.number1, digests.number2
+    local hash1, hash2 = 104729, 130363
+    -- The server computes the identical digests and folds from its own copy and compares; the
+    -- arithmetic stays below 2^39, exact in Lua 5.4 integers on both sides.
+    local function digestBytes(value, digest1, digest2)
         local length = #value
-        hash1 = (hash1 * 131 + length) % 2147483647
-        hash2 = (hash2 * 137 + length) % 2147483629
+        digest1 = (digest1 * 131 + length) % 2147483647
+        digest2 = (digest2 * 137 + length) % 2147483629
         for index = 1, length do
             local byte = fingerprintStringByte(value, index)
-            hash1 = (hash1 * 131 + byte) % 2147483647
-            hash2 = (hash2 * 137 + byte) % 2147483629
+            digest1 = (digest1 * 131 + byte) % 2147483647
+            digest2 = (digest2 * 137 + byte) % 2147483629
         end
+        return digest1, digest2
     end
     local function orderedKeys(value)
         local plan = Trusted.detectionFingerprintKeyPlans[value]
         if plan then
             local count = 0
-            for key in Trusted.next, value do
-                if Trusted.type(key) ~= 'string' and Trusted.type(key) ~= 'number' then return nil end
+            local lookup = plan.lookup
+            for key in fingerprintNext, value do
+                local keyType = fingerprintType(key)
+                if keyType ~= 'string' and keyType ~= 'number' then return nil end
                 count = count + 1
-                if plan.lookup[key] ~= true then plan = nil break end
+                if lookup[key] ~= true then plan = nil break end
             end
             if plan and count == plan.count then return plan.keys end
         end
 
         local keys, lookup = {}, {}
-        for key in Trusted.next, value do
-            if Trusted.type(key) ~= 'string' and Trusted.type(key) ~= 'number' then return nil end
+        for key in fingerprintNext, value do
+            if fingerprintType(key) ~= 'string' and fingerprintType(key) ~= 'number' then return nil end
             keys[#keys + 1] = key
             lookup[key] = true
         end
@@ -6634,11 +6640,11 @@ local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPoli
         -- Config tables are capped, so deterministic insertion sorting is safely bounded here.
         for index = 2, #keys do
             local key = keys[index]
-            local keyType = Trusted.type(key)
+            local keyType = fingerprintType(key)
             local cursor = index - 1
             while cursor >= 1 do
                 local previous = keys[cursor]
-                local previousType = Trusted.type(previous)
+                local previousType = fingerprintType(previous)
                 local comesAfter = previousType == keyType and previous > key
                     or previousType > keyType
                 if not comesAfter then break end
@@ -6655,27 +6661,42 @@ local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPoli
         return keys
     end
     local function visit(value)
-        local valueType = Trusted.type(value)
-        if valueType == 'boolean' then
-            mix(value and 257 or 263)
-        elseif valueType == 'number' then
-            -- Same inlining as mixString, minus the leading length fold: numbers deliberately mix
-            -- only the bytes of their formatted form, and that asymmetry is part of the value the
-            -- server reproduces.
-            local encoded = Trusted.string.format('%.6f', value)
-            for index = 1, #encoded do
-                local byte = fingerprintStringByte(encoded, index)
-                hash1 = (hash1 * 131 + byte) % 2147483647
-                hash2 = (hash2 * 137 + byte) % 2147483629
+        local valueType = fingerprintType(value)
+        if valueType == 'string' then
+            local digest1, digest2 = string1[value], string2[value]
+            if digest1 == nil then
+                digest1, digest2 = digestBytes(value, 104729, 130363)
+                string1[value], string2[value] = digest1, digest2
+                digests.count = digests.count + 1
             end
-        elseif valueType == 'string' then
-            mixString(value)
+            hash1 = (hash1 * 131 + digest1) % 2147483647
+            hash2 = (hash2 * 137 + digest2) % 2147483629
+        elseif valueType == 'number' then
+            local cacheable = value == value and value ~= 0
+            local digest1, digest2
+            if cacheable then digest1, digest2 = number1[value], number2[value] end
+            if digest1 == nil then
+                digest1, digest2 = digestBytes(fingerprintFormat('%.6f', value), 7919, 7927)
+                if cacheable then
+                    number1[value], number2[value] = digest1, digest2
+                    digests.count = digests.count + 1
+                end
+            end
+            hash1 = (hash1 * 131 + digest1) % 2147483647
+            hash2 = (hash2 * 137 + digest2) % 2147483629
+        elseif valueType == 'boolean' then
+            local tag = value and 257 or 263
+            hash1 = (hash1 * 131 + tag) % 2147483647
+            hash2 = (hash2 * 137 + tag) % 2147483629
         elseif valueType == 'table' then
             local keys = orderedKeys(value)
             if not keys then return false end
-            mix(#keys)
-            for index = 1, #keys do
-                if not visit(keys[index]) or not visit(value[keys[index]]) then return false end
+            local count = #keys
+            hash1 = (hash1 * 131 + count) % 2147483647
+            hash2 = (hash2 * 137 + count) % 2147483629
+            for index = 1, count do
+                local key = keys[index]
+                if not visit(key) or not visit(value[key]) then return false end
             end
         else
             return false
