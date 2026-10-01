@@ -116,9 +116,27 @@ assert.doesNotMatch(
 
 // --- 2. Callback-cell cadence is a relationship, not a second magic number ---------------------
 
-const intervalMatch = client.match(/^local NATIVE_SLOT_GUARD_INTERVAL_MS = (\d+)$/m);
-assert.ok(intervalMatch, "could not read NATIVE_SLOT_GUARD_INTERVAL_MS");
+// Both slot watchdogs run one full pass per WATCHDOG_SWEEP_PERIOD_MS (since 2026-10-01; before that
+// they shared NATIVE_SLOT_GUARD_INTERVAL_MS with the tamper flush).
+const intervalMatch = client.match(/^Trusted\.WATCHDOG_SWEEP_PERIOD_MS = (\d+)$/m);
+assert.ok(intervalMatch, "could not read WATCHDOG_SWEEP_PERIOD_MS");
 const intervalMs = Number(intervalMatch[1]);
+assert.match(client, /local sweepInterval = Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ SWEEP_PHASES\)/);
+assert.match(client, /local integrityInterval = Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ INTEGRITY_PHASES\)/);
+{
+  // A watchdog pulse advances once per sub-tick. The sub-tick must stay an order of magnitude inside
+  // the server's security-pulse stall window, or a slow sweep reads as a dead watchdog.
+  const server = fs.readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8");
+  const stall = server.match(/^local HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS = (\d+)$/m);
+  assert.ok(stall, "could not read HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS");
+  assert.ok(
+    (intervalMs / 4) * 10 <= Number(stall[1]),
+    `watchdog sub-tick ${intervalMs / 4}ms is too close to the ${stall[1]}ms pulse stall window`,
+  );
+  // The tamper flush keeps its own, faster cadence.
+  const flush = client.match(/^local NATIVE_SLOT_GUARD_INTERVAL_MS = (\d+)$/m);
+  assert.ok(flush && Number(flush[1]) <= intervalMs / 4 * 2, "the tamper flush must not slow down with the sweep");
+}
 
 const windowMatch = client.match(/local CELL_AUDIT_WINDOW_MS = (\d+)/);
 assert.ok(windowMatch, "could not read CELL_AUDIT_WINDOW_MS");
@@ -128,7 +146,7 @@ const windowMs = Number(windowMatch[1]);
 // watchdog interval into a silent doubling of this window.
 assert.match(
   client,
-  /local cellAuditEveryNPeriods = Trusted\.math\.floor\(\s*CELL_AUDIT_WINDOW_MS \/ NATIVE_SLOT_GUARD_INTERVAL_MS\s*\)/,
+  /local cellAuditEveryNPeriods = Trusted\.math\.floor\(\s*CELL_AUDIT_WINDOW_MS \/ Trusted\.WATCHDOG_SWEEP_PERIOD_MS\s*\)/,
   "the cell-audit cadence must be derived from the watchdog interval, not written as its own number",
 );
 assert.match(
@@ -207,7 +225,7 @@ assert.match(client, /local INTEGRITY_PHASES = 4/);
 assert.match(client, /local SWEEP_PHASES = 4/);
 assert.ok(
   intervalMs % 4 === 0,
-  `NATIVE_SLOT_GUARD_INTERVAL_MS (${intervalMs}) must divide evenly into four sub-ticks`,
+  `WATCHDOG_SWEEP_PERIOD_MS (${intervalMs}) must divide evenly into four sub-ticks`,
 );
 
 console.log(

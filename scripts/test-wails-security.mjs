@@ -4902,8 +4902,13 @@ assert.match(legacyConfirmBlock, /if report\(name, reason\) then\s*\n\s*resetStr
 assert.doesNotMatch(legacyConfirmBlock, /resetStrike\(key\)\s*\n\s*report\(name, reason\)/);
 assert.match(legacyConfirmBlock, /strikeLedger\(\s*'increment', suite\.states, key, now, windowMs, strikeLedgerMutation/);
 assert.doesNotMatch(legacyConfirmBlock, /suite\.states\.(?:strikes|strikeTimes)\[/);
-assert.match(legacyStateAuthorityBlock, /local ledgerA, ledgerB, ledgerC, ledgerD, ledgerE = \{\}, \{\}, \{\}, \{\}, \{\}/);
-assert.match(legacyStateAuthorityBlock, /local mapA, mapB, mapC, mapD, mapE = \{\}, \{\}, \{\}, \{\}, \{\}/);
+// Two private copies per capsule since 2026-10-01 (detect, never repair): enough to see any
+// single-copy tampering, which is all a detect-and-ban model needs.
+assert.match(legacyStateAuthorityBlock, /local ledgerA, ledgerB = \{\}, \{\}/);
+assert.match(legacyStateAuthorityBlock, /local mapA, mapB = \{\}, \{\}/);
+// Fail-safe decisions under disagreement: the larger strike count wins, an allowance needs both.
+assert.match(legacyStateAuthorityBlock, /if countB ~= nil and \(count == nil or countB > count\) then/);
+assert.match(legacyStateAuthorityBlock, /local present = rawA == true and rawB == true/);
 assert.match(legacyStateAuthorityBlock, /providedCapability ~= mutationCapability/);
 assert.match(legacyStateAuthorityBlock, /Trusted\.WailsCoroutines\[runningThread\] == true/);
 assert.match(legacyStateAuthorityBlock, /operation == 'seal-bootstrap'[\s\S]*bootstrapOpen = false/);
@@ -9599,7 +9604,10 @@ const legacyMapAuthorityVector = `
   end
   assert(clearPrivateWeaponCellAt(allowedWeaponsAuthority, 2, 123) == true)
   allowed, allowedIntact = allowedWeaponsAuthority('contains', suite.states, 123)
-  assert(allowed == true and allowedIntact == false)
+  -- A half-cleared private pair is reported and settles on "not allowed": tampering with one copy
+  -- can withdraw an allowance (and is itself the finding) but never grant one.
+  assert(allowed == false and allowedIntact == false)
+  assert(suite.states.allowedWeapons[123] == nil)
   suite.states.allowedWeapons[456] = true
   allowed, allowedIntact = allowedWeaponsAuthority('contains', suite.states, 456)
   assert(allowed == false and allowedIntact == false and suite.states.allowedWeapons[456] == nil)
@@ -16711,10 +16719,11 @@ lua.lua_close(preReadyLatchVm);
 // The `[\s\S]{0,N}?` gaps tolerate the temporary DEBUG-THREADPRINT and DEBUG-PROFILERSCOPE lines,
 // which bracket the loop body on both sides of the wait.
 // The integrity sweep is sliced across four sub-ticks like the native-slot sweep, so it waits for a
-// quarter of NATIVE_SLOT_GUARD_INTERVAL_MS and walks a quarter of each index-addressable list. A
-// full pass still completes once per NATIVE_SLOT_GUARD_INTERVAL_MS, which is what the exact
-// partition asserted below guarantees.
-assert.match(client, /local INTEGRITY_PHASES = 4\s*\n\s*local integrityInterval = Trusted\.math\.floor\(NATIVE_SLOT_GUARD_INTERVAL_MS \/ INTEGRITY_PHASES\)/);
+// quarter of WATCHDOG_SWEEP_PERIOD_MS and walks a quarter of each index-addressable list. A full pass
+// still completes once per WATCHDOG_SWEEP_PERIOD_MS, which is what the exact partition asserted
+// below guarantees (scripts/test-watchdog-cadence.mjs pins the period against the server's pulse
+// stall window).
+assert.match(client, /local INTEGRITY_PHASES = 4\s*\n\s*local integrityInterval = Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ INTEGRITY_PHASES\)/);
 assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)[\s\S]{0,2200}?while true do[\s\S]{0,120}?\n\s*Trusted\.Citizen\.Wait\(integrityInterval\)[\s\S]{0,320}?\n\s*local watchdogContextOk/);
 // The two public-native walks delete entries while iterating, so they must stay on the original
 // cadence rather than resume from a cursor that a removed key would invalidate.

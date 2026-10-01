@@ -3078,6 +3078,14 @@ local Native = trustedWailsTable.Native
 --   * The comments at the transport-shadow and heartbeat-self-check sites quote this window as part
 --     of their reasoning; both were updated with this change rather than left stating 1s.
 local NATIVE_SLOT_GUARD_INTERVAL_MS = 2000
+-- One full pass of each slot watchdog (global integrity sweep, native-exec slot/record audit), split
+-- into four sub-ticks. Decoupled from NATIVE_SLOT_GUARD_INTERVAL_MS on 2026-10-01: the two sweeps
+-- were the largest remaining cost once the fences went detect-only, and nothing in them repairs
+-- anything Wails itself depends on - Wails reads its own private references, so a swapped public
+-- slot is a tripwire, not a working bypass. Every slot is still visited once per period; the sub-tick
+-- (period / 4 = 2s) is what advances the heartbeat pulse and flushes findings, far inside the
+-- server's 30s pulse stall window.
+Trusted.WATCHDOG_SWEEP_PERIOD_MS = 8000
 local trustedBanPlayer = nil
 local trustedTransport = nil
 local trustedIsEnabled = nil
@@ -3197,7 +3205,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
     -- rather than a carried cursor: the second one removes entries as it goes, and resuming a
     -- `next` cursor on a removed key is how a sweep starts silently skipping its own baseline.
     local INTEGRITY_PHASES = 4
-    local integrityInterval = Trusted.math.floor(NATIVE_SLOT_GUARD_INTERVAL_MS / INTEGRITY_PHASES)
+    local integrityInterval = Trusted.math.floor(Trusted.WATCHDOG_SWEEP_PERIOD_MS / INTEGRITY_PHASES)
     local integrityPhase = 0
     local integrityEmptySet = {}
     -- Reused across periods so a sweep does not allocate two arrays every second. Only phase 0
@@ -4825,7 +4833,7 @@ local function initNativeExecValidation()
         -- cannot be removed under us. The cursor is reset whenever a tick fails, so even an
         -- unexpected mutation degrades to a restarted sweep rather than a repeating error.
         local SWEEP_PHASES = 4
-        local sweepInterval = Trusted.math.floor(NATIVE_SLOT_GUARD_INTERVAL_MS / SWEEP_PHASES)
+        local sweepInterval = Trusted.math.floor(Trusted.WATCHDOG_SWEEP_PERIOD_MS / SWEEP_PHASES)
         local sweepBudget = 0
         for _ in Trusted.pairs(wrappedNativeWrappers) do sweepBudget = sweepBudget + 1 end
         -- +1 so an entry count that does not divide evenly still completes inside one full period.
@@ -4844,9 +4852,11 @@ local function initNativeExecValidation()
         -- handler body can live in: that window stays about four seconds either way. Writing it as
         -- a bare "every 4th period" would have made the doubling above quietly turn 4s into 8s,
         -- which is exactly the silent-coupling failure AGENTS.md warns about for sample intervals.
-        local CELL_AUDIT_WINDOW_MS = 4000
+        -- 2026-10-01: with the period at WATCHDOG_SWEEP_PERIOD_MS the window equals one period, so
+        -- the cell audit runs on every pass.
+        local CELL_AUDIT_WINDOW_MS = 8000
         local cellAuditEveryNPeriods = Trusted.math.floor(
-            CELL_AUDIT_WINDOW_MS / NATIVE_SLOT_GUARD_INTERVAL_MS
+            CELL_AUDIT_WINDOW_MS / Trusted.WATCHDOG_SWEEP_PERIOD_MS
         )
         if cellAuditEveryNPeriods < 1 then cellAuditEveryNPeriods = 1 end
         local cellAuditCountdown = 0
@@ -12645,34 +12655,46 @@ end)
     end
 
     -- Confirmation counters are enforcement state: changing either the count or its window start
-    -- in suite.states used to reset every multi-sample detector. Five private ledgers hold one
-    -- scalar witness (`count,start`) per key; suite.states remains a checked/repairable mirror only.
+    -- in suite.states used to reset every multi-sample detector. Private ledgers hold one packed
+    -- witness (count * 2^32 + window start) per key; suite.states remains a checked mirror only.
+    --
+    -- Two private copies, not five (2026-10-01, detect never repair): a disagreement between them
+    -- or with the mirror is reported through `intact`, and the larger count wins, so clearing or
+    -- lowering one copy can never reset a strike. Packing as one number removes the string encode
+    -- and pattern parse the old `count,start` entries paid on every access; count is capped at
+    -- 1000000, so the packed value stays below 2^53 and is exact as an integer and as a float.
     local strikeLedger, strikeLedgerMutation = (function()
-        local ledgerA, ledgerB, ledgerC, ledgerD, ledgerE = {}, {}, {}, {}, {}
+        local ledgerA, ledgerB = {}, {}
         local strikeMirror = suite.states.strikes
         local timeMirror = suite.states.strikeTimes
         local mutationCapability = function() end
+        local STRIKE_PACK = 4294967296
+        local STRIKE_PACKED_MAX = 1000000 * STRIKE_PACK + 4294967295
+        local function decode(packed)
+            if Trusted.type(packed) ~= 'number' or packed ~= Trusted.math.floor(packed)
+                or packed < 0 or packed > STRIKE_PACKED_MAX
+            then
+                return nil, nil
+            end
+            local count = Trusted.math.floor(packed / STRIKE_PACK)
+            return count, packed - count * STRIKE_PACK
+        end
         local function access(operation, state, key, now, windowMs, providedCapability)
             if providedCapability ~= mutationCapability then return nil, false end
             local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
             if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
                 return nil, false
             end
-            local containersIntact = Trusted.type(ledgerA) == 'table'
-                and Trusted.type(ledgerB) == 'table' and Trusted.type(ledgerC) == 'table'
-                and Trusted.type(ledgerD) == 'table' and Trusted.type(ledgerE) == 'table'
+            local containersIntact = Trusted.type(ledgerA) == 'table' and Trusted.type(ledgerB) == 'table'
             if Trusted.type(ledgerA) ~= 'table' then ledgerA = {} end
             if Trusted.type(ledgerB) ~= 'table' then ledgerB = {} end
-            if Trusted.type(ledgerC) ~= 'table' then ledgerC = {} end
-            if Trusted.type(ledgerD) ~= 'table' then ledgerD = {} end
-            if Trusted.type(ledgerE) ~= 'table' then ledgerE = {} end
 
             local mirrorIdentityIntact = state.strikes == strikeMirror and state.strikeTimes == timeMirror
             if state.strikes ~= strikeMirror then state.strikes = strikeMirror end
             if state.strikeTimes ~= timeMirror then state.strikeTimes = timeMirror end
 
             if operation == 'clear-all' then
-                ledgerA, ledgerB, ledgerC, ledgerD, ledgerE = {}, {}, {}, {}, {}
+                ledgerA, ledgerB = {}, {}
                 for mirrorKey in Trusted.next, strikeMirror do Trusted.rawset(strikeMirror, mirrorKey, nil) end
                 for mirrorKey in Trusted.next, timeMirror do Trusted.rawset(timeMirror, mirrorKey, nil) end
                 return true, containersIntact and mirrorIdentityIntact
@@ -12681,62 +12703,23 @@ end)
                 return nil, false
             end
 
-            local entryA = Trusted.rawget(ledgerA, key)
-            local entryB = Trusted.rawget(ledgerB, key)
-            local entryC = Trusted.rawget(ledgerC, key)
-            local entryD = Trusted.rawget(ledgerD, key)
-            local entryE = Trusted.rawget(ledgerE, key)
-            local entry, balance = entryA, 1
-            if entryB == entry then balance = balance + 1 else balance = balance - 1 end
-            if balance == 0 then entry, balance = entryC, 1
-            elseif entryC == entry then balance = balance + 1 else balance = balance - 1 end
-            if entryD == entry then balance = balance + 1 else balance = balance - 1 end
-            if balance == 0 then entry, balance = entryE, 1
-            elseif entryE == entry then balance = balance + 1 else balance = balance - 1 end
-            local votes = (entryA == entry and 1 or 0) + (entryB == entry and 1 or 0)
-                + (entryC == entry and 1 or 0) + (entryD == entry and 1 or 0)
-                + (entryE == entry and 1 or 0)
-            local privateIntact = votes == 5
-            if votes < 3 then
-                entry = nil
-                privateIntact = false
-            end
-
-            local count, startedAt = nil, nil
-            if entry ~= nil then
-                if Trusted.type(entry) == 'string' then
-                    local countText, startedText = Trusted.string.match(entry, '^(%d+),(%d+)$')
-                    count = Trusted.tonumber(countText)
-                    startedAt = Trusted.tonumber(startedText)
-                end
-                if Trusted.type(count) ~= 'number' or count ~= Trusted.math.floor(count)
-                    or count < 0 or count > 1000000
-                    or Trusted.type(startedAt) ~= 'number' or startedAt ~= Trusted.math.floor(startedAt)
-                    or startedAt < 0 or startedAt > 4294967295
-                then
-                    entry, count, startedAt = nil, nil, nil
-                    privateIntact = false
+            local packedA = Trusted.rawget(ledgerA, key)
+            local packedB = Trusted.rawget(ledgerB, key)
+            local count, startedAt = decode(packedA)
+            local privateIntact = packedA == packedB and (packedA == nil or count ~= nil)
+            if not privateIntact then
+                local countB, startedB = decode(packedB)
+                if countB ~= nil and (count == nil or countB > count) then
+                    count, startedAt = countB, startedB
                 end
             end
-
-            local mirrorCount = Trusted.rawget(strikeMirror, key)
-            local mirrorStartedAt = Trusted.rawget(timeMirror, key)
-            local mirrorIntact = mirrorCount == count and mirrorStartedAt == startedAt
-            Trusted.rawset(ledgerA, key, entry)
-            Trusted.rawset(ledgerB, key, entry)
-            Trusted.rawset(ledgerC, key, entry)
-            Trusted.rawset(ledgerD, key, entry)
-            Trusted.rawset(ledgerE, key, entry)
-            Trusted.rawset(strikeMirror, key, count)
-            Trusted.rawset(timeMirror, key, startedAt)
+            local mirrorIntact = Trusted.rawget(strikeMirror, key) == count
+                and Trusted.rawget(timeMirror, key) == startedAt
             local intact = containersIntact and mirrorIdentityIntact and privateIntact and mirrorIntact
 
             if operation == 'reset' then
                 Trusted.rawset(ledgerA, key, nil)
                 Trusted.rawset(ledgerB, key, nil)
-                Trusted.rawset(ledgerC, key, nil)
-                Trusted.rawset(ledgerD, key, nil)
-                Trusted.rawset(ledgerE, key, nil)
                 Trusted.rawset(strikeMirror, key, nil)
                 Trusted.rawset(timeMirror, key, nil)
                 return true, intact
@@ -12751,12 +12734,10 @@ end)
                 count, startedAt = 0, now
             end
             count = count + 1
-            entry = Trusted.tostring(count) .. ',' .. Trusted.tostring(startedAt)
-            Trusted.rawset(ledgerA, key, entry)
-            Trusted.rawset(ledgerB, key, entry)
-            Trusted.rawset(ledgerC, key, entry)
-            Trusted.rawset(ledgerD, key, entry)
-            Trusted.rawset(ledgerE, key, entry)
+            if count > 1000000 then count = 1000000 end
+            local packed = count * STRIKE_PACK + startedAt
+            Trusted.rawset(ledgerA, key, packed)
+            Trusted.rawset(ledgerB, key, packed)
             Trusted.rawset(strikeMirror, key, count)
             Trusted.rawset(timeMirror, key, startedAt)
             return count, intact
@@ -12764,30 +12745,22 @@ end)
         return access, mutationCapability
     end)()
 
-    -- Per-key boolean authorities for the two legacy allow maps. Each read takes a five-way vote
-    -- from private maps and repairs the public mirror before returning. A forged mirror value can
-    -- therefore neither authorize an injected weapon nor whitelist a Lua-menu texture.
+    -- Per-key boolean authorities for the two legacy allow maps. A forged mirror value can neither
+    -- authorize an injected weapon nor whitelist a Lua-menu texture: only the private copies decide.
+    -- Two private copies, not five (2026-10-01, detect never repair): a key counts as allowed only
+    -- while BOTH copies say so, so forging one copy can never add an allowance, and any disagreement
+    -- (between the copies or with the mirror) is reported through `intact`.
     local allowedWeaponsAuthority, allowedWeaponsMutation,
         textureBaselineAuthority, textureBaselineMutation, allowedWeaponsBatch = (function()
         local function createAuthority(mirrorField, mirror, keyKind, permitBootstrap)
-            local mapA, mapB, mapC, mapD, mapE = {}, {}, {}, {}, {}
+            local mapA, mapB = {}, {}
             local mutationCapability = function() end
             local bootstrapOpen = permitBootstrap == true
-            -- Split into a key-independent half and a per-key half. The weapon inventory pass calls
-            -- this once for every catalog entry the player does NOT own - well over a hundred times
-            -- per scan - and repeated the capability, coroutine-context, container-type and
-            -- mirror-identity checks on every one of them, none of which depend on the key.
-            -- `accessBatch` below pays that half once and still runs the full per-key verification
-            -- for every key, so nothing is checked less often than before.
+            -- Key-independent half, paid once per access or once per batch.
             local function verifyContainers(state)
                 local containersIntact = Trusted.type(mapA) == 'table' and Trusted.type(mapB) == 'table'
-                    and Trusted.type(mapC) == 'table' and Trusted.type(mapD) == 'table'
-                    and Trusted.type(mapE) == 'table'
                 if Trusted.type(mapA) ~= 'table' then mapA = {} end
                 if Trusted.type(mapB) ~= 'table' then mapB = {} end
-                if Trusted.type(mapC) ~= 'table' then mapC = {} end
-                if Trusted.type(mapD) ~= 'table' then mapD = {} end
-                if Trusted.type(mapE) ~= 'table' then mapE = {} end
                 local mirrorIdentityIntact = Trusted.rawget(state, mirrorField) == mirror
                 if not mirrorIdentityIntact then Trusted.rawset(state, mirrorField, mirror) end
                 return containersIntact, mirrorIdentityIntact
@@ -12813,55 +12786,41 @@ end)
 
                 local rawA = Trusted.rawget(mapA, key)
                 local rawB = Trusted.rawget(mapB, key)
-                local rawC = Trusted.rawget(mapC, key)
-                local rawD = Trusted.rawget(mapD, key)
-                local rawE = Trusted.rawget(mapE, key)
-                local votes = (rawA == true and 1 or 0) + (rawB == true and 1 or 0)
-                    + (rawC == true and 1 or 0) + (rawD == true and 1 or 0)
-                    + (rawE == true and 1 or 0)
-                local present = votes >= 3
-                local expectedRaw = present and true or nil
-                local privateIntact = rawA == expectedRaw and rawB == expectedRaw
-                    and rawC == expectedRaw and rawD == expectedRaw and rawE == expectedRaw
-                local mirrorIntact = Trusted.rawget(mirror, key) == expectedRaw
-                -- Absent-key fast path, exact. When all five cells and the mirror already hold nil,
-                -- expectedRaw is nil, so the normalisation below and a following 'remove' write nil
-                -- over nil twelve times for nothing. That is the overwhelmingly common case in the
-                -- weapon pass: a catalog entry the player has never owned. Any disagreement among
-                -- the cells makes privateIntact or mirrorIntact false and falls through to the
-                -- unchanged path, so a tampered cell is still normalised and still reported.
-                if expectedRaw == nil and privateIntact and mirrorIntact
+                local mirrorRaw = Trusted.rawget(mirror, key)
+                -- Absent everywhere: the overwhelmingly common case in the weapon pass (a catalog
+                -- entry the player has never owned). Nothing to compare or write.
+                if rawA == nil and rawB == nil and mirrorRaw == nil
                     and (operation == 'remove' or operation == 'contains')
                 then
                     return operation == 'remove', containersIntact and mirrorIdentityIntact
                 end
-                Trusted.rawset(mapA, key, expectedRaw)
-                Trusted.rawset(mapB, key, expectedRaw)
-                Trusted.rawset(mapC, key, expectedRaw)
-                Trusted.rawset(mapD, key, expectedRaw)
-                Trusted.rawset(mapE, key, expectedRaw)
-                Trusted.rawset(mirror, key, expectedRaw)
-                local intact = containersIntact and mirrorIdentityIntact and privateIntact and mirrorIntact
+                local present = rawA == true and rawB == true
+                local expectedRaw = present and true or nil
+                local intact = containersIntact and mirrorIdentityIntact
+                    and rawA == expectedRaw and rawB == expectedRaw and mirrorRaw == expectedRaw
 
                 if operation == 'allow' then
                     Trusted.rawset(mapA, key, true)
                     Trusted.rawset(mapB, key, true)
-                    Trusted.rawset(mapC, key, true)
-                    Trusted.rawset(mapD, key, true)
-                    Trusted.rawset(mapE, key, true)
                     Trusted.rawset(mirror, key, true)
                     return true, intact
                 end
                 if operation == 'remove' then
                     Trusted.rawset(mapA, key, nil)
                     Trusted.rawset(mapB, key, nil)
-                    Trusted.rawset(mapC, key, nil)
-                    Trusted.rawset(mapD, key, nil)
-                    Trusted.rawset(mapE, key, nil)
                     Trusted.rawset(mirror, key, nil)
                     return true, intact
                 end
-                if operation == 'contains' then return present, intact end
+                if operation == 'contains' then
+                    -- The mirror is only ever brought back in line with the private decision; a
+                    -- half-cleared private pair settles on "not allowed", never on "allowed".
+                    if not intact then
+                        Trusted.rawset(mapA, key, expectedRaw)
+                        Trusted.rawset(mapB, key, expectedRaw)
+                        Trusted.rawset(mirror, key, expectedRaw)
+                    end
+                    return present, intact
+                end
                 return false, false
             end
 
