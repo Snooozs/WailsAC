@@ -41,10 +41,13 @@ assert.match(client, /Trusted\.rawset\(threadRuntime, 'registerGameplayWorkerOwn
 // Coroutine-anchored, not stack-anchored: debug.getinfo(2) reports the obfuscator's dispatch
 // closure rather than the worker, so a caller-identity comparison here rejects every legitimate
 // worker on a real build (Luraph v15, 2026-08-29). The owner slot must still hold a real function.
-assert.match(client, /local function makeOwnerValidator\(readerA, readerB, readerC, readerD, readerE\)[\s\S]*Trusted\.type\(ownerCaller\) == 'function'[\s\S]*ownerThread == runningThread/);
-assert.doesNotMatch(client, /ownerCaller == caller/);
-assert.match(client, /local waitOwnerValidator = makeOwnerValidator\([\s\S]*local commitOwnerValidator = makeOwnerValidator\(/);
-assert.match(client, /gameplay-cycle-owner-reference/);
+// The owner record holds the genuine worker function, handed over by the private scheduler at
+// declare/bind; the fence itself only ever compares the running coroutine with it, and its own
+// caller observation with itself across wait/commit.
+assert.match(client, /local witnessAccepted = record ~= nil and runningThread ~= nil\s*\n\s*and record\.thread == runningThread/);
+assert.match(client, /if record == nil or runningThread == nil or record\.thread ~= runningThread\s*\n\s*or record\.ticket <= 0 or record\.ticketCaller ~= caller/);
+assert.doesNotMatch(client, /ownerCaller == caller|record\.caller == caller/);
+assert.match(client, /gameplay-cycle-witness/);
 assert.doesNotMatch(client, /local function verifyOrConsumeCycle\(/);
 assert.match(client, /GameplayThreadPulseReader/);
 assert.match(server, /nextMovementDelayMs = math\.random\(850, 1150\)/);

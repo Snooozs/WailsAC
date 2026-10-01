@@ -36,8 +36,8 @@ assert.match(client, /or \(native\('IsNuiFocused', true\) and not trustedSession
 assert.equal((client.match(/native\('IsNuiFocused'/g) || []).length, 4, "a new IsNuiFocused reader must decide on nuiFocusOwned");
 // Roster and protected natives.
 assert.match(client, /internalCheat = \{ pulse = 0, committed = 0 \}/);
-assert.match(client, /captureProgress\('internalCheat'\)/);
-assert.match(client, /commitProgress\('internalCheat'\)/);
+assert.match(client, /advanced\('internalCheat'\)/);
+assert.match(client, /commit\('internalCheat'\)/);
 assert.match(client, /'gameplay:internalCheat'/);
 const protectedList = client.slice(
   client.indexOf("local PROTECTED_DYNAMIC_FUNCTION_NAMES = {"),

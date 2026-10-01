@@ -953,6 +953,18 @@ local function processServer()
             if not S.initSent then sendInit() end
         elseif name == 'machmaldieseseinedingoderso' then
             S.heartbeats = S.heartbeats + 1
+            -- After the v9 prefix, field 8 is the latched tamper count and field 9 the first reason. A clean
+            -- client must never latch one; surface it loudly instead of letting a bench run that
+            -- measured a broken fence look like a win.
+            local plaintext = ev.args and ev.args[1]
+            if type(plaintext) == 'string' then
+                local fields = {}
+                for field in (plaintext .. '|'):gmatch('([^|]*)|') do fields[#fields + 1] = field end
+                if fields[8] and fields[8] ~= '0' then
+                    io.stderr:write('[server] heartbeat tamper count=' .. fields[8] .. ' reason=' .. tostring(fields[9]) .. '\n')
+                    S.tamperHeartbeats = (S.tamperHeartbeats or 0) + 1
+                end
+            end
         elseif name == 'wails:bootstrapCompromised' or name == 'wails:nativeTampered' or name == 'wails:transportInitFailed'
             or name == 'wails:clientProtocolFailure' or name == 'wails:scriptError'
         then

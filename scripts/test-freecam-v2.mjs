@@ -23,8 +23,8 @@ assert.ok(num("resourceGraceMs") === 2000 && num("scriptCamSettleMs") === 2000);
 assert.match(block, /confirm\('AntiFreeCamInput', 'freecam-input', FC\.samples, FC\.windowMs,[\s\S]{0,160}'camera'\)/);
 assert.match(block, /confirm\('AntiFreeCamLookAway', 'freecam-look-away', FC\.samples, FC\.windowMs,[\s\S]{0,120}'camera'\)/);
 assert.match(client, /freeCam = \{ pulse = 0, committed = 0 \}/);
-assert.match(client, /captureProgress\('freeCam'\)/);
-assert.match(client, /commitProgress\('freeCam'\)/);
+assert.match(client, /advanced\('freeCam'\)/);
+assert.match(client, /commit\('freeCam'\)/);
 const server = fs.readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8");
 assert.match(server, /AntiFreeCamInput = \{ camera = true \}, AntiFreeCamLookAway = \{ camera = true \}/);
 // The installer side: camera natives are provenance-checked on both ends, so an injected camera

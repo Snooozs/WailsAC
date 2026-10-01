@@ -66,7 +66,7 @@ const lines = source.split(/\r?\n/);
 
 const symbols = [
   // Gameplay cycle fence
-  "gameplayMajorityFive", "gameplayCycleLabel", "gameplayCycleLabels",
+  "rosterAdvanced", "commitRoster", "publishWorkerMirror", "gameplayCycleLabel", "gameplayCycleLabels",
   // Legacy authority batch
   "allowedWeaponsBatch",
   // Integrity sweep slicing

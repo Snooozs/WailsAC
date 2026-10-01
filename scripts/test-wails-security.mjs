@@ -324,7 +324,7 @@ const legacyLocalGuardTableBlock = blockBetween(
 const legacyExtendedCallerFenceBlock = blockBetween(
   legacyClientDetectionSuite,
   "privateInternalApis.LegacyDetectionAuthorityFence = (function(guard)",
-  "local function repairLegacyLocal(name)",
+  "-- Roster worker. Its own wait and commit run the authority fence above",
 );
 assert.doesNotMatch(legacyClientDetectionSuite, /\bWails\.Native\b|\bWails\.BanPlayer\b/);
 const legacyNativeDispatch = blockBetween(
@@ -392,10 +392,11 @@ for (const authorityName of [
   "allowedWeaponsAuthority", "allowedWeaponsMutation", "textureBaselineAuthority",
   "textureBaselineMutation", "stateBagPayloadExceedsBounds",
 ]) {
+  const expectedName = `expected${authorityName[0].toUpperCase()}${authorityName.slice(1)}`;
   assert.match(
     legacyExtendedCallerFenceBlock,
-    new RegExp(`resolve\\(\\s*'${authorityName}',\\s*'function'\\s*\\)`),
-    `post-yield/completion fence must independently resolve ${authorityName}`,
+    new RegExp(`local ${expectedName} = guard\\.${authorityName}\\n[\\s\\S]*\\n\\s+and ${authorityName} == ${expectedName}\\n`),
+    `post-yield/completion fence must capture ${authorityName} once and compare it on every crossing`,
   );
 }
 assert.match(legacyClientDetectionSuite, /waitForGameplayDetection\(/);
@@ -4605,14 +4606,19 @@ assert.equal(lua.lua_toboolean(publicBlockerVm, -2), true);
 assert.equal(to_jsstring(lua.lua_tostring(publicBlockerVm, -1)), "ok");
 lua.lua_close(publicBlockerVm);
 // The gameplay cycle fence is anchored on the coroutine, not on the call stack. Pin both halves:
-// the thread comparison must stay, and the owner slot must still hold a real registered function.
+// the thread comparison must stay, and the owner record must only ever accept a real registered
+// function (handed over by the private scheduler at declare, never taken from the stack).
 assert.match(
   client,
-  /return present and intact == true and generation == 0\s*\n\s*and Trusted\.type\(ownerCaller\) == 'function'\s*\n\s*and ownerThread == runningThread/,
+  /local witnessAccepted = record ~= nil and runningThread ~= nil\s*\n\s*and record\.thread == runningThread/,
+);
+assert.match(
+  client,
+  /local function registerOwner\(operation, workerName, runningThread, caller\)\s*\n\s*if not isRosterWorker\(workerName\) or Trusted\.type\(caller\) ~= 'function' then return false end/,
 );
 // Reintroducing a stack-derived caller comparison here re-breaks every obfuscated build: under a
 // virtualizing obfuscator debug.getinfo(2) reports the VM dispatch closure, never the worker.
-assert.doesNotMatch(client, /ownerCaller == caller/);
+assert.doesNotMatch(client, /ownerCaller == caller|record\.caller == caller/);
 
 assert.match(client, /local function blockerHasUpvalues\(fn\)/);
 assert.match(
@@ -8778,21 +8784,31 @@ assert.match(client, /removeWeaponFromPed = removeWeaponFromPed/);
 assert.match(client, /clearLastWeaponDamage = clearLastWeaponDamage/);
 assert.match(client, /setWeaponDamageModifier = setWeaponDamageModifier/);
 assert.match(client, /detachAndDeleteEntity = detachAndDeleteEntity/);
-assert.match(client, /togglePickupForPlayer = trustedLegacyLocalGuard\.togglePickupForPlayer/);
-assert.match(client, /deleteVehicle = trustedLegacyLocalGuard\.deleteVehicle/);
-assert.match(client, /markEntityAsMission = trustedLegacyLocalGuard\.markEntityAsMission/);
-assert.match(client, /removeWeaponFromPed = trustedLegacyLocalGuard\.removeWeaponFromPed/);
-assert.match(client, /clearLastWeaponDamage = trustedLegacyLocalGuard\.clearLastWeaponDamage/);
-assert.match(client, /setWeaponDamageModifier = trustedLegacyLocalGuard\.setWeaponDamageModifier/);
-assert.match(client, /detachAndDeleteEntity = trustedLegacyLocalGuard\.detachAndDeleteEntity/);
-assert.match(client, /syncLegacyPolicyRevision = trustedLegacyLocalGuard\.syncLegacyPolicyRevision/);
-assert.match(client, /pedGenerationState = trustedLegacyLocalGuard\.pedGenerationState/);
-assert.match(client, /teleportContinuityState = trustedLegacyLocalGuard\.teleportContinuityState/);
-assert.match(client, /spoofedBulletChallengeState = trustedLegacyLocalGuard\.spoofedBulletChallengeState/);
-assert.match(client, /weaponInventoryBaselineLatch = trustedLegacyLocalGuard\.weaponInventoryBaselineLatch/);
-assert.match(client, /strikeLedger = trustedLegacyLocalGuard\.strikeLedger/);
-assert.match(client, /allowedWeaponsAuthority = trustedLegacyLocalGuard\.allowedWeaponsAuthority/);
-assert.match(client, /textureBaselineAuthority = trustedLegacyLocalGuard\.textureBaselineAuthority/);
+// Every one of these helpers is captured once into the authority fence and compared on every
+// crossing; a replacement is detected and named there (see scripts/test-lean-fences.mjs), never
+// written back.
+for (const helperName of [
+  "togglePickupForPlayer",
+  "deleteVehicle",
+  "markEntityAsMission",
+  "removeWeaponFromPed",
+  "clearLastWeaponDamage",
+  "setWeaponDamageModifier",
+  "detachAndDeleteEntity",
+  "syncLegacyPolicyRevision",
+  "pedGenerationState",
+  "teleportContinuityState",
+  "spoofedBulletChallengeState",
+  "weaponInventoryBaselineLatch",
+  "strikeLedger",
+  "allowedWeaponsAuthority",
+  "textureBaselineAuthority",
+]) {
+  const expectedName = `expected${helperName[0].toUpperCase()}${helperName.slice(1)}`;
+  assert.match(client, new RegExp(`local ${expectedName} = guard\\.${helperName}\\n`));
+  assert.match(client, new RegExp(`\\n\\s+and ${helperName} == ${expectedName}\\n`));
+  assert.doesNotMatch(client, new RegExp(`${helperName} = trustedLegacyLocalGuard\\.${helperName}`));
+}
 
 // The legacy suite may read ordinary natives through its pcall-based helper, but every native in
 // the native-exec set must retain an attributable Lua callsite. Keep this generic so adding another
@@ -10747,27 +10763,22 @@ assert.match(gameplayLeaseBlock, /gameplayDecision = 0/);
 assert.match(gameplayLeaseBlock, /nativeWatch = 0/);
 assert.match(
   gameplayCycleAuthorityBlock,
-  /registerGameplayWorkerOwner[\s\S]*makeOwnerValidator\(readerA, readerB, readerC, readerD, readerE\)[\s\S]*Trusted\.Citizen\.Wait\(duration\)[\s\S]*Trusted\.debug\.getinfo\(2, 'f'\)[\s\S]*gameplayMajorityFive\(ownerA, ownerB, ownerC, ownerD, ownerE\)[\s\S]*ownerValidator\(workerName, runningThread, caller\)[\s\S]*materializeCycle\(workerName, runningThread, caller, sequence\)/,
+  /registerGameplayWorkerOwner[\s\S]*local function waitFn\(workerName, duration, resumeOnly\)[\s\S]*Trusted\.Citizen\.Wait\(duration\)[\s\S]*Trusted\.debug\.getinfo\(2, 'f'\)[\s\S]*runAuthorityFence\(gameplayCycleLabel\(workerName, 'worker:'\)\)[\s\S]*record\.thread == runningThread[\s\S]*record\.ticket = sequence\s*\n\s*record\.ticketCaller = caller/,
 );
 assert.match(
   gameplayCycleAuthorityBlock,
-  /gameplay-cycle-commit[\s\S]*if cycleOk ~= true then[\s\S]*reportScriptError\('gameplay-worker:'[\s\S]*captureProgress\('nativeInvariant'\)[\s\S]*captureProgress\('resourceLiveness'\)[\s\S]*if allAdvanced then[\s\S]*aggregateA, aggregateB, aggregateC = aggregate, aggregate, aggregate/,
+  /gameplay-cycle-commit[\s\S]*record\.ticket = 0[\s\S]*gameplay-completion-fence[\s\S]*if cycleOk ~= true then[\s\S]*reportScriptError\('gameplay-worker:'[\s\S]*if advancedWorkers >= 13 then\s*\n\s*if rosterAdvanced\(\) then\s*\n\s*commitRoster\(\)\s*\n\s*aggregate = aggregate \+ 1/,
 );
-assert.match(gameplayCycleAuthorityBlock, /local progressA, progressB, progressC = \{\}, \{\}, \{\}/);
-assert.doesNotMatch(gameplayCycleAuthorityBlock, /local function newCapsule/);
-assert.doesNotMatch(gameplayCycleAuthorityBlock, /local function newProgressCapsule/);
-assert.match(gameplayCycleAuthorityBlock, /gameplayMajorityFive\(\s*progressReaderA, progressReaderB, progressReaderC, progressReaderD, progressReaderE\s*\)/);
-// The five-way vote is hoisted out of the per-call body and carries an exact agreement fast path.
-// It ran three times per fence crossing and was rebuilt as a closure each time; `enabled` ran the
-// same tally 59 times in a single legacyMain body. Both fast paths must stay exact - five equal
-// values elect that value with five votes - so a disagreement still reaches the full tally below.
-assert.match(gameplayCycleAuthorityBlock, /if valueA == valueB and valueA == valueC and valueA == valueD and valueA == valueE then\s*\n\s*return valueA, 5/);
+// One private record per worker; the triplicated capsules and their five-way votes are gone for
+// good (owner decision 2026-10-01: detect, never repair). Their absence is pinned so a later
+// change cannot quietly bring back the cost without the decision.
+assert.match(gameplayCycleAuthorityBlock, /local records = \{\}/);
+assert.doesNotMatch(gameplayCycleAuthorityBlock, /progressA|ownersA|pendingA|MajorityFive|materializeCycle|materializeProgress/);
 assert.match(
   client,
   /if authorityA == authorityB and authorityA == authorityC\s*\n\s*and authorityA == authorityD and authorityA == authorityE\s*\n\s*and isDetectionEnabled == authorityA\s*\n\s*and Trusted\.type\(authorityA\) == 'function'\s*\n\s*then\s*\n\s*return authorityA\(name\)/,
   "the enabled() gate must keep its exact agreement fast path",
 );
-assert.match(gameplayCycleAuthorityBlock, /local waitOwnerValidator = makeOwnerValidator\([\s\S]*local commitOwnerValidator = makeOwnerValidator\(/);
 // The shared cycle machinery runs at ~35 fence passes per second and carries LPH_JIT_MAX for that
 // reason. JIT keeps the block inside the VM and only relaxes its bytecode passes - it must never
 // become LPH_NO_VIRTUALIZE here, which would lift this block out of the VM entirely.
@@ -11046,103 +11057,11 @@ assert.equal(
 );
 console.log("aimBot adaptive cadence (real Lua VM): PASS");
 
-// The gameplay fence's owner validator used to run its own five-way vote as a per-call table plus a
-// 5x5 nested loop; it now calls the shared gameplayMajorityFive. That is only safe if the two elect
-// the same reader wherever the >=3 gate passes and both reject wherever it does not.
-//
-// Exhaustive rather than sampled: every way five slots can agree or disagree over a small alphabet
-// is 5^5 = 3125 patterns, which is small enough to just enumerate. nil is in the alphabet on
-// purpose - an emptied slot is the realistic tamper shape, and the old form read it back out of a
-// table constructor where a trailing nil changes the table's length but not the indexed reads.
-const ownerMajorityBlock = blockBetween(
-  client,
-  "local function ownerMajorityFive(valueA, valueB, valueC, valueD, valueE)",
-  "local function makeOwnerValidator(",
-);
-const voteVm = lauxlib.luaL_newstate();
-lualib.luaL_openlibs(voteVm);
-const voteVector = `
-  ${ownerMajorityBlock}
-
-  -- The replaced implementation, verbatim from the pre-change makeOwnerValidator.
-  local function legacyVote(readerA, readerB, readerC, readerD, readerE)
-    local readers = { readerA, readerB, readerC, readerD, readerE }
-    local tripletReader, readerVotes = readers[1], 0
-    for candidateIndex = 1, 5 do
-      local votes = 0
-      for comparisonIndex = 1, 5 do
-        if readers[comparisonIndex] == readers[candidateIndex] then votes = votes + 1 end
-      end
-      if votes > readerVotes then
-        tripletReader, readerVotes = readers[candidateIndex], votes
-      end
-    end
-    return tripletReader, readerVotes
-  end
-
-  local alphabet = { function() end, function() end, function() end, 'not-a-function', nil }
-  local checked, accepted, rejected = 0, 0, 0
-  for a = 1, 5 do for b = 1, 5 do for c = 1, 5 do for d = 1, 5 do for e = 1, 5 do
-    local va, vb, vc, vd, ve =
-      alphabet[a], alphabet[b], alphabet[c], alphabet[d], alphabet[e]
-    local legacyValue, legacyVotes = legacyVote(va, vb, vc, vd, ve)
-    local sharedValue, sharedVotes = ownerMajorityFive(va, vb, vc, vd, ve)
-
-    -- The gate the validator actually applies, on both results.
-    local legacyOk = legacyVotes >= 3 and type(legacyValue) == 'function'
-    local sharedOk = sharedVotes >= 3 and type(sharedValue) == 'function'
-    if legacyOk ~= sharedOk then
-      error('gate disagreed at ' .. a .. b .. c .. d .. e)
-    end
-    -- Where the gate passes, the elected reader must be the same object, or the validator would
-    -- read the triplet through a different function than before.
-    if legacyOk and legacyValue ~= sharedValue then
-      error('elected a different reader at ' .. a .. b .. c .. d .. e)
-    end
-    -- And the repair branch must fire on the same patterns: it is driven by whether all five
-    -- already equal the elected value.
-    if legacyOk then
-      local legacyRepairs = not (va == legacyValue and vb == legacyValue and vc == legacyValue
-        and vd == legacyValue and ve == legacyValue)
-      local sharedRepairs = not (va == sharedValue and vb == sharedValue and vc == sharedValue
-        and vd == sharedValue and ve == sharedValue)
-      if legacyRepairs ~= sharedRepairs then
-        error('repair/tamper-report branch disagreed at ' .. a .. b .. c .. d .. e)
-      end
-      accepted = accepted + 1
-    else
-      rejected = rejected + 1
-    end
-    checked = checked + 1
-  end end end end end
-
-  -- Guard against a vacuous pass: the enumeration has to exercise both sides of the gate.
-  assert(checked == 3125, 'expected 3125 patterns, got ' .. checked)
-  assert(accepted > 0 and rejected > 0,
-    'enumeration never exercised both gate outcomes: ' .. accepted .. '/' .. rejected)
-`;
-const voteStatus = lauxlib.luaL_dostring(voteVm, to_luastring(voteVector));
-const voteError = voteStatus === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(voteVm, -1));
-lua.lua_close(voteVm);
-assert.equal(
-  voteStatus,
-  lua.LUA_OK,
-  `gameplay owner vote equivalence failed: ${voteError}`,
-);
-// And the shape it replaced must not come back: a second private copy of this vote is how the two
-// halves of the fence drifted apart in the first place.
-assert.doesNotMatch(client, /local readers = \{ readerA, readerB, readerC, readerD, readerE \}/);
-assert.equal(
-  client.match(/local (?:function gameplayMajorityFive\(|gameplayMajorityFive = LPH_JIT_MAX\(function\()/g).length,
-  3,
-  "gameplayMajorityFive must exist once in the fence plus the two legacy authority fences",
-);
-assert.equal(
-  client.match(/local function ownerMajorityFive\(/g).length,
-  1,
-  "ownerMajorityFive must exist exactly once",
-);
-console.log("gameplay owner vote equivalence (real Lua VM): PASS (3125 patterns, exhaustive)");
+// The gameplay fence's owner validator and both late authority fences used to elect their
+// references by a five-way vote, pinned here as an exhaustive equivalence between two formulations
+// of that vote. Since 2026-10-01 nothing votes any more: each reference is captured once and
+// compared (scripts/test-lean-fences.mjs runs the shipped blocks). Pin that the vote stays gone.
+assert.doesNotMatch(client, /local function ownerMajorityFive\(|gameplayMajorityFive|makeOwnerValidator/);
   // The derivation above is only valid while the ledger window is anchored at the first strike.
   assert.match(
     client,
@@ -11150,24 +11069,8 @@ console.log("gameplay owner vote equivalence (real Lua VM): PASS (3125 patterns,
     "strikeLedger must stay a fixed window anchored at the first strike",
   );
 
-// The capsule constructors stay inside the non-yielding body that uses them. A shared one is a
-// one-cell authority: poisoning a per-call local needs a hook active inside that body on every
-// crossing, poisoning a shared upvalue needs one write and then holds forever - and these capsules
-// ARE the pending-cycle and roster authority. Hoisting one measured 1.01x (npm run bench:shapes),
-// so there is no performance case to weigh against that. Four spaces of indent is the fence IIFE's
-// own top level; anything declared there is shared across every crossing.
-for (const factory of ["materializeCycle", "materializeProgress"]) {
-  assert.doesNotMatch(
-    client,
-    new RegExp(String.raw`\n {4}local function ` + factory + String.raw`\b`),
-    factory + " must not be hoisted to the fence's shared scope - see readProgress's own comment",
-  );
-  assert.match(
-    client,
-    new RegExp(String.raw`\n {8,}local function ` + factory + String.raw`\b`),
-    factory + " must still be constructed inside the body that uses it",
-  );
-}
+// The per-call capsule constructors went away with the capsules themselves (single private record
+// per worker since 2026-10-01); pinned absent in the cycle-fence block checks above.
 
 // The profiler instrumentation ships off, and every call site stays behind a switch. Shipping it
 // on is silent - the scopes cost about ten virtualized operations plus a native transition
@@ -11216,8 +11119,9 @@ assert.match(
   );
 }
 }
-assert.match(gameplayCycleAuthorityBlock, /gameplay-cycle-owner-reference/);
-assert.match(gameplayCycleAuthorityBlock, /gameplay-progress-reader-reference/);
+assert.match(gameplayCycleAuthorityBlock, /gameplay-cycle-witness/);
+assert.match(gameplayCycleAuthorityBlock, /gameplay-cycle-commit/);
+assert.match(gameplayCycleAuthorityBlock, /legacy-authority-fence-mirror/);
 assert.doesNotMatch(gameplayCycleAuthorityBlock, /issueCycle|verifyOrConsumeCycle|consumeCycle/);
 assert.doesNotMatch(gameplayCycleAuthorityBlock, /Trusted\.next, securityThreadPulses\.gameplayWorkers/);
 assert.match(gameplayCycleAuthorityBlock, /workerName == 'nativeInvariant'[\s\S]*workerName == 'resourceLiveness'/);
@@ -13222,10 +13126,13 @@ assert.match(
 assert.match(client, /local trustedLegacyLocalGuard = \{[\s\S]*?hasGrant = hasGrant,[\s\S]*?confirm = confirm/);
 assert.match(client, /enabledAuthorityA = enabled,[\s\S]*enabledAuthorityE = enabled/);
 assert.match(client, /reportAuthorityA = report,[\s\S]*reportAuthorityE = report/);
-assert.match(client, /if enabledVotes < 3 then repairLegacyLocal\('enabled-authority-majority'\) end/);
-assert.match(client, /if reportVotes < 3 then repairLegacyLocal\('report-authority-majority'\) end/);
-assert.match(client, /if hasGrant ~= trustedLegacyLocalGuard\.hasGrant then[\s\S]*?repairLegacyLocal\('hasGrant'\)/);
-assert.match(client, /if suite\.states ~= trustedLegacyLocalGuard\.states then[\s\S]*?repairLegacyLocal\('suite\.states'\)/);
+// The authority fence takes its expected values from this guard table exactly once and names a
+// swapped cell instead of restoring it (scripts/test-lean-fences.mjs runs it).
+assert.match(client, /local expectedHasGrant = guard\.hasGrant\n/);
+assert.match(client, /local expectedSuiteStates = guard\.states\n/);
+assert.match(client, /if hasGrant ~= expectedHasGrant then\s*\n\s*reportTamper\('wails-private-state-leak', 'legacy-caller-local:hasGrant'\)/);
+assert.match(client, /if Trusted\.rawget\(expectedSuite, 'states'\) ~= expectedSuiteStates then\s*\n\s*reportTamper\('wails-private-state-leak', 'legacy-caller-suite\.states'\)/);
+assert.doesNotMatch(client, /repairLegacyLocal/);
 const sharedInstallerFlow = blockBetween(
   server,
   "WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)",
@@ -17365,20 +17272,11 @@ const inlineLegacyAuthorityVector = `
   assert(trustedBanPlayer == originalBan)
   assert(findings[#findings] == 'wails-private-state-leak:report-inline-local')
 
-  -- A single validator/reader capture may be replaced, but the boundary must restore its
-  -- canonical majority immediately. The forged cells must neither accumulate across cycles nor
-  -- allow an unregistered caller to mint a matching wait/commit ticket.
-  local findingsBeforeOwnerDrift = #findings
-  assert(poisonUpvalue(waitForGameplayDetection, 'ownerA', function() return true end))
-  assert(enabledWorker() == true)
-  assert(#findings > findingsBeforeOwnerDrift)
-  assert(findings[#findings] == 'wails-private-state-leak:gameplay-cycle-owner-reference')
-  -- Thread identity is the surviving authority (see makeOwnerValidator): a fence entry from any
-  -- coroutine other than the one bound to that worker must still be rejected. The former
-  -- same-coroutine caller-identity comparison is deliberately gone - debug.getinfo(2) cannot see
-  -- past a virtualizing obfuscator's dispatch frame, so on a real build it could only ever fail
-  -- closed and reject every legitimate worker (Luraph v15, 2026-08-29). Knowingly given up with
-  -- it: noticing that a different function inside the already-owned coroutine entered the fence.
+  -- Thread identity is the authority of the cycle fence: a fence entry from any coroutine other
+  -- than the one bound to that worker is rejected and named. The former same-coroutine
+  -- caller-identity comparison is deliberately gone - debug.getinfo(2) cannot see past a
+  -- virtualizing obfuscator's dispatch frame, so on a real build it could only ever fail closed and
+  -- reject every legitimate worker (Luraph v15, 2026-08-29).
   local foreignThreadWaitOk = true
   local foreignThread = coroutine.create(function()
     foreignThreadWaitOk = pcall(waitForGameplayDetection, 'legacyMain', 1)
@@ -17386,63 +17284,61 @@ const inlineLegacyAuthorityVector = `
   local foreignResumeOk = coroutine.resume(foreignThread)
   assert(foreignResumeOk == true)
   assert(foreignThreadWaitOk == false)
-
-  local findingsBeforeReaderDrift = #findings
-  assert(poisonUpvalue(commitGameplayDetection, 'progressReaderA', function()
-    return 2147483000, 0, true, true, true
-  end))
-  local aggregateBeforeReaderDrift = securityThreadPulses.gameplayThread
-  assert(enabledWorker() == true)
-  assert(securityThreadPulses.gameplayThread == aggregateBeforeReaderDrift)
-  assert(#findings > findingsBeforeReaderDrift)
-  assert(findings[#findings] == 'wails-private-state-leak:gameplay-progress-reader-reference')
+  assert(findings[#findings] == 'wails-private-state-leak:gameplay-cycle-witness:legacyMain')
 
   -- Replacing the public compatibility mirror with a one-worker subset cannot shrink the private
-  -- twelve-worker quorum. One genuine worker repairs the full mirror but cannot advance aggregate
-  -- liveness until every canonical worker has completed a cycle.
+  -- thirteen-worker quorum. One genuine worker republishes its own entry but cannot advance
+  -- aggregate liveness until every canonical worker has completed a cycle.
   local aggregateBeforeRosterSwap = securityThreadPulses.gameplayThread
-  local findingsBeforeRosterSwap = #findings
   securityThreadPulses.gameplayWorkers = { legacyMain = { pulse = 999, committed = 0 } }
   assert(enabledWorker() == true)
   assert(securityThreadPulses.gameplayThread == aggregateBeforeRosterSwap)
-  assert(#findings > findingsBeforeRosterSwap)
-  for _, requiredWorker in ipairs({
-    'nativeInvariant', 'vanity', 'legacyLocalGuard', 'executorSampler',
-    'legacyMain', 'aimBot', 'luaMenu',
-    'noClipV1V15', 'noClipLegacy', 'antiPlayerCrasher', 'resourceLiveness', 'freeCam', 'internalCheat',
-  }) do
-    assert(type(securityThreadPulses.gameplayWorkers[requiredWorker]) == 'table')
+  assert(securityThreadPulses.gameplayWorkers.legacyMain.pulse ~= 999)
+
+  -- Poison the cells held by real worker-shaped callers. The post-yield fence sees the swapped cell
+  -- before the worker reaches the call (the TOCTOU path a periodic watchdog cannot observe), names
+  -- it, and fails the crossing. Detect, never repair (owner decision 2026-10-01): the swap is still
+  -- there afterwards, and the finding is what ends the session. Each case restores the cell itself
+  -- so the next one starts clean.
+  local function cellOf(fn, wantedName)
+    for upvalueIndex = 1, 30 do
+      local upvalueName, upvalueValue = debug.getupvalue(fn, upvalueIndex)
+      if upvalueName == wantedName then return upvalueValue end
+      if upvalueName == nil then break end
+    end
+    error('missing cell ' .. wantedName)
   end
-
-  -- Poison the wrapper slots held by real worker-shaped callers. The post-yield fence must restore
-  -- those shared cells before the worker reaches the call, which is the TOCTOU path the periodic
-  -- watchdog could not observe.
-  assert(poisonUpvalue(enabledWorker, 'enabled', function() return false end))
+  local fenceFailures = 0
+  local function expectDetected(worker, cellName, forged, expectedFinding)
+    local original = cellOf(worker, cellName)
+    assert(poisonUpvalue(worker, cellName, forged))
+    local findingsBefore = #findings
+    assert(pcall(worker) == false, cellName .. ': the crossing must fail')
+    local named = false
+    for index = findingsBefore + 1, #findings do
+      if findings[index] == 'wails-private-state-leak:' .. expectedFinding then named = true end
+    end
+    assert(named, cellName .. ': expected finding ' .. expectedFinding)
+    assert(cellOf(worker, cellName) == forged, cellName .. ': detect, never repair')
+    fenceFailures = fenceFailures + 1
+    assert(poisonUpvalue(worker, cellName, original))
+  end
+  expectDetected(enabledWorker, 'enabled', function() return false end, 'legacy-caller-local:enabled')
   assert(enabledWorker() == true)
-  assert(findings[#findings] == 'wails-private-state-leak:legacy-caller-local:enabled')
-
-  assert(poisonUpvalue(reportWorker, 'report', function() return false end))
+  expectDetected(reportWorker, 'report', function() return false end, 'legacy-caller-local:report')
   assert(reportWorker() == true)
-  assert(findings[#findings] == 'wails-private-state-leak:legacy-caller-local:report')
-
-  -- The separate native-invariant/AimBot/NoClip workers call these two lower-level cells directly.
-  -- The same fence reaches the genuine wrappers with an impossible policy name, repairing the
-  -- lower-level targets without enqueuing a report.
-  assert(poisonUpvalue(directEnabledWorker, 'isDetectionEnabled', function() return false end))
+  -- The separate native-invariant/AimBot/NoClip workers call these two lower-level cells directly;
+  -- the fence compares them as well.
+  expectDetected(directEnabledWorker, 'isDetectionEnabled', function() return false end, 'enabled-inline-local')
   assert(directEnabledWorker() == true)
-  assert(findings[#findings] == 'wails-private-state-leak:enabled-inline-local')
-
-  assert(poisonUpvalue(directBanWorker, 'trustedBanPlayer', function() return false end))
+  expectDetected(directBanWorker, 'trustedBanPlayer', function() return false end, 'report-inline-local')
   assert(directBanWorker() == true)
-  assert(findings[#findings] == 'wails-private-state-leak:report-inline-local')
-
-  assert(poisonUpvalue(nativeWorker, 'native', function() return 0 end))
+  expectDetected(nativeWorker, 'native', function() return 0 end, 'legacy-caller-local:native')
   assert(nativeWorker() == 'PlayerPedId')
-  assert(findings[#findings] == 'wails-private-state-leak:legacy-caller-local:native')
 
-  -- Skip the post-yield boundary itself and the decision wrapper together. The body can observe the
-  -- forged value once, but it cannot yield before the independent completion boundary repairs both
-  -- cells and creates authenticated tamper evidence.
+  -- Skip the post-yield boundary itself and swap the decision wrapper for one call. The wrapper
+  -- around the genuine wait still runs the genuine fence while its own cell is the forged one, so
+  -- the swap is named before the body ever runs.
   local function selfRestoringWait(...)
     local result = originalWaitBoundary(...)
     waitForGameplayDetection = originalWaitBoundary
@@ -17452,24 +17348,30 @@ const inlineLegacyAuthorityVector = `
     end
     return result
   end
-  assert(poisonUpvalue(twoCellWorker, 'waitForGameplayDetection', selfRestoringWait))
-  local findingsBeforeTwoCellAttempt = #findings
-  local twoCellOk = pcall(twoCellWorker)
-  assert(twoCellOk == false)
-  assert(#findings >= findingsBeforeTwoCellAttempt + 1)
+  expectDetected(twoCellWorker, 'waitForGameplayDetection', selfRestoringWait,
+    'legacy-caller-local:waitForGameplayDetection')
   assert(waitForGameplayDetection == originalWaitBoundary)
   assert(enabled == originalEnabledWrapper)
   assert(enabled('Teleport') == true)
 
   -- Direct, replayed and cross-worker commits cannot manufacture liveness without a matching
   -- ticket from the predeclared callback/coroutine.
-  local vanityPulse = securityThreadPulses.gameplayWorkers.vanity.pulse
+  -- (The mirror was replaced above; an entry is only republished by its own worker's commit.)
+  local function vanityMirrorPulse()
+    local entry = securityThreadPulses.gameplayWorkers.vanity
+    return entry and entry.pulse
+  end
+  local vanityPulse = vanityMirrorPulse()
   local directCommitOk = pcall(commitGameplayDetection, 'vanity', true)
   assert(directCommitOk == false)
-  assert(securityThreadPulses.gameplayWorkers.vanity.pulse == vanityPulse)
+  assert(vanityMirrorPulse() == vanityPulse)
   local replayCommitOk = pcall(commitGameplayDetection, 'resourceLiveness', true)
   assert(replayCommitOk == false)
-  assert(#scriptErrors == 0)
+  -- The only script errors are the failed fence crossings above, one per poisoned cell.
+  assert(#scriptErrors == fenceFailures, #scriptErrors .. ' vs ' .. fenceFailures)
+  for _, label in ipairs(scriptErrors) do
+    assert(label:find('legacy-authority-fence:', 1, true) == 1, label)
+  end
   return true
 `;
 assert.equal(
