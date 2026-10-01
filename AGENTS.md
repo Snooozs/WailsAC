@@ -3132,40 +3132,49 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Gates. Aktive Scopes lesen den Native-Cache direkt (ein fehlendes Native-Paar bleibt als `false`
    gecacht); die Diagnose-`record`-Aufrufe prüfen den Native-Watch-Schalter am Aufrufort.
 
-   **Sweeps werden verteilt, nicht seltener gemacht.** Große Watchdog-Sweeps laufen über vier
-   250ms-Teiltakte; Abdeckung und Erkennungslatenz bleiben gleich, nur die Frame-Spitze sinkt. Beweise
-   für die jeweilige Partition bzw. „jeder Record genau einmal pro abgeschlossenem Durchlauf, voller
-   Durchlauf immer innerhalb einer Periode" liegen als Vektoren in echter Lua-VM in der Suite.
-   - **Native-Slot-Sweep:** jeder Slot einmal pro `NATIVE_SLOT_GUARD_INTERVAL_MS`; die
-     `next`-Cursor-Resumption ist zulässig, weil `wrappedNativeWrappers` nach dem synchronen Bootstrap
-     nie wieder beschrieben wird.
-   - **Integritäts-Watchdog:** die drei index-adressierbaren Listen (272 Dynamic-Names, 122
-     Protected-Globals, 10 Deep-Freeze-Tabellen) per **Phase statt Cursor** — ein Cursor über eine Liste
-     veränderlicher Länge kann eine Lücke lassen, und eine Lücke heißt stillschweigend unbewachte Slots.
-     Die zwei Hash-Walks über die Public-Native-Tabellen löschen beim Iterieren; deshalb Key-**Snapshot**
-     in Phase 0 und danach per Phase indiziert (ein Array-Index wird durch spätere Löschung nicht
-     ungültig, ein `next`-Cursor schon).
-   - **`nativeExecWatchdog`:** Record-Audit auf Phase 0–1, Cross-Check auf Phase 2–3 gegen den in Phase 1
-     eingefrorenen Satz; eine Ledger-Größenänderung startet den Pass neu statt zwei Generationen zu
-     mischen. Die billigen Abschnitte (`libraries`, `privateApi`, `ledgerAuthority`, `caches`) laufen jeden
-     Teiltakt; nur Cache-Trim und Tamper-Flush bleiben periodisch (gleiche Report-Kadenz).
-   **Die Regel dahinter:** der Cross-Check löscht Handler, die kein Record deckt. Er darf deshalb nur
-   einen Satz sehen, der **vollständig UND aktuell** ist. Die eingefrorene Menge wird bei *jeder* Hälfte
-   erneut gegen den Ledger-Stand geprüft, ein unbrauchbarer Ledger-Root verwirft sie. Überspringen findet
-   nichts, ein veralteter Lauf löscht lebende Handler — die Fail-Safe-Richtung ist keine Ermessensfrage.
-   Der zugehörige Vektor muss zeigen, dass die Stale-Absicherung von den Resize-Fällen tatsächlich
-   **erreicht** wird; eine unerreichbare Absicherung macht jede andere Zusicherung darüber wertlos.
-   Profil-Zuordnung läuft über Raten, nicht Namen: Luraph legt den Chunk auf drei Zeilen
-   (`client.lua[3..3]`, auch mit Line Information).
+   **Selbstschutz erkennt und bannt, er repariert nicht (Owner-Entscheidung 2026-10-01).** Die
+   Mehrfach-Redundanz (drei Kapsel-Tabellen, fünf gewählte Referenzen, Mehrheitswahl bei jedem Crossing)
+   existierte nur, um zu wissen, *was* zurückzuschreiben ist; ein Angreifer mit vorab gesichertem
+   Debug-Primitiv erreicht jede Kopie auf demselben Weg. Sie war der Großteil der Client-Kosten. Heute:
+   - **Gameplay-Cycle-Fence:** ein privater Record pro Worker (Owner-Coroutine, Ticket, Pulse). Die
+     Coroutine bleibt die Autorität, jedes Wait braucht genau ein Ticket, jeder Commit verbraucht es.
+     Der Aggregat-Puls rückt nur vor, wenn die **literale** 13er-Roster-Liste komplett vorgerückt ist
+     (antiPlayerCrasher im Quorum, nie zurückgesetzt — bewusst unverändert übernommen); ein exakter
+     Zähler entscheidet nur, *wann* der Walk läuft. Ein Widerspruch ist ein Finding plus fehlgeschlagenes
+     Crossing (der Worker stirbt, sein Puls steht, der Server beendet die Session).
+   - **Legacy-Authority-Fence-Kette** (Basis, späte Helfer, NoClip-Helfer): jede Schicht hält ihre
+     Erwartungswerte als eigene Upvalues, einmal bei der Konstruktion gefangen, und vergleicht sie mit
+     einer einzigen `and`-Kette bei jedem Crossing und jedem Event. Ein getauschter Local wird benannt
+     (`legacy-caller-local:<name>` usw.) und **nicht** zurückgeschrieben. Die Basis vergleicht auch
+     `isDetectionEnabled`/`trustedBanPlayer` direkt (statt `report()` mit unmöglichem Policy-Namen
+     aufzurufen). Die drei Fence-Spiegel werden verglichen, nicht neu gewählt.
+   - **Detection-State-Kapseln** (Strike-Ledger, Allowed-Weapons, Texture-Baseline): zwei private
+     Kopien statt fünf. Zwei reichen, um jede Ein-Kopie-Manipulation zu sehen; Entscheidungen bei
+     Widerspruch sind fail-safe (höherer Strike-Zähler gewinnt, eine Freigabe braucht beide Kopien).
+     Strike-Einträge sind eine gepackte Zahl (`count * 2^32 + Fensterstart`, unter 2⁵³).
+   - **Slot-Watchdogs** (Integritäts-Sweep, Native-Exec-Slot/Record-Audit): ein voller Durchlauf pro
+     `Trusted.WATCHDOG_SWEEP_PERIOD_MS` (8s, vier 2s-Teiltakte) statt 2s. Abdeckung unverändert, der
+     Teiltakt treibt Puls und Tamper-Flush (`NATIVE_SLOT_GUARD_INTERVAL_MS` bleibt 2s) und liegt weit im
+     30s-Stall-Fenster. Wails liest eigene private Referenzen, ein getauschter öffentlicher Slot ist ein
+     Stolperdraht, kein funktionierender Bypass — die längere Latenz ist der bewusste Tausch.
+   - **Was weiterhin zurückschreibt:** die Slot-Watchdogs und die `enabled`/`report`-Wrapper reparieren
+     im (seltenen) Manipulationszweig noch. Das kostet auf einem sauberen Client nichts und wurde deshalb
+     nicht angefasst; ein Finding entsteht dort genauso.
+   Tests: `scripts/test-lean-fences.mjs` (ausgelieferte Blöcke in echter Lua-VM: Aggregat-Timing gegen die
+   ungegatete Referenz über 6000 Zufalls-Crossings, Fälschung von Tickets/Commits/Coroutines, jede
+   bewachte Zelle erkannt und unrepariert), `scripts/test-watchdog-cadence.mjs` (Periode gegen
+   Stall-Fenster). Die Partitions-Beweise der Sweeps (jeder Slot/Record genau einmal pro Durchlauf,
+   Key-Snapshot statt `next`-Cursor bei löschenden Walks, Cross-Check nur gegen einen vollständigen und
+   aktuellen Record-Satz) gelten unverändert: der Cross-Check löscht Handler, die kein Record deckt —
+   überspringen findet nichts, ein veralteter Lauf löscht lebende Handler.
 
-   **Konstruktoren für Autoritäts-Capsules bleiben per Call** (`readProgress`, `materializeCycle`): ein
-   Per-Call-Local ist ein Stack-Slot und braucht zum Vergiften einen Hook bei **jedem** Übergang im
-   nicht-yieldenden Body; ein geteiltes Upvalue braucht einen einzigen Schreibzugriff und hält dann
-   dauerhaft (`debug.setupvalue` und `debug.setlocal`/`sethook` stehen beide auf
-   `PROTECTED_DEBUG_FUNCTIONS`, sind gegen ein vorab gesichertes Primitiv aber nicht gleichwertig). Der
-   Hoist brachte gemessen **1,01×** — nichts abzuwägen. Der Fünf-Wege-Vote bleibt gehoben: er ist ein
-   reiner Vergleich über Werte, die der Aufrufer schon hält, kein Konstruktor für etwas, dem der Fence
-   vertraut.
+   **Tamper-Kill (Owner-Entscheidung 2026-10-01, nur AntiCheatTamper).** `reportAndBanPlayer` schickt
+   bei einem AntiCheatTamper-Ban außerhalb von DevMode zuerst ein verschlüsseltes `tamper_enforce`
+   (vor `markTerminal()`, danach nimmt `sendSecureControl` nichts mehr an) und bannt/droppt wie bisher.
+   Der Client handelt **nur** auf dieses Server-Frame, nie auf eigene Findings: 5s danach `QuitGame`
+   (gepinnte Native, registrierter Thread), läuft er 2s später noch, hört der Thread auf zu yielden und
+   friert die Lua-Runtime ein. Client-DevMode entschärft jeden Schritt. Gameplay-Bans lösen das nie aus.
+   `scripts/test-tamper-enforcement.mjs`. **Nie auf einem echten Client gelaufen.**
 
    **Messen statt raten: `npm run bench:client` (Stand 2026-10-01).** Bootet das echte `client.lua` in
    einer nachgebauten FiveM-Client-Runtime (Cfx' eigene `scheduler.lua`/`natives_loader.lua`/
@@ -3178,14 +3187,18 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    zum Vergleichen zweier Stände, nicht als absolute resmon-Vorhersage. Kostenverteilung beim ersten
    Lauf (virtualisierte Instruktionen): Legacy-Authority-Fence ~37 %, Gameplay-Cycle-Fence ~21 %,
    Integritäts-Watchdog ~11 %, Native-Exec-Watchdog ~8 %; die Detection-Bodies selbst unter 20 %.
+   Nach Batching und dem Detect-only-Umbau (2026-10-01): 449.100 → 94.270 virtualisierte Instruktionen/s
+   (−79 %), kein Tamper-Fund auf dem sauberen Client. Der Harness meldet jeden Heartbeat, der einen
+   gelatchten Tamper-Fund trägt (`[server] heartbeat tamper count=…`) — ein Lauf mit Fund ist kein Gewinn.
 
    **Hochfrequente Gameplay-Worker bündeln Samples pro Fence-Zyklus (Stand 2026-10-01).** `aimBot`
    (75–135ms beim Zielen), `internalCheat` (100/40ms) und `freeCam` (200–300ms) committen einen
    Gameplay-Zyklus pro `Trusted.GAMEPLAY_SAMPLE_BATCH_MS` (1000ms) statt pro Sample; der Abstand
    zwischen zwei Samples ist unverändert. Jeder Yield zwischen zwei Samples ist ein `resumeOnly`-Crossing
    (`waitForGameplayDetection(name, ms, true)`), **nie** ein roher `Citizen.Wait`: die Post-Yield-Fence
-   repariert einen getauschten Worker-Local vor dem nächsten Sample (der TOCTOU-Pfad aus dem
-   Inline-Legacy-Authority-Vektor). `scripts/test-gameplay-sample-batching.mjs` pinnt beides und das
+   erkennt einen getauschten Worker-Local vor dem nächsten Sample (der TOCTOU-Pfad aus dem
+   Inline-Legacy-Authority-Vektor); ein roher Wait würde einen Tausch-und-Zurücktausch innerhalb eines
+   Batches unsichtbar machen. `scripts/test-gameplay-sample-batching.mjs` pinnt beides und das
    Budget gegen das 30s-Stall-Fenster des Servers. Gemessen −20 % virtualisierte Instruktionen im
    Idle-Profil. Wer einen weiteren schnellen Worker baut, bündelt genauso.
 
@@ -3203,7 +3216,13 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    nicht nachrechnen“, nicht „Lua kann das nicht“. Wer den Faktor 4 will, braucht zuerst ein zweites,
    integer-exaktes Lua-Orakel; ohne das nicht erneut versuchen. Ebenso verworfen: ein Closed-Form-Fold in
    `detectionConfigFingerprint` (Ertrag ~0,3 ms/s gegen das Risiko einer Fingerprint-Abweichung —
-   „fingerprint mismatched" trennt jede Sitzung).
+   „fingerprint mismatched" trennt jede Sitzung). Am 2026-10-01 erneut geprüft, diesmal mit auf 2⁴⁸
+   begrenzten Zwischenwerten (Split-Multiplikation an 2¹⁶) und Cache pro String — scheitert trotzdem am
+   Orakel: **fengaris Integer sind 32 Bit und laufen über** (`2147483646 * 131` ergibt dort
+   `2147483386`), die per-Byte-Faltung im Test rechnet also bereits modulo 2³², und jede algebraische
+   Umformung weicht davon ab, obwohl sie in echtem Lua 5.4 exakt gleich wäre. Client und Server sind im
+   Test nur deshalb gleich, weil beide dieselbe Schleife laufen. Nicht noch einmal versuchen ohne ein
+   Orakel mit echten 64-Bit-Integern.
 5. **Ein Sample-Intervall ist nie allein änderbar.** Mehrere Worker koppeln stillschweigend
    Schwellen und Fenster an ihre Poll-Rate, und beide Fehlerrichtungen sind lautlos: ein Fenster,
    das kleiner wird als zwei Polls, macht die Detection **unerreichbar** (`antiPlayerCrasher`s

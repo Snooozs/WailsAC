@@ -12,6 +12,19 @@
       Achtung bei DEV: Client-`devLog` spiegelt seit 2026-08-29 zusätzlich in die F8-Konsole jedes
       Spielers — mit echten Spielern auf dem Server ist DEV also sichtbar und sollte im Panel
       entsprechend beschriftet werden.
+- [ ] **Performance-Umbau vom 2026-10-01 auf einem echten FXServer verifizieren, bevor er ausgerollt
+      wird.** Gemessen ist bisher nur `npm run bench:client` (emulierte Client-Runtime, Idle-Spieler):
+      −79 % virtualisierte VM-Instruktionen gegenüber vorher, kein Tamper-Fund auf dem sauberen
+      Client. Offen, nur live klärbar:
+      1. resmon-Wert des **obfuskierten** Builds (Luraph v14, „Disable Line Information“ an, DevMode
+         und Native Watch aus) mit Spielern, die laufen, fahren und schießen — vorher/nachher.
+      2. Kein Fehlalarm in einer längeren Session: keine `legacy-caller-local:*`,
+         `gameplay-cycle-*`, `legacy-strike-*` oder `allowed-weapon-*`-Findings auf sauberen Clients
+         (Panel-Konsole / Heartbeat-Tamper-Feld).
+      3. Tamper-Kill: einen AntiCheatTamper-Ban auf einer Testbox **ohne** DevMode auslösen und prüfen,
+         dass der Drop wie bisher kommt; dann denselben Fall mit einem Client, der den Drop nicht
+         annimmt (oder mit verzögertem Drop), und prüfen, dass nach ~5s `QuitGame` und nach ~7s das
+         Einfrieren greift. Mit DevMode an darf nichts davon passieren.
 - [ ] `client.lua`/`server.lua` in einzelne Quelldateien aufteilen, die per Build-Schritt zu einem
       Chunk zusammengefügt werden (Invoker-zuerst-Garantie bleibt, Datei bleibt aber wartbar).
 - [x] Vitest-Tests für `Panel/apps/web` (`lib/format.ts`, `lib/map/coordinate-utils.ts`) — erster
