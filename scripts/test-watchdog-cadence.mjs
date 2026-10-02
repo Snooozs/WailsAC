@@ -19,9 +19,9 @@ const client = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", impor
 
 // --- 1. banPlayer authority vote, exhaustively, in a real Lua VM -------------------------------
 
-const voteStart = client.indexOf("            local authorityA = trustedDebugReferenceBaseline.banPlayerAuthorityA");
+const voteStart = client.indexOf("                local authorityA = trustedDebugReferenceBaseline.banPlayerAuthorityA");
 assert.ok(voteStart > 0, "could not find the banPlayer authority vote block");
-const voteEnd = client.indexOf("            expectedBanPlayer = bestCandidate", voteStart);
+const voteEnd = client.indexOf("                expectedBanPlayer = bestCandidate", voteStart);
 assert.ok(voteEnd > voteStart, "could not find the end of the banPlayer authority vote block");
 
 let voteBody = client.slice(voteStart, voteEnd);
@@ -123,19 +123,24 @@ assert.ok(intervalMatch, "could not read WATCHDOG_SWEEP_PERIOD_MS");
 const intervalMs = Number(intervalMatch[1]);
 assert.match(client, /local sweepInterval = Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ SWEEP_PHASES\)/);
 assert.match(client, /local integrityInterval = Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ INTEGRITY_PHASES\)/);
+const flushMatch = client.match(/^local NATIVE_SLOT_GUARD_INTERVAL_MS = (\d+)$/m);
+assert.ok(flushMatch, "could not read NATIVE_SLOT_GUARD_INTERVAL_MS");
+const windowMs2s = Number(flushMatch[1]);
 {
-  // A watchdog pulse advances once per sub-tick. The sub-tick must stay an order of magnitude inside
-  // the server's security-pulse stall window, or a slow sweep reads as a dead watchdog.
+  // Since 2026-10-02 both watchdogs tick many times per period, and the pulse advances once per
+  // window of NATIVE_SLOT_GUARD_INTERVAL_MS (when every tick of the window ran). That window must stay
+  // an order of magnitude inside the server's security-pulse stall window, or a slow sweep reads as a
+  // dead watchdog.
   const server = fs.readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8");
   const stall = server.match(/^local HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS = (\d+)$/m);
   assert.ok(stall, "could not read HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS");
   assert.ok(
-    (intervalMs / 4) * 10 <= Number(stall[1]),
-    `watchdog sub-tick ${intervalMs / 4}ms is too close to the ${stall[1]}ms pulse stall window`,
+    windowMs2s * 10 <= Number(stall[1]),
+    `watchdog pulse window ${windowMs2s}ms is too close to the ${stall[1]}ms pulse stall window`,
   );
-  // The tamper flush keeps its own, faster cadence.
-  const flush = client.match(/^local NATIVE_SLOT_GUARD_INTERVAL_MS = (\d+)$/m);
-  assert.ok(flush && Number(flush[1]) <= intervalMs / 4 * 2, "the tamper flush must not slow down with the sweep");
+  // The window is a whole number of periods' sub-divisions, or the window steps drift against the
+  // period and a fixed step stops landing at the same place in every period.
+  assert.equal(intervalMs % windowMs2s, 0, "the sweep period must be a whole number of 2s windows");
 }
 
 const windowMatch = client.match(/local CELL_AUDIT_WINDOW_MS = (\d+)/);
@@ -205,7 +210,7 @@ assert.match(
 // this stops being a cadence change and becomes a coverage cut.
 const recordAuditStart = client.indexOf("for recordIndex = recordFirst, recordLast do");
 assert.ok(recordAuditStart > 0);
-const recordAuditEnd = client.indexOf("if auditPhase == 1 and auditExpected ~= nil", recordAuditStart);
+const recordAuditEnd = client.indexOf("if auditPhase == AUDIT_SLICES - 1 and auditExpected ~= nil", recordAuditStart);
 assert.ok(recordAuditEnd > recordAuditStart, "could not bound the record audit loop");
 const recordAuditBody = client.slice(recordAuditStart, recordAuditEnd);
 for (const stillEveryPass of [
@@ -221,12 +226,32 @@ for (const stillEveryPass of [
 }
 
 // --- 3. The watchdog period itself is still sliced the way both loops assume -------------------
-assert.match(client, /local INTEGRITY_PHASES = 4/);
-assert.match(client, /local SWEEP_PHASES = 4/);
-assert.ok(
-  intervalMs % 4 === 0,
-  `WATCHDOG_SWEEP_PERIOD_MS (${intervalMs}) must divide evenly into four sub-ticks`,
+// Both tick counts are derived: window steps times the number of 2s windows per period. A literal
+// tick count here is what would let the period change without the per-window work following it.
+const integritySteps = Number((client.match(/local INTEGRITY_WINDOW_STEPS = (\d+)/) || [])[1]);
+const sweepSteps = Number((client.match(/local SWEEP_WINDOW_STEPS = (\d+)/) || [])[1]);
+assert.ok(integritySteps >= 8, "the integrity window needs a step for each of its eight pieces");
+assert.ok(sweepSteps >= 1, "could not read SWEEP_WINDOW_STEPS");
+assert.match(
+  client,
+  /local INTEGRITY_PHASES = INTEGRITY_WINDOW_STEPS\s*\n\s*\* Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ NATIVE_SLOT_GUARD_INTERVAL_MS\)/,
 );
+assert.match(
+  client,
+  /local SWEEP_PHASES = SWEEP_WINDOW_STEPS\s*\n\s*\* Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ NATIVE_SLOT_GUARD_INTERVAL_MS\)/,
+);
+assert.match(client, /local AUDIT_SLICES = Trusted\.math\.floor\(SWEEP_PHASES \/ 2\)/);
+const integrityPhases = integritySteps * (intervalMs / windowMs2s);
+const sweepPhases = sweepSteps * (intervalMs / windowMs2s);
+for (const [label, phases] of [["integrity", integrityPhases], ["native-exec", sweepPhases]]) {
+  assert.equal(intervalMs % phases, 0, `${label}: the period must divide evenly into ${phases} ticks`);
+  // A window must be a whole number of ticks, or a per-window step lands in a different tick of
+  // each window and the per-window work runs more or less often than once per 2s.
+  assert.equal(windowMs2s % (intervalMs / phases), 0, `${label}: a 2s window must be whole ticks`);
+}
+// The record audit and its cross-check each take half the ticks; an odd tick count would leave one
+// cross-check slice without a tick.
+assert.equal(sweepPhases % 2, 0, "SWEEP_PHASES must split evenly into record and cross-check halves");
 
 console.log(
   `watchdog vote equivalence and cell-audit cadence: PASS `

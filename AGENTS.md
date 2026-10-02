@@ -3176,10 +3176,24 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      Widerspruch sind fail-safe (höherer Strike-Zähler gewinnt, eine Freigabe braucht beide Kopien).
      Strike-Einträge sind eine gepackte Zahl (`count * 2^32 + Fensterstart`, unter 2⁵³).
    - **Slot-Watchdogs** (Integritäts-Sweep, Native-Exec-Slot/Record-Audit): ein voller Durchlauf pro
-     `Trusted.WATCHDOG_SWEEP_PERIOD_MS` (8s, vier 2s-Teiltakte) statt 2s. Abdeckung unverändert, der
-     Teiltakt treibt Puls und Tamper-Flush (`NATIVE_SLOT_GUARD_INTERVAL_MS` bleibt 2s) und liegt weit im
-     30s-Stall-Fenster. Wails liest eigene private Referenzen, ein getauschter öffentlicher Slot ist ein
-     Stolperdraht, kein funktionierender Bypass — die längere Latenz ist der bewusste Tausch.
+     `Trusted.WATCHDOG_SWEEP_PERIOD_MS` (8s) statt 2s. Abdeckung unverändert, Puls und Tamper-Flush
+     laufen einmal pro 2-s-Fenster (`NATIVE_SLOT_GUARD_INTERVAL_MS`), weit im 30s-Stall-Fenster. Wails
+     liest eigene private Referenzen, ein getauschter öffentlicher Slot ist ein Stolperdraht, kein
+     funktionierender Bypass — die längere Latenz ist der bewusste Tausch.
+   - **Kleine Ticks statt Teiltakt-Bursts (Owner-Vorgabe 2026-10-02: „durchgehend kleine Checks, bis
+     alles durch ist").** Der Integritäts-Watchdog tickt 32× pro Periode (250 ms), der Native-Exec-
+     Watchdog 16× (500 ms); die Tick-Zahl ist `WINDOW_STEPS × Fenster pro Periode`, nie ein Literal.
+     Die Listen werden pro Tick gesliced wie vorher pro Teiltakt. Was früher einmal pro 2-s-Teiltakt
+     komplett lief, läuft weiter einmal pro 2-s-Fenster, aber auf eigene Ticks verteilt: Integrität
+     Schritt 0–3 feste Slot-Checks, Schritt 4–7 die vier Teile von `verifyTrustedPublicClosures(part)`
+     (BanPlayer-Upvalues, IsEnabled/secureSend/heartbeatTamperReason, Config-Snapshot, Closure-
+     Baselines + Kontextprüfung); Debug-Wurzeln und geteilte Zellen repariert jeder Teil zuerst. Der
+     Integritäts-Puls rückt am Fensterende vor, nur wenn kein Tick des Fensters scheiterte. Native-Exec:
+     Records auf den ersten `AUDIT_SLICES` (8) Ticks, Cross-Check auf den übrigen 8, Kontextprüfung und
+     Library-Member einmal pro Fenster. Erkennungslatenz unverändert, nur der Burst pro Frame ist weg
+     (vorher lag z. B. der ganze Closure-Verifier, ~80 `pcall(debug.getupvalue)`, in einem Frame).
+     Wer etwas Neues in einen Watchdog hängt, gibt ihm einen eigenen Schritt statt es an jeden Tick zu
+     hängen — sonst läuft es 8× bzw. 4× so oft wie gemeint.
    - **Was weiterhin zurückschreibt:** die Slot-Watchdogs und die `enabled`/`report`-Wrapper reparieren
      im (seltenen) Manipulationszweig noch. Das kostet auf einem sauberen Client nichts und wurde deshalb
      nicht angefasst; ein Finding entsteht dort genauso.

@@ -4236,16 +4236,16 @@ assert.match(protectedHandlerRegistrationBlock, /__wailsProtectedHandlerLedger/)
 assert.match(protectedHandlerWatchdogBlock, /event-canonical-count/);
 assert.doesNotMatch(protectedHandlerWatchdogBlock, /local protectedCount = privateInternalApis\.protectedHandlerCount/);
 assert.doesNotMatch(protectedHandlerWatchdogBlock, /trustedDebugReferenceBaseline\.protectedHandler(?:Canonical|Count)|record\.active/);
-// The record pass and the cross-check no longer share a sub-tick. The pass runs on phases 0-1, the
-// cross-check on phases 2-3 against the set phase 1 froze, so no single sub-tick carries a record
-// slice AND the whole cross-check - that combination was the 6-14ms outlier in a profile of the
-// shipping build. The period and the detection latency are unchanged: the pass still completes and
-// is still cross-checked inside one NATIVE_SLOT_GUARD_INTERVAL_MS.
+// The record pass and the cross-check no longer share a sub-tick. The pass runs on the first
+// AUDIT_SLICES ticks, the cross-check on the rest against the set the last record tick froze, so no
+// single sub-tick carries a record slice AND the whole cross-check - that combination was the
+// 6-14ms outlier in a profile of the shipping build. The period and the detection latency are
+// unchanged: the pass still completes and is still cross-checked inside one period.
 assert.match(
   client,
   /local auditPhase = fullPeriod and \(SWEEP_PHASES - 1\) or \(sweepPhase - 1\)/,
 );
-assert.match(protectedHandlerWatchdogBlock, /if auditPhase <= 1 and auditExpected ~= nil then/);
+assert.match(protectedHandlerWatchdogBlock, /if auditPhase < AUDIT_SLICES and auditExpected ~= nil then/);
 assert.match(protectedHandlerWatchdogBlock, /for recordIndex = recordFirst, recordLast do/);
 // A pass must restart, never resume, when the ledger changes size: mixing two generations into one
 // accumulator would let the cross-check delete a live handler.
@@ -4260,11 +4260,11 @@ assert.match(
 // that is both COMPLETE and still current. Both are re-checked on every half, not once at freeze.
 assert.match(
   protectedHandlerWatchdogBlock,
-  /local crossCheckUsable = auditPhase >= 2\s*\n\s*and auditPending ~= nil\s*\n\s*and auditPendingCount == protectedCount/,
+  /local crossCheckUsable = auditPhase >= AUDIT_SLICES\s*\n\s*and auditPending ~= nil\s*\n\s*and auditPendingCount == protectedCount/,
 );
 assert.match(
   protectedHandlerWatchdogBlock,
-  /if auditPhase == 1 and auditExpected ~= nil and auditCount == protectedCount then\s*\n\s*auditPending = auditExpected/,
+  /if auditPhase == AUDIT_SLICES - 1 and auditExpected ~= nil and auditCount == protectedCount then\s*\n\s*auditPending = auditExpected/,
 );
 // Frozen by key snapshot, for the same reason as the integrity walks: the mirror half deletes
 // entries from the very table it walks.
@@ -5081,7 +5081,7 @@ assert.match(client, /label = 'chunkEnvironmentGuard'/);
 assert.match(client, /local context = expected\.name == '_ENV'/);
 assert.match(client, /'critical-closure-environment'/);
 assert.match(client, /reportTamper\(context, closure\.label/);
-assert.match(client, /watchdogContextOk = verifyTrustedPublicClosures\(\) == true/);
+assert.match(client, /watchdogContextOk = verifyTrustedPublicClosures\(step - 3\) == true/);
 
 // Private debug roots must be checked independently from the public debug-table wrappers. Weak
 // execution-context anomalies are intentionally thresholded: only Wails-owned security threads
@@ -5355,16 +5355,28 @@ const globalWatchdogPulseBlock = blockBetween(
   "local watchdogContextOk = false",
   "-- [1b/4] Native-call stack validation",
 );
-assert.match(globalWatchdogPulseBlock, /watchdogContextOk = verifyTrustedPublicClosures\(\) == true/);
+assert.match(globalWatchdogPulseBlock, /watchdogContextOk = verifyTrustedPublicClosures\(step - 3\) == true/);
+// Since 2026-10-02 the verifier runs as four parts on window steps 4-7 and the pulse advances once
+// per 2s window: only when no tick of the window failed and every verifier part passed. A failed
+// tick or part must spoil the window, and the window must reset after it is judged.
 assert.match(
   globalWatchdogPulseBlock,
-  /elseif watchdogContextOk then\s*\n\s*securityThreadPulses\.globalWatchdog = securityThreadPulses\.globalWatchdog \+ 1/,
+  /if not integrityOk then\s*\n\s*integrityWindowOk = false\s*\n\s*reportScriptError\('global-watchdog', integrityError\)\s*\n\s*elseif step >= 4 and not watchdogContextOk then\s*\n\s*integrityWindowOk = false\s*\n\s*end/,
 );
+assert.match(
+  globalWatchdogPulseBlock,
+  /if step == INTEGRITY_WINDOW_STEPS - 1 then\s*\n\s*if integrityWindowOk then\s*\n\s*securityThreadPulses\.globalWatchdog = securityThreadPulses\.globalWatchdog \+ 1\s*\n\s*end\s*\n\s*integrityWindowOk = true/,
+);
+assert.match(globalWatchdogPulseBlock, /if step >= 4 and verifyTrustedPublicClosures then/);
 const trustedPublicClosureVerifier = blockBetween(
   client,
-  "verifyTrustedPublicClosures = LPH_JIT_MAX(function()",
+  "verifyTrustedPublicClosures = LPH_JIT_MAX(function(part)",
   "-- [3/3] Client WebRTC glue",
 );
+// Four parts, one per window step 4-7; every part repairs the debug roots and shared cells first.
+assert.match(trustedPublicClosureVerifier, /^verifyTrustedPublicClosures = LPH_JIT_MAX\(function\(part\)\s*\n\s*verifyTrustedDebugReferences\(\)\s*\n\s*local closureIntegrityOk = true/);
+assert.match(trustedPublicClosureVerifier, /if part == 1 or part == 2 then/);
+assert.match(trustedPublicClosureVerifier, /if part == 3 then/);
 assert.match(
   trustedPublicClosureVerifier,
   /local executionContextOk = verifySecurityCoroutineContext\('wails-watchdog'\)/,
@@ -5379,7 +5391,7 @@ assert.match(trustedPublicClosureVerifier, /return executionContextOk and hookOk
 const namedUpvalueRepair = blockBetween(
   client,
   "local restoreNamedUpvalue = LPH_JIT_MAX(function(",
-  "verifyTrustedPublicClosures = LPH_JIT_MAX(function()",
+  "verifyTrustedPublicClosures = LPH_JIT_MAX(function(part)",
 );
 assert.equal([...namedUpvalueRepair.matchAll(/\{\}/g)].length, 1,
   "each newly encountered closure must allocate only its name-index table");
@@ -16166,7 +16178,9 @@ const handlerSealVector = `
   -- the watchdog block directly rather than through the worker loop, and since the record pass now
   -- runs on phases 0-1 and the cross-check on phases 2-3, a single invocation can no longer do
   -- both - so every point that used to inline the block once now runs a whole period through it.
-  local SWEEP_PHASES = 4
+  -- The shipped tick counts (SWEEP_WINDOW_STEPS 4 x four 2s windows per 8s period).
+  local SWEEP_PHASES = 16
+  local AUDIT_SLICES = math.floor(SWEEP_PHASES / 2)
   local sweepPhase, fullPeriod, auditPhase = 0, false, 0
   local function advancePhase()
     sweepPhase = sweepPhase + 1
@@ -16755,8 +16769,10 @@ lua.lua_close(preReadyLatchVm);
 // still completes once per WATCHDOG_SWEEP_PERIOD_MS, which is what the exact partition asserted
 // below guarantees (scripts/test-watchdog-cadence.mjs pins the period against the server's pulse
 // stall window).
-assert.match(client, /local INTEGRITY_PHASES = 4\s*\n\s*local integrityInterval = Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ INTEGRITY_PHASES\)/);
-assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)[\s\S]{0,2200}?while true do[\s\S]{0,120}?\n\s*Trusted\.Citizen\.Wait\(integrityInterval\)[\s\S]{0,320}?\n\s*local watchdogContextOk/);
+// Since 2026-10-02 the tick count is INTEGRITY_WINDOW_STEPS per 2s window (thirty-two 250ms ticks per
+// period); test-watchdog-cadence.mjs pins the derivation.
+assert.match(client, /local INTEGRITY_PHASES = INTEGRITY_WINDOW_STEPS\s*\n\s*\* Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ NATIVE_SLOT_GUARD_INTERVAL_MS\)\s*\n\s*local integrityInterval = Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ INTEGRITY_PHASES\)/);
+assert.match(client, /threadRuntime\.create\(LPH_JIT_MAX\(function\(\)[\s\S]{0,3200}?while true do[\s\S]{0,120}?\n\s*Trusted\.Citizen\.Wait\(integrityInterval\)[\s\S]{0,480}?\n\s*local watchdogContextOk/);
 // The two public-native walks delete entries while iterating, so they must stay on the original
 // cadence rather than resume from a cursor that a removed key would invalidate.
 // The two public-native walks are sliced by a key SNAPSHOT, not by a carried cursor. The second
@@ -16781,7 +16797,7 @@ assert.match(client, /local backingCount = publicBackingKeyCount\s+local backing
   const vm = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(vm);
   const vector = `
-    local INTEGRITY_PHASES = 4
+    local INTEGRITY_PHASES = 32
     local function integritySlice(count, phase)
       if count <= 0 then return 1, 0 end
       return math.floor(count * phase / INTEGRITY_PHASES) + 1,
@@ -16858,7 +16874,7 @@ assert.match(client, /if expected ~= nil and (?:Trusted\.rawget|sweepRawget|tick
 assert.match(client, /local dynamicCount = #PROTECTED_DYNAMIC_FUNCTION_NAMES\s+local dynamicFirst = dynamicCount <= 0 and 1 or Trusted\.math\.floor\(dynamicCount \* phase \/ INTEGRITY_PHASES\) \+ 1\s+local dynamicLast = dynamicCount <= 0 and 0 or Trusted\.math\.floor\(dynamicCount \* \(phase \+ 1\) \/ INTEGRITY_PHASES\)/);
 assert.match(client, /local globalCount = #protectedGlobalFunctions\s+local globalFirst = globalCount <= 0 and 1 or Trusted\.math\.floor\(globalCount \* phase \/ INTEGRITY_PHASES\) \+ 1\s+local globalLast = globalCount <= 0 and 0 or Trusted\.math\.floor\(globalCount \* \(phase \+ 1\) \/ INTEGRITY_PHASES\)/);
 assert.match(client, /local freezeCount = #DEEP_FREEZE_TABLE_NAMES\s+local freezeFirst = freezeCount <= 0 and 1 or Trusted\.math\.floor\(freezeCount \* phase \/ INTEGRITY_PHASES\) \+ 1\s+local freezeLast = freezeCount <= 0 and 0 or Trusted\.math\.floor\(freezeCount \* \(phase \+ 1\) \/ INTEGRITY_PHASES\)/);
-assert.match(client, /local SWEEP_PHASES = 4/);
+assert.match(client, /local SWEEP_PHASES = SWEEP_WINDOW_STEPS\s*\n\s*\* Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ NATIVE_SLOT_GUARD_INTERVAL_MS\)/);
 assert.match(client, /(?:Trusted\.next|sweepNext|tickNext)\(wrappedNativeWrappers, sweepCursor\)/);
 // The gate no longer returns: the sections it used to skip measured 0.028ms, 0.018ms, 0.110ms and
 // 0.021ms against a record audit at 2.937ms, so only the audit was ever worth gating. It is sliced
@@ -16873,7 +16889,7 @@ const sweepVector = `
   local function coversEveryEntry(entryCount)
     local slots = {}
     for index = 1, entryCount do slots['slot' .. index] = index end
-    local SWEEP_PHASES = 4
+    local SWEEP_PHASES = 16
     local budget = math.floor(entryCount / SWEEP_PHASES) + 1
     local cursor, seen = nil, {}
     for _ = 1, SWEEP_PHASES do
@@ -16919,10 +16935,11 @@ lua.lua_close(sweepVm);
 const auditVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(auditVm);
 const auditVector = `
-  local SWEEP_PHASES = 4
-  -- Models the sub-tick schedule the watchdog actually runs: the record pass on phases 0-1, the
-  -- cross-check on phases 2-3 against the set phase 1 froze. Nothing here is about speed - it is
-  -- about the two things the split could break.
+  -- The shipped schedule: sixteen ticks per period, the record pass on the first AUDIT_SLICES, the
+  -- cross-check on the rest against the set the last record tick froze. Nothing here is about
+  -- speed - it is about the two things the split could break.
+  local SWEEP_PHASES = 16
+  local AUDIT_SLICES = math.floor(SWEEP_PHASES / 2)
   --
   --   Coverage: every record still audited exactly once per completed pass, and a pass still fits
   --   inside one period, or this is slower rather than merely spread.
@@ -16961,16 +16978,16 @@ const auditVector = `
         auditExpected = nil
       end
 
-      if auditPhase <= 1 and auditExpected ~= nil then
-        local first = math.floor(protectedCount * auditPhase / 2) + 1
-        local last = math.floor(protectedCount * (auditPhase + 1) / 2)
+      if auditPhase < AUDIT_SLICES and auditExpected ~= nil then
+        local first = math.floor(protectedCount * auditPhase / AUDIT_SLICES) + 1
+        local last = math.floor(protectedCount * (auditPhase + 1) / AUDIT_SLICES)
         for index = first, last do
           seen[index] = (seen[index] or 0) + 1
           auditExpected[index] = true
         end
       end
 
-      if auditPhase == 1 and auditExpected ~= nil and auditCount == protectedCount then
+      if auditPhase == AUDIT_SLICES - 1 and auditExpected ~= nil and auditCount == protectedCount then
         -- Freeze. Everything the cross-check will act on is fixed right here.
         auditPending = auditExpected
         auditPendingCount = auditCount
@@ -16985,26 +17002,26 @@ const auditVector = `
         if sinceComplete > worstGap then worstGap = sinceComplete end
         sinceComplete = 0
       end
-      if auditPhase == 1 then auditExpected = nil end
+      if auditPhase == AUDIT_SLICES - 1 then auditExpected = nil end
 
       -- What the cross-check would do with no staleness guard at all, next to what it does
-      -- with one. The difference is the number of times the guard stopped a half from
+      -- with one. The difference is the number of times the guard stopped a slice from
       -- deleting against a set the ledger has moved out from under.
-      local wouldRun = auditPhase >= 2 and auditPending ~= nil
+      local wouldRun = auditPhase >= AUDIT_SLICES and auditPending ~= nil
       local crossCheckUsable = wouldRun and auditPendingCount == protectedCount
       if wouldRun and not crossCheckUsable then staleCross = staleCross + 1 end
       if crossCheckUsable then
-        local half = auditPhase - 2
-        local first = math.floor(frozenKeyCount * half / 2) + 1
-        local last = math.floor(frozenKeyCount * (half + 1) / 2)
+        local slice = auditPhase - AUDIT_SLICES
+        local first = math.floor(frozenKeyCount * slice / AUDIT_SLICES) + 1
+        local last = math.floor(frozenKeyCount * (slice + 1) / AUDIT_SLICES)
         for index = first, last do crossSeen[index] = (crossSeen[index] or 0) + 1 end
-        if auditPhase == 3 then
+        if auditPhase == SWEEP_PHASES - 1 then
           for index = 1, frozenKeyCount do
             if crossSeen[index] ~= 1 then badCross = badCross + 1 end
           end
         end
       end
-      if auditPhase == 3 then auditPending = nil end
+      if auditPhase == SWEEP_PHASES - 1 then auditPending = nil end
     end
     return passes, incompleteCross, staleCross, badCoverage, badCross, worstGap
   end
@@ -17028,7 +17045,7 @@ const auditVector = `
   -- A ledger that changes size must restart the pass rather than mix two generations, and must
   -- never let a cross-check half run against the set frozen before the change.
   local guardFirings = 0
-  for _, at in ipairs({ 1, 2, 3, 4, 5, 6, 7, 8 }) do
+  for at = 1, SWEEP_PHASES * 2 do
     local passes, incomplete, stale, bad, badCross = runPeriod(27, at, SWEEP_PHASES * 4)
     if incomplete ~= 0 then return false, 'partial cross-check after resize at tick ' .. at end
     -- The opposite direction: a resize that lands between the freeze and a cross-check half
@@ -17067,7 +17084,7 @@ lua.lua_close(auditVm);
 const sliceVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(sliceVm);
 const sliceVector = `
-  local INTEGRITY_PHASES = 4
+  local INTEGRITY_PHASES = 32
   local function integritySlice(count, phase)
     if count <= 0 then return 1, 0 end
     local first = math.floor(count * phase / INTEGRITY_PHASES) + 1
@@ -17900,15 +17917,17 @@ for (const [key, minimum] of [["BlackListedObjects", 200], ["BlackListedVehicles
     "local function repairProtectedMetatable(",
     "\n-- PRESET(FAST)",
   );
+  // Both sit inside their integrity window step since 2026-10-02 (step 0 and step 3), hence the
+  // deeper indent; the wails block ends at that step's closing `end`.
   const globalRepairBlock = blockBetween(
     client,
-    "        if sweepGlobalMetatable then",
-    "\n        if sweepRawget(globalEnvironment, '_G')",
+    "            if sweepGlobalMetatable then",
+    "\n            if sweepRawget(globalEnvironment, '_G')",
   );
   const wailsRepairBlock = blockBetween(
     client,
-    "        -- Public getmetatable(Wails)",
-    "\n        if verifyTrustedPublicClosures then",
+    "            -- Public getmetatable(Wails)",
+    "\n        end",
   );
 
   // All three identity sites must take their mismatch branch only on an ANSWERED comparison.

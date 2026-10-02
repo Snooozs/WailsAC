@@ -270,8 +270,9 @@ console.log(`Strike-reset and batch-remove shortcuts match the full paths: PASS 
 // backing holds more keys than the baseline. Same repairs and the same findings as the two
 // unconditional walks, on random value changes, removed keys and added keys.
 {
-  const start = client.indexOf("        if trustedDetectionConfigPublicBacking and trustedDetectionConfigPublicBaseline then");
-  const end = client.indexOf("        -- Public getmetatable(Wails)", start);
+  // Since 2026-10-02 the walk sits inside integrity window step 2, so it ends at that step's `end`.
+  const start = client.indexOf("            if trustedDetectionConfigPublicBacking and trustedDetectionConfigPublicBaseline then");
+  const end = client.indexOf("\n        end", start);
   assert.ok(start >= 0 && end > start, "public backing sweep not found");
   const shippedSweep = client.slice(start, end);
   assert.match(shippedSweep, /if backingCount ~= baselineCount then/);
