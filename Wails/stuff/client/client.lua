@@ -14945,6 +14945,15 @@ end)
         ))
     end)
 
+    -- shared.lua polls this every 2s and skips its stack walks and slot reads for a switch that is
+    -- off: every report it would file is refused then anyway. The same answer the reports get, so
+    -- it says nothing a refused report does not already say.
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'InstalledGuardState', function()
+        return trustedIsEnabledBody('AntiCodeInjection') == true,
+            trustedIsEnabledBody('AntiThreadInjection') == true,
+            trustedIsEnabledBody('AntiExecutorApi') == true
+    end)
+
     -- AntiCodeInjection, global slot watch. shared.lua reports a watched global (a native, print,
     -- a Citizen/debug/stdlib member) replaced by a function its provenance walk cannot account for.
     -- Its own wrappers and the resource's declared files never are. monitor may report it too.

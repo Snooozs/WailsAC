@@ -582,6 +582,11 @@ local clientCallerProvenance = nil
 local clientFunctionProvenance = nil
 -- Set by the injection guard at the end; called by the client TriggerServerEvent wrappers.
 local reportInjectedServerEvent = nil
+-- Which of Wails' guard detections are on, polled from Wails every 2s by the guard loop at the
+-- end. The guards below only report; Wails decides. With a switch off every report is refused, so
+-- the stack walks and slot reads behind it are skipped. Starts on, and a failed poll keeps the last
+-- answer: anything Wails cannot answer keeps today's behaviour.
+local installedGuardSwitches = { codeInjection = true, threadInjection = true, executorApi = true }
 
 if isServer then
     local networkEvents = {}
@@ -1497,7 +1502,8 @@ else
     -- walk and the block decision are per call.
     local localTriggerDecisions = { at = {}, blocked = {}, count = 0 }
     local function injectedLocalTriggerBlocked(eventName)
-        if not wailsRuntimeExportsReady or originalType(clientCallerProvenance) ~= 'function'
+        if not wailsRuntimeExportsReady or not installedGuardSwitches.codeInjection
+            or originalType(clientCallerProvenance) ~= 'function'
             or originalType(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
         then
             return false
@@ -2229,7 +2235,11 @@ if not isServer then
     local injectionGuardHashes = {}
     local injectionReportedAt = {}
     local function reportInjectedCall(nativeName)
-        if not wailsRuntimeExportsReady or originalType(clientCallerProvenance) ~= 'function' then return end
+        if not wailsRuntimeExportsReady or not installedGuardSwitches.codeInjection
+            or originalType(clientCallerProvenance) ~= 'function'
+        then
+            return
+        end
         local ok, finding = originalPcall(clientCallerProvenance, nativeName, false)
         if not ok or finding == nil then return end
         local throttleKey = nativeName .. ':' .. finding
@@ -2243,7 +2253,8 @@ if not isServer then
     end
     local injectionEventReportedAt, injectionEventCount = {}, 0
     reportInjectedServerEvent = function(nativeName, eventName)
-        if not wailsRuntimeExportsReady or originalType(eventName) ~= 'string'
+        if not wailsRuntimeExportsReady or not installedGuardSwitches.codeInjection
+            or originalType(eventName) ~= 'string'
             or #eventName < 1 or #eventName > 96
         then
             return
@@ -2321,7 +2332,13 @@ if not isServer then
     -- begin with CreateThread(function() ... end); this sees them before they do anything. The
     -- Cfx runtime's own scripts are never injected code.
     function executorGuard.checkThread(kind)
-        if not wailsRuntimeExportsReady or originalType(clientCallerProvenance) ~= 'function' then return end
+        -- The walk also feeds AntiExecutorApi (the injected code's environment is scanned below).
+        if not wailsRuntimeExportsReady
+            or not (installedGuardSwitches.threadInjection or installedGuardSwitches.executorApi)
+            or originalType(clientCallerProvenance) ~= 'function'
+        then
+            return
+        end
         local callerOk, finding = originalPcall(clientCallerProvenance, kind, true)
         if not callerOk or finding == nil then return end
         local info = originalType(originalDebugGetInfo) == 'function' and originalDebugGetInfo(3, 'Sf') or nil
@@ -2379,11 +2396,15 @@ if not isServer then
     -- judged by the replacing function's own chunk, like a stack frame. A wrapper from a file the
     -- resource declares is legitimate, one from injected or forged code is not. A native (C)
     -- replacement carries no chunk and is not judged. One table, one local (200-local budget).
+    -- Each target is read with two rawgets in the loop itself (library, member) instead of through a
+    -- closure per slot: about 340 slots per resource per second.
     local slotWatch = { targets = {}, reported = {} }
-    function slotWatch.add(name, read)
-        local readOk, value = originalPcall(read)
-        if readOk and value ~= nil then
-            slotWatch.targets[#slotWatch.targets + 1] = { name = name, known = value, read = read }
+    function slotWatch.add(name, libraryName, key)
+        local container = libraryName and originalRawget(_G, libraryName) or _G
+        if originalType(container) ~= 'table' then return end
+        local value = originalRawget(container, key)
+        if value ~= nil then
+            slotWatch.targets[#slotWatch.targets + 1] = { name = name, library = libraryName, key = key, known = value }
         end
     end
     for _, name in ipairs({
@@ -2396,7 +2417,7 @@ if not isServer then
         'SendNUIMessage', 'SendNuiMessage', 'GetCurrentResourceName', 'GetInvokingResource',
         'LoadResourceFile', 'GetResourceState', 'GetResourceMetadata',
     }) do
-        slotWatch.add(name, function() return originalRawget(_G, name) end)
+        slotWatch.add(name, nil, name)
     end
     for _, libraryName in ipairs({
         'Citizen', 'debug', 'string', 'table', 'math', 'coroutine', 'os', 'io', 'utf8', 'json', 'msgpack',
@@ -2405,11 +2426,7 @@ if not isServer then
         if originalType(library) == 'table' then
             for memberName, value in pairs(library) do
                 if originalType(memberName) == 'string' and originalType(value) == 'function' then
-                    slotWatch.add(libraryName .. '.' .. memberName, function()
-                        local current = originalRawget(_G, libraryName)
-                        if originalType(current) ~= 'table' then return nil end
-                        return originalRawget(current, memberName)
-                    end)
+                    slotWatch.add(libraryName .. '.' .. memberName, libraryName, memberName)
                 end
             end
         end
@@ -2436,14 +2453,32 @@ if not isServer then
         if resolvedOk and originalType(resolved) == 'function' and originalRawget(_G, nativeName) == nil then
             rawset(_G, nativeName, resolved)
         end
-        slotWatch.add(nativeName, function() return originalRawget(_G, nativeName) end)
+        slotWatch.add(nativeName, nil, nativeName)
     end
     function slotWatch.check()
-        if not wailsRuntimeExportsReady or originalType(clientFunctionProvenance) ~= 'function' then return end
-        for index = 1, #slotWatch.targets do
-            local target = slotWatch.targets[index]
-            -- The readers are rawget only and cannot raise; about 340 slots per resource per second.
-            local current = target.read()
+        -- Skipped while AntiCodeInjection is off. `known` stays at the last judged value, so a hook
+        -- installed meanwhile is still judged on the first check after the switch comes on.
+        if not wailsRuntimeExportsReady or not installedGuardSwitches.codeInjection
+            or originalType(clientFunctionProvenance) ~= 'function'
+        then
+            return
+        end
+        local globals, readSlot, libraries = _G, originalRawget, {}
+        local targets = slotWatch.targets
+        for index = 1, #targets do
+            local target = targets[index]
+            local libraryName, current = target.library, nil
+            if libraryName == nil then
+                current = readSlot(globals, target.key)
+            else
+                local library = libraries[libraryName]
+                if library == nil then
+                    library = readSlot(globals, libraryName)
+                    if originalType(library) ~= 'table' then library = false end
+                    libraries[libraryName] = library
+                end
+                if library then current = readSlot(library, target.key) end
+            end
             if current ~= target.known then
                 target.known = current
                 local judged, finding = originalPcall(clientFunctionProvenance, current)
@@ -2471,7 +2506,21 @@ if not isServer then
                 wailsAliveHeartbeat = originalType(originalGetGameTimer) == 'function'
                     and originalGetGameTimer() or 0
                 tick = tick + 1
-                if tick % 5 == 0 then executorGuard.scan(executorGuard.resourceGlobals, 'global') end
+                if tick % 2 == 1 and wailsRuntimeExportsReady then
+                    local polled, codeInjection, threadInjection, executorApi = originalPcall(function()
+                        return originalExports.Wails:InstalledGuardState()
+                    end)
+                    if polled and originalType(codeInjection) == 'boolean'
+                        and originalType(threadInjection) == 'boolean' and originalType(executorApi) == 'boolean'
+                    then
+                        installedGuardSwitches.codeInjection = codeInjection
+                        installedGuardSwitches.threadInjection = threadInjection
+                        installedGuardSwitches.executorApi = executorApi
+                    end
+                end
+                if tick % 5 == 0 and installedGuardSwitches.executorApi then
+                    executorGuard.scan(executorGuard.resourceGlobals, 'global')
+                end
                 slotWatch.check()
             end
         end)

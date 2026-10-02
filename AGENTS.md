@@ -2322,6 +2322,17 @@ deployed/getestet.
     beurteilt. Meldung über `ReportInstalledGlobalHook` unter `AntiCodeInjection` (schaltbar, nicht mehr
     `AntiCheatTamper`), einmal pro Slot. Läuft auch in `monitor`. Grenze: ein Hook, der vor der nächsten
     Sekunde wieder zurückgesetzt wird, und `MachoHookNative` unterhalb von Lua bleiben unsichtbar.
+  - **Die Wächter laufen nur, solange ihr Schalter an ist (Stand 2026-10-02).** `shared.lua` fragt alle
+    2 s `exports.Wails:InstalledGuardState()` ab (drei Booleans aus `trustedIsEnabledBody`:
+    `AntiCodeInjection`, `AntiThreadInjection`, `AntiExecutorApi`) und überspringt für einen
+    ausgeschalteten Schalter Stack-Walk, Slot-Wächter und Executor-Scan. Das ändert kein Ergebnis, weil
+    Wails jede Meldung eines ausgeschalteten Schalters ohnehin ablehnt. Startwert ist „an“, und nur eine
+    wohlgeformte Antwort schaltet ab (fail-safe). Ein Wächter, der eingeschaltet wird, greift bis zu 2 s
+    später; der Slot-Wächter beurteilt dann auch einen Hook, der in der Aus-Phase gesetzt wurde (`known`
+    bleibt stehen). **Ausgenommen**, weil sie unabhängig vom Schalter wirken: die Herkunftsprüfung in
+    `observe()` (verworfene Witnesses) und die Event-Intent-Prüfung `managedCallerInfo`. Der
+    Thread-Wächter läuft, solange `AntiThreadInjection` **oder** `AntiExecutorApi` an ist (er liefert die
+    `env`-Funde). Test: `test-shared-installer.mjs` (Guard-Switch-Vektor, echte Lua-VM).
 - **`AntiSlowNoClip` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, aus; nie auf einem
   FXServer gelaufen).** Die Rate-Lanes (`NoClip` horizontal ab 12 m/s, vertikal ab 8 m/s,
   `AntiReplicatedFastRun` ab 9,5 m/s) sehen langsames Noclip nicht. Diese Lane urteilt im

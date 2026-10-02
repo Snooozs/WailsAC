@@ -1672,28 +1672,35 @@ function isIgnoredEvent(eventName) {
         }
       }
     }
+    // The declared sources are final once the manifest is read above; their search strings are
+    // built once here instead of on every stack line of every caller check.
+    const externalSourceMarkers = Array.from(declaredExternalClientSources, (sourcePath) => ({
+      file: sourcePath, at: `@${sourcePath.slice(1)}`, slash: `/${sourcePath.slice(1)}`,
+    }));
+    const externalPrefixMarkers = declaredExternalClientPrefixes.map((prefix) => ({
+      at: `@${prefix.slice(1)}`, slash: `/${prefix.slice(1)}`,
+    }));
+    const ownResourceMarkers = [`@${currentResourceName}/`, `/${currentResourceName}/`];
     function managedCallerInfo() {
       if (!currentResourceName) return null;
       let stack = "";
       try { stack = String(new trustedError().stack || ""); } catch (_) { return null; }
       const normalized = stack.replaceAll("\\", "/");
       for (const line of normalized.split("\n")) {
-        for (const sourcePath of declaredExternalClientSources) {
-          const externalPath = sourcePath.slice(1);
-          if (!line.includes(`@${externalPath}`) && !line.includes(`/${externalPath}`)) continue;
+        for (const marker of externalSourceMarkers) {
+          if (!line.includes(marker.at) && !line.includes(marker.slash)) continue;
           const location = line.match(/:(\d+):(\d+)\)?\s*$/);
           const sourceLine = location && Number(location[1]);
           if (Number.isSafeInteger(sourceLine) && sourceLine >= 1 && sourceLine <= 10_000_000) {
-            return { file: sourcePath, line: sourceLine };
+            return { file: marker.file, line: sourceLine };
           }
         }
-        for (const prefix of declaredExternalClientPrefixes) {
-          const externalPrefix = prefix.slice(1);
-          if (!line.includes(`@${externalPrefix}`) && !line.includes(`/${externalPrefix}`)) continue;
+        for (const marker of externalPrefixMarkers) {
+          if (!line.includes(marker.at) && !line.includes(marker.slash)) continue;
           const location = line.match(/:(\d+):(\d+)\)?\s*$/);
           const sourceLine = location && Number(location[1]);
           if (Number.isSafeInteger(sourceLine) && sourceLine >= 1 && sourceLine <= 10_000_000) {
-            const markerIndex = Math.max(line.indexOf(`@${externalPrefix}`), line.indexOf(`/${externalPrefix}`));
+            const markerIndex = Math.max(line.indexOf(marker.at), line.indexOf(marker.slash));
             const locationStart = line.lastIndexOf(`:${location[1]}:${location[2]}`);
             const externalFile = line.slice(markerIndex, locationStart).replace(/^\//, "@");
             if (/\.(?:js|mjs|cjs)$/i.test(externalFile)) {
@@ -1701,8 +1708,7 @@ function isIgnoredEvent(eventName) {
             }
           }
         }
-        const markers = [`@${currentResourceName}/`, `/${currentResourceName}/`];
-        for (const marker of markers) {
+        for (const marker of ownResourceMarkers) {
           const markerIndex = line.indexOf(marker);
           if (markerIndex === -1) continue;
           const location = line.match(/:(\d+):(\d+)\)?\s*$/);

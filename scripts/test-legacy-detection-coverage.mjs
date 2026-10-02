@@ -852,7 +852,10 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
     assert.ok(slotWatchBlock.includes(slot), `slot watch must cover ${slot}`);
   }
   assert.match(slotWatchBlock, /for nativeName in pairs\(injectionGuardNatives\) do/);
-  assert.match(sharedLua, /tick % 5 == 0 then executorGuard\.scan\(executorGuard\.resourceGlobals, 'global'\) end\s*slotWatch\.check\(\)/);
+  assert.match(sharedLua, /if tick % 5 == 0 and installedGuardSwitches\.executorApi then\s*executorGuard\.scan\(executorGuard\.resourceGlobals, 'global'\)\s*end\s*slotWatch\.check\(\)/);
+  // Fail-safe: the guards start on, and only a well-formed answer from Wails turns one off.
+  assert.match(sharedLua, /local installedGuardSwitches = \{ codeInjection = true, threadInjection = true, executorApi = true \}/);
+  assert.match(client, /registerInstalledActionExport, 'InstalledGuardState', function\(\)\s*return trustedIsEnabledBody\('AntiCodeInjection'\) == true,\s*trustedIsEnabledBody\('AntiThreadInjection'\) == true,\s*trustedIsEnabledBody\('AntiExecutorApi'\) == true/);
   assert.match(sharedLua, /originalCitizenWrappedApi\.SetTimeout = executorGuard\.citizenSetTimeout/);
   // Never CreateThreadNow: the Cfx scheduler dispatches every event through it.
   assert.doesNotMatch(sharedLua, /executorGuard\.wrap\('CreateThreadNow'/);

@@ -1358,6 +1358,68 @@ assert.deepEqual(slotWatchResults[0].split(";"), [
   "reportedOnce=clean",
 ], "slot watch: own wrappers pass, injected and forged replacements are reported once per slot");
 
+// Guard switches: shared.lua polls InstalledGuardState from Wails on odd loop ticks and skips the
+// stack walks, the slot reads and the executor scan for a switch that is off. Before the first
+// answer, and when an answer is malformed, everything runs. A hook installed while the switch was off
+// is judged on the first slot check after it comes on.
+const guardSwitchResults = runLuaVector(`${provenanceSetup("managed_resource")}
+  local threads = {}
+  function CreateThread(callback) threads[#threads + 1] = callback deferredThread = callback end
+  WAIT_BUDGET = math.huge
+  function Wait() WAIT_BUDGET = WAIT_BUDGET - 1 if WAIT_BUDGET < 0 then error('stop-thread') end end
+  function GetEntityHealth() return 150 end
+  GUARD = { false, false, false }
+  function exports.Wails:InstalledGuardState() return GUARD[1], GUARD[2], GUARD[3] end
+  function exports.Wails:ReportInstalledGlobalHook(slotName, finding)
+    REPORTS[#REPORTS + 1] = slotName .. '/' .. tostring(finding)
+    return true
+  end
+  ${sharedLua}
+  local alive = threads[#threads]
+  ${provenanceReady}
+  local function tick(label)
+    local before = #REPORTS
+    WAIT_BUDGET = 1
+    pcall(alive)
+    WAIT_BUDGET = math.huge
+    local found = {}
+    for index = before + 1, #REPORTS do found[#found + 1] = REPORTS[index] end
+    return label .. '=' .. (#found == 0 and 'clean' or table.concat(found, ','))
+  end
+  local results = {
+    run('beforePoll', 'CreateVehicle()', '?['),
+    tick('pollOff'),
+    run('offSpawn', 'CreateVehicle()', '?['),
+    run('offInvokeNative', 'Citizen.InvokeNative(0xAF35D0D2583051B0)', '?['),
+    run('offThread', 'CreateThread(function() end)', '?['),
+    run('offHook', 'GetEntityHealth = function() return 200 end', '?['),
+    tick('offTick'),
+  }
+  GUARD = { true, true, true }
+  results[#results + 1] = tick('pollOn')
+  results[#results + 1] = run('onSpawn', 'CreateVehicle()', '?[')
+  results[#results + 1] = run('onThread', 'CreateThread(function() end)', '?[')
+  GUARD = { 'yes', nil, false }
+  tick('quiet')
+  results[#results + 1] = tick('malformedPoll')
+  results[#results + 1] = run('malformedKeepsOn', 'CreateVehicle()', '?[')
+  return table.concat(results, ';')
+`, 1);
+assert.deepEqual(guardSwitchResults[0].split(";"), [
+  "beforePoll=CreateVehicle/injected",
+  "pollOff=clean",
+  "offSpawn=clean",
+  "offInvokeNative=clean",
+  "offThread=clean",
+  "offHook=clean",
+  "offTick=clean",
+  "pollOn=GetEntityHealth/injected",
+  "onSpawn=CreateVehicle/injected",
+  "onThread=CreateThread/injected",
+  "malformedPoll=clean",
+  "malformedKeepsOn=CreateVehicle/injected",
+], "guard switches: off skips the walks and the slot check, on catches a hook installed while off, a malformed answer changes nothing");
+
 // AntiCodeInjection tripwire: a spawn/kill native (or its hash through Citizen.InvokeNative) called
 // from a chunk that is none of the resource's own files - what MachoInjectResource produces - is
 // reported to Wails; the resource's own files never are, and return values pass through untouched.
