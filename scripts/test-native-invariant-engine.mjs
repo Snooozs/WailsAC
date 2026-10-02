@@ -44,7 +44,24 @@ assert.match(client, /connectionGeneration = connectionGeneration/);
 assert.match(client, /policyRevision = detectionConfigRevision/);
 assert.match(client, /for ruleIndex = 1, #rules do\s*\n\s*local rule = rules\[ruleIndex\]/);
 assert.doesNotMatch(client, /local nextRule = 1|nextRule = nextRule % #rules/);
-assert.match(client, /waitForGameplayDetection\('nativeInvariant', Trusted\.math\.random\(1900, 2100\)\)/);
+// ~5s after admission (owner call 2026-10-02), 1s before it - the luaMenu rule for slow workers, so a
+// join does not wait on this worker's first cycle.
+assert.match(client, /waitForGameplayDetection\(\s*'nativeInvariant',\s*trustedSessionState\.sessionAdmittedAt == 0 and 1000 or Trusted\.math\.random\(4900, 5100\)\s*\)/);
+// Every rule must stay reachable at the worker's slowest steady poll: `confirmations` samples need
+// (confirmations - 1) intervals, and a window shorter than that resets before the last one lands.
+{
+  const poll = /waitForGameplayDetection\(\s*'nativeInvariant',[\s\S]{0,120}?Trusted\.math\.random\((\d+), (\d+)\)/.exec(client);
+  assert.ok(poll, "nativeInvariant's poll must stay greppable");
+  const slowest = Number(poll[2]);
+  const catalog = client.match(/-- Native invariant engine[\s\S]*?-- Legacy gameplay detection suite/)?.[0] ?? "";
+  const rules = [...catalog.matchAll(/confirmations = (\d+), windowMs = (\d+)/g)];
+  assert.ok(rules.length >= 10, "the invariant rule catalog must stay greppable");
+  for (const [, confirmations, windowMs] of rules) {
+    const needed = (Number(confirmations) - 1) * slowest;
+    assert.ok(Number(windowMs) > needed,
+      `a ${windowMs}ms window cannot hold ${confirmations} samples ${slowest}ms apart (${needed}ms)`);
+  }
+}
 assert.match(client, /nativeInvariant = \{ pulse = 0, committed = 0 \}/);
 assert.match(client, /catalogNative\('IsPedArmed', '\(ped,7\)', 'boolean'/);
 assert.match(client, /catalogNative\('GetSelectedPedWeapon', '\(ped\)', 'hash'/);

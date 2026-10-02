@@ -11246,7 +11246,7 @@ assert.match(
 assert.match(client, /if trustedSessionState\.sessionAdmittedAt ~= 0 and enabled\('AntiLuaMenu'\) then/);
 assert.match(
   client,
-  /waitForGameplayDetection\('executorSampler', Trusted\.math\.random\(1900, 2100\)\)[\s\S]*local active = trustedSessionState\.legacyDetectionPolicy\.NoCarKill == true[\s\S]*commitGameplayDetection\('executorSampler', true\)[\s\S]*if not active then Trusted\.Citizen\.Wait\(9000\) end/,
+  /waitForGameplayDetection\(\s*'executorSampler',\s*trustedSessionState\.sessionAdmittedAt == 0 and 1000 or Trusted\.math\.random\(4900, 5100\)\s*\)[\s\S]*local active = trustedSessionState\.legacyDetectionPolicy\.NoCarKill == true[\s\S]*commitGameplayDetection\('executorSampler', true\)[\s\S]*if not active then Trusted\.Citizen\.Wait\(9000\) end/,
   "the executor sampler must decide policy only after its trusted boundary and idle after commit",
 );
 // The E1-E6 executor cursor-warp family was removed entirely (2026-08-31, owner decision), so its
@@ -17713,7 +17713,7 @@ assert.doesNotMatch(configurationPage, /LegacyDetectionSuite/);
 assert.doesNotMatch(configurationSectionsBlock, /IgnoredExecutionPatterns/);
 assert.doesNotMatch(legacyPolicyTypes, /LegacyDetectionSuite/);
 assert.match(client, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
-assert.match(client, /waitForGameplayDetection\('vanity', 2000\)[\s\S]*trustedBanPlayer\('AntiVanity', 'Legacy Citizen\.Bongs executor marker was present'\)/);
+assert.match(client, /waitForGameplayDetection\('vanity', trustedSessionState\.sessionAdmittedAt == 0 and 1000 or 5000\)[\s\S]*trustedBanPlayer\('AntiVanity', 'Legacy Citizen\.Bongs executor marker was present'\)/);
 assert.doesNotMatch(client, /enabled\('AntiVanity'\)/);
 assert.match(server, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
 assert.doesNotMatch(client, /clean\.AntiVanity\s*=/);

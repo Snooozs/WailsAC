@@ -11,7 +11,9 @@ const server = fs.readFileSync(path.join(root, "Wails", "stuff", "server", "serv
 
 // Sampling is deliberately bounded, not frame-wide. This frustrates a fixed restore cadence while
 // keeping the established confirmation windows and ignore conditions unchanged.
-assert.match(client, /waitForGameplayDetection\('nativeInvariant', Trusted\.math\.random\(1900, 2100\)\)/);
+// ~5s after admission (owner call 2026-10-02), 1s before it - the luaMenu rule for slow workers, so a
+// join does not wait on this worker's first cycle.
+assert.match(client, /waitForGameplayDetection\(\s*'nativeInvariant',\s*trustedSessionState\.sessionAdmittedAt == 0 and 1000 or Trusted\.math\.random\(4900, 5100\)\s*\)/);
 // Both NoClip workers used to fall back to a 100ms poll until clientFullyInitialized flipped -
 // 10x and 20x their steady-state rate, for the whole ~20s a join needs to reach the heartbeat-ready
 // milestone, and in a window where the policy snapshot has not arrived so the body cannot act

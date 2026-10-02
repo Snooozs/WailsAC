@@ -1313,7 +1313,8 @@ assert.deepEqual(monitorTriggerResults, [
 
 // Global slot watch: a watched slot replaced after load is judged by the replacing function's own
 // chunk. The resource's own wrapper passes, injected and forged replacements are reported, and a
-// native (C) replacement carries no chunk and is not judged. Runs the shipped one-second loop once.
+// native (C) replacement carries no chunk and is not judged. Runs the shipped one-second loop from its
+// start through tick 2, the one tick of five the slot watch runs on (every 5s since 2026-10-02).
 const slotWatchResults = runLuaVector(`${provenanceSetup("managed_resource")}
   local threads = {}
   function CreateThread(callback) threads[#threads + 1] = callback deferredThread = callback end
@@ -1332,7 +1333,7 @@ const slotWatchResults = runLuaVector(`${provenanceSetup("managed_resource")}
   local function tick(label, code, chunk)
     local before = #REPORTS
     if code then load(code, chunk)() end
-    WAIT_BUDGET = 1
+    WAIT_BUDGET = 2
     pcall(alive)
     WAIT_BUDGET = math.huge
     local found = {}
@@ -1362,10 +1363,11 @@ assert.deepEqual(slotWatchResults[0].split(";"), [
   "reportedOnce=clean",
 ], "slot watch: own wrappers pass, injected and forged replacements are reported once per slot");
 
-// Guard switches: shared.lua polls InstalledGuardState from Wails on odd loop ticks and skips the
-// stack walks, the slot reads and the executor scan for a switch that is off. Before the first
-// answer, and when an answer is malformed, everything runs. A hook installed while the switch was off
-// is judged on the first slot check after it comes on.
+// Guard switches: shared.lua polls InstalledGuardState from Wails on tick 1 of every five and runs
+// the slot check on tick 2 (both every 5s since 2026-10-02), and skips the stack walks, the slot reads
+// and the executor scan for a switch that is off. Before the first answer, and when an answer is
+// malformed, everything runs. A hook installed while the switch was off is judged on the first slot
+// check after it comes on. Each step below runs the loop from its start through tick 2.
 const guardSwitchResults = runLuaVector(`${provenanceSetup("managed_resource")}
   local threads = {}
   function CreateThread(callback) threads[#threads + 1] = callback deferredThread = callback end
@@ -1383,7 +1385,7 @@ const guardSwitchResults = runLuaVector(`${provenanceSetup("managed_resource")}
   ${provenanceReady}
   local function tick(label)
     local before = #REPORTS
-    WAIT_BUDGET = 1
+    WAIT_BUDGET = 2
     pcall(alive)
     WAIT_BUDGET = math.huge
     local found = {}

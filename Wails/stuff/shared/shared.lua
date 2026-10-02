@@ -2504,7 +2504,7 @@ if not isServer then
     -- resource declares is legitimate, one from injected or forged code is not. A native (C)
     -- replacement carries no chunk and is not judged. One table, one local (200-local budget).
     -- Each target is read with two rawgets in the loop itself (library, member) instead of through a
-    -- closure per slot: about 340 slots per resource per second.
+    -- closure per slot: about 340 slots per resource per pass, one pass every 5s.
     local slotWatch = { targets = {}, reported = {} }
     function slotWatch.add(name, libraryName, key)
         local container = libraryName and originalRawget(_G, libraryName) or _G
@@ -2629,7 +2629,10 @@ if not isServer then
                 if tick % 5 == 0 and installedGuardSwitches.executorApi then
                     executorGuard.scan(executorGuard.resourceGlobals, 'global')
                 end
-                slotWatch.check()
+                -- Every 5s (owner call 2026-10-02 under Rule 2, was every second), on its own tick of
+                -- the five. A slot swapped and restored inside 5s is not seen; `known` keeps the
+                -- last judged value, so a swap that stays is judged on the next pass.
+                if tick % 5 == 2 then slotWatch.check() end
             end
         end)
     end

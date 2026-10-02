@@ -899,6 +899,8 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   (8,5–11,5 s) hielt damit jeden Join ~10 s fest. Vor der Admission zykelt `luaMenu` deshalb jede Sekunde
   **ohne** Prüfung (Gameplay-Urteile zählen vorher ohnehin nicht), danach unverändert — so bleibt der
   2-in-25-s-Abstand von `confirm()` erhalten. Ein neuer langsamer Gameplay-Worker braucht dieselbe Behandlung.
+  Seit 2026-10-02 auch `vanity`, `nativeInvariant` und `executorSampler` (danach ~5 s): 1 s bis zur
+  Admission, ihre Prüfungen laufen dabei weiter (sie sind billig bzw. reine Telemetrie).
 - **Maximale Reinladezeit in der Solo-Session: 180 s (Owner-Vorgabe 2026-09-30; 30 s → 150 s am
   2026-08-29 → 180 s).** `TRANSPORT_INIT_TIMEOUT_MS` (Bootstrap-Fenster bis `ready`) und
   `HEARTBEAT_FIRST_MISS_GRACE_MS` (Zeit im strikten Solo-Bucket bis zum ersten Heartbeat) sind beide
@@ -2314,14 +2316,16 @@ deployed/getestet.
     die FiveM-Event-/Thread-/NUI-Globals, jedes Funktionsmitglied von `Citizen`, `debug`, `string`,
     `table`, `math`, `coroutine`, `os`, `io`, `utf8`, `json`, `msgpack`, alle bewachten Natives und die
     Getter, die Menüs fälschen (Waffe, Health, Coords, Kamera…; per `rawset` in `_G` gepinnt, weil Natives
-    sonst lazy über die Metatable kommen). Die bestehende Sekunden-Schleife vergleicht sie; ändert sich ein
+    sonst lazy über die Metatable kommen). Die bestehende Sekunden-Schleife vergleicht sie auf jedem fünften
+    Tick (alle 5 s seit 2026-10-02, Owner-Freigabe nach Regel Nr. 2; vorher jede Sekunde); ändert sich ein
     Slot, beurteilt `provenance.judgeFunction` die **ersetzende Funktion** über ihren eigenen Chunk wie
     einen Stack-Frame (`foreign`/`forged-file`/`forged-line`/`forged-function`). Ein Wrapper aus einer
     deklarierten Datei der Resource oder einer eingebundenen Resource (ox_lib ersetzt `require`) ist
     legitim; eine native Ersatzfunktion (`print = Citizen.Trace`) hat keinen Chunk und wird nicht
     beurteilt. Meldung über `ReportInstalledGlobalHook` unter `AntiCodeInjection` (schaltbar, nicht mehr
     `AntiCheatTamper`), einmal pro Slot. Läuft auch in `monitor`. Grenze: ein Hook, der vor der nächsten
-    Sekunde wieder zurückgesetzt wird, und `MachoHookNative` unterhalb von Lua bleiben unsichtbar.
+    Prüfung (bis zu 5 s) wieder zurückgesetzt wird, und `MachoHookNative` unterhalb von Lua bleiben
+    unsichtbar.
   - **Die Wächter laufen nur, solange ihr Schalter an ist (Stand 2026-10-02).** `shared.lua` fragt alle
     5 s (bis 2026-10-02 alle 2 s) `exports.Wails:InstalledGuardState()` ab (drei Booleans aus `trustedIsEnabledBody`:
     `AntiCodeInjection`, `AntiThreadInjection`, `AntiExecutorApi`) und überspringt für einen
@@ -3220,9 +3224,12 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      Schwelle, Prüftakt und Bestätigungen). `HEARTBEAT_SEND_INTERVAL_MS`
      in `server.lua` bleibt bewusst 2000: dort ist er nur der Divisor des Zählerbudgets, und ein
      langsamerer Client bleibt immer darin. Ein manipulierter Slot oder eine Closure-Zelle wird jetzt
-     nach bis zu 5s statt 2s erkannt. **Nicht** umgestellt (Regel Nr. 2, Detection-Takte):
-     `vanity` (2s), `nativeInvariant`/`executorSampler` (1,9–2,1s) und die Leerlauf-Takte von
-     `freeCam`/`internalCheat`.
+     nach bis zu 5s statt 2s erkannt. Nach Owner-Freigabe nach Regel Nr. 2 (2026-10-02) ebenfalls auf
+     ~5s: die Detection-Worker `vanity`, `nativeInvariant` und `executorSampler` (1s bis zur Admission,
+     siehe Admission-Handshake) und der `shared.lua`-Slot-Wächter. `nativeInvariant`s engste Regel
+     (`armed-selected-weapon-implication`) ging dafür von 8s auf 12s Fenster; der Test pinnt Fenster >
+     (Bestätigungen − 1) × langsamster Takt für jede Regel. Unverändert: die Leerlauf-Takte von
+     `freeCam`/`internalCheat` (2s, nur solange die Detection aus ist).
    - **Kleine Ticks statt Teiltakt-Bursts (Owner-Vorgabe 2026-10-02: „durchgehend kleine Checks, bis
      alles durch ist").** Der Integritäts-Watchdog tickt 16× pro Periode (625 ms), der Native-Exec-
      Watchdog 8× (1250 ms); die Tick-Zahl ist `WINDOW_STEPS × Fenster pro Periode`, nie ein Literal.

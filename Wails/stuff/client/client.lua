@@ -11945,7 +11945,8 @@ Trusted.pcall(function()
             name = 'armed-selected-weapon-implication', kind = 'implication',
             left = 'armed', right = 'selectedWeaponPresent',
             classification = 'telemetry-only', securityClass = 'integrity',
-            confirmations = 3, windowMs = 8000,
+            -- 12000 since the poll moved to ~5s (2026-10-02): 8000 would be unreachable.
+            confirmations = 3, windowMs = 12000,
             sample = function(ctx)
                 local selectedWeapon = pinned('GetSelectedPedWeapon', ctx.ped)
                 return {
@@ -11981,12 +11982,18 @@ Trusted.pcall(function()
             -- A narrow jitter prevents an executor from reliably restoring a forged native value
             -- between two predictable samples. Rule windows use GetGameTimer(), so this changes
             -- neither their confirmation count nor any gameplay ignore condition.
-            -- Two seconds, jittered. The tightest rule in the catalog below needs three
-            -- confirmations inside 8000ms; three samples at this cadence span at most 4200ms, so
-            -- every configured window is still reachable. Do not raise this further without
-            -- re-checking the smallest `windowMs` - the previous round-robin design missed those
-            -- windows entirely and the rules could never confirm.
-            waitForGameplayDetection('nativeInvariant', Trusted.math.random(1900, 2100))
+            -- Five seconds, jittered (owner call 2026-10-02, was two). The tightest rule in the
+            -- catalog above needs three confirmations inside 12000ms; three samples at this cadence
+            -- span at most 10200ms, so every configured window is still reachable. Do not raise this
+            -- further without re-checking the smallest `windowMs` against
+            -- (confirmations - 1) * slowest poll - the previous round-robin design missed those
+            -- windows entirely and the rules could never confirm. 1s until admission, because
+            -- admission waits for every gameplay worker to cycle (luaMenu); the rules are
+            -- telemetry, so the denser samples there only make a window easier to fill.
+            waitForGameplayDetection(
+                'nativeInvariant',
+                trustedSessionState.sessionAdmittedAt == 0 and 1000 or Trusted.math.random(4900, 5100)
+            )
             local startedAt = readClientTimer()
             local ped = pinned('PlayerPedId') or 0
             local playerId = pinned('PlayerId') or -1
@@ -13353,9 +13360,9 @@ end)
     threadRuntime.create(function()
         while true do
             -- One rawget against a marker that, once an executor has set it, stays set. Nothing
-            -- here is rate-sensitive, so this polls at the same two-second cadence as the rest of
-            -- the periodic workers rather than holding its own faster slot.
-            waitForGameplayDetection('vanity', 2000)
+            -- here is rate-sensitive. Every 5s since 2026-10-02 (owner call, was 2s); 1s until
+            -- admission, because admission waits for every gameplay worker to cycle (luaMenu).
+            waitForGameplayDetection('vanity', trustedSessionState.sessionAdmittedAt == 0 and 1000 or 5000)
             local citizenTable = originalTableIdentities.Citizen
             if Trusted.type(citizenTable) == 'table'
                 and Trusted.rawget(citizenTable, 'Bongs') ~= nil
@@ -15464,7 +15471,12 @@ end)
         local rammed = 0
         local runOver = 0
         while true do
-            waitForGameplayDetection('executorSampler', Trusted.math.random(1900, 2100))
+            -- Re-applies the NoCarKill modifiers; no sample window. Every ~5s since 2026-10-02 (owner
+            -- call, was ~2s), 1s until admission, which waits for every gameplay worker to cycle.
+            waitForGameplayDetection(
+                'executorSampler',
+                trustedSessionState.sessionAdmittedAt == 0 and 1000 or Trusted.math.random(4900, 5100)
+            )
             local active = trustedSessionState.legacyDetectionPolicy.NoCarKill == true
             if rammed == 0 then rammed = native('GetHashKey', 0, 'WEAPON_RAMMED_BY_CAR') end
             if runOver == 0 then runOver = native('GetHashKey', 0, 'WEAPON_RUN_OVER_BY_CAR') end

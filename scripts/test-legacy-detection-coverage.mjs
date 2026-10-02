@@ -865,7 +865,10 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
     assert.ok(slotWatchBlock.includes(slot), `slot watch must cover ${slot}`);
   }
   assert.match(slotWatchBlock, /for nativeName in pairs\(injectionGuardNatives\) do/);
-  assert.match(sharedLua, /if tick % 5 == 0 and installedGuardSwitches\.executorApi then\s*executorGuard\.scan\(executorGuard\.resourceGlobals, 'global'\)\s*end\s*slotWatch\.check\(\)/);
+  // Every 5s since 2026-10-02 (owner call under Rule 2), on its own tick of the five, apart from the
+  // executor scan (tick % 5 == 0) and the guard-switch poll (tick % 5 == 1).
+  assert.match(sharedLua, /if tick % 5 == 0 and installedGuardSwitches\.executorApi then\s*executorGuard\.scan\(executorGuard\.resourceGlobals, 'global'\)\s*end(?:\s*--[^\n]*)*\s*if tick % 5 == 2 then slotWatch\.check\(\) end/);
+  assert.match(sharedLua, /if tick % 5 == 1 and wailsRuntimeExportsReady then/);
   // Fail-safe: the guards start on, and only a well-formed answer from Wails turns one off.
   assert.match(sharedLua, /local installedGuardSwitches = \{ codeInjection = true, threadInjection = true, executorApi = true \}/);
   assert.match(client, /registerInstalledActionExport, 'InstalledGuardState', function\(\)\s*return trustedIsEnabledBody\('AntiCodeInjection'\) == true,\s*trustedIsEnabledBody\('AntiThreadInjection'\) == true,\s*trustedIsEnabledBody\('AntiExecutorApi'\) == true/);
