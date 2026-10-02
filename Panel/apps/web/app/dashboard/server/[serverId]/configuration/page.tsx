@@ -63,6 +63,7 @@ import {
   BETA_DETECTION_TYPES,
   DEFAULT_LEGACY_DETECTION_POLICY,
   DEFAULT_LICENSE_CONFIGURATION,
+  NEW_LICENSE_CONFIGURATION,
   disableLegacyDetectionsWithEmptyLists,
   LEGACY_LIST_REQUIREMENTS,
   type LegacyDetectionPolicy,
@@ -186,7 +187,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
       "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation",
-      "AntiFrameworkSpawnAbuse", "AntiNoClipDescent", "AntiSlowNoClip", "AntiBlinkTeleport", "AntiReplicatedFastRun",
+      "AntiFrameworkSpawnAbuse", "AntiSlowNoClip", "AntiBlinkTeleport", "AntiReplicatedFastRun",
       "AntiReplicatedInvisible", "AntiAttachToPlayer",
     ],
   },
@@ -459,7 +460,7 @@ const UNVERIFIED_DETECTIONS = new Set<string>([
   "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
   "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
   "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiStateBagCrash",
-  "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse", "AntiNoClipDescent",
+  "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
   "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiFreeCamInput", "AntiFreeCamLookAway",
@@ -548,9 +549,6 @@ function optionDescription(key: string) {
   }
   if (key === "AntiFrameworkSpawnAbuse") {
     return "Detects abuse of the ESX and QBCore vehicle spawn callbacks to drop vehicles on other players from far away.";
-  }
-  if (key === "AntiNoClipDescent") {
-    return "Detects noclip flying downwards: three descents in a row without the fall speed gravity would produce.";
   }
   if (key === "AntiSlowNoClip") {
     return "Detects slow noclip on the server: a frozen or collision-less ped that keeps moving on two consecutive one-second samples. Scripts that freeze the player and move them by coordinates must be instrumented.";
@@ -1024,7 +1022,7 @@ export default function ConfigurationPage() {
   const resetToDefaults = () => {
     setDraft({
       licenseId: params.serverId,
-      values: { ...DEFAULT_LICENSE_CONFIGURATION },
+      values: { ...NEW_LICENSE_CONFIGURATION },
     });
     setSettingsDraft({
       ...SETTINGS_DEFAULTS,

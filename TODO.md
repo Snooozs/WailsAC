@@ -323,9 +323,8 @@
       weglaufen, zünden -> kein Report; Sticky an ein fahrendes Auto -> dokumentierte Grenze, prüfen wie
       oft das im Alltag passiert; Heist-Scripts mit `AddExplosion` -> kein Report. (3)
       `AntiFrameworkSpawnAbuse`: ESX- und QB-Garagen, Job-Fahrzeuge in der Ferne -> kein Ban; Menü
-      „Spawn On Players (Server)“ auf nicht instrumentiertem Framework -> Ban. (4) `AntiNoClipDescent`:
-      Fallschirm, Sturz vom Dach, Heli-Absprung, Wasser, Treppen herunterrollen -> kein Ban; Menü-Noclip
-      nach unten -> Ban. (5) Mit `AntiCodeInjection` an: ESX/QB-Loadout bekommt weiterhin Freigaben.
+      „Spawn On Players (Server)“ auf nicht instrumentiertem Framework -> Ban. (4) entfällt, `AntiNoClipDescent`
+      wurde am 2026-10-02 entfernt. (5) Mit `AntiCodeInjection` an: ESX/QB-Loadout bekommt weiterhin Freigaben.
 - [ ] **Macho-Lanes Runde 4 live verifizieren (Stand 2026-09-27).** Alle Schalter aus.
       (1) `AntiBlinkTeleport`: Resmon mit an/aus (250-ms-Takt); Haus/Shell rein und sofort wieder raus
       mit einem nicht instrumentierten (escrowed) Housing-Script -> wie oft ein Strike entsteht;

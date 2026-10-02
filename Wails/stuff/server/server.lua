@@ -20400,11 +20400,10 @@ end)
                         -- health-telemetry-divergence check below; it does not otherwise
                         -- participate in this block's existing Teleport/SpeedHack/NoClip candidates.
                         local healthTelemetryActive = activeFor(src, 'AntiInfiniteRefill', now)
-                        local descentNoClipActive = activeFor(src, 'AntiNoClipDescent', now)
                         local slowNoClipActive = activeFor(src, 'AntiSlowNoClip', now)
                         if sampleMovement
                             and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive
-                                or descentNoClipActive or slowNoClipActive
+                                or slowNoClipActive
                                 or activeFor(src, 'AntiReplicatedFastRun', now)
                                 or activeFor(src, 'AntiNativeHookSpoof', now))
                         then
@@ -20624,17 +20623,6 @@ end)
                                     and type(current.speed) == 'number'
                                     and distance > 10 and movementRate > 12 and current.speed < 1.5
                                     and math.abs(dz) <= 1.5
-                                -- AntiNoClipDescent. The descent is excluded above because a fall's
-                                -- velocity can lag behind its coordinates. It cannot lag for three
-                                -- samples in a row: gravity has the ped past 1.5m/s within the first
-                                -- one. Only the inconclusive descent is judged here - an observed
-                                -- fall velocity is gravity - and the strike series resets on any
-                                -- sample that is not one, so the three must be consecutive.
-                                local descentNoClipCandidate = descentNoClipActive and noClipStableOnFoot
-                                    and descentVelocityInconclusive
-                                    and type(current.speed) == 'number' and current.speed < 1.5
-                                    and type(previous.speed) == 'number' and math.abs(previous.speed) < 1.5
-                                    and movementRate > 8
                                 -- AntiReplicatedFastRun: the band between a boosted sprint and the
                                 -- 15m/s SpeedHack ceiling, where a sprint-multiplier or move-rate
                                 -- menu runs and a hooked client check sees nothing. Horizontal rate
@@ -20671,7 +20659,7 @@ end)
                                 local slowNoClipCandidate = slowNoClipSignal ~= nil
                                 local movementCandidate = teleportCandidate or speedCandidate
                                     or verticalNoClipCandidate or horizontalNoClipCandidate
-                                    or descentNoClipCandidate or fastRunCandidate or slowNoClipCandidate
+                                    or fastRunCandidate or slowNoClipCandidate
                                 -- Grants are one-shot capabilities for an actual protected action.
                                 -- Do not consume one on a baseline or clean sample before the
                                 -- framework's delayed client teleport has replicated to OneSync.
@@ -20729,14 +20717,6 @@ end)
                                     end
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src]['fast-run'] = nil
-                                end
-                                if not granted and descentNoClipCandidate then
-                                    local confirmed = strikeState(serverMovementStrikes, src, 'noclip-descent', 3, 10000)
-                                    if confirmed then
-                                        ban(src, 'AntiNoClipDescent', ('Server confirmed three consecutive descents without fall velocity (%.2fm/s)'):format(movementRate))
-                                    end
-                                elseif not granted and serverMovementStrikes[src] then
-                                    serverMovementStrikes[src]['noclip-descent'] = nil
                                 end
                                 if not granted and slowNoClipCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'slow-noclip',

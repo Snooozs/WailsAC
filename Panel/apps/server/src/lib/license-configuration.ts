@@ -1,5 +1,6 @@
 import {
   DEFAULT_LICENSE_CONFIGURATION,
+  NEW_LICENSE_CONFIGURATION,
   defaultLegacyDetectionPolicy,
   toLegacyDetectionPolicy,
   RUNTIME_LICENSE_SETTINGS_DEFAULTS,
@@ -9,13 +10,12 @@ import {
 } from "@wails/types";
 
 /**
- * Authoritative configuration written when a license is created. These values intentionally
- * match the defaults shown by the dashboard: stable detections start enabled, beta detections
- * start disabled. Returning a fresh object prevents callers from accidentally mutating the
- * shared template.
+ * Authoritative configuration written when a license is created: NEW_LICENSE_CONFIGURATION,
+ * not the all-off fallback below that fills missing keys on existing licenses. Returning a fresh
+ * object prevents callers from accidentally mutating the shared template.
  */
 export function defaultLicenseConfiguration(): LicenseConfiguration {
-  return { ...DEFAULT_LICENSE_CONFIGURATION };
+  return { ...NEW_LICENSE_CONFIGURATION };
 }
 
 export function withLicenseConfigurationDefaults(

@@ -48,13 +48,31 @@ describe("license settings", () => {
     }
   });
 
-  it("keeps new detections disabled by default and accepts their explicit toggles", () => {
-    expect(defaultLicenseConfiguration()).toMatchObject({
-      AntiSoloSession: false,
-      AntiVehicleModifications: false,
+  it("starts a new license with everything on except the owner's exclusions and empty-list toggles", () => {
+    const created = defaultLicenseConfiguration();
+    for (const key of ["Invisible", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4"]) {
+      expect(created[key], key).toBe(false);
+    }
+    // A list toggle whose default list is empty would make the resource reject the whole policy.
+    expect(legacyDetectionPolicyCompatibilityIssues(created, defaultLegacyDetectionPolicy())).toEqual([]);
+    for (const key of ["VehicleWhitelist", "PedBlacklist", "PedWhitelist", "ObjectWhitelist", "ParticleWhitelist", "ForcedAnimationBlock"]) {
+      expect(created[key], key).toBe(false);
+    }
+    expect(created).toMatchObject({
+      Teleport: true, NoClip: true, AimBot: true, AntiVehicleHijack: true,
+      WeaponBlacklist: true, VehicleBlacklist: true, ObjectBlacklist: true, ExplosionBlacklist: true,
+    });
+    expect(created).not.toHaveProperty("AntiNoClipDescent");
+  });
+
+  it("never switches a detection on for an existing license that is missing the key", () => {
+    // Existing licenses fill missing keys from the all-off fallback, not from the new-license template.
+    expect(withLicenseConfigurationDefaults({})).toMatchObject({
+      Teleport: false, AntiSoloSession: false, AntiVehicleModifications: false, AntiVehicleHijack: false,
     });
     expect(withLicenseConfigurationDefaults({ AntiSoloSession: true, AntiVehicleModifications: true }))
       .toMatchObject({ AntiSoloSession: true, AntiVehicleModifications: true });
+    expect(withLicenseConfigurationDefaults({ AntiNoClipDescent: true })).not.toHaveProperty("AntiNoClipDescent");
   });
 
   it("removes the three retired vehicle toggles without enabling their replacement", () => {

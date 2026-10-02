@@ -1,3 +1,5 @@
+import { DEFAULT_LEGACY_DETECTION_POLICY, disableLegacyDetectionsWithEmptyLists } from "./legacy-detection-policy.ts";
+
 export type IdentifierType = "STEAM" | "DISCORD" | "LICENSE" | "LICENSE2" | "FIVEM" | "HWID" | "IP" | "XBL" | "LIVE" | "OTHER";
 
 export type Identifier = {
@@ -511,7 +513,6 @@ export const DETECTION_GROUPS = [
       "AntiSelfRevive",
       "AntiRemoteDetonation",
       "AntiFrameworkSpawnAbuse",
-      "AntiNoClipDescent",
       "AntiSlowNoClip",
       "AntiBlinkTeleport",
       "AntiReplicatedFastRun",
@@ -693,7 +694,6 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiSelfRevive: false,
   AntiRemoteDetonation: false,
   AntiFrameworkSpawnAbuse: false,
-  AntiNoClipDescent: false,
   AntiSlowNoClip: false,
   AntiBlinkTeleport: false,
   AntiReplicatedFastRun: false,
@@ -780,6 +780,28 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   ChatCrashPayload: false,
   StateBagCrashPayload: false,
 });
+
+/** Detections a freshly created license starts without (owner decision 2026-10-02); every other
+ * detection starts enabled. Toggles whose required list is empty by default stay off as well,
+ * because the resource rejects such a policy and keeps protection closed. */
+export const NEW_LICENSE_DISABLED_DETECTIONS: readonly string[] = [
+  "Invisible",
+  "AntiInternalCheatV1",
+  "AntiInternalCheatV3",
+  "AntiInternalCheatV4",
+];
+
+/** Written once when a license is created (redeem, payment) and by the dashboard's reset. It is
+ * never used to fill missing keys: existing licenses fall back to DEFAULT_LICENSE_CONFIGURATION,
+ * which stays all-off, so changing this never switches anything on for a running customer. */
+export const NEW_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Object.freeze(
+  disableLegacyDetectionsWithEmptyLists(
+    Object.fromEntries(
+      Object.keys(DEFAULT_LICENSE_CONFIGURATION).map((key) => [key, !NEW_LICENSE_DISABLED_DETECTIONS.includes(key)]),
+    ),
+    DEFAULT_LEGACY_DETECTION_POLICY,
+  ).configuration as LicenseConfiguration,
+);
 
 /** Non-detection server settings edited from the Configuration tab. These are deliberately
  * separate from LicenseConfiguration: the FiveM client accepts boolean detection toggles only,

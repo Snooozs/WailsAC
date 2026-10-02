@@ -498,6 +498,13 @@ Panel/
   speichert. `apps/server/src/lib/license-configuration.ts` ist die serverseitige Quelle der
   Defaults; Redemption und Payment schreiben sie direkt. Der JSONB-Datenbankdefault dient als
   zusätzliches Sicherheitsnetz für alle weiteren Erstellungswege.
+  **Zwei getrennte Konstanten (Owner-Entscheidung 2026-10-02, nach Regel Nr. 2 inkl. Beta-Lanes
+  bestätigt):** `NEW_LICENSE_CONFIGURATION` (alles an außer `NEW_LICENSE_DISABLED_DETECTIONS` und
+  Listen-Schaltern mit leerer Default-Liste) wird nur beim Anlegen einer Lizenz und vom
+  Dashboard-Reset geschrieben. `DEFAULT_LICENSE_CONFIGURATION` bleibt komplett aus und füllt fehlende
+  Keys bestehender Lizenzen auf. Nie den Fallback auf „an“ drehen: sonst schaltet jeder neue
+  Detection-Key bei allen Bestandskunden still scharf (Regel Nr. 4). Der JSONB-Datenbankdefault
+  bleibt bewusst „alles aus“ (fail-safe, keine Migration).
 - Lokales Setup: `docker compose up -d && npm install && npm run db:migrate && npm run db:seed
   && npm run dev`. Seed erzeugt `dev@wailsac.eu` / `wailsdev123` (isAdmin) + 3 Test-Lizenzen.
 - **Testdaten ohne echten FiveM-Client:** `npm run simulate --workspace=@wails/ingress-api --
@@ -2165,10 +2172,9 @@ deployed/getestet.
     Transporte mit: Koordinaten > 150 m vom Anfragenden, neben einem anderen Spieler -> ein Strike pro
     3-s-Burst, 3 in 60 s -> Ban. Bei instrumentiertem Framework kommen legitime Aufrufe tokenisiert an;
     injizierte werden dort schon von `AntiCodeInjection` gemeldet.
-  - **`AntiNoClipDescent`** (Server, `sampleMovement`): nur der Sinkflug ohne Fallgeschwindigkeit
-    (`descentVelocityInconclusive`, Speed beider Samples < 1,5, Rate > 8 m/s), 3 Samples in Folge
-    (Strike-Reset bei jedem anderen Sample) -> Ban. Eine beobachtete Fallgeschwindigkeit bleibt
-    Schwerkraft; die NoClip-Regel löscht ihre Vertikal-Strikes weiterhin bei jedem Abstieg.
+  - **`AntiNoClipDescent` entfernt (Owner-Entscheidung 2026-10-02).** Schalter, Katalogeintrag und
+    Server-Lane sind raus; ein Sinkflug ohne Fallgeschwindigkeit bannt nie allein.
+    `test-wails-security.mjs` verbietet die Rückkehr der Lane ohne neue Entscheidung.
   - **Waffen-Freigaben aus injiziertem Code:** `shared.lua` markiert `GiveWeaponToPed`/
     `GiveDelayedWeaponToPed` ohne verwalteten Aufrufer (`unmanaged`); `ObserveInstalledAction`
     verwirft sie (seit 2026-09-27 immer, nicht mehr nur bei eingeschaltetem `AntiCodeInjection`).
