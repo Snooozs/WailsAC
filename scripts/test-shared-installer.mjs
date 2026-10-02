@@ -2432,6 +2432,9 @@ const frameworkIgnoreGateResults = runLuaVector(`
       return { short_src = '@ox_lib/imports/callback/forged.lua' }
     end
     local originalDebugGetInfo = stackReader
+    -- No clock: the per-name answer cache (vector below) never fills, so every call still reaches
+    -- the export and the trace stays comparable with the pre-cache helper.
+    local ignoredEventCache, originalGetGameTimer = { entries = {}, count = 0 }, nil
     local exports = { Wails = {} }
     function exports.Wails:IsInstalledEventIgnored(name)
       assert(self == exports.Wails, 'export receiver identity')
@@ -2496,6 +2499,83 @@ const frameworkIgnoreGateResults = runLuaVector(`
   return cases, skipped
 `, 2);
 assert.deepEqual(frameworkIgnoreGateResults, [11520, 1920]);
+
+// isIgnoredEvent caches Wails' per-name answer (2026-10-02): every event a resource receives,
+// triggers or sends used to cost an export call. The cached helper must answer exactly what the
+// uncached one answers for the same configuration, ask at most once per name per 5s window, ask
+// again after the window, a clock wrap or a Wails stop, never cache a failed call, and stay bounded.
+assert.match(ignoredEventHelper, /now - cache\.resetAt >= 5000 or cache\.count >= 1024/);
+assert.match(rpcSource, /stoppedResource == 'Wails' then[\s\S]{0,200}?ignoredEventCache\.entries, ignoredEventCache\.count, ignoredEventCache\.resetAt = \{\}, 0, nil/);
+const ignoredEventCacheResults = runLuaVector(`
+  local clock, exportCalls, configured, failing = 0, 0, {}, false
+  local function originalGetGameTimer() return clock end
+  local originalType, originalStringSub, originalStringLower = type, string.sub, string.lower
+  local originalPcall, originalStringGsub = pcall, string.gsub
+  local trustedOxCallbackProtocol, trustedXlibCallbackProtocol, wailsRuntimeExportsReady = false, false, true
+  local originalDebugGetInfo = nil
+  local ignoredEventCache = { entries = {}, count = 0, resetAt = nil }
+  local exports = { Wails = {} }
+  function exports.Wails:IsInstalledEventIgnored(name)
+    exportCalls = exportCalls + 1
+    if failing then error('export failure', 0) end
+    return configured[name] == true
+  end
+  local originalExports = exports
+  ${rpcValidator}
+  ${ignoredEventTables}
+  ${frameworkIgnoreHelper}
+  ${ignoredEventHelper}
+  local function expected(name) return configured[name] == true end
+
+  -- One export per name inside a window, the same answers as asking every time.
+  configured['policy:ignored'] = true
+  for _ = 1, 50 do
+    assert(isIgnoredEvent('policy:ignored') == true)
+    assert(isIgnoredEvent('policy:protected') == false)
+  end
+  assert(exportCalls == 2, 'one export per name per window, got ' .. exportCalls)
+
+  -- A policy change lands once the window is over, never later.
+  configured['policy:ignored'], configured['policy:protected'] = nil, true
+  clock = 4999
+  assert(isIgnoredEvent('policy:ignored') == true, 'inside the window the cached answer stands')
+  clock = 5000
+  assert(isIgnoredEvent('policy:ignored') == expected('policy:ignored'))
+  assert(isIgnoredEvent('policy:protected') == expected('policy:protected'))
+  assert(exportCalls == 4)
+
+  -- A clock that goes backwards (GetGameTimer wrap) restarts the window instead of freezing it.
+  clock = 10
+  assert(isIgnoredEvent('policy:protected') == true)
+  assert(exportCalls == 5)
+
+  -- A failed call answers false like before and is asked again next time.
+  failing = true
+  assert(isIgnoredEvent('policy:new') == false)
+  assert(isIgnoredEvent('policy:new') == false)
+  assert(exportCalls == 7, 'a failed call must not be cached')
+  failing = false
+  configured['policy:new'] = true
+  assert(isIgnoredEvent('policy:new') == true)
+
+  -- Bounded: injected code picks its own names.
+  for index = 1, 3000 do isIgnoredEvent('flood:' .. index) end
+  assert(ignoredEventCache.count <= 1024, 'cache grew to ' .. ignoredEventCache.count)
+
+  -- Static answers never reach the export or the cache.
+  local before = exportCalls
+  assert(isIgnoredEvent('onClientResourceStart') == true)
+  assert(isIgnoredEvent('__cfx_nui:probe') == true)
+  assert(exportCalls == before)
+
+  -- Not ready: no export, nothing cached.
+  wailsRuntimeExportsReady = false
+  assert(isIgnoredEvent('policy:ready-later') == false)
+  assert(exportCalls == before and ignoredEventCache.entries['policy:ready-later'] == nil)
+  return exportCalls
+`, 1);
+assert.ok(ignoredEventCacheResults[0] > 0);
+console.log("isIgnoredEvent answer cache (real Lua VM): PASS");
 
 const luaFrameworkCallbackProtocolResults = runLuaVector(`
   local sent, bridgeCalls = {}, 0

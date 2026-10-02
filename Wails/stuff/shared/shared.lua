@@ -213,6 +213,9 @@ if isServer then
     end
 end
 local wailsRuntimeStartedOnce = wailsRuntimeExportsReady
+-- Wails' answer to IsInstalledEventIgnored, per event name (see isIgnoredEvent). Declared here so
+-- the Wails stop handler below can drop it.
+local ignoredEventCache = { entries = {}, count = 0, resetAt = nil }
 local function refreshInstalledRuntimeReadiness()
     if isServer or wailsProviderExportsReady and targetRuntimeBootstrapComplete then
         wailsRuntimeExportsReady = true
@@ -264,6 +267,7 @@ if originalType(originalAddEventHandler) == 'function' then
         if stoppedResource == 'Wails' then
             wailsProviderExportsReady = false
             wailsRuntimeExportsReady = false
+            ignoredEventCache.entries, ignoredEventCache.count, ignoredEventCache.resetAt = {}, 0, nil
         end
     end)
 elseif not isServer then
@@ -547,12 +551,29 @@ local function isIgnoredEvent(eventName)
         if originalStringSub(eventName, 1, #prefix) == prefix then return true end
     end
     if not wailsRuntimeExportsReady then return false end
+    -- Every event this resource receives, triggers or sends to the server reaches this line, and it
+    -- used to cost an export call into Wails each time. Wails' answer depends only on this resource
+    -- and the policy's IgnoredEvents, so it is cached per event name. The cache is dropped every 5s
+    -- (a policy change lands within 5s), on Wails stop, and past 1024 names (injected code chooses
+    -- its own names). A failed call is not cached: it keeps answering false and asks again.
+    local cache, now = ignoredEventCache, nil
+    if originalType(originalGetGameTimer) == 'function' then now = originalGetGameTimer() end
+    if originalType(now) ~= 'number' or cache.resetAt == nil or now < cache.resetAt
+        or now - cache.resetAt >= 5000 or cache.count >= 1024
+    then
+        cache.entries, cache.count, cache.resetAt = {}, 0, now
+    end
+    local cached = cache.entries[eventName]
+    if cached ~= nil then return cached end
     local configuredIgnored = false
-    originalPcall(function()
+    local answered = originalPcall(function()
         configuredIgnored = originalExports.Wails:IsInstalledEventIgnored(eventName) == true
     end)
-    if configuredIgnored then return true end
-    return false
+    if answered and originalType(now) == 'number' then
+        cache.entries[eventName] = configuredIgnored
+        cache.count = cache.count + 1
+    end
+    return configuredIgnored
 end
 
 -- Framework callback systems multiplex many business actions over one Cfx event. Bind the
@@ -582,7 +603,7 @@ local clientCallerProvenance = nil
 local clientFunctionProvenance = nil
 -- Set by the injection guard at the end; called by the client TriggerServerEvent wrappers.
 local reportInjectedServerEvent = nil
--- Which of Wails' guard detections are on, polled from Wails every 2s by the guard loop at the
+-- Which of Wails' guard detections are on, polled from Wails every 5s by the guard loop at the
 -- end. The guards below only report; Wails decides. With a switch off every report is refused, so
 -- the stack walks and slot reads behind it are skipped. Starts on, and a failed poll keeps the last
 -- answer: anything Wails cannot answer keeps today's behaviour.
@@ -2506,7 +2527,8 @@ if not isServer then
                 wailsAliveHeartbeat = originalType(originalGetGameTimer) == 'function'
                     and originalGetGameTimer() or 0
                 tick = tick + 1
-                if tick % 2 == 1 and wailsRuntimeExportsReady then
+                -- Every 5s (owner call 2026-10-02, was 2s), one tick after the executor scan.
+                if tick % 5 == 1 and wailsRuntimeExportsReady then
                     local polled, codeInjection, threadInjection, executorApi = originalPcall(function()
                         return originalExports.Wails:InstalledGuardState()
                     end)

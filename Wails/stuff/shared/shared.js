@@ -1216,6 +1216,8 @@ function installRuntimeHooks() {
     }
   }
   let wailsRuntimeStartedOnce = wailsRuntimeExportsReady;
+  // Wails' answer to IsInstalledEventIgnored, per event name (see isIgnoredEvent).
+  const ignoredEventCache = { entries: new Map(), resetAt: null };
   function refreshInstalledRuntimeReadiness() {
     if (isServer || (wailsProviderExportsReady && targetRuntimeBootstrapComplete)) {
       wailsRuntimeExportsReady = true;
@@ -1266,6 +1268,8 @@ function installRuntimeHooks() {
       if (stoppedResource === "Wails") {
         wailsProviderExportsReady = false;
         wailsRuntimeExportsReady = false;
+        ignoredEventCache.entries = new Map();
+        ignoredEventCache.resetAt = null;
       }
     });
   } else if (!isServer) {
@@ -1376,10 +1380,24 @@ function isIgnoredEvent(eventName) {
   if (ignoredEventExact.has(eventName) || isTrustedFrameworkCallbackEvent(eventName)
       || ignoredEventPrefixes.some((prefix) => eventName.startsWith(prefix))) return true;
   if (!wailsRuntimeExportsReady) return false;
+  // Same cache as shared.lua's isIgnoredEvent: the answer depends only on this resource and the
+  // policy's IgnoredEvents. Dropped every 5s, on Wails stop and past 1024 names; a failed call is
+  // not cached.
+  const now = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
+  const cache = ignoredEventCache;
+  if (typeof now !== "number" || cache.resetAt === null || now < cache.resetAt
+      || now - cache.resetAt >= 5000 || cache.entries.size >= 1024) {
+    cache.entries = new Map();
+    cache.resetAt = typeof now === "number" ? now : null;
+  }
+  const cached = cache.entries.get(eventName);
+  if (cached !== undefined) return cached;
   try {
     const wailsExports = globalThis.exports && globalThis.exports.Wails;
-    return Boolean(wailsExports && typeof wailsExports.IsInstalledEventIgnored === "function"
+    const ignored = Boolean(wailsExports && typeof wailsExports.IsInstalledEventIgnored === "function"
       && wailsExports.IsInstalledEventIgnored(eventName) === true);
+    if (typeof now === "number") cache.entries.set(eventName, ignored);
+    return ignored;
   } catch (_) {
     return false;
   }
