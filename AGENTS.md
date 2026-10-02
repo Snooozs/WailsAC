@@ -3217,6 +3217,31 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Wert: gesamte gemessene Client-Zeit 11,8 → 6,0 ms/s, unvirtualisierte Instruktionen 299.720 →
    78.560/s (der Heartbeat-Thread allein 6,9 → 1,4 ms/s), virtualisierte unverändert. Der Harness meldet jeden Heartbeat, der einen
    gelatchten Tamper-Fund trägt (`[server] heartbeat tamper count=…`) — ein Lauf mit Fund ist kein Gewinn.
+   `--profile none` misst mit allen Detections aus, also den Sockel, den jeder Server zahlt.
+   **Unvirtualisierte Instruktionen sind unter Luraph um Größenordnungen billiger** als virtualisierte
+   und JIT-Instruktionen; für resmon zählen vor allem `virt`/`jit`.
+
+   **Gleichwertige Abkürzungen (Stand 2026-10-02, Owner-Freigabe nach Regel Nr. 2: „solange Detections und
+   Selbstschutz nicht schlechter werden“).** Jede liefert exakt dasselbe Ergebnis und dieselben Reparaturen
+   wie der volle Pfad; Takt, Abdeckung und Prüfumfang bleiben gleich:
+   - Config-Witness: Schlüssel und skalare Einträge einer Tabelle werden inline gefaltet (gleicher Digest,
+     gleiche Reihenfolge), nur verschachtelte Tabellen rekursieren. Deshalb sechs statt vier Fold-Stellen
+     im Client (`test-wails-security.mjs` pinnt beide Zahlen und die Digest-Regeln).
+   - Poly1305 (Client **und** Server): ein voller 16-Byte-Block (und r) wird direkt aus vier 32-Bit-Wörtern
+     in die zehn Limbs zerlegt, Float-Arithmetik wie der allgemeine Pfad; `polyBlock` rechnet in Locals
+     und schreibt `h` nicht zurück (der Aufrufer nutzt es nur noch als nächsten Ausgabepuffer).
+   - Ledger-`validateSequence`: läuft nur bis zum höchsten Slot, den ein Schlüssel oder ein Reverse-Eintrag
+     belegt (statt immer 512), eine Vorwärts-Reparatur weiter oben hebt die Grenze an
+     (`test-ledger-sequence.mjs`, Differenz gegen die 512er-Fassung).
+   - Strike-Reset eines Schlüssels, den nichts hält, und Batch-Remove eines Waffenschlüssels, den keine Kopie
+     hält: kein Schreiben, `intact` ist nur die Container-Hälfte. Integritäts-Watchdog: die Extra-Key-Suche
+     im öffentlichen Config-Backing läuft nur, wenn es mehr Einträge als die Baseline hat
+     (`test-detection-state-shortcuts.mjs`, Differenz gegen die vollen Pfade inkl. Manipulation).
+   - `legacyMain`: die beiden Durchläufe nach dem Waffen-Katalog-Walk sind einer (Miss-Streak der
+     gesehenen, Unowned-Sammlung der übrigen Waffen, disjunkter Zustand).
+   Gemessen: alle Detections an 7,19 → 5,91 ms/s (virt 46.717 → 43.717/s, novirt 78.690 → 53.097/s); alle
+   aus 3,65 → 2,93 ms/s. **Was übrig bleibt, ist die Prüfung selbst** (Fences pro Crossing, Watchdog-Sweeps,
+   Sample-Takt der Detections); weniger davon wäre ein schwächerer Schutz, nicht eine Optimierung.
 
    **Hochfrequente Gameplay-Worker bündeln Samples pro Fence-Zyklus (Stand 2026-10-01).** `aimBot`
    (75–135ms beim Zielen), `internalCheat` (100/40ms) und `freeCam` (200–300ms) committen einen

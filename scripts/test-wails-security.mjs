@@ -9075,13 +9075,22 @@ assert.match(weaponInventoryBlock, /allowedWeaponsAuthority\(\s*'contains', stat
 assert.match(weaponInventoryBlock, /allowedWeaponsBatch\(\s*'remove', state, evictableWeapons, allowedWeaponsMutation/);
 assert.match(
   weaponInventoryBlock,
-  /local unownedWeapons = \{\}[\s\S]*observedWeapons\[normalized\] ~= true then\s*\n\s*unownedWeapons\[#unownedWeapons \+ 1\] = normalized/,
+  /local unownedWeapons = \{\}[\s\S]*if normalized ~= nil and observedWeapons\[normalized\] == true then\s*\n\s*missStreak\[normalized\] = nil\s*\n\s*elseif normalized ~= nil and not scanInterrupted then\s*\n\s*unownedWeapons\[#unownedWeapons \+ 1\] = normalized/,
 );
+// One walk clears the miss streak of every observed weapon (always, even after an interrupted
+// scan, as the separate walk did) and collects the unowned ones (never after an interrupted scan).
+assert.doesNotMatch(weaponInventoryBlock, /for index = 1, scanInterrupted and 0 or #state\.weaponCatalog do/);
 // The batch must not become a shortcut around the per-key work: it has to reuse the same applyKey
 // the single-key path uses, and its intact result must be the conjunction over every key.
 assert.match(
   client,
-  /local function accessBatch\(operation, state, keys, providedCapability\)[\s\S]*gateOperation\(operation, providedCapability\)[\s\S]*verifyContainers\(state\)[\s\S]*for index = 1, #keys do[\s\S]*applyKey\(\s*\n?\s*operation, keys\[index\], containersIntact, mirrorIdentityIntact\s*\n?\s*\)[\s\S]*if keyIntact ~= true then batchIntact = false end/,
+  /local function accessBatch\(operation, state, keys, providedCapability\)[\s\S]*gateOperation\(operation, providedCapability\)[\s\S]*verifyContainers\(state\)[\s\S]*for index = 1, #keys do[\s\S]*local key = keys\[index\][\s\S]*applyKey\(\s*\n?\s*operation, key, containersIntact, mirrorIdentityIntact\s*\n?\s*\)[\s\S]*if keyIntact ~= true then batchIntact = false end/,
+);
+// The one shortcut inside the batch is applyKey's own absent-everywhere remove branch, with the
+// same key validation and the same three reads; any key a copy holds still goes through applyKey.
+assert.match(
+  client,
+  /if operation == 'remove' and keyKind == 'weapon' and keyType\(key\) == 'number'\s*\n\s*and key == key and key == keyFloor\(key\) and key >= 0 and key <= 4294967295\s*\n\s*and keyRawget\(mapA, key\) == nil and keyRawget\(mapB, key\) == nil\s*\n\s*and keyRawget\(mirror, key\) == nil\s*\n\s*then\s*\n\s*if not \(containersIntact and mirrorIdentityIntact\) then batchIntact = false end/,
 );
 assert.doesNotMatch(weaponInventoryBlock, /state\.allowedWeapons\[/);
 assert.match(weaponInventoryBlock, /weaponInventoryBaselineLatch\('read', state\)/);
@@ -10726,10 +10735,19 @@ for (const fingerprintBlock of [clientPolicyFingerprintBlock, serverPolicyFinger
   assert.match(fingerprintBlock, /digestBytes\([a-zA-Z.]+\('%\.6f', value\), 7919, 7927\)/, "numbers digest their %.6f text from the number seed");
   assert.equal(
     (fingerprintBlock.match(/hash1 = \(hash1 \* 131 \+ (digest1|tag|count)\) % 2147483647\n\s*hash2 = \(hash2 \* 137 \+ (digest2|tag|count)\) % 2147483629/g) || []).length,
-    4,
-    "each scalar type and each table folds exactly once into both running hashes",
+    fingerprintBlock === clientPolicyFingerprintBlock ? 6 : 4,
+    "each scalar type and each table folds exactly once into both running hashes "
+      + "(the client additionally folds a table's keys and scalar entries inline: one fold each)",
   );
 }
+// The inlined client folds must stay the digests visit() applies: the same seeds, the same
+// signed-zero/NaN rule, and booleans as their tag on both hashes. test-heartbeat-crypto compares the
+// result against the server on a full-size config; these pins name the rules that comparison relies on.
+assert.equal((clientPolicyFingerprintBlock.match(/digestBytes\([a-z]+, 104729, 130363\)/g) || []).length, 3);
+assert.equal((clientPolicyFingerprintBlock.match(/digestBytes\(fingerprintFormat\('%\.6f', [a-z]+\), 7919, 7927\)/g) || []).length, 3);
+assert.match(clientPolicyFingerprintBlock, /local cacheable = key == key and key ~= 0\n/);
+assert.match(clientPolicyFingerprintBlock, /local cacheable = entry == entry and entry ~= 0\n/);
+assert.match(clientPolicyFingerprintBlock, /digest1 = entry and 257 or 263\n\s*digest2 = digest1\n/);
 // The server recomputes the client's fingerprint from its own copy and compares; a disagreement
 // disconnects every client. The two must therefore run the same arithmetic, written the same way:
 // fengari (this repo's oracle) wraps integers at 32 bits where Lua 5.4 is exact, so only identical

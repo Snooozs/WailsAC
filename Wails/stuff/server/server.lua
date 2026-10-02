@@ -10840,6 +10840,29 @@ local POLY_P_LIMBS = {
 local polyBytesToLimbs = LPH_NO_VIRTUALIZE(function(limbs, data, first, last, addPadBit)
     local floor, byte = math.floor, string.byte
     local limbSize, limbBits, numLimbs = POLY_LIMB_SIZE, POLY_LIMB_BITS, POLY_NUM_LIMBS
+    -- A whole 16-byte block (every message block but the last, and r): the same ten limbs read
+    -- straight off four 32-bit words instead of a byte-at-a-time bit buffer. Float arithmetic like
+    -- the general path below (fengari's integers are 32-bit), and the same values: limb k holds
+    -- bits 13k..13k+12 and the pad is bit 128, the top limb's bit 11.
+    if last - first == 15 then
+        local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 =
+            byte(data, first, last)
+        local w0 = b1 + b2 * 256.0 + b3 * 65536.0 + b4 * 16777216.0
+        local w1 = b5 + b6 * 256.0 + b7 * 65536.0 + b8 * 16777216.0
+        local w2 = b9 + b10 * 256.0 + b11 * 65536.0 + b12 * 16777216.0
+        local w3 = b13 + b14 * 256.0 + b15 * 65536.0 + b16 * 16777216.0
+        limbs[1] = w0 % 8192.0
+        limbs[2] = floor(w0 / 8192.0) % 8192.0
+        limbs[3] = floor(w0 / 67108864.0) + (w1 % 128.0) * 64.0
+        limbs[4] = floor(w1 / 128.0) % 8192.0
+        limbs[5] = floor(w1 / 1048576.0) + (w2 % 2.0) * 4096.0
+        limbs[6] = floor(w2 / 2.0) % 8192.0
+        limbs[7] = floor(w2 / 16384.0) % 8192.0
+        limbs[8] = floor(w2 / 134217728.0) + (w3 % 256.0) * 32.0
+        limbs[9] = floor(w3 / 256.0) % 8192.0
+        limbs[10] = floor(w3 / 2097152.0) + (addPadBit and 2048.0 or 0.0)
+        return limbs
+    end
     for i = 1, numLimbs do limbs[i] = 0 end
     local bitBuffer, bitCount, limbIndex = 0, 0, 1
     for i = first, last do
@@ -10916,31 +10939,41 @@ local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, d, out,
                                              r1, r2, r3, r4, r5, r6, r7, r8, r9, r10)
     local floor = math.floor
     local limbSize, numLimbs = POLY_LIMB_SIZE, POLY_NUM_LIMBS
-    for i = 1, numLimbs do h[i] = h[i] + blockLimbs[i] end
-
-    local h1, h2, h3, h4, h5 = h[1], h[2], h[3], h[4], h[5]
-    local h6, h7, h8, h9, h10 = h[6], h[7], h[8], h[9], h[10]
+    -- h + block straight into locals. Nothing reads h after this: the caller hands it back as the
+    -- next block's output buffer, which gets all ten limbs written.
+    local h1, h2, h3, h4, h5 = h[1] + blockLimbs[1], h[2] + blockLimbs[2], h[3] + blockLimbs[3],
+        h[4] + blockLimbs[4], h[5] + blockLimbs[5]
+    local h6, h7, h8, h9, h10 = h[6] + blockLimbs[6], h[7] + blockLimbs[7], h[8] + blockLimbs[8],
+        h[9] + blockLimbs[9], h[10] + blockLimbs[10]
     local s2, s3, s4, s5 = r2 * 5, r3 * 5, r4 * 5, r5 * 5
     local s6, s7, s8, s9, s10 = r6 * 5, r7 * 5, r8 * 5, r9 * 5, r10 * 5
     -- Fold terms above bit 129 as they are multiplied: 2^130 = 5 modulo p.
     -- All sums stay below 2^40, exactly representable with the existing 13-bit float limbs.
-    d[0] = h1*r1  + h2*s10 + h3*s9  + h4*s8  + h5*s7  + h6*s6  + h7*s5  + h8*s4  + h9*s3  + h10*s2
-    d[1] = h1*r2  + h2*r1  + h3*s10 + h4*s9  + h5*s8  + h6*s7  + h7*s6  + h8*s5  + h9*s4  + h10*s3
-    d[2] = h1*r3  + h2*r2  + h3*r1  + h4*s10 + h5*s9  + h6*s8  + h7*s7  + h8*s6  + h9*s5  + h10*s4
-    d[3] = h1*r4  + h2*r3  + h3*r2  + h4*r1  + h5*s10 + h6*s9  + h7*s8  + h8*s7  + h9*s6  + h10*s5
-    d[4] = h1*r5  + h2*r4  + h3*r3  + h4*r2  + h5*r1  + h6*s10 + h7*s9  + h8*s8  + h9*s7  + h10*s6
-    d[5] = h1*r6  + h2*r5  + h3*r4  + h4*r3  + h5*r2  + h6*r1  + h7*s10 + h8*s9  + h9*s8  + h10*s7
-    d[6] = h1*r7  + h2*r6  + h3*r5  + h4*r4  + h5*r3  + h6*r2  + h7*r1  + h8*s10 + h9*s9  + h10*s8
-    d[7] = h1*r8  + h2*r7  + h3*r6  + h4*r5  + h5*r4  + h6*r3  + h7*r2  + h8*r1  + h9*s10 + h10*s9
-    d[8] = h1*r9  + h2*r8  + h3*r7  + h4*r6  + h5*r5  + h6*r4  + h7*r3  + h8*r2  + h9*r1  + h10*s10
-    d[9] = h1*r10 + h2*r9  + h3*r8  + h4*r7  + h5*r6  + h6*r5  + h7*r4  + h8*r3  + h9*r2  + h10*r1
+    local d0 = h1*r1  + h2*s10 + h3*s9  + h4*s8  + h5*s7  + h6*s6  + h7*s5  + h8*s4  + h9*s3  + h10*s2
+    local d1 = h1*r2  + h2*r1  + h3*s10 + h4*s9  + h5*s8  + h6*s7  + h7*s6  + h8*s5  + h9*s4  + h10*s3
+    local d2 = h1*r3  + h2*r2  + h3*r1  + h4*s10 + h5*s9  + h6*s8  + h7*s7  + h8*s6  + h9*s5  + h10*s4
+    local d3 = h1*r4  + h2*r3  + h3*r2  + h4*r1  + h5*s10 + h6*s9  + h7*s8  + h8*s7  + h9*s6  + h10*s5
+    local d4 = h1*r5  + h2*r4  + h3*r3  + h4*r2  + h5*r1  + h6*s10 + h7*s9  + h8*s8  + h9*s7  + h10*s6
+    local d5 = h1*r6  + h2*r5  + h3*r4  + h4*r3  + h5*r2  + h6*r1  + h7*s10 + h8*s9  + h9*s8  + h10*s7
+    local d6 = h1*r7  + h2*r6  + h3*r5  + h4*r4  + h5*r3  + h6*r2  + h7*r1  + h8*s10 + h9*s9  + h10*s8
+    local d7 = h1*r8  + h2*r7  + h3*r6  + h4*r5  + h5*r4  + h6*r3  + h7*r2  + h8*r1  + h9*s10 + h10*s9
+    local d8 = h1*r9  + h2*r8  + h3*r7  + h4*r6  + h5*r5  + h6*r4  + h7*r3  + h8*r2  + h9*r1  + h10*s10
+    local d9 = h1*r10 + h2*r9  + h3*r8  + h4*r7  + h5*r6  + h6*r5  + h7*r4  + h8*r3  + h9*r2  + h10*r1
 
+    -- The same carry chain, one limb after another, in locals instead of a scratch table (`d` is
+    -- kept in the signature and no longer used).
     local carry = 0
-    for i = 0, numLimbs - 1 do
-        local v = d[i] + carry
-        out[i + 1] = v % limbSize
-        carry = floor(v / limbSize)
-    end
+    local v = d0 + carry
+    out[1] = v % limbSize; carry = floor(v / limbSize)
+    v = d1 + carry; out[2] = v % limbSize; carry = floor(v / limbSize)
+    v = d2 + carry; out[3] = v % limbSize; carry = floor(v / limbSize)
+    v = d3 + carry; out[4] = v % limbSize; carry = floor(v / limbSize)
+    v = d4 + carry; out[5] = v % limbSize; carry = floor(v / limbSize)
+    v = d5 + carry; out[6] = v % limbSize; carry = floor(v / limbSize)
+    v = d6 + carry; out[7] = v % limbSize; carry = floor(v / limbSize)
+    v = d7 + carry; out[8] = v % limbSize; carry = floor(v / limbSize)
+    v = d8 + carry; out[9] = v % limbSize; carry = floor(v / limbSize)
+    v = d9 + carry; out[10] = v % limbSize; carry = floor(v / limbSize)
     while carry > 0 do
         local v = out[1] + carry * 5
         out[1] = v % limbSize

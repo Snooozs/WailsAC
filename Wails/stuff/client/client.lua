@@ -3584,16 +3584,25 @@ threadRuntime.create(LPH_JIT_MAX(function()
             end
         end
         if trustedDetectionConfigPublicBacking and trustedDetectionConfigPublicBaseline then
+            local baselineCount = 0
             for key, expected in sweepNext, trustedDetectionConfigPublicBaseline do
+                baselineCount = baselineCount + 1
                 if sweepRawget(trustedDetectionConfigPublicBacking, key) ~= expected then
                     sweepRawset(trustedDetectionConfigPublicBacking, key, expected)
                     if reportTamper then reportTamper('detection-config-public-backing', sweepTostring(key)) end
                 end
             end
-            for key in sweepNext, trustedDetectionConfigPublicBacking do
-                if sweepRawget(trustedDetectionConfigPublicBaseline, key) == nil then
-                    sweepRawset(trustedDetectionConfigPublicBacking, key, nil)
-                    if reportTamper then reportTamper('detection-config-public-extra', sweepTostring(key)) end
+            -- After the walk above the backing holds every baseline key, so it holds an extra key
+            -- exactly when it holds more keys. Counting is cheaper than a lookup per key; the
+            -- per-key walk that removes and reports the extras runs whenever there is one.
+            local backingCount = 0
+            for _ in sweepNext, trustedDetectionConfigPublicBacking do backingCount = backingCount + 1 end
+            if backingCount ~= baselineCount then
+                for key in sweepNext, trustedDetectionConfigPublicBacking do
+                    if sweepRawget(trustedDetectionConfigPublicBaseline, key) == nil then
+                        sweepRawset(trustedDetectionConfigPublicBacking, key, nil)
+                        if reportTamper then reportTamper('detection-config-public-extra', sweepTostring(key)) end
+                    end
                 end
             end
         end
@@ -5557,11 +5566,20 @@ protectedHandlerLedger = (function()
         local intact = sequence[seal] == seal
         if not intact then sequence[seal] = seal end
         local reverseByIndex = {}
+        local floor = Trusted.math.floor
+        -- The slot walk below stops at `bound` instead of 512. Past the highest integer key in
+        -- 1..512 and the highest index any reverse entry names, every slot is empty and named by
+        -- nothing, so the walk there could only note a gap that nothing after it reads; an
+        -- expectedCount above that is still caught by the final highest check. A slot the walk
+        -- itself fills further up (the forward repair with a numeric value) raises the bound before
+        -- it is passed. Same result and the same repairs, ~100 slots instead of 512.
+        local bound = 512
         if bidirectional then
+            bound = 0
             for key, value in Trusted.next, sequence do
                 if Trusted.type(key) == 'function'
                     and Trusted.type(value) == 'number'
-                    and value == Trusted.math.floor(value)
+                    and value == floor(value)
                     and value >= 1 and value <= 512
                 then
                     if reverseByIndex[value] and reverseByIndex[value] ~= key then
@@ -5569,14 +5587,19 @@ protectedHandlerLedger = (function()
                     else
                         reverseByIndex[value] = key
                     end
+                    if value > bound then bound = value end
                 elseif key ~= seal and Trusted.type(key) ~= 'number' then
                     intact = false
+                elseif Trusted.type(key) == 'number' and key == floor(key) and key > bound and key <= 512 then
+                    bound = key
                 end
             end
         end
         local highest = 0
         local sawGap = false
-        for index = 1, 512 do
+        local index = 0
+        while index < bound do
+            index = index + 1
             local current = Trusted.rawget(sequence, index)
             local reverse = bidirectional and reverseByIndex[index] or nil
             if reverse and current ~= reverse then
@@ -5586,6 +5609,11 @@ protectedHandlerLedger = (function()
             elseif bidirectional and current and reverse == nil then
                 Trusted.rawset(sequence, current, index)
                 intact = false
+                if Trusted.type(current) == 'number' and current == floor(current)
+                    and current > bound and current <= 512
+                then
+                    bound = current
+                end
             end
             if current == nil then
                 if index <= expectedCount then intact = false end
@@ -6694,9 +6722,66 @@ local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPoli
             local count = #keys
             hash1 = (hash1 * 131 + count) % 2147483647
             hash2 = (hash2 * 137 + count) % 2147483629
+            -- Each key and each scalar entry is folded right here, with exactly the digest and the
+            -- fold visit() would apply to it, in the same order (key, then entry). Only a nested
+            -- table recurses. Two calls per entry were most of what remained of this walk.
             for index = 1, count do
                 local key = keys[index]
-                if not visit(key) or not visit(value[key]) then return false end
+                local digest1, digest2
+                -- orderedKeys only ever returns string and number keys.
+                if fingerprintType(key) == 'string' then
+                    digest1, digest2 = string1[key], string2[key]
+                    if digest1 == nil then
+                        digest1, digest2 = digestBytes(key, 104729, 130363)
+                        string1[key], string2[key] = digest1, digest2
+                        digests.count = digests.count + 1
+                    end
+                else
+                    local cacheable = key == key and key ~= 0
+                    if cacheable then digest1, digest2 = number1[key], number2[key] end
+                    if digest1 == nil then
+                        digest1, digest2 = digestBytes(fingerprintFormat('%.6f', key), 7919, 7927)
+                        if cacheable then
+                            number1[key], number2[key] = digest1, digest2
+                            digests.count = digests.count + 1
+                        end
+                    end
+                end
+                hash1 = (hash1 * 131 + digest1) % 2147483647
+                hash2 = (hash2 * 137 + digest2) % 2147483629
+
+                local entry = value[key]
+                local entryType = fingerprintType(entry)
+                if entryType == 'table' then
+                    if not visit(entry) then return false end
+                else
+                    if entryType == 'string' then
+                        digest1, digest2 = string1[entry], string2[entry]
+                        if digest1 == nil then
+                            digest1, digest2 = digestBytes(entry, 104729, 130363)
+                            string1[entry], string2[entry] = digest1, digest2
+                            digests.count = digests.count + 1
+                        end
+                    elseif entryType == 'number' then
+                        local cacheable = entry == entry and entry ~= 0
+                        digest1, digest2 = nil, nil
+                        if cacheable then digest1, digest2 = number1[entry], number2[entry] end
+                        if digest1 == nil then
+                            digest1, digest2 = digestBytes(fingerprintFormat('%.6f', entry), 7919, 7927)
+                            if cacheable then
+                                number1[entry], number2[entry] = digest1, digest2
+                                digests.count = digests.count + 1
+                            end
+                        end
+                    elseif entryType == 'boolean' then
+                        digest1 = entry and 257 or 263
+                        digest2 = digest1
+                    else
+                        return false
+                    end
+                    hash1 = (hash1 * 131 + digest1) % 2147483647
+                    hash2 = (hash2 * 137 + digest2) % 2147483629
+                end
             end
         else
             return false
@@ -7792,6 +7877,29 @@ local POLY_P_LIMBS = {
 local polyBytesToLimbs = LPH_NO_VIRTUALIZE(function(limbs, data, first, last, addPadBit)
     local floor, byte = Trusted.math.floor, Trusted.string.byte
     local limbSize, limbBits, numLimbs = POLY_LIMB_SIZE, POLY_LIMB_BITS, POLY_NUM_LIMBS
+    -- A whole 16-byte block (every message block but the last, and r): the same ten limbs read
+    -- straight off four 32-bit words instead of a byte-at-a-time bit buffer. Float arithmetic like
+    -- the general path below (fengari's integers are 32-bit), and the same values: limb k holds
+    -- bits 13k..13k+12 and the pad is bit 128, the top limb's bit 11.
+    if last - first == 15 then
+        local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 =
+            byte(data, first, last)
+        local w0 = b1 + b2 * 256.0 + b3 * 65536.0 + b4 * 16777216.0
+        local w1 = b5 + b6 * 256.0 + b7 * 65536.0 + b8 * 16777216.0
+        local w2 = b9 + b10 * 256.0 + b11 * 65536.0 + b12 * 16777216.0
+        local w3 = b13 + b14 * 256.0 + b15 * 65536.0 + b16 * 16777216.0
+        limbs[1] = w0 % 8192.0
+        limbs[2] = floor(w0 / 8192.0) % 8192.0
+        limbs[3] = floor(w0 / 67108864.0) + (w1 % 128.0) * 64.0
+        limbs[4] = floor(w1 / 128.0) % 8192.0
+        limbs[5] = floor(w1 / 1048576.0) + (w2 % 2.0) * 4096.0
+        limbs[6] = floor(w2 / 2.0) % 8192.0
+        limbs[7] = floor(w2 / 16384.0) % 8192.0
+        limbs[8] = floor(w2 / 134217728.0) + (w3 % 256.0) * 32.0
+        limbs[9] = floor(w3 / 256.0) % 8192.0
+        limbs[10] = floor(w3 / 2097152.0) + (addPadBit and 2048.0 or 0.0)
+        return limbs
+    end
     for i = 1, numLimbs do limbs[i] = 0 end
     local bitBuffer, bitCount, limbIndex = 0, 0, 1
     for i = first, last do
@@ -7873,31 +7981,41 @@ local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, d, out,
                                              r1, r2, r3, r4, r5, r6, r7, r8, r9, r10)
     local floor = Trusted.math.floor
     local limbSize, numLimbs = POLY_LIMB_SIZE, POLY_NUM_LIMBS
-    for i = 1, numLimbs do h[i] = h[i] + blockLimbs[i] end
-
-    local h1, h2, h3, h4, h5 = h[1], h[2], h[3], h[4], h[5]
-    local h6, h7, h8, h9, h10 = h[6], h[7], h[8], h[9], h[10]
+    -- h + block straight into locals. Nothing reads h after this: the caller hands it back as the
+    -- next block's output buffer, which gets all ten limbs written.
+    local h1, h2, h3, h4, h5 = h[1] + blockLimbs[1], h[2] + blockLimbs[2], h[3] + blockLimbs[3],
+        h[4] + blockLimbs[4], h[5] + blockLimbs[5]
+    local h6, h7, h8, h9, h10 = h[6] + blockLimbs[6], h[7] + blockLimbs[7], h[8] + blockLimbs[8],
+        h[9] + blockLimbs[9], h[10] + blockLimbs[10]
     local s2, s3, s4, s5 = r2 * 5, r3 * 5, r4 * 5, r5 * 5
     local s6, s7, s8, s9, s10 = r6 * 5, r7 * 5, r8 * 5, r9 * 5, r10 * 5
     -- Fold terms above bit 129 as they are multiplied: 2^130 = 5 modulo p.
     -- All sums stay below 2^40, exactly representable with the existing 13-bit float limbs.
-    d[0] = h1*r1  + h2*s10 + h3*s9  + h4*s8  + h5*s7  + h6*s6  + h7*s5  + h8*s4  + h9*s3  + h10*s2
-    d[1] = h1*r2  + h2*r1  + h3*s10 + h4*s9  + h5*s8  + h6*s7  + h7*s6  + h8*s5  + h9*s4  + h10*s3
-    d[2] = h1*r3  + h2*r2  + h3*r1  + h4*s10 + h5*s9  + h6*s8  + h7*s7  + h8*s6  + h9*s5  + h10*s4
-    d[3] = h1*r4  + h2*r3  + h3*r2  + h4*r1  + h5*s10 + h6*s9  + h7*s8  + h8*s7  + h9*s6  + h10*s5
-    d[4] = h1*r5  + h2*r4  + h3*r3  + h4*r2  + h5*r1  + h6*s10 + h7*s9  + h8*s8  + h9*s7  + h10*s6
-    d[5] = h1*r6  + h2*r5  + h3*r4  + h4*r3  + h5*r2  + h6*r1  + h7*s10 + h8*s9  + h9*s8  + h10*s7
-    d[6] = h1*r7  + h2*r6  + h3*r5  + h4*r4  + h5*r3  + h6*r2  + h7*r1  + h8*s10 + h9*s9  + h10*s8
-    d[7] = h1*r8  + h2*r7  + h3*r6  + h4*r5  + h5*r4  + h6*r3  + h7*r2  + h8*r1  + h9*s10 + h10*s9
-    d[8] = h1*r9  + h2*r8  + h3*r7  + h4*r6  + h5*r5  + h6*r4  + h7*r3  + h8*r2  + h9*r1  + h10*s10
-    d[9] = h1*r10 + h2*r9  + h3*r8  + h4*r7  + h5*r6  + h6*r5  + h7*r4  + h8*r3  + h9*r2  + h10*r1
+    local d0 = h1*r1  + h2*s10 + h3*s9  + h4*s8  + h5*s7  + h6*s6  + h7*s5  + h8*s4  + h9*s3  + h10*s2
+    local d1 = h1*r2  + h2*r1  + h3*s10 + h4*s9  + h5*s8  + h6*s7  + h7*s6  + h8*s5  + h9*s4  + h10*s3
+    local d2 = h1*r3  + h2*r2  + h3*r1  + h4*s10 + h5*s9  + h6*s8  + h7*s7  + h8*s6  + h9*s5  + h10*s4
+    local d3 = h1*r4  + h2*r3  + h3*r2  + h4*r1  + h5*s10 + h6*s9  + h7*s8  + h8*s7  + h9*s6  + h10*s5
+    local d4 = h1*r5  + h2*r4  + h3*r3  + h4*r2  + h5*r1  + h6*s10 + h7*s9  + h8*s8  + h9*s7  + h10*s6
+    local d5 = h1*r6  + h2*r5  + h3*r4  + h4*r3  + h5*r2  + h6*r1  + h7*s10 + h8*s9  + h9*s8  + h10*s7
+    local d6 = h1*r7  + h2*r6  + h3*r5  + h4*r4  + h5*r3  + h6*r2  + h7*r1  + h8*s10 + h9*s9  + h10*s8
+    local d7 = h1*r8  + h2*r7  + h3*r6  + h4*r5  + h5*r4  + h6*r3  + h7*r2  + h8*r1  + h9*s10 + h10*s9
+    local d8 = h1*r9  + h2*r8  + h3*r7  + h4*r6  + h5*r5  + h6*r4  + h7*r3  + h8*r2  + h9*r1  + h10*s10
+    local d9 = h1*r10 + h2*r9  + h3*r8  + h4*r7  + h5*r6  + h6*r5  + h7*r4  + h8*r3  + h9*r2  + h10*r1
 
+    -- The same carry chain, one limb after another, in locals instead of a scratch table (`d` is
+    -- kept in the signature and no longer used).
     local carry = 0
-    for i = 0, numLimbs - 1 do
-        local v = d[i] + carry
-        out[i + 1] = v % limbSize
-        carry = floor(v / limbSize)
-    end
+    local v = d0 + carry
+    out[1] = v % limbSize; carry = floor(v / limbSize)
+    v = d1 + carry; out[2] = v % limbSize; carry = floor(v / limbSize)
+    v = d2 + carry; out[3] = v % limbSize; carry = floor(v / limbSize)
+    v = d3 + carry; out[4] = v % limbSize; carry = floor(v / limbSize)
+    v = d4 + carry; out[5] = v % limbSize; carry = floor(v / limbSize)
+    v = d5 + carry; out[6] = v % limbSize; carry = floor(v / limbSize)
+    v = d6 + carry; out[7] = v % limbSize; carry = floor(v / limbSize)
+    v = d7 + carry; out[8] = v % limbSize; carry = floor(v / limbSize)
+    v = d8 + carry; out[9] = v % limbSize; carry = floor(v / limbSize)
+    v = d9 + carry; out[10] = v % limbSize; carry = floor(v / limbSize)
     while carry > 0 do
         local v = out[1] + carry * 5
         out[1] = v % limbSize
@@ -12762,6 +12880,14 @@ end)
 
             local packedA = Trusted.rawget(ledgerA, key)
             local packedB = Trusted.rawget(ledgerB, key)
+            -- Resetting a key that nothing holds (every disabled or quiet detection, every tick):
+            -- the private copies agree, the mirror agrees with them, and the four writes below
+            -- would each store nil. Only the container half of `intact` can be false.
+            if operation == 'reset' and packedA == nil and packedB == nil
+                and Trusted.rawget(strikeMirror, key) == nil and Trusted.rawget(timeMirror, key) == nil
+            then
+                return true, containersIntact and mirrorIdentityIntact
+            end
             local count, startedAt = decode(packedA)
             local privateIntact = packedA == packedB and (packedA == nil or count ~= nil)
             if not privateIntact then
@@ -12901,11 +13027,25 @@ end)
                 if not gateOperation(operation, providedCapability) then return false, false end
                 local containersIntact, mirrorIdentityIntact = verifyContainers(state)
                 local batchIntact = true
+                local keyRawget, keyFloor, keyType = Trusted.rawget, Trusted.math.floor, Trusted.type
                 for index = 1, #keys do
-                    local _, keyIntact = applyKey(
-                        operation, keys[index], containersIntact, mirrorIdentityIntact
-                    )
-                    if keyIntact ~= true then batchIntact = false end
+                    local key = keys[index]
+                    -- Removing a valid weapon key that no copy holds - every never-owned catalog
+                    -- entry, every scan - is applyKey's absent-everywhere branch: no write, and
+                    -- `intact` is only the container half. Same validation, same three reads,
+                    -- without the call.
+                    if operation == 'remove' and keyKind == 'weapon' and keyType(key) == 'number'
+                        and key == key and key == keyFloor(key) and key >= 0 and key <= 4294967295
+                        and keyRawget(mapA, key) == nil and keyRawget(mapB, key) == nil
+                        and keyRawget(mirror, key) == nil
+                    then
+                        if not (containersIntact and mirrorIdentityIntact) then batchIntact = false end
+                    else
+                        local _, keyIntact = applyKey(
+                            operation, key, containersIntact, mirrorIdentityIntact
+                        )
+                        if keyIntact ~= true then batchIntact = false end
+                    end
                 end
                 return true, batchIntact
             end
@@ -16433,10 +16573,23 @@ end)
                         -- mirror-identity checks before it reached the key. The batch pays that half
                         -- once and still verifies every key individually, so no cell is checked less
                         -- often than before and a single tampered one still reports.
+                        --
+                        -- One walk also clears the miss streak of every observed weapon (see below).
+                        -- The two only touch disjoint state - suspicion/report/strike entries of
+                        -- unowned weapons here, miss streaks of owned ones there - so running them
+                        -- in one pass changes nothing but the second walk over the catalog.
+                        local missStreak = state.weaponMissStreak
+                        if Trusted.type(missStreak) ~= 'table' then
+                            missStreak = {}
+                            state.weaponMissStreak = missStreak
+                        end
                         local unownedWeapons = {}
-                        for index = 1, scanInterrupted and 0 or #state.weaponCatalog do
-                            local normalized = state.weaponCatalog[index].normalized
-                            if normalized ~= nil and observedWeapons[normalized] ~= true then
+                        local weaponCatalog = state.weaponCatalog
+                        for index = 1, #weaponCatalog do
+                            local normalized = weaponCatalog[index].normalized
+                            if normalized ~= nil and observedWeapons[normalized] == true then
+                                missStreak[normalized] = nil
+                            elseif normalized ~= nil and not scanInterrupted then
                                 unownedWeapons[#unownedWeapons + 1] = normalized
                                 -- A suspicion is about a weapon that is present. Once it is gone
                                 -- the suspicion has to go with it, strike included, and this is
@@ -16471,17 +16624,6 @@ end)
                         -- streaming, a holster or safe-zone script, and above all a downed-but-not-
                         -- dead revive state, which strips weapons while IsPedDeadOrDying stays
                         -- false so the `not dead` guard below never engages.
-                        local missStreak = state.weaponMissStreak
-                        if Trusted.type(missStreak) ~= 'table' then
-                            missStreak = {}
-                            state.weaponMissStreak = missStreak
-                        end
-                        for index = 1, #state.weaponCatalog do
-                            local normalized = state.weaponCatalog[index].normalized
-                            if normalized ~= nil and observedWeapons[normalized] == true then
-                                missStreak[normalized] = nil
-                            end
-                        end
                         local evictableWeapons = {}
                         if not transitionSettling and not dead then
                             for index = 1, #unownedWeapons do

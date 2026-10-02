@@ -1053,7 +1053,7 @@ assert.match(sharedTypes, /CONFIGURATION_KEYS_SINCE_WIDE_POLICY[^\n]*"AntiMoveme
 {
   const start = client.indexOf("local missStreak = state.weaponMissStreak");
   assert.ok(start > -1, "the weapon eviction hysteresis must exist");
-  const body = client.slice(start, start + 2000);
+  const body = client.slice(start, client.indexOf("allowedWeaponsBatch(", start));
   // Both guards sit on the removal path only.
   assert.match(body, /if not transitionSettling and not dead then/);
   assert.ok(
@@ -1200,7 +1200,9 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
     breaks.length,
     "every break out of the catalog walk must mark the observation incomplete",
   );
-  assert.match(client, /for index = 1, scanInterrupted and 0 or #state\.weaponCatalog do/);
+  // Unowned weapons are only collected from a complete walk (the shared post-walk loop still clears
+  // the miss streak of every observed weapon either way).
+  assert.match(client, /elseif normalized ~= nil and not scanInterrupted then\s*\n\s*unownedWeapons\[#unownedWeapons \+ 1\] = normalized/);
   assert.match(client, /if baselineGateOpen and not scanInterrupted then/);
 }
 
@@ -1211,7 +1213,7 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
   const collect = blockBetween(
     client,
     "local unownedWeapons = {}",
-    "local missStreak = state.weaponMissStreak",
+    "local evictableWeapons = {}",
   );
   assert.match(collect, /suspectAmmo\[normalized\] = nil/);
   assert.match(collect, /resetStrike\('weapon-unattributed:' \.\. Trusted\.tostring\(normalized\)\)/);
