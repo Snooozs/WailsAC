@@ -1507,7 +1507,7 @@ local heartbeatWebrtcProbes = {} -- [playerSrc] = { probeId, heartbeatAt, deadli
 --
 -- These are declared here (rather than next to the heartbeat handler) because both directions
 -- must use the exact same stale-window definition.
-local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = 4800
+local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = 12000
 local CLIENT_HEARTBEAT_CHECK_INTERVAL_MS = 2000
 local HEARTBEAT_SEND_INTERVAL_MS = 2000
 local HEARTBEAT_COUNTER_JUMP_SLACK = 4
@@ -11086,6 +11086,11 @@ end
 -- scaled down proportionally with the faster send interval, so a stopped/hooked client is now
 -- caught in ~4.8s instead of ~12s. The constants are declared with the cross-channel state above
 -- so both liveness directions use this identical threshold.
+--
+-- 2026-10-02: the admitted client is back at a 5s cadence (owner call), so the threshold is back at
+-- 12s, the same "a little over 2x" relation. Before admission the client still sends every 1s.
+-- HEARTBEAT_SEND_INTERVAL_MS here deliberately stays at 2000: it is only the counter-budget divisor,
+-- and a budget sized for 2s is always met by a client that sends less often.
 
 -- Refill is server-driven, never requested through the encrypted NUI control route. The server
 -- appends fresh CSPRNG keys only after an already-authenticated heartbeat reaches the low-water

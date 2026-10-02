@@ -18,6 +18,22 @@ const read = (relativePath) =>
 
 const manifest = read("Wails/fxmanifest.lua");
 const client = read("Wails/stuff/client/client.lua");
+// Tick counts of the two slot watchdogs as shipped: window steps times 2s-or-longer windows per
+// period. Read from the source so the Lua vectors below always model the shipped schedule.
+const shippedWatchdogTicks = (() => {
+  const number = (pattern) => {
+    const match = client.match(pattern);
+    if (!match) throw new Error(`watchdog tick source not found: ${pattern}`);
+    return Number(match[1]);
+  };
+  const period = number(/^Trusted\.WATCHDOG_SWEEP_PERIOD_MS = (\d+)/m);
+  const window = number(/^local NATIVE_SLOT_GUARD_INTERVAL_MS = (\d+)/m);
+  const windows = Math.floor(period / window);
+  return {
+    integrity: number(/local INTEGRITY_WINDOW_STEPS = (\d+)/) * windows,
+    sweep: number(/local SWEEP_WINDOW_STEPS = (\d+)/) * windows,
+  };
+})();
 const server = read("Wails/stuff/server/server.lua");
 const sharedLua = read("Wails/stuff/shared/shared.lua");
 const sharedJs = read("Wails/stuff/shared/shared.js");
@@ -16178,8 +16194,8 @@ const handlerSealVector = `
   -- the watchdog block directly rather than through the worker loop, and since the record pass now
   -- runs on phases 0-1 and the cross-check on phases 2-3, a single invocation can no longer do
   -- both - so every point that used to inline the block once now runs a whole period through it.
-  -- The shipped tick counts (SWEEP_WINDOW_STEPS 4 x four 2s windows per 8s period).
-  local SWEEP_PHASES = 16
+  -- The shipped tick count (read from client.lua).
+  local SWEEP_PHASES = ${shippedWatchdogTicks.sweep}
   local AUDIT_SLICES = math.floor(SWEEP_PHASES / 2)
   local sweepPhase, fullPeriod, auditPhase = 0, false, 0
   local function advancePhase()
@@ -16797,7 +16813,7 @@ assert.match(client, /local backingCount = publicBackingKeyCount\s+local backing
   const vm = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(vm);
   const vector = `
-    local INTEGRITY_PHASES = 32
+    local INTEGRITY_PHASES = ${shippedWatchdogTicks.integrity}
     local function integritySlice(count, phase)
       if count <= 0 then return 1, 0 end
       return math.floor(count * phase / INTEGRITY_PHASES) + 1,
@@ -16889,7 +16905,7 @@ const sweepVector = `
   local function coversEveryEntry(entryCount)
     local slots = {}
     for index = 1, entryCount do slots['slot' .. index] = index end
-    local SWEEP_PHASES = 16
+    local SWEEP_PHASES = ${shippedWatchdogTicks.sweep}
     local budget = math.floor(entryCount / SWEEP_PHASES) + 1
     local cursor, seen = nil, {}
     for _ = 1, SWEEP_PHASES do
@@ -16935,10 +16951,10 @@ lua.lua_close(sweepVm);
 const auditVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(auditVm);
 const auditVector = `
-  -- The shipped schedule: sixteen ticks per period, the record pass on the first AUDIT_SLICES, the
+  -- The shipped schedule: SWEEP_PHASES ticks per period, the record pass on the first AUDIT_SLICES, the
   -- cross-check on the rest against the set the last record tick froze. Nothing here is about
   -- speed - it is about the two things the split could break.
-  local SWEEP_PHASES = 16
+  local SWEEP_PHASES = ${shippedWatchdogTicks.sweep}
   local AUDIT_SLICES = math.floor(SWEEP_PHASES / 2)
   --
   --   Coverage: every record still audited exactly once per completed pass, and a pass still fits
@@ -17084,7 +17100,7 @@ lua.lua_close(auditVm);
 const sliceVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(sliceVm);
 const sliceVector = `
-  local INTEGRITY_PHASES = 32
+  local INTEGRITY_PHASES = ${shippedWatchdogTicks.integrity}
   local function integritySlice(count, phase)
     if count <= 0 then return 1, 0 end
     local first = math.floor(count * phase / INTEGRITY_PHASES) + 1

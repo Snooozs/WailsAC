@@ -3077,15 +3077,20 @@ local Native = trustedWailsTable.Native
 --     the same latency rather than one being twice as fast.
 --   * The comments at the transport-shadow and heartbeat-self-check sites quote this window as part
 --     of their reasoning; both were updated with this change rather than left stating 1s.
-local NATIVE_SLOT_GUARD_INTERVAL_MS = 2000
--- One full pass of each slot watchdog (global integrity sweep, native-exec slot/record audit), split
--- into four sub-ticks. Decoupled from NATIVE_SLOT_GUARD_INTERVAL_MS on 2026-10-01: the two sweeps
--- were the largest remaining cost once the fences went detect-only, and nothing in them repairs
--- anything Wails itself depends on - Wails reads its own private references, so a swapped public
--- slot is a tripwire, not a working bypass. Every slot is still visited once per period; the sub-tick
--- (period / 4 = 2s) is what advances the heartbeat pulse and flushes findings, far inside the
--- server's 30s pulse stall window.
-Trusted.WATCHDOG_SWEEP_PERIOD_MS = 8000
+--
+-- Raised again from 2000 to 5000 on the owner's explicit call (2026-10-02), together with the client
+-- heartbeat: everything that ran every 2s now runs every 5s. A swapped slot or closure cell is now
+-- restored and reported within 5s instead of 2s, the static tamper flush follows, and the pulse
+-- window is 5s against the server's 30s stall window.
+local NATIVE_SLOT_GUARD_INTERVAL_MS = 5000
+-- One full pass of each slot watchdog (global integrity sweep, native-exec slot/record audit).
+-- Decoupled from NATIVE_SLOT_GUARD_INTERVAL_MS on 2026-10-01: the two sweeps were the largest
+-- remaining cost once the fences went detect-only, and nothing in them repairs anything Wails itself
+-- depends on - Wails reads its own private references, so a swapped public slot is a tripwire, not a
+-- working bypass. Every slot is still visited once per period; the pulse and the findings flush run
+-- once per NATIVE_SLOT_GUARD_INTERVAL_MS window. The period must be a whole number of those windows,
+-- so with the 5s window (2026-10-02) it moved from 8s to 10s.
+Trusted.WATCHDOG_SWEEP_PERIOD_MS = 10000
 local trustedBanPlayer = nil
 local trustedTransport = nil
 local trustedIsEnabled = nil
@@ -4902,8 +4907,8 @@ local function initNativeExecValidation()
         -- a bare "every 4th period" would have made the doubling above quietly turn 4s into 8s,
         -- which is exactly the silent-coupling failure AGENTS.md warns about for sample intervals.
         -- 2026-10-01: with the period at WATCHDOG_SWEEP_PERIOD_MS the window equals one period, so
-        -- the cell audit runs on every pass.
-        local CELL_AUDIT_WINDOW_MS = 8000
+        -- the cell audit runs on every pass. 2026-10-02: follows the period to 10s.
+        local CELL_AUDIT_WINDOW_MS = 10000
         local cellAuditEveryNPeriods = Trusted.math.floor(
             CELL_AUDIT_WINDOW_MS / Trusted.WATCHDOG_SWEEP_PERIOD_MS
         )
@@ -7768,7 +7773,7 @@ end)
 --      fused chunk - not reachable or reassignable from any other code at all, hook or not - and
 --      the always-running watchdog thread just above already restores/reports tampering with the
 --      bare globals (string/table/math/TriggerServerEvent/etc.) this function's helpers read from,
---      within NATIVE_SLOT_GUARD_INTERVAL_MS (2s). A second, narrower self-check here would just be
+--      within NATIVE_SLOT_GUARD_INTERVAL_MS (5s). A second, narrower self-check here would just be
 --      dead code checking a condition that can't occur in this architecture.
 --   4. Redesigned 2026-07-24 (perf + correctness follow-up to the ChaCha20-Poly1305 version this
 --      replaced): the counter has no confidentiality requirement, only authenticity, so encrypting
@@ -7789,7 +7794,12 @@ end)
 -- performance reason to keep this slow - a stopped/hooked client is now detected roughly 2.5x
 -- faster. See server.lua's CLIENT_HEARTBEAT_MISS_THRESHOLD_MS/CLIENT_HEARTBEAT_CHECK_INTERVAL_MS
 -- and ingress.js's HEARTBEAT_KEY_*_BATCH_SIZE, which are all scaled together with this value.
-local HEARTBEAT_SEND_INTERVAL_MS = 2000
+--
+-- Back to 5000ms after admission on the owner's explicit call (2026-10-02, "alles, was alle 2s
+-- läuft, auf 5s"). Before admission the 1s cadence below is unchanged. The server's miss threshold
+-- moved with it; its counter budget keeps the 2s divisor, which a slower client always fits. The
+-- key batches last 2.5x longer, so they need no change. The NUI liveness check rides this cadence.
+local HEARTBEAT_SEND_INTERVAL_MS = 5000
 -- The server pushes a refill directly over an authoritative server->client net event once the
 -- authenticated heartbeat reaches the low-water mark. Heartbeat keys never travel through the NUI
 -- AES/WebCrypto channel: that page is intentionally treated as a presentation/transport layer,
@@ -8416,7 +8426,8 @@ end)
 -- every other tamper finding and flushes into the unconditional wails:nativeTampered ban path
 -- (flushTamperReport, no server-side threshold beyond "this event arrived"). missStrikes is
 -- therefore deliberately wider than the heartbeat's own retry budget: 5 consecutive misses on the
--- 2s cadence is 10s of total NUI silence after at least one earlier confirm this session, giving a
+-- 5s cadence (2s until 2026-10-02) is 25s of total NUI silence after at least one earlier confirm
+-- this session, giving a
 -- transient CEF/loading-screen stall real room before this becomes irreversible. Tighten only
 -- after live-server data shows 10s is still generous.
 local nuiLiveness = {
@@ -9639,7 +9650,7 @@ end)
 -- server remains the only side that actually decides/enforces the ban.
 -- Calls the private secureSend directly, NOT Transport.Send/Wails.Transport.Send. The watchdog
 -- above only clears a rawset(Transport, "Send", noop) shadow once every
--- NATIVE_SLOT_GUARD_INTERVAL_MS (2000ms) - an attacker who sets the shadow, waits for exactly this
+-- NATIVE_SLOT_GUARD_INTERVAL_MS (5000ms) - an attacker who sets the shadow, waits for exactly this
 -- call to route through it, then clears the shadow again before the next tick would silently eat
 -- every detection report and never show up as a lasting mismatch. Ordinary table/global shadowing
 -- cannot touch secureSend; the debug-upvalue path is separately blocked and repaired below.

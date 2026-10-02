@@ -887,7 +887,7 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   läuft danach weiter, sodass API-Latenz die Entfernung nicht verzögert.
 - **Admission-Handshake schnell getaktet, Entscheidung bleibt am Heartbeat (Stand 2026-09-23).**
   Bis zur Admission sendet der Client Heartbeat **und** `live_state` im 1-s-Takt statt 2 s (danach
-  Heartbeat wieder 2 s; `live_state` bleibt seit 2026-09-27 bei 1 s, siehe „Server-Lanes"). Der Server schickt `wails:heartbeat:now` (server-source + Session-Token, ohne Daten),
+  Heartbeat 5 s seit 2026-10-02, vorher 2 s; `live_state` bleibt seit 2026-09-27 bei 1 s, siehe „Server-Lanes"). Der Server schickt `wails:heartbeat:now` (server-source + Session-Token, ohne Daten),
   sobald `live_state` etabliert ist und sobald der Clientloader fertig ist; der Client sendet nach
   `ready` sofort. Ein vorgezogener Heartbeat liegt mindestens 250 ms nach dem vorigen. Ready,
   Bestätigung und Freigabe werden weiter ausschließlich im MAC-geprüften Heartbeat-Handler
@@ -3176,24 +3176,36 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      Widerspruch sind fail-safe (höherer Strike-Zähler gewinnt, eine Freigabe braucht beide Kopien).
      Strike-Einträge sind eine gepackte Zahl (`count * 2^32 + Fensterstart`, unter 2⁵³).
    - **Slot-Watchdogs** (Integritäts-Sweep, Native-Exec-Slot/Record-Audit): ein voller Durchlauf pro
-     `Trusted.WATCHDOG_SWEEP_PERIOD_MS` (8s) statt 2s. Abdeckung unverändert, Puls und Tamper-Flush
-     laufen einmal pro 2-s-Fenster (`NATIVE_SLOT_GUARD_INTERVAL_MS`), weit im 30s-Stall-Fenster. Wails
-     liest eigene private Referenzen, ein getauschter öffentlicher Slot ist ein Stolperdraht, kein
-     funktionierender Bypass — die längere Latenz ist der bewusste Tausch.
+     `Trusted.WATCHDOG_SWEEP_PERIOD_MS` (10s). Abdeckung unverändert, Puls und Tamper-Flush laufen
+     einmal pro Fenster `NATIVE_SLOT_GUARD_INTERVAL_MS` (5s), im 30s-Stall-Fenster; die Periode muss
+     ein Vielfaches des Fensters sein. Wails liest eigene private Referenzen, ein getauschter
+     öffentlicher Slot ist ein Stolperdraht, kein funktionierender Bypass — die längere Latenz ist der
+     bewusste Tausch.
+   - **2 s → 5 s (Owner-Vorgabe 2026-10-02: „was jede 2 Sek. ist, auf jede 5 verlegen").** Fenster
+     `NATIVE_SLOT_GUARD_INTERVAL_MS` 5s (Slot-/Closure-Checks, Tamper-Flush, Watchdog-Pulse), Periode
+     8s → 10s, Client-Heartbeat nach der Admission `HEARTBEAT_SEND_INTERVAL_MS` 5s (vor der Admission
+     unverändert 1s) und damit auch die NUI-Liveness (5 Misses = 25s). Serverseitig
+     `CLIENT_HEARTBEAT_MISS_THRESHOLD_MS` 4,8s → 12s (wieder „etwas über 2× Sendetakt"), ein
+     Heartbeat-Ausfall führt also nach ~20s statt ~12s zum Reconnect-Kick. `HEARTBEAT_SEND_INTERVAL_MS`
+     in `server.lua` bleibt bewusst 2000: dort ist er nur der Divisor des Zählerbudgets, und ein
+     langsamerer Client bleibt immer darin. Ein manipulierter Slot oder eine Closure-Zelle wird jetzt
+     nach bis zu 5s statt 2s erkannt. **Nicht** umgestellt (Regel Nr. 2, Detection-Takte):
+     `vanity` (2s), `nativeInvariant`/`executorSampler` (1,9–2,1s) und die Leerlauf-Takte von
+     `freeCam`/`internalCheat`.
    - **Kleine Ticks statt Teiltakt-Bursts (Owner-Vorgabe 2026-10-02: „durchgehend kleine Checks, bis
-     alles durch ist").** Der Integritäts-Watchdog tickt 32× pro Periode (250 ms), der Native-Exec-
-     Watchdog 16× (500 ms); die Tick-Zahl ist `WINDOW_STEPS × Fenster pro Periode`, nie ein Literal.
-     Die Listen werden pro Tick gesliced wie vorher pro Teiltakt. Was früher einmal pro 2-s-Teiltakt
-     komplett lief, läuft weiter einmal pro 2-s-Fenster, aber auf eigene Ticks verteilt: Integrität
+     alles durch ist").** Der Integritäts-Watchdog tickt 16× pro Periode (625 ms), der Native-Exec-
+     Watchdog 8× (1250 ms); die Tick-Zahl ist `WINDOW_STEPS × Fenster pro Periode`, nie ein Literal.
+     Die Listen werden pro Tick gesliced wie vorher pro Teiltakt. Was früher einmal pro Teiltakt
+     komplett lief, läuft einmal pro Fenster, aber auf eigene Ticks verteilt: Integrität
      Schritt 0–3 feste Slot-Checks, Schritt 4–7 die vier Teile von `verifyTrustedPublicClosures(part)`
      (BanPlayer-Upvalues, IsEnabled/secureSend/heartbeatTamperReason, Config-Snapshot, Closure-
      Baselines + Kontextprüfung); Debug-Wurzeln und geteilte Zellen repariert jeder Teil zuerst. Der
      Integritäts-Puls rückt am Fensterende vor, nur wenn kein Tick des Fensters scheiterte. Native-Exec:
-     Records auf den ersten `AUDIT_SLICES` (8) Ticks, Cross-Check auf den übrigen 8, Kontextprüfung und
-     Library-Member einmal pro Fenster. Erkennungslatenz unverändert, nur der Burst pro Frame ist weg
-     (vorher lag z. B. der ganze Closure-Verifier, ~80 `pcall(debug.getupvalue)`, in einem Frame).
-     Wer etwas Neues in einen Watchdog hängt, gibt ihm einen eigenen Schritt statt es an jeden Tick zu
-     hängen — sonst läuft es 8× bzw. 4× so oft wie gemeint.
+     Records auf der ersten Hälfte der Ticks (`AUDIT_SLICES`), Cross-Check auf der zweiten,
+     Kontextprüfung und Library-Member einmal pro Fenster. Nur der Burst pro Frame ist weg (vorher lag
+     z. B. der ganze Closure-Verifier, ~80 `pcall(debug.getupvalue)`, in einem Frame). Wer etwas Neues
+     in einen Watchdog hängt, gibt ihm einen eigenen Schritt statt es an jeden Tick zu hängen — sonst
+     läuft es 8× bzw. 4× so oft wie gemeint. Die Testvektoren lesen die Tick-Zahlen aus `client.lua`.
    - **Was weiterhin zurückschreibt:** die Slot-Watchdogs und die `enabled`/`report`-Wrapper reparieren
      im (seltenen) Manipulationszweig noch. Das kostet auf einem sauberen Client nichts und wurde deshalb
      nicht angefasst; ein Finding entsteht dort genauso.
