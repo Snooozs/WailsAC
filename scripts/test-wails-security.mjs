@@ -10637,7 +10637,27 @@ assert.match(heartbeatMissLoop, /WailsSessionSecurityPrivate\.disconnectClientSe
 assert.match(heartbeatMissLoop, /didLiveStateOutliveHeartbeat\(src, lastSeenAt, now\)/);
 assert.match(heartbeatMissLoop, /Client protection channels desynchronized/);
 assert.doesNotMatch(heartbeatMissLoop, /reportAndBanPlayer/);
-assert.match(server, /heartbeatMissConfirmations = 5/);
+// Owner target (2026-10-02): a lost heartbeat kicks after ~15s. The first stale observation lands
+// within one check interval after the threshold, every further confirmation one check later. The
+// threshold must also stay above twice the client's admitted send cadence, so one lost heartbeat
+// plus jitter is containment-free.
+{
+  const num = (source, pattern, label) => {
+    const match = source.match(pattern);
+    assert.ok(match, `could not read ${label}`);
+    return Number(match[1]);
+  };
+  const threshold = num(server, /^local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = (\d+)$/m, "miss threshold");
+  const check = num(server, /^local CLIENT_HEARTBEAT_CHECK_INTERVAL_MS = (\d+)$/m, "check interval");
+  const confirmations = num(server, /heartbeatMissConfirmations = (\d+),/, "miss confirmations");
+  const clientSend = num(client, /^local HEARTBEAT_SEND_INTERVAL_MS = (\d+)$/m, "client send interval");
+  const earliestKick = threshold + (confirmations - 1) * check;
+  const latestKick = earliestKick + check;
+  assert.ok(earliestKick >= 13000 && latestKick <= 17000,
+    `heartbeat kick window ${earliestKick}-${latestKick}ms is not ~15s`);
+  assert.ok(threshold > 2 * clientSend, "the miss threshold must tolerate one lost client heartbeat");
+  assert.ok(confirmations >= 2, "a single stale observation must never kick on its own");
+}
 assert.match(server, /heartbeatMonitorHitchThresholdMs = 3500/);
 assert.match(server, /heartbeatMonitorHitchGraceMs = 8000/);
 assert.match(

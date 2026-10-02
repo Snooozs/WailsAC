@@ -107,7 +107,9 @@ local WailsSessionSecurityPrivate = {
     requestedReconnectDelayMs = 0,
     maxReceivedDetectionReportIds = 64,
     liveStateHeartbeatCounterSlack = 8,
-    heartbeatMissConfirmations = 5,
+    -- 2026-10-02 (owner): kick a lost heartbeat after ~15s. First stale check lands 0-2s after
+    -- CLIENT_HEARTBEAT_MISS_THRESHOLD_MS (12s), the second confirmation one check later: 14-16s.
+    heartbeatMissConfirmations = 2,
     heartbeatMonitorHitchThresholdMs = 3500,
     heartbeatMonitorHitchGraceMs = 8000,
     heartbeatMonitorLastCheckAt = 0,
@@ -12354,8 +12356,9 @@ end)
 end
 
 -- Heartbeat loss is reconnect-only and never durable ban evidence. Isolation still starts on the
--- first stale observation, but a kick now needs five consecutive monitor confirmations (normally
--- about 12-15 seconds total). Before judging any client, the watchdog measures its OWN scheduling
+-- first stale observation, but a kick needs heartbeatMissConfirmations consecutive monitor
+-- confirmations (since 2026-10-02: two, about 14-16 seconds total with the 12s threshold and the
+-- 5s client cadence). Before judging any client, the watchdog measures its OWN scheduling
 -- interval: if FXServer delayed this thread, the affected interval is discarded and a bounded
 -- grace window clears accumulated suspicion. This preserves early containment without treating
 -- the server's own hitch as proof against a player.

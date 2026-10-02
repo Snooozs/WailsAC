@@ -3185,8 +3185,10 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      `NATIVE_SLOT_GUARD_INTERVAL_MS` 5s (Slot-/Closure-Checks, Tamper-Flush, Watchdog-Pulse), Periode
      8s → 10s, Client-Heartbeat nach der Admission `HEARTBEAT_SEND_INTERVAL_MS` 5s (vor der Admission
      unverändert 1s) und damit auch die NUI-Liveness (5 Misses = 25s). Serverseitig
-     `CLIENT_HEARTBEAT_MISS_THRESHOLD_MS` 4,8s → 12s (wieder „etwas über 2× Sendetakt"), ein
-     Heartbeat-Ausfall führt also nach ~20s statt ~12s zum Reconnect-Kick. `HEARTBEAT_SEND_INTERVAL_MS`
+     `CLIENT_HEARTBEAT_MISS_THRESHOLD_MS` 4,8s → 12s (wieder „etwas über 2× Sendetakt", ein verlorener
+     Heartbeat isoliert nicht) und `heartbeatMissConfirmations` 5 → 2: ein Heartbeat-Ausfall führt
+     nach 14–16s zum Reconnect-Kick (Owner-Vorgabe ~15s; der Test pinnt das Fenster als Beziehung aus
+     Schwelle, Prüftakt und Bestätigungen). `HEARTBEAT_SEND_INTERVAL_MS`
      in `server.lua` bleibt bewusst 2000: dort ist er nur der Divisor des Zählerbudgets, und ein
      langsamerer Client bleibt immer darin. Ein manipulierter Slot oder eine Closure-Zelle wird jetzt
      nach bis zu 5s statt 2s erkannt. **Nicht** umgestellt (Regel Nr. 2, Detection-Takte):
