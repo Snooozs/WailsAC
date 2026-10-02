@@ -65,7 +65,7 @@ assert.match(sharedLua, /originalType\(originalWait\) == 'function'/);
 assert.match(sharedLua, /originalCreateThread\(function\(\)[\s\S]*originalWait\(1000\)/);
 assert.doesNotMatch(sharedLua, /^\s*(?:CreateThread|Wait)\s*\(/m,
   "the installed Lua heartbeat must not return to mutable scheduler globals");
-assert.match(sharedLua, /local function observationDetailKey/);
+assert.match(sharedLua, /local observationDetailKey = LPH_NO_VIRTUALIZE\(function\(nativeName, detail\)/);
 assert.match(sharedLua, /previous\.detail == detailKey/);
 assert.match(sharedLua, /RegisterInstalledEventBridge/);
 // The Lua route no longer asks a policy whether a client event was legitimate: it is tokenized, so
@@ -103,7 +103,7 @@ assert.match(sharedLua, /originalRawget\(_G, 'source'\) ~= 65535/);
 assert.match(sharedLua, /localEventDispatchActive\[eventName\] = true/);
 assert.doesNotMatch(sharedLua, /^\s*Trigger(?:LatentServer|Server)?EventInternal\s*=/m);
 assert.doesNotMatch(sharedLua, /validatedDispatchTick/);
-assert.match(sharedLua, /local function dispatchProtectedEvent/);
+assert.match(sharedLua, /local dispatchProtectedEvent = LPH_NO_VIRTUALIZE\(function\(eventName, \.\.\.\)/);
 assert.match(sharedLua, /originalCitizenCreateThreadNow\(function\(\)/);
 assert.doesNotMatch(sharedLua, /pendingInstalledServerEvents|queueInstalledServerEvent/);
 assert.match(sharedLua, /local function authorizeAndDispatchInstalledServerEvent/);
@@ -176,7 +176,7 @@ assert.match(sharedJs, /const crossReferencedResources = new Set\(\);/,
   "the installer must derive shim providers from @-references across all manifests");
 assert.match(sharedJs, /&& !clientLoaderBlacklist\.has\(normalizedName\)/,
   "the owner's blacklist must gate Auto Clientloader conversion");
-assert.match(sharedLua, /local function isCfxLocalExportEvent/);
+assert.match(sharedLua, /local isCfxLocalExportEvent = LPH_NO_VIRTUALIZE\(function\(eventName\)/);
 assert.match(sharedJs, /function isCfxLocalExportEvent/);
 assert.doesNotMatch(sharedLua, /\n\s*'__cfx_export_',/,
   "the generic Cfx export prefix must never bypass Lua network-event authorization");
@@ -372,6 +372,9 @@ assert.deepEqual(mysqlAccessResults, [1, 0, 0, 0, 0, 2]);
 function runLuaVector(source, resultCount) {
   const state = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(state);
+  // Spliced shared.lua blocks call the Luraph macro; shared.lua's own unobfuscated shim sits at the
+  // top of the file, outside any splice. Same line, so error line numbers stay those of the vector.
+  source = "LPH_NO_VIRTUALIZE = LPH_NO_VIRTUALIZE or function(...) return ... end " + source;
   const loadStatus = lauxlib.luaL_loadstring(state, to_luastring(source));
   const loadError = loadStatus === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(state, -1));
   assert.equal(loadStatus, lua.LUA_OK, `Lua vector must compile: ${loadError}`);
@@ -464,10 +467,11 @@ function rpcBlock(start, end) {
   assert.ok(first >= 0 && last > first);
   return rpcSource.slice(first, last);
 }
-const rpcValidator = rpcBlock("local function validEventName(eventName)", "\n-- Keep FiveM's bootstrap/control-plane");
+const rpcValidator = rpcBlock("local validEventName = LPH_NO_VIRTUALIZE(function(eventName)", "\n-- Keep FiveM's bootstrap/control-plane");
 const rpcHelper = rpcBlock("local function installedRpcName(", "\nif isServer then");
 const rpcDispatch = rpcBlock("    local function authorizeInstalledServerEvent(", "\n    -- WaveShield's GenerateEventSignature.");
-const rpcWrappers = rpcBlock("    if not guardOnly and type(originalTriggerServerEvent) == 'function' then", "\nend\n\nlocal persistentObservationNatives");
+// Starts at the virtualized send halves the pass-through wrappers tail-call (2026-10-02).
+const rpcWrappers = rpcBlock("    -- The managed send: caller walk, injected-caller report", "\nend\n\nlocal persistentObservationNatives");
 assert.doesNotMatch(rpcSource, /\boriginalSelect\b/);
 assert.match(rpcHelper, /installedRpcName\(eventName, name\)/);
 assert.match(rpcDispatch, /installedRpcName\(eventName, packedArgs\[1\]\)/);
@@ -2383,7 +2387,7 @@ assert.deepEqual(luaDeclaredExternalResults, [
 const frameworkIgnoreHelper = rpcBlock('local function isTrustedFrameworkCallbackEvent(eventName)',
   '\n-- Cfx exports are resolved over the local event bus.');
 const ignoredEventTables = rpcBlock('local ignoredEventExact = {', '\n-- ox_lib/esx_lib callbacks');
-const ignoredEventHelper = rpcBlock('local function isIgnoredEvent(eventName)', '\n-- Framework callback systems');
+const ignoredEventHelper = rpcBlock('local isIgnoredEvent = LPH_NO_VIRTUALIZE(function(eventName)', '\n-- Framework callback systems');
 const frameworkIgnoreGate = `    if ignoredEventExact[eventName] == true
         or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
             and isTrustedFrameworkCallbackEvent(eventName))
@@ -2442,8 +2446,8 @@ const frameworkIgnoreGateResults = runLuaVector(`
       if exportMode == 'throw' then error('export failure', 0) end
       return exportMode == 'true' or (exportMode == 'configured' and name == 'configured:event')
     end
-    ${rpcValidator.replace('local function validEventName(eventName)',
-      'local function validEventName(eventName)\n    counters.valid = counters.valid + 1')
+    ${rpcValidator.replace('local validEventName = LPH_NO_VIRTUALIZE(function(eventName)',
+      'local validEventName = LPH_NO_VIRTUALIZE(function(eventName)\n    counters.valid = counters.valid + 1')
       .replace('eventName:find(', 'validationFind(eventName, ')}
     ${ignoredEventTables}
     ${frameworkIgnoreHelper.replace('local function isTrustedFrameworkCallbackEvent(eventName)',
@@ -3195,6 +3199,40 @@ for (const [action, nativeNames] of Object.entries(legacyActionMappings)) {
   }
 }
 
+// Pass-through layer vs decisions (owner call 2026-10-02). LPH_NO_VIRTUALIZE is only for the layer
+// every event, thread start and hooked native runs through; everything that decides or reports stays
+// a virtualized function. And a pass-through never tail-calls into code that runs provenance.check:
+// that walk skips its callsite check when the outermost shared.lua frame was tail-called.
+{
+  for (const name of [
+    "managedCallerInfo", "sendObservation", "injectedLocalTriggerBlocked", "reportInjectedCall",
+    "foreignLocalDispatchBlocked", "triggerNetEventLocally", "sendManagedServerEvent",
+    "sendManagedLatentServerEvent", "plaintextRouteRejected", "consumeRoutingSignature",
+    "dispatchTokenizedEvent", "isTrustedFrameworkCallbackEvent", "reportForeignLocalTrigger",
+    "installedResourceCrossResourceLocalCallback", "authorizeInstalledServerEvent",
+    "dispatchInstalledServerEvent", "bootstrapServerSend",
+  ]) {
+    assert.match(sharedLua, new RegExp(`local function ${name}\\(`), `${name} must stay a virtualized local function`);
+  }
+  for (const name of [
+    "provenance.check", "provenance.classify", "provenance.frameVerdict", "provenance.callsite",
+    "provenance.judgeFunction", "executorGuard.checkThread", "executorGuard.scan", "executorGuard.report",
+    "slotWatch.check",
+  ]) {
+    assert.match(sharedLua, new RegExp(`function ${name.replace(".", "\\.")}\\(`), `${name} must stay virtualized`);
+  }
+  assert.match(sharedLua, /generateRoutingSignature = function\(\)/, "the routing signature stays virtualized");
+  assert.doesNotMatch(
+    sharedLua,
+    /return (?:reportInjectedCall|executorGuard\.checkThread|sendObservation|observe|injectedLocalTriggerBlocked)\(/,
+    "a pass-through must call the guards as statements, never as tail calls",
+  );
+  assert.match(sharedLua, /^if not LPH_OBFUSCATED then\s*\n\s*LPH_NO_VIRTUALIZE = function\(\.\.\.\) return \.\.\. end\s*\nend/m,
+    "the unobfuscated build needs the pass-through shim before the first macro call");
+  assert.ok(sharedLua.indexOf("LPH_NO_VIRTUALIZE = function") < sharedLua.indexOf("LPH_NO_VIRTUALIZE(function"),
+    "the shim must precede every macro call");
+}
+
 const tutorialLuaHooks = rpcBlock("if not isServer then\n    installHook('NetworkStartSoloTutorialSession'", "\n\ninstallHook('SetPlayerModel'");
 runLuaVector(`
   local isServer = false
@@ -3205,6 +3243,7 @@ runLuaVector(`
   end
   function NetworkStartSoloTutorialSession() events[#events + 1] = 'start'; return 7 end
   function NetworkEndTutorialSession() events[#events + 1] = 'end'; return 8 end
+  ${rpcBlock('local hookArgument = {', '\nlocal provenanceCheckedNatives')}
   ${rpcBlock('local function installHook(', '\nlocal function installEntityIntentHook(')}
   ${tutorialLuaHooks}
   assert(NetworkStartSoloTutorialSession() == 7)

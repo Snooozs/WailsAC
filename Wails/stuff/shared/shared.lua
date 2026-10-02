@@ -1,3 +1,17 @@
+-- Luraph v14 resolves LPH_* macros at compile time; the unobfuscated build needs a pass-through.
+-- Same guard as client.lua: under Luraph LPH_OBFUSCATED is true and this block is dead.
+--
+-- What is LPH_NO_VIRTUALIZE in this file (2026-10-02, owner call): the pass-through layer every
+-- event, thread start and hooked native of the resource runs through - readiness, name and ignore
+-- checks, switch checks, entity helpers, the observation throttle, the forward to the original.
+-- Everything that decides or reports stays virtualized: the stack walks (managedCallerInfo,
+-- provenance.*), the block decisions, the reports to Wails, the slot and executor guards, the
+-- routing signature. A pass-through never tail-calls into code that runs provenance.check: that walk
+-- skips its callsite check when the outermost shared.lua frame was reached by a tail call.
+if not LPH_OBFUSCATED then
+    LPH_NO_VIRTUALIZE = function(...) return ... end
+end
+
 local isServer = IsDuplicityVersion()
 local lastObservation = {}
 
@@ -283,16 +297,16 @@ if not isServer and originalType(originalTriggerEvent) == 'function' then
     originalPcall(originalTriggerEvent, installedRuntimeProbeEvent, currentResourceName)
 end
 
-local function wailsRuntimeBootstrapPending()
+local wailsRuntimeBootstrapPending = LPH_NO_VIRTUALIZE(function()
     return not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce
-end
+end)
 
-local function validEventName(eventName)
+local validEventName = LPH_NO_VIRTUALIZE(function(eventName)
     return type(eventName) == 'string'
         and #eventName >= 1
         and #eventName <= 160
         and eventName:find('[%z\r\n]') == nil
-end
+end)
 
 -- Keep FiveM's bootstrap/control-plane events on their native route. WaveShield excludes these
 -- exact events and prefixes as well; protecting them can stop map/session initialization before
@@ -447,10 +461,10 @@ end
 -- Cfx exports are resolved over the local event bus. Keep this separate from
 -- ignoredEventPrefixes: those prefixes are also consulted by the network-event wrappers, while
 -- an export lookup must bypass only the client-local TriggerEvent callsite guard.
-local function isCfxLocalExportEvent(eventName)
+local isCfxLocalExportEvent = LPH_NO_VIRTUALIZE(function(eventName)
     return validEventName(eventName)
         and originalStringSub(eventName, 1, 13) == '__cfx_export_'
-end
+end)
 
 -- ---------------------------------------------------------------------------
 -- Event tokenization (ported 1:1 from the owner-supplied WaveShield source)
@@ -538,7 +552,7 @@ local function refreshEventSubstitution()
     return true
 end
 
-local function isIgnoredEvent(eventName)
+local isIgnoredEvent = LPH_NO_VIRTUALIZE(function(eventName)
     if not validEventName(eventName) then return false end
     if ignoredEventExact[eventName] == true
         or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
@@ -574,7 +588,7 @@ local function isIgnoredEvent(eventName)
         cache.count = cache.count + 1
     end
     return configuredIgnored
-end
+end)
 
 -- Framework callback systems multiplex many business actions over one Cfx event. Bind the
 -- concrete callback name as a route discriminator; authorizing esx:triggerServerCallback alone
@@ -723,27 +737,34 @@ if isServer then
         return eventName, ...
     end
 
-    local function dispatchProtectedEvent(eventName, ...)
+    -- WaveShield's honeypot, replacing the route-policy check that used to sit here. Once
+    -- tokenization is live no legitimate client ever reaches a plaintext name: the wrapped
+    -- TriggerServerEvent sends to convertEvent(name), so arriving here means the caller went around
+    -- it. Before the seed lands the plaintext route is still the real one, so it must stay open -
+    -- banning during that window would ban every joiner. Virtualized; true means drop it.
+    local function plaintextRouteRejected(sender, eventName)
+        refreshEventSubstitution()
+        if eventTokenizationReady() and tokenizedDispatchers[eventName] ~= nil then
+            reportEventViolation(sender, 'plaintext_route', eventName)
+            return true
+        end
+        return false
+    end
+
+    local dispatchProtectedEvent = LPH_NO_VIRTUALIZE(function(eventName, ...)
         local sender = tonumber(source)
         if sender and sender > 0 and networkEvents[eventName] == true
             and not isIgnoredEvent(eventName)
+            and plaintextRouteRejected(sender, eventName)
         then
-            -- WaveShield's honeypot, replacing the route-policy check that used to sit here.
-            -- Once tokenization is live no legitimate client ever reaches a plaintext name: the
-            -- wrapped TriggerServerEvent sends to convertEvent(name), so arriving here means the
-            -- caller went around it. Before the seed lands the plaintext route is still the real
-            -- one, so it must stay open - banning during that window would ban every joiner.
-            refreshEventSubstitution()
-            if eventTokenizationReady() and tokenizedDispatchers[eventName] ~= nil then
-                reportEventViolation(sender, 'plaintext_route', eventName)
-                return nil
-            end
+            return nil
         end
 
         return fanoutProtectedEvent(eventName, ...)
-    end
+    end)
 
-    fanoutProtectedEvent = function(eventName, ...)
+    -- Hands one dispatch to every registered handler; the pass-through layer.
+    fanoutProtectedEvent = LPH_NO_VIRTUALIZE(function(eventName, ...)
         local callbacks = protectedEventCallbacks[eventName]
         if type(callbacks) ~= 'table' then return nil end
         if protectedEventCallbacksDirty[eventName] == true then
@@ -779,7 +800,7 @@ if isServer then
             end
         end
         return nil
-    end
+    end)
 
     -- Registered lazily: a handler added before the seed lands would otherwise keep only its
     -- plaintext route for the rest of the boot, and every trigger against it would then look like
@@ -816,7 +837,7 @@ if isServer then
         local ok, registration = originalPcall(
             originalAddEventHandler,
             eventName,
-            function(...) return dispatchProtectedEvent(eventName, ...) end
+            LPH_NO_VIRTUALIZE(function(...) return dispatchProtectedEvent(eventName, ...) end)
         )
         if not ok then
             protectedEventDispatchers[eventName] = nil
@@ -1391,7 +1412,8 @@ else
     end
     clientFunctionProvenance = provenance.judgeFunction
 
-    local function authoritativeServerCallback()
+    -- Pass-through check: is this dispatch the server's own net event. Runs for every net event.
+    local authoritativeServerCallback = LPH_NO_VIRTUALIZE(function()
         if type(originalRawget) ~= 'function' or originalRawget(_G, 'source') ~= 65535
             or type(originalGetInvokingResource) ~= 'function'
         then
@@ -1399,7 +1421,7 @@ else
         end
         local ok, invokingResource = pcall(originalGetInvokingResource)
         return ok and (invokingResource == nil or invokingResource == false)
-    end
+    end)
 
     -- Local Cfx events legitimately cross resource/VM boundaries (for example
     -- es_extended -> skinchanger). The sender-side localEventDispatchActive flag is intentionally
@@ -1470,9 +1492,21 @@ else
         end)
     end
 
+    -- The decision for a net event that is neither the server's nor ignored: virtualized. Same
+    -- conditions in the same order as the single wrapper had; true means drop the dispatch.
+    local function foreignLocalDispatchBlocked(eventName)
+        if not installedResourceCrossResourceLocalCallback(eventName)
+            and localEventDispatchActive[eventName] ~= true
+        then
+            reportForeignLocalTrigger(eventName)
+            return true
+        end
+        return false
+    end
+
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
-        return function(...)
+        return LPH_NO_VIRTUALIZE(function(...)
             -- A target resource can initialize before Wails in the client resource order. Until
             -- the provider's own start event completes, this wrapper must stay transparent so
             -- framework bootstrap traffic is not held behind an authorization bridge that does
@@ -1482,14 +1516,12 @@ else
             if clientNetworkEvents[eventName] == true
                 and not isIgnoredEvent(eventName)
                 and not authoritativeServerCallback()
-                and not installedResourceCrossResourceLocalCallback(eventName)
-                and localEventDispatchActive[eventName] ~= true
+                and foreignLocalDispatchBlocked(eventName)
             then
-                reportForeignLocalTrigger(eventName)
                 return
             end
             return callback(...)
-        end
+        end)
     end
 
     if not guardOnly and type(originalAddEventHandler) == 'function' then
@@ -1552,19 +1584,34 @@ else
 
     -- txAdmin's monitor only carries the guard block: its own events stay untouched, injected ones
     -- (the menus' favourite target) go through the same walk.
+    -- injectedLocalTriggerBlocked answers false at once while AntiCodeInjection is off; the
+    -- pass-throughs below read the switch first so that case never leaves them.
     if guardOnly and type(originalTriggerEvent) == 'function' then
-        TriggerEvent = function(eventName, ...)
+        TriggerEvent = LPH_NO_VIRTUALIZE(function(eventName, ...)
             if originalType(eventName) == 'string' and not isCfxLocalExportEvent(eventName)
+                and installedGuardSwitches.codeInjection
                 and injectedLocalTriggerBlocked(eventName)
             then
                 return nil
             end
             return originalTriggerEvent(eventName, ...)
-        end
+        end)
+    end
+
+    -- A local trigger into a network-registered handler: managed-caller provenance, then the
+    -- dispatch with the local-dispatch flag held. Virtualized.
+    local function triggerNetEventLocally(eventName, ...)
+        if not managedCallerInfo() then return nil end
+        local previousDispatch = localEventDispatchActive[eventName]
+        if clientNetworkEvents[eventName] == true then localEventDispatchActive[eventName] = true end
+        local results = originalTablePack(originalPcall(originalTriggerEvent, eventName, ...))
+        localEventDispatchActive[eventName] = previousDispatch
+        if results[1] ~= true then originalError(results[2], 0) end
+        return originalTableUnpack(results, 2, results.n)
     end
 
     if not guardOnly and type(originalTriggerEvent) == 'function' then
-        TriggerEvent = function(eventName, ...)
+        TriggerEvent = LPH_NO_VIRTUALIZE(function(eventName, ...)
             if wailsRuntimeBootstrapPending() then
                 return originalTriggerEvent(eventName, ...)
             end
@@ -1573,21 +1620,17 @@ else
             if isCfxLocalExportEvent(eventName) or isIgnoredEvent(eventName) then
                 return originalTriggerEvent(eventName, ...)
             end
-            if injectedLocalTriggerBlocked(eventName) then return nil end
+            if installedGuardSwitches.codeInjection and injectedLocalTriggerBlocked(eventName) then
+                return nil
+            end
             -- A purely local event cannot enter a network-registered handler. Preserve ordinary
             -- framework initialization even when its source is an external manifest chunk; only
             -- local dispatch into a net-safe event needs managed-caller provenance.
             if clientNetworkEvents[eventName] ~= true then
                 return originalTriggerEvent(eventName, ...)
             end
-            if not managedCallerInfo() then return nil end
-            local previousDispatch = localEventDispatchActive[eventName]
-            if clientNetworkEvents[eventName] == true then localEventDispatchActive[eventName] = true end
-            local results = originalTablePack(originalPcall(originalTriggerEvent, eventName, ...))
-            localEventDispatchActive[eventName] = previousDispatch
-            if results[1] ~= true then originalError(results[2], 0) end
-            return originalTableUnpack(results, 2, results.n)
-        end
+            return triggerNetEventLocally(eventName, ...)
+        end)
     end
 
     local installedEventAuthorizer = nil
@@ -1754,36 +1797,46 @@ else
         return originalTrigger(tokenName, signature, ...)
     end
 
+    -- The managed send: caller walk, injected-caller report, authorization and dispatch. Virtualized.
+    -- Reached from the pass-throughs below by tail call, so managedCallerInfo sees the resource's
+    -- caller at the same stack level as before.
+    local function sendManagedServerEvent(eventName, ...)
+        local caller = managedCallerInfo()
+        -- No frame of this resource's files: authorizeInstalledServerEvent drops it below. Say so.
+        if originalType(caller) ~= 'table' and reportInjectedServerEvent then
+            reportInjectedServerEvent('TriggerServerEvent', eventName)
+        end
+        local record = { eventName = eventName, caller = caller, args = originalTablePack(...), latent = false }
+        return authorizeAndDispatchInstalledServerEvent(record)
+    end
+    local function sendManagedLatentServerEvent(eventName, bps, ...)
+        local caller = managedCallerInfo()
+        if originalType(caller) ~= 'table' and reportInjectedServerEvent then
+            reportInjectedServerEvent('TriggerLatentServerEvent', eventName)
+        end
+        local record = { eventName = eventName, caller = caller, args = originalTablePack(...), bps = bps, latent = true }
+        return authorizeAndDispatchInstalledServerEvent(record)
+    end
+
     if not guardOnly and type(originalTriggerServerEvent) == 'function' then
-        TriggerServerEvent = function(eventName, ...)
+        TriggerServerEvent = LPH_NO_VIRTUALIZE(function(eventName, ...)
             if wailsRuntimeBootstrapPending() then
                 return bootstrapServerSend(originalTriggerServerEvent, eventName, nil, false, ...)
             end
             if not wailsRuntimeExportsReady then return nil end
             if isIgnoredEvent(eventName) then return originalTriggerServerEvent(eventName, ...) end
-            local caller = managedCallerInfo()
-            -- No frame of this resource's files: authorizeInstalledServerEvent drops it below. Say so.
-            if originalType(caller) ~= 'table' and reportInjectedServerEvent then
-                reportInjectedServerEvent('TriggerServerEvent', eventName)
-            end
-            local record = { eventName = eventName, caller = caller, args = originalTablePack(...), latent = false }
-            return authorizeAndDispatchInstalledServerEvent(record)
-        end
+            return sendManagedServerEvent(eventName, ...)
+        end)
     end
     if not guardOnly and type(originalTriggerLatentServerEvent) == 'function' then
-        TriggerLatentServerEvent = function(eventName, bps, ...)
+        TriggerLatentServerEvent = LPH_NO_VIRTUALIZE(function(eventName, bps, ...)
             if wailsRuntimeBootstrapPending() then
                 return bootstrapServerSend(originalTriggerLatentServerEvent, eventName, bps, true, ...)
             end
             if not wailsRuntimeExportsReady then return nil end
             if isIgnoredEvent(eventName) then return originalTriggerLatentServerEvent(eventName, bps, ...) end
-            local caller = managedCallerInfo()
-            if originalType(caller) ~= 'table' and reportInjectedServerEvent then
-                reportInjectedServerEvent('TriggerLatentServerEvent', eventName)
-            end
-            local record = { eventName = eventName, caller = caller, args = originalTablePack(...), bps = bps, latent = true }
-            return authorizeAndDispatchInstalledServerEvent(record)
-        end
+            return sendManagedLatentServerEvent(eventName, bps, ...)
+        end)
     end
 end
 
@@ -1804,7 +1857,7 @@ local persistentObservationNatives = {
     NetworkSetTalkerProximity = true, MumbleSetAudioOutputDistance = true,
 }
 
-local function observationDetailKey(nativeName, detail)
+local observationDetailKey = LPH_NO_VIRTUALIZE(function(nativeName, detail)
     -- Movement destinations on a 10m grid: a script moving the player every frame is still
     -- throttled, a jump to somewhere new is not.
     if originalType(detail) == 'table' and detail.x ~= nil and detail.y ~= nil then
@@ -1824,16 +1877,28 @@ local function observationDetailKey(nativeName, detail)
         return originalTostring(detail.field) .. ':' .. originalTostring(detail.value)
     end
     return originalTostring(detail)
-end
+end)
 
-local function vehicleStateDetail(vehicle, value)
+local vehicleStateDetail = LPH_NO_VIRTUALIZE(function(vehicle, value)
     local entityNetId = nil
     if originalType(NetworkGetNetworkIdFromEntity) == 'function' and vehicle and vehicle ~= 0 then
         local ok, result = originalPcall(NetworkGetNetworkIdFromEntity, vehicle)
         if ok then entityNetId = tonumber(result) end
     end
     return { entityNetId = entityNetId, value = value }
-end
+end)
+
+-- Argument pickers for the hooks below: which argument is the observed detail. Shared, so the
+-- per-call resolvers are not a closure each.
+local hookArgument = {
+    first = LPH_NO_VIRTUALIZE(function(value) return value end),
+    second = LPH_NO_VIRTUALIZE(function(_, value) return value end),
+    third = LPH_NO_VIRTUALIZE(function(_, _, value) return value end),
+    fourth = LPH_NO_VIRTUALIZE(function(_, _, _, value) return value end),
+    fifth = LPH_NO_VIRTUALIZE(function(_, _, _, _, value) return value end),
+    yes = LPH_NO_VIRTUALIZE(function() return true end),
+    no = LPH_NO_VIRTUALIZE(function() return false end),
+}
 
 local provenanceCheckedNatives = {
     GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,
@@ -1847,41 +1912,8 @@ local provenanceCheckedNatives = {
     DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
 }
 
-local function observe(action, nativeName, target, detail)
-    if not wailsRuntimeExportsReady then return end
-    local now = GetGameTimer()
-    if action ~= 'entity' then
-        -- Server-side observations are per player, so the throttle has to be keyed per player too.
-        -- Keyed by native alone, the common framework pattern of looping over GetPlayers() and
-        -- calling the same native for each of them (teleport, protection, model) collapsed into a
-        -- single observation: everyone after the first player got no authorised-action window and
-        -- could be banned for an action their own server performed. The interval itself is
-        -- unchanged, so a single player can still trigger no more observations than before.
-        -- lastObservation therefore grows with natives x player slots, which is bounded by
-        -- maxClients and holds two small values per entry.
-        local observationKey = action .. '\0' .. nativeName
-        if isServer then
-            observationKey = observationKey .. '\0' .. originalTostring(tonumber(target) or target)
-        end
-        local detailKey = observationDetailKey(nativeName, detail)
-        local previous = lastObservation[observationKey]
-        local minimumInterval = persistentObservationNatives[nativeName] == true and 1000 or 250
-        if originalType(previous) == 'table' and previous.detail == detailKey
-            and now >= previous.at and now - previous.at < minimumInterval
-        then
-            return
-        end
-        -- Overwrite the existing entry rather than replacing it. lastObservation grows with
-        -- natives x player slots and every accepted observation used to allocate a fresh
-        -- two-field table for a key that almost always already had one. The entry is private to
-        -- this throttle and is only ever read through the comparison above, so rewriting the two
-        -- fields is indistinguishable from swapping the table.
-        if originalType(previous) == 'table' then
-            previous.at, previous.detail = now, detailKey
-        else
-            lastObservation[observationKey] = { at = now, detail = detailKey }
-        end
-    end
+-- The send half of an observation: the provenance flag and the export call. Virtualized.
+local function sendObservation(action, nativeName, target, detail)
     if isServer then
         if action == 'entity' then
             pcall(function()
@@ -1916,37 +1948,78 @@ local function observe(action, nativeName, target, detail)
     end)
 end
 
-local function clientPed(entity)
+-- The pass-through half: readiness and the per-native throttle, then the send as a statement (not a
+-- tail call - sendObservation runs provenance.check, see the note at the top of this file).
+local observe = LPH_NO_VIRTUALIZE(function(action, nativeName, target, detail)
+    if not wailsRuntimeExportsReady then return end
+    local now = GetGameTimer()
+    if action ~= 'entity' then
+        -- Server-side observations are per player, so the throttle has to be keyed per player too.
+        -- Keyed by native alone, the common framework pattern of looping over GetPlayers() and
+        -- calling the same native for each of them (teleport, protection, model) collapsed into a
+        -- single observation: everyone after the first player got no authorised-action window and
+        -- could be banned for an action their own server performed. The interval itself is
+        -- unchanged, so a single player can still trigger no more observations than before.
+        -- lastObservation therefore grows with natives x player slots, which is bounded by
+        -- maxClients and holds two small values per entry.
+        local observationKey = action .. '\0' .. nativeName
+        if isServer then
+            observationKey = observationKey .. '\0' .. originalTostring(tonumber(target) or target)
+        end
+        local detailKey = observationDetailKey(nativeName, detail)
+        local previous = lastObservation[observationKey]
+        local minimumInterval = persistentObservationNatives[nativeName] == true and 1000 or 250
+        if originalType(previous) == 'table' and previous.detail == detailKey
+            and now >= previous.at and now - previous.at < minimumInterval
+        then
+            return
+        end
+        -- Overwrite the existing entry rather than replacing it. lastObservation grows with
+        -- natives x player slots and every accepted observation used to allocate a fresh
+        -- two-field table for a key that almost always already had one. The entry is private to
+        -- this throttle and is only ever read through the comparison above, so rewriting the two
+        -- fields is indistinguishable from swapping the table.
+        if originalType(previous) == 'table' then
+            previous.at, previous.detail = now, detailKey
+        else
+            lastObservation[observationKey] = { at = now, detail = detailKey }
+        end
+    end
+    sendObservation(action, nativeName, target, detail)
+end)
+
+-- The entity helpers below only answer "which player does this call act on"; pass-through layer.
+local clientPed = LPH_NO_VIRTUALIZE(function(entity)
     return not isServer and entity == PlayerPedId() and entity or nil
-end
+end)
 
-local function clientPlayer(player)
+local clientPlayer = LPH_NO_VIRTUALIZE(function(player)
     return not isServer and player == PlayerId() and player or nil
-end
+end)
 
-local function serverPlayerForPed(ped)
+local serverPlayerForPed = LPH_NO_VIRTUALIZE(function(ped)
     if not isServer or not ped or ped == 0 or type(IsPedAPlayer) ~= 'function'
         or not IsPedAPlayer(ped) or type(NetworkGetEntityOwner) ~= 'function'
     then
         return nil
     end
     return NetworkGetEntityOwner(ped)
-end
+end)
 
-local function playerPedTarget(ped)
+local playerPedTarget = LPH_NO_VIRTUALIZE(function(ped)
     if isServer then return serverPlayerForPed(ped) end
     return clientPed(ped)
-end
+end)
 
-local function playerTarget(player)
+local playerTarget = LPH_NO_VIRTUALIZE(function(player)
     if isServer then
         local target = tonumber(player)
         return target and target > 0 and GetPlayerName(target) ~= nil and target or nil
     end
     return clientPlayer(player)
-end
+end)
 
-local function vehicleTarget(vehicle)
+local vehicleTarget = LPH_NO_VIRTUALIZE(function(vehicle)
     if not vehicle or vehicle == 0 then return nil end
     if isServer then
         if type(NetworkGetEntityOwner) == 'function' then
@@ -1959,7 +2032,7 @@ local function vehicleTarget(vehicle)
     local ped = PlayerPedId()
     return type(GetVehiclePedIsIn) == 'function' and vehicle == GetVehiclePedIsIn(ped, false)
         and vehicle or nil
-end
+end)
 
 -- In monitor nothing is observed: txAdmin's own teleports and heals must never mint a witness, and
 -- the injection guard below wraps the untouched natives there.
@@ -1967,7 +2040,7 @@ local function installHook(nativeName, action, predicate, detailResolver)
     if guardOnly then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
-    _G[nativeName] = function(...)
+    _G[nativeName] = LPH_NO_VIRTUALIZE(function(...)
         local target = true
         if predicate then
             local ok, result = pcall(predicate, ...)
@@ -1982,74 +2055,74 @@ local function installHook(nativeName, action, predicate, detailResolver)
             observe(action, nativeName, target, detail)
         end
         return original(...)
-    end
+    end)
 end
 
 local function installEntityIntentHook(nativeName, modelResolver)
     if guardOnly then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
-    _G[nativeName] = function(...)
+    _G[nativeName] = LPH_NO_VIRTUALIZE(function(...)
         local ok, model = pcall(modelResolver, ...)
         if ok and model ~= nil then observe('entity', nativeName, true, model) end
         return original(...)
-    end
+    end)
 end
 
-local function entityModel(entity)
+local entityModel = LPH_NO_VIRTUALIZE(function(entity)
     if type(GetEntityModel) ~= 'function' or not entity or entity == 0 then return nil end
     return GetEntityModel(entity)
-end
+end)
 
 -- Where the native sends the player: the server excuses a teleport only if it lands there.
-local function coordinateDestination(_, x, y, z)
+local coordinateDestination = LPH_NO_VIRTUALIZE(function(_, x, y, z)
     x, y, z = tonumber(x), tonumber(y), tonumber(z)
     if isServer or not x or not y or not z then return nil end
     return { x = x, y = y, z = z }
-end
-local function vehicleDestination(_, vehicle)
+end)
+local vehicleDestination = LPH_NO_VIRTUALIZE(function(_, vehicle)
     if isServer or type(GetEntityCoords) ~= 'function' or not vehicle or vehicle == 0 then return nil end
     local ok, coords = pcall(GetEntityCoords, vehicle)
     if not ok or coords == nil then return nil end
     return { x = coords.x, y = coords.y, z = coords.z }
-end
+end)
 installHook('SetPedCoordsKeepVehicle', 'movement', playerPedTarget, coordinateDestination)
 for _, nativeName in ipairs({ 'SetPedIntoVehicle', 'TaskWarpPedIntoVehicle' }) do
     installHook(nativeName, 'movement', playerPedTarget, vehicleDestination)
 end
 -- A script moving the player's own vehicle moves the player with it (garage, interior, impound).
 -- Server side only the driver counts: an empty car's network owner is just whoever stands nearby.
-local function movedPlayerTarget(entity)
+local movedPlayerTarget = LPH_NO_VIRTUALIZE(function(entity)
     local target = playerPedTarget(entity)
     if target or not entity or entity == 0 then return target end
     if not isServer then return vehicleTarget(entity) end
     if type(GetPedInVehicleSeat) ~= 'function' then return nil end
     return serverPlayerForPed(GetPedInVehicleSeat(entity, -1))
-end
+end)
 for _, nativeName in ipairs({ 'SetEntityCoords', 'SetEntityCoordsNoOffset' }) do
     installHook(nativeName, 'movement', movedPlayerTarget, coordinateDestination)
 end
 installHook('StartPlayerTeleport', 'movement', playerTarget, coordinateDestination)
 if not isServer then
-    installHook('NetworkStartSoloTutorialSession', 'tutorial', nil, function() return true end)
-    installHook('NetworkEndTutorialSession', 'tutorial', nil, function() return false end)
+    installHook('NetworkStartSoloTutorialSession', 'tutorial', nil, hookArgument.yes)
+    installHook('NetworkEndTutorialSession', 'tutorial', nil, hookArgument.no)
 end
 
 installHook('SetPlayerModel', 'appearance', playerTarget)
 installHook('SetVehicleNumberPlateText', 'appearance', vehicleTarget)
 if not isServer then installHook('SetDefaultVehicleNumberPlateTextPattern', 'appearance') end
-installHook('SetEntityVisible', 'appearance', playerPedTarget, function(_, toggle) return toggle end)
-installHook('SetEntityAlpha', 'appearance', playerPedTarget, function(_, alpha) return alpha end)
-installHook('ResetEntityAlpha', 'appearance', playerPedTarget, function() return false end)
-installHook('SetPedCanRagdoll', 'appearance', playerPedTarget, function(_, toggle) return toggle end)
-installHook('SetPedCanRagdollFromPlayerImpact', 'appearance', playerPedTarget, function(_, toggle) return toggle end)
+installHook('SetEntityVisible', 'appearance', playerPedTarget, hookArgument.second)
+installHook('SetEntityAlpha', 'appearance', playerPedTarget, hookArgument.second)
+installHook('ResetEntityAlpha', 'appearance', playerPedTarget, hookArgument.no)
+installHook('SetPedCanRagdoll', 'appearance', playerPedTarget, hookArgument.second)
+installHook('SetPedCanRagdollFromPlayerImpact', 'appearance', playerPedTarget, hookArgument.second)
 
 for _, nativeName in ipairs({
     'SetEntityHealth', 'ResurrectPed', 'ReviveInjuredPed',
 }) do
     installHook(nativeName, 'protection', playerPedTarget)
 end
-installHook('SetEntityProofs', 'protection', playerPedTarget, function(
+installHook('SetEntityProofs', 'protection', playerPedTarget, LPH_NO_VIRTUALIZE(function(
     _, bulletProof, fireProof, explosionProof, collisionProof, meleeProof,
     steamProof, p7, drownProof
 )
@@ -2058,11 +2131,11 @@ installHook('SetEntityProofs', 'protection', playerPedTarget, function(
         collisionProof = collisionProof, meleeProof = meleeProof, steamProof = steamProof,
         p7 = p7, drownProof = drownProof,
     }
-end)
-installHook('SetEntityCanBeDamaged', 'protection', playerPedTarget, function(_, toggle) return toggle end)
-installHook('SetEntityInvincible', 'protection', playerPedTarget, function(_, toggle) return toggle end)
+end))
+installHook('SetEntityCanBeDamaged', 'protection', playerPedTarget, hookArgument.second)
+installHook('SetEntityInvincible', 'protection', playerPedTarget, hookArgument.second)
 if not isServer then installHook('NetworkResurrectLocalPlayer', 'protection') end
-installHook('SetPlayerInvincible', 'protection', playerTarget, function(_, toggle) return toggle end)
+installHook('SetPlayerInvincible', 'protection', playerTarget, hookArgument.second)
 
 for _, nativeName in ipairs({ 'RestorePlayerStamina', 'ResetPlayerStamina' }) do
     installHook(nativeName, 'stamina', playerTarget)
@@ -2072,7 +2145,7 @@ end
 -- observed at most once per 5s: the witness window is minutes long.
 if not isServer then
     local speedObservedAt = {}
-    local function boostedTarget(nativeName, target, value)
+    local boostedTarget = LPH_NO_VIRTUALIZE(function(nativeName, target, value)
         value = tonumber(value)
         if not target or not value or value <= 1.0 then return nil end
         local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
@@ -2080,16 +2153,16 @@ if not isServer then
         if last and now >= last and now - last < 5000 then return nil end
         speedObservedAt[nativeName] = now
         return target
-    end
-    installHook('SetRunSprintMultiplierForPlayer', 'stamina', function(player, multiplier)
+    end)
+    installHook('SetRunSprintMultiplierForPlayer', 'stamina', LPH_NO_VIRTUALIZE(function(player, multiplier)
         return boostedTarget('SetRunSprintMultiplierForPlayer', clientPlayer(player), multiplier)
-    end)
-    installHook('SetSwimMultiplierForPlayer', 'stamina', function(player, multiplier)
+    end))
+    installHook('SetSwimMultiplierForPlayer', 'stamina', LPH_NO_VIRTUALIZE(function(player, multiplier)
         return boostedTarget('SetSwimMultiplierForPlayer', clientPlayer(player), multiplier)
-    end)
-    installHook('SetPedMoveRateOverride', 'stamina', function(ped, rate)
+    end))
+    installHook('SetPedMoveRateOverride', 'stamina', LPH_NO_VIRTUALIZE(function(ped, rate)
         return boostedTarget('SetPedMoveRateOverride', clientPed(ped), rate)
-    end)
+    end))
 end
 
 for _, nativeName in ipairs({
@@ -2104,11 +2177,11 @@ for _, nativeName in ipairs({
 }) do
     installHook(nativeName, 'vehicle', vehicleTarget, vehicleStateDetail)
 end
-installHook('SetVehicleHandlingFloat', 'vehicle', vehicleTarget, function(vehicle, _, field, value)
+installHook('SetVehicleHandlingFloat', 'vehicle', vehicleTarget, LPH_NO_VIRTUALIZE(function(vehicle, _, field, value)
     local detail = vehicleStateDetail(vehicle, value)
     detail.field = field
     return detail
-end)
+end))
 
 for _, nativeName in ipairs({
     'AddAmmoToPed', 'AddAmmoToPedByType', 'AddPedAmmo', 'RefillAmmoInstantly',
@@ -2117,21 +2190,21 @@ for _, nativeName in ipairs({
 }) do
     installHook(nativeName, 'weapon', playerPedTarget)
 end
-installHook('GiveWeaponToPed', 'weapon', playerPedTarget, function(_, weaponHash) return weaponHash end)
+installHook('GiveWeaponToPed', 'weapon', playerPedTarget, hookArgument.second)
 -- Same first two parameters as GiveWeaponToPed and the same meaning. Framework spawn loadouts
 -- reach for it constantly (ESX job scripts in particular), and without the hook every weapon
 -- handed over this way was unattributed by construction - the player was then banned for their
 -- own loadout. The server normalises it back to GiveWeaponToPed before pushing the attribution.
-installHook('GiveDelayedWeaponToPed', 'weapon', playerPedTarget, function(_, weaponHash) return weaponHash end)
-installHook('RemoveWeaponFromPed', 'weapon', playerPedTarget, function(_, weaponHash) return weaponHash end)
-installHook('RemoveAllPedWeapons', 'weapon', playerPedTarget, function() return true end)
+installHook('GiveDelayedWeaponToPed', 'weapon', playerPedTarget, hookArgument.second)
+installHook('RemoveWeaponFromPed', 'weapon', playerPedTarget, hookArgument.second)
+installHook('RemoveAllPedWeapons', 'weapon', playerPedTarget, hookArgument.yes)
 
-installEntityIntentHook('CreateObject', function(model) return model end)
-installEntityIntentHook('CreateObjectNoOffset', function(model) return model end)
-installEntityIntentHook('CreateVehicle', function(model) return model end)
-installEntityIntentHook('CreateVehicleServerSetter', function(model) return model end)
-installEntityIntentHook('CreatePed', function(_, model) return model end)
-installEntityIntentHook('CreatePedInsideVehicle', function(_, _, model) return model end)
+installEntityIntentHook('CreateObject', hookArgument.first)
+installEntityIntentHook('CreateObjectNoOffset', hookArgument.first)
+installEntityIntentHook('CreateVehicle', hookArgument.first)
+installEntityIntentHook('CreateVehicleServerSetter', hookArgument.first)
+installEntityIntentHook('CreatePed', hookArgument.second)
+installEntityIntentHook('CreatePedInsideVehicle', hookArgument.third)
 installEntityIntentHook('ClonePed', entityModel)
 installEntityIntentHook('ClonePedEx', entityModel)
 
@@ -2139,21 +2212,21 @@ if not isServer then
     for _, nativeName in ipairs({
         'SetWeaponDamageModifier', 'SetWeaponDamageModifierThisFrame', 'N_0x4757f00bc6323cfe',
     }) do
-        installHook(nativeName, 'weapon', nil, function(weaponHash, value)
+        installHook(nativeName, 'weapon', nil, LPH_NO_VIRTUALIZE(function(weaponHash, value)
             return { weaponHash = weaponHash, value = value }
-        end)
+        end))
     end
     installHook('CreateWeaponObject', 'weapon')
 
     installHook('NetworkRegisterEntityAsNetworked', 'entity')
-    installEntityIntentHook('AddExplosion', function(_, _, _, explosionType) return explosionType end)
-    installEntityIntentHook('AddOwnedExplosion', function(_, _, _, _, explosionType) return explosionType end)
+    installEntityIntentHook('AddExplosion', hookArgument.fourth)
+    installEntityIntentHook('AddOwnedExplosion', hookArgument.fifth)
     for _, nativeName in ipairs({
         'StartNetworkedParticleFxLoopedOnEntity', 'StartNetworkedParticleFxLoopedOnEntityBone',
         'StartNetworkedParticleFxNonLoopedAtCoord', 'StartNetworkedParticleFxNonLoopedOnEntity',
         'StartNetworkedParticleFxNonLoopedOnEntityBone', 'StartNetworkedParticleFxNonLoopedOnPedBone',
     }) do
-        installEntityIntentHook(nativeName, function(effectName) return effectName end)
+        installEntityIntentHook(nativeName, hookArgument.first)
     end
 
     for _, nativeName in ipairs({
@@ -2161,22 +2234,22 @@ if not isServer then
     }) do
         local original = _G[nativeName]
         if not guardOnly and type(original) == 'function' then
-            _G[nativeName] = function(cameraType, ...)
+            _G[nativeName] = LPH_NO_VIRTUALIZE(function(cameraType, ...)
                 local handle = original(cameraType, ...)
                 pcall(observe, 'camera', nativeName, true, { handle = handle, cameraType = cameraType })
                 return handle
-            end
+            end)
         end
     end
-    installHook('DestroyCam', 'camera', nil, function(handle) return handle end)
+    installHook('DestroyCam', 'camera', nil, hookArgument.first)
     installHook('DestroyAllCams', 'camera')
-    installHook('RenderScriptCams', 'camera', nil, function(render, ease, easeTime)
+    installHook('RenderScriptCams', 'camera', nil, LPH_NO_VIRTUALIZE(function(render, ease, easeTime)
         return { toggle = render, ease = ease, easeTime = easeTime }
-    end)
-    installHook('NetworkSetInSpectatorMode', 'camera', nil, function(toggle) return toggle end)
-    installHook('NetworkSetInSpectatorModeExtended', 'camera', nil, function(toggle) return toggle end)
-    installHook('SetNightvision', 'camera', nil, function(toggle) return toggle end)
-    installHook('SetSeethrough', 'camera', nil, function(toggle) return toggle end)
+    end))
+    installHook('NetworkSetInSpectatorMode', 'camera', nil, hookArgument.first)
+    installHook('NetworkSetInSpectatorModeExtended', 'camera', nil, hookArgument.first)
+    installHook('SetNightvision', 'camera', nil, hookArgument.first)
+    installHook('SetSeethrough', 'camera', nil, hookArgument.first)
 
     for _, nativeName in ipairs({
         'DisplayOnscreenKeyboard', 'DisplayOnscreenKeyboardWithLongerInitialString',
@@ -2185,14 +2258,14 @@ if not isServer then
     }) do
         installHook(nativeName, 'ui')
     end
-    installHook('RequestStreamedTextureDict', 'ui', nil, function(textureDict) return textureDict end)
-    installHook('DrawSprite', 'ui', nil, function(textureDict) return textureDict end)
-    installHook('CreateRuntimeTxd', 'ui', nil, function(textureDict) return textureDict end)
+    installHook('RequestStreamedTextureDict', 'ui', nil, hookArgument.first)
+    installHook('DrawSprite', 'ui', nil, hookArgument.first)
+    installHook('CreateRuntimeTxd', 'ui', nil, hookArgument.first)
 
     for _, nativeName in ipairs({
         'MumbleSetTalkerProximity', 'NetworkSetTalkerProximity', 'MumbleSetAudioOutputDistance',
     }) do
-        installHook(nativeName, 'voice', nil, function(distance) return distance end)
+        installHook(nativeName, 'voice', nil, hookArgument.first)
     end
 
     -- Injection guard (AntiCodeInjection). Spawn/kill natives are only ever called by this
@@ -2292,26 +2365,32 @@ if not isServer then
             originalExports.Wails:ReportInstalledInjection(nativeName, eventName)
         end)
     end
+    -- reportInjectedCall returns at once unless Wails is ready and AntiCodeInjection is on; the
+    -- pass-throughs read both first. The call stays a statement (see the note at the top).
     for nativeName, hash in pairs(injectionGuardNatives) do
         if hash then injectionGuardHashes[hash] = nativeName end
         local original = _G[nativeName]
         if originalType(original) == 'function' then
-            _G[nativeName] = function(...)
-                reportInjectedCall(nativeName)
+            _G[nativeName] = LPH_NO_VIRTUALIZE(function(...)
+                if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
+                    reportInjectedCall(nativeName)
+                end
                 return original(...)
-            end
+            end)
         end
     end
     local originalInvokeNative = originalCitizenInternals.InvokeNative
     if originalType(originalInvokeNative) == 'function' and originalType(Citizen) == 'table' then
-        local guardedInvokeNative = function(hash, ...)
-            local nativeName = injectionGuardHashes[hash]
-            if nativeName == nil and originalType(hash) == 'string' then
-                nativeName = injectionGuardHashes[tonumber(hash)]
+        local guardedInvokeNative = LPH_NO_VIRTUALIZE(function(hash, ...)
+            if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
+                local nativeName = injectionGuardHashes[hash]
+                if nativeName == nil and originalType(hash) == 'string' then
+                    nativeName = injectionGuardHashes[tonumber(hash)]
+                end
+                if nativeName ~= nil then reportInjectedCall(nativeName) end
             end
-            if nativeName ~= nil then reportInjectedCall(nativeName) end
             return originalInvokeNative(hash, ...)
-        end
+        end)
         Citizen.InvokeNative = guardedInvokeNative
         -- The Tier A watcher below compares against this table: our wrapper is the expected slot.
         originalCitizenInternals.InvokeNative = guardedInvokeNative
@@ -2389,12 +2468,19 @@ if not isServer then
             originalExports.Wails:ReportInstalledThreadInjection(kind, finding)
         end)
     end
+    -- checkThread returns at once unless Wails is ready and one of its two switches is on; the
+    -- pass-through reads them first. A direct statement call, so checkThread's stack level 3 is
+    -- still the thread's starter.
     function executorGuard.wrap(kind, original)
         if originalType(original) ~= 'function' then return nil end
-        return function(...)
-            executorGuard.checkThread(kind)
+        return LPH_NO_VIRTUALIZE(function(...)
+            if wailsRuntimeExportsReady
+                and (installedGuardSwitches.threadInjection or installedGuardSwitches.executorApi)
+            then
+                executorGuard.checkThread(kind)
+            end
             return original(...)
-        end
+        end)
     end
     executorGuard.createThread = executorGuard.wrap('CreateThread', originalCreateThread)
     if executorGuard.createThread then CreateThread = executorGuard.createThread end

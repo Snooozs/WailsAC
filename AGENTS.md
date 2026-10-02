@@ -2342,6 +2342,26 @@ deployed/getestet.
     Panel wirkt damit nach höchstens 5 s. Ein fehlgeschlagener Export-Aufruf wird nicht gecacht. Wer die
     Antwort von `IsInstalledEventIgnored` künftig von etwas anderem abhängig macht (Spielerzustand, Zeit),
     muss den Cache mitziehen. Test: Cache-Vektor in `test-shared-installer.mjs`.
+  - **`shared.lua` hat eine unvirtualisierte Durchreich-Schicht (Owner-Entscheidung 2026-10-02).**
+    `shared.lua` läuft in jeder instrumentierten Resource, jeder Aufruf durch einen Wrapper war voll
+    virtualisierter Code. `LPH_NO_VIRTUALIZE` tragen jetzt nur die Teile, die fremden Traffic
+    durchreichen und nichts entscheiden: Bereitschafts-, Namens- und Ignore-Prüfungen
+    (`validEventName`, `isIgnoredEvent` samt Cache, `isCfxLocalExportEvent`, `authoritativeServerCallback`),
+    die äußeren Wrapper von `TriggerEvent`/`TriggerServerEvent`/`TriggerLatentServerEvent`, Event-Handler,
+    `CreateThread`/`SetTimeout`, Native-Hooks und Injection-Guard samt `Citizen.InvokeNative`, die
+    Entitäts-Helfer und Argument-Picker (`hookArgument`) der Hooks, die Beobachtungs-Drosselung
+    (`observe`) und serverseitig `dispatchProtectedEvent`/`fanoutProtectedEvent`. Die Wrapper lesen den
+    Guard-Schalter selbst und rufen den Prüfteil nur, wenn er an ist (der Prüfteil kehrte bei
+    ausgeschaltetem Schalter ohnehin sofort zurück). **Virtualisiert bleibt alles, was entscheidet oder
+    meldet:** `managedCallerInfo`, `provenance.*`, `sendObservation`, `injectedLocalTriggerBlocked`,
+    `reportInjectedCall`, `foreignLocalDispatchBlocked`, `triggerNetEventLocally`,
+    `sendManaged(Latent)ServerEvent`, `plaintextRouteRejected`, Signatur erzeugen/prüfen,
+    `slotWatch`, `executorGuard`. **Regel:** Ein Durchreicher ruft Code mit `provenance.check` nie per
+    Tail-Call (`return f(...)`), sonst ist der äußerste `shared.lua`-Frame ein Tail-Call und die
+    Aufrufstellen-Prüfung entfällt. Am Dateianfang steht derselbe Makro-Shim wie in `client.lua` (nur
+    ohne `LPH_OBFUSCATED`). `test-shared-installer.mjs` pinnt Zuordnung, Tail-Call-Verbot und Shim.
+    **Offen (nur am obfuskierten Build prüfbar):** Joins und Server-Events laufen (die Aufrufer-Suche von
+    `managedCallerInfo` ist frame-tiefen-robust, aber nur fengari-geprüft), dann resmon.
 - **`AntiSlowNoClip` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, aus; nie auf einem
   FXServer gelaufen).** Die Rate-Lanes (`NoClip` horizontal ab 12 m/s, vertikal ab 8 m/s,
   `AntiReplicatedFastRun` ab 9,5 m/s) sehen langsames Noclip nicht. Diese Lane urteilt im

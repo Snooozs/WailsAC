@@ -215,8 +215,11 @@ assert.match(
   "server-side observation throttle must be keyed per target player",
 );
 assert.match(sharedLua, /weaponHash = weaponHash, value = value/);
-assert.match(sharedLua, /installHook\('RequestStreamedTextureDict'.*textureDict/s);
-assert.match(sharedLua, /installHook\(nativeName, 'voice'.*return distance/s);
+// Detail = the native's first argument (the texture dict, the voice distance), through the shared
+// argument pickers since 2026-10-02.
+assert.match(sharedLua, /installHook\('RequestStreamedTextureDict', 'ui', nil, hookArgument\.first\)/);
+assert.match(sharedLua, /installHook\(nativeName, 'voice', nil, hookArgument\.first\)/);
+assert.match(sharedLua, /first = LPH_NO_VIRTUALIZE\(function\(value\) return value end\),\s*\n\s*second = LPH_NO_VIRTUALIZE\(function\(_, value\) return value end\),\s*\n\s*third = LPH_NO_VIRTUALIZE\(function\(_, _, value\) return value end\),\s*\n\s*fourth = LPH_NO_VIRTUALIZE\(function\(_, _, _, value\) return value end\),\s*\n\s*fifth = LPH_NO_VIRTUALIZE\(function\(_, _, _, _, value\) return value end\),\s*\n\s*yes = LPH_NO_VIRTUALIZE\(function\(\) return true end\),\s*\n\s*no = LPH_NO_VIRTUALIZE\(function\(\) return false end\),/);
 assert.match(sharedJs, /wrapEntityIntent\("AddExplosion"/);
 assert.match(sharedJs, /\(weaponHash, value\) => \(\{ weaponHash, value \}\)/);
 assert.match(sharedLua, /RenderScriptCams'.*toggle = render, ease = ease, easeTime = easeTime/s);
@@ -757,8 +760,14 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     'ReviveInjuredPed', 'NetworkResurrectLocalPlayer']) {
     assert.ok(sharedProvenanceNames.includes(name), `${name} must be provenance-checked`);
   }
-  const observeBody = sharedLua.slice(sharedLua.indexOf('local function observe(action, nativeName, target, detail)'));
-  const clientObserve = observeBody.slice(observeBody.indexOf('local unmanaged = nil'), observeBody.indexOf('local function clientPed('));
+  // Since 2026-10-02 the provenance part of observe() is its virtualized send half.
+  const observeBody = sharedLua.slice(sharedLua.indexOf('local function sendObservation(action, nativeName, target, detail)'));
+  const clientObserve = observeBody.slice(observeBody.indexOf('local unmanaged = nil'), observeBody.indexOf('local observe = LPH_NO_VIRTUALIZE('));
+  assert.ok(clientObserve.length > 0, "sendObservation's client half not found");
+  // The pass-through half calls the send as a statement, never as a tail call: a tail call would
+  // make provenance.check skip its callsite check on every observation.
+  assert.match(sharedLua, /\n    sendObservation\(action, nativeName, target, detail\)\nend\)/);
+  assert.doesNotMatch(sharedLua, /return sendObservation\(/);
   assert.match(clientObserve, /provenanceCheckedNatives\[nativeName\] == true and originalType\(clientCallerProvenance\) == 'function'/);
   assert.match(clientObserve, /unmanaged = callerOk and finding ~= nil or nil/);
   assert.match(clientObserve, /if unmanaged and nativeName == 'SetPedMoveRateOverride' then\s*pcall\(function\(\)\s*originalExports\.Wails:ReportInstalledInjection\(nativeName, nil, finding\)/);
@@ -817,8 +826,12 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   assert.match(body, /if not Trusted\.admitInstalledInjectionReport\(invokingResource\) then return false end/);
   assert.match(body, /report\('AntiMonitorInjection'/);
   assert.match(body, /report\('AntiCodeInjection'/);
+  // Since 2026-10-02 the report and drop sit in the virtualized half the pass-through handler calls
+  // last in its condition chain, after the server and ignore checks.
+  const blocked = sharedLua.slice(sharedLua.indexOf('local function foreignLocalDispatchBlocked(eventName)'));
+  assert.match(blocked.slice(0, 600), /localEventDispatchActive\[eventName\] ~= true\s*then\s*reportForeignLocalTrigger\(eventName\)\s*return true\s*end\s*return false/);
   const guarded = sharedLua.slice(sharedLua.indexOf('local function guardedClientHandler(eventName, callback)'));
-  assert.match(guarded.slice(0, 1600), /localEventDispatchActive\[eventName\] ~= true\s*then\s*reportForeignLocalTrigger\(eventName\)\s*return\s*end/);
+  assert.match(guarded.slice(0, 1600), /if clientNetworkEvents\[eventName\] == true\s*and not isIgnoredEvent\(eventName\)\s*and not authoritativeServerCallback\(\)\s*and foreignLocalDispatchBlocked\(eventName\)\s*then\s*return\s*end\s*return callback\(\.\.\.\)/);
 }
 
 // AntiExecutorApi / AntiThreadInjection: shared.lua and the client agree on the executor API names,
@@ -986,8 +999,11 @@ assert.match(sharedTypes, /CONFIGURATION_KEYS_SINCE_WIDE_POLICY[^\n]*"AntiMoveme
   assert.match(exportBody, /if localEvent then\s*return report\('AntiCodeInjection'/);
   assert.match(sharedLua, /originalPcall\(clientCallerProvenance, 'TriggerEvent', true\)/);
   assert.match(sharedLua, /local blocked = reportOk and accepted == true/);
-  assert.match(sharedLua, /if isCfxLocalExportEvent\(eventName\) or isIgnoredEvent\(eventName\) then\s*return originalTriggerEvent\(eventName, \.\.\.\)\s*end\s*if injectedLocalTriggerBlocked\(eventName\) then return nil end/);
-  assert.match(sharedLua, /if guardOnly and type\(originalTriggerEvent\) == 'function' then\s*TriggerEvent = function\(eventName, \.\.\.\)\s*if originalType\(eventName\) == 'string' and not isCfxLocalExportEvent\(eventName\)\s*and injectedLocalTriggerBlocked\(eventName\)/);
+  // The pass-throughs read the switch before calling the guard (2026-10-02); the guard itself still
+  // answers false while the switch is off, so the switch read changes nothing but the cost.
+  assert.match(sharedLua, /local function injectedLocalTriggerBlocked\(eventName\)\s*if not wailsRuntimeExportsReady or not installedGuardSwitches\.codeInjection/);
+  assert.match(sharedLua, /if isCfxLocalExportEvent\(eventName\) or isIgnoredEvent\(eventName\) then\s*return originalTriggerEvent\(eventName, \.\.\.\)\s*end\s*if installedGuardSwitches\.codeInjection and injectedLocalTriggerBlocked\(eventName\) then\s*return nil\s*end/);
+  assert.match(sharedLua, /if guardOnly and type\(originalTriggerEvent\) == 'function' then\s*TriggerEvent = LPH_NO_VIRTUALIZE\(function\(eventName, \.\.\.\)\s*if originalType\(eventName\) == 'string' and not isCfxLocalExportEvent\(eventName\)\s*and installedGuardSwitches\.codeInjection\s*and injectedLocalTriggerBlocked\(eventName\)/);
 }
 
 // A weapon handed over by injected code must not mint an attribution while AntiCodeInjection is on.

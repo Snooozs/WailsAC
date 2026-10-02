@@ -793,14 +793,14 @@ assert.match(sharedLua, /\['onClientMapStart'\] = true/);
 assert.match(sharedLua, /\['getMapDirectives'\] = true/);
 assert.match(sharedLua, /'mapmanager:'/);
 assert.match(sharedLua, /for level = 3, 100 do/);
-assert.match(sharedLua, /local function isCfxLocalExportEvent/);
+assert.match(sharedLua, /local isCfxLocalExportEvent = LPH_NO_VIRTUALIZE\(function\(eventName\)/);
 assert.doesNotMatch(sharedLua, /trustedCfxExportLookup|scheduler\.lua'[\s\S]*708/);
 assert.match(sharedJs, /"onClientMapStart"/);
 assert.match(sharedJs, /"getMapDirectives"/);
 assert.match(sharedJs, /"mapmanager:"/);
 assert.match(sharedJs, /function isCfxLocalExportEvent/);
 assert.doesNotMatch(sharedJs, /trustedCfxExportLookup|main\\\.js:588/);
-const luaIgnoredPrefixes = blockBetween(sharedLua, "local ignoredEventPrefixes = {", "local function isCfxLocalExportEvent");
+const luaIgnoredPrefixes = blockBetween(sharedLua, "local ignoredEventPrefixes = {", "local isCfxLocalExportEvent = ");
 const jsIgnoredPrefixes = blockBetween(sharedJs, "const ignoredEventPrefixes = [", "function isCfxLocalExportEvent");
 assert.doesNotMatch(luaIgnoredPrefixes, /'__cfx_export_',/,
   "local Cfx exports must not bypass Lua network-event authorization");
