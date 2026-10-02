@@ -10,6 +10,7 @@
   --font-sans: var(--font-sans);
   --font-mono: var(--font-mono);
   --font-heading: var(--font-sans);
+  --font-display: var(--font-display);
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -573,6 +574,87 @@
   }
 }
 
+/* Public site (landing, docs, shop, legal, auth). The dashboard never uses these classes. */
+.site-glow {
+  background:
+    radial-gradient(55% 70% at 80% 45%, oklch(0.55 0.24 25 / 0.3), transparent 70%),
+    repeating-linear-gradient(115deg, transparent 0 46px, oklch(0.55 0.24 25 / 0.06) 46px 47px);
+}
+
+.site-glow-bottom {
+  background: radial-gradient(50% 80% at 50% 100%, oklch(0.55 0.24 25 / 0.3), transparent 70%);
+}
+
+.site-strike {
+  position: relative;
+  display: inline-block;
+}
+
+.site-strike::after {
+  content: "";
+  position: absolute;
+  left: -2%;
+  right: -2%;
+  top: 52%;
+  height: 0.11em;
+  background: var(--primary);
+  transform: rotate(-4deg);
+  transform-origin: left;
+  animation: wails-site-strike 0.5s 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@keyframes wails-site-strike {
+  from {
+    transform: rotate(-4deg) scaleX(0);
+  }
+  to {
+    transform: rotate(-4deg) scaleX(1);
+  }
+}
+
+.site-phone {
+  position: absolute;
+  aspect-ratio: 9 / 16;
+  overflow: hidden;
+  border: 2px solid white;
+  background: black;
+  transition: transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+.site-phone-left {
+  transform: translateX(-60%) rotate(-10deg) scale(0.84);
+  filter: brightness(0.55);
+}
+
+.site-phone-right {
+  transform: translateX(60%) rotate(9deg) scale(0.84);
+  filter: brightness(0.55);
+}
+
+.site-fan:hover .site-phone-left {
+  transform: translateX(-70%) rotate(-12deg) scale(0.85);
+}
+
+.site-fan:hover .site-phone-right {
+  transform: translateX(70%) rotate(11deg) scale(0.85);
+}
+
+.site-ticker-track {
+  display: flex;
+  width: max-content;
+  animation: wails-site-ticker var(--site-ticker-duration, 60s) linear infinite;
+}
+
+.site-ticker:hover .site-ticker-track {
+  animation-play-state: paused;
+}
+
+@keyframes wails-site-ticker {
+  to {
+    transform: translateX(-50%);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   [data-slot="sidebar-content"]
     :is([data-slot="sidebar-menu-button"], [data-slot="sidebar-menu-sub-button"])[data-active],
@@ -600,5 +682,14 @@
   .landing-showcase-frame::before {
     animation: none;
     transform: rotate(45deg);
+  }
+
+  .site-strike::after,
+  .site-ticker-track {
+    animation: none;
+  }
+
+  .site-phone {
+    transition: none;
   }
 }

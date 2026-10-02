@@ -1,25 +1,33 @@
 import { PublicNav } from "@/components/public-nav";
+import { SiteFooter } from "@/components/site-footer";
+import { SitePageHeader } from "@/components/site-page-header";
 import { TOS_SECTIONS } from "@/lib/tos-content";
 
 export default function PublicTosPage() {
   return (
-    <div className="flex min-h-screen flex-col">
+    <div className="flex min-h-screen flex-col bg-black text-white">
       <PublicNav />
-      <div className="mx-auto max-w-2xl px-4 py-16 md:px-6">
-        <h1 className="text-2xl font-bold">Terms of Service</h1>
-        <div className="mt-6 space-y-6 text-sm text-muted-foreground">
-          {TOS_SECTIONS.map((section) => (
-            <div key={section.title} className="space-y-2">
-              <h2 className="font-semibold text-foreground">{section.title}</h2>
-              <ul className="list-disc space-y-1 pl-5">
-                {section.items.map((item, i) => (
-                  <li key={i}>{item}</li>
-                ))}
-              </ul>
-            </div>
-          ))}
-        </div>
-      </div>
+      <main className="flex-1">
+        <SitePageHeader kicker="legal" title="Terms of" accent="Service." description="The boring part. Still worth reading before you buy." />
+        <section className="mx-auto max-w-3xl px-4 py-16 md:px-6">
+          <div className="space-y-10">
+            {TOS_SECTIONS.map((section, index) => (
+              <div key={section.title} className="grid gap-3 sm:grid-cols-[48px_minmax(0,1fr)]">
+                <span className="font-mono text-xs font-bold text-primary">{String(index + 1).padStart(2, "0")}</span>
+                <div>
+                  <h2 className="font-display text-2xl uppercase leading-tight tracking-wide">{section.title}</h2>
+                  <ul className="mt-3 list-disc space-y-2 pl-5 text-[15px] leading-7 text-zinc-400 marker:text-primary">
+                    {section.items.map((item, i) => (
+                      <li key={i}>{item}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            ))}
+          </div>
+        </section>
+      </main>
+      <SiteFooter />
     </div>
   );
 }

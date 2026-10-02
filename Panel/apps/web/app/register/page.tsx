@@ -31,8 +31,8 @@ export default function RegisterPage() {
 
   return (
     <AuthCard
-      title="Create an account"
-      description="Create your Wails account with Discord"
+      title="Join Wails"
+      description="One click with Discord. That's it."
       footer={
         <>
           Already registered?{" "}
@@ -44,7 +44,7 @@ export default function RegisterPage() {
     >
       <Button
         type="button"
-        className="w-full rounded-none"
+        className="h-12 w-full rounded-none font-display text-lg uppercase tracking-wide"
         disabled={pending}
         onClick={registerWithDiscord}
       >

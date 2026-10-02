@@ -31,8 +31,8 @@ export default function LoginPage() {
 
   return (
     <AuthCard
-      title="Sign in"
-      description="Sign in securely with your Discord account"
+      title="Welcome back"
+      description="Sign in with your Discord account."
       footer={
         <>
           Do not have an account yet?{" "}
@@ -44,7 +44,7 @@ export default function LoginPage() {
     >
       <Button
         type="button"
-        className="w-full rounded-none"
+        className="h-12 w-full rounded-none font-display text-lg uppercase tracking-wide"
         disabled={pending}
         onClick={handleDiscordSignIn}
       >

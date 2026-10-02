@@ -1,7 +1,8 @@
 import { Camera, Database, EyeOff, ShieldCheck } from "lucide-react";
 
 import { PublicNav } from "@/components/public-nav";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { SiteFooter } from "@/components/site-footer";
+import { SitePageHeader } from "@/components/site-page-header";
 
 const PRINCIPLES = [
   {
@@ -26,45 +27,39 @@ const PRINCIPLES = [
 
 export default function TransparencyPage() {
   return (
-    <div className="min-h-screen">
+    <div className="flex min-h-screen flex-col bg-black text-white">
       <PublicNav />
-      <main>
-        <section className="mx-auto max-w-4xl px-4 py-20 text-center md:px-6">
-          <p className="text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground">Transparency, not theatre</p>
-          <h1 className="mt-3 text-4xl font-black tracking-tight md:text-5xl">Security should be explainable.</h1>
-          <p className="mx-auto mt-5 max-w-2xl text-sm leading-6 text-muted-foreground">
-            Wails is designed to detect cheating in a verifiable way without becoming a surveillance black box. This page explains what each protection mechanism is for.
-          </p>
-        </section>
+      <main className="flex-1">
+        <SitePageHeader
+          kicker="transparency"
+          title="Security should be"
+          accent="explainable."
+          description="Wails is designed to detect cheating in a verifiable way without becoming a surveillance black box. This page explains what each protection mechanism is for."
+        />
 
-        <section className="border-y bg-muted/20">
-          <div className="mx-auto grid max-w-6xl gap-4 px-4 py-12 md:grid-cols-3 md:px-6">
+        <section className="mx-auto max-w-6xl px-4 py-16 md:px-6">
+          <div className="grid gap-px border border-zinc-800 bg-zinc-800 md:grid-cols-3">
             {PRINCIPLES.map((principle) => (
-              <Card key={principle.title}>
-                <CardHeader>
-                  <principle.icon className="size-6 text-primary" />
-                  <CardTitle className="text-base">{principle.title}</CardTitle>
-                </CardHeader>
-                <CardContent>
-                  <p className="text-sm leading-6 text-muted-foreground">{principle.description}</p>
-                </CardContent>
-              </Card>
+              <div key={principle.title} className="bg-black p-7">
+                <principle.icon className="size-6 text-primary" />
+                <h2 className="mt-5 font-display text-[26px] uppercase leading-none">{principle.title}</h2>
+                <p className="mt-3 text-[15px] leading-7 text-zinc-400">{principle.description}</p>
+              </div>
             ))}
           </div>
-        </section>
 
-        <section className="mx-auto max-w-4xl px-4 py-16 md:px-6">
-          <div className="flex gap-3">
-            <ShieldCheck className="mt-0.5 size-5 shrink-0 text-primary" aria-hidden="true" />
+          <div className="mt-6 flex gap-4 border border-primary/30 bg-primary/5 p-7">
+            <ShieldCheck className="mt-1 size-5 shrink-0 text-primary" aria-hidden="true" />
             <div>
-              <h2 className="font-bold">Evidence, not surveillance</h2>
-              <p className="mt-2 text-sm leading-6 text-muted-foreground">
+              <h2 className="font-display text-[26px] uppercase leading-none">Evidence, not surveillance</h2>
+              <p className="mt-3 max-w-3xl text-[15px] leading-7 text-zinc-400">
                 The evidence feature supports later verification of a specific ban. It documents one concrete incident instead of continuously monitoring every player.
               </p>
             </div>
           </div>
         </section>
       </main>
+      <SiteFooter />
     </div>
   );
 }

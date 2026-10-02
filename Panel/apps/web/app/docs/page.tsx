@@ -16,6 +16,8 @@ import {
 import Link from "next/link";
 
 import { PublicNav } from "@/components/public-nav";
+import { SiteFooter } from "@/components/site-footer";
+import { SitePageHeader } from "@/components/site-page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 
@@ -56,13 +58,13 @@ const ACTION_GRANTS = [
 
 function CodeBlock({ label, children }: { label?: string; children: string }) {
   return (
-    <div className="overflow-hidden border bg-black">
+    <div className="overflow-hidden border border-zinc-800 bg-black">
       {label && (
-        <div className="border-b border-zinc-800 px-4 py-2 font-mono text-[10px] uppercase tracking-[0.14em] text-zinc-500">
+        <div className="border-b border-zinc-800 px-4 py-2.5 font-mono text-xs font-bold text-zinc-300">
           {label}
         </div>
       )}
-      <pre className="overflow-x-auto p-4 text-xs leading-6 text-zinc-300">
+      <pre className="overflow-x-auto p-4 font-mono text-[13px] leading-7 text-zinc-200">
         <code>{children}</code>
       </pre>
     </div>
@@ -83,10 +85,10 @@ function DocsSection({
   children: React.ReactNode;
 }) {
   return (
-    <section id={id} className="scroll-mt-36 border-t pt-10 first:border-t-0 first:pt-0">
-      <p className="font-mono text-[10px] font-bold uppercase tracking-[0.18em] text-primary">{kicker}</p>
-      <h2 className="mt-2 text-2xl font-black tracking-tight md:text-3xl">{title}</h2>
-      <p className="mt-3 max-w-3xl text-sm leading-6 text-muted-foreground">{description}</p>
+    <section id={id} className="scroll-mt-24 border-t border-zinc-800 pt-12 first:border-t-0 first:pt-0">
+      <p className="font-mono text-xs font-bold lowercase tracking-[0.12em] text-primary">{"// "}{kicker}</p>
+      <h2 className="mt-3 font-display text-4xl uppercase leading-none md:text-5xl">{title}</h2>
+      <p className="mt-4 max-w-3xl text-[15px] leading-7 text-zinc-400">{description}</p>
       <div className="mt-6">{children}</div>
     </section>
   );
@@ -117,48 +119,53 @@ function Note({
 
 export default function DocsPage() {
   return (
-    <div className="min-h-screen">
+    <div className="min-h-screen bg-black text-white">
       <PublicNav />
 
       <main>
-        <section className="border-b bg-[radial-gradient(circle_at_top_right,oklch(0.25_0.09_25/0.28),transparent_38%)]">
-          <div className="mx-auto max-w-7xl px-4 py-16 md:px-6 md:py-20">
-            <div className="flex max-w-3xl items-center gap-2 font-mono text-[10px] font-bold uppercase tracking-[0.18em] text-muted-foreground">
-              <BookOpen className="size-4 text-primary" /> Wails documentation
-            </div>
-            <h1 className="mt-4 max-w-4xl text-4xl font-black tracking-tight md:text-6xl">
-              From download to a protected FiveM server.
-            </h1>
-            <p className="mt-5 max-w-2xl text-sm leading-7 text-muted-foreground md:text-base">
-              How to install Wails, let it instrument your other resources, exempt the people who
-              need it, and ship updates safely.
-            </p>
-            <div className="mt-8 flex flex-wrap gap-3">
-              <Button className="rounded-none" nativeButton={false} render={<Link href="#quick-start" />}>
-                Start installation <Zap className="size-4" />
-              </Button>
-              <Button variant="outline" className="rounded-none" nativeButton={false} render={<Link href="#commands" />}>
-                Command reference <Terminal className="size-4" />
-              </Button>
-              <Button variant="ghost" className="rounded-none" nativeButton={false} render={<Link href="/dashboard/download" />}>
-                Open downloads <Download className="size-4" />
-              </Button>
-            </div>
-          </div>
-        </section>
+        <SitePageHeader
+          kicker="docs"
+          title="From download to"
+          accent="protected."
+          description="How to install Wails, let it instrument your other resources, exempt the people who need it, and ship updates safely."
+        >
+          <Button
+            className="h-[50px] rounded-none px-6 font-display text-[19px] uppercase tracking-wide"
+            nativeButton={false}
+            render={<Link href="#quick-start" />}
+          >
+            Start installation <Zap className="size-4" />
+          </Button>
+          <Button
+            variant="outline"
+            className="h-[50px] rounded-none border-zinc-700 bg-transparent px-6 font-display text-[19px] uppercase tracking-wide text-white hover:border-white"
+            nativeButton={false}
+            render={<Link href="#commands" />}
+          >
+            Commands <Terminal className="size-4" />
+          </Button>
+          <Button
+            variant="ghost"
+            className="h-[50px] rounded-none px-6 font-display text-[19px] uppercase tracking-wide"
+            nativeButton={false}
+            render={<Link href="/dashboard/download" />}
+          >
+            Downloads <Download className="size-4" />
+          </Button>
+        </SitePageHeader>
 
-        <div className="mx-auto grid max-w-7xl gap-10 px-4 py-12 md:px-6 lg:grid-cols-[230px_minmax(0,1fr)]">
-          <aside className="lg:sticky lg:top-28 lg:h-fit">
-            <div className="border bg-card p-3">
-              <p className="px-2 pb-2 font-mono text-[10px] font-bold uppercase tracking-[0.16em] text-muted-foreground">
-                On this page
+        <div className="mx-auto grid max-w-6xl gap-10 px-4 py-14 md:px-6 lg:grid-cols-[220px_minmax(0,1fr)]">
+          <aside className="lg:sticky lg:top-24 lg:h-fit">
+            <div className="border border-zinc-800 bg-zinc-950 p-3">
+              <p className="flex items-center gap-2 px-2 pb-2 font-mono text-[11px] font-bold uppercase tracking-[0.14em] text-zinc-500">
+                <BookOpen className="size-3.5 text-primary" /> On this page
               </p>
-              <nav aria-label="Documentation sections" className="grid grid-cols-2 gap-1 text-xs sm:grid-cols-3 lg:grid-cols-1">
+              <nav aria-label="Documentation sections" className="grid grid-cols-2 gap-1 text-sm sm:grid-cols-3 lg:grid-cols-1">
                 {DOCS_NAV.map((item) => (
                   <Link
                     key={item.id}
                     href={`#${item.id}`}
-                    className="border-l-2 border-transparent px-2 py-2 text-muted-foreground transition-colors hover:border-primary hover:bg-primary/5 hover:text-foreground"
+                    className="border-l-2 border-transparent px-2 py-2 text-zinc-400 transition-colors hover:border-primary hover:bg-primary/5 hover:text-white"
                   >
                     {item.label}
                   </Link>
@@ -571,6 +578,7 @@ end`}</CodeBlock>
           </article>
         </div>
       </main>
+      <SiteFooter />
     </div>
   );
 }
