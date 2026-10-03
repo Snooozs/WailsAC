@@ -34,6 +34,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { formatDate } from "@/lib/format";
 import { useCreateRedemptionKeys, useDeleteRedemptionKey, useRedemptionKeys } from "@/lib/queries";
 import type { RedemptionKeyDuration } from "@/lib/api/client";
+import type { RedemptionKey } from "@/lib/types";
 
 const DURATION_OPTIONS: Array<{ value: RedemptionKeyDuration; label: string }> = [
   { value: "day", label: "1 day" },
@@ -43,8 +44,12 @@ const DURATION_OPTIONS: Array<{ value: RedemptionKeyDuration; label: string }> =
   { value: "lifetime", label: "Lifetime" },
 ];
 
-function formatDuration(durationDays: number | null) {
-  if (durationDays === null) return "Lifetime";
+// Mirrors how routes/redeem.ts computes the license end: a fixed end date wins, only a LIFETIME key
+// never expires, and any other key without durationDays falls back to the 365-day default.
+function formatDuration(key: Pick<RedemptionKey, "licenseType" | "durationDays" | "licenseExpiresAt">) {
+  if (key.licenseExpiresAt) return `Until ${formatDate(key.licenseExpiresAt)}`;
+  if (key.licenseType === "LIFETIME") return "Lifetime";
+  const durationDays = key.durationDays ?? 365;
   if (durationDays === 1) return "1 day";
   if (durationDays === 7) return "1 week";
   if (durationDays === 30) return "1 month";
@@ -166,7 +171,7 @@ export function RedemptionKeysTable() {
                       <Copy className="size-3" /> {key.code}
                     </button>
                   </TableCell>
-                  <TableCell className="text-muted-foreground">{formatDuration(key.durationDays)}</TableCell>
+                  <TableCell className="text-muted-foreground">{formatDuration(key)}</TableCell>
                   <TableCell>
                     {key.redeemedAt ? (
                       <Badge variant="outline" className="rounded-none border-muted-foreground/30 text-muted-foreground">

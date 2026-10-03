@@ -302,6 +302,8 @@ export function serializeRedemptionKey(key: DbRedemptionKey & { redeemedByUser: 
     code: key.code,
     licenseType: key.licenseType,
     durationDays: key.durationDays,
+    licenseExpiresAt: key.licenseExpiresAt?.toISOString() ?? null,
+    redeemBy: key.redeemBy?.toISOString() ?? null,
     redeemedAt: key.redeemedAt?.toISOString() ?? null,
     redeemedByUsername: key.redeemedByUser?.username ?? null,
     createdAt: key.createdAt.toISOString(),

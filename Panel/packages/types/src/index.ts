@@ -39,6 +39,10 @@ export type RedemptionKey = {
   code: string;
   licenseType: LicenseType;
   durationDays: number | null;
+  // Fixed end of the license it grants (bot trial keys); wins over durationDays.
+  licenseExpiresAt: string | null;
+  // End of the window in which the code can still be redeemed.
+  redeemBy: string | null;
   redeemedAt: string | null;
   redeemedByUsername: string | null;
   createdAt: string;
