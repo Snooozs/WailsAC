@@ -28,12 +28,18 @@ function loadConfig(env = process.env) {
   const apiKey = optional(env.WAILS_API_KEY);
   const apiSecret = optional(env.WAILS_API_SECRET);
   const rulesChannelId = optional(env.RULES_CHANNEL_ID);
+  const trialSecret = optional(env.TRIAL_KEY_BOT_SECRET);
+  const trialBaseUrl = optional(env.TRIAL_API_BASE_URL)?.replace(/\/+$/, "") || apiBaseUrl;
+  const minAccountAgeDays = Number.parseInt(env.TRIAL_MIN_ACCOUNT_AGE_DAYS ?? "", 10);
   const nvidiaApiKey = optional(env.NVIDIA_API_KEY);
   const nvidiaBaseUrl = optional(env.NVIDIA_BASE_URL)?.replace(/\/+$/, "") || "https://integrate.api.nvidia.com/v1";
   const nvidiaMaxTokens = Math.min(16_384, Math.max(512, positiveInteger(env.NVIDIA_MAX_TOKENS, 8_192)));
 
   if ((apiBaseUrl || apiKey || apiSecret) && !(apiBaseUrl && apiKey && apiSecret)) {
     throw new Error("WAILS_API_BASE_URL, WAILS_API_KEY and WAILS_API_SECRET must be configured together.");
+  }
+  if (trialSecret && !trialBaseUrl) {
+    throw new Error("TRIAL_KEY_BOT_SECRET needs TRIAL_API_BASE_URL or WAILS_API_BASE_URL.");
   }
 
   return {
@@ -73,6 +79,12 @@ function loadConfig(env = process.env) {
       maxConcurrentRequests: Math.min(10, positiveInteger(env.NVIDIA_MAX_CONCURRENT_REQUESTS, 3)),
       requestsPerMinute: Math.min(30, positiveInteger(env.NVIDIA_REQUESTS_PER_MINUTE, 6)),
       timeoutMs: Math.min(300_000, Math.max(60_000, positiveInteger(env.NVIDIA_TIMEOUT_MS, 120_000))),
+    },
+    trial: {
+      baseUrl: trialSecret ? trialBaseUrl : null,
+      secret: trialSecret,
+      redeemUrl: optional(env.TRIAL_REDEEM_URL) || "https://wailsac.eu/dashboard/redeem",
+      minAccountAgeDays: Number.isSafeInteger(minAccountAgeDays) && minAccountAgeDays >= 0 ? Math.min(365, minAccountAgeDays) : 7,
     },
     rules: {
       channelId: rulesChannelId,

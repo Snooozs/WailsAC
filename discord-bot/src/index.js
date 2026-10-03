@@ -10,6 +10,7 @@ const { PanelClient } = require("./panel-client");
 const { RulesGate } = require("./rules-gate");
 const { TicketService } = require("./ticket-service");
 const { TicketStore } = require("./ticket-store");
+const { TrialService } = require("./trial-service");
 
 async function deployCommands(config, commands) {
   const rest = new REST({ version: "10" }).setToken(config.discord.token);
@@ -55,7 +56,8 @@ async function main() {
   const nvidiaClient = new NvidiaClient(config.ai);
   const aiSupportService = new AiSupportService({ client, config, nvidiaClient, ticketService });
   const panelClient = new PanelClient(config.panelApi);
-  const commands = createCommands({ client, config, panelClient, rulesGate, ticketService });
+  const trialService = new TrialService({ config });
+  const commands = createCommands({ client, config, panelClient, rulesGate, ticketService, trialService });
   const cooldowns = new Map();
 
   client.once(Events.ClientReady, async (readyClient) => {
@@ -110,6 +112,7 @@ async function main() {
   client.on(Events.InteractionCreate, async (interaction) => {
     try {
       if (interaction.isButton()) {
+        if (await trialService.handleButton(interaction)) return;
         await ticketService.handleButton(interaction);
         return;
       }

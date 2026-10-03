@@ -200,8 +200,15 @@ model RedemptionKey {
   redeemedByUserId String?
   redeemedByUser   User?       @relation(fields: [redeemedByUserId], references: [id], onDelete: SetNull)
   createdAt        DateTime    @default(now())
+  // Trial keys minted by the Discord bot (routes/trial-keys.ts). redeemBy ends the window in which
+  // the code can be redeemed; licenseExpiresAt is the fixed end of the campaign and takes
+  // precedence over durationDays; discordId is who asked for it and drives the per-user limit.
+  redeemBy         DateTime?
+  licenseExpiresAt DateTime?
+  discordId        String?
 
   @@index([code])
+  @@index([discordId])
   @@map("redemption_keys")
 }
 

@@ -50,8 +50,15 @@ function listBansEmbed(bans, title) {
   return brandEmbed(embed.setDescription(lines.join("\n")));
 }
 
-function createCommands({ client, config, panelClient, rulesGate, ticketService }) {
+function createCommands({ client, config, panelClient, rulesGate, ticketService, trialService }) {
   const commands = [
+    {
+      data: new SlashCommandBuilder()
+        .setName("trialsetup")
+        .setDescription("Post the free-trial key button")
+        .addChannelOption((option) => option.setName("channel").setDescription("Target text channel").addChannelTypes(ChannelType.GuildText)),
+      execute: (interaction) => trialService.setupPanel(interaction, interaction.options.getChannel("channel")),
+    },
     {
       data: new SlashCommandBuilder()
         .setName("verifysetup")

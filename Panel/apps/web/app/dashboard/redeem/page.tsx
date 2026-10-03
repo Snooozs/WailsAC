@@ -28,6 +28,7 @@ export default function RedeemPage() {
         const message = error instanceof Error ? error.message : "";
         if (message === "invalid_code") toast.error("Invalid code");
         else if (message === "already_redeemed") toast.error("This code has already been redeemed");
+        else if (message === "code_expired") toast.error("This code has expired. Request a new one in our Discord");
         else toast.error("Redemption failed");
       },
     });

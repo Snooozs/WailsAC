@@ -3057,6 +3057,17 @@ wird und nie die aufrufende Resource.
   soll Nachfragen dazu ablehnen; `test/support-knowledge.test.js` prueft die Preise gegen
   `Panel/apps/server/src/lib/plans.ts` und sucht Interna-Begriffe. Preisaenderung im Panel heisst
   Anpassung dort.
+- **Gratis-Testphase (Stand 2026-10-03, Owner-Entscheidung).** `/trialsetup` postet einen Button;
+  ein Klick holt über `POST /internal/trial-keys` (`apps/server/src/routes/trial-keys.ts`) einen
+  TRIAL-Redemption-Code. Auth ist ein eigenes Shared-Secret `TRIAL_KEY_BOT_SECRET` (Panel und Bot),
+  bewusst **kein** `/v1`-API-Key: den kann sich jeder Kunde selbst erzeugen. Der Code ist 1 h
+  einlösbar (`RedemptionKey.redeemBy`), die Lizenz endet für alle fest am Kampagnenende
+  (`licenseExpiresAt`, Default `2026-10-31T23:59:59+01:00`, `TRIAL_CAMPAIGN_ENDS_AT`), danach
+  antwortet der Endpunkt 410. Pro Discord-ID höchstens 3 eingelöste Trials, und solange ein Code
+  offen ist, liefert ein weiterer Klick denselben Code (Advisory-Lock pro Discord-ID). Der Bot
+  verlangt die Verified-Rolle und ein Discord-Konto ab `TRIAL_MIN_ACCOUNT_AGE_DAYS` (Default 7).
+  Am Ende läuft die Lizenz einfach ab wie jede andere (`license_expired`, Gate zu, Spieler fliegen);
+  das ist so gewollt, die Server-Owner sind selbst zuständig.
 - Benoetigte Gateway-Intents: Guilds, GuildMembers, GuildMessageReactions, GuildMessages und
   MessageContent. Keine Administrator-Rolle verlangen; `ManageChannels` nur fuer Tickets/Handoff,
   `ManageRoles` nur fuer Verifikation, dazu View/Read/Send/Embed/Attach.

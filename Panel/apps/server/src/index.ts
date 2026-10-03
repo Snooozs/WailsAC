@@ -38,6 +38,7 @@ import { adminAccessRouter } from "./routes/admin-access.js";
 import { devlogsRouter } from "./routes/devlogs.js";
 import { redeemRouter } from "./routes/redeem.js";
 import { paymentsRouter, handleHeleketWebhook } from "./routes/payments.js";
+import { trialKeysRouter } from "./routes/trial-keys.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const trustedProxySubnets = parseTrustedProxySubnets(process.env.TRUSTED_PROXY_SUBNET);
@@ -93,6 +94,9 @@ app.use("/api", requireAuth, devlogsRouter);
 // Public customer API - key-authenticated (x-api-key/x-api-secret), not session-authenticated,
 // so it's deliberately not under /api or requireAuth. See middleware/api-auth.middleware.ts.
 app.use("/v1", apiAuthMiddleware, v1Router);
+
+// Discord bot only, authenticated by a shared secret inside the router. See routes/trial-keys.ts.
+app.use("/internal", trialKeysRouter);
 
 app.get("/healthz", (_req, res) => res.json({ ok: true }));
 
