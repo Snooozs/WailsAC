@@ -27,11 +27,13 @@ export function useUpdateLicenseSettings(id: string) {
 }
 
 export function useServerInfo(licenseId: string) {
-  const liveChannelConnected = useLiveChannelConnected(licenseId);
   return useQuery({
     queryKey: ["server-info", licenseId],
     queryFn: () => api.getServerInfo(licenseId),
-    refetchInterval: liveChannelConnected ? false : 30_000,
+    // Polls even while the live channel is connected: the socket carries bans, logs and the live
+    // roster, but never server info, so online status, player count and version would otherwise
+    // stay as of page load. It is a single-row lookup, the same cadence as useServerInfos.
+    refetchInterval: 30_000,
   });
 }
 
