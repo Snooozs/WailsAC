@@ -183,6 +183,13 @@ BACKUP="$ROOT/backups/$RELEASE.sql.gz"
 docker exec wails-panel-postgres-1 pg_dump -U wails wails_panel | gzip > "$BACKUP"
 [ -s "$BACKUP" ] || fail "backup $BACKUP is empty"
 echo "backup: $BACKUP ($(du -h "$BACKUP" | cut -f1))"
+# Each deploy dump is ~300 MB and they were never removed: 98 of them filled 14 GB by 2026-10-03.
+# Keep the newest KEEP_BACKUPS (this one included); the daily Drive backup is the long-term copy.
+# Only per-deploy *.sql.gz are touched, hand-made dumps (e.g. migration-*.dump) are left alone.
+KEEP_BACKUPS=10
+ls -1t "$ROOT/backups"/*.sql.gz 2>/dev/null | tail -n +$((KEEP_BACKUPS + 1)) | while read -r old; do
+  rm -f -- "$old" && echo "pruned old backup $(basename "$old")"
+done
 
 # --------------------------------------------------------------------- migrations
 # The migrate image is separate. Deploying application containers against a stale one is how a

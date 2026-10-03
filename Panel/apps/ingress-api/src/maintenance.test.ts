@@ -7,6 +7,7 @@ const { dbMock, closeOpenPlayerSessionsMock } = vi.hoisted(() => ({
     license: { count: vi.fn() },
     serverMetrics: { upsert: vi.fn(), deleteMany: vi.fn() },
     globalStats: { upsert: vi.fn(), deleteMany: vi.fn() },
+    devLogBatch: { deleteMany: vi.fn() },
   },
   closeOpenPlayerSessionsMock: vi.fn(),
 }));
@@ -34,6 +35,7 @@ beforeEach(() => {
   dbMock.serverMetrics.deleteMany.mockResolvedValue({ count: 0 });
   dbMock.globalStats.upsert.mockResolvedValue({});
   dbMock.globalStats.deleteMany.mockResolvedValue({ count: 0 });
+  dbMock.devLogBatch.deleteMany.mockResolvedValue({ count: 0 });
   closeOpenPlayerSessionsMock.mockResolvedValue(undefined);
 });
 
@@ -99,5 +101,13 @@ describe("runMaintenanceCycle", () => {
     }));
     expect(dbMock.serverMetrics.deleteMany).toHaveBeenCalledTimes(1);
     expect(dbMock.globalStats.deleteMany).toHaveBeenCalledTimes(1);
+    expect(dbMock.devLogBatch.deleteMany).toHaveBeenCalledWith({
+      where: { createdAt: { lt: new Date("2026-07-12T22:35:00.000Z") } },
+    });
+  });
+
+  it("does not prune dev logs on a presence-only cycle", async () => {
+    await runMaintenanceCycle(new Date("2026-07-26T22:35:00.000Z"), false);
+    expect(dbMock.devLogBatch.deleteMany).not.toHaveBeenCalled();
   });
 });

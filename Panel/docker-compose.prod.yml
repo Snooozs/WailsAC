@@ -6,6 +6,29 @@ services:
   postgres:
     image: postgres:16-alpine
     restart: unless-stopped
+    # Tuned for the 4-core / 16 GB SSD host (2026-10-03); the stock 128 MB buffer cache held only
+    # ~93 % of reads. 1 GB covers the whole database. pg_stat_statements makes slow queries
+    # visible. Changing these needs a Postgres restart: `up -d --no-deps postgres` from current.
+    command:
+      - postgres
+      - -c
+      - shared_buffers=1GB
+      - -c
+      - effective_cache_size=6GB
+      - -c
+      - work_mem=16MB
+      - -c
+      - maintenance_work_mem=256MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
+    # Docker's 64 MB /dev/shm is too small for parallel query workers at these settings.
+    shm_size: 512mb
     environment:
       POSTGRES_USER: wails
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}

@@ -10,6 +10,9 @@ const MAINTENANCE_INTERVAL_MS = 60_000;
 const PRESENCE_TIMEOUT_MS = 45_000;
 const METRIC_BUCKET_MS = 60 * 60_000;
 const RETENTION_MS = 90 * 86_400_000;
+// Owner decision 2026-10-03. Dev logs were never pruned and had grown to two thirds of the
+// database; nothing reads them beyond a recent window (health status, staff log view).
+const DEV_LOG_RETENTION_MS = 14 * 86_400_000;
 const EVIDENCE_SWEEP_INTERVAL_MS = 60 * 60_000;
 // Long enough that a capture still being handed to the store is never mistaken for an orphan:
 // the upload is queued the moment the local commit lands, and the backlog only grows past this
@@ -126,6 +129,9 @@ export async function runMaintenanceCycle(now = new Date(), snapshotMetrics = tr
   await Promise.all([
     db.serverMetrics.deleteMany({ where: { timestamp: { lt: retentionCutoff } } }),
     db.globalStats.deleteMany({ where: { timestamp: { lt: retentionCutoff } } }),
+    db.devLogBatch.deleteMany({
+      where: { createdAt: { lt: new Date(now.getTime() - DEV_LOG_RETENTION_MS) } },
+    }),
   ]);
 }
 

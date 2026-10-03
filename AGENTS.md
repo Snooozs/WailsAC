@@ -517,6 +517,11 @@ Panel/
   Deploys (`/srv/wails-panel/maintenance-state/`), ein EXIT-Trap löscht sie auf jedem Ausgang. Die
   web-Health-Prüfung läuft deshalb direkt auf `127.0.0.1:3001`. Dieselbe Seite ist Apaches Fehlerseite
   für 502/503/504 auf `wailsac.eu`. `api.`/`ingress.wailsac.eu` bekommen sie nie.
+  `deploy-remote.sh` behält nur die zehn neuesten `*.sql.gz`-Deploy-Backups. Die Langzeitkopie
+  ist das tägliche `wails-drive-backup.timer` nach Google Drive. Postgres läuft mit eigenem Tuning
+  und `pg_stat_statements` (`command:` in `docker-compose.prod.yml`). Eine Änderung daran greift erst
+  nach `up -d --no-deps postgres` aus `current`, kein App-Deploy startet Postgres neu. Dev-Logs
+  (`dev_log_batches`) löscht der Ingress-Wartungsjob nach 14 Tagen (Owner-Entscheidung 2026-10-03).
 - Lokales Setup: `docker compose up -d && npm install && npm run db:migrate && npm run db:seed
   && npm run dev`. Seed erzeugt `dev@wailsac.eu` / `wailsdev123` (isAdmin) + 3 Test-Lizenzen.
 - **Testdaten ohne echten FiveM-Client:** `npm run simulate --workspace=@wails/ingress-api --
