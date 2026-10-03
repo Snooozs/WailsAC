@@ -2115,10 +2115,41 @@ function isIgnoredEvent(eventName) {
     return { entityNetId, value };
   }
 
-  for (const name of ["SetEntityCoords", "SetEntityCoordsNoOffset", "SetPedCoordsKeepVehicle", "SetPedIntoVehicle", "TaskWarpPedIntoVehicle"]) {
-    wrap(name, "movement", playerPedTarget);
+  // Where the native sends the player: the client excuses a teleport only if it lands there (same
+  // resolvers as shared.lua). Server side the witness needs no destination.
+  function coordinateDestination(_target, x, y, z) {
+    x = Number(x); y = Number(y); z = Number(z);
+    if (isServer || !Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return undefined;
+    return { x, y, z };
   }
-  wrap("StartPlayerTeleport", "movement", playerTarget);
+  function vehicleDestination(_ped, vehicle) {
+    if (isServer || typeof GetEntityCoords !== "function" || !vehicle) return undefined;
+    const coords = GetEntityCoords(vehicle);
+    if (coords == null) return undefined;
+    const x = Number(Array.isArray(coords) ? coords[0] : coords.x);
+    const y = Number(Array.isArray(coords) ? coords[1] : coords.y);
+    const z = Number(Array.isArray(coords) ? coords[2] : coords.z);
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return undefined;
+    return { x, y, z };
+  }
+  // A script moving the player's own vehicle moves the player with it (garage, interior, impound).
+  // Server side only the driver counts: an empty car's network owner is just whoever stands nearby.
+  function movedPlayerTarget(entity) {
+    const target = playerPedTarget(entity);
+    if (target || !entity) return target;
+    if (!isServer) return vehicleTarget(entity);
+    if (typeof GetPedInVehicleSeat !== "function") return null;
+    return playerPedTarget(GetPedInVehicleSeat(entity, -1));
+  }
+
+  wrap("SetPedCoordsKeepVehicle", "movement", playerPedTarget, coordinateDestination);
+  for (const name of ["SetPedIntoVehicle", "TaskWarpPedIntoVehicle"]) {
+    wrap(name, "movement", playerPedTarget, vehicleDestination);
+  }
+  for (const name of ["SetEntityCoords", "SetEntityCoordsNoOffset"]) {
+    wrap(name, "movement", movedPlayerTarget, coordinateDestination);
+  }
+  wrap("StartPlayerTeleport", "movement", playerTarget, coordinateDestination);
   if (!isServer) {
     wrap("NetworkStartSoloTutorialSession", "tutorial", undefined, () => true);
     wrap("NetworkEndTutorialSession", "tutorial", undefined, () => false);

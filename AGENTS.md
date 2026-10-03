@@ -1644,7 +1644,14 @@ deployed/getestet.
   position), ohne Ziel gibt es keinen Witness, und er entschuldigt nur einen Sprung, der horizontal
   ≤ `clientMovementWitnessRadius` (12 m) von einem der letzten acht angekündigten Ziele landet (Höhe
   bewusst frei: Teleport-Scripts setzen z=1000 und suchen dann den Boden). Ein Fehlschlag verbraucht
-  ihn nicht. Dieselbe Bindung gilt für die nur lesenden Nutzer (Blink, langsames Noclip). Außerdem wird
+  ihn nicht. Dieselbe Bindung gilt für die nur lesenden Nutzer (Blink, langsames Noclip). **Aus JS seit
+  2026-10-03 (von Claude, Owner-Freigabe nach Regel Nr. 2; nie auf einem FXServer gelaufen):**
+  `shared.js` schickte bis dahin kein Ziel mit, `client.lua` verwarf deshalb jeden Teleport-Witness
+  einer JS-Resource (Fehlban-Risiko). Es nutzt jetzt dieselben Ziel-Resolver und dieselbe
+  Fahrzeug-Regel (`movedPlayerTarget`) wie `shared.lua`; `test-shared-installer.mjs` gleicht beide ab.
+  **Bewusst akzeptiert:** JS hat keine Stack-Herkunftsprüfung, also kein `unmanaged`-Flag; Code in der
+  V8-Runtime einer instrumentierten JS-Resource kann einen Witness fälschen (wie dort schon bei Waffe,
+  Heal und Model). Budget, TTL und 12-m-Bindung begrenzen das wie bei Lua. Außerdem wird
   jede Beobachtung verworfen, deren Herkunft die Stack-Prüfung nicht erklärt, **unabhängig vom
   Schalter** `AntiCodeInjection` (das verweigert nur eine Ausnahme, es bannt nichts). Verbrauchen darf ihn ausschließlich
   die serverseitige OneSync-**Teleport**-Lane; SpeedHack und NoClip behalten den Server-Grant als

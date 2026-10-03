@@ -3805,6 +3805,81 @@ assert.deepEqual(serverObservations.shift(), {
   targetOrDetail: "adder",
 });
 
+// JS movement witnesses carry the destination, like shared.lua's: client.lua refuses a movement
+// observation without {x,y,z}, so a teleport from a JS resource used to get no witness at all.
+{
+  const moves = [];
+  const clientMoves = {
+    Date, Map,
+    exports: { Wails: { ObserveInstalledAction(...args) { moves.push(args); return true; } } },
+    GetGameTimer: () => 1000,
+    IsDuplicityVersion: () => false,
+    PlayerId: () => 5, PlayerPedId: () => 12,
+    GetVehiclePedIsIn: (ped) => ped === 12 ? 31 : 0,
+    GetEntityCoords: (entity) => entity === 31 ? [10, 20, 30] : entity === 32 ? { x: 1, y: 2, z: 3 } : null,
+    SetEntityCoords: () => true, SetEntityCoordsNoOffset: () => true, SetPedCoordsKeepVehicle: () => true,
+    SetPedIntoVehicle: () => true, TaskWarpPedIntoVehicle: () => true, StartPlayerTeleport: () => true,
+  };
+  clientMoves.globalThis = clientMoves;
+  vm.runInNewContext(sharedJs, clientMoves, { filename: sharedJsPath, timeout: 5000 });
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  clientMoves.SetEntityCoords(12, 100.5, -200, 30);
+  clientMoves.SetEntityCoordsNoOffset(31, 4, 5, 6); // the player's own vehicle moves the player
+  clientMoves.SetPedCoordsKeepVehicle(12, "7", "8", "9");
+  clientMoves.SetPedIntoVehicle(12, 31, -1);
+  clientMoves.TaskWarpPedIntoVehicle(12, 32, -1);
+  clientMoves.StartPlayerTeleport(5, 11, 12, 13, 0, true, true, true);
+  assert.deepEqual(plain(moves), [
+    ["SetEntityCoords", { x: 100.5, y: -200, z: 30 }],
+    ["SetEntityCoordsNoOffset", { x: 4, y: 5, z: 6 }],
+    ["SetPedCoordsKeepVehicle", { x: 7, y: 8, z: 9 }],
+    ["SetPedIntoVehicle", { x: 10, y: 20, z: 30 }],
+    ["TaskWarpPedIntoVehicle", { x: 1, y: 2, z: 3 }],
+    ["StartPlayerTeleport", { x: 11, y: 12, z: 13 }],
+  ]);
+  moves.length = 0;
+  clientMoves.SetEntityCoords(99, 1, 2, 3); // someone else's entity
+  clientMoves.SetEntityCoords(12, NaN, 2, 3); // no usable destination: the old ped-handle fallback
+  clientMoves.StartPlayerTeleport(6, 1, 2, 3);
+  assert.deepEqual(plain(moves), [["SetEntityCoords", 12]],
+    "a missing destination falls back to the target, which client.lua refuses as before");
+
+  // Server side the witness needs no destination; moving the player's vehicle grants its driver.
+  const serverMoves = [];
+  let serverClock = 0;
+  const serverMoveRuntime = {
+    Date, Map, console: { log() {}, error() {} },
+    exports: { Wails: { ObserveInstalledAction(...args) { serverMoves.push(args); return true; } } },
+    GetGameTimer: () => (serverClock += 1000),
+    IsDuplicityVersion: () => true,
+    IsPedAPlayer: (ped) => ped === 91,
+    NetworkGetEntityOwner: () => 42,
+    GetPlayerName: (playerId) => playerId === 42 ? "Player" : null,
+    GetPedInVehicleSeat: (vehicle) => vehicle === 77 ? 91 : 0,
+    SetEntityCoords: () => true,
+  };
+  serverMoveRuntime.globalThis = serverMoveRuntime;
+  vm.runInNewContext(sharedJs, serverMoveRuntime, { filename: sharedJsPath, timeout: 5000 });
+  serverMoveRuntime.SetEntityCoords(91, 1, 2, 3);
+  serverMoveRuntime.SetEntityCoords(77, 4, 5, 6);
+  serverMoveRuntime.SetEntityCoords(78, 7, 8, 9);
+  assert.deepEqual(serverMoves, [["SetEntityCoords", 42, undefined], ["SetEntityCoords", 42, undefined]]);
+
+  // Same natives, same destination resolver as shared.lua.
+  const luaResolvers = new Map();
+  for (const match of sharedLua.matchAll(/installHook\('(\w+)', 'movement', \w+, (\w+)\)/g)) luaResolvers.set(match[1], match[2]);
+  for (const match of sharedLua.matchAll(/for _, nativeName in ipairs\(\{ ([^}]+) \}\) do\s*installHook\(nativeName, 'movement', \w+, (\w+)\)/g)) {
+    for (const name of match[1].match(/'(\w+)'/g)) luaResolvers.set(name.slice(1, -1), match[2]);
+  }
+  const jsResolvers = new Map();
+  for (const match of sharedJs.matchAll(/wrap\("(\w+)", "movement", \w+, (\w+)\)/g)) jsResolvers.set(match[1], match[2]);
+  for (const match of sharedJs.matchAll(/for \(const name of \[([^\]]+)\]\) \{\s*wrap\(name, "movement", \w+, (\w+)\);/g)) {
+    for (const name of match[1].match(/"(\w+)"/g)) jsResolvers.set(name.slice(1, -1), match[2]);
+  }
+  assert.equal(luaResolvers.size, 6);
+  assert.deepEqual([...jsResolvers].sort(), [...luaResolvers].sort(), "JS and Lua movement hooks must send the same destination");
+}
+
 const emittedEvents = [];
 const eventIntents = [];
 const clientNetHandlers = new Map();
