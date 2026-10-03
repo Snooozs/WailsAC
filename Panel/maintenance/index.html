@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="robots" content="noindex">
+<title>Wails is updating</title>
+<link rel="icon" href="/__maintenance/logo.png">
+<style>
+/* Served by Apache from /srv/wails-panel/maintenance while a deploy runs or the web container is
+   unreachable. It loads nothing from outside: font and logo sit next to this file. */
+@font-face { font-family: "Anton"; src: url("/__maintenance/anton-latin.woff2") format("woff2"); font-display: swap; }
+:root {
+  color-scheme: dark;
+  --bg: #0a0a0a;
+  --line: #2a2524;
+  --fg: #f7f4f3;
+  --muted: #a8a19f;
+  --dim: #6f6866;
+  --red: #e5232a;
+  --red-hi: #ff4b40;
+  --green: #3fd673;
+  --amber: #f2b33d;
+  --display: "Anton", Impact, "Arial Narrow Bold", sans-serif;
+  --sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "Cascadia Code", Consolas, monospace;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; min-height: 100vh; background: var(--bg); color: var(--fg); font: 15px/1.55 var(--sans);
+  -webkit-font-smoothing: antialiased;
+  background-image:
+    radial-gradient(55% 60% at 50% 0%, rgba(229,35,42,.22), transparent 70%),
+    repeating-linear-gradient(115deg, transparent 0 46px, rgba(229,35,42,.05) 46px 47px);
+}
+.page { min-height: 100vh; display: grid; place-items: center; padding: 40px 16px 56px; }
+.wrap { width: 100%; max-width: 560px; }
+.brand { display: flex; align-items: center; justify-content: center; gap: 10px; font: 400 24px/1 var(--display); letter-spacing: .03em; margin-bottom: 28px; }
+.brand img { width: 32px; height: 32px; }
+.brand b { color: var(--red); font-weight: 400; }
+
+.card { border: 1px solid var(--line); background: rgba(18,16,16,.92); position: relative; overflow: hidden; }
+.card::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 2px; background: linear-gradient(90deg, transparent, var(--red), transparent); animation: scan 2.4s linear infinite; }
+@keyframes scan { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+.card.done::before { background: var(--green); animation: none; }
+
+.head { padding: 30px 30px 24px; text-align: center; }
+.chip { display: inline-block; margin: 0; padding: 8px 12px 7px; background: rgba(229,35,42,.12); border: 1px solid rgba(229,35,42,.5); font: 400 15px/1 var(--display); letter-spacing: .08em; text-transform: uppercase; }
+.card.done .chip { background: rgba(63,214,115,.12); border-color: rgba(63,214,115,.5); }
+h1 { margin: 14px 0 0; font: 400 clamp(34px, 7vw, 46px)/1 var(--display); text-transform: uppercase; letter-spacing: .01em; text-wrap: balance; }
+.lede { margin: 12px auto 0; max-width: 34em; color: var(--muted); }
+.eta { display: flex; align-items: baseline; justify-content: center; gap: 10px; margin-top: 22px; }
+.eta-num { font: 400 64px/1 var(--display); font-variant-numeric: tabular-nums; }
+.eta-label { font: 700 12px/1.3 var(--mono); color: var(--dim); text-transform: uppercase; letter-spacing: .1em; text-align: left; }
+.bar { height: 6px; background: #1f1b1a; margin-top: 20px; overflow: hidden; }
+.bar i { display: block; height: 100%; width: 0%; background: var(--red); transition: width .9s linear; }
+.card.done .bar i { background: var(--green); }
+.over { margin: 12px 0 0; font-size: 13px; color: var(--amber); }
+
+.section { padding: 20px 30px; border-top: 1px solid var(--line); }
+.label { font: 700 11px/1 var(--mono); letter-spacing: .14em; text-transform: uppercase; color: var(--dim); margin: 0 0 14px; }
+.steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; }
+.steps li { display: grid; grid-template-columns: 22px minmax(0,1fr) auto; gap: 12px; align-items: center; color: var(--dim); }
+.steps .ico { width: 18px; height: 18px; border: 1.5px solid var(--line); display: grid; place-items: center; font: 700 11px/1 var(--mono); }
+.steps .t { font-size: 14px; }
+.steps .time { font: 600 12px/1 var(--mono); font-variant-numeric: tabular-nums; }
+.steps li.done { color: var(--muted); }
+.steps li.done .ico { border-color: var(--green); color: var(--green); }
+.steps li.done .ico::after { content: "\2713"; }
+.steps li.active { color: var(--fg); }
+.steps li.active .t { font-weight: 600; }
+.steps li.active .ico { border-color: var(--red); }
+.steps li.active .ico::after { content: ""; width: 8px; height: 8px; background: var(--red); animation: pulse 1s ease-in-out infinite; }
+@keyframes pulse { 50% { opacity: .25; } }
+
+.services { display: grid; gap: 10px; }
+.svc { display: flex; justify-content: space-between; align-items: center; gap: 12px; font-size: 14px; }
+.pill { display: inline-flex; align-items: center; gap: 7px; font: 700 11px/1 var(--mono); text-transform: uppercase; letter-spacing: .08em; padding: 6px 9px; border: 1px solid var(--line); white-space: nowrap; }
+.pill::before { content: ""; width: 7px; height: 7px; }
+.pill.up { color: var(--green); border-color: rgba(63,214,115,.35); }
+.pill.up::before { background: var(--green); }
+.pill.updating { color: var(--red-hi); border-color: rgba(229,35,42,.45); }
+.pill.updating::before { background: var(--red); animation: pulse 1s ease-in-out infinite; }
+.note { margin: 12px 0 0; font-size: 13px; color: var(--dim); }
+.foot { padding: 16px 30px; border-top: 1px solid var(--line); font: 600 12px/1.4 var(--mono); color: var(--dim); }
+.foot b { color: var(--muted); }
+.below { margin-top: 18px; text-align: center; font-size: 13px; color: var(--dim); }
+.below a { color: var(--muted); }
+[hidden] { display: none !important; }
+@media (max-width: 480px) { .head, .section, .foot { padding-inline: 20px; } .eta-num { font-size: 52px; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+</style>
+</head>
+<body>
+<main class="page">
+  <div class="wrap">
+    <div class="brand"><img src="/__maintenance/logo.png" alt="">WAILS <b>AC</b></div>
+
+    <div class="card" id="card" aria-live="polite">
+      <div class="head">
+        <p class="chip" id="chip">Updating</p>
+        <h1 id="title">Hang tight, we're upgrading.</h1>
+        <p class="lede" id="lede">You're in the queue. This page lets you back in by itself as soon as we're done.</p>
+        <div id="etaBox">
+          <div class="eta">
+            <span class="eta-num" id="eta">…</span>
+            <span class="eta-label" id="etaLabel">estimated<br>time left</span>
+          </div>
+          <div class="bar" aria-hidden="true"><i id="bar"></i></div>
+        </div>
+        <p class="over" id="over" hidden>Taking a bit longer than planned. Still on it.</p>
+      </div>
+
+      <div class="section" id="stepsBox">
+        <p class="label">What's happening</p>
+        <ol class="steps" id="steps"></ol>
+      </div>
+
+      <div class="section" id="statusBox">
+        <p class="label">Status</p>
+        <div class="services">
+          <div class="svc"><span>Website &amp; dashboard</span><span class="pill updating" id="svcWeb">updating</span></div>
+          <div class="svc"><span>Panel API</span><span class="pill up" id="svcApi">online</span></div>
+          <div class="svc"><span>Game servers &amp; anticheat</span><span class="pill up" id="svcGame">online</span></div>
+        </div>
+        <p class="note" id="gameNote">Your FiveM servers keep running and stay protected. Only the panel is updating.</p>
+      </div>
+
+      <div class="foot" id="check">Checking every 3s</div>
+    </div>
+
+    <p class="below">Taking forever? Ping us on <a href="https://discord.gg/wails" target="_blank" rel="noopener">Discord</a>.</p>
+  </div>
+</main>
+
+<script>
+(function () {
+  "use strict";
+  var POLL_MS = 3000;
+  var STATUS_URL = "/__maintenance/status.json";
+  var $ = function (id) { return document.getElementById(id); };
+  var lastCheck = 0, status = null, serverOffsetMs = 0, mode = "maintenance", returning = false;
+
+  function fmt(seconds) {
+    var s = Math.max(0, Math.ceil(seconds));
+    return Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0");
+  }
+  function setPill(id, up, text) {
+    var el = $(id);
+    el.className = "pill " + (up ? "up" : "updating");
+    el.textContent = text || (up ? "online" : "updating");
+  }
+  function escapeText(value) {
+    var div = document.createElement("div");
+    div.textContent = String(value);
+    return div.innerHTML;
+  }
+
+  // Server clock from the Date header, so a wrong visitor clock does not skew the countdown.
+  function serverNow() { return (Date.now() + serverOffsetMs) / 1000; }
+
+  function renderMaintenance() {
+    var steps = Array.isArray(status.steps) ? status.steps : [];
+    var now = serverNow();
+    var remaining = 0, elapsedTotal = 0, active = null;
+    steps.forEach(function (step) {
+      var expected = Number(step.expected) || 0;
+      if (step.finishedAt) {
+        elapsedTotal += step.finishedAt - step.startedAt;
+      } else if (step.startedAt) {
+        var spent = Math.max(0, now - step.startedAt);
+        elapsedTotal += spent;
+        remaining += Math.max(0, expected - spent);
+        active = step;
+      } else {
+        remaining += expected;
+      }
+    });
+
+    $("steps").innerHTML = steps.map(function (step) {
+      var cls = step.finishedAt ? "done" : step.startedAt ? "active" : "";
+      var time = step.finishedAt ? Math.round(step.finishedAt - step.startedAt) + "s" : step.startedAt ? "now" : "";
+      return '<li class="' + cls + '"><span class="ico"></span><span class="t">' + escapeText(step.label) +
+        '</span><span class="time">' + time + "</span></li>";
+    }).join("");
+
+    $("eta").textContent = fmt(remaining);
+    var total = elapsedTotal + remaining;
+    $("bar").style.width = (total > 0 ? Math.min(100, (elapsedTotal / total) * 100) : 0) + "%";
+    $("over").hidden = !(active && remaining <= 0);
+
+    var services = Array.isArray(status.services) ? status.services : [];
+    setPill("svcWeb", false);
+    setPill("svcApi", services.indexOf("server") === -1 || (active && active.id === "health"));
+    var ingress = services.indexOf("ingress-api") !== -1;
+    setPill("svcGame", !ingress, ingress ? "reconnecting" : "online");
+    $("gameNote").textContent = ingress
+      ? "FiveM servers reconnect by themselves and keep their players for two minutes while this runs."
+      : "Your FiveM servers keep running and stay protected. Only the panel is updating.";
+  }
+
+  function showMode(next) {
+    mode = next;
+    var card = $("card");
+    card.classList.toggle("done", next === "back");
+    $("stepsBox").hidden = next !== "maintenance";
+    $("statusBox").hidden = next === "back";
+    $("etaBox").hidden = next === "outage";
+    if (next === "maintenance") {
+      $("chip").textContent = "Updating";
+      $("title").textContent = "Hang tight, we're upgrading.";
+      $("lede").textContent = "You're in the queue. This page lets you back in by itself as soon as we're done.";
+      $("etaLabel").innerHTML = "estimated<br>time left";
+    } else if (next === "outage") {
+      $("chip").textContent = "Unavailable";
+      $("title").textContent = "Something's off. We're on it.";
+      $("lede").textContent = "The panel isn't responding right now. This page keeps checking and takes you back as soon as it's up.";
+      $("over").hidden = true;
+      setPill("svcWeb", false, "down");
+      setPill("svcApi", true, "checking");
+      setPill("svcGame", true);
+      $("gameNote").textContent = "Your FiveM servers run independently of the panel.";
+    } else {
+      $("chip").textContent = "Back online";
+      $("title").textContent = "Done. Welcome back.";
+      $("lede").textContent = "Everything is up again. Sending you back to where you were.";
+      $("etaLabel").innerHTML = "taking you<br>back in";
+      $("bar").style.width = "100%";
+      $("over").hidden = true;
+    }
+  }
+
+  function goBack() {
+    if (returning) return;
+    returning = true;
+    showMode("back");
+    var n = 3;
+    $("eta").textContent = String(n);
+    var timer = setInterval(function () {
+      n -= 1;
+      if (n > 0) { $("eta").textContent = String(n); return; }
+      clearInterval(timer);
+      window.location.reload();
+    }, 1000);
+  }
+
+  function check() {
+    lastCheck = Date.now();
+    fetch(STATUS_URL + "?t=" + Date.now(), { cache: "no-store" }).then(function (res) {
+      var date = Date.parse(res.headers.get("date") || "");
+      if (!isNaN(date)) serverOffsetMs = date - Date.now();
+      if (res.ok) {
+        return res.json().then(function (data) {
+          status = data;
+          if (mode !== "maintenance") showMode("maintenance");
+          renderMaintenance();
+        });
+      }
+      if (res.status !== 404) return;
+      // No deploy running: back as soon as this very address answers normally again.
+      return fetch(window.location.href, { cache: "no-store", redirect: "follow" }).then(function (page) {
+        if (page.ok) goBack();
+        else if (mode !== "outage") showMode("outage");
+      });
+    }).catch(function () { /* network blip, next poll retries */ });
+  }
+
+  setInterval(function () {
+    if (mode === "maintenance" && status) renderMaintenance();
+    var since = Math.floor((Date.now() - lastCheck) / 1000);
+    if (!returning) $("check").innerHTML = "Checking every 3s &middot; <b>last check " + (since < 1 ? "just now" : since + "s ago") + "</b>";
+  }, 1000);
+  setInterval(check, POLL_MS);
+  check();
+})();
+</script>
+</body>
+</html>

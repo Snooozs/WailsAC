@@ -15,6 +15,10 @@ rem ===========================================================================
 set "SSH_KEY=D:\[ WICHTIG ]\ssh-keys\enigma-secure-server\enigma_deploy"
 set "SSH_HOST=root@5.175.192.21"
 
+rem Optional: only these application containers, e.g. `deploy.bat server web`. Without arguments
+rem ingress-api, server and web are all replaced (plus coturn).
+set "SERVICES=%*"
+
 rem Repo root is two levels up from dist\Panel\
 cd /d "%~dp0..\.."
 
@@ -78,11 +82,19 @@ if not errorlevel 1 (
     )
 )
 
-echo   This will: stage a new release, back up the database, run migrations,
-echo              rebuild and replace web/server/ingress-api and coturn, then
-echo              point `current` at it once the health checks pass.
+if defined SERVICES (
+    echo   This will: stage a new release, back up the database, run migrations,
+    echo              rebuild and replace ONLY: %SERVICES%
+    echo              `current` is not moved for a partial deploy.
+) else (
+    echo   This will: stage a new release, back up the database, run migrations,
+    echo              rebuild and replace web/server/ingress-api and coturn, then
+    echo              point `current` at it once the health checks pass.
+    echo.
+    echo   Recreating coturn drops any live multistream connection.
+)
 echo.
-echo   Recreating coturn drops any live multistream connection.
+echo   While web or server are part of it, wailsac.eu shows the maintenance page.
 echo.
 
 choice /c YN /n /m "  Deploy to production now? [Y/N] "
@@ -124,7 +136,7 @@ echo.
 rem `tr -d '\r'` because this repo is checked out with CRLF on Windows and bash would otherwise
 rem choke on the carriage returns in the piped script.
 ssh -i "%SSH_KEY%" -o StrictHostKeyChecking=accept-new "%SSH_HOST%" ^
-    "RELEASE='%RELEASE%' TARBALL='/tmp/wails-panel-%RELEASE%.tar' bash -c 'tr -d \"\r\" | bash -s'" < "%~dp0deploy-remote.sh"
+    "SERVICES='%SERVICES%' RELEASE='%RELEASE%' TARBALL='/tmp/wails-panel-%RELEASE%.tar' bash -c 'tr -d \"\r\" | bash -s'" < "%~dp0deploy-remote.sh"
 set "RC=%errorlevel%"
 
 echo.

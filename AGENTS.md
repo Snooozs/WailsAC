@@ -505,6 +505,18 @@ Panel/
   Keys bestehender Lizenzen auf. Nie den Fallback auf „an“ drehen: sonst schaltet jeder neue
   Detection-Key bei allen Bestandskunden still scharf (Regel Nr. 4). Der JSONB-Datenbankdefault
   bleibt bewusst „alles aus“ (fail-safe, keine Migration).
+- **Produktions-Deploy und Wartungsseite (Stand 2026-10-03).** Vor den Containern sitzt in
+  Produktion **Apache** (`/etc/apache2/sites-available/wails.conf`: `wailsac.eu` → web auf
+  `127.0.0.1:3001`, `api.wailsac.eu` → server auf `:3000`, `ingress.wailsac.eu` → `:3002`), nicht
+  Caddy; `Panel/Caddyfile.prod.example` ist eine nie benutzte Vorlage. `dist/Panel/deploy.bat
+  [dienste]` reicht optional `SERVICES` durch (z. B. `server web`): dann werden nur diese Container
+  ersetzt, coturn bleibt, `current` wandert nicht. Solange `web` oder `server` dabei sind, zeigt
+  `wailsac.eu` während des ganzen Deploys `Panel/maintenance/index.html` (nach
+  `/srv/wails-panel/maintenance/` kopiert, Apache-Block in `dist/Panel/apache-wailsac-maintenance.conf`):
+  das Skript schreibt `status.json` mit Schritten und Restzeit aus den gemessenen Dauern des letzten
+  Deploys (`/srv/wails-panel/maintenance-state/`), ein EXIT-Trap löscht sie auf jedem Ausgang. Die
+  web-Health-Prüfung läuft deshalb direkt auf `127.0.0.1:3001`. Dieselbe Seite ist Apaches Fehlerseite
+  für 502/503/504 auf `wailsac.eu`. `api.`/`ingress.wailsac.eu` bekommen sie nie.
 - Lokales Setup: `docker compose up -d && npm install && npm run db:migrate && npm run db:seed
   && npm run dev`. Seed erzeugt `dev@wailsac.eu` / `wailsdev123` (isAdmin) + 3 Test-Lizenzen.
 - **Testdaten ohne echten FiveM-Client:** `npm run simulate --workspace=@wails/ingress-api --
