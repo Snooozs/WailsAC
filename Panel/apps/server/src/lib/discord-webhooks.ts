@@ -38,8 +38,6 @@ export type DiscordLogMessage = {
   footer?: string[];
   /** Clip and screenshot fetched from ingress at delivery time and attached to the message. */
   evidence?: { licenseId: string; captureId: string; screenshotOnly?: boolean };
-  /** Discord user mention shown as the heading instead of the escaped title. Digits only. */
-  mentionUserId?: string;
 };
 
 export type GlobalDiscordWebhook =
@@ -230,10 +228,7 @@ export function renderDiscordPayload(
 ) {
   const heading = message.compact ? "###" : "##";
   const header: TextPart = {
-    body: [
-      message.mentionUserId && /^\d{15,25}$/.test(message.mentionUserId) ? `<@${message.mentionUserId}>` : md(message.title),
-      ...(message.summary ?? []),
-    ].join("\n"),
+    body: [md(message.title), ...(message.summary ?? [])].join("\n"),
     wrap: (body) => {
       const [title = "", ...rest] = body.split("\n");
       return [`${heading} ${title}`, ...rest].join("\n");
@@ -589,14 +584,20 @@ function discordUserId(identifiers: BanDetails["identifiers"]): string | undefin
   return undefined;
 }
 
-/** Owner decision 2026-10-03: the public ban channel shows the player's Discord (or the name when
- * there is none), the detection category, the screenshot and the time. Nothing else: no reason
- * (detection internals or private staff notes), no server, no other identifiers, no clip. */
+/** Owner decision 2026-10-03: the public ban channel shows the player name, the player's Discord,
+ * when and for how long, the detection category, the screenshot and the time. Nothing else: no
+ * reason (detection internals or private staff notes), no server, no other identifiers, no clip. */
 function publicBanMessage(context: LicenseWebhookContext, ban: BanDetails, automatic: boolean): DiscordLogMessage {
   const evidence = evidenceRef(context.id, ban.evidenceUrl);
+  const discordId = discordUserId(ban.identifiers);
+  const banned = discordTime(ban.bannedAt) ?? md(ban.bannedAt);
+  const duration = ban.expiresAt ? `expires ${discordTime(ban.expiresAt) ?? md(ban.expiresAt)}` : "permanent";
   return {
     title: ban.playerName,
-    mentionUserId: discordUserId(ban.identifiers),
+    summary: [
+      ...(discordId ? [`Discord <@${discordId}>`] : []),
+      `**Banned** ${banned} · ${duration}`,
+    ],
     color: automatic ? COLORS.ban : COLORS.staffBan,
     fields: [
       { name: "Detection", value: automatic ? humanizeDetection(ban.detectionType) : "Staff decision", inline: true },

@@ -305,9 +305,11 @@ describe("Discord webhook delivery", () => {
     for (const [url, init] of fetchMock.mock.calls) {
       const body = String(init.body);
       if (String(url).startsWith(publicBanUrl)) {
-        // Public: the player's Discord, the detection category and the time, nothing else.
+        // Public: name, Discord, when/how long, detection category and screenshot, nothing else.
         const text = allText(JSON.parse(body));
-        expect(text).toContain("<@533330827287724050>");
+        expect(text).toContain("## Cheater");
+        expect(text).toContain("Discord <@533330827287724050>");
+        expect(text).toContain("permanent");
         expect(text).toContain("Anti Cheat Tamper");
         expect(body).not.toContain("discord:533330827287724050");
         expect(body).not.toContain("fivem:12345");
