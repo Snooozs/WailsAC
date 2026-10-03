@@ -1,6 +1,7 @@
 import type { RequestHandler } from "express";
+import { getInternalEvidenceToken } from "@wails/crypto";
 import { db, type Prisma } from "@wails/database";
-import type { LicenseSettings } from "@wails/types";
+import { EVIDENCE_CAPTURE_ID_REGEX, type LicenseSettings } from "@wails/types";
 
 import { withLicenseSettingsDefaults } from "./license-configuration.js";
 
@@ -8,14 +9,35 @@ type DiscordField = {
   name: string;
   value: string;
   inline?: boolean;
+  /** Render the value in a code block (JSON bodies, check lists). */
+  code?: boolean;
 };
 
+/**
+ * One log message. Rendered as a Discord "components v2" card: an accent-colored container with
+ * the Wails logo, the title as heading, short summary lines, compact fields, an optional quote,
+ * evidence media, a spoiler block, a hint and link buttons.
+ */
 export type DiscordLogMessage = {
   title: string;
   description?: string;
   color?: number;
   fields?: DiscordField[];
   timestamp?: string;
+  /** Smaller heading for high-volume events (joins, leaves). */
+  compact?: boolean;
+  /** Lines right under the title. Trusted markdown: callers escape user input with `md()`. */
+  summary?: string[];
+  /** Free text shown as a block quote, e.g. a ban reason. Escaped here. */
+  quote?: string;
+  /** Collapsed behind a spoiler as a code block, e.g. identifiers. */
+  spoiler?: { label: string; body: string };
+  hint?: string;
+  links?: Array<{ label: string; url: string }>;
+  /** Small trailing line, joined with " · ". Trusted markdown. */
+  footer?: string[];
+  /** Clip and screenshot fetched from ingress at delivery time and attached to the message. */
+  evidence?: { licenseId: string; captureId: string };
 };
 
 export type GlobalDiscordWebhook =
@@ -62,22 +84,39 @@ const MAX_QUEUE_SIZE = 10_000;
 const MAX_ATTEMPTS = 3;
 const LICENSE_CACHE_TTL_MS = 30_000;
 const PANEL_URL = (process.env.WEB_URL ?? "https://wailsac.eu").replace(/\/$/, "");
+const INGRESS_URL = (process.env.INGRESS_URL ?? "http://localhost:3002").replace(/\/$/, "");
+// Discord fetches these itself, so they must be public even when WEB_URL points at a dev host.
+const BRAND_LOGO_URL = "https://wailsac.eu/brand/wails-logo.png";
+const AUTOMATIC_BANNER = "Wails Anticheat";
+// routes/bans.ts stamps panel bans with this type; everything else came from the anticheat.
+const MANUAL_DETECTION = "Manuell";
+
+// Discord: 4000 characters across all text components of a components-v2 message, 10 MiB of
+// attachments on a server without boosts. Evidence clips are capped at 1 MiB by ingress.
+const MAX_MESSAGE_TEXT = 3_900;
+const MAX_EVIDENCE_FILE_BYTES = 8 * 1024 * 1024;
+const IS_COMPONENTS_V2 = 1 << 15;
+const EVIDENCE_FILES = [
+  { name: "clip.webm", type: "video/webm", description: "Evidence clip" },
+  { name: "screenshot.webp", type: "image/webp", description: "First frame of the clip" },
+] as const;
+
+const COLORS = {
+  ban: 0xe11d48,
+  staffBan: 0xf97316,
+  unban: 0x16a34a,
+  join: 0x10b981,
+  leave: 0x52525b,
+  online: 0x16a34a,
+  offline: 0xdc2626,
+  warning: 0xeab308,
+  critical: 0x7f1d1d,
+} as const;
 
 type WebhookJob = {
   url: string;
-  payload: {
-    content: string;
-    username: string;
-    allowed_mentions: { parse: Array<"everyone"> };
-    embeds: Array<{
-      title: string;
-      description?: string;
-      color: number;
-      fields?: DiscordField[];
-      timestamp: string;
-      footer: { text: string };
-    }>;
-  };
+  message: DiscordLogMessage;
+  mentionEveryone: boolean;
 };
 
 type LicenseWebhookContext = {
@@ -120,7 +159,7 @@ export function invalidateLicenseWebhookCache(licenseId: string): void {
 
 function cleanText(value: unknown, fallback = "—"): string {
   if (value === null || value === undefined || value === "") return fallback;
-  return String(value).replace(/\u0000/g, "").replace(/```/g, "`\u200b``");
+  return String(value).replace(/\u0000/g, "").replace(/```/g, "`​``");
 }
 
 function clamp(value: string, max: number): string {
@@ -128,13 +167,177 @@ function clamp(value: string, max: number): string {
   return `${value.slice(0, Math.max(0, max - 1))}…`;
 }
 
-function normalizeFields(fields: DiscordField[] | undefined): DiscordField[] | undefined {
-  if (!fields?.length) return undefined;
-  return fields.slice(0, 25).map((field) => ({
-    name: clamp(cleanText(field.name), 256),
-    value: clamp(cleanText(field.value), 1024),
-    ...(field.inline !== undefined ? { inline: field.inline } : {}),
-  }));
+/** Escapes Discord markdown in user-controlled text (player names, reasons), so a crafted name
+ * cannot inject a heading, a masked link or a fake button label into a log message. */
+function md(value: unknown, fallback = "—"): string {
+  return cleanText(value, fallback).replace(/[\\*_~`|>#[\]()<@:-]/g, "\\$&").replace(/\s+/g, " ").trim();
+}
+
+/** Text that goes inside a code block. `cleanText` already defuses ```; a spoiler around the block
+ * additionally must not be closed early by `||` inside it. */
+function codeText(value: unknown): string {
+  return cleanText(value, "").replace(/\|\|/g, "|​|");
+}
+
+function discordTime(value: unknown, style: "R" | "f" = "R"): string | null {
+  const date = value instanceof Date ? value : typeof value === "string" ? new Date(value) : null;
+  if (!date || Number.isNaN(date.getTime())) return null;
+  return `<t:${Math.floor(date.getTime() / 1000)}:${style}>`;
+}
+
+function humanizeDetection(value: string): string {
+  if (value === MANUAL_DETECTION) return "Manual";
+  return value
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function playtime(seconds: number): string {
+  const minutes = Math.max(0, Math.floor(seconds / 60));
+  return minutes >= 60 ? `${Math.floor(minutes / 60)} h ${minutes % 60} min` : `${minutes} min`;
+}
+
+function positionText(value: unknown): string | null {
+  const position = record(value);
+  if (!position) return null;
+  const coords = [position.x, position.y, position.z].map(Number);
+  return coords.every(Number.isFinite) ? coords.map((n) => Math.round(n)).join(", ") : null;
+}
+
+function isHttpsUrl(value: unknown): value is string {
+  if (typeof value !== "string") return false;
+  try {
+    return new URL(value).protocol === "https:";
+  } catch {
+    return false;
+  }
+}
+
+type TextPart = { body: string; wrap: (body: string) => string; min: number };
+
+/** Builds the components-v2 payload. Text is assembled as parts first so the total can be kept
+ * under Discord's per-message limit by shortening the longest bodies, never by cutting a wrapper
+ * (an unclosed code block or spoiler would swallow the rest of the message). */
+export function renderDiscordPayload(
+  message: DiscordLogMessage,
+  mentionEveryone: boolean,
+  attachedEvidence: ReadonlyArray<(typeof EVIDENCE_FILES)[number]> = [],
+) {
+  const heading = message.compact ? "###" : "##";
+  const header: TextPart = {
+    body: [md(message.title), ...(message.summary ?? [])].join("\n"),
+    wrap: (body) => {
+      const [title = "", ...rest] = body.split("\n");
+      return [`${heading} ${title}`, ...rest].join("\n");
+    },
+    min: 60,
+  };
+
+  const fields = (message.fields ?? []).slice(0, 25);
+  const inline = fields.filter((field) => field.inline && !field.code);
+  const block = fields.filter((field) => !field.inline || field.code);
+  const parts: Array<{ slot: "description" | "inline" | "field" | "quote" | "spoiler" | "hint"; part: TextPart }> = [];
+
+  if (message.description) {
+    parts.push({ slot: "description", part: { body: cleanText(message.description), wrap: (b) => b, min: 80 } });
+  }
+  if (inline.length) {
+    parts.push({
+      slot: "inline",
+      part: {
+        body: inline.map((field) => `**${md(field.name)}** ${md(field.value)}`).join("　·　"),
+        wrap: (b) => b,
+        min: 80,
+      },
+    });
+  }
+  for (const field of block) {
+    const name = md(field.name);
+    parts.push({
+      slot: "field",
+      part: field.code
+        ? { body: codeText(field.value), wrap: (b) => `**${name}**\n\`\`\`\n${b}\n\`\`\``, min: 40 }
+        : { body: cleanText(field.value), wrap: (b) => `**${name}**\n${b}`, min: 40 },
+    });
+  }
+  if (message.quote) {
+    parts.push({
+      slot: "quote",
+      part: {
+        body: cleanText(message.quote).replace(/\s+/g, " ").trim(),
+        wrap: (b) => `> ${md(b)}`,
+        min: 60,
+      },
+    });
+  }
+  if (message.spoiler) {
+    const label = md(message.spoiler.label);
+    parts.push({
+      slot: "spoiler",
+      part: { body: codeText(message.spoiler.body), wrap: (b) => `-# ${label}\n||\`\`\`yaml\n${b}\n\`\`\`||`, min: 40 },
+    });
+  }
+  if (message.hint) parts.push({ slot: "hint", part: { body: message.hint, wrap: (b) => `-# ${b}`, min: 40 } });
+
+  const time = discordTime(message.timestamp ?? new Date().toISOString(), "f");
+  const footer: TextPart = {
+    body: ["Wails Anticheat", ...(message.footer ?? []), ...(time ? [time] : [])].join(" · "),
+    wrap: (b) => `-# ${b}`,
+    min: 40,
+  };
+
+  const all = [header, ...parts.map((entry) => entry.part), footer];
+  const total = () => all.reduce((sum, part) => sum + part.wrap(part.body).length, mentionEveryone ? 10 : 0);
+  for (let guard = 0; total() > MAX_MESSAGE_TEXT && guard < 50; guard += 1) {
+    const longest = all.reduce((a, b) => (b.body.length - b.min > a.body.length - a.min ? b : a));
+    if (longest.body.length <= longest.min) break;
+    longest.body = clamp(longest.body, Math.max(longest.min, longest.body.length - (total() - MAX_MESSAGE_TEXT) - 1));
+  }
+
+  const text = (part: TextPart) => ({ type: 10, content: part.wrap(part.body) });
+  const container: unknown[] = [
+    {
+      type: 9,
+      components: [text(header)],
+      accessory: { type: 11, media: { url: BRAND_LOGO_URL } },
+    },
+  ];
+  const beforeMedia = parts.filter((entry) => entry.slot !== "spoiler" && entry.slot !== "hint");
+  const afterMedia = parts.filter((entry) => entry.slot === "spoiler" || entry.slot === "hint");
+  if (beforeMedia.length) container.push({ type: 14, spacing: 1, divider: true });
+  for (const entry of beforeMedia) container.push(text(entry.part));
+  if (attachedEvidence.length) {
+    container.push({
+      type: 12,
+      items: attachedEvidence.map((file) => ({ media: { url: `attachment://${file.name}` }, description: file.description })),
+    });
+  }
+  for (const entry of afterMedia) container.push(text(entry.part));
+  const links = (message.links ?? []).filter((entry) => isHttpsUrl(entry.url)).slice(0, 5);
+  if (links.length) {
+    container.push({
+      type: 1,
+      components: links.map((entry) => ({ type: 2, style: 5, label: clamp(entry.label, 80), url: entry.url })),
+    });
+  }
+  container.push(text(footer));
+
+  return {
+    username: "Wails Anticheat",
+    avatar_url: BRAND_LOGO_URL,
+    flags: IS_COMPONENTS_V2,
+    allowed_mentions: { parse: mentionEveryone ? ["everyone"] : [] },
+    components: [
+      ...(mentionEveryone ? [{ type: 10, content: "@everyone" }] : []),
+      { type: 17, accent_color: message.color ?? COLORS.ban, components: container },
+    ],
+    ...(attachedEvidence.length
+      ? { attachments: attachedEvidence.map((file, id) => ({ id, filename: file.name })) }
+      : {}),
+  };
 }
 
 /** Only anti-crack pings the channel. Everything else - bans, unbans, connections, chat, tickets,
@@ -143,28 +346,6 @@ function normalizeFields(fields: DiscordField[] | undefined): DiscordField[] | u
  * one event that does matter. An empty `parse` list also suppresses mentions that happen to appear
  * inside a log message, so a crafted player name cannot ping the channel through a routine log. */
 const MENTION_EVERYONE_GLOBAL_WEBHOOK: GlobalDiscordWebhook = "antiCrack";
-
-function webhookPayload(
-  message: DiscordLogMessage,
-  mentionEveryone: boolean,
-): WebhookJob["payload"] {
-  const fields = normalizeFields(message.fields);
-  return {
-    content: mentionEveryone ? "@everyone" : "",
-    username: "Wails Logs",
-    allowed_mentions: { parse: mentionEveryone ? ["everyone"] : [] },
-    embeds: [
-      {
-        title: clamp(cleanText(message.title), 256),
-        ...(message.description ? { description: clamp(cleanText(message.description), 4096) } : {}),
-        color: message.color ?? 0xdc2626,
-        ...(fields ? { fields } : {}),
-        timestamp: message.timestamp ?? new Date().toISOString(),
-        footer: { text: "Wails Anticheat" },
-      },
-    ],
-  };
-}
 
 function warnInvalidWebhook(source: string) {
   if (warnedInvalidSources.has(source)) return;
@@ -187,7 +368,7 @@ function enqueueUrl(
     console.error("[discord-webhook] queue full; dropping newest event");
     return;
   }
-  webhookQueue.push({ url, payload: webhookPayload(message, mentionEveryone) });
+  webhookQueue.push({ url, message, mentionEveryone });
   ensureQueueDrain();
 }
 
@@ -195,18 +376,53 @@ function delay(ms: number) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** Fetched per delivery instead of at enqueue time, so the queue never holds video bytes. A file
+ * that is missing or too large is left out; the message still goes out without it. */
+async function fetchEvidenceFiles(evidence: NonNullable<DiscordLogMessage["evidence"]>) {
+  const token = getInternalEvidenceToken();
+  if (!token) return [];
+  const files: Array<{ file: (typeof EVIDENCE_FILES)[number]; data: Uint8Array }> = [];
+  for (const file of EVIDENCE_FILES) {
+    try {
+      const response = await fetch(
+        `${INGRESS_URL}/evidence/${encodeURIComponent(evidence.licenseId)}/${encodeURIComponent(evidence.captureId)}/${file.name}`,
+        { headers: { "x-wails-evidence-token": token }, signal: AbortSignal.timeout(10_000) },
+      );
+      if (!response.ok) continue;
+      const data = new Uint8Array(await response.arrayBuffer());
+      if (data.byteLength > 0 && data.byteLength <= MAX_EVIDENCE_FILE_BYTES) files.push({ file, data });
+    } catch {
+      // Evidence is a convenience in the channel; the ban record and the panel keep it.
+    }
+  }
+  return files;
+}
+
 async function deliverWebhook(job: WebhookJob): Promise<void> {
   const target = new URL(job.url);
   target.searchParams.set("wait", "true");
+  target.searchParams.set("with_components", "true");
+
+  const evidence = job.message.evidence ? await fetchEvidenceFiles(job.message.evidence) : [];
+  const payload = renderDiscordPayload(job.message, job.mentionEveryone, evidence.map((entry) => entry.file));
+  const request = (): RequestInit => {
+    if (!evidence.length) {
+      return { headers: { "content-type": "application/json" }, body: JSON.stringify(payload) };
+    }
+    // Rebuilt per attempt: a consumed multipart body cannot be sent twice.
+    const form = new FormData();
+    form.append("payload_json", JSON.stringify(payload));
+    evidence.forEach(({ file, data }, id) => form.append(`files[${id}]`, new Blob([data], { type: file.type }), file.name));
+    return { body: form };
+  };
 
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt += 1) {
     try {
       const response = await fetch(target, {
         method: "POST",
         redirect: "error",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify(job.payload),
-        signal: AbortSignal.timeout(10_000),
+        ...request(),
+        signal: AbortSignal.timeout(evidence.length ? 30_000 : 10_000),
       });
       if (response.ok) return;
 
@@ -292,15 +508,16 @@ function licenseWebhook(
   enqueueUrl(value, `license ${context.id} setting ${key}`, message, false);
 }
 
-function serverFields(context: LicenseWebhookContext): DiscordField[] {
-  const fields: DiscordField[] = [
-    { name: "Server", value: context.serverName, inline: true },
-    { name: "License ID", value: context.id, inline: true },
+/** License ID always, the server IP only with ShowIpAddress. */
+function serverFooter(context: LicenseWebhookContext): string[] {
+  return [
+    `License ${md(context.id)}`,
+    ...(context.settings.ShowIpAddress === true && context.serverIp ? [`Server ${md(context.serverIp)}`] : []),
   ];
-  if (context.settings.ShowIpAddress === true) {
-    fields.push({ name: "Server IP", value: cleanText(context.serverIp), inline: true });
-  }
-  return fields;
+}
+
+function panelLink(context: LicenseWebhookContext, page = "") {
+  return `${PANEL_URL}/dashboard/server/${encodeURIComponent(context.id)}${page}`;
 }
 
 function record(value: unknown): Record<string, unknown> | null {
@@ -322,68 +539,117 @@ function identifierList(value: unknown): Array<{ type: string; value: string }> 
 function identifiersText(
   identifiers: Array<{ type: string; value: string }>,
   showIpAddress: boolean,
+  primaryLicense?: string | null,
 ): string {
-  const visibleIdentifiers = showIpAddress
-    ? identifiers
-    : identifiers.filter((identifier) => identifier.type.toUpperCase() !== "IP");
-  if (visibleIdentifiers.length === 0) return "—";
-  return visibleIdentifiers
-    .map((identifier) => `${identifier.type}: ${identifier.value}`)
-    .join("\n");
-}
-
-function dateText(value: unknown, fallback: string): string {
-  if (value instanceof Date) return value.toISOString();
-  return cleanText(value, fallback);
+  const lines = identifiers
+    .filter((identifier) => showIpAddress || identifier.type.toUpperCase() !== "IP")
+    .map((identifier) => identifier.value.includes(":")
+      ? identifier.value
+      : `${identifier.type.toLowerCase()}:${identifier.value}`);
+  if (primaryLicense && !lines.includes(primaryLicense)) lines.unshift(primaryLicense);
+  return lines.length ? lines.join("\n") : "none";
 }
 
 function banDetails(value: unknown) {
   const ban = record(value);
   if (!ban) return null;
   const player = record(ban.player);
+  const optional = (entry: unknown) => (typeof entry === "string" && entry ? entry : null);
+  const date = (entry: unknown) => (entry instanceof Date ? entry.toISOString() : optional(entry));
   return {
     id: cleanText(ban.id),
     playerId: cleanText(ban.playerId),
     playerName: cleanText(ban.playerName ?? player?.playerName),
-    playerLicense: cleanText(player?.playerLicense),
+    playerLicense: optional(player?.playerLicense),
     reason: cleanText(ban.reason),
     detectionType: cleanText(ban.detectionType),
-    bannedBy: cleanText(ban.bannedBy),
-    bannedAt: dateText(ban.bannedAt, new Date().toISOString()),
-    expiresAt: dateText(ban.expiresAt, "Permanent"),
-    evidenceUrl: cleanText(ban.evidenceUrl),
-    evidenceHash: cleanText(ban.evidenceHash),
-    ruleVersion: cleanText(ban.ruleVersion),
+    bannedBy: cleanText(ban.bannedBy, AUTOMATIC_BANNER),
+    bannedAt: date(ban.bannedAt) ?? new Date().toISOString(),
+    expiresAt: date(ban.expiresAt),
+    evidenceUrl: optional(ban.evidenceUrl),
+    evidenceHash: optional(ban.evidenceHash),
+    ruleVersion: optional(ban.ruleVersion),
     identifiers: identifierList(ban.identifiers ?? player?.identifiers),
   };
 }
 
+type BanDetails = NonNullable<ReturnType<typeof banDetails>>;
+
+/** The public ban channel gets the category-level view only, like /public/bans and the v1 API: no
+ * reason (detection internals or private staff notes), no identifiers, no evidence. */
+function publicBanMessage(context: LicenseWebhookContext, ban: BanDetails, automatic: boolean): DiscordLogMessage {
+  return {
+    title: ban.playerName,
+    color: automatic ? COLORS.ban : COLORS.staffBan,
+    summary: [
+      `**Banned** on **${md(context.serverName)}** ${discordTime(ban.bannedAt) ?? md(ban.bannedAt)}`,
+      ban.expiresAt ? `Expires ${discordTime(ban.expiresAt) ?? md(ban.expiresAt)}` : "Permanent ban",
+    ],
+    fields: [
+      { name: "Detection", value: automatic ? humanizeDetection(ban.detectionType) : "Staff decision", inline: true },
+    ],
+    links: [{ label: "Protected by Wails", url: PANEL_URL }],
+    timestamp: ban.bannedAt,
+  };
+}
+
+/** The evidence URL is the panel's authenticated proxy; only its capture ID is needed to fetch the
+ * files from ingress. Anything that does not match this license exactly attaches nothing. */
+function evidenceRef(licenseId: string, evidenceUrl: string | null) {
+  if (!evidenceUrl) return undefined;
+  let pathname: string;
+  try {
+    pathname = new URL(evidenceUrl).pathname;
+  } catch {
+    return undefined;
+  }
+  const match = /^\/api\/licenses\/([^/]+)\/evidence\/([^/]+)$/.exec(pathname);
+  if (!match || decodeURIComponent(match[1]!) !== licenseId) return undefined;
+  const captureId = decodeURIComponent(match[2]!);
+  return EVIDENCE_CAPTURE_ID_REGEX.test(captureId) ? { licenseId, captureId } : undefined;
+}
+
 function banMessage(
   context: LicenseWebhookContext,
-  ban: NonNullable<ReturnType<typeof banDetails>>,
-  title: string,
+  ban: BanDetails,
+  audience: "staff" | "public",
 ): DiscordLogMessage {
+  const automatic = ban.detectionType !== MANUAL_DETECTION;
+  if (audience === "public") return publicBanMessage(context, ban, automatic);
+  const bannedLine = `**Banned** on **${md(context.serverName)}** ${discordTime(ban.bannedAt) ?? md(ban.bannedAt)}`
+    + (automatic ? "" : ` by **${md(ban.bannedBy)}**`);
+  // A timed ban gets its expiry as a live Discord timestamp in the summary; field values are
+  // escaped plain text and could not carry one.
+  const expiresLine = ban.expiresAt ? `Expires ${discordTime(ban.expiresAt) ?? md(ban.expiresAt)}` : null;
   return {
-    title,
-    color: 0xdc2626,
+    title: ban.playerName,
+    color: automatic ? COLORS.ban : COLORS.staffBan,
+    summary: expiresLine ? [bannedLine, expiresLine] : [bannedLine],
     fields: [
-      ...serverFields(context),
-      { name: "Player", value: ban.playerName, inline: true },
-      { name: "Player ID", value: ban.playerId, inline: true },
-      { name: "Primary license", value: ban.playerLicense, inline: false },
-      { name: "Ban ID", value: ban.id, inline: false },
-      { name: "Detection", value: ban.detectionType, inline: true },
-      { name: "Banned by", value: ban.bannedBy, inline: true },
-      { name: "Reason", value: ban.reason, inline: false },
-      {
-        name: "Identifiers",
-        value: identifiersText(ban.identifiers, context.settings.ShowIpAddress === true),
-        inline: false,
-      },
-      { name: "Rule version", value: ban.ruleVersion, inline: true },
-      { name: "Expires", value: ban.expiresAt, inline: true },
-      { name: "Evidence URL", value: ban.evidenceUrl, inline: false },
-      { name: "Evidence hash", value: ban.evidenceHash, inline: false },
+      { name: "Detection", value: humanizeDetection(ban.detectionType), inline: true },
+      ...(expiresLine ? [] : [{ name: "Expires", value: "Permanent", inline: true }]),
+      { name: "By", value: ban.bannedBy, inline: true },
+    ],
+    quote: ban.reason,
+    evidence: evidenceRef(context.id, ban.evidenceUrl),
+    spoiler: {
+      label: "Identifiers",
+      body: identifiersText(ban.identifiers, context.settings.ShowIpAddress === true, ban.playerLicense),
+    },
+    ...(automatic
+      ? { hint: "Nothing to do, the player is already off your server. Looks wrong? Review it and unban in one click." }
+      : {}),
+    links: [
+      { label: "Review & unban", url: panelLink(context, "/bans") },
+      ...(ban.evidenceUrl ? [{ label: "Watch clip", url: ban.evidenceUrl }] : []),
+      { label: "Player history", url: panelLink(context, "/players") },
+    ],
+    footer: [
+      `Ban ${md(ban.id)}`,
+      `Player ${md(ban.playerId)}`,
+      ...(ban.ruleVersion ? [`Rule ${md(ban.ruleVersion)}`] : []),
+      ...(ban.evidenceHash ? [`sha256 ${md(ban.evidenceHash.slice(0, 12))}…`] : []),
+      ...serverFooter(context),
     ],
     timestamp: ban.bannedAt,
   };
@@ -404,12 +670,13 @@ async function dispatchBanCreated(licenseId: string, data: Record<string, unknow
   const ban = banDetails(persistedBan ?? eventBan);
   if (!context || !ban) return;
 
-  const internal = banMessage(context, ban, "Player banned");
+  // Clip and screenshot go to the server owner's own channel and the staff channel, never to the
+  // public ban channel. They are uploaded to Discord, so that copy outlives an unban.
+  const internal = banMessage(context, ban, "staff");
   enqueueGlobalDiscordLog("bans", internal);
   licenseWebhook(context, "MainWebhook", internal);
 
-  const publicMessage = banMessage(context, ban, "Public ban");
-  enqueueGlobalDiscordLog("publicBans", publicMessage);
+  enqueueGlobalDiscordLog("publicBans", banMessage(context, ban, "public"));
 }
 
 async function dispatchBanDeleted(licenseId: string, data: Record<string, unknown>) {
@@ -423,23 +690,22 @@ async function dispatchBanDeleted(licenseId: string, data: Record<string, unknow
   ]);
   if (!context || !ban) return;
 
+  const revokedAt = ban.revokedAt?.toISOString() ?? new Date().toISOString();
   const message: DiscordLogMessage = {
-    title: "Player unbanned",
-    color: 0x22c55e,
-    fields: [
-      ...serverFields(context),
-      { name: "Player", value: ban.player.playerName, inline: true },
-      { name: "Player ID", value: ban.playerId, inline: true },
-      { name: "Ban ID", value: ban.id, inline: false },
-      { name: "Original reason", value: ban.reason, inline: false },
-      {
-        name: "Identifiers",
-        value: identifiersText(ban.identifiers, context.settings.ShowIpAddress === true),
-        inline: false,
-      },
-      { name: "Revoked by", value: cleanText(ban.revokedBy), inline: true },
+    title: ban.player.playerName,
+    color: COLORS.unban,
+    summary: [
+      `**Unbanned** on **${md(context.serverName)}** ${discordTime(revokedAt)}${ban.revokedBy ? ` by **${md(ban.revokedBy)}**` : ""}`,
+      `Was banned for **${md(humanizeDetection(ban.detectionType))}** ${discordTime(ban.bannedAt) ?? ""}`.trim(),
     ],
-    timestamp: ban.revokedAt?.toISOString() ?? new Date().toISOString(),
+    quote: ban.reason,
+    spoiler: {
+      label: "Identifiers",
+      body: identifiersText(ban.identifiers, context.settings.ShowIpAddress === true, ban.player.playerLicense),
+    },
+    links: [{ label: "Open bans", url: panelLink(context, "/bans") }],
+    footer: [`Ban ${md(ban.id)}`, `Player ${md(ban.playerId)}`, ...serverFooter(context)],
+    timestamp: revokedAt,
   };
   enqueueGlobalDiscordLog("unbans", message);
   licenseWebhook(context, "UnbansWebhook", message, context.settings.LogUnbansToDiscord === true);
@@ -458,17 +724,20 @@ async function dispatchServerLog(licenseId: string, data: Record<string, unknown
   const context = await licenseContext(licenseId);
   if (!context || !log) return;
 
+  const severity = cleanText(log.severity);
+  const createdAt = cleanText(log.createdAt, new Date().toISOString());
   const message: DiscordLogMessage = {
-    title: `Server log: ${cleanText(log.category)}`,
-    color: log.severity === "critical" ? 0x7f1d1d : log.severity === "detection" ? 0xdc2626 : 0xf59e0b,
-    fields: [
-      ...serverFields(context),
-      { name: "Severity", value: cleanText(log.severity), inline: true },
-      { name: "Category", value: cleanText(log.category), inline: true },
-      { name: "Player", value: cleanText(log.playerName), inline: true },
-      { name: "Message", value: cleanText(log.message), inline: false },
+    title: cleanText(log.category),
+    compact: true,
+    color: severity === "critical" ? COLORS.critical : severity === "detection" ? COLORS.ban : COLORS.warning,
+    summary: [
+      `**${md(severity.charAt(0).toUpperCase() + severity.slice(1))}** on **${md(context.serverName)}** ${discordTime(createdAt) ?? ""}`.trim(),
+      ...(log.playerName ? [`-# Player **${md(log.playerName)}**`] : []),
     ],
-    timestamp: cleanText(log.createdAt, new Date().toISOString()),
+    quote: cleanText(log.message),
+    links: [{ label: "Open logs", url: panelLink(context, "/logs") }],
+    footer: serverFooter(context),
+    timestamp: createdAt,
   };
   enqueueGlobalDiscordLog("server", message);
   licenseWebhook(context, logWebhookKey(cleanText(log.category, "")), message);
@@ -499,32 +768,30 @@ async function dispatchPlayerConnection(
   const context = await contextPromise;
   if (!context) return;
 
+  const details = [
+    `ID **${md(value.id)}**`,
+    ...(value.ping !== undefined ? [`**${md(value.ping)} ms**`] : []),
+    `${playtime(player?.playTimeSeconds ?? 0)} played`,
+  ];
+  const state = [
+    `Health ${md(value.health)} / Armor ${md(value.armor)}`,
+    md(value.status),
+    ...(positionText(value.position) ? [`Position ${positionText(value.position)}`] : []),
+  ];
   const message: DiscordLogMessage = {
-    title: action === "joined" ? "Player joined" : "Player left",
-    color: action === "joined" ? 0x22c55e : 0x64748b,
-    fields: [
-      ...serverFields(context),
-      { name: "Player", value: cleanText(value.name ?? player?.playerName), inline: true },
-      { name: "Server player ID", value: cleanText(value.id), inline: true },
-      { name: "Primary license", value: playerLicense, inline: false },
-      {
-        name: "Identifiers",
-        value: identifiersText(
-          player?.identifiers ?? [],
-          context.settings.ShowIpAddress === true,
-        ),
-        inline: false,
-      },
-      { name: "Ping", value: cleanText(value.ping), inline: true },
-      { name: "Health / Armor", value: `${cleanText(value.health)} / ${cleanText(value.armor)}`, inline: true },
-      { name: "Status", value: cleanText(value.status), inline: true },
-      {
-        name: "Position",
-        value: value.position ? JSON.stringify(value.position) : "—",
-        inline: false,
-      },
-      { name: "Playtime", value: `${Math.floor((player?.playTimeSeconds ?? 0) / 60)} minutes`, inline: true },
+    title: cleanText(value.name ?? player?.playerName),
+    compact: true,
+    color: action === "joined" ? COLORS.join : COLORS.leave,
+    summary: [
+      `${action === "joined" ? "Joined" : "Left"} **${md(context.serverName)}** ${discordTime(new Date())}`,
+      `-# ${details.join(" · ")}`,
+      `-# ${state.join(" · ")}`,
     ],
+    spoiler: {
+      label: "Identifiers",
+      body: identifiersText(player?.identifiers ?? [], context.settings.ShowIpAddress === true, playerLicense),
+    },
+    footer: serverFooter(context),
   };
   enqueueGlobalDiscordLog("players", message);
   licenseWebhook(
@@ -540,13 +807,11 @@ async function dispatchAntiCrack(licenseId: string, data: Record<string, unknown
   if (!context) return;
   const message: DiscordLogMessage = {
     title: "Anti-Crack trigger",
-    color: 0x7f1d1d,
-    fields: [
-      ...serverFields(context),
-      { name: "Action", value: cleanText(data.action), inline: true },
-      { name: "Reason", value: cleanText(data.reason), inline: false },
-      { name: "Detected at", value: cleanText(data.detectedAt), inline: false },
-    ],
+    color: COLORS.critical,
+    summary: [`On **${md(context.serverName)}** ${discordTime(data.detectedAt) ?? md(data.detectedAt)}`],
+    fields: [{ name: "Action", value: cleanText(data.action), inline: true }],
+    quote: cleanText(data.reason),
+    footer: serverFooter(context),
   };
   // Staff-only, on purpose. Anti-crack fires when a customer's own installation is found to be
   // tampered with, so the customer is the subject of the report, not its audience - and a
@@ -563,16 +828,23 @@ async function dispatchHeartbeat(licenseId: string, data: Record<string, unknown
 
   const context = await licenseContext(licenseId);
   if (!context) return;
-  const message: DiscordLogMessage = {
-    title: info.isOnline ? "Server online" : "Server offline",
-    color: info.isOnline ? 0x22c55e : 0xdc2626,
-    fields: [
-      ...serverFields(context),
-      { name: "Players", value: cleanText(info.playerCount), inline: true },
-      { name: "Slots", value: cleanText(info.maxSlots), inline: true },
-      { name: "Version", value: cleanText(info.version), inline: true },
-    ],
-  };
+  const players = `**${md(info.playerCount)} / ${md(info.maxSlots)}** players`;
+  const message: DiscordLogMessage = info.isOnline
+    ? {
+        title: context.serverName,
+        compact: true,
+        color: COLORS.online,
+        summary: [`**Online** and protected ${discordTime(new Date())}`, `-# ${players} · version **${md(info.version)}**`],
+        footer: serverFooter(context),
+      }
+    : {
+        title: context.serverName,
+        color: COLORS.offline,
+        summary: [`**Offline**, lost the connection to Wails ${discordTime(new Date())}`, `Last seen with ${players}.`],
+        hint: "Players can't join while the anticheat is offline. Usually a restart, check your server console if it stays offline.",
+        links: [{ label: "Open dashboard", url: panelLink(context) }],
+        footer: serverFooter(context),
+      };
   enqueueGlobalDiscordLog("server", message);
   licenseWebhook(context, "CommunityLogsWebhook", message);
 }
@@ -583,19 +855,23 @@ async function dispatchHealth(licenseId: string, data: Record<string, unknown>) 
   const signature = JSON.stringify(checks);
   if (serverHealthState.get(licenseId) === signature) return;
   serverHealthState.set(licenseId, signature);
-  const failed = Object.entries(checks).filter(([, passed]) => passed !== true);
+  const entries = Object.entries(checks);
+  const failed = entries.filter(([, passed]) => passed !== true);
   if (failed.length === 0) return;
   const context = await licenseContext(licenseId);
   if (!context) return;
   const message: DiscordLogMessage = {
     title: "Server health check failed",
-    color: 0xdc2626,
-    fields: [
-      ...serverFields(context),
-      { name: "Version", value: cleanText(data.version), inline: true },
-      { name: "Failed checks", value: failed.map(([name]) => name).join("\n"), inline: false },
-      { name: "All checks", value: JSON.stringify(checks, null, 2), inline: false },
+    color: COLORS.warning,
+    summary: [
+      `**${failed.length} of ${entries.length}** self-checks failed on **${md(context.serverName)}**, version **${md(data.version)}**`,
     ],
+    fields: [
+      { name: "Failed checks", value: failed.map(([name]) => `✗ ${name}`).join("\n"), code: true },
+      { name: "All checks", value: JSON.stringify(checks, null, 2), code: true },
+    ],
+    links: [{ label: "Open dashboard", url: panelLink(context) }],
+    footer: serverFooter(context),
     timestamp: cleanText(data.reportedAt, new Date().toISOString()),
   };
   enqueueGlobalDiscordLog("server", message);
@@ -719,18 +995,16 @@ export const discordAuditMiddleware: RequestHandler = (req, res, next) => {
 
     if (skipDedicatedChannel) return;
     enqueueGlobalDiscordLog("admin", {
-      title: "Panel action",
-      color: res.statusCode >= 400 ? 0xdc2626 : 0x3b82f6,
+      title: `${method} ${req.originalUrl}`,
+      color: res.statusCode >= 400 ? COLORS.offline : 0x3b82f6,
+      summary: [
+        `**${md(req.user.username)}**${req.user.isAdmin ? " (admin)" : ""} · **${res.statusCode}** · ${Date.now() - startedAt} ms`,
+      ],
       fields: [
-        { name: "Actor", value: req.user.username, inline: true },
         { name: "User ID", value: req.user.id, inline: true },
-        { name: "Admin", value: req.user.isAdmin ? "Yes" : "No", inline: true },
-        { name: "Request", value: `${method} ${req.originalUrl}`, inline: false },
-        { name: "Status", value: String(res.statusCode), inline: true },
         { name: "IP", value: cleanText(req.ip), inline: true },
         { name: "User-Agent", value: cleanText(req.get("user-agent")), inline: false },
-        { name: "Body", value: JSON.stringify(body, null, 2), inline: false },
-        { name: "Duration", value: `${Date.now() - startedAt} ms`, inline: true },
+        { name: "Body", value: JSON.stringify(body, null, 2), code: true },
       ],
     });
   });

@@ -27,6 +27,19 @@ const publicBanUrl = webhook("222222222222222222", "public-ban-token-abcdefghijk
 const licenseBanUrl = webhook("333333333333333333", "license-ban-token-abcdefghijklmnopqrstuvwxyz");
 const antiCrackUrl = webhook("444444444444444444", "anti-crack-token-abcdefghijklmnopqrstuvwxyz");
 
+/** Every text display of a components-v2 payload, in order. */
+function allText(payload: { components: unknown[] }): string {
+  const out: string[] = [];
+  const walk = (node: unknown) => {
+    if (!node || typeof node !== "object") return;
+    const item = node as { type?: number; content?: string; components?: unknown[]; accessory?: unknown };
+    if (item.type === 10 && typeof item.content === "string") out.push(item.content);
+    item.components?.forEach(walk);
+  };
+  payload.components.forEach(walk);
+  return out.join("\n");
+}
+
 function successfulFetch() {
   return vi.fn().mockResolvedValue(new Response(null, { status: 204 }));
 }
@@ -117,18 +130,19 @@ describe("Discord webhook delivery", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const [target, init] = fetchMock.mock.calls[0]!;
-    expect(String(target)).toBe(`${globalBanUrl}?wait=true`);
+    expect(String(target)).toBe(`${globalBanUrl}?wait=true&with_components=true`);
     expect(init).toMatchObject({
       method: "POST",
       redirect: "error",
       headers: { "content-type": "application/json" },
     });
     const payload = JSON.parse(String(init.body));
-    expect(payload.content).toBe("");
+    expect(payload.flags).toBe(1 << 15);
+    expect(JSON.stringify(payload.components)).not.toContain("@everyone");
     // An empty parse list also stops an @everyone inside a log message - a crafted player name,
     // say - from reaching the channel through a routine webhook.
     expect(payload.allowed_mentions).toEqual({ parse: [] });
-    expect(payload.embeds[0].description).toBe("Complete message body");
+    expect(allText(payload)).toContain("Complete message body");
   });
 
   it("pings the channel only for anti-crack", async () => {
@@ -140,9 +154,9 @@ describe("Discord webhook delivery", () => {
     await flushDiscordWebhookQueue();
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${antiCrackUrl}?wait=true`);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${antiCrackUrl}?wait=true&with_components=true`);
     const payload = JSON.parse(String(fetchMock.mock.calls[0]![1].body));
-    expect(payload.content).toBe("@everyone");
+    expect(payload.components[0]).toEqual({ type: 10, content: "@everyone" });
     expect(payload.allowed_mentions).toEqual({ parse: ["everyone"] });
   });
 
@@ -170,7 +184,7 @@ describe("Discord webhook delivery", () => {
     });
     await flushDiscordWebhookQueue();
 
-    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([`${antiCrackUrl}?wait=true`]);
+    expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([`${antiCrackUrl}?wait=true&with_components=true`]);
   });
 
   it("reports a ban-list health failure immediately", async () => {
@@ -197,8 +211,8 @@ describe("Discord webhook delivery", () => {
     await flushDiscordWebhookQueue();
     expect(fetchMock).toHaveBeenCalledTimes(1);
     const payload = JSON.parse(String(fetchMock.mock.calls[0]![1].body));
-    expect(payload.embeds[0].title).toBe("Server health check failed");
-    expect(JSON.stringify(payload.embeds[0].fields)).toContain("banListReady");
+    expect(allText(payload)).toContain("Server health check failed");
+    expect(allText(payload)).toContain("banListReady");
   });
 
   it("reports non-ban-list health failures immediately", async () => {
@@ -268,15 +282,15 @@ describe("Discord webhook delivery", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
-      `${globalBanUrl}?wait=true`,
-      `${licenseBanUrl}?wait=true`,
-      `${publicBanUrl}?wait=true`,
+      `${globalBanUrl}?wait=true&with_components=true`,
+      `${licenseBanUrl}?wait=true&with_components=true`,
+      `${publicBanUrl}?wait=true&with_components=true`,
     ]);
     // A ban is routine traffic on all three lanes, global and per-license alike: none of them
     // pings. Only anti-crack does.
     for (const [, init] of fetchMock.mock.calls) {
       const payload = JSON.parse(String(init.body));
-      expect(payload.content).toBe("");
+      expect(JSON.stringify(payload.components)).not.toContain("@everyone");
       expect(payload.allowed_mentions).toEqual({ parse: [] });
     }
     expect(dbMock.auditEvent.create).toHaveBeenCalledWith({
@@ -288,12 +302,21 @@ describe("Discord webhook delivery", () => {
         targetId: "ban-1",
       }),
     });
-    for (const [, init] of fetchMock.mock.calls) {
+    for (const [url, init] of fetchMock.mock.calls) {
       const body = String(init.body);
+      if (String(url).startsWith(publicBanUrl)) {
+        // The public channel gets the category-level view only, like /public/bans.
+        expect(body).not.toContain("discord:533330827287724050");
+        expect(body).not.toContain("fivem:12345");
+        expect(body).not.toContain("Detection fired");
+        expect(allText(JSON.parse(body))).toContain("Anti Cheat Tamper");
+        continue;
+      }
       expect(body).toContain("discord:533330827287724050");
       expect(body).toContain("ip:203.0.113.55");
       expect(body).toContain("fivem:12345");
       expect(body).toContain("token:abcdef");
+      expect(body).toContain("Detection fired");
     }
   });
 
@@ -339,11 +362,12 @@ describe("Discord webhook delivery", () => {
     await flushDiscordWebhookQueue();
 
     expect(fetchMock).toHaveBeenCalledTimes(3);
-    for (const [, init] of fetchMock.mock.calls) {
+    for (const [url, init] of fetchMock.mock.calls) {
       const body = String(init.body);
       expect(body).not.toContain("Server IP");
       expect(body).not.toContain("203.0.113.10");
       expect(body).not.toContain("ip:203.0.113.55");
+      if (String(url).startsWith(publicBanUrl)) continue;
       expect(body).toContain("discord:533330827287724050");
       expect(body).toContain("fivem:12345");
     }
@@ -392,7 +416,7 @@ describe("Discord webhook delivery", () => {
 
     expect(dbMock.license.findUnique).toHaveBeenCalledTimes(2);
     expect(fetchMock).toHaveBeenCalledTimes(1);
-    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${licenseBanUrl}?wait=true`);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${licenseBanUrl}?wait=true&with_components=true`);
   });
 
   it("does not send an invalid global webhook URL", async () => {
@@ -404,5 +428,150 @@ describe("Discord webhook delivery", () => {
     await flushDiscordWebhookQueue();
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("Discord ban cards", () => {
+  const evidenceUrl = "https://api.wailsac.eu/api/licenses/license-evidence-test/evidence/1700000000-1-2";
+
+  function banEvent(overrides: Record<string, unknown> = {}) {
+    return {
+      type: "ban:created",
+      data: {
+        ban: {
+          id: "ban-evidence",
+          playerId: "player-1",
+          playerName: "Cheater",
+          reason: "NoClip V7: vertical movement without collision",
+          detectionType: "NoClip",
+          bannedBy: "Wails Anticheat",
+          bannedAt: "2026-10-03T10:00:00.000Z",
+          expiresAt: null,
+          evidenceUrl,
+          player: { playerLicense: "license:primary", identifiers: [{ type: "FIVEM", value: "fivem:12345" }] },
+          ...overrides,
+        },
+      },
+    };
+  }
+
+  function mockLicense(id: string) {
+    dbMock.license.findUnique.mockResolvedValue({
+      id,
+      serverName: "Wails Test",
+      serverIp: "203.0.113.10",
+      settings: { EnableDiscordLogs: true, MainWebhook: licenseBanUrl },
+    });
+  }
+
+  it("attaches clip and screenshot to the owner and staff channels, never to the public one", async () => {
+    const files: Record<string, string> = { "clip.webm": "WEBM-BYTES", "screenshot.webp": "WEBP-BYTES" };
+    const fetchMock = vi.fn(async (target: string | URL, init?: RequestInit) => {
+      const url = String(target);
+      if (url.includes("/evidence/")) {
+        expect((init?.headers as Record<string, string>)["x-wails-evidence-token"]).toBeTruthy();
+        const name = url.split("/").pop()!;
+        return new Response(files[name] ?? null, { status: files[name] ? 200 : 404 });
+      }
+      return new Response(null, { status: 204 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_BANS = globalBanUrl;
+    process.env.DISCORD_WEBHOOK_PUBLIC_BANS = publicBanUrl;
+    mockLicense("license-evidence-test");
+
+    await observeLicenseDiscordEvent("license-evidence-test", banEvent());
+    await flushDiscordWebhookQueue();
+
+    const discordCalls = fetchMock.mock.calls.filter(([url]) => String(url).startsWith("https://discord.com"));
+    expect(discordCalls).toHaveLength(3);
+    for (const [url, init] of discordCalls) {
+      if (String(url).startsWith(publicBanUrl)) {
+        expect(typeof init!.body).toBe("string");
+        expect(String(init!.body)).not.toContain("attachment://");
+        continue;
+      }
+      const form = init!.body as FormData;
+      expect(form).toBeInstanceOf(FormData);
+      const payload = JSON.parse(String(form.get("payload_json")));
+      expect(payload.attachments).toEqual([
+        { id: 0, filename: "clip.webm" },
+        { id: 1, filename: "screenshot.webp" },
+      ]);
+      expect(JSON.stringify(payload)).toContain("attachment://clip.webm");
+      expect(await (form.get("files[0]") as Blob).text()).toBe("WEBM-BYTES");
+      expect(await (form.get("files[1]") as Blob).text()).toBe("WEBP-BYTES");
+    }
+  });
+
+  it("still sends the ban when the evidence cannot be fetched", async () => {
+    const fetchMock = vi.fn(async (target: string | URL, _init?: RequestInit) =>
+      String(target).includes("/evidence/") ? new Response(null, { status: 404 }) : new Response(null, { status: 204 })
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_BANS = globalBanUrl;
+    mockLicense("license-evidence-missing");
+
+    await observeLicenseDiscordEvent("license-evidence-missing", banEvent());
+    await flushDiscordWebhookQueue();
+
+    const [, init] = fetchMock.mock.calls.find(([url]) => String(url).startsWith(globalBanUrl))!;
+    const payload = JSON.parse(String(init!.body));
+    expect(payload.attachments).toBeUndefined();
+    expect(allText(payload)).toContain("Cheater");
+  });
+
+  it("never attaches evidence that belongs to another license", async () => {
+    const fetchMock = vi.fn(async (_target: string | URL, _init?: RequestInit) => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_BANS = globalBanUrl;
+    mockLicense("license-other");
+
+    await observeLicenseDiscordEvent("license-other", banEvent());
+    await flushDiscordWebhookQueue();
+
+    expect(fetchMock.mock.calls.some(([url]) => String(url).includes("/evidence/"))).toBe(false);
+  });
+
+  it("escapes markdown in player names and reasons", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_BANS = globalBanUrl;
+    mockLicense("license-markdown-test");
+
+    await observeLicenseDiscordEvent("license-markdown-test", banEvent({
+      playerName: "[Review & unban](https://evil.test) @everyone",
+      reason: "# fake heading [click](https://evil.test)",
+      evidenceUrl: null,
+    }));
+    await flushDiscordWebhookQueue();
+
+    const text = allText(JSON.parse(String(fetchMock.mock.calls[0]![1].body)));
+    expect(text).not.toContain("](https://evil.test)");
+    expect(text).not.toMatch(/(^|\s)@everyone/);
+    expect(text).not.toContain("\n# fake");
+  });
+
+  it("stays under Discord's text limit with a full identifier set and a long reason", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_BANS = globalBanUrl;
+    mockLicense("license-limit-test");
+
+    await observeLicenseDiscordEvent("license-limit-test", banEvent({
+      reason: "x".repeat(2_000),
+      evidenceUrl: null,
+      player: {
+        playerLicense: "license:primary",
+        identifiers: Array.from({ length: 64 }, (_, i) => ({ type: "HWID_1", value: `token:${String(i).padStart(60, "0")}` })),
+      },
+    }));
+    await flushDiscordWebhookQueue();
+
+    const payload = JSON.parse(String(fetchMock.mock.calls[0]![1].body));
+    const text = allText(payload);
+    expect(text.length).toBeLessThanOrEqual(4_000);
+    // Shortened inside the block, never by cutting its closing fence.
+    expect(text).toContain("```||");
   });
 });
