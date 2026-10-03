@@ -431,6 +431,15 @@ export type GlobalStats = {
   totalBansToday: number;
 };
 
+/** Network-wide numbers on the dashboard home: every Wails server together, not only the
+ * viewer's own. Aggregates only - nothing here identifies a customer, server or player. */
+export type NetworkStats = {
+  onlineServers: number;
+  onlinePlayers: number;
+  totalBans: number;
+  totalBansToday: number;
+};
+
 export type ServerMetricPoint = {
   timestamp: string;
   playerCount: number;

@@ -1,30 +1,24 @@
 import { Router } from "express";
 import { db } from "@wails/database";
-import type { GlobalStats } from "@wails/types";
-import { getAccessibleLicenseWhere } from "../lib/license-access.js";
+import type { NetworkStats } from "@wails/types";
 
 export const statsRouter = Router({ caseSensitive: true });
 
-statsRouter.get("/stats/global", async (req, res) => {
-  // This normal dashboard endpoint stays scoped even for staff accounts. Dedicated /admin
-  // endpoints provide global staff views where they are actually needed.
-  const licenseWhere = await getAccessibleLicenseWhere(req.user!);
-
-  const [onlineServers, playerAgg, totalServers, bansToday] = await Promise.all([
-    db.serverInfo.count({ where: { isOnline: true, license: licenseWhere } }),
-    db.serverInfo.aggregate({ _sum: { playerCount: true }, where: { isOnline: true, license: licenseWhere } }),
-    db.license.count({
-      where: {
-        AND: [licenseWhere, { isBanned: false, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] }],
-      },
-    }),
-    db.ban.count({ where: { bannedAt: { gte: new Date(Date.now() - 86_400_000) }, license: licenseWhere } }),
+// Network-wide on purpose (owner decision 2026-10-03): every signed-in user sees the same totals
+// across all Wails servers. Only counts leave this route, never a license, server or player.
+statsRouter.get("/stats/global", async (_req, res) => {
+  const [onlineServers, playerAgg, totalBans, bansToday] = await Promise.all([
+    db.serverInfo.count({ where: { isOnline: true } }),
+    db.serverInfo.aggregate({ _sum: { playerCount: true }, where: { isOnline: true } }),
+    // Ban rows are soft-revoked, so this stays the number of every ban ever issued.
+    db.ban.count(),
+    db.ban.count({ where: { bannedAt: { gte: new Date(Date.now() - 86_400_000) } } }),
   ]);
 
-  const stats: GlobalStats = {
+  const stats: NetworkStats = {
     onlineServers,
     onlinePlayers: playerAgg._sum.playerCount ?? 0,
-    totalServers,
+    totalBans,
     totalBansToday: bansToday,
   };
   res.json(stats);

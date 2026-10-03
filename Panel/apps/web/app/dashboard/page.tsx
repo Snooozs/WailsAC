@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, Ban, Server, Users } from "lucide-react";
+import { Ban, Gavel, Server, Users } from "lucide-react";
 import Link from "next/link";
 
 import { PageHeader } from "@/components/page-header";
@@ -53,13 +53,13 @@ export default function DashboardPage() {
 
   return (
     <div className="flex flex-1 flex-col">
-      <PageHeader title="Dashboard" description="Overview of all your Wails servers" />
+      <PageHeader title="Dashboard" description="Live numbers across every Wails server, plus your own servers" />
       <div className="flex-1 space-y-6 p-4 md:p-6">
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+          <StatCard label="Total bans" icon={Gavel} value={stats?.totalBans ?? 0} isLoading={statsLoading} />
+          <StatCard label="Bans today" icon={Ban} value={stats?.totalBansToday ?? 0} isLoading={statsLoading} />
           <StatCard label="Servers online" icon={Server} value={stats?.onlineServers ?? 0} isLoading={statsLoading} />
           <StatCard label="Players online" icon={Users} value={stats?.onlinePlayers ?? 0} isLoading={statsLoading} />
-          <StatCard label="Your servers" icon={Activity} value={stats?.totalServers ?? 0} isLoading={statsLoading} />
-          <StatCard label="Bans today" icon={Ban} value={stats?.totalBansToday ?? 0} isLoading={statsLoading} />
         </div>
 
         <div>

@@ -4,13 +4,13 @@ import type {
   Ban,
   ChatMessage,
   Coupon,
-  GlobalStats,
   License,
   LicenseConfiguration,
   LicenseSettings,
   LivePlayerState,
   LivePlayerStats,
   Member,
+  NetworkStats,
   Permission,
   Player,
   ReleaseFile,
@@ -150,7 +150,7 @@ export async function getServerHealth(licenseId: string): Promise<ServerHealth |
   }
 }
 
-export async function getGlobalStats(): Promise<GlobalStats> {
+export async function getGlobalStats(): Promise<NetworkStats> {
   return request("/stats/global");
 }
 
