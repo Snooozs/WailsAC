@@ -110,6 +110,39 @@ export async function serverCountry(ip: string | null | undefined): Promise<stri
   return country;
 }
 
+// English adjectives for the countries FiveM servers are commonly hosted in. Anything else falls
+// back to "Server in <country name>".
+const COUNTRY_ADJECTIVES: Record<string, string> = {
+  AE: "Emirati", AR: "Argentine", AT: "Austrian", AU: "Australian", BE: "Belgian", BG: "Bulgarian",
+  BR: "Brazilian", CA: "Canadian", CH: "Swiss", CL: "Chilean", CN: "Chinese", CO: "Colombian",
+  CZ: "Czech", DE: "German", DK: "Danish", EE: "Estonian", EG: "Egyptian", ES: "Spanish",
+  FI: "Finnish", FR: "French", GB: "British", GR: "Greek", HK: "Hong Kong", HR: "Croatian",
+  HU: "Hungarian", ID: "Indonesian", IE: "Irish", IL: "Israeli", IN: "Indian", IS: "Icelandic",
+  IT: "Italian", JP: "Japanese", KR: "Korean", LT: "Lithuanian", LU: "Luxembourgish", LV: "Latvian",
+  MA: "Moroccan", MD: "Moldovan", MX: "Mexican", MY: "Malaysian", NL: "Dutch", NO: "Norwegian",
+  NZ: "New Zealand", PE: "Peruvian", PH: "Filipino", PK: "Pakistani", PL: "Polish", PT: "Portuguese",
+  RO: "Romanian", RS: "Serbian", RU: "Russian", SA: "Saudi", SE: "Swedish", SG: "Singaporean",
+  SI: "Slovenian", SK: "Slovak", TH: "Thai", TN: "Tunisian", TR: "Turkish", TW: "Taiwanese",
+  UA: "Ukrainian", US: "American", VN: "Vietnamese", ZA: "South African",
+};
+
+const regionNames = new Intl.DisplayNames(["en"], { type: "region" });
+
+/** "a 🇩🇪 German Server", "an 🇺🇸 American Server", "a 🇧🇷 Server in Brazil", or null. */
+export function serverCountryPhrase(code: string | null): string | null {
+  const flag = countryFlag(code);
+  if (!flag || !code) return null;
+  const adjective = COUNTRY_ADJECTIVES[code];
+  if (adjective) return `${/^[AEIOU]/.test(adjective) ? "an" : "a"} ${flag} ${adjective} Server`;
+  let name: string | undefined;
+  try {
+    name = regionNames.of(code);
+  } catch {
+    name = undefined;
+  }
+  return name && name !== code ? `a ${flag} Server in ${name}` : `a ${flag} Server`;
+}
+
 /** Regional-indicator flag emoji, which Discord renders as the country's flag. */
 export function countryFlag(code: string | null): string | null {
   if (!code || !/^[A-Z]{2}$/.test(code)) return null;

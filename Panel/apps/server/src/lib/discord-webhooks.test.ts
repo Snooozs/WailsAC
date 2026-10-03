@@ -309,9 +309,10 @@ describe("Discord webhook delivery", () => {
         const text = allText(JSON.parse(body));
         expect(text).toContain("## Cheater");
         expect(text).toContain("Discord <@533330827287724050>");
-        // 203.0.113.10 is a documentation address: no country, so no flag in front of the name.
-        expect(text).toContain("**Banned** on **Wails Test**");
-        expect(text).toContain("permanent");
+        // 203.0.113.10 is a documentation address: no country, so no "on a … Server" part.
+        expect(text).toMatch(/\*\*Banned\*\* <t:\d+:R>/);
+        expect(text).toContain("**Duration:** Permanent");
+        expect(body).not.toContain("Wails Test");
         expect(text).toContain("Anti Cheat Tamper");
         expect(body).not.toContain("discord:533330827287724050");
         expect(body).not.toContain("fivem:12345");
@@ -588,7 +589,7 @@ describe("Discord ban cards", () => {
   });
 });
 describe("public ban card server line", () => {
-  it("shows the server's country flag and its name without FiveM color codes", async () => {
+  it("names the server's country but never the server", async () => {
     const fetchMock = successfulFetch();
     vi.stubGlobal("fetch", fetchMock);
     process.env.DISCORD_WEBHOOK_PUBLIC_BANS = publicBanUrl;
@@ -618,8 +619,61 @@ describe("public ban card server line", () => {
     await flushDiscordWebhookQueue();
 
     const body = String(fetchMock.mock.calls[0]![1].body);
-    expect(allText(JSON.parse(body))).toContain("**Banned** on 🇺🇸 **Los Santos Roleplay**");
+    expect(allText(JSON.parse(body))).toContain("**Banned** on an 🇺🇸 American Server");
+    expect(body).not.toContain("Santos");
     expect(body).not.toContain("8.8.8.8");
     expect(body).not.toContain("secret");
+  });
+});
+describe("public ban channel scope and duration", () => {
+  function event(detectionType: string, expiresAt: string | null) {
+    return {
+      type: "ban:created",
+      data: {
+        ban: {
+          id: `ban-${detectionType}`,
+          playerId: "player-scope",
+          playerName: "Someone",
+          reason: "secret",
+          detectionType,
+          bannedBy: detectionType === "Manuell" ? "staff" : "Wails Anticheat",
+          bannedAt: "2026-10-03T10:00:00.000Z",
+          expiresAt,
+          player: { playerLicense: "license:primary", identifiers: [] },
+        },
+      },
+    };
+  }
+
+  beforeEach(() => {
+    process.env.DISCORD_WEBHOOK_PUBLIC_BANS = publicBanUrl;
+    dbMock.license.findUnique.mockResolvedValue({
+      id: "license-scope-test",
+      serverName: "Scope Test",
+      serverIp: "88.99.1.1",
+      settings: { EnableDiscordLogs: false },
+    });
+  });
+
+  it("keeps manual bans out of the public channel", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await observeLicenseDiscordEvent("license-scope-test", event("Manuell", null));
+    await flushDiscordWebhookQueue();
+
+    expect(fetchMock.mock.calls.some(([url]) => String(url).startsWith(publicBanUrl))).toBe(false);
+  });
+
+  it("shows the length of a timed ban on its own line", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+
+    await observeLicenseDiscordEvent("license-scope-test", event("NoClip", "2026-10-10T10:00:00.000Z"));
+    await flushDiscordWebhookQueue();
+
+    const text = allText(JSON.parse(String(fetchMock.mock.calls[0]![1].body)));
+    expect(text).toContain("**Banned** on a 🇩🇪 German Server <t:");
+    expect(text).toContain("\n**Duration:** 7 days");
   });
 });

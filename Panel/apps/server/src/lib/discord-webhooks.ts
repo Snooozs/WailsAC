@@ -4,7 +4,7 @@ import { db, type Prisma } from "@wails/database";
 import { EVIDENCE_CAPTURE_ID_REGEX, type LicenseSettings } from "@wails/types";
 
 import { withLicenseSettingsDefaults } from "./license-configuration.js";
-import { countryFlag, serverCountry } from "./server-country.js";
+import { serverCountry, serverCountryPhrase } from "./server-country.js";
 
 type DiscordField = {
   name: string;
@@ -585,37 +585,35 @@ function discordUserId(identifiers: BanDetails["identifiers"]): string | undefin
   return undefined;
 }
 
-/** sv_hostname as players see it in the server list: without FiveM color codes, shortened. */
-function publicServerName(name: string): string {
-  return clamp(name.replace(/\^\d/g, "").replace(/\s+/g, " ").trim(), 48);
+/** "Permanent", or the ban length rounded to whole days (hours below a day). */
+function banDuration(bannedAt: string, expiresAt: string | null): string {
+  if (!expiresAt) return "Permanent";
+  const ms = new Date(expiresAt).getTime() - new Date(bannedAt).getTime();
+  if (!Number.isFinite(ms) || ms <= 0) return md(expiresAt);
+  const hours = Math.max(1, Math.round(ms / 3_600_000));
+  if (hours < 24) return `${hours} hour${hours === 1 ? "" : "s"}`;
+  const days = Math.round(hours / 24);
+  return `${days} day${days === 1 ? "" : "s"}`;
 }
 
 /** Owner decision 2026-10-03: the public ban channel shows the player name, the player's Discord,
- * the server with its country flag, when and for how long, the detection category, the screenshot
- * and the time. Nothing else: no reason (detection internals or private staff notes), no other
- * identifiers, no clip. */
-function publicBanMessage(
-  context: LicenseWebhookContext,
-  ban: BanDetails,
-  automatic: boolean,
-  country: string | null,
-): DiscordLogMessage {
+ * the server's country (never its name), when and for how long, the detection category, the
+ * screenshot and the time. Automatic bans only. Nothing else: no reason (detection internals),
+ * no server name, no other identifiers, no clip. */
+function publicBanMessage(context: LicenseWebhookContext, ban: BanDetails, country: string | null): DiscordLogMessage {
   const evidence = evidenceRef(context.id, ban.evidenceUrl);
   const discordId = discordUserId(ban.identifiers);
   const banned = discordTime(ban.bannedAt) ?? md(ban.bannedAt);
-  const duration = ban.expiresAt ? `expires ${discordTime(ban.expiresAt) ?? md(ban.expiresAt)}` : "permanent";
-  const flag = countryFlag(country);
-  const server = publicServerName(context.serverName);
+  const server = serverCountryPhrase(country);
   return {
     title: ban.playerName,
     summary: [
       ...(discordId ? [`Discord <@${discordId}>`] : []),
-      `**Banned** on ${flag ? `${flag} ` : ""}**${md(server || "a Wails server")}** ${banned} · ${duration}`,
+      `**Banned**${server ? ` on ${server}` : ""} ${banned}`,
+      `**Duration:** ${banDuration(ban.bannedAt, ban.expiresAt)}`,
     ],
-    color: automatic ? COLORS.ban : COLORS.staffBan,
-    fields: [
-      { name: "Detection", value: automatic ? humanizeDetection(ban.detectionType) : "Staff decision", inline: true },
-    ],
+    color: COLORS.ban,
+    fields: [{ name: "Detection", value: humanizeDetection(ban.detectionType), inline: true }],
     ...(evidence ? { evidence: { ...evidence, screenshotOnly: true } } : {}),
     timestamp: ban.bannedAt,
   };
@@ -699,9 +697,10 @@ async function dispatchBanCreated(licenseId: string, data: Record<string, unknow
   enqueueGlobalDiscordLog("bans", internal);
   licenseWebhook(context, "MainWebhook", internal);
 
-  if (process.env[GLOBAL_WEBHOOK_ENV.publicBans]) {
+  // Owner decision 2026-10-03: staff bans are a server's own business and stay out of the public feed.
+  if (process.env[GLOBAL_WEBHOOK_ENV.publicBans] && ban.detectionType !== MANUAL_DETECTION) {
     const country = await serverCountry(context.serverIp).catch(() => null);
-    enqueueGlobalDiscordLog("publicBans", publicBanMessage(context, ban, ban.detectionType !== MANUAL_DETECTION, country));
+    enqueueGlobalDiscordLog("publicBans", publicBanMessage(context, ban, country));
   }
 }
 

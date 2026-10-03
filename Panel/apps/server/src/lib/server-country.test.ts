@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { countryFlag, serverCountry } from "./server-country.js";
+import { countryFlag, serverCountry, serverCountryPhrase } from "./server-country.js";
 
 describe("server country", () => {
   it("resolves public IPv4 and IPv6 addresses from the bundled table", async () => {
@@ -24,5 +24,12 @@ describe("server country", () => {
     expect(countryFlag(null)).toBeNull();
     expect(countryFlag("de")).toBeNull();
     expect(countryFlag("DEU")).toBeNull();
+  });
+  it("phrases the country as an adjective, with the right article", () => {
+    expect(serverCountryPhrase("DE")).toBe("a 🇩🇪 German Server");
+    expect(serverCountryPhrase("US")).toBe("an 🇺🇸 American Server");
+    expect(serverCountryPhrase("AT")).toBe("an 🇦🇹 Austrian Server");
+    expect(serverCountryPhrase("KE")).toBe("a 🇰🇪 Server in Kenya");
+    expect(serverCountryPhrase(null)).toBeNull();
   });
 });
