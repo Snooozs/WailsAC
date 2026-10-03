@@ -91,8 +91,9 @@ ergänzen.
   - Darunter: B-Roll-Slot (1080×608, rote Linien).
   - Dann: Untertitel.
   - Unten: das chroma-gekeyte Maskottchen.
-- **Hintergrund:** das Dreiecksmuster aus `Logos/wails_logo_v1.png`, abgedunkelt und langsam
-  driftend, pulsiert mit jeder Kick (128 BPM).
+- **Hintergrund:** das Dreiecksmuster aus `Logos/wails_logo_v1.png`, abgedunkelt, leicht
+  weichgezeichnet und sehr langsam driftend. **Kein Puls auf die Kick** (Owner-Vorgabe 2026-10-03:
+  flackert). Ohne Weichzeichner flimmern die dünnen Gitterlinien bei Subpixel-Bewegung.
 - **B-Roll:**
   - **Statisch, kein Pan.** Ein langsamer Pan springt in ganzen Pixeln und wirkt wie Lag.
   - Quellen: Website-Screenshots (Hero, Multistream, Evidence, Docs-Bypass, Preise) und selbst
@@ -138,7 +139,34 @@ ergänzen.
 
 ## 6. Builder bedienen
 
-Arbeitsordner auf dem Owner-PC: `C:\Users\Admin\Videos\Wails\_builder\`. Aktuell ist `build3.py`
+**Seit 2026-10-03 liegt ein Builder im Repo: [`builder/`](builder/).** Der alte Arbeitsordner unten ist
+mit einem PC-Reset verloren gegangen, deshalb ist der Code jetzt eingecheckt. Er braucht
+`py -m pip install --user pillow numpy imageio-ffmpeg`, Python 3.10+ und die Windows-Schriften Impact,
+Segoe UI und Consolas. Kein Maskottchen: Die B-Roll-Box ist größer, darunter stehen die Untertitel.
+
+- `py build.py <video> --preview --dry` zeigt Untertitel-Blöcke und Szenen-Timing und schreibt Stills
+  nach `Videos\Wails\_builder\stills`.
+- `py build.py <video> --preview` rendert mit der Windows-Stimme Zira. Das ist nur eine Vorschau für
+  Timing und Layout und wird nie gepostet.
+- `py build.py <video>` macht den finalen Render mit ElevenLabs. Den Key setzt der Owner selbst als
+  Benutzer-Umgebungsvariable `ELEVENLABS_API_KEY`. Pro Skripttext gibt es **genau eine**
+  Generierung, die unter `Videos\Wails\_builder\voice` gecacht wird. Ändert sich der Text, wird neu
+  generiert, und das kostet Credits.
+- **Stimme über den ElevenLabs-Connector** (Owner-Vorgabe 2026-10-03, kein API-Key nötig): mit
+  `creative_generate_speech` erzeugen, Stimme Marcus `y0s2ExEMuum3muUnA6Zd`, Modell
+  `eleven_multilingual_v2`, `generations_count: 1`. Die MP3 aus `media[].url` nach
+  `Videos\Wails\_builder\voice\` laden und dann `py build.py <video> --voice-file <mp3>` ausführen. Das
+  Transkript des Connectors hat keine Wortzeiten. `voice.align_to_audio` legt die Wörter deshalb
+  lokal auf die Sprechpausen der Aufnahme, das reicht bei sauberem TTS.
+- **Eigene Musik:** In `STYLE` den Eintrag `"music_file"` auf eine Datei in
+  `Videos\Wails\_input\music\` setzen, dazu `"music_start"` in Sekunden. Die Datei kommt nie ins
+  Repo. Ohne `music_file` erzeugt `synth.py` den Beat.
+- Ein Video ist ein Modul `builder/videos/<name>.py` mit `SCRIPT`, `MERGE`, `GOOD_WORDS`, `SCENES`,
+  `SLAMS`, `PUNCH`, `SFX` und `STYLE`. Wiederverwendbare Szenen liegen in `scenes.py`, Musik und
+  Effekte in `synth.py`.
+- Die Ausgabe landet in `Videos\Wails\en\<name>.mp4`. Der Builder prüft Loudness und True Peak selbst.
+
+Alter Arbeitsordner auf dem Owner-PC (verloren): `C:\Users\Admin\Videos\Wails\_builder\`. Aktuell ist `build3.py`
 mit `synth.py`. Dazu liegen dort Assets: B-Roll-PNGs, `bg.png`, `logo_tight.png` und die
 Segoe-UI-Schrift (Microsoft-Font, **nicht ins Repo**).
 
