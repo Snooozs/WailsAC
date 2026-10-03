@@ -165,6 +165,27 @@ Segoe UI und Consolas. Kein Maskottchen: Die B-Roll-Box ist größer, darunter s
   `SLAMS`, `PUNCH`, `SFX` und `STYLE`. Wiederverwendbare Szenen liegen in `scenes.py`, Musik und
   Effekte in `synth.py`.
 - Die Ausgabe landet in `Videos\Wails\en\<name>.mp4`. Der Builder prüft Loudness und True Peak selbst.
+- **Gameplay-Aufnahmen** (seit 2026-10-03, Video `last_seconds`): Rohclips nach
+  `Videos\Wails\_input\footage\` kopieren, nie ins Repo. `footage.Footage` dekodiert den Ausschnitt
+  einmal vor dem Rendern, verpixelt den Namen des Cheat-Menüs **in jedem Frame** (`NameHider`, Template-
+  Matching, weil das Menü beim Aufnehmen verschoben wird), croppt Overlays (FPS, NVIDIA, Konsole,
+  Minimap) weg und cacht JPEGs unter `_builder\footage`. Ausgabe prüfen: unsichere Treffer stehen im
+  Log, `_builder\footage\<key>-hidden.jpg` zeigt jeden verpixelten Frame.
+- `scenes.ClipScene` spielt einen Clip in Echtzeit und richtet ihn am **Szenenende** aus: der Kick landet
+  immer kurz vor der nächsten Szene, egal wie lang der Satz ist. Timer (Countdown oder Stoppuhr) zeigen
+  Quellsekunden, also eine echte Messung. „Eingeschaltet“ = erster Frame, in dem der Menü-Schalter rot
+  wird (bzw. bei Freecam der erste Freecam-Frame), „Kick“ = letzter Spiel-Frame; beides bei 60 fps
+  gemessen. Ist eine Szene zu kurz, um das Einschalten zu zeigen, wird **nicht** neu generiert, sondern
+  in eine vorhandene Sprechpause Stille eingefügt (Schnittpunkt vorher auf digitale Stille prüfen).
+- `scenes.BanCardScene` zeigt den echten Ban-Dialog vom Client. Nur der Mauszeiger wird retuschiert, der
+  Ban-Text nie.
+- **Marcus ist dem Owner zu langsam** (Feedback 2026-10-03). Eine fertige Aufnahme wird ohne neue
+  Generierung mit `voice.respace()` nachbearbeitet: Tempo 1,22× (Tonhöhe bleibt), nur gelistete
+  Abschnitte, neue Pausen. Pausen eng (0,1–0,35 s), Luft nur dort, wo ein Clip Zeit braucht. Beispiel:
+  `VOICE_PLAN` in `videos/last_seconds.py`.
+- `STYLE["music_start"]` darf eine Funktion der Timeline sein. So landet ein Drop des Songs genau auf
+  einem Moment im Video (in `last_seconds`: die Stille vor dem Drop = letzte Countdown-Sekunde, der Drop
+  = der Kick).
 
 Alter Arbeitsordner auf dem Owner-PC (verloren): `C:\Users\Admin\Videos\Wails\_builder\`. Aktuell ist `build3.py`
 mit `synth.py`. Dazu liegen dort Assets: B-Roll-PNGs, `bg.png`, `logo_tight.png` und die

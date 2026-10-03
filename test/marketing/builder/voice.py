@@ -207,6 +207,42 @@ def align_to_audio(text, audio_path):
     return starts
 
 
+def respace(src, out, speed, plan, pad=(0.04, 0.07)):
+    """Re-time a finished take without a new generation: speed it up (pitch kept), keep only the
+    listed pieces and put new silences between them.
+
+    plan: list of (start, end, gap) in seconds of the *source* take. gap is the silence after the piece
+    in output seconds, or ("after", i, seconds): the next piece starts `seconds` after piece i started
+    (used where a clip needs a fixed amount of screen time). Pieces should start and end in silence.
+    """
+    import numpy as np
+    import imageio_ffmpeg
+    sr = 44100
+    raw = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(src), "-af", f"atempo={speed}",
+                          "-ac", "1", "-ar", str(sr), "-f", "f32le", "-"], capture_output=True, check=True).stdout
+    a = np.frombuffer(raw, dtype=np.float32)
+    out_parts, starts, t = [], [], 0.0
+    for i, (s, e, gap) in enumerate(plan):
+        lo = max(0, int((s / speed - pad[0]) * sr))
+        hi = min(len(a), int((e / speed + pad[1]) * sr))
+        piece = a[lo:hi].copy()
+        fade = int(0.004 * sr)
+        piece[:fade] *= np.linspace(0, 1, fade, dtype=np.float32)
+        piece[-fade:] *= np.linspace(1, 0, fade, dtype=np.float32)
+        starts.append(t)
+        out_parts.append(piece)
+        t += len(piece) / sr
+        if isinstance(gap, tuple):
+            _, ref, seconds = gap
+            gap = max(0.1, starts[ref] + seconds - t)
+        out_parts.append(np.zeros(int(gap * sr), dtype=np.float32))
+        t += gap
+    data = np.concatenate(out_parts)
+    subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-y", "-f", "f32le", "-ar", str(sr), "-ac", "1",
+                    "-i", "-", str(out)], input=data.tobytes(), check=True)
+    return starts
+
+
 def from_file(text, audio_path, work_dir):
     out_dir = Path(work_dir) / "voice" / _cache_name("file", text)
     out_dir.mkdir(parents=True, exist_ok=True)

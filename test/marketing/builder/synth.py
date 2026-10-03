@@ -225,5 +225,12 @@ def click():
     return _fade_in(x.astype(np.float32) * 0.35)
 
 
+def tick():
+    t = _t(0.09)
+    x = (np.sin(2 * np.pi * 3100 * t) * _env(len(t), 0.004) + np.sin(2 * np.pi * 1450 * t) * _env(len(t), 0.012)
+         + _noise(len(t), 4) * _env(len(t), 0.002) * 0.4)
+    return _fade_in(x.astype(np.float32) * 0.45)
+
+
 SFX = {"impact": impact, "boom": boom, "whoosh": whoosh, "glitch": glitch, "riser": riser,
-       "ding": ding, "click": click}
+       "ding": ding, "click": click, "tick": tick}

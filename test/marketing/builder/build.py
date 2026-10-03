@@ -336,7 +336,7 @@ def render_frame(fi):
         ox, oy = (big.width - BOX_W) // 2, (big.height - BOX_H) // 2
         box = big.crop((ox, oy, ox + BOX_W, oy + BOX_H))
     # the box slides up at the start; behind a hook card it is already in place
-    intro = 1.0 if hasattr(spec, "hook") else ease_out(t / 0.5)
+    intro = 1.0 if hasattr(spec, "hook") or not spec.STYLE.get("box_intro", True) else ease_out(t / 0.5)
     by = BOX[1] + int((1 - intro) * 900)
     if glitch_amount > 0.05:
         arr = _glitch(np.asarray(box.convert("RGB")), glitch_amount, fi)
@@ -430,7 +430,9 @@ def build_audio(tl, voice_path, out_path):
     if style.get("music_file"):
         # owner-supplied track from Videos\Wails\_input\music (never committed to the repo)
         music = ff_decode(VIDEOS_ROOT / "_input" / "music" / style["music_file"], 2)
-        start = int(style.get("music_start", 0.0) * synth.SR)
+        # music_start may be a function of the timeline, e.g. to land a drop on a given moment
+        offset = style.get("music_start", 0.0)
+        start = int((offset(tl) if callable(offset) else offset) * synth.SR)
         music = music[start:]
         while len(music) < n:
             music = np.concatenate([music, music])
@@ -469,9 +471,15 @@ def build_audio(tl, voice_path, out_path):
         sfx_bus[a:b] += (snd[: b - a] * db(level))[:, None]
 
     mix = voice_bus + music + sfx_bus
+    limiter = "alimiter=limit=0.7079:level=0:attack=5:release=60"
     mi, _ = measure(mix)
     mix *= db(-14 - mi)
-    mix = ff_filter(mix, "alimiter=limit=0.7079:level=0:attack=5:release=60")
+    limited = ff_filter(mix, limiter)
+    # the limiter eats loudness on dense mixes; one fixed correction pass keeps I within -14 +- 0.5
+    li, _ = measure(limited)
+    if abs(li + 14) > 0.3:
+        limited = ff_filter(mix * db(-14 - li), limiter)
+    mix = limited
     subprocess.run([FFMPEG, "-v", "error", "-y", "-f", "f32le", "-ar", str(synth.SR), "-ac", "2", "-i", "-",
                     "-c:a", "aac", "-b:a", "192k", str(out_path)], input=mix.astype(np.float32).tobytes(), check=True)
     i, tp = measure(path=out_path)
@@ -488,6 +496,8 @@ def sfx_cues(tl):
             cues.append(("boom", s["t"], -4))
     for name, word, n, level in tl.spec.SFX:
         cues.append((name, tl.at(word, n), level))
+    if hasattr(tl.spec, "extra_sfx"):
+        cues += tl.spec.extra_sfx(tl)
     cta = tl.scenes[-1]["start"]
     cues.append(("riser", cta - 1.6, -10))
     cues.append(("impact", cta + 0.1, -5))
@@ -507,6 +517,10 @@ def main():
     args = ap.parse_args()
 
     spec = importlib.import_module(f"videos.{args.video}")
+    # footage is decoded and cleaned once here, before the workers only read the cached frames
+    for _, _, scene in spec.SCENES:
+        if hasattr(scene, "prepare"):
+            scene.prepare()
     if args.voice_file:
         backend = "file"
         voice_path, starts = voice.from_file(spec.SCRIPT, Path(args.voice_file), WORK)

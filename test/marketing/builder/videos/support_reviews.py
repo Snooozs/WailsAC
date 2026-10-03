@@ -13,12 +13,10 @@ Content rules (VIDEO-SCHNITT.md section 3, owner discussion 2026-10-03):
   gift cards are manual, said on screen), AI answers tickets right away, a human takes over on request.
   No promise how fast a human answers.
 """
-import math
-
 from PIL import Image, ImageDraw, ImageFilter
 
-from scenes import (BOX_H, BOX_W, GREEN, GREY, RED, WHITE, CollageScene, DiscordCard, ReviewScene,
-                    check_mark, down_arrow, ease_out, fade, font, label, panel_bg, text_center)
+from scenes import (BOX_W, GREEN, GREY, RED, WHITE, CollageScene, CtaScene, DiscordCard, PriceScene,
+                    ReviewScene, check_mark, down_arrow, ease_out, fade, font, label, panel_bg, text_center)
 
 SCRIPT = (
     "Three weeks waiting for a premium verify. Tickets closed again and again. Days without an answer. "
@@ -371,48 +369,6 @@ class FeaturesScene:
                 d.text((x + 86, y + 6), text, font=f, fill=WHITE + (int(255 * a),))
             y += 112
         return img
-
-
-class PriceScene:
-    def render(self, local, tl, entry, dim=False):
-        img = panel_bg().copy()
-        d = ImageDraw.Draw(img)
-        label(img, "PRICING")
-        tiles = [("1 MONTH", "€15", ("€15", 1), 70), ("LIFETIME", "€80", ("€80", 1), 520)]
-        for title, price, (w, n), x in tiles:
-            a = ease_out((local - _local(tl, entry, w, n) + 0.1) / 0.25)
-            if a <= 0:
-                continue
-            y = 130 + (1 - a) * 80
-            d.rectangle((x, y, x + 410, y + 470), fill=(28, 10, 12, int(245 * a)), outline=RED + (int(255 * a),), width=4)
-            text_center(d, x + 205, y + 40, title, font("impact.ttf", 74), WHITE + (int(255 * a),))
-            text_center(d, x + 205, y + 170, price, font("impact.ttf", 210), RED + (int(255 * a),), 6)
-        text_center(d, 500, 680, "ALL DETECTIONS IN EVERY PLAN", font("impact.ttf", 64), WHITE)
-        text_center(d, 500, 770, "3 months for €30 also available", font("segoeui.ttf", 30), GREY)
-        return img
-
-
-class CtaScene:
-    def __init__(self):
-        from build import REPO
-        logo = Image.open(REPO / "Logos/wails_logo_transparent_weie_schrift.png").convert("RGBA")
-        logo = logo.crop(logo.getbbox())
-        logo.thumbnail((760, 760), Image.LANCZOS)
-        self.logo = fade(logo, 0.13)
-
-    def render(self, local, tl, entry):
-        back = panel_bg().copy()
-        back.alpha_composite(self.logo, ((BOX_W - self.logo.width) // 2, (BOX_H - self.logo.height) // 2))
-        d = ImageDraw.Draw(back)
-        pulse = 1 + 0.03 * math.sin(local * 2 * math.pi * 128 / 60)
-        bw, bh = 760 * pulse, 190 * pulse
-        d.rectangle((500 - bw / 2, 250 - bh / 2, 500 + bw / 2, 250 + bh / 2), fill=RED)
-        text_center(d, 500, 250 - 74 * pulse, "WAILSAC.EU", font("impact.ttf", int(130 * pulse)), WHITE)
-        text_center(d, 500, 410, "LINK IN BIO", font("impact.ttf", 96), WHITE, 5)
-        text_center(d, 500, 600, "WHICH FEATURE NEXT?", font("impact.ttf", 70), WHITE, 4)
-        text_center(d, 500, 690, "COMMENT", font("impact.ttf", 70), RED, 4)
-        down_arrow(d, 500, 790, 80 + 10 * math.sin(local * 6), WHITE)
-        return back
 
 
 def hook(t):
