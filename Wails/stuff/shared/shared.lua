@@ -782,6 +782,12 @@ if isServer then
 
         local packedArgs = originalTablePack(...)
         local callbackCount = #callbacks
+        -- Built once per callback list rather than concatenated for every handler of every dispatch.
+        local threadName = callbacks.threadName
+        if threadName == nil then
+            threadName = 'event ' .. eventName .. ' [wails-installed-dispatch]'
+            callbacks.threadName = threadName
+        end
         for index = 1, callbackCount do
             local entry = callbacks[index]
             if entry.active == true then
@@ -792,7 +798,7 @@ if isServer then
                     -- one-per-dispatch authorization step instead of serializing siblings here.
                     originalCitizenCreateThreadNow(function()
                         callback(originalTableUnpack(packedArgs, 1, packedArgs.n))
-                    end, 'event ' .. eventName .. ' [wails-installed-dispatch]')
+                    end, threadName)
                 else
                     -- Non-FiveM test/fallback runtimes may not expose the scheduler primitive.
                     callback(originalTableUnpack(packedArgs, 1, packedArgs.n))
@@ -2083,8 +2089,12 @@ end)
 
 -- In monitor nothing is observed: txAdmin's own teleports and heals must never mint a witness, and
 -- the injection guard below wraps the untouched natives there.
+-- On the client Wails acts on exactly the provenance-checked observations (the server's witnesses
+-- and weapon attributions, client.lua's script-camera tracking) and dropped every other one, so only
+-- those natives get an observing hook there; the injection guard still wraps the rest.
 local function installHook(nativeName, action, predicate, detailResolver)
     if guardOnly then return end
+    if not isServer and provenanceCheckedNatives[nativeName] ~= true then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
     _G[nativeName] = LPH_NO_VIRTUALIZE(function(...)
@@ -2107,6 +2117,8 @@ end
 
 local function installEntityIntentHook(nativeName, modelResolver)
     if guardOnly then return end
+    -- Entity intents are a server-side authority; a client one was never acted on.
+    if not isServer then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
     _G[nativeName] = LPH_NO_VIRTUALIZE(function(...)
@@ -2140,9 +2152,16 @@ end
 -- A script moving the player's own vehicle moves the player with it (garage, interior, impound).
 -- Server side only the driver counts: an empty car's network owner is just whoever stands nearby.
 local movedPlayerTarget = LPH_NO_VIRTUALIZE(function(entity)
+    if not isServer then
+        -- playerPedTarget then vehicleTarget, with the one PlayerPedId() read they both made.
+        local ped = PlayerPedId()
+        if entity == ped then return entity end
+        if not entity or entity == 0 then return nil end
+        return type(GetVehiclePedIsIn) == 'function' and entity == GetVehiclePedIsIn(ped, false)
+            and entity or nil
+    end
     local target = playerPedTarget(entity)
     if target or not entity or entity == 0 then return target end
-    if not isServer then return vehicleTarget(entity) end
     if type(GetPedInVehicleSeat) ~= 'function' then return nil end
     return serverPlayerForPed(GetPedInVehicleSeat(entity, -1))
 end)
@@ -2255,6 +2274,7 @@ installEntityIntentHook('CreatePedInsideVehicle', hookArgument.third)
 installEntityIntentHook('ClonePed', entityModel)
 installEntityIntentHook('ClonePedEx', entityModel)
 
+-- Client-only from here; of the observing hooks only the camera ones install (see installHook).
 if not isServer then
     for _, nativeName in ipairs({
         'SetWeaponDamageModifier', 'SetWeaponDamageModifierThisFrame', 'N_0x4757f00bc6323cfe',
@@ -2648,12 +2668,15 @@ if not isServer then
 
     local wailsAliveHeartbeat = type(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
     originalPcall(function()
-        originalExports('WailsIsAlive', function()
+        originalExports('WailsIsAlive', LPH_NO_VIRTUALIZE(function()
             return true, wailsAliveHeartbeat
-        end)
+        end))
     end)
+    -- The once-a-second driver runs in every instrumented resource, so it is pass-through layer: it
+    -- only schedules and copies Wails' three guard booleans. The executor scan and the slot watch it
+    -- calls stay virtualized (statements, never tail calls).
     if originalType(originalCreateThread) == 'function' and originalType(originalWait) == 'function' then
-        originalCreateThread(function()
+        originalCreateThread(LPH_NO_VIRTUALIZE(function()
             local tick = 0
             while true do
                 originalWait(1000)
@@ -2681,6 +2704,6 @@ if not isServer then
                 -- last judged value, so a swap that stays is judged on the next pass.
                 if tick % 5 == 2 then slotWatch.check() end
             end
-        end)
+        end))
     end
 end

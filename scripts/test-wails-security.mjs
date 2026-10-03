@@ -5014,7 +5014,14 @@ assert.match(
   /state\.universalWarns = state\.universalWarns \+ 1[\s\S]*if state\.universalWarns >= 3 then[\s\S]*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V14\)'\)/,
   "V14 must retain its explicit three-observation confirmation",
 );
-assert.match(noclipDraft, /IsPedFalling'\)\(ped\)[\s\S]*IsPedRagdoll'\)\(ped\)[\s\S]*IsPedRunningRagdollTask'\)\(ped\)[\s\S]*not privatePinnedNative\('CanPedRagdoll'\)\(ped\)/);
+// Falling/ragdoll/climbing are read once per sample; every check reads the cached values.
+assert.match(noclipDraft, /local ragdoll = privatePinnedNative\('IsPedRagdoll'\)\(ped\)/);
+assert.match(noclipDraft, /local falling = privatePinnedNative\('IsPedFalling'\)\(ped\)/);
+assert.match(noclipDraft, /local climbing = privatePinnedNative\('IsPedClimbing'\)\(ped\)/);
+for (const name of ["IsPedFalling", "IsPedRagdoll", "IsPedClimbing"]) {
+  assert.equal(noclipDraft.split(`privatePinnedNative('${name}')(ped)`).length - 1, 1, `${name} is read once per sample`);
+}
+assert.match(noclipDraft, /if falling and ragdoll\s*and privatePinnedNative\('IsPedRunningRagdollTask'\)\(ped\)\s*and not privatePinnedNative\('CanPedRagdoll'\)\(ped\)\s*then\s*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
 assert.match(noclipDraft, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
 assert.match(noclipDraft, /IsPedRunning'\)\(ped\) or privatePinnedNative\('IsPedWalking'\)\(ped\)/);
 assert.match(noclipDraft, /IsPedRunningRagdollTask'\)\(ped\)[\s\S]*privatePinnedNative\('CanPedRagdoll'\)\(ped\)[\s\S]*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V10 \/ Eulen\)'\)/);
@@ -12998,6 +13005,31 @@ assert.match(
   publicInstalledObservation,
   /elseif nativeName == 'SetEntityHealth' or nativeName == 'ResurrectPed'\s*or nativeName == 'ReviveInjuredPed' or nativeName == 'NetworkResurrectLocalPlayer'\s*then\s*WailsSessionSecurityPrivate\.recordClientHealthRefillWitness\(src, originResource, nativeName\)\s*end/,
 );
+// The client sends only the observations the server consumes (and the shared hooks only make those on
+// the client). Derived from the server handler, not restated: a witness branch the client set misses
+// would silently never receive its observation, and a native the client set has but the server
+// ignores would spend the player's 'installed' bucket for nothing.
+{
+  const consumedBlock = blockBetween(client, "Trusted.ServerConsumedObservationNatives = {", "\n    }");
+  const clientConsumed = new Set([...consumedBlock.matchAll(/(\w+) = true/g)].map((match) => match[1]));
+  const serverCategories = blockBetween(server, "    installedActionNativeCategories = {", "\n    },");
+  const serverConsumed = new Set([
+    ...[...serverCategories.matchAll(/(\w+) = 'movement'/g)].map((match) => match[1]),
+    ...[...publicInstalledObservation.matchAll(/nativeName == '(\w+)'/g)].map((match) => match[1]),
+  ]);
+  assert.ok(serverConsumed.size >= 16, "server witness natives must be readable from the handler");
+  assert.deepEqual([...clientConsumed].sort(), [...serverConsumed].sort(),
+    "client observation filter must match the server's witness branches exactly");
+  const clientObserve = clientObservationExport;
+  assert.ok(
+    clientObserve.indexOf("Trusted.TrackInstalledCamera(invokingResource, nativeName, detail)")
+      < clientObserve.indexOf("if Trusted.ServerConsumedObservationNatives[nativeName] ~= true then return true end")
+    && clientObserve.indexOf("if Trusted.ServerConsumedObservationNatives[nativeName] ~= true then return true end")
+      < clientObserve.indexOf("local bucket = trustedSessionState.installedActionBuckets[invokingResource]"),
+    "camera attribution stays local and ahead of the filter; the filter sits ahead of the bucket",
+  );
+  assert.doesNotMatch(clientObserve, /installedIntentNativeKinds/, "client entity intents are never sent");
+}
 // The quiet failure mode is widening this to `action == 'appearance'`: SetEntityVisible,
 // SetEntityAlpha, ResetEntityAlpha, SetPedCanRagdoll and both plate setters share that category
 // and ordinary framework code calls them constantly, which would turn a narrow ped-model escape
@@ -13121,17 +13153,17 @@ assert.equal(lua.lua_toboolean(txAdminVehicleAuthorizationVm, -1), true);
 lua.lua_close(txAdminVehicleAuthorizationVm);
 const isolatedVehicleProtection = blockBetween(
   client,
-  "if enabled('AntiSpawnIsolatedVehicles') and firstObservedVehicle",
+  "if isolatedOn and firstObservedVehicle",
   "if enabled('AntiVoiceExploits') then",
 );
 const clientVehiclePopulationBoundary = blockBetween(
   client,
-  "local owner = native('NetworkGetEntityOwner', -1, vehicle)",
+  "local owner = (magnetoOn or attachOn or isolatedOn)",
   "if enabled('AntiVoiceExploits') then",
 );
 assert.match(
   clientVehiclePopulationBoundary,
-  /if enabled\('AntiAttachVehicles'\) or enabled\('AntiSpawnIsolatedVehicles'\) then\s*populationType = native\('GetEntityPopulationType', 0, vehicle\)[\s\S]*local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7/,
+  /if attachOn or isolatedOn then\s*populationType = native\('GetEntityPopulationType', 0, vehicle\)[\s\S]*local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7/,
   "client vehicle cleanup must classify population before tracking an owned vehicle",
 );
 assert.match(

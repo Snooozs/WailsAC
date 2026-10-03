@@ -3309,43 +3309,87 @@ for (const [action, nativeNames] of Object.entries(legacyActionMappings)) {
     "the unobfuscated build needs the pass-through shim before the first macro call");
   assert.ok(sharedLua.indexOf("LPH_NO_VIRTUALIZE = function") < sharedLua.indexOf("LPH_NO_VIRTUALIZE(function"),
     "the shim must precede every macro call");
+  // The once-a-second driver and the WailsIsAlive answer are pass-through; the scan and the slot
+  // watch they schedule are called as statements and stay virtualized.
+  assert.match(sharedLua, /originalCreateThread\(LPH_NO_VIRTUALIZE\(function\(\)\s*local tick = 0/,
+    "the shared driver loop is pass-through layer");
+  assert.match(sharedLua, /originalExports\('WailsIsAlive', LPH_NO_VIRTUALIZE\(function\(\)/);
+  assert.match(sharedLua, /\n\s*executorGuard\.scan\(executorGuard\.resourceGlobals, 'global'\)\n/);
+  assert.match(sharedLua, /if tick % 5 == 2 then slotWatch\.check\(\) end/);
 }
 
+// On the client Wails acts only on the provenance-checked observations; it dropped every other one
+// (the tutorial start/end among them: the server handler has no tutorial branch). Those natives stay
+// unwrapped on the client, the consumed ones keep observing, and the server side is unchanged.
 const tutorialLuaHooks = rpcBlock("if not isServer then\n    installHook('NetworkStartSoloTutorialSession'", "\n\ninstallHook('SetPlayerModel'");
-runLuaVector(`
-  local isServer = false
-  local events = {}
-  local function observe(action, name, target, detail)
-    assert(action == 'tutorial' and target == true)
-    events[#events + 1] = name .. ':' .. tostring(detail)
-  end
-  function NetworkStartSoloTutorialSession() events[#events + 1] = 'start'; return 7 end
-  function NetworkEndTutorialSession() events[#events + 1] = 'end'; return 8 end
-  ${rpcBlock('local hookArgument = {', '\nlocal provenanceCheckedNatives')}
-  ${rpcBlock('local function installHook(', '\nlocal function installEntityIntentHook(')}
-  ${tutorialLuaHooks}
-  assert(NetworkStartSoloTutorialSession() == 7)
-  assert(NetworkEndTutorialSession() == 8)
-  assert(table.concat(events, '|') == 'NetworkStartSoloTutorialSession:true|start|NetworkEndTutorialSession:false|end')
-`, 0);
+for (const isServer of [false, true]) {
+  runLuaVector(`
+    local isServer = ${isServer}
+    local events = {}
+    local function observe(action, name, target, detail)
+      assert(target == true)
+      events[#events + 1] = action .. ':' .. name .. ':' .. tostring(detail)
+    end
+    local function start() events[#events + 1] = 'start'; return 7 end
+    local function stop() events[#events + 1] = 'end'; return 8 end
+    local function visible() events[#events + 1] = 'visible'; return 10 end
+    NetworkStartSoloTutorialSession, NetworkEndTutorialSession, SetEntityVisible = start, stop, visible
+    function SetPlayerModel() events[#events + 1] = 'model'; return 9 end
+    ${rpcBlock('local hookArgument = {', '\nlocal provenanceCheckedNatives')}
+    ${rpcBlock('local provenanceCheckedNatives = {', '\n-- The send half of an observation')}
+    ${rpcBlock('local function installHook(', '\nlocal function installEntityIntentHook(')}
+    ${tutorialLuaHooks}
+    installHook('SetPlayerModel', 'appearance', nil)
+    installHook('SetEntityVisible', 'appearance', nil, hookArgument.second)
+    assert(NetworkStartSoloTutorialSession == start and NetworkEndTutorialSession == stop,
+      'tutorial natives are never wrapped: client-only, and the client drops their observation')
+    assert((SetEntityVisible == visible) == not isServer, 'an unconsumed native is wrapped on the server only')
+    assert(NetworkStartSoloTutorialSession() == 7 and NetworkEndTutorialSession() == 8)
+    assert(SetPlayerModel() == 9 and SetEntityVisible(1, false) == 10)
+    local expected = isServer and 'start|end|appearance:SetPlayerModel:nil|model|appearance:SetEntityVisible:false|visible'
+      or 'start|end|appearance:SetPlayerModel:nil|model|visible'
+    assert(table.concat(events, '|') == expected, table.concat(events, '|'))
+  `, 0);
+}
 const tutorialJsEvents = [];
+const tutorialJsStart = function () { tutorialJsEvents.push("start"); return 7; };
 const tutorialJsRuntime = {
   isServer: false,
   observe(action, name, target, detail) {
-    assert.equal(action, "tutorial"); assert.equal(target, true);
-    tutorialJsEvents.push(`${name}:${detail}`);
+    assert.equal(target, true);
+    tutorialJsEvents.push(`${action}:${name}:${detail}`);
   },
-  NetworkStartSoloTutorialSession() { tutorialJsEvents.push("start"); return 7; },
+  NetworkStartSoloTutorialSession: tutorialJsStart,
   NetworkEndTutorialSession() { tutorialJsEvents.push("end"); return 8; },
+  SetPlayerModel() { tutorialJsEvents.push("model"); return 9; },
+  playerTarget: () => true,
 };
-const jsWrapStart = sharedJs.indexOf("  function wrap(name,");
+const jsWrapStart = sharedJs.indexOf("  const clientObservedNatives = new Set([");
 const jsTutorialStart = sharedJs.indexOf('  if (!isServer) {\n    wrap("NetworkStartSoloTutorialSession"');
 assert.ok(jsWrapStart >= 0 && jsTutorialStart >= 0);
 vm.runInNewContext(sharedJs.slice(jsWrapStart, sharedJs.indexOf("  function wrapEntityIntent(", jsWrapStart))
-  + sharedJs.slice(jsTutorialStart, sharedJs.indexOf('  wrap("SetPlayerModel"', jsTutorialStart)), tutorialJsRuntime);
+  + sharedJs.slice(jsTutorialStart, sharedJs.indexOf('  wrap("SetVehicleNumberPlateText"', jsTutorialStart)), tutorialJsRuntime);
+assert.equal(tutorialJsRuntime.NetworkStartSoloTutorialSession, tutorialJsStart, "client tutorial natives stay unwrapped");
 assert.equal(tutorialJsRuntime.NetworkStartSoloTutorialSession(), 7);
 assert.equal(tutorialJsRuntime.NetworkEndTutorialSession(), 8);
-assert.deepEqual(tutorialJsEvents, ["NetworkStartSoloTutorialSession:true", "start", "NetworkEndTutorialSession:false", "end"]);
+assert.equal(tutorialJsRuntime.SetPlayerModel(), 9);
+assert.deepEqual(tutorialJsEvents, ["start", "end", "appearance:SetPlayerModel:undefined", "model"]);
+// The client hook sets of shared.lua and shared.js are client.lua's provenance-checked natives.
+{
+  const luaSet = rpcBlock('local provenanceCheckedNatives = {', '\n}');
+  const jsSet = sharedJs.slice(jsWrapStart, sharedJs.indexOf("]);", jsWrapStart));
+  const clientSetStart = clientLua.indexOf("Trusted.ProvenanceCheckedObservationNatives = {");
+  const clientSet = clientLua.slice(clientSetStart, clientLua.indexOf("\n    }", clientSetStart));
+  const names = (text, pattern) => [...text.matchAll(pattern)].map((match) => match[1]).sort();
+  const expected = names(clientSet, /(\w+) = true/g);
+  assert.ok(expected.length >= 23);
+  assert.deepEqual(names(luaSet, /(\w+) = true/g), expected);
+  assert.deepEqual(names(jsSet, /"(\w+)"/g), expected);
+  assert.match(sharedLua, /if guardOnly then return end\s*if not isServer and provenanceCheckedNatives\[nativeName\] ~= true then return end/);
+  assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, modelResolver\)\s*if guardOnly then return end[^\n]*\n[^\n]*\n\s*if not isServer then return end/);
+  assert.match(sharedJs, /function wrap\(name, action, predicate, detailResolver\) \{\s*if \(!isServer && !clientObservedNatives\.has\(name\)\) return;/);
+  assert.match(sharedJs, /function wrapEntityIntent\(name, modelResolver\) \{[^\n]*\n[^\n]*\n\s*if \(!isServer\) return;/);
+}
 
 const jsManifestCallbacks = new Map();
 let jsManifestIgnoreCalls = 0;
@@ -3548,30 +3592,23 @@ const runtime = {
   SetVehicleFixed(vehicle) { fixedVehicle = vehicle; return "fixed"; },
   SetVehicleEnginePowerMultiplier(_vehicle, value) { return value; },
 };
+const clientVehicleFixed = runtime.SetVehicleFixed;
+const clientCreateVehicle = runtime.CreateVehicle;
 runtime.globalThis = runtime;
 vm.runInNewContext(sharedJs, runtime, { filename: sharedJsPath, timeout: 5000 });
+// Nothing acted on a client vehicle or entity observation, so those natives stay unwrapped there
+// and pay for no detail resolution; the server side below still observes them.
+assert.equal(runtime.SetVehicleFixed, clientVehicleFixed);
+assert.equal(runtime.CreateVehicle, clientCreateVehicle);
 assert.equal(runtime.SetVehicleFixed(77), "fixed");
 assert.equal(fixedVehicle, 77);
-assert.deepEqual(observations.shift(), {
-  nativeName: "SetVehicleFixed",
-  detail: 77,
-});
 assert.equal(runtime.SetVehicleEnginePowerMultiplier(77, 2.5), 2.5);
-const vehicleModifierObservation = observations.shift();
-assert.equal(vehicleModifierObservation.nativeName, "SetVehicleEnginePowerMultiplier");
-assert.equal(vehicleModifierObservation.detail.entityNetId, 1077);
-assert.equal(vehicleModifierObservation.detail.value, 2.5);
-assert.equal(networkIdReads, 1);
-now += 300;
-runtime.SetVehicleEnginePowerMultiplier(88, 3.5);
-assert.equal(networkIdReads, 1,
-  "a non-local vehicle must not pay for discarded detail resolution");
-runtime.SetVehicleFixed(88);
-assert.equal(observations.length, 0, "non-local vehicles must not create a bypass observation");
+assert.equal(networkIdReads, 0);
+assert.equal(observations.length, 0);
 runtime.SetEntityCoords(12, 1, 2, 3);
 assert.equal(observations.shift().nativeName, "SetEntityCoords");
 assert.equal(runtime.CreateVehicle("adder"), "adder");
-assert.deepEqual(observations.shift(), { nativeName: "CreateVehicle", detail: "adder" });
+assert.equal(observations.length, 0);
 
 // Execute the complete installed JS runtime: throttled hooks must avoid Cfx export getters,
 // without moving missing-export failures into the original framework native's execution path.
@@ -3616,7 +3653,7 @@ assert.deepEqual(observations.shift(), { nativeName: "CreateVehicle", detail: "a
       PlayerId: () => 5, PlayerPedId: () => 12,
       IsPedAPlayer: (ped) => ped === 12, NetworkGetEntityOwner: () => 42,
       GetPlayerName: (playerId) => playerId === 42 ? "Player" : null,
-      SetEntityVisible(_ped, toggle) { state.nativeCalls += 1; return toggle; },
+      GiveWeaponToPed(_ped, weapon) { state.nativeCalls += 1; return weapon; },
       SetEntityCoords(...args) { state.nativeCalls += 1; return args[0]; },
       CreateVehicle(model) { state.nativeCalls += 1; return model; },
     };
@@ -3627,23 +3664,23 @@ assert.deepEqual(observations.shift(), { nativeName: "CreateVehicle", detail: "a
 
   for (const isServer of [false, true]) {
     const { state, runtime } = observationRuntime({ isServer });
-    for (let index = 0; index < 1000; index += 1) assert.equal(runtime.SetEntityVisible(12, true), true);
+    for (let index = 0; index < 1000; index += 1) assert.equal(runtime.GiveWeaponToPed(12, true), true);
     assert.deepEqual([state.wailsReads, state.methodReads, state.nativeCalls, state.observations.length], [1, 2, 1000, 1]);
-    assert.deepEqual(state.observations[0], isServer ? ["SetEntityVisible", 42, true] : ["SetEntityVisible", true]);
-    const record = state.records.get("appearance\0SetEntityVisible");
-    state.now = 1999; runtime.SetEntityVisible(12, true);
+    assert.deepEqual(state.observations[0], isServer ? ["GiveWeaponToPed", 42, true] : ["GiveWeaponToPed", true]);
+    const record = state.records.get("weapon\0GiveWeaponToPed");
+    state.now = 1999; runtime.GiveWeaponToPed(12, true);
     assert.equal(state.observations.length, 1, "persistent duplicates stay suppressed before 1000ms");
-    state.now = 2000; runtime.SetEntityVisible(12, true);
-    state.now = 2001; runtime.SetEntityVisible(12, false);
+    state.now = 2000; runtime.GiveWeaponToPed(12, true);
+    state.now = 2001; runtime.GiveWeaponToPed(12, false);
     state.exportMode = "missing";
-    state.now = 2002; runtime.SetEntityVisible(12, true);
+    state.now = 2002; runtime.GiveWeaponToPed(12, true);
     assert.deepEqual([record.at, record.detail], [2001, "boolean:false"], "a missing export must not consume the throttle slot");
-    state.exportMode = "ready"; runtime.SetEntityVisible(12, true);
-    state.now = 2; runtime.SetEntityVisible(12, true);
+    state.exportMode = "ready"; runtime.GiveWeaponToPed(12, true);
+    state.now = 2; runtime.GiveWeaponToPed(12, true);
     assert.equal(state.observations.length, 5, "boundary, changed detail, late export and clock rollback still report");
     assert.equal(state.nativeCalls, 1006);
     assert.equal(state.recordWrites, 1, "accepted updates reuse their one private observation record");
-    assert.equal(state.records.get("appearance\0SetEntityVisible"), record);
+    assert.equal(state.records.get("weapon\0GiveWeaponToPed"), record);
 
     state.now = 3000; runtime.SetEntityCoords(12, 1, 2, 3);
     state.now = 3249; runtime.SetEntityCoords(12, 1, 2, 3);
@@ -3651,56 +3688,60 @@ assert.deepEqual(observations.shift(), { nativeName: "CreateVehicle", detail: "a
     state.now = 3250; runtime.SetEntityCoords(12, 1, 2, 3);
     assert.equal(state.observations.length, 7, "ordinary observations keep their exact 250ms boundary");
     runtime.CreateVehicle("adder"); runtime.CreateVehicle("adder");
-    assert.equal(state.observations.length, 9, "entity creation remains unthrottled");
-    assert.deepEqual(state.observations.slice(-2), [["CreateVehicle", "adder"], ["CreateVehicle", "adder"]]);
-    assert.deepEqual([...state.records.keys()], ["appearance\0SetEntityVisible", "movement\0SetEntityCoords"],
+    if (isServer) {
+      assert.equal(state.observations.length, 9, "entity creation remains unthrottled");
+      assert.deepEqual(state.observations.slice(-2), [["CreateVehicle", "adder"], ["CreateVehicle", "adder"]]);
+    } else {
+      assert.equal(state.observations.length, 7, "client entity intents are not observed");
+    }
+    assert.deepEqual([...state.records.keys()], ["weapon\0GiveWeaponToPed", "movement\0SetEntityCoords"],
       "this performance change must not alter client or server throttle keys");
     const beforeNonPlayer = state.wailsReads;
-    runtime.SetEntityVisible(88, true);
+    runtime.GiveWeaponToPed(88, true);
     assert.equal(state.wailsReads, beforeNonPlayer, "non-player targets must still bypass observation");
     assert.equal(state.nativeCalls, 1012);
   }
 
   const fallback = observationRuntime({ withGameTimer: false });
-  fallback.runtime.SetEntityVisible(12, true);
+  fallback.runtime.GiveWeaponToPed(12, true);
   fallback.state.now += 1000;
-  fallback.runtime.SetEntityVisible(12, true);
+  fallback.runtime.GiveWeaponToPed(12, true);
   assert.equal(fallback.state.observations.length, 2, "Date.now remains the timer fallback");
 
   const { state, runtime } = observationRuntime();
   const unserializable = { toJSON() { throw new Error("toJSON failed"); } };
-  assert.equal(runtime.SetEntityVisible(12, unserializable), unserializable);
-  assert.equal(runtime.SetEntityVisible(12, unserializable), unserializable);
+  assert.equal(runtime.GiveWeaponToPed(12, unserializable), unserializable);
+  assert.equal(runtime.GiveWeaponToPed(12, unserializable), unserializable);
   assert.equal(state.observations.length, 1, "failed JSON serialization retains its duplicate key and original native calls");
   const writesBeforeFailure = state.recordWrites;
   state.timerThrows = true;
   for (const exportMode of ["missing", "methodMissing"]) {
     state.exportMode = exportMode;
-    assert.equal(runtime.SetEntityVisible(12, true), true, "missing exports still suppress unusable timer errors");
+    assert.equal(runtime.GiveWeaponToPed(12, true), true, "missing exports still suppress unusable timer errors");
   }
   assert.equal(state.nativeCalls, 4);
   assert.equal(state.recordWrites, writesBeforeFailure);
   state.exportMode = "ready";
-  assert.throws(() => runtime.SetEntityVisible(12, true), /timer failed/);
+  assert.throws(() => runtime.GiveWeaponToPed(12, true), /timer failed/);
   state.exportMode = "getterThrows";
-  assert.throws(() => runtime.SetEntityVisible(12, true), /export getter failed/);
+  assert.throws(() => runtime.GiveWeaponToPed(12, true), /export getter failed/);
   state.exportMode = "wailsThrows";
-  assert.throws(() => runtime.SetEntityVisible(12, true), /Wails getter failed/);
+  assert.throws(() => runtime.GiveWeaponToPed(12, true), /Wails getter failed/);
   assert.equal(state.nativeCalls, 4, "available-export timer failures and export getter failures remain visible");
   state.exportMode = "ready";
   state.timerError = undefined;
   let undefinedTimerThrown = false;
-  try { runtime.SetEntityVisible(12, true); } catch (error) { undefinedTimerThrown = true; assert.equal(error, undefined); }
+  try { runtime.GiveWeaponToPed(12, true); } catch (error) { undefinedTimerThrown = true; assert.equal(error, undefined); }
   assert.equal(undefinedTimerThrown, true, "throw undefined must not be mistaken for a successful calculation");
   state.timerThrows = false;
   const unprintable = function () {};
   unprintable[Symbol.toPrimitive] = () => { throw new Error("detail key failed"); };
   state.exportMode = "missing";
-  assert.equal(runtime.SetEntityVisible(12, unprintable), unprintable);
+  assert.equal(runtime.GiveWeaponToPed(12, unprintable), unprintable);
   state.exportMode = "ready";
-  assert.throws(() => runtime.SetEntityVisible(12, unprintable), /detail key failed/);
+  assert.throws(() => runtime.GiveWeaponToPed(12, unprintable), /detail key failed/);
   state.exportMode = "callThrows";
-  assert.equal(runtime.SetEntityVisible(12, true), true, "export invocation errors remain best-effort after the throttle commit");
+  assert.equal(runtime.GiveWeaponToPed(12, true), true, "export invocation errors remain best-effort after the throttle commit");
   assert.equal(state.nativeCalls, 6);
 }
 
@@ -3714,15 +3755,15 @@ const lateRuntime = {
   IsDuplicityVersion: () => false,
   PlayerId: () => 2,
   PlayerPedId: () => 21,
-  SetVehicleFixed: () => true,
+  SetEntityHealth: () => true,
 };
 lateRuntime.globalThis = lateRuntime;
 vm.runInNewContext(sharedJs, lateRuntime, { filename: sharedJsPath, timeout: 5000 });
 lateRuntime.exports.Wails = {
   ObserveInstalledAction(nativeName) { lateObservations.push(nativeName); return true; },
 };
-lateRuntime.SetVehicleFixed(31);
-assert.deepEqual(lateObservations, ["SetVehicleFixed"], "hooks must survive Wails starting after the target resource");
+lateRuntime.SetEntityHealth(21, 200);
+assert.deepEqual(lateObservations, ["SetEntityHealth"], "hooks must survive Wails starting after the target resource");
 
 const serverObservations = [];
 const serverRuntime = {
@@ -3731,8 +3772,8 @@ const serverRuntime = {
   console: { log() {}, error() {} },
   exports: {
     Wails: {
-      ObserveInstalledAction(nativeName, targetOrDetail) {
-        serverObservations.push({ nativeName, targetOrDetail });
+      ObserveInstalledAction(nativeName, targetOrDetail, detail) {
+        serverObservations.push(detail === undefined ? { nativeName, targetOrDetail } : { nativeName, targetOrDetail, detail });
         return true;
       },
     },
@@ -3742,14 +3783,20 @@ const serverRuntime = {
   IsDuplicityVersion: () => true,
   IsPedAPlayer: (ped) => ped === 91,
   NetworkGetEntityOwner: () => 42,
+  NetworkGetNetworkIdFromEntity: (entity) => entity + 1000,
   CreateVehicle: (model) => model,
   CreateVehicleServerSetter: (model) => model,
   SetVehicleFixed: () => true,
+  SetVehicleEnginePowerMultiplier: (_vehicle, value) => value,
 };
 serverRuntime.globalThis = serverRuntime;
 vm.runInNewContext(sharedJs, serverRuntime, { filename: sharedJsPath, timeout: 5000 });
 serverRuntime.SetVehicleFixed(77);
 assert.deepEqual(serverObservations.shift(), { nativeName: "SetVehicleFixed", targetOrDetail: 42 });
+assert.equal(serverRuntime.SetVehicleEnginePowerMultiplier(77, 2.5), 2.5);
+assert.deepEqual(JSON.parse(JSON.stringify(serverObservations.shift())), {
+  nativeName: "SetVehicleEnginePowerMultiplier", targetOrDetail: 42, detail: { entityNetId: 1077, value: 2.5 },
+});
 assert.equal(serverRuntime.CreateVehicle(12345), 12345);
 assert.deepEqual(serverObservations.shift(), { nativeName: "CreateVehicle", targetOrDetail: 12345 });
 assert.equal(serverRuntime.CreateVehicleServerSetter("adder"), "adder");

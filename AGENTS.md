@@ -1374,8 +1374,9 @@ deployed/getestet.
   `legacyMain`-Worker, frühestens alle fünf Sekunden. `true` und `1` melden denselben Eintritt;
   erst ein angenommener Report setzt den privaten Merker. Negative Messungen, Ped-/Policy-Wechsel
   und Workerfehler setzen ihn zurück. Der Panel-Schalter startet deaktiviert; die Migration
-  deaktiviert auch zuvor eingeschaltete Platzhalter. Lua-/JS-Installer beobachten Start/Ende der
-  Tutorial-Session. Dauerhafte Ausnahmen entstehen ausschließlich über serverseitiges
+  deaktiviert auch zuvor eingeschaltete Platzhalter. Die serverseitige Lua-/JS-Instrumentierung
+  beobachtet Start/Ende der Tutorial-Session (clientseitig nicht mehr, seit 2026-10-03: Wails hat
+  diese Client-Beobachtung nie ausgewertet). Dauerhafte Ausnahmen entstehen ausschließlich über serverseitiges
   `ObserveInstalledAction` für die installierte Resource; `NetworkEndTutorialSession` widerruft
   deren Zustand. Zeitlich begrenzte Freigaben verwenden die eigene Aktion `tutorial`, keine
   allgemeine Bewegungsfreigabe. Client-Beobachtungen erteilen keine Ausnahme.
@@ -1619,6 +1620,19 @@ deployed/getestet.
   begrenzt sie zusätzlich auf den eigenen Ped/Player bzw. dessen aktuelles Fahrzeug. Relevante
   aktuelle und Legacy-Detections (einschließlich beider NoClip-Pfade) respektieren dieses kurze
   Fenster. Der separat manuell nutzbare `GrantPlayerAction`-Export bleibt ACE-geschützt.
+- **Clientseitig wird nur instrumentiert und weitergereicht, was Wails auswertet (Stand 2026-10-03,
+  von Claude; nach Regel Nr. 2 autorisiert; nie auf einem FXServer gelaufen).** `client.lua`s
+  `ObserveInstalledAction` schickt nach dem Kamera-Tracking nur noch Natives aus
+  `Trusted.ServerConsumedObservationNatives` an den Server: die 16, für die der Server einen Witness
+  bildet (6× movement, 3× sprint, `SetPlayerModel`, 2× Waffenvergabe, 4× Heal). Mit allen anderen
+  Client-Beobachtungen hat er nichts gemacht. `test-wails-security.mjs` leitet das Set aus dem Server-Handler ab und
+  vergleicht es; ein neuer serverseitiger Witness braucht dort einen Eintrag. Entsprechend installiert
+  `shared.lua` auf dem Client nur Hooks für `provenanceCheckedNatives` (der Injection-Guard umschließt
+  die bewachten Natives unverändert) und keine Entity-Intent-Hooks (Intents sind eine serverseitige
+  Autorität). `shared.js` gatet clientseitig auf `clientObservedNatives` (23 Natives);
+  `test-shared-installer.mjs` gleicht Lua, JS und Client ab. Serverseitige Instrumentierung ist
+  unverändert. Entfernt wurden außerdem die nie gelesene Textur-Autorisierung
+  (`UpdateInstalledTextureAuthorization`/`IsInstalledTextureAllowed`) und der tote Intent-Zweig.
 - **Client-Beobachtungen erzeugen weiterhin keinen Action-Grant — mit genau vier Ausnahmen, jede
   einzeln vom Owner freigegeben.** Nur eine serverseitige `ObserveInstalledAction`
   erzeugt einen Grant; der Client-Pfad (`wails:installedActionObservation`) bleibt Telemetrie und
@@ -3149,7 +3163,9 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      VM-Dispatch; `detectionConfigFingerprint` kostete damit 7,783 ms pro Heartbeat). Deshalb stehen auf
      **`LPH_NO_VIRTUALIZE`**: clientseitig `detectionConfigFingerprint`, die Ledger-`validateSequence` und
      die sieben Poly1305-Funktionen (`polyBytesToLimbs`, `polyLimbsToBytes16`, `polyClampR`, `polyBlock`,
-     `polyLimbsGE`, `polyLimbsSub`, `poly1305Mac`); serverseitig dieselben sieben Poly1305-Funktionen
+     `polyLimbsGE`, `polyLimbsSub`, `poly1305Mac`) sowie `Trusted.poolNewEntities` (reine Set-Differenz
+     über einen Game-Pool für die Monitor-Pool-Scans; das Urteil über die neuen Entities fällt im
+     virtualisierten Aufrufer); serverseitig dieselben sieben Poly1305-Funktionen
      (der MAC läuft dort pro Heartbeat pro Spieler und ist nicht cachebar). Kriterium für diese Ausnahme:
      **kein Geheimnis und keine Detection-Semantik** (ungeschlüsselter Hash über Policy, die der Server
      ohnehin hält; struktureller Sequenz-/Seal-Walk; RFC-8439-Arithmetik, deren Sicherheit im
@@ -3270,6 +3286,24 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      (`armed-selected-weapon-implication`) ging dafür von 8s auf 12s Fenster; der Test pinnt Fenster >
      (Bestätigungen − 1) × langsamster Takt für jede Regel. Unverändert: die Leerlauf-Takte von
      `freeCam`/`internalCheat` (2s, nur solange die Detection aus ist).
+   - **Leerlauf-Taktungen nach der Admission (Stand 2026-10-03, von Claude; nach Regel Nr. 2
+     autorisiert; nie auf einem FXServer gelaufen).** `legacyLocalGuard` 1,25s → 5s (vor der Admission
+     unverändert 1,25s; die Authority-Fence selbst läuft weiter bei jedem Crossing jedes Workers).
+     `resourceLiveness` schläft bis zum nächsten fälligen Scan (`nextScanAt`, höchstens 5s, mindestens
+     100ms) statt jede Sekunde aufzuwachen; der Scan startet zur selben Zeit wie vorher, vor der Admission
+     bleibt der 1-s-Zyklus. `victim_restore` wartet im Leerlauf 1s statt 250ms. Das Live-State-
+     Ausweichfenster um den Heartbeat leitet sich von `HEARTBEAT_SEND_INTERVAL_MS` ab und gilt nur nach
+     der Admission (vorher fest 1600–2250ms, aus der 2-s-Zeit). Gleichwertige Abkürzungen im selben Zug:
+     `internalCheat` überspringt im Leerlauf (kein Fenster offen, kein Strike, nichts fällig) die
+     Block-Reads, die dort nur zu einem wirkungslosen `IC.clear()` führen konnten; `noClipV1V15` liest
+     `IsPedRagdoll`/`IsPedFalling`/`IsPedClimbing` einmal pro Sample, `noClipLegacy` `IsPedSwimming` und
+     die fünf Bewegungsflags (der Sample läuft synchron, jeder weitere Read gäbe denselben Wert, ein
+     inkonsistenter Hook bekommt dadurch eher weniger Ausweichchancen); `noClipLegacy`s zweites
+     `IsCutscenePlaying` entfällt, weil eine laufende Cutscene vorher schon zurückkehrt. Der
+     Clientloader entfernt erledigte Einträge aus `CL.order`; der Fahrzeug-Pool liest die vier
+     `enabled()`-Werte einmal pro Durchlauf und überspringt Reads abgeschalteter Lanes.
+     **Bewusst nicht gegatet:** `populationPedCreating` bleibt registriert (dynamisches Ab-/Anmelden
+     bräuchte einen Remove-Pfad durch die Handler-Record-Audits; der Handler liest nur ein Feld).
    - **Kleine Ticks statt Teiltakt-Bursts (Owner-Vorgabe 2026-10-02: „durchgehend kleine Checks, bis
      alles durch ist").** Der Integritäts-Watchdog tickt 16× pro Periode (625 ms), der Native-Exec-
      Watchdog 8× (1250 ms); die Tick-Zahl ist `WINDOW_STEPS × Fenster pro Periode`, nie ein Literal.

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 import {
   LEGACY_CONFIG_MATRIX,
   LEGACY_PANEL_V2_DEFAULT_KEYS,
@@ -176,7 +177,9 @@ assert.match(client, /currentSpeed > speedLimit/);
 assert.match(client, /maxSpeed \+ tolerance \/ 3\.6/);
 assert.match(client, /or \(maxSpeed \* 1\.5\)/);
 assert.match(client, /local tooQuick = acceleration > 15\.0/);
-assert.match(client, /Trusted\.IsInstalledTextureAllowed\(texture\)/);
+// The installed-texture authorization was never fed (client observations authorise nothing since
+// 2026-08-14) and is removed; nothing a client resource claims may exempt a menu texture.
+assert.doesNotMatch(client, /IsInstalledTextureAllowed|UpdateInstalledTextureAuthorization|installedAllowedTextures/);
 assert.match(client, /allowedWeaponsAuthority\(\s*'contains', state, candidate\.normalized/);
 assert.match(client, /textureBaselineAuthority\(\s*'contains', suite\.states, texture/);
 assert.doesNotMatch(client, /suite\.states\.allowedWeapons\[|suite\.states\.textureBaseline\[/);
@@ -305,7 +308,7 @@ assert.doesNotMatch(noClipWorkers, /SetEntityCoords/);
 assert.doesNotMatch(noClipWorkers, /print\("detected"\)/);
 assert.doesNotMatch(noClipWorkers, /height-speed-mismatch/);
 const magnetoOwnedStart = client.indexOf("if isPlayerOrScriptVehicle and owner == playerId and not previouslyOwned then");
-const magnetoOwnedEnd = client.indexOf("if enabled('AntiSpawnIsolatedVehicles')", magnetoOwnedStart);
+const magnetoOwnedEnd = client.indexOf("if isolatedOn and firstObservedVehicle", magnetoOwnedStart);
 assert.ok(magnetoOwnedStart >= 0 && magnetoOwnedEnd > magnetoOwnedStart, "missing owned-vehicle Magneto boundary");
 assert.doesNotMatch(client.slice(magnetoOwnedStart, magnetoOwnedEnd), /deleteVehicle\(vehicle\)/);
 // Magneto airborne: one strike per pass (not per pooled vehicle), and a car lying on its roof
@@ -623,8 +626,8 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
 {
   const lane = blockBetween(
     client,
-    "if enabled('AntiSpawnIsolatedVehicles') and firstObservedVehicle",
-    "if enabled('AntiAttachVehicles') then",
+    "if isolatedOn and firstObservedVehicle",
+    "if attachOn then",
   );
   // The original branch needs a non-empty script name to look up, so a vehicle created outside any
   // resource context fell through it entirely.
@@ -673,13 +676,54 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
 // ban its recorded creator instead of a player the entity migrated to.
 {
   const vehicleCheck = client.slice(client.indexOf("-- A vehicle whose owning script is monitor"));
-  assert.match(vehicleCheck.slice(0, 1400), /firstObservedVehicle and enabled\('AntiMonitorInjection'\)\s*and native\('GetEntityScript', nil, vehicle\) == 'monitor'/);
+  assert.match(vehicleCheck.slice(0, 1400), /firstObservedVehicle and monitorOn\s*and native\('GetEntityScript', nil, vehicle\) == 'monitor'/);
+  // The four pool switches are read once per pass (nothing in the pass yields), not per vehicle.
+  assert.match(client, /local magnetoOn, attachOn = enabled\('Magneto'\), enabled\('AntiAttachVehicles'\)\s*local isolatedOn, monitorOn = enabled\('AntiSpawnIsolatedVehicles'\), enabled\('AntiMonitorInjection'\)\s*if magnetoOn or attachOn or isolatedOn or monitorOn then/);
+  const vehiclePass = blockBetween(client, "local magnetoOn, attachOn = enabled('Magneto')", "-- Peds and objects for AntiMonitorInjection.");
+  assert.equal(vehiclePass.split("enabled('").length - 1, 4, "no per-vehicle policy reads inside the pass");
   // txAdmin's own server-side spawns carry monitor on the client too: the client never deletes, the
   // server deletes only after confirming the reporter created the entity.
   assert.doesNotMatch(vehicleCheck.slice(0, 1400), /deleteVehicle|DeleteEntity/, 'the client never deletes a monitor-owned vehicle');
   assert.match(vehicleCheck.slice(0, 1400), /type=2 model=%s netId=%s/);
   const poolScan = client.slice(client.indexOf('-- Peds and objects for AntiMonitorInjection.'));
   assert.match(poolScan.slice(0, 3000), /native\('GetEntityScript', nil, entity\) == 'monitor'/);
+  // The set walk runs outside the VM; it must hand back exactly what the former inline walk built:
+  // the whole pool as a set, and the handles missing from the previous set, in pool order.
+  assert.match(poolScan.slice(0, 3000), /local current, fresh = Trusted\.poolNewEntities\(pool, known\)/);
+  {
+    const helper = blockBetween(client, "Trusted.poolNewEntities = LPH_NO_VIRTUALIZE(function(pool, known)", "\nend)") + "\nend)";
+    const state = lauxlib.luaL_newstate();
+    lualib.luaL_openlibs(state);
+    const source = `
+      local Trusted = {}
+      local function LPH_NO_VIRTUALIZE(fn) return fn end
+      ${helper}
+      math.randomseed(7)
+      for round = 1, 400 do
+        local known = nil
+        if round % 5 ~= 0 then
+          known = {}
+          for _ = 1, math.random(0, 40) do known[math.random(1, 60)] = true end
+        end
+        local pool = {}
+        for index = 1, math.random(0, 50) do pool[index] = math.random(1, 60) end
+        local current, fresh = Trusted.poolNewEntities(pool, known)
+        local expectedCurrent, expectedFresh = {}, {}
+        for index = 1, #pool do
+          local entity = pool[index]
+          expectedCurrent[entity] = true
+          if known ~= nil and known[entity] ~= true then expectedFresh[#expectedFresh + 1] = entity end
+        end
+        for key in pairs(expectedCurrent) do assert(current[key] == true) end
+        for key in pairs(current) do assert(expectedCurrent[key] == true) end
+        assert(#fresh == #expectedFresh)
+        for index = 1, #fresh do assert(fresh[index] == expectedFresh[index]) end
+      end`;
+    assert.equal(lauxlib.luaL_loadstring(state, to_luastring(source)), lua.LUA_OK, to_jsstring(lua.lua_tostring(state, -1) ?? to_luastring("")));
+    const status = lua.lua_pcall(state, 0, 0, 0);
+    assert.equal(status, lua.LUA_OK, status === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(state, -1)));
+    lua.lua_close(state);
+  }
   assert.match(poolScan.slice(0, 3000), /Trusted\.TxAdminWildAttackModels\[model % 4294967296\]/);
   assert.doesNotMatch(poolScan.slice(0, 3000), /deleteVehicle|DeleteEntity/, 'the ped/object scan only reports');
   assert.match(client, /Trusted\.TxAdminWildAttackModels = \{ \[2825402133\] = true, \[2506301981\] = true, \[1682622302\] = true \}/);

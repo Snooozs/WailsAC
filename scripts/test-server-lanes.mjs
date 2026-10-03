@@ -3349,7 +3349,7 @@ assert.match(server, /or healthTelemetryActive\s*or slowNoClipActive/, "the move
 // The client never deletes a monitor-owned vehicle: txAdmin's server-side spawns are attributed to
 // monitor on the client too. Deletion happens only on the server after creator confirmation.
 {
-  const monitorBranch = client.slice(client.indexOf("if firstObservedVehicle and enabled('AntiMonitorInjection')"),
+  const monitorBranch = client.slice(client.indexOf("if firstObservedVehicle and monitorOn"),
     client.indexOf("state.magnetoAirborneStreaks = airborneStreaks"));
   assert.ok(monitorBranch.length > 0, "monitor vehicle branch not found");
   assert.doesNotMatch(monitorBranch, /deleteVehicle|DeleteEntity|DeleteVehicle/, "the client must never delete a monitor-owned vehicle");

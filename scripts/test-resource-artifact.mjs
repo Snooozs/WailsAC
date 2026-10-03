@@ -426,16 +426,20 @@ const builtSharedClientSandbox = {
   PlayerId: () => 4,
   PlayerPedId: () => 44,
   SetVehicleFixed: () => true,
+  GiveWeaponToPed: () => true,
 };
 builtSharedClientSandbox.globalThis = builtSharedClientSandbox;
 nodeVm.runInNewContext(distSharedJs, builtSharedClientSandbox, {
   filename: distSharedJsPath,
   timeout: 5_000,
 });
+// The client only observes natives Wails consumes there (clientObservedNatives); a repair is not
+// one of them, a weapon grant is.
 builtSharedClientSandbox.SetVehicleFixed(55);
+builtSharedClientSandbox.GiveWeaponToPed(44, 453432689);
 assert.deepEqual(builtSharedObservations, [{
-  nativeName: "SetVehicleFixed",
-  detail: 55,
+  nativeName: "GiveWeaponToPed",
+  detail: 453432689,
 }]);
 
 const builtInstallerFixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "wails-built-installer-"));

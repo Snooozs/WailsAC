@@ -6367,7 +6367,6 @@ local trustedSessionState = {
     installedSchedulerTamperBuckets = {},
     installedNetworkObservationTimes = {},
     installedAllowedWeapons = {},
-    installedAllowedTextures = {},
     installedCameras = {},
     installedCameraActionAt = nil,
     nuiFocusOwned = false,
@@ -8616,17 +8615,6 @@ Trusted.installedActionNativeCategories = {
     MumbleSetTalkerProximity = 'voice', NetworkSetTalkerProximity = 'voice',
     MumbleSetAudioOutputDistance = 'voice',
 }
-Trusted.installedIntentNativeKinds = {
-    CreateObject = 3, CreateObjectNoOffset = 3, CreateVehicle = 2, CreateVehicleServerSetter = 2,
-    CreatePed = 1, CreatePedInsideVehicle = 1, ClonePed = 1, ClonePedEx = 1,
-    StartNetworkedParticleFxLoopedOnEntity = 'particle',
-    StartNetworkedParticleFxLoopedOnEntityBone = 'particle',
-    StartNetworkedParticleFxNonLoopedAtCoord = 'particle',
-    StartNetworkedParticleFxNonLoopedOnEntity = 'particle',
-    StartNetworkedParticleFxNonLoopedOnEntityBone = 'particle',
-    StartNetworkedParticleFxNonLoopedOnPedBone = 'particle',
-    AddExplosion = 'explosion', AddOwnedExplosion = 'explosion',
-}
 Trusted.HasActionGrant = function(action, expectedNativeName, expectedDetail)
     if Trusted.type(action) ~= 'string' or Trusted.allowedActionGrants[action] ~= true then return false end
     local grant = trustedSessionState.actionGrants[action]
@@ -8800,53 +8788,6 @@ Trusted.IsInstalledWeaponAllowed = function(weaponHash)
     return false
 end
 
-Trusted.UpdateInstalledTextureAuthorization = function(nativeName, detail, resource)
-    if Trusted.type(resource) ~= 'string' or resource == ''
-        or nativeName ~= 'RequestStreamedTextureDict' and nativeName ~= 'DrawSprite'
-            and nativeName ~= 'CreateRuntimeTxd'
-    then
-        return false
-    end
-    if Trusted.type(detail) ~= 'string' or #detail < 1 or #detail > 96
-        or Trusted.string.find(detail, '[%z\r\n]') ~= nil
-    then
-        return false
-    end
-    local texture = Trusted.string.lower(detail)
-    local owners = trustedSessionState.installedAllowedTextures[texture]
-    if Trusted.type(owners) ~= 'table' then
-        owners = {}
-        trustedSessionState.installedAllowedTextures[texture] = owners
-    end
-    owners[resource] = true
-    return true
-end
-
-Trusted.IsInstalledTextureAllowed = function(texture)
-    if Trusted.type(texture) ~= 'string' or texture == '' then return false end
-    local normalized = Trusted.string.lower(texture)
-    local owners = trustedSessionState.installedAllowedTextures[normalized]
-    if Trusted.type(owners) ~= 'table' then return false end
-    for resource in Trusted.pairs(owners) do
-        local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, resource)
-        local markerOk, marker = Trusted.pcall(
-            protectedDynamicFunctions.GetResourceMetadata,
-            resource,
-            'wails_shared_integration',
-            0
-        )
-        if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting'
-            or not markerOk or marker ~= '6'
-        then
-            owners[resource] = nil
-        else
-            return true
-        end
-    end
-    trustedSessionState.installedAllowedTextures[normalized] = nil
-    return false
-end
-
 internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.installedWeaponUpdate)
 internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.installedWeaponUpdate, function(
     token,
@@ -8890,6 +8831,19 @@ end)
 -- txAdmin "wild attack" animals (FiveM list in monitor's cl_trollactions.lua), the one entity
 -- monitor legitimately creates client-side. Unsigned joaat of a_c_chimp, a_c_rottweiler, a_c_coyote.
 Trusted.TxAdminWildAttackModels = { [2825402133] = true, [2506301981] = true, [1682622302] = true }
+-- AntiMonitorInjection's pool walk: the pool as a set, plus the entities missing from the previous
+-- pass's set (none while that is nil). Runs over up to 4096 ped and object handles every legacyMain
+-- pass, and is pure table work with no secret and no verdict - each new entity is judged by the
+-- virtualized caller - so it sits outside the VM like the other structural walks.
+Trusted.poolNewEntities = LPH_NO_VIRTUALIZE(function(pool, known)
+    local current, fresh = {}, {}
+    for index = 1, #pool do
+        local entity = pool[index]
+        current[entity] = true
+        if known ~= nil and known[entity] ~= true then fresh[#fresh + 1] = entity end
+    end
+    return current, fresh
+end)
 Trusted.registerInstalledActionExport = function(name, fn)
     return internalAddEventHandler('__cfx_export_Wails_' .. name, function(setCallback)
         Trusted.pcall(setCallback, fn)
@@ -9053,6 +9007,18 @@ if Trusted.registerInstalledActionExport then
         CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
         DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
     }
+    -- The client observations the server acts on (wails:installedActionObservation): the movement,
+    -- sprint, model, weapon-handover and health-refill witnesses. It drops every other one, after
+    -- spending a slot of the player's 'installed' bucket on it, so those are not sent: a busy HUD or
+    -- vehicle script can no longer crowd a witness out of that bucket. shared.lua/shared.js do not
+    -- hook the others on the client at all.
+    Trusted.ServerConsumedObservationNatives = {
+        SetEntityCoords = true, SetEntityCoordsNoOffset = true, SetPedCoordsKeepVehicle = true,
+        SetPedIntoVehicle = true, TaskWarpPedIntoVehicle = true, StartPlayerTeleport = true,
+        SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
+        SetPlayerModel = true, GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,
+        SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true, NetworkResurrectLocalPlayer = true,
+    }
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail, unmanaged)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         local action = Trusted.type(nativeName) == 'string'
@@ -9100,6 +9066,11 @@ if Trusted.registerInstalledActionExport then
             trustedSessionState.installedCameraActionAt = now
             Trusted.TrackInstalledCamera(invokingResource, nativeName, detail)
         end
+        -- Camera attribution (tracked above) excuses only that camera from the freecam checks and
+        -- the exact resource:type FreeCamWhitelist. It never creates a generic action grant.
+        -- All other observations remain diagnostics, not weapon/texture/entity authorization, and
+        -- only the ones the server turns into a witness travel there.
+        if Trusted.ServerConsumedObservationNatives[nativeName] ~= true then return true end
         local bucket = trustedSessionState.installedActionBuckets[invokingResource]
         if not bucket or (now - bucket.startedAt) % 4294967296 > 10000 then
             bucket = { startedAt = now, count = 0 }
@@ -9107,43 +9078,23 @@ if Trusted.registerInstalledActionExport then
         end
         bucket.count = bucket.count + 1
         if bucket.count > 80 then return false end
-        -- Camera attribution (tracked above) excuses only that camera from the freecam checks and
-        -- the exact resource:type FreeCamWhitelist. It never creates a generic action grant.
-        -- All other observations remain diagnostics, not weapon/texture/entity authorization.
-        local intentKind = Trusted.installedIntentNativeKinds[nativeName]
-        if intentKind ~= nil then
-            local normalizedDetail = Trusted.NormalizeInstalledIntentValue(detail)
-            if normalizedDetail == nil then return false end
+        local observationKey = action .. '\0' .. nativeName
+        local lastSentAt = trustedSessionState.installedNetworkObservationTimes[observationKey]
+        local mustSynchronizeState = Trusted.InstalledPersistentObservationNatives[nativeName] == true
+        if mustSynchronizeState or not lastSentAt
+            or (now - lastSentAt) % 4294967296 >= 500
+        then
+            trustedSessionState.installedNetworkObservationTimes[observationKey] = now
             if sessionToken and transportSessionId and transportEpoch then
                 internalTriggerServerEvent(
                     'wails:installedActionObservation',
                     invokingResource,
                     nativeName,
-                    normalizedDetail,
+                    detail,
                     sessionToken,
                     transportSessionId,
                     transportEpoch
                 )
-            end
-        elseif action ~= 'entity' then
-            local observationKey = action .. '\0' .. nativeName
-            local lastSentAt = trustedSessionState.installedNetworkObservationTimes[observationKey]
-            local mustSynchronizeState = Trusted.InstalledPersistentObservationNatives[nativeName] == true
-            if mustSynchronizeState or not lastSentAt
-                or (now - lastSentAt) % 4294967296 >= 500
-            then
-                trustedSessionState.installedNetworkObservationTimes[observationKey] = now
-                if sessionToken and transportSessionId and transportEpoch then
-                        internalTriggerServerEvent(
-                        'wails:installedActionObservation',
-                        invokingResource,
-                        nativeName,
-                        detail,
-                        sessionToken,
-                        transportSessionId,
-                        transportEpoch
-                    )
-                end
             end
         end
         return true
@@ -9202,12 +9153,6 @@ internalAddEventHandler('onClientResourceStop', function(stoppedResource)
         if Trusted.type(owners) == 'table' then owners[stoppedResource] = nil end
         if Trusted.type(owners) ~= 'table' or Trusted.next(owners) == nil then
             trustedSessionState.installedAllowedWeapons[weaponHash] = nil
-        end
-    end
-    for texture, owners in Trusted.pairs(trustedSessionState.installedAllowedTextures) do
-        if Trusted.type(owners) == 'table' then owners[stoppedResource] = nil end
-        if Trusted.type(owners) ~= 'table' or Trusted.next(owners) == nil then
-            trustedSessionState.installedAllowedTextures[texture] = nil
         end
     end
 end)
@@ -9379,7 +9324,6 @@ internalAddEventHandler('wails:init', function(
         trustedSessionState.installedSchedulerTamperBuckets = {}
         trustedSessionState.installedNetworkObservationTimes = {}
         trustedSessionState.installedAllowedWeapons = {}
-        trustedSessionState.installedAllowedTextures = {}
         trustedSessionState.expectedResources = {}
         trustedSessionState.resourceHeartbeats = {}
         trustedSessionState.resourceCatalogReady = false
@@ -9476,14 +9420,20 @@ threadRuntime.create(function()
         -- Trusted.threadPrint('liveState') -- DEBUG-THREADPRINT
         if sessionToken then
             -- This snapshot is display-only. Keep it away from the heartbeat's current and next
-            -- work window so two periodic jobs do not land in one resmon frame.
+            -- work window so two periodic jobs do not land in one resmon frame. The next window is
+            -- one send interval after the last heartbeat (admitted cadence; before admission the
+            -- heartbeat runs every second and only the first rule applies). It used to be a fixed
+            -- 1600-2250ms, from when that interval was 2s.
             local heartbeatCompletedAt = Trusted.lastHeartbeatCompletedAt
             if Trusted.type(heartbeatCompletedAt) == 'number' and heartbeatCompletedAt > 0 then
                 local sinceHeartbeat = (readClientTimer() - heartbeatCompletedAt) % 4294967296
                 if sinceHeartbeat < 250 then
                     Trusted.Citizen.Wait(250 - sinceHeartbeat)
-                elseif sinceHeartbeat >= 1600 and sinceHeartbeat < 2250 then
-                    Trusted.Citizen.Wait(2250 - sinceHeartbeat)
+                elseif trustedSessionState.sessionAdmittedAt ~= 0
+                    and sinceHeartbeat >= HEARTBEAT_SEND_INTERVAL_MS - 400
+                    and sinceHeartbeat < HEARTBEAT_SEND_INTERVAL_MS + 250
+                then
+                    Trusted.Citizen.Wait(HEARTBEAT_SEND_INTERVAL_MS + 250 - sinceHeartbeat)
                 end
             end
             local profileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
@@ -9543,6 +9493,8 @@ threadRuntime.create(function()
                     cutscene = cutsceneOk and (cutscene == true or cutscene == 1),
                     playerSwitch = switchOk and (playerSwitch == true or playerSwitch == 1),
                 }
+                -- Read once in the block below and reused for state.vehicle (same tick, same values).
+                local inVehicleOk, inVehicle, handleOk, handle = false, nil, false, nil
                 do
                     local spectatorOk, spectator = Trusted.pcall(protectedDynamicFunctions.NetworkIsInSpectatorMode)
                     state.skip.spectator = spectatorOk and (spectator == true or spectator == 1)
@@ -9550,12 +9502,12 @@ threadRuntime.create(function()
                     local deadOk, dead = Trusted.pcall(protectedDynamicFunctions.IsEntityDead, ped)
                     state.skip.dead = (dyingOk and (dying == true or dying == 1))
                         or (deadOk and (dead == true or dead == 1))
-                    local inVehicleOk, inVehicle = Trusted.pcall(protectedDynamicFunctions.IsPedInAnyVehicle, ped, false)
+                    inVehicleOk, inVehicle = Trusted.pcall(protectedDynamicFunctions.IsPedInAnyVehicle, ped, false)
                     local vehicleClaim = inVehicleOk and (inVehicle == true or inVehicle == 1)
                     if vehicleClaim then
                         -- A local vehicle (dealership preview) does not exist server-side, so the
                         -- server legitimately sees the player on foot. Never claim one.
-                        local handleOk, handle = Trusted.pcall(protectedDynamicFunctions.GetVehiclePedIsIn, ped, false)
+                        handleOk, handle = Trusted.pcall(protectedDynamicFunctions.GetVehiclePedIsIn, ped, false)
                         if handleOk and Trusted.type(handle) == 'number' and handle ~= 0 then
                             local networkedOk, networked = Trusted.pcall(protectedDynamicFunctions.NetworkGetEntityIsNetworked, handle)
                             vehicleClaim = networkedOk and (networked == true or networked == 1)
@@ -9591,8 +9543,9 @@ threadRuntime.create(function()
                     state.devLogs = {}
                     for index = 1, queuedDevLogCount do state.devLogs[index] = pendingLiveStateDevLogs[index] end
                 end
-                if protectedDynamicFunctions.IsPedInAnyVehicle(ped, false) then
-                    local vehicle = protectedDynamicFunctions.GetVehiclePedIsIn(ped, false)
+                if inVehicleOk and inVehicle then
+                    local vehicle = handle
+                    if not handleOk then vehicle = protectedDynamicFunctions.GetVehiclePedIsIn(ped, false) end
                     if vehicle and vehicle ~= 0 then
                         state.vehicle = {
                             model = Trusted.tostring(protectedDynamicFunctions.GetEntityModel(vehicle)),
@@ -10723,7 +10676,9 @@ do
                     privatePinnedNative('SetEntityHealth')(ped, health)
                 end
             end
-            Trusted.Citizen.Wait(250)
+            -- Idles for the whole session; the server's two restore passes are 3.5s apart, so a
+            -- second of latency on a cosmetic health restore costs nothing.
+            Trusted.Citizen.Wait(1000)
         end
     end)
 end
@@ -10785,7 +10740,8 @@ do
     end
     threadRuntime.create(function()
         while true do
-            local ped = S.read('PlayerPedId', 0)
+            -- Read only when used: with nothing pending and nothing flagged the loop just idles.
+            local ped = (S.pending or S.count > 0) and S.read('PlayerPedId', 0) or 0
             if S.pending then
                 S.pending = false
                 S.flag(S.read('GetVehiclePedIsIn', 0, ped, false))
@@ -11281,7 +11237,7 @@ do
 
     threadRuntime.create(function()
         while true do
-            local active = false
+            local active, settled = false, false
             -- Safety net for a head entry that went stale (resource stopped) while others wait.
             CL.advance()
             local now = readClientTimer()
@@ -11290,6 +11246,16 @@ do
                 local resource, state = entry.resource, entry.state
                 -- A stopped or restarted resource leaves a stale entry behind; skip it.
                 local phase = CL.resources[resource] == state and state.phase or 'stale'
+                -- Neither this loop nor CL.advance does anything with these again: a confirmed (or
+                -- given-up) success, and a stale entry that is terminal or already logged. A failed
+                -- live entry stays, it stops CL.advance's chain.
+                if phase == 'finished' and (state.confirmed or state.successSends >= 30)
+                    or phase == 'stale' and (entry.reported or state.phase == 'finished'
+                        or state.phase == 'failed')
+                then
+                    entry.settled = true
+                    settled = true
+                end
                 if phase == 'requesting' then
                     active = true
                     if now - state.lastProgressAt >= CL.timeoutMs then
@@ -11327,6 +11293,16 @@ do
                         CL.send(CL.successEvent, resource, state.token)
                     end
                 end
+            end
+            -- Without this every managed resource stayed in both walks twice a second for the rest
+            -- of the session. Rebuilt only when something settled, so a quiet pass allocates nothing.
+            if settled then
+                local kept = {}
+                for index = 1, #CL.order do
+                    local entry = CL.order[index]
+                    if not entry.settled then kept[#kept + 1] = entry end
+                end
+                CL.order = kept
             end
             Trusted.Citizen.Wait(active and 100 or 1000)
         end
@@ -14157,7 +14133,9 @@ end)
     -- execution-context check.
     threadRuntime.create(function()
         while true do
-            waitForGameplayDetection('legacyLocalGuard', 1250)
+            waitForGameplayDetection(
+                'legacyLocalGuard', trustedSessionState.sessionAdmittedAt == 0 and 1250 or 5000
+            )
             if not verifySecurityCoroutineContext('legacy-local-guard')
                 or not clearCurrentDebugHook('legacy-local-guard')
             then
@@ -14299,7 +14277,18 @@ end)
         local HEARTBEAT_ROTATION = 3
         local heartbeatPhase = 0
         while true do
-            waitForGameplayDetection('resourceLiveness', 1000)
+            -- After admission the worker sleeps until the next scan is due (at most 5s, at least
+            -- 100ms) instead of waking every second to find it is not; the scan still starts at
+            -- nextScanAt. Before admission it keeps the 1s cycle the admission pulse waits on.
+            local scanWaitMs = 1000
+            if trustedSessionState.sessionAdmittedAt ~= 0 and trustedSessionState.resourceCatalogReady
+                and nextScanAt ~= 0
+            then
+                local untilScan = (nextScanAt - native('GetGameTimer', 0)) % 4294967296
+                scanWaitMs = untilScan < 2147483648
+                    and Trusted.math.max(100, Trusted.math.min(5000, untilScan)) or 100
+            end
+            waitForGameplayDetection('resourceLiveness', scanWaitMs)
             local now = native('GetGameTimer', 0)
             local graceRemaining = 0
             local untilNextScan = (nextScanAt - now) % 4294967296
@@ -14503,10 +14492,9 @@ end)
         end
 
         if eventName == 'CEventNetworkEntityDamage' then
-            local antiKill = enabled('AntiKill')
-            local aimlessHits = enabled('AntiAimlessHits')
-            local wallHits = enabled('AntiWallHits')
-            if not (antiKill or aimlessHits or wallHits) or Trusted.type(eventData) ~= 'table' then return end
+            -- Fires for every damage event the client sees, nearly all between other entities: rule
+            -- those out on the attacker before the three policy reads, not after.
+            if Trusted.type(eventData) ~= 'table' then return end
             local ped = native('PlayerPedId', 0)
             local victim, attacker, weaponHash = eventData[1], eventData[2], eventData[7]
             if ped == 0 or attacker ~= ped or victim == ped
@@ -14514,6 +14502,10 @@ end)
             then
                 return
             end
+            local antiKill = enabled('AntiKill')
+            local aimlessHits = enabled('AntiAimlessHits')
+            local wallHits = enabled('AntiWallHits')
+            if not (antiKill or aimlessHits or wallHits) then return end
             if native('DoesEntityExist', false, victim) ~= true
                 or native('IsPedAPlayer', false, victim) ~= true
             then
@@ -17603,9 +17595,11 @@ end)
                         state.vehicleHeightFreezeZ = nil
                     end
 
-                    if enabled('Magneto') or enabled('AntiAttachVehicles')
-                        or enabled('AntiSpawnIsolatedVehicles') or enabled('AntiMonitorInjection')
-                    then
+                    -- Read once per pass instead of per pooled vehicle: nothing in this block yields,
+                    -- so a policy change cannot land between two vehicles of one pass.
+                    local magnetoOn, attachOn = enabled('Magneto'), enabled('AntiAttachVehicles')
+                    local isolatedOn, monitorOn = enabled('AntiSpawnIsolatedVehicles'), enabled('AntiMonitorInjection')
+                    if magnetoOn or attachOn or isolatedOn or monitorOn then
                         local vehicles = native('GetGamePool', {}, 'CVehicle')
                         if Trusted.type(vehicles) == 'table' then
                             local currentVehicles = {}
@@ -17613,19 +17607,23 @@ end)
                             local magnetoHeld = false
                             for _, vehicle in Trusted.ipairs(vehicles) do
                                 currentVehicles[vehicle] = true
-                                if enabled('Magneto') and native('GetEntityAttachedTo', 0, vehicle) == ped then
+                                if magnetoOn and native('GetEntityAttachedTo', 0, vehicle) == ped then
                                     confirm(
                                         'Magneto', 'magneto', 3, 6000,
                                         'Vehicles stayed attached to the local player ped', 'entity'
                                     )
                                 end
-                                local owner = native('NetworkGetEntityOwner', -1, vehicle)
+                                -- Owner and previous ownership feed Magneto, the attach tracking and
+                                -- the isolated-spawn check only; monitor attribution needs neither.
+                                local owner = (magnetoOn or attachOn or isolatedOn)
+                                    and native('NetworkGetEntityOwner', -1, vehicle) or -1
                                 local populationType = 0
-                                if enabled('AntiAttachVehicles') or enabled('AntiSpawnIsolatedVehicles') then
+                                if attachOn or isolatedOn then
                                     populationType = native('GetEntityPopulationType', 0, vehicle)
                                 end
                                 local isPlayerOrScriptVehicle = populationType == 6 or populationType == 7
-                                local previouslyOwned = native('IsVehiclePreviouslyOwnedByPlayer', true, vehicle)
+                                local previouslyOwned = (magnetoOn or attachOn)
+                                    and native('IsVehiclePreviouslyOwnedByPlayer', true, vehicle)
 
                                 -- Second Magneto signature: an NPC-origin vehicle the local client
                                 -- currently network-owns, held airborne (the "vehicle magnet" hook
@@ -17636,7 +17634,7 @@ end)
                                 -- samples marks this pass: a jump or a fall lands within a sample,
                                 -- a magnet holds it up. Fail-safe defaults on every native keep a
                                 -- failed read from ever looking like evidence.
-                                if enabled('Magneto') and owner == playerId and not previouslyOwned then
+                                if magnetoOn and owner == playerId and not previouslyOwned then
                                     local inAir = native('IsEntityInAir', false, vehicle)
                                     local onAllWheels = native('IsVehicleOnAllWheels', true, vehicle)
                                     local heightAboveGround = native('GetEntityHeightAboveGround', 0.0, vehicle)
@@ -17648,13 +17646,13 @@ end)
                                 end
 
                                 if isPlayerOrScriptVehicle and owner == playerId and not previouslyOwned then
-                                    if enabled('AntiAttachVehicles') then
+                                    if attachOn then
                                         state.ownedVehicles[vehicle] = detectionNow
                                     end
                                 end
                                 local firstObservedVehicle = state.vehiclePoolBaselineReady
                                     and state.knownVehicles[vehicle] ~= true
-                                if enabled('AntiSpawnIsolatedVehicles') and firstObservedVehicle
+                                if isolatedOn and firstObservedVehicle
                                     and owner == playerId
                                 then
                                     local script = native('GetEntityScript', nil, vehicle)
@@ -17759,7 +17757,7 @@ end)
                                 -- cannot tell them apart and never deletes: the server decides, and
                                 -- deletes and bans only when the reporter itself created the entity
                                 -- client-side. A txAdmin spawn has no client creator on record.
-                                if firstObservedVehicle and enabled('AntiMonitorInjection')
+                                if firstObservedVehicle and monitorOn
                                     and native('GetEntityScript', nil, vehicle) == 'monitor'
                                 then
                                     local model = native('GetEntityModel', 0, vehicle)
@@ -17782,7 +17780,7 @@ end)
                                     'Locally-owned NPC vehicle stayed airborne', 'entity'
                                 )
                             end
-                            if enabled('AntiAttachVehicles') then
+                            if attachOn then
                                 for vehicle, firstOwnedAt in Trusted.pairs(state.ownedVehicles) do
                                     local stillExists = native('DoesEntityExist', false, vehicle)
                                     if not stillExists
@@ -17808,30 +17806,24 @@ end)
                             else
                                 state.ownedVehicles = {}
                             end
-                            for vehicle in Trusted.next, state.knownVehicles do
-                                if not currentVehicles[vehicle] then
-                                    state.knownVehicles[vehicle] = nil
-                                end
-                            end
-                            for vehicle in Trusted.next, currentVehicles do state.knownVehicles[vehicle] = true end
+                            -- Same set the former drop-vanished/add-current walks left behind: only
+                            -- this field ever holds it, so the table itself can take its place.
+                            state.knownVehicles = currentVehicles
                             state.vehiclePoolBaselineReady = true
                         end
                         -- Peds and objects for AntiMonitorInjection. txAdmin's only client-side
                         -- creation on FiveM is the "wild attack" animal, created on the target's
                         -- own client; those three models are skipped.
-                        if enabled('AntiMonitorInjection') then
+                        if monitorOn then
                             for poolIndex = 1, 2 do
                                 local entityType = poolIndex == 1 and 1 or 3
                                 local pool = native('GetGamePool', {}, poolIndex == 1 and 'CPed' or 'CObject')
                                 local known = poolIndex == 1 and state.monitorKnownPeds or state.monitorKnownObjects
                                 if Trusted.type(pool) == 'table' and #pool <= 4096 then
-                                    local current = {}
-                                    for index = 1, #pool do
-                                        local entity = pool[index]
-                                        current[entity] = true
-                                        if known ~= nil and known[entity] ~= true
-                                            and native('GetEntityScript', nil, entity) == 'monitor'
-                                        then
+                                    local current, fresh = Trusted.poolNewEntities(pool, known)
+                                    for index = 1, #fresh do
+                                        local entity = fresh[index]
+                                        if native('GetEntityScript', nil, entity) == 'monitor' then
                                             local model = native('GetEntityModel', 0, entity)
                                             if Trusted.type(model) == 'number'
                                                 and not (entityType == 1 and Trusted.TxAdminWildAttackModels[model % 4294967296])
@@ -18182,6 +18174,24 @@ end)
             return found
         end
 
+        -- The shared skips. Pure reads within one sample, so where in the sample they are read does
+        -- not change their answer.
+        function FC.skipped(now, ped, scriptCam, renderingCam, settling)
+            return settling
+                or FC.elapsed(now, trustedSessionState.installedCameraActionAt) < FC.resourceGraceMs
+                or native('IsPedDeadOrDying', true, ped, true) or native('IsEntityDead', true, ped)
+                or native('NetworkIsInSpectatorMode', true) or native('IsPlayerSwitchInProgress', true)
+                or native('IsCutscenePlaying', true)
+                or (native('IsNuiFocused', true) and not trustedSessionState.nuiFocusOwned)
+                or native('IsScreenFadedOut', true) or native('IsScreenFadingOut', true)
+                or native('IsScreenFadingIn', true)
+                or native('IsCinematicCamRendering', true) or native('IsCinematicIdleCamRendering', true)
+                or native('IsGameplayHintActive', true)
+                or scriptCam and (trustedSessionState.installedCameras[renderingCam] ~= nil
+                    or Trusted.IsWhitelistedFreeCamera(renderingCam)
+                    or native('IsCamInterpolating', true, renderingCam))
+        end
+
         function FC.sample()
             local now = native('GetGameTimer', 0)
             local ped = native('PlayerPedId', 0)
@@ -18199,21 +18209,9 @@ end)
             -- Read before this sample refreshes it: the gameplay camera settles after a script camera.
             local settling = not scriptCam and FC.elapsed(now, FC.lastScriptCamAt) < FC.scriptCamSettleMs
             if scriptCam then FC.lastScriptCamAt = now end
-
-            if settling
-                or FC.elapsed(now, trustedSessionState.installedCameraActionAt) < FC.resourceGraceMs
-                or native('IsPedDeadOrDying', true, ped, true) or native('IsEntityDead', true, ped)
-                or native('NetworkIsInSpectatorMode', true) or native('IsPlayerSwitchInProgress', true)
-                or native('IsCutscenePlaying', true)
-                or (native('IsNuiFocused', true) and not trustedSessionState.nuiFocusOwned)
-                or native('IsScreenFadedOut', true) or native('IsScreenFadingOut', true)
-                or native('IsScreenFadingIn', true)
-                or native('IsCinematicCamRendering', true) or native('IsCinematicIdleCamRendering', true)
-                or native('IsGameplayHintActive', true)
-                or scriptCam and (trustedSessionState.installedCameras[renderingCam] ~= nil
-                    or Trusted.IsWhitelistedFreeCamera(renderingCam)
-                    or native('IsCamInterpolating', true, renderingCam))
-            then
+            -- A script camera keeps the skips first: attributionComplete below refreshes the
+            -- instrumentation cache, and that must only happen on samples that get past them.
+            if scriptCam and FC.skipped(now, ped, scriptCam, renderingCam, settling) then
                 return FC.clear()
             end
 
@@ -18253,13 +18251,6 @@ end)
                         scriptCam and 'script camera' or 'gameplay camera')
                 end
             end
-            if inputHit then
-                confirm('AntiFreeCamInput', 'freecam-input', FC.samples, FC.windowMs,
-                    'Camera moved with the movement keys while the player stood still (' .. inputDetail .. ')',
-                    'camera')
-            else
-                resetStrike('freecam-input')
-            end
 
             -- Look-away: the orbiting gameplay camera always has its ped (or the vehicle it drives)
             -- in front of it. First person, the aim scope and turret or passenger seats are skipped.
@@ -18291,6 +18282,19 @@ end)
                             scriptCam and 'script camera' or 'gameplay camera')
                     end
                 end
+            end
+
+            -- On the gameplay camera the skips decide only for a sample that would count: one without
+            -- a hit resets both series either way, so the dozen skip reads wait behind a hit.
+            if not scriptCam and (inputHit or lookHit) and FC.skipped(now, ped, scriptCam, renderingCam, settling) then
+                return FC.clear()
+            end
+            if inputHit then
+                confirm('AntiFreeCamInput', 'freecam-input', FC.samples, FC.windowMs,
+                    'Camera moved with the movement keys while the player stood still (' .. inputDetail .. ')',
+                    'camera')
+            else
+                resetStrike('freecam-input')
             end
             if lookHit then
                 confirm('AntiFreeCamLookAway', 'freecam-look-away', FC.samples, FC.windowMs,
@@ -18565,11 +18569,19 @@ end)
             local v1 = enabled('AntiInternalCheatV1')
             local v3 = enabled('AntiInternalCheatV3')
             local v4 = enabled('AntiInternalCheatV4')
-            local blocked = IC.blocked(now, ped)
             if IC.nextOpenAt == nil then
                 IC.nextOpenAt = now + Trusted.math.random(IC.restMinMs, IC.restMaxMs)
                 IC.nextProbeAt = now + Trusted.math.random(IC.probeMinMs, IC.probeMaxMs)
             end
+            -- Idle with no window due and no strike to clear: the block reads below could only
+            -- lead to IC.clear(), which is then a no-op, so they are skipped.
+            if not IC.owned and not IC.hot
+                and not (v4 and IC.reached(now, IC.nextProbeAt))
+                and not ((v1 or v3) and IC.reached(now, IC.nextOpenAt))
+            then
+                return
+            end
+            local blocked = IC.blocked(now, ped)
             if IC.owned then
                 local age = IC.elapsed(now, IC.openedAt)
                 local probing = IC.mode == 'probe'
@@ -18711,7 +18723,6 @@ end)
                             textureAllowed = true
                         end
                         if not textureAllowed
-                            and not Trusted.IsInstalledTextureAllowed(texture)
                             and native('HasStreamedTextureDictLoaded', false, texture)
                         then
                             confirm(
@@ -18936,7 +18947,10 @@ threadRuntime.create(function()
                 end
                 if not state.safeCoords then state.safeCoords = coords end
 
-                if privatePinnedNative('IsPedRagdoll')(ped) then
+                -- Read once per sample: the sample runs synchronously, so every later read of the
+                -- same native in it returns the same value.
+                local ragdoll = privatePinnedNative('IsPedRagdoll')(ped)
+                if ragdoll then
                     if state.ragdollSince == nil then
                         state.ragdollSince = now
                         state.externalRagdoll = externalBodyNear(ped, coords, state.lastCoords)
@@ -18963,7 +18977,9 @@ threadRuntime.create(function()
                     return
                 end
 
-                if privatePinnedNative('IsPedClimbing')(ped)
+                local falling = privatePinnedNative('IsPedFalling')(ped)
+                local climbing = privatePinnedNative('IsPedClimbing')(ped)
+                if climbing
                     and not privatePinnedNative('IsPlayerClimbing')(playerId)
                     and privatePinnedNative('GetEntityCollisionDisabled')(ped)
                 then
@@ -18980,8 +18996,7 @@ threadRuntime.create(function()
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V2)')
                 end
 
-                if privatePinnedNative('IsPedRagdoll')(ped) and privatePinnedNative('GetEntityCollisionDisabled')(ped)
-                    and privatePinnedNative('IsPedFalling')(ped)
+                if ragdoll and falling and privatePinnedNative('GetEntityCollisionDisabled')(ped)
                     and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V4)')
@@ -19000,21 +19015,20 @@ threadRuntime.create(function()
                 -- No coverage is lost: noClipLegacy runs off the same NoClip switch and makes the
                 -- identical comparison as its `fall-bypass` strike, with two guards V6 never had -
                 -- a ragdoll exclusion and a confirmation series instead of a single sample.
-                if privatePinnedNative('IsPedFalling')(ped) and privatePinnedNative('IsPedRagdoll')(ped)
+                if falling and ragdoll
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and not privatePinnedNative('CanPedRagdoll')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V7)')
                 end
-                if privatePinnedNative('IsPedRagdoll')(ped) and privatePinnedNative('IsPedFalling')(ped)
+                if ragdoll and falling
                     and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and not privatePinnedNative('IsPedGettingUp')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V8)')
                 end
-                if privatePinnedNative('IsPedFalling')(ped) and privatePinnedNative('IsPedOnFoot')(ped)
+                if falling and not ragdoll and privatePinnedNative('IsPedOnFoot')(ped)
                     and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
-                    and not privatePinnedNative('IsPedRagdoll')(ped)
                     and Trusted.math.abs(vel.z) < 0.02 and Trusted.math.abs(vel.y) < 0.02
                     and Trusted.math.abs(vel.x) < 0.02
                 then
@@ -19033,8 +19047,8 @@ threadRuntime.create(function()
                 -- near this worker's own ~1s poll silently never completes when a tick runs long.
                 -- A ragdoll another ped or a vehicle started never gets here: its onset arms the
                 -- settle window above (externalBodyNear).
-                if (privatePinnedNative('IsPedRunning')(ped) or privatePinnedNative('IsPedWalking')(ped))
-                    and privatePinnedNative('IsPedFalling')(ped) and privatePinnedNative('IsPedRagdoll')(ped)
+                if falling and ragdoll
+                    and (privatePinnedNative('IsPedRunning')(ped) or privatePinnedNative('IsPedWalking')(ped))
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and privatePinnedNative('CanPedRagdoll')(ped)
                 then
@@ -19046,19 +19060,17 @@ threadRuntime.create(function()
                 else
                     state.ragdollMotionRun = 0
                 end
-                if not privatePinnedNative('IsEntityInAir')(ped) and privatePinnedNative('IsPedFalling')(ped)
+                if falling and not ragdoll and not privatePinnedNative('IsEntityInAir')(ped)
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
-                    and not privatePinnedNative('IsPedRagdoll')(ped)
                     and not privatePinnedNative('IsPedGettingUp')(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V11)')
                 end
 
-                local universalAnomaly = height > 5 and privatePinnedNative('IsPedOnFoot')(ped)
+                local universalAnomaly = height > 5 and not falling and not ragdoll
+                    and privatePinnedNative('IsPedOnFoot')(ped)
                     and not privatePinnedNative('IsEntityInWater')(ped)
                     and not privatePinnedNative('IsPedJumping')(ped)
-                    and not privatePinnedNative('IsPedFalling')(ped)
-                    and not privatePinnedNative('IsPedRagdoll')(ped)
                     and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and (privatePinnedNative('IsPedWalking')(ped) or privatePinnedNative('IsPedRunning')(ped))
                 if universalAnomaly then
@@ -19076,10 +19088,9 @@ threadRuntime.create(function()
                     state.safeCoords = coords
                 end
 
-                local legitimate = privatePinnedNative('IsPedClimbing')(ped)
+                local legitimate = climbing or falling or ragdoll
                     or privatePinnedNative('IsPlayerClimbing')(playerId)
                     or privatePinnedNative('IsPedVaulting')(ped) or privatePinnedNative('IsPedJumping')(ped)
-                    or privatePinnedNative('IsPedFalling')(ped) or privatePinnedNative('IsPedRagdoll')(ped)
                     or privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     or privatePinnedNative('IsPedSwimming')(ped) or privatePinnedNative('IsPedGettingUp')(ped)
                 -- V15 asks whether a collision-disabled ped is moving under its own power. That is
@@ -19232,14 +19243,11 @@ end, 'noClipV1V15')
         legacyNc.heightFreezeZ = nil
     end
 
-    local function legitimateLegacyMovement(ped)
-        return legacyNcNative('IsPedJumping', false, ped)
-            or legacyNcNative('IsPedFalling', false, ped)
-            or legacyNcNative('IsPedRagdoll', false, ped)
-            or legacyNcNative('IsPedRunningRagdollTask', false, ped)
-            or legacyNcNative('IsPedClimbing', false, ped)
+    local function legitimateLegacyMovement(ped, jumping, falling, ragdoll, runningRagdoll, climbing, swimming)
+        -- The first five states and swimming are passed in as already read by the same sample.
+        return jumping or falling or ragdoll or runningRagdoll or climbing
             or legacyNcNative('IsPedVaulting', false, ped)
-            or legacyNcNative('IsPedSwimming', false, ped)
+            or swimming
             or legacyNcNative('IsPedSwimmingUnderWater', false, ped)
             or legacyNcNative('IsPedGettingUp', false, ped)
             or legacyNcNative('IsPedInParachuteFreeFall', false, ped)
@@ -19506,7 +19514,8 @@ end, 'noClipV1V15')
                     -- a ped standing on ground holds a constant reading by definition, so walking up
                     -- any ramp moves Z while the native stays put. In the air but neither falling nor
                     -- jumping is the hover the signature is actually after.
-                    local waterExempt = legacyNcNative('IsPedSwimming', false, ped)
+                    local swimming = legacyNcNative('IsPedSwimming', false, ped)
+                    local waterExempt = swimming
                         or legacyNcNative('IsPedSwimmingUnderWater', false, ped)
                         or legacyNcNative('IsEntityInWater', false, ped)
                     if not inVehicle and not dead and not onVehicle and not jumping and not climbing
@@ -19567,7 +19576,7 @@ end, 'noClipV1V15')
                     local displacement = previous and sampleSeconds > 0
                         and #(coords - previous) / sampleSeconds or 0
                     local exemptAB = inVehicle or dead or falling or jumping or ragdoll or climbing
-                        or legacyNcNative('IsPedSwimming', false, ped) or not onFoot or onVehicle
+                        or swimming or not onFoot or onVehicle
                     if exemptAB then
                         if legacyNc.suspectA > 0 then legacyNc.suspectA = legacyNc.suspectA - 1 end
                         if onVehicle and displacement > 5.0 and speed < 1.5
@@ -19596,9 +19605,10 @@ end, 'noClipV1V15')
                     legacyNc.lastSample = coords
                     legacyNc.lastSampleAt = sampleNow
 
-                    local now = legacyNcNative('GetGameTimer', 0)
+                    local now = sampleNow
                     local universalExempt = not onFoot or legacyNcNative('IsEntityInWater', false, ped)
-                        or legitimateLegacyMovement(ped) or dead
+                        or legitimateLegacyMovement(ped, jumping, falling, ragdoll, runningRagdoll, climbing, swimming)
+                        or dead
                     local walking = legacyNcNative('IsPedWalking', false, ped)
                         or legacyNcNative('IsPedRunning', false, ped)
                     if universalExempt or not walking then
@@ -19671,7 +19681,7 @@ end, 'noClipV1V15')
                         and not onVehicle
                         and (not falling or speed == 0.0)
                         and not attached
-                        and not legacyNcNative('IsCutscenePlaying', false)
+                        -- IsCutscenePlaying is not re-read: a playing cutscene returned above.
                         and pedType ~= 28
                         and (
                             legacyNcNative('IsEntityPositionFrozen', false, ped)

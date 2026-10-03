@@ -2061,7 +2061,20 @@ function isIgnoredEvent(eventName) {
     return vehicle !== 0 && vehicle === GetVehiclePedIsIn(ped, false) ? vehicle : null;
   }
 
+  // On the client Wails acts on exactly these observations (the server's witnesses and weapon
+  // attributions, client.lua's script-camera tracking; its ProvenanceCheckedObservationNatives) and
+  // dropped every other one, so only these natives get an observing wrapper there.
+  const clientObservedNatives = new Set([
+    "SetEntityCoords", "SetEntityCoordsNoOffset", "SetPedCoordsKeepVehicle", "SetPedIntoVehicle",
+    "TaskWarpPedIntoVehicle", "StartPlayerTeleport", "SetPlayerModel", "SetEntityHealth", "ResurrectPed",
+    "ReviveInjuredPed", "NetworkResurrectLocalPlayer", "GiveWeaponToPed", "GiveDelayedWeaponToPed",
+    "SetRunSprintMultiplierForPlayer", "SetSwimMultiplierForPlayer", "SetPedMoveRateOverride",
+    "CreateCam", "CreateCamera", "CreateCamWithParams", "CreateCameraWithParams", "DestroyCam",
+    "DestroyAllCams", "RenderScriptCams",
+  ]);
+
   function wrap(name, action, predicate, detailResolver) {
+    if (!isServer && !clientObservedNatives.has(name)) return;
     const original = globalThis[name];
     if (typeof original !== "function") return;
     globalThis[name] = function (...args) {
@@ -2077,6 +2090,8 @@ function isIgnoredEvent(eventName) {
   }
 
   function wrapEntityIntent(name, modelResolver) {
+    // Entity intents are a server-side authority; a client one was never acted on.
+    if (!isServer) return;
     const original = globalThis[name];
     if (typeof original !== "function") return;
     globalThis[name] = function (...args) {

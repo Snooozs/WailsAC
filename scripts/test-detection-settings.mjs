@@ -72,7 +72,7 @@ for _, validate in ipairs({WailsSessionSecurityPrivate.validateLegacyDetectionPo
 end
 local trustedSessionState = { legacyDetectionPolicy = {}, sessionAdmittedAt = 1 }
 local suite = { menuTextures = {'commonmenu', 'other_menu'}, states = {} }
-local reports, textureLoaded, baselineAllowed, installedAllowed = 0, 'commonmenu', false, false
+local reports, textureLoaded, baselineAllowed = 0, 'commonmenu', false
 local function enabled(name) return name == 'AntiLuaMenu' end
 local function native(name, fallback, texture) return texture == textureLoaded end
 local function confirm(name, key, threshold, window)
@@ -80,7 +80,6 @@ local function confirm(name, key, threshold, window)
   reports = reports + 1
 end
 local function textureBaselineAuthority() return baselineAllowed, true end
-Trusted.IsInstalledTextureAllowed = function() return installedAllowed end
 local function sample(list)
   trustedSessionState.legacyDetectionPolicy.LuaMenuWhitelist = list
   local before = reports
@@ -102,8 +101,9 @@ textureLoaded = 'other_menu'; assert(sample({'commonmenu'}) == 1, 'other detecti
 textureLoaded = 'commonmenu'; assert(sample({'commonmenu'}) == 0)
 assert(sample({}) == 1, 'removing whitelist entry takes effect immediately')
 baselineAllowed = true; assert(sample({}) == 0)
-baselineAllowed, installedAllowed = false, true; assert(sample({}) == 0)
-installedAllowed = false; assert(sample({}) == 1)
+-- Only the owner whitelist and the private load-time baseline exempt a texture; there is no
+-- client-claimable texture authorization (the never-fed IsInstalledTextureAllowed is gone).
+baselineAllowed = false; assert(sample({}) == 1)
 trustedSessionState.sessionAdmittedAt = 0; assert(sample({}) == 0, 'no texture verdict before admission')
 `;
 const state = lauxlib.luaL_newstate();
