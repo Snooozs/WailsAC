@@ -3,10 +3,9 @@ import pedsData from "./gta-models-data/peds.json";
 import weaponsData from "./gta-models-data/weapons.json";
 import objectsData from "./gta-models-data/objects.json";
 import { GTA_EXPLOSIONS } from "./gta-explosions";
+import { toModels, type GtaModel } from "./gta-model-lookup";
 
-export type GtaModelCategory = "vehicles" | "peds" | "weapons" | "objects" | "explosions";
-
-export type GtaModel = { name: string; category: GtaModelCategory; hash: string };
+export { formatGtaHash, formatGtaModelName, getGtaModel, type GtaModel, type GtaModelCategory } from "./gta-model-lookup";
 
 /**
  * Full GTA V model/spawn-code database — ported verbatim from the old project
@@ -15,19 +14,10 @@ export type GtaModel = { name: string; category: GtaModelCategory; hash: string 
  * their exact name→hash pairs instead of recomputing via joaat: it's the same deterministic
  * algorithm either way, but reusing verified data removes any doubt for edge cases and is the
  * literal "take exactly what the old project had" ask.
+ *
+ * Only the Models page needs all of it. Pages that just resolve a live player's weapon or vehicle
+ * import gta-model-lookup.ts directly, so this data stays out of their bundle.
  */
-
-// Stored as decimal signed-int32 strings (e.g. "-1960214796") — convert to the 0x-hex form used
-// throughout this tool's UI (and how FiveM devs usually write hashes in Lua configs).
-function decimalHashToHex(decimal: string): string {
-  const unsigned = Number(decimal) >>> 0;
-  return `0x${unsigned.toString(16).toUpperCase().padStart(8, "0")}`;
-}
-
-function toModels(data: Record<string, string>, category: GtaModelCategory): GtaModel[] {
-  return Object.entries(data).map(([name, hash]) => ({ name, category, hash: decimalHashToHex(hash) }));
-}
-
 export const GTA_MODELS: GtaModel[] = [
   ...toModels(vehiclesData as Record<string, string>, "vehicles"),
   ...toModels(pedsData as Record<string, string>, "peds"),
@@ -36,24 +26,6 @@ export const GTA_MODELS: GtaModel[] = [
   // Explosion type IDs aren't joaat hashes — natives take the raw numeric ID directly.
   ...GTA_EXPLOSIONS.map((e) => ({ name: e.name, category: "explosions" as const, hash: String(e.value) })),
 ];
-
-function normalizeGtaHash(hash: string | number): string | null {
-  const numeric = Number(hash);
-  if (!Number.isFinite(numeric)) return null;
-  return `0x${(numeric >>> 0).toString(16).toUpperCase().padStart(8, "0")}`;
-}
-
-export function getGtaModel(hash: string | number | undefined, category: GtaModelCategory): GtaModel | undefined {
-  if (hash === undefined) return undefined;
-  const normalized = normalizeGtaHash(hash);
-  if (!normalized) return undefined;
-  return GTA_MODELS.find((model) => model.category === category && model.hash === normalized);
-}
-
-export function formatGtaHash(hash: string | number | undefined): string {
-  if (hash === undefined) return "—";
-  return normalizeGtaHash(hash) ?? String(hash);
-}
 
 /** All the ways FiveM devs actually write a hash in Lua configs — GTA_MODELS only stores the hex
  *  form, the other two are cheap to derive from it rather than storing three copies per entry. */
@@ -88,10 +60,4 @@ export function gtaModelImageUrl(model: GtaModel): string | null {
     case "explosions":
       return null;
   }
-}
-
-export function formatGtaModelName(model: GtaModel | undefined): string | undefined {
-  if (!model) return undefined;
-  const rawName = model.name.replace(/^WEAPON_/, "").replace(/[_-]+/g, " ").toLowerCase();
-  return rawName.replace(/\b\w/g, (character) => character.toUpperCase());
 }

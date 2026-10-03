@@ -1,12 +1,10 @@
 "use client";
 
-import { zodResolver } from "@hookform/resolvers/zod";
 import { Ban, Eye, EyeOff, Search } from "lucide-react";
 import { useParams } from "next/navigation";
 import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
-import { z } from "zod";
 
 import { PageHeader } from "@/components/page-header";
 import { LivePlayerStatusBadge } from "@/components/status-badge";
@@ -30,16 +28,21 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
 import { useSession } from "@/lib/auth-client";
 import { formatDate, formatPlaytime, formatRelative, maskIdentifier } from "@/lib/format";
-import { formatGtaHash, formatGtaModelName, getGtaModel } from "@/lib/gta-models";
+import { formatGtaHash, formatGtaModelName, getGtaModel } from "@/lib/gta-model-lookup";
 import type { LivePlayerState } from "@/lib/types";
 import type { NativeWatchEntry } from "@/lib/use-live-channel";
 import { usePlayers, useLivePlayers, useBanLivePlayer, useToggleNativeWatch, useNativeWatchFeed } from "@/lib/queries";
 
-const banLivePlayerSchema = z.object({
-  reason: z.string().trim().min(1, "A reason is required").max(300, "Maximum 300 characters"),
-});
+type BanLivePlayerForm = { reason: string };
 
-type BanLivePlayerForm = z.infer<typeof banLivePlayerSchema>;
+// Plain react-hook-form rules instead of a zod schema: this one field was the only zod user in the
+// panel and pulled ~75 KB gz into the players page.
+function validateBanReason(value: string) {
+  const reason = value.trim();
+  if (reason.length < 1) return "A reason is required";
+  if (reason.length > 300) return "Maximum 300 characters";
+  return true;
+}
 
 function BanLivePlayerDialog({ licenseId, player }: { licenseId: string; player: LivePlayerState }) {
   const [open, setOpen] = useState(false);
@@ -50,7 +53,6 @@ function BanLivePlayerDialog({ licenseId, player }: { licenseId: string; player:
     reset,
     formState: { errors },
   } = useForm<BanLivePlayerForm>({
-    resolver: zodResolver(banLivePlayerSchema),
     defaultValues: { reason: "" },
   });
 
@@ -96,7 +98,7 @@ function BanLivePlayerDialog({ licenseId, player }: { licenseId: string; player:
           <div className="space-y-2">
             <Label>Reason</Label>
             <Textarea
-              {...register("reason")}
+              {...register("reason", { validate: validateBanReason })}
               placeholder="e.g. using a cheat menu (video evidence available)"
               className="rounded-none"
             />

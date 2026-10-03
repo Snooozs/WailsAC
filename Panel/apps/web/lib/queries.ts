@@ -43,6 +43,10 @@ export function useServerInfos() {
   });
 }
 
+export function useLicenseCounts(licenseId: string) {
+  return useQuery({ queryKey: ["license-counts", licenseId], queryFn: () => api.getLicenseCounts(licenseId) });
+}
+
 export function useServerMetrics(licenseId: string) {
   return useQuery({ queryKey: ["server-metrics", licenseId], queryFn: () => api.getServerMetrics(licenseId) });
 }
@@ -166,6 +170,7 @@ export function useBanLivePlayer(licenseId: string) {
       api.banLivePlayer({ licenseId, ...input }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["bans", licenseId] });
+      queryClient.invalidateQueries({ queryKey: ["license-counts", licenseId] });
       queryClient.invalidateQueries({ queryKey: ["live-players", licenseId] });
     },
   });
@@ -241,6 +246,7 @@ export function useCreateBan(licenseId: string) {
       api.createBan({ licenseId, ...input }),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["bans", licenseId] });
+      queryClient.invalidateQueries({ queryKey: ["license-counts", licenseId] });
       queryClient.invalidateQueries({ queryKey: ["players", licenseId] });
     },
   });
@@ -252,6 +258,7 @@ export function useDeleteBan(licenseId: string) {
     mutationFn: (banId: string) => api.deleteBan(banId),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["bans", licenseId] });
+      queryClient.invalidateQueries({ queryKey: ["license-counts", licenseId] });
       queryClient.invalidateQueries({ queryKey: ["players", licenseId] });
     },
   });

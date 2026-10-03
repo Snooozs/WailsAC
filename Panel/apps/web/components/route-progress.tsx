@@ -8,18 +8,29 @@ function RouteProgressContent() {
   const searchParams = useSearchParams();
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [completing, setCompleting] = useState(false);
 
-  // When route changes, complete the progress bar
-  useEffect(() => {
+  // When the route changes, complete the progress bar. Adjusted during render instead of in an
+  // effect, so the finished bar doesn't cost an extra render pass.
+  const routeKey = `${pathname}?${searchParams.toString()}`;
+  const [settledRoute, setSettledRoute] = useState(routeKey);
+  if (routeKey !== settledRoute) {
+    setSettledRoute(routeKey);
     if (loading) {
       setProgress(100);
-      const timer = setTimeout(() => {
-        setLoading(false);
-        setProgress(0);
-      }, 300);
-      return () => clearTimeout(timer);
+      setCompleting(true);
     }
-  }, [pathname, searchParams]);
+  }
+
+  useEffect(() => {
+    if (!completing) return;
+    const timer = setTimeout(() => {
+      setLoading(false);
+      setProgress(0);
+      setCompleting(false);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [completing]);
 
   // Intercept click on internal links
   useEffect(() => {

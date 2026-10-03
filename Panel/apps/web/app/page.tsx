@@ -1,7 +1,19 @@
 import type { Metadata } from "next";
-import Image from "next/image";
+import Image, { type StaticImageData } from "next/image";
 import Link from "next/link";
 
+import banEvidenceShot from "@/public/showcase/ban-evidence-review-hq.png";
+import multistreamShot from "@/public/showcase/multistream-live-hq.png";
+import clip7690454272542068000 from "@/public/showcase/tiktok/7690454272542068000.jpg";
+import clip7690584015383907617 from "@/public/showcase/tiktok/7690584015383907617.jpg";
+import clip7690910206967958816 from "@/public/showcase/tiktok/7690910206967958816.jpg";
+import clip7690955279386676513 from "@/public/showcase/tiktok/7690955279386676513.jpg";
+import clip7691022101712588065 from "@/public/showcase/tiktok/7691022101712588065.jpg";
+import clip7691250997271743776 from "@/public/showcase/tiktok/7691250997271743776.jpg";
+import clip7691389910464433440 from "@/public/showcase/tiktok/7691389910464433440.jpg";
+import clip7691669664291687712 from "@/public/showcase/tiktok/7691669664291687712.jpg";
+import clip7691787502323076385 from "@/public/showcase/tiktok/7691787502323076385.jpg";
+import clip7691992188430912801 from "@/public/showcase/tiktok/7691992188430912801.jpg";
 import { CopyCodeBlock } from "@/components/copy-code-block";
 import { PlanGrid } from "@/components/plan-grid";
 import { PublicNav } from "@/components/public-nav";
@@ -31,6 +43,23 @@ const CLIPS = [
 ];
 
 const TOTAL_VIEWS = CLIPS.reduce((sum, clip) => sum + clip.views, 0);
+
+// Static imports give the optimizer a content-hashed source, so the resized WebP is served as
+// immutable instead of re-validating every few hours.
+const CLIP_THUMBNAILS: Record<string, StaticImageData> = {
+  "7690454272542068000": clip7690454272542068000,
+  "7690584015383907617": clip7690584015383907617,
+  "7690910206967958816": clip7690910206967958816,
+  "7690955279386676513": clip7690955279386676513,
+  "7691022101712588065": clip7691022101712588065,
+  "7691250997271743776": clip7691250997271743776,
+  "7691389910464433440": clip7691389910464433440,
+  "7691669664291687712": clip7691669664291687712,
+  "7691787502323076385": clip7691787502323076385,
+  "7691992188430912801": clip7691992188430912801,
+};
+
+const SCREENSHOT_QUALITY = 85;
 
 // Categories mirror discord-bot/src/support-knowledge.js: category level only, no internals.
 const DETECTIONS = [
@@ -116,7 +145,7 @@ function ClipLink({ id, label, title }: { id: string; label: string; title: stri
       rel="noopener noreferrer"
       className="mt-7 flex max-w-[340px] items-center gap-3 border border-zinc-800 bg-zinc-900/60 p-2 transition-colors hover:border-primary"
     >
-      <Image src={`/showcase/tiktok/${id}.jpg`} alt="" width={42} height={75} unoptimized className="aspect-[9/16] w-[42px] object-cover" />
+      <Image src={CLIP_THUMBNAILS[id]} alt="" width={42} height={75} className="aspect-[9/16] w-[42px] object-cover" />
       <span>
         <span className="block font-mono text-[10px] font-bold uppercase tracking-[0.12em] text-primary">{label}</span>
         <span className="text-sm font-bold">{title}</span>
@@ -175,10 +204,10 @@ export default function LandingPage() {
 
             <div className="site-fan relative grid h-[400px] place-items-center sm:h-[480px] lg:h-[560px]" aria-label="Wails clips on TikTok">
               <a href={tiktokVideoUrl(CLIPS[2].id)} target="_blank" rel="noopener noreferrer" aria-label={`Watch: ${CLIPS[2].title}`} className="site-phone site-phone-left w-[180px] sm:w-[240px]">
-                <Image src={`/showcase/tiktok/${CLIPS[2].id}.jpg`} alt="" fill unoptimized className="object-cover" />
+                <Image src={CLIP_THUMBNAILS[CLIPS[2].id]} alt="" fill sizes="(min-width: 640px) 240px, 180px" className="object-cover" />
               </a>
               <a href={tiktokVideoUrl(CLIPS[3].id)} target="_blank" rel="noopener noreferrer" aria-label={`Watch: ${CLIPS[3].title}`} className="site-phone site-phone-right w-[180px] sm:w-[240px]">
-                <Image src={`/showcase/tiktok/${CLIPS[3].id}.jpg`} alt="" fill unoptimized className="object-cover" />
+                <Image src={CLIP_THUMBNAILS[CLIPS[3].id]} alt="" fill sizes="(min-width: 640px) 240px, 180px" className="object-cover" />
               </a>
               <a
                 href={tiktokVideoUrl(CLIPS[0].id)}
@@ -187,7 +216,7 @@ export default function LandingPage() {
                 aria-label={`Watch: ${CLIPS[0].title}`}
                 className="site-phone z-10 w-[205px] border-primary shadow-[0_30px_70px_-20px_oklch(0.55_0.24_25/0.6)] sm:w-[272px]"
               >
-                <Image src={`/showcase/tiktok/${CLIPS[0].id}.jpg`} alt="" fill unoptimized priority className="object-cover" />
+                <Image src={CLIP_THUMBNAILS[CLIPS[0].id]} alt="" fill sizes="(min-width: 640px) 272px, 205px" priority className="object-cover" />
                 <span className="absolute inset-0 grid place-items-center">
                   <PlayIcon />
                 </span>
@@ -227,7 +256,7 @@ export default function LandingPage() {
               {CLIPS.map((clip, index) => (
                 <a key={clip.id} href={tiktokVideoUrl(clip.id)} target="_blank" rel="noopener noreferrer" className="group grid snap-start gap-3.5">
                   <span className="relative block aspect-[9/16] overflow-hidden border border-zinc-800 bg-black transition-[transform,border-color] duration-200 group-hover:-translate-y-1 group-hover:border-primary">
-                    <Image src={`/showcase/tiktok/${clip.id}.jpg`} alt="" fill unoptimized sizes="220px" className="object-cover" />
+                    <Image src={CLIP_THUMBNAILS[clip.id]} alt="" fill sizes="(min-width: 640px) 220px, 170px" className="object-cover" />
                     <span className="absolute inset-0 grid place-items-center opacity-0 transition-opacity group-hover:opacity-100">
                       <PlayIcon size="size-12" />
                     </span>
@@ -289,11 +318,9 @@ export default function LandingPage() {
                   <div className="relative min-h-64 overflow-hidden border-b border-zinc-800 bg-black lg:min-h-[430px] lg:border-b-0 lg:border-r">
                     <span className="absolute left-4 top-4 z-10 bg-primary px-2.5 py-1.5 font-display text-[15px] uppercase leading-none tracking-wide">● live</span>
                     <Image
-                      src="/showcase/multistream-live-hq.png"
+                      src={multistreamShot}
                       alt="Wails Multistream with a live FiveM player feed, FPS, ping, player info and moderation buttons"
-                      width={1686}
-                      height={933}
-                      unoptimized
+                      quality={SCREENSHOT_QUALITY}
                       sizes="(min-width: 1024px) 720px, 100vw"
                       className="h-full w-full object-cover object-left"
                     />
@@ -337,10 +364,10 @@ export default function LandingPage() {
                   </div>
                   <div className="relative h-[420px] overflow-hidden border-t border-zinc-800 bg-black sm:h-[520px] lg:border-l lg:border-t-0">
                     <Image
-                      src="/showcase/ban-evidence-review-hq.png"
+                      src={banEvidenceShot}
                       alt="Wails ban receipt with detection, video evidence, screenshot and unban button"
                       fill
-                      unoptimized
+                      quality={SCREENSHOT_QUALITY}
                       sizes="(min-width: 1024px) 300px, 100vw"
                       className="object-cover object-[center_58%]"
                     />

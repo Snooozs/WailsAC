@@ -1,8 +1,8 @@
 "use client";
 
+import dynamic from "next/dynamic";
 import { useParams } from "next/navigation";
 import { useState } from "react";
-import { Area, AreaChart, CartesianGrid, XAxis } from "recharts";
 import { toast } from "sonner";
 import { ShieldAlert } from "lucide-react";
 
@@ -10,12 +10,6 @@ import { ChecksSummaryBadge, SeverityBadge, VersionStatusBadge } from "@/compone
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  ChartContainer,
-  ChartTooltip,
-  ChartTooltipContent,
-  type ChartConfig,
-} from "@/components/ui/chart";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -23,19 +17,19 @@ import { formatRelative } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { useSession } from "@/lib/auth-client";
 import {
-  useBans,
   useLicense,
+  useLicenseCounts,
   useLogs,
-  usePlayers,
   useServerHealth,
   useServerInfo,
   useServerMetrics,
   useUpdateLicenseSettings,
 } from "@/lib/queries";
 
-const chartConfig = {
-  playerCount: { label: "Players", color: "var(--chart-1)" },
-} satisfies ChartConfig;
+const PlayerActivityChart = dynamic(
+  () => import("@/components/player-activity-chart").then((module) => module.PlayerActivityChart),
+  { ssr: false, loading: () => <Skeleton className="h-64 w-full" /> }
+);
 
 function ServerDetailsCard({ licenseId }: { licenseId: string }) {
   const { data: license, isLoading } = useLicense(licenseId);
@@ -229,9 +223,8 @@ export default function ServerOverviewPage() {
   const { data: session } = useSession();
   const { data: info, isLoading: infoLoading } = useServerInfo(params.serverId);
   const { data: metrics, isLoading: metricsLoading } = useServerMetrics(params.serverId);
-  const { data: bans } = useBans(params.serverId);
+  const { data: counts } = useLicenseCounts(params.serverId);
   const { data: logs } = useLogs(params.serverId);
-  const { data: players } = usePlayers(params.serverId);
 
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
@@ -255,14 +248,14 @@ export default function ServerOverviewPage() {
         </Card>
         <Card>
           <CardHeader className="pb-2"><CardTitle className="text-sm font-medium text-muted-foreground">Players ever seen</CardTitle></CardHeader>
-          <CardContent><div className="text-2xl font-bold tabular-nums">{players?.length ?? 0}</div></CardContent>
+          <CardContent><div className="text-2xl font-bold tabular-nums">{counts?.knownPlayers ?? 0}</div></CardContent>
         </Card>
         <Card>
           <CardHeader className="pb-2">
             <CardTitle className="text-sm font-medium text-muted-foreground">Active bans</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="text-2xl font-bold tabular-nums">{bans?.filter((ban) => !ban.revokedAt).length ?? 0}</div>
+            <div className="text-2xl font-bold tabular-nums">{counts?.activeBans ?? 0}</div>
           </CardContent>
         </Card>
         <Card>
@@ -285,26 +278,7 @@ export default function ServerOverviewPage() {
           {metricsLoading ? (
             <Skeleton className="h-64 w-full" />
           ) : (
-            <ChartContainer config={chartConfig} className="h-64 w-full">
-              <AreaChart data={metrics}>
-                <CartesianGrid vertical={false} />
-                <XAxis
-                  dataKey="timestamp"
-                  tickFormatter={(v) => new Date(v).toLocaleDateString("en-US", { day: "2-digit", month: "2-digit" })}
-                  tickLine={false}
-                  axisLine={false}
-                  minTickGap={24}
-                />
-                <ChartTooltip content={<ChartTooltipContent />} />
-                <Area
-                  dataKey="playerCount"
-                  type="monotone"
-                  fill="var(--color-playerCount)"
-                  fillOpacity={0.2}
-                  stroke="var(--color-playerCount)"
-                />
-              </AreaChart>
-            </ChartContainer>
+            <PlayerActivityChart metrics={metrics} />
           )}
         </CardContent>
       </Card>

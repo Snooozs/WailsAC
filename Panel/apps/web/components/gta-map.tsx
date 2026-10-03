@@ -8,7 +8,7 @@ import { MapContainer, Marker, Popup, TileLayer } from "react-leaflet";
 
 import { LivePlayerStatusBadge } from "@/components/status-badge";
 import { MAP_BOUNDS, MAP_MAX_ZOOM, MAP_STYLES, MAP_TILE_SIZE, gtaToLeaflet, type MapStyleId } from "@/lib/map/coordinate-utils";
-import { formatGtaHash, formatGtaModelName, getGtaModel } from "@/lib/gta-models";
+import { formatGtaHash, formatGtaModelName, getGtaModel } from "@/lib/gta-model-lookup";
 import type { LivePlayerState } from "@/lib/types";
 
 // CRS.Simple with an identity transform: our tiles are already laid out in plain pixel space

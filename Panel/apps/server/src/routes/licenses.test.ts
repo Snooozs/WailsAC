@@ -21,6 +21,8 @@ const {
   dbMock: {
     license: { findMany: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
     serverInfo: { findUnique: vi.fn() },
+    player: { count: vi.fn() },
+    ban: { count: vi.fn() },
   },
 }));
 
@@ -1063,5 +1065,70 @@ describe("BypassGroups storage", () => {
 
   it("defaults to no groups rather than to undefined", () => {
     expect(withLicenseSettingsDefaults({}).BypassGroups).toEqual([]);
+  });
+});
+
+describe("license overview counts", () => {
+  async function getCounts() {
+    const app = express();
+    app.use((req, _res, next) => {
+      req.user = { id: "member-1", username: "member", email: "member@example.test", isAdmin: false };
+      next();
+    });
+    app.use(licensesRouter);
+    await new Promise<void>((resolve, reject) => {
+      httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+        if (error) reject(error);
+        else resolve();
+      });
+    });
+    const address = httpServer!.address();
+    if (!address || typeof address === "string") throw new Error("missing_test_address");
+    return fetch(`http://127.0.0.1:${address.port}/licenses/license-1/counts`);
+  }
+
+  function grantOnly(...permissions: string[]) {
+    getLicenseForPermissionMock.mockImplementation(async (_id: string, _user: unknown, permission: string) =>
+      permissions.includes(permission) ? { id: "license-1", ownerId: "owner-1" } : null
+    );
+  }
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    dbMock.player.count.mockResolvedValue(42);
+    dbMock.ban.count.mockResolvedValue(3);
+  });
+
+  it("counts players and active bans with the same filters as the list routes", async () => {
+    grantOnly("PLAYERS_LOOKUP", "MANAGE_BANS");
+    const response = await getCounts();
+
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual({ knownPlayers: 42, activeBans: 3 });
+    expect(dbMock.player.count).toHaveBeenCalledWith({ where: { licenseId: "license-1" } });
+    expect(dbMock.ban.count).toHaveBeenCalledWith({
+      where: {
+        licenseId: "license-1",
+        revokedAt: null,
+        OR: [{ expiresAt: null }, { expiresAt: { gt: expect.any(Date) } }],
+      },
+    });
+  });
+
+  it("never counts a list the member is not allowed to see", async () => {
+    grantOnly("PLAYERS_LOOKUP");
+    const response = await getCounts();
+
+    expect(await response.json()).toEqual({ knownPlayers: 42, activeBans: null });
+    expect(dbMock.ban.count).not.toHaveBeenCalled();
+  });
+
+  it("is a 404 without either permission, like the list routes", async () => {
+    grantOnly();
+    const response = await getCounts();
+
+    expect(response.status).toBe(404);
+    expect(dbMock.player.count).not.toHaveBeenCalled();
+    expect(dbMock.ban.count).not.toHaveBeenCalled();
   });
 });

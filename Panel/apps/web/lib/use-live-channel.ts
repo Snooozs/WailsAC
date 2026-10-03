@@ -170,6 +170,7 @@ export function useLiveChannel(licenseId: string | undefined) {
         // opened from the live table always uses the same stable shape as a normal page load.
         queryClient.invalidateQueries({ queryKey: ["bans", licenseId] });
         queryClient.invalidateQueries({ queryKey: ["players", licenseId] });
+        queryClient.invalidateQueries({ queryKey: ["license-counts", licenseId] });
       }
 
       if (data.type === "ban:deleted") {
@@ -178,6 +179,7 @@ export function useLiveChannel(licenseId: string | undefined) {
             ? prev.filter((b) => b.id !== data.data.banId)
             : prev
         );
+        queryClient.invalidateQueries({ queryKey: ["license-counts", licenseId] });
       }
 
       if (data.type === "players:live") {

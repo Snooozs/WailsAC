@@ -44,6 +44,10 @@ const nextConfig: NextConfig = {
   turbopack: {
     root: path.resolve(__dirname, "../.."),
   },
+  // 85 keeps the small UI text in the landing screenshots sharp; everything else uses the default.
+  images: {
+    qualities: [75, 85],
+  },
   async headers() {
     return [{ source: "/:path*", headers: securityHeaders }];
   },

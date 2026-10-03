@@ -140,6 +140,33 @@ licensesRouter.get("/licenses/:id/metrics", async (req, res) => {
   res.json(metrics.reverse().map(serializeServerMetric));
 });
 
+// The server overview shows two numbers. Counting here spares it the full player list (every
+// identifier of every player ever seen) and the full active ban list. Each count keeps the
+// permission of the list it summarizes and is null without it.
+licensesRouter.get("/licenses/:id/counts", async (req, res) => {
+  const [playersLicense, bansLicense] = await Promise.all([
+    getLicenseForPermission(req.params.id, req.user!, "PLAYERS_LOOKUP"),
+    getLicenseForPermission(req.params.id, req.user!, "MANAGE_BANS"),
+  ]);
+  if (!playersLicense && !bansLicense) return res.status(404).json({ error: "not_found" });
+
+  const now = new Date();
+  const [knownPlayers, activeBans] = await Promise.all([
+    playersLicense ? db.player.count({ where: { licenseId: playersLicense.id } }) : null,
+    bansLicense
+      ? db.ban.count({
+          // Same filter as GET /licenses/:id/bans.
+          where: {
+            licenseId: bansLicense.id,
+            revokedAt: null,
+            OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+          },
+        })
+      : null,
+  ]);
+  res.json({ knownPlayers, activeBans });
+});
+
 // Plain IPv4/IPv6 address, no port — this is the source IP the ingress-api sees on incoming
 // requests from the FiveM server, not a game-port-qualified address.
 function isDiscordInviteUrl(value: string): boolean {

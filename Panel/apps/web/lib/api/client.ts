@@ -116,6 +116,13 @@ export async function getServerInfos(): Promise<ServerInfo[]> {
   return request("/licenses/server-info");
 }
 
+/** null = the viewer lacks the permission of the underlying list (players / bans). */
+export type LicenseCounts = { knownPlayers: number | null; activeBans: number | null };
+
+export async function getLicenseCounts(licenseId: string): Promise<LicenseCounts> {
+  return request(`/licenses/${licenseId}/counts`);
+}
+
 export async function getServerMetrics(licenseId: string): Promise<ServerMetricPoint[]> {
   return request(`/licenses/${licenseId}/metrics`);
 }
