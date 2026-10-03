@@ -1363,6 +1363,82 @@ assert.deepEqual(slotWatchResults[0].split(";"), [
   "reportedOnce=clean",
 ], "slot watch: own wrappers pass, injected and forged replacements are reported once per slot");
 
+// ox_lib's lazy modules. Its own loader (resource/init.lua) names imports/<module>/ after no real file,
+// '@ox_lib/<module>/client.lua', and imports/table/shared.lua replaces rawset: reported as forged-file
+// on a customer server (2026-10-03). The init.lua other resources include names it
+// '@ox_lib/imports/<module>/client.lua' over shared.lua .. '\n' .. client.lua. Both are judged
+// against that composed text; a line or function header the module does not have stays forged.
+const oxLibTable = [
+  "local _rawset = rawset",
+  "-- frozen tables",
+  "function rawset(tbl, index, value)",
+  "  return _rawset(tbl, index, value)",
+  "end",
+].join("\n");
+const oxLibSlotResults = runLuaVector(`${provenanceSetup("ox_lib")}
+  metadata.client_script = { 'resource/**/client.lua', '@Wails/stuff/shared/shared.lua' }
+  metadata.shared_script = { 'resource/init.lua' }
+  metadata.file = { 'init.lua', 'imports/**/client.lua', 'imports/**/shared.lua' }
+  local threads = {}
+  function CreateThread(callback) threads[#threads + 1] = callback deferredThread = callback end
+  WAIT_BUDGET = math.huge
+  function Wait() WAIT_BUDGET = WAIT_BUDGET - 1 if WAIT_BUDGET < 0 then error('stop-thread') end end
+  function exports.Wails:ReportInstalledGlobalHook(slotName, finding)
+    REPORTS[#REPORTS + 1] = slotName .. '/' .. tostring(finding)
+    return true
+  end
+  FILES['ox_lib/imports/table/shared.lua'] = ${JSON.stringify(oxLibTable)}
+  ${sharedLua}
+  local alive = threads[#threads]
+  ${provenanceReady}
+  local function tick(label, code, chunk)
+    local before = #REPORTS
+    if code then load(code, chunk)() end
+    WAIT_BUDGET = 2
+    pcall(alive)
+    WAIT_BUDGET = math.huge
+    local found = {}
+    for index = before + 1, #REPORTS do found[#found + 1] = REPORTS[index] end
+    return label .. '=' .. (#found == 0 and 'clean' or table.concat(found, ','))
+  end
+  local results = {
+    tick('baseline'),
+    tick('ownModule', FILES['ox_lib/imports/table/shared.lua'], '@@ox_lib/table/client.lua'),
+    tick('forgedFunction', 'rawequal = function() end', '@@ox_lib/table/client.lua'),
+    tick('forgedLine', string.rep('\\n', 40) .. 'rawget = function() end', '@@ox_lib/table/client.lua'),
+    tick('unknownModule', 'rawlen = function() end', '@@ox_lib/nosuch/client.lua'),
+  }
+  return table.concat(results, ';')
+`, 1);
+assert.deepEqual(oxLibSlotResults[0].split(";"), [
+  "baseline=clean",
+  "ownModule=clean",
+  "forgedFunction=rawequal/forged-function",
+  "forgedLine=rawget/forged-line",
+  "unknownModule=rawlen/forged-file",
+], "ox_lib: its own lazy module passes the slot watch; forged lines, headers and undeclared modules are still reported");
+
+const oxLibShared = "local shared = 1\nlocal more = 2";
+const oxLibClient = "function OxPoint(cb) cb() return 0 end";
+const oxLibComposedResults = runLuaVector(`${provenanceSetup("managed_resource")}
+  FILES['managed_resource/client/main.lua'] = ${JSON.stringify(mainFile)}
+  FILES['managed_resource/client/callback.lua'] = 'function OnEnter() Direct() return 0 end'
+  FILES['ox_lib/imports/points/shared.lua'] = ${JSON.stringify(oxLibShared)}
+  FILES['ox_lib/imports/points/client.lua'] = ${JSON.stringify(oxLibClient)}
+  ${sharedLua}
+  ${provenanceReady}
+  load(${JSON.stringify(mainFile)}, '@@managed_resource/client/main.lua')()
+  load(FILES['managed_resource/client/callback.lua'], '@@managed_resource/client/callback.lua')()
+  load(FILES['ox_lib/imports/points/shared.lua'] .. '\\n' .. FILES['ox_lib/imports/points/client.lua'],
+    '@@ox_lib/imports/points/client.lua')()
+  return run('composed', 'OxPoint(OnEnter)', '@@managed_resource/client/callback.lua'),
+    run('pastComposedEnd', string.rep('\\n', 40) .. 'CreateVehicle(1)', '@@ox_lib/imports/points/client.lua')
+`, 2);
+assert.deepEqual(oxLibComposedResults, [
+  "composed=clean",
+  "pastComposedEnd=CreateVehicle/forged-line",
+], "ox_lib consumers: a module with shared.lua and client.lua is judged against the text ox_lib actually loads");
+
 // Guard switches: shared.lua polls InstalledGuardState from Wails on tick 1 of every five and runs
 // the slot check on tick 2 (both every 5s since 2026-10-02), and skips the stack walks, the slot reads
 // and the executor scan for a switch that is off. Before the first answer, and when an answer is

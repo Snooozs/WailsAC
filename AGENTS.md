@@ -2321,6 +2321,12 @@ deployed/getestet.
     Control/Cursor/Keyboard-Update, Scaleform- und Texture-Dict-Requests. `client.lua`s
     `InstalledInjectionNativeNames` und die Guard-Liste sind dieselbe Menge
     (`test-legacy-detection-coverage.mjs` prüft das und dass jede neu gehookte Native bewacht wird).
+  - **ox_lib-Module haben keinen echten Dateinamen.** ox_libs eigener Loader (`resource/init.lua`) lädt
+    `imports/<m>/` als `@ox_lib/<m>/client.lua`, das `init.lua` der Konsumenten als
+    `@ox_lib/imports/<m>/client.lua`, jeweils über `shared.lua .. '\n' .. client.lua`. `provenance`
+    bildet genau diesen Text nach (virtueller Pfad `\1<m>/<context>`) und prüft Zeilen/Funktionsköpfe
+    dagegen; ein Modul ohne Text bleibt `forged-file`. Vorher meldete das Ersetzen von `rawset` durch
+    `imports/table/shared.lua` jeden ox_lib-Client als `forged-file` (Kunden-Fehlban 2026-10-03).
   - **`provenance.classify` ist pro Chunk-Name gecacht** (höchstens 512 Namen, darüber wird gerechnet):
     das Ergebnis hängt nur vom Chunk-Namen und von Manifest-Daten ab, die genau einmal beim Laden
     gelesen werden. Wer künftig Klassifizierungs-Eingaben zur Laufzeit ändert, muss den Cache leeren.

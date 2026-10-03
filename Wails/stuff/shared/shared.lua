@@ -1193,6 +1193,36 @@ else
         end
     end
 
+    function provenance.declared(relative)
+        if provenance.ownExact[relative] then return true end
+        for index = 1, #provenance.ownPatterns do
+            if originalStringFind(relative, provenance.ownPatterns[index]) then return true end
+        end
+        return false
+    end
+
+    -- ox_lib loads imports/<module>/ lazily and names the chunk after no real file: its own loader
+    -- (resource/init.lua) '@ox_lib/<module>/<context>.lua', the init.lua other resources include
+    -- '@ox_lib/imports/<module>/<context>.lua', both over shared.lua .. '\n' .. <context>.lua. Such a
+    -- frame is judged against exactly that text (path '\1<module>/<context>', see provenance.file),
+    -- so a line or a function header the module does not have is still forged.
+    function provenance.oxLibModule(path, imported)
+        local module, context = provenance.match(path,
+            imported and '^imports/([%w_]+)/(%a+)%.lua$' or '^([%w_]+)/(%a+)%.lua$')
+        if not module or (context ~= 'client' and context ~= 'server') then return nil end
+        return module, context
+    end
+    function provenance.composeOxLibModule(resourceName, module, context)
+        local dir = 'imports/' .. module .. '/'
+        local chunk = provenance.loadResourceFile(resourceName, dir .. context .. '.lua')
+        local shared = provenance.loadResourceFile(resourceName, dir .. 'shared.lua')
+        if originalType(chunk) ~= 'string' then chunk = nil end
+        if originalType(shared) == 'string' then
+            chunk = chunk and (shared .. '\n' .. chunk) or shared
+        end
+        return chunk
+    end
+
     -- class, resource to read the file from, path inside it. Uncached; see provenance.classify.
     function provenance.classifyUncached(source)
         if originalType(source) ~= 'string' then return 'foreign' end
@@ -1225,18 +1255,29 @@ else
         if originalStringSub(lower, 1, slash) == provenance.ownPrefix then
             local relative = originalStringLower(path)
             -- An unreadable manifest cannot tell a declared file from a forged one: not judged.
-            if not provenance.manifestKnown or provenance.ownExact[relative] then
+            if not provenance.manifestKnown or provenance.declared(relative) then
                 return 'own', currentResourceName, path
             end
-            for index = 1, #provenance.ownPatterns do
-                if originalStringFind(relative, provenance.ownPatterns[index]) then
-                    return 'own', currentResourceName, path
+            if provenance.ownPrefix == '@ox_lib/' then
+                local module, context = provenance.oxLibModule(path, false)
+                local dir = module and originalStringLower('imports/' .. module .. '/')
+                -- The globs match any module name; ox_lib loads nothing for a module with no text.
+                if dir and (provenance.declared(dir .. 'shared.lua') or provenance.declared(dir .. context .. '.lua'))
+                    and provenance.file(currentResourceName, '\1' .. module .. '/' .. context)
+                then
+                    return 'own', currentResourceName, '\1' .. module .. '/' .. context
                 end
             end
             return 'forged-file'
         end
-        if provenance.externalResources[originalStringSub(lower, 1, slash)] then
-            return 'external', originalStringSub(name, 2, slash - 1), path
+        local prefix = originalStringSub(lower, 1, slash)
+        if provenance.externalResources[prefix] then
+            local resourceName = originalStringSub(name, 2, slash - 1)
+            if prefix == '@ox_lib/' then
+                local module, context = provenance.oxLibModule(path, true)
+                if module then return 'external', resourceName, '\1' .. module .. '/' .. context end
+            end
+            return 'external', resourceName, path
         end
         return 'foreign'
     end
@@ -1261,7 +1302,13 @@ else
         local key = resourceName .. '\0' .. path
         local cached = provenance.files[key]
         if cached ~= nil then return cached or nil end
-        local ok, text = originalPcall(provenance.loadResourceFile, resourceName, path)
+        local ok, text
+        local module, context = provenance.match(path, '^\1([%w_]+)/(%a+)$')
+        if module then
+            ok, text = originalPcall(provenance.composeOxLibModule, resourceName, module, context)
+        else
+            ok, text = originalPcall(provenance.loadResourceFile, resourceName, path)
+        end
         if not ok or originalType(text) ~= 'string' or #text == 0 or #text > 8388608 then
             provenance.files[key] = false
             return nil
