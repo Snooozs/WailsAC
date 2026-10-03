@@ -305,11 +305,15 @@ describe("Discord webhook delivery", () => {
     for (const [url, init] of fetchMock.mock.calls) {
       const body = String(init.body);
       if (String(url).startsWith(publicBanUrl)) {
-        // The public channel gets the category-level view only, like /public/bans.
+        // Public: the player's Discord, the detection category and the time, nothing else.
+        const text = allText(JSON.parse(body));
+        expect(text).toContain("<@533330827287724050>");
+        expect(text).toContain("Anti Cheat Tamper");
         expect(body).not.toContain("discord:533330827287724050");
         expect(body).not.toContain("fivem:12345");
+        expect(body).not.toContain("token:abcdef");
         expect(body).not.toContain("Detection fired");
-        expect(allText(JSON.parse(body))).toContain("Anti Cheat Tamper");
+        expect(body).not.toContain("Wails Test");
         continue;
       }
       expect(body).toContain("discord:533330827287724050");
@@ -464,7 +468,7 @@ describe("Discord ban cards", () => {
     });
   }
 
-  it("attaches clip and screenshot to the owner and staff channels, never to the public one", async () => {
+  it("attaches clip and screenshot internally and only the screenshot publicly", async () => {
     const files: Record<string, string> = { "clip.webm": "WEBM-BYTES", "screenshot.webp": "WEBP-BYTES" };
     const fetchMock = vi.fn(async (target: string | URL, init?: RequestInit) => {
       const url = String(target);
@@ -487,8 +491,12 @@ describe("Discord ban cards", () => {
     expect(discordCalls).toHaveLength(3);
     for (const [url, init] of discordCalls) {
       if (String(url).startsWith(publicBanUrl)) {
-        expect(typeof init!.body).toBe("string");
-        expect(String(init!.body)).not.toContain("attachment://");
+        const publicForm = init!.body as FormData;
+        const publicPayload = JSON.parse(String(publicForm.get("payload_json")));
+        expect(publicPayload.attachments).toEqual([{ id: 0, filename: "screenshot.webp" }]);
+        expect(await (publicForm.get("files[0]") as Blob).text()).toBe("WEBP-BYTES");
+        expect(JSON.stringify(publicPayload)).not.toContain("clip.webm");
+        expect(JSON.stringify(publicPayload)).not.toContain("NoClip V7");
         continue;
       }
       const form = init!.body as FormData;

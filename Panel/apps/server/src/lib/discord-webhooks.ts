@@ -37,7 +37,9 @@ export type DiscordLogMessage = {
   /** Small trailing line, joined with " · ". Trusted markdown. */
   footer?: string[];
   /** Clip and screenshot fetched from ingress at delivery time and attached to the message. */
-  evidence?: { licenseId: string; captureId: string };
+  evidence?: { licenseId: string; captureId: string; screenshotOnly?: boolean };
+  /** Discord user mention shown as the heading instead of the escaped title. Digits only. */
+  mentionUserId?: string;
 };
 
 export type GlobalDiscordWebhook =
@@ -228,7 +230,10 @@ export function renderDiscordPayload(
 ) {
   const heading = message.compact ? "###" : "##";
   const header: TextPart = {
-    body: [md(message.title), ...(message.summary ?? [])].join("\n"),
+    body: [
+      message.mentionUserId && /^\d{15,25}$/.test(message.mentionUserId) ? `<@${message.mentionUserId}>` : md(message.title),
+      ...(message.summary ?? []),
+    ].join("\n"),
     wrap: (body) => {
       const [title = "", ...rest] = body.split("\n");
       return [`${heading} ${title}`, ...rest].join("\n");
@@ -383,6 +388,7 @@ async function fetchEvidenceFiles(evidence: NonNullable<DiscordLogMessage["evide
   if (!token) return [];
   const files: Array<{ file: (typeof EVIDENCE_FILES)[number]; data: Uint8Array }> = [];
   for (const file of EVIDENCE_FILES) {
+    if (evidence.screenshotOnly && file.name !== "screenshot.webp") continue;
     try {
       const response = await fetch(
         `${INGRESS_URL}/evidence/${encodeURIComponent(evidence.licenseId)}/${encodeURIComponent(evidence.captureId)}/${file.name}`,
@@ -575,20 +581,27 @@ function banDetails(value: unknown) {
 
 type BanDetails = NonNullable<ReturnType<typeof banDetails>>;
 
-/** The public ban channel gets the category-level view only, like /public/bans and the v1 API: no
- * reason (detection internals or private staff notes), no identifiers, no evidence. */
+function discordUserId(identifiers: BanDetails["identifiers"]): string | undefined {
+  for (const identifier of identifiers) {
+    const match = /^(?:discord:)?(\d{15,25})$/.exec(identifier.value);
+    if (match && (identifier.type.toUpperCase() === "DISCORD" || identifier.value.startsWith("discord:"))) return match[1];
+  }
+  return undefined;
+}
+
+/** Owner decision 2026-10-03: the public ban channel shows the player's Discord (or the name when
+ * there is none), the detection category, the screenshot and the time. Nothing else: no reason
+ * (detection internals or private staff notes), no server, no other identifiers, no clip. */
 function publicBanMessage(context: LicenseWebhookContext, ban: BanDetails, automatic: boolean): DiscordLogMessage {
+  const evidence = evidenceRef(context.id, ban.evidenceUrl);
   return {
     title: ban.playerName,
+    mentionUserId: discordUserId(ban.identifiers),
     color: automatic ? COLORS.ban : COLORS.staffBan,
-    summary: [
-      `**Banned** on **${md(context.serverName)}** ${discordTime(ban.bannedAt) ?? md(ban.bannedAt)}`,
-      ban.expiresAt ? `Expires ${discordTime(ban.expiresAt) ?? md(ban.expiresAt)}` : "Permanent ban",
-    ],
     fields: [
       { name: "Detection", value: automatic ? humanizeDetection(ban.detectionType) : "Staff decision", inline: true },
     ],
-    links: [{ label: "Protected by Wails", url: PANEL_URL }],
+    ...(evidence ? { evidence: { ...evidence, screenshotOnly: true } } : {}),
     timestamp: ban.bannedAt,
   };
 }
