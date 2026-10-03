@@ -14,6 +14,7 @@
     "test:watch": "vitest src"
   },
   "dependencies": {
+    "@ip-location-db/geo-whois-asn-country": "2.3.2026061719",
     "@wails/crypto": "*",
     "@wails/database": "*",
     "@wails/types": "*",

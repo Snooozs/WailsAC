@@ -305,17 +305,19 @@ describe("Discord webhook delivery", () => {
     for (const [url, init] of fetchMock.mock.calls) {
       const body = String(init.body);
       if (String(url).startsWith(publicBanUrl)) {
-        // Public: name, Discord, when/how long, detection category and screenshot, nothing else.
+        // Public: name, Discord, server, when/how long, detection category and screenshot, nothing else.
         const text = allText(JSON.parse(body));
         expect(text).toContain("## Cheater");
         expect(text).toContain("Discord <@533330827287724050>");
+        // 203.0.113.10 is a documentation address: no country, so no flag in front of the name.
+        expect(text).toContain("**Banned** on **Wails Test**");
         expect(text).toContain("permanent");
         expect(text).toContain("Anti Cheat Tamper");
         expect(body).not.toContain("discord:533330827287724050");
         expect(body).not.toContain("fivem:12345");
         expect(body).not.toContain("token:abcdef");
         expect(body).not.toContain("Detection fired");
-        expect(body).not.toContain("Wails Test");
+        expect(body).not.toContain("203.0.113.10");
         continue;
       }
       expect(body).toContain("discord:533330827287724050");
@@ -583,5 +585,41 @@ describe("Discord ban cards", () => {
     expect(text.length).toBeLessThanOrEqual(4_000);
     // Shortened inside the block, never by cutting its closing fence.
     expect(text).toContain("```||");
+  });
+});
+describe("public ban card server line", () => {
+  it("shows the server's country flag and its name without FiveM color codes", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_PUBLIC_BANS = publicBanUrl;
+    dbMock.license.findUnique.mockResolvedValue({
+      id: "license-flag-test",
+      serverName: "^1Los ^7Santos ^5Roleplay",
+      serverIp: "8.8.8.8",
+      settings: { EnableDiscordLogs: false },
+    });
+
+    await observeLicenseDiscordEvent("license-flag-test", {
+      type: "ban:created",
+      data: {
+        ban: {
+          id: "ban-flag",
+          playerId: "player-flag",
+          playerName: "Cheater",
+          reason: "secret",
+          detectionType: "NoClip",
+          bannedBy: "Wails Anticheat",
+          bannedAt: "2026-10-03T10:00:00.000Z",
+          expiresAt: null,
+          player: { playerLicense: "license:primary", identifiers: [] },
+        },
+      },
+    });
+    await flushDiscordWebhookQueue();
+
+    const body = String(fetchMock.mock.calls[0]![1].body);
+    expect(allText(JSON.parse(body))).toContain("**Banned** on 🇺🇸 **Los Santos Roleplay**");
+    expect(body).not.toContain("8.8.8.8");
+    expect(body).not.toContain("secret");
   });
 });

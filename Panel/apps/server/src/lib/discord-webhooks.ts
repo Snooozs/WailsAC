@@ -4,6 +4,7 @@ import { db, type Prisma } from "@wails/database";
 import { EVIDENCE_CAPTURE_ID_REGEX, type LicenseSettings } from "@wails/types";
 
 import { withLicenseSettingsDefaults } from "./license-configuration.js";
+import { countryFlag, serverCountry } from "./server-country.js";
 
 type DiscordField = {
   name: string;
@@ -584,19 +585,32 @@ function discordUserId(identifiers: BanDetails["identifiers"]): string | undefin
   return undefined;
 }
 
+/** sv_hostname as players see it in the server list: without FiveM color codes, shortened. */
+function publicServerName(name: string): string {
+  return clamp(name.replace(/\^\d/g, "").replace(/\s+/g, " ").trim(), 48);
+}
+
 /** Owner decision 2026-10-03: the public ban channel shows the player name, the player's Discord,
- * when and for how long, the detection category, the screenshot and the time. Nothing else: no
- * reason (detection internals or private staff notes), no server, no other identifiers, no clip. */
-function publicBanMessage(context: LicenseWebhookContext, ban: BanDetails, automatic: boolean): DiscordLogMessage {
+ * the server with its country flag, when and for how long, the detection category, the screenshot
+ * and the time. Nothing else: no reason (detection internals or private staff notes), no other
+ * identifiers, no clip. */
+function publicBanMessage(
+  context: LicenseWebhookContext,
+  ban: BanDetails,
+  automatic: boolean,
+  country: string | null,
+): DiscordLogMessage {
   const evidence = evidenceRef(context.id, ban.evidenceUrl);
   const discordId = discordUserId(ban.identifiers);
   const banned = discordTime(ban.bannedAt) ?? md(ban.bannedAt);
   const duration = ban.expiresAt ? `expires ${discordTime(ban.expiresAt) ?? md(ban.expiresAt)}` : "permanent";
+  const flag = countryFlag(country);
+  const server = publicServerName(context.serverName);
   return {
     title: ban.playerName,
     summary: [
       ...(discordId ? [`Discord <@${discordId}>`] : []),
-      `**Banned** ${banned} · ${duration}`,
+      `**Banned** on ${flag ? `${flag} ` : ""}**${md(server || "a Wails server")}** ${banned} · ${duration}`,
     ],
     color: automatic ? COLORS.ban : COLORS.staffBan,
     fields: [
@@ -623,13 +637,8 @@ function evidenceRef(licenseId: string, evidenceUrl: string | null) {
   return EVIDENCE_CAPTURE_ID_REGEX.test(captureId) ? { licenseId, captureId } : undefined;
 }
 
-function banMessage(
-  context: LicenseWebhookContext,
-  ban: BanDetails,
-  audience: "staff" | "public",
-): DiscordLogMessage {
+function banMessage(context: LicenseWebhookContext, ban: BanDetails): DiscordLogMessage {
   const automatic = ban.detectionType !== MANUAL_DETECTION;
-  if (audience === "public") return publicBanMessage(context, ban, automatic);
   const bannedLine = `**Banned** on **${md(context.serverName)}** ${discordTime(ban.bannedAt) ?? md(ban.bannedAt)}`
     + (automatic ? "" : ` by **${md(ban.bannedBy)}**`);
   // A timed ban gets its expiry as a live Discord timestamp in the summary; field values are
@@ -686,11 +695,14 @@ async function dispatchBanCreated(licenseId: string, data: Record<string, unknow
 
   // Clip and screenshot go to the server owner's own channel and the staff channel, never to the
   // public ban channel. They are uploaded to Discord, so that copy outlives an unban.
-  const internal = banMessage(context, ban, "staff");
+  const internal = banMessage(context, ban);
   enqueueGlobalDiscordLog("bans", internal);
   licenseWebhook(context, "MainWebhook", internal);
 
-  enqueueGlobalDiscordLog("publicBans", banMessage(context, ban, "public"));
+  if (process.env[GLOBAL_WEBHOOK_ENV.publicBans]) {
+    const country = await serverCountry(context.serverIp).catch(() => null);
+    enqueueGlobalDiscordLog("publicBans", publicBanMessage(context, ban, ban.detectionType !== MANUAL_DETECTION, country));
+  }
 }
 
 async function dispatchBanDeleted(licenseId: string, data: Record<string, unknown>) {
