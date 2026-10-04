@@ -1180,9 +1180,16 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   - **Periodisch statt nur Boot.** `wailsCheckDebugTools()` (Wireshark/Fiddler/HTTPDebuggerUI/
     Charles/mitmproxy via `tasklist`) lief bisher nur einmal beim Start – ein erst nach dem Boot
     gestartetes Tool blieb für den Rest der Session unsichtbar. Läuft jetzt zusätzlich alle 90s
-    erneut (`scanDebugToolsPeriodically`, self-rescheduling `Citizen.SetTimeout`-Kette, lokal zum
+    erneut (eigene `CreateThread`-Schleife mit `Wait(90000)`, Helfer `scanDebugTools` lokal zum
     Boot-Thread statt neuer Top-Level-Local wegen der 200-Locals-Grenze). Dieselbe, bereits
     permission-geprüfte Node-Export-Funktion, kein neuer Check.
+  - **`tasklist` läuft asynchron (Stand 2026-10-04).** `wailsCheckDebugTools(requestId)` startet
+    `tasklist` per `execFile` (`windowsHide`, 15s Timeout, 8 MiB `maxBuffer`) und liefert genau einmal
+    über `wails:internal:result` (`{ok:true, tool}` oder `{ok:false, error:'tasklist_failed'}`, auch
+    ohne Windows bzw. bei einem Throw); `server.lua` wartet per `callIngress` höchstens 20s. Ein
+    Fehler oder Timeout gilt wie bisher als kein Fund. Vorher blockierte `execSync('tasklist')` den
+    FXServer-Hauptthread beim Boot und alle 90s. Der log-only Hook-Check `wailsCheckExecSyncHook`
+    prüft weiterhin nur `execSync`, nicht `execFile`.
   - **`reportServerTamper` respektiert jetzt DevMode.** Anti-Crack hatte bereits genau eine
     Ausnahme (Panel-seitig, `blacklistUnlessDevMode` unterdrückt den Ban) – aber die LOKALE,
     sofortige Folge (`lockProtectionGate`, jeder aktuell verbundene Spieler fliegt) hat diese

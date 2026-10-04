@@ -7915,29 +7915,39 @@ CreateThread(function()
 
     -- Debug/analysis-tool scan (Wireshark/Fiddler/HTTPDebuggerUI etc. - forbidden by ToS while
     -- the anticheat is running). The boot preflight above has already guaranteed that the required
-    -- child_process permission exists; this plain synchronous export needs no ingress connection.
-    local debugToolOk, foundTool = pcall(function() return ingress():wailsCheckDebugTools() end)
+    -- child_process permission exists; this export needs no ingress connection. ingress.js runs
+    -- tasklist asynchronously and delivers through wails:internal:result, so the scan yields this
+    -- thread instead of blocking the server. A failed or timed-out scan counts as no finding.
+    -- Local to this thread (not a new top-level local) - this file is one main function and every
+    -- top-level local counts against its 200-local compile limit.
+    local DEBUG_TOOL_SCAN_TIMEOUT_MS = 20000
+    local function scanDebugTools()
+        local scanResult = callIngress(function(requestId)
+            ingress():wailsCheckDebugTools(requestId)
+        end, DEBUG_TOOL_SCAN_TIMEOUT_MS)
+        if scanResult.ok == true and type(scanResult.tool) == 'string' then return scanResult.tool end
+        return nil
+    end
+    local debugToolOk, foundTool = pcall(scanDebugTools)
     if debugToolOk and foundTool then
         reportServerTamper('debug/analysis tool detected: ' .. tostring(foundTool))
         return
     end
     -- The above was boot-only, so a tool started any time after boot went unseen for the rest of
-    -- the session. Re-run the identical, already-permission-gated scan on a recurring timer;
+    -- the session. Re-run the identical, already-permission-gated scan on a recurring loop;
     -- reportServerTamper is what actually enforces (and is itself DevMode-aware), this only
-    -- widens when the check runs. Local to this thread (not a new top-level local) - this file is
-    -- one main function and every top-level local counts against its 200-local compile limit.
+    -- widens when the check runs.
     local DEBUG_TOOL_RESCAN_INTERVAL_MS = 90000
-    local function scanDebugToolsPeriodically()
-        Citizen.SetTimeout(DEBUG_TOOL_RESCAN_INTERVAL_MS, function()
-            local rescanOk, rescanTool = pcall(function() return ingress():wailsCheckDebugTools() end)
+    CreateThread(function()
+        while true do
+            Wait(DEBUG_TOOL_RESCAN_INTERVAL_MS)
+            local rescanOk, rescanTool = pcall(scanDebugTools)
             if rescanOk and rescanTool then
                 reportServerTamper('debug/analysis tool detected (periodic scan): ' .. tostring(rescanTool))
                 return
             end
-            scanDebugToolsPeriodically()
-        end)
-    end
-    scanDebugToolsPeriodically()
+        end
+    end)
 
     -- Log-only until confirmed clean against a real box (see ENFORCE_EXPERIMENTAL_CHECKS above).
     if not runExperimentalChecks() then return end

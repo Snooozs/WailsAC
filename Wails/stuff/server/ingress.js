@@ -590,11 +590,13 @@ process.on('uncaughtException', (err) => latchNodeRuntimeFault('UNCAUGHT EXCEPTI
 let _childProcess = null;
 let _execSync = null;
 let _execFileSync = null;
+let _execFile = null;
 let _workerThreads = null;
 try {
     _childProcess = require('node:child_process');
     _execSync = _childProcess.execSync;
     _execFileSync = _childProcess.execFileSync;
+    _execFile = _childProcess.execFile;
 } catch (e) {}
 try {
     _workerThreads = require('node:worker_threads');
@@ -1376,15 +1378,49 @@ const DEBUG_TOOL_PROCESSES = [
     'mitmproxy.exe',
 ];
 
-registerPrivateExport('wailsCheckDebugTools', () => {
-    if (process.platform !== 'win32' || !_execSync) return null;
-    try {
-        const stdout = _execSync('tasklist').toString().toLowerCase();
-        for (const proc of DEBUG_TOOL_PROCESSES) {
-            if (stdout.includes(proc)) return proc;
-        }
-    } catch (e) {}
+// Asynchronous on purpose: a synchronous tasklist blocked the FXServer main thread, on a busy
+// Windows host for seconds, at boot and on every periodic rescan. Every path delivers exactly once.
+const DEBUG_TOOL_SCAN_TIMEOUT_MS = 15000;
+const DEBUG_TOOL_SCAN_MAX_BUFFER = 8 * 1024 * 1024;
+function debugToolInTasklist(stdout) {
+    const listing = String(stdout).toLowerCase();
+    for (const proc of DEBUG_TOOL_PROCESSES) {
+        if (listing.includes(proc)) return proc;
+    }
     return null;
+}
+
+registerPrivateExport('wailsCheckDebugTools', (requestId) => {
+    let delivered = false;
+    const finish = (result) => {
+        if (delivered) return;
+        delivered = true;
+        try { deliverResult(requestId, result); } catch (_) {}
+    };
+    if (process.platform !== 'win32') {
+        finish({ ok: true, tool: null });
+        return;
+    }
+    try {
+        if (typeof _execFile !== 'function') throw new Error('execFile unavailable');
+        _execFile('tasklist', [], {
+            windowsHide: true,
+            timeout: DEBUG_TOOL_SCAN_TIMEOUT_MS,
+            maxBuffer: DEBUG_TOOL_SCAN_MAX_BUFFER,
+        }, (error, stdout) => {
+            if (error) {
+                finish({ ok: false, error: 'tasklist_failed' });
+                return;
+            }
+            try {
+                finish({ ok: true, tool: debugToolInTasklist(stdout) });
+            } catch (_) {
+                finish({ ok: false, error: 'tasklist_failed' });
+            }
+        });
+    } catch (_) {
+        finish({ ok: false, error: 'tasklist_failed' });
+    }
 });
 
 // checkHooks-equivalent (ported from the pre-rewrite project's auth.js) - detects a monkey-patched
