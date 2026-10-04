@@ -230,10 +230,52 @@ local wailsRuntimeStartedOnce = wailsRuntimeExportsReady
 -- Wails' answer to IsInstalledEventIgnored, per event name (see isIgnoredEvent). Declared here so
 -- the Wails stop handler below can drop it.
 local ignoredEventCache = { entries = {}, count = 0, resetAt = nil }
+
+-- Every place in this file that swallows an event reports it here, throttled per kind and event,
+-- and Wails writes it to the devlog. Diagnostics only: nothing in this table decides whether an
+-- event passes. Drops were silent before, which left "menus do not open" on a customer server
+-- without a single log line. One table, not a row of locals: the main chunk's 200-local budget.
+local dropDiagnostics = { reportedAt = {}, tracked = 0, notReadyCount = 0, notReadySample = nil }
+-- `target` is the player a server-side drop concerns (the event's sender); the client ignores it.
+function dropDiagnostics.report(kind, eventName, detail, target)
+    if not wailsRuntimeExportsReady then return end
+    if originalType(eventName) ~= 'string' or eventName == '' then eventName = '?' end
+    eventName = originalStringSub(eventName, 1, 96)
+    local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+    local key = kind .. '\0' .. eventName
+    local last = dropDiagnostics.reportedAt[key]
+    if last and now >= last and now - last < 30000 then return end
+    if last == nil then
+        dropDiagnostics.tracked = dropDiagnostics.tracked + 1
+        if dropDiagnostics.tracked > 256 then dropDiagnostics.reportedAt, dropDiagnostics.tracked = {}, 1 end
+    end
+    dropDiagnostics.reportedAt[key] = now
+    originalPcall(function()
+        originalExports.Wails:ReportInstalledDrop(kind, eventName, originalTostring(detail or ''), target)
+    end)
+end
+-- While Wails is not ready nothing can be reported, so the drops are counted and reported once it
+-- is back (a `restart Wails` swallows every event of every managed resource until then).
+function dropDiagnostics.notReady(eventName)
+    if not wailsRuntimeStartedOnce then return end
+    dropDiagnostics.notReadyCount = dropDiagnostics.notReadyCount + 1
+    if originalType(eventName) == 'string' then dropDiagnostics.notReadySample = eventName end
+end
+function dropDiagnostics.flushNotReady()
+    local count = dropDiagnostics.notReadyCount
+    if count < 1 or originalType(originalCreateThread) ~= 'function' then return end
+    local sample = dropDiagnostics.notReadySample
+    dropDiagnostics.notReadyCount, dropDiagnostics.notReadySample = 0, nil
+    originalCreateThread(function()
+        dropDiagnostics.report('wails-not-ready', sample, ('%d event(s) dropped'):format(count))
+    end)
+end
+
 local function refreshInstalledRuntimeReadiness()
     if isServer or wailsProviderExportsReady and targetRuntimeBootstrapComplete then
         wailsRuntimeExportsReady = true
         wailsRuntimeStartedOnce = true
+        dropDiagnostics.flushNotReady()
     end
 end
 if originalType(originalAddEventHandler) == 'function' then
@@ -552,6 +594,25 @@ local function refreshEventSubstitution()
     return true
 end
 
+-- Follow the seed instead of reading it once. It changes with every Wails boot, and the managed
+-- block carries no dependency on Wails (2026-09-27), so a resource above `ensure Wails` in
+-- server.cfg registers its handlers before any seed exists, and every resource outlives a
+-- `restart Wails`. Read once, such a server resource kept no routing names (or the old ones) while
+-- clients sent the new ones: every client->server event of that resource vanished for the rest of
+-- the boot, without a log line - menus waiting on a server answer simply never opened. The server
+-- branch registers a listener that re-registers its routes; the client only needs the new names.
+local tokenSeedListeners = {}
+if originalType(AddStateBagChangeHandler) == 'function' then
+    originalPcall(AddStateBagChangeHandler, 'wailsEventSubstitutionSeed', 'global', function(_, _, value)
+        if originalType(value) == 'string' and #value >= 16 then
+            eventSubstitution, eventInverseSubstitution = generateSubstitution(value)
+        else
+            eventSubstitution, eventInverseSubstitution = nil, nil
+        end
+        for index = 1, #tokenSeedListeners do originalPcall(tokenSeedListeners[index]) end
+    end)
+end
+
 local isIgnoredEvent = LPH_NO_VIRTUALIZE(function(eventName)
     if not validEventName(eventName) then return false end
     if ignoredEventExact[eventName] == true
@@ -728,6 +789,9 @@ if isServer then
         -- Rejected silently: a late packet is ordinary network behaviour, not evidence.
         local stampNumber = tonumber(stamp)
         if not stampNumber or math.abs(originalGetGameTimer() - stampNumber) > 10000 then
+            dropDiagnostics.report('signature-stale', eventName, stampNumber
+                and ('stamp off by %dms'):format(math.floor(originalGetGameTimer() - stampNumber))
+                or 'unreadable stamp', sender)
             return nil
         end
         if not consumeRoutingSignature(sender, eventName, decoded) then
@@ -851,6 +915,40 @@ if isServer then
         end
         protectedEventDispatchers[eventName] = registration or true
         return true
+    end
+
+    -- A new seed (Wails started after this resource, or restarted): drop the routes under the old
+    -- names and register every protected event under the new ones. Without this, the events this
+    -- resource registered before the seed existed never got a route at all.
+    tokenSeedListeners[#tokenSeedListeners + 1] = function()
+        local stale = {}
+        for eventName, registration in pairs(tokenizedDispatchers) do
+            stale[#stale + 1] = { name = eventName, registration = registration }
+        end
+        for index = 1, #stale do
+            local registration = stale[index].registration
+            if registration ~= true and type(originalRemoveEventHandler) == 'function' then
+                originalPcall(originalRemoveEventHandler, registration)
+            end
+            tokenizedDispatchers[stale[index].name] = nil
+        end
+        if not eventTokenizationReady() then return end
+        local registered = 0
+        for eventName in pairs(protectedEventDispatchers) do
+            if ensureTokenizedDispatcher(eventName) then registered = registered + 1 end
+        end
+        if registered > 0 and type(originalCreateThread) == 'function' and type(originalWait) == 'function' then
+            -- The seed is published while Wails' own chunk is still loading, before its exports
+            -- answer; report once it is up, for at most ten seconds.
+            originalCreateThread(function()
+                for _ = 1, 20 do
+                    if wailsRuntimeExportsReady then break end
+                    originalWait(500)
+                end
+                dropDiagnostics.report('routes-reregistered', currentResourceName,
+                    ('%d route(s) registered, %d replaced'):format(registered, #stale))
+            end)
+        end
     end
 
     local function addProtectedEventHandler(eventName, callback)
@@ -1565,12 +1663,16 @@ else
             -- framework bootstrap traffic is not held behind an authorization bridge that does
             -- not exist yet.
             if wailsRuntimeBootstrapPending() then return callback(...) end
-            if not wailsRuntimeExportsReady then return nil end
+            if not wailsRuntimeExportsReady then
+                dropDiagnostics.notReady(eventName)
+                return nil
+            end
             if clientNetworkEvents[eventName] == true
                 and not isIgnoredEvent(eventName)
                 and not authoritativeServerCallback()
                 and foreignLocalDispatchBlocked(eventName)
             then
+                dropDiagnostics.report('local-dispatch-blocked', eventName)
                 return
             end
             return callback(...)
@@ -1654,7 +1756,10 @@ else
     -- A local trigger into a network-registered handler: managed-caller provenance, then the
     -- dispatch with the local-dispatch flag held. Virtualized.
     local function triggerNetEventLocally(eventName, ...)
-        if not managedCallerInfo() then return nil end
+        if not managedCallerInfo() then
+            dropDiagnostics.report('local-trigger-no-caller', eventName)
+            return nil
+        end
         local previousDispatch = localEventDispatchActive[eventName]
         if clientNetworkEvents[eventName] == true then localEventDispatchActive[eventName] = true end
         local results = originalTablePack(originalPcall(originalTriggerEvent, eventName, ...))
@@ -1668,7 +1773,10 @@ else
             if wailsRuntimeBootstrapPending() then
                 return originalTriggerEvent(eventName, ...)
             end
-            if not wailsRuntimeExportsReady then return nil end
+            if not wailsRuntimeExportsReady then
+                dropDiagnostics.notReady(eventName)
+                return nil
+            end
             if not validEventName(eventName) then return nil end
             if isCfxLocalExportEvent(eventName) or isIgnoredEvent(eventName) then
                 return originalTriggerEvent(eventName, ...)
@@ -1716,10 +1824,10 @@ else
     end
 
     local function authorizeInstalledServerEvent(eventName, caller, packedArgs)
-        if not validEventName(eventName) then return false end
+        if not validEventName(eventName) then return false, 'invalid-name' end
         local rpcName = installedRpcName(eventName, packedArgs[1])
-        if rpcName == false then return false end
-        if type(caller) ~= 'table' then return false end
+        if rpcName == false then return false, 'invalid-callback-name' end
+        if type(caller) ~= 'table' then return false, 'no-managed-caller' end
         local authorizer = acquireInstalledEventAuthorizer()
         -- Pre-Wails calls have already taken the native route in the outer wrapper. From this point
         -- onward the caller is proven and may temporarily retain its route only while the live
@@ -1736,7 +1844,7 @@ else
         end
         if result == true then return true end
         if result == 'pending' then return nil, 'pending' end
-        return false
+        return false, 'bridge-refused'
     end
 
     local generateRoutingSignature
@@ -1809,6 +1917,7 @@ else
         if bootstrapAllowed == true or bootstrapState == 'pending' then
             return dispatchInstalledServerEvent(record)
         end
+        dropDiagnostics.report('server-event-dropped', record.eventName, bootstrapState or 'refused')
         return nil
     end
 
@@ -1876,7 +1985,10 @@ else
             if wailsRuntimeBootstrapPending() then
                 return bootstrapServerSend(originalTriggerServerEvent, eventName, nil, false, ...)
             end
-            if not wailsRuntimeExportsReady then return nil end
+            if not wailsRuntimeExportsReady then
+                dropDiagnostics.notReady(eventName)
+                return nil
+            end
             if isIgnoredEvent(eventName) then return originalTriggerServerEvent(eventName, ...) end
             return sendManagedServerEvent(eventName, ...)
         end)
@@ -1886,7 +1998,10 @@ else
             if wailsRuntimeBootstrapPending() then
                 return bootstrapServerSend(originalTriggerLatentServerEvent, eventName, bps, true, ...)
             end
-            if not wailsRuntimeExportsReady then return nil end
+            if not wailsRuntimeExportsReady then
+                dropDiagnostics.notReady(eventName)
+                return nil
+            end
             if isIgnoredEvent(eventName) then return originalTriggerLatentServerEvent(eventName, bps, ...) end
             return sendManagedLatentServerEvent(eventName, bps, ...)
         end)
@@ -1951,6 +2066,12 @@ local hookArgument = {
     fifth = LPH_NO_VIRTUALIZE(function(_, _, _, _, value) return value end),
     yes = LPH_NO_VIRTUALIZE(function() return true end),
     no = LPH_NO_VIRTUALIZE(function() return false end),
+    -- A false toggle cannot travel as the detail on the client (sendObservation sends the target in
+    -- its place), so the client side gets 1/0. The server keeps the boolean its rules evaluate.
+    toggle = LPH_NO_VIRTUALIZE(function(_, value)
+        if isServer then return value end
+        return (value == true or value == 1) and 1 or 0
+    end),
 }
 
 local provenanceCheckedNatives = {
@@ -1960,6 +2081,8 @@ local provenanceCheckedNatives = {
     SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
     NetworkResurrectLocalPlayer = true,
     SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
+    -- Invincibility a script holds on the player (creator, spawn protection) excuses AntiInvincible.
+    SetEntityInvincible = true, SetPlayerInvincible = true, SetEntityCanBeDamaged = true,
     -- Attribution and the settle window excuse a camera from the freecam checks.
     CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
     DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
@@ -2198,10 +2321,10 @@ installHook('SetEntityProofs', 'protection', playerPedTarget, LPH_NO_VIRTUALIZE(
         p7 = p7, drownProof = drownProof,
     }
 end))
-installHook('SetEntityCanBeDamaged', 'protection', playerPedTarget, hookArgument.second)
-installHook('SetEntityInvincible', 'protection', playerPedTarget, hookArgument.second)
+installHook('SetEntityCanBeDamaged', 'protection', playerPedTarget, hookArgument.toggle)
+installHook('SetEntityInvincible', 'protection', playerPedTarget, hookArgument.toggle)
 if not isServer then installHook('NetworkResurrectLocalPlayer', 'protection') end
-installHook('SetPlayerInvincible', 'protection', playerTarget, hookArgument.second)
+installHook('SetPlayerInvincible', 'protection', playerTarget, hookArgument.toggle)
 
 for _, nativeName in ipairs({ 'RestorePlayerStamina', 'ResetPlayerStamina' }) do
     installHook(nativeName, 'stamina', playerTarget)

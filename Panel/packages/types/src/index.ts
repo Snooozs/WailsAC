@@ -794,14 +794,47 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   StateBagCrashPayload: false,
 });
 
-/** Detections a freshly created license starts without (owner decision 2026-10-02); every other
- * detection starts enabled. Toggles whose required list is empty by default stay off as well,
- * because the resource rejects such a policy and keeps protection closed. */
+/** Detections that have not run on a live server yet. The configuration page shows them with a Beta
+ * badge, and a freshly created license starts without them (see NEW_LICENSE_DISABLED_DETECTIONS). */
+export const UNVERIFIED_DETECTIONS: readonly string[] = [
+  "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits", "AntiRemoteExplosions",
+  "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
+  "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
+  "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
+  "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiStateBagCrash",
+  "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse",
+  "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
+  "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
+  "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiFreeCamInput", "AntiFreeCamLookAway",
+  "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4",
+];
+
+/** Client-created entities never carry server provenance: an installed hook mints an entity intent
+ * only for server-side creation (CreateVehicleServerSetter, txAdmin). A framework that spawns
+ * vehicles, props or peds on the client (ESX.Game.SpawnVehicle, the default) is therefore cancelled
+ * and banned by these three on every spawn. Live evidence 2026-10-03: five bans and a garage that did
+ * not work on a client-spawn server. A server that spawns everything server-side can switch them on. */
+export const CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS: readonly string[] = [
+  "SpawnVehicle",
+  "SpawnObject",
+  "SpawnPed",
+];
+
+/** Detections a freshly created license starts without; every other detection starts enabled.
+ * Owner decision 2026-10-02 (the first four), extended 2026-10-03 after 17 false bans in three days
+ * on one new license, all unbanned by the owner: every unverified detection and the three that are
+ * incompatible with client-side spawning start off. A false ban costs a customer more than a missed
+ * detection. Toggles whose required list is empty by default stay off as well, because the resource
+ * rejects such a policy and keeps protection closed. */
 export const NEW_LICENSE_DISABLED_DETECTIONS: readonly string[] = [
-  "Invisible",
-  "AntiInternalCheatV1",
-  "AntiInternalCheatV3",
-  "AntiInternalCheatV4",
+  ...new Set([
+    "Invisible",
+    "AntiInternalCheatV1",
+    "AntiInternalCheatV3",
+    "AntiInternalCheatV4",
+    ...CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS,
+    ...UNVERIFIED_DETECTIONS,
+  ]),
 ];
 
 /** Written once when a license is created (redeem, payment) and by the dashboard's reset. It is

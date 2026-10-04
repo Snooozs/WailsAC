@@ -64,6 +64,7 @@ import {
   DEFAULT_LEGACY_DETECTION_POLICY,
   DEFAULT_LICENSE_CONFIGURATION,
   NEW_LICENSE_CONFIGURATION,
+  UNVERIFIED_DETECTIONS as UNVERIFIED_DETECTION_LIST,
   disableLegacyDetectionsWithEmptyLists,
   LEGACY_LIST_REQUIREMENTS,
   type LegacyDetectionPolicy,
@@ -453,19 +454,9 @@ const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
   AntiNetEventAbuse: "Blocks four engine events until the next restart.",
 });
 
-/** Not yet run on a live server: shown as a small Beta badge instead of a paragraph. */
-const UNVERIFIED_DETECTIONS = new Set<string>([
-  "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits", "AntiRemoteExplosions",
-  "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
-  "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
-  "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
-  "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiStateBagCrash",
-  "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse",
-  "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
-  "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
-  "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiFreeCamInput", "AntiFreeCamLookAway",
-  "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4",
-]);
+/** Not yet run on a live server: shown as a small Beta badge instead of a paragraph. The list is
+ * shared with the license defaults, which start these off. */
+const UNVERIFIED_DETECTIONS = new Set<string>(UNVERIFIED_DETECTION_LIST);
 
 function detectionWarning(key: string) {
   return DETECTION_WARNINGS[key];
@@ -474,6 +465,9 @@ function detectionWarning(key: string) {
 function optionDescription(key: string) {
   if (key === "AntiWeaponSpawner") {
     return "Detects spawned weapons. Change the weapon lists while the server is empty.";
+  }
+  if (key === "SpawnVehicle" || key === "SpawnObject" || key === "SpawnPed") {
+    return "Only for servers that spawn every vehicle, prop and ped on the server. Entities a script creates on the client (for example ESX.Game.SpawnVehicle in a garage) are cancelled and the player is banned, so leave this off if your garages or shops spawn on the client.";
   }
   if (key === "AntiLuaMenu") {
     return "Detects known cheat-menu texture dictionaries that stay loaded across repeated checks. Legitimate baseline, installed-script exceptions and your exact-name whitelist are excluded.";

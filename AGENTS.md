@@ -505,6 +505,16 @@ Panel/
   Keys bestehender Lizenzen auf. Nie den Fallback auf „an“ drehen: sonst schaltet jeder neue
   Detection-Key bei allen Bestandskunden still scharf (Regel Nr. 4). Der JSONB-Datenbankdefault
   bleibt bewusst „alles aus“ (fail-safe, keine Migration).
+  **Erweitert 2026-10-03 (Owner-Freigabe, nicht ausgerollt):** `NEW_LICENSE_DISABLED_DETECTIONS` enthält
+  zusätzlich jede Detection aus `UNVERIFIED_DETECTIONS` (Beta-Liste, jetzt in `@wails/types`, vom Panel
+  für das Badge mitgenutzt) und `CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS` (`SpawnVehicle`, `SpawnObject`,
+  `SpawnPed`). Grund: 17 Fehlbans in drei Tagen auf einer einzigen neuen Lizenz, alle vom Owner
+  entbannt. Die drei Spawn-Lanes canceln und bannen **jedes** client-erzeugte Netzwerk-Entity, weil ein
+  Entity-Intent nur über den server-seitigen Export `ObserveInstalledAction` (oder txAdmin) entsteht —
+  `ESX.Game.SpawnVehicle` (Standard bei Garage/Shop, `SpawnVehicles = 'client'`) bekommt nie Provenance, das
+  Auto wird gecancelt, bevor der Ban kommt. Nur für Server, die alles server-seitig spawnen. Bestehende
+  Lizenzen bleiben unverändert (der Fallback bleibt „aus“, Beta-Liste und Spawn-Trio wirken nur bei neuen
+  Lizenzen und beim Dashboard-Reset). Test: `license-configuration.test.ts`.
 - **Produktions-Deploy und Wartungsseite (Stand 2026-10-03).** Vor den Containern sitzt in
   Produktion **Apache** (`/etc/apache2/sites-available/wails.conf`: `wailsac.eu` → web auf
   `127.0.0.1:3001`, `api.wailsac.eu` → server auf `:3000`, `ingress.wailsac.eu` → `:3002`), nicht
@@ -1487,6 +1497,28 @@ deployed/getestet.
   verlangt sie nicht mehr. Der Validator in `ingress.js` akzeptiert jetzt alle Installer-Warnungen;
   vorher machte `started_before_wails` bei eingeschaltetem Auto Clientloader den ganzen Bericht
   ungültig, und `server.lua` schloss daraufhin das Protection-Gate.
+  **Die Token-Routen folgen dem Seed (Stand 2026-10-03, von Claude; nicht released, nie auf einem
+  FXServer gelaufen).** Bis dahin legte `shared.lua` die tokenisierte Server-Route
+  (`ensureTokenizedDispatcher`) nur beim Registrieren eines Handlers an. Eine Resource vor
+  `ensure Wails` registrierte ohne Seed, Clients sendeten tokenisiert, und jedes Client→Server-Event
+  dieser Resource verschwand für den ganzen Boot ohne Logzeile (gleiches nach `restart Wails`, der
+  Seed wechselt pro Boot). Verdacht für die kaputten Menüs bei einem Kundenserver (Umkleide, Garage, Funk,
+  Türen), nicht live bestätigt. Jetzt hört `shared.lua` per
+  `AddStateBagChangeHandler('wailsEventSubstitutionSeed', 'global', …)` auf den Seed; der Server-Zweig
+  entfernt die alten Token-Handler und registriert jede geschützte Route unter dem neuen Namen.
+  **`ensure Wails` muss deshalb nicht zuerst stehen.** Wails löscht den Seed nie, es überschreibt ihn
+  nur: Clients bleiben beim Wechsel tokenisiert, Pakete auf alte Namen finden keinen Handler mehr und
+  landen nie im Plaintext-Honeypot (der bannt nicht ausnehmbar als `AntiTriggerServerEvent`). Test:
+  Seed-Follow-Vektor in `test-shared-installer.mjs` (Seed nach allen Registrierungen, Seed-Wechsel,
+  Mutation ohne Listener schlägt fehl). Offen für den Livetest: ob FXServer den serverseitigen
+  Change-Handler auch für einen serverseitigen GlobalState-Schreibvorgang auslöst.
+  **Stille Abwürfe sind sichtbar.** `shared.lua` meldet jede Stelle, an der es ein Event verwirft
+  (`dropDiagnostics`: Wails nicht bereit, lokaler Dispatch blockiert, lokaler Trigger ohne Aufrufer,
+  Server-Event nicht gesendet samt Grund aus `authorizeInstalledServerEvent`, veraltete Signatur,
+  Routen neu registriert), gedrosselt auf einmal pro Art und Event in 30 s, über den Export
+  `ReportInstalledDrop` (Client: `secureSend('installed_drop')`, ≤ 30/min; Server: ≤ 30/min pro
+  Resource). Beide Seiten schreiben nur ins Dev-Log, nie eine Detection, nie ein Ban, nie eine
+  Entscheidung über das Event.
 - **Der Auto Clientloader konvertiert keine Resource, die vor Wails gestartet ist** (Owner-Vorgabe
   2026-09-23). `ingress.js` hält beim Laden (erstes Wails-Script) fest, welche Resources schon
   `started`/`starting` sind — `server.cfg` davor oder als Abhängigkeit vorher gestartet — und merkt
@@ -1629,7 +1661,7 @@ deployed/getestet.
   vergleicht es; ein neuer serverseitiger Witness braucht dort einen Eintrag. Entsprechend installiert
   `shared.lua` auf dem Client nur Hooks für `provenanceCheckedNatives` (der Injection-Guard umschließt
   die bewachten Natives unverändert) und keine Entity-Intent-Hooks (Intents sind eine serverseitige
-  Autorität). `shared.js` gatet clientseitig auf `clientObservedNatives` (23 Natives);
+  Autorität). `shared.js` gatet clientseitig auf `clientObservedNatives` (26 Natives, seit 2026-10-04 inkl. der drei Invincible-Setter, siehe `AntiInvincible`);
   `test-shared-installer.mjs` gleicht Lua, JS und Client ab. Serverseitige Instrumentierung ist
   unverändert. Entfernt wurden außerdem die nie gelesene Textur-Autorisierung
   (`UpdateInstalledTextureAuthorization`/`IsInstalledTextureAllowed`) und der tote Intent-Zweig.
@@ -1732,6 +1764,8 @@ deployed/getestet.
   Entity-Intent zur Unterscheidung. Hochstufen erst mit Livedaten. Serverseitig löschen ist strukturell
   unmöglich (ein nicht repliziertes Fahrzeug hat dort weder Handle noch NetId); die Detection sitzt
   deshalb clientseitig mit der bekannten Grenze.
+- **`AntiInvincible` hat seit 2026-10-03 dieselbe Creator-Ausnahme** (Livefehlban „Player invincibility native stayed enabled“ ~3 s nach Creator-Start; Owner-Freigabe nach Regel Nr. 2, nie auf einem FXServer gelaufen): `invincible-flag`/`invincible-damageable` werden bei fremdem NUI-Fokus oder `transitionSettling` übersprungen und ihre Strikes zurückgesetzt. Restrisiko wie bei `Invisible`: NUI-Fokus ist client-seitig setzbar, hält aber den Spieler vom Spielen ab. Die Server-Lane `AntiReplicatedPlayerFlags` ist davon unberührt. **Seit 2026-10-04 zusätzlich:** Setzt ein instrumentiertes Script (herkunftsgeprüft, nie injizierter Code) `SetPlayerInvincible`/`SetEntityInvincible`/`SetEntityCanBeDamaged` auf den eigenen Spieler, merkt sich `client.lua` das lokal pro Resource und Zustand (`installedProtectionHolders`, an den Ped gebunden außer bei `SetPlayerInvincible`, gelöscht durch den Gegenwert derselben Resource oder ihren Stopp); solange einer hält, urteilt die jeweilige Teilprüfung nicht. Anlass: Livefehlban ~14 s nach dem Schließen des Creators auf 0.4.23 (der NUI-Fokus-Skip war schon drin). Nichts davon geht an den Server. Restrisiko: eigener Code einer instrumentierten Resource (oder einer JS-Resource, ohne Herkunftsprüfung) kann so Unverwundbarkeit freischalten; die Server-Lane bleibt.
+- **`AntiTeleportInVehicle`s Legacy-Lane (doppeltes `CEventNetworkPlayerEnteredVehicle`) urteilt nur über das Einsteigen, nie über einen Sitzwechsel** (Stand 2026-10-04, Livefehlban durch ein Sitzwechsel-Script; Owner-Freigabe nach Regel Nr. 2, nie auf einem FXServer gelaufen). Ein Event in das Auto, in dem der Sampler den Spieler schon sah (`state.lastVehicle`) oder in das er vor ≥ 250 ms (≤ 10 s) schon eingestiegen ist, zählt nicht. Restlücke: ein Menü, das wiederholt in dasselbe Auto warpt, ohne dazwischen auszusteigen.
 - **`Invisible` überspringt NUI-Fokus und Übergänge** (`IsNuiFocused`, derselbe Skip wie
   `AntiFreeCam`; ein Character-Creator dauert Minuten, der `appearance`-Grant nur 3000 ms). Restrisiko
   bekannt und selbstbegrenzend: wer NUI-Fokus hält, kann sich nicht bewegen. Der `resetStrike` im Skip ist
@@ -2100,8 +2134,15 @@ deployed/getestet.
   den ersten 180 s nach Join oder Bucket-Wechsel wird von dieser Lane nicht beurteilt, und auf Servern
   mit NPC-Population kann eine spätere Population-Welle (z. B. Respawn im Krankenhaus) weiterhin einen
   Type-5-Ped erzeugen, den der Ped selbst nicht von einem Menü-Spawn unterscheidet — Population-Nachweis
-  (Types 1–4) und Nähe-Regel wurden erwogen und vom Owner bewusst nicht gewählt; erst Livedaten aus der
-  Reason entscheiden. `SpawnVehicle` (released-Lane) teilt dieselbe Marker-Annahme, hat aber echte
+  (Types 1–4) wurde erwogen und nicht gewählt. **Nähe-Regel seit 2026-10-03 (Owner-Freigabe nach Regel
+  Nr. 2, nie auf einem FXServer gelaufen):** Livedaten der Reason (generischer Passant `a_m_m_genfat_02`,
+  `dist=29m`, `pop=5`, `script=nil`, ~0,3 s nach Ablauf des 180-s-Fensters) zeigten, dass die Lane nach dem
+  Fenster den ersten Ambient-Ped bannt. `releasedPedArrival.banRadius` (10 m) hält jetzt:
+  `handleUnattributedReleasedPed` urteilt nur, wenn der Ped ≤ 10 m vom Ped des Senders entsteht
+  (Menü-Spawn), und läuft **vor** jedem Grant-/Intent-Zugriff, damit ein unbeurteilter Ped keinen Intent
+  des nächsten echten Spawns frisst. Weiter weg: weder Cancel noch Ban, nur Dev-Log; eine unlesbare
+  Position ist „nicht nah“. Restlücke: ein Menü, das den Ped erst > 10 m entfernt erzeugt, wird hier nicht
+  mehr gesehen. `SpawnVehicle` (released-Lane) teilt dieselbe Marker-Annahme, hat aber echte
   Zusatzsignale (`HasVehicleBeenOwnedByPlayer`, Staged-Evidenz) und ist hier nicht angefasst.
   AntiKill cancelt zusätzlich jeden Kugeltreffer (`damageType` 3/10) auf
   einen fremden Spieler, dessen Payload-Waffe der Schütze laut Replikation nicht hält, auch mit

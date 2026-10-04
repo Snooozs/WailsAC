@@ -2070,7 +2070,7 @@ function isIgnoredEvent(eventName) {
     "ReviveInjuredPed", "NetworkResurrectLocalPlayer", "GiveWeaponToPed", "GiveDelayedWeaponToPed",
     "SetRunSprintMultiplierForPlayer", "SetSwimMultiplierForPlayer", "SetPedMoveRateOverride",
     "CreateCam", "CreateCamera", "CreateCamWithParams", "CreateCameraWithParams", "DestroyCam",
-    "DestroyAllCams", "RenderScriptCams",
+    "DestroyAllCams", "RenderScriptCams", "SetEntityInvincible", "SetPlayerInvincible", "SetEntityCanBeDamaged",
   ]);
 
   function wrap(name, action, predicate, detailResolver) {

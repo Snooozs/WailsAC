@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS,
+  UNVERIFIED_DETECTIONS,
   defaultLegacyDetectionPolicy,
   disableLegacyDetectionsWithEmptyLists,
   isLegacyDetectionPolicy,
@@ -59,10 +61,29 @@ describe("license settings", () => {
       expect(created[key], key).toBe(false);
     }
     expect(created).toMatchObject({
-      Teleport: true, NoClip: true, AimBot: true, AntiVehicleHijack: true,
+      Teleport: true, NoClip: true, AimBot: true,
       WeaponBlacklist: true, VehicleBlacklist: true, ObjectBlacklist: true, ExplosionBlacklist: true,
     });
     expect(created).not.toHaveProperty("AntiNoClipDescent");
+  });
+
+  it("starts a new license without the unverified detections and the client-spawn-incompatible ones", () => {
+    // 17 false bans in three days on one new license, all unbanned by the owner (2026-10-03):
+    // SpawnVehicle/SpawnObject/SpawnPed cancel and ban every client-created entity, which is how
+    // ESX spawns garage and shop vehicles, and the unverified lanes had never run on a live server.
+    const created = defaultLicenseConfiguration();
+    for (const key of CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS) expect(created[key], key).toBe(false);
+    expect(CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS).toEqual(["SpawnVehicle", "SpawnObject", "SpawnPed"]);
+    for (const key of UNVERIFIED_DETECTIONS) {
+      if (key in created) expect(created[key], key).toBe(false);
+    }
+    // The three exist as keys, so the exclusion is real and not a typo that matches nothing.
+    for (const key of CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS) expect(key in created, key).toBe(true);
+    // Existing licenses are untouched: the defaults only reach new licenses and the dashboard reset.
+    expect(withLicenseConfigurationDefaults({ SpawnVehicle: true, AntiVehicleHijack: true }))
+      .toMatchObject({ SpawnVehicle: true, AntiVehicleHijack: true });
+    // The proven verified lanes stay on by default.
+    expect(created).toMatchObject({ Teleport: true, NoClip: true, AimBot: true, SpeedHack: true });
   });
 
   it("never switches a detection on for an existing license that is missing the key", () => {

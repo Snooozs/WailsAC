@@ -1644,7 +1644,9 @@ function WailsSessionSecurityPrivate.buildStartedResourceCatalog()
     local count = math.min(GetNumResources(), 2048)
     for index = 0, count - 1 do
         local name = GetResourceByFindIndex(index)
-        if type(name) == 'string' and #name >= 1 and #name <= 128
+        -- The client accepts exactly this (any name without control characters); a stricter
+        -- client check than this filter is a session drop for every player.
+        if type(name) == 'string' and #name >= 1 and #name <= 128 and not name:find('%c')
             and GetResourceState(name) == 'started'
         then
             resources[#resources + 1] = name
@@ -4024,6 +4026,9 @@ local RATE_LIMITS = {
     webrtc = { burst = 32, window = 10000 }, -- bounded trickle ICE; active/in-flight caps apply too
     nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
     nativeinvariant = { burst = 12, window = 60000 }, -- thresholded telemetry, never per-sample
+    -- shared.lua drop diagnostics: already throttled per kind and event on the client (30s) and
+    -- capped at 30/min by Wails' client export; this only bounds a client that skips both.
+    installeddrop = { burst = 30, window = 60000 },
     livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
     -- Ped identity cross-check sample: a fixed 4s client cadence (2.5/10s). The margin covers
     -- scheduler jitter and a reconnect, nothing more - the lane judges one sample per sequence
@@ -4167,10 +4172,11 @@ end)
 -- has to derive the same names, so nothing about it is a trust boundary - the per-trigger signature
 -- is what rejects a forged event, and the server stays authoritative either way.
 --
--- Set before any managed resource can register a handler: shared.lua falls back to the untokenized
--- route while this is missing, so a late seed would silently leave the first registrations on the
--- old path for the rest of the boot. Block-scoped rather than a top-level local because this file
--- is one main function and every top-level local counts against the 200 limit for the whole file.
+-- shared.lua follows this value through a GlobalState change handler: a resource that registered its
+-- handlers before Wails started (above `ensure Wails`, no dependency since 2026-09-27) gets its routes
+-- when the seed lands, and a `restart Wails` moves every route to the new names. Block-scoped rather
+-- than a top-level local because this file is one main function and every top-level local counts
+-- against the 200 limit for the whole file.
 do
     local seedOk, seed = trustedPcall(function()
         return ingress():wailsResourceBootId()
@@ -15769,6 +15775,52 @@ exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind
     return false
 end)
 
+-- shared.lua drop diagnostics. Both halves only ever write a devlog line: a managed resource lost an
+-- event here, and why. Never a detection, never a ban, never a decision about the event itself.
+WailsSessionSecurityPrivate.installedDropKinds = {
+    ['wails-not-ready'] = 'Wails was not ready',
+    ['local-dispatch-blocked'] = 'a local trigger into a network handler was blocked',
+    ['local-trigger-no-caller'] = 'a local trigger came from no file of the resource',
+    ['server-event-dropped'] = 'a server event was not sent',
+    ['signature-stale'] = 'a routed server event carried a stale signature',
+    ['routes-reregistered'] = 'protected server routes were registered for a new routing seed',
+}
+function WailsSessionSecurityPrivate.installedDropLine(side, resource, kind, eventName, detail)
+    local label = WailsSessionSecurityPrivate.installedDropKinds[kind]
+    if type(label) ~= 'string' or type(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
+        or eventName:find('[%z\r\n]') ~= nil
+    then
+        return nil
+    end
+    if type(detail) ~= 'string' then detail = '' end
+    detail = detail:gsub('[%z\r\n]', ' '):sub(1, 80)
+    return ('installed event dropped (%s): %s | event=%s | resource=%s%s'):format(
+        side, label, eventName, tostring(resource), detail ~= '' and (' | ' .. detail) or ''
+    )
+end
+WailsSessionSecurityPrivate.installedServerDropBudget = {}
+exports('ReportInstalledDrop', function(kind, eventName, detail, target)
+    local invokingResource = trustedGetInvokingResource()
+    if not WailsSessionSecurityPrivate.isLiveInstalledHookResource(invokingResource) then return false end
+    local now = GetGameTimer()
+    local budget = WailsSessionSecurityPrivate.installedServerDropBudget[invokingResource]
+    if not budget or WailsSessionSecurityPrivate.timerElapsed(now, budget.startedAt) >= 60000 then
+        budget = { startedAt = now, count = 0 }
+        WailsSessionSecurityPrivate.installedServerDropBudget[invokingResource] = budget
+    end
+    if budget.count >= 30 then return false end
+    local line = WailsSessionSecurityPrivate.installedDropLine('server', invokingResource, kind, eventName, detail)
+    if not line then return false end
+    budget.count = budget.count + 1
+    local targetId = tonumber(target)
+    if targetId and targetId == math.floor(targetId) and targetId > 0 and GetPlayerName(targetId) ~= nil then
+        logPlayerDev(targetId, line)
+    else
+        logDev(line)
+    end
+    return true
+end)
+
 -- Server-authoritative short-lived authorization for legitimate scripted state changes. The
 -- client has no request event and cannot select a target or duration. Call immediately before the
 -- trusted resource performs the action, e.g. exports.Wails:GrantPlayerAction(src, 'movement', 5000).
@@ -16880,6 +16932,19 @@ local function handleSecureLiveState(src, data)
     end
 end
 secureMessageHandlers.live_state = handleSecureLiveState
+
+-- shared.lua drop diagnostics from the client (see ReportInstalledDrop in client.lua). The client
+-- names its own resource, so the line is a claim, and it is only ever written to that player's devlog.
+secureMessageHandlers.installed_drop = function(src, body)
+    if not allowRequest(src, 'installeddrop') or type(body) ~= 'table' then return end
+    local resource = body.resource
+    if type(resource) ~= 'string' or #resource < 1 or #resource > 64 or resource:find('[^%w_.%-]') then
+        return
+    end
+    if body.kind == 'signature-stale' or body.kind == 'routes-reregistered' then return end
+    local line = WailsSessionSecurityPrivate.installedDropLine('client', resource, body.kind, body.event, body.detail)
+    if line then logPlayerDev(src, line) end
+end
 
 -- Stores one authenticated client claim about which ped the client thinks it is driving. It makes
 -- no decision: the OneSync sampler is the only place that compares it against the server's own
@@ -23254,6 +23319,10 @@ end)
         graceMs = 180000,
         pollMs = 500,
         logEveryMs = 5000,
+        -- A menu spawns the ped at the spawner's feet or a few metres in front. Ambient population is
+        -- created out of the player's immediate reach: the first live ban after the window was a
+        -- generic pedestrian 29m away. Past this radius the lane neither cancels nor bans.
+        banRadius = 10.0,
         bucket = {},
         epoch = {},
         changedAt = {},
@@ -23336,14 +23405,30 @@ end)
         return table.concat(parts, ' ')
     end
 
-    function serverLaneState.logReleasedPedSkip(sender, ped, model, sinceChange, sinceAdmit, now)
+    -- True only when both positions were read and the ped stands within banRadius of the sender's
+    -- own ped. An unreadable position is "not near": a missed judgement, never a ban.
+    function serverLaneState.releasedPedNearSpawner(ped, sender)
+        local pedOk, pedCoords = pcall(GetEntityCoords, ped)
+        local senderPedOk, senderPed = pcall(GetPlayerPed, sender)
+        if not pedOk or pedCoords == nil or not senderPedOk or not senderPed or senderPed == 0 then
+            return false
+        end
+        local senderOk, senderCoords = pcall(GetEntityCoords, senderPed)
+        if not senderOk or senderCoords == nil then return false end
+        local distanceOk, meters = pcall(function() return #(pedCoords - senderCoords) end)
+        return distanceOk and type(meters) == 'number' and meters == meters
+            and meters <= serverLaneState.releasedPedArrival.banRadius
+    end
+
+    function serverLaneState.logReleasedPedSkip(sender, ped, model, sinceChange, sinceAdmit, now, why)
         local arrival = serverLaneState.releasedPedArrival
         local lastLoggedAt = arrival.loggedAt[sender]
         if lastLoggedAt ~= nil and WailsSessionSecurityPrivate.timerElapsed(now, lastLoggedAt) < arrival.logEveryMs then
             return
         end
         arrival.loggedAt[sender] = now
-        logPlayerDev(sender, ('released ped left alone during the arrival window: model=%s %s'):format(
+        logPlayerDev(sender, ('released ped left alone %s: model=%s %s'):format(
+            why or 'during the arrival window',
             tostring(model), serverLaneState.describeReleasedPed(ped, sender, sinceChange, sinceAdmit)
         ))
     end
@@ -23473,6 +23558,16 @@ end)
         end
         if inGrace then
             pcall(serverLaneState.logReleasedPedSkip, sender, ped, model, sinceChange, sinceAdmit, now)
+            return false
+        end
+        -- Checked before any grant or intent is touched: a ped we leave alone must not eat the
+        -- attribution of the next real spawn.
+        local nearOk, nearSpawner = pcall(serverLaneState.releasedPedNearSpawner, ped, sender)
+        if not nearOk or nearSpawner ~= true then
+            pcall(
+                serverLaneState.logReleasedPedSkip, sender, ped, model, sinceChange, sinceAdmit, now,
+                'too far from the player to be a menu spawn'
+            )
             return false
         end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity') == true

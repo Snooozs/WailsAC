@@ -3607,6 +3607,9 @@ const WailsTransportV2 = (() => {
         // adjudicates one sample per sequence number, so flooding it buys an attacker nothing and
         // a client sending far more than the fixed cadence is already wrong.
         ped_identity: Object.freeze({ maxBytes: 2 * 1024, burst: 8 }),
+        // shared.lua drop diagnostics: four short strings, throttled per kind and event on the
+        // client and capped at 30 per minute by Wails' own export. Devlog only, never a verdict.
+        installed_drop: Object.freeze({ maxBytes: 2 * 1024, burst: 30 }),
     });
     const MAX_UINT64 = (1n << 64n) - 1n;
     // Keep carrier names within conservative lengths while retaining distinct lanes for selective

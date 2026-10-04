@@ -1071,6 +1071,37 @@ serverLaneState.pollPedArrivals(clock)
 check('the poll forgets a dropped player', arrival.changedAt[1], nil)
 check('and its bucket, epoch and log throttle', arrival.bucket[1] == nil and arrival.epoch[1] == nil and arrival.loggedAt[1] == nil, true)
 
+-- ---- The released-ped lane only judges a ped near the spawner ----
+-- Live false ban 2026-10-03: a generic pedestrian (a_m_m_genfat_02) 29m away, pop=5, no script, the
+-- first ambient ped created for the player after the 180s arrival window had ended.
+pedWorld({ released = true, pos = vec(29, 0, 0) })
+devLogs = {}
+check('an ambient ped 29m away is left alone', handleUnattributedReleasedPed(400, 1), false)
+check('a far ped is neither cancelled nor banned', cancelled + #bans, 0)
+check('a far ped is logged for the player', #devLogs, 1)
+check('the log says why', devLogs[1]:find('too far from the player', 1, true) ~= nil, true)
+check('the log still carries the distance', devLogs[1]:find('dist=29.0m', 1, true) ~= nil, true)
+pedWorld({ released = true, pos = vec(29, 0, 0) })
+intents[1234] = true
+grants.entity = true
+handleUnattributedReleasedPed(400, 1)
+check('a far ped leaves the intent for the next real spawn', intents[1234], true)
+pedWorld({ released = true, pos = vec(9.5, 0, 0) })
+check('a ped inside the radius is judged', handleUnattributedReleasedPed(400, 1), true)
+check('and banned as SpawnPed', bans[1] and bans[1].detection, 'SpawnPed')
+pedWorld({ released = true, pos = vec(10.5, 0, 0) })
+check('a ped just outside the radius is left alone', handleUnattributedReleasedPed(400, 1), false)
+check('and nothing is cancelled or banned', cancelled + #bans, 0)
+pedWorld({ released = true, pos = vec(3, 4, 0) })
+local realGetPlayerPed = GetPlayerPed
+GetPlayerPed = function() return 0 end
+check('an unreadable sender position is a missed judgement', handleUnattributedReleasedPed(400, 1), false)
+GetPlayerPed = realGetPlayerPed
+check('and neither cancels nor bans', cancelled + #bans, 0)
+pedWorld({ released = true, pos = vec(3, 4, 0) })
+check('the same ped is judged once the position is readable', handleUnattributedReleasedPed(400, 1), true)
+check('the radius stays well below ambient population distance', serverLaneState.releasedPedArrival.banRadius <= 15.0, true)
+
 -- ---- SpawnVehicle on the released (Type-5) lane ----
 local function carWorld(fields)
     reset()

@@ -33,7 +33,8 @@ assert.match(block, /native\('SetNuiFocus', nil, false, false\)\s*native\('SetNu
 assert.match(client, /not \(native\('IsNuiFocused', true\) and not trustedSessionState\.nuiFocusOwned\)/);
 assert.match(client, /native\('IsNuiFocused', true\) == true\s*and not trustedSessionState\.nuiFocusOwned/);
 assert.match(client, /or \(native\('IsNuiFocused', true\) and not trustedSessionState\.nuiFocusOwned\)/);
-assert.equal((client.match(/native\('IsNuiFocused'/g) || []).length, 4, "a new IsNuiFocused reader must decide on nuiFocusOwned");
+// 5 since AntiInvincible got the creator skip (2026-10-03); it uses the same form as Invisible.
+assert.equal((client.match(/native\('IsNuiFocused'/g) || []).length, 5, "a new IsNuiFocused reader must decide on nuiFocusOwned");
 // Roster and protected natives.
 assert.match(client, /internalCheat = \{ pulse = 0, committed = 0 \}/);
 assert.match(client, /advanced\('internalCheat'\)/);

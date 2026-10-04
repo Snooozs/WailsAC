@@ -86,8 +86,13 @@ assert.match(sharedLua, /reportEventViolation\(sender, 'signature_malformed', ev
 assert.match(sharedLua, /reportEventViolation\(sender, 'signature_replayed', eventName\)/);
 assert.match(
   sharedLua,
-  /math\.abs\(originalGetGameTimer\(\) - stampNumber\) > 10000 then[\s\S]{0,40}?return nil/,
-  "a late packet is ordinary network behaviour and must be dropped silently, never reported",
+  /math\.abs\(originalGetGameTimer\(\) - stampNumber\) > 10000 then(?:(?!reportEventViolation|\bend\b)[\s\S]){0,400}?return nil/,
+  "a late packet is ordinary network behaviour: dropped without a violation report (a devlog diagnostic is not evidence)",
+);
+assert.match(
+  sharedLua,
+  /math\.abs\(originalGetGameTimer\(\) - stampNumber\) > 10000 then\s*dropDiagnostics\.report\('signature-stale'/,
+  "a stale-signature drop must be visible in the devlog, not silent",
 );
 assert.match(
   sharedLua,
@@ -435,7 +440,10 @@ const luaEventAuthorizerResults = runLuaVector(`
     local retained = installedEventAuthorizer
     lastInstalledEventAuthorizerProbeAt = 99
     rpcName = checked % 2 == 0 and 'framework:reply' or nil
-    verify(reply[1] == 'pending' and table.pack(nil, 'pending') or table.pack(reply[1] == true))
+    -- A refusal carries its reason for the drop diagnostic; the caller branches only on 'pending'.
+    verify(reply[1] == 'pending' and table.pack(nil, 'pending')
+      or reply[1] == true and table.pack(true)
+      or table.pack(false, 'bridge-refused'))
     assert(installedEventAuthorizer == retained and lastInstalledEventAuthorizerProbeAt == 99)
   end
   for _, thrown in ipairs({ table.pack('bridge failure'), table.pack(nil), table.pack({}) }) do
@@ -450,7 +458,7 @@ const luaEventAuthorizerResults = runLuaVector(`
   verify(table.pack(true)) -- A replacement bridge must be usable after failure.
   local beforeInvalid = calls
   rpcName = false
-  verify(table.pack(false))
+  verify(table.pack(false, 'invalid-callback-name'))
   assert(authorizeInstalledServerEvent('invalid', caller, args) == false)
   rpcName = nil
   assert(authorizeInstalledServerEvent('framework:request', nil, args) == false)
@@ -524,6 +532,12 @@ const rpcProjectionResults = runLuaVector(`
       local function refreshEventSubstitution() end
       local function eventTokenizationReady() return tokenized end
       local function convertEvent(name) return 'token:' .. name end
+      -- Diagnostics only: recorded so the vector can assert they never decide anything.
+      local dropReports = {}
+      local dropDiagnostics = {
+        report = function(kind, eventName, detail) dropReports[#dropReports + 1] = { kind, eventName, detail } end,
+        notReady = function() end,
+      }
       local TriggerServerEvent, TriggerLatentServerEvent
       if helperVersion == 'old' then
         ${oldRpcHelper}
@@ -549,6 +563,16 @@ const rpcProjectionResults = runLuaVector(`
       local sent = valid and mode ~= 'deny'
       assert(probes == (valid and 1 or 0) and bridgeCalls == (valid and mode ~= 'missing' and 1 or 0))
       assert(sends == (sent and 1 or 0))
+      -- Every refusal of a valid event is visible in the devlog; a sent event never is.
+      if helperVersion == 'new' then
+        assert(#dropReports == (sent and 0 or 1), 'drop diagnostic count')
+        if #dropReports == 1 then
+          local expectedReason = not event.valid and 'invalid-name'
+            or not valid and 'invalid-callback-name' or 'bridge-refused'
+          assert(dropReports[1][1] == 'server-event-dropped' and dropReports[1][3] == expectedReason,
+            'drop diagnostic reason')
+        end
+      end
       assert(unpackCalls == (sent and (mode == 'send-error' and 1 or 2) or 0)
         + (helperVersion == 'old' and event.valid and 1 or 0), 'unpack only the actual event and its returns')
       assert(selectCalls == (helperVersion == 'old' and event.valid and event.rpc and 1 or 0))
@@ -3203,6 +3227,121 @@ assert.deepEqual(luaServerGateResults, [
   2,
   0, "signature_replayed",
 ]);
+
+// The customer regression (2026-10-03): the managed block no longer depends on Wails, so a
+// resource above `ensure Wails` registers every handler before the seed exists, and nothing
+// registers afterwards. The seed then arrives only through the GlobalState change handler. Before
+// the fix no tokenized route was ever created and every client->server event of that resource
+// vanished for the whole boot. Second half: `restart Wails` publishes a new seed while the resource
+// keeps running - the routes must move to the new names and the old ones must stop answering.
+const luaSeedFollowResults = runLuaVector(`
+  local callbacks, seedHandlers = {}, {}
+  local callbackCalls, now = 0, 1000
+  local violations = {}
+  GlobalState = {}
+  source = 0
+  function IsDuplicityVersion() return true end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetGameTimer() return now end
+  function GetNetworkTime() return now end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return { name = eventName, key = #callbacks[eventName] }
+  end
+  function RegisterNetEvent() return true end
+  RegisterServerEvent = RegisterNetEvent
+  function RemoveEventHandler(handle)
+    if type(handle) == 'table' and callbacks[handle.name] then callbacks[handle.name][handle.key] = nil end
+  end
+  function AddStateBagChangeHandler(key, bagName, handler)
+    assert(key == 'wailsEventSubstitutionSeed' and bagName == 'global')
+    seedHandlers[#seedHandlers + 1] = handler
+    return #seedHandlers
+  end
+  exports = { Wails = {} }
+  function exports.Wails:ReportInstalledEventViolation(_, violation)
+    violations[#violations + 1] = violation
+    return true
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+
+  local function publishSeed(seed)
+    -- FiveM runs the change handler before the new value is readable from the bag.
+    for _, handler in ipairs(seedHandlers) do handler('global', 'wailsEventSubstitutionSeed', seed, 0, false) end
+    GlobalState.wailsEventSubstitutionSeed = seed
+  end
+  local function live(name)
+    local count = 0
+    for _ in pairs(callbacks[name] or {}) do count = count + 1 end
+    return count
+  end
+  local function encryptFor(seed, value)
+    local alphabet = ''
+    for index = 32, 126 do
+      local char = string.char(index)
+      if char ~= '^' and char ~= ' ' and char ~= string.char(92) then alphabet = alphabet .. char end
+    end
+    local shuffled, hash = {}, 0
+    for index = 1, #alphabet do shuffled[index] = alphabet:sub(index, index) end
+    for index = 1, #seed do hash = (hash * 31 + seed:byte(index)) % 2 ^ 32 end
+    for index = 1, #shuffled do
+      local swapWith = (hash % (#shuffled - index + 1)) + index
+      shuffled[index], shuffled[swapWith] = shuffled[swapWith], shuffled[index]
+      hash = hash + index
+    end
+    local substitution, parts = {}, {}
+    for index = 1, #alphabet do substitution[alphabet:sub(index, index)] = shuffled[index] end
+    for index = 1, #value do
+      local char = value:sub(index, index)
+      parts[index] = substitution[char] or char
+    end
+    return table.concat(parts)
+  end
+  local function tokenFor(seed, eventName) return encryptFor(seed, '_WS:' .. eventName) end
+  local function deliver(name, ...)
+    callbackCalls = 0
+    for _, callback in pairs(callbacks[name] or {}) do callback(...) end
+    return callbackCalls
+  end
+
+  -- Everything registers before Wails exists; nothing registers afterwards.
+  RegisterNetEvent('inventory:take', function() callbackCalls = callbackCalls + 1 end)
+  RegisterNetEvent('garage:open', function() callbackCalls = callbackCalls + 1 end)
+  source = 44
+  local seedA, seedB = string.rep('ab', 32), string.rep('cd', 32)
+  local function routesFor(seed) return live(tokenFor(seed, 'inventory:take')) + live(tokenFor(seed, 'garage:open')) end
+  local routesBeforeSeed = routesFor(seedA)
+
+  publishSeed(seedA)
+  local routesAfterSeed = routesFor(seedA)
+  local tokenA = tokenFor(seedA, 'inventory:take')
+  local deliveredA = deliver(tokenA, encryptFor(seedA, string.format('%d:%d', now, 5001)), 7)
+  local deliveredGarageA = deliver(tokenFor(seedA, 'garage:open'), encryptFor(seedA, string.format('%d:%d', now, 5002)))
+  local violationsAfterA = #violations
+
+  -- restart Wails: new seed, same resource VM.
+  now = now + 500
+  publishSeed(seedB)
+  local routesAfterReseed = routesFor(seedB) * 10 + routesFor(seedA)
+  local staleDelivered = deliver(tokenA, encryptFor(seedA, string.format('%d:%d', now, 5003)), 7)
+  local deliveredB = deliver(tokenFor(seedB, 'inventory:take'), encryptFor(seedB, string.format('%d:%d', now, 5004)), 7)
+  local violationsAfterB = #violations
+
+  -- Once both sides hold the seed the plaintext name is still the honeypot.
+  local plaintextDelivered = deliver('inventory:take', 7)
+
+  return routesBeforeSeed, routesAfterSeed, deliveredA, deliveredGarageA, violationsAfterA,
+    routesAfterReseed, staleDelivered, deliveredB, violationsAfterB,
+    plaintextDelivered, violations[#violations]
+`, 11);
+assert.deepEqual(luaSeedFollowResults, [
+  0, 2, 1, 1, 0,
+  20, 0, 1, 0, // 20: both routes on the new names, none left on the old ones
+  0, "plaintext_route",
+], "a seed published after registration must create the tokenized routes, and a new seed must move them");
+console.log('Shared seed follow: PASS (late seed creates routes, reseed moves them, old names go dark)');
 
 const luaYieldingSiblingResults = runLuaVector(`
   local callbacks, suspended = {}, {}

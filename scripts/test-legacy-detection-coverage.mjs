@@ -519,6 +519,45 @@ assert.ok(
   "vehicle entry must not be judged from the transient enter-vehicle task at this cadence",
 );
 assert.match(client, /'AntiTeleportInVehicle', 'vehicle-entry-distance', 2, 15000,/);
+// The resource catalog the server pushes must pass the client's own check, or every player is dropped
+// with invalid-resource-catalog (live 2026-10-04: a started resource whose name is not [%w_.-]).
+{
+  const catalogStart = client.indexOf('AUTHORITATIVE_CLIENT_EVENTS.resourceCatalogUpdate, function');
+  const catalogHandler = client.slice(catalogStart, client.indexOf("'invalid-resource-catalog'", catalogStart));
+  assert.match(catalogHandler, /#name < 1 or #name > 128\s*or Trusted\.string\.find\(name, '%c'\)/);
+  assert.ok(!/%w_/.test(catalogHandler), 'the client must not be stricter than the server catalog');
+  const serverCatalog = server.slice(server.indexOf('function WailsSessionSecurityPrivate.buildStartedResourceCatalog()'));
+  assert.match(serverCatalog.slice(0, 900), /#name >= 1 and #name <= 128 and not name:find\('%c'\)/);
+}
+// Invincibility a managed script holds excuses AntiInvincible (live false ban 2026-10-04, after the
+// character creator closed). Only a provenance-checked call records it: the record sits behind the
+// unmanaged refusal, and the lane skips per state, never by turning the whole detection off.
+{
+  const observe = client.slice(client.indexOf("registerInstalledActionExport, 'ObserveInstalledAction'"));
+  assert.ok(
+    observe.indexOf("if unmanaged == true and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then")
+      < observe.indexOf("if Trusted.InstalledProtectionStates[nativeName] then"),
+    "an injected invincibility call must never become a holder",
+  );
+  assert.match(client, /if heldInvincible then\s*resetStrike\('invincible-flag'\)\s*elseif native\('GetPlayerInvincible'/);
+  assert.match(client, /if heldUndamageable then\s*resetStrike\('invincible-damageable'\)\s*elseif not native\('GetEntityCanBeDamaged'/);
+  assert.match(client, /if holder\.resource == stoppedResource then\s*trustedSessionState\.installedProtectionHolders\[key\] = nil/);
+}
+// The duplicated entered-vehicle event lane judges the entry into a car, never a seat change inside
+// it: a seat-change script raises the same events (live false ban 2026-10-04). The reseat check
+// must return before the duplicate window is evaluated, and the on-foot sampler must clear it.
+{
+  const hijack = client.slice(
+    client.indexOf("eventName == 'CEventNetworkPlayerEnteredVehicle'"),
+    client.indexOf("'Legacy vehicle-hijack event duplication detected'"),
+  );
+  assert.match(hijack, /local reseat = state\.lastVehicle == vehicle/);
+  assert.ok(
+    hijack.indexOf("if reseat then") < hijack.indexOf("% 4294967296 < 100 then"),
+    "a seat change must be ruled out before the duplicate-event window",
+  );
+  assert.match(client, /state\.lastVehicle = 0\s+state\.vehicleHijackEntered = 0/);
+}
 assert.match(client, /local reachable = Trusted\.math\.max\(30\.0, elapsed \/ 1000\.0 \* 12\.0\)/);
 // Falling and parachuting cover ground faster than any gait while the ped is still on foot.
 assert.match(client, /local airborne = native\('GetPedParachuteState', 0, ped\) > 0/);
@@ -875,7 +914,8 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   const blocked = sharedLua.slice(sharedLua.indexOf('local function foreignLocalDispatchBlocked(eventName)'));
   assert.match(blocked.slice(0, 600), /localEventDispatchActive\[eventName\] ~= true\s*then\s*reportForeignLocalTrigger\(eventName\)\s*return true\s*end\s*return false/);
   const guarded = sharedLua.slice(sharedLua.indexOf('local function guardedClientHandler(eventName, callback)'));
-  assert.match(guarded.slice(0, 1600), /if clientNetworkEvents\[eventName\] == true\s*and not isIgnoredEvent\(eventName\)\s*and not authoritativeServerCallback\(\)\s*and foreignLocalDispatchBlocked\(eventName\)\s*then\s*return\s*end\s*return callback\(\.\.\.\)/);
+  // The blocked branch may log the drop (diagnostics only), but must still return without the callback.
+  assert.match(guarded.slice(0, 1800), /if clientNetworkEvents\[eventName\] == true\s*and not isIgnoredEvent\(eventName\)\s*and not authoritativeServerCallback\(\)\s*and foreignLocalDispatchBlocked\(eventName\)\s*then\s*(?:dropDiagnostics\.report\([^\n]*\)\s*)?return\s*end\s*return callback\(\.\.\.\)/);
 }
 
 // AntiExecutorApi / AntiThreadInjection: shared.lua and the client agree on the executor API names,
@@ -1083,6 +1123,48 @@ assert.match(sharedTypes, /CONFIGURATION_KEYS_SINCE_WIDE_POLICY[^\n]*"AntiMoveme
     lane.includes("if menuFocused or transitionSettling then"),
     'the skip has to gate the evaluation itself, not sit beside it',
   );
+}
+
+// AntiInvincible banned players in a character creator (live report 2026-10-03: "Player invincibility
+// native stayed enabled", ~3s in). The creator holds the ped invincible for minutes; the `protection`
+// grant lasts 3000ms. Same skip and the same strike reset as Invisible, for the same reasons.
+{
+  const start = client.indexOf("if enabled('AntiInvincible') and (state.protectionNextCheckAt == 0");
+  assert.ok(start > -1, 'the AntiInvincible lane must stay greppable');
+  const lane = client.slice(start, start + 3200);
+  assert.match(lane, /IsNuiFocused/);
+  assert.match(lane, /trustedSessionState\.nuiFocusOwned/);
+  assert.ok(
+    lane.includes("if invincibleMenuFocused or transitionSettling then"),
+    'the skip has to gate the evaluation itself, not sit beside it',
+  );
+  const skipAt = lane.indexOf("if invincibleMenuFocused or transitionSettling then");
+  assert.ok(
+    skipAt > -1 && lane.indexOf("resetStrike('invincible-flag')", skipAt) < lane.indexOf("confirm('AntiInvincible'", skipAt)
+      && lane.indexOf("resetStrike('invincible-damageable')", skipAt) < lane.indexOf("confirm('AntiInvincible'", skipAt),
+    'the skip must clear both strike series, not merely skip the sample',
+  );
+  assert.ok(
+    lane.indexOf("elseif invincibleStateValid then") > skipAt,
+    'the original validity gate must stay behind the skip',
+  );
+}
+
+// SpawnPed's released-ped lane banned a generic ambient pedestrian 29m from the player, the first one
+// created after the 180s arrival window ended (live report 2026-10-03). A menu spawns at the
+// spawner; ambient population does not. The distance gate must run before any grant or intent is
+// touched, and an unreadable position is a missed judgement, never a ban.
+{
+  const handler = blockBetween(server, 'local function handleUnattributedReleasedPed', 'local function readAntiThrowVehicleSpeed');
+  const nearAt = handler.indexOf('releasedPedNearSpawner');
+  assert.ok(nearAt > -1, 'the released-ped lane must gate on the distance to the spawner');
+  assert.ok(nearAt > handler.indexOf('pedArrivalGrace'), 'the arrival window stays the first gate');
+  assert.ok(nearAt < handler.indexOf("hasActionGrant(sender, 'entity')"), 'the distance gate must run before a grant is read');
+  assert.ok(nearAt < handler.indexOf('consumeInstalledEntityIntent'), 'a ped left alone must not consume an intent');
+  assert.ok(nearAt < handler.indexOf("ban(sender, 'SpawnPed'"), 'the gate must come before the ban');
+  assert.match(handler, /not nearOk or nearSpawner ~= true/);
+  const radius = Number(/banRadius = ([\d.]+)/.exec(server)?.[1]);
+  assert.ok(Number.isFinite(radius) && radius > 0 && radius <= 15, 'the ban radius must stay near a spawner, well under ambient distance');
 }
 
 // AntiPedModelChange banned players during character creation. SetPlayerModel is client-only, so

@@ -6367,6 +6367,7 @@ local trustedSessionState = {
     installedSchedulerTamperBuckets = {},
     installedNetworkObservationTimes = {},
     installedAllowedWeapons = {},
+    installedProtectionHolders = {},
     installedCameras = {},
     installedCameraActionAt = nil,
     nuiFocusOwned = false,
@@ -8809,8 +8810,11 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.resourceCatalogUpdate, funct
     local expected = {}
     for index = 1, #resources do
         local name = resources[index]
+        -- Same rule the server builds the catalog with (buildStartedResourceCatalog): FXServer starts
+        -- folders named with spaces, brackets, '+' or non-ASCII, and rejecting one dropped every
+        -- player of that server on join (live 2026-10-04). Names are only table keys here.
         if Trusted.type(name) ~= 'string' or #name < 1 or #name > 128
-            or name:find('[^%w_.%-]')
+            or Trusted.string.find(name, '%c')
         then
             Trusted.ReportClientProtocolFailure('invalid-resource-catalog')
             return
@@ -9002,10 +9006,16 @@ if Trusted.registerInstalledActionExport then
         SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
         NetworkResurrectLocalPlayer = true,
         SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
+        -- Invincibility held by a script excuses AntiInvincible; injected code must not earn that.
+        SetEntityInvincible = true, SetPlayerInvincible = true, SetEntityCanBeDamaged = true,
         -- Camera attribution and the camera settle window excuse a script camera from the freecam
         -- checks; a camera made by injected code must earn neither.
         CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
         DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
+    }
+    Trusted.InstalledProtectionStates = {
+        SetEntityInvincible = 'invincible', SetPlayerInvincible = 'invincible',
+        SetEntityCanBeDamaged = 'undamageable',
     }
     -- The client observations the server acts on (wails:installedActionObservation): the movement,
     -- sprint, model, weapon-handover and health-refill witnesses. It drops every other one, after
@@ -9065,6 +9075,27 @@ if Trusted.registerInstalledActionExport then
         if action == 'camera' and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then
             trustedSessionState.installedCameraActionAt = now
             Trusted.TrackInstalledCamera(invokingResource, nativeName, detail)
+        end
+        -- Invincibility a managed script holds on this player (a character creator, spawn protection)
+        -- is the script's own choice; AntiInvincible skips while one holds it. Kept per resource and
+        -- per state like the server's persistent rules, so a later `false` from the same resource
+        -- clears it, and bound to the ped it was set on. Client-side only, never sent anywhere.
+        if Trusted.InstalledProtectionStates[nativeName] then
+            local on = detail == true or detail == 1
+            if on or detail == false or detail == 0 then
+                local group = Trusted.InstalledProtectionStates[nativeName]
+                local holders = trustedSessionState.installedProtectionHolders
+                local active = (group == 'undamageable') ~= on
+                local key = invokingResource .. '\0' .. group
+                if active then
+                    -- SetPlayerInvincible belongs to the player and survives a model change.
+                    holders[key] = { group = group, resource = invokingResource,
+                        ped = nativeName ~= 'SetPlayerInvincible' and protectedDynamicFunctions.PlayerPedId() or nil }
+                else
+                    holders[key] = nil
+                end
+            end
+            return true
         end
         -- Camera attribution (tracked above) excuses only that camera from the freecam checks and
         -- the exact resource:type FreeCamWhitelist. It never creates a generic action grant.
@@ -9143,6 +9174,11 @@ end
 internalAddEventHandler('onClientResourceStop', function(stoppedResource)
     if Trusted.type(stoppedResource) ~= 'string' or stoppedResource == '' then return end
     Trusted.TrackInstalledCamera(stoppedResource, 'DestroyAllCams')
+    for key, holder in Trusted.pairs(trustedSessionState.installedProtectionHolders) do
+        if holder.resource == stoppedResource then
+            trustedSessionState.installedProtectionHolders[key] = nil
+        end
+    end
     for _, runtimeKind in Trusted.ipairs({ 'lua', 'js' }) do
         local bridgeKey = stoppedResource .. '\0' .. runtimeKind
         trustedSessionState.installedEventBridges[bridgeKey] = nil
@@ -12160,6 +12196,8 @@ end)
             wasInVehicleSample = false,
             vehicleHijackStrikes = 0,
             vehicleHijackStrikeStarted = 0,
+            vehicleHijackEntered = 0,
+            vehicleHijackEnteredAt = 0,
             currentPed = 0,
             wasDead = false,
             pendingModelTransition = nil,
@@ -13698,6 +13736,8 @@ end)
         state.lastVehicleHijackEvent = 0
         state.vehicleHijackStrikes = 0
         state.vehicleHijackStrikeStarted = 0
+        state.vehicleHijackEntered = 0
+        state.vehicleHijackEnteredAt = 0
         state.weaponAmmo = {}
         state.weaponDamage = {}
         state.weaponDamageNextCheckAt = 0
@@ -14469,6 +14509,24 @@ end)
                     end
 
                     local now = native('GetGameTimer', 0)
+                    -- A seat-change script warps the player between seats of the car they are
+                    -- already in and raises the same entered-vehicle events as a hijack warp. Only
+                    -- the entry into a car is judged: the sampler (~2s) or an entry into this same
+                    -- car that is older than the duplicate window proves the player was seated.
+                    local reseat = state.lastVehicle == vehicle
+                        or (state.vehicleHijackEntered == vehicle
+                            and (now - state.vehicleHijackEnteredAt) % 4294967296 >= 250
+                            and (now - state.vehicleHijackEnteredAt) % 4294967296 <= 10000)
+                    if state.vehicleHijackEntered ~= vehicle
+                        or (now - state.vehicleHijackEnteredAt) % 4294967296 > 10000
+                    then
+                        state.vehicleHijackEntered = vehicle
+                        state.vehicleHijackEnteredAt = now
+                    end
+                    if reseat then
+                        state.lastVehicleHijackEvent = 0
+                        return
+                    end
                     if (now - state.lastVehicleHijackEvent) % 4294967296 < 100 then
                         if state.vehicleHijackStrikeStarted == 0
                             or (now - state.vehicleHijackStrikeStarted) % 4294967296 > 10000
@@ -15095,6 +15153,54 @@ end)
             return false
         end
         return results[2] == true
+    end)
+
+    -- Diagnostics: shared.lua reports every event it swallows (throttled per kind and event on its
+    -- side), and the server writes it to this player's devlog. Never a detection and never a ban:
+    -- the line only says where a managed resource lost an event. Bounded here as well, because any
+    -- managed resource can call it.
+    Trusted.InstalledDropKinds = {
+        ['wails-not-ready'] = true, ['local-dispatch-blocked'] = true,
+        ['local-trigger-no-caller'] = true, ['server-event-dropped'] = true,
+    }
+    Trusted.installedDropBudget = { startedAt = nil, count = 0 }
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledDrop', function(kind, eventName, detail)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or #invokingResource > 64 or Trusted.InstalledDropKinds[kind] ~= true
+            or Trusted.type(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
+            or Trusted.string.find(eventName, '[%z\r\n]') ~= nil
+        then
+            return false
+        end
+        local markerOk, marker = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceMetadata,
+            invokingResource,
+            'wails_shared_integration',
+            0
+        )
+        if not markerOk or marker ~= '6' then return false end
+        if Trusted.type(detail) ~= 'string' then detail = '' end
+        detail = Trusted.string.sub(Trusted.string.gsub(detail, '[%z\r\n]', ' '), 1, 80)
+        local now = privatePinnedNative('GetGameTimer')()
+        local budget = Trusted.installedDropBudget
+        if budget.startedAt == nil or (now - budget.startedAt) % 4294967296 >= 60000 then
+            budget.startedAt, budget.count = now, 0
+        end
+        if budget.count >= 30 then return false end
+        budget.count = budget.count + 1
+
+        local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+        local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
+        if runningThread then Trusted.WailsCoroutines[runningThread] = true end
+        local sent = Trusted.pcall(secureSend, 'installed_drop', {
+            resource = invokingResource,
+            kind = kind,
+            event = eventName,
+            detail = detail,
+        }, 'normal')
+        if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
+        return sent == true
     end)
 
     -- AntiExecutorApi. The leaked Macho menus call MachoHookNative and friends inside code they
@@ -16042,18 +16148,44 @@ end)
                         or (detectionNow - state.protectionNextCheckAt) % 4294967296 < 2147483648)
                     then
                         state.protectionNextCheckAt = (detectionNow + 1500) % 4294967296
+                        -- A character creator keeps the ped invincible for minutes, and the only other
+                        -- escape here is the `protection` grant, which lasts 3000ms: the creator was banned
+                        -- on the second sample ~3s in (live report, 2026-10-03). Same skip as Invisible
+                        -- above, with the same residual: NUI focus is client-side and a cheat can set it,
+                        -- but holding focus routes input to the NUI, so the player cannot play. The strike
+                        -- reset is load-bearing, or the ban only moves to the moment the menu closes.
+                        local invincibleMenuFocused = native('IsNuiFocused', true) == true
+                            and not trustedSessionState.nuiFocusOwned
                         local invincibleStateValid = not hasGrant('protection') and not dead
                             and not native('IsEntityPositionFrozen', false, ped)
                             and not native('IsPlayerCamControlDisabled', false, playerId)
                             and not native('IsPedRunningRagdollTask', false, ped)
-                        if invincibleStateValid then
-                            if native('GetPlayerInvincible', false, playerId)
+                        -- A managed script that set the invincibility itself (creator, multicharacter,
+                        -- spawn protection) holds it for as long as it likes; the 3000ms grant does not
+                        -- cover that (live false ban 2026-10-04, ~14s after the creator closed).
+                        -- ObserveInstalledAction records it only for provenance-checked calls.
+                        local heldInvincible, heldUndamageable = false, false
+                        for _, holder in Trusted.pairs(trustedSessionState.installedProtectionHolders) do
+                            if holder.ped == nil or holder.ped == ped then
+                                if holder.group == 'invincible' then heldInvincible = true end
+                                heldUndamageable = true
+                            end
+                        end
+                        if invincibleMenuFocused or transitionSettling then
+                            resetStrike('invincible-flag')
+                            resetStrike('invincible-damageable')
+                        elseif invincibleStateValid then
+                            if heldInvincible then
+                                resetStrike('invincible-flag')
+                            elseif native('GetPlayerInvincible', false, playerId)
                                 or native('GetPlayerInvincible_2', false, playerId)
                             then
                                 confirm('AntiInvincible', 'invincible-flag', 2, 10000,
                                     'Player invincibility native stayed enabled', 'protection')
                             end
-                            if not native('GetEntityCanBeDamaged', true, ped) then
+                            if heldUndamageable then
+                                resetStrike('invincible-damageable')
+                            elseif not native('GetEntityCanBeDamaged', true, ped) then
                                 confirm('AntiInvincible', 'invincible-damageable', 2, 10000,
                                     'Player entity remained non-damageable', 'protection')
                             end
@@ -17589,6 +17721,7 @@ end)
                         end
                     else
                         state.lastVehicle = 0
+                        state.vehicleHijackEntered = 0
                         state.lastVehicleCoords = nil
                         state.lastVehiclePlate = nil
                         state.vehicleHeightFreezeValue = nil
