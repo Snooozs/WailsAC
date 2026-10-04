@@ -9,7 +9,6 @@ import {
   Gift,
   KeyRound,
   LayoutDashboard,
-  MessageSquare,
   ScreenShare,
   Search,
   Server,
@@ -19,7 +18,6 @@ import {
   ShoppingCart,
   Tag,
   Terminal,
-  Ticket,
   TicketPercent,
   Users,
   ScrollText,
@@ -54,8 +52,6 @@ const mainNav = [
 ];
 
 const communicationNav = [
-  { title: "Chat", url: "/dashboard/chat", icon: MessageSquare },
-  { title: "Support", url: "/dashboard/tickets", icon: Ticket },
   { title: "API-Keys", url: "/dashboard/api-keys", icon: KeyRound },
 ];
 
@@ -64,8 +60,6 @@ const adminNav = [
   { title: "Users", url: "/dashboard/admin/users", icon: Users },
   { title: "Server", url: "/dashboard/admin/servers", icon: Server },
   { title: "Versions", url: "/dashboard/admin/versions", icon: Tag },
-  { title: "Tickets", url: "/dashboard/admin/tickets", icon: Ticket },
-  { title: "Ticket Transcripts", url: "/dashboard/admin/ticket-transcripts", icon: FileText },
   { title: "Coupons", url: "/dashboard/admin/coupons", icon: TicketPercent },
 ];
 

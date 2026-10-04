@@ -1035,7 +1035,3 @@ export const discordAuditMiddleware: RequestHandler = (req, res, next) => {
   });
   next();
 };
-
-export function ticketPanelUrl(ticketId: string): string {
-  return `${PANEL_URL}/dashboard/admin/tickets?ticket=${encodeURIComponent(ticketId)}`;
-}

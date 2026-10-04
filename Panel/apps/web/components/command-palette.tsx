@@ -5,12 +5,10 @@ import {
   BookOpen,
   Gift,
   LayoutDashboard,
-  MessageSquare,
   Search,
   Server,
   Settings,
   ShoppingCart,
-  Ticket,
   Users,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
@@ -59,12 +57,6 @@ export function CommandPalette() {
           </CommandItem>
           <CommandItem onSelect={() => go("/docs")}>
             <BookOpen /> Documentation
-          </CommandItem>
-          <CommandItem onSelect={() => go("/dashboard/tickets")}>
-            <Ticket /> Support tickets
-          </CommandItem>
-          <CommandItem onSelect={() => go("/dashboard/chat")}>
-            <MessageSquare /> Chat
           </CommandItem>
           <CommandItem onSelect={() => go("/dashboard/redeem")}>
             <Gift /> Redeem key

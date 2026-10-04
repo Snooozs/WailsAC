@@ -8,10 +8,6 @@ import type {
   ServerInfo as DbServerInfo,
   ServerLog as DbServerLog,
   ServerMetrics as DbServerMetrics,
-  Ticket as DbTicket,
-  TicketMessage as DbTicketMessage,
-  TicketTranscript as DbTicketTranscript,
-  ChatMessage as DbChatMessage,
   APIKey as DbApiKey,
   Version as DbVersion,
   Coupon as DbCoupon,
@@ -26,10 +22,6 @@ import type {
   ServerInfo,
   ServerLog,
   ServerMetricPoint,
-  Ticket,
-  TicketMessage,
-  TicketTranscript,
-  ChatMessage,
   ApiKey,
   Version,
   Coupon,
@@ -38,7 +30,6 @@ import type {
   InstallerSecurityCoverage,
 } from "@wails/types";
 import { computeDailyLimit } from "./lib/api-key-limits.js";
-import { neutralizeHtmlMarkup } from "./lib/plain-text.js";
 
 export function serializeLicense(
   license: DbLicense,
@@ -163,81 +154,6 @@ export function serializeMember(member: DbMember): Member {
     discordId: member.discordId,
     permissions: member.permissions,
     addedAt: member.addedAt.toISOString(),
-  };
-}
-
-export function serializeTicket(
-  ticket: DbTicket & {
-    author: DbUser;
-    messages: (DbTicketMessage & { author: DbUser })[];
-  }
-): Ticket {
-  return {
-    id: ticket.id,
-    title: neutralizeHtmlMarkup(ticket.title),
-    status: ticket.status,
-    authorName: ticket.author.username,
-    createdAt: ticket.createdAt.toISOString(),
-    updatedAt: ticket.updatedAt.toISOString(),
-    messages: ticket.messages.map(serializeTicketMessage),
-  };
-}
-
-export function serializeTicketMessage(
-  message: DbTicketMessage & { author: DbUser }
-): TicketMessage {
-  return {
-    id: message.id,
-    ticketId: message.ticketId,
-    authorName: message.author.username,
-    authorImage: message.author.image,
-    isStaff: message.isStaff,
-    content: neutralizeHtmlMarkup(message.content),
-    createdAt: message.createdAt.toISOString(),
-  };
-}
-
-export function serializeTicketTranscript(transcript: DbTicketTranscript): TicketTranscript {
-  const messages = Array.isArray(transcript.messages)
-    ? (transcript.messages as TicketTranscript["messages"]).map((message) => ({
-        ...message,
-        content: neutralizeHtmlMarkup(message.content),
-      }))
-    : [];
-  return {
-    id: transcript.id,
-    originalTicketId: transcript.originalTicketId,
-    title: neutralizeHtmlMarkup(transcript.title),
-    authorName: transcript.authorName,
-    status: transcript.status,
-    messages,
-    deletedByName: transcript.deletedByName,
-    deletedAt: transcript.deletedAt.toISOString(),
-    ticketCreatedAt: transcript.ticketCreatedAt.toISOString(),
-    ticketUpdatedAt: transcript.ticketUpdatedAt.toISOString(),
-  };
-}
-
-export function serializeChatMessage(
-  message: DbChatMessage & { author: DbUser },
-  options: { includeModerationFields?: boolean; viewerUserId?: string } = {}
-): ChatMessage {
-  return {
-    id: message.id,
-    authorId: options.includeModerationFields ? message.authorId : null,
-    authorName: !options.includeModerationFields && message.isStaff
-      ? "Wails Staff"
-      : message.author.username,
-    authorImage: message.author.image,
-    // Ownership is resolved server-side so ordinary users can delete their own messages without
-    // exposing internal author IDs for every community-chat participant.
-    canDelete: Boolean(
-      options.includeModerationFields ||
-      (options.viewerUserId && options.viewerUserId === message.authorId)
-    ),
-    isStaff: message.isStaff,
-    content: neutralizeHtmlMarkup(message.content),
-    createdAt: message.createdAt.toISOString(),
   };
 }
 

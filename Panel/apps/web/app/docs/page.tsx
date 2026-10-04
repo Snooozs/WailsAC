@@ -20,6 +20,7 @@ import { SiteFooter } from "@/components/site-footer";
 import { SitePageHeader } from "@/components/site-page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { DISCORD_URL } from "@/lib/site-links";
 
 const DOCS_NAV = [
   { id: "quick-start", label: "Quick start" },
@@ -568,9 +569,9 @@ end`}</CodeBlock>
               <div className="mt-6 flex flex-wrap items-center justify-between gap-4 border-t pt-5">
                 <div>
                   <p className="text-sm font-semibold">Need help with a server-specific error?</p>
-                  <p className="mt-1 text-xs text-muted-foreground">Open a support ticket and include the first relevant FXServer log lines.</p>
+                  <p className="mt-1 text-xs text-muted-foreground">Open a ticket on our Discord and include the first relevant FXServer log lines.</p>
                 </div>
-                <Button variant="outline" className="rounded-none" nativeButton={false} render={<Link href="/dashboard/tickets" />}>
+                <Button variant="outline" className="rounded-none" nativeButton={false} render={<a href={DISCORD_URL} target="_blank" rel="noopener noreferrer" />}>
                   Open support <Wrench className="size-4" />
                 </Button>
               </div>

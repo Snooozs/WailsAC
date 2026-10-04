@@ -2,7 +2,6 @@ import type {
   ApiKey,
   AuditEvent,
   Ban,
-  ChatMessage,
   Coupon,
   License,
   LicenseConfiguration,
@@ -18,10 +17,6 @@ import type {
   ServerInfo,
   ServerLog,
   ServerMetricPoint,
-  Ticket,
-  TicketMessage,
-  TicketStatus,
-  TicketTranscript,
   User,
   Version,
 } from "@/lib/types";
@@ -488,78 +483,6 @@ export async function addMember(
 
 export async function updateMemberPermissions(memberId: string, permissions: Permission[]): Promise<Member> {
   return request(`/members/${memberId}`, { method: "PATCH", body: JSON.stringify({ permissions }) });
-}
-
-// ---------------------------------------------------------------------------
-// Tickets
-// ---------------------------------------------------------------------------
-
-export async function getTickets(): Promise<Ticket[]> {
-  return request("/tickets");
-}
-
-export async function createTicket(input: { title: string; content: string }): Promise<Ticket> {
-  return request("/tickets", { method: "POST", body: JSON.stringify(input) });
-}
-
-export async function getTicket(id: string): Promise<Ticket | null> {
-  try {
-    return await request(`/tickets/${id}`);
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 404) return null;
-    throw e;
-  }
-}
-
-export async function replyToTicket(ticketId: string, content: string): Promise<TicketMessage> {
-  return request(`/tickets/${ticketId}/messages`, {
-    method: "POST",
-    body: JSON.stringify({ content }),
-  });
-}
-
-export async function updateTicketStatus(ticketId: string, status: TicketStatus): Promise<Ticket> {
-  return request(`/tickets/${ticketId}/status`, {
-    method: "PATCH",
-    body: JSON.stringify({ status }),
-  });
-}
-
-export async function deleteTicket(ticketId: string): Promise<void> {
-  await request(`/tickets/${ticketId}`, { method: "DELETE" });
-}
-
-export async function getTicketTranscripts(): Promise<TicketTranscript[]> {
-  return request("/ticket-transcripts");
-}
-
-export async function getTicketTranscript(id: string): Promise<TicketTranscript | null> {
-  try {
-    return await request(`/ticket-transcripts/${id}`);
-  } catch (e) {
-    if (e instanceof ApiError && e.status === 404) return null;
-    throw e;
-  }
-}
-
-// ---------------------------------------------------------------------------
-// Chat
-// ---------------------------------------------------------------------------
-
-export async function getChatMessages(): Promise<ChatMessage[]> {
-  return request("/chat/messages");
-}
-
-export async function sendChatMessage(content: string): Promise<ChatMessage> {
-  return request("/chat/messages", { method: "POST", body: JSON.stringify({ content }) });
-}
-
-export async function deleteChatMessage(id: string): Promise<void> {
-  await request(`/chat/messages/${id}`, { method: "DELETE" });
-}
-
-export async function muteChatUser(userId: string, minutes: number): Promise<{ chatMutedUntil: string }> {
-  return request(`/chat/users/${userId}/mute`, { method: "POST", body: JSON.stringify({ minutes }) });
 }
 
 // ---------------------------------------------------------------------------

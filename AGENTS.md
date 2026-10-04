@@ -3130,9 +3130,21 @@ wird und nie die aufrufende Resource.
   verlangt die Verified-Rolle und ein Discord-Konto ab `TRIAL_MIN_ACCOUNT_AGE_DAYS` (Default 7).
   Am Ende läuft die Lizenz einfach ab wie jede andere (`license_expired`, Gate zu, Spieler fliegen);
   das ist so gewollt, die Server-Owner sind selbst zuständig.
+- **Support nur noch über Discord (Owner-Entscheidung 2026-10-04).** Panel-Chat und Panel-Tickets
+  sind entfernt (Seiten, Sidebar, Routen, Cleanup-Job). Die Tabellen `Ticket`/`TicketMessage`/
+  `TicketTranscript`/`ChatMessage` und `User.chatMutedUntil` bleiben in der DB (Regel 4: keine
+  verengende Migration), es liest und schreibt sie nur niemand mehr.
+- **Customer-Rolle (Stand 2026-10-04, Owner-Entscheidung).** `customer-role-service.js` hält die
+  Rolle `CUSTOMER_ROLE_ID` (Default `1507720359284051978`) auf genau den Discord-Konten, die
+  `GET /internal/customer-discord-ids` (`apps/server/src/routes/customer-discord-ids.ts`, gleiches
+  Secret wie die Trial-Keys) liefert: das Discord-Konto (`Account.providerId = "discord"`) jedes nicht
+  gebannten Users, dem eine nicht gebannte, nicht abgelaufene Lizenz gehört (Trial eingeschlossen).
+  Sync alle `CUSTOMER_ROLE_SYNC_MINUTES` (5), beim Join sofort aus dem letzten Stand. Das Panel ist die
+  Autorität; von Hand vergebene Customer-Rollen ohne Lizenz nimmt der nächste Sync wieder weg. Keine
+  Panel-Antwort heißt „nichts ändern“, und eine leere Liste entzieht niemandem die Rolle.
 - Benoetigte Gateway-Intents: Guilds, GuildMembers, GuildMessageReactions, GuildMessages und
   MessageContent. Keine Administrator-Rolle verlangen; `ManageChannels` nur fuer Tickets/Handoff,
-  `ManageRoles` nur fuer Verifikation, dazu View/Read/Send/Embed/Attach.
+  `ManageRoles` nur fuer Verifikation und die Customer-Rolle, dazu View/Read/Send/Embed/Attach.
 - Bot-Regressionen liegen unter `discord-bot/test/` und muessen Ticket-Erstellung, Close,
   Verifikation, Owner-/Staff-Filter, natürliche Uebergabe, Handoff-Race, Move-Fehler, Prompt-
   Injection und Human-Silence abdecken.

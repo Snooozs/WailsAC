@@ -137,7 +137,7 @@ export default function AdminUsersPage() {
           <AlertDialogHeader>
             <AlertDialogTitle>Permanently delete {deleteTarget?.username}?</AlertDialogTitle>
             <AlertDialogDescription>
-              Permanently deletes the account and all associated sessions, tickets, and API keys. This is not possible while the
+              Permanently deletes the account and all associated sessions and API keys. This is not possible while the
               user still owns licenses.
             </AlertDialogDescription>
           </AlertDialogHeader>

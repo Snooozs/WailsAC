@@ -1,6 +1,6 @@
 "use client";
 
-import { Ban, Gift, KeyRound, Server, ShieldUser, Ticket, Users } from "lucide-react";
+import { Ban, Gift, KeyRound, Server, ShieldUser, Users } from "lucide-react";
 import Link from "next/link";
 
 import { PageHeader } from "@/components/page-header";
@@ -8,7 +8,7 @@ import { StatCard } from "@/components/stat-card";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Progress } from "@/components/ui/progress";
-import { useAdminBanStats, useGlobalStats, useLicenses, useSystemMetrics, useTickets, useUsers } from "@/lib/queries";
+import { useAdminBanStats, useGlobalStats, useLicenses, useSystemMetrics, useUsers } from "@/lib/queries";
 
 function formatUptime(seconds: number): string {
   const days = Math.floor(seconds / 86400);
@@ -85,9 +85,6 @@ function QuickActionsCard() {
         <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/servers" />}>
           <KeyRound className="size-4" /> Generate redemption keys
         </Button>
-        <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/tickets" />}>
-          <Ticket className="size-4" /> Support queue
-        </Button>
         <Button variant="outline" className="w-full justify-start rounded-none" nativeButton={false} render={<Link href="/dashboard/admin/coupons" />}>
           <Gift className="size-4" /> Manage coupons
         </Button>
@@ -101,18 +98,14 @@ export default function AdminOverviewPage() {
   const { data: banStats, isLoading: banStatsLoading } = useAdminBanStats();
   const { data: licenses, isLoading: licensesLoading } = useLicenses();
   const { data: users, isLoading: usersLoading } = useUsers();
-  const { data: tickets, isLoading: ticketsLoading } = useTickets();
-
-  const openTickets = tickets?.filter((t) => t.status !== "CLOSED").length ?? 0;
 
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
       <PageHeader title="Admin Dashboard" description="Global overview of all customers, servers, and licenses" />
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
         <StatCard label="Server (global)" icon={Server} value={licenses?.length ?? 0} isLoading={licensesLoading} />
         <StatCard label="Server online" icon={ShieldUser} value={stats?.onlineServers ?? 0} isLoading={statsLoading} />
         <StatCard label="Registered users" icon={Users} value={users?.length ?? 0} isLoading={usersLoading} />
-        <StatCard label="Open tickets" icon={Ticket} value={openTickets} isLoading={ticketsLoading} />
       </div>
       <div className="grid gap-4 sm:grid-cols-2">
         <div className="space-y-4">

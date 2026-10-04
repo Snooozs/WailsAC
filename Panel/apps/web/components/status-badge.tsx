@@ -115,20 +115,3 @@ export function ChecksSummaryBadge({
   );
 }
 
-export function TicketStatusBadge({ status }: { status: string }) {
-  const styles: Record<string, string> = {
-    OPEN: "border-emerald-500/40 text-emerald-500",
-    IN_PROGRESS: "border-amber-500/40 text-amber-500",
-    CLOSED: "border-muted-foreground/30 text-muted-foreground",
-  };
-  const labels: Record<string, string> = {
-    OPEN: "Open",
-    IN_PROGRESS: "In progress",
-    CLOSED: "Closed",
-  };
-  return (
-    <Badge variant="outline" className={cn("rounded-none", styles[status])}>
-      {labels[status] ?? status}
-    </Badge>
-  );
-}

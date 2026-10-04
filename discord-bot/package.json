@@ -6,7 +6,7 @@
   "main": "src/index.js",
   "scripts": {
     "start": "node src/index.js",
-    "check": "node --check src/index.js && node --check src/ai-support-service.js && node --check src/brand.js && node --check src/commands.js && node --check src/config.js && node --check src/discord-errors.js && node --check src/nvidia-client.js && node --check src/panel-client.js && node --check src/rules-gate.js && node --check src/support-knowledge.js && node --check src/ticket-service.js && node --check src/ticket-store.js && node --check src/trial-service.js",
+    "check": "node --check src/index.js && node --check src/ai-support-service.js && node --check src/brand.js && node --check src/commands.js && node --check src/config.js && node --check src/customer-role-service.js && node --check src/discord-errors.js && node --check src/nvidia-client.js && node --check src/panel-client.js && node --check src/rules-gate.js && node --check src/support-knowledge.js && node --check src/ticket-service.js && node --check src/ticket-store.js && node --check src/trial-service.js",
     "test": "node --test test/*.test.js"
   },
   "engines": {

@@ -86,6 +86,13 @@ function loadConfig(env = process.env) {
       redeemUrl: optional(env.TRIAL_REDEEM_URL) || "https://wailsac.eu/dashboard/redeem",
       minAccountAgeDays: Number.isSafeInteger(minAccountAgeDays) && minAccountAgeDays >= 0 ? Math.min(365, minAccountAgeDays) : 7,
     },
+    customerRole: {
+      // Default is the Wails customer role; CUSTOMER_ROLE_ID=off disables the sync.
+      roleId: env.CUSTOMER_ROLE_ID?.trim().toLowerCase() === "off"
+        ? null
+        : discordId(env.CUSTOMER_ROLE_ID, "CUSTOMER_ROLE_ID") || "1507720359284051978",
+      syncMs: Math.min(60, Math.max(1, positiveInteger(env.CUSTOMER_ROLE_SYNC_MINUTES, 5))) * 60_000,
+    },
     rules: {
       channelId: rulesChannelId,
       emoji: optional(env.RULES_EMOJI) || "✅",

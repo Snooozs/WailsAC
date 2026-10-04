@@ -5,6 +5,7 @@ const { assertStartupConfig, loadConfig } = require("./config");
 const { discordErrorCode, isStaleDiscordResourceError } = require("./discord-errors");
 const { AiSupportService } = require("./ai-support-service");
 const { createCommands } = require("./commands");
+const { CustomerRoleService } = require("./customer-role-service");
 const { NvidiaClient } = require("./nvidia-client");
 const { PanelClient } = require("./panel-client");
 const { RulesGate } = require("./rules-gate");
@@ -57,6 +58,7 @@ async function main() {
   const aiSupportService = new AiSupportService({ client, config, nvidiaClient, ticketService });
   const panelClient = new PanelClient(config.panelApi);
   const trialService = new TrialService({ config });
+  const customerRoleService = new CustomerRoleService({ client, config });
   const commands = createCommands({ client, config, panelClient, rulesGate, ticketService, trialService });
   const cooldowns = new Map();
 
@@ -74,6 +76,7 @@ async function main() {
         console.log(`Removed the verified role from ${reconciliation.removed} member(s) without the required rules reaction.`);
       }
       await deployCommands(config, commands);
+      if (customerRoleService.start()) console.log("Customer role sync started.");
     } catch (error) {
       console.error("Startup failed:", error instanceof Error ? error.message : error);
       process.exitCode = 1;
@@ -83,6 +86,9 @@ async function main() {
 
   client.on(Events.GuildMemberAdd, (member) => {
     ticketService.welcome(member).catch((error) => console.error("Welcome message failed:", error instanceof Error ? error.message : error));
+    customerRoleService
+      .handleMemberAdd(member)
+      .catch((error) => console.error("Customer role on join failed:", error instanceof Error ? error.message : error));
   });
 
   client.on(Events.MessageReactionRemove, (reaction, user) => {

@@ -2,8 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
-import { removeChatMessage, upsertChatMessage } from "@/lib/chat-cache";
-import type { ChatMessage, LicenseConfiguration, Permission, ServerLog, TicketStatus } from "@/lib/types";
+import type { LicenseConfiguration, Permission, ServerLog } from "@/lib/types";
 import { useLiveChannelConnected, type NativeWatchEntry } from "@/lib/use-live-channel";
 
 export function useLicenses(search?: string) {
@@ -320,99 +319,6 @@ export function useUpdateMemberPermissions(licenseId: string) {
     mutationFn: ({ memberId, permissions }: { memberId: string; permissions: Permission[] }) =>
       api.updateMemberPermissions(memberId, permissions),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["members", licenseId] }),
-  });
-}
-
-export function useTickets() {
-  return useQuery({ queryKey: ["tickets"], queryFn: api.getTickets });
-}
-
-export function useCreateTicket() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (input: { title: string; content: string }) => api.createTicket(input),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["tickets"] }),
-  });
-}
-
-export function useTicket(id: string) {
-  return useQuery({ queryKey: ["ticket", id], queryFn: () => api.getTicket(id) });
-}
-
-export function useReplyToTicket(ticketId: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (content: string) => api.replyToTicket(ticketId, content),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ticket", ticketId] });
-      queryClient.invalidateQueries({ queryKey: ["tickets"] });
-    },
-  });
-}
-
-export function useUpdateTicketStatus(ticketId: string) {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (status: TicketStatus) => api.updateTicketStatus(ticketId, status),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["ticket", ticketId] });
-      queryClient.invalidateQueries({ queryKey: ["tickets"] });
-    },
-  });
-}
-
-export function useDeleteTicket() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (ticketId: string) => api.deleteTicket(ticketId),
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["tickets"] });
-      queryClient.invalidateQueries({ queryKey: ["ticket-transcripts"] });
-    },
-  });
-}
-
-export function useTicketTranscripts() {
-  return useQuery({ queryKey: ["ticket-transcripts"], queryFn: api.getTicketTranscripts });
-}
-
-export function useTicketTranscript(id: string) {
-  return useQuery({ queryKey: ["ticket-transcript", id], queryFn: () => api.getTicketTranscript(id) });
-}
-
-export function useChatMessages() {
-  return useQuery({ queryKey: ["chat-messages"], queryFn: api.getChatMessages, refetchInterval: 15_000 });
-}
-
-export function useSendChatMessage() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (content: string) => api.sendChatMessage(content),
-    onSuccess: (message) => {
-      queryClient.setQueryData<ChatMessage[]>(["chat-messages"], (messages) =>
-        upsertChatMessage(messages, message)
-      );
-      queryClient.invalidateQueries({ queryKey: ["chat-messages"] });
-    },
-  });
-}
-
-export function useDeleteChatMessage() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: (id: string) => api.deleteChatMessage(id),
-    onSuccess: (_result, id) => {
-      queryClient.setQueryData<ChatMessage[]>(["chat-messages"], (messages) =>
-        removeChatMessage(messages, id)
-      );
-      queryClient.invalidateQueries({ queryKey: ["chat-messages"] });
-    },
-  });
-}
-
-export function useMuteChatUser() {
-  return useMutation({
-    mutationFn: ({ userId, minutes }: { userId: string; minutes: number }) => api.muteChatUser(userId, minutes),
   });
 }
 

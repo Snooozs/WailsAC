@@ -16,7 +16,6 @@ import { apiAuthMiddleware } from "./middleware/api-auth.middleware.js";
 import { attachRealtimeHub } from "./realtime/hub.js";
 import { discordAuditMiddleware } from "./lib/discord-webhooks.js";
 import { getTrustedWebOrigins } from "./lib/trusted-origins.js";
-import { startTicketCleanupJob } from "./lib/ticket-cleanup.js";
 import { v1Router } from "./routes/v1/index.js";
 
 import { licensesRouter } from "./routes/licenses.js";
@@ -29,8 +28,6 @@ import { consoleRouter } from "./routes/console.js";
 import { bansRouter } from "./routes/bans.js";
 import { logsRouter } from "./routes/logs.js";
 import { membersRouter } from "./routes/members.js";
-import { ticketsRouter } from "./routes/tickets.js";
-import { chatRouter } from "./routes/chat.js";
 import { apiKeysRouter } from "./routes/api-keys.js";
 import { versionsRouter } from "./routes/versions.js";
 import { adminRouter } from "./routes/admin.js";
@@ -39,6 +36,7 @@ import { devlogsRouter } from "./routes/devlogs.js";
 import { redeemRouter } from "./routes/redeem.js";
 import { paymentsRouter, handleHeleketWebhook } from "./routes/payments.js";
 import { trialKeysRouter } from "./routes/trial-keys.js";
+import { customerDiscordIdsRouter } from "./routes/customer-discord-ids.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const trustedProxySubnets = parseTrustedProxySubnets(process.env.TRUSTED_PROXY_SUBNET);
@@ -67,8 +65,7 @@ app.use(express.json());
 app.use("/api", requireTrustedOrigin);
 
 // Captures successful and failed state-changing Panel actions after downstream auth/routes have
-// populated req.user and produced their final status. Dedicated ticket/chat webhooks are excluded
-// inside the middleware so those events are not duplicated into the admin channel.
+// populated req.user and produced their final status.
 app.use("/api", discordAuditMiddleware);
 
 app.use("/api", requireAuth, statsRouter);
@@ -81,8 +78,6 @@ app.use("/api", requireAuth, consoleRouter);
 app.use("/api", requireAuth, bansRouter);
 app.use("/api", requireAuth, logsRouter);
 app.use("/api", requireAuth, membersRouter);
-app.use("/api", requireAuth, ticketsRouter);
-app.use("/api", requireAuth, chatRouter);
 app.use("/api", requireAuth, apiKeysRouter);
 app.use("/api", requireAuth, versionsRouter);
 app.use("/api", requireAuth, redeemRouter);
@@ -97,6 +92,7 @@ app.use("/v1", apiAuthMiddleware, v1Router);
 
 // Discord bot only, authenticated by a shared secret inside the router. See routes/trial-keys.ts.
 app.use("/internal", trialKeysRouter);
+app.use("/internal", customerDiscordIdsRouter);
 
 app.get("/healthz", (_req, res) => res.json({ ok: true }));
 
@@ -111,7 +107,6 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
 
 const server = createServer(app);
 attachRealtimeHub(server);
-startTicketCleanupJob();
 
 server.listen(PORT, () => {
   console.log(`@wails/server listening on http://localhost:${PORT}`);
