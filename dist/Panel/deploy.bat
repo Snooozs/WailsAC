@@ -94,7 +94,7 @@ if defined SERVICES (
     echo   Recreating coturn drops any live multistream connection.
 )
 echo.
-echo   While web or server are part of it, wailsac.eu shows the maintenance page.
+echo   While web or server are swapped, wailsac.eu shows the maintenance page.
 echo.
 
 choice /c YN /n /m "  Deploy to production now? [Y/N] "

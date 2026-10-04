@@ -168,16 +168,14 @@ echo ".docker-data -> $(readlink -f "$NEW/Panel/.docker-data")"
 cd "$NEW/Panel"
 DC="docker compose --env-file .env.production -f $COMPOSE_FILE"
 
-maint_add backup "Backing up the database"
-maint_add migrate "Applying database updates"
-maint_add build "Building the new version"
+# The maintenance page only covers the window in which the site is really down: from the container
+# swap until the health checks pass. Backup, migrations and the build run while the old containers
+# still serve the site.
 maint_add swap "Swapping in the new version"
 maint_add health "Health check"
-maint_begin
 
 # --------------------------------------------------------------------- backup
 say "Backing up the database"
-maint_step backup
 mkdir -p "$ROOT/backups"
 BACKUP="$ROOT/backups/$RELEASE.sql.gz"
 docker exec wails-panel-postgres-1 pg_dump -U wails wails_panel | gzip > "$BACKUP"
@@ -196,7 +194,6 @@ done
 # migration silently reports "No pending migrations" and the new containers then crash on columns
 # that were never created - so it is rebuilt and run before anything else is replaced.
 say "Rebuilding migrate image and applying migrations"
-maint_step migrate
 $DC build migrate
 # </dev/null is load-bearing: this whole script is piped into `bash -s` over ssh, so fd 0 is
 # still the tail of the script being read. `docker compose run` attaches stdin by default, and
@@ -207,11 +204,11 @@ $DC run --rm --no-deps migrate < /dev/null
 
 # --------------------------------------------------------------------- application containers
 say "Building application images"
-maint_step build
 # shellcheck disable=SC2086
 $DC build $APP_SERVICES
 
 say "Replacing application containers"
+maint_begin
 maint_step swap
 # --no-deps keeps postgres/redis/migrate untouched; without it the one-shot migrate container
 # would run a second time. --force-recreate is what actually moves a service onto this release:

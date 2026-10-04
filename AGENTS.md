@@ -521,7 +521,8 @@ Panel/
   Caddy; `Panel/Caddyfile.prod.example` ist eine nie benutzte Vorlage. `dist/Panel/deploy.bat
   [dienste]` reicht optional `SERVICES` durch (z. B. `server web`): dann werden nur diese Container
   ersetzt, coturn bleibt, `current` wandert nicht. Solange `web` oder `server` dabei sind, zeigt
-  `wailsac.eu` während des ganzen Deploys `Panel/maintenance/index.html` (nach
+  `wailsac.eu` nur vom Container-Tausch bis zum bestandenen Health-Check (Owner-Vorgabe 2026-10-04;
+  Backup, Migration und Build laufen bei erreichbarer Seite) `Panel/maintenance/index.html` (nach
   `/srv/wails-panel/maintenance/` kopiert, Apache-Block in `dist/Panel/apache-wailsac-maintenance.conf`):
   das Skript schreibt `status.json` mit Schritten und Restzeit aus den gemessenen Dauern des letzten
   Deploys (`/srv/wails-panel/maintenance-state/`), ein EXIT-Trap löscht sie auf jedem Ausgang. Die

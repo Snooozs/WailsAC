@@ -6,6 +6,7 @@ import { db } from "@wails/database";
 import { getTrustedWebOrigins } from "./lib/trusted-origins.js";
 import { parseTrustedProxySubnets } from "./middleware/trusted-proxy.js";
 import { discordAvatarUrl } from "./lib/discord.js";
+import { joinDiscordGuildInBackground } from "./lib/discord-guild-join.js";
 import { hydrateSessionUserAvatar } from "./lib/session-avatar.js";
 
 const trustedOrigins = getTrustedWebOrigins();
@@ -63,6 +64,8 @@ export const auth = betterAuth({
     discord: {
       clientId: discordClientId,
       clientSecret: discordClientSecret,
+      // Adds the user to the Wails Discord on every login (lib/discord-guild-join.ts).
+      scope: ["guilds.join"],
       overrideUserInfoOnSignIn: true,
       mapProfileToUser: (profile) => ({
         name: profile.global_name ?? profile.username ?? "Discord User",
@@ -134,6 +137,9 @@ export const auth = betterAuth({
             });
           }
           return { data: { ...session, ipAddress: null, userAgent: null } };
+        },
+        async after(session) {
+          joinDiscordGuildInBackground(session.userId);
         },
       },
     },
