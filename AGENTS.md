@@ -1106,7 +1106,10 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
     lesbar und nicht leer ist, und danach fortlaufend: `server.lua` pingt `ingress.js` alle 8s über
     `wailsLuaAttach()` (muss vor der ACE-Preflight-Prüfung stehen, sonst würde ein fehlendes
     `add_ace` selbst den Prozess stoppen); bleibt der Ping über `INTERLOCK_MAX_SILENCE_MS` (90s)
-    aus, hält `ingress.js` das für einen fehlenden/entfernten `server.lua`. Umgekehrt rotiert
+    aus, hält `ingress.js` das für einen fehlenden/entfernten `server.lua`. Das Budget zählt nur, solange
+    der eigene 10-s-Tick pünktlich kommt: ein Tick, der mehr als 20s (`INTERLOCK_STARVED_TICK_MS`) zu spät
+    ist, war ein ausgehungerter Server (FXServer startet nach `ensure Wails` noch die übrigen Resources,
+    dabei laufen weder Lua- noch JS-Timer) und setzt das Budget neu, ohne zu urteilen. Umgekehrt rotiert
     `server.lua` alle 8s durch `interlockFiles` und liest jede Datei einmal pro Zyklus erneut;
     ein Treffer bekommt einen zweiten Blick nach 2s (der Self-Updater schreibt Dateien neu, ein
     kurzer Leerzustand ist kein Befund), erst ein zweimal in Folge fehlender/leerer Inhalt zählt.

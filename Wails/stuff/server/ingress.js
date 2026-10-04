@@ -973,10 +973,14 @@ const INTERLOCK_PEER_FILES = [
     'web/ui.js',
 ];
 const INTERLOCK_SELF_FILE = 'stuff/server/ingress.js';
-// Silence budget: server.lua pings every few seconds once running, and at boot the first ping only
-// has to beat this window. It stays far above the worst FXServer start so slow disks never trip it.
+// Silence budget: server.lua pings every 8s once running. It only counts while this watchdog ticks
+// on time. While FXServer starts the resources after "ensure Wails" neither the Lua nor the JS
+// timers run, and on a large server that takes far longer than 90s; see the starved-tick check.
 const INTERLOCK_MAX_SILENCE_MS = 90000;
 const INTERLOCK_TICK_MS = 10000;
+// A tick that arrives this late means the whole server was starved (resource start, a hitch), so the
+// Lua ping could not run either. Such a tick restarts the silence budget and does not judge.
+const INTERLOCK_STARVED_TICK_MS = 2 * INTERLOCK_TICK_MS;
 const INTERLOCK_SWEEP_INTERVAL_MS = 60000;
 // The self-updater rewrites these files in place (truncate, then write), so a miss has to survive
 // a second look before it counts.
@@ -1018,8 +1022,11 @@ if (currentResourceName && typeof global.GetResourcePath === 'function') {
         interlockFail('E2');
     } else {
         let lastSweepAt = Date.now();
+        let lastTickAt = Date.now();
         const interlockTimer = setInterval(() => {
             const now = Date.now();
+            if (now - lastTickAt > INTERLOCK_STARVED_TICK_MS) interlockLastAttachAt = now;
+            lastTickAt = now;
             if (now - interlockLastAttachAt > INTERLOCK_MAX_SILENCE_MS) {
                 interlockFail('E4');
             } else if (now - lastSweepAt >= INTERLOCK_SWEEP_INTERVAL_MS) {

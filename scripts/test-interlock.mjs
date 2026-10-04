@@ -155,7 +155,8 @@ function loadIngress(root, { named = true } = {}) {
   const run = loadIngress(root);
   assert.deepEqual(run.calls.exit, [], "no exit while every peer is present");
   assert.ok(run.tick, "a watchdog tick must be armed");
-  run.advance(89000);
+  // Punctual ticks: a single 89s jump would be a starved tick (vector A2), which never judges.
+  for (let elapsed = 0; elapsed < 89000; elapsed += 10000) run.advance(Math.min(10000, 89000 - elapsed));
   assert.deepEqual(run.calls.exit, [], "still inside the silence budget");
   run.advance(2000);
   assert.deepEqual(run.calls.exit, [1], "a silent server.lua must stop the process");
@@ -167,6 +168,42 @@ function loadIngress(root, { named = true } = {}) {
     assert.equal(contentOf(root, file), "x", `${file} is a peer and must stay untouched`);
   }
   assert.equal(run.calls.fatal[0]?.[2], "interlock_violation", "the protection gate must still be told");
+}
+{ // A2: a starved first tick (FXServer still starting the other resources) restarts the budget
+  const root = makeResource();
+  const run = loadIngress(root);
+  run.advance(300000);
+  assert.deepEqual(run.calls.exit, [], "a tick 300s late means the server was starved, not that server.lua is gone");
+  run.handlers.get("wailsLuaAttach")();
+  for (let step = 0; step < 20; step += 1) {
+    run.handlers.get("wailsLuaAttach")();
+    run.advance(10000);
+  }
+  assert.deepEqual(run.calls.exit, [], "a pinging server.lua after the slow start is fine");
+  assert.equal(contentOf(root, SELF), "x");
+}
+{ // A3: after a starved tick, 90s of real silence on punctual ticks still stops the process
+  const root = makeResource();
+  const run = loadIngress(root);
+  run.advance(300000);
+  for (let step = 0; step < 9; step += 1) run.advance(10000);
+  assert.deepEqual(run.calls.exit, [], "90s after the starved tick is still inside the budget");
+  run.advance(10000);
+  assert.deepEqual(run.calls.exit, [1], "silence after the start must still be caught");
+}
+{ // A4: an attacker who only stops the Lua ping, while the ticks come on time, is still caught
+  const root = makeResource();
+  const run = loadIngress(root);
+  for (let step = 0; step < 12; step += 1) {
+    run.handlers.get("wailsLuaAttach")();
+    run.advance(10000);
+  }
+  // A tick that is late but under the starved threshold must not restart the budget either.
+  for (let step = 0; step < 4; step += 1) run.advance(19000);
+  assert.deepEqual(run.calls.exit, [], "76s of silence is inside the budget");
+  run.advance(19000);
+  assert.deepEqual(run.calls.exit, [1], "a stopped ping must stop the process within the budget");
+  assert.deepEqual(run.calls.intactAtExit, [true]);
 }
 { // B: server.lua keeps pinging -> the watchdog never fires, however long it runs
   const root = makeResource();
