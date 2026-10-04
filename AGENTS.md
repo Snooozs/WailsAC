@@ -3430,6 +3430,25 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    **Unvirtualisierte Instruktionen sind unter Luraph um Größenordnungen billiger** als virtualisierte
    und JIT-Instruktionen; für resmon zählen vor allem `virt`/`jit`.
 
+   **Gegenstück für den Server: `npm run bench:server` (Stand 2026-10-04).** Bootet das echte `server.lua`
+   in derselben Lua 5.4.7 mit Cfx' Runtime-Dateien (`scripts/bench/runtime-setup.mjs` teilt das Setup mit
+   bench:client). `ingress.js` ist ein Fake, der jeden Export bedient und Ergebnisse über
+   `wails:internal:result` liefert (Auth mit Policy-Snapshot aus dem Panel-eigenen
+   `toLicensePolicySnapshot`, Integrität `VERIFIED`, 400 Bans, Key-Batches, Transport-Sessions). N Spieler
+   (`--players`, Default 32) durchlaufen `playerConnecting`/`playerJoining` und die echte Admission und
+   schicken danach live_state, Runtime-Parity und Poly1305-gesicherte v9-Heartbeats im echten Takt; ein
+   Teil steht, ein Teil läuft, einige fahren, dazu geparkte Fahrzeuge, Peds und Objekte für die Pool-Scans.
+   Der Snapshot enthält zwei Bypass-Gruppen (Staff mit einem der Spieler, eine Gruppe mit Scope), weil
+   echte Server sie haben und `bypassed` sonst nie den teuren Pfad nimmt. Der simulierte Client ist ein
+   kooperativer Ghost, der erwartete Werte (Fingerprint, Key, Tag) über Upvalues aus dem ungehookten
+   Main-Thread liest; gezählt wird nur, was `server.lua` in seinen eigenen Coroutines tut. Feste Seeds und
+   virtuelle Uhren (`os.clock`/`os.time`) machen die Instruktionszahlen reproduzierbar: dieselbe Revision
+   ergibt dieselbe Zahl, die CPU-Zeit schwankt um ~10 %. Jeder Ban, Kick, Tamper-Fund und jedes
+   geschlossene Gate wird laut gemeldet und macht den Lauf ungültig (Exit ≠ 0). Grenzen (Kopf von
+   `scripts/bench/server-runtime/harness.lua`): keine Kampf-/Entity-Events, keine Panel-Pushes nach dem
+   Boot, keine `shared.lua`-Instrumentierung anderer Resources, kein V8 (die echten `ingress.js`-Kosten
+   fehlen), Natives zählen als Host. `--profile none`, `--compare <rev>`, `--seconds` wie bei bench:client.
+
    **Gleichwertige Abkürzungen (Stand 2026-10-02, Owner-Freigabe nach Regel Nr. 2: „solange Detections und
    Selbstschutz nicht schlechter werden“).** Jede liefert exakt dasselbe Ergebnis und dieselben Reparaturen
    wie der volle Pfad; Takt, Abdeckung und Prüfumfang bleiben gleich:

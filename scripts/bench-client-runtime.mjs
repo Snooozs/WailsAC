@@ -6,21 +6,15 @@
 //   npm run bench:client -- --compare HEAD~3   same, plus the client.lua of another revision
 //   npm run bench:client -- --seconds 90       longer run (30s warmup is always discarded)
 //
-// Needs curl, tar, make and a C compiler. Lua 5.4.7 and Cfx's scheduler.lua, natives_loader.lua and
-// deferred.lua are fetched once into node_modules/.cache/wails-bench-client; none of them is
-// committed. The Cfx files come from citizenfx/fivem master and are only checked against the hashes
-// they had when the harness was written - a mismatch is a warning, because a newer scheduler can
-// legitimately need a harness update rather than being wrong.
-import { execFileSync, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
+// Needs curl, tar, make and a C compiler; scripts/bench/runtime-setup.mjs fetches Lua 5.4.7 and
+// Cfx's scheduler.lua, natives_loader.lua and deferred.lua once into
+// node_modules/.cache/wails-bench-client. None of them is committed.
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { cacheDir, prepareLuaRuntime, root, run } from "./bench/runtime-setup.mjs";
 
-const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const harnessDir = path.join(root, "scripts", "bench", "client-runtime");
-const cacheDir = path.join(root, "node_modules", ".cache", "wails-bench-client");
-fs.mkdirSync(cacheDir, { recursive: true });
 
 const args = process.argv.slice(2);
 function option(name, fallback) {
@@ -31,52 +25,7 @@ const seconds = Number(option("--seconds", "60"));
 const compareRev = option("--compare", null);
 const profile = option("--profile", "all");
 
-const LUA_VERSION = "5.4.7";
-const LUA_SHA256 = "9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30";
-const CFX_BASE = "https://raw.githubusercontent.com/citizenfx/fivem/master/data/shared/citizen/scripting/lua/";
-const CFX_FILES = {
-  "scheduler.lua": "edd102feb7db9793c88d027f742219f892a4f0fa02ea6925da4605b0deeb0677",
-  "natives_loader.lua": "99839961dbea0ee29c54924f9931842efd9723bada5e9bd5971af9578f3adebf",
-  "deferred.lua": "374d1d8104267a4d102df22f9a0a7d2d441a23f77142df2ee4ebdb51268de8d7",
-};
-
-const sha256 = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-const run = (cmd, argv, opts = {}) =>
-  execFileSync(cmd, argv, { stdio: ["ignore", "pipe", "inherit"], maxBuffer: 64 * 1024 * 1024, ...opts });
-
-function fetchOnce(url, target) {
-  if (fs.existsSync(target) && fs.statSync(target).size > 0) return;
-  run("curl", ["-sSfL", "-m", "60", "-o", target, url]);
-}
-
-// Lua 5.4 interpreter (linux target: no readline needed).
-const luaTar = path.join(cacheDir, `lua-${LUA_VERSION}.tar.gz`);
-fetchOnce(`https://www.lua.org/ftp/lua-${LUA_VERSION}.tar.gz`, luaTar);
-if (sha256(luaTar) !== LUA_SHA256) throw new Error(`lua-${LUA_VERSION}.tar.gz hash mismatch`);
-const luaSrc = path.join(cacheDir, `lua-${LUA_VERSION}`, "src");
-const luaBin = path.join(luaSrc, "lua");
-if (!fs.existsSync(luaBin)) {
-  run("tar", ["xzf", luaTar, "-C", cacheDir]);
-  run("make", ["-C", path.join(cacheDir, `lua-${LUA_VERSION}`), "linux"], { stdio: "ignore" });
-}
-
-// fxc.so: genuine C closures for the host primitives client.lua's bootstrap requires to be C.
-const fxcSo = path.join(cacheDir, "fxc.so");
-const fxcSrc = path.join(harnessDir, "fxc.c");
-if (!fs.existsSync(fxcSo) || fs.statSync(fxcSo).mtimeMs < fs.statSync(fxcSrc).mtimeMs) {
-  run("cc", ["-O2", "-shared", "-fPIC", `-I${luaSrc}`, "-o", fxcSo, fxcSrc]);
-}
-
-// Cfx system files.
-const systemDir = path.join(cacheDir, "cfx");
-fs.mkdirSync(systemDir, { recursive: true });
-for (const [name, expected] of Object.entries(CFX_FILES)) {
-  const target = path.join(systemDir, name);
-  fetchOnce(CFX_BASE + name, target);
-  if (sha256(target) !== expected) {
-    console.warn(`warning: ${name} differs from the version the harness was written against`);
-  }
-}
+const { luaBin, systemDir, cpath } = prepareLuaRuntime();
 
 // Detection config (every Panel detection key) and the default legacy policy, both straight from
 // the Panel types so the bench follows the real catalog.
@@ -113,7 +62,7 @@ function bench(clientFile, label) {
     encoding: "utf8",
     env: {
       ...process.env,
-      LUA_CPATH: path.join(cacheDir, "?.so"),
+      LUA_CPATH: cpath,
       BENCH_SYSTEM_DIR: systemDir,
       BENCH_DATA_DIR: dataDir,
       BENCH_HOOK: process.env.BENCH_HOOK || "100",
