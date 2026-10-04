@@ -32,9 +32,18 @@ function fakeMember(id, roles = [], bot = false) {
   return member;
 }
 
-function fakeClient(members) {
-  const guild = { id: GUILD, members: { fetch: async () => new Map(members.map((member) => [member.id, member])) } };
-  return { guilds: { cache: new Map([[GUILD, guild]]) } };
+function fakeClient(members, { cached = false } = {}) {
+  const all = new Map(members.map((member) => [member.id, member]));
+  const guild = {
+    id: GUILD,
+    memberCount: members.length,
+    fetches: 0,
+    members: {
+      cache: cached ? all : new Map(),
+      fetch: async () => { guild.fetches += 1; return all; },
+    },
+  };
+  return { guild, guilds: { cache: new Map([[GUILD, guild]]) } };
 }
 
 function panel(response) {
@@ -68,6 +77,15 @@ test("adds the role to customers and removes it from everyone else", async () =>
   assert.deepEqual(kept.calls, []);
   assert.deepEqual(expired.calls, [["remove", ROLE]]);
   assert.deepEqual(bot.calls, []);
+});
+
+test("uses a complete member cache instead of a rate-limited second fetch", async () => {
+  const customer = fakeMember("100000000000000001");
+  const client = fakeClient([customer], { cached: true });
+  const { fetchImpl } = panel({ status: 200, body: { discordIds: ["100000000000000001"] } });
+  const service = new CustomerRoleService({ client, config: loadConfig(BASE_ENV), fetchImpl, logger: silent });
+  assert.deepEqual(await service.sync(), { skipped: false, added: 1, removed: 0 });
+  assert.equal(client.guild.fetches, 0);
 });
 
 test("never removes roles when the panel cannot answer", async () => {

@@ -11,6 +11,7 @@ class CustomerRoleService {
     this.customerIds = null;
     this.running = null;
     this.timer = null;
+    this.retryTimer = null;
   }
 
   get roleId() {
@@ -23,17 +24,30 @@ class CustomerRoleService {
 
   start() {
     if (!this.configured || this.timer) return false;
-    this.sync().catch((error) => this.logger.error("Customer role sync failed:", error instanceof Error ? error.message : error));
-    this.timer = setInterval(() => {
-      this.sync().catch((error) => this.logger.error("Customer role sync failed:", error instanceof Error ? error.message : error));
-    }, this.config.customerRole.syncMs);
+    this.syncLogged();
+    this.timer = setInterval(() => this.syncLogged(), this.config.customerRole.syncMs);
     this.timer.unref?.();
     return true;
   }
 
   stop() {
     if (this.timer) clearInterval(this.timer);
+    if (this.retryTimer) clearTimeout(this.retryTimer);
     this.timer = null;
+    this.retryTimer = null;
+  }
+
+  // A failed round is retried after a minute instead of waiting for the next regular tick.
+  syncLogged() {
+    return this.sync().catch((error) => {
+      this.logger.error("Customer role sync failed:", error instanceof Error ? error.message : error);
+      if (this.retryTimer || !this.timer) return;
+      this.retryTimer = setTimeout(() => {
+        this.retryTimer = null;
+        this.syncLogged();
+      }, 60_000);
+      this.retryTimer.unref?.();
+    });
   }
 
   async fetchCustomerIds() {
@@ -81,7 +95,9 @@ class CustomerRoleService {
       this.logger.error("Customer role sync: set DISCORD_GUILD_ID, the bot is in more than one guild or none.");
       return { skipped: true, added: 0, removed: 0 };
     }
-    const members = await guild.members.fetch();
+    // The GuildMembers intent keeps the cache current once it is complete (the rules gate fetches
+    // every member at startup). A second full fetch right after that is rate limited by Discord.
+    const members = guild.members.cache.size >= guild.memberCount ? guild.members.cache : await guild.members.fetch();
     const holders = [...members.values()].filter((member) => member.roles.cache.has(this.roleId));
     // An empty list while people hold the role is far more likely a panel fault than every
     // license ending at once; stripping everyone on it is not worth the risk.
