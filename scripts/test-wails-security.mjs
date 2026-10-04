@@ -941,7 +941,7 @@ assert.match(gameplayBypassHelper, /group\.enabled == true/);
 // it, so a NoClip-only group must never silence an aimbot report.
 {
   const scopeAt = gameplayBypassHelper.indexOf("local covers = group.allDetections == true");
-  const memberAt = gameplayBypassHelper.indexOf("group.identifiers[index]");
+  const memberAt = gameplayBypassHelper.indexOf("bypassListSet(group.identifiers, true)");
   assert.ok(scopeAt > 0 && memberAt > scopeAt, "detection scope must gate membership resolution");
 }
 // An absent detection type asks the weaker "exempt from anything" question, which the connection
@@ -1505,7 +1505,7 @@ assert.match(
 );
 assert.match(
   legacyDetectionSuite,
-  /local bypassScopeCache = \{\}[\s\S]*local revision = WailsSessionSecurityPrivate\.gameplayBypassPolicyGeneration[\s\S]*cached\.revision ~= revision[\s\S]*cached\.connectionEpoch ~= connectionEpoch[\s\S]*timerElapsed\(now, cached\.checkedAt\) > 1000/,
+  /local bypassScopeCache = \{\}[\s\S]*local revision = WailsSessionSecurityPrivate\.gameplayBypassPolicyGeneration[\s\S]*local fresh = cached ~= nil\s+and cached\.revision == revision\s+and cached\.connectionEpoch == connectionEpoch\s+and \(cached\.freshAt == now\s+or WailsSessionSecurityPrivate\.timerElapsed\(now, cached\.checkedAt\) <= 1000\)[\s\S]*if not fresh then\s+cached = \{/,
   "hot detection paths must not resolve identifiers and bypass groups again on every event",
 );
 assert.match(

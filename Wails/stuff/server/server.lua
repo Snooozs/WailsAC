@@ -813,8 +813,27 @@ end
 -- Self-protection is not exemptible and never consults this: tamper, heartbeat, transport, policy
 -- and artifact integrity, protection gate and anti-crack have no switch here.
 --
--- Not a hot path - admission, a detection report, a confirmed ban, the moderation notifier - so
--- walking a bounded group list costs nothing measurable.
+-- Called for every scope of every player again once a second, through the gameplay lanes' bypass
+-- cache (bench:server: the largest single cost of a 32-player server with bypass groups). The group
+-- lists are compared through sets built once per list: validateRuntimeSettings copies every list
+-- into a fresh table and nothing writes into one afterwards, so a set keyed on the list stays exact.
+WailsSessionSecurityPrivate.bypassListSets = {
+    [true] = setmetatable({}, { __mode = 'k' }),
+    [false] = setmetatable({}, { __mode = 'k' }),
+}
+function WailsSessionSecurityPrivate.bypassListSet(list, lowered)
+    local sets = WailsSessionSecurityPrivate.bypassListSets[lowered]
+    local set = sets[list]
+    if set == nil then
+        set = {}
+        for index = 1, #list do
+            local value = list[index]
+            if type(value) == 'string' then set[lowered and value:lower() or value] = true end
+        end
+        sets[list] = set
+    end
+    return set
+end
 function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
     src = tonumber(src)
     if not src or src <= 0 or GetPlayerName(src) == nil then return false end
@@ -835,9 +854,7 @@ function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
             -- membership never even needs resolving.
             local covers = group.allDetections == true
             if not covers and type(detectionType) == 'string' and type(group.detections) == 'table' then
-                for index = 1, #group.detections do
-                    if group.detections[index] == detectionType then covers = true break end
-                end
+                covers = WailsSessionSecurityPrivate.bypassListSet(group.detections, false)[detectionType] == true
             end
             -- nil detectionType asks "exempt from anything", so any live scope counts.
             if not covers and detectionType == nil then
@@ -855,11 +872,9 @@ function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
                     end
                 end
                 if type(group.identifiers) == 'table' then
-                    for index = 1, #group.identifiers do
-                        local wanted = group.identifiers[index]
-                        if type(wanted) == 'string' and identifierSet[wanted:lower()] then
-                            return true
-                        end
+                    local wanted = WailsSessionSecurityPrivate.bypassListSet(group.identifiers, true)
+                    for value in pairs(identifierSet) do
+                        if wanted[value] then return true end
                     end
                 end
                 -- Optional and off by default. Only a server whose owner typed an ACE object into
@@ -18602,11 +18617,15 @@ end)
         -- revision was necessarily built while they were connected, and it cannot outlive them:
         -- clearPlayerState drops it from playerDropped, and the 250ms lane drops it again for any
         -- source whose ped has gone. So the probe would only ever repeat a proof already in hand.
-        if cached ~= nil
+        -- An entry's checkedAt never changes, so an age already accepted for this exact `now` is
+        -- accepted again without recomputing it: the lanes ask several scopes per player per tick.
+        local fresh = cached ~= nil
             and cached.revision == revision
             and cached.connectionEpoch == connectionEpoch
-            and WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) <= 1000
-        then
+            and (cached.freshAt == now
+                or WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) <= 1000)
+        if fresh then
+            cached.freshAt = now
             local fastResult = cached.scopes[detectionType]
             if fastResult ~= nil then return fastResult end
         end
@@ -18614,9 +18633,7 @@ end)
         -- that this source is a real connected player before anything is cached against it.
         src = validPlayer(numericSrc)
         if src == nil then return false end
-        if not cached or cached.revision ~= revision or cached.connectionEpoch ~= connectionEpoch
-            or WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) > 1000
-        then
+        if not fresh then
             cached = {
                 revision = revision,
                 connectionEpoch = connectionEpoch,
@@ -22610,16 +22627,27 @@ end)
         local vehiclesOk, vehicles = pcall(GetAllVehicles)
         if not vehiclesOk or type(vehicles) ~= 'table' then return end
         local seen, struck, candidates, fast = {}, {}, {}, {}
+        -- Read once per scan: the walk below neither yields nor writes any of these, and it runs for
+        -- every vehicle on the server six to seven times a second.
+        local lastSamples, struckSamples = lane.telekinesisLast, lane.telekinesisStruck
+        local speedReuse, ramSpeed, maxGapMs = lane.telekinesisSpeedReuse, lane.telekinesisRamSpeed, lane.telekinesisMaxGapMs
+        local launchDelta, launchSpeed, launchAccel =
+            lane.telekinesisLaunchDelta, lane.telekinesisLaunchSpeed, lane.telekinesisLaunchAccel
+        local dragMaxSpeed, dragRate, dragSamples, dragHoldMs =
+            lane.telekinesisDragMaxSpeed, lane.telekinesisDragRate, lane.telekinesisDragSamples, lane.telekinesisDragHoldMs
+        local anchorMs, driveSpeed = lane.telekinesisAnchorMs, lane.telekinesisDriveSpeed
         for _, vehicle in ipairs(vehicles) do
-            local last = lane.telekinesisLast[vehicle]
+            local last = lastSamples[vehicle]
             local coordsOk, coords = pcall(GetEntityCoords, vehicle)
+            -- The distance since the last scan, needed by up to five checks below; computed once.
+            local moved = coordsOk and coords and last and #(coords - last.pos) or nil
             -- Most vehicles are parked. One whose position did not change since the last scan keeps
             -- its last speed instead of a second native read, but at most telekinesisSpeedReuse
             -- scans in a row, so a car that only gains velocity (pinned against a wall) is still
             -- read within 600ms.
             local speedOk, speed, speedAge = true, nil, 0
-            if coordsOk and coords and last and type(last.speed) == 'number'
-                and last.speedAge < lane.telekinesisSpeedReuse and #(coords - last.pos) < 0.05
+            if moved and type(last.speed) == 'number'
+                and last.speedAge < speedReuse and moved < 0.05
             then
                 speed, speedAge = last.speed, last.speedAge + 1
             else
@@ -22631,21 +22659,21 @@ end)
                     anchor = last and last.anchor or nil,
                 }
                 seen[vehicle] = sample
-                local struckUntil = lane.telekinesisStruck[vehicle]
+                local struckUntil = struckSamples[vehicle]
                 if struckUntil and now < struckUntil then struck[vehicle] = struckUntil end
-                if speed >= lane.telekinesisRamSpeed then fast[#fast + 1] = sample end
+                if speed >= ramSpeed then fast[#fast + 1] = sample end
                 local elapsed = last and now - last.at or 0
-                if last and elapsed > 0 and elapsed <= lane.telekinesisMaxGapMs and not struck[vehicle] then
+                if last and elapsed > 0 and elapsed <= maxGapMs and not struck[vehicle] then
                     sample.prev = last.pos
                     local gained = speed - last.speed
-                    if gained >= lane.telekinesisLaunchDelta and speed >= lane.telekinesisLaunchSpeed
-                        and gained * 1000 / elapsed >= lane.telekinesisLaunchAccel
+                    if gained >= launchDelta and speed >= launchSpeed
+                        and gained * 1000 / elapsed >= launchAccel
                     then
                         sample.kind = 'launch'
                         sample.gained, sample.elapsed = gained, elapsed
                         candidates[#candidates + 1] = sample
-                    elseif speed < lane.telekinesisDragMaxSpeed and last.speed < lane.telekinesisDragMaxSpeed
-                        and #(coords - last.pos) * 1000 / elapsed >= lane.telekinesisDragRate
+                    elseif speed < dragMaxSpeed and last.speed < dragMaxSpeed
+                        and moved * 1000 / elapsed >= dragRate
                     then
                         -- Owner read only here: the streak must belong to one client throughout.
                         local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
@@ -22654,14 +22682,14 @@ end)
                         sample.dragStreak = continued and last.dragStreak + 1 or 1
                         sample.dragFrom = continued and last.dragFrom or last.pos
                         sample.dragAt = now
-                        sample.rate = #(coords - last.pos) * 1000 / elapsed
-                        if sample.dragStreak >= lane.telekinesisDragSamples then
+                        sample.rate = moved * 1000 / elapsed
+                        if sample.dragStreak >= dragSamples then
                             sample.kind = 'drag'
                             candidates[#candidates + 1] = sample
                         end
-                    elseif last.dragStreak > 0 and speed < lane.telekinesisDragMaxSpeed
-                        and #(coords - last.pos) < 0.05
-                        and WailsSessionSecurityPrivate.timerElapsed(now, last.dragAt) <= lane.telekinesisDragHoldMs
+                    elseif last.dragStreak > 0 and speed < dragMaxSpeed
+                        and moved < 0.05
+                        and WailsSessionSecurityPrivate.timerElapsed(now, last.dragAt) <= dragHoldMs
                     then
                         sample.dragStreak, sample.dragFrom, sample.dragAt = last.dragStreak, last.dragFrom, last.dragAt
                         sample.owner, sample.rate = last.owner, last.rate
@@ -22670,15 +22698,15 @@ end)
                 -- The parking spot a grabbed car goes back to: where it last stood still for
                 -- telekinesisAnchorMs. Driving it off forgets the spot, so a car parked somewhere
                 -- new is never sent back to where it stood an hour ago.
-                if last and speed < 0.5 and #(coords - last.pos) < 0.2 then
+                if last and speed < 0.5 and moved < 0.2 then
                     sample.stillSince = last.stillSince or last.at
-                    if now - sample.stillSince >= lane.telekinesisAnchorMs
+                    if now - sample.stillSince >= anchorMs
                         and (sample.anchor == nil or #(coords - sample.anchor.pos) > 0.5)
                     then
                         local rotationOk, rotation = pcall(GetEntityRotation, vehicle)
                         sample.anchor = { pos = coords, rot = rotationOk and rotation or nil }
                     end
-                elseif speed >= lane.telekinesisDriveSpeed and sample.kind == nil then
+                elseif speed >= driveSpeed and sample.kind == nil then
                     sample.anchor = nil
                 end
             end

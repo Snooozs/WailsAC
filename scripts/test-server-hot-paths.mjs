@@ -1,0 +1,734 @@
+#!/usr/bin/env node
+// Equivalence of the server hot-path shortcuts found with `npm run bench:server`. Each one is run in a
+// real Lua VM (fengari) next to the code it replaced, frozen below as REFERENCE_*, over randomized
+// inputs, and must give the same answers, the same native/helper calls in the same order and the
+// same state afterwards:
+//   1. hasGameplayBypass compares the group lists through sets built once per list instead of
+//      lowercasing every listed identifier on every call.
+//   2. The gameplay lanes' bypassed() cache accepts an entry age it already accepted for the same
+//      `now` without recomputing it.
+//   3. The vehicle telekinesis scan reads its limits once per scan and the distance since the last
+//      scan once per vehicle.
+// The one assumption (1) relies on is pinned at the end: a group's lists are fresh copies made by
+// validateRuntimeSettings and nothing writes into them afterwards.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+
+const server = readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8").replace(/\r\n?/g, "\n");
+
+function between(start, end, inclusiveEnd = false) {
+  const first = server.indexOf(start);
+  assert.ok(first >= 0, `missing start marker: ${start}`);
+  const last = server.indexOf(end, first + start.length);
+  assert.ok(last > first, `missing end marker: ${end}`);
+  return server.slice(first, inclusiveEnd ? last + end.length : last);
+}
+
+// ---- the replaced code, verbatim from 52a6712 ---------------------------------------------------
+const REFERENCE_HAS_GAMEPLAY_BYPASS = String.raw`function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
+    src = tonumber(src)
+    if not src or src <= 0 or GetPlayerName(src) == nil then return false end
+    -- Self-protection is not exemptible, so the answer is no before any group is consulted.
+    if type(detectionType) == 'string'
+        and WailsSessionSecurityPrivate.nonExemptibleDetections[detectionType] == true
+    then
+        return false
+    end
+    local groups = Wails.RuntimeSettings and Wails.RuntimeSettings.BypassGroups
+    if type(groups) ~= 'table' or #groups == 0 then return false end
+
+    local identifierSet = nil
+    for groupIndex = 1, #groups do
+        local group = groups[groupIndex]
+        if type(group) == 'table' and group.enabled == true then
+            -- Scope first: a group that does not cover this detection cannot exempt it, so its
+            -- membership never even needs resolving.
+            local covers = group.allDetections == true
+            if not covers and type(detectionType) == 'string' and type(group.detections) == 'table' then
+                for index = 1, #group.detections do
+                    if group.detections[index] == detectionType then covers = true break end
+                end
+            end
+            -- nil detectionType asks "exempt from anything", so any live scope counts.
+            if not covers and detectionType == nil then
+                covers = type(group.detections) == 'table' and #group.detections > 0
+            end
+            if covers then
+                if identifierSet == nil then
+                    identifierSet = {}
+                    local ok, identifiers = trustedPcall(GetPlayerIdentifiers, src)
+                    if ok and type(identifiers) == 'table' then
+                        for index = 1, #identifiers do
+                            local value = identifiers[index]
+                            if type(value) == 'string' then identifierSet[value:lower()] = true end
+                        end
+                    end
+                end
+                if type(group.identifiers) == 'table' then
+                    for index = 1, #group.identifiers do
+                        local wanted = group.identifiers[index]
+                        if type(wanted) == 'string' and identifierSet[wanted:lower()] then
+                            return true
+                        end
+                    end
+                end
+                -- Optional and off by default. Only a server whose owner typed an ACE object into
+                -- the panel reaches this, and it is the last thing tried rather than the first.
+                if type(group.aceObjects) == 'table' then
+                    for index = 1, #group.aceObjects do
+                        local object = group.aceObjects[index]
+                        if type(object) == 'string' and #object > 0 then
+                            local aceOk, allowed = trustedPcall(
+                                WailsSessionSecurityPrivate.isPlayerAceAllowed,
+                                tostring(src),
+                                object
+                            )
+                            if aceOk and allowed == true then return true end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
+`;
+const REFERENCE_BYPASSED = String.raw`    local function bypassed(src, detectionType, nowHint)
+        if type(detectionType) ~= 'string' or detectionType == '' then return false end
+        local numericSrc = tonumber(src)
+        if numericSrc == nil or numericSrc <= 0 then return false end
+        local revision = WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration
+        local connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[numericSrc] or 0
+        local cached = bypassScopeCache[numericSrc]
+        local now = type(nowHint) == 'number' and nowHint or GetGameTimer()
+        -- Fast path, and the reason this function was worth touching at all: the entity and damage
+        -- handlers ask about several scopes for the SAME player in one event, and the 250ms lane
+        -- asks four times per player per tick. Every one of those used to run validPlayer first,
+        -- which means a GetPlayerName native call across the Lua/C boundary, before it was allowed
+        -- to look at the cache it was going to hit anyway. On 64 slots that alone was roughly 2500
+        -- native calls a second spent proving something the cache entry already proves.
+        --
+        -- An entry that still matches this player's connection epoch and the current policy
+        -- revision was necessarily built while they were connected, and it cannot outlive them:
+        -- clearPlayerState drops it from playerDropped, and the 250ms lane drops it again for any
+        -- source whose ped has gone. So the probe would only ever repeat a proof already in hand.
+        if cached ~= nil
+            and cached.revision == revision
+            and cached.connectionEpoch == connectionEpoch
+            and WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) <= 1000
+        then
+            local fastResult = cached.scopes[detectionType]
+            if fastResult ~= nil then return fastResult end
+        end
+        -- Slow path keeps the full probe: building or refreshing an entry still has to establish
+        -- that this source is a real connected player before anything is cached against it.
+        src = validPlayer(numericSrc)
+        if src == nil then return false end
+        if not cached or cached.revision ~= revision or cached.connectionEpoch ~= connectionEpoch
+            or WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) > 1000
+        then
+            cached = {
+                revision = revision,
+                connectionEpoch = connectionEpoch,
+                checkedAt = now,
+                scopes = {},
+            }
+            bypassScopeCache[src] = cached
+        end
+        local cachedResult = cached.scopes[detectionType]
+        if cachedResult ~= nil then return cachedResult end
+        local result = WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
+        cached.scopes[detectionType] = result == true
+        return result == true
+    end
+
+`;
+const REFERENCE_TELEKINESIS_SCAN = String.raw`    function serverLaneState.scanVehicleTelekinesis(now)
+        local lane = serverLaneState
+        if not enabled('AntiVehicleTelekinesis') then
+            lane.telekinesisLast, lane.telekinesisStruck, lane.recentExplosions = {}, {}, {}
+            return
+        end
+        local vehiclesOk, vehicles = pcall(GetAllVehicles)
+        if not vehiclesOk or type(vehicles) ~= 'table' then return end
+        local seen, struck, candidates, fast = {}, {}, {}, {}
+        for _, vehicle in ipairs(vehicles) do
+            local last = lane.telekinesisLast[vehicle]
+            local coordsOk, coords = pcall(GetEntityCoords, vehicle)
+            -- Most vehicles are parked. One whose position did not change since the last scan keeps
+            -- its last speed instead of a second native read, but at most telekinesisSpeedReuse
+            -- scans in a row, so a car that only gains velocity (pinned against a wall) is still
+            -- read within 600ms.
+            local speedOk, speed, speedAge = true, nil, 0
+            if coordsOk and coords and last and type(last.speed) == 'number'
+                and last.speedAge < lane.telekinesisSpeedReuse and #(coords - last.pos) < 0.05
+            then
+                speed, speedAge = last.speed, last.speedAge + 1
+            else
+                speedOk, speed = pcall(GetEntitySpeed, vehicle)
+            end
+            if coordsOk and coords and speedOk and type(speed) == 'number' and speed == speed then
+                local sample = {
+                    handle = vehicle, pos = coords, speed = speed, speedAge = speedAge, at = now, dragStreak = 0,
+                    anchor = last and last.anchor or nil,
+                }
+                seen[vehicle] = sample
+                local struckUntil = lane.telekinesisStruck[vehicle]
+                if struckUntil and now < struckUntil then struck[vehicle] = struckUntil end
+                if speed >= lane.telekinesisRamSpeed then fast[#fast + 1] = sample end
+                local elapsed = last and now - last.at or 0
+                if last and elapsed > 0 and elapsed <= lane.telekinesisMaxGapMs and not struck[vehicle] then
+                    sample.prev = last.pos
+                    local gained = speed - last.speed
+                    if gained >= lane.telekinesisLaunchDelta and speed >= lane.telekinesisLaunchSpeed
+                        and gained * 1000 / elapsed >= lane.telekinesisLaunchAccel
+                    then
+                        sample.kind = 'launch'
+                        sample.gained, sample.elapsed = gained, elapsed
+                        candidates[#candidates + 1] = sample
+                    elseif speed < lane.telekinesisDragMaxSpeed and last.speed < lane.telekinesisDragMaxSpeed
+                        and #(coords - last.pos) * 1000 / elapsed >= lane.telekinesisDragRate
+                    then
+                        -- Owner read only here: the streak must belong to one client throughout.
+                        local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
+                        sample.owner = ownerOk and owner or nil
+                        local continued = last.dragStreak > 0 and sample.owner ~= nil and sample.owner == last.owner
+                        sample.dragStreak = continued and last.dragStreak + 1 or 1
+                        sample.dragFrom = continued and last.dragFrom or last.pos
+                        sample.dragAt = now
+                        sample.rate = #(coords - last.pos) * 1000 / elapsed
+                        if sample.dragStreak >= lane.telekinesisDragSamples then
+                            sample.kind = 'drag'
+                            candidates[#candidates + 1] = sample
+                        end
+                    elseif last.dragStreak > 0 and speed < lane.telekinesisDragMaxSpeed
+                        and #(coords - last.pos) < 0.05
+                        and WailsSessionSecurityPrivate.timerElapsed(now, last.dragAt) <= lane.telekinesisDragHoldMs
+                    then
+                        sample.dragStreak, sample.dragFrom, sample.dragAt = last.dragStreak, last.dragFrom, last.dragAt
+                        sample.owner, sample.rate = last.owner, last.rate
+                    end
+                end
+                -- The parking spot a grabbed car goes back to: where it last stood still for
+                -- telekinesisAnchorMs. Driving it off forgets the spot, so a car parked somewhere
+                -- new is never sent back to where it stood an hour ago.
+                if last and speed < 0.5 and #(coords - last.pos) < 0.2 then
+                    sample.stillSince = last.stillSince or last.at
+                    if now - sample.stillSince >= lane.telekinesisAnchorMs
+                        and (sample.anchor == nil or #(coords - sample.anchor.pos) > 0.5)
+                    then
+                        local rotationOk, rotation = pcall(GetEntityRotation, vehicle)
+                        sample.anchor = { pos = coords, rot = rotationOk and rotation or nil }
+                    end
+                elseif speed >= lane.telekinesisDriveSpeed and sample.kind == nil then
+                    sample.anchor = nil
+                end
+            end
+        end
+        lane.telekinesisLast = seen
+        -- Judged after the walk: the ban below can yield, and the verdicts need the whole scan's
+        -- fast vehicles to rule out a collision.
+        for _, sample in ipairs(candidates) do
+            local vehicle = sample.handle
+            local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
+            local ownerPed = ownerOk and type(owner) == 'number' and owner > 0 and GetPlayerPed(owner) or 0
+            local attachedOk, attachedTo = pcall(GetEntityAttachedTo, vehicle)
+            local typeOk, vehicleType = pcall(GetVehicleType, vehicle)
+            if ownerPed and ownerPed ~= 0 and attachedOk and attachedTo == 0
+                and typeOk and vehicleType ~= 'train'
+                and not struck[vehicle]
+                and not vehicleHasAnyOccupant(vehicle)
+                and (sample.kind == 'drag' or not serverLaneState.telekinesisExplained(sample, now, fast))
+                and activeFor(owner, 'AntiVehicleTelekinesis')
+                and WailsSessionSecurityPrivate.hasActionGrant(owner, 'entity') ~= true
+                and not WailsSessionSecurityPrivate.hasClientReportActionWindow(owner, 'AntiVehicleTelekinesis')
+            then
+                struck[vehicle] = now + lane.telekinesisRestoreMs[#lane.telekinesisRestoreMs] + 1000
+                local launch = sample.kind == 'launch'
+                local anchor = sample.anchor
+                WailsSessionSecurityPrivate.recordCheatIncident(owner, sample.pos)
+                if sample.prev then WailsSessionSecurityPrivate.recordCheatIncident(owner, sample.prev) end
+                serverLaneState.restoreVehicle(
+                    vehicle,
+                    anchor and anchor.pos or (launch and sample.prev or sample.dragFrom),
+                    anchor and anchor.rot or nil
+                )
+                local confirmed, count = strikeState(
+                    foreignEntityEventStrikes, owner, launch and 'telekinesis-launch' or 'telekinesis-drag',
+                    launch and lane.telekinesisLaunchStrikes or lane.telekinesisDragStrikes, lane.telekinesisWindowMs
+                )
+                if launch then
+                    logPlayerDev(owner, ('returned empty vehicle launched to %.0f m/s (+%.0f in %d ms) %d/%d'):format(
+                        sample.speed, sample.gained, sample.elapsed, count, lane.telekinesisLaunchStrikes
+                    ))
+                    if confirmed then
+                        ban(owner, 'AntiVehicleTelekinesis', ('Launched %d empty vehicles faster than physics allows (last +%.0f m/s in %d ms)'):format(
+                            count, sample.gained, sample.elapsed
+                        ))
+                    end
+                else
+                    logPlayerDev(owner, ('returned empty vehicle dragged at %.1f m/s with zero velocity %d/%d'):format(
+                        sample.rate, count, lane.telekinesisDragStrikes
+                    ))
+                    if confirmed then
+                        ban(owner, 'AntiVehicleTelekinesis', ('Dragged %d empty vehicles by position without velocity (last %.1f m/s)'):format(
+                            count, sample.rate
+                        ))
+                    end
+                end
+            end
+        end
+        lane.telekinesisStruck = struck
+    end
+`;
+
+// ---- the shipped code ---------------------------------------------------------------------------
+const shippedBypassBlock = between(
+  "WailsSessionSecurityPrivate.bypassListSets = {",
+  "function WailsSessionSecurityPrivate.resolveBoundPlayerTarget",
+);
+const shippedBypassed = between("    local function bypassed(src, detectionType, nowHint)", "    local function activeFor(");
+const validPlayer = between("    local function validPlayer(src)", "    -- Scoped to the detection being enforced");
+const timerHelpers = between(
+  "function WailsSessionSecurityPrivate.timerDelta(later, earlier)",
+  "function WailsSessionSecurityPrivate.timerReached(now, deadline)",
+);
+const telekinesisHelpers = between("    function serverLaneState.recordExplosion(data)", "    function serverLaneState.scanVehicleTelekinesis(now)");
+const shippedScan = between(
+  "    function serverLaneState.scanVehicleTelekinesis(now)",
+  "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.telekinesisScanMs)",
+);
+const vehicleHasAnyOccupant = between("    local function vehicleHasAnyOccupant(vehicle)", "    -- AntiRemoteVehicleControl (Ram Player)");
+const strikeState = between(
+  "    local function strikeState(storage, src, key, threshold, windowMs)",
+  "        return true, state.count\n    end",
+  true,
+);
+const telekinesisConstants = between("        telekinesisScanMs = 150,", "        telekinesisStruck = {},", true);
+const nonExemptibleBlock = server.slice(server.indexOf("nonExemptibleDetections = {"));
+const nonExemptibleTypes = [
+  ...nonExemptibleBlock.slice(0, nonExemptibleBlock.indexOf("},")).matchAll(/(\w+) = true,/g),
+].map((match) => match[1]);
+assert.ok(nonExemptibleTypes.includes("AntiCheatTamper"));
+
+function run(label, source) {
+  const L = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(L);
+  try {
+    const loaded = lauxlib.luaL_loadstring(L, to_luastring(source));
+    assert.equal(loaded, lua.LUA_OK, loaded === lua.LUA_OK ? "" : `${label} must compile: ${to_jsstring(lua.lua_tostring(L, -1))}`);
+    const ran = lua.lua_pcall(L, 0, 1, 0);
+    assert.equal(ran, lua.LUA_OK, ran === lua.LUA_OK ? "" : `${label}: ${to_jsstring(lua.lua_tostring(L, -1))}`);
+    return to_jsstring(lua.lua_tostring(L, -1));
+  } finally {
+    lua.lua_close(L);
+  }
+}
+
+const RNG = `
+local rngState = 20261004
+local function rand(n)
+    rngState = (rngState * 16807.0) % 2147483647.0
+    return math.floor(rngState / 2147483647.0 * n) + 1
+end
+local function pick(list) return list[rand(#list)] end
+local function chance(p) return rand(1000) <= p * 1000 end
+`;
+
+// ---- 1. hasGameplayBypass -----------------------------------------------------------------------
+{
+  const instance = (source) => `(function()
+    local Wails = sharedWails
+    local function GetPlayerName(src) return identifiersBySrc[src] and ('player' .. src) or nil end
+    local function GetPlayerIdentifiers(src)
+        log[#log + 1] = 'ids:' .. tostring(src)
+        local list = identifiersBySrc[src] or {}
+        local copy = {}
+        for i = 1, #list do copy[i] = list[i] end
+        return copy
+    end
+    local function trustedPcall(...) return pcall(...) end
+    local WailsSessionSecurityPrivate = {
+        isPlayerAceAllowed = function(src, object)
+            log[#log + 1] = 'ace:' .. tostring(src) .. ':' .. tostring(object)
+            return aceGrants[tostring(src) .. '|' .. tostring(object)] == true
+        end,
+        nonExemptibleDetections = { ${nonExemptibleTypes.map((type) => `${type} = true`).join(", ")} },
+    }
+    ${source}
+    return function(newLog, ...) log = newLog return WailsSessionSecurityPrivate.hasGameplayBypass(...) end
+end)()`;
+  const program = `${RNG}
+local log
+identifiersBySrc, aceGrants, sharedWails = {}, {}, { RuntimeSettings = {} }
+local shipped = ${instance(shippedBypassBlock)}
+local reference = ${instance(REFERENCE_HAS_GAMEPLAY_BYPASS)}
+
+local identifierPool = {}
+for i = 1, 14 do identifierPool[i] = ('license:%040x'):format(i * 7919) end
+identifierPool[#identifierPool + 1] = 'discord:123456789012345678'
+identifierPool[#identifierPool + 1] = 'steam:11000010aBcDeF0'
+local function cased(value)
+    if chance(0.5) then return value:upper() end
+    if chance(0.3) then return value:lower() end
+    return value
+end
+local detectionNames = { 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiCheatTamper', 'AntiVanity', 'Manuell', 'AntiKill', 'SuspiciousDropReason' }
+local aceNames = { 'staff.ace', '', 'group.admin', 'wails.staff' }
+
+local function randomList(pool, maxCount, mapper, allowJunk)
+    local list = {}
+    for i = 1, rand(maxCount + 1) - 1 do
+        list[#list + 1] = mapper and mapper(pick(pool)) or pick(pool)
+    end
+    if allowJunk and chance(0.1) then list[#list + 1] = 42 end
+    return list
+end
+local function randomGroup()
+    if chance(0.05) then return 'not a table' end
+    return {
+        name = 'g' .. rand(100),
+        enabled = chance(0.8),
+        allDetections = chance(0.3),
+        identifiers = randomList(identifierPool, 6, cased, true),
+        aceObjects = chance(0.3) and randomList(aceNames, 2) or {},
+        detections = randomList(detectionNames, 4, nil, true),
+    }
+end
+local function randomGroups()
+    if chance(0.1) then return nil end
+    local groups = {}
+    for i = 1, rand(5) - 1 do groups[i] = randomGroup() end
+    return groups
+end
+local function randomPlayers()
+    identifiersBySrc = {}
+    for src = 1, 6 do
+        if chance(0.85) then identifiersBySrc[src] = randomList(identifierPool, 4, cased, true) end
+    end
+    aceGrants = {}
+    for src = 1, 6 do
+        for _, ace in ipairs(aceNames) do
+            if chance(0.15) then aceGrants[src .. '|' .. ace] = true end
+        end
+    end
+end
+
+local calls, trues = 0, 0
+for round = 1, 400 do
+    if round % 25 == 1 then randomPlayers() end
+    sharedWails.RuntimeSettings.BypassGroups = randomGroups()
+    for step = 1, 40 do
+        local groups = sharedWails.RuntimeSettings.BypassGroups
+        if groups and #groups > 0 and chance(0.15) then
+            -- In-place flips, as an operator's live policy edit never does but the existing tests do.
+            local group = groups[rand(#groups)]
+            if type(group) == 'table' then
+                if chance(0.5) then group.enabled = not group.enabled else group.allDetections = not group.allDetections end
+                -- Replacing a list (never editing one in place) is what a new policy snapshot does.
+                if chance(0.2) then group.identifiers = randomList(identifierPool, 6, cased, true) end
+                if chance(0.2) then group.detections = randomList(detectionNames, 4, nil, true) end
+            end
+        end
+        local src = pick({ 1, 2, 3, 4, 5, 6, 7, '2', 0, -3, 'x' })
+        local detectionType = pick({ 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiCheatTamper', 'Manuell', 'AntiKill', 'Unknown', '', false })
+        if detectionType == false then detectionType = nil end
+        local logA, logB = {}, {}
+        local a = shipped(logA, src, detectionType)
+        local b = reference(logB, src, detectionType)
+        calls = calls + 1
+        if a then trues = trues + 1 end
+        if a ~= b then error(('hasGameplayBypass differs at round %d step %d: shipped=%s reference=%s'):format(round, step, tostring(a), tostring(b))) end
+        if table.concat(logA, ',') ~= table.concat(logB, ',') then
+            error(('call sequence differs at round %d: %s / %s'):format(round, table.concat(logA, ','), table.concat(logB, ',')))
+        end
+    end
+end
+assert(trues > 500 and trues < calls - 500, 'the vectors must exercise both answers: ' .. trues .. '/' .. calls)
+return calls .. ':' .. trues
+`;
+  const result = run("hasGameplayBypass differential", program);
+  console.log(`hasGameplayBypass: shipped == reference over ${result.split(":")[0]} calls (${result.split(":")[1]} exempt)`);
+}
+
+// ---- 2. bypassed() cache ------------------------------------------------------------------------
+{
+  const instance = (source) => `(function()
+    local bypassScopeCache = {}
+    local WailsSessionSecurityPrivate = setmetatable({
+        hasGameplayBypass = function(src, detectionType)
+            log[#log + 1] = tostring(src) .. ':' .. tostring(detectionType)
+            return truth[tostring(src) .. ':' .. tostring(detectionType)] == true
+        end,
+    }, { __index = sharedP })
+    ${validPlayer}
+    ${source}
+    local function dump()
+        local keys = {}
+        for src in pairs(bypassScopeCache) do keys[#keys + 1] = src end
+        table.sort(keys)
+        local out = {}
+        for _, src in ipairs(keys) do
+            local entry = bypassScopeCache[src]
+            local scopes = {}
+            for scope, value in pairs(entry.scopes) do scopes[#scopes + 1] = scope .. '=' .. tostring(value) end
+            table.sort(scopes)
+            out[#out + 1] = ('%s{%s,%s,%s,%s}'):format(tostring(src), tostring(entry.revision),
+                tostring(entry.connectionEpoch), tostring(entry.checkedAt), table.concat(scopes, ';'))
+        end
+        return table.concat(out, ' ')
+    end
+    return function(newLog, ...) log = newLog return bypassed(...) end, dump
+end)()`;
+  const program = `${RNG}
+local log
+clock, players, truth = 4294960000.0, {}, {}
+function GetGameTimer() return clock end
+function GetPlayerName(src) return players[src] and 'p' or nil end
+sharedP = { timerModulus = 4294967296, timerHalfRange = 2147483648, gameplayBypassPolicyGeneration = 1, connectionEpochs = {} }
+do
+    local WailsSessionSecurityPrivate = sharedP
+    ${timerHelpers}
+end
+local shipped, shippedDump = ${instance(shippedBypassed)}
+local reference, referenceDump = ${instance(REFERENCE_BYPASSED)}
+
+local scopes = { 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason', '', false }
+local calls = 0
+for src = 1, 5 do players[src] = true sharedP.connectionEpochs[src] = src end
+for step = 1, 15000 do
+    local r = rand(100)
+    if r <= 40 then
+        -- same tick: nothing moves
+    elseif r <= 75 then clock = clock + 250
+    elseif r <= 85 then clock = clock + pick({ 1, 999, 1000, 1001, 750 })
+    elseif r <= 90 then clock = clock + pick({ 5000, 100000, -40, -2000 })
+    elseif r <= 93 then sharedP.gameplayBypassPolicyGeneration = sharedP.gameplayBypassPolicyGeneration + 1
+    elseif r <= 96 then
+        local src = rand(6)
+        players[src] = not players[src] or nil
+        if players[src] then sharedP.connectionEpochs[src] = (sharedP.connectionEpochs[src] or 0) + 10 end
+    else
+        truth[rand(6) .. ':' .. pick({ 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason' })] = chance(0.5)
+    end
+    if clock >= 4294967296 then clock = clock - 4294967296 end
+    if clock < 0 then clock = clock + 4294967296 end
+    local src = pick({ 1, 2, 3, 4, 5, 6, '3', 0, -1, 'x' })
+    local scope = pick(scopes)
+    if scope == false then scope = nil end
+    local hint = pick({ nil, clock, clock, 'bad', clock - 1 })
+    local logA, logB = {}, {}
+    local a = shipped(logA, src, scope, hint)
+    local b = reference(logB, src, scope, hint)
+    calls = calls + 1
+    if a ~= b then error(('bypassed differs at step %d: %s vs %s'):format(step, tostring(a), tostring(b))) end
+    if table.concat(logA, ',') ~= table.concat(logB, ',') then
+        error(('hasGameplayBypass calls differ at step %d: %s / %s'):format(step, table.concat(logA, ','), table.concat(logB, ',')))
+    end
+    local stateA, stateB = shippedDump(), referenceDump()
+    if stateA ~= stateB then error(('cache differs at step %d:\\n%s\\n%s'):format(step, stateA, stateB)) end
+end
+return tostring(calls)
+`;
+  const calls = run("bypassed differential", program);
+  console.log(`bypassed(): shipped == reference over ${calls} calls (answers, helper calls, cache state)`);
+}
+
+// ---- 3. vehicle telekinesis scan ----------------------------------------------------------------
+{
+  const instance = (scanSource) => `(function()
+    local log, bans, logs, incidents, restores = {}, {}, {}, {}, {}
+    local foreignEntityEventStrikes = {}
+    local function enabled(name) return sharedEnabled[name] == true end
+    local function activeFor(src, name) return enabled(name) and not bypass[src] end
+    local function ban(src, detection, reason) bans[#bans + 1] = src .. '|' .. detection .. '|' .. reason end
+    local function logPlayerDev(src, message) logs[#logs + 1] = src .. '|' .. message end
+    local function GetGameTimer() return clock end
+    local function pcallLogged(name, fn)
+        return function(...)
+            local args = { ... }
+            for i = 1, #args do args[i] = tostring(args[i]) end
+            log[#log + 1] = name .. '(' .. table.concat(args, ',') .. ')'
+            return fn(...)
+        end
+    end
+    local GetAllVehicles = pcallLogged('GetAllVehicles', world.GetAllVehicles)
+    local GetEntityCoords = pcallLogged('GetEntityCoords', world.GetEntityCoords)
+    local GetEntitySpeed = pcallLogged('GetEntitySpeed', world.GetEntitySpeed)
+    local NetworkGetEntityOwner = pcallLogged('NetworkGetEntityOwner', world.NetworkGetEntityOwner)
+    local GetEntityRotation = pcallLogged('GetEntityRotation', world.GetEntityRotation)
+    local GetEntityAttachedTo = pcallLogged('GetEntityAttachedTo', world.GetEntityAttachedTo)
+    local GetVehicleType = pcallLogged('GetVehicleType', world.GetVehicleType)
+    local GetPedInVehicleSeat = pcallLogged('GetPedInVehicleSeat', world.GetPedInVehicleSeat)
+    local GetPlayerPed = world.GetPlayerPed
+    local WailsSessionSecurityPrivate = {
+        timerModulus = 4294967296, timerHalfRange = 2147483648,
+        hasActionGrant = function(src, action) return grants[src] == true end,
+        hasClientReportActionWindow = function(src) return windows[src] == true end,
+        recordCheatIncident = function(src, pos) incidents[#incidents + 1] = src .. '@' .. world.fmt(pos) end,
+    }
+    ${timerHelpers}
+    ${strikeState}
+    ${vehicleHasAnyOccupant}
+    local serverLaneState = {
+${telekinesisConstants}
+        recentExplosions = {},
+        recentExplosionNext = 1,
+    }
+    ${telekinesisHelpers}
+    function serverLaneState.restoreVehicle(vehicle, target, rotation)
+        restores[#restores + 1] = tostring(vehicle) .. '>' .. (target and world.fmt(target) or 'nil') .. '/' .. (rotation and world.fmt(rotation) or 'nil')
+    end
+${scanSource}
+    local function dumpSample(sample)
+        local keys = {}
+        for key in pairs(sample) do keys[#keys + 1] = key end
+        table.sort(keys)
+        local out = {}
+        for _, key in ipairs(keys) do
+            local value = sample[key]
+            if type(value) == 'table' and getmetatable(value) == world.V then value = world.fmt(value)
+            elseif type(value) == 'table' then value = '{' .. dumpSample(value) .. '}' end
+            out[#out + 1] = key .. '=' .. tostring(value)
+        end
+        return table.concat(out, ',')
+    end
+    local function dump()
+        local handles = {}
+        for handle in pairs(serverLaneState.telekinesisLast) do handles[#handles + 1] = handle end
+        table.sort(handles)
+        local out = {}
+        for _, handle in ipairs(handles) do out[#out + 1] = handle .. ':' .. dumpSample(serverLaneState.telekinesisLast[handle]) end
+        local struck = {}
+        for handle, untilAt in pairs(serverLaneState.telekinesisStruck) do struck[#struck + 1] = handle .. '<' .. untilAt end
+        table.sort(struck)
+        return table.concat(out, '\\n') .. '\\nstruck ' .. table.concat(struck, ' ')
+            .. '\\ncalls ' .. table.concat(log, ' ') .. '\\nbans ' .. table.concat(bans, ' ')
+            .. '\\nlogs ' .. table.concat(logs, ' ') .. '\\nincidents ' .. table.concat(incidents, ' ')
+            .. '\\nrestores ' .. table.concat(restores, ' ')
+    end
+    return function(now)
+        log = {}
+        serverLaneState.scanVehicleTelekinesis(now)
+        return dump()
+    end, serverLaneState
+end)()`;
+  const program = `${RNG}
+clock, sharedEnabled, bypass, grants, windows = 1000000.0, { AntiVehicleTelekinesis = true }, {}, {}, {}
+world = { V = {} }
+local V = world.V
+local function vec(x, y, z) return setmetatable({ x = x, y = y, z = z }, V) end
+V.__sub = function(a, b) return vec(a.x - b.x, a.y - b.y, a.z - b.z) end
+V.__len = function(a) return math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z) end
+function vector3(x, y, z) return vec(x, y, z) end
+function world.fmt(v) return ('%.4f,%.4f,%.4f'):format(v.x, v.y, v.z) end
+local vehicles = {}
+local function newVehicle(handle)
+    vehicles[handle] = {
+        pos = vec(rand(60) * 1.0, rand(60) * 1.0, 30.0), speed = 0.0, owner = rand(6) - 1, attached = 0,
+        vtype = chance(0.05) and 'train' or 'automobile', driver = 0, mode = 'parked',
+    }
+end
+for handle = 1, 40 do newVehicle(handle * 4) end
+function world.GetAllVehicles()
+    local list = {}
+    for handle in pairs(vehicles) do list[#list + 1] = handle end
+    table.sort(list)
+    return list
+end
+function world.GetEntityCoords(v)
+    local e = vehicles[v]
+    if not e or e.coordsFail then error('no entity') end
+    return vec(e.pos.x, e.pos.y, e.pos.z)
+end
+function world.GetEntitySpeed(v)
+    local e = vehicles[v]
+    if not e then error('no entity') end
+    if e.nanSpeed then return 0 / 0 end
+    return e.speed
+end
+function world.NetworkGetEntityOwner(v) return vehicles[v] and vehicles[v].owner or -1 end
+function world.GetEntityRotation(v) return vec(0.0, 0.0, (v * 7) % 360 * 1.0) end
+function world.GetEntityAttachedTo(v) return vehicles[v] and vehicles[v].attached or 0 end
+function world.GetVehicleType(v) return vehicles[v] and vehicles[v].vtype or 'automobile' end
+function world.GetPedInVehicleSeat(v, seat) return seat == -1 and vehicles[v] and vehicles[v].driver or 0 end
+function world.GetPlayerPed(src) return src > 0 and src < 6 and src * 100 or 0 end
+
+local shipped, shippedLane = ${instance(shippedScan)}
+local reference, referenceLane = ${instance(REFERENCE_TELEKINESIS_SCAN)}
+
+local launches, drags = 0, 0
+for scan = 1, 2500 do
+    clock = clock + pick({ 150, 150, 150, 150, 16, 140, 160, 300, 1200, 0 })
+    for handle, e in pairs(vehicles) do
+        e.coordsFail, e.nanSpeed = chance(0.01), chance(0.01)
+        local r = rand(1000)
+        if r <= 15 then e.mode = 'drive'
+        elseif r <= 30 then e.mode = 'drag'
+        elseif r <= 35 then e.mode = 'launch'
+        elseif r <= 55 then e.mode = 'parked'
+        elseif r <= 75 then e.mode = 'jitter' end
+        if e.mode == 'parked' then
+            e.speed = chance(0.9) and 0.0 or 0.3
+        elseif e.mode == 'jitter' then
+            -- Around every distance threshold of the walk: 0.05 (reuse/hold), 0.2 (still), 0.5 (anchor).
+            e.pos = vec(e.pos.x + pick({ 0.0, 0.01, 0.04, 0.06, 0.12, 0.19, 0.21, 0.3, 0.49, 0.51, 0.8 }), e.pos.y, e.pos.z)
+            e.speed = pick({ 0.0, 0.0, 0.2, 0.49, 0.51, 0.9, 1.1 })
+        elseif e.mode == 'drive' then
+            e.speed = rand(25) * 1.0
+            e.pos = vec(e.pos.x + e.speed * 0.15, e.pos.y, e.pos.z)
+        elseif e.mode == 'drag' then
+            e.speed = chance(0.8) and 0.0 or 0.5
+            -- A drag streak, then scans that find no new position (held) or only a small one.
+            if chance(0.6) then e.pos = vec(e.pos.x + rand(3) * 1.0, e.pos.y + 0.5, e.pos.z)
+            elseif chance(0.5) then e.pos = vec(e.pos.x + pick({ 0.02, 0.04, 0.07, 0.15 }), e.pos.y, e.pos.z) end
+        elseif e.mode == 'launch' then
+            e.speed = e.speed + rand(40) * 1.0
+            e.pos = vec(e.pos.x, e.pos.y, e.pos.z + e.speed * 0.15)
+            if chance(0.3) then e.mode = 'parked' end
+        end
+        if chance(0.01) then e.owner = rand(6) - 1 end
+        if chance(0.005) then e.driver = e.driver == 0 and 7 or 0 end
+        if chance(0.005) then e.attached = e.attached == 0 and 99 or 0 end
+    end
+    if chance(0.02) then
+        local handle = pick(world.GetAllVehicles())
+        vehicles[handle] = nil
+        newVehicle(handle + 1000 + scan * 4)
+    end
+    if chance(0.01) then sharedEnabled.AntiVehicleTelekinesis = not sharedEnabled.AntiVehicleTelekinesis end
+    if chance(0.02) then bypass[rand(6) - 1] = chance(0.5) end
+    if chance(0.02) then grants[rand(6) - 1] = chance(0.5) end
+    if chance(0.01) then
+        local e = vehicles[pick(world.GetAllVehicles())]
+        if e then
+            shippedLane.recordExplosion({ posX = e.pos.x, posY = e.pos.y, posZ = e.pos.z })
+            referenceLane.recordExplosion({ posX = e.pos.x, posY = e.pos.y, posZ = e.pos.z })
+        end
+    end
+    local a = shipped(clock)
+    local b = reference(clock)
+    if a ~= b then error(('telekinesis scan differs at scan %d:\\n--- shipped\\n%s\\n--- reference\\n%s'):format(scan, a, b)) end
+    local _, launchCount = a:gsub('launched', '')
+    local _, dragCount = a:gsub('dragged', '')
+    launches, drags = launchCount, dragCount
+end
+assert(launches > 0 and drags > 0, 'the vectors must reach both verdicts: ' .. launches .. '/' .. drags)
+return launches .. ':' .. drags
+`;
+  const result = run("telekinesis scan differential", program);
+  console.log(`telekinesis scan: shipped == reference over 2500 scans (state, native calls, verdicts; ${result.split(":")[0]} launch / ${result.split(":")[1]} drag log lines)`);
+}
+
+// ---- pin: nothing writes into a bypass group's lists --------------------------------------------
+{
+  assert.doesNotMatch(server, /\.(identifiers|detections|aceObjects)\[[^\]\n]*\]\s*=(?!=)/,
+    "a bypass group list must never be written in place: hasGameplayBypass keys its sets on the list");
+  assert.doesNotMatch(server, /table\.(insert|remove|sort)\(\s*[\w.\[\]]*\.(identifiers|detections|aceObjects)\b/,
+    "a bypass group list must never be modified in place");
+  assert.match(server, /lists\[listName\] = copied/, "validateRuntimeSettings must keep copying each list");
+}
+
+console.log("Server hot-path shortcuts: PASS (bypass group sets, bypass cache age, telekinesis scan locals)");

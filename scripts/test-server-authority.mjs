@@ -192,8 +192,9 @@ assert.match(server, /builtin\.everyone has broad ACE/);
 // they are about scope - an exemption that is wider than the operator configured is the failure
 // mode worth testing for.
 // ---------------------------------------------------------------------------
+// From the list-set helper on: hasGameplayBypass compares group lists through it.
 const bypassSource = server.slice(
-  server.indexOf("function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)"),
+  server.indexOf("WailsSessionSecurityPrivate.bypassListSets = {"),
   server.indexOf("function WailsSessionSecurityPrivate.resolveBoundPlayerTarget"),
 );
 assert.ok(bypassSource.length > 0, "missing gameplay bypass helper");

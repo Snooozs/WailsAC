@@ -3051,6 +3051,13 @@ Fünf Eigenschaften sind im Laufzeit-Vektor festgehalten und dürfen nicht aufge
    Benachrichtigung stellen. Ein halb ausgefülltes Formular darf niemanden freistellen.
 5. **Eine kaputte Gruppe reißt die übrigen nicht mit.**
 
+**Gruppenlisten werden nie in place geändert (Stand 2026-10-04).** `hasGameplayBypass` läuft über den
+Bypass-Cache der Gameplay-Lanes für jeden Scope jedes Spielers einmal pro Sekunde neu und vergleicht
+`identifiers`/`detections` deshalb über Sets, die einmal pro Liste gebaut und an der Listen-Tabelle
+(weak key) gemerkt werden (`bypassListSet`). Das ist nur exakt, weil `validateRuntimeSettings` jede Liste
+frisch kopiert und danach niemand hineinschreibt; `test-server-hot-paths.mjs` pinnt das. Wer eine Gruppe
+künftig zur Laufzeit bearbeiten will, ersetzt die Liste durch eine neue Tabelle.
+
 **Ein additiver Settings-Schlüssel ist ein Vier-Stellen-Vertrag, und drei davon lehnen fail-closed
 ab.** Das ist die teuerste Lektion dieses Features und hat das Protection-Gate eines Kundenservers
 geschlossen:
@@ -3448,6 +3455,11 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    `scripts/bench/server-runtime/harness.lua`): keine Kampf-/Entity-Events, keine Panel-Pushes nach dem
    Boot, keine `shared.lua`-Instrumentierung anderer Resources, kein V8 (die echten `ingress.js`-Kosten
    fehlen), Natives zählen als Host. `--profile none`, `--compare <rev>`, `--seconds` wie bei bench:client.
+   Erste Runde gleichwertiger Abkürzungen damit (2026-10-04, je mit Differenztest gegen den alten Code in
+   `test-server-hot-paths.mjs`): Bypass-Gruppenlisten als Sets (s. Bypass-Abschnitt), `bypassed()` prüft das
+   Cache-Alter für dasselbe `now` nur einmal, der Telekinese-Scan liest seine Grenzen einmal pro Scan und die
+   Distanz einmal pro Fahrzeug. 32 Spieler, alle Detections: virtualisiert 1.998.403 → 1.449.785 Instr./s;
+   `--profile none` 325.097 → 308.937.
 
    **Gleichwertige Abkürzungen (Stand 2026-10-02, Owner-Freigabe nach Regel Nr. 2: „solange Detections und
    Selbstschutz nicht schlechter werden“).** Jede liefert exakt dasselbe Ergebnis und dieselben Reparaturen
