@@ -3507,6 +3507,19 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    misst das echte `ingress.js` (Boot-Handshake, Join, C2S/S2C-Frames, Panel-Socket) und rechnet auf N
    Spieler hoch; immer unter Node 22 laufen lassen (FXServer-Version, das Skript warnt sonst).
 
+   **Server-Start: der Luraph-Prolog von `shared.lua` ist der Kostenblock (gemessen 2026-10-05).**
+   FXServer startet Resources nacheinander auf dem Main-Thread, und jede instrumentierte Resource
+   kompiliert und initialisiert die komplette obfuskierte `shared.lua` (Client- und Server-Zweig in einer
+   Datei). Luraph-v14.9-Build, echtes Lua 5.4, 200 Resources: Kompilieren 1,7–2,3 ms, Ausführen
+   **~92 ms pro Resource** (unobfuskiert 0,16 ms), davon **~81 ms vor der ersten Zeile von `shared.lua`**:
+   Luraph dekodiert bei jedem Laden seinen Bytecode-Blob (257 von 310 KB der Datei) in reinem Lua. Der
+   Prolog wächst mit der Menge virtualisierten Codes, nicht mit dem, was `shared.lua` beim Laden tut;
+   Optimierungen an `shared.lua`s Setup erreichen höchstens die übrigen ~10 ms. Messen mit
+   `BENCH_HOOK=0 BENCH_SHARED_PROBE=1 npm run bench:server -- --resources 200 --players 8 --seconds 5
+   --shared on --shared-file dist/Wails/stuff/shared/shared.lua` (Zeilen `SHARED LOAD`). Windows-Uhr hat
+   15,6-ms-Ticks, deshalb über viele Resources mitteln. Absolutwerte auf FXServer (LuaGLM) können
+   abweichen, die Größenordnung deckt sich mit dem beobachteten langsameren Start.
+
    **Gleichwertige Abkürzungen (Stand 2026-10-02, Owner-Freigabe nach Regel Nr. 2: „solange Detections und
    Selbstschutz nicht schlechter werden“).** Jede liefert exakt dasselbe Ergebnis und dieselben Reparaturen
    wie der volle Pfad; Takt, Abdeckung und Prüfumfang bleiben gleich:

@@ -491,7 +491,7 @@ local PH = {
     phase = 'boot',
     instr = { boot = {}, join = {}, settle = {}, steady = {} },
     startedAt = { boot = nowMs },
-    joinInstr = {}, joinByFunc = {},
+    joinInstr = {}, joinByFunc = {}, bootByFunc = {},
     dispatchJoin = false,
 }
 
@@ -521,6 +521,7 @@ local function installHook(co, label, entry)
             PH.joinInstr[cls] = (PH.joinInstr[cls] or 0) + HOOK_EVERY
             PH.joinByFunc[key] = (PH.joinByFunc[key] or 0) + HOOK_EVERY
         end
+        if PH.phase == 'boot' then PH.bootByFunc[key] = (PH.bootByFunc[key] or 0) + HOOK_EVERY end
         if measuring then
             instrByThread[label] = (instrByThread[label] or 0) + HOOK_EVERY
             if info and LINE_TARGETS[info.linedefined] and info.short_src and info.short_src:find('server.lua') then
@@ -2141,7 +2142,9 @@ local function bootResourceRuntimes()
     local workloadSource = assert(readFile(BENCH.workloadPath), 'cannot read ' .. tostring(BENCH.workloadPath))
     local resourceKnownNative = {}
     for name in pairs(knownNative) do resourceKnownNative[name] = true end
-    for _, src in ipairs({ sharedSource or '', workloadSource }) do
+    -- Native names come from the source shared.lua as well: an obfuscated build encrypts its strings.
+    local sharedNames = BENCH.shared ~= 'off' and readFile(RESOURCE_DIR .. 'stuff/shared/shared.lua') or ''
+    for _, src in ipairs({ sharedSource or '', sharedNames, workloadSource }) do
         for name in src:gmatch("'([A-Z][A-Za-z0-9_]+)'") do resourceKnownNative[name] = true end
         for name in src:gmatch('"([A-Z][A-Za-z0-9_]+)"') do resourceKnownNative[name] = true end
         for name in src:gmatch('([A-Z][A-Za-z0-9_]+)%(') do resourceKnownNative[name] = true end
@@ -2195,7 +2198,27 @@ local function bootResourceRuntimes()
         loadSystem('deferred.lua', 'deferred.lua', env)()
         loadSystem('scheduler.lua', 'scheduler.lua', env)()
         if sharedSource then
-            runChunk(assert(load(sharedSource, '@@Wails/stuff/shared/shared.lua', 't', env)), '@res:boot')
+            -- Load cost per resource (FXServer starts resources one by one on its main thread, so
+            -- this is what an instrumented resource adds to the server start). BENCH_SHARED_PROBE=1
+            -- also times the obfuscator's prologue: everything until the chunk's first FiveM global
+            -- read (IsDuplicityVersion, shared.lua's first line) is decoding, not shared.lua.
+            local loadEnv, markAt = env, nil
+            if os.getenv('BENCH_SHARED_PROBE') == '1' then
+                loadEnv = setmetatable({}, {
+                    __index = function(_, k)
+                        if k == 'IsDuplicityVersion' and not markAt then markAt = cpuns() end
+                        return env[k]
+                    end,
+                    __newindex = function(_, k, v) env[k] = v end,
+                })
+            end
+            local t0 = cpuns()
+            local chunk = assert(load(sharedSource, '@@Wails/stuff/shared/shared.lua', 't', loadEnv))
+            local t1 = cpuns()
+            runChunk(chunk, '@res:boot')
+            BENCH.sharedCompileNs = (BENCH.sharedCompileNs or 0) + (t1 - t0)
+            BENCH.sharedRunNs = (BENCH.sharedRunNs or 0) + (cpuns() - t1)
+            if markAt then BENCH.sharedPrologueNs = (BENCH.sharedPrologueNs or 0) + (markAt - t1) end
         end
         runChunk(assert(load(workloadSource, '@@' .. name .. '/server/workload.lua', 't', env)), '@res:boot')
         activeRuntime = prevRt
@@ -2203,7 +2226,20 @@ local function bootResourceRuntimes()
         dispatchEvent('onServerResourceStart', { name, n = 1 }, '', nil, nil, false)
     end
 end
-if BENCH.resources > 0 then bootResourceRuntimes() end
+if BENCH.resources > 0 then
+    bootResourceRuntimes()
+    if BENCH.sharedCompileNs then
+        -- io.write: by now print is the Wails runtime's own (this chunk's _G is Wails').
+        io.write(string.format('SHARED LOAD %d resources (%s): compile %.1f ms, run %.1f ms total; per resource compile %.2f ms, run %.2f ms%s\n',
+            BENCH.resources, BENCH.sharedPath, BENCH.sharedCompileNs / 1e6, BENCH.sharedRunNs / 1e6,
+            BENCH.sharedCompileNs / 1e6 / BENCH.resources, BENCH.sharedRunNs / 1e6 / BENCH.resources,
+            HOOK_EVERY > 0 and ' (count hook on: run time inflated, use BENCH_HOOK=0)' or ''))
+        if BENCH.sharedPrologueNs then
+            io.write(string.format('SHARED LOAD prologue until the first line of shared.lua: %.2f ms per resource\n',
+                BENCH.sharedPrologueNs / 1e6 / BENCH.resources))
+        end
+    end
+end
 
 -- main loop
 local FRAME_MS = 16
@@ -2370,6 +2406,13 @@ if HOOK_EVERY > 0 then
         PLAYER_COUNT, allAdmittedAt and (allAdmittedAt - (PH.startedAt.join or allAdmittedAt)) / 1000 or -1,
         classLine(PH.instr.join, 1)))
     print(string.format('JOIN per player (tagged work, admission included): %s', classLine(PH.joinInstr, PLAYER_COUNT)))
+    -- Boot work by function (BENCH_TOPB, default off): what loading Wails and every resource costs.
+    local bf = {}
+    for k, v in pairs(PH.bootByFunc) do if lphClass(k) ~= 'harness' then bf[#bf + 1] = { k, v } end end
+    table.sort(bf, function(a, b) return a[2] > b[2] end)
+    for i = 1, math.min(tonumber(os.getenv('BENCH_TOPB') or '0'), #bf) do
+        print(string.format('  boot fn %-40s %-14s %10.0f', bf[i][1], lphClass(bf[i][1]), bf[i][2]))
+    end
     local jf = {}
     for k, v in pairs(PH.joinByFunc) do if lphClass(k) ~= 'harness' then jf[#jf + 1] = { k, v } end end
     table.sort(jf, function(a, b) return a[2] > b[2] end)

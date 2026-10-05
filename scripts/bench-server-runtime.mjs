@@ -45,6 +45,8 @@ const profile = option("--profile", "all");
 const resources = Number(option("--resources", "0"));
 const totalResources = Number(option("--total-resources", "250"));
 const sharedMode = option("--shared", resources > 0 ? "both" : "on");
+// A different shared.lua for the resource runtimes, e.g. the Luraph build in dist/ (load cost).
+const sharedFile = option("--shared-file", null);
 if (!["all", "none"].includes(profile)) throw new Error("--profile must be all or none");
 // 2048 is FiveM's slot ceiling (OneSync); a server at that size is what the bench has to hold up to.
 if (!Number.isInteger(players) || players < 1 || players > 2048) throw new Error("--players must be 1..2048");
@@ -109,7 +111,7 @@ const snapshot = spawnSync(process.execPath, [
 if (snapshot.status !== 0) throw new Error(snapshot.stderr || "policy snapshot generation failed");
 fs.writeFileSync(policyFile, snapshot.stdout);
 
-function bench(serverFile, resourceDir, label, shared = "on", sharedPath = path.join(resourceDir, "stuff/shared/shared.lua")) {
+function bench(serverFile, resourceDir, label, shared = "on", sharedPath = sharedFile ? path.resolve(sharedFile) : path.join(resourceDir, "stuff/shared/shared.lua")) {
   const result = spawnSync(luaBin, [
     path.join(harnessDir, "harness.lua"),
     serverFile,
