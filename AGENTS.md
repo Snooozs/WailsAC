@@ -2453,7 +2453,11 @@ deployed/getestet.
     nicht mehr und wird erst mit dem Resource-Release umgeschrieben (Regel Nr. 4: Panel-Text nie vor der
     Resource). Test: `test-shared-installer.mjs` (Client-Vektor mit echten `"=?"`-Frames inkl. markiert/
     unmarkiert, Server-Vektor, Mutationen geprüft); fengari kann `currentline=-1` nicht nachbilden, kein
-    Frame liest bei `opaque` die Zeile.
+    Frame liest bei `opaque` die Zeile. `test-escrow-real-lua.mjs` fährt das ausgelieferte `shared.lua` in
+    echtem Lua 5.4 (aus dem `bench:client`-Cache, sonst SKIPPED) mit **gestripptem Bytecode** — genau die
+    Form escrowter Frames — in einer Coroutine unter dem Scheduler-Chunk-Namen; der Stand `30c747a` fällt
+    dort durch. Ein Treiber, der auf dem Hauptthread läuft, taugt nicht: sein eigener Chunk ist ein
+    fremder Frame.
   - **`provenance.classify` ist pro Chunk-Name gecacht** (höchstens 512 Namen, darüber wird gerechnet):
     das Ergebnis hängt nur vom Chunk-Namen und von Manifest-Daten ab, die genau einmal beim Laden
     gelesen werden. Wer künftig Klassifizierungs-Eingaben zur Laufzeit ändert, muss den Cache leeren.
