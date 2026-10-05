@@ -1236,9 +1236,17 @@ for i = 1, 400 do
         },
     }
 end
+-- Same contract as ingress.js's conditionalBanSnapshot. The bench's ban list never changes, so one
+-- fixed digest stands in for the SHA-256 of its JSON.
+local BAN_SNAPSHOT_DIGEST = ('b'):rep(64)
 fakeIngress.wailsFetchBans = function(...)
     local args = table.pack(...)
-    deliverResult(args[args.n], { ok = true, data = banSnapshot })
+    local knownDigest = args[args.n - 1]
+    if knownDigest == BAN_SNAPSHOT_DIGEST then
+        deliverResult(args[args.n], { ok = true, unchanged = true, banDigest = BAN_SNAPSHOT_DIGEST })
+    else
+        deliverResult(args[args.n], { ok = true, data = banSnapshot, banDigest = BAN_SNAPSHOT_DIGEST })
+    end
 end
 fakeIngress.wailsReportIntegrity = function(...)
     local args = table.pack(...)

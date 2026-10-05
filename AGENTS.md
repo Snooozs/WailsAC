@@ -1316,6 +1316,17 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Passend dazu stehen die Panel-Budgets in `work-rate-limits.ts` auf `getBans` 16/min und
   `heartbeat` 10/min; sie müssen über dem Worst Case der Resource bleiben, sonst ist ein Ban
   wieder ein Verbindungsabbruch.
+- **Unveränderte Ban-Snapshots werden nicht neu validiert (Stand 2026-10-05, nicht released).**
+  Das Panel schickt bei `getBans` weiter jedes Mal die volle Liste (Protokoll unverändert, kein
+  Panel-Deploy nötig). `ingress.js` (`conditionalBanSnapshot`) hasht das JSON, das Lua dekodieren würde,
+  per SHA-256; `server.lua` gibt bei `wailsFetchBans(knownDigest, requestId)` den Digest des zuletzt
+  **veröffentlichten** Sets mit. Stimmt er, kommt nur `{unchanged, banDigest}` zurück und
+  `refreshBanList` übernimmt das gemerkte, bereits validierte Set (`lastBanSnapshot`); Overlay-Merge,
+  Queue-Flush und alle Autoritäts-Fences laufen unverändert. Ein „unchanged“ ohne passenden angefragten
+  Digest ist ein Protokollfehler (`resyncAfterControlPlaneFault`). Spätestens nach
+  `BAN_SNAPSHOT_REUSE_MAX_MS` (5 min) wird wieder voll validiert. `validateBanSnapshot` ist rein
+  (liest nur `data`), sonst wäre die Wiederverwendung nicht exakt. Test: `test-ban-snapshot-reuse.mjs`
+  (Differenz gegen „immer voll validieren“, inkl. Mutationen).
 - **Ban-Admission und Offline-Reconciliation:** Lokale Ban-Entscheidungen werden in einer
   begrenzten, atomar geschriebenen Offline-Spool persistiert. Nach Reconnect bleibt Admission
   geschlossen, bis ein autoritativer Ban-Snapshot geladen, die Queue erfolgreich ausgespielt und

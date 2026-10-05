@@ -8030,11 +8030,19 @@ assert.doesNotMatch(
   refreshBanListBlock,
   /cacheMutationRevision ~= WailsSessionSecurityPrivate\.banCacheMutationRevision/,
 );
-assert.match(refreshBanListBlock, /local snapshotOk, set, count = pcall\(function\(\)/);
-assert.match(refreshBanListBlock, /for index, ban in pairs\(result\.data\) do/);
-assert.match(refreshBanListBlock, /for identifierIndex, identifier in pairs\(ban\.identifiers\) do/);
-assert.match(refreshBanListBlock, /malformed ban snapshot record/);
-assert.match(refreshBanListBlock, /malformed ban identifier snapshot/);
+// Validation lives in a pure helper so an unchanged snapshot can reuse the set it produced
+// (test-ban-snapshot-reuse.mjs runs both paths against always-full validation).
+const validateBanSnapshotBlock = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.validateBanSnapshot = function(data)",
+  "refreshBanList = function(connectionEpoch, cacheMutationRevision)",
+);
+assert.match(refreshBanListBlock, /snapshotOk, set, count = pcall\(WailsSessionSecurityPrivate\.validateBanSnapshot, result\.data\)/);
+assert.match(validateBanSnapshotBlock, /for index, ban in pairs\(data\) do/);
+assert.match(validateBanSnapshotBlock, /for identifierIndex, identifier in pairs\(ban\.identifiers\) do/);
+assert.match(validateBanSnapshotBlock, /malformed ban snapshot record/);
+assert.match(validateBanSnapshotBlock, /malformed ban identifier snapshot/);
+assert.doesNotMatch(validateBanSnapshotBlock, /result\.|bannedIdentifiers|lastBanSnapshot/, "validation must stay pure");
 assert.match(
   refreshBanListBlock,
   /resyncAfterControlPlaneFault\(\s*'malformed ban list response'\s*\)/,

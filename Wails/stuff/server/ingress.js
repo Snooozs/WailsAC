@@ -3466,8 +3466,26 @@ registerPrivateExport('wailsReportBan', (banJson, requestId) =>
 registerPrivateExport('wailsUnban', (banId, requestId) =>
   deliver(requestId, withTimeout(send('unban', { banId }), 10000, 'unban'))
 );
-registerPrivateExport('wailsFetchBans', (requestId) =>
-    deliver(requestId, withTimeout(send('getBans'), 10000, 'getBans'))
+// The Panel still sends the full list every time (its getBans contract is unchanged, so every Panel
+// and every older resource keeps working). What changes is only the hop to Lua: the digest covers
+// the exact JSON server.lua would decode, in the Panel's order, so an equal digest means server.lua
+// would validate byte-identical data into an identical set. It then reuses the set it already
+// validated instead of decoding and walking every ban again. knownDigest is whatever server.lua
+// last published; anything else than a 64-hex string means "send the full list".
+const BAN_SNAPSHOT_DIGEST_PATTERN = /^[a-f0-9]{64}$/;
+function conditionalBanSnapshot(result, knownDigest) {
+    if (!result || result.ok !== true || !Array.isArray(result.data)) return result;
+    const banDigest = nodeCrypto.createHash('sha256').update(JSON.stringify(result.data)).digest('hex');
+    if (typeof knownDigest === 'string'
+        && BAN_SNAPSHOT_DIGEST_PATTERN.test(knownDigest)
+        && knownDigest === banDigest) {
+        return { ok: true, unchanged: true, banDigest };
+    }
+    return { ok: true, data: result.data, banDigest };
+}
+registerPrivateExport('wailsFetchBans', (knownDigest, requestId) =>
+    safe(withTimeout(send('getBans'), 10000, 'getBans'))
+        .then((result) => deliverResult(requestId, conditionalBanSnapshot(result, knownDigest)))
 );
 registerPrivateExport('wailsGetPolicy', (requestId) =>
     deliver(requestId, withTimeout(send('getPolicy'), 10000, 'getPolicy'))

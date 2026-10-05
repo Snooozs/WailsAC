@@ -3681,6 +3681,11 @@ end
 -- for a few seconds on a just-issued ban (backfilled by the next refreshBanList).
 local bannedIdentifiers = {}
 local BAN_REFRESH_INTERVAL_MS = 10000
+-- The last published getBans snapshot (digest, validated set, identifier count), so an unchanged
+-- snapshot is not decoded and validated again on every refresh. Never written into; mergedSet is
+-- always a copy.
+WailsSessionSecurityPrivate.lastBanSnapshot = nil
+WailsSessionSecurityPrivate.BAN_SNAPSHOT_REUSE_MAX_MS = 300000
 local banListLoaded = false -- true after the first successful ban-list load (a health self-check)
 -- Fail closed: this resource is also the server's admission gate. It only opens after the
 -- Panel connection is authenticated and the current ban list has been fetched.
@@ -7670,6 +7675,74 @@ function WailsSessionSecurityPrivate.banRefreshAuthorityLost(
     return nil
 end
 
+-- Structural validation of one getBans snapshot into identifier -> cache entry. Pure: it reads
+-- nothing but `data`, so an identical snapshot always validates into an identical set, which is
+-- what lets refreshBanList reuse a set when ingress.js reports the snapshot unchanged.
+WailsSessionSecurityPrivate.validateBanSnapshot = function(data)
+    local validatedSet = {}
+    local identifierCount = 0
+    local banCount = 0
+    local expectedBanCount = #data
+    if expectedBanCount > 100000 then error('oversized ban snapshot') end
+    for index, ban in pairs(data) do
+        if type(index) ~= 'number'
+            or index ~= math.floor(index)
+            or index < 1
+            or index > expectedBanCount
+            or type(ban) ~= 'table'
+            or type(ban.id) ~= 'string'
+            or #ban.id < 1
+            or #ban.id > 128
+            or type(ban.detectionType) ~= 'string'
+            or #ban.detectionType < 1
+            or #ban.detectionType > 64
+            or type(ban.playerLicense) ~= 'string'
+            or #ban.playerLicense < 1
+            or #ban.playerLicense > 512
+            or type(ban.identifiers) ~= 'table'
+            or (ban.appealDiscordUrl ~= nil and type(ban.appealDiscordUrl) ~= 'string')
+        then
+            error('malformed ban snapshot record')
+        end
+        banCount = banCount + 1
+        local expectedIdentifierCount = #ban.identifiers
+        if expectedIdentifierCount > 128 then error('oversized ban identifier snapshot') end
+
+        -- The reconnect-rejection card only shows this short category, never ban.reason.
+        local cacheEntry = {
+            category = ban.detectionType,
+            banId = ban.id,
+            appealDiscordUrl = ban.appealDiscordUrl,
+        }
+        local seenIdentifiers = 0
+        for identifierIndex, identifier in pairs(ban.identifiers) do
+            if type(identifierIndex) ~= 'number'
+                or identifierIndex ~= math.floor(identifierIndex)
+                or identifierIndex < 1
+                or identifierIndex > expectedIdentifierCount
+                or type(identifier) ~= 'table'
+                or type(identifier.type) ~= 'string'
+                or #identifier.type < 1
+                or #identifier.type > 32
+                or type(identifier.value) ~= 'string'
+                or #identifier.value < 1
+                or #identifier.value > 512
+            then
+                error('malformed ban identifier snapshot')
+            end
+            seenIdentifiers = seenIdentifiers + 1
+            validatedSet[identifier.value] = cacheEntry
+            identifierCount = identifierCount + 1
+        end
+        if seenIdentifiers ~= expectedIdentifierCount then
+            error('sparse ban identifier snapshot')
+        end
+        validatedSet[ban.playerLicense] = cacheEntry
+    end
+    if banCount ~= expectedBanCount then error('sparse ban snapshot') end
+    return validatedSet, identifierCount
+end
+
 refreshBanList = function(connectionEpoch, cacheMutationRevision)
     if not OFFLINE_STATE.spoolHealthy then
         lockProtectionGate('offline ban spool requires operator intervention', true)
@@ -7688,8 +7761,18 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
         return false
     end
 
+    -- A reused set is re-validated in full at least every BAN_SNAPSHOT_REUSE_MAX_MS, so a reuse
+    -- bug can never outlive a few minutes.
+    local knownDigest = nil
+    local reusable = WailsSessionSecurityPrivate.lastBanSnapshot
+    if type(reusable) == 'table'
+        and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), reusable.validatedAt)
+            < WailsSessionSecurityPrivate.BAN_SNAPSHOT_REUSE_MAX_MS
+    then
+        knownDigest = reusable.digest
+    end
     local result = callIngress(function(requestId)
-        ingress():wailsFetchBans(requestId)
+        ingress():wailsFetchBans(knownDigest, requestId)
     end, 12000)
 
     local authorityLoss = WailsSessionSecurityPrivate.banRefreshAuthorityLost(connectionEpoch, cacheMutationRevision, true)
@@ -7708,78 +7791,30 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
         enterOfflineModeOrLockGate('ban list refresh failed')
         return false
     end
-    if type(result.data) ~= 'table' then
-        logDev('ban list refresh rejected a malformed response')
-        WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
-            'malformed ban list response'
-        )
-        return false
-    end
-
-    local snapshotOk, set, count = pcall(function()
-        local validatedSet = {}
-        local identifierCount = 0
-        local banCount = 0
-        local expectedBanCount = #result.data
-        if expectedBanCount > 100000 then error('oversized ban snapshot') end
-        for index, ban in pairs(result.data) do
-            if type(index) ~= 'number'
-                or index ~= math.floor(index)
-                or index < 1
-                or index > expectedBanCount
-                or type(ban) ~= 'table'
-                or type(ban.id) ~= 'string'
-                or #ban.id < 1
-                or #ban.id > 128
-                or type(ban.detectionType) ~= 'string'
-                or #ban.detectionType < 1
-                or #ban.detectionType > 64
-                or type(ban.playerLicense) ~= 'string'
-                or #ban.playerLicense < 1
-                or #ban.playerLicense > 512
-                or type(ban.identifiers) ~= 'table'
-                or (ban.appealDiscordUrl ~= nil and type(ban.appealDiscordUrl) ~= 'string')
-            then
-                error('malformed ban snapshot record')
-            end
-            banCount = banCount + 1
-            local expectedIdentifierCount = #ban.identifiers
-            if expectedIdentifierCount > 128 then error('oversized ban identifier snapshot') end
-
-            -- The reconnect-rejection card only shows this short category, never ban.reason.
-            local cacheEntry = {
-                category = ban.detectionType,
-                banId = ban.id,
-                appealDiscordUrl = ban.appealDiscordUrl,
-            }
-            local seenIdentifiers = 0
-            for identifierIndex, identifier in pairs(ban.identifiers) do
-                if type(identifierIndex) ~= 'number'
-                    or identifierIndex ~= math.floor(identifierIndex)
-                    or identifierIndex < 1
-                    or identifierIndex > expectedIdentifierCount
-                    or type(identifier) ~= 'table'
-                    or type(identifier.type) ~= 'string'
-                    or #identifier.type < 1
-                    or #identifier.type > 32
-                    or type(identifier.value) ~= 'string'
-                    or #identifier.value < 1
-                    or #identifier.value > 512
-                then
-                    error('malformed ban identifier snapshot')
-                end
-                seenIdentifiers = seenIdentifiers + 1
-                validatedSet[identifier.value] = cacheEntry
-                identifierCount = identifierCount + 1
-            end
-            if seenIdentifiers ~= expectedIdentifierCount then
-                error('sparse ban identifier snapshot')
-            end
-            validatedSet[ban.playerLicense] = cacheEntry
+    local snapshotOk, set, count
+    if result.unchanged == true then
+        -- ingress.js only says unchanged when the snapshot's SHA-256 equals the digest sent with
+        -- the request, which is the digest of the set published last. Anything else is a protocol
+        -- fault, handled like a malformed response.
+        if knownDigest == nil or result.banDigest ~= knownDigest
+        then
+            logDev('ban list refresh rejected an unexpected unchanged response')
+            WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+                'malformed ban list response'
+            )
+            return false
         end
-        if banCount ~= expectedBanCount then error('sparse ban snapshot') end
-        return validatedSet, identifierCount
-    end)
+        snapshotOk, set, count = true, reusable.set, reusable.count
+    else
+        if type(result.data) ~= 'table' then
+            logDev('ban list refresh rejected a malformed response')
+            WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
+                'malformed ban list response'
+            )
+            return false
+        end
+        snapshotOk, set, count = pcall(WailsSessionSecurityPrivate.validateBanSnapshot, result.data)
+    end
     if not snapshotOk then
         logDev('ban list refresh rejected a malformed snapshot')
         WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
@@ -7845,6 +7880,14 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
     end
     bannedIdentifiers = mergedSet
     banListLoaded = true
+    if result.unchanged ~= true then
+        -- Only a set that was validated and published may be offered for reuse.
+        WailsSessionSecurityPrivate.lastBanSnapshot =
+            type(result.banDigest) == 'string' and result.banDigest:match('^[a-f0-9]+$') ~= nil
+                and #result.banDigest == 64
+                and { digest = result.banDigest, set = authoritativeSet, count = count, validatedAt = GetGameTimer() }
+                or nil
+    end
     WailsSessionSecurityPrivate.banCacheMutationRevision =
         WailsSessionSecurityPrivate.banCacheMutationRevision + 1
     -- Confirmed back only after both a fresh snapshot and complete queued-ban persistence.
