@@ -3481,6 +3481,14 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Distanz einmal pro Fahrzeug. 32 Spieler, alle Detections: virtualisiert 1.998.403 → 1.449.785 Instr./s;
    `--profile none` 325.097 → 308.937.
 
+   **Instruktionszahlen vor dem 2026-10-05 sind nur relativ vergleichbar.** Lua 5.4 zieht die Instruktionen
+   der Count-Hook-Funktion selbst vom Hook-Zähler der Coroutine ab; beide Harnesses haben dadurch jede Zahl
+   um die Größe des eigenen Hooks aufgebläht (bench:server ~×2,08). Seit dem Commit „Stop the bench count
+   hook from counting itself“ stellt der Hook den Zähler als letzte Anweisung neu (`HOOK_EVERY + 1`, eine
+   Instruktion für das eigene `return`). Ältere Zahlen in dieser Datei und in Commit-Bodies (auch die oben)
+   taugen nur noch als Verhältnis zweier Stände aus derselben Zeit, nicht als Absolutwert und nicht im
+   Vergleich mit neuen Läufen.
+
    **Gleichwertige Abkürzungen (Stand 2026-10-02, Owner-Freigabe nach Regel Nr. 2: „solange Detections und
    Selbstschutz nicht schlechter werden“).** Jede liefert exakt dasselbe Ergebnis und dieselben Reparaturen
    wie der volle Pfad; Takt, Abdeckung und Prüfumfang bleiben gleich:

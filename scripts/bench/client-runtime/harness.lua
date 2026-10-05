@@ -370,23 +370,31 @@ local instrByFuncThread = {}
 local measuring = false
 local realSethook = debug.sethook
 local realGetinfoForHook = debug.getinfo
+-- Lua 5.4 decrements a coroutine's count-hook counter for the instructions of the hook function
+-- itself too (only the re-entry is suppressed), so a hook that does real work fires early and every
+-- figure comes out inflated by its own size. Re-arming the counter as the hook's last statement
+-- drops that: HOOK_EVERY + 1 covers the one instruction left, the hook's own return.
 local function installHook(co, label)
     if HOOK_EVERY <= 0 then return end
-    realSethook(co, function()
-        if not measuring then return end
-        instrByThread[label] = (instrByThread[label] or 0) + HOOK_EVERY
-        local info = realGetinfoForHook(2, 'Sl')
-        if info and LINE_TARGETS[info.linedefined] and info.short_src and info.short_src:find('client.lua') then
-            local lk = info.linedefined .. '@' .. tostring(info.currentline)
-            instrByLine[lk] = (instrByLine[lk] or 0) + HOOK_EVERY
+    local hook
+    hook = function()
+        if measuring then
+            instrByThread[label] = (instrByThread[label] or 0) + HOOK_EVERY
+            local info = realGetinfoForHook(2, 'Sl')
+            if info and LINE_TARGETS[info.linedefined] and info.short_src and info.short_src:find('client.lua') then
+                local lk = info.linedefined .. '@' .. tostring(info.currentline)
+                instrByLine[lk] = (instrByLine[lk] or 0) + HOOK_EVERY
+            end
+            if info then
+                local key = (info.short_src or '?'):gsub('^.*[/\\]', '') .. ':' .. tostring(info.linedefined)
+                instrByFunc[key] = (instrByFunc[key] or 0) + HOOK_EVERY
+                local tk = label .. ' > ' .. key
+                instrByFuncThread[tk] = (instrByFuncThread[tk] or 0) + HOOK_EVERY
+            end
         end
-        if info then
-            local key = (info.short_src or '?'):gsub('^.*/', '') .. ':' .. tostring(info.linedefined)
-            instrByFunc[key] = (instrByFunc[key] or 0) + HOOK_EVERY
-            local tk = label .. ' > ' .. key
-            instrByFuncThread[tk] = (instrByFuncThread[tk] or 0) + HOOK_EVERY
-        end
-    end, '', HOOK_EVERY)
+        realSethook(co, hook, '', HOOK_EVERY + 1)
+    end
+    realSethook(co, hook, '', HOOK_EVERY)
 end
 
 local AwaitSentinel = setmetatable({}, { __name = 'AwaitSentinel' })
