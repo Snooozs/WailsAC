@@ -374,8 +374,17 @@ local realGetinfoForHook = debug.getinfo
 -- itself too (only the re-entry is suppressed), so a hook that does real work fires early and every
 -- figure comes out inflated by its own size. Re-arming the counter as the hook's last statement
 -- drops that: HOOK_EVERY + 1 covers the one instruction left, the hook's own return.
+--
+-- The first firing comes after a random 1..HOOK_EVERY instructions, not after HOOK_EVERY: every
+-- event handler and NUI callback runs in a coroutine of its own, most of them shorter than
+-- HOOK_EVERY, and with a fixed first count those never fired once and were simply missing. With a
+-- uniform phase a coroutine of L < HOOK_EVERY instructions is credited HOOK_EVERY with probability
+-- L / HOOK_EVERY, i.e. L on average, and longer ones stay exact on average as well. The phase comes
+-- from a private LCG so the math.random stream client.lua draws from is untouched.
+local hookPhase = 0x2545F491
 local function installHook(co, label)
     if HOOK_EVERY <= 0 then return end
+    hookPhase = (hookPhase * 1103515245 + 12345) % 2147483648
     local hook
     hook = function()
         if measuring then
@@ -394,7 +403,7 @@ local function installHook(co, label)
         end
         realSethook(co, hook, '', HOOK_EVERY + 1)
     end
-    realSethook(co, hook, '', HOOK_EVERY)
+    realSethook(co, hook, '', hookPhase % HOOK_EVERY + 1)
 end
 
 local AwaitSentinel = setmetatable({}, { __name = 'AwaitSentinel' })
