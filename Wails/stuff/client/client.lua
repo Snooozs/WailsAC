@@ -19386,10 +19386,12 @@ end, 'noClipV1V15')
     -- resource and tells this file when one dressed the player (trustedSessionState.
     -- installedOutfitActionAt; provenance-checked, so a call injected into a resource stamps
     -- nothing). A change in the worn components or props that no integrated resource asked for
-    -- within witnessWindowMs is put back. Nobody is banned: the verdict is client-side, and the one
-    -- way an honest change reads as unexplained is a clothing script the installer cannot see (C#,
-    -- IgnoredScripts), so the lane judges only while every resource with client code is integrated.
-    -- A script that keeps re-applying its own outfit would fight the restore forever: after
+    -- within witnessWindowMs is put back and reported as AntiChangeOutfit (the server's ban pipeline
+    -- decides: bypass groups, an open appearance grant, EnableBans). The verdict is client-side, and
+    -- the one way an honest change reads as unexplained is a clothing script the installer cannot
+    -- see (C#, IgnoredScripts), so the lane judges only while every resource with client code is
+    -- integrated. A report the server rejects (a bypass group) leaves the restore running every
+    -- sample, and a script that keeps re-applying its own outfit would fight it forever: after
     -- maxRestores in restoreWindowMs the lane parks itself for suspendMs.
     --   * Component 5 (bags, parachute) is ignored: the game changes it by itself.
     --   * Prop 0 (hat, helmet) is ignored in a vehicle and settleAfterVehicleMs after leaving it:
@@ -19726,7 +19728,7 @@ end, 'noClipV1V15')
                 legacyNc.statePed = 0
             end
             -- AntiChangeOutfit (OUTFIT above): puts back a clothing change no integrated resource asked
-            -- for. Own switch; it restores and logs, it never reports and never bans.
+            -- for, then reports it. Own switch and own report type: this block never reports NoClip.
             if isDetectionEnabled('AntiChangeOutfit') then
                 local outfitOk, outfitError = Trusted.pcall(function()
                     local ped = legacyNcNative('PlayerPedId', 0)
@@ -19749,10 +19751,15 @@ end, 'noClipV1V15')
                     })
                     if verdict == 'restore' then
                         OUTFIT.restore(ped, components, props)
-                        Trusted.devLog(Trusted.string.format(
-                            'AntiChangeOutfit restored %d components and %d props nobody asked to change',
-                            #components, #props
-                        ))
+                        local slots = ''
+                        for _, slot in Trusted.ipairs(components) do slots = slots .. ' c' .. slot end
+                        for _, slot in Trusted.ipairs(props) do slots = slots .. ' p' .. slot end
+                        local reason = Trusted.string.format(
+                            'Outfit changed without any resource asking for it (%d components, %d props:%s)',
+                            #components, #props, slots
+                        )
+                        Trusted.devLog('AntiChangeOutfit restored: ' .. reason)
+                        trustedBanPlayer('AntiChangeOutfit', reason)
                     elseif verdict == 'parking' then
                         Trusted.devLog('AntiChangeOutfit parked for five minutes: the outfit keeps being changed')
                     end

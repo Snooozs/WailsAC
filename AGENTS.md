@@ -2570,7 +2570,8 @@ deployed/getestet.
   Wiederholungsfall allein aus dem Panel diagnostizierbar ist. Restlücke: ein Menü, das das Objekt erst
   weiter als 15 m entfernt erzeugt, wird nicht mehr gebannt. Test: `test-server-lanes.mjs`.
 - **`AntiChangeOutfit` (Stand 2026-10-05, von Claude; nach Regel Nr. 2 autorisiert, Schalter aus und in der
-  Beta-Liste; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Ein Menü-"Change Outfit" schreibt
+  Beta-Liste; nie auf einem FXServer gelaufen, Checkliste in TODO.md; Ban-Pfad seit 2026-10-05 auf
+  Owner-Wunsch nach erneuter Risikobestätigung).** Ein Menü-"Change Outfit" schreibt
   die Kleidung aus einer Runtime um, die der Installer nicht sieht. `shared.lua`/`shared.js` hooken auf dem
   Client sieben Kleidungs-Natives (`SetPedComponentVariation`, `SetPedPropIndex`, `ClearPedProp`,
   `ClearAllPedProps`, `SetPedRandomComponentVariation`, `SetPedRandomProps`,
@@ -2579,14 +2580,17 @@ deployed/getestet.
   Provenance-Prüfung nicht erklärt (Menü, in die Resource injiziert), stempelt nichts. Die Lane sitzt als
   Geschwisterblock im `noClipLegacy`-Worker (kein neuer Worker, kein Roster-Eintrag): sie liest alle
   Komponenten (außer 5) und die Props 0/1/2/6/7 des eigenen Peds; eine Änderung, die kein Stempel der letzten
-  4 s erklärt, wird auf den zuletzt akzeptierten Stand **zurückgesetzt**. **Kein Report, kein Ban**: das Urteil
+  4 s erklärt, wird auf den zuletzt akzeptierten Stand **zurückgesetzt und danach als `AntiChangeOutfit` gemeldet**
+  (`trustedBanPlayer`, beim ersten unerklärten Treffer; Bypass-Gruppen, ein offenes Server-`appearance`-
+  Grant-Fenster und `EnableBans` entscheidet die normale Report-Pipeline, kein eigener Ban-Pfad). Das Urteil
   ist clientseitig, und ein Kleidungs-Script, das der Installer nicht sieht, ist der einzige Weg, wie eine
-  ehrliche Änderung unerklärt aussieht. Deshalb urteilt die Lane nur, solange jede gestartete Resource mit
+  ehrliche Änderung unerklärt aussieht (Fehlban-Risiko, vom Owner akzeptiert). Deshalb urteilt die Lane nur, solange jede gestartete Resource mit
   Client-Code integriert ist (`Trusted.UninstrumentedClientCode`, derselbe Check wie bei `AntiFreeCamInput`);
   C# oder `IgnoredScripts` pausieren sie. Weitere Fehlalarm-Schutzmaßnahmen: Prop 0 im Fahrzeug und 5 s danach
   (das Spiel setzt Helme selbst), Komponente 5 nie, Ped-/Modellwechsel, Tod, Cutscene, Charakterwechsel und
   jede Lücke > 3 s setzen nur die Baseline neu; nach 3 Resets pro Minute parkt sich die Lane 5 min, damit sie nie
-  gegen ein Script ankämpft, das sein eigenes Outfit immer wieder setzt. Die sieben Natives bleiben bewusst
+  gegen ein Script ankämpft, das sein eigenes Outfit immer wieder setzt (oder gegen einen Spieler in einer
+  Bypass-Gruppe, dessen Report der Server verwirft). Die sieben Natives bleiben bewusst
   **außerhalb** der Injection-Guard-Liste (Skin-Loads rufen sie in Bursts; ein Eintrag dort hätte
   `AntiCodeInjection` bei Bestandskunden verbreitert). Bekannte Grenzen: ein Menü-Wechsel innerhalb von 4 s
   nach einer legitimen Änderung bleibt verborgen; JS-Resources haben keine Stack-Prüfung (ein Witness kann dort

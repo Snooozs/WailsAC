@@ -518,7 +518,7 @@
       als 15 m bleiben ohne Ban. (2) `AntiChangeOutfit`: Dev-Log beobachten (`AntiChangeOutfit restored …`).
       Gegentests, die nie zurückgesetzt werden dürfen: Kleidungsladen, Charakter-Creator, Umkleide,
       Multichar, Job-Uniform, Revive/Respawn, Motorrad mit Helm, Fallschirm, `illenium-appearance`/
-      `esx_skin`/`qb-clothing`. Menü-"Change Outfit" muss zurückgesetzt werden. Prüfen, ob ein
+      `esx_skin`/`qb-clothing`. Menü-"Change Outfit" muss zurückgesetzt **und gebannt** werden (Ban-Reason nennt die Slots `cN`/`pN`); Staff mit Outfit-Menü gehört in eine Bypass-Gruppe, sonst läuft der Reset jede Sekunde, bis die Lane parkt. Prüfen, ob ein
       Bestandsserver mit C#/`IgnoredScripts` die Lane stummschaltet (gewollt) und ob Escrow-Skin-Scripts
       einen Stempel liefern. Resmon des `noClipLegacy`-Workers mit der Lane an (~58 Native-Reads pro
       Sample). (3) Läuft die Wiederherstellung gegen ein Script, das jeden Frame sein Outfit setzt, nach

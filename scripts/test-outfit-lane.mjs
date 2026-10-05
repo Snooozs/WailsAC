@@ -72,7 +72,10 @@ const worker = client.slice(
   client.indexOf("local noClipActive = legacyNcEnabled()"),
 );
 assert.ok(worker.length > 200, "outfit worker block not found");
-assert.doesNotMatch(worker, /trustedBanPlayer|reportTamper|secureSend|confirm\(/, "AntiChangeOutfit restores, it never reports or bans");
+// It restores first and then reports its own type through the normal ban pipeline, never as NoClip.
+assert.match(worker, /OUTFIT\.restore\(ped, components, props\)[\s\S]*trustedBanPlayer\('AntiChangeOutfit', reason\)/, "restore, then ban");
+assert.doesNotMatch(worker, /trustedBanPlayer\('NoClip'|reportTamper|secureSend|confirm\(/, "AntiChangeOutfit must not borrow another report type or its own transport");
+assert.match(fs.readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8"), /AntiChangeOutfit = \{ appearance = true \}/, "a server appearance grant excuses the report");
 assert.match(worker, /Trusted\.UninstrumentedClientCode\(now\) == true/, "an uninstrumented client resource pauses the lane");
 assert.match(block, /if sig == nil or ctx\.skip or OUTFIT\.ped ~= ped or OUTFIT\.model ~= model/);
 

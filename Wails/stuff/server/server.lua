@@ -422,6 +422,7 @@ local WailsSessionSecurityPrivate = {
         AntiFreeCamInput = { camera = true }, AntiFreeCamLookAway = { camera = true },
         AntiNightVisions = { camera = true },
         Invisible = { appearance = true }, AntiPedModelChange = { appearance = true },
+        AntiChangeOutfit = { appearance = true },
         AntiNoRagdoll = { appearance = true }, AntiVehiclePlateChanger = { appearance = true },
         AntiInvincible = { protection = true }, AntiOverrideHealthStats = { protection = true },
         AntiInfiniteRefill = { protection = true }, AntiNoCombatDamages = { protection = true },
