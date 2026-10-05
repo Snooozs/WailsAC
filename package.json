@@ -21,6 +21,7 @@
     "bench:shapes": "node scripts/bench-hot-shapes.mjs",
     "bench:client": "node scripts/bench-client-runtime.mjs",
     "bench:server": "node scripts/bench-server-runtime.mjs",
+    "bench:ingress": "node scripts/bench-ingress.mjs",
     "test:declaration-order": "node scripts/test-declaration-order.mjs"
   },
   "devDependencies": {

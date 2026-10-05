@@ -21,8 +21,9 @@
 -- reports, so no lane should ever judge.
 --
 -- What it is not: an FXServer measurement. No combat, no entityCreating/weaponDamage/explosion
--- events, no Panel pushes after boot, no other resource calling Wails exports, no shared.lua/
--- shared.js instrumentation running in other resources, no Node/V8 runtime (ingress.js is a fake,
+-- events, no Panel pushes after boot, other resources (and shared.lua's server branch in them) only
+-- with --resources and only with the synthetic workload, no client-side shared.lua and no
+-- shared.js, no Node/V8 runtime (ingress.js is a fake,
 -- its real cost is not measured), no network latency beyond one frame, no evidence capture, no
 -- WebRTC. Native calls are attributed to the host, not to Lua. Use it to compare two revisions of
 -- server.lua, not to predict an absolute resmon value.
@@ -38,6 +39,19 @@
 -- usage: lua harness.lua <server.lua> <seconds> <profile> <players> <policy.lua> <resource dir>
 local io, dofile, os, require = io, dofile, os, require
 local realPrint = print
+-- The pristine Lua base library, before Wails' runtime globals are written into _G below: every
+-- other resource runtime (--resources) starts from these, like a fresh FXServer lua_State.
+local BASE = {}
+for _, k in ipairs({ 'assert', 'error', 'getmetatable', 'ipairs', 'next', 'pairs', 'pcall', 'rawequal',
+    'rawget', 'rawlen', 'rawset', 'select', 'setmetatable', 'tonumber', 'tostring', 'type', 'xpcall',
+    'load', 'collectgarbage', 'warn', '_VERSION' }) do
+    BASE[k] = _G[k]
+end
+for _, k in ipairs({ 'string', 'table', 'math', 'coroutine', 'utf8' }) do
+    local copy = {}
+    for name, fn in pairs(_G[k]) do copy[name] = fn end
+    BASE[k] = copy
+end
 local fxc = require("fxc")
 local cpuns = fxc.cpuns
 local wrapC = fxc.wrap
@@ -52,6 +66,27 @@ local VERBOSE = os.getenv('BENCH_VERBOSE') == '1'
 local HERE = (arg[0]:match('^(.*)/') or '.') .. '/'
 local SYSTEM_DIR = (os.getenv('BENCH_SYSTEM_DIR') or HERE):gsub('/?$', '/')
 local WARMUP_MS = tonumber(os.getenv('BENCH_WARMUP_MS') or '45000')
+-- Customer resources next to Wails (--resources/--shared): each one its own runtime with Cfx's
+-- scheduler, shared.lua's server branch unless shared is 'off', and the synthetic ESX-style
+-- workload in workload.lua. The traffic profile is per second and deliberately explicit.
+-- One table rather than a row of locals: this main chunk is near Lua's 200-local limit.
+local BENCH = {
+    resources = tonumber(os.getenv('BENCH_RESOURCES') or '0'),
+    -- Every started resource on the server (GetNumResources); most live servers run 200-300.
+    totalResources = tonumber(os.getenv('BENCH_TOTAL_RESOURCES') or '250'),
+    connectMs = tonumber(os.getenv('BENCH_CONNECT_MS') or '250'),
+    shared = os.getenv('BENCH_SHARED') or 'on',
+    sharedPath = os.getenv('BENCH_SHARED_PATH'),
+    workloadPath = os.getenv('BENCH_WORKLOAD_PATH'),
+    traffic = {
+        net = tonumber(os.getenv('BENCH_NET_RATE') or '1.0'),          -- client->server events per player
+        localEvents = tonumber(os.getenv('BENCH_LOCAL_RATE') or '20'), -- server TriggerEvent, one target
+        broadcast = tonumber(os.getenv('BENCH_BROADCAST_RATE') or '1'),-- server TriggerEvent, every resource
+        natives = tonumber(os.getenv('BENCH_NATIVE_RATE') or '5'),     -- hooked natives on player peds/models
+        convar = tonumber(os.getenv('BENCH_CONVAR_RATE') or '2'),      -- GetConvar
+        http = tonumber(os.getenv('BENCH_HTTP_RATE') or '0.5'),        -- PerformHttpRequest
+    },
+}
 
 local function readFile(path)
     local f = io.open(path, 'rb')
@@ -358,6 +393,18 @@ vecMt.__eq = function(a, b) return a.x == b.x and a.y == b.y and a.z == b.z end
 vecMt.__tostring = function(a) return string.format('vector3(%f, %f, %f)', a.x, a.y, a.z) end
 
 -- --------------------------------------------------------------------------------------------
+-- runtimes: one per resource, like FXServer's one lua_State per resource. Wails' is _G itself;
+-- --resources adds the customer resources (built further down, after the natives).
+local wailsRt = { name = 'Wails', handles = {}, metadata = nil }
+local runtimes = { Wails = wailsRt }
+local runtimeOrder = { wailsRt }
+local activeRuntime = wailsRt
+-- Every function call across two runtimes is an msgpack round trip plus a CreateThreadNow in the
+-- callee in FXServer (a host cost the instruction counts below do not see), so they are counted,
+-- as are the coroutines started through CreateThreadNow (one per event handler call in FXServer).
+local XR = { total = 0, byName = {}, label = nil, nowWails = 0, nowRes = 0 }
+
+-- --------------------------------------------------------------------------------------------
 -- threads / scheduler
 local threads = {}
 local currentThreadEntry = nil
@@ -366,9 +413,13 @@ local realDebugLib = debug
 local function threadLabelFor(fn)
     local info = realDebugLib.getinfo(fn, 'S')
     if info and info.short_src then
-        return (info.short_src:gsub('^.*/', '')) .. ':' .. tostring(info.linedefined)
+        return (info.short_src:gsub('^.*[/\\]', '')) .. ':' .. tostring(info.linedefined)
     end
     return '?'
+end
+local function runtimeLabel(label)
+    if activeRuntime ~= wailsRt then return '@res:' .. label end
+    return label
 end
 
 local HOOK_EVERY = tonumber(os.getenv('BENCH_HOOK') or '0')
@@ -381,6 +432,69 @@ local instrByFuncThread = {}
 local measuring = false
 local realSethook = debug.sethook
 local realGetinfoForHook = debug.getinfo
+
+-- LPH ranges per file (server.lua, and shared.lua in the resource runtimes), and the class of a
+-- function key. Ranges are recorded when the LPH macro runs, i.e. before the function exists.
+local lphRecord, classOf
+do
+local lphRanges = { ['server.lua'] = { novirt = {}, jit = {}, seen = {} }, ['shared.lua'] = { novirt = {}, jit = {}, seen = {} } }
+lphRecord = function(kind)
+    return function(f, ...)
+        if type(f) == 'function' then
+            local info = realDebugLib.getinfo(f, 'S')
+            local file = info and info.short_src and info.short_src:match('([^/\\]+)$')
+            local ranges = file and lphRanges[file]
+            if ranges then
+                local key = kind .. ':' .. info.linedefined .. ':' .. info.lastlinedefined
+                if not ranges.seen[key] then
+                    ranges.seen[key] = true
+                    ranges[kind][#ranges[kind] + 1] = { info.linedefined, info.lastlinedefined }
+                end
+            end
+        end
+        return f, ...
+    end
+end
+local classCache = {}
+classOf = function(funcKey)
+    local c = classCache[funcKey]
+    if c then return c end
+    local file, line = funcKey:match('^(.-):(%-?%d+)$')
+    line = tonumber(line)
+    local ranges = file and lphRanges[file]
+    if ranges and line then
+        c = 'virt'
+        for _, r in ipairs(ranges.novirt) do if line >= r[1] and line <= r[2] then c = 'novirt' break end end
+        if c == 'virt' then
+            for _, r in ipairs(ranges.jit) do if line >= r[1] and line <= r[2] then c = 'jit' break end end
+        end
+        if file == 'shared.lua' then c = 'shared-' .. c end
+    elseif file == 'workload.lua' then
+        c = 'workload'
+    elseif file == 'harness.lua' then
+        -- The fake ingress and the ghosts run inside the server's threads; never the server's cost.
+        c = 'harness'
+    else
+        c = 'host'
+    end
+    classCache[funcKey] = c
+    return c
+end
+end
+
+-- Phases: boot (until the protection gate opens), join (until every player is admitted), settle
+-- (rest of the warmup), steady (measured). Instructions are counted in every phase by class; the
+-- per-thread/per-function tables below cover only steady. Work started by a joining player (its
+-- connect/join events, every message it sends before admission, and every thread those start) is
+-- tagged and counted apart, which is what the per-join figures are made of.
+local PH = {
+    phase = 'boot',
+    instr = { boot = {}, join = {}, settle = {}, steady = {} },
+    startedAt = { boot = nowMs },
+    joinInstr = {}, joinByFunc = {},
+    dispatchJoin = false,
+}
+
 -- Lua 5.4 decrements a coroutine's count-hook counter for the instructions of the hook function
 -- itself too (only the re-entry is suppressed), so a hook that does real work fires early and every
 -- figure comes out inflated by its own size. Re-arming the counter as the hook's last statement
@@ -393,20 +507,27 @@ local realGetinfoForHook = debug.getinfo
 -- L / HOOK_EVERY, i.e. L on average, and longer ones stay exact on average as well. The phase comes
 -- from a private LCG so the math.random stream server.lua draws from is untouched.
 local hookPhase = 0x2545F491
-local function installHook(co, label)
+local function installHook(co, label, entry)
     if HOOK_EVERY <= 0 then return end
     hookPhase = (hookPhase * 1103515245 + 12345) % 2147483648
     local hook
     hook = function()
+        local info = realGetinfoForHook(2, 'Sl')
+        local key = info and ((info.short_src or '?'):gsub('^.*[/\\]', '') .. ':' .. tostring(info.linedefined)) or '?:0'
+        local cls = classOf(key)
+        local pt = PH.instr[PH.phase]
+        pt[cls] = (pt[cls] or 0) + HOOK_EVERY
+        if entry and entry.join then
+            PH.joinInstr[cls] = (PH.joinInstr[cls] or 0) + HOOK_EVERY
+            PH.joinByFunc[key] = (PH.joinByFunc[key] or 0) + HOOK_EVERY
+        end
         if measuring then
             instrByThread[label] = (instrByThread[label] or 0) + HOOK_EVERY
-            local info = realGetinfoForHook(2, 'Sl')
             if info and LINE_TARGETS[info.linedefined] and info.short_src and info.short_src:find('server.lua') then
                 local lk = info.linedefined .. '@' .. tostring(info.currentline)
                 instrByLine[lk] = (instrByLine[lk] or 0) + HOOK_EVERY
             end
             if info then
-                local key = (info.short_src or '?'):gsub('^.*[/\\]', '') .. ':' .. tostring(info.linedefined)
                 instrByFunc[key] = (instrByFunc[key] or 0) + HOOK_EVERY
                 local tk = label .. ' > ' .. key
                 instrByFuncThread[tk] = (instrByFuncThread[tk] or 0) + HOOK_EVERY
@@ -417,15 +538,19 @@ local function installHook(co, label)
     realSethook(co, hook, '', hookPhase % HOOK_EVERY + 1)
 end
 
+local function inheritJoin()
+    return PH.dispatchJoin or (currentThreadEntry ~= nil and currentThreadEntry.join == true)
+end
+
 local AwaitSentinel = setmetatable({}, { __name = 'AwaitSentinel' })
 
 local resumeThread
 resumeThread = function(entry, ...)
     local f = beginFrame(entry.label)
-    local prev = currentThreadEntry
-    currentThreadEntry = entry
+    local prev, prevRt = currentThreadEntry, activeRuntime
+    currentThreadEntry, activeRuntime = entry, entry.runtime or wailsRt
     local ok, a = coroutine.resume(entry.co, ...)
-    currentThreadEntry = prev
+    currentThreadEntry, activeRuntime = prev, prevRt
     endFrame(f)
     if not ok then
         warn('[thread error] ' .. entry.label .. ': ' .. tostring(a))
@@ -455,13 +580,15 @@ resumeThread = function(entry, ...)
 end
 
 local function hostCreateThread(fn)
-    local entry = { co = coroutine.create(fn), wake = nowMs, label = threadLabelFor(fn) }
-    installHook(entry.co, entry.label)
+    local entry = { co = coroutine.create(fn), wake = nowMs, label = runtimeLabel(threadLabelFor(fn)),
+        runtime = activeRuntime, join = inheritJoin() }
+    installHook(entry.co, entry.label, entry)
     threads[#threads + 1] = entry
 end
 
 local function hostCreateThreadNow(fn, name)
-    local entry = { co = coroutine.create(fn), wake = nowMs, label = 'now:' .. threadLabelFor(fn) }
+    local entry = { co = coroutine.create(fn), wake = nowMs, label = 'now:' .. threadLabelFor(fn),
+        runtime = activeRuntime, join = inheritJoin() }
     if name and type(name) == 'string' then
         local ev = name:match('^event (%S+)')
         if ev then
@@ -469,7 +596,13 @@ local function hostCreateThreadNow(fn, name)
             entry.label = 'event:' .. ev
         end
     end
-    installHook(entry.co, entry.label)
+    if activeRuntime ~= wailsRt then
+        entry.label = entry.label:match('^event:') and '@res:event' or ('@res:' .. entry.label)
+        XR.nowRes = XR.nowRes + (measuring and 1 or 0)
+    else
+        XR.nowWails = XR.nowWails + (measuring and 1 or 0)
+    end
+    installHook(entry.co, entry.label, entry)
     resumeThread(entry)
     if not entry.dead then
         threads[#threads + 1] = entry
@@ -479,34 +612,85 @@ local function hostCreateThreadNow(fn, name)
 end
 
 local function hostSetTimeout(ms, fn)
-    local entry = { co = coroutine.create(fn), wake = nowMs + (ms or 0), label = 'timeout:' .. threadLabelFor(fn) }
-    installHook(entry.co, entry.label)
+    local entry = { co = coroutine.create(fn), wake = nowMs + (ms or 0),
+        label = runtimeLabel('timeout:' .. threadLabelFor(fn)), runtime = activeRuntime, join = inheritJoin() }
+    installHook(entry.co, entry.label, entry)
     threads[#threads + 1] = entry
     return #threads
 end
 
 -- --------------------------------------------------------------------------------------------
--- Events
-local eventRoutine
+-- Events and values crossing runtimes
 local invokingResource = nil
-local function dispatchEvent(eventName, payloadToken, source, invoking)
-    if not eventRoutine then return end
-    local previous = invokingResource
-    invokingResource = invoking
-    eventRoutine(eventName, payloadToken, source)
-    invokingResource = previous
+
+local crossValue, dispatchEvent
+do
+-- A function handed to another runtime becomes a function reference in FXServer: calling it runs
+-- the function in its own runtime, where GetInvokingResource() names the caller.
+local function crossFunction(fn, owner)
+    local label = XR.label or 'ref'
+    return function(...)
+        local caller = activeRuntime
+        local args = table.pack(...)
+        for i = 1, args.n do args[i] = crossValue(args[i], caller, owner) end
+        if measuring then
+            XR.total = XR.total + 1
+            XR.byName[label] = (XR.byName[label] or 0) + 1
+        end
+        local prevRt, prevInv = activeRuntime, invokingResource
+        activeRuntime, invokingResource = owner, caller.name
+        local results = table.pack(pcall(fn, table.unpack(args, 1, args.n)))
+        activeRuntime, invokingResource = prevRt, prevInv
+        if not results[1] then error(results[2], 0) end
+        for i = 2, results.n do results[i] = crossValue(results[i], owner, caller) end
+        return table.unpack(results, 2, results.n)
+    end
 end
+crossValue = function(v, fromRt, toRt, seen)
+    local t = type(v)
+    if t == 'function' then
+        if fromRt == nil or fromRt == toRt then return v end
+        return crossFunction(v, fromRt)
+    end
+    if t ~= 'table' or getmetatable(v) ~= nil then return v end
+    seen = seen or {}
+    if seen[v] then return seen[v] end
+    local c = {}
+    seen[v] = c
+    for k, val in next, v do c[crossValue(k, fromRt, toRt, seen)] = crossValue(val, fromRt, toRt, seen) end
+    return c
+end
+
+local function dispatchTo(rt, eventName, args, source, invoking, fromRt, join)
+    if not rt.eventRoutine then return end
+    local copy = { n = args.n }
+    for i = 1, args.n do copy[i] = crossValue(args[i], fromRt, rt) end
+    local prevInv, prevRt, prevJoin = invokingResource, activeRuntime, PH.dispatchJoin
+    invokingResource, activeRuntime, PH.dispatchJoin = invoking, rt, join == true
+    rt.eventRoutine(eventName, mpPut(copy), source)
+    invokingResource, activeRuntime, PH.dispatchJoin = prevInv, prevRt, prevJoin
+end
+-- FXServer only calls into runtimes that registered the event (RegisterResourceAsEventHandler).
+dispatchEvent = function(eventName, args, source, invoking, fromRt, join)
+    for _, rt in ipairs(runtimeOrder) do
+        if rt.handles[eventName] then dispatchTo(rt, eventName, args, source, invoking, fromRt, join) end
+    end
+end
+end
+-- Set around a ghost's own traffic while it is not admitted yet (see runGhosts).
+local netJoinTag = false
 local function triggerFromNet(eventName, src, ...)
-    dispatchEvent(eventName, msgpack.pack_args(...), 'net:' .. tostring(src), nil)
+    dispatchEvent(eventName, table.pack(...), 'net:' .. tostring(src), nil, nil, netJoinTag)
 end
 -- playerConnecting/playerJoining/playerDropped come from the server itself, not the network.
 local function triggerFromServer(eventName, src, ...)
-    dispatchEvent(eventName, msgpack.pack_args(...), 'internal-net:' .. tostring(src), nil)
+    dispatchEvent(eventName, table.pack(...), 'internal-net:' .. tostring(src), nil, nil, eventName ~= 'playerDropped')
 end
 -- ingress.js runs inside the Wails resource: its TriggerEvent calls arrive with Wails as the
 -- invoking resource, exactly what isTrustedInternalEvent checks.
+-- A ghost's transport messages arrive through here, so they carry its join tag as well.
 local function triggerInternal(eventName, ...)
-    dispatchEvent(eventName, msgpack.pack_args(...), '', 'Wails')
+    dispatchEvent(eventName, table.pack(...), '', 'Wails', wailsRt, netJoinTag)
 end
 
 -- loud failures: anything here invalidates the run
@@ -652,13 +836,41 @@ local function camYaw(p)
 end
 
 -- --------------------------------------------------------------------------------------------
--- Resources (a large server: ~200 resources including a big streaming map)
+-- Resources: BENCH.totalResources started resources (default 250), 15 named ones, 64 parts of a big
+-- streaming map and res_1..res_N for the rest.
 local resourceList = { 'Wails', 'monitor', 'mapmanager', 'spawnmanager', 'sessionmanager', 'chat', 'baseevents',
     'hardcap', 'rconlog', 'es_extended', 'oxmysql', 'ox_lib', 'ox_inventory', 'esx_menu_default', 'pma-voice' }
 for i = 1, 64 do resourceList[#resourceList + 1] = 'astralis_part' .. i end
-for i = 1, 120 do resourceList[#resourceList + 1] = 'res_' .. i end
+assert(BENCH.totalResources >= 100 and BENCH.totalResources <= 2048, 'BENCH_TOTAL_RESOURCES must be 100..2048')
+BENCH.resCount = BENCH.totalResources - #resourceList
+for i = 1, BENCH.resCount do resourceList[#resourceList + 1] = 'res_' .. i end
 local resourceIndex = {}
 for i, name in ipairs(resourceList) do resourceIndex[name] = i end
+
+-- The customer resources that run as runtimes of their own (--resources): the first BENCH.resources
+-- names below, all already in resourceList. With shared.lua on, their manifest carries exactly the
+-- installer's server-side managed block (marker 6 and the shared.lua server_script); the client lane
+-- is left out so the ghosts' admission stays the one bench:server always measured.
+local benchResources = {}
+local resourceMetadata = {}
+do
+    local names = { 'es_extended', 'ox_lib', 'ox_inventory', 'esx_menu_default', 'pma-voice' }
+    for i = 1, BENCH.resCount do names[#names + 1] = 'res_' .. i end
+    assert(BENCH.resources <= #names, 'at most ' .. #names .. ' resources')
+    for i = 1, BENCH.resources do
+        local name = names[i]
+        local md = { server_script = {}, shared_script = {} }
+        if BENCH.shared ~= 'off' then
+            md.wails_shared_integration = { '6' }
+            md.server_script[1] = '@Wails/stuff/shared/shared.lua'
+        end
+        md.server_script[#md.server_script + 1] = 'server/workload.lua'
+        -- Most ESX/QBCore resources pull ox_lib in; it switches shared.lua's callback-protocol check on.
+        if i % 2 == 0 then md.shared_script[1] = '@ox_lib/init.lua' end
+        resourceMetadata[name] = md
+        benchResources[i] = name
+    end
+end
 
 -- Wails' own manifest metadata, read from the real fxmanifest.lua
 local wailsMetadata = {}
@@ -745,10 +957,11 @@ local function tokensOf(p)
 end
 
 local dropPlayer -- defined with the ghosts below
+local stateBags = { values = {}, handlers = {} }
 
 local defaults = {
     GetGameTimer = function() return math.floor(nowMs) end,
-    GetCurrentResourceName = T('Wails'),
+    GetCurrentResourceName = function() return activeRuntime.name end,
     GetInvokingResource = function() return invokingResource end,
     IsDuplicityVersion = T(true),
     GetHashKey = function(s) return joaat(tostring(s)) end,
@@ -772,14 +985,17 @@ local defaults = {
             if key == 'server_export' then return 0 end
             return #(wailsMetadata[key] or {})
         end
-        return 0
+        local md = resourceMetadata[res]
+        return md and md[key] and #md[key] or 0
     end,
     GetResourceMetadata = function(res, key, i)
         if res == 'Wails' then
             local list = wailsMetadata[key]
             return list and list[(i or 0) + 1] or nil
         end
-        return nil
+        local md = resourceMetadata[res]
+        local list = md and md[key]
+        return list and list[(i or 0) + 1] or nil
     end,
     LoadResourceFile = loadResourceFile,
     SaveResourceFile = function() return true end,
@@ -911,12 +1127,36 @@ local defaults = {
     DropPlayer = function(src, reason) if dropPlayer then dropPlayer(src, reason) end end,
     TempBanPlayer = function(src, reason) if dropPlayer then dropPlayer(src, reason) end end,
     CancelEvent = function() end, WasEventCanceled = T(false),
-    RegisterResourceAsEventHandler = function() end,
+    RegisterResourceAsEventHandler = function(eventName) activeRuntime.handles[eventName] = true end,
     RegisterConsoleListener = function() end,
     RegisterCommand = function() end,
     GetRegisteredCommands = function() return {} end,
-    GetStateBagValue = T(nil), GetStateBagKeys = function() return {} end, SetStateBagValue = function() end,
-    AddStateBagChangeHandler = T(1), RemoveStateBagChangeHandler = function() end,
+    -- State bags are kept (shared.lua reads Wails' routing seed from GlobalState and follows it
+    -- through a change handler); a handler runs in the runtime that registered it.
+    GetStateBagValue = function(bag, key) local b = stateBags.values[bag] if b then return b[key] end return nil end,
+    GetStateBagKeys = function() return {} end,
+    SetStateBagValue = function(bag, key, payload, _, replicated)
+        local value = msgpack.unpack(payload)
+        stateBags.values[bag] = stateBags.values[bag] or {}
+        stateBags.values[bag][key] = value
+        local writer = activeRuntime.name
+        for _, h in ipairs(stateBags.handlers) do
+            if (h.key == nil or h.key == '' or h.key == key) and (h.bag == nil or h.bag == '' or h.bag == bag) then
+                local prevRt, prevInv = activeRuntime, invokingResource
+                activeRuntime, invokingResource = h.runtime, writer
+                local ok, err = pcall(h.fn, bag, key, value, 0, replicated == true)
+                activeRuntime, invokingResource = prevRt, prevInv
+                if not ok then warn('[state bag handler] ' .. tostring(err)) end
+            end
+        end
+    end,
+    AddStateBagChangeHandler = function(keyFilter, bagFilter, fn)
+        stateBags.handlers[#stateBags.handlers + 1] = { key = keyFilter, bag = bagFilter, fn = fn, runtime = activeRuntime }
+        return #stateBags.handlers
+    end,
+    RemoveStateBagChangeHandler = function() end,
+    CreateVehicle = T(0), CreateObject = T(0), CreateObjectNoOffset = T(0), CreatePed = T(0),
+    GiveWeaponToPed = function() end, SetEntityHealth = function() end,
     GetHostId = T(''), GetGameName = T('fxserver'), GetGameBuildNumber = T(3258),
     IsRolloutEnabled = T(false), GetInstanceId = T(1), GetNumResourceFiles = T(0),
     PrintStructuredTrace = function() end,
@@ -986,31 +1226,32 @@ local function hostLoadNative(name)
 end
 
 -- --------------------------------------------------------------------------------------------
--- Build the runtime globals
+-- Build the runtime globals (Wails' runtime is _G; makeRuntimeEnv below builds the others the same way)
 local G = _G
-G.msgpack = msgpack
-G.json = {
-    encode = wrapC(hostTimed(json.encode)),
-    decode = wrapC(hostTimed(json.decode)),
-    setoption = json.setoption,
-    _VERSION = json._VERSION,
-}
-G.vector3 = wrapC(vector3)
-G.vec3 = G.vector3
-G.vector2 = wrapC(function(x, y) return vector3(x, y, 0.0) end)
-G.vector4 = wrapC(function(x, y, z) return vector3(x, y, z) end)
-G.quat = wrapC(function() return {} end)
+local function makeJson()
+    return {
+        encode = wrapC(hostTimed(json.encode)),
+        decode = wrapC(hostTimed(json.decode)),
+        setoption = json.setoption,
+        _VERSION = json._VERSION,
+    }
+end
+local function installValueTypes(env)
+    env.msgpack = msgpack
+    env.json = makeJson()
+    env.vector3 = wrapC(vector3)
+    env.vec3 = env.vector3
+    env.vector2 = wrapC(function(x, y) return vector3(x, y, 0.0) end)
+    env.vector4 = wrapC(function(x, y, z) return vector3(x, y, z) end)
+    env.quat = wrapC(function() return {} end)
+end
+installValueTypes(G)
 
-local Citizen = {}
-G.Citizen = Citizen
-local markerI = wrapC(function() end)
-local markerF = wrapC(function() end)
-local markerV = wrapC(function() end)
-local markerS = wrapC(function() end)
-local markerR = wrapC(function() end)
-local markerL = wrapC(function() end)
-local markerO = wrapC(function() end)
-local isMarker = { [markerI] = true, [markerF] = true, [markerV] = true, [markerS] = true, [markerR] = true, [markerL] = true, [markerO] = true }
+-- Result/pointer markers natives_loader passes as trailing arguments (one table: 200-local limit).
+local MARK = {}
+for _, k in ipairs({ 'I', 'F', 'V', 'S', 'R', 'L', 'O' }) do MARK[k] = wrapC(function() end) end
+local isMarker = {}
+for _, m in pairs(MARK) do isMarker[m] = true end
 
 local hostTriggerEventInternal, hostTriggerClientEventInternal -- below
 local function hostInvokeNative(hash, ...)
@@ -1022,55 +1263,66 @@ local function hostInvokeNative(hash, ...)
     return invokeByName(name, table.unpack(args, 1, n))
 end
 
-Citizen.InvokeNative = wrapC(hostTimed(function(...) return hostInvokeNative(...) end))
-Citizen.InvokeNative2 = wrapC(function() return nil end)
-Citizen.GetNative = wrapC(function() return nil end)
-Citizen.LoadNative = wrapC(hostLoadNative)
-Citizen.PointerValueInt = wrapC(function() return markerI end)
-Citizen.PointerValueFloat = wrapC(function() return markerF end)
-Citizen.PointerValueVector = wrapC(function() return markerV end)
-Citizen.PointerValueIntInitialized = wrapC(function() return markerI end)
-Citizen.PointerValueFloatInitialized = wrapC(function() return markerF end)
-Citizen.ReturnResultAnyway = wrapC(function() return markerR end)
-Citizen.ResultAsInteger = wrapC(function() return markerI end)
-Citizen.ResultAsFloat = wrapC(function() return markerF end)
-Citizen.ResultAsLong = wrapC(function() return markerL end)
-Citizen.ResultAsString = wrapC(function() return markerS end)
-Citizen.ResultAsVector = wrapC(function() return markerV end)
-Citizen.ResultAsObject2 = wrapC(function() return markerO end)
-Citizen.ResultAsObject = Citizen.ResultAsObject2
-Citizen.CreateThread = wrapC(hostCreateThread)
-Citizen.CreateThreadNow = wrapC(hostCreateThreadNow)
-Citizen.Wait = fxc.yield
-Citizen.SetTimeout = wrapC(hostSetTimeout)
-Citizen.ClearTimeout = wrapC(function() end)
-Citizen.Trace = wrapC(function(s) trace('[trace] ' .. tostring(s)) end)
-Citizen.SubmitBoundaryStart = wrapC(function() end)
-Citizen.SubmitBoundaryEnd = wrapC(function() end)
-Citizen.AwaitSentinel = wrapC(function() return AwaitSentinel end)
-Citizen.SetBoundaryRoutine = wrapC(function() end)
-Citizen.SetEventRoutine = wrapC(function(f) eventRoutine = f end)
-Citizen.SetStackTraceRoutine = wrapC(function() end)
-Citizen.SetCallRefRoutine = wrapC(function() end)
-Citizen.SetDeleteRefRoutine = wrapC(function() end)
-Citizen.SetDuplicateRefRoutine = wrapC(function() end)
-Citizen.CanonicalizeRef = wrapC(function(i) return 'Wails:' .. tostring(i) end)
-Citizen.InvokeFunctionReference = wrapC(function() return msgpack.pack({}) end)
-Citizen.DuplicateFunctionReference = wrapC(function(r) return r end)
-Citizen.DeleteFunctionReference = wrapC(function() end)
-Citizen.Graph = wrapC(function() end)
-Citizen.SetTickRoutine = wrapC(function() end)
-Citizen.GetFunctionReference = nil
+-- One Citizen table per runtime: the scheduler writes into it, and the event routine it installs
+-- belongs to that runtime alone.
+local function buildCitizen(rt, known)
+    local C = {}
+    C.InvokeNative = wrapC(hostTimed(function(...) return hostInvokeNative(...) end))
+    C.InvokeNative2 = wrapC(function() return nil end)
+    C.GetNative = wrapC(function() return nil end)
+    C.LoadNative = wrapC(function(name) if not known[name] then return nil end return hostLoadNative(name) end)
+    C.PointerValueInt = wrapC(function() return MARK.I end)
+    C.PointerValueFloat = wrapC(function() return MARK.F end)
+    C.PointerValueVector = wrapC(function() return MARK.V end)
+    C.PointerValueIntInitialized = wrapC(function() return MARK.I end)
+    C.PointerValueFloatInitialized = wrapC(function() return MARK.F end)
+    C.ReturnResultAnyway = wrapC(function() return MARK.R end)
+    C.ResultAsInteger = wrapC(function() return MARK.I end)
+    C.ResultAsFloat = wrapC(function() return MARK.F end)
+    C.ResultAsLong = wrapC(function() return MARK.L end)
+    C.ResultAsString = wrapC(function() return MARK.S end)
+    C.ResultAsVector = wrapC(function() return MARK.V end)
+    C.ResultAsObject2 = wrapC(function() return MARK.O end)
+    C.ResultAsObject = C.ResultAsObject2
+    C.CreateThread = wrapC(hostCreateThread)
+    C.CreateThreadNow = wrapC(hostCreateThreadNow)
+    C.Wait = fxc.yield
+    C.SetTimeout = wrapC(hostSetTimeout)
+    C.ClearTimeout = wrapC(function() end)
+    C.Trace = wrapC(function(s) trace('[trace:' .. rt.name .. '] ' .. tostring(s)) end)
+    C.SubmitBoundaryStart = wrapC(function() end)
+    C.SubmitBoundaryEnd = wrapC(function() end)
+    C.AwaitSentinel = wrapC(function() return AwaitSentinel end)
+    C.SetBoundaryRoutine = wrapC(function() end)
+    C.SetEventRoutine = wrapC(function(f) rt.eventRoutine = f end)
+    C.SetStackTraceRoutine = wrapC(function() end)
+    C.SetCallRefRoutine = wrapC(function() end)
+    C.SetDeleteRefRoutine = wrapC(function() end)
+    C.SetDuplicateRefRoutine = wrapC(function() end)
+    C.CanonicalizeRef = wrapC(function(i) return rt.name .. ':' .. tostring(i) end)
+    C.InvokeFunctionReference = wrapC(function() return msgpack.pack({}) end)
+    C.DuplicateFunctionReference = wrapC(function(r) return r end)
+    C.DeleteFunctionReference = wrapC(function() end)
+    C.Graph = wrapC(function() end)
+    C.SetTickRoutine = wrapC(function() end)
+    C.GetFunctionReference = nil
+    return C
+end
+local Citizen = buildCitizen(wailsRt, knownNative)
+G.Citizen = Citizen
 
 -- FXServer server Lua has the full debug library; sethook stays private to the harness.
-local fxDebug = {}
-for k, v in pairs(debug) do fxDebug[k] = v end
-fxDebug.sethook = nil
-fxDebug.gethook = function() return nil end
-G.debug = fxDebug
+local function makeDebug()
+    local fxDebug = {}
+    for k, v in pairs(realDebugLib) do fxDebug[k] = v end
+    fxDebug.sethook = nil
+    fxDebug.gethook = function() return nil end
+    return fxDebug
+end
+G.debug = makeDebug()
 
 local exitCalls = 0
-do
+local function makeOs()
     local fxOs = {}
     for k, v in pairs(os) do fxOs[k] = v end
     -- Virtual clocks: server.lua reseeds math.random from os.clock/os.time, and a run of the same
@@ -1078,8 +1330,9 @@ do
     fxOs.clock = wrapC(function() return nowMs / 1000 end)
     fxOs.time = wrapC(function(t) if t ~= nil then return os.time(t) end return 1790000000 + math.floor(nowMs / 1000) end)
     fxOs.exit = wrapC(function(...) exitCalls = exitCalls + 1 incident('OS.EXIT', table.concat({ ... }, ' ')) end)
-    G.os = fxOs
+    return fxOs
 end
+G.os = makeOs()
 G.io = nil
 G.package = nil
 G.require = nil
@@ -1098,10 +1351,18 @@ end)
 
 -- --------------------------------------------------------------------------------------------
 -- Load runtime system files (natives first: they need the native table, scheduler needs natives)
-local function loadSystem(path, name)
-    local src = assert(readFile(SYSTEM_DIR .. path), 'missing ' .. path)
-    src = src:gsub('`([%w_]+)`', function(n) return tostring(joaat(n)) end)
-    return assert(load(src, '@citizen:/scripting/lua/' .. name, 't', G))
+local loadSystem
+do
+local systemSources = {}
+loadSystem = function(path, name, env)
+    local src = systemSources[path]
+    if not src then
+        src = assert(readFile(SYSTEM_DIR .. path), 'missing ' .. path)
+        src = src:gsub('`([%w_]+)`', function(n) return tostring(joaat(n)) end)
+        systemSources[path] = src
+    end
+    return assert(load(src, '@citizen:/scripting/lua/' .. name, 't', env or G))
+end
 end
 
 -- Natives the Cfx runtime itself resolves before server.lua runs
@@ -1152,13 +1413,18 @@ local ghosts = {}
 local function sessionFor(src)
     local s = sessions[src]
     if not s then
-        local keys = {}
-        for i = 1, 320 do keys[i] = hex(64) end
+        -- One key batch for every ghost: Wails never compares batches across players, and building
+        -- 320 fresh keys per player made a 2048-player run spend minutes in the harness alone.
+        if not sessions.sharedKeys then
+            local keys = {}
+            for i = 1, 320 do keys[i] = hex(64) end
+            sessions.sharedKeys = { keys = keys, json = json.encode(keys) }
+        end
         s = {
             sessionId = hex(32),
             epoch = 1,
-            keys = keys,
-            keysJson = json.encode(keys),
+            keys = sessions.sharedKeys.keys,
+            keysJson = sessions.sharedKeys.json,
         }
         s.config = json.encode({
             protocolVersion = 2,
@@ -1273,16 +1539,21 @@ fakeIngress.wailsReportIntegrity = function(...)
     })
 end
 fakeIngress.wailsGetUpdate = okDeliver({ ok = true, upToDate = true })
--- No resource is instrumented (shared.lua/shared.js are not part of this bench): every other
--- resource reports as unsupported, which keeps the admission in compatibility mode.
+-- Every resource reports as unsupported except the --resources ones with shared.lua on, which report
+-- exactly what their manifest carries (server lane only): Wails checks that against the live
+-- metadata. With no client lane the admission stays in the compatibility mode bench:server measures.
 fakeIngress.wailsRunSharedInstaller = function(...)
     local args = table.pack(...)
     local resources = {}
+    local instrumented = 0
     for _, name in ipairs(resourceList) do
         if name ~= 'Wails' then
+            local md = resourceMetadata[name]
+            local managed = md ~= nil and md.wails_shared_integration ~= nil
+            if managed then instrumented = instrumented + 1 end
             resources[#resources + 1] = {
-                name = name, status = 'unsupported', sourceHash = 'unavailable',
-                lua = false, js = false, clientLua = false, clientJs = false, serverLua = false, serverJs = false,
+                name = name, status = managed and 'instrumented' or 'unsupported', sourceHash = 'unavailable',
+                lua = managed, js = false, clientLua = false, clientJs = false, serverLua = managed, serverJs = false,
                 trustedBootstrapIgnored = false, truncated = false, dynamicOutgoing = 0, dynamicHandlers = 0,
                 outgoing = {}, handlers = {}, rpcOutgoing = {}, rpcHandlers = {}, mysqlProvider = false,
             }
@@ -1296,8 +1567,8 @@ fakeIngress.wailsRunSharedInstaller = function(...)
                 version = 1,
                 fingerprint = string.rep('f', 64),
                 truncated = false,
-                totals = { total = #resources, instrumented = 0, ignored = 0, escrow = 0,
-                    unsupported = #resources, failed = 0, dynamic = 0 },
+                totals = { total = #resources, instrumented = instrumented, ignored = 0, escrow = 0,
+                    unsupported = #resources - instrumented, failed = 0, dynamic = 0 },
                 resources = resources,
             },
         },
@@ -1358,7 +1629,7 @@ fakeIngress.wailsTransportSendControl = function(src, kind, bodyJson, lane)
 end
 for name, fn in pairs(fakeIngress) do
     fakeIngress[name] = function(...)
-        ingressCounts[name] = (ingressCounts[name] or 0) + 1
+        if measuring then ingressCounts[name] = (ingressCounts[name] or 0) + 1 end
         return fn(...)
     end
 end
@@ -1378,13 +1649,21 @@ hostTriggerEventInternal = function(eventName, payload, len)
             warn('[harness] unknown ingress export: ' .. exportName)
         end
     end
-    dispatchEvent(eventName, payload, '', 'Wails')
+    -- A local TriggerEvent reaches every runtime that registered it, with the sender as the
+    -- invoking resource. The setCB of an export lookup crosses back as a function reference, which
+    -- is what makes the export call itself a cross-runtime call (labelled with the export's name).
+    local fromRt = activeRuntime
+    local args = mpUnpackArgs(payload) or { n = 0 }
+    local prevLabel = XR.label
+    XR.label = eventName:match('^__cfx_export_[^_]+_(.+)$') or eventName:match('^__cfx_export_(.+)$')
+    dispatchEvent(eventName, args, '', fromRt.name, fromRt, inheritJoin())
+    XR.label = prevLabel
 end
 
 -- --------------------------------------------------------------------------------------------
 -- Ghost clients
 local ghostCounts = {}
-local function count(key) ghostCounts[key] = (ghostCounts[key] or 0) + 1 end
+local function count(key) if measuring then ghostCounts[key] = (ghostCounts[key] or 0) + 1 end end
 
 dropPlayer = function(src, reason)
     src = tonumber(src)
@@ -1431,7 +1710,10 @@ onControl = function(src, kind, bodyJson)
     end
 end
 
-local function newGhost(p)
+-- The ghost's own helpers live in one block (Lua's 200-local limit for this main chunk).
+local newGhost, resolveServerInternals, runGhosts
+do
+newGhost = function(p)
     return {
         id = p.id,
         player = p,
@@ -1460,7 +1742,7 @@ local function newGhost(p)
     }
 end
 
-local function resolveServerInternals()
+resolveServerInternals = function()
     -- Every handler server.lua registers is reachable through the scheduler's eventHandlers table;
     -- the v9 heartbeat handler closes over everything the ghost needs.
     local addEventHandler = G.AddEventHandler
@@ -1655,10 +1937,12 @@ local function ghostProcessInbox(g)
     end
 end
 
-local function runGhosts()
+runGhosts = function()
     for _, id in ipairs(W.connected) do
         local g = ghosts[id]
         if g then
+            -- Everything a ghost sends before its admission is part of what its join costs.
+            netJoinTag = not g.admitted
             ghostProcessInbox(g)
             if not g.requestedInit and nowMs >= g.nextRequestInitAt then
                 g.requestedInit = true
@@ -1676,8 +1960,112 @@ local function runGhosts()
                 g.nextHeartbeatAt = nowMs + (g.admitted and 5000 or 1000)
                 ghostHeartbeat(g)
             end
+            netJoinTag = false
         end
     end
+end
+end
+
+-- --------------------------------------------------------------------------------------------
+-- Customer resource traffic (--resources). Its own generator, so the world and the ghosts draw the
+-- same numbers with and without shared.lua and two runs differ only in the instrumentation.
+-- One block, one exported local: the harness's main chunk is near Lua's 200-local limit.
+local driveResourceTraffic
+do
+local trafficRng = { state = 0x1234567 }
+local function trafficRandom()
+    trafficRng.state = (trafficRng.state * 1103515245 + 12345) % 2147483648
+    return trafficRng.state / 2147483648
+end
+local function pick(list) return list[math.floor(trafficRandom() * #list) + 1] end
+
+-- shared.lua's routing cipher, as the instrumented client computes it (WaveShield's substitution,
+-- copied from shared.lua's generateSubstitution). A wrong port shows up at once: every event would
+-- be reported as a signature violation and ban the ghost, which invalidates the run.
+local routing = { seed = nil, substitution = nil }
+local function routingSubstitution()
+    local seed = stateBags.values.global and stateBags.values.global.wailsEventSubstitutionSeed
+    if seed == routing.seed then return routing.substitution end
+    routing.seed = seed
+    if type(seed) ~= 'string' or #seed < 16 then routing.substitution = nil return nil end
+    local blacklist = { ['^'] = true, [' '] = true, ['\\'] = true }
+    local alphabet = ''
+    for index = 32, 126 do
+        local char = string.char(index)
+        if not blacklist[char] then alphabet = alphabet .. char end
+    end
+    local substitution, shuffled = {}, {}
+    for index = 1, #alphabet do shuffled[index] = alphabet:sub(index, index) end
+    local hash = 0
+    for index = 1, #seed do hash = (hash * 31 + seed:byte(index)) % 2 ^ 32 end
+    for index = 1, #shuffled do
+        local swapWith = (hash % (#shuffled - index + 1)) + index
+        shuffled[index], shuffled[swapWith] = shuffled[swapWith], shuffled[index]
+        hash = hash + index
+    end
+    for index = 1, #alphabet do substitution[alphabet:sub(index, index)] = shuffled[index] end
+    routing.substitution = substitution
+    return substitution
+end
+
+local function ghostResourceEvent(g, resource, action)
+    local eventName = resource .. ':action' .. action
+    g.routingSequence = (g.routingSequence or 1000) + 1
+    local payload = { value = g.routingSequence, action = action, note = 'bench' }
+    local substitution = BENCH.shared ~= 'off' and routingSubstitution() or nil
+    if measuring then count('c2s:resource') end
+    if substitution then
+        local tokenName = ('_WS:' .. eventName):gsub('.', substitution)
+        local signature = string.format('%d:%d', math.floor(nowMs), g.routingSequence):gsub('.', substitution)
+        triggerFromNet(tokenName, g.id, signature, payload)
+    else
+        triggerFromNet(eventName, g.id, payload)
+    end
+end
+
+local trafficAcc = { net = {}, localEvents = 0, broadcast = 0, natives = 0, convar = 0, http = 0 }
+local NATIVE_MIX = { 'SetEntityCoords', 'SetEntityCoords', 'SetEntityHealth', 'GiveWeaponToPed',
+    'CreateVehicle', 'CreateObject' }
+local function queueFor(name)
+    local rt = runtimes[name]
+    local q = rawget(rt.env, '__benchQueue')
+    if not q then q = {} rawset(rt.env, '__benchQueue', q) end
+    return q
+end
+driveResourceTraffic = function(dtMs)
+    if #benchResources == 0 then return end
+    local dt = dtMs / 1000
+    for _, id in ipairs(W.connected) do
+        local g = ghosts[id]
+        if g and g.admitted then
+            local acc = (trafficAcc.net[id] or 0) + BENCH.traffic.net * dt
+            while acc >= 1 do
+                acc = acc - 1
+                ghostResourceEvent(g, pick(benchResources), math.floor(trafficRandom() * 4) + 1)
+            end
+            trafficAcc.net[id] = acc
+        end
+    end
+    local function emit(kind, make)
+        trafficAcc[kind] = trafficAcc[kind] + BENCH.traffic[kind] * dt
+        while trafficAcc[kind] >= 1 do
+            trafficAcc[kind] = trafficAcc[kind] - 1
+            local q = queueFor(pick(benchResources))
+            q[#q + 1] = make()
+        end
+    end
+    emit('localEvents', function() return { kind = 'local', target = pick(benchResources), value = 1 } end)
+    emit('broadcast', function() return { kind = 'broadcast', value = 1 } end)
+    emit('natives', function()
+        local p = W.players[pick(W.connected)]
+        local native = pick(NATIVE_MIX)
+        return { kind = 'native', native = native, ped = p and p.ped.handle or 0,
+            x = (p and p.ped.x or 0) + 25, y = (p and p.ped.y or 0) + 25, z = GROUND_Z,
+            weapon = joaat('WEAPON_PISTOL'), model = joaat(native == 'CreateVehicle' and 'sultan' or 'prop_bench_01a') }
+    end)
+    emit('convar', function() return { kind = 'convar' } end)
+    emit('http', function() return { kind = 'http' } end)
+end
 end
 
 -- --------------------------------------------------------------------------------------------
@@ -1716,31 +2104,23 @@ end
 
 -- --------------------------------------------------------------------------------------------
 -- Load and run server.lua
-local lphRanges = { novirt = {}, jit = {} }
-local function lphRecord(kind)
-    return function(f, ...)
-        if type(f) == 'function' then
-            local info = realDebugLib.getinfo(f, 'S')
-            if info and info.short_src and info.short_src:find('server.lua') then
-                lphRanges[kind][#lphRanges[kind] + 1] = { info.linedefined, info.lastlinedefined }
-            end
-        end
-        return f, ...
-    end
+local function installLph(env)
+    env.LPH_OBFUSCATED = true
+    env.LPH_JIT = lphRecord('jit')
+    env.LPH_JIT_MAX = lphRecord('jit')
+    env.LPH_JIT_ULTRA = lphRecord('jit')
+    env.LPH_NO_VIRTUALIZE = lphRecord('novirt')
+    env.LPH_NO_UPVALUES = function(f) return (function(...) return f(...) end) end
+    env.LPH_CRASH = function() end
 end
-G.LPH_OBFUSCATED = true
-G.LPH_JIT = lphRecord('jit')
-G.LPH_JIT_MAX = lphRecord('jit')
-G.LPH_JIT_ULTRA = lphRecord('jit')
-G.LPH_NO_VIRTUALIZE = lphRecord('novirt')
-G.LPH_NO_UPVALUES = function(f) return (function(...) return f(...) end) end
-G.LPH_CRASH = function() end
+installLph(G)
 
 local serverChunk, err = load(serverSource, '@Wails/stuff/server/server.lua', 't', G)
 if not serverChunk then error(err) end
 
 local bootFrame = beginFrame('boot')
 local bootCo = coroutine.create(serverChunk)
+installHook(bootCo, 'boot', nil)
 local okBoot, bootErr = coroutine.resume(bootCo)
 endFrame(bootFrame)
 if not okBoot then
@@ -1752,6 +2132,79 @@ serverInternals = resolveServerInternals()
 triggerInternal('onResourceStart', 'Wails')
 triggerInternal('onServerResourceStart', 'Wails')
 
+-- --------------------------------------------------------------------------------------------
+-- Customer resource runtimes (--resources), started right after Wails like `ensure` lines below it.
+-- Each is a fresh environment from the pristine base library with its own Cfx scheduler, then
+-- shared.lua's managed block (unless BENCH.shared is 'off'), then the workload.
+local function bootResourceRuntimes()
+    local sharedSource = BENCH.shared ~= 'off' and assert(readFile(BENCH.sharedPath), 'cannot read ' .. tostring(BENCH.sharedPath)) or nil
+    local workloadSource = assert(readFile(BENCH.workloadPath), 'cannot read ' .. tostring(BENCH.workloadPath))
+    local resourceKnownNative = {}
+    for name in pairs(knownNative) do resourceKnownNative[name] = true end
+    for _, src in ipairs({ sharedSource or '', workloadSource }) do
+        for name in src:gmatch("'([A-Z][A-Za-z0-9_]+)'") do resourceKnownNative[name] = true end
+        for name in src:gmatch('"([A-Z][A-Za-z0-9_]+)"') do resourceKnownNative[name] = true end
+        for name in src:gmatch('([A-Z][A-Za-z0-9_]+)%(') do resourceKnownNative[name] = true end
+    end
+    for name in pairs(resourceKnownNative) do
+        if name:match('^LPH_') or name:match('^Wails') or name:match('^[A-Z_0-9]+$')
+            or name == 'Citizen' or name == 'GlobalState' or name == 'Entity' or name == 'Player'
+        then
+            resourceKnownNative[name] = nil
+        end
+    end
+    local function runChunk(chunk, label)
+        local co = coroutine.create(chunk)
+        installHook(co, label, nil)
+        local ok, e = coroutine.resume(co)
+        if not ok then
+            warn('RESOURCE BOOT ERROR (' .. label .. '): ' .. tostring(e) .. '\n' .. debug.traceback(co))
+            os.exit(2)
+        end
+    end
+    for _, name in ipairs(benchResources) do
+        local rt = { name = name, handles = {} }
+        runtimes[name] = rt
+        runtimeOrder[#runtimeOrder + 1] = rt
+        local env = {}
+        for k, v in pairs(BASE) do
+            if type(v) == 'table' then
+                local copy = {}
+                for n, f in pairs(v) do copy[n] = f end
+                env[k] = copy
+            else
+                env[k] = v
+            end
+        end
+        env._G = env
+        installValueTypes(env)
+        env.Citizen = buildCitizen(rt, resourceKnownNative)
+        env.debug = makeDebug()
+        env.os = makeOs()
+        env.print = wrapC(function(...)
+            local parts = table.pack(...)
+            for i = 1, parts.n do parts[i] = tostring(parts[i]) end
+            trace('[print:' .. name .. '] ' .. table.concat(parts, ' '))
+        end)
+        installLph(env)
+        env.__benchQueue = {}
+        rt.env = env
+        local prevRt = activeRuntime
+        activeRuntime = rt
+        loadSystem('natives_loader.lua', 'natives_loader.lua', env)()
+        loadSystem('deferred.lua', 'deferred.lua', env)()
+        loadSystem('scheduler.lua', 'scheduler.lua', env)()
+        if sharedSource then
+            runChunk(assert(load(sharedSource, '@@Wails/stuff/shared/shared.lua', 't', env)), '@res:boot')
+        end
+        runChunk(assert(load(workloadSource, '@@' .. name .. '/server/workload.lua', 't', env)), '@res:boot')
+        activeRuntime = prevRt
+        dispatchEvent('onResourceStart', { name, n = 1 }, '', nil, nil, false)
+        dispatchEvent('onServerResourceStart', { name, n = 1 }, '', nil, nil, false)
+    end
+end
+if BENCH.resources > 0 then bootResourceRuntimes() end
+
 -- main loop
 local FRAME_MS = 16
 local endAt = nowMs + SIM_SECONDS * 1000
@@ -1762,15 +2215,30 @@ local nextPlayerId = 1
 local nextConnectAt = nil
 local gateWasOpen = false
 local gateOpenedAt = nil
+local allAdmittedAt = nil
+local function allAdmitted()
+    if nextPlayerId <= PLAYER_COUNT then return false end
+    local n = 0
+    for _, g in pairs(ghosts) do if g.admitted then n = n + 1 end end
+    return n >= PLAYER_COUNT
+end
 while nowMs < endAt do
     nowMs = nowMs + FRAME_MS
     frameCount = frameCount + 1
     if not measuredFrom and nowMs >= warmupEnd then
         measuredFrom = nowMs
         measuring = true
+        PH.phase = 'steady'
+        PH.startedAt.steady = nowMs
         snapshot = {}
         for k, v in pairs(stats) do snapshot[k] = { self = v.self, resumes = v.resumes, natives = v.natives, host = v.host } end
     end
+    if PH.phase == 'join' and allAdmitted() then
+        PH.phase = 'settle'
+        allAdmittedAt = nowMs
+        PH.startedAt.settle = nowMs
+    end
+    if PH.phase == 'settle' or PH.phase == 'steady' then driveResourceTraffic(FRAME_MS) end
     updateWorld(FRAME_MS / 1000)
     local runnable = {}
     for _, t in ipairs(threads) do
@@ -1790,6 +2258,10 @@ while nowMs < endAt do
         gateWasOpen = true
         gateOpenedAt = nowMs
         nextConnectAt = nowMs + 500
+        if PH.phase == 'boot' then
+            PH.phase = 'join'
+            PH.startedAt.join = nowMs
+        end
         trace(('[harness] protection gate open at t=%.1fs'):format((nowMs - 1000000) / 1000))
     elseif gateWasOpen and open == false then
         gateWasOpen = false
@@ -1798,7 +2270,7 @@ while nowMs < endAt do
     if nextConnectAt and nowMs >= nextConnectAt and nextPlayerId <= PLAYER_COUNT then
         connectPlayer(nextPlayerId)
         nextPlayerId = nextPlayerId + 1
-        nextConnectAt = nowMs + 250
+        nextConnectAt = nowMs + BENCH.connectMs
     end
     if #pendingJoins > 0 then
         local joins = pendingJoins
@@ -1810,7 +2282,8 @@ while nowMs < endAt do
 end
 
 -- --------------------------------------------------------------------------------------------
--- report
+-- report (a function of its own: the main chunk is near Lua's 200-local limit)
+local function report()
 G.print = realPrint
 local admitted = 0
 for _, g in pairs(ghosts) do if g.admitted then admitted = admitted + 1 end end
@@ -1834,26 +2307,42 @@ for i, r in ipairs(rows) do
         print(string.format('%-46s %12.1f %10.2f %10.1f', r.label, r.self / 1000 / measuredSeconds, r.resumes / measuredSeconds, r.natives / measuredSeconds))
     end
 end
-local function lphClass(funcKey)
-    local file, line = funcKey:match('^(.-):(%-?%d+)$')
-    if not file or file ~= 'server.lua' then return 'host' end
-    line = tonumber(line)
-    for _, r in ipairs(lphRanges.novirt) do if line >= r[1] and line <= r[2] then return 'novirt' end end
-    for _, r in ipairs(lphRanges.jit) do if line >= r[1] and line <= r[2] then return 'jit' end end
-    return 'virt'
-end
+local lphClass = classOf
+local CLASSES = { 'virt', 'jit', 'novirt', 'host', 'shared-virt', 'shared-jit', 'shared-novirt', 'workload', 'harness' }
+local function zeroClasses() local t = {} for _, c in ipairs(CLASSES) do t[c] = 0 end return t end
 if HOOK_EVERY > 0 then
     local byThreadClass = {}
-    local classTotals = { virt = 0, jit = 0, novirt = 0, host = 0 }
+    local classTotals = zeroClasses()
+    local resourceThreadsWails = zeroClasses()
     for k, v in pairs(instrByFuncThread) do
         local thread, fn = k:match('^(.-) > (.*)$')
         local c = lphClass(fn)
         classTotals[c] = classTotals[c] + v
-        local t = byThreadClass[thread] or { virt = 0, jit = 0, novirt = 0, host = 0 }
+        local t = byThreadClass[thread] or zeroClasses()
         byThreadClass[thread] = t
         t[c] = t[c] + v
+        if thread:sub(1, 5) == '@res:' then resourceThreadsWails[c] = resourceThreadsWails[c] + v end
     end
+    -- virt/jit/novirt are server.lua's classes; shared.lua and the workload are reported apart.
     print(string.format('CLASS instr/s: virt=%.0f jit=%.0f novirt=%.0f host=%.0f', classTotals.virt / measuredSeconds, classTotals.jit / measuredSeconds, classTotals.novirt / measuredSeconds, classTotals.host / measuredSeconds))
+    if BENCH.resources > 0 then
+        print(string.format('RESOURCES %d shared=%s: shared-virt=%.0f shared-novirt=%.0f workload=%.0f instr/s; server.lua run from resource threads (exports): virt=%.0f jit=%.0f novirt=%.0f',
+            BENCH.resources, BENCH.shared, classTotals['shared-virt'] / measuredSeconds, classTotals['shared-novirt'] / measuredSeconds,
+            classTotals.workload / measuredSeconds, resourceThreadsWails.virt / measuredSeconds,
+            resourceThreadsWails.jit / measuredSeconds, resourceThreadsWails.novirt / measuredSeconds))
+        print(string.format('CROSS calls/s=%.1f; CreateThreadNow/s: Wails=%.1f resources=%.1f',
+            XR.total / measuredSeconds, XR.nowWails / measuredSeconds, XR.nowRes / measuredSeconds))
+        local cr = {}
+        for k, v in pairs(XR.byName) do cr[#cr + 1] = { k, v } end
+        table.sort(cr, function(a, b) return a[2] > b[2] end)
+        for i = 1, math.min(20, #cr) do print(string.format('  cross %-40s %10.1f/s', cr[i][1], cr[i][2] / measuredSeconds)) end
+        local sf = {}
+        for k, v in pairs(instrByFunc) do if lphClass(k):sub(1, 7) == 'shared-' then sf[#sf + 1] = { k, v } end end
+        table.sort(sf, function(a, b) return a[2] > b[2] end)
+        for i = 1, math.min(tonumber(os.getenv('BENCH_TOPS') or '25'), #sf) do
+            print(string.format('  shared fn %-36s %-14s %10.0f/s', sf[i][1], lphClass(sf[i][1]), sf[i][2] / measuredSeconds))
+        end
+    end
     local rowsC = {}
     for k, t in pairs(byThreadClass) do rowsC[#rowsC + 1] = { k, t } end
     table.sort(rowsC, function(a, b) return (a[2].virt + a[2].jit) > (b[2].virt + b[2].jit) end)
@@ -1861,6 +2350,31 @@ if HOOK_EVERY > 0 then
     for i, r in ipairs(rowsC) do
         if i > 40 then break end
         print(string.format('  %-44s %10.0f %10.0f %10.0f', r[1], r[2].virt / measuredSeconds, r[2].jit / measuredSeconds, r[2].novirt / measuredSeconds))
+    end
+    -- Phases. A join's cost is everything tagged to a joining player (its connect/join events, all
+    -- it sends before admission, the threads those start) divided by the players that joined.
+    local function classLine(t, div)
+        local parts = {}
+        for _, c in ipairs(CLASSES) do
+            if (t[c] or 0) > 0 then parts[#parts + 1] = string.format('%s=%.0f', c, (t[c] or 0) / div) end
+        end
+        return table.concat(parts, ' ')
+    end
+    local function phaseSeconds(name, nextName)
+        local from = PH.startedAt[name]
+        local to = PH.startedAt[nextName] or nowMs
+        return from and (to - from) / 1000 or 0
+    end
+    print(string.format('PHASE boot   %.1fs: %s', phaseSeconds('boot', 'join'), classLine(PH.instr.boot, 1)))
+    print(string.format('PHASE join   %.1fs (%d players, last admitted at +%.1fs): %s', phaseSeconds('join', 'settle'),
+        PLAYER_COUNT, allAdmittedAt and (allAdmittedAt - (PH.startedAt.join or allAdmittedAt)) / 1000 or -1,
+        classLine(PH.instr.join, 1)))
+    print(string.format('JOIN per player (tagged work, admission included): %s', classLine(PH.joinInstr, PLAYER_COUNT)))
+    local jf = {}
+    for k, v in pairs(PH.joinByFunc) do if lphClass(k) ~= 'harness' then jf[#jf + 1] = { k, v } end end
+    table.sort(jf, function(a, b) return a[2] > b[2] end)
+    for i = 1, math.min(tonumber(os.getenv('BENCH_TOPJ') or '25'), #jf) do
+        print(string.format('  join fn %-40s %-14s %10.0f/join', jf[i][1], lphClass(jf[i][1]), jf[i][2] / PLAYER_COUNT))
     end
     if os.getenv('BENCH_FCLASS') == '1' then
         local fr = {}
@@ -1899,11 +2413,11 @@ if os.getenv('BENCH_COUNTS') == '1' then
     local keys = {}
     for k in pairs(ghostCounts) do keys[#keys + 1] = k end
     table.sort(keys)
-    for _, k in ipairs(keys) do print('  count', k, ghostCounts[k]) end
+    for _, k in ipairs(keys) do print(string.format('  count %-40s %10.2f/s', k, ghostCounts[k] / measuredSeconds)) end
     local ik = {}
     for k in pairs(ingressCounts) do ik[#ik + 1] = k end
     table.sort(ik)
-    for _, k in ipairs(ik) do print('  ingress', k, ingressCounts[k]) end
+    for _, k in ipairs(ik) do print(string.format('  ingress %-38s %10.2f/s', k, ingressCounts[k] / measuredSeconds)) end
     local nk = {}
     for k, v in pairs(nativeCalls) do nk[#nk + 1] = { k, v } end
     table.sort(nk, function(a, b) return a[2] > b[2] end)
@@ -1921,3 +2435,5 @@ if admitted < PLAYER_COUNT then
     print(string.format('INVALID RUN: only %d of %d players were admitted', admitted, PLAYER_COUNT))
     os.exit(3)
 end
+end
+report()

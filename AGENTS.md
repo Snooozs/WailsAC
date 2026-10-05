@@ -3473,7 +3473,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    ergibt dieselbe Zahl, die CPU-Zeit schwankt um ~10 %. Jeder Ban, Kick, Tamper-Fund und jedes
    geschlossene Gate wird laut gemeldet und macht den Lauf ungültig (Exit ≠ 0). Grenzen (Kopf von
    `scripts/bench/server-runtime/harness.lua`): keine Kampf-/Entity-Events, keine Panel-Pushes nach dem
-   Boot, keine `shared.lua`-Instrumentierung anderer Resources, kein V8 (die echten `ingress.js`-Kosten
+   Boot, andere Resources und deren `shared.lua` nur mit `--resources` (siehe unten), kein V8 (die echten `ingress.js`-Kosten
    fehlen), Natives zählen als Host. `--profile none`, `--compare <rev>`, `--seconds` wie bei bench:client.
    Erste Runde gleichwertiger Abkürzungen damit (2026-10-04, je mit Differenztest gegen den alten Code in
    `test-server-hot-paths.mjs`): Bypass-Gruppenlisten als Sets (s. Bypass-Abschnitt), `bypassed()` prüft das
@@ -3487,7 +3487,25 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    hook from counting itself“ stellt der Hook den Zähler als letzte Anweisung neu (`HOOK_EVERY + 1`, eine
    Instruktion für das eigene `return`). Ältere Zahlen in dieser Datei und in Commit-Bodies (auch die oben)
    taugen nur noch als Verhältnis zweier Stände aus derselben Zeit, nicht als Absolutwert und nicht im
-   Vergleich mit neuen Läufen.
+   Vergleich mit neuen Läufen. Ein zweiter Zählfehler fiel am selben Tag auf: der Hook feuerte erstmals nach
+   festen `HOOK_EVERY` Instruktionen, jede Coroutine darunter (fast jeder Event-Handler, jeder
+   CreateThreadNow) fehlte ganz. Der erste Zählwert ist seitdem eine zufällige Phase 1..`HOOK_EVERY` aus
+   einem privaten LCG (erwartungstreu, reproduzierbar).
+
+   **bench:server mit Kundenresources und 2048 Spielern (Stand 2026-10-05).** `--players` geht bis 2048
+   (FiveMs Slot-Grenze; ab 65 Spielern 25 ms Join-Abstand statt 250 ms). `--total-resources` (Default 250,
+   die meisten Server laufen mit 200–300) ist die Zahl gestarteter Resources, `--resources N` lässt N davon
+   als eigene Runtime laufen (eigener Cfx-Scheduler, echter `shared.lua`-Server-Zweig, synthetische
+   ESX-Last aus `scripts/bench/server-runtime/workload.lua`), höchstens `--total-resources − 74`.
+   `--shared both` (Default mit `--resources`) misst mit und ohne `shared.lua` und druckt die Differenz:
+   das sind die Instrumentierungskosten, inklusive Cross-Runtime-Calls (msgpack) und zusätzlicher
+   CreateThreadNow, die als Host-Kosten in den Instruktionszahlen fehlen. Die Server-Last steuern
+   `BENCH_NET_RATE` (pro Spieler) und `BENCH_LOCAL/BROADCAST/NATIVE/CONVAR/HTTP_RATE` (pro Sekunde, für
+   2048 Spieler sinnvoll ×8 der Defaults). Jeder Lauf druckt zusätzlich Boot-Phase und Kosten pro Join
+   (alles, was ein Spieler bis zur Admission auslöst), `BENCH_TOPJ`/`BENCH_TOPS` begrenzen die
+   Funktionslisten. Ein 2048er-Lauf mit 200 Runtimes braucht ~9 min pro Modus. `npm run bench:ingress`
+   misst das echte `ingress.js` (Boot-Handshake, Join, C2S/S2C-Frames, Panel-Socket) und rechnet auf N
+   Spieler hoch; immer unter Node 22 laufen lassen (FXServer-Version, das Skript warnt sonst).
 
    **Gleichwertige Abkürzungen (Stand 2026-10-02, Owner-Freigabe nach Regel Nr. 2: „solange Detections und
    Selbstschutz nicht schlechter werden“).** Jede liefert exakt dasselbe Ergebnis und dieselben Reparaturen
