@@ -1235,57 +1235,81 @@ assert.deepEqual(provenanceResults[0].split(";"), [
   "threadInjected=CreateThread/injected",
 ], "provenance: own, aliased, tail-called, obfuscated and ox_lib calls pass; injected, laundered and forged frames are reported by kind");
 
-// Escrow: the installer marks an escrowed resource (`wails_shared_escrow '1'`) and its files are
-// ciphertext. Its frames are judged by chunk name only: the real escrowed code passes although
-// LoadResourceFile returns nothing usable, while injected and undeclared frames are still reported.
-// A ciphertext file without the marker (FXAP header or NUL bytes) is not judged against either.
-const escrowSource = [
-  "function Spawn() return CreateVehicle(1, 2, 3), 0 end",
-  "function SpawnLater() local v = CreateVehicle(1, 2, 3) return v end",
+// Escrow, measured on a live client and server (2026-10-05, test/escrow_probe): every frame of an
+// escrowed file reports source "=?", short_src "?", currentline -1 and real linedefined; a file the
+// resource marks escrow_ignore keeps its normal chunk name; LoadResourceFile on an escrowed file returns
+// ciphertext starting with FXAP. (A chunk Lua loads itself reports its real currentline, so the vector
+// cannot reproduce -1; nothing for an opaque frame reads the line.) In a resource the installer marked
+// (`wails_shared_escrow '1'`) a "=?" frame is attributed to the resource and judged by nothing else; in
+// an unmarked one it stays an unexplained chunk and counts as injected. Every other frame is judged as
+// before, readable files of an escrowed resource included.
+const escrowPlainFile = [
+  "function PlainHelper() return CreateVehicle(1, 2, 3), 0 end",
+  "function PlainIdle() return 0, 0 end",
 ].join("\n");
-const escrowResults = `${provenanceSetup("escrow_resource")}
+const escrowResults = (marked) => `${provenanceSetup("escrow_resource")}
   local plainMetadata = GetResourceMetadata
   function GetResourceMetadata(resource, key, index)
     if key == 'wails_shared_escrow' then
-      return resource == 'escrow_resource' and index == 0 and MARKED and '1' or nil
+      return resource == 'escrow_resource' and index == 0 and ${marked} and '1' or nil
     end
     return plainMetadata(resource, key, index)
   end
-  MARKED = ${"${MARKED}"}
-  FILES['escrow_resource/client/main.lua'] = CIPHERTEXT
+  BRIDGE = {}
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function(eventName, file, line)
+      BRIDGE[#BRIDGE + 1] = eventName .. '|' .. tostring(file) .. '|' .. tostring(line)
+      return true
+    end
+  end
+  FILES['escrow_resource/client/plain.lua'] = ${JSON.stringify(escrowPlainFile)}
+  FILES['escrow_resource/client/cipher.lua'] = 'FXAP' .. string.rep('\\255', 64)
   ${sharedLua}
   ${provenanceReady}
-  load(${JSON.stringify(escrowSource)}, '@@escrow_resource/client/main.lua')()
+  load(FILES['escrow_resource/client/plain.lua'], '@@escrow_resource/client/plain.lua')()
   local results = {
-    run('escrowed', 'Spawn()', '@@escrow_resource/client/main.lua'),
-    run('escrowedLater', '\\n\\n\\n\\n\\n\\n\\n\\n\\nSpawnLater()', '@@escrow_resource/client/main.lua'),
+    run('escrowedNative', 'CreateVehicle(1)', '=?'),
+    run('escrowedFunction', 'local function f() return CreateVehicle(1), 0 end f()', '=?'),
+    run('escrowedThread', 'CreateThread(function() end)', '=?'),
+    run('viaPlainHelper', 'PlainHelper()', '=?'),
+    run('plainJudged', string.rep('\\n', 40) .. 'CreateVehicle(1)', '@@escrow_resource/client/plain.lua'),
+    run('cipherFile', 'CreateVehicle(1)', '@@escrow_resource/client/cipher.lua'),
     run('injected', 'CreateVehicle(1)', '?['),
+    run('injectedViaHelper', 'PlainHelper()', '?['),
     run('undeclared', 'CreateVehicle(1)', '@@escrow_resource/evil.lua'),
+    run('serverEvent', "TriggerServerEvent('esx:ping')", '=?'),
   }
+  results[#results + 1] = 'bridge=' .. (BRIDGE[1] or 'none')
   return table.concat(results, ';')
 `;
-const escrowExpected = [
-  "escrowed=clean",
-  "escrowedLater=clean",
+assert.deepEqual(runLuaVector(escrowResults("true"), 1)[0].split(";"), [
+  "escrowedNative=clean",
+  "escrowedFunction=clean",
+  "escrowedThread=clean",
+  "viaPlainHelper=clean",
+  "plainJudged=CreateVehicle/forged-line",
+  "cipherFile=clean",
   "injected=CreateVehicle/injected",
+  "injectedViaHelper=CreateVehicle/injected",
   "undeclared=CreateVehicle/forged-file",
-];
-for (const [marked, ciphertext] of [
-  ["true", "'\\1\\2 garbled ciphertext line\\nanother'"],
-  ["false", "'FXAP' .. string.rep('\\255', 64)"],
-  ["false", "'opaque\\0bytes'"],
-]) {
-  const results = runLuaVector(escrowResults.replace("${MARKED}", marked).replace("CIPHERTEXT", ciphertext), 1);
-  assert.deepEqual(results[0].split(";"), escrowExpected,
-    `escrow (marked=${marked}): real escrowed frames pass unjudged, injected and undeclared ones are still reported`);
-}
-// Control: the same text-like ciphertext without the marker is judged, so the marker is what skips it.
-{
-  const results = runLuaVector(escrowResults.replace("${MARKED}", "false")
-    .replace("CIPHERTEXT", "'\\1\\2 garbled ciphertext line\\nanother'"), 1);
-  assert.notDeepEqual(results[0].split(";"), escrowExpected,
-    "without the escrow marker a readable-but-wrong file must still be judged");
-}
+  "serverEvent=clean",
+  "bridge=esx:ping|?escrow|1",
+], "escrow (marked): opaque frames pass and name the resource with a placeholder callsite; readable files are judged, injected and undeclared frames are reported");
+// Control: the identical frames in an UNMARKED resource are unexplained, so the marker is what
+// admits "=?" and nothing else does.
+assert.deepEqual(runLuaVector(escrowResults("false"), 1)[0].split(";"), [
+  "escrowedNative=CreateVehicle/injected",
+  "escrowedFunction=CreateVehicle/injected",
+  "escrowedThread=CreateThread/injected",
+  "viaPlainHelper=CreateVehicle/injected",
+  "plainJudged=CreateVehicle/forged-line",
+  "cipherFile=clean",
+  "injected=CreateVehicle/injected",
+  "injectedViaHelper=CreateVehicle/injected",
+  "undeclared=CreateVehicle/forged-file",
+  "serverEvent=TriggerServerEvent/nil",
+  "bridge=none",
+], "escrow (unmarked): a \"=?\" frame is an injected one and carries no caller");
 
 // The classification cache: every class answers the same on the first (uncached) and the second
 // (cached) call, and past the 512-name bound, after hundreds of injected chunk names, classification
@@ -4773,6 +4797,7 @@ const runtimeModeResults = runLuaVector(`
     isStartupInstalledEventName = function(name)
       return type(name) == 'string' and name:find(':setup', 1, true) ~= nil
     end,
+    isEscrowInstalledResource = function() return false end,
   }
   ${callsiteVerificationLua}
   ${destinationVerificationLua}
@@ -4804,6 +4829,51 @@ const runtimeModeResults = runLuaVector(`
 `, 7);
 assert.deepEqual(runtimeModeResults, [1, 0, 0, 1, 1, 0, 0],
   "runtime-mode aliases may preserve non-critical startup routes without relaxing RPC/critical routes");
+// Escrow on the server: the placeholder callsite shared.lua names for a frame with no file or line is
+// honoured for an origin resource whose live manifest carries the escrow marker, and for nothing else;
+// an escrowed handler is a verified destination (its handlers are ciphertext to the scanner).
+const escrowServerStart = serverLua.indexOf("WailsSessionSecurityPrivate.ESCROW_CALLSITE_FILE = ");
+const escrowServerEnd = serverLua.indexOf(
+  "function WailsSessionSecurityPrivate.normalizeInstalledSourcePath",
+  escrowServerStart,
+);
+assert.ok(escrowServerStart >= 0 && escrowServerEnd > escrowServerStart);
+const escrowServerLua = serverLua.slice(escrowServerStart, escrowServerEnd);
+const escrowServerResults = runLuaVector(`
+  local entry = function()
+    return { status = 'instrumented', exact = false, outgoing = {}, rpcOutgoing = {}, handlers = {} }
+  end
+  local markers = { escrow_one = '1' }
+  function trustedPcall(fn, ...) return pcall(fn, ...) end
+  function GetResourceMetadata(resource, key)
+    if key == 'wails_shared_escrow' then return markers[resource] end
+  end
+  WailsSessionSecurityPrivate = {
+    sharedInstallerResourceCatalog = { escrow_one = entry(), plain_one = entry() },
+    isInstalledIntegrationResource = function(name) return name == 'escrow_one' or name == 'plain_one' end,
+    isCriticalInstalledEventName = function(name) return name:find('money', 1, true) ~= nil end,
+    isStartupInstalledEventName = function() return false end,
+  }
+  ${escrowServerLua}
+  ${callsiteVerificationLua}
+  ${destinationVerificationLua}
+  local P = WailsSessionSecurityPrivate
+  local file = P.ESCROW_CALLSITE_FILE
+  local function flag(value) return value and 1 or 0 end
+  return flag(P.installedEventCallsiteVerified('escrow_one', 'lua', 'shop:buy', file, 1, nil)),
+    flag(P.installedEventCallsiteVerified('escrow_one', 'lua', 'money:withdraw', file, 1, nil)),
+    flag(P.installedEventCallsiteVerified('escrow_one', 'lua', 'framework:transport', file, 1, 'shop:get')),
+    flag(P.installedEventCallsiteVerified('plain_one', 'lua', 'shop:buy', file, 1, nil)),
+    flag(P.installedEventCallsiteVerified('unknown_one', 'lua', 'shop:buy', file, 1, nil)),
+    flag(P.installedEventCallsiteVerified('escrow_one', 'lua', 'shop:buy', 'client/main.lua', 3, nil)),
+    flag(P.installedEventDestinationVerified('escrow_one', 'lua', 'shop:buy', nil)),
+    flag(P.installedEventDestinationVerified('escrow_one', 'js', 'money:withdraw', 'shop:get')),
+    flag(P.installedEventDestinationVerified('plain_one', 'lua', 'shop:buy', nil)),
+    flag(P.isEscrowInstalledResource('escrow_one')), flag(P.isEscrowInstalledResource('plain_one')),
+    flag(P.isEscrowInstalledResource('unknown_one'))
+`, 12);
+assert.deepEqual(escrowServerResults, [1, 1, 1, 0, 0, 0, 1, 1, 0, 1, 0, 0],
+  "the escrow placeholder callsite and destination hold for an escrow-marked installed resource only");
 const installedEventConsumerStart = serverLua.indexOf("exports('ConsumeInstalledServerEvent'");
 const installedEventConsumerEnd = serverLua.indexOf(
   "-- Server-authoritative short-lived authorization",

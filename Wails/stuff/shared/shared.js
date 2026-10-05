@@ -248,6 +248,9 @@ function scanResourceSecurityInventory(nodeFs, nodePath, nodeCrypto, resource, r
       mysqlProvider = true;
     }
     hash.update(file.relative).update("\0").update(source).update("\0");
+    // Escrow ciphertext (FXAP header) has no readable call site. The resource is marked dynamic by
+    // the installer; its readable files (escrow_ignore) are scanned like any other.
+    if (sourceBytes.length >= 4 && sourceBytes.subarray(0, 4).toString("latin1") === "FXAP") continue;
     const runtime = file.relative.toLowerCase().endsWith(".lua") ? "lua" : "js";
     if (inClient) {
       const outgoingCallsites = countCallSites(source, outgoingAny);
@@ -975,7 +978,6 @@ async function runInstaller(input) {
         && (runtimePlan.serverLua || runtimePlan.serverJs) ? 1 : 0;
       const catalogScan = status === "instrumented" ? {
         ...scan,
-        ...(escrowed ? { outgoing: [], handlers: [], rpcOutgoing: [], rpcHandlers: [] } : {}),
         dynamicOutgoing: Math.min(4096, scan.dynamicOutgoing + incompleteOutgoing),
         dynamicHandlers: Math.min(4096, scan.dynamicHandlers + incompleteHandlers),
       }

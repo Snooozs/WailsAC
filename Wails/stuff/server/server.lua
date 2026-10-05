@@ -2702,6 +2702,19 @@ function WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingReso
     return true
 end
 
+-- An escrowed resource's frames carry no file and no line (debug.getinfo reports source "=?",
+-- currentline -1), so shared.lua names this placeholder instead. It is accepted for exactly one
+-- kind of origin: a live installed resource whose manifest the installer marked as escrowed. A
+-- client can claim the placeholder for any resource, but only an escrow-marked one honours it, and
+-- the intent still goes through the same bucket/payload policy as every other.
+WailsSessionSecurityPrivate.ESCROW_CALLSITE_FILE = '?escrow'
+
+function WailsSessionSecurityPrivate.isEscrowInstalledResource(invokingResource)
+    if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then return false end
+    local markerOk, marker = trustedPcall(GetResourceMetadata, invokingResource, 'wails_shared_escrow', 0)
+    return markerOk and marker == '1'
+end
+
 function WailsSessionSecurityPrivate.normalizeInstalledSourcePath(value)
     if type(value) ~= 'string' or #value < 1 or #value > 512 or value:find('[%z\r\n]')
         or value:find('../', 1, true)
@@ -2905,6 +2918,10 @@ function WailsSessionSecurityPrivate.installedEventCallsiteVerified(
 )
     local resource = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[originResource]
     if not resource or resource.status ~= 'instrumented' then return false end
+    -- An escrowed callsite cannot be inventoried; the origin resource itself is what is verified.
+    if sourceFile == WailsSessionSecurityPrivate.ESCROW_CALLSITE_FILE then
+        return WailsSessionSecurityPrivate.isEscrowInstalledResource(originResource)
+    end
     local eventKey = runtimeKind .. '\0' .. eventName .. '\0' .. sourceFile .. '\0' .. tostring(sourceLine)
     if rpcName then
         local rpcKey = runtimeKind .. '\0' .. rpcName .. '\0' .. sourceFile .. '\0' .. tostring(sourceLine)
@@ -2945,6 +2962,8 @@ function WailsSessionSecurityPrivate.installedEventDestinationVerified(
     local resource = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[invokingResource]
     if not resource or resource.status ~= 'instrumented' then return false end
     if resource.handlers[runtimeKind .. '\0' .. eventName] == true then return true end
+    -- The handlers of an escrowed resource are ciphertext to the scanner.
+    if WailsSessionSecurityPrivate.isEscrowInstalledResource(invokingResource) then return true end
     return resource.exact ~= true and rpcName == nil
         and not WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
         and WailsSessionSecurityPrivate.isStartupInstalledEventName(eventName)
@@ -3279,6 +3298,7 @@ function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent(src, invo
             )
             local rpcDestinationVerified = rpcName == nil
                 or WailsSessionSecurityPrivate.installedRpcDestinationVerified(rpcName, eventName)
+                or WailsSessionSecurityPrivate.isEscrowInstalledResource(invokingResource)
             if not intent.callsiteVerified or not destinationVerified or not rpcDestinationVerified then
                 WailsSessionSecurityPrivate.noteInstalledEventRejection(
                     src,

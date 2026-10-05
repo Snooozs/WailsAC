@@ -1,13 +1,15 @@
 # TODO
 
-- [ ] **Livetest Escrow-Instrumentierung (vor dem Release zwingend).** Echter FXServer mit 2–3 Escrow-Scripts:
-      (1) startet die Resource trotz der zusätzlichen Manifestzeilen (`wails_shared_integration '6'`,
-      `wails_shared_escrow '1'`, `client_script`/`server_script` auf `shared.lua`)? Wenn nein, Release stoppen.
-      (2) Events, Callbacks, Exports der Escrow-Scripts funktionieren; (3) Konsole frei von
-      `injected`-/`forged`-Funden unter `AntiCodeInjection`; (4) was liefert `LoadResourceFile` auf dem Client
-      für eine Escrow-Datei; (5) JS-Server-Handler einer Escrow-Resource nach dem 120-s-Kompatibilitätsfenster
-      (offene Owner-Entscheidung zu `installedEventCallsiteVerified` & Co., siehe AGENTS.md); (6) der erste
-      Boot startet den FXServer genau einmal neu.
+- [ ] **Livetest Escrow-Instrumentierung (vor dem Release zwingend).** Gemessen ist nur das Debug-Verhalten
+      (`test/escrow_probe`, ohne Wails). Offen auf einem echten FXServer mit 2–3 echten Escrow-Scripts plus
+      Wails (Dev-Build): (1) startet die Resource trotz der zusätzlichen Manifestzeilen
+      (`wails_shared_integration '6'`, `wails_shared_escrow '1'`, `client_script`/`server_script` auf
+      `shared.lua`)? Wenn nein, Release stoppen. (2) Liest `shared.lua` in der Escrow-Resource den Marker
+      (`GetResourceMetadata`), sodass `"=?"`-Frames als `opaque` gelten? (3) Events, Callbacks, Exports und
+      Server-Events der Escrow-Scripts funktionieren, Konsole frei von `injected`-/`forged`-Funden unter
+      `AntiCodeInjection`, `Dev-Log` ohne `no-managed-caller`/`unverified-callsite`; (4) JS-Server-Handler
+      einer Escrow-Resource nach dem 120-s-Kompatibilitätsfenster; (5) der erste Boot startet den FXServer genau
+      einmal neu; (6) Panel-Docs-Text zu Escrow („excluded on their own“) erst mit dem Release umschreiben.
 - [ ] **Admin-Sektion in der Panel-Konfiguration**, die nur für Admins sichtbar ist und dort
       `DevMode` und `AutoUpdate` schaltbar macht. Beide sind heute nicht über die Konfigurationsseite
       erreichbar: DEV ist eine serverseitige Konstante, die für eine Diagnose von Hand im Build

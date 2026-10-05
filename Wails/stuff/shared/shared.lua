@@ -1151,6 +1151,15 @@ else
         end
     end
 
+    -- Escrowed Lua reports every one of its frames as source "=?" (short_src "?", currentline -1,
+    -- real linedefined/lastlinedefined), measured on a live client and server 2026-10-05. Such a frame
+    -- names neither a file nor a line, so a resource the installer marked as escrowed (manifest key
+    -- wails_shared_escrow) is attributed to by that source alone. Assigned below, once the
+    -- provenance table exists; in an unmarked resource "=?" stays an unexplained chunk.
+    local ESCROW_SOURCE = '=?'
+    local ESCROW_CALLSITE_FILE = '?escrow'
+    local isEscrowResource
+
     local function managedCallerInfo()
         if originalType(originalDebugGetInfo) ~= 'function' then return false end
         local expectedPrefix = '@' .. currentResourceName .. '/'
@@ -1170,6 +1179,10 @@ else
                 and originalStringSub(sourceName, 1, 16) ~= '@@clientloader: '
             then
                 sourceName = originalStringSub(sourceName, 2)
+            end
+            -- No file and no line to hand over: the server verifies this caller by resource alone.
+            if sourceName == ESCROW_SOURCE and isEscrowResource() then
+                return { file = ESCROW_CALLSITE_FILE, line = 1, opaque = true }
             end
             if originalType(sourceName) == 'string'
                 and originalStringSub(sourceName, 1, #expectedPrefix) == expectedPrefix
@@ -1293,6 +1306,18 @@ else
         end
     end
 
+    -- The installer's marker, read once (manifest metadata does not change inside a running VM).
+    local escrowMarked = nil
+    isEscrowResource = function()
+        if escrowMarked ~= nil then return escrowMarked end
+        escrowMarked = false
+        if originalType(originalGetResourceMetadata) == 'function' then
+            local ok, marker = originalPcall(originalGetResourceMetadata, currentResourceName, 'wails_shared_escrow', 0)
+            escrowMarked = ok and marker == '1'
+        end
+        return escrowMarked
+    end
+
     function provenance.declared(relative)
         if provenance.ownExact[relative] then return true end
         for index = 1, #provenance.ownPatterns do
@@ -1347,6 +1372,8 @@ else
             if not provenance.loaderStubDeclared then return 'forged-file' end
             return 'wails', 'Wails', 'stuff/clientloader/clientloader.lua'
         end
+        -- An escrowed frame: attributed to this resource, with no file or line to check it against.
+        if source == ESCROW_SOURCE then return isEscrowResource() and 'opaque' or 'foreign' end
         if originalStringSub(lower, 1, 1) ~= '@' then return 'foreign' end
         local slash = originalStringFind(lower, '/', 2, true)
         if not slash then return 'foreign' end
@@ -1398,29 +1425,10 @@ else
         return class, resourceName, path
     end
 
-    -- Escrowed resources (installer marker) ship ciphertext: their lines and function headers are
-    -- not readable, so frames there are judged by chunk name only, never against file contents.
-    provenance.escrowed = {}
-    function provenance.opaqueResource(resourceName)
-        local cached = provenance.escrowed[resourceName]
-        if cached ~= nil then return cached end
-        local opaque = false
-        if originalType(originalGetResourceMetadata) == 'function' then
-            local ok, marker = originalPcall(originalGetResourceMetadata, resourceName, 'wails_shared_escrow', 0)
-            opaque = ok and marker == '1'
-        end
-        provenance.escrowed[resourceName] = opaque
-        return opaque
-    end
-
     function provenance.file(resourceName, path)
         local key = resourceName .. '\0' .. path
         local cached = provenance.files[key]
         if cached ~= nil then return cached or nil end
-        if provenance.opaqueResource(resourceName) then
-            provenance.files[key] = false
-            return nil
-        end
         local ok, text
         local module, context = provenance.match(path, '^\1([%w_]+)/(%a+)$')
         if module then
@@ -1428,8 +1436,9 @@ else
         else
             ok, text = originalPcall(provenance.loadResourceFile, resourceName, path)
         end
-        -- Same for a file that is not Lua text at all (escrow ciphertext without the marker, or a
-        -- precompiled chunk): not judged.
+        -- A file that is not Lua text at all (escrow ciphertext starts with FXAP, a precompiled chunk
+        -- has NUL bytes) cannot be checked against a line: not judged. The readable files of an
+        -- escrowed resource (escrow_ignore) are judged like any other file.
         if not ok or originalType(text) ~= 'string' or #text == 0 or #text > 8388608
             or originalStringSub(text, 1, 4) == 'FXAP' or originalStringFind(text, '\0', 1, true) ~= nil
         then
@@ -1528,14 +1537,17 @@ else
                     direct = { class = class, resourceName = resourceName, path = path,
                         line = provenance.toNumber(info.currentline) or -1 }
                 end
-                if class == 'own' or class == 'external' or class == 'loader' or class == 'wails' then
+                if class == 'own' or class == 'external' or class == 'loader' or class == 'wails'
+                    or class == 'opaque'
+                then
                     accounted = true
                 end
             end
         end
         if direct == nil then return 'injected' end
         if direct.class ~= 'own' and direct.class ~= 'external' and direct.class ~= 'loader'
-            and direct.class ~= 'wails' and not (allowRuntimeCaller and direct.class == 'runtime')
+            and direct.class ~= 'wails' and direct.class ~= 'opaque'
+            and not (allowRuntimeCaller and direct.class == 'runtime')
         then
             return 'injected'
         end

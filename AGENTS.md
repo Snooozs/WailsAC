@@ -2418,26 +2418,42 @@ deployed/getestet.
     bildet genau diesen Text nach (virtueller Pfad `\1<m>/<context>`) und prüft Zeilen/Funktionsköpfe
     dagegen; ein Modul ohne Text bleibt `forged-file`. Vorher meldete das Ersetzen von `rawset` durch
     `imports/table/shared.lua` jeden ox_lib-Client als `forged-file` (Kunden-Fehlban 2026-10-03).
-  - **Escrow-Resources (`.fxap`) werden instrumentiert, aber nur nach Chunk-Namen beurteilt (Stand
-    2026-10-05, Owner-Freigabe; nie auf einem FXServer gelaufen).** Der Installer übersprang sie bis dahin
-    komplett. Jetzt trägt ihr verwalteter Block zusätzlich `wails_shared_escrow '1'`
-    (`ESCROW_MARKER_KEY`, von `removeManagedManifestEntries` mit entfernt). Ihre Dateien sind Ciphertext:
-    `provenance.opaqueResource` liest den Marker (gecacht), `provenance.file` liefert dann `nil` (nicht
-    beurteilt), also entfallen `forged-line`, `forged-function` und `forged-callsite`. Dasselbe gilt ohne
-    Marker für jede Datei mit `FXAP`-Header oder NUL-Byte. Aktiv bleiben `injected` und `forged-file`
-    (Escrow-Fehler tragen normale `@res/datei.lua:zeile`-Chunk-Namen). Die Inventur ist leer und dynamisch
-    (nie „exact“), der Auto Clientloader lässt Escrow aus (er lädt Dateibytes per `load()`).
-    **Bewusster Tausch:** Code, der in eine Escrow-Resource injiziert wird und sich einen echten Chunk-Namen
-    dieser Resource gibt, wird nicht mehr über Zeilen/Funktionsköpfe entlarvt und kann dort Witnesses
-    (Teleport, Waffe, Heal, Model) erzeugen; vorher hatte Escrow gar keine Instrumentierung. **Offen:**
-    (1) ob FiveM eine Escrow-Resource startet, deren `fxmanifest.lua` zusätzliche Zeilen hat — wenn nicht,
-    bricht nach dem Release jedes Escrow-Script der Flotte gleichzeitig; (2) was `LoadResourceFile` auf dem
-    Client für eine Escrow-Datei liefert (der Marker deckt nil/Ciphertext/Klartext ab); (3) der erste Boot
-    schreibt die Escrow-Manifeste neu, also einmaliger FXServer-Neustart pro betroffenem Kundenserver;
-    (4) `server.lua`s `installedEventCallsiteVerified`/`installedEventDestinationVerified`/
-    `installedRpcDestinationVerified` kennen keine Escrow-Callsites (Lua-Handler nur Dev-Log-Zeilen,
-    JS-Server-Handler würden nach dem 120-s-Kompatibilitätsfenster abgelehnt) — Lockerung bewusst noch
-    nicht gebaut, Owner-Entscheidung ausstehend. Test: `test-shared-installer.mjs`.
+  - **Escrow-Resources (`.fxap`) werden instrumentiert und über einen Platzhalter-Callsite beurteilt (Stand
+    2026-10-05, Owner-Freigabe; nie auf einem FXServer mit Wails gelaufen, Debug-Werte gemessen).**
+    **Gemessen** (`test/escrow_probe`, Client und Server identisch): jeder Frame einer escrowten Datei meldet
+    `source="=?"`, `short_src="?"`, `currentline=-1`, aber echte `linedefined`/`lastlinedefined`; Fehlerposition
+    und Traceback tragen keine Datei und Zeile; `LoadResourceFile` einer escrowten Datei liefert Ciphertext mit
+    `FXAP`-Header, `fxmanifest.lua` und `escrow_ignore`-Dateien Klartext, und diese lesbaren Dateien behalten
+    ihren normalen Chunk-Namen samt Zeile (Issue citizenfx/fivem#1309 beschreibt dasselbe). Ein erster Entwurf
+    nahm normale `@res/datei.lua`-Namen an und hätte jeden Escrow-Frame als `injected` gemeldet; die
+    Test-Fixture hatte diese Annahme geteilt. **Heute:** der Installer schreibt in den Block zusätzlich
+    `wails_shared_escrow '1'` (`ESCROW_MARKER_KEY`, von `removeManagedManifestEntries` mit entfernt).
+    `shared.lua` liest den Marker einmal (`isEscrowResource`); nur in einer so markierten Resource klassifiziert
+    `classifyUncached` ein `"=?"`-Frame als `opaque` (Resource-Name, kein Pfad, kein Frame-Urteil, kein
+    Callsite-Urteil), in jeder anderen bleibt `"=?"` `foreign`, also `injected`. `provenance.check` nimmt
+    `opaque` als erklärten Frame und als direkten Aufrufer an. `managedCallerInfo` liefert für einen
+    `"=?"`-Frame `{file = '?escrow', line = 1, opaque = true}`; `server.lua` ehrt diesen Platzhalter
+    (`ESCROW_CALLSITE_FILE`) in `installedEventCallsiteVerified` ausschließlich für eine live installierte
+    Resource mit Escrow-Marker (`isEscrowInstalledResource`), `installedEventDestinationVerified` und die
+    RPC-Zielprüfung gelten für Handler einer solchen Resource als verifiziert (ihre Handler sind für den
+    Scanner Ciphertext); Bucket-/Payload-Policy (`allowInstalledEventPolicy`) bleibt unverändert. **Lesbare
+    Dateien einer Escrow-Resource werden wie jede andere beurteilt** (Zeile, Funktionskopf, Callsite);
+    `provenance.file` überspringt nur Dateien mit `FXAP`-Header oder NUL-Byte. Der Installer scannt lesbare
+    Dateien weiter und überspringt Ciphertext; die Inventur ist trotzdem dynamisch (nie „exact“), und der
+    Auto Clientloader lässt Escrow aus (er lädt Dateibytes per `load()`). **Bewusster Tausch:** in einer
+    Escrow-Resource ist Code, der sich den Chunk-Namen `"=?"` gibt, von Escrow-Code nicht zu unterscheiden
+    (kein Resource-Name, keine Zeile, keine Datei); er kann dort Witnesses erzeugen und Events über die
+    Resource senden. Vorher hatte Escrow gar keine Instrumentierung. Die Budgets der Witnesses und die
+    Server-Lanes bleiben die zweite Schicht. **Offen:** (1) ob FiveM eine Escrow-Resource startet, deren
+    `fxmanifest.lua` zusätzliche Zeilen hat, und ob Wails' `shared.lua` dort den Marker lesen kann — der Probe
+    lief ohne Wails; schlägt es fehl, bricht nach dem Release jedes Escrow-Script der Flotte gleichzeitig;
+    (2) der erste Boot schreibt die Escrow-Manifeste neu, also einmaliger FXServer-Neustart pro betroffenem
+    Kundenserver; (3) JS/C#-Escrow existiert laut Cfx nicht, `shared.js` wurde nicht angepasst; (4) der
+    Panel-Docs-Text („Escrow-protected resources are excluded on their own“, `app/docs/page.tsx`) stimmt dann
+    nicht mehr und wird erst mit dem Resource-Release umgeschrieben (Regel Nr. 4: Panel-Text nie vor der
+    Resource). Test: `test-shared-installer.mjs` (Client-Vektor mit echten `"=?"`-Frames inkl. markiert/
+    unmarkiert, Server-Vektor, Mutationen geprüft); fengari kann `currentline=-1` nicht nachbilden, kein
+    Frame liest bei `opaque` die Zeile.
   - **`provenance.classify` ist pro Chunk-Name gecacht** (höchstens 512 Namen, darüber wird gerechnet):
     das Ergebnis hängt nur vom Chunk-Namen und von Manifest-Daten ab, die genau einmal beim Laden
     gelesen werden. Wer künftig Klassifizierungs-Eingaben zur Laufzeit ändert, muss den Cache leeren.
