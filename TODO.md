@@ -1,5 +1,13 @@
 # TODO
 
+- [ ] **Livetest Escrow-Instrumentierung (vor dem Release zwingend).** Echter FXServer mit 2–3 Escrow-Scripts:
+      (1) startet die Resource trotz der zusätzlichen Manifestzeilen (`wails_shared_integration '6'`,
+      `wails_shared_escrow '1'`, `client_script`/`server_script` auf `shared.lua`)? Wenn nein, Release stoppen.
+      (2) Events, Callbacks, Exports der Escrow-Scripts funktionieren; (3) Konsole frei von
+      `injected`-/`forged`-Funden unter `AntiCodeInjection`; (4) was liefert `LoadResourceFile` auf dem Client
+      für eine Escrow-Datei; (5) JS-Server-Handler einer Escrow-Resource nach dem 120-s-Kompatibilitätsfenster
+      (offene Owner-Entscheidung zu `installedEventCallsiteVerified` & Co., siehe AGENTS.md); (6) der erste
+      Boot startet den FXServer genau einmal neu.
 - [ ] **Admin-Sektion in der Panel-Konfiguration**, die nur für Admins sichtbar ist und dort
       `DevMode` und `AutoUpdate` schaltbar macht. Beide sind heute nicht über die Konfigurationsseite
       erreichbar: DEV ist eine serverseitige Konstante, die für eine Diagnose von Hand im Build

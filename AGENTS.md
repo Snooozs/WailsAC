@@ -1467,8 +1467,10 @@ deployed/getestet.
   absichtlich kein Client-Request dafür.
 - Der authentifizierte Boot-Flow startet den Shared-Installer ausschließlich als isolierten
   Node-Worker. Er setzt in nicht ignorierten Lua-/JS-Resources einen verwalteten
-  Manifest-Block für `@Wails/stuff/shared/shared.lua` bzw. `shared.js`; `IgnoredScripts`,
-  `wails_ignore` und verschlüsselte `.fxap`-Resources werden respektiert. Änderungen sind atomar,
+  Manifest-Block für `@Wails/stuff/shared/shared.lua` bzw. `shared.js`; `IgnoredScripts` und
+  `wails_ignore` werden respektiert. Verschlüsselte `.fxap`-Resources werden seit 2026-10-05 ebenfalls
+  instrumentiert (Marker `wails_shared_escrow '1'`, siehe „Herkunftsprüfung über den ganzen Stack“).
+  Änderungen sind atomar,
   idempotent. Nach einem vollständig fehlerfreien Lauf mit tatsächlichen Manifeständerungen
   kündigt Wails den Neustart fünf Sekunden vorher an und beendet den FXServer-Child einmalig mit
   einem Fehlercode, damit der laufende txAdmin-Monitor ihn automatisch neu startet. Der
@@ -1890,7 +1892,7 @@ deployed/getestet.
     während `pairs()` den einzigen Treiber-Thread mit „invalid key to 'next'“ dauerhaft tötet (in fengari
     reproduziert). Vor dem Aufräumen Identitätsprüfung `P.pendingWeaponSuspicions[src] == pending`, damit
     ein während des Yields neu angelegter Eintrag (Reconnect) überlebt.
-  * **Grenzen.** Ein Loadout aus einer nicht instrumentierbaren Resource (escrow, ignoriert, dynamisch
+  * **Grenzen.** Ein Loadout aus einer nicht instrumentierbaren Resource (ignoriert, dynamisch
     geladen) bleibt nach der Gnadenfrist bannbar; Abhilfe sind Bypass-Gruppe oder
     `exports.Wails:AttributeWeapon`. Die übrigen Waffenpfade sind unberührt. Tests:
     `scripts/test-weapon-arbitration.mjs` fährt den ausgelieferten Server-Code in einer echten Lua-VM
@@ -2416,6 +2418,26 @@ deployed/getestet.
     bildet genau diesen Text nach (virtueller Pfad `\1<m>/<context>`) und prüft Zeilen/Funktionsköpfe
     dagegen; ein Modul ohne Text bleibt `forged-file`. Vorher meldete das Ersetzen von `rawset` durch
     `imports/table/shared.lua` jeden ox_lib-Client als `forged-file` (Kunden-Fehlban 2026-10-03).
+  - **Escrow-Resources (`.fxap`) werden instrumentiert, aber nur nach Chunk-Namen beurteilt (Stand
+    2026-10-05, Owner-Freigabe; nie auf einem FXServer gelaufen).** Der Installer übersprang sie bis dahin
+    komplett. Jetzt trägt ihr verwalteter Block zusätzlich `wails_shared_escrow '1'`
+    (`ESCROW_MARKER_KEY`, von `removeManagedManifestEntries` mit entfernt). Ihre Dateien sind Ciphertext:
+    `provenance.opaqueResource` liest den Marker (gecacht), `provenance.file` liefert dann `nil` (nicht
+    beurteilt), also entfallen `forged-line`, `forged-function` und `forged-callsite`. Dasselbe gilt ohne
+    Marker für jede Datei mit `FXAP`-Header oder NUL-Byte. Aktiv bleiben `injected` und `forged-file`
+    (Escrow-Fehler tragen normale `@res/datei.lua:zeile`-Chunk-Namen). Die Inventur ist leer und dynamisch
+    (nie „exact“), der Auto Clientloader lässt Escrow aus (er lädt Dateibytes per `load()`).
+    **Bewusster Tausch:** Code, der in eine Escrow-Resource injiziert wird und sich einen echten Chunk-Namen
+    dieser Resource gibt, wird nicht mehr über Zeilen/Funktionsköpfe entlarvt und kann dort Witnesses
+    (Teleport, Waffe, Heal, Model) erzeugen; vorher hatte Escrow gar keine Instrumentierung. **Offen:**
+    (1) ob FiveM eine Escrow-Resource startet, deren `fxmanifest.lua` zusätzliche Zeilen hat — wenn nicht,
+    bricht nach dem Release jedes Escrow-Script der Flotte gleichzeitig; (2) was `LoadResourceFile` auf dem
+    Client für eine Escrow-Datei liefert (der Marker deckt nil/Ciphertext/Klartext ab); (3) der erste Boot
+    schreibt die Escrow-Manifeste neu, also einmaliger FXServer-Neustart pro betroffenem Kundenserver;
+    (4) `server.lua`s `installedEventCallsiteVerified`/`installedEventDestinationVerified`/
+    `installedRpcDestinationVerified` kennen keine Escrow-Callsites (Lua-Handler nur Dev-Log-Zeilen,
+    JS-Server-Handler würden nach dem 120-s-Kompatibilitätsfenster abgelehnt) — Lockerung bewusst noch
+    nicht gebaut, Owner-Entscheidung ausstehend. Test: `test-shared-installer.mjs`.
   - **`provenance.classify` ist pro Chunk-Name gecacht** (höchstens 512 Namen, darüber wird gerechnet):
     das Ergebnis hängt nur vom Chunk-Namen und von Manifest-Daten ab, die genau einmal beim Laden
     gelesen werden. Wer künftig Klassifizierungs-Eingaben zur Laufzeit ändert, muss den Cache leeren.
@@ -2680,7 +2702,7 @@ deployed/getestet.
   eine vom Installer zugeordnete oder per `FreeCamWhitelist` freigegebene Script-Cam, 2000 ms nach
   jeder Kamera-Aktion einer instrumentierten Resource und 2000 ms nach jeder Script-Cam (Ease zurück).
   **Script-Cam ohne Urheber** zählt nur zusammen mit einer Signatur. Läuft irgendeine gestartete
-  Resource mit Client-Code ohne Marker `6` (Escrow, `IgnoredScripts`, C#; `monitor` zählt nicht, dort
+  Resource mit Client-Code ohne Marker `6` (`IgnoredScripts`, C#; `monitor` zählt nicht, dort
   sind txAdmins Kameras Noclip/Spectate und damit anders ausgenommen), urteilt nur Input und nur
   außerhalb der AntiFreeCam-Distanz (25/50 m), weil deren Kameras nie zugeordnet werden können.
   **Installer:** `CreateCam*`/`DestroyCam`/`DestroyAllCams`/`RenderScriptCams` sind jetzt in beiden
