@@ -391,6 +391,7 @@ local WailsSessionSecurityPrivate = {
     autoClientLoaderBootstraps = {},
     connectedAdmissionLicenses = {},
     connectedAdmissionNames = {},
+    liveStateIdentifierMemo = {}, -- [src] = last accepted extraIdentifiers triple, see sanitizeClientLiveState
     resourceCatalogBroadcastPending = false,
     antiBackdoorStopScheduled = false,
     trustedMysqlConvarReads = {},
@@ -9822,6 +9823,7 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.isolations[src] = nil
     transportWatch[src] = nil
     clientLiveState[src] = nil
+    WailsSessionSecurityPrivate.liveStateIdentifierMemo[src] = nil
     heartbeatKeyBatches[src] = nil
     heartbeatCounters[src] = nil
     heartbeatLastCounterAt[src] = nil
@@ -16832,7 +16834,7 @@ local function handleSecureEvidenceUpload(src, data)
 end
 secureMessageHandlers.evidence_upload = handleSecureEvidenceUpload
 
-local function sanitizeClientLiveState(data)
+local function sanitizeClientLiveState(data, src)
     if type(data) ~= 'table' then return nil end
     local state = {}
     if type(data.fps) == 'number' and data.fps == data.fps
@@ -16906,6 +16908,29 @@ local function sanitizeClientLiveState(data)
             state.skip.model = model
         end
     end
+    -- The client repeats the same three fingerprints in every frame (1/s). What follows is a pure
+    -- function of their (type, value) pairs, so when they equal the last triple this player had
+    -- accepted, the result is rebuilt from that triple instead of matched, de-duplicated, sorted
+    -- and concatenated again: same order, same tables, same signature.
+    local memo = src and WailsSessionSecurityPrivate.liveStateIdentifierMemo[src]
+    local given = data.extraIdentifiers
+    if memo and type(given) == 'table' and #given == 3 then
+        local c1, c2, c3 = given[1], given[2], given[3]
+        if type(c1) == 'table' and type(c2) == 'table' and type(c3) == 'table'
+            and c1.type == memo.inType[1] and c1.value == memo.inValue[1]
+            and c2.type == memo.inType[2] and c2.value == memo.inValue[2]
+            and c3.type == memo.inType[3] and c3.value == memo.inValue[3]
+        then
+            local sortedType, sortedValue = memo.sortedType, memo.sortedValue
+            state.extraIdentifiers = {
+                { type = sortedType[1], value = sortedValue[1] },
+                { type = sortedType[2], value = sortedValue[2] },
+                { type = sortedType[3], value = sortedValue[3] },
+            }
+            state.identifierSignature = memo.signature
+            return state
+        end
+    end
     if type(data.extraIdentifiers) == 'table' and #data.extraIdentifiers <= 3 then
         local identifiers = {}
         local seen = {}
@@ -16927,10 +16952,21 @@ local function sanitizeClientLiveState(data)
             identifiers[#identifiers + 1] = { type = identifierType, value = value }
         end
         if #identifiers == 3 then
+            local inType = { identifiers[1].type, identifiers[2].type, identifiers[3].type }
+            local inValue = { identifiers[1].value, identifiers[2].value, identifiers[3].value }
             table.sort(identifiers, function(a, b) return a.value < b.value end)
             state.extraIdentifiers = identifiers
             state.identifierSignature = identifiers[1].value .. '|' .. identifiers[2].value
                 .. '|' .. identifiers[3].value
+            if src then
+                WailsSessionSecurityPrivate.liveStateIdentifierMemo[src] = {
+                    inType = inType,
+                    inValue = inValue,
+                    sortedType = { identifiers[1].type, identifiers[2].type, identifiers[3].type },
+                    sortedValue = { identifiers[1].value, identifiers[2].value, identifiers[3].value },
+                    signature = state.identifierSignature,
+                }
+            end
         end
     end
     return state
@@ -16992,7 +17028,7 @@ local function handleSecureLiveState(src, data)
         return
     end
 
-    local state = sanitizeClientLiveState(data)
+    local state = sanitizeClientLiveState(data, src)
     if state then
         local previous = clientLiveState[src]
         local previousIdentifierSignature = previous and previous.identifierSignature or nil

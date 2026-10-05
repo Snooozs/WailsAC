@@ -27,7 +27,7 @@ const sceneHandler = between("    local function handleForeignSyncedSceneControl
 const fireHandler = between("    AddEventHandler('fireEvent'", "    AddEventHandler('ptFxEvent'", "fire handler");
 const damageBlock = between("        local lane = serverLaneState\n        local hitExists", "        local senderPedExists = ", "damage lanes");
 const claimPairing = between("        if previous then\n            state.previousSkip", "            state.previousHitAt = previous.hitAt\n        end", "skip claim pairing", true);
-const sanitizeLiveState = between("local function sanitizeClientLiveState(data)", "\n    return state\nend", "sanitizeClientLiveState", true);
+const sanitizeLiveState = between("local function sanitizeClientLiveState(data, src)", "\n    return state\nend", "sanitizeClientLiveState", true);
 const killBlock = between("        -- Kill Player (magic bullet)", "        if antiSuperPunchActive and fists then", "kill lane");
 const pedArrival = between("    -- Population arrives in waves whenever the world changes under a player", "    -- END released ped arrival window", "ped arrival window");
 const releasedPedHelpers = between("    local function entityRemainsAttributedToPlayer(entity, sender)", "    local function readAntiThrowVehicleSpeed(", "released ped helpers");

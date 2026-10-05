@@ -677,7 +677,7 @@ assert.match(ingressHandlers, /serverMatch \|\| clientMatchCount >= 2/);
 assert.match(ingressHandlers, /banIdentifierAlias\.upsert/);
 
 // The signature consumes exactly three fresh, validated, sorted string identifiers.
-const liveStateSource = server.slice(server.indexOf("local function sanitizeClientLiveState(data)"),
+const liveStateSource = server.slice(server.indexOf("local function sanitizeClientLiveState(data, src)"),
   server.indexOf("\n-- Client telemetry payload values are display-only"));
 const directSignature = "state.identifierSignature = identifiers[1].value .. '|' .. identifiers[2].value\n"
   + "                .. '|' .. identifiers[3].value";

@@ -9,6 +9,8 @@
 //      `now` without recomputing it.
 //   3. The vehicle telekinesis scan reads its limits once per scan and the distance since the last
 //      scan once per vehicle.
+//   4. sanitizeClientLiveState rebuilds a live_state's fingerprint triple from the last one the
+//      player had accepted when the frame repeats it, instead of matching and sorting it again.
 // The one assumption (1) relies on is pinned at the end: a group's lists are fresh copies made by
 // validateRuntimeSettings and nothing writes into them afterwards.
 import assert from "node:assert/strict";
@@ -284,6 +286,111 @@ const REFERENCE_TELEKINESIS_SCAN = String.raw`    function serverLaneState.scanV
     end
 `;
 
+const REFERENCE_SANITIZE_CLIENT_LIVE_STATE = String.raw`local function sanitizeClientLiveState(data)
+    if type(data) ~= 'table' then return nil end
+    local state = {}
+    if type(data.fps) == 'number' and data.fps == data.fps
+        and data.fps >= 1 and data.fps <= 1000
+    then
+        state.fps = math.floor(data.fps)
+    end
+    if type(data.speed) == 'number' and data.speed == data.speed and data.speed >= 0 and data.speed <= 1000 then
+        state.speed = data.speed
+    end
+    if type(data.weapon) == 'string' and #data.weapon > 0 and #data.weapon <= 64 then
+        state.weapon = data.weapon
+    end
+    if type(data.ammo) == 'number' and data.ammo == data.ammo and data.ammo >= 0 and data.ammo <= 100000 then
+        state.ammo = math.floor(data.ammo)
+    end
+    -- Raw GetEntityHealth range (0-200ish, 100 = dead baseline), left unnormalized here just like
+    -- weapon/ammo above; the telemetry-divergence comparison normalizes both sides together with
+    -- the same max(0, raw-100) rule readTrustedPlayerState already uses.
+    if type(data.health) == 'number' and data.health == data.health
+        and data.health >= 0 and data.health <= 1000
+    then
+        state.health = data.health
+    end
+    if type(data.position) == 'table' then
+        local px, py, pz = data.position.x, data.position.y, data.position.z
+        if type(px) == 'number' and type(py) == 'number' and type(pz) == 'number'
+            and px == px and py == py and pz == pz
+            and math.abs(px) <= 20000 and math.abs(py) <= 20000 and math.abs(pz) <= 20000
+        then
+            state.position = { x = px, y = py, z = pz }
+        end
+    end
+    if data.vehicle == false then
+        state.vehicle = false
+    elseif type(data.vehicle) == 'table' then
+        local vehicle = {}
+        if type(data.vehicle.model) == 'string' and #data.vehicle.model > 0 and #data.vehicle.model <= 64 then
+            vehicle.model = data.vehicle.model
+        end
+        if type(data.vehicle.speed) == 'number' and data.vehicle.speed == data.vehicle.speed and data.vehicle.speed >= 0 and data.vehicle.speed <= 1000 then
+            vehicle.speed = data.vehicle.speed
+        end
+        if type(data.vehicle.health) == 'number' and data.vehicle.health == data.vehicle.health and data.vehicle.health >= 0 and data.vehicle.health <= 100000 then
+            vehicle.health = math.floor(data.vehicle.health)
+        end
+        if next(vehicle) then state.vehicle = vehicle end
+    end
+    -- GetGameplayCamRot(2) in degrees, only for the camera anti-spoof comparison.
+    if type(data.camRot) == 'table' then
+        local cx, cz = data.camRot.x, data.camRot.z
+        if type(cx) == 'number' and type(cz) == 'number' and cx == cx and cz == cz
+            and math.abs(cx) <= 360 and math.abs(cz) <= 360
+        then
+            state.camRot = { x = cx, z = cz, scriptCam = data.camRot.scriptCam == true }
+        end
+    end
+    -- Skip conditions the client's gameplay lanes exempt on, only for AntiSkipStateSpoof.
+    if type(data.skip) == 'table' then
+        state.skip = {
+            cutscene = data.skip.cutscene == true,
+            playerSwitch = data.skip.playerSwitch == true,
+            spectator = data.skip.spectator == true,
+            dead = data.skip.dead == true,
+            inVehicle = data.skip.inVehicle == true,
+            swimming = data.skip.swimming == true,
+            attached = data.skip.attached == true,
+        }
+        local model = data.skip.model
+        if type(model) == 'number' and model >= 0 and model < 4294967296 and model == math.floor(model) then
+            state.skip.model = model
+        end
+    end
+    if type(data.extraIdentifiers) == 'table' and #data.extraIdentifiers <= 3 then
+        local identifiers = {}
+        local seen = {}
+        for index = 1, #data.extraIdentifiers do
+            local candidate = data.extraIdentifiers[index]
+            local value = type(candidate) == 'table' and candidate.value or nil
+            local identifierType = type(candidate) == 'table' and candidate.type or nil
+            local valid = type(value) == 'string'
+                and not seen[value]
+                and (
+                    (identifierType == 'HWID' and #value == 68 and value:match('^fid:[0-9a-f]+$'))
+                    or (identifierType == 'OTHER' and #value == 68 and value:match('^sid:[0-9a-f]+$'))
+                    or (identifierType == 'OTHER' and #value == 69 and value:match('^sid2:[0-9a-f]+$'))
+                )
+            if not valid then
+                return nil
+            end
+            seen[value] = true
+            identifiers[#identifiers + 1] = { type = identifierType, value = value }
+        end
+        if #identifiers == 3 then
+            table.sort(identifiers, function(a, b) return a.value < b.value end)
+            state.extraIdentifiers = identifiers
+            state.identifierSignature = identifiers[1].value .. '|' .. identifiers[2].value
+                .. '|' .. identifiers[3].value
+        end
+    end
+    return state
+end
+`;
+
 // ---- the shipped code ---------------------------------------------------------------------------
 const shippedBypassBlock = between(
   "WailsSessionSecurityPrivate.bypassListSets = {",
@@ -301,6 +408,7 @@ const timerHelpers = between(
   "function WailsSessionSecurityPrivate.timerDelta(later, earlier)",
   "function WailsSessionSecurityPrivate.timerReached(now, deadline)",
 );
+const shippedSanitize = between("local function sanitizeClientLiveState(data, src)", "-- Client telemetry payload values are display-only");
 const telekinesisHelpers = between("    function serverLaneState.recordExplosion(data)", "    function serverLaneState.scanVehicleTelekinesis(now)");
 const shippedScan = between(
   "    function serverLaneState.scanVehicleTelekinesis(now)",
@@ -784,6 +892,113 @@ return launches .. ':' .. drags
   console.log(`telekinesis scan: shipped == reference over 2500 scans (state, native calls, verdicts; ${result.split(":")[0]} launch / ${result.split(":")[1]} drag log lines)`);
 }
 
+// ---- 4. live_state extraIdentifiers memo -------------------------------------------------------
+// sanitizeClientLiveState rebuilds the fingerprint triple from the last one a player had accepted
+// when the frame repeats it. Shipped (with src) against the reference over frames that repeat,
+// reorder, retype, corrupt and swap triples between players, compared field by field.
+{
+  const harness = (mutation) => `
+local WailsSessionSecurityPrivate = { liveStateIdentifierMemo = {} }
+${RNG}
+local referenceSanitize, shippedSanitize
+do
+${REFERENCE_SANITIZE_CLIENT_LIVE_STATE}
+referenceSanitize = sanitizeClientLiveState
+end
+do
+${mutation ? mutation(shippedSanitize) : shippedSanitize}
+shippedSanitize = sanitizeClientLiveState
+end
+
+local function dump(value)
+    if type(value) ~= 'table' then return tostring(value) end
+    local keys = {}
+    for key in pairs(value) do keys[#keys + 1] = key end
+    table.sort(keys, function(a, b) return tostring(a) < tostring(b) end)
+    local parts = {}
+    for _, key in ipairs(keys) do parts[#parts + 1] = tostring(key) .. '=' .. dump(value[key]) end
+    return '{' .. table.concat(parts, ',') .. '}'
+end
+
+local function hex(n)
+    local digits = {}
+    for i = 1, n do local d = rand(16) digits[i] = ('0123456789abcdef'):sub(d, d) end
+    return table.concat(digits)
+end
+-- A pool of valid fingerprints per kind, plus near misses.
+local pool = {}
+for i = 1, 6 do
+    pool[#pool + 1] = { type = 'HWID', value = 'fid:' .. hex(64) }
+    pool[#pool + 1] = { type = 'OTHER', value = 'sid:' .. hex(64) }
+    pool[#pool + 1] = { type = 'OTHER', value = 'sid2:' .. hex(64) }
+end
+local function variant(entry)
+    local roll = rand(100)
+    if roll <= 85 then return { type = entry.type, value = entry.value } end
+    if roll <= 89 then return { type = entry.type == 'HWID' and 'OTHER' or 'HWID', value = entry.value } end
+    if roll <= 92 then return { type = entry.type, value = entry.value:sub(1, -2) .. 'g' } end
+    if roll <= 95 then return entry.value end
+    if roll <= 97 then return { value = entry.value } end
+    return { type = entry.type, value = entry.value:upper() }
+end
+
+local triples = {}
+for i = 1, 12 do triples[i] = { pick(pool), pick(pool), pick(pool) } end
+local last = {}
+local compared, memoHits, withIdentifiers = 0, 0, 0
+for step = 1, 12000 do
+    local src = rand(6)
+    local base
+    if last[src] and chance(0.8) then base = last[src] else base = pick(triples) last[src] = base end
+    local list = {}
+    local order = chance(0.85) and { 1, 2, 3 } or pick({ { 2, 1, 3 }, { 3, 2, 1 }, { 1, 3, 2 } })
+    for i = 1, 3 do list[i] = variant(base[order[i]]) end
+    if chance(0.04) then list[4] = variant(pick(pool)) end
+    if chance(0.03) then list[3] = nil end
+    local data = {
+        fps = chance(0.9) and rand(240) or 'x',
+        speed = rand(40) * 0.5,
+        health = chance(0.95) and rand(200) or 0 / 0,
+        position = chance(0.9) and { x = rand(4000) - 2000, y = rand(4000) - 2000, z = rand(100) } or { x = 1 },
+        vehicle = chance(0.3) and { model = 'adder', speed = rand(60), health = rand(1000) } or (chance(0.5) and false or nil),
+        camRot = chance(0.9) and { x = rand(180) - 90, z = rand(360) - 180, scriptCam = chance(0.1) } or nil,
+        skip = chance(0.9) and { dead = chance(0.05), inVehicle = chance(0.3), model = rand(4000000) } or nil,
+        extraIdentifiers = chance(0.97) and list or nil,
+    }
+    local before = WailsSessionSecurityPrivate.liveStateIdentifierMemo[src]
+    local a = dump(referenceSanitize(data))
+    local b = dump(shippedSanitize(data, src))
+    if a ~= b then
+        error(('step %d src %d differs:\\n  reference %s\\n  shipped   %s'):format(step, src, a, b))
+    end
+    compared = compared + 1
+    if before ~= nil and before == WailsSessionSecurityPrivate.liveStateIdentifierMemo[src] and b:find('identifierSignature=', 1, true) then
+        memoHits = memoHits + 1
+    end
+    if b:find('identifierSignature=', 1, true) then withIdentifiers = withIdentifiers + 1 end
+end
+return ('%d %d %d'):format(compared, memoHits, withIdentifiers)
+`;
+  const [compared, memoHits, withIdentifiers] = run("live_state memo", harness()).split(" ").map(Number);
+  assert.equal(compared, 12000);
+  assert.ok(memoHits > 2000, `the memo must actually be used (hits ${memoHits})`);
+  assert.ok(withIdentifiers > memoHits + 300, `the full path must still run too (${withIdentifiers} with identifiers, ${memoHits} from the memo)`);
+  // Mutations: a memo that checks too little must diverge.
+  const mutations = [
+    ["values only", (s) => s.replace("and c1.type == memo.inType[1] and c1.value == memo.inValue[1]", "and c1.value == memo.inValue[1]")],
+    ["order ignored", (s) => s.replace("and c2.type == memo.inType[2] and c2.value == memo.inValue[2]", "and true")
+      .replace("and c3.type == memo.inType[3] and c3.value == memo.inValue[3]", "and true")],
+    ["count ignored", (s) => s.replace("if memo and type(given) == 'table' and #given == 3 then", "if memo and type(given) == 'table' and #given >= 2 then")],
+    ["unsorted signature", (s) => s.replace("state.identifierSignature = memo.signature", "state.identifierSignature = memo.inValue[1] .. '|' .. memo.inValue[2] .. '|' .. memo.inValue[3]")],
+  ];
+  for (const [name, mutate] of mutations) {
+    const mutated = mutate(shippedSanitize);
+    assert.notEqual(mutated, shippedSanitize, `mutation anchor missing: ${name}`);
+    assert.throws(() => run(`live_state memo mutation ${name}`, harness(() => mutated)), /differs/, `mutation not caught: ${name}`);
+  }
+  console.log(`live_state identifiers: shipped == reference over ${compared} frames (${memoHits} from the memo, ${withIdentifiers} with a triple), ${mutations.length} mutations caught`);
+}
+
 // ---- pin: nothing writes into a bypass group's lists --------------------------------------------
 {
   assert.doesNotMatch(server, /\.(identifiers|detections|aceObjects)\[[^\]\n]*\]\s*=(?!=)/,
@@ -793,4 +1008,4 @@ return launches .. ':' .. drags
   assert.match(server, /lists\[listName\] = copied/, "validateRuntimeSettings must keep copying each list");
 }
 
-console.log("Server hot-path shortcuts: PASS (bypass group sets, bypass cache age, telekinesis scan locals)");
+console.log("Server hot-path shortcuts: PASS (bypass group sets, bypass cache age, telekinesis scan locals, live_state identifier memo)");
