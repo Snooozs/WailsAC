@@ -117,7 +117,7 @@ const REFERENCE_BYPASSED = String.raw`    local function bypassed(src, detection
         if cached ~= nil
             and cached.revision == revision
             and cached.connectionEpoch == connectionEpoch
-            and WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) <= 1000
+            and WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) <= BYPASS_SCOPE_CACHE_TTL_MS
         then
             local fastResult = cached.scopes[detectionType]
             if fastResult ~= nil then return fastResult end
@@ -127,7 +127,7 @@ const REFERENCE_BYPASSED = String.raw`    local function bypassed(src, detection
         src = validPlayer(numericSrc)
         if src == nil then return false end
         if not cached or cached.revision ~= revision or cached.connectionEpoch ~= connectionEpoch
-            or WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) > 1000
+            or WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) > BYPASS_SCOPE_CACHE_TTL_MS
         then
             cached = {
                 revision = revision,
@@ -290,6 +290,12 @@ const shippedBypassBlock = between(
   "function WailsSessionSecurityPrivate.resolveBoundPlayerTarget",
 );
 const shippedBypassed = between("    local function bypassed(src, detectionType, nowHint)", "    local function activeFor(");
+// The TTL is a deliberate behaviour choice (owner-approved 2026-10-05: 1s -> 5s), not a shortcut, so
+// the reference takes the shipped value instead of freezing it. The shortcuts must hold at any TTL.
+const bypassTtlMatch = server.match(/local BYPASS_SCOPE_CACHE_TTL_MS = (\d+)/);
+assert.ok(bypassTtlMatch, "bypassed() TTL constant must exist");
+const bypassTtlMs = Number(bypassTtlMatch[1]);
+assert.equal(bypassTtlMs, 5000, "bypass scope cache TTL is 5s (owner decision 2026-10-05)");
 const validPlayer = between("    local function validPlayer(src)", "    -- Scoped to the detection being enforced");
 const timerHelpers = between(
   "function WailsSessionSecurityPrivate.timerDelta(later, earlier)",
@@ -457,6 +463,7 @@ return calls .. ':' .. trues
 {
   const instance = (source) => `(function()
     local bypassScopeCache = {}
+    local BYPASS_SCOPE_CACHE_TTL_MS = ${bypassTtlMs}
     local WailsSessionSecurityPrivate = setmetatable({
         hasGameplayBypass = function(src, detectionType)
             log[#log + 1] = tostring(src) .. ':' .. tostring(detectionType)
@@ -503,7 +510,7 @@ for step = 1, 15000 do
     if r <= 40 then
         -- same tick: nothing moves
     elseif r <= 75 then clock = clock + 250
-    elseif r <= 85 then clock = clock + pick({ 1, 999, 1000, 1001, 750 })
+    elseif r <= 85 then clock = clock + pick({ 1, 999, 1000, 1001, 750, 4999, 5000, 5001 })
     elseif r <= 90 then clock = clock + pick({ 5000, 100000, -40, -2000 })
     elseif r <= 93 then sharedP.gameplayBypassPolicyGeneration = sharedP.gameplayBypassPolicyGeneration + 1
     elseif r <= 96 then

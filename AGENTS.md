@@ -3051,8 +3051,14 @@ Fünf Eigenschaften sind im Laufzeit-Vektor festgehalten und dürfen nicht aufge
    Benachrichtigung stellen. Ein halb ausgefülltes Formular darf niemanden freistellen.
 5. **Eine kaputte Gruppe reißt die übrigen nicht mit.**
 
+**Bypass-Cache der Gameplay-Lanes: 5 s (Owner-Entscheidung 2026-10-05, vorher 1 s).** `bypassed()` in der
+Legacy-Suite merkt sich die Antwort pro Spieler und Scope höchstens `BYPASS_SCOPE_CACHE_TTL_MS`. Eine
+Policy-Änderung (`gameplayBypassPolicyGeneration`, also jede Bypass-Gruppe aus dem Panel) und ein Reconnect
+(Connection-Epoch) verwerfen den Eintrag sofort; die 5 s betreffen nur ACE-Objekte einer Gruppe, deren
+Mitgliedschaft sich zur Laufzeit über `server.cfg`/txAdmin ändert.
+
 **Gruppenlisten werden nie in place geändert (Stand 2026-10-04).** `hasGameplayBypass` läuft über den
-Bypass-Cache der Gameplay-Lanes für jeden Scope jedes Spielers einmal pro Sekunde neu und vergleicht
+Bypass-Cache der Gameplay-Lanes für jeden Scope jedes Spielers alle 5 s neu und vergleicht
 `identifiers`/`detections` deshalb über Sets, die einmal pro Liste gebaut und an der Listen-Tabelle
 (weak key) gemerkt werden (`bypassListSet`). Das ist nur exakt, weil `validateRuntimeSettings` jede Liste
 frisch kopiert und danach niemand hineinschreibt; `test-server-hot-paths.mjs` pinnt das. Wer eine Gruppe

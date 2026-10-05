@@ -1505,7 +1505,7 @@ assert.match(
 );
 assert.match(
   legacyDetectionSuite,
-  /local bypassScopeCache = \{\}[\s\S]*local revision = WailsSessionSecurityPrivate\.gameplayBypassPolicyGeneration[\s\S]*local fresh = cached ~= nil\s+and cached\.revision == revision\s+and cached\.connectionEpoch == connectionEpoch\s+and \(cached\.freshAt == now\s+or WailsSessionSecurityPrivate\.timerElapsed\(now, cached\.checkedAt\) <= 1000\)[\s\S]*if not fresh then\s+cached = \{/,
+  /local bypassScopeCache = \{\}[\s\S]*local revision = WailsSessionSecurityPrivate\.gameplayBypassPolicyGeneration[\s\S]*local fresh = cached ~= nil\s+and cached\.revision == revision\s+and cached\.connectionEpoch == connectionEpoch\s+and \(cached\.freshAt == now\s+or WailsSessionSecurityPrivate\.timerElapsed\(now, cached\.checkedAt\) <= BYPASS_SCOPE_CACHE_TTL_MS\)[\s\S]*if not fresh then\s+cached = \{/,
   "hot detection paths must not resolve identifiers and bypass groups again on every event",
 );
 assert.match(
@@ -1520,7 +1520,11 @@ const bypassedFunction = blockBetween(
 );
 const bypassCacheVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(bypassCacheVm);
+// Owner decision 2026-10-05: 5s. Policy revision and connection epoch still invalidate at once;
+// the TTL only bounds how late a runtime ACE-object change is noticed.
+assert.match(legacyDetectionSuite, /local BYPASS_SCOPE_CACHE_TTL_MS = 5000\n/);
 const bypassCacheVector = `
+  local BYPASS_SCOPE_CACHE_TTL_MS = 5000
   local now = 100
   local currentBypass = false
   local bypassResolutions = 0
@@ -1550,6 +1554,19 @@ const bypassCacheVector = `
   WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration = 1
   assert(bypassed(7, "NoClip"))
   assert(bypassResolutions == 2)
+  -- Age: still cached at exactly the TTL, re-resolved one millisecond later.
+  currentBypass = false
+  now = 100 + 5000
+  assert(bypassed(7, "NoClip"))
+  assert(bypassResolutions == 2)
+  now = 100 + 5001
+  assert(not bypassed(7, "NoClip"))
+  assert(bypassResolutions == 3)
+  -- A reconnect (new epoch) never inherits the old answer, whatever its age.
+  currentBypass = true
+  WailsSessionSecurityPrivate.connectionEpochs[7] = 2
+  assert(bypassed(7, "NoClip"))
+  assert(bypassResolutions == 4)
   return true
 `;
 assert.equal(lauxlib.luaL_loadstring(bypassCacheVm, to_luastring(bypassCacheVector)), lua.LUA_OK);

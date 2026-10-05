@@ -18505,6 +18505,7 @@ end)
     local dropSnapshots = {}
     local soundDedup = {}
     local bypassScopeCache = {}
+    local BYPASS_SCOPE_CACHE_TTL_MS = 5000
     local observedConfigRevision = WailsSessionSecurityPrivate.detectionConfigRevision
 
     local projectileExplosionTypes = {
@@ -18591,9 +18592,11 @@ end)
 
     -- Scoped to the detection being enforced, so a group exempted from NoClip alone does not
     -- also silence Teleport or SpeedHack coming out of this same lane. Entity/movement hot paths
-    -- ask about several scopes per player, so cache each answer for at most one second. Policy
-    -- revision and connection-epoch changes invalidate it immediately; the short TTL preserves
-    -- live ACE changes without repeating identifier/group scans for every network event.
+    -- ask about several scopes per player, so cache each answer for at most
+    -- BYPASS_SCOPE_CACHE_TTL_MS. Policy revision and connection-epoch changes invalidate it
+    -- immediately, so a bypass group edited in the panel still applies on the next heartbeat. The
+    -- TTL only bounds how late a change in the player's ACE-object membership (a group with
+    -- aceObjects, changed at runtime through server.cfg/txAdmin) is noticed: up to five seconds.
     -- `nowHint` lets a caller that already holds a GetGameTimer reading for this tick pass it in
     -- instead of making this function take another one. It is only ever a timer value; nothing about
     -- the bypass decision itself can be influenced through it, and an absent or malformed hint
@@ -18623,7 +18626,7 @@ end)
             and cached.revision == revision
             and cached.connectionEpoch == connectionEpoch
             and (cached.freshAt == now
-                or WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) <= 1000)
+                or WailsSessionSecurityPrivate.timerElapsed(now, cached.checkedAt) <= BYPASS_SCOPE_CACHE_TTL_MS)
         if fresh then
             cached.freshAt = now
             local fastResult = cached.scopes[detectionType]
