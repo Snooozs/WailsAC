@@ -978,6 +978,8 @@ function WailsSessionSecurityPrivate.validBrowserGeneration(value)
             and value:match('^[0-9a-f]+$') ~= nil)
 end
 WailsSessionSecurityPrivate.detectionFingerprintKeyPlans = setmetatable({}, { __mode = 'k' })
+-- [heartbeat key batch table] = { json, firstKey }: the batch JSON that batch was last checked against (sendClientInit).
+WailsSessionSecurityPrivate.heartbeatKeyBatchMemo = setmetatable({}, { __mode = 'k' })
 WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
     if type(config) ~= 'table' or type(legacyPolicy) ~= 'table' then return nil end
     local hash1, hash2 = 104729, 130363
@@ -9123,7 +9125,18 @@ local function sendClientInit(src, rotateToken)
     transportState.transportSessionEpoch = transportSessionEpoch
 
     local heartbeatKeyBatchJson = ingress():wailsHeartbeatKeyBatch(src)
-    local decodedKeys = decodeHeartbeatKeyBatchJson(heartbeatKeyBatchJson)
+    -- Every join runs this twice (playerJoining and the client's wails:requestInit) and ingress.js
+    -- hands back the identical batch JSON both times. Decoding is a pure function of that text, so
+    -- when it equals the text the current batch was last checked against, the decode result is
+    -- known; and with a batch already in place only its first key is read below.
+    local currentBatch = heartbeatKeyBatches[src]
+    local batchMemo = currentBatch and WailsSessionSecurityPrivate.heartbeatKeyBatchMemo[currentBatch]
+    local decodedKeys
+    if batchMemo and batchMemo.json == heartbeatKeyBatchJson then
+        decodedKeys = batchMemo.firstKey
+    else
+        decodedKeys = decodeHeartbeatKeyBatchJson(heartbeatKeyBatchJson)
+    end
     if decodedKeys then
         -- Only reset the replay counter/batch when the batch actually changed (compared by its
         -- first key). wails:init legitimately fires more than once per connection for the SAME
@@ -9156,6 +9169,12 @@ local function sendClientInit(src, rotateToken)
             }
             heartbeatCounters[src] = 0
             heartbeatLastCounterAt[src] = nil
+        end
+        if decodedKeys ~= (batchMemo and batchMemo.firstKey) then
+            WailsSessionSecurityPrivate.heartbeatKeyBatchMemo[heartbeatKeyBatches[src]] = {
+                json = heartbeatKeyBatchJson,
+                firstKey = { decodedKeys[1] },
+            }
         end
         -- heartbeatLastSeenAt is deliberately NOT seeded here. It must only ever be set by a real
         -- accepted heartbeat (see the event handler below) - seeding it at connect time was exactly

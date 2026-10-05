@@ -11,6 +11,8 @@
 //      scan once per vehicle.
 //   4. sanitizeClientLiveState rebuilds a live_state's fingerprint triple from the last one the
 //      player had accepted when the frame repeats it, instead of matching and sorting it again.
+//   5. sendClientInit skips decoding the heartbeat key batch when its JSON equals the text the
+//      current batch was last checked against (the second fire of every join).
 // The one assumption (1) relies on is pinned at the end: a group's lists are fresh copies made by
 // validateRuntimeSettings and nothing writes into them afterwards.
 import assert from "node:assert/strict";
@@ -391,6 +393,61 @@ const REFERENCE_SANITIZE_CLIENT_LIVE_STATE = String.raw`local function sanitizeC
 end
 `;
 
+const REFERENCE_INIT_KEY_BATCH = String.raw`    local heartbeatKeyBatchJson = ingress():wailsHeartbeatKeyBatch(src)
+    local decodedKeys = decodeHeartbeatKeyBatchJson(heartbeatKeyBatchJson)
+    if decodedKeys then
+        -- Only reset the replay counter/batch when the batch actually changed (compared by its
+        -- first key). wails:init legitimately fires more than once per connection for the SAME
+        -- batch: playerJoining AND the client's own wails:requestInit both fire on every normal
+        -- join, not just a resource restart (see wails:requestInit's own comment further below),
+        -- and wailsHeartbeatKeyBatch returns the same batch both times unless the session was
+        -- actually destroyed (rotateToken branch above). Resetting on every fire raced against the
+        -- already-running heartbeat thread: a heartbeat accepted between the two same-batch
+        -- wails:init sends got rejected as "replay" the moment the second reset landed after it,
+        -- since the client also restarts its own counter at 0. The server-driven refill below is
+        -- append-only and never resets this batch mid-session.
+        local existing = heartbeatKeyBatches[src]
+        if existing and existing.fingerprint ~= decodedKeys[1] then
+            -- A key domain may never change underneath an already-issued session token. Carrying
+            -- Ready/pulse/report state across that boundary creates a mixed cryptographic session;
+            -- reconnect is the only atomic reset across Lua and the Node transport runtime.
+            heartbeatContainment.isolate(src)
+            local state = transportWatch[src]
+            if state then state.banning = true end
+            ingress():wailsTransportDestroySession(src)
+            DropPlayer(src, '[WailsAC]\nClient protection session changed.\nPlease reconnect.')
+            return
+        end
+        if not existing then
+            heartbeatKeyBatches[src] = {
+                keys = decodedKeys,
+                startCounter = 0,
+                fingerprint = decodedKeys[1],
+                issuedAt = GetGameTimer(),
+            }
+            heartbeatCounters[src] = 0
+            heartbeatLastCounterAt[src] = nil
+        end
+        -- heartbeatLastSeenAt is deliberately NOT seeded here. It must only ever be set by a real
+        -- accepted heartbeat (see the event handler below) - seeding it at connect time was exactly
+        -- the bug that caused false bans on join: sendClientInit fires long before a client on a
+        -- content-heavy server has necessarily finished streaming in, and the periodic miss-check
+        -- had no way to tell "hasn't sent one yet" apart from "stopped sending". The player instead
+        -- stays isolated (transportWatch[src].spawnIsolation/heartbeatDeadline, see
+        -- newTransportWatchState/markSpawnedIfMoved above) until their first real heartbeat lands.
+    else
+        heartbeatKeyBatches[src] = nil
+        heartbeatCounters[src] = nil
+        heartbeatLastCounterAt[src] = nil
+        logDev('failed to obtain client heartbeat key batch for ' .. tostring(src))
+        ingress():wailsTransportDestroySession(src)
+        local state = transportWatch[src]
+        if state then state.banning = true end
+        DropPlayer(src, '[WailsAC] Heartbeat key initialization failed. Please reconnect shortly.')
+        return
+    end
+`;
+
 // ---- the shipped code ---------------------------------------------------------------------------
 const shippedBypassBlock = between(
   "WailsSessionSecurityPrivate.bypassListSets = {",
@@ -409,6 +466,8 @@ const timerHelpers = between(
   "function WailsSessionSecurityPrivate.timerReached(now, deadline)",
 );
 const shippedSanitize = between("local function sanitizeClientLiveState(data, src)", "-- Client telemetry payload values are display-only");
+const shippedInitKeyBatch = between("    local heartbeatKeyBatchJson = ingress():wailsHeartbeatKeyBatch(src)\n", "\n    TriggerClientEvent(\n        'wails:init',");
+const keyBatchDecoders = between("local hexToBytesServer = (function()", "local function decodeTransportSessionIdentity");
 const telekinesisHelpers = between("    function serverLaneState.recordExplosion(data)", "    function serverLaneState.scanVehicleTelekinesis(now)");
 const shippedScan = between(
   "    function serverLaneState.scanVehicleTelekinesis(now)",
@@ -439,6 +498,13 @@ function run(label, source) {
   } finally {
     lua.lua_close(L);
   }
+}
+
+/** A Lua long-bracket string literal of text, with a level no line in it can close. */
+function luaLong(text) {
+  let level = 1;
+  while (text.includes(`]${"=".repeat(level)}]`)) level++;
+  return `[${"=".repeat(level)}[\n${text}]${"=".repeat(level)}]`;
 }
 
 const RNG = `
@@ -999,6 +1065,159 @@ return ('%d %d %d'):format(compared, memoHits, withIdentifiers)
   console.log(`live_state identifiers: shipped == reference over ${compared} frames (${memoHits} from the memo, ${withIdentifiers} with a triple), ${mutations.length} mutations caught`);
 }
 
+// ---- 5. heartbeat key batch memo in sendClientInit ---------------------------------------------
+// The second sendClientInit of a join gets the same batch JSON as the first; the shipped block skips
+// the decode when the text equals the one the current batch was last checked against. Shipped and
+// reference run the same sequence of batches, rotations, refills and broken JSON per player and must
+// make the same calls and leave the same batch state behind.
+{
+  const harness = (mutation) => `
+local LPH_NO_VIRTUALIZE = function(...) return ... end
+${RNG}
+-- json.decode for what ingress.js sends: an array of strings, or garbage that must fail.
+local json = {}
+function json.decode(text)
+    if type(text) ~= 'string' or text:sub(1, 1) ~= '[' or text:sub(-1) ~= ']' then error('bad json') end
+    local out, body = {}, text:sub(2, -2)
+    if body == '' then return out end
+    for item in (body .. ','):gmatch('(.-),') do
+        local value = item:match('^"([^"]*)"$')
+        if not value then
+            if item == '7' then value = 7 else error('bad item') end
+        end
+        out[#out + 1] = value
+    end
+    return out
+end
+${keyBatchDecoders}
+
+local function instance(block)
+    local calls = {}
+    local clock = 1000
+    local heartbeatKeyBatches, heartbeatCounters, heartbeatLastCounterAt, transportWatch = {}, {}, {}, {}
+    local batchJsonFor = {}
+    local WailsSessionSecurityPrivate = { heartbeatKeyBatchMemo = {} }
+    local heartbeatContainment = { isolate = function(src) calls[#calls + 1] = 'isolate ' .. src end }
+    local function ingress()
+        return {
+            wailsHeartbeatKeyBatch = function(_, src) return batchJsonFor[src] end,
+            wailsTransportDestroySession = function(_, src) calls[#calls + 1] = 'destroy ' .. src end,
+        }
+    end
+    local function GetGameTimer() clock = clock + 7 return clock end
+    local function DropPlayer(src, reason) calls[#calls + 1] = 'drop ' .. src .. ' ' .. reason end
+    local function logDev(text) calls[#calls + 1] = 'log ' .. text end
+    local env = setmetatable({
+        heartbeatKeyBatches = heartbeatKeyBatches, heartbeatCounters = heartbeatCounters,
+        heartbeatLastCounterAt = heartbeatLastCounterAt, transportWatch = transportWatch,
+        WailsSessionSecurityPrivate = WailsSessionSecurityPrivate, heartbeatContainment = heartbeatContainment,
+        ingress = ingress, GetGameTimer = GetGameTimer, DropPlayer = DropPlayer, logDev = logDev,
+        decodeHeartbeatKeyBatchJson = decodeHeartbeatKeyBatchJson, tostring = tostring,
+    }, { __index = _G })
+    local step = assert(load('local src = ...\\n' .. block .. '\\nreturn "sent"', 'block', 't', env))
+    return {
+        calls = calls, batches = heartbeatKeyBatches, counters = heartbeatCounters,
+        lastCounterAt = heartbeatLastCounterAt, transportWatch = transportWatch, jsonFor = batchJsonFor,
+        run = function(src) return step(src) end,
+    }
+end
+
+local function hexOf(raw)
+    return (raw:gsub('.', function(c) return ('%02x'):format(c:byte()) end))
+end
+local function dumpState(vm)
+    local parts = {}
+    for src = 1, 4 do
+        local batch = vm.batches[src]
+        if batch then
+            local keys = {}
+            for i = 1, #batch.keys do keys[i] = type(batch.keys[i]) == 'string' and hexOf(batch.keys[i]):sub(1, 8) or tostring(batch.keys[i]) end
+            parts[#parts + 1] = ('%d:{%s|%s|%s|%s}'):format(src, table.concat(keys, ','),
+                type(batch.fingerprint) == 'string' and hexOf(batch.fingerprint):sub(1, 8) or tostring(batch.fingerprint),
+                tostring(batch.startCounter), tostring(batch.issuedAt))
+        else
+            parts[#parts + 1] = src .. ':-'
+        end
+        parts[#parts + 1] = ('c=%s l=%s w=%s'):format(tostring(vm.counters[src]), tostring(vm.lastCounterAt[src]),
+            vm.transportWatch[src] and tostring(vm.transportWatch[src].banning) or '-')
+    end
+    parts[#parts + 1] = table.concat(vm.calls, ';')
+    return table.concat(parts, ' ')
+end
+
+local function key()
+    local hex = {}
+    for i = 1, 64 do local d = rand(16) hex[i] = ('0123456789abcdef'):sub(d, d) end
+    return table.concat(hex)
+end
+local batches = {}
+for i = 1, 5 do
+    local list = {}
+    for k = 1, 3 + rand(4) do list[k] = '"' .. key() .. '"' end
+    batches[i] = '[' .. table.concat(list, ',') .. ']'
+end
+batches[#batches + 1] = '["' .. key() .. '","abc"]'   -- an entry that does not decode to 32 bytes
+batches[#batches + 1] = '["' .. key() .. '",7]'       -- a non-string entry
+batches[#batches + 1] = 'nonsense'                    -- not JSON
+batches[#batches + 1] = '[]'                          -- empty
+
+local reference = instance(REFERENCE)
+local shipped = instance(SHIPPED)
+local hits = 0
+for stepIndex = 1, 6000 do
+    local src = rand(4)
+    local roll = rand(100)
+    local json
+    if roll <= 70 and reference.jsonFor[src] then
+        json = reference.jsonFor[src]                 -- the second fire of a join, or a later re-init
+    elseif roll <= 92 then
+        json = batches[rand(5)]
+    elseif roll <= 97 then
+        json = batches[5 + rand(4)]
+    else
+        json = nil
+    end
+    reference.jsonFor[src], shipped.jsonFor[src] = json, json
+    -- Between fires: a rotation drops the batch, a refill appends keys or (defensively) moves the
+    -- fingerprint, a broken session marks transportWatch.
+    local between = rand(100)
+    for _, vm in ipairs({ reference, shipped }) do
+        if between <= 6 then
+            vm.batches[src] = nil
+        elseif between <= 12 and vm.batches[src] then
+            vm.batches[src].keys[#vm.batches[src].keys + 1] = ('k'):rep(32)
+        elseif between <= 14 and vm.batches[src] then
+            vm.batches[src].fingerprint = ('f'):rep(32)
+        elseif between <= 16 then
+            vm.transportWatch[src] = { banning = false }
+        end
+    end
+    local before = shipped.batches[src]
+    local a = reference.run(src)
+    local b = shipped.run(src)
+    if a ~= b then error(('step %d src %d differs: %s vs %s'):format(stepIndex, src, tostring(a), tostring(b))) end
+    local da, db = dumpState(reference), dumpState(shipped)
+    if da ~= db then error(('step %d src %d differs:\\n  reference %s\\n  shipped   %s'):format(stepIndex, src, da, db)) end
+    if before ~= nil and a == 'sent' and before == shipped.batches[src] then hits = hits + 1 end
+end
+return tostring(hits)
+`.replace("local reference = instance(REFERENCE)", () => "local reference = instance(" + luaLong(REFERENCE_INIT_KEY_BATCH) + ")")
+   .replace("local shipped = instance(SHIPPED)", () => "local shipped = instance(" + luaLong(mutation ? mutation(shippedInitKeyBatch) : shippedInitKeyBatch) + ")");
+  const hits = Number(run("key batch memo", harness()));
+  assert.ok(hits > 1200, `repeated batches must reach the memo path (${hits})`);
+  const mutations = [
+    ["memo ignores the text", (s) => s.replace("if batchMemo and batchMemo.json == heartbeatKeyBatchJson then", "if batchMemo then")],
+    ["memo trusts the stored fingerprint", (s) => s.replace("decodedKeys = batchMemo.firstKey", "decodedKeys = { currentBatch.fingerprint }")],
+    ["memo of the wrong key", (s) => s.replace("firstKey = { decodedKeys[1] },", "firstKey = { decodedKeys[#decodedKeys] },")],
+  ];
+  for (const [name, mutate] of mutations) {
+    const mutated = mutate(shippedInitKeyBatch);
+    assert.notEqual(mutated, shippedInitKeyBatch, `mutation anchor missing: ${name}`);
+    assert.throws(() => run(`key batch memo mutation ${name}`, harness(() => mutated)), /differs/, `mutation not caught: ${name}`);
+  }
+  console.log(`sendClientInit key batch: shipped == reference over 6000 fires (${hits} from the memo), ${mutations.length} mutations caught`);
+}
+
 // ---- pin: nothing writes into a bypass group's lists --------------------------------------------
 {
   assert.doesNotMatch(server, /\.(identifiers|detections|aceObjects)\[[^\]\n]*\]\s*=(?!=)/,
@@ -1008,4 +1227,4 @@ return ('%d %d %d'):format(compared, memoHits, withIdentifiers)
   assert.match(server, /lists\[listName\] = copied/, "validateRuntimeSettings must keep copying each list");
 }
 
-console.log("Server hot-path shortcuts: PASS (bypass group sets, bypass cache age, telekinesis scan locals, live_state identifier memo)");
+console.log("Server hot-path shortcuts: PASS (bypass group sets, bypass cache age, telekinesis scan locals, live_state identifier memo, key batch memo)");

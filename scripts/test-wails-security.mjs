@@ -8565,7 +8565,12 @@ const sendClientInitHeartbeatBlock = blockBetween(
   "local heartbeatKeyBatchJson = ingress():wailsHeartbeatKeyBatch(src)",
   "    TriggerClientEvent(",
 );
-assert.match(sendClientInitHeartbeatBlock, /local decodedKeys = decodeHeartbeatKeyBatchJson\(heartbeatKeyBatchJson\)/);
+// Every batch is decoded and validated, except a JSON text identical to the one the current batch was
+// last checked against (the second fire of a join); test-server-hot-paths.mjs proves that equivalent.
+assert.match(
+  sendClientInitHeartbeatBlock,
+  /if batchMemo and batchMemo\.json == heartbeatKeyBatchJson then\s*decodedKeys = batchMemo\.firstKey\s*else\s*decodedKeys = decodeHeartbeatKeyBatchJson\(heartbeatKeyBatchJson\)\s*end/,
+);
 const serverSameTokenKeyMismatchBlock = blockBetween(
   sendClientInitHeartbeatBlock,
   "if existing and existing.fingerprint ~= decodedKeys[1] then",
