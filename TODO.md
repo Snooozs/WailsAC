@@ -10,6 +10,36 @@
       `AntiCodeInjection`, `Dev-Log` ohne `no-managed-caller`/`unverified-callsite`; (4) JS-Server-Handler
       einer Escrow-Resource nach dem 120-s-Kompatibilitätsfenster; (5) der erste Boot startet den FXServer genau
       einmal neu; (6) Panel-Docs-Text zu Escrow („excluded on their own“) erst mit dem Release umschreiben.
+- [ ] **FiveM Enhanced (Gen9) unterstützen — Stand 2026-10-05, nur gemessen, nichts gebaut.** Auf einem lokalen
+      Enhanced-Testserver (Artifact `FXServer-early-access b161`, Node 26.3.0, LuaGLM 5.4, txAdmin 9 beta)
+      gemessen; Wails selbst lief dort **noch nie**. Die Probe-Resources und ein Heartbeat-Entwurf sind wieder
+      gelöscht, hier steht, was sie ergeben haben:
+      1. **Widerlegt:** `dependencies '/server:14317'` und `node_version '22'` im Wails-Manifest verhindern den
+         Start nicht (Probe-Resources starteten, Runtime war `v26.3.0`). `crypto.hkdfSync`/`diffieHellman`/
+         `webcrypto`, `worker_threads`, `child_process.execFile` sind unter Node 26 vorhanden.
+      2. **Bestätigt:** txAdmin heißt auf Enhanced `txadmin` (`GetResourceState('monitor')` = `missing`), auf Legacy
+         `monitor`; die Resource liegt unter `system_resources`. Betroffen sind rund 13 Stellen in `server.lua`,
+         `shared.lua`, `shared.js`, `client.lua` (Installer-Hard-Ignore, Guard-Only-Modus, Auto-Neustart,
+         `AntiMonitorInjection`, `AntiTxAdminSpoof`, Heal-Witness). Nur aus dem Code gelesen, nicht live: der
+         Installer würde `txadmin` wie eine Kundenresource behandeln und dessen Manifest verändern.
+         **Der Name ist eine Vertrauensgrenze:** nach Edition trennen (Legacy nur `monitor`, Enhanced nur
+         `txadmin`, idealerweise Pfad unter `system_resources` prüfen), nie beide Namen auf Legacy vertrauen. Der
+         Client muss den Namen vom Server bekommen; ein neuer Config-Key wäre ein Vier-Stellen-Vertrag.
+      3. **Edition erkennen (Server, gemessen auf Enhanced und zwei Legacy-Servern):** `sv_syncTickRate` gesetzt
+         (Enhanced Default `60`, Legacy nicht gesetzt) **oder** `GetConvar('version')` enthält `early-access`
+         (Enhanced `FXServer-early-access b161 win32`, Legacy `FXServer-master v1.0.0.xxxxx`). Der Versions-Teil
+         läuft ab, sobald Enhanced den Early Access verlässt; bei Widerspruch der Signale warnen statt raten. Ein
+         Client-seitiges Signal ist **nicht gemessen** (kein Enhanced-Client verfügbar); ein Enhanced-Server nimmt
+         ohnehin nur Enhanced-Clients an.
+      4. **Idee, nicht gebaut:** Edition als optionales `edition` im Ingress-Heartbeat plus `ServerInfo.edition`
+         (additive Migration). `heartbeatSchema` in `handlers.ts` ist `.strict()`: ein älteres Panel lehnt das
+         Feld mit `invalid_body` ab, die Resource braucht daher einen Einmal-Rückfall ohne das Feld, und das Panel
+         wird zuerst ausgerollt (Regel Nr. 4).
+      5. **Nächster Schritt:** Wails als Dev-Build auf den Enhanced-Testserver legen (nur Server-Boot, keine
+         Lizenz nötig) und das Log lesen, danach die Namensauflösung bauen, mit Tests für beide Editionen. Weitere
+         Abweichungen laut Doku, ungeprüft: kein Asset Escrow, Pure-Mode blockiert Client-Mods,
+         `sv_enforceGameBuild` nur `1`, ein Endpoint pro `endpoint_add_*`. Multistream-WebGL-Trick und alle
+         Natives sind auf Enhanced unverifiziert.
 - [ ] **Admin-Sektion in der Panel-Konfiguration**, die nur für Admins sichtbar ist und dort
       `DevMode` und `AutoUpdate` schaltbar macht. Beide sind heute nicht über die Konfigurationsseite
       erreichbar: DEV ist eine serverseitige Konstante, die für eine Diagnose von Hand im Build
