@@ -738,26 +738,22 @@ if isServer then
     -- anything, and this makes replaying it within that window a ban rather than a free trigger.
     local fanoutProtectedEvent
     local tokenizedDispatchers = {}
+    -- One flat ledger keyed by sender, event and signature. A player reaches any one resource only
+    -- now and then, so a ledger nested per sender and event built and later pruned two tables for
+    -- almost every event. The key is injective: the sender is a number (no ':'), the event name is
+    -- length-prefixed, and the signature takes the rest.
     local routingSignatures = {}
     local routingSignatureCleanup = 0
 
     local function consumeRoutingSignature(sender, eventName, signature)
         local now = originalGetGameTimer()
-        if routingSignatures[sender] == nil then routingSignatures[sender] = {} end
-        local perEvent = routingSignatures[sender]
-        if perEvent[eventName] == nil then perEvent[eventName] = {} end
-        if perEvent[eventName][signature] ~= nil then return false end
-        perEvent[eventName][signature] = now
+        local key = sender .. ':' .. #eventName .. ':' .. eventName .. signature
+        if routingSignatures[key] ~= nil then return false end
+        routingSignatures[key] = now
         if now - routingSignatureCleanup > 10000 then
             routingSignatureCleanup = now
-            for senderId, events in pairs(routingSignatures) do
-                for name, seen in pairs(events) do
-                    for value, stamp in pairs(seen) do
-                        if now - stamp > 10000 then seen[value] = nil end
-                    end
-                    if next(seen) == nil then events[name] = nil end
-                end
-                if next(events) == nil then routingSignatures[senderId] = nil end
+            for entry, stamp in pairs(routingSignatures) do
+                if now - stamp > 10000 then routingSignatures[entry] = nil end
             end
         end
         return true

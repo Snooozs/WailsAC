@@ -96,8 +96,8 @@ assert.match(
 );
 assert.match(
   sharedLua,
-  /if perEvent\[eventName\]\[signature\] ~= nil then return false end/,
-  "routing signatures must be single-use",
+  /local key = sender \.\. ':' \.\. #eventName \.\. ':' \.\. eventName \.\. signature\s*\n\s*if routingSignatures\[key\] ~= nil then return false end/,
+  "routing signatures must be single-use (one flat ledger, injective key; see test-shared-hot-paths.mjs)",
 );
 assert.match(sharedLua,
   /wailsRuntimeExportsReady[\s\S]*if not wailsRuntimeExportsReady then return false end[\s\S]*IsInstalledEventIgnored/,
