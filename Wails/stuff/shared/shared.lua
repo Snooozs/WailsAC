@@ -1398,10 +1398,29 @@ else
         return class, resourceName, path
     end
 
+    -- Escrowed resources (installer marker) ship ciphertext: their lines and function headers are
+    -- not readable, so frames there are judged by chunk name only, never against file contents.
+    provenance.escrowed = {}
+    function provenance.opaqueResource(resourceName)
+        local cached = provenance.escrowed[resourceName]
+        if cached ~= nil then return cached end
+        local opaque = false
+        if originalType(originalGetResourceMetadata) == 'function' then
+            local ok, marker = originalPcall(originalGetResourceMetadata, resourceName, 'wails_shared_escrow', 0)
+            opaque = ok and marker == '1'
+        end
+        provenance.escrowed[resourceName] = opaque
+        return opaque
+    end
+
     function provenance.file(resourceName, path)
         local key = resourceName .. '\0' .. path
         local cached = provenance.files[key]
         if cached ~= nil then return cached or nil end
+        if provenance.opaqueResource(resourceName) then
+            provenance.files[key] = false
+            return nil
+        end
         local ok, text
         local module, context = provenance.match(path, '^\1([%w_]+)/(%a+)$')
         if module then
@@ -1409,7 +1428,11 @@ else
         else
             ok, text = originalPcall(provenance.loadResourceFile, resourceName, path)
         end
-        if not ok or originalType(text) ~= 'string' or #text == 0 or #text > 8388608 then
+        -- Same for a file that is not Lua text at all (escrow ciphertext without the marker, or a
+        -- precompiled chunk): not judged.
+        if not ok or originalType(text) ~= 'string' or #text == 0 or #text > 8388608
+            or originalStringSub(text, 1, 4) == 'FXAP' or originalStringFind(text, '\0', 1, true) ~= nil
+        then
             provenance.files[key] = false
             return nil
         end

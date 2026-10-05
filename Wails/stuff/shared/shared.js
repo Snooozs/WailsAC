@@ -8,6 +8,8 @@ const INSTALL_MARKER = "6";
 // trust decision keyed on marker "6" (event bridge, observations, cross-resource local events)
 // therefore excludes it by construction, and only the injection/thread/executor guards accept it.
 const GUARD_MARKER = "guard";
+// Read by shared.lua and server.lua: the resource's script files are escrow ciphertext.
+const ESCROW_MARKER_KEY = "wails_shared_escrow";
 const GUARD_ONLY_RESOURCE = "monitor";
 const SHARED_LUA_PATH = "@Wails/stuff/shared/shared.lua";
 const SHARED_JS_PATH = "@Wails/stuff/shared/shared.js";
@@ -310,7 +312,7 @@ function removeManagedManifestEntries(source) {
   cleaned = cleaned
     .split(/\r?\n/)
     .filter((line) => !managedPath.test(line)
-      && !/^\s*wails_(?:shared_integration|clientloader_compat)\s+['"][^'"]*['"]\s*,?\s*$/i.test(line))
+      && !/^\s*wails_(?:shared_integration|shared_escrow|clientloader_compat)\s+['"][^'"]*['"]\s*,?\s*$/i.test(line))
     .join(newline);
   cleaned = cleaned.replace(new RegExp(`${newline}{3,}`, "g"), `${newline}${newline}`);
   return { content: cleaned.replace(/^\s*(?:\r?\n)+/, ""), newline };
@@ -394,13 +396,14 @@ function buildManagedRuntimePlan(resource, sourceFiles, enabled) {
 
 // No `dependency 'Wails'`: shared.lua and shared.js wait for Wails at runtime on both sides, and a
 // dependency only made every earlier resource start Wails ahead of server.cfg.
-function buildManagedManifest(source, plan, marker = INSTALL_MARKER) {
+function buildManagedManifest(source, plan, marker = INSTALL_MARKER, escrowed = false) {
   const { content, newline } = removeManagedManifestEntries(source);
   if (!managedRuntimePlanHasScripts(plan)) return content;
   const lines = [
     MANAGED_BLOCK_START,
     `wails_shared_integration '${marker}'`,
   ];
+  if (escrowed) lines.push(`${ESCROW_MARKER_KEY} '1'`);
   if (plan.clientLua) lines.push(`client_script '${SHARED_LUA_PATH}'`);
   if (plan.clientJs) lines.push(`client_script '${SHARED_JS_PATH}'`);
   if (plan.serverLua) lines.push(`server_script '${SHARED_LUA_PATH}'`);
@@ -900,15 +903,11 @@ async function runInstaller(input) {
         });
         continue;
       }
-      if (nodeFs.existsSync(nodePath.join(resourcePath, ".fxap"))) {
-        summary.skipped += 1;
-        pushCoverage({
-          name, status: "escrow", lua: resource.hasLua === true, js: resource.hasJs === true,
-          sourceHash: "unavailable", outgoing: [], handlers: [], rpcOutgoing: [], rpcHandlers: [],
-          dynamicOutgoing: 0, dynamicHandlers: 0, truncated: true, mysqlProvider: false,
-        });
-        continue;
-      }
+      // Escrowed (.fxap) resources are instrumented like any other: their manifest is plain text.
+      // Their script files are encrypted, so the scanner cannot read a single callsite. The block
+      // carries ESCROW_MARKER_KEY so shared.lua never judges a frame against file contents it
+      // cannot read, and the inventory is marked dynamic so no route is treated as exact.
+      const escrowed = nodeFs.existsSync(nodePath.join(resourcePath, ".fxap"));
       const original = nodeFs.readFileSync(manifestPath, "utf8");
       const originalHash = sha256Text(nodeCrypto, original);
       const statePath = nodePath.join(resourcePath, CLIENTLOADER_STATE_FILE);
@@ -969,12 +968,14 @@ async function runInstaller(input) {
       const status = uninstall
         ? "uninstalled"
         : ignoredResource ? "ignored" : instrumentable ? "instrumented" : "unsupported";
-      const incompleteOutgoing = !runtimePlanResult.complete
+      const opaqueInventory = !runtimePlanResult.complete || escrowed;
+      const incompleteOutgoing = opaqueInventory
         && (runtimePlan.clientLua || runtimePlan.clientJs) ? 1 : 0;
-      const incompleteHandlers = !runtimePlanResult.complete
+      const incompleteHandlers = opaqueInventory
         && (runtimePlan.serverLua || runtimePlan.serverJs) ? 1 : 0;
       const catalogScan = status === "instrumented" ? {
         ...scan,
+        ...(escrowed ? { outgoing: [], handlers: [], rpcOutgoing: [], rpcHandlers: [] } : {}),
         dynamicOutgoing: Math.min(4096, scan.dynamicOutgoing + incompleteOutgoing),
         dynamicHandlers: Math.min(4096, scan.dynamicHandlers + incompleteHandlers),
       }
@@ -993,8 +994,10 @@ async function runInstaller(input) {
         trustedBootstrapIgnored: status === "ignored" && HARD_IGNORED_RESOURCES.has(normalizedName),
         ...catalogScan,
       });
+      // The clientloader ships file bytes to load(); an escrowed file is ciphertext.
       const eligibleForAutoClientLoader = autoClientLoaderEnabled
         && status === "instrumented"
+        && !escrowed
         && !ignoredResource
         && !clientLoaderBlacklist.has(normalizedName)
         && !crossReferencedResources.has(normalizedName)
@@ -1045,7 +1048,7 @@ async function runInstaller(input) {
         : null;
       const next = guardPlan
         ? buildManagedManifest(baseManifest, guardPlan, GUARD_MARKER)
-        : buildManagedManifest(transformedManifest, runtimePlan);
+        : buildManagedManifest(transformedManifest, runtimePlan, INSTALL_MARKER, escrowed);
       const nextHash = sha256Text(nodeCrypto, next);
       if (autoClientLoaderManaged) {
         const nextState = {

@@ -1235,6 +1235,58 @@ assert.deepEqual(provenanceResults[0].split(";"), [
   "threadInjected=CreateThread/injected",
 ], "provenance: own, aliased, tail-called, obfuscated and ox_lib calls pass; injected, laundered and forged frames are reported by kind");
 
+// Escrow: the installer marks an escrowed resource (`wails_shared_escrow '1'`) and its files are
+// ciphertext. Its frames are judged by chunk name only: the real escrowed code passes although
+// LoadResourceFile returns nothing usable, while injected and undeclared frames are still reported.
+// A ciphertext file without the marker (FXAP header or NUL bytes) is not judged against either.
+const escrowSource = [
+  "function Spawn() return CreateVehicle(1, 2, 3), 0 end",
+  "function SpawnLater() local v = CreateVehicle(1, 2, 3) return v end",
+].join("\n");
+const escrowResults = `${provenanceSetup("escrow_resource")}
+  local plainMetadata = GetResourceMetadata
+  function GetResourceMetadata(resource, key, index)
+    if key == 'wails_shared_escrow' then
+      return resource == 'escrow_resource' and index == 0 and MARKED and '1' or nil
+    end
+    return plainMetadata(resource, key, index)
+  end
+  MARKED = ${"${MARKED}"}
+  FILES['escrow_resource/client/main.lua'] = CIPHERTEXT
+  ${sharedLua}
+  ${provenanceReady}
+  load(${JSON.stringify(escrowSource)}, '@@escrow_resource/client/main.lua')()
+  local results = {
+    run('escrowed', 'Spawn()', '@@escrow_resource/client/main.lua'),
+    run('escrowedLater', '\\n\\n\\n\\n\\n\\n\\n\\n\\nSpawnLater()', '@@escrow_resource/client/main.lua'),
+    run('injected', 'CreateVehicle(1)', '?['),
+    run('undeclared', 'CreateVehicle(1)', '@@escrow_resource/evil.lua'),
+  }
+  return table.concat(results, ';')
+`;
+const escrowExpected = [
+  "escrowed=clean",
+  "escrowedLater=clean",
+  "injected=CreateVehicle/injected",
+  "undeclared=CreateVehicle/forged-file",
+];
+for (const [marked, ciphertext] of [
+  ["true", "'\\1\\2 garbled ciphertext line\\nanother'"],
+  ["false", "'FXAP' .. string.rep('\\255', 64)"],
+  ["false", "'opaque\\0bytes'"],
+]) {
+  const results = runLuaVector(escrowResults.replace("${MARKED}", marked).replace("CIPHERTEXT", ciphertext), 1);
+  assert.deepEqual(results[0].split(";"), escrowExpected,
+    `escrow (marked=${marked}): real escrowed frames pass unjudged, injected and undeclared ones are still reported`);
+}
+// Control: the same text-like ciphertext without the marker is judged, so the marker is what skips it.
+{
+  const results = runLuaVector(escrowResults.replace("${MARKED}", "false")
+    .replace("CIPHERTEXT", "'\\1\\2 garbled ciphertext line\\nanother'"), 1);
+  assert.notDeepEqual(results[0].split(";"), escrowExpected,
+    "without the escrow marker a readable-but-wrong file must still be judged");
+}
+
 // The classification cache: every class answers the same on the first (uncached) and the second
 // (cached) call, and past the 512-name bound, after hundreds of injected chunk names, classification
 // still runs and answers correctly.
@@ -4988,12 +5040,12 @@ try {
       scripts: { client: ["scripts/core/client/main.lua"], server: ["server.lua"], shared: ["clientloader/clientloader.lua"] } },
   ];
   const first = runInstaller(resources, ["ignored"]);
-  assert.equal(first.installed, 2, JSON.stringify(first));
+  assert.equal(first.installed, 3, JSON.stringify(first));
   assert.equal(first.removed, 1);
-  assert.equal(first.skipped, 1);
+  assert.equal(first.skipped, 0);
   assert.deepEqual(first.errors, []);
   assert.deepEqual(first.coverage.totals, {
-    total: 4, instrumented: 2, ignored: 1, escrow: 1, unsupported: 0, failed: 0, dynamic: 0,
+    total: 4, instrumented: 3, ignored: 1, escrow: 0, unsupported: 0, failed: 0, dynamic: 1,
   });
   assert.match(first.coverage.fingerprint, /^[0-9a-f]{64}$/);
   const mixedCoverage = first.coverage.resources.find((entry) => entry.name === "mixed");
@@ -5015,7 +5067,17 @@ try {
   assert.equal(mixedCoverage.dynamicOutgoing, 0);
   assert.equal(mixedCoverage.dynamicHandlers, 0);
   assert.equal(first.coverage.resources.find((entry) => entry.name === "ignored").status, "ignored");
-  assert.equal(first.coverage.resources.find((entry) => entry.name === "escrow").status, "escrow");
+  // Escrow is instrumented too, with an empty and dynamic inventory (its files are ciphertext) and
+  // the marker that tells shared.lua not to judge frames against file contents.
+  const escrowCoverage = first.coverage.resources.find((entry) => entry.name === "escrow");
+  assert.equal(escrowCoverage.status, "instrumented");
+  assert.equal(escrowCoverage.clientLua, true);
+  assert.deepEqual(escrowCoverage.outgoing, []);
+  assert.ok(escrowCoverage.dynamicOutgoing > 0, "an escrowed inventory must never count as exact");
+  const escrowManifest = fs.readFileSync(path.join(escrowPath, "fxmanifest.lua"), "utf8");
+  assert.match(escrowManifest, /wails_shared_integration '6'\nwails_shared_escrow '1'\nclient_script '@Wails\/stuff\/shared\/shared\.lua'/);
+  assert.doesNotMatch(fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8"), /wails_shared_escrow/,
+    "only escrowed resources carry the escrow marker");
   const clientloaderCoverage = first.coverage.resources.find((entry) => entry.name === "clientloader");
   assert.deepEqual(clientloaderCoverage.outgoing, [
     { name: "randale:player:requestLoad", runtime: "lua", file: "scripts/core/client/main.lua", line: 1 },
@@ -5047,8 +5109,8 @@ try {
     },
   } : resource);
   const second = runInstaller(secondBootResources, ["ignored"]);
-  assert.equal(second.unchanged, 3);
-  assert.equal(second.skipped, 1);
+  assert.equal(second.unchanged, 4);
+  assert.equal(second.skipped, 0);
   assert.equal(second.coverage.fingerprint, first.coverage.fingerprint,
     "managed manifest entries must not change the stable coverage fingerprint");
   assert.equal((fs.readFileSync(path.join(mixedPath, "fxmanifest.lua"), "utf8").match(/wails_shared_integration/g) || []).length, 1);
@@ -5056,9 +5118,11 @@ try {
     "a second install must not bring the Wails dependency back");
 
   const uninstalled = runInstaller(resources, ["ignored"], "uninstall");
-  assert.equal(uninstalled.removed, 2);
+  assert.equal(uninstalled.removed, 3);
   assert.equal(uninstalled.unchanged, 1);
-  assert.equal(uninstalled.skipped, 1);
+  assert.equal(uninstalled.skipped, 0);
+  assert.doesNotMatch(fs.readFileSync(path.join(escrowPath, "fxmanifest.lua"), "utf8"), /wails_shared|@Wails\/stuff\//,
+    "uninstall restores an escrowed manifest completely, marker included");
   assert.deepEqual(uninstalled.errors, []);
   assert.equal(uninstalled.coverage.resources.find((entry) => entry.name === "ignored")?.trustedBootstrapIgnored, false,
     "uninstall inventory must not retain an ignored-only bootstrap flag");
@@ -5068,8 +5132,8 @@ try {
     "uninstall must remove the managed dependency together with the hooks");
 
   const secondUninstall = runInstaller(resources, ["ignored"], "uninstall");
-  assert.equal(secondUninstall.unchanged, 3);
-  assert.equal(secondUninstall.skipped, 1);
+  assert.equal(secondUninstall.unchanged, 4);
+  assert.equal(secondUninstall.skipped, 0);
   assert.deepEqual(secondUninstall.errors, []);
 } finally {
   fs.rmSync(fixtureRoot, { recursive: true, force: true });
