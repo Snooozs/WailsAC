@@ -23587,17 +23587,20 @@ end)
 
     -- True only when both positions were read and the ped stands within banRadius of the sender's
     -- own ped. An unreadable position is "not near": a missed judgement, never a ban.
-    function serverLaneState.releasedPedNearSpawner(ped, sender)
-        local pedOk, pedCoords = pcall(GetEntityCoords, ped)
+    function serverLaneState.entityNearSender(entity, sender, radius)
+        local entityOk, entityCoords = pcall(GetEntityCoords, entity)
         local senderPedOk, senderPed = pcall(GetPlayerPed, sender)
-        if not pedOk or pedCoords == nil or not senderPedOk or not senderPed or senderPed == 0 then
+        if not entityOk or entityCoords == nil or not senderPedOk or not senderPed or senderPed == 0 then
             return false
         end
         local senderOk, senderCoords = pcall(GetEntityCoords, senderPed)
         if not senderOk or senderCoords == nil then return false end
-        local distanceOk, meters = pcall(function() return #(pedCoords - senderCoords) end)
-        return distanceOk and type(meters) == 'number' and meters == meters
-            and meters <= serverLaneState.releasedPedArrival.banRadius
+        local distanceOk, meters = pcall(function() return #(entityCoords - senderCoords) end)
+        return distanceOk and type(meters) == 'number' and meters == meters and meters <= radius
+    end
+
+    function serverLaneState.releasedPedNearSpawner(ped, sender)
+        return serverLaneState.entityNearSender(ped, sender, serverLaneState.releasedPedArrival.banRadius)
     end
 
     function serverLaneState.logReleasedPedSkip(sender, ped, model, sinceChange, sinceAdmit, now, why)
@@ -23613,6 +23616,96 @@ end)
         ))
     end
     -- END released ped arrival window
+
+    -- SpawnObject bans only an object that appears within the spawner's reach. Live report
+    -- 2026-09-29: a cheater's object took the victim down with him, same model, two kick-only
+    -- detections in a row. The likeliest cause is a victim client running an exploited script that
+    -- networks a prop without an intent -- the lane cannot tell that from a menu spawn by ownership
+    -- alone. A menu spawns at its own feet or a few metres ahead, so an object created further away
+    -- is still cancelled when nothing attributes it (as before) but no longer banned. The ban
+    -- reason carries the context, so a repeat is diagnosable from the panel alone.
+    serverLaneState.objectSpawn = {
+        banRadius = 15.0,
+        logEveryMs = 5000,
+        loggedAt = {},
+    }
+
+    function serverLaneState.describeObjectSpawn(entity, sender)
+        local function read(fn, ...)
+            local ok, value = pcall(fn, ...)
+            if ok and value ~= nil then return value end
+            return nil
+        end
+        local function metersBetween(a, b)
+            local ok, meters = pcall(function() return #(a - b) end)
+            if ok and type(meters) == 'number' and meters == meters then return meters end
+            return nil
+        end
+        local entityCoords = read(GetEntityCoords, entity)
+        local senderPed = read(GetPlayerPed, sender)
+        local senderCoords = senderPed and senderPed ~= 0 and read(GetEntityCoords, senderPed) or nil
+        local distance = 'n/a'
+        if entityCoords and senderCoords then
+            local meters = metersBetween(entityCoords, senderCoords)
+            if meters then distance = ('%.1fm'):format(meters) end
+        end
+        local nearestId, nearestMeters
+        local players = entityCoords and read(GetPlayers) or nil
+        if type(players) == 'table' then
+            for _, name in ipairs(players) do
+                local id = tonumber(name)
+                if id and id ~= sender then
+                    local otherPed = read(GetPlayerPed, id)
+                    local otherCoords = otherPed and otherPed ~= 0 and read(GetEntityCoords, otherPed) or nil
+                    local meters = otherCoords and metersBetween(entityCoords, otherCoords) or nil
+                    if meters and (nearestMeters == nil or meters < nearestMeters) then
+                        nearestId, nearestMeters = id, meters
+                    end
+                end
+            end
+        end
+        return table.concat({
+            'dist=' .. distance,
+            'bucket=' .. tostring(read(GetPlayerRoutingBucket, sender)) .. '/' .. tostring(read(GetEntityRoutingBucket, entity)),
+            'script=' .. tostring(read(GetEntityScript, entity)),
+            'owner=' .. tostring(read(NetworkGetEntityOwner, entity)) .. '/' .. tostring(read(NetworkGetFirstEntityOwner, entity)),
+            'attachedTo=' .. tostring(read(GetEntityAttachedTo, entity)),
+            'nearestOther=' .. (nearestId and ('%d@%.1fm'):format(nearestId, nearestMeters) or 'n/a'),
+        }, ' ')
+    end
+
+    function serverLaneState.logObjectSkip(sender, model, detail, now)
+        local state = serverLaneState.objectSpawn
+        local lastLoggedAt = state.loggedAt[sender]
+        if lastLoggedAt ~= nil and WailsSessionSecurityPrivate.timerElapsed(now, lastLoggedAt) < state.logEveryMs then
+            return
+        end
+        state.loggedAt[sender] = now
+        logPlayerDev(sender, ('unattributed object cancelled without a ban, too far from the player to be a menu spawn: model=%s %s'):format(
+            tostring(model), detail
+        ))
+    end
+
+    -- True when the entity was handled (cancelled, with or without a ban). `attributed` is the
+    -- handler's own hasEntityProvenance() answer, asked for every object near or far, so a
+    -- legitimate server-side spawn spends its own intent; an attributed object is never touched.
+    function serverLaneState.judgeUnattributedObject(entity, sender, model, attributed)
+        if attributed == true then return false end
+        local nearOk, near = pcall(serverLaneState.entityNearSender, entity, sender, serverLaneState.objectSpawn.banRadius)
+        CancelEvent()
+        local detailOk, detail = pcall(serverLaneState.describeObjectSpawn, entity, sender)
+        if not detailOk then detail = 'context unavailable' end
+        if not nearOk or near ~= true then
+            pcall(serverLaneState.logObjectSkip, sender, model, detail, GetGameTimer())
+            return true
+        end
+        logPlayerDev(sender, ('unattributed object: model=%s %s'):format(tostring(model), detail))
+        ban(sender, 'SpawnObject', ('Created an unattributed player-owned object: %s (%s)'):format(
+            tostring(model), detail
+        ))
+        return true
+    end
+    -- END SpawnObject proximity
 
     CreateThread(function()
         while true do
@@ -24189,11 +24282,10 @@ end)
                     return ban(sender, 'ObjectLimiter', ('Created %d objects in five seconds'):format(count))
                 end
             end
-            if activeFor(sender, 'SpawnObject') and not hasEntityProvenance() then
-                CancelEvent()
-                return ban(sender, 'SpawnObject', ('Created an unattributed player-owned object: %s'):format(
-                    tostring(model)
-                ))
+            if activeFor(sender, 'SpawnObject')
+                and serverLaneState.judgeUnattributedObject(entity, sender, model, hasEntityProvenance())
+            then
+                return
             end
             if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogObjectSpawnsToConsole == true then
                 logDev(('legacy object model=%s source=%s'):format(tostring(model), tostring(sender)))

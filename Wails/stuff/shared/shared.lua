@@ -2117,6 +2117,11 @@ local provenanceCheckedNatives = {
     -- Attribution and the settle window excuse a camera from the freecam checks.
     CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
     DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
+    -- A resource that dresses the player excuses that change from AntiChangeOutfit; a menu's
+    -- "change outfit" from injected code must not. Scripts call these in bursts, so they stay out of
+    -- the injection guard and only withhold the witness (client.lua's OutfitObservationNatives).
+    SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
+    SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
 }
 
 -- The send half of an observation: the provenance flag and the export call. Virtualized.
@@ -2329,6 +2334,12 @@ if not isServer then
 end
 
 installHook('SetPlayerModel', 'appearance', playerTarget)
+for _, nativeName in ipairs({
+    'SetPedComponentVariation', 'SetPedPropIndex', 'ClearPedProp', 'ClearAllPedProps',
+    'SetPedRandomComponentVariation', 'SetPedRandomProps', 'SetPedDefaultComponentVariation',
+}) do
+    installHook(nativeName, 'appearance', playerPedTarget)
+end
 installHook('SetVehicleNumberPlateText', 'appearance', vehicleTarget)
 if not isServer then installHook('SetDefaultVehicleNumberPlateTextPattern', 'appearance') end
 installHook('SetEntityVisible', 'appearance', playerPedTarget, hookArgument.second)

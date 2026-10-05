@@ -12945,16 +12945,26 @@ assert.equal(antiThrowVehicleDecision({
 }), "ban_acceleration", "repeated significant acceleration of an empty attributed spawn must enforce AntiThrowVehicles");
 const spawnObjectHandler = blockBetween(
   entityCreatingHandler,
-  "if activeFor(sender, 'SpawnObject') and not hasEntityProvenance() then",
+  "if activeFor(sender, 'SpawnObject')",
   "if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogObjectSpawnsToConsole",
 );
-assert.doesNotMatch(
+assert.match(
   spawnObjectHandler,
+  /serverLaneState\.judgeUnattributedObject\(entity, sender, model, hasEntityProvenance\(\)\)/,
+  "SpawnObject must judge through the proximity-gated helper",
+);
+const spawnObjectJudge = blockBetween(
+  server,
+  "function serverLaneState.judgeUnattributedObject(",
+  "-- END SpawnObject proximity",
+);
+assert.doesNotMatch(
+  spawnObjectJudge,
   /exceedsRate|entityRateExceeded|Wait\s*\(/,
   "SpawnObject must reject the first unattributed object without a count or time threshold",
 );
-assert.match(spawnObjectHandler, /CancelEvent\(\)[\s\S]*?return ban\(sender, 'SpawnObject'/);
-assert.match(spawnObjectHandler, /Created an unattributed player-owned object/);
+assert.match(spawnObjectJudge, /CancelEvent\(\)[\s\S]*?ban\(sender, 'SpawnObject'/);
+assert.match(spawnObjectJudge, /Created an unattributed player-owned object/);
 assert.doesNotMatch(
   configurationPage,
   /\["(?:EnableScreenShots|EnableGameplayRecord|CommandPrefix)",/,
@@ -17674,8 +17684,8 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-// 143 since AntiNoClipDescent was removed (2026-10-02).
-assert.equal(legacyDetectionItems.length, 143, "legacy/current detection catalog unexpectedly changed");
+// 143 since AntiNoClipDescent was removed (2026-10-02), 144 with AntiChangeOutfit (2026-10-05).
+assert.equal(legacyDetectionItems.length, 144, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,

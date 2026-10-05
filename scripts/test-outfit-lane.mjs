@@ -1,0 +1,264 @@
+// AntiChangeOutfit: runs the shipped OUTFIT block of client.lua in a real Lua VM against a stubbed
+// ped, and pins the installer side (witness hooks on Lua, JS and the client export) and the rollout
+// rules. Static only: nothing here is a live FXServer result.
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+
+const read = (path) => fs.readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n?/g, "\n");
+const client = read("../Wails/stuff/client/client.lua");
+const sharedLua = read("../Wails/stuff/shared/shared.lua");
+const sharedJs = read("../Wails/stuff/shared/shared.js");
+const types = read("../Panel/packages/types/src/index.ts");
+const configurationPage = read("../Panel/apps/web/app/dashboard/server/[serverId]/configuration/page.tsx");
+
+const startMarker = "    -- AntiChangeOutfit. A menu's \"change outfit\"";
+const endMarker = "    -- END AntiChangeOutfit\n";
+const start = client.indexOf(startMarker);
+const end = client.indexOf(endMarker, start);
+assert.ok(start > 0 && end > start, "OUTFIT block not found");
+const block = client.slice(start, end + endMarker.length);
+
+const NATIVES = [
+  "SetPedComponentVariation", "SetPedPropIndex", "ClearPedProp", "ClearAllPedProps",
+  "SetPedRandomComponentVariation", "SetPedRandomProps", "SetPedDefaultComponentVariation",
+];
+
+// ---- Timing relations (Falle Nr. 5): the worker polls at 850-1150ms ----
+const num = (name) => Number(block.match(new RegExp(`${name} = (\\d+)`))[1]);
+assert.ok(num("maxGapMs") >= 2 * 1150, "a late tick must not reset the baseline");
+assert.ok(num("witnessWindowMs") >= 2 * 1150, "a witness must outlive the next sample");
+assert.ok(num("maxRestores") >= 2, "a single restore must not park the lane");
+assert.ok(num("suspendMs") > num("restoreWindowMs"), "parking must outlast the window that triggered it");
+// Component 5 (bags, parachute) is the game's own and never compared.
+assert.doesNotMatch(block.match(/components = \{[^}]*\}/)[0], /\b5\b/, "component 5 must stay out of the lane");
+
+// ---- Installer side: three mirrors of the witness set ----
+for (const name of NATIVES) {
+  assert.match(client, new RegExp(`Trusted\\.OutfitObservationNatives = \\{[^}]*\\b${name} = true`), `${name}: client witness set`);
+  assert.match(client, new RegExp(`Trusted\\.ProvenanceCheckedObservationNatives = \\{[^}]*\\b${name} = true`), `${name}: provenance-checked on the client`);
+  assert.match(sharedLua, new RegExp(`local provenanceCheckedNatives = \\{[^}]*\\b${name} = true`), `${name}: provenance-checked in shared.lua`);
+  assert.ok(sharedJs.includes(`"${name}"`), `${name}: shared.js`);
+}
+assert.match(
+  sharedLua,
+  /for _, nativeName in ipairs\(\{\s*'SetPedComponentVariation'[\s\S]{0,260}\}\) do\s*installHook\(nativeName, 'appearance', playerPedTarget\)/,
+  "shared.lua hooks the clothing natives on the player's own ped only",
+);
+assert.match(sharedJs, /\]\) wrap\(name, "appearance", playerPedTarget\);/);
+// The witness never leaves the client and is never a grant.
+const recorder = client.slice(client.indexOf("function Trusted.recordInstalledOutfitAction(unmanaged)"));
+const recorderBody = recorder.slice(0, recorder.indexOf("\n    end\n"));
+assert.match(recorderBody, /or unmanaged == true\s*then\s*return false/, "an unmanaged call must not stamp a witness");
+assert.match(recorderBody, /marker ~= '6'/, "only integrated resources stamp a witness");
+assert.doesNotMatch(recorderBody, /internalTriggerServerEvent|grantPlayerAction|actionGrants/, "the outfit witness stays local");
+const exportStart = client.indexOf("'ObserveInstalledAction', function(nativeName, detail, unmanaged)");
+assert.match(
+  client.slice(exportStart, exportStart + 400),
+  /OutfitObservationNatives\[nativeName\] == true then\s*return Trusted\.recordInstalledOutfitAction\(unmanaged\)/,
+  "the outfit branch sits at the head of the export, ahead of the category and bucket checks",
+);
+const protectedList = client.slice(
+  client.indexOf("local PROTECTED_DYNAMIC_FUNCTION_NAMES = {"),
+  client.indexOf("\n}", client.indexOf("local PROTECTED_DYNAMIC_FUNCTION_NAMES = {")),
+);
+for (const name of ["GetPedDrawableVariation", "GetPedTextureVariation", "GetPedPaletteVariation", "GetPedPropIndex",
+  "GetPedPropTextureIndex", "SetPedComponentVariation", "SetPedPropIndex", "ClearPedProp"]) {
+  assert.ok(protectedList.includes(`'${name}'`), `${name} must be in PROTECTED_DYNAMIC_FUNCTION_NAMES`);
+}
+// The lane never reports and never bans.
+const worker = client.slice(
+  client.indexOf("if isDetectionEnabled('AntiChangeOutfit') then"),
+  client.indexOf("local noClipActive = legacyNcEnabled()"),
+);
+assert.ok(worker.length > 200, "outfit worker block not found");
+assert.doesNotMatch(worker, /trustedBanPlayer|reportTamper|secureSend|confirm\(/, "AntiChangeOutfit restores, it never reports or bans");
+assert.match(worker, /Trusted\.UninstrumentedClientCode\(now\) == true/, "an uninstrumented client resource pauses the lane");
+assert.match(block, /if sig == nil or ctx\.skip or OUTFIT\.ped ~= ped or OUTFIT\.model ~= model/);
+
+// ---- Rollout: a new detection starts disabled and is version-gated ----
+assert.match(types, /AntiChangeOutfit: false,/, "a new detection starts disabled");
+assert.match(types, /CONFIGURATION_KEYS_SINCE_WIDE_POLICY[^\n]*"AntiChangeOutfit"/, "new keys are version-gated (detection-key limit)");
+const unverified = types.slice(types.indexOf("export const UNVERIFIED_DETECTIONS"), types.indexOf("];", types.indexOf("export const UNVERIFIED_DETECTIONS")));
+assert.ok(unverified.includes('"AntiChangeOutfit"'), "new licenses start without it (Beta list)");
+assert.match(configurationPage, /"AntiChangeOutfit"/);
+assert.match(configurationPage, /key === "AntiChangeOutfit"/);
+
+// ---- Behaviour ----
+const program = `
+local cases = 0
+local function check(label, actual, expected)
+    cases = cases + 1
+    if actual ~= expected then error(label .. ': got ' .. tostring(actual) .. ', expected ' .. tostring(expected), 0) end
+end
+
+local Trusted = { ipairs = ipairs, type = type }
+local world = {}
+local calls = {}
+local function legacyNcNative(name, fallback, ...)
+    local value = world[name]
+    if type(value) == 'function' then
+        calls[#calls + 1] = { name = name, args = { ... } }
+        return value(...)
+    end
+    if value == nil then return fallback end
+    return value
+end
+
+${block}
+
+local function dress(overrides)
+    local outfit = { components = {}, props = {} }
+    for _, slot in ipairs(OUTFIT.components) do outfit.components[slot] = { 10 + slot, 1, 2 } end
+    for _, slot in ipairs(OUTFIT.props) do outfit.props[slot] = { -1, 0 } end
+    for key, value in pairs(overrides or {}) do
+        local kind, slot = key:sub(1, 1), tonumber(key:sub(2))
+        if kind == 'c' then outfit.components[slot] = value else outfit.props[slot] = value end
+    end
+    return outfit
+end
+local function reset()
+    OUTFIT.ped, OUTFIT.model, OUTFIT.base, OUTFIT.lastAt = 0, 0, nil, 0
+    OUTFIT.lastInVehicleAt, OUTFIT.restores, OUTFIT.suspendedAt = nil, {}, nil
+    calls = {}
+end
+local clock = 100000
+local function step(sig, fields)
+    clock = clock + 1000
+    local ctx = { sig = sig, skip = false, explained = false, helmetExempt = false }
+    for key, value in pairs(fields or {}) do ctx[key] = value end
+    return OUTFIT.step(clock, 1, 7, ctx)
+end
+
+-- A baseline first, then silence while nothing changes.
+reset()
+check('first sample is a baseline', step(dress()), 'baseline')
+check('an unchanged outfit is quiet', step(dress()), 'same')
+
+-- A change nobody asked for is restored, slot by slot, to the last accepted outfit.
+local verdict, components, props = step(dress({ c3 = { 99, 4, 0 }, p1 = { 5, 2 } }))
+check('an unexplained change is restored', verdict, 'restore')
+check('and names the component', components[1], 3)
+check('and the prop', props[1], 1)
+check('the restore set one component and one prop', #components + #props, 2)
+world.SetPedComponentVariation = function() end
+world.SetPedPropIndex = function() end
+world.ClearPedProp = function() end
+OUTFIT.restore(1, components, props)
+check('restore sets the component to its old drawable', calls[1].args[3], 13)
+check('and its old texture', calls[1].args[4], 1)
+check('and its old palette', calls[1].args[5], 2)
+check('a prop that was empty is cleared, not set', calls[2].name, 'ClearPedProp')
+check('the baseline still holds the old outfit', OUTFIT.base.components[3][1], 13)
+check('and the next sample of the restored outfit is quiet', step(dress()), 'same')
+
+-- An explained change (a resource dressed the ped) is accepted and becomes the baseline.
+reset()
+step(dress())
+check('an explained change is accepted', step(dress({ c4 = { 77, 0, 0 } }), { explained = true }), 'explained')
+check('the accepted outfit is the new baseline', OUTFIT.base.components[4][1], 77)
+check('and is then quiet', step(dress({ c4 = { 77, 0, 0 } })), 'same')
+
+-- A texture-only change counts; a palette-only change does not.
+reset()
+step(dress())
+check('a texture change is a change', (step(dress({ c3 = { 13, 9, 2 } }))), 'restore')
+reset()
+step(dress())
+check('a palette change alone is ignored', step(dress({ c3 = { 13, 1, 0 } })), 'same')
+
+-- Component 5 is not in the lane at all.
+reset()
+local noBags = dress()
+check('component 5 is not a lane slot', noBags.components[5], nil)
+
+-- Prop 0 follows the game's own helmet while riding.
+reset()
+step(dress())
+check('a helmet appearing in a vehicle is the game', step(dress({ p0 = { 3, 0 } }), { helmetExempt = true }), 'same')
+check('and becomes the baseline', OUTFIT.base.props[0][1], 3)
+reset()
+step(dress())
+check('the same prop change on foot is judged', step(dress({ p0 = { 3, 0 } })), 'restore')
+reset()
+step(dress())
+check('other props are never excused by the helmet rule', step(dress({ p1 = { 3, 0 } }), { helmetExempt = true }), 'restore')
+
+-- Anything that is not a steady, readable, living ped resets the baseline instead of judging.
+reset()
+step(dress())
+check('an unreadable sample resets', step(nil), 'baseline')
+check('and the next one is a fresh baseline', step(dress({ c3 = { 99, 0, 0 } })), 'baseline')
+reset()
+step(dress())
+check('a skipped state (dead, cutscene, switch) resets', step(dress({ c3 = { 99, 0, 0 } }), { skip = true }), 'baseline')
+reset()
+step(dress())
+OUTFIT.ped = 2
+check('a new ped is a fresh baseline', step(dress({ c3 = { 99, 0, 0 } })), 'baseline')
+reset()
+step(dress())
+OUTFIT.model = 8
+check('a new model is a fresh baseline', step(dress({ c3 = { 99, 0, 0 } })), 'baseline')
+reset()
+step(dress())
+clock = clock + OUTFIT.maxGapMs + 1
+check('a gap above maxGapMs is a fresh baseline', OUTFIT.step(clock, 1, 7, { sig = dress({ c3 = { 99, 0, 0 } }), skip = false }), 'baseline')
+reset()
+step(dress())
+clock = clock + OUTFIT.maxGapMs - 1
+check('a gap just under maxGapMs is still judged', OUTFIT.step(clock, 1, 7, { sig = dress({ c3 = { 99, 0, 0 } }), skip = false }), 'restore')
+
+-- A script that keeps re-applying its outfit is left alone after maxRestores in the window.
+reset()
+step(dress())
+for i = 1, OUTFIT.maxRestores do
+    check('restore ' .. i, (step(dress({ c3 = { 90 + i, 0, 0 } }))), 'restore')
+end
+check('the next change parks the lane', (step(dress({ c3 = { 80, 0, 0 } }))), 'parking')
+check('a parked lane lets the change stand', step(dress({ c3 = { 81, 0, 0 } })), 'parked')
+check('and takes the standing outfit as baseline', OUTFIT.base.components[3][1], 81)
+-- Samples keep arriving every second while parked; age the park instead of jumping the clock.
+OUTFIT.suspendedAt = clock - OUTFIT.suspendMs
+check('the lane judges again once the park has run out', (step(dress({ c3 = { 82, 0, 0 } }))), 'restore')
+check('and the park is cleared', OUTFIT.suspendedAt, nil)
+
+-- Restores age out of the window.
+reset()
+step(dress())
+step(dress({ c3 = { 91, 0, 0 } }))
+clock = clock + OUTFIT.restoreWindowMs + 1
+OUTFIT.lastAt = clock
+check('an old restore no longer counts', #OUTFIT.restores, 1)
+step(dress({ c3 = { 92, 0, 0 } }))
+check('and is dropped from the list', #OUTFIT.restores, 1)
+
+-- read(): every native must answer, or the sample is unreadable.
+reset()
+world.GetPedDrawableVariation = function(_, slot) return 10 + slot end
+world.GetPedTextureVariation = function() return 1 end
+world.GetPedPaletteVariation = function() return 2 end
+world.GetPedPropIndex = function() return -1 end
+world.GetPedPropTextureIndex = function() return 0 end
+local sig = OUTFIT.read(1)
+check('a full read yields every component', sig.components[11][1], 21)
+check('and every prop', sig.props[7][1], -1)
+check('component 5 is never read', sig.components[5], nil)
+world.GetPedPropTextureIndex = nil
+check('a missing prop native makes the sample unreadable', OUTFIT.read(1), nil)
+world.GetPedPropTextureIndex = function() return 0 end
+world.GetPedPaletteVariation = function() return 'x' end
+check('a non-numeric answer makes the sample unreadable', OUTFIT.read(1), nil)
+
+return cases
+`;
+
+const L = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(L);
+const status = lauxlib.luaL_dostring(L, to_luastring(program));
+if (status !== lua.LUA_OK) {
+  const message = to_jsstring(lua.lua_tostring(L, -1));
+  assert.fail(`outfit lane vector failed: ${message}`);
+}
+const cases = lua.lua_tointeger(L, -1);
+console.log(`AntiChangeOutfit lane (real Lua VM): PASS (${cases} cases)`);

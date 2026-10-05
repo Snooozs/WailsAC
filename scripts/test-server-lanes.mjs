@@ -30,6 +30,7 @@ const claimPairing = between("        if previous then\n            state.previo
 const sanitizeLiveState = between("local function sanitizeClientLiveState(data, src)", "\n    return state\nend", "sanitizeClientLiveState", true);
 const killBlock = between("        -- Kill Player (magic bullet)", "        if antiSuperPunchActive and fists then", "kill lane");
 const pedArrival = between("    -- Population arrives in waves whenever the world changes under a player", "    -- END released ped arrival window", "ped arrival window");
+const objectSpawnBlock = between("    -- SpawnObject bans only an object that appears within the spawner's reach.", "    -- END SpawnObject proximity", "spawn object proximity");
 const releasedPedHelpers = between("    local function entityRemainsAttributedToPlayer(entity, sender)", "    local function readAntiThrowVehicleSpeed(", "released ped helpers");
 const releasedVehicleBan = between("    local function banUnattributedReleasedVehicle", "    local function handleReleasedVehicleCreation", "released vehicle ban");
 const warpBlock = between("                                -- Warp into a vehicle.", "                                if current then\n", "vehicle warp lane");
@@ -200,6 +201,7 @@ function GetEntityRoutingBucket(e) return entities[e] and entities[e].bucket or 
 function GetEntityPopulationType(e) return entities[e] and entities[e].popType or 5 end
 function GetEntityScript(e) return entities[e] and entities[e].script or nil end
 ${pedArrival}
+${objectSpawnBlock}
 ${releasedPedHelpers}
 ${releasedVehicleBan}
 ${foreignVehicle}
@@ -1101,6 +1103,93 @@ check('and neither cancels nor bans', cancelled + #bans, 0)
 pedWorld({ released = true, pos = vec(3, 4, 0) })
 check('the same ped is judged once the position is readable', handleUnattributedReleasedPed(400, 1), true)
 check('the radius stays well below ambient population distance', serverLaneState.releasedPedArrival.banRadius <= 15.0, true)
+
+-- ---- SpawnObject: only an object within the spawner's reach is banned ----
+-- Live report 2026-09-29: cheater and victim both kicked for the same unattributed object model.
+local objectModel = 4321
+local function objectWorld(fields)
+    reset()
+    grants, intents, devLogs = {}, {}, {}
+    serverLaneState.objectSpawn.loggedAt = {}
+    player(1, 101, { netId = 1001 })
+    fields.type, fields.owner, fields.model = 3, fields.owner or 1, objectModel
+    ped(700, fields)
+end
+local function provenance()
+    return grants.entity == true or WailsSessionSecurityPrivate.consumeInstalledEntityIntent(1, 3, objectModel)
+end
+-- The handler asks for provenance exactly once per object, before the helper judges.
+local function judgeObject() return serverLaneState.judgeUnattributedObject(700, 1, objectModel, provenance()) end
+
+objectWorld({ pos = vec(3, 4, 0) })
+check('an unattributed object at the spawner is handled', judgeObject(), true)
+check('and cancelled', cancelled, 1)
+check('and banned as SpawnObject', bans[1] and bans[1].detection, 'SpawnObject')
+check('the reason keeps its prefix', bans[1].reason:find('Created an unattributed player-owned object: 4321', 1, true) == 1, true)
+check('the reason carries the distance', bans[1].reason:find('dist=5.0m', 1, true) ~= nil, true)
+check('the reason carries the buckets', bans[1].reason:find('bucket=0/0', 1, true) ~= nil, true)
+check('the reason carries the owners', bans[1].reason:find('owner=1/1', 1, true) ~= nil, true)
+check('the reason carries the attachment', bans[1].reason:find('attachedTo=0', 1, true) ~= nil, true)
+check('the reason says nobody else is around', bans[1].reason:find('nearestOther=n/a', 1, true) ~= nil, true)
+check('the ban is written to the devlog too', #devLogs, 1)
+
+objectWorld({ pos = vec(14.5, 0, 0) })
+check('an object inside the radius is banned', judgeObject() and #bans, 1)
+objectWorld({ pos = vec(15.5, 0, 0) })
+check('an object just outside the radius is still handled', judgeObject(), true)
+check('and cancelled', cancelled, 1)
+check('but never banned', #bans, 0)
+check('and the skip is logged for the player', #devLogs, 1)
+check('the log says why', devLogs[1]:find('too far from the player', 1, true) ~= nil, true)
+check('the log carries the distance', devLogs[1]:find('dist=15.5m', 1, true) ~= nil, true)
+
+-- The scenario of the report: the object appears beside another player, far from the sender.
+objectWorld({ pos = vec(300, 0, 0) })
+player(2, 102, { netId = 1002, pos = vec(302, 0, 0) })
+check('an object beside someone else is cancelled', judgeObject(), true)
+check('without a ban for the sender', #bans, 0)
+check('the log names the player it appeared beside', devLogs[1]:find('nearestOther=2@2.0m', 1, true) ~= nil, true)
+
+objectWorld({ pos = vec(3, 4, 0) })
+player(2, 102, { netId = 1002, pos = vec(8, 4, 0) })
+judgeObject()
+check('a ban names the nearest other player', bans[1].reason:find('nearestOther=2@5.0m', 1, true) ~= nil, true)
+
+objectWorld({ pos = vec(3, 4, 0) })
+intents[objectModel] = true
+check('a server script intent attributes the object', judgeObject(), false)
+check('an attributed object is neither cancelled nor banned', cancelled + #bans, 0)
+objectWorld({ pos = vec(300, 0, 0) })
+grants.entity = true
+check('an attributed far object is untouched', judgeObject(), false)
+check('and neither cancelled nor banned', cancelled + #bans, 0)
+objectWorld({ pos = vec(300, 0, 0) })
+intents[objectModel] = true
+judgeObject()
+check('a far attributed object spends its own intent', intents[objectModel], nil)
+
+objectWorld({ pos = vec(3, 4, 0) })
+local realGetPlayerPedForObject = GetPlayerPed
+GetPlayerPed = function() return 0 end
+check('an unreadable sender position is handled', judgeObject(), true)
+GetPlayerPed = realGetPlayerPedForObject
+check('and is cancelled without a ban', cancelled .. '/' .. #bans, '1/0')
+
+objectWorld({ pos = vec(3, 4, 0) })
+local realDescribeObject = serverLaneState.describeObjectSpawn
+serverLaneState.describeObjectSpawn = function() error('boom') end
+check('a fault in the debug context never saves an object', judgeObject(), true)
+serverLaneState.describeObjectSpawn = realDescribeObject
+check('the ban is still issued', bans[1] and bans[1].detection, 'SpawnObject')
+check('the reason says the context is missing', bans[1].reason:find('(context unavailable)', 1, true) ~= nil, true)
+
+objectWorld({ pos = vec(300, 0, 0) })
+for _ = 1, 5 do judgeObject() end
+check('far-object skips are logged once per throttle window', #devLogs, 1)
+clock = clock + 6000
+judgeObject()
+check('and again after it', #devLogs, 2)
+check('the radius stays within a menu spawn distance', serverLaneState.objectSpawn.banRadius <= 20.0, true)
 
 -- ---- SpawnVehicle on the released (Type-5) lane ----
 local function carWorld(fields)

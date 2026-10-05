@@ -790,6 +790,8 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   assert.match(admit.slice(0, 1400), /local guardMarker = allowGuard == true and marker == 'guard' and invokingResource == 'monitor'\s*if not markerOk or marker ~= '6' and not guardMarker then return false end/);
   assert.match(admit.slice(0, 1400), /resourceState ~= 'started' and resourceState ~= 'starting' then return false end/);
   assert.match(admit.slice(0, 1400), /return bucket\.count <= 8/);
+  const outfitWitnessNatives = ['SetPedComponentVariation', 'SetPedPropIndex', 'ClearPedProp', 'ClearAllPedProps',
+    'SetPedRandomComponentVariation', 'SetPedRandomProps', 'SetPedDefaultComponentVariation'];
   const sharedGuardStart = sharedLua.indexOf('local injectionGuardNatives = {');
   const sharedGuard = sharedLua.slice(sharedGuardStart, sharedLua.indexOf('\n    }\n', sharedGuardStart));
   const provenanceChecked = sharedLua.slice(sharedLua.indexOf('local provenanceCheckedNatives = {'));
@@ -813,7 +815,10 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   const perFrame = ['SetPedMoveRateOverride', 'SetVehicleEngineTorqueMultiplier', 'SetWeaponDamageModifierThisFrame',
     'UpdateOnscreenKeyboard', 'SetMouseCursorActiveThisFrame', 'ShowCursorThisFrame', 'DisableAllControlActions',
     'DisableControlAction', 'RequestScaleformMovie', 'RequestScaleformMovie_2', 'RequestStreamedTextureDict', 'DrawSprite',
-    'CreateVehicleServerSetter'];
+    'CreateVehicleServerSetter',
+    // Clothing natives run in bursts at every skin load. Their injected calls only lose the
+    // AntiChangeOutfit witness; they are not reported as injection (AntiCodeInjection stays as it was).
+    ...outfitWitnessNatives];
   const hookSource = sharedLua.slice(sharedLua.indexOf('local function installHook('), sharedGuardStart);
   const hooked = new Set();
   for (const match of hookSource.matchAll(/install(?:EntityIntent)?Hook\('(\w+)'/g)) hooked.add(match[1]);
@@ -834,6 +839,7 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     'shared.lua and the client export must agree on the provenance-checked natives',
   );
   for (const name of sharedProvenanceNames) {
+    if (outfitWitnessNatives.includes(name)) continue;
     assert.ok(injectionNames.includes(name), `${name} must be reportable through ReportInstalledInjection`);
   }
   // The witness natives: the teleports behind the movement witness, the model swap behind the

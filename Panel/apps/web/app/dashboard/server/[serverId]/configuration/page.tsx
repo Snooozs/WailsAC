@@ -166,7 +166,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
       "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiFreeCam", "AntiFreeCamInput", "AntiFreeCamLookAway",
       "SpeedHack", "AntiNoRagdoll",
       "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
-      "AntiPedModelChange", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
+      "AntiPedModelChange", "AntiChangeOutfit", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
       "AntiSoloSession",
     ],
   },
@@ -510,6 +510,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiFrozenNoClip") {
     return "Detects noclip menus that freeze the player and move them every frame: a frozen player that keeps moving on three samples in a row. Put staff who use a noclip in a bypass group.";
+  }
+  if (key === "AntiChangeOutfit") {
+    return "Puts a player's clothing back when it changes without any instrumented resource asking for it (a menu's \"change outfit\"). Nobody is banned: the outfit is restored and the event goes to the dev log. It judges only while every resource with client code is integrated by the installer; a C# or ignored resource pauses it. A script that keeps re-applying its own outfit is left alone after three restores a minute.";
   }
   if (key === "AntiMovementStateAbuse") {
     return "Bans a player whose \"legitimate movement\" state never ends: jumping for 4+ seconds in mid-air, falling for 20+ seconds without a parachute, a moving ragdoll for 15+ seconds, climbing for 20+ seconds. Those states excuse the NoClip checks, so holding one is a way around them. Limits are estimates, not yet measured on a live server.";

@@ -2076,6 +2076,8 @@ function isIgnoredEvent(eventName) {
     "SetRunSprintMultiplierForPlayer", "SetSwimMultiplierForPlayer", "SetPedMoveRateOverride",
     "CreateCam", "CreateCamera", "CreateCamWithParams", "CreateCameraWithParams", "DestroyCam",
     "DestroyAllCams", "RenderScriptCams", "SetEntityInvincible", "SetPlayerInvincible", "SetEntityCanBeDamaged",
+    "SetPedComponentVariation", "SetPedPropIndex", "ClearPedProp", "ClearAllPedProps",
+    "SetPedRandomComponentVariation", "SetPedRandomProps", "SetPedDefaultComponentVariation",
   ]);
 
   function wrap(name, action, predicate, detailResolver) {
@@ -2167,6 +2169,12 @@ function isIgnoredEvent(eventName) {
   wrap("ResetEntityAlpha", "appearance", playerPedTarget, () => false);
   wrap("SetPedCanRagdoll", "appearance", playerPedTarget, (_ped, toggle) => toggle);
   wrap("SetPedCanRagdollFromPlayerImpact", "appearance", playerPedTarget, (_ped, toggle) => toggle);
+  // AntiChangeOutfit's witness: a resource dressing the player. Client-side only (client.lua), and
+  // like the other JS hooks without a provenance flag.
+  for (const name of [
+    "SetPedComponentVariation", "SetPedPropIndex", "ClearPedProp", "ClearAllPedProps",
+    "SetPedRandomComponentVariation", "SetPedRandomProps", "SetPedDefaultComponentVariation",
+  ]) wrap(name, "appearance", playerPedTarget);
   for (const name of ["SetEntityHealth", "ResurrectPed", "ReviveInjuredPed"]) {
     wrap(name, "protection", playerPedTarget);
   }

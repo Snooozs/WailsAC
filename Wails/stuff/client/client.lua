@@ -833,6 +833,8 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'IsEntityOnScreen', 'IsEntityOccluded', 'IsVehicleStopped', 'IsVehicleOnAllWheels',
     'GetVehiclePedIsEntering', 'GetPedParachuteState', 'IsEntityAttached', 'GetClosestVehicle',
     'GetSeatPedIsTryingToEnter',
+    'GetPedDrawableVariation', 'GetPedTextureVariation', 'GetPedPaletteVariation', 'GetPedPropIndex',
+    'GetPedPropTextureIndex', 'SetPedComponentVariation', 'SetPedPropIndex', 'ClearPedProp',
     'NetworkGetNetworkIdFromEntity', 'GetNetworkTime', 'SetEntityCoords',
     'GetControlNormal', 'GetTimeSinceLastInput', 'GetNuiCursorPosition', 'GetActiveScreenResolution',
     'SetCursorLocation', 'IsNuiFocused', 'IsHudComponentActive', 'IsDisabledControlPressed',
@@ -6370,6 +6372,7 @@ local trustedSessionState = {
     installedProtectionHolders = {},
     installedCameras = {},
     installedCameraActionAt = nil,
+    installedOutfitActionAt = nil,
     nuiFocusOwned = false,
     expectedResources = {},
     resourceHeartbeats = {},
@@ -9012,6 +9015,10 @@ if Trusted.registerInstalledActionExport then
         -- checks; a camera made by injected code must earn neither.
         CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
         DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
+        -- Dressing the player excuses a clothing change from AntiChangeOutfit; injected code must not
+        -- earn that (see Trusted.recordInstalledOutfitAction).
+        SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
+        SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
     }
     Trusted.InstalledProtectionStates = {
         SetEntityInvincible = 'invincible', SetPlayerInvincible = 'invincible',
@@ -9029,7 +9036,38 @@ if Trusted.registerInstalledActionExport then
         SetPlayerModel = true, GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,
         SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true, NetworkResurrectLocalPlayer = true,
     }
+    -- AntiChangeOutfit witness. A clothing native called by an integrated resource on the player's
+    -- own ped stamps the time; the lane explains a change it sees within a few seconds of the stamp.
+    -- Client-side only: it is never sent to the server and never becomes a grant. A call the
+    -- provenance walk could not account for (a menu injected into the resource) stamps nothing, which
+    -- is what makes its change read as unexplained.
+    Trusted.OutfitObservationNatives = {
+        SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
+        SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
+    }
+    function Trusted.recordInstalledOutfitAction(unmanaged)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or unmanaged == true
+        then
+            return false
+        end
+        local markerOk, marker = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceMetadata,
+            invokingResource,
+            'wails_shared_integration',
+            0
+        )
+        if not markerOk or marker ~= '6' then return false end
+        local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
+        if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
+        trustedSessionState.installedOutfitActionAt = privatePinnedNative('GetGameTimer')()
+        return true
+    end
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail, unmanaged)
+        if Trusted.type(nativeName) == 'string' and Trusted.OutfitObservationNatives[nativeName] == true then
+            return Trusted.recordInstalledOutfitAction(unmanaged)
+        end
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         local action = Trusted.type(nativeName) == 'string'
             and Trusted.installedActionNativeCategories[nativeName] or nil
@@ -18306,6 +18344,7 @@ end)
             FC.uninstrumented = found
             return found
         end
+        Trusted.UninstrumentedClientCode = FC.uninstrumentedClientCode
 
         -- The shared skips. Pure reads within one sample, so where in the sample they are read does
         -- not change their answer.
@@ -19342,6 +19381,132 @@ end, 'noClipV1V15')
         return value == true or value == 1
     end
 
+    -- AntiChangeOutfit. A menu's "change outfit" rewrites the player's clothing from a runtime the
+    -- installer does not see. The installer hooks every clothing native in every integrated
+    -- resource and tells this file when one dressed the player (trustedSessionState.
+    -- installedOutfitActionAt; provenance-checked, so a call injected into a resource stamps
+    -- nothing). A change in the worn components or props that no integrated resource asked for
+    -- within witnessWindowMs is put back. Nobody is banned: the verdict is client-side, and the one
+    -- way an honest change reads as unexplained is a clothing script the installer cannot see (C#,
+    -- IgnoredScripts), so the lane judges only while every resource with client code is integrated.
+    -- A script that keeps re-applying its own outfit would fight the restore forever: after
+    -- maxRestores in restoreWindowMs the lane parks itself for suspendMs.
+    --   * Component 5 (bags, parachute) is ignored: the game changes it by itself.
+    --   * Prop 0 (hat, helmet) is ignored in a vehicle and settleAfterVehicleMs after leaving it:
+    --     the game puts a helmet on a rider by itself.
+    --   * The worker polls at 850-1150ms, so maxGapMs and witnessWindowMs must each exceed two polls
+    --     (Falle Nr. 5): a late tick must not reset the baseline, and a witness must still be young
+    --     when the next sample looks.
+    local OUTFIT = {
+        components = { 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11 },
+        props = { 0, 1, 2, 6, 7 },
+        witnessWindowMs = 4000,
+        settleAfterVehicleMs = 5000,
+        maxGapMs = 3000,
+        maxRestores = 3,
+        restoreWindowMs = 60000,
+        suspendMs = 300000,
+        ped = 0, model = 0, base = nil, lastAt = 0, lastInVehicleAt = nil,
+        restores = {}, suspendedAt = nil,
+    }
+
+    function OUTFIT.read(ped)
+        local components, props = {}, {}
+        for _, slot in Trusted.ipairs(OUTFIT.components) do
+            local drawable = legacyNcNative('GetPedDrawableVariation', nil, ped, slot)
+            local texture = legacyNcNative('GetPedTextureVariation', nil, ped, slot)
+            local palette = legacyNcNative('GetPedPaletteVariation', nil, ped, slot)
+            if Trusted.type(drawable) ~= 'number' or Trusted.type(texture) ~= 'number'
+                or Trusted.type(palette) ~= 'number'
+            then
+                return nil
+            end
+            components[slot] = { drawable, texture, palette }
+        end
+        for _, slot in Trusted.ipairs(OUTFIT.props) do
+            local index = legacyNcNative('GetPedPropIndex', nil, ped, slot)
+            local texture = legacyNcNative('GetPedPropTextureIndex', nil, ped, slot)
+            if Trusted.type(index) ~= 'number' or Trusted.type(texture) ~= 'number' then return nil end
+            props[slot] = { index, texture }
+        end
+        return { components = components, props = props }
+    end
+
+    -- The slots whose worn drawable or texture differs between two reads. The palette is carried
+    -- for the restore but never compared.
+    function OUTFIT.diff(base, sig, helmetExempt)
+        local components, props = {}, {}
+        for _, slot in Trusted.ipairs(OUTFIT.components) do
+            local was, now = base.components[slot], sig.components[slot]
+            if was[1] ~= now[1] or was[2] ~= now[2] then components[#components + 1] = slot end
+        end
+        for _, slot in Trusted.ipairs(OUTFIT.props) do
+            local was, now = base.props[slot], sig.props[slot]
+            if (was[1] ~= now[1] or was[2] ~= now[2]) and not (slot == 0 and helmetExempt) then
+                props[#props + 1] = slot
+            end
+        end
+        return components, props
+    end
+
+    -- One sample. ctx: sig (nil = unreadable), skip, explained, helmetExempt. Returns 'baseline',
+    -- 'same', 'explained', 'parked', 'parking', or 'restore' with the changed component and prop slots.
+    function OUTFIT.step(now, ped, model, ctx)
+        local sig = ctx.sig
+        if sig == nil or ctx.skip or OUTFIT.ped ~= ped or OUTFIT.model ~= model or OUTFIT.base == nil
+            or (now - OUTFIT.lastAt) % 4294967296 > OUTFIT.maxGapMs
+        then
+            OUTFIT.ped, OUTFIT.model, OUTFIT.base, OUTFIT.lastAt = ped, model, sig, now
+            return 'baseline'
+        end
+        OUTFIT.lastAt = now
+        local components, props = OUTFIT.diff(OUTFIT.base, sig, ctx.helmetExempt)
+        if #components == 0 and #props == 0 then
+            OUTFIT.base = sig
+            return 'same'
+        end
+        if ctx.explained then
+            OUTFIT.base = sig
+            return 'explained'
+        end
+        if OUTFIT.suspendedAt ~= nil then
+            if (now - OUTFIT.suspendedAt) % 4294967296 < OUTFIT.suspendMs then
+                OUTFIT.base = sig
+                return 'parked'
+            end
+            OUTFIT.suspendedAt = nil
+        end
+        local kept = {}
+        for _, at in Trusted.ipairs(OUTFIT.restores) do
+            if (now - at) % 4294967296 < OUTFIT.restoreWindowMs then kept[#kept + 1] = at end
+        end
+        OUTFIT.restores = kept
+        if #kept >= OUTFIT.maxRestores then
+            OUTFIT.suspendedAt = now
+            OUTFIT.restores = {}
+            OUTFIT.base = sig
+            return 'parking'
+        end
+        kept[#kept + 1] = now
+        return 'restore', components, props
+    end
+
+    function OUTFIT.restore(ped, components, props)
+        for _, slot in Trusted.ipairs(components) do
+            local was = OUTFIT.base.components[slot]
+            legacyNcNative('SetPedComponentVariation', nil, ped, slot, was[1], was[2], was[3])
+        end
+        for _, slot in Trusted.ipairs(props) do
+            local was = OUTFIT.base.props[slot]
+            if was[1] < 0 then
+                legacyNcNative('ClearPedProp', nil, ped, slot)
+            else
+                legacyNcNative('SetPedPropIndex', nil, ped, slot, was[1], was[2], true)
+            end
+        end
+    end
+    -- END AntiChangeOutfit
+
     local function legacyNcStrike(name, threshold, windowMs, reason)
         local now = legacyNcNative('GetGameTimer', 0)
         local startedAt = legacyNc.counterTimes[name]
@@ -19559,6 +19724,42 @@ end, 'noClipV1V15')
             else
                 legacyNc.stateRuns = {}
                 legacyNc.statePed = 0
+            end
+            -- AntiChangeOutfit (OUTFIT above): puts back a clothing change no integrated resource asked
+            -- for. Own switch; it restores and logs, it never reports and never bans.
+            if isDetectionEnabled('AntiChangeOutfit') then
+                local outfitOk, outfitError = Trusted.pcall(function()
+                    local ped = legacyNcNative('PlayerPedId', 0)
+                    local now = legacyNcNative('GetGameTimer', 0)
+                    local present = ped ~= 0 and legacyNcNative('DoesEntityExist', false, ped)
+                    local inVehicle = present and stateFlag(legacyNcNative('IsPedInAnyVehicle', false, ped, false))
+                    if inVehicle then OUTFIT.lastInVehicleAt = now end
+                    local skip = not present
+                        or stateFlag(legacyNcNative('IsPedDeadOrDying', false, ped, true))
+                        or stateFlag(legacyNcNative('IsCutscenePlaying', false))
+                        or stateFlag(legacyNcNative('IsPlayerSwitchInProgress', false))
+                    local witnessAt = trustedSessionState.installedOutfitActionAt
+                    local verdict, components, props = OUTFIT.step(now, ped, legacyNcNative('GetEntityModel', 0, ped), {
+                        skip = skip,
+                        sig = not skip and OUTFIT.read(ped) or nil,
+                        helmetExempt = inVehicle == true or (OUTFIT.lastInVehicleAt ~= nil
+                            and (now - OUTFIT.lastInVehicleAt) % 4294967296 < OUTFIT.settleAfterVehicleMs),
+                        explained = (witnessAt ~= nil and (now - witnessAt) % 4294967296 < OUTFIT.witnessWindowMs)
+                            or Trusted.UninstrumentedClientCode(now) == true,
+                    })
+                    if verdict == 'restore' then
+                        OUTFIT.restore(ped, components, props)
+                        Trusted.devLog(Trusted.string.format(
+                            'AntiChangeOutfit restored %d components and %d props nobody asked to change',
+                            #components, #props
+                        ))
+                    elseif verdict == 'parking' then
+                        Trusted.devLog('AntiChangeOutfit parked for five minutes: the outfit keeps being changed')
+                    end
+                end)
+                if not outfitOk then reportScriptError('gameplay:changeOutfit', outfitError) end
+            else
+                OUTFIT.base, OUTFIT.restores, OUTFIT.suspendedAt = nil, {}, nil
             end
             local noClipActive = legacyNcEnabled()
             if not noClipActive then

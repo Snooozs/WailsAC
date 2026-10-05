@@ -2558,6 +2558,41 @@ deployed/getestet.
   gibt keinen serverseitigen Gegenpart, das Urteil bleibt clientseitig und ist damit spoofbar (ein Hook
   auf `IsPedJumping` & Co. belügt auch diese Lane; der Gegenpart wären OneSync-Reads, nicht gebaut).
   Test: `test-legacy-detection-coverage.mjs`.
+- **`SpawnObject` bannt nur in Reichweite des Spawners (Stand 2026-10-05, von Claude; nach Regel Nr. 2
+  autorisiert; nie auf einem FXServer gelaufen).** Livebericht 2026-09-29: ein Cheater-Objekt riss das Opfer
+  mit in den Kick, gleiches Modell, zwei Kick-only-Treffer hintereinander. Ursache nicht belegt; wahrscheinlich
+  führt der Client des Opfers ein ausnutzbares Script aus, das ohne Intent ein Netz-Objekt erzeugt. Heute
+  urteilt `serverLaneState.judgeUnattributedObject` nach der Attributionsprüfung (Intent/Grant, für jedes
+  Objekt, damit ein legitimer Server-Spawn seinen Intent verbraucht): ein Objekt bis `objectSpawn.banRadius`
+  (15 m) vom Ped des Senders wird gecancelt **und** gebannt, ein weiter entferntes oder ein Objekt bei
+  nicht lesbarer Position nur gecancelt und im Dev-Log des Senders vermerkt (gedrosselt). Die Ban-Reason trägt
+  Kontext (`dist`, `bucket`, `script`, `owner=aktuell/erster`, `attachedTo`, `nearestOther`), damit ein
+  Wiederholungsfall allein aus dem Panel diagnostizierbar ist. Restlücke: ein Menü, das das Objekt erst
+  weiter als 15 m entfernt erzeugt, wird nicht mehr gebannt. Test: `test-server-lanes.mjs`.
+- **`AntiChangeOutfit` (Stand 2026-10-05, von Claude; nach Regel Nr. 2 autorisiert, Schalter aus und in der
+  Beta-Liste; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Ein Menü-"Change Outfit" schreibt
+  die Kleidung aus einer Runtime um, die der Installer nicht sieht. `shared.lua`/`shared.js` hooken auf dem
+  Client sieben Kleidungs-Natives (`SetPedComponentVariation`, `SetPedPropIndex`, `ClearPedProp`,
+  `ClearAllPedProps`, `SetPedRandomComponentVariation`, `SetPedRandomProps`,
+  `SetPedDefaultComponentVariation`) nur auf dem eigenen Ped; der Export `ObserveInstalledAction` stempelt
+  daraus `installedOutfitActionAt` (rein lokal, nie zum Server, nie ein Grant). Ein Aufruf, den die
+  Provenance-Prüfung nicht erklärt (Menü, in die Resource injiziert), stempelt nichts. Die Lane sitzt als
+  Geschwisterblock im `noClipLegacy`-Worker (kein neuer Worker, kein Roster-Eintrag): sie liest alle
+  Komponenten (außer 5) und die Props 0/1/2/6/7 des eigenen Peds; eine Änderung, die kein Stempel der letzten
+  4 s erklärt, wird auf den zuletzt akzeptierten Stand **zurückgesetzt**. **Kein Report, kein Ban**: das Urteil
+  ist clientseitig, und ein Kleidungs-Script, das der Installer nicht sieht, ist der einzige Weg, wie eine
+  ehrliche Änderung unerklärt aussieht. Deshalb urteilt die Lane nur, solange jede gestartete Resource mit
+  Client-Code integriert ist (`Trusted.UninstrumentedClientCode`, derselbe Check wie bei `AntiFreeCamInput`);
+  C# oder `IgnoredScripts` pausieren sie. Weitere Fehlalarm-Schutzmaßnahmen: Prop 0 im Fahrzeug und 5 s danach
+  (das Spiel setzt Helme selbst), Komponente 5 nie, Ped-/Modellwechsel, Tod, Cutscene, Charakterwechsel und
+  jede Lücke > 3 s setzen nur die Baseline neu; nach 3 Resets pro Minute parkt sich die Lane 5 min, damit sie nie
+  gegen ein Script ankämpft, das sein eigenes Outfit immer wieder setzt. Die sieben Natives bleiben bewusst
+  **außerhalb** der Injection-Guard-Liste (Skin-Loads rufen sie in Bursts; ein Eintrag dort hätte
+  `AntiCodeInjection` bei Bestandskunden verbreitert). Bekannte Grenzen: ein Menü-Wechsel innerhalb von 4 s
+  nach einer legitimen Änderung bleibt verborgen; JS-Resources haben keine Stack-Prüfung (ein Witness kann dort
+  gefälscht werden, wie bei den anderen JS-Hooks); Haare/Overlays/Head-Blend werden nicht beobachtet. Neuer
+  Schlüssel steht in `CONFIGURATION_KEYS_SINCE_WIDE_POLICY`. Tests: `test-outfit-lane.mjs` (echte Lua-VM,
+  Mutationen geprüft), `test-legacy-detection-coverage.mjs`, `test-shared-installer.mjs`.
 - **`AntiNativeHookSpoof` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, Schalter
   aus; nie auf einem FXServer gelaufen).** Hooks unterhalb von Lua (`MachoHookNative`) belügen jede
   Runtime gleich, die Runtime-Parity-Lane sieht sie nicht. hexmenu setzt beim Laden, vor jeder

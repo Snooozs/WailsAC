@@ -510,6 +510,20 @@
       Kamerapause? (6) Gegentest mit einem echten Internal-Menü (V1 Klick, V3 Bewegung, V4 Sprung). (7)
       Resmon des Workers (100/40 ms).
 
+- [ ] **`SpawnObject`-Reichweite und `AntiChangeOutfit` live verifizieren (Stand 2026-10-05).** Beide nur
+      statisch/fengari geprüft, `AntiChangeOutfit` aus. (1) `SpawnObject`: den Vorfall vom 2026-09-29
+      nachstellen (Menü spawnt ein Objekt neben/auf einem Opfer) und die Ban-Reason beider Spieler lesen
+      (`dist`, `owner=aktuell/erster`, `nearestOther`, `script`): wurde das Opfer wirklich nur gecancelt, und
+      wenn nein, welcher Pfad hat es gebannt? Gegentest: Server-Script-Spawn (Intent) und ein Objekt weiter
+      als 15 m bleiben ohne Ban. (2) `AntiChangeOutfit`: Dev-Log beobachten (`AntiChangeOutfit restored …`).
+      Gegentests, die nie zurückgesetzt werden dürfen: Kleidungsladen, Charakter-Creator, Umkleide,
+      Multichar, Job-Uniform, Revive/Respawn, Motorrad mit Helm, Fallschirm, `illenium-appearance`/
+      `esx_skin`/`qb-clothing`. Menü-"Change Outfit" muss zurückgesetzt werden. Prüfen, ob ein
+      Bestandsserver mit C#/`IgnoredScripts` die Lane stummschaltet (gewollt) und ob Escrow-Skin-Scripts
+      einen Stempel liefern. Resmon des `noClipLegacy`-Workers mit der Lane an (~58 Native-Reads pro
+      Sample). (3) Läuft die Wiederherstellung gegen ein Script, das jeden Frame sein Outfit setzt, nach
+      3 Resets in den Park?
+
 - [ ] **`AntiVehicleModifications`-Fahrzeug-Reset live verifizieren (Stand 2026-09-30).** Mit
       `EnableBans` an (Evidence-Fenster): Menü-Boost auslösen, nach dem Report muss das Auto sofort auf
       Serienwerte zurückfallen und dort bleiben. Gegentest: Nitro-Script aus einer instrumentierten
