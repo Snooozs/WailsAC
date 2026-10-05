@@ -834,6 +834,33 @@ function WailsSessionSecurityPrivate.bypassListSet(list, lowered)
     end
     return set
 end
+-- The lowercased GetPlayerIdentifiers set of one connection. FXServer fixes a player's identifiers
+-- when the connection is accepted, so the set is built once per connection epoch instead of on every
+-- bypass question (owner decision 2026-10-05). Only final server IDs with a live epoch are cached:
+-- playerConnecting's temporary handles (65536 and up) have no epoch and can be handed to the next
+-- connecting player, and the epoch counter never repeats, so a reused server ID never inherits the
+-- previous player's set. playerDropped clears the entry with the epoch.
+WailsSessionSecurityPrivate.bypassIdentifierSets = {}
+function WailsSessionSecurityPrivate.bypassIdentifierSet(src)
+    local epoch = src <= 65535 and WailsSessionSecurityPrivate.connectionEpochs[src] or nil
+    if epoch ~= nil then
+        local memo = WailsSessionSecurityPrivate.bypassIdentifierSets[src]
+        if memo ~= nil and memo.epoch == epoch then return memo.set end
+    end
+    local set = {}
+    local ok, identifiers = trustedPcall(GetPlayerIdentifiers, src)
+    if ok and type(identifiers) == 'table' then
+        for index = 1, #identifiers do
+            local value = identifiers[index]
+            if type(value) == 'string' then set[value:lower()] = true end
+        end
+        if epoch ~= nil then
+            WailsSessionSecurityPrivate.bypassIdentifierSets[src] = { epoch = epoch, set = set }
+        end
+    end
+    return set
+end
+
 function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
     src = tonumber(src)
     if not src or src <= 0 or GetPlayerName(src) == nil then return false end
@@ -862,14 +889,7 @@ function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
             end
             if covers then
                 if identifierSet == nil then
-                    identifierSet = {}
-                    local ok, identifiers = trustedPcall(GetPlayerIdentifiers, src)
-                    if ok and type(identifiers) == 'table' then
-                        for index = 1, #identifiers do
-                            local value = identifiers[index]
-                            if type(value) == 'string' then identifierSet[value:lower()] = true end
-                        end
-                    end
+                    identifierSet = WailsSessionSecurityPrivate.bypassIdentifierSet(src)
                 end
                 if type(group.identifiers) == 'table' then
                     local wanted = WailsSessionSecurityPrivate.bypassListSet(group.identifiers, true)
@@ -9730,6 +9750,7 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.clientBootGenerations[src] = nil
     WailsSessionSecurityPrivate.clientBrowserGenerations[src] = nil
     WailsSessionSecurityPrivate.connectionEpochs[src] = nil
+    WailsSessionSecurityPrivate.bypassIdentifierSets[src] = nil
     WailsSessionSecurityPrivate.actionGrants[src] = nil
     WailsSessionSecurityPrivate.clientReportActionWindows[src] = nil
     WailsSessionSecurityPrivate.clientMovementWitnesses[src] = nil

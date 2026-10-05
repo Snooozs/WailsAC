@@ -362,13 +362,22 @@ local function chance(p) return rand(1000) <= p * 1000 end
             return aceGrants[tostring(src) .. '|' .. tostring(object)] == true
         end,
         nonExemptibleDetections = { ${nonExemptibleTypes.map((type) => `${type} = true`).join(", ")} },
+        connectionEpochs = sharedEpochs,
     }
     ${source}
     return function(newLog, ...) log = newLog return WailsSessionSecurityPrivate.hasGameplayBypass(...) end
 end)()`;
-  const program = `${RNG}
+  // withEpochs = false: no connection epoch exists, so the per-connection identifier cache cannot
+  // engage and the shipped code must match the reference call for call, GetPlayerIdentifiers
+  // included. withEpochs = true: every player has an epoch and a new identifier list always comes
+  // with a new epoch (a reconnect), as on FXServer; answers and ACE calls must still match, and
+  // GetPlayerIdentifiers may run at most once per (source, epoch) - except for a temporary
+  // connection handle above 65535, which is never cached.
+  const program = (withEpochs) => `${RNG}
 local log
-identifiersBySrc, aceGrants, sharedWails = {}, {}, { RuntimeSettings = {} }
+identifiersBySrc, aceGrants, sharedWails, sharedEpochs = {}, {}, { RuntimeSettings = {} }, {}
+local withEpochs = ${withEpochs}
+local nextEpoch = 0
 local shipped = ${instance(shippedBypassBlock)}
 local reference = ${instance(REFERENCE_HAS_GAMEPLAY_BYPASS)}
 
@@ -409,10 +418,15 @@ local function randomGroups()
     for i = 1, rand(5) - 1 do groups[i] = randomGroup() end
     return groups
 end
+local srcs = { 1, 2, 3, 4, 5, 6, 70000 }
 local function randomPlayers()
     identifiersBySrc = {}
-    for src = 1, 6 do
+    for _, src in ipairs(srcs) do
         if chance(0.85) then identifiersBySrc[src] = randomList(identifierPool, 4, cased, true) end
+        if withEpochs then
+            nextEpoch = nextEpoch + 1
+            sharedEpochs[src] = identifiersBySrc[src] and nextEpoch or nil
+        end
     end
     aceGrants = {}
     for src = 1, 6 do
@@ -422,6 +436,14 @@ local function randomPlayers()
     end
 end
 
+local function withoutIds(list)
+    local out = {}
+    for _, entry in ipairs(list) do
+        if entry:sub(1, 4) ~= 'ids:' then out[#out + 1] = entry end
+    end
+    return table.concat(out, ',')
+end
+local idReads, idReadsByEpoch, tempReads, tempAsks = 0, {}, 0, 0
 local calls, trues = 0, 0
 for round = 1, 400 do
     if round % 25 == 1 then randomPlayers() end
@@ -438,7 +460,7 @@ for round = 1, 400 do
                 if chance(0.2) then group.detections = randomList(detectionNames, 4, nil, true) end
             end
         end
-        local src = pick({ 1, 2, 3, 4, 5, 6, 7, '2', 0, -3, 'x' })
+        local src = pick({ 1, 2, 3, 4, 5, 6, 7, '2', 0, -3, 'x', 70000 })
         local detectionType = pick({ 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiCheatTamper', 'Manuell', 'AntiKill', 'Unknown', '', false })
         if detectionType == false then detectionType = nil end
         local logA, logB = {}, {}
@@ -447,16 +469,49 @@ for round = 1, 400 do
         calls = calls + 1
         if a then trues = trues + 1 end
         if a ~= b then error(('hasGameplayBypass differs at round %d step %d: shipped=%s reference=%s'):format(round, step, tostring(a), tostring(b))) end
-        if table.concat(logA, ',') ~= table.concat(logB, ',') then
-            error(('call sequence differs at round %d: %s / %s'):format(round, table.concat(logA, ','), table.concat(logB, ',')))
+        if not withEpochs then
+            if table.concat(logA, ',') ~= table.concat(logB, ',') then
+                error(('call sequence differs at round %d: %s / %s'):format(round, table.concat(logA, ','), table.concat(logB, ',')))
+            end
+        else
+            if withoutIds(logA) ~= withoutIds(logB) then
+                error(('ACE call sequence differs at round %d: %s / %s'):format(round, table.concat(logA, ','), table.concat(logB, ',')))
+            end
+            local readsHere = 0
+            for _, entry in ipairs(logA) do
+                if entry:sub(1, 4) == 'ids:' then readsHere = readsHere + 1 end
+            end
+            if readsHere > 1 then error('more than one identifier read in one call') end
+            local numeric = tonumber(src)
+            if numeric == 70000 and identifiersBySrc[70000] then
+                local referenceReads = 0
+                for _, entry in ipairs(logB) do
+                    if entry:sub(1, 4) == 'ids:' then referenceReads = referenceReads + 1 end
+                end
+                if readsHere ~= referenceReads then error('a temporary connection handle must never be cached') end
+                tempAsks = tempAsks + referenceReads
+                tempReads = tempReads + readsHere
+            elseif readsHere > 0 then
+                local key = tostring(numeric) .. '@' .. tostring(sharedEpochs[numeric])
+                if idReadsByEpoch[key] then error('identifiers read twice for one connection: ' .. key) end
+                idReadsByEpoch[key] = true
+                idReads = idReads + 1
+            end
         end
     end
 end
 assert(trues > 500 and trues < calls - 500, 'the vectors must exercise both answers: ' .. trues .. '/' .. calls)
-return calls .. ':' .. trues
+if withEpochs then
+    assert(idReads > 20, 'the epoch vector must build identifier sets: ' .. idReads)
+    assert(tempAsks > 20, 'the epoch vector must exercise a temporary handle: ' .. tempAsks)
+end
+return calls .. ':' .. trues .. ':' .. idReads
 `;
-  const result = run("hasGameplayBypass differential", program);
+  const result = run("hasGameplayBypass differential", program(false));
   console.log(`hasGameplayBypass: shipped == reference over ${result.split(":")[0]} calls (${result.split(":")[1]} exempt)`);
+  const epochResult = run("hasGameplayBypass per-connection identifier cache", program(true));
+  const [epochCalls, epochTrues, epochReads] = epochResult.split(":");
+  console.log(`hasGameplayBypass with epochs: same answers over ${epochCalls} calls (${epochTrues} exempt), ${epochReads} identifier reads, one per connection`);
 }
 
 // ---- 2. bypassed() cache ------------------------------------------------------------------------

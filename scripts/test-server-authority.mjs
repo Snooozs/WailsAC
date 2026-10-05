@@ -222,6 +222,7 @@ const bypassVector = `
   local WailsSessionSecurityPrivate = {
     isPlayerAceAllowed = function(src, object) return aceGrants[tostring(src) .. '|' .. object] == true end,
     nonExemptibleDetections = { ${nonExemptibleTypes.map((type) => `${type} = true`).join(", ")} },
+    connectionEpochs = { [1] = 11, [2] = 12, [3] = 13 },
   }
 ${bypassSource}
 
@@ -303,8 +304,31 @@ ${bypassSource}
       identifiers = { 'license:aaa' }, aceObjects = {}, detections = { 'AntiCheatTamper' } },
   }
   assert(has(1, 'AntiCheatTamper') == false, 'naming a protected type must not exempt it')
+
+  -- Identifiers are read once per connection epoch. A reused server ID gets a new epoch and must
+  -- be judged on its own identifiers, never on the previous player's cached set.
+  Wails.RuntimeSettings.BypassGroups = {
+    { name = 'Staff', enabled = true, allDetections = true,
+      identifiers = { 'license:bbb' }, aceObjects = {}, detections = {} },
+  }
+  assert(has(2, 'NoClip') == true)
+  identifiersBySrc[2] = { 'license:zzz' }
+  WailsSessionSecurityPrivate.connectionEpochs[2] = 99
+  assert(has(2, 'NoClip') == false, 'a new connection must not inherit the old identifier set')
+  -- Without an epoch (playerConnecting's temporary handle) nothing is cached.
+  identifiersBySrc[70000] = { 'license:bbb' }
+  assert(has(70000, 'NoClip') == true)
+  identifiersBySrc[70000] = { 'license:zzz' }
+  assert(has(70000, 'NoClip') == false, 'a temporary handle must be read fresh every time')
+  WailsSessionSecurityPrivate.connectionEpochs[70000] = 5
+  identifiersBySrc[70000] = { 'license:bbb' }
+  assert(has(70000, 'NoClip') == true)
+  identifiersBySrc[70000] = { 'license:zzz' }
+  assert(has(70000, 'NoClip') == false, 'a handle above 65535 must never be cached even with an epoch')
   return true
 `;
+assert(server.includes("WailsSessionSecurityPrivate.connectionEpochs[src] = nil\n    WailsSessionSecurityPrivate.bypassIdentifierSets[src] = nil"),
+  "playerDropped must clear the identifier set together with the connection epoch");
 assert.equal(
   lauxlib.luaL_loadstring(bypassVm, to_luastring(bypassVector)),
   lua.LUA_OK,

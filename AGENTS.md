@@ -3055,7 +3055,10 @@ Fünf Eigenschaften sind im Laufzeit-Vektor festgehalten und dürfen nicht aufge
 Legacy-Suite merkt sich die Antwort pro Spieler und Scope höchstens `BYPASS_SCOPE_CACHE_TTL_MS`. Eine
 Policy-Änderung (`gameplayBypassPolicyGeneration`, also jede Bypass-Gruppe aus dem Panel) und ein Reconnect
 (Connection-Epoch) verwerfen den Eintrag sofort; die 5 s betreffen nur ACE-Objekte einer Gruppe, deren
-Mitgliedschaft sich zur Laufzeit über `server.cfg`/txAdmin ändert.
+Mitgliedschaft sich zur Laufzeit über `server.cfg`/txAdmin ändert. Die kleingeschriebene
+`GetPlayerIdentifiers`-Menge eines Spielers wird pro Verbindung einmal gebaut (`bypassIdentifierSet`,
+Schlüssel ist die Connection-Epoch, gelöscht mit ihr in `playerDropped`), weil FXServer die Identifier einer
+Verbindung beim Annehmen festlegt. Temporäre `playerConnecting`-Handles (> 65535) werden nie gecacht.
 
 **Gruppenlisten werden nie in place geändert (Stand 2026-10-04).** `hasGameplayBypass` läuft über den
 Bypass-Cache der Gameplay-Lanes für jeden Scope jedes Spielers alle 5 s neu und vergleicht
