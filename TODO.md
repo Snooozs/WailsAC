@@ -524,6 +524,21 @@
       Sample). (3) Läuft die Wiederherstellung gegen ein Script, das jeden Frame sein Outfit setzt, nach
       3 Resets in den Park?
 
+- [ ] **`AntiHeadingNoClip` und `AntiNoGround` live verifizieren (Stand 2026-10-07).** Beide aus, Beta,
+      nur statisch/fengari geprüft. Die Schwellen stammen aus dem Log **eines** Menüs bei 100-ms-Takt; im
+      Worker laufen sie im ~1-s-Takt, das ist **nicht** das, was getestet wurde. (1) Heading: mit dem
+      Noclip-Menü die Kamera dauerhaft drehen, im Dev-Log/Panel muss nach ~3 s ein Ban kommen, auch bei
+      Blick nach Osten und Süden (360°-Naht). Gegentests, die nie bannen dürfen: Vorwärtslaufen mit
+      schnellem Kameraschwenk, kurz antippen und stehen bleiben, Joggen, Schwimmen (Wasser), Zielen, Cover,
+      Nahkampf/Lock-on, Emotes und Szenarien (dort ist **keine** Ausnahme gebaut), Auto fahren mit Kamera
+      hinter dem Fahrzeug (wird nicht beurteilt), Fallschirm, Leiter. (2) Boden: im Noclip hoch in der
+      Luft bleiben (> 20 m) und prüfen, ob `AntiNoGround` auslöst oder die `falling`-Ausnahme es verschluckt
+      (das Noclip-Menü des Owners meldet `IsPedFalling` = true). Gegentests ohne Ban: Boot/Zug/Prop als
+      Boden, Leiter, Kran, Hubschrauber-Absprung, Fallschirm, Teleport und Spawn (Kollision noch nicht
+      geladen), Charakter-Creator, Aufzüge, Carry-Scripts. Ein Noclip knapp über dem Boden sieht
+      `AntiNoGround` nie. Staff mit Noclip gehört in eine Bypass-Gruppe. (3) Resmon des `noClipV1V15`-Workers
+      mit beiden an (neun Raycasts pro Sekunde).
+
 - [ ] **`AntiVehicleModifications`-Fahrzeug-Reset live verifizieren (Stand 2026-09-30).** Mit
       `EnableBans` an (Evidence-Fenster): Menü-Boost auslösen, nach dem Report muss das Auto sofort auf
       Serienwerte zurückfallen und dort bleiben. Gegentest: Nitro-Script aus einer instrumentierten

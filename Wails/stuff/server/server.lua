@@ -446,6 +446,7 @@ local WailsSessionSecurityPrivate = {
         AntiSpawnIsolatedVehicles = { entity = true },
         AntiFrozenNoClip = { movement = true },
         AntiMovementStateAbuse = { movement = true },
+        AntiHeadingNoClip = { movement = true }, AntiNoGround = { movement = true },
         AntiBlinkTeleport = { movement = true },
         AntiReplicatedFastRun = { movement = true },
         AntiReplicatedInvisible = { appearance = true, protection = true },

@@ -2603,6 +2603,42 @@ deployed/getestet.
   gefälscht werden, wie bei den anderen JS-Hooks); Haare/Overlays/Head-Blend werden nicht beobachtet. Neuer
   Schlüssel steht in `CONFIGURATION_KEYS_SINCE_WIDE_POLICY`. Tests: `test-outfit-lane.mjs` (echte Lua-VM,
   Mutationen geprüft), `test-legacy-detection-coverage.mjs`, `test-shared-installer.mjs`.
+- **`AntiHeadingNoClip` / `AntiNoGround` (Stand 2026-10-07, von Claude; Detection-Logik des Owners, nach
+  Regel Nr. 2 mit Doppelbestätigung eingebaut; beide aus und in der Beta-Liste; nie auf einem FXServer
+  gelaufen, Checkliste in TODO.md).** Zwei kleine Client-Checks im Zyklus des `noClipV1V15`-Workers, aber
+  unter **eigenen** Schaltern (nicht unter `NoClip`: sonst wären sie mit dem nächsten Bundle bei jedem
+  Bestandskunden mit `NoClip` an ungetestet scharf, Regel Nr. 4) und mit eigenen Report-Typen, nie `NoClip`.
+  Der Worker wartet nur bei allen drei Schaltern aus im 9-s-Leerlauf. Beide laufen in einem eigenen
+  `pcall`: ein Native-Fehler in einem Beta-Check darf kein Worker-Fault (`reportScriptError`, Isolation)
+  werden, er startet nur die Serie neu.
+  * **Heading:** nicht laufend/rennend/sprintend, nicht in First Person, nicht am Zielen, Ped **und**
+    Kamera haben sich seit dem letzten Sample gedreht, und das Ped-Heading liegt innerhalb
+    `toleranceDeg` (0,6°) der Kamera; 3 solche Samples innerhalb von `hitWindowMs` (4 s, über zwei Polls)
+    bannen. Ein Sample, in dem sich nur eines von beiden gedreht hat, hält die Serie. Die Toleranz ist
+    gemessen, nicht geraten: am Noclip-Menü des Owners (100-ms-Takt) liegen Ped und Kamera in Ruhe um ein
+    Float-Bit (1,5e-5°) auseinander und beim Drehen um 0,06–0,5°, weil das Heading der Kamera einen Frame
+    hinterherläuft; ein exakter `==` traf nur in Frames mit stehender Kamera. Winkel werden im Kreis
+    verglichen (die Kamera liefert −180..180, das Heading 0..360). **Owner-Entscheidung:** kein
+    Falling-/Ragdoll-/Climbing-/Attach-Skip im Heading-Check, weil ein Noclip-Menü den Ped genau in diese
+    Zustände bringt (im Log stand `falling` im Noclip) und ein vom Menü schaltbarer Skip eine Umgehung ist.
+    Schwimmen ist nur **im Wasser** ausgenommen (`IsEntityInWater`, auf Land nicht fälschbar). Fahrzeuge,
+    Tote, Cutscene und Charakterwechsel werden nicht beurteilt; Cover, Nahkampf, Emotes und Szenarien sind
+    **nicht** ausgenommen (offenes Fehlalarm-Risiko, steht in TODO.md).
+  * **Boden:** neun Rays (Mitte + acht Punkte auf 3 m) von 5 m über bis 20 m unter dem Ped, Flags
+    `1 | 2 | 16` (Map, Fahrzeuge, Objekte: Boot, Zug und Custom-Props als Boden zählen); ein Treffer genügt
+    als Boden. Kein Boden auf 2 aufeinanderfolgenden Samples bannt. Ausgenommen: fallend, schwimmend,
+    kletternd, Fallschirm (Freifall oder Schirmzustand), angehängt/getragen, eingefroren, Bildschirm
+    ausgeblendet und **Kollision um den Ped nicht geladen** (Spawn/Teleport). Das ist dieselbe Klasse wie
+    das entfernte `AntiNoClipDescent` und der V16-Wall-Probe (beide vom Owner gestrichen); der Owner hat sie
+    trotzdem ausdrücklich wieder gewollt. **Restlücken:** ein Noclip knapp über dem Boden wird nie gesehen,
+    und die `falling`-Ausnahme verschluckt den Check, wenn das Menü den Ped in `falling` hält.
+  * **Takt:** die Heading-Schwellen wurden bei 100 ms gemessen, der Worker pollt im ~1-s-Takt
+    (950–1050 ms, in `test-wails-security.mjs`/`test-detection-evasion.mjs` gepinnt); drei Treffer
+    heißen hier also etwa drei Sekunden Kamerabewegung am Stück. Ein schnellerer Takt bräuchte die
+    Batch-Form von `internalCheat`/`freeCam` (`resumeOnly`-Waits) und ändert den gepinnten Worker.
+  * Server: `AntiHeadingNoClip`/`AntiNoGround` in `clientReportActionCategories` (`movement`: ein offenes
+    Server-Grant-Fenster nimmt aus). Neue Schlüssel in `CONFIGURATION_KEYS_SINCE_WIDE_POLICY` (Detection-
+    Key-Grenze). Tests: `test-heading-ground.mjs` (echte Lua-VM, 71 Fälle, 9 Mutationen).
 - **`AntiNativeHookSpoof` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, Schalter
   aus; nie auf einem FXServer gelaufen).** Hooks unterhalb von Lua (`MachoHookNative`) belügen jede
   Runtime gleich, die Runtime-Parity-Lane sieht sie nicht. hexmenu setzt beim Laden, vor jeder

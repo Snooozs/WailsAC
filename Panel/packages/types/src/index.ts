@@ -472,6 +472,8 @@ export const DETECTION_GROUPS = [
       "NoClip",
       "AntiFrozenNoClip",
       "AntiMovementStateAbuse",
+      "AntiHeadingNoClip",
+      "AntiNoGround",
       "SpeedHack",
       "Invisible",
       "AntiLuaMenu",
@@ -699,6 +701,8 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiTxAdminSpoof: false,
   AntiFrozenNoClip: false,
   AntiMovementStateAbuse: false,
+  AntiHeadingNoClip: false,
+  AntiNoGround: false,
   AntiStateBagCrash: false,
   AntiRemoteVehicleControl: false,
   AntiVehicleTelekinesis: false,
@@ -809,6 +813,7 @@ export const UNVERIFIED_DETECTIONS: readonly string[] = [
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
   "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiFreeCamInput", "AntiFreeCamLookAway",
   "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit",
+  "AntiHeadingNoClip", "AntiNoGround",
 ];
 
 /** Client-created entities never carry server provenance: an installed hook mints an entity intent
@@ -1142,7 +1147,7 @@ export const WIDE_CONFIGURATION_MIN_VERSION = "0.3.72";
  * version this change is actually published as: set too low, a resource that predates the key gets it
  * on the wire and fails auth; set too high, the switch just has no effect until that version. */
 export const BAN_HOLOGRAM_SETTING_MIN_VERSION = "0.4.26";
-export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiFreeCamInput", "AntiFreeCamLookAway", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiMovementStateAbuse", "AntiChangeOutfit"];
+export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiFreeCamInput", "AntiFreeCamLookAway", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiMovementStateAbuse", "AntiChangeOutfit", "AntiHeadingNoClip", "AntiNoGround"];
 
 /** Canonical serializer shared by Panel writes and ingress reads. Prisma's `Int` is JSON-safe,
  * but retain explicit runtime guards so a rolling deployment or malformed test fixture cannot

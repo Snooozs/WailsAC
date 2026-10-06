@@ -800,6 +800,8 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetEntitySpeed', 'GetAmmoInPedWeapon', 'IsPedInAnyVehicle', 'GetEntityHealth', 'GetPedArmour',
     'GetEntityMatrix', 'GetFinalRenderedCamCoord', 'GetFollowPedCamViewMode',
     'GetEntityCollisionDisabled',
+    -- AntiHeadingNoClip / AntiNoGround (inside the noClipV1V15 worker).
+    'GetEntityHeading', 'StartShapeTestRay', 'HasCollisionLoadedAroundEntity',
     'GetRenderingCam', 'IsCinematicCamRendering', 'IsCinematicIdleCamRendering',
     'IsPlayerSwitchInProgress', 'IsCutscenePlaying', 'IsPlayerCamControlDisabled', 'IsPauseMenuActive',
     'IsEntityVisible', 'IsEntityVisibleToScript', 'GetEntityAlpha', 'GetUsingnightvision',
@@ -19069,6 +19071,167 @@ threadRuntime.create(function()
         state.lastCoordsAt = nil
     end
 
+    -- AntiHeadingNoClip and AntiNoGround. Two cheap checks that run in this worker's cycle (~1s)
+    -- but under their own switches, so enabling NoClip never turns them on and they work with
+    -- NoClip off. Each reports its own type, never NoClip.
+    --
+    -- AntiHeadingNoClip: a noclip menu points the ped along the camera every frame. A normal ped
+    -- only turns with the camera while it walks, aims or is in first person, so a ped that is not
+    -- walking and whose heading turned together with the camera, and now sits within
+    -- toleranceDeg of it, is following the camera. toleranceDeg is not an exact comparison on
+    -- purpose: measured on a live menu, ped and camera differ by one float bit (1.5e-5 deg) when
+    -- the camera is still and by 0.06-0.5 deg while it turns, because the heading trails the
+    -- camera by a frame. Confirmed over `confirm` such samples, the series is held across samples
+    -- where one of the two did not turn and dropped after hitWindowMs (more than two polls,
+    -- Falle Nr. 5). Deliberately no falling/ragdoll/climbing skip: a noclip menu puts the ped
+    -- into exactly those states, and a skip a menu can switch on is a bypass. What is skipped is
+    -- what really steers the heading from the camera: walking/running/sprinting, aiming,
+    -- first-person view and swimming in water (IsEntityInWater, which a menu cannot fake on land).
+    --
+    -- AntiNoGround: no map, vehicle or object collision within rayDown below any of nine rays
+    -- around the ped, on `confirm` consecutive samples. Skipped for every state in which a ped
+    -- is legitimately far from any ground or where collision is not there yet (falling,
+    -- swimming, climbing, parachute, attached/carried, frozen, collision not loaded around the
+    -- ped after a spawn or teleport, screen faded out).
+    local HEADING = {
+        toleranceDeg = 0.6, movedDeg = 0.05, confirm = 3, hitWindowMs = 4000,
+        ped = 0, rot = nil, cam = nil, hits = 0, lastHitAt = 0,
+    }
+    local GROUND = {
+        confirm = 2, rayUp = 5.0, rayDown = 20.0,
+        -- 1 map + 2 vehicles + 16 objects: a boat, a train or a custom prop used as a floor is
+        -- ground too.
+        flags = 19,
+        -- Centre plus eight points on a 3m circle (2.1 = 3 * 0.7 on the diagonals).
+        offsets = {
+            { 0.0, 0.0 }, { 3.0, 0.0 }, { -3.0, 0.0 }, { 0.0, 3.0 }, { 0.0, -3.0 },
+            { 2.1, 2.1 }, { -2.1, 2.1 }, { 2.1, -2.1 }, { -2.1, -2.1 },
+        },
+        ped = 0, hits = 0,
+    }
+
+    local function headingDelta(a, b)
+        local diff = Trusted.math.abs(a - b) % 360.0
+        if diff > 180.0 then diff = 360.0 - diff end
+        return diff
+    end
+
+    local function sampleHeading(ped, now)
+        local rot = privatePinnedNative('GetEntityHeading')(ped) % 360.0
+        local cam = privatePinnedNative('GetFinalRenderedCamRot')(2).z % 360.0
+        local lastRot, lastCam, lastPed = HEADING.rot, HEADING.cam, HEADING.ped
+        HEADING.ped, HEADING.rot, HEADING.cam = ped, rot, cam
+        if lastRot == nil or lastPed ~= ped then
+            HEADING.hits = 0
+            return
+        end
+        -- A sample in which only one of the two turned says nothing either way: the series is held.
+        if headingDelta(rot, lastRot) <= HEADING.movedDeg or headingDelta(cam, lastCam) <= HEADING.movedDeg then
+            return
+        end
+        if privatePinnedNative('IsPedWalking')(ped) or privatePinnedNative('IsPedRunning')(ped)
+            or privatePinnedNative('IsPedSprinting')(ped)
+            or privatePinnedNative('GetFollowPedCamViewMode')() == 4
+            or privatePinnedNative('IsPlayerFreeAiming')(privatePinnedNative('PlayerId')())
+            or (privatePinnedNative('IsPedSwimming')(ped) and privatePinnedNative('IsEntityInWater')(ped))
+        then
+            HEADING.hits = 0
+            return
+        end
+        local gap = headingDelta(rot, cam)
+        if gap >= HEADING.toleranceDeg then
+            HEADING.hits = 0
+            return
+        end
+        if HEADING.hits > 0 and (now - HEADING.lastHitAt) % 4294967296 > HEADING.hitWindowMs then
+            HEADING.hits = 0
+        end
+        HEADING.hits = HEADING.hits + 1
+        HEADING.lastHitAt = now
+        if HEADING.hits >= HEADING.confirm then
+            HEADING.hits = 0
+            trustedBanPlayer('AntiHeadingNoClip', Trusted.string.format(
+                'Ped heading followed the camera on %d samples (last gap %.3f deg)', HEADING.confirm, gap
+            ))
+        end
+    end
+
+    local function groundBelow(ped)
+        local coords = privatePinnedNative('GetEntityCoords')(ped)
+        local startRay = privatePinnedNative('StartShapeTestRay')
+        local readRay = privatePinnedNative('GetShapeTestResult')
+        for i = 1, #GROUND.offsets do
+            local x = coords.x + GROUND.offsets[i][1]
+            local y = coords.y + GROUND.offsets[i][2]
+            local ray = startRay(
+                x, y, coords.z + GROUND.rayUp, x, y, coords.z - GROUND.rayDown, GROUND.flags, ped, 0
+            )
+            local _, hit = readRay(ray)
+            if hit == true or hit == 1 then return true end
+        end
+        return false
+    end
+
+    local function sampleGround(ped)
+        if GROUND.ped ~= ped then
+            GROUND.ped, GROUND.hits = ped, 0
+        end
+        if privatePinnedNative('IsPedFalling')(ped) or privatePinnedNative('IsPedSwimming')(ped)
+            or privatePinnedNative('IsPedClimbing')(ped) or privatePinnedNative('IsEntityAttached')(ped)
+            or privatePinnedNative('IsEntityPositionFrozen')(ped) or privatePinnedNative('IsScreenFadedOut')()
+            or privatePinnedNative('IsPedInParachuteFreeFall')(ped)
+            or privatePinnedNative('GetPedParachuteState')(ped) > 0
+            or not privatePinnedNative('HasCollisionLoadedAroundEntity')(ped)
+        then
+            GROUND.hits = 0
+            return
+        end
+        if groundBelow(ped) then
+            GROUND.hits = 0
+            return
+        end
+        GROUND.hits = GROUND.hits + 1
+        if GROUND.hits >= GROUND.confirm then
+            GROUND.hits = 0
+            trustedBanPlayer('AntiNoGround', Trusted.string.format(
+                'No ground within %dm below the ped on %d consecutive samples', GROUND.rayDown, GROUND.confirm
+            ))
+        end
+    end
+
+    local function resetNoClipExtras()
+        HEADING.ped, HEADING.rot, HEADING.cam, HEADING.hits = 0, nil, nil, 0
+        GROUND.ped, GROUND.hits = 0, 0
+    end
+
+    local function sampleNoClipExtras(headingActive, groundActive)
+        if not headingActive and not groundActive then
+            resetNoClipExtras()
+            return
+        end
+        local ped = privatePinnedNative('PlayerPedId')()
+        if ped == 0 or not privatePinnedNative('DoesEntityExist')(ped)
+            or privatePinnedNative('IsPedDeadOrDying')(ped, true)
+            or privatePinnedNative('IsPedInAnyVehicle')(ped, false)
+            or privatePinnedNative('IsCutscenePlaying')()
+            or privatePinnedNative('IsPlayerSwitchInProgress')()
+        then
+            resetNoClipExtras()
+            return
+        end
+        local now = privatePinnedNative('GetGameTimer')()
+        if headingActive then
+            sampleHeading(ped, now)
+        else
+            HEADING.ped, HEADING.rot, HEADING.cam, HEADING.hits = 0, nil, nil, 0
+        end
+        if groundActive then
+            sampleGround(ped)
+        else
+            GROUND.ped, GROUND.hits = 0, 0
+        end
+    end
+
     while true do
         waitForGameplayDetection(
             'noClipV1V15',
@@ -19076,6 +19239,8 @@ threadRuntime.create(function()
         )
         local cycleOk, cycleError = true, nil
         local noClipActive = isDetectionEnabled('NoClip')
+        local headingActive = isDetectionEnabled('AntiHeadingNoClip')
+        local groundActive = isDetectionEnabled('AntiNoGround')
         if not noClipActive then
             state.armed = false
             resetCurrentNoClip(0)
@@ -19286,8 +19451,13 @@ threadRuntime.create(function()
                 end
             end, true)
         end
+        -- Beta checks, isolated on purpose: a native that errors on some client build must not
+        -- become a worker fault (reportScriptError, session isolation) for a detection that is off
+        -- by default. A failed sample only restarts its series.
+        local extrasOk = Trusted.pcall(sampleNoClipExtras, headingActive, groundActive)
+        if not extrasOk then resetNoClipExtras() end
         commitGameplayDetection('noClipV1V15', cycleOk, cycleError)
-        if not noClipActive and clientFullyInitialized then Trusted.Citizen.Wait(9000) end
+        if not noClipActive and not headingActive and not groundActive and clientFullyInitialized then Trusted.Citizen.Wait(9000) end
     end
 end, 'noClipV1V15')
 

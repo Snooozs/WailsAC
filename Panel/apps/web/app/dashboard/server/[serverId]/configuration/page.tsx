@@ -164,7 +164,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Client Detections",
     description: "Prevent client-side cheats and exploits",
     detections: [
-      "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiFreeCam", "AntiFreeCamInput", "AntiFreeCamLookAway",
+      "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiHeadingNoClip", "AntiNoGround", "AntiFreeCam", "AntiFreeCamInput", "AntiFreeCamLookAway",
       "SpeedHack", "AntiNoRagdoll",
       "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
       "AntiPedModelChange", "AntiChangeOutfit", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
@@ -518,6 +518,12 @@ function optionDescription(key: string) {
   }
   if (key === "AntiMovementStateAbuse") {
     return "Bans a player whose \"legitimate movement\" state never ends: jumping for 4+ seconds in mid-air, falling for 20+ seconds without a parachute, a moving ragdoll for 15+ seconds, climbing for 20+ seconds. Those states excuse the NoClip checks, so holding one is a way around them. Limits are estimates, not yet measured on a live server.";
+  }
+  if (key === "AntiHeadingNoClip") {
+    return "Detects noclip menus that point the player along the camera: a player who is not walking, aiming or swimming whose heading turns together with the camera and stays within 0.6 degrees of it on three samples in a row. Not yet measured on a live server; put staff who use a noclip in a bypass group.";
+  }
+  if (key === "AntiNoGround") {
+    return "Detects a player with no ground (map, vehicle or object collision) within 20 metres below them on two samples in a row. Skipped while falling, swimming, climbing, under a parachute, carried, frozen or while collision is still loading. Not yet measured on a live server; a player standing on something that has no collision would be banned, so test it first.";
   }
   if (key === "AntiStateBagCrash") {
     return "Detects oversized replicated state bags a player writes to crash nearby players (progress props, attach objects, emote particles). The value is cleared before the ban.";

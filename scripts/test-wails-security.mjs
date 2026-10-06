@@ -5044,8 +5044,11 @@ assert.match(
 assert.match(noclipDraft, /local ragdoll = privatePinnedNative\('IsPedRagdoll'\)\(ped\)/);
 assert.match(noclipDraft, /local falling = privatePinnedNative\('IsPedFalling'\)\(ped\)/);
 assert.match(noclipDraft, /local climbing = privatePinnedNative\('IsPedClimbing'\)\(ped\)/);
+// The V1-V15 body only: AntiHeadingNoClip/AntiNoGround define their own helpers ahead of the loop and
+// read their own states under their own switches.
+const noclipLoopBody = noclipDraft.slice(noclipDraft.indexOf("    while true do"));
 for (const name of ["IsPedFalling", "IsPedRagdoll", "IsPedClimbing"]) {
-  assert.equal(noclipDraft.split(`privatePinnedNative('${name}')(ped)`).length - 1, 1, `${name} is read once per sample`);
+  assert.equal(noclipLoopBody.split(`privatePinnedNative('${name}')(ped)`).length - 1, 1, `${name} is read once per sample`);
 }
 assert.match(noclipDraft, /if falling and ragdoll\s*and privatePinnedNative\('IsPedRunningRagdollTask'\)\(ped\)\s*and not privatePinnedNative\('CanPedRagdoll'\)\(ped\)\s*then\s*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
 assert.match(noclipDraft, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
@@ -17692,8 +17695,9 @@ const detectionGroupsBlock = blockBetween(
 );
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
-// 143 since AntiNoClipDescent was removed (2026-10-02), 144 with AntiChangeOutfit (2026-10-05).
-assert.equal(legacyDetectionItems.length, 144, "legacy/current detection catalog unexpectedly changed");
+// 143 since AntiNoClipDescent was removed (2026-10-02), 144 with AntiChangeOutfit (2026-10-05),
+// 146 with AntiHeadingNoClip and AntiNoGround (2026-10-07).
+assert.equal(legacyDetectionItems.length, 146, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
