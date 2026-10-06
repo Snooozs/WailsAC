@@ -919,6 +919,12 @@ export type RuntimeLicenseSettings = {
   /** Teleport strikes within the existing eight-second window. Absent means two. */
   TeleportDetectionThreshold?: number;
   WailsConnectionLogs?: boolean;
+  /** Shows the floating "banned by Wails" hologram to nearby players when a ban lands. Absent means
+   * shown, which is how every shipped resource behaves. Only ever sent as `false`, and only to
+   * resources from BAN_HOLOGRAM_SETTING_MIN_VERSION on: no older resource recognizes the key, and
+   * an unknown runtime key takes the whole auth response down (see the Vier-Stellen-Vertrag in
+   * AGENTS.md). */
+  BanHologram?: boolean;
   BanDuration: number;
   BanIpAddress: boolean;
   BanMessage: string;
@@ -1085,6 +1091,13 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
   } else {
     delete result.AntiNewDiscordAccount;
   }
+  // The opposite polarity of the two above: the feature is on unless switched off, so only the
+  // explicit `false` goes on the wire and absence reads as "shown" to every version.
+  if (input.BanHologram === false) {
+    result.BanHologram = false;
+  } else {
+    delete result.BanHologram;
+  }
 
   for (const [key, defaultValue] of Object.entries(RUNTIME_LICENSE_SETTINGS_DEFAULTS)) {
     if (key === "BypassGroups") continue;
@@ -1124,6 +1137,11 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
  * WIDE_CONFIGURATION_MIN_VERSION on, which accept 1024. A new detection key goes into this list. */
 export const LEGACY_CONFIGURATION_KEY_LIMIT = 128;
 export const WIDE_CONFIGURATION_MIN_VERSION = "0.3.72";
+
+/** First resource release whose ingress.js and server.lua accept `BanHologram`. Must be at least the
+ * version this change is actually published as: set too low, a resource that predates the key gets it
+ * on the wire and fails auth; set too high, the switch just has no effect until that version. */
+export const BAN_HOLOGRAM_SETTING_MIN_VERSION = "0.4.26";
 export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiFreeCamInput", "AntiFreeCamLookAway", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiMovementStateAbuse", "AntiChangeOutfit"];
 
 /** Canonical serializer shared by Panel writes and ingress reads. Prisma's `Int` is JSON-safe,
@@ -1167,6 +1185,9 @@ export function toLicensePolicySnapshot(license: {
   // comes from the authenticated connection, not potentially stale ServerInfo telemetry.
   if (!clientVersion || compareWailsVersions(clientVersion, "0.2.47") < 0) {
     delete runtimeSettings.TeleportDetectionThreshold;
+  }
+  if (!clientVersion || compareWailsVersions(clientVersion, BAN_HOLOGRAM_SETTING_MIN_VERSION) < 0) {
+    delete runtimeSettings.BanHologram;
   }
   const legacyDetectionPolicy = toLegacyDetectionPolicy(license.settings);
   if (!clientVersion || compareWailsVersions(clientVersion, "0.2.49") < 0) {

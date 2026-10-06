@@ -59,6 +59,9 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   // name at all, but the dashboard still needs to store and read the toggle back.
   AntiSteamBan: false,
   AntiNewDiscordAccount: false,
+  // Storage only, for the same reason: RUNTIME_LICENSE_SETTINGS_DEFAULTS omits it so `true` (the
+  // default) never travels to a resource that does not know the key.
+  BanHologram: true,
   LegacyDetectionPolicy: defaultLegacyDetectionPolicy(),
 });
 
@@ -84,6 +87,8 @@ export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseS
     ...supportedSettings,
     WailsConnectionLogs: typeof supportedSettings.WailsConnectionLogs === "boolean"
       ? supportedSettings.WailsConnectionLogs : true,
+    BanHologram: typeof supportedSettings.BanHologram === "boolean"
+      ? supportedSettings.BanHologram : true,
     TeleportDetectionThreshold: Number.isInteger(supportedSettings.TeleportDetectionThreshold)
       && Number(supportedSettings.TeleportDetectionThreshold) >= 1
       && Number(supportedSettings.TeleportDetectionThreshold) <= 5

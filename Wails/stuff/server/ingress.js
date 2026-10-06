@@ -225,6 +225,9 @@ const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     // actually enables one - see toRuntimeLicenseSettings in @wails/types.
     'AntiSteamBan',
     'AntiNewDiscordAccount',
+    // Opposite polarity: the Panel only ever sends `false`, and only to resources new enough to
+    // list it here (BAN_HOLOGRAM_SETTING_MIN_VERSION in @wails/types).
+    'BanHologram',
 ]);
 
 function validRuntimeSettings(value) {
@@ -263,6 +266,7 @@ function validRuntimeSettings(value) {
             || typeof value.DisableBypassesForAdmins === 'boolean')
         && (value.AntiSteamBan === undefined || typeof value.AntiSteamBan === 'boolean')
         && (value.AntiNewDiscordAccount === undefined || typeof value.AntiNewDiscordAccount === 'boolean')
+        && (value.BanHologram === undefined || typeof value.BanHologram === 'boolean')
         // Bounds mirror the Panel's zod schema and the Lua validator. Absent is the normal case:
         // the Panel only sends this once a license actually has a group.
         && (value.BypassGroups === undefined

@@ -121,6 +121,7 @@ const SETTINGS_GROUPS = [
     description: "General server and resource behavior",
     fields: [
       ["WailsConnectionLogs", "Wails Connection Logs", "boolean"],
+      ["BanHologram", "Ban hologram", "boolean"],
       ["EnableAntiBackdoors", "Enable anti-backdoors", "boolean"],
       ["StopServerWhenDetected", "Stop server on backdoor detection", "boolean"],
       ["IgnoredScripts", "Ignored scripts (comma separated)", "list"],
@@ -337,6 +338,7 @@ const CONFIGURATION_CATEGORY_ICONS: Record<string, LucideIcon> = Object.fromEntr
 
 const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | string[]>> = Object.freeze({
   WailsConnectionLogs: true,
+  BanHologram: true,
   EnableDiscordLogs: false,
   ShowIpAddress: true,
   MainWebhook: "",
@@ -639,6 +641,9 @@ function optionDescription(key: string) {
   }
   if (key === "WailsConnectionLogs") {
     return "Shows the Wails connection notification at the top of the player's screen when joining. Enabled by default. Turning it off only hides this NUI message; protection and connection logs are unchanged. Requires Wails 0.2.49 or newer.";
+  }
+  if (key === "BanHologram") {
+    return "Shows a floating Wails logo and \"banned by our anticheat\" text over a banned player to everyone within 60 m. Enabled by default. Turning it off only hides this effect; bans are unchanged. Requires Wails 0.4.26 or newer.";
   }
   if (key === "AntiFreeCam") {
     return "Detects detached or contradictory camera views. The pencil lets you exempt exact resource:camera-type pairs while their registered camera is rendering. Requires the Wails Lua/JS integration in that resource; other detections remain active.";

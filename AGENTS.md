@@ -647,6 +647,12 @@ an Bypass-Holder. Prototyp: `test/test_detections/[Not_Testet]/ban_hologram/`.
   `threadRuntime.create`-Threads ablehnt.
   Genau ein registrierter Thread liest die Position, löscht den alten Clown und spawnt den neuen;
   dadurch race-frei.
+- **Abschaltbar (2026-10-06, Owner-Auftrag, nicht ausgerollt):** `RuntimeLicenseSettings.BanHologram`
+  (System settings, „Ban hologram“) unterdrückt nur den `broadcastBanHologram`-Aufruf, nie den Ban.
+  Standard an; das Panel sendet ausschließlich ein explizites `false`, und nur an Resources ab
+  `BAN_HOLOGRAM_SETTING_MIN_VERSION` (`@wails/types`, aktuell `0.4.26` — beim Release auf die echte
+  Versionsnummer setzen). Vier-Stellen-Vertrag erfüllt, `server.lua`s Obergrenze `seen > 26`.
+  Ausrollen: erst Resource, dann Panel (Regel Nr. 4).
 - **Native-Exec-Guard:** `CreateRuntimeTxd`, `CreatePed`, `SetEntityInvincible`, `SetEntityCollision`,
   `FreezeEntityPosition`, `SetEntityAlpha`, `DeleteEntity` stehen in `PROTECTED_EXEC_NATIVES`; jeder
   Aufruf ist ein **literaler** `privatePinnedNative('Name')(...)` auf eigener Zeile — `native()`s

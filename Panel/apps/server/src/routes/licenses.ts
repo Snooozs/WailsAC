@@ -391,6 +391,9 @@ const settingsRecordSchema = z
     if (settings.WailsConnectionLogs !== undefined && typeof settings.WailsConnectionLogs !== "boolean") {
       ctx.addIssue({ code: "custom", path: ["WailsConnectionLogs"], message: "Wails Connection Logs must be a boolean." });
     }
+    if (settings.BanHologram !== undefined && typeof settings.BanHologram !== "boolean") {
+      ctx.addIssue({ code: "custom", path: ["BanHologram"], message: "Ban hologram must be a boolean." });
+    }
     if (settings.TeleportDetectionThreshold !== undefined
       && !z.number().int().min(1).max(5).safeParse(settings.TeleportDetectionThreshold).success) {
       ctx.addIssue({

@@ -2468,7 +2468,7 @@ assert.match(
 );
 assert.match(
   server,
-  /if seen < 16 or seen > 25 then return nil end/,
+  /if seen < 16 or seen > 26 then return nil end/,
   "the runtime settings key count must tolerate a Panel with or without the additive keys",
 );
 // An additive runtime setting has to be optional in ingress.js's allowlist too. It validates the
@@ -2480,7 +2480,7 @@ assert.match(nodeTransport, /value\.ClientLoaderBlacklist === undefined/);
 // server.lua's validator. This list rejects the whole auth response before Lua sees it, so one
 // missing name is not a tolerated extra - it is "control-plane protocol was malformed" for the
 // entire fleet, which is what shipping DevMode/AutoUpdate Panel-first caused on 2026-08-30.
-for (const additiveRuntimeSetting of ["DevMode", "AutoUpdate"]) {
+for (const additiveRuntimeSetting of ["DevMode", "AutoUpdate", "BanHologram"]) {
   assert.match(
     nodeTransport,
     new RegExp(`ROLLING_RUNTIME_SETTING_KEYS = new Set\\(\\[[\\s\\S]*?'${additiveRuntimeSetting}',[\\s\\S]*?\\]\\)`),
@@ -2492,6 +2492,14 @@ for (const additiveRuntimeSetting of ["DevMode", "AutoUpdate"]) {
     `${additiveRuntimeSetting} must default instead of failing a snapshot from an older Panel`,
   );
 }
+
+// The ban hologram switch is cosmetic and defaults to shown: only an explicit false hides it, and
+// it sits on the existing broadcast call, never on the ban itself.
+assert.match(
+  server,
+  /banPositionState\.position\s*\n\s*and Wails\.RuntimeSettings\.BanHologram ~= false\s*\n\s*then\s*\n\s*pcall\(WailsSessionSecurityPrivate\.broadcastBanHologram/,
+  "BanHologram == false must suppress only the hologram broadcast",
+);
 
 // A resource that cannot authenticate because it is older than the control plane must still be
 // able to fetch the signed bundle that fixes it, or an outdated fleet stays down until someone

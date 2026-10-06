@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  BAN_HOLOGRAM_SETTING_MIN_VERSION,
   CONFIGURATION_KEYS_SINCE_WIDE_POLICY,
   DEFAULT_LICENSE_CONFIGURATION,
   LEGACY_CONFIGURATION_KEY_LIMIT,
@@ -35,6 +36,23 @@ describe("authoritative ingress policy snapshots", () => {
     expect(older?.runtimeSettings).not.toHaveProperty("WailsConnectionLogs");
     expect(current?.legacyDetectionPolicy.FreeCamWhitelist).toEqual(["shop:DEFAULT_SCRIPTED_CAMERA"]);
     expect(current?.runtimeSettings.WailsConnectionLogs).toBe(false);
+  });
+  it("sends BanHologram only as an explicit false and only to resources that know the key", async () => {
+    dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1, configuration: { AntiFreeCam: true }, gameplayProofEnabled: false,
+      settings: { BanHologram: false },
+    });
+    const older = await loadLicensePolicySnapshot("license-1", BAN_HOLOGRAM_SETTING_MIN_VERSION.replace(/\d+$/, (patch) => String(Number(patch) - 1)));
+    const unknown = await loadLicensePolicySnapshot("license-1");
+    const current = await loadLicensePolicySnapshot("license-1", BAN_HOLOGRAM_SETTING_MIN_VERSION);
+    expect(older?.runtimeSettings).not.toHaveProperty("BanHologram");
+    expect(unknown?.runtimeSettings).not.toHaveProperty("BanHologram");
+    expect(current?.runtimeSettings.BanHologram).toBe(false);
+
+    dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1, configuration: { AntiFreeCam: true }, gameplayProofEnabled: false,
+      settings: { BanHologram: true },
+    });
+    const enabled = await loadLicensePolicySnapshot("license-1", BAN_HOLOGRAM_SETTING_MIN_VERSION);
+    expect(enabled?.runtimeSettings).not.toHaveProperty("BanHologram");
   });
   it("gates the new client detection settings on the authenticated resource version", async () => {
     dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1,

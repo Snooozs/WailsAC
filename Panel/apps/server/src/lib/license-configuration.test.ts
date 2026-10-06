@@ -26,6 +26,13 @@ describe("license settings", () => {
     expect(withLicenseSettingsDefaults({ WailsConnectionLogs: false }).WailsConnectionLogs).toBe(false);
     expect(withLicenseSettingsDefaults({ WailsConnectionLogs: "false" }).WailsConnectionLogs).toBe(true);
   });
+  it("defaults the ban hologram on, preserves explicit off and registers the setting", () => {
+    expect(defaultLicenseSettings().BanHologram).toBe(true);
+    expect(licenseSettingKeys.has("BanHologram")).toBe(true);
+    expect(withLicenseSettingsDefaults({}).BanHologram).toBe(true);
+    expect(withLicenseSettingsDefaults({ BanHologram: false }).BanHologram).toBe(false);
+    expect(withLicenseSettingsDefaults({ BanHologram: "false" as unknown as boolean }).BanHologram).toBe(true);
+  });
   it("keeps existing policy values when adding the optional detection settings", () => {
     const policy = defaultLegacyDetectionPolicy();
     const { LuaMenuWhitelist: _list, FreeCamWhitelist: _cameras, VehicleSpeedToleranceKmh: _speed, ...previous } = policy;
