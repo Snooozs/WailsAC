@@ -419,7 +419,6 @@ local WailsSessionSecurityPrivate = {
         Teleport = { movement = true }, SpeedHack = { movement = true }, NoClip = { movement = true },
         AntiTeleportInVehicle = { movement = true }, AntiSuperJump = { movement = true },
         AntiFreeCam = { camera = true }, AntiSpectate = { camera = true },
-        AntiFreeCamInput = { camera = true }, AntiFreeCamLookAway = { camera = true },
         AntiNightVisions = { camera = true },
         Invisible = { appearance = true }, AntiPedModelChange = { appearance = true },
         AntiChangeOutfit = { appearance = true },
@@ -444,9 +443,6 @@ local WailsSessionSecurityPrivate = {
         AntiIllegalHits = { weapon = true }, AntiAimlessHits = { weapon = true }, AntiWallHits = { weapon = true },
         AntiAttachVehicles = { entity = true }, Magneto = { entity = true },
         AntiSpawnIsolatedVehicles = { entity = true },
-        AntiFrozenNoClip = { movement = true },
-        AntiMovementStateAbuse = { movement = true },
-        AntiHeadingNoClip = { movement = true }, AntiNoGround = { movement = true },
         AntiBlinkTeleport = { movement = true },
         AntiReplicatedFastRun = { movement = true },
         AntiReplicatedInvisible = { appearance = true, protection = true },
@@ -18518,7 +18514,7 @@ end)
         fastRunWindowMs = 8000,
         fastRunVehicleRadius = 20.0,
         fastRunVehicleSpeed = 5.0,
-        -- AntiSlowNoClip: a ped the replicated state shows frozen or without collision that keeps
+        -- Slow noclip (part of NoClip): a ped the replicated state shows frozen or without collision that keeps
         -- moving. Neither ever holds for a walking player, which is what the removed drift lane
         -- lacked: it judged displacement against replicated speed alone and banned two clean
         -- players. Each ~1s sample is one flag; two consecutive flags ban. The window has to cover
@@ -20642,7 +20638,8 @@ end)
                         -- health-telemetry-divergence check below; it does not otherwise
                         -- participate in this block's existing Teleport/SpeedHack/NoClip candidates.
                         local healthTelemetryActive = activeFor(src, 'AntiInfiniteRefill', now)
-                        local slowNoClipActive = activeFor(src, 'AntiSlowNoClip', now)
+                        -- Part of the NoClip switch since 2026-10-07 (it used to be AntiSlowNoClip).
+                        local slowNoClipActive = noClipActive
                         if sampleMovement
                             and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive
                                 or slowNoClipActive
@@ -20964,7 +20961,7 @@ end)
                                     local confirmed = strikeState(serverMovementStrikes, src, 'slow-noclip',
                                         serverLaneState.slowNoClipStrikes, serverLaneState.slowNoClipWindowMs)
                                     if confirmed then
-                                        ban(src, 'AntiSlowNoClip', ('Server confirmed a %s ped moving %.2fm/s on %d consecutive samples'):format(
+                                        ban(src, 'NoClip', ('Server confirmed a %s ped moving %.2fm/s on %d consecutive samples'):format(
                                             slowNoClipSignal, movementRate, serverLaneState.slowNoClipStrikes
                                         ))
                                     end

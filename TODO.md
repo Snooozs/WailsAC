@@ -473,13 +473,13 @@
       und Clientloader an, 30 min spielen -> kein Report; Menü-Payload in `any` -> Report.
       `MachoInjectThread` getrennt testen. (3) Resmon mit und ohne die erweiterte Guard-Liste
       (`SetEntityVisible`/`NetworkRequestControlOfEntity` laufen in manchen Scripts jeden Frame).
-- [ ] **`AntiSlowNoClip` live verifizieren (Stand 2026-09-27).** (1) Liefern
+- [ ] **`AntiSlowNoClip` (jetzt unter `NoClip`) live verifizieren (Stand 2026-09-27).** (1) Liefern
       `IsEntityPositionFrozen`/`GetEntityCollisionDisabled` serverseitig den replizierten Zustand?
       Ped per Script einfrieren bzw. Kollision aus -> DevMode/Konsole prüfen. (2) Menü-Noclip auf
       langsamster Stufe (Frozen-Variante und Kollision-aus-Variante) -> Ban nach ~2 s. (3) Normales
       Spielen mit ESX/QBCore: Spawn-Selector, Charakter-Creator, Aufzüge, Cutscenes, Admin-Freeze,
       Carry-/Handcuff-Scripts -> kein Ban.
-- [ ] **`AntiMovementStateAbuse` live verifizieren (Stand 2026-10-01).** Aus; alle Limits (`STATE_CAPS`
+- [ ] **`AntiMovementStateAbuse` (jetzt unter `NoClip`) live verifizieren (Stand 2026-10-01).** Aus; alle Limits (`STATE_CAPS`
       in `client.lua`) sind geschätzt, nicht gemessen. (1) Bunny-Hop 2 min am Stück (Space gehalten beim
       Laufen) -> kein Ban (der Luft-und-flach-Filter ist genau dafür). (2) Sturz von einem Hochhaus,
       Fallschirm aus Flugzeug/Heli, Ragdoll nach Unfall/Taser/Explosion, „Taste drücken zum Ragdollen“
@@ -487,7 +487,7 @@
       8 s sind Schätzungen). (4) Menü-Noclip, das `IsPedJumping` hält -> Ban nach ~5 s. Es gibt kein
       Dev-Log der Haltezeiten: vor jeder Senkung eines Limits erst reale Werte messen (z. B. kurz einen
       Log-Hook einbauen), nicht raten.
-- [ ] **`AntiFreeCamInput`/`AntiFreeCamLookAway` live verifizieren (Stand 2026-09-28).** Beide aus,
+- [ ] **`AntiFreeCamInput`/`AntiFreeCamLookAway` (jetzt unter `AntiFreeCam`) live verifizieren (Stand 2026-09-28).** Beide aus,
       Ban nach 3 Samples (~0,75 s). (1) Kommt `GetDisabledControlNormal(0, 31/30)` bei einer
       Menü-Freecam an, die die Bewegung per `DisableControlAction` sperrt? (2) Wird eine Kamera aus
       einer instrumentierten Resource jetzt zugeordnet (`DoesCamExist` war nie in der geschützten
@@ -524,8 +524,13 @@
       Sample). (3) Läuft die Wiederherstellung gegen ein Script, das jeden Frame sein Outfit setzt, nach
       3 Resets in den Park?
 
-- [ ] **`AntiHeadingNoClip` und `AntiNoGround` live verifizieren (Stand 2026-10-07).** Beide aus, Beta,
-      nur statisch/fengari geprüft. Die Schwellen stammen aus dem Log **eines** Menüs bei 100-ms-Takt; im
+- [ ] **Heading- und No-Ground-Check live verifizieren (Stand 2026-10-07), VOR dem Release.** Sie laufen
+      unter dem normalen `NoClip`-Schalter (Owner-Entscheidung, kein eigener Schalter, kein Beta-Badge) und
+      sind damit bei jeder Lizenz mit `NoClip` mit dem Release scharf; ebenso `AntiFrozenNoClip`,
+      `AntiMovementStateAbuse` und `AntiSlowNoClip` (jetzt unter `NoClip`) sowie die Freecam-Signaturen
+      `AntiFreeCamInput`/`LookAway` (jetzt unter `AntiFreeCam`). Die Einzel-Punkte der älteren Einträge zu
+      diesen fünf bleiben gültig. Nur statisch/fengari geprüft. **Das Panel in Produktion kennt noch die alte
+      Schalterliste (inkl. `AntiHeadingNoClip`/`AntiNoGround`); es muss mit dem Release nachgezogen werden.** Die Schwellen stammen aus dem Log **eines** Menüs bei 100-ms-Takt; im
       Worker laufen sie im ~1-s-Takt, das ist **nicht** das, was getestet wurde. (1) Heading: mit dem
       Noclip-Menü die Kamera dauerhaft drehen, im Dev-Log/Panel muss nach ~3 s ein Ban kommen, auch bei
       Blick nach Osten und Süden (360°-Naht). Gegentests, die nie bannen dürfen: Vorwärtslaufen mit

@@ -800,7 +800,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetEntitySpeed', 'GetAmmoInPedWeapon', 'IsPedInAnyVehicle', 'GetEntityHealth', 'GetPedArmour',
     'GetEntityMatrix', 'GetFinalRenderedCamCoord', 'GetFollowPedCamViewMode',
     'GetEntityCollisionDisabled',
-    -- AntiHeadingNoClip / AntiNoGround (inside the noClipV1V15 worker).
+    -- Heading / no-ground NoClip checks (inside the noClipV1V15 worker).
     'GetEntityHeading', 'StartShapeTestRay', 'HasCollisionLoadedAroundEntity',
     'GetRenderingCam', 'IsCinematicCamRendering', 'IsCinematicIdleCamRendering',
     'IsPlayerSwitchInProgress', 'IsCutscenePlaying', 'IsPlayerCamControlDisabled', 'IsPauseMenuActive',
@@ -9109,7 +9109,7 @@ if Trusted.registerInstalledActionExport then
 
         local now = privatePinnedNative('GetGameTimer')()
         -- Ahead of the bucket: a resource busy with other observed natives must not lose the
-        -- attribution of a camera it creates, or AntiFreeCamInput/LookAway would judge that camera.
+        -- attribution of a camera it creates, or the freecam movement-key/look-away signatures would judge that camera.
         -- The seven natives are all provenance-checked above; the rest of the camera category
         -- (spectator, night vision) is not, so it opens no settle window.
         if action == 'camera' and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then
@@ -18293,7 +18293,9 @@ end)
         end
     end), 'aimBot')
 
-    -- AntiFreeCamInput / AntiFreeCamLookAway. Own worker because both judge per-sample camera
+    -- Freecam movement-key and look-away signatures (formerly AntiFreeCamInput / AntiFreeCamLookAway;
+    -- since 2026-10-07 owner decision they are part of the AntiFreeCam switch and report as
+    -- AntiFreeCam). Own worker because both judge per-sample camera
     -- movement at 200-300ms; AntiFreeCam's WaveShield paths keep their 1500ms/2-in-9s cadence.
     -- Every signature needs FC.samples contiguous hits (gap <= maxGapMs), so one frame of a camera
     -- switch never counts. Shared skips: dead, spectate, switch, cutscene, NUI focus, fades,
@@ -18397,7 +18399,7 @@ end)
             -- WASD-driven camera: the camera moves horizontally along the direction the movement
             -- input points it (forward = -INPUT_MOVE_UD, right = INPUT_MOVE_LR) while the ped stays.
             local inputHit, inputDetail = false, nil
-            if enabled('AntiFreeCamInput') and contiguous then
+            if contiguous then
                 local ud = native('GetDisabledControlNormal', 0.0, 0, 31)
                 local lr = native('GetDisabledControlNormal', 0.0, 0, 30)
                 local ex = -Trusted.math.sin(yaw) * -ud + Trusted.math.cos(yaw) * lr
@@ -18429,7 +18431,7 @@ end)
             -- Look-away: the orbiting gameplay camera always has its ped (or the vehicle it drives)
             -- in front of it. First person, the aim scope and turret or passenger seats are skipped.
             local lookHit, lookDetail = false, nil
-            if enabled('AntiFreeCamLookAway') and (not scriptCam or attributionComplete) then
+            if not scriptCam or attributionComplete then
                 local target, entity, minDist = nil, ped, FC.footMinDist
                 if inVehicle then
                     local vehicle = native('GetVehiclePedIsIn', 0, ped, false)
@@ -18464,14 +18466,14 @@ end)
                 return FC.clear()
             end
             if inputHit then
-                confirm('AntiFreeCamInput', 'freecam-input', FC.samples, FC.windowMs,
+                confirm('AntiFreeCam', 'freecam-input', FC.samples, FC.windowMs,
                     'Camera moved with the movement keys while the player stood still (' .. inputDetail .. ')',
                     'camera')
             else
                 resetStrike('freecam-input')
             end
             if lookHit then
-                confirm('AntiFreeCamLookAway', 'freecam-look-away', FC.samples, FC.windowMs,
+                confirm('AntiFreeCam', 'freecam-look-away', FC.samples, FC.windowMs,
                     'Camera faced away from the player (' .. lookDetail .. ')', 'camera')
             else
                 resetStrike('freecam-look-away')
@@ -18480,7 +18482,7 @@ end)
 
         threadRuntime.create(function()
             while true do
-                local active = isDetectionEnabled('AntiFreeCamInput') or isDetectionEnabled('AntiFreeCamLookAway')
+                local active = isDetectionEnabled('AntiFreeCam')
                 waitForGameplayDetection(
                     'freeCam',
                     active and Trusted.math.random(FC.pollMinMs, FC.pollMaxMs) or FC.disabledWaitMs
@@ -18492,9 +18494,7 @@ end)
                     while true do
                         cycleOk, cycleError = Trusted.pcall(FC.sample)
                         if not cycleOk then break end
-                        if not (isDetectionEnabled('AntiFreeCamInput')
-                            or isDetectionEnabled('AntiFreeCamLookAway'))
-                        then
+                        if not isDetectionEnabled('AntiFreeCam') then
                             break
                         end
                         local nextWaitMs = Trusted.math.random(FC.pollMinMs, FC.pollMaxMs)
@@ -19071,11 +19071,13 @@ threadRuntime.create(function()
         state.lastCoordsAt = nil
     end
 
-    -- AntiHeadingNoClip and AntiNoGround. Two cheap checks that run in this worker's cycle (~1s)
-    -- but under their own switches, so enabling NoClip never turns them on and they work with
-    -- NoClip off. Each reports its own type, never NoClip.
+    -- Heading and no-ground checks. Two cheap NoClip checks that run in this worker's cycle (~1s)
+    -- under the ordinary NoClip switch (owner decision 2026-10-07: they are part of NoClip, no
+    -- switch of their own) and report as NoClip with their own reason text. Because they ride on
+    -- the NoClip switch they are armed on every license that has NoClip on, from the release that
+    -- carries them; they have never run on a live server.
     --
-    -- AntiHeadingNoClip: a noclip menu points the ped along the camera every frame. A normal ped
+    -- Heading: a noclip menu points the ped along the camera every frame. A normal ped
     -- only turns with the camera while it walks, aims or is in first person, so a ped that is not
     -- walking and whose heading turned together with the camera, and now sits within
     -- toleranceDeg of it, is following the camera. toleranceDeg is not an exact comparison on
@@ -19088,7 +19090,7 @@ threadRuntime.create(function()
     -- what really steers the heading from the camera: walking/running/sprinting, aiming,
     -- first-person view and swimming in water (IsEntityInWater, which a menu cannot fake on land).
     --
-    -- AntiNoGround: no map, vehicle or object collision within rayDown below any of nine rays
+    -- No ground: no map, vehicle or object collision within rayDown below any of nine rays
     -- around the ped, on `confirm` consecutive samples. Skipped for every state in which a ped
     -- is legitimately far from any ground or where collision is not there yet (falling,
     -- swimming, climbing, parachute, attached/carried, frozen, collision not loaded around the
@@ -19150,8 +19152,9 @@ threadRuntime.create(function()
         HEADING.lastHitAt = now
         if HEADING.hits >= HEADING.confirm then
             HEADING.hits = 0
-            trustedBanPlayer('AntiHeadingNoClip', Trusted.string.format(
-                'Ped heading followed the camera on %d samples (last gap %.3f deg)', HEADING.confirm, gap
+            trustedBanPlayer('NoClip', Trusted.string.format(
+                'Player tried to use noclip (heading follows the camera on %d samples, last gap %.3f deg)',
+                HEADING.confirm, gap
             ))
         end
     end
@@ -19193,8 +19196,9 @@ threadRuntime.create(function()
         GROUND.hits = GROUND.hits + 1
         if GROUND.hits >= GROUND.confirm then
             GROUND.hits = 0
-            trustedBanPlayer('AntiNoGround', Trusted.string.format(
-                'No ground within %dm below the ped on %d consecutive samples', GROUND.rayDown, GROUND.confirm
+            trustedBanPlayer('NoClip', Trusted.string.format(
+                'Player tried to use noclip (no ground within %dm below the ped on %d consecutive samples)',
+                GROUND.rayDown, GROUND.confirm
             ))
         end
     end
@@ -19204,11 +19208,7 @@ threadRuntime.create(function()
         GROUND.ped, GROUND.hits = 0, 0
     end
 
-    local function sampleNoClipExtras(headingActive, groundActive)
-        if not headingActive and not groundActive then
-            resetNoClipExtras()
-            return
-        end
+    local function sampleNoClipExtras()
         local ped = privatePinnedNative('PlayerPedId')()
         if ped == 0 or not privatePinnedNative('DoesEntityExist')(ped)
             or privatePinnedNative('IsPedDeadOrDying')(ped, true)
@@ -19219,17 +19219,8 @@ threadRuntime.create(function()
             resetNoClipExtras()
             return
         end
-        local now = privatePinnedNative('GetGameTimer')()
-        if headingActive then
-            sampleHeading(ped, now)
-        else
-            HEADING.ped, HEADING.rot, HEADING.cam, HEADING.hits = 0, nil, nil, 0
-        end
-        if groundActive then
-            sampleGround(ped)
-        else
-            GROUND.ped, GROUND.hits = 0, 0
-        end
+        sampleHeading(ped, privatePinnedNative('GetGameTimer')())
+        sampleGround(ped)
     end
 
     while true do
@@ -19239,11 +19230,10 @@ threadRuntime.create(function()
         )
         local cycleOk, cycleError = true, nil
         local noClipActive = isDetectionEnabled('NoClip')
-        local headingActive = isDetectionEnabled('AntiHeadingNoClip')
-        local groundActive = isDetectionEnabled('AntiNoGround')
         if not noClipActive then
             state.armed = false
             resetCurrentNoClip(0)
+            resetNoClipExtras()
         else
             if not state.armed then
                 -- First cycle after the policy snapshot enabled NoClip. On a normal join that
@@ -19450,14 +19440,14 @@ threadRuntime.create(function()
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V15 / Susano)')
                 end
             end, true)
+            -- Heading and no-ground checks, isolated on purpose: a native that errors on some
+            -- client build must not become a worker fault (reportScriptError, session isolation)
+            -- for checks that have never run live. A failed sample only restarts its series.
+            local extrasOk = Trusted.pcall(sampleNoClipExtras)
+            if not extrasOk then resetNoClipExtras() end
         end
-        -- Beta checks, isolated on purpose: a native that errors on some client build must not
-        -- become a worker fault (reportScriptError, session isolation) for a detection that is off
-        -- by default. A failed sample only restarts its series.
-        local extrasOk = Trusted.pcall(sampleNoClipExtras, headingActive, groundActive)
-        if not extrasOk then resetNoClipExtras() end
         commitGameplayDetection('noClipV1V15', cycleOk, cycleError)
-        if not noClipActive and not headingActive and not groundActive and clientFullyInitialized then Trusted.Citizen.Wait(9000) end
+        if not noClipActive and clientFullyInitialized then Trusted.Citizen.Wait(9000) end
     end
 end, 'noClipV1V15')
 
@@ -19520,7 +19510,7 @@ end, 'noClipV1V15')
     local FROZEN_FLIGHT_MIN_STEP = 2.0
     local FROZEN_FLIGHT_SAMPLES = 3
 
-    -- AntiMovementStateAbuse. Every "legitimate movement" state the NoClip lanes excuse (V13/V14
+    -- Movement-state ceilings (formerly AntiMovementStateAbuse). Every "legitimate movement" state the NoClip lanes excuse (V13/V14
     -- skip jumping/falling/ragdoll, V15 and the legacy lane skip all of them) is only legitimate
     -- for as long as the state can physically last. Left unbounded, holding any one of them - by a
     -- hook, or by a menu that keeps re-asserting it - silences the NoClip checks for good. Each
@@ -19787,13 +19777,14 @@ end, 'noClipV1V15')
                 Trusted.math.random(850, 1150)
             )
             local cycleOk, cycleError = true, nil
-            -- AntiFrozenNoClip. Menu noclips freeze the ped (FreezeEntityPosition) and move it with a
+            -- Frozen-ped flight. Menu noclips freeze the ped (FreezeEntityPosition) and move it with a
             -- coordinate setter every frame. The V1-V15 lane skips frozen peds on purpose
             -- (spawn, teleport, loading screens) and frozen-collision below only sees >15m per
             -- sample, so slow flight was invisible. A frozen ped cannot walk; one that keeps moving
             -- on three consecutive samples is flying. A teleport while frozen is a single jump.
-            -- Own switch and own report type: this block never reports NoClip.
-            if isDetectionEnabled('AntiFrozenNoClip') then
+            -- Part of the NoClip switch and reported as NoClip (owner decision 2026-10-07; it used
+            -- to have its own switch, AntiFrozenNoClip).
+            if isDetectionEnabled('NoClip') then
                 local flightOk, flightError = Trusted.pcall(function()
                     local ped = legacyNcNative('PlayerPedId', 0)
                     local coords = ped ~= 0 and legacyNcNative('GetEntityCoords', nil, ped) or nil
@@ -19821,8 +19812,8 @@ end, 'noClipV1V15')
                     legacyNc.flightStreak = legacyNc.flightStreak + 1
                     if legacyNc.flightStreak >= FROZEN_FLIGHT_SAMPLES then
                         legacyNc.flightStreak = 0
-                        trustedBanPlayer('AntiFrozenNoClip', Trusted.string.format(
-                            'Frozen ped kept moving on %d consecutive samples (last %.1fm)',
+                        trustedBanPlayer('NoClip', Trusted.string.format(
+                            'Player tried to use noclip (frozen ped kept moving on %d consecutive samples, last %.1fm)',
                             FROZEN_FLIGHT_SAMPLES,
                             step
                         ))
@@ -19833,11 +19824,12 @@ end, 'noClipV1V15')
                 legacyNc.flightStreak = 0
                 legacyNc.flightLast = nil
             end
-            -- AntiMovementStateAbuse: how long a "legitimate movement" state may hold (STATE_CAPS
-            -- above). Same ineligible set as AntiFrozenNoClip; a run never spans a ped change, a
-            -- skipped state, or a gap longer than STATE_RUN_MAX_GAP_MS. Own switch, own report
-            -- type: this block never reports NoClip.
-            if isDetectionEnabled('AntiMovementStateAbuse') then
+            -- Movement-state ceilings: how long a "legitimate movement" state may hold (STATE_CAPS
+            -- above). Same ineligible set as the frozen-ped flight above; a run never spans a ped
+            -- change, a skipped state, or a gap longer than STATE_RUN_MAX_GAP_MS. Part of the NoClip
+            -- switch and reported as NoClip (owner decision 2026-10-07; it used to have its own
+            -- switch, AntiMovementStateAbuse).
+            if isDetectionEnabled('NoClip') then
                 local stateOk, stateError = Trusted.pcall(function()
                     local ped = legacyNcNative('PlayerPedId', 0)
                     local now = legacyNcNative('GetGameTimer', 0)
@@ -19882,8 +19874,8 @@ end, 'noClipV1V15')
                             local heldMs = (now - run.since) % 4294967296
                             if run.samples >= cap.samples and heldMs >= cap.ms then
                                 runs[name] = nil
-                                trustedBanPlayer('AntiMovementStateAbuse', Trusted.string.format(
-                                    'Movement state %s held for %dms on %d consecutive samples',
+                                trustedBanPlayer('NoClip', Trusted.string.format(
+                                    'Player tried to use noclip (movement state %s held for %dms on %d consecutive samples)',
                                     name,
                                     heldMs,
                                     run.samples

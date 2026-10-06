@@ -1,6 +1,7 @@
-// AntiHeadingNoClip and AntiNoGround: runs the shipped noClipV1V15 worker of client.lua in a real Lua
-// VM against a stubbed ped and pins the rollout rules. Static/fengari only: nothing here is a live
-// FXServer result, and the thresholds come from one menu's log, not from a fleet.
+// Heading and no-ground NoClip checks: runs the shipped noClipV1V15 worker of client.lua in a real Lua
+// VM against a stubbed ped and pins the rollout rules. They are part of the NoClip switch (owner
+// decision 2026-10-07) and report as NoClip. Static/fengari only: nothing here is a live FXServer
+// result, and the thresholds come from one menu's log, not from a fleet.
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
@@ -49,14 +50,21 @@ assert.doesNotMatch(headingFn, /IsPedFalling|IsPedRagdoll|IsPedClimbing|IsEntity
 // Swimming is only excused in water, which a menu cannot fake on land.
 assert.match(headingFn, /IsPedSwimming'\)\(ped\) and privatePinnedNative\('IsEntityInWater'\)\(ped\)/);
 const extras = extract(worker, "    local HEADING = {", "    while true do", "extras");
-assert.doesNotMatch(extras, /trustedBanPlayer\('NoClip'|reportTamper|secureSend|confirm\(/, "own report types, no borrowed transport");
-assert.match(extras, /trustedBanPlayer\('AntiHeadingNoClip'/);
-assert.match(extras, /trustedBanPlayer\('AntiNoGround'/);
-// A failing native in a beta check must never become a worker fault.
-assert.match(worker, /local extrasOk = Trusted\.pcall\(sampleNoClipExtras, headingActive, groundActive\)\n\s*if not extrasOk then resetNoClipExtras\(\) end\n\s*commitGameplayDetection\('noClipV1V15', cycleOk, cycleError\)/);
-// Their own switches, evaluated after the trusted boundary like NoClip, and the idle backoff needs all three off.
-assert.match(worker, /local headingActive = isDetectionEnabled\('AntiHeadingNoClip'\)\n\s*local groundActive = isDetectionEnabled\('AntiNoGround'\)/);
-assert.match(worker, /if not noClipActive and not headingActive and not groundActive and clientFullyInitialized then Trusted\.Citizen\.Wait\(9000\) end/);
+// Owner decision (2026-10-07): part of NoClip, so they report as NoClip and never under a type or
+// switch of their own; they bring no transport of their own either.
+assert.match(extras, /trustedBanPlayer\('NoClip', Trusted\.string\.format\(\s*'Player tried to use noclip \(heading follows the camera/);
+assert.match(extras, /trustedBanPlayer\('NoClip', Trusted\.string\.format\(\s*'Player tried to use noclip \(no ground within/);
+assert.doesNotMatch(extras, /reportTamper|secureSend|confirm\(|isDetectionEnabled/, "no transport and no switch of their own");
+assert.doesNotMatch(client, /AntiHeadingNoClip|AntiNoGround'|'AntiNoGround/, "no switch or report type of their own");
+// They run inside the NoClip branch, in their own pcall: a failing native in a check that has never
+// run live must not become a worker fault (reportScriptError, session isolation).
+assert.match(
+  worker,
+  /local extrasOk = Trusted\.pcall\(sampleNoClipExtras\)\n\s*if not extrasOk then resetNoClipExtras\(\) end\n\s*end\n\s*commitGameplayDetection\('noClipV1V15', cycleOk, cycleError\)/,
+);
+assert.match(worker, /if not noClipActive then\n\s*state\.armed = false\n\s*resetCurrentNoClip\(0\)\n\s*resetNoClipExtras\(\)/);
+// The worker's idle backoff is the original one: only the NoClip switch keeps it polling.
+assert.match(worker, /if not noClipActive and clientFullyInitialized then Trusted\.Citizen\.Wait\(9000\) end/);
 
 const protectedList = client.slice(
   client.indexOf("local PROTECTED_DYNAMIC_FUNCTION_NAMES = {"),
@@ -67,16 +75,16 @@ for (const name of ["GetEntityHeading", "StartShapeTestRay", "HasCollisionLoaded
   assert.ok(protectedList.includes(`'${name}'`), `${name} must be in PROTECTED_DYNAMIC_FUNCTION_NAMES`);
 }
 
-// ---- Rollout: new detections start disabled, version-gated, Beta, own server category ----------------
-for (const key of ["AntiHeadingNoClip", "AntiNoGround"]) {
-  assert.match(types, new RegExp(`${key}: false,`), `${key}: a new detection starts disabled`);
-  assert.match(types, new RegExp(`CONFIGURATION_KEYS_SINCE_WIDE_POLICY[^\\n]*"${key}"`), `${key}: version-gated (detection-key limit)`);
-  const unverified = types.slice(types.indexOf("export const UNVERIFIED_DETECTIONS"), types.indexOf("];", types.indexOf("export const UNVERIFIED_DETECTIONS")));
-  assert.ok(unverified.includes(`"${key}"`), `${key}: new licenses start without it (Beta list)`);
-  assert.match(configurationPage, new RegExp(`"${key}"`), `${key}: configuration page`);
-  assert.match(configurationPage, new RegExp(`key === "${key}"`), `${key}: description`);
-  assert.match(server, new RegExp(`${key} = \\{ movement = true \\}`), `${key}: a server movement grant excuses the report`);
+// ---- Rollout: the folded keys are gone everywhere, the NoClip switch carries them ------------------
+const folded = ["AntiHeadingNoClip", "AntiNoGround", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiSlowNoClip",
+  "AntiFreeCamInput", "AntiFreeCamLookAway"];
+for (const key of folded) {
+  assert.doesNotMatch(types, new RegExp(`\\b${key}\\b`), `${key}: removed from the catalog, defaults, Beta list and wide-policy list`);
+  assert.doesNotMatch(configurationPage, new RegExp(`\\b${key}\\b`), `${key}: removed from the configuration page`);
+  assert.doesNotMatch(server, new RegExp(`${key} = \\{`), `${key}: no report category of its own`);
 }
+assert.match(configurationPage, /if \(key === "NoClip"\) \{/, "the NoClip switch explains what it carries");
+assert.match(server, /NoClip = \{ movement = true \}/, "a server movement grant excuses NoClip reports");
 
 // ---- Behaviour (real Lua VM) -------------------------------------------------------------------------
 function program(workerSource) {
@@ -91,8 +99,13 @@ local clock, world, bans, rays, rayBase, idleWaits, pinned, enabled = 1000000, n
 local function reset(switches)
     clock = clock + 1000000
     world = { ped = 1, rot = 100.0, cam = 100.0, viewMode = 0, ground = true, collision = true, parachute = -1 }
-    bans, rays, rayBase, idleWaits, pinned, enabled = {}, {}, 0, 0, {}, switches or {}
+    bans, rays, rayBase, idleWaits, pinned = {}, {}, 0, 0, {}
+    enabled = switches or { NoClip = true }
 end
+local V = {}
+local function vec(x, y, z) return setmetatable({ x = x, y = y, z = z }, V) end
+V.__sub = function(a, b) return vec(a.x - b.x, a.y - b.y, a.z - b.z) end
+V.__len = function(a) return math.sqrt(a.x * a.x + a.y * a.y + a.z * a.z) end
 local function flag(key) return function() return world[key] == true end end
 local natives = {
     PlayerPedId = function() return world.ped end, PlayerId = function() return 1 end,
@@ -107,12 +120,11 @@ local natives = {
     IsPedWalking = flag('walking'), IsPedRunning = flag('running'), IsPedSprinting = flag('sprinting'),
     GetFollowPedCamViewMode = function() return world.viewMode end, IsPlayerFreeAiming = flag('aiming'),
     IsPedSwimming = flag('swimming'), IsEntityInWater = flag('inWater'),
-    -- Read by the ground check only. A heading check that consulted them would skip below.
     IsPedFalling = flag('falling'), IsPedRagdoll = flag('ragdoll'), IsPedClimbing = flag('climbing'),
     IsEntityAttached = flag('attached'), IsEntityPositionFrozen = flag('frozen'), IsScreenFadedOut = flag('faded'),
     IsPedInParachuteFreeFall = flag('freefall'), GetPedParachuteState = function() return world.parachute end,
     HasCollisionLoadedAroundEntity = function() return world.collision ~= false end,
-    GetEntityCoords = function() return { x = 10.0, y = 20.0, z = 30.0 } end,
+    GetEntityCoords = function() return vec(10.0, 20.0, 30.0) end,
     StartShapeTestRay = function(x1, y1, z1, x2, y2, z2, flags, ignore)
         rays[#rays + 1] = { x1 = x1, y1 = y1, z1 = z1, z2 = z2, flags = flags, ignore = ignore }
         return #rays
@@ -122,6 +134,15 @@ local natives = {
         if world.groundRay then hit = (handle - rayBase) == world.groundRay end
         return 2, hit and 1 or 0
     end,
+    -- What the V1-V15 body of the same worker reads. Quiet defaults: nothing here may ban.
+    GetEntityHeightAboveGround = function() return 0.5 end, GetEntityVelocity = function() return vec(0, 0, 0) end,
+    IsPlayerClimbing = function() return false end, GetEntityCollisionDisabled = function() return false end,
+    GetEntityMatrix = function() return nil end, GetFinalRenderedCamCoord = function() return nil end,
+    IsPedRunningRagdollTask = function() return false end, CanPedRagdoll = function() return true end,
+    IsPedGettingUp = function() return false end, IsPedOnFoot = function() return true end,
+    IsEntityInAir = function() return false end, IsPedJumping = function() return false end,
+    IsPedVaulting = function() return false end, GetGamePool = function() return {} end,
+    GetEntitySpeed = function() return 0.0 end,
 }
 function privatePinnedNative(name)
     pinned[name] = (pinned[name] or 0) + 1
@@ -157,193 +178,204 @@ local function turn(delta, gap)
     world.rot = (world.rot + delta) % 360.0
     world.cam = (world.rot + (gap or 0.0)) % 360.0
 end
+-- Only the two new checks are counted: the V1-V15 body of the same worker may ban for its own reasons.
 local function count(kind)
+    local needle = kind == 'heading' and 'heading follows the camera' or 'no ground within'
     local n = 0
-    for _, ban in ipairs(bans) do if ban.kind == kind then n = n + 1 end end
+    for _, ban in ipairs(bans) do
+        if ban.reason:find(needle, 1, true) then
+            n = n + 1
+            if ban.kind ~= 'NoClip' then error('reported as ' .. ban.kind, 0) end
+        end
+    end
     return n
 end
-local HEADING = 'AntiHeadingNoClip'
-local GROUND = 'AntiNoGround'
+local function mine() return count('heading') + count('ground') end
+local H, G = 'heading', 'ground'
 
--- ===== AntiHeadingNoClip =====
+-- ===== heading =====
 -- A noclip menu: the ped follows the camera. The first sample is the baseline, three turning samples ban.
-reset({ [HEADING] = true })
+reset()
 local sample = install()
 sample(1)
 turn(5.0) sample(1) turn(5.0) sample(1)
-check('two samples are not a confirmation', #bans, 0)
+check('two samples are not a confirmation', mine(), 0)
 turn(5.0) sample(1)
-check('three samples ban', count(HEADING), 1)
+check('three samples ban', count(H), 1)
 check('the reason names the gap', bans[1].reason:find('gap', 1, true) ~= nil, true)
-check('never reports NoClip', count('NoClip'), 0)
 turn(5.0) sample(1)
-check('the series restarts after a ban', #bans, 1)
+check('the series restarts after a ban', count(H), 1)
 
 -- The measured live lag: the heading trails the camera by up to ~0.5 degrees while it turns.
-reset({ [HEADING] = true })
+reset()
 sample = install()
 sample(1)
 for _ = 1, 3 do turn(8.0, 0.4) sample(1) end
-check('a 0.4 degree lag still counts as following', count(HEADING), 1)
+check('a 0.4 degree lag still counts as following', count(H), 1)
 -- Far enough apart is an ordinary player whose camera and body disagree.
-reset({ [HEADING] = true })
+reset()
 sample = install()
 sample(1)
 for _ = 1, 12 do turn(8.0, 1.0) sample(1) end
-check('a 1 degree gap never bans', #bans, 0)
+check('a 1 degree gap never bans', mine(), 0)
 
 -- The camera turns, the ped stands: the normal game.
-reset({ [HEADING] = true })
+reset()
 sample = install()
 sample(1)
 for _ = 1, 12 do world.cam = (world.cam + 6.0) % 360.0 sample(1) end
-check('a standing ped under a turning camera never bans', #bans, 0)
+check('a standing ped under a turning camera never bans', mine(), 0)
 
 -- What really steers the heading from the camera.
 for _, state in ipairs({ 'walking', 'running', 'sprinting', 'aiming' }) do
-    reset({ [HEADING] = true })
+    reset()
     sample = install()
     sample(1)
     world[state] = true
     for _ = 1, 8 do turn(5.0) sample(1) end
-    check(state .. ' is excused', #bans, 0)
+    check(state .. ' is excused', mine(), 0)
 end
-reset({ [HEADING] = true })
+reset()
 sample = install()
 sample(1)
 world.viewMode = 4
 for _ = 1, 8 do turn(5.0) sample(1) end
-check('first person is excused', #bans, 0)
-reset({ [HEADING] = true })
+check('first person is excused', mine(), 0)
+reset()
 sample = install()
 sample(1)
 world.swimming, world.inWater = true, true
 for _ = 1, 8 do turn(5.0) sample(1) end
-check('swimming in water is excused', #bans, 0)
-reset({ [HEADING] = true })
+check('swimming in water is excused', mine(), 0)
+reset()
 sample = install()
 sample(1)
 world.swimming, world.inWater = true, false
 for _ = 1, 4 do turn(5.0) sample(1) end
-check('a swim flag on land excuses nothing', count(HEADING), 1)
+check('a swim flag on land excuses nothing', count(H), 1)
 
--- Owner decision: the states a noclip menu produces are never an excuse.
+-- Owner decision: the states a noclip menu produces are never an excuse for the heading check.
 for _, state in ipairs({ 'falling', 'ragdoll', 'climbing', 'attached', 'frozen' }) do
-    reset({ [HEADING] = true })
+    reset()
     sample = install()
     sample(1)
     world[state] = true
     for _ = 1, 4 do turn(5.0) sample(1) end
-    check(state .. ' is not an excuse for the heading check', count(HEADING), 1)
+    check(state .. ' is not an excuse for the heading check', count(H), 1)
 end
 
 -- Not judged at all: gone, dead, in a vehicle, in a scene. And the series does not survive it.
 for _, state in ipairs({ 'dead', 'vehicle', 'cutscene', 'switching' }) do
-    reset({ [HEADING] = true })
+    reset()
     sample = install()
     sample(1)
     world[state] = true
     for _ = 1, 8 do turn(5.0) sample(1) end
-    check(state .. ' is not judged', #bans, 0)
+    check(state .. ' is not judged', mine(), 0)
 end
-reset({ [HEADING] = true })
+reset()
 sample = install()
 sample(1)
 turn(5.0) sample(1) turn(5.0) sample(1)
 world.vehicle = true turn(5.0) sample(1)
 world.vehicle = false turn(5.0) sample(1)
-check('a vehicle in between drops the series and the baseline', #bans, 0)
+check('a vehicle in between drops the series and the baseline', mine(), 0)
 
 -- A sample in which only one of the two turned holds the series; a long silence drops it.
-reset({ [HEADING] = true })
+reset()
 sample = install()
 sample(1)
 turn(5.0) sample(1) turn(5.0) sample(1)
 world.rot = (world.rot + 5.0) % 360.0 sample(1)
-check('only the ped turned: nothing yet', #bans, 0)
+check('only the ped turned: nothing yet', mine(), 0)
 turn(5.0) sample(1)
-check('the held series completes', count(HEADING), 1)
-reset({ [HEADING] = true })
+check('the held series completes', count(H), 1)
+reset()
 sample = install()
 sample(1)
 turn(5.0) sample(1) turn(5.0) sample(1)
 clock = clock + 6000
 turn(5.0) sample(1)
-check('a series older than the window starts again', #bans, 0)
+check('a series older than the window starts again', mine(), 0)
 
 -- The 0/360 seam.
-reset({ [HEADING] = true })
+reset()
 world.rot, world.cam = 359.0, 359.2
 sample = install()
 sample(1)
 for _ = 1, 3 do turn(2.0, 0.2) sample(1) end
-check('the north seam does not hide it', count(HEADING), 1)
+check('the north seam does not hide it', count(H), 1)
 
 -- Ped replaced (model change, respawn): fresh baseline.
-reset({ [HEADING] = true })
+reset()
 sample = install()
 sample(1)
 turn(5.0) sample(1) turn(5.0) sample(1)
 world.ped = 2
 turn(5.0) sample(1)
-check('a new ped starts over', #bans, 0)
+check('a new ped starts over', mine(), 0)
 
 -- A failing native is never a worker fault, and the check recovers.
-reset({ [HEADING] = true })
+reset()
 sample = install()
 sample(1)
 world.camError = true
 for _ = 1, 3 do turn(5.0) sample(1) end
-check('a native error is swallowed', #bans, 0)
+check('a native error is swallowed', mine(), 0)
 world.camError = false
 sample(1)
 for _ = 1, 3 do turn(5.0) sample(1) end
-check('and the check works again afterwards', count(HEADING), 1)
+check('and the check works again afterwards', count(H), 1)
 
--- ===== Switches and idle =====
+-- ===== The NoClip switch and idle =====
 reset({})
 sample = install()
 for _ = 1, 5 do turn(5.0) sample(1) end
-check('both off: nothing judged', #bans, 0)
-check('both off: no native read', (pinned.GetEntityHeading or 0) + (pinned.StartShapeTestRay or 0) + (pinned.PlayerPedId or 0), 0)
-check('all three off: the worker backs off', idleWaits, 5)
-reset({ [HEADING] = true })
+check('NoClip off: nothing judged', mine(), 0)
+check('NoClip off: no native read at all', (pinned.GetEntityHeading or 0) + (pinned.StartShapeTestRay or 0) + (pinned.PlayerPedId or 0), 0)
+check('NoClip off: the worker backs off', idleWaits, 5)
+reset()
 sample = install()
 for _ = 1, 5 do sample(1) end
-check('an enabled beta check keeps the worker polling', idleWaits, 0)
-reset({ [GROUND] = true })
+check('NoClip on: the worker keeps polling', idleWaits, 0)
+-- Toggled off in between: the series does not survive.
+reset()
 sample = install()
-for _ = 1, 5 do sample(1) end
-check('the ground check alone keeps it polling too', idleWaits, 0)
+sample(1)
+turn(5.0) sample(1) turn(5.0) sample(1)
+enabled = {}
+sample(1)
+enabled = { NoClip = true }
+turn(5.0) sample(1)
+check('switching NoClip off and on drops the series', mine(), 0)
 
--- ===== AntiNoGround =====
-reset({ [GROUND] = true })
+-- ===== no ground =====
+reset()
 sample = install()
 world.ground = false
 sample(1)
-check('one sample is not a confirmation', #bans, 0)
+check('one sample is not a confirmation', mine(), 0)
 check('nine rays per sample', #rays, 9)
 check('ray flags are map + vehicles + objects', rays[1].flags, 19)
 check('the ped itself is ignored', rays[1].ignore, 1)
 check('rays span 5m above to 20m below', rays[1].z1 - rays[1].z2, 25.0)
 sample(1)
-check('two samples ban', count(GROUND), 1)
-check('the reason names the distance', bans[1].reason:find('20m', 1, true) ~= nil, true)
-check('never reports NoClip', count('NoClip'), 0)
+check('two samples ban', count(G), 1)
+check('the reason names the distance', bans[#bans].reason:find('20m', 1, true) ~= nil, true)
 
-reset({ [GROUND] = true })
+reset()
 sample = install()
 world.ground = false sample(1)
 world.ground = true sample(1)
 world.ground = false sample(1)
-check('ground in between resets the series', #bans, 0)
+check('ground in between resets the series', mine(), 0)
 
 -- One ray out of nine finding ground is ground: the ped stands on something.
-reset({ [GROUND] = true })
+reset()
 sample = install()
 world.ground, world.groundRay = false, 5
 sample(4)
-check('a single ray hit is ground', #bans, 0)
+check('a single ray hit is ground', mine(), 0)
 
 -- States in which being far from ground is normal, or in which collision is not there yet.
 local excuses = {
@@ -351,26 +383,14 @@ local excuses = {
     { 'parachute', 2 }, { 'collision', false }, { 'vehicle' }, { 'dead' },
 }
 for _, excuse in ipairs(excuses) do
-    reset({ [GROUND] = true })
+    reset()
     sample = install()
     world.ground = false
     world[excuse[1]] = excuse[2] == nil and true or excuse[2]
     sample(5)
-    check(excuse[1] .. ' is excused', #bans, 0)
+    check(excuse[1] .. ' is excused', mine(), 0)
     check(excuse[1] .. ' casts no ray', #rays, 0)
 end
-
--- The two checks are independent switches.
-reset({ [HEADING] = true })
-sample = install()
-world.ground = false
-sample(5)
-check('ground off: no ray and no ban', #rays + #bans, 0)
-reset({ [GROUND] = true })
-sample = install()
-sample(1)
-for _ = 1, 6 do turn(5.0) sample(1) end
-check('heading off: no ban', count(HEADING), 0)
 return cases
 `;
 }
@@ -384,7 +404,7 @@ function run(workerSource) {
 }
 
 const baseline = run(worker);
-assert.ok(baseline.ok, `AntiHeadingNoClip / AntiNoGround vector failed: ${baseline.message}`);
+assert.ok(baseline.ok, `heading / no-ground vector failed: ${baseline.message}`);
 assert.ok(baseline.cases >= 60, `expected at least 60 cases, ran ${baseline.cases}`);
 
 // ---- Mutations: the test must notice each of these -----------------------------------------------------
@@ -403,6 +423,7 @@ mutate("one sample bans the ground check", "        confirm = 2, rayUp", "      
 mutate("collision-not-loaded no longer excused", "            or not privatePinnedNative('HasCollisionLoadedAroundEntity')(ped)\n", "\n");
 mutate("a one-sided turn resets the series", "<= HEADING.movedDeg then\n            return", "<= HEADING.movedDeg then\n            HEADING.hits = 0\n            return");
 mutate("the series never expires", "(now - HEADING.lastHitAt) % 4294967296 > HEADING.hitWindowMs", "false");
-mutate("a failing native is a worker fault", "local extrasOk = Trusted.pcall(sampleNoClipExtras, headingActive, groundActive)", "sampleNoClipExtras(headingActive, groundActive) local extrasOk = true");
+mutate("a failing native is a worker fault", "local extrasOk = Trusted.pcall(sampleNoClipExtras)", "sampleNoClipExtras() local extrasOk = true");
+mutate("the checks run without the NoClip switch", "            resetNoClipExtras()\n        else", "            resetNoClipExtras()\n            Trusted.pcall(sampleNoClipExtras)\n        else");
 
-console.log(`AntiHeadingNoClip / AntiNoGround (real Lua VM): PASS (${baseline.cases} cases, 9 rejected mutations)`);
+console.log(`Heading / no-ground NoClip checks (real Lua VM): PASS (${baseline.cases} cases, 10 rejected mutations)`);

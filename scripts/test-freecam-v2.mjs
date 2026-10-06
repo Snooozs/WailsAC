@@ -1,4 +1,4 @@
-// AntiFreeCamInput / AntiFreeCamLookAway: runs the shipped `freeCam` worker block in a real Lua VM
+// Freecam movement-key and look-away signatures (part of the AntiFreeCam switch since 2026-10-07): runs the shipped `freeCam` worker block in a real Lua VM
 // against a stubbed world and pins the timing relations the worker depends on.
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -7,7 +7,7 @@ import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 const client = fs
   .readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8")
   .replace(/\r\n?/g, "\n");
-const blockStart = client.indexOf("    -- AntiFreeCamInput / AntiFreeCamLookAway.");
+const blockStart = client.indexOf("    -- Freecam movement-key and look-away signatures");
 const blockEnd = client.indexOf("        end, 'freeCam')\n    end\n", blockStart);
 assert.ok(blockStart > 0 && blockEnd > blockStart, "freeCam worker block not found");
 const block = client.slice(blockStart, blockEnd + "        end, 'freeCam')\n    end\n".length);
@@ -20,13 +20,16 @@ assert.ok(num("windowMs") >= num("samples") * num("maxGapMs"), "window must hold
 assert.ok(num("samples") >= 2, "one sample is never enough: a camera switch spans one frame");
 assert.ok(num("resourceGraceMs") === 2000 && num("scriptCamSettleMs") === 2000);
 // Both reports honour the server camera grant, and the gameplay roster knows the worker.
-assert.match(block, /confirm\('AntiFreeCamInput', 'freecam-input', FC\.samples, FC\.windowMs,[\s\S]{0,160}'camera'\)/);
-assert.match(block, /confirm\('AntiFreeCamLookAway', 'freecam-look-away', FC\.samples, FC\.windowMs,[\s\S]{0,120}'camera'\)/);
+assert.match(block, /confirm\('AntiFreeCam', 'freecam-input', FC\.samples, FC\.windowMs,[\s\S]{0,160}'camera'\)/);
+assert.match(block, /confirm\('AntiFreeCam', 'freecam-look-away', FC\.samples, FC\.windowMs,[\s\S]{0,120}'camera'\)/);
 assert.match(client, /freeCam = \{ pulse = 0, committed = 0 \}/);
 assert.match(client, /advanced\('freeCam'\)/);
 assert.match(client, /commit\('freeCam'\)/);
 const server = fs.readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8");
-assert.match(server, /AntiFreeCamInput = \{ camera = true \}, AntiFreeCamLookAway = \{ camera = true \}/);
+assert.match(server, /AntiFreeCam = \{ camera = true \}/);
+assert.doesNotMatch(server, /AntiFreeCamInput|AntiFreeCamLookAway/, "no report type of their own");
+assert.doesNotMatch(block, /isDetectionEnabled\('AntiFreeCamInput'\)|isDetectionEnabled\('AntiFreeCamLookAway'\)/, "no switch of their own");
+assert.match(block, /local active = isDetectionEnabled\('AntiFreeCam'\)/);
 // The installer side: camera natives are provenance-checked on both ends, so an injected camera
 // call earns neither attribution nor the settle window.
 const shared = fs.readFileSync(new URL("../Wails/stuff/shared/shared.lua", import.meta.url), "utf8");
@@ -104,7 +107,7 @@ local function base()
         'IsCinematicIdleCamRendering', 'IsGameplayHintActive', 'IsFirstPersonAimCamActive',
         'IsCamInterpolating' }) do world[name] = false end
     world.GetNumResources = 0
-    config.AntiFreeCamInput, config.AntiFreeCamLookAway = true, true
+    config.AntiFreeCam = true
 end
 local function tick(step)
     now = now + (step or 250)
@@ -137,7 +140,7 @@ input(-1.0, 0.0)
 flyForward(2)
 assert(#reports == 0, "two samples are not enough: " .. table.concat(reports, " | "))
 flyForward(1)
-assert(#reports == 1 and reports[1]:find('AntiFreeCamInput'), 'WASD-driven gameplay camera')
+assert(#reports == 1 and reports[1]:find('movement keys', 1, true), 'WASD-driven gameplay camera')
 
 -- 2. The same with mouse look input is an orbit, never judged.
 input(-1.0, 0.0, 0.4); flyForward(6)
@@ -202,7 +205,7 @@ assert(#reports == 4, 'look-away is not judged on a script camera while attribut
 world.GetResourceMetadata = function(_, key) return key == 'wails_shared_integration' and '6' or nil end
 tick(10001)
 for _ = 1, 3 do tick() end
-assert(#reports == 5 and reports[5]:find('AntiFreeCamLookAway'), 'unattributed script camera facing away')
+assert(#reports == 5 and reports[5]:find('faced away', 1, true), 'unattributed script camera facing away')
 
 -- 10. Back to the gameplay camera: the ease is settled for 2000ms before any judgement.
 world.GetRenderingCam = -1
@@ -211,7 +214,7 @@ world.IsEntityOnScreen = false
 for _ = 1, 7 do tick() end
 assert(#reports == 5, 'gameplay camera settling after a script camera')
 for _ = 1, 3 do tick() end
-assert(#reports == 6 and reports[6]:find('AntiFreeCamLookAway'), 'gameplay camera facing away')
+assert(#reports == 6 and reports[6]:find('faced away', 1, true), 'gameplay camera facing away')
 
 -- 11. Look-away exclusions: on screen, first person, cinematic, too close, driven vehicle's view mode 4.
 for _, setup in ipairs({
@@ -241,8 +244,8 @@ world.GetFinalRenderedCamCoord = v(0, 20, 1)
 for _ = 1, 3 do tick() end
 assert(#reports == 7, 'driver camera facing away from the vehicle')
 
--- 13. Both switches off: the worker idles without judging.
-config.AntiFreeCamInput, config.AntiFreeCamLookAway = false, false
+-- 13. The AntiFreeCam switch off: the worker idles without judging.
+config.AntiFreeCam = false
 for _ = 1, 5 do tick() end
 assert(#reports == 7)
 return #reports
@@ -256,4 +259,4 @@ const ran = lua.lua_pcall(L, 0, 1, 0);
 assert.equal(ran, lua.LUA_OK, ran === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(L, -1)));
 assert.equal(lua.lua_tointeger(L, -1), 7);
 lua.lua_close(L);
-console.log("AntiFreeCamInput / AntiFreeCamLookAway worker (real Lua VM): PASS (13 scenarios)");
+console.log("Freecam movement-key / look-away worker under AntiFreeCam (real Lua VM): PASS (13 scenarios)");

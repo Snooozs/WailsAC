@@ -3445,7 +3445,8 @@ assert.match(server, /local fastRunCandidate = noClipStableOnFoot\s*and not \(fa
 assert.match(server, /or horizontalNoClipCandidate\s*or fastRunCandidate/, "a fast run spends a movement grant like every other movement candidate");
 assert.match(server, /if not granted and fastRunCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'fast-run',[\s\S]{0,400}ban\(src, 'AntiReplicatedFastRun'[\s\S]{0,300}elseif not granted and serverMovementStrikes\[src\] then\s*serverMovementStrikes\[src\]\['fast-run'\] = nil/,
   "the fast-run series must reset on any sample that is not one");
-// AntiSlowNoClip. Flag every sample, ban on the second consecutive one (owner: never slower than
+// Slow noclip (part of the NoClip switch since 2026-10-07, formerly AntiSlowNoClip). Flag every
+// sample, ban on the second consecutive one (owner: never slower than
 // ~2s). The window must hold two samples at the slowest 1150ms cadence, and the signal must be the
 // replicated frozen/collision state: the removed drift lane judged displacement against replicated
 // speed alone and banned clean players.
@@ -3463,7 +3464,7 @@ assert.match(server, /if not granted and fastRunCandidate then\s*local confirmed
 assert.match(server, /local slowNoClipSignal = nil\s*if slowNoClipActive and noClipStableOnFoot and not fallVelocityObserved\s*and movementRate >= serverLaneState\.slowNoClipMinRate\s*then\s*slowNoClipSignal = serverLaneState\.slowNoClipSignal\(current\.ped\)\s*if slowNoClipSignal and \(not serverLaneState\.fastRunUnexplained\(current\.ped\)\s*or WailsSessionSecurityPrivate\.clientMovementWitnessRecent\(\s*src, serverLaneState\.slowNoClipWitnessMs, current\.position\s*\)\)/,
   "slow noclip needs the replicated signal, no gravity, no attachment/ragdoll/vehicle and no recent movement witness");
 assert.match(server, /or fastRunCandidate or slowNoClipCandidate/, "a server movement grant excuses slow noclip");
-assert.match(server, /if not granted and slowNoClipCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'slow-noclip',[\s\S]{0,400}ban\(src, 'AntiSlowNoClip'[\s\S]{0,600}elseif not granted and serverMovementStrikes\[src\] then\s*serverMovementStrikes\[src\]\['slow-noclip'\] = nil/,
+assert.match(server, /if not granted and slowNoClipCandidate then\s*local confirmed = strikeState\(serverMovementStrikes, src, 'slow-noclip',[\s\S]{0,400}ban\(src, 'NoClip'[\s\S]{0,600}elseif not granted and serverMovementStrikes\[src\] then\s*serverMovementStrikes\[src\]\['slow-noclip'\] = nil/,
   "the slow-noclip flags must be consecutive");
 assert.match(server, /or healthTelemetryActive\s*or slowNoClipActive/, "the movement sample must run for slow noclip alone");
 // The client never deletes a monitor-owned vehicle: txAdmin's server-side spawns are attributed to

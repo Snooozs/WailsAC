@@ -164,7 +164,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Client Detections",
     description: "Prevent client-side cheats and exploits",
     detections: [
-      "AntiLuaMenu", "Teleport", "NoClip", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiHeadingNoClip", "AntiNoGround", "AntiFreeCam", "AntiFreeCamInput", "AntiFreeCamLookAway",
+      "AntiLuaMenu", "Teleport", "NoClip", "AntiFreeCam",
       "SpeedHack", "AntiNoRagdoll",
       "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
       "AntiPedModelChange", "AntiChangeOutfit", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
@@ -189,7 +189,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
       "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation",
-      "AntiFrameworkSpawnAbuse", "AntiSlowNoClip", "AntiBlinkTeleport", "AntiReplicatedFastRun",
+      "AntiFrameworkSpawnAbuse", "AntiBlinkTeleport", "AntiReplicatedFastRun",
       "AntiReplicatedInvisible", "AntiAttachToPlayer",
     ],
   },
@@ -407,8 +407,6 @@ function humanize(value: string) {
 const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   NoClip: "NoClip",
   AntiFreeCam: "Anti FreeCam",
-  AntiFreeCamInput: "Anti FreeCam (Movement Keys)",
-  AntiFreeCamLookAway: "Anti FreeCam (Look-Away)",
   AntiInternalCheatV1: "Anti Internal Cheat (Mouse Click)",
   AntiInternalCheatV3: "Anti Internal Cheat (Mouse Move)",
   AntiInternalCheatV4: "Anti Internal Cheat (Cursor Probe)",
@@ -465,6 +463,9 @@ function detectionWarning(key: string) {
 }
 
 function optionDescription(key: string) {
+  if (key === "NoClip") {
+    return "Detects noclip: ped state contradictions, a frozen player that keeps moving, \"legitimate movement\" states that never end (long jumps, falls, moving ragdolls, climbs), a ped that follows the camera heading while it is not walking or aiming, a player with no ground below them for several seconds, and slow flight the server sees in its own replicated data. The frozen-player, movement-state, camera-heading, no-ground and slow-flight checks have never run on a live server, so test staff noclip and unusual map areas first; put staff who use a noclip in a bypass group.";
+  }
   if (key === "AntiWeaponSpawner") {
     return "Detects spawned weapons. Change the weapon lists while the server is empty.";
   }
@@ -510,20 +511,8 @@ function optionDescription(key: string) {
   if (key === "AntiTxAdminSpoof") {
     return "Detects txAdmin noclip, godmode, heal, teleport and vehicle fix that a cheat menu triggers itself instead of txAdmin sending them after its permission check.";
   }
-  if (key === "AntiFrozenNoClip") {
-    return "Detects noclip menus that freeze the player and move them every frame: a frozen player that keeps moving on three samples in a row. Put staff who use a noclip in a bypass group.";
-  }
   if (key === "AntiChangeOutfit") {
     return "Restores a player's clothing and bans them when it changes without any instrumented resource asking for it (a menu's \"change outfit\"). It judges only while every resource with client code is integrated by the installer; a C# or ignored resource pauses it. Not yet measured on a live server: a clothing script the installer cannot see would be banned, so test it first. Put staff who use an outfit menu in a bypass group.";
-  }
-  if (key === "AntiMovementStateAbuse") {
-    return "Bans a player whose \"legitimate movement\" state never ends: jumping for 4+ seconds in mid-air, falling for 20+ seconds without a parachute, a moving ragdoll for 15+ seconds, climbing for 20+ seconds. Those states excuse the NoClip checks, so holding one is a way around them. Limits are estimates, not yet measured on a live server.";
-  }
-  if (key === "AntiHeadingNoClip") {
-    return "Detects noclip menus that point the player along the camera: a player who is not walking, aiming or swimming whose heading turns together with the camera and stays within 0.6 degrees of it on three samples in a row. Not yet measured on a live server; put staff who use a noclip in a bypass group.";
-  }
-  if (key === "AntiNoGround") {
-    return "Detects a player with no ground (map, vehicle or object collision) within 20 metres below them on two samples in a row. Skipped while falling, swimming, climbing, under a parachute, carried, frozen or while collision is still loading. Not yet measured on a live server; a player standing on something that has no collision would be banned, so test it first.";
   }
   if (key === "AntiStateBagCrash") {
     return "Detects oversized replicated state bags a player writes to crash nearby players (progress props, attach objects, emote particles). The value is cleared before the ban.";
@@ -554,9 +543,6 @@ function optionDescription(key: string) {
   }
   if (key === "AntiFrameworkSpawnAbuse") {
     return "Detects abuse of the ESX and QBCore vehicle spawn callbacks to drop vehicles on other players from far away.";
-  }
-  if (key === "AntiSlowNoClip") {
-    return "Detects slow noclip on the server: a frozen or collision-less ped that keeps moving on two consecutive one-second samples. Scripts that freeze the player and move them by coordinates must be instrumented.";
   }
   if (key === "AntiBlinkTeleport") {
     return "Detects teleporting to another player and straight back within seconds (kick from vehicle, launch player, steal vehicle). Resources that teleport in and out quickly must be instrumented; two round trips in two minutes ban.";
@@ -652,13 +638,7 @@ function optionDescription(key: string) {
     return "Shows a floating Wails logo and \"banned by our anticheat\" text over a banned player to everyone within 60 m. Enabled by default. Turning it off only hides this effect; bans are unchanged. Requires Wails 0.4.26 or newer.";
   }
   if (key === "AntiFreeCam") {
-    return "Detects detached or contradictory camera views. The pencil lets you exempt exact resource:camera-type pairs while their registered camera is rendering. Requires the Wails Lua/JS integration in that resource; other detections remain active.";
-  }
-  if (key === "AntiFreeCamInput") {
-    return "Bans within about a second when the camera flies with the movement keys while the player stands still. Cameras created by resources with the Wails integration are exempt; while any client resource lacks it (escrow, ignored), an unattributed script camera also has to be outside the Anti FreeCam distance. Resource freecams (house decorating, photo mode) in such resources beyond that distance need a bypass group or the integration.";
-  }
-  if (key === "AntiFreeCamLookAway") {
-    return "Bans within about a second when the game camera faces away from the player (the player behind the camera and off screen). First person, aiming scopes, cinematic and hint cameras and passenger or turret seats are skipped, as are resource cameras and the two seconds after one.";
+    return "Detects detached or contradictory camera views, a camera that flies with the movement keys while the player stands still, and a camera that faces away from the player. The pencil lets you exempt exact resource:camera-type pairs while their registered camera is rendering. Requires the Wails Lua/JS integration in that resource; other detections remain active.";
   }
   if (key === "AntiInternalCheatV1") {
     return "Detects cheat overlays and internal cheat menus (mouse clicks).";

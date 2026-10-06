@@ -470,16 +470,10 @@ export const DETECTION_GROUPS = [
     items: [
       "Teleport",
       "NoClip",
-      "AntiFrozenNoClip",
-      "AntiMovementStateAbuse",
-      "AntiHeadingNoClip",
-      "AntiNoGround",
       "SpeedHack",
       "Invisible",
       "AntiLuaMenu",
       "AntiFreeCam",
-      "AntiFreeCamInput",
-      "AntiFreeCamLookAway",
       "AntiInternalCheatV1",
       "AntiInternalCheatV3",
       "AntiInternalCheatV4",
@@ -529,7 +523,6 @@ export const DETECTION_GROUPS = [
       "AntiSelfRevive",
       "AntiRemoteDetonation",
       "AntiFrameworkSpawnAbuse",
-      "AntiSlowNoClip",
       "AntiBlinkTeleport",
       "AntiReplicatedFastRun",
       "AntiReplicatedInvisible",
@@ -673,8 +666,6 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiDevTools: false,
   AntiLuaMenu: false,
   AntiFreeCam: false,
-  AntiFreeCamInput: false,
-  AntiFreeCamLookAway: false,
   AntiInternalCheatV1: false,
   AntiInternalCheatV3: false,
   AntiInternalCheatV4: false,
@@ -699,10 +690,6 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiRemoteSpawn: false,
   AntiRemoteKill: false,
   AntiTxAdminSpoof: false,
-  AntiFrozenNoClip: false,
-  AntiMovementStateAbuse: false,
-  AntiHeadingNoClip: false,
-  AntiNoGround: false,
   AntiStateBagCrash: false,
   AntiRemoteVehicleControl: false,
   AntiVehicleTelekinesis: false,
@@ -713,7 +700,6 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiSelfRevive: false,
   AntiRemoteDetonation: false,
   AntiFrameworkSpawnAbuse: false,
-  AntiSlowNoClip: false,
   AntiBlinkTeleport: false,
   AntiReplicatedFastRun: false,
   AntiReplicatedInvisible: false,
@@ -807,13 +793,12 @@ export const UNVERIFIED_DETECTIONS: readonly string[] = [
   "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
   "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
   "AntiNativeSpoof", "AntiPedTaskHijack", "AntiForeignNetEvents", "AntiRemoteSpawn", "AntiRemoteKill",
-  "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiFrozenNoClip", "AntiMovementStateAbuse", "AntiStateBagCrash",
+  "AntiMonitorInjection", "AntiCodeInjection", "AntiTxAdminSpoof", "AntiStateBagCrash",
   "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation", "AntiFrameworkSpawnAbuse",
   "AntiBlinkTeleport", "AntiReplicatedFastRun", "AntiReplicatedInvisible", "AntiAttachToPlayer", "AntiWeaponSpoof",
-  "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiSlowNoClip", "AntiNativeHookSpoof",
-  "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiFreeCamInput", "AntiFreeCamLookAway",
+  "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiNativeHookSpoof",
+  "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits",
   "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit",
-  "AntiHeadingNoClip", "AntiNoGround",
 ];
 
 /** Client-created entities never carry server provenance: an installed hook mints an entity intent
@@ -1147,7 +1132,7 @@ export const WIDE_CONFIGURATION_MIN_VERSION = "0.3.72";
  * version this change is actually published as: set too low, a resource that predates the key gets it
  * on the wire and fails auth; set too high, the switch just has no effect until that version. */
 export const BAN_HOLOGRAM_SETTING_MIN_VERSION = "0.4.26";
-export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiFreeCamInput", "AntiFreeCamLookAway", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiMovementStateAbuse", "AntiChangeOutfit", "AntiHeadingNoClip", "AntiNoGround"];
+export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit"];
 
 /** Canonical serializer shared by Panel writes and ingress reads. Prisma's `Int` is JSON-safe,
  * but retain explicit runtime guards so a rolling deployment or malformed test fixture cannot

@@ -1027,33 +1027,38 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   assert.match(body, /report\('AntiTxAdminSpoof'/);
   assert.match(body, /end, false, true\)/, 'local triggers must be admitted on the network lane');
 }
-// AntiFrozenNoClip: own switch, own report type, never the NoClip one; frozen + moving on
-// consecutive samples, with vehicle/attach/death/cutscene/switch excluded.
+// Frozen-ped flight (formerly AntiFrozenNoClip, folded into the NoClip switch on 2026-10-07 by owner
+// decision and reported as NoClip); frozen + moving on consecutive samples, with
+// vehicle/attach/death/cutscene/switch excluded.
 {
-  const block = client.slice(client.indexOf("if isDetectionEnabled('AntiFrozenNoClip') then"));
-  const body = block.slice(0, 2600);
+  const block = client.slice(client.indexOf("            -- Frozen-ped flight."));
+  const body = block.slice(0, 2900);
+  assert.match(body, /if isDetectionEnabled\('NoClip'\) then/, 'the frozen lane rides on the NoClip switch');
   assert.match(body, /IsEntityPositionFrozen/);
   for (const skip of ['IsPedInAnyVehicle', 'IsEntityAttached', 'IsPedDeadOrDying', 'IsCutscenePlaying', 'IsPlayerSwitchInProgress']) {
     assert.ok(body.includes(`'${skip}'`), `frozen noclip must exclude ${skip}`);
   }
-  assert.match(body, /trustedBanPlayer\('AntiFrozenNoClip'/);
-  assert.doesNotMatch(body, /trustedBanPlayer\('NoClip'/, 'the frozen lane must never report NoClip');
+  assert.match(body, /trustedBanPlayer\('NoClip'/);
+  assert.doesNotMatch(client, /isDetectionEnabled\('AntiFrozenNoClip'\)|trustedBanPlayer\('AntiFrozenNoClip'/, 'no switch or report type of its own');
   assert.match(client, /local FROZEN_FLIGHT_MIN_STEP = 2\.0\s*local FROZEN_FLIGHT_SAMPLES = 3/);
 }
-assert.match(server, /AntiFrozenNoClip = \{ movement = true \}/);
-// AntiMovementStateAbuse: every "legitimate movement" state that excuses the NoClip lanes has a
-// ceiling. Own switch, own report type, never NoClip; same ineligible set as the frozen lane.
+assert.doesNotMatch(server, /AntiFrozenNoClip/);
+assert.doesNotMatch(sharedTypes, /AntiFrozenNoClip/);
+// Movement-state ceilings (formerly AntiMovementStateAbuse, folded into NoClip on 2026-10-07): every
+// "legitimate movement" state that excuses the NoClip lanes has a ceiling. Reported as NoClip; same
+// ineligible set as the frozen lane.
 {
-  const block = client.slice(client.indexOf("if isDetectionEnabled('AntiMovementStateAbuse') then"));
-  const body = block.slice(0, 4200);
+  const block = client.slice(client.indexOf("            -- Movement-state ceilings: how long"));
+  const body = block.slice(0, 4500);
+  assert.match(body, /if isDetectionEnabled\('NoClip'\) then/, 'the state lane rides on the NoClip switch');
   for (const skip of ['IsPedInAnyVehicle', 'IsEntityAttached', 'IsPedDeadOrDying', 'IsCutscenePlaying', 'IsPlayerSwitchInProgress']) {
     assert.ok(body.includes(`'${skip}'`), `state abuse must exclude ${skip}`);
   }
   for (const state of ['IsPedJumping', 'IsPedFalling', 'IsPedRagdoll', 'IsPedClimbing', 'IsPedVaulting', 'IsPedGettingUp']) {
     assert.ok(body.includes(`'${state}'`), `state abuse must watch ${state}`);
   }
-  assert.match(body, /trustedBanPlayer\('AntiMovementStateAbuse'/);
-  assert.doesNotMatch(body, /trustedBanPlayer\('NoClip'/, 'the state lane must never report NoClip');
+  assert.match(body, /trustedBanPlayer\('NoClip'/);
+  assert.doesNotMatch(client, /isDetectionEnabled\('AntiMovementStateAbuse'\)|trustedBanPlayer\('AntiMovementStateAbuse'/, 'no switch or report type of its own');
   // A fall under a parachute is legitimate for far longer than any cap here; it is never tracked.
   assert.match(body, /fall = stateFlag\(legacyNcNative\('IsPedFalling', false, ped\)\) and not parachuting/);
   // A still ragdoll ("press X to ragdoll") is never evidence; only a travelling one counts.
@@ -1073,9 +1078,8 @@ assert.match(server, /AntiFrozenNoClip = \{ movement = true \}/);
   const gap = Number(client.match(/local STATE_RUN_MAX_GAP_MS = (\d+)/)[1]);
   assert.ok(gap >= 2 * 1150, 'run gap must exceed two slow polls');
 }
-assert.match(server, /AntiMovementStateAbuse = \{ movement = true \}/);
-assert.match(sharedTypes, /AntiMovementStateAbuse: false,/, 'a new detection starts disabled');
-assert.match(sharedTypes, /CONFIGURATION_KEYS_SINCE_WIDE_POLICY[^\n]*"AntiMovementStateAbuse"/, 'new keys are version-gated (detection-key limit)');
+assert.doesNotMatch(server, /AntiMovementStateAbuse/);
+assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
 // Injected TriggerServerEvent: the export names the event only after bounding it.
 {
   const exportBody = client.slice(client.indexOf("'ReportInstalledInjection', function(nativeName, eventName, finding)")).slice(0, 1800);

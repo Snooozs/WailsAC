@@ -2246,7 +2246,7 @@ deployed/getestet.
     (`internalRegisterNetEvent` + `allowLocalNetworkEvent`), lässt `source == 65535` ohne invoking
     resource durch und meldet alles andere. Legitime Admin-Nutzung läuft über den Server und fällt
     nie auf.
-  - **`AntiFrozenNoClip`** (Client, im `noClipLegacy`-Worker, eigener Report-Typ): Menü-Noclips
+  - **`AntiFrozenNoClip`** (Client, im `noClipLegacy`-Worker, eigener Report-Typ): *[Seit 2026-10-07 kein eigener Schalter mehr, siehe „Sieben Schalter sind in NoClip und AntiFreeCam aufgegangen“; der Text darunter beschreibt den damaligen Stand.]* Menü-Noclips
     frieren den Ped ein und setzen jeden Frame Koordinaten. V1–V15 überspringen eingefrorene Peds,
     `frozen-collision` sieht erst > 15 m pro Sample. Eingefroren, zu Fuß, nicht attached/tot/Cutscene/
     Switch, Speed < 1,5, ≥ 2 m auf 3 Samples in Folge -> Report. Nutzt nie `trustedBanPlayer('NoClip')`,
@@ -2527,7 +2527,7 @@ deployed/getestet.
     ohne `LPH_OBFUSCATED`). `test-shared-installer.mjs` pinnt Zuordnung, Tail-Call-Verbot und Shim.
     **Offen (nur am obfuskierten Build prüfbar):** Joins und Server-Events laufen (die Aufrufer-Suche von
     `managedCallerInfo` ist frame-tiefen-robust, aber nur fengari-geprüft), dann resmon.
-- **`AntiSlowNoClip` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, aus; nie auf einem
+- **`AntiSlowNoClip` *[Seit 2026-10-07 kein eigener Schalter mehr, siehe „Sieben Schalter sind in NoClip und AntiFreeCam aufgegangen“; der Text darunter beschreibt den damaligen Stand.]* (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, aus; nie auf einem
   FXServer gelaufen).** Die Rate-Lanes (`NoClip` horizontal ab 12 m/s, vertikal ab 8 m/s,
   `AntiReplicatedFastRun` ab 9,5 m/s) sehen langsames Noclip nicht. Diese Lane urteilt im
   `sampleMovement`-Takt: zu Fuß, ≥ 2 m/s (3D), keine beobachtete Fallgeschwindigkeit, und der Ped ist
@@ -2541,7 +2541,7 @@ deployed/getestet.
   und hat immer Kollision. Risiko bleibt bei escrowten Scripts, die den Spieler einfrieren und ohne
   Instrumentierung per Koordinaten bewegen (Cutscene-Kamerafahrt, Aufzug-Animation). Offen für den
   Livetest: ob beide Natives den replizierten Zustand auf dem Server wirklich liefern.
-- **`AntiMovementStateAbuse` (Stand 2026-10-01, von Claude; nach Regel Nr. 2 autorisiert, Schalter
+- **`AntiMovementStateAbuse` *[Seit 2026-10-07 kein eigener Schalter mehr, siehe „Sieben Schalter sind in NoClip und AntiFreeCam aufgegangen“; der Text darunter beschreibt den damaligen Stand.]* (Stand 2026-10-01, von Claude; nach Regel Nr. 2 autorisiert, Schalter
   aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Jeder „legitime Bewegungszustand“, den
   die NoClip-Lanes entschuldigen (V13/V14 überspringen Jumping/Falling/Ragdoll, V15 und die Legacy-Lane
   alle davon), war unbegrenzt: wer einen davon hält — per Hook oder weil ein Menü ihn dauernd neu setzt —
@@ -2603,14 +2603,32 @@ deployed/getestet.
   gefälscht werden, wie bei den anderen JS-Hooks); Haare/Overlays/Head-Blend werden nicht beobachtet. Neuer
   Schlüssel steht in `CONFIGURATION_KEYS_SINCE_WIDE_POLICY`. Tests: `test-outfit-lane.mjs` (echte Lua-VM,
   Mutationen geprüft), `test-legacy-detection-coverage.mjs`, `test-shared-installer.mjs`.
-- **`AntiHeadingNoClip` / `AntiNoGround` (Stand 2026-10-07, von Claude; Detection-Logik des Owners, nach
-  Regel Nr. 2 mit Doppelbestätigung eingebaut; beide aus und in der Beta-Liste; nie auf einem FXServer
-  gelaufen, Checkliste in TODO.md).** Zwei kleine Client-Checks im Zyklus des `noClipV1V15`-Workers, aber
-  unter **eigenen** Schaltern (nicht unter `NoClip`: sonst wären sie mit dem nächsten Bundle bei jedem
-  Bestandskunden mit `NoClip` an ungetestet scharf, Regel Nr. 4) und mit eigenen Report-Typen, nie `NoClip`.
-  Der Worker wartet nur bei allen drei Schaltern aus im 9-s-Leerlauf. Beide laufen in einem eigenen
-  `pcall`: ein Native-Fehler in einem Beta-Check darf kein Worker-Fault (`reportScriptError`, Isolation)
-  werden, er startet nur die Serie neu.
+- **Sieben Schalter sind in `NoClip` und `AntiFreeCam` aufgegangen (Owner-Entscheidung 2026-10-07, nach
+  ausdrücklicher Rückfrage; nie auf einem FXServer gelaufen).** `AntiFrozenNoClip`,
+  `AntiMovementStateAbuse`, `AntiSlowNoClip` und die zwei neuen Checks (Heading, No-Ground, siehe unten)
+  laufen unter dem normalen `NoClip`-Schalter und melden als `NoClip` mit eigenem Begründungstext;
+  `AntiFreeCamInput` und `AntiFreeCamLookAway` laufen unter `AntiFreeCam` und melden als `AntiFreeCam`.
+  Die sieben Schlüssel gibt es weder im Katalog (`DETECTION_GROUPS` 146 → 139), in den Defaults, der
+  Beta-Liste, `CONFIGURATION_KEYS_SINCE_WIDE_POLICY`, der Konfigurationsseite noch in
+  `clientReportActionCategories`; `test-heading-ground.mjs`, `test-legacy-detection-coverage.mjs` und
+  `test-freecam-v2.mjs` pinnen, dass sie nicht zurückkommen. **Das ist ein bewusster Bruch von Regel
+  Nr. 2/4 („neue Detections starten deaktiviert“):** mit dem Release der Resource, die diese Checks
+  trägt, sind sie bei **jeder** Lizenz mit `NoClip` bzw. `AntiFreeCam` an scharf (und bei neuen Lizenzen
+  sowieso, `NEW_LICENSE_CONFIGURATION` hat beide an), ohne eigenen Schalter zum Abschalten und ohne
+  Beta-Badge pro Check. Gebannt wird als `NoClip`/`AntiFreeCam`, Bypass-Gruppen, `movement`-/`camera`-
+  Grants und ein Fehlalarm-Rollback laufen damit über diese zwei Typen. Bereits ausgerollte Resources
+  lesen die alten Schlüssel weiter, bekommen sie aber nicht mehr (`toLicensePolicySnapshot` filtert auf
+  den Katalog): ihre Beta-Checks sind dort aus, wer sie eingeschaltet hatte, verliert sie still. Ein Fix
+  bei Fehlbans heißt jetzt Check entfernen oder den Release zurückrollen, nicht einen Schalter ausknipsen.
+  Bisher ausgerollt ist davon nichts: das Panel in Produktion kennt noch die alte Schalterliste
+  (Deploy vom 2026-10-07 mit `AntiHeadingNoClip`/`AntiNoGround`), es muss mit dem Release nachgezogen werden.
+- **Heading- und No-Ground-Check (Stand 2026-10-07, von Claude; Detection-Logik des Owners, nach Regel Nr. 2
+  mit Doppelbestätigung eingebaut; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Zwei kleine
+  Client-Checks im Zyklus des `noClipV1V15`-Workers, unter dem `NoClip`-Schalter (siehe oben, vorher eigene
+  Schalter `AntiHeadingNoClip`/`AntiNoGround`). Sie laufen im `NoClip`-Zweig des Workers; der Leerlauf
+  (9 s) ist unverändert der des `NoClip`-Schalters. Beide laufen in einem eigenen `pcall`: ein Native-
+  Fehler in einem noch ungetesteten Check darf kein Worker-Fault (`reportScriptError`, Isolation) werden,
+  er startet nur die Serie neu.
   * **Heading:** nicht laufend/rennend/sprintend, nicht in First Person, nicht am Zielen, Ped **und**
     Kamera haben sich seit dem letzten Sample gedreht, und das Ped-Heading liegt innerhalb
     `toleranceDeg` (0,6°) der Kamera; 3 solche Samples innerhalb von `hitWindowMs` (4 s, über zwei Polls)
@@ -2636,9 +2654,8 @@ deployed/getestet.
     (950–1050 ms, in `test-wails-security.mjs`/`test-detection-evasion.mjs` gepinnt); drei Treffer
     heißen hier also etwa drei Sekunden Kamerabewegung am Stück. Ein schnellerer Takt bräuchte die
     Batch-Form von `internalCheat`/`freeCam` (`resumeOnly`-Waits) und ändert den gepinnten Worker.
-  * Server: `AntiHeadingNoClip`/`AntiNoGround` in `clientReportActionCategories` (`movement`: ein offenes
-    Server-Grant-Fenster nimmt aus). Neue Schlüssel in `CONFIGURATION_KEYS_SINCE_WIDE_POLICY` (Detection-
-    Key-Grenze). Tests: `test-heading-ground.mjs` (echte Lua-VM, 71 Fälle, 9 Mutationen).
+  * Server: `NoClip` hat schon `movement` in `clientReportActionCategories`, ein offenes Server-Grant-
+    Fenster nimmt also aus. Tests: `test-heading-ground.mjs` (echte Lua-VM, 67 Fälle, 10 Mutationen).
 - **`AntiNativeHookSpoof` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, Schalter
   aus; nie auf einem FXServer gelaufen).** Hooks unterhalb von Lua (`MachoHookNative`) belügen jede
   Runtime gleich, die Runtime-Parity-Lane sieht sie nicht. hexmenu setzt beim Laden, vor jeder
@@ -2788,7 +2805,7 @@ deployed/getestet.
   Teleport des Clippers zählt**, weil das die Menü-Technik ist; ein escrowtes Aufzug-Script, das zweimal
   in einer Minute jemanden auf einen wartenden Spieler setzt, bannt deshalb. Tests:
   `test-server-lanes.mjs` (echte Lua-VM, alle Gegenfälle, 9 Mutationen).
-- **`AntiFreeCamInput` / `AntiFreeCamLookAway` (Stand 2026-09-28, von Claude; nach Regel Nr. 2
+- **`AntiFreeCamInput` / `AntiFreeCamLookAway` *[Seit 2026-10-07 kein eigener Schalter mehr, siehe „Sieben Schalter sind in NoClip und AntiFreeCam aufgegangen“; der Text darunter beschreibt den damaligen Stand.]* (Stand 2026-09-28, von Claude; nach Regel Nr. 2
   autorisiert, beide aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Eigener
   Gameplay-Worker `freeCam` (200–300 ms), steht in allen Roster-Stellen (`gameplayWorkers`,
   `knownWorker`, `captureProgress`/`commitProgress`, Hint-Schwelle = Rostergröße 12, Profiler-Lane).

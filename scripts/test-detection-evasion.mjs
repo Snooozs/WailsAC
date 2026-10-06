@@ -35,7 +35,7 @@ assert.doesNotMatch(
 );
 assert.match(
   client,
-  /commitGameplayDetection\('noClipV1V15',[\s\S]*if not noClipActive and not headingActive and not groundActive and clientFullyInitialized then Trusted\.Citizen\.Wait\(9000\) end/,
+  /commitGameplayDetection\('noClipV1V15',[\s\S]*if not noClipActive and clientFullyInitialized then Trusted\.Citizen\.Wait\(9000\) end/,
 );
 assert.doesNotMatch(client, /waitForNoClipActivation/);
 assert.match(client, /gameplayWorkers = \{[\s\S]*resourceLiveness = \{ pulse = 0, committed = 0 \}/);

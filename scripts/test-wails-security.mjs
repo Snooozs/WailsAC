@@ -17696,8 +17696,10 @@ const detectionGroupsBlock = blockBetween(
 const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\S]*?)\]/g)]
   .flatMap((match) => [...match[1].matchAll(/"([^"]+)"/g)].map((item) => item[1]));
 // 143 since AntiNoClipDescent was removed (2026-10-02), 144 with AntiChangeOutfit (2026-10-05),
-// 146 with AntiHeadingNoClip and AntiNoGround (2026-10-07).
-assert.equal(legacyDetectionItems.length, 146, "legacy/current detection catalog unexpectedly changed");
+// 146 with AntiHeadingNoClip and AntiNoGround (2026-10-07), 139 after seven switches were folded into
+// NoClip (AntiFrozenNoClip, AntiMovementStateAbuse, AntiSlowNoClip, AntiHeadingNoClip, AntiNoGround) and
+// AntiFreeCam (AntiFreeCamInput, AntiFreeCamLookAway) the same day.
+assert.equal(legacyDetectionItems.length, 139, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
