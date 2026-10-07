@@ -33,6 +33,13 @@ describe("license settings", () => {
     expect(withLicenseSettingsDefaults({ BanHologram: false }).BanHologram).toBe(false);
     expect(withLicenseSettingsDefaults({ BanHologram: "false" as unknown as boolean }).BanHologram).toBe(true);
   });
+  it("defaults Anti ESP off, preserves an explicit on and registers the setting", () => {
+    expect(defaultLicenseSettings().AntiESP).toBe(false);
+    expect(licenseSettingKeys.has("AntiESP")).toBe(true);
+    expect(withLicenseSettingsDefaults({}).AntiESP).toBe(false);
+    expect(withLicenseSettingsDefaults({ AntiESP: true }).AntiESP).toBe(true);
+    expect(withLicenseSettingsDefaults({ AntiESP: "true" as unknown as boolean }).AntiESP).toBe(false);
+  });
   it("keeps existing policy values when adding the optional detection settings", () => {
     const policy = defaultLegacyDetectionPolicy();
     const { LuaMenuWhitelist: _list, FreeCamWhitelist: _cameras, VehicleSpeedToleranceKmh: _speed, ...previous } = policy;

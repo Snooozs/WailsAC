@@ -915,6 +915,12 @@ export type RuntimeLicenseSettings = {
    * an unknown runtime key takes the whole auth response down (see the Vier-Stellen-Vertrag in
    * AGENTS.md). */
   BanHologram?: boolean;
+  /** Beta, off by default. Hides other players from the local client while they are not in view.
+   * Opposite polarity of BanHologram: only an explicit `true` goes on the wire, and only to
+   * resources from ANTI_ESP_SETTING_MIN_VERSION on, so no older resource ever sees the key (an
+   * unknown runtime key takes the whole auth response down, see the Vier-Stellen-Vertrag in
+   * AGENTS.md). Absence reads as "off" to every version. */
+  AntiESP?: boolean;
   BanDuration: number;
   BanIpAddress: boolean;
   BanMessage: string;
@@ -1088,6 +1094,12 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
   } else {
     delete result.BanHologram;
   }
+  // Same polarity as AntiSteamBan: off unless a license enables it, so only `true` is sent.
+  if (input.AntiESP === true) {
+    result.AntiESP = true;
+  } else {
+    delete result.AntiESP;
+  }
 
   for (const [key, defaultValue] of Object.entries(RUNTIME_LICENSE_SETTINGS_DEFAULTS)) {
     if (key === "BypassGroups") continue;
@@ -1132,6 +1144,11 @@ export const WIDE_CONFIGURATION_MIN_VERSION = "0.3.72";
  * version this change is actually published as: set too low, a resource that predates the key gets it
  * on the wire and fails auth; set too high, the switch just has no effect until that version. */
 export const BAN_HOLOGRAM_SETTING_MIN_VERSION = "0.4.26";
+
+/** First resource release whose ingress.js, server.lua and client.lua accept `AntiESP`. Same rules
+ * as BAN_HOLOGRAM_SETTING_MIN_VERSION: at least the version this change is actually published as,
+ * and the resource goes out before the Panel (Regel Nr. 4 in AGENTS.md). */
+export const ANTI_ESP_SETTING_MIN_VERSION = "0.4.27";
 export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit"];
 
 /** Canonical serializer shared by Panel writes and ingress reads. Prisma's `Int` is JSON-safe,
@@ -1178,6 +1195,9 @@ export function toLicensePolicySnapshot(license: {
   }
   if (!clientVersion || compareWailsVersions(clientVersion, BAN_HOLOGRAM_SETTING_MIN_VERSION) < 0) {
     delete runtimeSettings.BanHologram;
+  }
+  if (!clientVersion || compareWailsVersions(clientVersion, ANTI_ESP_SETTING_MIN_VERSION) < 0) {
+    delete runtimeSettings.AntiESP;
   }
   const legacyDetectionPolicy = toLegacyDetectionPolicy(license.settings);
   if (!clientVersion || compareWailsVersions(clientVersion, "0.2.49") < 0) {

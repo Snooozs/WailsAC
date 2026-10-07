@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ANTI_ESP_SETTING_MIN_VERSION,
   BAN_HOLOGRAM_SETTING_MIN_VERSION,
   CONFIGURATION_KEYS_SINCE_WIDE_POLICY,
   DEFAULT_LICENSE_CONFIGURATION,
@@ -53,6 +54,25 @@ describe("authoritative ingress policy snapshots", () => {
     });
     const enabled = await loadLicensePolicySnapshot("license-1", BAN_HOLOGRAM_SETTING_MIN_VERSION);
     expect(enabled?.runtimeSettings).not.toHaveProperty("BanHologram");
+  });
+  it("sends AntiESP only as an explicit true and only to resources that know the key", async () => {
+    dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1, configuration: { AntiFreeCam: true }, gameplayProofEnabled: false,
+      settings: { AntiESP: true },
+    });
+    const older = await loadLicensePolicySnapshot("license-1", ANTI_ESP_SETTING_MIN_VERSION.replace(/\d+$/, (patch) => String(Number(patch) - 1)));
+    const unknown = await loadLicensePolicySnapshot("license-1");
+    const current = await loadLicensePolicySnapshot("license-1", ANTI_ESP_SETTING_MIN_VERSION);
+    expect(older?.runtimeSettings).not.toHaveProperty("AntiESP");
+    expect(unknown?.runtimeSettings).not.toHaveProperty("AntiESP");
+    expect(current?.runtimeSettings.AntiESP).toBe(true);
+
+    for (const stored of [{ AntiESP: false }, {}, { AntiESP: "true" }]) {
+      dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1, configuration: { AntiFreeCam: true }, gameplayProofEnabled: false,
+        settings: stored,
+      });
+      const off = await loadLicensePolicySnapshot("license-1", ANTI_ESP_SETTING_MIN_VERSION);
+      expect(off?.runtimeSettings).not.toHaveProperty("AntiESP");
+    }
   });
   it("gates the new client detection settings on the authenticated resource version", async () => {
     dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1,

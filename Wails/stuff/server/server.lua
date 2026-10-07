@@ -1131,6 +1131,7 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
         AntiSteamBan = true,
         AntiNewDiscordAccount = true,
         BanHologram = true,
+        AntiESP = true,
         RequireDiscord = true,
         RequireAlphanumericName = true,
         EnableAntiBackdoors = true,
@@ -1284,7 +1285,7 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     -- again on 2026-09-22 (malformed_authenticated_configuration, this time on the resource side
     -- of the exact same class of mistake). Deploy order must be resource first, Panel second; this
     -- range is what makes a mistake there survivable instead of fatal.
-    if seen < 16 or seen > 26 then return nil end
+    if seen < 16 or seen > 27 then return nil end
     if clean.WailsConnectionLogs == nil then clean.WailsConnectionLogs = true end
     if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
     -- Additive staff switches. An older Panel omits them, so they default here rather than failing
@@ -1298,6 +1299,8 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     -- Opposite polarity: the Panel sends only an explicit `false`, absence keeps the shipped
     -- behaviour (hologram shown).
     if clean.BanHologram == nil then clean.BanHologram = true end
+    -- Same polarity as AntiSteamBan: the Panel sends only an explicit `true`, absent means off.
+    if clean.AntiESP == nil then clean.AntiESP = false end
     -- Additive like AutoClientLoader before it: one rolling snapshot from the previous Panel may
     -- still omit the key. An absent blacklist means "exclude nothing", which is what the Panel
     -- sends once it is deployed.
@@ -3339,6 +3342,9 @@ function WailsSessionSecurityPrivate.broadcastClientPolicy()
         if target then
             WailsSessionSecurityPrivate.pushDetectionConfig(target)
             WailsSessionSecurityPrivate.pushGameplayProof(target)
+            -- Defined further down (needs sendSecureControl); looked up at call time.
+            local pushAntiEsp = WailsSessionSecurityPrivate.pushAntiEsp
+            if type(pushAntiEsp) == 'function' then pcall(pushAntiEsp, target) end
         end
     end
 end
@@ -8729,6 +8735,29 @@ function WailsSessionSecurityPrivate.broadcastBanHologram(excludeSrc, position)
     end
 end
 
+-- AntiESP (Beta, RuntimeLicenseSettings.AntiESP): the client hides other players while they are not
+-- in view, so the switch has to reach it. It rides the encrypted control session like the hologram,
+-- never a static event. Default off means this never sends anything: only a license that turned it
+-- on (or one that already received `true` and now turned it off again) gets a frame, so an
+-- unconfigured fleet sees no new message at all. Fire-and-forget; a failed send is retried by the
+-- next policy broadcast and by the transport-ready push.
+WailsSessionSecurityPrivate.antiEspSent = {}
+function WailsSessionSecurityPrivate.pushAntiEsp(target)
+    if not target then return false end
+    -- Per player, decided here and never by the client: a Panel bypass group that covers AntiESP
+    -- (or everything) keeps that player's view untouched, so staff and spectating admins see
+    -- everyone normally. A bypass change arrives as a policy snapshot, which re-runs this push.
+    local enabled = type(Wails.RuntimeSettings) == 'table' and Wails.RuntimeSettings.AntiESP == true
+        and not WailsSessionSecurityPrivate.hasGameplayBypass(target, 'AntiESP')
+    local sent = WailsSessionSecurityPrivate.antiEspSent[target] == true
+    if not enabled and not sent then return false end
+    local delivered = sendSecureControl(target, 'anti_esp', { enabled = enabled })
+    if delivered then
+        WailsSessionSecurityPrivate.antiEspSent[target] = enabled or nil
+    end
+    return delivered
+end
+
 --- Creates the per-player watchdog state. `src` is used to check whether this player's ped
 --- already exists: if it does, this is a resource-restart/reconnect-recovery call for someone who
 --- was already playing before our bookkeeping got wiped (playerJoining doesn't fire again for an
@@ -10917,6 +10946,7 @@ local function handleSecureTransportReady(src)
     -- rejected by sendSecureControl, so this closes that startup window without rotating sessions.
     WailsSessionSecurityPrivate.pushDetectionConfig(src)
     WailsSessionSecurityPrivate.pushGameplayProof(src)
+    pcall(WailsSessionSecurityPrivate.pushAntiEsp, src)
     -- Session toast, cosmetic only. The player is necessarily still held in the spawn solo bucket
     -- here — release happens on the first confirmed heartbeat further below — and the encrypted
     -- carrier only just became usable, so this is the earliest point we can tell them why they are

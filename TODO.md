@@ -1,5 +1,16 @@
 # TODO
 
+- [ ] **Livetest Anti ESP (Beta, vor jedem Kundeneinsatz zwingend).** Gebaut und statisch/in einer Lua-VM
+      geprüft, nie auf einem FXServer oder echten Client gelaufen. Auf einer Testbox mit 2+ Clients und einem
+      echten ESP-Menü: (1) Schalter an: verschwinden verdeckte/abgewandte Spieler im ESP, und poppen sie beim
+      Hereindrehen nicht sichtbar auf (CHECK_EVERY/MARGIN gegen den echten Schwenk prüfen)? (2) Bypass-Gruppe mit
+      `AntiESP` oder allDetections: sieht der Spieler alle normal, auch live nach dem Speichern? (3) Spectate
+      (txAdmin) zeigt alle? (4) resmon unter dem echten Luraph-Build mit 30+ Spielern im Scope (die 0,3–0,6 ms
+      sind unobfuskiert und mit simulierten Spielern gemessen); DevMode-Zeile `anti-esp:` lesen. (5) Läuft
+      `NetworkGetPlayerCoords` auf dem Client (Zeile `gate=on`)? (6) Schießen auf Spieler am Bildrand/hinter
+      Deckung: Fehlschüsse, Fahrzeuginsassen, Nametag-/Interaktions-Scripts (ox_target, Nametags) unauffällig?
+      (7) Native-Exec-Guard meldet beim Setzen keinen Fund (Tamper-/Dev-Log leer). (8) `ANTI_ESP_SETTING_MIN_VERSION`
+      auf die echte Versionsnummer setzen, erst Resource ausrollen, dann Panel.
 - [ ] **Livetest Escrow-Instrumentierung (vor dem Release zwingend).** Gemessen ist nur das Debug-Verhalten
       (`test/escrow_probe`, ohne Wails). Offen auf einem echten FXServer mit 2–3 echten Escrow-Scripts plus
       Wails (Dev-Build): (1) startet die Resource trotz der zusätzlichen Manifestzeilen

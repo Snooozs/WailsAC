@@ -674,6 +674,57 @@ an Bypass-Holder. Prototyp: `test/test_detections/[Not_Testet]/ban_hologram/`.
   Rendering von Logo/Textur, Clown-Optik, 60-m-Distanz in der Praxis, Native-Exec-Guard unter echtem
   Luraph-Build.
 
+**Anti ESP (Stand 2026-10-07, von Claude; Owner-Auftrag; Beta, standardmäßig aus; nicht ausgerollt, nie
+auf einem FXServer oder echten Client gelaufen).** Keine Detection (kein Report, kein Ban, nichts geht an
+den Server zurück), deshalb ohne Doppelbestätigung nach Regel Nr. 2 umgesetzt: der Client versetzt die
+**lokale Kopie** anderer Spieler auf `0,0,0`, solange sie nicht im Bild sind, damit ein ESP/Wallhack-
+Overlay nichts Brauchbares zeichnet. Prototyp und Messungen kamen aus einem eigenständigen Skript.
+- **Schalter:** `RuntimeLicenseSettings.AntiESP` (Panel → Configuration → Beta Features, direkt unter
+  Auto Clientloader), Beta-Badge, sichtbare Performance-Warnzeile und eine Bestätigung mit drei
+  Pflicht-Häkchen vor dem ersten Einschalten (Muster wie Auto Clientloader). Gleiche Polarität wie
+  `AntiSteamBan`: nur ein explizites `true` geht auf die Leitung, nur an Resources ab
+  `ANTI_ESP_SETTING_MIN_VERSION` (`@wails/types`, aktuell `0.4.27`, Owner-Vorgabe 2026-10-07;
+  beim Release auf die echte Versionsnummer setzen, erst Resource, dann Panel). Vier-Stellen-Vertrag
+  erfüllt (`ingress.js`, `server.lua` mit Obergrenze `seen > 27`, `routes/licenses.ts`,
+  `license-configuration.ts`). Kein Detection-Key: `DEFAULT_LICENSE_CONFIGURATION` kennt ihn nicht,
+  `NEW_LICENSE_*` greift nicht (neue Lizenzen starten ohnehin aus).
+- **Zustellung:** `WailsSessionSecurityPrivate.pushAntiEsp` schickt `anti_esp {enabled}` über die
+  verschlüsselte Control-Session (nach `transport_ready` und bei jedem Policy-Broadcast). Aus bedeutet:
+  es wird **nie** ein Frame gesendet (nur wer ihn einmal an hatte, bekommt das `false`), eine unkonfigurierte
+  Flotte sieht keine neue Nachricht. **Pro Spieler entschieden:** `enabled` ist false für jeden, den eine
+  Panel-Bypass-Gruppe für `AntiESP` (oder `allDetections`) abdeckt; `AntiESP` ist dafür im Bypass-Picker
+  wählbar. Staff und spectatende Admins sehen alle normal. Eine Bypass-Änderung kommt als Policy-Snapshot
+  und schaltet live um; eine reine ACE-Mitgliedschaft ändert sich erst beim nächsten Push.
+- **Client (`client.lua`, Block hinter dem Ban-Hologramm):** ein registrierter Thread, ein block-gescopter
+  Local `E`. Läuft nur nach der Admission und pausiert bei Spectate, Cutscene und Charakterwechsel. Pro
+  Durchlauf (`LOOP_WAIT_MS` 3) liest **ein** `pcall` alles (`E.sweep`) und sammelt nur die Handles; das
+  gewachte `SetEntityCoords` ist ein literaler `privatePinnedNative`-Aufruf **außerhalb** jedes pcall
+  (Native-Exec-Guard). Versteckte Spieler im Bild werden jeden Durchlauf behandelt, alle anderen nur jeden
+  `CHECK_EVERY`-ten (7). **„Im Bild“ kommt aus `NetworkGetPlayerCoords`, nie aus `GetEntityCoords`/
+  `IsEntityOnScreen`** am versteckten Ped: die lesen den Ursprung (gemessen: Entity `0,0,1`, Netzwerk-
+  Position bleibt die echte). Fehlt das Native, ist das Gate aus und jeder Spieler wird jeden Durchlauf
+  geschützt (korrekt, aber teurer). `MARGIN` (0,12) schützt kurz vor dem Bildrand. Alles Unlesbare/
+  Unbekannte ist fail-open für den ESP-Schutz, **nie** fail-closed für den Spieler (ein `nil` bei
+  `IsEntityVisible` versteckt niemanden). Wiederholte Sweep-Fehler (20 in 10 s) schalten das Feature bis
+  zum nächsten Server-Schalten ab. `Trusted.IsAntiEspHidden(ped)` ist die einzige Schnittstelle nach außen:
+  `AntiWallHits` urteilt nicht über ein Opfer, das gerade am Ursprung gehalten wird (sonst sähe die
+  Sichtlinie „Map blockt jede Linie“ und bannte ehrliche Spieler).
+- **Kosten (gemessen, Standalone-Skript, resmon, 100 simulierte Spieler, nicht unter Luraph):** ~0,3 ms
+  im Leerlauf, ~0,6 ms wenn alle versteckt sind; real eher 20–60 Peds im Scope. Skaliert mit Spielerzahl
+  und FPS. Deshalb Beta, Warnung im Panel und kein Default. Kostenhebel (jeweils Wirkung gegen Frame-Zeit):
+  `CHECK_EVERY`, `MARGIN`, `LOOP_WAIT_MS`. In DevMode meldet der Client alle 5 s `anti-esp: peds= hides/s=
+  passes/s= offscreen=` in den Dev-Log.
+- **Bewusst akzeptiert/offen:** (1) Scripts, die `GetEntityCoords` auf andere Spieler lesen (Nametags,
+  Interaktionen), sehen versteckte Spieler am Ursprung. (2) Ein Spieler, der hinter einer Ecke hervortritt,
+  kann bis zu `CHECK_EVERY` Durchläufe (bei 250 FPS etwa 28 ms, bei 60 FPS etwa 115 ms) sichtbar sein.
+  (3) Radar-, Off-Screen-Pfeil- und Listen-ESP schützt das nicht. (4) Andere Client-Lanes, die Positionen
+  fremder Peds lesen (`SilentAim` über den Ped-Pool, `externalBodyNear` im NoClip-Worker), sind nicht auf
+  das Feature abgestimmt; nur `AntiWallHits` ist es. (5) Schüsse auf einen Ped, der gerade am Ursprung
+  gehalten wird, treffen die lokale Kopie nicht (Trefferregistrierung des Schützen). (6) Die Position
+  `0,0,0` ist die einzig getestete: eine andere (Pier) hat Spieler dauerhaft hängen lassen, Ursache nicht
+  geklärt. Test: `scripts/test-anti-esp.mjs` (echter Block in einer Lua-VM, 38 Fälle, drei Mutationen
+  geprüft), Teil von `npm run test:security`.
+
 **Wails-Konsolenbefehle und Ban-IDs (2026-08-02):** `wails` ohne Argument ist identisch zu
 `wails help` und zeigt Resource-Version sowie `ban`, `unban`, `install` und `uninstall`. Die
 Antworten werden sowohl in die FXServer-Konsole geschrieben als auch über den authentifizierten
@@ -815,9 +866,33 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   keine legitimen Spieler oder Population mehr beeinflussen. Schlägt ein nicht garantierter Ban
   fehl, wird der vorherige Bucket wiederhergestellt; erfolgreiche bzw. sofort durchgesetzte
   Tamper-Bans bleiben bis zum Drop isoliert.
-- **Ban-Evidence: 3s Vorlauf + 2s Nachlauf, Video; Screenshot serverseitig aus Frame 1.**
-  `web/ui.js` hält den Video-Ringbuffer in 500ms-Slices, friert bei der serverseitigen
-  Capture-Anforderung die letzten 3 Sekunden ein und ergänzt 2 Sekunden Post-Roll. Läuft in
+- **Ban-Evidence: 4s Nachlauf ab der Isolation, Video; Screenshot serverseitig aus Frame 1.**
+  **Heute gibt es keinen Vorlauf:** der Recorder startet erst auf die serverseitige
+  Capture-Anforderung, und die kommt nach der Isolation in den Solo-Bucket — das Video zeigt eine
+  leere Welt, nicht die Tat (Owner-Beobachtung 2026-10-07, Panel-Screenshot eines Silent-Aim-Bans).
+  Die Beschreibung eines 3s-Ring-Puffers unten ist der frühere Stand. **Optionaler Pre-Roll
+  (2026-10-07, nicht ausgerollt, nie auf einem echten Client gelaufen):** `EVIDENCE_PREROLL_ENABLED`
+  in `web/ui.js` (im Repo seit 2026-10-07 auf `true` für den Testbox-Lauf des Owners; vor einem
+  Flotten-Release bewusst auf `false` zurücksetzen, der Test warnt solange er `true` ist). An: zwei
+  `MediaRecorder`-Instanzen überlappen (Lebensdauer 2×`EVIDENCE_PREROLL_MIN_MS`, Start im Abstand
+  `MIN`, Timer-Takt `MIN`, MIN = 3s), die ältere enthält also immer MIN…2×MIN Video. Ein Ban-Capture
+  behält die **ältere** Instanz, verwirft die jüngere und nimmt `EVIDENCE_PREROLL_POST_MS` (1s) nach:
+  ein gültiges WebM mit 3–6s Vorlauf + 1s Nachlauf (4–7s, nie gespleißt, jede Instanz mit eigener
+  Chunk-Liste). Der Vorlauf rechnet ab dem Capture-Request, der erst nach der Isolation ankommt; ein
+  WebM lässt sich clientseitig nicht auf eine exakte Länge schneiden (ein exakter Schnitt wäre
+  ffmpeg in Ingress). Zwei Encoder gleichzeitig verdoppeln die Encoder-Last. Test:
+  `test-evidence-preroll.mjs` (echter Lifecycle-Code, Fake-`MediaRecorder`). Evidence-Track und
+  geteilte Idle-Capture teilen ein Preset, `PREROLL_PROFILE` in `web/ui.js` (aktuell 1280×720, 10 fps,
+  800 kbit/s; die Capture darf nie kleiner als der Recorder sein, sonst wird nur hochskaliert, und sie
+  rendert nicht mehr mit 720p/40fps, das würde mehr kosten als der Encoder). Gemessene Encoder-Last
+  pro Instanz (Chromium 152, Ryzen 7 7700, synthetische Szenen, ein Kern): 854×480/10/400k 2,6 %,
+  960×540/10/600k 3,5 %, 1280×720/10/800k 4,1 %, 1280×720/15/1000k 6,3 %, alte Evidence 720p/20/750k
+  7,5 %. Clipgröße = Bitrate/8 × 4–7 s; der Upload läuft bei ~90 KB/s, je 100 kbit/s kommen etwa 0,6 s
+  bis zum Kick dazu. **Nicht gemessen** und das eigentliche Risiko: Kosten der dauerhaften
+  Frame-Beschaffung (NUI-Compositor-Kopie pro Frame) auf schwacher GPU/CPU. Erst auf einer Testbox mit
+  resmon/FPS prüfen, dann als Lizenz-Opt-in (Vier-Stellen-Vertrag) statt Flotten-Default (Regel Nr. 4).
+  Früherer Stand: `web/ui.js` hielt den Video-Ringbuffer in 500ms-Slices, fror bei der serverseitigen
+  Capture-Anforderung die letzten 3 Sekunden ein und ergänzte 2 Sekunden Post-Roll. Läuft in
   2KB-Chunks über den verschlüsselten `evidence_upload`-Pfad (bewusst klein gehalten wegen des
   ~40%-Overheads der AES-256-GCM+Base64-Envelope-Verpackung, in die auch Evidence-Chunks laufen).
   Ingress schreibt `clip.webm`, hasht ihn und das Ban-Detail zeigt den daraus abgeleiteten

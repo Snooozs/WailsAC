@@ -368,8 +368,21 @@ const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | str
   EnableAntiBackdoors: true,
   StopServerWhenDetected: false,
   AutoClientLoader: false,
+  AntiESP: false,
   IgnoredScripts: [],
   ClientLoaderBlacklist: [],
+});
+
+type AntiEspAcknowledgements = {
+  performance: boolean;
+  sideEffects: boolean;
+  testFirst: boolean;
+};
+
+const emptyAntiEspAcknowledgements = (): AntiEspAcknowledgements => ({
+  performance: false,
+  sideEffects: false,
+  testFirst: false,
 });
 
 type AutoClientLoaderAcknowledgements = {
@@ -634,6 +647,9 @@ function optionDescription(key: string) {
   if (key === "AutoClientLoader") {
     return "Loads compatible Lua client scripts through Wails.";
   }
+  if (key === "AntiESP") {
+    return "Beta. Protects against ESP and wallhack-style overlays. It runs on every player's PC and costs frame time that grows with the players in range and with the frame rate, so test it on a quiet server first. Players in a Bypass group are not affected. Requires Wails 0.4.27 or newer.";
+  }
   if (key === "WailsConnectionLogs") {
     return "Shows the Wails connection notification at the top of the player's screen when joining. Enabled by default. Turning it off only hides this message; protection and connection logs are unchanged. Requires Wails 0.2.49 or newer.";
   }
@@ -717,6 +733,7 @@ function BooleanOption({
   checked,
   beta = false,
   warning,
+  warningLabel = "Server-wide",
   details,
   onCheckedChange,
 }: {
@@ -731,6 +748,8 @@ function BooleanOption({
    * hovering anything.
    */
   warning?: string;
+  /** Badge next to the label while `warning` is set. */
+  warningLabel?: string;
   details?: ReactNode;
   onCheckedChange: (checked: boolean) => void;
 }) {
@@ -744,7 +763,7 @@ function BooleanOption({
           {beta ? <Badge variant="secondary" className="text-[10px]">Beta</Badge> : null}
           {warning ? (
             <Badge variant="outline" className="border-amber-500/50 text-[10px] text-amber-500">
-              Server-wide
+              {warningLabel}
             </Badge>
           ) : null}
           <InfoHint label={label} description={description} />
@@ -882,6 +901,9 @@ export default function ConfigurationPage() {
   const [autoClientLoaderDialogOpen, setAutoClientLoaderDialogOpen] = useState(false);
   const [autoClientLoaderAcknowledgements, setAutoClientLoaderAcknowledgements] =
     useState<AutoClientLoaderAcknowledgements>(emptyAutoClientLoaderAcknowledgements);
+  const [antiEspDialogOpen, setAntiEspDialogOpen] = useState(false);
+  const [antiEspAcknowledgements, setAntiEspAcknowledgements] =
+    useState<AntiEspAcknowledgements>(emptyAntiEspAcknowledgements);
   const [draft, setDraft] = useState<{ licenseId: string; values: LicenseConfiguration }>({
     licenseId: params.serverId,
     values: {},
@@ -945,6 +967,32 @@ export default function ConfigurationPage() {
     if (!allAutoClientLoaderWarningsAccepted) return;
     setSetting("AutoClientLoader", "boolean", true);
     setAutoClientLoaderDialogState(false);
+  };
+
+  const setAntiEsp = (checked: boolean) => {
+    if (checked) {
+      setAntiEspAcknowledgements(emptyAntiEspAcknowledgements());
+      setAntiEspDialogOpen(true);
+      return;
+    }
+    setSetting("AntiESP", "boolean", false);
+  };
+
+  const allAntiEspWarningsAccepted = Object.values(antiEspAcknowledgements).every(Boolean);
+
+  const setAntiEspAcknowledgement = (key: keyof AntiEspAcknowledgements, checked: boolean) => {
+    setAntiEspAcknowledgements((current) => ({ ...current, [key]: checked }));
+  };
+
+  const setAntiEspDialogState = (open: boolean) => {
+    setAntiEspDialogOpen(open);
+    if (!open) setAntiEspAcknowledgements(emptyAntiEspAcknowledgements());
+  };
+
+  const confirmAntiEsp = () => {
+    if (!allAntiEspWarningsAccepted) return;
+    setSetting("AntiESP", "boolean", true);
+    setAntiEspDialogState(false);
   };
 
   const setLegacyPolicyValue = (key: keyof LegacyDetectionPolicy, raw: string | boolean) => {
@@ -1321,6 +1369,16 @@ export default function ConfigurationPage() {
         checked={Boolean(mergedSettings.AutoClientLoader)}
         onCheckedChange={setAutoClientLoader}
       />
+      <BooleanOption
+        id="setting-AntiESP"
+        label="Anti ESP"
+        description={optionDescription("AntiESP")}
+        beta
+        warning="Uses CPU on every player's PC. The cost grows with the players in range and the frame rate. Test on a quiet server before enabling it on a full one."
+        warningLabel="Performance"
+        checked={Boolean(mergedSettings.AntiESP)}
+        onCheckedChange={setAntiEsp}
+      />
     </SectionCard>
   );
 
@@ -1336,6 +1394,8 @@ export default function ConfigurationPage() {
     "beta client loader",
     "lua scripts",
     "experimental infrastructure",
+    "anti esp",
+    "esp wallhack overlay",
   );
   const searchResultCount = filteredConfigurationSections.reduce((total, section) => total
     + (section.detections ?? []).filter((item) => matchesQuery(searchQuery, item, humanize(item), section.title, section.description)).length
@@ -1403,6 +1463,64 @@ export default function ConfigurationPage() {
             <AlertDialogAction
               disabled={!allAutoClientLoaderWarningsAccepted}
               onClick={confirmAutoClientLoader}
+            >
+              Accept all and enable beta
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={antiEspDialogOpen} onOpenChange={setAntiEspDialogState}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogMedia className="bg-yellow-500/15 text-yellow-500">
+              <AlertTriangle />
+            </AlertDialogMedia>
+            <AlertDialogTitle>Enable Anti ESP Beta?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Anti ESP is an experimental beta feature and it costs performance. It runs on every
+              player&apos;s PC, and the cost grows with the number of players in range and with the
+              frame rate. On a full server it can noticeably lower frame rates on weaker PCs. Enable
+              it on a quiet server first and watch the resource monitor before using it on a
+              busy one.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <div className="space-y-3 border border-yellow-500/30 bg-yellow-500/5 p-3">
+            {([
+              {
+                key: "performance",
+                text: "I understand that Anti ESP uses CPU on every player's PC, that the cost grows with the players in range and the frame rate, and that it can lower frame rates on weaker PCs.",
+              },
+              {
+                key: "sideEffects",
+                text: "I understand that it can interfere with scripts and features that depend on other players being visible or on their positions, and that Wails cannot test every script.",
+              },
+              {
+                key: "testFirst",
+                text: "I will test it on a quiet server first, and turn it off again if players report lower frame rates or odd behaviour.",
+              },
+            ] as const).map((warning) => {
+              const id = `anti-esp-warning-${warning.key}`;
+              return (
+                <div key={warning.key} className="flex items-start gap-3">
+                  <Checkbox
+                    id={id}
+                    className="mt-0.5"
+                    checked={antiEspAcknowledgements[warning.key]}
+                    onCheckedChange={(checked) => setAntiEspAcknowledgement(warning.key, checked === true)}
+                  />
+                  <Label htmlFor={id} className="cursor-pointer text-sm leading-5 font-normal">
+                    {warning.text}
+                  </Label>
+                </div>
+              );
+            })}
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={!allAntiEspWarningsAccepted}
+              onClick={confirmAntiEsp}
             >
               Accept all and enable beta
             </AlertDialogAction>

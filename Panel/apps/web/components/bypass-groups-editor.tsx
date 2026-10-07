@@ -21,9 +21,14 @@ import { BYPASS_GROUP_LIMITS, DETECTION_GROUPS, type BypassGroup } from "@wails/
  * them. Self-protection paths are deliberately absent: tamper, heartbeat, transport, policy and
  * artifact integrity and anti-crack are never exemptible, so offering them here would promise
  * something the resource will not honour. */
-const EXEMPTABLE_DETECTIONS = DETECTION_GROUPS.flatMap((group) =>
-  group.items.map((item) => ({ item, category: group.title })),
-);
+const EXEMPTABLE_DETECTIONS = [
+  ...DETECTION_GROUPS.flatMap((group) =>
+    group.items.map((item) => ({ item, category: group.title })),
+  ),
+  // Not a detection but a switch that changes the player's own view (Beta Features); staff and
+  // spectating admins need an exemption from it exactly like from a detection.
+  { item: "AntiESP", category: "Beta Features" },
+];
 
 /** `kind` is a panel-only presentation choice. It is stored with the entry so the page reopens the
  * way it was left, and stripped before the policy snapshot: the resource treats a one-person

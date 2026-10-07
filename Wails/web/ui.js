@@ -1066,8 +1066,11 @@
     gameplayProofEnabled = enabled === true;
     if (!gameplayProofEnabled) {
       clearQueuedEvidenceCaptures();
+      stopPrerollLoop();
       stopEvidenceRecorder();
       evidenceLog('gameplay proof disabled; active evidence capture stopped');
+    } else {
+      startPrerollLoop();
     }
   }
   window.addEventListener('wails:gameplay-proof-config', (event) => {
@@ -1227,9 +1230,27 @@
   const BOOSTED_CAPTURE_WIDTH = 1920;
   const BOOSTED_CAPTURE_HEIGHT = 1080;
   const BOOSTED_CAPTURE_FPS = 30;
-  let captureWidth = NORMAL_CAPTURE_WIDTH;
-  let captureHeight = NORMAL_CAPTURE_HEIGHT;
-  let captureFps = NORMAL_CAPTURE_FPS;
+  // Pre-roll (on for the owner's test; set false to ship without): with it on, the evidence recorder
+  // runs continuously and a ban clip contains the seconds BEFORE the isolation as well. Everything it
+  // adds is gated on this flag; with it off the capture only exists for a ban or a viewer, exactly
+  // as before. The shared capture then idles at the recorder's own resolution and frame rate (it
+  // must not be smaller than the recorder or the extra pixels are only upscaled, and it must not be
+  // the old 720p/40fps render, which would cost more than the encoder it feeds).
+  const EVIDENCE_PREROLL_ENABLED = true;
+  // Guaranteed minimum of video before the capture request; the post-roll is what is recorded after.
+  const EVIDENCE_PREROLL_MIN_MS = 3_000;
+  const EVIDENCE_PREROLL_POST_MS = 1_000;
+  // One quality preset for capture and recorder. Measured encoder cost per instance (two run at
+  // once), one core of a Ryzen 7 7700: 854x480/10fps/400k 2.6%, 960x540/10/600k 3.5%,
+  // 1280x720/10/800k 4.1%, 1280x720/15/1000k 6.3%. Clip size = bitsPerSecond/8 x (4..7)s and the
+  // upload runs near 90KB/s, so every 100kbit/s adds roughly 0.6s before the player can be kicked.
+  const PREROLL_PROFILE = { width: 1280, height: 720, fps: 10, bitsPerSecond: 800_000 };
+  const IDLE_CAPTURE_WIDTH = EVIDENCE_PREROLL_ENABLED ? PREROLL_PROFILE.width : NORMAL_CAPTURE_WIDTH;
+  const IDLE_CAPTURE_HEIGHT = EVIDENCE_PREROLL_ENABLED ? PREROLL_PROFILE.height : NORMAL_CAPTURE_HEIGHT;
+  const IDLE_CAPTURE_FPS = EVIDENCE_PREROLL_ENABLED ? PREROLL_PROFILE.fps : NORMAL_CAPTURE_FPS;
+  let captureWidth = IDLE_CAPTURE_WIDTH;
+  let captureHeight = IDLE_CAPTURE_HEIGHT;
+  let captureFps = IDLE_CAPTURE_FPS;
   let captureBoosted = false;
   // Quality changes rebuild the shared canvas/stream. Keep the last requested state while an
   // evidence capture owns the current recorder segment, then apply it after that clip is complete.
@@ -1491,6 +1512,16 @@
   const EVIDENCE_CAPTURE_HEIGHT = 720;
   const EVIDENCE_CAPTURE_FPS = 20;
   const EVIDENCE_VIDEO_BITS_PER_SECOND = 750_000;
+  // With pre-roll the recorder uses PREROLL_PROFILE: 3-6s pre-roll plus the 1s post-roll is a
+  // 4-7s clip (~400-700KB at 800kbps), against ~375KB for today's 4s clip.
+  const EVIDENCE_PROFILE = EVIDENCE_PREROLL_ENABLED
+    ? PREROLL_PROFILE
+    : {
+      width: EVIDENCE_CAPTURE_WIDTH,
+      height: EVIDENCE_CAPTURE_HEIGHT,
+      fps: EVIDENCE_CAPTURE_FPS,
+      bitsPerSecond: EVIDENCE_VIDEO_BITS_PER_SECOND,
+    };
   // Must stay small even after base64 inflates it (~4/3x) plus the JSON envelope + session token
   // riding along in the same TriggerServerEvent call (see client.lua's evidence_upload relay) -
   // the previous 18KB raw (~24.5KB base64) was already over FXServer's reliable-network-event
@@ -1712,8 +1743,8 @@
     }
 
     evidenceCanvas = document.createElement('canvas');
-    evidenceCanvas.width = EVIDENCE_CAPTURE_WIDTH;
-    evidenceCanvas.height = EVIDENCE_CAPTURE_HEIGHT;
+    evidenceCanvas.width = EVIDENCE_PROFILE.width;
+    evidenceCanvas.height = EVIDENCE_PROFILE.height;
     evidenceCanvasContext = evidenceCanvas.getContext('2d', {
       alpha: false,
       desynchronized: true,
@@ -1727,14 +1758,14 @@
           captureCanvas,
           0,
           0,
-          EVIDENCE_CAPTURE_WIDTH,
-          EVIDENCE_CAPTURE_HEIGHT,
+          EVIDENCE_PROFILE.width,
+          EVIDENCE_PROFILE.height,
         );
       } catch {}
     };
     drawEvidenceFrame();
-    evidenceRenderTimer = setInterval(drawEvidenceFrame, Math.floor(1000 / EVIDENCE_CAPTURE_FPS));
-    evidenceMediaStream = evidenceCanvas.captureStream(EVIDENCE_CAPTURE_FPS);
+    evidenceRenderTimer = setInterval(drawEvidenceFrame, Math.floor(1000 / EVIDENCE_PROFILE.fps));
+    evidenceMediaStream = evidenceCanvas.captureStream(EVIDENCE_PROFILE.fps);
     return evidenceMediaStream;
   }
 
@@ -1760,7 +1791,7 @@
     evidenceMimeType = mimeType || 'video/webm';
     const recorder = new MediaRecorder(stream, {
       ...(mimeType ? { mimeType } : {}),
-      videoBitsPerSecond: EVIDENCE_VIDEO_BITS_PER_SECOND,
+      videoBitsPerSecond: EVIDENCE_PROFILE.bitsPerSecond,
     });
     const generation = evidenceRecorderGeneration + 1;
     evidenceRecorderGeneration = generation;
@@ -1814,6 +1845,7 @@
   }
 
   function stopEvidenceRecorder() {
+    dropPrerollBackup();
     const recorder = evidenceRecorder;
     evidenceRecorderGeneration += 1;
     evidenceRecorder = null;
@@ -1867,8 +1899,8 @@
     createEvidenceRecorderInstance(stream);
     log(
       'on-demand evidence recorder started:',
-      EVIDENCE_CAPTURE_WIDTH + 'x' + EVIDENCE_CAPTURE_HEIGHT,
-      EVIDENCE_CAPTURE_FPS + 'fps',
+      EVIDENCE_PROFILE.width + 'x' + EVIDENCE_PROFILE.height,
+      EVIDENCE_PROFILE.fps + 'fps',
     );
   }
 
@@ -1888,6 +1920,128 @@
       }
     }
     throw lastError || new Error('evidence_recorder_unavailable');
+  }
+
+  // Pre-roll: two MediaRecorder instances record the evidence track, each living twice
+  // EVIDENCE_PREROLL_MIN_MS and started EVIDENCE_PREROLL_MIN_MS apart, so the older one always holds
+  // between MIN and 2*MIN of video. A ban capture keeps that older instance running instead of
+  // starting a fresh one: the clip is a single valid WebM (MIN..2*MIN pre-roll plus the post-roll).
+  // Instances are never spliced (only the first blob of one carries its header). A WebM cannot be
+  // trimmed to an exact start without re-encoding, which is why the overlap exists.
+  let prerollTimer = null;
+  let prerollStarting = false;
+  // The younger instance with its own chunk list; it becomes the main one at the next tick.
+  let prerollBackup = null;
+
+  function discardEvidenceRecorderInstance(recorder) {
+    if (!recorder) return;
+    recorder.ondataavailable = null;
+    recorder.onstop = null;
+    recorder.onerror = null;
+    try {
+      if (recorder.state !== 'inactive') recorder.stop();
+    } catch {}
+  }
+
+  function dropPrerollBackup() {
+    const backup = prerollBackup;
+    prerollBackup = null;
+    if (!backup) return;
+    discardEvidenceRecorderInstance(backup.recorder);
+    backup.chunks.length = 0;
+  }
+
+  function createPrerollBackup(stream) {
+    const mimeType = selectEvidenceMimeType();
+    const recorder = new MediaRecorder(stream, {
+      ...(mimeType ? { mimeType } : {}),
+      videoBitsPerSecond: EVIDENCE_PROFILE.bitsPerSecond,
+    });
+    const backup = { recorder, chunks: [] };
+    recorder.ondataavailable = (event) => {
+      if (event.data && event.data.size > 0) backup.chunks.push(event.data);
+    };
+    recorder.onerror = (event) => evidenceLog('evidence recorder error', event.error || event);
+    recorder.start(EVIDENCE_SLICE_MS);
+    return backup;
+  }
+
+  // The younger instance replaces the main one. Bumping the generation voids the retired
+  // instance's guarded callbacks, and the promoted one keeps writing into its own chunk list.
+  function promotePrerollBackup() {
+    const next = prerollBackup;
+    prerollBackup = null;
+    if (!next) return;
+    const retired = evidenceRecorder;
+    evidenceRecorderGeneration += 1;
+    evidenceRecorder = next.recorder;
+    evidenceSegmentChunks = next.chunks;
+    discardEvidenceRecorderInstance(retired);
+  }
+
+  function prerollActive() {
+    return EVIDENCE_PREROLL_ENABLED && gameplayProofEnabled && !!window.MediaRecorder;
+  }
+
+  function rebuildCaptureForPreroll() {
+    return ensureCapturing().then(() => undefined, () => undefined);
+  }
+
+  async function ensurePrerollRecorder() {
+    if (!prerollActive() || prerollStarting || evidenceCaptureActive || evidenceCaptureInFlight) return;
+    if (evidenceRecorder && evidenceRecorder.state !== 'inactive') return;
+    prerollStarting = true;
+    try {
+      await startEvidenceRecorder();
+    } catch (error) {
+      evidenceLog('pre-roll recorder start failed', error && error.message ? error.message : String(error));
+      stopEvidenceRecorder();
+    } finally {
+      prerollStarting = false;
+    }
+  }
+
+  function prerollTick() {
+    if (!prerollActive() || evidenceCaptureActive || evidenceCaptureInFlight) return;
+    if (!evidenceRecorder || evidenceRecorder.state === 'inactive') {
+      void ensurePrerollRecorder();
+      return;
+    }
+    try {
+      if (prerollBackup) promotePrerollBackup();
+      prerollBackup = createPrerollBackup(evidenceMediaStream);
+    } catch (error) {
+      evidenceLog('pre-roll rotation failed', error && error.message ? error.message : String(error));
+      dropPrerollBackup();
+      stopEvidenceRecorder();
+    }
+  }
+
+  function startPrerollLoop() {
+    if (!prerollActive() || prerollTimer) return;
+    prerollTimer = setInterval(prerollTick, EVIDENCE_PREROLL_MIN_MS);
+    void ensurePrerollRecorder();
+  }
+
+  function stopPrerollLoop() {
+    if (!prerollTimer) return;
+    clearInterval(prerollTimer);
+    prerollTimer = null;
+  }
+
+  // After a clip the finalized recorder is inactive; keep the same stream and start the next
+  // instance. A recorder that is somehow still running or a lost track falls back to a full
+  // restart, which the tick performs.
+  function restartPrerollAfterCapture() {
+    try {
+      const track = evidenceMediaStream && evidenceMediaStream.getVideoTracks()[0];
+      if (!track || track.readyState !== 'live') throw new Error('evidence_stream_lost');
+      if (evidenceRecorder && evidenceRecorder.state !== 'inactive') throw new Error('evidence_recorder_still_active');
+      createEvidenceRecorderInstance(evidenceMediaStream);
+    } catch (error) {
+      evidenceLog('pre-roll restart after capture failed', error && error.message ? error.message : String(error));
+      stopEvidenceRecorder();
+    }
   }
 
   function flushEvidenceRecorder() {
@@ -2183,15 +2337,19 @@
   async function uploadEvidence(captureId) {
     if (!gameplayProofEnabled) return;
     await startEvidenceRecorderOnDemand();
-    // The recorder is created only for this request. Reset once at the detection boundary so the
-    // owned generation starts with a fresh WebM header and records exactly five seconds.
+    // The capture owns the older instance; the younger one is not needed and would only encode.
+    dropPrerollBackup();
+    // Without pre-roll the recorder is created only for this request. Reset once at the detection
+    // boundary so the owned generation starts with a fresh WebM header and records exactly five
+    // seconds. With pre-roll the first attempt keeps the running segment (its header and the
+    // seconds already recorded); only a retry resets it.
     evidenceCaptureActive = true;
     let captureDurationPromise = null;
     try {
       let captureStartedAt = 0;
       let validFreshSegment = false;
       for (let attempt = 1; attempt <= EVIDENCE_WEBM_HEADER_MAX_ATTEMPTS; attempt += 1) {
-        await resetEvidenceSegmentForCapture();
+        if (!(EVIDENCE_PREROLL_ENABLED && attempt === 1)) await resetEvidenceSegmentForCapture();
         const recorder = evidenceRecorder;
         const generation = evidenceRecorderGeneration;
         captureStartedAt = performance.now();
@@ -2213,7 +2371,7 @@
         // additional seconds after validation.
         const remainingDuration = Math.max(
           0,
-          EVIDENCE_CAPTURE_DURATION_MS
+          (EVIDENCE_PREROLL_ENABLED ? EVIDENCE_PREROLL_POST_MS : EVIDENCE_CAPTURE_DURATION_MS)
             + EVIDENCE_RECORDER_CLOSE_MARGIN_MS
             - (performance.now() - captureStartedAt),
         );
@@ -2279,7 +2437,9 @@
       }
       // Evidence must consume no capture resources between bans. This stops only the dedicated
       // evidence recorder/track; an independently active multistream connection remains alive.
-      stopEvidenceRecorder();
+      // With pre-roll the recorder keeps running for the next ban instead.
+      if (prerollActive()) restartPrerollAfterCapture();
+      else stopEvidenceRecorder();
     }
   }
 
@@ -2334,6 +2494,8 @@
     return pumpEvidenceCaptureQueue() || Promise.resolve(true);
   }
 
+  if (gameplayProofEnabled) startPrerollLoop();
+
   /** Tears down the canvas/hook/stream so a later ensureCapturing() call rebuilds them from
    * scratch - used both when going fully idle and when switching capture quality, since the
    * actual pixel dimensions (not just the captureStream framerate) are baked into the canvas and
@@ -2373,9 +2535,9 @@
     }
 
     captureBoosted = requestedBoosted;
-    captureWidth = requestedBoosted ? BOOSTED_CAPTURE_WIDTH : NORMAL_CAPTURE_WIDTH;
-    captureHeight = requestedBoosted ? BOOSTED_CAPTURE_HEIGHT : NORMAL_CAPTURE_HEIGHT;
-    captureFps = requestedBoosted ? BOOSTED_CAPTURE_FPS : NORMAL_CAPTURE_FPS;
+    captureWidth = requestedBoosted ? BOOSTED_CAPTURE_WIDTH : IDLE_CAPTURE_WIDTH;
+    captureHeight = requestedBoosted ? BOOSTED_CAPTURE_HEIGHT : IDLE_CAPTURE_HEIGHT;
+    captureFps = requestedBoosted ? BOOSTED_CAPTURE_FPS : IDLE_CAPTURE_FPS;
     log('capture quality ->', requestedBoosted ? '1080p30fps (boosted, viewer watching)' : '720p40fps (no-viewer evidence baseline)');
     teardownCapture();
     const stream = await ensureCapturing();
@@ -2433,10 +2595,12 @@
           return;
         }
         captureBoosted = false;
-        captureWidth = NORMAL_CAPTURE_WIDTH;
-        captureHeight = NORMAL_CAPTURE_HEIGHT;
-        captureFps = NORMAL_CAPTURE_FPS;
+        captureWidth = IDLE_CAPTURE_WIDTH;
+        captureHeight = IDLE_CAPTURE_HEIGHT;
+        captureFps = IDLE_CAPTURE_FPS;
         teardownCapture();
+        // The running pre-roll recorder reads this capture; without a rebuild it records a frozen frame.
+        if (prerollActive()) return rebuildCaptureForPreroll();
       });
     captureQualityTransition = release.then(() => undefined, () => undefined);
     return release;

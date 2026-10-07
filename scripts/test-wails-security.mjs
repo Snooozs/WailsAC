@@ -970,12 +970,30 @@ assert.doesNotMatch(gameplayBypassHelper, /ownerId|Member|isAdmin|state\[/);
 assert.doesNotMatch(antiTamperReportBlock, /hasGameplayBypass/);
 assert.equal(
   (server.match(/hasGameplayBypass\(/g) ?? []).length,
-  12,
+  13,
   "exemption checks must stay confined to the helper, moderation notifier, admission policy, two "
     + "report lanes, the legacy gameplay suite, the read-only console diagnostic, the weapon "
     + "inventory arbitration (at report time and again when its deferred decision falls due), "
-    + "the held-weapon verdict and the empty-hands (weapon spoof) verdict",
+    + "the held-weapon verdict, the empty-hands (weapon spoof) verdict and the Anti ESP push "
+    + "(which decides a player's own view, never an enforcement)",
 );
+// Anti ESP is a view setting, not a detection: the push asks the exemption question for its own
+// scope, ahead of anything else, and a bypassed player must be told `enabled = false` explicitly
+// so a live bypass change switches the feature off on a client that already had it on.
+{
+  const pushAntiEsp = server.slice(server.indexOf("function WailsSessionSecurityPrivate.pushAntiEsp"));
+  const body = pushAntiEsp.slice(0, pushAntiEsp.indexOf("\nend\n"));
+  assert.match(
+    body,
+    /Wails\.RuntimeSettings\.AntiESP == true\s*\n\s*and not WailsSessionSecurityPrivate\.hasGameplayBypass\(target, 'AntiESP'\)/,
+    "Anti ESP must be off for a player a bypass group covers",
+  );
+  assert.match(
+    body,
+    /if not enabled and not sent then return false end/,
+    "an unconfigured fleet must never receive an anti_esp frame",
+  );
+}
 // The weapon spoof verdict names its own detection, so a group scoped to AntiWeaponSpawner does not
 // exempt a spoofed empty-hands claim and vice versa.
 assert.match(
@@ -2477,7 +2495,7 @@ assert.match(
 );
 assert.match(
   server,
-  /if seen < 16 or seen > 26 then return nil end/,
+  /if seen < 16 or seen > 27 then return nil end/,
   "the runtime settings key count must tolerate a Panel with or without the additive keys",
 );
 // An additive runtime setting has to be optional in ingress.js's allowlist too. It validates the
@@ -2489,7 +2507,7 @@ assert.match(nodeTransport, /value\.ClientLoaderBlacklist === undefined/);
 // server.lua's validator. This list rejects the whole auth response before Lua sees it, so one
 // missing name is not a tolerated extra - it is "control-plane protocol was malformed" for the
 // entire fleet, which is what shipping DevMode/AutoUpdate Panel-first caused on 2026-08-30.
-for (const additiveRuntimeSetting of ["DevMode", "AutoUpdate", "BanHologram"]) {
+for (const additiveRuntimeSetting of ["DevMode", "AutoUpdate", "BanHologram", "AntiESP"]) {
   assert.match(
     nodeTransport,
     new RegExp(`ROLLING_RUNTIME_SETTING_KEYS = new Set\\(\\[[\\s\\S]*?'${additiveRuntimeSetting}',[\\s\\S]*?\\]\\)`),
@@ -6268,8 +6286,63 @@ assert.match(
 );
 assert.match(
   nui,
-  /async function ensureEvidenceMediaStream\(\)[\s\S]*drawImage\([\s\S]*EVIDENCE_CAPTURE_WIDTH[\s\S]*captureStream\(EVIDENCE_CAPTURE_FPS\)/,
+  /async function ensureEvidenceMediaStream\(\)[\s\S]*drawImage\([\s\S]*EVIDENCE_PROFILE\.width[\s\S]*captureStream\(EVIDENCE_PROFILE\.fps\)/,
 );
+// Pre-roll (owner request 2026-10-07, not rolled out): with the flag off every profile value is
+// exactly the pre-existing 720p/20fps evidence and 720p/40fps idle capture. It is on in the repo for
+// the owner's test-box run; flipping it back to false before a release is a manual step.
+assert.match(nui, /const EVIDENCE_PREROLL_ENABLED = (?:true|false);/);
+if (/const EVIDENCE_PREROLL_ENABLED = true;/.test(nui)) {
+  console.warn("WARNING: EVIDENCE_PREROLL_ENABLED is true - not measured on a real client; set false before a fleet release");
+}
+assert.match(
+  nui,
+  /const IDLE_CAPTURE_WIDTH = EVIDENCE_PREROLL_ENABLED \? PREROLL_PROFILE\.width : NORMAL_CAPTURE_WIDTH;[\s\S]*const IDLE_CAPTURE_HEIGHT = EVIDENCE_PREROLL_ENABLED \? PREROLL_PROFILE\.height : NORMAL_CAPTURE_HEIGHT;[\s\S]*const IDLE_CAPTURE_FPS = EVIDENCE_PREROLL_ENABLED \? PREROLL_PROFILE\.fps : NORMAL_CAPTURE_FPS;/,
+  "the idle capture must follow the recorder's own preset, never be smaller than it",
+);
+assert.match(
+  nui,
+  /const EVIDENCE_PROFILE = EVIDENCE_PREROLL_ENABLED\s*\n\s*\? PREROLL_PROFILE\s*\n\s*: \{\s*\n\s*width: EVIDENCE_CAPTURE_WIDTH,\s*\n\s*height: EVIDENCE_CAPTURE_HEIGHT,\s*\n\s*fps: EVIDENCE_CAPTURE_FPS,\s*\n\s*bitsPerSecond: EVIDENCE_VIDEO_BITS_PER_SECOND,/,
+);
+{
+  const preset = nui.match(/const PREROLL_PROFILE = \{ width: (\d+), height: (\d+), fps: (\d+), bitsPerSecond: ([\d_]+) \};/);
+  assert.ok(preset, "PREROLL_PROFILE must be one literal preset");
+  const [width, height, fps, bps] = [preset[1], preset[2], preset[3], preset[4].replaceAll("_", "")].map(Number);
+  // The clip is at most 7s (6s pre-roll + 1s post-roll); it must stay far inside the 4MiB upload
+  // ceiling even if CEF overshoots the bitrate hint several times over (see the ceiling comment).
+  assert.ok((bps / 8) * 7 * 4 < 4 * 1024 * 1024, "a 4x bitrate overshoot of the longest clip must fit the upload ceiling");
+  assert.ok(width >= 854 && height >= 480 && fps >= 5 && fps <= 30, "preset must be a plausible capture size");
+}
+assert.match(nui, /videoBitsPerSecond: EVIDENCE_PROFILE\.bitsPerSecond/);
+assert.doesNotMatch(nui, /videoBitsPerSecond: EVIDENCE_VIDEO_BITS_PER_SECOND/);
+// The first attempt of a pre-roll capture keeps the running segment (header + seconds already
+// recorded); only a retry resets it. Segments are never spliced.
+assert.match(
+  nui,
+  /async function uploadEvidence\(captureId\) \{[\s\S]*await startEvidenceRecorderOnDemand\(\);\s*\n[^\n]*\n\s*dropPrerollBackup\(\);[\s\S]*if \(!\(EVIDENCE_PREROLL_ENABLED && attempt === 1\)\) await resetEvidenceSegmentForCapture\(\)/,
+);
+assert.match(nui, /if \(prerollActive\(\)\) restartPrerollAfterCapture\(\);\s*\n\s*else stopEvidenceRecorder\(\);/);
+// Rotation must never touch a recorder a capture owns, and a pre-roll recorder reads the shared
+// capture, so the idle release has to rebuild it instead of leaving a frozen source.
+assert.match(
+  nui,
+  /function prerollTick\(\) \{\s*\n\s*if \(!prerollActive\(\) \|\| evidenceCaptureActive \|\| evidenceCaptureInFlight\) return;/,
+);
+// Two overlapping instances: the older one always holds MIN..2*MIN of video, the capture keeps it,
+// and the promoted instance writes into its own chunk list (never a shared one, never spliced).
+assert.match(nui, /const EVIDENCE_PREROLL_MIN_MS = 3_000;/);
+assert.match(nui, /const EVIDENCE_PREROLL_POST_MS = 1_000;/);
+assert.match(nui, /prerollTimer = setInterval\(prerollTick, EVIDENCE_PREROLL_MIN_MS\)/);
+assert.match(
+  nui,
+  /function promotePrerollBackup\(\) \{[\s\S]*evidenceRecorderGeneration \+= 1;[\s\S]*evidenceRecorder = next\.recorder;[\s\S]*evidenceSegmentChunks = next\.chunks;[\s\S]*discardEvidenceRecorderInstance\(retired\)/,
+);
+assert.match(nui, /if \(prerollBackup\) promotePrerollBackup\(\);\s*\n\s*prerollBackup = createPrerollBackup\(evidenceMediaStream\);/);
+assert.match(nui, /function stopEvidenceRecorder\(\) \{\s*\n\s*dropPrerollBackup\(\);/);
+assert.match(nui, /\(EVIDENCE_PREROLL_ENABLED \? EVIDENCE_PREROLL_POST_MS : EVIDENCE_CAPTURE_DURATION_MS\)/);
+assert.match(nui, /function rebuildCaptureForPreroll\(\) \{\s*\n\s*return ensureCapturing\(\)/);
+assert.match(nui, /if \(prerollActive\(\)\) return rebuildCaptureForPreroll\(\);/);
+assert.match(nui, /if \(gameplayProofEnabled\) startPrerollLoop\(\);/);
 assert.match(
   nui,
   /chunkIndex % EVIDENCE_ACK_WINDOW_CHUNKS === 0[\s\S]*waitForEvidenceServerAck\(captureId, chunkIndex\)/,
@@ -11656,7 +11729,7 @@ assert.match(transportInstallBlock, /epoch = laneSessionEpoch/);
 // FXServer either.
 assert.match(nui, /const EVIDENCE_CAPTURE_DURATION_MS = 4_000/);
 assert.match(nui, /const EVIDENCE_RECORDER_CLOSE_MARGIN_MS = 100/);
-assert.match(nui, /evidenceCanvas\.captureStream\(EVIDENCE_CAPTURE_FPS\)/);
+assert.match(nui, /evidenceCanvas\.captureStream\(EVIDENCE_PROFILE\.fps\)/);
 assert.match(
   nui,
   /let evidenceRecorderGeneration = 0[\s\S]*evidenceRecorder !== recorder \|\| evidenceRecorderGeneration !== generation[\s\S]*segmentChunks\.push\(event\.data\)/,
@@ -11728,7 +11801,9 @@ const createIdleReleaseForTest = Function(
    let pendingCaptureBoosted = null;
    let captureBoosted = true;
    let captureWidth = 1920, captureHeight = 1080, captureFps = 30;
-   const NORMAL_CAPTURE_WIDTH = 1280, NORMAL_CAPTURE_HEIGHT = 720, NORMAL_CAPTURE_FPS = 40;
+   const IDLE_CAPTURE_WIDTH = 1280, IDLE_CAPTURE_HEIGHT = 720, IDLE_CAPTURE_FPS = 40;
+   const prerollActive = () => false;
+   const rebuildCaptureForPreroll = () => { throw new Error('pre-roll rebuild must not run with the flag off'); };
    ${nuiIdleCaptureRelease}
    return { releaseMultistreamCaptureWhenIdle, state: () => ({ captureBoosted, captureWidth, pendingCaptureBoosted }) };`,
 );

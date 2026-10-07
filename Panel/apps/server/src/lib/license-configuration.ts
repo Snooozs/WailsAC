@@ -62,6 +62,9 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   // Storage only, for the same reason: RUNTIME_LICENSE_SETTINGS_DEFAULTS omits it so `true` (the
   // default) never travels to a resource that does not know the key.
   BanHologram: true,
+  // Storage only, like AntiSteamBan above: off by default, and RUNTIME_LICENSE_SETTINGS_DEFAULTS
+  // omits it so `false` never travels to a resource that does not know the key.
+  AntiESP: false,
   LegacyDetectionPolicy: defaultLegacyDetectionPolicy(),
 });
 
@@ -89,6 +92,7 @@ export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseS
       ? supportedSettings.WailsConnectionLogs : true,
     BanHologram: typeof supportedSettings.BanHologram === "boolean"
       ? supportedSettings.BanHologram : true,
+    AntiESP: supportedSettings.AntiESP === true,
     TeleportDetectionThreshold: Number.isInteger(supportedSettings.TeleportDetectionThreshold)
       && Number(supportedSettings.TeleportDetectionThreshold) >= 1
       && Number(supportedSettings.TeleportDetectionThreshold) <= 5

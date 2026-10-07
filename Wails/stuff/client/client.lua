@@ -870,6 +870,8 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     -- Vehicle sanitize after an enforced AntiVehicleModifications report (vehicle_sanitize block).
     'SetVehicleCheatPowerIncrease', 'SetVehicleEngineTorqueMultiplier', 'SetVehicleEnginePowerMultiplier',
     'ModifyVehicleTopSpeed', 'SetVehicleGravityAmount', 'SetVehicleMaxSpeed',
+    -- Anti ESP (Beta, the anti_esp block below the ban hologram).
+    'GetActivePlayers', 'NetworkGetPlayerCoords',
 }
 local protectedDynamicFunctions = {}
 do
@@ -10728,6 +10730,280 @@ do
     end)
 end
 
+-- Anti ESP (Beta, RuntimeLicenseSettings.AntiESP, off by default). Not a detection: no report, no
+-- ban, nothing goes back to the server. While a player is not in view, their local copy is moved to
+-- the origin so an ESP/wallhack overlay reading positions draws nothing useful. Pure client work;
+-- the server only decides per player whether it runs (anti_esp control message, a Panel bypass
+-- group that covers AntiESP keeps that player's view untouched).
+--
+-- It is expensive by design, which is why the Panel puts it behind a performance confirmation: every
+-- frame, every streamed player. Measured on a test client (resmon, the same checks as a standalone
+-- script, 100 simulated players): ~0.3 ms idle, ~0.6 ms with everyone hidden. Not measured under
+-- Luraph and never run on a real FXServer. Cost levers, each trading effect for frame time:
+-- CHECK_EVERY (how often a visible/off-screen player is re-examined; a player entering the view
+-- while occluded can show for up to that many loop passes), MARGIN (screen edge reserve that hides
+-- them before they enter) and LOOP_WAIT_MS (loop pass interval).
+--
+-- Position source: NetworkGetPlayerCoords stays real while the local ped sits at the origin
+-- (verified in the standalone script: entity 0,0,1 vs net -65,-119,57). GetEntityCoords /
+-- IsEntityOnScreen on a hidden ped read the origin and must never decide the "in view" question.
+--
+-- One table behind one block-scoped local (200-locals ceiling, same as the hologram above).
+-- SetEntityCoords is on the native-exec guarded list: it stays a literal privatePinnedNative call
+-- outside any pcall frame, in the registered thread. Everything that only reads runs in ONE pcall
+-- per pass (sweep) and only collects the handles to hide.
+do
+    local E = {
+        enabled = false,
+        MARGIN = 0.12,
+        CHECK_EVERY = 7,
+        ROSTER_MS = 1000,
+        GATE_MS = 500,
+        LOOP_WAIT_MS = 3,
+        IDLE_WAIT_MS = 1000,
+        MAX_PEDS = 256,
+        FAULT_LIMIT = 20,
+        FAULT_WINDOW_MS = 10000,
+        errorWindowAt = 0,
+        OCCLUDED = 1, INVISIBLE = 2, OFFSCREEN = 3,
+        list = {}, ids = {}, reasons = {}, toHide = {},
+        hideCount = 0, frames = 0, errors = 0,
+        rosterAt = 0, gateAt = 0, statsAt = 0,
+        suspended = true, faulted = false, bound = false,
+        polls = 0, offscreenPolls = 0, hides = 0,
+    }
+
+    function E.native(name, fallback, ...)
+        local fn = protectedDynamicFunctions[name]
+        if Trusted.type(fn) ~= 'function' then return fallback end
+        local ok, value = Trusted.pcall(fn, ...)
+        if not ok then return fallback end
+        return value
+    end
+
+    -- BOOL natives can come back as 1/0 instead of true/false (see World3dToScreen2d above). Both
+    -- helpers treat anything else, nil included, as "unknown", and unknown never hides a player.
+    function E.isTrue(value) return value == true or value == 1 end
+    function E.isFalse(value) return value == false or value == 0 end
+
+    function E.elapsed(now, since)
+        return (now - since) % 4294967296
+    end
+
+    -- Resolved once per thread start; any missing native turns the feature off rather than guessing.
+    function E.bind()
+        local names = {
+            'GetActivePlayers', 'GetPlayerPed', 'PlayerId', 'IsEntityOccluded', 'IsEntityVisible',
+            'GetScreenCoordFromWorldCoord', 'GetGameTimer',
+        }
+        for i = 1, #names do
+            if Trusted.type(privatePinnedNative(names[i])) ~= 'function' then return false end
+        end
+        if Trusted.type(privatePinnedNative('SetEntityCoords')) ~= 'function' then return false end
+        E.fnActivePlayers = privatePinnedNative('GetActivePlayers')
+        E.fnPlayerPed = privatePinnedNative('GetPlayerPed')
+        E.fnPlayerId = privatePinnedNative('PlayerId')
+        E.fnOccluded = privatePinnedNative('IsEntityOccluded')
+        E.fnVisible = privatePinnedNative('IsEntityVisible')
+        E.fnScreen = privatePinnedNative('GetScreenCoordFromWorldCoord')
+        -- Optional: without it the in-view gate is off and every streamed player is protected
+        -- every pass, which is correct but costs more.
+        E.fnNetCoords = privatePinnedNative('NetworkGetPlayerCoords')
+        if Trusted.type(E.fnNetCoords) ~= 'function' then E.fnNetCoords = nil end
+        return true
+    end
+
+    function E.isSuspended()
+        if trustedSessionState.sessionAdmittedAt == 0 then return true end
+        -- Spectating (txAdmin, staff tools), cutscenes and the character switch show somebody else's
+        -- view or no gameplay view at all.
+        if E.isTrue(E.native('NetworkIsInSpectatorMode', false)) then return true end
+        if E.isTrue(E.native('IsCutscenePlaying', false)) then return true end
+        if E.isTrue(E.native('IsPlayerSwitchInProgress', false)) then return true end
+        return false
+    end
+
+    -- "In view" from the real network position with an edge margin. Anything unreadable counts as in
+    -- view: failing open here means protecting a player too often, never leaving one exposed.
+    function E.onScreen(id)
+        local fnNet = E.fnNetCoords
+        if not fnNet then return true end
+        local coords = fnNet(id)
+        if coords == nil then return true end
+        local x, y, z = coords.x, coords.y, coords.z
+        if Trusted.type(x) ~= 'number' or Trusted.type(y) ~= 'number' or Trusted.type(z) ~= 'number' then
+            return true
+        end
+        if x == 0.0 and y == 0.0 and z == 0.0 then return true end
+        local ret, sx, sy = E.fnScreen(x, y, z)
+        if not E.isTrue(ret) then return false end
+        if Trusted.type(sx) ~= 'number' or Trusted.type(sy) ~= 'number' then return true end
+        local margin = E.MARGIN
+        return sx > -margin and sx < 1.0 + margin and sy > -margin and sy < 1.0 + margin
+    end
+
+    function E.refreshRoster()
+        local players = E.fnActivePlayers()
+        if Trusted.type(players) ~= 'table' then return end
+        local myId = E.fnPlayerId()
+        local list, ids, reasons = {}, {}, {}
+        for i = 1, #players do
+            local id = players[i]
+            if id ~= myId and #list < E.MAX_PEDS then
+                local ped = E.fnPlayerPed(id)
+                if Trusted.type(ped) == 'number' and ped ~= 0 then
+                    list[#list + 1] = ped
+                    ids[#ids + 1] = id
+                    reasons[ped] = E.reasons[ped]
+                end
+            end
+        end
+        E.list, E.ids, E.reasons = list, ids, reasons
+    end
+
+    -- One pass, reads only. Players in view are examined every pass when hidden and on every
+    -- CHECK_EVERY-th pass otherwise; players out of view are not touched until the next poll finds
+    -- them back in view. Collects the handles to hide into E.toHide.
+    function E.sweep()
+        local list, ids, reasons, toHide = E.list, E.ids, E.reasons, E.toHide
+        local frames, every = E.frames, E.CHECK_EVERY
+        local fnOccluded, fnVisible = E.fnOccluded, E.fnVisible
+        local isTrue, isFalse = E.isTrue, E.isFalse
+        local hideCount = 0
+        for i = 1, #list do
+            local ped = list[i]
+            local reason = reasons[ped]
+            local poll = (frames + i) % every == 0
+            local skip = false
+
+            if E.fnNetCoords and poll then
+                E.polls = E.polls + 1
+                if not E.onScreen(ids[i]) then
+                    reasons[ped] = E.OFFSCREEN
+                    E.offscreenPolls = E.offscreenPolls + 1
+                    skip = true
+                elseif reason == E.OFFSCREEN then
+                    reason = nil
+                end
+            elseif reason == E.OFFSCREEN then
+                skip = true
+            end
+
+            if not skip and (reason ~= nil or poll) then
+                local hide = false
+                if reason == E.INVISIBLE then
+                    if isFalse(fnVisible(ped)) then
+                        hide = true
+                    elseif isTrue(fnOccluded(ped)) then
+                        hide, reason = true, E.OCCLUDED
+                    else
+                        reason = nil
+                    end
+                else
+                    if isTrue(fnOccluded(ped)) then
+                        hide, reason = true, E.OCCLUDED
+                    elseif isFalse(fnVisible(ped)) then
+                        hide, reason = true, E.INVISIBLE
+                    else
+                        reason = nil
+                    end
+                end
+                reasons[ped] = reason
+                if hide then
+                    hideCount = hideCount + 1
+                    toHide[hideCount] = ped
+                end
+            end
+        end
+        E.hideCount = hideCount
+    end
+
+    function E.clearState()
+        E.list, E.ids, E.reasons = {}, {}, {}
+        E.hideCount = 0
+        E.rosterAt = 0
+    end
+
+    -- Other client lanes read other players' positions off the local copy; while this feature holds
+    -- a player at the origin those reads are wrong. AntiWallHits asks before judging.
+    Trusted.IsAntiEspHidden = function(ped)
+        local reason = E.reasons[ped]
+        return reason == E.OCCLUDED or reason == E.INVISIBLE
+    end
+
+    -- Runs on the NUI-callback dispatch, which is not a registered thread: it only stores a flag.
+    secureControlHandlers.anti_esp = function(data)
+        if Trusted.type(data.enabled) ~= 'boolean' then return false, 'invalid_enabled' end
+        E.enabled = data.enabled
+        if not data.enabled then E.faulted = false end
+        return true
+    end
+
+    threadRuntime.create(function()
+        E.bound = E.bind()
+        while true do
+            if not E.enabled or not E.bound or E.faulted then
+                if #E.list > 0 then E.clearState() end
+                Trusted.Citizen.Wait(E.IDLE_WAIT_MS)
+            else
+                local now = privatePinnedNative('GetGameTimer')()
+                if E.elapsed(now, E.gateAt) >= E.GATE_MS then
+                    E.gateAt = now
+                    E.suspended = E.isSuspended()
+                end
+                if E.suspended then
+                    if #E.list > 0 then E.clearState() end
+                    Trusted.Citizen.Wait(250)
+                else
+                    if E.elapsed(now, E.rosterAt) >= E.ROSTER_MS then
+                        E.rosterAt = now
+                        Trusted.pcall(E.refreshRoster)
+                    end
+                    if #E.list == 0 then
+                        Trusted.Citizen.Wait(500)
+                    else
+                        E.hideCount = 0
+                        if not Trusted.pcall(E.sweep) then
+                            E.hideCount = 0
+                            -- Counted over a window, not as a streak: only passes that poll touch
+                            -- a native, so a broken one fails on a fraction of the passes and a
+                            -- streak would be reset by every pass in between.
+                            if E.elapsed(now, E.errorWindowAt) > E.FAULT_WINDOW_MS then
+                                E.errorWindowAt, E.errors = now, 0
+                            end
+                            E.errors = E.errors + 1
+                            if E.errors >= E.FAULT_LIMIT then
+                                E.faulted = true
+                                Trusted.devLog('anti-esp: stopped after repeated sweep errors')
+                            end
+                        end
+                        for i = 1, E.hideCount do
+                            privatePinnedNative('SetEntityCoords')(E.toHide[i], 0.0, 0.0, 0.0, false, false, false, false)
+                        end
+                        E.hides = E.hides + E.hideCount
+                        E.hideCount = 0
+                        E.frames = E.frames + 1
+
+                        if E.statsAt == 0 then E.statsAt = now end
+                        if clientDevMode and E.elapsed(now, E.statsAt) >= 5000 then
+                            local secs = E.elapsed(now, E.statsAt) / 1000
+                            E.statsAt = now
+                            Trusted.devLog(Trusted.string.format(
+                                'anti-esp: peds=%d hides/s=%.0f passes/s=%.0f offscreen=%.0f%% gate=%s',
+                                #E.list, E.hides / secs, E.frames / secs,
+                                E.offscreenPolls * 100 / Trusted.math.max(E.polls, 1),
+                                E.fnNetCoords and 'on' or 'off'
+                            ))
+                            E.hides, E.frames, E.polls, E.offscreenPolls = 0, 0, 0, 0
+                        end
+                        Trusted.Citizen.Wait(E.LOOP_WAIT_MS)
+                    end
+                end
+            end
+        end
+    end)
+end
+
 -- Victim restore: the server puts back the health a banned cheater took from this player (server.lua
 -- reviveRecentVictims). Teleport and revive happen server-side; SetEntityHealth has no server RPC.
 -- Same shape as the hologram: the handler runs outside a registered thread and only stores the
@@ -14639,7 +14915,11 @@ end)
             -- AntiWallHits: world geometry blocks every line from this ped's head and muzzle to the
             -- victim's head, chest and pelvis. Only map collision counts (flag 1), so vehicles,
             -- props and glass never block. A probe that yields no answer is never judged.
-            if wallHits then
+            -- A victim Anti ESP currently holds at the origin has no usable position on this client:
+            -- the probe would see the map blocking every line to a place the player is not at.
+            if wallHits and not (Trusted.type(Trusted.IsAntiEspHidden) == 'function'
+                and Trusted.IsAntiEspHidden(victim))
+            then
                 local probe = privatePinnedNative('StartExpensiveSynchronousShapeTestLosProbe')
                 local result = privatePinnedNative('GetShapeTestResult')
                 local origins, targets = {}, {}
