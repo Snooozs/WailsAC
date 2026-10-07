@@ -2125,6 +2125,11 @@ local provenanceCheckedNatives = {
     -- A plate an integrated resource sets on the occupied vehicle excuses AntiVehiclePlateChanger
     -- (client.lua's recordInstalledPlateAction); one set from injected code must not.
     SetVehicleNumberPlateText = true,
+    -- Infinite ammo and stamina a script grants itself (arena and minigame servers) excuse
+    -- InfiniteAmmo/AntiNoReload and AntiInfiniteStamina (client.lua's installedAmmoHolders and
+    -- installedStaminaActionAt); the same calls from injected code must not.
+    SetPedInfiniteAmmo = true, SetPedInfiniteAmmoClip = true,
+    RestorePlayerStamina = true, ResetPlayerStamina = true,
 }
 
 -- The send half of an observation: the provenance flag and the export call. Virtualized.
@@ -2373,6 +2378,14 @@ installHook('SetPlayerInvincible', 'protection', playerTarget, hookArgument.togg
 
 for _, nativeName in ipairs({ 'RestorePlayerStamina', 'ResetPlayerStamina' }) do
     installHook(nativeName, 'stamina', playerTarget)
+end
+if not isServer then
+    -- (ped, toggle, weapon) and (ped, toggle): the holder is kept per resource, ped and weapon.
+    local ammoState = LPH_NO_VIRTUALIZE(function(_, toggle, weapon)
+        return { on = toggle == true or toggle == 1, weapon = weapon }
+    end)
+    installHook('SetPedInfiniteAmmo', 'weapon', playerPedTarget, ammoState)
+    installHook('SetPedInfiniteAmmoClip', 'weapon', playerPedTarget, ammoState)
 end
 -- A sprint, swim or move-rate multiplier above the default keeps AntiReplicatedFastRun's lower band
 -- quiet for the player. SetPedMoveRateOverride has to be called every frame to hold, so each is

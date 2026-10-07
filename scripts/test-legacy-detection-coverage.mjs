@@ -792,6 +792,7 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   assert.match(admit.slice(0, 1400), /return bucket\.count <= 8/);
   const outfitWitnessNatives = ['SetPedComponentVariation', 'SetPedPropIndex', 'ClearPedProp', 'ClearAllPedProps',
     'SetPedRandomComponentVariation', 'SetPedRandomProps', 'SetPedDefaultComponentVariation'];
+  const ammoWitnessNatives = ['SetPedInfiniteAmmo', 'SetPedInfiniteAmmoClip'];
   const sharedGuardStart = sharedLua.indexOf('local injectionGuardNatives = {');
   const sharedGuard = sharedLua.slice(sharedGuardStart, sharedLua.indexOf('\n    }\n', sharedGuardStart));
   const provenanceChecked = sharedLua.slice(sharedLua.indexOf('local provenanceCheckedNatives = {'));
@@ -818,7 +819,10 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     'CreateVehicleServerSetter',
     // Clothing natives run in bursts at every skin load. Their injected calls only lose the
     // AntiChangeOutfit witness; they are not reported as injection (AntiCodeInjection stays as it was).
-    ...outfitWitnessNatives];
+    ...outfitWitnessNatives,
+    // Spawn-time ammo switches of arena servers: an injected call only loses the InfiniteAmmo/AntiNoReload
+    // hold (client.lua's installedAmmoHolders); it is not reported as injection.
+    ...ammoWitnessNatives];
   const hookSource = sharedLua.slice(sharedLua.indexOf('local function installHook('), sharedGuardStart);
   const hooked = new Set();
   for (const match of hookSource.matchAll(/install(?:EntityIntent)?Hook\('(\w+)'/g)) hooked.add(match[1]);
@@ -839,7 +843,7 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     'shared.lua and the client export must agree on the provenance-checked natives',
   );
   for (const name of sharedProvenanceNames) {
-    if (outfitWitnessNatives.includes(name)) continue;
+    if (outfitWitnessNatives.includes(name) || ammoWitnessNatives.includes(name)) continue;
     assert.ok(injectionNames.includes(name), `${name} must be reportable through ReportInstalledInjection`);
   }
   // The witness natives: the teleports behind the movement witness, the model swap behind the
@@ -862,10 +866,10 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   assert.match(clientObserve, /if unmanaged and nativeName == 'SetPedMoveRateOverride' then\s*pcall\(function\(\)\s*originalExports\.Wails:ReportInstalledInjection\(nativeName, nil, finding\)/);
   const observeExport = client.slice(client.indexOf("'ObserveInstalledAction', function(nativeName, detail, unmanaged)"));
   // Refused whether or not AntiCodeInjection is on: withholding an exemption bans nothing.
-  assert.match(observeExport.slice(0, 2400), /if unmanaged == true and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true then\s*return false\s*end/);
-  assert.doesNotMatch(observeExport.slice(0, 2400), /trustedIsEnabled\('AntiCodeInjection'\)/);
+  assert.match(observeExport.slice(0, 3600), /if unmanaged == true and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true then\s*return false\s*end/);
+  assert.doesNotMatch(observeExport.slice(0, 3600), /trustedIsEnabled\('AntiCodeInjection'\)/);
   // A movement witness carries the destination the native sent the player to, or there is none.
-  assert.match(observeExport.slice(0, 3200), /if action == 'movement' then\s*if Trusted\.type\(detail\) ~= 'table' then return false end/);
+  assert.match(observeExport.slice(0, 4400), /if action == 'movement' then\s*if Trusted\.type\(detail\) ~= 'table' then return false end/);
   for (const hook of ["installHook('SetPedCoordsKeepVehicle', 'movement', playerPedTarget, coordinateDestination)",
     "installHook(nativeName, 'movement', playerPedTarget, vehicleDestination)",
     "installHook(nativeName, 'movement', movedPlayerTarget, coordinateDestination)",
@@ -875,7 +879,7 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
 }
 {
   for (const exportName of ["'IsInstalledEventIgnored'", "'RegisterInstalledEventBridge'", "'ObserveInstalledAction'"]) {
-    const exportBody = client.slice(client.indexOf(exportName)).slice(0, 2600);
+    const exportBody = client.slice(client.indexOf(exportName)).slice(0, 3800);
     assert.match(exportBody, /if not markerOk or marker ~= '6' then return false end/, `${exportName} must require marker 6`);
     assert.doesNotMatch(exportBody.slice(0, exportBody.indexOf("marker ~= '6'") + 40), /'guard'/, `${exportName} must not accept the guard marker`);
   }
@@ -1105,7 +1109,7 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
 
 // A weapon handed over by injected code must not mint an attribution while AntiCodeInjection is on.
 {
-  const observe = client.slice(client.indexOf("'ObserveInstalledAction', function(nativeName, detail, unmanaged)")).slice(0, 1600);
+  const observe = client.slice(client.indexOf("'ObserveInstalledAction', function(nativeName, detail, unmanaged)")).slice(0, 2800);
   assert.match(observe, /unmanaged == true and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true then\s*return false/);
   assert.match(client, /Trusted\.ProvenanceCheckedObservationNatives = \{\s*GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,/);
   assert.match(sharedLua, /originalExports\.Wails:ObserveInstalledAction\(nativeName, detail ~= nil and detail or target, unmanaged\)/);

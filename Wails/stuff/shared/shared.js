@@ -2078,7 +2078,8 @@ function isIgnoredEvent(eventName) {
     "DestroyAllCams", "RenderScriptCams", "SetEntityInvincible", "SetPlayerInvincible", "SetEntityCanBeDamaged",
     "SetPedComponentVariation", "SetPedPropIndex", "ClearPedProp", "ClearAllPedProps",
     "SetPedRandomComponentVariation", "SetPedRandomProps", "SetPedDefaultComponentVariation",
-    "SetVehicleNumberPlateText",
+    "SetVehicleNumberPlateText", "SetPedInfiniteAmmo", "SetPedInfiniteAmmoClip",
+    "RestorePlayerStamina", "ResetPlayerStamina",
   ]);
 
   function wrap(name, action, predicate, detailResolver) {
@@ -2189,6 +2190,11 @@ function isIgnoredEvent(eventName) {
   wrap("SetPlayerInvincible", "protection", playerTarget, (_player, toggle) => toggle);
   for (const name of ["RestorePlayerStamina", "ResetPlayerStamina"]) {
     wrap(name, "stamina", playerTarget);
+  }
+  if (!isServer) {
+    for (const name of ["SetPedInfiniteAmmo", "SetPedInfiniteAmmoClip"]) {
+      wrap(name, "weapon", playerPedTarget, (_ped, toggle, weapon) => ({ on: toggle === true || toggle === 1, weapon }));
+    }
   }
   for (const name of [
     "SetVehicleFixed", "SetVehicleDeformationFixed", "SetVehicleEngineHealth", "SetVehicleBodyHealth",

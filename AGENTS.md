@@ -2676,6 +2676,30 @@ deployed/getestet.
   (`Trusted.UninstrumentedClientCode`). Bekannte Grenzen: Code in der Runtime einer instrumentierten
   JS-Resource hat keine Herkunftsprüfung und kann den Stempel fälschen; ein Menü, das direkt nach einem
   legitimen Plate-Aufruf wechselt, wird 5 s lang nicht gemeldet. Test: `test-plate-witness.mjs`.
+  **Einsteige-Fenster (2026-10-07, Gangwar-Fall):** setzt ein Server das Kennzeichen direkt nach
+  `CreateVehicleServerSetter`, hat das Fahrzeug beim Aufruf weder Owner noch Fahrer, der Server-Hook
+  findet kein Ziel und es gibt keine Freigabe; der Wechsel kommt am Client erst an, nachdem der Spieler
+  schon sitzt. Deshalb zählen die ersten 8 s nach dem Einsteigen in ein Fahrzeug nie als Wechsel
+  (`state.plateSettleAt`, startet bei jedem neuen Fahrzeug). Bewusst akzeptiert: ein Plate-Changer
+  innerhalb dieser 8 s wird nicht gesehen; der Cheat hat kaum Wert und Fehlbans sind teurer.
+
+- **Unendliche Munition und Ausdauer, die ein Script sich selbst gibt (Stand 2026-10-07, von Claude;
+  Owner-Auftrag nach Regel Nr. 2, Anlass Arena-/Gangwar-Server; nie auf einem FXServer gelaufen).**
+  Solche Server rufen `SetPedInfiniteAmmo`/`SetPedInfiniteAmmoClip` beim Spawn und
+  `RestorePlayerStamina` alle paar Frames auf; `InfiniteAmmo`/`AntiNoReload` und `AntiInfiniteStamina`
+  bannten dafür jeden Spieler, weil die Aufrufe clientseitig passieren und keinen Grant erzeugen. Beides
+  läuft über den Installer, rein client-lokal, nie zum Server, nie ein Grant, alles hinter
+  `Trusted.managedObservationResource` (integrierte laufende Resource mit Marker `6`, nie `unmanaged`, nie
+  Wails): **Ammo** ist ein Halter pro Resource und Scope (`ammo:<Waffe>` bzw. `clip`), an den Ped gebunden,
+  der ihn gesetzt hat; ein `false`, ein Ped-Wechsel oder der Stopp der Resource löst ihn, und
+  `InfiniteAmmo`/`AntiNoReload` urteilen für diese Waffe bzw. diesen Ped nicht. **Ausdauer** ist ein
+  5-s-Stempel (`installedStaminaActionAt`), den jeder Aufruf erneuert. Die vier Natives stehen in
+  `provenanceCheckedNatives` (`shared.lua`), `clientObservedNatives` (`shared.js`) und
+  `ProvenanceCheckedObservationNatives`; die Ammo-Natives bleiben wie die Kleidungs-Natives bewusst
+  außerhalb der Injection-Guard-Liste. Grenzen: JS-Resources haben keine Herkunftsprüfung; eine
+  integrierte Resource, die sich selbst unendliche Munition gibt, ist per Definition ausgenommen. Nicht
+  betroffen: `AntiNoRecoil` liest die Waffendaten (`GetWeaponRecoilShakeAmplitude`), ein Script, das nur
+  die Kamera zurücksetzt, löst es nicht aus. Test: `test-plate-witness.mjs`.
 - **`AntiChangeOutfit` (Stand 2026-10-05, von Claude; nach Regel Nr. 2 autorisiert, Schalter aus und in der
   Beta-Liste; nie auf einem FXServer gelaufen, Checkliste in TODO.md; Ban-Pfad seit 2026-10-05 auf
   Owner-Wunsch nach erneuter Risikobestätigung).** Ein Menü-"Change Outfit" schreibt

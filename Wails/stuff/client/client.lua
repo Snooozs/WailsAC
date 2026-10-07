@@ -6378,6 +6378,8 @@ local trustedSessionState = {
     installedCameraActionAt = nil,
     installedOutfitActionAt = nil,
     installedPlateActionAt = nil,
+    installedStaminaActionAt = nil,
+    installedAmmoHolders = {},
     nuiFocusOwned = false,
     expectedResources = {},
     resourceHeartbeats = {},
@@ -9026,6 +9028,9 @@ if Trusted.registerInstalledActionExport then
         SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
         -- A plate set by an integrated resource excuses AntiVehiclePlateChanger; injected code must not.
         SetVehicleNumberPlateText = true,
+        -- Infinite ammo / stamina a managed script grants itself; injected code must not earn that.
+        SetPedInfiniteAmmo = true, SetPedInfiniteAmmoClip = true,
+        RestorePlayerStamina = true, ResetPlayerStamina = true,
     }
     Trusted.InstalledProtectionStates = {
         SetEntityInvincible = 'invincible', SetPlayerInvincible = 'invincible',
@@ -9094,12 +9099,79 @@ if Trusted.registerInstalledActionExport then
         trustedSessionState.installedPlateActionAt = privatePinnedNative('GetGameTimer')()
         return true
     end
+    -- Who may vouch for a client-local exemption: an integrated, running resource, never Wails itself
+    -- and never a call the provenance walk could not account for. Returns the resource name.
+    function Trusted.managedObservationResource(unmanaged)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or unmanaged == true
+        then
+            return nil
+        end
+        local markerOk, marker = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceMetadata,
+            invokingResource,
+            'wails_shared_integration',
+            0
+        )
+        if not markerOk or marker ~= '6' then return nil end
+        local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
+        if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return nil end
+        return invokingResource
+    end
+    -- AntiInfiniteStamina witness: a managed script restoring the player's stamina (arena and
+    -- minigame servers do it every few frames) stamps the time. Client-side only, never a grant.
+    function Trusted.recordInstalledStaminaAction(unmanaged)
+        if Trusted.managedObservationResource(unmanaged) == nil then return false end
+        trustedSessionState.installedStaminaActionAt = privatePinnedNative('GetGameTimer')()
+        return true
+    end
+    -- InfiniteAmmo / AntiNoReload witness: a managed script that switched infinite ammo (per weapon)
+    -- or an infinite clip on for the player's ped holds it until it switches it off, the ped changes
+    -- or the resource stops. Kept per resource and scope, bound to the ped it was set on.
+    function Trusted.recordInstalledAmmoState(nativeName, detail, unmanaged)
+        local resource = Trusted.managedObservationResource(unmanaged)
+        if resource == nil or Trusted.type(detail) ~= 'table' then return false end
+        local scope = 'clip'
+        if nativeName == 'SetPedInfiniteAmmo' then
+            local weapon = Trusted.tonumber(detail.weapon)
+            if not weapon then return false end
+            scope = 'ammo:' .. Trusted.string.format('%.0f', weapon % 4294967296)
+        end
+        local holders = trustedSessionState.installedAmmoHolders
+        local key = resource .. '\0' .. scope
+        if detail.on == true then
+            holders[key] = { scope = scope, resource = resource, ped = protectedDynamicFunctions.PlayerPedId() }
+        else
+            holders[key] = nil
+        end
+        return true
+    end
+    -- True while a managed script holds infinite ammo for this weapon (scope 'ammo') or an infinite
+    -- clip ('clip') on this ped.
+    function Trusted.installedAmmoHeld(ped, weapon, clipOnly)
+        local wanted = (not clipOnly) and Trusted.type(weapon) == 'number'
+            and ('ammo:' .. Trusted.string.format('%.0f', weapon % 4294967296)) or nil
+        for _, holder in Trusted.pairs(trustedSessionState.installedAmmoHolders) do
+            if holder.ped == ped and (holder.scope == 'clip' or holder.scope == wanted) then return true end
+        end
+        return false
+    end
+    function Trusted.recentStamp(stampedAt, now, windowMs)
+        return stampedAt ~= nil and (now - stampedAt) % 4294967296 < windowMs
+    end
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail, unmanaged)
         if Trusted.type(nativeName) == 'string' and Trusted.OutfitObservationNatives[nativeName] == true then
             return Trusted.recordInstalledOutfitAction(unmanaged)
         end
         if nativeName == 'SetVehicleNumberPlateText' then
             return Trusted.recordInstalledPlateAction(unmanaged)
+        end
+        if nativeName == 'RestorePlayerStamina' or nativeName == 'ResetPlayerStamina' then
+            return Trusted.recordInstalledStaminaAction(unmanaged)
+        end
+        if nativeName == 'SetPedInfiniteAmmo' or nativeName == 'SetPedInfiniteAmmoClip' then
+            return Trusted.recordInstalledAmmoState(nativeName, detail, unmanaged)
         end
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         local action = Trusted.type(nativeName) == 'string'
@@ -9248,6 +9320,11 @@ internalAddEventHandler('onClientResourceStop', function(stoppedResource)
     for key, holder in Trusted.pairs(trustedSessionState.installedProtectionHolders) do
         if holder.resource == stoppedResource then
             trustedSessionState.installedProtectionHolders[key] = nil
+        end
+    end
+    for key, holder in Trusted.pairs(trustedSessionState.installedAmmoHolders) do
+        if holder.resource == stoppedResource then
+            trustedSessionState.installedAmmoHolders[key] = nil
         end
     end
     for _, runtimeKind in Trusted.ipairs({ 'lua', 'js' }) do
@@ -15248,6 +15325,7 @@ end)
             local sampleElapsed = (shotAt - (previous.lastAt or shotAt)) % 4294967296
             local seriesElapsed = (shotAt - (previous.infiniteFirstAt or shotAt)) % 4294967296
             if enabled('InfiniteAmmo') and ammo > 0 and ammo >= previous.ammo
+                and not Trusted.installedAmmoHeld(ped, weapon, false)
                 and sampleElapsed > 25 and sampleElapsed <= 15000
                 and seriesElapsed <= 15000
             then
@@ -15261,6 +15339,7 @@ end)
             if sampleElapsed < 500
                 and enabled('AntiNoReload') and clip >= 0
                 and clip == previous.clip and ammo ~= previous.ammo
+                and not Trusted.installedAmmoHeld(ped, weapon, true)
             then
                 report('AntiNoReload', 'Weapon clip stayed unchanged while reserve ammo changed: '
                     .. Trusted.tostring(weapon))
@@ -16743,6 +16822,7 @@ end)
                     end
 
                     if enabled('AntiInfiniteStamina') and not hasGrant('stamina')
+                        and not Trusted.recentStamp(trustedSessionState.installedStaminaActionAt, detectionNow, 5000)
                         and native('IsPedSprinting', false, ped)
                     then
                         local stamina = native('GetPlayerSprintStaminaRemaining', 0, playerId)
@@ -18048,16 +18128,22 @@ end)
 
                         if enabled('AntiVehiclePlateChanger') then
                             local plate = native('GetVehicleNumberPlateText', nil, vehicle)
+                            local plateNow = privatePinnedNative('GetGameTimer')()
+                            -- A plate the server set right after creating the vehicle (arena servers
+                            -- stamp their own) reaches this client after it already sat down; the
+                            -- first seconds in a vehicle are a settle window, not evidence.
+                            if vehicle ~= previousVehicle or not state.lastVehiclePlate then
+                                state.plateSettleAt = plateNow
+                            end
                             if vehicle == previousVehicle and state.lastVehiclePlate
                                 and plate and plate ~= state.lastVehiclePlate
                             then
                                 -- A plate an integrated resource just set (garage, mechanic, vehicle
                                 -- shop) is explained, as is any plate change while a client resource
                                 -- runs that the installer cannot see.
-                                local plateNow = privatePinnedNative('GetGameTimer')()
                                 local plateWitnessAt = trustedSessionState.installedPlateActionAt
-                                local plateExplained = (plateWitnessAt ~= nil
-                                    and (plateNow - plateWitnessAt) % 4294967296 < 5000)
+                                local plateExplained = Trusted.recentStamp(plateWitnessAt, plateNow, 5000)
+                                    or Trusted.recentStamp(state.plateSettleAt, plateNow, 8000)
                                     or Trusted.UninstrumentedClientCode(plateNow) == true
                                 if not plateExplained then
                                     report('AntiVehiclePlateChanger', Trusted.string.format(

@@ -17686,7 +17686,8 @@ lua.lua_close(inlineLegacyAuthorityVm);
 const ammoEvidenceVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(ammoEvidenceVm);
 const ammoEvidenceVector = `
-  local Trusted = { tostring = tostring }
+  local ammoHeld = false
+  local Trusted = { tostring = tostring, installedAmmoHeld = function() return ammoHeld end }
   local suite = { states = {
     weaponAmmo = {}, lastShotAt = 0, lastShotPed = 0,
     lastShotWeapon = 0, lastShotAmmo = -1, lastShotClip = -1,
@@ -17710,6 +17711,16 @@ const ammoEvidenceVector = `
   sample(900, 12, 6)
   assert(#reports == 1)
   assert(string.find(reports[1], 'across three shots', 1, true) ~= nil)
+
+  -- Infinite ammo a managed script switched on for this ped and weapon is not evidence.
+  reports = {}
+  ammoHeld = true
+  suite.states.weaponAmmo = {}
+  sample(4294967000, 12, 6)
+  sample(300, 12, 6)
+  sample(900, 12, 6)
+  sample(1500, 12, 6)
+  assert(#reports == 0)
   return true
 `;
 assert.equal(
