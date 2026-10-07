@@ -109,6 +109,7 @@ import {
   handleEvidenceFinalize,
   handleEvidenceUpload,
   createEvidenceScreenshotScheduler,
+  evidenceScreenshotOffsetMs,
   setGameplayProofEnabled,
   MAX_PLAYER_IDENTIFIERS,
 } from "./handlers.js";
@@ -2075,6 +2076,78 @@ describe("confirmed one-shot ban evidence", () => {
       expect(await readFile(path.join(directory, "clip.webm"))).toEqual(video);
     } finally {
       await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("reads the isolation moment from the mimeType parameter and ignores anything else", () => {
+    expect(evidenceScreenshotOffsetMs("video/webm;codecs=vp8;wails-iso=2750")).toBe(2750);
+    expect(evidenceScreenshotOffsetMs("video/webm;wails-iso=30000")).toBe(30000);
+    for (const value of [
+      "video/webm",
+      "video/webm;codecs=vp8",
+      "video/webm;wails-iso=0",
+      "video/webm;wails-iso=30001",
+      "video/webm;wails-iso=-5",
+      "video/webm;wails-iso=12.5",
+      "video/webm;wails-iso=1234567",
+      "video/webm;wails-iso=2750;codecs=vp8",
+      "video/webm;wails-iso=2750 ",
+      "video/webm;wails-iso=",
+      undefined,
+      42,
+    ]) {
+      expect(evidenceScreenshotOffsetMs(value)).toBe(0);
+    }
+  });
+
+  it("takes the screenshot at the isolation moment and falls back to the first frame", async () => {
+    const captureId = "999-223456-654330";
+    const directory = evidenceDirectory(captureId);
+    const video = Buffer.from("preroll-clip-bytes");
+    await rm(directory, { recursive: true, force: true });
+    const payload = { ...uploadPayload(captureId, video), mimeType: "video/webm;wails-iso=2750" };
+    const seen: string[][] = [];
+    const baseline = execFileMock.getMockImplementation()!;
+    execFileMock.mockImplementation((...args: unknown[]) => {
+      seen.push(args[1] as string[]);
+      return baseline(...args);
+    });
+
+    try {
+      expect(await handleEvidenceUpload(fakeLicense, payload)).toMatchObject({ ok: true });
+      expect(seen).toHaveLength(1);
+      const args = seen[0]!;
+      expect(args.slice(args.indexOf("-i"), args.indexOf("-i") + 4)).toEqual([
+        "-i", expect.stringContaining("clip.webm"), "-ss", "2.750",
+      ]);
+      expect(args[args.length - 1]).toContain("screenshot.webp");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+
+    // An offset the clip cannot satisfy (no frame written) retries at the start instead of failing.
+    const fallbackId = "999-223456-654331";
+    const fallbackDirectory = evidenceDirectory(fallbackId);
+    await rm(fallbackDirectory, { recursive: true, force: true });
+    seen.length = 0;
+    execFileMock.mockImplementation((...args: unknown[]) => {
+      const commandArgs = args[1] as string[];
+      seen.push(commandArgs);
+      if (commandArgs.includes("-ss")) {
+        (args[args.length - 1] as (error: Error | null, stdout?: string, stderr?: string) => void)(null, "", "");
+        return;
+      }
+      return baseline(...args);
+    });
+    try {
+      expect(await handleEvidenceUpload(
+        fakeLicense,
+        { ...uploadPayload(fallbackId, video), mimeType: "video/webm;wails-iso=9000" },
+      )).toMatchObject({ ok: true });
+      expect(seen.map((args) => args.includes("-ss"))).toEqual([true, false]);
+      expect((await readFile(path.join(fallbackDirectory, "screenshot.webp"))).length).toBeGreaterThan(0);
+    } finally {
+      await rm(fallbackDirectory, { recursive: true, force: true });
     }
   });
 

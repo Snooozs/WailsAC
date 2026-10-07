@@ -10678,8 +10678,23 @@ do
         if Trusted.type(privatePinnedNative('CreateRuntimeTxd')) == 'function' then
             H.txd = privatePinnedNative('CreateRuntimeTxd')('wails_ban_hologram')
         end
-        H.texture = H.txd
-            and H.native('CreateRuntimeTextureFromImage', nil, H.txd, 'logo', 'web/logo.png')
+        -- A server that updated through the signed bundle may not have the file (the bundle carries
+        -- no logo), and the engine then draws its blue placeholder box instead of nothing. Only
+        -- build the texture from a file that is really there and really a PNG; without it the
+        -- hologram simply has no logo.
+        H.texture = nil
+        if H.txd and H.logoFileReady() then
+            local texture = H.native('CreateRuntimeTextureFromImage', nil, H.txd, 'logo', 'web/logo.png')
+            if texture ~= nil and texture ~= 0 and texture ~= false then H.texture = texture end
+        end
+    end
+
+    function H.logoFileReady()
+        local nameOk, ownName = Trusted.pcall(protectedDynamicFunctions.GetCurrentResourceName)
+        if not nameOk or Trusted.type(ownName) ~= 'string' or ownName == '' then return false end
+        local readOk, content = Trusted.pcall(protectedDynamicFunctions.LoadResourceFile, ownName, 'web/logo.png')
+        return readOk and Trusted.type(content) == 'string' and #content > 8
+            and Trusted.string.sub(content, 1, 4) == '\137PNG'
     end
 
     function H.isFiniteCoordinate(value)

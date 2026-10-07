@@ -670,6 +670,18 @@ an Bypass-Holder. Prototyp: `test/test_detections/[Not_Testet]/ban_hologram/`.
   `publishRelease` wirft deshalb jede Datei außerhalb von `REQUIRED_RELEASE_FILES` vor dem Signieren
   raus: `validateUpdateFiles` lehnt sonst das ganze Bundle ab, und jeder Server hängt in „signed update
   preflight unavailable" (passiert mit 0.3.50, `logo.png` im Upload).
+  **Das Logo kommt trotzdem auf selbst aktualisierte Server (2026-10-07, Owner-Auftrag; nie auf einem
+  FXServer gelaufen):** ohne Datei zeichnet die Engine statt nichts eine blaue Platzhalter-Box. Der Bundle-
+  Vertrag bleibt unangetastet (jede ältere Resource lehnt eine zehnte Datei ab). Stattdessen trägt
+  `ingress.js` (reist mit jedem Update) ein 256-px-Logo als Base64 und schreibt es beim Laden nach
+  `web/logo.png` (`ensureHologramLogoFile`), **nur** wenn die Datei fehlt oder unter 1 KiB ist; ein
+  vorhandenes Logo, ein Symlink und ein Verzeichnis werden nie angefasst, geschrieben wird über eine
+  Temp-Datei mit `wx` und Rename, und nichts davon kann den Boot abbrechen. Das Logo ist nie Teil von
+  Integritäts-, Update- oder Interlock-Set. `client.lua` baut die Textur nur, wenn
+  `LoadResourceFile` eine echte PNG liefert (`H.logoFileReady`), sonst hat das Hologramm kein Logo statt
+  einer blauen Box. **Offen (nur Livetest):** ob FiveM die beim Resource-Start geschriebene Datei noch an
+  Clients ausliefert oder erst nach dem nächsten Neustart — im ungünstigen Fall fehlt das Logo bis dahin
+  (ohne Box). Test: `test-hologram-logo.mjs`.
 - **Verifiziert:** `npm run test:security` + fengari-Compile beider Chunks. **Offen (nur Livetest):**
   Rendering von Logo/Textur, Clown-Optik, 60-m-Distanz in der Praxis, Native-Exec-Guard unter echtem
   Luraph-Build.
@@ -891,6 +903,23 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   bis zum Kick dazu. **Nicht gemessen** und das eigentliche Risiko: Kosten der dauerhaften
   Frame-Beschaffung (NUI-Compositor-Kopie pro Frame) auf schwacher GPU/CPU. Erst auf einer Testbox mit
   resmon/FPS prüfen, dann als Lizenz-Opt-in (Vier-Stellen-Vertrag) statt Flotten-Default (Regel Nr. 4).
+  **Der Screenshot zeigt den Moment der Solo-Session (2026-10-07, Owner-Auftrag; nie auf einem Client
+  oder FXServer gelaufen).** Vorher war er der erste Frame des Clips und damit die leere Welt. Mit Pre-Roll
+  steckt der Moment im Clip: `ui.js` merkt sich den Start jeder Recorder-Instanz
+  (`evidenceRecorderStartedAt`, bei der Beförderung der jüngeren Instanz mitgezogen), nimmt beim Eintreffen
+  der Capture-Anforderung (vor jedem `await`) die Uhr und schneidet `EVIDENCE_ISOLATION_LEAD_MS` (400 ms)
+  davor: der Server hat den Spieler kurz vor dem Eintreffen isoliert, und die Welt leert sich beim Client erst
+  nach demselben Weg. Den Offset reicht die Seite als Parameter des `mimeType` weiter
+  (`video/webm;codecs=vp8;wails-iso=<ms>`), weil der `mimeType` auf jedem Hop nur auf 1–64 Zeichen geprüft
+  und nie interpretiert wird — **kein neues Protokollfeld**, ein älteres Panel speichert die Zeichenkette und
+  nimmt den ersten Frame. `ingress-api` liest ihn streng (`evidenceScreenshotOffsetMs`, 1–30000 ms, Parameter
+  am Ende, sonst 0) und ruft ffmpeg mit `-ss` hinter `-i`; liefert das keinen Frame (Offset hinter dem Clip),
+  folgt derselbe Aufruf ohne Offset. Ohne Pre-Roll, nach einem zurückgesetzten Recorder (ein Wiederholungs-
+  Versuch) oder bei unplausiblem Wert gibt es keinen Parameter und der Screenshot bleibt der erste Frame.
+  Grenzen: die 400 ms sind geschätzt, nicht gemessen (Ping und NUI-Weg schwanken), und es gibt den Moment
+  nur, solange `EVIDENCE_PREROLL_ENABLED` an ist — im Repo derzeit `true` für die Testbox, vor einem
+  Flotten-Release nach Regel Nr. 4 bewusst zu entscheiden. Test: `test-screenshot-isolation.mjs`,
+  `handlers.test.ts`.
   Früherer Stand: `web/ui.js` hielt den Video-Ringbuffer in 500ms-Slices, fror bei der serverseitigen
   Capture-Anforderung die letzten 3 Sekunden ein und ergänzte 2 Sekunden Post-Roll. Läuft in
   2KB-Chunks über den verschlüsselten `evidence_upload`-Pfad (bewusst klein gehalten wegen des

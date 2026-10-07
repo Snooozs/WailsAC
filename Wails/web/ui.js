@@ -1240,6 +1240,13 @@
   // Guaranteed minimum of video before the capture request; the post-roll is what is recorded after.
   const EVIDENCE_PREROLL_MIN_MS = 3_000;
   const EVIDENCE_PREROLL_POST_MS = 1_000;
+  // The capture request reaches this page a little after the server put the player into the solo
+  // session (network, NUI hop), and the world only empties on this client after the same trip. The
+  // screenshot is cut that much before the request arrived so it shows the scene, not the empty world.
+  const EVIDENCE_ISOLATION_LEAD_MS = 400;
+  // The Panel reads it from the mimeType (see evidenceScreenshotOffsetMs in ingress-api); the
+  // mimeType is only length-checked on every hop (64 characters), so this adds no protocol field.
+  const EVIDENCE_ISOLATION_MAX_MS = 30_000;
   // One quality preset for capture and recorder. Measured encoder cost per instance (two run at
   // once), one core of a Ryzen 7 7700: 854x480/10fps/400k 2.6%, 960x540/10/600k 3.5%,
   // 1280x720/10/800k 4.1%, 1280x720/15/1000k 6.3%. Clip size = bitsPerSecond/8 x (4..7)s and the
@@ -1702,6 +1709,8 @@
   let evidenceMediaStream = null;
   let evidenceRenderTimer = null;
   let evidenceMimeType = 'video/webm';
+  // performance.now() at which the current evidence recorder instance started recording.
+  let evidenceRecorderStartedAt = 0;
   // Chunks belonging ONLY to the current recorder generation, in emission order. WebM chunks from
   // different MediaRecorder instances must never be spliced: only the first blob of an instance
   // carries its EBML header and later frames depend on that same encoder timeline. Every ban owns
@@ -1808,6 +1817,7 @@
       event.error || event,
     );
     recorder.start(EVIDENCE_SLICE_MS);
+    evidenceRecorderStartedAt = performance.now();
   }
 
   // Capture-only reset with a completion signal. The upload must not send `begin` until the new
@@ -1957,12 +1967,13 @@
       ...(mimeType ? { mimeType } : {}),
       videoBitsPerSecond: EVIDENCE_PROFILE.bitsPerSecond,
     });
-    const backup = { recorder, chunks: [] };
+    const backup = { recorder, chunks: [], startedAt: 0 };
     recorder.ondataavailable = (event) => {
       if (event.data && event.data.size > 0) backup.chunks.push(event.data);
     };
     recorder.onerror = (event) => evidenceLog('evidence recorder error', event.error || event);
     recorder.start(EVIDENCE_SLICE_MS);
+    backup.startedAt = performance.now();
     return backup;
   }
 
@@ -1976,6 +1987,7 @@
     evidenceRecorderGeneration += 1;
     evidenceRecorder = next.recorder;
     evidenceSegmentChunks = next.chunks;
+    evidenceRecorderStartedAt = next.startedAt;
     discardEvidenceRecorderInstance(retired);
   }
 
@@ -2334,11 +2346,29 @@
     };
   }
 
+  // The mimeType the clip is uploaded under: with pre-roll it carries where the player was put into
+  // the solo session, as milliseconds from the clip start (see EVIDENCE_ISOLATION_LEAD_MS). Absent
+  // when the clip has no pre-roll (a reset recorder starts after the isolation) or the number is out
+  // of range; the Panel then keeps the first frame.
+  function evidenceUploadMimeType(requestArrivedAt, retainedStartedAt, usedRetainedSegment) {
+    if (!EVIDENCE_PREROLL_ENABLED || !usedRetainedSegment) return evidenceMimeType;
+    const isolationMs = Math.round(requestArrivedAt - retainedStartedAt - EVIDENCE_ISOLATION_LEAD_MS);
+    if (!Number.isFinite(isolationMs) || isolationMs <= 0 || isolationMs > EVIDENCE_ISOLATION_MAX_MS) {
+      return evidenceMimeType;
+    }
+    const withIsolation = evidenceMimeType + ';wails-iso=' + isolationMs;
+    return withIsolation.length <= 64 ? withIsolation : evidenceMimeType;
+  }
+
   async function uploadEvidence(captureId) {
     if (!gameplayProofEnabled) return;
+    // The server isolated the player moments before sending this request; the clock starts here,
+    // before any await.
+    const requestArrivedAt = performance.now();
     await startEvidenceRecorderOnDemand();
     // The capture owns the older instance; the younger one is not needed and would only encode.
     dropPrerollBackup();
+    const retainedStartedAt = evidenceRecorderStartedAt;
     // Without pre-roll the recorder is created only for this request. Reset once at the detection
     // boundary so the owned generation starts with a fresh WebM header and records exactly five
     // seconds. With pre-roll the first attempt keeps the running segment (its header and the
@@ -2348,6 +2378,7 @@
     try {
       let captureStartedAt = 0;
       let validFreshSegment = false;
+      let usedRetainedSegment = false;
       for (let attempt = 1; attempt <= EVIDENCE_WEBM_HEADER_MAX_ATTEMPTS; attempt += 1) {
         if (!(EVIDENCE_PREROLL_ENABLED && attempt === 1)) await resetEvidenceSegmentForCapture();
         const recorder = evidenceRecorder;
@@ -2355,6 +2386,7 @@
         captureStartedAt = performance.now();
         if (await currentEvidenceSegmentHasWebmHeader(recorder, generation)) {
           validFreshSegment = true;
+          usedRetainedSegment = EVIDENCE_PREROLL_ENABLED && attempt === 1;
           break;
         }
         evidenceLog('fresh recorder produced no valid WebM header; restarting before upload', attempt);
@@ -2379,7 +2411,8 @@
         await finalizeEvidenceRecorderSegment();
         captureDurationComplete = true;
       })();
-      await postEvidenceUpload({ captureId, phase: 'begin', mimeType: evidenceMimeType });
+      const uploadMimeType = evidenceUploadMimeType(requestArrivedAt, retainedStartedAt, usedRetainedSegment);
+      await postEvidenceUpload({ captureId, phase: 'begin', mimeType: uploadMimeType });
       // begin and chunk zero are distinct latent transfers and Cfx only acknowledges local
       // enqueue. Wait until the server has actually opened/fsynced the capture before allowing
       // the first video chunk onto the wire.
@@ -2407,7 +2440,7 @@
         captureId,
         phase: 'finalize',
         totalChunks: completed.totalChunks,
-        mimeType: evidenceMimeType,
+        mimeType: uploadMimeType,
       });
       evidenceLog(
         'server cache completed',

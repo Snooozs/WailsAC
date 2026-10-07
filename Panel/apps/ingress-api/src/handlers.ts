@@ -1631,9 +1631,54 @@ function isInvalidEvidenceMediaError(error: unknown): boolean {
     .test(diagnostic);
 }
 
-async function extractFirstFrameScreenshot(clipPath: string, screenshotPath: string): Promise<void> {
+/**
+ * The resource tells the Panel where the player was put into the solo session by appending
+ * `;wails-iso=<ms>` to the evidence mimeType: the milliseconds from the start of the clip to that
+ * moment (pre-roll clips only; every other clip carries none and keeps its first frame). The mimeType
+ * is only length-checked on every hop and never interpreted, so no protocol field was added; an older
+ * Panel stores the string and ignores the parameter. Parsed strictly, because it is client-supplied.
+ */
+const EVIDENCE_ISOLATION_PARAMETER = /;wails-iso=(\d{1,6})$/;
+const EVIDENCE_ISOLATION_MAX_MS = 30_000;
+
+export function evidenceScreenshotOffsetMs(mimeType: unknown): number {
+  if (typeof mimeType !== "string") return 0;
+  const match = EVIDENCE_ISOLATION_PARAMETER.exec(mimeType);
+  if (!match) return 0;
+  const offsetMs = Number(match[1]);
+  return Number.isSafeInteger(offsetMs) && offsetMs > 0 && offsetMs <= EVIDENCE_ISOLATION_MAX_MS
+    ? offsetMs
+    : 0;
+}
+
+/** The frame at the isolation moment, falling back to the first frame when the offset lies outside
+ * the clip or cannot be decoded: a screenshot of the wrong second beats no screenshot at all. */
+async function extractEvidenceScreenshot(
+  clipPath: string,
+  screenshotPath: string,
+  offsetMs: number
+): Promise<void> {
+  if (offsetMs > 0) {
+    try {
+      await extractFirstFrameScreenshot(clipPath, screenshotPath, offsetMs);
+      const screenshot = await stat(screenshotPath);
+      if (screenshot.isFile() && screenshot.size > 0) return;
+    } catch {}
+    await rm(screenshotPath, { force: true }).catch(() => {});
+  }
+  await extractFirstFrameScreenshot(clipPath, screenshotPath, 0);
+}
+
+async function extractFirstFrameScreenshot(
+  clipPath: string,
+  screenshotPath: string,
+  offsetMs = 0
+): Promise<void> {
+  // -ss after -i: accurate, and a live-recorded WebM has no cue index to seek by anyway. The
+  // screenshot path has to stay the last argument.
+  const seek = offsetMs > 0 ? ["-ss", (offsetMs / 1000).toFixed(3)] : [];
   try {
-    await execFileAsync("ffmpeg", ["-y", "-i", clipPath, "-frames:v", "1", "-q:v", "95", screenshotPath], {
+    await execFileAsync("ffmpeg", ["-y", "-i", clipPath, ...seek, "-frames:v", "1", "-q:v", "95", screenshotPath], {
       timeout: 10_000,
     });
   } catch (error) {
@@ -1674,6 +1719,8 @@ export type EvidenceScreenshotJob = {
   directory: string;
   clipPath: string;
   screenshotPath: string;
+  /** From the evidence mimeType, see evidenceScreenshotOffsetMs. Absent = first frame. */
+  offsetMs?: number;
 };
 
 type QueuedEvidenceScreenshotJob = {
@@ -1723,7 +1770,7 @@ export function createEvidenceScreenshotScheduler(
 }
 
 const scheduleEvidenceScreenshot = createEvidenceScreenshotScheduler(async (job) => {
-  await extractFirstFrameScreenshot(job.clipPath, job.screenshotPath);
+  await extractEvidenceScreenshot(job.clipPath, job.screenshotPath, job.offsetMs ?? 0);
   const screenshot = await readFile(job.screenshotPath);
   if (screenshot.length < 1) {
     throw new Error(`evidence_screenshot_empty:${job.key}`);
@@ -1943,6 +1990,7 @@ export async function handleEvidenceUpload(
       directory: stagingDirectory,
       clipPath: stagingClipPath,
       screenshotPath: stagingScreenshotPath,
+      offsetMs: evidenceScreenshotOffsetMs(parsed.data.mimeType),
     });
 
     try {
@@ -2038,6 +2086,7 @@ export async function handleEvidenceFinalize(license: License, payload: unknown)
       directory: evidenceDirectory,
       clipPath,
       screenshotPath,
+      offsetMs: evidenceScreenshotOffsetMs(capture.metadata.mimeType),
     });
     offloadEvidenceCapture(license.id, parsed.data.captureId);
 
