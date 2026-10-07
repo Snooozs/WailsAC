@@ -4,7 +4,7 @@ const WAILS_SUPPORT_KNOWLEDGE = `Approved WailsAC support facts:
 
 Product and website:
 - Wails is a standalone FiveM anticheat with a web dashboard. It is not an ESX or QBCore framework resource.
-- Website and dashboard: https://wailsac.eu (register: /register, public pricing: /shop, docs: /docs, transparency/privacy: /transparency, downloads: /dashboard/download, redeem a code: /dashboard/redeem, buy a plan: /dashboard/shop, support tickets: /dashboard/tickets, terms: /dashboard/tos). Community Discord: https://discord.gg/wails.
+- Website and dashboard: https://wailsac.eu (register: /register, public pricing: /shop, docs: /docs, transparency/privacy: /transparency, downloads: /dashboard/download, redeem a code: /dashboard/redeem, buy a plan: /dashboard/shop, terms: /dashboard/tos). Community Discord: https://discord.gg/wails. Support is only available through a ticket on the Discord; there are no tickets or chat in the dashboard.
 - Privacy by default: no ads, no trackers. A short video clip and screenshot are kept only as evidence for a relevant ban; Wails does not permanently record or monitor every player.
 
 Pricing (the shop page is authoritative if a user quotes something different):

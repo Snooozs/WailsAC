@@ -171,7 +171,7 @@ function HealthCard({ licenseId }: { licenseId: string }) {
       <CardHeader>
         <CardTitle>Health / Status</CardTitle>
         <CardDescription>
-          Anticheat client self-check results (invoker/anti-tamper) from the latest report.
+          Health reported by the latest Wails report.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">

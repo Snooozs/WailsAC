@@ -212,7 +212,7 @@ export default function DocsPage() {
               id="server-cfg"
               kicker="02 · Required capabilities"
               title="server.cfg"
-              description="Three lines, all read before Wails starts. Wails verifies each one with a real capability probe at boot and keeps the protection gate shut until all three pass."
+              description="Three lines, all read before Wails starts. Wails checks them at boot and keeps protection closed until all three are in place."
             >
               <CodeBlock label="server.cfg">{`add_ace resource.Wails command allow
 add_unsafe_child_process_permission "Wails"
@@ -222,8 +222,8 @@ ensure Wails`}</CodeBlock>
               <div className="mt-4 grid gap-4 md:grid-cols-3">
                 {[
                   ["resource.Wails command", "Lets Wails run console commands, which is how it restarts the server after a manifest change and how the wails commands reach it."],
-                  ["Child process permission", "Used by the update path to verify and activate a signed release."],
-                  ["Worker permission", "Runs the shared-integration installer in an isolated worker instead of in the server thread."],
+                  ["Child process permission", "Used by Wails' automatic update path."],
+                  ["Worker permission", "Runs the shared-integration installer in an isolated worker."],
                 ].map(([title, body]) => (
                   <div key={title} className="border p-4">
                     <p className="font-mono text-xs font-bold text-foreground">{title}</p>
@@ -248,12 +248,12 @@ ensure Wails`}</CodeBlock>
               id="installer"
               kicker="03 · Automatic integration"
               title="Shared integration"
-              description="Your other resources do things that look exactly like cheating: repairing a car, spawning an entity, teleporting a player to a job marker. The installer adds a small managed block to their manifests so Wails can tell those apart from the real thing."
+              description="Your other resources legitimately do things that look like cheating: repairing a car, spawning an entity, teleporting a player to a job marker. The installer adds a small managed block to their manifests so these are not mistaken for cheating."
             >
               <div className="grid gap-4 md:grid-cols-3">
                 {[
                   [FileCode2, "Automatic", "After a successful authenticated boot, Wails scans eligible resources and adds managed shared.lua / shared.js manifest entries."],
-                  [ShieldCheck, "Bounded", "An observed action authorizes one category for three seconds and is consumed once. The caller picks neither the category nor the duration."],
+                  [ShieldCheck, "Bounded", "Authorizations are narrow and short-lived, and a script cannot widen them."],
                   [RefreshCw, "Idempotent", "Running it again updates the managed block in place. Your own manifest content is left alone."],
                 ].map(([Icon, title, body]) => {
                   const ItemIcon = Icon as typeof FileCode2;
@@ -296,17 +296,14 @@ ensure Wails`}</CodeBlock>
                   Managed <code className="font-mono text-foreground">RegisterNetEvent</code> /
                   <code className="font-mono text-foreground"> AddEventHandler</code> and JavaScript
                   <code className="font-mono text-foreground"> onNet</code> callbacks are protected
-                  both ways: a client→server call needs a short-lived Wails session intent before
-                  your handler runs, and server→client callbacks use Cfx&apos;s authoritative source.
-                  Your resources keep reusing events locally through a private synchronous dispatch
-                  lease, and purely local handlers are untouched.
+                  both ways, so only your own resources can trigger your handlers. Events your
+                  resources reuse locally keep working, and purely local handlers are untouched.
                 </Note>
-                <Note title="Review the coverage fingerprint" warning>
-                  Each pass records source hashes and literal event callsites. When that fingerprint
-                  changes in a risky way, the Configuration page asks you to review and acknowledge
-                  it before a new policy snapshot can be saved. Treat callsite identity as one layer:
-                  economy, inventory, job and ownership decisions still need server-side validation
-                  inside your own resource.
+                <Note title="Review integration changes" warning>
+                  When the integration of your resources changes significantly, the Configuration
+                  page asks you to review and acknowledge it before a new configuration can be
+                  saved. Economy, inventory, job and ownership decisions still need server-side
+                  validation inside your own resource.
                 </Note>
               </div>
             </DocsSection>
@@ -384,17 +381,17 @@ ensure Wails`}</CodeBlock>
                   <div className="border p-4">
                     <p className="text-sm font-semibold">Self-protection always runs</p>
                     <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                      Anti-tamper, heartbeat, transport and integrity checks apply to everyone,
-                      including exempt players. That is what keeps an exemption from becoming a way
-                      in — and it is why <code className="font-mono text-foreground">AntiCheatTamper</code>{" "}
-                      reads <code className="font-mono text-foreground">enforced</code> above.
+                      Wails&apos; own protection applies to everyone, including exempt players. That
+                      is what keeps an exemption from becoming a way in — and it is why{" "}
+                      <code className="font-mono text-foreground">AntiCheatTamper</code> reads{" "}
+                      <code className="font-mono text-foreground">enforced</code> above.
                     </p>
                   </div>
                   <div className="border p-4">
                     <p className="text-sm font-semibold">Live, without a restart</p>
                     <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                      Saving bumps the policy revision and every connected server picks it up on its
-                      next heartbeat. Disabling an entry takes effect just as quickly.
+                      Saving reaches every connected server within seconds. Disabling an entry takes
+                      effect just as quickly.
                     </p>
                   </div>
                   <div className="border p-4">
@@ -419,14 +416,14 @@ ensure Wails`}</CodeBlock>
               id="configuration"
               kicker="06 · Policy"
               title="Configuration"
-              description="Every gameplay detection has its own switch. Wails validates the whole configuration before it becomes one consistent, versioned policy snapshot that the resource either accepts completely or not at all."
+              description="Every gameplay detection has its own switch. A saved configuration reaches each server as one consistent set."
             >
               <div className="grid gap-4 md:grid-cols-2">
                 {[
                   [Settings, "Independent switches", "Each detection is controlled on its own, so turning one off leaves the rest exactly as they were."],
                   [ListChecks, "Lists carry entries", "A blacklist or whitelist you enable needs at least one valid entry, which keeps an empty placeholder from looking active."],
-                  [ShieldCheck, "Versioned snapshots", "Each save increments the policy revision. A server applies a whole revision at once, so it never runs half of one policy and half of another."],
-                  [Check, "Validated twice", "Values, limits and lists are checked when you save and again when the resource accepts the revision."],
+                  [ShieldCheck, "Applied as a whole", "A server applies a saved configuration at once, so it never runs half of an old one and half of a new one."],
+                  [Check, "Validated", "Values, limits and lists are checked when you save."],
                 ].map(([Icon, title, body]) => {
                   const ItemIcon = Icon as typeof Settings;
                   return (
@@ -485,9 +482,8 @@ end`}</CodeBlock>
                     <p className="mt-2 text-sm leading-6 text-muted-foreground">
                       Authorizes <code className="font-mono text-foreground">exports.Wails:AttributeWeapon(serverId, weaponHash)</code>.
                       Marks a weapon your resource just handed out as legitimate, so
-                      AntiWeaponSpawner does not treat it as spawned. Unlike the automatic
-                      client-side detection, the calling resource is proven here rather than
-                      claimed, which is what makes strict mode below possible.
+                      AntiWeaponSpawner does not treat it as spawned. This is what strict mode
+                      below builds on.
                     </p>
                   </div>
                   <div className="border p-4">
@@ -503,12 +499,9 @@ end`}</CodeBlock>
                 <div className="border border-destructive/40 bg-destructive/5 p-4">
                   <p className="text-sm font-semibold">Strict weapon attribution</p>
                   <p className="mt-2 text-sm leading-6 text-muted-foreground">
-                    By default Wails also accepts weapon attributions observed on the client, so
+                    By default Wails also accepts weapon attributions from client-side scripts, so
                     frameworks that hand out weapons client-side keep working without any changes.
-                    That path cannot be made forgery-proof: a network event carries no provable
-                    sender resource, so anyone able to send it can mark a weapon as legitimate.
-                    Strict mode switches the client path off entirely and leaves only the export
-                    above, where the calling resource is verified inside the server.
+                    Strict mode switches that off and accepts only the server-side export above.
                   </p>
                   <p className="mt-3 text-sm font-semibold text-destructive">
                     Migrate first, then enable. In this order.
@@ -552,7 +545,7 @@ end`}</CodeBlock>
               <div className="divide-y border">
                 {[
                   ["No license for this IP", "Put the caller IP that Wails printed on the right license under Server Details. A first request never binds itself to a license automatically."],
-                  ["Protocol or policy upgrade required", "Install the latest signed release. Until the upgrade succeeds the server receives only a strictly newer signed update."],
+                  ["Protocol or policy upgrade required", "Install the latest release. Until the upgrade succeeds the server can only receive an update."],
                   ["License server unavailable", "Check outbound HTTPS and WebSocket connectivity and give it a moment. Repeated restarts run into the authentication rate limit and slow the recovery down. If the connection drops while players are online, Wails keeps them in the game for two minutes and queues any ban made in the meantime. If it has not come back by then, protection can no longer be verified and every player is removed with \"Server protection is temporarily unavailable\"; new joins wait until the connection and the ban list are back."],
                   ["Required permission missing", "Put all three capability lines above ensure Wails and restart the whole FXServer process."],
                   ["Installer changed manifests", "Let the txAdmin monitor restart FXServer, or restart it yourself when Wails reports that no monitor is available."],

@@ -154,9 +154,8 @@ export function BypassGroupsEditor({
         </CardTitle>
         <CardDescription>
           Players listed here are exempt from the gameplay detections you pick, and from nothing
-          else. Wails&apos; self-protection — tamper, heartbeat, transport, policy integrity and
-          anti-crack — is never exemptible and is not listed. Changes reach a running server within
-          a few seconds; no restart, no server.cfg.
+          else. Wails&apos; own self-protection is never exemptible and is not listed. Changes
+          reach a running server within a few seconds; no restart, no server.cfg.
         </CardDescription>
       </CardHeader>
       <CardContent className="space-y-4">

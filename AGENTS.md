@@ -2981,10 +2981,13 @@ deployed/getestet.
   (instrumentiert, repliziert, Routing-Bucket, Convar-Namen), Namen von Cheat-Executors und „noch nicht
   gemessen“-Hinweise (dafür gibt es das Beta-Badge). Ein ausführlicher Text hilft einem Cheat-Entwickler
   beim Umgehen genauso wie dem Kunden beim Verstehen; die Mechanik gehört in diese Datei und in
-  Commit-Bodies. `discord-bot/src/support-knowledge.js` hat dieselbe Regel schon; `Panel/apps/web/app/docs`
-  ist noch nicht darauf durchgesehen.
-  Am 2026-10-07 wurden alle Beschreibungen der Seite auf diese Regel gekürzt; ein NoClip-Text, der die
-  Mechanik aufzählte, war über einen Deploy kurz live.
+  Commit-Bodies. Dieselbe Grenze gilt für die Docs-Seite (`Panel/apps/web/app/docs`), den Bypass-Editor, die
+  Health-Karte, `docs/customer-setup.md` und `discord-bot/src/support-knowledge.js` (dort schon vorher als
+  harte Regel). Am 2026-10-07 wurden alle Beschreibungen der Konfigurationsseite und die genannten Stellen
+  darauf durchgesehen und gekürzt; ein NoClip-Text, der die Mechanik aufzählte, und ein Docs-Satz, der die
+  Fälschbarkeit der Client-Waffenattribution beschrieb, waren über Deploys kurz live. Offen: die ToS
+  (`lib/tos-content.ts`) nennen „scheduler files“ als manipulationsüberwachten Bereich — Vertragstext, nicht
+  eigenmächtig geändert.
 - **Der Aggregat-Guard ist eine Arbeitsgrenze, kein Urteil - und darf deshalb kein Urteil
   ueberholen.** `aggregateRateExceeded` lief in `startProjectileEvent`, `ptFxEvent`,
   `explosionEvent`, `weaponDamageEvent` und `startNetworkSyncedSceneEvent` vor der jeweiligen

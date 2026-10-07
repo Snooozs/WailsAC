@@ -1864,10 +1864,19 @@ assert.match(
   /giving somebody dashboard access never changes what the anticheat does to them/,
   "the docs must keep dashboard roles and in-game exemptions separate",
 );
-for (const protection of ["Anti-tamper", "heartbeat", "transport"]) {
-  assert.ok(
-    docsPage.includes(protection),
-    `documentation is missing an always-on protection: ${protection}`,
+// Owner rule (2026-10-07): customer-visible text never explains HOW Wails protects itself or detects.
+// This used to demand that the docs NAME the always-on protections (anti-tamper, heartbeat, transport);
+// that list is exactly what a bypass author wants, so the page now says only that self-protection
+// always runs, and this pin keeps the internals out. The same goes for the sentences about the
+// policy snapshot, the callsite fingerprint and the forgeability of client-side weapon attribution.
+for (const internal of [
+  /Anti-tamper/i, /heartbeat/i, /transport/i, /policy revision/i, /callsite/i, /source hashes/i,
+  /forgery/i, /capability probe/i, /protection gate/i, /dispatch lease/i, /for three seconds/i,
+]) {
+  assert.doesNotMatch(
+    docsPage,
+    internal,
+    `the docs must not explain protection internals: ${internal}`,
   );
 }
 // Every add_ace the docs show has to be one Wails actually honours. This is the pin that would
