@@ -18851,8 +18851,13 @@ end)
         return result == true
     end
 
+    -- enabled() written out: this is asked about a few dozen scopes per player per 250ms tick, and
+    -- the extra call frame was a measurable share of it. Same value, including nil while the
+    -- authenticated configuration is not ready.
     local function activeFor(src, detectionType, nowHint)
-        return enabled(detectionType) and not bypassed(src, detectionType, nowHint)
+        return WailsSessionSecurityPrivate.authConfigurationReady
+            and detectionConfig[detectionType] == true
+            and not bypassed(src, detectionType, nowHint)
     end
 
     local function policyNumber(name)
@@ -22873,80 +22878,119 @@ end)
         local dragMaxSpeed, dragRate, dragSamples, dragHoldMs =
             lane.telekinesisDragMaxSpeed, lane.telekinesisDragRate, lane.telekinesisDragSamples, lane.telekinesisDragHoldMs
         local anchorMs, driveSpeed = lane.telekinesisAnchorMs, lane.telekinesisDriveSpeed
+        -- With these two positive, a vehicle that has not moved and kept its speed can neither launch nor drag.
+        local fastParkedOk = launchDelta > 0 and dragRate > 0
         for _, vehicle in ipairs(vehicles) do
             local last = lastSamples[vehicle]
             local coordsOk, coords = pcall(GetEntityCoords, vehicle)
             -- The distance since the last scan, needed by up to five checks below; computed once.
             local moved = coordsOk and coords and last and #(coords - last.pos) or nil
-            -- Most vehicles are parked. One whose position did not change since the last scan keeps
-            -- its last speed instead of a second native read, but at most telekinesisSpeedReuse
-            -- scans in a row, so a car that only gains velocity (pinned against a wall) is still
-            -- read within 600ms.
-            local speedOk, speed, speedAge = true, nil, 0
-            if moved and type(last.speed) == 'number'
-                and last.speedAge < speedReuse and moved < 0.05
-            then
-                speed, speedAge = last.speed, last.speedAge + 1
-            else
-                speedOk, speed = pcall(GetEntitySpeed, vehicle)
-            end
-            if coordsOk and coords and speedOk and type(speed) == 'number' and speed == speed then
-                local sample = {
-                    handle = vehicle, pos = coords, speed = speed, speedAge = speedAge, at = now, dragStreak = 0,
-                    anchor = last and last.anchor or nil,
-                }
-                seen[vehicle] = sample
-                local struckUntil = struckSamples[vehicle]
-                if struckUntil and now < struckUntil then struck[vehicle] = struckUntil end
-                if speed >= ramSpeed then fast[#fast + 1] = sample end
-                local elapsed = last and now - last.at or 0
-                if last and elapsed > 0 and elapsed <= maxGapMs and not struck[vehicle] then
-                    sample.prev = last.pos
-                    local gained = speed - last.speed
-                    if gained >= launchDelta and speed >= launchSpeed
-                        and gained * 1000 / elapsed >= launchAccel
-                    then
-                        sample.kind = 'launch'
-                        sample.gained, sample.elapsed = gained, elapsed
-                        candidates[#candidates + 1] = sample
-                    elseif speed < dragMaxSpeed and last.speed < dragMaxSpeed
-                        and moved * 1000 / elapsed >= dragRate
-                    then
-                        -- Owner read only here: the streak must belong to one client throughout.
-                        local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
-                        sample.owner = ownerOk and owner or nil
-                        local continued = last.dragStreak > 0 and sample.owner ~= nil and sample.owner == last.owner
-                        sample.dragStreak = continued and last.dragStreak + 1 or 1
-                        sample.dragFrom = continued and last.dragFrom or last.pos
-                        sample.dragAt = now
-                        sample.rate = moved * 1000 / elapsed
-                        if sample.dragStreak >= dragSamples then
-                            sample.kind = 'drag'
-                            candidates[#candidates + 1] = sample
+            repeat
+                -- Steady state of a parked car: same position to the bit, anchor already taken, no
+                -- streak, no verdict, no pending strike. Every branch of the walk below then comes
+                -- out the same way (gained is 0, moved is 0, so neither launch nor drag can hold),
+                -- and the new sample would equal the last one except for the fields set here.
+                -- Updating the last sample in place skips the table, the chain and the distance to
+                -- the anchor; anything that is not exactly this case falls through to the full walk.
+                if moved == 0 and fastParkedOk and last.anchor ~= nil
+                    and last.dragStreak == 0 and last.kind == nil
+                    and last.speedAge < speedReuse
+                    and struckSamples[vehicle] == nil
+                then
+                    local lastSpeed, elapsed = last.speed, now - last.at
+                    if lastSpeed < ramSpeed and elapsed > 0 and elapsed <= maxGapMs then
+                        local settled = nil
+                        local newStill = nil
+                        if lastSpeed < 0.5 then
+                            settled = last.stillSince or last.at
+                            newStill = settled
+                            if now - settled >= anchorMs and #(coords - last.anchor.pos) > 0.5 then
+                                settled = false
+                            end
+                        elseif lastSpeed >= driveSpeed then
+                            settled = false
                         end
-                    elseif last.dragStreak > 0 and speed < dragMaxSpeed
-                        and moved < 0.05
-                        and WailsSessionSecurityPrivate.timerElapsed(now, last.dragAt) <= dragHoldMs
-                    then
-                        sample.dragStreak, sample.dragFrom, sample.dragAt = last.dragStreak, last.dragFrom, last.dragAt
-                        sample.owner, sample.rate = last.owner, last.rate
+                        if settled ~= false then
+                            last.prev = last.pos
+                            last.pos = coords
+                            last.speedAge = last.speedAge + 1
+                            last.at = now
+                            last.stillSince = newStill
+                            seen[vehicle] = last
+                            break
+                        end
                     end
                 end
-                -- The parking spot a grabbed car goes back to: where it last stood still for
-                -- telekinesisAnchorMs. Driving it off forgets the spot, so a car parked somewhere
-                -- new is never sent back to where it stood an hour ago.
-                if last and speed < 0.5 and moved < 0.2 then
-                    sample.stillSince = last.stillSince or last.at
-                    if now - sample.stillSince >= anchorMs
-                        and (sample.anchor == nil or #(coords - sample.anchor.pos) > 0.5)
-                    then
-                        local rotationOk, rotation = pcall(GetEntityRotation, vehicle)
-                        sample.anchor = { pos = coords, rot = rotationOk and rotation or nil }
-                    end
-                elseif speed >= driveSpeed and sample.kind == nil then
-                    sample.anchor = nil
+                -- Most vehicles are parked. One whose position did not change since the last scan keeps
+                -- its last speed instead of a second native read, but at most telekinesisSpeedReuse
+                -- scans in a row, so a car that only gains velocity (pinned against a wall) is still
+                -- read within 600ms.
+                local speedOk, speed, speedAge = true, nil, 0
+                if moved and type(last.speed) == 'number'
+                    and last.speedAge < speedReuse and moved < 0.05
+                then
+                    speed, speedAge = last.speed, last.speedAge + 1
+                else
+                    speedOk, speed = pcall(GetEntitySpeed, vehicle)
                 end
-            end
+                if coordsOk and coords and speedOk and type(speed) == 'number' and speed == speed then
+                    local sample = {
+                        handle = vehicle, pos = coords, speed = speed, speedAge = speedAge, at = now, dragStreak = 0,
+                        anchor = last and last.anchor or nil,
+                    }
+                    seen[vehicle] = sample
+                    local struckUntil = struckSamples[vehicle]
+                    if struckUntil and now < struckUntil then struck[vehicle] = struckUntil end
+                    if speed >= ramSpeed then fast[#fast + 1] = sample end
+                    local elapsed = last and now - last.at or 0
+                    if last and elapsed > 0 and elapsed <= maxGapMs and not struck[vehicle] then
+                        sample.prev = last.pos
+                        local gained = speed - last.speed
+                        if gained >= launchDelta and speed >= launchSpeed
+                            and gained * 1000 / elapsed >= launchAccel
+                        then
+                            sample.kind = 'launch'
+                            sample.gained, sample.elapsed = gained, elapsed
+                            candidates[#candidates + 1] = sample
+                        elseif speed < dragMaxSpeed and last.speed < dragMaxSpeed
+                            and moved * 1000 / elapsed >= dragRate
+                        then
+                            -- Owner read only here: the streak must belong to one client throughout.
+                            local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
+                            sample.owner = ownerOk and owner or nil
+                            local continued = last.dragStreak > 0 and sample.owner ~= nil and sample.owner == last.owner
+                            sample.dragStreak = continued and last.dragStreak + 1 or 1
+                            sample.dragFrom = continued and last.dragFrom or last.pos
+                            sample.dragAt = now
+                            sample.rate = moved * 1000 / elapsed
+                            if sample.dragStreak >= dragSamples then
+                                sample.kind = 'drag'
+                                candidates[#candidates + 1] = sample
+                            end
+                        elseif last.dragStreak > 0 and speed < dragMaxSpeed
+                            and moved < 0.05
+                            and WailsSessionSecurityPrivate.timerElapsed(now, last.dragAt) <= dragHoldMs
+                        then
+                            sample.dragStreak, sample.dragFrom, sample.dragAt = last.dragStreak, last.dragFrom, last.dragAt
+                            sample.owner, sample.rate = last.owner, last.rate
+                        end
+                    end
+                    -- The parking spot a grabbed car goes back to: where it last stood still for
+                    -- telekinesisAnchorMs. Driving it off forgets the spot, so a car parked somewhere
+                    -- new is never sent back to where it stood an hour ago.
+                    if last and speed < 0.5 and moved < 0.2 then
+                        sample.stillSince = last.stillSince or last.at
+                        if now - sample.stillSince >= anchorMs
+                            and (sample.anchor == nil or #(coords - sample.anchor.pos) > 0.5)
+                        then
+                            local rotationOk, rotation = pcall(GetEntityRotation, vehicle)
+                            sample.anchor = { pos = coords, rot = rotationOk and rotation or nil }
+                        end
+                    elseif speed >= driveSpeed and sample.kind == nil then
+                        sample.anchor = nil
+                    end
+                end
+            until true
         end
         lane.telekinesisLast = seen
         -- Judged after the walk: the ban below can yield, and the verdicts need the whole scan's

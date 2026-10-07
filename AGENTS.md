@@ -2833,7 +2833,11 @@ deployed/getestet.
   einem Drag. Ein Auto ohne Positionsänderung behält seinen letzten Speed statt eines zweiten
   Native-Reads, höchstens `telekinesisSpeedReuse` (3) Scans in Folge: geparkte Autos kosten so ein
   Viertel der Speed-Reads, und ein Auto, das nur Geschwindigkeit bekommt (an einer Wand), wird
-  trotzdem nach spätestens 4 Scans (600 ms) gelesen. Restrisiko der kurzen Serie: ein Script, das ein leeres Auto zweimal kurz hintereinander
+  trotzdem nach spätestens 4 Scans (600 ms) gelesen. Ein ruhendes Auto (bitgleiche Position, Anker vergeben, keine Serie, kein Urteil, kein offener
+  Strike) wird seit 2026-10-08 in place fortgeschrieben, statt eine neue Sample-Tabelle samt Entscheidungskette zu
+  bauen (-28 % der Scan-Kosten im Bench, wächst mit der Fahrzeugzahl); alles andere läuft den vollen Weg. Der
+  Differenztest in `test-server-hot-paths.mjs` vergleicht das gegen den alten Scan, inkl. Fahrzeugen, die stehen und
+  trotzdem Geschwindigkeit melden. Restrisiko der kurzen Serie: ein Script, das ein leeres Auto zweimal kurz hintereinander
   per Koordinaten versetzt. **Nie
   löschen** (Owner-Vorgabe 2026-09-27: das sind Autos normaler Spieler): das Auto geht per
   `SetEntityCoords`/`SetEntityRotation`/`SetEntityVelocity` (Server-RPC an den Owner) zurück auf seinen
@@ -3774,6 +3778,10 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    78.560/s (der Heartbeat-Thread allein 6,9 → 1,4 ms/s), virtualisierte unverändert. Der Harness meldet jeden Heartbeat, der einen
    gelatchten Tamper-Fund trägt (`[server] heartbeat tamper count=…`) — ein Lauf mit Fund ist kein Gewinn.
    `--profile none` misst mit allen Detections aus, also den Sockel, den jeder Server zahlt.
+   Spitzen statt Mittelwert (2026-10-08): `max instr/resume` pro Thread und die zehn schlimmsten Frames (`worst frame`) stehen
+   im Bericht; mit `BENCH_HOOK=20 BENCH_SPIKE=<Instr.>` zerlegt er jeden Frame darüber nach Funktion. Die Zeit-Spalten sind auf
+   Windows nur auf 15,6 ms genau, für Spitzen zählt die Instruktionszahl. Funktionen aus `harness.lua` sind emulierte Natives
+   (in FiveM C-Code), nicht Wails-Kosten.
    **Unvirtualisierte Instruktionen sind unter Luraph um Größenordnungen billiger** als virtualisierte
    und JIT-Instruktionen; für resmon zählen vor allem `virt`/`jit`.
 

@@ -69,14 +69,14 @@ local nativeCalls = {}  -- name -> count
 local function statFor(label)
     local s = stats[label]
     if not s then
-        s = { self = 0, resumes = 0, natives = 0, host = 0 }
+        s = { self = 0, resumes = 0, natives = 0, host = 0, maxInstr = 0 }
         stats[label] = s
     end
     return s
 end
 
 local function beginFrame(label)
-    local f = { label = label, start = cpuns(), child = 0, host = 0 }
+    local f = { label = label, start = cpuns(), child = 0, host = 0, i0 = BENCH_INSTR_BY_THREAD and BENCH_INSTR_BY_THREAD[label] or 0 }
     frames[#frames + 1] = f
     return f
 end
@@ -88,6 +88,10 @@ local function endFrame(f)
     s.self = s.self + (elapsed - f.child - f.host)
     s.host = s.host + f.host
     s.resumes = s.resumes + 1
+    if BENCH_INSTR_BY_THREAD then
+        local used = (BENCH_INSTR_BY_THREAD[f.label] or 0) - f.i0
+        if used > s.maxInstr then s.maxInstr = used end
+    end
     local parent = frames[#frames]
     if parent then parent.child = parent.child + elapsed end
 end
@@ -360,8 +364,10 @@ local function threadLabelFor(fn, name)
     return '?'
 end
 
+benchWorstFrames = {}
 local HOOK_EVERY = tonumber(os.getenv('BENCH_HOOK') or '0')
 local instrByThread = {}
+BENCH_INSTR_BY_THREAD = instrByThread
 local instrByLine = {}
 local LINE_TARGETS = {}
 for n in (os.getenv('BENCH_LINES') or ''):gmatch('%d+') do LINE_TARGETS[tonumber(n)] = true end
@@ -1062,7 +1068,14 @@ while nowMs < endAt do
         measuredFrom = nowMs
         measuring = true
         snapshot = {}
-        for k, v in pairs(stats) do snapshot[k] = { self = v.self, resumes = v.resumes, natives = v.natives, host = v.host } end
+        for k, v in pairs(stats) do snapshot[k] = { self = v.self, resumes = v.resumes, natives = v.natives, host = v.host }; v.maxInstr = 0 end
+    end
+    local frameBefore, frameFuncBefore = nil, nil
+    if measuring and HOOK_EVERY > 0 then
+        frameBefore = {}
+        for k, v in pairs(instrByThread) do frameBefore[k] = v end
+        frameFuncBefore = {}
+        for k, v in pairs(instrByFuncThread) do frameFuncBefore[k] = v end
     end
     local i = 1
     local runnable = {}
@@ -1079,6 +1092,33 @@ while nowMs < endAt do
     processServer()
     processNui()
     processServer()
+    if frameBefore then
+        local total, parts = 0, {}
+        for k, v in pairs(instrByThread) do
+            local d = v - (frameBefore[k] or 0)
+            if d > 0 then total = total + d; parts[#parts + 1] = { k, d } end
+        end
+        table.sort(parts, function(a, b) return a[2] > b[2] end)
+        if total >= tonumber(os.getenv('BENCH_SPIKE') or '1e12') then
+            local fns = {}
+            for k, v in pairs(instrByFuncThread) do
+                local d = v - (frameFuncBefore[k] or 0)
+                if d > 0 then fns[#fns + 1] = { k, d } end
+            end
+            table.sort(fns, function(a, b) return a[2] > b[2] end)
+            local line = {}
+            for n = 1, math.min(8, #fns) do line[#line + 1] = fns[n][1] .. '=' .. fns[n][2] end
+            print(string.format('  spike %d instr: %s', total, table.concat(line, ' | ')))
+        end
+        local worst = benchWorstFrames
+        if total > 0 and (#worst < 10 or total > worst[#worst].total) then
+            local text = {}
+            for n = 1, math.min(4, #parts) do text[#text + 1] = parts[n][1] .. '=' .. parts[n][2] end
+            worst[#worst + 1] = { total = total, at = nowMs, text = table.concat(text, '  ') }
+            table.sort(worst, function(a, b) return a.total > b.total end)
+            if #worst > 10 then worst[#worst] = nil end
+        end
+    end
 end
 
 -- --------------------------------------------------------------------------------------------
@@ -1092,14 +1132,17 @@ for label, v in pairs(stats) do
     local resumes = v.resumes - base.resumes
     local natives = v.natives - base.natives
     if label ~= 'boot' then totalSelf = totalSelf + self end
-    rows[#rows + 1] = { label = label, self = self, resumes = resumes, natives = natives }
+    rows[#rows + 1] = { label = label, self = self, resumes = resumes, natives = natives, maxInstr = v.maxInstr }
 end
-table.sort(rows, function(a, b) return a.self > b.self end)
+table.sort(rows, function(a, b)
+    if a.maxInstr ~= b.maxInstr then return a.maxInstr > b.maxInstr end
+    return a.self > b.self
+end)
 print(string.format('measured %.1fs (after 30s warmup), admitted=%s, heartbeats=%d, liveStates=%d', measuredSeconds, tostring(S.admitted), S.heartbeats, S.liveStates))
-print(string.format('%-46s %12s %10s %10s', 'thread', 'self us/s', 'resumes/s', 'natives/s'))
+print(string.format('%-46s %12s %10s %10s %14s', 'thread', 'self us/s', 'resumes/s', 'natives/s', 'max instr/resume'))
 for _, r in ipairs(rows) do
-    if r.self > 0 and r.label ~= 'boot' then
-        print(string.format('%-46s %12.1f %10.2f %10.1f', r.label, r.self / 1000 / measuredSeconds, r.resumes / measuredSeconds, r.natives / measuredSeconds))
+    if (r.self > 0 or r.maxInstr > 0) and r.label ~= 'boot' then
+        print(string.format('%-46s %12.1f %10.2f %10.1f %14d', r.label, r.self / 1000 / measuredSeconds, r.resumes / measuredSeconds, r.natives / measuredSeconds, r.maxInstr))
     end
 end
 local function lphClass(funcKey)
@@ -1163,6 +1206,7 @@ do
     table.sort(lr, function(a, b) return a[2] > b[2] end)
     for i = 1, math.min(60, #lr) do print(string.format('  line %-20s %10.0f/s', lr[i][1], lr[i][2] / measuredSeconds)) end
 end
+for _, w in ipairs(benchWorstFrames) do print(string.format('  worst frame %8d instr  t=%d  %s', w.total, w.at, w.text)) end
 print(string.format('TOTAL self: %.1f us/s  (%.4f ms/frame @60fps)', totalSelf / 1000 / measuredSeconds, totalSelf / 1e6 / measuredSeconds / 60))
 local bootStat = stats.boot
 if bootStat then print(string.format('boot: %.1f ms', bootStat.self / 1e6)) end

@@ -905,9 +905,13 @@ for scan = 1, 2500 do
         elseif r <= 30 then e.mode = 'drag'
         elseif r <= 35 then e.mode = 'launch'
         elseif r <= 55 then e.mode = 'parked'
-        elseif r <= 75 then e.mode = 'jitter' end
+        elseif r <= 75 then e.mode = 'jitter'
+        elseif r <= 100 then e.mode = 'pinned' end
         if e.mode == 'parked' then
             e.speed = chance(0.9) and 0.0 or 0.3
+        elseif e.mode == 'pinned' then
+            -- Not moving but reporting speed (against a wall): around the drive (3) and ram (10) limits.
+            e.speed = pick({ 0.0, 0.2, 2.9, 3.0, 3.5, 5.0, 9.9, 10.0, 12.0, 18.0 })
         elseif e.mode == 'jitter' then
             -- Around every distance threshold of the walk: 0.05 (reuse/hold), 0.2 (still), 0.5 (anchor).
             e.pos = vec(e.pos.x + pick({ 0.0, 0.01, 0.04, 0.06, 0.12, 0.19, 0.21, 0.3, 0.49, 0.51, 0.8 }), e.pos.y, e.pos.z)
