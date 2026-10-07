@@ -1204,7 +1204,7 @@ do
     local lr = {}
     for k, v in pairs(instrByLine) do lr[#lr + 1] = { k, v } end
     table.sort(lr, function(a, b) return a[2] > b[2] end)
-    for i = 1, math.min(60, #lr) do print(string.format('  line %-20s %10.0f/s', lr[i][1], lr[i][2] / measuredSeconds)) end
+    for i = 1, math.min(tonumber(os.getenv('BENCH_LINETOP') or '60'), #lr) do print(string.format('  line %-20s %10.0f/s', lr[i][1], lr[i][2] / measuredSeconds)) end
 end
 for _, w in ipairs(benchWorstFrames) do print(string.format('  worst frame %8d instr  t=%d  %s', w.total, w.at, w.text)) end
 print(string.format('TOTAL self: %.1f us/s  (%.4f ms/frame @60fps)', totalSelf / 1000 / measuredSeconds, totalSelf / 1e6 / measuredSeconds / 60))

@@ -17053,16 +17053,19 @@ end)
                         -- in progress) still breaks, so a bypassed player carrying a blacklisted
                         -- weapon lost the rest of their baseline on every single scan.
                         local scanInterrupted = false
-                        for index = 1, #state.weaponCatalog do
-                            local candidate = state.weaponCatalog[index]
-                            if candidate.hash ~= -1569615261 then
-                                local ownsOk, ownsWeapon = Trusted.pcall(
-                                    hasPedGotWeaponFn, ped, candidate.hash, false
+                        -- The catalog and pcall are read once for the walk, the hash once per entry.
+                        local walkCatalog, walkPcall = state.weaponCatalog, Trusted.pcall
+                        for index = 1, #walkCatalog do
+                            local candidate = walkCatalog[index]
+                            local candidateHash = candidate.hash
+                            if candidateHash ~= -1569615261 then
+                                local ownsOk, ownsWeapon = walkPcall(
+                                    hasPedGotWeaponFn, ped, candidateHash, false
                                 )
                                 ownsWeapon = ownsOk and (ownsWeapon == true or ownsWeapon == 1)
                                 if not ownsWeapon then
-                                    local clipOk, hasClip = Trusted.pcall(
-                                        getAmmoInClipFn, ped, candidate.hash
+                                    local clipOk, hasClip = walkPcall(
+                                        getAmmoInClipFn, ped, candidateHash
                                     )
                                     ownsWeapon = clipOk and (hasClip == true or hasClip == 1)
                                 end
@@ -17240,13 +17243,18 @@ end)
                             state.weaponMissStreak = missStreak
                         end
                         local unownedWeapons = {}
+                        local unownedCount = 0
                         local weaponCatalog = state.weaponCatalog
+                        -- Nothing in this walk adds to either table, so an empty one stays empty.
+                        local suspectIdle = Trusted.next(suspectAmmo) == nil
+                        local reportedIdle = Trusted.next(reportedAt) == nil
                         for index = 1, #weaponCatalog do
                             local normalized = weaponCatalog[index].normalized
                             if normalized ~= nil and observedWeapons[normalized] == true then
                                 missStreak[normalized] = nil
                             elseif normalized ~= nil and not scanInterrupted then
-                                unownedWeapons[#unownedWeapons + 1] = normalized
+                                unownedCount = unownedCount + 1
+                                unownedWeapons[unownedCount] = normalized
                                 -- A suspicion is about a weapon that is present. Once it is gone
                                 -- the suspicion has to go with it, strike included, and this is
                                 -- load-bearing rather than tidiness: a retained strike means the
@@ -17254,11 +17262,13 @@ end)
                                 -- FIRST sighting - reinstating exactly the single-sample ban the
                                 -- confirmation above exists to remove, and doing it on the
                                 -- drop-and-restore path that already produced false bans.
-                                if suspectAmmo[normalized] ~= nil then
+                                if not suspectIdle and suspectAmmo[normalized] ~= nil then
                                     suspectAmmo[normalized] = nil
                                     resetStrike('weapon-unattributed:' .. Trusted.tostring(normalized))
                                 end
-                                if reportedAt[normalized] ~= nil then reportedAt[normalized] = nil end
+                                if not reportedIdle and reportedAt[normalized] ~= nil then
+                                    reportedAt[normalized] = nil
+                                end
                             end
                         end
                         -- Eviction, not detection, is what produced the AntiWeaponSpawner false

@@ -9262,7 +9262,7 @@ assert.match(weaponInventoryBlock, /allowedWeaponsAuthority\(\s*'contains', stat
 assert.match(weaponInventoryBlock, /allowedWeaponsBatch\(\s*'remove', state, evictableWeapons, allowedWeaponsMutation/);
 assert.match(
   weaponInventoryBlock,
-  /local unownedWeapons = \{\}[\s\S]*if normalized ~= nil and observedWeapons\[normalized\] == true then\s*\n\s*missStreak\[normalized\] = nil\s*\n\s*elseif normalized ~= nil and not scanInterrupted then\s*\n\s*unownedWeapons\[#unownedWeapons \+ 1\] = normalized/,
+  /local unownedWeapons = \{\}[\s\S]*if normalized ~= nil and observedWeapons\[normalized\] == true then\s*\n\s*missStreak\[normalized\] = nil\s*\n\s*elseif normalized ~= nil and not scanInterrupted then\s*\n\s*unownedCount = unownedCount \+ 1\s*\n\s*unownedWeapons\[unownedCount\] = normalized/,
 );
 // One walk clears the miss streak of every observed weapon (always, even after an interrupted
 // scan, as the separate walk did) and collects the unowned ones (never after an interrupted scan).

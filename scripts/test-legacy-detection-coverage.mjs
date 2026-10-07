@@ -1361,7 +1361,7 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
   );
   // Unowned weapons are only collected from a complete walk (the shared post-walk loop still clears
   // the miss streak of every observed weapon either way).
-  assert.match(client, /elseif normalized ~= nil and not scanInterrupted then\s*\n\s*unownedWeapons\[#unownedWeapons \+ 1\] = normalized/);
+  assert.match(client, /elseif normalized ~= nil and not scanInterrupted then\s*\n\s*unownedCount = unownedCount \+ 1\s*\n\s*unownedWeapons\[unownedCount\] = normalized/);
   assert.match(client, /if baselineGateOpen and not scanInterrupted then/);
 }
 
