@@ -20175,7 +20175,16 @@ end)
         end
 
         if activeFor(src, 'AntiReplicatedPlayerFlags', now) then
-            local invincible = alive and truthy(pcall(GetPlayerInvincible, src)) and not exempt('AntiInvincible')
+            -- A login or character-creator stage holds the ped frozen and invisible and invincible for
+            -- as long as the player sits there. Both reads come from the replicated entity; an
+            -- unreadable one is no excuse, so the old verdict stands.
+            local parked = false
+            if truthy(pcall(IsEntityPositionFrozen, ped)) then
+                local visibleOk, visible = pcall(IsEntityVisible, ped)
+                parked = visibleOk and (visible == false or visible == 0)
+            end
+            local invincible = alive and not parked and truthy(pcall(GetPlayerInvincible, src))
+                and not exempt('AntiInvincible')
             if P.observeTelemetryDivergence(src, 'replicated-invincible', invincible, now, lane.flagSpanMs) then
                 ban(src, 'AntiReplicatedPlayerFlags', 'Replicated player state stayed invincible')
             end

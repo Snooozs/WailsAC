@@ -3038,6 +3038,12 @@ deployed/getestet.
   - `AntiReplicatedPlayerFlags`: `GetPlayerInvincible`, `IsPlayerUsingSuperJump`,
     Weapon/Melee-Damage-Modifier > 5,0 jeweils 5 s ununterbrochen -> Ban. 30 s Admission-Grace,
     tote Spieler nie.
+    **Login-Bühne (2026-10-07, Owner-Freigabe nach Regel Nr. 2, nie auf einem FXServer gelaufen):** ein
+    Ped, den der Server als eingefroren **und** unsichtbar liest (`IsEntityPositionFrozen` +
+    `IsEntityVisible`), wird für `replicated-invincible` nicht beurteilt (Livefehlban: Gangwar-Login hält
+    `SetEntityInvincible` clientseitig bis zum Spawn). Nur die Unverwundbarkeit, keine Client-Claims; jede
+    Hälfte allein entschuldigt nichts, ein unlesbarer Read ebenso wenig, und beim Verlassen der Bühne startet
+    die Spanne neu. Restwert: wer sich einfriert und versteckt, darf dabei unverwundbar sein.
   - `AntiReplicatedFreeCam`: `IsPlayerInFreeCamMode` + `GetPlayerFocusPos` > 150 m vom Ped fuer 5 s.
     Admin-Spectate (auch txAdmin) sieht identisch aus -> Staff in eine Bypass-Gruppe.
   - `AntiLongRangeHits` (`weaponDamageEvent`): Treffer auf einen Spieler jenseits

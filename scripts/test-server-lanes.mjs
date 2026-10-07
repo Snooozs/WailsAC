@@ -493,6 +493,30 @@ stateWorld({ invincible = true, health = 100 })
 enabledSet.AntiReplicatedPlayerFlags = true
 tickFor(12000)
 check('a dead player is never judged', #bans, 0)
+-- Login / character-creator stage: frozen and invisible and invincible is not judged ...
+stateWorld({ invincible = true, frozen = true, visible = false })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(30000)
+check('frozen and invisible invincible ped (login stage) is not judged', #bans, 0)
+-- ... but either half alone is not an excuse.
+stateWorld({ invincible = true, frozen = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(serverLaneState.flagSpanMs + 2000)
+check('frozen but visible invincible ped still bans', #bans, 1)
+stateWorld({ invincible = true, visible = false })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(serverLaneState.flagSpanMs + 2000)
+check('invisible but unfrozen invincible ped still bans', #bans, 1)
+-- Leaving the login stage starts a fresh span instead of banning on the time already spent.
+stateWorld({ invincible = true, frozen = true, visible = false })
+enabledSet.AntiReplicatedPlayerFlags = true
+tickFor(30000)
+entities[101].frozen = false
+entities[101].visible = true
+tickFor(serverLaneState.flagSpanMs - 1000)
+check('leaving the login stage invincible restarts the span', #bans, 0)
+tickFor(3000)
+check('and bans once it holds for the span', #bans, 1)
 stateWorld({ weaponModifier = 10.0 })
 enabledSet.AntiReplicatedPlayerFlags = true
 tickFor(12000)
