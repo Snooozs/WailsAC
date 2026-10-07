@@ -2122,6 +2122,9 @@ local provenanceCheckedNatives = {
     -- the injection guard and only withhold the witness (client.lua's OutfitObservationNatives).
     SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
     SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
+    -- A plate an integrated resource sets on the occupied vehicle excuses AntiVehiclePlateChanger
+    -- (client.lua's recordInstalledPlateAction); one set from injected code must not.
+    SetVehicleNumberPlateText = true,
 }
 
 -- The send half of an observation: the provenance flag and the export call. Virtualized.

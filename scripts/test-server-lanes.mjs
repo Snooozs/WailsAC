@@ -411,6 +411,19 @@ vehicleWorld()
 entities[103].pos = vec(0, 400, 0)
 for hit = 1, 8 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
 check('a shooter out of range does not count', #bans, 0)
+-- Passengers shooting out of the window hit the car they sit in; the driver is never judged for it.
+vehicleWorld()
+entities[101].vehicle = 200
+entities[103].vehicle = 200
+for hit = 1, 12 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('occupants hitting their own car never ban the driver', #bans, 0)
+vehicleWorld()
+entities[101].vehicle = 200
+for hit = 1, 12 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('an occupant hit does not count towards the two shooters', #bans, 0)
+vehicleWorld()
+for hit = 1, 8 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('two outside shooters still ban', #bans, 1)
 
 -- ---- AntiRemoteExplosions ----
 local function explosionWorld()
@@ -1525,9 +1538,10 @@ entities[101].camera = vec(0, 0, math.rad(90))
 serverLaneState.killCamera[1] = { epoch = P.connectionEpochs[1], heading = 90, previousHeading = 90 }
 for _ = 1, 2 do shot() end
 check('hit behind a steady camera cancels', cancelled, 2)
-check('aim needs three', #bans, 0)
-shot()
-check('aim bans on the third', #bans, 1)
+check('aim never bans', #bans, 0)
+for _ = 1, 10 do shot() end
+check('aim stays cancel-only however often it repeats', #bans, 0)
+check('aim keeps cancelling every hit', cancelled, 12)
 killWorld()
 entities[101].camera = vec(0, 0, 0)
 serverLaneState.killCamera[1] = { epoch = P.connectionEpochs[1], heading = 0, previousHeading = 0 }

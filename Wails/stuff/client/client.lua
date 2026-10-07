@@ -6377,6 +6377,7 @@ local trustedSessionState = {
     installedCameras = {},
     installedCameraActionAt = nil,
     installedOutfitActionAt = nil,
+    installedPlateActionAt = nil,
     nuiFocusOwned = false,
     expectedResources = {},
     resourceHeartbeats = {},
@@ -9023,6 +9024,8 @@ if Trusted.registerInstalledActionExport then
         -- earn that (see Trusted.recordInstalledOutfitAction).
         SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
         SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
+        -- A plate set by an integrated resource excuses AntiVehiclePlateChanger; injected code must not.
+        SetVehicleNumberPlateText = true,
     }
     Trusted.InstalledProtectionStates = {
         SetEntityInvincible = 'invincible', SetPlayerInvincible = 'invincible',
@@ -9068,9 +9071,35 @@ if Trusted.registerInstalledActionExport then
         trustedSessionState.installedOutfitActionAt = privatePinnedNative('GetGameTimer')()
         return true
     end
+    -- AntiVehiclePlateChanger witness, same shape as the outfit one: an integrated resource changing
+    -- the plate of the vehicle the player sits in stamps the time, client-side only, never sent to the
+    -- server and never a grant. The hook only matches the occupied vehicle, and a call the provenance
+    -- walk could not account for (a menu injected into the resource) stamps nothing.
+    function Trusted.recordInstalledPlateAction(unmanaged)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or unmanaged == true
+        then
+            return false
+        end
+        local markerOk, marker = Trusted.pcall(
+            protectedDynamicFunctions.GetResourceMetadata,
+            invokingResource,
+            'wails_shared_integration',
+            0
+        )
+        if not markerOk or marker ~= '6' then return false end
+        local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, invokingResource)
+        if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
+        trustedSessionState.installedPlateActionAt = privatePinnedNative('GetGameTimer')()
+        return true
+    end
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction', function(nativeName, detail, unmanaged)
         if Trusted.type(nativeName) == 'string' and Trusted.OutfitObservationNatives[nativeName] == true then
             return Trusted.recordInstalledOutfitAction(unmanaged)
+        end
+        if nativeName == 'SetVehicleNumberPlateText' then
+            return Trusted.recordInstalledPlateAction(unmanaged)
         end
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         local action = Trusted.type(nativeName) == 'string'
@@ -18022,11 +18051,21 @@ end)
                             if vehicle == previousVehicle and state.lastVehiclePlate
                                 and plate and plate ~= state.lastVehiclePlate
                             then
-                                report('AntiVehiclePlateChanger', Trusted.string.format(
-                                    'Occupied vehicle plate changed from %s to %s',
-                                    Trusted.tostring(state.lastVehiclePlate),
-                                    Trusted.tostring(plate)
-                                ))
+                                -- A plate an integrated resource just set (garage, mechanic, vehicle
+                                -- shop) is explained, as is any plate change while a client resource
+                                -- runs that the installer cannot see.
+                                local plateNow = privatePinnedNative('GetGameTimer')()
+                                local plateWitnessAt = trustedSessionState.installedPlateActionAt
+                                local plateExplained = (plateWitnessAt ~= nil
+                                    and (plateNow - plateWitnessAt) % 4294967296 < 5000)
+                                    or Trusted.UninstrumentedClientCode(plateNow) == true
+                                if not plateExplained then
+                                    report('AntiVehiclePlateChanger', Trusted.string.format(
+                                        'Occupied vehicle plate changed from %s to %s',
+                                        Trusted.tostring(state.lastVehiclePlate),
+                                        Trusted.tostring(plate)
+                                    ))
+                                end
                             end
                             state.lastVehiclePlate = plate
                         end

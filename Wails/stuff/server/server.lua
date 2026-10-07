@@ -5269,6 +5269,8 @@ local function queueOfflineBan(record)
         OFFLINE_STATE.deadline = GetGameTimer() + OFFLINE_STATE.graceMs
         OFFLINE_STATE.deadlineEnforced = false
         OFFLINE_STATE.announced = false
+        -- Only this ban opened the reconciliation window; see localBanAdmissionWindow.
+        OFFLINE_STATE.localBanOnly = true
     end
     if OFFLINE_STATE.faultLatched then
         lockProtectionGate('offline ban persistence requires operator reconciliation', true)
@@ -5737,6 +5739,9 @@ end
 local function enterOfflineModeOrLockGate(reason)
     local now = GetGameTimer()
     if not OFFLINE_STATE.interruptionActive then
+        -- A lost control plane is a real reconciliation problem, not just a ban being uploaded:
+        -- admission stays closed until the snapshot and queue flush complete.
+        OFFLINE_STATE.localBanOnly = false
         OFFLINE_STATE.interruptionActive = true
         OFFLINE_STATE.interruptionStartedAt = now
         OFFLINE_STATE.interruptionReason = tostring(reason or 'unknown reason')
@@ -5883,9 +5888,9 @@ WailsSessionSecurityPrivate.isProtectionReadyForAdmission = function(requireOpen
             and WailsSessionSecurityPrivate.sharedInstallerAdmissionState ~= 'compatibility_ready')
         or WailsSessionSecurityPrivate.updatePending
         or not banListLoaded
-        or OFFLINE_STATE.active
+        or ((OFFLINE_STATE.active or #OFFLINE_STATE.pendingBans ~= 0)
+            and not WailsSessionSecurityPrivate.localBanAdmissionWindow())
         or not OFFLINE_STATE.spoolHealthy
-        or #OFFLINE_STATE.pendingBans ~= 0
         or OFFLINE_STATE.queueOverflowed
         or OFFLINE_STATE.faultLatched
     then
@@ -5893,6 +5898,26 @@ WailsSessionSecurityPrivate.isProtectionReadyForAdmission = function(requireOpen
     end
     local connectedOk, connected = pcall(function() return ingress():wailsIsConnected() end)
     return connectedOk and connected == true
+end
+
+-- Every accepted ban stages a durable record and used to close admission until the Panel had the
+-- ban and a fresh snapshot was merged, which takes seconds (evidence upload, ban upload, refresh).
+-- Players loading in during that time were dropped with "temporarily unavailable" for a ban that
+-- had nothing to do with them. A ban that this server accepted is already blocked locally from
+-- its durable boundary (cacheBannedIdentifier), so a new admission only needs what it always
+-- needs: a connected socket and a loaded ban list. The exception ends at the original grace
+-- deadline, and any connection loss, fault, overflow, spool problem or restart-recovered backlog
+-- (localBanOnly is never set for those) keeps admission closed exactly as before.
+WailsSessionSecurityPrivate.localBanAdmissionWindow = function()
+    if OFFLINE_STATE.localBanOnly ~= true
+        or OFFLINE_STATE.interruptionActive
+        or OFFLINE_STATE.faultLatched
+        or OFFLINE_STATE.queueOverflowed
+        or OFFLINE_STATE.spoolHealthy ~= true
+    then
+        return false
+    end
+    return not WailsSessionSecurityPrivate.timerReached(GetGameTimer(), OFFLINE_STATE.deadline)
 end
 
 local function openProtectionGate()
@@ -7924,6 +7949,7 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
     -- Confirmed back only after both a fresh snapshot and complete queued-ban persistence.
     if OFFLINE_STATE.active then
         OFFLINE_STATE.active = false
+        OFFLINE_STATE.localBanOnly = false
         OFFLINE_STATE.deadlineEnforced = false
     end
     WailsSessionSecurityPrivate.finishControlPlaneInterruption()
@@ -21831,8 +21857,12 @@ end)
             lane.vehicleWeapons = hashes
         end
         if WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon') == true then return false end
-        local function strike(key, threshold, windowMs, detail)
+        local function strike(key, threshold, windowMs, detail, cancelOnly)
             CancelEvent()
+            if cancelOnly == true then
+                logPlayerDev(sender, ('%s against player %d (cancelled, no ban)'):format(detail, target))
+                return true
+            end
             local confirmed, count = strikeState(foreignEntityEventStrikes, sender, key, threshold, windowMs)
             logPlayerDev(sender, ('%s against player %d %d/%d'):format(detail, target, count, threshold))
             if confirmed then
@@ -21894,8 +21924,11 @@ end)
         local bearing = math.deg(math.atan(-dx, dy))
         local off = angle(heading, bearing)
         if off <= lane.killAimDegrees then return false end
+        -- Cancel only, never a ban (owner decision 2026-10-07): the bearing uses the victim's
+        -- replicated position, so a shooter who aims at a desynced copy of a live player (downed
+        -- or lying clone on his own client) lands here with an honest camera.
         return strike('kill-aim', lane.killAimStrikes, lane.killAimWindowMs,
-            ('Gun hit %.0f degrees away from a steady camera (weapon %.0f)'):format(off, payload))
+            ('Gun hit %.0f degrees away from a steady camera (weapon %.0f)'):format(off, payload), true)
     end
 
     -- AntiIllegalHits and AntiAimlessHits, judged on a bullet hit against another player: things
@@ -22322,7 +22355,25 @@ end)
             local driverPed = GetPedInVehicleSeat(hitEntity, -1)
             local driver = driverPed and driverPed ~= 0 and IsPedAPlayer(driverPed)
                 and validPlayer(NetworkGetEntityOwner(driverPed)) or nil
-            if driver and driver ~= sender and NetworkGetEntityOwner(hitEntity) == driver
+            -- A passenger shooting out of the window hits the car he sits in, and a vehicle takes no
+            -- bullet damage from its own occupants. That is not godmode: such a hit counts for
+            -- nothing, so the driver is never judged for what his passengers do. Both reads are
+            -- needed, GetVehiclePedIsIn reports 0 during the enter/exit animations.
+            local shooterInside = false
+            if driver then
+                local insideOk, insideVehicle = pcall(GetVehiclePedIsIn, senderPed, false)
+                shooterInside = insideOk and insideVehicle == hitEntity
+                if not shooterInside then
+                    for seat = -1, 8 do
+                        local seatOk, seatPed = pcall(GetPedInVehicleSeat, hitEntity, seat)
+                        if seatOk and seatPed == senderPed then
+                            shooterInside = true
+                            break
+                        end
+                    end
+                end
+            end
+            if driver and driver ~= sender and not shooterInside and NetworkGetEntityOwner(hitEntity) == driver
                 and activeFor(driver, 'AntiReplicatedVehicleGodmode')
                 and not bypassed(driver, 'AntiVehicleGodmode')
                 and not WailsSessionSecurityPrivate.hasClientReportActionWindow(driver, 'AntiVehicleGodmode')

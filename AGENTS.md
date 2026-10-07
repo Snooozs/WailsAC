@@ -1383,8 +1383,17 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   DB-Stand. Lua akzeptiert nur monotone Revisionen, schließt bei Lücken das Gate und reconciled über
   `getPolicy`; verzögerte oder verlorene Publishes können keinen alten Mischzustand aktivieren.
 - **Ein lokaler Ban ist keine Verbindungsstörung.** `queueOfflineBan` setzt bei **jedem** Ban
-  `OFFLINE_STATE.active` (Admission zu, bis Snapshot + Queue-Flush durch sind) — das ist Absicht und
-  bleibt so. Was daraus keine Störung machen darf: (1) `cacheBannedIdentifier` zählt auf
+  `OFFLINE_STATE.active` (Admission zu, bis Snapshot + Queue-Flush durch sind). **Seit 2026-10-07 gilt
+  das für Neuaufnahmen nur noch eingeschränkt (Owner-Auftrag, nicht ausgerollt):** wer beim Reinladen
+  in dieses Fenster fiel, flog mit „temporarily unavailable“ (`playerConnecting`, `playerJoining`,
+  `wails:requestInit`) — für einen Ban, der ihn nichts anging. `localBanAdmissionWindow` lässt die
+  Admission offen, solange `queueOfflineBan` das Fenster geöffnet hat (`OFFLINE_STATE.localBanOnly`),
+  keine Verbindungsstörung, kein Fault, kein Queue-Overflow und kein Spool-Problem vorliegt und die
+  Gnadenfrist nicht abgelaufen ist; Socket und geladene Ban-Liste prüft das Prädikat unverändert. Der
+  Gebannte selbst ist ab dem Durable-Punkt über `cacheBannedIdentifier` gesperrt. `localBanOnly` setzt
+  nur `queueOfflineBan`; Boot-Recovery, Fault-Latch und jede Verbindungsstörung
+  (`enterOfflineModeOrLockGate`) lassen es aus bzw. löschen es, dann bleibt die Admission zu wie
+  vorher. Was daraus keine Störung machen darf: (1) `cacheBannedIdentifier` zählt auf
   `banCacheAdditiveRevision`, **nicht** auf die Supersession-Guard `banCacheMutationRevision` —
   additive lokale Bans trägt bereits `mergeReconciliationOverlay` über jeden Snapshot, und sie als
   Konflikt zu werten ließ jeden Ban seinen eigenen laufenden Refresh entwerten. (2)
@@ -2294,7 +2303,10 @@ deployed/getestet.
     Schaden ≥ 1000; Fahrzeugwaffe zu Fuß (`vehicleWeaponNames`); `parentGlobalId` ist der Ped eines
     anderen Spielers (Framing); Waffe mit Reichweite, Ziel ≥ 10 m, replizierte Kamera stabil (zwei
     Samples ≤ 30°) und > 100° neben dem Ziel. Jeder Treffer wird gecancelt; Ban 2 (Schaden,
-    Fahrzeugwaffe) bzw. 3 (Framing, Kamera) in 20–30 s. Server-`weapon`-Grant nimmt aus. DevMode
+    Fahrzeugwaffe) bzw. 3 (Framing) in 20–30 s. **Die Kamera-Regel (`kill-aim`) cancelt nur und bannt nie
+    (Owner-Entscheidung 2026-10-07):** der Bearing nutzt die replizierte Position des Opfers, ein Schütze,
+    der auf eine desynchronisierte Kopie eines lebenden Spielers zielt (Downed-/Liegend-Klon auf seinem
+    Client), landet mit ehrlicher Kamera bei ~100°. Server-`weapon`-Grant nimmt aus. DevMode
     loggt jeden Treffer auf Spieler mit Rohfeldern. Offen: ob normale Treffer `weaponDamage` tragen.
   - **`AntiMonitorInjection`** (Client): Fahrzeug, Ped oder Objekt mit `GetEntityScript == 'monitor'`.
     txAdmin spawnt auf FiveM Fahrzeuge nur serverseitig (`CreateVehicleServerSetter`, der
@@ -2650,6 +2662,20 @@ deployed/getestet.
   Kontext (`dist`, `bucket`, `script`, `owner=aktuell/erster`, `attachedTo`, `nearestOther`), damit ein
   Wiederholungsfall allein aus dem Panel diagnostizierbar ist. Restlücke: ein Menü, das das Objekt erst
   weiter als 15 m entfernt erzeugt, wird nicht mehr gebannt. Test: `test-server-lanes.mjs`.
+- **`AntiVehiclePlateChanger` hat einen Plate-Witness (Stand 2026-10-07, von Claude; Owner-Auftrag nach
+  Regel Nr. 2; nie auf einem FXServer gelaufen).** Livefehlban „Occupied vehicle plate changed from … to …“:
+  ein Kennzeichenwechsel in einer Client-Resource (Garage, Mechaniker, Fahrzeugshop) erreichte den
+  Server nie als Aktion, und der Client-Check kannte keine Ausnahme. Gleiche Bauart wie der
+  Outfit-Witness: `SetVehicleNumberPlateText` steht jetzt in `provenanceCheckedNatives`
+  (`shared.lua`), `clientObservedNatives` (`shared.js`) und `ProvenanceCheckedObservationNatives`
+  (`client.lua`); der Export `ObserveInstalledAction` stempelt für diese Native als Erstes
+  `installedPlateActionAt` (`Trusted.recordInstalledPlateAction`: nur integrierte Resource mit Marker `6`,
+  laufend, nie `unmanaged`, nie Wails selbst). Der Stempel bleibt lokal, geht nie zum Server und ist nie ein
+  Grant; der Hook trifft nur das gerade besetzte Fahrzeug. Die Lane meldet einen Wechsel nur, wenn kein
+  Stempel jünger als 5 s ist und keine Client-Resource läuft, die der Installer nicht sieht
+  (`Trusted.UninstrumentedClientCode`). Bekannte Grenzen: Code in der Runtime einer instrumentierten
+  JS-Resource hat keine Herkunftsprüfung und kann den Stempel fälschen; ein Menü, das direkt nach einem
+  legitimen Plate-Aufruf wechselt, wird 5 s lang nicht gemeldet. Test: `test-plate-witness.mjs`.
 - **`AntiChangeOutfit` (Stand 2026-10-05, von Claude; nach Regel Nr. 2 autorisiert, Schalter aus und in der
   Beta-Liste; nie auf einem FXServer gelaufen, Checkliste in TODO.md; Ban-Pfad seit 2026-10-05 auf
   Owner-Wunsch nach erneuter Risikobestätigung).** Ein Menü-"Change Outfit" schreibt
@@ -2974,6 +3000,10 @@ deployed/getestet.
   - `AntiReplicatedVehicleGodmode` (`weaponDamageEvent`): bannt den **Fahrer**, wenn sein eigenes
     Fahrzeug 8 Treffer von mindestens 2 Schuetzen (je <= 250 m) in 20 s (mindestens 3 s) nimmt und
     Body+Engine-Health nie sinken. Skript-unverwundbare Fahrzeuge ohne Wails-Integration sehen gleich aus.
+    **Insassen des Fahrzeugs zählen nie als Schütze (2026-10-07):** wer aus dem Fenster schießt, trifft
+    sein eigenes Auto, das dadurch keinen Schaden nimmt — der Fahrer wurde dafür gebannt. Ein Treffer
+    eines Insassen (`GetVehiclePedIsIn` oder Sitzscan −1…8, beides nötig wegen Ein-/Ausstiegsanimation)
+    zählt weder als Treffer noch als Schütze.
   - `AntiTelemetrySpoof`: `live_state.camRot` (Client, `GetGameplayCamRot(2)`, Grad) gegen
     `GetPlayerCameraRotation` (Server, Radiant, 10 Bit ~ 0,7 Grad). **Erste Live-Messung (2026-09-23):**
     Heading weltabsolut und gleich (-172 vs. 187,4, 0,6 Grad), der Server-**Pitch liegt 90 Grad hoeher**

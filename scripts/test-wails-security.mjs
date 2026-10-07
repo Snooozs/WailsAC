@@ -7902,7 +7902,35 @@ const admissionReadiness = blockBetween(
   "local function openProtectionGate()",
 );
 assert.match(admissionReadiness, /or not banListLoaded/);
-assert.match(admissionReadiness, /or OFFLINE_STATE\.active/);
+assert.match(
+  admissionReadiness,
+  /\(OFFLINE_STATE\.active or #OFFLINE_STATE\.pendingBans ~= 0\)\s*and not WailsSessionSecurityPrivate\.localBanAdmissionWindow\(\)/,
+  "pending reconciliation closes admission unless it is only a locally accepted ban",
+);
+const localBanWindow = blockBetween(
+  server,
+  "WailsSessionSecurityPrivate.localBanAdmissionWindow = function()",
+  "local function openProtectionGate()",
+);
+for (const guard of ["localBanOnly ~= true", "interruptionActive", "faultLatched", "queueOverflowed", "spoolHealthy ~= true"]) {
+  assert.ok(localBanWindow.includes(guard), `local ban admission window must stay closed on ${guard}`);
+}
+assert.match(localBanWindow, /timerReached\(GetGameTimer\(\), OFFLINE_STATE\.deadline\)/, "the window ends at the grace deadline");
+assert.match(
+  server.slice(server.indexOf("local function queueOfflineBan(record)"), server.indexOf("-- Soft counterpart to lockProtectionGate")),
+  /OFFLINE_STATE\.localBanOnly = true/,
+  "only queueOfflineBan opens the local-ban-only window",
+);
+assert.equal(
+  (server.match(/OFFLINE_STATE\.localBanOnly = true/g) || []).length,
+  1,
+  "no other path may mark the offline state as local-ban-only",
+);
+assert.match(
+  blockBetween(server, "local function enterOfflineModeOrLockGate(reason)", "WailsSessionSecurityPrivate.resyncAfterControlPlaneFault"),
+  /OFFLINE_STATE\.localBanOnly = false/,
+  "a connection loss ends the local-ban-only window",
+);
 assert.match(admissionReadiness, /or not WailsSessionSecurityPrivate\.authConfigurationReady/);
 assert.match(admissionReadiness, /or not WailsSessionSecurityPrivate\.integrityAccepted/);
 assert.match(admissionReadiness, /or not WailsSessionSecurityPrivate\.bootPreflightComplete/);

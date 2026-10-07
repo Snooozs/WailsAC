@@ -2078,6 +2078,7 @@ function isIgnoredEvent(eventName) {
     "DestroyAllCams", "RenderScriptCams", "SetEntityInvincible", "SetPlayerInvincible", "SetEntityCanBeDamaged",
     "SetPedComponentVariation", "SetPedPropIndex", "ClearPedProp", "ClearAllPedProps",
     "SetPedRandomComponentVariation", "SetPedRandomProps", "SetPedDefaultComponentVariation",
+    "SetVehicleNumberPlateText",
   ]);
 
   function wrap(name, action, predicate, detailResolver) {
