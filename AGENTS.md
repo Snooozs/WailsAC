@@ -2972,6 +2972,19 @@ deployed/getestet.
   Engine-Wirkung hinzufuegt, traegt ihn dort ein. **Nur diese** (Owner-Vorgabe 2026-09-27: zu viel
   Text): die Warnzeile ist ein kurzer Satz, alles andere steht im Info-Hint, und noch nie live
   gelaufene Detections zeigen nur das `Beta`-Badge (`UNVERIFIED_DETECTIONS`) statt eines Absatzes.
+- **Kundensichtbare Panel-Texte erklären nie, WIE erkannt wird (Owner-Vorgabe 2026-10-07).** Das gilt für
+  jeden Text der Konfigurationsseite (`optionDescription`, Labels, Warnzeilen, Pencil-Editoren,
+  Abschnittsbeschreibungen) und jeden künftigen Schalter. Erlaubt: gegen welche **Art** Cheat ein Schalter
+  gerichtet ist, und was der Owner tun oder erwarten muss (Staff in eine Bypass-Gruppe, vorher auf Staging
+  testen, Listen/Pencil, Voraussetzungen wie Version oder Integration, serverweite Nebenwirkungen). Nicht
+  erlaubt: Signale, Natives, Schwellen, Zeiten und Zähler, Ausnahmen und bekannte Lücken, interne Begriffe
+  (instrumentiert, repliziert, Routing-Bucket, Convar-Namen), Namen von Cheat-Executors und „noch nicht
+  gemessen“-Hinweise (dafür gibt es das Beta-Badge). Ein ausführlicher Text hilft einem Cheat-Entwickler
+  beim Umgehen genauso wie dem Kunden beim Verstehen; die Mechanik gehört in diese Datei und in
+  Commit-Bodies. `discord-bot/src/support-knowledge.js` hat dieselbe Regel schon; `Panel/apps/web/app/docs`
+  ist noch nicht darauf durchgesehen.
+  Am 2026-10-07 wurden alle Beschreibungen der Seite auf diese Regel gekürzt; ein NoClip-Text, der die
+  Mechanik aufzählte, war über einen Deploy kurz live.
 - **Der Aggregat-Guard ist eine Arbeitsgrenze, kein Urteil - und darf deshalb kein Urteil
   ueberholen.** `aggregateRateExceeded` lief in `startProjectileEvent`, `ptFxEvent`,
   `explosionEvent`, `weaponDamageEvent` und `startNetworkSyncedSceneEvent` vor der jeweiligen

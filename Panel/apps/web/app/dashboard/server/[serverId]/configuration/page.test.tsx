@@ -90,11 +90,11 @@ describe("Detection settings", () => {
     expect(save).toHaveBeenCalledTimes(1);
   }, 10_000);
 
-  it("adds exact texture names, removes entries and saves the whitelist", async () => {
+  it("adds exact names, removes entries and saves the whitelist", async () => {
     const user = userEvent.setup();
     render(<ConfigurationPage />);
     await openSettings(user, "Edit Anti Lua Menu settings");
-    const input = await screen.findByLabelText("Whitelisted texture names");
+    const input = await screen.findByLabelText("Whitelisted names");
     fireEvent.paste(input, { clipboardData: { getData: () => "CommonMenu, commonmenu, other_texture" } });
     await openSettings(user, "Edit Anti Lua Menu settings");
     await user.click(await screen.findByLabelText("Remove other_texture"));
@@ -109,13 +109,13 @@ describe("Detection settings", () => {
     render(<ConfigurationPage />);
     fireEvent.change(screen.getByPlaceholderText("Search configuration options..."), { target: { value: "AntiVehicleModifications" } });
     await openSettings(user, "Edit Anti-Vehicle Modifications settings");
-    const input = await screen.findByLabelText("Extra speed above model maximum (km/h)");
+    const input = await screen.findByLabelText("Extra speed margin (km/h)");
     expect(input).toHaveValue(null);
     fireEvent.change(input, { target: { value: "501" } });
     await user.click(screen.getByText("Save changes", { selector: "button" }));
     expect(save).not.toHaveBeenCalled();
     await openSettings(user, "Edit Anti-Vehicle Modifications settings");
-    fireEvent.change(await screen.findByLabelText("Extra speed above model maximum (km/h)"), { target: { value: "75" } });
+    fireEvent.change(await screen.findByLabelText("Extra speed margin (km/h)"), { target: { value: "75" } });
     await user.click(screen.getByText("Save changes", { selector: "button" }));
     await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({
       settings: expect.objectContaining({ LegacyDetectionPolicy: expect.objectContaining({ VehicleSpeedToleranceKmh: 75 }) }),

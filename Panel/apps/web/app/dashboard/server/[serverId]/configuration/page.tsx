@@ -196,7 +196,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
   {
     category: "Main",
     title: "Anti-Spoof",
-    description: "Catch cheats that fake what the anticheat sees",
+    description: "Cheats that fake game values",
     detections: [
       "AntiNativeSpoof", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
       "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
@@ -326,7 +326,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
   {
     category: "Beta",
     title: "Legacy Special Paths",
-    description: "Unconventional payload and disconnect signatures",
+    description: "Crash and disconnect exploits",
     detections: ["SuspiciousDropReason", "AntiPlayerCrasher", "ChatCrashPayload", "StateBagCrashPayload"],
     policy: ["SuspiciousDropReasons", "ChatPayloadFragments"],
   },
@@ -407,9 +407,6 @@ function humanize(value: string) {
 const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   NoClip: "NoClip",
   AntiFreeCam: "Anti FreeCam",
-  AntiInternalCheatV1: "Anti Internal Cheat (Mouse Click)",
-  AntiInternalCheatV3: "Anti Internal Cheat (Mouse Move)",
-  AntiInternalCheatV4: "Anti Internal Cheat (Cursor Probe)",
   SpeedHack: "Anti SpeedHack",
   AimBot: "Aimbot",
   AntiPlayerCrasher: "Anti-Player Crasher",
@@ -445,13 +442,13 @@ function detectionLabel(value: string) {
  * "Server-wide" badge. Everything else stays in the info hint, so the list stays readable.
  */
 const DETECTION_WARNINGS: Readonly<Record<string, string>> = Object.freeze({
-  AntiRequestControl: "Sets sv_filterRequestControl=4 and disables networked entity state bags.",
+  AntiRequestControl: "Server-wide: restricts entity control requests and disables networked entity state bags.",
   AntiSoundExploits: "Disables networked sounds.",
   AntiBombVehicles: "Disables networked phone explosions.",
   AntiRagdollExploit: "Blocks ragdoll requests until the next restart.",
   AntiPickupSpawn: "Blocks pickup reward events until the next restart.",
   AntiPedTaskHijack: "Blocks ped sequence tasks until the next restart.",
-  AntiNetEventAbuse: "Blocks four engine events until the next restart.",
+  AntiNetEventAbuse: "Blocks engine events until the next restart.",
 });
 
 /** Not yet run on a live server: shown as a small Beta badge instead of a paragraph. The list is
@@ -462,120 +459,126 @@ function detectionWarning(key: string) {
   return DETECTION_WARNINGS[key];
 }
 
+/**
+ * Customer-visible text. Rule (owner, 2026-10-07): say WHICH kind of cheat a switch is aimed at and
+ * what the owner has to do or must expect (bypass staff, test first, lists, side effects, version).
+ * Never say HOW it is detected: no signals, natives, thresholds, timings, exclusions, known gaps,
+ * internal names or "not measured" notes ("Beta" is the badge for that).
+ */
 function optionDescription(key: string) {
   if (key === "NoClip") {
-    return "Detects noclip: ped state contradictions, a frozen player that keeps moving, \"legitimate movement\" states that never end (long jumps, falls, moving ragdolls, climbs), a ped that follows the camera heading while it is not walking or aiming, a player with no ground below them for several seconds, and slow flight the server sees in its own replicated data. The frozen-player, movement-state, camera-heading, no-ground and slow-flight checks have never run on a live server, so test staff noclip and unusual map areas first; put staff who use a noclip in a bypass group.";
+    return "Detects noclip cheats. Put staff who use a noclip tool in a bypass group.";
   }
   if (key === "AntiWeaponSpawner") {
     return "Detects spawned weapons. Change the weapon lists while the server is empty.";
   }
   if (key === "SpawnVehicle" || key === "SpawnObject" || key === "SpawnPed") {
-    return "Only for servers that spawn every vehicle, prop and ped on the server. Entities a script creates on the client (for example ESX.Game.SpawnVehicle in a garage) are cancelled and the player is banned, so leave this off if your garages or shops spawn on the client.";
+    return "Only for servers that create every vehicle, prop and ped on the server. Spawns made by client scripts (for example a garage or shop) are blocked and the player is banned, so leave this off if your scripts spawn on the client.";
   }
   if (key === "AntiLuaMenu") {
-    return "Detects known cheat-menu texture dictionaries that stay loaded across repeated checks. Legitimate baseline, installed-script exceptions and your exact-name whitelist are excluded.";
+    return "Detects known cheat menus. The pencil lets you whitelist exact names your own scripts use.";
   }
   if (key === "AntiVehicleModifications") {
-    return "Checks the driver's vehicle for excessive speed above the model maximum or excessive acceleration. The pencil adjusts only the speed margin; acceleration and existing driving-safety checks stay unchanged.";
+    return "Detects modified vehicles (speed and handling cheats). The pencil adjusts the speed margin.";
   }
   if (key === "AntiReplicatedPlayerFlags") {
     return "Detects godmode, super jump and damage boosts.";
   }
   if (key === "AntiReplicatedFreeCam") {
-    return "Detects a freecam far away from the player. Put staff in a bypass group.";
+    return "Detects freecam cheats. Put staff in a bypass group.";
   }
   if (key === "AntiLongRangeHits") {
-    return "Detects hits from further away than the weapon can shoot.";
+    return "Detects shooting from impossible distances. Servers with modified weapon ranges keep it off.";
   }
   if (key === "AntiRemoteSpawn") {
-    return "Detects vehicles, peds and objects spawned next to another player from far away (vehicle rain, spawn on player). The spawn is always blocked; bans need three separate bursts. Trains are only blocked, never banned; a metro script whose host is far away can lose a train at a station.";
+    return "Detects spawn-on-player and vehicle-rain cheats. The spawn is always blocked; repeated attempts are banned.";
   }
   if (key === "AntiRemoteKill") {
-    return "Detects kill-player menus: bullets with impossible damage, vehicle weapons fired on foot, bullets credited to another player and hits far off a steady camera. The hit is always blocked.";
+    return "Detects kill-player menus. The hit is always blocked.";
   }
   if (key === "AntiIllegalHits") {
-    return "Blocks and bans hits a shooter cannot make: 4 kills in 3s, hits while dead, ragdolled or invisible, from another routing bucket, from over 600m, over 25 hits per second, or shots with empty hands. Servers with a raised culling radius or faster custom weapons keep it off.";
+    return "Detects hits a shooter cannot legitimately make. Hits are blocked and the shooter is banned. Servers with heavily customised weapons or networking test on staging first.";
   }
   if (key === "AntiAimlessHits") {
-    return "Blocks and bans hits without aiming: not aiming, behind the shooter's back, the camera pointing at sky or ground, or 17 of 20 hits at range to the head. Aim-assist lock-on and hip fire are not verified yet; test on staging.";
+    return "Detects aim-assist and silent-aim style hits. Hits are blocked and the shooter is banned. Test on staging first.";
   }
   if (key === "AntiWallHits") {
-    return "Reports bullet hits on players when the map blocks every line of sight from the shooter's head and gun. Thin walls some bullets pass can trip it; test on staging.";
+    return "Detects shooting through walls. Test on staging first.";
   }
   if (key === "AntiMonitorInjection") {
-    return "Detects vehicles, peds and objects created by the txAdmin monitor resource, where cheat menus inject their code, and events such as revives triggered from there. txAdmin itself spawns server-side.";
+    return "Detects cheat menus injecting content through txAdmin.";
   }
   if (key === "AntiCodeInjection") {
-    return "Detects spawn, explosion, bullet, weapon, teleport, model, heal, entity-control and godmode natives called by code injected into an instrumented resource instead of by its own files. Resources that load their own code under unusual names can trip it; test on staging.";
+    return "Detects cheat menus running code inside your server's resources. Test on staging first.";
   }
   if (key === "AntiTxAdminSpoof") {
-    return "Detects txAdmin noclip, godmode, heal, teleport and vehicle fix that a cheat menu triggers itself instead of txAdmin sending them after its permission check.";
+    return "Detects cheat menus that fake txAdmin actions.";
   }
   if (key === "AntiChangeOutfit") {
-    return "Restores a player's clothing and bans them when it changes without any instrumented resource asking for it (a menu's \"change outfit\"). It judges only while every resource with client code is integrated by the installer; a C# or ignored resource pauses it. Not yet measured on a live server: a clothing script the installer cannot see would be banned, so test it first. Put staff who use an outfit menu in a bypass group.";
+    return "Detects cheat menus that change a player's outfit. Test on staging first and put staff who use an outfit menu in a bypass group.";
   }
   if (key === "AntiStateBagCrash") {
-    return "Detects oversized replicated state bags a player writes to crash nearby players (progress props, attach objects, emote particles). The value is cleared before the ban.";
+    return "Detects a crash method used by cheaters.";
   }
   if (key === "AntiRemoteVehicleControl") {
-    return "Detects \"ram player\": an empty vehicle controlled by a player far away, driven at someone else. The vehicle is deleted at once; the second one bans.";
+    return "Detects \"ram player\" menus that drive vehicles into other players.";
   }
   if (key === "AntiVehicleTelekinesis") {
-    return "Detects menus that grab existing cars and throw, drag or pull them (Hulk, Physics Gun, Black Hole): an empty car launched faster than physics allows, or moved without any velocity. The car is put back where it was parked and the player banned on the first one; crashes and explosions are excluded.";
+    return "Detects menus that throw or drag other players' vehicles (Hulk, Physics Gun, Black Hole). The vehicle is put back and the player is banned.";
   }
   if (key === "AntiVehicleHijack") {
-    return "Detects menus that steal or delete another player's car: a warp from foot into someone else's car, holding control of a car another player drives or an empty one far away next to them, and removing a car another player just sat in from far away. Friends sharing a car and scripts that seat players into other players' cars are not verified yet; test on staging.";
+    return "Detects menus that steal or delete other players' vehicles. Test on staging first.";
   }
   if (key === "RestoreHijackedVehicles") {
-    return "Needs Anti Vehicle Hijack. Recreates a hijacked car that was deleted, with its model, position, plate and colours, and puts its last driver back in. Tuning and damage are lost.";
+    return "Needs Anti Vehicle Hijack. Recreates a stolen vehicle that was deleted. Tuning and damage are lost.";
   }
   if (key === "AntiPedClipping") {
-    return "Detects a player who puts their ped inside another player's so the other one is thrown away (bugging into a player): the thrown player leaves their spot faster than anyone runs and ragdolls while the clipper stands in it. The second one within a minute bans, and the thrown players are put back. Carry, cuff and drag scripts, spawn points, respawns and elevators are excluded.";
+    return "Detects players who bug into other players to throw them. Thrown players are put back. Test on staging first.";
   }
   if (key === "AntiTaskSpam") {
-    return "Detects menus that start and stop an animation many times a second to lag nearby players (\"Lag Players\"): sixteen task changes within ten seconds ban.";
+    return "Detects menus that lag nearby players with rapid animation spam (\"Lag Players\").";
   }
   if (key === "AntiSelfRevive") {
-    return "Detects a dead player coming back to life with no revive from a script, txAdmin or the server (menu \"Revive\"). Only judges once this server has shown a script revive in the last 7 days, so an escrowed ambulance script is never judged.";
+    return "Detects revive menus.";
   }
   if (key === "AntiRemoteDetonation") {
-    return "Detects grenades, sticky bombs, molotovs and mines exploding next to a player, set off by someone far away who never threw one there. A sticky bomb stuck to a car that then drove off can trip it.";
+    return "Detects explosives set off remotely next to other players.";
   }
   if (key === "AntiFrameworkSpawnAbuse") {
-    return "Detects abuse of the ESX and QBCore vehicle spawn callbacks to drop vehicles on other players from far away.";
+    return "Detects abuse of the ESX and QBCore vehicle spawn callbacks to drop vehicles on other players.";
   }
   if (key === "AntiBlinkTeleport") {
-    return "Detects teleporting to another player and straight back within seconds (kick from vehicle, launch player, steal vehicle). Resources that teleport in and out quickly must be instrumented; two round trips in two minutes ban.";
+    return "Detects menus that teleport to another player and straight back (kick from vehicle, launch player, steal vehicle). Test on staging first.";
   }
   if (key === "AntiReplicatedFastRun") {
-    return "Detects running faster than 11.5 m/s on foot for four seconds (fast run, move-rate menus), or faster than 9.5 m/s when no instrumented script set a sprint multiplier. Escrowed drug scripts can trip the lower band. Falling, ragdolls and standing on moving vehicles are excluded.";
+    return "Detects fast-run and move-rate menus. Scripts that boost player speed can trip it; test on staging first.";
   }
   if (key === "AntiReplicatedInvisible") {
-    return "Detects players who move on foot, or ride another player, while invisible for five seconds. Put staff who use a noclip or txAdmin tools in a bypass group.";
+    return "Detects invisibility cheats. Put staff who use noclip or txAdmin tools in a bypass group.";
   }
   if (key === "AntiAttachToPlayer") {
-    return "Detects props, peds and vehicles a player spawns and attaches to another player (cages, objects on the head, cars on players). The entities are deleted; a vehicle or a second entity bans.";
+    return "Detects menus that attach props, peds or vehicles to other players. The entities are deleted.";
   }
   if (key === "AntiExecutorApi") {
-    return "Detects the Macho executor's API (MachoHookNative, MachoInjectResource and so on) in the Wails runtime, in an instrumented resource or in injected code. No legitimate script defines these names.";
+    return "Detects cheat executors.";
   }
   if (key === "AntiThreadInjection") {
-    return "Detects a thread started by code injected into an instrumented resource, before the payload does anything. Resources that load their own code under unusual names can trip it; test on staging.";
+    return "Detects cheat menus starting their own code inside your resources. Test on staging first.";
   }
   if (key === "AntiNativeHookSpoof") {
-    return "Detects executor hooks that lie to every script at once: speed that reads zero while the player moves, or a player missing the fists every ped always has. Menus install these the moment they load.";
+    return "Detects cheat menus that fake game values for every script.";
   }
   if (key === "AntiEventBlock") {
-    return "Detects menus that switch off game event delivery (gameEventTriggered) before a silent kill: Wails sends itself a probe every 10-20 seconds, three lost in a row report.";
+    return "Detects menus that switch off game events to hide their actions.";
   }
   if (key === "AntiWeaponSpoof") {
-    return "Detects menus that make the anticheat see empty hands: the player reports no weapon while the server sees one held for six seconds.";
+    return "Detects menus that hide held weapons from the anticheat.";
   }
   if (key === "AntiRemoteExplosions") {
-    return "Detects explosions set off next to players from far away.";
+    return "Detects explosions set off remotely next to players.";
   }
   if (key === "AntiReplicatedVehicleGodmode") {
-    return "Detects vehicles that take hits without damage.";
+    return "Detects vehicles that take no damage.";
   }
   if (key === "AntiSkipStateSpoof") {
     return "Detects a faked cutscene or spectate mode.";
@@ -608,19 +611,19 @@ function optionDescription(key: string) {
     return "Detects players controlling someone else's vehicle.";
   }
   if (key === "AntiBurnPlayer") {
-    return "Bans a player who repeatedly ignites another player's ped with a fire event without owning it.";
+    return "Detects menus that set other players on fire.";
   }
   if (key === "AntiNetEventAbuse") {
-    return "Blocks net events only cheats send.";
+    return "Blocks engine events only cheats send.";
   }
   if (key === "SpawnVehicleAI" || key === "SpawnPedAI") {
-    return "Cancels released (population type 5) entities that carry a menu-spawn signature. Prevention only: the evidence is replicated engine state, so this path never issues a permanent ban.";
+    return "Blocks vehicles and peds created by spawn menus. Prevention only: this never issues a permanent ban.";
   }
   if (key === "AntiThrowVehicles") {
-    return "Bans a player whose empty, attributed vehicle accelerates impossibly over four samples, or is created already travelling at an impossible speed.";
+    return "Detects menus that throw vehicles at other players.";
   }
   if (key === "VehicleBlacklist") {
-    return "Rejects blacklisted vehicle models, including a vehicle that is released immediately after creation to step around the check.";
+    return "Rejects blacklisted vehicle models.";
   }
   if (key === "DevMode") {
     return "Prints the resource's full diagnostic output to the server console and forwards it to the staff log stream. Leave off for normal operation.";
@@ -629,31 +632,25 @@ function optionDescription(key: string) {
     return "Lets the resource pull and activate a newer signed release at boot, restarting itself once. Off keeps the deployed build until it is replaced by hand.";
   }
   if (key === "AutoClientLoader") {
-    return "Loads compatible Lua client scripts through Wails after protected client initialization.";
+    return "Loads compatible Lua client scripts through Wails.";
   }
   if (key === "WailsConnectionLogs") {
-    return "Shows the Wails connection notification at the top of the player's screen when joining. Enabled by default. Turning it off only hides this NUI message; protection and connection logs are unchanged. Requires Wails 0.2.49 or newer.";
+    return "Shows the Wails connection notification at the top of the player's screen when joining. Enabled by default. Turning it off only hides this message; protection and connection logs are unchanged. Requires Wails 0.2.49 or newer.";
   }
   if (key === "BanHologram") {
-    return "Shows a floating Wails logo and \"banned by our anticheat\" text over a banned player to everyone within 60 m. Enabled by default. Turning it off only hides this effect; bans are unchanged. Requires Wails 0.4.26 or newer.";
+    return "Shows a floating Wails logo and \"banned by our anticheat\" text over a banned player to everyone nearby. Enabled by default. Turning it off only hides this effect; bans are unchanged. Requires Wails 0.4.26 or newer.";
   }
   if (key === "AntiFreeCam") {
-    return "Detects detached or contradictory camera views, a camera that flies with the movement keys while the player stands still, and a camera that faces away from the player. The pencil lets you exempt exact resource:camera-type pairs while their registered camera is rendering. Requires the Wails Lua/JS integration in that resource; other detections remain active.";
+    return "Detects free-camera cheats. The pencil lets you exempt trusted resource cameras. Requires the Wails Lua/JS integration in that resource.";
   }
-  if (key === "AntiInternalCheatV1") {
-    return "Detects cheat overlays and internal cheat menus (mouse clicks).";
-  }
-  if (key === "AntiInternalCheatV3") {
-    return "Detects cheat overlays and internal cheat menus (mouse movement).";
-  }
-  if (key === "AntiInternalCheatV4") {
-    return "Detects cheat overlays and internal cheat menus that block mouse input.";
+  if (key === "AntiInternalCheatV1" || key === "AntiInternalCheatV3" || key === "AntiInternalCheatV4") {
+    return "Detects cheat overlays and internal cheat menus.";
   }
   if (key === "AntiPlayerCrasher") {
     return "Detects major player-crashing methods used by cheaters.";
   }
   if (key === "AntiSoloSession") {
-    return "Detects players entering tutorial sessions without a server-authorized exception.";
+    return "Detects players entering solo sessions without permission.";
   }
   if (key.endsWith("WindowMs")) return "Rolling observation window in milliseconds.";
   if (key.endsWith("LimitIn5Seconds")) return "Maximum allowed actions inside the configured window.";
@@ -838,7 +835,7 @@ function ListOptionEditor({
             onChange={(event) => setNewItem(event.target.value)}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
-            placeholder={cameraNames ? "resource:CAMERA_TYPE" : textureNames ? "Exact texture name, e.g. commonmenu" : "Add a model name or hash, or paste a comma/newline separated list..."}
+            placeholder={cameraNames ? "resource:CAMERA_TYPE" : textureNames ? "Exact name" : "Add a model name or hash, or paste a comma/newline separated list..."}
             className="flex-1"
           />
           <Button type="button" variant="outline" size="sm" onClick={() => addItems([newItem])}>Add</Button>
@@ -1133,7 +1130,7 @@ export default function ConfigurationPage() {
                   <PopoverTitle>{detectionLabel(item)} settings</PopoverTitle>
                   {item === "Teleport" ? <>
                   <PopoverDescription>
-                    Confirmed detections within 8 seconds. Requires Wails 0.2.47 or newer.
+                    Number of confirmed detections before a ban. Requires Wails 0.2.47 or newer.
                   </PopoverDescription>
                   <Label htmlFor="teleport-detection-threshold">Detections before ban</Label>
                   <Select
@@ -1168,7 +1165,7 @@ export default function ConfigurationPage() {
                     <PopoverDescription>{optionDescription(item)}</PopoverDescription>
                     <ListOptionEditor
                       id="lua-menu-whitelist"
-                      label="Whitelisted texture names"
+                      label="Whitelisted names"
                       description="Exact names only, case-insensitive. No partial matches or wildcards."
                       values={legacyPolicy.LuaMenuWhitelist}
                       numberList={false}
@@ -1178,18 +1175,18 @@ export default function ConfigurationPage() {
                     <p className="text-xs text-muted-foreground">Requires Wails 0.2.48 or newer.</p>
                   </> : <>
                     <PopoverDescription>{optionDescription(item)}</PopoverDescription>
-                    <Label htmlFor="vehicle-speed-tolerance">Extra speed above model maximum (km/h)</Label>
+                    <Label htmlFor="vehicle-speed-tolerance">Extra speed margin (km/h)</Label>
                     <Input
                       id="vehicle-speed-tolerance"
                       type="number"
                       min={0}
                       max={500}
                       step={1}
-                      placeholder="Default: model maximum + 50%"
+                      placeholder="Default margin"
                       value={legacyPolicy.VehicleSpeedToleranceKmh === -1 ? "" : legacyPolicy.VehicleSpeedToleranceKmh}
                       onChange={(event) => setLegacyPolicyValue("VehicleSpeedToleranceKmh", event.target.value)}
                     />
-                    <p className="text-xs text-muted-foreground">0–500 extra km/h. Leave empty to keep the original 50% margin. Requires Wails 0.2.48 or newer.</p>
+                    <p className="text-xs text-muted-foreground">0–500 extra km/h. Leave empty to use the default margin. Requires Wails 0.2.48 or newer.</p>
                   </>}
                   <p className="border-t border-border pt-3 text-xs text-muted-foreground">Use Save changes to apply.</p>
                 </PopoverContent>
