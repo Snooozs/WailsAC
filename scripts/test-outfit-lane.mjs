@@ -63,7 +63,8 @@ const protectedList = client.slice(
   client.indexOf("\n}", client.indexOf("local PROTECTED_DYNAMIC_FUNCTION_NAMES = {")),
 );
 for (const name of ["GetPedDrawableVariation", "GetPedTextureVariation", "GetPedPaletteVariation", "GetPedPropIndex",
-  "GetPedPropTextureIndex", "SetPedComponentVariation", "SetPedPropIndex", "ClearPedProp"]) {
+  "GetPedPropTextureIndex", "SetPedComponentVariation", "SetPedPropIndex", "ClearPedProp",
+  "IsPedWearingHelmet", "IsPedTakingOffHelmet", "IsPedGettingIntoAVehicle", "IsPedInAnyVehicle"]) {
   assert.ok(protectedList.includes(`'${name}'`), `${name} must be in PROTECTED_DYNAMIC_FUNCTION_NAMES`);
 }
 // The lane never reports and never bans.
@@ -77,6 +78,18 @@ assert.match(worker, /OUTFIT\.restore\(ped, components, props\)[\s\S]*trustedBan
 assert.doesNotMatch(worker, /trustedBanPlayer\('NoClip'|reportTamper|secureSend|confirm\(/, "AntiChangeOutfit must not borrow another report type or its own transport");
 assert.match(fs.readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8"), /AntiChangeOutfit = \{ appearance = true \}/, "a server appearance grant excuses the report");
 assert.match(worker, /Trusted\.UninstrumentedClientCode\(now\) == true/, "an uninstrumented client resource pauses the lane");
+// The game's own helmet: entering a vehicle (IsPedInAnyVehicle(false) is not true yet), wearing it and
+// taking it off all open the prop-0 exemption window; each read feeds the same window as being in a vehicle.
+const transition = worker.slice(worker.indexOf("local helmetTransition"), worker.indexOf("local skip = not present"));
+for (const native of [
+  "IsPedInAnyVehicle', false, ped, true", "IsPedGettingIntoAVehicle", "IsPedWearingHelmet", "IsPedTakingOffHelmet",
+]) {
+  assert.ok(transition.includes(`legacyNcNative('${native}`), `${native}: opens the helmet exemption`);
+}
+assert.match(transition, /inVehicle == true/, "being in a vehicle still opens the exemption");
+assert.match(worker, /if helmetTransition then OUTFIT\.lastInVehicleAt = now end/, "a transition renews the settle window");
+assert.match(worker, /helmetExempt = helmetTransition == true or \(OUTFIT\.lastInVehicleAt ~= nil/, "the exemption follows the transition and its settle window");
+assert.doesNotMatch(transition, /GetPedPropIndex|GetPedDrawableVariation/, "the helmet gate must not read the worn outfit");
 assert.match(block, /if sig == nil or ctx\.skip or OUTFIT\.ped ~= ped or OUTFIT\.model ~= model/);
 
 // ---- Rollout: a new detection starts disabled and is version-gated ----

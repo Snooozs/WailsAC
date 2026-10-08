@@ -837,6 +837,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetSeatPedIsTryingToEnter',
     'GetPedDrawableVariation', 'GetPedTextureVariation', 'GetPedPaletteVariation', 'GetPedPropIndex',
     'GetPedPropTextureIndex', 'SetPedComponentVariation', 'SetPedPropIndex', 'ClearPedProp',
+    'IsPedWearingHelmet', 'IsPedTakingOffHelmet',
     'NetworkGetNetworkIdFromEntity', 'GetNetworkTime', 'SetEntityCoords',
     'GetControlNormal', 'GetTimeSinceLastInput', 'GetNuiCursorPosition', 'GetActiveScreenResolution',
     'SetCursorLocation', 'IsNuiFocused', 'IsHudComponentActive', 'IsDisabledControlPressed',
@@ -20170,8 +20171,9 @@ end, 'noClipV1V15')
     -- sample, and a script that keeps re-applying its own outfit would fight it forever: after
     -- maxRestores in restoreWindowMs the lane parks itself for suspendMs.
     --   * Component 5 (bags, parachute) is ignored: the game changes it by itself.
-    --   * Prop 0 (hat, helmet) is ignored in a vehicle and settleAfterVehicleMs after leaving it:
-    --     the game puts a helmet on a rider by itself.
+    --   * Prop 0 (hat, helmet) is ignored while entering/in a vehicle, while a helmet is worn or being
+    --     taken off, and settleAfterVehicleMs after the last of those: the game puts a helmet on a
+    --     rider by itself and removes it again after the ride.
     --   * The worker polls at 850-1150ms, so maxGapMs and witnessWindowMs must each exceed two polls
     --     (Falle Nr. 5): a late tick must not reset the baseline, and a witness must still be young
     --     when the next sample looks.
@@ -20513,7 +20515,16 @@ end, 'noClipV1V15')
                     local now = legacyNcNative('GetGameTimer', 0)
                     local present = ped ~= 0 and legacyNcNative('DoesEntityExist', false, ped)
                     local inVehicle = present and stateFlag(legacyNcNative('IsPedInAnyVehicle', false, ped, false))
-                    if inVehicle then OUTFIT.lastInVehicleAt = now end
+                    -- The game dresses a rider in a helmet while the ped is still entering the vehicle
+                    -- (IsPedInAnyVehicle(false) is not true yet) and takes it off after leaving it.
+                    local helmetTransition = present and (
+                        inVehicle == true
+                        or stateFlag(legacyNcNative('IsPedInAnyVehicle', false, ped, true))
+                        or stateFlag(legacyNcNative('IsPedGettingIntoAVehicle', false, ped))
+                        or stateFlag(legacyNcNative('IsPedWearingHelmet', false, ped))
+                        or stateFlag(legacyNcNative('IsPedTakingOffHelmet', false, ped))
+                    )
+                    if helmetTransition then OUTFIT.lastInVehicleAt = now end
                     local skip = not present
                         or stateFlag(legacyNcNative('IsPedDeadOrDying', false, ped, true))
                         or stateFlag(legacyNcNative('IsCutscenePlaying', false))
@@ -20522,7 +20533,7 @@ end, 'noClipV1V15')
                     local verdict, components, props = OUTFIT.step(now, ped, legacyNcNative('GetEntityModel', 0, ped), {
                         skip = skip,
                         sig = not skip and OUTFIT.read(ped) or nil,
-                        helmetExempt = inVehicle == true or (OUTFIT.lastInVehicleAt ~= nil
+                        helmetExempt = helmetTransition == true or (OUTFIT.lastInVehicleAt ~= nil
                             and (now - OUTFIT.lastInVehicleAt) % 4294967296 < OUTFIT.settleAfterVehicleMs),
                         explained = (witnessAt ~= nil and (now - witnessAt) % 4294967296 < OUTFIT.witnessWindowMs)
                             or Trusted.UninstrumentedClientCode(now) == true,
