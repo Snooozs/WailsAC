@@ -36,6 +36,13 @@ const releasedVehicleBan = between("    local function banUnattributedReleasedVe
 const warpBlock = between("                                -- Warp into a vehicle.", "                                if current then\n", "vehicle warp lane");
 const explosionBlock = between("        -- An explosion of a type with no legitimate remote cause", "        if spawnExplosionActive", "explosion lane");
 const remoteKillJudge = between("    function serverLaneState.judgeRemoteKill(", "    AddEventHandler('weaponDamageEvent'", "remote kill judge");
+const vehicleHitBlock = between("        -- DevMode: every bullet-type hit on a vehicle", "        local lane = serverLaneState\n        local hitExists", "vehicle hit call site");
+const vehicleExplosionLog = between("        -- DevMode: observation only, to line an explosion up", "        if tonumber(data.damageScale or 0) <= 0", "vehicle explosion dev log");
+// The two DevMode lines are observation, never a verdict: no cancel, no ban, no early return.
+assert.doesNotMatch(vehicleHitBlock.split("if vehicleExplodeActive")[0], /CancelEvent|ban\(|return/);
+assert.doesNotMatch(vehicleExplosionLog, /CancelEvent|ban\(|return/);
+// The lane counts toward the per-sender damage aggregate guard like every other damage lane.
+assert.match(server, /local senderDamageAggregateCounted = antiKillActive[\s\S]{0,260}or vehicleExplodeActive/);
 const remoteSpawnJudge = between("    function serverLaneState.judgeRemoteSpawn(", "    -- Sampled once per movement tick.", "remote spawn judge");
 const detonationBlock = between("    function serverLaneState.recordProjectileLaunch(sender)", "    AddEventHandler('explosionEvent'", "detonation and framework lanes");
 const ramScan = between("    function serverLaneState.scanRemoteVehicleControl(now)", "    CreateThread(function()\n        while true do\n            Wait(1000)\n            local scanOk", "ram scan");
@@ -1620,6 +1627,124 @@ check('switch off never judges', cancelled + #bans, 0)
 killWorld()
 for _ = 1, 4 do shot({ weaponDamage = 999999, hitGlobalId = 1001 }) end
 check('hitting yourself is never judged', cancelled + #bans, 0)
+
+-- ---- AntiVehicleExplode (a bullet at a vehicle: cancel the first, ban the second) ----
+local function vehicleLane(sender, data)
+    sender = validPlayer(sender)
+    local weaponType = tonumber(data.weaponType) or 0
+    local damage = tonumber(data.weaponDamage) or 0
+    local flags = tonumber(data.damageFlags) or 0
+    local parentGlobalId = tonumber(data.parentGlobalId) or -1
+    local damageType = tonumber(data.damageType) or 0
+    local fists = weaponType == 2725352035
+    local vehicleExplodeActive = activeFor(sender, 'AntiVehicleExplode')
+    local senderPed = GetPlayerPed(sender)
+    local hitEntity = type(data.hitGlobalId) == 'number' and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
+${vehicleHitBlock}
+end
+local function vehicleWorld()
+    reset()
+    timers = {}
+    trustedMovement = {}
+    enabledSet.AntiVehicleExplode = true
+    player(1, 101, { type = 1, netId = 1001, pos = vec(0, 0, 0), weapon = PISTOL })
+    player(2, 102, { type = 1, netId = 1002, pos = vec(40, 0, 0), vehicle = 900 })
+    entities[900] = { type = 2, netId = 9000, pos = vec(30, 0, 0), owner = 2, driver = 102 }
+end
+local function vehicleShot(fields)
+    local data = { weaponType = PISTOL, damageType = 3, weaponDamage = 26, hitGlobalId = 9000, parentGlobalId = 1001 }
+    for key, value in pairs(fields or {}) do data[key] = value end
+    vehicleLane(1, data)
+end
+vehicleWorld()
+for _ = 1, 5 do vehicleShot() end
+check('an ordinary pistol hit on a vehicle is never judged', cancelled + #bans, 0)
+vehicleShot({ weaponDamage = 999999 })
+check('999999 damage on a vehicle cancels the hit', cancelled, 1)
+check('the first vehicle hit never bans', #bans, 0)
+vehicleShot({ weaponDamage = 82495 })
+check('the second vehicle hit bans', #bans, 1)
+check('the vehicle ban hits the shooter', bans[1] and bans[1].src, 1)
+check('the vehicle ban type', bans[1] and bans[1].detection, 'AntiVehicleExplode')
+check('the second vehicle hit is cancelled too', cancelled, 2)
+
+vehicleWorld()
+vehicleShot({ weaponType = SUBCAR })
+check('a vehicle weapon on foot cancels at a vehicle', cancelled, 1)
+check('a vehicle weapon on foot does not ban the first time', #bans, 0)
+vehicleShot({ weaponType = SUBCAR })
+check('a vehicle weapon on foot bans on the second', #bans, 1)
+
+vehicleWorld()
+entities[101].vehicle = 999
+entities[999] = { type = 2, netId = 9999, pos = vec(0, 0, 0), owner = 1, driver = 101 }
+for _ = 1, 4 do vehicleShot({ weaponType = SUBCAR }) end
+check('a vehicle weapon from a vehicle is never judged', cancelled + #bans, 0)
+
+vehicleWorld()
+trustedMovement[1] = { status = 'IN_VEHICLE' }
+for _ = 1, 4 do vehicleShot({ weaponType = SUBCAR }) end
+check('a shooter the last sample saw in a vehicle is not judged', cancelled + #bans, 0)
+
+vehicleWorld()
+entities[900].driver = 101
+entities[101].vehicle = 900
+for _ = 1, 4 do vehicleShot({ weaponType = SUBCAR }) end
+check('a gun hit on the shooters own vehicle is never judged', cancelled + #bans, 0)
+vehicleShot({ weaponDamage = 999999 })
+check('a damage override is cancelled even on the own vehicle', cancelled, 1)
+vehicleWorld()
+entities[900].driver = 101
+entities[101].vehicle = 900
+for _ = 1, 4 do vehicleShot({ parentGlobalId = 1002 }) end
+check('framing from inside the hit vehicle is never judged', cancelled + #bans, 0)
+
+vehicleWorld()
+for _ = 1, 2 do vehicleShot({ parentGlobalId = 1002 }) end
+check('framing at a vehicle cancels', cancelled, 2)
+check('framing at a vehicle bans on the second', #bans, 1)
+
+vehicleWorld()
+entities[900].pos = vec(400, 0, 0)
+for _ = 1, 12 do vehicleShot() end
+check('a pistol hit beyond its reach cancels', cancelled, 12)
+check('beyond-reach never bans however often it repeats', #bans, 0)
+vehicleWorld()
+entities[900].pos = vec(400, 0, 0)
+entities[101].weapon = SNIPER
+for _ = 1, 4 do vehicleShot({ weaponType = SNIPER }) end
+check('a sniper at 400m is never judged for reach', cancelled + #bans, 0)
+
+vehicleWorld()
+vehicleShot({ weaponDamage = 999999 })
+clock = clock + 31000
+vehicleShot({ weaponDamage = 999999 })
+check('two override hits more than 30s apart do not ban', #bans, 0)
+check('both are cancelled', cancelled, 2)
+
+vehicleWorld()
+for _ = 1, 4 do vehicleShot({ damageType = 1, weaponDamage = 999999 }) end
+check('a non-bullet hit is not this lane', cancelled + #bans, 0)
+vehicleWorld()
+for _ = 1, 4 do vehicleShot({ weaponType = 2725352035, weaponDamage = 999999 }) end
+check('an unarmed hit is not this lane', cancelled + #bans, 0)
+vehicleWorld()
+for _ = 1, 4 do vehicleShot({ weaponDamage = 999999, hitGlobalId = 1002 }) end
+check('a hit on a player is not this lane', cancelled + #bans, 0)
+
+vehicleWorld()
+grants.weapon = true
+for _ = 1, 4 do vehicleShot({ weaponDamage = 999999 }) end
+check('a server weapon grant exempts a vehicle hit', cancelled + #bans, 0)
+vehicleWorld()
+enabledSet.AntiVehicleExplode = false
+for _ = 1, 4 do vehicleShot({ weaponDamage = 999999 }) end
+check('switch off never judges a vehicle hit', cancelled + #bans, 0)
+vehicleWorld()
+bypass.AntiVehicleExplode = true
+for _ = 1, 4 do vehicleShot({ weaponDamage = 999999 }) end
+check('a bypass group never gets judged for a vehicle hit', cancelled + #bans, 0)
+grants.weapon = nil
 
 -- ---- AntiIllegalHits / AntiAimlessHits (gun hit the shooter's replicated state cannot explain) ----
 do

@@ -304,7 +304,10 @@ assert.ok(
 assert.match(client, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
 assert.doesNotMatch(client, /currentNoClipStrike\('V15'/);
 const noClipWorkers = client.slice(client.indexOf("---------------------Anti Noclip"));
-assert.doesNotMatch(noClipWorkers, /SetEntityCoords/);
+// The one allowed call is the V13/V14 flag reset (owner-authorised 2026-10-08): it puts a flagged ped back on
+// its last grounded position on flags one and two. Nothing else in the NoClip workers may move a ped.
+assert.equal(noClipWorkers.match(/SetEntityCoords/g)?.length ?? 0, 1);
+assert.match(noClipWorkers, /privatePinnedNative\('SetEntityCoords'\)\(ped, state\.safeCoords\.x, state\.safeCoords\.y, state\.safeCoords\.z, false, false, false, false\)/);
 assert.doesNotMatch(noClipWorkers, /print\("detected"\)/);
 assert.doesNotMatch(noClipWorkers, /height-speed-mismatch/);
 const magnetoOwnedStart = client.indexOf("if isPlayerOrScriptVehicle and owner == playerId and not previouslyOwned then");
@@ -1407,6 +1410,13 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
   assert.ok(
     body.includes("not distanceIsLegit"),
     "an active script camera alone must not be freecam evidence - it has to be away from the ped",
+  );
+  // Join window (2026-10-08, owner-authorised): this one flag is not evaluated before admission or in the
+  // first 30s after it. Both conditions must stay on this branch and nowhere else.
+  assert.match(
+    body,
+    /and trustedSessionState\.sessionAdmittedAt ~= 0\s*\n\s*and \(freecamNow - trustedSessionState\.sessionAdmittedAt\) % 4294967296 >= 30000/,
+    "the rendering-camera flag must sit out the join window (not admitted, or admitted under 30s ago)",
   );
 }
 // distanceIsLegit must stay fail-safe: an unreadable camera coordinate yields distance 0.0, which

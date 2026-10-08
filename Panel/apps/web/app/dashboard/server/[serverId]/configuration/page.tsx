@@ -188,7 +188,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     detections: [
       "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
       "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
-      "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation",
+      "AntiVehicleExplode", "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation",
       "AntiFrameworkSpawnAbuse", "AntiBlinkTeleport", "AntiReplicatedFastRun",
       "AntiReplicatedInvisible", "AntiAttachToPlayer",
     ],
@@ -429,6 +429,7 @@ const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   AntiReplicatedFreeCam: "Anti Freecam (Server)",
   AntiLongRangeHits: "Anti Long-Range Hits",
   AntiIllegalHits: "Anti Illegal Hits",
+  AntiVehicleExplode: "Anti Vehicle Explode",
   AntiAimlessHits: "Anti Aimless Hits",
   AntiWallHits: "Anti Wall Hits",
   AntiVehicleHijack: "Anti Vehicle Hijack",
@@ -508,6 +509,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiRemoteKill") {
     return "Detects kill-player menus. The hit is always blocked.";
+  }
+  if (key === "AntiVehicleExplode") {
+    return "Detects menus that blow up other players' vehicles. The hit is blocked; a repeat is banned. Test on staging first.";
   }
   if (key === "AntiIllegalHits") {
     return "Detects hits a shooter cannot legitimately make. Hits are blocked and the shooter is banned. Servers with heavily customised weapons or networking test on staging first.";

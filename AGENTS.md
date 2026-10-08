@@ -1497,6 +1497,13 @@ deployed/getestet.
   Kamera-Ursprung: Code innerhalb einer freigegebenen Resource kann die Zuordnung deklarieren.
   Deshalb nur eigene vertrauenswürdige Resources eintragen. Alte Installer bzw. nicht instrumentierte
   Kameras erhalten keine Ausnahme; nach dem Resource-Release die Integration aktualisieren.
+- **Join-Fenster für `freecam-rendering-camera` (Stand 2026-10-08, Owner-Freigabe nach Regel Nr. 2; nie auf
+  einem FXServer gelaufen).** Der Flag „Unexpected rendering camera remained active without a resource camera
+  grant“ wird im Zeitraum vor der Zulassung und in den ersten 30 s nach `sessionAdmittedAt` nicht ausgewertet.
+  Kamera-Scripts aus dem Join-Ablauf laufen nach der Zulassung noch eine Weile weiter und haben keine Freigabe.
+  Alle anderen AntiFreeCam-Zweige bleiben unverändert. **Offen:** Eine Kamera, die länger als 30 s nach der
+  Zulassung aktiv bleibt (etwa eine Charakterauswahl), löst den Flag weiterhin aus; der Fallback von
+  `trustedIsEnabledBody` (5 min ohne Zulassung) bleibt ebenfalls bestehen.
 - `WailsConnectionLogs` steht unter System settings und ist auch bei fehlendem gespeicherten
   Wert eingeschaltet. `false` versteckt ausschließlich den oberen NUI-Join-Hinweis über die
   kosmetische `session_gate`-Phase `hidden`; Admission, Schutz und echte Logs bleiben unverändert.
@@ -2971,6 +2978,24 @@ deployed/getestet.
   `StartExpensiveSynchronousShapeTestLosProbe`/`GetShapeTestResult` sind dafür wieder gepinnt; der
   V16-Pin in `test-noclip-and-telemetry.mjs` verbietet nur noch `StartShapeTestCapsule`. Tests:
   `test-server-lanes.mjs` (echte Lua-VM), `test-legacy-detection-coverage.mjs`.
+- **`AntiVehicleExplode` (Stand 2026-10-08, von Claude; nach Regel Nr. 2 autorisiert, Schalter aus und in der
+  Beta-Liste; nie auf einem FXServer oder Client gelaufen, Checkliste in TODO.md).** Ein Cheat, der Fahrzeuge
+  explodieren lässt (vermutet: eine sehr schnell erzeugte Kugel mit Schadens-Override auf das Auto), blieb
+  unentdeckt, weil kein Server-Lane ein Fahrzeug als Ziel einer Kugel beurteilte; `AntiRemoteKill`, die
+  Magic-Bullet-Lane und `AntiLongRangeHits` laufen nur bei Spielern als Ziel. Gebaut ist
+  `serverLaneState.judgeVehicleHit` im `weaponDamageEvent`, mit denselben Signaturen wie `judgeRemoteKill`:
+  Schaden ab `killOverrideDamage` (1000), Fahrzeugwaffe zu Fuß, Framing über `parentGlobalId`. Jede Signatur
+  cancelt den Treffer, **der erste Treffer bleibt Cancel, der zweite in 30 s bannt** (Owner-Vorgabe). Ein
+  Handgewehr-Treffer jenseits der Waffenreichweite (dieselbe Formel wie `AntiLongRangeHits`) cancelt nur und
+  bannt nie. Ausgenommen: Server-`weapon`-Grant, Bypass-Gruppe, und das eigene Fahrzeug des Schützen (nur der
+  Damage-Override gilt dort weiter). Dazu zwei **reine DevMode-Logzeilen ohne Eingriff**: jeder Fahrzeug-Treffer
+  mit Rohpayload (`hit vehicle owner=… weapon=… damage=… override=… flags=… parent=…`) und jede Explosion (Typ,
+  Waffe, Abstand zum Sender). Explosionen werden bewusst nicht beurteilt: das explodierende Auto meldet der
+  Owner-Client, oft das Opfer, und legitime Unfälle/Feuer sehen gleich aus. Die Schwellen sind vom
+  Spieler-Lane übernommen, nicht an einem echten Fall gemessen; ob der Cheat überhaupt ein
+  `weaponDamageEvent` mit `hitGlobalId` auf das Fahrzeug erzeugt, ist ungeprüft. Neuer Schalter in
+  `CONFIGURATION_KEYS_SINCE_WIDE_POLICY`. Tests: `test-server-lanes.mjs` (echte Lua-VM, drei Mutationen
+  geprüft), Katalog-Pin in `test-wails-security.mjs` (141).
 - **`AntiVehicleHijack` / `RestoreHijackedVehicles` (Stand 2026-09-28, von Claude; nach Regel Nr. 2
   autorisiert, zwei neue Schalter, beide aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).**
   Menüs warpen in ein fremdes Auto, holen sich so die Kontrolle (normales RequestControl blockt
@@ -3296,8 +3321,8 @@ deployed/getestet.
   Detection-Policy.
 - **Die client-seitige NoClip-Lane (`noClipV1V15`) urteilt nur im eingeschwungenen Zustand.** Die
   Varianten bannen bewusst auf einem einzigen Sample ohne Strike-Serie (2026-08-10 entschieden und in
-  `test-wails-security.mjs`/`test-legacy-detection-coverage.mjs` festgepinnt; Ausnahmen V6/V10 siehe
-  unten) — haltbar nur, solange der Ped nicht durch eine Übergangsphase läuft. Spawn, Respawn,
+  `test-wails-security.mjs`/`test-legacy-detection-coverage.mjs` festgepinnt; Ausnahmen V6/V10 und V13/V14
+  siehe unten) — haltbar nur, solange der Ped nicht durch eine Übergangsphase läuft. Spawn, Respawn,
   Character-Switch, Fahrzeugausstieg und ein framework-eingefrorener Ped erzeugen exakt die
   Task-/Flag-Kombinationen, die hier als Signatur gelten (landender Ped = `IsPedFalling` +
   `IsPedRunningRagdollTask` + `not IsPedRagdoll`; eingefrorener Spawn-Ped = `IsPedFalling` mit Velocity 0).
@@ -3341,8 +3366,19 @@ deployed/getestet.
   Ungleichung, nicht den Wert. **Ausdrücklich ausgenommen** sind `displacement-mismatch`,
   `universal-height` und `universal-envelope`: sie gaten auf einen inneren Zähler bzw. eine akkumulierte
   Zeitspanne, ein kurzes Fenster würde deren Serie mitten in der Bestätigung abschneiden.
+- **V13/V14: drei Flags, Reset bei Flag 1 und 2 (Stand 2026-10-08, Owner-Freigabe nach Regel Nr. 2;
+  nie auf einem FXServer gelaufen).** Jede Anomalie-Probe (zu Fuß, mehr als 5 m über dem Boden, nicht
+  springend/ragdoll/im Wasser) zählt als Flag im gemeinsamen `universalWarns`-Zähler (30-s-Fenster).
+  Flag 1 und 2 setzen den Ped per `SetEntityCoords` auf `safeCoords` (letzte geerdete Position) zurück,
+  ohne Ban. Flag 3 bannt: als V13, wenn die Probe mehr als 10 m von `safeCoords` entfernt ist, sonst als
+  V14. Vorher bannte V13 bereits auf der ersten solchen Probe. **Offen:** der Reset ist eine
+  unangekündigte Positionsänderung. Liegt sie über der Teleport-Hülle der OneSync-Lane (mindestens
+  50 m), zählt der Server sie als Teleport-Strike; zwei Strikes in 8 s bannen. Ein Spieler, dessen
+  Teleport bereits unbezeugt war, kann so durch den Reset gebannt werden. Lösung (Server-Witness für
+  Wails-eigene Resets) braucht eine eigene Freigabe, weil sie die Teleport-Lane berührt.
 - NoClip-Proben dürfen den Spielerzustand nicht verändern. Insbesondere kein `SetEntityCoords` als
-  Detection-Test. Einzelne Client-Native-Mismatches brauchen zeitliche Bestätigung; Teleport,
+  Detection-Test. Einzige Ausnahme ist der Flag-Reset von V13/V14 (siehe „V13/V14: drei Flags, Reset bei
+  Flag 1 und 2“ unten): er setzt die Position zurück und ist Durchsetzung, kein Test. Einzelne Client-Native-Mismatches brauchen zeitliche Bestätigung; Teleport,
   Speed und der replizierte NoClip-Movement-Mismatch werden bei aktivem Legacy-Rollout zusätzlich
   rein serverseitig über `readTrustedPlayerState()` korreliert.
 

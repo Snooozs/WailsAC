@@ -16627,10 +16627,15 @@ end)
                         -- one. Require the camera to be somewhere the ped is not; distanceFromCam
                         -- falls back to 0.0 when the camera coordinate cannot be read, so a
                         -- failed read counts as legitimate rather than as evidence.
+                        -- Join window (owner-authorised 2026-10-08 after Rule 2 confirmation): camera scripts from the
+                        -- join flow stay active for a while after admission. For 30s after admission, and before it,
+                        -- this one flag is not evaluated. Every other freecam branch stays live.
                         elseif common and renderingCam ~= -1
                             and not distanceIsLegit
                             and not native('IsCinematicCamRendering', true)
                             and not native('IsCinematicIdleCamRendering', true)
+                            and trustedSessionState.sessionAdmittedAt ~= 0
+                            and (freecamNow - trustedSessionState.sessionAdmittedAt) % 4294967296 >= 30000
                         then
                             confirm(
                                 'AntiFreeCam', 'freecam-rendering-camera', 2, 9000,
@@ -20007,15 +20012,21 @@ threadRuntime.create(function()
                     and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and (privatePinnedNative('IsPedWalking')(ped) or privatePinnedNative('IsPedRunning')(ped))
                 if universalAnomaly then
+                    -- V13 and V14 share one counter: every anomalous sample is a flag, and the third
+                    -- flag in the window bans. The label says whether the banning sample was far from
+                    -- the last grounded position. Flags one and two put the ped back on that position
+                    -- instead of banning, so a ped that was only briefly off the ground (a script
+                    -- teleport onto a roof, a ledge) is returned to where it stood.
                     state.universalWarns = state.universalWarns + 1
-                    if state.safeCoords and #(coords - state.safeCoords) > 10.0 then
-                        trustedBanPlayer('NoClip', 'Player tried to use noclip (V13)')
-                    end
                     if state.universalWarns >= 3 then
                         state.universalWarns = 0
-                        -- V14 is intentionally the one aggregate check in this V1-V15 family:
-                        -- keep its three-observation confirmation before the direct ban.
-                        trustedBanPlayer('NoClip', 'Player tried to use noclip (V14)')
+                        if state.safeCoords and #(coords - state.safeCoords) > 10.0 then
+                            trustedBanPlayer('NoClip', 'Player tried to use noclip (V13)')
+                        else
+                            trustedBanPlayer('NoClip', 'Player tried to use noclip (V14)')
+                        end
+                    elseif state.safeCoords then
+                        privatePinnedNative('SetEntityCoords')(ped, state.safeCoords.x, state.safeCoords.y, state.safeCoords.z, false, false, false, false)
                     end
                 else
                     state.safeCoords = coords

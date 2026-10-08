@@ -18356,6 +18356,13 @@ end)
         killAimStrikes = 3,
         killAimWindowMs = 20000,
         killCamera = {},
+        -- AntiVehicleExplode. The kill-player payloads (a damage override, a vehicle weapon fired on
+        -- foot, a bullet that names another player's ped) work on a vehicle as well, and nothing judged
+        -- a vehicle as the target of a bullet. Every signature cancels the hit at once so the vehicle
+        -- survives; the second hit inside the window bans (owner decision 2026-10-08: cancel the
+        -- first, ban the next). A shooter far outside the weapon's reach only ever cancels.
+        vehicleHitStrikes = 2,
+        vehicleHitWindowMs = 30000,
         -- AntiIllegalHits / AntiAimlessHits: a gun hit on another player that the shooter's own
         -- replicated state cannot explain. Every signature cancels the hit (the victim survives);
         -- the strike series decides the ban. State checks (dead, ragdoll) only count one strike
@@ -21664,6 +21671,17 @@ end)
         local remoteExplosionActive = activeFor(sender, 'AntiRemoteExplosions')
         local explosionType = tonumber(data.explosionType)
         if not explosionType then return end
+        -- DevMode: observation only, to line an explosion up against the hit-vehicle line above. A vehicle
+        -- that blows up from a hit is usually reported by its owner, who is often the victim, so this is
+        -- deliberately not a verdict.
+        if DEV then
+            local ownPed = GetPlayerPed(sender)
+            local ownDistance = (ownPed and ownPed ~= 0 and tonumber(data.posX) and tonumber(data.posY) and tonumber(data.posZ))
+                and #(GetEntityCoords(ownPed) - vector3(tonumber(data.posX), tonumber(data.posY), tonumber(data.posZ))) or -1
+            logPlayerDev(sender, ('explosion type=%d scale=%s weapon=%s at %.0fm from the sender'):format(
+                explosionType, tostring(data.damageScale), tostring(data.f164), ownDistance
+            ))
+        end
         if tonumber(data.damageScale or 0) <= 0
             or tonumber(data.f210 or 0) ~= 0
             or data.f190 == true
@@ -22172,6 +22190,90 @@ end)
         return false
     end
 
+    -- AntiVehicleExplode, judged on a bullet hit against a vehicle: the same payloads as AntiRemoteKill
+    -- aimed at a car, which then blows up under its driver. The first signature hit is cancelled
+    -- (the vehicle survives), the second inside the window bans; the distance signature never bans,
+    -- because a vehicle's replicated position drifts. Returns true when the event was cancelled.
+    function serverLaneState.judgeVehicleHit(sender, senderPed, vehicle, weaponType, damage, parentGlobalId)
+        local lane = serverLaneState
+        local payload = weaponType % 4294967296
+        if not lane.vehicleWeapons then
+            local hashes = {}
+            for _, name in ipairs(lane.vehicleWeaponNames) do hashes[GetHashKey(name) % 4294967296] = true end
+            lane.vehicleWeapons = hashes
+        end
+        if WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon') == true then return false end
+        local function strike(key, detail, cancelOnly)
+            CancelEvent()
+            if cancelOnly == true then
+                logPlayerDev(sender, ('%s against a vehicle (cancelled, no ban)'):format(detail))
+                return true
+            end
+            local confirmed, count = strikeState(
+                foreignEntityEventStrikes, sender, key, lane.vehicleHitStrikes, lane.vehicleHitWindowMs
+            )
+            logPlayerDev(sender, ('%s against a vehicle %d/%d'):format(detail, count, lane.vehicleHitStrikes))
+            if confirmed then
+                ban(sender, 'AntiVehicleExplode', ('%s against vehicles, %d times'):format(detail, count))
+            end
+            return true
+        end
+        -- 1. Damage override. No gun does 1000, whoever sits where.
+        if damage >= lane.killOverrideDamage then
+            return strike('vehicle-damage',
+                ('Bullet hit with damage %.0f (weapon %.0f)'):format(damage, payload))
+        end
+        -- The shooter's own vehicle is never the target of this lane: a passenger shooting out of the
+        -- window hits the car he sits in. Both reads are needed, GetVehiclePedIsIn reports 0 during the
+        -- enter/exit animations.
+        local vehicleOk, shooterVehicle = pcall(GetVehiclePedIsIn, senderPed, false)
+        local inside = vehicleOk and shooterVehicle == vehicle
+        if not inside then
+            for seat = -1, 8 do
+                local seatOk, seatPed = pcall(GetPedInVehicleSeat, vehicle, seat)
+                if seatOk and seatPed == senderPed then
+                    inside = true
+                    break
+                end
+            end
+        end
+        if inside then return false end
+        local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, senderPed, false)
+        local movement = trustedMovement[sender]
+        local onFoot = vehicleOk and shooterVehicle == 0 and anyOk and anyVehicle ~= true and anyVehicle ~= 1
+            and not (type(movement) == 'table' and movement.status == 'IN_VEHICLE')
+        -- 2. A vehicle weapon fired by a ped on foot.
+        if onFoot and lane.vehicleWeapons[payload] == true then
+            return strike('vehicle-weapon', ('Vehicle weapon %.0f fired on foot'):format(payload))
+        end
+        -- 3. Framing: the bullet names another player's ped as its source. Only the shooter's own
+        -- client sends the damage event for its bullets, so the source is always its own ped.
+        if parentGlobalId and parentGlobalId > 0 then
+            local parentOk, parent = pcall(NetworkGetEntityFromNetworkId, parentGlobalId)
+            if parentOk and parent and parent ~= 0 and parent ~= senderPed and DoesEntityExist(parent)
+                and GetEntityType(parent) == 1 and (IsPedAPlayer(parent) == true or IsPedAPlayer(parent) == 1)
+            then
+                return strike('vehicle-framing',
+                    ('Bullet attributed to another player\'s ped (weapon %.0f)'):format(payload))
+            end
+        end
+        -- 4. A hand gun hit on a vehicle farther away than the gun reaches. Cancel only.
+        local range = onFoot and serverLaneWeaponInfo(payload) or nil
+        if range then
+            local shooterOk, shooterCoords = pcall(GetEntityCoords, senderPed)
+            local targetOk, targetCoords = pcall(GetEntityCoords, vehicle)
+            if shooterOk and targetOk and shooterCoords and targetCoords then
+                local cap = range * lane.componentRangeModifier * lane.rangeFactor + lane.rangeSlack
+                local distance = #(shooterCoords - targetCoords)
+                if distance > cap then
+                    return strike('vehicle-range',
+                        ('Gun hit at %.0fm with weapon %.0f (cap %.0fm)'):format(distance, payload, cap), true)
+                end
+            end
+        end
+        return false
+    end
+
     AddEventHandler('weaponDamageEvent', function(sender, data)
         sender = validPlayer(sender)
         if not sender or type(data) ~= 'table' then return end
@@ -22181,8 +22283,10 @@ end)
         local remoteKillActive = activeFor(sender, 'AntiRemoteKill')
         local illegalHitsActive = activeFor(sender, 'AntiIllegalHits')
         local aimlessHitsActive = activeFor(sender, 'AntiAimlessHits')
+        local vehicleExplodeActive = activeFor(sender, 'AntiVehicleExplode')
         local senderDamageAggregateCounted = antiKillActive or antiSuperPunchActive
             or antiSpoofedBulletsActive or remoteKillActive or illegalHitsActive or aimlessHitsActive
+            or vehicleExplodeActive
         local weaponType = tonumber(data.weaponType) or 0
         local damage = tonumber(data.weaponDamage) or 0
         local flags = tonumber(data.damageFlags) or 0
@@ -22357,6 +22461,22 @@ end)
                 CancelEvent()
                 return ban(sender, 'AntiSuperPunch', 'Unarmed impact exceeded the legacy entity threshold: ' .. tostring(damage))
             end
+        end
+        -- DevMode: every bullet-type hit on a vehicle with its raw payload, to read the signature of the
+        -- explode-vehicle menu straight out of the player dev log.
+        if DEV and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2 then
+            logPlayerDev(sender, ('hit vehicle owner=%s weapon=%.0f damage=%s override=%s flags=%s type=%s parent=%s held=%s'):format(
+                tostring(NetworkGetEntityOwner(hitEntity)), weaponType % 4294967296, tostring(damage),
+                tostring(data.overrideDefaultDamage), tostring(flags), tostring(damageType),
+                tostring(parentGlobalId), tostring(senderPed ~= 0 and GetSelectedPedWeapon(senderPed) or nil)
+            ))
+        end
+        if vehicleExplodeActive and (damageType == 3 or damageType == 10) and not fists
+            and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2
+            and senderPed ~= 0 and DoesEntityExist(senderPed)
+            and serverLaneState.judgeVehicleHit(sender, senderPed, hitEntity, weaponType, damage, parentGlobalId)
+        then
+            return
         end
 
         local lane = serverLaneState

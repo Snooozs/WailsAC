@@ -5055,17 +5055,25 @@ assert.doesNotMatch(noclipDraft, /currentNoClipStrike|state\.strikes|state\.stri
 //
 //   V10 requires CanPedRagdoll, which is true for every normal player and therefore filters
 //   nothing; what is left describes a stumble. It is confirmed over consecutive samples below.
-for (const variant of ["V1", "V2", "V4", "V5", "V7", "V8", "V9", "V11", "V13", "V15 / Susano"]) {
+for (const variant of ["V1", "V2", "V4", "V5", "V7", "V8", "V9", "V11", "V15 / Susano"]) {
   assert.match(
     noclipDraft,
     new RegExp(`trustedBanPlayer\\('NoClip', 'Player tried to use noclip \\(${variant.replace(/[.*+?^${}()|[\\]\\]/g, "\\$&")}\\)'\\)`),
     `${variant} must ban on its first confirmed observation without a strike series`,
   );
 }
+// V13 and V14 share one three-flag counter (2026-10-08, owner-authorised after Rule 2 confirmation).
+// Flags one and two put the ped back on its last grounded position; the third bans. V13 is no longer a
+// single-sample ban, so its label may appear only on that third banning sample.
 assert.match(
   noclipDraft,
-  /state\.universalWarns = state\.universalWarns \+ 1[\s\S]*if state\.universalWarns >= 3 then[\s\S]*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V14\)'\)/,
-  "V14 must retain its explicit three-observation confirmation",
+  /state\.universalWarns = state\.universalWarns \+ 1\s*if state\.universalWarns >= 3 then\s*state\.universalWarns = 0\s*if state\.safeCoords and #\(coords - state\.safeCoords\) > 10\.0 then\s*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V13\)'\)\s*else\s*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V14\)'\)\s*end\s*elseif state\.safeCoords then\s*privatePinnedNative\('SetEntityCoords'\)\(ped, state\.safeCoords\.x, state\.safeCoords\.y, state\.safeCoords\.z, false, false, false, false\)/,
+  "V13/V14 must share one three-flag counter; flags one and two reset to safeCoords instead of banning",
+);
+assert.equal(
+  noclipDraft.split("Player tried to use noclip (V13)").length - 1,
+  1,
+  "V13 must appear exactly once, on the third-flag ban branch",
 );
 // Falling/ragdoll/climbing are read once per sample; every check reads the cached values.
 assert.match(noclipDraft, /local ragdoll = privatePinnedNative\('IsPedRagdoll'\)\(ped\)/);
@@ -5112,7 +5120,9 @@ assert.doesNotMatch(
 assert.match(noclipDraft, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
 assert.match(noclipDraft, /privatePinnedNative\('IsPedClimbing'\)\(ped\)[\s\S]*privatePinnedNative\('IsPlayerClimbing'\)\(playerId\)/);
 assert.doesNotMatch(noclipDraft, /Wait\(30000\)/);
-assert.doesNotMatch(noclipDraft, /SetEntityCoords/);
+// Exactly one reset call, and it is the V13/V14 flag reset (see the shared counter pin above).
+assert.equal(noclipDraft.match(/SetEntityCoords/g)?.length ?? 0, 1);
+assert.match(noclipDraft, /privatePinnedNative\('SetEntityCoords'\)\(ped, state\.safeCoords\.x, state\.safeCoords\.y, state\.safeCoords\.z, false, false, false, false\)/);
 assert.doesNotMatch(noclipDraft, /vel\.[xyz] == 0/);
 assert.doesNotMatch(noclipDraft, /local weapondamage/);
 assert.doesNotMatch(client, /LPH_NO_UPVALUES\(trusted(?:BanPlayerBody|IsEnabledBody)\)/);
@@ -17821,8 +17831,9 @@ const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\
 // 143 since AntiNoClipDescent was removed (2026-10-02), 144 with AntiChangeOutfit (2026-10-05),
 // 146 with AntiHeadingNoClip and AntiNoGround (2026-10-07), 139 after seven switches were folded into
 // NoClip (AntiFrozenNoClip, AntiMovementStateAbuse, AntiSlowNoClip, AntiHeadingNoClip, AntiNoGround) and
-// AntiFreeCam (AntiFreeCamInput, AntiFreeCamLookAway) the same day, 140 with AntiResourceHijack (2026-10-08).
-assert.equal(legacyDetectionItems.length, 140, "legacy/current detection catalog unexpectedly changed");
+// AntiFreeCam (AntiFreeCamInput, AntiFreeCamLookAway) the same day, 140 with AntiResourceHijack (2026-10-08),
+// 141 with AntiVehicleExplode (2026-10-08).
+assert.equal(legacyDetectionItems.length, 141, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,

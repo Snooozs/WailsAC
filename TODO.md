@@ -456,6 +456,15 @@
       Respawn im Krankenhaus, txAdmin-Heal, Charakterwechsel im Tod. (3) `AntiTaskSpam`: „Lag Players“
       10 s an -> Ban? Wie viele Wechsel pro 10 s sieht der Server wirklich (DevMode)? Gegentest:
       Emote-Menü schnell durchklicken.
+- [ ] **`AntiVehicleExplode` live verifizieren (Stand 2026-10-08).** Schalter aus, Beta. Zuerst nur mit DevMode und
+      ausgeschaltetem Schalter den Explode-Vehicle-Cheat gegen ein Auto laufen lassen und im Spieler-Dev-Log
+      die Zeile `hit vehicle owner=… weapon=… damage=… override=… flags=… type=… parent=… held=…` und die
+      `explosion type=…`-Zeile lesen: (1) Erzeugt der Cheat überhaupt ein `weaponDamageEvent` mit `hitGlobalId`
+      auf das Fahrzeug? Wenn nicht, ist die Lane wirkungslos und der Weg ist ein anderer (Owner-Übernahme,
+      `NetworkExplodeVehicle` direkt). (2) Welche Werte tragen Damage, Waffe und `parentGlobalId` wirklich?
+      Schwellen und Signaturen daran anpassen. Dann Schalter an: Cheat -> erster Treffer wirkt nicht, zweiter
+      bannt? Gegentests: Schusswechsel auf Fahrzeuge (Pistole, MG, Schrotflinte), Drive-by aus dem eigenen
+      Auto, Heli/Panzer, Raketenwerfer, Scharfschütze auf großer Distanz -> kein Cancel, kein Ban.
 - [ ] **Anti-Kill-Erweiterung live verifizieren (Stand 2026-09-28).** `AntiIllegalHits`,
       `AntiAimlessHits`, `AntiWallHits`, alle aus. Unverifiziert und zuerst zu prüfen (DevMode-Log
       `(player N, weapon …) k/n`): (1) liefert `IsPlayerFreeAiming` serverseitig beim Hüftfeuer und mit
