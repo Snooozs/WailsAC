@@ -20162,13 +20162,17 @@ end)
         local state = lane.revive[src]
         if type(state) ~= 'table' or state.epoch ~= epoch or state.ped ~= ped then
             -- A new ped (character switch, model change) starts alive by construction: no baseline.
-            lane.revive[src] = { epoch = epoch, ped = ped, deadSince = rawHealth <= 100 and now or nil }
+            -- A ped first read at 100 or below was never seen alive: it is not dead yet, it has not
+            -- spawned (character selection, loading), and its first health reading above 100 is the
+            -- spawn, not a revive. Only a death after a life this lane saw can be revived.
+            lane.revive[src] = { epoch = epoch, ped = ped, seenAlive = rawHealth > 100 }
             return
         end
         if rawHealth <= 100 then
-            state.deadSince = state.deadSince or now
+            if state.seenAlive then state.deadSince = state.deadSince or now end
             return
         end
+        state.seenAlive = true
         local deadSince = state.deadSince
         state.deadSince = nil
         if deadSince == nil or P.timerElapsed(now, deadSince) < lane.reviveDeadMinMs then return end

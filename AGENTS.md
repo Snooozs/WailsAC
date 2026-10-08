@@ -2937,6 +2937,13 @@ deployed/getestet.
     Witness (`ProvenanceCheckedObservationNatives`). Neuer Ped (Charakterwechsel) und Reconnect vor dem
     Urteil zählen nie. Fenstervergleich vorzeichenbehaftet über `timerDelta`: `timerElapsed` klemmt
     negative Spannen auf 0 und hätte jeden alten Witness durchgelassen.
+    **Tod nur nach gesehenem Leben (2026-10-08, Owner-Freigabe nach Regel Nr. 2; Livefehlban beim Reinladen,
+    nie auf einem FXServer gelaufen).** Ein Ped, den die Lane zum ersten Mal mit Health ≤ 100 liest
+    (Charakterauswahl, Ladephase, noch nicht gespawnt), galt als „tot seit jetzt“; sein Spawn auf 200 wurde als
+    Selbst-Revive gebannt, sobald keine instrumentierte Resource einen Witness lieferte. Jetzt zählt ein Tod
+    erst, wenn die Lane diesen Ped in dieser Verbindung vorher mindestens einmal lebendig (> 100) gesehen hat
+    (`state.seenAlive`); ein späteres echtes Sterben und Selbst-Wiederbeleben wird weiter beurteilt. **Lücke:**
+    wer schon tot einsteigt und sich dann ohne Beleg wiederbelebt, wird nicht gesehen.
 - **Opfer-Wiederherstellung nach einem Ban (Stand 2026-09-28, von Claude; Owner-Auftrag; kein
   Detection-Feature, sondern Ban-Pipeline-Side-Effect wie das Hologramm, kein Schalter; nie auf einem
   FXServer gelaufen).** `reviveRecentVictims(attacker)` (aus `reportAndBanPlayer`) setzt jeden Spieler
