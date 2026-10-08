@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS,
+  NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS,
   UNVERIFIED_DETECTIONS,
   defaultLegacyDetectionPolicy,
   disableLegacyDetectionsWithEmptyLists,
@@ -89,8 +90,23 @@ describe("license settings", () => {
     for (const key of CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS) expect(created[key], key).toBe(false);
     expect(CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS).toEqual(["SpawnVehicle", "SpawnObject", "SpawnPed"]);
     for (const key of UNVERIFIED_DETECTIONS) {
+      if (NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS.includes(key)) continue;
       if (key in created) expect(created[key], key).toBe(false);
     }
+    // The owner's exception (2026-10-08): the injection guards that caught the invited bypass testers
+    // start on, still marked Beta. Each must be a real unverified key, or the exception matches nothing.
+    expect(NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS).toEqual([
+      "AntiThreadInjection", "AntiCodeInjection", "AntiExecutorApi", "AntiMonitorInjection", "AntiTxAdminSpoof",
+    ]);
+    for (const key of NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS) {
+      expect(UNVERIFIED_DETECTIONS.includes(key), `${key} stays Beta`).toBe(true);
+      expect(created[key], key).toBe(true);
+    }
+    // And they reach nobody who already has a license.
+    expect(withLicenseConfigurationDefaults({})).toMatchObject({
+      AntiThreadInjection: false, AntiCodeInjection: false, AntiExecutorApi: false,
+      AntiMonitorInjection: false, AntiTxAdminSpoof: false,
+    });
     // The three exist as keys, so the exclusion is real and not a typo that matches nothing.
     for (const key of CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS) expect(key in created, key).toBe(true);
     // Existing licenses are untouched: the defaults only reach new licenses and the dashboard reset.
