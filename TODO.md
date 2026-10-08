@@ -493,6 +493,17 @@
       wieder drin. Gegentests: normales Einsteigen, Freund fährt mein Auto, Sitzwechsel, Beifahrer
       wartet im Auto während der Fahrer weggeht, Garage einparken, `/dv`, Impound, Cleanup nach
       Disconnect, eigenes Auto per Handy-App wegschicken, Polizei setzt Gefangenen ins Auto, Cargobob.
+- [ ] **Bug Player live verifizieren (Stand 2026-10-08).** `AntiVehicleHijack` (Lane 4),
+      `AntiAttachToPlayer` (Ped-Hälfte), `AntiPedClipping` (harter Pfad) auf Staging mit DevMode, zwei
+      Clients, einem Macho-Menü. Fragen: (1) Repliziert OneSync `GetEntityAttachedTo` für ein Auto, das mit
+      absurden Offsets an einen Ped gehängt ist, und sieht der Server es drei bis fünf Sekunden lang? (2) Sieht
+      ein 250-ms-Sample den ein-Frame-Attach von Bauart A überhaupt, und trägt das Opfer dann Ragdoll und
+      ≥ 12 m/s? (3) Steht der Angreifer von Bauart C beim Sitzen lange genug im Belegungsrecord? (4) Bekommt das
+      Opfer auf seinem Client wirklich `Magneto`/`AntiAttachVehicles`, und schluckt der Opfer-Schutz es
+      (`report not banned: a vehicle was hung`)? (5) Ban-Pfad: Auto mit Restore weg und zurück, ohne Restore
+      bleibt es. Gegentests ohne Ban: Bike-Carry-Script, Abschlepp-/Carry-Script, Piggyback, Cuff und Drag,
+      Fahrer steigt aus und ein Freund hebt das Bike auf, Tackle, Teleport auf einen stehenden Spieler (Admin
+      bring), Spawn/Respawn am selben Punkt.
 - [ ] **`AntiPedClipping` und den Ragdoll-Übergang live verifizieren (Stand 2026-09-28, V10 am 2026-10-08
       gestrichen).** Zuerst den
       Vorfall nachstellen, `NoClip` und `AntiPedClipping` an, DevMode an: Spieler B steht, Spieler A

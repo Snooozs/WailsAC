@@ -3635,22 +3635,53 @@ local function pcBans(detection)
     for _, entry in ipairs(bans) do if entry.detection == (detection or 'AntiPedClipping') then count = count + 1 end end
     return count
 end
+-- A launch below clipHardRate (16m/s here, above the 12m/s launch floor).
+local X = {}
+function X.clipInSoft(fromX)
+    entities[101].pos = vec(fromX + 0.2, 0, 0)
+    entities[102].pos = vec(fromX + 4, 0, 1)
+    entities[102].ragdoll = true
+    pcTick()
+    entities[102].pos = vec(fromX + 6, 0, 0)
+    pcTick()
+    entities[102].pos = vec(fromX + 7, 0, 0)
+    pcTick()
+    entities[102].ragdoll = false
+    pcTick(6)
+end
 
+-- Bug Player, teleport variant: the clipper lands in the victim's spot by an unwitnessed jump and the
+-- victim leaves at 32m/s. One launch is enough.
 pcWorld()
 settle()
 clipIn(10)
-check('one launch alone never bans', pcBans(), 0)
+check('a teleported-in hard launch bans on the first one', pcBans(), 1)
+check('the hard launch bans the clipper', bans[1] and bans[1].src, 1)
+check('the hard launch ban says what happened', string.find(bans[1].reason, 'Teleported into player 2', 1, true) ~= nil, true)
+check('the hard launch is an incident for the victim restore', #(P.cheatIncidents[1] or {}), 1)
+-- The same launch without the teleport (walked in) or below the hard rate still needs two.
+pcWorld()
+settle()
+X.clipInSoft(10)
+check('one soft launch alone never bans', pcBans(), 0)
 check('the launch is recorded as an incident against the clipper', #(P.cheatIncidents[1] or {}), 1)
 check('the incident names the victim', P.cheatIncidents[1][1].victim, 2)
 check('the incident is dated at the launch, before the scan', P.cheatIncidents[1][1].at < clock - 1000, true)
 entities[101].pos = vec(60, 0, 0)
 pcTick(4)
-clipIn(26)
-check('a second launch within the window bans', pcBans(), 1)
+X.clipInSoft(17)
+check('a second soft launch within the window bans', pcBans(), 1)
 check('the clipper is banned', bans[1] and bans[1].src, 1)
 check('never the thrown player', #bans, 1)
 check('both launches are there for the victim restore', #P.cheatIncidents[1], 2)
 check('the restore baseline sits before the launch', P.cheatIncidents[1][1].pos.x, 10)
+check('a soft launch is not called a teleport-in', string.find(bans[1].reason, 'Teleported', 1, true), nil)
+-- A hard launch with a witnessed teleport is excused before it gets to the hard rule.
+pcWorld()
+settle()
+witnessRecent = true
+clipIn(10)
+check('a witnessed teleport never takes the hard path', pcBans() + #(P.cheatIncidents[1] or {}), 0)
 
 -- Walk in with collision off: inside the victim already on the sample before the throw.
 pcWorld()
@@ -3665,6 +3696,7 @@ entities[102].ragdoll = true
 entities[101].pos = vec(11, 0, 0)
 pcTick()
 check('a walk-in launch strikes too', foreignEntityEventStrikes[1] and foreignEntityEventStrikes[1]['ped-clipping'].count, 1)
+check('a walk-in launch is never the hard path, however fast the victim leaves', pcBans(), 0)
 
 -- Counter cases.
 pcWorld()
@@ -3700,7 +3732,7 @@ clipIn(10)
 entities[101].attachedTo = nil
 entities[101].pos, entities[102].pos = vec(40, 0, 0), vec(10, 0, 0)
 settle()
-clipIn(10)
+X.clipInSoft(10)
 check('carry, cuff, drag or tackle (attached) never counts', pcBans() + #(P.cheatIncidents[1] or {}), 1)
 pcWorld()
 settle()
@@ -3769,6 +3801,272 @@ settle()
 clipIn(10)
 check('switch off judges nothing', next(P.cheatIncidents) == nil, true)
 check('switch off forgets its state', next(serverLaneState.clipJudged), nil)
+
+-- ---- Bug Player, car variant: a car the offender sat in, hung on another player (hijack lane 4) ----
+function X.bugCarWorld()
+    hjWorld()
+    serverLaneState.attachedVictims = {}
+    deleted = {}
+    car(900, { owner = 1, firstOwner = 1, pos = vec(3, 0, 0) })
+    sit(1, 900)
+    hjScan()
+    hjScan()
+end
+function X.bugCarLeave()
+    leave(1)
+    entities[101].pos = vec(0, 0, 0)
+end
+X.bugCarWorld()
+X.bugCarLeave()
+entities[900].attachedTo = 102
+hjScan()
+check('a car hung on another player by who sat in it bans in one sample', bans[1] and bans[1].detection, 'AntiVehicleHijack')
+check('the one who sat in it is banned', bans[1] and bans[1].src, 1)
+check('the ban says what happened', string.find(bans[1].reason, 'Hung a vehicle they sat in', 1, true) ~= nil, true)
+check('the incident names the victim for the restore', P.cheatIncidents[1] and P.cheatIncidents[1][1].victim, 2)
+check('the victim is remembered for the report guard', serverLaneState.attachedVictims[2] ~= nil, true)
+check('restore off: the car is left alone', #deleted, 0)
+for _ = 1, 8 do hjScan() end
+check('the hung car is judged once', #bans, 1)
+check('the offender is never the guarded victim', P.isForeignAttachVictim(1), false)
+check('the victim is guarded', P.isForeignAttachVictim(2), true)
+
+X.bugCarWorld()
+enabledSet.RestoreHijackedVehicles = true
+X.bugCarLeave()
+entities[900].attachedTo = 102
+hjScan()
+check('restore on: the hung car is removed and comes back from its snapshot', deleted[1], 900)
+check('restore on: the ban still lands', bans[1] and bans[1].src, 1)
+
+-- Still seated while it hangs on the victim (x9, plaid): no distance rule applies.
+X.bugCarWorld()
+entities[101].pos = vec(501, 0, 0)
+entities[900].attachedTo = 102
+hjScan()
+check('still sitting in the car that hangs on another player bans', bans[1] and bans[1].src, 1)
+
+-- Hung on the car another player drives.
+X.bugCarWorld()
+car(901, { pos = vec(500, 0, 0) })
+sit(2, 901)
+X.bugCarLeave()
+hjScan()
+entities[900].attachedTo = 901
+hjScan()
+check('a car hung on the car the victim drives bans too', bans[1] and bans[1].src, 1)
+check('the driver of that car is the victim', serverLaneState.attachedVictims[2] ~= nil, true)
+
+-- Counter cases: nothing that looks like a hand-off, a carry or the victim's own car.
+X.bugCarWorld()
+X.bugCarLeave()
+entities[101].pos = vec(502, 0, 0)
+entities[900].attachedTo = 102
+hjScan()
+check('a rider who got off next to the player who picks the bike up is never judged', #bans, 0)
+X.bugCarWorld()
+X.bugCarLeave()
+clock = clock + 8500
+entities[900].attachedTo = 102
+hjScan()
+check('somebody who sat in it long ago is never judged', #bans, 0)
+X.bugCarWorld()
+entities[102].pos = vec(4, 0, 0)
+hjScan()
+sit(2, 900, false)
+hjScan()
+X.bugCarLeave()
+entities[101].pos = vec(-100, 0, 0)
+entities[900].attachedTo = 102
+hjScan()
+check('a car the victim sat in too is ambiguous and never judged', #bans, 0)
+X.bugCarWorld()
+X.bugCarLeave()
+entities[900].attachedTo = 101
+hjScan()
+check('a car hung on the one who sat in it is a carry, not a bug', #bans, 0)
+X.bugCarWorld()
+X.bugCarLeave()
+entities[900].attachedTo = 12345
+hjScan()
+check('a car hung on a non-player never counts', #bans + (next(serverLaneState.attachedVictims) and 1 or 0), 0)
+do
+    local uses = 1
+    local stub = P.hasActionGrant
+    P.hasActionGrant = function(src, action)
+        if action == 'entity' and uses > 0 then uses = uses - 1 return true end
+        return false
+    end
+    X.bugCarWorld()
+    X.bugCarLeave()
+    entities[900].attachedTo = 102
+    for _ = 1, 4 do hjScan() end
+    P.hasActionGrant = stub
+end
+check('a server entity grant excuses it', #bans, 0)
+X.bugCarWorld()
+X.bugCarLeave()
+P.windows.AntiVehicleHijack = true
+entities[900].attachedTo = 102
+hjScan()
+P.windows.AntiVehicleHijack = nil
+check('a server action window excuses it', #bans, 0)
+X.bugCarWorld()
+bypass.AntiVehicleHijack = true
+X.bugCarLeave()
+entities[900].attachedTo = 102
+hjScan()
+check('a bypass group exempts it', #bans, 0)
+-- Switch off: no verdict, but with Magneto on the victim is still recorded for the report guard.
+X.bugCarWorld()
+enabledSet.AntiVehicleHijack = false
+enabledSet.Magneto = true
+X.bugCarLeave()
+entities[900].attachedTo = 102
+hjScan()
+check('AntiVehicleHijack off never bans', #bans, 0)
+check('Magneto on still records the victim', P.isForeignAttachVictim(2), true)
+enabledSet.Magneto = false
+hjScan()
+check('every switch off forgets the victim', next(serverLaneState.attachedVictims), nil)
+check('every switch off keeps no records', next(serverLaneState.hijackVehicles), nil)
+
+-- The report guard: only the victim, only the two reports, only while recorded.
+X.bugCarWorld()
+X.bugCarLeave()
+entities[900].attachedTo = 102
+hjScan()
+do
+local acknowledged = 0
+local function guard(src, detection)
+    return P.arbitrateForeignAttachReport(src, detection, 'x', function() acknowledged = acknowledged + 1 end)
+end
+check('a Magneto report of the victim is acknowledged, not banned', guard(2, 'Magneto'), true)
+check('an AntiAttachVehicles report of the victim is acknowledged', guard(2, 'AntiAttachVehicles'), true)
+check('both were acknowledged', acknowledged, 2)
+check('the offender own report still goes on to a ban', guard(1, 'Magneto'), false)
+check('another detection of the victim is untouched', guard(2, 'NoClip'), false)
+clock = clock + serverLaneState.attachedVictimMs + 1000
+check('the guard expires', guard(2, 'Magneto'), false)
+end
+
+-- ---- Bug Player, ped variant: hung on the victim's ped for a frame, the victim is thrown ----
+function X.paWorld()
+    reset()
+    enabledSet.AntiAttachToPlayer = true
+    serverLaneState.attachLaunchJudged = {}
+    P.victimHistory, P.cheatIncidents = {}, {}
+    player(1, 101, { pos = vec(40, 0, 0) })
+    player(2, 102, { pos = vec(10, 0, 0) })
+    P.admittedAt[1], P.admittedAt[2] = clock - 60000, clock - 60000
+end
+function X.paTick(times)
+    for _ = 1, times or 1 do
+        clock = clock + 250
+        for src, p in pairs(players) do P.recordVictimHistory(src, p.ped, clock) end
+        serverLaneState.scanPedAttachLaunch(clock)
+    end
+end
+function X.paBans() local n = 0 for _, e in ipairs(bans) do if e.detection == 'AntiAttachToPlayer' then n = n + 1 end end return n end
+-- The offender hangs on the victim for one sample while the victim leaves at 32m/s and ragdolls.
+function X.paThrow(hungTicks)
+    entities[101].attachedTo = 102
+    entities[102].pos = vec(18, 0, 2)
+    entities[102].ragdoll = true
+    X.paTick()
+    entities[101].attachedTo = nil
+    entities[102].pos = vec(24, 0, 1)
+    X.paTick()
+    entities[102].pos = vec(26, 0, 0)
+    X.paTick()
+    entities[102].ragdoll = false
+    X.paTick(6)
+end
+X.paWorld()
+X.paTick(24)
+X.paThrow()
+check('a ped hung on a victim thrown at that moment bans in one sample', X.paBans(), 1)
+check('the one who hung on is banned', bans[1] and bans[1].src, 1)
+check('never the thrown player', #bans, 1)
+check('the throw is an incident for the victim restore', P.cheatIncidents[1] and P.cheatIncidents[1][1].victim, 2)
+
+X.paWorld()
+X.paTick(24)
+entities[102].pos = vec(18, 0, 2)
+entities[102].ragdoll = true
+X.paTick()
+entities[102].pos = vec(24, 0, 1)
+X.paTick(8)
+check('a launch with nobody hung on the victim never counts', X.paBans(), 0)
+X.paWorld()
+X.paTick(24)
+entities[101].attachedTo = 102
+X.paTick(8)
+entities[102].pos = vec(18, 0, 2)
+entities[102].ragdoll = true
+X.paTick()
+entities[102].pos = vec(24, 0, 1)
+X.paTick(8)
+check('a carry, cuff or drag that was on for seconds never counts', X.paBans(), 0)
+X.paWorld()
+X.paTick(24)
+entities[102].pos = vec(18, 0, 2)
+entities[102].ragdoll = true
+X.paTick()
+entities[102].pos = vec(24, 0, 1)
+X.paTick(6)
+entities[101].attachedTo = 102
+X.paTick(2)
+check('an attach long after the launch never counts', X.paBans(), 0)
+X.paWorld()
+X.paTick(24)
+entities[101].attachedTo = 999
+X.paTick()
+entities[102].pos = vec(18, 0, 2)
+entities[102].ragdoll = true
+X.paTick()
+entities[102].pos = vec(24, 0, 1)
+X.paTick(8)
+check('hung on something else never counts', X.paBans(), 0)
+X.paWorld()
+X.paTick(2)
+X.paThrow()
+check('no history from before the attach is no verdict', X.paBans(), 0)
+X.paWorld()
+X.paTick(24)
+entities[102].pos = vec(-200, 0, 0)
+X.paTick(2)
+entities[102].pos = vec(10, 0, 0)
+X.paTick(2)
+X.paThrow()
+check('a victim placed on the spot a moment ago (elevator, spawn) is excused', X.paBans(), 0)
+X.paWorld()
+P.admittedAt[1] = clock
+X.paTick(24)
+X.paThrow()
+check('an offender in the admission grace is never judged', X.paBans(), 0)
+X.paWorld()
+P.admittedAt[2] = clock
+X.paTick(24)
+X.paThrow()
+check('a victim in the admission grace is never judged', X.paBans(), 0)
+X.paWorld()
+X.paTick(24)
+P.windows.AntiAttachToPlayer = true
+X.paThrow()
+check('a server action window excuses it', X.paBans(), 0)
+X.paWorld()
+bypass.AntiAttachToPlayer = true
+X.paTick(24)
+X.paThrow()
+check('a bypass group exempts it', X.paBans(), 0)
+X.paWorld()
+enabledSet.AntiAttachToPlayer = false
+serverLaneState.attachLaunchJudged[2] = { epoch = 2, at = 1 }
+X.paTick(24)
+X.paThrow()
+check('switch off judges nothing', X.paBans(), 0)
+check('switch off forgets its state', next(serverLaneState.attachLaunchJudged), nil)
 
 return cases
 `;

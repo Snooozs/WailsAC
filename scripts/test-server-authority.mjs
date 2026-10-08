@@ -860,6 +860,7 @@ const healthVector = `
   P.arbitrateWeaponInventoryReport = function(_, kind) assert(kind ~= 'AntiWeaponSpawner'); return false end
   P.arbitrateEntityCreatorReport = function(_, kind) assert(kind ~= 'AntiSpawnIsolatedVehicles' and kind ~= 'AntiMonitorInjection'); return false end
   P.arbitrateVehicleCollapseReport = function(_, kind) assert(kind ~= 'AntiVehicleExplode'); return false end
+  P.arbitrateForeignAttachReport = function(_, kind) assert(kind ~= 'Magneto' and kind ~= 'AntiAttachVehicles'); return false end
   function RegisterNetEvent() end
   function AddEventHandler(name, callback) assert(name == 'wails:installedActionObservation'); observed = callback end
   ${healthTimerSource}

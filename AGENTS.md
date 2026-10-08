@@ -3071,6 +3071,44 @@ deployed/getestet.
   Teleport des Clippers zählt**, weil das die Menü-Technik ist; ein escrowtes Aufzug-Script, das zweimal
   in einer Minute jemanden auf einen wartenden Spieler setzt, bannt deshalb. Tests:
   `test-server-lanes.mjs` (echte Lua-VM, alle Gegenfälle, 9 Mutationen).
+- **Bug Player (alle Bauarten), Stand 2026-10-08, von Claude; nach Regel Nr. 2 mit Doppelbestätigung
+  autorisiert; kein neuer Config-Key (alle Lanes hängen an bestehenden, standardmäßig ausgeschalteten
+  Schaltern); nie auf einem FXServer gelaufen, Livetest-Punkt in TODO.md.** Grundlage ist die Analyse der
+  geleakten Macho-Menüs: ein Menü hängt sein Ped (Bauart A, 999-Offset-Constraint, ein bis zwei Frames)
+  oder ein Auto (Bauart C, sitzen, `SetPedIntoVehicle`, zurück an die alte Position, das Auto drei bis fünf
+  Sekunden per `AttachEntityToEntityPhysically` ans Opfer) an einen anderen Spieler. Bauart B teleportiert
+  sich auf das Opfer. Kein Installer-Freibrief für Attach-Natives: ein Client-Witness dafür wäre eine fünfte
+  Ausnahme vom Grundsatz „Client-Beobachtungen erzeugen keinen Grant“ und wurde bewusst nicht gebaut.
+  Stattdessen tragen die Lanes ihre Fehlbanvermeidung strukturell, und Server-Grants (`entity`),
+  Aktionsfenster und Bypass-Gruppen nehmen aus.
+  * **`AntiVehicleHijack`, Lane 4 (Bauart C), ein Sample:** ein Fahrzeug, dessen `GetEntityAttachedTo` der
+    Ped eines Spielers ist (oder das Auto, das ein Spieler fährt), und ein *anderer* Spieler hat laut
+    Belegungsrecord (`hijackVehicles`) in den letzten `hijackAttachFreshMs` (8 s) darin gesessen und sitzt
+    noch oder steht nicht innerhalb von `hijackAttachBystander` (6 m) des Opfers. Nie beurteilt: das Opfer
+    saß selbst frisch darin (mehrdeutig), ein Auto am eigenen Ped (Carry). Ein Treffer löscht das Auto
+    **nur mit `RestoreHijackedVehicles`** (dann kommt es aus dem Snapshot zurück), sonst bleibt es stehen.
+    Restlücken: ein Angreifer, der das Auto vor dem ersten 250-ms-Sample wieder verlässt und neben dem Opfer
+    steht; eine Belegung unter 250 ms (kein Record); das Opfer im eigenen Auto, wenn das Menü gerade dieses
+    wählt (kein Fremd-Insasse). Der Scan läuft jetzt auch bei eingeschaltetem `Magneto` oder
+    `AntiAttachVehicles`, urteilt aber nur mit `AntiVehicleHijack`.
+  * **Opfer-Schutz:** das hängende Auto erzeugt auf dem Client des *Opfers* denselben Zustand wie der Cheat
+    (`Magneto`: Fahrzeug am eigenen Ped, `AntiAttachVehicles`: besetztes Fahrzeug angehängt).
+    `arbitrateForeignAttachReport` (beide Report-Lanes, nach der Kollaps-Arbitrierung) quittiert diese zwei
+    Reports ohne Ban, solange Lane 4 das Opfer in den letzten `attachedVictimMs` (20 s) erfasst hat. Sie
+    entfernt nur Bans, erzeugt nie einen. **Offen:** wählt das Menü das Auto, in dem das Opfer selbst sitzt,
+    gibt es keinen Fremd-Insassen und damit keinen Schutz.
+  * **`AntiPedClipping`, harter Pfad (Bauart B):** ein Clipper, der per unbezeugtem Sprung (`pedArrival ==
+    'teleport'`) in den Startpunkt des Opfers kam, bannt beim **ersten** Wurf mit ≥ `clipHardRate` (25 m/s).
+    Weniger heftige oder zu Fuß erreichte Würfe brauchen weiterhin `clipStrikes`. Der Test für „ein Wurf
+    allein bannt nicht“ wurde dafür auf eine weiche Variante umgestellt.
+  * **`AntiAttachToPlayer`, Ped-Hälfte (Bauart A), ein Sample:** die Opfer-Historie (`victimHistory`, jetzt
+    mit `parent`) zeigt einen Wurf (`findPedLaunch`: ≥ 3 m, ≥ 12 m/s, Ragdoll), und ein anderer Spieler hing
+    mit seinem Ped im Fenster `attachLaunchLeadMs`/`attachLaunchTrailMs` (750 ms) um den Wurf am Ped des
+    Opfers, aber **nicht** schon `attachCarryMs` (1,5 s) davor (Carry, Cuff, Drag hängen seit Sekunden).
+    Fehlt eine alte Probe, gibt es kein Urteil. Der Angriff hängt ein bis zwei Frames, der Server pollt alle
+    250 ms: **die Lane feuert nur, wenn ein Sample den Attach zufällig erwischt**, ein Fehlschuss ist kein
+    Urteil (bewusst fail-open). Nicht erfasst: Bauart A gegen ein Opfer im Fahrzeug (das Ziel ist das Auto),
+    und ein dauerhaft festgeklebter Angreifer (test2 „Freeze Player“) sieht aus wie ein Piggyback-Script.
 - **`AntiFreeCamInput` / `AntiFreeCamLookAway` *[Seit 2026-10-07 kein eigener Schalter mehr, siehe „Sieben Schalter sind in NoClip und AntiFreeCam aufgegangen“; der Text darunter beschreibt den damaligen Stand.]* (Stand 2026-09-28, von Claude; nach Regel Nr. 2
   autorisiert, beide aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Eigener
   Gameplay-Worker `freeCam` (200–300 ms), steht in allen Roster-Stellen (`gameplayWorkers`,

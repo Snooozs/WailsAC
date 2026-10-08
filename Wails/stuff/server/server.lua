@@ -10017,6 +10017,8 @@ function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now)
         ragdoll = ragdollOk and (ragdoll == true or ragdoll == 1),
         -- Carry, cuff, drag and tackle scripts attach one ped to the other (AntiPedClipping).
         attached = not parentOk or parent ~= 0,
+        -- Who it hangs on, when that read worked (AntiAttachToPlayer, ped half).
+        parent = parentOk and type(parent) == 'number' and parent ~= 0 and parent or nil,
     }
     while history.last - history.first + 1 > cfg.historyLimit
         or WailsSessionSecurityPrivate.timerElapsed(now, samples[history.first].at) > cfg.historyMs
@@ -11754,6 +11756,11 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
         return true
     end
     if WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(src, detectionType, reasonText, function()
+        acknowledgeDurableDetectionReport(src, reportId)
+    end) then
+        return true
+    end
+    if WailsSessionSecurityPrivate.arbitrateForeignAttachReport(src, detectionType, reasonText, function()
         acknowledgeDurableDetectionReport(src, reportId)
     end) then
         return true
@@ -14198,6 +14205,20 @@ function WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(src, detecti
     acknowledge()
     return true
 end
+-- Bug Player (car variant) hangs a car on the victim, and the victim's own client then sees "a vehicle
+-- stays attached to my ped" (Magneto) or "my occupied vehicle is attached" (AntiAttachVehicles). While
+-- the vehicle lane has the car recorded as hung on this player by someone else, those two reports are
+-- acknowledged without a ban. Only ever removes a ban, never adds one.
+function WailsSessionSecurityPrivate.arbitrateForeignAttachReport(src, detectionType, reason, acknowledge)
+    local P = WailsSessionSecurityPrivate
+    if detectionType ~= 'Magneto' and detectionType ~= 'AntiAttachVehicles' then return false end
+    if type(P.isForeignAttachVictim) ~= 'function' then return false end
+    local judgeOk, victim = pcall(P.isForeignAttachVictim, src)
+    if not judgeOk or victim ~= true then return false end
+    logPlayerDev(src, ('%s report not banned: a vehicle was hung on this player by someone else'):format(detectionType))
+    acknowledge()
+    return true
+end
 function WailsSessionSecurityPrivate.decideWeaponSuspicion(src, hash, entry)
     local P = WailsSessionSecurityPrivate
     -- The policy or the player's standing may have changed while the report waited. Every exit
@@ -14840,6 +14861,11 @@ local function handleSecureDetectionReport(src, body)
         return
     end
     if WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(src, detectionType, reason, function()
+        acknowledgeDurableDetectionReport(src, reportId)
+    end) then
+        return
+    end
+    if WailsSessionSecurityPrivate.arbitrateForeignAttachReport(src, detectionType, reason, function()
         acknowledgeDurableDetectionReport(src, reportId)
     end) then
         return
@@ -18591,6 +18617,17 @@ end)
         hijackPlayers = {},
         hijackVehicles = {},
         hijackMarked = {},
+        -- Bug Player (car variant, 2026-10-08): a menu sits in a car for a moment, then hangs it on
+        -- another player's ped (or the car that player drives) with absurd physics offsets. Judged
+        -- over the same occupant records as lane 2: a vehicle attached to a player, with a different
+        -- player in it within hijackAttachFreshMs, who is either still in it or not standing next to
+        -- the victim. The victim never counts as the offender, and a car the victim sat in too is
+        -- left alone (ambiguous). attachedVictims remembers who was hit, so the client reports a
+        -- hung car produces on the VICTIM's own client (Magneto, AntiAttachVehicles) are not bans.
+        hijackAttachFreshMs = 8000,
+        hijackAttachBystander = 6.0,
+        attachedVictimMs = 20000,
+        attachedVictims = {},
         -- AntiPedClipping: a player who puts their ped inside another player's, so the physics throw
         -- the other one away. Judged from the victim history (every player, every 250ms): the victim
         -- leaves its spot faster than any ped runs and ragdolls, and the clipper stood inside that
@@ -18616,8 +18653,22 @@ end)
         -- victim-restore incident window, so every launch that counts towards the ban is undone.
         clipStrikes = 2,
         clipWindowMs = 60000,
+        -- A launch this violent by a clipper that teleported into the spot (no witness, no respawn)
+        -- is the menu technique itself (Bug Player, teleport variant): no ped runs, stumbles or is
+        -- bumped at 25m/s, and a placement onto the victim's origin is not walking. It bans on the
+        -- first launch; anything weaker still needs clipStrikes.
+        clipHardRate = 25.0,
         clipScanMs = 250,
         clipJudged = {},
+        -- AntiAttachToPlayer, ped half (Bug Player, ped variant): the menu hangs its own ped on the
+        -- victim's for a frame or two with a huge anchor offset and detaches, which throws the victim.
+        -- A player whose ped hangs on the victim's within attachLaunchLeadMs before the launch or
+        -- attachLaunchTrailMs after it, and did not already hang on it attachCarryMs before the launch.
+        -- A carry, cuff or drag has been attached for seconds before anything hits the carrier.
+        attachLaunchLeadMs = 750,
+        attachLaunchTrailMs = 750,
+        attachCarryMs = 1500,
+        attachLaunchJudged = {},
         -- AntiReplicatedInvisible: IsEntityVisible is replicated. Moving on foot, or riding another
         -- player's ped, while invisible for five 1s samples.
         invisibleSpanMs = 5000,
@@ -23616,9 +23667,15 @@ end)
     function serverLaneState.scanVehicleHijack(now)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
-        if not enabled('AntiVehicleHijack') then
-            if next(lane.hijackPlayers) ~= nil or next(lane.hijackVehicles) ~= nil or next(lane.hijackMarked) ~= nil then
+        -- The occupant records also feed the victim guard for Magneto and AntiAttachVehicles reports
+        -- (lane 4), so the scan runs for those too. Without AntiVehicleHijack it only keeps records:
+        -- every verdict below still goes through activeFor(..., 'AntiVehicleHijack').
+        if not enabled('AntiVehicleHijack') and not enabled('Magneto') and not enabled('AntiAttachVehicles') then
+            if next(lane.hijackPlayers) ~= nil or next(lane.hijackVehicles) ~= nil or next(lane.hijackMarked) ~= nil
+                or next(lane.attachedVictims) ~= nil
+            then
                 lane.hijackPlayers, lane.hijackVehicles, lane.hijackMarked = {}, {}, {}
+                lane.attachedVictims = {}
             end
             return
         end
@@ -23712,6 +23769,45 @@ end)
                     record.drivenOwned = driver
                 end
                 local attachedOk, attachedTo = pcall(GetEntityAttachedTo, vehicle)
+                -- Lane 4: hung on a player (or on the car one drives) by someone else who sat in it a
+                -- moment ago. The attach persists for seconds, so one 250ms sample sees it.
+                if attachedOk and type(attachedTo) == 'number' and attachedTo ~= 0 then
+                    local victim = pedOwners[attachedTo]
+                    if not victim then
+                        local typeOk, parentType = pcall(GetEntityType, attachedTo)
+                        if typeOk and parentType == 2 then
+                            local parentDriverOk, parentDriver = pcall(GetPedInVehicleSeat, attachedTo, -1)
+                            victim = parentDriverOk and pedOwners[parentDriver] or nil
+                        end
+                    end
+                    local victimSeat = victim and record.occupants[victim]
+                    if victim and not (victimSeat and P.timerElapsed(now, victimSeat.at) <= lane.hijackAttachFreshMs) then
+                        local offender = nil
+                        for src, seat in pairs(record.occupants) do
+                            if src ~= victim and validPlayer(src) and seat.epoch == P.connectionEpochs[src]
+                                and P.timerElapsed(now, seat.at) <= lane.hijackAttachFreshMs
+                            then
+                                -- Still in it, or not standing next to the victim: a rider who got off
+                                -- and a friend who picked the bike up stand together.
+                                local near = seat.at ~= now and positions[src] and positions[victim]
+                                    and #(positions[src] - positions[victim]) <= lane.hijackAttachBystander
+                                if not near then offender = src break end
+                            end
+                        end
+                        if offender then
+                            lane.attachedVictims[victim] = { at = now, epoch = P.connectionEpochs[victim], offender = offender }
+                            if not record.attachJudged then
+                                record.attachJudged = true
+                                verdicts[#verdicts + 1] = {
+                                    offender = offender, victim = victim, vehicle = vehicle, attach = true,
+                                    pos = record.snapshot and record.snapshot.pos or positions[victim],
+                                    reason = ('Hung a vehicle they sat in %dms earlier on player %d'):format(
+                                        P.timerElapsed(now, record.occupants[offender].at), victim),
+                                }
+                            end
+                        end
+                    end
+                end
                 local takeover = nil
                 if owner and not record.struck and record.snapshot and attachedOk and attachedTo == 0 then
                     if driver and driver ~= owner and record.drivenOwned == driver then
@@ -23774,7 +23870,8 @@ end)
         for _, verdict in ipairs(verdicts) do
             local record = lane.hijackVehicles[verdict.vehicle]
             local offender = verdict.offender
-            local excused = verdict.takeover and P.hasActionGrant(offender, 'entity') == true
+            local excused = (verdict.takeover or verdict.attach) and P.hasActionGrant(offender, 'entity') == true
+            if verdict.attach and P.hasClientReportActionWindow(offender, 'AntiVehicleHijack') then excused = true end
             if excused and record and record.takeover then record.takeover.excused = true end
             if not excused and not (record and record.struck) and not banInProgress[offender]
                 and activeFor(offender, 'AntiVehicleHijack', now)
@@ -23790,6 +23887,11 @@ end)
                 } or nil
                 P.recordCheatIncident(offender, verdict.pos, verdict.victim)
                 logPlayerDev(offender, 'vehicle hijack: ' .. verdict.reason)
+                -- The hung car keeps throwing the victim after the ban. The server cannot detach it,
+                -- so it goes, and with RestoreHijackedVehicles it comes back from the snapshot (marked
+                -- above, restored by judgeHijackRemoval). Without restore the car is left alone: the
+                -- owner decides whether a possibly player-owned car may be removed.
+                if verdict.attach and exists and details then pcall(DeleteEntity, verdict.vehicle) end
                 ban(offender, 'AntiVehicleHijack', verdict.reason)
             end
         end
@@ -23948,10 +24050,19 @@ end)
         P.recordCheatIncident(attacker, case.from.pos, victim, case.from.at)
         local confirmed, count = strikeState(foreignEntityEventStrikes, attacker, 'ped-clipping',
             lane.clipStrikes, lane.clipWindowMs)
-        logPlayerDev(attacker, ('ped inside player %d, who was thrown %.0fm at %.0fm/s %d/%d'):format(
-            victim, jump, jump / elapsed * 1000, count, lane.clipStrikes
+        -- The teleport variant of Bug Player: arrived by an unwitnessed jump and the victim left at a
+        -- speed nothing else throws a ped at. The first one is enough.
+        local hard = attackerArrival == 'teleport' and jump / elapsed * 1000 >= lane.clipHardRate
+        if hard then confirmed, count = true, math.max(count, lane.clipStrikes) end
+        logPlayerDev(attacker, ('ped inside player %d, who was thrown %.0fm at %.0fm/s %d/%d%s'):format(
+            victim, jump, jump / elapsed * 1000, count, lane.clipStrikes, hard and ' (teleported in)' or ''
         ))
         if not confirmed then return false end
+        if hard then
+            return ban(attacker, 'AntiPedClipping', ('Teleported into player %d and threw them %.0fm at %.0fm/s'):format(
+                victim, jump, jump / elapsed * 1000
+            ))
+        end
         return ban(attacker, 'AntiPedClipping', ('Put their ped inside other players and threw them away (%d in %ds, last: player %d, %.0fm)'):format(
             count, math.floor(lane.clipWindowMs / 1000), victim, jump
         ))
@@ -24003,11 +24114,116 @@ end)
             if not judgeOk then logDev('ped clipping judge failed: ' .. tostring(judgeError)) end
         end
     end
+    -- AntiAttachToPlayer, ped half (Bug Player, ped variant). Reads the same victim history as the
+    -- clipping lane: a launched player (on foot, ragdolling, fast), and another player whose ped hung
+    -- on the victim's ped around the launch but not seconds before it. The attach lasts a frame or two,
+    -- so this fires only when a 250ms sample happened to catch it; a miss is no verdict.
+    function serverLaneState.judgePedAttachLaunch(case, now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        local child, victim = case.child, case.victim
+        if not activeFor(child, 'AntiAttachToPlayer', now) then return false end
+        local admittedAt = P.admittedAt[child]
+        if type(admittedAt) ~= 'number' or P.timerElapsed(now, admittedAt) < lane.admissionGraceMs then return false end
+        local function excused(why)
+            logPlayerDev(child, ('ped hung on player %d around a launch not judged: %s'):format(victim, why))
+            return false
+        end
+        local victimArrival = lane.pedArrival(case.victimHistory, case.from.at)
+        if victimArrival then return excused(('player %d arrived there (%s)'):format(victim, victimArrival)) end
+        if P.hasClientReportActionWindow(child, 'AntiAttachToPlayer')
+            or P.hasClientReportActionWindow(victim, 'AntiAttachToPlayer')
+        then
+            return excused('server grant')
+        end
+        local jump = lane.horizontalDistance(case.to.pos, case.from.pos)
+        local elapsed = math.max(1, P.timerElapsed(case.to.at, case.from.at))
+        P.recordCheatIncident(child, case.from.pos, victim, case.from.at)
+        logPlayerDev(child, ('ped hung on player %d, who was thrown %.0fm at %.0fm/s'):format(
+            victim, jump, jump / elapsed * 1000
+        ))
+        return ban(child, 'AntiAttachToPlayer', ('Hung their ped on player %d, who was thrown %.0fm at %.0fm/s'):format(
+            victim, jump, jump / elapsed * 1000
+        ))
+    end
+
+    function serverLaneState.scanPedAttachLaunch(now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        if not enabled('AntiAttachToPlayer') then
+            if next(lane.attachLaunchJudged) ~= nil then lane.attachLaunchJudged = {} end
+            return
+        end
+        local found = {}
+        for victim, history in pairs(P.victimHistory) do
+            if type(history) == 'table' and history.epoch == P.connectionEpochs[victim] then
+                local from, to = lane.findPedLaunch(history)
+                local judged = lane.attachLaunchJudged[victim]
+                -- One throw is several launch samples in a row; the follow-ups are the same case.
+                if from and not (judged and judged.epoch == history.epoch
+                    and P.timerDelta(from.at, judged.at) <= lane.attachCarryMs)
+                then
+                    lane.attachLaunchJudged[victim] = { epoch = history.epoch, at = from.at }
+                    local admittedAt = P.admittedAt[victim]
+                    local settled = type(admittedAt) == 'number'
+                        and P.timerElapsed(now, admittedAt) >= lane.admissionGraceMs
+                    for child, other in pairs(P.victimHistory) do
+                        if settled and child ~= victim and type(other) == 'table'
+                            and other.epoch == P.connectionEpochs[child]
+                        then
+                            local hung = false
+                            for index = other.last, other.first, -1 do
+                                local sample = other.samples[index]
+                                if P.timerDelta(sample.at, from.at) < -lane.attachLaunchLeadMs then break end
+                                if P.timerDelta(sample.at, to.at) <= lane.attachLaunchTrailMs
+                                    and sample.parent == from.ped
+                                then
+                                    hung = true
+                                    break
+                                end
+                            end
+                            if hung then
+                                -- Already hanging on it seconds earlier is a carry, cuff or drag. No sample
+                                -- from that long ago (just joined) cannot be told apart, so it is no verdict.
+                                local earlier, gap = P.victimSampleNearest(other, from.at - lane.attachCarryMs)
+                                if earlier and gap <= lane.clipPairGapMs and earlier.parent ~= from.ped then
+                                    found[#found + 1] = {
+                                        victim = victim, child = child, from = from, to = to, victimHistory = history,
+                                    }
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        for _, case in ipairs(found) do
+            local judgeOk, judgeError = pcall(lane.judgePedAttachLaunch, case, now)
+            if not judgeOk then logDev('ped attach judge failed: ' .. tostring(judgeError)) end
+        end
+    end
+
+    -- A client report that a hung car makes on the victim's own client is not the victim's cheat. Only
+    -- while the vehicle lane saw the car hung on this player by someone else who sat in it (lane 4).
+    function WailsSessionSecurityPrivate.isForeignAttachVictim(src)
+        local lane = serverLaneState
+        local entry = lane.attachedVictims[src]
+        if type(entry) ~= 'table' then return false end
+        local P = WailsSessionSecurityPrivate
+        if entry.epoch ~= P.connectionEpochs[src] or P.timerElapsed(GetGameTimer(), entry.at) > lane.attachedVictimMs then
+            lane.attachedVictims[src] = nil
+            return false
+        end
+        return true
+    end
+
     CreateThread(function()
         while true do
             Wait(serverLaneState.clipScanMs)
             local scanOk, scanError = pcall(serverLaneState.scanPedClipping, GetGameTimer())
             if not scanOk then logDev('ped clipping scan failed: ' .. tostring(scanError)) end
+            local attachOk, attachError = pcall(serverLaneState.scanPedAttachLaunch, GetGameTimer())
+            if not attachOk then logDev('ped attach scan failed: ' .. tostring(attachError)) end
         end
     end)
 
