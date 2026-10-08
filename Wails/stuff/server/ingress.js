@@ -610,6 +610,9 @@ function log(...args) {
 registerPrivateExport('wailsSetLogMode', (dev) => { DEV_MODE = !!dev; });
 registerPrivateExport('wailsInternalCapability', () => internalEventCapability);
 registerPrivateExport('wailsCreateBanId', () => nodeCrypto.randomUUID());
+// Per-player routing secret for the tokenized-event signature (server.lua pushRoutingSecret). The
+// substitution seed is public by design; this value is the part a client cannot read from GlobalState.
+registerPrivateExport('wailsRoutingSecret', () => nodeCrypto.randomBytes(16).toString('hex'));
 
 let runtimeFatalLatched = false;
 function latchNodeRuntimeFault(kind, err) {

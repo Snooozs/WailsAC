@@ -4142,6 +4142,8 @@ local RATE_LIMITS = {
     -- Own-vehicle lock/unlock toggling. Generous for spam-clicking; the real ceiling on state growth
     -- is vehicleLockMaxTracked in the handler, not request volume.
     vehiclelock = { burst = 8, window = 10000 },
+    -- One acknowledgement per issued routing secret; transport_ready may repeat, so a few spare.
+    routingsecret = { burst = 4, window = 30000 },
 }
 local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
 
@@ -4239,9 +4241,11 @@ end)
 -- Seed for the shared-layer event tokenization ported from WaveShield (see stuff/shared/shared.lua).
 -- Published as GlobalState so every installed resource - and every client - derives the identical
 -- substitution without a round trip, and reshuffled per resource boot so a routing name learned in
--- one session is worthless in the next. It is a routing seed, not a secret: a client necessarily
--- has to derive the same names, so nothing about it is a trust boundary - the per-trigger signature
--- is what rejects a forged event, and the server stays authoritative either way.
+-- one session is worthless in the next. It is a routing seed, not a secret, and it is the resource
+-- boot id, so it is public: any code on any client reads it, derives every routing name and builds a
+-- well-formed `stamp:sequence`. Nothing about the seed is a trust boundary. What makes a forged
+-- trigger fail is the per-player routing secret (pushRoutingSecret below) that rides in the
+-- signature once the client acknowledged it, and the server stays authoritative either way.
 --
 -- shared.lua follows this value through a GlobalState change handler: a resource that registered its
 -- handlers before Wails started (above `ensure Wails`, no dependency since 2026-09-27) gets its routes
@@ -4249,11 +4253,55 @@ end)
 -- than a top-level local because this file is one main function and every top-level local counts
 -- against the 200 limit for the whole file.
 do
-    local seedOk, seed = trustedPcall(function()
-        return ingress():wailsResourceBootId()
+    -- Private routing (opt-in, convar `wails_decoy_seed 1`, off by default; decided once per boot, so
+    -- a change needs a full server restart). GlobalState then carries a DECOY seed and the mode
+    -- flag; the real seed never leaves the server except over the encrypted control session to the
+    -- client (pushRoutingSecret) and the integrated-only export below to the server VMs. Code that
+    -- reads the well-known key derives decoy routes, and a trigger on one is conclusive: no honest
+    -- resource ever derives from it (see shared.lua privateRouting). With the convar off nothing
+    -- below changes: the seed is the resource boot id, as before.
+    local function randomSeed()
+        local ok, first, second = trustedPcall(function()
+            return ingress():wailsRoutingSecret(), ingress():wailsRoutingSecret()
+        end)
+        if ok and type(first) == 'string' and type(second) == 'string' and #first == 32 and #second == 32
+            and (first .. second):match('^[0-9a-f]+$') ~= nil
+        then
+            return first .. second
+        end
+        return nil
+    end
+    local decoyRequested = false
+    trustedPcall(function() decoyRequested = GetConvarInt('wails_decoy_seed', 0) == 1 end)
+    local realSeed, decoySeed = nil, nil
+    if decoyRequested then
+        realSeed, decoySeed = randomSeed(), randomSeed()
+        if realSeed == nil or decoySeed == nil or realSeed == decoySeed then realSeed, decoySeed = nil, nil end
+    end
+    exports('RoutingSeeds', function()
+        local invokingResource = trustedGetInvokingResource()
+        local seeds = WailsSessionSecurityPrivate.routingSeeds
+        if seeds == nil or not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then
+            return false
+        end
+        return { real = seeds.real, decoy = seeds.decoy }
     end)
-    if seedOk and type(seed) == 'string' and #seed == 64 then
-        trustedPcall(function() GlobalState.wailsEventSubstitutionSeed = seed end)
+    if realSeed ~= nil then
+        WailsSessionSecurityPrivate.routingSeeds = { real = realSeed, decoy = decoySeed }
+        -- The mode flag first: shared.lua reads it before it believes the seed key.
+        trustedPcall(function() GlobalState.wailsEventRoutingMode = 'private' end)
+        trustedPcall(function() GlobalState.wailsEventSubstitutionSeed = decoySeed end)
+    else
+        if decoyRequested then
+            print('[Wails] wails_decoy_seed is set but no random seed could be created; routing stays public.')
+        end
+        trustedPcall(function() GlobalState.wailsEventRoutingMode = nil end)
+        local seedOk, seed = trustedPcall(function()
+            return ingress():wailsResourceBootId()
+        end)
+        if seedOk and type(seed) == 'string' and #seed == 64 then
+            trustedPcall(function() GlobalState.wailsEventSubstitutionSeed = seed end)
+        end
     end
 end
 if not internalCapabilityOk
@@ -8784,6 +8832,123 @@ function WailsSessionSecurityPrivate.pushAntiEsp(target)
     return delivered
 end
 
+-- Routing secret for the tokenized-event signature (stuff/shared/shared.lua). The substitution seed
+-- is public: GlobalState carries it to every client, so anyone can derive every routing name and a
+-- well-formed `stamp:sequence` signature. This value is the part that is not readable from there.
+-- It reaches the client as an extra field of the one-shot Lua-only wails:init, the same way as the
+-- heartbeat key batch and for the same reason: it never passes through the NUI page (which decrypts
+-- every control frame and must not hold one-time secrets), and code injected after the join has
+-- already missed it. The client hands it solely to resources the installer integrated
+-- (client.lua GetRoutingSecret checks the invoking resource), so code injected into monitor or any
+-- unintegrated resource cannot ask for it.
+--
+-- Enforcement is deliberately fail-open: shared.lua drops a tokenized event with a wrong secret only
+-- once the client acknowledged holding it. Until then (join, a transport re-bootstrap, a failed
+-- push) the signature is checked exactly as before. A drop is never a ban; an honest event lost in
+-- a race costs one event, a false ban would cost a customer a player.
+--
+-- The acknowledgement is client-controlled, so waiting for it forever would let a client opt out by
+-- not sending it. Every client of this server runs the files this server ships, so a healthy one
+-- acknowledges within about a second; after ROUTING_ACK_DEADLINE_MS the secret is enforced without
+-- it. The deadline runs from the first delivered frame of a connection epoch and is not extended by
+-- a later re-bootstrap.
+WailsSessionSecurityPrivate.routingSecrets = {}
+WailsSessionSecurityPrivate.ROUTING_ACK_DEADLINE_MS = 30000
+-- Private routing only (convar wails_decoy_seed): how long after the acknowledgement a plaintext
+-- arrival starts to count, so an honest event sent just before the client switched cannot be judged.
+WailsSessionSecurityPrivate.ROUTING_PLAINTEXT_GRACE_MS = 10000
+-- The routing field of wails:init for this player, or nil when none can be created (then the client
+-- holds nothing and nothing is enforced for it). The record is per connection epoch, so the repeated
+-- inits of one join (playerJoining and the client's own requestInit) carry the same value. The
+-- deadline starts when the record is first created, i.e. when the first init goes out.
+function WailsSessionSecurityPrivate.routingEnvelope(target)
+    if not target then return nil end
+    local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
+        or WailsSessionSecurityPrivate.ensureConnectionEpoch(target)
+    if epoch == nil then return nil end
+    local record = WailsSessionSecurityPrivate.routingSecrets[target]
+    if record == nil or record.epoch ~= epoch then
+        local ok, secret = pcall(function() return ingress():wailsRoutingSecret() end)
+        if not ok or type(secret) ~= 'string' or #secret ~= 32 or secret:match('^[0-9a-f]+$') == nil then
+            WailsSessionSecurityPrivate.routingSecrets[target] = nil
+            return nil
+        end
+        record = { secret = secret, epoch = epoch, pushedAt = GetGameTimer() }
+        WailsSessionSecurityPrivate.routingSecrets[target] = record
+    end
+    local envelope = { secret = record.secret }
+    -- Private routing: the real seed rides the same field (GlobalState only has the decoy).
+    local seeds = WailsSessionSecurityPrivate.routingSeeds
+    if seeds ~= nil then envelope.seed = seeds.real end
+    return envelope
+end
+
+function WailsSessionSecurityPrivate.confirmRoutingSecret(src, body)
+    local record = WailsSessionSecurityPrivate.routingSecrets[src]
+    if type(body) ~= 'table' or record == nil
+        or record.epoch ~= WailsSessionSecurityPrivate.connectionEpochs[src]
+        or body.secret ~= record.secret
+    then
+        return false
+    end
+    record.confirmed = true
+    record.confirmedAt = GetGameTimer()
+    return true
+end
+
+-- The live record of a connected player, or nil.
+function WailsSessionSecurityPrivate.liveRoutingRecord(serverId)
+    local target = tonumber(serverId)
+    local record = target and WailsSessionSecurityPrivate.routingSecrets[target] or nil
+    if record == nil
+        or record.epoch ~= WailsSessionSecurityPrivate.connectionEpochs[target]
+        or GetPlayerName(target) == nil
+    then
+        return nil
+    end
+    return record
+end
+
+-- The secret to enforce for this player, or false while enforcement is not (yet) on: acknowledged,
+-- or the acknowledgement is overdue.
+function WailsSessionSecurityPrivate.enforcedRoutingSecret(serverId)
+    local record = WailsSessionSecurityPrivate.liveRoutingRecord(serverId)
+    if record == nil then return false end
+    if record.confirmed == true then return record.secret end
+    if record.pushedAt ~= nil and WailsSessionSecurityPrivate.timerElapsed(
+        GetGameTimer(), record.pushedAt
+    ) >= WailsSessionSecurityPrivate.ROUTING_ACK_DEADLINE_MS then
+        return record.secret
+    end
+    return false
+end
+
+-- Private routing only. What a plaintext arrival on a protected event means for this sender:
+-- 'allow'  - the client has no seed yet (join window) or only just got it;
+-- 'ban'    - it acknowledged the seed ROUTING_PLAINTEXT_GRACE_MS ago, so tokenized routes are the only
+--            legitimate ones and this is the honeypot, as in public routing;
+-- 'drop'   - the seed was delivered long ago and never acknowledged. Nothing proves why, so the event
+--            is refused and logged, never a ban (the client may simply not have the seed).
+function WailsSessionSecurityPrivate.plaintextRouteState(serverId)
+    local record = WailsSessionSecurityPrivate.liveRoutingRecord(serverId)
+    if record == nil then return 'allow' end
+    local now = GetGameTimer()
+    if record.confirmed == true then
+        if record.confirmedAt ~= nil and WailsSessionSecurityPrivate.timerElapsed(
+            now, record.confirmedAt
+        ) >= WailsSessionSecurityPrivate.ROUTING_PLAINTEXT_GRACE_MS then
+            return 'ban'
+        end
+        return 'allow'
+    end
+    if record.pushedAt ~= nil and WailsSessionSecurityPrivate.timerElapsed(
+        now, record.pushedAt
+    ) >= WailsSessionSecurityPrivate.ROUTING_ACK_DEADLINE_MS then
+        return 'drop'
+    end
+    return 'allow'
+end
+
 --- Creates the per-player watchdog state. `src` is used to check whether this player's ped
 --- already exists: if it does, this is a resource-restart/reconnect-recovery call for someone who
 --- was already playing before our bookkeeping got wiped (playerJoining doesn't fire again for an
@@ -9291,7 +9456,9 @@ local function sendClientInit(src, rotateToken)
         -- server boundary, so the client kept its own hardcoded debug constants that could only be
         -- changed by editing and rebuilding - and whose output went to the player's F8 console
         -- rather than anywhere the operator could see it.
-        DEV
+        DEV,
+        -- Routing secret (and, in private routing, the real event seed): see routingEnvelope.
+        WailsSessionSecurityPrivate.routingEnvelope(src)
     )
     SetTimeout(0, function()
         if sessionTokens[src] == token and GetPlayerName(src) ~= nil then
@@ -9830,6 +9997,7 @@ AddEventHandler('playerDropped', function()
         WailsSessionSecurityPrivate.connectedAdmissionLicenses[disconnectedLicense] = nil
     end
     WailsSessionSecurityPrivate.connectedAdmissionNames[src] = nil
+    WailsSessionSecurityPrivate.routingSecrets[src] = nil
     if Wails.RuntimeSettings.LogConnectionsToConsole == true
         and Wails.RuntimeSettings.LogOnDisconnect == true
     then
@@ -15069,6 +15237,13 @@ local secureMessageHandlers = {
     transport_ready = function(src)
         handleSecureTransportReady(src)
     end,
+    -- The client confirms it holds the routing secret; only then does shared.lua enforce it.
+    routing_secret_ack = function(src, body)
+        if not allowRequest(src, 'routingsecret') then return end
+        if WailsSessionSecurityPrivate.confirmRoutingSecret(src, body) then
+            logPlayerDev(src, 'routing secret confirmed')
+        end
+    end,
     detection_report = function(src, body)
         handleSecureDetectionReport(src, body)
     end,
@@ -15712,6 +15887,7 @@ exports('ReportInstalledEventViolation', function(serverId, violation, eventName
         signature_missing = 'Triggered a protected server event without a routing signature',
         signature_malformed = 'Triggered a protected server event with a malformed routing signature',
         signature_replayed = 'Replayed a routing signature on a protected server event',
+        decoy_route = 'Triggered a protected server event on a decoy routing name',
     }
     local reason = type(violation) == 'string' and violations[violation] or nil
     if reason == nil then return false, 'invalid_violation' end
@@ -15724,6 +15900,37 @@ exports('ReportInstalledEventViolation', function(serverId, violation, eventName
 
     reportAndBanPlayer(targetId, 'AntiTriggerServerEvent', reason)
     return true
+end)
+
+-- shared.lua (server branch) asks for the secret to enforce on a tokenized event. Same boundary as
+-- ReportInstalledEventViolation: only a resource the installer integrated. `false` means "do not
+-- enforce", so a refusal, a rate limit or a missing record all fail open. shared.lua caches the answer.
+exports('RoutingSecretFor', function(serverId)
+    local invokingResource = trustedGetInvokingResource()
+    if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then
+        return false
+    end
+    if not WailsSessionSecurityPrivate.allowIntegrationRequest(
+        invokingResource,
+        'routing-secret',
+        600,
+        10000
+    ) then
+        return false
+    end
+    return WailsSessionSecurityPrivate.enforcedRoutingSecret(serverId)
+end)
+
+-- Private routing: what a plaintext arrival from this sender means. Anything but 'ban' never
+-- reports; a refusal here answers 'allow', so every failure keeps today's behaviour.
+exports('PlaintextRouteState', function(serverId)
+    local invokingResource = trustedGetInvokingResource()
+    if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then
+        return 'allow'
+    end
+    -- No rate limit on purpose: it would answer 'allow' under a flood, and a flood is exactly what
+    -- an attacker sending plaintext can produce. The call is a table lookup.
+    return WailsSessionSecurityPrivate.plaintextRouteState(serverId)
 end)
 
 exports('ObserveInstalledAction', function(nativeName, targetOrDetail, detail)

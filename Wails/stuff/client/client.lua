@@ -7595,6 +7595,7 @@ internalRegisterNUICallback('secure_transport_ready', function(data, cb)
     then
         transportLastFailure = nil
         secureSend('transport_ready', { clientTimer = readClientTimer() }, 'critical')
+        if Trusted.sendRoutingAck then Trusted.sendRoutingAck() end
         cb({ success = true })
         return
     end
@@ -9479,7 +9480,8 @@ internalAddEventHandler('wails:init', function(
     nativeWatchRevisionEnvelope,
     nativeWatchEnabledEnvelope,
     legacyPolicyEnvelope,
-    devModeEnvelope
+    devModeEnvelope,
+    routingEnvelope
 )
     -- Cfx net events are also locally triggerable. For a server -> client event the runtime sets
     -- source to the reserved net id 65535; anything else is a same-context injection attempt.
@@ -9504,6 +9506,10 @@ internalAddEventHandler('wails:init', function(
         or Trusted.type(nativeWatchEnabledEnvelope) ~= 'boolean'
     then
         Trusted.ReportClientProtocolFailure('invalid-init-envelope')
+        return
+    end
+    if not Trusted.validRoutingEnvelope(routingEnvelope) then
+        Trusted.ReportClientProtocolFailure('invalid-routing-envelope')
         return
     end
     local tokenChanged = sessionToken ~= token
@@ -9585,6 +9591,7 @@ internalAddEventHandler('wails:init', function(
     end
     sessionToken = token
     trustedSessionState.token = token
+    Trusted.storeRoutingEnvelope(routingEnvelope)
     if tokenChanged then
         trustedSessionState.actionGrants = {}
         trustedSessionState.actionGrantRevision = 0
@@ -10724,6 +10731,61 @@ secureControlHandlers.vehicle_lock_result = function(data)
     end
     if Trusted.type(data.ok) ~= 'boolean' then return false, 'invalid_ok' end
     return true
+end
+
+-- Routing secret (server.lua routingEnvelope, shared.lua generateRoutingSignature). The event
+-- substitution seed sits in GlobalState and is readable by any code on this client, so on its own
+-- it proves nothing. This value arrives only on the encrypted control session and is handed out
+-- only to a resource the installer integrated: code injected into monitor (guard-only marker) or
+-- an unintegrated resource asks and gets nil. It does not stop code that runs inside an integrated
+-- resource - nothing client-side can - which is why the server only ever drops on a mismatch.
+-- Acknowledging is what arms enforcement on the server, so a client that never gets here is simply
+-- not enforced. One block-scoped local, same reason as the hologram block below.
+do
+    local R = { secret = nil, seed = nil }
+    -- The value arrives as the last field of the one-shot Lua-only wails:init, like the heartbeat key
+    -- batch, and never over the control channel: the NUI page decrypts every control frame and must
+    -- not hold one-time secrets. Absent (nil) is valid; a present but malformed field fails the init.
+    function Trusted.validRoutingEnvelope(envelope)
+        if envelope == nil then return true end
+        if Trusted.type(envelope) ~= 'table' then return false end
+        local secret, seed = envelope.secret, envelope.seed
+        if Trusted.type(secret) ~= 'string' or #secret ~= 32
+            or Trusted.string.match(secret, '^[0-9a-f]+$') == nil
+        then
+            return false
+        end
+        -- Private routing (server convar wails_decoy_seed) adds the real event seed; GlobalState only
+        -- carries a decoy then. Absent in public routing.
+        if seed ~= nil and (Trusted.type(seed) ~= 'string' or #seed ~= 64
+            or Trusted.string.match(seed, '^[0-9a-f]+$') == nil)
+        then
+            return false
+        end
+        return true
+    end
+    -- Only a valid table replaces the held values: a repeated init without the field (the server
+    -- could not create one) must not erase a secret the server still enforces.
+    function Trusted.storeRoutingEnvelope(envelope)
+        if Trusted.type(envelope) == 'table' then
+            R.secret, R.seed = envelope.secret, envelope.seed
+        end
+    end
+    -- Sent after transport_ready: the server enforces from the acknowledgement on (or, at the latest,
+    -- when its deadline runs out).
+    function Trusted.sendRoutingAck()
+        if R.secret ~= nil then secureSend('routing_secret_ack', { secret = R.secret }, 'critical') end
+    end
+    if Trusted.registerInstalledActionExport then
+        Trusted.registerInstalledActionExport('GetRoutingSecret', function()
+            if R.secret == nil or Trusted.managedObservationResource(false) == nil then return nil end
+            return R.secret
+        end)
+        Trusted.registerInstalledActionExport('GetRoutingSeed', function()
+            if R.seed == nil or Trusted.managedObservationResource(false) == nil then return nil end
+            return R.seed
+        end)
+    end
 end
 
 -- Ban hologram: purely cosmetic ban-pipeline side effect (server.lua's broadcastBanHologram). A

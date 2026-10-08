@@ -515,6 +515,17 @@ Panel/
   Auto wird gecancelt, bevor der Ban kommt. Nur für Server, die alles server-seitig spawnen. Bestehende
   Lizenzen bleiben unverändert (der Fallback bleibt „aus“, Beta-Liste und Spawn-Trio wirken nur bei neuen
   Lizenzen und beim Dashboard-Reset). Test: `license-configuration.test.ts`.
+  **Ausnahme 2026-10-08 (Owner-Entscheidung „alle fünf“, nicht ausgerollt, braucht einen Panel-Deploy):**
+  `NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS` (`AntiThreadInjection`, `AntiCodeInjection`,
+  `AntiExecutorApi`, `AntiMonitorInjection`, `AntiTxAdminSpoof`) nimmt genau diese fünf aus der
+  Deaktivierung heraus: sie starten bei **neuen** Lizenzen und beim Dashboard-Reset an und behalten das
+  Beta-Badge (bleiben in `UNVERIFIED_DETECTIONS`). Anlass: sie haben die zwei eingeladenen
+  Bypass-Tester auf einer echten Testbox gefangen; bei Kunden waren sie sonst aus. **Bewusst
+  akzeptiertes Risiko:** `AntiCodeInjection` hat am 2026-10-03 einmal ehrliche Spieler gemeldet
+  (ox_lib-Module, in der Herkunftsprüfung behoben), und keiner der fünf lief je gegen ehrliche
+  Spieler in Masse. Bestandslizenzen bleiben aus (der Fallback ändert sich nicht, Regel Nr. 4). Ein
+  Fehlban-Befund heißt: den betroffenen Schlüssel aus dieser Liste nehmen und das Panel neu
+  ausrollen.
 - **Produktions-Deploy und Wartungsseite (Stand 2026-10-03).** Vor den Containern sitzt in
   Produktion **Apache** (`/etc/apache2/sites-available/wails.conf`: `wailsac.eu` → web auf
   `127.0.0.1:3001`, `api.wailsac.eu` → server auf `:3000`, `ingress.wailsac.eu` → `:3002`), nicht
@@ -1025,9 +1036,13 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   getesteten 7s-Budgets. `transport_ready` beweist dabei nur den
   C2S-Bootstrap und setzt bei Wiederholung keinerlei Miss-Counter zurück. Erst der erste vollständig
   erfolgreiche S2C-Challenge→C2S-ACK-Roundtrip setzt `heartbeatVerified=true` (einmaliger sichtbarer
-  Server-Log). Schlagen beide Versuche schon davor fehl, wird fail-closed gedroppt, aber nicht
-  gebannt; erst nach einem nachweislich funktionierenden Roundtrip kann derselbe Ausfall bei einem
-  weiterhin erreichbaren Spieler `AntiCheatTamper` auslösen. Tamper-Enforcement cached die vorher
+  Server-Log). Ein Heartbeat-Ausfall ist in jedem Fall nur Isolation plus Reconnect-Kick, nie
+  Ban-Beweis (Code: `server.lua`, Heartbeat-Monitor, „reconnect-only and never durable ban
+  evidence“; Stand 2026-10-08 korrigiert, die frühere Aussage „erst nach einem funktionierenden
+  Roundtrip `AntiCheatTamper`“ gilt nicht mehr). Gebannt wird nur ein im authentifizierten
+  Heartbeat-Payload gelatchter Tamper-Fund (etwa `global-native-slot:TriggerServerEvent`). Wer die
+  Heartbeat-Lanes blockiert, bleibt bis zum Kick (~14–16 s) im Solo-Bucket und verliert nur seine
+  Verbindung. Tamper-Enforcement cached die vorher
   erfassten Identifiers und droppt lokal vor dem externen Ingress-Roundtrip; die Panel-Persistierung
   läuft danach weiter, sodass API-Latenz die Entfernung nicht verzögert.
 - **Admission-Handshake schnell getaktet, Entscheidung bleibt am Heartbeat (Stand 2026-09-23).**
@@ -1122,10 +1137,31 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   lautlos verschlucken können. Alle rufen jetzt die private `secureSend(...)` direkt auf.
   `Wails.Transport` bleibt als Stolperdraht bestehen, ist aber funktional nicht mehr im Pfad.
   `npm run test:security` grün.
-- **S2C ist nach dem Bootstrap ebenfalls verschlüsselt.** `wails:init` bleibt als einziger statischer
-  Server→Client-Bootstrap. Heartbeat-Challenges, Evidence-Capture, WebRTC-Steuerung und Native-Watch
-  laufen als Message-Kinds im AES-GCM-Control-Frame; die früheren statischen Clientevents sind nicht
-  mehr registriert.
+- **S2C ist nach dem Bootstrap nur teilweise verschlüsselt (Korrektur 2026-10-08; die frühere Aussage
+  „nur `wails:init` bleibt statisch“ stimmte nicht).** Heartbeat-Challenges, Evidence-Capture,
+  WebRTC-Steuerung, Ban-Hologramm, Routing-Secret und die meisten Steuerframes laufen als
+  Message-Kinds im AES-GCM-Control-Frame. Neun Events laufen **weiter als statische, unverschlüsselte
+  Net-Events** mit festen Namen (`AUTHORITATIVE_CLIENT_EVENTS` in `client.lua`, dazu die zwei
+  Heartbeat-Events): `wails:detection-config:update` (Detection-Config **und** `legacyDetectionPolicy`),
+  `wails:gameplay-proof:update`, `wails:action-grant:update`, `wails:installed-weapon:update`,
+  `wails:resource-catalog:update`, `wails:native-watch:update`, `wails:detection-report:ack`,
+  `wails:heartbeat:now`/`ready` und `wails:heartbeat:key-refill` (Poly1305-Schlüsselbatches). Jedes
+  trägt den Session-Token. **Folge:** Code, der **nach** dem Join in einer beliebigen Client-VM einen
+  Handler auf einen dieser Namen registriert, liest ab dem nächsten Event mit, welche Detections der
+  Server eingeschaltet hat, die Schwellen und Listen, offene Grants und die Heartbeat-Schlüssel der
+  nächsten Batches. **Fälschen geht nicht:** `isAuthoritativeServerEvent` verlangt `source == 65535`
+  und keinen invoking resource, ein lokal ausgelöster Trigger wird als `server-event-source`/
+  `server-event-invoker`-Tamper gemeldet, und die Heartbeat-Schlüssel allein reichen nicht, weil die
+  Heartbeats selbst durch den AES-GCM-Transport mit der privaten Browser-Capability laufen. **Der
+  Refill ist bewusst statisch:** die NUI-Seite soll Heartbeat-Schlüssel nie sehen (Kommentar an
+  `HEARTBEAT_KEY_REFILL_EVENT`). **Die Policy-Events dürfen nicht in den Control-Kanal wandern
+  (Entscheidung 2026-10-08, nicht nur „nicht gebaut“):** die NUI-Seite entschlüsselt jeden
+  Control-Frame und ihre Callbacks lassen sich direkt aufrufen (Kommentar an `nativeWatchUpdate`).
+  Ein Control-Frame ist deshalb von der Seite fälschbar, ein Net-Event mit `source == 65535` nicht.
+  Die Verlegung würde Fälschungssicherheit gegen Vertraulichkeit tauschen; was ein Cheat durch Mitlesen
+  gewinnt (welche Detections an sind), findet er auch durch Ausprobieren. Dasselbe gilt für alles, was
+  ein Geheimnis ist: es gehört in den einmaligen Lua-only `wails:init` (so das Routing-Secret), nie in
+  einen Control-Frame.
 - **Integrität akzeptiert nur noch die neueste aktive gebündelte Version (Stand 2026-07-29).**
   Der vom Resource-Client gemeldete Versionsstring wählt nie selbst eine ältere Referenz aus.
   Bekannte ältere Releases erhalten `UPDATE_REQUIRED`, eine fehlende aktuelle Bundle-Referenz
@@ -1669,6 +1705,84 @@ deployed/getestet.
   `ReportInstalledDrop` (Client: `secureSend('installed_drop')`, ≤ 30/min; Server: ≤ 30/min pro
   Resource). Beide Seiten schreiben nur ins Dev-Log, nie eine Detection, nie ein Ban, nie eine
   Entscheidung über das Event.
+  **Die Tokenisierung ist Verschleierung, keine Vertrauensgrenze; das Routing-Secret macht die
+  Signatur erst fälschungssicher (Stand 2026-10-08, von Claude; Security-Härtung ohne neue
+  Detection; nie auf einem FXServer gelaufen).** Der Seed ist `resourceBootId` und liegt in
+  `GlobalState.wailsEventSubstitutionSeed`: jeder Client-Code liest ihn, leitet jeden Routingnamen ab
+  und baut ein formgültiges `stamp:sequence`. Die „Signatur“ aus `dispatchTokenizedEvent` prüft bis
+  dahin nur Format, ±10-s-Fenster und Einmaligkeit; sie ist kein MAC. Beobachtet in einer Testsession
+  zweier Bypass-Versuche (Seed und daraus abgeleitete Tabelle wurden extrahiert). Seitdem:
+  `ingress.js` liefert 16 CSPRNG-Bytes (`wailsRoutingSecret`), `server.lua` gibt pro Spieler und
+  Connection-Epoch ein 32-Hex-Secret aus (`routingEnvelope`), und zwar als **letztes Feld des
+  einmaligen Lua-only `wails:init`**, wie den Heartbeat-Schlüsselbatch: nicht über den Control-Kanal,
+  denn die NUI-Seite entschlüsselt jeden Control-Frame und darf kein Geheimnis halten; Code, der nach
+  dem Join eingeschleust wird, hat das Event schon verpasst. Ein vorhandenes, aber fehlerhaftes Feld
+  lässt den Init scheitern (`invalid-routing-envelope`), ein fehlendes ist gültig (kein Secret, nichts
+  wird durchgesetzt); ein wiederholter Init ohne das Feld behält das alte Secret. `client.lua`
+  speichert es zusammen mit der Session und bestätigt nach `transport_ready` per
+  `routing_secret_ack` (eigene Rate-Klasse `routingsecret`). Erst die Bestätigung (oder die Frist)
+  schaltet die Durchsetzung für diesen Spieler scharf. Das Secret verlässt `client.lua` nur über den
+  Export `GetRoutingSecret`, der den Aufrufer per `managedObservationResource` prüft (Marker `6`,
+  laufend): in `monitor` (Marker `guard`) oder einer nicht integrierten Resource eingeschleuster Code
+  bekommt `nil`. `shared.lua` hängt es als dritten Teil an die Signatur (`stamp:sequence:secret`;
+  ältere Server ignorieren den Zusatz). Server-seitig fragt `shared.lua` über `RoutingSecretFor`
+  (nur integrierte Resources, Antwort `false` = nicht durchsetzen) und cached 5 s (nicht
+  durchgesetzt 2 s); ein Mismatch wird einmal neu erfragt, bevor er geglaubt wird.
+  **Fail-open und kein Ban, bewusst:** Fehlt die Bestätigung (Join, Transport-Neuaufbau, Fehler im
+  Export) wird wie vorher geprüft. Die Bestätigung kontrolliert der Client, deshalb wird sie nicht
+  ewig abgewartet: 30 s (`ROUTING_ACK_DEADLINE_MS`) nach dem ersten ausgegebenen Init einer
+  Connection-Epoch gilt das Secret auch ohne Bestätigung als durchgesetzt. Das ist unkritisch für
+  einen langsam ladenden ehrlichen Client (der Bootstrap darf bis zu 180 s dauern): er hält das
+  Secret schon seit dem Init und signiert damit, die Bestätigung kommt nur später.
+  Ein falsches oder fehlendes Secret bei durchgesetztem Spieler
+  **verwirft** das Event und schreibt eine `routing-secret`-Zeile ins Dev-Log
+  (`ReportInstalledDrop`), meldet aber keinen `signature_*`-Verstoß und bannt nie (Regel Nr. 4: ein
+  ehrliches Event in einem Rennen kostet ein Event, ein Fehlban einen Spieler). Der
+  `plaintext_route`-Köder und die bestehenden `signature_*`-Verstöße sind unverändert. **Grenzen:**
+  (1) vor der Bestätigung (bis zum Eintreffen von `transport_ready`, höchstens 30 s) ist die
+  Signatur wie zuvor aus dem Seed fälschbar; (2) Code, der **innerhalb** einer integrierten Resource läuft,
+  kann das Secret über den Export holen (strukturelle Client-Grenze, dort greift die
+  Herkunftsprüfung); (3) ein Spieler mit Secret kann seine eigenen Events natürlich weiter senden:
+  die Handler der Kundenresources müssen ihre Eingaben selbst prüfen. Test:
+  `scripts/test-routing-secret.mjs` (echte Lua-VM, unabhängige Nachbildung der Substitution, 8
+  Mutationen), Teil von `npm run test:security`. **Ausrollen:** Resource und Panel sind unabhängig
+  (kein Protokollfeld, kein Settings-Schlüssel, kein Panel-Deploy nötig); auf einer Testbox
+  prüfen, dass `routing secret confirmed` im Dev-Log erscheint und dass die Menüs der Kundenresources
+  danach noch Events senden, bevor es die Flotte erreicht.
+  **Privates Routing / Köder-Seed (Stand 2026-10-08, von Claude; Detection-Logik mit ausdrücklicher
+  Doppelbestätigung des Owners nach Regel Nr. 2; standardmäßig AUS, nie auf einem FXServer gelaufen).**
+  Opt-in pro Server über den Convar `wails_decoy_seed 1` (nicht per Panel: ein Settings-Schlüssel wäre
+  der Vier-Stellen-Vertrag und ein Flotten-Eingriff; wird einmal beim Boot gelesen, eine Änderung
+  braucht einen vollständigen Serverneustart, kein bloßes `restart Wails`). Aus: nichts ändert sich,
+  der Seed ist die `resourceBootId` wie bisher. An: `GlobalState.wailsEventSubstitutionSeed` trägt einen
+  **Köder-Seed**, davor wird `GlobalState.wailsEventRoutingMode = 'private'` gesetzt. Der echte Seed
+  verlässt den Server nur (a) im Routing-Feld des einmaligen Lua-only `wails:init` an den
+  Client (`seed`-Feld, 64 Hex, nie über die NUI-Seite) und (b) über den Export `RoutingSeeds` (nur integrierte Resources) an die
+  Server-VMs. `client.lua` gibt ihn über `GetRoutingSeed` nur an integrierte Resources. Wer den
+  bekannten Schlüssel liest und daraus Routennamen ableitet, trifft den Köder: der Server registriert
+  pro geschütztem Event zusätzlich einen Handler auf dem Köder-Namen, und ein Trigger darauf meldet
+  `decoy_route` (Bann über `AntiTriggerServerEvent`, nicht ausnehmbar). Kein ehrlicher Pfad leitet je
+  vom Köder ab, deshalb ist der Treffer eindeutig. **Klartext im privaten Modus** entscheidet Wails pro
+  Spieler (`PlaintextRouteState`): `allow`, solange der Client den Seed noch nicht bestätigt hat oder
+  erst vor weniger als 10 s (`ROUTING_PLAINTEXT_GRACE_MS`); `ban` (der übliche `plaintext_route`-Köder)
+  danach; `drop` (verwerfen und loggen, **nie** Ban), wenn der Seed zugestellt und 30 s lang nie
+  bestätigt wurde — ein Client ohne Seed ist kein Beweis. Jede Ablehnung oder jeder Fehler des Exports
+  heißt `allow`, und der Export hat bewusst kein Rate-Limit (unter einer Flut würde daraus sonst ein
+  `allow`). Der Client tokenisiert im privaten Modus nie aus `GlobalState`, bis Wails ihm den Seed gibt
+  (davor Klartext, 500-ms-Drossel für die Nachfrage); `restart Wails` löscht den Seed auf beiden Seiten
+  (Klartext, bis der neue Seed da ist); eine Server-VM, die Wails beim Seed-Wechsel nicht erreicht,
+  wiederholt die Nachfrage 20 s lang, damit ihre Routen nicht für den ganzen Boot fehlen.
+  **Grenzen:** (1) Ein Angreifer, der die Logik aus `shared.lua` liest (Devirtualizer), sieht das
+  Moduskennzeichen und weiß, dass der Schlüssel ein Köder ist; der Köder fängt Werkzeug, das nicht
+  nachgezogen wurde (genau der geleakte Cheat), keinen angepassten Angreifer. (2) Der Seed kommt mit dem
+  Init, nicht früher; bis dahin und bis zu 10 s nach der Bestätigung ist Klartext erlaubt, das
+  Join-Fenster ist dort kürzer als bei einer Zustellung über den Control-Kanal, aber nicht null. (3) Ein gemischter Stand (neues Wails, aber Resources mit
+  altem `shared.lua` in einer laufenden VM) leitet vom Köder ab und würde ehrliche Spieler melden:
+  deshalb nur mit vollständigem Serverneustart einschalten. (4) Doppelte Handlerzahl pro geschütztem Event.
+  **Vor dem Einschalten auf einer Testbox prüfen:** Dev-Log zeigt `routing secret confirmed`, die Menüs
+  der Kundenresources senden danach Events, es erscheinen keine `decoy_route`-/`plaintext_route`-
+  Meldungen für ehrliche Spieler, und `restart Wails` lässt Events nach wenigen Sekunden wieder durch.
+  Mutationstest und Verhaltensvektoren: `scripts/test-routing-secret.mjs` (24 Mutationen).
 - **Der Auto Clientloader konvertiert keine Resource, die vor Wails gestartet ist** (Owner-Vorgabe
   2026-09-23). `ingress.js` hält beim Laden (erstes Wails-Script) fest, welche Resources schon
   `started`/`starting` sind — `server.cfg` davor oder als Abhängigkeit vorher gestartet — und merkt

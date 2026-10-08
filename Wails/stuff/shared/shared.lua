@@ -231,6 +231,68 @@ local wailsRuntimeStartedOnce = wailsRuntimeExportsReady
 -- the Wails stop handler below can drop it.
 local ignoredEventCache = { entries = {}, count = 0, resetAt = nil }
 
+-- The routing secret that makes the tokenized-event signature more than obfuscation. The
+-- substitution seed is published in GlobalState, so anyone can derive every routing name and a
+-- well-formed `stamp:sequence`; the secret is what a client cannot read from there (see
+-- client.lua GetRoutingSecret and server.lua pushRoutingSecret). One table: the main chunk's
+-- 200-local budget, and the Wails stop handler drops all of it.
+local routingSecretState = { value = nil, askedAt = nil, perSender = {}, tracked = 0 }
+
+-- Private routing (opt-in on the server through the convar wails_decoy_seed, off by default). The
+-- server then publishes a DECOY seed under the well-known GlobalState key plus the mode flag
+-- `wailsEventRoutingMode = 'private'`, and hands the real seed only to integrated resources: the
+-- server VMs through the RoutingSeeds export, the client VMs through client.lua's GetRoutingSeed.
+-- Code that reads the key derives decoy routes; the server registers a handler on each, and a
+-- trigger on one is conclusive because no honest resource ever derives from it. In public routing
+-- (the default) none of this runs. One table for the main chunk's 200-local budget; the methods are
+-- defined below the substitution state they touch.
+local privateRouting = {
+    active = false, decoy = nil, askedAt = nil, retrying = false,
+    decoyDispatchers = {}, plaintext = {}, plaintextTracked = 0,
+}
+
+-- Client: the secret Wails gave this client, or nil. Wails refuses to hand it to a resource the
+-- installer did not integrate. A failed ask is repeated at most once a second.
+function routingSecretState.client()
+    if routingSecretState.value ~= nil then return routingSecretState.value end
+    local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+    local asked = routingSecretState.askedAt
+    if asked ~= nil and now >= asked and now - asked < 1000 then return nil end
+    routingSecretState.askedAt = now
+    local secret = nil
+    originalPcall(function() secret = originalExports.Wails:GetRoutingSecret() end)
+    if originalType(secret) == 'string' and #secret == 32 and originalStringFind(secret, '^[0-9a-f]+$') ~= nil then
+        routingSecretState.value = secret
+    end
+    return routingSecretState.value
+end
+
+-- Server: the secret to enforce for this sender, or false while Wails does not enforce for them.
+-- Wails answers false on any refusal, so every failure here is "do not enforce". An enforced answer
+-- is trusted for 5s, an unenforced one for 2s; `refresh` re-asks once the entry is a second old,
+-- which is what a mismatch does before it is believed (a reused server id, a rotated secret).
+function routingSecretState.server(sender, refresh)
+    local now = originalGetGameTimer()
+    local entry = routingSecretState.perSender[sender]
+    if entry ~= nil and now >= entry.at then
+        local age = now - entry.at
+        if age < (entry.secret and 5000 or 2000) and not (refresh and age >= 1000) then
+            return entry.secret
+        end
+    end
+    local secret = false
+    originalPcall(function() secret = originalExports.Wails:RoutingSecretFor(sender) end)
+    if originalType(secret) ~= 'string' or #secret ~= 32 then secret = false end
+    if entry == nil then
+        routingSecretState.tracked = routingSecretState.tracked + 1
+        if routingSecretState.tracked > 4096 then
+            routingSecretState.perSender, routingSecretState.tracked = {}, 1
+        end
+    end
+    routingSecretState.perSender[sender] = { secret = secret, at = now }
+    return secret
+end
+
 -- Every place in this file that swallows an event reports it here, throttled per kind and event,
 -- and Wails writes it to the devlog. Diagnostics only: nothing in this table decides whether an
 -- event passes. Drops were silent before, which left "menus do not open" on a customer server
@@ -324,6 +386,9 @@ if originalType(originalAddEventHandler) == 'function' then
             wailsProviderExportsReady = false
             wailsRuntimeExportsReady = false
             ignoredEventCache.entries, ignoredEventCache.count, ignoredEventCache.resetAt = {}, 0, nil
+            routingSecretState.value, routingSecretState.askedAt = nil, nil
+            routingSecretState.perSender, routingSecretState.tracked = {}, 0
+            if privateRouting.onWailsStop then privateRouting.onWailsStop() end
         end
     end)
 elseif not isServer then
@@ -522,8 +587,10 @@ end)
 --
 -- The cipher is WaveShield's own deterministic monoalphabetic substitution over printable ASCII,
 -- kept byte-for-byte on the owner's explicit instruction. It is obfuscation of the routing name,
--- not a confidentiality boundary - the signature check below is what actually rejects a forged
--- trigger, and the server stays authoritative regardless.
+-- not a confidentiality boundary: the seed it derives from sits in GlobalState and any client reads
+-- it. A `stamp:sequence` signature built from the seed alone is therefore forgeable too; the
+-- per-player routing secret appended to it (routingSecretState) is what the server enforces, and
+-- the server stays authoritative regardless.
 local eventSubstitution, eventInverseSubstitution = nil, nil
 
 local function generateSubstitution(key)
@@ -585,11 +652,57 @@ end
 -- name. Until it arrives the wrappers below keep the pre-tokenization route alive: holding traffic
 -- here would deadlock FiveM on "Awaiting scripts", which is the same trap the file header warns
 -- about.
+function privateRouting.mode()
+    local mode = nil
+    originalPcall(function() mode = GlobalState.wailsEventRoutingMode end)
+    return mode == 'private'
+end
+
+function privateRouting.valid(seed, exactLength)
+    return originalType(seed) == 'string' and #seed >= 16 and (exactLength == nil or #seed == exactLength)
+end
+
+-- Adopts the real seed from Wails. false: not available yet, and nothing has changed.
+function privateRouting.acquire()
+    if isServer then
+        local seeds = nil
+        originalPcall(function() seeds = originalExports.Wails:RoutingSeeds() end)
+        if originalType(seeds) ~= 'table' or not privateRouting.valid(seeds.real)
+            or not privateRouting.valid(seeds.decoy)
+        then
+            return false
+        end
+        eventSubstitution, eventInverseSubstitution = generateSubstitution(seeds.real)
+        privateRouting.decoy = (generateSubstitution(seeds.decoy))
+    else
+        local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+        local asked = privateRouting.askedAt
+        if asked ~= nil and now >= asked and now - asked < 500 then return false end
+        privateRouting.askedAt = now
+        local seed = nil
+        originalPcall(function() seed = originalExports.Wails:GetRoutingSeed() end)
+        if not privateRouting.valid(seed, 64) or originalStringFind(seed, '^[0-9a-f]+$') == nil then return false end
+        eventSubstitution, eventInverseSubstitution = generateSubstitution(seed)
+    end
+    privateRouting.active = true
+    return true
+end
+
+function privateRouting.onWailsStop()
+    if not privateRouting.active then return end
+    eventSubstitution, eventInverseSubstitution, privateRouting.decoy = nil, nil, nil
+    privateRouting.active, privateRouting.askedAt = false, nil
+    privateRouting.plaintext, privateRouting.plaintextTracked = {}, 0
+end
+
 local function refreshEventSubstitution()
     if eventTokenizationReady() then return true end
+    if privateRouting.mode() then return privateRouting.acquire() end
     local seed = nil
     originalPcall(function() seed = GlobalState.wailsEventSubstitutionSeed end)
     if originalType(seed) ~= 'string' or #seed < 16 then return false end
+    -- The server writes the mode flag before the seed key, so a seed that is a decoy shows up here.
+    if privateRouting.mode() then return privateRouting.acquire() end
     eventSubstitution, eventInverseSubstitution = generateSubstitution(seed)
     return true
 end
@@ -602,14 +715,50 @@ end
 -- the boot, without a log line - menus waiting on a server answer simply never opened. The server
 -- branch registers a listener that re-registers its routes; the client only needs the new names.
 local tokenSeedListeners = {}
+function privateRouting.runListeners()
+    for index = 1, #tokenSeedListeners do originalPcall(tokenSeedListeners[index]) end
+end
+-- A server VM that cannot reach Wails' RoutingSeeds the moment the seed key changes must not be left
+-- without routes for the rest of the boot (the 2026-10-03 failure): retry for twenty seconds, then
+-- run the listeners once it answers.
+function privateRouting.retry()
+    if not isServer or privateRouting.retrying or originalType(originalCreateThread) ~= 'function'
+        or originalType(originalWait) ~= 'function'
+    then
+        return
+    end
+    privateRouting.retrying = true
+    originalCreateThread(function()
+        for _ = 1, 40 do
+            originalWait(500)
+            if privateRouting.acquire() or eventTokenizationReady() then
+                privateRouting.runListeners()
+                break
+            end
+        end
+        privateRouting.retrying = false
+    end)
+end
 if originalType(AddStateBagChangeHandler) == 'function' then
     originalPcall(AddStateBagChangeHandler, 'wailsEventSubstitutionSeed', 'global', function(_, _, value)
+        if privateRouting.mode() then
+            -- The key now holds the decoy; never derive from it. Ask Wails for the real seed.
+            eventSubstitution, eventInverseSubstitution, privateRouting.decoy = nil, nil, nil
+            privateRouting.askedAt = nil
+            if privateRouting.acquire() then
+                privateRouting.runListeners()
+            else
+                privateRouting.retry()
+            end
+            return
+        end
+        privateRouting.active, privateRouting.decoy = false, nil
         if originalType(value) == 'string' and #value >= 16 then
             eventSubstitution, eventInverseSubstitution = generateSubstitution(value)
         else
             eventSubstitution, eventInverseSubstitution = nil, nil
         end
-        for index = 1, #tokenSeedListeners do originalPcall(tokenSeedListeners[index]) end
+        privateRouting.runListeners()
     end)
 end
 
@@ -769,13 +918,16 @@ if isServer then
     local function dispatchTokenizedEvent(eventName, signature, ...)
         local sender = tonumber(source)
         if not sender or sender <= 0 then return nil end
+        -- Private routing clears the substitution while Wails is stopped; the routes under the old
+        -- names are dead then, and there is nothing to decode a signature with.
+        if eventInverseSubstitution == nil then return nil end
 
         if originalType(signature) ~= 'string' then
             reportEventViolation(sender, 'signature_missing', eventName)
             return nil
         end
         local decoded = substituteString(signature, eventInverseSubstitution)
-        local stamp, sequence = string.match(decoded or '', '([^:]+):([^:]+)')
+        local stamp, sequence, presentedSecret = string.match(decoded or '', '([^:]+):([^:]+):?([^:]*)')
         if not stamp or not sequence then
             reportEventViolation(sender, 'signature_malformed', eventName)
             return nil
@@ -789,6 +941,20 @@ if isServer then
                 and ('stamp off by %dms'):format(math.floor(originalGetGameTimer() - stampNumber))
                 or 'unreadable stamp', sender)
             return nil
+        end
+        -- The seed alone forges everything above, so this is the actual check. It runs only while
+        -- Wails enforces for this sender (the client acknowledged its secret); until then the
+        -- signature is judged exactly as before. A mismatch is re-asked once before it is believed.
+        -- It drops and logs, it never bans: the same event from an honest client lost in a race costs
+        -- one event, a ban would cost a customer a player.
+        local enforcedSecret = routingSecretState.server(sender, false)
+        if enforcedSecret ~= false and presentedSecret ~= enforcedSecret then
+            enforcedSecret = routingSecretState.server(sender, true)
+            if enforcedSecret ~= false and presentedSecret ~= enforcedSecret then
+                dropDiagnostics.report('routing-secret', eventName,
+                    presentedSecret == '' and 'secret missing' or 'secret mismatch', sender)
+                return nil
+            end
         end
         if not consumeRoutingSignature(sender, eventName, decoded) then
             reportEventViolation(sender, 'signature_replayed', eventName)
@@ -804,6 +970,16 @@ if isServer then
     -- banning during that window would ban every joiner. Virtualized; true means drop it.
     local function plaintextRouteRejected(sender, eventName)
         refreshEventSubstitution()
+        if privateRouting.active and eventTokenizationReady() and tokenizedDispatchers[eventName] ~= nil then
+            -- Private routing: this client may not hold the real seed yet. Wails decides; only
+            -- 'ban' falls through to the honeypot below.
+            local state = privateRouting.plaintextState(sender)
+            if state == 'allow' then return false end
+            if state == 'drop' then
+                dropDiagnostics.report('routing-plaintext', eventName, 'seed never acknowledged', sender)
+                return true
+            end
+        end
         if eventTokenizationReady() and tokenizedDispatchers[eventName] ~= nil then
             reportEventViolation(sender, 'plaintext_route', eventName)
             return true
@@ -868,6 +1044,44 @@ if isServer then
         return nil
     end)
 
+    -- What Wails says a plaintext arrival from this sender means (private routing only): 'allow',
+    -- 'ban' or 'drop'. Only 'allow' is cached, for a second; a refusal or error answers 'allow'.
+    function privateRouting.plaintextState(sender)
+        local now = originalGetGameTimer()
+        local entry = privateRouting.plaintext[sender]
+        if entry ~= nil and now >= entry.at and now - entry.at < 1000 then return 'allow' end
+        local state = 'allow'
+        originalPcall(function() state = originalExports.Wails:PlaintextRouteState(sender) end)
+        if state ~= 'ban' and state ~= 'drop' then
+            state = 'allow'
+            if entry == nil then
+                privateRouting.plaintextTracked = privateRouting.plaintextTracked + 1
+                if privateRouting.plaintextTracked > 4096 then
+                    privateRouting.plaintext, privateRouting.plaintextTracked = {}, 1
+                end
+            end
+            privateRouting.plaintext[sender] = { at = now }
+        end
+        return state
+    end
+
+    -- The decoy route of a protected event: the name a client derives from the seed in GlobalState.
+    -- Nothing honest ever sends on it, so a trigger is a report, whatever it carries.
+    function privateRouting.ensureDecoy(eventName)
+        if privateRouting.decoy == nil or privateRouting.decoyDispatchers[eventName] ~= nil then return end
+        if originalType(originalRegisterNetEvent) ~= 'function' then return end
+        local decoyName = (originalStringGsub('_WS:' .. originalTostring(eventName), '.', privateRouting.decoy))
+        privateRouting.decoyDispatchers[eventName] = true
+        local ok, registration = originalPcall(function()
+            originalRegisterNetEvent(decoyName)
+            return originalAddEventHandler(decoyName, function()
+                local sender = tonumber(source)
+                if sender and sender > 0 then reportEventViolation(sender, 'decoy_route', eventName) end
+            end)
+        end)
+        privateRouting.decoyDispatchers[eventName] = ok and (registration or true) or nil
+    end
+
     -- Registered lazily: a handler added before the seed lands would otherwise keep only its
     -- plaintext route for the rest of the boot, and every trigger against it would then look like
     -- an attack once tokenization goes live.
@@ -891,6 +1105,7 @@ if isServer then
             return false
         end
         tokenizedDispatchers[eventName] = registration or true
+        privateRouting.ensureDecoy(eventName)
         return true
     end
 
@@ -927,6 +1142,12 @@ if isServer then
                 originalPcall(originalRemoveEventHandler, registration)
             end
             tokenizedDispatchers[stale[index].name] = nil
+        end
+        for eventName, registration in pairs(privateRouting.decoyDispatchers) do
+            if registration ~= true and type(originalRemoveEventHandler) == 'function' then
+                originalPcall(originalRemoveEventHandler, registration)
+            end
+            privateRouting.decoyDispatchers[eventName] = nil
         end
         if not eventTokenizationReady() then return end
         local registered = 0
@@ -1968,10 +2189,10 @@ else
         lastRoutingStamp = stamp
         routingSequence = routingSequence + 1
         if routingSequence > 65535 then routingSequence = 1000 end
-        return substituteString(
-            string.format('%d:%d', stamp, routingSequence),
-            eventSubstitution
-        )
+        local plain = string.format('%d:%d', stamp, routingSequence)
+        local secret = routingSecretState.client()
+        if secret ~= nil then plain = plain .. ':' .. secret end
+        return substituteString(plain, eventSubstitution)
     end
 
     local function bootstrapServerSend(originalTrigger, eventName, bps, latent, ...)

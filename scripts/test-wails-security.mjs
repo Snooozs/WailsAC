@@ -8581,7 +8581,7 @@ assert.match(server, /local heartbeatCounters = \{\}/);
 assert.match(server, /ingress\(\):wailsHeartbeatKeyBatch\(src\)/);
 assert.match(
   server,
-  /TriggerClientEvent\(\s*'wails:init',\s*src,\s*token,\s*detectionConfig,\s*transportConfigJson,\s*heartbeatKeyBatchJson,\s*gameplayProofEnabled,\s*WailsSessionSecurityPrivate\.detectionConfigRevision,\s*WailsSessionSecurityPrivate\.gameplayProofRevision,\s*\(Wails\.NativeWatch and Wails\.NativeWatch\.revisions and Wails\.NativeWatch\.revisions\[src\]\) or 0,\s*Wails\.NativeWatch ~= nil[\s\S]*Wails\.NativeWatch\.active\[src\] == true,\s*WailsSessionSecurityPrivate\.legacyDetectionPolicy,[\s\S]*?DEV\s*\)/,
+  /TriggerClientEvent\(\s*'wails:init',\s*src,\s*token,\s*detectionConfig,\s*transportConfigJson,\s*heartbeatKeyBatchJson,\s*gameplayProofEnabled,\s*WailsSessionSecurityPrivate\.detectionConfigRevision,\s*WailsSessionSecurityPrivate\.gameplayProofRevision,\s*\(Wails\.NativeWatch and Wails\.NativeWatch\.revisions and Wails\.NativeWatch\.revisions\[src\]\) or 0,\s*Wails\.NativeWatch ~= nil[\s\S]*Wails\.NativeWatch\.active\[src\] == true,\s*WailsSessionSecurityPrivate\.legacyDetectionPolicy,[\s\S]*?DEV,[\s\S]*?WailsSessionSecurityPrivate\.routingEnvelope\(src\)\s*\)/,
 );
 assert.match(client, /local heartbeatKeyBatch = \{\}/);
 assert.doesNotMatch(client, /ghbzsregf783t2zgrfezdugfv827rg287fb27gfs8dfb83beguiheriughsg79r8ze73g389rbge7gvf387/, "the old hardcoded heartbeat key must not remain in the client");
@@ -14720,6 +14720,10 @@ const nativeWatchInitVector = `
   local function sanitizeDetectionConfig(value) return value end
   Trusted.sanitizeLegacyDetectionPolicy = function(value) return value end
   Trusted.legacyDetectionPolicyCompatible = function() return true end
+  -- The routing field of the init envelope: absent is valid, and the collision branch below returns
+  -- before anything is stored.
+  Trusted.validRoutingEnvelope = function(envelope) return envelope == nil end
+  Trusted.storeRoutingEnvelope = function() error("a rejected init must not store the routing field") end
   local function isValidPolicyRevision(value)
     return type(value) == "number" and value == math.floor(value) and value >= 0
   end
