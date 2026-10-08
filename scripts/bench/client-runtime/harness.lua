@@ -509,7 +509,19 @@ local function hostTriggerServerEventInternal(eventName, payload, len)
     local args = mpUnpackArgs(payload)
     serverInbox[#serverInbox + 1] = { name = eventName, args = args }
 end
+local BENCH_INTEGRATED = 30 -- res_1..res_30 count as integrated resources with one shared.lua copy
+local hostExportAnswers = 0
 local function hostTriggerEventInternal(eventName, payload, len)
+    local index = eventName:match('^__cfx_export_res_(%d+)_WailsIsAlive$')
+    if index and tonumber(index) <= BENCH_INTEGRATED then
+        -- The handler of another resource VM: it hands its function to the callback it is given.
+        local args = mpUnpackArgs(payload)
+        local callback = args and args[1]
+        if type(callback) == 'function' then
+            hostExportAnswers = hostExportAnswers + 1
+            callback(function() return true, 0 end)
+        end
+    end
     dispatchEvent(eventName, payload, '')
 end
 
@@ -578,9 +590,18 @@ local defaults = {
     GetResourceState = function(r) for _, n in ipairs(resourceList) do if n == r then return 'started' end end return 'missing' end,
     GetNumResources = function() return #resourceList end,
     GetResourceByFindIndex = function(i) return resourceList[i + 1] end,
-    GetNumResourceMetadata = function(res, key) return 0 end,
+    GetNumResourceMetadata = function(res, key)
+        local n = res:match('^res_(%d+)$')
+        if n and tonumber(n) <= 30 and key == 'client_script' then return 2 end
+        return 0
+    end,
     GetResourceMetadata = function(res, key, i)
         if res == 'Wails' and key == 'version' then return '0.2.49' end
+        local n = res:match('^res_(%d+)$')
+        if n and tonumber(n) <= 30 then
+            if key == 'wails_shared_integration' and i == 0 then return '6' end
+            if key == 'client_script' then return i == 0 and '@Wails/stuff/shared/shared.lua' or 'client/main.lua' end
+        end
         return nil
     end,
     LoadResourceFile = function(res, path)
@@ -1012,6 +1033,7 @@ local function processServer()
     if S.initSent and not S.admitted and S.heartbeats >= 3 and S.liveStates >= 4 then
         S.admitted = true
         sendControl('session_gate', { phase = 'admitted', admitted = true })
+        triggerNet('wails:resource-catalog:update', S.token, resourceList)
         if VERBOSE then io.stderr:write('[server] admitted at t=' .. (nowMs - 1000000) .. '\n') end
     end
 end

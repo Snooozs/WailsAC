@@ -1372,6 +1372,7 @@ do
     Trusted.SignalInstalledRuntimeReady = Trusted.PublicSurface.deny
     Trusted.SignalClientLoaderReady = Trusted.PublicSurface.deny
     Trusted.SignalEventCanary = Trusted.PublicSurface.deny
+    Trusted.ProbeExportHandlers = Trusted.PublicSurface.deny
     if Trusted.type(Trusted.debug.getupvalue) == 'function'
         and Trusted.type(trustedTriggerServerEvent) == 'function'
     then
@@ -1442,6 +1443,23 @@ do
         Trusted.SignalEventCanary = function(name, nonce)
             local payload = trustedMsgpackPackArgs(Trusted.tostring(name), { Trusted.tostring(nonce) })
             return trustedTriggerEventInternal('gameEventTriggered', payload, payload:len())
+        end
+        -- AntiResourceHijack: asks one export event how many handlers answer it. Cfx exports are
+        -- local events whose handlers each hand their function to the callback they are given, so
+        -- the number of calls is the number of handlers. The name is confined to the export
+        -- namespace and the only payload is a counter, so this cannot dispatch anything else.
+        Trusted.ProbeExportHandlers = function(eventName)
+            if Trusted.type(eventName) ~= 'string' or #eventName > 200
+                or Trusted.string.sub(eventName, 1, 13) ~= '__cfx_export_'
+            then
+                return nil
+            end
+            local answers = 0
+            local payload = trustedMsgpackPackArgs(function() answers = answers + 1 end)
+            if not Trusted.pcall(trustedTriggerEventInternal, eventName, payload, payload:len()) then
+                return nil
+            end
+            return answers
         end
         Trusted.eventBridgeReady = true
     else
@@ -8833,6 +8851,7 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.resourceCatalogUpdate, funct
     end
     trustedSessionState.expectedResources = expected
     trustedSessionState.resourceHeartbeats = {}
+    Trusted.ExportOwnership.seen = {}
     trustedSessionState.resourceCatalogReady = true
     trustedSessionState.resourceCatalogGraceUntil = (privatePinnedNative('GetGameTimer')() + 30000) % 4294967296
 end)
@@ -8858,10 +8877,74 @@ Trusted.poolNewEntities = LPH_NO_VIRTUALIZE(function(pool, known)
     end
     return current, fresh
 end)
+-- Every export registered here, with how many handlers each name must have: AntiResourceHijack asks
+-- the export events who answers and compares.
+Trusted.ExportRegistrations = {}
 Trusted.registerInstalledActionExport = function(name, fn)
-    return internalAddEventHandler('__cfx_export_Wails_' .. name, function(setCallback)
+    local registered = internalAddEventHandler('__cfx_export_Wails_' .. name, function(setCallback)
         Trusted.pcall(setCallback, fn)
     end) ~= nil
+    if registered then
+        Trusted.ExportRegistrations[name] = (Trusted.ExportRegistrations[name] or 0) + 1
+    end
+    return registered
+end
+-- AntiResourceHijack (export ownership) and the export half of AntiResourceStop. Pure judgement
+-- helpers; the resourceLiveness worker owns cadence, strikes and reporting.
+-- A Cfx export is a local event whose handlers each hand their function to the callback they are
+-- given. A second handler on one of Wails' exports, or a second one on a resource's WailsIsAlive,
+-- lets other code answer in Wails' place: that is a hijack, and no sealed global is involved.
+-- A WailsIsAlive handler that was there and is gone while the resource still reads as started is a
+-- stopped runtime that GetResourceState and the cached export no longer show.
+Trusted.ExportOwnership = {
+    resourceRotation = 6,
+    ownWindowMs = 45000,
+    resourceWindowMs = 150000,
+    phase = 0,
+    seen = {},
+}
+function Trusted.ExportOwnership.judgeOwn(registrations, probe, observed)
+    for name, expected in Trusted.pairs(registrations) do
+        local found = probe('__cfx_export_Wails_' .. name)
+        if observed ~= nil then observed[name] = found end
+        if Trusted.type(found) == 'number' and (found > expected or found == 0) then
+            return name, found, expected
+        end
+    end
+    return nil
+end
+function Trusted.ExportOwnership.declaredCopies(resourceName, metadataCount, metadataValue)
+    local copies = 0
+    for _, key in Trusted.ipairs({ 'client_script', 'shared_script' }) do
+        local countOk, total = Trusted.pcall(metadataCount, resourceName, key)
+        if not countOk or Trusted.type(total) ~= 'number' then return nil end
+        for index = 0, total - 1 do
+            local valueOk, value = Trusted.pcall(metadataValue, resourceName, key, index)
+            if valueOk and Trusted.type(value) == 'string'
+                and (Trusted.string.find(value, 'stuff/shared/shared.lua', 1, true)
+                    or Trusted.string.find(value, 'stuff/shared/shared.js', 1, true))
+            then
+                copies = copies + 1
+            end
+        end
+    end
+    return copies
+end
+-- One resource's WailsIsAlive export. Returns 'hijack' (more handlers than the manifest declares
+-- copies of the shared script), 'vanished' (it answered before, now nothing does) or nil.
+function Trusted.ExportOwnership.judgeResource(resourceName, probe, metadataCount, metadataValue)
+    local found = probe('__cfx_export_' .. resourceName .. '_WailsIsAlive')
+    if Trusted.type(found) ~= 'number' then return nil end
+    if found == 0 then
+        if Trusted.ExportOwnership.seen[resourceName] == true then return 'vanished', found end
+        return nil
+    end
+    Trusted.ExportOwnership.seen[resourceName] = true
+    if found > 1 then
+        local declared = Trusted.ExportOwnership.declaredCopies(resourceName, metadataCount, metadataValue)
+        if declared ~= nil and found > declared then return 'hijack', found, declared end
+    end
+    return nil
 end
 if Trusted.registerInstalledActionExport then
     Trusted.InstalledPersistentObservationNatives = {
@@ -14683,6 +14766,7 @@ end)
         if Trusted.type(resourceName) ~= 'string' then return end
         resetStrike('resource-heartbeat:' .. resourceName)
         trustedSessionState.resourceHeartbeats[resourceName] = nil
+        Trusted.ExportOwnership.seen[resourceName] = nil
         local now = native('GetGameTimer', 0)
         local graceRemaining = (trustedSessionState.resourceCatalogGraceUntil - now) % 4294967296
         local catalogGrace = graceRemaining > 0 and graceRemaining < 2147483648
@@ -14711,6 +14795,7 @@ end)
     internalAddEventHandler('onClientResourceStop', function(resourceName)
         if Trusted.type(resourceName) ~= 'string' then return end
         trustedSessionState.resourceHeartbeats[resourceName] = nil
+        Trusted.ExportOwnership.seen[resourceName] = nil
         if resourceName == native('GetCurrentResourceName', 'Wails') then
             local state = suite.states
             if state.pickupSuppressionApplied and Trusted.type(state.pickupHashes) == 'table' then
@@ -14886,6 +14971,85 @@ end)
                         end
                     end
                 end
+            end
+
+            -- Export ownership: who answers Wails' own exports, and who still answers a resource's
+            -- WailsIsAlive. One probe is one local event, so Wails' own exports are asked every scan
+            -- and the resources a sixth at a time (ExportOwnership.resourceRotation). Nothing here
+            -- reads GetResourceState except to confirm a vanished export of a resource that still
+            -- claims to be started.
+            -- Own do-block: the continue label below may not sit in the scope of a local.
+            do
+            local hijackOn, stopOn = enabled('AntiResourceHijack'), enabled('AntiResourceStop')
+            if hijackOn or stopOn then
+                local ownership = Trusted.ExportOwnership
+                local probe = Trusted.ProbeExportHandlers
+                if hijackOn then
+                    -- DevMode only: the handler count of every export, so a live run shows what Cfx
+                    -- really answers (expected 1 each).
+                    local observed = clientDevMode and {} or nil
+                    local exportName, found, expected = ownership.judgeOwn(
+                        Trusted.ExportRegistrations, probe, observed
+                    )
+                    if observed ~= nil then
+                        local parts = {}
+                        for exportKey, answers in Trusted.pairs(observed) do
+                            parts[#parts + 1] = exportKey .. '=' .. Trusted.tostring(answers)
+                        end
+                        Trusted.devLog('export-owner: ' .. Trusted.table.concat(parts, ' '))
+                    end
+                    if exportName ~= nil then
+                        confirm(
+                            'AntiResourceHijack', 'export-owner:' .. exportName, 2, ownership.ownWindowMs,
+                            'Wails export ' .. exportName .. ' has ' .. Trusted.tostring(found)
+                                .. ' handlers, expected ' .. Trusted.tostring(expected)
+                        )
+                    end
+                end
+                ownership.phase = (ownership.phase + 1) % ownership.resourceRotation
+                local metadataCountFn = privatePinnedNative('GetNumResourceMetadata')
+                local metadataValueFn = privatePinnedNative('GetResourceMetadata')
+                local stateFn = privatePinnedNative('GetResourceState')
+                local ownName = native('GetCurrentResourceName', 'Wails')
+                local position, probed = 0, 0
+                for resourceName in Trusted.pairs(trustedSessionState.expectedResources) do
+                    position = position + 1
+                    if position % ownership.resourceRotation == ownership.phase
+                        and resourceName ~= '_cfx_internal' and resourceName ~= ownName
+                    then
+                        local markerOk, marker = Trusted.pcall(
+                            metadataValueFn, resourceName, 'wails_shared_integration', 0
+                        )
+                        if markerOk and (marker == '6' or marker == 'guard') then
+                            local verdict, found, declared = ownership.judgeResource(
+                                resourceName, probe, metadataCountFn, metadataValueFn
+                            )
+                            if verdict == 'hijack' and hijackOn then
+                                confirm(
+                                    'AntiResourceHijack', 'export-owner:' .. resourceName, 2,
+                                    ownership.resourceWindowMs,
+                                    'Resource ' .. resourceName .. ' has ' .. Trusted.tostring(found)
+                                        .. ' liveness handlers, its manifest declares ' .. Trusted.tostring(declared)
+                                )
+                            elseif verdict == 'vanished' and stopOn then
+                                local stateOk, stateValue = Trusted.pcall(stateFn, resourceName)
+                                if stateOk and stateValue == 'started' then
+                                    confirm(
+                                        'AntiResourceStop', 'resource-export:' .. resourceName, 2,
+                                        ownership.resourceWindowMs,
+                                        'Installed client resource lost its liveness export: ' .. resourceName,
+                                        'resource'
+                                    )
+                                end
+                            end
+                            probed = probed + 1
+                            if probed % 8 == 0 then
+                                waitForGameplayDetection('resourceLiveness', 10, true)
+                            end
+                        end
+                    end
+                end
+            end
             end
             ::continueResourceScan::
             commitGameplayDetection('resourceLiveness', true)

@@ -493,6 +493,7 @@ export const DETECTION_GROUPS = [
       "AntiNoCombatDamages",
       "AntiResourceStop",
       "AntiResourceInjection",
+      "AntiResourceHijack",
       "AntiMonitorInjection",
       "AntiCodeInjection",
       "AntiExecutorApi",
@@ -685,6 +686,7 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   AntiNoCombatDamages: false,
   AntiResourceStop: false,
   AntiResourceInjection: false,
+  AntiResourceHijack: false,
   AntiMonitorInjection: false,
   AntiCodeInjection: false,
   AntiRemoteSpawn: false,
@@ -799,6 +801,7 @@ export const UNVERIFIED_DETECTIONS: readonly string[] = [
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiNativeHookSpoof",
   "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits",
   "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit",
+  "AntiResourceHijack",
 ];
 
 /** Client-created entities never carry server provenance: an installed hook mints an entity intent
@@ -1149,7 +1152,7 @@ export const BAN_HOLOGRAM_SETTING_MIN_VERSION = "0.4.26";
  * as BAN_HOLOGRAM_SETTING_MIN_VERSION: at least the version this change is actually published as,
  * and the resource goes out before the Panel (Regel Nr. 4 in AGENTS.md). */
 export const ANTI_ESP_SETTING_MIN_VERSION = "0.4.27";
-export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit"];
+export const CONFIGURATION_KEYS_SINCE_WIDE_POLICY: readonly string[] = ["AntiNativeHookSpoof", "AntiVehicleTelekinesis", "AntiTaskSpam", "AntiSelfRevive", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit", "AntiResourceHijack"];
 
 /** Canonical serializer shared by Panel writes and ingress reads. Prisma's `Int` is JSON-safe,
  * but retain explicit runtime guards so a rolling deployment or malformed test fixture cannot

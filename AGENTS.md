@@ -2514,6 +2514,40 @@ deployed/getestet.
   - **Gemeinsame Grenze:** Ein Tail-Call `return Native(...)` ohne weiteren Resource-Frame sieht aus wie
   injiziert. Kein legitimer `return CreateThread(...)` in 58 Thread-Starts der ESX-/QBCore-Quellen.
   Gefälschte Chunk-Namen prüft seit 2026-09-27 die Herkunftsprüfung gegen die Datei.
+- **Export-Besitz: `AntiResourceHijack` und der Export-Teil von `AntiResourceStop` (Stand 2026-10-08, von
+  Claude; nach Regel Nr. 2 autorisiert, Schalter aus und in der Beta-Liste; nie auf einem FXServer oder
+  Client gelaufen, Checkliste in TODO.md).** Ein Cfx-Export ist ein lokales Event `__cfx_export_<res>_<name>`,
+  dessen Handler jeder die eigene Funktion an den übergebenen Callback reicht. Ein zweiter Handler auf
+  einem Wails-Export (oder auf dem `WailsIsAlive` einer Resource) lässt anderen Code an Wails' Stelle
+  antworten — ein Hijack, ohne dass ein versiegelter Global berührt wird. `Trusted.ProbeExportHandlers`
+  (`client.lua`, gepinnter `TriggerEventInternal`, nur der Namensraum `__cfx_export_`, Nutzlast ist ein
+  Zähler) fragt ein Export-Event und zählt die Antworten. Zwei Urteile im `resourceLiveness`-Worker,
+  beide über `confirm()` (zwei Treffer, kein eigener Ban-Pfad):
+  * **Eigene Exports:** `Trusted.registerInstalledActionExport` zählt jede Registrierung in
+    `Trusted.ExportRegistrations`; jeder Scan (8,5–11,5 s) fragt jeden dieser Exports, mehr Antworten als
+    Registrierungen oder keine ist ein Fund (`export-owner:<name>`, Fenster 45 s).
+  * **`WailsIsAlive` pro Resource:** ein Sechstel der instrumentierten Resources pro Scan
+    (`resourceRotation`, Fenster 150 s). Mehr Antworten als das Manifest Kopien des Shared-Scripts deklariert
+    (`shared.lua` und `shared.js` je eine, `client_script` und `shared_script` zählen) ist `hijack`; ein
+    nicht lesbares Manifest verurteilt nie. Antwortet eine Resource nicht mehr, die vorher geantwortet
+    hat (`ExportOwnership.seen`, gelöscht bei Start, Stopp und Katalogwechsel), und `GetResourceState` sagt
+    noch `started`, ist das `vanished` und ein Treffer für `AntiResourceStop` (Server-`resource`-Grant nimmt
+    aus). Das ist unabhängig von `GetResourceState` und vom Export-Cache, den der bestehende Heartbeat-Pfad
+    nutzt.
+  Grenzen, offen gesagt: Event-Handler leben pro Lua-VM, ein Cheat kann Wails' Handler nicht aus seiner VM
+  entfernen — er kann nur welche hinzufügen, und das sieht die Zählung. Wer in Wails' eigene VM oder die VM
+  einer instrumentierten Resource injiziert, ist ein Injection-Fall (Herkunftsprüfung, Slot-Wächter), keiner
+  dieser Lane. Ein Hook unterhalb von Lua (`MachoHookNative`) auf `TriggerEventInternal` o. Ä. bleibt
+  unsichtbar. **Bewusst nicht gebaut:** (1) ein Pulse pro `CreateThread` mit `Wait`-Zeit an den Server —
+  jeder Wait jedes Threads jeder Resource wäre ein Hook mit Kosten auf dem Hauptthread, und der
+  Resource-Puls (eigener Thread in jeder instrumentierten Resource) deckt den Tod der Resource ab, nicht den
+  eines einzelnen fremden Threads; (2) eine servergetriebene Resource-Liveness-Challenge — der Client kennt
+  den Katalog und die Antwort, die der Server verlangen könnte, bereits, ein Beweis aus der Resource-VM ist
+  gegenüber einem Angreifer mit Prozesskontrolle nicht möglich; (3) eine Server-Variante der Zählung:
+  ein kompromittierter Server-Resource ist keinem Spieler zuzuordnen, ein Fund könnte nur das Gate für alle
+  schließen. Test: `scripts/test-export-hijack.mjs` (echte Lua-VM mit nachgebautem Event-Dispatcher, 14
+  Mutationen). **Messen vor dem Einschalten:** die Zählung ist Event-Dispatch an alle VMs; resmon mit
+  Schalter an auf einem Server mit 200+ Resources.
 - **Herkunftsprüfung über den ganzen Stack (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert;
   läuft unter `AntiCodeInjection`/`AntiThreadInjection`, beide aus; nie auf einem FXServer gelaufen).**
   `provenance.check` in `shared.lua` (Client) ersetzt für die Wächter den Erste-Treffer-Walk von

@@ -1,5 +1,18 @@
 # TODO
 
+- [ ] **Livetest `AntiResourceHijack` und der Export-Teil von `AntiResourceStop` (Stand 2026-10-08, Beta, aus).**
+      Gebaut und in einer Lua-VM geprüft (`test-export-hijack.mjs`), nie auf einem echten Client gelaufen. Die
+      Prüfung hängt an drei Annahmen über Cfx, die nur ein Livetest beantwortet: (1) lässt sich ein Cfx-Export-Event
+      per `TriggerEventInternal` mit einer Funktion als Payload auslösen, und ruft **jeder** Handler den Callback
+      genau einmal (Zeile im Dev-Log: Zahl der Antworten pro Wails-Export, erwartet überall 1)? (2) Antwortet
+      ein JS-Resource-`shared.js` mit eigenem `WailsIsAlive` zusätzlich zum Lua-Handler (Resource mit beiden
+      Dateien, erwartet 2 und kein Report)? (3) Sinkt die Zahl auf 0, wenn eine Resource clientseitig gestoppt wird
+      (Menü-`StopResource`, danach `GetResourceState` hooken: `vanished` muss nach zwei Proben greifen)? Gegentests
+      ohne Report: `restart <resource>` und `ensure` auf dem Server, Resource-Update per txAdmin, Clientloader an,
+      Escrow-Resource, `monitor` (Guard-Block). Hijack-Test: ein Skript, das `AddEventHandler('__cfx_export_Wails_
+      IsInstalledEventIgnored', ...)` registriert, muss zwei Proben später den Report auslösen. resmon/Bench mit
+      eingeschaltetem Schalter auf 200+ Resources messen (rund 15 Proben für Wails' Exports pro Scan plus ein Sechstel
+      der Resources). `AntiResourceHijack` aus der Beta-Liste nehmen erst nach diesem Lauf.
 - [ ] **Livetest Anti ESP (Beta, vor jedem Kundeneinsatz zwingend).** Gebaut und statisch/in einer Lua-VM
       geprüft, nie auf einem FXServer oder echten Client gelaufen. Auf einer Testbox mit 2+ Clients und einem
       echten ESP-Menü: (1) Schalter an: verschwinden verdeckte/abgewandte Spieler im ESP, und poppen sie beim

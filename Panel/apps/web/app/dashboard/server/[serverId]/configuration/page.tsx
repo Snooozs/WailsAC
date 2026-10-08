@@ -214,7 +214,7 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     title: "Misc Detections",
     description: "Resource, task and voice protection",
     detections: [
-      "AntiResourceStop", "AntiResourceInjection", "AntiMonitorInjection", "AntiCodeInjection",
+      "AntiResourceStop", "AntiResourceInjection", "AntiResourceHijack", "AntiMonitorInjection", "AntiCodeInjection",
       "AntiExecutorApi", "AntiThreadInjection", "AntiTxAdminSpoof", "AntiDevTools",
       "AntiClearTasks", "AntiBurnPlayer", "AntiVoiceExploits", "ForcedAnimationBlock",
     ],
@@ -574,6 +574,9 @@ function optionDescription(key: string) {
   }
   if (key === "AntiExecutorApi") {
     return "Detects cheat executors.";
+  }
+  if (key === "AntiResourceHijack") {
+    return "Detects cheat menus that take over the anticheat's or your resources' interfaces. Test on staging first.";
   }
   if (key === "AntiThreadInjection") {
     return "Detects cheat menus starting their own code inside your resources. Test on staging first.";

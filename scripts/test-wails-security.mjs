@@ -17821,8 +17821,8 @@ const legacyDetectionItems = [...detectionGroupsBlock.matchAll(/items:\s*\[([\s\
 // 143 since AntiNoClipDescent was removed (2026-10-02), 144 with AntiChangeOutfit (2026-10-05),
 // 146 with AntiHeadingNoClip and AntiNoGround (2026-10-07), 139 after seven switches were folded into
 // NoClip (AntiFrozenNoClip, AntiMovementStateAbuse, AntiSlowNoClip, AntiHeadingNoClip, AntiNoGround) and
-// AntiFreeCam (AntiFreeCamInput, AntiFreeCamLookAway) the same day.
-assert.equal(legacyDetectionItems.length, 139, "legacy/current detection catalog unexpectedly changed");
+// AntiFreeCam (AntiFreeCamInput, AntiFreeCamLookAway) the same day, 140 with AntiResourceHijack (2026-10-08).
+assert.equal(legacyDetectionItems.length, 140, "legacy/current detection catalog unexpectedly changed");
 assert.equal(new Set(legacyDetectionItems).size, legacyDetectionItems.length, "duplicate detection catalog item");
 const defaultDetectionBlock = blockBetween(
   sharedTypes,
