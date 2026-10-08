@@ -3728,6 +3728,11 @@ const WailsTransportV2 = (() => {
         // shared.lua drop diagnostics: four short strings, throttled per kind and event on the
         // client and capped at 30 per minute by Wails' own export. Devlog only, never a verdict.
         installed_drop: Object.freeze({ maxBytes: 2 * 1024, burst: 30 }),
+        // The acknowledgement of the routing secret: one 32-hex string, sent once per
+        // transport_ready. A kind missing from this table is `unsupported_message_type`, which
+        // replaces the session: without this entry every join ended in "Secure client transport
+        // failed" (2026-10-08, found on the owner's test server).
+        routing_secret_ack: Object.freeze({ maxBytes: 1024, burst: 4 }),
     });
     const MAX_UINT64 = (1n << 64n) - 1n;
     // Keep carrier names within conservative lengths while retaining distinct lanes for selective

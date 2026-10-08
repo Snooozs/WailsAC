@@ -14,6 +14,9 @@ for action = 1, 4 do
     RegisterNetEvent(resourceName .. ':action' .. action, function(payload)
         local src = source
         hits = hits + 1
+        -- Counted outside the workload's own state so the harness can compare it with what the
+        -- ghosts sent: an event that never arrives is a routing fault, not a cheaper run.
+        __benchActionHits = (__benchActionHits or 0) + 1
         local player = players[src]
         if not player then
             player = { actions = 0 }

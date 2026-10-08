@@ -937,7 +937,10 @@ local function playerAny(src)
 end
 
 local kvp = {}
+-- BENCH_DECOY=1 turns on private routing (convar wails_decoy_seed): GlobalState then holds a decoy and the
+-- ghosts must use the real seed from the routing field of wails:init.
 local convars = { onesync_population = 'false', onesync = 'on', sv_filterRequestControl = '0',
+    wails_decoy_seed = os.getenv('BENCH_DECOY') == '1' and '1' or nil,
     sv_enableNetworkedSounds = 'true', sv_enableNetworkedPhoneExplosions = 'true',
     sv_enableNetworkedScriptEntityStates = 'true', sv_hostname = 'Bench Server', sv_maxclients = '64' }
 
@@ -1467,6 +1470,12 @@ fakeIngress.wailsCheckCallSequence = function()
     return callSequence
 end
 fakeIngress.wailsResourceBootId = function() return string.rep('b', 64) end
+-- ingress.js wailsRoutingSecret: 16 CSPRNG bytes, hex. Deterministic here (a seeded counter).
+local routingSecretCounter = 0
+fakeIngress.wailsRoutingSecret = function()
+    routingSecretCounter = routingSecretCounter + 1
+    return string.format('%032x', 0xA11CE + routingSecretCounter)
+end
 fakeIngress.wailsHashIntegrityContent = function(content)
     local h = 0
     for i = 1, #content, 97 do h = (h * 31 + content:byte(i)) % 4294967296 end
@@ -1906,9 +1915,13 @@ local function ghostProcessInbox(g)
                 config = a[2], configRevision = a[6], proofEnabled = a[5] == true, proofRevision = a[7],
                 nativeWatchRevision = a[8] or 0, nativeWatchEnabled = a[9] == true, legacy = a[10], dev = a[11] == true,
             }
+            -- The routing field is the last argument of wails:init (client.lua keeps it and the
+            -- instrumented resources fetch it through GetRoutingSecret / GetRoutingSeed).
+            if type(a[12]) == 'table' then g.routing = a[12] end
             if not g.transportReady then
                 g.transportReady = true
                 ghostSendMessage(g, 'transport_ready', {})
+                if g.routing then ghostSendMessage(g, 'routing_secret_ack', { secret = g.routing.secret }) end
                 g.nextHeartbeatAt = nowMs + 300
                 g.nextLiveStateAt = nowMs + 200
                 g.nextParityAt = nowMs + 500
@@ -1984,8 +1997,8 @@ local function pick(list) return list[math.floor(trafficRandom() * #list) + 1] e
 -- copied from shared.lua's generateSubstitution). A wrong port shows up at once: every event would
 -- be reported as a signature violation and ban the ghost, which invalidates the run.
 local routing = { seed = nil, substitution = nil }
-local function routingSubstitution()
-    local seed = stateBags.values.global and stateBags.values.global.wailsEventSubstitutionSeed
+local function routingSubstitution(realSeed)
+    local seed = realSeed or (stateBags.values.global and stateBags.values.global.wailsEventSubstitutionSeed)
     if seed == routing.seed then return routing.substitution end
     routing.seed = seed
     if type(seed) ~= 'string' or #seed < 16 then routing.substitution = nil return nil end
@@ -2013,11 +2026,14 @@ local function ghostResourceEvent(g, resource, action)
     local eventName = resource .. ':action' .. action
     g.routingSequence = (g.routingSequence or 1000) + 1
     local payload = { value = g.routingSequence, action = action, note = 'bench' }
-    local substitution = BENCH.shared ~= 'off' and routingSubstitution() or nil
+    local substitution = BENCH.shared ~= 'off' and routingSubstitution(g.routing and g.routing.seed or nil) or nil
     if measuring then count('c2s:resource') end
+    BENCH.resourceSent = (BENCH.resourceSent or 0) + 1
     if substitution then
         local tokenName = ('_WS:' .. eventName):gsub('.', substitution)
-        local signature = string.format('%d:%d', math.floor(nowMs), g.routingSequence):gsub('.', substitution)
+        local plain = string.format('%d:%d', math.floor(nowMs), g.routingSequence)
+        if g.routing then plain = plain .. ':' .. g.routing.secret end
+        local signature = plain:gsub('.', substitution)
         triggerFromNet(tokenName, g.id, signature, payload)
     else
         triggerFromNet(eventName, g.id, payload)
@@ -2335,6 +2351,20 @@ for label, v in pairs(stats) do
     rows[#rows + 1] = { label = label, self = self, resumes = resumes, natives = natives }
 end
 table.sort(rows, function(a, b) return a.self > b.self end)
+-- Every tokenized event a ghost sent has to reach the resource's handler: routing that drops events
+-- (a wrong signature, a missing secret, a route that was never registered) would otherwise just look
+-- like a cheaper run. A few in flight at the end are normal.
+if BENCH.resources > 0 and (BENCH.resourceSent or 0) > 0 then
+    local delivered = 0
+    for name, rt in pairs(runtimes) do
+        if name ~= 'Wails' then delivered = delivered + (tonumber(rawget(rt.env, '__benchActionHits')) or 0) end
+    end
+    print(string.format('RESOURCE EVENTS sent=%d delivered=%d (%.1f%%)', BENCH.resourceSent, delivered,
+        100 * delivered / BENCH.resourceSent))
+    if delivered < BENCH.resourceSent * 0.97 then
+        incident('ROUTING', ('only %d of %d resource events were delivered'):format(delivered, BENCH.resourceSent))
+    end
+end
 print(string.format('measured %.1fs (after %.0fs warmup), players=%d admitted=%d, gate=%s, incidents=%d',
     measuredSeconds, WARMUP_MS / 1000, PLAYER_COUNT, admitted, tostring(serverInternals.gateOpen()), #incidents))
 print(string.format('%-46s %12s %10s %10s', 'thread', 'self us/s', 'resumes/s', 'natives/s'))

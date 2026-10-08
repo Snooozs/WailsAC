@@ -927,14 +927,17 @@ local function processNui()
             local t = msg.type
             S.counts['nui:' .. tostring(t)] = (S.counts['nui:' .. tostring(t)] or 0) + 1
             if t == 'secure_transport_capability_challenge' then
+                S.browserCapability = msg.browserCapability
                 nuiTrigger('secure_transport_browser_confirm', { challenge = msg.data and msg.data.challenge, browserCapability = msg.browserCapability })
             elseif t == 'secure_transport_init' then
-                nuiTrigger('secure_transport_ready', { sessionId = S.transport.sessionId, epoch = S.transport.epoch })
+                nuiTrigger('secure_transport_ready', { sessionId = S.transport.sessionId, epoch = S.transport.epoch, browserCapability = msg.browserCapability })
             elseif t == 'secure_transport_send' then
                 local d = msg.data or msg
                 local kind = d.messageType
+                S.activeCapability = msg.browserCapability or d.browserCapability or S.activeCapability
                 S.counts['c2s:' .. tostring(kind)] = (S.counts['c2s:' .. tostring(kind)] or 0) + 1
                 if kind == 'live_state' then S.liveStates = S.liveStates + 1 end
+                if kind == 'routing_secret_ack' then S.routingAck = d.payload and d.payload.secret end
                 if kind == 'detection_report' then
                     if VERBOSE then io.stderr:write('[report] ' .. json.encode(d.payload or {}) .. '\n') end
                     S.pendingAcks = S.pendingAcks or {}
@@ -981,8 +984,13 @@ local function sendInit()
         s2cLanes = { hex(32), hex(48), hex(64) },
     }
     local legacy = dofile(DATA_DIR .. 'legacy-policy.lua')(PROFILE)
+    -- The last field of wails:init is the routing field (server.lua routingEnvelope): a secret, and in
+    -- private routing the real event seed. client.lua must accept it and acknowledge it after
+    -- transport_ready, or every join would be wrong on a real server.
+    S.routingEnvelope = { secret = string.format('%032x', 0xA11CE) }
+    if os.getenv('BENCH_DECOY') == '1' then S.routingEnvelope.seed = string.rep('5e', 32) end
     triggerNet('wails:init', S.token, buildConfig(), json.encode(S.transport), heartbeatKeyBatchJson(320),
-        false, 1, 1, 0, false, legacy, false)
+        false, 1, 1, 0, false, legacy, false, S.routingEnvelope)
     S.initSent = true
     S.browserReadyPending = true
 end
@@ -1025,6 +1033,15 @@ local function processServer()
         S.browserReadyPending = false
         local r = nuiTrigger('secure_transport_browser_ready', {})
         if VERBOSE then io.stderr:write('[nui] browser_ready -> ' .. json.encode(r or {}) .. '\n') end
+    end
+    -- The harness never receives secure_transport_init, so the page's transport_ready is driven here with
+    -- the real capability from the challenge. client.lua answers it with transport_ready and, when the
+    -- init carried a routing field, the routing_secret_ack.
+    if S.initSent and S.activeCapability and not S.transportReadyTried then
+        S.transportReadyTried = true
+        S.transportReadyResult = nuiTrigger('secure_transport_ready', {
+            sessionId = S.transport.sessionId, epoch = S.transport.epoch, browserCapability = S.activeCapability,
+        })
     end
     if S.initSent and not S.readySent and S.heartbeats >= 3 then
         S.readySent = true
@@ -1161,6 +1178,13 @@ table.sort(rows, function(a, b)
     return a.self > b.self
 end)
 print(string.format('measured %.1fs (after 30s warmup), admitted=%s, heartbeats=%d, liveStates=%d', measuredSeconds, tostring(S.admitted), S.heartbeats, S.liveStates))
+print(string.format('routing field accepted and acknowledged: %s', tostring(S.routingAck == S.routingEnvelope.secret)))
+if S.routingAck ~= S.routingEnvelope.secret or not S.admitted then
+    io.stderr:write(string.format('INVALID RUN: routing ack=%s expected=%s admitted=%s\n', tostring(S.routingAck), tostring(S.routingEnvelope.secret), tostring(S.admitted)) .. '  transport_ready callback: ' .. json.encode(S.transportReadyResult or {}) .. string.char(10))
+    for key, value in pairs(S.counts) do if (tostring(key):sub(1, 4) == 'c2s:' or tostring(key):sub(1, 4) == 'nui:') then io.stderr:write('  ' .. key .. ' = ' .. value .. string.char(10)) end end
+    io.stdout:flush()
+    os.exit(1)
+end
 print(string.format('%-46s %12s %10s %10s %14s', 'thread', 'self us/s', 'resumes/s', 'natives/s', 'max instr/resume'))
 for _, r in ipairs(rows) do
     if (r.self > 0 or r.maxInstr > 0) and r.label ~= 'boot' then

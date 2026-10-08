@@ -226,6 +226,13 @@ Datei liest, die Verträge kennt, deren Bruch lautlos passiert:
 - **Protokollversion `5` ist ein Dreiervertrag** (`auth-protocol.ts`, `ingress.js`, `server.lua`) →
   „Control-Plane-Crypto v5“.
 - **Bundle-Größe ist ein Vier-Zahlen-Vertrag** → „Build & Obfuscation“.
+- **Eine neue Client→Server-Nachrichtenart ist ein Vierstellenvertrag:** `secureSend('<art>')` in
+  `client.lua`, `KIND_LIMITS` in `ingress.js` (fehlt sie dort, ist sie `unsupported_message_type`, die
+  Session wird ersetzt und **jeder Join endet in „Secure client transport failed“**; so am 2026-10-08
+  mit `routing_secret_ack` passiert), `secureMessageHandlers` und eine `RATE_LIMITS`-Klasse in
+  `server.lua`. `scripts/test-secure-transport.mjs` schickt die Art durch den echten `ingress.js` und
+  vergleicht alle `secureSend`-Arten des Clients mit `KIND_LIMITS` (offen: `vehicle_lock_request`
+  steht seit jeher nicht drin, ein Client, der sie sendet, wird getrennt).
 - **Identifier-Limit (64) ist ein Dreiervertrag** → „Identifier-Limit“.
 - **Detection-Key-Zahl ist ein Vertrag mit der ausgerollten Flotte** → „Detection-Key-Grenze“.
 - **Bypass läuft über Panel-`BypassGroups`, nicht über eine ACE** → Bypass-Abschnitt.

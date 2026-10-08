@@ -501,6 +501,40 @@ assert.equal(localEvents[0][1], internalEventCapability);
 assert.equal(localEvents[0][2], 77);
 assert.equal(localEvents[0][3], "transport_ready");
 
+// Every message kind the client sends must pass the real ingress.js transport. A kind that is missing
+// from KIND_LIMITS is `unsupported_message_type` and replaces the session, so a new client message
+// ends every join in "Secure client transport failed". This is the real decrypt path, not a mock.
+// The frame helper always encrypts the session start sequence, so the acknowledgement goes through
+// a session of its own.
+const ackConfig = JSON.parse(cfxExports.get("wailsTransportCreateSession")(78));
+cfxGlobal.source = 78;
+netHandlers.get(ackConfig.c2sLanes[0])(
+  await makeFrameForConfig(ackConfig, "routing_secret_ack", { secret: "0123456789abcdef0123456789abcdef" }, 0),
+);
+assert.equal(localEvents.length, 2, "the routing secret acknowledgement must reach the Lua side");
+assert.equal(localEvents[1][2], 78);
+assert.equal(localEvents[1][3], "routing_secret_ack");
+assert.deepEqual(JSON.parse(localEvents[1][4]), { secret: "0123456789abcdef0123456789abcdef" });
+cfxGlobal.source = 77;
+
+// And statically, for every kind: what client.lua sends must be a kind ingress.js accepts.
+{
+  const clientSource = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8");
+  const ingressSource = fs.readFileSync(new URL("../Wails/stuff/server/ingress.js", import.meta.url), "utf8");
+  const limitsBlock = ingressSource.slice(
+    ingressSource.indexOf("const KIND_LIMITS = Object.freeze({"),
+    ingressSource.indexOf("const MAX_UINT64"),
+  );
+  const accepted = new Set([...limitsBlock.matchAll(/^ {8}([a-z_]+): Object\.freeze/gm)].map((match) => match[1]));
+  const sent = new Set([...clientSource.matchAll(/secureSend\('([a-z_]+)'/g)].map((match) => match[1]));
+  // vehicle_lock_request predates this check and has never been in KIND_LIMITS (a client that sends it
+  // is disconnected); it is listed so the gap stays visible instead of failing here unnoticed.
+  const knownMissing = new Set(["vehicle_lock_request"]);
+  const missing = [...sent].filter((kind) => !accepted.has(kind) && !knownMissing.has(kind)).sort();
+  assert.deepEqual(missing, [], `client.lua sends kinds that ingress.js rejects: ${missing.join(", ")}`);
+  for (const kind of knownMissing) assert.ok(!accepted.has(kind), `${kind} is accepted now: remove it from knownMissing`);
+}
+
 assert.equal(
   cfxExports.get("wailsTransportSendControl")(77, "heartbeat_challenge", JSON.stringify({ nonce: "x" }), 2),
   true,
