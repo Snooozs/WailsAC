@@ -720,7 +720,14 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   const vehicleCheck = client.slice(client.indexOf("-- A vehicle whose owning script is monitor"));
   assert.match(vehicleCheck.slice(0, 1400), /firstObservedVehicle and monitorOn\s*and native\('GetEntityScript', nil, vehicle\) == 'monitor'/);
   // The four pool switches are read once per pass (nothing in the pass yields), not per vehicle.
-  assert.match(client, /local magnetoOn, attachOn = enabled\('Magneto'\), enabled\('AntiAttachVehicles'\)\s*local isolatedOn, monitorOn = enabled\('AntiSpawnIsolatedVehicles'\), enabled\('AntiMonitorInjection'\)\s*if magnetoOn or attachOn or isolatedOn or monitorOn then/);
+  assert.match(client, /state\.collapseOn = enabled\('AntiVehicleExplode'\)\s*local magnetoOn, attachOn = enabled\('Magneto'\), enabled\('AntiAttachVehicles'\)\s*local isolatedOn, monitorOn = enabled\('AntiSpawnIsolatedVehicles'\), enabled\('AntiMonitorInjection'\)\s*if magnetoOn or attachOn or isolatedOn or monitorOn or state\.collapseOn then/);
+  // AntiVehicleExplode client evidence (2026-10-08, owner-authorised): reports by netId only after a nearly
+  // full vehicle reads zero in the next pass, with the local ped as the damager and a bullet weapon in
+  // hand. It must never clear the damage record of any vehicle, which other resources read.
+  assert.match(client, /previousHealth >= 800 and health <= 0[\s\S]{0,420}'HasEntityBeenDamagedByEntity'[\s\S]{0,200}'GetWeaponDamageType'[\s\S]{0,120}== 3[\s\S]{0,500}report\('AntiVehicleExplode'/);
+  assert.doesNotMatch(client, /ClearEntityLastDamageEntity/);
+  assert.match(client, /'HasEntityBeenDamagedByWeapon', 'HasEntityBeenDamagedByEntity'/);
+  assert.match(client, /'Vehicle collapsed under the reporter netId=%d'/);
   const vehiclePass = blockBetween(client, "local magnetoOn, attachOn = enabled('Magneto')", "-- Peds and objects for AntiMonitorInjection.");
   assert.equal(vehiclePass.split("enabled('").length - 1, 4, "no per-vehicle policy reads inside the pass");
   // txAdmin's own server-side spawns carry monitor on the client too: the client never deletes, the

@@ -465,6 +465,12 @@
       Schwellen und Signaturen daran anpassen. Dann Schalter an: Cheat -> erster Treffer wirkt nicht, zweiter
       bannt? Gegentests: Schusswechsel auf Fahrzeuge (Pistole, MG, Schrotflinte), Drive-by aus dem eigenen
       Auto, Heli/Panzer, Raketenwerfer, Scharfschütze auf großer Distanz -> kein Cancel, kein Ban.
+      Schichten 2 und 3 (Wächter, Explosions-Cancel, Client-Meldung): (3) setzt der Server ein zerstörtes Auto per
+      `SetVehicleBodyHealth`/`SetVehicleEngineHealth` zurück, und sieht der Owner es wieder heil? (4) Cancelt
+      der Server die Explosion, oder explodiert das Auto beim Owner trotzdem? (5) Erscheint nach dem Cheat
+      `Vehicle collapsed under the reporter netId=…` im Dev-Log und `client reported a vehicle collapse the server
+      confirmed 1/2`? (6) Gegentests: Tank anschießen und warten, Raketenwerfer/Granate/Haftbombe auf ein Auto,
+      Minigun auf ein Auto, explosive Sniper-Munition, Auto in die Wand fahren, Auto abschleppen/löschen.
 - [ ] **Anti-Kill-Erweiterung live verifizieren (Stand 2026-09-28).** `AntiIllegalHits`,
       `AntiAimlessHits`, `AntiWallHits`, alle aus. Unverifiziert und zuerst zu prüfen (DevMode-Log
       `(player N, weapon …) k/n`): (1) liefert `IsPlayerFreeAiming` serverseitig beim Hüftfeuer und mit
@@ -487,18 +493,19 @@
       wieder drin. Gegentests: normales Einsteigen, Freund fährt mein Auto, Sitzwechsel, Beifahrer
       wartet im Auto während der Fahrer weggeht, Garage einparken, `/dv`, Impound, Cleanup nach
       Disconnect, eigenes Auto per Handy-App wegschicken, Polizei setzt Gefangenen ins Auto, Cargobob.
-- [ ] **NoClip-V10-Ausnahme und `AntiPedClipping` live verifizieren (Stand 2026-09-28).** Zuerst den
+- [ ] **`AntiPedClipping` und den Ragdoll-Übergang live verifizieren (Stand 2026-09-28, V10 am 2026-10-08
+      gestrichen).** Zuerst den
       Vorfall nachstellen, `NoClip` und `AntiPedClipping` an, DevMode an: Spieler B steht, Spieler A
       clippt seinen Ped in B (Menü-Teleport auf B, oder Kollision aus und hineinlaufen), B fliegt -> B
-      bekommt keinen V10-Kick, A bekommt beim zweiten Mal in einer Minute den Ban, B steht danach wieder
+      bekommt keinen NoClip-Kick, A bekommt beim zweiten Mal in einer Minute den Ban, B steht danach wieder
       an seinem Platz. Prüfen: (1) Steht A im Server-State wirklich ≤ 0,5 m in B's Startpunkt (DevLog
       `ped inside player`)? Sonst ist `clipRadius` zu eng. (2) Kommt B's Wurf mit ≥ 12 m/s in einem
       250-ms-Sample an und ist das Ragdoll-Flag repliziert? (3) Sieht der Client-Guard den Clipper beim
       ersten Ragdoll-Sample (2,5 m um die alte Position)? Gegentests ohne Report und ohne Ban: normales
       Anrempeln und Sprinten ineinander, Nahkampf, Tackle-, Carry-, Cuff- und Drag-Script, zwei Spieler
       steigen in dasselbe Auto, Spawn und Respawn am selben Punkt, Aufzug/Interior-Teleport auf einen
-      wartenden Spieler, von einem Auto angefahren werden (V10 darf nicht bannen), echter Noclip-Ragdoll
-      ohne Fremdkontakt (V10 muss weiter bannen). Danach entscheiden, ob V10 bleibt oder wie V6 geht.
+      wartenden Spieler, von einem Auto angefahren werden (kein NoClip-Ban). V10 ist weg; prüfen, ob die
+      Fremdkontakt-Ausnahme (`externalBodyNear`) für die übrigen Varianten überhaupt noch etwas bewirkt, sonst raus.
 - [ ] **On-Inject-Erkennung live verifizieren (Stand 2026-09-27).** (1) `AntiExecutorApi`: Macho
       anhängen ohne Menü zu öffnen -> Report aus Wails' eigener Runtime? Dann `MachoInjectResource`
       in eine instrumentierte Resource -> `globals` oder `environment of injected code`? Kommt nichts,

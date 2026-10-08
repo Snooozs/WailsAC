@@ -11753,6 +11753,11 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
     end) then
         return true
     end
+    if WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(src, detectionType, reasonText, function()
+        acknowledgeDurableDetectionReport(src, reportId)
+    end) then
+        return true
+    end
 
     -- ACE bypass is an enforcement exemption for admitted gameplay detections only. The report
     -- still had to cross the authenticated heartbeat carrier and match an enabled policy revision.
@@ -14173,6 +14178,26 @@ function WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detection
     end
     return false
 end
+-- AntiVehicleExplode client evidence. The client names the vehicle it saw collapse under its own ped by
+-- netId; the report only ever bans the reporter, and only after the server confirmed the collapse (see
+-- serverLaneState.judgeCollapseReport, installed below with the other lanes). Anything unconfirmed,
+-- or a missing judge, is acknowledged without a ban.
+WailsSessionSecurityPrivate.vehicleCollapseReportPattern = '^Vehicle collapsed under the reporter netId=(%d+)$'
+function WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(src, detectionType, reason, acknowledge)
+    local P = WailsSessionSecurityPrivate
+    if detectionType ~= 'AntiVehicleExplode' or type(reason) ~= 'string' then return false end
+    local netIdText = reason:match(P.vehicleCollapseReportPattern)
+    if not netIdText then return false end
+    local verdict = 'unconfirmed'
+    if type(P.judgeVehicleCollapseReport) == 'function' then
+        local judgeOk, judged = pcall(P.judgeVehicleCollapseReport, src, tonumber(netIdText))
+        if judgeOk then verdict = judged end
+    end
+    if verdict == 'ban' then return false end
+    logPlayerDev(src, ('AntiVehicleExplode report not banned: %s'):format(tostring(verdict)))
+    acknowledge()
+    return true
+end
 function WailsSessionSecurityPrivate.decideWeaponSuspicion(src, hash, entry)
     local P = WailsSessionSecurityPrivate
     -- The policy or the player's standing may have changed while the report waited. Every exit
@@ -14810,6 +14835,11 @@ local function handleSecureDetectionReport(src, body)
     -- A report naming an entity by netId only ever bans that entity's creator; see the creator
     -- record above. Also before the exemptions: a non-creator is resolved, not merely exempted.
     if WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detectionType, reason, function()
+        acknowledgeDurableDetectionReport(src, reportId)
+    end) then
+        return
+    end
+    if WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(src, detectionType, reason, function()
         acknowledgeDurableDetectionReport(src, reportId)
     end) then
         return
@@ -18363,6 +18393,33 @@ end)
         -- first, ban the next). A shooter far outside the weapon's reach only ever cancels.
         vehicleHitStrikes = 2,
         vehicleHitWindowMs = 30000,
+        vehicleHitRate = {},
+        -- Most damage one shooter can deal to vehicles in a second before the rest is cancelled. A
+        -- minigun is ~1500/s on paper; this is a bound, not a measurement.
+        vehicleDamageBudget = 3000,
+        vehicleDamage = {},
+        -- Collapse watcher. A vehicle that was hit, started with at least collapseMinHealth (body +
+        -- engine each), and ends at collapseRatio of its starting health after at most collapseMaxHits
+        -- hits has not been shot down by any gun: the effect is the evidence. The first collapse is
+        -- undone, the second inside collapseWindowMs bans. Unmeasured, like every threshold here.
+        vehicleWatch = {},
+        vehicleWatchMax = 64,
+        vehicleWatchTtlMs = 3000,
+        collapseMinHealth = 800,
+        collapseRatio = 0.25,
+        collapseMaxHits = 10,
+        -- A shot-up fuel tank burns for seconds before the car blows; a collapse only counts when it
+        -- happens this fast after the first hit.
+        collapseMaxMs = 2000,
+        collapseStrikes = 2,
+        collapseWindowMs = 120000,
+        collapsed = {},
+        collapsedMax = 32,
+        collapseCancelMs = 4000,
+        collapseCancelRadius = 10.0,
+        collapseReportMs = 15000,
+        -- Explosion tags a vehicle produces (hi-octane, car, plane, bike, boat, ship, truck).
+        vehicleExplosionTypes = { [6] = true, [7] = true, [8] = true, [10] = true, [15] = true, [16] = true, [17] = true },
         -- AntiIllegalHits / AntiAimlessHits: a gun hit on another player that the shooter's own
         -- replicated state cannot explain. Every signature cancels the hit (the victim survives);
         -- the strike series decides the ban. State checks (dead, ragdoll) only count one strike
@@ -19641,6 +19698,8 @@ end)
         serverLaneState.killCamera[src] = nil
         serverLaneState.hitStrikeAt[src] = nil
         serverLaneState.hitRate[src] = nil
+        serverLaneState.vehicleHitRate[src] = nil
+        serverLaneState.vehicleDamage[src] = nil
         serverLaneState.massKills[src] = nil
         serverLaneState.headshots[src] = nil
         serverLaneState.remoteSpawnPending[src] = nil
@@ -21693,6 +21752,11 @@ end)
         then
             return
         end
+        -- AntiVehicleExplode: the blast of a vehicle this lane is following (or just undid) is stopped.
+        if enabled('AntiVehicleExplode') and serverLaneState.judgeVehicleExplosion(explosionType, data, GetGameTimer()) then
+            CancelEvent()
+            return
+        end
         local blacklistedExplosion = policyListContains('BlackListedExplosions', explosionType)
         if explosionBlacklistActive and blacklistedExplosion then
             CancelEvent()
@@ -22257,8 +22321,71 @@ end)
                     ('Bullet attributed to another player\'s ped (weapon %.0f)'):format(payload))
             end
         end
-        -- 4. A hand gun hit on a vehicle farther away than the gun reaches. Cancel only.
-        local range = onFoot and serverLaneWeaponInfo(payload) or nil
+        local now = GetGameTimer()
+        local epoch = WailsSessionSecurityPrivate.connectionEpochs[sender]
+        -- 4. Weapon identity: a bullet whose weapon is not the one the server sees in the shooter's hand
+        -- is not a gun the shooter fired (the magic-bullet lane for players, applied to vehicles). A
+        -- switch inside the last 750ms is the only excuse, because the weapon replication and the damage
+        -- event can arrive in either order. On foot only: vehicle weapons are never the selected weapon.
+        if onFoot then
+            local heldOk, held = pcall(GetSelectedPedWeapon, senderPed)
+            if heldOk and type(held) == 'number' and payload ~= held % 4294967296
+                and ignoredSpoofedBulletWeapons[payload] ~= true
+            then
+                local history = weaponHistory[sender]
+                local justSwitched = history and type(history.previous) == 'number'
+                    and history.connectionEpoch == epoch
+                    and WailsSessionSecurityPrivate.timerElapsed(now, history.changedAt) <= 750
+                    and history.previous % 4294967296 == payload
+                if not justSwitched then
+                    return strike('vehicle-weapon-mismatch',
+                        ('Hit with weapon %.0f while holding %.0f'):format(payload, held % 4294967296))
+                end
+            end
+        end
+        local weaponRange = serverLaneWeaponInfo(payload)
+        -- 5. Rapid fire: more hand-gun hits on vehicles in one second than any gun fires. Every hit past
+        -- the cap is cancelled; one fast window is one strike. Shotgun pellets (short range) and the
+        -- minigun are never counted, vehicle weapons have no hand-gun range at all.
+        if weaponRange and weaponRange >= 120 then
+            if not lane.rapidFireExempt then
+                local exempt = {}
+                for _, name in ipairs(lane.rapidFireExemptNames) do exempt[GetHashKey(name) % 4294967296] = true end
+                lane.rapidFireExempt = exempt
+            end
+            if not lane.rapidFireExempt[payload] then
+                local rate = lane.vehicleHitRate[sender]
+                if not rate or rate.epoch ~= epoch or WailsSessionSecurityPrivate.timerElapsed(now, rate.startedAt) >= 1000 then
+                    rate = { epoch = epoch, startedAt = now, count = 0 }
+                    lane.vehicleHitRate[sender] = rate
+                end
+                rate.count = rate.count + 1
+                if rate.count > lane.rapidFireHitsPerSecond then
+                    if rate.struck then
+                        CancelEvent()
+                        return true
+                    end
+                    rate.struck = true
+                    return strike('vehicle-rapid',
+                        ('More than %d hits per second with weapon %.0f'):format(lane.rapidFireHitsPerSecond, payload))
+                end
+            end
+        end
+        -- 6. Damage budget: the damage one shooter can deal to vehicles in a second is bounded by what a
+        -- gun fires, whatever the payload claims. Hits past the budget are cancelled, never banned: a
+        -- server that raised its weapon damage only loses vehicle damage, nobody is punished for it.
+        local budget = lane.vehicleDamage[sender]
+        if not budget or budget.epoch ~= epoch or WailsSessionSecurityPrivate.timerElapsed(now, budget.startedAt) >= 1000 then
+            budget = { epoch = epoch, startedAt = now, total = 0 }
+            lane.vehicleDamage[sender] = budget
+        end
+        budget.total = budget.total + damage
+        if budget.total > lane.vehicleDamageBudget then
+            return strike('vehicle-budget',
+                ('%.0f damage dealt to vehicles within one second (weapon %.0f)'):format(budget.total, payload), true)
+        end
+        -- 7. A hand gun hit on a vehicle farther away than the gun reaches. Cancel only.
+        local range = onFoot and weaponRange or nil
         if range then
             local shooterOk, shooterCoords = pcall(GetEntityCoords, senderPed)
             local targetOk, targetCoords = pcall(GetEntityCoords, vehicle)
@@ -22271,8 +22398,176 @@ end)
                 end
             end
         end
+        -- The hit stands. The watcher below follows the vehicle for a few seconds: if it collapses with
+        -- far too few hits to explain it, the effect itself is the evidence, whatever the payload said.
+        lane.noteVehicleHit(sender, vehicle, damage, now, epoch)
         return false
     end
+
+    -- Collapse watcher (AntiVehicleExplode, layer 2). Follows a hit vehicle for a few seconds. It does not
+    -- care how the damage was produced, only what it did: whatever the payload claimed, a vehicle that
+    -- loses almost everything to a handful of hits is undone and the shooter takes a strike.
+    function serverLaneState.noteVehicleHit(sender, vehicle, damage, now, epoch)
+        local lane = serverLaneState
+        local watch = lane.vehicleWatch[vehicle]
+        if watch and (watch.sender ~= sender or watch.epoch ~= epoch
+            or WailsSessionSecurityPrivate.timerElapsed(now, watch.lastAt) > lane.vehicleWatchTtlMs)
+        then
+            watch = nil
+        end
+        if not watch then
+            local count = 0
+            for _ in pairs(lane.vehicleWatch) do count = count + 1 end
+            if count >= lane.vehicleWatchMax then return end
+            local bodyOk, body = pcall(GetVehicleBodyHealth, vehicle)
+            local engineOk, engine = pcall(GetVehicleEngineHealth, vehicle)
+            if not (bodyOk and engineOk and tonumber(body) and tonumber(engine)) then return end
+            if tonumber(body) < lane.collapseMinHealth or tonumber(engine) < lane.collapseMinHealth then return end
+            local netOk, netId = pcall(NetworkGetNetworkIdFromEntity, vehicle)
+            watch = {
+                sender = sender, epoch = epoch, startedAt = now, hits = 0, damage = 0,
+                body = tonumber(body), engine = tonumber(engine), netId = netOk and tonumber(netId) or 0,
+            }
+            lane.vehicleWatch[vehicle] = watch
+        end
+        watch.hits = watch.hits + 1
+        watch.damage = watch.damage + damage
+        watch.lastAt = now
+    end
+
+    -- The collapse itself: restore what can be restored, remember where it happened so the owner's
+    -- explosion can be cancelled, and strike the shooter (the first strike never bans).
+    function serverLaneState.vehicleCollapsed(vehicle, watch, now, body, engine)
+        local lane = serverLaneState
+        local posOk, pos = pcall(GetEntityCoords, vehicle)
+        local key = (watch.netId and watch.netId ~= 0) and watch.netId or ('h' .. tostring(vehicle))
+        lane.collapsed[key] = {
+            at = now, pos = posOk and pos or nil, sender = watch.sender, epoch = watch.epoch, hits = watch.hits,
+        }
+        local kept = 0
+        for _ in pairs(lane.collapsed) do kept = kept + 1 end
+        if kept > lane.collapsedMax then
+            local oldestKey, oldestAt
+            for recordKey, record in pairs(lane.collapsed) do
+                if not oldestAt or record.at < oldestAt then oldestKey, oldestAt = recordKey, record.at end
+            end
+            lane.collapsed[oldestKey] = nil
+        end
+        -- Best effort: the server setters may be missing on an older build, and the owner's own copy
+        -- of a vehicle that already blew up cannot be taken back.
+        if type(SetVehicleBodyHealth) == 'function' then pcall(SetVehicleBodyHealth, vehicle, watch.body + 0.0) end
+        if type(SetVehicleEngineHealth) == 'function' then pcall(SetVehicleEngineHealth, vehicle, watch.engine + 0.0) end
+        local confirmed, count = strikeState(
+            foreignEntityEventStrikes, watch.sender, 'vehicle-collapse', lane.collapseStrikes, lane.collapseWindowMs
+        )
+        logPlayerDev(watch.sender, ('vehicle fell from %.0f to %.0f health after %d hits %d/%d'):format(
+            watch.body + watch.engine, (tonumber(body) or 0) + (tonumber(engine) or 0), watch.hits,
+            count, lane.collapseStrikes
+        ))
+        if confirmed and WailsSessionSecurityPrivate.connectionEpochs[watch.sender] == watch.epoch then
+            ban(watch.sender, 'AntiVehicleExplode', ('Vehicle fell from %.0f to %.0f health after %d hits, %d times'):format(
+                watch.body + watch.engine, (tonumber(body) or 0) + (tonumber(engine) or 0), watch.hits, count
+            ))
+        end
+    end
+
+    function serverLaneState.scanVehicleCollapse(now)
+        local lane = serverLaneState
+        for vehicle, watch in pairs(lane.vehicleWatch) do
+            if WailsSessionSecurityPrivate.timerElapsed(now, watch.lastAt) > lane.vehicleWatchTtlMs
+                or not DoesEntityExist(vehicle)
+            then
+                lane.vehicleWatch[vehicle] = nil
+            else
+                local bodyOk, body = pcall(GetVehicleBodyHealth, vehicle)
+                local engineOk, engine = pcall(GetVehicleEngineHealth, vehicle)
+                if bodyOk and engineOk and tonumber(body) and tonumber(engine)
+                    and watch.hits <= lane.collapseMaxHits
+                    and WailsSessionSecurityPrivate.timerElapsed(now, watch.startedAt) <= lane.collapseMaxMs
+                    and tonumber(body) + tonumber(engine) <= (watch.body + watch.engine) * lane.collapseRatio
+                then
+                    lane.vehicleWatch[vehicle] = nil
+                    lane.vehicleCollapsed(vehicle, watch, now, body, engine)
+                end
+            end
+        end
+    end
+
+    -- An explosion with a vehicle tag next to a vehicle this lane is following, or where one just
+    -- collapsed. The owner's client reports a vehicle's explosion, so this is the one place the server
+    -- can still stop the blast the others would see. Returns true when the event should be cancelled.
+    function serverLaneState.judgeVehicleExplosion(explosionType, data, now)
+        local lane = serverLaneState
+        if lane.vehicleExplosionTypes[explosionType] ~= true then return false end
+        local px, py, pz = tonumber(data.posX), tonumber(data.posY), tonumber(data.posZ)
+        if not (px and py and pz) then return false end
+        local at = vector3(px, py, pz)
+        for vehicle, watch in pairs(lane.vehicleWatch) do
+            if watch.hits <= lane.collapseMaxHits
+                and WailsSessionSecurityPrivate.timerElapsed(now, watch.startedAt) <= lane.collapseMaxMs
+                and DoesEntityExist(vehicle)
+            then
+                local posOk, pos = pcall(GetEntityCoords, vehicle)
+                if posOk and pos and #(pos - at) <= lane.collapseCancelRadius then
+                    lane.vehicleWatch[vehicle] = nil
+                    lane.vehicleCollapsed(vehicle, watch, now, 0, 0)
+                    return true
+                end
+            end
+        end
+        for key, record in pairs(lane.collapsed) do
+            if WailsSessionSecurityPrivate.timerElapsed(now, record.at) > lane.collapseCancelMs then
+                lane.collapsed[key] = nil
+            elseif record.pos and #(record.pos - at) <= lane.collapseCancelRadius then
+                return true
+            end
+        end
+        return false
+    end
+
+    -- Client evidence (layer 3), judged on the server. The client says its own ped took a vehicle from
+    -- nearly full to nothing; that only counts if the server agrees: it saw the collapse itself, or the
+    -- vehicle is destroyed now, the reporter holds a hand gun (not a launcher or a thrown weapon) and
+    -- stood within its reach. The first confirmed report never bans, the second inside the window does.
+    -- Returns 'ban' when the normal ban path should run, anything else acknowledges the report.
+    function serverLaneState.judgeCollapseReport(src, netId)
+        local lane = serverLaneState
+        local now = GetGameTimer()
+        local record = lane.collapsed[netId]
+        if record and WailsSessionSecurityPrivate.timerElapsed(now, record.at) <= lane.collapseReportMs then
+            return record.sender == src and 'seen' or 'other'
+        end
+        if not netId or netId == 0 then return 'unconfirmed' end
+        local vehicleOk, vehicle = pcall(NetworkGetEntityFromNetworkId, netId)
+        if not vehicleOk or type(vehicle) ~= 'number' or vehicle == 0 or not DoesEntityExist(vehicle)
+            or GetEntityType(vehicle) ~= 2
+        then
+            return 'unconfirmed'
+        end
+        local bodyOk, body = pcall(GetVehicleBodyHealth, vehicle)
+        local engineOk, engine = pcall(GetVehicleEngineHealth, vehicle)
+        if not (bodyOk and engineOk and tonumber(body) and tonumber(engine)) or tonumber(body) + tonumber(engine) > 250 then
+            return 'unconfirmed'
+        end
+        local ped = GetPlayerPed(src)
+        if not ped or ped == 0 or not DoesEntityExist(ped) then return 'unconfirmed' end
+        local heldOk, held = pcall(GetSelectedPedWeapon, ped)
+        local range = heldOk and type(held) == 'number' and serverLaneWeaponInfo(held % 4294967296) or nil
+        if not range then return 'unconfirmed' end
+        local shooterOk, shooterCoords = pcall(GetEntityCoords, ped)
+        local targetOk, targetCoords = pcall(GetEntityCoords, vehicle)
+        if not (shooterOk and targetOk and shooterCoords and targetCoords)
+            or #(shooterCoords - targetCoords) > range * lane.componentRangeModifier * lane.rangeFactor + lane.rangeSlack
+        then
+            return 'unconfirmed'
+        end
+        local confirmed, count = strikeState(
+            foreignEntityEventStrikes, src, 'vehicle-collapse-report', lane.collapseStrikes, lane.collapseWindowMs
+        )
+        logPlayerDev(src, ('client reported a vehicle collapse the server confirmed %d/%d'):format(count, lane.collapseStrikes))
+        return confirmed and 'ban' or 'hold'
+    end
+    WailsSessionSecurityPrivate.judgeVehicleCollapseReport = serverLaneState.judgeCollapseReport
 
     AddEventHandler('weaponDamageEvent', function(sender, data)
         sender = validPlayer(sender)
@@ -22465,10 +22760,13 @@ end)
         -- DevMode: every bullet-type hit on a vehicle with its raw payload, to read the signature of the
         -- explode-vehicle menu straight out of the player dev log.
         if DEV and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2 then
-            logPlayerDev(sender, ('hit vehicle owner=%s weapon=%.0f damage=%s override=%s flags=%s type=%s parent=%s held=%s'):format(
+            local bodyOk, bodyHealth = pcall(GetVehicleBodyHealth, hitEntity)
+            local engineOk, engineHealth = pcall(GetVehicleEngineHealth, hitEntity)
+            logPlayerDev(sender, ('hit vehicle owner=%s weapon=%.0f damage=%s override=%s flags=%s type=%s parent=%s held=%s body=%s engine=%s'):format(
                 tostring(NetworkGetEntityOwner(hitEntity)), weaponType % 4294967296, tostring(damage),
                 tostring(data.overrideDefaultDamage), tostring(flags), tostring(damageType),
-                tostring(parentGlobalId), tostring(senderPed ~= 0 and GetSelectedPedWeapon(senderPed) or nil)
+                tostring(parentGlobalId), tostring(senderPed ~= 0 and GetSelectedPedWeapon(senderPed) or nil),
+                tostring(bodyOk and bodyHealth or nil), tostring(engineOk and engineHealth or nil)
             ))
         end
         if vehicleExplodeActive and (damageType == 3 or damageType == 10) and not fists
@@ -22949,6 +23247,16 @@ end)
             Wait(1000)
             local scanOk, scanError = pcall(serverLaneState.scanRemoteVehicleControl, GetGameTimer())
             if not scanOk then logDev('remote vehicle scan failed: ' .. tostring(scanError)) end
+        end
+    end)
+    -- AntiVehicleExplode collapse watcher: only wakes the scan while a hit vehicle is being followed.
+    CreateThread(function()
+        while true do
+            Wait(250)
+            if next(serverLaneState.vehicleWatch) ~= nil then
+                local scanOk, scanError = pcall(serverLaneState.scanVehicleCollapse, GetGameTimer())
+                if not scanOk then logDev('vehicle collapse scan failed: ' .. tostring(scanError)) end
+            end
         end
     end)
 

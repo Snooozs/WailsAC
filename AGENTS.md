@@ -2988,14 +2988,42 @@ deployed/getestet.
   cancelt den Treffer, **der erste Treffer bleibt Cancel, der zweite in 30 s bannt** (Owner-Vorgabe). Ein
   Handgewehr-Treffer jenseits der Waffenreichweite (dieselbe Formel wie `AntiLongRangeHits`) cancelt nur und
   bannt nie. Ausgenommen: Server-`weapon`-Grant, Bypass-Gruppe, und das eigene Fahrzeug des Schützen (nur der
-  Damage-Override gilt dort weiter). Dazu zwei **reine DevMode-Logzeilen ohne Eingriff**: jeder Fahrzeug-Treffer
-  mit Rohpayload (`hit vehicle owner=… weapon=… damage=… override=… flags=… parent=…`) und jede Explosion (Typ,
+  Damage-Override gilt dort weiter). Vierte Signatur (2026-10-08, auf Owner-Wunsch): mehr als 25 Handwaffen-
+  Treffer pro Sekunde auf Fahrzeuge (`rapidFireHitsPerSecond`, wie bei den Spieler-Treffern; Schrotflinten und
+  Minigun zählen nie), jeder Treffer darüber wird gecancelt, ein schnelles Fenster ist ein Strike, das zweite
+  bannt. Der Owner schließt einen Eigentümerwechsel des Autos aus: der Cheat schießt nur die kugel, das
+  explodierende Auto meldet dann der Owner-Client (oft das Opfer). Dazu zwei **reine DevMode-Logzeilen ohne
+  Eingriff**: jeder Fahrzeug-Treffer mit Rohpayload und Fahrzeug-Health
+  (`hit vehicle owner=… weapon=… damage=… override=… flags=… parent=… body=… engine=…`) und jede Explosion (Typ,
   Waffe, Abstand zum Sender). Explosionen werden bewusst nicht beurteilt: das explodierende Auto meldet der
   Owner-Client, oft das Opfer, und legitime Unfälle/Feuer sehen gleich aus. Die Schwellen sind vom
   Spieler-Lane übernommen, nicht an einem echten Fall gemessen; ob der Cheat überhaupt ein
   `weaponDamageEvent` mit `hitGlobalId` auf das Fahrzeug erzeugt, ist ungeprüft. Neuer Schalter in
-  `CONFIGURATION_KEYS_SINCE_WIDE_POLICY`. Tests: `test-server-lanes.mjs` (echte Lua-VM, drei Mutationen
+  `CONFIGURATION_KEYS_SINCE_WIDE_POLICY`. Tests: `test-server-lanes.mjs` (echte Lua-VM, Mutationen
   geprüft), Katalog-Pin in `test-wails-security.mjs` (141).
+  **Ausbau zu drei Schichten (2026-10-08, Owner: „bauen wir alles“; nie auf einem FXServer gelaufen).**
+  (1) *Whitelist am Damage-Event* (`judgeVehicleHit`): zusätzlich zu den Signaturen oben gilt ein Treffer nur,
+  wenn die Waffe im Payload zur Waffe in der Hand des Schützen passt (zu Fuß, 750-ms-Wechsel als einzige
+  Entschuldigung; bannt nach dem zweiten Treffer), und ein Schadensbudget pro Schütze und Sekunde
+  (`vehicleDamageBudget` 3000) cancelt den Rest, **ohne je zu bannen** (ein Server mit erhöhtem Waffenschaden
+  verliert nur Fahrzeugschaden). (2) *Wirkungs-Wächter* (`noteVehicleHit`/`scanVehicleCollapse`, 250-ms-Takt,
+  nur solange ein getroffenes Fahrzeug verfolgt wird): ein Fahrzeug, das mit Body und Engine je ≥ 800 startet und
+  innerhalb von 2 s nach dem ersten Treffer und mit höchstens 10 Treffern auf ≤ 25 % fällt, wird per
+  `SetVehicleBodyHealth`/`SetVehicleEngineHealth` zurückgesetzt (best effort, nur mit vorhandenen Natives), der
+  Schütze bekommt einen Strike (zweiter in 120 s bannt), und eine Fahrzeug-Explosion (`vehicleExplosionTypes`)
+  daneben oder in den 4 s danach wird im `explosionEvent` gecancelt. Das wirkt unabhängig davon, wie die Kugel
+  erzeugt wurde, solange sie als `weaponDamageEvent` ankommt; der Wächter wird nur von Treffern gestartet. Die
+  schnelle Grenze ist der Schutz vor einem angeschossenen Tank, der ein Auto legitim nach Sekunden sprengt.
+  (3) *Client-Beweis mit Server-Urteil:* der Fahrzeug-Pool-Pass in `client.lua` meldet
+  `Vehicle collapsed under the reporter netId=N`, wenn ein Fahrzeug zwischen zwei Pässen von ≥ 800 auf ≤ 0 fällt,
+  der lokale Ped es beschädigt hat (`HasEntityBeenDamagedByEntity`, nirgends wird ein Schadens-Eintrag gelöscht)
+  und er eine Kugelwaffe hält (`GetWeaponDamageType == 3`). `arbitrateVehicleCollapseReport` auf beiden
+  Report-Pfaden lässt nur einen Ban durch, wenn der Server selbst einen Einbruch gesehen hat oder das Fahrzeug
+  jetzt zerstört ist (Body + Engine ≤ 250), der Melder per Server-Read eine Handwaffe in Reichweite hält; der
+  erste bestätigte Report bannt nie, der zweite in 120 s schon. Alles Unbestätigte wird ohne Ban quittiert.
+  **Offen:** ob Server-Natives `SetVehicleBodyHealth`/`SetVehicleEngineHealth` den Besitzer-Client wirklich
+  zurücksetzen und ob der Owner-Client die eigene Explosion trotz Cancel noch lokal auslöst; ob die Kugel
+  überhaupt ein `weaponDamageEvent` erzeugt (sonst trägt nur Schicht 3); die Schwellen sind ungemessen.
 - **`AntiVehicleHijack` / `RestoreHijackedVehicles` (Stand 2026-09-28, von Claude; nach Regel Nr. 2
   autorisiert, zwei neue Schalter, beide aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).**
   Menüs warpen in ein fremdes Auto, holen sich so die Kontrolle (normales RequestControl blockt
@@ -3321,7 +3349,7 @@ deployed/getestet.
   Detection-Policy.
 - **Die client-seitige NoClip-Lane (`noClipV1V15`) urteilt nur im eingeschwungenen Zustand.** Die
   Varianten bannen bewusst auf einem einzigen Sample ohne Strike-Serie (2026-08-10 entschieden und in
-  `test-wails-security.mjs`/`test-legacy-detection-coverage.mjs` festgepinnt; Ausnahmen V6/V10 und V13/V14
+  `test-wails-security.mjs`/`test-legacy-detection-coverage.mjs` festgepinnt; V6/V10 entfernt, V13/V14
   siehe unten) — haltbar nur, solange der Ped nicht durch eine Übergangsphase läuft. Spawn, Respawn,
   Character-Switch, Fahrzeugausstieg und ein framework-eingefrorener Ped erzeugen exakt die
   Task-/Flag-Kombinationen, die hier als Signatur gelten (landender Ped = `IsPedFalling` +
@@ -3331,33 +3359,26 @@ deployed/getestet.
   8s-Settle-Fenster, in dem nur die Kontinuitäts-Baselines mitgeführt und keine Variante bewertet wird.
   Die Fix-Richtung ist bewusst „Übergänge ausschließen" statt „Prädikate aufweichen"; wer hier Strikes
   wieder einführen will, kippt eine dokumentierte Entscheidung und muss die beiden Test-Pins mit ändern.
-- **V6 entfernt, V10 bestätigt über aufeinanderfolgende Samples (Stand 2026-09-20, Begründung
-  `481d2f6`).** Die Einzel-Sample-Entscheidung gilt weiter für V1/V2/V4/V5/V7/V8/V9/V11/V13/V15; für V6/V10
-  wurde sie bewusst gekippt, beide Test-Pins sind mitgeändert.
+- **V6 und V10 entfernt (V6 Stand 2026-09-20, Begründung `481d2f6`; V10 Stand 2026-10-08, Owner-Entscheidung).**
+  Die Einzel-Sample-Entscheidung gilt weiter für V1/V2/V4/V5/V7/V8/V9/V11/V15; V13/V14 siehe unten.
   * **V6 ist gelöscht.** Es bannte auf `IsPedFalling and not GetIsTaskActive(ped, 423)`; Task 423 ist
     `CTaskNMHighFall` (nur **hoher** Sturz), die Signatur war also schlicht Springen. Keine Abdeckung
     verloren: `noClipLegacy` macht denselben Vergleich als `fall-bypass`, mit Ragdoll-Ausschluss und
     Bestätigungsserie.
-  * **V10 zählt aufeinanderfolgende Samples** (`NOCLIP_RAGDOLL_MOTION_SAMPLES`), kein Zeitfenster —
-    die Signatur (bewegt sich UND fällt UND ragdollt) ist sonst ein gewöhnliches Stolpern. Die
-    **Lauflänge** ist tragend: ein Zeitfenster zählt getrennte Stolperer zusammen, und ein Fenster in
-    der Größenordnung des ~1s-Polls wird von Scheduler-Drift ausgehebelt. Der `else`-Reset ist Teil des
-    Vertrags und gepinnt.
+  * **V10 ist gelöscht (2026-10-08).** Die Signatur (bewegt sich UND fällt UND ragdollt) beschreibt ein
+    Stolpern; sie war seit 2026-09-20 über drei aufeinanderfolgende Samples bestätigt und hat trotzdem einen
+    Fehlban erzeugt. Die Bewegung selbst sehen die Server-Lanes (NoClip-Raten, `AntiSlowNoClip`); ob V10 einen
+    Treffer hatte, den sonst nichts sieht, ist nicht belegt. `NOCLIP_RAGDOLL_MOTION_SAMPLES` und
+    `state.ragdollMotionRun` existieren nicht mehr, die Pins verbieten die Rückkehr.
   * **Ein Ragdoll von außen ist ein Übergang (Stand 2026-09-28, von Claude; nach Regel Nr. 2
-    autorisiert; nie auf einem FXServer gelaufen).** Live-Fehlban: ein anderer Spieler clippte seinen Ped
-    in den des Owners, der flog länger als drei Samples und V10 bannte das Opfer. Beim **ersten**
-    Ragdoll-Sample prüft `externalBodyNear` die Umgebung der aktuellen und der vorigen Position (~1 s
-    alt): fremder Ped ≤ 2,5 m, Fahrzeug ≤ 8 m oder fahrendes Fahrzeug (≥ 5 m/s) ≤ 25 m. Trifft das zu,
-    armiert jedes weitere Ragdoll-Sample dieser Episode das 8-s-Settle, höchstens 20 s lang
-    (`EXTERNAL_RAGDOLL_MAX_MS`); danach urteilt V10 wieder. Nur der Beginn zählt: ein Noclip-Ragdoll, der
-    später an einem Auto vorbeifliegt, bekommt keine Ausnahme. Das Prädikat selbst ist unverändert; das
-    Settle nullt jetzt zusätzlich den V10-Lauf. Pool-Scans (`GetGamePool`) laufen nur beim Ragdoll-Beginn.
-    Grenze: ein Clipper, der sofort wegteleportiert, und ein Auto, das in einer Sekunde weiter als 25 m
-    kommt, werden nicht gesehen. Test: `test-noclip-and-telemetry.mjs` (ausgelieferter Worker, echte
-    Lua-VM, inkl. Mutation). **Offene Owner-Entscheidung:** V10 ist die einzige Client-Signatur mit
-    `CanPedRagdoll == true`, `noClipLegacy`/V7 verlangen alle `not CanPedRagdoll`; die Bewegung selbst sehen
-    die Server-Lanes (NoClip-Raten, `AntiSlowNoClip`). Ob V10 einen echten Treffer hat, den sonst nichts
-    sieht, ist nicht belegt; Streichen wie V6 ist die Alternative.
+    autorisiert; nie auf einem FXServer gelaufen).** Geschrieben für V10 (ein Spieler, in dessen Ped ein
+    anderer clippte, flog länger als drei Samples). Beim **ersten** Ragdoll-Sample prüft `externalBodyNear`
+    die Umgebung der aktuellen und der vorigen Position (~1 s alt): fremder Ped ≤ 2,5 m, Fahrzeug ≤ 8 m oder
+    fahrendes Fahrzeug (≥ 5 m/s) ≤ 25 m. Trifft das zu, armiert jedes weitere Ragdoll-Sample dieser Episode
+    das 8-s-Settle, höchstens 20 s lang (`EXTERNAL_RAGDOLL_MAX_MS`). **Seit V10 weg ist, schützt es nur noch
+    die übrigen Varianten und hat keinen eigenen VM-Test mehr** (statischer Pin in
+    `test-noclip-and-telemetry.mjs`); die Pool-Scans beim Ragdoll-Beginn kosten weiter. Kann mit raus, wenn
+    ein Livetest zeigt, dass keine verbleibende Variante es braucht.
 - **Die direkten `legacyNcStrike`-Fenster hängen an der Poll-Rate, nicht an einer Zahl.**
   `LEGACY_NC_CONFIRM_WINDOW_MS` gilt für die neun Checks, bei denen jeder Sample-Treffer direkt zählt.
   Hergeleitet: `noClipLegacy` pollt 850–1150ms, die höchste Schwelle (3) braucht bis zu 2300ms bis zum

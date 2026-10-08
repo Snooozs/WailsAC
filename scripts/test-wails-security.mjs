@@ -5053,8 +5053,9 @@ assert.doesNotMatch(noclipDraft, /currentNoClipStrike|state\.strikes|state\.stri
 //   plain jumping. noClipLegacy makes the same comparison off the same switch with a ragdoll
 //   exclusion and a confirmation series, so deleting V6 costs no coverage.
 //
-//   V10 requires CanPedRagdoll, which is true for every normal player and therefore filters
-//   nothing; what is left describes a stumble. It is confirmed over consecutive samples below.
+//   V10 required CanPedRagdoll, which is true for every normal player and therefore filters
+//   nothing; what was left described a stumble. It was removed on 2026-10-08 (owner decision, after a
+//   false ban that three consecutive samples did not prevent). The movement is judged by the server lanes.
 for (const variant of ["V1", "V2", "V4", "V5", "V7", "V8", "V9", "V11", "V15 / Susano"]) {
   assert.match(
     noclipDraft,
@@ -5087,21 +5088,11 @@ for (const name of ["IsPedFalling", "IsPedRagdoll", "IsPedClimbing"]) {
 }
 assert.match(noclipDraft, /if falling and ragdoll\s*and privatePinnedNative\('IsPedRunningRagdollTask'\)\(ped\)\s*and not privatePinnedNative\('CanPedRagdoll'\)\(ped\)\s*then\s*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
 assert.match(noclipDraft, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
-assert.match(noclipDraft, /IsPedRunning'\)\(ped\) or privatePinnedNative\('IsPedWalking'\)\(ped\)/);
-assert.match(noclipDraft, /IsPedRunningRagdollTask'\)\(ped\)[\s\S]*privatePinnedNative\('CanPedRagdoll'\)\(ped\)[\s\S]*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V10 \/ Eulen\)'\)/);
-// V6 must not come back, in either spelling.
+// V6 and V10 must not come back, in either spelling.
+assert.doesNotMatch(client, /noclip \(V10/);
+assert.doesNotMatch(client, /NOCLIP_RAGDOLL_MOTION_SAMPLES|ragdollMotionRun/);
 assert.doesNotMatch(noclipDraft, /noclip \(V6\)/);
 assert.doesNotMatch(noclipDraft, /GetIsTaskActive'\)\(ped, 423\)/);
-// V10 counts an unbroken run and must reset it the moment the state stops holding. Without that
-// reset two separate stumbles minutes apart would add up, which is the failure a plain time
-// window has and the reason this is a run rather than a window.
-assert.match(noclipDraft, /state\.ragdollMotionRun = \(state\.ragdollMotionRun or 0\) \+ 1/);
-assert.match(noclipDraft, /if state\.ragdollMotionRun >= NOCLIP_RAGDOLL_MOTION_SAMPLES then/);
-assert.match(noclipDraft, /else[\s\S]{0,60}?state\.ragdollMotionRun = 0[\s\S]{0,60}?end/);
-{
-  const samples = Number(/local NOCLIP_RAGDOLL_MOTION_SAMPLES = (\d+)/.exec(client)?.[1]);
-  assert.ok(Number.isInteger(samples) && samples >= 2, 'one sample is not a confirmation');
-}
 assert.match(noclipDraft, /lastCoords = nil/);
 assert.match(noclipDraft, /privatePinnedNative\('GetEntityCollisionDisabled'\)\(ped\)/);
 // V15's threshold is a speed, not a per-sample distance. It was written as a bare `movement >= 1.0`

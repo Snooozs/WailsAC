@@ -795,7 +795,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetWeaponComponentRangeModifier', 'GetWeaponDamageModifier',
     'GetPlayerWeaponDamageModifier', 'GetPlayerWeaponDefenseModifier',
     'GetPlayerWeaponDefenseModifier_2', 'GetPlayerMeleeWeaponDefenseModifier',
-    'GetPlayerMeleeWeaponDamageModifier', 'HasEntityBeenDamagedByWeapon',
+    'GetPlayerMeleeWeaponDamageModifier', 'HasEntityBeenDamagedByWeapon', 'HasEntityBeenDamagedByEntity',
     'GetTimeOfLastPedWeaponDamage', 'ClearPedLastWeaponDamage', 'ClearEntityLastWeaponDamage',
     'GetEntitySpeed', 'GetAmmoInPedWeapon', 'IsPedInAnyVehicle', 'GetEntityHealth', 'GetPedArmour',
     'GetEntityMatrix', 'GetFinalRenderedCamCoord', 'GetFollowPedCamViewMode',
@@ -12672,6 +12672,9 @@ end)
             knownResources = {},
             knownVehicles = {},
             ownedVehicles = {},
+            vehicleHealth = {},
+            vehicleHealthNext = {},
+            collapseOn = false,
             magnetoAirborneStreaks = {},
             injectionReportBuckets = {},
             textureBaseline = {},
@@ -14267,6 +14270,8 @@ end)
         state.weaponCatalog = nil
         state.knownVehicles = {}
         state.ownedVehicles = {}
+        state.vehicleHealth = {}
+        state.vehicleHealthNext = {}
         state.magnetoAirborneStreaks = {}
         state.vehiclePoolBaselineReady = false
         state.lastShotAt = 0
@@ -18369,9 +18374,10 @@ end)
 
                     -- Read once per pass instead of per pooled vehicle: nothing in this block yields,
                     -- so a policy change cannot land between two vehicles of one pass.
+                    state.collapseOn = enabled('AntiVehicleExplode')
                     local magnetoOn, attachOn = enabled('Magneto'), enabled('AntiAttachVehicles')
                     local isolatedOn, monitorOn = enabled('AntiSpawnIsolatedVehicles'), enabled('AntiMonitorInjection')
-                    if magnetoOn or attachOn or isolatedOn or monitorOn then
+                    if magnetoOn or attachOn or isolatedOn or monitorOn or state.collapseOn then
                         local vehicles = native('GetGamePool', {}, 'CVehicle')
                         if Trusted.type(vehicles) == 'table' then
                             local currentVehicles = {}
@@ -18379,6 +18385,30 @@ end)
                             local magnetoHeld = false
                             for _, vehicle in Trusted.ipairs(vehicles) do
                                 currentVehicles[vehicle] = true
+                                -- AntiVehicleExplode, client evidence. This ped is the one that damaged the
+                                -- vehicle, which the server cannot attribute. A vehicle that went from nearly
+                                -- full to nothing between two passes while the local ped holds a bullet weapon
+                                -- is reported by netId; the server only acts on it if its own reads agree, and
+                                -- the first confirmed report never bans. Nothing is cleared on any vehicle.
+                                if state.collapseOn then
+                                    local health = native('GetEntityHealth', 1000, vehicle)
+                                    state.vehicleHealthNext[vehicle] = health
+                                    local previousHealth = state.vehicleHealth[vehicle]
+                                    if previousHealth and previousHealth >= 800 and health <= 0
+                                        and native('GetVehiclePedIsIn', 0, ped, false) ~= vehicle
+                                        and native('HasEntityBeenDamagedByEntity', false, vehicle, ped, true)
+                                        and native('GetWeaponDamageType', 0, native('GetSelectedPedWeapon', 0, ped)) == 3
+                                    then
+                                        local netOk, netId = Trusted.pcall(
+                                            privatePinnedNative('NetworkGetNetworkIdFromEntity'), vehicle
+                                        )
+                                        if netOk and Trusted.type(netId) == 'number' and netId ~= 0 then
+                                            report('AntiVehicleExplode', Trusted.string.format(
+                                                'Vehicle collapsed under the reporter netId=%d', netId
+                                            ))
+                                        end
+                                    end
+                                end
                                 if magnetoOn and native('GetEntityAttachedTo', 0, vehicle) == ped then
                                     confirm(
                                         'Magneto', 'magneto', 3, 6000,
@@ -18544,6 +18574,8 @@ end)
                                 end
                             end
                             state.magnetoAirborneStreaks = airborneStreaks
+                            state.vehicleHealth = state.vehicleHealthNext
+                            state.vehicleHealthNext = {}
                             -- One strike per pass, never per vehicle: a crash scene with several
                             -- matching cars in one sample must not satisfy the threshold at once.
                             if magnetoHeld then
@@ -18623,6 +18655,8 @@ end)
                     else
                         state.knownVehicles = {}
                         state.ownedVehicles = {}
+                        state.vehicleHealth = {}
+                        state.vehicleHealthNext = {}
                         state.magnetoAirborneStreaks = {}
                         state.vehiclePoolBaselineReady = false
                         resetStrike('isolated-vehicle')
@@ -19587,7 +19621,6 @@ threadRuntime.create(function()
         lastCoordsAt = nil,
         settleUntil = 0,
         armed = false,
-        ragdollMotionRun = 0,
         ragdollSince = nil,
         externalRagdoll = false,
     }
@@ -19600,15 +19633,10 @@ threadRuntime.create(function()
     -- bans on legitimate ESX joins. Arm a settle window whenever the ped leaves steady state and
     -- evaluate nothing until it is back, instead of weakening the individual predicates.
     local SETTLE_MS = 8000
-    -- Consecutive samples, deliberately not a time window. At this worker's ~1s poll three
-    -- unbroken samples is roughly three seconds of the state actually holding, which a stumble
-    -- does not survive. A window of a comparable size would be measured against a poll that
-    -- jitters and drifts, so a single long tick would reset the count just short of the
-    -- threshold every time - the detection would stop firing and nothing would say so.
-    local NOCLIP_RAGDOLL_MOTION_SAMPLES = 3
     -- A ragdoll another body started is a transition too, not a noclip. The victim of a ped
     -- clipped into its own (live 2026-09-28) tumbles through the air with the movement task still
-    -- running for longer than three samples and matched V10 exactly; so does a player a car threw.
+    -- running; so does a player a car threw. (V10, the variant this was written for, was removed
+    -- 2026-10-08; the settle window it arms still covers the variants that remain.)
     -- Looked at once, on the sample the ragdoll starts, around where the ped is and where it was
     -- one ~1s sample earlier: by then a launched ped is far from what launched it, while a clipper
     -- stays in the spot its victim left. Onset only, so a noclip ragdoll cannot pick up the excuse
@@ -19657,9 +19685,6 @@ threadRuntime.create(function()
 
     local function resetCurrentNoClip(ped, preserveEvidence)
         state.ped = ped or 0
-        -- An unbroken run cannot span a ped replacement or a transition; restarting it is the
-        -- whole point of counting consecutively.
-        state.ragdollMotionRun = 0
         state.ragdollSince = nil
         state.externalRagdoll = false
         if preserveEvidence == true then return end
@@ -19905,9 +19930,7 @@ threadRuntime.create(function()
 
                 if settling(now) then
                     -- Keep the continuity baselines moving with the ped so the first sample after
-                    -- the window is compared against the settled position, not a stale one. An
-                    -- unbroken V10 run cannot span the window either.
-                    state.ragdollMotionRun = 0
+                    -- the window is compared against the settled position, not a stale one.
                     state.safeCoords = coords
                     state.lastCoords = coords
                     state.lastCoordsAt = now
@@ -19972,32 +19995,8 @@ threadRuntime.create(function()
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V9)')
                 end
-                -- V10 needs consecutive samples, not a single one. CanPedRagdoll is true for
-                -- every normal player, so it filters nothing, and what remains - moving AND
-                -- falling AND ragdolling - is exactly a stumble: clipped by a car, walking into
-                -- geometry, tased, caught by an explosion. The movement task is still running
-                -- while the ragdoll has already taken over.
-                --
-                -- Counted as an unbroken run rather than hits inside a time window, and that is
-                -- the point: a stumble resolves within a sample or two and resets the run, while
-                -- a noclip ragdoll holds. A time window would instead let two separate stumbles
-                -- minutes apart add up. It is also immune to scheduler drift - a window sized
-                -- near this worker's own ~1s poll silently never completes when a tick runs long.
-                -- A ragdoll another ped or a vehicle started never gets here: its onset arms the
-                -- settle window above (externalBodyNear).
-                if falling and ragdoll
-                    and (privatePinnedNative('IsPedRunning')(ped) or privatePinnedNative('IsPedWalking')(ped))
-                    and privatePinnedNative('IsPedRunningRagdollTask')(ped)
-                    and privatePinnedNative('CanPedRagdoll')(ped)
-                then
-                    state.ragdollMotionRun = (state.ragdollMotionRun or 0) + 1
-                    if state.ragdollMotionRun >= NOCLIP_RAGDOLL_MOTION_SAMPLES then
-                        state.ragdollMotionRun = 0
-                        trustedBanPlayer('NoClip', 'Player tried to use noclip (V10 / Eulen)')
-                    end
-                else
-                    state.ragdollMotionRun = 0
-                end
+                -- V10 ("moving AND falling AND ragdolling") is gone, like V6 (owner decision 2026-10-08):
+                -- that signature is a stumble, and the movement itself is judged by the server lanes.
                 if falling and not ragdoll and not privatePinnedNative('IsEntityInAir')(ped)
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and not privatePinnedNative('IsPedGettingUp')(ped)

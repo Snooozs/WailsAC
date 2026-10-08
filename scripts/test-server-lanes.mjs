@@ -38,6 +38,12 @@ const explosionBlock = between("        -- An explosion of a type with no legiti
 const remoteKillJudge = between("    function serverLaneState.judgeRemoteKill(", "    AddEventHandler('weaponDamageEvent'", "remote kill judge");
 const vehicleHitBlock = between("        -- DevMode: every bullet-type hit on a vehicle", "        local lane = serverLaneState\n        local hitExists", "vehicle hit call site");
 const vehicleExplosionLog = between("        -- DevMode: observation only, to line an explosion up", "        if tonumber(data.damageScale or 0) <= 0", "vehicle explosion dev log");
+const collapseArbiter = between("WailsSessionSecurityPrivate.vehicleCollapseReportPattern = ", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "collapse report arbiter");
+// Both report lanes arbitrate the client's collapse report, the explosion handler asks the lane before any
+// other explosion rule, and the watcher thread only wakes while a vehicle is being followed.
+assert.equal(server.split("if WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(src, detectionType,").length - 1, 2);
+assert.match(server, /if enabled\('AntiVehicleExplode'\) and serverLaneState\.judgeVehicleExplosion\(explosionType, data, GetGameTimer\(\)\) then\s*CancelEvent\(\)\s*return\s*end/);
+assert.match(server, /if next\(serverLaneState\.vehicleWatch\) ~= nil then\s*local scanOk, scanError = pcall\(serverLaneState\.scanVehicleCollapse/);
 // The two DevMode lines are observation, never a verdict: no cancel, no ban, no early return.
 assert.doesNotMatch(vehicleHitBlock.split("if vehicleExplodeActive")[0], /CancelEvent|ban\(|return/);
 assert.doesNotMatch(vehicleExplosionLog, /CancelEvent|ban\(|return/);
@@ -233,6 +239,7 @@ function AddStateBagChangeHandler() stateHandlers = stateHandlers + 1 return 'co
 function RemoveStateBagChangeHandler() removedHandlers = removedHandlers + 1 end
 function NetworkGetNetworkIdFromEntity(e) return entities[e] and entities[e].netId or 0 end
 ${remoteKillJudge}
+${collapseArbiter}
 ${remoteSpawnJudge}
 ${creatorArbitration}
 function RegisterNetEvent() end
@@ -1642,14 +1649,23 @@ local function vehicleLane(sender, data)
     local hitEntity = type(data.hitGlobalId) == 'number' and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
 ${vehicleHitBlock}
 end
+restored = {}
+function SetVehicleBodyHealth(v, h) restored.body = h entities[v].body = h end
+function SetVehicleEngineHealth(v, h) restored.engine = h entities[v].engine = h end
 local function vehicleWorld()
     reset()
     timers = {}
     trustedMovement = {}
+    restored = {}
+    weaponHistory[1] = nil
+    serverLaneState.vehicleHitRate = {}
+    serverLaneState.vehicleDamage = {}
+    serverLaneState.vehicleWatch = {}
+    serverLaneState.collapsed = {}
     enabledSet.AntiVehicleExplode = true
     player(1, 101, { type = 1, netId = 1001, pos = vec(0, 0, 0), weapon = PISTOL })
     player(2, 102, { type = 1, netId = 1002, pos = vec(40, 0, 0), vehicle = 900 })
-    entities[900] = { type = 2, netId = 9000, pos = vec(30, 0, 0), owner = 2, driver = 102 }
+    entities[900] = { type = 2, netId = 9000, pos = vec(30, 0, 0), owner = 2, driver = 102, body = 1000.0, engine = 1000.0 }
 end
 local function vehicleShot(fields)
     local data = { weaponType = PISTOL, damageType = 3, weaponDamage = 26, hitGlobalId = 9000, parentGlobalId = 1001 }
@@ -1745,6 +1761,157 @@ bypass.AntiVehicleExplode = true
 for _ = 1, 4 do vehicleShot({ weaponDamage = 999999 }) end
 check('a bypass group never gets judged for a vehicle hit', cancelled + #bans, 0)
 grants.weapon = nil
+
+vehicleWorld()
+for _ = 1, 25 do vehicleShot() end
+check('25 hits on a vehicle in a second are allowed', cancelled + #bans, 0)
+for _ = 1, 10 do vehicleShot() end
+check('every vehicle hit past 25 is cancelled', cancelled, 10)
+check('one fast window on a vehicle is one strike', #bans, 0)
+clock = clock + 1000
+for _ = 1, 26 do vehicleShot() end
+check('a second fast window on a vehicle bans', #bans, 1)
+check('the rapid-fire ban type', bans[1] and bans[1].detection, 'AntiVehicleExplode')
+vehicleWorld()
+local SHOTGUN_HASH, MINIGUN_HASH = GetHashKey('WEAPON_PUMPSHOTGUN'), GetHashKey('WEAPON_MINIGUN')
+for _ = 1, 60 do
+    entities[101].weapon = SHOTGUN_HASH
+    vehicleShot({ weaponType = SHOTGUN_HASH, weaponDamage = 1 })
+    entities[101].weapon = MINIGUN_HASH
+    vehicleShot({ weaponType = MINIGUN_HASH, weaponDamage = 1 })
+end
+check('shotgun pellets and the minigun are never rate judged on a vehicle', cancelled + #bans, 0)
+vehicleWorld()
+for _ = 1, 60 do clock = clock + 100 vehicleShot() end
+check('ten hits a second spread over time are not rapid fire', cancelled + #bans, 0)
+
+-- Layer 1: the weapon the server sees in the shooter's hand, and the damage budget.
+vehicleWorld()
+vehicleShot({ weaponType = SNIPER })
+check('a weapon the shooter does not hold cancels at a vehicle', cancelled, 1)
+check('the first mismatch does not ban', #bans, 0)
+vehicleShot({ weaponType = SNIPER })
+check('the second mismatch bans', #bans, 1)
+vehicleWorld()
+weaponHistory[1] = { previous = SNIPER, changedAt = clock - 200, connectionEpoch = P.connectionEpochs[1] }
+for _ = 1, 3 do vehicleShot({ weaponType = SNIPER }) end
+check('a weapon switch inside 750ms is the one excuse', cancelled + #bans, 0)
+vehicleWorld()
+weaponHistory[1] = { previous = SNIPER, changedAt = clock - 2000, connectionEpoch = P.connectionEpochs[1] }
+vehicleShot({ weaponType = SNIPER })
+check('an old switch excuses nothing', cancelled, 1)
+vehicleWorld()
+entities[101].vehicle = 999
+entities[999] = { type = 2, netId = 9999, pos = vec(0, 0, 0), owner = 1, driver = 101, body = 1000.0, engine = 1000.0 }
+for _ = 1, 4 do vehicleShot({ weaponType = SNIPER }) end
+check('a shooter in a vehicle is not held to the selected weapon', cancelled + #bans, 0)
+
+vehicleWorld()
+for _ = 1, 20 do vehicleShot({ weaponDamage = 200 }) end
+check('the damage budget cancels the hits past it', cancelled, 5)
+check('the damage budget never bans', #bans, 0)
+clock = clock + 1000
+for _ = 1, 15 do vehicleShot({ weaponDamage = 200 }) end
+check('the budget refills every second', cancelled, 5)
+
+-- Layer 2: the collapse watcher.
+local function collapse(body, engine, wait)
+    clock = clock + (wait or 500)
+    entities[900].body, entities[900].engine = body, engine
+    serverLaneState.scanVehicleCollapse(clock)
+end
+vehicleWorld()
+vehicleShot()
+check('a normal hit starts a watch', next(serverLaneState.vehicleWatch) ~= nil, true)
+collapse(600.0, 700.0)
+check('damage short of a collapse is nothing', next(serverLaneState.vehicleWatch) ~= nil and #bans == 0, true)
+collapse(0.0, -4000.0)
+check('a collapse after one hit is not a ban the first time', #bans, 0)
+check('the first collapse restores the body', restored.body, 1000.0)
+check('the first collapse restores the engine', restored.engine, 1000.0)
+check('the collapse ends the watch', next(serverLaneState.vehicleWatch), nil)
+vehicleShot()
+collapse(0.0, -4000.0)
+check('the second collapse bans', #bans, 1)
+check('the collapse ban hits the shooter', bans[1] and bans[1].src, 1)
+check('the collapse ban type', bans[1] and bans[1].detection, 'AntiVehicleExplode')
+
+vehicleWorld()
+vehicleShot()
+collapse(0.0, -4000.0, 2500)
+check('a collapse that took longer than two seconds is not counted', #bans + (restored.body and 1 or 0), 0)
+vehicleWorld()
+for _ = 1, 11 do vehicleShot() end
+collapse(0.0, -4000.0)
+check('a collapse after many hits is a shot-down car', #bans + (restored.body and 1 or 0), 0)
+vehicleWorld()
+entities[900].body = 500.0
+vehicleShot()
+check('a vehicle that starts battered is not watched', next(serverLaneState.vehicleWatch), nil)
+vehicleWorld()
+vehicleShot()
+vehicleLane(1, { weaponType = PISTOL, damageType = 3, weaponDamage = 26, hitGlobalId = 9000, parentGlobalId = 1001 })
+entities[900] = nil
+serverLaneState.scanVehicleCollapse(clock + 100)
+check('a vanished vehicle drops out of the watch', next(serverLaneState.vehicleWatch), nil)
+vehicleWorld()
+grants.weapon = true
+vehicleShot()
+check('a server weapon grant is never watched', next(serverLaneState.vehicleWatch), nil)
+
+-- The blast of a followed or just undone vehicle.
+vehicleWorld()
+vehicleShot()
+clock = clock + 300
+check('a car explosion beside a followed vehicle is cancelled', serverLaneState.judgeVehicleExplosion(7, { posX = 30.0, posY = 1.0, posZ = 0.0 }, clock), true)
+check('the cancelled blast is the first strike', #bans, 0)
+check('the same blast again is still cancelled', serverLaneState.judgeVehicleExplosion(7, { posX = 31.0, posY = 0.0, posZ = 0.0 }, clock + 1000), true)
+check('after four seconds the record is gone', serverLaneState.judgeVehicleExplosion(7, { posX = 30.0, posY = 0.0, posZ = 0.0 }, clock + 5000), false)
+vehicleWorld()
+vehicleShot()
+clock = clock + 300
+check('a rocket is not a vehicle explosion', serverLaneState.judgeVehicleExplosion(4, { posX = 30.0, posY = 0.0, posZ = 0.0 }, clock), false)
+check('a blast far from the vehicle is left alone', serverLaneState.judgeVehicleExplosion(7, { posX = 200.0, posY = 0.0, posZ = 0.0 }, clock), false)
+clock = clock + 2500
+check('a vehicle that burned for seconds is left alone', serverLaneState.judgeVehicleExplosion(7, { posX = 30.0, posY = 0.0, posZ = 0.0 }, clock), false)
+vehicleWorld()
+for _ = 1, 11 do vehicleShot() end
+check('a vehicle shot at many times may explode', serverLaneState.judgeVehicleExplosion(7, { posX = 30.0, posY = 0.0, posZ = 0.0 }, clock + 300), false)
+
+-- Layer 3: the server's verdict on the client's collapse report.
+local function destroyed() entities[900].body, entities[900].engine = 0.0, 0.0 end
+vehicleWorld()
+check('a healthy vehicle never confirms a report', serverLaneState.judgeCollapseReport(1, 9000), 'unconfirmed')
+destroyed()
+check('a destroyed vehicle and a hand gun in reach confirm', serverLaneState.judgeCollapseReport(1, 9000), 'hold')
+check('the second confirmed report bans', serverLaneState.judgeCollapseReport(1, 9000), 'ban')
+vehicleWorld() destroyed()
+entities[101].weapon = GetHashKey('WEAPON_RPG')
+check('a launcher in hand confirms nothing', serverLaneState.judgeCollapseReport(1, 9000), 'unconfirmed')
+vehicleWorld() destroyed()
+entities[101].pos = vec(900, 0, 0)
+check('a reporter out of reach confirms nothing', serverLaneState.judgeCollapseReport(1, 9000), 'unconfirmed')
+vehicleWorld() destroyed()
+check('an unknown netId confirms nothing', serverLaneState.judgeCollapseReport(1, 4242), 'unconfirmed')
+check('netId 0 confirms nothing', serverLaneState.judgeCollapseReport(1, 0), 'unconfirmed')
+vehicleWorld()
+serverLaneState.collapsed[9000] = { at = clock, sender = 1, epoch = P.connectionEpochs[1] }
+check('a collapse the server struck itself is not struck twice', serverLaneState.judgeCollapseReport(1, 9000), 'seen')
+check('a report for another shooter\\'s collapse never bans the reporter', serverLaneState.judgeCollapseReport(2, 9000), 'other')
+
+-- The arbiter on the two report lanes.
+local acknowledged = 0
+local function ack() acknowledged = acknowledged + 1 end
+local REPORT = 'Vehicle collapsed under the reporter netId=9000'
+vehicleWorld()
+check('another detection type is not arbitrated', WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(1, 'AimBot', REPORT, ack), false)
+check('another reason shape is not arbitrated', WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(1, 'AntiVehicleExplode', 'something else', ack), false)
+check('an unconfirmed report is acknowledged without a ban', WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(1, 'AntiVehicleExplode', REPORT, ack), true)
+check('the unconfirmed report was acknowledged', acknowledged, 1)
+destroyed()
+check('the first confirmed report is held', WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(1, 'AntiVehicleExplode', REPORT, ack), true)
+check('the second confirmed report goes on to the ban path', WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(1, 'AntiVehicleExplode', REPORT, ack), false)
+check('a ban verdict is not acknowledged here', acknowledged, 2)
 
 -- ---- AntiIllegalHits / AntiAimlessHits (gun hit the shooter's replicated state cannot explain) ----
 do
