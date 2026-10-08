@@ -9846,29 +9846,13 @@ threadRuntime.create(function()
     end
 end)
 
--- Vehicle lock/unlock trigger (v1: driver seat only - GetClosestVehicle-based proximity trigger is
--- a separable follow-up, not built here). This only SELECTS a vehicle and asks the server; the
--- server is the sole authority on whether the request is honoured (server.lua,
--- secureMessageHandlers.vehicle_lock_request) via NetworkGetFirstEntityOwner or the 'vehicle'
--- action grant, exactly like every other client claim in this file. A hooked client can at most ask
--- to (un)lock a vehicle it doesn't own; it cannot make the server believe that it does.
--- RegisterCommand is exec-guarded: at chunk load it ran outside every Wails thread and was reported
--- as native-exec-unisolated on every join, so the registration happens once inside a Wails thread.
-threadRuntime.create(function()
-    protectedDynamicFunctions.RegisterCommand('wailsvehiclelock', function()
-        Trusted.pcall(function()
-            local ped = protectedDynamicFunctions.PlayerPedId()
-            if not protectedDynamicFunctions.IsPedInAnyVehicle(ped, false) then return end
-            local vehicle = protectedDynamicFunctions.GetVehiclePedIsIn(ped, false)
-            if not vehicle or vehicle == 0 then return end
-            if protectedDynamicFunctions.GetPedInVehicleSeat(vehicle, -1) ~= ped then return end
-            local netId = protectedDynamicFunctions.NetworkGetNetworkIdFromEntity(vehicle)
-            local wantLocked = protectedDynamicFunctions.GetVehicleDoorLockStatus(vehicle) ~= 2
-            secureSend('vehicle_lock_request', { entityNetId = netId, locked = wantLocked }, 'normal')
-        end)
-    end, false)
-    protectedDynamicFunctions.RegisterKeyMapping('wailsvehiclelock', 'Toggle vehicle lock (Wails)', 'keyboard', '')
-end)
+-- The vehicle lock trigger (command `wailsvehiclelock` and its key mapping) was removed on 2026-10-09.
+-- It sent `vehicle_lock_request`, a message kind that was never in ingress.js KIND_LIMITS, so every use
+-- ended the session with "Secure client transport failed"; it had no default key and was never
+-- documented, so nothing relied on it. The server handler (secureMessageHandlers.vehicle_lock_request)
+-- stays dormant: ingress.js rejects the kind before it gets there. Bringing the feature back means
+-- adding the kind to KIND_LIMITS, a test, and a decision about the lock enforcement that would then
+-- revert other scripts' lock changes on vehicles a player locked through it.
 
 --- Requests a confirmed player ban from the server for validation + enforcement.
 --- @param detectionType string one of the categories from CLAUDE.md (e.g. "Teleport", "NoClip")

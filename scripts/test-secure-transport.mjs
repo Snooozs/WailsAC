@@ -527,12 +527,12 @@ cfxGlobal.source = 77;
   );
   const accepted = new Set([...limitsBlock.matchAll(/^ {8}([a-z_]+): Object\.freeze/gm)].map((match) => match[1]));
   const sent = new Set([...clientSource.matchAll(/secureSend\('([a-z_]+)'/g)].map((match) => match[1]));
-  // vehicle_lock_request predates this check and has never been in KIND_LIMITS (a client that sends it
-  // is disconnected); it is listed so the gap stays visible instead of failing here unnoticed.
-  const knownMissing = new Set(["vehicle_lock_request"]);
-  const missing = [...sent].filter((kind) => !accepted.has(kind) && !knownMissing.has(kind)).sort();
+  const missing = [...sent].filter((kind) => !accepted.has(kind)).sort();
   assert.deepEqual(missing, [], `client.lua sends kinds that ingress.js rejects: ${missing.join(", ")}`);
-  for (const kind of knownMissing) assert.ok(!accepted.has(kind), `${kind} is accepted now: remove it from knownMissing`);
+  // The vehicle lock trigger sent such a kind (vehicle_lock_request) and was removed on 2026-10-09; the
+  // server handler is dormant, so the client must not grow the trigger back without the kind below.
+  assert.ok(!sent.has("vehicle_lock_request") || accepted.has("vehicle_lock_request"));
+  assert.doesNotMatch(clientSource, /RegisterCommand\('wailsvehiclelock'/, "no command that disconnects its user");
 }
 
 assert.equal(

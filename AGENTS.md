@@ -231,8 +231,9 @@ Datei liest, die Verträge kennt, deren Bruch lautlos passiert:
   Session wird ersetzt und **jeder Join endet in „Secure client transport failed“**; so am 2026-10-08
   mit `routing_secret_ack` passiert), `secureMessageHandlers` und eine `RATE_LIMITS`-Klasse in
   `server.lua`. `scripts/test-secure-transport.mjs` schickt die Art durch den echten `ingress.js` und
-  vergleicht alle `secureSend`-Arten des Clients mit `KIND_LIMITS` (offen: `vehicle_lock_request`
-  steht seit jeher nicht drin, ein Client, der sie sendet, wird getrennt).
+  vergleicht alle `secureSend`-Arten des Clients mit `KIND_LIMITS`. `vehicle_lock_request` stand seit
+  jeher nicht drin; der Client-Auslöser (Befehl `wailsvehiclelock`, trennte jeden, der ihn benutzte) ist
+  am 2026-10-09 entfernt, der Server-Handler bleibt ruhend.
 - **Identifier-Limit (64) ist ein Dreiervertrag** → „Identifier-Limit“.
 - **Detection-Key-Zahl ist ein Vertrag mit der ausgerollten Flotte** → „Detection-Key-Grenze“.
 - **Bypass läuft über Panel-`BypassGroups`, nicht über eine ACE** → Bypass-Abschnitt.
