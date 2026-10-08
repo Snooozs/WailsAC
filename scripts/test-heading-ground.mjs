@@ -33,6 +33,8 @@ const num = (block, name) => Number(block.match(new RegExp(`${name} = ([0-9.]+)`
 const toleranceDeg = num(headingBlock, "toleranceDeg");
 const confirm = num(headingBlock, "confirm");
 const hitWindowMs = num(headingBlock, "hitWindowMs");
+const wideToleranceDeg = num(headingBlock, "wideToleranceDeg");
+const wideMaxSpeed = num(headingBlock, "wideMaxSpeed");
 // The worker polls at 950-1050ms (pinned elsewhere). A series window shorter than two polls would
 // reset the count just short of the threshold on every slow tick and the check would stop firing.
 assert.ok(hitWindowMs >= 2 * 1150, "the hit window must exceed two polls of the worker");
@@ -40,6 +42,12 @@ assert.ok(hitWindowMs >= 2 * 1150, "the hit window must exceed two polls of the 
 // the camera turns. Below that the check never fires on a turning camera; far above it is a guess.
 assert.ok(toleranceDeg >= 0.5 && toleranceDeg <= 2.0, "tolerance sits just above the measured turning lag");
 assert.ok(confirm >= 2, "one sample must never ban");
+// The wide band exists because a public menu keeps the heading 3.5-5.5 degrees off the camera: it has to
+// cover that, but not so far that an ordinary camera swing counts. And the speed gate has to sit below a
+// walk, otherwise a player turning the camera while walking would be judged.
+assert.ok(wideToleranceDeg > 5.5 && wideToleranceDeg <= 12, "the wide band covers the measured menu offset and no more");
+assert.ok(wideToleranceDeg > toleranceDeg, "the wide band is wider than the narrow one");
+assert.ok(wideMaxSpeed > 0 && wideMaxSpeed <= 1.0, "the speed gate sits below a walk");
 assert.ok(num(extract(worker, "    local GROUND = {", "        ped = 0, hits = 0,", "ground block"), "confirm") >= 2, "one sample must never ban");
 
 // Owner decision (2026-10-07): no falling/ragdoll/climbing skip in the heading check, because a noclip
@@ -98,7 +106,7 @@ end
 local clock, world, bans, rays, rayBase, idleWaits, pinned, enabled = 1000000, nil, {}, {}, 0, 0, {}, {}
 local function reset(switches)
     clock = clock + 1000000
-    world = { ped = 1, rot = 100.0, cam = 100.0, viewMode = 0, ground = true, collision = true, parachute = -1 }
+    world = { ped = 1, rot = 100.0, cam = 100.0, viewMode = 0, ground = true, collision = true, parachute = -1, speed = 0.0 }
     bans, rays, rayBase, idleWaits, pinned = {}, {}, 0, 0, {}
     enabled = switches or { NoClip = true }
 end
@@ -142,7 +150,7 @@ local natives = {
     IsPedGettingUp = function() return false end, IsPedOnFoot = function() return true end,
     IsEntityInAir = function() return false end, IsPedJumping = function() return false end,
     IsPedVaulting = function() return false end, GetGamePool = function() return {} end,
-    GetEntitySpeed = function() return 0.0 end,
+    GetEntitySpeed = function() return world.speed or 0.0 end,
 }
 function privatePinnedNative(name)
     pinned[name] = (pinned[name] or 0) + 1
@@ -212,12 +220,58 @@ sample = install()
 sample(1)
 for _ = 1, 3 do turn(8.0, 0.4) sample(1) end
 check('a 0.4 degree lag still counts as following', count(H), 1)
--- Far enough apart is an ordinary player whose camera and body disagree.
+-- The narrow band does not depend on the speed gate: a ped the server sees moving still counts.
+reset()
+sample = install()
+world.speed = 3.0
+sample(1)
+for _ = 1, 3 do turn(8.0, 0.4) sample(1) end
+check('the narrow band counts a moving ped too', count(H), 1)
+-- A moving player whose camera and body disagree is an ordinary player, however small the gap.
+reset()
+sample = install()
+world.speed = 1.5
+sample(1)
+for _ = 1, 12 do turn(8.0, 1.0) sample(1) end
+check('a 1 degree gap on a moving ped never bans', mine(), 0)
+
+-- Wide band: a menu that keeps the heading a few degrees off the camera, re-rolled every second or so.
 reset()
 sample = install()
 sample(1)
-for _ = 1, 12 do turn(8.0, 1.0) sample(1) end
-check('a 1 degree gap never bans', mine(), 0)
+for _, gap in ipairs({ 3.7, 5.2, 4.1, 5.4 }) do turn(8.0, gap) sample(1) end
+check('a 3.5-5.5 degree offset on a standing ped bans', count(H) >= 1, true)
+check('the wide band reports as NoClip', bans[1].kind, 'NoClip')
+reset()
+sample = install()
+sample(1)
+for _ = 1, 3 do turn(8.0, ${wideToleranceDeg} - 0.1) sample(1) end
+check('just inside the wide band bans', count(H), 1)
+reset()
+sample = install()
+sample(1)
+for _ = 1, 12 do turn(8.0, ${wideToleranceDeg} + 0.1) sample(1) end
+check('just outside the wide band never bans', mine(), 0)
+-- The speed gate: a ped that moves is not judged in the wide band, a ped just under the gate is.
+reset()
+sample = install()
+world.speed = ${wideMaxSpeed}
+sample(1)
+for _ = 1, 12 do turn(8.0, 4.5) sample(1) end
+check('a ped at the speed gate is not judged in the wide band', mine(), 0)
+reset()
+sample = install()
+world.speed = ${wideMaxSpeed} - 0.01
+sample(1)
+for _ = 1, 3 do turn(8.0, 4.5) sample(1) end
+check('a ped just under the speed gate is', count(H), 1)
+-- A walking player turning the camera trails it by several degrees: the walking gate still comes first.
+reset()
+sample = install()
+world.walking, world.speed = true, 0.0
+sample(1)
+for _ = 1, 12 do turn(8.0, 4.5) sample(1) end
+check('a walking ped is excused in the wide band too', mine(), 0)
 
 -- The camera turns, the ped stands: the normal game.
 reset()
@@ -424,6 +478,9 @@ mutate("collision-not-loaded no longer excused", "            or not privatePinn
 mutate("a one-sided turn resets the series", "<= HEADING.movedDeg then\n            return", "<= HEADING.movedDeg then\n            HEADING.hits = 0\n            return");
 mutate("the series never expires", "(now - HEADING.lastHitAt) % 4294967296 > HEADING.hitWindowMs", "false");
 mutate("a failing native is a worker fault", "local extrasOk = Trusted.pcall(sampleNoClipExtras)", "sampleNoClipExtras() local extrasOk = true");
+mutate("the wide band ignores the speed gate", "or privatePinnedNative('GetEntitySpeed')(ped) >= HEADING.wideMaxSpeed", "or false");
+mutate("the wide band collapses to the narrow one", `wideToleranceDeg = ${wideToleranceDeg}`, `wideToleranceDeg = ${toleranceDeg}`);
+mutate("the wide band has no upper edge", "(gap >= HEADING.wideToleranceDeg\n                or ", "(false\n                or ");
 mutate("the checks run without the NoClip switch", "            resetNoClipExtras()\n        else", "            resetNoClipExtras()\n            Trusted.pcall(sampleNoClipExtras)\n        else");
 
-console.log(`Heading / no-ground NoClip checks (real Lua VM): PASS (${baseline.cases} cases, 10 rejected mutations)`);
+console.log(`Heading / no-ground NoClip checks (real Lua VM): PASS (${baseline.cases} cases, 13 rejected mutations)`);

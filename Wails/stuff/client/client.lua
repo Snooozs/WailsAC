@@ -19525,8 +19525,17 @@ threadRuntime.create(function()
     -- is legitimately far from any ground or where collision is not there yet (falling,
     -- swimming, climbing, parachute, attached/carried, frozen, collision not loaded around the
     -- ped after a spawn or teleport, screen faded out).
+    --
+    -- Wide band (2026-10-08, owner-authorised after Rule 2 confirmation; never run live): a public noclip
+    -- menu keeps the heading a random 3.5-5.5 degrees off the camera and re-rolls the offset every
+    -- 1-3 s, which steps out of the narrow band on every sample. A ped that STANDS (speed under
+    -- wideMaxSpeed) and still turns with the camera inside wideToleranceDeg counts as well. The speed
+    -- gate is what keeps this from judging a walking player turning the camera, whose heading trails
+    -- the camera by several degrees; it is a client read and therefore hookable like every other
+    -- gate here.
     local HEADING = {
-        toleranceDeg = 0.6, movedDeg = 0.05, confirm = 3, hitWindowMs = 4000,
+        toleranceDeg = 0.6, wideToleranceDeg = 8.0, wideMaxSpeed = 0.5,
+        movedDeg = 0.05, confirm = 3, hitWindowMs = 4000,
         ped = 0, rot = nil, cam = nil, hits = 0, lastHitAt = 0,
     }
     local GROUND = {
@@ -19571,7 +19580,10 @@ threadRuntime.create(function()
             return
         end
         local gap = headingDelta(rot, cam)
-        if gap >= HEADING.toleranceDeg then
+        if gap >= HEADING.toleranceDeg
+            and (gap >= HEADING.wideToleranceDeg
+                or privatePinnedNative('GetEntitySpeed')(ped) >= HEADING.wideMaxSpeed)
+        then
             HEADING.hits = 0
             return
         end

@@ -2069,6 +2069,13 @@ deployed/getestet.
   eine Fallgeschwindigkeit beobachtet wird **oder** der Abstieg vertikal dominiert (`|dz|` ≥
   horizontale Distanz), weil `GetEntitySpeed` beim Sturz hinter `GetEntityCoords` herhinken kann
   (`9991662`, `530747c`). Restlücke: ein Warp steiler als ~45° abwärts bleibt ausgenommen.
+  **Langzeitserie (2026-10-08, Owner-Freigabe nach Regel Nr. 2, nie live gelaufen):** wer zwischen zwei
+  unerklärten Sprüngen länger als 8 s wartet, erreichte die Kurzserie (2 in 8 s) nie. Beide Teleport-Stellen
+  (zu Fuß und Statuswechsel mit Fahrzeug) füttern deshalb zusätzlich den Schlüssel `teleport-long`: vier
+  unerklärte Sprünge innerhalb von 120 s (ab dem ersten, wie jede Serie hier), nie weniger als
+  `TeleportDetectionThreshold + 1`. Ein erklärter Sprung (Grant, Client-Witness) füttert keine der beiden
+  Serien, ein Movement-Grant löscht beide. Fehlbanrisiko: Server mit vielen unerklärten Sprüngen (nicht
+  instrumentierte Teleport-Scripts) können neu betroffen sein, die Zahl 4 ist nicht gemessen.
   **SpeedHack-Lane:** bei beobachtetem oder unklarem Sinkflug (`fallVelocityObserved`/
   `descentVelocityInconclusive`, dieselben wie im NoClip-Zweig) steigt die Skalar-Grenze von 15 auf
   60 m/s — exakt das `maxSpeed` des Client-Detektors für `Falling`/`Parachute`; `IsPedFalling`/
@@ -2419,7 +2426,8 @@ deployed/getestet.
     zeigt dieselben 6 s lang eine Waffe -> Ban, auch wenn die Waffe attribuiert ist. Fallschirm und
     `WEAPON_OBJECT` zählen nicht. Läuft nach dem `AntiWeaponSpawner`-Urteil, nie doppelt.
   - **`AntiAttachToPlayer`** (Server, Scan alle 500 ms über die Creator-Records, nicht die Welt):
-    Entity, das Spieler A in den letzten 15 s erzeugt hat, noch A gehört und an den Ped von Spieler B
+    Entity, das Spieler A in den letzten 60 s (`attachFreshMs`, Lebensdauer der Creator-Records; bis 2026-10-08
+    15 s, dann blieb ein verzögertes Anhängen unsichtbar) erzeugt hat, noch A gehört und an den Ped von Spieler B
     hängt (Cage, Objekt auf dem Kopf, Auto auf dem Spieler). Das Owner-Kriterium trennt es vom
     Aufheben: wer etwas an sich attached, muss es besitzen. Fahrzeug -> sofort löschen + Ban;
     Props/Peds -> Ban beim zweiten in 30 s, dann alle gelöscht. **Ausnahme vom Owner-Kriterium:**
@@ -2786,7 +2794,13 @@ deployed/getestet.
   * **Heading:** nicht laufend/rennend/sprintend, nicht in First Person, nicht am Zielen, Ped **und**
     Kamera haben sich seit dem letzten Sample gedreht, und das Ped-Heading liegt innerhalb
     `toleranceDeg` (0,6°) der Kamera; 3 solche Samples innerhalb von `hitWindowMs` (4 s, über zwei Polls)
-    bannen. Ein Sample, in dem sich nur eines von beiden gedreht hat, hält die Serie. Die Toleranz ist
+    bannen. **Weites Band (2026-10-08, Owner-Freigabe nach Regel Nr. 2, nie live gelaufen):** zusätzlich zählt
+    eine Lücke bis `wideToleranceDeg` (8°), solange der Ped steht (`GetEntitySpeed` unter `wideMaxSpeed`,
+    0,5 m/s). Grund: ein öffentliches Noclip-Menü hält das Heading zufällig 3,5–5,5° neben der Kamera und
+    würfelt den Versatz alle 1–3 s neu, das schmale Band wurde damit jedes Mal zurückgesetzt. Das Speed-Gate
+    ist tragend (ein gehender Spieler, der die Kamera dreht, hängt mehrere Grad hinterher) und, als Client-Read,
+    wie die übrigen Gates hookbar; die acht Grad sind geschätzt, nicht gemessen. Ein Sample, in dem sich nur
+    eines von beiden gedreht hat, hält die Serie. Die schmale Toleranz ist
     gemessen, nicht geraten: am Noclip-Menü des Owners (100-ms-Takt) liegen Ped und Kamera in Ruhe um ein
     Float-Bit (1,5e-5°) auseinander und beim Drehen um 0,06–0,5°, weil das Heading der Kamera einen Frame
     hinterherläuft; ein exakter `==` traf nur in Frames mit stehender Kamera. Winkel werden im Kreis
@@ -3047,7 +3061,12 @@ deployed/getestet.
     `IsEntityVisible`), wird für `replicated-invincible` nicht beurteilt (Livefehlban: Gangwar-Login hält
     `SetEntityInvincible` clientseitig bis zum Spawn). Nur die Unverwundbarkeit, keine Client-Claims; jede
     Hälfte allein entschuldigt nichts, ein unlesbarer Read ebenso wenig, und beim Verlassen der Bühne startet
-    die Spanne neu. Restwert: wer sich einfriert und versteckt, darf dabei unverwundbar sein.
+    die Spanne neu. **Seit 2026-10-08 nur ohne Waffe in der Hand** (Owner-Freigabe nach Regel Nr. 2, nie live
+    gelaufen): ein Menü erzeugt denselben Zustand mit NoClip + Invisible + Godmode, und ein Ped in diesem
+    Zustand mit gehaltener Waffe (`GetSelectedPedWeapon` weder 0 noch `WEAPON_UNARMED`) ist ein Schütze, keine
+    Bühne. Ein unlesbarer Waffen-Read behält die Ausnahme, die Änderung kann also nur Urteile über eine
+    Waffe hinzufügen, die der Server wirklich gesehen hat. Restwert: wer sich einfriert und versteckt, darf
+    dabei ohne Waffe unverwundbar sein.
   - `AntiReplicatedFreeCam`: `IsPlayerInFreeCamMode` + `GetPlayerFocusPos` > 150 m vom Ped fuer 5 s.
     Admin-Spectate (auch txAdmin) sieht identisch aus -> Staff in eine Bypass-Gruppe.
   - `AntiLongRangeHits` (`weaponDamageEvent`): Treffer auf einen Spieler jenseits

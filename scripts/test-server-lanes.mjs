@@ -118,7 +118,7 @@ function IsPedInAnyVehicle(p) return (entities[p].vehicle or 0) ~= 0 end
 function IsPedSwimming(p) return entities[p].swimming == true end
 function GetEntityModel(e) return entities[e] and entities[e].model or 0 end
 function GetEntityAttachedTo(e) return entities[e] and entities[e].attachedTo or 0 end
-function GetSelectedPedWeapon(p) return entities[p].weapon or GetHashKey('WEAPON_UNARMED') end
+function GetSelectedPedWeapon(p) return entities[p].weapon or 2725352035 end
 local function playerField(src, key, default)
     local p = players[tonumber(src)]
     local e = p and entities[p.ped]
@@ -498,6 +498,28 @@ stateWorld({ invincible = true, frozen = true, visible = false })
 enabledSet.AntiReplicatedPlayerFlags = true
 tickFor(30000)
 check('frozen and invisible invincible ped (login stage) is not judged', #bans, 0)
+-- ... but only without a weapon in hand: a menu makes the same state with noclip + invisible + godmode.
+for _, held in ipairs({ GetHashKey('WEAPON_PISTOL'), GetHashKey('WEAPON_HEAVYSNIPER') | 0x80000000, 1 }) do
+    stateWorld({ invincible = true, frozen = true, visible = false, weapon = held })
+    enabledSet.AntiReplicatedPlayerFlags = true
+    tickFor(serverLaneState.flagSpanMs + 2000)
+    check('frozen and invisible invincible ped holding a weapon bans (' .. tostring(held) .. ')', #bans, 1)
+end
+-- The signed engine value of WEAPON_UNARMED and 0 (nothing held) are the stage, not a gun.
+for _, held in ipairs({ -1569615261, 0 }) do
+    stateWorld({ invincible = true, frozen = true, visible = false, weapon = held })
+    enabledSet.AntiReplicatedPlayerFlags = true
+    tickFor(30000)
+    check('frozen and invisible invincible ped with an empty hand is the stage (' .. tostring(held) .. ')', #bans, 0)
+end
+-- An unreadable weapon keeps the exemption: the change can only add verdicts the server saw.
+stateWorld({ invincible = true, frozen = true, visible = false })
+enabledSet.AntiReplicatedPlayerFlags = true
+local realGetSelectedPedWeapon = GetSelectedPedWeapon
+GetSelectedPedWeapon = function() error('no weapon read') end
+tickFor(30000)
+GetSelectedPedWeapon = realGetSelectedPedWeapon
+check('an unreadable weapon keeps the stage exemption', #bans, 0)
 -- ... but either half alone is not an excuse.
 stateWorld({ invincible = true, frozen = true })
 enabledSet.AntiReplicatedPlayerFlags = true
@@ -2889,6 +2911,16 @@ clock = clock + serverLaneState.attachFreshMs + 1000
 entities[350].attachedTo, entities[351].attachedTo = 102, 102
 serverLaneState.scanAttachedToPlayers(clock)
 check('an entity created long ago is never judged', #bans + #deleted, 0)
+-- A late attach inside the creator record's lifetime is judged; the window never outlives the records.
+check('the fresh window does not outlive the creator records',
+    serverLaneState.attachFreshMs <= WailsSessionSecurityPrivate.entityCreatorLimits.ttlMs, true)
+attachWorld()
+created(352, { type = 2, netId = 3520 })
+clock = clock + 45000
+entities[352].attachedTo = 102
+serverLaneState.scanAttachedToPlayers(clock)
+check('a vehicle attached 45s after its creation bans its creator', bans[1] and bans[1].src, 1)
+check('the late vehicle is deleted', #deleted, 1)
 attachWorld()
 created(360, { type = 2, netId = 3600 })
 entities[360].model = 999

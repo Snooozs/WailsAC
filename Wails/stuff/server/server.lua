@@ -18584,8 +18584,11 @@ end)
         -- owner check is what separates it from picking something up: to attach, the picker must
         -- own it. A vehicle on a ped is never legitimate; props and peds need two in the window.
         attachScanMs = 500,
-        -- Menus attach right after spawning. Older records are skipped, which bounds the scan.
-        attachFreshMs = 15000,
+        -- Menus attach right after spawning. Older records are skipped, which bounds the scan. 60s since
+        -- 2026-10-08 (owner-authorised after Rule 2 confirmation; never run live), the lifetime of the
+        -- creator records: at 15s, spawning a car and attaching it later was never looked at. The scan
+        -- stays bounded by the record cap.
+        attachFreshMs = 60000,
         attachStrikes = 2,
         attachWindowMs = 30000,
         -- A vehicle attached to another player's ped migrates to that player at once (hexmenu
@@ -20183,10 +20186,24 @@ end)
             -- A login or character-creator stage holds the ped frozen and invisible and invincible for
             -- as long as the player sits there. Both reads come from the replicated entity; an
             -- unreadable one is no excuse, so the old verdict stands.
+            --
+            -- Since 2026-10-08 (owner-authorised after Rule 2 confirmation; never run live) the stage
+            -- holds no weapon in hand: a public menu produces the same frozen + invisible + invincible
+            -- state with its noclip, invisible and godmode toggles, and a ped in that state that holds
+            -- a gun is a shooter, not a stage. An unreadable weapon keeps the exemption, so this can
+            -- only add verdicts for a ped whose held weapon the server actually saw.
             local parked = false
             if truthy(pcall(IsEntityPositionFrozen, ped)) then
                 local visibleOk, visible = pcall(IsEntityVisible, ped)
                 parked = visibleOk and (visible == false or visible == 0)
+                if parked then
+                    local weaponOk, weapon = pcall(GetSelectedPedWeapon, ped)
+                    if weaponOk and type(weapon) == 'number' and weapon % 4294967296 ~= 0
+                        and weapon % 4294967296 ~= P.unarmedWeaponHash
+                    then
+                        parked = false
+                    end
+                end
             end
             local invincible = alive and not parked and truthy(pcall(GetPlayerInvincible, src))
                 and not exempt('AntiInvincible')
@@ -20805,12 +20822,23 @@ end)
                                         then
                                             local threshold = Wails.RuntimeSettings.TeleportDetectionThreshold or 2
                                             local confirmed, count = strikeState(serverMovementStrikes, src, 'teleport', threshold, 8000)
+                                            -- Long series (2026-10-08, owner-authorised after Rule 2 confirmation; never run
+                                            -- live): a player who waits more than 8s between two unexplained jumps never
+                                            -- reached the short series. Four in 120s (never fewer than the owner's threshold
+                                            -- plus one) do. A movement grant clears both series; an explained jump feeds neither.
+                                            local longConfirmed, longCount = strikeState(
+                                                serverMovementStrikes, src, 'teleport-long', math.max(4, threshold + 1), 120000
+                                            )
                                             logPlayerDev(src, ('%s -> %s jump of %.0fm at %.0fm/s %d/%d'):format(
                                                 previous.status, current.status, jump, speed, count, threshold
                                             ))
                                             if confirmed then
                                                 ban(src, 'Teleport', ('Server confirmed repeated %.1fm %s -> %s displacement'):format(
                                                     jump, previous.status, current.status
+                                                ))
+                                            elseif longConfirmed then
+                                                ban(src, 'Teleport', ('Server confirmed %d unexplained %s -> %s displacements within 120s (last %.1fm)'):format(
+                                                    longCount, previous.status, current.status, jump
                                                 ))
                                             end
                                         end
@@ -20987,8 +21015,14 @@ end)
                                     if not WailsSessionSecurityPrivate.consumeClientMovementWitness(src, current.position) then
                                         local threshold = Wails.RuntimeSettings.TeleportDetectionThreshold or 2
                                         local confirmed = strikeState(serverMovementStrikes, src, 'teleport', threshold, 8000)
+                                        -- Long series, see the vehicle-transition site above.
+                                        local longConfirmed, longCount = strikeState(
+                                            serverMovementStrikes, src, 'teleport-long', math.max(4, threshold + 1), 120000
+                                        )
                                         if confirmed then
                                             ban(src, 'Teleport', ('Server confirmed repeated %.1fm on-foot displacement'):format(distance))
+                                        elseif longConfirmed then
+                                            ban(src, 'Teleport', ('Server confirmed %d unexplained %.1fm on-foot displacements within 120s'):format(longCount, distance))
                                         end
                                     end
                                 end
