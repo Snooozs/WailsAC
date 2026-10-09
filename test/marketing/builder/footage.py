@@ -20,7 +20,8 @@ from PIL import Image, ImageFilter
 
 FF = imageio_ffmpeg.get_ffmpeg_exe()
 SRC_W, SRC_H = 1920, 1080
-FPS = 30
+FPS = 60  # 60 fps footage for the 60 fps look; older 30 fps videos just pick the nearest frame
+CHUNK_S = 1.0  # decode in one-second pieces: a 1080p frame is 6 MB raw, minutes of it would not fit
 OUT_W, OUT_H = 1000, 900
 
 
@@ -34,6 +35,14 @@ def _decode(path, start, duration, fps=FPS):
                           "-r", str(fps), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                          capture_output=True, check=True).stdout
     return np.frombuffer(raw, np.uint8).reshape(-1, SRC_H, SRC_W, 3)
+
+
+def _frames(path, start, end):
+    t = start
+    while t < end - 1e-6:
+        part = _decode(path, t, min(CHUNK_S, end - t))
+        yield from part
+        t += CHUNK_S
 
 
 def _gray_half(rgb):
@@ -64,8 +73,8 @@ class NameHider:
     """Hides a menu's name. template = (video, seconds, (x0, y0, x1, y1)) in full-res pixels; pad grows
     the hidden box around the template (left, top, right, bottom)."""
 
-    # a real match scores 0.8-1.0; plain gameplay reaches ~0.52
-    SURE, UNSURE = 0.7, 0.58
+    # a real match scores 0.66-1.0 (a menu that is still sliding open scores ~0.66); plain gameplay reaches ~0.52
+    SURE, UNSURE = 0.62, 0.56
 
     def __init__(self, template, pad=(14, 14, 34, 16)):
         self.template = template
@@ -112,17 +121,19 @@ class Footage:
         return {"video": str(self.video), "start": self.start, "end": self.end, "crop": list(self.crop),
                 "template": [str(self.hider.template[0]), self.hider.template[1], list(self.hider.template[2])]
                 if self.hider else None, "pad": list(self.hider.pad) if self.hider else None,
-                "lift": self.lift, "v": 3}
+                "lift": self.lift, "v": 5, "fps": FPS}
 
     def prepare(self):
         meta = self.dir / "meta.json"
         if meta.exists() and json.loads(meta.read_text())["params"] == self._params():
             return
         self.dir.mkdir(parents=True, exist_ok=True)
-        frames = _decode(self.video, self.start, self.end - self.start)
+        frames = _frames(self.video, self.start, self.end)
         x, y, w, h = self.crop
         log, sheet, last = [], [], None
+        n_frames = 0
         for i, rgb in enumerate(frames):
+            n_frames += 1
             img = Image.fromarray(rgb)
             entry = {"i": i, "t": round(self.start + i / FPS, 3)}
             if self.hider:

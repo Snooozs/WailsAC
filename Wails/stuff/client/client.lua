@@ -9770,7 +9770,7 @@ threadRuntime.create(function()
                     end
                     probe.last = kb
 
-                    -- GC lab, once per session, DevMode only: after a 45s run-in, 25s each of four settings, one
+                    -- GC lab, once per session, DevMode only: after a 45s run-in, 40s each of four settings, one
                     -- recording covers all of them. Every sample drops a zero-length scope 'gclab:<phase>' into
                     -- the F8 profiler recording, so spikes can be assigned to the setting that was active. The
                     -- first switch returns the mode FiveM had set (never queried separately: asking for

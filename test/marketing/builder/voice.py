@@ -243,17 +243,83 @@ def respace(src, out, speed, plan, pad=(0.04, 0.07)):
     return starts
 
 
+def whisper_align(text, audio_path, model_name="small.en"):
+    """Word start/end times of a known script, measured by a speech recogniser (faster-whisper).
+
+    The recogniser hears the take and returns real word times; its words are matched to the script words
+    (normalised, difflib). A stretch where the two disagree (Wails/whales, NoClip/no clip, "A C dot E U")
+    spreads the script words over the heard span by syllable weight; script words the recogniser skipped sit
+    between their neighbours. This replaced align_to_audio as the default: that DP matches pauses to phrases
+    and put whole sentences 1-2 s off once a script had many short phrases (tester_story, 2026-10-09).
+    """
+    import difflib
+    import subprocess
+    import imageio_ffmpeg
+    import numpy as np
+    from faster_whisper import WhisperModel
+    raw = subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-i", str(audio_path), "-ac", "1",
+                          "-ar", "16000", "-f", "f32le", "-"], capture_output=True, check=True).stdout
+    audio = np.frombuffer(raw, np.float32)
+    model = WhisperModel(model_name, device="cpu", compute_type="int8")
+    segments, _ = model.transcribe(audio, word_timestamps=True, language="en", beam_size=5)
+    heard = [(w.word.strip(), float(w.start), float(w.end)) for s in segments for w in s.words]
+    words = script_words(text)
+    norm = lambda w: re.sub(r"[^a-z0-9]", "", w.lower())
+    a = [norm(w) for w, _, _ in words]
+    b = [norm(h[0]) for h in heard]
+    times = [None] * len(words)
+    for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+        if tag == "equal":
+            for k in range(i2 - i1):
+                times[i1 + k] = (heard[j1 + k][1], heard[j1 + k][2])
+        elif tag == "replace":
+            t0, t1 = heard[j1][1], heard[j2 - 1][2]
+            weights = [_weight(w) for w, _, _ in words[i1:i2]]
+            t = t0
+            for k, wgt in enumerate(weights):
+                d = (t1 - t0) * wgt / sum(weights)
+                times[i1 + k] = (t, t + d)
+                t += d
+    # words nobody heard: spread between the nearest placed neighbours
+    i = 0
+    while i < len(times):
+        if times[i] is None:
+            j = i
+            while j < len(times) and times[j] is None:
+                j += 1
+            lo = times[i - 1][1] if i > 0 else 0.0
+            hi = times[j][0] if j < len(times) else lo + 0.3 * (j - i)
+            for k in range(i, j):
+                times[k] = (lo + (hi - lo) * (k - i) / (j - i), lo + (hi - lo) * (k - i + 1) / (j - i))
+            i = j
+        else:
+            i += 1
+    starts, last = {}, 0.0
+    for (w, s, e), (t0, t1) in zip(words, times):
+        t0 = max(t0, last)
+        starts[s] = (t0, max(t1, t0 + 0.04))
+        last = t0
+    return starts
+
+
 def from_file(text, audio_path, work_dir):
     out_dir = Path(work_dir) / "voice" / _cache_name("file", text)
     out_dir.mkdir(parents=True, exist_ok=True)
-    # a spliced take (new sentence cut into an existing one) brings its own composed timings
+    # a spliced take (new sentence cut into an existing one) brings its own composed timings; the measured ones
+    # from whisper_align are cached the same way (marked "auto", recomputed when the script text changes)
     manual = Path(str(audio_path) + ".timings.json")
     if manual.exists():
         data = json.loads(manual.read_text(encoding="utf-8"))
-        if data["text"] != text:
+        if data["text"] == text:
+            return Path(audio_path), {int(k): tuple(v) for k, v in data["starts"].items()}
+        if not data.get("auto"):
             raise SystemExit(f"{manual.name} was made for a different script text")
-        return Path(audio_path), {int(k): tuple(v) for k, v in data["starts"].items()}
-    starts = align_to_audio(text, audio_path)
+    try:
+        starts = whisper_align(text, audio_path)
+    except ImportError:
+        starts = align_to_audio(text, audio_path)
+    else:
+        manual.write_text(json.dumps({"text": text, "auto": True, "starts": starts}), encoding="utf-8")
     (out_dir / "timings.json").write_text(json.dumps({"audio": str(audio_path), "starts": starts}), encoding="utf-8")
     return Path(audio_path), starts
 

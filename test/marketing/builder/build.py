@@ -238,6 +238,96 @@ def render_slam(text, color, age):
     return img
 
 
+# ------------------------------------------------------------------ minimal look (STYLE["look"] = "minimal")
+
+def minimal_background():
+    """Near-black with a faint red glow low in the frame; static, so nothing can shimmer."""
+    yy, xx = np.mgrid[0:H, 0:W].astype(np.float32)
+    glow = np.exp(-(((xx - W / 2) / 760) ** 2 + ((yy - 1500) / 620) ** 2))
+    base = np.array([5, 5, 7], dtype=np.float32)
+    arr = base[None, None, :] + glow[..., None] * np.array([34, 3, 5], dtype=np.float32)
+    return Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8)).convert("RGBA")
+
+
+def minimal_header():
+    layer = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    logo = Image.open(REPO / "Logos" / "wails_logo_transparent_weie_schrift.png").convert("RGBA")
+    logo = logo.crop(logo.getbbox())
+    logo.thumbnail((70, 54), Image.LANCZOS)
+    f = font("seguibl.ttf", 34)
+    d = ImageDraw.Draw(layer)
+    w1 = d.textlength("WAILS ", font=f)
+    w2 = d.textlength("ANTICHEAT", font=f)
+    total = logo.width + 14 + w1 + w2
+    x = (W - total) / 2
+    layer.alpha_composite(logo, (int(x), 96))
+    d.text((x + logo.width + 14, 96), "WAILS ", font=f, fill=WHITE)
+    d.text((x + logo.width + 14 + w1, 96), "ANTICHEAT", font=f, fill=RED)
+    return layer
+
+
+def render_caption_minimal(block, t):
+    toks = block["tokens"]
+    size = 104
+    f = font("seguibl.ttf", size)
+    words = [tk["text"] for tk in toks]
+    d0 = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    space = d0.textlength(" ", font=f)
+    widths = [d0.textlength(w, font=f) for w in words]
+    total = sum(widths) + space * (len(words) - 1)
+    while total > 960 and size > 60:
+        size -= 6
+        f = font("seguibl.ttf", size)
+        space = d0.textlength(" ", font=f)
+        widths = [d0.textlength(w, font=f) for w in words]
+        total = sum(widths) + space * (len(words) - 1)
+    layer = Image.new("RGBA", (W, 260), (0, 0, 0, 0))
+    d = ImageDraw.Draw(layer)
+    rise = ease_out((t - block["start"]) / 0.09)
+    alpha = int(255 * min(1.0, rise * 1.6))
+    x = (W - total) / 2
+    y = 130 - size * 0.62 + (1 - rise) * 22
+    for i, (w, tk) in enumerate(zip(words, toks)):
+        nxt = toks[i + 1]["start"] if i + 1 < len(toks) else block["end"]
+        active = tk["start"] <= t and (i + 1 == len(toks) or t < nxt)
+        spoken = tk["start"] <= t
+        if active:
+            col = GREEN if tk.get("good") else RED
+        else:
+            col = WHITE if spoken else (110, 112, 118)
+        d.text((x + 3, y + 5), w, font=f, fill=(0, 0, 0, int(alpha * 0.6)))
+        d.text((x, y), w, font=f, fill=col + (alpha,))
+        x += widths[i] + space
+    return layer
+
+
+def scale_about_center(img, s):
+    """Zoom with bilinear sampling instead of integer resize+crop: no whole-pixel stepping on slow pushes."""
+    if abs(s - 1) < 0.0004:
+        return img
+    w, h = img.size
+    cx, cy = w / 2, h / 2
+    coeffs = (1 / s, 0, cx - cx / s, 0, 1 / s, cy - cy / s)
+    return img.convert("RGBa").transform((w, h), Image.AFFINE, coeffs, Image.BILINEAR).convert("RGBA")
+
+
+def render_slam_minimal(text, color, age):
+    f = font("seguibl.ttf", 190)
+    d0 = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    tw = d0.textlength(text, font=f)
+    img = Image.new("RGBA", (int(tw) + 60, 280), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.text((34, 38), text, font=f, fill=(0, 0, 0, 150))
+    d.text((30, 30), text, font=f, fill=color + (255,))
+    scale = 1.3 - 0.3 * ease_out(age / 0.09)
+    if abs(scale - 1) > 0.01:
+        img = img.resize((int(img.width * scale), int(img.height * scale)), Image.BICUBIC)
+    fade = 1.0 if age < 0.8 else max(0.0, 1 - (age - 0.8) / 0.2)
+    if fade < 1:
+        img.putalpha(img.getchannel("A").point(lambda v: int(v * fade)))
+    return img
+
+
 # ------------------------------------------------------------------ timeline
 
 class Timeline:
@@ -254,7 +344,7 @@ class Timeline:
         self.duration = voice_end + VOICE_DELAY + TAIL
         self.scenes = []
         for i, (word, n, scene) in enumerate(spec.SCENES):
-            start = 0.0 if i == 0 else anchor_time(tokens, word, n) - 0.12
+            start = 0.0 if i == 0 else anchor_time(tokens, word, n) - spec.STYLE.get("scene_lead", 0.12)
             self.scenes.append({"start": start, "scene": scene})
         for i, s in enumerate(self.scenes):
             s["end"] = self.scenes[i + 1]["start"] if i + 1 < len(self.scenes) else self.duration
@@ -272,11 +362,18 @@ _state = {}
 
 
 def _init_worker(name, starts_items, voice_end):
+    global FPS
     spec = importlib.import_module(f"videos.{name}")
+    FPS = spec.STYLE.get("fps", 30)
     starts = dict(starts_items)
     tokens = build_tokens(spec, starts)
     tl = Timeline(spec, tokens, voice_end)
-    _state.update(spec=spec, tl=tl, bg=load_background(), header=header_layer(),
+    import scenes
+    scenes.LOOK = spec.STYLE.get("look", "classic")
+    minimal = scenes.LOOK == "minimal"
+    _state.update(spec=spec, tl=tl, minimal=minimal,
+                  bg=minimal_background() if minimal else load_background(),
+                  header=minimal_header() if minimal else header_layer(),
                   frame=box_frame_layer(tuple(spec.STYLE.get("border", RED))), scene_cache={})
 
 
@@ -285,6 +382,8 @@ def _scene_image(scene, local, tl):
 
 
 def _background(t):
+    if _state["minimal"]:
+        return _state["bg"].copy()
     # no beat pulse (owner: it flickered); only a very slow, smooth drift
     cx = 1075 + 25 * math.sin(t * 0.05)
     cy = 1075 + 15 * math.cos(t * 0.04)
@@ -319,31 +418,39 @@ def render_frame(fi):
     sc = tl.scenes[idx]
     box = sc["scene"].render(t - sc["start"], tl, sc)
     glitch_amount = 0.0
-    if idx > 0 and t - sc["start"] < XF:
+    minimal = _state["minimal"]
+    if idx > 0 and not minimal and t - sc["start"] < XF:
         prev = tl.scenes[idx - 1]
         a = (t - sc["start"]) / XF
         old = prev["scene"].render(t - prev["start"], tl, prev)
         box = Image.blend(old, box, ease_out(a))
         glitch_amount = 1 - abs(2 * a - 1)
+    if minimal:
+        local_t = max(0.0, t - sc["start"])
+        box = scale_about_center(box, 1 + 0.06 * math.exp(-local_t / 0.06) + 0.006 * min(local_t, 6.0))
     punch = 0.0
     for p in tl.punches:
         if p - 0.06 <= t < p + 0.5:
             x = t - p
             punch = max(punch, (x + 0.06) / 0.06 if x < 0 else math.exp(-x / 0.16))
-    if punch > 0.01:
+    if punch > 0.01 and minimal:
+        box = scale_about_center(box, 1 + 0.08 * punch)
+    elif punch > 0.01:
         s = 1 + 0.12 * punch
         big = box.resize((int(BOX_W * s), int(BOX_H * s)), Image.BICUBIC)
         ox, oy = (big.width - BOX_W) // 2, (big.height - BOX_H) // 2
         box = big.crop((ox, oy, ox + BOX_W, oy + BOX_H))
     # the box slides up at the start; behind a hook card it is already in place
-    intro = 1.0 if hasattr(spec, "hook") or not spec.STYLE.get("box_intro", True) else ease_out(t / 0.5)
+    intro = 1.0 if minimal or hasattr(spec, "hook") or not spec.STYLE.get("box_intro", True) else ease_out(t / 0.5)
     by = BOX[1] + int((1 - intro) * 900)
     if glitch_amount > 0.05:
         arr = _glitch(np.asarray(box.convert("RGB")), glitch_amount, fi)
         box = Image.fromarray(arr).convert("RGBA")
     img.alpha_composite(box, (BOX[0], by))
     frame_layer = _state["frame"]
-    if by != BOX[1]:
+    if minimal:
+        pass
+    elif by != BOX[1]:
         img.alpha_composite(frame_layer, (0, by - BOX[1]))
     else:
         img.alpha_composite(frame_layer)
@@ -355,7 +462,8 @@ def render_frame(fi):
     # captions
     for b in tl.blocks:
         if b["start"] <= t < b["end"]:
-            img.alpha_composite(render_caption(b, t), (0, CAPTION_Y - 130))
+            cap = render_caption_minimal(b, t) if minimal else render_caption(b, t)
+            img.alpha_composite(cap, (0, CAPTION_Y - 130))
             break
 
     # slams
@@ -363,18 +471,31 @@ def render_frame(fi):
     for s in tl.slams:
         age = t - s["t"]
         if 0 <= age < 1.1:
-            sl = render_slam(s["text"], tuple(s["color"]), age)
+            sl = (render_slam_minimal if minimal else render_slam)(s["text"], tuple(s["color"]), age)
             img.alpha_composite(sl, (int((W - sl.width) / 2), int(SLAM_Y - sl.height / 2)))
             if s["shake"] and age < 0.28:
-                shake = max(shake, 1 - age / 0.28)
+                shake = max(shake, (0.5 if minimal else 1.0) * (1 - age / 0.28))
 
     arr = np.asarray(img.convert("RGB"))
+    if minimal:
+        # hard cuts: a 3-frame white flash on every scene change, a short red one on each slam
+        flash = 0.0
+        if idx > 0 and t - sc["start"] < 0.08:
+            flash = 0.22 * (1 - (t - sc["start"]) / 0.08)
+        arr = arr.astype(np.float32)
+        if flash > 0:
+            arr = arr + (255 - arr) * flash
+        for sl_ in tl.slams:
+            a = t - sl_["t"]
+            if 0 <= a < 0.12 and sl_["shake"]:
+                arr = arr + (np.array([255, 38, 38], dtype=np.float32) - arr) * 0.28 * (1 - a / 0.12)
+        arr = np.clip(arr, 0, 255).astype(np.uint8)
     if shake > 0:
         rng = np.random.default_rng(fi * 7)
         dx, dy = (rng.integers(-16, 17, size=2) * shake).astype(int)
         arr = np.roll(np.roll(arr, dx, axis=1), dy, axis=0)
     grade = spec.STYLE.get("grade", "red")
-    if grade == "red":
+    if grade == "red" and not minimal:
         arr = np.clip(arr.astype(np.float32) * (1.06, 0.96, 0.96), 0, 255).astype(np.uint8)
     return arr.tobytes()
 
@@ -488,9 +609,14 @@ def build_audio(tl, voice_path, out_path):
 
 def sfx_cues(tl):
     cues = [("impact", 0.03, -2)]
+    clean_look = tl.spec.STYLE.get("look") == "minimal"
     for s in tl.scenes[1:]:
-        cues.append(("glitch", s["start"], -10))
-        cues.append(("whoosh", s["start"] - 0.15, -8))
+        if not clean_look:
+            cues.append(("glitch", s["start"], -10))
+        if clean_look:
+            cues.append(("click", s["start"], -15))
+        else:
+            cues.append(("whoosh", s["start"] - 0.15, -8))
     for s in tl.slams:
         if s["shake"]:
             cues.append(("boom", s["t"], -4))
@@ -507,6 +633,7 @@ def sfx_cues(tl):
 # ------------------------------------------------------------------ main
 
 def main():
+    global FPS
     ap = argparse.ArgumentParser()
     ap.add_argument("video")
     ap.add_argument("--preview", action="store_true", help="Windows voice, fast encode")
@@ -517,6 +644,7 @@ def main():
     args = ap.parse_args()
 
     spec = importlib.import_module(f"videos.{args.video}")
+    FPS = spec.STYLE.get("fps", 30)
     # footage is decoded and cleaned once here, before the workers only read the cached frames
     for _, _, scene in spec.SCENES:
         if hasattr(scene, "prepare"):

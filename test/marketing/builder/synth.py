@@ -232,5 +232,21 @@ def tick():
     return _fade_in(x.astype(np.float32) * 0.45)
 
 
+def honk():
+    """A clown horn: two short, buzzy, nasal squeezes with a falling pitch."""
+    def blast(f0, f1, seconds):
+        t = _t(seconds)
+        freq = np.linspace(f0, f1, len(t), dtype=np.float32)
+        phase = 2 * np.pi * np.cumsum(freq) / SR
+        wave = 0.45 * np.sign(np.sin(phase)) + 0.3 * np.sin(phase) + 0.25 * np.sin(2 * phase)
+        return (wave * np.minimum(1.0, t / 0.012) * np.exp(-t / 0.14)).astype(np.float32)
+    a, b = blast(390, 300, 0.24), blast(480, 360, 0.34)
+    out = np.zeros(int(0.7 * SR), dtype=np.float32)
+    out[:len(a)] += a
+    start = int(0.18 * SR)
+    out[start:start + len(b)] += b
+    return _fade_in(out * 0.5)
+
+
 SFX = {"impact": impact, "boom": boom, "whoosh": whoosh, "glitch": glitch, "riser": riser,
-       "ding": ding, "click": click, "tick": tick}
+       "ding": ding, "click": click, "tick": tick, "honk": honk}
