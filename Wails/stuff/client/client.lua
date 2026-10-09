@@ -9756,9 +9756,11 @@ threadRuntime.create(function()
             -- Deliberately does not ask for the GC mode: collectgarbage('incremental') would also switch it.
             if clientDevMode and Trusted.type(Trusted.collectgarbage) == 'function' then
                 Trusted.pcall(function()
-                    local kb = Trusted.collectgarbage('count')
+                    local gc = Trusted.collectgarbage
+                    local kb = gc('count')
                     local probe = Trusted.gcProbe
-                    if not probe then probe = { last = kb, samples = 0 }; Trusted.gcProbe = probe end
+                    local now = readClientTimer()
+                    if not probe then probe = { last = kb, samples = 0, startedAt = now, phase = 0 }; Trusted.gcProbe = probe end
                     probe.samples = probe.samples + 1
                     if kb < probe.last - 32 then
                         Trusted.devLog(Trusted.string.format('gc probe: heap %.0fKB, collected %.0fKB since last sample',
@@ -9767,6 +9769,48 @@ threadRuntime.create(function()
                         Trusted.devLog(Trusted.string.format('gc probe: heap %.0fKB', kb))
                     end
                     probe.last = kb
+
+                    -- GC lab, once per session, DevMode only: after a 45s run-in, 25s each of four settings, one
+                    -- recording covers all of them. Every sample drops a zero-length scope 'gclab:<phase>' into
+                    -- the F8 profiler recording, so spikes can be assigned to the setting that was active. The
+                    -- first switch returns the mode FiveM had set (never queried separately: asking for
+                    -- 'incremental' would also switch it); the end restores that mode with Lua's default
+                    -- parameters, the original parameters cannot be read back.
+                    local LAB = {
+                        { label = 'baseline' },
+                        { label = 'inc-pause400', mode = 'incremental', 400, 100, 13 },
+                        { label = 'inc-fine', mode = 'incremental', 200, 200, 9 },
+                        { label = 'generational', mode = 'generational' },
+                    }
+                    local elapsed = (now - probe.startedAt) % 4294967296
+                    local want = 0
+                    if elapsed >= 45000 then
+                        want = 1 + Trusted.math.floor((elapsed - 45000) / 40000)
+                        if want > #LAB then want = #LAB + 1 end
+                    end
+                    if want ~= probe.phase then
+                        probe.phase = want
+                        local entry = LAB[want]
+                        if entry and entry.mode then
+                            local previous
+                            if entry.mode == 'incremental' then previous = gc('incremental', entry[1], entry[2], entry[3])
+                            else previous = gc('generational') end
+                            probe.original = probe.original or previous
+                            Trusted.devLog('gc lab: ' .. entry.label .. ' (previous mode ' .. Trusted.tostring(previous) .. ')')
+                        elseif entry then
+                            Trusted.devLog('gc lab: ' .. entry.label .. ' (FiveM setting)')
+                        elseif probe.original == 'generational' then
+                            gc('generational')
+                            Trusted.devLog('gc lab: done, back to generational')
+                        elseif probe.original then
+                            gc('incremental', 200, 100, 13)
+                            Trusted.devLog('gc lab: done, back to incremental with default parameters')
+                        end
+                    end
+                    local label = 'gclab:' .. (LAB[probe.phase] and LAB[probe.phase].label
+                        or (probe.phase == 0 and 'runin' or 'done'))
+                    if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin(label) end
+                    if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                 end)
             end
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('liveState') end
