@@ -6,20 +6,23 @@
 -- Ehemals: stuff/server/{main,live-state,webrtc,console}.lua.
 -- =============================================================================
 
+
+
+-- BEGIN LPH DEV SHIM (unobfuscated runs only; the build strips these lines from the Luraph upload)
+-- Luraph v15 consumes LPH_ATTRIBUTES(...) at compile time and reserves these names. Unobfuscated, each
+-- attribute call is an ordinary call to a no-op. (Globals, not locals: this file is at the 200-local limit.)
 if not LPH_OBFUSCATED then
-
-    -- Luraph v14 exposes each per-function directive as a macro, and it reserves the LPH_ prefix:
-    -- shimming a name that is not a real v14 macro is a hard compiler error, so v15's attribute
-    -- names (LPH_ATTRIBUTES/VM/PRESET) must never be shimmed here.
-    LPH_JIT = function(...) return ... end
-    LPH_JIT_MAX = function(...) return ... end
-    LPH_JIT_ULTRA = function(...) return ... end
-    LPH_NO_VIRTUALIZE = function(...) return ... end
-    LPH_NO_UPVALUES = function(f) return(function(...) return f(...) end) end
-    LPH_CRASH = function() return print(debug.traceback()) end
-
+    LPH_ATTRIBUTES = function() end
+    VM = function() end
+    PRESET = function() end
+    ERROR_HANDLING = function() end
+    -- Attribute arguments must be defined: reading an undefined global after the bootstrap trips the
+    -- public deny gate, and `deny` itself carries an attribute call, so it would recurse without end.
+    NONE = false
+    FAST = false
 end
-
+-- END LPH DEV SHIM
+LPH_ATTRIBUTES(ERROR_HANDLING(false))
 Wails = Wails or {}
 
 local resourceName = GetCurrentResourceName()
@@ -978,7 +981,7 @@ end
 WailsSessionSecurityPrivate.detectionFingerprintKeyPlans = setmetatable({}, { __mode = 'k' })
 -- [heartbeat key batch table] = { json, firstKey }: the batch JSON that batch was last checked against (sendClientInit).
 WailsSessionSecurityPrivate.heartbeatKeyBatchMemo = setmetatable({}, { __mode = 'k' })
-WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)
+WailsSessionSecurityPrivate.detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(PRESET(FAST))
     if type(config) ~= 'table' or type(legacyPolicy) ~= 'table' then return nil end
     local hash1, hash2 = 104729, 130363
     -- Same digests and folds as client.lua's detectionConfigFingerprint, which caches the per-value
@@ -1054,7 +1057,7 @@ WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(co
     end
     if not visit(config) or not visit(legacyPolicy) then return nil end
     return tostring(hash1) .. ':' .. tostring(hash2)
-end)
+end
 
 -- The heartbeat handler compares each client's reported fingerprint against the server's own, and
 -- recomputed that from scratch for every heartbeat of every player - 32 full walks a second on a
@@ -1513,12 +1516,12 @@ WailsSessionSecurityPrivate.bytesToHex = (function()
     for byteValue = 0, 255 do
         byteToHexPair[string.char(byteValue)] = ('%02x'):format(byteValue)
     end
-    return LPH_JIT_MAX(function(value)
+    return function(value) LPH_ATTRIBUTES(PRESET(FAST))
         if type(value) ~= 'string' then return nil end
         local encoded, replaced = value:gsub('.', byteToHexPair)
         if replaced ~= #value or #encoded ~= replaced * 2 then return nil end
         return encoded
-    end)
+    end
 end)()
 local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier liveness state
 -- Client liveness heartbeat (user-authored; redesigned 2026-07-24 to authenticate-only via Poly1305
@@ -9220,7 +9223,7 @@ end
 --
 -- Validation is equivalent, not merely similar - gsub's matches are non-overlapping and
 -- left-to-right, so exactly #hex/2 two-character matches can only tile the string as the aligned
--- pairs the old loop stepped through. LPH_NO_VIRTUALIZE for the same reason as the seven poly1305
+-- pairs the old loop stepped through. VM(NONE) for the same reason as the seven poly1305
 -- functions below: no secret and no decision live in this code.
 local hexToBytesServer = (function()
     local hexPairToByte = {}
@@ -9231,12 +9234,12 @@ local hexToBytesServer = (function()
                 string.char(((high - 1) % 16) * 16 + ((low - 1) % 16))
         end
     end
-    return LPH_NO_VIRTUALIZE(function(hex)
+    return function(hex) LPH_ATTRIBUTES(VM(NONE))
         if type(hex) ~= 'string' or #hex == 0 or #hex % 2 ~= 0 then return nil end
         local decoded, replaced = hex:gsub('%x%x', hexPairToByte)
         if replaced ~= #hex / 2 or #decoded ~= replaced then return nil end
         return decoded
-    end)
+    end
 end)()
 
 -- ingress.js hands back a JSON array of HEX strings (session.heartbeatKeyBatch.map(k =>
@@ -11190,7 +11193,7 @@ local POLY_P_LIMBS = {
     POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1,
 }
 
--- Same measured decision as the client (see AGENTS.md): LPH_JIT_MAX keeps a block inside Luraph's
+-- Same measured decision as the client (see AGENTS.md): PRESET(FAST) keeps a block inside Luraph's
 -- VM, so every partial product of this 130-bit limb arithmetic is a VM dispatch. Client-side that
 -- was 2.236ms per heartbeat; here the same MAC runs once per heartbeat per player, so a full
 -- server multiplies it by the slot count.
@@ -11205,7 +11208,7 @@ local POLY_P_LIMBS = {
 -- The arithmetic is byte-identical to the closure form - the pad bit is the same
 -- `push(1, 1)` written out, and the same trailing partial limb is flushed afterwards. This runs
 -- once per player per heartbeat on the server, so a full slot list multiplies it.
-local polyBytesToLimbs = LPH_NO_VIRTUALIZE(function(limbs, data, first, last, addPadBit)
+local polyBytesToLimbs = function(limbs, data, first, last, addPadBit) LPH_ATTRIBUTES(VM(NONE))
     local floor, byte = math.floor, string.byte
     local limbSize, limbBits, numLimbs = POLY_LIMB_SIZE, POLY_LIMB_BITS, POLY_NUM_LIMBS
     -- A whole 16-byte block (every message block but the last, and r): the same ten limbs read
@@ -11257,9 +11260,9 @@ local polyBytesToLimbs = LPH_NO_VIRTUALIZE(function(limbs, data, first, last, ad
         limbs[limbIndex] = bitBuffer % limbSize
     end
     return limbs
-end)
+end
 
-local polyLimbsToBytes16 = LPH_NO_VIRTUALIZE(function(limbs)
+local polyLimbsToBytes16 = function(limbs) LPH_ATTRIBUTES(VM(NONE))
     local bytes = {}
     local bitBuffer, bitCount, byteIndex = 0, 0, 1
     for i = 1, POLY_NUM_LIMBS do
@@ -11280,11 +11283,11 @@ local polyLimbsToBytes16 = LPH_NO_VIRTUALIZE(function(limbs)
         bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
         bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16]
     )
-end)
+end
 
 -- Same clamp, two C calls instead of thirty-four: one multi-return string.byte in, one
 -- sixteen-argument string.char out. The masked positions and their masks are unchanged.
-local polyClampR = LPH_NO_VIRTUALIZE(function(rBytes)
+local polyClampR = function(rBytes) LPH_ATTRIBUTES(VM(NONE))
     local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 =
         string.byte(rBytes, 1, 16)
     b4 = b4 % 16
@@ -11295,7 +11298,7 @@ local polyClampR = LPH_NO_VIRTUALIZE(function(rBytes)
     b9 = b9 - (b9 % 4)
     b13 = b13 - (b13 % 4)
     return string.char(b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16)
-end)
+end
 
 -- `d` and `out` are supplied by the caller and reused for every block of one MAC rather than
 -- allocated per block, and r arrives already unpacked into ten arguments so the multiply-accumulate
@@ -11303,8 +11306,8 @@ end)
 -- measured the same and leaves no cross-call state in a crypto primitive.
 --
 -- The reduction, the carry chain and the final fold are untouched.
-local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, d, out,
-                                             r1, r2, r3, r4, r5, r6, r7, r8, r9, r10)
+local polyBlock = function(h, blockLimbs, d, out,
+                                             r1, r2, r3, r4, r5, r6, r7, r8, r9, r10) LPH_ATTRIBUTES(VM(NONE))
     local floor = math.floor
     local limbSize, numLimbs = POLY_LIMB_SIZE, POLY_NUM_LIMBS
     -- h + block straight into locals. Nothing reads h after this: the caller hands it back as the
@@ -11355,17 +11358,17 @@ local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, d, out,
         end
     end
     return out
-end)
+end
 
-local polyLimbsGE = LPH_NO_VIRTUALIZE(function(a, b)
+local polyLimbsGE = function(a, b) LPH_ATTRIBUTES(VM(NONE))
     for i = POLY_NUM_LIMBS, 1, -1 do
         if a[i] > b[i] then return true end
         if a[i] < b[i] then return false end
     end
     return true
-end)
+end
 
-local polyLimbsSub = LPH_NO_VIRTUALIZE(function(a, b)
+local polyLimbsSub = function(a, b) LPH_ATTRIBUTES(VM(NONE))
     local out = {}
     local borrow = 0
     for i = 1, POLY_NUM_LIMBS do
@@ -11374,9 +11377,9 @@ local polyLimbsSub = LPH_NO_VIRTUALIZE(function(a, b)
         out[i] = v
     end
     return out
-end)
+end
 
-local poly1305Mac = LPH_NO_VIRTUALIZE(function(msg, otk)
+local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(VM(NONE))
     local floor, byte, char = math.floor, string.byte, string.char
     -- Scratch owned by this call and reused across every block below. Per-call rather than shared
     -- upvalues on purpose: it measured the same either way, and a crypto primitive that keeps no
@@ -11431,7 +11434,7 @@ local poly1305Mac = LPH_NO_VIRTUALIZE(function(msg, otk)
     sum = h15 + s15 + carry; local m15 = sum % 256; carry = floor(sum / 256)
     sum = h16 + s16 + carry; local m16 = sum % 256
     return char(m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16)
-end)
+end
 
 -- Position-indexed, not FIFO-consumed: any given counter value always maps to the same batch
 -- slot regardless of what happened to messages before or after it, so one ordinary lost heartbeat
@@ -13311,7 +13314,7 @@ end
 -- guaranteed to be valid UTF-8 (old ANSI locale files), and JSON would also blow control bytes up
 -- to \uXXXX, so the bytes go base64-encoded. No secret and no decision in here: out of the VM.
 WailsSessionSecurityPrivate.base64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
-WailsSessionSecurityPrivate.base64Encode = LPH_NO_VIRTUALIZE(function(value)
+WailsSessionSecurityPrivate.base64Encode = function(value) LPH_ATTRIBUTES(VM(NONE))
     local alphabet = WailsSessionSecurityPrivate.base64Alphabet
     local sub, byte, floor = string.sub, string.byte, math.floor
     local out, length = {}, #value
@@ -13325,7 +13328,7 @@ WailsSessionSecurityPrivate.base64Encode = LPH_NO_VIRTUALIZE(function(value)
             .. (c and sub(alphabet, c4 + 1, c4 + 1) or '=')
     end
     return table.concat(out)
-end)
+end
 
 WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function(targetResource)
     local cached = WailsSessionSecurityPrivate.autoClientLoaderBroker.payloads[targetResource]

@@ -1,4 +1,4 @@
-// The Wails-shaped workloads shared by build.mjs (v14 vs v15) and tune.mjs (v15 attribute tuning).
+// The Wails-shaped workloads used by tune.mjs (v15 attribute tuning).
 // `setup` runs once at file level (its locals are upvalues of the measured function, like the private
 // captures in client.lua); `body` is the function literal that is measured.
 export const WORKLOADS = [

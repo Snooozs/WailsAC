@@ -4,7 +4,7 @@
 --
 -- Server console:   luraphbench [reps] [filter|-] [variants|all] [scale] [timeoutSeconds]
 --   luraphbench                      3 repetitions, every variant, 12 s hang limit
---   luraphbench 1 - v14              only the reference and v14
+--   luraphbench 1 - v15              only the reference and v15
 --   luraphbench 3 - all 0.4 12       every workload at 40% of its size (shorter hitches)
 --   luraphbench 1 arith/ v15 1 12    one workload group of v15
 --   timeoutSeconds 0 switches the hang guard (an instruction hook) OFF - only for finding out whether

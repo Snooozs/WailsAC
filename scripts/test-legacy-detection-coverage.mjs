@@ -222,7 +222,7 @@ assert.match(sharedLua, /weaponHash = weaponHash, value = value/);
 // argument pickers since 2026-10-02.
 assert.match(sharedLua, /installHook\('RequestStreamedTextureDict', 'ui', nil, hookArgument\.first\)/);
 assert.match(sharedLua, /installHook\(nativeName, 'voice', nil, hookArgument\.first\)/);
-assert.match(sharedLua, /first = LPH_NO_VIRTUALIZE\(function\(value\) return value end\),\s*\n\s*second = LPH_NO_VIRTUALIZE\(function\(_, value\) return value end\),\s*\n\s*third = LPH_NO_VIRTUALIZE\(function\(_, _, value\) return value end\),\s*\n\s*fourth = LPH_NO_VIRTUALIZE\(function\(_, _, _, value\) return value end\),\s*\n\s*fifth = LPH_NO_VIRTUALIZE\(function\(_, _, _, _, value\) return value end\),\s*\n\s*yes = LPH_NO_VIRTUALIZE\(function\(\) return true end\),\s*\n\s*no = LPH_NO_VIRTUALIZE\(function\(\) return false end\),/);
+assert.match(sharedLua, /first = function\(value\) LPH_ATTRIBUTES\(VM\(NONE\)\) return value end,\s*\n\s*second = function\(_, value\) LPH_ATTRIBUTES\(VM\(NONE\)\) return value end,\s*\n\s*third = function\(_, _, value\) LPH_ATTRIBUTES\(VM\(NONE\)\) return value end,\s*\n\s*fourth = function\(_, _, _, value\) LPH_ATTRIBUTES\(VM\(NONE\)\) return value end,\s*\n\s*fifth = function\(_, _, _, _, value\) LPH_ATTRIBUTES\(VM\(NONE\)\) return value end,\s*\n\s*yes = function\(\) LPH_ATTRIBUTES\(VM\(NONE\)\) return true end,\s*\n\s*no = function\(\) LPH_ATTRIBUTES\(VM\(NONE\)\) return false end,/);
 assert.match(sharedJs, /wrapEntityIntent\("AddExplosion"/);
 assert.match(sharedJs, /\(weaponHash, value\) => \(\{ weaponHash, value \}\)/);
 assert.match(sharedLua, /RenderScriptCams'.*toggle = render, ease = ease, easeTime = easeTime/s);
@@ -754,12 +754,12 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   // the whole pool as a set, and the handles missing from the previous set, in pool order.
   assert.match(poolScan.slice(0, 3000), /local current, fresh = Trusted\.poolNewEntities\(pool, known\)/);
   {
-    const helper = blockBetween(client, "Trusted.poolNewEntities = LPH_NO_VIRTUALIZE(function(pool, known)", "\nend)") + "\nend)";
+    const helper = blockBetween(client, "Trusted.poolNewEntities = function(pool, known) LPH_ATTRIBUTES(VM(NONE))", "\nend\n") + "\nend";
     const state = lauxlib.luaL_newstate();
     lualib.luaL_openlibs(state);
     const source = `
       local Trusted = {}
-      local function LPH_NO_VIRTUALIZE(fn) return fn end
+      local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
       ${helper}
       math.randomseed(7)
       for round = 1, 400 do
@@ -879,11 +879,11 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   }
   // Since 2026-10-02 the provenance part of observe() is its virtualized send half.
   const observeBody = sharedLua.slice(sharedLua.indexOf('local function sendObservation(action, nativeName, target, detail)'));
-  const clientObserve = observeBody.slice(observeBody.indexOf('local unmanaged = nil'), observeBody.indexOf('local observe = LPH_NO_VIRTUALIZE('));
+  const clientObserve = observeBody.slice(observeBody.indexOf('local unmanaged = nil'), observeBody.indexOf('local observe = function('));
   assert.ok(clientObserve.length > 0, "sendObservation's client half not found");
   // The pass-through half calls the send as a statement, never as a tail call: a tail call would
   // make provenance.check skip its callsite check on every observation.
-  assert.match(sharedLua, /\n    sendObservation\(action, nativeName, target, detail\)\nend\)/);
+  assert.match(sharedLua, /\n    sendObservation\(action, nativeName, target, detail\)\nend\n/);
   assert.doesNotMatch(sharedLua, /return sendObservation\(/);
   assert.match(clientObserve, /provenanceCheckedNatives\[nativeName\] == true and originalType\(clientCallerProvenance\) == 'function'/);
   assert.match(clientObserve, /unmanaged = callerOk and finding ~= nil or nil/);
@@ -1134,7 +1134,7 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
   // answers false while the switch is off, so the switch read changes nothing but the cost.
   assert.match(sharedLua, /local function injectedLocalTriggerBlocked\(eventName\)\s*if not wailsRuntimeExportsReady or not installedGuardSwitches\.codeInjection/);
   assert.match(sharedLua, /if isCfxLocalExportEvent\(eventName\) or isIgnoredEvent\(eventName\) then\s*return originalTriggerEvent\(eventName, \.\.\.\)\s*end\s*if installedGuardSwitches\.codeInjection and injectedLocalTriggerBlocked\(eventName\) then\s*return nil\s*end/);
-  assert.match(sharedLua, /if guardOnly and type\(originalTriggerEvent\) == 'function' then\s*TriggerEvent = LPH_NO_VIRTUALIZE\(function\(eventName, \.\.\.\)\s*if originalType\(eventName\) == 'string' and not isCfxLocalExportEvent\(eventName\)\s*and installedGuardSwitches\.codeInjection\s*and injectedLocalTriggerBlocked\(eventName\)/);
+  assert.match(sharedLua, /if guardOnly and type\(originalTriggerEvent\) == 'function' then\s*TriggerEvent = function\(eventName, \.\.\.\) LPH_ATTRIBUTES\(VM\(NONE\)\)\s*if originalType\(eventName\) == 'string' and not isCfxLocalExportEvent\(eventName\)\s*and installedGuardSwitches\.codeInjection\s*and injectedLocalTriggerBlocked\(eventName\)/);
 }
 
 // A weapon handed over by injected code must not mint an attribution while AntiCodeInjection is on.

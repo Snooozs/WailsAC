@@ -1,7 +1,6 @@
-// Builds the Luraph v15.1 TUNING benchmark: the same Wails-shaped workloads as build.mjs, but every
+// Builds the Luraph v15.1 TUNING benchmark: the Wails-shaped workloads of workloads.mjs, every
 // workload is emitted once per v15 attribute combination, so a single upload answers "which attribute set
-// is cheapest for which kind of code". The first v15 comparison only covered the v14 look-alikes
-// (PRESET(FAST) ~ LPH_JIT_MAX, VM(NONE) ~ LPH_NO_VIRTUALIZE); this covers what v14 cannot express.
+// is cheapest for which kind of code".
 //
 //   node scripts/luraph-bench/tune.mjs [--out dist/luraph-tune]
 //
@@ -13,8 +12,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { compiles } from "../luraph-v15-convert.mjs";
+import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 import { WORKLOADS } from "./workloads.mjs";
+
+// The generated files only have to parse: LPH_ATTRIBUTES(...) reads as an ordinary call here.
+function compiles(source) {
+  const L = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(L);
+  const status = lauxlib.luaL_loadstring(L, to_luastring(source));
+  return status === lua.LUA_OK ? null : to_jsstring(lua.lua_tostring(L, -1));
+}
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const outDir = path.resolve(root, process.argv.includes("--out") ? process.argv[process.argv.indexOf("--out") + 1] : "dist/luraph-tune");
@@ -87,9 +94,9 @@ for (const [label, flavors] of Object.entries(FILES)) {
   fs.writeFileSync(path.join(outDir, "upload", `${label}.lua`), source);
 }
 
-// The v14 and first-round v15 results are the other columns of the comparison: copy them in when present.
+// The first-round v15 result is the reference column of the comparison: copy it in when present.
 const previous = path.join(root, "dist", "luraph-bench");
-for (const label of ["v14", "v15"]) {
+for (const label of ["v15"]) {
   const from = path.join(previous, `out.${label}.lua`);
   if (fs.existsSync(from)) fs.copyFileSync(from, path.join(outDir, `out.${label}.lua`));
 }
@@ -106,8 +113,8 @@ out.v15.lua; Static Environment is forced on by the web UI, that is fine).
   upload/tune-virt.lua    -> save the result as  out.tune-virt.lua   (default virtualization only: load cost)
   upload/tune-rawall.lua  -> save the result as  out.tune-rawall.lua (VM(NONE) + all transforms: load cost)
 
-Put the results into dist/luraph-tune/ (next to bench.plain.lua). out.v14.lua and out.v15.lua from the
-first round are already copied there; they are the reference columns.
+Put the results into dist/luraph-tune/ (next to bench.plain.lua). out.v15.lua from the
+first round is already copied there; it is the reference column.
 
 Then:
 
@@ -117,7 +124,7 @@ Then:
 In the server console, on a quiet test box (each call blocks the server thread for a moment, hitch
 warnings are expected):
 
-  luraphbench 3 - v14,v15,tune-a 0.4          main comparison, workloads scaled to 40%
+  luraphbench 3 - v15,tune-a 0.4              main comparison, workloads scaled to 40%
   luraphbench 3 - tune-b 0.4                  only if tune-b came back
   luraphbench 1 hexloop/ tune-virt,tune-rawall 0.4    load cost only needs the Load table at the top
 

@@ -77,8 +77,8 @@ function hexToBytesJs(hex) {
 
 function macWithLua(polyBlock, otk, message) {
   const script = `
-local function LPH_JIT_MAX(fn) return fn end
-local function LPH_NO_VIRTUALIZE(...) return ... end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 -- client.lua snapshots these helpers at bootstrap.  The extracted production
 -- Poly1305 block deliberately uses those locals rather than the live libraries,
 -- so supply equivalent immutable bindings in this isolated Lua VM.
@@ -162,8 +162,8 @@ return bytesToHexOut(poly1305Mac(${luaStringLiteral(message)}, ${luaStringLitera
       local Trusted = {
         type = type, string = string, table = table, tonumber = tonumber,
       }
-      local LPH_NO_VIRTUALIZE = function(...) return ... end
-      local LPH_JIT_MAX = function(...) return ... end
+      local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+      local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
       ${block}
 
       -- The implementation this replaced, verbatim.
@@ -319,7 +319,7 @@ for (const byte of [0, 255, 85]) {
 }
 for (const source of [clientPolyBlock, serverPolyAndLookup]) {
   assert.equal(runLua(`
-    local function LPH_NO_VIRTUALIZE(fn) return fn end
+    local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
     local Trusted = { string = string, math = math, table = table }
     ${source}
     local cases = { ${scratchCases.join(",")} }
@@ -366,7 +366,7 @@ console.log("Poly1305 scratch reuse: PASS (both runtimes, alternating keys/lengt
   }
   for (const [side, source] of [["client", clientPolyBlock], ["server", serverPolyAndLookup]]) {
     assert.equal(runLua(`
-      local function LPH_NO_VIRTUALIZE(fn) return fn end
+      local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
       local Trusted = { math = math, string = string, table = table }
       ${source}
       local scratch, out = {}, {}
@@ -395,8 +395,8 @@ function callHeartbeatKeyForCounter(batchKeysHex, startCounter, counter) {
 local heartbeatKeyBatches = {
     [1] = { startCounter = ${startCounter}, keys = { ${batchKeysHex.map((h) => luaStringLiteral(hexToBytesJs(h))).join(",")} } },
 }
-local function LPH_JIT_MAX(fn) return fn end
-local function LPH_NO_VIRTUALIZE(...) return ... end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${serverPolyAndLookup}
 local key = heartbeatKeyForCounter(1, ${counter})
 if key == nil then return "NIL" end
@@ -458,12 +458,12 @@ console.log("Tamper rejection (flipped plaintext byte changes the tag): PASS");
 
 const clientFingerprintBlock = extract(
   client,
-  "local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPolicy)",
+  "local detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(VM(NONE))",
   "local function isValidPolicyRevision",
 );
 const serverFingerprintBlock = extract(
   server,
-  "WailsSessionSecurityPrivate.detectionConfigFingerprint = LPH_JIT_MAX(function(config, legacyPolicy)",
+  "WailsSessionSecurityPrivate.detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(PRESET(FAST))",
   "function WailsSessionSecurityPrivate.recordDetectionConfigSnapshot",
 );
 const clientV9SerializerBlock = extract(
@@ -504,8 +504,8 @@ local Trusted = {
 Trusted.detectionFingerprintKeyPlans = {}
 Trusted.detectionFingerprintDigests = { count = 0 }
 local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
-local function LPH_JIT_MAX(fn) return fn end
-local function LPH_NO_VIRTUALIZE(...) return ... end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${fingerprintBlock}
 local config = {}
 ${assignments.map(([key, value]) => `config[${luaStringLiteral(Buffer.from(key, "utf8"))}] = ${value ? "true" : "false"}`).join("\n")}
@@ -565,8 +565,8 @@ local Trusted = {
     detectionFingerprintDigests = { count = 0 },
 }
 local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
-local function LPH_JIT_MAX(fn) return fn end
-local function LPH_NO_VIRTUALIZE(...) return ... end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${fingerprintBlock}
 local fingerprint = ${isServer ? "WailsSessionSecurityPrivate.detectionConfigFingerprint" : "detectionConfigFingerprint"}
 local config = { NoClip = true, AntiTamper = false }
@@ -621,8 +621,8 @@ local Trusted = {
     detectionFingerprintDigests = { count = 0 },
 }
 local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
-local function LPH_JIT_MAX(fn) return fn end
-local function LPH_NO_VIRTUALIZE(...) return ... end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${fingerprintBlock}
 local fingerprint = ${isServer ? "WailsSessionSecurityPrivate.detectionConfigFingerprint" : "detectionConfigFingerprint"}
 local function copy(value)
@@ -696,8 +696,8 @@ local Trusted = {
     detectionFingerprintDigests = { count = 0 },
 }
 local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
-local function LPH_JIT_MAX(fn) return fn end
-local function LPH_NO_VIRTUALIZE(...) return ... end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${clientFingerprintBlock}
 ${serverFingerprintBlock}
 local server = WailsSessionSecurityPrivate.detectionConfigFingerprint
@@ -759,8 +759,8 @@ console.log("Config fingerprint digest cache (warm == cold == server on default-
 local Trusted = { next = next, type = type, tostring = tostring, string = { byte = string.byte, format = string.format },
     detectionFingerprintKeyPlans = {}, detectionFingerprintDigests = { count = 0 } }
 local WailsSessionSecurityPrivate = { detectionFingerprintKeyPlans = {} }
-local function LPH_JIT_MAX(fn) return fn end
-local function LPH_NO_VIRTUALIZE(fn) return fn end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${clientFingerprintBlock}
 ${serverFingerprintBlock}
 assert(math.type(1) == 'integer' and string.format('%.6f', -0.0) == '-0.000000', 'not a real Lua 5.4')
@@ -799,8 +799,8 @@ local Trusted = {
 }
 Trusted.detectionFingerprintKeyPlans = {}
 Trusted.detectionFingerprintDigests = { count = 0 }
-local function LPH_JIT_MAX(fn) return fn end
-local function LPH_NO_VIRTUALIZE(...) return ... end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${clientFingerprintBlock}
 local sessionToken = "0123456789abcdef0123456789abcdef"
 local transportSessionId = "${"b2".repeat(16)}"
@@ -1332,7 +1332,7 @@ const refillFactory = (source) => `function(context)
     return maybeRefillHeartbeatKeys
 end`;
 const refillResult = runLua(`
-local function LPH_NO_VIRTUALIZE(fn) return fn end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${extract(server, "local hexToBytesServer = (function()", "-- ingress.js hands back a JSON array")}
 local WailsSessionSecurityPrivate = { timerModulus = 4294967296, timerHalfRange = 2147483648 }
 ${timerSource}
@@ -1448,8 +1448,8 @@ const serverPolicyHistoryBlock = extract(
 const policyHistoryResult = runLua(`
 local now = 100
 local function GetGameTimer() return now end
-local function LPH_JIT_MAX(fn) return fn end
-local function LPH_NO_VIRTUALIZE(...) return ... end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 local WailsSessionSecurityPrivate = {
     timerModulus = 4294967296,
     timerHalfRange = 2147483648,

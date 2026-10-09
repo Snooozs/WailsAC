@@ -158,7 +158,7 @@ for line, value in pairs(expectedLines) do assert(actual[3].activelines[line] ==
 for line, value in pairs(actual[3].activelines) do assert(expectedLines[line] == value) end
 
 -- Exercise the production deny installation and public-view filtering, including an absent API.
-local function LPH_NO_VIRTUALIZE(fn) return fn end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${privateKeys}
 for _, present in ipairs({true, false}) do
     local calls = 0

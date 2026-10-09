@@ -20,7 +20,7 @@ const ingressJs = read("Wails", "stuff", "server", "ingress.js");
 function runLuaVector(source, resultCount) {
   const state = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(state);
-  source = "LPH_NO_VIRTUALIZE = LPH_NO_VIRTUALIZE or function(...) return ... end " + source;
+  source = "LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end " + source;
   const loadStatus = lauxlib.luaL_loadstring(state, to_luastring(source));
   const loadError = loadStatus === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(state, -1));
   assert.equal(loadStatus, lua.LUA_OK, `Lua vector must compile: ${loadError}`);

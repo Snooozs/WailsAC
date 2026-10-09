@@ -7,8 +7,8 @@
 -- wails:internal:result like the real one. N simulated players connect through playerConnecting/
 -- playerJoining, pass the admission and then send live_state, runtime-parity probes and
 -- Poly1305-authenticated v9 heartbeats at the real cadence. It then attributes CPU time and VM
--- instructions per thread and per function, split into virtualized / LPH_JIT_MAX /
--- LPH_NO_VIRTUALIZE like bench:client.
+-- instructions per thread and per function, split into virtualized / PRESET(FAST) /
+-- VM(NONE) like bench:client.
 --
 -- The simulated client is a cooperative ghost, not client.lua: it reads the server's own expected
 -- values (config fingerprint, heartbeat key, Poly1305 tag) through debug upvalues from the main
@@ -438,24 +438,25 @@ local realGetinfoForHook = debug.getinfo
 local lphRecord, classOf
 do
 local lphRanges = { ['server.lua'] = { novirt = {}, jit = {}, seen = {} }, ['shared.lua'] = { novirt = {}, jit = {}, seen = {} } }
+-- Luraph v15 function attributes: LPH_ATTRIBUTES(VM(NONE)) is the function's first statement. It is
+-- LPH_ATTRIBUTES itself (level 2 is its caller), records the caller's range once and drops the class
+-- cache, because a class may already have been cached for this function by a count sample taken
+-- before the attribute call ran.
+local classCache = {}
 lphRecord = function(kind)
-    return function(f, ...)
-        if type(f) == 'function' then
-            local info = realDebugLib.getinfo(f, 'S')
-            local file = info and info.short_src and info.short_src:match('([^/\\]+)$')
-            local ranges = file and lphRanges[file]
-            if ranges then
-                local key = kind .. ':' .. info.linedefined .. ':' .. info.lastlinedefined
-                if not ranges.seen[key] then
-                    ranges.seen[key] = true
-                    ranges[kind][#ranges[kind] + 1] = { info.linedefined, info.lastlinedefined }
-                end
-            end
+    if kind ~= 'novirt' and kind ~= 'jit' then return end
+    local info = realDebugLib.getinfo(2, 'S')
+    local file = info and info.short_src and info.short_src:match('([^/\\]+)$')
+    local ranges = file and lphRanges[file]
+    if ranges then
+        local key = kind .. ':' .. info.linedefined .. ':' .. info.lastlinedefined
+        if not ranges.seen[key] then
+            ranges.seen[key] = true
+            ranges[kind][#ranges[kind] + 1] = { info.linedefined, info.lastlinedefined }
+            for k in pairs(classCache) do classCache[k] = nil end
         end
-        return f, ...
     end
 end
-local classCache = {}
 classOf = function(funcKey)
     local c = classCache[funcKey]
     if c then return c end
@@ -2123,12 +2124,12 @@ end
 -- Load and run server.lua
 local function installLph(env)
     env.LPH_OBFUSCATED = true
-    env.LPH_JIT = lphRecord('jit')
-    env.LPH_JIT_MAX = lphRecord('jit')
-    env.LPH_JIT_ULTRA = lphRecord('jit')
-    env.LPH_NO_VIRTUALIZE = lphRecord('novirt')
-    env.LPH_NO_UPVALUES = function(f) return (function(...) return f(...) end) end
-    env.LPH_CRASH = function() end
+    env.LPH_ATTRIBUTES = lphRecord
+    env.VM = function() return 'novirt' end
+    env.PRESET = function() return 'jit' end
+    env.ERROR_HANDLING = function() end
+    env.NONE = false
+    env.FAST = false
 end
 installLph(G)
 

@@ -73,7 +73,7 @@ local function make(optimized, count, retired)
   Trusted.pcall = function(...)
     calls.pcall = calls.pcall + 1; note('pcall'); return pcall(...)
   end
-  local function LPH_NO_VIRTUALIZE(fn) return fn end
+  local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
   local protectedHandlerLedger
   if optimized then ${counted(production)} else ${counted(reference)} end
   for i = 1, count do assert(protectedHandlerLedger('append', records[i]) == i) end

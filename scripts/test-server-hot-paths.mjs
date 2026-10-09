@@ -1076,7 +1076,7 @@ return ('%d %d %d'):format(compared, memoHits, withIdentifiers)
 // make the same calls and leave the same batch state behind.
 {
   const harness = (mutation) => `
-local LPH_NO_VIRTUALIZE = function(...) return ... end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${RNG}
 -- json.decode for what ingress.js sends: an array of strings, or garbage that must fail.
 local json = {}

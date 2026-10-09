@@ -67,8 +67,8 @@ for (const validate of [isLegacyDetectionPolicy, validators.validLegacyDetection
 }
 
 const source = `
-LPH_NO_VIRTUALIZE = function(fn) return fn end
-LPH_JIT_MAX = function(fn) return fn end
+LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
+LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 do
   local handle, observations = 0, {}
   local function observe(action, name, target, detail)

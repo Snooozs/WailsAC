@@ -1130,11 +1130,11 @@ const vehiclePrefix = vehicleSource("    threadRuntime.create(function()\n      
   "                    local state = suite.states");
 const vehicleBody = vehicleSource("                    do\n                        local vehicleDetectionEnabled = enabled('AntiVehicleModifications')",
   "                    if inVehicle then");
-const vehicleNative = vehicleSource("    local native = LPH_JIT_MAX(function(name, fallback, ...)",
+const vehicleNative = vehicleSource("    local native = function(name, fallback, ...) LPH_ATTRIBUTES(PRESET(FAST))",
   "    -- These side-effect natives");
 const vehicleGate = vehicleSource("                    local inVehicle = ",
   "                    local vehicleSpeed =", client.indexOf(vehiclePrefix));
-const vehicleSuffix = vehicleSource("                end))\n            if not cycleOk or nextWeaponOwnershipContext == nil then",
+const vehicleSuffix = vehicleSource("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then",
   "\n\n    -- Adaptive poll rate.", client.indexOf(vehicleBody));
 const soloBody = vehicleSource("                    if enabled('AntiSoloSession') then",
   "                    do\n                        local vehicleDetectionEnabled");
@@ -1143,7 +1143,7 @@ const soloVector = `
 local input, worker, detectionConfigRevision, now = {}, nil, 1, 0
 local reports, reads, commits = 0, 0, {}
 local Trusted = { type = type, math = math, pcall = pcall }
-local function LPH_JIT_MAX(fn) return fn end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 local protectedDynamicFunctions = {
   GetGameTimer = function() return now end,
   NetworkIsInTutorialSession = function()
@@ -1219,7 +1219,7 @@ local input, worker, reports, commits, detectionConfigRevision = {}, nil, {}, {}
 local trustedSessionState = { legacyDetectionPolicy = {} }
 local nativeWatchExpectedEnabled, calls, logs = false, {}, {}
 local Trusted = { type = type, math = math, string = string, table = table, pcall = pcall, tostring = tostring }
-local function LPH_JIT_MAX(fn) return fn end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 local function queueLiveStateDevLog(severity, message)
   if input.logError then error('diagnostic sink failed') end
   assert(severity == 'dev' and #message <= 512)

@@ -22,7 +22,7 @@ fs.copyFileSync(path.join(here, "core.lua"), path.join(target, "core.lua"));
 fs.copyFileSync(path.join(here, "fivem-runner.lua"), path.join(target, "runner.lua"));
 fs.copyFileSync(path.join(dir, "bench.plain.lua"), path.join(target, "bench.plain.lua"));
 
-const order = ["v14", "v14-li", "v14-noenv", "v15", "v15-eh", "tune-a", "tune-b", "tune-virt", "tune-rawall", "trivial-v14", "trivial-v15"];
+const order = ["v15", "v15-eh", "tune-a", "tune-b", "tune-virt", "tune-rawall", "trivial-v15"];
 const labels = fs.readdirSync(dir)
   .map((name) => /^out\.(.+)\.lua$/.exec(name))
   .filter(Boolean)
@@ -39,7 +39,7 @@ fs.writeFileSync(
 );
 fs.writeFileSync(
   path.join(target, "fxmanifest.lua"),
-  `fx_version 'cerulean'\ngame 'gta5'\nlua54 'yes'\n\nauthor 'Wails'\ndescription 'Luraph v14 vs v15 comparison workloads (measurement only)'\nversion '0.0.1'\n\nserver_scripts {\n  'core.lua',\n  'runner.lua',\n}\n`,
+  `fx_version 'cerulean'\ngame 'gta5'\nlua54 'yes'\n\nauthor 'Wails'\ndescription 'Luraph v15 attribute comparison workloads (measurement only)'\nversion '0.0.1'\n\nserver_scripts {\n  'core.lua',\n  'runner.lua',\n}\n`,
 );
 
 console.log(`Resource written to ${path.relative(root, target)}`);

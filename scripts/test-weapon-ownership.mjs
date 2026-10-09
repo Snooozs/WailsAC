@@ -9,7 +9,7 @@ function extract(start, end, from = 0) {
   assert.ok(first >= 0 && last > first, `extract production ${start.trim()}`);
   return client.slice(first, last);
 }
-const native = extract("    local native = LPH_JIT_MAX(function", "\n    -- These side-effect natives");
+const native = extract("    local native = function(name, fallback, ...) LPH_ATTRIBUTES(PRESET(FAST))", "\n    -- These side-effect natives");
 const ledger = extract("    local strikeLedger, strikeLedgerMutation = (function()", "\n    -- Per-key boolean authorities");
 const confirmation = extract("    local function resetStrike(key)", "    local function policyHashName(");
 const hash = extract("    local function normalizedWeaponHash(value)", "    local function buildWeaponCatalog()");
@@ -22,7 +22,7 @@ assert.equal(blacklist.trim(), `if holding and weapon ~= 0 and weapon ~= -156961
                         if enabled('WeaponBlacklist') and blacklistedWeapon then
                             report('WeaponBlacklist', 'Blacklisted weapon equipped: ' .. blacklistedWeapon)
                         end`);
-const suffix = extract("                end))\n            if not cycleOk or nextWeaponOwnershipContext == nil then", "\n\n    -- Adaptive poll rate.", blacklistStart);
+const suffix = extract("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then", "\n\n    -- Adaptive poll rate.", blacklistStart);
 
 // Execute the real coroutine fence, detection, dispatcher and five private ledgers. Only the
 // FiveM native boundary and unrelated worker lanes are fixtures, not a replacement detector.
@@ -67,7 +67,7 @@ local function runtime()
         return sample.ownership
     end
     local function privatePinnedNative(name) return protectedDynamicFunctions[name] end
-    local function LPH_JIT_MAX(fn) return fn end
+    local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
     local function enabled(name)
         if name == 'AntiWeaponSpawner' then return sample.enabled == true end
         if name == 'WeaponBlacklist' then return sample.blacklist == true end

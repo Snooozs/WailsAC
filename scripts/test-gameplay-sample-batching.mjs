@@ -40,7 +40,7 @@ function workerBlock(name, endMarker) {
 }
 
 const workers = [
-  ["aimBot", workerBlock("aimBot", "    end), 'aimBot')")],
+  ["aimBot", workerBlock("aimBot", "    end, 'aimBot')")],
   ["freeCam", workerBlock("freeCam", "        end, 'freeCam')")],
   ["internalCheat", workerBlock("internalCheat", "        end, 'internalCheat')")],
 ];

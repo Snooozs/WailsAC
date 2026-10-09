@@ -1409,7 +1409,7 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   Native-Watch- und Config-Witness zusammen. Ein formal ungültiges Paket wird verworfen und öffnet
   keinen alternativen Legacy-Pfad.
 - **Heartbeat-Hotpath unter Luraph:** Poly1305 und der Config-Witness laufen unvirtualisiert
-  (`LPH_NO_VIRTUALIZE`), Hex-Encoding über `LPH_JIT_MAX`; Control-Flow und Enforcement bleiben
+  (`VM(NONE)`), Hex-Encoding über `PRESET(FAST)`; Control-Flow und Enforcement bleiben
   virtualisiert. Der Config-Witness enumeriert bei jedem Heartbeat die tatsächlich aktiven Tabellen,
   cached aber deren validierte kanonische Key-Reihenfolge pro Tabellenidentität und den Digest jedes
   Strings bzw. jeder Zahl **pro Wert** (ein Wert ist unveränderlich, ein manipulierter Eintrag ist ein
@@ -2797,7 +2797,7 @@ deployed/getestet.
     fährt Alt (eingebettet) und Neu über dieselben Slots und Ersetzungen, verlangt gleiche Reports und zeigt −46 % VM-
     Instruktionen pro sauberem Durchlauf (4156 → 2242, Lua-VM-Zählung, kein Luraph-Wert). **Unverändert bewusst
     virtualisiert** (Owner-Entscheidung 2026-10-02): `slotWatch.check`/`judge` und `executorGuard.scan`; ein
-    `LPH_JIT_MAX` darauf würde den Aufwand je Resource nochmal deutlich senken, ist aber eine Senkung der
+    `PRESET(FAST)` darauf würde den Aufwand je Resource nochmal deutlich senken, ist aber eine Senkung der
     Sicherheitsstufe und wartet auf eine Entscheidung.
   - **Die Wächter laufen nur, solange ihr Schalter an ist (Stand 2026-10-02).** `shared.lua` fragt alle
     5 s (bis 2026-10-02 alle 2 s) `exports.Wails:InstalledGuardState()` ab (drei Booleans aus `trustedIsEnabledBody`:
@@ -2821,7 +2821,7 @@ deployed/getestet.
     muss den Cache mitziehen. Test: Cache-Vektor in `test-shared-installer.mjs`.
   - **`shared.lua` hat eine unvirtualisierte Durchreich-Schicht (Owner-Entscheidung 2026-10-02).**
     `shared.lua` läuft in jeder instrumentierten Resource, jeder Aufruf durch einen Wrapper war voll
-    virtualisierter Code. `LPH_NO_VIRTUALIZE` tragen jetzt nur die Teile, die fremden Traffic
+    virtualisierter Code. `VM(NONE)` tragen jetzt nur die Teile, die fremden Traffic
     durchreichen und nichts entscheiden: Bereitschafts-, Namens- und Ignore-Prüfungen
     (`validEventName`, `isIgnoredEvent` samt Cache, `isCfxLocalExportEvent`, `authoritativeServerCallback`),
     die äußeren Wrapper von `TriggerEvent`/`TriggerServerEvent`/`TriggerLatentServerEvent`, Event-Handler,
@@ -2835,7 +2835,7 @@ deployed/getestet.
     `sendManaged(Latent)ServerEvent`, `plaintextRouteRejected`, Signatur erzeugen/prüfen,
     `slotWatch`, `executorGuard`. **Regel:** Ein Durchreicher ruft Code mit `provenance.check` nie per
     Tail-Call (`return f(...)`), sonst ist der äußerste `shared.lua`-Frame ein Tail-Call und die
-    Aufrufstellen-Prüfung entfällt. Am Dateianfang steht derselbe Makro-Shim wie in `client.lua` (nur
+    Aufrufstellen-Prüfung entfällt. Am Dateianfang steht derselbe Dev-Shim wie in `client.lua` (nur
     ohne `LPH_OBFUSCATED`). `test-shared-installer.mjs` pinnt Zuordnung, Tail-Call-Verbot und Shim.
     **Offen (nur am obfuskierten Build prüfbar):** Joins und Server-Events laufen (die Aufrufer-Suche von
     `managedCallerInfo` ist frame-tiefen-robust, aber nur fengari-geprüft), dann resmon.
@@ -3870,32 +3870,40 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    auf echten Kunden-Builds jeden Joiner über `library-semantics:debug.getupvalue` gebannt. Jede
    Closure, die sich selbst inspiziert, muss unvirtualisiert bleiben (so gelöst für
    `debugProbe`, die `string.dump`-Test-Closure und `chunkEnvironmentGuard`).
-   **Umstieg auf v15.1 (Owner-Entscheidung 2026-10-09, weil v14 öffentlich entschlüsselt wurde).**
-   `scripts/luraph-v15-convert.mjs` schreibt aus den drei Quellen v15-Kopien nach `dist/luraph-v15`
-   (Quellen bleiben v14-Syntax mit Shim): `LPH_NO_VIRTUALIZE` → `VM(NONE)`, `LPH_JIT_MAX`/`LPH_JIT`
-   standardmäßig → `PRESET(FAST)` (Stand 2026-10-09, Owner-Entscheidung nach dem ersten Lauf mit normalem
-   Preset; `--jit-max default` lässt sie auf Luraphs normalem Preset, Ausgabe dann in `dist/luraph-v15-normal`),
-   `ERROR_HANDLING(false)` am Dateianfang; `clientloader.lua` hat keine Makros. Gemessen im echten
-   FXServer-Lua (`scripts/luraph-bench`, `tune.mjs`): virtualisiert v15 13,6x gegen v14 15,8x;
-   `PRESET(FAST)` 7–9x gegen v14-`JIT_MAX` 5,8x; `VM(NONE)` 1,4x gleich; `VM(NONE)` + alle
-   Transformationen 4,0x, `VM(NONE)` + `EXTRACT` 1,8x; `ONYX` mit FAST 19x, `SECURE` 49x; Init einer
-   Bench-Datei 462 ms gegen 129 ms (v15 lädt etwa 3,6-mal so lang, relevant für `shared.lua` pro
-   Resource). Rauschen ±5 % im Mittel, bis ±30 % pro Zelle. Die v15-Ausgabe läuft **nicht** ausserhalb
-   von FiveM (Endlosschleife). Offen: Verhalten von `_G`/`_ENV`-Änderungen unter dem erzwungenen
-   Static Environment (Smoke-Test), Bundle-Größe gegen 12/18 MiB, Frame-Spitzen im Spiel.
-   **Der Zyklus-Body von `legacyMain` trägt `LPH_JIT_MAX`** (`Trusted.pcall(LPH_JIT_MAX(function() ...`, Owner-
-   Entscheidung 2026-10-09, wie schon `aimBot` und `executorDetection`): der größte virtualisierte Posten des
-   Clients, bleibt in der VM, nur die zusätzlichen Bytecode-Security-Passes entfallen. Sicherheitsstufe
+   **Luraph v15.1 ist der einzige Standard (Owner-Entscheidung 2026-10-09, weil v14 öffentlich entschlüsselt
+   wurde; die v14-Makros und der Konverter sind entfernt).** Die drei Quellen (`client.lua`, `server.lua`,
+   `shared.lua`) sind in v15-Syntax geschrieben: pro Funktion `function(...) LPH_ATTRIBUTES(VM(NONE)) ... end`
+   (kein Virtualisieren, früher `NO_VIRTUALIZE`) bzw. `LPH_ATTRIBUTES(PRESET(FAST))` (bleibt in der VM, nur
+   leichtere Sicherheitspässe, früher `JIT_MAX`), dazu `LPH_ATTRIBUTES(ERROR_HANDLING(false))` als erste
+   Anweisung der Datei; `clientloader.lua` hat keine Attribute. Ein **markierter Dev-Shim** am Dateianfang
+   (`-- BEGIN LPH DEV SHIM` … `-- END LPH DEV SHIM`) definiert `LPH_ATTRIBUTES`/`VM`/`PRESET`/`ERROR_HANDLING` als
+   No-ops (nur wenn `LPH_OBFUSCATED` fehlt) sowie `NONE`/`FAST` als `false`, damit unobfuskierte Läufe (Dev-Build,
+   Tests, Bench) funktionieren; v15 reserviert diese Namen, der Build entfernt den Shim deshalb aus dem Upload.
+   **Wichtig für den Dev-Shim:** (1) `NONE`/`FAST` müssen definierte Globals sein: ein Lesezugriff auf ein
+   undefiniertes Global löst nach dem Bootstrap das öffentliche `deny`-Tor aus, und `deny` trägt selbst einen
+   Attribut-Aufruf, was endlos rekursiert (so im Bench gesehen). (2) Es sind Globals und keine Locals, weil
+   `client.lua` und `server.lua` am 200-Locals-Limit stehen. (3) Im unobfuskierten Lauf ist jeder Attribut-Aufruf
+   ein echter Aufruf mit Global-Zugriff; die Prüfung `chunkEnvironmentGuard` mit `_ENV = nil` testet der Vektor
+   deshalb mit lokalen Attributnamen (im obfuskierten Build gibt es diese Aufrufe nicht mehr). Der Dev-Build ist
+   gegen einen böswilligen `_ENV = nil` damit schwächer als der obfuskierte; der Dev-Build wird nie ausgeliefert.
+   Gemessen im echten FXServer-Lua (`scripts/luraph-bench`, `tune.mjs`): virtualisiert 13,6x; `PRESET(FAST)` 7–9x;
+   `VM(NONE)` 1,4x; `VM(NONE)` + alle Transformationen 4,0x, `VM(NONE)` + `EXTRACT` 1,8x; `ONYX` mit FAST 19x,
+   `SECURE` 49x; Init einer Bench-Datei 462 ms (v15 lädt langsam, relevant für `shared.lua` pro Resource).
+   Rauschen ±5 % im Mittel, bis ±30 % pro Zelle. Die v15-Ausgabe läuft **nicht** außerhalb von FiveM
+   (Endlosschleife). Offen: Verhalten von `_G`/`_ENV`-Änderungen unter dem erzwungenen Static Environment
+   (Smoke-Test), Bundle-Größe gegen 12/18 MiB, Frame-Spitzen im Spiel.
+   **Der Zyklus-Body von `legacyMain` trägt `PRESET(FAST)`** (`Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
+   ...`, Owner-Entscheidung 2026-10-09, wie schon `aimBot` und `executorDetection`): der größte virtualisierte
+   Posten des Clients, bleibt in der VM, nur die zusätzlichen Bytecode-Security-Passes entfallen. Sicherheitsstufe
    bewusst für Laufzeit gesenkt. Yields mitten im Body wurden **nicht** gebaut: das Fence-Crossing muss aus der
    Funktion kommen, die das Ticket genommen hat (`record.ticketCaller`), und ein rohes `Citizen.Wait` im Body
    würde die Atomarität aufheben, auf der die Fence-Prüfung am Zyklusanfang beruht.
-   **Hauptlinie ist v15.1; der Build erzeugt die Upload-Dateien automatisch (Owner-Vorgabe 2026-10-09).**
-   `npm run build:resource` (prod) ruft `scripts/luraph-v15-convert.mjs` selbst auf und schreibt die vier
-   Upload-Eingaben nach `dist/luraph-v15/` (`clientloader.lua` unverändert dazu kopiert); ein Konverterfehler
-   bricht den Build ab. `dist/Wails` behält absichtlich die v14-Makro-Originale: wer vergisst, die
-   Luraph-Ausgabe einzusetzen, scheitert an der Obfuskations-Prüfung statt eine nicht ladbare
-   `LPH_ATTRIBUTES`-Datei auszuliefern. Der Upload selbst bleibt ein manueller Web-UI-Schritt
-   (`dist/Wails/OBFUSCATION-TODO.txt` beschreibt Node und Einstellungen).
+   **Der Build erzeugt die Upload-Dateien automatisch.** `npm run build:resource` (prod) schreibt die vier
+   Upload-Eingaben nach `dist/luraph-v15/` (die drei Quellen ohne Dev-Shim, `clientloader.lua` unverändert); fehlen
+   die Shim-Markierungen, steht noch ein v14-Makroaufruf oder fehlt die Datei-Attributzeile, bricht der Build ab.
+   `dist/Wails` behält die unobfuskierten Originale mit Shim: wer vergisst, die Luraph-Ausgabe einzusetzen,
+   scheitert an der Obfuskations-Prüfung statt eine unobfuskierte Datei auszuliefern. Der Upload selbst bleibt ein
+   manueller Web-UI-Schritt (`dist/Wails/OBFUSCATION-TODO.txt` beschreibt Node und Einstellungen).
    **Gemessen am Heartbeat (2026-10-09, `bench:client`, Instruktions-Proxy, nicht obfuskiert):** der Thread
    kostet ~4,3k Instruktionen/s, davon nur ~100 virtualisiert; der größte Frame (~46k) besteht zu 2/3
    aus dem Config-Fingerprint-Walk (unvirtualisiert, nur bei Neuberechnung) und zu knapp 1/4 aus Poly1305.
@@ -3919,21 +3927,8 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Ob das GC wirklich die ganze Ursache der Spitzen ist, ist **nicht** bewiesen; die Messung zeigt nur, dass die
    GC-Einstellung sie verschiebt. Der übrige Aufwand (Zyklus-Bodies, Watchdogs, Startspitzen direkt nach dem Join)
    bleibt.
-   **Bis dahin galt: das Repo steht auf Luraph v14, und das ist eine gemessene Entscheidung (2026-08-30, `e567732`):**
-   Syntax sind Makros – `LPH_NO_VIRTUALIZE(function(...) ... end)` und `LPH_JIT_MAX(function(...) ...
-   end)`. v15 ersetzt beide durch `function(...) LPH_ATTRIBUTES(VM(NONE)) ... end` bzw. `PRESET(FAST)`;
-   die Nodes sind wechselseitig inkompatibel (v15 bricht mit `Unknown macro` ab, v14 kennt die
-   Attributsyntax nicht). Beim Obfuskieren zusätzlich **Disable Line Information einschalten**
-   (Line Information kostete gemessen 38,1 → 67,1 ms/s). Grund für v14: dieselben drei Chunks kosteten
-   unter v15 resmon-Spitzen von 2,8ms, unter v14 0,64ms; das Gegenargument (mehr öffentliche
-   Devirtualizer-/String-Dumper-Abdeckung für v14, nur v15 pro Funktion steuerbar) wurde gegen Faktor 4
-   verworfen. Wer zurück auf v15 will, braucht erst eine neue Messung – nicht umgekehrt.
-   Zwei Folgefallen: der Makroaufruf ist im **unobfuskierten** Build ein echter Global-Zugriff, die
-   Funktion trägt ein zusätzliches `_ENV`-Upvalue — `debugProbe` prüft deshalb Wert-Identität statt
-   Index 1, und `blockerHasUpvalues` toleriert genau diese eine `_ENV`-Zelle (sonst schlägt der
-   fail-closed Bootstrap-Check im Dev-Build an). Upvalue-**Namen** werden gestrippt – nichts darf Zellen
-   über ihren Namen identifizieren (siehe die positionsgebundene Bindung der `callbackA/B/C`-Zellen in
-   `internalAddEventHandler`).
+   Upvalue-**Namen** werden von Luraph gestrippt – nichts darf Zellen über ihren Namen identifizieren (siehe die
+   positionsgebundene Bindung der `callbackA/B/C`-Zellen in `internalAddEventHandler`).
    **Auch der Call-Stack ist unter Virtualisierung nicht beobachtbar:** `debug.getinfo(2)` liefert
    Luraphs Dispatcher-Closure, nie die aufrufende Wails-Funktion. Der Gameplay-Cycle-Fence nutzt deshalb
    die Coroutine als Autorität (`ownerThread == runningThread`, der Owner-Slot muss weiterhin eine echte
@@ -3948,19 +3943,19 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    **Welche Blöcke wie behandelt werden.** Messreihen und Herleitung stehen in den Commits (`91b11e1`,
    `d498fa4`, `7a48f1e`, `5ccd65b`, `55f9cfe`, `521b77d`, `49a78f1`, `f90acca`, `97bcee3`, `8717854`) und
    im Archiv.
-   - **`LPH_JIT_MAX`** lässt den Block in der VM und senkt nur die Bytecode-Security-Passes. Er steht auf
+   - **`PRESET(FAST)`** lässt den Block in der VM und senkt nur die Bytecode-Security-Passes. Er steht auf
      hochfrequenter, geteilter Sicherheitsinfrastruktur ohne Detection-Semantik: Gameplay-Cycle-Fence
      (am häufigsten ausgeführt: `aimBot` und `executorDetection` je 75–135ms solange ihre Policy an ist,
      die übrigen Gameplay-Worker ~2s), Native-Exec-Watchdog, globaler Integritäts-Watchdog (`globalIntegrityWatchdog`),
      `privatePinnedNative` und `native` (sie lösen nur einen Namen auf und `pcall`en ihn),
      `verifyTrustedPublicClosures`, `restoreNamedUpvalue` und der aktive Mess-Tick des optionalen
-     Native-Watch. **Ausdrücklich nicht `LPH_NO_VIRTUALIZE`** — weder für Fence/Watchdogs noch für den
+     Native-Watch. **Ausdrücklich nicht `VM(NONE)`** — weder für Fence/Watchdogs noch für den
      Native-Dispatcher: devirtualisiert
      wäre er das Wertvollste im Chunk zum Auffinden und Stubben, ein Patch dort legt alle Detections auf
      einmal still.
-   - **`LPH_JIT_MAX` reicht bei engen Rechenschleifen nicht** (jede Elementaroperation bleibt ein
+   - **`PRESET(FAST)` reicht bei engen Rechenschleifen nicht** (jede Elementaroperation bleibt ein
      VM-Dispatch; `detectionConfigFingerprint` kostete damit 7,783 ms pro Heartbeat). Deshalb stehen auf
-     **`LPH_NO_VIRTUALIZE`**: clientseitig `detectionConfigFingerprint`, die Ledger-`validateSequence` und
+     **`VM(NONE)`**: clientseitig `detectionConfigFingerprint`, die Ledger-`validateSequence` und
      die sieben Poly1305-Funktionen (`polyBytesToLimbs`, `polyLimbsToBytes16`, `polyClampR`, `polyBlock`,
      `polyLimbsGE`, `polyLimbsSub`, `poly1305Mac`) sowie `Trusted.poolNewEntities` (reine Set-Differenz
      über einen Game-Pool für die Monitor-Pool-Scans; das Urteil über die neuen Entities fällt im
@@ -3971,7 +3966,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      serverseitig ausgestellten Einmalschlüssel liegt). Virtualisiert bleibt alles, was *entscheidet*:
      Tamper-Witnesses, Enforcement-Pfade und die Detection-Bodies. Wer eine dieser Funktionen zurück auf
      `JIT_MAX` stellt, holt sich Faktor 13–15 auf dieser Strecke zurück.
-   - **Der Server-Fingerprint bleibt `LPH_JIT_MAX`, ist aber gecacht**
+   - **Der Server-Fingerprint bleibt `PRESET(FAST)`, ist aber gecacht**
      (`WailsSessionSecurityPrivate.cachedDetectionConfigFingerprint`, läuft nur bei Policy-Wechsel statt
      32×/s auf einem 64-Slot-Server). Der Cache hängt an **beiden Tabellen-Identitäten und der
      Revision** — die Revision allein reicht nicht: `applyPolicySnapshot` ersetzt beide Tabellen, kehrt
@@ -3985,7 +3980,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      Mittel um etwa 40 %, die Spitze eines Neuberechnens bleibt. Die Guards stehen in
      `test-wails-security.mjs`.
    - **Detection-Bodies bleiben voll virtualisiert und ohne JIT** — sie sind das, was ein Angreifer am
-     ehesten lesen will. Ausnahme: `executorDetection` und `aimBot` tragen `LPH_JIT_MAX`; das
+     ehesten lesen will. Ausnahme: `executorDetection` und `aimBot` tragen `PRESET(FAST)`; das
      Verhältnis JIT_MAX zu voller Virtualisierung wurde in diesem Repo **nie gemessen** (gemessen ist nur
      NO_VIRTUALIZE gegen JIT_MAX mit 13–15×). Zahlt es sich im obfuskierten Profil nicht aus, ist der
      Commit einzeln revertierbar.
@@ -4147,7 +4142,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    einer nachgebauten FiveM-Client-Runtime (Cfx' eigene `scheduler.lua`/`natives_loader.lua`/
    `deferred.lua`, Host-Primitive als echte C-Closures, Fake-Server und Klartext-NUI bis zur Admission,
    alle Detections an) und zählt **VM-Instruktionen pro Thread und Funktion**, getrennt nach
-   virtualisiert/`LPH_JIT_MAX`/`LPH_NO_VIRTUALIZE`. Unter Luraph ist das der brauchbare Kostenproxy,
+   virtualisiert/`PRESET(FAST)`/`VM(NONE)`. Unter Luraph ist das der brauchbare Kostenproxy,
    nicht die Wandzeit des unobfuskierten Chunks. `--compare <rev>` misst zusätzlich eine andere Revision.
    Lua 5.4 und die Cfx-Dateien landen nur im Cache (`node_modules/.cache`), nichts davon ist committed.
    Grenzen: Idle-Spieler zu Fuß, keine Kampf-Events, keine Export-Aufrufe anderer Resources, kein V8 —
@@ -4220,7 +4215,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    **Server-Start: der Luraph-Prolog von `shared.lua` ist der Kostenblock (gemessen 2026-10-05).**
    FXServer startet Resources nacheinander auf dem Main-Thread, und jede instrumentierte Resource
    kompiliert und initialisiert die komplette obfuskierte `shared.lua` (Client- und Server-Zweig in einer
-   Datei). Luraph-v14.9-Build, echtes Lua 5.4, 200 Resources: Kompilieren 1,7–2,3 ms, Ausführen
+   Datei). Luraph-Build (damals noch v14.9), echtes Lua 5.4, 200 Resources: Kompilieren 1,7–2,3 ms, Ausführen
    **~92 ms pro Resource** (unobfuskiert 0,16 ms), davon **~81 ms vor der ersten Zeile von `shared.lua`**:
    Luraph dekodiert bei jedem Laden seinen Bytecode-Blob (257 von 310 KB der Datei) in reinem Lua. Der
    Prolog wächst mit der Menge virtualisierten Codes, nicht mit dem, was `shared.lua` beim Laden tut;

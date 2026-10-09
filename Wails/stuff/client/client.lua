@@ -14,22 +14,24 @@
 -- A separately compiled executor chunk has its own `_ENV` upvalue. Its own `_ENV = nil` does not
 -- modify Wails and is intentionally not treated as a Wails compromise; targeting a Wails closure's
 -- `_ENV` upvalue is the state this guard protects.
+-- BEGIN LPH DEV SHIM (unobfuscated runs only; the build strips these lines from the Luraph upload)
+-- Luraph v15 consumes LPH_ATTRIBUTES(...) at compile time and reserves these names. Unobfuscated, each
+-- attribute call is an ordinary call to a no-op. (Globals, not locals: this file is at the 200-local limit.)
+if not LPH_OBFUSCATED then
+    LPH_ATTRIBUTES = function() end
+    VM = function() end
+    PRESET = function() end
+    ERROR_HANDLING = function() end
+    -- Attribute arguments must be defined: reading an undefined global after the bootstrap trips the
+    -- public deny gate, and `deny` itself carries an attribute call, so it would recurse without end.
+    NONE = false
+    FAST = false
+end
+-- END LPH DEV SHIM
+LPH_ATTRIBUTES(ERROR_HANDLING(false))
 local trustedChunkEnvironment = _ENV
 
-if not LPH_OBFUSCATED then
 
-    -- Luraph v14 exposes each per-function directive as a macro, and it reserves the LPH_ prefix:
-    -- shimming a name that is not a real v14 macro is a hard compiler error, so v15's attribute
-    -- names (LPH_ATTRIBUTES/VM/PRESET) must never be shimmed here.
-    LPH_JIT = function(...) return ... end
-    LPH_JIT_MAX = function(...) return ... end
-    LPH_JIT_ULTRA = function(...) return ... end
-    LPH_NO_VIRTUALIZE = function(...) return ... end
-    LPH_NO_UPVALUES = function(f) return(function(...) return f(...) end) end
-
-    LPH_CRASH = function() return print(debug.traceback()) end
-
-end
 
 -- ----------------------------------------------------------------------------
 -- [1/3] Native invoker — MUST run first.
@@ -302,8 +304,8 @@ do
         -- check is supposed to raise only for a genuine runtime defect. Attributes are inherited,
         -- so the inner closure needs no marker of its own.
         -- Cells are located by VALUE, never by index: Luraph strips upvalue names, and on an
-        -- unobfuscated build the LPH_NO_VIRTUALIZE call is a real global read that adds an _ENV cell.
-        local debugProbeOk, debugProbeFault = (LPH_NO_VIRTUALIZE(function()
+        -- unobfuscated build the VM(NONE) call is a real global read that adds an _ENV cell.
+        local debugProbeOk, debugProbeFault = (function() LPH_ATTRIBUTES(VM(NONE))
             local captured = {}
             local debugProbe = function() return captured end
             local capturedFound = false
@@ -322,7 +324,7 @@ do
                 return false, 'debug.getinfo:what=' .. bootstrapTostring(debugInfo.what)
             end
             return true
-        end))()
+        end)()
         if not debugProbeOk then
             return debugProbeFault
         end
@@ -356,7 +358,7 @@ do
         -- real Luraph build that hasn't been observed yet (the getupvalue failure above returned
         -- before ever reaching this code), but there is no reason to wait for a third failed report
         -- to apply a fix that is already known-correct.
-        local dumpOk, dumped = bootstrapPcall(string.dump, LPH_NO_VIRTUALIZE(function() return true end), true)
+        local dumpOk, dumped = bootstrapPcall(string.dump, function() LPH_ATTRIBUTES(VM(NONE)) return true end, true)
         if dumpOk == true then
             if bootstrapType(dumped) == 'string' and string.byte(dumped, 1) == 27 then return nil end
             return 'string.dump-header'
@@ -1106,8 +1108,8 @@ local Trusted = {
         ReturnResultAnyway = nativeSnapshot.Citizen and nativeSnapshot.Citizen.ReturnResultAnyway,
     },
     PublicSurface = {
-        deny = LPH_NO_VIRTUALIZE(function() return nil end),
-        denyLoader = LPH_NO_VIRTUALIZE(function() return nil, 'blocked' end),
+        deny = function() LPH_ATTRIBUTES(VM(NONE)) return nil end,
+        denyLoader = function() LPH_ATTRIBUTES(VM(NONE)) return nil, 'blocked' end,
         globalOverrides = {},
     },
 }
@@ -1145,7 +1147,7 @@ end
 -- closure.
 do
     -- What must never be reachable here is Wails state. An unobfuscated build additionally carries
-    -- an _ENV upvalue, because the LPH_NO_VIRTUALIZE call wrapping these blockers is an ordinary
+    -- an _ENV upvalue, because the VM(NONE) call wrapping these blockers is an ordinary
     -- global read until Luraph consumes it - that one cell holds the chunk environment the caller
     -- already has, so it is the single tolerated exception. Everything else still fails closed.
     local function blockerHasUpvalues(fn)
@@ -1827,17 +1829,17 @@ end
 -- and restore it before the watchdog observes the change. Keep this accessor
 -- lexical and read only from the bootstrap-pinned table instead. It deliberately
 -- returns no raw table, bridge, or mutable compatibility object to callers.
--- LPH_JIT_MAX for the same reason as the fence and the two watchdogs: high-frequency shared
+-- PRESET(FAST) for the same reason as the fence and the two watchdogs: high-frequency shared
 -- infrastructure with no detection semantics of its own. This is a table read plus a type check,
 -- and it is reached from 114 direct call sites plus every single native() call in the client -
 -- easily the most executed function in the chunk. JIT keeps it inside the VM (so it is not plain
 -- readable bytecode an attacker can locate and stub out, which is exactly what a devirtualized
 -- native accessor would be); it only drops the per-opcode security passes.
-local privatePinnedNative = LPH_JIT_MAX(function(name)
+local privatePinnedNative = function(name) LPH_ATTRIBUTES(PRESET(FAST))
     local fn = protectedDynamicFunctions[name]
     if Trusted.type(fn) ~= 'function' then return nil end
     return fn
-end)
+end
 
 local MAX_LATCHED_TAMPER_FINDINGS = 16
 local MAX_HEARTBEAT_TAMPER_REASON_LENGTH = 160
@@ -1976,7 +1978,7 @@ end)()
 -- copies the same way, and it was the second-largest cost in the client. Now there is one private
 -- record per worker, any mismatch is a tamper finding plus a failed crossing (the worker errors out,
 -- its pulse stops, the server ends the session), and the finding itself carries the ban.
-local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function()
+local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIBUTES(PRESET(FAST))
     local records = {}
     local sequence = 0
     local aggregate = 0
@@ -2269,7 +2271,7 @@ local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function(
         return true
     end
     return waitFn, commitFn
-end))()
+end)()
 -- No internal detection code needs the compatibility-facing Wait function any longer. Do not retain
 -- an otherwise unnecessary public timing hook for a same-context executor to interpose on.
 updatePublicNativeEntry('Wait', Trusted.PublicSurface.deny)
@@ -3001,7 +3003,7 @@ end
 -- is destroyed, the recovery path must not depend on a virtual machine that may consult that same
 -- environment. Every callable used after the comparison is a trusted local captured above.
 local CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS = 1000
-local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()
+local chunkEnvironmentGuard = function() LPH_ATTRIBUTES(VM(NONE))
     local hookCheckTicks = 0
     local hookCheckEveryTicks = Trusted.math.floor(CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS / 250)
     while true do
@@ -3032,7 +3034,7 @@ local chunkEnvironmentGuard = LPH_NO_VIRTUALIZE(function()
             securityThreadPulses.chunkEnvironment = securityThreadPulses.chunkEnvironment + 1
         end
     end
-end)
+end
 Trusted.pcall(threadRuntime.create, chunkEnvironmentGuard)
 
 local function flushTamperReport()
@@ -3234,7 +3236,7 @@ end
 -- it pays the VM's per-instruction cost more than anything else here. Everything the sweep does is
 -- identity comparison and restoration; lowering the bytecode security passes changes none of it,
 -- and the block stays virtualized.
-threadRuntime.create(LPH_JIT_MAX(function()
+threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
     -- Sliced the same way the native-slot sweep is, and for the same reason: the sweep measured
     -- 2.141ms in one burst once a second, and its three index-addressable loops - 272 dynamic native
     -- names, 122 protected globals, ten deep-frozen tables with four member walks each - are about
@@ -3720,7 +3722,7 @@ threadRuntime.create(LPH_JIT_MAX(function()
             integrityWindowOk = true
         end
     end
-end))
+end)
 
 -- ----------------------------------------------------------------------------
 -- [1b/4] Native-call stack validation ("IsValidExecution", ported 2026-07-23 from the pre-rewrite
@@ -4904,7 +4906,7 @@ local function initNativeExecValidation()
     -- PRESET(FAST), same reasoning as the gameplay cycle fence: this is high-frequency shared
     -- security infrastructure, not detection logic. It stays inside the VM; only the extra
     -- bytecode security passes come off.
-    threadRuntime.create(LPH_JIT_MAX(function()
+    threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
         -- The slot sweep walks several hundred entries. Doing that in one burst once a second put
         -- the whole cost into a single frame, which is what a resmon peak measures. Splitting it
         -- over four sub-ticks keeps the coverage identical - every slot is still visited once per
@@ -5447,7 +5449,7 @@ local function initNativeExecValidation()
                 securityThreadPulses.nativeExecWatchdog = securityThreadPulses.nativeExecWatchdog + 1
             end
         end
-    end))
+    end)
 end
 
 initNativeExecValidation()
@@ -5650,12 +5652,12 @@ protectedHandlerLedger = (function()
         return registration, true
     end
 
-    -- LPH_NO_VIRTUALIZE for the same reason as detectionConfigFingerprint: this runs twice on every
+    -- VM(NONE) for the same reason as detectionConfigFingerprint: this runs twice on every
     -- `count` call, walks both 512-slot journals, and measured 1.638ms per period as
     -- `nativeExec:ledgerAuthority`. It is a structural sequence/seal walk over integers and table
     -- keys - it carries no detection semantics and no secret, so the VM dispatch per comparison is
     -- pure cost. The tamper decisions it feeds stay virtualized in the caller.
-    local validateSequence = LPH_NO_VIRTUALIZE(function(sequence, seal, expectedCount, bidirectional)
+    local validateSequence = function(sequence, seal, expectedCount, bidirectional) LPH_ATTRIBUTES(VM(NONE))
         local intact = sequence[seal] == seal
         if not intact then sequence[seal] = seal end
         local reverseByIndex = {}
@@ -5719,7 +5721,7 @@ protectedHandlerLedger = (function()
         end
         if highest ~= expectedCount then intact = false end
         return highest, intact
-    end)
+    end
 
     local function compactRetiredRecords()
         local retained = {}
@@ -5953,7 +5955,7 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
     -- counts zero of three and reports authenticated tamper - a false ban for every joiner on an
     -- obfuscated build, while an unobfuscated one passes. Keeping this one wrapper as real compiled
     -- bytecode is the same trade already made for debugProbe and chunkEnvironmentGuard.
-    local wrappedCallback = LPH_NO_VIRTUALIZE(function(...)
+    local wrappedCallback = function(...) LPH_ATTRIBUTES(VM(NONE))
         local trustedCallback = nil
         if callbackA == callbackB or callbackA == callbackC then
             trustedCallback = callbackA
@@ -6091,7 +6093,7 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
             return
         end
         return Trusted.table.unpack(results, 2, results.n)
-    end)
+    end
     local registrationOk, registration = Trusted.pcall(
         privateInternalApis.AddEventHandler,
         eventName,
@@ -6705,7 +6707,7 @@ Trusted.detectionFingerprintKeyPlans = Trusted.setmetatable({}, { __mode = 'k' }
 -- differently; NaN is not a valid key), so they are formatted every time. Bounded: the cache is
 -- dropped when it passes 16384 entries.
 Trusted.detectionFingerprintDigests = { count = 0 }
--- LPH_NO_VIRTUALIZE, not LPH_JIT_MAX. A profiler trace of a real obfuscated build put this single
+-- VM(NONE), not PRESET(FAST). A profiler trace of a real obfuscated build put this single
 -- call at 7.783ms average inside every two-second heartbeat - 78% of the whole heartbeat and the
 -- largest single frame contributor in the client. That is roughly 2.8us per elementary operation
 -- for `h = (h * 131 + b) % M`, which is not an algorithmic problem: JIT_MAX keeps a block inside
@@ -6717,7 +6719,7 @@ Trusted.detectionFingerprintDigests = { count = 0 }
 -- control can always fingerprint a retained honest table while running a tampered one, and the
 -- keyed part of the heartbeat is the Poly1305 tag over the plaintext, which stays virtualized.
 -- Nothing introspects this closure, so trap 3 in AGENTS.md does not apply in either direction.
-local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPolicy)
+local detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(VM(NONE))
     local fingerprintType, fingerprintNext = Trusted.type, Trusted.next
     local fingerprintStringByte, fingerprintFormat = Trusted.string.byte, Trusted.string.format
     local digests = Trusted.detectionFingerprintDigests
@@ -6887,7 +6889,7 @@ local detectionConfigFingerprint = LPH_NO_VIRTUALIZE(function(config, legacyPoli
     end
     if not visit(config) or not visit(legacyPolicy) then return nil end
     return Trusted.tostring(hash1) .. ':' .. Trusted.tostring(hash2)
-end)
+end
 
 local function isValidPolicyRevision(revision)
     return Trusted.type(revision) == 'number'
@@ -7881,7 +7883,7 @@ local heartbeatThreadStarted = false
 -- stepped through. Any non-hex character anywhere makes the count fall short and returns nil, and a
 -- half-decodable batch is still rejected whole.
 --
--- LPH_NO_VIRTUALIZE on the same criterion as poly1305 below: no secret and no detection semantics
+-- VM(NONE) on the same criterion as poly1305 below: no secret and no detection semantics
 -- live in this code. It is hex decoding; the secret is the key material it carries, which a process
 -- with full control can read either way.
 local hexToBytes = (function()
@@ -7894,12 +7896,12 @@ local hexToBytes = (function()
             ] = Trusted.string.char(((high - 1) % 16) * 16 + ((low - 1) % 16))
         end
     end
-    return LPH_NO_VIRTUALIZE(function(hex)
+    return function(hex) LPH_ATTRIBUTES(VM(NONE))
         if Trusted.type(hex) ~= 'string' or #hex == 0 or #hex % 2 ~= 0 then return nil end
         local decoded, replaced = Trusted.string.gsub(hex, '%x%x', hexPairToByte)
         if replaced ~= #hex / 2 or #decoded ~= replaced then return nil end
         return decoded
-    end)
+    end
 end)()
 
 -- The encoding direction of the hexToBytes rewrite above, and the same reasoning: a Lua loop over
@@ -7912,12 +7914,12 @@ local bytesToHex = (function()
         byteToHexPair[Trusted.string.char(byteValue)] =
             Trusted.string.format('%02x', byteValue)
     end
-    return LPH_JIT_MAX(function(value)
+    return function(value) LPH_ATTRIBUTES(PRESET(FAST))
         if Trusted.type(value) ~= 'string' then return nil end
         local encoded, replaced = Trusted.string.gsub(value, '.', byteToHexPair)
         if replaced ~= #value or #encoded ~= replaced * 2 then return nil end
         return encoded
-    end)
+    end
 end)()
 
 -- Decodes and validates a JSON array of hex-encoded 32-byte keys (from wails:init or the
@@ -7960,7 +7962,7 @@ local POLY_P_LIMBS = {
 -- Packs up to 17 bytes (LE), optionally with one extra "1" bit appended right after the data (the
 -- per-block padding RFC 8439 §2.5.1 requires), into POLY_NUM_LIMBS limbs, LSB-first. Never holds
 -- more than ~20 bits in the rolling buffer at once.
--- The Poly1305 block below is LPH_NO_VIRTUALIZE for the same measured reason as
+-- The Poly1305 block below is VM(NONE) for the same measured reason as
 -- detectionConfigFingerprint. Once the fingerprint came out of the VM, the MAC became the
 -- heartbeat's remaining cost: 2.236ms of a 3.056ms heartbeat, emulating 130-bit arithmetic in Lua
 -- limbs where every partial product was a VM dispatch.
@@ -7977,7 +7979,7 @@ local POLY_P_LIMBS = {
 --
 -- The arithmetic is byte-identical to the closure form - the pad bit is the same `push(1, 1)`
 -- written out, and the same trailing partial limb is flushed afterwards.
-local polyBytesToLimbs = LPH_NO_VIRTUALIZE(function(limbs, data, first, last, addPadBit)
+local polyBytesToLimbs = function(limbs, data, first, last, addPadBit) LPH_ATTRIBUTES(VM(NONE))
     local floor, byte = Trusted.math.floor, Trusted.string.byte
     local limbSize, limbBits, numLimbs = POLY_LIMB_SIZE, POLY_LIMB_BITS, POLY_NUM_LIMBS
     -- A whole 16-byte block (every message block but the last, and r): the same ten limbs read
@@ -8029,12 +8031,12 @@ local polyBytesToLimbs = LPH_NO_VIRTUALIZE(function(limbs, data, first, last, ad
         limbs[limbIndex] = bitBuffer % limbSize
     end
     return limbs
-end)
+end
 
 -- Inverse of polyBytesToLimbs, fixed at 16 output bytes - only used after the accumulator has
 -- already been reduced to fit in 128 bits.
 -- Pack all numeric bytes in one call instead of concatenating sixteen strings.
-local polyLimbsToBytes16 = LPH_NO_VIRTUALIZE(function(limbs)
+local polyLimbsToBytes16 = function(limbs) LPH_ATTRIBUTES(VM(NONE))
     local bytes = {}
     local bitBuffer, bitCount, byteIndex = 0, 0, 1
     for i = 1, POLY_NUM_LIMBS do
@@ -8055,12 +8057,12 @@ local polyLimbsToBytes16 = LPH_NO_VIRTUALIZE(function(limbs)
         bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8],
         bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15], bytes[16]
     )
-end)
+end
 
 -- RFC 8439 §2.5.1 clamp, applied directly to the raw r bytes before limb-splitting.
 -- Same clamp, two C calls instead of thirty-four: one multi-return string.byte in, one
 -- sixteen-argument string.char out. The masked positions and their masks are unchanged.
-local polyClampR = LPH_NO_VIRTUALIZE(function(rBytes)
+local polyClampR = function(rBytes) LPH_ATTRIBUTES(VM(NONE))
     local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 =
         Trusted.string.byte(rBytes, 1, 16)
     b4 = b4 % 16
@@ -8073,15 +8075,15 @@ local polyClampR = LPH_NO_VIRTUALIZE(function(rBytes)
     return Trusted.string.char(
         b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16
     )
-end)
+end
 
 -- h = (h + block) * r mod (2^130 - 5), all in 13-bit limbs. Every intermediate product/sum here
 -- stays comfortably under 2^40 - see the header comment above for why that matters in plain Lua.
 -- `d` and `out` are supplied by the caller and reused within one MAC. Fold the 100 products
 -- directly into ten accumulators instead of zeroing, accumulating and folding nineteen table
 -- slots. The carry chain is unchanged; no scratch state is shared between MAC calls.
-local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, d, out,
-                                             r1, r2, r3, r4, r5, r6, r7, r8, r9, r10)
+local polyBlock = function(h, blockLimbs, d, out,
+                                             r1, r2, r3, r4, r5, r6, r7, r8, r9, r10) LPH_ATTRIBUTES(VM(NONE))
     local floor = Trusted.math.floor
     local limbSize, numLimbs = POLY_LIMB_SIZE, POLY_NUM_LIMBS
     -- h + block straight into locals. Nothing reads h after this: the caller hands it back as the
@@ -8132,17 +8134,17 @@ local polyBlock = LPH_NO_VIRTUALIZE(function(h, blockLimbs, d, out,
         end
     end
     return out
-end)
+end
 
-local polyLimbsGE = LPH_NO_VIRTUALIZE(function(a, b)
+local polyLimbsGE = function(a, b) LPH_ATTRIBUTES(VM(NONE))
     for i = POLY_NUM_LIMBS, 1, -1 do
         if a[i] > b[i] then return true end
         if a[i] < b[i] then return false end
     end
     return true
-end)
+end
 
-local polyLimbsSub = LPH_NO_VIRTUALIZE(function(a, b)
+local polyLimbsSub = function(a, b) LPH_ATTRIBUTES(VM(NONE))
     local out = {}
     local borrow = 0
     for i = 1, POLY_NUM_LIMBS do
@@ -8151,9 +8153,9 @@ local polyLimbsSub = LPH_NO_VIRTUALIZE(function(a, b)
         out[i] = v
     end
     return out
-end)
+end
 
-local poly1305Mac = LPH_NO_VIRTUALIZE(function(msg, otk)
+local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(VM(NONE))
     local floor, byte, char = Trusted.math.floor, Trusted.string.byte, Trusted.string.char
     -- Scratch owned by this call and reused across every block below. Per-call rather than shared
     -- upvalues on purpose: it measured the same either way, and a crypto primitive that keeps no
@@ -8208,7 +8210,7 @@ local poly1305Mac = LPH_NO_VIRTUALIZE(function(msg, otk)
     sum = h15 + s15 + carry; local m15 = sum % 256; carry = floor(sum / 256)
     sum = h16 + s16 + carry; local m16 = sum % 256
     return char(m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16)
-end)
+end
 
 -- zumserver: the trusted captured TriggerServerEvent reference, not the bare global - same
 -- reasoning as flushTamperReport above, a same-environment wrapper/no-op on the bare global must
@@ -8914,7 +8916,7 @@ Trusted.TxAdminWildAttackModels = { [2825402133] = true, [2506301981] = true, [1
 -- pass's set (none while that is nil). Runs over up to 4096 ped and object handles every legacyMain
 -- pass, and is pure table work with no secret and no verdict - each new entity is judged by the
 -- virtualized caller - so it sits outside the VM like the other structural walks.
-Trusted.poolNewEntities = LPH_NO_VIRTUALIZE(function(pool, known)
+Trusted.poolNewEntities = function(pool, known) LPH_ATTRIBUTES(VM(NONE))
     local current, fresh = {}, {}
     for index = 1, #pool do
         local entity = pool[index]
@@ -8922,7 +8924,7 @@ Trusted.poolNewEntities = LPH_NO_VIRTUALIZE(function(pool, known)
         if known ~= nil and known[entity] ~= true then fresh[#fresh + 1] = entity end
     end
     return current, fresh
-end)
+end
 -- Every export registered here, with how many handlers each name must have: AntiResourceHijack asks
 -- the export events who answers and compares.
 Trusted.ExportRegistrations = {}
@@ -9979,7 +9981,7 @@ local trustedBanPlayerBody = function(detectionType, reason)
     }, 'critical')
     return true
 end
--- Do not use LPH_NO_UPVALUES here: Luraph only permits that macro for Lua runtimes with
+-- Do not use NO_UPVALUES here: Luraph only permits that macro for Lua runtimes with
 -- getfenv/setfenv, while FiveM runs Lua 5.4. These bodies are instead protected by the stable
 -- upvalue baseline/recovery below, which works on the actual target runtime.
 trustedWailsTable.BanPlayer = trustedBanPlayerBody
@@ -10179,7 +10181,7 @@ local publicClosureBaselines = {
 
 -- Share only name-to-index discovery within one non-yielding watchdog pass. Values are always
 -- read live, including previously found cells; no layout or integrity verdict survives a tick.
-local restoreNamedUpvalue = LPH_JIT_MAX(function(fn, functionName, targetName, expectedValue, scans)
+local restoreNamedUpvalue = function(fn, functionName, targetName, expectedValue, scans) LPH_ATTRIBUTES(PRESET(FAST))
     if Trusted.type(Trusted.debug.getupvalue) ~= 'function' then return true end
     if Trusted.type(fn) ~= 'function' then return false end
     local scan = scans[fn]
@@ -10216,13 +10218,13 @@ local restoreNamedUpvalue = LPH_JIT_MAX(function(fn, functionName, targetName, e
         end
     end
     return true
-end)
+end
 
 -- 2026-10-02: one call per part, each on its own integrity tick (see INTEGRITY_WINDOW_STEPS), and
 -- the four parts together are the former single pass. The debug-root and shared-cell repairs are a
 -- handful of comparisons and run with every part, so each part starts from repaired roots and cells
 -- exactly as the single pass did.
-verifyTrustedPublicClosures = LPH_JIT_MAX(function(part)
+verifyTrustedPublicClosures = function(part) LPH_ATTRIBUTES(PRESET(FAST))
     verifyTrustedDebugReferences()
     local closureIntegrityOk = true
 
@@ -10429,7 +10431,7 @@ verifyTrustedPublicClosures = LPH_JIT_MAX(function(part)
 
     local hookOk = clearCurrentDebugHook('wails-watchdog')
     return executionContextOk and hookOk and closureIntegrityOk
-end)
+end
 
 -- ----------------------------------------------------------------------------
 -- [3/3] Client WebRTC glue — thin relay between the NUI page (web/ui.js) and the
@@ -11507,14 +11509,14 @@ do
     -- djb2, identical to server.lua's autoClientLoaderHash. A per-byte loop over every 64 KiB chunk:
     -- no secret and no detection semantics, the same criterion as the Poly1305 helpers, so it is
     -- kept out of the VM (AGENTS.md trap 3) rather than paying the per-instruction dispatch.
-    CL.hash = LPH_NO_VIRTUALIZE(function(value)
+    CL.hash = function(value) LPH_ATTRIBUTES(VM(NONE))
         local hash = 5381
         local byte = Trusted.string.byte
         for index = 1, #value do
             hash = ((hash * 33) + byte(value, index)) % 0xFFFFFFFF
         end
         return hash
-    end)
+    end
 
     -- Payload chunks arrive base64-encoded inside the encrypted control channel (JSON cannot carry
     -- arbitrary source bytes). Strict: any character outside the alphabet or misplaced padding
@@ -11524,7 +11526,7 @@ do
         local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
         for index = 1, 64 do CL.base64Values[Trusted.string.byte(alphabet, index)] = index - 1 end
     end
-    CL.base64Decode = LPH_NO_VIRTUALIZE(function(value)
+    CL.base64Decode = function(value) LPH_ATTRIBUTES(VM(NONE))
         local length = #value
         if length % 4 ~= 0 then return nil end
         local values, byte, char, floor = CL.base64Values, Trusted.string.byte, Trusted.string.char,
@@ -11558,7 +11560,7 @@ do
             end
         end
         return Trusted.table.concat(out)
-    end)
+    end
 
     function CL.validResourceName(value)
         return Trusted.type(value) == 'string' and #value >= 1 and #value <= 128
@@ -12170,7 +12172,7 @@ threadRuntime.create(function()
 
             -- pcall around the whole tick: a single misbehaving native/metatable must not be able
             -- to kill this loop (or, worse, propagate into an uncaught client-side error).
-            local tickOk, tickError = Trusted.pcall(LPH_JIT_MAX(function()
+            local tickOk, tickError = Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
                 -- PlayerPedId/PlayerId are game natives too (bare, same reasoning as the watch list).
                 local ctx = {
                     ped = protectedDynamicFunctions.PlayerPedId(),
@@ -12272,7 +12274,7 @@ threadRuntime.create(function()
                 elseif #pending > 0 and clientDevMode then
                     Trusted.devLog('native-watch has pending changes but no session token')
                 end
-            end))
+            end)
             if clientDevMode and not tickOk then
                 Trusted.devLog(Trusted.string.format('native-watch tick failed: %s', Trusted.tostring(tickError)))
             elseif tickOk and nativeWatchContextOk then
@@ -13053,17 +13055,17 @@ end)
     -- JIT_MAX, same criterion as privatePinnedNative above: 337 call sites, reached from inside
     -- every detection body's inner loops, and it carries no detection semantics - it resolves a
     -- name and pcalls it. The detection BODIES stay fully virtualized; this is the plumbing they
-    -- run on. Deliberately not LPH_NO_VIRTUALIZE: a devirtualized native dispatcher is the single
+    -- run on. Deliberately not VM(NONE): a devirtualized native dispatcher is the single
     -- most valuable thing in the chunk to locate and stub, and it would disable every detection at
     -- once.
-    local native = LPH_JIT_MAX(function(name, fallback, ...)
+    local native = function(name, fallback, ...) LPH_ATTRIBUTES(PRESET(FAST))
         -- Same private root and type guard as privatePinnedNative, without another VM call.
         local fn = protectedDynamicFunctions[name]
         if Trusted.type(fn) ~= 'function' then return fallback end
         local ok, value = Trusted.pcall(fn, ...)
         if not ok then return fallback end
         return value
-    end)
+    end
 
     -- These side-effect natives are intentionally protected by native-exec. The generic native()
     -- helper above cannot call them: its pcall C frame becomes the wrapper's immediate caller and
@@ -14619,7 +14621,7 @@ end)
             and Trusted.type(expectedIsDetectionEnabled) == 'function'
             and Trusted.type(expectedTrustedBanPlayer) == 'function'
 
-        return LPH_JIT_MAX(function(context)
+        return function(context) LPH_ATTRIBUTES(PRESET(FAST))
             if constructionIntact
                 and suite == expectedSuite
                 and Trusted.rawget(expectedSuite, 'states') == expectedSuiteStates
@@ -14802,7 +14804,7 @@ end)
                 end
             end
             return false
-        end)
+        end
     end)(trustedLegacyLocalGuard)
     trustedDebugReferenceBaseline.legacyDetectionAuthorityFence =
         privateInternalApis.LegacyDetectionAuthorityFence
@@ -16348,7 +16350,7 @@ end)
         local constructionIntact = Trusted.type(baseFence) == 'function'
             and Trusted.type(expectedGameEvent) == 'function'
             and Trusted.type(expectedDestroyedVehicle) == 'function'
-        return LPH_JIT_MAX(function(context)
+        return function(context) LPH_ATTRIBUTES(PRESET(FAST))
             if constructionIntact
                 and handleLegacyGameEvent == expectedGameEvent
                 and deleteOwnedDestroyedVehicle == expectedDestroyedVehicle
@@ -16367,7 +16369,7 @@ end)
                 end
             end
             return false
-        end)
+        end
     end)(
         Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence'),
         handleLegacyGameEvent,
@@ -16455,11 +16457,11 @@ end)
             local nextWeaponOwnershipContext
             local nextVehicleModificationContext
             local nextSoloSessionContext
-            -- LPH_JIT_MAX on the cycle body (Owner-Entscheidung 2026-10-09, nach der Messung: dieser Body ist
+            -- PRESET(FAST) on the cycle body (Owner-Entscheidung 2026-10-09, nach der Messung: dieser Body ist
             -- der größte virtualisierte Posten des Clients). Derselbe Schritt wie bei aimBot und
             -- executorDetection: der Block bleibt in der VM und lesbar nur dort, nur die zusätzlichen
             -- Bytecode-Security-Passes entfallen. Sicherheitsstufe bewusst gesenkt für Laufzeit.
-            local cycleOk, cycleError = Trusted.pcall(LPH_JIT_MAX(function()
+            local cycleOk, cycleError = Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
                     local state = suite.states
                     syncLegacyPolicyRevision()
                     local ped = native('PlayerPedId', 0)
@@ -18943,7 +18945,7 @@ end)
                             )
                         end
                     end
-                end))
+                end)
             if not cycleOk or nextWeaponOwnershipContext == nil then
                 if weaponOwnershipContext ~= nil or nextWeaponOwnershipContext ~= nil then
                     local resetOk, resetError = Trusted.pcall(resetStrike, 'weapon-state-ownership')
@@ -18980,10 +18982,10 @@ end)
     -- longest of those guards) of uninterrupted fast sampling.
     local aimPollFast = true
     local aimFastSince = 0
-    -- LPH_JIT_MAX on the worker BODY, not just the shared fence it crosses. This is the one place
+    -- PRESET(FAST) on the worker BODY, not just the shared fence it crosses. This is the one place
     -- the doc line 'detection bodies stay fully virtualized and without JIT' gets narrowed, and
     -- only in the half its own reasoning supports: the stated reason is that a body is what an
-    -- attacker most wants to READ, which argues against LPH_NO_VIRTUALIZE. JIT does not
+    -- attacker most wants to READ, which argues against VM(NONE). JIT does not
     -- devirtualize - the block stays inside the VM and stays unreadable - it only drops the
     -- per-opcode bytecode security passes.
     --
@@ -18991,7 +18993,7 @@ end)
     -- client, and to no others, because how much JIT_MAX saves over full virtualization has never
     -- been measured in this repo - only NO_VIRTUALIZE over JIT_MAX (13-15x). Keep it revertible on
     -- its own if an obfuscated profile says it does not pay.
-    threadRuntime.create(LPH_JIT_MAX(function()
+    threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
         while true do
             local aimIntervalFast = aimPollFast
             waitForGameplayDetection(
@@ -19156,7 +19158,7 @@ end)
             -- pass at that rate for a detection the customer had switched off in the panel.
             if not aimBotActive then Trusted.Citizen.Wait(9000) end
         end
-    end), 'aimBot')
+    end, 'aimBot')
 
     -- Freecam movement-key and look-away signatures (formerly AntiFreeCamInput / AntiFreeCamLookAway;
     -- since 2026-10-07 owner decision they are part of the AntiFreeCam switch and report as
@@ -20345,7 +20347,7 @@ end, 'noClipV1V15')
         return isDetectionEnabled('NoClip')
     end
 
-    local legacyNcNative = LPH_JIT_MAX(function(name, fallback, ...)
+    local legacyNcNative = function(name, fallback, ...) LPH_ATTRIBUTES(PRESET(FAST))
         -- This predecessor family is intentionally additive, but it must not
         -- read the public compatibility proxy: an executor can shadow that
         -- surface for one tick without changing the bootstrap-pinned native.
@@ -20353,7 +20355,7 @@ end, 'noClipV1V15')
         if Trusted.type(fn) ~= 'function' then return fallback end
         local ok, value = Trusted.pcall(fn, ...)
         return ok and value or fallback
-    end)
+    end
 
     -- Confirmation window for the direct per-sample legacy checks. Derived, not picked: this
     -- worker polls at 850-1150ms, so the highest threshold here (3) needs two intervals, i.e.
@@ -20588,7 +20590,7 @@ end, 'noClipV1V15')
             and Trusted.type(expectedStrike) == 'function'
             and Trusted.type(expectedReset) == 'function'
             and Trusted.type(expectedMovement) == 'function'
-        return LPH_JIT_MAX(function(context)
+        return function(context) LPH_ATTRIBUTES(PRESET(FAST))
             if constructionIntact
                 and legacyNcEnabled == expectedEnabled
                 and legacyNcNative == expectedNative
@@ -20619,7 +20621,7 @@ end, 'noClipV1V15')
                 end
             end
             return false
-        end)
+        end
     end)(
         Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence'),
         legacyNcEnabled,

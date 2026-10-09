@@ -21,7 +21,7 @@ for (const side of ["client", "server"]) {
   const before = macSource(execFileSync("git", ["show", `${baseline}:${file}`], { cwd: root, encoding: "utf8" }));
   const after = macSource(fs.readFileSync(new URL(`../${file}`, import.meta.url), "utf8"));
   const script = `
-    local function LPH_NO_VIRTUALIZE(fn) return fn end
+    local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
     local Trusted = { math = math, string = string, table = table }
     local before = (function() ${before} return poly1305Mac end)()
     local after = (function() ${after} return poly1305Mac end)()

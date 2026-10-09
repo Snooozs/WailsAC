@@ -33,7 +33,7 @@ function fenceLayer(start) {
 }
 
 const cycleBlock = between(
-  "local waitForGameplayDetection, commitGameplayDetection = (LPH_JIT_MAX(function()",
+  "local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIBUTES(PRESET(FAST))",
   "-- No internal detection code needs the compatibility-facing Wait function any longer",
 );
 const legacyFence = fenceLayer("    privateInternalApis.LegacyDetectionAuthorityFence = (function(guard)");
@@ -57,10 +57,10 @@ for (const block of [legacyFence, lateFence, noClipFence]) {
   // Detect, never repair: no guarded local is ever assigned inside a fence body.
   assert.doesNotMatch(block, /^\s+(suite|enabled|report|native|handleLegacyGameEvent|legacyNcEnabled|legacyNcNative)\s*=\s*(?!=)/m,
     "a fence must not assign (repair) a guarded local");
-  assert.match(block, /return LPH_JIT_MAX\(function\(context\)/, "fence bodies stay JIT_MAX inside the VM");
-  assert.doesNotMatch(block, /LPH_NO_VIRTUALIZE/);
+  assert.match(block, /return function\(context\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/, "fence bodies stay JIT_MAX inside the VM");
+  assert.doesNotMatch(block, /VM\(NONE\)/);
 }
-assert.doesNotMatch(cycleBlock, /LPH_NO_VIRTUALIZE/);
+assert.doesNotMatch(cycleBlock, /VM\(NONE\)/);
 
 // The literal roster must stay the fixed thirteen, and the commit sweep the same twelve.
 const ROSTER = [
@@ -90,7 +90,7 @@ function runVector(name, source) {
 }
 
 const prelude = `
-local function LPH_JIT_MAX(fn) return fn end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 local findings, scriptErrors = {}, {}
 local function reportTamper(context, detail) findings[#findings + 1] = context .. ':' .. tostring(detail) end
 local function reportScriptError(label) scriptErrors[#scriptErrors + 1] = label end

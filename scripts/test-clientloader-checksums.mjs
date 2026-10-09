@@ -73,7 +73,7 @@ local function Wait(ms)
   if ms == 100 then executionWaits = executionWaits + 1 end
   coroutine.yield(ms)
 end
-local LPH_NO_VIRTUALIZE = function(fn) return fn end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${base64}
 local frames = 0
 local function sendChunk(id, payload)
@@ -229,7 +229,7 @@ for _, phase in ipairs({ 'chunk', 'resend' }) do
   ${deadline}
   ${lifecycle}
   local activeToken
-  local LPH_NO_VIRTUALIZE = function(fn) return fn end
+  local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
   ${base64}
   local frames = 0
   local function sendChunk(id, payload)

@@ -8,7 +8,7 @@
 --
 -- VM instructions are the useful number: under Luraph every virtualized instruction costs roughly
 -- the same, so instructions/s of virtualized code predicts the obfuscated resmon cost far better
--- than wall time of the unobfuscated chunk. Functions inside LPH_NO_VIRTUALIZE are reported apart.
+-- than wall time of the unobfuscated chunk. Functions with VM(NONE) are reported apart.
 --
 -- Run it through `npm run bench:client` (scripts/bench-client-runtime.mjs), which fetches Lua 5.4
 -- and the three Cfx system files into node_modules/.cache, builds fxc.so and generates the detection
@@ -1058,25 +1058,29 @@ end
 -- --------------------------------------------------------------------------------------------
 -- Load and run client.lua
 local lphRanges = { novirt = {}, jit = {} }
-local function lphRecord(kind)
-    return function(f, ...)
-        if type(f) == 'function' then
-            local info = realDebugLib.getinfo(f, 'S')
-            if info and info.short_src and info.short_src:find('client.lua') then
-                lphRanges[kind][#lphRanges[kind] + 1] = { info.linedefined, info.lastlinedefined }
-            end
+-- Luraph v15 function attributes: `function(...) LPH_ATTRIBUTES(VM(NONE)) ... end`. VM(NONE) and
+-- PRESET(FAST) evaluate to the class; LPH_ATTRIBUTES runs as the function's first statement and records
+-- the caller's line range (once). The few instructions of these calls are harness code, not Wails cost.
+local lphSeen = {}
+local function lphAttributes(kind)
+    if kind ~= 'novirt' and kind ~= 'jit' then return end
+    local info = realDebugLib.getinfo(2, 'S')
+    if info and info.short_src and info.short_src:find('client.lua') then
+        local key = kind .. ':' .. info.linedefined .. ':' .. info.lastlinedefined
+        if not lphSeen[key] then
+            lphSeen[key] = true
+            lphRanges[kind][#lphRanges[kind] + 1] = { info.linedefined, info.lastlinedefined }
         end
-        return f, ...
     end
 end
 if os.getenv('BENCH_DEV') ~= '1' then
     G.LPH_OBFUSCATED = true
-    G.LPH_JIT = lphRecord('jit')
-    G.LPH_JIT_MAX = lphRecord('jit')
-    G.LPH_JIT_ULTRA = lphRecord('jit')
-    G.LPH_NO_VIRTUALIZE = lphRecord('novirt')
-    G.LPH_NO_UPVALUES = function(f) return (function(...) return f(...) end) end
-    G.LPH_CRASH = function() end
+    G.LPH_ATTRIBUTES = lphAttributes
+    G.VM = function() return 'novirt' end
+    G.PRESET = function() return 'jit' end
+    G.ERROR_HANDLING = function() end
+    G.NONE = false
+    G.FAST = false
 end
 local clientChunk, err = load(clientSource, '@Wails/stuff/client/client.lua', 't', G)
 if not clientChunk then error(err) end

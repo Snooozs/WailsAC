@@ -169,9 +169,9 @@ if (resources > 0 && sharedMode === "both") {
     console.log(`\nshared.lua instrumentation cost (${resources} resources, ${players} players), per second:`);
     console.log(`  ${"".padEnd(44)} ${"without".padStart(10)} ${"with".padStart(10)} ${"delta".padStart(10)}`);
     row("server.lua virtualized instr (virt+jit)", on.virt + on.jit, off.virt + off.jit);
-    row("server.lua LPH_NO_VIRTUALIZE instr", on.novirt, off.novirt);
+    row("server.lua VM(NONE) instr", on.novirt, off.novirt);
     row("shared.lua virtualized instr", on.sharedVirt, off.sharedVirt);
-    row("shared.lua LPH_NO_VIRTUALIZE instr", on.sharedNovirt, off.sharedNovirt);
+    row("shared.lua VM(NONE) instr", on.sharedNovirt, off.sharedNovirt);
     row("workload instr (must not differ)", on.workload, off.workload);
     row("Cfx scheduler/host Lua instr", on.host, off.host);
     row("cross-runtime calls (msgpack round trips)", on.crossCalls, off.crossCalls);

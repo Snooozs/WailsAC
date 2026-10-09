@@ -14,7 +14,7 @@ import { lua, lauxlib, lualib } from "fengari";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const client = fs.readFileSync(path.join(HERE, "../Wails/stuff/client/client.lua"), "utf8");
 
-const start = client.indexOf("    local validateSequence = LPH_NO_VIRTUALIZE(function(sequence, seal, expectedCount, bidirectional)");
+const start = client.indexOf("    local validateSequence = function(sequence, seal, expectedCount, bidirectional) LPH_ATTRIBUTES(VM(NONE))");
 const end = client.indexOf("    local function compactRetiredRecords()", start);
 assert.ok(start >= 0 && end > start, "validateSequence not found");
 const shipped = client.slice(start, end);
@@ -71,7 +71,7 @@ const reference = `
 
 const script = `
 local Trusted = { next = next, type = type, rawget = rawget, rawset = rawset, math = math }
-local function LPH_NO_VIRTUALIZE(fn) return fn end
+local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 ${shipped}
 ${reference}
 

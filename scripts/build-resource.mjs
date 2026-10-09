@@ -25,11 +25,11 @@
 //     Wails/stuff/clientloader/clientloader.lua -> Luraph, MANUAL step. The user has no Luraph API
 //       key and runs these four files through Luraph's web UI by hand before a real deploy. This
 //       script copies them verbatim into dist/ and prints/writes a checklist for that manual step;
-//       it does not attempt to call Luraph. Since 2026-10-09 (Owner: Luraph v15 is the main line) the
-//       prod build also writes the upload-ready v15 inputs to dist/luraph-v15/ automatically
-//       (scripts/luraph-v15-convert.mjs for the three macro files, clientloader.lua verbatim);
-//       dist/Wails keeps the v14-syntax originals so a forgotten replacement is still caught by
-//       the release obfuscation check. clientloader.lua was exempted 2026-07 (a per-target
+//       it does not attempt to call Luraph. The sources are written in Luraph v15 syntax (function
+//       attributes) with a marked dev shim for unobfuscated runs; the prod build also writes the
+//       upload-ready files to dist/luraph-v15/ (the sources with the dev shim stripped, clientloader.lua
+//       verbatim). dist/Wails keeps the unobfuscated originals so a forgotten replacement is still
+//       caught by the release obfuscation check. clientloader.lua was exempted 2026-07 (a per-target
 //       Luraph VM stalled the auto clientloader's first broker request, "Awaiting scripts") - it
 //       now carries its own bounded readiness check instead (AGENTS.md, "Resource interlock") and
 //       is obfuscated like the rest (Owner correction, 2026-09-26).
@@ -40,7 +40,6 @@
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
-import { execFileSync } from "node:child_process";
 import { builtinModules } from "node:module";
 import { build as esbuild } from "esbuild";
 import JsConfuser from "js-confuser";
@@ -305,11 +304,11 @@ Luraph v15 inputs were generated automatically by this build:
   dist/luraph-v15/clientloader.lua
 
 Steps:
-  1. Upload each file from dist/luraph-v15/ (NOT the dist/Wails copies - those are v14 macro syntax
-     and do not compile on v15) to Luraph's web UI (https://luraph.com) individually.
-  2. Obfuscation Node: v15.1. Target Version: FiveM. The converter already rewrote the macros:
-     LPH_NO_VIRTUALIZE -> VM(NONE), LPH_JIT_MAX/LPH_JIT -> PRESET(FAST), and put
-     ERROR_HANDLING(false) at the top of each file, so Disable Line Information is not needed.
+  1. Upload each file from dist/luraph-v15/ (NOT the dist/Wails copies: those still carry the dev shim,
+     which v15 rejects) to Luraph's web UI (https://luraph.com) individually.
+  2. Obfuscation Node: v15.1. Target Version: FiveM. The attributes (VM(NONE), PRESET(FAST),
+     ERROR_HANDLING(false) at the top of each file) are already in the files, so Disable Line
+     Information is not needed.
      Leave these OFF unless you have a concrete reason:
        - VM Compression: needs load/loadstring at runtime, which the bootstrap denies.
        - Use Debug Library: the public debug table is replaced by deny wrappers, so a VM that
@@ -386,17 +385,29 @@ async function main() {
     fs.writeFileSync(targetPath, result.code, "utf8");
   }
 
-  // Luraph v15 is the main line (Owner, 2026-10-09): write the upload-ready inputs next to dist/Wails.
-  // The converter reads the repo sources, which are byte-identical to the verbatim copies above, and
-  // verifies each output (compiles, no v14 macro left, token counts). A failure aborts the build.
+  // Upload-ready Luraph v15 files: the sources with the marked dev shim (it defines the attribute calls
+  // for unobfuscated runs, and v15 reserves those names) stripped out. The v15 syntax itself is already
+  // in the sources. A missing shim marker or a leftover v14 macro aborts the build.
   fs.rmSync(V15_DIR, { recursive: true, force: true });
-  execFileSync(process.execPath, [path.join(__dirname, "luraph-v15-convert.mjs"), "--out", V15_DIR], {
-    stdio: "inherit",
-  });
-  fs.copyFileSync(
-    path.join(OUT_DIR, "stuff", "clientloader", "clientloader.lua"),
-    path.join(V15_DIR, "clientloader.lua"),
-  );
+  fs.mkdirSync(V15_DIR, { recursive: true });
+  const DEV_SHIM = /-- BEGIN LPH DEV SHIM[^\n]*\n[\s\S]*?-- END LPH DEV SHIM\n/;
+  for (const relativePath of LURAPH_FILES_REL) {
+    const name = path.basename(relativePath);
+    const verbatim = fs.readFileSync(path.join(OUT_DIR, relativePath), "utf8");
+    if (name === "clientloader.lua") {
+      fs.writeFileSync(path.join(V15_DIR, name), verbatim);
+      continue;
+    }
+    if (!DEV_SHIM.test(verbatim)) throw new Error(`${name}: the LPH dev shim markers are missing`);
+    const upload = verbatim.replace(DEV_SHIM, "");
+    if (/\bLPH_(?:NO_VIRTUALIZE|JIT_MAX|JIT|JIT_ULTRA|NO_UPVALUES)\s*\(/.test(upload)) {
+      throw new Error(`${name}: a v14 macro call is left`);
+    }
+    if (!/^LPH_ATTRIBUTES\(ERROR_HANDLING\(false\)\)$/m.test(upload)) {
+      throw new Error(`${name}: the file-level attribute line is missing`);
+    }
+    fs.writeFileSync(path.join(V15_DIR, name), upload);
+  }
 
   fs.writeFileSync(path.join(OUT_DIR, "OBFUSCATION-TODO.txt"), OBFUSCATION_TODO_TEXT, "utf8");
 
@@ -413,7 +424,7 @@ async function main() {
   console.log("!".repeat(70));
   console.log("MANUAL STEP REQUIRED — LURAPH OBFUSCATION (Lua)");
   console.log("!".repeat(70));
-  console.log("The following files in dist/Wails are still VERBATIM source (v14 macro syntax).");
+  console.log("The following files in dist/Wails are still VERBATIM source (with the dev shim).");
   console.log("Upload the matching Luraph v15 inputs from dist/luraph-v15/ (generated just now) to");
   console.log("Luraph's web UI (Node v15.1, FiveM), then replace these files in dist/Wails:");
   console.log("");
