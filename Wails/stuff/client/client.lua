@@ -16398,9 +16398,11 @@ end)
                         then
                             local job = { ped = prefetchPed, catalog = prefetchCatalog, owned = {}, next = 1 }
                             while true do
+                                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:prefetchSlice') end -- DEBUG-PROFILERSCOPE
                                 local sliceOk, finished = Trusted.pcall(
                                     weaponPrefetchSlice, job, WEAPON_PREFETCH_SLICE, hasFn, clipFn
                                 )
+                                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (prefetchSlice)
                                 if not sliceOk then break end
                                 if finished then
                                     weaponPrefetch = job
@@ -18918,9 +18920,13 @@ end)
             else
                 weaponOwnershipContext = nextWeaponOwnershipContext
             end
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:tail') end -- DEBUG-PROFILERSCOPE
             vehicleModificationContext = cycleOk and nextVehicleModificationContext or nil
             soloSessionContext = cycleOk and nextSoloSessionContext or nil
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (tail)
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:commit') end -- DEBUG-PROFILERSCOPE
             commitGameplayDetection('legacyMain', cycleOk, cycleError)
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (commit)
         end
     end, 'legacyMain')
 
