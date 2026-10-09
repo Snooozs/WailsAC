@@ -18430,6 +18430,12 @@ end)
                             local currentVehicles = {}
                             local airborneStreaks = {}
                             local magnetoHeld = false
+                            -- The vehicle the ped rides is physically tied to it (a motorcycle in a
+                            -- wheelie reports the ped), so it never counts as a vehicle stuck on the
+                            -- ped. GetVehiclePedIsIn reads 0 during enter/exit animations, hence the
+                            -- vehicle the sampler saw this ped in as the second source.
+                            local ownVehicle = native('GetVehiclePedIsIn', 0, ped, false)
+                            local sampledVehicle = state.lastVehicle
                             for _, vehicle in Trusted.ipairs(vehicles) do
                                 currentVehicles[vehicle] = true
                                 -- AntiVehicleExplode, client evidence. This ped is the one that damaged the
@@ -18456,7 +18462,9 @@ end)
                                         end
                                     end
                                 end
-                                if magnetoOn and native('GetEntityAttachedTo', 0, vehicle) == ped then
+                                if magnetoOn and vehicle ~= ownVehicle and vehicle ~= sampledVehicle
+                                    and native('GetEntityAttachedTo', 0, vehicle) == ped
+                                then
                                     confirm(
                                         'Magneto', 'magneto', 3, 6000,
                                         'Vehicles stayed attached to the local player ped', 'entity'

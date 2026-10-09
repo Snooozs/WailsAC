@@ -326,6 +326,20 @@ assert.match(
   client.slice(magnetoPoolEnd, magnetoPoolEnd + 800),
   /if magnetoHeld then\s+confirm\(\s+'Magneto', 'magneto-airborne', 3, 6000,/,
 );
+// Magneto attach-to-ped: the vehicle the ped rides is tied to it by the game (a motorcycle in a wheelie
+// reports the ped), which banned honest riders. The ridden vehicle (current, and the one the sampler saw
+// the ped in, because GetVehiclePedIsIn reads 0 while entering/leaving) is skipped; any other vehicle
+// attached to the ped still counts.
+assert.match(
+  magnetoPoolLoop,
+  /local ownVehicle = native\('GetVehiclePedIsIn', 0, ped, false\)\s+local sampledVehicle = state\.lastVehicle\s+for _, vehicle in Trusted\.ipairs\(vehicles\)/,
+  "Magneto must read the ridden vehicle once per pass, before the pool loop",
+);
+assert.match(
+  magnetoPoolLoop,
+  /if magnetoOn and vehicle ~= ownVehicle and vehicle ~= sampledVehicle\s+and native\('GetEntityAttachedTo', 0, vehicle\) == ped\s+then\s+confirm\(\s+'Magneto', 'magneto', 3, 6000,/,
+  "Magneto attach-to-ped must skip the ridden vehicle and keep the 3-in-6s strike",
+);
 assert.match(server, /return state\.count >= limit, state\.count/);
 assert.match(server, /stageDisconnectedBan/);
 assert.match(server, /GrantPlayerAction/);
