@@ -8210,9 +8210,10 @@ local function ensureHeartbeatThreadStarted()
     threadRuntime.create(function()
         -- Config witness reuse (Owner-Entscheidung 2026-10-09: the heartbeat may be a little weaker).
         -- The fingerprint walk is most of a heartbeat's cost. After admission, an unchanged config
-        -- (same tables, same revision) reuses the last value for at most two heartbeats in a row, and
-        -- each heartbeat recomputes with probability 1/3, so a manipulated entry is seen within three
-        -- heartbeats and the recompute point cannot be predicted. Any policy change recomputes at once.
+        -- (same tables, same revision) reuses the last value for at most four heartbeats in a row, and
+        -- each heartbeat recomputes with probability 1/4 (owner widened it 2026-10-09 from two / 1/3),
+        -- so a manipulated entry is seen within five heartbeats and the recompute point cannot be
+        -- predicted. Any policy change recomputes at once.
         local witnessFingerprint, witnessConfig, witnessPolicy, witnessRevision, witnessReuse
         while true do
             -- Trusted.threadPrint('heartbeat') -- DEBUG-THREADPRINT
@@ -8246,8 +8247,8 @@ local function ensureHeartbeatThreadStarted()
                     and witnessPolicy == witnessPolicyNow
                     and witnessRevision == detectionConfigRevision
                     and trustedSessionState.sessionAdmittedAt ~= 0
-                    and witnessReuse < 2
-                    and Trusted.math.random(1, 3) ~= 1
+                    and witnessReuse < 4
+                    and Trusted.math.random(1, 4) ~= 1
                 then
                     witnessReuse = witnessReuse + 1
                     configFingerprint = witnessFingerprint

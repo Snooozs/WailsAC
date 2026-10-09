@@ -3885,7 +3885,13 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    **Gemessen am Heartbeat (2026-10-09, `bench:client`, Instruktions-Proxy, nicht obfuskiert):** der Thread
    kostet ~4,3k Instruktionen/s, davon nur ~100 virtualisiert; der größte Frame (~46k) besteht zu 2/3
    aus dem Config-Fingerprint-Walk (unvirtualisiert, nur bei Neuberechnung) und zu knapp 1/4 aus Poly1305.
-   Weitere Einsparungen wären Abschwächungen (Wiederverwendung des Fingerprints), keine Optimierung.
+   Weitere Einsparungen wären Abschwächungen, keine Optimierung. Der Owner hat sie am 2026-10-09 ausdrücklich
+   für den Fingerprint gewählt: Wiederverwendung jetzt bis zu vier Heartbeats in Folge (vorher zwei), Neuberechnung
+   mit Wahrscheinlichkeit 1/4 (vorher 1/3); eine manipulierte Config fällt damit nach höchstens fünf Heartbeats
+   (~25 s, vorher ~15 s) auf, Neuberechnungsanteil von etwa 47 % auf etwa 30 %. Geschätzter Gewinn nur ~1 % der
+   Client-Instruktionen (unvirtualisiert). Bei `legacyMain`/`noClipLegacy` besteht der Löwenanteil aus den
+   Native-Reads der Detections selbst (je Worker bewusst eigene Reads, damit die Fences unabhängig bleiben);
+   verlustfrei kürzbar war dort nichts, ein Eingriff ginge nur über Takt oder Gating (Falle 5).
    **Bis dahin galt: das Repo steht auf Luraph v14, und das ist eine gemessene Entscheidung (2026-08-30, `e567732`):**
    Syntax sind Makros – `LPH_NO_VIRTUALIZE(function(...) ... end)` und `LPH_JIT_MAX(function(...) ...
    end)`. v15 ersetzt beide durch `function(...) LPH_ATTRIBUTES(VM(NONE)) ... end` bzw. `PRESET(FAST)`;

@@ -10897,7 +10897,7 @@ assert.match(
   /if heartbeatContextOk then\s*\n\s*securityThreadPulses\.heartbeat = securityThreadPulses\.heartbeat \+ 1/,
 );
 // Config witness reuse (Owner-Entscheidung 2026-10-09): a value may be reused only for an unchanged
-// config - same tables, same revision, after admission - for at most two heartbeats in a row, and a
+// config - same tables, same revision, after admission - for at most four heartbeats in a row (widened from two on 2026-10-09), and a
 // recompute is also drawn at random so the point cannot be predicted. Every guard is pinned: dropping
 // one lets a changed policy keep reporting the old fingerprint or makes the lag unbounded.
 assert.match(clientHeartbeatThreadBlock, /configFingerprint = detectionConfigFingerprint\(detectionConfig, witnessPolicyNow\)/);
@@ -10906,8 +10906,8 @@ for (const guard of [
   /witnessPolicy == witnessPolicyNow/,
   /witnessRevision == detectionConfigRevision/,
   /trustedSessionState\.sessionAdmittedAt ~= 0/,
-  /witnessReuse < 2/,
-  /Trusted\.math\.random\(1, 3\) ~= 1/,
+  /witnessReuse < 4/,
+  /Trusted\.math\.random\(1, 4\) ~= 1/,
   /witnessRevision, witnessReuse = detectionConfigRevision, 0/,
 ]) assert.match(clientHeartbeatThreadBlock, guard, `config witness reuse guard missing: ${guard}`);
 assert.equal((clientHeartbeatThreadBlock.match(/detectionConfigFingerprint\(/g) || []).length, 1, 'the heartbeat computes the fingerprint in exactly one place');
