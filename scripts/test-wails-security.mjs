@@ -9272,8 +9272,14 @@ assert.match(weaponInventoryBlock, /allowedWeaponsAuthority\(\s*'contains', stat
 assert.match(weaponInventoryBlock, /allowedWeaponsBatch\(\s*'remove', state, evictableWeapons, allowedWeaponsMutation/);
 assert.match(
   weaponInventoryBlock,
-  /local unownedWeapons = \{\}[\s\S]*if normalized ~= nil and observedWeapons\[normalized\] == true then\s*\n\s*missStreak\[normalized\] = nil\s*\n\s*elseif normalized ~= nil and not scanInterrupted then\s*\n\s*unownedCount = unownedCount \+ 1\s*\n\s*unownedWeapons\[unownedCount\] = normalized/,
+  /local unownedWeapons, droppedSuspects = Trusted\.weaponCatalogPartition\(\s*state\.weaponCatalog, observedWeapons, missStreak, scanInterrupted,/,
 );
+// The two mechanical halves of the scan are pure table work outside the VM; the deciding code stays virtualized.
+assert.match(
+  client,
+  /Trusted\.weaponCatalogPartition = function\(catalog, observed, missStreak, scanInterrupted[^\n]*LPH_ATTRIBUTES\(VM\(NONE\)\)[\s\S]*if normalized ~= nil and observed\[normalized\] == true then\s*\n\s*missStreak\[normalized\] = nil\s*\n\s*elseif normalized ~= nil and not scanInterrupted then\s*\n\s*unownedCount = unownedCount \+ 1\s*\n\s*unowned\[unownedCount\] = normalized/,
+);
+assert.match(client, /Trusted\.weaponMissEvictions = function\(unowned, missStreak, limit\) LPH_ATTRIBUTES\(VM\(NONE\)\)/);
 // One walk clears the miss streak of every observed weapon (always, even after an interrupted
 // scan, as the separate walk did) and collects the unowned ones (never after an interrupted scan).
 assert.doesNotMatch(weaponInventoryBlock, /for index = 1, scanInterrupted and 0 or #state\.weaponCatalog do/);

@@ -1246,15 +1246,18 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
   // Both guards sit on the removal path only.
   assert.match(body, /if not transitionSettling and not dead then/);
   assert.ok(
-    body.indexOf("if not transitionSettling and not dead then") < body.indexOf("evictableWeapons[#evictableWeapons + 1]"),
+    body.indexOf("if not transitionSettling and not dead then") < body.indexOf("Trusted.weaponMissEvictions("),
     "eviction must be gated before a weapon is queued for removal",
   );
+  // The counting itself is the outside-the-VM helper; a miss is counted before it is compared.
+  const missHelper = blockBetween(client, "Trusted.weaponMissEvictions = function", "-- Every export registered here");
+  assert.match(missHelper, /local misses = \(missStreak\[normalized\] or 0\) \+ 1\s*\n\s*missStreak\[normalized\] = misses\s*\n\s*if misses >= limit then/);
   // The threshold is a relationship to the ~1500ms scan cadence, not a free number: it has to
   // outlast the ordinary transients that make an owned weapon read as absent (asset streaming, a
   // holster or safe-zone script, a downed-but-not-dead revive state, which keeps IsPedDeadOrDying
   // false so the guard above never engages). Pinned as "several scans", which is what makes it
   // hysteresis rather than a one-sample flap.
-  assert.match(body, /if misses >= weaponBaselineLimits\.evictionMisses then/);
+  assert.match(body, /Trusted\.weaponMissEvictions\(\s*unownedWeapons, missStreak, weaponBaselineLimits\.evictionMisses\s*\)/);
   assert.ok(
     weaponBaselineLimits.evictionMisses >= 3,
     "fewer than three misses is inside the normal transient and evicts weapons that are still owned",
@@ -1378,7 +1381,7 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
   const walk = blockBetween(
     client,
     "local scanInterrupted = false",
-    "local unownedWeapons = {}",
+    "local unownedWeapons, droppedSuspects = Trusted.weaponCatalogPartition(",
   );
   const breaks = walk.match(/^\s*break$/gm) ?? [];
   // One branch left that breaks: the blacklist. The inventory branch used to break after removing
@@ -1391,7 +1394,8 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
   );
   // Unowned weapons are only collected from a complete walk (the shared post-walk loop still clears
   // the miss streak of every observed weapon either way).
-  assert.match(client, /elseif normalized ~= nil and not scanInterrupted then\s*\n\s*unownedCount = unownedCount \+ 1\s*\n\s*unownedWeapons\[unownedCount\] = normalized/);
+  assert.match(client, /elseif normalized ~= nil and not scanInterrupted then\s*\n\s*unownedCount = unownedCount \+ 1\s*\n\s*unowned\[unownedCount\] = normalized/);
+  assert.match(client, /Trusted\.weaponCatalogPartition\(\s*state\.weaponCatalog, observedWeapons, missStreak, scanInterrupted,/);
   assert.match(client, /if baselineGateOpen and not scanInterrupted then/);
 }
 
@@ -1401,11 +1405,14 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
 {
   const collect = blockBetween(
     client,
-    "local unownedWeapons = {}",
+    "local unownedWeapons, droppedSuspects = Trusted.weaponCatalogPartition(",
     "local evictableWeapons = {}",
   );
-  assert.match(collect, /suspectAmmo\[normalized\] = nil/);
-  assert.match(collect, /resetStrike\('weapon-unattributed:' \.\. Trusted\.tostring\(normalized\)\)/);
+  const partition = blockBetween(client, "Trusted.weaponCatalogPartition = function", "Trusted.weaponMissEvictions = function");
+  assert.match(partition, /suspectAmmo\[normalized\] = nil/);
+  // The helper only drops the suspect ammo; the strike reset stays with the virtualized caller, once per dropped weapon.
+  assert.doesNotMatch(partition, /resetStrike/);
+  assert.match(collect, /for index = 1, #droppedSuspects do\s*\n\s*resetStrike\('weapon-unattributed:' \.\. Trusted\.tostring\(droppedSuspects\[index\]\)\)/);
 }
 
 // Regression from the batch this fix follows: the vehicle-entry witness referenced detectionNow,

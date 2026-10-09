@@ -2299,14 +2299,14 @@ local function queueLiveStateDevLog(severity, message)
     }
 end
 
--- Lua GC pause 800 (Owner-Entscheidung 2026-10-09). An F8 profiler recording of the obfuscated build showed
--- 3-14ms pauses in random Wails scopes and none in other resources; a controlled comparison of GC settings in one
--- session (40s each) had incremental pause 400 at 42% less time in ticks over 3ms than FiveM's default, generational
--- no better, fine steps worse. The owner went straight to 800: a collection starts only when the heap has grown to
--- eight times what survived the last one, so there are fewer of them. Costs memory (the heap may reach eight times
--- its live size, DevMode logs it as 'gc probe') and 800 itself was not measured. Only this resource's Lua state.
+-- Lua GC pause 600 (Owner-Entscheidung 2026-10-10; 800 seit 2026-10-09). An F8 profiler recording of the obfuscated
+-- build showed 3-14ms pauses in random Wails scopes and none in other resources; a controlled comparison of GC
+-- settings in one session (40s each) had incremental pause 400 at 42% less time in ticks over 3ms than FiveM's
+-- default, generational no better, fine steps worse, and 800 measured no better than 400. The owner chose 600: a
+-- collection starts only when the heap has grown to six times what survived the last one. Costs memory (the heap
+-- may reach six times its live size, DevMode logs it as 'gc probe'). Only this resource's Lua state.
 if Trusted.type(Trusted.collectgarbage) == 'function' then
-    Trusted.pcall(Trusted.collectgarbage, 'incremental', 800, 100, 13)
+    Trusted.pcall(Trusted.collectgarbage, 'incremental', 600, 100, 13)
 end
 
 Trusted.devLog = function(message)
@@ -8925,6 +8925,50 @@ Trusted.poolNewEntities = function(pool, known) LPH_ATTRIBUTES(VM(NONE))
     end
     return current, fresh
 end
+-- The mechanical halves of the weapon baseline scan in legacyMain (every ~1.5s over a catalog of well over a hundred
+-- entries). Both are pure table work: they get plain tables, decide nothing and report nothing, so like
+-- poolNewEntities they sit outside the VM. Everything that judges stays in the virtualized caller: the suspicion
+-- reset (resetStrike), the eviction gate (transitionSettling / dead), the allowed-weapon removal and the latch.
+-- weaponCatalogPartition: one walk that clears the miss streak of every observed weapon (also after an interrupted
+-- scan) and, only for a complete scan, collects the unowned ones and drops their suspect ammo / reported-at entries.
+-- It returns the unowned list and the weapons whose suspect ammo it dropped, in catalog order; the caller resets the
+-- strike of each of those.
+Trusted.weaponCatalogPartition = function(catalog, observed, missStreak, scanInterrupted, suspectAmmo, reportedAt, suspectIdle, reportedIdle) LPH_ATTRIBUTES(VM(NONE))
+    local unowned, unownedCount, droppedSuspects, droppedCount = {}, 0, {}, 0
+    for index = 1, #catalog do
+        local normalized = catalog[index].normalized
+        if normalized ~= nil and observed[normalized] == true then
+            missStreak[normalized] = nil
+        elseif normalized ~= nil and not scanInterrupted then
+            unownedCount = unownedCount + 1
+            unowned[unownedCount] = normalized
+            if not suspectIdle and suspectAmmo[normalized] ~= nil then
+                suspectAmmo[normalized] = nil
+                droppedCount = droppedCount + 1
+                droppedSuspects[droppedCount] = normalized
+            end
+            if not reportedIdle and reportedAt[normalized] ~= nil then
+                reportedAt[normalized] = nil
+            end
+        end
+    end
+    return unowned, droppedSuspects
+end
+-- weaponMissEvictions: counts one more miss for each unowned weapon and returns the ones that reached the limit.
+-- Whether eviction is allowed at all (settling, dead) is decided by the caller before it calls this.
+Trusted.weaponMissEvictions = function(unowned, missStreak, limit) LPH_ATTRIBUTES(VM(NONE))
+    local evictable, evictableCount = {}, 0
+    for index = 1, #unowned do
+        local normalized = unowned[index]
+        local misses = (missStreak[normalized] or 0) + 1
+        missStreak[normalized] = misses
+        if misses >= limit then
+            evictableCount = evictableCount + 1
+            evictable[evictableCount] = normalized
+        end
+    end
+    return evictable
+end
 -- Every export registered here, with how many handlers each name must have: AntiResourceHijack asks
 -- the export events who answers and compares.
 Trusted.ExportRegistrations = {}
@@ -13902,11 +13946,24 @@ end)
         reportRepeatMs = 20000,
     }
 
+    -- The hash of a name never changes, so a rebuild (ped change, policy change) reuses it instead of asking
+    -- the native for every standard, addon and blacklisted weapon again (up to ~150ms in a profiler recording).
+    -- Only a real number is kept, and the table stops growing at weaponNameHashCap entries (the lists are
+    -- owner-curated and capped well below it); past that a name is read live like before.
+    local weaponNameHashes, weaponNameHashCount, weaponNameHashCap = {}, 0, 1024
+
     local function buildWeaponCatalog()
         local catalog, seen = {}, {}
         local function append(name, defaultDamage)
             if Trusted.type(name) ~= 'string' or name == '' then return end
-            local hash = native('GetHashKey', nil, name)
+            local hash = weaponNameHashes[name]
+            if hash == nil then
+                hash = native('GetHashKey', nil, name)
+                if Trusted.type(hash) == 'number' and weaponNameHashCount < weaponNameHashCap then
+                    weaponNameHashes[name] = hash
+                    weaponNameHashCount = weaponNameHashCount + 1
+                end
+            end
             local normalized = normalizedWeaponHash(hash)
             if normalized == nil or seen[normalized] then return end
             seen[normalized] = true
@@ -17641,34 +17698,23 @@ end)
                             missStreak = {}
                             state.weaponMissStreak = missStreak
                         end
-                        local unownedWeapons = {}
-                        local unownedCount = 0
-                        local weaponCatalog = state.weaponCatalog
-                        -- Nothing in this walk adds to either table, so an empty one stays empty.
+                        -- Nothing in the walk adds to either table, so an empty one stays empty.
                         local suspectIdle = Trusted.next(suspectAmmo) == nil
                         local reportedIdle = Trusted.next(reportedAt) == nil
-                        for index = 1, #weaponCatalog do
-                            local normalized = weaponCatalog[index].normalized
-                            if normalized ~= nil and observedWeapons[normalized] == true then
-                                missStreak[normalized] = nil
-                            elseif normalized ~= nil and not scanInterrupted then
-                                unownedCount = unownedCount + 1
-                                unownedWeapons[unownedCount] = normalized
-                                -- A suspicion is about a weapon that is present. Once it is gone
-                                -- the suspicion has to go with it, strike included, and this is
-                                -- load-bearing rather than tidiness: a retained strike means the
-                                -- weapon coming back legitimately would be adjudicated on its
-                                -- FIRST sighting - reinstating exactly the single-sample ban the
-                                -- confirmation above exists to remove, and doing it on the
-                                -- drop-and-restore path that already produced false bans.
-                                if not suspectIdle and suspectAmmo[normalized] ~= nil then
-                                    suspectAmmo[normalized] = nil
-                                    resetStrike('weapon-unattributed:' .. Trusted.tostring(normalized))
-                                end
-                                if not reportedIdle and reportedAt[normalized] ~= nil then
-                                    reportedAt[normalized] = nil
-                                end
-                            end
+                        -- The walk itself is Trusted.weaponCatalogPartition (pure table work, outside the VM).
+                        -- A suspicion is about a weapon that is present. Once it is gone the suspicion has to
+                        -- go with it, strike included, and this is load-bearing rather than tidiness: a
+                        -- retained strike means the weapon coming back legitimately would be adjudicated on
+                        -- its FIRST sighting - reinstating exactly the single-sample ban the confirmation
+                        -- above exists to remove, and doing it on the drop-and-restore path that already
+                        -- produced false bans. The helper only drops the suspect ammo; the strike reset, which
+                        -- is state the verdict reads, stays here for every weapon whose suspect ammo it dropped.
+                        local unownedWeapons, droppedSuspects = Trusted.weaponCatalogPartition(
+                            state.weaponCatalog, observedWeapons, missStreak, scanInterrupted,
+                            suspectAmmo, reportedAt, suspectIdle, reportedIdle
+                        )
+                        for index = 1, #droppedSuspects do
+                            resetStrike('weapon-unattributed:' .. Trusted.tostring(droppedSuspects[index]))
                         end
                         -- Eviction, not detection, is what produced the AntiWeaponSpawner false
                         -- ban. A weapon that is legitimately owned but momentarily unobserved (the
@@ -17691,16 +17737,11 @@ end)
                         -- false so the `not dead` guard below never engages.
                         local evictableWeapons = {}
                         if not transitionSettling and not dead then
-                            for index = 1, #unownedWeapons do
-                                local normalized = unownedWeapons[index]
-                                local misses = (missStreak[normalized] or 0) + 1
-                                missStreak[normalized] = misses
-                                -- A genuine removal stays absent, so it still loses attribution a
-                                -- few scans later. A short run of missed observations does not.
-                                if misses >= weaponBaselineLimits.evictionMisses then
-                                    evictableWeapons[#evictableWeapons + 1] = normalized
-                                end
-                            end
+                            -- A genuine removal stays absent, so it still loses attribution a few scans
+                            -- later. A short run of missed observations does not.
+                            evictableWeapons = Trusted.weaponMissEvictions(
+                                unownedWeapons, missStreak, weaponBaselineLimits.evictionMisses
+                            )
                         end
                         if #evictableWeapons > 0 then
                             local _, allowedStateIntact = allowedWeaponsBatch(
