@@ -1020,6 +1020,7 @@ local Trusted = {
     type = nativeSnapshot.type,
     pcall = nativeSnapshot.pcall,
     xpcall = nativeSnapshot.xpcall,
+    collectgarbage = nativeSnapshot.collectgarbage,
     tostring = nativeSnapshot.tostring,
     tonumber = nativeSnapshot.tonumber,
     print = nativeSnapshot.print,
@@ -9748,6 +9749,26 @@ threadRuntime.create(function()
             -- DEBUG-PROFILERSCOPE: opened after the phase-separation waits above, so the scope
             -- measures the snapshot itself and not the deliberate idle that keeps it out of the
             -- heartbeat's frame.
+            -- DEBUG-GCPROBE: DevMode only, measurement only, no decision hangs on it. An F8 profiler recording
+            -- of the obfuscated build shows 3-14ms pauses roughly once a second in random Wails scopes and
+            -- none in other resources, which looks like the Lua GC. A drop of the heap size between two
+            -- samples is a finished collection; the dev log shows heap and drops to line up with a recording.
+            -- Deliberately does not ask for the GC mode: collectgarbage('incremental') would also switch it.
+            if clientDevMode and Trusted.type(Trusted.collectgarbage) == 'function' then
+                Trusted.pcall(function()
+                    local kb = Trusted.collectgarbage('count')
+                    local probe = Trusted.gcProbe
+                    if not probe then probe = { last = kb, samples = 0 }; Trusted.gcProbe = probe end
+                    probe.samples = probe.samples + 1
+                    if kb < probe.last - 32 then
+                        Trusted.devLog(Trusted.string.format('gc probe: heap %.0fKB, collected %.0fKB since last sample',
+                            kb, probe.last - kb))
+                    elseif probe.samples % 10 == 0 then
+                        Trusted.devLog(Trusted.string.format('gc probe: heap %.0fKB', kb))
+                    end
+                    probe.last = kb
+                end)
+            end
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('liveState') end
             Trusted.pcall(function()
                 local ped = protectedDynamicFunctions.PlayerPedId()
