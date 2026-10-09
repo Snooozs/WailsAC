@@ -3922,16 +3922,16 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    (`Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))`) wird leichter; Werte und Reihenfolge bleiben, ein
    Aufteilen in zwei 500-ms-Hälften wurde bewusst nicht gebaut (Position und Gesundheit kämen aus verschiedenen
    Zeitpunkten, die Server-Lanes vergleichen genau diese Werte mit OneSync). Gepinnt in `test-wails-security.mjs`.
-   **Lua-GC steht fest auf `incremental`, Pause 800 (Owner-Entscheidung 2026-10-09; nie auf einem Client
-   außerhalb des Messlaufs gelaufen).** Eine F8-Profiler-Aufnahme des obfuskierten Builds zeigte etwa eine
+   **Lua-GC steht fest auf `incremental`, Pause 600 (Owner-Entscheidung 2026-10-10, vorher 800 seit 2026-10-09; nie
+   auf einem Client außerhalb des Messlaufs gelaufen).** Eine F8-Profiler-Aufnahme des obfuskierten Builds zeigte etwa eine
    3–14-ms-Pause pro Sekunde in zufälligen Wails-Messpunkten und keine in anderen Resources. Ein Vergleich vier
    Einstellungen in einer Session (je ~37 s, ein Lauf): Pause 400 hatte ~40 % weniger Zeit in Ticks über 3 ms als
-   FiveMs Standard, `generational` nichts, feine Schritte größere Ausreißer (33–48 ms). Der Owner ging direkt auf 800
-   (der Wert selbst ist nicht gemessen): eine Collection startet erst bei dem Achtfachen des Überlebenden, also seltener.
-   `client.lua` setzt das beim Laden über das früh gecapturte `Trusted.collectgarbage` (`incremental`, 800, 100, 13);
-   es betrifft nur den Lua-State dieser Resource. **Kosten:** der Heap darf bis auf das Achtfache seiner Grundgröße
+   FiveMs Standard, `generational` nichts, feine Schritte größere Ausreißer (33–48 ms); 800 war nicht besser als 400,
+   der Owner wählte 600 (der Wert selbst ist nicht gemessen): eine Collection startet erst beim Sechsfachen des Überlebenden.
+   `client.lua` setzt das beim Laden über das früh gecapturte `Trusted.collectgarbage` (`incremental`, 600, 100, 13);
+   es betrifft nur den Lua-State dieser Resource. **Kosten:** der Heap darf bis auf das Sechsfache seiner Grundgröße
    wachsen, die Grundgröße ist ungemessen. Im DevMode schreibt der Client dafür jede Sekunde-Probe `gc probe: heap …KB`
-   in die Dev-Konsole. Ist der Speicher bei Kunden ein Problem, ist `800` in dieser einen Zeile zu senken.
+   in die Dev-Konsole. Ist der Speicher bei Kunden ein Problem, ist `600` in dieser einen Zeile zu senken.
    Ob das GC wirklich die ganze Ursache der Spitzen ist, ist **nicht** bewiesen; die Messung zeigt nur, dass die
    GC-Einstellung sie verschiebt. Der übrige Aufwand (Zyklus-Bodies, Watchdogs, Startspitzen direkt nach dem Join)
    bleibt.
@@ -4283,6 +4283,35 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    (drei bis fünf), die Sample-Abstände der übrigen Lanes ändern sich nicht. Die hohe `noClipLegacy`-Spitze im
    Bench (78.000) besteht zu etwa drei Vierteln aus emulierten Natives des Harness und wurde deshalb nicht
    umgebaut. Test: `scripts/test-weapon-prefetch.mjs` (echte Lua-VM, ausgelieferter Text, 13 Mutationen).
+
+   **Rest der `legacyMain`-Spitzen (Stand 2026-10-10, Owner-Freigabe „alles davon“ nach Regel Nr. 2; verlustfrei,
+   nie auf einem FXServer gelaufen; Test `scripts/test-weapon-baseline-helpers.mjs`).** Eine zweite Aufnahme zeigte im
+   Steady State nur noch `legacyMain` mit ~5,8 ms alle ~10 s (statt ~1,7 ms) und einen 152-ms-Ausreißer beim
+   Katalog-Neuaufbau. Vier Maßnahmen, keine ändert Takt, Schwelle oder Urteil:
+   (1) **Hash-Cache im Waffenkatalog:** `buildWeaponCatalog` fragt `GetHashKey` pro Name nur einmal
+   (`weaponNameHashes`, nur echte Zahlen, höchstens 1024 Einträge, darüber live wie vorher); ein Neuaufbau bei
+   Ped-/Policy-Wechsel kostet damit kaum noch Natives. (2) **Die zwei mechanischen Schleifen des Baseline-Scans**
+   (`Trusted.weaponCatalogPartition`: Miss-Streak löschen, Unowned sammeln, Suspect-Ammo/Reported-At verwerfen;
+   `Trusted.weaponMissEvictions`: Misses zählen) sind `VM(NONE)`-Helfer wie `poolNewEntities`: reine Tabellenarbeit ohne
+   Geheimnis und Urteil. Was urteilt, bleibt virtualisiert im Aufrufer: `resetStrike` (einmal pro verworfenem Suspect, in
+   Katalogreihenfolge), das Eviction-Tor (`transitionSettling`/`dead`), `allowedWeaponsBatch('remove')` und der Latch.
+   (3) **Phasenversatz der 10-s-Prüfungen:** Invisible, Night Vision, AFK, Waffenschaden/-komponenten liefen nach dem
+   ersten Durchlauf ewig im selben Zyklus. Der erste Lauf bleibt sofort, nur der Folgetermin wird einmal verschoben
+   (Night Vision +2 s, Invisible +4 s, AFK +6 s, Waffenschaden +1 s); jede Prüfung bleibt bei 10 s Periode.
+   Invisible bleibt mit 14 s unter seinem 15-s-Bestätigungsfenster (`confirm('Invisible', …, 2, 15000)`), das der Test
+   als Beziehung pinnt. (4) **Pickup-Unterdrückung in Scheiben:** `AntiPickupSpawn` rief alle ~10 s rund 300-mal die
+   geschützte Native `ToggleUsePickupsForPlayer` auf (jede mit Source-/Stack-Prüfung des Native-Exec-Guards), das war
+   der Löwenanteil der ~5,8 ms. Jetzt trägt jeder Zyklus seinen Anteil (`Trusted.pickupSliceCount`, Cursor
+   `state.pickupCursor`, `pickupNextCheckAt` ist nun die Zeit, bis zu der die Hashes abgearbeitet sind und rückt um genau die
+   Zeit vor, für die die Hashes stehen): jeder Hash wird weiter etwa alle 10 s gesetzt, der erste Durchlauf nach dem Armieren
+   oder einem Reset (`pickupNextCheckAt == 0`) setzt wie bisher alle sofort, ein langer Stall holt alles in einem Zyklus
+   nach. Der Aufruf bleibt ein direkter, literaler `togglePickupForPlayer(playerId, state.pickupHashes[index], false)`.
+   Bench (Instruktions-Proxy, Idle-Spieler): größter `legacyMain`-Frame 82.900 → 39.100 Instruktionen. Nicht angefasst, weil
+   in der Aufnahme nicht auffällig: `noClipLegacy`/`noClipV1V15`/`freeCam` (steady < 3 ms), die 12-/13-ms-Ausreißer von
+   `antiPlayerCrasher` und der `legacyLocalGuard`-Fence (beide exakt im globalen Stall bei 148 s, in dem auch `monitor`
+   und `shared.lua` hängen) und die Startspitzen direkt nach dem Join. **Offen:** `shared.lua`s Sekunden-Thread im
+   Wails-Resource zeigt weiter 3–4,5 ms alle ~10 s (Ursache ungeklärt, möglicherweise GC), und die tatsächliche
+   Wirkung aller Punkte unter Luraph ist ungemessen.
 
 4. **fengari ist nicht bitgenau Lua 5.4.** Als Test-Orakel meldet es für nativ implementierte
    Funktionen `debug.getinfo(fn,'S').what == 'J'` statt `'C'`. Runtime-Tests deshalb gegen

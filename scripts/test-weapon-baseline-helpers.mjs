@@ -272,4 +272,80 @@ for (const [label, mutated] of [
   assert.ok(caught, `mutation survived: ${label}`);
 }
 
-console.log("Weapon baseline helpers: PASS (400 random scans identical to the previous loops, hash cache identical and cheaper, 8 mutations caught)");
+// 4: the pickup suppression slice. The shipped block (cut out of the sampler) runs against a clock with irregular
+// cycle lengths: the first pass applies every hash, afterwards each hash is switched off again about every 10s and
+// a cycle never does more than its share; a long stall catches up in one go, and a reset (pickupNextCheckAt = 0)
+// starts a full pass again.
+const sliceSource = between("local pickupTotal = #state.pickupHashes", "state.pickupSuppressionApplied = true");
+const sliceHelper = between("Trusted.pickupSliceCount = function", "-- Every export registered here");
+const sliceScenario = (block, helper) => `${prelude}
+${helper}
+Trusted.math = math
+local TOTAL = 305
+local state = { pickupHashes = {}, pickupNextCheckAt = 0 }
+for i = 1, TOTAL do state.pickupHashes[i] = i end
+local playerId = 1
+local calls, lastApplied, maxGap, maxPerCycle = {}, {}, 0, 0
+local detectionNow = 5000
+local perCycle = 0
+local function togglePickupForPlayer(_, hash, on)
+  assert(on == false)
+  perCycle = perCycle + 1
+  if lastApplied[hash] then maxGap = math.max(maxGap, detectionNow - lastApplied[hash]) end
+  lastApplied[hash] = detectionNow
+end
+local function cycle()
+  perCycle = 0
+  ${block}
+  state.pickupSuppressionApplied = true
+  maxPerCycle = math.max(maxPerCycle, perCycle)
+  return perCycle
+end
+local first = cycle()
+assert(first == TOTAL, 'first pass applies every hash, got ' .. first)
+maxPerCycle = 0
+local total = first
+for step = 1, 90 do
+  detectionNow = detectionNow + 800 + rand(500)
+  total = total + cycle()
+end
+local covered = 0
+for i = 1, TOTAL do if lastApplied[i] and detectionNow - lastApplied[i] <= 11500 then covered = covered + 1 end end
+local gapBeforeStall, peakBeforeStall = maxGap, maxPerCycle
+-- a stall: 40s without a cycle catches up in one go
+detectionNow = detectionNow + 40000
+local stall = cycle()
+-- a reset starts a full pass again
+state.pickupNextCheckAt = 0
+detectionNow = detectionNow + 1000
+local afterReset = cycle()
+return table.concat({ total, math.floor(gapBeforeStall), peakBeforeStall, covered, stall, afterReset }, ',')
+`;
+{
+  const [total, maxGap, maxPerCycle, covered, stall, afterReset] = run(sliceScenario(sliceSource, sliceHelper), "slice").split(",").map(Number);
+  // ~99 s of cycles at ~1.05s: every hash about 9.9 times, plus the first full pass
+  assert.ok(total >= 305 * 9 && total <= 305 * 11.5, `each hash is re-applied about every 10s (calls ${total})`);
+  assert.ok(maxGap <= 11500, `no hash waits much longer than its 10s period (${maxGap}ms)`);
+  assert.ok(maxPerCycle <= 305 * 1.4 / 10 + 2, `a cycle does only its share (${maxPerCycle})`);
+  assert.equal(covered, 305, "every hash was applied within the last 11.5s");
+  assert.equal(stall, 305, "a 40s stall catches up in one cycle");
+  assert.equal(afterReset, 305, "a reset starts a full pass again");
+  for (const [label, mutatedSource, mutatedHelper] of [
+    ["the slice forgets to advance the cursor", sliceSource.replace(/if pickupTotal > 0 then state\.pickupCursor = [^\n]*\n/, ""), sliceHelper],
+    ["the slice runs twice as fast", sliceSource, sliceHelper.replace("total * elapsedMs / periodMs", "total * elapsedMs * 2 / periodMs")],
+    ["the slice never catches up", sliceSource, sliceHelper.replace("if elapsedMs >= periodMs then return total end\n", "")],
+  ]) {
+    assert.ok(mutatedSource !== sliceSource || mutatedHelper !== sliceHelper, `mutation did not apply: ${label}`);
+    let caught = false;
+    try {
+      const [mTotal, mGap, mPer, mCovered, mStall, mReset] = run(sliceScenario(mutatedSource, mutatedHelper), label).split(",").map(Number);
+      caught = !(mTotal >= 305 * 9 && mTotal <= 305 * 11.5 && mGap <= 11500 && mCovered === 305 && mStall === 305 && mReset === 305
+        && mPer <= 305 * 1.4 / 10 + 2);
+    } catch {
+      caught = true;
+    }
+    assert.ok(caught, `mutation survived: ${label}`);
+  }
+}
+
+console.log("Weapon baseline helpers: PASS (400 random scans identical to the previous loops, hash cache identical and cheaper, pickup slice keeps the 10s period, 11 mutations caught)");

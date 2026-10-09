@@ -8969,6 +8969,14 @@ Trusted.weaponMissEvictions = function(unowned, missStreak, limit) LPH_ATTRIBUTE
     end
     return evictable
 end
+-- How many of `total` entries are due when `elapsedMs` of a `periodMs` round have passed (every entry once per
+-- period): none for an elapsed time that is not plausible (a clock step back reads as a huge unsigned value), all of
+-- them once a whole period or more has passed.
+Trusted.pickupSliceCount = function(total, elapsedMs, periodMs)
+    if elapsedMs >= 2147483648 then return 0 end
+    if elapsedMs >= periodMs then return total end
+    return Trusted.math.floor(total * elapsedMs / periodMs)
+end
 -- Every export registered here, with how many handlers each name must have: AntiResourceHijack asks
 -- the export events who answers and compares.
 Trusted.ExportRegistrations = {}
@@ -16992,10 +17000,16 @@ end)
                     end
 
                     local detectionNow = native('GetGameTimer', 0)
+                    -- Phase stagger (2026-10-10): the 10s checks here (invisible, night vision, AFK, pickup (now sliced, see below)
+                    -- and weaponDamage below) all armed on the same first pass and then stayed on the same
+                    -- cycle forever, so every tenth second one cycle carried all of them (~5.8ms in a profiler
+                    -- recording against ~1.7ms for an ordinary one). The first run is unchanged; only the due
+                    -- time after it is pushed back once (night vision 2s, invisible 4s, AFK 6s, weaponDamage 1s, so it leaves the cycles the 2s catalog pass runs on; invisible stays below its 15s confirm window), which keeps each
+                    -- check at its 10s period and just moves its phase. Re-arming after a reset to 0 staggers again.
                     if enabled('Invisible') and (state.invisibleNextCheckAt == 0
                         or (detectionNow - state.invisibleNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.invisibleNextCheckAt = (detectionNow + 10000) % 4294967296
+                        state.invisibleNextCheckAt = (detectionNow + (state.invisibleNextCheckAt == 0 and 14000 or 10000)) % 4294967296
                         -- WaveShield's primary check is script visibility. Keep Wails' alpha and
                         -- engine-visibility observations as additional evidence, but preserve the
                         -- original two strikes / fifteen seconds confirmation window.
@@ -17302,7 +17316,7 @@ end)
                     if enabled('AntiNightVisions') and (state.nightVisionNextCheckAt == 0
                         or (detectionNow - state.nightVisionNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.nightVisionNextCheckAt = (detectionNow + 10000) % 4294967296
+                        state.nightVisionNextCheckAt = (detectionNow + (state.nightVisionNextCheckAt == 0 and 12000 or 10000)) % 4294967296
                     if not hasGrant('camera')
                         and not native('IsPedInAnyHeli', false, ped)
                         and native('IsGameplayCamRendering', true)
@@ -17363,7 +17377,7 @@ end)
                     if enabled('AntiAFKBypass') and (state.afkNextCheckAt == 0
                         or (detectionNow - state.afkNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.afkNextCheckAt = (detectionNow + 10000) % 4294967296
+                        state.afkNextCheckAt = (detectionNow + (state.afkNextCheckAt == 0 and 16000 or 10000)) % 4294967296
                         for i = 1, #suite.afkTasks do
                             if native('GetIsTaskActive', false, ped, suite.afkTasks[i]) then
                                 report('AntiAFKBypass',
@@ -17381,10 +17395,7 @@ end)
                         report('AntiInputBox', 'Onscreen keyboard opened without a UI authorization')
                     end
 
-                    if enabled('AntiPickupSpawn') and (state.pickupNextCheckAt == 0
-                        or (detectionNow - state.pickupNextCheckAt) % 4294967296 < 2147483648)
-                    then
-                        state.pickupNextCheckAt = (detectionNow + 10000) % 4294967296
+                    if enabled('AntiPickupSpawn') then
                         if Trusted.type(state.pickupHashes) ~= 'table' then
                             state.pickupHashes = {}
                             for index = 1, #suite.standardWeaponNames do
@@ -17402,7 +17413,30 @@ end)
                                 )
                             end
                         end
-                        for index = 1, #state.pickupHashes do
+                        -- Every pickup hash is switched off again about every 10s, as before, but spread over
+                        -- the cycles instead of ~300 guarded native calls in one (each one walks the
+                        -- native-exec source/stack gate: the bulk of the ~5.8ms that landed on one cycle
+                        -- every tenth second in a profiler recording). The first pass after arming or a
+                        -- reset (pickupNextCheckAt == 0) still does all of them at once; after that each
+                        -- cycle does the share the elapsed time calls for and the cursor walks round the list.
+                        local pickupTotal = #state.pickupHashes
+                        local pickupCount = pickupTotal
+                        if pickupTotal > 0 and state.pickupNextCheckAt ~= 0 then
+                            pickupCount = Trusted.pickupSliceCount(
+                                pickupTotal, (detectionNow - state.pickupNextCheckAt) % 4294967296, 10000
+                            )
+                        end
+                        if state.pickupNextCheckAt == 0 then
+                            state.pickupCursor = 0
+                            state.pickupNextCheckAt = detectionNow
+                        elseif pickupCount > 0 then
+                            -- Advance by exactly the time these hashes stand for, so the period stays 10s.
+                            state.pickupNextCheckAt = (state.pickupNextCheckAt
+                                + Trusted.math.floor(pickupCount * 10000 / pickupTotal)) % 4294967296
+                        end
+                        local pickupCursor = state.pickupCursor or 0
+                        for step = 0, pickupCount - 1 do
+                            local index = (pickupCursor + step) % pickupTotal + 1
                             -- This side-effect native is protected by native-exec's source/stack gate.
                             -- Do not route it through native(): that helper invokes through pcall, so
                             -- the gate sees pcall's source-less C frame as the direct caller and
@@ -17411,6 +17445,7 @@ end)
                             -- preserves the real client.lua callsite for validation.
                             togglePickupForPlayer(playerId, state.pickupHashes[index], false)
                         end
+                        if pickupTotal > 0 then state.pickupCursor = (pickupCursor + pickupCount) % pickupTotal end
                         state.pickupSuppressionApplied = true
                     elseif not enabled('AntiPickupSpawn') then
                         state.pickupNextCheckAt = 0
@@ -17927,7 +17962,7 @@ end)
                         and (state.weaponDamageNextCheckAt == 0
                             or (detectionNow - state.weaponDamageNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.weaponDamageNextCheckAt = (detectionNow + 10000) % 4294967296
+                        state.weaponDamageNextCheckAt = (detectionNow + (state.weaponDamageNextCheckAt == 0 and 11000 or 10000)) % 4294967296
                         if enabled('AntiWeaponComponentModifier') then
                             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:weaponComponents') end -- DEBUG-PROFILERSCOPE
                             -- 64 component names, each hashed from a constant string on every pass

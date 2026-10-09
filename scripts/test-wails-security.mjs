@@ -462,13 +462,30 @@ assert.match(client, /'freecam-occluded', 2, 9000/);
 assert.match(client, /'freecam-distance-fov', 2, 9000/);
 assert.match(client, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0[\s\S]*observedSpeed = Trusted\.math\.min\(observedSpeed, maximumTrustedSpeed\)[\s\S]*local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 3000\)[\s\S]*observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
 assert.match(client, /'speed-hack:' \.\. action, 3, 12000/);
-assert.match(client, /state\.invisibleNextCheckAt = \(detectionNow \+ 10000\) % 4294967296/);
+// The five 10s checks keep their period but are phase-staggered after the first (immediate) run, so they do not
+// share one cycle. The first interval of each is 10000 + its offset; invisible's must stay under its confirm window.
+{
+  const firstInterval = (key) => {
+    const match = new RegExp(`state\\.${key} = \\(detectionNow \\+ \\(state\\.${key} == 0 and (\\d+) or 10000\\)\\) % 4294967296`).exec(client);
+    assert.ok(match, `${key} must keep its 10s period with a first-arm stagger`);
+    return Number(match[1]);
+  };
+  const first = ["invisibleNextCheckAt", "nightVisionNextCheckAt", "afkNextCheckAt", "weaponDamageNextCheckAt"].map(firstInterval);
+  assert.equal(new Set(first).size, first.length, "the staggered checks need distinct phases");
+  assert.ok(first.every((value) => value > 10000 && value < 20000), "a stagger moves the phase by less than one period");
+  assert.ok(firstInterval("invisibleNextCheckAt") < 15000, "invisible's first interval must stay inside its 15s confirm window");
+  assert.match(client, /state\.weaponDamageNextCheckAt = \(detectionNow \+ \(state\.weaponDamageNextCheckAt == 0 and \d+ or 10000\)\) % 4294967296/);
+}
+// The pickup suppression is sliced over the cycles (about every hash once per 10s) instead of ~300 guarded calls in one
+// cycle: the first pass after arming applies all of them, the cursor walks round, and the period stays 10s.
+assert.match(client, /Trusted\.pickupSliceCount\(\s*pickupTotal, \(detectionNow - state\.pickupNextCheckAt\) % 4294967296, 10000\s*\)/);
+assert.match(client, /for step = 0, pickupCount - 1 do\s*\n\s*local index = \(pickupCursor \+ step\) % pickupTotal \+ 1/);
+assert.match(client, /\+ Trusted\.math\.floor\(pickupCount \* 10000 \/ pickupTotal\)\) % 4294967296/);
+assert.match(client, /if state\.pickupNextCheckAt == 0 then\s*\n\s*state\.pickupCursor = 0/);
 assert.match(client, /'invisible', 2, 15000/);
 assert.match(client, /state\.ragdollNextCheckAt = \(detectionNow \+ 5000\) % 4294967296/);
 assert.match(client, /'no-ragdoll', 2, 15000/);
-assert.match(client, /state\.nightVisionNextCheckAt = \(detectionNow \+ 10000\) % 4294967296/);
 assert.match(client, /state\.pedModelNextCheckAt = \(detectionNow \+ 1500\) % 4294967296/);
-assert.match(client, /state\.afkNextCheckAt = \(detectionNow \+ 10000\) % 4294967296/);
 assert.match(client, /state\.weaponAmmoNextCheckAt = \(detectionNow \+ 5000\) % 4294967296/);
 assert.match(client, /state\.combatProofNextCheckAt = \(detectionNow \+ 1500\) % 4294967296/);
 
