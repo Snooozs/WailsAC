@@ -23887,11 +23887,13 @@ end)
             return
         end
         local details = enabled('RestoreHijackedVehicles')
-        local verdicts, positions, pedOwners, players = {}, {}, {}, {}
+        local verdicts, positions, pedOwners, players, buckets = {}, {}, {}, {}, {}
         for _, playerId in ipairs(GetPlayers()) do
             local src = tonumber(playerId)
             local ped = src and GetPlayerPed(src) or 0
             if src and ped and ped ~= 0 then
+                local bucketOk, bucket = pcall(GetPlayerRoutingBucket, src)
+                if bucketOk and type(bucket) == 'number' then buckets[src] = bucket end
                 local posOk, pos = pcall(GetEntityCoords, ped)
                 local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
                 if posOk and pos and vehicleOk and type(vehicle) == 'number' then
@@ -23948,6 +23950,17 @@ end)
         lane.hijackPlayers = players
 
         -- Lane 2 over the tracked vehicles. Keys first: the removal below must not disturb the walk.
+        --
+        -- Not part of the car's world (2026-10-09, owner-authorised after a live false ban): a player whose
+        -- ban pipeline runs sits in the solo bucket, still connected, at the car he owned or sat in. The
+        -- car stays behind and migrates to the nearest player of its own bucket, possibly far away, who
+        -- then looked like he took it over next to "player N" - the banned player himself. A player in
+        -- another routing bucket, under a running ban, or gone since is never a victim, never the driver,
+        -- and his earlier use or ownership never makes the car someone else's.
+        local function outsideOf(src, vehicleBucket)
+            if banInProgress[src] or not validPlayer(src) then return true end
+            return vehicleBucket ~= nil and buckets[src] ~= nil and buckets[src] ~= vehicleBucket
+        end
         local handles = {}
         for vehicle in pairs(lane.hijackVehicles) do handles[#handles + 1] = vehicle end
         for _, vehicle in ipairs(handles) do
@@ -23965,8 +23978,11 @@ end)
                 local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
                 owner = ownerOk and validPlayer(owner) or nil
                 if owner then record.owners[owner] = now end
+                local vehicleBucketOk, vehicleBucket = pcall(GetEntityRoutingBucket, vehicle)
+                vehicleBucket = vehicleBucketOk and type(vehicleBucket) == 'number' and vehicleBucket or nil
                 local driverOk, driverPed = pcall(GetPedInVehicleSeat, vehicle, -1)
                 local driver = driverOk and pedOwners[driverPed] or nil
+                if driver and outsideOf(driver, vehicleBucket) then driver = nil end
                 -- Who held the car while driving it in this stint. A takeover needs the driver to
                 -- have owned it first: a driver who never got the car (migration lag on entering, a
                 -- seat swap, a cheater sitting in the victim's car) never makes its owner a hijacker.
@@ -24016,7 +24032,9 @@ end)
                     end
                 end
                 local takeover = nil
-                if owner and not record.struck and record.snapshot and attachedOk and attachedTo == 0 then
+                if owner and not record.struck and record.snapshot and attachedOk and attachedTo == 0
+                    and not outsideOf(owner, vehicleBucket)
+                then
                     if driver and driver ~= owner and record.drivenOwned == driver then
                         takeover = { kind = 'driver', victim = driver }
                     elseif driverOk and driverPed == 0 and positions[owner]
@@ -24028,14 +24046,16 @@ end)
                         -- the driver as owner up to the scope radius.
                         local usedByOther, ownedByOther = false, false
                         for src in pairs(record.occupants) do
-                            if src ~= owner then usedByOther = true break end
+                            if src ~= owner and not outsideOf(src, vehicleBucket) then usedByOther = true break end
                         end
                         for src in pairs(record.owners) do
-                            if src ~= owner then ownedByOther = true break end
+                            if src ~= owner and not outsideOf(src, vehicleBucket) then ownedByOther = true break end
                         end
                         if usedByOther and ownedByOther and not vehicleHasAnyOccupant(vehicle) then
                             for src, pos in pairs(positions) do
-                                if src ~= owner and #(pos - record.snapshot.pos) <= lane.hijackVictimRadius then
+                                if src ~= owner and not outsideOf(src, vehicleBucket)
+                                    and #(pos - record.snapshot.pos) <= lane.hijackVictimRadius
+                                then
                                     takeover = { kind = 'far', victim = src }
                                     break
                                 end

@@ -9738,6 +9738,9 @@ threadRuntime.create(function()
             Trusted.pcall(function()
                 local ped = protectedDynamicFunctions.PlayerPedId()
                 local weaponHash = protectedDynamicFunctions.GetSelectedPedWeapon(ped)
+                -- Read by AntiIllegalHits' unarmed-gunshot check: a ped seen holding a weapon a moment
+                -- ago is not judged on a late gunshot event that reads unarmed.
+                if weaponHash ~= 0 and weaponHash ~= -1569615261 then Trusted.ownArmedSeenAt = readClientTimer() end
                 local nextLiveStateCounter = liveStateCounter + 1
                 local fps = nil
                 local getFrameTime = protectedDynamicFunctions.GetFrameTime
@@ -15536,13 +15539,28 @@ end)
             suite.states.silentAimData.shotFired = false
             suite.states.silentAimData.shotData = nil
         end
+        -- Read by the NoClip heading check: a ped that just fired is turned to the camera by the game.
+        local gunshotAt = native('GetGameTimer', 0)
+        Trusted.ownShotAt = gunshotAt
         local weapon = native('GetSelectedPedWeapon', 0, ped)
         -- AntiIllegalHits: this ped fired a gun while its selected weapon reads WEAPON_UNARMED on
         -- foot (menus fire ShootSingleBulletBetweenCoords as the player, some after hooking the
         -- weapon getters to unarmed). Drive-by fires vehicle weapons with the hands empty.
+        -- A real shot can read unarmed (2026-10-09, live false bans while shooting normally): the event
+        -- arrives after the shot, by which time the game or an inventory may have switched to unarmed
+        -- (empty magazine, holster, disarm at 0 ammo). It only counts when every weapon read agrees and
+        -- the ped was not seen holding a weapon within the last 5s (Trusted.ownArmedSeenAt, stamped
+        -- here and by the live-state sampler). A menu that hooks all getters to unarmed still reads
+        -- unarmed everywhere; one that fires right after the player put a real weapon away is excused
+        -- for those seconds.
+        local armedSeenAt = Trusted.ownArmedSeenAt
+        local heldOk, _, heldWeapon = Trusted.pcall(privatePinnedNative('GetCurrentPedWeapon'), ped, true)
         if weapon == -1569615261 and directShooter == ped and enabled('AntiIllegalHits')
             and native('IsPedInAnyVehicle', true, ped, false) ~= true
             and native('IsPedDoingDriveby', true, ped) ~= true
+            and native('IsPedArmed', true, ped, 7) ~= true
+            and heldOk and (heldWeapon == -1569615261 or heldWeapon == 0)
+            and not (Trusted.type(armedSeenAt) == 'number' and (gunshotAt - armedSeenAt) % 4294967296 <= 5000)
         then
             confirm(
                 'AntiIllegalHits', 'unarmed-gunshot', 3, 10000,
@@ -15551,6 +15569,7 @@ end)
             )
         end
         if weapon == 0 or weapon == -1569615261 then return end
+        Trusted.ownArmedSeenAt = gunshotAt
 
         local ammo = native('GetAmmoInPedWeapon', -1, ped, weapon)
         local clipCallOk, hasClip, clip = Trusted.pcall(privatePinnedNative('GetAmmoInClip'), ped, weapon)
@@ -19878,9 +19897,16 @@ threadRuntime.create(function()
     -- gate is what keeps this from judging a walking player turning the camera, whose heading trails
     -- the camera by several degrees; it is a client read and therefore hookable like every other
     -- gate here.
+    --
+    -- Combat (2026-10-09, owner-authorised after a live false ban while shooting, gap 0.000): a ped that
+    -- fires turns to the camera without free aim (hip fire), stays locked to it for a while after the
+    -- shot, and lock-on or the aim cam steer it too. All of these are skipped, plus combatGraceMs after
+    -- the last shot of this ped (Trusted.ownShotAt, stamped by the CEventGunShot handler): the worker
+    -- samples once a second and misses most of a firefight. Aiming without a shot between two samples
+    -- is still not seen.
     local HEADING = {
         toleranceDeg = 0.6, wideToleranceDeg = 8.0, wideMaxSpeed = 0.5,
-        movedDeg = 0.05, confirm = 3, hitWindowMs = 4000,
+        movedDeg = 0.05, confirm = 3, hitWindowMs = 4000, combatGraceMs = 5000,
         ped = 0, rot = nil, cam = nil, hits = 0, lastHitAt = 0,
     }
     local GROUND = {
@@ -19919,6 +19945,13 @@ threadRuntime.create(function()
             or privatePinnedNative('IsPedSprinting')(ped)
             or privatePinnedNative('GetFollowPedCamViewMode')() == 4
             or privatePinnedNative('IsPlayerFreeAiming')(privatePinnedNative('PlayerId')())
+            or privatePinnedNative('IsPlayerTargettingAnything')(privatePinnedNative('PlayerId')())
+            or privatePinnedNative('IsAimCamActive')()
+            or privatePinnedNative('IsFirstPersonAimCamActive')()
+            or privatePinnedNative('IsPedShooting')(ped)
+            or privatePinnedNative('IsPedReloading')(ped)
+            or (Trusted.type(Trusted.ownShotAt) == 'number'
+                and (now - Trusted.ownShotAt) % 4294967296 <= HEADING.combatGraceMs)
             or (privatePinnedNative('IsPedSwimming')(ped) and privatePinnedNative('IsEntityInWater')(ped))
         then
             HEADING.hits = 0

@@ -2972,7 +2972,11 @@ deployed/getestet.
     Zustände bringt (im Log stand `falling` im Noclip) und ein vom Menü schaltbarer Skip eine Umgehung ist.
     Schwimmen ist nur **im Wasser** ausgenommen (`IsEntityInWater`, auf Land nicht fälschbar). Fahrzeuge,
     Tote, Cutscene und Charakterwechsel werden nicht beurteilt; Cover, Nahkampf, Emotes und Szenarien sind
-    **nicht** ausgenommen (offenes Fehlalarm-Risiko, steht in TODO.md).
+    **nicht** ausgenommen (offenes Fehlalarm-Risiko, steht in TODO.md). **Kampf (2026-10-09, Owner-Freigabe
+    nach Regel Nr. 2, Livefehlban beim Schießen mit `gap 0.000`):** zusätzlich ausgenommen sind Lock-on,
+    Aim-Cam (auch First Person), Schießen, Nachladen und `combatGraceMs` (5 s) nach dem letzten eigenen Schuss
+    (`Trusted.ownShotAt`, gesetzt im `CEventGunShot`-Handler). Ein Schuss in der Hand eines Noclippers hält den
+    Check 5 s still; Zielen ohne Schuss zwischen zwei Samples sieht er weiterhin nicht.
   * **Boden:** neun Rays (Mitte + acht Punkte auf 3 m) von 5 m über bis 20 m unter dem Ped, Flags
     `1 | 2 | 16` (Map, Fahrzeuge, Objekte: Boot, Zug und Custom-Props als Boden zählen); ein Treffer genügt
     als Boden. Kein Boden auf 2 aufeinanderfolgenden Samples bannt. Ausgenommen: fallend, schwimmend,
@@ -3103,7 +3107,12 @@ deployed/getestet.
   `AntiAimlessHits` wenn weder Free-Aim noch Lock-on (`IsPlayerTargettingAnything`, das der Server
   nicht sieht) noch Aim-Cam noch Schuss; `AntiWallHits` wenn Map-Kollision (Flag 1) jede Linie von Kopf
   und Mündung zu Kopf, Brust und Becken des Opfers blockiert (je 3 in 10/20 s). `AntiIllegalHits` im
-  `CEventGunShot`-Zweig: Schuss dieses Peds mit `WEAPON_UNARMED` zu Fuß (3 in 10 s).
+  `CEventGunShot`-Zweig: Schuss dieses Peds mit `WEAPON_UNARMED` zu Fuß (3 in 10 s). **Seit 2026-10-09**
+  (Livefehlbans beim normalen Schießen, Owner-Freigabe nach Regel Nr. 2) zählt das nur, wenn auch
+  `IsPedArmed(ped, 7)` und `GetCurrentPedWeapon` unbewaffnet sagen (ein fehlgeschlagener Read ist kein Beleg)
+  und der Ped in den letzten 5 s nicht bewaffnet gesehen wurde (`Trusted.ownArmedSeenAt`, gesetzt bei jedem
+  Schuss mit echter Waffe und vom 1-s-Live-State-Sampler): das Event kommt nach dem Schuss, und bis dahin kann
+  das Spiel oder ein Inventar schon auf unbewaffnet gewechselt haben. Ursache des Livefalls nicht belegt.
   `StartExpensiveSynchronousShapeTestLosProbe`/`GetShapeTestResult` sind dafür wieder gepinnt; der
   V16-Pin in `test-noclip-and-telemetry.mjs` verbietet nur noch `StartShapeTestCapsule`. Tests:
   `test-server-lanes.mjs` (echte Lua-VM), `test-legacy-detection-coverage.mjs`.
@@ -3177,6 +3186,12 @@ deployed/getestet.
   Unverifiziert: ob der Owner in `entityRemoved` noch lesbar ist, ob der Fahrer beim Einsteigen unter
   `sv_filterRequestControl 4` überhaupt Owner wird, ob die RPC-Setter auf dem frisch erzeugten Auto
   greifen. Tests: `test-server-lanes.mjs`.
+  **Isolierte Spieler zählen in Lane 2 nicht (2026-10-09, Owner-Freigabe nach Regel Nr. 2, Livefehlban
+  „Held control of an empty vehicle 168m away next to player 2“).** Ein Spieler, dessen Ban-Pipeline läuft,
+  sitzt im Solo-Bucket, ist noch verbunden und steht noch an seinem Auto; das Auto bleibt im alten Bucket und
+  migriert an den nächsten Spieler dort, auch weit weg. Wer in einem anderen Routing-Bucket als das Fahrzeug
+  ist, `banInProgress` hat oder nicht mehr verbunden ist, ist weder Opfer noch Fahrer, und seine frühere
+  Nutzung oder Ownership macht das Auto nicht zu dem eines anderen (`outsideOf`).
 - **`AntiPedClipping` (Stand 2026-09-28, von Claude; nach Regel Nr. 2 autorisiert, Schalter aus; nie auf
   einem FXServer gelaufen).** Ein Spieler steckt seinen Ped in den eines anderen, die Physik schleudert
   den anderen weg. `scanPedClipping` (eigener 250-ms-Thread) liest nur `victimHistory`, das dafür jetzt

@@ -35,6 +35,9 @@ const confirm = num(headingBlock, "confirm");
 const hitWindowMs = num(headingBlock, "hitWindowMs");
 const wideToleranceDeg = num(headingBlock, "wideToleranceDeg");
 const wideMaxSpeed = num(headingBlock, "wideMaxSpeed");
+const combatGraceMs = num(headingBlock, "combatGraceMs");
+// The grace has to outlast a poll, otherwise a firefight sampled between two shots is judged.
+assert.ok(combatGraceMs >= 2 * 1150 && combatGraceMs <= 10000, "the combat grace covers two polls and stays short");
 // The worker polls at 950-1050ms (pinned elsewhere). A series window shorter than two polls would
 // reset the count just short of the threshold on every slow tick and the check would stop firing.
 assert.ok(hitWindowMs >= 2 * 1150, "the hit window must exceed two polls of the worker");
@@ -127,6 +130,8 @@ local natives = {
     end,
     IsPedWalking = flag('walking'), IsPedRunning = flag('running'), IsPedSprinting = flag('sprinting'),
     GetFollowPedCamViewMode = function() return world.viewMode end, IsPlayerFreeAiming = flag('aiming'),
+    IsPlayerTargettingAnything = flag('targetting'), IsAimCamActive = flag('aimCam'),
+    IsFirstPersonAimCamActive = flag('fpAimCam'), IsPedShooting = flag('shooting'), IsPedReloading = flag('reloading'),
     IsPedSwimming = flag('swimming'), IsEntityInWater = flag('inWater'),
     IsPedFalling = flag('falling'), IsPedRagdoll = flag('ragdoll'), IsPedClimbing = flag('climbing'),
     IsEntityAttached = flag('attached'), IsEntityPositionFrozen = flag('frozen'), IsScreenFadedOut = flag('faded'),
@@ -157,7 +162,7 @@ function privatePinnedNative(name)
     return natives[name] or error('unpinned native ' .. name, 0)
 end
 Trusted = {
-    pcall = pcall, ipairs = ipairs, math = math, string = string,
+    pcall = pcall, ipairs = ipairs, math = math, string = string, type = type,
     Citizen = { Wait = function() idleWaits = idleWaits + 1 end },
 }
 function trustedBanPlayer(kind, reason) bans[#bans + 1] = { kind = kind, reason = reason } end
@@ -281,7 +286,8 @@ for _ = 1, 12 do world.cam = (world.cam + 6.0) % 360.0 sample(1) end
 check('a standing ped under a turning camera never bans', mine(), 0)
 
 -- What really steers the heading from the camera.
-for _, state in ipairs({ 'walking', 'running', 'sprinting', 'aiming' }) do
+for _, state in ipairs({ 'walking', 'running', 'sprinting', 'aiming',
+    'targetting', 'aimCam', 'fpAimCam', 'shooting', 'reloading' }) do
     reset()
     sample = install()
     sample(1)
@@ -295,6 +301,26 @@ sample(1)
 world.viewMode = 4
 for _ = 1, 8 do turn(5.0) sample(1) end
 check('first person is excused', mine(), 0)
+-- A firefight: the worker samples once a second and misses most shots, so a ped that fired within
+-- combatGraceMs is not judged (live false ban 2026-10-09, gap 0.000 while shooting).
+reset()
+sample = install()
+sample(1)
+for _ = 1, 12 do Trusted.ownShotAt = clock turn(5.0) sample(1) end
+check('a ped that keeps firing never bans', mine(), 0)
+reset()
+sample = install()
+sample(1)
+Trusted.ownShotAt = clock
+for _ = 1, 4 do turn(5.0) sample(1) end
+check('the samples right after a shot are excused', mine(), 0)
+reset()
+sample = install()
+sample(1)
+Trusted.ownShotAt = clock - ${combatGraceMs} - 1000
+for _ = 1, 3 do turn(5.0) sample(1) end
+check('a shot older than the grace excuses nothing', count(H), 1)
+Trusted.ownShotAt = nil
 reset()
 sample = install()
 sample(1)
@@ -473,6 +499,8 @@ mutate("tolerance far too small", `toleranceDeg = ${toleranceDeg}`, "toleranceDe
 mutate("walking no longer excused", "privatePinnedNative('IsPedWalking')(ped) or ", "false or ");
 mutate("water-less swimming excused", "(privatePinnedNative('IsPedSwimming')(ped) and privatePinnedNative('IsEntityInWater')(ped))", "privatePinnedNative('IsPedSwimming')(ped)");
 mutate("a falling skip sneaks into the heading check", "            or privatePinnedNative('GetFollowPedCamViewMode')() == 4", "            or privatePinnedNative('IsPedFalling')(ped)\n            or privatePinnedNative('GetFollowPedCamViewMode')() == 4");
+mutate("shooting is no longer excused", "            or privatePinnedNative('IsPedShooting')(ped)\n", "\n");
+mutate("the combat grace is gone", "and (now - Trusted.ownShotAt) % 4294967296 <= HEADING.combatGraceMs)", "and false)");
 mutate("one sample bans the ground check", "        confirm = 2, rayUp", "        confirm = 1, rayUp");
 mutate("collision-not-loaded no longer excused", "            or not privatePinnedNative('HasCollisionLoadedAroundEntity')(ped)\n", "\n");
 mutate("a one-sided turn resets the series", "<= HEADING.movedDeg then\n            return", "<= HEADING.movedDeg then\n            HEADING.hits = 0\n            return");
@@ -483,4 +511,4 @@ mutate("the wide band collapses to the narrow one", `wideToleranceDeg = ${wideTo
 mutate("the wide band has no upper edge", "(gap >= HEADING.wideToleranceDeg\n                or ", "(false\n                or ");
 mutate("the checks run without the NoClip switch", "            resetNoClipExtras()\n        else", "            resetNoClipExtras()\n            Trusted.pcall(sampleNoClipExtras)\n        else");
 
-console.log(`Heading / no-ground NoClip checks (real Lua VM): PASS (${baseline.cases} cases, 13 rejected mutations)`);
+console.log(`Heading / no-ground NoClip checks (real Lua VM): PASS (${baseline.cases} cases, 15 rejected mutations)`);

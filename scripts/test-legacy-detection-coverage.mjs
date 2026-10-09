@@ -1466,6 +1466,15 @@ console.log("Legacy detection Alt->Neu coverage matrix: PASS");
   assert.match(body, /if not resultOk or not \(hit == true or hit == 1\) then blocked = false end/);
   assert.match(body, /confirm\(\s*'AntiWallHits', 'wall-hit', 3, 20000,[\s\S]{0,120}'weapon'\s*\)/);
   assert.match(client, /if weapon == -1569615261 and directShooter == ped and enabled\('AntiIllegalHits'\)\s*and native\('IsPedInAnyVehicle', true, ped, false\) ~= true\s*and native\('IsPedDoingDriveby', true, ped\) ~= true/);
+  // Live false bans 2026-10-09 while shooting normally: a late gunshot event can read unarmed. Every
+  // weapon read must agree (a failed read is no evidence), and a ped seen armed within 5s is never judged.
+  assert.match(client, /and native\('IsPedDoingDriveby', true, ped\) ~= true\s*and native\('IsPedArmed', true, ped, 7\) ~= true\s*and heldOk and \(heldWeapon == -1569615261 or heldWeapon == 0\)\s*and not \(Trusted\.type\(armedSeenAt\) == 'number' and \(gunshotAt - armedSeenAt\) % 4294967296 <= 5000\)\s*then/);
+  assert.match(client, /if weapon == 0 or weapon == -1569615261 then return end\s*Trusted\.ownArmedSeenAt = gunshotAt/,
+    "every gunshot with a real weapon stamps the armed time");
+  assert.match(client, /if weaponHash ~= 0 and weaponHash ~= -1569615261 then Trusted\.ownArmedSeenAt = readClientTimer\(\) end/,
+    "the live-state sampler stamps the armed time once a second");
+  assert.match(client, /local gunshotAt = native\('GetGameTimer', 0\)\s*Trusted\.ownShotAt = gunshotAt/,
+    "every own gunshot stamps the shot time the NoClip heading check reads");
   assert.match(client, /'StartExpensiveSynchronousShapeTestLosProbe', 'GetShapeTestResult',/);
 }
 // AntiVehicleModifications vehicle sanitize. Only the server may order it, and only from

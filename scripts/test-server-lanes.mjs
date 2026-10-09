@@ -3535,6 +3535,31 @@ leave(1)
 entities[101].pos = vec(-300, 0, 0)
 for _ = 1, 8 do hjScan() end
 check('a passenger waiting in the car never makes the driver a hijacker', #bans, 0)
+-- Live false ban 2026-10-09: the player who used the car is being banned and sits in his solo bucket,
+-- still connected and still next to it. The car migrates to the nearest player of its own bucket.
+parkedWorld()
+entities[102].bucket = 2000000002
+entities[900].owner = 1
+for _ = 1, 8 do hjScan() end
+check('a car left behind by a player isolated in another bucket never bans its new owner', #bans, 0)
+parkedWorld()
+banInProgress[2] = true
+entities[900].owner = 1
+for _ = 1, 8 do hjScan() end
+banInProgress[2] = nil
+check('a car left behind by a player whose ban runs never bans its new owner', #bans, 0)
+drivenWorld()
+entities[102].bucket = 2000000002
+entities[900].owner = 1
+for _ = 1, 8 do hjScan() end
+check('a driver isolated in another bucket is never the victim of a takeover', #bans, 0)
+-- Still judged: an ordinary bystander in the same bucket.
+parkedWorld()
+player(3, 103, { pos = vec(508, 0, 0) })
+entities[102].bucket = 2000000002
+entities[900].owner = 1
+for _ = 1, 8 do hjScan() end
+check('a far takeover next to the user is not judged once the user is isolated', #bans, 0)
 
 -- Lane 3: removed by a far-away owner shortly after another player sat in it.
 parkedWorld()
