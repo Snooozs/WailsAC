@@ -8,7 +8,7 @@ export default function PublicTosPage() {
     <div className="flex min-h-screen flex-col bg-black text-white">
       <PublicNav />
       <main className="flex-1">
-        <SitePageHeader kicker="legal" title="Terms of" accent="Service." description="The boring part. Still worth reading before you buy." />
+        <SitePageHeader kicker="legal" title="Terms of" accent="Service." description="The boring part. Still worth reading before you use it." />
         <section className="mx-auto max-w-3xl px-4 py-16 md:px-6">
           <div className="space-y-10">
             {TOS_SECTIONS.map((section, index) => (

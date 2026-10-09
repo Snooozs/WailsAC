@@ -36,7 +36,7 @@ export default function RedeemPage() {
 
   return (
     <div className="flex-1 p-4 md:p-6">
-      <PageHeader title="Redeem a license" description="Activate a purchased license or voucher code" />
+      <PageHeader title="Redeem a license" description="Activate a license or voucher code" />
       <div className="mt-6 max-w-md">
         <Card>
           <CardHeader>

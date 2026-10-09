@@ -22,15 +22,12 @@ const JOKES = [
 const FACTS = [
   "16 players live at once",
   "a clip with every ban",
-  "every detection in every plan",
-  "from €15 a month",
-  "lifetime €80",
+  "every detection on every server",
   "unban in 1 click",
   "bypass groups for staff",
   "runs next to esx & qbcore",
   "auto updates",
   "all servers, 1 panel",
-  "crypto, paypal, paysafe",
   "discord ban logs",
 ];
 

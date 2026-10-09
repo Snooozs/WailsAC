@@ -1,24 +1,15 @@
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const path = require("node:path");
 const test = require("node:test");
 const { WAILS_SUPPORT_KNOWLEDGE } = require("../src/support-knowledge");
 
-const PLANS_FILE = path.resolve(__dirname, "..", "..", "Panel", "apps", "server", "src", "lib", "plans.ts");
-
-test("support knowledge states the license prices and the website", () => {
-  for (const price of ["15.00 EUR", "30.00 EUR", "80.00 EUR"]) {
-    assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(price), `missing ${price}`);
-  }
+test("support knowledge states that licenses are not for sale and names the website", () => {
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /licenses cannot be bought/);
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /Never quote prices/);
   assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes("https://wailsac.eu"));
 });
 
-test("support knowledge prices match the panel plans", { skip: !fs.existsSync(PLANS_FILE) }, () => {
-  const prices = [...fs.readFileSync(PLANS_FILE, "utf8").matchAll(/priceEur:\s*(\d+)/g)].map((match) => Number(match[1]));
-  assert.ok(prices.length >= 6);
-  for (const price of prices) {
-    assert.match(WAILS_SUPPORT_KNOWLEDGE, new RegExp(`\\b${price}(?:\\.00)? EUR`), `plans.ts price ${price} EUR is not in the knowledge`);
-  }
+test("support knowledge quotes no prices", () => {
+  assert.doesNotMatch(WAILS_SUPPORT_KNOWLEDGE, /\d+(?:\.\d{2})? ?(?:EUR|€)/);
 });
 
 test("support knowledge forbids explaining detections and contains no protection internals", () => {

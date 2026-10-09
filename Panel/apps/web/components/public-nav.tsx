@@ -11,7 +11,7 @@ const LINKS = [
   { href: "/#clips", label: "Clips" },
   { href: "/#detections", label: "Detections" },
   { href: "/docs", label: "Docs" },
-  { href: "/shop", label: "Pricing" },
+  { href: "/shop", label: "Get access" },
   { href: "/#faq", label: "FAQ" },
 ];
 

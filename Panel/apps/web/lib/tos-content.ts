@@ -2,8 +2,8 @@ export const TOS_SECTIONS: { title: string; items: string[] }[] = [
   {
     title: "1. General",
     items: [
-      "By purchasing and using Wails Anticheat, you agree to these Terms of Service.",
-      "Wails Anticheat is commercial software designed to protect FiveM servers against cheaters and exploiters.",
+      "By using Wails Anticheat, you agree to these Terms of Service.",
+      "Wails Anticheat is licensed software designed to protect FiveM servers against cheaters and exploiters.",
       "Use is permitted only for legitimate FiveM server operators.",
     ],
   },
@@ -19,42 +19,47 @@ export const TOS_SECTIONS: { title: string; items: string[] }[] = [
     ],
   },
   {
-    title: "3. Purchases and refunds",
+    title: "3. Free of charge",
     items: [
-      "All purchases are final and non-refundable.",
-      "Once payment is complete, the license key is delivered immediately and cannot be returned.",
-      "Abuse of the purchasing process or fraudulent chargebacks will result in immediate and permanent suspension.",
-      "For technical issues, contact support before initiating a chargeback.",
+      "Wails is currently provided free of charge. Licenses are issued through our Discord.",
+      "There is no claim to a license, to a particular feature, or to continued availability of the service.",
+      "We may change, limit, or end the service, or start charging for it, at any time. A license we already issued is not affected retroactively without notice in advance.",
     ],
   },
   {
     title: "4. Licenses",
     items: [
       "Each license is bound to one FiveM server and may not be transferred.",
-      "Monthly and quarterly licenses expire at the end of their respective terms.",
-      "Lifetime licenses remain valid indefinitely unless these terms are violated.",
-      "Wails reserves the right to suspend licenses for violations without a refund.",
+      "A license can have a limited term and expires at the end of it.",
+      "Wails reserves the right to suspend licenses for violations.",
     ],
   },
   {
     title: "5. Disclaimer",
     items: [
       "Wails Anticheat cannot guarantee complete protection against every cheating method.",
-      "Wails is not liable for damages arising from the use or non-use of the software.",
-      "The operator is responsible for configuring and running the anticheat correctly.",
+      "The software is provided as is, without warranty. Detections can be wrong, and a player may be banned by mistake.",
+      "Wails is not liable for damages arising from the use or non-use of the software, except for intent and gross negligence and where the law does not allow an exclusion.",
+      "The operator is responsible for configuring and running the anticheat correctly, and for reviewing bans on their server.",
     ],
   },
   {
-    title: "6. Changes",
+    title: "6. Data protection",
+    items: [
+      "The server operator decides which players are protected and is responsible for informing them. Wails processes player data on the operator's behalf. Details are in the Privacy Policy.",
+    ],
+  },
+  {
+    title: "7. Changes",
     items: [
       "Wails reserves the right to change these Terms of Service at any time without prior notice.",
       "Continued use after a change constitutes acceptance of the updated terms.",
     ],
   },
   {
-    title: "7. Enforcement and consequences",
+    title: "8. Enforcement and consequences",
     items: [
-      "Violations of these Terms of Service may, at our sole discretion and without prior notice or refund, result in the following actions:",
+      "Violations of these Terms of Service may, at our sole discretion and without prior notice, result in the following actions:",
       "Temporary or permanent suspension of your user account.",
       "Immediate blacklisting and permanent deactivation of your license key.",
       "Removal of the license from our systems without recovery.",

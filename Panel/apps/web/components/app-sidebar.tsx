@@ -47,7 +47,7 @@ const mainNav = [
   { title: "Redeem", url: "/dashboard/redeem", icon: Gift },
   { title: "Download", url: "/dashboard/download", icon: Download },
   { title: "Models", url: "/dashboard/models", icon: Drama },
-  { title: "Shop", url: "/dashboard/shop", icon: ShoppingCart },
+  { title: "Get a license", url: "/dashboard/shop", icon: ShoppingCart },
   { title: "ToS", url: "/dashboard/tos", icon: ScrollText },
 ];
 

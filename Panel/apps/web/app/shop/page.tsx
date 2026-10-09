@@ -6,8 +6,8 @@ import { SiteFooter } from "@/components/site-footer";
 import { SitePageHeader } from "@/components/site-page-header";
 
 export const metadata: Metadata = {
-  title: "Pricing | Wails Anticheat",
-  description: "Every Wails plan includes every detection. Pick 1 month, 3 months or lifetime.",
+  title: "Get access | Wails Anticheat",
+  description: "Licenses can't be bought right now. Join the Discord to get one.",
 };
 
 export default function PublicShopPage() {
@@ -16,10 +16,10 @@ export default function PublicShopPage() {
       <PublicNav />
       <main className="flex-1">
         <SitePageHeader
-          kicker="pricing"
+          kicker="access"
           title="Every detection."
-          accent="Every plan."
-          description="No “premium detections”. You just pick how long you want your server protected."
+          accent="Every server."
+          description="No “premium detections”. Everything is included."
         />
         <section className="mx-auto max-w-6xl px-4 pb-24 pt-4 md:px-6">
           <PlanGrid />

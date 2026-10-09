@@ -3754,10 +3754,21 @@ wird und nie die aufrufende Resource.
   bearbeitet; laengere Antworten werden begrenzt auf mehrere Discord-Nachrichten aufgeteilt statt
   nach 1900 Zeichen mitten im Satz abgeschnitten.
 - **`src/support-knowledge.js` enthaelt nie Detection-/Schutz-Interna** (Funktionsweise, Schwellen,
-  Transport, Selbstschutz): nur Preise, Links, Setup und Faehigkeiten auf Kategorie-Ebene. Das Modell
-  soll Nachfragen dazu ablehnen; `test/support-knowledge.test.js` prueft die Preise gegen
-  `Panel/apps/server/src/lib/plans.ts` und sucht Interna-Begriffe. Preisaenderung im Panel heisst
-  Anpassung dort.
+  Transport, Selbstschutz): nur Links, Setup und Faehigkeiten auf Kategorie-Ebene. Das Modell soll
+  Nachfragen dazu ablehnen; `test/support-knowledge.test.js` sucht Interna-Begriffe und prueft, dass
+  keine Preise genannt werden.
+- **Lizenzen sind nicht kaeuflich (Owner-Entscheidung 2026-10-09, nach Rueckfrage; nur Frontend,
+  nicht ausgerollt).** Bisher hat niemand gezahlt. `/shop` und `/dashboard/shop` zeigen nur noch
+  „not for sale right now“ mit Discord-Link, Preise/Zahlarten sind aus Landingpage, Footer, Nav, Ticker
+  und Bot-Wissen entfernt. **Nur ausgeblendet:** `plans.ts`, `payments.ts` (Heleket) und
+  `checkout-dialog.tsx` bleiben im Code; der Checkout-Endpunkt ist serverseitig weiter erreichbar und
+  liefert nur `payments_not_configured`, solange `HELEKET_*` leer ist. Wieder verkaufen heisst
+  `plan-grid.tsx`, `dashboard/shop/page.tsx`, ToS Abschnitt 3 und `support-knowledge.js` zurueckbauen.
+  Neue Seite `/privacy` (`lib/privacy-content.ts`), Footer-Link, ToS ohne Kauf-/Refund-Klauseln.
+  **Bewusst kein Impressum (Owner-Entscheidung 2026-10-09)**; `/privacy` nennt deshalb nur den
+  Discord-Ticketweg als Kontakt. Ob das fuer Art. 13 DSGVO und § 5 DDG reicht, ist offen und nicht
+  geprueft. Die Datenschutzseite stuetzt sich auf `docs/datenschutz-bestandsaufnahme.md`; Hoster und
+  Cloudflare-Rolle sind dort als ungeklaert vermerkt und stehen auch auf der Seite nur allgemein.
 - **Gratis-Testphase (Stand 2026-10-03, Owner-Entscheidung).** `/trialsetup` postet einen Button;
   ein Klick holt über `POST /internal/trial-keys` (`apps/server/src/routes/trial-keys.ts`) einen
   TRIAL-Redemption-Code. Auth ist ein eigenes Shared-Secret `TRIAL_KEY_BOT_SECRET` (Panel und Bot),

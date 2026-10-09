@@ -62,7 +62,7 @@ export function CommandPalette() {
             <Gift /> Redeem key
           </CommandItem>
           <CommandItem onSelect={() => go("/dashboard/shop")}>
-            <ShoppingCart /> Shop
+            <ShoppingCart /> Get a license
           </CommandItem>
         </CommandGroup>
         <CommandSeparator />

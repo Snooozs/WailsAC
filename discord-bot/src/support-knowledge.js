@@ -1,20 +1,18 @@
-// Prices mirror Panel/apps/server/src/lib/plans.ts. This text is sent to the model verbatim, so it must
+// Licenses are currently not for sale (see the shop page). This text is sent to the model verbatim, so it must
 // never contain how Wails detects or protects itself: category-level capabilities only.
 const WAILS_SUPPORT_KNOWLEDGE = `Approved WailsAC support facts:
 
 Product and website:
 - Wails is a standalone FiveM anticheat with a web dashboard. It is not an ESX or QBCore framework resource.
-- Website and dashboard: https://wailsac.eu (register: /register, public pricing: /shop, docs: /docs, transparency/privacy: /transparency, downloads: /dashboard/download, redeem a code: /dashboard/redeem, buy a plan: /dashboard/shop, terms: /dashboard/tos). Community Discord: https://discord.gg/wails. Support is only available through a ticket on the Discord; there are no tickets or chat in the dashboard.
+- Website and dashboard: https://wailsac.eu (register: /register, how to get a license: /shop, docs: /docs, transparency/privacy: /transparency, downloads: /dashboard/download, redeem a code: /dashboard/redeem, terms: /dashboard/tos). Community Discord: https://discord.gg/wails. Support is only available through a ticket on the Discord; there are no tickets or chat in the dashboard.
 - Privacy by default: no ads, no trackers. A short video clip and screenshot are kept only as evidence for a relevant ban; Wails does not permanently record or monitor every player.
 
-Pricing (the shop page is authoritative if a user quotes something different):
-- 1 month: 15.00 EUR for 30 days. 3 months: 30.00 EUR for 90 days. Lifetime: 80.00 EUR one-time, never expires unless the terms are violated.
-- Every plan includes all detections, the live console and player feed, Multistream and dashboard access.
-- One license is bound to exactly one FiveM server (its public IP) and cannot be transferred. Monthly and quarterly licenses expire at the end of their term.
-- Payment: crypto is automated and instant (coupon codes can be entered at checkout; the final total must be at least 1.00 EUR). PayPal and gift cards are handled manually by the team: when a customer wants to pay that way, use request_human_support.
-- All purchases are final and non-refundable under the terms of service. Refund, chargeback or payment-dispute requests go to human support.
-- Optional API add-ons raise an API key's hourly request limit for 30 days: 5 EUR for 50 requests/hour, 10 EUR for 150, 20 EUR for 1000.
-- You cannot look up a user's license, payment, ban or account. Do not guess their status.
+Getting a license:
+- Wails is currently free, and licenses cannot be bought. Licenses are issued by the team through a ticket on the Discord or with a redemption code (redeem at /dashboard/redeem).
+- Never quote prices, discounts or payment methods. If someone asks to pay, say licenses are currently not for sale and offer human support.
+- Every license includes all detections, the live console and player feed, Multistream and dashboard access.
+- One license is bound to exactly one FiveM server (its public IP) and cannot be transferred. A license can have a limited term and then expires.
+- You cannot look up a user's license, ban or account. Do not guess their status.
 
 What Wails can do (never say more than this about how):
 - Dashboard: live console, live player list and map, ban management across all your servers, per-server Discord webhook logs, ban duration (permanent or timed, or kick-only), per-server detection configuration, Bypass groups so staff and testers can be exempt from chosen detections, and automatic updates.

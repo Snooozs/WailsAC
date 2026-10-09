@@ -104,8 +104,8 @@ const FAQ = [
     a: "One license per server, because it's tied to your server IP. All your servers show up in the same panel.",
   },
   {
-    q: "How do I pay?",
-    a: "Crypto works instantly in the shop. Rather pay with PayPal, Paysafecard or a gift card? Open a ticket on Discord and we'll sort it. Heads up: all sales are final, so ask first if you're unsure.",
+    q: "How do I get a license?",
+    a: "Licenses can't be bought right now. Join our Discord and open a ticket, we'll sort you out there.",
   },
 ];
 
@@ -194,7 +194,7 @@ export default function LandingPage() {
                 </Button>
               </div>
               <ul className="mt-9 flex flex-wrap gap-x-6 gap-y-2 font-mono text-xs font-bold text-zinc-400">
-                {["from €15 / month", "every detection included", "no framework drama"].map((chip) => (
+                {["every detection included", "live console + multistream", "no framework drama"].map((chip) => (
                   <li key={chip} className="flex items-center gap-2 before:size-1.5 before:bg-primary before:content-['']">
                     {chip}
                   </li>
@@ -434,9 +434,9 @@ export default function LandingPage() {
         {/* Pricing */}
         <section id="pricing" className="scroll-mt-20 pb-20 md:pb-24">
           <div className="mx-auto max-w-6xl px-4 md:px-6">
-            <Kicker>pricing</Kicker>
-            <SectionTitle accent="Every plan.">Every detection.</SectionTitle>
-            <p className="mt-4 text-lg text-zinc-400">No “premium detections”. You just pick how long.</p>
+            <Kicker>access</Kicker>
+            <SectionTitle accent="Every server.">Every detection.</SectionTitle>
+            <p className="mt-4 text-lg text-zinc-400">No “premium detections”. Everything is included.</p>
             <PlanGrid />
           </div>
         </section>
@@ -492,7 +492,7 @@ export default function LandingPage() {
                 nativeButton={false}
                 render={<Link href="/shop" />}
               >
-                See prices
+                How to get it
               </Button>
             </div>
           </div>

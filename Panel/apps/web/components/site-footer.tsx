@@ -5,9 +5,10 @@ import { DISCORD_URL, TIKTOK_URL } from "@/lib/site-links";
 
 const LINKS = [
   { href: "/docs", label: "Docs" },
-  { href: "/shop", label: "Pricing" },
+  { href: "/shop", label: "Get access" },
   { href: "/transparency", label: "Transparency" },
   { href: "/tos", label: "Terms" },
+  { href: "/privacy", label: "Privacy" },
 ];
 
 export function SiteFooter() {
