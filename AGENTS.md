@@ -1535,7 +1535,18 @@ deployed/getestet.
   der vier Kamera-Konstruktoren ihrer aufrufenden Resource und ihrem Typ/Hash zu. Nur der aktuell
   rendernde, noch existierende Handle einer laufenden integrierten Resource darf bei einem
   passenden Policy-Eintrag alle Freecam-Zweige ausnehmen. Zerstören/Resource-Stop entfernt die
-  Zuordnung; Wechsel der Kamera oder Entfernen des Eintrags beendet die Ausnahme. Es entsteht
+  Zuordnung; Wechsel der Kamera oder Entfernen des Eintrags beendet die Ausnahme.
+  **Installer-Zuordnung allein nimmt den Flag `freecam-rendering-camera` aus (2026-10-09, Owner-Freigabe
+  nach Regel Nr. 2, Livefehlban „Unexpected rendering camera remained active without a resource camera
+  grant" durch eine Death-Screen-Freecam, die sich > 25 m vom Ped entfernt; nie auf einem FXServer
+  gelaufen).** Eine Kamera, die der Installer einer laufenden, integrierten Resource zugeordnet hat und die
+  gerade rendert (`Trusted.IsInstalledRenderingCamera`), wird in diesem Zweig nicht beurteilt, genau wie
+  schon in `freecam-input`/`freecam-look-away`; ein `FreeCamWhitelist`-Eintrag ist dafür nicht mehr nötig
+  (er bleibt für die übrigen Zweige wirksam). Resource-Stopp oder zerstörtes Handle widerrufen die
+  Ausnahme, nicht zugeordnete (injizierte) Kameras bleiben bannbar, die übrigen Zweige und das
+  Join-Fenster sind unverändert. Restwert: Code, der in einer integrierten Resource läuft, kann so eine
+  weit entfernte Kamera öffnen (wie schon bei den anderen Kamera-Zweigen). Test:
+  `test-camera-settings.mjs`. Es entsteht
   kein allgemeiner Camera-Grant und keine Ausnahme für andere Detections oder Selbstschutz.
   Dies ist eine ausdrückliche lokale Opt-in-Vertrauensausnahme, kein serverautoritativ bewiesener
   Kamera-Ursprung: Code innerhalb einer freigegebenen Resource kann die Zuordnung deklarieren.

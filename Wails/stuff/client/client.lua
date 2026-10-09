@@ -8763,17 +8763,30 @@ Trusted.TrackInstalledCamera = function(resource, nativeName, detail)
     cameras[handle] = { resource = resource, cameraType = cameraType }
 end
 
-Trusted.IsWhitelistedFreeCamera = function(handle)
+-- The attribution record of a camera the installer assigned to a running integrated resource that
+-- is rendering right now; nil for anything else. A stopped resource or a destroyed handle drops
+-- the record, so a reused handle number never inherits it.
+Trusted.GetInstalledRenderingCamera = function(handle)
     local camera = trustedSessionState.installedCameras[handle]
-    if not camera then return false end
+    if not camera then return nil end
     local renderingOk, rendering = Trusted.pcall(privatePinnedNative('GetRenderingCam'))
-    if not renderingOk or rendering ~= handle then return false end
+    if not renderingOk or rendering ~= handle then return nil end
     local stateOk, resourceState = Trusted.pcall(protectedDynamicFunctions.GetResourceState, camera.resource)
     local existsOk, exists = Trusted.pcall(privatePinnedNative('DoesCamExist'), handle)
     if not stateOk or resourceState ~= 'started' or not existsOk or exists ~= true and exists ~= 1 then
         trustedSessionState.installedCameras[handle] = nil
-        return false
+        return nil
     end
+    return camera
+end
+
+Trusted.IsInstalledRenderingCamera = function(handle)
+    return Trusted.GetInstalledRenderingCamera(handle) ~= nil
+end
+
+Trusted.IsWhitelistedFreeCamera = function(handle)
+    local camera = Trusted.GetInstalledRenderingCamera(handle)
+    if not camera then return false end
     local policy = trustedSessionState.legacyDetectionPolicy
     if trustedSessionState.cameraWhitelistPolicy ~= policy then
         local allowed = {}
@@ -16765,6 +16778,14 @@ end)
                             resetStrike('freecam-occluded')
                             resetStrike('freecam-distance-fov')
                         end
+                        -- Owner decision 2026-10-09 (Rule 2 confirmed): a camera the installer attributed to a
+                        -- running integrated resource is that resource's own camera (death-screen freecam,
+                        -- shops), same as in the movement-key/look-away signatures; the rendering-camera flag
+                        -- below no longer needs a FreeCamWhitelist entry for it. Only this flag: the other
+                        -- branches are unchanged. Unattributed (injected) cameras stay judged.
+                        local installerCamera = not whitelistedCamera and renderingCam ~= -1
+                            and Trusted.IsInstalledRenderingCamera(renderingCam)
+                        if installerCamera then resetStrike('freecam-rendering-camera') end
                         local common = not whitelistedCamera and not hasGrant('camera') and not dead
                             and not transitionSettling
                             and not native('NetworkIsInSpectatorMode', true)
@@ -16790,6 +16811,7 @@ end)
                         -- join flow stay active for a while after admission. For 30s after admission, and before it,
                         -- this one flag is not evaluated. Every other freecam branch stays live.
                         elseif common and renderingCam ~= -1
+                            and not installerCamera
                             and not distanceIsLegit
                             and not native('IsCinematicCamRendering', true)
                             and not native('IsCinematicIdleCamRendering', true)

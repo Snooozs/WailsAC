@@ -67,6 +67,8 @@ for (const validate of [isLegacyDetectionPolicy, validators.validLegacyDetection
 }
 
 const source = `
+LPH_NO_VIRTUALIZE = function(fn) return fn end
+LPH_JIT_MAX = function(fn) return fn end
 do
   local handle, observations = 0, {}
   local function observe(action, name, target, detail)
@@ -133,6 +135,10 @@ Trusted.registerInstalledActionExport = function(name, callback) assert(name=='O
 Trusted.installedActionNativeCategories = {CreateCam='camera', CreateCamera='camera', CreateCamWithParams='camera', CreateCameraWithParams='camera', DestroyCam='camera', DestroyAllCams='camera', RenderScriptCams='camera'}
 Trusted.allowedActionGrants = {camera=true}
 Trusted.installedIntentNativeKinds, Trusted.InstalledPersistentObservationNatives = {}, {}
+Trusted.OutfitObservationNatives = {}
+Trusted.ProvenanceCheckedObservationNatives = {CreateCam=true, CreateCamera=true, CreateCamWithParams=true, CreateCameraWithParams=true, DestroyCam=true, DestroyAllCams=true, RenderScriptCams=true}
+Trusted.InstalledProtectionStates = {}
+Trusted.ServerConsumedObservationNatives = {}
 ${extract(client, "    Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction'", "\nend\n\n-- \u0060GetResourceState")}
 local function configure(list) trustedSessionState.legacyDetectionPolicy = {FreeCamWhitelist=list} end
 local function created(handle, cameraType) return observe('CreateCam', {handle=handle, cameraType=cameraType, resource='shop'}) end
@@ -168,6 +174,10 @@ local function native() return false end
 local function hasGrant() return false end
 local function resetStrike() resets=resets+1 end
 local function report(kind) assert(kind=='AntiFreeCam'); reports=reports+1 end
+local dead, transitionSettling, distanceIsLegit, freecamNow = false, false, true, 100000
+local confirms = {}
+local function confirm(kind, key) assert(kind=='AntiFreeCam'); confirms[#confirms+1]=key end
+trustedSessionState.sessionAdmittedAt = 1
 local function sample()
 ${extract(client, "                        local whitelistedCamera =", "\n                    elseif not enabled('AntiFreeCam')")}
 end
@@ -175,6 +185,24 @@ sample(); assert(reports==0 and resets==4 and state.freecamLastRotation==nil)
 configure({}); sample(); assert(reports==1, 'removing the whitelist restores the real Freecam branch')
 configure({'shop:default_scripted_camera'}); renderingCam=11; activeCamera=11; sample()
 assert(reports==2, 'an active camera from another resource must still be checked')
+-- Rendering-camera flag: a camera the installer attributed to a running integrated resource is that
+-- resource's own camera and needs no FreeCamWhitelist entry (owner decision 2026-10-09). Anything
+-- the installer did not attribute stays judged. Phaze branch is kept out of the way (screen 1,1).
+screenX, screenY = 1, 1; distanceIsLegit = false; configure({})
+renderingCam = 10; activeCamera = 10; Trusted.TrackInstalledCamera('shop','DestroyAllCams')
+assert(created(10, 'DEFAULT_SCRIPTED_CAMERA'))
+assert(Trusted.IsInstalledRenderingCamera(10) and not Trusted.IsWhitelistedFreeCamera(10))
+confirms = {}; sample()
+assert(#confirms == 0, 'an installer-attributed far camera must not trip the rendering-camera flag')
+resourceStates.shop = 'stopped'; confirms = {}; sample()
+assert(#confirms == 1 and confirms[1] == 'freecam-rendering-camera', 'a stopped resource revokes the exemption')
+resourceStates.shop = 'started'
+renderingCam = 55; activeCamera = 55; confirms = {}; sample()
+assert(#confirms == 1 and confirms[1] == 'freecam-rendering-camera', 'an unattributed camera is still judged')
+invokingResource = 'shop'; renderingCam = 10; activeCamera = 10
+trustedSessionState.sessionAdmittedAt = 0; created(10, 'DEFAULT_SCRIPTED_CAMERA'); confirms = {}; sample()
+assert(#confirms == 0, 'join window unchanged')
+trustedSessionState.sessionAdmittedAt = 1
 Trusted.TrackInstalledCamera('shop','DestroyAllCams')
 assert(not Trusted.IsWhitelistedFreeCamera(10))
 local secureControlHandlers, nui = {}, {}
