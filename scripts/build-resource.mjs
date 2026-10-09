@@ -25,7 +25,11 @@
 //     Wails/stuff/clientloader/clientloader.lua -> Luraph, MANUAL step. The user has no Luraph API
 //       key and runs these four files through Luraph's web UI by hand before a real deploy. This
 //       script copies them verbatim into dist/ and prints/writes a checklist for that manual step;
-//       it does not attempt to call Luraph. clientloader.lua was exempted 2026-07 (a per-target
+//       it does not attempt to call Luraph. Since 2026-10-09 (Owner: Luraph v15 is the main line) the
+//       prod build also writes the upload-ready v15 inputs to dist/luraph-v15/ automatically
+//       (scripts/luraph-v15-convert.mjs for the three macro files, clientloader.lua verbatim);
+//       dist/Wails keeps the v14-syntax originals so a forgotten replacement is still caught by
+//       the release obfuscation check. clientloader.lua was exempted 2026-07 (a per-target
 //       Luraph VM stalled the auto clientloader's first broker request, "Awaiting scripts") - it
 //       now carries its own bounded readiness check instead (AGENTS.md, "Resource interlock") and
 //       is obfuscated like the rest (Owner correction, 2026-09-26).
@@ -36,6 +40,7 @@
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
+import { execFileSync } from "node:child_process";
 import { builtinModules } from "node:module";
 import { build as esbuild } from "esbuild";
 import JsConfuser from "js-confuser";
@@ -46,6 +51,7 @@ const REPO_ROOT = path.resolve(__dirname, "..");
 
 const SRC_DIR = path.join(REPO_ROOT, "Wails");
 const OUT_DIR = path.join(REPO_ROOT, "dist", "Wails");
+const V15_DIR = path.join(REPO_ROOT, "dist", "luraph-v15");
 const WS_PACKAGE_DIR = path.join(REPO_ROOT, "node_modules", "ws");
 
 const SERVER_JS_RELS = [
@@ -291,22 +297,28 @@ service (no local API key configured for this build), so obfuscating them is a m
   [ ] stuff/shared/shared.lua
   [ ] stuff/clientloader/clientloader.lua
 
+Luraph v15 inputs were generated automatically by this build:
+
+  dist/luraph-v15/client.lua
+  dist/luraph-v15/server.lua
+  dist/luraph-v15/shared.lua
+  dist/luraph-v15/clientloader.lua
+
 Steps:
-  1. Upload each file above to Luraph's web UI (https://luraph.com) individually.
-  2. Obfuscation Node: v14. Target Version: FiveM. These sources use the v14 macro syntax
-     (LPH_NO_VIRTUALIZE / LPH_JIT_MAX) and will NOT compile on v15, which replaced both with the
-     LPH_ATTRIBUTES attribute form. v14 is the measured choice: the same chunks peaked at 0.64ms
-     under v14 against 2.8ms under v15.
-     Turn Disable Line Information ON - it strips line data the client never needs and shrinks the
-     output.
-     Leave these OFF, each for a concrete reason:
-       - Static Environment: the client rewrites globals and restores its own _ENV on purpose.
+  1. Upload each file from dist/luraph-v15/ (NOT the dist/Wails copies - those are v14 macro syntax
+     and do not compile on v15) to Luraph's web UI (https://luraph.com) individually.
+  2. Obfuscation Node: v15.1. Target Version: FiveM. The converter already rewrote the macros:
+     LPH_NO_VIRTUALIZE -> VM(NONE), LPH_JIT_MAX/LPH_JIT -> PRESET(FAST), and put
+     ERROR_HANDLING(false) at the top of each file, so Disable Line Information is not needed.
+     Leave these OFF unless you have a concrete reason:
        - VM Compression: needs load/loadstring at runtime, which the bootstrap denies.
        - Use Debug Library: the public debug table is replaced by deny wrappers, so a VM that
          reaches for debug at runtime collides with the resource's own protection.
-       - Intense VM Structure: pure runtime cost, and throughput was never the constraint.
+       - Intense VM Structure: pure runtime cost.
+     v15 forces Static Environment; if a smoke test shows _G/_ENV rewrites misbehaving, that is
+     the first suspect (AGENTS.md, "Arbeiten an client.lua", Falle 3).
      Verify the obfuscated output still loads under FXServer's fx_version 'cerulean' runtime
-     before shipping — sanity-check in a local test server first.
+     before shipping - sanity-check in a local test server first.
   3. Download the obfuscated output for each file and REPLACE the corresponding verbatim file
      in this dist/Wails/ folder (same relative path, same filename):
        dist/Wails/stuff/client/client.lua
@@ -374,6 +386,18 @@ async function main() {
     fs.writeFileSync(targetPath, result.code, "utf8");
   }
 
+  // Luraph v15 is the main line (Owner, 2026-10-09): write the upload-ready inputs next to dist/Wails.
+  // The converter reads the repo sources, which are byte-identical to the verbatim copies above, and
+  // verifies each output (compiles, no v14 macro left, token counts). A failure aborts the build.
+  fs.rmSync(V15_DIR, { recursive: true, force: true });
+  execFileSync(process.execPath, [path.join(__dirname, "luraph-v15-convert.mjs"), "--out", V15_DIR], {
+    stdio: "inherit",
+  });
+  fs.copyFileSync(
+    path.join(OUT_DIR, "stuff", "clientloader", "clientloader.lua"),
+    path.join(V15_DIR, "clientloader.lua"),
+  );
+
   fs.writeFileSync(path.join(OUT_DIR, "OBFUSCATION-TODO.txt"), OBFUSCATION_TODO_TEXT, "utf8");
 
   console.log("=".repeat(70));
@@ -389,11 +413,12 @@ async function main() {
   console.log("!".repeat(70));
   console.log("MANUAL STEP REQUIRED — LURAPH OBFUSCATION (Lua)");
   console.log("!".repeat(70));
-  console.log("The following files are still VERBATIM source and must be run through");
-  console.log("Luraph's web UI by hand, then the output must replace these files in dist/:");
+  console.log("The following files in dist/Wails are still VERBATIM source (v14 macro syntax).");
+  console.log("Upload the matching Luraph v15 inputs from dist/luraph-v15/ (generated just now) to");
+  console.log("Luraph's web UI (Node v15.1, FiveM), then replace these files in dist/Wails:");
   console.log("");
   for (const rel of LURAPH_FILES_REL) {
-    console.log(`  [ ] ${path.join("dist", "Wails", rel)}`);
+    console.log(`  [ ] ${path.join("dist", "Wails", rel)}  <-  ${path.join("dist", "luraph-v15", path.basename(rel))}`);
   }
   console.log("");
   console.log(`See ${path.join("dist", "Wails", "OBFUSCATION-TODO.txt")} for the full checklist.`);
