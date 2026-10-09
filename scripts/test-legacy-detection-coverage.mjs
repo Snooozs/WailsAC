@@ -1012,7 +1012,11 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   // The canary lives in the existing legacyMain worker: a new gameplay worker would hold every
   // admission pulse behind its own cycle.
   const legacyMainStart = client.lastIndexOf("threadRuntime.create(function()", client.indexOf("if enabled('AntiEventBlock') then"));
-  assert.ok(client.slice(legacyMainStart, legacyMainStart + 600).includes("waitForGameplayDetection('legacyMain'"), "the canary must run inside legacyMain");
+  // The worker declares its weapon prefetch helper before the loop, so the first wait is not within a few
+  // hundred characters any more; what matters is that it is this thread's own first wait.
+  const legacyMainWait = client.indexOf("waitForGameplayDetection('legacyMain'", legacyMainStart);
+  assert.ok(legacyMainWait > legacyMainStart && legacyMainWait - legacyMainStart < 6000, "the canary must run inside legacyMain");
+  assert.ok(!client.slice(legacyMainStart + 1, legacyMainWait).includes("threadRuntime.create("), "legacyMain's first wait belongs to the thread that holds the canary");
 }
 // AntiNativeHookSpoof: invariants a hook below Lua breaks (hexmenu installs both at load). Client:
 // three contradicting samples in a row, any other sample (including a failed read) clears the
@@ -1024,7 +1028,9 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   assert.match(body, /native\('HasPedGotWeapon', nil, ped, -1569615261, false\)\s*if hasUnarmed == false or hasUnarmed == 0 then\s*confirm\(\s*'AntiNativeHookSpoof', 'unarmed-hook', 3, 10000,[\s\S]{0,200}\)\s*else\s*resetStrike\('unarmed-hook'\)/);
   assert.match(body, /else\s*resetStrike\('speed-hook'\)\s*resetStrike\('unarmed-hook'\)\s*end/);
   const legacyMainStart = client.lastIndexOf("threadRuntime.create(function()", client.indexOf("if enabled('AntiNativeHookSpoof') and not dead then"));
-  assert.ok(client.slice(legacyMainStart, legacyMainStart + 600).includes("waitForGameplayDetection('legacyMain'"), "the hook probe must run inside legacyMain");
+  const legacyMainProbeWait = client.indexOf("waitForGameplayDetection('legacyMain'", legacyMainStart);
+  assert.ok(legacyMainProbeWait > legacyMainStart && legacyMainProbeWait - legacyMainStart < 6000, "the hook probe must run inside legacyMain");
+  assert.ok(!client.slice(legacyMainStart + 1, legacyMainProbeWait).includes("threadRuntime.create("), "legacyMain's first wait belongs to the thread that holds the hook probe");
   assert.match(server, /or activeFor\(src, 'AntiReplicatedFastRun', now\)\s*or activeFor\(src, 'AntiNativeHookSpoof', now\)\)/);
   assert.match(server, /local pedZero = liveFresh and live\.speed == 0\s*and current\.status == 'ON_FOOT'/);
   assert.match(server, /observeTelemetryDivergence\(\s*src, 'hookedSpeed', pedZero or vehicleZero, now, limits\.spanMs\s*\)/);

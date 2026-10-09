@@ -22,7 +22,7 @@ assert.equal(blacklist.trim(), `if holding and weapon ~= 0 and weapon ~= -156961
                         if enabled('WeaponBlacklist') and blacklistedWeapon then
                             report('WeaponBlacklist', 'Blacklisted weapon equipped: ' .. blacklistedWeapon)
                         end`);
-const suffix = extract("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then", "\n\n    -- Adaptive poll rate.", blacklistStart);
+const suffix = extract("                end))\n            if not cycleOk or nextWeaponOwnershipContext == nil then", "\n\n    -- Adaptive poll rate.", blacklistStart);
 
 // Execute the real coroutine fence, detection, dispatcher and five private ledgers. Only the
 // FiveM native boundary and unrelated worker lanes are fixtures, not a replacement detector.

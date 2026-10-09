@@ -8208,6 +8208,12 @@ local function ensureHeartbeatThreadStarted()
     if heartbeatThreadStarted then return end
     heartbeatThreadStarted = true
     threadRuntime.create(function()
+        -- Config witness reuse (Owner-Entscheidung 2026-10-09: the heartbeat may be a little weaker).
+        -- The fingerprint walk is most of a heartbeat's cost. After admission, an unchanged config
+        -- (same tables, same revision) reuses the last value for at most two heartbeats in a row, and
+        -- each heartbeat recomputes with probability 1/3, so a manipulated entry is seen within three
+        -- heartbeats and the recompute point cannot be predicted. Any policy change recomputes at once.
+        local witnessFingerprint, witnessConfig, witnessPolicy, witnessRevision, witnessReuse
         while true do
             -- Trusted.threadPrint('heartbeat') -- DEBUG-THREADPRINT
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat') end -- DEBUG-PROFILERSCOPE
@@ -8233,10 +8239,23 @@ local function ensureHeartbeatThreadStarted()
                 local tamperCount = #latchedTamperFindings
                 local configProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
                 if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:config') end -- DEBUG-PROFILERSCOPE
-                local configFingerprint = detectionConfigFingerprint(
-                    detectionConfig,
-                    trustedSessionState.legacyDetectionPolicy
-                )
+                local configFingerprint
+                local witnessPolicyNow = trustedSessionState.legacyDetectionPolicy
+                if witnessFingerprint ~= nil
+                    and witnessConfig == detectionConfig
+                    and witnessPolicy == witnessPolicyNow
+                    and witnessRevision == detectionConfigRevision
+                    and trustedSessionState.sessionAdmittedAt ~= 0
+                    and witnessReuse < 2
+                    and Trusted.math.random(1, 3) ~= 1
+                then
+                    witnessReuse = witnessReuse + 1
+                    configFingerprint = witnessFingerprint
+                else
+                    configFingerprint = detectionConfigFingerprint(detectionConfig, witnessPolicyNow)
+                    witnessFingerprint, witnessConfig, witnessPolicy = configFingerprint, detectionConfig, witnessPolicyNow
+                    witnessRevision, witnessReuse = detectionConfigRevision, 0
+                end
                 local pulseReaderA = Trusted.rawget(privateInternalApis, 'GameplayThreadPulseReader')
                 local pulseReaderB = Trusted.rawget(
                     trustedDebugReferenceBaseline,
@@ -16298,12 +16317,81 @@ end)
         local weaponOwnershipContext
         local vehicleModificationContext
         local soloSessionContext
+        -- Weapon ownership prefetch (Owner-Freigabe nach Regel Nr. 2, 2026-10-09; nie auf einem FXServer
+        -- gelaufen). The catalog walk in the cycle body below is most of this worker's cost (two native
+        -- pcalls for every entry of a catalog well over a hundred long) and ran in one frame every
+        -- ~1.5s. The reads now happen in slices BEFORE the cycle body, each slice separated by a
+        -- resumeOnly fence crossing issued from this function (the fence binds a resume to the function
+        -- that took the ticket, so it cannot come from the body's pcall), and the walk consumes the
+        -- result. Same natives, same conversion, same order of decisions; the walk reads the natives
+        -- itself whenever there is no usable prefetch - another ped, another catalog, or a slice that
+        -- failed - so a missing prefetch only costs the old single frame.
+        local WEAPON_PREFETCH_SLICE = 40
+        local function weaponPrefetchSlice(job, count, hasFn, clipFn)
+            local catalog, owned, ped, safePcall = job.catalog, job.owned, job.ped, Trusted.pcall
+            local last = Trusted.math.min(job.next + count - 1, #catalog)
+            for index = job.next, last do
+                local hash = catalog[index].hash
+                if hash ~= -1569615261 then
+                    local ok, owns = safePcall(hasFn, ped, hash, false)
+                    owns = ok and (owns == true or owns == 1)
+                    if not owns then
+                        local clipOk, hasClip = safePcall(clipFn, ped, hash)
+                        owns = clipOk and (hasClip == true or hasClip == 1)
+                    end
+                    owned[hash] = owns
+                end
+            end
+            job.next = last + 1
+            return job.next > #catalog
+        end
         while true do
             waitForGameplayDetection('legacyMain', Trusted.math.random(950, 1050))
+            local weaponPrefetch = nil
+            do
+                local prefetchState = suite.states
+                local prefetchCatalog = Trusted.type(prefetchState) == 'table' and prefetchState.weaponCatalog or nil
+                if Trusted.type(prefetchCatalog) == 'table' and #prefetchCatalog > 0
+                    and (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist'))
+                then
+                    local dueAt = prefetchState.weaponInventoryNextCheckAt
+                    -- 50ms ahead: the body decides on its own, slightly later clock reading.
+                    if dueAt == 0 or (native('GetGameTimer', 0) + 50 - dueAt) % 4294967296 < 2147483648 then
+                        local prefetchPed = native('PlayerPedId', 0)
+                        local hasFn = privatePinnedNative('HasPedGotWeapon')
+                        local clipFn = privatePinnedNative('GetAmmoInClip')
+                        if prefetchPed ~= 0 and Trusted.type(hasFn) == 'function'
+                            and Trusted.type(clipFn) == 'function'
+                        then
+                            local job = { ped = prefetchPed, catalog = prefetchCatalog, owned = {}, next = 1 }
+                            while true do
+                                local sliceOk, finished = Trusted.pcall(
+                                    weaponPrefetchSlice, job, WEAPON_PREFETCH_SLICE, hasFn, clipFn
+                                )
+                                if not sliceOk then break end
+                                if finished then
+                                    weaponPrefetch = job
+                                    break
+                                end
+                                waitForGameplayDetection('legacyMain', 0, true)
+                                if native('PlayerPedId', 0) ~= prefetchPed
+                                    or prefetchState.weaponCatalog ~= prefetchCatalog
+                                then
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
             local nextWeaponOwnershipContext
             local nextVehicleModificationContext
             local nextSoloSessionContext
-            local cycleOk, cycleError = Trusted.pcall(function()
+            -- LPH_JIT_MAX on the cycle body (Owner-Entscheidung 2026-10-09, nach der Messung: dieser Body ist
+            -- der größte virtualisierte Posten des Clients). Derselbe Schritt wie bei aimBot und
+            -- executorDetection: der Block bleibt in der VM und lesbar nur dort, nur die zusätzlichen
+            -- Bytecode-Security-Passes entfallen. Sicherheitsstufe bewusst gesenkt für Laufzeit.
+            local cycleOk, cycleError = Trusted.pcall(LPH_JIT_MAX(function()
                     local state = suite.states
                     syncLegacyPolicyRevision()
                     local ped = native('PlayerPedId', 0)
@@ -17276,19 +17364,27 @@ end)
                         local scanInterrupted = false
                         -- The catalog and pcall are read once for the walk, the hash once per entry.
                         local walkCatalog, walkPcall = state.weaponCatalog, Trusted.pcall
+                        -- Reads made in slices before this cycle (see weaponPrefetchSlice) are used only
+                        -- for the same ped and the same catalog table; anything else reads live.
+                        local prefetchedOwned = weaponPrefetch ~= nil and weaponPrefetch.ped == ped
+                            and weaponPrefetch.catalog == walkCatalog and weaponPrefetch.owned or nil
                         for index = 1, #walkCatalog do
                             local candidate = walkCatalog[index]
                             local candidateHash = candidate.hash
                             if candidateHash ~= -1569615261 then
-                                local ownsOk, ownsWeapon = walkPcall(
-                                    hasPedGotWeaponFn, ped, candidateHash, false
-                                )
-                                ownsWeapon = ownsOk and (ownsWeapon == true or ownsWeapon == 1)
-                                if not ownsWeapon then
-                                    local clipOk, hasClip = walkPcall(
-                                        getAmmoInClipFn, ped, candidateHash
+                                local ownsWeapon = prefetchedOwned and prefetchedOwned[candidateHash]
+                                if ownsWeapon == nil then
+                                    local ownsOk
+                                    ownsOk, ownsWeapon = walkPcall(
+                                        hasPedGotWeaponFn, ped, candidateHash, false
                                     )
-                                    ownsWeapon = clipOk and (hasClip == true or hasClip == 1)
+                                    ownsWeapon = ownsOk and (ownsWeapon == true or ownsWeapon == 1)
+                                    if not ownsWeapon then
+                                        local clipOk, hasClip = walkPcall(
+                                            getAmmoInClipFn, ped, candidateHash
+                                        )
+                                        ownsWeapon = clipOk and (hasClip == true or hasClip == 1)
+                                    end
                                 end
                                 if ownsWeapon then
                                     observedWeapons[candidate.normalized] = true
@@ -18770,7 +18866,7 @@ end)
                             )
                         end
                     end
-                end)
+                end))
             if not cycleOk or nextWeaponOwnershipContext == nil then
                 if weaponOwnershipContext ~= nil or nextWeaponOwnershipContext ~= nil then
                     local resetOk, resetError = Trusted.pcall(resetStrike, 'weapon-state-ownership')

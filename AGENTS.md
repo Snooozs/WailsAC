@@ -3830,7 +3830,26 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    auf echten Kunden-Builds jeden Joiner über `library-semantics:debug.getupvalue` gebannt. Jede
    Closure, die sich selbst inspiziert, muss unvirtualisiert bleiben (so gelöst für
    `debugProbe`, die `string.dump`-Test-Closure und `chunkEnvironmentGuard`).
-   **Das Repo steht auf Luraph v14, und das ist eine gemessene Entscheidung (2026-08-30, `e567732`):**
+   **Umstieg auf v15.1 (Owner-Entscheidung 2026-10-09, weil v14 öffentlich entschlüsselt wurde).**
+   `scripts/luraph-v15-convert.mjs` schreibt aus den drei Quellen v15-Kopien nach `dist/luraph-v15`
+   (Quellen bleiben v14-Syntax mit Shim): `LPH_NO_VIRTUALIZE` → `VM(NONE)`, `LPH_JIT_MAX`/`LPH_JIT`
+   standardmäßig → `PRESET(FAST)` (Stand 2026-10-09, Owner-Entscheidung nach dem ersten Lauf mit normalem
+   Preset; `--jit-max default` lässt sie auf Luraphs normalem Preset, Ausgabe dann in `dist/luraph-v15-normal`),
+   `ERROR_HANDLING(false)` am Dateianfang; `clientloader.lua` hat keine Makros. Gemessen im echten
+   FXServer-Lua (`scripts/luraph-bench`, `tune.mjs`): virtualisiert v15 13,6x gegen v14 15,8x;
+   `PRESET(FAST)` 7–9x gegen v14-`JIT_MAX` 5,8x; `VM(NONE)` 1,4x gleich; `VM(NONE)` + alle
+   Transformationen 4,0x, `VM(NONE)` + `EXTRACT` 1,8x; `ONYX` mit FAST 19x, `SECURE` 49x; Init einer
+   Bench-Datei 462 ms gegen 129 ms (v15 lädt etwa 3,6-mal so lang, relevant für `shared.lua` pro
+   Resource). Rauschen ±5 % im Mittel, bis ±30 % pro Zelle. Die v15-Ausgabe läuft **nicht** ausserhalb
+   von FiveM (Endlosschleife). Offen: Verhalten von `_G`/`_ENV`-Änderungen unter dem erzwungenen
+   Static Environment (Smoke-Test), Bundle-Größe gegen 12/18 MiB, Frame-Spitzen im Spiel.
+   **Der Zyklus-Body von `legacyMain` trägt `LPH_JIT_MAX`** (`Trusted.pcall(LPH_JIT_MAX(function() ...`, Owner-
+   Entscheidung 2026-10-09, wie schon `aimBot` und `executorDetection`): der größte virtualisierte Posten des
+   Clients, bleibt in der VM, nur die zusätzlichen Bytecode-Security-Passes entfallen. Sicherheitsstufe
+   bewusst für Laufzeit gesenkt. Yields mitten im Body wurden **nicht** gebaut: das Fence-Crossing muss aus der
+   Funktion kommen, die das Ticket genommen hat (`record.ticketCaller`), und ein rohes `Citizen.Wait` im Body
+   würde die Atomarität aufheben, auf der die Fence-Prüfung am Zyklusanfang beruht.
+   **Bis dahin galt: das Repo steht auf Luraph v14, und das ist eine gemessene Entscheidung (2026-08-30, `e567732`):**
    Syntax sind Makros – `LPH_NO_VIRTUALIZE(function(...) ... end)` und `LPH_JIT_MAX(function(...) ...
    end)`. v15 ersetzt beide durch `function(...) LPH_ATTRIBUTES(VM(NONE)) ... end` bzw. `PRESET(FAST)`;
    die Nodes sind wechselseitig inkompatibel (v15 bricht mit `Unknown macro` ab, v14 kennt die
@@ -3887,9 +3906,14 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      32×/s auf einem 64-Slot-Server). Der Cache hängt an **beiden Tabellen-Identitäten und der
      Revision** — die Revision allein reicht nicht: `applyPolicySnapshot` ersetzt beide Tabellen, kehrt
      bei `broadcast == false` aber vor dem Hochzählen von `detectionConfigRevision` zurück; ein reiner
-     Revisions-Key würde jeden Client mit „fingerprint mismatched" trennen. Der **Client darf nicht
-     cachen**: dort **ist** der Fingerprint der Witness, ein Cache ließe eine manipulierte Tabelle den
-     ehrlichen Wert melden.
+     Revisions-Key würde jeden Client mit „fingerprint mismatched" trennen. Der **Client cacht nur
+     begrenzt** (Owner-Entscheidung 2026-10-09: der Heartbeat darf etwas schwächer sein): nach der
+     Zulassung darf der Heartbeat-Thread den letzten Fingerprint höchstens zwei Heartbeats hintereinander
+     wiederverwenden, nur bei gleichen Tabellen und gleicher Revision, und jeder Heartbeat rechnet mit
+     Wahrscheinlichkeit 1/3 neu (nicht vorhersagbar). Eine manipulierte Tabelle fällt damit nach höchstens
+     drei Heartbeats (~15 s) statt nach einem auf; gemessen sinkt der unvirtualisierte Heartbeat-Anteil im
+     Mittel um etwa 40 %, die Spitze eines Neuberechnens bleibt. Die Guards stehen in
+     `test-wails-security.mjs`.
    - **Detection-Bodies bleiben voll virtualisiert und ohne JIT** — sie sind das, was ein Angreifer am
      ehesten lesen will. Ausnahme: `executorDetection` und `aimBot` tragen `LPH_JIT_MAX`; das
      Verhältnis JIT_MAX zu voller Virtualisierung wurde in diesem Repo **nie gemessen** (gemessen ist nur
@@ -4168,6 +4192,24 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Batches unsichtbar machen. `scripts/test-gameplay-sample-batching.mjs` pinnt beides und das
    Budget gegen das 30s-Stall-Fenster des Servers. Gemessen −20 % virtualisierte Instruktionen im
    Idle-Profil. Wer einen weiteren schnellen Worker baut, bündelt genauso.
+
+   **`legacyMain` liest den Waffenkatalog in Scheiben vor (Stand 2026-10-09, Owner-Freigabe nach Regel Nr. 2;
+   nie auf einem FXServer gelaufen).** Der Katalog-Durchlauf (zwei Native-Reads pro Eintrag eines Katalogs
+   von weit über hundert, alle ~1,5 s) war der größte Einzelposten des Workers und lief in einem Frame. Der
+   Thread liest die Besitz-Antworten jetzt VOR dem Zyklus-Body in Scheiben zu je 40 Einträgen
+   (`WEAPON_PREFETCH_SLICE`, `weaponPrefetchSlice`), jeweils getrennt durch ein `resumeOnly`-Fence-Crossing, und der
+   Durchlauf im Body verbraucht das Ergebnis. Das Crossing muss aus der Thread-Funktion selbst kommen (der
+   Fence bindet ein Resume an die Funktion, die das Ticket genommen hat, also nicht aus dem pcall des
+   Bodys); der Prefetch-Block enthält deshalb bewusst keine Closure. Gelesen wird nur, wenn der Katalog
+   schon existiert (die erste Runde baut und liest live), eine Waffen-Detection an ist und der Durchlauf
+   in den nächsten 50 ms fällig ist. Nach jedem Yield wird das Ped und die Katalog-Tabelle neu geprüft; bei
+   Abweichung wird der Prefetch verworfen. Der Body benutzt ihn nur für dasselbe Ped und dieselbe Tabelle,
+   fehlende Einträge liest er live — ein fehlender Prefetch kostet also nur den alten Ein-Frame-Burst.
+   Gemessen (Bench, Idle-Profil): der größte `legacyMain`-Frame fällt von ~47.700 auf ~31.000 Instruktionen
+   inklusive emulierter Natives. Die Wartezeit eines Zyklus wächst bei einem Prefetch um die Scheiben-Frames
+   (drei bis fünf), die Sample-Abstände der übrigen Lanes ändern sich nicht. Die hohe `noClipLegacy`-Spitze im
+   Bench (78.000) besteht zu etwa drei Vierteln aus emulierten Natives des Harness und wurde deshalb nicht
+   umgebaut. Test: `scripts/test-weapon-prefetch.mjs` (echte Lua-VM, ausgelieferter Text, 13 Mutationen).
 
 4. **fengari ist nicht bitgenau Lua 5.4.** Als Test-Orakel meldet es für nativ implementierte
    Funktionen `debug.getinfo(fn,'S').what == 'J'` statt `'C'`. Runtime-Tests deshalb gegen

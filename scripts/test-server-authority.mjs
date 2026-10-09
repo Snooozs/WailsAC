@@ -1134,7 +1134,7 @@ const vehicleNative = vehicleSource("    local native = LPH_JIT_MAX(function(nam
   "    -- These side-effect natives");
 const vehicleGate = vehicleSource("                    local inVehicle = ",
   "                    local vehicleSpeed =", client.indexOf(vehiclePrefix));
-const vehicleSuffix = vehicleSource("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then",
+const vehicleSuffix = vehicleSource("                end))\n            if not cycleOk or nextWeaponOwnershipContext == nil then",
   "\n\n    -- Adaptive poll rate.", client.indexOf(vehicleBody));
 const soloBody = vehicleSource("                    if enabled('AntiSoloSession') then",
   "                    do\n                        local vehicleDetectionEnabled");
@@ -1163,6 +1163,8 @@ local function waitForGameplayDetection(name, delay)
   assert(name == 'legacyMain' and delay >= 950 and delay <= 1050); coroutine.yield()
 end
 local function commitGameplayDetection(name, ok) commits[#commits + 1] = ok end
+local suite = { states = {} } -- no weapon catalog, so the worker's weapon prefetch stays off here
+local function privatePinnedNative() end
 ${vehicleNative}
 ${vehiclePrefix}
   local ped = input.ped or 1
@@ -1241,6 +1243,8 @@ local fields = { IsPedInAnyVehicle = 'inVehicle', GetVehiclePedIsIn = 'vehicle',
   IsVehicleOnAllWheels = 'wheels', HasEntityCollidedWithAnything = 'collision', GetEntitySpeed = 'speed',
   GetVehicleModelEstimatedMaxSpeed = 'max', GetGameTimer = 'now' }
 local protectedDynamicFunctions = {}
+local suite = { states = {} } -- no weapon catalog, so the worker's weapon prefetch stays off here
+local function privatePinnedNative() end
 ${vehicleNative}
 ${vehiclePrefix}
   local ped = input.ped

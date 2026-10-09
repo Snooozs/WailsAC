@@ -10896,7 +10896,21 @@ assert.match(
   clientHeartbeatThreadBlock,
   /if heartbeatContextOk then\s*\n\s*securityThreadPulses\.heartbeat = securityThreadPulses\.heartbeat \+ 1/,
 );
-assert.match(clientHeartbeatThreadBlock, /local configFingerprint = detectionConfigFingerprint\(\s*detectionConfig,\s*trustedSessionState\.legacyDetectionPolicy\s*\)/);
+// Config witness reuse (Owner-Entscheidung 2026-10-09): a value may be reused only for an unchanged
+// config - same tables, same revision, after admission - for at most two heartbeats in a row, and a
+// recompute is also drawn at random so the point cannot be predicted. Every guard is pinned: dropping
+// one lets a changed policy keep reporting the old fingerprint or makes the lag unbounded.
+assert.match(clientHeartbeatThreadBlock, /configFingerprint = detectionConfigFingerprint\(detectionConfig, witnessPolicyNow\)/);
+for (const guard of [
+  /witnessConfig == detectionConfig/,
+  /witnessPolicy == witnessPolicyNow/,
+  /witnessRevision == detectionConfigRevision/,
+  /trustedSessionState\.sessionAdmittedAt ~= 0/,
+  /witnessReuse < 2/,
+  /Trusted\.math\.random\(1, 3\) ~= 1/,
+  /witnessRevision, witnessReuse = detectionConfigRevision, 0/,
+]) assert.match(clientHeartbeatThreadBlock, guard, `config witness reuse guard missing: ${guard}`);
+assert.equal((clientHeartbeatThreadBlock.match(/detectionConfigFingerprint\(/g) || []).length, 1, 'the heartbeat computes the fingerprint in exactly one place');
 assert.match(clientHeartbeatThreadBlock, /local plaintext = 'v9\|' \.\. Trusted\.table\.concat\(\{/);
 for (const field of [
   "sessionToken", "transportSessionId", "Trusted.tostring(transportEpoch)", "clientBootGeneration",
