@@ -2795,10 +2795,12 @@ deployed/getestet.
     Einmal-pro-Slot-Meldung wie vorher). Unterschied zur alten Fassung: die Reihenfolge mehrerer gleichzeitiger Funde
     (Globals und Natives zuerst, dann die Bibliotheken); Funde und Dedup sind gleich. `scripts/test-slot-watch.mjs`
     fährt Alt (eingebettet) und Neu über dieselben Slots und Ersetzungen, verlangt gleiche Reports und zeigt −46 % VM-
-    Instruktionen pro sauberem Durchlauf (4156 → 2242, Lua-VM-Zählung, kein Luraph-Wert). **Unverändert bewusst
-    virtualisiert** (Owner-Entscheidung 2026-10-02): `slotWatch.check`/`judge` und `executorGuard.scan`; ein
-    `PRESET(FAST)` darauf würde den Aufwand je Resource nochmal deutlich senken, ist aber eine Senkung der
-    Sicherheitsstufe und wartet auf eine Entscheidung.
+    Instruktionen pro sauberem Durchlauf (4156 → 2242, Lua-VM-Zählung, kein Luraph-Wert). **`slotWatch.check` und
+    `executorGuard.scan` tragen seit 2026-10-09 `PRESET(FAST)`** (Owner-Freigabe, bewusste Senkung der
+    Sicherheitsstufe gegenüber der Entscheidung vom 2026-10-02): sie bleiben in der VM, nur mit leichteren
+    Bytecode-Pässen, was den Aufwand je Resource nochmal deutlich senken soll (ungemessen unter Luraph). Sie
+    dürfen nie `VM(NONE)` werden. `slotWatch.judge` (der Fund-Fall) und die Herkunftsprüfung bleiben voll
+    virtualisiert. `test-shared-installer.mjs` pinnt das.
   - **Die Wächter laufen nur, solange ihr Schalter an ist (Stand 2026-10-02).** `shared.lua` fragt alle
     5 s (bis 2026-10-02 alle 2 s) `exports.Wails:InstalledGuardState()` ab (drei Booleans aus `trustedIsEnabledBody`:
     `AntiCodeInjection`, `AntiThreadInjection`, `AntiExecutorApi`) und überspringt für einen

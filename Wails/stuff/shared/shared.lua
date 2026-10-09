@@ -2902,7 +2902,7 @@ if not isServer then
             originalExports.Wails:ReportInstalledExecutorApi(apiName, where)
         end)
     end
-    function executorGuard.scan(environment, where)
+    function executorGuard.scan(environment, where) LPH_ATTRIBUTES(PRESET(FAST))
         if originalType(environment) ~= 'table' then return end
         for index = 1, #executorGuard.apiNames do
             local apiName = executorGuard.apiNames[index]
@@ -3067,7 +3067,7 @@ if not isServer then
             end)
         end
     end
-    function slotWatch.check()
+    function slotWatch.check() LPH_ATTRIBUTES(PRESET(FAST))
         -- Skipped while AntiCodeInjection is off. `known` stays at the last judged value, so a hook
         -- installed meanwhile is still judged on the first check after the switch comes on.
         if not wailsRuntimeExportsReady or not installedGuardSwitches.codeInjection

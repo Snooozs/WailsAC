@@ -110,6 +110,7 @@ for _, lib in ipairs(SLOT_LIBRARIES) do
   for i = 1, 18 do FAKE[lib]['fn' .. i] = function() return lib .. i end end
 end
 local _G = FAKE
+local LPH_ATTRIBUTES, PRESET, FAST = function() end, function() end -- dev shim stand-ins for the attribute calls
 -- the shipped block lists its slots literally; natives resolve through _G, which is FAKE here
 `;
 

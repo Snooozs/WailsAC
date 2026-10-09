@@ -3515,6 +3515,12 @@ for (const [action, nativeNames] of Object.entries(legacyActionMappings)) {
     assert.match(sharedLua, new RegExp(`function ${name.replace(".", "\\.")}\\(`), `${name} must stay virtualized`);
   }
   assert.match(sharedLua, /generateRoutingSignature = function\(\)/, "the routing signature stays virtualized");
+  // The two guards that run in every instrumented resource every 5s carry PRESET(FAST) (owner decision
+  // 2026-10-09): they stay in the VM with lighter security passes. They must never become VM(NONE);
+  // the judgement of a changed slot stays fully virtualized.
+  assert.match(sharedLua, /function slotWatch\.check\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
+  assert.match(sharedLua, /function executorGuard\.scan\(environment, where\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
+  assert.match(sharedLua, /function slotWatch\.judge\(group, index, current\)\n/, "the slot judgement carries no attribute");
   assert.doesNotMatch(
     sharedLua,
     /return (?:reportInjectedCall|executorGuard\.checkThread|sendObservation|observe|injectedLocalTriggerBlocked)\(/,
