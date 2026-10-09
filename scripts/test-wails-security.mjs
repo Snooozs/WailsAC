@@ -11106,6 +11106,13 @@ for (const hotWorker of ["antiPlayerCrasher", "aimBot"]) {
     `${hotWorker}'s body must not be downgraded to a JIT block without a profile backing it`,
   );
 }
+// The live-state sampler body is the client's one strictly periodic item (1/s, no jitter) and carries
+// PRESET(FAST) (owner decision 2026-10-10); it must stay inside the VM, never VM(NONE).
+assert.match(
+  client,
+  /profilerScopeBegin\('liveState'\) end[\s\S]{0,420}?Trusted\.pcall\(function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/,
+  "the live-state sampler body carries PRESET(FAST)",
+);
 
 // A worker whose whole body sits behind one policy switch must back off while that switch is off.
 // aimBot did not, so with AimBot disabled in the panel the single most frequent worker in the

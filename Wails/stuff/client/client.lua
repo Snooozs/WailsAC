@@ -9784,7 +9784,10 @@ threadRuntime.create(function()
                 end)
             end
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('liveState') end
-            Trusted.pcall(function()
+            -- PRESET(FAST) on the sampler body (owner decision 2026-10-10): the only strictly periodic
+            -- (1/s, no jitter) item of the client, shown as a regular pulse in resmon. Stays in the VM,
+            -- only lighter bytecode passes; the sampled values and their order are unchanged.
+            Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
                 local ped = protectedDynamicFunctions.PlayerPedId()
                 local weaponHash = protectedDynamicFunctions.GetSelectedPedWeapon(ped)
                 -- Read by AntiIllegalHits' unarmed-gunshot check: a ped seen holding a weapon a moment

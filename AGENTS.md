@@ -3916,6 +3916,12 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Client-Instruktionen (unvirtualisiert). Bei `legacyMain`/`noClipLegacy` besteht der Löwenanteil aus den
    Native-Reads der Detections selbst (je Worker bewusst eigene Reads, damit die Fences unabhängig bleiben);
    verlustfrei kürzbar war dort nichts, ein Eingriff ginge nur über Takt oder Gating (Falle 5).
+   **Der `liveState`-Sampler trägt `PRESET(FAST)` (Owner-Freigabe 2026-10-10).** Er ist das einzige strikt
+   periodische Element des Clients (1/s ohne Jitter, sichtbar als regelmäßiger Puls im Resmon, ~0,35 ms plus ~0,6 ms
+   für das Paket durch die NUI, das Paket ist Engine-Übergang und nicht optimierbar). Nur der Sampler-Body
+   (`Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))`) wird leichter; Werte und Reihenfolge bleiben, ein
+   Aufteilen in zwei 500-ms-Hälften wurde bewusst nicht gebaut (Position und Gesundheit kämen aus verschiedenen
+   Zeitpunkten, die Server-Lanes vergleichen genau diese Werte mit OneSync). Gepinnt in `test-wails-security.mjs`.
    **Lua-GC steht fest auf `incremental`, Pause 800 (Owner-Entscheidung 2026-10-09; nie auf einem Client
    außerhalb des Messlaufs gelaufen).** Eine F8-Profiler-Aufnahme des obfuskierten Builds zeigte etwa eine
    3–14-ms-Pause pro Sekunde in zufälligen Wails-Messpunkten und keine in anderen Resources. Ein Vergleich vier
