@@ -4,6 +4,9 @@ import { findUnobfuscatedLuaFiles } from "./release-obfuscation.js";
 
 const luraphOutput = "-- This file was protected using Luraph Obfuscator v14.7 [https://lura.ph/]  return({a=function(x)return x end})";
 
+// What Luraph v15.1 writes for the FiveM target (banner, blank line, `return setmetatable({`).
+const luraphV15Output = "-- This file was protected using Luraph Obfuscator v15.1 [https://lura.ph/]\n\nreturn setmetatable({[14]=assert,e=function(J,Q)return J end},{})";
+
 function bundleFile(path: string, source: string): UpdateBundleFile {
   return { path, contentBase64: Buffer.from(source, "utf8").toString("base64") };
 }
@@ -21,17 +24,28 @@ describe("release Lua obfuscation gate", () => {
     ])).toEqual([]);
   });
 
+  it("accepts Luraph v15.1 output as well", () => {
+    expect(findUnobfuscatedLuaFiles([
+      bundleFile("stuff/client/client.lua", luraphV15Output),
+      bundleFile("stuff/server/server.lua", luraphV15Output),
+      bundleFile("stuff/shared/shared.lua", luraphV15Output),
+      bundleFile("stuff/clientloader/clientloader.lua", luraphV15Output),
+    ])).toEqual([]);
+  });
+
   it("rejects readable, merely minified, and falsely labelled Lua, including the clientloader", () => {
     expect(findUnobfuscatedLuaFiles([
       bundleFile("stuff/client/client.lua", "local player = PlayerPedId()\nreturn player"),
       bundleFile("stuff/server/server.lua", "local a=1;return a"),
       bundleFile("stuff/shared/fake.lua", "-- This file was protected using Luraph Obfuscator v14.7 [https://lura.ph/]\nprint('not protected')"),
+      bundleFile("stuff/shared/fake15.lua", "-- This file was protected using Luraph Obfuscator v15.1 [https://lura.ph/]\nreturn setmetatable_not_called\nprint('not protected')"),
       bundleFile("stuff/clientloader/clientloader.lua", "CreateThread(function() Wait(0) end)"),
     ])).toEqual([
       "stuff/client/client.lua",
       "stuff/clientloader/clientloader.lua",
       "stuff/server/server.lua",
       "stuff/shared/fake.lua",
+      "stuff/shared/fake15.lua",
     ]);
   });
 

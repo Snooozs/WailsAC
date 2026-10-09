@@ -1,4 +1,6 @@
-const LURAPH_OUTPUT_PREFIX = /^--\s*This file was protected using Luraph Obfuscator v\d+(?:\.\d+)*\s+\[https:\/\/lura\.ph\/\]\s+return\s*\(\s*\{/;
+// v14 output opens its table with `return({`; v15 output with `return setmetatable({` (seen on v15.1 for the
+// FiveM target, 2026-10-09). Both follow the same banner line, which plain or merely minified Lua never has.
+const LURAPH_OUTPUT_PREFIX = /^--\s*This file was protected using Luraph Obfuscator v\d+(?:\.\d+)*\s+\[https:\/\/lura\.ph\/\]\s+return\s*(?:setmetatable\s*)?\(\s*\{/;
 
 export function requiresLuaObfuscation(path: string): boolean {
   const normalized = path.replace(/\\/g, "/").replace(/^\.\//, "").toLowerCase();
