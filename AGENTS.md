@@ -3892,6 +3892,19 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Client-Instruktionen (unvirtualisiert). Bei `legacyMain`/`noClipLegacy` besteht der Löwenanteil aus den
    Native-Reads der Detections selbst (je Worker bewusst eigene Reads, damit die Fences unabhängig bleiben);
    verlustfrei kürzbar war dort nichts, ein Eingriff ginge nur über Takt oder Gating (Falle 5).
+   **Lua-GC steht fest auf `incremental`, Pause 800 (Owner-Entscheidung 2026-10-09; nie auf einem Client
+   außerhalb des Messlaufs gelaufen).** Eine F8-Profiler-Aufnahme des obfuskierten Builds zeigte etwa eine
+   3–14-ms-Pause pro Sekunde in zufälligen Wails-Messpunkten und keine in anderen Resources. Ein Vergleich vier
+   Einstellungen in einer Session (je ~37 s, ein Lauf): Pause 400 hatte ~40 % weniger Zeit in Ticks über 3 ms als
+   FiveMs Standard, `generational` nichts, feine Schritte größere Ausreißer (33–48 ms). Der Owner ging direkt auf 800
+   (der Wert selbst ist nicht gemessen): eine Collection startet erst bei dem Achtfachen des Überlebenden, also seltener.
+   `client.lua` setzt das beim Laden über das früh gecapturte `Trusted.collectgarbage` (`incremental`, 800, 100, 13);
+   es betrifft nur den Lua-State dieser Resource. **Kosten:** der Heap darf bis auf das Achtfache seiner Grundgröße
+   wachsen, die Grundgröße ist ungemessen. Im DevMode schreibt der Client dafür jede Sekunde-Probe `gc probe: heap …KB`
+   in die Dev-Konsole. Ist der Speicher bei Kunden ein Problem, ist `800` in dieser einen Zeile zu senken.
+   Ob das GC wirklich die ganze Ursache der Spitzen ist, ist **nicht** bewiesen; die Messung zeigt nur, dass die
+   GC-Einstellung sie verschiebt. Der übrige Aufwand (Zyklus-Bodies, Watchdogs, Startspitzen direkt nach dem Join)
+   bleibt.
    **Bis dahin galt: das Repo steht auf Luraph v14, und das ist eine gemessene Entscheidung (2026-08-30, `e567732`):**
    Syntax sind Makros – `LPH_NO_VIRTUALIZE(function(...) ... end)` und `LPH_JIT_MAX(function(...) ...
    end)`. v15 ersetzt beide durch `function(...) LPH_ATTRIBUTES(VM(NONE)) ... end` bzw. `PRESET(FAST)`;
