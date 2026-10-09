@@ -24,3 +24,8 @@
 
 # local scratch tooling
 scripts/.*.tmp.mjs
+/dist/luraph-bench
+/dist/luraph-tune
+/dist/luraph-v15
+/dist/luraph-v15-fast
+/dist/luraph-v15-normal
