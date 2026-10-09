@@ -2785,6 +2785,20 @@ deployed/getestet.
     `AntiCheatTamper`), einmal pro Slot. Läuft auch in `monitor`. Grenze: ein Hook, der vor der nächsten
     Prüfung (bis zu 5 s) wieder zurückgesetzt wird, und `MachoHookNative` unterhalb von Lua bleiben
     unsichtbar.
+  - **Der Slot-Wächter ist nach Container gruppiert (2026-10-09, Owner-Auftrag „alle Probleme angehen“;
+    verlustfrei, nie auf einem FXServer gelaufen).** Eine F8-Aufnahme zeigte `shared.lua` in jeder instrumentierten
+    Resource mit 0,22–0,34 ms pro Sekunde (ein Aufwachen pro Sekunde, der Slot-Durchlauf alle 5 s als größter
+    Posten); das skaliert mit der Resource-Zahl eines Kunden (200–300) und übersteigt dort den ganzen Wails-Kern
+    (~13 ms/s). `slotWatch.add` legt die Slots jetzt in Gruppen pro Container ab (Globals, je eine Bibliothek, mit
+    parallelen Arrays `keys`/`names`/`knowns`), `check` liest den Container einmal pro Gruppe und macht pro Slot ein
+    `rawget` und einen Vergleich; nur ein Treffer läuft über `slotWatch.judge` (dasselbe Urteil, dieselbe
+    Einmal-pro-Slot-Meldung wie vorher). Unterschied zur alten Fassung: die Reihenfolge mehrerer gleichzeitiger Funde
+    (Globals und Natives zuerst, dann die Bibliotheken); Funde und Dedup sind gleich. `scripts/test-slot-watch.mjs`
+    fährt Alt (eingebettet) und Neu über dieselben Slots und Ersetzungen, verlangt gleiche Reports und zeigt −46 % VM-
+    Instruktionen pro sauberem Durchlauf (4156 → 2242, Lua-VM-Zählung, kein Luraph-Wert). **Unverändert bewusst
+    virtualisiert** (Owner-Entscheidung 2026-10-02): `slotWatch.check`/`judge` und `executorGuard.scan`; ein
+    `LPH_JIT_MAX` darauf würde den Aufwand je Resource nochmal deutlich senken, ist aber eine Senkung der
+    Sicherheitsstufe und wartet auf eine Entscheidung.
   - **Die Wächter laufen nur, solange ihr Schalter an ist (Stand 2026-10-02).** `shared.lua` fragt alle
     5 s (bis 2026-10-02 alle 2 s) `exports.Wails:InstalledGuardState()` ab (drei Booleans aus `trustedIsEnabledBody`:
     `AntiCodeInjection`, `AntiThreadInjection`, `AntiExecutorApi`) und überspringt für einen

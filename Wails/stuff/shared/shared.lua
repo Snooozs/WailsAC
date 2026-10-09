@@ -2974,13 +2974,23 @@ if not isServer then
     -- replacement carries no chunk and is not judged. One table, one local (200-local budget).
     -- Each target is read with two rawgets in the loop itself (library, member) instead of through a
     -- closure per slot: about 340 slots per resource per pass, one pass every 5s.
-    local slotWatch = { targets = {}, reported = {} }
+    local slotWatch = { reported = {}, groups = {}, groupByLibrary = {} }
     function slotWatch.add(name, libraryName, key)
         local container = libraryName and originalRawget(_G, libraryName) or _G
         if originalType(container) ~= 'table' then return end
         local value = originalRawget(container, key)
         if value ~= nil then
-            slotWatch.targets[#slotWatch.targets + 1] = { name = name, library = libraryName, key = key, known = value }
+            -- One group per container (the globals, or one library) with parallel arrays, so the pass
+            -- reads the container once per group and then does one rawget and one compare per slot.
+            local groupKey = libraryName or false
+            local group = slotWatch.groupByLibrary[groupKey]
+            if group == nil then
+                group = { library = libraryName, keys = {}, names = {}, knowns = {} }
+                slotWatch.groupByLibrary[groupKey] = group
+                slotWatch.groups[#slotWatch.groups + 1] = group
+            end
+            local slot = #group.keys + 1
+            group.keys[slot], group.names[slot], group.knowns[slot] = key, name, value
         end
     end
     for _, name in ipairs({
@@ -3031,6 +3041,19 @@ if not isServer then
         end
         slotWatch.add(nativeName, nil, nativeName)
     end
+    -- A slot whose value changed: remember the new value, judge the replacing function by its own
+    -- chunk, report once per slot.
+    function slotWatch.judge(group, index, current)
+        group.knowns[index] = current
+        local name = group.names[index]
+        local judged, finding = originalPcall(clientFunctionProvenance, current)
+        if judged and finding and not slotWatch.reported[name] then
+            slotWatch.reported[name] = true
+            originalPcall(function()
+                originalExports.Wails:ReportInstalledGlobalHook(name, finding)
+            end)
+        end
+    end
     function slotWatch.check()
         -- Skipped while AntiCodeInjection is off. `known` stays at the last judged value, so a hook
         -- installed meanwhile is still judged on the first check after the switch comes on.
@@ -3039,30 +3062,27 @@ if not isServer then
         then
             return
         end
-        local globals, readSlot, libraries = _G, originalRawget, {}
-        local targets = slotWatch.targets
-        for index = 1, #targets do
-            local target = targets[index]
-            local libraryName, current = target.library, nil
-            if libraryName == nil then
-                current = readSlot(globals, target.key)
-            else
-                local library = libraries[libraryName]
-                if library == nil then
-                    library = readSlot(globals, libraryName)
-                    if originalType(library) ~= 'table' then library = false end
-                    libraries[libraryName] = library
-                end
-                if library then current = readSlot(library, target.key) end
+        local globals, readSlot = _G, originalRawget
+        local groups = slotWatch.groups
+        for groupIndex = 1, #groups do
+            local group = groups[groupIndex]
+            local libraryName = group.library
+            local container = globals
+            if libraryName ~= nil then
+                container = readSlot(globals, libraryName)
+                if originalType(container) ~= 'table' then container = false end
             end
-            if current ~= target.known then
-                target.known = current
-                local judged, finding = originalPcall(clientFunctionProvenance, current)
-                if judged and finding and not slotWatch.reported[target.name] then
-                    slotWatch.reported[target.name] = true
-                    originalPcall(function()
-                        originalExports.Wails:ReportInstalledGlobalHook(target.name, finding)
-                    end)
+            local keys, knowns = group.keys, group.knowns
+            -- The common pass is one rawget and one compare per slot and nothing else. A missing
+            -- container reads every slot as nil.
+            if container then
+                for index = 1, #keys do
+                    local current = readSlot(container, keys[index])
+                    if current ~= knowns[index] then slotWatch.judge(group, index, current) end
+                end
+            else
+                for index = 1, #keys do
+                    if knowns[index] ~= nil then slotWatch.judge(group, index, nil) end
                 end
             end
         end
