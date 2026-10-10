@@ -17,7 +17,10 @@
 --
 -- Benutzung:
 --   1. In resources/ legen, in server.cfg: ensure identifier_watch (NUR auf einem Test-/Dev-Server).
---   2. Optional: set identifier_watch_interval_ms <ms> (Standard 1000, Minimum 250).
+--   2. Optional: set identifier_watch_interval_ms <ms> (Standard 1000, Minimum 250) und
+--      set identifier_watch_status_s <s> (Standard 30; alle N s eine "geprueft, unveraendert"-Zeile,
+--      0 = aus). Pro License wird in identifier_watch.sessions.json mitgezaehlt, welche Identifier/
+--      Tokens ueber die Sessions stabil bleiben und welche wechseln.
 --   3. Verbinden und spielen. Konsolen-Output lesen oder identifier_watch.log (eine JSON-Zeile
 --      pro Ereignis). "identifier changed" ist die gesuchte Zeile.
 --   4. Konsolenbefehl `identifier_watch` zeigt den aktuellen Stand pro Spieler.
@@ -32,6 +35,11 @@ local KNOWN_TYPES = { 'license', 'license2', 'steam', 'fivem', 'discord', 'xbl',
 
 local POLL_MS = tonumber(GetConvar('identifier_watch_interval_ms', '1000')) or 1000
 if POLL_MS < 250 then POLL_MS = 250 end
+
+-- Alle N Sekunden eine "geprueft, unveraendert"-Zeile pro Spieler, damit Stille nicht mit "wird gar
+-- nicht geprueft" verwechselt werden kann. 0 schaltet sie ab.
+local STATUS_S = tonumber(GetConvar('identifier_watch_status_s', '30')) or 30
+local STATUS_MS = STATUS_S > 0 and STATUS_S * 1000 or 0
 
 local watch = {}            -- src -> { name, baseline, last, since, changes }
 local connectSnapshots = {} -- name -> Momentaufnahme aus playerConnecting
@@ -220,6 +228,33 @@ local function reportOrder(side, src, name, stage, ageMs, oldOrder, newOrder)
     })
 end
 
+-- Was ein Identifier ist, ist bekannt. Bei den Tokens ist die Zahl vor dem Doppelpunkt ein Slot; was
+-- jeder Slot misst, ist von FiveM nicht dokumentiert -- geprueft wird hier nur, ob er stabil bleibt.
+local IDENTIFIER_LABELS = {
+    license = 'Rockstar-Lizenz',
+    license2 = 'Rockstar-Lizenz (2)',
+    steam = 'Steam',
+    discord = 'Discord',
+    fivem = 'FiveM-Konto',
+    xbl = 'Xbox Live',
+    live = 'Microsoft Live',
+    ip = 'IP-Adresse',
+}
+
+local function labelFor(key)
+    local kind = key:match('^identifier:([%w_]+)')
+    if kind then return IDENTIFIER_LABELS[kind] or 'unbekannter Identifier' end
+    local slot = key:match('^token:(%d+)')
+    if slot then return 'Token Slot ' .. slot end
+    return ''
+end
+
+local function shortValue(value)
+    value = tostring(value)
+    if #value <= 24 then return value end
+    return value:sub(1, 10) .. '...' .. value:sub(-8)
+end
+
 local function loadSessions()
     if sessions then return sessions end
     sessions = {}
@@ -255,12 +290,61 @@ end
 
 -- Der eigentliche Vergleich "sauber vs. Cheat": dieselbe Person verbindet sich zweimal, und es wird
 -- gesagt, ob Identifier oder Tokens anders sind als beim letzten Mal.
+-- Pro Schluessel wird ueber die Sessions mitgezaehlt, wie oft er gesehen wurde und wie oft sein Wert
+-- gewechselt hat. Daran sieht man, welche Identifier/Tokens stabil sind und welche nicht.
+local function updateStats(previous, current)
+    local stats = {}
+    if type(previous) == 'table' and type(previous.stats) == 'table' then stats = previous.stats end
+    for key, value in pairs(current) do
+        local stat = stats[key]
+        if type(stat) ~= 'table' then
+            stats[key] = { seen = 1, changes = 0, value = value }
+        else
+            stat.seen = (tonumber(stat.seen) or 0) + 1
+            stat.absent = nil
+            if stat.value ~= value then
+                stat.changes = (tonumber(stat.changes) or 0) + 1
+                stat.changedAt = os.time()
+                stat.value = value
+            end
+        end
+    end
+    for key, stat in pairs(stats) do
+        if current[key] == nil and type(stat) == 'table' then stat.absent = true end
+    end
+    return stats
+end
+
+local function printStability(stats, title)
+    if type(stats) ~= 'table' then return end
+    local keys = {}
+    for key in pairs(stats) do keys[#keys + 1] = key end
+    table.sort(keys)
+    if #keys == 0 then return end
+    print(title)
+    for _, key in ipairs(keys) do
+        local stat = stats[key]
+        if type(stat) == 'table' then
+            local changes = tonumber(stat.changes) or 0
+            local verdict = changes == 0 and '^2stabil^7' or '^1WECHSELT^7'
+            local extra = ''
+            if changes > 0 and stat.changedAt then
+                extra = (', zuletzt vor %ds'):format(math.max(0, os.time() - tonumber(stat.changedAt)))
+            end
+            if stat.absent then extra = extra .. ', FEHLT in der aktuellen Session' end
+            print(('  %-20s %-22s %s (%d Sessions, %d Wechsel%s)  %s'):format(
+                key, labelFor(key), verdict, tonumber(stat.seen) or 0, changes, extra, shortValue(stat.value)))
+        end
+    end
+end
+
 local function compareWithPreviousSession(src, name, snap)
     local stored = loadSessions()
     local key = playerKey(snap.values, name)
     local current = sessionRelevant(snap.values)
     local previous = stored[key]
-    if type(previous) ~= 'table' or type(previous.values) ~= 'table' then
+    local hadPrevious = type(previous) == 'table' and type(previous.values) == 'table'
+    if not hadPrevious then
         print('  ^3erste Session dieses Spielers^7 -- noch nichts zum Vergleichen')
     else
         local age = math.max(0, os.time() - (tonumber(previous.at) or os.time()))
@@ -277,8 +361,13 @@ local function compareWithPreviousSession(src, name, snap)
                 tostring(previous.ip), tostring(snap.values['endpoint.ip'])))
         end
     end
-    stored[key] = { at = os.time(), name = name, ip = snap.values['endpoint.ip'], values = current }
+    local stats = updateStats(previous, current)
+    stored[key] = { at = os.time(), name = name, ip = snap.values['endpoint.ip'], values = current, stats = stats }
     saveSessions()
+    if hadPrevious then
+        printStability(stats, '  Stabilitaet ueber die bisherigen Sessions dieses Spielers:')
+    end
+    return key
 end
 
 local function printBaseline(src, name, snap)
@@ -290,7 +379,7 @@ local function printBaseline(src, name, snap)
     end
     table.sort(keys)
     for _, key in ipairs(keys) do
-        print(('  %-22s %s'):format(key, snap.values[key]))
+        print(('  %-22s %-22s %s'):format(key, labelFor(key), snap.values[key]))
     end
     for _, problem in ipairs(snap.problems) do
         print(('  ^3!! API-Widerspruch:^7 %s'):format(problem))
@@ -300,7 +389,7 @@ local function printBaseline(src, name, snap)
         print(('  ^3!! wiederholtes playerConnecting:^7 %dx vor diesem Join'):format(attempts))
     end
     connectAttempts[name] = nil
-    compareWithPreviousSession(src, name, snap)
+    local ownerKey = compareWithPreviousSession(src, name, snap)
     appendLog({
         ts = os.date('%Y-%m-%d %H:%M:%S'),
         event = 'baseline',
@@ -308,6 +397,7 @@ local function printBaseline(src, name, snap)
         name = name,
         values = snap.values,
     })
+    return ownerKey
 end
 
 -- Nur die Werte, die ueber Connect -> Join hinweg gleich sein muessen. Name, GUID und Endpoint-Port
@@ -361,29 +451,62 @@ AddEventHandler('playerDropped', function(reason)
         print(('^3[identifier_watch]^7 src=%s name=%s getrennt (%s) nach %ds Session, %d Aenderung(en)'):format(
             tostring(src), tostring(state.name), tostring(reason),
             math.floor((GetGameTimer() - state.since) / 1000), state.changes))
+        local entry = state.key and loadSessions()[state.key]
+        if type(entry) == 'table' and state.last then
+            entry.values = sessionRelevant(state.last.values)
+            entry.at = os.time()
+            saveSessions()
+        end
     end
     watch[src] = nil
     clientRate[src] = nil
 end)
+
+-- Eine Aenderung waehrend der Session landet auch in der Datei: der Wert, mit dem die naechste Session
+-- verglichen wird, ist der letzte, den diese gesehen hat, und der Wechsel zaehlt in der Statistik.
+local function noteLiveChange(ownerKey, changes)
+    local entry = ownerKey and loadSessions()[ownerKey]
+    if type(entry) ~= 'table' then return end
+    entry.values = type(entry.values) == 'table' and entry.values or {}
+    entry.stats = type(entry.stats) == 'table' and entry.stats or {}
+    for _, change in ipairs(changes) do
+        if change.key:match('^identifier:') or change.key:match('^token:') then
+            entry.values[change.key] = change.after
+            local stat = entry.stats[change.key]
+            if type(stat) == 'table' then
+                stat.changes = (tonumber(stat.changes) or 0) + 1
+                stat.changedAt = os.time()
+                stat.value = change.after
+                stat.absent = change.after == nil or nil
+            elseif change.after ~= nil then
+                entry.stats[change.key] = { seen = 1, changes = 0, value = change.after }
+            end
+        end
+    end
+    saveSessions()
+end
 
 local function pollPlayer(src)
     local snap = snapshot(src)
     if not snap then return end
     local state = watch[src]
     if not state then
+        local now = GetGameTimer()
         watch[src] = {
             name = snap.values['name'],
             baseline = snap,
             last = snap,
-            since = GetGameTimer(),
+            since = now,
             changes = 0,
+            nextStatusAt = now + STATUS_MS,
         }
-        printBaseline(src, snap.values['name'], snap)
+        watch[src].key = printBaseline(src, snap.values['name'], snap)
         return
     end
     local ageMs = GetGameTimer() - state.since
     local changes = diff(state.last.values, snap.values)
     if #changes > 0 then
+        noteLiveChange(state.key, changes)
         state.changes = state.changes + #changes
         printChanges('server', src, snap.values['name'], 'running', ageMs, changes)
         logChanges('server', src, snap.values['name'], 'running', ageMs, changes)
@@ -393,6 +516,13 @@ local function pollPlayer(src)
     end
     state.last = snap
     state.name = snap.values['name']
+    if STATUS_MS > 0 and GetGameTimer() >= state.nextStatusAt then
+        state.nextStatusAt = GetGameTimer() + STATUS_MS
+        print(('^2[identifier_watch]^7 src=%s name=%s: %d Identifier und %d Tokens geprueft, %s (Session %ds)'):format(
+            tostring(src), tostring(state.name), snap.identifierCount, snap.tokenCount,
+            state.changes == 0 and 'alle unveraendert' or (state.changes .. ' Aenderung(en) seit dem Join'),
+            math.floor(ageMs / 1000)))
+    end
 end
 
 CreateThread(function()
@@ -497,6 +627,10 @@ RegisterCommand('identifier_watch', function(source)
         table.sort(keys)
         for _, key in ipairs(keys) do
             print(('  %-22s %s'):format(key, show(state.last.values[key])))
+        end
+        local entry = state.key and loadSessions()[state.key]
+        if type(entry) == 'table' then
+            printStability(entry.stats, '  Stabilitaet ueber die bisherigen Sessions:')
         end
     end
     if not any then print('^3[identifier_watch]^7 kein Spieler wird beobachtet') end
