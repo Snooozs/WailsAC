@@ -12544,10 +12544,52 @@ assert.match(
   /if isPed or isVehicle then[\s\S]*populationType < 1 or populationType > 7 then return end[\s\S]*populationType <= 4 then[\s\S]*if disableNpcPopulation then CancelEvent\(\) end[\s\S]*if populationType == 5 then[\s\S]*if disableNpcPopulation then[\s\S]*CancelEvent\(\)[\s\S]*return/,
   "ordinary population must stay isolated while Type-5 AIv2 remains independently reachable",
 );
+// A migrated Ped/Vehicle (first owner differs from the current owner) is never judged or banned
+// against the current owner, who may be the victim. Only a curated blacklisted model is cancelled,
+// and that cancellation bans nobody. Objects keep the plain cancellation.
+const migratedOwnerBranch = entityCreatingHandler.slice(firstOwnerCancellation, modelZeroCancellation);
+assert.doesNotMatch(
+  migratedOwnerBranch,
+  /\bban\(/,
+  "a migrated Ped/Vehicle is never banned against its current owner",
+);
 assert.match(
-  entityCreatingHandler,
-  /if firstOwner ~= sender then\s*if isPed or isVehicle then return end\s*CancelEvent\(\)/,
-  "ambiguous Ped/Vehicle ownership must never cancel an entity",
+  migratedOwnerBranch,
+  /activeFor\(sender, 'VehicleBlacklist'\)[\s\S]*policyHashContains\('BlackListedVehicles'[\s\S]*CancelEvent\(\)/,
+  "a listed vehicle model still cancels on a migrated entity",
+);
+assert.match(
+  migratedOwnerBranch,
+  /activeFor\(sender, 'PedBlacklist'\)[\s\S]*policyHashContains\('BlackListedPeds'[\s\S]*CancelEvent\(\)/,
+  "a listed ped model still cancels on a migrated entity",
+);
+
+// Ground check: a probe that has not finished yields no verdict. Treating its missing hit as
+// "no ground" banned standing players whenever the probe lagged.
+assert.match(
+  client,
+  /local ready, hit = readRay\(ray\)\s*if ready ~= 2 then\s*pending = true/,
+  "an unfinished ground probe must not be read as a missing hit",
+);
+// A shot stamp is set before the unarmed filter: a shot with an unarmed weapon read still counts as a
+// shot for the damage-without-shot check.
+assert.match(
+  client,
+  /suite\.states\.lastShotAt = gunshotAt\s*if weapon == 0 or weapon == -1569615261 then return end/,
+  "the shot stamp must not depend on the armed weapon read",
+);
+// An unreadable ped is not a ped change: the cycle returns without clearing the strike ledger.
+assert.doesNotMatch(
+  client,
+  /if ped == 0 or playerId < 0 or not native\('DoesEntityExist', false, ped\) then\s*resetRuntimeState\(\)/,
+  "an unreadable ped must not reset the runtime state",
+);
+// Native-triggered settle windows (fade, cutscene, switch) are capped, so a hook holding one of them
+// true cannot keep every lane that waits for the window silent.
+assert.match(
+  client,
+  /nativeWithinCap = nativeTrigger\s*and \(settleClock - state\.settleNativeSince\) % 4294967296 <= 60000/,
+  "native settle triggers must be capped",
 );
 assert.doesNotMatch(
   entityCreatingHandler,

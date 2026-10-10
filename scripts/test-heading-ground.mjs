@@ -143,6 +143,8 @@ local natives = {
         return #rays
     end,
     GetShapeTestResult = function(handle)
+        -- 1 = the probe has not finished yet (no hit is known), 2 = finished.
+        if world.pending then return 1, 0 end
         local hit = world.ground
         if world.groundRay then hit = (handle - rayBase) == world.groundRay end
         return 2, hit and 1 or 0
@@ -456,6 +458,19 @@ sample = install()
 world.ground, world.groundRay = false, 5
 sample(4)
 check('a single ray hit is ground', mine(), 0)
+
+-- A probe that has not finished says nothing about the ground. Reading it as "no hit" banned every
+-- player standing on the ground whenever the probe lagged behind the read.
+reset()
+sample = install()
+world.ground, world.pending = false, true
+sample(6)
+check('pending probes never count as missing ground', count(G), 0)
+world.pending = false
+sample(1)
+check('the first finished miss after pending is only a sample', count(G), 0)
+sample(1)
+check('finished misses still ban after pending samples', count(G), 1)
 
 -- States in which being far from ground is normal, or in which collision is not there yet.
 local excuses = {

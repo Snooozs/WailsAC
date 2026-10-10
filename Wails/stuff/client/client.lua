@@ -9369,6 +9369,10 @@ if Trusted.registerInstalledActionExport then
         -- A weapon give would otherwise mint an attribution for the menu's weapon, a teleport a
         -- movement witness that excuses it, a model or health change the matching witness. Refused
         -- whether or not AntiCodeInjection is on: this only withholds an exemption, it bans nothing.
+        -- Limit: the flag is supplied by the caller. Only calls that go through shared.lua set it. A
+        -- caller that invokes this export directly leaves it out and is not refused, because the
+        -- export cannot see the calling code. Closing that needs a capability held by shared.lua
+        -- alone, which is an architecture change and not made here.
         if unmanaged == true and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then
             return false
         end
@@ -15685,6 +15689,10 @@ end)
                 'weapon'
             )
         end
+        -- Stamped before the unarmed filter: a real shot whose weapon read comes back unarmed is still
+        -- a shot, and the damage it causes is not damage without a shot. The weapon, ammo and clip
+        -- fields below stay behind the filter, because they describe an armed weapon.
+        suite.states.lastShotAt = gunshotAt
         if weapon == 0 or weapon == -1569615261 then return end
         Trusted.ownArmedSeenAt = gunshotAt
 
@@ -16535,7 +16543,10 @@ end)
                     local ped = native('PlayerPedId', 0)
                     local playerId = native('PlayerId', -1)
                     if ped == 0 or playerId < 0 or not native('DoesEntityExist', false, ped) then
-                        resetRuntimeState()
+                        -- An unreadable ped is not a ped change. The native wrapper returns 0/false
+                        -- on any error, so a single failed read used to clear the strike ledger and
+                        -- the confirmation windows. A real ped change is handled below, which keeps
+                        -- the security history across the transition.
                         return
                     end
 
@@ -16591,12 +16602,24 @@ end)
                     -- owned WEAPON_PISTOL). Same remedy the NoClip lane already documents: arm a
                     -- settle window on every transition and let the affected lanes skip it, instead
                     -- of weakening their individual predicates.
-                    if previousPed ~= ped or previousDead ~= dead
-                        or native('IsPlayerSwitchInProgress', false) == true
+                    -- A ped or death change arms the window at once. The native triggers (fade, cutscene,
+                    -- switch) arm it only for a capped time. A hook that holds one of them true used to
+                    -- re-arm the window on every cycle, and every lane that waits for it stayed silent.
+                    do
+                    local pedOrDeathChanged = previousPed ~= ped or previousDead ~= dead
+                    local nativeTrigger = native('IsPlayerSwitchInProgress', false) == true
                         or native('IsCutscenePlaying', false) == true
                         or native('IsScreenFadedOut', false) == true
                         or native('IsScreenFadingIn', false) == true
-                    then
+                    local settleClock = native('GetGameTimer', 0)
+                    if not nativeTrigger then
+                        state.settleNativeSince = nil
+                    elseif state.settleNativeSince == nil then
+                        state.settleNativeSince = settleClock
+                    end
+                    local nativeWithinCap = nativeTrigger
+                        and (settleClock - state.settleNativeSince) % 4294967296 <= 60000
+                    if pedOrDeathChanged or nativeWithinCap then
                         -- Which trigger armed the window decides whether it may also attribute a
                         -- weapon, because the weapon baseline is the only lane where the window
                         -- grants something permanent rather than just skipping a sample. Death and
@@ -16612,6 +16635,7 @@ end)
                             state.settleFromPedChange = false
                         end
                         state.transitionSettleUntil = (native('GetGameTimer', 0) + 8000) % 4294967296
+                    end
                     end
                     local transitionSettling = false
                     if state.transitionSettleUntil ~= 0 then
@@ -20122,19 +20146,28 @@ threadRuntime.create(function()
         end
     end
 
+    -- true: ground found. false: every ray finished without a hit. nil: at least one ray had not
+    -- finished yet, so the sample gives no verdict. Reading a pending ray as "no hit" made every
+    -- standing player look like they float whenever the probe lagged behind the read.
     local function groundBelow(ped)
         local coords = privatePinnedNative('GetEntityCoords')(ped)
         local startRay = privatePinnedNative('StartShapeTestRay')
         local readRay = privatePinnedNative('GetShapeTestResult')
+        local pending = false
         for i = 1, #GROUND.offsets do
             local x = coords.x + GROUND.offsets[i][1]
             local y = coords.y + GROUND.offsets[i][2]
             local ray = startRay(
                 x, y, coords.z + GROUND.rayUp, x, y, coords.z - GROUND.rayDown, GROUND.flags, ped, 0
             )
-            local _, hit = readRay(ray)
-            if hit == true or hit == 1 then return true end
+            local ready, hit = readRay(ray)
+            if ready ~= 2 then
+                pending = true
+            elseif hit == true or hit == 1 then
+                return true
+            end
         end
+        if pending then return nil end
         return false
     end
 
@@ -20152,7 +20185,9 @@ threadRuntime.create(function()
             GROUND.hits = 0
             return
         end
-        if groundBelow(ped) then
+        local ground = groundBelow(ped)
+        if ground == nil then return end
+        if ground then
             GROUND.hits = 0
             return
         end

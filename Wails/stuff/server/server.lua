@@ -25128,7 +25128,27 @@ end)
         end
         local firstOwner = NetworkGetFirstEntityOwner(entity)
         if firstOwner ~= sender then
-            if isPed or isVehicle then return end
+            if isPed or isVehicle then
+                -- The current owner is the player this entity was attached to, possibly the victim,
+                -- so nothing is judged or banned against it. The curated model lists still keep a
+                -- listed model out of the world, as a cancellation only, which bans nobody. Before
+                -- this, a migrated vehicle or ped skipped every model check.
+                local migratedModel = GetEntityModel(entity)
+                if type(migratedModel) == 'number' and migratedModel ~= 0 then
+                    if isVehicle and (populationType == 6 or populationType == 7)
+                        and activeFor(sender, 'VehicleBlacklist')
+                        and policyHashContains('BlackListedVehicles', migratedModel)
+                    then
+                        CancelEvent()
+                    elseif isPed and activeFor(sender, 'PedBlacklist')
+                        and policyHashContains('BlackListedPeds', migratedModel)
+                        and not policyHashContains('WhiteListedPeds', migratedModel)
+                    then
+                        CancelEvent()
+                    end
+                end
+                return
+            end
             CancelEvent()
             return
         end
