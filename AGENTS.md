@@ -1724,6 +1724,29 @@ deployed/getestet.
   `ReportInstalledDrop` (Client: `secureSend('installed_drop')`, ≤ 30/min; Server: ≤ 30/min pro
   Resource). Beide Seiten schreiben nur ins Dev-Log, nie eine Detection, nie ein Ban, nie eine
   Entscheidung über das Event.
+  **Die rohen Netzwerk-Brücken laufen durch dieselbe Entscheidung (Stand 2026-10-10, von Claude;
+  Owner-Auftrag nach dem sky_phone-Ticket; nie auf einem FXServer gelaufen).** Cfx baut
+  `TriggerServerEvent` aus `msgpack.pack_args` plus globalem Zugriff auf `TriggerServerEventInternal`;
+  eine Resource, die selbst packt und die Brücke ruft (sky_phone, `bridge/network.lua`, ihr einziger
+  Callback-Kanal), lief an `shared.lua` vorbei, kam im Klartext ohne Signatur an und löste
+  `plaintext_route` aus. Ein Eintrag in `IgnoredEvents` war nur die Umgehung. `shared.lua` ersetzt
+  jetzt im Client-VM `TriggerServerEventInternal`/`TriggerLatentServerEventInternal`: bereits geroutete
+  Namen (`unconvertEvent`), ignorierte Events und alles vor dem Seed gehen unverändert durch; sonst
+  wird im Bootstrap tokenisiert oder im laufenden Betrieb derselbe Weg wie bei der öffentlichen API
+  gegangen (Aufrufer-Suche, Injection-Meldung, Bridge-Intent), danach Tokenname plus Signatur. Die
+  Signatur wird **in die Bytes gespleißt** (ein gepacktes Argument-Array bekommt hinter dem
+  Array-Header ein neues erstes Element); Entpacken und Neupacken würde nil-Lücken und Zahlentypen
+  verändern. Das Layout wird beim Laden gegen `msgpack.pack_args('a','b')` und `pack_args()` geprüft;
+  passt es nicht, bleibt die Brücke unangetastet (Verhalten wie vorher). Ein nicht lesbares Payload
+  wird verworfen und im Dev-Log gemeldet, nie im Klartext gesendet. **Das kippt für Lua die frühere
+  Invariante „shared.lua lässt die Cfx-Scheduler-Primitive unberührt“**; `shared.js` ist nicht
+  betroffen (ein JS-Resource mit direktem Brückenaufruf ist nicht bekannt). Eine Hilfsfunktion, die
+  beliebige Eventnamen an die Brücke reicht, bleibt von eingeschleustem Code im selben VM nutzbar,
+  sobald ein Frame der Resource im Stack steht (wie jede öffentliche Hilfsfunktion); die Grenze
+  bleibt der Server. Test: `scripts/test-shared-installer.mjs` (`bridgeVectorHarness`, echte Lua-VM,
+  vier Mutationen geprüft). **Offen (nur Livetest):** dass FXServers `pack_args` wirklich ein Array
+  liefert (die Layout-Probe fängt das Gegenteil ab) und die Kosten pro Send (ein `gsub` mehr) unter
+  Luraph.
   **Die Tokenisierung ist Verschleierung, keine Vertrauensgrenze; das Routing-Secret macht die
   Signatur erst fälschungssicher (Stand 2026-10-08, von Claude; Security-Härtung ohne neue
   Detection; nie auf einem FXServer gelaufen).** Der Seed ist `resourceBootId` und liegt in

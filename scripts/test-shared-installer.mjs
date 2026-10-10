@@ -3041,6 +3041,217 @@ assert.deepEqual(luaCfxDoubleAtSourceResults, [
   "__clientloader_managed_resource|clientloader/clientloader.lua|1",
 ]);
 
+// A resource that packs its own payload and calls the raw network bridges (sky_phone's
+// bridge/network.lua, for its only callback channel) never reaches the wrapped TriggerServerEvent, so
+// its event used to arrive under the plaintext name the honeypot watches. The bridges now get the same
+// decision as the public API, applied to the packed payload. The harness is Cfx's own shape: the
+// public functions pack with msgpack.pack_args and call the bridge through a global lookup, and a
+// packed call is one MessagePack array of its arguments.
+const bridgeVectorHarness = (seedLine) => `
+  ${seedLine}
+  local sent, intents, callbacks = {}, {}, {}
+  source = 0
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return __wailsTestInvokingResource end
+  function GetGameTimer() return 5000 end
+  function GetNetworkTime() return 5000 end
+  function GetResourceMetadata(resource, key)
+    return resource == 'cross_resource' and key == 'wails_shared_integration' and '6' or nil
+  end
+  function GetResourceState(resource) return resource == 'cross_resource' and 'started' or 'missing' end
+  function AddEventHandler(eventName, callback)
+    callbacks[eventName] = callbacks[eventName] or {}
+    callbacks[eventName][#callbacks[eventName] + 1] = callback
+    return { name = eventName, key = #callbacks[eventName] }
+  end
+  function RegisterNetEvent() return true end
+  function TriggerEventInternal(eventName, ...)
+    for _, callback in ipairs(callbacks[eventName] or {}) do callback(...) end
+  end
+  function TriggerEvent(eventName, ...) return TriggerEventInternal(eventName, ...) end
+
+  local function encodeValue(value)
+    local kind = type(value)
+    if value == nil then return '\\192' end
+    if kind == 'boolean' then return value and '\\195' or '\\194' end
+    if kind == 'number' then
+      if value >= 0 and value < 128 then return string.char(value) end
+      return '\\205' .. string.char(value // 256, value % 256)
+    end
+    local length = #value
+    if length < 32 then return string.char(160 + length) .. value end
+    return '\\217' .. string.char(length) .. value
+  end
+  msgpack = {
+    pack_args = function(...)
+      local count = select('#', ...)
+      local out = {}
+      if count < 16 then out[1] = string.char(144 + count)
+      else out[1] = '\\220' .. string.char(count // 256, count % 256) end
+      for index = 1, count do out[#out + 1] = encodeValue((select(index, ...))) end
+      return table.concat(out)
+    end,
+  }
+  local function decodeArgs(payload)
+    local head, position, count = payload:byte(1), 2, 0
+    if head >= 144 and head <= 159 then count = head - 144
+    elseif head == 220 then count, position = payload:byte(2) * 256 + payload:byte(3), 4
+    else error('payload is not an array: ' .. tostring(head)) end
+    local out = { n = count }
+    for index = 1, count do
+      local marker = payload:byte(position)
+      if marker == 192 then position = position + 1
+      elseif marker == 194 or marker == 195 then out[index], position = marker == 195, position + 1
+      elseif marker < 128 then out[index], position = marker, position + 1
+      elseif marker == 205 then
+        out[index], position = payload:byte(position + 1) * 256 + payload:byte(position + 2), position + 3
+      elseif marker >= 160 and marker <= 191 then
+        local length = marker - 160
+        out[index], position = payload:sub(position + 1, position + length), position + 1 + length
+      elseif marker == 217 then
+        local length = payload:byte(position + 1)
+        out[index], position = payload:sub(position + 2, position + 1 + length), position + 2 + length
+      else error('unsupported marker ' .. tostring(marker)) end
+    end
+    assert(position == #payload + 1, 'bytes left behind the last argument')
+    return out
+  end
+
+  function TriggerServerEventInternal(eventName, payload, length)
+    sent[#sent + 1] = { name = eventName, payload = payload, length = length }
+  end
+  function TriggerLatentServerEventInternal(eventName, payload, length, bps)
+    sent[#sent + 1] = { name = eventName, payload = payload, length = length, bps = bps, latent = true }
+  end
+  function TriggerServerEvent(eventName, ...)
+    local payload = msgpack.pack_args(...)
+    return TriggerServerEventInternal(eventName, payload, payload:len())
+  end
+  function TriggerLatentServerEvent(eventName, bps, ...)
+    local payload = msgpack.pack_args(...)
+    return TriggerLatentServerEventInternal(eventName, payload, payload:len(), bps)
+  end
+  local rawServerBridge, rawLatentBridge = TriggerServerEventInternal, TriggerLatentServerEventInternal
+
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function(eventName, _, _, rpcName)
+      intents[#intents + 1] = eventName .. '|' .. tostring(rpcName)
+      return eventName ~= '__cfx_export_Wails_forged'
+    end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+`;
+
+const luaRawBridgeResults = runLuaVector(`
+  ${bridgeVectorHarness("GlobalState = { wailsEventSubstitutionSeed = string.rep('ab', 32) }")}
+  ${sharedLua}
+  assert(TriggerServerEventInternal ~= rawServerBridge, 'the raw network bridge must be routed')
+  assert(TriggerLatentServerEventInternal ~= rawLatentBridge, 'the raw latent bridge must be routed')
+  local managed = function(source)
+    return assert(load('return function(...) ' .. source .. ' end', '@managed_resource/network.lua'))()
+  end
+
+  -- Before Wails is ready the bridge tokenizes like the public bootstrap send does.
+  local bootPayload = msgpack.pack_args('x', 7)
+  TriggerServerEventInternal('boot:event', bootPayload, #bootPayload)
+  assert(#sent == 1 and sent[1].name ~= 'boot:event', 'a bootstrap bridge send must leave the plaintext name')
+  local boot = decodeArgs(sent[1].payload)
+  assert(boot.n == 3 and type(boot[1]) == 'string' and #boot[1] > 0, 'signature must lead the arguments')
+  assert(boot[2] == 'x' and boot[3] == 7, 'arguments must follow the signature unchanged')
+  assert(sent[1].length == #sent[1].payload, 'the length argument must describe the rewritten payload')
+
+  ${activateLuaInstalledRuntime}
+  sent = {}
+
+  -- A call from the resource's own file: routed, signed, intent registered.
+  managed('local p = msgpack.pack_args(...) TriggerServerEventInternal("inventory:bridge", p, #p)')('a', 1, nil, true, 'd')
+  assert(#sent == 1 and sent[1].name ~= 'inventory:bridge')
+  local routed = decodeArgs(sent[1].payload)
+  assert(routed.n == 6 and type(routed[1]) == 'string')
+  assert(routed[2] == 'a' and routed[3] == 1 and routed[4] == nil and routed[5] == true and routed[6] == 'd',
+    'nil holes and value types must survive the splice')
+  assert(sent[1].length == #sent[1].payload)
+  assert(intents[1] == 'inventory:bridge|', 'the bridge intent names the event: ' .. tostring(intents[1]))
+
+  -- Latent: bps and length are carried over.
+  managed('local p = msgpack.pack_args(...) TriggerLatentServerEventInternal("inventory:bridge", p, #p, 4096)')('big')
+  assert(sent[2].latent == true and sent[2].bps == 4096 and sent[2].name ~= 'inventory:bridge')
+  assert(decodeArgs(sent[2].payload).n == 2 and sent[2].length == #sent[2].payload)
+
+  -- The public API goes through the same bridge afterwards and must be signed exactly once.
+  managed('TriggerServerEvent("inventory:take", 7)')()
+  assert(#sent == 3 and sent[3].name ~= 'inventory:take')
+  local publicCall = decodeArgs(sent[3].payload)
+  assert(publicCall.n == 2 and type(publicCall[1]) == 'string' and publicCall[2] == 7,
+    'a call through the public wrapper must not be signed twice')
+  managed('TriggerLatentServerEvent("inventory:take", 2048, 8)')()
+  assert(sent[4].latent == true and sent[4].bps == 2048 and decodeArgs(sent[4].payload).n == 2)
+  assert(#intents == 4, 'a routed public call must not register a second intent at the bridge')
+
+  -- Array header boundaries: no arguments, fixarray 15 -> array16, and past it.
+  managed('local p = msgpack.pack_args() TriggerServerEventInternal("inventory:bridge", p, #p)')()
+  assert(decodeArgs(sent[5].payload).n == 1)
+  local fifteen, twenty = {}, {}
+  for index = 1, 15 do fifteen[index] = index end
+  for index = 1, 20 do twenty[index] = index end
+  managed('local p = msgpack.pack_args(...) TriggerServerEventInternal("inventory:bridge", p, #p)')(table.unpack(fifteen))
+  local fifteenOut = decodeArgs(sent[6].payload)
+  assert(fifteenOut.n == 16 and fifteenOut[2] == 1 and fifteenOut[16] == 15)
+  assert(sent[6].payload:byte(1) == 220, 'fifteen arguments plus the signature need an array16 header')
+  managed('local p = msgpack.pack_args(...) TriggerServerEventInternal("inventory:bridge", p, #p)')(table.unpack(twenty))
+  local twentyOut = decodeArgs(sent[7].payload)
+  assert(twentyOut.n == 21 and twentyOut[2] == 1 and twentyOut[21] == 20)
+
+  -- A framework callback transport binds its callback name.
+  managed('local p = msgpack.pack_args(...) TriggerServerEventInternal("esx:triggerServerCallback", p, #p)')('inventory:get', 3)
+  assert(intents[#intents] == 'esx:triggerServerCallback|inventory:get', tostring(intents[#intents]))
+  assert(#sent == 8 and decodeArgs(sent[8].payload).n == 3)
+
+  -- Ignored events, and a name Wails refuses, behave as on the public path.
+  local ignoredPayload = msgpack.pack_args('keep', 1)
+  managed('local p = msgpack.pack_args(...) TriggerServerEventInternal("mapmanager:changeGameType", p, #p)')('keep', 1)
+  assert(sent[9].name == 'mapmanager:changeGameType' and sent[9].payload == ignoredPayload,
+    'an ignored event must reach the primitive untouched')
+  local before = #sent
+  managed('local p = msgpack.pack_args(...) TriggerServerEventInternal("__cfx_export_Wails_forged", p, #p)')(1)
+  assert(#sent == before, 'a refused bridge intent must not send')
+
+  -- Code with no frame of this resource's files: reported by the public path, dropped here too.
+  local unmanagedPayload = msgpack.pack_args('x')
+  TriggerServerEventInternal('inventory:executor', unmanagedPayload, #unmanagedPayload)
+  assert(#sent == before, 'a bridge call without a managed caller must not send')
+
+  return #sent, #intents, boot.n, routed.n, fifteenOut.n
+`, 5);
+assert.deepEqual(luaRawBridgeResults, [9, 9, 3, 6, 16]);
+
+const luaRawBridgeNoSeedResults = runLuaVector(`
+  ${bridgeVectorHarness('GlobalState = {}')}
+  ${sharedLua}
+  ${activateLuaInstalledRuntime}
+  sent = {}
+  local payload = msgpack.pack_args('x', 1)
+  TriggerServerEventInternal('hardcap:playerActivated', payload, #payload)
+  assert(#sent == 1 and sent[1].name == 'hardcap:playerActivated' and sent[1].payload == payload,
+    'before the seed lands the plaintext route is the real one and must carry no signature')
+  return #sent
+`, 1);
+assert.deepEqual(luaRawBridgeNoSeedResults, [1]);
+
+// The splice relies on a packed call being one array. A runtime whose msgpack.pack_args does not
+// produce that layout (or has none) must keep the primitive exactly as Cfx made it.
+const luaRawBridgeLayoutResults = runLuaVector(`
+  ${bridgeVectorHarness("GlobalState = { wailsEventSubstitutionSeed = string.rep('ab', 32) }")}
+  msgpack = { pack_args = function(...) return table.concat({ ... }, '') end }
+  ${sharedLua}
+  ${activateLuaInstalledRuntime}
+  return TriggerServerEventInternal == rawServerBridge and TriggerLatentServerEventInternal == rawLatentBridge
+    and 'untouched' or 'routed'
+`, 1);
+assert.deepEqual(luaRawBridgeLayoutResults, ["untouched"]);
+
 // Run the shipped substitution against its former byte loop. Every byte, unmapped controls,
 // percent replacements and tostring inputs must survive exactly, with only one return value.
 const luaEventSubstitutionSource = sharedLua.slice(

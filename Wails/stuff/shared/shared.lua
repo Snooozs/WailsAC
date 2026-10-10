@@ -2271,6 +2271,165 @@ else
             return sendManagedLatentServerEvent(eventName, bps, ...)
         end
     end
+
+    -- The raw network bridges. Cfx implements TriggerServerEvent as msgpack_pack_args plus a global
+    -- lookup of TriggerServerEventInternal, so the wrappers above are only one way in: a resource that
+    -- packs its own payload and calls the bridge (sky_phone's bridge/network.lua does, for its only
+    -- callback channel) never reaches them, arrives under its plaintext name without a signature and
+    -- trips the plaintext route. The bridges get the same decision as the public API, applied to the
+    -- packed payload: tokenized name, routing signature as the leading argument, the managed-caller
+    -- and bridge-intent steps for a call from the resource itself. Calls this file already routed
+    -- (the public wrappers forward through here), ignored events and anything before the seed lands
+    -- go to the primitive untouched.
+    --
+    -- The signature is spliced into the payload bytes: a packed call is one MessagePack array of its
+    -- arguments, so the leading element goes in behind the array header. Decoding and re-encoding
+    -- would change nil holes and number types, and costs a pass over every callback. The layout is
+    -- probed against msgpack.pack_args when this file loads; if the runtime does not produce it the
+    -- bridges stay untouched, which is the behaviour from before this block existed.
+    -- One table, one local: this is the client branch's main scope and it is close to the 200-local
+    -- limit.
+    local bridge = { byte = string.byte, char = string.char, layoutOk = false }
+    originalPcall(function()
+        bridge.raw = _G.TriggerServerEventInternal
+        bridge.rawLatent = _G.TriggerLatentServerEventInternal
+    end)
+    if not guardOnly and originalType(bridge.raw) == 'function'
+        and originalType(bridge.rawLatent) == 'function' and originalType(msgpack) == 'table'
+    then
+        local twoOk, two = originalPcall(function() return msgpack.pack_args('a', 'b') end)
+        local noneOk, none = originalPcall(function() return msgpack.pack_args() end)
+        bridge.layoutOk = twoOk and noneOk and two == '\146\161a\161b' and none == '\144'
+    end
+
+    -- Returns the payload with `element` (a short ASCII string) as a new first argument, or nil when
+    -- the payload is not an array this function can extend.
+    function bridge.prepend(payload, element)
+        local length = #element
+        if length > 255 then return nil end
+        local head = bridge.byte(payload, 1)
+        if head == nil then return nil end
+        local packed = (length < 32 and bridge.char(160 + length) or bridge.char(217, length)) .. element
+        if head >= 144 and head <= 158 then
+            return bridge.char(head + 1) .. packed .. originalStringSub(payload, 2)
+        elseif head == 159 then
+            return '\220\0\16' .. packed .. originalStringSub(payload, 2)
+        elseif head == 220 then
+            local high, low = bridge.byte(payload, 2, 3)
+            if low == nil then return nil end
+            local count = high * 256 + low + 1
+            if count > 65535 then return '\221\0\1\0\0' .. packed .. originalStringSub(payload, 4) end
+            return bridge.char(220, originalMathFloor(count / 256), count % 256) .. packed
+                .. originalStringSub(payload, 4)
+        elseif head == 221 then
+            local b1, b2, b3, b4 = bridge.byte(payload, 2, 5)
+            if b4 == nil then return nil end
+            local count = ((b1 * 256 + b2) * 256 + b3) * 256 + b4 + 1
+            if count > 4294967295 then return nil end
+            return bridge.char(221, originalMathFloor(count / 16777216) % 256,
+                originalMathFloor(count / 65536) % 256, originalMathFloor(count / 256) % 256, count % 256)
+                .. packed .. originalStringSub(payload, 6)
+        end
+        return nil
+    end
+
+    -- First argument of a packed call when it is a string: the callback name an RPC transport
+    -- (esx:triggerServerCallback and friends) carries, which the bridge intent binds to.
+    function bridge.firstString(payload)
+        local head = bridge.byte(payload, 1)
+        local offset
+        if head == nil then return nil
+        elseif head >= 145 and head <= 159 then offset = 2
+        elseif head == 220 then offset = 4
+        elseif head == 221 then offset = 6
+        else return nil end
+        local marker = bridge.byte(payload, offset)
+        if marker == nil then return nil end
+        local length, start
+        if marker >= 160 and marker <= 191 then length, start = marker - 160, offset + 1
+        elseif marker == 217 then length, start = bridge.byte(payload, offset + 1), offset + 2
+        else return nil end
+        if length == nil or #payload < start + length - 1 then return nil end
+        return originalStringSub(payload, start, start + length - 1)
+    end
+
+    function bridge.sendRouted(latent, eventName, payload, bps)
+        local sendName, sendPayload = eventName, payload
+        refreshEventSubstitution()
+        if eventTokenizationReady() then
+            local tokenName = convertEvent(eventName)
+            if originalType(tokenName) == 'string' then
+                local signed = bridge.prepend(payload, generateRoutingSignature())
+                if signed == nil then
+                    dropDiagnostics.report('server-event-dropped', eventName, 'bridge-payload-unreadable')
+                    return nil
+                end
+                sendName, sendPayload = tokenName, signed
+            end
+        end
+        if latent then return bridge.rawLatent(sendName, sendPayload, #sendPayload, bps) end
+        return bridge.raw(sendName, sendPayload, #sendPayload)
+    end
+
+    -- The managed send for a bridge call: caller walk, injected-caller report, authorization,
+    -- dispatch. Virtualized, like sendManagedServerEvent, and reached by tail call for the same
+    -- reason: managedCallerInfo has to see the resource's own frame.
+    function bridge.sendManaged(latent, eventName, payload, bps)
+        local caller = managedCallerInfo()
+        if originalType(caller) ~= 'table' and reportInjectedServerEvent then
+            reportInjectedServerEvent(latent and 'TriggerLatentServerEvent' or 'TriggerServerEvent', eventName)
+        end
+        local args = { n = 0 }
+        -- Only an RPC transport has a callback name to bind; installedRpcName answers nil for the rest.
+        if installedRpcName(eventName, 'probe') ~= nil then
+            local first = bridge.firstString(payload)
+            if first ~= nil then args[1], args.n = first, 1 end
+        end
+        local allowed, state = authorizeInstalledServerEvent(eventName, caller, args)
+        if allowed == true or state == 'pending' then
+            return bridge.sendRouted(latent, eventName, payload, bps)
+        end
+        dropDiagnostics.report('server-event-dropped', eventName, state or 'refused')
+        return nil
+    end
+
+    -- Whether this call is one this file has to route: not already a routed name, not ignored, and
+    -- the seed is there. Pass-through layer, no decisions beyond that.
+    bridge.eligible = function(eventName, payload) LPH_ATTRIBUTES(VM(NONE))
+        if originalType(payload) ~= 'string' or not validEventName(eventName) then return false end
+        if not refreshEventSubstitution() then return false end
+        if unconvertEvent(eventName) ~= nil then return false end
+        return not isIgnoredEvent(eventName)
+    end
+
+    if bridge.layoutOk then
+        rawset(_G, 'TriggerServerEventInternal', function(eventName, payload, payloadLength) LPH_ATTRIBUTES(VM(NONE))
+            if not bridge.eligible(eventName, payload) then
+                return bridge.raw(eventName, payload, payloadLength)
+            end
+            if wailsRuntimeBootstrapPending() then
+                return bridge.sendRouted(false, eventName, payload, nil)
+            end
+            if not wailsRuntimeExportsReady then
+                dropDiagnostics.notReady(eventName)
+                return nil
+            end
+            return bridge.sendManaged(false, eventName, payload, nil)
+        end)
+        rawset(_G, 'TriggerLatentServerEventInternal', function(eventName, payload, payloadLength, bps) LPH_ATTRIBUTES(VM(NONE))
+            if not bridge.eligible(eventName, payload) then
+                return bridge.rawLatent(eventName, payload, payloadLength, bps)
+            end
+            if wailsRuntimeBootstrapPending() then
+                return bridge.sendRouted(true, eventName, payload, bps)
+            end
+            if not wailsRuntimeExportsReady then
+                dropDiagnostics.notReady(eventName)
+                return nil
+            end
+            return bridge.sendManaged(true, eventName, payload, bps)
+        end)
+    end
 end
 
 local persistentObservationNatives = {
@@ -3013,6 +3172,7 @@ if not isServer then
         'CreateThread', 'CreateThreadNow', 'Wait', 'SetTimeout', 'ClearTimeout', 'AddEventHandler',
         'RemoveEventHandler', 'RegisterNetEvent', 'RegisterServerEvent', 'TriggerEvent',
         'TriggerServerEvent', 'TriggerLatentServerEvent', 'RegisterNUICallback', 'RegisterNuiCallback',
+        'TriggerServerEventInternal', 'TriggerLatentServerEventInternal',
         'SendNUIMessage', 'SendNuiMessage', 'GetCurrentResourceName', 'GetInvokingResource',
         'LoadResourceFile', 'GetResourceState', 'GetResourceMetadata',
     }) do
