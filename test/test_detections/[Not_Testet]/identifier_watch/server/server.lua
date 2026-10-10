@@ -25,6 +25,8 @@
 --      (Client -> Server -> Konsole/Log) einmal sichtbar bewiesen.
 
 local LOG_FILE = 'identifier_watch.log'
+local SESSIONS_FILE = 'identifier_watch.sessions.json'
+local SESSIONS_MAX = 100
 local LOG_MAX_BYTES = 2 * 1024 * 1024
 local KNOWN_TYPES = { 'license', 'license2', 'steam', 'fivem', 'discord', 'xbl', 'live', 'ip' }
 
@@ -33,6 +35,8 @@ if POLL_MS < 250 then POLL_MS = 250 end
 
 local watch = {}            -- src -> { name, baseline, last, since, changes }
 local connectSnapshots = {} -- name -> Momentaufnahme aus playerConnecting
+local connectAttempts = {}  -- name -> Anzahl playerConnecting ohne Join dazwischen
+local sessions = nil        -- license -> { at, name, values } der letzten Session (aus der Datei)
 local clientRate = {}       -- src -> { at, count }
 
 local function safe(fn, ...)
@@ -216,12 +220,87 @@ local function reportOrder(side, src, name, stage, ageMs, oldOrder, newOrder)
     })
 end
 
+local function loadSessions()
+    if sessions then return sessions end
+    sessions = {}
+    local raw = LoadResourceFile(GetCurrentResourceName(), SESSIONS_FILE)
+    if raw and raw ~= '' then
+        local ok, decoded = pcall(json.decode, raw)
+        if ok and type(decoded) == 'table' then sessions = decoded end
+    end
+    return sessions
+end
+
+local function saveSessions()
+    local count = 0
+    for _ in pairs(sessions) do count = count + 1 end
+    if count > SESSIONS_MAX then sessions = {} end
+    local ok, raw = pcall(json.encode, sessions)
+    if ok then SaveResourceFile(GetCurrentResourceName(), SESSIONS_FILE, raw, -1) end
+end
+
+-- Nur Identifier und Tokens gehoeren in den Vergleich zwischen zwei Sessions. Die IP darf sich bei
+-- einem dynamischen Anschluss legitim aendern und wird deshalb nur als Hinweis gemeldet.
+local function sessionRelevant(values)
+    local out = {}
+    for key, value in pairs(values) do
+        if key:match('^identifier:') or key:match('^token:') then out[key] = value end
+    end
+    return out
+end
+
+local function playerKey(values, name)
+    return values['identifier:license'] or values['identifier:license2'] or ('name:' .. tostring(name))
+end
+
+-- Der eigentliche Vergleich "sauber vs. Cheat": dieselbe Person verbindet sich zweimal, und es wird
+-- gesagt, ob Identifier oder Tokens anders sind als beim letzten Mal.
+local function compareWithPreviousSession(src, name, snap)
+    local stored = loadSessions()
+    local key = playerKey(snap.values, name)
+    local current = sessionRelevant(snap.values)
+    local previous = stored[key]
+    if type(previous) ~= 'table' or type(previous.values) ~= 'table' then
+        print('  ^3erste Session dieses Spielers^7 -- noch nichts zum Vergleichen')
+    else
+        local age = math.max(0, os.time() - (tonumber(previous.at) or os.time()))
+        local changes = diff(previous.values, current)
+        if #changes == 0 then
+            print(('  ^2gleich wie in der letzten Session^7 (vor %ds): %d Identifier und Tokens identisch'):format(
+                age, snap.identifierCount + snap.tokenCount))
+        else
+            printChanges('server', src, name, 'seit-letzter-Session', age * 1000, changes)
+            logChanges('server', src, name, 'seit-letzter-Session', age * 1000, changes)
+        end
+        if previous.ip and snap.values['endpoint.ip'] and previous.ip ~= snap.values['endpoint.ip'] then
+            print(('  ^3Hinweis:^7 IP anders als in der letzten Session (%s -> %s)'):format(
+                tostring(previous.ip), tostring(snap.values['endpoint.ip'])))
+        end
+    end
+    stored[key] = { at = os.time(), name = name, ip = snap.values['endpoint.ip'], values = current }
+    saveSessions()
+end
+
 local function printBaseline(src, name, snap)
     print(('^2[identifier_watch]^7 baseline src=%s name=%s: %d Identifier, %d Tokens, Abfrage alle %dms'):format(
         tostring(src), tostring(name), snap.identifierCount, snap.tokenCount, POLL_MS))
+    local keys = {}
+    for key in pairs(snap.values) do
+        if key:match('^identifier:') or key:match('^token:') then keys[#keys + 1] = key end
+    end
+    table.sort(keys)
+    for _, key in ipairs(keys) do
+        print(('  %-22s %s'):format(key, snap.values[key]))
+    end
     for _, problem in ipairs(snap.problems) do
         print(('  ^3!! API-Widerspruch:^7 %s'):format(problem))
     end
+    local attempts = connectAttempts[name]
+    if attempts and attempts > 1 then
+        print(('  ^3!! wiederholtes playerConnecting:^7 %dx vor diesem Join'):format(attempts))
+    end
+    connectAttempts[name] = nil
+    compareWithPreviousSession(src, name, snap)
     appendLog({
         ts = os.date('%Y-%m-%d %H:%M:%S'),
         event = 'baseline',
@@ -257,6 +336,7 @@ end
 
 AddEventHandler('playerConnecting', function(name)
     local src = source
+    connectAttempts[name] = (connectAttempts[name] or 0) + 1
     local snap = snapshot(src)
     if snap then connectSnapshots[name] = snap end
     CreateThread(function()
@@ -277,10 +357,10 @@ end)
 AddEventHandler('playerDropped', function(reason)
     local src = source
     local state = watch[src]
-    if state and state.changes > 0 then
-        print(('^3[identifier_watch]^7 src=%s name=%s getrennt (%s): %d Aenderung(en) in %ds Session'):format(
-            tostring(src), tostring(state.name), tostring(reason), state.changes,
-            math.floor((GetGameTimer() - state.since) / 1000)))
+    if state then
+        print(('^3[identifier_watch]^7 src=%s name=%s getrennt (%s) nach %ds Session, %d Aenderung(en)'):format(
+            tostring(src), tostring(state.name), tostring(reason),
+            math.floor((GetGameTimer() - state.since) / 1000), state.changes))
     end
     watch[src] = nil
     clientRate[src] = nil
