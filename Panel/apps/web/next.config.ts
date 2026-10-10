@@ -1,30 +1,9 @@
 import type { NextConfig } from "next";
 import path from "node:path";
 
-const apiUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001";
-const apiOrigin = new URL(apiUrl).origin;
-const wsOrigin = apiOrigin.replace(/^http/, "ws");
-const scriptSources = ["'self'", "'unsafe-inline'"];
-if (process.env.NODE_ENV !== "production") scriptSources.push("'unsafe-eval'");
-
-const contentSecurityPolicy = [
-  "default-src 'self'",
-  "base-uri 'self'",
-  `script-src ${scriptSources.join(" ")}`,
-  "style-src 'self' 'unsafe-inline'",
-  `img-src 'self' data: blob: https://cdn.discordapp.com ${apiOrigin}`,
-  "font-src 'self' data:",
-  `connect-src 'self' ${apiOrigin} ${wsOrigin}`,
-  `media-src 'self' blob: ${apiOrigin}`,
-  "worker-src 'self' blob:",
-  "object-src 'none'",
-  "frame-src 'none'",
-  "frame-ancestors 'none'",
-  "form-action 'self'",
-].join("; ");
-
+// The Content-Security-Policy is no longer set here. A static policy cannot carry a per-request
+// nonce, so proxy.ts sets it on every document response (see lib/content-security-policy.ts).
 const securityHeaders = [
-  { key: "Content-Security-Policy", value: contentSecurityPolicy },
   { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
   { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=(), payment=(), usb=()" },
   { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },

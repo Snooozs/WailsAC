@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import { Anton, Inter, JetBrains_Mono } from "next/font/google";
+import { headers } from "next/headers";
 import "./globals.css";
 
 import { Providers } from "@/components/providers";
@@ -25,11 +26,14 @@ export const metadata: Metadata = {
   description: "Wails Anti-Cheat – Server and license management",
 };
 
-export default function RootLayout({
+export default async function RootLayout({
   children,
 }: Readonly<{
   children: React.ReactNode;
 }>) {
+  // Reading the nonce makes every page render per request. Next applies the proxy's CSP nonce only to
+  // dynamic pages, so a statically prerendered page would ship inline scripts the policy blocks.
+  const nonce = (await headers()).get("x-nonce") ?? undefined;
   return (
     <html
       lang="de"
@@ -37,7 +41,7 @@ export default function RootLayout({
       suppressHydrationWarning
     >
       <body className="min-h-screen antialiased">
-        <Providers>{children}</Providers>
+        <Providers nonce={nonce}>{children}</Providers>
       </body>
     </html>
   );

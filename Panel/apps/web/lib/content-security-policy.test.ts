@@ -1,0 +1,35 @@
+import { describe, expect, it } from "vitest";
+import { buildContentSecurityPolicy, createCspNonce } from "./content-security-policy";
+
+function scriptSrc(policy: string): string[] {
+  const directive = policy.split("; ").find((part) => part.startsWith("script-src "));
+  return directive ? directive.slice("script-src ".length).split(" ") : [];
+}
+
+describe("content security policy", () => {
+  it("never allows inline scripts without the request nonce", () => {
+    const policy = buildContentSecurityPolicy("abc123", false);
+    expect(scriptSrc(policy)).toEqual(["'self'", "'nonce-abc123'"]);
+    expect(policy).not.toMatch(/script-src[^;]*'unsafe-inline'/);
+  });
+
+  it("keeps eval out of production and allows it only in development", () => {
+    expect(scriptSrc(buildContentSecurityPolicy("n", false))).not.toContain("'unsafe-eval'");
+    expect(scriptSrc(buildContentSecurityPolicy("n", true))).toContain("'unsafe-eval'");
+  });
+
+  it("keeps the framing and form restrictions", () => {
+    const policy = buildContentSecurityPolicy("n", false);
+    expect(policy).toContain("frame-ancestors 'none'");
+    expect(policy).toContain("object-src 'none'");
+    expect(policy).toContain("form-action 'self'");
+  });
+
+  it("creates a different base64 nonce for every response", () => {
+    const first = createCspNonce();
+    const second = createCspNonce();
+    expect(first).toMatch(/^[A-Za-z0-9+/]+=*$/);
+    expect(first).not.toBe(second);
+    expect(Buffer.from(first, "base64")).toHaveLength(16);
+  });
+});
