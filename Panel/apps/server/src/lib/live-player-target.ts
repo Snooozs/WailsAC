@@ -19,27 +19,42 @@ export type LivePlayerTarget = {
   resourceBootId: string;
 };
 
-export async function resolveLivePlayerTarget(
-  licenseId: string,
-  playerId: number
-): Promise<LivePlayerTarget | null> {
+type LiveTarget = z.infer<typeof liveTargetSchema>;
+
+async function readLiveSnapshot(licenseId: string): Promise<LiveTarget[]> {
   const raw = await redis.get(`license:${licenseId}:live-players`);
-  if (!raw) return null;
+  if (!raw) return [];
   let value: unknown;
   try {
     value = JSON.parse(raw);
   } catch {
-    return null;
+    return [];
   }
   const snapshot = liveSnapshotSchema.safeParse(value);
-  if (!snapshot.success) return null;
-  const player = snapshot.data.find((candidate) => candidate.id === playerId);
-  return player ? {
+  return snapshot.success ? snapshot.data : [];
+}
+
+function toLivePlayerTarget(player: LiveTarget): LivePlayerTarget {
+  return {
     playerId: player.id,
     playerLicense: player.license,
     connectionEpoch: player.connectionEpoch,
     resourceBootId: player.resourceBootId,
-  } : null;
+  };
+}
+
+export async function resolveLivePlayerTarget(
+  licenseId: string,
+  playerId: number
+): Promise<LivePlayerTarget | null> {
+  const player = (await readLiveSnapshot(licenseId)).find((candidate) => candidate.id === playerId);
+  return player ? toLivePlayerTarget(player) : null;
+}
+
+/** Every live connection of the license. Ban handling uses this to find a banned player by
+ * identity, not by the serverId a Multistream page happens to show. */
+export async function listLivePlayerTargets(licenseId: string): Promise<LivePlayerTarget[]> {
+  return (await readLiveSnapshot(licenseId)).map(toLivePlayerTarget);
 }
 
 export function matchesLivePlayerTarget(

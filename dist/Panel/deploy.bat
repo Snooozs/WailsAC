@@ -121,7 +121,16 @@ for %%A in ("%TARFILE%") do echo       %%~zA bytes
 
 rem --------------------------------------------------------------- upload
 echo [2/3] Uploading ...
-scp -i "%SSH_KEY%" -o StrictHostKeyChecking=accept-new "%TARFILE%" "%SSH_HOST%:/tmp/wails-panel-%RELEASE%.tar"
+rem Root-owned 0700 directory. A predictable name in the world-writable /tmp let another local
+rem account pre-create the file and swap it between upload and extraction.
+ssh -i "%SSH_KEY%" -o StrictHostKeyChecking=accept-new "%SSH_HOST%" "install -d -m 700 /root/wails-deploy"
+if errorlevel 1 (
+    echo ERROR: could not create the remote upload directory.
+    del /q "%TARFILE%" 2>nul
+    pause
+    exit /b 1
+)
+scp -i "%SSH_KEY%" -o StrictHostKeyChecking=accept-new "%TARFILE%" "%SSH_HOST%:/root/wails-deploy/wails-panel-%RELEASE%.tar"
 if errorlevel 1 (
     echo ERROR: upload failed.
     del /q "%TARFILE%" 2>nul
@@ -136,7 +145,7 @@ echo.
 rem `tr -d '\r'` because this repo is checked out with CRLF on Windows and bash would otherwise
 rem choke on the carriage returns in the piped script.
 ssh -i "%SSH_KEY%" -o StrictHostKeyChecking=accept-new "%SSH_HOST%" ^
-    "SERVICES='%SERVICES%' RELEASE='%RELEASE%' TARBALL='/tmp/wails-panel-%RELEASE%.tar' bash -c 'tr -d \"\r\" | bash -s'" < "%~dp0deploy-remote.sh"
+    "SERVICES='%SERVICES%' RELEASE='%RELEASE%' TARBALL='/root/wails-deploy/wails-panel-%RELEASE%.tar' bash -c 'tr -d \"\r\" | bash -s'" < "%~dp0deploy-remote.sh"
 set "RC=%errorlevel%"
 
 echo.

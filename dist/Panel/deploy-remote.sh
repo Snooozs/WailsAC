@@ -5,6 +5,10 @@
 # reordered: the migrate image is rebuilt and the migrations applied BEFORE any application
 # container is replaced, and `current` is only moved after the health checks pass.
 set -euo pipefail
+# Everything this script writes (the extracted release, status files, maintenance page) is private
+# to root. Without this, a default umask leaves the database dump and the release readable to
+# every local account on the host.
+umask 077
 
 : "${RELEASE:?RELEASE not set}"
 : "${TARBALL:?TARBALL not set}"
@@ -22,6 +26,12 @@ FULL_DEPLOY=1
 
 say() { printf '\n\033[1;36m==> %s\033[0m\n' "$*"; }
 fail() { printf '\n\033[1;31mFAILED: %s\033[0m\n' "$*" >&2; exit 1; }
+# Only the root-owned 0700 upload directory that deploy.bat creates is accepted. The old /tmp path
+# was predictable and writable by every local account.
+case "$TARBALL" in
+  /root/wails-deploy/*) ;;
+  *) fail "TARBALL must live in /root/wails-deploy, got $TARBALL" ;;
+esac
 
 for service in $APP_SERVICES; do
   case " $ALL_SERVICES " in *" $service "*) ;; *) fail "unknown service in SERVICES: $service" ;; esac

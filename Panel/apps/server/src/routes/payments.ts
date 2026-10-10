@@ -229,9 +229,12 @@ export async function handleHeleketWebhook(req: Request, res: Response) {
 async function deliverPayment(orderId: string, heleketUuid?: string) {
   // Claim and delivery share one transaction. If license creation fails, isCompleted rolls back
   // too, so a provider retry can recover instead of leaving a paid order undelivered forever.
+  // An earlier fail, wrong_amount, cancel or system_fail report does not block delivery: money
+  // that arrives later still makes this a paid order, and refusing it would leave a paying
+  // customer without a license.
   await db.$transaction(async (tx) => {
     const claim = await tx.pendingPayment.updateMany({
-      where: { orderId, isCompleted: false, isFailed: false },
+      where: { orderId, isCompleted: false },
       data: { isCompleted: true },
     });
     if (claim.count === 0) return;

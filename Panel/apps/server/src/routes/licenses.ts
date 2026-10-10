@@ -429,13 +429,20 @@ const settingsSchemaV2 = z.preprocess(
  * reasons, which every customer owner holds for their own license. */
 const ADMIN_ONLY_SETTING_KEYS = ["DevMode", "AutoUpdate"] as const;
 
+/** Lists that decide which players, scripts or clientloader targets a detection leaves alone.
+ * A delegated CONFIGURATION member must not be able to exempt themselves from detections, so only
+ * the license owner and platform admins may change them. Detection toggles stay editable by every
+ * member with CONFIGURATION. */
+const OWNER_ONLY_SETTING_KEYS = ["BypassGroups", "IgnoredScripts", "ClientLoaderBlacklist"] as const;
+
 /** A non-admin may submit the whole settings object (the dashboard sends it wholesale), so the
- * admin-only keys are restored from the stored row rather than rejected. Rejecting would make an
+ * restricted keys are restored from the stored row rather than rejected. Rejecting would make an
  * ordinary save fail for a field the user never saw. */
 function preserveAdminOnlySettings(
   incoming: LicenseSettings,
   stored: LicenseSettings,
   callerIsPlatformAdmin: boolean,
+  callerIsLicenseOwner: boolean,
 ): LicenseSettings {
   if (callerIsPlatformAdmin) return incoming;
   const preserved = { ...incoming } as LicenseSettings;
@@ -443,6 +450,15 @@ function preserveAdminOnlySettings(
     // A row written before these keys existed has no stored value; fall back to the shipped
     // default rather than writing `undefined` into the policy snapshot.
     preserved[key] = stored[key] ?? RUNTIME_LICENSE_SETTINGS_DEFAULTS[key];
+  }
+  if (!callerIsLicenseOwner) {
+    const writable = preserved as Record<string, unknown>;
+    for (const key of OWNER_ONLY_SETTING_KEYS) {
+      // Keys without a stored value stay absent instead of being written as `undefined`.
+      const storedValue = (stored as Record<string, unknown>)[key];
+      if (storedValue === undefined) delete writable[key];
+      else writable[key] = storedValue;
+    }
   }
   return preserved;
 }
@@ -462,6 +478,7 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
     withLicenseSettingsDefaults(parsed.data as LicenseSettings),
     withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings),
     req.user!.isAdmin === true,
+    license.ownerId === req.user!.id,
   );
   const configuration = withLicenseConfigurationDefaults(
     license.configuration as LicenseConfiguration
@@ -515,6 +532,7 @@ licensesRouter.patch("/licenses/:id/policy", async (req, res) => {
     withLicenseSettingsDefaults(parsed.data.settings as LicenseSettings),
     withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings),
     req.user!.isAdmin === true,
+    license.ownerId === req.user!.id,
   );
   const compatibilityErrors = legacyDetectionPolicyCompatibilityErrors(
     configuration,

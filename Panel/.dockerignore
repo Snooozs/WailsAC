@@ -16,6 +16,8 @@ apps/*/dist/
 **/*.tsbuildinfo
 
 .git/
-.env
-.env.local
-.env.*.local
+# Every env file stays out of the build context, including `.env.production`. The earlier list
+# only covered `.env`, `.env.local` and `.env.*.local`, so production secrets reached the builder
+# layers. Runtime values come from compose, not from files baked into an image.
+**/.env
+**/.env.*

@@ -3,7 +3,8 @@ import { z } from "zod";
 import { db } from "@wails/database";
 import { getLicenseForPermission, isLicenseAdminTier } from "../lib/license-access.js";
 import { serializeBan } from "../serialize.js";
-import { publishLicenseEvent } from "../realtime/hub.js";
+import { publishDownstreamEventRequired, publishLicenseEvent } from "../realtime/hub.js";
+import { listLivePlayerTargets, type LivePlayerTarget } from "../lib/live-player-target.js";
 import { getInternalEvidenceToken } from "@wails/crypto";
 import { EVIDENCE_CAPTURE_ID_REGEX } from "@wails/types";
 
@@ -37,6 +38,35 @@ const createBanSchema = z.object({
   reason: z.string().min(1).max(500),
 });
 
+/** A ban row stops a player only at their next connect. Someone already on the server keeps
+ * playing until the FXServer drops them, so every live connection that belongs to the banned
+ * player is kicked now. The ban is committed before this runs. A failed read or dispatch is logged
+ * and not turned into an error, because the ban itself stands. */
+async function kickLiveBannedPlayers(licenseId: string, bannedIdentifiers: string[]): Promise<void> {
+  let targets: LivePlayerTarget[];
+  try {
+    targets = await listLivePlayerTargets(licenseId);
+  } catch (error) {
+    console.error(`Failed to read live players for the ban kick on ${licenseId}`, error);
+    return;
+  }
+  const banned = new Set(bannedIdentifiers);
+  for (const target of targets) {
+    if (!banned.has(target.playerLicense)) continue;
+    try {
+      await publishDownstreamEventRequired(licenseId, {
+        type: "player:kick",
+        serverId: target.playerId,
+        playerLicense: target.playerLicense,
+        connectionEpoch: target.connectionEpoch,
+        resourceBootId: target.resourceBootId,
+      });
+    } catch (error) {
+      console.error(`Failed to dispatch the ban kick for ${licenseId}/${target.playerId}`, error);
+    }
+  }
+}
+
 bansRouter.post("/licenses/:id/bans", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_BANS");
   if (!license) return res.status(404).json({ error: "not_found" });
@@ -66,6 +96,8 @@ bansRouter.post("/licenses/:id/bans", async (req, res) => {
       include: { player: true, identifiers: true },
     });
   });
+
+  await kickLiveBannedPlayers(license.id, player.identifiers.map((identifier) => identifier.value));
 
   // WS fan-out always carries the full reason - one publish reaches every connected member
   // regardless of role, so per-recipient redaction happens in the hub itself (see

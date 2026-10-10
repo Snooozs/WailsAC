@@ -826,6 +826,77 @@ describe("license settings authorization", () => {
     }
   );
 
+  it.each([
+    ["a delegated CONFIGURATION member", "member-1", "stored-group"],
+    ["the license owner", "owner-1", "posted-group"],
+  ])(
+    "lets %s change BypassGroups only when entitled",
+    async (_label, callerId, expectedName) => {
+      // A member may toggle detections, but the exemption list decides which players a detection
+      // leaves alone. Only the license owner or a platform admin may replace it.
+      const group = (name: string) => ({
+        kind: "player" as const,
+        name,
+        enabled: true,
+        identifiers: ["license:abc"],
+        aceObjects: [],
+        detections: [],
+        allDetections: true,
+      });
+      const configuration = withLicenseConfigurationDefaults({});
+      getLicenseForPermissionMock.mockResolvedValue({
+        id: "license-1",
+        ownerId: "owner-1",
+        serverIp: "203.0.113.10",
+        configuration,
+        settings: { BypassGroups: [group("stored-group")] },
+      });
+      updateLicenseWithPolicyRevisionMock.mockResolvedValue({
+        id: "license-1",
+        policyRevision: 9,
+        configuration,
+        settings: withLicenseSettingsDefaults({}),
+      });
+      publishLicensePolicySnapshotMock.mockResolvedValue(1);
+
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        req.user = {
+          id: callerId,
+          username: callerId,
+          email: `${callerId}@example.test`,
+          isAdmin: false,
+        };
+        next();
+      });
+      app.use(licensesRouter);
+      await new Promise<void>((resolve, reject) => {
+        httpServer = app.listen(0, "127.0.0.1", (error?: Error) => {
+          if (error) reject(error);
+          else resolve();
+        });
+      });
+      const address = httpServer!.address();
+      if (!address || typeof address === "string") throw new Error("missing_test_address");
+
+      const response = await fetch(
+        `http://127.0.0.1:${address.port}/licenses/license-1/settings`,
+        {
+          method: "PATCH",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ BypassGroups: [group("posted-group")] }),
+        }
+      );
+
+      expect(response.status).toBe(200);
+      const data = updateLicenseWithPolicyRevisionMock.mock.calls[0]?.[1] as {
+        settings: { BypassGroups?: unknown };
+      };
+      expect(data.settings.BypassGroups).toEqual([group(expectedName)]);
+    }
+  );
+
   it("allows a policy rollout regardless of installer coverage metadata", async () => {
     const configuration = withLicenseConfigurationDefaults({});
     const settings = defaultLicenseSettings();
