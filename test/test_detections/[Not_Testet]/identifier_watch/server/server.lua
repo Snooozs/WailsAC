@@ -73,14 +73,28 @@ local function splitEntry(raw)
     return kind or 'unknown', value or tostring(raw)
 end
 
--- Schreibt jeden Listeneintrag unter "<prefix><type>" ab; ein doppelter Typ bekommt "#2", "#3" ...,
--- damit eine zweite license: eine eigene, sichtbare Zeile ist und nichts ueberschreibt.
+-- Schreibt jeden Listeneintrag unter "<prefix><type>" ab. Kommt ein Typ mehrfach vor (bei Tokens
+-- ueblich: derselbe Typ mehrmals), heisst jeder Eintrag "<prefix><type>[<erste 8 Zeichen des Werts>]".
+-- Nach Wert statt nach Position benannt, damit eine andere Reihenfolge derselben Eintraege keine
+-- Aenderung ist und ein getauschter Wert als "entfernt + hinzugekommen" erscheint statt als drei
+-- verschobene Positionen. Ein wirklich doppelter Wert bekommt "#2".
 local function addEntries(prefix, list, values, order)
-    local seen = {}
+    local counts = {}
+    for _, raw in ipairs(list or {}) do
+        local kind = splitEntry(raw)
+        counts[kind] = (counts[kind] or 0) + 1
+    end
     for _, raw in ipairs(list or {}) do
         local kind, value = splitEntry(raw)
-        seen[kind] = (seen[kind] or 0) + 1
-        local key = seen[kind] == 1 and (prefix .. kind) or ('%s%s#%d'):format(prefix, kind, seen[kind])
+        local key = prefix .. kind
+        if counts[kind] > 1 then
+            key = ('%s%s[%s]'):format(prefix, kind, value:sub(1, 8))
+            local copy = 1
+            while values[key] ~= nil do
+                copy = copy + 1
+                key = ('%s%s[%s]#%d'):format(prefix, kind, value:sub(1, 8), copy)
+            end
+        end
         values[key] = value
         order[#order + 1] = key
     end
@@ -212,7 +226,7 @@ local function orderChanged(old, new)
 end
 
 local function reportOrder(side, src, name, stage, ageMs, oldOrder, newOrder)
-    print(('^1[identifier_watch]^7 identifier changed (%s) src=%s name=%s stage=%s nach %ds -- Reihenfolge der Listen'):format(
+    print(('^3[identifier_watch]^7 Reihenfolge der Listen geaendert, Werte unveraendert (%s) src=%s name=%s stage=%s nach %ds'):format(
         side, tostring(src), tostring(name), stage, math.floor((ageMs or 0) / 1000)))
     print(('  vorher: %s'):format(oldOrder))
     print(('  jetzt:  %s'):format(newOrder))
@@ -228,8 +242,9 @@ local function reportOrder(side, src, name, stage, ageMs, oldOrder, newOrder)
     })
 end
 
--- Was ein Identifier ist, ist bekannt. Bei den Tokens ist die Zahl vor dem Doppelpunkt ein Slot; was
--- jeder Slot misst, ist von FiveM nicht dokumentiert -- geprueft wird hier nur, ob er stabil bleibt.
+-- Was ein Identifier ist, ist bekannt. Bei den Tokens ist die Zahl vor dem Doppelpunkt ein Typ, und
+-- derselbe Typ kann mehrfach vorkommen; was jeder Typ misst, ist von FiveM nicht dokumentiert --
+-- geprueft wird hier nur, ob er stabil bleibt.
 local IDENTIFIER_LABELS = {
     license = 'Rockstar-Lizenz',
     license2 = 'Rockstar-Lizenz (2)',
@@ -244,8 +259,8 @@ local IDENTIFIER_LABELS = {
 local function labelFor(key)
     local kind = key:match('^identifier:([%w_]+)')
     if kind then return IDENTIFIER_LABELS[kind] or 'unbekannter Identifier' end
-    local slot = key:match('^token:(%d+)')
-    if slot then return 'Token Slot ' .. slot end
+    local tokenType = key:match('^token:(%d+)')
+    if tokenType then return 'Token Typ ' .. tokenType end
     return ''
 end
 
@@ -602,8 +617,13 @@ RegisterNetEvent('identifier_watch:clientBaseline', function(values)
     table.sort(keys)
     local name = safe(GetPlayerName, src) or '?'
     print(('^2[identifier_watch]^7 client-baseline src=%s name=%s: %d Werte'):format(tostring(src), name, #keys))
+    local perJoin = {
+        ['player.networkHash'] = true,
+        ['player.serverId'] = true,
+        ['nui.pageLoadId'] = true,
+    }
     for _, key in ipairs(keys) do
-        print(('  %-22s %s'):format(key, show(clean[key])))
+        print(('  %-22s %s%s'):format(key, show(clean[key]), perJoin[key] and '   (wechselt bei jedem Join)' or ''))
     end
     appendLog({
         ts = os.date('%Y-%m-%d %H:%M:%S'),
