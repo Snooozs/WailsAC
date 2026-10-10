@@ -1942,9 +1942,24 @@ function isIgnoredEvent(eventName) {
       return undefined;
     }
 
+    // Cfx's emitNet is msgpack_pack plus a global lookup of TriggerServerEventInternal, so the
+    // wrappers below are only one way in. A resource that packs its own payload and calls the raw
+    // bridge never reached them, never registered a bridge intent, and its event was then refused by
+    // the receiving handler's one-shot intent check. The wrappers mark the name they forward, so the
+    // bridge wrappers further down leave a call this file already authorized alone and give every
+    // other call the public API's decision. JS has no routing signature (that is Lua only), so the
+    // payload is never rewritten.
+    let routedBridgeEvent = null;
+    const markRouted = (trigger) => function (eventName, ...rest) {
+      const previous = routedBridgeEvent;
+      routedBridgeEvent = eventName;
+      try { return trigger(eventName, ...rest); } finally { routedBridgeEvent = previous; }
+    };
+
     for (const triggerName of ["emitNet", "TriggerServerEvent"]) {
-      const originalTrigger = globalThis[triggerName];
-      if (typeof originalTrigger !== "function") continue;
+      const nativeTrigger = globalThis[triggerName];
+      if (typeof nativeTrigger !== "function") continue;
+      const originalTrigger = markRouted(nativeTrigger);
       globalThis[triggerName] = function (eventName, ...args) {
         if (wailsRuntimeBootstrapPending()) return originalTrigger(eventName, ...args);
         if (!wailsRuntimeExportsReady) return undefined;
@@ -1955,8 +1970,9 @@ function isIgnoredEvent(eventName) {
         });
       };
     }
-    const originalLatentTrigger = globalThis.TriggerLatentServerEvent;
-    if (typeof originalLatentTrigger === "function") {
+    const nativeLatentTrigger = globalThis.TriggerLatentServerEvent;
+    if (typeof nativeLatentTrigger === "function") {
+      const originalLatentTrigger = markRouted(nativeLatentTrigger);
       globalThis.TriggerLatentServerEvent = function (eventName, bps, ...args) {
         if (wailsRuntimeBootstrapPending()) return originalLatentTrigger(eventName, bps, ...args);
         if (!wailsRuntimeExportsReady) return undefined;
@@ -1965,6 +1981,34 @@ function isIgnoredEvent(eventName) {
         return authorizeAndDispatchInstalledServerEvent({
           eventName, args, caller, latent: true, bps, trigger: originalLatentTrigger,
         });
+      };
+    }
+
+    // The raw bridges. Same decision as the public API for a call this file did not forward itself:
+    // untouched before Wails is ready and for ignored events, otherwise the caller must be a file of
+    // this resource and the bridge intent must be accepted. The payload is forwarded as it came.
+    for (const bridgeName of ["TriggerServerEventInternal", "TriggerLatentServerEventInternal"]) {
+      const rawBridge = globalThis[bridgeName];
+      if (typeof rawBridge !== "function") continue;
+      globalThis[bridgeName] = function (eventName, ...rest) {
+        if (typeof eventName !== "string" || eventName === routedBridgeEvent) {
+          return rawBridge(eventName, ...rest);
+        }
+        if (wailsRuntimeBootstrapPending()) return rawBridge(eventName, ...rest);
+        if (!wailsRuntimeExportsReady) return undefined;
+        if (isIgnoredEvent(eventName)) return rawBridge(eventName, ...rest);
+        const caller = managedCallerInfo();
+        let args = [];
+        // Only an RPC transport has a callback name to bind; installedRpcName answers null otherwise.
+        if (installedRpcName(eventName, []) !== null && typeof globalThis.msgpack_unpack === "function") {
+          try {
+            const decoded = globalThis.msgpack_unpack(rest[0]);
+            if (Array.isArray(decoded)) args = decoded;
+          } catch (_) {}
+        }
+        const authorization = authorizeInstalledServerEvent(eventName, args, caller);
+        if (authorization === true || authorization === "pending") return rawBridge(eventName, ...rest);
+        return undefined;
       };
     }
   }

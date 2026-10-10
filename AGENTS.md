@@ -1738,9 +1738,17 @@ deployed/getestet.
   Array-Header ein neues erstes Element); Entpacken und Neupacken würde nil-Lücken und Zahlentypen
   verändern. Das Layout wird beim Laden gegen `msgpack.pack_args('a','b')` und `pack_args()` geprüft;
   passt es nicht, bleibt die Brücke unangetastet (Verhalten wie vorher). Ein nicht lesbares Payload
-  wird verworfen und im Dev-Log gemeldet, nie im Klartext gesendet. **Das kippt für Lua die frühere
-  Invariante „shared.lua lässt die Cfx-Scheduler-Primitive unberührt“**; `shared.js` ist nicht
-  betroffen (ein JS-Resource mit direktem Brückenaufruf ist nicht bekannt). Eine Hilfsfunktion, die
+  wird verworfen und im Dev-Log gemeldet, nie im Klartext gesendet. **Das kippt die frühere
+  Invariante „shared.lua/shared.js lassen die Cfx-Scheduler-Primitive unberührt“.** `shared.js` hat
+  keine Tokenisierung und keine Signatur, deshalb gibt es dort kein `plaintext_route`; sein Gegenstück
+  ist der Bridge-Intent: ein roher Brückenaufruf registrierte keinen, und der Handler eines
+  JS-Servers (`ConsumeInstalledServerEvent`) verwarf das Event. `shared.js` ersetzt daher
+  `TriggerServerEventInternal`/`TriggerLatentServerEventInternal` im Client und gibt einem Aufruf, den
+  es nicht selbst weitergereicht hat, dieselbe Entscheidung wie `emitNet` (vor Wails und für
+  ignorierte Events unverändert, sonst Aufrufer aus einer Datei der Resource plus akzeptierter Intent,
+  bei RPC-Transporten mit dem per `msgpack_unpack` gelesenen Callback-Namen). Die öffentlichen
+  Wrapper markieren den Namen, den sie weiterreichen, damit ihr eigener Durchlauf nicht ein zweites
+  Intent erzeugt. Das Payload wird in JS nie verändert. Eine Hilfsfunktion, die
   beliebige Eventnamen an die Brücke reicht, bleibt von eingeschleustem Code im selben VM nutzbar,
   sobald ein Frame der Resource im Stack steht (wie jede öffentliche Hilfsfunktion); die Grenze
   bleibt der Server. Test: `scripts/test-shared-installer.mjs` (`bridgeVectorHarness`, echte Lua-VM,

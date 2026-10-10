@@ -4343,6 +4343,7 @@ const clientEventRuntime = {
   },
   IsDuplicityVersion: () => false,
   TriggerServerEventInternal(eventName, ...args) { emittedEvents.push({ eventName, args }); },
+  TriggerLatentServerEventInternal(eventName, ...args) { emittedEvents.push({ eventName, latent: true, args }); },
   emitNet(eventName, ...args) {
     return clientEventRuntime.TriggerServerEventInternal(eventName, ...args);
   },
@@ -4389,8 +4390,8 @@ clientInvokingResource = null;
 rawClientTriggerEventInternal("onClientResourceStart", "managed_resource");
 assert.equal(clientEventRuntime.TriggerEventInternal, rawClientTriggerEventInternal,
   "Wails must preserve FiveM's JS local-event scheduler primitive");
-assert.equal(clientEventRuntime.TriggerServerEventInternal, rawClientTriggerServerEventInternal,
-  "Wails must preserve FiveM's JS network scheduler primitive");
+assert.notEqual(clientEventRuntime.TriggerServerEventInternal, rawClientTriggerServerEventInternal,
+  "the raw JS network bridge must be routed through the same authorization as emitNet");
 clientEventRuntime.AddEventHandler("__cfx_export_spawnmanager_setAutoSpawn", (setCB) => {
   setCB((value) => { clientExportCall = value; });
 });
@@ -4497,8 +4498,53 @@ assert.equal(clientDirectCallbackCalls, 3,
 assert.equal(clientLocalCallbackCalls, 3, "purely local JS scheduler dispatch must remain unaffected");
 assert.equal(clientCrossResourceBusinessCalls, 1,
   "only a live marker-6 cross-resource JS caller may reach a non-startup net-safe handler");
-assert.deepEqual(emittedEvents[3], { eventName: "inventory:internal", args: [10] },
-  "FiveM's direct JS scheduler primitive must remain untouched");
+assert.equal(emittedEvents.length, 3,
+  "a raw bridge call with no frame of the resource's files must not be sent");
+const bridgeIntentBase = eventIntents.length;
+vm.runInContext("TriggerServerEventInternal('inventory:raw', 11)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(eventIntents.length, bridgeIntentBase + 1, "a raw bridge call registers its bridge intent");
+assert.equal(eventIntents.at(-1).eventName, "inventory:raw");
+assert.equal(eventIntents.at(-1).file, "client.js");
+assert.equal(eventIntents.at(-1).rpcName, "");
+assert.deepEqual(emittedEvents[3], { eventName: "inventory:raw", args: [11] },
+  "an authorized raw bridge call must reach the primitive with its payload as it came");
+vm.runInContext("emitNet('inventory:public', 12)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(eventIntents.length, bridgeIntentBase + 2,
+  "a call the public wrapper forwarded must not register a second intent at the bridge");
+assert.deepEqual(emittedEvents[4], { eventName: "inventory:public", args: [12] });
+vm.runInContext("TriggerServerEventInternal('mapmanager:raw', 13)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(eventIntents.length, bridgeIntentBase + 2, "an ignored event needs no intent");
+assert.deepEqual(emittedEvents[5], { eventName: "mapmanager:raw", args: [13] });
+vm.runInContext("TriggerServerEventInternal('__cfx_export_Wails_forged', 14)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(eventIntents.at(-1).eventName, "__cfx_export_Wails_forged");
+assert.equal(emittedEvents.length, 6, "a refused bridge intent must not send");
+clientEventRuntime.msgpack_unpack = (payload) => payload;
+vm.runInContext("TriggerServerEventInternal('QBCore:Server:TriggerCallback', ['garage:set', 5], 2)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(eventIntents.at(-1).rpcName, "garage:set", "an RPC transport binds its callback name at the bridge");
+assert.equal(emittedEvents.length, 7);
+delete clientEventRuntime.msgpack_unpack;
+vm.runInContext("TriggerLatentServerEventInternal('inventory:rawlatent', [1], 1, 4096)", clientEventContext, {
+  filename: "@managed_resource/client.js",
+  timeout: 5000,
+});
+assert.equal(eventIntents.at(-1).eventName, "inventory:rawlatent");
+assert.equal(JSON.stringify(emittedEvents[7]),
+  JSON.stringify({ eventName: "inventory:rawlatent", latent: true, args: [[1], 1, 4096] }));
 const externalIntentCount = eventIntents.length;
 const externalEmissionCount = emittedEvents.length;
 vm.runInContext("emitNet('framework:setup', 12)", clientEventContext, {
