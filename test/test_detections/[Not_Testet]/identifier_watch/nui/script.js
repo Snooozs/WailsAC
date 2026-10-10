@@ -42,24 +42,53 @@
     }
   }
 
-  function webgl() {
+  // Genau ein WebGL-Kontext fuer die ganze Lebensdauer der Seite. Die erste Fassung legte bei jeder
+  // Messung (alle 3 s) einen neuen an und gab ihn nie frei: nach 16 Stueck meldete Chromium "Too
+  // many active WebGL contexts. Oldest context will be lost" und verwarf Kontexte, auch fremde.
+  // Der eine Kontext hier ist zugleich eine Messung: wird er von aussen verworfen, weil im selben
+  // Prozess zu viele Kontexte entstehen, feuert `webglcontextlost`. Er wird bewusst NICHT neu
+  // angelegt -- ein Neuanlegen wuerde seinerseits den aeltesten fremden Kontext verdraengen.
+  const glState = { canvas: null, gl: null, vendor: 'none', renderer: 'none', lostCount: 0, tried: false };
+
+  function ensureWebgl() {
+    if (glState.tried) return;
+    glState.tried = true;
     try {
-      const canvas = document.createElement('canvas');
-      const gl = canvas.getContext('webgl') || canvas.getContext('experimental-webgl');
-      if (!gl) return { vendor: 'none', renderer: 'none' };
-      const info = gl.getExtension('WEBGL_debug_renderer_info');
-      return {
-        vendor: String(gl.getParameter(info ? info.UNMASKED_VENDOR_WEBGL : gl.VENDOR)),
-        renderer: String(gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER)),
-      };
+      glState.canvas = document.createElement('canvas');
+      glState.canvas.addEventListener('webglcontextlost', () => { glState.lostCount += 1; });
+      glState.gl = glState.canvas.getContext('webgl') || glState.canvas.getContext('experimental-webgl');
     } catch (_) {
-      return { vendor: 'error', renderer: 'error' };
+      glState.gl = null;
+      glState.vendor = 'error';
+      glState.renderer = 'error';
     }
   }
 
+  function webgl() {
+    ensureWebgl();
+    const gl = glState.gl;
+    if (!gl) return { state: 'none', lost: glState.lostCount };
+    let state = 'ok';
+    try { state = gl.isContextLost() ? 'lost' : 'ok'; } catch (_) { state = 'error'; }
+    // Auf einem verlorenen Kontext liefert getParameter null; der letzte gute Wert bleibt stehen,
+    // damit der Verlust als genau eine Aenderung (glState) erscheint und nicht als drei.
+    if (state === 'ok') {
+      try {
+        const info = gl.getExtension('WEBGL_debug_renderer_info');
+        const vendor = gl.getParameter(info ? info.UNMASKED_VENDOR_WEBGL : gl.VENDOR);
+        const renderer = gl.getParameter(info ? info.UNMASKED_RENDERER_WEBGL : gl.RENDERER);
+        if (vendor !== null) glState.vendor = String(vendor);
+        if (renderer !== null) glState.renderer = String(renderer);
+      } catch (_) {}
+    }
+    return { state, lost: glState.lostCount };
+  }
+
+  const scratch = document.createElement('canvas');
+
   function canvasHash() {
     try {
-      const canvas = document.createElement('canvas');
+      const canvas = scratch;
       canvas.width = 220;
       canvas.height = 40;
       const context = canvas.getContext('2d');
@@ -94,8 +123,10 @@
       screen: `${screen.width}x${screen.height}x${screen.colorDepth}@${window.devicePixelRatio}`,
       timezone: (Intl.DateTimeFormat().resolvedOptions() || {}).timeZone || 'n/a',
       tzOffset: new Date().getTimezoneOffset(),
-      glVendor: gl.vendor,
-      glRenderer: gl.renderer,
+      glVendor: glState.vendor,
+      glRenderer: glState.renderer,
+      glState: gl.state,
+      glLostCount: gl.lost,
       canvas: canvasHash(),
     };
   }

@@ -19,7 +19,10 @@ local KVP_KEY = 'identifier_watch:device'
 -- Aendert sich beim Neuladen der NUI-Seite von selbst; das ist kein Identifier, sondern ein Hinweis.
 local NOT_IDENTIFIERS = { ['nui.pageLoadId'] = true }
 
+local NUI_SILENT_MS = 10000
+
 local nui = {}
+local lastFingerprintAt = nil
 local baseline, last, baselineAt = nil, nil, 0
 local fakeUntil = 0
 local baselineHasNui = false
@@ -56,6 +59,7 @@ RegisterNUICallback('fp', function(data, cb)
             end
         end
         nui = out
+        lastFingerprintAt = GetGameTimer()
     end
     cb('ok')
 end)
@@ -79,6 +83,12 @@ local function sample()
     values['kvp.deviceId'] = tostring(GetResourceKvpString(KVP_KEY))
 
     for key, value in pairs(nui) do values[key] = value end
+
+    -- Schweigt die NUI, ist "es hat sich nichts geaendert" nicht von "die NUI ist tot" zu
+    -- unterscheiden. Deshalb ist die Lebendigkeit selbst ein Messwert.
+    if lastFingerprintAt ~= nil then
+        values['nui.alive'] = (GetGameTimer() - lastFingerprintAt) <= NUI_SILENT_MS and 'yes' or 'NO'
+    end
 
     if GetGameTimer() < fakeUntil then
         values['player.name'] = values['player.name'] .. ' (idwatch_fake)'
@@ -113,7 +123,7 @@ end
 
 local function hasNui(values)
     for key in pairs(values) do
-        if key:sub(1, 4) == 'nui.' and key ~= 'nui.pageLoadId' then return true end
+        if key:sub(1, 4) == 'nui.' and key ~= 'nui.pageLoadId' and key ~= 'nui.alive' then return true end
     end
     return false
 end
@@ -158,8 +168,10 @@ RegisterCommand('idwatch', function()
         print('^3[identifier_watch]^7 noch keine Baseline')
         return
     end
-    printValues(('aktueller Stand (Baseline vor %ds)'):format(
-        math.floor((GetGameTimer() - baselineAt) / 1000)), sample())
+    local fingerprintAge = lastFingerprintAt and math.floor((GetGameTimer() - lastFingerprintAt) / 1000) or nil
+    printValues(('aktueller Stand (Baseline vor %ds, letzter NUI-Fingerabdruck vor %s)'):format(
+        math.floor((GetGameTimer() - baselineAt) / 1000),
+        fingerprintAge and (fingerprintAge .. 's') or 'nie'), sample())
 end, false)
 
 RegisterCommand('idwatch_fake', function()
