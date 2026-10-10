@@ -109,6 +109,21 @@ services:
     # compromised relay cannot reach Redis or Postgres.
     networks: [turn]
 
+  # One-off helper, run by dist/Panel/deploy-remote.sh right before ingress-api is recreated. It is
+  # deliberately not a dependency: the deploy starts services with --no-deps, so a depends_on would
+  # never run. It hands the evidence volume to the node user (uid 1000) and touches only files that
+  # are not owned by it yet, so repeated deploys stay quick on a large backlog.
+  evidence-permissions:
+    image: alpine:3
+    restart: "no"
+    network_mode: none
+    command:
+      - sh
+      - -c
+      - find /var/lib/wails/evidence -xdev ! -user 1000 -exec chown 1000:1000 {} +
+    volumes:
+      - evidence_data:/var/lib/wails/evidence
+
   ingress-api:
     build:
       context: .

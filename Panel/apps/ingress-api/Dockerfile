@@ -38,5 +38,11 @@ COPY --from=build /app/apps/ingress-api/package.json ./apps/ingress-api/package.
 COPY --from=build /app/apps/ingress-api/dist ./apps/ingress-api/dist
 COPY --from=build /app/packages ./packages
 
+# Evidence captures are written here at runtime. A named volume takes its owner from the image
+# only when it is first created, so the deploy also corrects the existing volume (see the
+# evidence-permissions service in docker-compose.prod.yml).
+RUN mkdir -p /var/lib/wails/evidence && chown node:node /var/lib/wails/evidence
+
 EXPOSE 3002
+USER node
 CMD ["node", "apps/ingress-api/dist/index.js"]

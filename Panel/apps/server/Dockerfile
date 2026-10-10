@@ -47,4 +47,5 @@ COPY --from=build /app/apps/server/dist ./apps/server/dist
 COPY --from=build /app/packages ./packages
 
 EXPOSE 3001
+USER node
 CMD ["node", "apps/server/dist/index.js"]

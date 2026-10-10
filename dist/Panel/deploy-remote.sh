@@ -224,6 +224,13 @@ maint_step swap
 # would run a second time. --force-recreate is what actually moves a service onto this release:
 # Compose will not recreate a container whose image and config are unchanged, even when it is
 # still running out of an older release directory.
+# The ingress runs as uid 1000 now and writes the evidence volume. Hand the existing, root-owned
+# data over before it starts. The helper only touches files that are not owned by 1000 yet, so
+# later deploys finish in a moment. A failure stops the deploy before the ingress is recreated.
+case " $APP_SERVICES " in
+  *" ingress-api "*) $DC run --rm --no-deps evidence-permissions < /dev/null ;;
+esac
+
 # shellcheck disable=SC2086
 $DC up -d --no-deps --force-recreate $APP_SERVICES
 

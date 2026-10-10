@@ -38,11 +38,13 @@ WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/package.json ./package.json
 COPY --from=build /app/apps/web/package.json ./apps/web/package.json
-COPY --from=build /app/apps/web/.next ./apps/web/.next
+# .next is written at runtime (image and fetch caches), so the node user must own it.
+COPY --from=build --chown=node:node /app/apps/web/.next ./apps/web/.next
 COPY --from=build /app/apps/web/public ./apps/web/public
 COPY --from=build /app/apps/web/next.config.ts ./apps/web/next.config.ts
 COPY --from=build /app/packages ./packages
 
 WORKDIR /app/apps/web
 EXPOSE 3000
+USER node
 CMD ["npx", "next", "start"]
