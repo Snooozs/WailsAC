@@ -34,6 +34,10 @@ RUN npm run build --workspace=@wails/web
 
 FROM node:24-alpine AS runtime
 ENV NODE_ENV=production
+# The proxy builds the CSP connect-src from this value at request time, so the running container
+# needs it too. Without it the policy falls back to localhost and blocks the live API and socket.
+ARG NEXT_PUBLIC_API_URL
+ENV NEXT_PUBLIC_API_URL=$NEXT_PUBLIC_API_URL
 WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/package.json ./package.json
