@@ -4113,6 +4113,15 @@ const WailsTransportV2 = (() => {
             return { ok: false, authenticated: true, error: 'invalid_message_body' };
         }
         const kindBudget = kindRateAllowed(session, message.t, message.b, plaintext.length);
+        if (!kindBudget.ok && kindBudget.error === 'message_kind_rate_exceeded' && message.t === 'detection_report') {
+            // A finding that keeps firing (a menu noclip trips several checks every second) is sent
+            // again after every ACK, so a player who is not removed by the first report (bypass group,
+            // test box) crosses this budget with perfectly valid frames. server.lua applies the same
+            // limit as a plain drop; replacing the session here made that drop unreachable. The
+            // report is not lost: an unacknowledged finding stays in the client's queue and rides the
+            // heartbeat. Named apart so server.lua can log it without ending the session.
+            return { ok: false, authenticated: false, error: 'detection_report_rate_exceeded' };
+        }
         if (!kindBudget.ok) {
             // A valid peer can exceed a rate bucket because of queue retries or a rolling-deploy
             // regression. It is reconnect-only evidence, never sufficient for permanent

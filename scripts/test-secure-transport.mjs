@@ -320,6 +320,36 @@ assert.equal(session.evidenceWindow.captureId, "1-2-3");
 assert.equal(transport.setEvidenceWindow(42, "1-2-3", false), true);
 assert.equal(session.evidenceWindow, null);
 
+// A finding that keeps firing is re-sent after every ACK, so a player the first report does not
+// remove (bypass group, test box) crosses the budget with valid frames. That must drop the extra
+// frames and keep the session; the same limit on other kinds stays a reconnect.
+session.kindWindows.delete("detection_report");
+let overBudgetReport;
+for (let index = 0; index < 13; index += 1) {
+  overBudgetReport = transport.decryptClientFrame(
+    42,
+    1,
+    await clientFrame(
+      "detection_report",
+      { detectionType: "NoClip", reason: "Player tried to use noclip (V1)" },
+      1,
+    ),
+  );
+  if (index < 12) assert.equal(overBudgetReport.ok, true, `report ${index + 1} is inside the budget`);
+}
+assert.equal(overBudgetReport.ok, false);
+assert.equal(overBudgetReport.error, "detection_report_rate_exceeded");
+assert.equal(overBudgetReport.authenticated, false);
+assert.notEqual(overBudgetReport.error, "message_kind_rate_exceeded",
+  "an over-budget detection report is logged by server.lua, it does not replace the session");
+session.kindWindows.delete("detection_report");
+const afterDroppedReport = transport.decryptClientFrame(
+  42,
+  1,
+  await clientFrame("detection_report", { detectionType: "NoClip", reason: "after" }, 1),
+);
+assert.equal(afterDroppedReport.ok, true, "the session keeps working after a dropped report");
+
 const forgedKind = transport.decryptClientFrame(
   42,
   1,

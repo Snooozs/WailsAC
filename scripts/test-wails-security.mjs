@@ -6164,6 +6164,23 @@ assert.match(
   /local pendingCapture = pendingEvidenceCaptures\[src\][\s\S]*failEvidenceCapture\([\s\S]*true[\s\S]*return/,
   "a retryable fault during evidence must close that capture without replacing the secure session",
 );
+// An over-budget detection report is logged and dropped, not a reason to replace the session: the
+// client re-sends a finding that keeps firing, and ingress.js names the case apart for this.
+assert.match(
+  evidenceTransportRetryBlock,
+  /logOnlyTransportFaults = \{\s*detection_report_rate_exceeded = true,\s*\}/,
+  "only the over-budget detection report may be log-only at the transport violation handler",
+);
+assert.match(
+  evidenceTransportRetryBlock,
+  /logOnlyTransportFaults\[reason\] == true then return end[\s\S]*local pendingCapture = pendingEvidenceCaptures\[src\]/,
+  "the log-only exit sits before any evidence or session handling",
+);
+assert.doesNotMatch(
+  evidenceTransportRetryBlock.match(/logOnlyTransportFaults = \{[\s\S]*?\n\}/)[0],
+  /message_kind_rate_exceeded|frame_rate_exceeded|replay|auth_failed/,
+  "the log-only table must never absorb the generic transport faults",
+);
 const evidenceUploadHandler = blockBetween(
   server,
   "local function handleSecureEvidenceUpload(src, data)",

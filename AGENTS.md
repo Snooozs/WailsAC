@@ -1427,6 +1427,18 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   falscher Message-Typ, Body, Format oder Groessenlimit nur eine kaputte/gemischte Runtime-Session.
   Diese Faelle isolieren und reconnecten ausschliesslich. Dauerhafte `AntiCheatTamper`-Bans duerfen
   nur aus separat validierten Tamper-Witnesses entstehen.
+  **Ein Detection-Report über Budget ersetzt die Session nicht (Stand 2026-10-10, von Claude; nie auf
+  einem FXServer gelaufen).** Ein Finding, das weiter feuert (ein Menü-Noclip trifft jede Sekunde
+  mehrere Prüfungen), wird nach jedem ACK erneut gesendet. Wer vom ersten Report nicht entfernt wird
+  (Bypass-Gruppe, Testbox), überschritt damit das 12-in-10-s-Budget von `detection_report` mit gültigen
+  Frames, und `ingress.js` ersetzte die Session („Secure client transport failed. Please
+  reconnect.“). `server.lua` wendet dasselbe Limit als stilles Verwerfen an; der Ingress-Fall machte
+  das unerreichbar. `ingress.js` nennt den Fall jetzt `detection_report_rate_exceeded`, `server.lua`
+  loggt ihn (`logOnlyTransportFaults`) und beendet die Session nicht. Der Report geht nicht verloren:
+  ein nicht bestätigtes Finding bleibt in der Client-Queue und reist im Heartbeat. Alle anderen Arten
+  behalten `message_kind_rate_exceeded` mit Reconnect. **Ursache am Fall des Owners nicht aus einem
+  Log bestätigt**: die Dev-Log-Zeile `secure transport violation … reason=…` nennt den echten Grund;
+  steht dort etwas anderes, ist das hier nicht die Ursache.
 - **Restart-feste Downstream-Ziele:** Jeder Live-Player traegt neben `playerLicense` und
   `connectionEpoch` eine zufaellige 64-Hex-`resourceBootId`. Panel, Redis und FXServer muessen das
   vollstaendige Tupel bei Ban-, Native-Watch-, WebRTC- und Probe-Pushes exakt zurueckbinden.

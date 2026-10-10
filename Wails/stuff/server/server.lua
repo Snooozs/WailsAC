@@ -12840,6 +12840,13 @@ WailsSessionSecurityPrivate.retryableEvidenceTransportFaults = {
     message_kind_rate_exceeded = true,
 }
 
+-- Observations that are logged and nothing else: the frame was already dropped by ingress.js and
+-- the session stays. A detection report over its budget is the one case: the client re-sends a
+-- finding that keeps firing, and an unacknowledged one still rides the heartbeat.
+WailsSessionSecurityPrivate.logOnlyTransportFaults = {
+    detection_report_rate_exceeded = true,
+}
+
 AddEventHandler('wails:transport:v2:violation', function(
     capability,
     src,
@@ -12867,6 +12874,7 @@ AddEventHandler('wails:transport:v2:violation', function(
         tostring(detail),
         tostring(authenticated == true)
     ))
+    if WailsSessionSecurityPrivate.logOnlyTransportFaults[reason] == true then return end
     local pendingCapture = pendingEvidenceCaptures[src]
     if pendingCapture
         and WailsSessionSecurityPrivate.retryableEvidenceTransportFaults[reason] == true
