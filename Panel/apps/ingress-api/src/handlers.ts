@@ -3,6 +3,7 @@ import Redis from "ioredis";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, mkdtemp, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { reserveEvidenceUploadBudget } from "./evidence-budget.js";
 import path from "node:path";
 import { promisify } from "node:util";
 import { db, type License } from "@wails/database";
@@ -1937,6 +1938,10 @@ export async function handleEvidenceUpload(
   if (clip.length > EVIDENCE_MAX_BYTES) {
     clip.fill(0);
     return { ok: false, error: "evidence_too_large" };
+  }
+  if (!reserveEvidenceUploadBudget(license.id, clip.length)) {
+    clip.fill(0);
+    return { ok: false, error: "evidence_budget_exceeded" };
   }
 
   const hashes = evidenceHashes(clip);

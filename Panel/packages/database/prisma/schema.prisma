@@ -77,6 +77,9 @@ model Account {
   updatedAt             DateTime  @updatedAt
 
   @@index([userId])
+  // One Discord (or other provider) account is one row. Without this, parallel first logins can
+  // create duplicates, and the role lookup then depends on which duplicate is found first.
+  @@unique([providerId, accountId])
   @@map("account")
 }
 
@@ -317,6 +320,9 @@ model Member {
   // that's a full table scan over every Member row in the system, not just this user's.
   @@index([userId])
   @@index([discordId])
+  // One member row per Discord account and license. Parallel adds used to create duplicates, and a
+  // duplicate changes what the member's permissions resolve to. NULL discordId stays unconstrained.
+  @@unique([licenseId, discordId])
   @@map("members")
 }
 

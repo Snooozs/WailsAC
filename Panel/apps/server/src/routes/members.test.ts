@@ -222,3 +222,57 @@ describe("dashboard members never grant a runtime bypass", () => {
     expect(dbMock.member.update).not.toHaveBeenCalled();
   });
 });
+
+describe("adding a member under a parallel race", () => {
+  const body = JSON.stringify({ discordId: "123456789012345678", displayName: "helper", permissions: [] });
+  const created = {
+    id: "member-1",
+    licenseId: "license-1",
+    userId: null,
+    discordId: "123456789012345678",
+    displayName: "helper",
+    permissions: [],
+    addedAt: new Date("2026-10-10T00:00:00Z"),
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getLicenseMock.mockResolvedValue({ id: "license-1", ownerId: "user-1" });
+    dbMock.member.findFirst.mockResolvedValue(null);
+    dbMock.account.findFirst.mockResolvedValue(null);
+  });
+
+  it("creates the member when the unique index accepts the row", async () => {
+    dbMock.member.create.mockResolvedValue(created);
+    const response = await fetch(`${await startServer()}/licenses/license-1/members`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    expect(response.status).toBe(201);
+  });
+
+  it("answers 409 already_member when a parallel request won the unique index", async () => {
+    // The pre-check passed for both requests; the database refused the second insert.
+    dbMock.member.create.mockRejectedValue(Object.assign(new Error("unique"), { code: "P2002" }));
+    const response = await fetch(`${await startServer()}/licenses/license-1/members`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    expect(response.status).toBe(409);
+    expect(await response.json()).toEqual({ error: "already_member" });
+  });
+
+  it("keeps other database errors as server errors", async () => {
+    dbMock.member.create.mockRejectedValue(new Error("connection lost"));
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const response = await fetch(`${await startServer()}/licenses/license-1/members`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body,
+    });
+    expect(response.status).toBe(500);
+    consoleError.mockRestore();
+  });
+});

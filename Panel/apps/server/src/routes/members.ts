@@ -177,15 +177,25 @@ membersRouter.post("/licenses/:id/members", async (req, res) => {
     return res.status(400).json({ error: "cannot_add_owner" });
   }
 
-  const member = await db.member.create({
-    data: {
-      licenseId: license.id,
-      userId: discordAccount?.userId ?? null,
-      discordId: parsed.data.discordId,
-      displayName: parsed.data.displayName,
-      permissions: parsed.data.permissions as DbPermission[],
-    },
-  });
+  // The check above is not atomic: two parallel requests can both pass it. The unique index on
+  // (licenseId, discordId) makes the second create fail, and that is the same answer as the check.
+  let member;
+  try {
+    member = await db.member.create({
+      data: {
+        licenseId: license.id,
+        userId: discordAccount?.userId ?? null,
+        discordId: parsed.data.discordId,
+        displayName: parsed.data.displayName,
+        permissions: parsed.data.permissions as DbPermission[],
+      },
+    });
+  } catch (error) {
+    if ((error as { code?: unknown }).code === "P2002") {
+      return res.status(409).json({ error: "already_member" });
+    }
+    throw error;
+  }
   invalidateLicensePermission(license.id, discordAccount?.userId ?? undefined);
   res.status(201).json(serializeMember(member));
 });
