@@ -3229,6 +3229,7 @@ function WailsSessionSecurityPrivate.recordInstalledServerEventIntent(
     )
     if not callsiteVerified then
         WailsSessionSecurityPrivate.noteInstalledEventRejection(src, 'unverified-callsite', eventName, originResource)
+        WailsSessionSecurityPrivate.emitEventDropNotice(originResource, eventName)
         return false
     end
 
@@ -17431,6 +17432,35 @@ local function handleSecureLiveState(src, data)
 end
 secureMessageHandlers.live_state = handleSecureLiveState
 
+-- Operator notice for server events the client dropped because their sender was not verified. Off
+-- unless the server sets `wails_event_drop_notice 1`; one line per resource and event every five
+-- minutes, so a flooding event cannot fill the console.
+WailsSessionSecurityPrivate.eventDropNoticeAt = {}
+WailsSessionSecurityPrivate.eventDropNoticeCount = 0
+function WailsSessionSecurityPrivate.emitEventDropNotice(resource, eventName)
+    if GetConvar('wails_event_drop_notice', '0') ~= '1' then return end
+    if type(eventName) ~= 'string' or #eventName < 1 or #eventName > 96 or eventName:find('[%z\r\n]') ~= nil then
+        return
+    end
+    local key = resource .. '\0' .. eventName
+    local now = GetGameTimer()
+    local last = WailsSessionSecurityPrivate.eventDropNoticeAt[key]
+    if last and WailsSessionSecurityPrivate.timerElapsed(now, last) < 300000 then return end
+    if last == nil then
+        WailsSessionSecurityPrivate.eventDropNoticeCount = WailsSessionSecurityPrivate.eventDropNoticeCount + 1
+        if WailsSessionSecurityPrivate.eventDropNoticeCount > 256 then
+            WailsSessionSecurityPrivate.eventDropNoticeAt = {}
+            WailsSessionSecurityPrivate.eventDropNoticeCount = 1
+        end
+    end
+    WailsSessionSecurityPrivate.eventDropNoticeAt[key] = now
+    WailsSessionSecurityPrivate.emitPanelLog(
+        'warning',
+        'Event drops',
+        ('[Wails] Dropped server event "%s" from resource "%s": sender not verified.'):format(eventName, resource)
+    )
+end
+
 -- shared.lua drop diagnostics from the client (see ReportInstalledDrop in client.lua). The client
 -- names its own resource, so the line is a claim, and it is only ever written to that player's devlog.
 secureMessageHandlers.installed_drop = function(src, body)
@@ -17442,6 +17472,9 @@ secureMessageHandlers.installed_drop = function(src, body)
     if body.kind == 'signature-stale' or body.kind == 'routes-reregistered' then return end
     local line = WailsSessionSecurityPrivate.installedDropLine('client', resource, body.kind, body.event, body.detail)
     if line then logPlayerDev(src, line) end
+    if body.kind == 'server-event-dropped' and body.detail == 'no-managed-caller' then
+        WailsSessionSecurityPrivate.emitEventDropNotice(resource, body.event)
+    end
 end
 
 -- Stores one authenticated client claim about which ped the client thinks it is driving. It makes

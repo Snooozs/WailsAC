@@ -2734,7 +2734,8 @@ deployed/getestet.
 - **Herkunftsprüfung über den ganzen Stack (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert;
   läuft unter `AntiCodeInjection`/`AntiThreadInjection`, beide aus; nie auf einem FXServer gelaufen).**
   `provenance.check` in `shared.lua` (Client) ersetzt für die Wächter den Erste-Treffer-Walk von
-  `managedCallerInfo`; der bleibt unverändert für Event-Intents, die an seiner Datei/Zeile hängen.
+  `managedCallerInfo`. Der Walk nimmt für Event-Intents seit 2026-10-10 dieselben Dateien an wie die Natives
+  (siehe unten); Event-Intents hängen weiter an Datei und Zeile.
   - **Jeder Lua-Frame muss erklärbar sein:** eigene, im Manifest deklarierte Datei (`client_script`,
     `shared_script`, `file`, Globs), Dateien einer deklariert eingebundenen Resource (`@ox_lib/init.lua`
     öffnet `@ox_lib/`), Clientloader-Chunks, der deklarierte Clientloader-Stub, `citizen:/` und
@@ -2743,6 +2744,28 @@ deployed/getestet.
     einen Helfer der Resource ruft. Der direkte Aufrufer muss eine Resource-Datei sein (Thread-Starts
     dürfen auch aus `citizen:/` kommen). Ist das Manifest nicht lesbar, wird die Deklaration nicht
     beurteilt.
+  - **Importierte Bibliotheken zählen zum Konsumenten (Stand 2026-10-10, Owner-Entscheidung „Intents
+    folgen den Natives“).** Dateien einer deklarierten externen Resource (`@gg_lib/init.lua` öffnet
+    `@gg_lib/`) gelten als Aufrufer für Bridge-Intents, wenn die Datei lesbar ist, die Frame-Kopfzeile
+    passt und die Aufrufzeile den Native (oder einen Alias) nennt. Ein Chunk-Name allein genügt nicht.
+    Die serverseitige Callsite-Prüfung gegen das Installer-Inventar bleibt unverändert. Ein Event aus
+    Bibliothekscode wird deshalb verworfen, aber nicht mehr gebannt, bis das Inventar importierte Dateien
+    und dynamische Callback-Namen (`__gg_cb_<Ressource>:…`) auflöst. Gleiche Regel für JS (`shared.js`,
+    2026-10-10): eine Datei einer deklarierten externen Ressource zählt, wenn sie lesbar ist und die zitierte
+    Zeile den Sender nennt (`emitNet`, `TriggerServerEvent`, `TriggerLatentServerEvent`; für den lokalen
+    Netz-Event-Pfad `emit`/`TriggerEvent`). JS-Frames haben keinen Header, gegen den man prüfen könnte; das
+    ist eine reine Zeilenprüfung.
+    **Callbacks über die Bibliothek (`__gg_cb_<Ressource>:…`) bleiben serverseitig verworfen (Entscheidung
+    2026-10-10, vom Owner delegiert, von Claude getroffen).** Eine Freigabe für den Namensraum der Ressource
+    würde alle ihre Callbacks über die Bibliothek erreichbar machen, auch die sensiblen: FiveM stellt
+    Server-Events nur an registrierte Handler zu, eine Registry der Handler-Namen verengt also nichts, und
+    die Sperre für kritische Wörter griffe auf diesem Pfad nicht, ohne Injection-Report. Ein Callback, den
+    ein Server braucht, wird stattdessen pro Name über `IgnoredEvents` freigegeben (bestehende Muster-Liste
+    im Panel, eine ausdrückliche Entscheidung des Lizenzinhabers). Für diesen Namen entfällt dann die
+    Callsite-/Intent-Prüfung auf Client und Server (Lua: Client sendet am Bridge-Pfad vorbei, Server nimmt
+    die Klartext-Route an; JS: der Dispatcher überspringt `ConsumeInstalledServerEvent`), nur per
+    Code-Lesung belegt, nicht live. Wird das zum Regelfall, ist der saubere Weg eine lizenzbezogene
+    Callback-Liste (neuer Settings-Schlüssel, Vier-Stellen-Vertrag, Regel Nr. 2 und 4).
   - **Ein Frame muss zu seiner Datei passen** (`LoadResourceFile`, beim Laden gecaptured): Pfad nicht
     deklariert → `forged-file`; Zeile oder `linedefined` hinter dem Dateiende → `forged-line`; auf
     `linedefined` steht kein `function` → `forged-function`; die Zeile des direkten Aufrufers nennt weder
@@ -2791,7 +2814,10 @@ deployed/getestet.
     Escrow-Resource ist Code, der sich den Chunk-Namen `"=?"` gibt, von Escrow-Code nicht zu unterscheiden
     (kein Resource-Name, keine Zeile, keine Datei); er kann dort Witnesses erzeugen und Events über die
     Resource senden. Vorher hatte Escrow gar keine Instrumentierung. Die Budgets der Witnesses und die
-    Server-Lanes bleiben die zweite Schicht. **Offen:** (1) ob FiveM eine Escrow-Resource startet, deren
+    Server-Lanes bleiben die zweite Schicht. Injection-Reports für Server-Events aus escrow-markierten
+    Ressourcen werden wie bei jeder anderen Ressource gemeldet, ohne Ausnahme (Stand 2026-10-10). Fremder
+    Code aus deklarierten Bibliotheken wird dabei über die Attribution zugeordnet (siehe „Importierte
+    Bibliotheken zählen zum Konsumenten“); Code aus nicht deklarierten Quellen bannt. **Offen:** (1) ob FiveM eine Escrow-Resource startet, deren
     `fxmanifest.lua` zusätzliche Zeilen hat, und ob Wails' `shared.lua` dort den Marker lesen kann — der Probe
     lief ohne Wails; schlägt es fehl, bricht nach dem Release jedes Escrow-Script der Flotte gleichzeitig;
     (2) der erste Boot schreibt die Escrow-Manifeste neu, also einmaliger FXServer-Neustart pro betroffenem

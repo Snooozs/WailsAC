@@ -2560,7 +2560,46 @@ assert.deepEqual(luaDeclaredExternalResults, [
   "framework:ready",
   "framework:setup|@es_extended/imports.lua",
   "framework:ready|@ox_lib/modules/init.lua",
-], "only exact or wildcard manifest-declared external Lua chunks may create bridge intents");
+], "undeclared resources never create bridge intents; exact and wildcard declared chunks create them without a content check");
+
+const luaDeclaredLibraryFileResults = runLuaVector(`
+  local sent, intents = {}, {}
+  local FILES = {
+    ['es_extended/callable.lua'] = "local x = 1\\nTriggerServerEvent('es:ping')\\nreturn\\n",
+    ['es_extended/swapped.lua'] = "local x = 1\\nprint('es:ping')\\nreturn\\n",
+  }
+  function IsDuplicityVersion() return false end
+  function GetCurrentResourceName() return 'managed_resource' end
+  function GetInvokingResource() return __wailsTestInvokingResource end
+  function GetNumResourceMetadata(_, key) return key == 'client_script' and 1 or 0 end
+  function GetResourceMetadata(_, key, index)
+    if key == 'client_script' and index == 0 then return '@es_extended/imports.lua' end
+  end
+  function LoadResourceFile(resource, path) return FILES[resource .. '/' .. path] end
+  function TriggerServerEvent(eventName) sent[#sent + 1] = eventName end
+  exports = { Wails = {} }
+  function exports.Wails:RegisterInstalledEventBridge()
+    return function(eventName, file)
+      intents[#intents + 1] = eventName .. '|' .. file
+      return true
+    end
+  end
+  function exports.Wails:ObserveInstalledAction() return true end
+  ${sharedLua}
+  ${activateLuaInstalledRuntime}
+  local call = "local x = 1\\nTriggerServerEvent('es:ping')\\nreturn\\n"
+  assert(load(call, '@@es_extended/callable.lua'))()
+  assert(load(call, '@@es_extended/swapped.lua'))()
+  assert(load(call, '@@es_extended/missing.lua'))()
+  assert(load(call, '@@rogue/file.lua'))()
+  return #sent, #intents, sent[1], intents[1]
+`, 4);
+assert.deepEqual(luaDeclaredLibraryFileResults, [
+  1,
+  1,
+  "es:ping",
+  "es:ping|@es_extended/callable.lua",
+], "a file of a declared external resource creates an intent only when it is readable and its call line names the native");
 
 const frameworkIgnoreHelper = rpcBlock('local function isTrustedFrameworkCallbackEvent(eventName)',
   '\n-- Cfx exports are resolved over the local event bus.');
@@ -6101,6 +6140,107 @@ try {
     "manifest drift must never be overwritten automatically");
 } finally {
   fs.rmSync(autoLoaderFixtureRoot, { recursive: true, force: true });
+}
+
+// A JS file of a manifest-declared external resource is a bridge caller only when its readable cited
+// line names the sender, as the Lua provenance already decides. Undeclared, unreadable and mismatching
+// files fail closed; the consumer's own files keep their route.
+{
+  const libraryFiles = new Map();
+  const libraryIntents = [];
+  const libraryEmitted = [];
+  const libraryHandlers = new Map();
+  let libraryInvoking = null;
+  const addLibraryHandler = (eventName, callback) => {
+    libraryHandlers.set(eventName, [...(libraryHandlers.get(eventName) || []), callback]);
+  };
+  const libraryRuntime = {
+    Date, Error, Map, Set, JSON, Promise,
+    GetCurrentResourceName: () => "managed_library_consumer",
+    GetInvokingResource: () => libraryInvoking,
+    GetNumResourceMetadata: (resource, key) =>
+      resource === "managed_library_consumer" && key === "shared_script" ? 2 : 0,
+    GetResourceMetadata(resource, key, index) {
+      if (resource !== "managed_library_consumer" || key !== "shared_script") return null;
+      if (index === 0) return "@Wails/stuff/shared/shared.js";
+      if (index === 1) return "@gg_lib/init.lua";
+      return null;
+    },
+    GetResourceState: () => "started",
+    IsDuplicityVersion: () => false,
+    LoadResourceFile: (resource, path) => libraryFiles.get(`${resource}/${path}`) ?? null,
+    TriggerServerEventInternal(eventName, ...args) { libraryEmitted.push({ eventName, args }); },
+    TriggerLatentServerEventInternal(eventName, ...args) { libraryEmitted.push({ eventName, latent: true, args }); },
+    emitNet(eventName, ...args) { return libraryRuntime.TriggerServerEventInternal(eventName, ...args); },
+    TriggerLatentServerEvent(eventName, bps, ...args) { libraryEmitted.push({ eventName, bps, args }); },
+    TriggerEventInternal(eventName, ...args) {
+      for (const callback of libraryHandlers.get(eventName) || []) callback(...args);
+    },
+    emit(eventName, ...args) { return libraryRuntime.TriggerEventInternal(eventName, ...args); },
+    on: addLibraryHandler,
+    onNet: addLibraryHandler,
+    AddEventHandler: addLibraryHandler,
+    RegisterNetEvent: () => true,
+    exports: {
+      Wails: {
+        RegisterInstalledEventBridge(runtimeKind) {
+          assert.equal(runtimeKind, "js");
+          return (eventName, file, line, rpcName) => {
+            libraryIntents.push({ eventName, file, line, rpcName });
+            return true;
+          };
+        },
+      },
+    },
+    source: 0,
+  };
+  libraryRuntime.globalThis = libraryRuntime;
+  const libraryContext = vm.createContext(libraryRuntime);
+  vm.runInContext(sharedJs, libraryContext, { filename: "@Wails/stuff/shared/shared.js", timeout: 5000 });
+  libraryInvoking = "Wails";
+  libraryRuntime.TriggerEventInternal("__cfx_internal:wails:installed-runtime-ready");
+  libraryInvoking = null;
+  libraryRuntime.TriggerEventInternal("onClientResourceStart", "managed_library_consumer");
+  const runLibraryCode = (code, filename) => vm.runInContext(code, libraryContext, { filename, timeout: 5000 });
+
+  libraryFiles.set("gg_lib/lib/callback.js", "emitNet('gg_coilcab:vehicles:catalogue', 1);\n");
+  runLibraryCode("emitNet('gg_coilcab:vehicles:catalogue', 1);\n", "@gg_lib/lib/callback.js");
+  assert.deepEqual(libraryIntents, [{
+    eventName: "gg_coilcab:vehicles:catalogue", file: "@gg_lib/lib/callback.js", line: 1, rpcName: "",
+  }], "a declared library file whose cited line names the sender is the bridge caller");
+  assert.deepEqual(libraryEmitted, [{ eventName: "gg_coilcab:vehicles:catalogue", args: [1] }]);
+
+  // The declared resource's file on disk does not name the sender on the cited line.
+  libraryFiles.set("gg_lib/lib/shifted.js", "// header\nemitNet('gg_coilcab:vehicles:catalogue', 2);\n");
+  runLibraryCode("emitNet('gg_coilcab:vehicles:catalogue', 2);\n", "@gg_lib/lib/shifted.js");
+  // An undeclared resource, and a declared resource whose file cannot be read.
+  libraryFiles.set("gg_other/lib/callback.js", "emitNet('gg_coilcab:vehicles:catalogue', 3);\n");
+  runLibraryCode("emitNet('gg_coilcab:vehicles:catalogue', 3);\n", "@gg_other/lib/callback.js");
+  runLibraryCode("emitNet('gg_coilcab:vehicles:catalogue', 4);\n", "@gg_lib/lib/unreadable.js");
+  assert.equal(libraryIntents.length, 1,
+    "a mismatching, undeclared or unreadable library caller must fail closed");
+  assert.equal(libraryEmitted.length, 1, "refused library events must never reach the raw bridge");
+
+  libraryFiles.set("gg_lib/lib/latent.js", "TriggerLatentServerEvent('gg_coilcab:bulk', 1024, 'payload');\n");
+  runLibraryCode("TriggerLatentServerEvent('gg_coilcab:bulk', 1024, 'payload');\n", "@gg_lib/lib/latent.js");
+  assert.equal(libraryIntents.length, 2, "the latent sender is verified the same way");
+  assert.equal(libraryIntents[1].file, "@gg_lib/lib/latent.js");
+  assert.equal(libraryIntents[1].eventName, "gg_coilcab:bulk");
+
+  runLibraryCode("emitNet('own:event', 5);\n", "@managed_library_consumer/client.js");
+  assert.equal(libraryIntents[2].file, "client.js", "the consumer's own files keep their route");
+  assert.equal(libraryIntents[2].line, 1);
+
+  // The local dispatch of a network-registered event names its own natives: a library line calling emit
+  // may dispatch it, a library line naming only the server sender may not.
+  let libraryLocalCalls = 0;
+  libraryRuntime.onNet("gg:local:net", () => { libraryLocalCalls += 1; });
+  libraryFiles.set("gg_lib/lib/localok.js", "emit('gg:local:net', 6);\n");
+  runLibraryCode("emit('gg:local:net', 6);\n", "@gg_lib/lib/localok.js");
+  assert.equal(libraryLocalCalls, 1, "a library line calling emit may dispatch the local network event");
+  libraryFiles.set("gg_lib/lib/localbad.js", "emitNet('gg:sender', 7);\n");
+  runLibraryCode("emit('gg:local:net', 7);\n", "@gg_lib/lib/localbad.js");
+  assert.equal(libraryLocalCalls, 1, "a library line naming only the server sender may not dispatch it locally");
 }
 
 console.log("shared integration/child installer tests: PASS");

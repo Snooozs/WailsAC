@@ -1194,6 +1194,7 @@ function installRuntimeHooks() {
   const originalGetGameTimer = globalThis.GetGameTimer;
   const originalGetNumResourceMetadata = globalThis.GetNumResourceMetadata;
   const originalGetResourceMetadata = globalThis.GetResourceMetadata;
+  const originalLoadResourceFile = globalThis.LoadResourceFile;
   const originalGetResourceState = globalThis.GetResourceState;
   const originalGetInvokingResource = globalThis.GetInvokingResource;
   const originalLifecycleAddEventHandler = globalThis.AddEventHandler;
@@ -1668,6 +1669,7 @@ function isIgnoredEvent(eventName) {
     const localEventDispatchActive = new Set();
     const declaredExternalClientSources = new Set();
     const declaredExternalClientPrefixes = [];
+    const declaredExternalResourceNames = new Set();
     if (typeof originalGetNumResourceMetadata === "function"
         && typeof originalGetResourceMetadata === "function") {
       for (const metadataKey of ["client_script", "shared_script"]) {
@@ -1694,6 +1696,24 @@ function isIgnoredEvent(eventName) {
           }
         }
       }
+      // Every declared external resource, whatever its file type, is a library the Lua provenance
+      // attributes too (see declaredLibraryCallsite). Wails and this resource are never external.
+      for (const metadataKey of ["client_script", "shared_script", "file"]) {
+        let count = 0;
+        try { count = Number(originalGetNumResourceMetadata(currentResourceName, metadataKey)); } catch (_) {}
+        if (!Number.isSafeInteger(count) || count < 0 || count > 1024) continue;
+        for (let index = 0; index < count; index += 1) {
+          let sourcePath;
+          try { sourcePath = originalGetResourceMetadata(currentResourceName, metadataKey, index); }
+          catch (_) { continue; }
+          if (typeof sourcePath !== "string" || !sourcePath.startsWith("@")) continue;
+          const slash = sourcePath.indexOf("/", 1);
+          if (slash <= 1) continue;
+          const resourceName = sourcePath.slice(1, slash).toLowerCase();
+          if (resourceName === "wails" || resourceName === currentResourceName.toLowerCase()) continue;
+          if (/^[a-z0-9_.-]{1,64}$/.test(resourceName)) declaredExternalResourceNames.add(resourceName);
+        }
+      }
     }
     // The declared sources are final once the manifest is read above; their search strings are
     // built once here instead of on every stack line of every caller check.
@@ -1703,8 +1723,55 @@ function isIgnoredEvent(eventName) {
     const externalPrefixMarkers = declaredExternalClientPrefixes.map((prefix) => ({
       at: `@${prefix.slice(1)}`, slash: `/${prefix.slice(1)}`,
     }));
+    // Sender names of the network bridges and of the local dispatch, and the bounded text of each declared
+    // library file (null when it is unreadable or too large). Bounded because injected code can name
+    // arbitrary paths.
+    const externalSenderPattern = /\b(?:emitNet|TriggerServerEvent|TriggerLatentServerEvent)\b/;
+    const externalLocalSenderPattern = /\b(?:emit|TriggerEvent)\b/;
+    const declaredLibrarySourceCache = new Map();
+    function declaredLibrarySourceLines(resourceName, path) {
+      const key = `${resourceName}\0${path}`;
+      if (declaredLibrarySourceCache.has(key)) return declaredLibrarySourceCache.get(key);
+      let lines = null;
+      try {
+        const text = typeof originalLoadResourceFile === "function"
+          ? originalLoadResourceFile(resourceName, path) : null;
+        if (typeof text === "string" && text.length > 0 && text.length <= 512 * 1024) {
+          lines = text.split("\n");
+        }
+      } catch (_) { lines = null; }
+      if (declaredLibrarySourceCache.size >= 64) declaredLibrarySourceCache.clear();
+      declaredLibrarySourceCache.set(key, lines);
+      return lines;
+    }
+    // A stack line in a file of a declared external resource is a bridge caller when that file is
+    // readable and its cited line names the sender. JS frames carry no header to compare the file with
+    // (Lua does), so this is a line check; the server still decides whether that callsite may send.
+    function declaredLibraryCallsite(line, senderPattern) {
+      if (declaredExternalResourceNames.size === 0) return null;
+      const lowerLine = line.toLowerCase();
+      for (const resourceName of declaredExternalResourceNames) {
+        const marker = `@${resourceName}/`;
+        const markerIndex = lowerLine.indexOf(marker);
+        if (markerIndex === -1) continue;
+        const location = line.match(/:(\d+):(\d+)\)?\s*$/);
+        const sourceLine = location && Number(location[1]);
+        if (!location || !Number.isSafeInteger(sourceLine) || sourceLine < 1 || sourceLine > 10_000_000) return null;
+        const locationStart = line.lastIndexOf(`:${location[1]}:${location[2]}`);
+        if (locationStart <= markerIndex) return null;
+        const file = line.slice(markerIndex, locationStart);
+        if (file.slice(0, marker.length).toLowerCase() !== marker) return null;
+        const path = file.slice(marker.length);
+        if (!path || path.length > 512 || path.includes("..") || path.includes("\0")) return null;
+        const lines = declaredLibrarySourceLines(file.slice(1, marker.length - 1), path);
+        const sourceText = lines && lines[sourceLine - 1];
+        if (typeof sourceText !== "string" || !senderPattern.test(sourceText)) return null;
+        return { file, line: sourceLine };
+      }
+      return null;
+    }
     const ownResourceMarkers = [`@${currentResourceName}/`, `/${currentResourceName}/`];
-    function managedCallerInfo() {
+    function managedCallerInfo(senderPattern = externalSenderPattern) {
       if (!currentResourceName) return null;
       let stack = "";
       try { stack = String(new trustedError().stack || ""); } catch (_) { return null; }
@@ -1731,6 +1798,8 @@ function isIgnoredEvent(eventName) {
             }
           }
         }
+        const libraryCallsite = declaredLibraryCallsite(line, senderPattern);
+        if (libraryCallsite) return libraryCallsite;
         for (const marker of ownResourceMarkers) {
           const markerIndex = line.indexOf(marker);
           if (markerIndex === -1) continue;
@@ -1848,7 +1917,7 @@ function isIgnoredEvent(eventName) {
         // native even for manifest-declared external chunks; provenance remains mandatory only
         // when a local dispatch targets a network-registered event.
         if (!clientNetworkEvents.has(eventName)) return originalLocalTrigger(eventName, ...args);
-        if (!managedCallerInfo()) return undefined;
+        if (!managedCallerInfo(externalLocalSenderPattern)) return undefined;
         const nestedDispatch = localEventDispatchActive.has(eventName);
         if (clientNetworkEvents.has(eventName)) localEventDispatchActive.add(eventName);
         try {

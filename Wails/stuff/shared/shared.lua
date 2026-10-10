@@ -1393,8 +1393,9 @@ else
     local ESCROW_SOURCE = '=?'
     local ESCROW_CALLSITE_FILE = '?escrow'
     local isEscrowResource
+    local externalCallsiteVerified
 
-    local function managedCallerInfo()
+    local function managedCallerInfo(nativeName)
         if originalType(originalDebugGetInfo) ~= 'function' then return false end
         local expectedPrefix = '@' .. currentResourceName .. '/'
         -- WaveShield gathers the complete Lua stack (up to 100 frames). Export proxies and
@@ -1469,6 +1470,8 @@ else
                     return { file = relativeSource, line = line }
                 end
             end
+            local externalLine = externalCallsiteVerified and externalCallsiteVerified(info, sourceName, nativeName)
+            if externalLine then return { file = sourceName, line = externalLine } end
         end
         return false
     end
@@ -1742,6 +1745,24 @@ else
             if originalStringFind(text, names[index], 1, true) then return true end
         end
         return false
+    end
+
+    -- Bridge intents follow the rule natives already use: a file of a declared external resource is
+    -- the caller when its call line names the native (or an alias the file assigns it to). The file
+    -- must be readable and the frame must pass the same header check as every other file; a chunk
+    -- name alone is never enough.
+    externalCallsiteVerified = function(info, source, nativeName)
+        if originalType(nativeName) ~= 'string' or originalType(source) ~= 'string' then return nil end
+        local class, resourceName, path = provenance.classify(source)
+        if class ~= 'external' then return nil end
+        local line = provenance.toNumber(info.currentline)
+        if not line or line ~= originalMathFloor(line) or line < 1 or line > 10000000 then return nil end
+        local entry = provenance.file(resourceName, path)
+        if not entry or line > entry.count then return nil end
+        if provenance.frameVerdict(info, resourceName, path) ~= true then return nil end
+        if provenance.callsite(resourceName, path, line, nativeName) ~= true then return nil end
+        if entry.names[nativeName] == false then return nil end
+        return line
     end
 
     -- nil when every frame is accounted for, else the finding. allowRuntimeCaller: thread starts
@@ -2021,7 +2042,7 @@ else
     -- A local trigger into a network-registered handler: managed-caller provenance, then the
     -- dispatch with the local-dispatch flag held. Virtualized.
     local function triggerNetEventLocally(eventName, ...)
-        if not managedCallerInfo() then
+        if not managedCallerInfo('TriggerEvent') then
             dropDiagnostics.report('local-trigger-no-caller', eventName)
             return nil
         end
@@ -2228,7 +2249,7 @@ else
     -- Reached from the pass-throughs below by tail call, so managedCallerInfo sees the resource's
     -- caller at the same stack level as before.
     local function sendManagedServerEvent(eventName, ...)
-        local caller = managedCallerInfo()
+        local caller = managedCallerInfo('TriggerServerEvent')
         -- No frame of this resource's files: authorizeInstalledServerEvent drops it below. Say so.
         if originalType(caller) ~= 'table' and reportInjectedServerEvent then
             reportInjectedServerEvent('TriggerServerEvent', eventName)
@@ -2237,7 +2258,7 @@ else
         return authorizeAndDispatchInstalledServerEvent(record)
     end
     local function sendManagedLatentServerEvent(eventName, bps, ...)
-        local caller = managedCallerInfo()
+        local caller = managedCallerInfo('TriggerLatentServerEvent')
         if originalType(caller) ~= 'table' and reportInjectedServerEvent then
             reportInjectedServerEvent('TriggerLatentServerEvent', eventName)
         end
@@ -2375,7 +2396,7 @@ else
     -- dispatch. Virtualized, like sendManagedServerEvent, and reached by tail call for the same
     -- reason: managedCallerInfo has to see the resource's own frame.
     function bridge.sendManaged(latent, eventName, payload, bps)
-        local caller = managedCallerInfo()
+        local caller = managedCallerInfo(latent and 'TriggerLatentServerEvent' or 'TriggerServerEvent')
         if originalType(caller) ~= 'table' and reportInjectedServerEvent then
             reportInjectedServerEvent(latent and 'TriggerLatentServerEvent' or 'TriggerServerEvent', eventName)
         end
