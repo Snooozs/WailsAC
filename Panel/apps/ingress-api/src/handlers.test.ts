@@ -1369,8 +1369,23 @@ describe("Anti-Crack - resource integrity report", () => {
     bundle: filesForBundle ? { files: filesForBundle } : null,
   });
 
+  // Mirrors the two reads handleReportIntegrity makes: release metadata for the whole history with
+  // no bundle contents, then the one reference bundle by id.
+  const setReleases = (rows: ReturnType<typeof release>[]) => {
+    dbMock.version.findMany.mockResolvedValue(rows.map((row) => ({
+      id: row.version,
+      version: row.version,
+      isActive: row.isActive,
+      bundle: row.bundle ? { id: `bundle-${row.version}` } : null,
+    })));
+    dbMock.version.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => {
+      const row = rows.find((candidate) => candidate.version === where.id);
+      return row ? { bundle: row.bundle } : null;
+    });
+  };
+
   it("closes the integrity gate when no active bundle reference exists", async () => {
-    dbMock.version.findMany.mockResolvedValue([release("0.1.1", null)]);
+    setReleases([release("0.1.1", null)]);
     const result = await handleReportIntegrity(fakeLicense, {
       protocol: "sha256-v1",
       version: "0.1.1",
@@ -1387,7 +1402,7 @@ describe("Anti-Crack - resource integrity report", () => {
   // release, letting a cracked client permanently dodge the integrity check by just lying about
   // its version once. See handleReportIntegrity's comment for the fix.
   it("blacklists a completely unknown version instead of silently skipping", async () => {
-    dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
+    setReleases([release("0.1.1", bundleFiles)]);
     const result = await handleReportIntegrity(fakeLicense, {
       protocol: "sha256-v1",
       version: "not-a-real-version",
@@ -1405,7 +1420,7 @@ describe("Anti-Crack - resource integrity report", () => {
   });
 
   it("warns instead of blacklisting an unknown version when the license runs in DevMode", async () => {
-    dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
+    setReleases([release("0.1.1", bundleFiles)]);
     const result = await handleReportIntegrity(devModeLicense, {
       protocol: "sha256-v1",
       version: "not-a-real-version",
@@ -1422,7 +1437,7 @@ describe("Anti-Crack - resource integrity report", () => {
   });
 
   it("verifies an exact report against the stored bundle", async () => {
-    dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
+    setReleases([release("0.1.1", bundleFiles)]);
     const result = await handleReportIntegrity(fakeLicense, {
       protocol: "sha256-v1",
       version: "0.1.1",
@@ -1434,7 +1449,7 @@ describe("Anti-Crack - resource integrity report", () => {
   });
 
   it("keeps accepting the pre-digest report during the backend-first rollout window", async () => {
-    dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
+    setReleases([release("0.1.1", bundleFiles)]);
     const result = await handleReportIntegrity(fakeLicense, {
       version: "0.1.1",
       files: legacyFiles,
@@ -1456,7 +1471,7 @@ describe("Anti-Crack - resource integrity report", () => {
   });
 
   it("requires the latest active bundled release instead of trusting a known legacy bundle", async () => {
-    dbMock.version.findMany.mockResolvedValue([
+    setReleases([
       release("0.1.1", bundleFiles),
       release("0.2.0", transportV2BundleFiles),
     ]);
@@ -1473,7 +1488,7 @@ describe("Anti-Crack - resource integrity report", () => {
   });
 
   it("verifies all six transport-v2 runtime files for version 0.2.0", async () => {
-    dbMock.version.findMany.mockResolvedValue([
+    setReleases([
       release("0.2.0", transportV2BundleFiles),
     ]);
     const result = await handleReportIntegrity(fakeLicense, {
@@ -1487,7 +1502,7 @@ describe("Anti-Crack - resource integrity report", () => {
   });
 
   it("rejects a transport-v2 report that only contains the legacy three-file set", async () => {
-    dbMock.version.findMany.mockResolvedValue([
+    setReleases([
       release("0.2.0", transportV2BundleFiles),
     ]);
     const result = await handleReportIntegrity(fakeLicense, {
@@ -1508,7 +1523,7 @@ describe("Anti-Crack - resource integrity report", () => {
   });
 
   it("requires the Auto Clientloader and shared runtime in 0.2.23 integrity reports", async () => {
-    dbMock.version.findMany.mockResolvedValue([
+    setReleases([
       release("0.2.23", autoClientLoaderBundleFiles),
     ]);
 
@@ -1535,7 +1550,7 @@ describe("Anti-Crack - resource integrity report", () => {
   });
 
   it("blacklists a byte mismatch and identifies the affected path", async () => {
-    dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
+    setReleases([release("0.1.1", bundleFiles)]);
     const tampered = files.map((file) =>
       file.path === "stuff/server/ingress.js" ? { ...file, sha256: sha256("ingress!") } : file
     );
@@ -1558,7 +1573,7 @@ describe("Anti-Crack - resource integrity report", () => {
   // Lets a dev iterate locally (their own edits never match the last uploaded bundle) without a
   // client-controlled bypass switch.
   it("warns instead of blacklisting a mismatch when the license runs in DevMode", async () => {
-    dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
+    setReleases([release("0.1.1", bundleFiles)]);
     const tampered = files.map((file) =>
       file.path === "stuff/server/ingress.js" ? { ...file, sha256: sha256("ingress!") } : file
     );
@@ -1575,7 +1590,7 @@ describe("Anti-Crack - resource integrity report", () => {
   // The behaviour change: staff ownership used to be blanket immunity, which left every
   // admin-owned server - including ones handed to a customer - permanently unenforceable.
   it("blacklists a mismatch on an admin-owned license when DevMode is off", async () => {
-    dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
+    setReleases([release("0.1.1", bundleFiles)]);
     dbMock.user.findUnique.mockResolvedValue({ isAdmin: true });
     const tampered = files.map((file) =>
       file.path === "stuff/server/ingress.js" ? { ...file, sha256: sha256("ingress!") } : file
@@ -1594,7 +1609,7 @@ describe("Anti-Crack - resource integrity report", () => {
   });
 
   it("blacklists an omitted required file instead of accepting a partial report", async () => {
-    dbMock.version.findMany.mockResolvedValue([release("0.1.1", bundleFiles)]);
+    setReleases([release("0.1.1", bundleFiles)]);
     const partial = files.filter((file) => file.path !== "stuff/server/server.lua");
     const result = await handleReportIntegrity(fakeLicense, {
       protocol: "sha256-v1",
@@ -1610,6 +1625,56 @@ describe("Anti-Crack - resource integrity report", () => {
         banReason: "Anti-Crack: integrity check failed: stuff/server/server.lua",
       },
     });
+  });
+  // handleReportIntegrity runs on every boot and every reconnect. Reading the bundle contents of
+  // every release made that cost grow with the release history, so the release list must stay
+  // metadata-only and exactly one bundle - the current reference - may be read.
+  it("reads only the reference bundle, never the contents of older releases", async () => {
+    setReleases([release("0.1.0", bundleFiles), release("0.1.1", bundleFiles)]);
+    const result = await handleReportIntegrity(fakeLicense, {
+      protocol: "sha256-v1",
+      version: "0.1.1",
+      files,
+    });
+
+    expectIntegrityVerdict(result, "VERIFIED");
+    for (const [args] of dbMock.version.findMany.mock.calls) {
+      expect(args).not.toHaveProperty("include");
+      expect(JSON.stringify(args)).not.toContain("files");
+    }
+    expect(dbMock.version.findUnique).toHaveBeenCalledTimes(1);
+    expect(dbMock.version.findUnique).toHaveBeenCalledWith({
+      where: { id: "0.1.1" },
+      select: { bundle: { select: { files: true } } },
+    });
+  });
+
+  it("decides an outdated report from the release list without reading any bundle", async () => {
+    setReleases([release("0.1.0", bundleFiles), release("0.1.1", bundleFiles)]);
+    const result = await handleReportIntegrity(fakeLicense, {
+      protocol: "sha256-v1",
+      version: "0.1.0",
+      files,
+    });
+
+    expectIntegrityVerdict(result, "UPDATE_REQUIRED", { requiredVersion: "0.1.1" });
+    for (const [args] of dbMock.version.findMany.mock.calls) {
+      expect(args).not.toHaveProperty("include");
+    }
+    expect(dbMock.version.findUnique).not.toHaveBeenCalled();
+  });
+
+  it("closes the gate when the reference bundle disappears between the two reads", async () => {
+    setReleases([release("0.1.1", bundleFiles)]);
+    dbMock.version.findUnique.mockResolvedValue({ bundle: null });
+    const result = await handleReportIntegrity(fakeLicense, {
+      protocol: "sha256-v1",
+      version: "0.1.1",
+      files,
+    });
+
+    expectIntegrityVerdict(result, "REFERENCE_MISSING");
+    expect(dbMock.license.update).not.toHaveBeenCalled();
   });
 });
 

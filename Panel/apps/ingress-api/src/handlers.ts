@@ -1148,16 +1148,21 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   const parsed = reportIntegritySchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
-  // One DB snapshot determines both "is this a known release?" and the only reference currently
-  // accepted for protection. Looking up the client-reported row alone lets an attacker pin itself
-  // to any known legacy/bundleless version and select a weaker path allow-list.
+  // Release metadata for the whole history in one lean statement. Every boot and reconnect sends
+  // this report, and a release bundle is megabytes of base64 per version: loading `bundle.files`
+  // for every release made the cost of each report grow with the release history, while the
+  // resource drops the socket when the verdict misses its 14s critical ack deadline
+  // (ingress.js CRITICAL_ACK_TIMEOUT_MS). The one bundle this report is compared against is read
+  // further down, only once the verdict depends on it. The same list still decides both "is this a
+  // known release?" and which reference is currently accepted for protection, so a client-reported
+  // row alone can't pin itself to a legacy/bundleless version and select a weaker path allow-list.
   const versions = await db.version.findMany({
-    include: { bundle: true },
+    select: { id: true, version: true, isActive: true, bundle: { select: { id: true } } },
   });
   const latestReference = latestWailsVersion(
     versions.filter((candidate) => candidate.isActive && candidate.bundle)
   );
-  if (!latestReference?.bundle) {
+  if (!latestReference) {
     return unavailableIntegrityReferenceVerdict(
       license,
       "REFERENCE_MISSING",
@@ -1202,7 +1207,18 @@ export async function handleReportIntegrity(license: License, payload: unknown):
         ? TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS
         : LEGACY_REQUIRED_INTEGRITY_PATHS;
 
-  const reference = latestReference.bundle.files as Array<{ path: string; contentBase64: string }>;
+  const referenceRelease = await db.version.findUnique({
+    where: { id: latestReference.id },
+    select: { bundle: { select: { files: true } } },
+  });
+  if (!referenceRelease?.bundle) {
+    return unavailableIntegrityReferenceVerdict(
+      license,
+      "REFERENCE_MISSING",
+      "integrity reference missing: no active bundled release"
+    );
+  }
+  const reference = referenceRelease.bundle.files as Array<{ path: string; contentBase64: string }>;
   const referenceByPath = new Map(reference.map((f) => [f.path, f.contentBase64]));
   const reportedByPath = new Map<string, string[]>();
   for (const file of parsed.data.files) {
