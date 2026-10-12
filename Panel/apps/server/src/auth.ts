@@ -3,6 +3,7 @@ import { APIError, createAuthMiddleware } from "better-auth/api";
 import { prismaAdapter } from "better-auth/adapters/prisma";
 import { twoFactor } from "better-auth/plugins";
 import { db } from "@wails/database";
+import { hashPassword, verifyPassword } from "@wails/crypto";
 import { getTrustedWebOrigins } from "./lib/trusted-origins.js";
 import { parseTrustedProxySubnets } from "./middleware/trusted-proxy.js";
 import { discordAvatarUrl } from "./lib/discord.js";
@@ -59,6 +60,11 @@ export const auth = betterAuth({
   trustedOrigins,
   emailAndPassword: {
     enabled: false,
+    // Email sign-in stays off; these hooks only let 2FA verify passwords stored before the Discord-only switch.
+    password: {
+      hash: hashPassword,
+      verify: ({ hash, password }) => verifyPassword(password, hash),
+    },
   },
   socialProviders: discordClientId && discordClientSecret ? {
     discord: {
@@ -76,7 +82,8 @@ export const auth = betterAuth({
       }),
     },
   } : undefined,
-  plugins: [twoFactor()],
+  // Discord-only accounts have no password; with allowPasswordless the check only runs when one exists.
+  plugins: [twoFactor({ allowPasswordless: true })],
   session: {
     cookieCache: {
       enabled: true,

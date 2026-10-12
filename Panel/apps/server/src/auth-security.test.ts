@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
 import { parseUserInput } from "better-auth/db";
+import { hashPassword, hashSecret } from "@wails/crypto";
 
 vi.hoisted(() => {
   vi.stubEnv("DISCORD_CLIENT_ID", "test-client-id");
@@ -85,5 +86,26 @@ describe("Better Auth privileged user fields", () => {
 
   it("keeps Better Auth rate limiting enabled independent of NODE_ENV", () => {
     expect(auth.options.rateLimit?.enabled).toBe(true);
+  });
+});
+
+describe("Two-factor password checks", () => {
+  it("verifies passwords stored in the Panel's scrypt format", async () => {
+    const context = await auth.$context;
+    const hash = await hashPassword("correct horse battery");
+    await expect(context.password.verify({ hash, password: "correct horse battery" })).resolves.toBe(true);
+    await expect(context.password.verify({ hash, password: "wrong password" })).resolves.toBe(false);
+  });
+
+  it("verifies imported Argon2id account-key hashes", async () => {
+    const context = await auth.$context;
+    const key = "WAILS-AAAA-BBBB-CCCC-DDDD";
+    const hash = await hashSecret(key);
+    await expect(context.password.verify({ hash, password: key })).resolves.toBe(true);
+  });
+
+  it("only asks for a password when the account has one", async () => {
+    const context = await auth.$context;
+    expect(context.getPlugin("two-factor")?.options?.allowPasswordless).toBe(true);
   });
 });
