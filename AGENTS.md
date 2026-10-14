@@ -1069,13 +1069,17 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   2-in-25-s-Abstand von `confirm()` erhalten. Ein neuer langsamer Gameplay-Worker braucht dieselbe Behandlung.
   Seit 2026-10-02 auch `vanity`, `nativeInvariant` und `executorSampler` (danach ~5 s): 1 s bis zur
   Admission, ihre Prüfungen laufen dabei weiter (sie sind billig bzw. reine Telemetrie).
-- **Maximale Reinladezeit in der Solo-Session: 180 s (Owner-Vorgabe 2026-09-30; 30 s → 150 s am
-  2026-08-29 → 180 s).** `TRANSPORT_INIT_TIMEOUT_MS` (Bootstrap-Fenster bis `ready`) und
+- **Maximale Reinladezeit in der Solo-Session: 500 s (Owner-Vorgabe 2026-10-14, vorher 180 s; „unendlich“
+  wurde erwogen und bewusst nicht gebaut).** `TRANSPORT_INIT_TIMEOUT_MS` (Bootstrap-Fenster bis `ready`) und
   `HEARTBEAT_FIRST_MISS_GRACE_MS` (Zeit im strikten Solo-Bucket bis zum ersten Heartbeat) sind beide
-  180000 und in `test-wails-security.mjs` gepinnt. Der Spieler sitzt die ganze Zeit im Solo-Bucket, ein
-  längeres Fenster kostet einen hängenden Client also nur den eigenen Join; der Ablauf ist weiterhin nur
-  ein Kick, nie ein Ban. Die abgeleitete Zählergrenze des ersten Heartbeats (`8 + 180000/2000`) bleibt weit
-  unter dem 320er Key-Batch.
+  500000 und in `test-wails-security.mjs` gepinnt; beide müssen gemeinsam wandern, sonst feuert nur die
+  andere Kick-Meldung zuerst. Der Spieler sitzt die ganze Zeit im Solo-Bucket, ein längeres Fenster kostet
+  einen hängenden Client also nur den eigenen Join; der Ablauf ist weiterhin nur ein Kick, nie ein Ban.
+  Der Solo-Bucket isoliert Welt, Entities und Population, **nicht** Server-Events an Kundenresources;
+  deshalb gibt es weiter ein Ende statt eines unbegrenzten Wartens. Die abgeleitete Zählergrenze des ersten
+  Heartbeats (`8 + 500000/2000` = 258) muss unter dem 320er Key-Batch bleiben, das prüft der Test. Ein
+  „(2)“-Kick sagt nicht, an welcher Stelle der Client hing (`client.lua`, NUI-Handshake oder
+  `transport_ready`); die Stufen-Logs stehen nur im DevMode.
 - **NUI-Start ist ein bestätigter Handshake.** `ui.js`s Secure-Transport-Block meldet sich erst nach
   installiertem Browser-Message-Listener über `secure_transport_browser_ready`; Lua puffert die
   Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach
@@ -1794,7 +1798,7 @@ deployed/getestet.
   Export) wird wie vorher geprüft. Die Bestätigung kontrolliert der Client, deshalb wird sie nicht
   ewig abgewartet: 30 s (`ROUTING_ACK_DEADLINE_MS`) nach dem ersten ausgegebenen Init einer
   Connection-Epoch gilt das Secret auch ohne Bestätigung als durchgesetzt. Das ist unkritisch für
-  einen langsam ladenden ehrlichen Client (der Bootstrap darf bis zu 180 s dauern): er hält das
+  einen langsam ladenden ehrlichen Client (der Bootstrap darf bis zu 500 s dauern): er hält das
   Secret schon seit dem Init und signiert damit, die Bestätigung kommt nur später.
   Ein falsches oder fehlendes Secret bei durchgesetztem Spieler
   **verwirft** das Event und schreibt eine `routing-secret`-Zeile ins Dev-Log

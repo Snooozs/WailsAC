@@ -7763,9 +7763,17 @@ const ingressIntegrityHandlerBlock = blockBetween(
   "export async function handleReportIntegrity",
   "const nativeWatchChangeSchema",
 );
+// One lean release listing (metadata + bundle id only, never bundle contents) decides both "is this
+// a known release?" and the single accepted reference; the one reference bundle is read by id
+// afterwards. Loading `bundle.files` for every release made each report grow with the history.
 assert.match(
   ingressIntegrityHandlerBlock,
-  /const versions = await db\.version\.findMany\(\{\s*include: \{ bundle: true \}/,
+  /const versions = await db\.version\.findMany\(\{\s*select: \{[^}]*bundle: \{ select: \{ id: true \} \}/,
+);
+assert.doesNotMatch(
+  ingressIntegrityHandlerBlock,
+  /findMany\(\{\s*include: \{ bundle: true \}/,
+  "the release listing must not load every bundle's contents",
 );
 assert.match(
   ingressIntegrityHandlerBlock,
@@ -7773,7 +7781,11 @@ assert.match(
 );
 assert.match(
   ingressIntegrityHandlerBlock,
-  /if \(!latestReference\?\.bundle\) \{[\s\S]*"REFERENCE_MISSING"/,
+  /if \(!latestReference\) \{[\s\S]*"REFERENCE_MISSING"/,
+);
+assert.match(
+  ingressIntegrityHandlerBlock,
+  /db\.version\.findUnique\(\{\s*where: \{ id: latestReference\.id \}[\s\S]*if \(!referenceRelease\?\.bundle\) \{[\s\S]*"REFERENCE_MISSING"/,
 );
 assert.match(
   ingressIntegrityHandlerBlock,
@@ -7789,7 +7801,7 @@ assert.match(
 );
 assert.match(
   ingressIntegrityHandlerBlock,
-  /const reference = latestReference\.bundle\.files/,
+  /const reference = referenceRelease\.bundle\.files/,
 );
 assert.doesNotMatch(
   ingressIntegrityHandlerBlock,
@@ -8513,13 +8525,33 @@ assert.equal(
 assert.equal(lua.lua_toboolean(banRefreshVm, -1), true);
 lua.lua_close(banRefreshVm);
 
-// The bootstrap retry window is 180s (owner's call, 2026-09-30; 150s since 2026-08-29), not the
-// original 60s/30s: a healthy join on a content-heavy server was measuring ~30s just to reach
-// ready_confirmed, and a character-select screen adds its own time on top. The
-// player retries inside a strict solo bucket the whole time, so the window costs containment
-// nothing - it only decides how long a slow client gets before being told to reconnect.
-assert.match(server, /local TRANSPORT_INIT_TIMEOUT_MS = 180000/);
-assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 180000/);
+// The bootstrap retry window is 500s (owner's call), not the original 60s/30s: a healthy join on
+// a content-heavy server was measuring ~30s just to reach ready_confirmed, and a character-select
+// screen adds its own time on top. The player retries inside a strict solo bucket the whole time,
+// so the window costs containment nothing - it only decides how long a slow client gets before
+// being told to reconnect. Both deadlines move together: raising only one just swaps which kick
+// message fires first.
+assert.match(server, /local TRANSPORT_INIT_TIMEOUT_MS = 500000/);
+assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 500000/);
+// The first accepted heartbeat's counter jump is capped at INITIAL_MAX + grace / send interval
+// (server.lua heartbeat handler). That derived cap has to stay inside the first key batch, or a
+// window long enough to need it would outrun the keys the client was issued.
+{
+  const luaNumber = (name) => {
+    const match = server.match(new RegExp(`local ${name} = (\\d+)`));
+    assert(match, `${name} must be a plain numeric local in server.lua`);
+    return Number(match[1]);
+  };
+  const firstHeartbeatCounterCap =
+    luaNumber("HEARTBEAT_COUNTER_INITIAL_MAX") +
+    Math.floor(luaNumber("HEARTBEAT_FIRST_MISS_GRACE_MS") / luaNumber("HEARTBEAT_SEND_INTERVAL_MS"));
+  const initialKeyBatch = nodeTransport.match(/HEARTBEAT_KEY_INITIAL_BATCH_SIZE = (\d+)/);
+  assert(initialKeyBatch, "ingress.js must declare HEARTBEAT_KEY_INITIAL_BATCH_SIZE");
+  assert(
+    firstHeartbeatCounterCap < Number(initialKeyBatch[1]),
+    `first-heartbeat counter cap ${firstHeartbeatCounterCap} must stay below the initial key batch ${initialKeyBatch[1]}`,
+  );
+}
 assert.match(
   server,
   /if not state\.banning\s*\n\s*and not state\.ready\s*\n\s*and WailsSessionSecurityPrivate\.timerReached\(now, state\.initDeadline\)/,
@@ -10668,7 +10700,7 @@ assert.match(sendClientInitBlock, /crossChannelLiveness\[src\] = nil/);
 
 // A joining or already-spawned player stays isolated until the full heartbeat/live-state/security
 // readiness witness is MAC-confirmed, not merely until movement or one heartbeat is observed.
-assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 180000/);
+assert.match(server, /local HEARTBEAT_FIRST_MISS_GRACE_MS = 500000/);
 const markSpawnedBlock = blockBetween(server, "local function markSpawnedIfMoved(src, state, now)", "local function sendClientInit");
 assert.doesNotMatch(
   markSpawnedBlock,

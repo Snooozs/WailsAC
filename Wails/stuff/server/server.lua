@@ -8587,14 +8587,14 @@ end
 -- window below covers initial client resource startup (NUI/WebCrypto handshake); ongoing liveness
 -- after that point is owned by the client heartbeat (see near sendClientInit further below), not
 -- by this state machine - it only has to prove the encrypted carrier ever came up at all.
--- Generous on purpose (raised from 30s 2026-07-22 after a false kick, from 150s to 180s
--- 2026-09-30 for slow joins through character-select screens and content-heavy servers): this
+-- Generous on purpose (owner's call: 500s, for slow joins through character-select screens and
+-- content-heavy servers, and because a stalled client costs nothing but its own join): this
 -- window only has to cover the one-shot NUI/WebCrypto handshake, not anti-hook confirmation, and
 -- it now starts at a real sign of life (see TRANSPORT_SPAWN_TIMEOUT_MS below) instead of at
 -- playerJoining/connect time - a bypass client that skips the handshake entirely never gets a
 -- valid session either way and is still caught, just later. The player sits in the strict solo
 -- bucket for the whole window, so a longer one costs a stalled client nothing but its own join.
-local TRANSPORT_INIT_TIMEOUT_MS = 180000
+local TRANSPORT_INIT_TIMEOUT_MS = 500000
 -- playerJoining (and the resource-restart recovery paths: wails:requestInit, the watchdog's own
 -- proactive re-init below) all fire long before a client on a content-heavy server has necessarily
 -- finished streaming in - counting the bootstrap window from that moment punishes ordinary
@@ -8624,7 +8624,7 @@ WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS = 3
 -- transport readiness. This bound exists so that never arriving at all (broken client, or a real
 -- bypass attempt that blocks only this one event) doesn't isolate someone forever: kicked, never
 -- banned, once it elapses - same fail-closed-not-guilty reasoning as TRANSPORT_INIT_TIMEOUT_MS.
-local HEARTBEAT_FIRST_MISS_GRACE_MS = 180000
+local HEARTBEAT_FIRST_MISS_GRACE_MS = 500000
 WailsSessionSecurityPrivate.bootstrapWatchdogLastCheckAt = GetGameTimer()
 
 WailsSessionSecurityPrivate.extendBootstrapDeadline = function(deadline, extensionMs)
@@ -12987,12 +12987,12 @@ CreateThread(function()
                     -- same symptom. Fail closed by disconnecting, never by recording a ban. Once
                     -- transport_ready was received, the client heartbeat above owns ongoing
                     -- liveness - this branch's only remaining job is the one-shot bootstrap gate.
-                    -- Retry window widened to 150s (owner's call, 2026-08-29). Bootstrap was
-                    -- being cut off at 60s while a perfectly healthy join on a content-heavy
-                    -- server was still measuring ~30s just to reach ready_confirmed - far too
-                    -- little headroom. The player keeps trying inside a strict solo bucket the
-                    -- whole time, so a long window costs containment nothing; it only decides how
-                    -- long a slow client is given before it is told to reconnect.
+                    -- Retry window is TRANSPORT_INIT_TIMEOUT_MS (500s, owner's call). A healthy
+                    -- join on a content-heavy server measures ~30s just to reach ready_confirmed,
+                    -- so a short window leaves no headroom. The player keeps trying inside a
+                    -- strict solo bucket the whole time, so a long window costs containment
+                    -- nothing; it only decides how long a slow client is given before it is told
+                    -- to reconnect.
                     if not state.banning
                         and not state.ready
                         and WailsSessionSecurityPrivate.timerReached(now, state.initDeadline)
