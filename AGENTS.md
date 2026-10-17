@@ -1077,9 +1077,27 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   einen hängenden Client also nur den eigenen Join; der Ablauf ist weiterhin nur ein Kick, nie ein Ban.
   Der Solo-Bucket isoliert Welt, Entities und Population, **nicht** Server-Events an Kundenresources;
   deshalb gibt es weiter ein Ende statt eines unbegrenzten Wartens. Die abgeleitete Zählergrenze des ersten
-  Heartbeats (`8 + 500000/2000` = 258) muss unter dem 320er Key-Batch bleiben, das prüft der Test. Ein
-  „(2)“-Kick sagt nicht, an welcher Stelle der Client hing (`client.lua`, NUI-Handshake oder
-  `transport_ready`); die Stufen-Logs stehen nur im DevMode.
+  Heartbeats (`8 + 500000/2000` = 258) muss unter dem 320er Key-Batch bleiben, das prüft der Test. Der
+  „(2)“-Kick sagt dem Spieler nicht, an welcher Stelle der Client hing; die Stufen-Logs stehen nur im
+  DevMode, das Panel bekommt aber eine Support-Notiz (nächster Punkt).
+- **Support-Notizen im Panel-Log (Stand 2026-10-17, von Claude; Diagnose-Infrastruktur, keine Detection;
+  nie auf einem FXServer gelaufen).** Gate-Schließung, Join-Abweisung („temporarily unavailable“), der
+  „(2)“-Kick und der „Client protection did not become ready“-Kick schreiben über `emitSupportNotice` je
+  eine Warn-Zeile in die Panel-Konsole (Kategorien `Protection gate`, `Join refused`, `Bootstrap timeout`,
+  `Readiness timeout`), damit Support ohne DevMode sieht, was ein Kunde erlebt hat. Der Gate-Grund geht nie
+  roh ins Panel: `supportGateText` ist eine Whitelist betrieblicher Zustände (Lizenzserver nicht erreichbar,
+  Ban-Liste, Policy-Resync, Update/Installer ausstehend, fehlende `server.cfg`-Rechte, Auth-Ablehnungscodes
+  wie `no_license_for_ip`); alles andere — Tamper-Arten, Integritätspfade, Backdoor-Treffer — wird zu
+  „Protection is paused; details are only available with DevMode enabled“. Alle Dashboard-Mitglieder sehen
+  diese Zeilen, deshalb gilt dieselbe Grenze wie für jeden kundensichtbaren Text. Die zwei Kick-Notizen
+  nennen das Fenster in Sekunden (180 vs. 500 verrät die Resource-Generation, ohne nach der Version zu
+  fragen) und eine neutrale Stufenliste (`supportStageSummary`; interne Stufennamen und
+  `security_pulses_ready` nie im Klartext). `ServerLog` wird nicht aufgeräumt, deshalb höchstens eine Notiz
+  pro Kategorie und 5 Minuten; unterdrückte Ereignisse stehen als „(+N more …)“ in der nächsten.
+  **Grenze:** `emitPanelLog` sendet nur über einen verbundenen Ingress-Socket. Ist der Lizenzserver selbst
+  nicht erreichbar, kommt nichts an; dort sieht das Panel am Socket-Close ohnehin, dass der Server offline
+  ist. Test: `test-wails-security.mjs` (echte Lua-VM für Whitelist, Throttle und Stufenliste, Quell-Pins für
+  beide Kicks, drei Mutationen geprüft). Reicht nur über ein Resource-Release zu Kunden.
 - **NUI-Start ist ein bestätigter Handshake.** `ui.js`s Secure-Transport-Block meldet sich erst nach
   installiertem Browser-Message-Listener über `secure_transport_browser_ready`; Lua puffert die
   Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach

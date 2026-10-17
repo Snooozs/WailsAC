@@ -7481,6 +7481,11 @@ const protectionLockBlock = blockBetween(
   "local function lockProtectionGate(reason, hard)",
   "local OFFLINE_STATE = {",
 );
+const supportNoticeBlock = blockBetween(
+  server,
+  "-- Panel text for a closed gate.",
+  "-- Exposed on the Wails global so later blocks",
+);
 assert.match(
   protectionLockBlock,
   /if hard == true and not WailsSessionSecurityPrivate\.protectionHardLockReason then/,
@@ -8558,6 +8563,32 @@ assert.match(
 );
 assert.match(server, /Heartbeat could not start \(2\)/);
 assert.match(server, /Client protection did not become ready/);
+// Both bootstrap kicks leave a Panel notice BEFORE the player is dropped (the console line and the
+// stage logs are DevMode-only, so without it support cannot tell which kick a customer hit or on which
+// window the resource runs). The notice states the window in seconds - a 180s vs 500s value identifies
+// the resource generation - and a neutral stage summary, never the raw internal stage names.
+assert.match(
+  server,
+  /emitSupportNotice\(\s*'Bootstrap timeout',[\s\S]{0,420}?supportStageSummary\(state\)[\s\S]{0,160}?DropPlayer\(src, '\[WailsAC\]\\nHeartbeat could not start \(2\)\./,
+  "the (2) kick must leave a Panel notice before the player is dropped",
+);
+assert.match(
+  server,
+  /emitSupportNotice\(\s*'Readiness timeout',[\s\S]{0,420}?supportStageSummary\(state\)[\s\S]{0,160}?DropPlayer\(src, '\[WailsAC\]\\nClient protection did not become ready\./,
+  "the readiness kick must leave a Panel notice before the player is dropped",
+);
+assert.match(server, /math\.floor\(TRANSPORT_INIT_TIMEOUT_MS \/ 1000\)/);
+assert.match(server, /math\.floor\(HEARTBEAT_FIRST_MISS_GRACE_MS \/ 1000\)/);
+// The Panel text for a closed gate is a whitelist. A raw reason (tamper kinds, integrity paths,
+// detection names) must never be concatenated into a Panel notice.
+const gateNoticeCall = protectionLockBlock.match(/emitSupportNotice\(([\s\S]*?)\n\s*\)/);
+assert(gateNoticeCall, "lockProtectionGate must leave a Panel notice");
+assert.doesNotMatch(
+  gateNoticeCall[1].replace(/supportGateText\(reason\)/g, ""),
+  /\breason\b/,
+  "gate reasons must pass through supportGateText, never reach the Panel raw",
+);
+assert.match(server, /'Protection paused: ' \.\. WailsSessionSecurityPrivate\.supportGateText\(reason\)/);
 assert.match(server, /BOOTSTRAP_ISOLATION_REASSERT_MS = 2000/);
 // Dev mode is server-owned state the client only mirrors, carried inside the MAC'd heartbeat so an
 // overwritten local is provable rather than suspected. It is NOT a boot constant: it is an
@@ -15759,6 +15790,14 @@ const controlPlaneVector = `
     end,
   }
   local function ingress() return ingressClient end
+  local panelLogs = {}
+  local function GetGameTimer() return 100 end
+  WailsSessionSecurityPrivate.timerElapsed = function(later, earlier) return later - earlier end
+  WailsSessionSecurityPrivate.emitPanelLog = function(severity, category, message)
+    panelLogs[#panelLogs + 1] = { severity = severity, category = category, message = message }
+    return true
+  end
+  ${supportNoticeBlock}
   ${protectionLockBlock}
   ${controlPlaneResyncBlock}
   ${admissionAndOpenGateBlock}
@@ -15796,6 +15835,53 @@ const controlPlaneVector = `
   for _, warning in ipairs(warnings) do
     assert(not string.find(warning, "Protection gate closed:", 1, true), "gate must stay console-silent")
   end
+  assert(#panelLogs == 1, "one gate closure must yield exactly one panel notice")
+  assert(panelLogs[1].severity == "warning")
+  assert(panelLogs[1].category == "Protection gate")
+  assert(not string.find(panelLogs[1].message, "malformed", 1, true), "raw gate reason must not reach the Panel")
+  assert(WailsSessionSecurityPrivate.supportGateText("server tamper: global-native-slot:TriggerServerEvent")
+    == "Protection is paused; details are only available with DevMode enabled", "tamper kinds must not reach the Panel")
+  assert(WailsSessionSecurityPrivate.supportGateText("license server refused the connection (license_banned)")
+    == "License server refused the connection: license_banned")
+  assert(WailsSessionSecurityPrivate.supportGateText("license server refused the connection (some_internal_code)")
+    == "Protection is paused; details are only available with DevMode enabled")
+  assert(WailsSessionSecurityPrivate.supportGateText("offline ban persistence requires operator reconciliation")
+    == "Offline ban records need operator attention; see the FXServer console")
+  assert(WailsSessionSecurityPrivate.supportGateText("shared installer inventory is unavailable")
+    == "Shared integration is not ready; check the FXServer console")
+  assert(WailsSessionSecurityPrivate.supportGateText("shared installer changes require a full FXServer restart")
+    == "Shared integration change pending; a full FXServer restart is required")
+  assert(WailsSessionSecurityPrivate.supportGateText("resource integrity mismatch confirmed by Panel")
+    == "Protection is paused; details are only available with DevMode enabled", "integrity internals must not reach the Panel")
+  assert(WailsSessionSecurityPrivate.supportGateText(nil)
+    == "Protection is paused; details are only available with DevMode enabled")
+
+  -- Throttle: one notice per category per window, the suppressed count rides on the next one.
+  local probeBefore = #panelLogs
+  assert(WailsSessionSecurityPrivate.emitSupportNotice("Probe", "first") == true)
+  assert(WailsSessionSecurityPrivate.emitSupportNotice("Probe", "second") == false)
+  assert(WailsSessionSecurityPrivate.emitSupportNotice("Probe", "third") == false)
+  assert(#panelLogs == probeBefore + 1, "suppressed notices must not reach the Panel")
+  WailsSessionSecurityPrivate.timerElapsed = function() return WailsSessionSecurityPrivate.supportNoticeWindowMs end
+  assert(WailsSessionSecurityPrivate.emitSupportNotice("Probe", "fourth") == true)
+  assert(panelLogs[#panelLogs].message == "fourth (+2 more since the last notice)", panelLogs[#panelLogs].message)
+  WailsSessionSecurityPrivate.timerElapsed = function(later, earlier) return later - earlier end
+  assert(WailsSessionSecurityPrivate.emitSupportNotice("Probe", "fifth") == false)
+  WailsSessionSecurityPrivate.timerElapsed = function() return WailsSessionSecurityPrivate.supportNoticeWindowMs end
+  assert(WailsSessionSecurityPrivate.emitSupportNotice("Probe", "sixth") == true)
+  assert(panelLogs[#panelLogs].message == "sixth (+1 more since the last notice)", panelLogs[#panelLogs].message)
+
+  -- Stage summary: neutral labels, join order, internal-only stages never listed.
+  assert(WailsSessionSecurityPrivate.supportStageSummary({}) == "none")
+  assert(WailsSessionSecurityPrivate.supportStageSummary(nil) == "none")
+  assert(WailsSessionSecurityPrivate.supportStageSummary({ bootstrapStageLogs = {
+    transport_ready = true, isolated = true, security_pulses_ready = true, bucket_released = true,
+  } }) == "connected, secure channel up")
+  assert(not string.find(WailsSessionSecurityPrivate.supportStageSummary({ bootstrapStageLogs = {
+    isolated = true, spawn_observed = true, transport_ready = true, first_heartbeat = true,
+    first_live_state = true, live_state_established = true, ready_confirmed = true,
+    security_pulses_ready = true,
+  } }), "pulses", 1, true))
   return true
 `;
 assert.equal(

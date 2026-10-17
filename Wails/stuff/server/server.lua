@@ -4421,6 +4421,93 @@ function WailsSessionSecurityPrivate.emitPanelLog(severity, category, message)
     return true
 end
 
+-- Panel text for a closed gate. The raw reason stays in the DevMode log: many reasons name detection
+-- internals (tamper kinds, integrity paths, detection names), and the Panel log is read by the license
+-- owner, who must not learn what is checked. Only operational states get their own sentence; anything
+-- else falls back to a generic line.
+WailsSessionSecurityPrivate.supportGateRules = {
+    { 'waiting for the first license server response', 'License server not answering yet; retrying' },
+    { 'license server is unavailable', 'License server not answering; retrying' },
+    { 'previous session of this server is still closing', 'Previous session still closing on the license server; reconnecting' },
+    { 'offline protection grace expired', 'License server unreachable for too long; protection paused until it reconnects' },
+    { 'offline ban', 'Offline ban records need operator attention; see the FXServer console' },
+    { 'ban list refresh', 'Ban list refresh failed; retrying' },
+    { 'policy revision gap', 'Policy is being resynchronized with the license server' },
+    { 'shared installer changes require a full FXServer restart', 'Shared integration change pending; a full FXServer restart is required' },
+    { 'shared installer', 'Shared integration is not ready; check the FXServer console' },
+    { 'required server.cfg permissions are missing', 'server.cfg is missing required Wails permissions' },
+    { 'signed resource update is required', 'Signed resource update required; auto-update is disabled' },
+    { 'verified resource update is pending restart', 'Verified resource update pending; restart the server' },
+    { 'update-only session returned no signed update', 'Resource update required; no signed update available yet' },
+}
+WailsSessionSecurityPrivate.supportRefusalCodes = {
+    no_license_for_ip = true,
+    license_banned = true,
+    license_expired = true,
+    rate_limited = true,
+    session_rejected = true,
+    protocol_upgrade_required = true,
+    policy_schema_upgrade_required = true,
+    auth_protocol_malformed = true,
+}
+function WailsSessionSecurityPrivate.supportGateText(reason)
+    reason = tostring(reason or '')
+    local refusalCode = reason:match('license server refused the connection %((.-)%)')
+    if refusalCode and WailsSessionSecurityPrivate.supportRefusalCodes[refusalCode] then
+        return 'License server refused the connection: ' .. refusalCode
+    end
+    for _, rule in ipairs(WailsSessionSecurityPrivate.supportGateRules) do
+        if reason:find(rule[1], 1, true) then return rule[2] end
+    end
+    return 'Protection is paused; details are only available with DevMode enabled'
+end
+
+-- Stage names are internal; the Panel gets neutral labels, and only for stages that say nothing
+-- about how protection works. The list is ordered the way a join progresses.
+WailsSessionSecurityPrivate.supportBootstrapStages = {
+    { 'isolated', 'connected' },
+    { 'spawn_observed', 'spawned' },
+    { 'transport_ready', 'secure channel up' },
+    { 'first_heartbeat', 'first heartbeat' },
+    { 'first_live_state', 'first status update' },
+    { 'live_state_established', 'status updates flowing' },
+    { 'ready_confirmed', 'ready confirmed' },
+}
+function WailsSessionSecurityPrivate.supportStageSummary(state)
+    local reached = {}
+    local seen = type(state) == 'table' and state.bootstrapStageLogs or nil
+    if type(seen) == 'table' then
+        for _, stage in ipairs(WailsSessionSecurityPrivate.supportBootstrapStages) do
+            if seen[stage[1]] then reached[#reached + 1] = stage[2] end
+        end
+    end
+    if #reached == 0 then return 'none' end
+    return table.concat(reached, ', ')
+end
+
+-- At most one line per category per window. ServerLog rows are never pruned, so a flapping gate or a
+-- join storm must not become a row per player; the suppressed count rides on the next notice so the
+-- frequency is still visible.
+WailsSessionSecurityPrivate.supportNoticeWindowMs = 300000
+WailsSessionSecurityPrivate.supportNoticeLastAt = {}
+WailsSessionSecurityPrivate.supportNoticeSuppressed = {}
+function WailsSessionSecurityPrivate.emitSupportNotice(category, message)
+    local now = GetGameTimer()
+    local last = WailsSessionSecurityPrivate.supportNoticeLastAt[category]
+    if last and WailsSessionSecurityPrivate.timerElapsed(now, last) < WailsSessionSecurityPrivate.supportNoticeWindowMs then
+        WailsSessionSecurityPrivate.supportNoticeSuppressed[category] =
+            (WailsSessionSecurityPrivate.supportNoticeSuppressed[category] or 0) + 1
+        return false
+    end
+    WailsSessionSecurityPrivate.supportNoticeLastAt[category] = now
+    local suppressed = WailsSessionSecurityPrivate.supportNoticeSuppressed[category]
+    WailsSessionSecurityPrivate.supportNoticeSuppressed[category] = nil
+    if suppressed and suppressed > 0 then
+        message = ('%s (+%d more since the last notice)'):format(message, suppressed)
+    end
+    return WailsSessionSecurityPrivate.emitPanelLog('warning', category, message)
+end
+
 -- Exposed on the Wails global so later blocks (live-state, webrtc, console) can reuse this exact
 -- requestId/TriggerEvent pattern instead of duplicating it — required per CLAUDE.md.
 -- Later sections are part of this same fused chunk and use the private lexical functions directly.
@@ -4539,10 +4626,15 @@ local function lockProtectionGate(reason, hard)
     end
     local wasOpen = protectionGateOpen
     protectionGateOpen = false
+    WailsSessionSecurityPrivate.protectionGateReason = reason
     -- Keep the reason in the dev log once per lockdown episode without a console print.
     if wasOpen or not protectionLockdownAnnounced then
         protectionLockdownAnnounced = true
         pushDevLog('warn', 'Protection gate closed: ' .. reason)
+        WailsSessionSecurityPrivate.emitSupportNotice(
+            'Protection gate',
+            'Protection paused: ' .. WailsSessionSecurityPrivate.supportGateText(reason)
+        )
     end
 
     -- Do not leave already-connected players on an unprotected server. This also handles a
@@ -9933,6 +10025,10 @@ AddEventHandler('playerJoining', function()
         -- fingerprints arrive shortly afterwards over live_state and trigger one second sync.
         Wails.SyncPlayerIdentifiers(src, false)
     else
+        WailsSessionSecurityPrivate.emitSupportNotice(
+            'Join refused',
+            'Join refused while protection is paused: ' .. WailsSessionSecurityPrivate.supportGateText(WailsSessionSecurityPrivate.protectionGateReason)
+        )
         DropPlayer(src, '[WailsAC] Server protection is temporarily unavailable. Please reconnect shortly.')
     end
 end)
@@ -9987,6 +10083,10 @@ AddEventHandler('wails:requestInit', function(bootGeneration, browserGeneration)
     else
         local state = transportWatch[src]
         if state then state.banning = true end
+        WailsSessionSecurityPrivate.emitSupportNotice(
+            'Join refused',
+            'Join refused while protection is paused: ' .. WailsSessionSecurityPrivate.supportGateText(WailsSessionSecurityPrivate.protectionGateReason)
+        )
         DropPlayer(src, '[WailsAC] Server protection is temporarily unavailable. Please reconnect shortly.')
     end
 end)
@@ -12999,6 +13099,13 @@ CreateThread(function()
                     then
                         state.banning = true
                         logPlayerDev(src, 'transport bootstrap never completed; disconnecting')
+                        WailsSessionSecurityPrivate.emitSupportNotice(
+                            'Bootstrap timeout',
+                            ('A client did not finish the secure handshake within %ds of spawning and was disconnected (reached: %s). No ban was issued.'):format(
+                                math.floor(TRANSPORT_INIT_TIMEOUT_MS / 1000),
+                                WailsSessionSecurityPrivate.supportStageSummary(state)
+                            )
+                        )
                         DropPlayer(src, '[WailsAC]\nHeartbeat could not start (2).\nPlease reconnect.')
                     end
 
@@ -13016,6 +13123,13 @@ CreateThread(function()
                     then
                         state.banning = true
                         logPlayerDev(src, 'client readiness never confirmed; disconnecting')
+                        WailsSessionSecurityPrivate.emitSupportNotice(
+                            'Readiness timeout',
+                            ('A client did not confirm readiness within %ds and was disconnected (reached: %s). No ban was issued.'):format(
+                                math.floor(HEARTBEAT_FIRST_MISS_GRACE_MS / 1000),
+                                WailsSessionSecurityPrivate.supportStageSummary(state)
+                            )
+                        )
                         DropPlayer(src, '[WailsAC]\nClient protection did not become ready.\nPlease reconnect.')
                     end
                 end
