@@ -31,6 +31,7 @@ import {
 } from "../control-plane-crypto.js";
 import { resolveCallerIp } from "../lib/client-ip.js";
 import { findLicenseByCallerIp, normalizeIp } from "../lib/license-check.js";
+import { createLogThrottle, describeAuthRateLimitHit } from "../lib/diagnostic-log.js";
 import { resolveCallerRateLimitKey } from "../lib/rate-limit-key.js";
 import { consumeRedisFixedWindow } from "../redis-rate-limit.js";
 import { issuePendingSessionToken } from "../session-token.js";
@@ -44,6 +45,8 @@ const AUTH_IP_LIMIT = 30;
 const AUTH_LICENSE_LIMIT = 20;
 const AUTH_FAILURE_LIMIT = 6;
 const AUTH_RATE_WINDOW_MS = 60_000;
+// One operator line per limiter and key per window: a blocked server keeps knocking.
+const shouldLogAuthRateLimit = createLogThrottle(AUTH_RATE_WINDOW_MS);
 const BOOT_ID_PATTERN = /^[a-f0-9]{64}$/;
 
 const authSchema = z.object({
@@ -90,6 +93,12 @@ async function consumeRateLimit(
   res.setHeader("RateLimit-Limit", String(limit));
   res.setHeader("RateLimit-Remaining", String(result.remaining));
   if (result.allowed) return true;
+  // Which limiter tripped was invisible: a customer only saw "rate limit reached". The IP scopes
+  // log a digest prefix, never the address.
+  const digest = hashRedisIdentifier(value);
+  if (shouldLogAuthRateLimit(`${scope}:${digest}`)) {
+    console.warn(describeAuthRateLimitHit(scope, digest, scope === "auth-license" ? value : undefined));
+  }
   res.setHeader("Retry-After", String(Math.ceil(result.retryAfterMs / 1_000)));
   respond(429, { error: "rate_limited" });
   return false;

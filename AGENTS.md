@@ -1098,6 +1098,19 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   nicht erreichbar, kommt nichts an; dort sieht das Panel am Socket-Close ohnehin, dass der Server offline
   ist. Test: `test-wails-security.mjs` (echte Lua-VM für Whitelist, Throttle und Stufenliste, Quell-Pins für
   beide Kicks, drei Mutationen geprüft). Reicht nur über ein Resource-Release zu Kunden.
+- **Ingress-Betreiberlog (Stand 2026-10-17, von Claude; nur Panel, wirkt für jede Resource-Version; nie
+  deployt).** `ws.on("close")` in `apps/ingress-api/src/ws.ts` warf Close-Code und -Grund weg, und beim
+  `/auth`-Rate-Limit stand nirgends, welches Limit anschlug (`auth-ip` 30/min, `auth-license` 20/min,
+  `auth-failure` 6/min). Jetzt schreibt der Close-Handler eine Zeile `[ingress-ws] closed license=… code=…
+  reason=… type=…` (`type` nennt die Nachrichtenart, die ein Budget gerissen hat) und `consumeRateLimit` eine
+  Zeile `[ingress-auth] rate limited scope=… key=<Digest-Präfix>`, höchstens eine pro Limiter und Key und
+  Minute. Beides nur in den Container-Log (`docker logs`), **nie** als `ServerLog`: Close-Gründe wie
+  `anti_crack_violation` und die Limiter-Namen sind Protokoll-Interna, und Kunden lesen `ServerLog`. Keine
+  IP in den Zeilen (IP-Scopes loggen nur ein Digest-Präfix), Peer-Text wird von Steuerzeichen befreit und
+  gekürzt (`lib/diagnostic-log.ts`). Ein Server, der ein Budget reißt, wird mit 1008 getrennt und verbindet
+  nach 250 ms Backoff neu: `server.lua` setzt den Backoff nach **jedem** erfolgreichen Reconnect auf den
+  Anfangswert zurück, ein flatternder Server läuft also nahe am 20/min-Lizenzlimit (zwei Requests pro
+  Handshake). Das ist beobachtet, nicht behoben. Test: `lib/diagnostic-log.test.ts` (inkl. drei Mutationen).
 - **NUI-Start ist ein bestätigter Handshake.** `ui.js`s Secure-Transport-Block meldet sich erst nach
   installiertem Browser-Message-Listener über `secure_transport_browser_ready`; Lua puffert die
   Config bis dahin und sendet sie anschließend. Der Server startet Challenges ausschließlich nach

@@ -82,6 +82,7 @@ import {
   type SocketInboundFence,
 } from "./ws-inbound-fence.js";
 import { MESSAGE_WORK_RATE_LIMITS } from "./work-rate-limits.js";
+import { describeSocketClose } from "./lib/diagnostic-log.js";
 import {
   blacklistLicense,
   closeOpenPlayerSessions,
@@ -1186,6 +1187,9 @@ export function attachIngressWebSocket(server: Server): WebSocketServer {
       // different licenses.
       let messageQueue: Promise<void> = connectionReady;
       let acceptingMessages = true;
+      // What the closing code knew about why (which message type tripped a budget), for the single
+      // operator log line the close handler writes. Never sent to the peer.
+      let closeNote: string | null = null;
 
       ws.on("message", (raw, isBinary) => {
         if (!acceptingMessages || !policyState.inboundFence.isOpen()) return;
@@ -1283,6 +1287,7 @@ export function attachIngressWebSocket(server: Server): WebSocketServer {
             );
         if (!withinRateLimit) {
           acceptingMessages = false;
+          closeNote = `type=${String(message.type)}`;
           if (ws.readyState === ws.OPEN) ws.close(1008, "message_rate_exceeded");
           return;
         }
@@ -1304,6 +1309,7 @@ export function attachIngressWebSocket(server: Server): WebSocketServer {
             )
           ) {
             acceptingMessages = false;
+            closeNote = `type=${String(message.type)}`;
             if (ws.readyState === ws.OPEN) ws.close(1008, "message_work_rate_exceeded");
             return;
           }
@@ -1314,6 +1320,7 @@ export function attachIngressWebSocket(server: Server): WebSocketServer {
           : routinePendingBudget;
         if (!reservePendingWork(pendingBudget, rawBytes)) {
           acceptingMessages = false;
+          closeNote = `type=${String(message.type)}`;
           if (ws.readyState === ws.OPEN) ws.close(1013, "message_backlog_exceeded");
           return;
         }
@@ -1399,7 +1406,12 @@ export function attachIngressWebSocket(server: Server): WebSocketServer {
         });
       });
 
-      ws.on("close", () => {
+      ws.on("close", (code: number, reason: Buffer) => {
+        // The code and reason used to be dropped here, so a server that kept reconnecting could not
+        // be told apart from one that went away. 1000/1001 are the peer leaving normally.
+        const closeLine = describeSocketClose(license.id, code, reason, closeNote);
+        if (code === 1000 || code === 1001) console.info(closeLine);
+        else console.warn(closeLine);
         acceptingMessages = false;
         policyState.inboundFence.seal();
         clearInterval(sessionValidationTimer);
