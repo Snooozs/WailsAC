@@ -1024,9 +1024,12 @@ export default function ConfigurationPage() {
   };
 
   const setLegacyPolicyList = (key: keyof LegacyDetectionPolicy, value: Array<string | number>) => {
+    const entries = key === "LuaMenuWhitelist"
+      ? ["shared", ...value.filter((entry) => String(entry).toLowerCase() !== "shared")]
+      : value;
     setLegacyPolicyDraft((current) => ({
       ...current,
-      [key]: value,
+      [key]: entries,
     }));
   };
 

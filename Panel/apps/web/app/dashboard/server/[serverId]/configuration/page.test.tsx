@@ -100,7 +100,7 @@ describe("Detection settings", () => {
     await user.click(await screen.findByLabelText("Remove other_texture"));
     await user.click(screen.getByText("Save changes", { selector: "button" }));
     await waitFor(() => expect(save).toHaveBeenCalledWith(expect.objectContaining({
-      settings: expect.objectContaining({ LegacyDetectionPolicy: expect.objectContaining({ LuaMenuWhitelist: ["commonmenu"] }) }),
+      settings: expect.objectContaining({ LegacyDetectionPolicy: expect.objectContaining({ LuaMenuWhitelist: ["shared", "commonmenu"] }) }),
     })));
   }, 10_000);
 
