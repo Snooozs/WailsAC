@@ -8925,8 +8925,8 @@ Trusted.poolNewEntities = function(pool, known) LPH_ATTRIBUTES(VM(NONE))
     end
     return current, fresh
 end
--- The mechanical halves of the weapon baseline scan in legacyMain (every ~1.5s over a catalog of well over a hundred
--- entries). Both are pure table work: they get plain tables, decide nothing and report nothing, so like
+-- The mechanical halves of the weapon baseline scan in legacyMain (every scanIntervalMs, about three seconds, over a
+-- catalog of up to a hundred or more entries). Both are pure table work: they get plain tables, decide nothing and report nothing, so like
 -- poolNewEntities they sit outside the VM. Everything that judges stays in the virtualized caller: the suspicion
 -- reset (resetStrike), the eviction gate (transitionSettling / dead), the allowed-weapon removal and the latch.
 -- weaponCatalogPartition: one walk that clears the miss streak of every observed weapon (also after an interrupted
@@ -13927,9 +13927,17 @@ end)
         return value
     end
 
-    -- Kept together because three of these four only make sense in relation to each other and to
-    -- the ~1500ms inventory scan cadence; see the pinned relationships in the test suite.
+    -- Kept together because these only make sense in relation to each other and to the inventory
+    -- scan cadence (scanIntervalMs); see the pinned relationships in the test suite.
     local weaponBaselineLimits = {
+        -- Earliest time between two catalog scans. legacyMain cycles every 950-1050ms and scans on the
+        -- first cycle at or after this, so the real period is a whole number of cycles: 1500 was two
+        -- cycles (~2s), 2500 is three (~3s). A value just above a multiple of the cycle, such as 3000,
+        -- would alternate between three and four cycles (the third wait lands on 2850-3150ms), which is
+        -- an irregular cadence nothing else here expects; the test refuses it. Owner call 2026-10-19
+        -- (Rule 2): fewer catalog reads (about 2 natives per catalog entry per scan), at the price of a
+        -- slower first look at a new weapon and one extra cycle before it is confirmed.
+        scanIntervalMs = 2500,
         -- Grace after the server confirms the solo-bucket release. The loadout restore a framework
         -- runs on spawn has no relationship to that moment, so the baseline has to outlast it.
         admitGraceMs = 10000,
@@ -13944,7 +13952,9 @@ end)
         -- IsInstalledWeaponAllowed needs: observation -> server -> push back. The window must span
         -- several scans so a single skipped sample does not silently drop the suspicion.
         confirmSamples = 2,
-        confirmWindowMs = 10000,
+        -- Five scan periods of ~3s (was 10s for five of ~2s): one skipped scan between two sightings
+        -- must not drop the suspicion. 15000 is also what the test derives from scanIntervalMs.
+        confirmWindowMs = 15000,
         -- A legitimately owned weapon can read as absent for a sample or two: weapon-asset
         -- streaming, a holster or safe-zone script, a downed-but-not-dead revive state. Evicting
         -- its attribution that early is what turned an ordinary restore into "newly appeared".
@@ -17485,7 +17495,7 @@ end)
                         and (state.weaponInventoryNextCheckAt == 0
                             or (detectionNow - state.weaponInventoryNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.weaponInventoryNextCheckAt = (detectionNow + 1500) % 4294967296
+                        state.weaponInventoryNextCheckAt = (detectionNow + weaponBaselineLimits.scanIntervalMs) % 4294967296
                         if Trusted.type(state.weaponCatalog) ~= 'table' then
                             state.weaponCatalog = buildWeaponCatalog()
                         end
@@ -20606,7 +20616,9 @@ end, 'noClipV1V15')
             OUTFIT.base = sig
             return 'same'
         end
-        if ctx.explained then
+        -- The resource scan behind uninstrumentedFn walks every started resource, so it runs only
+        -- here, when a change needs explaining, and not on every clean sample.
+        if ctx.explained or (ctx.uninstrumentedFn ~= nil and ctx.uninstrumentedFn(now) == true) then
             OUTFIT.base = sig
             return 'explained'
         end
@@ -20896,8 +20908,8 @@ end, 'noClipV1V15')
                         sig = not skip and OUTFIT.read(ped) or nil,
                         helmetExempt = helmetTransition == true or (OUTFIT.lastInVehicleAt ~= nil
                             and (now - OUTFIT.lastInVehicleAt) % 4294967296 < OUTFIT.settleAfterVehicleMs),
-                        explained = (witnessAt ~= nil and (now - witnessAt) % 4294967296 < OUTFIT.witnessWindowMs)
-                            or Trusted.UninstrumentedClientCode(now) == true,
+                        explained = witnessAt ~= nil and (now - witnessAt) % 4294967296 < OUTFIT.witnessWindowMs,
+                        uninstrumentedFn = Trusted.UninstrumentedClientCode,
                     })
                     if verdict == 'restore' then
                         OUTFIT.restore(ped, components, props)

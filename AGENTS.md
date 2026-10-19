@@ -2193,6 +2193,20 @@ deployed/getestet.
     gelöscht (sonst Einzel-Sample-Ban auf dem Drop-and-Restore-Pfad). Dieselbe Waffe wird erst nach
     `weaponBaselineLimits.reportRepeatMs` erneut gemeldet; diese Zahl muss die Server-Gnadenfrist
     übertreffen, `test-legacy-detection-coverage.mjs` pinnt die Beziehung, nicht die Zahlen.
+  * **Scan-Takt ~3 s (2026-10-19, Owner-Auftrag nach Regel Nr. 2 mit Doppelbestätigung; nie auf einem FXServer
+    gelaufen).** `weaponBaselineLimits.scanIntervalMs` = 2500 ersetzt das Literal 1500. `legacyMain` zykelt alle
+    950–1050 ms und scannt beim ersten Zyklus ab diesem Zeitpunkt, die reale Periode ist deshalb eine ganze Zahl
+    von Zyklen: 1500 waren zwei (~2 s, nicht 1,5 s), 2500 sind drei (~3 s). Ein Wert knapp über einem Vielfachen
+    wie 3000 würde zufällig zwischen drei und vier Zyklen wechseln (die dritte Wartezeit liegt bei 2850–3150 ms);
+    der Test lehnt das ab und leitet jede Beziehung aus der realen Periode ab, nicht aus der Konstante.
+    `confirmWindowMs` 10000 → 15000 (weiter fünf Perioden: ein übersprungener Scan zwischen zwei Sichtungen lässt
+    die zweite im Fenster). `evictionMisses` bleibt 4, das sind jetzt ~12 s statt ~8 s Toleranz für kurzzeitig
+    „fehlende“ Waffen (sicherer gegen Fehlbans, dafür ist das Fenster für Drop-and-Restore etwas länger; der Test
+    verlangt mindestens 8 s). `reportRepeatMs` bleibt, die Server-Frist ist unverändert. **Preis:** der erste Blick
+    auf eine neue Waffe kommt bis zu ~1 s später, die Bestätigung braucht einen längeren Zyklusabstand, und eine
+    frisch erhaltene, noch nicht attribuierte Waffe bleibt bis zu ~1 s länger ohne Munition (die erste Sichtung
+    nimmt sie). Bis zum Ban verlängert sich die Kette im Mittel um etwa 2–3 s. **Gemessen** (Bench, `legacyMain`):
+    202 → 167 Natives/s (−18 %), virtualisierte Instruktionen −19 %, `jit` −10 %, `HasPedGotWeapon`-Aufrufe −31 %.
   * **Server-Spiegel.** `pushInstalledWeaponUpdate` ist der einzige Sender von
     `wails:installed-weapon:update` und schreibt jede Attribution zuerst in `weaponAttributionMirror`
     (pro Session/Connection-Epoch, Owner pro Waffe, zählt solange die Resource `started` ist;
@@ -3059,6 +3073,17 @@ deployed/getestet.
   gefälscht werden, wie bei den anderen JS-Hooks); Haare/Overlays/Head-Blend werden nicht beobachtet. Neuer
   Schlüssel steht in `CONFIGURATION_KEYS_SINCE_WIDE_POLICY`. Tests: `test-outfit-lane.mjs` (echte Lua-VM,
   Mutationen geprüft), `test-legacy-detection-coverage.mjs`, `test-shared-installer.mjs`.
+  **Der Ressourcen-Scan hinter „unerklärt“ läuft nur bei Bedarf (2026-10-19, Owner-Freigabe nach Regel Nr. 2,
+  verlustfrei; nie auf einem FXServer gelaufen).** `Trusted.UninstrumentedClientCode` geht über alle gestarteten
+  Resources (3–5 Natives je Resource, einmal pro 10-s-Cache) und wurde bis dahin bei **jedem** Sample des Outfit-Checks
+  ausgewertet, obwohl `OUTFIT.step` das Ergebnis erst nach einer erkannten Änderung braucht. Der Worker übergibt jetzt
+  die Funktion (`ctx.uninstrumentedFn`) und `OUTFIT.step` ruft sie nur an dieser Stelle; die Antwort ist beim Bedarf
+  so alt wie vorher (höchstens der 10-s-Cache). Gemessen im Bench: größter `noClipLegacy`-Frame 95.100 → ~34.000
+  Instruktionen. **Der Gewinn ist der entfallene Native-Burst, nicht Lua-Rechenzeit:** von den 95.100 waren ~71.000
+  emulierte Natives (`harness.lua`, dort ist `GetResourceState` eine O(n)-Schleife und überzeichnet die Zahl), und der
+  Wails-eigene Lua-Anteil blieb im Rauschen (~59k → 56–58k Instr./s, Läufe schwanken um ±2 %). Real entfallen alle
+  10 s etwa 3 Natives je gestarteter Resource in einem Frame (Harness 99 Resources, echte Server 200–300), nur mit
+  eingeschaltetem `AntiChangeOutfit` (Beta, Standard aus).
 - **Sieben Schalter sind in `NoClip` und `AntiFreeCam` aufgegangen (Owner-Entscheidung 2026-10-07, nach
   ausdrücklicher Rückfrage; nie auf einem FXServer gelaufen).** `AntiFrozenNoClip`,
   `AntiMovementStateAbuse`, `AntiSlowNoClip` und die zwei neuen Checks (Heading, No-Ground, siehe unten)
@@ -4271,6 +4296,20 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    im Bericht; mit `BENCH_HOOK=20 BENCH_SPIKE=<Instr.>` zerlegt er jeden Frame darüber nach Funktion. Die Zeit-Spalten sind auf
    Windows nur auf 15,6 ms genau, für Spitzen zählt die Instruktionszahl. Funktionen aus `harness.lua` sind emulierte Natives
    (in FiveM C-Code), nicht Wails-Kosten.
+   Zwei weitere Messoptionen (2026-10-19): `BENCH_COUNTS=1 BENCH_NATIVES_BY_THREAD=1` zählt die Natives pro Thread und Name
+   (`tnative`), `BENCH_ALLOC=1 BENCH_HOOK=10` hält den Collector an und schreibt das Heap-Wachstum pro Thread und Funktion
+   (`alloc`, `allocfn`). Befund damit: `client.lua` selbst erzeugt im Leerlauf nur ~30 KB/s Müll (größte Einzelposten 2–4
+   KB/s), der Rest der ausgewiesenen Allokation ist Harness-Emulation. Tabellen-Pooling o. ä. ist deshalb kein Hebel;
+   größte Native-Last ist der Waffenkatalog-Durchlauf von `legacyMain` (vor 2026-10-19 ~104 Natives/s: je ~52
+   `HasPedGotWeapon` und `GetAmmoInClip` pro Sekunde bei ~108 Katalogeinträgen alle ~2 s, etwa die Hälfte der ~200
+   Natives/s dieses Workers und rund ein Sechstel aller ~650), danach `ToggleUsePickupsForPlayer` (~20/s). Beide
+   sind Detection (Fallback `GetAmmoInClip`, Re-Assert ohne Getter); mehr Einsparung geht nur über Intervalle und ist
+   ein Latenz-Tradeoff, keine Optimierung (der Waffen-Scan ist deshalb seit 2026-10-19 auf ~3 s, siehe dort).
+   **Falle beim Lesen der Messung (2026-10-19):** Bench-Raten sind pro Sekunde des Messfensters (nach 30 s Warmup)
+   gerechnet. Ein Zähler, der das Warmup mitzählt, aber durch die Messsekunden teilt, überzeichnet jede Rate um das
+   Verhältnis beider (hier 4×) — so entstand eine erste, falsche Angabe von ~410 Natives/s. `BENCH_NATIVES_BY_THREAD`
+   zählt deshalb nur noch im Messfenster; `BENCH_BURST_NATIVE=<Name>` gibt die reale Periode und die Aufrufe pro Burst
+   einer Native an, ohne der Konstante zu trauen, die sie steuern soll.
    **Unvirtualisierte Instruktionen sind unter Luraph um Größenordnungen billiger** als virtualisierte
    und JIT-Instruktionen; für resmon zählen vor allem `virt`/`jit`.
 
@@ -4372,7 +4411,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
 
    **`legacyMain` liest den Waffenkatalog in Scheiben vor (Stand 2026-10-09, Owner-Freigabe nach Regel Nr. 2;
    nie auf einem FXServer gelaufen).** Der Katalog-Durchlauf (zwei Native-Reads pro Eintrag eines Katalogs
-   von weit über hundert, alle ~1,5 s) war der größte Einzelposten des Workers und lief in einem Frame. Der
+   von weit über hundert, damals alle ~2 s; seit 2026-10-19 alle ~3 s, siehe Waffen-Ablauf) war der größte Einzelposten des Workers und lief in einem Frame. Der
    Thread liest die Besitz-Antworten jetzt VOR dem Zyklus-Body in Scheiben zu je 40 Einträgen
    (`WEAPON_PREFETCH_SLICE`, `weaponPrefetchSlice`), jeweils getrennt durch ein `resumeOnly`-Fence-Crossing, und der
    Durchlauf im Body verbraucht das Ergebnis. Das Crossing muss aus der Thread-Funktion selbst kommen (der

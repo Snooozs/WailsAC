@@ -14,7 +14,9 @@
 -- and the three Cfx system files into node_modules/.cache, builds fxc.so and generates the detection
 -- config from the Panel types. Environment: BENCH_HOOK=<n> samples every n VM instructions,
 -- BENCH_FCLASS=1 lists virtualized functions, BENCH_FT=1 thread x function, BENCH_LINES=<linedefined>
--- line-level for those functions, BENCH_COUNTS=1 message/native counts, BENCH_VERBOSE=1.
+-- line-level for those functions, BENCH_COUNTS=1 message/native counts, BENCH_VERBOSE=1,
+-- BENCH_NATIVES_BY_THREAD=1 (with BENCH_COUNTS=1) natives per thread, BENCH_ALLOC=1 (with BENCH_HOOK=<n>) heap growth
+-- per thread and function.
 --
 -- What it is not: a FiveM measurement. Stub natives return an idle player standing on foot, no
 -- combat events, no other resources calling Wails exports, and no V8 runtime. Use it to compare two
@@ -66,6 +68,16 @@ local frameCount = 0
 local frames = {}       -- attribution stack
 local stats = {}        -- label -> { self = ns, resumes = n, natives = n }
 local nativeCalls = {}  -- name -> count
+-- BENCH_NATIVES_BY_THREAD=1: the same count split per thread (printed with BENCH_COUNTS=1), to see
+-- which worker reads which native and how often.
+local NATIVES_BY_THREAD = os.getenv('BENCH_NATIVES_BY_THREAD') == '1'
+-- BENCH_BURST_NATIVE=<name>: group calls of that native into bursts (a pause over 300ms starts a new
+-- one) and print how many bursts ran, their mean period and the calls per burst. Answers "how often
+-- does this scan really run" without trusting the constant that is supposed to set it.
+local BURST_NATIVE = os.getenv('BENCH_BURST_NATIVE')
+local burstStarts, burstCalls, burstLastAt = {}, {}, nil
+local burstCallers = {}
+local nativesByThread = {}
 local function statFor(label)
     local s = stats[label]
     if not s then
@@ -366,6 +378,8 @@ end
 
 benchWorstFrames = {}
 local HOOK_EVERY = tonumber(os.getenv('BENCH_HOOK') or '0')
+local ALLOC_TRACK = os.getenv('BENCH_ALLOC') == '1'
+local allocByFunc, allocLastHeap = {}, 0
 local instrByThread = {}
 BENCH_INSTR_BY_THREAD = instrByThread
 local instrByLine = {}
@@ -393,9 +407,20 @@ local function installHook(co, label)
     hookPhase = (hookPhase * 1103515245 + 12345) % 2147483648
     local hook
     hook = function()
+        -- BENCH_ALLOC=1 with BENCH_HOOK set: whatever the heap grew by since the previous firing is
+        -- credited to the function running now. Read first and re-read last, so the hook's own
+        -- allocations (getinfo, key strings) are not counted.
+        local heapNow = ALLOC_TRACK and collectgarbage('count') or 0
         if measuring then
             instrByThread[label] = (instrByThread[label] or 0) + HOOK_EVERY
             local info = realGetinfoForHook(2, 'Sl')
+            if ALLOC_TRACK and info then
+                local grown = heapNow - allocLastHeap
+                if grown > 0 then
+                    local akey = (info.short_src or '?'):gsub('^.*[/\\]', '') .. ':' .. tostring(info.linedefined)
+                    allocByFunc[akey] = (allocByFunc[akey] or 0) + grown
+                end
+            end
             if info and LINE_TARGETS[info.linedefined] and info.short_src and info.short_src:find('client.lua') then
                 local lk = info.linedefined .. '@' .. tostring(info.currentline)
                 instrByLine[lk] = (instrByLine[lk] or 0) + HOOK_EVERY
@@ -407,6 +432,7 @@ local function installHook(co, label)
                 instrByFuncThread[tk] = (instrByFuncThread[tk] or 0) + HOOK_EVERY
             end
         end
+        if ALLOC_TRACK then allocLastHeap = collectgarbage('count') end
         realSethook(co, hook, '', HOOK_EVERY + 1)
     end
     realSethook(co, hook, '', hookPhase % HOOK_EVERY + 1)
@@ -415,11 +441,25 @@ end
 local AwaitSentinel = setmetatable({}, { __name = 'AwaitSentinel' })
 
 local resumeThread
+-- BENCH_ALLOC=1: stop the collector and credit every resume with the heap it grew by, so the report
+-- can list KB/s of garbage per thread. Allocation rate is what the Lua GC (and its 3-14ms pauses in a
+-- real F8 profile) has to pay for; instruction counts do not show it.
+local allocByThread = {}
+BENCH_ALLOC_BY_THREAD = allocByThread
+if ALLOC_TRACK then collectgarbage('stop') end
 resumeThread = function(entry, ...)
     local f = beginFrame(entry.label)
     local prev = currentThreadEntry
     currentThreadEntry = entry
+    local heapBefore = ALLOC_TRACK and collectgarbage('count') or 0
+    -- Reference for the per-function credit: only what this coroutine allocates from here on, not the
+    -- scheduler and frame bookkeeping the harness did since the previous resume.
+    allocLastHeap = heapBefore
     local ok, a = coroutine.resume(entry.co, ...)
+    if ALLOC_TRACK and measuring then
+        local grown = collectgarbage('count') - heapBefore
+        if grown > 0 then allocByThread[entry.label] = (allocByThread[entry.label] or 0) + grown end
+    end
     currentThreadEntry = prev
     endFrame(f)
     if not ok then
@@ -730,8 +770,35 @@ local function invokeByName(name, ...)
         nativeImpl[name] = impl
     end
     nativeCalls[name] = (nativeCalls[name] or 0) + 1
+    if BURST_NATIVE ~= nil and name == BURST_NATIVE and measuring then
+        if burstLastAt == nil or nowMs - burstLastAt > 300 then
+            burstStarts[#burstStarts + 1] = nowMs
+            burstCalls[#burstStarts] = 0
+        end
+        burstLastAt = nowMs
+        burstCalls[#burstStarts] = burstCalls[#burstStarts] + 1
+        -- Who asked: the three nearest Lua frames, so a native read from a lane and one from the
+        -- native() wrapper do not collapse into one line.
+        local parts = {}
+        for level = 2, 14 do
+            local info = realDebugLib.getinfo(level, 'Sl')
+            if info and info.short_src and info.short_src:find('client.lua') then
+                parts[#parts + 1] = (info.short_src:gsub('^.*[/\\]', '')) .. ':' .. tostring(info.currentline)
+            end
+        end
+        local who = table.concat(parts, ' < ')
+        burstCallers[who] = (burstCallers[who] or 0) + 1
+    end
     local f = frames[#frames]
-    if f then statFor(f.label).natives = statFor(f.label).natives + 1 end
+    if f then
+        statFor(f.label).natives = statFor(f.label).natives + 1
+        -- Only inside the measured window: the figure is printed per second of that window, and the
+        -- warmup (30s, with boot and admission) would inflate every rate by the ratio of the two.
+        if NATIVES_BY_THREAD and measuring then
+            local key = f.label .. ' ' .. name
+            nativesByThread[key] = (nativesByThread[key] or 0) + 1
+        end
+    end
     return impl(...)
 end
 
@@ -1256,6 +1323,17 @@ do
     table.sort(lr, function(a, b) return a[2] > b[2] end)
     for i = 1, math.min(tonumber(os.getenv('BENCH_LINETOP') or '60'), #lr) do print(string.format('  line %-20s %10.0f/s', lr[i][1], lr[i][2] / measuredSeconds)) end
 end
+if ALLOC_TRACK then
+    local rows, total = {}, 0
+    for k, v in pairs(allocByThread) do rows[#rows + 1] = { k, v }; total = total + v end
+    table.sort(rows, function(a, b) return a[2] > b[2] end)
+    print(string.format('ALLOCATION: %.1f KB/s total (collector stopped)', total / measuredSeconds))
+    for i = 1, math.min(25, #rows) do print(string.format('  alloc %-44s %9.2f KB/s  %5.1f%%', rows[i][1], rows[i][2] / measuredSeconds, 100 * rows[i][2] / total)) end
+    local frows, ftotal = {}, 0
+    for k, v in pairs(allocByFunc) do frows[#frows + 1] = { k, v }; ftotal = ftotal + v end
+    table.sort(frows, function(a, b) return a[2] > b[2] end)
+    for i = 1, math.min(tonumber(os.getenv('BENCH_ALLOCTOP') or '45'), #frows) do print(string.format('  allocfn %-34s %9.2f KB/s  %5.1f%%', frows[i][1], frows[i][2] / measuredSeconds, 100 * frows[i][2] / math.max(ftotal, 1))) end
+end
 for _, w in ipairs(benchWorstFrames) do print(string.format('  worst frame %8d instr  t=%d  %s', w.total, w.at, w.text)) end
 print(string.format('TOTAL self: %.1f us/s  (%.4f ms/frame @60fps)', totalSelf / 1000 / measuredSeconds, totalSelf / 1e6 / measuredSeconds / 60))
 local bootStat = stats.boot
@@ -1269,4 +1347,20 @@ if os.getenv('BENCH_COUNTS') == '1' then
     for k, v in pairs(nativeCalls) do nk[#nk + 1] = { k, v } end
     table.sort(nk, function(a, b) return a[2] > b[2] end)
     for i = 1, math.min(40, #nk) do print('  native', nk[i][1], nk[i][2]) end
+    if BURST_NATIVE and #burstStarts > 0 then
+        local callSum = 0
+        for i = 1, #burstStarts do callSum = callSum + burstCalls[i] end
+        local period = #burstStarts > 1 and (burstStarts[#burstStarts] - burstStarts[1]) / (#burstStarts - 1) or 0
+        local callerRows = {}
+        for k, v in pairs(burstCallers) do callerRows[#callerRows + 1] = { k, v } end
+        table.sort(callerRows, function(a, b) return a[2] > b[2] end)
+        for i = 1, math.min(6, #callerRows) do print(string.format('  burst-caller %6d  %s', callerRows[i][2], callerRows[i][1])) end
+        print(string.format('  bursts %s: %d bursts, mean period %.0f ms, %.1f calls per burst', BURST_NATIVE, #burstStarts, period, callSum / #burstStarts))
+    end
+    if NATIVES_BY_THREAD then
+        local tk = {}
+        for k, v in pairs(nativesByThread) do tk[#tk + 1] = { k, v } end
+        table.sort(tk, function(a, b) return a[2] > b[2] end)
+        for i = 1, math.min(tonumber(os.getenv('BENCH_NATIVETOP') or '70'), #tk) do print(string.format('  tnative %-60s %8.1f/s', tk[i][1], tk[i][2] / measuredSeconds)) end
+    end
 end

@@ -33,7 +33,7 @@ function blockBetween(source, start, end) {
 }
 
 // Read from the source rather than restated here. These numbers only mean anything relative to one
-// another and to the ~1500ms scan cadence, and a second copy in the test is exactly how a pinned
+// another and to the scan cadence, and a second copy in the test is exactly how a pinned
 // relationship quietly turns into two magic numbers that drift apart.
 const weaponBaselineLimits = (() => {
   const block = /local weaponBaselineLimits = \{([\s\S]*?)\n    \}/.exec(client);
@@ -42,11 +42,49 @@ const weaponBaselineLimits = (() => {
   for (const [, key, value] of block[1].matchAll(/^\s*(\w+) = (\d+),/gm)) {
     values[key] = Number(value);
   }
-  for (const key of ["admitGraceMs", "deadlineMs", "confirmSamples", "confirmWindowMs", "evictionMisses", "reportRepeatMs"]) {
+  for (const key of ["scanIntervalMs", "admitGraceMs", "deadlineMs", "confirmSamples", "confirmWindowMs", "evictionMisses", "reportRepeatMs"]) {
     assert.equal(typeof values[key], "number", `weaponBaselineLimits.${key} must exist`);
   }
   return values;
 })();
+
+// The scan is paced by legacyMain's cycle, not by a clock of its own: it runs on the first cycle at
+// or after scanIntervalMs, so the real period is a whole number of cycles. Every relationship below
+// is stated against that real period, derived from the source, never against the constant itself.
+const weaponScanCadence = (() => {
+  const wait = /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\((\d+), (\d+)\)\)/.exec(client);
+  assert.ok(wait, "legacyMain's cycle wait must stay greppable in client.lua");
+  const cycleMinMs = Number(wait[1]);
+  const cycleMaxMs = Number(wait[2]);
+  // Fewest and most cycles that can pass before a scan is due (cycle length varies between min and max).
+  const fewestCycles = Math.ceil(weaponBaselineLimits.scanIntervalMs / cycleMaxMs);
+  const mostCycles = Math.ceil(weaponBaselineLimits.scanIntervalMs / cycleMinMs);
+  return {
+    cycleMinMs,
+    cycleMaxMs,
+    fewestCycles,
+    mostCycles,
+    bestPeriodMs: fewestCycles * cycleMinMs,
+    worstPeriodMs: mostCycles * cycleMaxMs,
+  };
+})();
+// A constant that lands between two whole numbers of cycles flips between them at random (the
+// third wait is 2850-3150ms, so 3000 scans after three cycles half the time and four the rest).
+assert.equal(
+  weaponScanCadence.fewestCycles,
+  weaponScanCadence.mostCycles,
+  "scanIntervalMs must sit clear of a multiple of legacyMain's cycle, or the scan cadence flips between two lengths",
+);
+assert.match(
+  client,
+  /state\.weaponInventoryNextCheckAt = \(detectionNow \+ weaponBaselineLimits\.scanIntervalMs\) % 4294967296/,
+  "the scan must be paced by weaponBaselineLimits.scanIntervalMs, not by a literal",
+);
+assert.doesNotMatch(
+  client,
+  /weaponInventoryNextCheckAt = \(detectionNow \+ \d+\)/,
+  "a literal scan interval is a second magic number beside weaponBaselineLimits.scanIntervalMs",
+);
 
 const entries = Object.entries(LEGACY_CONFIG_MATRIX);
 assert.equal(LEGACY_PANEL_V2_DEFAULT_KEYS.length, 152, "frozen legacy Panel inventory changed");
@@ -1252,7 +1290,7 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
   // The counting itself is the outside-the-VM helper; a miss is counted before it is compared.
   const missHelper = blockBetween(client, "Trusted.weaponMissEvictions = function", "-- Every export registered here");
   assert.match(missHelper, /local misses = \(missStreak\[normalized\] or 0\) \+ 1\s*\n\s*missStreak\[normalized\] = misses\s*\n\s*if misses >= limit then/);
-  // The threshold is a relationship to the ~1500ms scan cadence, not a free number: it has to
+  // The threshold is a relationship to the scan cadence, not a free number: it has to
   // outlast the ordinary transients that make an owned weapon read as absent (asset streaming, a
   // holster or safe-zone script, a downed-but-not-dead revive state, which keeps IsPedDeadOrDying
   // false so the guard above never engages). Pinned as "several scans", which is what makes it
@@ -1261,6 +1299,13 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
   assert.ok(
     weaponBaselineLimits.evictionMisses >= 3,
     "fewer than three misses is inside the normal transient and evicts weapons that are still owned",
+  );
+  // The transients are measured in time, not in scans, so the count only protects as long as the scan
+  // is not slower than the time it was chosen for. Four misses at the old ~2s period were 8s; slowing the
+  // scan down must not shorten that, which is why the count is checked against the real (fastest) period.
+  assert.ok(
+    weaponBaselineLimits.evictionMisses * weaponScanCadence.bestPeriodMs >= 8000,
+    "the misses needed to evict a weapon must still span at least the 8s of transient they were chosen for",
   );
 }
 // The window has to admit, not merely spare. Sparing only the report left a weapon that first
@@ -1326,10 +1371,12 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
     weaponBaselineLimits.confirmSamples >= 2,
     "one sample is not a confirmation",
   );
-  // The window has to span several ~1500ms scans. Too short and a single skipped sample silently
-  // drops the suspicion; that is the failure mode with no symptom.
+  // The window has to span several scans. Too short and a single skipped sample silently
+  // drops the suspicion; that is the failure mode with no symptom. "Several" is two periods per
+  // required sample, taken at the slowest real period (cycles can run long), so one skipped scan
+  // between two sightings still leaves the second one inside the window.
   assert.ok(
-    weaponBaselineLimits.confirmWindowMs >= weaponBaselineLimits.confirmSamples * 3000,
+    weaponBaselineLimits.confirmWindowMs >= weaponBaselineLimits.confirmSamples * 2 * weaponScanCadence.worstPeriodMs,
     "the confirmation window must outlast several scan periods",
   );
   assert.ok(

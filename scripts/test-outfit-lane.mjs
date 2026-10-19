@@ -77,7 +77,9 @@ assert.ok(worker.length > 200, "outfit worker block not found");
 assert.match(worker, /OUTFIT\.restore\(ped, components, props\)[\s\S]*trustedBanPlayer\('AntiChangeOutfit', reason\)/, "restore, then ban");
 assert.doesNotMatch(worker, /trustedBanPlayer\('NoClip'|reportTamper|secureSend|confirm\(/, "AntiChangeOutfit must not borrow another report type or its own transport");
 assert.match(fs.readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8"), /AntiChangeOutfit = \{ appearance = true \}/, "a server appearance grant excuses the report");
-assert.match(worker, /Trusted\.UninstrumentedClientCode\(now\) == true/, "an uninstrumented client resource pauses the lane");
+assert.match(worker, /uninstrumentedFn = Trusted\.UninstrumentedClientCode/, "an uninstrumented client resource pauses the lane");
+assert.doesNotMatch(worker, /Trusted\.UninstrumentedClientCode\(now\)/, "the resource scan must not run on every clean sample");
+assert.match(block, /ctx\.uninstrumentedFn ~= nil and ctx\.uninstrumentedFn\(now\) == true/, "the scan is consulted only once a change needs explaining");
 // The game's own helmet: entering a vehicle (IsPedInAnyVehicle(false) is not true yet), wearing it and
 // taking it off all open the prop-0 exemption window; each read feeds the same window as being in a vehicle.
 const transition = worker.slice(worker.indexOf("local helmetTransition"), worker.indexOf("local skip = not present"));
@@ -174,6 +176,34 @@ step(dress())
 check('an explained change is accepted', step(dress({ c4 = { 77, 0, 0 } }), { explained = true }), 'explained')
 check('the accepted outfit is the new baseline', OUTFIT.base.components[4][1], 77)
 check('and is then quiet', step(dress({ c4 = { 77, 0, 0 } })), 'same')
+
+-- The resource scan (uninstrumentedFn) is consulted only when a change needs explaining. Clean
+-- samples never call it, an unexplained change calls it once, and a client resource the installer
+-- cannot see still pauses the lane exactly as the eager check did.
+reset()
+local scans, scanAnswer = 0, false
+local function scan() scans = scans + 1 return scanAnswer end
+step(dress(), { uninstrumentedFn = scan })
+step(dress(), { uninstrumentedFn = scan })
+step(dress(), { uninstrumentedFn = scan })
+check('clean samples never run the resource scan', scans, 0)
+check('an unexplained change still restores', (step(dress({ c3 = { 99, 4, 0 } }), { uninstrumentedFn = scan })), 'restore')
+check('and asks the scan exactly once', scans, 1)
+reset()
+scans, scanAnswer = 0, true
+step(dress(), { uninstrumentedFn = scan })
+check('an unseen client resource explains the change', step(dress({ c3 = { 99, 4, 0 } }), { uninstrumentedFn = scan }), 'explained')
+check('after one scan', scans, 1)
+reset()
+scans = 0
+step(dress(), { uninstrumentedFn = scan })
+check('a witness explains it without asking the scan', step(dress({ c3 = { 99, 4, 0 } }), { explained = true, uninstrumentedFn = scan }), 'explained')
+check('so the scan is not run', scans, 0)
+reset()
+check('a missing scan function is treated as no explanation', (function()
+    step(dress())
+    return (step(dress({ c3 = { 99, 4, 0 } })))
+end)(), 'restore')
 
 -- A texture-only change counts; a palette-only change does not.
 reset()
