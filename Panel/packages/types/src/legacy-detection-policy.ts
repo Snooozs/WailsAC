@@ -203,7 +203,7 @@ export const DEFAULT_LEGACY_DETECTION_POLICY: Readonly<LegacyDetectionPolicy> = 
   // LEGACY_LIST_REQUIREMENTS - the owner curates what counts as a forced animation on their
   // server, because every framework ships its own legitimate emote and task dictionaries.
   BlackListedAnimations: [],
-  LuaMenuWhitelist: ["shared"],
+  LuaMenuWhitelist: [],
   FreeCamWhitelist: [],
   VehicleSpeedToleranceKmh: -1,
 });
@@ -288,18 +288,11 @@ export function toLegacyDetectionPolicy(settings: unknown): LegacyDetectionPolic
   const input = settings && typeof settings === "object" && !Array.isArray(settings)
     ? (settings as Record<string, unknown>).LegacyDetectionPolicy
     : undefined;
-  const policy = isLegacyDetectionPolicy(input) ? {
+  return isLegacyDetectionPolicy(input) ? {
     ...defaultLegacyDetectionPolicy(),
     ...input,
     ...Object.fromEntries(Object.entries(input).map(([key, value]) => [key, Array.isArray(value) ? [...value] : value])),
   } as LegacyDetectionPolicy : defaultLegacyDetectionPolicy();
-  return {
-    ...policy,
-    LuaMenuWhitelist: [
-      "shared",
-      ...policy.LuaMenuWhitelist.filter((entry) => entry.toLowerCase() !== "shared"),
-    ],
-  };
 }
 
 export const LEGACY_LIST_REQUIREMENTS = [

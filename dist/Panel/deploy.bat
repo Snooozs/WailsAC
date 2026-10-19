@@ -12,7 +12,7 @@ rem  The heavy lifting is in deploy-remote.sh next to this file; it is piped in
 rem  over ssh and never stored on the server.
 rem ===========================================================================
 
-set "SSH_KEY=%~dp0..\..\ssh\enigma-secure-server\enigma_deploy"
+set "SSH_KEY=D:\[ WICHTIG ]\ssh-keys\enigma-secure-server\enigma_deploy"
 set "SSH_HOST=root@5.175.192.21"
 
 rem Optional: only these application containers, e.g. `deploy.bat server web`. Without arguments
