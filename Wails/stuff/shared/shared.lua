@@ -42,7 +42,6 @@ local originalCreateThread = CreateThread
 local originalWait = Wait
 local originalCitizenCreateThreadNow = originalType(Citizen) == 'table' and Citizen.CreateThreadNow or nil
 local originalCitizenCreateThread = originalType(Citizen) == 'table' and Citizen.CreateThread or nil
-local originalCitizenTable = Citizen
 local originalGetConvar = GetConvar
 local originalPerformHttpRequest = PerformHttpRequest
 local originalGetNumResourceMetadata = GetNumResourceMetadata
@@ -681,7 +680,6 @@ local function installedRpcName(eventName, name)
     return name
 end
 
-local clientManagedCallerInfo = nil
 local clientCallerProvenance = nil
 local clientFunctionProvenance = nil
 local reportInjectedServerEvent = nil
@@ -694,47 +692,6 @@ if isServer then
     local protectedEventDispatchers = {}
     local protectedHandlerEntries = {}
     local nextProtectedHandlerHandle = -1
-
-    local function describePayload(...)
-        local packed = originalTablePack(...)
-        local seen = {}
-        local bytes = 0
-        local maxDepth = 0
-        local valid = packed.n <= 32
-        local function visit(value, depth)
-            if not valid then return end
-            if depth > 6 then valid = false return end
-            if depth > maxDepth then maxDepth = depth end
-            local valueType = type(value)
-            if valueType == 'nil' or valueType == 'boolean' then
-                bytes = bytes + 1
-            elseif valueType == 'number' then
-                if value ~= value or value == math.huge or value == -math.huge then valid = false return end
-                bytes = bytes + 8
-            elseif valueType == 'string' then
-                bytes = bytes + #value
-            elseif valueType == 'vector2' or valueType == 'vector3' or valueType == 'vector4' then
-                bytes = bytes + 32
-            elseif valueType == 'table' then
-                if seen[value] then valid = false return end
-                seen[value] = true
-                local count = 0
-                for key, child in pairs(value) do
-                    count = count + 1
-                    if count > 256 then valid = false break end
-                    visit(key, depth + 1)
-                    visit(child, depth + 1)
-                    if bytes > 65536 then valid = false break end
-                end
-                seen[value] = nil
-            else
-                valid = false
-            end
-            if bytes > 65536 then valid = false end
-        end
-        for index = 1, packed.n do visit(packed[index], 1) end
-        return { count = packed.n, bytes = bytes, depth = maxDepth, valid = valid }
-    end
 
     local fanoutProtectedEvent
     local tokenizedDispatchers = {}
@@ -1255,8 +1212,6 @@ else
         end
         return false
     end
-
-    clientManagedCallerInfo = managedCallerInfo
 
     local provenance = {
         ownPrefix = '@' .. originalStringLower(currentResourceName or '') .. '/',

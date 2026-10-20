@@ -12201,17 +12201,6 @@ end)
         end
     end, 'legacyLocalGuard')
 
-    local function playerCanMoveNormally(ped)
-        return native('IsPedFalling', false, ped)
-            or native('IsPedRagdoll', false, ped)
-            or native('IsPedClimbing', false, ped)
-            or native('IsPedJumping', false, ped)
-            or native('IsPedSwimming', false, ped)
-            or native('IsPedSwimmingUnderWater', false, ped)
-            or native('IsPedInParachuteFreeFall', false, ped)
-            or native('IsPedGettingIntoAVehicle', false, ped)
-    end
-
     local resourceCount = native('GetNumResources', 0)
     for index = 0, resourceCount - 1 do
         local resourceName = native('GetResourceByFindIndex', nil, index)
