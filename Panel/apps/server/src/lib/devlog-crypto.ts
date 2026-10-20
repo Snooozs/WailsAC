@@ -23,6 +23,13 @@ export function isDevLogDecryptionConfigured(): boolean {
   return Boolean(DEVLOG_PRIVATE_KEY);
 }
 
+let parsedPrivateKey: { pem: string; key: crypto.KeyObject } | undefined;
+
+function devLogPrivateKeyObject(pem: string): crypto.KeyObject {
+  if (parsedPrivateKey?.pem !== pem) parsedPrivateKey = { pem, key: crypto.createPrivateKey(pem) };
+  return parsedPrivateKey.key;
+}
+
 export function decryptDevLogBatch(envelope: {
   encryptedKey: string;
   iv: string;
@@ -33,7 +40,7 @@ export function decryptDevLogBatch(envelope: {
   if (!privateKey) throw new Error("DEVLOG_PRIVATE_KEY is not configured");
 
   const aesKey = crypto.privateDecrypt(
-    { key: privateKey, padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
+    { key: devLogPrivateKeyObject(privateKey), padding: crypto.constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" },
     Buffer.from(envelope.encryptedKey, "base64")
   );
   const decipher = crypto.createDecipheriv("aes-256-gcm", aesKey, Buffer.from(envelope.iv, "base64"));
