@@ -117,6 +117,7 @@ import {
   evidenceScreenshotOffsetMs,
   setGameplayProofEnabled,
   MAX_PLAYER_IDENTIFIERS,
+  resetIntegrityReferenceCache,
 } from "./handlers.js";
 import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
 import { toRuntimeLicenseSettings } from "@wails/types";
@@ -1371,7 +1372,15 @@ describe("handleGetBans", () => {
         revokedAt: null,
         OR: [{ expiresAt: null }, { expiresAt: { gt: expect.any(Date) } }],
       },
-      include: { player: true, identifiers: true, identifierAliases: true },
+      select: {
+        id: true,
+        reason: true,
+        detectionType: true,
+        appealDiscordUrl: true,
+        player: { select: { playerLicense: true } },
+        identifiers: { select: { type: true, value: true } },
+        identifierAliases: { select: { type: true, value: true } },
+      },
     });
     expect(result).toEqual({
       ok: true,
@@ -1505,11 +1514,16 @@ describe("Anti-Crack - resource integrity report", () => {
   const release = (
     version: string,
     filesForBundle: Array<{ path: string; contentBase64: string }> | null,
-    isActive = true
+    isActive = true,
+    signature?: string
   ) => ({
     version,
     isActive,
-    bundle: filesForBundle ? { files: filesForBundle } : null,
+    bundle: filesForBundle ? { files: filesForBundle, signature } : null,
+  });
+
+  beforeEach(() => {
+    resetIntegrityReferenceCache();
   });
 
   // Mirrors the two reads handleReportIntegrity makes: release metadata for the whole history with
@@ -1519,7 +1533,7 @@ describe("Anti-Crack - resource integrity report", () => {
       id: row.version,
       version: row.version,
       isActive: row.isActive,
-      bundle: row.bundle ? { id: `bundle-${row.version}` } : null,
+      bundle: row.bundle ? { id: `bundle-${row.version}`, signature: row.bundle.signature } : null,
     })));
     dbMock.version.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) => {
       const row = rows.find((candidate) => candidate.version === where.id);
@@ -1788,7 +1802,67 @@ describe("Anti-Crack - resource integrity report", () => {
     expect(dbMock.version.findUnique).toHaveBeenCalledTimes(1);
     expect(dbMock.version.findUnique).toHaveBeenCalledWith({
       where: { id: "0.1.1" },
-      select: { bundle: { select: { files: true } } },
+      select: { bundle: { select: { files: true, signature: true } } },
+    });
+  });
+
+  // Every boot and reconnect of every server lands here, and the reference is megabytes of base64.
+  // A signed bundle never changes, so its digests are computed once per signature.
+  describe("reference digest cache", () => {
+    const report = (version: string, reported = files) =>
+      handleReportIntegrity(fakeLicense, { protocol: "sha256-v1", version, files: reported });
+
+    it("reads and hashes a signed reference bundle once", async () => {
+      setReleases([release("0.1.1", bundleFiles, true, "sig-a")]);
+      expectIntegrityVerdict(await report("0.1.1"), "VERIFIED");
+      expectIntegrityVerdict(await report("0.1.1"), "VERIFIED");
+      expectIntegrityVerdict(await report("0.1.1"), "VERIFIED");
+      expect(dbMock.version.findUnique).toHaveBeenCalledTimes(1);
+    });
+
+    it("still rejects a tampered report while the reference is cached", async () => {
+      setReleases([release("0.1.1", bundleFiles, true, "sig-a")]);
+      expectIntegrityVerdict(await report("0.1.1"), "VERIFIED");
+      const tampered = files.map((file) =>
+        file.path === "stuff/server/server.lua" ? { ...file, sha256: sha256("patched") } : file
+      );
+      expectIntegrityVerdict(await report("0.1.1", tampered), "BLACKLISTED");
+      expect(dbMock.version.findUnique).toHaveBeenCalledTimes(1);
+    });
+
+    it("reads the bundle again when its signature changes", async () => {
+      setReleases([release("0.1.1", bundleFiles, true, "sig-a")]);
+      expectIntegrityVerdict(await report("0.1.1"), "VERIFIED");
+
+      const replacedFiles = bundleFiles.map((file) =>
+        file.path === "stuff/server/server.lua"
+          ? { ...file, contentBase64: Buffer.from("server-v2", "utf8").toString("base64") }
+          : file
+      );
+      setReleases([release("0.1.1", replacedFiles, true, "sig-b")]);
+      expectIntegrityVerdict(await report("0.1.1"), "BLACKLISTED");
+      const replacedReport = files.map((file) =>
+        file.path === "stuff/server/server.lua" ? { ...file, sha256: sha256("server-v2") } : file
+      );
+      expectIntegrityVerdict(await report("0.1.1", replacedReport), "VERIFIED");
+      expect(dbMock.version.findUnique).toHaveBeenCalledTimes(2);
+    });
+
+    it("never caches a reference that has no signature to key on", async () => {
+      setReleases([release("0.1.1", bundleFiles)]);
+      expectIntegrityVerdict(await report("0.1.1"), "VERIFIED");
+      expectIntegrityVerdict(await report("0.1.1"), "VERIFIED");
+      expect(dbMock.version.findUnique).toHaveBeenCalledTimes(2);
+    });
+
+    it("keeps the cache small", async () => {
+      for (let index = 0; index < 6; index += 1) {
+        setReleases([release("0.1.1", bundleFiles, true, `sig-${index}`)]);
+        await report("0.1.1");
+      }
+      setReleases([release("0.1.1", bundleFiles, true, "sig-0")]);
+      await report("0.1.1");
+      expect(dbMock.version.findUnique).toHaveBeenCalledTimes(7);
     });
   });
 

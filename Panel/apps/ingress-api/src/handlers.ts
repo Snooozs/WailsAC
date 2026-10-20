@@ -791,7 +791,15 @@ export async function handleGetBans(license: License): Promise<HandlerResult> {
       revokedAt: null,
       OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
     },
-    include: { player: true, identifiers: true, identifierAliases: true },
+    select: {
+      id: true,
+      reason: true,
+      detectionType: true,
+      appealDiscordUrl: true,
+      player: { select: { playerLicense: true } },
+      identifiers: { select: { type: true, value: true } },
+      identifierAliases: { select: { type: true, value: true } },
+    },
   });
   return {
     ok: true,
@@ -1173,6 +1181,46 @@ async function unavailableIntegrityReferenceVerdict(
  * deployment safe. Missing reference data and known older releases close the protection gate
  * without a false blacklist; only a real mismatch (or a fabricated version) becomes a verdict.
  */
+const REFERENCE_DIGEST_CACHE_MAX = 4;
+const referenceDigestCache = new Map<string, Map<string, string>>();
+
+export function resetIntegrityReferenceCache(): void {
+  referenceDigestCache.clear();
+}
+
+// A bundle is signed once and the signature covers its files, so the digests of one signature never
+// change. Without a signature to key on nothing is cached and every report reads the bundle.
+async function loadReferenceDigests(
+  releaseId: string,
+  probedSignature: string | null | undefined,
+): Promise<Map<string, string> | null> {
+  const probedKey = probedSignature ? `${releaseId}:${probedSignature}` : null;
+  const cached = probedKey ? referenceDigestCache.get(probedKey) : undefined;
+  if (cached) return cached;
+
+  const release = await db.version.findUnique({
+    where: { id: releaseId },
+    select: { bundle: { select: { files: true, signature: true } } },
+  });
+  if (!release?.bundle) return null;
+  const files = release.bundle.files as Array<{ path: string; contentBase64: unknown }>;
+  const digests = new Map<string, string>();
+  for (const file of files) {
+    if (typeof file.contentBase64 !== "string") continue;
+    digests.set(file.path, createHash("sha256").update(Buffer.from(file.contentBase64, "base64")).digest("hex"));
+  }
+  const signature = release.bundle.signature;
+  if (typeof signature === "string" && signature.length > 0) {
+    referenceDigestCache.set(`${releaseId}:${signature}`, digests);
+    while (referenceDigestCache.size > REFERENCE_DIGEST_CACHE_MAX) {
+      const oldest = referenceDigestCache.keys().next().value;
+      if (oldest === undefined) break;
+      referenceDigestCache.delete(oldest);
+    }
+  }
+  return digests;
+}
+
 export async function handleReportIntegrity(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = reportIntegritySchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
@@ -1186,7 +1234,7 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   // known release?" and which reference is currently accepted for protection, so a client-reported
   // row alone can't pin itself to a legacy/bundleless version and select a weaker path allow-list.
   const versions = await db.version.findMany({
-    select: { id: true, version: true, isActive: true, bundle: { select: { id: true } } },
+    select: { id: true, version: true, isActive: true, bundle: { select: { id: true, signature: true } } },
   });
   const latestReference = latestWailsVersion(
     versions.filter((candidate) => candidate.isActive && candidate.bundle)
@@ -1236,19 +1284,17 @@ export async function handleReportIntegrity(license: License, payload: unknown):
         ? TRANSPORT_V2_REQUIRED_INTEGRITY_PATHS
         : LEGACY_REQUIRED_INTEGRITY_PATHS;
 
-  const referenceRelease = await db.version.findUnique({
-    where: { id: latestReference.id },
-    select: { bundle: { select: { files: true } } },
-  });
-  if (!referenceRelease?.bundle) {
+  const referenceDigests = await loadReferenceDigests(
+    latestReference.id,
+    latestReference.bundle?.signature,
+  );
+  if (!referenceDigests) {
     return unavailableIntegrityReferenceVerdict(
       license,
       "REFERENCE_MISSING",
       "integrity reference missing: no active bundled release"
     );
   }
-  const reference = referenceRelease.bundle.files as Array<{ path: string; contentBase64: string }>;
-  const referenceByPath = new Map(reference.map((f) => [f.path, f.contentBase64]));
   const reportedByPath = new Map<string, string[]>();
   for (const file of parsed.data.files) {
     const entries = reportedByPath.get(file.path) ?? [];
@@ -1263,14 +1309,11 @@ export async function handleReportIntegrity(license: License, payload: unknown):
   const mismatches: string[] = [];
   for (const path of requiredIntegrityPaths) {
     const reported = reportedByPath.get(path);
-    const expectedBase64 = referenceByPath.get(path);
-    if (!reported || reported.length !== 1 || expectedBase64 === undefined) {
+    const expectedSha256 = referenceDigests.get(path);
+    if (!reported || reported.length !== 1 || expectedSha256 === undefined) {
       mismatches.push(path);
       continue;
     }
-    const expectedSha256 = createHash("sha256")
-      .update(Buffer.from(expectedBase64, "base64"))
-      .digest("hex");
     if (expectedSha256 !== reported[0]) mismatches.push(path);
   }
 
