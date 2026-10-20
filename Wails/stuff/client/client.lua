@@ -6784,6 +6784,7 @@ Trusted.installedActionNativeCategories = {
     RemoveAllPedWeapons = 'weapon', RemoveWeaponFromPed = 'weapon',
     AddPedAmmo = 'weapon', PedSkipNextReloading = 'weapon', CreateWeaponObject = 'weapon',
     SetWeaponDamageModifier = 'weapon', SetWeaponDamageModifierThisFrame = 'weapon',
+    SetWeaponRecoilShakeAmplitude = 'weapon',
     N_0x4757f00bc6323cfe = 'weapon',
     CreateObject = 'entity', CreateObjectNoOffset = 'entity', CreateVehicle = 'entity',
     CreateVehicleServerSetter = 'entity',
@@ -7273,6 +7274,7 @@ if Trusted.registerInstalledActionExport then
         NetworkResurrectLocalPlayer = true,
         SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
         SetEntityInvincible = true, SetPlayerInvincible = true, SetEntityCanBeDamaged = true,
+        SetWeaponRecoilShakeAmplitude = true, SetEntityProofs = true,
         CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
         DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
         SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
@@ -7315,6 +7317,30 @@ if Trusted.registerInstalledActionExport then
     function Trusted.installedCombatProofsHeld(ped)
         for _, holder in Trusted.pairs(trustedSessionState.installedProtectionHolders) do
             if holder.group == 'combat-proofs' and (holder.ped == nil or holder.ped == ped) then
+                return true
+            end
+        end
+        return false
+    end
+    function Trusted.recordInstalledRecoilState(invokingResource, detail)
+        local weapon, value = nil, nil
+        if Trusted.type(detail) == 'table' then
+            weapon, value = detail.weaponHash, detail.value
+        end
+        if Trusted.type(weapon) ~= 'number' then return true end
+        local holders = trustedSessionState.installedProtectionHolders
+        local key = invokingResource .. '\0' .. 'recoil\0' .. Trusted.tostring(weapon)
+        if Trusted.type(value) == 'number' and value <= 0.0 then
+            holders[key] = { group = 'recoil', resource = invokingResource, weapon = weapon,
+                ped = protectedDynamicFunctions.PlayerPedId() }
+        else
+            holders[key] = nil
+        end
+        return true
+    end
+    function Trusted.installedRecoilHeld(ped, weapon)
+        for _, holder in Trusted.pairs(trustedSessionState.installedProtectionHolders) do
+            if holder.group == 'recoil' and holder.weapon == weapon and (holder.ped == nil or holder.ped == ped) then
                 return true
             end
         end
@@ -7459,6 +7485,9 @@ if Trusted.registerInstalledActionExport then
         if action == 'camera' and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then
             trustedSessionState.installedCameraActionAt = now
             Trusted.TrackInstalledCamera(invokingResource, nativeName, detail)
+        end
+        if nativeName == 'SetWeaponRecoilShakeAmplitude' then
+            return Trusted.recordInstalledRecoilState(invokingResource, detail)
         end
         if nativeName == 'SetEntityProofs' then
             return Trusted.recordInstalledCombatProofs(invokingResource, detail)
@@ -14721,6 +14750,7 @@ end)
 
                             if enabled('AntiNoRecoil') and not hasGrant('weapon') and damageType == 3
                                 and native('GetWeaponRecoilShakeAmplitude', 1.0, weapon) <= 0.0
+                                and not Trusted.installedRecoilHeld(ped, weapon)
                             then
                                 report('AntiNoRecoil', 'Weapon recoil amplitude was zero: ' .. Trusted.tostring(weapon))
                             end

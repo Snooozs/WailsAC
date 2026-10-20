@@ -503,6 +503,12 @@ assert.match(noCombatDamagesDetection, /Trusted\.installedCombatProofsHeld\(ped\
 assert.doesNotMatch(noCombatDamagesDetection, /report\('AntiNoCombatDamages'/);
 assert.match(client, /function Trusted\.installedCombatProofsHeld\(ped\)/);
 assert.match(client, /if nativeName == 'SetEntityProofs' then\s*\n\s*return Trusted\.recordInstalledCombatProofs\(invokingResource, detail\)/);
+// The client installs a hook only for provenance-checked natives, so the proof setter must be in that list.
+assert.match(client, /SetWeaponRecoilShakeAmplitude = true, SetEntityProofs = true,/);
+assert.match(client, /SetWeaponRecoilShakeAmplitude = 'weapon',/);
+assert.match(client, /if nativeName == 'SetWeaponRecoilShakeAmplitude' then\s*\n\s*return Trusted\.recordInstalledRecoilState\(invokingResource, detail\)/);
+assert.match(client, /function Trusted\.installedRecoilHeld\(ped, weapon\)/);
+assert.match(client, /and not Trusted\.installedRecoilHeld\(ped, weapon\)/);
 
 // Every behavior changed in this port must begin disabled for newly-created licenses. Existing
 // customer policy is deliberately untouched and must be enabled only after a controlled FXServer

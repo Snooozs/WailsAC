@@ -2189,6 +2189,7 @@ function isIgnoredEvent(eventName) {
     "SetRunSprintMultiplierForPlayer", "SetSwimMultiplierForPlayer", "SetPedMoveRateOverride",
     "CreateCam", "CreateCamera", "CreateCamWithParams", "CreateCameraWithParams", "DestroyCam",
     "DestroyAllCams", "RenderScriptCams", "SetEntityInvincible", "SetPlayerInvincible", "SetEntityCanBeDamaged",
+    "SetWeaponRecoilShakeAmplitude",
     "SetPedComponentVariation", "SetPedPropIndex", "ClearPedProp", "ClearAllPedProps",
     "SetPedRandomComponentVariation", "SetPedRandomProps", "SetPedDefaultComponentVariation",
     "SetVehicleNumberPlateText", "SetPedInfiniteAmmo", "SetPedInfiniteAmmoClip",
@@ -2344,6 +2345,7 @@ function isIgnoredEvent(eventName) {
   if (!isServer) {
     for (const name of [
       "SetWeaponDamageModifier", "SetWeaponDamageModifierThisFrame", "N_0x4757f00bc6323cfe",
+      "SetWeaponRecoilShakeAmplitude",
     ]) wrap(name, "weapon", undefined, (weaponHash, value) => ({ weaponHash, value }));
     wrap("CreateWeaponObject", "weapon");
     wrap("NetworkRegisterEntityAsNetworked", "entity");

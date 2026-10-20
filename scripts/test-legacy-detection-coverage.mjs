@@ -884,7 +884,10 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     ...outfitWitnessNatives,
     // Spawn-time ammo switches of arena servers: an injected call only loses the InfiniteAmmo/AntiNoReload
     // hold (client.lua's installedAmmoHolders); it is not reported as injection.
-    ...ammoWitnessNatives];
+    ...ammoWitnessNatives,
+    // The recoil setter's native hash is not verified yet, so it is not in the injection guard list. An
+    // injected call still gets no holder (provenance-checked on both sides) and AntiNoRecoil judges it.
+    'SetWeaponRecoilShakeAmplitude'];
   const hookSource = sharedLua.slice(sharedLua.indexOf('local function installHook('), sharedGuardStart);
   const hooked = new Set();
   for (const match of hookSource.matchAll(/install(?:EntityIntent)?Hook\('(\w+)'/g)) hooked.add(match[1]);
@@ -905,7 +908,10 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     'shared.lua and the client export must agree on the provenance-checked natives',
   );
   for (const name of sharedProvenanceNames) {
-    if (outfitWitnessNatives.includes(name) || ammoWitnessNatives.includes(name)) continue;
+    // The recoil setter is a holder-only native like the ammo witnesses above: an injected call loses
+    // the holder, and AntiNoRecoil still judges the weapon.
+    if (outfitWitnessNatives.includes(name) || ammoWitnessNatives.includes(name)
+      || name === 'SetWeaponRecoilShakeAmplitude') continue;
     assert.ok(injectionNames.includes(name), `${name} must be reportable through ReportInstalledInjection`);
   }
   // The witness natives: the teleports behind the movement witness, the model swap behind the

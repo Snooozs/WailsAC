@@ -2135,6 +2135,7 @@ local provenanceCheckedNatives = {
     SetEntityInvincible = true, SetPlayerInvincible = true, SetEntityCanBeDamaged = true,
     CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
     DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
+    SetWeaponRecoilShakeAmplitude = true, SetEntityProofs = true,
     SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
     SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
     SetVehicleNumberPlateText = true,
@@ -2428,6 +2429,7 @@ installEntityIntentHook('ClonePedEx', entityModel)
 if not isServer then
     for _, nativeName in ipairs({
         'SetWeaponDamageModifier', 'SetWeaponDamageModifierThisFrame', 'N_0x4757f00bc6323cfe',
+        'SetWeaponRecoilShakeAmplitude',
     }) do
         installHook(nativeName, 'weapon', nil, function(weaponHash, value) LPH_ATTRIBUTES(VM(NONE))
             return { weaponHash = weaponHash, value = value }
