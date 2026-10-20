@@ -508,9 +508,11 @@ export function sealControlPlaneWebSocketFrame(
     { authTagLength: AUTH_TAG_BYTES }
   );
   cipher.setAAD(wsAad("s2c", sequence));
-  const ciphertext = Buffer.concat([cipher.update(bytes), cipher.final(), cipher.getAuthTag()]);
+  const encrypted = cipher.update(bytes);
+  const final = cipher.final();
+  const tag = cipher.getAuthTag();
   state.sendSequence += 1;
-  return Buffer.concat([Buffer.from([WS_FRAME_FORMAT_VERSION]), ciphertext]);
+  return Buffer.concat([Buffer.from([WS_FRAME_FORMAT_VERSION]), encrypted, final, tag]);
 }
 
 /** Server decrypts inbound (c2s) frames — see sealControlPlaneWebSocketFrame for the wire format
@@ -540,7 +542,9 @@ export function openControlPlaneWebSocketFrame(
     );
     decipher.setAAD(wsAad("c2s", sequence));
     decipher.setAuthTag(tag);
-    const plaintext = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+    const decrypted = decipher.update(ciphertext);
+    const final = decipher.final();
+    const plaintext = final.length === 0 ? decrypted : Buffer.concat([decrypted, final]);
     if (plaintext.length > MAX_WS_PLAINTEXT_BYTES) return null;
     state.receiveSequence += 1;
     return plaintext.toString("utf8");

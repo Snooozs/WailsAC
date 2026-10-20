@@ -582,6 +582,7 @@ downstreamSubscriber.on("pmessage", (_pattern, channel, message) => {
     return;
   }
 
+  if (!socketPolicyStates.has(licenseId)) return;
   const decoded = decodeDownstreamMessage(message);
   if (!decoded) return;
 

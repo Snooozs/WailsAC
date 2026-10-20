@@ -1,7 +1,7 @@
 "use client";
 
 import { Plus, ShieldOff, Trash2, User, Users } from "lucide-react";
-import { useState } from "react";
+import { memo, useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -63,14 +63,15 @@ function DetectionScope({
   entry,
   index,
   disabled,
-  onChange,
+  onPatch,
 }: {
   entry: BypassGroup;
   index: number;
   disabled?: boolean;
-  onChange: (patch: Partial<BypassGroup>) => void;
+  onPatch: (index: number, patch: Partial<BypassGroup>) => void;
 }) {
   const [filter, setFilter] = useState("");
+  const onChange = (patch: Partial<BypassGroup>) => onPatch(index, patch);
   const shown = filter
     ? EXEMPTABLE_DETECTIONS.filter(({ item }) => item.toLowerCase().includes(filter.toLowerCase()))
     : EXEMPTABLE_DETECTIONS;
@@ -133,6 +134,8 @@ function DetectionScope({
   );
 }
 
+const MemoDetectionScope = memo(DetectionScope);
+
 export function BypassGroupsEditor({
   groups,
   onChange,
@@ -142,9 +145,14 @@ export function BypassGroupsEditor({
   onChange: (next: BypassGroup[]) => void;
   disabled?: boolean;
 }) {
-  const update = (index: number, patch: Partial<BypassGroup>) => {
-    onChange(groups.map((entry, position) => (position === index ? { ...entry, ...patch } : entry)));
-  };
+  const latest = useRef({ groups, onChange });
+  useLayoutEffect(() => {
+    latest.current = { groups, onChange };
+  });
+  const update = useCallback((index: number, patch: Partial<BypassGroup>) => {
+    const current = latest.current;
+    current.onChange(current.groups.map((entry, position) => (position === index ? { ...entry, ...patch } : entry)));
+  }, []);
   const remove = (index: number) => onChange(groups.filter((_, position) => position !== index));
   const add = (kind: "player" | "group") => onChange([...groups, newEntry(kind)]);
 
@@ -298,12 +306,7 @@ export function BypassGroupsEditor({
                 </div>
               )}
 
-              <DetectionScope
-                entry={entry}
-                index={index}
-                disabled={disabled}
-                onChange={(patch) => update(index, patch)}
-              />
+              <MemoDetectionScope entry={entry} index={index} disabled={disabled} onPatch={update} />
             </div>
           );
         })}

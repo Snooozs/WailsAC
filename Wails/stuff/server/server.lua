@@ -3254,7 +3254,7 @@ end
 local function pushPlayerDevLog(src, severity, message)
     src = tonumber(src)
     if not src then return end
-    local playerLicense = GetPlayerIdentifierByType(src, 'license')
+    local playerLicense = DEVLOG_STATE.playerLicenseBySource[src] or GetPlayerIdentifierByType(src, 'license')
     local playerName = GetPlayerName(src)
     if type(playerLicense) ~= 'string' or #playerLicense == 0 or type(playerName) ~= 'string' or #playerName == 0 then return end
 
@@ -6900,7 +6900,6 @@ WailsSessionSecurityPrivate.refreshBanListSafely = function(force)
 end
 
 function Wails:drawLogo()
-    local allAsciiArts = {}
 
 
 
@@ -11709,19 +11708,21 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                         for chunkIndex = 1, chunkCount do
                             if delivery.ackedChunks[fileIndex][chunkIndex] ~= true then
                                 local firstByte = (chunkIndex - 1) * broker.chunkBytes + 1
-                                local chunkData = entry.fileCode:sub(
-                                    firstByte,
-                                    firstByte + broker.chunkBytes - 1
-                                )
                                 local chunkChecksum = chunkChecksums[chunkIndex]
-                                if chunkChecksum == nil then
-                                    chunkChecksum = WailsSessionSecurityPrivate.autoClientLoaderHash(chunkData)
-                                    chunkChecksums[chunkIndex] = chunkChecksum
-                                end
                                 local encoded = chunkEncoded[chunkIndex]
-                                if encoded == nil then
-                                    encoded = WailsSessionSecurityPrivate.base64Encode(chunkData)
-                                    chunkEncoded[chunkIndex] = encoded
+                                if chunkChecksum == nil or encoded == nil then
+                                    local chunkData = entry.fileCode:sub(
+                                        firstByte,
+                                        firstByte + broker.chunkBytes - 1
+                                    )
+                                    if chunkChecksum == nil then
+                                        chunkChecksum = WailsSessionSecurityPrivate.autoClientLoaderHash(chunkData)
+                                        chunkChecksums[chunkIndex] = chunkChecksum
+                                    end
+                                    if encoded == nil then
+                                        encoded = WailsSessionSecurityPrivate.base64Encode(chunkData)
+                                        chunkEncoded[chunkIndex] = encoded
+                                    end
                                 end
                                 local item = {
                                     resource = targetResource,

@@ -68,23 +68,24 @@ app.use("/api", requireTrustedOrigin);
 // populated req.user and produced their final status.
 app.use("/api", discordAuditMiddleware);
 
-app.use("/api", requireAuth, statsRouter);
-app.use("/api", requireAuth, licensesRouter);
-app.use("/api", requireAuth, playersRouter);
-app.use("/api", requireAuth, livePlayersRouter);
-app.use("/api", requireAuth, webrtcRouter);
-app.use("/api", requireAuth, evidenceRouter);
-app.use("/api", requireAuth, consoleRouter);
-app.use("/api", requireAuth, bansRouter);
-app.use("/api", requireAuth, logsRouter);
-app.use("/api", requireAuth, membersRouter);
-app.use("/api", requireAuth, apiKeysRouter);
-app.use("/api", requireAuth, versionsRouter);
-app.use("/api", requireAuth, redeemRouter);
-app.use("/api", requireAuth, paymentsRouter);
-app.use("/api", requireAuth, requireAdmin, adminAccessRouter);
-app.use("/api", requireAuth, requireAdmin, adminRouter);
-app.use("/api", requireAuth, devlogsRouter);
+app.use("/api", requireAuth);
+app.use("/api", statsRouter);
+app.use("/api", licensesRouter);
+app.use("/api", playersRouter);
+app.use("/api", livePlayersRouter);
+app.use("/api", webrtcRouter);
+app.use("/api", evidenceRouter);
+app.use("/api", consoleRouter);
+app.use("/api", bansRouter);
+app.use("/api", logsRouter);
+app.use("/api", membersRouter);
+app.use("/api", apiKeysRouter);
+app.use("/api", versionsRouter);
+app.use("/api", redeemRouter);
+app.use("/api", paymentsRouter);
+app.use("/api", requireAdmin, adminAccessRouter);
+app.use("/api", requireAdmin, adminRouter);
+app.use("/api", devlogsRouter);
 
 // Public customer API - key-authenticated (x-api-key/x-api-secret), not session-authenticated,
 // so it's deliberately not under /api or requireAuth. See middleware/api-auth.middleware.ts.

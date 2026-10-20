@@ -1,4 +1,5 @@
 /dist/Wails
+/dist/Wails-dev
 /node_modules
 /AGENTS.md
 /.claude/

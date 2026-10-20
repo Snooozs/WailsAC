@@ -549,12 +549,16 @@ async function publishRelease(
   return { ok: true, files };
 }
 
-async function latestPublishedRelease(excludeId?: string) {
-  const releases = await db.version.findMany({
-    where: { bundle: { isNot: null }, isActive: true, ...(excludeId ? { id: { not: excludeId } } : {}) },
-    include: { bundle: true },
-  });
-  return latestWailsVersion(releases);
+async function latestPublishedRelease(excludeId?: string, withBundle = false) {
+  const latest = latestWailsVersion(
+    await db.version.findMany({
+      where: { bundle: { isNot: null }, isActive: true, ...(excludeId ? { id: { not: excludeId } } : {}) },
+      select: { id: true, version: true },
+    })
+  );
+  if (!latest) return undefined;
+  const bundle = withBundle ? await db.versionBundle.findUnique({ where: { versionId: latest.id } }) : null;
+  return { ...latest, bundle };
 }
 
 type PublishNextResult =
@@ -611,7 +615,7 @@ adminRouter.post(
     if (!isUpdateSigningConfigured()) {
       return res.status(500).json({ error: "signing_key_not_configured" });
     }
-    const latest = await latestPublishedRelease();
+    const latest = await latestPublishedRelease(undefined, true);
     if (!latest?.bundle) return res.status(400).json({ error: "no_published_version" });
 
     const parsed = uploadReleaseFieldsSchema.safeParse(req.body);
@@ -684,7 +688,7 @@ adminRouter.post(
     // updater still receives a complete, integrity-checkable resource snapshot.
     let existing: UpdateBundleFile[] = [];
     if (!parsed.data.replaceAll) {
-      const previous = await latestPublishedRelease(version.id);
+      const previous = await latestPublishedRelease(version.id, true);
       existing = (previous?.bundle?.files as UpdateBundleFile[] | undefined) ?? [];
     }
 
