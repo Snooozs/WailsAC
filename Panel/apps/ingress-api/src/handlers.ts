@@ -16,11 +16,14 @@ import {
   type EventRoutesSnapshot,
 } from "@wails/types";
 import {
+  BAN_SNAPSHOT_WIRE_LIMITS,
   compareWailsVersions,
   EVIDENCE_CAPTURE_ID_REGEX,
   latestWailsVersion,
   toRuntimeLicenseSettings,
+  truncateUtf8Bytes,
 } from "@wails/types";
+import { toBanSnapshotEntry, wireAppealUrl } from "./ban-snapshot.js";
 import { publishLicenseEvent } from "./realtime.js";
 import {
   deleteEvidenceCapture,
@@ -404,8 +407,8 @@ export async function handlePlayers(license: License, payload: unknown): Promise
       data: {
         banMatch: {
           banId: banMatch.id,
-          detectionType: banMatch.detectionType,
-          appealDiscordUrl: banMatch.appealDiscordUrl,
+          detectionType: truncateUtf8Bytes(banMatch.detectionType, BAN_SNAPSHOT_WIRE_LIMITS.detectionTypeBytes),
+          appealDiscordUrl: wireAppealUrl(banMatch.appealDiscordUrl),
         },
       },
     } : {}),
@@ -641,7 +644,7 @@ async function findExistingBanReceipt(
   if (!matches) return { ok: false, error: "ban_id_conflict" };
   return {
     ok: true,
-    data: { banId: existing.id, appealDiscordUrl: existing.appealDiscordUrl },
+    data: { banId: existing.id, appealDiscordUrl: wireAppealUrl(existing.appealDiscordUrl) },
   };
 }
 
@@ -724,7 +727,7 @@ export async function handleBan(license: License, payload: unknown): Promise<Han
   }
 
   publishLicenseEvent(license.id, "ban:created", { ban });
-  return { ok: true, data: { banId: ban.id, appealDiscordUrl: ban.appealDiscordUrl } };
+  return { ok: true, data: { banId: ban.id, appealDiscordUrl: wireAppealUrl(ban.appealDiscordUrl) } };
 }
 
 const unbanSchema = z.object({
@@ -798,27 +801,13 @@ export async function handleGetBans(license: License): Promise<HandlerResult> {
       appealDiscordUrl: true,
       player: { select: { playerLicense: true } },
       identifiers: { select: { type: true, value: true } },
-      identifierAliases: { select: { type: true, value: true } },
+      identifierAliases: {
+        select: { type: true, value: true },
+        orderBy: { lastSeenAt: "desc" },
+      },
     },
   });
-  return {
-    ok: true,
-    data: bans.map((b) => ({
-      id: b.id,
-      playerLicense: b.player.playerLicense,
-      identifiers: [
-        ...new Map(
-          [...b.identifiers, ...b.identifierAliases].map((identifier) => [
-            `${identifier.type}\u0000${identifier.value}`,
-            { type: identifier.type, value: identifier.value },
-          ]),
-        ).values(),
-      ],
-      reason: b.reason,
-      detectionType: b.detectionType,
-      appealDiscordUrl: b.appealDiscordUrl,
-    })),
-  };
+  return { ok: true, data: bans.map(toBanSnapshotEntry) };
 }
 
 const checkSteamBanSchema = z.object({

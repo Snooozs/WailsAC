@@ -29,11 +29,14 @@ import type {
   RedemptionKey,
   InstallerSecurityCoverage,
 } from "@wails/types";
+import { isAntiCrackBanReason, LICENSE_SUSPENDED_PUBLIC_REASON } from "@wails/types";
 import { computeDailyLimit } from "./lib/api-key-limits.js";
 
+/** `includeAntiCrackReason` is for platform staff only; every other caller gets a neutral text for
+ * a license that an anti-crack path suspended. */
 export function serializeLicense(
   license: DbLicense,
-  options: { includeLicenseKey?: boolean } = {}
+  options: { includeLicenseKey?: boolean; includeAntiCrackReason?: boolean } = {}
 ): License {
   return {
     id: license.id,
@@ -47,7 +50,9 @@ export function serializeLicense(
     licenseType: license.licenseType,
     expiresAt: license.expiresAt?.toISOString() ?? null,
     isBanned: license.isBanned,
-    banReason: license.banReason,
+    banReason: !options.includeAntiCrackReason && isAntiCrackBanReason(license.banReason)
+      ? LICENSE_SUSPENDED_PUBLIC_REASON
+      : license.banReason,
     gameplayProofEnabled: license.gameplayProofEnabled,
     policyRevision: license.policyRevision,
     createdAt: license.createdAt.toISOString(),

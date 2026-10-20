@@ -15,7 +15,7 @@ import {
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
-import { BYPASS_GROUP_LIMITS, DETECTION_GROUPS, type BypassGroup } from "@wails/types";
+import { BYPASS_GROUP_LIMITS, DETECTION_GROUPS, fitsUtf8Bytes, type BypassGroup } from "@wails/types";
 
 /** Every detection an operator can scope an entry to, in the order the configuration page shows
  * them. Self-protection paths are deliberately absent: tamper, heartbeat, transport, policy and
@@ -48,12 +48,13 @@ function newEntry(kind: "player" | "group"): BypassGroup {
 }
 
 /** One entry per line is the shape people already have: a list of licenses copied out of a console
- * or a spreadsheet. Commas are accepted too so a paste from either survives. */
+ * or a spreadsheet. Commas are accepted too so a paste from either survives. An entry over the
+ * byte limit the resource enforces is skipped, not cut: a shortened identifier names nobody. */
 function parseList(value: string, max: number): string[] {
   const seen = new Set<string>();
   for (const raw of value.split(/[\n,]/)) {
-    const entry = raw.trim().slice(0, BYPASS_GROUP_LIMITS.entryLength);
-    if (entry) seen.add(entry);
+    const entry = raw.trim();
+    if (entry && fitsUtf8Bytes(entry, BYPASS_GROUP_LIMITS.entryLength)) seen.add(entry);
     if (seen.size >= max) break;
   }
   return [...seen];
@@ -197,6 +198,7 @@ export function BypassGroupsEditor({
                     className="max-w-md font-mono text-xs"
                     onChange={(event) => {
                       const value = event.target.value.trim();
+                      if (!fitsUtf8Bytes(value, BYPASS_GROUP_LIMITS.entryLength)) return;
                       update(index, {
                         identifiers: value ? [value] : [],
                         // The identifier is the label for a one-person entry; carrying a separate
@@ -212,7 +214,11 @@ export function BypassGroupsEditor({
                     disabled={disabled}
                     aria-label="Group name"
                     className="max-w-64"
-                    onChange={(event) => update(index, { name: event.target.value })}
+                    onChange={(event) => {
+                      if (fitsUtf8Bytes(event.target.value, BYPASS_GROUP_LIMITS.nameLength)) {
+                        update(index, { name: event.target.value });
+                      }
+                    }}
                   />
                 )}
 
@@ -273,7 +279,8 @@ export function BypassGroupsEditor({
                     />
                     <p className="text-xs text-muted-foreground">
                       Exactly as the server reports them. Run <code>wails bypass</code> in the
-                      FXServer console to print the identifiers of everyone connected.
+                      FXServer console to print the identifiers of everyone connected. Lines longer
+                      than {BYPASS_GROUP_LIMITS.entryLength} bytes are skipped.
                     </p>
                   </div>
 

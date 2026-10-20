@@ -1,7 +1,11 @@
 import type { RequestHandler } from "express";
 import { getInternalEvidenceToken } from "@wails/crypto";
 import { db, type Prisma } from "@wails/database";
-import { EVIDENCE_CAPTURE_ID_REGEX, type LicenseSettings } from "@wails/types";
+import {
+  EVIDENCE_CAPTURE_ID_REGEX,
+  LICENSE_WEBHOOK_SETTING_KEYS,
+  type LicenseSettings,
+} from "@wails/types";
 
 import { withLicenseSettingsDefaults } from "./license-configuration.js";
 import { serverCountry, serverCountryPhrase } from "./server-country.js";
@@ -72,15 +76,7 @@ const ALLOWED_DISCORD_HOSTS = new Set([
 ]);
 
 const DISCORD_WEBHOOK_PATH = /^\/api(?:\/v\d+)?\/webhooks\/\d{15,25}\/[A-Za-z0-9._-]{20,}$/;
-const WEBHOOK_SETTING_KEYS = new Set([
-  "MainWebhook",
-  "EntitiesWebhook",
-  "ExplosionsWebhook",
-  "WeaponsWebhook",
-  "UnbansWebhook",
-  "ConnectionsWebhook",
-  "CommunityLogsWebhook",
-]);
+const WEBHOOK_SETTING_KEYS = new Set<string>(LICENSE_WEBHOOK_SETTING_KEYS);
 const MAX_QUEUE_SIZE = 10_000;
 const MAX_ATTEMPTS = 3;
 const LICENSE_CACHE_TTL_MS = 30_000;

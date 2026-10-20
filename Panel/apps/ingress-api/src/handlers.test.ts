@@ -1379,7 +1379,7 @@ describe("handleGetBans", () => {
         appealDiscordUrl: true,
         player: { select: { playerLicense: true } },
         identifiers: { select: { type: true, value: true } },
-        identifierAliases: { select: { type: true, value: true } },
+        identifierAliases: { select: { type: true, value: true }, orderBy: { lastSeenAt: "desc" } },
       },
     });
     expect(result).toEqual({
@@ -1399,6 +1399,30 @@ describe("handleGetBans", () => {
         },
       ],
     });
+  });
+
+  it("keeps a ban with evasion aliases inside what the resource validates", async () => {
+    dbMock.ban.findMany.mockResolvedValue([
+      {
+        id: "ban-2",
+        reason: "r",
+        detectionType: "X".repeat(100),
+        appealDiscordUrl: null,
+        player: { playerLicense: "license:abc" },
+        identifiers: [{ type: "STEAM", value: "steam:123" }],
+        identifierAliases: Array.from({ length: 400 }, (_, index) => ({
+          type: "OTHER",
+          value: `hwid:${index}`,
+        })),
+      },
+    ]);
+
+    const result = await handleGetBans(fakeLicense);
+
+    expect(result.ok).toBe(true);
+    const [entry] = (result as { data: Array<{ identifiers: unknown[]; detectionType: string }> }).data;
+    expect(entry!.identifiers).toHaveLength(128);
+    expect(entry!.detectionType).toHaveLength(64);
   });
 });
 
