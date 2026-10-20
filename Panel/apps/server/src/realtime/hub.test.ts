@@ -29,6 +29,7 @@ import {
   acceptDownstreamDeliveryAck,
   attachRealtimeRawSocketErrorGuard,
   canReceiveRealtimeEvent,
+  isUnobservedLiveRoster,
   parseRealtimeEnvelope,
   publishDownstreamEventRequired,
   publishDownstreamWakeupRequired,
@@ -37,6 +38,11 @@ import {
   runRealtimeUpgradeSafely,
 } from "./hub.js";
 import { isTrustedWebOrigin } from "../lib/trusted-origins.js";
+import { observeLicenseDiscordEvent } from "../lib/discord-webhooks.js";
+
+const redisMessageHandler = redisMock.on.mock.calls.find(([event]) => event === "pmessage")?.[1] as
+  | ((pattern: string, channel: string, message: string) => void)
+  | undefined;
 
 describe("required downstream publishing", () => {
   const ownerGeneration = "7";
@@ -284,5 +290,42 @@ describe("realtime trust boundary", () => {
     expect(onError).toHaveBeenCalledOnce();
     expect(socket.destroyed).toBe(true);
     release();
+  });
+});
+
+describe("live roster fan-out without an audience", () => {
+  const roster = JSON.stringify({ type: "players:live", data: { players: [{ id: 1 }] } });
+  const heartbeat = JSON.stringify({ type: "server:heartbeat", data: { info: { isOnline: true } } });
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    vi.mocked(observeLicenseDiscordEvent).mockResolvedValue(undefined);
+  });
+
+  it("only skips a roster snapshot nobody on this process can receive", () => {
+    expect(isUnobservedLiveRoster(roster, false)).toBe(true);
+    expect(isUnobservedLiveRoster(roster, true)).toBe(false);
+    expect(isUnobservedLiveRoster(heartbeat, false)).toBe(false);
+    expect(isUnobservedLiveRoster(JSON.stringify({ data: {}, type: "players:live" }), false)).toBe(false);
+  });
+
+  it("does not parse or observe a roster snapshot when no dashboard is connected", async () => {
+    expect(redisMessageHandler).toBeTypeOf("function");
+    const parse = vi.spyOn(JSON, "parse");
+    redisMessageHandler!("license:*:events", "license:lic-idle:events", roster);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(parse).not.toHaveBeenCalled();
+    expect(observeLicenseDiscordEvent).not.toHaveBeenCalled();
+    parse.mockRestore();
+  });
+
+  it("still hands every other event type to the Discord observer", async () => {
+    redisMessageHandler!("license:*:events", "license:lic-idle:events", heartbeat);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(observeLicenseDiscordEvent).toHaveBeenCalledTimes(1);
+    expect(observeLicenseDiscordEvent).toHaveBeenCalledWith("lic-idle", {
+      type: "server:heartbeat",
+      data: { info: { isOnline: true } },
+    });
   });
 });

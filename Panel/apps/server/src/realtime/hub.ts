@@ -501,12 +501,19 @@ function removeRealtimeClient(state: RealtimeClientState): void {
   if (clients?.size === 0) localClients.delete(state.licenseId);
 }
 
+const LIVE_ROSTER_ENVELOPE_PREFIX = '{"type":"players:live","data":';
+
+export function isUnobservedLiveRoster(message: string, hasLocalAudience: boolean): boolean {
+  return !hasLocalAudience && message.startsWith(LIVE_ROSTER_ENVELOPE_PREFIX);
+}
+
 async function deliverRealtimeMessage(
   channel: string,
   message: string
 ): Promise<void> {
   const licenseId = licenseIdFromChannel(channel);
   if (!licenseId) return;
+  if (isUnobservedLiveRoster(message, localClients.has(licenseId))) return;
   const envelope = parseRealtimeEnvelope(message);
   if (!envelope) {
     console.warn(`Dropped malformed realtime envelope for license ${licenseId}`);
