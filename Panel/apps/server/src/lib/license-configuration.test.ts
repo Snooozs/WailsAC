@@ -1,7 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
   CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS,
-  NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS,
   UNVERIFIED_DETECTIONS,
   defaultLegacyDetectionPolicy,
   disableLegacyDetectionsWithEmptyLists,
@@ -65,10 +64,10 @@ describe("license settings", () => {
     }
   });
 
-  it("starts a new license with everything on except the owner's exclusions and empty-list toggles", () => {
+  it("starts a new license with everything on except the spawn trio and empty-list toggles", () => {
     const created = defaultLicenseConfiguration();
     for (const key of ["Invisible", "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4"]) {
-      expect(created[key], key).toBe(false);
+      expect(created[key], key).toBe(true);
     }
     // A list toggle whose default list is empty would make the resource reject the whole policy.
     expect(legacyDetectionPolicyCompatibilityIssues(created, defaultLegacyDetectionPolicy())).toEqual([]);
@@ -82,33 +81,27 @@ describe("license settings", () => {
     expect(created).not.toHaveProperty("AntiNoClipDescent");
   });
 
-  it("starts a new license without the unverified detections and the client-spawn-incompatible ones", () => {
-    // 17 false bans in three days on one new license, all unbanned by the owner (2026-10-03):
-    // SpawnVehicle/SpawnObject/SpawnPed cancel and ban every client-created entity, which is how
-    // ESX spawns garage and shop vehicles, and the unverified lanes had never run on a live server.
+  it("starts a new license with every Beta detection on but without the client-spawn-incompatible ones", () => {
     const created = defaultLicenseConfiguration();
-    for (const key of CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS) expect(created[key], key).toBe(false);
     expect(CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS).toEqual(["SpawnVehicle", "SpawnObject", "SpawnPed"]);
-    for (const key of UNVERIFIED_DETECTIONS) {
-      if (NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS.includes(key)) continue;
-      if (key in created) expect(created[key], key).toBe(false);
+    for (const key of CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS) {
+      expect(key in created, key).toBe(true);
+      expect(created[key], key).toBe(false);
     }
-    // The owner's exception (2026-10-08): the injection guards that caught the invited bypass testers
-    // start on, still marked Beta. Each must be a real unverified key, or the exception matches nothing.
-    expect(NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS).toEqual([
-      "AntiThreadInjection", "AntiCodeInjection", "AntiExecutorApi", "AntiMonitorInjection", "AntiTxAdminSpoof",
-    ]);
-    for (const key of NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS) {
-      expect(UNVERIFIED_DETECTIONS.includes(key), `${key} stays Beta`).toBe(true);
+    for (const key of UNVERIFIED_DETECTIONS) {
+      expect(key in created, `${key} is a real key`).toBe(true);
       expect(created[key], key).toBe(true);
     }
-    // And they reach nobody who already has a license.
-    expect(withLicenseConfigurationDefaults({})).toMatchObject({
-      AntiThreadInjection: false, AntiCodeInjection: false, AntiExecutorApi: false,
-      AntiMonitorInjection: false, AntiTxAdminSpoof: false,
-    });
-    // The three exist as keys, so the exclusion is real and not a typo that matches nothing.
-    for (const key of CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS) expect(key in created, key).toBe(true);
+    expect(Object.entries(created).filter(([, on]) => !on).map(([key]) => key).sort()).toEqual([
+      "ForcedAnimationBlock", "ObjectWhitelist", "ParticleWhitelist", "PedBlacklist", "PedWhitelist",
+      "SpawnObject", "SpawnPed", "SpawnVehicle", "VehicleWhitelist",
+    ]);
+    // Beta reaches nobody who already has a license.
+    expect(withLicenseConfigurationDefaults({})).toMatchObject(
+      Object.fromEntries(UNVERIFIED_DETECTIONS.map((key) => [key, false])),
+    );
+    // Auto Clientloader and Anti ESP are settings, not detections, and stay off for a new license.
+    expect(defaultLicenseSettings()).toMatchObject({ AutoClientLoader: false, AntiESP: false });
     // Existing licenses are untouched: the defaults only reach new licenses and the dashboard reset.
     expect(withLicenseConfigurationDefaults({ SpawnVehicle: true, AntiVehicleHijack: true }))
       .toMatchObject({ SpawnVehicle: true, AntiVehicleHijack: true });

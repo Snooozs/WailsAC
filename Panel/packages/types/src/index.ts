@@ -790,9 +790,7 @@ export const DEFAULT_LICENSE_CONFIGURATION: Readonly<LicenseConfiguration> = Obj
   StateBagCrashPayload: false,
 });
 
-/** Detections that have not run on a live server yet. The configuration page shows them with a Beta
- * badge, and a freshly created license starts without them (see NEW_LICENSE_DISABLED_DETECTIONS),
- * except the injection guards listed in NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS. */
+/** Detections that have not run on a live server yet. The configuration page shows them with a Beta badge. */
 export const UNVERIFIED_DETECTIONS: readonly string[] = [
   "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits", "AntiRemoteExplosions",
   "AntiReplicatedVehicleGodmode", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
@@ -818,38 +816,8 @@ export const CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS: readonly string[] = [
   "SpawnPed",
 ];
 
-/** Unverified detections a new license nevertheless starts WITH (owner decision 2026-10-08, "max
- * security"): the injection family that caught the two invited bypass testers on a live test server.
- * They stay in UNVERIFIED_DETECTIONS, so the Beta badge remains. Known risk, accepted by the owner:
- * AntiCodeInjection reported honest players once on a customer server (ox_lib modules, 2026-10-03,
- * fixed in the provenance walk), and none of the five has run against honest players at scale.
- * Only new licenses and the dashboard reset are affected; existing licenses keep their stored values
- * and the all-off fallback. Taking one out is a one-line removal here plus a Panel deploy. */
-export const NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS: readonly string[] = [
-  "AntiThreadInjection",
-  "AntiCodeInjection",
-  "AntiExecutorApi",
-  "AntiMonitorInjection",
-  "AntiTxAdminSpoof",
-];
-
-/** Detections a freshly created license starts without; every other detection starts enabled.
- * Owner decision 2026-10-02 (the first four), extended 2026-10-03 after 17 false bans in three days
- * on one new license, all unbanned by the owner: every unverified detection and the three that are
- * incompatible with client-side spawning start off. A false ban costs a customer more than a missed
- * detection. Toggles whose required list is empty by default stay off as well, because the resource
- * rejects such a policy and keeps protection closed. The five injection guards in
- * NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS are the owner's explicit exception (2026-10-08). */
-export const NEW_LICENSE_DISABLED_DETECTIONS: readonly string[] = [
-  ...new Set([
-    "Invisible",
-    "AntiInternalCheatV1",
-    "AntiInternalCheatV3",
-    "AntiInternalCheatV4",
-    ...CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS,
-    ...UNVERIFIED_DETECTIONS.filter((key) => !NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS.includes(key)),
-  ]),
-];
+/** Every other detection, Beta included, starts on for a new license (owner decision 2026-10-21). */
+export const NEW_LICENSE_DISABLED_DETECTIONS: readonly string[] = [...CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS];
 
 /** Written once when a license is created (redeem, payment) and by the dashboard's reset. It is
  * never used to fill missing keys: existing licenses fall back to DEFAULT_LICENSE_CONFIGURATION,

@@ -513,27 +513,22 @@ Panel/
   Keys bestehender Lizenzen auf. Nie den Fallback auf „an“ drehen: sonst schaltet jeder neue
   Detection-Key bei allen Bestandskunden still scharf (Regel Nr. 4). Der JSONB-Datenbankdefault
   bleibt bewusst „alles aus“ (fail-safe, keine Migration).
-  **Erweitert 2026-10-03 (Owner-Freigabe, nicht ausgerollt):** `NEW_LICENSE_DISABLED_DETECTIONS` enthält
-  zusätzlich jede Detection aus `UNVERIFIED_DETECTIONS` (Beta-Liste, jetzt in `@wails/types`, vom Panel
-  für das Badge mitgenutzt) und `CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS` (`SpawnVehicle`, `SpawnObject`,
-  `SpawnPed`). Grund: 17 Fehlbans in drei Tagen auf einer einzigen neuen Lizenz, alle vom Owner
-  entbannt. Die drei Spawn-Lanes canceln und bannen **jedes** client-erzeugte Netzwerk-Entity, weil ein
-  Entity-Intent nur über den server-seitigen Export `ObserveInstalledAction` (oder txAdmin) entsteht —
-  `ESX.Game.SpawnVehicle` (Standard bei Garage/Shop, `SpawnVehicles = 'client'`) bekommt nie Provenance, das
-  Auto wird gecancelt, bevor der Ban kommt. Nur für Server, die alles server-seitig spawnen. Bestehende
-  Lizenzen bleiben unverändert (der Fallback bleibt „aus“, Beta-Liste und Spawn-Trio wirken nur bei neuen
-  Lizenzen und beim Dashboard-Reset). Test: `license-configuration.test.ts`.
-  **Ausnahme 2026-10-08 (Owner-Entscheidung „alle fünf“, nicht ausgerollt, braucht einen Panel-Deploy):**
-  `NEW_LICENSE_ENABLED_UNVERIFIED_DETECTIONS` (`AntiThreadInjection`, `AntiCodeInjection`,
-  `AntiExecutorApi`, `AntiMonitorInjection`, `AntiTxAdminSpoof`) nimmt genau diese fünf aus der
-  Deaktivierung heraus: sie starten bei **neuen** Lizenzen und beim Dashboard-Reset an und behalten das
-  Beta-Badge (bleiben in `UNVERIFIED_DETECTIONS`). Anlass: sie haben die zwei eingeladenen
-  Bypass-Tester auf einer echten Testbox gefangen; bei Kunden waren sie sonst aus. **Bewusst
-  akzeptiertes Risiko:** `AntiCodeInjection` hat am 2026-10-03 einmal ehrliche Spieler gemeldet
-  (ox_lib-Module, in der Herkunftsprüfung behoben), und keiner der fünf lief je gegen ehrliche
-  Spieler in Masse. Bestandslizenzen bleiben aus (der Fallback ändert sich nicht, Regel Nr. 4). Ein
-  Fehlban-Befund heißt: den betroffenen Schlüssel aus dieser Liste nehmen und das Panel neu
-  ausrollen.
+  **Stand 2026-10-21 (Owner-Entscheidung nach Regel Nr. 2 mit Doppelbestätigung, nicht ausgerollt,
+  braucht einen Panel-Deploy):** `NEW_LICENSE_DISABLED_DETECTIONS` ist nur noch
+  `CLIENT_SPAWN_INCOMPATIBLE_DETECTIONS` (`SpawnVehicle`, `SpawnObject`, `SpawnPed`). Neue Lizenzen und
+  der Dashboard-Reset starten damit mit **jeder** Detection aus `UNVERIFIED_DETECTIONS` (Beta-Badge
+  bleibt, ausdrücklich auch `AntiNoCombatDamages`/`AntiNoRecoil` nach ihrem Live-Fehlban) sowie
+  `Invisible` und `AntiInternalCheatV1/V3/V4` an. Aus bleiben nur das Spawn-Trio, die
+  Listen-Schalter mit leerer Default-Liste und die beiden Beta-*Settings* Auto Clientloader und Anti ESP
+  (eigene Settings mit Default `false`, keine Detection-Keys). Das Spawn-Trio cancelt und bannt
+  **jedes** client-erzeugte Netzwerk-Entity, weil ein Entity-Intent nur über den server-seitigen Export
+  `ObserveInstalledAction` (oder txAdmin) entsteht; `ESX.Game.SpawnVehicle` (Standard bei Garage/Shop)
+  bekommt nie Provenance. Nur für Server, die alles server-seitig spawnen. **Bewusst akzeptiertes
+  Risiko:** die Beta-Detections liefen nie gegen ehrliche Spieler in Masse; am 2026-10-03 gab es mit
+  dieser Art Default 17 Fehlbans in drei Tagen auf einer neuen Lizenz. Bestandslizenzen bleiben
+  unverändert (der Fallback bleibt „aus“, Regel Nr. 4). Ein Fehlban-Befund heißt: den Schlüssel in
+  `NEW_LICENSE_DISABLED_DETECTIONS` aufnehmen und das Panel neu ausrollen. Test:
+  `license-configuration.test.ts`.
 - **Produktions-Deploy und Wartungsseite (Stand 2026-10-03).** Vor den Containern sitzt in
   Produktion **Apache** (`/etc/apache2/sites-available/wails.conf`: `wailsac.eu` → web auf
   `127.0.0.1:3001`, `api.wailsac.eu` → server auf `:3000`, `ingress.wailsac.eu` → `:3002`), nicht
@@ -2126,7 +2121,7 @@ deployed/getestet.
   unmöglich (ein nicht repliziertes Fahrzeug hat dort weder Handle noch NetId); die Detection sitzt
   deshalb clientseitig mit der bekannten Grenze.
 - **`AntiInvincible` hat seit 2026-10-03 dieselbe Creator-Ausnahme** (Livefehlban „Player invincibility native stayed enabled“ ~3 s nach Creator-Start; Owner-Freigabe nach Regel Nr. 2, nie auf einem FXServer gelaufen): `invincible-flag`/`invincible-damageable` werden bei fremdem NUI-Fokus oder `transitionSettling` übersprungen und ihre Strikes zurückgesetzt. Restrisiko wie bei `Invisible`: NUI-Fokus ist client-seitig setzbar, hält aber den Spieler vom Spielen ab. Die Server-Lane `AntiReplicatedPlayerFlags` ist davon unberührt. **Seit 2026-10-04 zusätzlich:** Setzt ein instrumentiertes Script (herkunftsgeprüft, nie injizierter Code) `SetPlayerInvincible`/`SetEntityInvincible`/`SetEntityCanBeDamaged` auf den eigenen Spieler, merkt sich `client.lua` das lokal pro Resource und Zustand (`installedProtectionHolders`, an den Ped gebunden außer bei `SetPlayerInvincible`, gelöscht durch den Gegenwert derselben Resource oder ihren Stopp); solange einer hält, urteilt die jeweilige Teilprüfung nicht. Anlass: Livefehlban ~14 s nach dem Schließen des Creators auf 0.4.23 (der NUI-Fokus-Skip war schon drin). Nichts davon geht an den Server. Restrisiko: eigener Code einer instrumentierten Resource (oder einer JS-Resource, ohne Herkunftsprüfung) kann so Unverwundbarkeit freischalten; die Server-Lane bleibt.
-- **`AntiNoCombatDamages` mit drei Treffern und Installer-Holder (Stand 2026-10-21, Owner-Freigabe nach Regel Nr. 2; nie auf einem FXServer gelaufen).** Ein einzelner Proof-Read genügt nicht mehr: erst drei aufeinanderfolgende Treffer (`confirm`, 6000-ms-Fenster, jeder saubere Read setzt zurück). Ein Skript in einer integrierten Resource, das `SetEntityProofs` mit Bullet- oder Melee-Proof auf den eigenen Ped setzt, hält die Detection über den lokalen Holder `installedProtectionHolders` (Gruppe `combat-proofs`, an den Ped gebunden, beim Ressourcenstopp geleert), wie `SetEntityInvincible`. Der Client-Pfad schickt dafür nichts an den Server; der Holder ist kein Grant. Restrisiko wie bei AntiInvincible: eigener Code einer integrierten Resource kann sich damit Proofs erlauben. Offen: `AntiNoRecoil` hat noch keine Installer-Ausnahme, weil das Native, mit dem ein Skript Recoil ändert, nicht verifiziert ist. Beide Detections stehen in `UNVERIFIED_DETECTIONS` und sind für neue Lizenzen standardmäßig aus.
+- **`AntiNoCombatDamages` mit drei Treffern und Installer-Holder (Stand 2026-10-21, Owner-Freigabe nach Regel Nr. 2; nie auf einem FXServer gelaufen).** Ein einzelner Proof-Read genügt nicht mehr: erst drei aufeinanderfolgende Treffer (`confirm`, 6000-ms-Fenster, jeder saubere Read setzt zurück). Ein Skript in einer integrierten Resource, das `SetEntityProofs` mit Bullet- oder Melee-Proof auf den eigenen Ped setzt, hält die Detection über den lokalen Holder `installedProtectionHolders` (Gruppe `combat-proofs`, an den Ped gebunden, beim Ressourcenstopp geleert), wie `SetEntityInvincible`. Der Client-Pfad schickt dafür nichts an den Server; der Holder ist kein Grant. Restrisiko wie bei AntiInvincible: eigener Code einer integrierten Resource kann sich damit Proofs erlauben. Offen: `AntiNoRecoil` hat noch keine Installer-Ausnahme, weil das Native, mit dem ein Skript Recoil ändert, nicht verifiziert ist. Beide Detections stehen in `UNVERIFIED_DETECTIONS` (Beta-Badge) und starten seit 2026-10-21 trotzdem bei neuen Lizenzen an (Owner-Entscheidung, siehe „Standardkonfiguration neuer Lizenzen“).
 - **`AntiTeleportInVehicle`s Legacy-Lane (doppeltes `CEventNetworkPlayerEnteredVehicle`) urteilt nur über das Einsteigen, nie über einen Sitzwechsel** (Stand 2026-10-04, Livefehlban durch ein Sitzwechsel-Script; Owner-Freigabe nach Regel Nr. 2, nie auf einem FXServer gelaufen). Ein Event in das Auto, in dem der Sampler den Spieler schon sah (`state.lastVehicle`) oder in das er vor ≥ 250 ms (≤ 10 s) schon eingestiegen ist, zählt nicht. Restlücke: ein Menü, das wiederholt in dasselbe Auto warpt, ohne dazwischen auszusteigen.
 - **`Invisible` überspringt NUI-Fokus und Übergänge** (`IsNuiFocused`, derselbe Skip wie
   `AntiFreeCam`; ein Character-Creator dauert Minuten, der `appearance`-Grant nur 3000 ms). Restrisiko
