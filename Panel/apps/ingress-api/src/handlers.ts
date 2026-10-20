@@ -277,6 +277,54 @@ async function findActiveBanIdentifierMatch(
   return null;
 }
 
+type PlayerIdentifierInput = z.infer<typeof identifierSchema>;
+
+function identifierKey(identifier: { type: string; value: string }): string {
+  return `${identifier.type}\u0000${identifier.value}`;
+}
+
+// Same result as upserting every identifier, in a fixed number of queries: a join burst sends up
+// to MAX_PLAYER_IDENTIFIERS per player. An identifier repeated within one payload counts once.
+async function recordPlayerIdentifiers(
+  playerId: string,
+  identifiers: PlayerIdentifierInput[],
+  seenAt: Date,
+): Promise<void> {
+  const unique = [...new Map(identifiers.map((identifier) => [identifierKey(identifier), identifier])).values()];
+
+  const known = await db.playerIdentifier.findMany({
+    where: { playerId, OR: unique.map(({ type, value }) => ({ type, value })) },
+    select: { type: true, value: true },
+  });
+  const knownKeys = new Set(known.map(identifierKey));
+  const returning = unique.filter((identifier) => knownKeys.has(identifierKey(identifier)));
+  const fresh = unique.filter((identifier) => !knownKeys.has(identifierKey(identifier)));
+
+  await db.playerIdentifier.updateMany({
+    where: { playerId, isCurrent: true },
+    data: { isCurrent: false },
+  });
+  if (returning.length > 0) {
+    await db.playerIdentifier.updateMany({
+      where: { playerId, OR: returning.map(({ type, value }) => ({ type, value })) },
+      data: { lastSeenAt: seenAt, seenCount: { increment: 1 }, isCurrent: true },
+    });
+  }
+  if (fresh.length > 0) {
+    await db.playerIdentifier.createMany({
+      data: fresh.map(({ type, value }) => ({
+        playerId,
+        type,
+        value,
+        firstSeenAt: seenAt,
+        lastSeenAt: seenAt,
+        isCurrent: true,
+      })),
+      skipDuplicates: true,
+    });
+  }
+}
+
 export async function handlePlayers(license: License, payload: unknown): Promise<HandlerResult> {
   const parsed = playersBatchSchema.safeParse(payload);
   if (!parsed.success) {
@@ -300,29 +348,8 @@ export async function handlePlayers(license: License, payload: unknown): Promise
       },
     });
 
-    await db.playerIdentifier.updateMany({
-      where: { playerId: player.id, isCurrent: true },
-      data: { isCurrent: false },
-    });
     const seenAt = new Date();
-    for (const identifier of p.identifiers) {
-      await db.playerIdentifier.upsert({
-        where: { playerId_type_value: { playerId: player.id, type: identifier.type, value: identifier.value } },
-        create: {
-          playerId: player.id,
-          type: identifier.type,
-          value: identifier.value,
-          firstSeenAt: seenAt,
-          lastSeenAt: seenAt,
-          isCurrent: true,
-        },
-        update: {
-          lastSeenAt: seenAt,
-          seenCount: { increment: 1 },
-          isCurrent: true,
-        },
-      });
-    }
+    await recordPlayerIdentifiers(player.id, p.identifiers, seenAt);
 
     if (matchedBan) {
       banMatch ??= matchedBan;
@@ -856,9 +883,11 @@ export async function handleLogs(license: License, payload: unknown): Promise<Ha
   const parsed = logsBatchSchema.safeParse(payload);
   if (!parsed.success) return { ok: false, error: "invalid_body" };
 
-  const created = await db.$transaction(
-    parsed.data.logs.map((log) => db.serverLog.create({ data: { licenseId: license.id, ...log } }))
-  );
+  if (parsed.data.logs.length === 0) return { ok: true };
+
+  const created = await db.serverLog.createManyAndReturn({
+    data: parsed.data.logs.map((log) => ({ licenseId: license.id, ...log })),
+  });
   for (const log of created) {
     publishLicenseEvent(license.id, "log:created", { log });
   }

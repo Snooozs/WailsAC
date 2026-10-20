@@ -37,7 +37,12 @@ const { redisMock, dbMock, publishLicenseEventMock, execFileMock } = vi.hoisted(
     dbMock: {
       serverInfo: { upsert: vi.fn() },
       player: { upsert: vi.fn(), findUnique: vi.fn(), update: vi.fn() },
-      playerIdentifier: { upsert: vi.fn(), updateMany: vi.fn() },
+      playerIdentifier: {
+        upsert: vi.fn(),
+        updateMany: vi.fn(),
+        findMany: vi.fn(),
+        createMany: vi.fn(),
+      },
       banIdentifierAlias: { upsert: vi.fn() },
       playerSession: {
         findFirst: vi.fn(),
@@ -46,7 +51,7 @@ const { redisMock, dbMock, publishLicenseEventMock, execFileMock } = vi.hoisted(
         updateMany: vi.fn(),
       },
       ban: { create: vi.fn(), findMany: vi.fn(), findUnique: vi.fn(), updateMany: vi.fn() },
-      serverLog: { create: vi.fn() },
+      serverLog: { create: vi.fn(), createManyAndReturn: vi.fn() },
       devLogBatch: { create: vi.fn() },
       license: { update: vi.fn(), findUnique: vi.fn() },
       version: { findMany: vi.fn(), findUnique: vi.fn() },
@@ -192,6 +197,8 @@ beforeEach(() => {
   dbMock.player.update.mockResolvedValue({});
   dbMock.playerIdentifier.upsert.mockResolvedValue({});
   dbMock.playerIdentifier.updateMany.mockResolvedValue({ count: 0 });
+  dbMock.playerIdentifier.findMany.mockResolvedValue([]);
+  dbMock.playerIdentifier.createMany.mockResolvedValue({ count: 0 });
   dbMock.banIdentifierAlias.upsert.mockResolvedValue({});
   dbMock.playerSession.findFirst.mockResolvedValue(null);
   dbMock.playerSession.findMany.mockResolvedValue([]);
@@ -205,6 +212,12 @@ beforeEach(() => {
     id: `log-${Math.random()}`,
     ...data,
   }));
+  dbMock.serverLog.createManyAndReturn.mockImplementation(
+    async ({ data }: { data: Array<Record<string, unknown>> }) => data.map((row) => ({
+      id: `log-${Math.random()}`,
+      ...row,
+    }))
+  );
   dbMock.$transaction.mockImplementation(async (input: unknown) => (
     typeof input === "function"
       ? (input as (tx: typeof dbMock) => Promise<unknown>)(dbMock)
@@ -348,7 +361,112 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
       where: { playerId: "player-1", isCurrent: true },
       data: { isCurrent: false },
     });
-    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(identifiers.length);
+    expect(dbMock.playerIdentifier.upsert).not.toHaveBeenCalled();
+    expect(dbMock.playerIdentifier.createMany).toHaveBeenCalledTimes(1);
+    const created = dbMock.playerIdentifier.createMany.mock.calls[0]?.[0] as {
+      data: Array<{ playerId: string; type: string; value: string; isCurrent: boolean }>;
+      skipDuplicates: boolean;
+    };
+    expect(created.skipDuplicates).toBe(true);
+    expect(created.data.map(({ type, value }) => ({ type, value }))).toEqual(identifiers);
+    expect(created.data.every((row) => row.playerId === "player-1" && row.isCurrent)).toBe(true);
+  });
+
+  it("bumps known identifiers in one update and creates only the unseen ones", async () => {
+    dbMock.playerIdentifier.findMany.mockResolvedValueOnce([
+      { type: "STEAM", value: "steam:123" },
+      { type: "IP", value: "ip:203.0.113.42" },
+    ]);
+
+    const result = await handlePlayers(fakeLicense, {
+      players: [{
+        playerLicense: "license:abc",
+        playerName: "Returning",
+        identifiers: [
+          { type: "STEAM", value: "steam:123" },
+          { type: "IP", value: "ip:203.0.113.42" },
+          { type: "HWID", value: "hwid:new-token" },
+        ],
+      }],
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(dbMock.playerIdentifier.findMany).toHaveBeenCalledWith({
+      where: {
+        playerId: "player-1",
+        OR: [
+          { type: "STEAM", value: "steam:123" },
+          { type: "IP", value: "ip:203.0.113.42" },
+          { type: "HWID", value: "hwid:new-token" },
+        ],
+      },
+      select: { type: true, value: true },
+    });
+    expect(dbMock.playerIdentifier.updateMany).toHaveBeenNthCalledWith(1, {
+      where: { playerId: "player-1", isCurrent: true },
+      data: { isCurrent: false },
+    });
+    expect(dbMock.playerIdentifier.updateMany).toHaveBeenNthCalledWith(2, {
+      where: {
+        playerId: "player-1",
+        OR: [
+          { type: "STEAM", value: "steam:123" },
+          { type: "IP", value: "ip:203.0.113.42" },
+        ],
+      },
+      data: {
+        lastSeenAt: expect.any(Date),
+        seenCount: { increment: 1 },
+        isCurrent: true,
+      },
+    });
+    expect(dbMock.playerIdentifier.createMany).toHaveBeenCalledWith({
+      data: [expect.objectContaining({ playerId: "player-1", type: "HWID", value: "hwid:new-token" })],
+      skipDuplicates: true,
+    });
+    expect(dbMock.playerIdentifier.upsert).not.toHaveBeenCalled();
+  });
+
+  it("counts an identifier repeated inside one payload once", async () => {
+    await handlePlayers(fakeLicense, {
+      players: [{
+        playerLicense: "license:abc",
+        playerName: "Repeats",
+        identifiers: [
+          { type: "STEAM", value: "steam:123" },
+          { type: "STEAM", value: "steam:123" },
+          { type: "OTHER", value: "steam:123" },
+        ],
+      }],
+    });
+
+    const created = dbMock.playerIdentifier.createMany.mock.calls[0]?.[0] as {
+      data: Array<{ type: string; value: string }>;
+    };
+    expect(created.data.map(({ type, value }) => `${type}/${value}`)).toEqual([
+      "STEAM/steam:123",
+      "OTHER/steam:123",
+    ]);
+  });
+
+  it("keeps the identifier history to a fixed number of queries per player", async () => {
+    const identifiers = Array.from({ length: MAX_PLAYER_IDENTIFIERS }, (_, index) => ({
+      type: "OTHER",
+      value: `identifier-${index}`,
+    }));
+    dbMock.playerIdentifier.findMany.mockResolvedValueOnce(identifiers.slice(0, 20));
+
+    await handlePlayers(fakeLicense, {
+      players: [{ playerLicense: "license:abc", playerName: "Many tokens", identifiers }],
+    });
+
+    const identifierQueries =
+      dbMock.playerIdentifier.findMany.mock.calls.length
+      + dbMock.playerIdentifier.updateMany.mock.calls.length
+      + dbMock.playerIdentifier.createMany.mock.calls.length
+      + dbMock.playerIdentifier.upsert.mock.calls.length;
+    expect(identifierQueries).toBe(4);
+    expect(dbMock.playerIdentifier.upsert).not.toHaveBeenCalled();
   });
 
   it("returns an active-ban match for one server-provided Cfx identifier and attaches the new identity set", async () => {
@@ -415,7 +533,8 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
     });
 
     expect(result).toEqual({ ok: true });
-    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(1);
+    expect(dbMock.playerIdentifier.upsert).not.toHaveBeenCalled();
+    expect(dbMock.playerIdentifier.createMany).toHaveBeenCalledTimes(1);
   });
 
   it("persists confirmed evasion aliases but excludes IP when BanIpAddress is disabled", async () => {
@@ -474,7 +593,13 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
       ok: true,
       data: { banMatch: { banId: "ban-old", detectionType: "NoClip" } },
     });
-    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(identifiers.length * 2);
+    // The new account's own history goes through createMany; only the banned player's profile is
+    // still widened one identifier at a time.
+    expect(dbMock.playerIdentifier.createMany).toHaveBeenCalledTimes(1);
+    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledTimes(identifiers.length);
+    expect(dbMock.playerIdentifier.upsert).toHaveBeenCalledWith(expect.objectContaining({
+      where: { playerId_type_value: expect.objectContaining({ playerId: "player-banned" }) },
+    }));
   });
 
   it("handleHeartbeat rejects a non-boolean isOnline", async () => {
@@ -1060,13 +1185,31 @@ describe("success paths — published event shape", () => {
     const result = await handleLogs(fakeLicense, payload);
 
     expect(result).toEqual({ ok: true });
-    expect(dbMock.$transaction).toHaveBeenCalledTimes(1);
+    expect(dbMock.serverLog.createManyAndReturn).toHaveBeenCalledTimes(1);
+    expect(dbMock.serverLog.createManyAndReturn).toHaveBeenCalledWith({
+      data: [
+        { licenseId: "lic-1", severity: "info", category: "connect", message: "player joined" },
+        { licenseId: "lic-1", severity: "critical", category: "anticheat", message: "bootstrap compromised" },
+      ],
+    });
+    expect(dbMock.serverLog.create).not.toHaveBeenCalled();
+    expect(dbMock.$transaction).not.toHaveBeenCalled();
     expect(publishLicenseEventMock).toHaveBeenCalledTimes(2);
     expect(publishLicenseEventMock.mock.calls[0]?.[0]).toBe("lic-1");
     expect(publishLicenseEventMock.mock.calls[0]?.[1]).toBe("log:created");
-    expect(publishLicenseEventMock.mock.calls[0]?.[2]).toMatchObject({ log: expect.anything() });
+    expect(publishLicenseEventMock.mock.calls[0]?.[2]).toMatchObject({
+      log: { severity: "info", category: "connect" },
+    });
     expect(publishLicenseEventMock.mock.calls[1]?.[1]).toBe("log:created");
-    expect(publishLicenseEventMock.mock.calls[1]?.[2]).toMatchObject({ log: expect.anything() });
+    expect(publishLicenseEventMock.mock.calls[1]?.[2]).toMatchObject({
+      log: { severity: "critical", category: "anticheat" },
+    });
+  });
+
+  it("handleLogs accepts an empty batch without touching the database", async () => {
+    expect(await handleLogs(fakeLicense, { logs: [] })).toEqual({ ok: true });
+    expect(dbMock.serverLog.createManyAndReturn).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
   });
 
   it("handleDevLogs stores the envelope as-is and never publishes a realtime event (staff-only, never license-owner-visible)", async () => {
