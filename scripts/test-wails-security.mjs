@@ -488,6 +488,19 @@ assert.match(client, /'no-ragdoll', 2, 15000/);
 assert.match(client, /state\.pedModelNextCheckAt = \(detectionNow \+ 1500\) % 4294967296/);
 assert.match(client, /state\.weaponAmmoNextCheckAt = \(detectionNow \+ 5000\) % 4294967296/);
 assert.match(client, /state\.combatProofNextCheckAt = \(detectionNow \+ 1500\) % 4294967296/);
+// A single proofed read is no longer a ban: three consecutive proofed reads confirm it, and an
+// integrated resource that set the proof holds the detection off like invincibility does.
+const combatProofConfirm = noCombatDamagesDetection.match(/confirm\('AntiNoCombatDamages', 'combat-proofs', (\d+), (\d+),/);
+assert.ok(combatProofConfirm, "AntiNoCombatDamages must confirm through a strike counter");
+assert.ok(
+  Number(combatProofConfirm[2]) > (Number(combatProofConfirm[1]) - 1) * 2500,
+  "AntiNoCombatDamages window must outlast its confirmations at the slowest poll (2.5 s)",
+);
+assert.match(noCombatDamagesDetection, /resetStrike\('combat-proofs'\)/);
+assert.match(noCombatDamagesDetection, /Trusted\.installedCombatProofsHeld\(ped\)/);
+assert.doesNotMatch(noCombatDamagesDetection, /report\('AntiNoCombatDamages'/);
+assert.match(client, /function Trusted\.installedCombatProofsHeld\(ped\)/);
+assert.match(client, /if nativeName == 'SetEntityProofs' then\s*\n\s*return Trusted\.recordInstalledCombatProofs\(invokingResource, detail\)/);
 
 // Every behavior changed in this port must begin disabled for newly-created licenses. Existing
 // customer policy is deliberately untouched and must be enabled only after a controlled FXServer

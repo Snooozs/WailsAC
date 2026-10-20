@@ -7296,6 +7296,30 @@ if Trusted.registerInstalledActionExport then
         SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
         SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
     }
+    function Trusted.recordInstalledCombatProofs(invokingResource, detail)
+        local combat = false
+        if Trusted.type(detail) == 'table' then
+            local bulletProof, meleeProof = detail.bulletProof, detail.meleeProof
+            combat = bulletProof == true or bulletProof == 1 or meleeProof == true or meleeProof == 1
+        end
+        local holders = trustedSessionState.installedProtectionHolders
+        local key = invokingResource .. '\0' .. 'combat-proofs'
+        if combat then
+            holders[key] = { group = 'combat-proofs', resource = invokingResource,
+                ped = protectedDynamicFunctions.PlayerPedId() }
+        else
+            holders[key] = nil
+        end
+        return true
+    end
+    function Trusted.installedCombatProofsHeld(ped)
+        for _, holder in Trusted.pairs(trustedSessionState.installedProtectionHolders) do
+            if holder.group == 'combat-proofs' and (holder.ped == nil or holder.ped == ped) then
+                return true
+            end
+        end
+        return false
+    end
     function Trusted.recordInstalledOutfitAction(unmanaged)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
@@ -7435,6 +7459,9 @@ if Trusted.registerInstalledActionExport then
         if action == 'camera' and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then
             trustedSessionState.installedCameraActionAt = now
             Trusted.TrackInstalledCamera(invokingResource, nativeName, detail)
+        end
+        if nativeName == 'SetEntityProofs' then
+            return Trusted.recordInstalledCombatProofs(invokingResource, detail)
         end
         if Trusted.InstalledProtectionStates[nativeName] then
             local on = detail == true or detail == 1
@@ -14183,16 +14210,20 @@ end)
                         or (detectionNow - state.combatProofNextCheckAt) % 4294967296 < 2147483648)
                     then
                         state.combatProofNextCheckAt = (detectionNow + 1500) % 4294967296
-                    if not hasGrant('protection') and not dead then
+                    if not hasGrant('protection') and not dead and not Trusted.installedCombatProofsHeld(ped) then
                         local callOk, nativeOk, bulletProof, _, _, _, meleeProof =
                             Trusted.pcall(privatePinnedNative('GetEntityProofs'), ped)
                         local proofReadOk = callOk and (nativeOk == true or nativeOk == 1)
                         local proofed = proofReadOk and (bulletProof == true or bulletProof == 1
                             or meleeProof == true or meleeProof == 1)
                         if proofed then
-                            report('AntiNoCombatDamages', 'Bullet or melee combat proof is enabled')
+                            confirm('AntiNoCombatDamages', 'combat-proofs', 3, 6000,
+                                'Bullet or melee combat proof is enabled')
+                        else
+                            resetStrike('combat-proofs')
                         end
                     else
+                        resetStrike('combat-proofs')
                     end
                     elseif not enabled('AntiNoCombatDamages') then
                         state.combatProofNextCheckAt = 0

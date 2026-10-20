@@ -804,7 +804,7 @@ export const UNVERIFIED_DETECTIONS: readonly string[] = [
   "AntiEventBlock", "AntiExecutorApi", "AntiThreadInjection", "AntiNativeHookSpoof",
   "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits",
   "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiChangeOutfit",
-  "AntiResourceHijack", "AntiVehicleExplode",
+  "AntiResourceHijack", "AntiVehicleExplode", "AntiNoCombatDamages", "AntiNoRecoil",
 ];
 
 /** Client-created entities never carry server provenance: an installed hook mints an entity intent
