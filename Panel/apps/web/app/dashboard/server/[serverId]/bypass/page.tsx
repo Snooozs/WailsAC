@@ -9,13 +9,17 @@ import { BypassGroupsEditor } from "@/components/bypass-groups-editor";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useLicenseSettings, useUpdateLicenseSettingsFields } from "@/lib/queries";
+import { useLicense, useLicenseSettings, useUpdateLicenseSettingsFields } from "@/lib/queries";
 import type { BypassGroup } from "@wails/types";
 
 export default function BypassPage() {
   const params = useParams<{ serverId: string }>();
   const { data: settings, isLoading } = useLicenseSettings(params.serverId);
+  const { data: license } = useLicense(params.serverId);
   const updateSettings = useUpdateLicenseSettingsFields(params.serverId);
+  // The server restores the stored groups for anyone else, so offering the editor would only
+  // show a save that silently reverts.
+  const canEdit = license?.viewerIsPlatformAdmin === true || license?.viewerIsOwner === true;
 
   // null means "no edits yet", which is what keeps the page showing server state until the first
   // change instead of freezing a snapshot taken while the query was still loading.
@@ -52,7 +56,7 @@ export default function BypassPage() {
         title="Bypass"
         description="Exempt trusted players from specific gameplay detections, without touching server.cfg."
         actions={(
-          <Button onClick={save} disabled={!hasChanges || updateSettings.isPending}>
+          <Button onClick={save} disabled={!canEdit || !hasChanges || updateSettings.isPending}>
             <Save className="size-4" />
             {updateSettings.isPending ? "Saving…" : "Save changes"}
           </Button>
@@ -68,9 +72,12 @@ export default function BypassPage() {
         <BypassGroupsEditor
           groups={groups}
           onChange={setDraft}
-          disabled={updateSettings.isPending}
+          disabled={updateSettings.isPending || !canEdit}
         />
       )}
+      {!canEdit && license ? (
+        <p className="text-sm text-muted-foreground">Only the server owner can change bypass groups.</p>
+      ) : null}
 
       {hasChanges ? (
         <p className="text-sm text-muted-foreground">

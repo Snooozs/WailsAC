@@ -1,3 +1,6 @@
+import { fitsUtf8Bytes } from "./utf8.ts";
+import { LEGACY_POLICY_WIRE_LIMITS } from "./wire-limits.ts";
+
 export type LegacyDetectionPolicyValue = boolean | number | string | string[] | number[];
 
 export type LegacyDetectionPolicy = {
@@ -235,8 +238,50 @@ export function defaultLegacyDetectionPolicy(): LegacyDetectionPolicy {
   ) as LegacyDetectionPolicy;
 }
 
-export function isLegacyDetectionPolicy(value: unknown): value is LegacyDetectionPolicy {
+/** Keys whose string or list-entry value is longer than the resource accepts, measured in UTF-8
+ * bytes the way server.lua counts them. */
+export function legacyDetectionPolicyByteViolations(value: unknown): string[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  const violations: string[] = [];
+  for (const [key, candidate] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof candidate === "string") {
+      if (!fitsUtf8Bytes(candidate, LEGACY_POLICY_WIRE_LIMITS.stringBytes)) violations.push(key);
+    } else if (Array.isArray(candidate)) {
+      if (candidate.some((entry) =>
+        typeof entry === "string" && !fitsUtf8Bytes(entry, LEGACY_POLICY_WIRE_LIMITS.listEntryBytes))) {
+        violations.push(key);
+      }
+    }
+  }
+  return violations;
+}
+
+/** Stored policies predate the byte check. An overlong list entry is dropped and an overlong string
+ * falls back to its default, so the resource never sees a value it would reject. */
+function withinWireBytes(policy: Record<string, unknown>): Record<string, unknown> {
+  const result: Record<string, unknown> = {};
+  for (const [key, candidate] of Object.entries(policy)) {
+    if (typeof candidate === "string") {
+      const fallback = OWN.call(DEFAULT_LEGACY_DETECTION_POLICY, key)
+        ? DEFAULT_LEGACY_DETECTION_POLICY[key as keyof LegacyDetectionPolicy]
+        : candidate;
+      result[key] = fitsUtf8Bytes(candidate, LEGACY_POLICY_WIRE_LIMITS.stringBytes) ? candidate : fallback;
+    } else if (Array.isArray(candidate)) {
+      result[key] = candidate.filter((entry) =>
+        typeof entry !== "string" || fitsUtf8Bytes(entry, LEGACY_POLICY_WIRE_LIMITS.listEntryBytes));
+    } else {
+      result[key] = candidate;
+    }
+  }
+  return result;
+}
+
+export function isLegacyDetectionPolicy(
+  value: unknown,
+  options: { wireBytes?: boolean } = {},
+): value is LegacyDetectionPolicy {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  if (options.wireBytes !== false && legacyDetectionPolicyByteViolations(value).length > 0) return false;
   const input = value as Record<string, unknown>;
   const expectedKeys = Object.keys(DEFAULT_LEGACY_DETECTION_POLICY);
   if (Object.keys(input).some((key) => !OWN.call(DEFAULT_LEGACY_DETECTION_POLICY, key))) return false;
@@ -285,9 +330,12 @@ export function isLegacyDetectionPolicy(value: unknown): value is LegacyDetectio
 }
 
 export function toLegacyDetectionPolicy(settings: unknown): LegacyDetectionPolicy {
-  const input = settings && typeof settings === "object" && !Array.isArray(settings)
+  const stored = settings && typeof settings === "object" && !Array.isArray(settings)
     ? (settings as Record<string, unknown>).LegacyDetectionPolicy
     : undefined;
+  const input = stored && typeof stored === "object" && !Array.isArray(stored)
+    ? withinWireBytes(stored as Record<string, unknown>)
+    : stored;
   return isLegacyDetectionPolicy(input) ? {
     ...defaultLegacyDetectionPolicy(),
     ...input,

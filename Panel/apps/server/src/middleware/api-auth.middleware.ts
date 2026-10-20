@@ -2,9 +2,17 @@ import type { NextFunction, Request, Response } from "express";
 import { hashSecret, verifySecretHash } from "@wails/crypto";
 import { db, type APIKey, type License } from "@wails/database";
 import { computeDailyLimit } from "../lib/api-key-limits.js";
-import { createRateLimiter } from "../lib/rate-limit.js";
+import { hasApiKeyShape } from "../lib/api-key-format.js";
+import { createRateLimiter, rateLimitClientKey } from "../lib/rate-limit.js";
 
 const checkApiRateLimit = createRateLimiter();
+
+// Counts rejected credentials per client address. A request that gets as far as the database costs
+// an Argon2 verification even for an invented key, so a client that keeps failing is turned away
+// before that work. Valid requests never touch this counter.
+const FAILED_AUTH_LIMIT = 30;
+const FAILED_AUTH_WINDOW_MS = 10 * 60 * 1000;
+const failedAuthByClient = createRateLimiter({ maxEntries: 50_000 });
 
 // Verified on every request regardless of whether accessKey matched a real row, so "key doesn't
 // exist" and "key exists but secret is wrong" cost the same and return the same code below -
@@ -33,13 +41,25 @@ function fail(res: Response, status: number, code: string) {
  * schema with no actual gate behind it.
  */
 export async function apiAuthMiddleware(req: Request, res: Response, next: NextFunction) {
+  const client = rateLimitClientKey(req.ip ?? req.socket.remoteAddress);
+  const standing = failedAuthByClient.peek(client, FAILED_AUTH_LIMIT, FAILED_AUTH_WINDOW_MS);
+  if (!standing.allowed) {
+    res.set("Retry-After", String(Math.max(1, Math.ceil((standing.resetAt - Date.now()) / 1000))));
+    return fail(res, 429, "AUTH_RATE_LIMITED");
+  }
+  const reject = (status: number, code: string) => {
+    failedAuthByClient(client, FAILED_AUTH_LIMIT, FAILED_AUTH_WINDOW_MS);
+    return fail(res, status, code);
+  };
+
   const accessKey = req.get("x-api-key");
   const secretKey = req.get("x-api-secret");
-  if (!accessKey || !secretKey) return fail(res, 401, "MISSING_CREDENTIALS");
+  if (!accessKey || !secretKey) return reject(401, "MISSING_CREDENTIALS");
+  if (!hasApiKeyShape(accessKey, secretKey)) return reject(401, "INVALID_CREDENTIALS");
 
   const apiKey = await db.aPIKey.findUnique({ where: { accessKey }, include: { license: true } });
   const secretOk = await verifySecretHash(secretKey, apiKey?.secretKeyHash ?? (await dummySecretHash));
-  if (!apiKey || !secretOk) return fail(res, 401, "INVALID_CREDENTIALS");
+  if (!apiKey || !secretOk) return reject(401, "INVALID_CREDENTIALS");
 
   if (apiKey.status !== "ACTIVE") return fail(res, 403, "KEY_INACTIVE");
   if (apiKey.license.isBanned) return fail(res, 403, "LICENSE_BANNED");

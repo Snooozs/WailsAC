@@ -101,6 +101,20 @@ services:
       - "--min-port=49160"
       - "--max-port=49200"
       - "--external-ip=${TURN_EXTERNAL_IP}"
+      # The relay is reachable by every dashboard viewer with valid credentials, and all viewers
+      # share one TURN username, so peers are limited instead of users (no user-quota). Without
+      # these a viewer could point an allocation at the host's own network or the Docker networks.
+      - "--no-multicast-peers"
+      - "--no-tcp-relay"
+      - "--denied-peer-ip=0.0.0.0-0.255.255.255"
+      - "--denied-peer-ip=10.0.0.0-10.255.255.255"
+      - "--denied-peer-ip=100.64.0.0-100.127.255.255"
+      - "--denied-peer-ip=127.0.0.0-127.255.255.255"
+      - "--denied-peer-ip=169.254.0.0-169.254.255.255"
+      - "--denied-peer-ip=172.16.0.0-172.31.255.255"
+      - "--denied-peer-ip=192.0.0.0-192.0.0.255"
+      - "--denied-peer-ip=192.168.0.0-192.168.255.255"
+      - "--denied-peer-ip=198.18.0.0-198.19.255.255"
     ports:
       - "3478:3478"
       - "3478:3478/udp"

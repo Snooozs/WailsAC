@@ -67,6 +67,12 @@ import {
   UNVERIFIED_DETECTIONS as UNVERIFIED_DETECTION_LIST,
   disableLegacyDetectionsWithEmptyLists,
   LEGACY_LIST_REQUIREMENTS,
+  LICENSE_WEBHOOK_SETTING_KEYS,
+  OWNER_ONLY_LEGACY_POLICY_KEYS,
+  OWNER_ONLY_LICENSE_SETTING_KEYS,
+  RUNTIME_SETTING_WIRE_LIMITS,
+  fitsUtf8Bytes,
+  utf8ByteLength,
   type LegacyDetectionPolicy,
   type LicenseConfiguration,
   type LicenseSettings,
@@ -739,6 +745,7 @@ function BooleanOption({
   description,
   checked,
   beta = false,
+  locked = false,
   warning,
   warningLabel = "Server-wide",
   details,
@@ -749,6 +756,8 @@ function BooleanOption({
   description: string;
   checked: boolean;
   beta?: boolean;
+  /** Visible but not editable for this viewer (owner-only setting). */
+  locked?: boolean;
   /**
    * Rendered inline rather than inside the InfoHint. These are the switches that change the whole
    * FXServer rather than one player's enforcement, so the consequence has to be readable without
@@ -780,7 +789,7 @@ function BooleanOption({
           <p className="text-xs leading-snug text-amber-500/90">{warning}</p>
         ) : null}
       </div>
-      <Switch id={id} checked={checked} onCheckedChange={onCheckedChange} />
+      <Switch id={id} checked={checked} disabled={locked} onCheckedChange={onCheckedChange} />
     </div>
   );
 }
@@ -793,6 +802,7 @@ function ListOptionEditor({
   numberList,
   textureNames = false,
   cameraNames = false,
+  locked = false,
   onChange,
 }: {
   id: string;
@@ -802,6 +812,8 @@ function ListOptionEditor({
   numberList: boolean;
   textureNames?: boolean;
   cameraNames?: boolean;
+  /** Visible but not editable for this viewer (owner-only setting). */
+  locked?: boolean;
   onChange: (values: Array<string | number>) => void;
 }) {
   const [newItem, setNewItem] = useState("");
@@ -813,7 +825,7 @@ function ListOptionEditor({
     for (const rawItem of rawItems) {
       if (values.length + additions.length >= maxItems) break;
       const trimmed = rawItem.trim();
-      if (!trimmed || trimmed.length > 128) continue;
+      if (!trimmed || !fitsUtf8Bytes(trimmed, 128)) continue;
       if (textureNames && !/^[a-zA-Z0-9_.:/-]+$/.test(trimmed)) continue;
       if (cameraNames && !/^[a-zA-Z0-9_.-]+:[a-zA-Z0-9_]+$/.test(trimmed)) continue;
       const value = numberList ? Number(trimmed) : textureNames || cameraNames ? trimmed.toLowerCase() : trimmed;
@@ -854,6 +866,9 @@ function ListOptionEditor({
         <InfoHint label={label} description={description} />
       </div>
       <div className="space-y-2 p-3">
+        {locked ? (
+          <p id={id} className="text-xs text-muted-foreground">Only the server owner can change this list.</p>
+        ) : (
         <div className={textureNames || cameraNames ? "flex flex-wrap gap-2" : "flex flex-col gap-2 sm:flex-row"}>
           <Input
             id={id}
@@ -867,6 +882,7 @@ function ListOptionEditor({
           <Button type="button" variant="outline" size="sm" onClick={() => addItems([newItem])}>Add</Button>
           <Button type="button" variant="outline" size="sm" disabled={values.length === 0} onClick={() => onChange([])}>Clear All</Button>
         </div>
+        )}
         <div className="flex items-center justify-between text-xs text-muted-foreground">
           <span>{values.length} / {maxItems} items</span>
           <span>{values.reduce<number>((total, value) => total + String(value).length, 0).toLocaleString()} characters</span>
@@ -877,14 +893,16 @@ function ListOptionEditor({
           ) : values.map((value, index) => (
             <Badge key={`${String(value)}-${index}`} variant="secondary" className="flex items-center gap-1 px-2 py-1">
               {String(value)}
-              <button
-                type="button"
-                aria-label={`Remove ${String(value)}`}
-                className="ml-1 rounded-full hover:bg-muted"
-                onClick={() => onChange(values.filter((_, valueIndex) => valueIndex !== index))}
-              >
-                <X className="size-3" />
-              </button>
+              {locked ? null : (
+                <button
+                  type="button"
+                  aria-label={`Remove ${String(value)}`}
+                  className="ml-1 rounded-full hover:bg-muted"
+                  onClick={() => onChange(values.filter((_, valueIndex) => valueIndex !== index))}
+                >
+                  <X className="size-3" />
+                </button>
+              )}
             </Badge>
           ))}
         </div>
@@ -900,6 +918,13 @@ export default function ConfigurationPage() {
   const { data: settings, isLoading: settingsLoading } = useLicenseSettings(params.serverId);
   const updateSettings = useUpdateLicenseSettings(params.serverId);
   const updatePolicy = useUpdatePolicy(params.serverId);
+  // The server enforces the same split on write. For anyone else the webhooks arrive masked and
+  // the owner-only values are shown read-only, never posted back.
+  const canManageOwnerSettings = license?.viewerIsPlatformAdmin === true || license?.viewerIsOwner === true;
+  const isOwnerOnlySetting = (key: string) =>
+    !canManageOwnerSettings && (OWNER_ONLY_LICENSE_SETTING_KEYS as readonly string[]).includes(key);
+  const isOwnerOnlyPolicyField = (key: string) =>
+    !canManageOwnerSettings && (OWNER_ONLY_LEGACY_POLICY_KEYS as readonly string[]).includes(key);
   const [activeTab, setActiveTab] = useState("Main");
   const [searchQuery, setSearchQuery] = useState("");
   const [serverName, setServerName] = useState<string | null>(null);
@@ -1064,24 +1089,32 @@ export default function ConfigurationPage() {
       licenseId: params.serverId,
       values: { ...NEW_LICENSE_CONFIGURATION },
     });
-    setSettingsDraft({
-      ...SETTINGS_DEFAULTS,
-      IgnoredScripts: [],
-      ClientLoaderBlacklist: [],
-    });
+    setSettingsDraft(Object.fromEntries(
+      Object.entries({ ...SETTINGS_DEFAULTS, IgnoredScripts: [], ClientLoaderBlacklist: [] })
+        .filter(([key]) => !isOwnerOnlySetting(key)),
+    ));
     setLegacyPolicyDraft(Object.fromEntries(
-      Object.entries(DEFAULT_LEGACY_DETECTION_POLICY).map(([key, value]) => [
-        key,
-        Array.isArray(value) ? [...value] : value,
-      ]),
+      Object.entries(DEFAULT_LEGACY_DETECTION_POLICY)
+        .filter(([key]) => !isOwnerOnlyPolicyField(key))
+        .map(([key, value]) => [key, Array.isArray(value) ? [...value] : value]),
     ) as Partial<LegacyDetectionPolicy>);
   };
+
+  const withoutMaskedWebhooks = (settings: Record<string, unknown>) =>
+    canManageOwnerSettings
+      ? settings
+      : Object.fromEntries(Object.entries(settings).filter(([key]) =>
+          !(LICENSE_WEBHOOK_SETTING_KEYS as readonly string[]).includes(key)));
 
   const saveChanges = async () => {
     if (isLoading) return;
     if (!Number.isInteger(legacyPolicy.VehicleSpeedToleranceKmh)
       || legacyPolicy.VehicleSpeedToleranceKmh < -1 || legacyPolicy.VehicleSpeedToleranceKmh > 500) {
       toast.error("Enter a whole speed margin from 0 to 500 km/h, or clear it to use the default.");
+      return;
+    }
+    if (!fitsUtf8Bytes(String(mergedSettings.BanMessage ?? "").trim(), RUNTIME_SETTING_WIRE_LIMITS.banMessageBytes)) {
+      toast.error(`The ban message is too long. It may use at most ${RUNTIME_SETTING_WIRE_LIMITS.banMessageBytes} bytes.`);
       return;
     }
     try {
@@ -1096,7 +1129,7 @@ export default function ConfigurationPage() {
         await updatePolicy.mutateAsync({
           configuration: state,
           settings: {
-            ...mergedSettings,
+            ...withoutMaskedWebhooks(mergedSettings),
             LegacyDetectionPolicy: legacyPolicy,
           } as LicenseSettings,
         });
@@ -1135,6 +1168,7 @@ export default function ConfigurationPage() {
           description={optionDescription(field)}
           values={value as Array<string | number>}
           numberList={field === "BlackListedExplosions"}
+          locked={isOwnerOnlyPolicyField(field)}
           onChange={(entries) => setLegacyPolicyList(field, entries)}
         />
       );
@@ -1263,6 +1297,7 @@ export default function ConfigurationPage() {
       <SectionCard key={group.title} title={group.title} description={group.description} icon={Settings}>
         {fields.map(([key, label, type]) => {
           const value = mergedSettings[key] ?? SETTINGS_DEFAULTS[key];
+          const locked = isOwnerOnlySetting(key);
           if (type === "boolean") {
             return (
               <BooleanOption
@@ -1271,6 +1306,7 @@ export default function ConfigurationPage() {
                 label={label}
                 description={optionDescription(key)}
                 checked={Boolean(value)}
+                locked={locked}
                 onCheckedChange={(checked) => setSetting(key, type, checked)}
               />
             );
@@ -1284,6 +1320,7 @@ export default function ConfigurationPage() {
                 description={optionDescription(key)}
                 values={Array.isArray(value) ? value as string[] : []}
                 numberList={false}
+                locked={locked}
                 onChange={(entries) => setSettingsDraft((current) => ({
                   ...current,
                   [key]: entries.map(String),
@@ -1292,6 +1329,21 @@ export default function ConfigurationPage() {
             );
           }
           const inputValue = String(value ?? "");
+          if (locked) {
+            return (
+              <div key={key} className="space-y-1 border-b border-border/70 p-3 last:border-b-0">
+                <div className="flex items-center gap-2">
+                  <Label htmlFor={`setting-${key}`}>{label}</Label>
+                  <InfoHint label={label} description={optionDescription(key)} />
+                </div>
+                <p id={`setting-${key}`} className="text-sm text-muted-foreground">
+                  {inputValue ? "Configured" : "Not set"} · only the server owner can change this
+                </p>
+              </div>
+            );
+          }
+          const banMessageTooLong = key === "BanMessage"
+            && !fitsUtf8Bytes(inputValue.trim(), RUNTIME_SETTING_WIRE_LIMITS.banMessageBytes);
           return (
             <div key={key} className="space-y-2 border-b border-border/70 p-3 last:border-b-0">
               <div className="flex items-center gap-2">
@@ -1302,9 +1354,16 @@ export default function ConfigurationPage() {
                 id={`setting-${key}`}
                 type={type === "number" ? "number" : key.endsWith("Webhook") ? "password" : "text"}
                 autoComplete={key.endsWith("Webhook") ? "off" : undefined}
+                aria-invalid={banMessageTooLong || undefined}
                 value={inputValue}
                 onChange={(event) => setSetting(key, type, event.target.value)}
               />
+              {key === "BanMessage" ? (
+                <p className={`text-xs ${banMessageTooLong ? "text-destructive" : "text-muted-foreground"}`}>
+                  {utf8ByteLength(inputValue.trim())} / {RUNTIME_SETTING_WIRE_LIMITS.banMessageBytes} bytes
+                  {banMessageTooLong ? " · too long, shorten it to save" : " · accented and non-Latin letters use 2 to 4 bytes each"}
+                </p>
+              ) : null}
             </div>
           );
         })}

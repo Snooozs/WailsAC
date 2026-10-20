@@ -845,6 +845,7 @@ adminRouter.get("/admin/licenses", async (_req, res) => {
     licenses.map((license) => ({
       ...serializeLicense(license, {
         includeLicenseKey: true,
+        includeAntiCrackReason: true,
       }),
       serverInfo: license.serverInfo ? serializeServerInfo(license.serverInfo) : null,
     }))

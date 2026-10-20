@@ -46,6 +46,7 @@ describe("realtime license access snapshots", () => {
       fullAccess: false,
       permissions: [],
       canSeeReason: false,
+      platformAdmin: false,
     });
   });
 
@@ -66,11 +67,13 @@ describe("realtime license access snapshots", () => {
       fullAccess: false,
       permissions: ["VIEW_LOGS", "PLAYERS_LOOKUP"],
       canSeeReason: false,
+      platformAdmin: false,
     });
     await expect(getRealtimeLicenseAccess("license-1", member)).resolves.toEqual({
       fullAccess: false,
       permissions: ["PLAYERS_LOOKUP"],
       canSeeReason: false,
+      platformAdmin: false,
     });
   });
 
@@ -124,6 +127,7 @@ describe("realtime license access snapshots", () => {
       fullAccess: true,
       permissions: [],
       canSeeReason: true,
+      platformAdmin: true,
     });
   });
 

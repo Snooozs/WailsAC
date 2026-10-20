@@ -1,7 +1,8 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const { enable, verifyTotp, disable, toastSuccess, toastError, sessionUser } = vi.hoisted(() => ({
+const { enable, verifyTotp, disable, toastSuccess, toastError, sessionUser, updateUser } = vi.hoisted(() => ({
+  updateUser: vi.fn(),
   enable: vi.fn(),
   verifyTotp: vi.fn(),
   disable: vi.fn(),
@@ -11,7 +12,7 @@ const { enable, verifyTotp, disable, toastSuccess, toastError, sessionUser } = v
 }));
 
 vi.mock("@/lib/auth-client", () => ({
-  authClient: { twoFactor: { enable, verifyTotp, disable }, updateUser: vi.fn() },
+  authClient: { twoFactor: { enable, verifyTotp, disable }, updateUser },
   useSession: () => ({ data: { user: sessionUser } }),
 }));
 vi.mock("sonner", () => ({ toast: { success: toastSuccess, error: toastError } }));
@@ -45,6 +46,20 @@ function passwordInput() {
 function otpInput() {
   return document.querySelector<HTMLInputElement>('input[autocomplete="one-time-code"]');
 }
+
+describe("AccountPage profile", () => {
+  afterEach(cleanup);
+
+  it("shows the Discord handle read-only and offers no way to save a different one", () => {
+    render(<AccountPage />);
+
+    const username = screen.getByDisplayValue("ryan") as HTMLInputElement;
+    expect(username.readOnly).toBe(true);
+    fireEvent.change(username, { target: { value: "someone-else" } });
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+    expect(updateUser).not.toHaveBeenCalled();
+  });
+});
 
 describe("AccountPage two-factor setup", () => {
   afterEach(() => {

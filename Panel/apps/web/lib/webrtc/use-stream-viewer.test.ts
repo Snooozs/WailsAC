@@ -17,6 +17,7 @@ const SECOND_STREAM_ID = "22222222-2222-4222-8222-222222222222";
 
 class FakePeerConnection {
   static instances: FakePeerConnection[] = [];
+  static configs: RTCConfiguration[] = [];
 
   connectionState: RTCPeerConnectionState = "new";
   iceConnectionState: RTCIceConnectionState = "new";
@@ -29,8 +30,9 @@ class FakePeerConnection {
   onsignalingstatechange: (() => void) | null = null;
   onconnectionstatechange: (() => void) | null = null;
 
-  constructor() {
+  constructor(config: RTCConfiguration = {}) {
     FakePeerConnection.instances.push(this);
+    FakePeerConnection.configs.push(config);
   }
 
   addTransceiver() {}
@@ -102,6 +104,7 @@ describe("RemoteIceCandidateQueue", () => {
 describe("useStreamViewer restart lifecycle", () => {
   beforeEach(() => {
     FakePeerConnection.instances = [];
+    FakePeerConnection.configs = [];
     vi.stubGlobal("RTCPeerConnection", FakePeerConnection);
     vi.spyOn(console, "log").mockImplementation(() => {});
     vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -115,6 +118,41 @@ describe("useStreamViewer restart lifecycle", () => {
     vi.useRealTimers();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  it("connects through the relay the Panel issued and nothing else", async () => {
+    const turn = [
+      { urls: ["stun:turn.example.test:3478"] },
+      { urls: ["turn:turn.example.test:3478"], username: "1:wails", credential: "secret" },
+    ];
+    vi.spyOn(api, "requestStream").mockResolvedValue({ streamId: FIRST_STREAM_ID, iceServers: turn });
+    vi.spyOn(api, "stopStream").mockResolvedValue();
+
+    const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+    await waitFor(() => expect(FakePeerConnection.configs).toHaveLength(1));
+
+    const [config] = FakePeerConnection.configs;
+    expect(config).toMatchObject({ iceTransportPolicy: "relay", iceServers: turn });
+    const urls = (config!.iceServers ?? []).flatMap((server) => server.urls);
+    expect(urls).toEqual(["stun:turn.example.test:3478", "turn:turn.example.test:3478"]);
+    expect(JSON.stringify(config)).not.toMatch(/google|cloudflare|metered/);
+    viewer.unmount();
+  });
+
+  it("uses the same relay-only configuration for the heartbeat probe's pre-authorized stream", async () => {
+    vi.spyOn(api, "stopStream").mockResolvedValue();
+    const probe = {
+      streamId: FIRST_STREAM_ID,
+      iceServers: [{ urls: ["turn:turn.example.test:3478"], username: "1:wails", credential: "secret" }],
+    };
+
+    const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true, probe));
+    await waitFor(() => expect(FakePeerConnection.configs).toHaveLength(1));
+    expect(FakePeerConnection.configs[0]).toMatchObject({
+      iceTransportPolicy: "relay",
+      iceServers: probe.iceServers,
+    });
+    viewer.unmount();
   });
 
   it("waits for the realtime return channel before requesting a stream", async () => {

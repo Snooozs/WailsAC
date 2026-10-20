@@ -243,6 +243,7 @@ export async function getRealtimeLicenseAccess(
   fullAccess: boolean;
   permissions: Permission[];
   canSeeReason: boolean;
+  platformAdmin: boolean;
 } | null> {
   const securityState = await db.user.findUnique({
     where: { id: user.id },
@@ -293,5 +294,6 @@ export async function getRealtimeLicenseAccess(
     fullAccess,
     permissions,
     canSeeReason: fullAccess || hasPermission(permissions, "MANAGE_ADMINS"),
+    platformAdmin: securityState.isAdmin === true,
   };
 }

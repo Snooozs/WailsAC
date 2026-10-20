@@ -227,6 +227,24 @@ describe("realtime trust boundary", () => {
     )).toBe(true);
   });
 
+  it("delivers security events to platform admins only, never to owners or members", () => {
+    const owner = { fullAccess: true, permissions: [], canSeeReason: true, platformAdmin: false };
+    const admin = { ...owner, platformAdmin: true };
+    const manager = {
+      fullAccess: false,
+      permissions: ["MANAGE_ADMINS" as const],
+      canSeeReason: true,
+      platformAdmin: false,
+    };
+    for (const type of ["security:anti_crack", "security:future"]) {
+      expect(canReceiveRealtimeEvent(owner, type)).toBe(false);
+      expect(canReceiveRealtimeEvent(manager, type)).toBe(false);
+      expect(canReceiveRealtimeEvent({ fullAccess: true, permissions: [], canSeeReason: true }, type)).toBe(false);
+      expect(canReceiveRealtimeEvent(admin, type)).toBe(true);
+    }
+    expect(canReceiveRealtimeEvent(owner, "ban:created")).toBe(true);
+  });
+
   it("observes permission revocation on a fresh access resolution", async () => {
     const user = { id: "member-1", isAdmin: false } as never;
     getRealtimeLicenseAccessMock

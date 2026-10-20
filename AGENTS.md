@@ -235,6 +235,28 @@ Datei liest, die Verträge kennt, deren Bruch lautlos passiert:
   jeher nicht drin; der Client-Auslöser (Befehl `wailsvehiclelock`, trennte jeden, der ihn benutzte) ist
   am 2026-10-09 entfernt, der Server-Handler bleibt ruhend.
 - **Identifier-Limit (64) ist ein Dreiervertrag** → „Identifier-Limit“.
+- **Längen sind Bytes, nicht Zeichen (2026-10-21).** `server.lua` prüft jeden String mit Lua-`#`
+  (UTF-8-Bytes), JS zählt UTF-16-Einheiten. Die Panel-Grenzen stehen in
+  `Panel/packages/types/src/wire-limits.ts` (Helfer in `utf8.ts`) und müssen mit
+  `validateRuntimeSettings`, `validateLegacyDetectionPolicy` und `validateBanSnapshot` übereinstimmen: ein
+  einziger zu langer Wert lässt die Resource den ganzen Snapshot verwerfen (Gate zu, alle Spieler raus).
+  Neue Längenprüfung in `server.lua` heißt: Eintrag in `wire-limits.ts`, Zod-Prüfung in `licenses.ts`,
+  Kürzen beim Serialisieren.
+- **Interne `ingress.js`→`server.lua`-Events tragen die Capability im Namen (2026-10-21).** Sender über
+  `internalEventName(...)`, Handler über `Wails.internalEvent(...)`; ein Handler auf dem nackten Namen
+  (`wails:push:*`, `wails:internal:*`, `wails:transport:v2:*`) wäre für jede Server-Resource
+  mitlesbar und bekommt dort nie etwas. Neuer Push-Typ: in `ALLOWED_DOWNSTREAM_PUSH_TYPES` **und** als Handler
+  (`scripts/test-internal-event-hardening.mjs` gleicht beide ab). Auch `onResourceStop` für Wails läuft
+  über `Wails.genuineSelfStop` (ein von einer fremden Resource ausgelöstes Stop-Event bei laufendem Wails
+  wird ignoriert). **Livetest offen:** meldet FXServer in `onResourceStop` für ein per Skript ausgelöstes
+  `stop Wails` schon `stopping`? Sonst bleiben dabei Spieler verbunden.
+- **Owner-only-Einstellungen im Panel (2026-10-21).** Webhooks, `ShowIpAddress`, `EnableDiscordLogs`,
+  `Log*ToDiscord`, `BypassGroups`, `IgnoredScripts`, `ClientLoaderBlacklist` und in der Policy `IgnoredEvents`/
+  `IgnoredExecutionPatterns` ändert nur Owner oder Plattform-Admin (`OWNER_ONLY_*` in `@wails/types`); andere
+  Mitglieder sehen Webhooks maskiert. Anti-Crack-Gründe sieht nur Staff. **Bewusst offen (kein Code):**
+  2FA greift beim Discord-Login nicht (better-auth prüft sie nur bei E-Mail/Username/Telefon), die
+  Herkunft in `ObserveInstalledAction` (`unmanaged`) kommt vom Aufrufer, und `wails:init` trägt das
+  Sitzungsgeheimnis als normales Net-Event; alle drei brauchen Entwurf und Livetest, keine Blindänderung.
 - **Detection-Key-Zahl ist ein Vertrag mit der ausgerollten Flotte** → „Detection-Key-Grenze“.
 - **Bypass läuft über Panel-`BypassGroups`, nicht über eine ACE** → Bypass-Abschnitt.
 - **`client.lua`: 200-Locals-Grenze, private Referenzen früh capturen, keine Introspektion

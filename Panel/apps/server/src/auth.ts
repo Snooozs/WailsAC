@@ -49,6 +49,28 @@ export function stripPrivilegedAuthUserUpdate<T extends Record<string, unknown>>
   return safe;
 }
 
+/** The username is the Discord handle and the dashboard's member search matches on it, so only the
+ * Discord sign-in may write it. It cannot be `input: false` on the field: Better Auth then drops
+ * `username` from the provider profile too (parseAdditionalUserInputFromProviderProfile), a new
+ * Discord user fails with "username is required" and existing users stop being refreshed.
+ * The self-service route is closed instead. */
+export function isSelfServiceUsernameWrite(path: string | undefined, body: unknown): boolean {
+  return path === "/update-user"
+    && typeof body === "object"
+    && body !== null
+    && Object.prototype.hasOwnProperty.call(body, "username");
+}
+
+export function stripSelfServiceUsername<T extends Record<string, unknown>>(
+  path: string | undefined,
+  data: T,
+): T {
+  if (path !== "/update-user") return data;
+  const safe = { ...data };
+  delete safe.username;
+  return safe;
+}
+
 export function discordUsername(profile: { username?: string | null }): string {
   const username = profile.username?.trim().toLowerCase();
   if (!username) throw new Error("discord_username_missing");
@@ -91,6 +113,14 @@ export const auth = betterAuth({
     },
   },
   hooks: {
+    before: createAuthMiddleware(async (ctx) => {
+      if (isSelfServiceUsernameWrite(ctx.path, ctx.body)) {
+        throw new APIError("BAD_REQUEST", {
+          code: "FIELD_NOT_ALLOWED",
+          message: "username is not allowed to be set",
+        });
+      }
+    }),
     after: createAuthMiddleware(async (ctx) => {
       if (ctx.path !== "/get-session" && ctx.path !== "/list-sessions") return;
       const returned = await returnedJson(ctx.context.returned);
@@ -125,8 +155,8 @@ export const auth = betterAuth({
   databaseHooks: {
     user: {
       update: {
-        async before(user) {
-          return { data: stripPrivilegedAuthUserUpdate(user) };
+        async before(user, context) {
+          return { data: stripSelfServiceUsername(context?.path, stripPrivilegedAuthUserUpdate(user)) };
         },
       },
     },

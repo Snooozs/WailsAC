@@ -157,6 +157,7 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
               <div>
                 <p className="font-medium">{lookupUser.displayName}</p>
                 <p className="text-xs text-muted-foreground">@{lookupUser.username}</p>
+                <p className="font-mono text-xs text-muted-foreground">Discord ID {lookupUser.id}</p>
               </div>
             </div>
           )}

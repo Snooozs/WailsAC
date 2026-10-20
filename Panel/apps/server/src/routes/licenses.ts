@@ -1,14 +1,22 @@
-import { Router } from "express";
+import { Router, type Request } from "express";
 import { z } from "zod";
 import { canonicalizeIpAddress } from "@wails/crypto";
 import { db, Prisma } from "@wails/database";
 import {
+  BAN_SNAPSHOT_WIRE_LIMITS,
   DEFAULT_LICENSE_CONFIGURATION,
+  fitsUtf8Bytes,
   isLegacyDetectionPolicy,
+  legacyDetectionPolicyByteViolations,
   legacyDetectionPolicyCompatibilityErrors,
   latestWailsVersion,
   BYPASS_GROUP_LIMITS,
+  LICENSE_WEBHOOK_SETTING_KEYS,
+  OWNER_ONLY_LEGACY_POLICY_KEYS,
+  OWNER_ONLY_LICENSE_SETTING_KEYS,
   RUNTIME_LICENSE_SETTINGS_DEFAULTS,
+  RUNTIME_SETTING_WIRE_LIMITS,
+  WEBHOOK_MASKED_VALUE,
   type LicenseConfiguration,
   type LicenseSettings,
   type LegacyDetectionPolicy,
@@ -62,7 +70,8 @@ licensesRouter.get("/licenses", async (req, res) => {
       : baseWhere,
     orderBy: { createdAt: "desc" },
   });
-  res.json(licenses.map((license) => serializeLicense(license)));
+  const includeAntiCrackReason = req.user!.isAdmin === true;
+  res.json(licenses.map((license) => serializeLicense(license, { includeAntiCrackReason })));
 });
 
 licensesRouter.get("/licenses/server-info", async (req, res) => {
@@ -78,8 +87,9 @@ licensesRouter.get("/licenses/:id", async (req, res) => {
   const license = await getOwnedLicense(req.params.id, req.user!);
   if (!license) return res.status(404).json({ error: "not_found" });
   res.json({
-    ...serializeLicense(license),
+    ...serializeLicense(license, { includeAntiCrackReason: req.user!.isAdmin === true }),
     viewerIsPlatformAdmin: req.user!.isAdmin === true,
+    viewerIsOwner: license.ownerId === req.user!.id,
   });
 });
 
@@ -181,6 +191,23 @@ function isDiscordInviteUrl(value: string): boolean {
   }
 }
 
+/** The resource counts UTF-8 bytes and discards a whole snapshot over one overlong string, so a
+ * value that is short in characters but long in bytes is refused here, where it can be fixed. */
+const BYTE_LIMIT_ISSUE = "exceeds_utf8_byte_limit";
+
+/** `flatten()` keys a nested issue by its first path segment only, which on the policy route is
+ * just `settings`; `issues` carries the full path of the field that was refused. */
+function invalidBodyResponse(error: z.ZodError) {
+  return {
+    error: "invalid_body",
+    details: error.flatten(),
+    issues: error.issues.slice(0, 16).map((issue) => ({
+      path: issue.path.map(String).join("."),
+      message: issue.message,
+    })),
+  };
+}
+
 const settingsSchema = z.object({
   serverName: z.string().min(1).max(64).optional(),
   serverIp: z
@@ -195,6 +222,7 @@ const settingsSchema = z.object({
   appealDiscordUrl: z
     .string()
     .trim()
+    .refine((v) => fitsUtf8Bytes(v, BAN_SNAPSHOT_WIRE_LIMITS.appealUrlBytes), { message: BYTE_LIMIT_ISSUE })
     .refine((v) => v === "" || isDiscordInviteUrl(v), { message: "invalid_discord_url" })
     .optional(),
   gameplayProofEnabled: z.boolean().optional(),
@@ -317,7 +345,7 @@ licensesRouter.patch("/licenses/:id", async (req, res) => {
       const delivered = await publishCommittedPolicySnapshot(updated);
       if (!delivered) res.setHeader("x-wails-policy-delivery", "deferred");
     }
-    res.json(serializeLicense(updated));
+    res.json(serializeLicense(updated, { includeAntiCrackReason: req.user!.isAdmin === true }));
   } catch (err) {
     if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
       return res.status(409).json({ error: "ip_already_in_use" });
@@ -336,21 +364,17 @@ licensesRouter.get("/licenses/:id/configuration", async (req, res) => {
  * validator discards the entire policy snapshot on anything it will not accept, so a group this
  * API stores but the resource rejects would cost a server its whole policy rather than one
  * group. Strict, for the same reason - an unknown field would travel all the way to the wire. */
+const bypassEntrySchema = z.string().min(1).max(BYPASS_GROUP_LIMITS.entryLength);
+
 const bypassGroupSchema = z
   .object({
     // Panel-only, and optional so an entry written before this field still saves.
     kind: z.enum(["player", "group"]).optional(),
     name: z.string().min(1).max(BYPASS_GROUP_LIMITS.nameLength),
     enabled: z.boolean(),
-    identifiers: z
-      .array(z.string().min(1).max(BYPASS_GROUP_LIMITS.entryLength))
-      .max(BYPASS_GROUP_LIMITS.identifiersPerGroup),
-    aceObjects: z
-      .array(z.string().min(1).max(BYPASS_GROUP_LIMITS.entryLength))
-      .max(BYPASS_GROUP_LIMITS.aceObjectsPerGroup),
-    detections: z
-      .array(z.string().min(1).max(BYPASS_GROUP_LIMITS.entryLength))
-      .max(BYPASS_GROUP_LIMITS.detectionsPerGroup),
+    identifiers: z.array(bypassEntrySchema).max(BYPASS_GROUP_LIMITS.identifiersPerGroup),
+    aceObjects: z.array(bypassEntrySchema).max(BYPASS_GROUP_LIMITS.aceObjectsPerGroup),
+    detections: z.array(bypassEntrySchema).max(BYPASS_GROUP_LIMITS.detectionsPerGroup),
     allDetections: z.boolean(),
   })
   .strict();
@@ -360,7 +384,7 @@ const settingValueSchema = z.union([
   z.number().finite(),
   z.string().max(2048),
   z.array(z.string().max(256)).max(256),
-  z.custom((value) => isLegacyDetectionPolicy(value), "invalid_legacy_detection_policy"),
+  z.custom((value) => isLegacyDetectionPolicy(value, { wireBytes: false }), "invalid_legacy_detection_policy"),
   z.array(bypassGroupSchema).max(BYPASS_GROUP_LIMITS.groups),
   z.null(),
 ]);
@@ -415,6 +439,43 @@ const settingsRecordSchema = z
         });
       }
     }
+    const tooLong = (path: Array<string | number>) =>
+      ctx.addIssue({ code: "custom", path, message: BYTE_LIMIT_ISSUE });
+    const { banMessageBytes, commandPrefixBytes, scriptEntryBytes } = RUNTIME_SETTING_WIRE_LIMITS;
+    if (typeof settings.BanMessage === "string" && !fitsUtf8Bytes(settings.BanMessage.trim(), banMessageBytes)) {
+      tooLong(["BanMessage"]);
+    }
+    if (typeof settings.CommandPrefix === "string"
+      && !fitsUtf8Bytes(settings.CommandPrefix.trim(), commandPrefixBytes)) {
+      tooLong(["CommandPrefix"]);
+    }
+    for (const key of ["IgnoredScripts", "ClientLoaderBlacklist"]) {
+      const entries = settings[key];
+      if (Array.isArray(entries)
+        && entries.some((entry) => typeof entry === "string" && !fitsUtf8Bytes(entry.trim(), scriptEntryBytes))) {
+        tooLong([key]);
+      }
+    }
+    if (Array.isArray(settings.BypassGroups)) {
+      settings.BypassGroups.forEach((group, index) => {
+        if (!group || typeof group !== "object") return;
+        const entry = group as Record<string, unknown>;
+        if (typeof entry.name === "string" && !fitsUtf8Bytes(entry.name, BYPASS_GROUP_LIMITS.nameLength)) {
+          tooLong(["BypassGroups", index, "name"]);
+        }
+        for (const listName of ["identifiers", "aceObjects", "detections"]) {
+          const list = entry[listName];
+          if (Array.isArray(list)
+            && list.some((item) => typeof item === "string"
+              && !fitsUtf8Bytes(item, BYPASS_GROUP_LIMITS.entryLength))) {
+            tooLong(["BypassGroups", index, listName]);
+          }
+        }
+      });
+    }
+    for (const key of legacyDetectionPolicyByteViolations(settings.LegacyDetectionPolicy)) {
+      tooLong(["LegacyDetectionPolicy", key]);
+    }
   });
 
 const settingsSchemaV2 = z.preprocess(
@@ -429,11 +490,36 @@ const settingsSchemaV2 = z.preprocess(
  * reasons, which every customer owner holds for their own license. */
 const ADMIN_ONLY_SETTING_KEYS = ["DevMode", "AutoUpdate"] as const;
 
-/** Lists that decide which players, scripts or clientloader targets a detection leaves alone.
- * A delegated CONFIGURATION member must not be able to exempt themselves from detections, so only
- * the license owner and platform admins may change them. Detection toggles stay editable by every
- * member with CONFIGURATION. */
-const OWNER_ONLY_SETTING_KEYS = ["BypassGroups", "IgnoredScripts", "ClientLoaderBlacklist"] as const;
+/** OWNER_ONLY_LICENSE_SETTING_KEYS and OWNER_ONLY_LEGACY_POLICY_KEYS (@wails/types) decide what a
+ * delegated CONFIGURATION member cannot exempt themselves from or redirect. Detection toggles stay
+ * editable by every member with CONFIGURATION. */
+function callerManagesOwnerSettings(
+  user: NonNullable<Request["user"]>,
+  license: { ownerId: string },
+): boolean {
+  return user.isAdmin === true || license.ownerId === user.id;
+}
+
+/** A caller without owner rights is shown only whether a webhook is set, never the URL. The
+ * dashboard may send that placeholder straight back, so it is also dropped from their writes. */
+function settingsForViewer(settings: LicenseSettings, canManageOwnerSettings: boolean): LicenseSettings {
+  if (canManageOwnerSettings) return settings;
+  const redacted = { ...settings };
+  for (const key of LICENSE_WEBHOOK_SETTING_KEYS) {
+    const value = settings[key];
+    redacted[key] = typeof value === "string" && value !== "" ? WEBHOOK_MASKED_VALUE : "";
+  }
+  return redacted;
+}
+
+function withoutWebhookValues(settings: unknown, canManageOwnerSettings: boolean): unknown {
+  if (canManageOwnerSettings || !settings || typeof settings !== "object" || Array.isArray(settings)) {
+    return settings;
+  }
+  const copy = { ...(settings as Record<string, unknown>) };
+  for (const key of LICENSE_WEBHOOK_SETTING_KEYS) delete copy[key];
+  return copy;
+}
 
 /** A non-admin may submit the whole settings object (the dashboard sends it wholesale), so the
  * restricted keys are restored from the stored row rather than rejected. Rejecting would make an
@@ -453,11 +539,18 @@ function preserveAdminOnlySettings(
   }
   if (!callerIsLicenseOwner) {
     const writable = preserved as Record<string, unknown>;
-    for (const key of OWNER_ONLY_SETTING_KEYS) {
+    for (const key of OWNER_ONLY_LICENSE_SETTING_KEYS) {
       // Keys without a stored value stay absent instead of being written as `undefined`.
       const storedValue = (stored as Record<string, unknown>)[key];
       if (storedValue === undefined) delete writable[key];
       else writable[key] = storedValue;
+    }
+    const incomingPolicy = incoming.LegacyDetectionPolicy as LegacyDetectionPolicy | undefined;
+    const storedPolicy = stored.LegacyDetectionPolicy as LegacyDetectionPolicy | undefined;
+    if (incomingPolicy && storedPolicy) {
+      const policy = { ...incomingPolicy };
+      for (const key of OWNER_ONLY_LEGACY_POLICY_KEYS) policy[key] = [...storedPolicy[key]];
+      preserved.LegacyDetectionPolicy = policy;
     }
   }
   return preserved;
@@ -466,14 +559,18 @@ function preserveAdminOnlySettings(
 licensesRouter.get("/licenses/:id/settings", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
-  res.json(withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings));
+  res.json(settingsForViewer(
+    withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings),
+    callerManagesOwnerSettings(req.user!, license),
+  ));
 });
 
 licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
-  const parsed = settingsSchemaV2.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
+  const canManageOwnerSettings = callerManagesOwnerSettings(req.user!, license);
+  const parsed = settingsSchemaV2.safeParse(withoutWebhookValues(req.body, canManageOwnerSettings));
+  if (!parsed.success) return res.status(400).json(invalidBodyResponse(parsed.error));
   const settings = preserveAdminOnlySettings(
     withLicenseSettingsDefaults(parsed.data as LicenseSettings),
     withLicenseSettingsDefaults((license.settings ?? {}) as LicenseSettings),
@@ -501,7 +598,10 @@ licensesRouter.patch("/licenses/:id/settings", async (req, res) => {
   invalidateLicenseWebhookCache(license.id);
   const delivered = await publishCommittedPolicySnapshot(updated);
   if (!delivered) res.setHeader("x-wails-policy-delivery", "deferred");
-  res.json(withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings));
+  res.json(settingsForViewer(
+    withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings),
+    canManageOwnerSettings,
+  ));
 });
 
 const configurationKeys = new Set(Object.keys(DEFAULT_LICENSE_CONFIGURATION));
@@ -522,9 +622,13 @@ licensesRouter.patch("/licenses/:id/policy", async (req, res) => {
   const license = await getLicenseForPermission(req.params.id, req.user!, "CONFIGURATION");
   if (!license) return res.status(404).json({ error: "not_found" });
 
-  const parsed = policyUpdateSchema.safeParse(req.body);
+  const canManageOwnerSettings = callerManagesOwnerSettings(req.user!, license);
+  const body = req.body && typeof req.body === "object" && !Array.isArray(req.body)
+    ? { ...req.body, settings: withoutWebhookValues(req.body.settings, canManageOwnerSettings) }
+    : req.body;
+  const parsed = policyUpdateSchema.safeParse(body);
   if (!parsed.success) {
-    return res.status(400).json({ error: "invalid_body", details: parsed.error.flatten() });
+    return res.status(400).json(invalidBodyResponse(parsed.error));
   }
 
   const configuration = withLicenseConfigurationDefaults(parsed.data.configuration);
@@ -555,7 +659,10 @@ licensesRouter.patch("/licenses/:id/policy", async (req, res) => {
   if (!delivered) res.setHeader("x-wails-policy-delivery", "deferred");
   res.json({
     configuration: withLicenseConfigurationDefaults(updated.configuration as LicenseConfiguration),
-    settings: withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings),
+    settings: settingsForViewer(
+      withLicenseSettingsDefaults((updated.settings ?? {}) as LicenseSettings),
+      canManageOwnerSettings,
+    ),
   });
 });
 

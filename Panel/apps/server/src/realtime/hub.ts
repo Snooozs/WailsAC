@@ -97,6 +97,7 @@ type RealtimeClientState = {
   fullAccess: boolean;
   permissions: Permission[];
   canSeeReason: boolean;
+  platformAdmin: boolean;
   lastValidatedAt: number;
   validationPromise: Promise<boolean> | null;
   validationTimer: NodeJS.Timeout;
@@ -424,9 +425,13 @@ export function resolveRealtimeViewerAccess(
 }
 
 export function canReceiveRealtimeEvent(
-  access: Pick<RealtimeClientState, "fullAccess" | "permissions" | "canSeeReason">,
+  access: Pick<RealtimeClientState, "fullAccess" | "permissions" | "canSeeReason"> & {
+    platformAdmin?: boolean;
+  },
   eventType: string
 ): boolean {
+  // Anti-crack detail is about the customer's own installation: staff only, owner included or not.
+  if (eventType.startsWith("security:")) return access.platformAdmin === true;
   if (access.fullAccess) return true;
   if (eventType.startsWith("ban:")) {
     return hasPermission(access.permissions, "MANAGE_BANS");
@@ -442,7 +447,7 @@ export function canReceiveRealtimeEvent(
   ) {
     return hasPermission(access.permissions, "PLAYERS_LOOKUP");
   }
-  if (eventType === "player:nativeWatch" || eventType.startsWith("security:")) {
+  if (eventType === "player:nativeWatch") {
     return access.canSeeReason;
   }
   if (eventType.startsWith("server:")) {
@@ -475,6 +480,7 @@ async function revalidateRealtimeClient(
       state.fullAccess = access.fullAccess;
       state.permissions = [...access.permissions];
       state.canSeeReason = access.canSeeReason;
+      state.platformAdmin = access.platformAdmin;
       state.lastValidatedAt = Date.now();
       return true;
     } catch (error) {
@@ -621,6 +627,7 @@ export function attachRealtimeHub(server: Server) {
           fullAccess: access.fullAccess,
           permissions: [...access.permissions],
           canSeeReason: access.canSeeReason,
+          platformAdmin: access.platformAdmin,
           lastValidatedAt: Date.now(),
           validationPromise: null,
           validationTimer,

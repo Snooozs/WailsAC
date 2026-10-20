@@ -10,17 +10,15 @@ type PreauthorizedStream = {
   iceServers: RTCIceServer[];
 };
 
-// Same server list as Wails/web/ui.js's answerer side — kept in sync deliberately.
-const STUN_SERVERS: RTCIceServer[] = [
-  {
-    urls: [
-      "stun:stun1.l.google.com:19302",
-      "stun:stun2.l.google.com:19302",
-      "stun:stun.cloudflare.com:3478",
-      "stun:openrelay.metered.ca:80",
-    ],
-  },
-];
+/** The viewer is the dashboard owner's browser. Gathering host or server-reflexive candidates would
+ * put the viewer's own addresses into the signalling and send third-party STUN servers a request
+ * for every stream, so the only path is the relay the Panel hands out per stream. */
+export const VIEWER_PEER_CONNECTION_CONFIG = {
+  iceTransportPolicy: "relay",
+  iceCandidatePoolSize: 10,
+  bundlePolicy: "max-bundle",
+  rtcpMuxPolicy: "require",
+} as const satisfies RTCConfiguration;
 
 const WEBRTC_DISCONNECT_GRACE_MS = 8_000;
 const WEBRTC_CONNECT_TIMEOUT_MS = 12_000;
@@ -285,11 +283,8 @@ export function useStreamViewer(
         }, WEBRTC_CONNECT_TIMEOUT_MS);
 
         const pc = new RTCPeerConnection({
-          iceServers: [...STUN_SERVERS, ...iceServers],
-          iceTransportPolicy: "all",
-          iceCandidatePoolSize: 10,
-          bundlePolicy: "max-bundle",
-          rtcpMuxPolicy: "require",
+          ...VIEWER_PEER_CONNECTION_CONFIG,
+          iceServers,
         });
         pcRef.current = pc;
 

@@ -32,6 +32,10 @@ export type License = {
    * undefined, so treat a missing value as "not an admin". It gates the staff-only settings in the
    * dashboard - the server enforces the same rule independently on write. */
   viewerIsPlatformAdmin?: boolean;
+  /** Whether the requesting user owns this license. Same single-license endpoint only. The owner
+   * (and platform staff) manage Discord webhooks, bypass groups and event ignore lists; the server
+   * enforces that on write, this only decides what the dashboard offers. */
+  viewerIsOwner?: boolean;
 };
 
 export type RedemptionKey = {
@@ -452,10 +456,14 @@ export type ServerMetricPoint = {
 
 export * from "./legacy-detection-policy.ts";
 export * from "./lua-obfuscation.ts";
+export * from "./utf8.ts";
+export * from "./wire-limits.ts";
 import {
   toLegacyDetectionPolicy,
   type LegacyDetectionPolicy,
 } from "./legacy-detection-policy.ts";
+import { fitsUtf8Bytes, truncateUtf8Bytes } from "./utf8.ts";
+import { RUNTIME_SETTING_WIRE_LIMITS } from "./wire-limits.ts";
 
 /** Detection toggles for one server, keyed by detection name (e.g. "Teleport", "NoClip"). */
 export type LicenseConfiguration = Record<string, boolean>;
@@ -841,6 +849,49 @@ export type LicenseSettingValue =
   | boolean | number | string | string[] | LegacyDetectionPolicy | BypassGroup[] | null;
 export type LicenseSettings = Record<string, LicenseSettingValue>;
 
+/** Settings that hold a customer Discord webhook URL. */
+export const LICENSE_WEBHOOK_SETTING_KEYS = [
+  "MainWebhook",
+  "EntitiesWebhook",
+  "ExplosionsWebhook",
+  "WeaponsWebhook",
+  "UnbansWebhook",
+  "ConnectionsWebhook",
+  "CommunityLogsWebhook",
+] as const;
+
+/** What a dashboard viewer without owner rights is shown in place of a stored webhook URL. */
+export const WEBHOOK_MASKED_VALUE = "********";
+
+/** Settings only the license owner and platform staff may read in full or change: the lists that
+ * exempt players, scripts and events from detections, and everything that decides where a server's
+ * logs and player data go. A delegated CONFIGURATION member sees and writes none of them. */
+export const OWNER_ONLY_LICENSE_SETTING_KEYS = [
+  "BypassGroups",
+  "IgnoredScripts",
+  "ClientLoaderBlacklist",
+  ...LICENSE_WEBHOOK_SETTING_KEYS,
+  "ShowIpAddress",
+  "EnableDiscordLogs",
+  "LogUnbansToDiscord",
+  "LogConnectionsToDiscord",
+] as const;
+
+/** Owner-only entries inside the LegacyDetectionPolicy object. */
+export const OWNER_ONLY_LEGACY_POLICY_KEYS = ["IgnoredEvents", "IgnoredExecutionPatterns"] as const;
+
+/** `License.banReason` written by the anti-crack paths (ingress-api `blacklistLicense`, which wraps
+ * every reason, among them "ingress protocol violation: ..."). The customer is the subject of
+ * such a report, so only staff may read why. */
+export const ANTI_CRACK_BAN_REASON_PREFIXES = ["anti-crack:", "ingress protocol violation"] as const;
+export const LICENSE_SUSPENDED_PUBLIC_REASON = "License suspended. Contact support.";
+
+export function isAntiCrackBanReason(reason: string | null | undefined): boolean {
+  if (typeof reason !== "string") return false;
+  const normalized = reason.trimStart().toLowerCase();
+  return ANTI_CRACK_BAN_REASON_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+}
+
 /** Validated, non-secret settings that the FXServer resource is allowed to receive. Webhook URLs
  * and Panel-only delivery flags deliberately stay out of this contract. Detection toggles remain
  * in `LicenseConfiguration`; this object only carries infrastructure and connection policy. */
@@ -884,7 +935,8 @@ export type BypassGroup = {
 
 /** Bounds for one license's bypass configuration. Generous enough for real staff lists, small
  * enough that a malformed or hostile settings blob cannot turn the policy snapshot into a
- * denial-of-service against the resource that has to parse it every heartbeat. */
+ * denial-of-service against the resource that has to parse it every heartbeat. `nameLength` and
+ * `entryLength` are UTF-8 bytes, the unit server.lua counts in. */
 export const BYPASS_GROUP_LIMITS = Object.freeze({
   groups: 32,
   identifiersPerGroup: 512,
@@ -1013,8 +1065,8 @@ function toBypassGroups(value: unknown): BypassGroup[] {
     const seen = new Set<string>();
     for (const entry of input) {
       if (typeof entry !== "string") continue;
-      const bounded = entry.trim().slice(0, BYPASS_GROUP_LIMITS.entryLength);
-      if (bounded) seen.add(bounded);
+      const bounded = entry.trim();
+      if (bounded && fitsUtf8Bytes(bounded, BYPASS_GROUP_LIMITS.entryLength)) seen.add(bounded);
       if (seen.size >= max) break;
     }
     return [...seen];
@@ -1025,7 +1077,7 @@ function toBypassGroups(value: unknown): BypassGroup[] {
     const group = entry as Record<string, unknown>;
     groups.push({
       name: typeof group.name === "string"
-        ? group.name.trim().slice(0, BYPASS_GROUP_LIMITS.nameLength) || "Unnamed group"
+        ? truncateUtf8Bytes(group.name.trim(), BYPASS_GROUP_LIMITS.nameLength).trim() || "Unnamed group"
         : "Unnamed group",
       enabled: group.enabled === true,
       identifiers: strings(group.identifiers, BYPASS_GROUP_LIMITS.identifiersPerGroup),
@@ -1106,17 +1158,19 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
     }
     if (typeof defaultValue === "string") {
       if (typeof value !== "string") continue;
-      const maxLength = key === "BanMessage" ? 512 : 16;
-      const bounded = value.trim().slice(0, maxLength);
+      const maxBytes = key === "BanMessage"
+        ? RUNTIME_SETTING_WIRE_LIMITS.banMessageBytes
+        : RUNTIME_SETTING_WIRE_LIMITS.commandPrefixBytes;
+      const bounded = truncateUtf8Bytes(value.trim(), maxBytes).trim();
       if (bounded) result[key] = bounded;
       continue;
     }
     if (Array.isArray(defaultValue) && Array.isArray(value)) {
       result[key] = value
         .filter((entry): entry is string => typeof entry === "string")
-        .map((entry) => entry.trim().slice(0, 128))
-        .filter(Boolean)
-        .slice(0, 256);
+        .map((entry) => entry.trim())
+        .filter((entry) => entry && fitsUtf8Bytes(entry, RUNTIME_SETTING_WIRE_LIMITS.scriptEntryBytes))
+        .slice(0, RUNTIME_SETTING_WIRE_LIMITS.scriptEntries);
     }
   }
 
@@ -1199,9 +1253,12 @@ export function toLicensePolicySnapshot(license: {
     delete (legacyDetectionPolicy as Partial<LegacyDetectionPolicy>).VehicleSpeedToleranceKmh;
   }
 
+  // The resource rejects a snapshot whose list-dependent toggle is on with an empty list.
+  const repaired = disableLegacyDetectionsWithEmptyLists(configuration, legacyDetectionPolicy);
+
   return {
     policyRevision: license.policyRevision,
-    configuration,
+    configuration: repaired.configuration as LicenseConfiguration,
     runtimeSettings,
     gameplayProofEnabled: license.gameplayProofEnabled,
     legacyDetectionPolicy,
