@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, it, vi } from "vitest";
-import { parseUserInput } from "better-auth/db";
+import { parseAdditionalUserInputFromProviderProfile, parseUserInput } from "better-auth/db";
 import { hashPassword, hashSecret } from "@wails/crypto";
 
 vi.hoisted(() => {
@@ -10,9 +10,11 @@ vi.hoisted(() => {
 import {
   auth,
   discordUsername,
+  isSelfServiceUsernameWrite,
   privilegedUserAdditionalFields,
   redactBrowserSession,
   stripPrivilegedAuthUserUpdate,
+  stripSelfServiceUsername,
 } from "./auth.js";
 
 afterAll(() => vi.unstubAllEnvs());
@@ -86,6 +88,80 @@ describe("Better Auth privileged user fields", () => {
 
   it("keeps Better Auth rate limiting enabled independent of NODE_ENV", () => {
     expect(auth.options.rateLimit?.enabled).toBe(true);
+  });
+});
+
+describe("Discord handle (username) is written by the Discord sign-in only", () => {
+  const updateUser = (body: Record<string, unknown>) =>
+    auth.handler(new Request("http://localhost/api/auth/update-user", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    }));
+
+  it("refuses /update-user with a username before it reaches the session or the database", async () => {
+    const response = await updateUser({ username: "someone-elses-handle" });
+    expect(response.status).toBe(400);
+    await expect(response.json()).resolves.toMatchObject({
+      code: "FIELD_NOT_ALLOWED",
+      message: "username is not allowed to be set",
+    });
+  });
+
+  it("refuses it when the username rides along with a name change", async () => {
+    const response = await updateUser({ name: "New Name", username: "someone-elses-handle" });
+    expect(response.status).toBe(400);
+  });
+
+  it("does not touch other /update-user requests", async () => {
+    const response = await updateUser({ name: "New Name" });
+    expect(response.status).toBe(401);
+  });
+
+  it("recognises only a username write on the self-service route", () => {
+    expect(isSelfServiceUsernameWrite("/update-user", { username: "x" })).toBe(true);
+    expect(isSelfServiceUsernameWrite("/update-user", { username: undefined })).toBe(true);
+    expect(isSelfServiceUsernameWrite("/update-user", { name: "x" })).toBe(false);
+    expect(isSelfServiceUsernameWrite("/update-user", null)).toBe(false);
+    expect(isSelfServiceUsernameWrite("/callback/:id", { username: "x" })).toBe(false);
+    expect(isSelfServiceUsernameWrite(undefined, { username: "x" })).toBe(false);
+  });
+
+  it("drops the username again at the database hook for the self-service route only", async () => {
+    expect(stripSelfServiceUsername("/update-user", { username: "x", name: "n" })).toEqual({ name: "n" });
+    expect(stripSelfServiceUsername("/callback/:id", { username: "x", name: "n" }))
+      .toEqual({ username: "x", name: "n" });
+    expect(stripSelfServiceUsername(undefined, { username: "x" })).toEqual({ username: "x" });
+
+    const hook = auth.options.databaseHooks?.user?.update?.before;
+    expect(hook).toBeTypeOf("function");
+    await expect(hook!({ username: "x", name: "n", isAdmin: true } as never, { path: "/update-user" } as never))
+      .resolves.toEqual({ data: { name: "n" } });
+    await expect(hook!({ username: "x", name: "n" } as never, { path: "/callback/:id" } as never))
+      .resolves.toEqual({ data: { username: "x", name: "n" } });
+    await expect(hook!({ username: "x" } as never, null as never))
+      .resolves.toEqual({ data: { username: "x" } });
+  });
+
+  it("still takes the username from the Discord profile when a user is created and on every login", () => {
+    const profile = { username: "snoozs_", name: "ignored by the additional-field parser" };
+    expect(parseAdditionalUserInputFromProviderProfile(auth.options, profile, "create"))
+      .toMatchObject({ username: "snoozs_" });
+    expect(parseAdditionalUserInputFromProviderProfile(auth.options, profile, "update"))
+      .toMatchObject({ username: "snoozs_" });
+    expect(() => parseAdditionalUserInputFromProviderProfile(auth.options, {}, "create"))
+      .toThrow(/username is required/);
+  });
+
+  it("documents why the field itself stays writable input: `input: false` blocks the Discord path too", () => {
+    const locked = {
+      ...auth.options,
+      user: { additionalFields: { username: { type: "string", required: true, input: false } } },
+    };
+    expect(() => parseAdditionalUserInputFromProviderProfile(locked as never, { username: "snoozs_" }, "create"))
+      .toThrow(/username is required/);
+    expect(parseAdditionalUserInputFromProviderProfile(locked as never, { username: "snoozs_" }, "update"))
+      .not.toHaveProperty("username");
   });
 });
 

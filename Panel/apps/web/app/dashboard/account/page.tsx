@@ -215,21 +215,8 @@ function DisableTwoFactorDialog() {
 
 export default function AccountPage() {
   const { data: session } = useSession();
-  const [usernameOverride, setUsernameOverride] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
   const [newBackupCodes, setNewBackupCodes] = useState<string[] | null>(null);
-  const username = usernameOverride ?? session?.user?.username ?? "";
-
-  const handleSaveProfile = async () => {
-    setSaving(true);
-    const { error } = await authClient.updateUser({ username });
-    setSaving(false);
-    if (error) {
-      toast.error(error.message ?? "Saving failed");
-      return;
-    }
-    toast.success("Profile saved");
-  };
+  const username = session?.user?.username ?? "";
 
   return (
     <div className="flex-1 space-y-6 p-4 md:p-6">
@@ -239,20 +226,17 @@ export default function AccountPage() {
         <Card>
           <CardHeader>
             <CardTitle>Profile</CardTitle>
-            <CardDescription>Your basic account details</CardDescription>
+            <CardDescription>Taken from your Discord account on every login</CardDescription>
           </CardHeader>
           <CardContent className="space-y-4">
             <div className="space-y-2">
               <Label>Username</Label>
-              <Input value={username} onChange={(e) => setUsernameOverride(e.target.value)} className="rounded-none" />
+              <Input value={username} readOnly className="rounded-none" />
             </div>
             <div className="space-y-2">
               <Label>E-Mail</Label>
               <Input value={session?.user?.email ?? ""} disabled className="rounded-none" />
             </div>
-            <Button className="rounded-none" disabled={saving || !username.trim()} onClick={handleSaveProfile}>
-              Save
-            </Button>
           </CardContent>
         </Card>
 
