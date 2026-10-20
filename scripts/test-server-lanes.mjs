@@ -1192,7 +1192,19 @@ local function provenance()
     return grants.entity == true or WailsSessionSecurityPrivate.consumeInstalledEntityIntent(1, 3, objectModel)
 end
 -- The handler asks for provenance exactly once per object, before the helper judges.
-local function judgeObject() return serverLaneState.judgeUnattributedObject(700, 1, objectModel, provenance()) end
+local function judgeObject(whitelisted) return serverLaneState.judgeUnattributedObject(700, 1, objectModel, provenance(), whitelisted) end
+
+objectWorld({ pos = vec(3, 4, 0) })
+check('a whitelisted object at the spawner is not judged', judgeObject(true), false)
+check('and is neither cancelled nor banned nor logged', cancelled + #bans + #devLogs, 0)
+objectWorld({ pos = vec(3, 4, 0) })
+intents[objectModel] = true
+judgeObject(true)
+check('a whitelisted object still spends its own intent', intents[objectModel], nil)
+objectWorld({ pos = vec(3, 4, 0) })
+check('a non-whitelisted object is still banned', judgeObject(false) and bans[1] and bans[1].detection, 'SpawnObject')
+objectWorld({ pos = vec(3, 4, 0) })
+check('only an exact true counts as whitelisted', judgeObject('yes') and bans[1] and bans[1].detection, 'SpawnObject')
 
 objectWorld({ pos = vec(3, 4, 0) })
 check('an unattributed object at the spawner is handled', judgeObject(), true)

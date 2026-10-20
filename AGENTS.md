@@ -3007,6 +3007,17 @@ deployed/getestet.
   Kontext (`dist`, `bucket`, `script`, `owner=aktuell/erster`, `attachedTo`, `nearestOther`), damit ein
   Wiederholungsfall allein aus dem Panel diagnostizierbar ist. Restlücke: ein Menü, das das Objekt erst
   weiter als 15 m entfernt erzeugt, wird nicht mehr gebannt. Test: `test-server-lanes.mjs`.
+  **Whitelist-Modelle sind davon und vom `ObjectLimiter` ausgenommen (2026-10-20, Owner-Auftrag nach
+  Regel Nr. 2 mit Doppelbestätigung; nie auf einem FXServer gelaufen).** Ein Prop in `WhiteListedObjects`
+  wurde trotzdem gebannt, weil nur `ObjectBlacklist`/`ObjectWhitelist` die Liste auswerteten: ein
+  Client-Script, das ein Whitelist-Prop ohne Server-Intent erzeugte, traf `SpawnObject`, viele davon den
+  Limiter. Der Eintrag `objectAllowed` im `entityCreating`-Objektzweig gilt jetzt für alle vier. Der
+  Ban-Typ des Falls war nicht bekannt, deshalb sind beide Lanes ausgenommen. Gemeint ist die wirksame
+  Whitelist, also Owner-Liste plus der fest eingebaute `RESOURCE_MODEL_ALLOWLIST_SEED` (Pylonen, Telefone,
+  dpemotes-Props bei laufender Resource). Der Provenance-Intent wird weiterhin verbraucht. Restwert: ein
+  Cheater kann Whitelist-Modelle unbemerkt spawnen; geflutet wird ein Modell nur bis zum
+  Aggregat-Guard (240 Entity-Creations/min → Cancel, kein Ban). Gleiche Lücke besteht für `SpawnVehicle`/
+  `SpawnPed` und `VehicleLimiter`/`PedLimiter` gegenüber ihren Whitelists, dort nicht angefasst.
 - **`AntiVehiclePlateChanger` hat einen Plate-Witness (Stand 2026-10-07, von Claude; Owner-Auftrag nach
   Regel Nr. 2; nie auf einem FXServer gelaufen).** Livefehlban „Occupied vehicle plate changed from … to …“:
   ein Kennzeichenwechsel in einer Client-Resource (Garage, Mechaniker, Fahrzeugshop) erreichte den

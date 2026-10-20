@@ -21259,8 +21259,8 @@ end)
         ))
     end
 
-    function serverLaneState.judgeUnattributedObject(entity, sender, model, attributed)
-        if attributed == true then return false end
+    function serverLaneState.judgeUnattributedObject(entity, sender, model, attributed, whitelisted)
+        if attributed == true or whitelisted == true then return false end
         local nearOk, near = pcall(serverLaneState.entityNearSender, entity, sender, serverLaneState.objectSpawn.banRadius)
         CancelEvent()
         local detailOk, detail = pcall(serverLaneState.describeObjectSpawn, entity, sender)
@@ -21765,7 +21765,7 @@ end)
                 CancelEvent()
                 return ban(sender, 'ObjectWhitelist', 'Object was not present in the legacy whitelist: ' .. tostring(model))
             end
-            if activeFor(sender, 'ObjectLimiter') then
+            if activeFor(sender, 'ObjectLimiter') and not objectAllowed then
                 local exceeded, count = entityRateExceeded(
                     sender,
                     'object',
@@ -21779,7 +21779,7 @@ end)
                 end
             end
             if activeFor(sender, 'SpawnObject')
-                and serverLaneState.judgeUnattributedObject(entity, sender, model, hasEntityProvenance())
+                and serverLaneState.judgeUnattributedObject(entity, sender, model, hasEntityProvenance(), objectAllowed)
             then
                 return
             end

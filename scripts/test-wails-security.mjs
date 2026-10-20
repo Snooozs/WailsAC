@@ -13236,8 +13236,18 @@ const spawnObjectHandler = blockBetween(
 );
 assert.match(
   spawnObjectHandler,
-  /serverLaneState\.judgeUnattributedObject\(entity, sender, model, hasEntityProvenance\(\)\)/,
-  "SpawnObject must judge through the proximity-gated helper",
+  /serverLaneState\.judgeUnattributedObject\(entity, sender, model, hasEntityProvenance\(\), objectAllowed\)/,
+  "SpawnObject must judge through the proximity-gated helper and hand it the whitelist verdict",
+);
+assert.match(
+  entityCreatingHandler,
+  /local objectAllowed = policyHashContains\('WhiteListedObjects', model\)/,
+  "one whitelist lookup feeds the object blacklist, whitelist, limiter and SpawnObject",
+);
+assert.match(
+  entityCreatingHandler,
+  /if activeFor\(sender, 'ObjectLimiter'\) and not objectAllowed then/,
+  "a whitelisted object model must not count toward ObjectLimiter",
 );
 const spawnObjectJudge = blockBetween(
   server,
