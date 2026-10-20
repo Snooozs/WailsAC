@@ -11,7 +11,7 @@ const { dbMock, signMock } = vi.hoisted(() => ({
       update: vi.fn(),
       delete: vi.fn(),
     },
-    versionBundle: { create: vi.fn() },
+    versionBundle: { create: vi.fn(), findUnique: vi.fn() },
   },
   signMock: vi.fn(() => "test-signature"),
 }));
@@ -99,11 +99,14 @@ function seedVersions(rows: Array<ReturnType<typeof published> | { id: string; v
   dbMock.version.findUnique.mockImplementation(async ({ where }: { where: { version: string } }) =>
     rows.find((row) => row.version === where.version) ?? null
   );
-  dbMock.version.findMany.mockImplementation(async (args: { include?: unknown }) => {
+  dbMock.version.findMany.mockImplementation(async (args: { where?: { isActive?: boolean } }) => {
     const withBundle = rows.filter((row) => row.bundle);
-    // latestPublishedRelease asks for active + bundle; publishNextPatch asks for every published row.
-    return args.include ? withBundle.filter((row) => active.includes(row.version)) : withBundle;
+    // latestPublishedRelease filters on isActive; publishNextPatch takes every published row.
+    return args.where?.isActive ? withBundle.filter((row) => active.includes(row.version)) : withBundle;
   });
+  dbMock.versionBundle.findUnique.mockImplementation(async ({ where }: { where: { versionId: string } }) =>
+    rows.find((row) => row.id === where.versionId)?.bundle ?? null
+  );
 }
 
 describe("admin version rollback and delete", () => {
