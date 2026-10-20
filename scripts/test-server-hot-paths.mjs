@@ -486,11 +486,14 @@ const nonExemptibleTypes = [
 ].map((match) => match[1]);
 assert.ok(nonExemptibleTypes.includes("AntiCheatTamper"));
 
+// The Luraph attribute calls in the extracted functions need the same dev shim server.lua opens with.
+const LPH_DEV_SHIM = "LPH_ATTRIBUTES = function() end VM = function() end PRESET = function() end NONE = false FAST = false ";
+
 function run(label, source) {
   const L = lauxlib.luaL_newstate();
   lualib.luaL_openlibs(L);
   try {
-    const loaded = lauxlib.luaL_loadstring(L, to_luastring(source));
+    const loaded = lauxlib.luaL_loadstring(L, to_luastring(LPH_DEV_SHIM + source));
     assert.equal(loaded, lua.LUA_OK, loaded === lua.LUA_OK ? "" : `${label} must compile: ${to_jsstring(lua.lua_tostring(L, -1))}`);
     const ran = lua.lua_pcall(L, 0, 1, 0);
     assert.equal(ran, lua.LUA_OK, ran === lua.LUA_OK ? "" : `${label}: ${to_jsstring(lua.lua_tostring(L, -1))}`);
@@ -1231,4 +1234,32 @@ return tostring(hits)
   assert.match(server, /lists\[listName\] = copied/, "validateRuntimeSettings must keep copying each list");
 }
 
-console.log("Server hot-path shortcuts: PASS (bypass group sets, bypass cache age, telekinesis scan locals, live_state identifier memo, key batch memo)");
+// ---- pin: Luraph classes of the shared server helpers --------------------------------------------
+// bench:server, 32 players, every detection on: these five were 22 % of the virtualised instructions.
+// The time arithmetic holds no secret, so it runs unvirtualised. The bypass chokepoints stay
+// virtualised (PRESET(FAST) only lightens the passes), because a stubbed activeFor/bypassed would
+// silence every gameplay lane at once. None of them may become VM(NONE), and the helper bodies are
+// pinned by the differential tests above.
+{
+  const header = (signature) => {
+    const at = server.indexOf(signature);
+    assert.ok(at >= 0, `missing: ${signature}`);
+    return server.slice(at, server.indexOf("\n", at));
+  };
+  for (const signature of [
+    "function WailsSessionSecurityPrivate.timerDelta(later, earlier)",
+    "function WailsSessionSecurityPrivate.timerElapsed(later, earlier)",
+    "function WailsSessionSecurityPrivate.timerReached(now, deadline)",
+  ]) {
+    assert.match(header(signature), /LPH_ATTRIBUTES\(VM\(NONE\)\)$/, `${signature} must run unvirtualised`);
+  }
+  for (const signature of [
+    "    local function bypassed(src, detectionType, nowHint)",
+    "    local function activeFor(src, detectionType, nowHint)",
+    "function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)",
+  ]) {
+    assert.match(header(signature), /LPH_ATTRIBUTES\(PRESET\(FAST\)\)$/, `${signature} must stay virtualised with the lighter preset`);
+  }
+}
+
+console.log("Server hot-path shortcuts: PASS (bypass group sets, bypass cache age, telekinesis scan locals, live_state identifier memo, key batch memo, Luraph classes)");

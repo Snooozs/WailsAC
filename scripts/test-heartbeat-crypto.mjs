@@ -28,6 +28,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
@@ -1004,7 +1006,7 @@ for (const [label, invalidPlaintext] of [
 const timerSource = extract(server, "function WailsSessionSecurityPrivate.timerDelta(",
   "function WailsSessionSecurityPrivate.ensureConnectionEpoch(").replace(/\r\n/g, "\n");
 const deltaBody = extract(timerSource, "    local delta =", "    return delta\nend");
-assert.ok(timerSource.includes("function WailsSessionSecurityPrivate.timerElapsed(later, earlier)\n"
+assert.ok(timerSource.includes("function WailsSessionSecurityPrivate.timerElapsed(later, earlier) LPH_ATTRIBUTES(VM(NONE))\n"
   + deltaBody + "    return delta >= 0 and delta or 0\nend"),
 "elapsed must retain exactly the delta arithmetic and all live modulus/half-range reads");
 assert.equal((server.match(/function WailsSessionSecurityPrivate\.timerDelta\(/g) || []).length, 1);

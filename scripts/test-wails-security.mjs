@@ -9,6 +9,8 @@ import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import luaparse from "luaparse";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(HERE, "..");
@@ -7761,7 +7763,7 @@ const ingressIntegrityHandlerBlock = blockBetween(
 // afterwards. Loading `bundle.files` for every release made each report grow with the history.
 assert.match(
   ingressIntegrityHandlerBlock,
-  /const versions = await db\.version\.findMany\(\{\s*select: \{[^}]*bundle: \{ select: \{ id: true \} \}/,
+  /const versions = await db\.version\.findMany\(\{\s*select: \{[^}]*bundle: \{ select: \{ id: true, signature: true \} \}/,
 );
 assert.doesNotMatch(
   ingressIntegrityHandlerBlock,
@@ -7776,9 +7778,35 @@ assert.match(
   ingressIntegrityHandlerBlock,
   /if \(!latestReference\) \{[\s\S]*"REFERENCE_MISSING"/,
 );
+const ingressReferenceDigestLoader = blockBetween(
+  ingressHandlers,
+  "async function loadReferenceDigests(",
+  "export async function handleReportIntegrity",
+);
 assert.match(
   ingressIntegrityHandlerBlock,
-  /db\.version\.findUnique\(\{\s*where: \{ id: latestReference\.id \}[\s\S]*if \(!referenceRelease\?\.bundle\) \{[\s\S]*"REFERENCE_MISSING"/,
+  /loadReferenceDigests\(\s*latestReference\.id,\s*latestReference\.bundle\?\.signature,?\s*\)[\s\S]*if \(!referenceDigests\) \{[\s\S]*"REFERENCE_MISSING"/,
+  "the reference is read for the server-selected current release only",
+);
+assert.match(
+  ingressReferenceDigestLoader,
+  /db\.version\.findUnique\(\{\s*where: \{ id: releaseId \},\s*select: \{ bundle: \{ select: \{ files: true, signature: true \} \} \}/,
+  "a cache miss reads exactly one bundle by id",
+);
+assert.match(
+  ingressReferenceDigestLoader,
+  /createHash\("sha256"\)\.update\(Buffer\.from\(file\.contentBase64, "base64"\)\)\.digest\("hex"\)/,
+  "the expected digest is the sha256 of the decoded reference bytes",
+);
+assert.match(
+  ingressReferenceDigestLoader,
+  /const probedKey = probedSignature \? `\$\{releaseId\}:\$\{probedSignature\}` : null;/,
+  "the cache is keyed on release and signature, so a different bundle can never inherit digests",
+);
+assert.match(
+  ingressReferenceDigestLoader,
+  /typeof signature === "string" && signature\.length > 0/,
+  "a reference without a signature is never cached",
 );
 assert.match(
   ingressIntegrityHandlerBlock,
@@ -7794,7 +7822,7 @@ assert.match(
 );
 assert.match(
   ingressIntegrityHandlerBlock,
-  /const reference = referenceRelease\.bundle\.files/,
+  /const expectedSha256 = referenceDigests\.get\(path\);[\s\S]*expectedSha256 === undefined/,
 );
 assert.doesNotMatch(
   ingressIntegrityHandlerBlock,
