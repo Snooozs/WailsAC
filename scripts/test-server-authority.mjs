@@ -804,14 +804,14 @@ for (const carrier of [healthHeartbeatSource, healthSecureSource]) {
 }
 assertOrdered(healthObservationSource, "matchesCurrentPublicSession(", "recordClientHealthRefillWitness(");
 assertOrdered(healthObservationSource, "isInstalledIntegrationResource(originResource)", "recordClientHealthRefillWitness(");
-const healthOuterSecure = healthBlock("AddEventHandler('wails:transport:v2:message',",
+const healthOuterSecure = healthBlock("AddEventHandler(Wails.internalEvent('wails:transport:v2:message'),",
   "RegisterServerEvent('wails:bootstrapCompromised')");
 for (const gate of ["guardInternalEvent(", "meta.sessionId ~= state.transportSessionId",
   "meta.epoch ~= state.transportSessionEpoch", "state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[src]"]) {
   assertOrdered(healthOuterSecure, gate, "handler(src, body, meta)");
 }
 const healthOuterHeartbeat = healthBlock("AddEventHandler('machmaldieseseinedingoderso',",
-  "AddEventHandler('wails:transport:v2:violation',");
+  "AddEventHandler(Wails.internalEvent('wails:transport:v2:violation'),");
 assertOrdered(healthOuterHeartbeat, "matchesCurrentPublicSession(", "handleHeartbeatDetectionReportWitness(src, reportWitness)");
 assertOrdered(healthOuterHeartbeat, "if not expectedTag or expectedTag ~= tag then",
   "handleHeartbeatDetectionReportWitness(src, reportWitness)");

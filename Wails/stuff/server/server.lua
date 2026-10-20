@@ -24,8 +24,18 @@ local trustedSaveResourceFile = SaveResourceFile
 local trustedLoadResourceFile = LoadResourceFile
 local trustedIsPrincipalAceAllowed = IsPrincipalAceAllowed
 
+function Wails.genuineSelfStop(stoppedResource)
+    if stoppedResource ~= resourceName then return false end
+    local invokerOk, invoker = trustedPcall(trustedGetInvokingResource)
+    if invokerOk and type(invoker) == 'string' and invoker ~= '' and invoker ~= resourceName then
+        local stateOk, state = trustedPcall(GetResourceState, resourceName)
+        if stateOk and state == 'started' then return false end
+    end
+    return true
+end
+
 AddEventHandler('onResourceStop', function(stoppedResource)
-    if stoppedResource ~= resourceName then return end
+    if not Wails.genuineSelfStop(stoppedResource) then return end
     for _, playerId in ipairs(GetPlayers()) do
         DropPlayer(
             tonumber(playerId),
@@ -197,6 +207,9 @@ local WailsSessionSecurityPrivate = {
     sharedInstallerCoverageRevision = 0,
     installedEventPolicyBuckets = {},
     installedEventRejectLogs = {},
+    installedEventPolicyBucketCount = 0,
+    installedEventRejectLogCount = 0,
+    installedEventSweptAt = 0,
     updatePending = false,
     controlPlaneResyncGeneration = 0,
     controlPlaneConnectionEpoch = 0,
@@ -600,7 +613,7 @@ function WailsSessionSecurityPrivate.enableFxServerNetworkEventObservation()
 end
 WailsSessionSecurityPrivate.enableFxServerNetworkEventObservation()
 AddEventHandler('onResourceStop', function(stoppedResource)
-    if stoppedResource == resourceName then
+    if Wails.genuineSelfStop(stoppedResource) then
         WailsSessionSecurityPrivate.restoreFxServerDetectionProtectionBaselines()
     end
 end)
@@ -2686,10 +2699,15 @@ function WailsSessionSecurityPrivate.allowInstalledEventPolicy(
         end
     end
     local now = GetGameTimer()
+    WailsSessionSecurityPrivate.sweepInstalledEventTables(now)
     local function consumeBucket(key, limit, windowMs)
         local bucket = WailsSessionSecurityPrivate.installedEventPolicyBuckets[key]
         if not bucket or now < bucket.startedAt or now - bucket.startedAt >= windowMs then
-            bucket = { startedAt = now, count = 0 }
+            if not bucket then
+                WailsSessionSecurityPrivate.installedEventPolicyBucketCount =
+                    WailsSessionSecurityPrivate.installedEventPolicyBucketCount + 1
+            end
+            bucket = { startedAt = now, count = 0, windowMs = windowMs }
             WailsSessionSecurityPrivate.installedEventPolicyBuckets[key] = bucket
         end
         bucket.count = bucket.count + 1
@@ -2703,11 +2721,43 @@ function WailsSessionSecurityPrivate.allowInstalledEventPolicy(
     return true
 end
 
+function WailsSessionSecurityPrivate.sweepInstalledEventTables(now)
+    local P = WailsSessionSecurityPrivate
+    if P.installedEventPolicyBucketCount + P.installedEventRejectLogCount < 1024 then return end
+    if now >= P.installedEventSweptAt and now - P.installedEventSweptAt < 1000 then return end
+    P.installedEventSweptAt = now
+    local keptBuckets = 0
+    for key, bucket in pairs(P.installedEventPolicyBuckets) do
+        if now < bucket.startedAt or now - bucket.startedAt >= (bucket.windowMs or 5000) then
+            P.installedEventPolicyBuckets[key] = nil
+        else
+            keptBuckets = keptBuckets + 1
+        end
+    end
+    P.installedEventPolicyBucketCount = keptBuckets
+    local keptLogs = 0
+    for key, last in pairs(P.installedEventRejectLogs) do
+        if now < last or now - last >= 5000 then
+            P.installedEventRejectLogs[key] = nil
+        else
+            keptLogs = keptLogs + 1
+        end
+    end
+    P.installedEventRejectLogCount = keptLogs
+end
+
 function WailsSessionSecurityPrivate.noteInstalledEventRejection(src, reason, eventName, resource)
-    local key = table.concat({ tostring(src), tostring(reason), tostring(eventName), tostring(resource) }, '\0')
+    eventName = tostring(eventName):sub(1, 160)
+    resource = tostring(resource):sub(1, 128)
+    local key = table.concat({ tostring(src), tostring(reason), eventName, resource }, '\0')
     local now = GetGameTimer()
+    WailsSessionSecurityPrivate.sweepInstalledEventTables(now)
     local last = WailsSessionSecurityPrivate.installedEventRejectLogs[key]
     if last and now >= last and now - last < 5000 then return end
+    if last == nil then
+        WailsSessionSecurityPrivate.installedEventRejectLogCount =
+            WailsSessionSecurityPrivate.installedEventRejectLogCount + 1
+    end
     WailsSessionSecurityPrivate.installedEventRejectLogs[key] = now
     if type(WailsSessionSecurityPrivate.logInstalledEventReject) == 'function' then
         WailsSessionSecurityPrivate.logInstalledEventReject(src, reason, eventName, resource)
@@ -3648,6 +3698,10 @@ local function guardInternalEvent(capability, eventName)
     return false
 end
 
+function Wails.internalEvent(baseName)
+    return baseName .. ':' .. internalEventCapability
+end
+
 local pendingRequests = {}
 local nextRequestId = 0
 
@@ -3778,7 +3832,7 @@ function WailsSessionSecurityPrivate.emitSupportNotice(category, message)
     return WailsSessionSecurityPrivate.emitPanelLog('warning', category, message)
 end
 
-AddEventHandler('wails:internal:result', function(capability, requestId, resultJson)
+AddEventHandler(Wails.internalEvent('wails:internal:result'), function(capability, requestId, resultJson)
     if not isTrustedInternalEvent(capability) then
         logDev('blocked untrusted wails:internal:result event')
         return
@@ -3790,7 +3844,7 @@ AddEventHandler('wails:internal:result', function(capability, requestId, resultJ
     p:resolve(ok and decoded or { ok = false, error = 'bad result JSON: ' .. tostring(resultJson) })
 end)
 
-AddEventHandler('wails:internal:fatal', function(capability, reason)
+AddEventHandler(Wails.internalEvent('wails:internal:fatal'), function(capability, reason)
     if not isTrustedInternalEvent(capability) then return end
     local lock = WailsSessionSecurityPrivate.lockProtectionGate
     if type(lock) == 'function' then
@@ -5376,7 +5430,7 @@ local function logInitialConnectFailure(failure)
 end
 
 AddEventHandler('onResourceStop', function(stoppedResource)
-    if stoppedResource ~= resourceName then return end
+    if not Wails.genuineSelfStop(stoppedResource) then return end
     trustedPcall(function() ingress():wailsDisconnect('resource_stopping') end)
 end)
 
@@ -10947,7 +11001,7 @@ WailsSessionSecurityPrivate.logOnlyTransportFaults = {
     detection_report_rate_exceeded = true,
 }
 
-AddEventHandler('wails:transport:v2:violation', function(
+AddEventHandler(Wails.internalEvent('wails:transport:v2:violation'), function(
     capability,
     src,
     reason,
@@ -13057,7 +13111,7 @@ local secureMessageHandlers = {
     end,
 }
 
-AddEventHandler('wails:transport:v2:message', function(capability, src, messageType, bodyJson, metaJson)
+AddEventHandler(Wails.internalEvent('wails:transport:v2:message'), function(capability, src, messageType, bodyJson, metaJson)
     if not guardInternalEvent(capability, 'wails:transport:v2:message') then return end
     src = tonumber(src)
     if not src or GetPlayerName(src) == nil or not sessionTokens[src] then return end
@@ -13539,6 +13593,10 @@ exports('ReportInstalledEventViolation', function(serverId, violation, eventName
     local invokingResource = trustedGetInvokingResource()
     if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then
         return false, 'resource_not_installed'
+    end
+    if WailsSessionSecurityPrivate.sharedInstallerCoverageRevision > 0 then
+        local cataloged = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[invokingResource]
+        if not cataloged or cataloged.status ~= 'instrumented' then return false, 'resource_not_cataloged' end
     end
     if not WailsSessionSecurityPrivate.allowIntegrationRequest(
         invokingResource,
@@ -14362,7 +14420,7 @@ local function decodeJsonTable(payloadJson)
     return data
 end
 
-AddEventHandler('wails:push:configuration:update', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:configuration:update'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:configuration:update') then return end
     if not WailsSessionSecurityPrivate.authConfigurationReady then
         WailsSessionSecurityPrivate.resyncAfterControlPlaneFault(
@@ -15277,7 +15335,7 @@ local function relayToTargetPlayer(payloadJson, messageType, streamAction)
     return true
 end
 
-AddEventHandler('wails:push:webrtc:start_stream_request', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:webrtc:start_stream_request'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:webrtc:start_stream_request') then return end
     local data = decodeJsonTable(payloadJson)
     if not data then
@@ -15306,17 +15364,17 @@ AddEventHandler('wails:push:webrtc:start_stream_request', function(capability, p
     relayToTargetPlayer(payloadJson, 'webrtc_start_stream', 'start')
 end)
 
-AddEventHandler('wails:push:webrtc:offer', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:webrtc:offer'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:webrtc:offer') then return end
     relayToTargetPlayer(payloadJson, 'webrtc_offer')
 end)
 
-AddEventHandler('wails:push:webrtc:ice_candidate_remote', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:webrtc:ice_candidate_remote'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:webrtc:ice_candidate_remote') then return end
     relayToTargetPlayer(payloadJson, 'webrtc_ice_candidate')
 end)
 
-AddEventHandler('wails:push:webrtc:stop_stream', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:webrtc:stop_stream'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:webrtc:stop_stream') then return end
     relayToTargetPlayer(payloadJson, 'webrtc_stop_stream', 'stop')
 end)
@@ -15404,7 +15462,7 @@ local function handleSecureWebrtcClientEvent(src, body)
 end
 secureMessageHandlers.webrtc_client_event = handleSecureWebrtcClientEvent
 
-AddEventHandler('wails:push:player:ban', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:player:ban'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:player:ban') then return end
     local data = decodeJsonTable(payloadJson)
     if not data then return end
@@ -15428,7 +15486,7 @@ AddEventHandler('wails:push:player:ban', function(capability, payloadJson)
     reportAndBanPlayer(serverId, 'Manuell', reason, true)
 end)
 
-AddEventHandler('wails:push:player:kick', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:player:kick'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:player:kick') then return end
     local data = decodeJsonTable(payloadJson)
     if not data then return end
@@ -15447,7 +15505,7 @@ AddEventHandler('wails:push:player:kick', function(capability, payloadJson)
     DropPlayer(serverId, '[WailsAC]\nYou were kicked by a server administrator.')
 end)
 
-AddEventHandler('wails:push:player:message', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:player:message'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:player:message') then return end
     local data = decodeJsonTable(payloadJson)
     if not data then return end
@@ -15602,7 +15660,7 @@ function Wails.NativeWatch.sanitizeChanges(changes)
     return sanitized
 end
 
-AddEventHandler('wails:push:player:watchNatives', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:player:watchNatives'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:player:watchNatives') then return end
     local data = decodeJsonTable(payloadJson)
     if not data then return end
@@ -15779,7 +15837,7 @@ end)
 
 end
 
-AddEventHandler('wails:push:console:execute', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:console:execute'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:console:execute') then return end
     local data = decodeJsonTable(payloadJson)
     if not data
@@ -15822,7 +15880,7 @@ AddEventHandler('wails:push:console:execute', function(capability, payloadJson)
 end)
 
 WailsSessionSecurityPrivate.watermarkFilePath = 'stuff/server/.wails-watermark'
-AddEventHandler('wails:push:license_watermark', function(capability, payloadJson)
+AddEventHandler(Wails.internalEvent('wails:push:license_watermark'), function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:license_watermark') then return end
     local data = decodeJsonTable(payloadJson)
     if not data

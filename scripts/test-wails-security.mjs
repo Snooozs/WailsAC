@@ -2135,10 +2135,10 @@ assert.match(
 assert.doesNotMatch(nodeTransport, /installation[-_ ]identity|installationIdentity|installationKeyId|canonicalAuthProofBytes|nodeCrypto\.sign\(/);
 assert.match(nodeTransport, /process\.on\('unhandledRejection'[\s\S]*latchNodeRuntimeFault/);
 assert.match(nodeTransport, /process\.on\('uncaughtException'[\s\S]*latchNodeRuntimeFault/);
-assert.match(nodeTransport, /TriggerEvent\('wails:internal:fatal', internalEventCapability/);
+assert.match(nodeTransport, /TriggerEvent\(internalEventName\('wails:internal:fatal'\), internalEventCapability/);
 assert.match(
   server,
-  /AddEventHandler\('wails:internal:fatal'[\s\S]*isTrustedInternalEvent\(capability\)[\s\S]*lock\(tostring\(reason or 'ingress runtime fault'\), true\)/,
+  /AddEventHandler\(Wails\.internalEvent\('wails:internal:fatal'\)[\s\S]*isTrustedInternalEvent\(capability\)[\s\S]*lock\(tostring\(reason or 'ingress runtime fault'\), true\)/,
 );
 assert.match(ingressWs, /sessionMode === "update_only" && message\.type !== "getUpdate"/);
 assert.match(ingressWs, /revalidateLicenseSession\(activeLicense\.id, callerIp\)/);
@@ -2480,7 +2480,7 @@ assert.match(
 
 const configurationPushHandler = blockBetween(
   server,
-  "AddEventHandler('wails:push:configuration:update'",
+  "AddEventHandler(Wails.internalEvent('wails:push:configuration:update')",
   "function WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, reason, retryable)",
 );
 assert.match(server, /local WailsSessionSecurityPrivate = \{/);
@@ -2870,7 +2870,7 @@ assert.match(nodeMarkAuthReadyBlock, /attempt\.id !== attemptId/);
 assert.match(nodeMarkAuthReadyBlock, /attempt\.luaReady = true/);
 assert.match(nodeMarkAuthReadyBlock, /attempt\.pendingPushes\.splice\(0\)/);
 assert.match(nodeMarkAuthReadyBlock, /attempt\.pendingPushBytes = 0/);
-assert.match(nodeMarkAuthReadyBlock, /TriggerEvent\('wails:push:' \+ message\.type/);
+assert.match(nodeMarkAuthReadyBlock, /TriggerEvent\(internalEventName\('wails:push:' \+ message\.type\)/);
 
 const policySyncBlock = blockBetween(
   server,
@@ -5867,9 +5867,13 @@ assert.match(nodeTransport, /function registerPrivateExport\(name, handler\)/);
 assert.match(nodeTransport, /global\.GetInvokingResource\(\) === currentResourceName/);
 assert.match(nodeTransport, /registerPrivateExport\('wailsInternalCapability'/);
 assert.doesNotMatch(nodeTransport, /^\s*exports\('wails/m);
-assert.match(nodeTransport, /TriggerEvent\('wails:internal:result', internalEventCapability/);
-assert.match(nodeTransport, /TriggerEvent\('wails:push:' \+ message\.type, internalEventCapability/);
-assert.match(nodeTransport, /'wails:transport:v2:message',\s*internalEventCapability/s);
+assert.match(nodeTransport, /TriggerEvent\(internalEventName\('wails:internal:result'\), internalEventCapability/);
+assert.match(nodeTransport, /TriggerEvent\(internalEventName\('wails:push:' \+ message\.type\), internalEventCapability/);
+assert.match(nodeTransport, /internalEventName\('wails:transport:v2:message'\),\s*internalEventCapability/s);
+assert.match(nodeTransport, /function internalEventName\(baseName\) \{ return baseName \+ ':' \+ internalEventCapability; \}/);
+assert.match(server, /function Wails\.internalEvent\(baseName\)\s*\n\s*return baseName \.\. ':' \.\. internalEventCapability/);
+assert.doesNotMatch(nodeTransport, /TriggerEvent\('wails:(?:internal|push)/);
+assert.doesNotMatch(server, /AddEventHandler\('wails:(?:internal|push|transport:v2)/);
 assert.doesNotMatch(nodeTransport, /\n\s*sessions,\n/);
 assert.match(server, /local function guardInternalEvent\(capability, eventName\)/);
 for (const eventName of [
@@ -5883,7 +5887,7 @@ for (const eventName of [
   "wails:push:player:watchNatives",
   "wails:push:console:execute",
 ]) {
-  const handlerStart = server.indexOf(`AddEventHandler('${eventName}'`);
+  const handlerStart = server.indexOf(`AddEventHandler(Wails.internalEvent('${eventName}')`);
   assert.notEqual(handlerStart, -1, `missing protected internal handler ${eventName}`);
   assert.match(
     server.slice(handlerStart, handlerStart + 450),
@@ -5892,7 +5896,7 @@ for (const eventName of [
   );
 }
 
-const privateMessageHandlerStart = server.indexOf("AddEventHandler('wails:push:player:message'");
+const privateMessageHandlerStart = server.indexOf("AddEventHandler(Wails.internalEvent('wails:push:player:message')");
 const privateMessageHandler = server.slice(privateMessageHandlerStart, privateMessageHandlerStart + 1800);
 assert.match(privateMessageHandler, /resolveBoundPlayerTarget\(data, 'serverId'\)/);
 assert.match(privateMessageHandler, /sendSecureControl\(serverId, 'admin_message'/);
@@ -5920,7 +5924,7 @@ const centralBanPipeline = blockBetween(
 );
 assert.match(centralBanPipeline, /dropForDetection\(detectionType, 'kick'\)/);
 assert.match(centralBanPipeline, /dropForDetection\(banRecord\.detectionType, 'ban'/);
-const liveKickHandlerStart = server.indexOf("AddEventHandler('wails:push:player:kick'");
+const liveKickHandlerStart = server.indexOf("AddEventHandler(Wails.internalEvent('wails:push:player:kick')");
 const liveKickHandler = server.slice(liveKickHandlerStart, liveKickHandlerStart + 1200);
 assert.match(liveKickHandler, /notifyGameplayBypassHolders\([\s\S]*'kick'/);
 assert.ok(
@@ -7487,7 +7491,7 @@ const protectionLockBlock = blockBetween(
 const supportNoticeBlock = blockBetween(
   server,
   "WailsSessionSecurityPrivate.supportGateRules = {",
-  "AddEventHandler('wails:internal:result', function(capability, requestId, resultJson)",
+  "AddEventHandler(Wails.internalEvent('wails:internal:result'), function(capability, requestId, resultJson)",
 );
 assert.match(
   protectionLockBlock,
@@ -10922,7 +10926,7 @@ assert.match(
 const heartbeatMonitorLoop = blockBetween(
   server,
   "CreateThread(function()\n    while true do\n        Wait(CLIENT_HEARTBEAT_CHECK_INTERVAL_MS)",
-  "AddEventHandler('wails:transport:v2:violation'",
+  "AddEventHandler(Wails.internalEvent('wails:transport:v2:violation')",
 );
 assert.match(
   heartbeatMonitorLoop,
@@ -14265,6 +14269,7 @@ function createIngressConnectRuntime() {
       const AUTH_PROTOCOL_VERSION = 4;
       const POLICY_SCHEMA_VERSION = 1;
       const internalEventCapability = "unit-capability";
+      function internalEventName(baseName) { return baseName + ':' + internalEventCapability; }
       const websocketSupportsHeaders = true;
       const MAX_INGRESS_WS_MESSAGE_BYTES = 32 * 1024 * 1024;
       const MAX_CONNECTED_MESSAGE_BYTES = 64 * 1024;

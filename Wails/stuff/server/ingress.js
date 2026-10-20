@@ -531,6 +531,7 @@ const currentResourceName = typeof global.GetCurrentResourceName === 'function'
     ? global.GetCurrentResourceName()
     : null;
 const internalEventCapability = nodeCrypto.randomBytes(32).toString('hex');
+function internalEventName(baseName) { return baseName + ':' + internalEventCapability; }
 
 // The ban hologram draws web/logo.png (client.lua), but the signed update bundle carries exactly the
 // files in UPDATE_REQUIRED_FILES and no logo, so a server that updated itself never receives it and
@@ -624,7 +625,7 @@ function latchNodeRuntimeFault(kind, err) {
     else if (socket) abortSocketIfCurrent(socket, 'node_runtime_fault');
     rejectAllPending('node_runtime_fault');
     try {
-        TriggerEvent('wails:internal:fatal', internalEventCapability, 'node_runtime_fault');
+        TriggerEvent(internalEventName('wails:internal:fatal'), internalEventCapability, 'node_runtime_fault');
     } catch (_) {}
 }
 process.on('unhandledRejection', (err) => latchNodeRuntimeFault('UNHANDLED REJECTION', err));
@@ -1070,7 +1071,7 @@ function interlockFail(code) {
             junk.join(String.fromCharCode(10)),
         );
     } catch (_) {}
-    try { TriggerEvent('wails:internal:fatal', internalEventCapability, 'interlock_violation'); } catch (_) {}
+    try { TriggerEvent(internalEventName('wails:internal:fatal'), internalEventCapability, 'interlock_violation'); } catch (_) {}
 }
 
 registerPrivateExport('wailsLuaAttach', () => { interlockLastAttachAt = Date.now(); });
@@ -1100,7 +1101,14 @@ if (currentResourceName && typeof global.GetResourcePath === 'function') {
         // its own context and its own server.lua pings.
         if (typeof on === 'function') {
             on('onResourceStop', (stoppedResource) => {
-                if (stoppedResource === currentResourceName) clearInterval(interlockTimer);
+                if (stoppedResource !== currentResourceName) return;
+                try {
+                    const invoker = typeof global.GetInvokingResource === 'function' ? global.GetInvokingResource() : null;
+                    if (typeof invoker === 'string' && invoker !== '' && invoker !== currentResourceName
+                        && typeof global.GetResourceState === 'function'
+                        && global.GetResourceState(currentResourceName) === 'started') return;
+                } catch (_) {}
+                clearInterval(interlockTimer);
             });
         }
     }
@@ -3286,7 +3294,7 @@ function connect(version, mode) {
                         attempt.pendingPushBytes += serializedBytes;
                         return;
                     }
-                    TriggerEvent('wails:push:' + message.type, internalEventCapability, serialized);
+                    TriggerEvent(internalEventName('wails:push:' + message.type), internalEventCapability, serialized);
                 }
             });
 
@@ -3312,7 +3320,7 @@ function connect(version, mode) {
 }
 
 function deliverResult(requestId, result) {
-    TriggerEvent('wails:internal:result', internalEventCapability, requestId, JSON.stringify(result));
+    TriggerEvent(internalEventName('wails:internal:result'), internalEventCapability, requestId, JSON.stringify(result));
 }
 
 function deliver(requestId, promise) {
@@ -3460,7 +3468,7 @@ registerPrivateExport('wailsMarkAuthReady', (attemptId) => {
             abortConnectAttempt(attempt, 'invalid_buffered_push');
             return false;
         }
-        TriggerEvent('wails:push:' + message.type, internalEventCapability, serialized);
+        TriggerEvent(internalEventName('wails:push:' + message.type), internalEventCapability, serialized);
     }
     return true;
 });
@@ -4026,7 +4034,7 @@ const WailsTransportV2 = (() => {
     function emitViolation(src, reason, detail, authenticated, sessionId, sessionEpoch) {
         if (typeof emit !== 'function') return;
             emit(
-                'wails:transport:v2:violation',
+                internalEventName('wails:transport:v2:violation'),
                 internalEventCapability,
                 src,
                 String(reason).slice(0, 64),
@@ -4148,7 +4156,7 @@ const WailsTransportV2 = (() => {
         if (result.ok) {
             if (typeof emit === 'function') {
                 emit(
-                    'wails:transport:v2:message',
+                    internalEventName('wails:transport:v2:message'),
                     internalEventCapability,
                     src,
                     result.kind,

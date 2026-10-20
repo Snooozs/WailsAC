@@ -526,7 +526,7 @@ async function makeFrameForConfig(targetConfig, kind, body, laneIndex) {
 netHandlers.get(cfxConfig.c2sLanes[0])(
   await makeFrameForConfig(cfxConfig, "transport_ready", { clientTimer: 1 }, 0),
 );
-assert.equal(localEvents[0][0], "wails:transport:v2:message");
+assert.equal(localEvents[0][0], `wails:transport:v2:message:${internalEventCapability}`);
 assert.equal(localEvents[0][1], internalEventCapability);
 assert.equal(localEvents[0][2], 77);
 assert.equal(localEvents[0][3], "transport_ready");

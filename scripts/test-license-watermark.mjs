@@ -25,7 +25,7 @@ const handlerBlock = between(
   "WailsSessionSecurityPrivate.watermarkFilePath = 'stuff/server/.wails-watermark'",
   "\n\n;(function()",
 );
-assert.match(handlerBlock, /AddEventHandler\('wails:push:license_watermark', function\(capability, payloadJson\)/);
+assert.match(handlerBlock, /AddEventHandler\(Wails\.internalEvent\('wails:push:license_watermark'\), function\(capability, payloadJson\)/);
 assert.match(handlerBlock, /if not guardInternalEvent\(capability, 'wails:push:license_watermark'\) then return end/);
 // Never one of the checked/updated file sets - a watermark write must not be able to interact
 // with the anti-crack hash check, the updater, or the resource-interlock mesh.
@@ -69,6 +69,7 @@ end
 local trustedSaveResourceFile = function(_, p, content) files[p] = content; return true end
 local trustedLoadResourceFile = function(_, p) return files[p] end
 local WailsSessionSecurityPrivate = {}
+local Wails = { internalEvent = function(name) return name end }
 ${setup}
 ${handlerBlock}
 ${run}

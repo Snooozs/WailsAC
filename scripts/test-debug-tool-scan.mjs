@@ -152,7 +152,7 @@ function loadScanExport({ platform = "win32", execFile, hasExecFile = true }) {
       () => {},
       { ...console, error: () => {}, log: () => {}, warn: () => {} },
       (name, _capability, requestId, json) => {
-        if (name === "wails:internal:result") delivered.push([requestId, JSON.parse(json)]);
+        if (name.startsWith("wails:internal:result:")) delivered.push([requestId, JSON.parse(json)]);
       },
       () => {},
     );

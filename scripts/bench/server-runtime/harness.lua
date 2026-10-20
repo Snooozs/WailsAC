@@ -1400,7 +1400,7 @@ local function flushResults()
     local queue = resultQueue
     resultQueue = {}
     for _, r in ipairs(queue) do
-        triggerInternal('wails:internal:result', INTERNAL_CAPABILITY, r.requestId, r.json)
+        triggerInternal('wails:internal:result:' .. INTERNAL_CAPABILITY, INTERNAL_CAPABILITY, r.requestId, r.json)
     end
 end
 
@@ -1802,7 +1802,7 @@ local function ghostSendMessage(g, kind, body)
     g.c2sSequence = g.c2sSequence + 1
     g.lane = (g.lane % 3) + 1
     count('c2s:' .. kind)
-    triggerInternal('wails:transport:v2:message', INTERNAL_CAPABILITY, g.id, kind, json.encode(body),
+    triggerInternal('wails:transport:v2:message:' .. INTERNAL_CAPABILITY, INTERNAL_CAPABILITY, g.id, kind, json.encode(body),
         json.encode({ lane = g.lane, sequence = tostring(g.c2sSequence), sessionId = s.sessionId, epoch = s.epoch }))
 end
 
