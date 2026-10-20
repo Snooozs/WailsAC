@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const server = readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8").replace(/\r\n?/g, "\n");
 function extract(start, end) {
@@ -696,8 +698,8 @@ const mutations = [
         end
 `, "", /overflow|queue fills to its bound/],
   // Modular arithmetic on the game timer.
-  ["function WailsSessionSecurityPrivate.timerReached(now, deadline)\n    return WailsSessionSecurityPrivate.timerDelta(now, deadline) >= 0\nend",
-    "function WailsSessionSecurityPrivate.timerReached(now, deadline)\n    return now >= deadline\nend",
+  ["function WailsSessionSecurityPrivate.timerReached(now, deadline) LPH_ATTRIBUTES(VM(NONE))\n    return WailsSessionSecurityPrivate.timerDelta(now, deadline) >= 0\nend",
+    "function WailsSessionSecurityPrivate.timerReached(now, deadline) LPH_ATTRIBUTES(VM(NONE))\n    return now >= deadline\nend",
     /wrapped deadline/],
   // The verdict: each skip is what keeps one class of honest player out of the ban.
   ["    elseif mismatch.replicated == P.unarmedWeaponHash then\n        skipped = 'the server sees nothing held'",

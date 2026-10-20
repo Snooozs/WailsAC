@@ -4115,6 +4115,19 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      serverseitig ausgestellten Einmalschlüssel liegt). Virtualisiert bleibt alles, was *entscheidet*:
      Tamper-Witnesses, Enforcement-Pfade und die Detection-Bodies. Wer eine dieser Funktionen zurück auf
      `JIT_MAX` stellt, holt sich Faktor 13–15 auf dieser Strecke zurück.
+   - **Server-Helfer auf jedem Spieler-Tick (2026-10-20, Owner-Freigabe „verlustfrei"; Wirkung nur als
+     Proxy gemessen, nie am obfuskierten Build).** `npm run bench:server` (32 Spieler, alle Detections,
+     Windows mit w64devkit) zeigte `bypassed`, `activeFor`, `hasGameplayBypass` und `timerElapsed` mit zusammen
+     ~22 % der virtualisierten Instruktionen. Die Zeitarithmetik (`timerDelta`, `timerElapsed`,
+     `timerReached`) trägt jetzt `VM(NONE)` (reine Arithmetik, kein Geheimnis). `bypassed`, `activeFor` und
+     `hasGameplayBypass` tragen `PRESET(FAST)`: sie sind der Schalter für alle Gameplay-Lanes, ein gestubbtes
+     `activeFor` würde alle auf einmal stilllegen, also bleiben sie virtualisiert und werden nie `VM(NONE)`
+     (`test-server-hot-paths.mjs` pinnt beide Klassen). Funktionsrümpfe unverändert. Virtualisiert
+     491.547 → 386.095 Instr./s (−21 %), `PRESET(FAST)` 117 → 105.223, unvirtualisiert 50.885 → 74.840 (die
+     Dev-Shim-Aufrufe der Attribute blähen diese beiden Zahlen im Dev-Lauf auf, Luraph entfernt sie). Mit den
+     dokumentierten Faktoren (13,6 / ~8 / 1,4) etwa −8 % der gewichteten Server-Last; **erst ein Luraph-Build
+     mit resmon bestätigt das.** Die Bench-Wandzeit gilt dem unobfuskierten Code. Wer weitere Helfer so
+     einstuft, wählt nur solche ohne Schwellen und ohne Schalterfunktion.
    - **Der Server-Fingerprint bleibt `PRESET(FAST)`, ist aber gecacht**
      (`WailsSessionSecurityPrivate.cachedDetectionConfigFingerprint`, läuft nur bei Policy-Wechsel statt
      32×/s auf einem 64-Slot-Server). Der Cache hängt an **beiden Tabellen-Identitäten und der

@@ -604,7 +604,7 @@ AddEventHandler('onResourceStop', function(stoppedResource)
         WailsSessionSecurityPrivate.restoreFxServerDetectionProtectionBaselines()
     end
 end)
-function WailsSessionSecurityPrivate.timerDelta(later, earlier)
+function WailsSessionSecurityPrivate.timerDelta(later, earlier) LPH_ATTRIBUTES(VM(NONE))
     local delta = ((later % WailsSessionSecurityPrivate.timerModulus) - (earlier % WailsSessionSecurityPrivate.timerModulus))
         % WailsSessionSecurityPrivate.timerModulus
     if delta >= WailsSessionSecurityPrivate.timerHalfRange then
@@ -612,7 +612,7 @@ function WailsSessionSecurityPrivate.timerDelta(later, earlier)
     end
     return delta
 end
-function WailsSessionSecurityPrivate.timerElapsed(later, earlier)
+function WailsSessionSecurityPrivate.timerElapsed(later, earlier) LPH_ATTRIBUTES(VM(NONE))
     local delta = ((later % WailsSessionSecurityPrivate.timerModulus) - (earlier % WailsSessionSecurityPrivate.timerModulus))
         % WailsSessionSecurityPrivate.timerModulus
     if delta >= WailsSessionSecurityPrivate.timerHalfRange then
@@ -620,7 +620,7 @@ function WailsSessionSecurityPrivate.timerElapsed(later, earlier)
     end
     return delta >= 0 and delta or 0
 end
-function WailsSessionSecurityPrivate.timerReached(now, deadline)
+function WailsSessionSecurityPrivate.timerReached(now, deadline) LPH_ATTRIBUTES(VM(NONE))
     return WailsSessionSecurityPrivate.timerDelta(now, deadline) >= 0
 end
 function WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
@@ -669,7 +669,7 @@ function WailsSessionSecurityPrivate.bypassIdentifierSet(src)
     return set
 end
 
-function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
+function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) LPH_ATTRIBUTES(PRESET(FAST))
     src = tonumber(src)
     if not src or src <= 0 or GetPlayerName(src) == nil then return false end
     if type(detectionType) == 'string'
@@ -16301,7 +16301,7 @@ end)
         return src and src > 0 and GetPlayerName(src) ~= nil and src or nil
     end
 
-    local function bypassed(src, detectionType, nowHint)
+    local function bypassed(src, detectionType, nowHint) LPH_ATTRIBUTES(PRESET(FAST))
         if type(detectionType) ~= 'string' or detectionType == '' then return false end
         local numericSrc = tonumber(src)
         if numericSrc == nil or numericSrc <= 0 then return false end
@@ -16337,7 +16337,7 @@ end)
         return result == true
     end
 
-    local function activeFor(src, detectionType, nowHint)
+    local function activeFor(src, detectionType, nowHint) LPH_ATTRIBUTES(PRESET(FAST))
         return WailsSessionSecurityPrivate.authConfigurationReady
             and detectionConfig[detectionType] == true
             and not bypassed(src, detectionType, nowHint)

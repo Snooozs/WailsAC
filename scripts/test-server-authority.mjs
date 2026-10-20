@@ -5,6 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib, to_luastring } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Source assertions below match on line boundaries. A Windows checkout with core.autocrlf=true
