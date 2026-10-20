@@ -19,6 +19,7 @@ import { formatDate, formatPlaytime, formatRelative } from "@/lib/format";
 import {
   useGrantTemporaryServerAccess,
   useLicense,
+  useLicenseCounts,
   useLogs,
   usePlayers,
   useRevokeTemporaryServerAccess,
@@ -161,9 +162,12 @@ function ServerLogs({ serverId }: { serverId: string }) {
 
 function Activity({ serverId }: { serverId: string }) {
   const { data: players, isLoading } = usePlayers(serverId);
+  const { data: counts } = useLicenseCounts(serverId);
   const { data: auditEvents, isLoading: auditLoading } = useServerAuditEvents(serverId);
 
   if (isLoading || auditLoading) return <Skeleton className="h-96 w-full" />;
+  const knownPlayers = counts?.knownPlayers ?? players?.length ?? 0;
+  const listIsTruncated = players !== undefined && players.length < knownPlayers;
 
   return (
     <div className="space-y-4">
@@ -172,9 +176,12 @@ function Activity({ serverId }: { serverId: string }) {
         <div className="flex items-center justify-between border-b px-4 py-3">
           <div>
             <p className="font-medium">Player activity</p>
-            <p className="text-xs text-muted-foreground">Permanent history of players seen on this server.</p>
+            <p className="text-xs text-muted-foreground">
+              Permanent history of players seen on this server.
+              {listIsTruncated && ` Showing the ${players?.length} most recent.`}
+            </p>
           </div>
-          <Badge variant="outline" className="rounded-none">{players?.length ?? 0} players</Badge>
+          <Badge variant="outline" className="rounded-none">{knownPlayers} players</Badge>
         </div>
         <Table>
           <TableHeader>

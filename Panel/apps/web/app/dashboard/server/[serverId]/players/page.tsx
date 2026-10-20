@@ -31,7 +31,7 @@ import { formatDate, formatPlaytime, formatRelative, maskIdentifier } from "@/li
 import { formatGtaHash, formatGtaModelName, getGtaModel } from "@/lib/gta-model-lookup";
 import type { LivePlayerState } from "@/lib/types";
 import type { NativeWatchEntry } from "@/lib/use-live-channel";
-import { usePlayers, useLivePlayers, useBanLivePlayer, useToggleNativeWatch, useNativeWatchFeed } from "@/lib/queries";
+import { usePlayers, useLivePlayers, useLicenseCounts, useBanLivePlayer, useToggleNativeWatch, useNativeWatchFeed } from "@/lib/queries";
 
 type BanLivePlayerForm = { reason: string };
 
@@ -234,10 +234,18 @@ function NativeWatchFeed({
   );
 }
 
+// Mirrors PLAYER_LIST_DEFAULT_LIMIT in apps/server/src/routes/players.ts.
+const PLAYER_LIST_LIMIT = 500;
+
 export default function PlayersPage() {
   const params = useParams<{ serverId: string }>();
   const [search, setSearch] = useState("");
   const { data: players, isLoading } = usePlayers(params.serverId, search);
+  const { data: counts } = useLicenseCounts(params.serverId);
+  const searching = search.trim().length > 0;
+  const knownPlayers = searching ? players?.length : (counts?.knownPlayers ?? players?.length);
+  const listIsTruncated = players !== undefined && players.length >= PLAYER_LIST_LIMIT
+    && (searching || (counts?.knownPlayers ?? 0) > players.length);
   const { data: livePlayers, isLoading: isLoadingLive } = useLivePlayers(params.serverId);
   const { data: session } = useSession();
   const isAdmin = session?.user?.isAdmin ?? false;
@@ -250,7 +258,7 @@ export default function PlayersPage() {
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
-      <PageHeader title="Players" description={`${players?.length ?? 0} known players`} />
+      <PageHeader title="Players" description={`${knownPlayers ?? 0} known players`} />
 
       <Tabs defaultValue="live">
         <TabsList className="rounded-none">
@@ -430,6 +438,13 @@ export default function PlayersPage() {
               </Table>
               {players?.length === 0 && (
                 <p className="p-8 text-center text-sm text-muted-foreground">No players found.</p>
+              )}
+              {listIsTruncated && (
+                <p className="border-t p-3 text-center text-xs text-muted-foreground">
+                  {searching
+                    ? `Showing the first ${players?.length} matches. Narrow the search to see others.`
+                    : `Showing the ${players?.length} most recent players. Search by name or identifier to find others.`}
+                </p>
               )}
             </div>
           )}
