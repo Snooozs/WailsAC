@@ -7,7 +7,7 @@ import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 const client = fs
   .readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8")
   .replace(/\r\n?/g, "\n");
-const blockStart = client.indexOf("    -- Freecam movement-key and look-away signatures");
+const blockStart = client.indexOf("    do\n        local FC = {");
 const blockEnd = client.indexOf("        end, 'freeCam')\n    end\n", blockStart);
 assert.ok(blockStart > 0 && blockEnd > blockStart, "freeCam worker block not found");
 const block = client.slice(blockStart, blockEnd + "        end, 'freeCam')\n    end\n".length);

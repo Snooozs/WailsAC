@@ -432,8 +432,8 @@ assert(#timeouts == 1 and timeouts[1].ms == 8000, 'the sweep still keeps going a
 });
 
 // ---- client.lua (the shipped block, Lua VM) ---------------------------------------------------
-const clientBlockStart = "-- Resource interlock, client half (AGENTS.md \"Datei-Verriegelung\")";
-const clientBlockEnd = "\n\n-- Public registration/NUI globals";
+const clientBlockStart = "do\n    local interlockOk = false";
+const clientBlockEnd = "\n\nlocal internalTriggerServerEvent = trustedTriggerServerEvent";
 const clientBlock = between(clientLua, clientBlockStart, clientBlockEnd);
 assert.ok(clientBlock.trimEnd().endsWith("end"), "must extract the whole do...end block");
 

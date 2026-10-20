@@ -1,25 +1,10 @@
--- Luraph v15 function attributes (VM(NONE), PRESET(FAST), ERROR_HANDLING) are consumed at compile time; the dev shim
--- at the top of this file makes them no-ops for unobfuscated runs and is stripped from the Luraph upload.
---
--- What is VM(NONE) in this file (2026-10-02, owner call): the pass-through layer every
--- event, thread start and hooked native of the resource runs through - readiness, name and ignore
--- checks, switch checks, entity helpers, the observation throttle, the forward to the original.
--- Everything that decides or reports stays virtualized: the stack walks (managedCallerInfo,
--- provenance.*), the block decisions, the reports to Wails, the slot and executor guards, the
--- routing signature. A pass-through never tail-calls into code that runs provenance.check: that walk
--- skips its callsite check when the outermost shared.lua frame was reached by a tail call.
-
-
 -- BEGIN LPH DEV SHIM (unobfuscated runs only; the build strips these lines from the Luraph upload)
--- Luraph v15 consumes LPH_ATTRIBUTES(...) at compile time and reserves these names. Unobfuscated, each
--- attribute call is an ordinary call to a no-op. (Globals, not locals: this file is at the 200-local limit.)
+-- globals, not locals (200 local limit). NONE and FAST need a value or the deny gate recurses
 if not LPH_OBFUSCATED then
     LPH_ATTRIBUTES = function() end
     VM = function() end
     PRESET = function() end
     ERROR_HANDLING = function() end
-    -- Attribute arguments must be defined: reading an undefined global after the bootstrap trips the
-    -- public deny gate, and `deny` itself carries an attribute call, so it would recurse without end.
     NONE = false
     FAST = false
 end
@@ -28,15 +13,7 @@ LPH_ATTRIBUTES(ERROR_HANDLING(false))
 local isServer = IsDuplicityVersion()
 local lastObservation = {}
 
--- Every managed resource loads this file before its own scripts. Keep the public FiveM event API
--- compatible and switch it in two phases: the original route stays live while the Wails session is
--- bootstrapping, then every call requires its exact authenticated intent. Holding framework start
--- traffic until the later ready milestone deadlocks FiveM on "Awaiting scripts". Local server
--- TriggerEvent calls keep their normal source=0 path and are deliberately not gated.
 local currentResourceName = GetCurrentResourceName()
--- txAdmin's monitor runs its core on the server and its admin menu events through its own
--- client->server route. There this file only guards natives, threads and the executor API on the
--- client: no event bridge, no observations, nothing server-side.
 local guardOnly = type(currentResourceName) == 'string' and currentResourceName:lower() == 'monitor'
 if isServer and guardOnly then return end
 local originalAddEventHandler = AddEventHandler
@@ -65,9 +42,6 @@ local originalCreateThread = CreateThread
 local originalWait = Wait
 local originalCitizenCreateThreadNow = originalType(Citizen) == 'table' and Citizen.CreateThreadNow or nil
 local originalCitizenCreateThread = originalType(Citizen) == 'table' and Citizen.CreateThread or nil
--- The Citizen table object itself, not one of its members: no legitimate script ever has a reason
--- to reassign the global `Citizen` wholesale, unlike some of its individual members (Tier B below),
--- so this is even less ambiguous than Tier A - see the watcher block at the end of this file.
 local originalCitizenTable = Citizen
 local originalGetConvar = GetConvar
 local originalPerformHttpRequest = PerformHttpRequest
@@ -75,18 +49,11 @@ local originalGetNumResourceMetadata = GetNumResourceMetadata
 local originalGetResourceMetadata = GetResourceMetadata
 local originalGetResourceState = GetResourceState
 local originalRegisterNuiCallback = RegisterNuiCallback
--- Every exports.Wails:X(...) call below (including the tamper reports the watcher at the end of
--- this file sends) previously went through the LIVE `exports` global at call time. A cheat that
--- hooks `exports` inside this resource could silently swallow or spoof any of them - capturing the
--- raw reference here, before anything else in this resource has run, closes that hole for free.
 local originalExports = exports
 local originalCitizenInternals = {}
 local originalCitizenWrappedApi = {}
 if originalType(Citizen) == 'table' then
     for _, memberName in ipairs({
-        -- Internal native-dispatch/marshalling primitives: normal resource/framework code has no
-        -- legitimate reason to reassign these, only the generated native wrappers and the runtime
-        -- itself call them. See AGENTS.md's shared.lua cross-resource watcher plan, Tier A.
         'InvokeNative', 'InvokeNative2', 'SubmitBoundaryStart', 'SubmitBoundaryEnd',
         'CanonicalizeRef', 'GetFunctionReference', 'InvokeFunctionReference',
         'DuplicateFunctionReference', 'DeleteFunctionReference', 'Graph',
@@ -98,9 +65,6 @@ if originalType(Citizen) == 'table' then
         if originalType(original) == 'function' then originalCitizenInternals[memberName] = original end
     end
     for _, memberName in ipairs({
-        -- Occasionally wrapped by legitimate debounce/promise/logging utilities, so these need
-        -- live-server false-positive data before their guard flag can flip to true. Same plan,
-        -- Tier B.
         'Await', 'SetTimeout', 'ClearTimeout', 'Trace',
     }) do
         local original = originalRawget(Citizen, memberName)
@@ -108,14 +72,6 @@ if originalType(Citizen) == 'table' then
     end
 end
 
--- FiveM starts a resource's NUI page while its manifest scripts are still being initialized.
--- Because this installed hook is deliberately the first client script, the ESX multicharacter
--- page can issue its one-shot `nuiReady` request before client/main.lua has registered the real
--- callback. FiveM then returns an empty response, fetchNui().json() rejects, and ESX waits forever
--- on a readiness flag that can no longer be set. A pending NUI response can itself keep FiveM's
--- script-initialization batch open, so acknowledge the browser immediately with valid JSON and
--- replay only the body into ESX's callback once it exists. This is local NUI bootstrap
--- compatibility; it does not bypass client-to-server authorization or the installed whitelist.
 if not isServer
     and originalStringLower(currentResourceName or '') == 'esx_multicharacter'
     and originalType(originalRegisterNuiCallback) == 'function'
@@ -155,8 +111,6 @@ then
             pendingNuiReady = {}
             pendingNuiReadyCount = 0
             for index = 1, queuedCount do
-                -- The browser request was already completed above. The real callback only needs
-                -- to set ESX's local readiness flag; its response is intentionally discarded.
                 originalPcall(callback, queued[index], function() end)
             end
             return nil
@@ -164,12 +118,6 @@ then
     end
 end
 
--- Auto Clientloader resources go further: their client scripts arrive seconds after the NUI page
--- loaded, so a page that announces itself once on load (esx_identity's `ready`) reaches no callback
--- and its script waits forever. The installer records the literal callback names of the converted
--- scripts as `clientloader_nui`. Hold those requests here, with their original responder, and hand
--- them to the real callback once the delivered script registers it. Local NUI bootstrap
--- compatibility only, like the block above; nothing here reaches the server.
 if not isServer
     and originalType(originalGetNumResourceMetadata) == 'function'
     and originalType(originalGetResourceMetadata) == 'function'
@@ -185,7 +133,6 @@ then
         local held = {}
         for index = 0, (count > 64 and 64 or count) - 1 do
             local nameOk, name = originalPcall(originalGetResourceMetadata, currentResourceName, 'clientloader_nui', index)
-            -- esx_multicharacter's nuiReady already has its own handling above.
             if nameOk and originalType(name) == 'string' and #name >= 1 and #name <= 64 and held[name] == nil
                 and not (name == 'nuiReady' and originalStringLower(currentResourceName) == 'esx_multicharacter')
             then
@@ -221,12 +168,6 @@ then
     end
 end
 
--- Cfx marks a resource as `started` before every queued client chunk has necessarily reached its
--- export declarations. Treating GetResourceState('Wails') as export readiness made every injected
--- manifest synchronously resolve an event-backed export while Wails was still initializing and
--- could keep the whole client batch on "Awaiting scripts". The client therefore uses an explicit
--- local handshake emitted only after Wails registered the installer exports. The server keeps its
--- ordinary resource-state lifecycle because its dependency order is synchronous.
 local installedRuntimeProbeEvent = '__cfx_internal:wails:installed-runtime-probe'
 local installedRuntimeReadyEvent = '__cfx_internal:wails:installed-runtime-ready'
 local wailsProviderExportsReady = false
@@ -240,32 +181,15 @@ if isServer then
     end
 end
 local wailsRuntimeStartedOnce = wailsRuntimeExportsReady
--- Wails' answer to IsInstalledEventIgnored, per event name (see isIgnoredEvent). Declared here so
--- the Wails stop handler below can drop it.
 local ignoredEventCache = { entries = {}, count = 0, resetAt = nil }
 
--- The routing secret that makes the tokenized-event signature more than obfuscation. The
--- substitution seed is published in GlobalState, so anyone can derive every routing name and a
--- well-formed `stamp:sequence`; the secret is what a client cannot read from there (see
--- client.lua GetRoutingSecret and server.lua pushRoutingSecret). One table: the main chunk's
--- 200-local budget, and the Wails stop handler drops all of it.
 local routingSecretState = { value = nil, askedAt = nil, perSender = {}, tracked = 0 }
 
--- Private routing (opt-in on the server through the convar wails_decoy_seed, off by default). The
--- server then publishes a DECOY seed under the well-known GlobalState key plus the mode flag
--- `wailsEventRoutingMode = 'private'`, and hands the real seed only to integrated resources: the
--- server VMs through the RoutingSeeds export, the client VMs through client.lua's GetRoutingSeed.
--- Code that reads the key derives decoy routes; the server registers a handler on each, and a
--- trigger on one is conclusive because no honest resource ever derives from it. In public routing
--- (the default) none of this runs. One table for the main chunk's 200-local budget; the methods are
--- defined below the substitution state they touch.
 local privateRouting = {
     active = false, decoy = nil, askedAt = nil, retrying = false,
     decoyDispatchers = {}, plaintext = {}, plaintextTracked = 0,
 }
 
--- Client: the secret Wails gave this client, or nil. Wails refuses to hand it to a resource the
--- installer did not integrate. A failed ask is repeated at most once a second.
 function routingSecretState.client()
     if routingSecretState.value ~= nil then return routingSecretState.value end
     local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
@@ -280,10 +204,6 @@ function routingSecretState.client()
     return routingSecretState.value
 end
 
--- Server: the secret to enforce for this sender, or false while Wails does not enforce for them.
--- Wails answers false on any refusal, so every failure here is "do not enforce". An enforced answer
--- is trusted for 5s, an unenforced one for 2s; `refresh` re-asks once the entry is a second old,
--- which is what a mismatch does before it is believed (a reused server id, a rotated secret).
 function routingSecretState.server(sender, refresh)
     local now = originalGetGameTimer()
     local entry = routingSecretState.perSender[sender]
@@ -306,12 +226,7 @@ function routingSecretState.server(sender, refresh)
     return secret
 end
 
--- Every place in this file that swallows an event reports it here, throttled per kind and event,
--- and Wails writes it to the devlog. Diagnostics only: nothing in this table decides whether an
--- event passes. Drops were silent before, which left "menus do not open" on a customer server
--- without a single log line. One table, not a row of locals: the main chunk's 200-local budget.
 local dropDiagnostics = { reportedAt = {}, tracked = 0, notReadyCount = 0, notReadySample = nil }
--- `target` is the player a server-side drop concerns (the event's sender); the client ignores it.
 function dropDiagnostics.report(kind, eventName, detail, target)
     if not wailsRuntimeExportsReady then return end
     if originalType(eventName) ~= 'string' or eventName == '' then eventName = '?' end
@@ -329,8 +244,6 @@ function dropDiagnostics.report(kind, eventName, detail, target)
         originalExports.Wails:ReportInstalledDrop(kind, eventName, originalTostring(detail or ''), target)
     end)
 end
--- While Wails is not ready nothing can be reported, so the drops are counted and reported once it
--- is back (a `restart Wails` swallows every event of every managed resource until then).
 function dropDiagnostics.notReady(eventName)
     if not wailsRuntimeStartedOnce then return end
     dropDiagnostics.notReadyCount = dropDiagnostics.notReadyCount + 1
@@ -380,15 +293,12 @@ if originalType(originalAddEventHandler) == 'function' then
             elseif not isServer and originalType(originalCreateThread) == 'function'
                 and originalType(originalWait) == 'function'
             then
-                -- This handler was prepended before the target's own lifecycle handlers. Defer
-                -- one scheduler turn so those handlers retain native bootstrap semantics too.
                 originalCreateThread(function()
                     originalWait(0)
                     targetRuntimeBootstrapComplete = true
                     refreshInstalledRuntimeReadiness()
                 end)
             elseif not isServer then
-                -- Deterministic non-FiveM/test runtimes do not provide scheduler primitives.
                 targetRuntimeBootstrapComplete = true
                 refreshInstalledRuntimeReadiness()
             end
@@ -405,18 +315,15 @@ if originalType(originalAddEventHandler) == 'function' then
         end
     end)
 elseif not isServer then
-    -- A deterministic unit runtime without Cfx's lifecycle API cannot participate in the
-    -- handshake; keep those isolated compatibility vectors on their historical strict path.
     wailsProviderExportsReady = true
     targetRuntimeBootstrapComplete = true
     refreshInstalledRuntimeReadiness()
 end
 if not isServer and originalType(originalTriggerEvent) == 'function' then
-    -- Race-free in both directions: an already-ready Wails answers this probe; a Wails client
-    -- still executing its chunk broadcasts the same ready event when its exports become callable.
     originalPcall(originalTriggerEvent, installedRuntimeProbeEvent, currentResourceName)
 end
 
+-- VM(NONE) only for wrappers that pass traffic through. anything that decides or reports stays virtualized
 local wailsRuntimeBootstrapPending = function() LPH_ATTRIBUTES(VM(NONE))
     return not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce
 end
@@ -428,9 +335,6 @@ local validEventName = function(eventName) LPH_ATTRIBUTES(VM(NONE))
         and eventName:find('[%z\r\n]') == nil
 end
 
--- Keep FiveM's bootstrap/control-plane events on their native route. WaveShield excludes these
--- exact events and prefixes as well; protecting them can stop map/session initialization before
--- the player's framework has reached a state where protected business events can be authorized.
 local ignoredEventExact = {
     ['onResourceStarting'] = true,
     ['mumbleDisconnected'] = true,
@@ -491,11 +395,6 @@ local ignoredEventPrefixes = {
     '_WS:webrtc:',
 }
 
--- ox_lib/esx_lib callbacks are a two-event protocol: a library-owned validation event followed by
--- a dynamically named __ox_cb_/__xLib_cb_ route. Static callsite inventory cannot represent the
--- second half. Preserve the complete native protocol only in VMs whose manifest explicitly loads
--- the trusted Lua framework in this VM's client/server lane (or in the framework resource itself);
--- unrelated resources and opposite-side metadata retain Wails authorization for the same names.
 local trustedOxCallbackProtocol = originalStringLower(currentResourceName or '') == 'ox_lib'
 local trustedXlibCallbackProtocol = originalStringLower(currentResourceName or '') == 'es_extended'
     or originalStringLower(currentResourceName or '') == 'esx_lib'
@@ -578,32 +477,11 @@ local function isTrustedFrameworkCallbackEvent(eventName)
     return false
 end
 
--- Cfx exports are resolved over the local event bus. Keep this separate from
--- ignoredEventPrefixes: those prefixes are also consulted by the network-event wrappers, while
--- an export lookup must bypass only the client-local TriggerEvent callsite guard.
 local isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(VM(NONE))
     return validEventName(eventName)
         and originalStringSub(eventName, 1, 13) == '__cfx_export_'
 end
 
--- ---------------------------------------------------------------------------
--- Event tokenization (ported 1:1 from the owner-supplied WaveShield source)
--- ---------------------------------------------------------------------------
--- Their model does not decide whether an event was legitimate; it makes the legitimate route
--- unguessable. Every protected event is registered twice: under a substituted name that carries a
--- per-trigger signature, and under its own plaintext name, which no longer routes anywhere and
--- exists purely so that a client triggering it identifies itself.
---
--- That is what removes this codebase's route-policy false positives (esx_status:update and every
--- other resource that builds its event names at runtime): the wrapper sees the handler at
--- registration time, so nothing has to be inventoried by the installer scan in advance.
---
--- The cipher is WaveShield's own deterministic monoalphabetic substitution over printable ASCII,
--- kept byte-for-byte on the owner's explicit instruction. It is obfuscation of the routing name,
--- not a confidentiality boundary: the seed it derives from sits in GlobalState and any client reads
--- it. A `stamp:sequence` signature built from the seed alone is therefore forgeable too; the
--- per-player routing secret appended to it (routingSecretState) is what the server enforces, and
--- the server stays authoritative regardless.
 local eventSubstitution, eventInverseSubstitution = nil, nil
 
 local function generateSubstitution(key)
@@ -638,8 +516,6 @@ local function generateSubstitution(key)
 end
 
 local function substituteString(value, table_)
-    -- Table replacement preserves unmapped bytes and literal percent signs in one C call.
-    -- Parentheses keep the original single-result contract (gsub also returns a match count).
     return (originalStringGsub(originalTostring(value), '.', table_))
 end
 
@@ -647,7 +523,6 @@ local function eventTokenizationReady()
     return eventSubstitution ~= nil and eventInverseSubstitution ~= nil
 end
 
--- The plaintext name never appears on the wire once this resolves.
 local function convertEvent(eventName)
     if not (eventSubstitution ~= nil and eventInverseSubstitution ~= nil) then return nil end
     local tokenName, substitution = '_WS:' .. originalTostring(eventName), eventSubstitution
@@ -661,10 +536,6 @@ local function unconvertEvent(tokenName)
     return originalStringSub(decoded, 5)
 end
 
--- The seed is published by Wails once per resource boot, so a restart reshuffles every routing
--- name. Until it arrives the wrappers below keep the pre-tokenization route alive: holding traffic
--- here would deadlock FiveM on "Awaiting scripts", which is the same trap the file header warns
--- about.
 function privateRouting.mode()
     local mode = nil
     originalPcall(function() mode = GlobalState.wailsEventRoutingMode end)
@@ -675,7 +546,6 @@ function privateRouting.valid(seed, exactLength)
     return originalType(seed) == 'string' and #seed >= 16 and (exactLength == nil or #seed == exactLength)
 end
 
--- Adopts the real seed from Wails. false: not available yet, and nothing has changed.
 function privateRouting.acquire()
     if isServer then
         local seeds = nil
@@ -714,26 +584,15 @@ local function refreshEventSubstitution()
     local seed = nil
     originalPcall(function() seed = GlobalState.wailsEventSubstitutionSeed end)
     if originalType(seed) ~= 'string' or #seed < 16 then return false end
-    -- The server writes the mode flag before the seed key, so a seed that is a decoy shows up here.
     if privateRouting.mode() then return privateRouting.acquire() end
     eventSubstitution, eventInverseSubstitution = generateSubstitution(seed)
     return true
 end
 
--- Follow the seed instead of reading it once. It changes with every Wails boot, and the managed
--- block carries no dependency on Wails (2026-09-27), so a resource above `ensure Wails` in
--- server.cfg registers its handlers before any seed exists, and every resource outlives a
--- `restart Wails`. Read once, such a server resource kept no routing names (or the old ones) while
--- clients sent the new ones: every client->server event of that resource vanished for the rest of
--- the boot, without a log line - menus waiting on a server answer simply never opened. The server
--- branch registers a listener that re-registers its routes; the client only needs the new names.
 local tokenSeedListeners = {}
 function privateRouting.runListeners()
     for index = 1, #tokenSeedListeners do originalPcall(tokenSeedListeners[index]) end
 end
--- A server VM that cannot reach Wails' RoutingSeeds the moment the seed key changes must not be left
--- without routes for the rest of the boot (the 2026-10-03 failure): retry for twenty seconds, then
--- run the listeners once it answers.
 function privateRouting.retry()
     if not isServer or privateRouting.retrying or originalType(originalCreateThread) ~= 'function'
         or originalType(originalWait) ~= 'function'
@@ -755,7 +614,6 @@ end
 if originalType(AddStateBagChangeHandler) == 'function' then
     originalPcall(AddStateBagChangeHandler, 'wailsEventSubstitutionSeed', 'global', function(_, _, value)
         if privateRouting.mode() then
-            -- The key now holds the decoy; never derive from it. Ask Wails for the real seed.
             eventSubstitution, eventInverseSubstitution, privateRouting.decoy = nil, nil, nil
             privateRouting.askedAt = nil
             if privateRouting.acquire() then
@@ -788,11 +646,6 @@ local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(VM(NONE))
         if originalStringSub(eventName, 1, #prefix) == prefix then return true end
     end
     if not wailsRuntimeExportsReady then return false end
-    -- Every event this resource receives, triggers or sends to the server reaches this line, and it
-    -- used to cost an export call into Wails each time. Wails' answer depends only on this resource
-    -- and the policy's IgnoredEvents, so it is cached per event name. The cache is dropped every 5s
-    -- (a policy change lands within 5s), on Wails stop, and past 1024 names (injected code chooses
-    -- its own names). A failed call is not cached: it keeps answering false and asks again.
     local cache, now = ignoredEventCache, nil
     if originalType(originalGetGameTimer) == 'function' then now = originalGetGameTimer() end
     if originalType(now) ~= 'number' or cache.resetAt == nil or now < cache.resetAt
@@ -813,9 +666,6 @@ local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(VM(NONE))
     return configuredIgnored
 end
 
--- Framework callback systems multiplex many business actions over one Cfx event. Bind the
--- concrete callback name as a route discriminator; authorizing esx:triggerServerCallback alone
--- must never authorize every ESX callback. Unknown transports remain ordinary events.
 local function installedRpcName(eventName, name)
     if not validEventName(eventName) then return nil end
     local normalized = originalStringLower(eventName)
@@ -831,19 +681,10 @@ local function installedRpcName(eventName, name)
     return name
 end
 
--- Set by the client branch below: the managed-caller walk, reused by the injection guard at the end.
 local clientManagedCallerInfo = nil
--- Set by the client branch below: the full-stack provenance check used by the injection and thread
--- guards at the end (AntiCodeInjection / AntiThreadInjection).
 local clientCallerProvenance = nil
--- Set by the client branch below: judges the function that replaced a watched global slot.
 local clientFunctionProvenance = nil
--- Set by the injection guard at the end; called by the client TriggerServerEvent wrappers.
 local reportInjectedServerEvent = nil
--- Which of Wails' guard detections are on, polled from Wails every 5s by the guard loop at the
--- end. The guards below only report; Wails decides. With a switch off every report is refused, so
--- the stack walks and slot reads behind it are skipped. Starts on, and a failed poll keeps the last
--- answer: anything Wails cannot answer keeps today's behaviour.
 local installedGuardSwitches = { codeInjection = true, threadInjection = true, executorApi = true }
 
 if isServer then
@@ -895,15 +736,8 @@ if isServer then
         return { count = packed.n, bytes = bytes, depth = maxDepth, valid = valid }
     end
 
-    -- Replay ledger for routing signatures, per resource, exactly as WaveShield keeps it. A
-    -- signature is single-use: the time window below bounds how long an intercepted one is worth
-    -- anything, and this makes replaying it within that window a ban rather than a free trigger.
     local fanoutProtectedEvent
     local tokenizedDispatchers = {}
-    -- One flat ledger keyed by sender, event and signature. A player reaches any one resource only
-    -- now and then, so a ledger nested per sender and event built and later pruned two tables for
-    -- almost every event. The key is injective: the sender is a number (no ':'), the event name is
-    -- length-prefixed, and the signature takes the rest.
     local routingSignatures = {}
     local routingSignatureCleanup = 0
 
@@ -927,12 +761,9 @@ if isServer then
         end)
     end
 
-    -- The tokenized route: the only name legitimate traffic ever reaches the server on.
     local function dispatchTokenizedEvent(eventName, signature, ...)
         local sender = tonumber(source)
         if not sender or sender <= 0 then return nil end
-        -- Private routing clears the substitution while Wails is stopped; the routes under the old
-        -- names are dead then, and there is nothing to decode a signature with.
         if eventInverseSubstitution == nil then return nil end
 
         if originalType(signature) ~= 'string' then
@@ -945,9 +776,6 @@ if isServer then
             reportEventViolation(sender, 'signature_malformed', eventName)
             return nil
         end
-        -- Client signatures are stamped with GetNetworkTime(), which FiveM synchronises to this
-        -- server's clock, so comparing against GetGameTimer() here is the same time base.
-        -- Rejected silently: a late packet is ordinary network behaviour, not evidence.
         local stampNumber = tonumber(stamp)
         if not stampNumber or math.abs(originalGetGameTimer() - stampNumber) > 10000 then
             dropDiagnostics.report('signature-stale', eventName, stampNumber
@@ -955,11 +783,6 @@ if isServer then
                 or 'unreadable stamp', sender)
             return nil
         end
-        -- The seed alone forges everything above, so this is the actual check. It runs only while
-        -- Wails enforces for this sender (the client acknowledged its secret); until then the
-        -- signature is judged exactly as before. A mismatch is re-asked once before it is believed.
-        -- It drops and logs, it never bans: the same event from an honest client lost in a race costs
-        -- one event, a ban would cost a customer a player.
         local enforcedSecret = routingSecretState.server(sender, false)
         if enforcedSecret ~= false and presentedSecret ~= enforcedSecret then
             enforcedSecret = routingSecretState.server(sender, true)
@@ -976,16 +799,9 @@ if isServer then
         return eventName, ...
     end
 
-    -- WaveShield's honeypot, replacing the route-policy check that used to sit here. Once
-    -- tokenization is live no legitimate client ever reaches a plaintext name: the wrapped
-    -- TriggerServerEvent sends to convertEvent(name), so arriving here means the caller went around
-    -- it. Before the seed lands the plaintext route is still the real one, so it must stay open -
-    -- banning during that window would ban every joiner. Virtualized; true means drop it.
     local function plaintextRouteRejected(sender, eventName)
         refreshEventSubstitution()
         if privateRouting.active and eventTokenizationReady() and tokenizedDispatchers[eventName] ~= nil then
-            -- Private routing: this client may not hold the real seed yet. Wails decides; only
-            -- 'ban' falls through to the honeypot below.
             local state = privateRouting.plaintextState(sender)
             if state == 'allow' then return false end
             if state == 'drop' then
@@ -1012,7 +828,6 @@ if isServer then
         return fanoutProtectedEvent(eventName, ...)
     end
 
-    -- Hands one dispatch to every registered handler; the pass-through layer.
     fanoutProtectedEvent = function(eventName, ...) LPH_ATTRIBUTES(VM(NONE))
         local callbacks = protectedEventCallbacks[eventName]
         if type(callbacks) ~= 'table' then return nil end
@@ -1031,7 +846,6 @@ if isServer then
 
         local packedArgs = originalTablePack(...)
         local callbackCount = #callbacks
-        -- Built once per callback list rather than concatenated for every handler of every dispatch.
         local threadName = callbacks.threadName
         if threadName == nil then
             threadName = 'event ' .. eventName .. ' [wails-installed-dispatch]'
@@ -1042,14 +856,10 @@ if isServer then
             if entry.active == true then
                 local callback = entry.callback
                 if type(originalCitizenCreateThreadNow) == 'function' then
-                    -- FiveM's native event routine starts every registered handler in its own
-                    -- CreateThreadNow coroutine. Preserve that yield/error isolation after the
-                    -- one-per-dispatch authorization step instead of serializing siblings here.
                     originalCitizenCreateThreadNow(function()
                         callback(originalTableUnpack(packedArgs, 1, packedArgs.n))
                     end, threadName)
                 else
-                    -- Non-FiveM test/fallback runtimes may not expose the scheduler primitive.
                     callback(originalTableUnpack(packedArgs, 1, packedArgs.n))
                 end
             end
@@ -1057,8 +867,6 @@ if isServer then
         return nil
     end
 
-    -- What Wails says a plaintext arrival from this sender means (private routing only): 'allow',
-    -- 'ban' or 'drop'. Only 'allow' is cached, for a second; a refusal or error answers 'allow'.
     function privateRouting.plaintextState(sender)
         local now = originalGetGameTimer()
         local entry = privateRouting.plaintext[sender]
@@ -1078,8 +886,6 @@ if isServer then
         return state
     end
 
-    -- The decoy route of a protected event: the name a client derives from the seed in GlobalState.
-    -- Nothing honest ever sends on it, so a trigger is a report, whatever it carries.
     function privateRouting.ensureDecoy(eventName)
         if privateRouting.decoy == nil or privateRouting.decoyDispatchers[eventName] ~= nil then return end
         if originalType(originalRegisterNetEvent) ~= 'function' then return end
@@ -1095,9 +901,6 @@ if isServer then
         privateRouting.decoyDispatchers[eventName] = ok and (registration or true) or nil
     end
 
-    -- Registered lazily: a handler added before the seed lands would otherwise keep only its
-    -- plaintext route for the rest of the boot, and every trigger against it would then look like
-    -- an attack once tokenization goes live.
     local function ensureTokenizedDispatcher(eventName)
         if tokenizedDispatchers[eventName] ~= nil then return true end
         if not eventTokenizationReady() then return false end
@@ -1141,9 +944,6 @@ if isServer then
         return true
     end
 
-    -- A new seed (Wails started after this resource, or restarted): drop the routes under the old
-    -- names and register every protected event under the new ones. Without this, the events this
-    -- resource registered before the seed existed never got a route at all.
     tokenSeedListeners[#tokenSeedListeners + 1] = function()
         local stale = {}
         for eventName, registration in pairs(tokenizedDispatchers) do
@@ -1168,8 +968,6 @@ if isServer then
             if ensureTokenizedDispatcher(eventName) then registered = registered + 1 end
         end
         if registered > 0 and type(originalCreateThread) == 'function' and type(originalWait) == 'function' then
-            -- The seed is published while Wails' own chunk is still loading, before its exports
-            -- answer; report once it is up, for at most ten seconds.
             originalCreateThread(function()
                 for _ = 1, 20 do
                     if wailsRuntimeExportsReady then break end
@@ -1315,11 +1113,6 @@ else
         return value
     end
 
-    -- Some frameworks expose only a small bootstrap file as shared_script and declare the actual
-    -- client Lua files through custom `clientloader` metadata. FiveM then executes those declared
-    -- files with sources such as `@@clientloader: scripts/core/client/main.lua`, not `@core/...`.
-    -- Bind only exact, manifest-declared paths to this resource; an arbitrary executor-selected
-    -- chunk name must not become a managed caller merely by using the clientloader prefix.
     if originalType(originalGetNumResourceMetadata) == 'function'
         and originalType(originalGetResourceMetadata) == 'function'
     then
@@ -1385,11 +1178,6 @@ else
         end
     end
 
-    -- Escrowed Lua reports every one of its frames as source "=?" (short_src "?", currentline -1,
-    -- real linedefined/lastlinedefined), measured on a live client and server 2026-10-05. Such a frame
-    -- names neither a file nor a line, so a resource the installer marked as escrowed (manifest key
-    -- wails_shared_escrow) is attributed to by that source alone. Assigned below, once the
-    -- provenance table exists; in an unmarked resource "=?" stays an unexplained chunk.
     local ESCROW_SOURCE = '=?'
     local ESCROW_CALLSITE_FILE = '?escrow'
     local isEscrowResource
@@ -1398,24 +1186,16 @@ else
     local function managedCallerInfo(nativeName)
         if originalType(originalDebugGetInfo) ~= 'function' then return false end
         local expectedPrefix = '@' .. currentResourceName .. '/'
-        -- WaveShield gathers the complete Lua stack (up to 100 frames). Export proxies and
-        -- framework callback layers can put the originating resource beyond a shallow scan.
         for level = 3, 100 do
             local info = originalDebugGetInfo(level, 'Sl')
             if not info then break end
             local sourceName = info.source
-            -- Cfx names ordinary resource chunks with a double-at Lua source (`@@core/file.lua`)
-            -- so debug.short_src is rendered as `@core/file.lua`. Keep the full, non-truncated
-            -- source for callsite lines but normalize that one Cfx display marker before matching
-            -- the owning resource. A declared `@@clientloader: ...` chunk is a separate format and
-            -- remains bound to its exact manifest metadata below.
             if originalType(sourceName) == 'string'
                 and originalStringSub(sourceName, 1, 2) == '@@'
                 and originalStringSub(sourceName, 1, 16) ~= '@@clientloader: '
             then
                 sourceName = originalStringSub(sourceName, 2)
             end
-            -- No file and no line to hand over: the server verifies this caller by resource alone.
             if sourceName == ESCROW_SOURCE and isEscrowResource() then
                 return { file = ESCROW_CALLSITE_FILE, line = 1, opaque = true }
             end
@@ -1478,12 +1258,6 @@ else
 
     clientManagedCallerInfo = managedCallerInfo
 
-    -- Full-stack provenance for AntiCodeInjection. managedCallerInfo stops at the first frame of this
-    -- resource because an event intent needs only that frame; injected code that calls a native
-    -- through a framework helper puts exactly such a frame on the stack. Here every Lua frame must be
-    -- accounted for, and a frame naming a file has to agree with that file: a chunk name is whatever
-    -- the executor chose, the file this client downloaded is not. Captured at load, before any
-    -- injected code can replace LoadResourceFile or the string library.
     local provenance = {
         ownPrefix = '@' .. originalStringLower(currentResourceName or '') .. '/',
         ownExact = {}, ownPatterns = {}, externalResources = {},
@@ -1491,8 +1265,6 @@ else
         loadResourceFile = LoadResourceFile, getInfo = originalDebugGetInfo,
         gmatch = string.gmatch, match = string.match, toNumber = tonumber,
     }
-    -- This file's own chunk name as the runtime reports it, not as it is expected to be spelled.
-    -- Called directly: through pcall, level 1 would be pcall itself.
     if originalType(originalDebugGetInfo) == 'function' then
         local selfInfo = originalDebugGetInfo(1, 'S')
         provenance.selfSource = originalType(selfInfo) == 'table' and selfInfo.source or nil
@@ -1543,7 +1315,6 @@ else
         end
     end
 
-    -- The installer's marker, read once (manifest metadata does not change inside a running VM).
     local escrowMarked = nil
     isEscrowResource = function()
         if escrowMarked ~= nil then return escrowMarked end
@@ -1563,11 +1334,6 @@ else
         return false
     end
 
-    -- ox_lib loads imports/<module>/ lazily and names the chunk after no real file: its own loader
-    -- (resource/init.lua) '@ox_lib/<module>/<context>.lua', the init.lua other resources include
-    -- '@ox_lib/imports/<module>/<context>.lua', both over shared.lua .. '\n' .. <context>.lua. Such a
-    -- frame is judged against exactly that text (path '\1<module>/<context>', see provenance.file),
-    -- so a line or a function header the module does not have is still forged.
     function provenance.oxLibModule(path, imported)
         local module, context = provenance.match(path,
             imported and '^imports/([%w_]+)/(%a+)%.lua$' or '^([%w_]+)/(%a+)%.lua$')
@@ -1585,7 +1351,6 @@ else
         return chunk
     end
 
-    -- class, resource to read the file from, path inside it. Uncached; see provenance.classify.
     function provenance.classifyUncached(source)
         if originalType(source) ~= 'string' then return 'foreign' end
         if source == provenance.selfSource then
@@ -1609,23 +1374,19 @@ else
             if not provenance.loaderStubDeclared then return 'forged-file' end
             return 'wails', 'Wails', 'stuff/clientloader/clientloader.lua'
         end
-        -- An escrowed frame: attributed to this resource, with no file or line to check it against.
         if source == ESCROW_SOURCE then return isEscrowResource() and 'opaque' or 'foreign' end
         if originalStringSub(lower, 1, 1) ~= '@' then return 'foreign' end
         local slash = originalStringFind(lower, '/', 2, true)
         if not slash then return 'foreign' end
-        -- './client/main.lua' is declared as 'client/main.lua'; the chunk name may keep the dots.
         local path = originalStringGsub(originalStringGsub(originalStringSub(name, slash + 1), '^%./', ''), '/%./', '/')
         if originalStringSub(lower, 1, slash) == provenance.ownPrefix then
             local relative = originalStringLower(path)
-            -- An unreadable manifest cannot tell a declared file from a forged one: not judged.
             if not provenance.manifestKnown or provenance.declared(relative) then
                 return 'own', currentResourceName, path
             end
             if provenance.ownPrefix == '@ox_lib/' then
                 local module, context = provenance.oxLibModule(path, false)
                 local dir = module and originalStringLower('imports/' .. module .. '/')
-                -- The globs match any module name; ox_lib loads nothing for a module with no text.
                 if dir and (provenance.declared(dir .. 'shared.lua') or provenance.declared(dir .. context .. '.lua'))
                     and provenance.file(currentResourceName, '\1' .. module .. '/' .. context)
                 then
@@ -1646,9 +1407,6 @@ else
         return 'foreign'
     end
 
-    -- Every guarded native call and every local TriggerEvent classifies each frame of its stack, and
-    -- the answer depends only on the chunk name and on manifest data read once at load. Cached per
-    -- chunk name; bounded because injected code picks its own names, past the bound it is computed.
     provenance.classified, provenance.classifiedCount = {}, 0
     function provenance.classify(source)
         if originalType(source) ~= 'string' then return 'foreign' end
@@ -1673,9 +1431,6 @@ else
         else
             ok, text = originalPcall(provenance.loadResourceFile, resourceName, path)
         end
-        -- A file that is not Lua text at all (escrow ciphertext starts with FXAP, a precompiled chunk
-        -- has NUL bytes) cannot be checked against a line: not judged. The readable files of an
-        -- escrowed resource (escrow_ignore) are judged like any other file.
         if not ok or originalType(text) ~= 'string' or #text == 0 or #text > 8388608
             or originalStringSub(text, 1, 4) == 'FXAP' or originalStringFind(text, '\0', 1, true) ~= nil
         then
@@ -1695,7 +1450,6 @@ else
         return entry
     end
 
-    -- A frame's claim against its file: the line exists and a function starts on its header line.
     function provenance.frameVerdict(info, resourceName, path)
         local currentLine = provenance.toNumber(info.currentline) or -1
         local lineDefined = provenance.toNumber(info.linedefined) or -1
@@ -1720,8 +1474,6 @@ else
         return verdict
     end
 
-    -- The direct caller's line has to name the native, InvokeNative or an alias the file assigns
-    -- it to. A file that never names it at all (obfuscated or built dynamically) is not judged.
     function provenance.callsite(resourceName, path, line, nativeName)
         local entry = provenance.file(resourceName, path)
         if not entry or line < 1 or line > entry.count then return true end
@@ -1747,10 +1499,6 @@ else
         return false
     end
 
-    -- Bridge intents follow the rule natives already use: a file of a declared external resource is
-    -- the caller when its call line names the native (or an alias the file assigns it to). The file
-    -- must be readable and the frame must pass the same header check as every other file; a chunk
-    -- name alone is never enough.
     externalCallsiteVerified = function(info, source, nativeName)
         if originalType(nativeName) ~= 'string' or originalType(source) ~= 'string' then return nil end
         local class, resourceName, path = provenance.classify(source)
@@ -1765,18 +1513,14 @@ else
         return line
     end
 
-    -- nil when every frame is accounted for, else the finding. allowRuntimeCaller: thread starts
-    -- whose direct caller is the Cfx runtime itself (its SetTimeout starts a thread).
+    -- never call this in a tail call (return f(...)), the resource frame is gone then
     function provenance.check(nativeName, allowRuntimeCaller)
         local getInfo = provenance.getInfo
         if originalType(getInfo) ~= 'function' then return nil end
         local accounted, direct, wrapperTail = false, nil, false
-        -- Level 2 up: this file's own frames (this function, the guard, the wrapper) are skipped
-        -- by class, so the walk does not depend on how deep the guard is nested.
         for level = 2, 100 do
             local info = getInfo(level, 'Slt')
             if originalType(info) ~= 'table' then break end
-            -- Native frames (C; 'J' in fengari) carry no chunk name of their own.
             if info.what == 'Lua' or info.what == 'main' then
                 local class, resourceName, path = provenance.classify(info.source)
                 if class == 'foreign' or class == 'forged-file' then
@@ -1825,8 +1569,6 @@ else
     end
     clientCallerProvenance = provenance.check
 
-    -- Who replaced a global slot: the replacing function's own chunk, judged like a stack frame.
-    -- A native function (C) carries no chunk and is not judged: `print = Citizen.Trace` is legal.
     function provenance.judgeFunction(fn)
         local getInfo = provenance.getInfo
         if originalType(getInfo) ~= 'function' or originalType(fn) ~= 'function' then return nil end
@@ -1849,7 +1591,6 @@ else
     end
     clientFunctionProvenance = provenance.judgeFunction
 
-    -- Pass-through check: is this dispatch the server's own net event. Runs for every net event.
     local authoritativeServerCallback = function() LPH_ATTRIBUTES(VM(NONE))
         if type(originalRawget) ~= 'function' or originalRawget(_G, 'source') ~= 65535
             or type(originalGetInvokingResource) ~= 'function'
@@ -1860,12 +1601,6 @@ else
         return ok and (invokingResource == nil or invokingResource == false)
     end
 
-    -- Local Cfx events legitimately cross resource/VM boundaries (for example
-    -- es_extended -> skinchanger). The sender-side localEventDispatchActive flag is intentionally
-    -- VM-local and cannot authorize the receiver. Accept that receiver path only when Cfx names a
-    -- different, currently running resource whose live manifest carries this exact integration
-    -- marker. Server-originated events, same-VM raw calls and uninstrumented callers retain their
-    -- existing independent checks below.
     local function installedResourceCrossResourceLocalCallback(eventName)
         if not validEventName(eventName) then return false end
         if type(originalGetInvokingResource) ~= 'function'
@@ -1892,10 +1627,6 @@ else
         return stateOk and (resourceState == 'started' or resourceState == 'starting')
     end
 
-    -- A local trigger this wrapper blocks is reported when its sender cannot be legitimate: the
-    -- txAdmin monitor (menus inject TriggerEvent('esx_ambulancejob:revive') and friends there; txAdmin
-    -- itself only raises chat suggestions and its freecam hooks locally), or a resource that is not
-    -- running at all. Throttled per event.
     local foreignTriggerReportedAt = {}
     local function reportForeignLocalTrigger(eventName)
         if not wailsRuntimeExportsReady or type(originalGetInvokingResource) ~= 'function' then return end
@@ -1929,8 +1660,6 @@ else
         end)
     end
 
-    -- The decision for a net event that is neither the server's nor ignored: virtualized. Same
-    -- conditions in the same order as the single wrapper had; true means drop the dispatch.
     local function foreignLocalDispatchBlocked(eventName)
         if not installedResourceCrossResourceLocalCallback(eventName)
             and localEventDispatchActive[eventName] ~= true
@@ -1944,10 +1673,6 @@ else
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
         return function(...) LPH_ATTRIBUTES(VM(NONE))
-            -- A target resource can initialize before Wails in the client resource order. Until
-            -- the provider's own start event completes, this wrapper must stay transparent so
-            -- framework bootstrap traffic is not held behind an authorization bridge that does
-            -- not exist yet.
             if wailsRuntimeBootstrapPending() then return callback(...) end
             if not wailsRuntimeExportsReady then
                 dropDiagnostics.notReady(eventName)
@@ -1987,13 +1712,6 @@ else
         end
     end
 
-    -- AntiCodeInjection for local events. Menus revive through the framework by injecting
-    -- TriggerEvent('esx_ambulancejob:revive') into es_extended or the ambulance script; the receiver
-    -- trusts a local event from an instrumented resource, and the handler then revives from the
-    -- script's own file with a valid witness. Only the sender's stack tells injected code apart, so
-    -- every local trigger runs the full provenance walk. Wails answers true only while the detection
-    -- is on, and only then is the event dropped. The report is throttled per event and finding; the
-    -- walk and the block decision are per call.
     local localTriggerDecisions = { at = {}, blocked = {}, count = 0 }
     local function injectedLocalTriggerBlocked(eventName)
         if not wailsRuntimeExportsReady or not installedGuardSwitches.codeInjection
@@ -2023,10 +1741,6 @@ else
         return blocked
     end
 
-    -- txAdmin's monitor only carries the guard block: its own events stay untouched, injected ones
-    -- (the menus' favourite target) go through the same walk.
-    -- injectedLocalTriggerBlocked answers false at once while AntiCodeInjection is off; the
-    -- pass-throughs below read the switch first so that case never leaves them.
     if guardOnly and type(originalTriggerEvent) == 'function' then
         TriggerEvent = function(eventName, ...) LPH_ATTRIBUTES(VM(NONE))
             if originalType(eventName) == 'string' and not isCfxLocalExportEvent(eventName)
@@ -2039,8 +1753,6 @@ else
         end
     end
 
-    -- A local trigger into a network-registered handler: managed-caller provenance, then the
-    -- dispatch with the local-dispatch flag held. Virtualized.
     local function triggerNetEventLocally(eventName, ...)
         if not managedCallerInfo('TriggerEvent') then
             dropDiagnostics.report('local-trigger-no-caller', eventName)
@@ -2070,9 +1782,6 @@ else
             if installedGuardSwitches.codeInjection and injectedLocalTriggerBlocked(eventName) then
                 return nil
             end
-            -- A purely local event cannot enter a network-registered handler. Preserve ordinary
-            -- framework initialization even when its source is an external manifest chunk; only
-            -- local dispatch into a net-safe event needs managed-caller provenance.
             if clientNetworkEvents[eventName] ~= true then
                 return originalTriggerEvent(eventName, ...)
             end
@@ -2086,9 +1795,6 @@ else
     local function acquireInstalledEventAuthorizer()
         if not wailsRuntimeExportsReady then return nil end
         if type(installedEventAuthorizer) == 'function' then return installedEventAuthorizer end
-        -- Wails can be earlier in server.cfg yet still be loading its client export while a
-        -- managed framework fires its first callback. Probe at most four times per second while
-        -- that call continues over the server-owned bootstrap route.
         if type(originalGetGameTimer) == 'function' then
             local now = originalGetGameTimer()
             if type(now) == 'number' and lastInstalledEventAuthorizerProbeAt ~= nil then
@@ -2115,15 +1821,9 @@ else
         if rpcName == false then return false, 'invalid-callback-name' end
         if type(caller) ~= 'table' then return false, 'no-managed-caller' end
         local authorizer = acquireInstalledEventAuthorizer()
-        -- Pre-Wails calls have already taken the native route in the outer wrapper. From this point
-        -- onward the caller is proven and may temporarily retain its route only while the live
-        -- provider finishes exposing its opaque bridge.
         if type(authorizer) ~= 'function' then return nil, 'pending' end
         local ok, result = originalPcall(authorizer, eventName, caller.file, caller.line, rpcName or '')
         if ok ~= true then
-            -- A Wails resource restart invalidates the previously returned closure while target
-            -- resource VMs keep running. Drop the stale cache and preserve this startup call; the
-            -- next invocation probes the new bridge.
             installedEventAuthorizer = nil
             lastInstalledEventAuthorizerProbeAt = nil
             return nil, 'pending'
@@ -2139,10 +1839,6 @@ else
         local originalTrigger = record.latent and originalTriggerLatentServerEvent or originalTriggerServerEvent
         if type(originalTrigger) ~= 'function' then return nil end
 
-        -- Send on the tokenized name once the seed is available, with the routing signature as the
-        -- leading argument. Staying on the plaintext name until then is not a weakness: the server
-        -- only treats a plaintext arrival as an attack once it holds the same seed, so both sides
-        -- switch over together.
         local sendName = record.eventName
         local signature = nil
         refreshEventSubstitution()
@@ -2191,10 +1887,6 @@ else
     end
 
     local function authorizeAndDispatchInstalledServerEvent(record)
-        -- The original event path must remain live until Wails has delivered the session-bound
-        -- bridge. Otherwise framework startup requests are held behind the very player bootstrap
-        -- they are required to complete, leaving FiveM on "Awaiting scripts". The server owns the
-        -- synchronized switch and accepts this path only while protection is not ready.
         local bootstrapAllowed, bootstrapState = authorizeInstalledServerEvent(
             record.eventName,
             record.caller,
@@ -2207,10 +1899,6 @@ else
         return nil
     end
 
-    -- WaveShield's GenerateEventSignature. GetNetworkTime is synchronised to the server's clock,
-    -- which is what lets the server validate the stamp against its own GetGameTimer; the sequence
-    -- makes two triggers inside the same millisecond distinct so neither looks like a replay of
-    -- the other.
     local routingSequence = math.random(1000, 9999)
     local lastRoutingStamp = 0
 
@@ -2245,12 +1933,8 @@ else
         return originalTrigger(tokenName, signature, ...)
     end
 
-    -- The managed send: caller walk, injected-caller report, authorization and dispatch. Virtualized.
-    -- Reached from the pass-throughs below by tail call, so managedCallerInfo sees the resource's
-    -- caller at the same stack level as before.
     local function sendManagedServerEvent(eventName, ...)
         local caller = managedCallerInfo('TriggerServerEvent')
-        -- No frame of this resource's files: authorizeInstalledServerEvent drops it below. Say so.
         if originalType(caller) ~= 'table' and reportInjectedServerEvent then
             reportInjectedServerEvent('TriggerServerEvent', eventName)
         end
@@ -2293,23 +1977,6 @@ else
         end
     end
 
-    -- The raw network bridges. Cfx implements TriggerServerEvent as msgpack_pack_args plus a global
-    -- lookup of TriggerServerEventInternal, so the wrappers above are only one way in: a resource that
-    -- packs its own payload and calls the bridge (sky_phone's bridge/network.lua does, for its only
-    -- callback channel) never reaches them, arrives under its plaintext name without a signature and
-    -- trips the plaintext route. The bridges get the same decision as the public API, applied to the
-    -- packed payload: tokenized name, routing signature as the leading argument, the managed-caller
-    -- and bridge-intent steps for a call from the resource itself. Calls this file already routed
-    -- (the public wrappers forward through here), ignored events and anything before the seed lands
-    -- go to the primitive untouched.
-    --
-    -- The signature is spliced into the payload bytes: a packed call is one MessagePack array of its
-    -- arguments, so the leading element goes in behind the array header. Decoding and re-encoding
-    -- would change nil holes and number types, and costs a pass over every callback. The layout is
-    -- probed against msgpack.pack_args when this file loads; if the runtime does not produce it the
-    -- bridges stay untouched, which is the behaviour from before this block existed.
-    -- One table, one local: this is the client branch's main scope and it is close to the 200-local
-    -- limit.
     local bridge = { byte = string.byte, char = string.char, layoutOk = false }
     originalPcall(function()
         bridge.raw = _G.TriggerServerEventInternal
@@ -2323,8 +1990,6 @@ else
         bridge.layoutOk = twoOk and noneOk and two == '\146\161a\161b' and none == '\144'
     end
 
-    -- Returns the payload with `element` (a short ASCII string) as a new first argument, or nil when
-    -- the payload is not an array this function can extend.
     function bridge.prepend(payload, element)
         local length = #element
         if length > 255 then return nil end
@@ -2354,8 +2019,6 @@ else
         return nil
     end
 
-    -- First argument of a packed call when it is a string: the callback name an RPC transport
-    -- (esx:triggerServerCallback and friends) carries, which the bridge intent binds to.
     function bridge.firstString(payload)
         local head = bridge.byte(payload, 1)
         local offset
@@ -2392,16 +2055,12 @@ else
         return bridge.raw(sendName, sendPayload, #sendPayload)
     end
 
-    -- The managed send for a bridge call: caller walk, injected-caller report, authorization,
-    -- dispatch. Virtualized, like sendManagedServerEvent, and reached by tail call for the same
-    -- reason: managedCallerInfo has to see the resource's own frame.
     function bridge.sendManaged(latent, eventName, payload, bps)
         local caller = managedCallerInfo(latent and 'TriggerLatentServerEvent' or 'TriggerServerEvent')
         if originalType(caller) ~= 'table' and reportInjectedServerEvent then
             reportInjectedServerEvent(latent and 'TriggerLatentServerEvent' or 'TriggerServerEvent', eventName)
         end
         local args = { n = 0 }
-        -- Only an RPC transport has a callback name to bind; installedRpcName answers nil for the rest.
         if installedRpcName(eventName, 'probe') ~= nil then
             local first = bridge.firstString(payload)
             if first ~= nil then args[1], args.n = first, 1 end
@@ -2414,8 +2073,6 @@ else
         return nil
     end
 
-    -- Whether this call is one this file has to route: not already a routed name, not ignored, and
-    -- the seed is there. Pass-through layer, no decisions beyond that.
     bridge.eligible = function(eventName, payload) LPH_ATTRIBUTES(VM(NONE))
         if originalType(payload) ~= 'string' or not validEventName(eventName) then return false end
         if not refreshEventSubstitution() then return false end
@@ -2471,8 +2128,6 @@ local persistentObservationNatives = {
 }
 
 local observationDetailKey = function(nativeName, detail) LPH_ATTRIBUTES(VM(NONE))
-    -- Movement destinations on a 10m grid: a script moving the player every frame is still
-    -- throttled, a jump to somewhere new is not.
     if originalType(detail) == 'table' and detail.x ~= nil and detail.y ~= nil then
         return originalTostring(originalMathFloor((tonumber(detail.x) or 0) / 10)) .. ':'
             .. originalTostring(originalMathFloor((tonumber(detail.y) or 0) / 10))
@@ -2501,8 +2156,6 @@ local vehicleStateDetail = function(vehicle, value) LPH_ATTRIBUTES(VM(NONE))
     return { entityNetId = entityNetId, value = value }
 end
 
--- Argument pickers for the hooks below: which argument is the observed detail. Shared, so the
--- per-call resolvers are not a closure each.
 local hookArgument = {
     first = function(value) LPH_ATTRIBUTES(VM(NONE)) return value end,
     second = function(_, value) LPH_ATTRIBUTES(VM(NONE)) return value end,
@@ -2511,8 +2164,6 @@ local hookArgument = {
     fifth = function(_, _, _, _, value) LPH_ATTRIBUTES(VM(NONE)) return value end,
     yes = function() LPH_ATTRIBUTES(VM(NONE)) return true end,
     no = function() LPH_ATTRIBUTES(VM(NONE)) return false end,
-    -- A false toggle cannot travel as the detail on the client (sendObservation sends the target in
-    -- its place), so the client side gets 1/0. The server keeps the boolean its rules evaluate.
     toggle = function(_, value) LPH_ATTRIBUTES(VM(NONE))
         if isServer then return value end
         return (value == true or value == 1) and 1 or 0
@@ -2526,27 +2177,16 @@ local provenanceCheckedNatives = {
     SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
     NetworkResurrectLocalPlayer = true,
     SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
-    -- Invincibility a script holds on the player (creator, spawn protection) excuses AntiInvincible.
     SetEntityInvincible = true, SetPlayerInvincible = true, SetEntityCanBeDamaged = true,
-    -- Attribution and the settle window excuse a camera from the freecam checks.
     CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
     DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
-    -- A resource that dresses the player excuses that change from AntiChangeOutfit; a menu's
-    -- "change outfit" from injected code must not. Scripts call these in bursts, so they stay out of
-    -- the injection guard and only withhold the witness (client.lua's OutfitObservationNatives).
     SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
     SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
-    -- A plate an integrated resource sets on the occupied vehicle excuses AntiVehiclePlateChanger
-    -- (client.lua's recordInstalledPlateAction); one set from injected code must not.
     SetVehicleNumberPlateText = true,
-    -- Infinite ammo and stamina a script grants itself (arena and minigame servers) excuse
-    -- InfiniteAmmo/AntiNoReload and AntiInfiniteStamina (client.lua's installedAmmoHolders and
-    -- installedStaminaActionAt); the same calls from injected code must not.
     SetPedInfiniteAmmo = true, SetPedInfiniteAmmoClip = true,
     RestorePlayerStamina = true, ResetPlayerStamina = true,
 }
 
--- The send half of an observation: the provenance flag and the export call. Virtualized.
 local function sendObservation(action, nativeName, target, detail)
     if isServer then
         if action == 'entity' then
@@ -2562,15 +2202,10 @@ local function sendObservation(action, nativeName, target, detail)
         end)
         return
     end
-    -- An observation the server turns into a witness or an attribution, made by code the provenance
-    -- walk does not account for (injected or forged), is flagged; Wails refuses it while
-    -- AntiCodeInjection is on. The injection guard below reports these natives itself.
     local unmanaged = nil
     if provenanceCheckedNatives[nativeName] == true and originalType(clientCallerProvenance) == 'function' then
         local callerOk, finding = originalPcall(clientCallerProvenance, nativeName, false)
         unmanaged = callerOk and finding ~= nil or nil
-        -- SetPedMoveRateOverride runs every frame and stays out of the per-call guard; its throttled
-        -- observation (once per 5s) is where an injected call is reported.
         if unmanaged and nativeName == 'SetPedMoveRateOverride' then
             pcall(function()
                 originalExports.Wails:ReportInstalledInjection(nativeName, nil, finding)
@@ -2582,20 +2217,10 @@ local function sendObservation(action, nativeName, target, detail)
     end)
 end
 
--- The pass-through half: readiness and the per-native throttle, then the send as a statement (not a
--- tail call - sendObservation runs provenance.check, see the note at the top of this file).
 local observe = function(action, nativeName, target, detail) LPH_ATTRIBUTES(VM(NONE))
     if not wailsRuntimeExportsReady then return end
     local now = GetGameTimer()
     if action ~= 'entity' then
-        -- Server-side observations are per player, so the throttle has to be keyed per player too.
-        -- Keyed by native alone, the common framework pattern of looping over GetPlayers() and
-        -- calling the same native for each of them (teleport, protection, model) collapsed into a
-        -- single observation: everyone after the first player got no authorised-action window and
-        -- could be banned for an action their own server performed. The interval itself is
-        -- unchanged, so a single player can still trigger no more observations than before.
-        -- lastObservation therefore grows with natives x player slots, which is bounded by
-        -- maxClients and holds two small values per entry.
         local observationKey = action .. '\0' .. nativeName
         if isServer then
             observationKey = observationKey .. '\0' .. originalTostring(tonumber(target) or target)
@@ -2608,11 +2233,6 @@ local observe = function(action, nativeName, target, detail) LPH_ATTRIBUTES(VM(N
         then
             return
         end
-        -- Overwrite the existing entry rather than replacing it. lastObservation grows with
-        -- natives x player slots and every accepted observation used to allocate a fresh
-        -- two-field table for a key that almost always already had one. The entry is private to
-        -- this throttle and is only ever read through the comparison above, so rewriting the two
-        -- fields is indistinguishable from swapping the table.
         if originalType(previous) == 'table' then
             previous.at, previous.detail = now, detailKey
         else
@@ -2622,7 +2242,6 @@ local observe = function(action, nativeName, target, detail) LPH_ATTRIBUTES(VM(N
     sendObservation(action, nativeName, target, detail)
 end
 
--- The entity helpers below only answer "which player does this call act on"; pass-through layer.
 local clientPed = function(entity) LPH_ATTRIBUTES(VM(NONE))
     return not isServer and entity == PlayerPedId() and entity or nil
 end
@@ -2668,11 +2287,6 @@ local vehicleTarget = function(vehicle) LPH_ATTRIBUTES(VM(NONE))
         and vehicle or nil
 end
 
--- In monitor nothing is observed: txAdmin's own teleports and heals must never mint a witness, and
--- the injection guard below wraps the untouched natives there.
--- On the client Wails acts on exactly the provenance-checked observations (the server's witnesses
--- and weapon attributions, client.lua's script-camera tracking) and dropped every other one, so only
--- those natives get an observing hook there; the injection guard still wraps the rest.
 local function installHook(nativeName, action, predicate, detailResolver)
     if guardOnly then return end
     if not isServer and provenanceCheckedNatives[nativeName] ~= true then return end
@@ -2698,7 +2312,6 @@ end
 
 local function installEntityIntentHook(nativeName, modelResolver)
     if guardOnly then return end
-    -- Entity intents are a server-side authority; a client one was never acted on.
     if not isServer then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
@@ -2714,7 +2327,6 @@ local entityModel = function(entity) LPH_ATTRIBUTES(VM(NONE))
     return GetEntityModel(entity)
 end
 
--- Where the native sends the player: the server excuses a teleport only if it lands there.
 local coordinateDestination = function(_, x, y, z) LPH_ATTRIBUTES(VM(NONE))
     x, y, z = tonumber(x), tonumber(y), tonumber(z)
     if isServer or not x or not y or not z then return nil end
@@ -2730,11 +2342,8 @@ installHook('SetPedCoordsKeepVehicle', 'movement', playerPedTarget, coordinateDe
 for _, nativeName in ipairs({ 'SetPedIntoVehicle', 'TaskWarpPedIntoVehicle' }) do
     installHook(nativeName, 'movement', playerPedTarget, vehicleDestination)
 end
--- A script moving the player's own vehicle moves the player with it (garage, interior, impound).
--- Server side only the driver counts: an empty car's network owner is just whoever stands nearby.
 local movedPlayerTarget = function(entity) LPH_ATTRIBUTES(VM(NONE))
     if not isServer then
-        -- playerPedTarget then vehicleTarget, with the one PlayerPedId() read they both made.
         local ped = PlayerPedId()
         if entity == ped then return entity end
         if not entity or entity == 0 then return nil end
@@ -2794,16 +2403,12 @@ for _, nativeName in ipairs({ 'RestorePlayerStamina', 'ResetPlayerStamina' }) do
     installHook(nativeName, 'stamina', playerTarget)
 end
 if not isServer then
-    -- (ped, toggle, weapon) and (ped, toggle): the holder is kept per resource, ped and weapon.
     local ammoState = function(_, toggle, weapon) LPH_ATTRIBUTES(VM(NONE))
         return { on = toggle == true or toggle == 1, weapon = weapon }
     end
     installHook('SetPedInfiniteAmmo', 'weapon', playerPedTarget, ammoState)
     installHook('SetPedInfiniteAmmoClip', 'weapon', playerPedTarget, ammoState)
 end
--- A sprint, swim or move-rate multiplier above the default keeps AntiReplicatedFastRun's lower band
--- quiet for the player. SetPedMoveRateOverride has to be called every frame to hold, so each is
--- observed at most once per 5s: the witness window is minutes long.
 if not isServer then
     local speedObservedAt = {}
     local boostedTarget = function(nativeName, target, value) LPH_ATTRIBUTES(VM(NONE))
@@ -2852,10 +2457,6 @@ for _, nativeName in ipairs({
     installHook(nativeName, 'weapon', playerPedTarget)
 end
 installHook('GiveWeaponToPed', 'weapon', playerPedTarget, hookArgument.second)
--- Same first two parameters as GiveWeaponToPed and the same meaning. Framework spawn loadouts
--- reach for it constantly (ESX job scripts in particular), and without the hook every weapon
--- handed over this way was unattributed by construction - the player was then banned for their
--- own loadout. The server normalises it back to GiveWeaponToPed before pushing the attribution.
 installHook('GiveDelayedWeaponToPed', 'weapon', playerPedTarget, hookArgument.second)
 installHook('RemoveWeaponFromPed', 'weapon', playerPedTarget, hookArgument.second)
 installHook('RemoveAllPedWeapons', 'weapon', playerPedTarget, hookArgument.yes)
@@ -2869,7 +2470,6 @@ installEntityIntentHook('CreatePedInsideVehicle', hookArgument.third)
 installEntityIntentHook('ClonePed', entityModel)
 installEntityIntentHook('ClonePedEx', entityModel)
 
--- Client-only from here; of the observing hooks only the camera ones install (see installHook).
 if not isServer then
     for _, nativeName in ipairs({
         'SetWeaponDamageModifier', 'SetWeaponDamageModifierThisFrame', 'N_0x4757f00bc6323cfe',
@@ -2930,12 +2530,6 @@ if not isServer then
         installHook(nativeName, 'voice', nil, hookArgument.first)
     end
 
-    -- Injection guard (AntiCodeInjection). Spawn/kill natives are only ever called by this
-    -- resource's own files; code a menu injected into the resource (MachoInjectResource and the
-    -- like) runs in a chunk that is none of them, so no frame on the stack belongs to the resource.
-    -- Installed last so it wraps every hook above, and on Citizen.InvokeNative for menus that call
-    -- the hash directly. A tripwire, not a wall: injected code shares this Lua state. Wails decides
-    -- whether the finding counts (its own switch, off by default).
     local injectionGuardNatives = {
         CreateVehicle = 0xAF35D0D2583051B0, CreatePed = 0xD49F9B0955C367DE,
         CreatePedInsideVehicle = 0x7DD959874C1FD534, CreateObject = 0x509D5878EB39E842,
@@ -2948,8 +2542,6 @@ if not isServer then
         ApplyDamageToPed = 0x697157CED63F18D4, GiveWeaponToPed = 0xBF0FD6E56C964FCB,
         GiveDelayedWeaponToPed = 0xB282DC6EBD803C75, NetworkExplodeVehicle = 0x301A42153C9AD707,
         ExplodeVehicle = 0xBA71116ADF5B514C, ExplodePedHead = 0x2D05CED3A38D0F3A,
-        -- What injected threads in the leaked Macho menus do once they run: take over entities,
-        -- throw and attach them, jack, delete, spectate, ragdoll and godmode.
         NetworkRequestControlOfEntity = 0xB69317BF5E782347, AttachEntityToEntity = 0x6B9BBD38AB0796DF,
         AttachEntityToEntityPhysically = 0xC3675780C92F90F9, ClearPedTasksImmediately = 0xAAA34F8A7CB32098,
         SetEntityVelocity = 0x1C99BB7B6E96D16F, ApplyForceToEntity = 0xC5F68BE9613E2D18,
@@ -2958,10 +2550,6 @@ if not isServer then
         SetPedToRagdoll = 0xAE99FB955581844A, SetEntityInvincible = 0x3882114BDE571AD4,
         SetPlayerInvincible = 0x239528EACDC3E7DE, SetEntityProofs = 0xFAEE099C6F890BB8,
         SetEntityVisible = 0xEA1C610A04DB6BBB, GiveWeaponComponentToPed = 0xD966D51AA5B28BB9,
-        -- Every other native this file hooks, without a hash (named calls only). Natives scripts
-        -- call every frame stay out: SetPedMoveRateOverride, SetVehicleEngineTorqueMultiplier,
-        -- SetWeaponDamageModifierThisFrame, DrawSprite, the control/cursor/keyboard/scaleform/
-        -- texture-dict requests. client.lua's InstalledInjectionNativeNames mirrors this list.
         SetEntityCoords = false, SetEntityCoordsNoOffset = false, SetPedCoordsKeepVehicle = false,
         SetPedIntoVehicle = false, TaskWarpPedIntoVehicle = false, StartPlayerTeleport = false,
         NetworkStartSoloTutorialSession = false, NetworkEndTutorialSession = false,
@@ -3027,8 +2615,6 @@ if not isServer then
             originalExports.Wails:ReportInstalledInjection(nativeName, eventName)
         end)
     end
-    -- reportInjectedCall returns at once unless Wails is ready and AntiCodeInjection is on; the
-    -- pass-throughs read both first. The call stays a statement (see the note at the top).
     for nativeName, hash in pairs(injectionGuardNatives) do
         if hash then injectionGuardHashes[hash] = nativeName end
         local original = _G[nativeName]
@@ -3054,14 +2640,9 @@ if not isServer then
             return originalInvokeNative(hash, ...)
         end
         Citizen.InvokeNative = guardedInvokeNative
-        -- The Tier A watcher below compares against this table: our wrapper is the expected slot.
         originalCitizenInternals.InvokeNative = guardedInvokeNative
     end
 
-    -- AntiExecutorApi and AntiThreadInjection. One table, not a row of locals: this block shares the
-    -- main chunk's 200-local budget. The menus call MachoHookNative and friends inside code they
-    -- inject, so the executor hands its API to the target runtime, either as globals or in an
-    -- environment it passes along (MachoInjectResource2). No legitimate script defines these names.
     local executorGuard = {
         apiNames = {
             'MachoHookNative', 'MachoUnhookNative', 'MachoInjectResource', 'MachoInjectResource2',
@@ -3082,6 +2663,7 @@ if not isServer then
             originalExports.Wails:ReportInstalledExecutorApi(apiName, where)
         end)
     end
+    -- PRESET(FAST), never VM(NONE)
     function executorGuard.scan(environment, where) LPH_ATTRIBUTES(PRESET(FAST))
         if originalType(environment) ~= 'table' then return end
         for index = 1, #executorGuard.apiNames do
@@ -3090,11 +2672,7 @@ if not isServer then
             if readOk and value ~= nil then executorGuard.report(apiName, where) end
         end
     end
-    -- A thread started from code with no frame of this resource's files. Most injected payloads
-    -- begin with CreateThread(function() ... end); this sees them before they do anything. The
-    -- Cfx runtime's own scripts are never injected code.
     function executorGuard.checkThread(kind)
-        -- The walk also feeds AntiExecutorApi (the injected code's environment is scanned below).
         if not wailsRuntimeExportsReady
             or not (installedGuardSwitches.threadInjection or installedGuardSwitches.executorApi)
             or originalType(clientCallerProvenance) ~= 'function'
@@ -3130,9 +2708,6 @@ if not isServer then
             originalExports.Wails:ReportInstalledThreadInjection(kind, finding)
         end)
     end
-    -- checkThread returns at once unless Wails is ready and one of its two switches is on; the
-    -- pass-through reads them first. A direct statement call, so checkThread's stack level 3 is
-    -- still the thread's starter.
     function executorGuard.wrap(kind, original)
         if originalType(original) ~= 'function' then return nil end
         return function(...) LPH_ATTRIBUTES(VM(NONE))
@@ -3154,27 +2729,16 @@ if not isServer then
         executorGuard.citizenSetTimeout = executorGuard.wrap('SetTimeout', originalCitizenWrappedApi.SetTimeout)
         if executorGuard.citizenSetTimeout then
             Citizen.SetTimeout = executorGuard.citizenSetTimeout
-            -- The Tier B watcher below compares against this table: our wrapper is the expected slot.
             originalCitizenWrappedApi.SetTimeout = executorGuard.citizenSetTimeout
         end
     end
 
-    -- Global slot watch (AntiCodeInjection). Menus hook in Lua by replacing a slot of the resource
-    -- they were injected into: a weapon or health getter, print, Citizen.Trace, a debug function.
-    -- Every watched slot is snapshot here, after all of this file's own wrappers; a later change is
-    -- judged by the replacing function's own chunk, like a stack frame. A wrapper from a file the
-    -- resource declares is legitimate, one from injected or forged code is not. A native (C)
-    -- replacement carries no chunk and is not judged. One table, one local (200-local budget).
-    -- Each target is read with two rawgets in the loop itself (library, member) instead of through a
-    -- closure per slot: about 340 slots per resource per pass, one pass every 5s.
     local slotWatch = { reported = {}, groups = {}, groupByLibrary = {} }
     function slotWatch.add(name, libraryName, key)
         local container = libraryName and originalRawget(_G, libraryName) or _G
         if originalType(container) ~= 'table' then return end
         local value = originalRawget(container, key)
         if value ~= nil then
-            -- One group per container (the globals, or one library) with parallel arrays, so the pass
-            -- reads the container once per group and then does one rawget and one compare per slot.
             local groupKey = libraryName or false
             local group = slotWatch.groupByLibrary[groupKey]
             if group == nil then
@@ -3211,7 +2775,6 @@ if not isServer then
             end
         end
     end
-    -- Natives resolve lazily through _G's metatable; pin them so a replacement shows as a change.
     slotWatch.natives = {
         'PlayerPedId', 'GetPlayerPed', 'GetEntityCoords', 'GetEntityHealth', 'GetEntityMaxHealth',
         'GetPedArmour', 'GetEntitySpeed', 'GetEntityVelocity', 'GetEntityHeading', 'IsEntityVisible',
@@ -3235,8 +2798,6 @@ if not isServer then
         end
         slotWatch.add(nativeName, nil, nativeName)
     end
-    -- A slot whose value changed: remember the new value, judge the replacing function by its own
-    -- chunk, report once per slot.
     function slotWatch.judge(group, index, current)
         group.knowns[index] = current
         local name = group.names[index]
@@ -3248,9 +2809,8 @@ if not isServer then
             end)
         end
     end
+    -- PRESET(FAST), never VM(NONE)
     function slotWatch.check() LPH_ATTRIBUTES(PRESET(FAST))
-        -- Skipped while AntiCodeInjection is off. `known` stays at the last judged value, so a hook
-        -- installed meanwhile is still judged on the first check after the switch comes on.
         if not wailsRuntimeExportsReady or not installedGuardSwitches.codeInjection
             or originalType(clientFunctionProvenance) ~= 'function'
         then
@@ -3267,8 +2827,6 @@ if not isServer then
                 if originalType(container) ~= 'table' then container = false end
             end
             local keys, knowns = group.keys, group.knowns
-            -- The common pass is one rawget and one compare per slot and nothing else. A missing
-            -- container reads every slot as nil.
             if container then
                 for index = 1, #keys do
                     local current = readSlot(container, keys[index])
@@ -3288,9 +2846,6 @@ if not isServer then
             return true, wailsAliveHeartbeat
         end)
     end)
-    -- The once-a-second driver runs in every instrumented resource, so it is pass-through layer: it
-    -- only schedules and copies Wails' three guard booleans. The executor scan and the slot watch it
-    -- calls stay virtualized (statements, never tail calls).
     if originalType(originalCreateThread) == 'function' and originalType(originalWait) == 'function' then
         originalCreateThread(function() LPH_ATTRIBUTES(VM(NONE))
             local tick = 0
@@ -3299,7 +2854,6 @@ if not isServer then
                 wailsAliveHeartbeat = originalType(originalGetGameTimer) == 'function'
                     and originalGetGameTimer() or 0
                 tick = tick + 1
-                -- Every 5s (owner call 2026-10-02, was 2s), one tick after the executor scan.
                 if tick % 5 == 1 and wailsRuntimeExportsReady then
                     local polled, codeInjection, threadInjection, executorApi = originalPcall(function()
                         return originalExports.Wails:InstalledGuardState()
@@ -3315,9 +2869,6 @@ if not isServer then
                 if tick % 5 == 0 and installedGuardSwitches.executorApi then
                     executorGuard.scan(executorGuard.resourceGlobals, 'global')
                 end
-                -- Every 5s (owner call 2026-10-02 under Rule 2, was every second), on its own tick of
-                -- the five. A slot swapped and restored inside 5s is not seen; `known` keeps the
-                -- last judged value, so a swap that stays is judged on the next pass.
                 if tick % 5 == 2 then slotWatch.check() end
             end
         end)

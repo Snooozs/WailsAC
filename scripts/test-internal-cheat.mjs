@@ -8,7 +8,7 @@ const client = fs
   .readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8")
   .replace(/\r\n?/g, "\n");
 const endMarker = "        end, 'internalCheat')\n    end\n";
-const blockStart = client.indexOf("    -- AntiInternalCheatV1 / V3 / V4:");
+const blockStart = client.indexOf("    do\n        local IC = {");
 const blockEnd = client.indexOf(endMarker, blockStart);
 assert.ok(blockStart > 0 && blockEnd > blockStart, "internalCheat worker block not found");
 const block = client.slice(blockStart, blockEnd + endMarker.length);
@@ -58,7 +58,7 @@ const execList = client.slice(
 assert.doesNotMatch(execList.slice(0, execList.indexOf("\n}\n") > 0 ? execList.indexOf("\n}\n") : 20000), /'SetNuiFocus'/);
 // Callbacks only record; judgement runs in the registered worker.
 const cbStart = block.indexOf("internalRegisterNUICallback('internal_cheat_mousedown'");
-const cbEnd = block.indexOf("-- Never leave the focus behind");
+const cbEnd = block.indexOf("internalAddEventHandler('onClientResourceStop', function(stoppedResource)\n            if stoppedResource ~= native('GetCurrentResourceName', nil) or not IC.owned then return end");
 const callbacks = block.slice(cbStart, cbEnd);
 assert.doesNotMatch(callbacks, /confirm\(|report\(|native\(/);
 // The page side.

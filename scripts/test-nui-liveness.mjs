@@ -7,7 +7,7 @@ import { readFileSync } from "node:fs";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 
 const client = readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8").replace(/\r\n/g, "\n");
-const start = client.indexOf("-- NUI liveness watchdog");
+const start = client.indexOf("local nuiLiveness = {");
 const end = client.indexOf("\ninternalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck)", start);
 assert.ok(start > 0 && end > start, "nuiLiveness block markers must be found");
 const snippet = client.slice(start, end);

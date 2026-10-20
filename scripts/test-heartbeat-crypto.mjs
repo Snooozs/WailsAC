@@ -45,12 +45,12 @@ function extract(source, startMarker, endMarker) {
 }
 
 // The complete Poly1305 block, verbatim from client.lua.
-const clientPolyBlock = extract(client, "local POLY_LIMB_BITS = 13", "-- zumserver:");
+const clientPolyBlock = extract(client, "local POLY_LIMB_BITS = 13", "local zumserver = trustedTriggerServerEvent");
 
 // Server-side Poly1305 block plus the new position-indexed key lookup, verbatim. heartbeatKeyForCounter
 // reads the module-level `heartbeatKeyBatches` table (defined much earlier in the real file) - the
 // test scripts below inject their own local table with that exact name before calling it.
-const serverPolyAndLookup = extract(server, "local POLY_LIMB_BITS = 13", "-- Client sends every 2s");
+const serverPolyAndLookup = extract(server, "local POLY_LIMB_BITS = 13", "local function maybeRefillHeartbeatKeys(src, batch, counter)");
 
 function runLua(script) {
   const L = lauxlib.luaL_newstate();
@@ -129,12 +129,12 @@ return bytesToHexOut(poly1305Mac(${luaStringLiteral(message)}, ${luaStringLitera
   const clientHex = extract(
     client,
     "local hexToBytes = (function()",
-    "-- Decodes and validates a JSON array",
+    "local function decodeHeartbeatKeyBatch(keys)",
   );
   const serverHex = extract(
     server,
     "local hexToBytesServer = (function()",
-    "-- ingress.js hands back a JSON array",
+    "local function decodeHeartbeatKeyBatchJson(batchJson)",
   );
 
   const adversarial = [
@@ -469,7 +469,7 @@ const serverFingerprintBlock = extract(
 const clientV9SerializerBlock = extract(
   client,
   "                local configProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0",
-  "                -- Keep the Cfx/msgpack boundary text-only.",
+  "                local macProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0",
 );
 const serverV9ParserBlock = extract(
   server,
@@ -1333,7 +1333,7 @@ const refillFactory = (source) => `function(context)
 end`;
 const refillResult = runLua(`
 local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
-${extract(server, "local hexToBytesServer = (function()", "-- ingress.js hands back a JSON array")}
+${extract(server, "local hexToBytesServer = (function()", "local function decodeHeartbeatKeyBatchJson(batchJson)")}
 local WailsSessionSecurityPrivate = { timerModulus = 4294967296, timerHalfRange = 2147483648 }
 ${timerSource}
 local elapsed = WailsSessionSecurityPrivate.timerElapsed

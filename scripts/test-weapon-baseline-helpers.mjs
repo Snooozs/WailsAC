@@ -18,7 +18,7 @@ function between(start, end) {
   return client.slice(a, b);
 }
 
-const helpers = between("Trusted.weaponCatalogPartition = function", "-- Every export registered here");
+const helpers = between("Trusted.weaponCatalogPartition = function", "Trusted.ExportRegistrations = {}");
 const catalogBlock = between("    local weaponNameHashes, weaponNameHashCount", "    local function stateBagPayloadExceedsBounds");
 
 const prelude = `
@@ -277,7 +277,7 @@ for (const [label, mutated] of [
 // a cycle never does more than its share; a long stall catches up in one go, and a reset (pickupNextCheckAt = 0)
 // starts a full pass again.
 const sliceSource = between("local pickupTotal = #state.pickupHashes", "state.pickupSuppressionApplied = true");
-const sliceHelper = between("Trusted.pickupSliceCount = function", "-- Every export registered here");
+const sliceHelper = between("Trusted.pickupSliceCount = function", "Trusted.ExportRegistrations = {}");
 const sliceScenario = (block, helper) => `${prelude}
 ${helper}
 Trusted.math = math

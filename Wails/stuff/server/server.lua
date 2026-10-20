@@ -1,28 +1,16 @@
--- =============================================================================
--- Wails Anticheat — SERVER (fused)
--- Order: main → live-state → webrtc → console. The main block MUST run first
--- run (defines Wails.CallIngress / Wails.Ingress, which all other blocks use).
--- Runs AFTER ingress.js (see fxmanifest.lua), which provides auth + secure-transport exports.
--- Ehemals: stuff/server/{main,live-state,webrtc,console}.lua.
--- =============================================================================
-
-
-
 -- BEGIN LPH DEV SHIM (unobfuscated runs only; the build strips these lines from the Luraph upload)
--- Luraph v15 consumes LPH_ATTRIBUTES(...) at compile time and reserves these names. Unobfuscated, each
--- attribute call is an ordinary call to a no-op. (Globals, not locals: this file is at the 200-local limit.)
+-- globals, not locals (200 local limit). NONE and FAST need a value or the deny gate recurses
 if not LPH_OBFUSCATED then
     LPH_ATTRIBUTES = function() end
     VM = function() end
     PRESET = function() end
     ERROR_HANDLING = function() end
-    -- Attribute arguments must be defined: reading an undefined global after the bootstrap trips the
-    -- public deny gate, and `deny` itself carries an attribute call, so it would recurse without end.
     NONE = false
     FAST = false
 end
 -- END LPH DEV SHIM
 LPH_ATTRIBUTES(ERROR_HANDLING(false))
+-- 200 local limit: new top level stuff goes in a table or a do block, not a new local
 Wails = Wails or {}
 
 local resourceName = GetCurrentResourceName()
@@ -36,9 +24,6 @@ local trustedSaveResourceFile = SaveResourceFile
 local trustedLoadResourceFile = LoadResourceFile
 local trustedIsPrincipalAceAllowed = IsPrincipalAceAllowed
 
--- A foreign resource with command permission can request StopResource('Wails'). Resource teardown
--- cannot preserve active protection, so disconnect every current player synchronously before this
--- chunk is destroyed. No yield/await belongs in a stop handler.
 AddEventHandler('onResourceStop', function(stoppedResource)
     if stoppedResource ~= resourceName then return end
     for _, playerId in ipairs(GetPlayers()) do
@@ -49,11 +34,6 @@ AddEventHandler('onResourceStop', function(stoppedResource)
     end
 end)
 
--- Resource interlock, half one: tell ingress.js that this file is running, and keep telling it.
--- It must come before every early return below - a server.cfg mistake that stops this chunk is a
--- configuration problem the operator gets a message for, not a missing-file violation that stops
--- the process. A timer chain rather than a thread: the ACE preflight below must precede every
--- server thread.
 do
     local function pingIngress()
         trustedPcall(function() exports[resourceName]:wailsLuaAttach() end)
@@ -62,9 +42,6 @@ do
     pingIngress()
 end
 
--- This has to run before *any* event handler or background thread is registered. A preflight
--- hidden in the main CreateThread leaves the rest of the resource already initialized while that
--- thread is blocked. The old Wails resource checks this exact generic ACE object as well.
 if not trustedIsPrincipalAceAllowed('resource.Wails', 'command') then
     print('[Wails] Wails is stopping: add_ace resource.Wails command allow must exist before "ensure Wails" in server.cfg.')
     AddEventHandler('playerConnecting', function(_, _, deferrals)
@@ -95,23 +72,17 @@ for _, aceObject in ipairs({
     end
 end
 
-local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0) -- single source of truth: fxmanifest.lua's version field, not a separate config
+local WAILS_VERSION = GetResourceMetadata(resourceName, 'version', 0)
 
-local sessionTokens = {} -- [playerSrc] = private session-ready marker/token issued with wails:init
--- Consolidated into one top-level local because this fused Lua chunk is intentionally close to
--- Lua 5.4's 200-local main-function limit. These fields remain private to this chunk.
+local sessionTokens = {}
 local WailsSessionSecurityPrivate = {
     heartbeatIntervalMs = 15000,
     reconnectPollMs = 250,
     reconnectInitialBackoffMs = 250,
-    -- /auth permits ten attempts per minute. A 15s ceiling plus exponential backoff stays below
-    -- that budget during an outage instead of turning the original fault into a secondary 429.
     reconnectMaximumBackoffMs = 15000,
     requestedReconnectDelayMs = 0,
     maxReceivedDetectionReportIds = 64,
     liveStateHeartbeatCounterSlack = 8,
-    -- 2026-10-02 (owner): kick a lost heartbeat after ~15s. First stale check lands 0-2s after
-    -- CLIENT_HEARTBEAT_MISS_THRESHOLD_MS (12s), the second confirmation one check later: 14-16s.
     heartbeatMissConfirmations = 2,
     heartbeatMonitorHitchThresholdMs = 3500,
     heartbeatMonitorHitchGraceMs = 8000,
@@ -133,29 +104,14 @@ local WailsSessionSecurityPrivate = {
     clientBrowserGenerations = {},
     connectionEpochs = {},
     nextConnectionEpoch = 0,
-    -- GetGameTimer() at the moment session_gate's admitted=true was sent (the same server-
-    -- authoritative moment the weapon inventory baseline already keys its own admission grace on,
-    -- see weaponAttributionSeenAt/admitGraceMs in client.lua). Used to give the OneSync on-foot
-    -- NoClip correlation below a settle window: a normal spawn/character-load teleport can
-    -- reposition a ped over several sub-12m/s samples while OneSync-replicated speed still reads
-    -- near zero, which looks identical to the slow-creep drift this block exists to catch.
     admittedAt = {},
     resourceBootId = nil,
     detectionConfigRevision = 1,
     gameplayProofRevision = 1,
-    -- Mirror of the DEV local declared much further down. pushDetectionConfig is defined above
-    -- that declaration and cannot see it, and the value has to travel with the policy revision it
-    -- was committed in. applyRuntimeAdminSettings is the only writer of both.
     devMode = false,
     detectionConfigHistory = {},
     detectionConfigHistoryTtlMs = 120000,
     legacyDetectionPolicy = {},
-    -- WaveShield applied these FXServer protections unconditionally. Wails binds each one to the
-    -- matching authenticated detection switch instead: a disabled/default policy changes no
-    -- gameplay, while an enabled policy closes event classes that stock FXServer does not expose
-    -- completely to Lua (most importantly REQUEST_CONTROL_EVENT). These filters are server-wide;
-    -- player-specific bypasses and one-shot action grants continue to govern the observable Lua
-    -- handlers, but cannot override an engine routing decision.
     fxServerDetectionProtections = {
         {
             detection = 'AntiRequestControl',
@@ -196,23 +152,7 @@ local WailsSessionSecurityPrivate = {
     },
     fxServerDetectionProtectionRetryScheduled = false,
     fxServerDetectionProtectionRetryConfiguration = {},
-    -- Admission must not open while an authenticated policy expects an engine-level protection
-    -- that has not yet been read back successfully. A bounded retry may repair it, but until then
-    -- the effective FXServer state and the policy snapshot disagree.
     fxServerDetectionProtectionsReady = true,
-    -- WaveShield additionally blocks seven net game events outright. Wails has no Lua handler for
-    -- four of them, so without this there is no coverage at all; the other three map onto existing
-    -- switches. Deliberately NOT part of fxServerDetectionProtections: FXServer does have
-    -- `unblock_net_game_event`, but no way to read the current block set back, so Wails cannot
-    -- tell whether server.cfg blocks the same event. Unblocking on disable or resource stop would
-    -- silently remove such an admin block, so Wails treats its own blocks as one-way. That also
-    -- means a failure here must not close the protection gate -- an unverifiable layer cannot
-    -- fail closed in a meaningful way, so it logs loudly instead.
-    --
-    -- RAGDOLL_REQUEST_EVENT note: Wails' `WS_wails_ragdollRequestEvent` handler only ever fires on
-    -- a custom FXServer build (WaveShield gates its twin behind GlobalState.WaveShieldCustomServerBuild).
-    -- On stock builds this block is the only ragdoll coverage that exists; on a custom build it
-    -- trades that build's ban for prevention. Prevention is kept in both cases.
     blockedNetGameEvents = {
         { detection = 'AntiRagdollExploit', hash = 935852904, name = 'RAGDOLL_REQUEST_EVENT' },
         { detection = 'AntiPickupSpawn', hash = 3002107268, name = 'NETWORK_GIVE_PICKUP_REWARDS_EVENT' },
@@ -221,21 +161,14 @@ local WailsSessionSecurityPrivate = {
         { detection = 'AntiNetEventAbuse', hash = 2639765290, name = 'NETWORK_PLAY_AIRDEFENSE_FIRE_EVENT' },
         { detection = 'AntiNetEventAbuse', hash = 1992295566, name = 'BLOCK_WEAPON_SELECTION' },
         { detection = 'AntiNetEventAbuse', hash = 2654380799, name = 'NETWORK_SPECIAL_FIRE_EQUIPPED_WEAPON' },
-        -- No Lua hook exists for sequences, so without this TaskPerformSequence steps around the
-        -- givePedScriptedTaskEvent check.
         { detection = 'AntiPedTaskHijack', hash = 3746913983, name = 'GIVE_PED_SEQUENCE_TASK_EVENT' },
     },
     blockedNetGameEventsApplied = {},
-    -- Bumped whenever a resource starts or stops. The seeded model allowlists are merged only for
-    -- started resources, so their cached hash sets have to be rebuilt when that set changes.
     startedResourceGeneration = 0,
     blockedNetGameEventRestartAnnounced = {},
     detectionConfigHistoryMax = 32,
     protectionHardLockReason = nil,
     controlPlaneSessionMode = nil,
-    -- Runtime gameplay exemptions are granted only by FXServer ACE. Dashboard ownership/member
-    -- roles are deliberately unrelated, and this trusted server native is never exposed to the
-    -- client or copied into the policy snapshot.
     isPlayerAceAllowed = IsPlayerAceAllowed,
     requiredServerPermissionsReady = false,
     authConfigurationReady = false,
@@ -268,110 +201,38 @@ local WailsSessionSecurityPrivate = {
     controlPlaneResyncGeneration = 0,
     controlPlaneConnectionEpoch = 0,
     controlPlanePolicyRevision = 0,
-    -- Local generation for runtime decisions derived from the authenticated policy. Unlike the
-    -- Panel revision this advances on every accepted commit, including the initial non-broadcast
-    -- commit and a same-revision reconnect, so no cached bypass answer can survive a replacement
-    -- of RuntimeSettings.BypassGroups.
     gameplayBypassPolicyGeneration = 0,
     policySyncInFlight = false,
     banRefreshInFlight = false,
-    -- The initial health snapshot must be taken after the first refresh attempt actually returns.
-    -- A fixed delay cannot provide that ordering because getBans may legitimately take longer
-    -- under load or while the durable offline-ban queue is being reconciled. This means "attempt
-    -- completed", not "succeeded": a real failed refresh still reports banListReady=false.
     initialBanListRefreshSettled = false,
     banCacheMutationRevision = 0,
-    -- Bumped only by additive local ban inserts; deliberately not part of the refresh supersession
-    -- guard (see cacheBannedIdentifier). Kept as a distinct counter so diagnostics can still tell
-    -- an idle cache from a busy one.
     banCacheAdditiveRevision = 0,
-    -- getBans is the single most expensive authenticated read the Panel serves and it is work-rate
-    -- limited there. Every caller funnels through refreshBanListSafely, so one floor here bounds
-    -- the whole resource. Without it, OFFLINE_STATE.active turns the 250ms recovery backoff into a
-    -- getBans+heartbeat burst that the Panel answers by closing the socket.
     banRefreshMinimumIntervalMs = 5000,
     lastBanRefreshStartedAt = nil,
     nextIsolationClaimId = 0,
     integrationRateBuckets = {},
     actionGrants = {},
-    -- Per-vehicle lock/unlock authority: [netId] = { ownerSrc, ownerEpoch, allowedStatus, updatedAt }.
-    -- Opt-in by construction - a vehicle only gets an entry once someone successfully locks/unlocks
-    -- it through this feature, so the correction sampler near the transport dispatcher below never
-    -- fights a server's own framework lock script on a vehicle nobody has ever touched through Wails.
     vehicleLockState = {},
     vehicleLockTrackedCount = 0,
-    -- Reports from client-only detections must never trust the client's mirrored action grant.
-    -- This server-owned short grace window is deliberately separate from actionGrants: a server
-    -- event can consume the single-use grant while a coincident client observation still needs to
-    -- be recognised as authorised. It is not a permission to execute an event, only to suppress a
-    -- matching client report during the already-issued grant duration.
     clientReportActionWindows = {},
     installedActionDurationMs = 3000,
     clientReportDeliveryGraceMs = 5000,
-    -- Client-observed movement witnesses. A client-side `SetEntityCoords` inside an installed
-    -- resource cannot produce an action grant: the observation crosses a player-controlled VM, so a
-    -- fully controlled process can emit it without the wrapped native ever running. Ignoring it
-    -- outright was worse in practice - every client-side framework teleport (spawn, job marker,
-    -- interior entry) reached the OneSync sampler ungranted, and two inside the eight second strike
-    -- window produced a false Teleport ban. This witness is therefore deliberately weaker than a
-    -- grant and structurally bounded so it cannot become a general teleport bypass:
-    --   * it suppresses the server OneSync Teleport lane only - never SpeedHack, never NoClip,
-    --     never a self-protection path, and never a client report lane,
-    --   * every witness is single-use and expires after clientMovementWitnessTtlMs,
-    --   * a per-player budget caps how many may be spent in a rolling window, so a cheater forging
-    --     one before each hop exhausts it and is adjudicated normally again.
-    -- Residual exposure is a low-rate teleport under a forged witness. That same displacement still
-    -- crosses the untouched SpeedHack/NoClip lanes, which judge replicated velocity instead.
     clientMovementWitnesses = {},
     clientMovementWitnessTtlMs = 5000,
     clientMovementWitnessBudget = 4,
     clientMovementWitnessWindowMs = 60000,
-    -- A witness excuses only a jump that lands where the script sent the player. Horizontal only:
-    -- teleport scripts set z=1000 and then search for the ground, and the client throttles repeats.
     clientMovementWitnessRadius = 12.0,
     clientMovementWitnessDestinations = 8,
-    -- Client-observed appearance witnesses. Same construction and the same reasoning as the
-    -- movement witness above, for the same structural reason: `SetPlayerModel` is a client-only
-    -- native, so the server-side wrapper in shared.lua can never see it and no `appearance` action
-    -- window can ever exist for a skin change. AntiPedModelChange's grant category was therefore
-    -- unreachable in practice and every framework character load - the mp_f_freemode_01 ->
-    -- mp_m_freemode_01 pair a spawn/multicharacter flow produces - reached enforcement ungranted.
-    -- Bounds are deliberately tighter than the movement witness: only the AntiPedModelChange lane
-    -- may consume one, and the TTL covers the detector's own two-sample confirmation (a transition
-    -- is observed, then re-checked up to 5s later) without leaving a standing exemption.
-    --
-    -- The budget said three per rolling minute was "far above any legitimate skin flow". That was
-    -- wrong and it banned players on a live server: a character creator is exactly a flow of model
-    -- changes - switch gender, page through heritage, preview a few - and passes three within
-    -- seconds. Every change past the third arrived unattributed and reached enforcement. Like the
-    -- weapon witness, this budget bounds spam and never bounded an attacker, so it is sized against
-    -- the honest worst case instead.
     clientAppearanceWitnesses = {},
     clientAppearanceWitnessTtlMs = 9000,
     clientAppearanceWitnessBudget = 20,
     clientAppearanceWitnessWindowMs = 60000,
-    -- ponytail: Bounded client claims only; server-confirmed heal attribution would provide stronger proof.
     clientHealthRefillWitnesses = {},
     clientHealthRefillWitnessTtlMs = 8000,
     clientHealthRefillWitnessBudget = 6,
     clientHealthRefillWitnessWindowMs = 60000,
-    -- Latest authenticated client ped identity sample per player, for the OneSync cross-check.
-    -- Client-authored by definition: that is the point, the lane compares this claim against the
-    -- server's own replicated read. It is never used as a positive assertion about anything.
     pedIdentitySamples = {},
     pedIdentitySampleFreshnessMs = 9000,
-    -- Detection types no bypass may ever exempt, whatever a group says. Enforcement already
-    -- refuses them structurally - both report lanes return before the exemption check, the
-    -- heartbeat tamper witness never consults it, and manual bans go straight to the pipeline -
-    -- so this is the second layer, and it earns its place twice over.
-    --
-    -- It stops `allDetections` from meaning more than its label says. The Panel's picker does not
-    -- offer these, so the only way to reach them was the everything switch, and the diagnostic
-    -- duly reported AntiCheatTamper as exempt for a player it would in fact have banned. A
-    -- diagnostic that disagrees with enforcement is worse than none.
-    --
-    -- And it makes the helper safe to call from anywhere: a future self-protection path that
-    -- reaches for hasGameplayBypass cannot silently hand out an exemption it was never meant to.
     nonExemptibleDetections = {
         AntiCheatTamper = true,
         AntiVanity = true,
@@ -385,8 +246,6 @@ local WailsSessionSecurityPrivate = {
     },
     installedPersistentStates = {},
     deadPlayersByAttacker = {},
-    -- Victim restore (reviveRecentVictims): a short trusted-state history per player and the places
-    -- and players each player hit with a cheat in the last minute.
     victimHistory = {},
     cheatIncidents = {},
     installedEntityIntents = {},
@@ -394,7 +253,7 @@ local WailsSessionSecurityPrivate = {
     autoClientLoaderBootstraps = {},
     connectedAdmissionLicenses = {},
     connectedAdmissionNames = {},
-    liveStateIdentifierMemo = {}, -- [src] = last accepted extraIdentifiers triple, see sanitizeClientLiveState
+    liveStateIdentifierMemo = {},
     resourceCatalogBroadcastPending = false,
     antiBackdoorStopScheduled = false,
     trustedMysqlConvarReads = {},
@@ -547,11 +406,8 @@ local WailsSessionSecurityPrivate = {
         MumbleSetAudioOutputDistance = { detection = 'AntiVoiceExploits', group = 'voice-range', mode = 'voice-range' },
     },
     maxConcurrentEvidenceCaptures = 4,
-    -- A detection gets one exact capture. Retrying would keep the player isolated after
-    -- that confirmed window instead of enforcing immediately when the first upload fails.
     maxEvidenceCaptureAttempts = 1,
     maxEvidenceCaptureChunks = 256,
-    -- Per-chunk base64 padding makes the sum slightly larger than base64(4MiB).
     maxEvidenceCaptureBase64Bytes = 5600000,
     evidenceAckWindowChunks = 1,
     webrtcClientSessions = {},
@@ -600,11 +456,6 @@ function WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(confi
         local shouldProtect = retryConfiguration[rule.detection] == true
         local readOk, currentValue, explicitlySet =
             WailsSessionSecurityPrivate.readFxServerDetectionProtection(rule)
-        -- Capture the current value whenever Wails is about to (re-)enter an enabled policy from
-        -- an unmanaged state. This also repairs an unknown startup baseline. More importantly, if
-        -- an administrator changed a previously Wails-owned value and Wails deliberately yielded
-        -- ownership, that admin value becomes the next restore baseline instead of the stale boot
-        -- value. An already-enabled admin-owned target remains unmanaged and is simply preserved.
         if shouldProtect and rule.managed ~= true and readOk then
             rule.baselineKnown = true
             rule.baselineValue = currentValue
@@ -622,9 +473,6 @@ function WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(confi
             local requiresWrite = currentValue ~= rule.enabledValue
                 or (rule.forceWriteWhenEnabled == true and not explicitlySet)
             if requiresWrite then
-                -- Ownership begins with the setter attempt, not with its readback. The setter may
-                -- have changed the engine successfully while only the verification read failed;
-                -- keeping managed=true makes the retry and a later disable restore the baseline.
                 rule.managed = true
                 local applied = WailsSessionSecurityPrivate.writeFxServerDetectionProtection(
                     rule,
@@ -637,8 +485,6 @@ function WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(confi
                 end
             end
         elseif rule.managed == true then
-            -- Do not overwrite a value changed by an administrator/another resource while Wails
-            -- was active. Restore only the exact value Wails itself still owns.
             if currentValue ~= rule.enabledValue or currentValue == rule.baselineValue then
                 rule.managed = false
             else
@@ -717,10 +563,7 @@ end
 function WailsSessionSecurityPrivate.applyBlockedNetGameEvents(configuration)
     configuration = type(configuration) == 'table' and configuration or {}
     local build = WailsSessionSecurityPrivate.readFxServerBuild()
-    -- The command does not exist below this build; issuing it would only print an engine error.
     if type(build) ~= 'number' or build < 16276 then return end
-    -- 16563 switched the argument from the event hash to its name. Both forms are rejected by the
-    -- other build, so the version gate is the whole correctness condition here.
     local useNames = build >= 16563
     for _, rule in ipairs(WailsSessionSecurityPrivate.blockedNetGameEvents) do
         local wanted = configuration[rule.detection] == true
@@ -735,8 +578,6 @@ function WailsSessionSecurityPrivate.applyBlockedNetGameEvents(configuration)
         elseif not wanted and applied
             and WailsSessionSecurityPrivate.blockedNetGameEventRestartAnnounced[rule.name] ~= true
         then
-            -- Announce once per event rather than once globally: an owner who turns off one switch
-            -- needs to know which event stays blocked, not that "something" does.
             WailsSessionSecurityPrivate.blockedNetGameEventRestartAnnounced[rule.name] = true
             print((
                 '[Wails] %s was disabled, but Wails does not unblock %s (a server.cfg block would be lost). Restart the server to restore it.'
@@ -745,10 +586,6 @@ function WailsSessionSecurityPrivate.applyBlockedNetGameEvents(configuration)
     end
 end
 function WailsSessionSecurityPrivate.restoreFxServerDetectionProtectionBaselines()
-    -- A resource-stop handler cannot yield safely. Retry synchronously so a transient readback or
-    -- one ignored setter call does not leave Wails' engine target behind as the next start's fake
-    -- baseline. Full FXServer shutdown makes a remaining process-local value irrelevant, while a
-    -- resource restart/deploy benefits from these bounded attempts.
     for _ = 1, 3 do
         if WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections({}, false) then
             return true
@@ -759,9 +596,6 @@ function WailsSessionSecurityPrivate.restoreFxServerDetectionProtectionBaselines
 end
 WailsSessionSecurityPrivate.captureFxServerDetectionProtectionBaselines()
 function WailsSessionSecurityPrivate.enableFxServerNetworkEventObservation()
-    -- This convar only exposes the server-side net-game-event callbacks consumed below. It does
-    -- not filter or cancel gameplay by itself. Every cancellation remains behind the exact
-    -- authenticated Detection/Legacy-Policy switch in its corresponding event handler.
     SetConvar('sv_experimentalNetGameEventHandler', 'true')
 end
 WailsSessionSecurityPrivate.enableFxServerNetworkEventObservation()
@@ -797,28 +631,6 @@ function WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
     WailsSessionSecurityPrivate.connectionEpochs[src] = epoch
     return epoch
 end
--- Answers one question: may this player be exempted from this detection right now.
---
--- Membership comes from the authenticated policy snapshot, not from server.cfg. The hardcoded
--- Wails.Bypass ACE this replaces could not be relied on: on the reporting server,
--- IsPrincipalAceAllowed answered `no` at runtime for `resource.Wails`/`command` - a grant this
--- resource verifies at boot and refuses to start without. A grant that is true at boot and false
--- ten minutes later cannot carry an enforcement exemption, and no amount of correctness here fixes
--- that. A group may still name ACE objects for servers where that mechanism does work, but nothing
--- depends on it any more.
---
--- `detectionType` is required for a gameplay exemption. Passing nil asks the weaker question "is
--- this player exempt from anything at all", which is what the connection-policy checks and the
--- moderation notifier want; it must never be used to skip a detection, because a group scoped to
--- NoClip alone would then exempt everything.
---
--- Self-protection is not exemptible and never consults this: tamper, heartbeat, transport, policy
--- and artifact integrity, protection gate and anti-crack have no switch here.
---
--- Called for every scope of every player again once a second, through the gameplay lanes' bypass
--- cache (bench:server: the largest single cost of a 32-player server with bypass groups). The group
--- lists are compared through sets built once per list: validateRuntimeSettings copies every list
--- into a fresh table and nothing writes into one afterwards, so a set keyed on the list stays exact.
 WailsSessionSecurityPrivate.bypassListSets = {
     [true] = setmetatable({}, { __mode = 'k' }),
     [false] = setmetatable({}, { __mode = 'k' }),
@@ -836,12 +648,6 @@ function WailsSessionSecurityPrivate.bypassListSet(list, lowered)
     end
     return set
 end
--- The lowercased GetPlayerIdentifiers set of one connection. FXServer fixes a player's identifiers
--- when the connection is accepted, so the set is built once per connection epoch instead of on every
--- bypass question (owner decision 2026-10-05). Only final server IDs with a live epoch are cached:
--- playerConnecting's temporary handles (65536 and up) have no epoch and can be handed to the next
--- connecting player, and the epoch counter never repeats, so a reused server ID never inherits the
--- previous player's set. playerDropped clears the entry with the epoch.
 WailsSessionSecurityPrivate.bypassIdentifierSets = {}
 function WailsSessionSecurityPrivate.bypassIdentifierSet(src)
     local epoch = src <= 65535 and WailsSessionSecurityPrivate.connectionEpochs[src] or nil
@@ -866,7 +672,6 @@ end
 function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
     src = tonumber(src)
     if not src or src <= 0 or GetPlayerName(src) == nil then return false end
-    -- Self-protection is not exemptible, so the answer is no before any group is consulted.
     if type(detectionType) == 'string'
         and WailsSessionSecurityPrivate.nonExemptibleDetections[detectionType] == true
     then
@@ -879,13 +684,10 @@ function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
     for groupIndex = 1, #groups do
         local group = groups[groupIndex]
         if type(group) == 'table' and group.enabled == true then
-            -- Scope first: a group that does not cover this detection cannot exempt it, so its
-            -- membership never even needs resolving.
             local covers = group.allDetections == true
             if not covers and type(detectionType) == 'string' and type(group.detections) == 'table' then
                 covers = WailsSessionSecurityPrivate.bypassListSet(group.detections, false)[detectionType] == true
             end
-            -- nil detectionType asks "exempt from anything", so any live scope counts.
             if not covers and detectionType == nil then
                 covers = type(group.detections) == 'table' and #group.detections > 0
             end
@@ -899,8 +701,6 @@ function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType)
                         if wanted[value] then return true end
                     end
                 end
-                -- Optional and off by default. Only a server whose owner typed an ACE object into
-                -- the panel reaches this, and it is the last thing tried rather than the first.
                 if type(group.aceObjects) == 'table' then
                     for index = 1, #group.aceObjects do
                         local object = group.aceObjects[index]
@@ -979,14 +779,10 @@ function WailsSessionSecurityPrivate.validBrowserGeneration(value)
             and value:match('^[0-9a-f]+$') ~= nil)
 end
 WailsSessionSecurityPrivate.detectionFingerprintKeyPlans = setmetatable({}, { __mode = 'k' })
--- [heartbeat key batch table] = { json, firstKey }: the batch JSON that batch was last checked against (sendClientInit).
 WailsSessionSecurityPrivate.heartbeatKeyBatchMemo = setmetatable({}, { __mode = 'k' })
 WailsSessionSecurityPrivate.detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(PRESET(FAST))
     if type(config) ~= 'table' or type(legacyPolicy) ~= 'table' then return nil end
     local hash1, hash2 = 104729, 130363
-    -- Same digests and folds as client.lua's detectionConfigFingerprint, which caches the per-value
-    -- digests because it walks the live tables on every heartbeat. This side is computed once per
-    -- policy (cachedDetectionConfigFingerprint), so it simply recomputes them.
     local function digestBytes(value, digest1, digest2)
         local length = #value
         digest1 = (digest1 * 131 + length) % 2147483647
@@ -1059,19 +855,6 @@ WailsSessionSecurityPrivate.detectionConfigFingerprint = function(config, legacy
     return tostring(hash1) .. ':' .. tostring(hash2)
 end
 
--- The heartbeat handler compares each client's reported fingerprint against the server's own, and
--- recomputed that from scratch for every heartbeat of every player - 32 full walks a second on a
--- 64-slot server, over tables that only change when a policy is applied.
---
--- The client cannot cache its side: there the fingerprint IS the witness, and caching it would
--- let a tampered table keep reporting the honest value. On this side the table is the trusted
--- reference, so there is nothing to attest and caching is simply correct.
---
--- Keyed on both table identities AND the revision, deliberately. Revision alone is not safe:
--- applyPolicySnapshot replaces both tables but returns before bumping detectionConfigRevision when
--- `broadcast` is false, so a revision-only key would serve a stale fingerprint for the new policy
--- and disconnect every client with a "fingerprint mismatched" message. Identity alone would miss an
--- in-place mutation. Requiring all three costs two comparisons.
 WailsSessionSecurityPrivate.detectionConfigFingerprintCache = nil
 function WailsSessionSecurityPrivate.cachedDetectionConfigFingerprint(config, legacyPolicy, revision)
     local cache = WailsSessionSecurityPrivate.detectionConfigFingerprintCache
@@ -1103,10 +886,8 @@ function WailsSessionSecurityPrivate.validateDetectionConfiguration(config)
             return nil
         end
         count = count + 1
-        -- 1024 since 0.3.72 (was 128); must match ingress.js MAX_POLICY_CONFIGURATION_KEYS.
+        -- same limit as MAX_POLICY_CONFIGURATION_KEYS in ingress.js
         if count > 1024 then return nil end
-        -- Mandatory trust-boundary controls never enter editable policy. Ignore old rolling
-        -- snapshots carrying these names so they cannot act as hidden self-protection switches.
         if key ~= 'AntiCheatTamper'
             and key ~= 'AntiVanity'
             and key ~= 'AntiUnisolatedInjection'
@@ -1119,6 +900,7 @@ function WailsSessionSecurityPrivate.validateDetectionConfiguration(config)
     end
     return clean
 end
+-- new settings key: also ROLLING_RUNTIME_SETTING_KEYS in ingress.js, licenses.ts, license-configuration.ts
 function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     if type(settings) ~= 'table' then return nil end
     local booleanKeys = {
@@ -1140,8 +922,6 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
         EnableAntiBackdoors = true,
         StopServerWhenDetected = true,
         AutoClientLoader = true,
-        -- Admin-only in the Panel, ordinary booleans on the wire: the trust boundary is the
-        -- authenticated snapshot, so nothing here needs to know who flipped them.
         DevMode = true,
         AutoUpdate = true,
     }
@@ -1192,10 +972,6 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
             if entries ~= #value then return nil end
             clean[key] = copied
         elseif key == 'BypassGroups' then
-            -- Panel-managed gameplay-detection exemptions. Strict like every other branch here:
-            -- a malformed group rejects the snapshot rather than being silently dropped, because
-            -- an exemption list that is quietly shorter than the operator configured is worse
-            -- than one that visibly fails to apply.
             if type(value) ~= 'table' or #value > 32 then return nil end
             local groups = {}
             local groupCount = 0
@@ -1271,42 +1047,21 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
             if entries ~= #value then return nil end
             clean[key] = copied
         elseif key == 'DisableBypassesForAdmins' then
-            -- Rolling compatibility only. The old Panel may still send this boolean while the
-            -- resource updates first; validate and discard it, never expose or enforce it.
             if type(value) ~= 'boolean' then return nil end
         else
             return nil
         end
         seen = seen + 1
     end
-    -- AutoClientLoader was added additively to policy schema v1. Accept one rolling snapshot from
-    -- the previous Panel and normalize it to the safe disabled default; unknown keys still fail.
-    -- The upper bound has to move with every additive key, or a Panel that already sends the new
-    -- field takes the whole fleet's protection gate down with "control-plane protocol was
-    -- malformed" - which is exactly what shipping DevMode/AutoUpdate ahead of this did on
-    -- 2026-08-30, and shipping AntiSteamBan/AntiNewDiscordAccount without moving this bound did
-    -- again on 2026-09-22 (malformed_authenticated_configuration, this time on the resource side
-    -- of the exact same class of mistake). Deploy order must be resource first, Panel second; this
-    -- range is what makes a mistake there survivable instead of fatal.
     if seen < 16 or seen > 27 then return nil end
     if clean.WailsConnectionLogs == nil then clean.WailsConnectionLogs = true end
     if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
-    -- Additive staff switches. An older Panel omits them, so they default here rather than failing
-    -- the snapshot: absent means "diagnostics off, updates on", which is the shipped behaviour.
     if clean.DevMode == nil then clean.DevMode = false end
     if clean.AutoUpdate == nil then clean.AutoUpdate = true end
-    -- Additive like DevMode/AutoUpdate above, for the same reason: the Panel omits both until a
-    -- license actually enables one (see toRuntimeLicenseSettings), so absent means disabled here.
     if clean.AntiSteamBan == nil then clean.AntiSteamBan = false end
     if clean.AntiNewDiscordAccount == nil then clean.AntiNewDiscordAccount = false end
-    -- Opposite polarity: the Panel sends only an explicit `false`, absence keeps the shipped
-    -- behaviour (hologram shown).
     if clean.BanHologram == nil then clean.BanHologram = true end
-    -- Same polarity as AntiSteamBan: the Panel sends only an explicit `true`, absent means off.
     if clean.AntiESP == nil then clean.AntiESP = false end
-    -- Additive like AutoClientLoader before it: one rolling snapshot from the previous Panel may
-    -- still omit the key. An absent blacklist means "exclude nothing", which is what the Panel
-    -- sends once it is deployed.
     if clean.ClientLoaderBlacklist == nil then clean.ClientLoaderBlacklist = {} end
     for key in pairs(booleanKeys) do
         if clean[key] == nil then return nil end
@@ -1345,12 +1100,6 @@ function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
         LuaMenuWhitelist = 'stringList', VehicleSpeedToleranceKmh = 'number',
         FreeCamWhitelist = 'stringList',
     }
-    -- Additive keys. This contract is otherwise exact, and during the rollout of an additive field
-    -- a newer Resource routinely receives one snapshot from the previous Panel: it carries every
-    -- established field but not the new one. Treat exactly that omission as the safe disabled
-    -- value. Unknown keys and every other missing field remain fail-closed. BlackListedAnimations
-    -- was the first; the set exists because hardcoding a single name meant the second one could
-    -- not be added without breaking the first server that was mid-rollout.
     local additiveKeys = { BlackListedAnimations = true, AllowedPedModels = true,
         LuaMenuWhitelist = true, VehicleSpeedToleranceKmh = true, FreeCamWhitelist = true }
     local absentAdditiveKeys = 0
@@ -1445,10 +1194,6 @@ function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible(config, pol
     return true
 end
 
--- Safe compatibility policy for the short rollout window where the Resource is newer than the
--- deployed ingress-api. Every list and behavior switch is deliberately inert, while rate/window
--- values remain non-zero so exact validation and heartbeat fingerprinting continue to work. Any
--- individually enabled list-dependent detection is rejected by the compatibility check below.
 function WailsSessionSecurityPrivate.disabledLegacyDetectionPolicyFallback()
     return {
         ClientReviveEvent = '', IgnoredEvents = {}, IgnoredExecutionPatterns = {}, AddonWeapons = {},
@@ -1504,13 +1249,6 @@ function WailsSessionSecurityPrivate.resolveDetectionConfig(revision, currentCon
     end
     return nil
 end
--- The encoding direction of the hexToBytes rewrite, and the same reasoning: a Lua loop over a
--- string is the shape that virtualizes worst, so it becomes one gsub through a 256-entry table and
--- no Lua loop at all. `.` matches every byte including NUL, which a raw Poly1305 tag routinely
--- contains, and the replacement count is checked so a partial pass can never return a short string.
--- The pair table lives in an IIFE and reaches the encoder as an upvalue. A plain top-level local
--- here would count against this chunk's 200-active-locals budget for the rest of the file, which
--- is a compile error rather than a warning (AGENTS.md, trap 1) - it was one when first written.
 WailsSessionSecurityPrivate.bytesToHex = (function()
     local byteToHexPair = {}
     for byteValue = 0, 255 do
@@ -1523,77 +1261,39 @@ WailsSessionSecurityPrivate.bytesToHex = (function()
         return encoded
     end
 end)()
-local transportWatch = {} -- [playerSrc] = server-owned encrypted carrier liveness state
--- Client liveness heartbeat (user-authored; redesigned 2026-07-24 to authenticate-only via Poly1305
--- instead of ChaCha20-encrypting the counter - see the block near sendClientInit and
--- reportAndBanPlayer's callers further below). Kept fully separate from transportWatch/the AES-GCM
--- carrier above; this is its own mechanism with its own keys.
-local heartbeatKeyBatches = {} -- [playerSrc] = { keys = {[i]=raw 32-byte one-time key}, startCounter = N }
-local heartbeatCounters = {} -- [playerSrc] = last accepted strictly-increasing heartbeat counter
-local heartbeatLastCounterAt = {} -- [playerSrc] = GetGameTimer() at the last accepted heartbeat
-local heartbeatLastSeenAt = {} -- [playerSrc] = wrapping GetGameTimer timestamp of the last accepted heartbeat
-local heartbeatMissPending = {} -- [playerSrc] = { lastSeenAt, confirmations } for sustained miss confirmation
-local receivedDetectionReportIds = {} -- [playerSrc] = { ids = {[reportId]=true}, order = {reportId...} } for heartbeat report-block witnesses
-local heartbeatLiveStateCounters = {} -- [playerSrc] = latest live_state luaCounter claimed by an authenticated heartbeat
-local secureLiveStateCounters = {} -- [playerSrc] = latest live_state luaCounter accepted from the encrypted carrier
--- The authenticated WebRTC probe state remains reserved for the Panel-side diagnostic stream
--- protocol. It is deliberately NOT opened from the heartbeat timeout path anymore: waiting for a
--- brand-new browser negotiation would violate the 7-9 second containment deadline. A missing
--- Panel viewer or ordinary negotiation failure can therefore never affect this liveness policy.
-local heartbeatWebrtcProbes = {} -- [playerSrc] = { probeId, heartbeatAt, deadlineAt, streamId, healthChecks, firstHealthAt }
--- Two independently authenticated, periodic client-to-server channels are available after session
--- setup: the Poly1305 heartbeat (every 2s) and AES-GCM live_state (every 1s). Their payloads are
--- never compared or trusted here; only a VALID arrival is liveness evidence for that channel.
---
--- IMPORTANT: an asymmetric gap is operational liveness evidence, NOT tamper proof. A real low-end
--- client can keep one Citizen thread moving while the other is delayed by native/NUI/Luraph work.
--- Cross-channel gaps may therefore force a reconnect after a sustained outage, but must never ban.
--- A total loss of both lanes is still a reconnect-only condition: the server cannot tell a
--- stopped client from a broken connection. A sustained asymmetric gap is different. Once both
--- authenticated lanes were established, two fresh frames on one lane while the other is beyond a
--- full miss window is evidence that one independent Wails path was selectively stopped.
---
--- These are declared here (rather than next to the heartbeat handler) because both directions
--- must use the exact same stale-window definition.
+local transportWatch = {}
+local heartbeatKeyBatches = {}
+local heartbeatCounters = {}
+local heartbeatLastCounterAt = {}
+local heartbeatLastSeenAt = {}
+local heartbeatMissPending = {}
+local receivedDetectionReportIds = {}
+local heartbeatLiveStateCounters = {}
+local secureLiveStateCounters = {}
+local heartbeatWebrtcProbes = {}
 local CLIENT_HEARTBEAT_MISS_THRESHOLD_MS = 12000
 local CLIENT_HEARTBEAT_CHECK_INTERVAL_MS = 2000
+-- only the divisor of the counter budget, not the client send interval
 local HEARTBEAT_SEND_INTERVAL_MS = 2000
 local HEARTBEAT_COUNTER_JUMP_SLACK = 4
 local HEARTBEAT_COUNTER_INITIAL_MAX = 8
 local HEARTBEAT_KEY_REFILL_THRESHOLD = 60
 local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'
 local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'
--- Asks a client held in spawn isolation for its next heartbeat right away (client.lua). Every
--- admission step is decided on an authenticated heartbeat; this only removes the 2s wait for it.
 WailsSessionSecurityPrivate.heartbeatNowEvent = 'wails:heartbeat:now'
 local REQUIRED_HEARTBEAT_SUCCESSES = 3
--- Anti-Loop-Heartbeat (AGENTS.md "Resource-Interlock"): every heartbeat/liveness state above is
--- keyed by `src` and clears on reconnect, so nothing stopped a script from reconnecting
--- indefinitely to dodge ever completing the heartbeat sequence for good. Persistent (per license,
--- survives reconnect within this boot) failure counter with a cooldown - deliberately NOT a ban
--- path: a flaky connection can legitimately fail admission repeatedly, and a new automatic ban
--- decision is bigger than a retry throttle. Only rate-limits the reconnect itself; a session that
--- completes admission clears its own count (see the clientReadyIssued branch below). Both live on
--- WailsSessionSecurityPrivate rather than new top-level locals - this file is one main function
--- and every top-level local counts against its 200-local compile limit.
 WailsSessionSecurityPrivate.admissionLoopLimits = { failureWindowMs = 900000, failureThreshold = 8, cooldownMs = 600000 }
-WailsSessionSecurityPrivate.admissionFailureLog = {} -- [license] = { count, windowStartAt, cooldownUntil }
-local crossChannelLiveness = {} -- [playerSrc] = per-session authenticated liveness history
+WailsSessionSecurityPrivate.admissionFailureLog = {}
+local crossChannelLiveness = {}
 local CROSS_CHANNEL_REQUIRED_SUCCESSES = 4
-local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 3500 -- live_state is sent every 1s; tolerate scheduling jitter
+local CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS = 3500
 WailsSessionSecurityPrivate.heartbeatMonitorLastCheckAt = GetGameTimer()
-local clientLiveState = {} -- [playerSrc] = display-only client telemetry; never used for bans. The one reader outside the Panel display is the held-weapon comparison, which only counts a contradiction of the claim by the server's own reads.
-local pendingEvidenceCaptures = {} -- [playerSrc] = { captureId, promise }; cleared on completion/timeout/drop
-local detectionConfig = {} -- nothing enabled until the Panel says otherwise via connect() below — no local defaults
--- Fail closed until the authenticated Panel configuration arrives. Evidence is optional; bans are
--- not, so a missing/stale setting can never make the ban pipeline wait for an upload.
+local clientLiveState = {}
+local pendingEvidenceCaptures = {}
+local detectionConfig = {}
 Wails.RuntimeSettings = {}
 local gameplayProofEnabled = false
 
--- Public Cfx events are reachable by every client script and can outlive a resource restart for one
--- final scheduler tick. They may report a local failure only for the exact token + AES-GCM session
--- currently bound to this numeric source. Unknown/old identities are ignored silently: letting an
--- obsolete chunk disconnect the replacement session turns source reuse into a self-DoS primitive.
 function WailsSessionSecurityPrivate.matchesCurrentPublicSession(
     src,
     token,
@@ -1627,9 +1327,6 @@ function WailsSessionSecurityPrivate.pushDetectionConfig(target)
         WailsSessionSecurityPrivate.detectionConfigRevision,
         detectionConfig,
         WailsSessionSecurityPrivate.legacyDetectionPolicy,
-        -- Dev mode rides the revision it was committed in. Without it a live Panel toggle moved
-        -- the server value while every connected client kept the one from wails:init, and the
-        -- heartbeat witness read that disagreement as a tampered client local.
         WailsSessionSecurityPrivate.devMode == true
     )
 end
@@ -1661,19 +1358,12 @@ function WailsSessionSecurityPrivate.pushActionGrant(target, action, durationMs,
 end
 function WailsSessionSecurityPrivate.pushInstalledWeaponUpdate(target, nativeName, detail, resource)
     if not target or not sessionTokens[target] then return false end
-    -- Same first two parameters and meaning as GiveWeaponToPed; normalised here, the one choke
-    -- point every caller of this function shares, so a server-VM ObserveInstalledAction call
-    -- (the only caller that can still pass the raw native name through) attributes exactly like
-    -- the client-witness path already does instead of being silently refused below.
     if nativeName == 'GiveDelayedWeaponToPed' then nativeName = 'GiveWeaponToPed' end
     if nativeName ~= 'GiveWeaponToPed' and nativeName ~= 'RemoveWeaponFromPed'
         and nativeName ~= 'RemoveAllPedWeapons'
     then
         return false
     end
-    -- Every attribution the client is told about is mirrored server-side first (see the weapon
-    -- attribution mirror below). The mirror is bookkeeping only: a failure there must never keep
-    -- the client from receiving the attribution itself.
     pcall(WailsSessionSecurityPrivate.recordWeaponAttribution, target, nativeName, detail, resource)
     TriggerClientEvent(
         'wails:installed-weapon:update',
@@ -1690,8 +1380,6 @@ function WailsSessionSecurityPrivate.buildStartedResourceCatalog()
     local count = math.min(GetNumResources(), 2048)
     for index = 0, count - 1 do
         local name = GetResourceByFindIndex(index)
-        -- The client accepts exactly this (any name without control characters); a stricter
-        -- client check than this filter is a session drop for every player.
         if type(name) == 'string' and #name >= 1 and #name <= 128 and not name:find('%c')
             and GetResourceState(name) == 'started'
         then
@@ -1789,10 +1477,6 @@ function WailsSessionSecurityPrivate.recordInstalledPersistentState(target, nati
         state = { connectionEpoch = epoch, natives = {} }
         WailsSessionSecurityPrivate.installedPersistentStates[target] = state
     end
-    -- Several FiveM setters control the same effective state. Replace only the same semantic
-    -- group for this resource so `SetEntityInvincible(true)` followed by
-    -- `SetPlayerInvincible(false)` cannot leave a stale exception behind, while independent
-    -- states (night vision vs thermal vision, alpha vs visibility) remain separately tracked.
     for existingNative, entry in pairs(state.natives) do
         if type(entry) == 'table' and entry.resource == resource and entry.group == rule.group then
             state.natives[existingNative] = nil
@@ -1864,10 +1548,6 @@ function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detecti
     end
     return false
 end
--- Owner-curated ped models that must never be adjudicated as a model swap. Memoised on the
--- policy table's identity, the same key applyPolicySnapshot already replaces on every accepted
--- commit including the ones that do not advance a revision. A numeric entry is a raw hash and is
--- not hashed a second time, matching policyHashSet's rule for every other model list.
 WailsSessionSecurityPrivate.allowedPedModelCache = { policy = nil, set = {} }
 function WailsSessionSecurityPrivate.isAllowedPedModel(hash)
     if type(hash) ~= 'number' or hash ~= math.floor(hash) then return false, nil end
@@ -1875,12 +1555,6 @@ function WailsSessionSecurityPrivate.isAllowedPedModel(hash)
     local cache = WailsSessionSecurityPrivate.allowedPedModelCache
     if cache.policy ~= policy then
         local set = {}
-        -- The two GTA Online freemode bodies are seeded unconditionally. They are what every
-        -- framework character creator and multicharacter flow switches between, and the owner
-        -- list ships empty, so without this the only escape left was the client witness - which
-        -- a creator exhausts by design. Seeding costs no coverage: freemode IS the normal player
-        -- state, so arriving at it is not what this detection is looking for. A swap TO an animal,
-        -- an NPC or a prop is still adjudicated exactly as before.
         for _, seedName in ipairs({ 'mp_m_freemode_01', 'mp_f_freemode_01' }) do
             local seedOk, seedHash = pcall(GetHashKey, seedName)
             if seedOk and type(seedHash) == 'number' then
@@ -1922,11 +1596,6 @@ function WailsSessionSecurityPrivate.isAllowedPedModel(hash)
     local matched = cache.set[normalized]
     return matched ~= nil, matched
 end
--- AntiPedModelChange is the one client report whose grant category is structurally unreachable:
--- SetPlayerModel exists only in the client VM, so shared.lua's server-side wrapper never sees it
--- and no `appearance` action window can be issued. Both escapes below are therefore evaluated for
--- this detection alone, in order of strength: the server's own OneSync read of what the player
--- actually is, then the bounded client witness. Neither is reachable from any other detection.
 function WailsSessionSecurityPrivate.pedModelReportSuppressed(target)
     local pedOk, ped = trustedPcall(GetPlayerPed, target)
     if pedOk and type(ped) == 'number' and ped ~= 0 then
@@ -1946,13 +1615,6 @@ function WailsSessionSecurityPrivate.pedModelReportSuppressed(target)
     end
     return false, nil
 end
--- Record one client-observed movement witness. Every caller-supplied value has already been bound
--- to the unforgeable `source` plus the live token/transport/connection identity before this point;
--- the resource name was verified against the live installer marker. The only thing this adds is a
--- bounded, single-use suppression credit for the server's own Teleport lane. It intentionally does
--- not touch actionGrants, clientReportActionWindows, persistent states or entity intents, so it can
--- never widen any other detection, and it is never pushed back to the client.
--- The destination the observed native sent the player to ({x, y, z}), validated here again.
 function WailsSessionSecurityPrivate.movementWitnessDestination(detail)
     if type(detail) ~= 'table' then return nil end
     local x, y, z = tonumber(detail.x), tonumber(detail.y), tonumber(detail.z)
@@ -1978,8 +1640,6 @@ function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originR
         state = { connectionEpoch = epoch, windowStartedAt = now, spent = 0 }
         WailsSessionSecurityPrivate.clientMovementWitnesses[target] = state
     end
-    -- A witness that is already pending is refreshed rather than stacked: the budget must count
-    -- suppressed adjudications, not how often the wrapper announced itself.
     state.expiresAt = (now + WailsSessionSecurityPrivate.clientMovementWitnessTtlMs)
         % WailsSessionSecurityPrivate.timerModulus
     state.resource = type(originResource) == 'string' and originResource:sub(1, 128) or nil
@@ -1993,7 +1653,6 @@ function WailsSessionSecurityPrivate.recordClientMovementWitness(target, originR
     state.destinations = destinations
     return true
 end
--- Did the player land within the radius of a destination announced in the last withinMs.
 function WailsSessionSecurityPrivate.movementWitnessCovers(state, position, withinMs)
     local P = WailsSessionSecurityPrivate
     if type(state.destinations) ~= 'table' or position == nil then return false, nil end
@@ -2010,9 +1669,6 @@ function WailsSessionSecurityPrivate.movementWitnessCovers(state, position, with
     end
     return false, nearest
 end
--- AntiBlinkTeleport only: was a movement witness announced recently. Read-only on purpose. A blink
--- is two hops, and consuming the single-use witness here would take it away from the Teleport lane
--- that judges the same hop on its own one-second sample.
 function WailsSessionSecurityPrivate.clientMovementWitnessRecent(target, withinMs, position)
     local P = WailsSessionSecurityPrivate
     local state = P.clientMovementWitnesses[target]
@@ -2025,9 +1681,6 @@ function WailsSessionSecurityPrivate.clientMovementWitnessRecent(target, withinM
     end
     return type(state.resource) ~= 'string' or P.isInstalledIntegrationResource(state.resource)
 end
--- AntiReplicatedFastRun: an instrumented resource set a sprint, swim or move-rate multiplier for the
--- player (drug and job scripts). Only ever read, never spent, and it only widens the lane's lower
--- band back to the 11.5m/s floor; it cannot excuse anything above that or any other lane.
 WailsSessionSecurityPrivate.clientSprintWitnesses = {}
 function WailsSessionSecurityPrivate.recordClientSprintWitness(target, originResource)
     local P = WailsSessionSecurityPrivate
@@ -2050,14 +1703,7 @@ function WailsSessionSecurityPrivate.clientSprintWitnessRecent(target, withinMs)
     end
     return type(state.resource) ~= 'string' or P.isInstalledIntegrationResource(state.resource)
 end
--- Single-use. Consuming outside the TTL, across a reconnect, past the budget, or after the
--- observing resource stopped being an installed integration resource all fail closed.
 function WailsSessionSecurityPrivate.consumeClientMovementWitness(target, position)
-    -- Five distinct reasons can refuse a witness and the caller only ever saw "false", so a
-    -- legitimate scripted teleport that got banned looked identical to one that never announced
-    -- itself at all. Name the reason: this is the difference between "your resource is not
-    -- instrumented" and "your resource teleports more than four times a minute", which need
-    -- opposite fixes.
     local function refuse(reason)
         logPlayerDev(target, 'movement witness refused: ' .. reason)
         return false
@@ -2095,7 +1741,6 @@ function WailsSessionSecurityPrivate.consumeClientMovementWitness(target, positi
             WailsSessionSecurityPrivate.clientMovementWitnessWindowMs
         ))
     end
-    -- Not spent on a miss: the witness still covers the jump to its own destination.
     local covered, nearest = WailsSessionSecurityPrivate.movementWitnessCovers(
         state, position, WailsSessionSecurityPrivate.clientMovementWitnessTtlMs
     )
@@ -2112,9 +1757,6 @@ function WailsSessionSecurityPrivate.consumeClientMovementWitness(target, positi
     ))
     return true
 end
--- Appearance counterpart of the two functions above. Kept as its own pair rather than a shared
--- parameterised helper on purpose: the two categories must not be able to spend each other's
--- budget, and a future change to one must not silently widen the other.
 function WailsSessionSecurityPrivate.recordClientAppearanceWitness(target, originResource)
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
     if epoch == nil then return false end
@@ -2179,10 +1821,6 @@ function WailsSessionSecurityPrivate.consumeClientAppearanceWitness(target)
     ))
     return true
 end
--- AntiSelfRevive's gate. A revive script that is escrowed or otherwise not instrumented never
--- leaves a witness, so on such a server every legitimate revive would look like a menu. The lane
--- therefore only judges while this server has shown a witnessed resurrect within the last seven
--- days, persisted so a restart does not reopen the window for cheaters. Written at most hourly.
 WailsSessionSecurityPrivate.reviveWitnesses = {}
 WailsSessionSecurityPrivate.reviveGate = {
     kvp = 'wails:revive:witnessedAt', maxAgeSeconds = 7 * 86400, rewriteSeconds = 3600,
@@ -2219,10 +1857,6 @@ function WailsSessionSecurityPrivate.recordClientHealthRefillWitness(target, ori
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
     if epoch == nil then return false end
     local now = GetGameTimer()
-    -- AntiSelfRevive reads this without consuming it: a revive the player's own instrumented
-    -- scripts performed. Only an actual resurrect counts. SetEntityHealth cannot bring a dead ped
-    -- back, every heal item calls it, and counting it would let a heal shortly before death excuse
-    -- a menu revive and open the gate on servers whose revive script is escrowed.
     if nativeName ~= 'SetEntityHealth' then
         WailsSessionSecurityPrivate.reviveWitnesses[target] = { at = now, connectionEpoch = epoch }
         WailsSessionSecurityPrivate.noteRevivePathWitnessed()
@@ -2280,46 +1914,8 @@ function WailsSessionSecurityPrivate.consumeClientHealthRefillWitness(target)
     ))
     return true
 end
--- Weapon counterpart, and the one that differs in kind from the others above - read this before
--- touching the budget, because the budget is not what makes it safe.
---
--- Structural reason it has to exist: AntiWeaponSpawner's inventory lane bans a weapon nobody can
--- be shown to have granted, and the only attribution it has is the server-side ObserveInstalledAction
--- path. Frameworks that hand out weapons client-side - QBCore's inventory/weapon resources, parts of
--- ESX - never reach that path, so every weapon they give is unattributed by construction and the
--- lane banned honest players for owning their own loadout.
---
--- What is different: a movement or appearance witness suppresses exactly one adjudication and then
--- is gone, so a forged one buys a single hop. This one issues the same persistent attribution the
--- server-side export issues, because the weapon stays owned - a time-boxed attribution would simply
--- move the false ban to the moment it expired. The budget therefore bounds spam, NOT a determined
--- attacker: anyone who can send this event names one weapon hash and keeps it. Treat the inventory
--- lane as advisory from here on; it still catches every menu that does not emit the event, which is
--- what it caught before, and it no longer bans players for their own loadout.
---
--- Two things do stay hard, and must stay hard. WeaponBlacklist is adjudicated before attribution is
--- ever consulted in client.lua, so no witness can legitimise a blacklisted weapon. And every mint is
--- logged with the naming resource, so a bypass is visible in the dev log rather than silent.
 WailsSessionSecurityPrivate.clientWeaponWitnesses = {}
--- Which resources have already been announced to the operator this boot. The client attribution is
--- the one client-driven path that can legitimise a weapon permanently, so WHO uses it has to be
--- visible without DevMode - a menu abusing it looks exactly like a framework otherwise. One line
--- per resource per boot, not per weapon: at this budget per player that would be a flood, and a
--- flood is what makes an abusing resource invisible.
 WailsSessionSecurityPrivate.announcedWeaponAttributionResources = {}
--- Strict mode kills the client attribution path for weapons entirely. Off by default, because
--- turning it on without server-side attribution in place bans every player for their own loadout.
---
--- Deliberately an ACE on Wails' own resource and NOT a RuntimeLicenseSettings key: an additive
--- settings key is a four-place contract where three places fail closed, and it has taken a
--- customer's protection gate down twice (2026-08-30, 2026-08-31). This switch is local to one
--- server, so it does not need to travel and must not be able to break a fleet.
---
--- Resolved ONCE and cached, never per call. A runtime ACE read is not dependable here: on a real
--- customer server IsPrincipalAceAllowed answered `no` for resource.Wails/command minutes after
--- boot where it had demonstrably been true (see the bypass section in AGENTS.md). One early read
--- plus a cache is the shape that survives that, and a switch flipping mid-session is the one thing
--- it must never do - it would start banning honest loadouts halfway through a session.
 WailsSessionSecurityPrivate.strictWeaponAttributionResolved = nil
 function WailsSessionSecurityPrivate.strictWeaponAttribution()
     local cached = WailsSessionSecurityPrivate.strictWeaponAttributionResolved
@@ -2332,25 +1928,16 @@ function WailsSessionSecurityPrivate.strictWeaponAttribution()
     local strict = ok and allowed == true
     WailsSessionSecurityPrivate.strictWeaponAttributionResolved = strict
     if strict then
-        -- Not log(): that local is declared ~1500 lines further down and is a nil global here.
         print('^0[^1Wails^0] Strict weapon attribution is ON: client observations no longer attribute weapons. '
             .. 'Loadouts must use exports.Wails:AttributeWeapon(serverId, weaponHash).')
     end
     return strict
 end
--- Sized against a real loadout, not against an attacker - per the paragraph above, the budget was
--- never the thing standing between a determined one and an attribution. Six was below the honest
--- worst case: a full framework loadout plus a sidearm already exceeds it, and every weapon past the
--- sixth got no attribution and was banned as unattributed. The remaining spam ceiling is the
--- `installed` rate bucket (80/10s), which every one of these messages passes through first and
--- which sits far below this number over the same window.
 WailsSessionSecurityPrivate.clientWeaponWitnessBudget = 24
 WailsSessionSecurityPrivate.clientWeaponWitnessWindowMs = 60000
 function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originResource, detail)
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
     if epoch == nil then return false end
-    -- Bound the claim before it is forwarded. The client normalises names to hashes itself, so both
-    -- forms are accepted, but neither may be unbounded or carry framing bytes.
     if type(detail) == 'string' then
         if #detail < 1 or #detail > 96 or detail:find('[%z\r\n]') then return false end
     elseif type(detail) == 'number' then
@@ -2363,8 +1950,6 @@ function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originRes
         return false
     end
     if WailsSessionSecurityPrivate.strictWeaponAttribution() then
-        -- The whole point of the switch. Refused before any budget is touched, so forged
-        -- observations cannot even be used to reason about budget state.
         return false
     end
     local now = GetGameTimer()
@@ -2377,9 +1962,6 @@ function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originRes
         WailsSessionSecurityPrivate.clientWeaponWitnesses[target] = state
     end
     if state.spent >= WailsSessionSecurityPrivate.clientWeaponWitnessBudget then
-        -- Operator-visible once per window, not per refusal: a resource burning through a budget
-        -- sized for a full loadout is the shape worth looking at, and the refusals that follow it
-        -- carry no extra information.
         if not state.budgetAnnounced then
             state.budgetAnnounced = true
             WailsSessionSecurityPrivate.emitPanelLog(
@@ -2399,8 +1981,6 @@ function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originRes
         ))
         return false
     end
-    -- Unlike the two witnesses above there is no separate consume step: the attribution is the
-    -- effect, so the budget is spent where it is issued.
     state.spent = state.spent + 1
     if type(originResource) == 'string' and originResource ~= ''
         and not WailsSessionSecurityPrivate.announcedWeaponAttributionResources[originResource]
@@ -2429,24 +2009,8 @@ function WailsSessionSecurityPrivate.recordClientWeaponWitness(target, originRes
 end
 
 -- BEGIN weapon attribution mirror
---
--- The client keeps its own attribution set (Trusted.installedAllowedWeapons). Until now the server
--- kept none: pushInstalledWeaponUpdate fired the event and forgot it. The server therefore could
--- not answer "was this weapon attributed?" about a report from its own client, and AntiWeaponSpawner's
--- inventory lane banned on whatever the client had concluded from a two-sample window measured in
--- the client's own frames.
---
--- This is a mirror of what was pushed, with the client set's exact semantics: owners per weapon, an
--- owner counts while its resource is started, RemoveWeaponFromPed/RemoveAllPedWeapons drop the
--- owner. It is bounded per session and it is only ever an EXEMPTION source - it can spare a
--- report, it can never create one.
 WailsSessionSecurityPrivate.weaponMirrorLimits = { maxHashes = 128 }
-WailsSessionSecurityPrivate.weaponAttributionMirror = {} -- [src] = { connectionEpoch, owners = { [hash] = { [resource] = true } }, count }
--- Set the first time any resource other than Wails itself attributes a weapon on this server since
--- boot. It is the one proof that the channel able to legitimise a weapon works here at all: on a
--- server whose weapon givers are not observed, nothing can ever be attributed, every framework
--- loadout looks spawned, and the only thing that decides who gets banned is how fast the client
--- restores it.
+WailsSessionSecurityPrivate.weaponAttributionMirror = {}
 WailsSessionSecurityPrivate.weaponAttributionSeenAt = nil
 function WailsSessionSecurityPrivate.normalizeWeaponHash(value)
     if type(value) ~= 'number' or value ~= value or value ~= math.floor(value)
@@ -2456,8 +2020,6 @@ function WailsSessionSecurityPrivate.normalizeWeaponHash(value)
     end
     return value % 4294967296
 end
--- Same normalisation the client applies to an attribution detail: a name is hashed, a number is
--- taken as a hash, anything else is not an attribution.
 function WailsSessionSecurityPrivate.normalizeWeaponAttributionDetail(detail)
     if type(detail) == 'string' then
         if #detail < 1 or #detail > 96 or detail:find('[%z\r\n]') then return nil end
@@ -2508,12 +2070,7 @@ function WailsSessionSecurityPrivate.recordWeaponAttribution(target, nativeName,
         state.count = state.count + 1
     end
     owners[resource] = true
-    -- Read by the held-weapon comparison: a weapon in flight between a giver and the replicated ped
-    -- is the one moment client and server legitimately disagree about what is held.
     state.lastGiveAt = GetGameTimer()
-    -- The synthetic attribution this resource pushes to resolve a client's suspicion goes through
-    -- the same function under its own name. It must not count as proof that real attribution works,
-    -- or the first unproven report would switch the very gate that produced it.
     if resource ~= resourceName then
         WailsSessionSecurityPrivate.weaponAttributionSeenAt = GetGameTimer()
     end
@@ -2529,14 +2086,6 @@ function WailsSessionSecurityPrivate.weaponAttributedFor(target, hash)
     for resource in pairs(owners) do
         local resourceState
         if resource == resourceName then
-            -- A Wails-authored entry is written by the arbitration's own fail-open resolution
-            -- while the liveness gate is closed (see decideWeaponSuspicion): a placeholder, not
-            -- proof. Treating it as started forever would let a weapon that was merely waved
-            -- through during an unproven window outlive the gate opening, contradicting "the
-            -- first real attribution opens it for good" for exactly the weapons that resolution
-            -- touched. Once the gate is open the mechanism it stood in for is proven to work, so
-            -- it stops counting - the held-weapon comparison (which never asks the client) is then
-            -- free to judge that weapon like any other unattributed one again.
             resourceState = WailsSessionSecurityPrivate.weaponAttributionSeenAt == nil and 'started' or nil
         else
             resourceState = GetResourceState(resource)
@@ -2710,11 +2259,6 @@ function WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingReso
     return true
 end
 
--- An escrowed resource's frames carry no file and no line (debug.getinfo reports source "=?",
--- currentline -1), so shared.lua names this placeholder instead. It is accepted for exactly one
--- kind of origin: a live installed resource whose manifest the installer marked as escrowed. A
--- client can claim the placeholder for any resource, but only an escrow-marked one honours it, and
--- the intent still goes through the same bucket/payload policy as every other.
 WailsSessionSecurityPrivate.ESCROW_CALLSITE_FILE = '?escrow'
 
 function WailsSessionSecurityPrivate.isEscrowInstalledResource(invokingResource)
@@ -2926,23 +2470,15 @@ function WailsSessionSecurityPrivate.installedEventCallsiteVerified(
 )
     local resource = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[originResource]
     if not resource or resource.status ~= 'instrumented' then return false end
-    -- An escrowed callsite cannot be inventoried; the origin resource itself is what is verified.
     if sourceFile == WailsSessionSecurityPrivate.ESCROW_CALLSITE_FILE then
         return WailsSessionSecurityPrivate.isEscrowInstalledResource(originResource)
     end
     local eventKey = runtimeKind .. '\0' .. eventName .. '\0' .. sourceFile .. '\0' .. tostring(sourceLine)
     if rpcName then
         local rpcKey = runtimeKind .. '\0' .. rpcName .. '\0' .. sourceFile .. '\0' .. tostring(sourceLine)
-        -- Frameworks such as ESX/QBCore multiplex concrete callbacks through one generic network
-        -- transport. The bridge therefore sees the exact transport callsite, while the concrete
-        -- RPC callsite lives in a different consumer resource. Accept either exact form here; the
-        -- later installedRpcDestinationVerified check still requires the concrete RPC handler.
         return resource.rpcOutgoing[rpcKey] == true or resource.outgoing[eventKey] == true
     end
     if resource.outgoing[eventKey] == true then return true end
-    -- Runtime-mode aliases/external modules may omit a static callsite. Keep that relaxation tied
-    -- to framework-startup routes; one dynamic reference must never authorize arbitrary business
-    -- events merely because their names evade the critical-word list.
     return resource.exact ~= true
         and not WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
         and WailsSessionSecurityPrivate.isStartupInstalledEventName(eventName)
@@ -2970,7 +2506,6 @@ function WailsSessionSecurityPrivate.installedEventDestinationVerified(
     local resource = WailsSessionSecurityPrivate.sharedInstallerResourceCatalog[invokingResource]
     if not resource or resource.status ~= 'instrumented' then return false end
     if resource.handlers[runtimeKind .. '\0' .. eventName] == true then return true end
-    -- The handlers of an escrowed resource are ciphertext to the scanner.
     if WailsSessionSecurityPrivate.isEscrowInstalledResource(invokingResource) then return true end
     return resource.exact ~= true and rpcName == nil
         and not WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName)
@@ -3034,8 +2569,6 @@ function WailsSessionSecurityPrivate.completeAutoClientLoaderBootstrap(src, invo
         entry.phase = 'strict'
         entry.expiresAt = nil
     else
-        -- Loaded chunks may have scheduled their first framework requests for the next Cfx tick.
-        -- Keep only the already-validated bootstrap route alive briefly while those threads drain.
         entry.phase = 'draining'
         entry.expiresAt = (GetGameTimer() + 3000) % WailsSessionSecurityPrivate.timerModulus
     end
@@ -3085,8 +2618,6 @@ function WailsSessionSecurityPrivate.allowAutoClientLoaderBootstrapEvent(
 
     local rpcName = type(payload) == 'table'
         and WailsSessionSecurityPrivate.normalizeInstalledRpcName(payload.rpcName) or nil
-    -- The fallback exists only to let ordinary framework boot requests establish the client.
-    -- RPC multiplexers and security-sensitive routes always require their exact signed intent.
     if rpcName ~= nil or WailsSessionSecurityPrivate.isCriticalInstalledEventName(eventName) then
         return false
     end
@@ -3247,8 +2778,6 @@ function WailsSessionSecurityPrivate.recordInstalledServerEventIntent(
         end
     end
     while #queue >= 8 do table.remove(queue, 1) end
-    -- Advance the bridge sequence only after the complete catalog/callsite check succeeded and the
-    -- intent can actually be queued. Invalid high sequences must not poison subsequent valid calls.
     state.sequences[bridgeKey] = sequence
     queue[#queue + 1] = {
         expiresAt = (now + 1500) % WailsSessionSecurityPrivate.timerModulus,
@@ -3268,9 +2797,6 @@ function WailsSessionSecurityPrivate.consumeInstalledServerEventIntent(src, invo
         or runtimeKind ~= 'lua' and runtimeKind ~= 'js'
         or type(eventName) ~= 'string' or #eventName < 1 or #eventName > 160
         or eventName:find('[%z\r\n]') ~= nil
-        -- During an ignore/uninstall transition the currently running target VM can still carry
-        -- the old hook. Recognize that live marker here so compatibility adjudication happens
-        -- before the newer policy/catalog would reject the resource outright.
         or not WailsSessionSecurityPrivate.isLiveInstalledHookResource(invokingResource)
     then
         return false
@@ -3346,7 +2872,6 @@ function WailsSessionSecurityPrivate.broadcastClientPolicy()
         if target then
             WailsSessionSecurityPrivate.pushDetectionConfig(target)
             WailsSessionSecurityPrivate.pushGameplayProof(target)
-            -- Defined further down (needs sendSecureControl); looked up at call time.
             local pushAntiEsp = WailsSessionSecurityPrivate.pushAntiEsp
             if type(pushAntiEsp) == 'function' then pcall(pushAntiEsp, target) end
         end
@@ -3397,9 +2922,6 @@ end
 
 function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     if type(snapshot) ~= 'table' then return false end
-    -- This requirement is evaluated against the just-authenticated snapshot before it becomes
-    -- live. The checker is installed before the first connection thread can call this function;
-    -- the defensive nil guard keeps isolated Lua contract vectors independent from FXServer APIs.
     local enforceNpcPopulationRequirement = WailsSessionSecurityPrivate.enforceNpcPopulationRequirement
     if type(enforceNpcPopulationRequirement) == 'function'
         and not enforceNpcPopulationRequirement(snapshot.legacyDetectionPolicy)
@@ -3413,10 +2935,6 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
         WailsSessionSecurityPrivate.sharedInstallerSettingsFingerprint(Wails.RuntimeSettings)
     local previousAutoClientLoader = type(Wails.RuntimeSettings) == 'table'
         and Wails.RuntimeSettings.AutoClientLoader == true
-    -- Gameplay proof is controlled only by the authenticated policy snapshot. Keeping the
-    -- decision at this boundary prevents an unsigned client or local resource from enabling
-    -- evidence capture, while allowing the Panel's signed setting to activate the existing
-    -- capture, solo-session and first-frame screenshot pipeline.
     local effectiveGameplayProofEnabled = snapshot.gameplayProofEnabled == true
     local disablePendingEvidence = gameplayProofEnabled
         and not effectiveGameplayProofEnabled
@@ -3432,7 +2950,6 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     Wails.RuntimeSettings = snapshot.runtimeSettings
     WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration =
         WailsSessionSecurityPrivate.gameplayBypassPolicyGeneration + 1
-    -- Before the snapshot dump, so a policy that just turned diagnostics on shows its own arrival.
     WailsSessionSecurityPrivate.applyRuntimeAdminSettings(snapshot.runtimeSettings)
     WailsSessionSecurityPrivate.reconcileFxServerDetectionProtections(detectionConfig)
     WailsSessionSecurityPrivate.applyBlockedNetGameEvents(detectionConfig)
@@ -3456,7 +2973,6 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
             WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
         end
     elseif WailsSessionSecurityPrivate.sharedInstallerPolicyRevision == previousPolicyRevision then
-        -- Detection-only policy changes do not invalidate the manifest/catalog relationship.
         WailsSessionSecurityPrivate.sharedInstallerPolicyRevision = snapshot.policyRevision
     end
 
@@ -3491,9 +3007,6 @@ local function getCrossChannelLiveness(src)
         heartbeatEstablished = false,
         clientReadyIssued = false,
         clientReadyConfirmed = false,
-        -- A bounded compatibility window is used only when the installer cannot prove a complete
-        -- cross-resource route graph. It lets non-critical framework startup events finish, then
-        -- expires even if that server remains in compatibility mode.
         installedEventCompatibilityUntil =
             (GetGameTimer() + 120000) % WailsSessionSecurityPrivate.timerModulus,
         lastHeartbeatAt = 0,
@@ -3539,10 +3052,6 @@ WailsSessionSecurityPrivate.openHeartbeatSchedulerGrace = function(now)
     end
 end
 
--- Measure the watchdog's own scheduling delay before judging a client. A delayed watchdog means
--- FXServer itself could not observe either lane on time; that interval is unsuitable evidence for
--- a client-side desync. The bounded grace merely clears accumulated suspicion. Valid MAC/session
--- checks continue normally, and a genuinely stopped lane is isolated and confirmed after it ends.
 WailsSessionSecurityPrivate.noteHeartbeatMonitorTick = function(now)
     local elapsed = WailsSessionSecurityPrivate.timerElapsed(
         now,
@@ -3556,9 +3065,6 @@ WailsSessionSecurityPrivate.noteHeartbeatMonitorTick = function(now)
     return WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive(now), elapsed
 end
 
--- Returns true only after both authenticated lanes were established, live_state has been stale
--- for a full miss window, and four further valid heartbeats arrived. A server-scheduler hitch or
--- a short framework stall resets the confirmation run instead of turning ordinary lag into a kick.
 local function noteAcceptedHeartbeat(
     src,
     acceptedAt,
@@ -3592,8 +3098,6 @@ local function noteAcceptedHeartbeat(
         end
         state.clientReadyConfirmed = true
     end
-    -- Ready is a session-bound state machine, not a one-shot notification. Keep sending it until
-    -- the client proves in its independently authenticated heartbeat that the handler ran.
     if state.heartbeatTotal >= REQUIRED_HEARTBEAT_SUCCESSES
         and state.liveStateEstablished
         and securityPulsesReady
@@ -3630,9 +3134,6 @@ local function noteAcceptedHeartbeat(
     return state.heartbeatSuccessesSinceLiveState >= CROSS_CHANNEL_REQUIRED_SUCCESSES
 end
 
--- Counter distance is only corroboration. Network reordering and a busy client can produce one
--- old heartbeat while independently authenticated live_state frames are already newer. Require
--- four consecutive heartbeats and six seconds of sustained lead before forcing a fresh session.
 WailsSessionSecurityPrivate.noteLiveStateCounterLead = function(
     state,
     acceptedAt,
@@ -3660,9 +3161,6 @@ WailsSessionSecurityPrivate.noteLiveStateCounterLead = function(
         lead
 end
 
--- Returns true only once two valid live_state frames have first established the channel. Its
--- payload remains display-only; this only records that the independently authenticated transport
--- itself reached the server.
 local function noteAcceptedLiveState(src, acceptedAt)
     local state = getCrossChannelLiveness(src)
     local watchState = transportWatch[src]
@@ -3684,7 +3182,6 @@ local function noteAcceptedLiveState(src, acceptedAt)
                 'live_state_established',
                 ('frames=%d'):format(state.liveStateTotal)
             )
-            -- ready is issued on a heartbeat; do not leave it to the client's 2s cadence.
             TriggerClientEvent(WailsSessionSecurityPrivate.heartbeatNowEvent, src, sessionTokens[src])
         end
         state.liveStateEstablished = true
@@ -3693,9 +3190,6 @@ local function noteAcceptedLiveState(src, acceptedAt)
     state.heartbeatSuccessesSinceLiveState = 0
 end
 
--- At the final heartbeat-miss confirmation, require proof that live_state is still active rather
--- than merely having arrived early in the interval: four valid frames after the last heartbeat and
--- one within the last 3.5 seconds. This is the inverse of noteAcceptedHeartbeat above.
 local function didLiveStateOutliveHeartbeat(src, lastHeartbeatAt, now)
     local state = crossChannelLiveness[src]
     return state ~= nil
@@ -3708,33 +3202,14 @@ local function didLiveStateOutliveHeartbeat(src, lastHeartbeatAt, now)
             <= CROSS_CHANNEL_LIVE_STATE_FRESHNESS_MS
 end
 
--- Ban enforcement: a local cache of every banned raw identifier ([identifier] = { category, banId,
--- appealDiscordUrl }), so a banned player is rejected at playerConnecting instead of being able to
--- rejoin freely. Sourced from the Panel (the getBans path), refreshed periodically, and topped up
--- instantly whenever this server issues a ban so a just-banned player can't reconnect before the
--- next refresh window. banId/appealDiscordUrl feed the playerConnecting ban card and may be absent
--- for a few seconds on a just-issued ban (backfilled by the next refreshBanList).
 local bannedIdentifiers = {}
 local BAN_REFRESH_INTERVAL_MS = 10000
--- The last published getBans snapshot (digest, validated set, identifier count), so an unchanged
--- snapshot is not decoded and validated again on every refresh. Never written into; mergedSet is
--- always a copy.
 WailsSessionSecurityPrivate.lastBanSnapshot = nil
 WailsSessionSecurityPrivate.BAN_SNAPSHOT_REUSE_MAX_MS = 300000
-local banListLoaded = false -- true after the first successful ban-list load (a health self-check)
--- Fail closed: this resource is also the server's admission gate. It only opens after the
--- Panel connection is authenticated and the current ban list has been fetched.
+local banListLoaded = false
 local protectionGateOpen = false
 local protectionLockdownAnnounced = false
 local refreshBanList
--- Adding a locally issued ban is purely additive and never invalidates an in-flight authoritative
--- snapshot: queueOfflineBan already registered the same identifiers in the reconciliation overlay,
--- and mergeReconciliationOverlay re-applies them on top of every fetched snapshot. Counting these
--- writes as a conflicting mutation made refreshBanList supersede itself on every single ban - the
--- ban pipeline mutates the cache at its durable boundary and again on the ingress ACK, while the
--- refresh holds its snapshot across a multi-second queue flush. That produced a fake
--- "License server connection lost" plus a reconnect storm on every ban. Track them separately so
--- the supersession guard still catches a genuinely conflicting publish.
 WailsSessionSecurityPrivate.cacheBannedIdentifier = function(identifier, cacheEntry)
     if identifier == nil then return false end
     bannedIdentifiers[identifier] = cacheEntry
@@ -3743,65 +3218,26 @@ WailsSessionSecurityPrivate.cacheBannedIdentifier = function(identifier, cacheEn
     return true
 end
 
--- ---------------------------------------------------------------------------
--- Console output — operator (consumer) view vs. developer view.
---
--- DEV = false is the SHIPPING DEFAULT: a clean, branded operator console — a status banner plus
--- only the events an operator cares about (connect, bans, updates). Flip DEV = true LOCALLY for
--- the full verbose transport/diagnostic trace. This single flag also switches ingress.js's logging
--- (pushed to it via wailsSetLogMode at boot), so the whole resource has exactly one switch.
--- Always ship with DEV = false.
--- ---------------------------------------------------------------------------
--- Boot default only. The authenticated policy snapshot owns this from the first successful
--- connect onwards (see applyRuntimeAdminSettings below): it is an admin-only entry in
--- RuntimeLicenseSettings, so staff can turn diagnostics on for one license from the Panel instead
--- of shipping a build with the flag flipped. Everything before that first snapshot - bootstrap,
--- auth, a failed connect - stays on this value, which is why it must remain false.
 local DEV = false
 
--- Auto-update on boot: hardcoded switch (customers only get the pre-built zip, no server.cfg knob).
--- ON by default. Set to false in code to disable. When on, the resource pulls the latest signed
--- bundle from the Panel at boot, writes its own files, and self-restarts.
--- OFF while we're actively testing (standing instruction from the user, 2026-07-24, reconfirmed
--- 2026-07-25 after this drifted back to true) - an in-progress test build self-overwriting/
--- restarting mid-session is exactly what this must not do right now. Flip back to true only right
--- before a real customer-facing build, never as a routine edit.
 local AUTO_UPDATE = true
 
--- Both flags become policy the moment an authenticated snapshot commits. Defined here rather than
--- at the commit site because these two locals are declared above it; the commit function only ever
--- runs after the whole chunk loaded, so calling forward through this table is safe.
--- Deliberately NOT applied to the self-heal path: that runs on a hard auth failure, where no
--- snapshot exists and the boot default has to decide whether a broken fleet may repair itself.
 WailsSessionSecurityPrivate.applyRuntimeAdminSettings = function(runtimeSettings)
     if type(runtimeSettings) ~= 'table' then return end
     DEV = runtimeSettings.DevMode == true
-    -- Same value, reachable from the push helpers defined above this declaration. Assigned here so
-    -- the two can never disagree: this is the only place either is written after boot.
     WailsSessionSecurityPrivate.devMode = DEV
     AUTO_UPDATE = runtimeSettings.AutoUpdate == true
 end
 
 local WAILS_TAG = '^0[^1Wails^0] '
 
--- Staff-only devlog stream (2026-07-24, user-requested): every log/logOk/logWarn/logDev call also
--- gets buffered here and periodically flushed to ingress.js for envelope encryption (see
--- wailsReportDevLogs in ingress.js) and storage in the Panel, visible only to real Wails staff
--- (User.isAdmin - the global role gating /admin - never the per-license Owner/MANAGE_ADMINS tier
--- that already gates ban reasons; explicitly NOT visible to the license owner). This is
--- deliberately independent of the DEV flag below: logDev's own local print stays gated on DEV (no
--- change to existing on-console behavior), but the whole point of this stream is to see what's
--- happening on a live customer server where DEV is false and logDev would otherwise print nothing
--- at all. Capped, not cleared on a failed flush, so a temporary ingress outage - often exactly
--- when something worth seeing is happening - doesn't silently lose recent context; oldest entries
--- drop first once full.
 local DEVLOG_STATE = {
     serverMaxBuffer = 200,
     serverBuffer = {},
     playerMaxBuffer = 100,
     playerMaxBuffers = 128,
-    playerBuffers = {}, -- [playerLicense] = { playerLicense, playerName, entries }
-    playerLicenseBySource = {}, -- [serverId] = playerLicense
+    playerBuffers = {},
+    playerLicenseBySource = {},
     playerBufferCount = 0,
     playerFlushInFlight = {},
 }
@@ -3815,9 +3251,6 @@ local function pushDevLog(severity, message)
     }
 end
 
--- Client-originated diagnostics are held separately from the server-wide devlog. They are not
--- emitted through an additional client event: the existing authenticated live_state lane schedules
--- their upload after it has accepted a real frame from that same player (see handleSecureLiveState).
 local function pushPlayerDevLog(src, severity, message)
     src = tonumber(src)
     if not src then return end
@@ -3848,11 +3281,6 @@ local function logOk(msg) print(WAILS_TAG .. msg .. '^7'); pushDevLog('ok', msg)
 local function logWarn(msg) print(WAILS_TAG .. '^1' .. msg .. '^7'); pushDevLog('warn', msg) end
 local function logDev(msg) if DEV then print('^8[Wails:dev]^7 ' .. tostring(msg)) end; pushDevLog('dev', msg) end
 
--- The Panel sends three separate structures and only the detection toggles were ever visible.
--- Runtime settings and the legacy list/limit policy went straight into their runtime slots without
--- ever being printed, so "what is this server actually configured to do" could not be answered from
--- the console. Dump all three, in full, on every accepted snapshot - which also covers a Panel
--- change applied mid-session, not just the value present at boot.
 function WailsSessionSecurityPrivate.logPolicySnapshot(snapshot, label)
     if not DEV or type(snapshot) ~= 'table' then return end
     label = tostring(label or 'policy')
@@ -3867,8 +3295,6 @@ function WailsSessionSecurityPrivate.logPolicySnapshot(snapshot, label)
             for _ in pairs(value) do keyCount = keyCount + 1 end
         end
         logDev(('%s %s: %d keys, %d bytes'):format(label, name, keyCount, #encoded))
-        -- Emitted in slices: a single multi-kilobyte line is where the console starts dropping
-        -- content, which would defeat the point of printing it at all.
         for offset = 1, #encoded, 400 do
             logDev('  ' .. encoded:sub(offset, offset + 399))
         end
@@ -3907,9 +3333,6 @@ WailsSessionSecurityPrivate.logBootstrapStage = function(src, state, stage, deta
     if type(state.bootstrapStageLogs) ~= 'table' then state.bootstrapStageLogs = {} end
     if state.bootstrapStageLogs[stage] then return end
     state.bootstrapStageLogs[stage] = true
-    -- Elapsed since isolation on every stage, not just the final release. Without it the 29s a
-    -- joining player spends in the bucket is a single number with no breakdown, and picking the
-    -- next thing to shorten becomes guesswork - which has already cost two wrong attempts.
     local startedAt = tonumber(state.bootstrapStartedAt)
     local elapsed = startedAt
         and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), startedAt)
@@ -3934,9 +3357,6 @@ local function printConnectedBanner(serverName)
     end
 end
 
--- =============================================================================
--- Dynamic interval for live-state broadcasts (based on player count)
--- =============================================================================
 local LIVE_STATE_INTERVALS = { base = 2000, max = 5000, min = 1000 }
 
 local function getLiveStateInterval()
@@ -3952,26 +3372,8 @@ local function getLiveStateInterval()
     end
 end
 
--- ---------------------------------------------------------------------------
--- Input hardening for client-triggered events
---
--- The session token is NOT a trust boundary (the client is handed its own token via wails:init),
--- so every client-triggered event is treated as potentially forged:
--- - reasons are length- and UTF-8-clamped at the single ban choke point (reportAndBanPlayer),
---   so a forged/huge/markup blob can never reach the stored ban record no matter which path
---   built it;
--- - a reported detectionType is validated against the Panel-authoritative config the server
---   itself delivered (detectionConfig), NOT a second hardcoded copy of the toggle list that
---   would drift and turn a newly-added type into a false-positive ban;
--- - per-src token buckets cap flooding — one bucket PER EVENT CLASS, so a WebRTC signaling
---   burst can't drain the budget a detection report needs (and vice versa). The guaranteed-ban
---   tamper handlers deliberately do NOT draw from a bucket at all (see below).
--- ---------------------------------------------------------------------------
 local MAX_REASON_LENGTH = 256
 
--- Byte-truncating a reason can split a multi-byte UTF-8 codepoint and yield invalid UTF-8 that
--- json.encode may reject (aborting the ban). Trim to at most MAX_REASON_LENGTH bytes without
--- leaving a dangling partial sequence at the end.
 local function clampReasonBytes(reason)
     if #reason <= MAX_REASON_LENGTH then return reason end
     local out = reason:sub(1, MAX_REASON_LENGTH)
@@ -3990,8 +3392,6 @@ local function clampReasonBytes(reason)
     return out
 end
 
---- Guarantees a plain, length-capped, valid-UTF-8 string (never nil/number/table) so a client
---- can't smuggle a non-string or a huge blob into the stored ban reason.
 local function sanitizeReason(reason)
     if type(reason) ~= 'string' then return 'Detection' end
     reason = clampReasonBytes(reason)
@@ -4002,10 +3402,7 @@ local function sanitizeReason(reason)
     return reason
 end
 
--- One player's identifier list may never exceed this. The same number is enforced in two other
--- places and the three are a single contract: validateAdmissionIdentifiers rejects a longer list
--- at the door, and MAX_PLAYER_IDENTIFIERS in the panel's handlers.ts rejects a longer payload on
--- the wire. Raising it here alone silently breaks every panel upload for the affected player.
+-- 64 lives in 3 places: here, validateAdmissionIdentifiers and handlers.ts in ingress-api
 WailsSessionSecurityPrivate.MAX_PLAYER_IDENTIFIERS = 64
 
 local IDENTIFIER_TYPE_MAP = {
@@ -4019,14 +3416,6 @@ local IDENTIFIER_TYPE_MAP = {
     live = 'LIVE',
 }
 
---- Returns every stable, server-provided identifier available for a connection.  `GetPlayerIdentifiers`
---- alone does not include FiveM's hardware-related tokens, so using it as the sole ban cache key
---- would let a player return after changing only the ordinary account identifiers.  Tokens are
---- namespaced to avoid ever colliding with a regular FiveM identifier and are stored as HWID in
---- the Panel. Supplementary browser/KVP fingerprints are included only after the authenticated
---- NUI -> Lua -> encrypted live-state path has supplied and the server has strictly validated them.
---- They never participate in the pre-connect decision and the ingress requires two of them to
---- match the same active ban; a single client-controlled fingerprint is not sufficient.
 function Wails.GetPlayerSecurityIdentifiers(src, includeClientFingerprints)
     local identifiers = {}
     local seen = {}
@@ -4037,17 +3426,6 @@ function Wails.GetPlayerSecurityIdentifiers(src, includeClientFingerprints)
         identifiers[#identifiers + 1] = { type = identifierType, value = value }
     end
 
-    -- Account identifiers and the three client fingerprints first, hardware tokens last, and the
-    -- whole list capped at MAX_PLAYER_IDENTIFIERS. Order is what makes the cap safe: if anything
-    -- has to be dropped it must be the most numerous and least identifying entries, never the
-    -- license the ban is keyed on.
-    --
-    -- The cap exists because this list is a contract with two other places that both enforce 64 -
-    -- validateAdmissionIdentifiers below, and MAX_PLAYER_IDENTIFIERS in the panel's handlers.ts.
-    -- Producing more than that used to be silently possible (8 account identifiers + one hwid per
-    -- reported token + 3 fingerprints), and the panel then rejected every payload about that
-    -- player with invalid_body - including their ban, which left them locally blocked by an
-    -- overlay no snapshot could ever clear.
     local tokenIdentifiers = {}
     for _, value in ipairs(GetPlayerIdentifiers(src)) do
         local identifierType = value:match('^([^:]+):')
@@ -4061,9 +3439,6 @@ function Wails.GetPlayerSecurityIdentifiers(src, includeClientFingerprints)
         end
     end
 
-    -- Collected separately and sorted so the same player yields the same set every session: the
-    -- ban receipt comparison in the panel is by set membership, and an unstable truncation would
-    -- turn an offline replay of the same ban into a ban_id_conflict.
     local tokenCount = GetNumPlayerTokens(src)
     for index = 0, tokenCount - 1 do
         local token = GetPlayerToken(src, index)
@@ -4080,76 +3455,31 @@ function Wails.GetPlayerSecurityIdentifiers(src, includeClientFingerprints)
     return identifiers
 end
 
--- Prevents duplicate concurrent ban pipelines for one player. Values are connection-epoch-bound
--- operations; stronger infrastructure tamper may supersede a slow gameplay evidence operation.
--- is in flight. This is what stops a flood of tamper/detection events from spawning dozens of
--- parallel bans — it replaces the old shared rate-bucket that gated the tamper handlers (which a
--- cheater could drain to suppress their own ban).
 local banInProgress = {}
 
--- Per-src, per-class token buckets. A class refills to full BURST once a full WINDOW has elapsed
--- (no fractional accrual). Separate classes so live WebRTC signaling can't starve detection
--- reports. Cleared per-src on playerDropped.
+-- new message kind: also KIND_LIMITS in ingress.js and secureMessageHandlers below
 local RATE_LIMITS = {
     detection = { burst = 12, window = 10000 },
     installed = { burst = 80, window = 10000 },
-    -- Weapon handover observations only (GiveWeaponToPed/GiveDelayedWeaponToPed), so that nothing
-    -- else a player's resources report can use up the allowance an attribution needs. Sized above
-    -- the 24-per-60s attribution budget, which stays the real spam ceiling.
     installedweapon = { burst = 48, window = 10000 },
     installedEvent = { burst = 512, window = 10000 },
-    webrtc = { burst = 32, window = 10000 }, -- bounded trickle ICE; active/in-flight caps apply too
-    nativewatch = { burst = 60, window = 10000 }, -- ~6/s sustained, margin over the ~4/s client report cadence
-    nativeinvariant = { burst = 12, window = 60000 }, -- thresholded telemetry, never per-sample
-    -- shared.lua drop diagnostics: already throttled per kind and event on the client (30s) and
-    -- capped at 30/min by Wails' client export; this only bounds a client that skips both.
+    webrtc = { burst = 32, window = 10000 },
+    nativewatch = { burst = 60, window = 10000 },
+    nativeinvariant = { burst = 12, window = 60000 },
     installeddrop = { burst = 30, window = 60000 },
-    livestate = { burst = 12, window = 10000 }, -- one display-only snapshot per second
-    -- Ped identity cross-check sample: a fixed 4s client cadence (2.5/10s). The margin covers
-    -- scheduler jitter and a reconnect, nothing more - the lane judges one sample per sequence
-    -- number, so extra frames cannot buy an attacker a faster verdict.
+    livestate = { burst = 12, window = 10000 },
     pedidentity = { burst = 8, window = 10000 },
-    -- AntiNativeSpoof runtime parity probe (shared.js inside Wails): 0.8-1.2s, at most 13/10s, with
-    -- room for frames a network stall delivers together. The probe alone never overflows this, so
-    -- an overflow counts towards the second-writer finding (noteRuntimeParityForgery).
     runtimeparity = { burst = 24, window = 10000 },
-    -- Client sends one heartbeat every 2s (~5/10s, lowered from 5s/~2 the same day the crypto got
-    -- cheap enough to afford it) - a burst of 15 keeps the same 3x margin for jitter and a rapid
-    -- reconnect without opening the door to sustained flooding. Also covers the occasional
-    -- heartbeat processing also covers the occasional server-driven refill, which happens far less
-    -- often than a normal heartbeat tick and needs no headroom of its own. Renamed from "transport"
-    -- 2026-07-24: this bucket used to also cover the now-removed encrypted challenge/ack cycle
-    -- (48/10s, sized for that cadence); the heartbeat is its only consumer left, and it never
-    -- needed anywhere near that much headroom.
     heartbeat = { burst = 15, window = 10000 },
-    -- Grossly malformed public heartbeat calls cannot be identity-bound, so they are ignored and
-    -- the normal timeout remains the fail-closed authority. Limit only their diagnostic writes in
-    -- a separate bucket; stale junk must never consume a valid session's heartbeat allowance.
     heartbeatMalformedLog = { burst = 2, window = 10000 },
-    -- A max-size capture is 256 16KiB latent chunks (see Wails/web/ui.js) plus begin+finalize. Keep this
-    -- dedicated ceiling in lockstep with ingress-api so the accepted 4MiB contract cannot be cut
-    -- in half by a lower pre-handler rate bucket. The browser waits for a durable server ACK after
-    -- every chunk, so this larger ceiling does not create an unbounded client flood.
     evidence = { burst = 264, window = 10000 },
-    init = { burst = 2, window = 10000 }, -- resource-restart recovery only; never a bulk endpoint
-    -- Auto Clientloader broker. A converted resource polls once a second until the broker confirms
-    -- it, then every 15s as a safety net, so a large base produces a real burst while a player's
-    -- resources start. `request` is the expensive kind (resource-state and metadata reads plus a
-    -- reply), which is exactly why it may not be unbounded. The same bucket carries `success`, which
-    -- is sent once and never retried: a dropped one stalls the player until the delivery deadline.
-    -- Since transfers are pipelined, a whole base can finish inside one window, so the budget
-    -- covers ~2 requests plus 1 success for a few hundred resources.
+    init = { burst = 2, window = 10000 },
     clientloader = { burst = 1024, window = 10000 },
-    -- Chunk acknowledgements are paced by the server's own send rate, but a client must not be
-    -- able to spin them faster than that on its own. Also carries bootstrap (retried every 500ms).
     clientloaderack = { burst = 2048, window = 10000 },
-    -- Own-vehicle lock/unlock toggling. Generous for spam-clicking; the real ceiling on state growth
-    -- is vehicleLockMaxTracked in the handler, not request volume.
     vehiclelock = { burst = 8, window = 10000 },
-    -- One acknowledgement per issued routing secret; transport_ready may repeat, so a few spare.
     routingsecret = { burst = 4, window = 30000 },
 }
-local rateBuckets = {} -- [class] = { [src] = { tokens, lastRefillAt } }
+local rateBuckets = {}
 
 local function allowRequest(src, class)
     local cfg = RATE_LIMITS[class]
@@ -4174,12 +3504,6 @@ local function allowRequest(src, class)
     return true
 end
 
--- Resource interlock, half two (AGENTS.md "Datei-Verriegelung"): the Wails files only run
--- together. A missing peer stops the FXServer process through ingress.js; when that is impossible
--- (ingress.js absent, exit stripped or neutralised) this file overwrites itself with junk so the
--- copy cannot boot again. Checked at boot and then one file per tick in rotation; the self-updater
--- rewrites these files in place, so a miss has to survive a second look.
--- Files listed here must equal INTEGRITY_CHECK_FILES (scripts/test-interlock.mjs).
 WailsSessionSecurityPrivate.interlockFiles = {
     'stuff/server/server.lua',
     'fxmanifest.lua',
@@ -4196,7 +3520,6 @@ WailsSessionSecurityPrivate.interlockFail = function(code)
     trustedPcall(function() exports[resourceName]:wailsInterlockFail(code) end)
     local osTable = os
     if type(osTable) == 'table' and type(osTable.exit) == 'function' then trustedPcall(osTable.exit, 1) end
-    -- Still running: no exit path worked. Spit out junk in place of this file.
     local junk = {}
     for index = 1, 256 do
         junk[index] = ('local v%x = function(a, b) return a ~ 0x%x end'):format(
@@ -4242,28 +3565,7 @@ local internalCapabilityOk, internalEventCapability = trustedPcall(function()
     WailsSessionSecurityPrivate.resourceBootId = ingress():wailsResourceBootId()
     return ingress():wailsInternalCapability()
 end)
--- Seed for the shared-layer event tokenization ported from WaveShield (see stuff/shared/shared.lua).
--- Published as GlobalState so every installed resource - and every client - derives the identical
--- substitution without a round trip, and reshuffled per resource boot so a routing name learned in
--- one session is worthless in the next. It is a routing seed, not a secret, and it is the resource
--- boot id, so it is public: any code on any client reads it, derives every routing name and builds a
--- well-formed `stamp:sequence`. Nothing about the seed is a trust boundary. What makes a forged
--- trigger fail is the per-player routing secret (pushRoutingSecret below) that rides in the
--- signature once the client acknowledged it, and the server stays authoritative either way.
---
--- shared.lua follows this value through a GlobalState change handler: a resource that registered its
--- handlers before Wails started (above `ensure Wails`, no dependency since 2026-09-27) gets its routes
--- when the seed lands, and a `restart Wails` moves every route to the new names. Block-scoped rather
--- than a top-level local because this file is one main function and every top-level local counts
--- against the 200 limit for the whole file.
 do
-    -- Private routing (opt-in, convar `wails_decoy_seed 1`, off by default; decided once per boot, so
-    -- a change needs a full server restart). GlobalState then carries a DECOY seed and the mode
-    -- flag; the real seed never leaves the server except over the encrypted control session to the
-    -- client (pushRoutingSecret) and the integrated-only export below to the server VMs. Code that
-    -- reads the well-known key derives decoy routes, and a trigger on one is conclusive: no honest
-    -- resource ever derives from it (see shared.lua privateRouting). With the convar off nothing
-    -- below changes: the seed is the resource boot id, as before.
     local function randomSeed()
         local ok, first, second = trustedPcall(function()
             return ingress():wailsRoutingSecret(), ingress():wailsRoutingSecret()
@@ -4292,7 +3594,6 @@ do
     end)
     if realSeed ~= nil then
         WailsSessionSecurityPrivate.routingSeeds = { real = realSeed, decoy = decoySeed }
-        -- The mode flag first: shared.lua reads it before it believes the seed key.
         trustedPcall(function() GlobalState.wailsEventRoutingMode = 'private' end)
         trustedPcall(function() GlobalState.wailsEventSubstitutionSeed = decoySeed end)
     else
@@ -4347,17 +3648,7 @@ local function guardInternalEvent(capability, eventName)
     return false
 end
 
--- ---------------------------------------------------------------------------
--- Result delivery from ingress.js (see stuff/server/ingress.js header for why):
--- exported functions do NOT hand back a promise for Citizen.Await() — that bridge
--- was confirmed unreliable even for genuinely resolved promises that settle across
--- tick boundaries (network I/O). Instead every call gets a requestId, and ingress.js
--- delivers the result via TriggerEvent('wails:internal:result', requestId, json)
--- once it's ready. This pairs it with a promise.new() so call sites can keep
--- awaiting synchronously via Citizen.Await(), just on our own promise instead of
--- the export's.
--- ---------------------------------------------------------------------------
-local pendingRequests = {} -- [requestId] = promise
+local pendingRequests = {}
 local nextRequestId = 0
 
 local function newRequestId()
@@ -4365,17 +3656,9 @@ local function newRequestId()
     return ('r%d'):format(nextRequestId)
 end
 
---- Calls `exportFn(...args, requestId)` and waits for the resource-local promise.
---- a result for that requestId. Always returns a plain { ok, ... } table, never nil — on
---- timeout, returns { ok = false, error = 'timeout' } itself instead of leaving the caller to
---- guess what a nil result meant.
 local function callIngress(exportFn, timeoutMs, ...)
     local requestId = newRequestId()
 
-    -- `...` isn't the last item in the exportFn(...) call below (requestId follows it), and Lua
-    -- truncates a mid-expression `...` to one value — so it has to be captured into a
-    -- table + explicit count first, or multi-arg calls (e.g. heartbeat's 4 args) would silently
-    -- lose everything after the first vararg.
     local argCount = select('#', ...)
     local args = { ... }
     args[argCount + 1] = requestId
@@ -4394,10 +3677,6 @@ local function callIngress(exportFn, timeoutMs, ...)
     return Citizen.Await(p)
 end
 
--- Operator-visible log for things staff must be able to see WITHOUT DevMode. Deliberately not a
--- second log pipeline: same wailsReportLogs call the remote console and command output already
--- use. Non-blocking on purpose - callIngress yields, and no caller here may stall a detection
--- path waiting on the panel. A dropped line is acceptable; this is diagnostics, not enforcement.
 function WailsSessionSecurityPrivate.emitPanelLog(severity, category, message)
     if severity ~= 'info' and severity ~= 'warning' then severity = 'info' end
     if type(category) ~= 'string' or category == '' or type(message) ~= 'string' or message == '' then
@@ -4421,10 +3700,6 @@ function WailsSessionSecurityPrivate.emitPanelLog(severity, category, message)
     return true
 end
 
--- Panel text for a closed gate. The raw reason stays in the DevMode log: many reasons name detection
--- internals (tamper kinds, integrity paths, detection names), and the Panel log is read by the license
--- owner, who must not learn what is checked. Only operational states get their own sentence; anything
--- else falls back to a generic line.
 WailsSessionSecurityPrivate.supportGateRules = {
     { 'waiting for the first license server response', 'License server not answering yet; retrying' },
     { 'license server is unavailable', 'License server not answering; retrying' },
@@ -4462,8 +3737,6 @@ function WailsSessionSecurityPrivate.supportGateText(reason)
     return 'Protection is paused; details are only available with DevMode enabled'
 end
 
--- Stage names are internal; the Panel gets neutral labels, and only for stages that say nothing
--- about how protection works. The list is ordered the way a join progresses.
 WailsSessionSecurityPrivate.supportBootstrapStages = {
     { 'isolated', 'connected' },
     { 'spawn_observed', 'spawned' },
@@ -4485,9 +3758,6 @@ function WailsSessionSecurityPrivate.supportStageSummary(state)
     return table.concat(reached, ', ')
 end
 
--- At most one line per category per window. ServerLog rows are never pruned, so a flapping gate or a
--- join storm must not become a row per player; the suppressed count rides on the next notice so the
--- frequency is still visible.
 WailsSessionSecurityPrivate.supportNoticeWindowMs = 300000
 WailsSessionSecurityPrivate.supportNoticeLastAt = {}
 WailsSessionSecurityPrivate.supportNoticeSuppressed = {}
@@ -4508,17 +3778,13 @@ function WailsSessionSecurityPrivate.emitSupportNotice(category, message)
     return WailsSessionSecurityPrivate.emitPanelLog('warning', category, message)
 end
 
--- Exposed on the Wails global so later blocks (live-state, webrtc, console) can reuse this exact
--- requestId/TriggerEvent pattern instead of duplicating it — required per CLAUDE.md.
--- Later sections are part of this same fused chunk and use the private lexical functions directly.
-
 AddEventHandler('wails:internal:result', function(capability, requestId, resultJson)
     if not isTrustedInternalEvent(capability) then
         logDev('blocked untrusted wails:internal:result event')
         return
     end
     local p = pendingRequests[requestId]
-    if not p then return end -- already timed out, or a stray/duplicate delivery
+    if not p then return end
     pendingRequests[requestId] = nil
     local ok, decoded = pcall(json.decode, resultJson)
     p:resolve(ok and decoded or { ok = false, error = 'bad result JSON: ' .. tostring(resultJson) })
@@ -4532,17 +3798,12 @@ AddEventHandler('wails:internal:fatal', function(capability, reason)
     end
 end)
 
--- Best-effort, not security-critical (unlike bans): a lost batch on a failed flush just means
--- staff see a gap in diagnostic history, not a missed detection. Buffer is only cleared on a
--- successful flush - see pushDevLog's own comment on why a failed attempt keeps the entries.
 local function flushPlayerDevLogBuffer(playerLicense)
     local buffer = DEVLOG_STATE.playerBuffers[playerLicense]
     if not buffer or #buffer.entries == 0 or DEVLOG_STATE.playerFlushInFlight[playerLicense] or not ingress():wailsIsConnected() then return end
     DEVLOG_STATE.playerFlushInFlight[playerLicense] = true
 
     CreateThread(function()
-        -- Copy the current prefix. New entries can arrive while the ingress request awaits and
-        -- must remain queued for the next authenticated live_state frame.
         local batchCount = #buffer.entries
         local batch = {}
         for index = 1, batchCount do batch[index] = buffer.entries[index] end
@@ -4599,8 +3860,6 @@ CreateThread(function()
                     batchJson
                 )
                 if result.ok then
-                    -- Only drop entries this exact flush actually sent - pushDevLog may have
-                    -- appended more to the server buffer while callIngress was awaiting the response.
                     local batchCount = #batch
                     local entryCount = #DEVLOG_STATE.serverBuffer
                     local removeCount = math.min(batchCount, entryCount)
@@ -4611,8 +3870,6 @@ CreateThread(function()
                     for index = remaining + 1, entryCount do DEVLOG_STATE.serverBuffer[index] = nil end
                 end
             else
-                -- Can't buffer this failure into the server buffer itself (json.encode failing on the
-                -- buffer's own contents would risk looping) - local console only.
                 logDev('failed to encode devlog batch for flush')
             end
         end
@@ -4627,7 +3884,6 @@ local function lockProtectionGate(reason, hard)
     local wasOpen = protectionGateOpen
     protectionGateOpen = false
     WailsSessionSecurityPrivate.protectionGateReason = reason
-    -- Keep the reason in the dev log once per lockdown episode without a console print.
     if wasOpen or not protectionLockdownAnnounced then
         protectionLockdownAnnounced = true
         pushDevLog('warn', 'Protection gate closed: ' .. reason)
@@ -4637,8 +3893,6 @@ local function lockProtectionGate(reason, hard)
         )
     end
 
-    -- Do not leave already-connected players on an unprotected server. This also handles a
-    -- resource that was started after players had already joined.
     for _, playerId in ipairs(GetPlayers()) do
         local src = tonumber(playerId)
         if src then
@@ -4650,10 +3904,6 @@ local function lockProtectionGate(reason, hard)
 end
 WailsSessionSecurityPrivate.lockProtectionGate = lockProtectionGate
 
--- WaveShield refuses to run with client-side NPC suppression while OneSync Population remains
--- enabled. Mirror that fail-closed prerequisite, but stop only this resource rather than the
--- entire FXServer. `onesync_population` defaults to true when absent, so every value other than
--- the explicit server.cfg setting `false` is rejected.
 WailsSessionSecurityPrivate.enforceNpcPopulationRequirement = function(policy)
     if type(policy) ~= 'table' or policy.DisableNPCPopulation ~= true then return true end
 
@@ -4672,31 +3922,8 @@ WailsSessionSecurityPrivate.enforceNpcPopulationRequirement = function(policy)
     return false
 end
 
--- ---------------------------------------------------------------------------
--- Offline mode (2026-07-23, user-designed): a transient connectivity loss (heartbeat failure,
--- dropped socket) no longer immediately kicks everyone via lockProtectionGate above - the
--- connection gets up to OFFLINE_MODE_GRACE_MS to come back on its own (a brief network blip, a
--- Panel deploy/restart) before the hard lockdown actually runs. protectionGateOpen deliberately
--- stays true during this window so already-connected players keep playing untouched. New admission
--- independently requires a connected ingress socket, a loaded ban snapshot and OFFLINE_STATE=false;
--- a socket reconnect alone therefore cannot admit anyone while fetch/queue reconciliation is still
--- pending. Offline mode only changes when EXISTING players are kicked.
---
--- A ban that happens during this window (for example a proven authenticated runtime mutation or a
--- user-written detection) is enforced locally right away - kicked and cached in bannedIdentifiers,
--- exactly like a normal ban - and queued here instead of being lost. Pre-session bootstrap
--- rejections never enter this durable queue. The queue is mirrored into a bounded resource
--- file before admission can reopen, so a resource/FXServer restart during the outage cannot erase
--- an accepted ban. Replay remains at-least-once: a crash after the Panel committed but before the
--- local spool rewrite can create a duplicate Panel row, but never a missing enforcement record.
---
--- Deliberately NOT wired into every lockProtectionGate trigger - see each call site. Missing
--- server.cfg permissions and server-tamper detection are security/config issues, not connectivity
--- blips, and skip straight to the hard lockdown; giving those a 2-minute grace window would be a
--- real regression, not a resilience improvement.
--- ---------------------------------------------------------------------------
 local OFFLINE_STATE = {
-    graceMs = 120000, -- 2 minutes
+    graceMs = 120000,
     briefInterruptionThresholdMs = 1000,
     banQueueMax = 200,
     active = false,
@@ -4708,8 +3935,6 @@ local OFFLINE_STATE = {
     interruptionReason = nil,
     pendingBans = {},
     reconcileIdentifiers = {},
-    -- spoolPath is the legacy v1 location. New writes alternate between two verified v2
-    -- snapshots; the legacy file remains read-only so an interrupted migration cannot erase it.
     spoolPath = 'stuff/server/.offline-ban-spool.json',
     spoolPaths = {
         'stuff/server/.offline-ban-spool.a.json',
@@ -4833,10 +4058,6 @@ OFFLINE_STATE.validSpoolRecord = function(record)
     return true
 end
 
--- The checksum covers the exact inner JSON string stored in the v2 envelope, not a decoded and
--- re-encoded table whose key order could differ. Adler-32 plus the byte length is sufficient here:
--- this is torn/corrupt-write detection, while access to the resource directory is already an
--- operator-level trust boundary.
 OFFLINE_STATE.spoolChecksum = function(payload)
     if type(payload) ~= 'string' then return nil end
     local a, b = 1, 0
@@ -4906,8 +4127,6 @@ OFFLINE_STATE.applyStoredSpoolState = function(stored)
     if stored.faulted == true then
         OFFLINE_STATE.faultLatched = true
         OFFLINE_STATE.faultReason = stored.faultReason
-        -- A separate marker may contain the only exact copy of a record whose snapshot write
-        -- failed. Do not erase that recovery copy merely because the selected slot predates it.
         if stored.faultRecord ~= nil then
             OFFLINE_STATE.faultRecord = stored.faultRecord
         end
@@ -4963,11 +4182,6 @@ OFFLINE_STATE.latchRecordLossFault = function(reason, record)
         OFFLINE_STATE.spoolHealthy = false
         return false
     end
-    -- The marker is the last-resort admission lock when even the A/B ban spool cannot be safely
-    -- advanced. SaveResourceFile's return value is not a durability contract, so accept this write
-    -- only after the exact byte sequence is visible through LoadResourceFile. The A/B spool already
-    -- carries the same fault fields whenever it remains writable; duplicating the marker itself into
-    -- another unversioned pair would add ambiguity without improving that existing last-good chain.
     local readOk, markerReadback = pcall(
         trustedLoadResourceFile,
         resourceName,
@@ -5050,8 +4264,6 @@ OFFLINE_STATE.persistSpool = function(atRiskRecord)
         return false
     end
 
-    -- SaveResourceFile has no documented atomic/durable-success contract. Never retire the other
-    -- known-good slot until the exact bytes can be read back and the full envelope validates.
     local readOk, verifiedPayload = pcall(
         trustedLoadResourceFile,
         resourceName,
@@ -5095,10 +4307,6 @@ OFFLINE_STATE.loadSpool = function()
         return false
     end
     if faultMarker == '' then
-        -- LoadResourceFile returns nil for a missing marker and an empty string for a real
-        -- zero-byte file. The latter is a torn/corrupt fault marker, not "no fault": selecting an
-        -- older A/B snapshot after restart would reopen admission across the exact record-loss
-        -- condition this marker exists to preserve.
         OFFLINE_STATE.faultLatched = true
         OFFLINE_STATE.faultReason = 'offline ban fault marker is empty or truncated'
         OFFLINE_STATE.spoolHealthy = false
@@ -5123,8 +4331,6 @@ OFFLINE_STATE.loadSpool = function()
             OFFLINE_STATE.faultReason = markerData.reason
             OFFLINE_STATE.faultRecord = markerData.record
         else
-            -- Keep accepting the previous text-only marker format. It cannot recover an at-risk
-            -- record, but its mere presence still permanently closes admission for reconciliation.
             OFFLINE_STATE.faultReason = faultMarker:sub(1, 512)
         end
     end
@@ -5159,7 +4365,6 @@ OFFLINE_STATE.loadSpool = function()
         elseif candidate.generation == selected.generation
             and candidate.statePayload ~= selected.statePayload
         then
-            -- Two divergent states cannot both be the unique latest commit. Refuse to guess.
             OFFLINE_STATE.spoolHealthy = false
             return false
         end
@@ -5170,13 +4375,9 @@ OFFLINE_STATE.loadSpool = function()
         OFFLINE_STATE.spoolGeneration = selected.generation
         OFFLINE_STATE.applyStoredSpoolState(selected.stored)
     elseif anySlotPresent then
-        -- Falling back to a legacy file here could resurrect a stale state and lose bans which had
-        -- only reached a now-corrupt v2 slot. Existing-but-invalid v2 data is therefore fail-closed.
         OFFLINE_STATE.spoolHealthy = false
         return false
     else
-        -- One-time v1 migration. The legacy file is never overwritten or deleted; a crash during
-        -- the first v2 write can safely retry the migration on the next boot.
         local legacyReadOk, legacyPayload = pcall(
             trustedLoadResourceFile,
             resourceName,
@@ -5201,10 +4402,6 @@ OFFLINE_STATE.loadSpool = function()
         end
     end
 
-    -- Pre-Ban-ID v2/v1 snapshots remain readable during a rolling upgrade. Allocate every
-    -- missing immutable receipt before any reconnect worker can replay the queue, then commit the
-    -- whole migrated state in one verified A/B snapshot. Re-cache after assignment because the
-    -- reconciliation overlay stores Ban IDs by value, not by reference.
     local banIdsMigrated = false
     local recordsToMigrate = {}
     for _, record in ipairs(OFFLINE_STATE.pendingBans) do
@@ -5240,23 +4437,6 @@ OFFLINE_STATE.loadSpool = function()
     return true
 end
 
--- A queued ban blocks its identifiers locally through reconcileIdentifiers until an authoritative
--- snapshot confirms it, and a `pending` overlay has no expiry at all - that is deliberate, because
--- "we have not been able to ask the panel yet" must not let a cheater back in.
---
--- It is only correct while the upload can still succeed. These two bounds cover the cases where it
--- cannot, both of which used to leave a player locally banned forever with no way out: the panel
--- has no record to unban, and the spool survives restarts.
---
---   * A definitive rejection is not a connectivity problem. If the panel answered and the answer
---     was that this payload is invalid, retrying an identical payload forever cannot change it.
---     The panel is the authority on bans, so a record it refuses must not keep enforcing itself
---     locally where the operator can neither see nor revoke it. Unknown errors stay retryable, so
---     the fail-safe direction is to keep enforcing.
---   * The backstop covers everything else, including a permanent transport fault. Six hours is far
---     longer than any real outage - the offline grace window is two minutes - so reaching it means
---     something is broken rather than merely down, and continuing to block silently is worse than
---     surfacing it. Both paths log loudly, to the FXServer console and to the panel.
 OFFLINE_STATE.PERMANENT_UPLOAD_ERRORS = {
     invalid_body = true,
     ban_id_conflict = true,
@@ -5319,29 +4499,18 @@ end
 OFFLINE_STATE.mergeReconciliationOverlay = function(target, authoritativeSnapshot)
     if type(target) ~= 'table' or type(authoritativeSnapshot) ~= 'table' then return false end
     for identifier, overlay in pairs(OFFLINE_STATE.reconcileIdentifiers) do
-        -- Only the raw snapshot fetched from the Panel may confirm a local ban. `target` already
-        -- contains injected overlay rows after the first merge, so consulting it again would make
-        -- the overlay confirm and delete itself before the queued upload appeared in a later
-        -- authoritative snapshot.
         if authoritativeSnapshot[identifier] ~= nil then
             OFFLINE_STATE.reconcileIdentifiers[identifier] = nil
         elseif overlay.pending ~= true
             and type(overlay.expiresAt) == 'number'
             and WailsSessionSecurityPrivate.timerReached(GetGameTimer(), overlay.expiresAt)
         then
-            -- A ban acknowledged by ingress may be deleted by an administrator before any later
-            -- snapshot ever observes it. Keep the local block for a bounded reconciliation window,
-            -- then honor the authoritative absence instead of banning that identity forever.
             OFFLINE_STATE.reconcileIdentifiers[identifier] = nil
         elseif overlay.pending == true
             and type(overlay.startedAt) == 'number'
             and WailsSessionSecurityPrivate.timerElapsed(GetGameTimer(), overlay.startedAt)
                 >= OFFLINE_STATE.PENDING_OVERLAY_MAX_MS
         then
-            -- The backstop. A pending overlay normally has no expiry on purpose, but six hours
-            -- without the panel ever accepting this ban is a broken upload, not an outage, and
-            -- silently keeping the identity blocked hides it from the operator completely - the
-            -- panel has no ban to show, and no unban there can lift this.
             OFFLINE_STATE.reconcileIdentifiers[identifier] = nil
             logWarn(('A queued ban could not be delivered to the panel for %d hours and is no '
                 .. 'longer being enforced locally. Check the panel connection and re-ban if '
@@ -5405,24 +4574,17 @@ local function queueOfflineBan(record)
         return false, nil
     end
     OFFLINE_STATE.cacheRecordForReconciliation(record)
-    -- A queued record means the authoritative ban store is not reconciled even if the WebSocket
-    -- itself still reports connected. Existing players may use the bounded grace period, but no
-    -- new admission is allowed until a fresh fetch and a complete queue flush both succeed.
     if not OFFLINE_STATE.active then
         OFFLINE_STATE.active = true
         OFFLINE_STATE.deadline = GetGameTimer() + OFFLINE_STATE.graceMs
         OFFLINE_STATE.deadlineEnforced = false
         OFFLINE_STATE.announced = false
-        -- Only this ban opened the reconciliation window; see localBanAdmissionWindow.
         OFFLINE_STATE.localBanOnly = true
     end
     if OFFLINE_STATE.faultLatched then
         lockProtectionGate('offline ban persistence requires operator reconciliation', true)
         return false, nil
     end
-    -- One disconnecting client must not be able to fill the bounded queue with repeated static
-    -- tamper events and evict unrelated players' bans. Dedupe by stable player identity; a later
-    -- higher-priority operation upgrades the queued category instead of adding another row.
     local recordKey = OFFLINE_STATE.recordKey(record)
     for index, queued in ipairs(OFFLINE_STATE.pendingBans) do
         local queuedKey = OFFLINE_STATE.recordKey(queued)
@@ -5447,10 +4609,6 @@ local function queueOfflineBan(record)
             return true, OFFLINE_STATE.overflowRecord
         end
 
-        -- The first extra record has its own durable overflow slot. A second distinct record means
-        -- the bounded automatic queue can no longer promise lossless replay. Preserve that record
-        -- for the operator, write a separate restart-stable fault marker and permanently refuse
-        -- admission; never overwrite either already-durable record.
         OFFLINE_STATE.latchRecordLossFault(
             'second distinct record exceeded the durable offline ban queue',
             record
@@ -5459,9 +4617,6 @@ local function queueOfflineBan(record)
         return false, nil
     end
     if #OFFLINE_STATE.pendingBans >= OFFLINE_STATE.banQueueMax then
-        -- Never evict an unpersisted ban to make room for another one. Losing either record would
-        -- turn a bounded-memory safeguard into a reconnect bypass. Capacity exhaustion is a hard
-        -- protection fault and keeps admission closed for operator intervention.
         OFFLINE_STATE.queueOverflowed = true
         OFFLINE_STATE.overflowRecord = record
         if not OFFLINE_STATE.persistSpool(record) then return false, nil end
@@ -5507,9 +4662,6 @@ OFFLINE_STATE.validEvidenceAckData = function(result)
     return data
 end
 
--- `evidenceCaptureId` and `operationPriority` are local recovery/coordination metadata and are
--- deliberately never sent to the strict ingress ban schema. Keeping this projection in one place
--- prevents future queue fields from accidentally becoming part of the authenticated payload.
 OFFLINE_STATE.encodeIngressBan = function(record)
     return pcall(json.encode, {
         banId = record.banId,
@@ -5544,9 +4696,6 @@ OFFLINE_STATE.clearEvidenceReference = function(record, captureId, reason)
     return true
 end
 
--- Uploads one already-finalized local clip as a single acknowledged WebSocket request. The local
--- clip is removed only after URL/hash are part of the byte-verified A/B ban spool. A crash before
--- that point simply retries the same capture id; ingress-api makes that upload idempotent.
 OFFLINE_STATE.resolveCachedEvidence = function(record)
     local captureId = type(record) == 'table' and record.evidenceCaptureId or nil
     if captureId == nil then return true end
@@ -5572,8 +4721,6 @@ OFFLINE_STATE.resolveCachedEvidence = function(record)
             return ingress():wailsEvidenceDeleteCached(captureId)
         end)
         if not deleteOk or deleted ~= true then
-            -- The remote object and durable ban reference are already safe. A local orphan is
-            -- bounded by ingress.js's quota/TTL and must not poison the ban queue.
             logDev('failed to retire uploaded local evidence ' .. tostring(captureId))
         end
         logDev(('cached ban evidence uploaded: %s | %s'):format(
@@ -5606,9 +4753,6 @@ OFFLINE_STATE.resolveCachedEvidence = function(record)
     return false
 end
 
--- A valid ingress ACK is not enough to retire a ban. The shortened queue must itself become the
--- next verified A/B snapshot first. A crash anywhere before that point replays the old slot and may
--- create a duplicate Panel row, but cannot lose the ban.
 OFFLINE_STATE.removeDurableRecord = function(record)
     if OFFLINE_STATE.removedRecords[record] then return true end
 
@@ -5632,8 +4776,6 @@ OFFLINE_STATE.removeDurableRecord = function(record)
         found = true
     end
     if not found then
-        -- A stronger same-identity record may have replaced this one while its network request was
-        -- in flight. Never let the older ACK remove the replacement.
         local recordKey = OFFLINE_STATE.recordKey(record)
         for _, pending in ipairs(OFFLINE_STATE.pendingBans) do
             if OFFLINE_STATE.recordKey(pending) == recordKey then return false, 'superseded' end
@@ -5671,17 +4813,6 @@ OFFLINE_STATE.removeDurableRecord = function(record)
     return true
 end
 
--- Replays every queued offline ban through the same single-ban ingress path a live ban already
--- uses - no new ingress-api endpoint needed. The durable queue keeps a record in place until its
--- individual ingress acknowledgement has arrived and the shortened spool was written successfully.
--- The panel answered, and the answer was that this record is not acceptable. Retrying an identical
--- payload cannot change that, so the record stops being a queued upload and stops enforcing itself
--- locally: the panel is the authority on bans, and a ban it refuses is one the operator can
--- neither see in the dashboard nor revoke there. Keeping it would be an invisible permanent block,
--- which is exactly the failure this path was added for.
---
--- Loud on both channels on purpose. This means a ban was lost, and losing one silently is worse
--- than the block it replaces.
 OFFLINE_STATE.abandonRejectedRecord = function(record, resultError)
     local label = ('%s | %s'):format(
         tostring(record.playerName),
@@ -5690,8 +4821,6 @@ OFFLINE_STATE.abandonRejectedRecord = function(record, resultError)
     logWarn(('The panel rejected a queued ban (%s) as invalid: %s. It has been dropped and is no '
         .. 'longer enforced locally. This is a bug, not a connection problem - please report it.')
         :format(label, tostring(resultError)))
-    -- Reuse the acknowledged-ban window rather than clearing immediately, so an admin who is
-    -- looking at this right now still sees consistent behaviour for a few minutes.
     OFFLINE_STATE.markRecordUploaded(record)
     OFFLINE_STATE.removeDurableRecord(record)
 end
@@ -5699,8 +4828,6 @@ end
 local function flushOneOfflineBan(record)
     local owner = {}
     if not OFFLINE_STATE.claimRecord(record, owner) then
-        -- A live ban worker still owns this record while its client capture/finalize or confirmed
-        -- upload is in flight. Reconnect flushes must never abort or duplicate that work.
         logDev('queued offline ban is still owned by a live worker; deferring it')
         return false
     end
@@ -5775,10 +4902,6 @@ local function flushOfflineBanQueue()
     end
     local queue = {}
     for index, record in ipairs(OFFLINE_STATE.pendingBans) do queue[index] = record end
-    -- Every ban is staged in this durable queue before its live worker starts evidence/remote
-    -- work. Seeing a queued record therefore does NOT mean the control plane is offline. Only
-    -- replay records which no live worker owns; treating the expected ownership window as a
-    -- reconciliation failure used to manufacture a fake connection loss on every online ban.
     local replayQueue = {}
     for _, record in ipairs(queue) do
         if OFFLINE_STATE.recordOwners[record] == nil then
@@ -5821,12 +4944,6 @@ local function flushOfflineBanQueue()
     return true
 end
 
--- Soft counterpart to lockProtectionGate for a transient connectivity loss during an already-open
--- session. If the gate is already closed (or was never opened - e.g. still starting up), there is
--- no session continuity worth preserving, so this just defers straight to the hard lockdown.
--- The panel closes every socket with 1012 while it is being updated (ingress.js tracks it). That
--- close frame is not authenticated, so it only changes the wording below - offline mode, grace
--- period and gate behave exactly as for any other connection loss.
 WailsSessionSecurityPrivate.PANEL_UPDATE_REASON = 'panel update in progress'
 WailsSessionSecurityPrivate.connectionLostReason = function()
     local ok, panelUpdate = pcall(function() return ingress():wailsLastCloseWasPanelUpdate() end)
@@ -5883,8 +5000,6 @@ end
 local function enterOfflineModeOrLockGate(reason)
     local now = GetGameTimer()
     if not OFFLINE_STATE.interruptionActive then
-        -- A lost control plane is a real reconciliation problem, not just a ban being uploaded:
-        -- admission stays closed until the snapshot and queue flush complete.
         OFFLINE_STATE.localBanOnly = false
         OFFLINE_STATE.interruptionActive = true
         OFFLINE_STATE.interruptionStartedAt = now
@@ -5922,17 +5037,9 @@ WailsSessionSecurityPrivate.resyncAfterControlPlaneFault = function(reason)
     WailsSessionSecurityPrivate.bootPreflightComplete = false
     WailsSessionSecurityPrivate.bootPreflightGeneration = nil
     pcall(function() ingress():wailsDisconnect('control_plane_resync') end)
-    -- An authenticated-but-malformed response is not a connectivity blip. Immediately remove
-    -- every player from the now-untrusted session. The fatal latch deliberately requires an
-    -- operator-controlled resource restart before a fresh auth + snapshot may reopen the gate.
     lockProtectionGate(reason or 'authenticated control-plane update was malformed', true)
 end
 
--- Fetch and queued-ban uploads can each await ingress, and a 200-record replay may therefore keep
--- the ordinary heartbeat/reconnect thread occupied far beyond the two-minute grace. Enforce the
--- deadline from an independent scheduler lease so a technically-open WebSocket or slow serial
--- flush can never extend offline play indefinitely. OFFLINE_STATE remains active until a complete
--- fetch+flush succeeds; this watchdog only performs the one-time hard lockdown.
 CreateThread(function()
     while true do
         Wait(250)
@@ -6044,14 +5151,6 @@ WailsSessionSecurityPrivate.isProtectionReadyForAdmission = function(requireOpen
     return connectedOk and connected == true
 end
 
--- Every accepted ban stages a durable record and used to close admission until the Panel had the
--- ban and a fresh snapshot was merged, which takes seconds (evidence upload, ban upload, refresh).
--- Players loading in during that time were dropped with "temporarily unavailable" for a ban that
--- had nothing to do with them. A ban that this server accepted is already blocked locally from
--- its durable boundary (cacheBannedIdentifier), so a new admission only needs what it always
--- needs: a connected socket and a loaded ban list. The exception ends at the original grace
--- deadline, and any connection loss, fault, overflow, spool problem or restart-recovered backlog
--- (localBanOnly is never set for those) keeps admission closed exactly as before.
 WailsSessionSecurityPrivate.localBanAdmissionWindow = function()
     if OFFLINE_STATE.localBanOnly ~= true
         or OFFLINE_STATE.interruptionActive
@@ -6074,10 +5173,6 @@ local function openProtectionGate()
 end
 WailsSessionSecurityPrivate.openProtectionGate = openProtectionGate
 
--- ---------------------------------------------------------------------------
--- Auth handshake + WebSocket session (see stuff/server/ingress.js) — reconnects
--- automatically; the heartbeat loop below is what drives reconnect attempts.
--- ---------------------------------------------------------------------------
 local hasConnectedBefore = false
 local function connect()
     WailsSessionSecurityPrivate.authConfigurationReady = false
@@ -6124,6 +5219,7 @@ local function connect()
         or type(result.connectionAttemptId) ~= 'string'
         or #result.connectionAttemptId ~= 24
         or not result.connectionAttemptId:match('^[0-9a-f]+$')
+        -- 5 = AUTH_PROTOCOL_VERSION, same number in auth-protocol.ts and ingress.js
         or result.protocolVersion ~= 5
         or result.policySchemaVersion ~= 1
         or (result.sessionMode ~= 'full' and result.sessionMode ~= 'update_only')
@@ -6137,16 +5233,12 @@ local function connect()
         return false, { ok = false, error = 'malformed_authenticated_configuration' }
     end
 
-    -- The Panel revision is authoritative and monotone across every policy field. Local client
-    -- revisions remain separate because they also preserve in-flight report compatibility.
     if not WailsSessionSecurityPrivate.commitPolicySnapshot(authenticatedPolicy, reconnecting) then
         return false, { ok = false, error = 'npc_population_requirement_failed' }
     end
     WailsSessionSecurityPrivate.controlPlaneSessionMode = result.sessionMode
     WailsSessionSecurityPrivate.authConfigurationReady = true
     WailsSessionSecurityPrivate.policySynchronized = true
-    -- Authentication works again, so a later unrelated failure deserves its own single attempt.
-    -- Leaving the marker would spend the one restart this build is ever allowed on an old problem.
     if result.sessionMode == 'full' then
         pcall(DeleteResourceKvp, WailsSessionSecurityPrivate.selfHealVersionKvp)
     end
@@ -6164,9 +5256,6 @@ local function connect()
     then
         return false, { ok = false, error = 'connection_superseded_after_auth_commit' }
     end
-    -- Every fully committed socket owns a distinct epoch. Long-running ban snapshot/replay work
-    -- captures this value so an ACK from a socket that was replaced mid-refresh can never publish
-    -- stale admission state into the new authenticated session.
     WailsSessionSecurityPrivate.controlPlaneConnectionEpoch =
         WailsSessionSecurityPrivate.controlPlaneConnectionEpoch + 1
     WailsSessionSecurityPrivate.requestedReconnectDelayMs = 0
@@ -6196,10 +5285,6 @@ WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot = function(
     end
     local currentRevision = WailsSessionSecurityPrivate.controlPlanePolicyRevision
     if policy.policyRevision < currentRevision then
-        -- Heartbeat and an explicit getPolicy reconciliation can overlap. If another response
-        -- advanced the local revision after this request began, its older-but-still-valid ACK is
-        -- merely stale and must not tear down the newer session. A reply older than the revision
-        -- present at request start is a true backend rollback/protocol fault.
         if type(minimumRevision) == 'number'
             and policy.policyRevision >= minimumRevision
         then
@@ -6271,15 +5356,11 @@ local function logInitialConnectFailure(failure)
             retryAfterMs / 1000
         ))
     elseif errorCode == 'previous_session_active' then
-        -- Routine after a restart: the panel still holds the previous boot's socket lease. It
-        -- expires on its own, and the reconnect loop below is already retrying, so this must not
-        -- read like an outage.
         local retryAfterMs = tonumber(failure.retryAfterMs) or 15000
         logWarn(('The previous session of this server is still closing on the license server; reconnecting in up to %.0f seconds.'):format(
             retryAfterMs / 1000
         ))
     elseif errorCode == 'auth_request_timeout' or errorCode == 'auth_network_error' then
-        -- Not an outage: the request never got an answer over this server's own connection.
         logWarn('No answer from the license server yet - the request did not get through from this server. Retrying in the background.')
     elseif errorCode == 'session_rejected' then
         logWarn('The license server rejected this session handshake. A fresh attempt follows automatically.')
@@ -6294,22 +5375,11 @@ local function logInitialConnectFailure(failure)
     end
 end
 
--- Close the ingress socket on the way out. Without this the panel never sees a close for a
--- `restart Wails` or an FXServer shutdown: its socket object stays OPEN, its ownership lease keeps
--- being renewed, and the NEXT boot - which carries a fresh resourceBootId - is refused with
--- `concurrent_boot_active` until the corpse finally times out. That surfaced to the operator as a
--- bare 502 and "license server is unavailable" for up to ~60s after every restart.
--- Registered here rather than next to the drop-players handler at the top of this file because
--- `ingress()` is not in lexical scope up there. Fire-and-forget by design: wailsDisconnect writes
--- the close frame synchronously, and there is no tick left to await a reply on.
 AddEventHandler('onResourceStop', function(stoppedResource)
     if stoppedResource ~= resourceName then return end
     trustedPcall(function() ingress():wailsDisconnect('resource_stopping') end)
 end)
 
--- ---------------------------------------------------------------------------
--- Heartbeat (also drives reconnect: if the socket dropped, reconnect first)
--- ---------------------------------------------------------------------------
 local function heartbeat()
     if not ingress():wailsIsConnected() then
         enterOfflineModeOrLockGate(WailsSessionSecurityPrivate.connectionLostReason())
@@ -6318,8 +5388,6 @@ local function heartbeat()
     if not WailsSessionSecurityPrivate.completeBootPreflight() then return false end
     if not WailsSessionSecurityPrivate.ensureSharedInstallerReady() then return false end
     if not protectionGateOpen or OFFLINE_STATE.active then
-        -- A failed heartbeat can leave the WebSocket technically open. Require a fresh ban-list
-        -- response before reopening player access.
         if not WailsSessionSecurityPrivate.refreshBanListSafely() then return false end
     end
 
@@ -6341,8 +5409,6 @@ local function heartbeat()
         enterOfflineModeOrLockGate('license server heartbeat failed')
         return false
     else
-        -- A Redis push is an optimization, never the source of truth. Ingress attaches one full,
-        -- DB-backed snapshot to every heartbeat ACK, bounding a completely lost publish.
         return WailsSessionSecurityPrivate.acceptAuthoritativePolicySnapshot(
             result.data,
             minimumPolicyRevision
@@ -6350,21 +5416,6 @@ local function heartbeat()
     end
 end
 
--- ---------------------------------------------------------------------------
--- Boot-time self-update (see stuff/server/ingress.js's wailsGetUpdate). If this
--- resource is behind the Panel's latest version, it pulls a signed bundle;
--- ingress.js has ALREADY verified the Ed25519 signature (Node crypto, embedded
--- public key) before handing us the files, so the content delivered here is
--- trusted. Lua still revalidates the complete path set, stages/read-verifies every
--- byte, and rolls activation back on failure before a self "ensure" hot-swaps.
---
--- Runs ONCE at boot only (not per heartbeat), per the decided "update on boot" model.
---
--- Operational requirement: the uploaded Version.version MUST equal the `version`
--- field in the bundle's fxmanifest.lua. Otherwise the freshly-updated resource
--- still reports the old version on its next boot and would re-pull every start
--- (update loop).
--- ---------------------------------------------------------------------------
 local UPDATE_REQUIRED_FILES = {
     'stuff/client/client.lua',
     'stuff/clientloader/clientloader.lua',
@@ -6374,18 +5425,11 @@ local UPDATE_REQUIRED_FILES = {
     'stuff/shared/shared.js',
     'stuff/server/ingress.js',
     'stuff/server/server.lua',
-    -- Commit the advertised version only after every executable/content file is byte-verified.
-    -- If the host dies during an earlier activation write, the old version remains visible and
-    -- boot preflight requests the signed bundle again instead of accepting a half-update as current.
     'fxmanifest.lua',
 }
 local UPDATE_ALLOWED_FILES = {}
 for _, path in ipairs(UPDATE_REQUIRED_FILES) do UPDATE_ALLOWED_FILES[path] = true end
--- Decoded (raw) byte budget, the second of the two gates a bundle has to pass; ingress.js's
--- MAX_UPDATE_BUNDLE_BASE64_BYTES is the encoded expansion of maxTotalBytes and must move with it.
--- Both were sized before Luraph-obfuscated client.lua/server.lua grew past them, at which point no
--- signed release could reach a running server at all - keep real headroom over the built artifact
--- rather than trimming these back to whatever the current release happens to measure.
+-- bundle size: change together with ingress.js and publishRelease in admin.ts
 local UPDATE_LIMITS = { maxFileBytes = 12 * 1024 * 1024, maxTotalBytes = 18 * 1024 * 1024 }
 
 local function validateUpdateFiles(files)
@@ -6395,8 +5439,6 @@ local function validateUpdateFiles(files)
     local totalBytes = 0
     local indexedFiles = 0
 
-    -- ipairs would silently truncate a sparse or mixed table. Require exactly one dense array
-    -- entry for each signed resource path before any byte reaches SaveResourceFile.
     for key, _ in pairs(files) do
         if type(key) ~= 'number'
             or key % 1 ~= 0
@@ -6472,10 +5514,6 @@ WailsSessionSecurityPrivate.rollbackActivatedUpdate = function(originalFiles, at
 end
 
 local function checkForUpdate()
-    -- Outlasts ingress.js's own getUpdate deadlines on purpose: a multi-megabyte signed bundle is
-    -- a transfer, not a round trip, and the layer closest to the socket should be the one that
-    -- decides it has stalled. Timing out here first would report a still-downloading update as
-    -- unavailable and close the protection gate for it.
     local result = callIngress(function(currentVersion, requestId)
         ingress():wailsGetUpdate(currentVersion, requestId)
     end, 130000, WAILS_VERSION)
@@ -6516,8 +5554,6 @@ local function checkForUpdate()
 
     logWarn(('Update %s available — downloading...'):format(tostring(result.version)))
 
-    -- Phase 1: preserve the exact active bytes and prove every signed replacement can be stored at
-    -- a non-executable sibling path. No active file changes during staging.
     local originalFiles = {}
     local stagedFiles = {}
     for _, f in ipairs(validatedFiles) do
@@ -6552,9 +5588,6 @@ local function checkForUpdate()
         stagedFiles[f.path] = stageReadback
     end
 
-    -- Phase 2: activate only the exact staged readback. FiveM exposes no cross-file atomic rename,
-    -- so every write is verified and any failure rolls every attempted path (including a possibly
-    -- partial failing write) back to its exact pre-update bytes before the function returns.
     local attemptedPaths = {}
     for _, f in ipairs(validatedFiles) do
         attemptedPaths[#attemptedPaths + 1] = f.path
@@ -6582,7 +5615,6 @@ local function checkForUpdate()
         end
     end
 
-    -- Re-read the complete set once more immediately before scheduling the restart.
     for _, f in ipairs(validatedFiles) do
         local finalReadOk, finalReadback = pcall(
             trustedLoadResourceFile,
@@ -6616,37 +5648,12 @@ local function checkForUpdate()
             #validatedFiles
         )
     )
-    -- Delay so the current tick unwinds cleanly before the resource VM is restarted.
     Citizen.SetTimeout(1500, function()
         trustedExecuteCommand(('ensure %s'):format(resourceName))
     end)
     return true, true
 end
 
--- ---------------------------------------------------------------------------
--- Native/environment shape checks, run once at boot before authenticating (see
--- reportServerTamper below for what happens on a positive). Two techniques ported from the
--- pre-rewrite project's auth.lua, both aimed at a companion script injected into this SAME
--- server-side Lua environment that reassigns or wraps a global/native to intercept what this
--- resource sends or reads (e.g. hooking TriggerServerEvent to swallow ban reports, or
--- LoadResourceFile to fake what the integrity check above reads back).
---
--- Not battle-tested against every real customer environment/FXServer build yet - false-positive
--- risk is real until proven otherwise, which is exactly why blacklistUnlessAdminOwned (Panel
--- side) exists: on an admin-owned license (e.g. this one, while testing) a misfire only warns,
--- never bans. Test locally first; only trust this on real customer licenses once confirmed
--- quiet against a genuinely clean install.
--- ---------------------------------------------------------------------------
-
--- A genuine, untouched stdlib table never has a metatable - FiveM/Lua never sets one on string/
--- table/os/json/debug. Any metatable's presence there means something is intercepting reads
--- (__index) or writes (__newindex) on it.
---
--- _G deliberately excluded (2026-07-18, real false positive on a clean install): FXServer's own
--- Lua runtime apparently attaches a metatable to _G itself for its own purposes (likely
--- global-tracking/sandboxing, unrelated to tampering), so its mere presence isn't a signal here -
--- would need to inspect the metatable's actual __index/__newindex to tell FXServer's own from a
--- hostile one, which isn't done yet.
 local function checkMetatables()
     local guarded = { string = string, table = table, os = os, json = json, debug = debug }
     for name, tbl in pairs(guarded) do
@@ -6657,38 +5664,7 @@ local function checkMetatables()
     return true
 end
 
--- debug.getinfo() metadata for a handful of natives/stdlib functions this resource's own security
--- properties actually depend on. A companion script that reassigns e.g. TriggerServerEvent to a
--- Lua wrapper changes its debug.getinfo shape (gains upvalues/params, moves to a different
--- source) - this is what catches that, not behavior/output. Genuine FXServer natives are either
--- raw C functions ("=[C]") or thin Lua wrappers shipped by CitizenFX's own runtime (source
--- containing "citizen:") - never a path inside this or any other resource.
---
--- Bare identifiers ONLY (2026-07-18, real false positive on a clean install): the first version
--- of this looked functions up dynamically via a string-name table + `_G[name]`, mirroring the
--- pre-rewrite project's structure for less repetition - but unlike that project (which always
--- used a bare reference, e.g. `debug.getinfo(PerformHttpRequest, ...)`), `_G[name]` doesn't
--- reliably resolve FXServer's real natives here (same underlying reason `_G` itself turned out to
--- have an unexpected metatable above) - it read back `TriggerServerEvent` as nil on a genuinely
--- clean server. A bare identifier always resolves through whatever _ENV this chunk actually runs
--- under, which `_G[name]` string lookup does not reliably mirror.
 local function checkNativeShapes()
-    -- TriggerServerEvent deliberately NOT here (2026-07-18, real false positive): it's a
-    -- CLIENT-side-only native (a client calls it to fire an event AT the server) - it simply
-    -- doesn't exist in server-side Lua at all, on any clean install, hooked or not. My mistake
-    -- putting it in a server-side check list in the first place, not a lookup-mechanism bug like
-    -- the _G[name] one earlier. TriggerClientEvent (server -> client, genuinely used throughout
-    -- this file for kicks/bans/evidence requests/etc.) is the real equivalent here.
-    --
-    -- fivemNative = true (2026-07-18, second real false positive): confirmed live that FXServer
-    -- generates most action-natives (DropPlayer here, but presumably many others) as an
-    -- individual auto-generated stub file named after the native itself
-    -- ("@DropPlayer.lua", what="Lua") - a THIRD legitimate shape alongside raw-C and the
-    -- citizen:-runtime files, which I only saw documented for a handful of natives in the
-    -- pre-rewrite project's own check table and didn't generalize from. Rather than get burned
-    -- once per native across several more rounds, every FiveM-provided function below now accepts
-    -- all three shapes; only pure Lua-stdlib/FXServer-JSON functions (pcall/xpcall/type/json/
-    -- debug.getinfo) are still held to the stricter raw-C-only requirement.
     local checks = {
         { name = 'TriggerClientEvent', func = TriggerClientEvent, fivemNative = true },
         { name = 'RegisterServerEvent', func = RegisterServerEvent, fivemNative = true },
@@ -6703,8 +5679,6 @@ local function checkNativeShapes()
         { name = 'SaveResourceFile', func = SaveResourceFile, fivemNative = true },
         { name = 'GetCurrentResourceName', func = GetCurrentResourceName, fivemNative = true },
         { name = 'GetResourceMetadata', func = GetResourceMetadata, fivemNative = true },
-        -- The rest, added 2026-07-19 from the pre-rewrite project's CheckVars table - the first
-        -- pass only carried over whatever the earlier native-shape-fix rounds happened to touch.
         { name = 'GetConvar', func = GetConvar, fivemNative = true },
         { name = 'GetStateBagValue', func = GetStateBagValue, fivemNative = true },
         { name = 'RegisterConsoleListener', func = RegisterConsoleListener, fivemNative = true },
@@ -6712,9 +5686,6 @@ local function checkNativeShapes()
         { name = 'load', func = load },
         { name = 'print', func = print },
         { name = 'table.concat', func = table.concat },
-        -- Some sandboxed FXServer environments strip os.exit entirely - the pre-rewrite project's
-        -- CheckVars explicitly allowed it to be nil without flagging, only checking its shape when
-        -- present at all.
         { name = 'os.exit', func = os and os.exit, optional = true },
         { name = 'pcall', func = pcall },
         { name = 'xpcall', func = xpcall },
@@ -6745,9 +5716,6 @@ local function checkNativeShapes()
     return true
 end
 
--- Two more checks ported from the pre-rewrite project's auth.lua (CheckStartedFiles/data.json),
--- both direct-enforce like checkMetatables above rather than experimental: there's no "shape" to
--- get subtly wrong here, the file/entry either exists or it doesn't.
 local function checkNoCrackToolArtifacts()
     if LoadResourceFile(resourceName, 'data.json') ~= nil then
         return false, 'data.json present (known crack-tool artifact)'
@@ -6755,14 +5723,10 @@ local function checkNoCrackToolArtifacts()
     return true
 end
 
--- A genuine install only ever ships exactly these server_scripts/client_scripts - an extra entry
--- means a patch file is being loaded alongside this resource's own code. The old project's
--- CheckStartedFiles checked both metadata keys; the first pass here only ported server_script.
 local ALLOWED_SERVER_SCRIPTS = {
     ['stuff/server/ingress.js'] = true,
     ['stuff/server/server.lua'] = true,
 }
--- shared.js runs only the AntiNativeSpoof runtime parity probe inside Wails itself.
 local ALLOWED_CLIENT_SCRIPTS = { ['stuff/client/client.lua'] = true, ['stuff/shared/shared.js'] = true }
 
 local function checkResourceScriptAllowList(metadataKey, allowList)
@@ -6784,29 +5748,8 @@ local function checkClientScriptAllowList()
     return checkResourceScriptAllowList('client_script', ALLOWED_CLIENT_SCRIPTS)
 end
 
--- Declared up here (not just before its two consumer threads further down) so the console-listener
--- tripwire below - which runs from an async callback, not a synchronous check function - can also
--- feed into the same decoupled-reporting mechanism instead of needing its own reporting path.
 local pendingTamperReason = nil
 
--- ---------------------------------------------------------------------------
--- Server-side anti-tamper (ported from the pre-rewrite project's auth.lua/auth.js, 2026-07-18).
--- Threat model: NOT a player's game-client mod menu (that's client.lua's invoker) - this protects
--- the SERVER-SIDE resource itself against whoever has direct access to this FXServer box (the
--- license holder or anyone else with shell access to it) trying to debug, reverse-engineer, or
--- crack the anticheat's own server-side logic or licensing check. Every check below funnels into
--- this one function, which reuses the existing (previously unwired) wailsBlacklist export -
--- exactly the same "client self-reports tampering, Panel bans the license" pattern already used
--- by the player-side bootstrap/native-tamper handlers, just with no src/player involved.
--- ---------------------------------------------------------------------------
--- True only when two independently-written signals both say DevMode is on: the plain `DEV` local
--- (set once, at boot-default false) and `Wails.RuntimeSettings.DevMode` (the live policy table,
--- rewritten wholesale on every snapshot at a completely different call site - applyPolicySnapshot,
--- not applyRuntimeAdminSettings). A same-environment tamper of one local variable cannot fake both
--- without also reaching the other, separately-owned table. Neither read is new state - both values
--- already exist for other reasons; this only requires them to agree before suppressing anything.
--- A WailsSessionSecurityPrivate field rather than a new top-level local function/name - this file
--- is one main function and every top-level local counts against its 200-local compile limit.
 WailsSessionSecurityPrivate.devModeConfirmed = function()
     return DEV == true and Wails.RuntimeSettings.DevMode == true
 end
@@ -6814,27 +5757,12 @@ end
 local function reportServerTamper(reason)
     reason = tostring(reason)
     logWarn('Server tamper detected: ' .. reason)
-    -- DevMode is Anti-Crack's one existing exemption (the Panel's blacklistUnlessDevMode already
-    -- suppresses the ban this would otherwise cause) - this closes the gap where the LOCAL,
-    -- immediate consequence (every current player kicked, gate locked) did not honour the same
-    -- exemption yet. Confirmed DevMode: never lock the gate, never spend the network round-trip on
-    -- a report the Panel would suppress anyway - only log what would have happened and why.
     if WailsSessionSecurityPrivate.devModeConfirmed() then
         logDev('server tamper suppressed by DevMode (would have locked the protection gate and blacklisted the license): ' .. reason)
         return
     end
-    -- Closed unconditionally, before the network round-trip below is even attempted - this alone
-    -- already stops every player from being on THIS running instance regardless of whether the
-    -- ban report below ever reaches the Panel.
     lockProtectionGate('server tamper: ' .. reason, true)
 
-    -- Retries a few times before giving up. The pre-rewrite project's equivalent (JS-side,
-    -- _softKill) killed the entire FXServer.exe process outright if the ban wasn't confirmed
-    -- within 5s - deliberately NOT ported as-is: that kills every other resource/gamemode on the
-    -- box too, not just this one, which is disproportionate for what's often just a transient
-    -- network hiccup rather than a real block. lockProtectionGate above already achieves this
-    -- resource's actual goal (no players on an untrusted server) without the collateral damage;
-    -- retrying is the adaptation for the "make sure the ban actually lands" half of the old intent.
     local reported = false
     for attempt = 1, 3 do
         local ok, result = pcall(function()
@@ -6852,48 +5780,16 @@ local function reportServerTamper(reason)
         logDev('failed to report server tamper after 3 attempts: ' .. reason)
     end
 
-    -- Deletes this resource's own files so a plain `ensure`/restart can't just pick back up where
-    -- it left off - commented out until tested against a real box (2026-07-18: ported but not yet
-    -- verified safe against this project's exact file layout/FXServer version).
-    -- nukeResourceFiles()
 end
 
 local function latchPendingServerTamper(reason)
     reason = tostring(reason)
     if not pendingTamperReason then pendingTamperReason = reason end
-    -- Reporting stays delayed/randomized, but containment cannot be delayed with it: once the
-    -- local runtime confirms tamper, no authenticated refresh may reopen this process.
     lockProtectionGate('server tamper pending report: ' .. reason, true)
 end
 
--- local RESOURCE_FILES_TO_ERASE = {
---     'fxmanifest.lua',
---     'stuff/client/client.lua',
---     'stuff/server/server.lua',
---     'stuff/server/ingress.js',
---     'web/ui.html',
---     'web/ui.js',
--- }
---
--- local function nukeResourceFiles()
---     for _, path in ipairs(RESOURCE_FILES_TO_ERASE) do
---         pcall(os.remove, '@' .. resourceName .. '/' .. path)
---     end
--- end
-
--- Every check below this point is unproven against a real FXServer build (unlike the checks
--- earlier in this file, which have already been calibrated live against a real, clean install
--- after two rounds of false positives). Rather than risk a THIRD blind guess that bans a clean
--- server, these run and log what they WOULD have flagged (via logDev, so DEV=true surfaces it)
--- without calling reportServerTamper - flip this to true once a clean boot on your real server
--- produces zero "[experimental]" log lines, and these start enforcing exactly like the checks above.
 local ENFORCE_EXPERIMENTAL_CHECKS = false
 
--- debug.getinfo introspecting itself should always show the same fixed set of default values on
--- any genuine Lua 5.4 runtime (it's a C function describing another C function) - this is
--- portable across FXServer builds/versions, unlike the native-shape checks above, so lower
--- false-positive risk despite being "experimental" here (kept experimental only because it's
--- new/unvalidated in this codebase, not because the technique itself is shaky).
 local DEBUG_GETINFO_DEFAULTS = {
     lastlinedefined = -1, nups = 0, source = '=[C]', isvararg = true, nparams = 0,
     linedefined = -1, what = 'C', short_src = '[C]', namewhat = '', currentline = -1,
@@ -6910,13 +5806,6 @@ local function checkSelfReferentialDebugInfo()
     return true
 end
 
--- Deliberately triggers a Lua error from a couple of stdlib functions (matching the pre-rewrite
--- project's exact call shape - string.find needs a pattern as its 2nd argument to even reach the
--- "string expected, got nil" error this relies on, not just a bare `nil`) and checks which FILE
--- debug.traceback shows as the call site. A companion script that WRAPS one of these (forwards to
--- the original after doing something malicious) changes the traceback's call depth even if it
--- fully preserves the original error message - substring match (not exact equality) against this
--- resource's own file, deliberately lenient since the exact traceback format is unconfirmed here.
 local function checkErrorTracebacks()
     local badTrace = nil
 
@@ -6947,11 +5836,6 @@ local function checkErrorTracebacks()
     return true
 end
 
--- string.dump only succeeds on genuine Lua closures - every function below is a raw C function on
--- a clean install, so dumping it should always error. A second, independent oracle for "has this
--- been replaced by a Lua wrapper" alongside the debug.getinfo-based shape checks above (ported from
--- the pre-rewrite project's auth.lua "Protection" checks, which used the same trick against
--- debug.traceback/json.decode/string.dump/debug.getinfo).
 local function checkStringDumpOracle()
     local targets = {
         ['debug.getinfo'] = debug.getinfo,
@@ -6970,9 +5854,6 @@ local function checkStringDumpOracle()
     return true
 end
 
--- A clean function value never has a metatable attached (that requires an explicit
--- debug.setmetatable call) - presence on any of these suggests something wrapped it to intercept
--- calls via __call rather than replacing the global outright.
 local function checkFunctionMetatables()
     local targets = {
         pcall = pcall, xpcall = xpcall,
@@ -6987,10 +5868,6 @@ local function checkFunctionMetatables()
     return true
 end
 
--- Basic Lua VM sanity (ported from the pre-rewrite project's auth.lua __AC checks) - pure Lua
--- semantics, no FXServer-specific shape, so lower false-positive risk than the checks above despite
--- being new/unvalidated here. Catches a broken or faked pcall/xpcall implementation that the
--- shape/dump-based checks wouldn't necessarily notice.
 local function checkExecutionSanity()
     local ok, err = pcall(function() error('wails_probe_pcall') end)
     if ok ~= false or type(err) ~= 'string' or not err:find('wails_probe_pcall', 1, true) then
@@ -7022,12 +5899,6 @@ local function checkExecutionSanity()
     return true
 end
 
--- Narrower version of the blanket "_G has a metatable" check removed above after a real false
--- positive (FXServer's own runtime attaches one to _G, unrelated to tampering) - this only flags
--- __newindex specifically, which a companion script would need to intercept new global writes.
--- Experimental since whether FXServer's own default _G metatable ever sets __newindex is
--- unconfirmed against a real box - exactly the kind of assumption that already burned this file
--- once.
 local function checkGlobalNewindexHook()
     local mt = getmetatable(_G)
     if mt and mt.__newindex ~= nil then
@@ -7036,14 +5907,6 @@ local function checkGlobalNewindexHook()
     return true
 end
 
--- Overrides Citizen.Trace as a tripwire: legitimate code in this resource never calls it, so any
--- invocation means something else (a debugger/dev-tool integration, or a companion script probing
--- for one) is present. Ported from the pre-rewrite project; kept experimental since Citizen may be
--- one of FXServer's own dynamic proxy globals (see client.lua's invoker docs on Entity/Player/
--- GlobalState) rather than a plain table, unconfirmed whether overriding a field on it is safe.
--- Calls reportServerTamper directly (not gated by ENFORCE_EXPERIMENTAL_CHECKS) since, unlike the
--- other two checks above, there's no ambiguity to log-and-observe here - Citizen.Trace firing at
--- all is itself the only signal, there's no "shape" to get subtly wrong.
 local function installTraceTripwire()
     if type(_G.Citizen) ~= 'table' then return end
     local ok = pcall(function()
@@ -7056,23 +5919,6 @@ local function installTraceTripwire()
     end
 end
 
--- ---------------------------------------------------------------------------
--- Console-listener print-tamper tripwire (ported from the pre-rewrite project's
--- RegisterConsoleListener watcher). Registers a permanent listener on this resource's own console
--- channel once at boot: if something is intercepting/suppressing this resource's own console
--- output (e.g. to hide its own tamper logs from the operator), our own prints would never reach it.
---
--- Kept experimental (routed through pendingTamperReason/ENFORCE_EXPERIMENTAL_CHECKS like everything
--- else new in this file) since RegisterConsoleListener's exact FXServer semantics - does `channel`
--- really contain the resource name? can registration itself fail innocuously on some builds? - are
--- unconfirmed here, same caution that already cost three false-positive rounds on the native-shape
--- checks above.
---
--- The DEV-only probe below is the only part that ever prints something extra: production doesn't
--- get a dedicated diagnostic line just to self-test this, it relies on whatever this resource
--- already prints during normal operation (the startup banner, connect/ban log lines) to eventually
--- exercise the listener instead.
--- ---------------------------------------------------------------------------
 local sawOwnConsoleOutput = false
 local consoleListenerReentrant = false
 
@@ -7097,9 +5943,6 @@ local function installConsoleListenerTripwire()
     return ok
 end
 
--- DEV-only self-test: prints an explicit random token (via logDev, so it only actually reaches the
--- console when DEV=true - production never gets this extra line) and verifies the listener above
--- actually saw it, so the mechanism itself can be calibrated during local testing.
 local function verifyConsoleListenerInDev()
     if not DEV then return end
     sawOwnConsoleOutput = false
@@ -7111,30 +5954,17 @@ local function verifyConsoleListenerInDev()
     end
 end
 
--- ingress.js's execSync-hook check reports back a reason string (or nil) rather than a Lua
--- ok/reason pair, since it lives across the JS export boundary - wrapped to match the other
--- checks' shape.
 local function checkExecSyncHook()
     local ok, reason = pcall(function() return ingress():wailsCheckExecSyncHook() end)
     if ok and reason then return false, reason end
     return true
 end
 
--- Anti-replay/anti-probing check (ported from the pre-rewrite project's checkifstarted/
--- justsomethingshehehe). The paired JS export (see ingress.js's wailsCheckCallSequence) only
--- returns the two expected values on its first two calls ever - deliberately called exactly twice
--- here, matching that. A mismatch means something else already called this export before we did
--- (probing/replaying it out of band), which the export's own call counter turns into a mismatch on
--- our very first legitimate call.
---
--- Boot-only by design, NOT part of runExperimentalChecks: that list is re-run every 3-8s by the
--- periodic loop below, which would exhaust this export's two-call budget on its own second pass and
--- self-flag with nothing having actually tampered.
 local function checkExportCallSequence()
     local ok1, seq1 = pcall(function() return ingress():wailsCheckCallSequence() end)
     local ok2, seq2 = pcall(function() return ingress():wailsCheckCallSequence() end)
     if not ok1 or not ok2 then
-        return true -- export unavailable - nothing to compare against, fail open like checkExecSyncHook
+        return true
     end
     if seq1 ~= 'wails_seq_1' or seq2 ~= 'wails_seq_2' then
         return false, ('export call-sequence mismatch (seq1=%s seq2=%s)'):format(tostring(seq1), tostring(seq2))
@@ -7161,13 +5991,7 @@ local function runExperimentalChecks()
     return true
 end
 
--- ---------------------------------------------------------------------------
--- Resource integrity check (anti-crack). Reads the fixed security-critical resource set, hashes
--- every exact file through ingress.js's captured Node crypto module, and sends only the bounded
--- SHA-256 manifest. Complete post-Luraph/js-confuser artifacts exceeded the former 2 MiB frame and
--- made Lua JSON encoding hitch the server thread. The Panel independently derives expected hashes
--- from its immutable signed VersionBundle and remains the authority for the verdict.
--- ---------------------------------------------------------------------------
+-- never put .wails-watermark in here, in UPDATE_REQUIRED_FILES or in interlockFiles
 local INTEGRITY_CHECK_FILES = {
     'fxmanifest.lua',
     'stuff/server/server.lua',
@@ -7177,9 +6001,6 @@ local INTEGRITY_CHECK_FILES = {
     'stuff/shared/shared.lua',
     'stuff/shared/shared.js',
     'web/ui.html',
-    -- Was 'web/secure-transport.js' — that file's code now lives inside ui.js (merged 2026-07-22),
-    -- so this entry moved with it rather than being dropped. Otherwise the browser-side transport
-    -- crypto code would go from checked to silently unchecked as a side effect of the merge.
     'web/ui.js',
 }
 
@@ -7271,10 +6092,6 @@ end
 
 WailsSessionSecurityPrivate.selfHealVersionKvp = 'wails:selfheal:version'
 
--- One automatic restart per target version. A bundle that installs but still cannot authenticate
--- would otherwise put every customer server into an update-restart loop, which is worse than the
--- outage this whole path exists to prevent. The marker is written before the restart is requested,
--- so a crash between the two still counts as the attempt.
 WailsSessionSecurityPrivate.requestSelfHealRestart = function(targetVersion)
     local target = type(targetVersion) == 'string'
         and #targetVersion >= 1
@@ -7303,10 +6120,6 @@ WailsSessionSecurityPrivate.requestSelfHealRestart = function(targetVersion)
     )
 end
 
--- A resource that cannot authenticate because it is older than the control plane still has one way
--- out: the legacy update-only session. It grants nothing beyond fetching a bundle this resource
--- verifies by signature itself, so accepting one after a failed auth adds no trust. Without it an
--- outdated fleet stays down until someone opens an SSH session on every box.
 WailsSessionSecurityPrivate.attemptSelfHealUpdate = function(reason)
     if not AUTO_UPDATE then return false end
     if WailsSessionSecurityPrivate.selfHealAttempted then return false end
@@ -7354,9 +6167,6 @@ WailsSessionSecurityPrivate.consumeSharedInstallerAutoRun = function()
         WailsSessionSecurityPrivate.sharedInstallerStateKvp
     )
     if readOk and (state == 'skip-once' or state == 'disabled') then
-        -- `skip-once` is the legacy one-boot state and is migrated to the persistent disabled
-        -- state after clean live metadata is proven. Do not clear either value here: a Wails-only
-        -- restart still sees target VMs with their old hooks and must remain fail-closed.
         WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot = true
         return false
     end
@@ -7446,8 +6256,6 @@ function WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(expectEm
         end
         local entry = catalog[name]
         if name:lower() == 'monitor' then
-            -- Either untouched, or exactly the client-only guard block under its own marker (an
-            -- unwritable artifact folder leaves it untouched). Never a "6" marker, loader or server lane.
             local guardMatches =
                 WailsSessionSecurityPrivate.sharedInstallerMetadataCount(name, 'wails_shared_integration', 'guard')
             local unguarded = markerCount == 0 and clientLua == 0
@@ -7460,7 +6268,6 @@ function WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(expectEm
             end
         elseif entry and entry.status == 'instrumented' then
             seen[name] = true
-            -- No dependency requirement: the managed block no longer declares one.
             if markerMatches ~= 1 or markerCount ~= 1
                 or clientLua ~= (entry.clientLua and 1 or 0)
                 or clientJs ~= (entry.clientJs and 1 or 0)
@@ -7523,9 +6330,6 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
         return false
     end
     if mode == 'install' then
-        -- An explicit install is the only transition out of persistent disabled mode. Persist it
-        -- before any worker mutation so a partial install is repaired on the next boot instead of
-        -- leaving installed hooks behind while automatic reconciliation remains disabled.
         if not WailsSessionSecurityPrivate.setSharedInstallerState('enabled') then
             WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
             lockProtectionGate('shared installer enable state could not be saved')
@@ -7600,9 +6404,6 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
         WailsSessionSecurityPrivate.sharedInstallerSettingsFingerprint(Wails.RuntimeSettings)
     if mode == 'install' and capturedSettings ~= currentSettings
     then
-        -- The worker used an older policy snapshot. Its atomic per-file writes may already have
-        -- changed disk state, so keep admission closed and serialize one latest-policy rerun before
-        -- deciding whether the process must restart.
         WailsSessionSecurityPrivate.sharedInstallerAdmissionState = 'pending'
         WailsSessionSecurityPrivate.sharedInstallerReconcilePending = true
         if not WailsSessionSecurityPrivate.sharedInstallerRerunScheduled then
@@ -7745,9 +6546,6 @@ WailsSessionSecurityPrivate.ensureSharedInstallerReady = function()
     end
     if WailsSessionSecurityPrivate.sharedInstallerSkipAutomaticForBoot then
         if not WailsSessionSecurityPrivate.sharedInstallerLiveMetadataMatches(true) then
-            -- Disabled state can survive an interrupted old uninstall or a Wails-only restart.
-            -- Reconcile disk towards the disabled target first; runSharedInstaller then requests
-            -- exactly the full restart needed to activate those clean manifests.
             WailsSessionSecurityPrivate.runSharedInstaller('uninstall')
             return false
         end
@@ -7850,14 +6648,6 @@ WailsSessionSecurityPrivate.completeBootPreflight = function()
     return completed == true
 end
 
--- Pulls the license's ban list from the Panel (the getBans path) and rebuilds the local
--- identifier→reason cache checked at playerConnecting. Requires an open ingress socket; a failed
--- refresh keeps the previous cache rather than wiping it (fail-safe: never accidentally un-ban
--- everyone because one round-trip failed).
--- A refresh can lose its authority for two very different reasons. Losing the socket, the auth
--- configuration or the connection epoch is a control-plane fault and must enter offline mode. A
--- concurrent cache publish only means this snapshot is stale: the correct answer is to drop it and
--- let the next scheduled refresh win, not to announce a connection loss and start a reconnect.
 function WailsSessionSecurityPrivate.banRefreshAuthorityLost(
     connectionEpoch,
     cacheMutationRevision,
@@ -7875,9 +6665,6 @@ function WailsSessionSecurityPrivate.banRefreshAuthorityLost(
     return nil
 end
 
--- Structural validation of one getBans snapshot into identifier -> cache entry. Pure: it reads
--- nothing but `data`, so an identical snapshot always validates into an identical set, which is
--- what lets refreshBanList reuse a set when ingress.js reports the snapshot unchanged.
 WailsSessionSecurityPrivate.validateBanSnapshot = function(data)
     local validatedSet = {}
     local identifierCount = 0
@@ -7908,7 +6695,6 @@ WailsSessionSecurityPrivate.validateBanSnapshot = function(data)
         local expectedIdentifierCount = #ban.identifiers
         if expectedIdentifierCount > 128 then error('oversized ban identifier snapshot') end
 
-        -- The reconnect-rejection card only shows this short category, never ban.reason.
         local cacheEntry = {
             category = ban.detectionType,
             banId = ban.id,
@@ -7961,8 +6747,6 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
         return false
     end
 
-    -- A reused set is re-validated in full at least every BAN_SNAPSHOT_REUSE_MAX_MS, so a reuse
-    -- bug can never outlive a few minutes.
     local knownDigest = nil
     local reusable = WailsSessionSecurityPrivate.lastBanSnapshot
     if type(reusable) == 'table'
@@ -7985,17 +6769,11 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
     end
     if not result.ok then
         logDev('ban list refresh failed: ' .. tostring(result.error or 'no data'))
-        -- A live WebSocket is not enough to prove the ban snapshot is current. Advance the same
-        -- bounded offline deadline on API/handler failures so a half-working ingress connection
-        -- cannot leave admission open against a stale cache indefinitely.
         enterOfflineModeOrLockGate('ban list refresh failed')
         return false
     end
     local snapshotOk, set, count
     if result.unchanged == true then
-        -- ingress.js only says unchanged when the snapshot's SHA-256 equals the digest sent with
-        -- the request, which is the digest of the set published last. Anything else is a protocol
-        -- fault, handled like a malformed response.
         if knownDigest == nil or result.banDigest ~= knownDigest
         then
             logDev('ban list refresh rejected an unexpected unchanged response')
@@ -8031,18 +6809,12 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
         return false
     end
 
-    -- Keep the authoritative response staged until every queued upload and every epoch/mutation
-    -- fence has completed. Publishing before the flush yields allowed a reconnect or a concurrent
-    -- local ban to leave a stale/partial replacement cache visible even though the refresh later
-    -- returned false.
     local authoritativeSet = set
     local mergedSet = {}
     for identifier, cacheEntry in pairs(authoritativeSet) do
         mergedSet[identifier] = cacheEntry
     end
 
-    -- Admission remains closed while this yields through serial uploads. A failed/partial flush
-    -- leaves OFFLINE_STATE.active set and the queue/identifier overlay intact.
     local queueFlushed, queueStatus = flushOfflineBanQueue()
     if not queueFlushed then
         local socketOk, socketConnected = pcall(function()
@@ -8055,10 +6827,6 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
         elseif queueStatus ~= 'busy'
             and not OFFLINE_STATE.announcedReconciliationFailure
         then
-            -- A rejected evidence/ban request is not a lost license session. Keep admission closed
-            -- and retry the durable record over this same authenticated socket; reconnecting would
-            -- only repeat auth while misreporting an application-level reconciliation failure as
-            -- a control-plane outage.
             OFFLINE_STATE.announcedReconciliationFailure = true
             logWarn('Queued ban reconciliation is pending; retrying on the active license session.')
         elseif queueStatus == 'busy' then
@@ -8081,7 +6849,6 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
     bannedIdentifiers = mergedSet
     banListLoaded = true
     if result.unchanged ~= true then
-        -- Only a set that was validated and published may be offered for reuse.
         WailsSessionSecurityPrivate.lastBanSnapshot =
             type(result.banDigest) == 'string' and result.banDigest:match('^[a-f0-9]+$') ~= nil
                 and #result.banDigest == 64
@@ -8090,7 +6857,6 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
     end
     WailsSessionSecurityPrivate.banCacheMutationRevision =
         WailsSessionSecurityPrivate.banCacheMutationRevision + 1
-    -- Confirmed back only after both a fresh snapshot and complete queued-ban persistence.
     if OFFLINE_STATE.active then
         OFFLINE_STATE.active = false
         OFFLINE_STATE.localBanOnly = false
@@ -8102,9 +6868,6 @@ refreshBanList = function(connectionEpoch, cacheMutationRevision)
     return true, true
 end
 
--- `force` is for the boot load and operator-driven unbans, which must reach the Panel immediately.
--- Every recurring caller (periodic refresh, recovery heartbeat) goes through the interval floor so
--- a locally queued ban cannot turn into a request storm against the Panel's getBans work budget.
 WailsSessionSecurityPrivate.refreshBanListSafely = function(force)
     if WailsSessionSecurityPrivate.banRefreshInFlight then return false end
     local startedAt = GetGameTimer()
@@ -8154,8 +6917,6 @@ local WailsTitle = [[
 end
 
 CreateThread(function()
-    -- Environment shape checks run before anything else touches the network - no point
-    -- authenticating an environment that's already shown signs of being hooked.
     if resourceName ~= 'Wails' then
         reportServerTamper('resource renamed to "' .. tostring(resourceName) .. '"')
         return
@@ -8185,20 +6946,9 @@ CreateThread(function()
         reportServerTamper(clientScriptsReason)
         return
     end
-    -- checkNativeShapes moved into the experimental (log-only) bucket below (2026-07-18, three
-    -- false positives in a row - not calibrated enough yet to enforce directly).
 
-    -- One switch for the whole resource: mirror the DEV flag into ingress.js so its transport
-    -- logging matches this file's. pcall-guarded — a logging toggle must never be able to break boot.
     pcall(function() ingress():wailsSetLogMode(DEV) end)
 
-    -- Debug/analysis-tool scan (Wireshark/Fiddler/HTTPDebuggerUI etc. - forbidden by ToS while
-    -- the anticheat is running). The boot preflight above has already guaranteed that the required
-    -- child_process permission exists; this export needs no ingress connection. ingress.js runs
-    -- tasklist asynchronously and delivers through wails:internal:result, so the scan yields this
-    -- thread instead of blocking the server. A failed or timed-out scan counts as no finding.
-    -- Local to this thread (not a new top-level local) - this file is one main function and every
-    -- top-level local counts against its 200-local compile limit.
     local DEBUG_TOOL_SCAN_TIMEOUT_MS = 20000
     local function scanDebugTools()
         local scanResult = callIngress(function(requestId)
@@ -8212,10 +6962,6 @@ CreateThread(function()
         reportServerTamper('debug/analysis tool detected: ' .. tostring(foundTool))
         return
     end
-    -- The above was boot-only, so a tool started any time after boot went unseen for the rest of
-    -- the session. Re-run the identical, already-permission-gated scan on a recurring loop;
-    -- reportServerTamper is what actually enforces (and is itself DevMode-aware), this only
-    -- widens when the check runs.
     local DEBUG_TOOL_RESCAN_INTERVAL_MS = 90000
     CreateThread(function()
         while true do
@@ -8228,14 +6974,11 @@ CreateThread(function()
         end
     end)
 
-    -- Log-only until confirmed clean against a real box (see ENFORCE_EXPERIMENTAL_CHECKS above).
     if not runExperimentalChecks() then return end
     installTraceTripwire()
     installConsoleListenerTripwire()
     verifyConsoleListenerInDev()
 
-    -- Boot-only, deliberately not part of runExperimentalChecks above (see its own comment on why
-    -- re-running it periodically would self-flag).
     local seqOk, seqReason = checkExportCallSequence()
     if not seqOk then
         if ENFORCE_EXPERIMENTAL_CHECKS then
@@ -8253,19 +6996,12 @@ CreateThread(function()
     local transportOutageAnnounced = false
     local connected, connectFailure = connect()
     if not connected then
-        -- Distinguish a real outage from a refusal the license server explained. Saying
-        -- "unavailable" for a self-healing restart collision sent operators hunting a server
-        -- fault that did not exist.
         local failureCode = type(connectFailure) == 'table'
             and tostring(connectFailure.errorCode or '')
             or ''
         if failureCode == 'previous_session_active' then
             lockProtectionGate('previous session of this server is still closing; reconnecting')
         elseif failureCode == 'auth_request_timeout' or failureCode == 'auth_network_error' then
-            -- The gate still closes - fail-closed is not negotiable. Only the wording is held
-            -- back: a single request lost on the way out recovers on the retry seconds later, and
-            -- announcing a dead license server for that sends the operator after a fault that is
-            -- not there. If it is still failing when the grace expires, the loop below says so.
             bootTransportGraceUntil = GetGameTimer() + BOOT_TRANSPORT_GRACE_MS
             lockProtectionGate('waiting for the first license server response; retrying')
         elseif failureCode ~= '' then
@@ -8279,24 +7015,10 @@ CreateThread(function()
     if connected and WailsSessionSecurityPrivate.completeBootPreflight()
         and WailsSessionSecurityPrivate.ensureSharedInstallerReady()
     then
-        -- The installer/catalog and live FiveM metadata must agree before refreshBanList is allowed
-        -- to open admission. Recovery heartbeats run the same ensure path after transient auth loss.
         WailsSessionSecurityPrivate.refreshBanListSafely(true)
     end
 
-    -- Boot-time self-update — gated by the hardcoded AUTO_UPDATE switch above. It overwrites this
-    -- resource's own files (SaveResourceFile) and then self-restarts. The restart runs on a delay,
-    -- after boot has settled, to avoid a re-entrant `ensure` during initialisation.
-    -- checkForUpdate() has already replaced the on-disk files when it returns true, while this
-    -- Lua VM still reports the old WAILS_VERSION until the delayed ensure runs. Comparing in that
-    -- short window would falsely report the new files against the old version's bundle.
-    -- Poll only the local JS socket state at low cost so a close is noticed within 250ms rather
-    -- than after the next 15s heartbeat. Actual auth/WS retries use bounded exponential backoff
-    -- with jitter: fast for a one-off deploy/restart, capped at 5s during a real outage so a fleet
-    -- cannot hammer ingress. A hard security/config lock keeps the ordinary heartbeat cadence.
     local recoveryBackoffMs = WailsSessionSecurityPrivate.reconnectInitialBackoffMs
-    -- The boot thread already made one auth attempt immediately above. Do not duplicate it in the
-    -- first scheduler tick; start the bounded backoff after the initial delay.
     local nextRecoveryAt = GetGameTimer()
         + WailsSessionSecurityPrivate.reconnectInitialBackoffMs
     local nextHeartbeatAt =
@@ -8370,7 +7092,6 @@ CreateThread(function()
     end
 end)
 
--- Periodic ban-list refresh so the enforcement cache tracks Panel-side bans/unbans over time.
 CreateThread(function()
     while true do
         Wait(BAN_REFRESH_INTERVAL_MS)
@@ -8380,23 +7101,6 @@ CreateThread(function()
     end
 end)
 
--- ---------------------------------------------------------------------------
--- Continuous runtime re-verification (ported from the pre-rewrite project's auth.lua, which
--- re-ran its checks every 3-8s forever instead of only once at boot). Everything above only runs
--- once, at boot - a hook installed a few minutes into a session would never be caught otherwise.
--- Re-runs the checks already calibrated as safe to enforce directly, plus runExperimentalChecks
--- (still internally gated by ENFORCE_EXPERIMENTAL_CHECKS, so this is log-only for those until
--- that's flipped on).
---
--- Detection here and the actual ban report below are deliberately decoupled via a second thread on
--- its own randomized interval - matching the pre-rewrite project's separate detection/ban-delivery
--- threads - so the moment tamper is noticed can't be correlated with the moment the ban lands.
--- pendingTamperReason itself is declared much earlier in this file (right before reportServerTamper)
--- so the console-listener tripwire below can feed it too.
--- ---------------------------------------------------------------------------
-
--- Fast loop, matching the pre-rewrite project's 3-8s detection cadence (an earlier version of this
--- had the two intervals backwards - slow detection, fast reporting - which defeats the point).
 CreateThread(function()
     while true do
         Wait(math.random(3000, 8000))
@@ -8420,9 +7124,6 @@ CreateThread(function()
     end
 end)
 
--- Slow, randomized loop, matching the pre-rewrite project's 15-45s ban-delivery cadence - the
--- whole point of the decoupling is that this fires well after detection, on an interval detection
--- doesn't control.
 CreateThread(function()
     while true do
         Wait(math.random(15000, 45000))
@@ -8434,18 +7135,12 @@ CreateThread(function()
     end
 end)
 
--- ---------------------------------------------------------------------------
--- Health / compliance telemetry. Reports this server's version + a map of named self-check
--- results to the Panel (per-license status + the admin "how many servers healthy" aggregate).
--- `checks` is an OPEN map: add your own server-side self-checks / auth checks below and each shows
--- up per-license in the Panel and feeds the "passed all checks" aggregate automatically.
--- ---------------------------------------------------------------------------
 local HEALTH_REPORT_INTERVAL_MS = 60000
 
 local function buildHealthChecks()
     return {
-        configLoaded = next(detectionConfig) ~= nil, -- Panel detection config received
-        banListReady = banListLoaded,                 -- ban list successfully loaded from the Panel
+        configLoaded = next(detectionConfig) ~= nil,
+        banListReady = banListLoaded,
     }
 end
 
@@ -8466,8 +7161,6 @@ local function sendHealthReport()
 end
 
 CreateThread(function()
-    -- Synchronize with the real boot operation instead of guessing how long it needs. If the first
-    -- refresh fails, the wrapper still settles the flag and the false result is reported at once.
     while not WailsSessionSecurityPrivate.initialBanListRefreshSettled do
         Wait(250)
     end
@@ -8480,15 +7173,6 @@ CreateThread(function()
     end
 end)
 
--- ---------------------------------------------------------------------------
--- Per-player bootstrap/session marker. Normal reports are authenticated by ingress.js's
--- per-player AES-GCM session rather than echoing this token in a static network event. Keeping the
--- marker server-side gives the Lua dispatcher a cheap "init completed for this source" gate.
--- ---------------------------------------------------------------------------
--- Seed the PRNG once from a mix of clocks so per-player session tokens aren't a fixed sequence
--- across restarts. GetGameTimer() is 0 at server start (documented pitfall), so it's deliberately
--- NOT used here — os.time()/os.clock() vary per boot. This token is only bootstrap state; the
--- cryptographic transport secret itself comes from Node's CSPRNG in ingress.js.
 math.randomseed(math.floor((os.clock() * 1000000) % 2147483647) + os.time())
 
 local function generateToken()
@@ -8501,22 +7185,11 @@ local function generateToken()
     return table.concat(parts)
 end
 
--- ---------------------------------------------------------------------------
--- Solo routing-bucket isolation: puts a single player into their own routing bucket (strict
--- entity lockdown, population disabled) so nothing in the world is visible to/from them, then
--- restores their original bucket later. Two unrelated callers use this with two different,
--- non-overlapping bucket ranges (see the two _BASE constants below) so isolating one purpose can
--- never collide with the other: the ban pipeline (reportAndBanPlayer, further below) isolates a
--- player about to be banned before evidence capture/the ban round-trip; the pre-spawn guard (the
--- transport watchdog, further below still) isolates a freshly-connecting player who hasn't spawned
--- into the world yet, purely so an unverified client can't be seen by/see other players before its
--- secure transport handshake has even completed.
--- ---------------------------------------------------------------------------
-local BAN_SOLO_BUCKET_BASE = 2000000000 -- reserved high int32 range; active source ids keep buckets unique
+local BAN_SOLO_BUCKET_BASE = 2000000000
 local heartbeatContainment = {
-    bucketBase = 2050000000, -- separate per-src range: stale/policy containment
+    bucketBase = 2050000000,
 }
-local SPAWN_SOLO_BUCKET_BASE = 2100000000 -- separate range - never collides with a simultaneous ban isolation
+local SPAWN_SOLO_BUCKET_BASE = 2100000000
 
 WailsSessionSecurityPrivate.isolations = {}
 function WailsSessionSecurityPrivate.selectIsolationTarget(state)
@@ -8546,9 +7219,6 @@ function WailsSessionSecurityPrivate.applyIsolationTarget(src, state, targetBuck
     return active
 end
 
--- Reasons are recomputed by priority instead of stacked `previousBucket` values. Releasing
--- bootstrap while a ban is active therefore keeps the player in the ban bucket; async restores can
--- never unwind another subsystem's containment or mutate a newly-reused numeric source.
 local function placePlayerInSoloSession(src, bucketBase, reason, priority)
     src = tonumber(src)
     if not src or GetPlayerName(src) == nil then return { active = false } end
@@ -8570,9 +7240,6 @@ local function placePlayerInSoloSession(src, bucketBase, reason, priority)
             or (currentBucket >= SPAWN_SOLO_BUCKET_BASE
                 and currentBucket <= SPAWN_SOLO_BUCKET_BASE + 65535)
         then
-            -- Routing buckets survive a Lua-resource restart while this in-memory ownership state
-            -- does not. Never adopt an orphaned Wails solo bucket as the player's "original"
-            -- destination; reconnect so FXServer rebuilds the routing context cleanly.
             logDev(('refusing orphaned Wails isolation bucket for %s: %d'):format(tostring(src), currentBucket))
             return { active = false, connectionEpoch = epoch }
         end
@@ -8675,47 +7342,14 @@ local function restorePlayerFromSoloSession(src, isolation)
     return true
 end
 
--- Transport liveness is a server-owned anti-bypass signal, not a gameplay detection. The bootstrap
--- window below covers initial client resource startup (NUI/WebCrypto handshake); ongoing liveness
--- after that point is owned by the client heartbeat (see near sendClientInit further below), not
--- by this state machine - it only has to prove the encrypted carrier ever came up at all.
--- Generous on purpose (owner's call: 500s, for slow joins through character-select screens and
--- content-heavy servers, and because a stalled client costs nothing but its own join): this
--- window only has to cover the one-shot NUI/WebCrypto handshake, not anti-hook confirmation, and
--- it now starts at a real sign of life (see TRANSPORT_SPAWN_TIMEOUT_MS below) instead of at
--- playerJoining/connect time - a bypass client that skips the handshake entirely never gets a
--- valid session either way and is still caught, just later. The player sits in the strict solo
--- bucket for the whole window, so a longer one costs a stalled client nothing but its own join.
+-- move together with HEARTBEAT_FIRST_MISS_GRACE_MS
 local TRANSPORT_INIT_TIMEOUT_MS = 500000
--- playerJoining (and the resource-restart recovery paths: wails:requestInit, the watchdog's own
--- proactive re-init below) all fire long before a client on a content-heavy server has necessarily
--- finished streaming in - counting the bootstrap window from that moment punishes ordinary
--- asset-streaming/loading time as if it were a stalled or hooked client (confirmed false kick +
--- false ban 2026-07-22). Instead: hold a freshly-connecting, not-yet-spawned player in an isolated
--- solo routing bucket (see placePlayerInSoloSession above), wait for a real sign of life (their ped
--- moving or turning - newTransportWatchState/markSpawnedIfMoved below), and only then start the
--- real bootstrap clock. A player who never produces that sign of life within TRANSPORT_SPAWN_TIMEOUT_MS
--- is treated as spawned anyway - this only moves the starting line, the real timeout still applies
--- in full afterwards, so nothing is unbounded.
 local TRANSPORT_SPAWN_TIMEOUT_MS = 30000
-local TRANSPORT_SPAWN_MOVE_THRESHOLD_SQ = 0.0025 -- 0.05 units moved, squared (skips a sqrt every tick)
+local TRANSPORT_SPAWN_MOVE_THRESHOLD_SQ = 0.0025
 local TRANSPORT_SPAWN_HEADING_THRESHOLD_DEG = 1.0
 local TRANSPORT_LOOP_INTERVAL_MS = 100
--- A client that is still completing the authenticated Ready witness must remain contained even
--- if another server-side component moved its routing bucket. Verify that invariant periodically;
--- do not create a second isolation claim every time, because Ready releases exactly the original
--- bootstrap claim.
 WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_REASSERT_MS = 2000
--- Rotate the bootstrap bucket after three periodic readback checks. The server owns the bucket
--- assignment and verifies the native readback; a client cannot satisfy the guard by merely
--- presenting the old, fixed bucket value.
 WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS = 3
--- A freshly-spawned player stays in their solo isolation bucket until their FIRST client heartbeat
--- arrives (released in the heartbeat event handler below), not just until the transport carrier
--- boots - the heartbeat has its own key/crypto and can legitimately still be a few seconds behind
--- transport readiness. This bound exists so that never arriving at all (broken client, or a real
--- bypass attempt that blocks only this one event) doesn't isolate someone forever: kicked, never
--- banned, once it elapses - same fail-closed-not-guilty reasoning as TRANSPORT_INIT_TIMEOUT_MS.
 local HEARTBEAT_FIRST_MISS_GRACE_MS = 500000
 WailsSessionSecurityPrivate.bootstrapWatchdogLastCheckAt = GetGameTimer()
 
@@ -8728,10 +7362,6 @@ WailsSessionSecurityPrivate.extendBootstrapDeadline = function(deadline, extensi
     return (deadline + extensionMs) % WailsSessionSecurityPrivate.timerModulus
 end
 
--- A server scheduler stall cannot be evidence that a client missed a bootstrap deadline. Extend
--- only the still-isolated session's clocks by the time FXServer itself could not run this watchdog.
--- The player remains in a strict solo bucket and every authenticated readiness requirement stays
--- intact. A per-session budget keeps the compatibility allowance bounded even on a broken host.
 WailsSessionSecurityPrivate.applyBootstrapHitchGrace = function(now, elapsed)
     if elapsed <= WailsSessionSecurityPrivate.bootstrapSchedulerHitchThresholdMs then
         return 0, 0
@@ -8801,9 +7431,6 @@ WailsSessionSecurityPrivate.applyBootstrapHitchGrace = function(now, elapsed)
     return affected, extended
 end
 
--- This fast watchdog is also sampled by authenticated transport/heartbeat handlers. If a queued
--- client frame runs before the watchdog thread after a hitch, that handler still observes the old
--- timestamp and opens grace before evaluating cross-channel state.
 WailsSessionSecurityPrivate.noteBootstrapWatchdogTick = function(now)
     local elapsed = WailsSessionSecurityPrivate.timerElapsed(
         now,
@@ -8839,9 +7466,6 @@ local function sendSecureControl(src, messageType, payload, lane)
     return callOk and sent == true
 end
 
--- Moderation notifications are server-selected and delivered through each recipient's encrypted
--- control session. Dashboard roles are deliberately irrelevant: only the live FXServer ACE used
--- for the gameplay bypass grants access to player names and enforcement reasons in this overlay.
 function WailsSessionSecurityPrivate.notifyGameplayBypassHolders(action, playerName, reason)
     if action ~= 'ban' and action ~= 'kick' then return end
     local function normalize(value, fallback)
@@ -8868,20 +7492,10 @@ function WailsSessionSecurityPrivate.notifyGameplayBypassHolders(action, playerN
     end
 end
 
--- Enforced AntiVehicleModifications report: tell the client to put the vehicle back to stock and
--- keep it there (client.lua vehicle_sanitize). Sent only from reportAndBanPlayer, i.e. after bypass
--- groups, grant windows and installed persistent vehicle state were already ruled out, so a
--- legitimate nitro script is never touched. Fire-and-forget; with kick-only the drop follows at once.
 function WailsSessionSecurityPrivate.sanitizeDetectedVehicle(src)
     return sendSecureControl(src, 'vehicle_sanitize', {})
 end
 
--- Purely cosmetic ban-pipeline side effect: every OTHER connected player near the ban position sees
--- a floating hologram over the (about to be dropped) banned player, regardless of bypass/ACE status
--- - unlike notifyGameplayBypassHolders above, which is staff-only. Distance is filtered off each
--- recipient's own server-autoritative OneSync position (Wails.GetTrustedPlayerState), never off
--- anything a client claims about itself. Fire-and-forget: no acknowledgement, no retry, and a
--- recipient whose control session is not ready or who is mid-ban just silently gets nothing.
 function WailsSessionSecurityPrivate.broadcastBanHologram(excludeSrc, position)
     if type(position) ~= 'table'
         or type(position.x) ~= 'number' or type(position.y) ~= 'number' or type(position.z) ~= 'number'
@@ -8905,18 +7519,9 @@ function WailsSessionSecurityPrivate.broadcastBanHologram(excludeSrc, position)
     end
 end
 
--- AntiESP (Beta, RuntimeLicenseSettings.AntiESP): the client hides other players while they are not
--- in view, so the switch has to reach it. It rides the encrypted control session like the hologram,
--- never a static event. Default off means this never sends anything: only a license that turned it
--- on (or one that already received `true` and now turned it off again) gets a frame, so an
--- unconfigured fleet sees no new message at all. Fire-and-forget; a failed send is retried by the
--- next policy broadcast and by the transport-ready push.
 WailsSessionSecurityPrivate.antiEspSent = {}
 function WailsSessionSecurityPrivate.pushAntiEsp(target)
     if not target then return false end
-    -- Per player, decided here and never by the client: a Panel bypass group that covers AntiESP
-    -- (or everything) keeps that player's view untouched, so staff and spectating admins see
-    -- everyone normally. A bypass change arrives as a policy snapshot, which re-runs this push.
     local enabled = type(Wails.RuntimeSettings) == 'table' and Wails.RuntimeSettings.AntiESP == true
         and not WailsSessionSecurityPrivate.hasGameplayBypass(target, 'AntiESP')
     local sent = WailsSessionSecurityPrivate.antiEspSent[target] == true
@@ -8928,35 +7533,9 @@ function WailsSessionSecurityPrivate.pushAntiEsp(target)
     return delivered
 end
 
--- Routing secret for the tokenized-event signature (stuff/shared/shared.lua). The substitution seed
--- is public: GlobalState carries it to every client, so anyone can derive every routing name and a
--- well-formed `stamp:sequence` signature. This value is the part that is not readable from there.
--- It reaches the client as an extra field of the one-shot Lua-only wails:init, the same way as the
--- heartbeat key batch and for the same reason: it never passes through the NUI page (which decrypts
--- every control frame and must not hold one-time secrets), and code injected after the join has
--- already missed it. The client hands it solely to resources the installer integrated
--- (client.lua GetRoutingSecret checks the invoking resource), so code injected into monitor or any
--- unintegrated resource cannot ask for it.
---
--- Enforcement is deliberately fail-open: shared.lua drops a tokenized event with a wrong secret only
--- once the client acknowledged holding it. Until then (join, a transport re-bootstrap, a failed
--- push) the signature is checked exactly as before. A drop is never a ban; an honest event lost in
--- a race costs one event, a false ban would cost a customer a player.
---
--- The acknowledgement is client-controlled, so waiting for it forever would let a client opt out by
--- not sending it. Every client of this server runs the files this server ships, so a healthy one
--- acknowledges within about a second; after ROUTING_ACK_DEADLINE_MS the secret is enforced without
--- it. The deadline runs from the first delivered frame of a connection epoch and is not extended by
--- a later re-bootstrap.
 WailsSessionSecurityPrivate.routingSecrets = {}
 WailsSessionSecurityPrivate.ROUTING_ACK_DEADLINE_MS = 30000
--- Private routing only (convar wails_decoy_seed): how long after the acknowledgement a plaintext
--- arrival starts to count, so an honest event sent just before the client switched cannot be judged.
 WailsSessionSecurityPrivate.ROUTING_PLAINTEXT_GRACE_MS = 10000
--- The routing field of wails:init for this player, or nil when none can be created (then the client
--- holds nothing and nothing is enforced for it). The record is per connection epoch, so the repeated
--- inits of one join (playerJoining and the client's own requestInit) carry the same value. The
--- deadline starts when the record is first created, i.e. when the first init goes out.
 function WailsSessionSecurityPrivate.routingEnvelope(target)
     if not target then return nil end
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[target]
@@ -8973,7 +7552,6 @@ function WailsSessionSecurityPrivate.routingEnvelope(target)
         WailsSessionSecurityPrivate.routingSecrets[target] = record
     end
     local envelope = { secret = record.secret }
-    -- Private routing: the real seed rides the same field (GlobalState only has the decoy).
     local seeds = WailsSessionSecurityPrivate.routingSeeds
     if seeds ~= nil then envelope.seed = seeds.real end
     return envelope
@@ -8992,7 +7570,6 @@ function WailsSessionSecurityPrivate.confirmRoutingSecret(src, body)
     return true
 end
 
--- The live record of a connected player, or nil.
 function WailsSessionSecurityPrivate.liveRoutingRecord(serverId)
     local target = tonumber(serverId)
     local record = target and WailsSessionSecurityPrivate.routingSecrets[target] or nil
@@ -9005,8 +7582,6 @@ function WailsSessionSecurityPrivate.liveRoutingRecord(serverId)
     return record
 end
 
--- The secret to enforce for this player, or false while enforcement is not (yet) on: acknowledged,
--- or the acknowledgement is overdue.
 function WailsSessionSecurityPrivate.enforcedRoutingSecret(serverId)
     local record = WailsSessionSecurityPrivate.liveRoutingRecord(serverId)
     if record == nil then return false end
@@ -9019,12 +7594,6 @@ function WailsSessionSecurityPrivate.enforcedRoutingSecret(serverId)
     return false
 end
 
--- Private routing only. What a plaintext arrival on a protected event means for this sender:
--- 'allow'  - the client has no seed yet (join window) or only just got it;
--- 'ban'    - it acknowledged the seed ROUTING_PLAINTEXT_GRACE_MS ago, so tokenized routes are the only
---            legitimate ones and this is the honeypot, as in public routing;
--- 'drop'   - the seed was delivered long ago and never acknowledged. Nothing proves why, so the event
---            is refused and logged, never a ban (the client may simply not have the seed).
 function WailsSessionSecurityPrivate.plaintextRouteState(serverId)
     local record = WailsSessionSecurityPrivate.liveRoutingRecord(serverId)
     if record == nil then return 'allow' end
@@ -9045,13 +7614,6 @@ function WailsSessionSecurityPrivate.plaintextRouteState(serverId)
     return 'allow'
 end
 
---- Creates the per-player watchdog state. `src` is used to check whether this player's ped
---- already exists: if it does, this is a resource-restart/reconnect-recovery call for someone who
---- was already playing before our bookkeeping got wiped (playerJoining doesn't fire again for an
---- already-connected player - see sendClientInit/the watchdog loop below). Both existing and fresh
---- players are isolated until the full authenticated Ready witness; a player with no ped yet stays
---- on the generous spawn-timeout fallback bound until
---- markSpawnedIfMoved (below) confirms a real sign of life.
 local function newTransportWatchState(src)
     local connectionEpoch = WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
     local now = GetGameTimer()
@@ -9069,13 +7631,8 @@ local function newTransportWatchState(src)
         bootstrapStartedAt = now,
         bootstrapHitchGraceUsedMs = 0,
         bootstrapStageLogs = {},
-        -- The initial placement above already includes a server-side readback. Start periodic
-        -- verification two seconds later, so the third scheduled verification rotates at 6s.
         bootstrapIsolationReassertAt = now + WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_REASSERT_MS,
         bootstrapIsolationChecks = 0,
-        -- An already-verified player is moved here as soon as an established heartbeat first
-        -- crosses its stale threshold. This contains the connection while the second confirmation
-        -- pass distinguishes a real sustained loss from one ordinary hitch; it is not a ban signal.
         heartbeatIsolation = nil,
     }
 
@@ -9084,15 +7641,9 @@ local function newTransportWatchState(src)
         state.spawned = true
         state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
         state.heartbeatDeadline = now + HEARTBEAT_FIRST_MISS_GRACE_MS
-        -- A resource restart must not create an unprotected window for players whose ped already
-        -- exists. Preserve their current bucket and contain them until the full ready witness
-        -- (heartbeat + live_state + protection pulses) is confirmed.
         state.spawnIsolation = placePlayerInSoloSession(src, SPAWN_SOLO_BUCKET_BASE, 'bootstrap', 100)
     else
         state.spawnIsolation = placePlayerInSoloSession(src, SPAWN_SOLO_BUCKET_BASE, 'bootstrap', 100)
-        -- Not spawned yet: only a fallback bound so nothing is ever unbounded even if
-        -- markSpawnedIfMoved never runs for some reason - it re-anchors this to the real, shorter
-        -- window the moment it confirms (or times out waiting for) a sign of life.
         state.initDeadline = now + TRANSPORT_SPAWN_TIMEOUT_MS + TRANSPORT_INIT_TIMEOUT_MS
         state.heartbeatDeadline = now + TRANSPORT_SPAWN_TIMEOUT_MS + HEARTBEAT_FIRST_MISS_GRACE_MS
     end
@@ -9123,10 +7674,6 @@ local function newTransportWatchState(src)
     return state
 end
 
--- This runs synchronously while the resource chunk is still loading, before the boot/auth thread
--- can reach its first network await. On `restart Wails`, playerJoining does not fire for existing
--- players; pre-seeding their watch state here closes the otherwise ~24s normal-bucket window while
--- connect()/ban-list initialization is in flight.
 for _, playerId in ipairs(GetPlayers()) do
     local src = tonumber(playerId)
     if src and GetPlayerName(src) ~= nil and not transportWatch[src] then
@@ -9160,12 +7707,6 @@ local function headingDelta(a, b)
     return diff
 end
 
---- Called every watchdog tick for a not-yet-spawned player. Flips state.spawned to true either
---- when their ped has visibly moved or turned since the first tick we could read it (a real sign
---- the client is alive and interactive, not just mid-loading-screen), or unconditionally once
---- TRANSPORT_SPAWN_TIMEOUT_MS has elapsed (never wait forever - an AFK-at-spawn player must still
---- eventually be watched). Either way, this is the point where the real handshake/heartbeat clocks
---- start and the player leaves the pre-spawn solo bucket.
 local function markSpawnedIfMoved(src, state, now)
     if state.spawned then return end
     local spawnReason = nil
@@ -9193,7 +7734,7 @@ local function markSpawnedIfMoved(src, state, now)
             end
         end
     else
-        state.spawned = true -- hard fallback: never wait for a sign of life forever
+        state.spawned = true
         spawnReason = 'deadline'
     end
 
@@ -9210,18 +7751,8 @@ local function markSpawnedIfMoved(src, state, now)
         'source=' .. tostring(spawnReason or 'existing-ped')
     )
 
-    -- Isolation is deliberately NOT released here. Ped movement only proves the transport/game-loop
-    -- side is alive - it says nothing about whether this player's Lua heartbeat thread has actually
-    -- managed to reach the server yet (separate key, separate crypto, can legitimately lag a few
-    -- seconds behind). Release happens in the heartbeat event handler on the first accepted
-    -- heartbeat, or via the heartbeatDeadline kick below if one never arrives - both own
-    -- state.spawnIsolation from here on, this function no longer touches it after this point.
 end
 
--- The bootstrap claim is created once in newTransportWatchState/sendClientInit. Reasserting with
--- placePlayerInSoloSession() would allocate another claim on every interval and leave the player
--- stranded after the single Ready release. Instead, verify the chosen bucket and repair only a
--- genuine escape while the server still lacks the MAC-confirmed Ready witness.
 WailsSessionSecurityPrivate.reassertBootstrapIsolation = function(src, state, now)
     local liveness = crossChannelLiveness[src]
     if state.banning or (liveness and liveness.clientReadyConfirmed) then return true end
@@ -9251,26 +7782,11 @@ WailsSessionSecurityPrivate.reassertBootstrapIsolation = function(src, state, no
         return false
     end
 
-    -- Every third periodic readback moves the still-unverified player into a fresh exclusive
-    -- bootstrap bucket. Keep the existing claim: replacing it would leave earlier claims behind
-    -- and prevent the one Ready release from restoring the player.
     state.bootstrapIsolationChecks = (tonumber(state.bootstrapIsolationChecks) or 0) + 1
     if state.bootstrapIsolationChecks % WailsSessionSecurityPrivate.BOOTSTRAP_ISOLATION_ROTATE_EVERY_CHECKS == 0 then
         local previousBucket = entry.bucket
         local rotatedBucket = nil
         local randomOffset = math.random(0, 65535)
-        -- Occupancy is collected once per rotation instead of being rescanned for every candidate.
-        -- The previous form walked every isolation state, and every reason inside each of them, for
-        -- each of up to 65536 candidates - so the work was the bucket space times the number of
-        -- isolated players. In the normal case the first candidate is free and that never showed;
-        -- the case it does show in is a mass join, which is precisely when many players sit in this
-        -- path at once, inside the 100ms watchdog loop, on a server that is already busy.
-        --
-        -- Deliberately built here from WailsSessionSecurityPrivate.isolations rather than kept as a
-        -- maintained side index: a second structure would have to be updated at every claim,
-        -- release and drop, and one missed update means two players silently sharing a bucket. This
-        -- reads the same source of truth and returns the same answer, just once instead of 65536
-        -- times.
         local occupiedBuckets = {}
         for otherSrc, otherState in pairs(WailsSessionSecurityPrivate.isolations) do
             if otherSrc ~= src and type(otherState) == 'table' and type(otherState.reasons) == 'table' then
@@ -9288,8 +7804,6 @@ WailsSessionSecurityPrivate.reassertBootstrapIsolation = function(src, state, no
                 break
             end
         end
-        -- Unchanged fail-closed path: no free bucket means no rotation, and the caller treats that
-        -- as a failed reassertion rather than letting two players share one.
         if not rotatedBucket then return false end
 
         entry.bucket = rotatedBucket
@@ -9310,14 +7824,6 @@ WailsSessionSecurityPrivate.reassertBootstrapIsolation = function(src, state, no
     return WailsSessionSecurityPrivate.applyIsolationTarget(src, isolationState, targetBucket)
 end
 
--- Same rewrite as the client's hexToBytes, and it matters more here: the server decodes a 320-key
--- batch PER PLAYER, at join and again on every refill, so a busy server pays this 10240-byte
--- per-byte loop once per slot. gsub with a table replacement turns each key into one C call.
---
--- Validation is equivalent, not merely similar - gsub's matches are non-overlapping and
--- left-to-right, so exactly #hex/2 two-character matches can only tile the string as the aligned
--- pairs the old loop stepped through. VM(NONE) for the same reason as the seven poly1305
--- functions below: no secret and no decision live in this code.
 local hexToBytesServer = (function()
     local hexPairToByte = {}
     local hexDigits = '0123456789abcdef0123456789ABCDEF'
@@ -9335,11 +7841,6 @@ local hexToBytesServer = (function()
     end
 end)()
 
--- ingress.js hands back a JSON array of HEX strings (session.heartbeatKeyBatch.map(k =>
--- k.toString('hex'))) - each must be decoded to its raw 32-byte key before use, same reasoning as
--- the single-key version this replaced: storing the hex text itself as "the key" was a real,
--- confirmed bug (2026-07-24) that made every heartbeat fail deterministically. Returns nil (not a
--- partial array) on any malformed entry - a batch that's half-decodable is not safely usable.
 local function decodeHeartbeatKeyBatchJson(batchJson)
     if type(batchJson) ~= 'string' then return nil end
     local ok, hexArray = pcall(json.decode, batchJson)
@@ -9463,10 +7964,6 @@ local function sendClientInit(src, rotateToken)
     transportState.transportSessionEpoch = transportSessionEpoch
 
     local heartbeatKeyBatchJson = ingress():wailsHeartbeatKeyBatch(src)
-    -- Every join runs this twice (playerJoining and the client's wails:requestInit) and ingress.js
-    -- hands back the identical batch JSON both times. Decoding is a pure function of that text, so
-    -- when it equals the text the current batch was last checked against, the decode result is
-    -- known; and with a batch already in place only its first key is read below.
     local currentBatch = heartbeatKeyBatches[src]
     local batchMemo = currentBatch and WailsSessionSecurityPrivate.heartbeatKeyBatchMemo[currentBatch]
     local decodedKeys
@@ -9476,21 +7973,8 @@ local function sendClientInit(src, rotateToken)
         decodedKeys = decodeHeartbeatKeyBatchJson(heartbeatKeyBatchJson)
     end
     if decodedKeys then
-        -- Only reset the replay counter/batch when the batch actually changed (compared by its
-        -- first key). wails:init legitimately fires more than once per connection for the SAME
-        -- batch: playerJoining AND the client's own wails:requestInit both fire on every normal
-        -- join, not just a resource restart (see wails:requestInit's own comment further below),
-        -- and wailsHeartbeatKeyBatch returns the same batch both times unless the session was
-        -- actually destroyed (rotateToken branch above). Resetting on every fire raced against the
-        -- already-running heartbeat thread: a heartbeat accepted between the two same-batch
-        -- wails:init sends got rejected as "replay" the moment the second reset landed after it,
-        -- since the client also restarts its own counter at 0. The server-driven refill below is
-        -- append-only and never resets this batch mid-session.
         local existing = heartbeatKeyBatches[src]
         if existing and existing.fingerprint ~= decodedKeys[1] then
-            -- A key domain may never change underneath an already-issued session token. Carrying
-            -- Ready/pulse/report state across that boundary creates a mixed cryptographic session;
-            -- reconnect is the only atomic reset across Lua and the Node transport runtime.
             heartbeatContainment.isolate(src)
             local state = transportWatch[src]
             if state then state.banning = true end
@@ -9514,13 +7998,6 @@ local function sendClientInit(src, rotateToken)
                 firstKey = { decodedKeys[1] },
             }
         end
-        -- heartbeatLastSeenAt is deliberately NOT seeded here. It must only ever be set by a real
-        -- accepted heartbeat (see the event handler below) - seeding it at connect time was exactly
-        -- the bug that caused false bans on join: sendClientInit fires long before a client on a
-        -- content-heavy server has necessarily finished streaming in, and the periodic miss-check
-        -- had no way to tell "hasn't sent one yet" apart from "stopped sending". The player instead
-        -- stays isolated (transportWatch[src].spawnIsolation/heartbeatDeadline, see
-        -- newTransportWatchState/markSpawnedIfMoved above) until their first real heartbeat lands.
     else
         heartbeatKeyBatches[src] = nil
         heartbeatCounters[src] = nil
@@ -9548,12 +8025,7 @@ local function sendClientInit(src, rotateToken)
             and Wails.NativeWatch.active ~= nil
             and Wails.NativeWatch.active[src] == true,
         WailsSessionSecurityPrivate.legacyDetectionPolicy,
-        -- One switch for the whole resource, not just the server half. DEV used to stop at the
-        -- server boundary, so the client kept its own hardcoded debug constants that could only be
-        -- changed by editing and rebuilding - and whose output went to the player's F8 console
-        -- rather than anywhere the operator could see it.
         DEV,
-        -- Routing secret (and, in private routing, the real event seed): see routingEnvelope.
         WailsSessionSecurityPrivate.routingEnvelope(src)
     )
     SetTimeout(0, function()
@@ -9588,12 +8060,6 @@ AddEventHandler('onResourceStop', WailsSessionSecurityPrivate.scheduleResourceCa
 AddEventHandler('onResourceStart', WailsSessionSecurityPrivate.noteResourceLifecycleChange)
 AddEventHandler('onResourceStop', WailsSessionSecurityPrivate.noteResourceLifecycleChange)
 
--- Builds the Adaptive Card shown via deferrals.presentCard for a rejected reconnect attempt.
--- Deliberately mirrors the same "category only" rule as the plain-text fallback below: no ban.id
--- would even be readable here since bannedIdentifiers never carries the full reason, only the
--- detectionType category, banId and appealDiscordUrl (see refreshBanList/reportAndBanPlayer). No
--- evidence screenshot: Ban.evidenceUrl is a Panel route gated behind an authenticated dashboard
--- session (see routes/evidence.ts), so an anonymous FiveM client can never load it as an image.
 local function buildBanCardPayload(category, ban, evidenceImageBase64)
     local body = {
         {
@@ -9736,14 +8202,6 @@ function Wails.SyncPlayerIdentifiers(src, includeClientFingerprints)
     end)
 end
 
--- Ban enforcement at the door: reject a connecting player whose any identifier is in the cached
--- ban set, so a banned player can't simply rejoin. Uses the FiveM deferral flow (defer → Wait(0)
--- → presentCard (best-effort rich UI) → done). The cache is primed at boot and refreshed
--- periodically. Admission stays fail-closed until that first authenticated snapshot and any
--- durable offline queue reconciliation have both completed. presentCard never replaces
--- deferrals.done: it's a rich overlay shown alongside the
--- deferral, but the connection is only actually finalized/rejected once done() runs with the
--- fallbackText, which is also what a client that can't render Adaptive Cards falls back to.
 WailsSessionSecurityPrivate.validateAdmissionIdentifiers = function(identifiers)
     if type(identifiers) ~= 'table' or #identifiers < 1
         or #identifiers > WailsSessionSecurityPrivate.MAX_PLAYER_IDENTIFIERS
@@ -9815,10 +8273,6 @@ function WailsSessionSecurityPrivate.connectionUsesVpn(src, deferrals)
     return Citizen.Await(result) == true
 end
 
--- Discord snowflakes encode their creation timestamp in the high bits (pure arithmetic, no API
--- call). A weak signal alone -- kept as a soft, tunable threshold rather than anything stronger.
--- No-op (false) with no discord: identifier, a malformed value, or anything that doesn't parse as
--- a real Lua integer (fails closed to "don't block" on doubt, never the other direction).
 function WailsSessionSecurityPrivate.discordAccountTooNew(src, thresholdMs)
     local raw = GetPlayerIdentifierByType(src, 'discord')
     if type(raw) ~= 'string' or raw == '' then return false end
@@ -9826,16 +8280,11 @@ function WailsSessionSecurityPrivate.discordAccountTooNew(src, thresholdMs)
     if not idStr then return false end
     local id = tonumber(idStr)
     if type(id) ~= 'number' or math.type(id) ~= 'integer' then return false end
-    local DISCORD_EPOCH_MS = 1420070400000 -- 2015-01-01T00:00:00.000Z
+    local DISCORD_EPOCH_MS = 1420070400000
     local createdAtMs = (id >> 22) + DISCORD_EPOCH_MS
     return (os.time() * 1000 - createdAtMs) < thresholdMs
 end
 
--- Steam's GetPlayerBans needs a registered API key, unlike AntiVPN's keyless ipinfo.app lookup --
--- that key lives in ingress-api's environment, never in the distributed resource, so this round-
--- trips through the same authenticated ingress session as getBans/heartbeat/etc. Fails closed to
--- "not banned" on any missing identifier, malformed value, timeout, or ingress error -- a down
--- Steam API must never become a server-wide connection outage.
 function WailsSessionSecurityPrivate.hasActiveSteamBan(src)
     local raw = GetPlayerIdentifierByType(src, 'steam')
     if type(raw) ~= 'string' or raw == '' then return false end
@@ -9874,9 +8323,6 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
         return
     end
 
-    -- Anti-Loop-Heartbeat: same exemption boundary as heartbeat/liveness itself (never
-    -- bypass-exemptible, see hasGameplayBypass's deny list) - a reconnect-loop is exactly the
-    -- class of thing the bypass groups explicitly do not cover.
     if WailsSessionSecurityPrivate.admissionCoolingDown(GetPlayerIdentifierByType(src, 'license')) then
         deferrals.done('[WailsAC] Too many failed connection attempts. Please wait a few minutes and try again.')
         return
@@ -9903,7 +8349,7 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
             return
         end
         if Wails.RuntimeSettings.AntiNewDiscordAccount == true
-            and WailsSessionSecurityPrivate.discordAccountTooNew(src, 86400000) -- 24h
+            and WailsSessionSecurityPrivate.discordAccountTooNew(src, 86400000)
         then
             WailsSessionSecurityPrivate.connectionPolicyReject(deferrals, src, name, 'Your Discord account is too new to join this server.')
             return
@@ -9933,10 +8379,6 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
 
     for _, identifier in ipairs(securityIdentifiers) do
         local id = identifier.value
-        -- bannedIdentifiers stores { category, banId, appealDiscordUrl }, never the full ban
-        -- reason - see refreshBanList/reportAndBanPlayer. The banned player themselves is exactly
-        -- who a cheat developer would read this screen as, so it deliberately never shows
-        -- detection detail.
         local ban = bannedIdentifiers[id]
         if ban then
             local category = type(ban) == 'table' and ban.category or ban
@@ -9944,14 +8386,8 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
                 and Wails.RuntimeSettings.BanMessage or 'You have been banned from this server.'
             local fallbackText = ('[WailsAC] %s\nReason: %s'):format(configuredMessage, tostring(category))
 
-            -- Enrich legacy bans that were created before Cfx hardware tokens/all identifier types
-            -- were persisted. The roster payload is captured before deferrals.done disconnects the
-            -- player; ingress attaches the complete current set to this already-active ban.
             Wails.SyncPlayerIdentifiers(src, false)
 
-            -- Best-effort: a failed/slow/missing evidence fetch must never delay or block the
-            -- rejection itself (callIngress already fails closed to {ok=false} on timeout; pcall
-            -- guards against ingress() erroring before the resource has finished booting).
             local evidenceImage = nil
             if type(ban) == 'table' and ban.banId then
                 local evidenceOk, evidenceResult = pcall(function()
@@ -9981,28 +8417,9 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
         end
     end
 
-    deferrals.done() -- no matching ban → allow the connection
+    deferrals.done()
 end)
 
--- Fail-closed, not fail-silent: playerConnecting can approve a player while the gate is open, and
--- the gate can then close (lockProtectionGate) before playerJoining fires for that SAME player —
--- without this DropPlayer, that player would end up fully connected with sessionTokens[src] never
--- set, permanently unable to send a valid detection/tamper report (every report handler requires a
--- matching token) and with no automatic recovery (wails:requestInit is only client-fired once at
--- boot, never retried). Reviewed 2026-07-17.
--- rotateToken=false (changed 2026-07-24, confirmed live false ban on join): this used to
--- unconditionally rotate. GetPlayers() includes a connecting player before playerJoining fires for
--- them, so the watchdog loop's own proactive re-init below (TRANSPORT_LOOP_INTERVAL_MS=100ms,
--- "not sessionTokens[src] then sendClientInit(src, true)") can win the race and initialize the
--- player first. An unconditional rotate here then destroyed that just-created session and issued a
--- SECOND, different heartbeat key moments later - while the client's heartbeat thread, already
--- running off the FIRST key, had an in-flight heartbeat encrypted with it. That heartbeat then hit
--- the server after heartbeatKeyBatches[src] had already moved to the second batch: decrypting a
--- ciphertext with the wrong key doesn't fail, it just produces garbage that fails the
--- "^(%d+):([01])$" pattern match, which read as "replay or out-of-order counter" and banned a player who had just joined
--- normally. sendClientInit(src, false) already rotates correctly for a genuinely fresh connection
--- (sessionTokens[src] is nil, so "not token" still takes the rotate branch) - passing false only
--- makes this call idempotent when something else (the watchdog) already initialized this src first.
 AddEventHandler('playerJoining', function()
     local src = source
     local connectedName = GetPlayerName(src) or ('player:' .. tostring(src))
@@ -10011,8 +8428,6 @@ AddEventHandler('playerJoining', function()
         WailsSessionSecurityPrivate.connectedAdmissionLicenses[playerLicense] = src
     end
     WailsSessionSecurityPrivate.connectedAdmissionNames[src] = connectedName
-    -- playerConnecting exposes a temporary connection handle (commonly 65536), not the final
-    -- NetID. playerJoining is the first lifecycle event whose source is the real server ID.
     if Wails.RuntimeSettings.LogConnectionsToConsole == true
         and Wails.RuntimeSettings.LogOnConnect == true
     then
@@ -10021,8 +8436,6 @@ AddEventHandler('playerJoining', function()
     if WailsSessionSecurityPrivate.isProtectionReadyForAdmission(true) then
         sendClientInit(src, false)
 
-        -- Persist every server-provided identifier immediately. The authenticated NUI/KVP
-        -- fingerprints arrive shortly afterwards over live_state and trigger one second sync.
         Wails.SyncPlayerIdentifiers(src, false)
     else
         WailsSessionSecurityPrivate.emitSupportNotice(
@@ -10033,11 +8446,6 @@ AddEventHandler('playerJoining', function()
     end
 end)
 
--- Client resource restarts do not cause playerJoining to fire again. Allow the client
--- to request initialization for its own authoritative source so report channels recover
--- immediately without requiring a reconnect. Same fail-closed reasoning as playerJoining above:
--- an already-connected player must never be left silently tokenless just because the gate happened
--- to be closed at the moment they asked.
 RegisterNetEvent('wails:requestInit')
 AddEventHandler('wails:requestInit', function(bootGeneration, browserGeneration)
     local src = source
@@ -10064,10 +8472,6 @@ AddEventHandler('wails:requestInit', function(bootGeneration, browserGeneration)
                 and previousBrowser ~= nil
                 and previousBrowser ~= browserGeneration)
         then
-            -- A client-controlled generation change must never authorize an in-place token/key
-            -- rotation. Two such requests could previously reset report witnesses, counters and
-            -- readiness, then return to the original generation before the fallback ban arrived.
-            -- Resource/NUI restarts now cross the trust boundary through a clean reconnect.
             local state = transportWatch[src]
             if state then state.banning = true end
             DropPlayer(src, '[WailsAC]\nClient protection generation changed.\nPlease reconnect.')
@@ -10077,8 +8481,6 @@ AddEventHandler('wails:requestInit', function(bootGeneration, browserGeneration)
         if browserGeneration ~= nil then
             WailsSessionSecurityPrivate.clientBrowserGenerations[src] = browserGeneration
         end
-        -- The first proven browser capability is a non-rotating bind. Duplicate requests from the
-        -- same loaded Lua+NUI generations remain idempotent; later changes require reconnect.
         sendClientInit(src, false)
     else
         local state = transportWatch[src]
@@ -10113,11 +8515,6 @@ AddEventHandler('playerDropped', function()
     local pendingCapture = pendingEvidenceCaptures[src]
     local disconnectedEvidence = nil
 
-    -- The basis ban and reconnect cache were committed before the capture began. If the player
-    -- leaves during the solo-session capture window, atomically close every complete WebM
-    -- chunk that already reached the FXServer spool before the transport session tears it down.
-    -- Missing future client frames are impossible to recover, but the authenticated prefix remains
-    -- useful evidence and follows the same durable background upload path as a complete clip.
     if pendingCapture
         and type(pendingCapture.captureId) == 'string'
         and pendingCapture.phase ~= 'awaiting_begin'
@@ -10155,8 +8552,6 @@ AddEventHandler('playerDropped', function()
         end
     end
 
-    -- Clear every Lua-side source binding first. Cleanup must remain complete and idempotent even
-    -- when the JS runtime/export is already faulted during disconnect.
     sessionTokens[src] = nil
     WailsSessionSecurityPrivate.previousTokens[src] = nil
     WailsSessionSecurityPrivate.clientBootGenerations[src] = nil
@@ -10238,7 +8633,6 @@ AddEventHandler('playerDropped', function()
         end
     end
 
-    -- Best-effort JS teardown is deliberately last and must never veto Lua cleanup.
     local destroyOk, destroyError = pcall(function()
         ingress():wailsTransportDestroySession(src)
     end)
@@ -10247,24 +8641,12 @@ AddEventHandler('playerDropped', function()
     end
 end)
 
--- ---------------------------------------------------------------------------
--- Detection reports from clients / bans
--- ---------------------------------------------------------------------------
-
--- Victim restore. When a player is banned, everyone that player hurt in the last minute is put back:
--- revived if dead, healed to the health they had before, and returned to where they stood if a hit
--- threw them away. Victims are the players they hit (damage events, weapon kills, attached objects)
--- and every player near a place they used a cheat vehicle. Only a player who was actually hurt is
--- touched: dead, lost health or ragdolled after the incident. A bystander who just walked on is
--- left alone. Runs a moment after the ban and once more later, because a thrown car can still land
--- after the ban and a framework revive takes a moment.
 WailsSessionSecurityPrivate.victimRestore = {
     historyMs = 20000, historyLimit = 90, incidentMs = 60000, incidentLimit = 32, deadVictimSeconds = 300,
     nearRadius = 60.0, displacedMeters = 3.0, healthSlack = 5, baselineLeadMs = 500,
     passesMs = { 1500, 5000 }, grantMs = 5000,
 }
 
--- Sampled from the 250ms lane for every player.
 function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now)
     local cfg = WailsSessionSecurityPrivate.victimRestore
     local healthOk, health = pcall(GetEntityHealth, ped)
@@ -10279,17 +8661,13 @@ function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now)
         history = { epoch = epoch, samples = {}, first = 1, last = 0 }
         WailsSessionSecurityPrivate.victimHistory[src] = history
     end
-    -- Oldest at samples[first], newest at samples[last]. Dropping the oldest only advances first:
-    -- table.remove(samples, 1) shifted up to historyLimit entries for every player four times a second.
     local samples = history.samples
     history.last = history.last + 1
     samples[history.last] = {
         at = now, pos = pos, health = health, ped = ped,
         onFoot = vehicleOk and vehicle == 0,
         ragdoll = ragdollOk and (ragdoll == true or ragdoll == 1),
-        -- Carry, cuff, drag and tackle scripts attach one ped to the other (AntiPedClipping).
         attached = not parentOk or parent ~= 0,
-        -- Who it hangs on, when that read worked (AntiAttachToPlayer, ped half).
         parent = parentOk and type(parent) == 'number' and parent ~= 0 and parent or nil,
     }
     while history.last - history.first + 1 > cfg.historyLimit
@@ -10298,7 +8676,6 @@ function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now)
         samples[history.first] = nil
         history.first = history.first + 1
     end
-    -- Rebase now and then so the indices stay small; one move per 256 samples.
     if history.first > 256 then
         local count = history.last - history.first + 1
         table.move(samples, history.first, history.last, 1)
@@ -10307,7 +8684,6 @@ function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now)
     end
 end
 
--- The sample nearest in time to at, by binary search: samples are in time order.
 function WailsSessionSecurityPrivate.victimSampleNearest(history, at)
     local low, high = history.first, history.last
     if high < low then return nil, math.huge end
@@ -10328,8 +8704,6 @@ function WailsSessionSecurityPrivate.victimSampleNearest(history, at)
     return best, gap
 end
 
--- at defaults to now; a lane that judges an incident after the fact passes when it happened, so
--- the victim's baseline is taken from before it.
 function WailsSessionSecurityPrivate.recordCheatIncident(attacker, position, victim, at)
     attacker = tonumber(attacker)
     if not attacker then return end
@@ -10358,8 +8732,6 @@ function WailsSessionSecurityPrivate.fireFrameworkRevive(target)
     return true
 end
 
--- One victim, one pass. incidentAt is the first time the attacker reached this victim; named means
--- the attacker hit this player directly rather than only near them.
 function WailsSessionSecurityPrivate.restoreVictim(victim, incidentAt, attacker, named)
     local P = WailsSessionSecurityPrivate
     local cfg = P.victimRestore
@@ -10375,8 +8747,6 @@ function WailsSessionSecurityPrivate.restoreVictim(victim, incidentAt, attacker,
             ragdolled = true
         end
     end
-    -- A kill older than the history: nothing to measure against, but a player the attacker hit
-    -- directly and who is dead now is revived, as before this history existed.
     if not baseline then
         local healthOk, health = pcall(GetEntityHealth, GetPlayerPed(victim))
         if named and healthOk and type(health) == 'number' and health <= 100 and P.fireFrameworkRevive(victim) then
@@ -10385,7 +8755,6 @@ function WailsSessionSecurityPrivate.restoreVictim(victim, incidentAt, attacker,
         end
         return
     end
-    -- Dead before the attacker ever reached them: nothing of theirs to give back.
     if baseline.health <= 100 then return end
     local ped = GetPlayerPed(victim)
     if not ped or ped == 0 or ped ~= baseline.ped then return end
@@ -10400,7 +8769,6 @@ function WailsSessionSecurityPrivate.restoreVictim(victim, incidentAt, attacker,
     local done = {}
     if dead then
         if P.fireFrameworkRevive(victim) then
-            -- Our own revive, so AntiSelfRevive must not read it as a menu one.
             P.reviveWitnesses[victim] = { at = GetGameTimer(), connectionEpoch = P.connectionEpochs[victim] }
             done[#done + 1] = 'revived'
         end
@@ -10421,9 +8789,6 @@ function WailsSessionSecurityPrivate.restoreVictim(victim, incidentAt, attacker,
     end
 end
 
--- Who the attacker reached, and when first: named victims, and every player whose own history puts
--- them within nearRadius of an incident place at that moment (not where they are now: a thrown
--- car can carry them far off).
 function WailsSessionSecurityPrivate.collectCheatVictims(attacker, incidentList, deadList, now)
     local P = WailsSessionSecurityPrivate
     local cfg = P.victimRestore
@@ -10433,7 +8798,6 @@ function WailsSessionSecurityPrivate.collectCheatVictims(attacker, incidentList,
             incidents[#incidents + 1] = incident
         end
     end
-    -- Weapon kills are recorded in os.time seconds (see weaponDamageEvent).
     local wallNow = os.time()
     for _, entry in ipairs(deadList) do
         if type(entry) == 'table' and type(entry.target) == 'number' and type(entry.at) == 'number'
@@ -10464,9 +8828,6 @@ function WailsSessionSecurityPrivate.collectCheatVictims(attacker, incidentList,
     return firstAt, named
 end
 
--- Called when the ban pipeline accepts a player. The incident lists are held by reference and read
--- at each pass: a black hole records one incident per car in the scan that bans, most of them after
--- the ban call, and the thrown cars keep landing for a moment.
 function WailsSessionSecurityPrivate.reviveRecentVictims(attacker)
     local P = WailsSessionSecurityPrivate
     local incidentList = P.cheatIncidents[attacker]
@@ -10492,12 +8853,6 @@ function WailsSessionSecurityPrivate.reviveRecentVictims(attacker)
     end
 end
 
--- Evidence is best-effort and never delays a ban indefinitely. The client keeps the rolling video
--- locally; only this server-initiated request allows it to upload a clip for the player who is
--- about to be banned. ingress.js first finalizes the clip into its restart-stable local spool;
--- reaching the external ingress and producing the final URL is a separate reconnect-safe step.
--- One line per capture with every phase boundary, so a slow ban can be attributed instead of
--- estimated. Dev channel only: this is diagnostics, not operator information.
 function WailsSessionSecurityPrivate.logEvidenceTiming(capture)
     if not DEV or type(capture) ~= 'table' or type(capture.requestedAt) ~= 'number' then return end
     local function since(from, to)
@@ -10520,9 +8875,6 @@ end
 
 local function requestBanEvidence(src, banRecord, captureId)
     if GetPlayerName(src) == nil or not gameplayProofEnabled then return nil end
-    -- A stronger operation can supersede an evidence-waiting ban for the same source. Never
-    -- overwrite the first capture's promise/window: its late timeout/finalize continuation would
-    -- otherwise clear or resolve the replacement capture.
     if pendingEvidenceCaptures[src] ~= nil then
         logDev('skipping overlapping evidence capture for ' .. tostring(src))
         return nil
@@ -10545,8 +8897,6 @@ local function requestBanEvidence(src, banRecord, captureId)
     local capture = {
         captureId = captureId,
         promise = promise.new(),
-        -- Phase clocks. The ban pipeline blocks on this capture, so its phases ARE the player's
-        -- kick latency; without them the only way to explain a slow ban is guesswork.
         requestedAt = GetGameTimer(),
         beganAt = nil,
         firstChunkAt = nil,
@@ -10578,16 +8928,6 @@ local function requestBanEvidence(src, banRecord, captureId)
         return nil
     end
 
-    -- Must stay comfortably longer than the finalize phase's own 15000ms ingress timeout (see
-    -- handleSecureEvidenceUpload's 'finalize' branch) plus room for begin+all chunks to land first —
-    -- otherwise this fires before a legitimately-slow-but-successful capture finishes, and
-    -- `pendingEvidenceCaptures[src]` gets cleared out from under EVERY later phase of that
-    -- capture (begin/chunk/finalize all key off this same entry), silently black-holing the
-    -- rest of the upload. Reviewed 2026-07-17: 12000ms was shorter than the 15000ms finalize
-    -- timeout it was supposed to bound.
-    -- Worst-case allowed capture: 5s recording + 256 serial 16KiB latent chunks with a durable ACK
-    -- after each transfer + a 15s finalize await. Keep enough scheduler/network margin so one that
-    -- satisfies every individual limit is not discarded by this outer deadline.
     SetTimeout(75000, function()
         local stillPending = pendingEvidenceCaptures[src] == capture
         pcall(function()
@@ -10603,20 +8943,10 @@ local function requestBanEvidence(src, banRecord, captureId)
     return awaited
 end
 
---- Shared by every path that ends in a ban: resolves the player's identifiers, reports the ban
---- to ingress-api, and drops them on success. `src` is always the real triggering player's
---- server ID (FXServer sets this from the actual network connection — a client cannot spoof it
---- to point at someone else), so this is safe to call without any additional verification.
---- placePlayerInSoloSession/restorePlayerFromSoloSession/BAN_SOLO_BUCKET_BASE live earlier in this
---- file (shared with the pre-spawn isolation guard - see their declaration for why).
 local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onDurable)
     src = tonumber(src)
     if not src or GetPlayerName(src) == nil then return end
-    reason = sanitizeReason(reason) -- single choke point: every ban path is length/UTF-8 clamped here
-    -- Gameplay detections start only once the player is admitted (released from the spawn solo
-    -- bucket, which with the Auto Clientloader also waits for every managed resource). Until then
-    -- the player cannot affect anyone else. Self-protection, manual bans and authorized bans from
-    -- other server resources (BanPlayer export) are never deferred.
+    reason = sanitizeReason(reason)
     if WailsSessionSecurityPrivate.nonExemptibleDetections[detectionType] ~= true
         and detectionType ~= 'ExternalResource'
         and WailsSessionSecurityPrivate.admittedAt[src] == nil
@@ -10627,13 +8957,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     if detectionType == 'AntiVehicleModifications' then
         pcall(WailsSessionSecurityPrivate.sanitizeDetectedVehicle, src)
     end
-    -- Tamper enforcement (owner decision 2026-10-01). A confirmed AntiCheatTamper finding is banned
-    -- and dropped below; this additionally tells the client to quit itself if it is still running
-    -- five seconds later (client.lua tamper_enforce: QuitGame, then a frozen runtime). The server
-    -- stays the only side that decides - the client never arms this on its own findings. Sent
-    -- first, while the encrypted control session still exists: markTerminal() below closes it for
-    -- outbound frames. DevMode does not disarm it (owner decision 2026-10-01): self-protection has
-    -- no exemption.
     if detectionType == 'AntiCheatTamper' then
         pcall(sendSecureControl, src, 'tamper_enforce', {})
     end
@@ -10650,8 +8973,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         DropPlayer(src, dropMessage or (configuredBanMessage .. '\nReason: ' .. tostring(currentDetectionType)))
     end
 
-    -- Match WaveShield's enforcement contract: only an authenticated exact-true value persists a
-    -- ban. Disabled or unavailable policy switches detections to kick-only before durable state.
     if Wails.RuntimeSettings.EnableBans ~= true then
         logPlayerWarn(src, ('kick-only detection: type=%s reason=%s'):format(
             tostring(detectionType),
@@ -10665,9 +8986,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         return
     end
 
-    -- Dedupe normal repeats, but never let a slow evidence-enabled gameplay ban swallow a later,
-    -- stronger infrastructure-tamper signal. The stronger operation supersedes the old one and
-    -- drops immediately; every async continuation below is bound to this connection epoch.
     local existingOperation = banInProgress[src]
     local operationPriority = detectionType == 'AntiCheatTamper' and 3
         or (dropIfOffline == true and 2 or 1)
@@ -10675,9 +8993,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         if operationPriority > (existingOperation.priority or 1) then
             existingOperation.superseded = true
         else
-            -- Repeated encrypted/heartbeat delivery may carry a different report ID for the same
-            -- already-staged ban. It is safe to ACK only after that existing operation crossed the
-            -- durable boundary.
             if existingOperation.durable == true and type(onDurable) == 'function' then
                 local callbackOk, callbackError = pcall(
                     onDurable,
@@ -10733,19 +9048,11 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         return ('%dms'):format(((to or GetGameTimer()) - from) % 4294967296)
     end
     pushPlayerDevLog(src, 'warn', ('ban pipeline started: detectionType=%s'):format(tostring(detectionType)))
-    -- A ban can disconnect the client before its next live_state tick. Flush this final, already
-    -- attributed diagnostic immediately so the player investigation trail is not lost on drop.
     flushPlayerDevLogBuffer(playerLicense)
 
-    -- Establish containment before any evidence or ingress await. If the routing-bucket
-    -- postcondition cannot be proven, switch to immediate enforcement instead of leaving the
-    -- player active while an asynchronous ban pipeline continues.
     local banIsolation = placePlayerInSoloSession(src, BAN_SOLO_BUCKET_BASE, 'ban', 300)
     banIsolatedAt = GetGameTimer()
     WailsSessionSecurityPrivate.reviveRecentVictims(src)
-    -- Cosmetic only, never allowed to affect the ban itself: pcall-guarded and reads the
-    -- still-live trusted position at the exact isolation instant, before anything below can drop
-    -- or move the player.
     do
         local banPositionOk, banPositionState = pcall(Wails.GetTrustedPlayerState, src)
         if banPositionOk and banPositionState and banPositionState.position
@@ -10769,8 +9076,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         ruleVersion = WAILS_VERSION,
         expiresAtUnix = banExpiresAtUnix,
     }
-    -- This is the acceptance boundary: persist the basis ban before an ACK can make the client
-    -- discard its report, before optional evidence yields, and before any network request starts.
     local staged
     staged, banRecord = queueOfflineBan(banRecord)
     if not staged or not banRecord then
@@ -10801,9 +9106,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     end
 
     if not recordOwned then
-        -- Another live/reconnect worker already owns this exact durable record. It is safe to ACK
-        -- the report and enforce locally, but starting a second evidence/ban request would create
-        -- duplicate Panel rows or race the active capture.
         for _, id in ipairs(banIdentifierValues) do
             WailsSessionSecurityPrivate.cacheBannedIdentifier(
                 id,
@@ -10817,26 +9119,18 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         return
     end
 
-    -- The local cache becomes authoritative at the same durable boundary, not after the remote
-    -- round-trip. Reconnects therefore remain blocked throughout evidence capture and upload.
     for _, id in ipairs(banIdentifierValues) do
         WailsSessionSecurityPrivate.cacheBannedIdentifier(
             id,
             { category = banRecord.detectionType, banId = banRecord.banId }
         )
     end
-    -- Evidence is an update to an already-safe basis record. The capture id is committed first,
-    -- then the clip is fsynced into ingress.js's local resource spool. This path intentionally runs
-    -- even while the external ingress socket is offline; only the later remote replay needs it.
     if not enforcedImmediately
         and gameplayProofEnabled
         and banRecord.detectionType ~= 'AntiCheatTamper'
         and banRecord.evidenceUrl == nil
         and banRecord.evidenceCaptureId == nil
     then
-        -- One bounded retry covers a transient latent-event replay/rate fault without allowing a
-        -- player to postpone enforcement indefinitely. Every attempt gets its own CSPRNG capture
-        -- id and durable spool reference; a partial first clip is deleted before the next window.
         for attempt = 1, WailsSessionSecurityPrivate.maxEvidenceCaptureAttempts do
             local captureTimer = GetGameTimer() % 4294967296
             local captureIdOk, captureId = pcall(function()
@@ -10850,8 +9144,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
                 captureId = nil
                 logDev('failed to create a CSPRNG evidence capture id for ' .. tostring(src))
             end
-            -- Evidence is optional. The already-durable basis ban proceeds without opening a
-            -- client upload window if the local secure-id primitive is unavailable.
             if captureId == nil then break end
 
             banRecord.evidenceCaptureId = captureId
@@ -10913,12 +9205,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         return
     end
 
-    -- A normal gameplay ban becomes enforceable at the durable local boundary, not after the
-    -- evidence server has derived its screenshot or acknowledged the Panel row. At this point the
-    -- five-second recorder has stopped (or the disconnected prefix was preserved), the identifier
-    -- cache already blocks reconnects, and the A/B ban spool owns every remaining remote step.
-    -- Release ownership, start the ordinary replay worker and drop immediately; the worker uploads
-    -- evidence and creates the Panel ban without keeping the isolated player in-game for seconds.
     if not enforcedImmediately then
         log(('^1BANNED^7 %s ^8|^7 %s ^8|^7 BAN-ID: %s'):format(
             playerName,
@@ -10952,10 +9238,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         return
     end
 
-    -- Immediate enforcement must not wait for evidence or a solo bucket. Start the ban request on
-    -- the authenticated ingress socket first, then drop the player in the same tick. The request is
-    -- awaited from a separate thread because DropPlayer can stop the current player event before a
-    -- synchronous Citizen.Await() gets a chance to observe the Panel response.
     if enforcedImmediately then
         local encodeOk, payload = OFFLINE_STATE.encodeIngressBan(banRecord)
         if not encodeOk then
@@ -11030,9 +9312,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             else
                 local resultError = type(result) == 'table' and result.error or 'unknown error'
                 logDev('failed to report immediate ban to ingress-api: ' .. tostring(resultError))
-                -- Same reasoning as flushOneOfflineBan: a definitive rejection leaves the record queued and
-                -- its identifiers locally blocked forever, because no later snapshot can ever confirm a ban
-                -- the panel refused to create.
                 if OFFLINE_STATE.PERMANENT_UPLOAD_ERRORS[resultError] == true then
                     OFFLINE_STATE.abandonRejectedRecord(banRecord, resultError)
                 end
@@ -11050,9 +9329,6 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     end
 end
 
--- Disconnect detections run after FXServer has already removed the live player handle. Capture the
--- identity while connected and stage the result through the same durable queue used by live bans;
--- never invent a client-selected target or depend on a now-nil GetPlayerName(source).
 function WailsSessionSecurityPrivate.stageDisconnectedBan(snapshot, detectionType, reason)
     if type(snapshot) ~= 'table'
         or type(snapshot.playerLicense) ~= 'string' or #snapshot.playerLicense < 1
@@ -11110,18 +9386,6 @@ local function disconnectForTransportProtocolFault(src, state, reason)
     )
 end
 
--- ---------------------------------------------------------------------------
--- WebRTC heartbeat-liveness probe
---
--- The Panel browser is the real WebRTC peer; the FXServer cannot honestly pretend to be one.
--- When the heartbeat has missed twice, this asks connected, authorized dashboard sessions to race
--- for one short-lived probe stream. The successful browser sends the normal offer through the
--- existing downstream channel. The FiveM NUI only reports health after its own RTCPeerConnection
--- reaches `connected`, which means the DTLS/WebRTC path to that browser really exists.
---
--- This request uses its own ingress message type instead of webrtcClientEvent: clients may send
--- signaling events, but they must never be able to manufacture a Panel liveness-probe request.
--- ---------------------------------------------------------------------------
 local function makeHeartbeatWebrtcProbeId(src)
     return ('hb-%d-%d-%d'):format(src, os.time() * 1000, math.random(100000, 999999))
 end
@@ -11148,8 +9412,6 @@ local function startHeartbeatWebrtcProbe(src, heartbeatAt)
     }
     heartbeatWebrtcProbes[src] = probe
 
-    -- Never await this in the heartbeat watchdog itself. A temporarily unavailable Panel or
-    -- ingress must merely make the probe expire to a kick, never stall the watchdog.
     CreateThread(function()
         local payload = json.encode({
             playerId = src,
@@ -11175,9 +9437,6 @@ local function startHeartbeatWebrtcProbe(src, heartbeatAt)
     return probe
 end
 
--- Called only by the encrypted WebRTC-client-event carrier after its probeId/streamId have been
--- matched to a server-created probe. A forged status can only self-incriminate, but matching it
--- anyway prevents an unrelated normal multistream connection from affecting heartbeat policy.
 local function handleHeartbeatWebrtcProbeHealth(src, data)
     local probe = heartbeatWebrtcProbes[src]
     if not probe or type(data) ~= 'table' then return end
@@ -11195,8 +9454,6 @@ local function handleHeartbeatWebrtcProbeHealth(src, data)
     local now = os.time() * 1000
     if now > probe.deadlineAt then return end
 
-    -- Require the two browser-side connected observations in order and with time between them;
-    -- one duplicated NUI callback is not two independent liveness checks.
     if sequence == 1 and probe.healthChecks == 0 then
         probe.healthChecks = 1
         probe.firstHealthAt = now
@@ -11213,9 +9470,6 @@ local function handleHeartbeatWebrtcProbeHealth(src, data)
 
     probe.healthChecks = WailsSessionSecurityPrivate.webrtcHeartbeatProbeRequiredHealthChecks
     if heartbeatLastSeenAt[src] == probe.heartbeatAt and GetPlayerName(src) ~= nil then
-        -- A connected NUI/WebRTC peer proves that part of the client is alive, but it still does
-        -- not prove why the Lua heartbeat stalled. Chromium/NUI and Citizen Lua are independently
-        -- scheduled; treating this asymmetry as tamper caused real false positives on weak PCs.
         heartbeatWebrtcProbes[src] = nil
         heartbeatLastSeenAt[src] = nil
         heartbeatMissPending[src] = nil
@@ -11241,16 +9495,9 @@ local function handleSecureTransportReady(src)
         )
         logDev(('secure transport ready for %s'):format(GetPlayerName(src) or ('#' .. tostring(src))))
     end
-    -- Always send the current snapshot after the encrypted carrier is ready. A Panel save can race
-    -- the initial wails:init/transport bootstrap; a push attempted before state.ready would be
-    -- rejected by sendSecureControl, so this closes that startup window without rotating sessions.
     WailsSessionSecurityPrivate.pushDetectionConfig(src)
     WailsSessionSecurityPrivate.pushGameplayProof(src)
     pcall(WailsSessionSecurityPrivate.pushAntiEsp, src)
-    -- Session toast, cosmetic only. The player is necessarily still held in the spawn solo bucket
-    -- here — release happens on the first confirmed heartbeat further below — and the encrypted
-    -- carrier only just became usable, so this is the earliest point we can tell them why they are
-    -- briefly alone. A failed send means no toast, never a changed admission decision.
     if state.spawnIsolation then
         sendSecureControl(src, 'session_gate', {
             phase = Wails.RuntimeSettings.WailsConnectionLogs == false and 'hidden' or 'loading',
@@ -11259,33 +9506,8 @@ local function handleSecureTransportReady(src)
     end
 end
 
--- ----------------------------------------------------------------------------
--- Client liveness heartbeat (user-authored originally, redesigned 2026-07-24) - server side.
--- Counterpart to the client block near wails:init in client.lua; see its header comment for the
--- full history (real per-session key(s) instead of a hardcoded one, a real strictly-increasing
--- counter instead of tostring(a function reference), and the 2026-07-24 redesign from
--- ChaCha20-encrypting the counter to authenticating it directly with Poly1305). The counter has no
--- confidentiality requirement - only authenticity/freshness - so there is nothing for a cipher to
--- protect here; encrypting it was solving a problem this heartbeat never had. Poly1305 needs a
--- genuinely fresh, uniformly random 32-byte one-time key per message (reusing one is a known
--- break); rather than derive that from a long-term secret via a cipher/hash (which reintroduces
--- everything just removed), the server pre-generates real CSPRNG one-time keys in ingress.js and
--- both sides simply consume them by position - see the batch handling below and
--- decodeHeartbeatKeyBatchJson above.
--- ----------------------------------------------------------------------------
-
--- ----------------------------------------------------------------------------
--- Poly1305 authentication tag (RFC 8439) - server-side counterpart to client.lua's block of the
--- same name. See that file's header comment for why 13-bit limbs instead of the usual 26-bit
--- reference layout, and for the external validation this was checked against. No longer wrapped in
--- the RFC 8439 ChaCha20-Poly1305 AEAD's pad16/length framing (see heartbeatTag/heartbeatVerify
--- below) - that framing exists to bind Poly1305 to a specific AAD+ciphertext pairing, which this
--- heartbeat has no use for since it authenticates a single plaintext message directly, exactly
--- Bernstein's original one-time-authenticator usage.
--- ----------------------------------------------------------------------------
--- Keep ten 13-bit float limbs: Lua 5.4 supports wider integers, but the repository's Fengari
--- oracle does not. Every partial product and folded sum stays below 2^40, exactly representable
--- in both runtimes. Tests compare the resulting tags and block products with a BigInt RFC oracle.
+-- 13 bit float limbs on purpose, 26 bit int limbs cant be checked in fengari
+-- the poly functions are VM(NONE): no secrets in them, hot path. dont virtualize
 local POLY_LIMB_BITS = 13
 local POLY_LIMB_SIZE = 2 ^ POLY_LIMB_BITS
 local POLY_NUM_LIMBS = 10
@@ -11294,28 +9516,9 @@ local POLY_P_LIMBS = {
     POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1,
 }
 
--- Same measured decision as the client (see AGENTS.md): PRESET(FAST) keeps a block inside Luraph's
--- VM, so every partial product of this 130-bit limb arithmetic is a VM dispatch. Client-side that
--- was 2.236ms per heartbeat; here the same MAC runs once per heartbeat per player, so a full
--- server multiplies it by the slot count.
---
--- Safe under the same criterion: RFC 8439 is published and all of its security is in the one-time
--- key, which is data rather than code. Unlike the fingerprint above this cannot be cached - the
--- MAC covers a different plaintext for every player and counter.
--- Writes into a caller-owned limbs table and reads the block straight out of `data` between
--- `first` and `last`. Two allocations per 16-byte block are gone with it: the closure this used to
--- declare and call once per byte, and the substring poly1305Mac used to cut for every block.
---
--- The arithmetic is byte-identical to the closure form - the pad bit is the same
--- `push(1, 1)` written out, and the same trailing partial limb is flushed afterwards. This runs
--- once per player per heartbeat on the server, so a full slot list multiplies it.
 local polyBytesToLimbs = function(limbs, data, first, last, addPadBit) LPH_ATTRIBUTES(VM(NONE))
     local floor, byte = math.floor, string.byte
     local limbSize, limbBits, numLimbs = POLY_LIMB_SIZE, POLY_LIMB_BITS, POLY_NUM_LIMBS
-    -- A whole 16-byte block (every message block but the last, and r): the same ten limbs read
-    -- straight off four 32-bit words instead of a byte-at-a-time bit buffer. Float arithmetic like
-    -- the general path below (fengari's integers are 32-bit), and the same values: limb k holds
-    -- bits 13k..13k+12 and the pad is bit 128, the top limb's bit 11.
     if last - first == 15 then
         local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 =
             byte(data, first, last)
@@ -11386,8 +9589,6 @@ local polyLimbsToBytes16 = function(limbs) LPH_ATTRIBUTES(VM(NONE))
     )
 end
 
--- Same clamp, two C calls instead of thirty-four: one multi-return string.byte in, one
--- sixteen-argument string.char out. The masked positions and their masks are unchanged.
 local polyClampR = function(rBytes) LPH_ATTRIBUTES(VM(NONE))
     local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 =
         string.byte(rBytes, 1, 16)
@@ -11401,26 +9602,16 @@ local polyClampR = function(rBytes) LPH_ATTRIBUTES(VM(NONE))
     return string.char(b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16)
 end
 
--- `d` and `out` are supplied by the caller and reused for every block of one MAC rather than
--- allocated per block, and r arrives already unpacked into ten arguments so the multiply-accumulate
--- loop stops indexing it a hundred times per block. Per-call scratch, not shared upvalues: it
--- measured the same and leaves no cross-call state in a crypto primitive.
---
--- The reduction, the carry chain and the final fold are untouched.
 local polyBlock = function(h, blockLimbs, d, out,
                                              r1, r2, r3, r4, r5, r6, r7, r8, r9, r10) LPH_ATTRIBUTES(VM(NONE))
     local floor = math.floor
     local limbSize, numLimbs = POLY_LIMB_SIZE, POLY_NUM_LIMBS
-    -- h + block straight into locals. Nothing reads h after this: the caller hands it back as the
-    -- next block's output buffer, which gets all ten limbs written.
     local h1, h2, h3, h4, h5 = h[1] + blockLimbs[1], h[2] + blockLimbs[2], h[3] + blockLimbs[3],
         h[4] + blockLimbs[4], h[5] + blockLimbs[5]
     local h6, h7, h8, h9, h10 = h[6] + blockLimbs[6], h[7] + blockLimbs[7], h[8] + blockLimbs[8],
         h[9] + blockLimbs[9], h[10] + blockLimbs[10]
     local s2, s3, s4, s5 = r2 * 5, r3 * 5, r4 * 5, r5 * 5
     local s6, s7, s8, s9, s10 = r6 * 5, r7 * 5, r8 * 5, r9 * 5, r10 * 5
-    -- Fold terms above bit 129 as they are multiplied: 2^130 = 5 modulo p.
-    -- All sums stay below 2^40, exactly representable with the existing 13-bit float limbs.
     local d0 = h1*r1  + h2*s10 + h3*s9  + h4*s8  + h5*s7  + h6*s6  + h7*s5  + h8*s4  + h9*s3  + h10*s2
     local d1 = h1*r2  + h2*r1  + h3*s10 + h4*s9  + h5*s8  + h6*s7  + h7*s6  + h8*s5  + h9*s4  + h10*s3
     local d2 = h1*r3  + h2*r2  + h3*r1  + h4*s10 + h5*s9  + h6*s8  + h7*s7  + h8*s6  + h9*s5  + h10*s4
@@ -11432,8 +9623,6 @@ local polyBlock = function(h, blockLimbs, d, out,
     local d8 = h1*r9  + h2*r8  + h3*r7  + h4*r6  + h5*r5  + h6*r4  + h7*r3  + h8*r2  + h9*r1  + h10*s10
     local d9 = h1*r10 + h2*r9  + h3*r8  + h4*r7  + h5*r6  + h6*r5  + h7*r4  + h8*r3  + h9*r2  + h10*r1
 
-    -- The same carry chain, one limb after another, in locals instead of a scratch table (`d` is
-    -- kept in the signature and no longer used).
     local carry = 0
     local v = d0 + carry
     out[1] = v % limbSize; carry = floor(v / limbSize)
@@ -11482,9 +9671,6 @@ end
 
 local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(VM(NONE))
     local floor, byte, char = math.floor, string.byte, string.char
-    -- Scratch owned by this call and reused across every block below. Per-call rather than shared
-    -- upvalues on purpose: it measured the same either way, and a crypto primitive that keeps no
-    -- state between calls cannot be made to leak one call's intermediates into the next.
     local rLimbs, blockLimbs = {}, {}
     local scratchD, scratchOut = {}, {}
     polyBytesToLimbs(rLimbs, polyClampR(otk:sub(1, 16)), 1, 16, false)
@@ -11495,13 +9681,10 @@ local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(VM(NONE))
     local h = {}
     for i = 1, POLY_NUM_LIMBS do h[i] = 0 end
 
-    -- Blocks are addressed by offset instead of being cut out of msg, so a 450-byte heartbeat no
-    -- longer allocates twenty-nine substrings on its way through the accumulator.
     local pos, n = 1, #msg
     while pos <= n do
         local last = pos + math.min(16, n - pos + 1) - 1
         polyBytesToLimbs(blockLimbs, msg, pos, last, true)
-        -- The next block overwrites every limb in the previous accumulator's buffer.
         h, scratchOut = polyBlock(h, blockLimbs, scratchD, scratchOut,
             r1, r2, r3, r4, r5, r6, r7, r8, r9, r10), h
         pos = last + 1
@@ -11511,8 +9694,6 @@ local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(VM(NONE))
     h[POLY_NUM_LIMBS] = h[POLY_NUM_LIMBS] % 2048
 
     local hBytes = polyLimbsToBytes16(h)
-    -- Same little-endian add of s with the same carry chain, written out so the tail costs two C
-    -- calls instead of sixteen string.chars plus a concat.
     local h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16 =
         byte(hBytes, 1, 16)
     local s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16 =
@@ -11537,10 +9718,6 @@ local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(VM(NONE))
     return char(m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16)
 end
 
--- Position-indexed, not FIFO-consumed: any given counter value always maps to the same batch
--- slot regardless of what happened to messages before or after it, so one ordinary lost heartbeat
--- packet can never desync client and server the way consuming a shared queue in strict send order
--- would - see ingress.js's matching comment on wailsHeartbeatKeyBatch/wailsHeartbeatKeyRefill.
 local function heartbeatKeyForCounter(src, counter)
     local batch = heartbeatKeyBatches[src]
     if not batch then return nil end
@@ -11549,26 +9726,6 @@ local function heartbeatKeyForCounter(src, counter)
     return batch.keys[index]
 end
 
--- Client sends every 2s (see client.lua's HEARTBEAT_SEND_INTERVAL_MS - lowered from 5s on
--- 2026-07-24 now that a tick is a single cheap Poly1305 call, not two ChaCha20 blocks). The miss
--- threshold is a little over 2x that on purpose: a single boundary-hugging send (e.g. one
--- delivered 2050ms after the previous check, pure jitter) must not read as "missing" - the
--- original pasted version used a bare >(send interval) check against an equal check interval,
--- which is a real race against its own send cadence, not a deliberate feature. Both values are
--- scaled down proportionally with the faster send interval, so a stopped/hooked client is now
--- caught in ~4.8s instead of ~12s. The constants are declared with the cross-channel state above
--- so both liveness directions use this identical threshold.
---
--- 2026-10-02: the admitted client is back at a 5s cadence (owner call), so the threshold is back at
--- 12s, the same "a little over 2x" relation. Before admission the client still sends every 1s.
--- HEARTBEAT_SEND_INTERVAL_MS here deliberately stays at 2000: it is only the counter-budget divisor,
--- and a budget sized for 2s is always met by a client that sends less often.
-
--- Refill is server-driven, never requested through the encrypted NUI control route. The server
--- appends fresh CSPRNG keys only after an already-authenticated heartbeat reaches the low-water
--- mark, then sends the exact same JSON directly to the client via a reserved server->client event.
--- This keeps one-time heartbeat material out of ui.js, where decrypted control payloads are
--- intentionally visible to the browser by design.
 local function maybeRefillHeartbeatKeys(src, batch, counter)
     if not batch then return end
     local now = GetGameTimer()
@@ -11596,9 +9753,6 @@ local function maybeRefillHeartbeatKeys(src, batch, counter)
     local remaining = #batch.keys - index
     if remaining >= HEARTBEAT_KEY_REFILL_THRESHOLD then return end
 
-    -- A failed ingress call must not spin on every 2s heartbeat. This is a retry guard only; the
-    -- timer comparison treats a GetGameTimer wrap as immediately retryable instead of blocking
-    -- refills until the next full wrap.
     local attemptElapsed = batch.refillAttemptAt
         and WailsSessionSecurityPrivate.timerElapsed(now, batch.refillAttemptAt)
         or nil
@@ -11623,21 +9777,6 @@ local function maybeRefillHeartbeatKeys(src, batch, counter)
     for i = 1, #rawKeys do
         batch.keys[keyCount + i] = rawKeys[i]
     end
-    -- Drop the keys this session has already consumed. ingress.js says outright that "Lua owns the
-    -- live append/compaction state" and deliberately keeps no history of its own, and client.lua
-    -- has done its half since the beginning (it rebuilds the array once keyIndex reaches 256), but
-    -- the server side only ever appended. A batch therefore grew by 320 entries roughly every nine
-    -- minutes for the whole session: about 2200 dead 32-byte keys per player per hour that can
-    -- never be selected again, since heartbeatKeyForCounter only ever indexes forward of the last
-    -- accepted counter.
-    --
-    -- Safe because this runs after heartbeatCounters[src] was set to `counter`, and the replay gate
-    -- above rejects anything with counter <= lastCounter outright. Only counters strictly greater
-    -- than the one just accepted can ever be authenticated again, so the keys for `counter` and
-    -- everything before it are provably unreachable. Nothing at or ahead of the next usable counter
-    -- is touched - a delayed heartbeat still finds its slot, which is the whole reason this batch is
-    -- position-indexed rather than a queue - and startCounter moves by exactly the number dropped,
-    -- so every surviving key keeps the counter it was issued for.
     local consumed = counter - batch.startCounter
     if consumed >= 256 then
         local compacted = {}
@@ -11770,8 +9909,6 @@ WailsSessionSecurityPrivate.clearAdmissionFailures = function(license)
     end
 end
 
--- True (and blocking) while a cooldown from recordAdmissionFailure is still active. Clears itself
--- once the cooldown has actually elapsed, so a stale entry cannot linger and later be misread.
 WailsSessionSecurityPrivate.admissionCoolingDown = function(license)
     if type(license) ~= 'string' or license == '' then return false end
     local entry = WailsSessionSecurityPrivate.admissionFailureLog[license]
@@ -11800,9 +9937,6 @@ WailsSessionSecurityPrivate.disconnectClientSession = function(src, message)
     return false
 end
 
--- Permanent client bans require a concrete post-baseline mutation/action code. Everything else is
--- still fail-closed (isolation + reconnect), but runtime metadata, liveness, protocol drift and
--- unknown future codes can never fall through into the durable ban pipeline by default.
 WailsSessionSecurityPrivate.provenClientTamperContexts = {
     ['chunk-environment-upvalue'] = true,
     ['global-environment-metatable'] = true,
@@ -11862,9 +9996,6 @@ end
 WailsSessionSecurityPrivate.enforceAuthenticatedClientTamper = function(src, summary, carrier)
     local proven, evidence = WailsSessionSecurityPrivate.classifyClientTamperSummary(summary)
     if not proven then
-        -- Keep the player-facing reason generic, but always print the exact authenticated finding
-        -- for the server operator. DEV-only logging hid clean-runtime compatibility regressions and
-        -- forced every false-reconnect investigation to infer the finding from timing alone.
         logPlayerWarn(
             src,
             ('disconnecting %s after inconclusive client integrity finding via %s: %s'):format(
@@ -11879,12 +10010,6 @@ WailsSessionSecurityPrivate.enforceAuthenticatedClientTamper = function(src, sum
         )
     end
 
-    -- The ban reason carries ONE finding - the first server-classifiable one the client latched -
-    -- while the summary holds up to sixteen. When a single shared cause trips several checks at
-    -- once, the reason names whichever happened to be reached first and the rest are never written
-    -- down anywhere, which is how a fifteen-finding runtime incompatibility arrives looking like a
-    -- one-line accusation. The inconclusive path above already prints the whole summary; there is
-    -- no reason the path that actually bans someone should print less.
     logPlayerWarn(
         src,
         ('banning %s for client integrity finding via %s: %s (full authenticated summary: %s)'):format(
@@ -11954,10 +10079,6 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
 
     local reasonText = reason ~= '' and reason or 'no-reason'
     if detectionType == 'AntiCheatTamper' then
-        -- This witness authenticates delivery, not the semantic truth of an arbitrary reason chosen
-        -- through the public Wails.BanPlayer API. Runtime mutation uses the dedicated, allowlisted
-        -- heartbeat tamper field instead. Unknown/legacy AntiCheatTamper reports remain fail-closed
-        -- without creating a durable player record.
         logPlayerDev(
             src,
             ('disconnecting %s after legacy heartbeat AntiCheatTamper report: %s'):format(
@@ -11982,8 +10103,6 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
         detectionConfig
     )
     if not reportConfig then
-        -- Do not ACK an unadmitted report. ACKing before a matching policy snapshot was found let
-        -- the client erase its only fallback witness even though no ban record entered the pipeline.
         return WailsSessionSecurityPrivate.disconnectClientSession(
             src,
             '[WailsAC]\nClient protection policy changed during a report.\nPlease reconnect.'
@@ -12015,8 +10134,6 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
         end
     end
 
-    -- Same arbitration as the encrypted lane: the heartbeat carrier exists so that a suppressed
-    -- primary lane cannot silence a report, not so that it can skip the server's own judgment.
     if WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detectionType, reasonText, function()
         acknowledgeDurableDetectionReport(src, reportId)
     end) then
@@ -12038,17 +10155,10 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
         return true
     end
 
-    -- ACE bypass is an enforcement exemption for admitted gameplay detections only. The report
-    -- still had to cross the authenticated heartbeat carrier and match an enabled policy revision.
-    -- Always-on self-protection reports intentionally never reach this branch.
     if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) then
         acknowledgeDurableDetectionReport(src, reportId, detectionType, reasonText, reportRevision)
         return true
     end
-    -- The client deliberately never suppresses a gameplay detector from its locally mirrored grant:
-    -- that local is attacker-controlled. Match the report against the server-issued short action
-    -- window instead. This keeps a legitimate installed script action quiet without letting a
-    -- forged client `hasGrant()` value silence the detector before a report exists.
     if not alwaysOnReport
         and WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detectionType)
     then
@@ -12071,10 +10181,6 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
         end
     end
 
-    -- Keep the heartbeat fallback semantically identical to the encrypted report lane below:
-    -- a client Teleport delta is a candidate only. It must never become a durable ban merely
-    -- because the primary carrier was delayed or selectively lost; the OneSync sampler owns
-    -- enforcement after repeated server-observed displacement outside a movement grant.
     if detectionType == 'Teleport' then
         logPlayerDev(
             src,
@@ -12086,9 +10192,6 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
         return true
     end
 
-    -- The Poly1305 heartbeat is an independently authenticated fallback carrier. If the encrypted
-    -- report lane was selectively suppressed, enforce the original policy-bound detection rather
-    -- than converting transport loss itself into a false tamper finding.
     reportAndBanPlayer(
         src,
         detectionType,
@@ -12101,9 +10204,6 @@ local function handleHeartbeatDetectionReportWitness(src, reportWitness)
     return false
 end
 
--- Never log packet contents here: plaintext can contain a detection witness and tag is raw binary.
--- The type/length pair is sufficient to distinguish Cfx argument corruption from a malformed
--- heartbeat body without turning a diagnostics path into another source of sensitive client data.
 local function describeHeartbeatPacketValue(value)
     local valueType = type(value)
     if valueType ~= 'string' then return valueType end
@@ -12140,11 +10240,6 @@ local function isValidHeartbeatSecurityPulse(value)
         and value <= HEARTBEAT_SECURITY_PULSE_MAX
 end
 
--- Pulse values are covered by the same one-time Poly1305 tag as the rest of heartbeat v9. They do
--- not attempt to prove that an entirely hostile client is honest; they make selectively suspending
--- one of the normal Wails protection coroutines visible while the main heartbeat coroutine keeps
--- running. Regression is authenticated protocol tampering. A pulse that merely stops progressing
--- can also be caused by a genuine scheduler/Luraph stall, so it only isolates and forces a reconnect.
 local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
     local batch = heartbeatKeyBatches[src]
     if not batch then return false, 'regression', 'missing-key-batch' end
@@ -12156,8 +10251,6 @@ local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
             state[field.key] = {
                 value = pulseValues[field.key],
                 lastAdvancedAt = acceptedTimer,
-                -- A value inherited from an older in-memory client session is not fresh liveness.
-                -- Every lane must advance at least once after this server-side session baseline.
                 advanced = false,
             }
         end
@@ -12170,8 +10263,6 @@ local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
         return true, nil, nil, allAdvanced
     end
 
-    -- Inspect the complete authenticated tuple before mutating any field. This keeps a rejected
-    -- packet from partially advancing the server baseline.
     for index = 1, #HEARTBEAT_SECURITY_PULSE_FIELDS do
         local field = HEARTBEAT_SECURITY_PULSE_FIELDS[index]
         local previous = state[field.key]
@@ -12208,10 +10299,6 @@ local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
         local field = HEARTBEAT_SECURITY_PULSE_FIELDS[index]
         if not state[field.key].advanced then
             allAdvanced = false
-            -- Name the lanes instead of only reporting that readiness is withheld. This gate holds
-            -- a joining player in the spawn isolation bucket, and two rounds of reasoning about
-            -- which lane was slow produced one correct answer and one wrong one. It is cheap to
-            -- stop guessing: DEV only, and only while at least one lane is still pending.
             if DEV then
                 pendingLanes = pendingLanes and (pendingLanes .. ',' .. field.label) or field.label
             else
@@ -12238,8 +10325,6 @@ local function validateNativeWatchPulse(
     local batch = heartbeatKeyBatches[src]
     if not batch then return false, 'regression' end
     if revision ~= expectedRevision or enabled ~= expectedEnabled then
-        -- The policy-lag state machine below owns resend/containment for this case. Never let a
-        -- stale cross-event heartbeat mutate the current revision's liveness baseline.
         return true
     end
     if not expectedEnabled then
@@ -12274,8 +10359,6 @@ end
 RegisterNetEvent('machmaldieseseinedingoderso')
 AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     local src = source
-    -- No session yet (still connecting) - not evidence of tampering, the client hasn't received
-    -- any keys to authenticate with at all.
     if not sessionTokens[src] then return end
     if type(plaintext) ~= 'string'
         or #plaintext == 0
@@ -12287,9 +10370,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         return
     end
 
-    -- Bind before charging the public event's bucket. Old resource chunks and anonymous public junk
-    -- are ignored without mutating the replacement session; its heartbeat deadline still fails
-    -- closed independently.
     local identityToken, identityTransportSessionId, identityTransportSessionEpochPart =
         plaintext:match('^v9|([%w]+)|([0-9a-f]+)|(%d+)|')
     local identityTransportSessionEpoch = tonumber(identityTransportSessionEpochPart)
@@ -12318,10 +10398,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         )
     end
 
-    -- Current protocol only. Accepting legacy shapes here would let a caller with the
-    -- current session's one-time heartbeat keys deliberately omit the protection-thread witnesses.
-    -- Parse/shape-check before authentication only to select the position-indexed one-time key;
-    -- nothing is trusted or acted on until the Poly1305 tag matches below.
     local sessionPart, transportSessionIdPart, transportSessionEpochPart,
         bootGeneration, browserGenerationPart, counterPart, tamperCountPart,
         tamperFinding, reportWitness, liveStateCounterPart, clientReadyPart, configRevisionPart,
@@ -12418,7 +10494,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         )
     end
 
-    -- Keep the Cfx boundary text-only: both client and server compare strict lowercase hex.
     local tagOk, expectedTag = pcall(poly1305Mac, plaintext, key)
     expectedTag = tagOk and WailsSessionSecurityPrivate.bytesToHex(expectedTag) or nil
     if not expectedTag or expectedTag ~= tag then
@@ -12440,8 +10515,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     local boundBrowserGeneration = WailsSessionSecurityPrivate.clientBrowserGenerations[src]
     if browserGeneration then
         if not boundBrowserGeneration then
-            -- Covers the narrow ordering race where this authenticated heartbeat arrives before
-            -- the initial capability-binding requestInit event.
             WailsSessionSecurityPrivate.clientBrowserGenerations[src] = browserGeneration
         elseif boundBrowserGeneration ~= browserGeneration then
             return WailsSessionSecurityPrivate.disconnectClientSession(
@@ -12464,11 +10537,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         )
     end
 
-    -- A valid one-time key authenticates a counter, but it does not by itself make an arbitrarily
-    -- large jump plausible. Bound the advance by elapsed server time plus a small jitter allowance;
-    -- this closes the old "harvest one fresh key, then jump straight to a far-future counter"
-    -- shortcut without punishing a few ordinary lost/delayed heartbeat packets. The first packet is
-    -- capped separately because there is no prior timestamp to derive a time budget from.
     local counterAdvance = counter - lastCounter
     local acceptedTimer = GetGameTimer()
     local lastCounterAt = heartbeatLastCounterAt[src]
@@ -12501,16 +10569,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         )
     end
 
-    -- Dev mode is server-owned: the client receives it in the authenticated wails:init envelope and
-    -- in every wails:detection-config:update, and does nothing but mirror it. It is NOT a boot
-    -- constant - it is an admin-only RuntimeLicenseSettings entry, so staff flipping it in the
-    -- Panel changes it underneath already-connected players. Compare it only against a client that
-    -- reports the current policy revision, exactly like the config fingerprint and the evidence /
-    -- native-watch witnesses beside it: a lagging client is sent the new value and isolated by the
-    -- policy-lag block further down, and converges on its next heartbeat. Enforcing this
-    -- unconditionally against a durable ban made one Panel toggle ban every player who happened to
-    -- be online, which is why a disagreement here reconnects rather than banning - a valid MAC
-    -- proves the packet belongs to this session, never why the two values differ.
     if configRevision == WailsSessionSecurityPrivate.detectionConfigRevision
         and clientDevMode ~= DEV
     then
@@ -12530,9 +10588,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         gameplayDecision = gameplayDecisionPulse,
     })
     if not pulseOk then
-        -- A valid MAC proves the packet belongs to this session, not why a pulse regressed/stalled.
-        -- Artifact rollout, server-side baseline loss and a stopped client thread are deliberately
-        -- handled by the same fail-closed reconnect policy; none is durable player-ban evidence.
         WailsSessionSecurityPrivate.disconnectClientSession(
             src,
             ('[WailsAC]\nClient protection watchdog became invalid (%s: %s).\nPlease reconnect.'):format(
@@ -12632,10 +10687,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         and nativeWatchEnabled == expectedNativeWatchEnabled
     local heartbeatBatch = heartbeatKeyBatches[src]
     if not policyCurrent then
-        -- Reset the grace budget only when the SERVER'S expected policy changes. Keying this by
-        -- client-reported stale values let a MAC-capable client alternate two old revisions and
-        -- keep policyLagCount at one forever. They remained isolated, but the bounded fail-closed
-        -- deadline itself was bypassable.
         local policyLagKey = tostring(WailsSessionSecurityPrivate.detectionConfigRevision)
             .. ':' .. tostring(WailsSessionSecurityPrivate.gameplayProofRevision)
             .. ':' .. tostring(expectedNativeWatchRevision)
@@ -12689,11 +10740,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
     end
     maybeRefillHeartbeatKeys(src, heartbeatBatch, counter)
 
-    -- Authenticated findings are terminal for this packet. Enforce them before ANY liveness
-    -- containment can be restored: otherwise a ready player whose heartbeat was already isolated
-    -- briefly re-entered their original routing bucket before reportAndBanPlayer established the
-    -- stronger ban isolation. There is no yield in that path today, but fail-closed ordering keeps a
-    -- future await/error from turning that implementation detail into an uncontained window.
     if tamperCount > 0 then
         return WailsSessionSecurityPrivate.enforceAuthenticatedClientTamper(
             src,
@@ -12705,14 +10751,8 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         return
     end
 
-    -- A real accepted heartbeat always wins over a pending timeout probe. Its browser-side
-    -- messages are no longer relevant and can never produce a late ban for an already-recovered
-    -- client.
     heartbeatWebrtcProbes[src] = nil
     heartbeatMissPending[src] = nil
-    -- Containment starts on the first stale-heartbeat observation, before the confirmation pass
-    -- decides whether a reconnect is necessary. Liveness ambiguity is never durable ban evidence.
-    -- An accepted authenticated heartbeat is the only path that releases this isolation.
     if policyCurrent and not heartbeatContainment.restore(src) then
         return WailsSessionSecurityPrivate.disconnectClientSession(
             src,
@@ -12731,8 +10771,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         policyCurrent,
         schedulerGraceActive
     ) then
-        -- Cross-lane asymmetry proves a broken protection lane, not why it broke. Contain and
-        -- reconnect; reserve permanent bans for authenticated tamper findings/regressions.
         WailsSessionSecurityPrivate.logProtectionChannelDesync(
             src,
             'heartbeat_active_live_state_stale',
@@ -12759,10 +10797,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
             schedulerGraceActive
         )
         if sustainedCounterLead then
-            -- live_state and heartbeat use independent encrypted Cfx event lanes. A large lead is
-            -- meaningful only after a sustained confirmation run. Keep the player contained and
-            -- force a completely fresh session; permanent bans remain reserved for allowlisted,
-            -- authenticated post-baseline runtime mutations.
             WailsSessionSecurityPrivate.logProtectionChannelDesync(
                 src,
                 'live_state_counter_lead',
@@ -12786,12 +10820,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
         livenessState.counterLeadFirstAt = 0
     end
 
-    -- Release only after the client has MAC-confirmed the repeated ready event. That state also
-    -- requires both authenticated client lanes and all protection-thread pulses to have advanced.
-    -- With the Auto Clientloader on, admission also waits until every managed resource ran: the
-    -- player stays in the spawn solo bucket and gameplay detections stay off until then (owner
-    -- requirement 2026-09-23). The broker drops a player whose delivery fails, so this cannot hold
-    -- anyone isolated forever.
     if livenessState.clientReadyConfirmed and policyCurrent
         and WailsSessionSecurityPrivate.autoClientLoaderReleaseReady(src)
     then
@@ -12805,12 +10833,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
                 )
             end
             state.spawnIsolation = nil
-            -- The player is in their real routing bucket from here on; let the toast finish and
-            -- close. Cosmetic, and deliberately after the release actually succeeded above.
-            -- `admitted` is deliberately independent of the cosmetic phase: with connection logs
-            -- disabled the phase is 'hidden' at both sends, so the client cannot tell the release
-            -- from the loading notice by phase alone. The weapon inventory baseline waits on this
-            -- flag, and it is only correct here - after restorePlayerFromSoloSession succeeded.
             sendSecureControl(src, 'session_gate', {
                 phase = Wails.RuntimeSettings.WailsConnectionLogs == false and 'hidden' or 'admitted',
                 admitted = true,
@@ -12835,13 +10857,6 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
 end)
 end
 
--- Heartbeat loss is reconnect-only and never durable ban evidence. Isolation still starts on the
--- first stale observation, but a kick needs heartbeatMissConfirmations consecutive monitor
--- confirmations (since 2026-10-02: two, about 14-16 seconds total with the 12s threshold and the
--- 5s client cadence). Before judging any client, the watchdog measures its OWN scheduling
--- interval: if FXServer delayed this thread, the affected interval is discarded and a bounded
--- grace window clears accumulated suspicion. This preserves early containment without treating
--- the server's own hitch as proof against a player.
 CreateThread(function()
     while true do
         Wait(CLIENT_HEARTBEAT_CHECK_INTERVAL_MS)
@@ -12865,8 +10880,6 @@ CreateThread(function()
                 if type(pending) ~= 'table' or pending.lastSeenAt ~= lastSeenAt then
                     pending = { lastSeenAt = lastSeenAt, confirmations = 1 }
                     heartbeatMissPending[src] = pending
-                    -- Contain on the first stale observation. A genuine subsequent authenticated
-                    -- heartbeat clears this record and restores the original routing bucket.
                     if not heartbeatContainment.isolate(src) then
                         WailsSessionSecurityPrivate.disconnectClientSession(
                             src,
@@ -12905,11 +10918,6 @@ CreateThread(function()
                 end
             else
                 heartbeatMissPending[src] = nil
-                -- A fresh heartbeat is not necessarily a CURRENT-policy heartbeat. The v9 handler
-                -- deliberately isolates stale detection/proof/native-watch revisions and keeps a
-                -- bounded resend budget in this batch. Restoring solely because lastSeenAt is fresh
-                -- used to undo that policy isolation between every heartbeat, leaving repeated
-                -- normal-bucket windows until policyLagCount finally disconnected the client.
                 local heartbeatBatch = heartbeatKeyBatches[src]
                 local policyLagActive = heartbeatBatch ~= nil
                     and heartbeatBatch.policyLagCount ~= nil
@@ -12931,19 +10939,11 @@ CreateThread(function()
 end)
 
 WailsSessionSecurityPrivate.retryableEvidenceTransportFaults = {
-    -- Latent Cfx event reassembly can redeliver a completed frame around a connection hitch. The
-    -- replay window has already rejected it, so retrying the bounded capture accepts no duplicate
-    -- command and grants no additional authority.
     replay = true,
-    -- These are delivery/backpressure observations rather than authenticated semantic faults. A
-    -- capture owns at most two attempts; repeating the condition still reaches the durable ban.
     frame_rate_exceeded = true,
     message_kind_rate_exceeded = true,
 }
 
--- Observations that are logged and nothing else: the frame was already dropped by ingress.js and
--- the session stays. A detection report over its budget is the one case: the client re-sends a
--- finding that keeps firing, and an unacknowledged one still rides the heartbeat.
 WailsSessionSecurityPrivate.logOnlyTransportFaults = {
     detection_report_rate_exceeded = true,
 }
@@ -12993,10 +10993,6 @@ AddEventHandler('wails:transport:v2:violation', function(
         ))
         return
     end
-    -- Authentication proves only which session produced these bytes. It does not prove why a
-    -- schema/type/size mismatch happened: mixed rollout artifacts and legitimate queue regressions
-    -- produce the same observation. Every transport parser/rate/format fault therefore replaces
-    -- the session; permanent enforcement is reserved for a separately validated tamper witness.
     disconnectForTransportProtocolFault(
         src,
         state,
@@ -13004,17 +11000,7 @@ AddEventHandler('wails:transport:v2:violation', function(
     )
 end)
 
--- Every challenge and every real report uses the same opaque AES-GCM carrier lanes. A hook at the
--- TriggerServerEvent layer cannot allow heartbeat traffic while identifying reportDetection by
--- name, because the message kind exists only inside the authenticated ciphertext.
 CreateThread(function()
-    -- How often this loop sweeps GetPlayers() for players it has no session for yet. Ten times
-    -- slower than the loop itself; see the comment at the scan for why that costs nothing.
-    --
-    -- Declared inside the thread body rather than at chunk scope on purpose: this file's main
-    -- function is at its 200-local ceiling, and adding one more top-level local is not a lint
-    -- warning here, it stops the whole resource from loading (AGENTS.md, trap 1 - it failed exactly
-    -- that way when this was written at chunk scope first).
     local LATE_INIT_SCAN_INTERVAL_MS = 1000
     local lateInitScanAt = 0
     while true do
@@ -13023,33 +11009,12 @@ CreateThread(function()
         WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(now)
 
         if not protectionGateOpen then
-            -- An ingress outage is not evidence of a compromised client. Grant a fresh bootstrap
-            -- window so reconnecting the protection service cannot create false bans from the
-            -- initDeadline check below. A not-yet-spawned player is left alone here: they're still
-            -- on the generous spawn-wait fallback bound (see newTransportWatchState).
             for _, state in pairs(transportWatch) do
                 if state.spawned and not state.ready then
                     state.initDeadline = now + TRANSPORT_INIT_TIMEOUT_MS
                 end
             end
         else
-            -- Covers resource restarts: playerJoining does not fire again for players who were
-            -- already connected when Wails restarted, so the server proactively initializes them.
-            --
-            -- Deliberately NOT on the 100ms cadence of the loop around it. GetPlayers() allocates a
-            -- fresh table and a fresh source STRING per connected player on every call, so at ten
-            -- calls a second on 64 slots this was roughly 640 short-lived strings and 10 tables per
-            -- second, plus a tonumber and a table lookup each - to catch a condition that arises
-            -- exactly twice in a server's life: at a player's join, and once for everyone already
-            -- connected when the resource restarts.
-            --
-            -- The deadline checks below stay at 100ms; they are the fail-closed part and their
-            -- latency matters. This scan does not: sendClientInit only brings forward an
-            -- initialization that is due anyway, and every timeout it feeds is measured in seconds
-            -- to minutes, so a second of extra latency is invisible to it. The restart case is
-            -- still covered because this keeps running on a timer rather than being replaced by a
-            -- playerJoining handler - a player already connected at restart never fires that event,
-            -- which is the whole reason this scan exists.
             if WailsSessionSecurityPrivate.timerReached(now, lateInitScanAt) then
                 lateInitScanAt = now + LATE_INIT_SCAN_INTERVAL_MS
                 for _, playerId in ipairs(GetPlayers()) do
@@ -13082,17 +11047,6 @@ CreateThread(function()
                         DropPlayer(src, '[WailsAC]\nClient protection isolation could not be reasserted. Please reconnect.')
                     end
 
-                    -- A client that never completed WebCrypto/NUI bootstrap is unprotected, but it
-                    -- is not evidence of cheating: CEF compatibility or a startup race can cause the
-                    -- same symptom. Fail closed by disconnecting, never by recording a ban. Once
-                    -- transport_ready was received, the client heartbeat above owns ongoing
-                    -- liveness - this branch's only remaining job is the one-shot bootstrap gate.
-                    -- Retry window is TRANSPORT_INIT_TIMEOUT_MS (500s, owner's call). A healthy
-                    -- join on a content-heavy server measures ~30s just to reach ready_confirmed,
-                    -- so a short window leaves no headroom. The player keeps trying inside a
-                    -- strict solo bucket the whole time, so a long window costs containment
-                    -- nothing; it only decides how long a slow client is given before it is told
-                    -- to reconnect.
                     if not state.banning
                         and not state.ready
                         and WailsSessionSecurityPrivate.timerReached(now, state.initDeadline)
@@ -13109,14 +11063,6 @@ CreateThread(function()
                         DropPlayer(src, '[WailsAC]\nHeartbeat could not start (2).\nPlease reconnect.')
                     end
 
-                    -- Deliberately NOT nested under "not state.ready" above: state.ready (the
-                    -- encrypted transport) can flip true well before state.spawned does on a
-                    -- content-heavy server, and a stalled heartbeat must still be caught either way.
-                    -- Kick, not ban - a client that never gets its first heartbeat through within the
-                    -- grace window is not distinguishable from an ordinary bootstrap failure.
-                    -- Same widened window. Keep the player contained through DropPlayer:
-                    -- restoring the bucket first created a short normal-bucket gap at the exact
-                    -- fail-close boundary.
                     if not state.banning
                         and (not liveness or not liveness.clientReadyConfirmed)
                         and WailsSessionSecurityPrivate.timerReached(now, state.heartbeatDeadline)
@@ -13138,9 +11084,6 @@ CreateThread(function()
     end
 end)
 
--- Browser-side WebCrypto initialization failures are compatibility/startup failures, not proof of
--- tampering. This diagnostic path only allows a client to disconnect itself; suppressing it does
--- not bypass protection because the server-owned initDeadline above independently fails closed.
 RegisterNetEvent('wails:transportInitFailed')
 AddEventHandler('wails:transportInitFailed', function(
     code,
@@ -13170,9 +11113,6 @@ AddEventHandler('wails:transportInitFailed', function(
     )
 end)
 
--- Authoritative S2C envelopes are validated again in Lua. A malformed server-originated update is
--- an operational protocol failure, never evidence that the player cheated; the client can only
--- use this event to disconnect itself.
 RegisterNetEvent('wails:clientProtocolFailure')
 AddEventHandler('wails:clientProtocolFailure', function(
     code,
@@ -13200,10 +11140,6 @@ AddEventHandler('wails:clientProtocolFailure', function(
     )
 end)
 
--- Automatically installed client hooks may only name the native that just ran. Wails derives the
--- category, binds the observation to this exact authenticated source/session and owns the fixed
--- three-second lifetime. Entity and particle calls become exact one-shot type/hash intents rather
--- than a reusable blanket grant. There is deliberately no client-selected target or duration.
 RegisterNetEvent('wails:installedActionObservation')
 AddEventHandler('wails:installedActionObservation', function(
     originResource,
@@ -13222,10 +11158,6 @@ AddEventHandler('wails:installedActionObservation', function(
     ) or type(nativeName) ~= 'string' then
         return
     end
-    -- A weapon handover is the one observation whose loss becomes a ban: an attribution that never
-    -- arrives leaves a legitimate weapon unattributed. It therefore has its own bucket, so movement,
-    -- appearance and health chatter from the same player cannot use up the shared 'installed' one
-    -- first, and every refusal is visible in the player's dev log instead of vanishing silently.
     local weaponHandover = nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed'
     if not allowRequest(src, weaponHandover and 'installedweapon' or 'installed') then
         if weaponHandover then logPlayerDev(src, 'weapon handover observation refused: rate limit') end
@@ -13241,42 +11173,15 @@ AddEventHandler('wails:installedActionObservation', function(
     end
     local action = WailsSessionSecurityPrivate.installedActionNativeCategories[nativeName]
     if type(action) ~= 'string' then return end
-    -- This event originates on a player-controlled client. A metadata marker proves only that the
-    -- named resource is installed; it does not prove that its wrapped native actually ran. Keep
-    -- the validated message as bounded telemetry, but never turn it into an action grant,
-    -- persistent exception or entity intent. Authoritative integrations use the server-side
-    -- ObserveInstalledAction/GrantPlayerAction exports, whose invoking resource is derived inside
-    -- the server VM.
-    --
-    -- The single exception is the movement category, and it is not a grant: it records a bounded,
-    -- single-use, budgeted witness that only the server's own OneSync Teleport lane may consume.
-    -- Client-side framework teleports have no server-side native call to observe, so without this
-    -- the sampler adjudicated every one of them as an ungranted displacement.
     if action == 'movement' then
         WailsSessionSecurityPrivate.recordClientMovementWitness(src, originResource, detail)
     elseif nativeName == 'SetRunSprintMultiplierForPlayer' or nativeName == 'SetSwimMultiplierForPlayer'
         or nativeName == 'SetPedMoveRateOverride'
     then
-        -- Not a grant: it only keeps AntiReplicatedFastRun's lower band quiet for this player.
         WailsSessionSecurityPrivate.recordClientSprintWitness(src, originResource)
     elseif nativeName == 'SetPlayerModel' then
-        -- Same exception, same shape, for the same unreachable-grant reason - but keyed on the
-        -- exact native, not on its `appearance` category. Six other natives share that category
-        -- (SetEntityVisible/SetEntityAlpha/ResetEntityAlpha/SetPedCanRagdoll/... and the plate
-        -- setters) and several of them are called constantly by ordinary framework code, so a
-        -- category-wide witness would let anything running inside an instrumented resource mint a
-        -- steady supply of them. Only a ped model replacement records one, and only the
-        -- AntiPedModelChange lane may spend it.
         WailsSessionSecurityPrivate.recordClientAppearanceWitness(src, originResource)
     elseif nativeName == 'GiveWeaponToPed' or nativeName == 'GiveDelayedWeaponToPed' then
-        -- Third exception, same unreachable-grant reason, and keyed on the exact native for the
-        -- same argument the SetPlayerModel branch makes: the `weapon` category also carries
-        -- AddAmmoToPed, SetPedAmmo and RefillAmmoInstantly, which ordinary framework code calls
-        -- continuously. Only the two natives that actually hand over a weapon may attribute
-        -- one - GiveDelayedWeaponToPed has the same first two parameters and the same meaning
-        -- as GiveWeaponToPed, and framework spawn loadouts use it just as often, so leaving it
-        -- out made those loadouts unattributable by construction. See
-        -- recordClientWeaponWitness for why its budget bounds spam rather than an attacker.
         WailsSessionSecurityPrivate.recordClientWeaponWitness(src, originResource, detail)
     elseif nativeName == 'SetEntityHealth' or nativeName == 'ResurrectPed'
         or nativeName == 'ReviveInjuredPed' or nativeName == 'NetworkResurrectLocalPlayer'
@@ -13285,11 +11190,6 @@ AddEventHandler('wails:installedActionObservation', function(
     end
 end)
 
--- Managed client resources must announce the exact outbound event immediately before Cfx queues
--- it. The announcement is bound to the live Wails token + transport identity and can only create a
--- short, resource-scoped intent. The installed server handler consumes that intent before calling
--- the resource callback once the client has confirmed readiness. Before that synchronized switch,
--- shared.lua/js deliberately keep the original bootstrap route live, matching WaveShield.
 WailsSessionSecurityPrivate.isInstalledEventProtectionReady = function(src)
     local state = crossChannelLiveness[src]
     return state ~= nil and state.clientReadyConfirmed == true
@@ -13364,14 +11264,6 @@ function WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
     return allowed == true
 end
 
--- Auto Clientloader uses one server broker in Wails. Target resources contain only a tiny stub; the
--- client side of the protocol runs in Wails' own client chunk, so every client event goes to a
--- fixed name with the target resource as its first argument. The server reads and caches the
--- manifest-declared Lua files centrally. This avoids one
--- Luraph/server VM per managed resource. Small payloads keep the direct path; larger payloads use
--- checksummed 64-KiB chunks, one ordered transfer per player, and acknowledge/resend only missing
--- chunks. Discovery starts after the authenticated Wails session is ready, while each transfer gets
--- its own deadline from the moment it actually begins.
 WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     requestEvent = '__wails_clientloader:request',
     chunkAckEvent = '__wails_clientloader:chunk-ack',
@@ -13382,12 +11274,7 @@ WailsSessionSecurityPrivate.autoClientLoaderBroker = {
     successAckEvent = '__wails_clientloader:success-ack',
     timeoutMs = 80000,
     resendMs = 3000,
-    -- Chunks go through the encrypted control channel, whose NUI queue holds 128 frames and treats
-    -- an overflow as a protocol failure (session replaced). Never keep more than this many frames
-    -- unacknowledged, so one large resource cannot flood it.
     chunkWindow = 16,
-    -- Estimated JSON bytes per frame. One full chunk (64 KiB, ~87 KiB as base64) fits alone; small
-    -- files share a frame. Stays below the transport's 120 KiB plaintext limit.
     frameBytes = 100 * 1024,
     maxFiles = 1024,
     maxPayloadBytes = 200 * 1024 * 1024,
@@ -13402,7 +11289,6 @@ WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource = function(value)
     if type(value) ~= 'string' or #value < 1 or #value > 128 or value:find('[^%w_.%-]') then
         return nil
     end
-    -- txAdmin's monitor is never served, whatever its manifest says (the installer refuses it too).
     if value:lower() == 'monitor' then return nil end
     return value
 end
@@ -13433,9 +11319,6 @@ WailsSessionSecurityPrivate.autoClientLoaderHash = function(value)
     return hash
 end
 
--- Chunks travel inside the encrypted control channel, whose body is JSON. Raw Lua source is not
--- guaranteed to be valid UTF-8 (old ANSI locale files), and JSON would also blow control bytes up
--- to \uXXXX, so the bytes go base64-encoded. No secret and no decision in here: out of the VM.
 WailsSessionSecurityPrivate.base64Alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
 WailsSessionSecurityPrivate.base64Encode = function(value) LPH_ATTRIBUTES(VM(NONE))
     local alphabet = WailsSessionSecurityPrivate.base64Alphabet
@@ -13537,9 +11420,6 @@ WailsSessionSecurityPrivate.collectAutoClientLoaderResources = function()
     return resources
 end
 
--- Drops every per-player memory of one resource so its next bootstrap request is served from
--- scratch. `finished` is cleared too: it only means "everything expected has been delivered", and a
--- restarted resource makes that untrue again.
 WailsSessionSecurityPrivate.forgetAutoClientLoaderResource = function(targetResource)
     for _, state in pairs(WailsSessionSecurityPrivate.autoClientLoaderBroker.players) do
         if type(state) == 'table' then
@@ -13582,8 +11462,6 @@ WailsSessionSecurityPrivate.failAutoClientLoaderPlayer = function(targetId, stat
     return true
 end
 
--- True once this player's clientloader has nothing left to run. Called on every confirmed heartbeat
--- while the player is still isolated, so admission follows within one heartbeat of the last ACK.
 WailsSessionSecurityPrivate.autoClientLoaderReleaseReady = function(targetId)
     if Wails.RuntimeSettings.AutoClientLoader ~= true then return true end
     local state = WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer(targetId)
@@ -13601,7 +11479,6 @@ WailsSessionSecurityPrivate.finishAutoClientLoaderPlayer = function(targetId, st
     state.transferQueue = {}
     state.delivered = {}
     logPlayerDev(targetId, 'auto clientloader verified all resources; broker stopped for this player')
-    -- The spawn-isolation release is decided on the next authenticated heartbeat; ask for it now.
     TriggerClientEvent(WailsSessionSecurityPrivate.heartbeatNowEvent, targetId, sessionTokens[targetId])
     return true
 end
@@ -13641,9 +11518,6 @@ WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline = function(
     delivery.deadlineStarted = true
     delivery.startedAt = GetGameTimer()
     CreateThread(function()
-        -- Transfers run ahead of the client's strictly ordered execution, so a late resource
-        -- legitimately waits for every earlier one. Only a stall fails it: any completion of this
-        -- player's resources during the interval restarts the deadline.
         local completions
         repeat
             completions = state.completions
@@ -13688,8 +11562,6 @@ WailsSessionSecurityPrivate.autoClientLoaderAllChunksAcknowledged = function(del
     return true
 end
 
--- DevMode timing per resource (ms since this player's first accepted request), so a slow join can
--- be split into transfer, waiting for earlier resources, bootstrap and execution.
 WailsSessionSecurityPrivate.logAutoClientLoaderStep = function(targetId, state, step, targetResource)
     if state.firstRequestAt == nil then state.firstRequestAt = GetGameTimer() end
     logPlayerDev(targetId, ('auto clientloader %s %s at=%dms'):format(
@@ -13722,11 +11594,6 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
     CreateThread(function()
         local broker = WailsSessionSecurityPrivate.autoClientLoaderBroker
         local safeBps = math.max(1024, tonumber(broker.latentBps) or 1024)
-        -- One frame window across every resource of this player, and several chunks per frame.
-        -- The client's NUI decrypts control frames strictly one after another, each waiting for its
-        -- Lua callback (~50ms, frame-gated). Measured live on 44 ESX resources: one frame per file
-        -- cost 550-850ms for every resource that loads locales/*.lua as client scripts, while
-        -- execution itself took 50-100ms.
         local inFlight = {}
         local pending, pendingBytes = {}, 0
         local function playerCurrent()
@@ -13735,14 +11602,10 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
         local function wanted(item)
             return state.delivered[item.resource] == item.delivery and state.completed[item.resource] ~= true
         end
-        -- Every wait ages the outstanding chunks; no timer, so a resend follows resendMs of waiting.
         local function pause(ms)
             Wait(ms)
             for index = 1, #inFlight do inFlight[index].age = inFlight[index].age + ms end
         end
-        -- Payload chunks never travel as a plaintext net event: an event logger could reassemble
-        -- the scripts the clientloader exists to keep off the client's disk. Split by frameBytes so
-        -- every frame stays under the transport's plaintext limit; paced by the bytes sent.
         local function sendFrames(items)
             local index = 1
             while index <= #items do
@@ -13759,8 +11622,6 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                 pause(math.max(1, math.ceil((bytes * 1000) / safeBps)))
             end
         end
-        -- Drops acknowledged and superseded chunks, resends overdue ones, returns how many frames
-        -- are still outstanding.
         local function settle()
             local outstanding, overdue = {}, {}
             for _, item in ipairs(inFlight) do
@@ -13788,8 +11649,6 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
             end
             return count
         end
-        -- Keep the NUI control queue bounded (128 frames; an overflow replaces the session): never
-        -- more than chunkWindow frames outstanding.
         local function flush()
             while playerCurrent() and settle() >= broker.chunkWindow do pause(50) end
             local items = {}
@@ -13837,8 +11696,6 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                             break
                         end
                         delivery.ackedChunks[fileIndex] = delivery.ackedChunks[fileIndex] or {}
-                        -- Prepared files are shared, immutable server snapshots; cache only hashes
-                        -- and the base64 form, never per player.
                         local chunkChecksums = entry.chunkChecksums
                         if chunkChecksums == nil then
                             chunkChecksums = {}
@@ -13872,7 +11729,6 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                                     fileIndex = fileIndex,
                                     chunkIndex = chunkIndex,
                                     age = 0,
-                                    -- JSON field names, numbers and escaping, generously.
                                     bytes = #encoded + #entry.fileName + #targetResource
                                         + #delivery.token + 256,
                                     payload = {
@@ -13896,10 +11752,6 @@ WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function(targe
                         if not playerCurrent() or state.delivered[targetResource] ~= delivery then break end
                     end
                 end
-                -- No wait for this resource's ACKs or its execution: the next payload streams
-                -- right away. The client executes strictly in start order (CL.advance in
-                -- client.lua), so pipelining the transfer cannot let a dependent resource run
-                -- before its core.
             end
         end
         state.transferWorkerRunning = false
@@ -13982,9 +11834,6 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.requestEvent,
     prepared = delivery.prepared
     WailsSessionSecurityPrivate.sendAutoClientLoaderStatus(targetId, targetResource, delivery)
 
-    -- Every payload is queued, regardless of size, in request arrival order (FiveM's resource start
-    -- order), so the transfer runs ahead in the order the client will execute. Execution order
-    -- itself is enforced by the client (CL.advance), not by this queue.
     if delivery.transferStarted ~= true and state.queuedResources[targetResource] ~= true then
         state.queuedResources[targetResource] = true
         state.transferQueue[#state.transferQueue + 1] = targetResource
@@ -13994,8 +11843,6 @@ end)
 
 RegisterNetEvent(WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkAckEvent)
 AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.chunkAckEvent, function(acks)
-    -- One event per control frame carrying every chunk it acknowledged: per-chunk events burst past
-    -- FXServer's per-player net event rate limit, which silently drops the excess.
     local targetId = tonumber(source)
     if not targetId or not allowRequest(targetId, 'clientloaderack') then return end
     local state = WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId]
@@ -14066,7 +11913,6 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
     local targetResource = WailsSessionSecurityPrivate.normalizeAutoClientLoaderResource(resourceValue)
     local state = targetId and WailsSessionSecurityPrivate.autoClientLoaderBroker.players[targetId] or nil
     local delivery = state and targetResource and state.delivered[targetResource] or nil
-    -- The client repeats success until it is confirmed; a repeat only needs the confirmation again.
     if type(state) == 'table' and targetResource and state.completed[targetResource] == true then
         TriggerClientEvent(
             WailsSessionSecurityPrivate.autoClientLoaderBroker.successAckEvent,
@@ -14080,7 +11926,6 @@ AddEventHandler(WailsSessionSecurityPrivate.autoClientLoaderBroker.successEvent,
         or not delivery or delivery.bootstrapStarted ~= true
         or type(deliveryToken) ~= 'string' or deliveryToken ~= delivery.token
     then
-        -- A lost success holds the player in spawn isolation until the delivery deadline.
         logPlayerDev(targetId, ('auto clientloader success ignored for %s: %s'):format(
             tostring(targetResource),
             not WailsSessionSecurityPrivate.autoClientLoaderStateCurrent(targetId, state) and 'state not current'
@@ -14152,18 +11997,12 @@ AddEventHandler('onResourceStop', function(stoppedResource)
     end
 end)
 
--- A resource that starts while players are connected must be servable again. Without this the
--- broker still held completed/delivered state from the previous start, returned early on the fresh
--- bootstrap's request, and the client - which now arms its own deadline - failed after 80s and
--- dropped every affected player. `restart <resource>` is a routine admin action.
 AddEventHandler('onResourceStart', function(startedResource)
     if type(startedResource) ~= 'string' then return end
     WailsSessionSecurityPrivate.autoClientLoaderBroker.payloads[startedResource] = nil
     WailsSessionSecurityPrivate.forgetAutoClientLoaderResource(startedResource)
 end)
 
--- Compatibility exports remain same-resource/invoking-resource bound for one update cycle. New
--- managed manifests use only the central broker above.
 exports('IsAutoClientLoaderReady', function(serverId)
     local invokingResource = trustedGetInvokingResource()
     local targetId = tonumber(serverId)
@@ -14173,9 +12012,6 @@ exports('IsAutoClientLoaderReady', function(serverId)
     return WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady(targetId)
 end)
 
--- The target resource validates its own one-time delivery token before calling these exports.
--- GetInvokingResource binds every transition to that exact managed resource; the client can neither
--- open another resource's bootstrap lane nor extend the deadline directly.
 exports('BeginAutoClientLoaderBootstrap', function(serverId)
     local invokingResource = trustedGetInvokingResource()
     local targetId = tonumber(serverId)
@@ -14268,51 +12104,17 @@ AddEventHandler('wails:installedServerEventIntent', function(
 end)
 
 -- BEGIN weapon inventory arbitration
---
--- AntiWeaponSpawner's inventory lane used to ban on the client's word: two scans 1.5s apart, both
--- run in the client's own frames, and a ban report the server executed without looking at what it
--- knew itself. On a slow machine that window is shorter than the round trip the attribution needs,
--- and on a server whose weapon givers are not observed there is no attribution at all - the same
--- loadout was then fine or a ban depending on nothing but how quickly the client restored it.
---
--- The client report is now a CANDIDATE, judged here, on the server clock:
---   1. an attribution on record (mirror) resolves it;
---   2. an exempt player or an open grant window resolves it;
---   3. otherwise the decision waits `graceMs` from the first report and is taken again then, so an
---      observation that was merely late still attributes the weapon;
---   4. at that point, if no resource other than Wails has attributed a weapon since boot, the
---      channel is unproven here and the report is not enforced (the operator is told, at most every
---      ten minutes): an integration fault, not a mode - the first real attribution ends it.
--- Every outcome except "keep waiting" hands the client a synthetic attribution, because the client
--- has taken that weapon's ammo while it waits: the attribution is what makes it give the ammo back
--- and stop reporting.
---
--- Only the "Unattributed weapon appeared: <name>" reason is handled here. Every other
--- AntiWeaponSpawner reason - and any unexpected shape of this one - keeps the existing path.
 WailsSessionSecurityPrivate.weaponArbitration = {
-    -- Measured from the first report, which itself trails the weapon by at least one client scan.
-    -- Lowered from 10000 to 5000 (2026-09-22, owner-authorized after risk disclosure): a legitimate
-    -- attribution round-trip that takes longer than this now loses the race and gets banned.
     graceMs = 5000,
     tickMs = 1000,
-    -- One pending entry per distinct weapon. A player who produces more than this is not a latency
-    -- artefact, so the overflow report is judged immediately instead of being queued.
     maxPending = 16,
 }
-WailsSessionSecurityPrivate.pendingWeaponSuspicions = {} -- [src] = { connectionEpoch, byHash = { [hash] = entry }, count }
+WailsSessionSecurityPrivate.pendingWeaponSuspicions = {}
 function WailsSessionSecurityPrivate.resolveWeaponSuspicionOnClient(src, hash)
-    -- Same push the real attributions use, under this resource's own name. The client accepts it
-    -- while the resource is started, and recordWeaponAttribution does not count it as proof that
-    -- attribution works.
     return WailsSessionSecurityPrivate.pushInstalledWeaponUpdate(src, 'GiveWeaponToPed', hash, resourceName)
 end
 function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detectionType, reason, acknowledge)
     if detectionType ~= 'AntiWeaponSpawner' or type(reason) ~= 'string' then return false end
-    -- AddonWeapons is owner-curated free text (Panel, no charset restriction) and reaches this
-    -- reason verbatim via candidate.name; a name outside [%w_%-] - a space is realistic for a
-    -- human-typed label - must not silently fall back to the old unconditional ban path. Only
-    -- control bytes are excluded, matching normalizeWeaponAttributionDetail's own guard against
-    -- them reaching a log line.
     local weaponName = reason:match('^Unattributed weapon appeared: ([^%z\r\n]+)$')
     if weaponName == nil or #weaponName > 64 then return false end
     local hashOk, rawHash = pcall(GetHashKey, weaponName)
@@ -14332,10 +12134,6 @@ function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detecti
         P.resolveWeaponSuspicionOnClient(src, hash)
         return true
     end
-    -- The liveness gate is NOT checked here but when the grace runs out. A report that arrives
-    -- before the first attribution since boot (the first player to join a restarted server) would
-    -- otherwise be waved through at once, although the attributions that prove the channel and
-    -- resolve this very weapon are typically only seconds away.
 
     local epoch = P.ensureConnectionEpoch(src)
     local pending = P.pendingWeaponSuspicions[src]
@@ -14345,10 +12143,6 @@ function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detecti
     end
     if pending.byHash[hash] == nil then
         if pending.count >= P.weaponArbitration.maxPending then
-            -- Overflow is judged now instead of queued (see maxPending's own comment): a player
-            -- already producing more distinct weapons than one legitimate loadout does isn't worth
-            -- waiting on. No liveness gate here anymore either (2026-09-22, owner-authorized) - see
-            -- decideWeaponSuspicion for the reasoning and the accepted false-positive trade-off.
             return false
         end
         pending.byHash[hash] = {
@@ -14361,17 +12155,10 @@ function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detecti
             weaponName, P.weaponArbitration.graceMs
         ))
     end
-    -- A repeated report of the same weapon changes nothing: the clock started at the first one.
     acknowledge()
     return true
 end
 
--- Who created a networked entity, captured in entityCreating where the creating client is still
--- the owner. A menu that spawns an entity at another player lets OneSync hand it to that player
--- before their client first sees it, and on the receiving client a migrated entity never has an
--- owning script: the victim's own client then reported "scriptless vehicle at the player" and the
--- victim was banned. Client reports that describe an entity by netId are therefore arbitrated here
--- against this record, and only the creator can be banned for them. No record means no ban.
 WailsSessionSecurityPrivate.entityCreatorLimits = { ttlMs = 60000, maxRecords = 2048 }
 WailsSessionSecurityPrivate.entityCreators = { byNetId = {}, count = 0 }
 function WailsSessionSecurityPrivate.recordEntityCreator(entity, creator, entityType)
@@ -14390,7 +12177,6 @@ function WailsSessionSecurityPrivate.recordEntityCreator(entity, creator, entity
                 count = count + 1
             end
         end
-        -- Still full of fresh records: forget them all. A missing record only ever means "no ban".
         if count >= P.entityCreatorLimits.maxRecords then kept, count = {}, 0 end
         store.byNetId, store.count = kept, count
     end
@@ -14403,8 +12189,6 @@ function WailsSessionSecurityPrivate.recordEntityCreator(entity, creator, entity
         at = now,
     }
 end
--- A netId is reused after its entity is gone. Without this a txAdmin server-side spawn (no client
--- creator, so no record) could inherit the record of a player's deleted entity of the same model.
 function WailsSessionSecurityPrivate.forgetEntityCreator(entity)
     local store = WailsSessionSecurityPrivate.entityCreators
     if store.count <= 0 then return end
@@ -14423,8 +12207,6 @@ function WailsSessionSecurityPrivate.entityCreatorFor(netId, model)
     if P.connectionEpochs[record.creator] ~= record.epoch then return nil end
     return record.creator
 end
--- Report reasons that name an entity by netId. Anything else under these types (the unknown-script
--- branch of AntiSpawnIsolatedVehicles, the in-vehicle branch) keeps the normal path.
 WailsSessionSecurityPrivate.entityCreatorReportShapes = {
     AntiSpawnIsolatedVehicles = {
         prefix = 'Vehicle without an owning script appeared at the player ',
@@ -14466,8 +12248,6 @@ function WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detection
         acknowledge()
         return true
     end
-    -- The client never deletes a monitor-owned entity (a txAdmin spawn looks the same there). Only
-    -- here, with the reporter confirmed as the client that created it, is it removed.
     if detectionType == 'AntiMonitorInjection' then
         local entityOk, entity = pcall(NetworkGetEntityFromNetworkId, netId)
         if entityOk and type(entity) == 'number' and entity ~= 0 and DoesEntityExist(entity) then
@@ -14479,10 +12259,6 @@ function WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detection
     end
     return false
 end
--- AntiVehicleExplode client evidence. The client names the vehicle it saw collapse under its own ped by
--- netId; the report only ever bans the reporter, and only after the server confirmed the collapse (see
--- serverLaneState.judgeCollapseReport, installed below with the other lanes). Anything unconfirmed,
--- or a missing judge, is acknowledged without a ban.
 WailsSessionSecurityPrivate.vehicleCollapseReportPattern = '^Vehicle collapsed under the reporter netId=(%d+)$'
 function WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(src, detectionType, reason, acknowledge)
     local P = WailsSessionSecurityPrivate
@@ -14499,10 +12275,6 @@ function WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(src, detecti
     acknowledge()
     return true
 end
--- Bug Player (car variant) hangs a car on the victim, and the victim's own client then sees "a vehicle
--- stays attached to my ped" (Magneto) or "my occupied vehicle is attached" (AntiAttachVehicles). While
--- the vehicle lane has the car recorded as hung on this player by someone else, those two reports are
--- acknowledged without a ban. Only ever removes a ban, never adds one.
 function WailsSessionSecurityPrivate.arbitrateForeignAttachReport(src, detectionType, reason, acknowledge)
     local P = WailsSessionSecurityPrivate
     if detectionType ~= 'Magneto' and detectionType ~= 'AntiAttachVehicles' then return false end
@@ -14515,11 +12287,6 @@ function WailsSessionSecurityPrivate.arbitrateForeignAttachReport(src, detection
 end
 function WailsSessionSecurityPrivate.decideWeaponSuspicion(src, hash, entry)
     local P = WailsSessionSecurityPrivate
-    -- The policy or the player's standing may have changed while the report waited. Every exit
-    -- from this function must resolve the client, same as the two branches below it: the client
-    -- zeroed this weapon's ammo the moment it reported, and only a resolution push gives it back.
-    -- Silently returning here left it disarmed forever with nothing to undo it, whether or not the
-    -- detection is switched back on later.
     if detectionConfig['AntiWeaponSpawner'] ~= true then
         P.resolveWeaponSuspicionOnClient(src, hash)
         return
@@ -14532,11 +12299,6 @@ function WailsSessionSecurityPrivate.decideWeaponSuspicion(src, hash, entry)
         P.resolveWeaponSuspicionOnClient(src, hash)
         return
     end
-    -- No liveness gate: an unattributed weapon is judged and banned even if this server has never
-    -- seen a proven attribution since boot (2026-09-22, owner-authorized after risk disclosure -
-    -- see the git log for this change). Accepted trade-off: a server whose weapon-granting
-    -- resources are not Wails-integrated (wails install / exports.Wails:AttributeWeapon) will ban
-    -- legitimate framework loadouts here, same as any other unattributed weapon.
     logPlayerDev(src, ('weapon report %s confirmed: still no attribution after %dms'):format(
         entry.name, P.weaponArbitration.graceMs
     ))
@@ -14553,24 +12315,12 @@ end
 function WailsSessionSecurityPrivate.processWeaponSuspicions()
     local P = WailsSessionSecurityPrivate
     local now = GetGameTimer()
-    -- decideWeaponSuspicion can reach reportAndBanPlayer's evidence capture, which yields this
-    -- coroutine for seconds. While it is suspended, a concurrent report for the same or another
-    -- player runs arbitrateWeaponInventoryReport and inserts a new key straight into a pending
-    -- entry's byHash, or a new player's entry into pendingWeaponSuspicions - inserting into a table
-    -- while it is mid-pairs()-traversal is undefined in Lua and in practice throws "invalid key to
-    -- 'next'" on the very next step, outside the pcall below, killing this single driving thread
-    -- for good: every weapon-inventory and held-weapon verdict for every player, forever, until a
-    -- resource restart. Snapshot the keys to visit into plain arrays before anything can yield;
-    -- ipairs over a snapshot never calls next() on the live table, so a concurrent insert is picked
-    -- up on the next tick instead of corrupting this one.
     local srcs = {}
     for src in pairs(P.pendingWeaponSuspicions) do srcs[#srcs + 1] = src end
     for _, src in ipairs(srcs) do
         local pending = P.pendingWeaponSuspicions[src]
         if type(pending) == 'table' then
             if GetPlayerName(src) == nil or pending.connectionEpoch ~= P.connectionEpochs[src] then
-                -- Only clear the slot if it still holds the entry the snapshot saw; a concurrent
-                -- reconnect during the yield below may already have replaced it with a fresh one.
                 if P.pendingWeaponSuspicions[src] == pending then P.pendingWeaponSuspicions[src] = nil end
             else
                 local hashes = {}
@@ -14602,35 +12352,15 @@ end)
 -- END weapon inventory arbitration
 
 -- BEGIN held weapon claim comparison
---
--- live_state carries the weapon the client says it holds (GetSelectedPedWeapon, every ~2s). This
--- compares that claim with what OneSync replicates for the same ped: the server-side half of
--- catching a client that lies to its own anti-cheat chunk. A menu that hooks the native the
--- inventory lane reads can hide a spawned weapon from that lane, but not from OneSync.
---   * The contradiction is the signal, never the claim. ped_identity is the precedent: an
---     authenticated client claim that only the server's own read may contradict.
---   * Only ONE direction can ban: the server sees an UNATTRIBUTED weapon held while the client says
---     it holds something else. The reverse - the client claims a weapon the server does not see -
---     is what replication lag looks like and is never acted on.
---   * A claim that is missing, stale or unparsable means "no comparison", never a mismatch. A
---     client that says nothing is not evidence of anything, and is invisible to this lane.
---   * Both sides must be unchanged for settleMs before a difference counts, it must persist for
---     spanMs without a matching or skipped sample in between, and weapon handovers in flight are
---     skipped. Replication lag and a weapon switch are shorter than all of that.
---   * The verdict reads the SERVER's own vehicle and health state and the attribution mirror. The
---     client's vehicle flag only decides whether a comparison is attempted at all.
--- Runs under AntiWeaponSpawner: same switch, same bypass groups, same default (off).
 WailsSessionSecurityPrivate.heldWeaponClaimLimits = {
     freshMs = 3500,
     settleMs = 3000,
     spanMs = 6000,
     quietAfterGiveMs = 10000,
-    -- A player whose mismatch was judged is not judged again before this has passed.
     rejudgeMs = 60000,
 }
-WailsSessionSecurityPrivate.heldWeaponClaims = {} -- [src] = { connectionEpoch, claim, claimSince, mismatchSince, judgedAt }
-WailsSessionSecurityPrivate.unarmedWeaponHash = 2725352035 -- GetHashKey('WEAPON_UNARMED'), unsigned
--- Returns a table describing a persistent contradiction, or false. It never acts on it.
+WailsSessionSecurityPrivate.heldWeaponClaims = {}
+WailsSessionSecurityPrivate.unarmedWeaponHash = 2725352035
 function WailsSessionSecurityPrivate.observeHeldWeaponClaim(src, serverHeld, serverChangedAt, now)
     local P = WailsSessionSecurityPrivate
     local limits = P.heldWeaponClaimLimits
@@ -14676,7 +12406,6 @@ function WailsSessionSecurityPrivate.observeHeldWeaponClaim(src, serverHeld, ser
     state.mismatchSince = nil
     return { claimed = claimed, replicated = replicated, persistedMs = P.timerElapsed(now, serverChangedAt) }
 end
--- The verdict. Every skip is logged, so a mismatch that did not ban is still explainable.
 function WailsSessionSecurityPrivate.judgeHeldWeaponMismatch(src, mismatch, serverOnFoot, serverAlive)
     local P = WailsSessionSecurityPrivate
     local skipped = nil
@@ -14709,13 +12438,9 @@ function WailsSessionSecurityPrivate.judgeHeldWeaponMismatch(src, mismatch, serv
     )
     return true
 end
--- AntiWeaponSpoof: the direction judgeHeldWeaponMismatch never bans. Menus hook every weapon getter
--- to answer WEAPON_UNARMED for the local ped (a "spoof weapon" toggle that kill-player features
--- switch on), so the client's own lanes see empty hands. Here the weapon may even be attributed;
--- the lie is the claim of empty hands while OneSync shows a weapon held for the whole span.
 WailsSessionSecurityPrivate.weaponSpoofIgnoredHeld = {
-    [4222310262] = true, -- GADGET_PARACHUTE: the chute is selected while it deploys
-    [966099553] = true,  -- WEAPON_OBJECT: props held by animations
+    [4222310262] = true,
+    [966099553] = true,
 }
 function WailsSessionSecurityPrivate.judgeWeaponSpoof(src, mismatch, serverOnFoot, serverAlive)
     local P = WailsSessionSecurityPrivate
@@ -14749,31 +12474,13 @@ end
 -- END held weapon claim comparison
 
 -- BEGIN client telemetry vs. OneSync divergence (speed/position/health)
---
--- Same principle as the held weapon claim comparison above, generalized across three kinds: a
--- persistent contradiction between what the client's own display-only live_state claims about
--- itself and what the server's OneSync read shows for the same ped/vehicle is evidence the client
--- is lying to its own reporting channel, never a gameplay statement by itself - actual
--- speed/teleport judgment already happens above from OneSync alone. Only one direction is ever
--- judged per kind (documented at each call site below, in the sampleMovement block); the reverse
--- looks exactly like ordinary replication lag and ping and is never acted on.
---
--- observeTelemetryDivergence only tracks "has the caller's own isDifferent predicate held
--- continuously for spanMs, without judging the same src+kind again inside rejudgeMs" - it does not
--- itself know what "different" means for a given kind. Position (vector distance) and speed/health
--- (scalar threshold) have genuinely different notions of "settled", so that decision stays at each
--- call site rather than being forced into one shared comparison.
 WailsSessionSecurityPrivate.telemetryClaimLimits = {
     freshMs = 4000,
     spanMs = 8000,
     rejudgeMs = 60000,
 }
--- AntiNativeHookSpoof: a claim of exactly 0.0 m/s against real replicated movement. Walking pace
--- is enough, because a hooked getter reads zero at any speed; spanMs stays at the 5s ceiling.
 WailsSessionSecurityPrivate.nativeHookSpoofLimits = { minServerSpeed = 3.0, spanMs = 5000 }
-WailsSessionSecurityPrivate.telemetryClaimState = {} -- [src][kind] = { connectionEpoch, mismatchSince, judgedAt }
--- spanMs is optional: the replicated-state lanes need their own settle time (a legitimate
--- scripted camera or spawn protection outlasts the 8s telemetry default).
+WailsSessionSecurityPrivate.telemetryClaimState = {}
 function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now, spanMs)
     local P = WailsSessionSecurityPrivate
     local limits = P.telemetryClaimLimits
@@ -14805,25 +12512,11 @@ function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDif
     return true
 end
 
--- AntiNativeSpoof, the runtime parity lane. Wails' own manifest also loads shared.js as a client
--- script; there it hooks nothing and reads the natives client.lua's live_state reads from V8,
--- sending them straight here under a token that never passes through Lua. A spoof in the Lua
--- runtime cannot answer for V8 too, so both sides settling on different values is the signal. A
--- spoof below both runtimes lies to both identically and stays invisible here (the OneSync lanes
--- cover what replicates). Lua can emit the same event, but not with the probe's token while the
--- probe keeps writing, so a second writer is itself the finding.
 WailsSessionSecurityPrivate.runtimeParityLimits = {
-    -- Both sides send about once a second; a value older than this may not carry a contradiction
-    -- through the 5s span on its own.
     freshMs = 3000,
-    -- Two samples of one side settle the value only this close together (probe: 0.8-1.2s,
-    -- live_state: 1s).
     pairGapMs = 3000,
     spanMs = 5000,
-    -- The probe never goes this long without writing, so only then may another token take the lane
-    -- (a frame left in flight by `restart Wails`); while it writes, any other writer is forging.
     rebindSilenceMs = 3000,
-    -- A restart can leave at most ~4 frames on the new token before the old one counts as silent.
     forgedFrames = 8,
     forgedWindowMs = 30000,
     bindDeadlineMs = 60000,
@@ -14833,7 +12526,7 @@ WailsSessionSecurityPrivate.runtimeParityLimits = {
     angleStableDegrees = 2.0,
     angleDivergenceDegrees = 20.0,
 }
-WailsSessionSecurityPrivate.runtimeParity = {} -- [src] = { epoch, token, sequence, js, jsPrevious, lua, luaPrevious, ... }
+WailsSessionSecurityPrivate.runtimeParity = {}
 WailsSessionSecurityPrivate.runtimeParityFlags = {
     'cutscene', 'playerSwitch', 'spectator', 'dead', 'inVehicle', 'swimming', 'attached',
 }
@@ -14853,13 +12546,10 @@ function WailsSessionSecurityPrivate.runtimeParityLane(src)
     return lane
 end
 
--- The real probe never sends a malformed frame and never exceeds its rate bucket, so either one
--- while the probe's own token is live is a second writer.
 function WailsSessionSecurityPrivate.noteRuntimeParityForgery(src, now)
     local P = WailsSessionSecurityPrivate
     local limits = P.runtimeParityLimits
     local lane = P.runtimeParityLane(src)
-    -- lastAt exists exactly while a token is bound.
     if type(lane.lastAt) ~= 'number' or P.timerElapsed(now, lane.lastAt) >= limits.rebindSilenceMs
     then
         return
@@ -14951,8 +12641,6 @@ function WailsSessionSecurityPrivate.runtimeParityLuaSample(live)
     return sample
 end
 
--- `settled` compares two samples of one side with the tight tolerance, otherwise the two sides
--- are compared with the wide one. A script camera is never judged: it is not the gameplay camera.
 function WailsSessionSecurityPrivate.runtimeParityAgrees(field, a, b, settled)
     local limits = WailsSessionSecurityPrivate.runtimeParityLimits
     if field == 'position' then
@@ -14974,8 +12662,6 @@ function WailsSessionSecurityPrivate.describeRuntimeParityValue(field, value)
     return tostring(value)
 end
 
--- Called from judgeReplicatedPlayerState, so only after admission and while AntiNativeSpoof is
--- active for src. A missing or stopped lane only reconnects; a contradiction or a second writer bans.
 function WailsSessionSecurityPrivate.judgeRuntimeParity(src, now, ban)
     local P = WailsSessionSecurityPrivate
     local limits = P.runtimeParityLimits
@@ -15001,8 +12687,6 @@ function WailsSessionSecurityPrivate.judgeRuntimeParity(src, now, ban)
     local live = clientLiveState[src]
     local luaFresh = type(live) == 'table' and type(live.receivedAt) == 'number'
         and P.timerElapsed(now, live.receivedAt) <= limits.freshMs
-    -- Both run on the game thread: Lua still writing while the probe went quiet means the probe's
-    -- frames are being held back.
     if P.timerElapsed(now, lane.lastAt) >= limits.silenceMs then
         if luaFresh then
             lane.lastAt = now
@@ -15077,10 +12761,6 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    -- The encrypted lane authenticates the current session, but the public client API still chooses
-    -- this free-form reason. Concrete runtime mutations use the fixed-code heartbeat tamper field
-    -- and its server allowlist. A legacy/arbitrary AntiCheatTamper report is therefore contained and
-    -- disconnected, never persisted by default.
     if detectionType == 'AntiCheatTamper' then
         logPlayerDev(
             src,
@@ -15118,8 +12798,6 @@ local function handleSecureDetectionReport(src, body)
         detectionConfig
     )
     if not reportConfig then
-        -- No ACK until an exact policy revision admitted the report. Otherwise the client clears
-        -- its durable witness even though the server deliberately refused to persist/enforce it.
         WailsSessionSecurityPrivate.disconnectClientSession(
             src,
             '[WailsAC]\nClient protection policy changed during a report.\nPlease reconnect.'
@@ -15129,8 +12807,6 @@ local function handleSecureDetectionReport(src, body)
 
     local alwaysOnReport = WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)
     if not alwaysOnReport and reportConfig[detectionType] ~= true then
-        -- A disabled/unknown type proves a mixed or invalid policy session, but not its cause.
-        -- Replace the session; never convert protocol drift into a permanent player record.
         logPlayerDev(src, 'disconnecting ' .. src .. ': disabled/unknown detection type ' .. tostring(detectionType))
         WailsSessionSecurityPrivate.disconnectClientSession(
             src,
@@ -15139,16 +12815,11 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    -- A weapon inventory candidate is arbitrated on the server clock (see the arbitration block
-    -- above). It sits before the exemptions below because it applies them itself: an exempt or
-    -- granted player still has to get the client's suspicion resolved, not just ACKed.
     if WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detectionType, reason, function()
         acknowledgeDurableDetectionReport(src, reportId)
     end) then
         return
     end
-    -- A report naming an entity by netId only ever bans that entity's creator; see the creator
-    -- record above. Also before the exemptions: a non-creator is resolved, not merely exempted.
     if WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detectionType, reason, function()
         acknowledgeDurableDetectionReport(src, reportId)
     end) then
@@ -15165,14 +12836,10 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    -- Keep transport, readiness, rate-limit and policy validation authoritative even for ACE
-    -- holders. Only the final gameplay enforcement is bypassed; self-protection remains always-on.
     if not alwaysOnReport and WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) then
         acknowledgeDurableDetectionReport(src, reportId, detectionType, reason, reportRevision)
         return
     end
-    -- Client-side action grants are not a permission bit. The local detector always reports; only
-    -- this server-owned grant window may suppress the policy-valid report.
     if not alwaysOnReport
         and WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detectionType)
     then
@@ -15186,9 +12853,6 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    -- Structurally identical to the Teleport and AntiVehicleGodmode branches below: a client
-    -- witness that the server can check against its own OneSync view, or against a bounded witness
-    -- the client could not mint without an instrumented resource actually replacing the ped.
     if detectionType == 'AntiPedModelChange' then
         local suppressed, why = WailsSessionSecurityPrivate.pedModelReportSuppressed(src)
         if suppressed then
@@ -15198,11 +12862,6 @@ local function handleSecureDetectionReport(src, body)
         end
     end
 
-    -- A client-side coordinate delta is useful evidence, but it cannot distinguish a cheat from
-    -- a legitimate cutscene or a client-only framework teleport reliably enough to persist a ban.
-    -- Keep the candidate visible in dev logs and ACK its durable client witness; the independent
-    -- OneSync movement sampler below is the enforcement authority and requires repeated,
-    -- server-observed displacement outside a server-issued movement grant.
     if detectionType == 'Teleport' then
         logPlayerDev(
             src,
@@ -15214,12 +12873,6 @@ local function handleSecureDetectionReport(src, body)
         return
     end
 
-    -- Vehicle godmode is reported from a client-side damage flag, which a hooked native can lie
-    -- about in either direction. Corroborate it over OneSync before it can ever become a ban: the
-    -- server reads the occupied vehicle's own health, and a vehicle that has visibly taken damage
-    -- contradicts the claim that it cannot be damaged. Same shape as the Teleport branch above -
-    -- the client witness stays visible in dev logs and its durable record is acknowledged either
-    -- way, but only a server-observed state may persist a record.
     if detectionType == 'AntiVehicleGodmode' then
         local corroborated = false
         local observedEngine, observedBody = nil, nil
@@ -15233,8 +12886,6 @@ local function handleSecureDetectionReport(src, body)
                     and bodyOk and type(body) == 'number' and body == body
                 then
                     observedEngine, observedBody = engine, body
-                    -- Undamaged in the server's own view. A godmode vehicle stays pinned at full
-                    -- health through collisions; a genuinely driven one does not.
                     corroborated = engine >= 999.0 and body >= 999.0
                 end
             end
@@ -15256,17 +12907,6 @@ local function handleSecureDetectionReport(src, body)
         )
     end
 
-    -- Frozen-height NoClip candidate (client.lua's noClipLegacy 'height-freeze' strike): a hooked
-    -- GetEntityHeightAboveGround can lie about itself without ever touching replicated position,
-    -- so this cannot be trusted on the client's word alone. Corroborate against the server's own
-    -- OneSync Z before it can persist a ban - same shape as AntiVehicleGodmode above. The
-    -- sampleMovement loop's last snapshot (WailsSessionSecurityPrivate.trustedMovement, exposed by
-    -- reference where that loop declares it) is the "before" point; a fresh read here is "after".
-    -- Matched by reason text, not a dedicated detectionType: 'NoClip' already covers a dozen other
-    -- client-side legacy signatures that are not corroborated this way, same precedent as
-    -- arbitrateWeaponInventoryReport matching one specific reason shape under 'AntiWeaponSpawner'.
-    -- The exact 'Legacy NoClip' prefix keeps this from also swallowing the vehicle sibling branch
-    -- right below, whose reason text shares the same 'frozen height-above-ground' suffix.
     if detectionType == 'NoClip' and type(reason) == 'string'
         and reason:find('Legacy NoClip frozen height-above-ground', 1, true)
     then
@@ -15299,11 +12939,6 @@ local function handleSecureDetectionReport(src, body)
         reason = ('%s (server-observed dz %.2f)'):format(reason, observedDz)
     end
 
-    -- Vehicle mirror of the frozen-height corroboration above (client.lua's vehicle-noclip
-    -- sampler's 'vehicle-height-freeze' strike): same idea, but the "before"/"after" Z must come
-    -- from the occupied vehicle's own OneSync position, not the ped's - readTrustedPlayerState
-    -- already exposes this via current.vehicle.position for the existing vehicle-noclip lane, so
-    -- reusing the ped's position here would silently corroborate against the wrong entity.
     if detectionType == 'NoClip' and type(reason) == 'string'
         and reason:find('Occupied vehicle frozen height-above-ground', 1, true)
     then
@@ -15339,8 +12974,6 @@ local function handleSecureDetectionReport(src, body)
         reason = ('%s (server-observed dz %.2f)'):format(reason, observedDz)
     end
 
-    -- AntiCheatTamper returned through the unconditional containment branch above. The shared
-    -- self-protection set is admitted independently of customer policy; all other types need config.
     reportAndBanPlayer(
         src,
         detectionType,
@@ -15352,18 +12985,10 @@ local function handleSecureDetectionReport(src, body)
     )
 end
 
--- handleNativeProvenanceObservation / native_provenance_observation REMOVED 2026-07-25 along with
--- client.lua's checkNativeProvenance - debug.getinfo(fn,'S').what == 'C' can never be true for any
--- named FiveM native on real FXServer (every one, including framework calls like GetGameTimer, is a
--- generated Lua wrapper around Citizen.InvokeNative - confirmed against the real local
--- citizen/scripting/lua/natives_server.lua), so the check had no possible true-positive case. See
--- client.lua's removal note for the full incident.
-
 local secureMessageHandlers = {
     transport_ready = function(src)
         handleSecureTransportReady(src)
     end,
-    -- The client confirms it holds the routing secret; only then does shared.lua enforce it.
     routing_secret_ack = function(src, body)
         if not allowRequest(src, 'routingsecret') then return end
         if WailsSessionSecurityPrivate.confirmRoutingSecret(src, body) then
@@ -15373,14 +12998,6 @@ local secureMessageHandlers = {
     detection_report = function(src, body)
         handleSecureDetectionReport(src, body)
     end,
-    -- Server-authoritative vehicle lock/unlock. The client only selects a netId + desired state;
-    -- authorization is decided entirely here, never trusted from the client. A vehicle with no
-    -- recorded lock authority yet is claimable only by its actual engine-tracked first network
-    -- owner (NetworkGetFirstEntityOwner - the same native entityCreating already uses for spawn
-    -- attribution at line ~18796) or by a trusted resource's short-lived 'vehicle' action grant
-    -- (the same grant AntiVehicleModifications already consumes for legitimate script edits). Once
-    -- claimed, only that exact connection (src + connectionEpoch, not the bare numeric id - ids get
-    -- recycled) may change it again without a fresh grant.
     vehicle_lock_request = function(src, body)
         if not allowRequest(src, 'vehiclelock') then return end
         if type(body) ~= 'table' then return end
@@ -15414,11 +13031,6 @@ local secureMessageHandlers = {
             sendSecureControl(src, 'vehicle_lock_result', { netId = netId, ok = false, reason = 'not_authorized' })
             return
         end
-        -- ponytail: NetworkGetFirstEntityOwner is a raw source id captured at creation. If that
-        -- player disconnects and the id gets recycled to an unrelated new connection before this
-        -- vehicle is ever locked/unlocked through Wails, the recycled holder passes the check above
-        -- once. Low severity (retargets one stale vehicle's lock authority, no ban/bypass impact);
-        -- closing it fully needs an entityCreating-time capture keyed by license, not just id reuse.
         if isNewRecord
             and WailsSessionSecurityPrivate.vehicleLockTrackedCount >= 512
         then
@@ -15476,13 +13088,6 @@ AddEventHandler('wails:transport:v2:message', function(capability, src, messageT
     handler(src, body, meta)
 end)
 
--- Reverts a vehicle's replicated door-lock status if it drifts from the last state Wails itself
--- authorized (e.g. a mod menu toggling it directly, bypassing vehicle_lock_request entirely). Only
--- walks vehicleLockState, never every vehicle server-wide - see the opt-in comment on that table.
--- No native call in this body yields, so deleting the current key mid-traversal is the one mutation
--- Lua's `next` explicitly allows during pairs() (setting an existing field to nil is fine; adding a
--- new key mid-traversal is not) - no snapshot copy needed here, unlike the weapon-arbitration walk
--- that yields via reportAndBanPlayer.
 CreateThread(function()
     while true do
         Citizen.Wait(1000)
@@ -15501,15 +13106,10 @@ CreateThread(function()
     end
 end)
 
--- Fired when the first client admission pass cannot establish a trustworthy runtime. This event
--- intentionally exists before session credentials do, so it can only reject the connection; it
--- must never write a durable player ban.
 RegisterServerEvent('wails:bootstrapCompromised')
 AddEventHandler('wails:bootstrapCompromised', function(primitiveName)
     local src = source
     local primitive = WailsSessionSecurityPrivate.boundedPublicDiagnostic(primitiveName, 96)
-    -- This is a pre-session, client-authored capability/metadata diagnostic. It can reject an
-    -- untrusted runtime, but it cannot distinguish injection from Cfx/Luraph contract drift.
     logPlayerDev(src, 'rejecting client bootstrap for ' .. src .. ': ' .. primitive)
     WailsSessionSecurityPrivate.disconnectClientSession(
         src,
@@ -15517,9 +13117,6 @@ AddEventHandler('wails:bootstrapCompromised', function(primitiveName)
     )
 end)
 
--- AntiNativeSpoof runtime parity probe (shared.js inside Wails, V8). Static on purpose: the probe
--- must never learn anything from a server-to-client message, which Lua could read too. Stored
--- always, judged only while the detection is active (judgeReplicatedPlayerState).
 RegisterServerEvent('wails:runtimeParity')
 AddEventHandler('wails:runtimeParity', function(token, sequence, data)
     local src = tonumber(source)
@@ -15532,14 +13129,9 @@ AddEventHandler('wails:runtimeParity', function(token, sequence, data)
     WailsSessionSecurityPrivate.acceptRuntimeParitySample(src, token, sequence, data, now)
 end)
 
--- Early static carrier for post-bootstrap findings. It isolates immediately; durable action waits
--- for the authenticated heartbeat copy and the server-side hard-context allowlist.
 RegisterServerEvent('wails:nativeTampered')
 AddEventHandler('wails:nativeTampered', function(context, key)
     local src = source
-    -- This public/static event is only an early containment carrier. Any client resource can emit
-    -- it for its own connection; the independently authenticated heartbeat is the authority for
-    -- classifying a fixed finding as durable mutation evidence or reconnect-only ambiguity.
     local summary
     if context == 'aggregate' and type(key) == 'string' then
         summary = WailsSessionSecurityPrivate.boundedPublicDiagnostic(key, 220)
@@ -15560,10 +13152,6 @@ AddEventHandler('wails:nativeTampered', function(context, key)
     end
 end)
 
--- A wrapped client thread error proves only that this build/runtime failed, not that the player
--- caused it. Accept the diagnostic exclusively from the current token + transport identity, keep
--- the player isolated and replace the session. Turning an ordinary Lua bug into a durable ban made
--- rollout regressions indistinguishable from an explicit tamper witness.
 RegisterServerEvent('wails:scriptError')
 AddEventHandler('wails:scriptError', function(
     sourceLabel,
@@ -15592,9 +13180,6 @@ AddEventHandler('wails:scriptError', function(
     )
 end)
 
--- Wails live-console command surface. RegisterCommand output is visible in the host console, but
--- ExecuteCommand cannot capture stdout for the Panel's remote console. Every response therefore
--- also travels over the existing authenticated log path under the `Wails Command` category.
 WailsSessionSecurityPrivate.writeCommandOutput = function(lines, severity)
     if type(lines) == 'string' then lines = { lines } end
     if type(lines) ~= 'table' or #lines < 1 or #lines > 12 then return false end
@@ -15624,18 +13209,6 @@ WailsSessionSecurityPrivate.writeCommandOutput = function(lines, severity)
     return true
 end
 
--- `wails bypass` shows what the resource actually resolves for the players in front of you.
---
--- It exists because the mechanism this replaced could fail invisibly. The ACE version answered
--- "no" for everybody, and there was no way from the outside to tell a missing grant from a broken
--- lookup - the run that settled it showed `resource.Wails`/`command` reading no at runtime, a grant
--- this resource verifies at boot and refuses to start without. Membership now comes from the
--- authenticated policy snapshot instead, so this prints what that snapshot says and which group a
--- player matched, which is a question with an answer.
---
--- Identifier lines go to the FXServer console only, never through writeCommandOutput: that
--- publishes to the Panel live console, and these are the values an operator copies into a group.
--- The command is already console-only (`source ~= 0` returns above).
 WailsSessionSecurityPrivate.printBypassDiagnostic = function()
     local players = GetPlayers()
     local groups = Wails.RuntimeSettings and Wails.RuntimeSettings.BypassGroups
@@ -15662,8 +13235,6 @@ WailsSessionSecurityPrivate.printBypassDiagnostic = function()
     for _, playerId in ipairs(players) do
         local src = tonumber(playerId)
         if src then
-            -- nil asks "exempt from anything at all", which is the honest summary for a list that
-            -- may be scoped per detection. The per-detection answer is shown underneath.
             local anyExemption = WailsSessionSecurityPrivate.hasGameplayBypass(src)
             if anyExemption then holders = holders + 1 end
             print(('[Wails]   [%s] %s - exempt from anything: %s'):format(
@@ -15671,8 +13242,6 @@ WailsSessionSecurityPrivate.printBypassDiagnostic = function()
                 tostring(GetPlayerName(src) or 'unknown'),
                 anyExemption and 'YES' or 'no'
             ))
-            -- Two detections worth naming: the one this whole investigation started with, and one
-            -- that is deliberately never exemptible, so the difference is visible.
             for _, detectionType in ipairs({ 'NoClip', 'AimBot', 'AntiCheatTamper' }) do
                 print(('[Wails]       %-16s %s'):format(
                     detectionType,
@@ -15683,8 +13252,6 @@ WailsSessionSecurityPrivate.printBypassDiagnostic = function()
             if identifiersOk and type(identifiers) == 'table' then
                 for index = 1, #identifiers do
                     local value = identifiers[index]
-                    -- Never print the IP: FiveM returns it, but it is not something to pin an
-                    -- exemption to and it does not belong in a log.
                     if type(value) == 'string' and not value:match('^ip:') then
                         print(('[Wails]       identifier %s'):format(value))
                     end
@@ -15886,7 +13453,6 @@ RegisterCommand('wails', function(source, args)
     WailsSessionSecurityPrivate.printCommandHelp()
 end, true)
 
--- Keep the old console-only alias for existing operational scripts.
 RegisterCommand('wailsban', function(source, args)
     if source ~= 0 then return end
     WailsSessionSecurityPrivate.runManualBanCommand(
@@ -15895,18 +13461,6 @@ RegisterCommand('wailsban', function(source, args)
     )
 end, true)
 
--- Server-resource integration API. These exports never create a client-triggerable event: the
--- caller must already execute inside another FXServer resource, and the target is always resolved
--- server-side. BanPlayer only acknowledges that the normal pipeline was scheduled; persistence,
--- local caching, evidence policy, offline queueing and DropPlayer stay centralized there.
---
--- A resource boundary is not an authorization boundary: any installed resource can call exports.
--- Permanent bans, logs and the manually parameterized grace API therefore require explicit ACE.
--- ObserveInstalledAction below is the narrow installer-only exception: it accepts only a native
--- from Wails's fixed allowlist and never accepts an action or duration from the caller.
---   add_ace resource.<name> wails.integration.ban allow
---   add_ace resource.<name> wails.integration.log allow
---   add_ace resource.<name> wails.integration.grace allow
 function WailsSessionSecurityPrivate.integrationAuthorized(invokingResource, aceObject)
     if type(invokingResource) ~= 'string'
         or #invokingResource < 1
@@ -15980,18 +13534,6 @@ exports('BanPlayer', function(serverId, reason)
     return true
 end)
 
--- Managed shared.lua/shared.js hook path. This is intentionally separate from the manual ACE API
--- below: the installer marker, running resource identity, fixed native allowlist, Wails-derived
--- action and fixed three-second lifetime are the authorization boundary. A hook cannot choose an
--- action or duration. Spawn hooks create exact one-shot type/hash intents instead of player grants.
--- Ban path for the WaveShield event tokenization installed by stuff/shared/shared.lua.
---
--- BanPlayer cannot serve this: it demands `wails.integration.ban` on the calling resource, and the
--- caller here is every instrumented resource on the server. Modelled on ObserveInstalledAction
--- instead - no ACE, but the caller chooses nothing. The detection type and reason are fixed here,
--- the target must be a live player, and the call is only accepted from a resource the installer
--- actually instrumented, so a compromised script cannot use this to ban arbitrary players for
--- arbitrary reasons.
 exports('ReportInstalledEventViolation', function(serverId, violation, eventName)
     local invokingResource = trustedGetInvokingResource()
     if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then
@@ -16028,9 +13570,6 @@ exports('ReportInstalledEventViolation', function(serverId, violation, eventName
     return true
 end)
 
--- shared.lua (server branch) asks for the secret to enforce on a tokenized event. Same boundary as
--- ReportInstalledEventViolation: only a resource the installer integrated. `false` means "do not
--- enforce", so a refusal, a rate limit or a missing record all fail open. shared.lua caches the answer.
 exports('RoutingSecretFor', function(serverId)
     local invokingResource = trustedGetInvokingResource()
     if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then
@@ -16047,15 +13586,11 @@ exports('RoutingSecretFor', function(serverId)
     return WailsSessionSecurityPrivate.enforcedRoutingSecret(serverId)
 end)
 
--- Private routing: what a plaintext arrival from this sender means. Anything but 'ban' never
--- reports; a refusal here answers 'allow', so every failure keeps today's behaviour.
 exports('PlaintextRouteState', function(serverId)
     local invokingResource = trustedGetInvokingResource()
     if not WailsSessionSecurityPrivate.isInstalledIntegrationResource(invokingResource) then
         return 'allow'
     end
-    -- No rate limit on purpose: it would answer 'allow' under a flood, and a flood is exactly what
-    -- an attacker sending plaintext can produce. The call is a table lookup.
     return WailsSessionSecurityPrivate.plaintextRouteState(serverId)
 end)
 
@@ -16124,11 +13659,6 @@ exports('ObserveInstalledAction', function(nativeName, targetOrDetail, detail)
     return true
 end)
 
--- txAdmin's bundled `monitor` resource must remain byte-identical to the FXServer artifact, so the
--- shared installer deliberately never injects our CreateVehicleServerSetter wrapper into it.
--- monitor nevertheless emits this server-local logger event only after its own menu.vehicle ACE
--- check has completed and immediately before it creates the vehicle. Bind that exact, already
--- authorized action to the connected target and model; a client cannot forge GetInvokingResource.
 AddEventHandler('txsv:logger:menuEvent', function(target, action, allowed, model)
     if trustedGetInvokingResource() ~= 'monitor'
         or GetResourceState('monitor') ~= 'started'
@@ -16193,7 +13723,6 @@ function WailsSessionSecurityPrivate.matchesInstalledEventPattern(eventName, pat
     end
     local star = pattern:find('*', 1, true)
     if not star then return eventName == pattern end
-    -- Match WaveShield's one-glob contract without interpreting Lua pattern characters.
     local prefix = pattern:sub(1, star - 1)
     local suffix = pattern:sub(star + 1)
     if pattern:find('*', star + 1, true) then return false end
@@ -16287,10 +13816,6 @@ exports('CheckInstalledHttpRequest', function(url)
     )
 end)
 
--- Called only by the managed server-side handler wrapper. The invoking resource is derived by Cfx,
--- never supplied by the client, and must carry the installer marker. A valid intent may be consumed
--- once by each installed resource that registered the event, which preserves the rare case where
--- two resources intentionally listen to the same network event while preventing replay in either.
 exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind, payload)
     local invokingResource = trustedGetInvokingResource()
     local targetId = tonumber(serverId)
@@ -16304,10 +13829,6 @@ exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind
     then
         return false
     end
-    -- Session-bound intents are accepted as soon as the protected session exists. Until the later
-    -- heartbeat-ready milestone, keep the original resource bootstrap route live: framework start
-    -- callbacks are themselves required for FiveM to leave "Awaiting scripts". The server closes
-    -- this compatibility lane permanently as soon as the authenticated ready witness arrives.
     local allowed = WailsSessionSecurityPrivate.consumeInstalledServerEventIntent(
         targetId,
         invokingResource,
@@ -16316,15 +13837,10 @@ exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind
         payload
     )
     if allowed then
-        -- The first exact authenticated intent is the resource-scoped bridge handshake. From this
-        -- point onward the temporary bootstrap route is permanently closed for this delivery.
         WailsSessionSecurityPrivate.promoteAutoClientLoaderBootstrap(targetId, invokingResource)
         return true
     end
     if not WailsSessionSecurityPrivate.isInstalledEventProtectionReady(targetId) then
-        -- `payload` is derived by the server-side installed handler wrapper from the actual event
-        -- arguments. Retain the normal serialization bounds during bootstrap without applying
-        -- route/callsite policy that can only become authoritative after the client bridge exists.
         return WailsSessionSecurityPrivate.validInstalledEventPayload(payload)
     end
     if WailsSessionSecurityPrivate.allowInstalledEventJoinCompatibility(
@@ -16354,8 +13870,6 @@ exports('ConsumeInstalledServerEvent', function(eventName, serverId, runtimeKind
     return false
 end)
 
--- shared.lua drop diagnostics. Both halves only ever write a devlog line: a managed resource lost an
--- event here, and why. Never a detection, never a ban, never a decision about the event itself.
 WailsSessionSecurityPrivate.installedDropKinds = {
     ['wails-not-ready'] = 'Wails was not ready',
     ['local-dispatch-blocked'] = 'a local trigger into a network handler was blocked',
@@ -16400,9 +13914,6 @@ exports('ReportInstalledDrop', function(kind, eventName, detail, target)
     return true
 end)
 
--- Server-authoritative short-lived authorization for legitimate scripted state changes. The
--- client has no request event and cannot select a target or duration. Call immediately before the
--- trusted resource performs the action, e.g. exports.Wails:GrantPlayerAction(src, 'movement', 5000).
 exports('GrantPlayerAction', function(serverId, action, durationMs)
     local invokingResource = trustedGetInvokingResource()
     if not WailsSessionSecurityPrivate.integrationAuthorized(
@@ -16455,18 +13966,6 @@ exports('IsPlayerBanned', function(serverId)
     return false, nil
 end)
 
--- ---------------------------------------------------------------------------
--- Exports for detections/other resources that want to log without banning
--- ---------------------------------------------------------------------------
--- Server-side weapon attribution. The client path (wails:installedActionObservation) cannot prove
--- which resource actually called the native: FiveM gives a server no way to resolve the invoking
--- CLIENT resource of a net event, so `originResource` there is a claim, and a signature would not
--- help because shared.lua runs in the same client VM as the attacker. Here it is provable -
--- GetInvokingResource runs inside the server VM - so an integration that attributes through this
--- export cannot be impersonated by a player at all.
---
--- This export alone hardens nothing; it is the alternative. What closes the client path is the
--- strict switch below, which a server only sets once its loadouts attribute through here.
 exports('AttributeWeapon', function(serverId, weaponHash)
     local invokingResource = trustedGetInvokingResource()
     if not WailsSessionSecurityPrivate.integrationAuthorized(
@@ -16489,8 +13988,6 @@ exports('AttributeWeapon', function(serverId, weaponHash)
     then
         return false, 'invalid_target'
     end
-    -- Same bounds the client witness enforces on its claim, for the same reason: both forms are
-    -- accepted because the client normalises names to hashes itself, neither may be unbounded.
     if type(weaponHash) == 'string' then
         if #weaponHash < 1 or #weaponHash > 96 or weaponHash:find('[%c]') then
             return false, 'invalid_weapon'
@@ -16567,43 +14064,7 @@ exports('WailsLog', function(severity, category, message, playerName)
     return true
 end)
 
--- ===========================================================================
--- Live-state broadcast (ehemals stuff/server/live-state.lua)
---
--- Broadcasts a live "who's online right now" snapshot (position, health, ping, status,
--- weapon/ammo/vehicle/speed) to the Panel every LIVE_STATE_INTERVAL_MS, powering the Players
--- "Live" tab and the map. Separate from the heartbeat above (aggregate counts only, 15s) and
--- from the historical roster sync — this is ephemeral, latest-snapshot-only data (Redis + short
--- TTL on the ingress-api side, never persisted to Postgres).
---
--- Runs entirely server-side: OneSync syncs entity state server-side, so GetEntityCoords/etc.
--- work for any connected player's ped without a client round-trip. Wails.GetTrustedPlayerState
--- is the server-authoritative counterpart to the client invoker: a hooked client-side native
--- lies to any client-side check; this reads the identical state server-side (different process,
--- unreachable from a client-side mod menu). This section only exposes trustworthy reads, it does
--- not judge or report anything (no ban calls here — deliberately out of scope).
--- ===========================================================================
-
---- Reads one player's live, server-authoritative state via OneSync. Returns nil (instead of a
---- half-filled table) if their ped isn't valid yet. Every native beyond the core set is guarded
---- with a function-existence check — some documented server natives turned out to be
---- unregistered server-side (confirmed empirically), so nothing is assumed available without a
---- guard; an unavailable native just omits that one field instead of failing the whole read.
---
---- Wrapped in an immediately-invoked function so the optional-native lookups and the two vector
---- readers below live as private upvalues instead of being redone on every call. This is read once
---- per player by the live-state broadcast and once per player per second by the movement lane, so
---- on 64 slots it runs roughly 96 times a second; each run used to do nine `type(_G.Name)` probes
---- for natives whose availability is fixed the moment the artifact starts, and allocate two
---- throwaway closures just to index a vector.
----
---- It stays ONE top-level local, deliberately: this file's main function is at its 200-local
---- ceiling and an extra chunk-scoped local stops the resource from loading outright.
 local readTrustedPlayerState = (function()
-    -- Resolved on first use rather than at load time: this chunk runs before the runtime has
-    -- necessarily registered every server native, and the original per-call probe existed precisely
-    -- because some documented ones turn out to be unregistered server-side. Availability cannot
-    -- change afterwards, so probing once and remembering is equivalent to probing every time.
     local optional = nil
     local function optionalNatives()
         if optional ~= nil then return optional end
@@ -16619,16 +14080,10 @@ local readTrustedPlayerState = (function()
         optional = resolved
         return optional
     end
-    -- Hoisted so the vector reads stop allocating a closure per call. They are pure accessors with
-    -- no captured state, which is why sharing them is safe here - unlike the capsule constructors in
-    -- the client's gameplay fence, nothing about trust depends on their identity.
     local function readVectorXYZ(vector) return vector.x, vector.y, vector.z end
     local function readVectorZ(vector) return vector.z end
 
     return function(playerId)
-    -- GetPlayers() returns source ids as strings. Normalize once before every server-native call:
-    -- some OneSync builds coerce the string while others reject it, which used to turn a single
-    -- live player into an empty dashboard snapshot even though the heartbeat still counted them.
     local targetId = tonumber(playerId)
     if not targetId or targetId < 1 then return nil end
     local natives = optional
@@ -16652,19 +14107,12 @@ local readTrustedPlayerState = (function()
         return nil
     end
 
-    -- GetEntityHealth is ~0-200 with 100 being "dead" for peds, not 0 — normalize to 0-100.
-    -- Optional OneSync getters must not suppress the whole player record when a specific artifact
-    -- does not expose one of them server-side. The live dashboard is display-only; an omitted
-    -- value therefore has a safe neutral fallback and is never used by a detection or a ban.
     local healthOk, rawHealth = trustedPcall(GetEntityHealth, ped)
     local health = healthOk and type(rawHealth) == 'number' and rawHealth == rawHealth
         and math.abs(rawHealth) < math.huge
         and math.max(0, rawHealth - 100)
         or 0
 
-    -- OneSync can replicate IsPedInAnyVehicle(false) one or more frames after the ped is already
-    -- moving with a vehicle. Query the concrete vehicle handle independently so ordinary driving
-    -- cannot be classified as on-foot movement with stale ped velocity.
     local vehicleEntity = 0
     local vehicleProbeKnown = false
     if natives.GetVehiclePedIsIn then
@@ -16682,9 +14130,6 @@ local readTrustedPlayerState = (function()
         anyVehicle = inVehicleOk and value == true
     end
     local inVehicle = vehicleEntity ~= 0 or anyVehicle
-    -- A positive vehicle result is authoritative. A negative result is usable for NoClip only when
-    -- the concrete vehicle getter itself completed; IsPedInAnyVehicle(false) alone is the delayed
-    -- OneSync value which caused the reported false ban.
     local vehicleStateKnown = vehicleProbeKnown or inVehicle
 
     local status = 'ON_FOOT'
@@ -16706,9 +14151,6 @@ local readTrustedPlayerState = (function()
         end
     end
 
-    -- Keep the replicated vertical component separate from scalar speed. During a legitimate
-    -- fall, OneSync may advance coordinates before GetEntitySpeed catches up; the signed Z
-    -- direction still lets the server classify a descent without trusting client telemetry.
     local verticalVelocity = nil
     if natives.GetEntityVelocity then
         local velocityOk, velocity = trustedPcall(natives.GetEntityVelocity, ped)
@@ -16740,10 +14182,6 @@ local readTrustedPlayerState = (function()
         local modelOk, model = pcall(GetEntityModel, vehicleEntity)
         local vSpeedOk, vSpeed = pcall(GetEntitySpeed, vehicleEntity)
         local vHealthOk, vHealth = pcall(GetEntityHealth, vehicleEntity)
-        -- Additive: readTrustedPlayerState's own comment above says future server-side checks may
-        -- rely on every returned field. Same NaN/Inf guard as the ped position above, but a failed
-        -- read only drops this one optional field instead of the whole record - consistent with
-        -- model/speed/health right below, which already tolerate a missing native independently.
         local vPositionOk, vx, vy, vz = pcall(function()
             local coords = GetEntityCoords(vehicleEntity)
             return coords.x, coords.y, coords.z
@@ -16809,8 +14247,6 @@ local readTrustedPlayerState = (function()
     end
 end)()
 
--- This export is intentionally pure OneSync state. Never add client-reported fallback values here:
--- future server-side checks rely on every returned field being read in the FXServer process.
 Wails.GetTrustedPlayerState = readTrustedPlayerState
 
 exports('GetTrustedPlayerState', function(serverId)
@@ -16819,17 +14255,9 @@ exports('GetTrustedPlayerState', function(serverId)
     return readTrustedPlayerState(targetId)
 end)
 
--- Reserve the diagnostic state slot before the public Wails table is metatable-locked below.
--- The state table itself remains mutable; only the top-level API table is protected.
 Wails.NativeWatch = Wails.NativeWatch or {}
 
--- This is the only intentionally public server-side Wails API slot. Freeze and periodically restore
--- it so same-environment code cannot silently replace the trusted OneSync reader while keeping the
--- public table identity unchanged.
 local trustedGetTrustedPlayerState = readTrustedPlayerState
--- Exposed for handleSecureDetectionReport, defined earlier in this file and unable to see this
--- local directly. Prefer this trusted alias over the public Wails.GetTrustedPlayerState slot for
--- the same reason the periodic restore below exists: this reference cannot be replaced later.
 WailsSessionSecurityPrivate.trustedGetTrustedPlayerState = trustedGetTrustedPlayerState
 local trustedServerWailsTable = Wails
 local SERVER_WAILS_METATABLE_LOCK = 'Wails:server-locked'
@@ -16844,11 +14272,6 @@ setmetatable(trustedServerWailsTable, serverWailsMetatable)
 CreateThread(function()
     local trustedDebugGetMetatable = debug and debug.getmetatable
     local trustedDebugSetMetatable = debug and debug.setmetatable
-    -- FiveM's debug.getmetatable IS getmetatable and honours __metatable, so it returns the lock
-    -- string, never serverWailsMetatable: the identity check below would "restore" every second
-    -- forever. Same boot probe as the client (Trusted.metatableIntrospectionTrusted): only compare
-    -- when the runtime can answer. A blind runtime also refuses to swap a protected metatable, so
-    -- the lock itself is the protection there.
     if trustedDebugGetMetatable then
         local probeMetatable = { __metatable = false }
         local probe = setmetatable({}, probeMetatable)
@@ -16873,16 +14296,10 @@ CreateThread(function()
     end
 end)
 
--- Panel-only view model. Some OneSync builds omit speed/ammo/model reads, so the live dashboard may
--- use the authenticated client's bounded display snapshot as a fallback. This function must never
--- be consumed by detections or ban decisions.
 local function readPlayerState(playerId)
     local state = readTrustedPlayerState(playerId)
     if not state then return nil end
 
-    -- `ped`, vehicleStateKnown and verticalVelocity are deliberately retained by
-    -- Wails.GetTrustedPlayerState for server-side authority checks below, but are not part of the
-    -- Panel wire contract. The ingress uses a strict schema, so no internal field may be forwarded.
     state.ped = nil
     state.vehicleStateKnown = nil
     state.verticalVelocity = nil
@@ -16899,9 +14316,6 @@ local function readPlayerState(playerId)
     return state
 end
 
--- Wrapped so the ingress dispatch closure is built once instead of once per broadcast. It captures
--- nothing, so hoisting it changes only the allocation; the call still goes through callIngress with
--- the same request id and timeout. One top-level local either way, which this file cannot exceed.
 local broadcastLiveState = (function()
     local function dispatchLiveState(playersJson, requestId)
         ingress():wailsSyncLiveState(playersJson, requestId)
@@ -16913,16 +14327,10 @@ local broadcastLiveState = (function()
     for _, playerId in ipairs(connectedPlayers) do
         local ok, state = pcall(readPlayerState, playerId)
         if ok and state then
-            -- Direct index rather than table.insert: this runs once per connected player on every
-            -- broadcast, and table.insert is a function call plus a length probe to do the same
-            -- thing. The counter is local, so the length is already known.
             players[#players + 1] = state
         elseif not ok then
-            -- readPlayerState threw (some native call failed) — logged so a dropped player is
-            -- visible instead of just silently missing from the batch.
             logDev(('live-state: failed to read player %s: %s'):format(tostring(playerId), tostring(state)))
         end
-        -- ok and not state means GetPlayerPed was 0 (still spawning) — expected, not logged.
     end
 
     local result = callIngress(
@@ -16937,7 +14345,6 @@ local broadcastLiveState = (function()
     end
 end)()
 
--- Live-state loop with dynamic interval
 CreateThread(function()
     while true do
         Wait(getLiveStateInterval())
@@ -16947,18 +14354,6 @@ CreateThread(function()
     end
 end)
 
--- ===========================================================================
--- WebRTC relay (ehemals stuff/server/webrtc.lua)
---
--- Forwards WebRTC signaling both directions between the Panel and a specific player's NUI.
--- FiveM -> Panel: request/reply via Wails.CallIngress. Panel -> FiveM: server push
--- (TriggerEvent('wails:push:<type>', ...) from ingress.js), each targeted at one specific
--- player (data.playerId), never broadcast.
--- ===========================================================================
-
--- Safe JSON decode for all downstream/client payloads: json.decode succeeds on scalars too
--- (e.g. '5' / 'true' / 'null'), so a subsequent field index like data.streamId would raise
--- "attempt to index a number value". Return nil unless the payload decodes to a table.
 local function decodeJsonTable(payloadJson)
     if type(payloadJson) ~= 'string' or #payloadJson == 0 or #payloadJson > 196608 then return nil end
     local ok, data = pcall(json.decode, payloadJson)
@@ -16966,8 +14361,6 @@ local function decodeJsonTable(payloadJson)
     return data
 end
 
--- Panel configuration changes are pushed over the already-authenticated ingress socket so an
--- open server session does not keep a stale gameplay-proof setting until its next reconnect.
 AddEventHandler('wails:push:configuration:update', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:configuration:update') then return end
     if not WailsSessionSecurityPrivate.authConfigurationReady then
@@ -17020,9 +14413,6 @@ AddEventHandler('wails:push:configuration:update', function(capability, payloadJ
         return
     end
     if policy.policyRevision ~= currentRevision + 1 then
-        -- A missing revision proves at least one downstream notification was lost. Do not guess
-        -- which partial state is newest: close admission immediately and ask the DB-backed
-        -- getPolicy path for one full authoritative snapshot.
         WailsSessionSecurityPrivate.policySynchronized = false
         lockProtectionGate('authenticated policy revision gap')
         CreateThread(function()
@@ -17050,9 +14440,6 @@ AddEventHandler('wails:push:configuration:update', function(capability, payloadJ
     end
 end)
 
--- NUI -> client -> server evidence relay. Every phase must match a capture the server itself
--- initiated for this exact source; a client can never upload arbitrary evidence for another
--- player or attach a clip to a ban of its choosing.
 function WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, reason, retryable)
     if pendingEvidenceCaptures[src] ~= capture then return false end
     pendingEvidenceCaptures[src] = nil
@@ -17096,11 +14483,6 @@ local function handleSecureEvidenceUpload(src, data)
         return
     end
 
-    -- A capture failure is not a ban failure. This authenticated, capture-bound phase closes the
-    -- local evidence window immediately so the already-durable ban can continue without waiting
-    -- for requestBanEvidence's 45-second safety timeout. It intentionally bypasses the evidence
-    -- rate bucket: a player who is already being banned can only discard their optional clip and
-    -- accelerate their own kick, never affect another source or cancel the basis ban.
     if data.phase == 'abort' then
         local failureCode = type(data.failureCode) == 'string'
             and clientEvidenceFailureCodes[data.failureCode] == true
@@ -17120,9 +14502,6 @@ local function handleSecureEvidenceUpload(src, data)
         WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'gameplay proof disabled during capture')
         return
     end
-    -- Diagnostic only (temporary): every early-return in this handler needs a terminal outcome.
-    -- The NUI callback confirms local enqueue/crypto completion, not application-level acceptance
-    -- here, so a rejected capture must resolve the ban worker instead of leaving it until timeout.
     if not allowRequest(src, 'evidence') then
         logDev('evidence upload REJECTED src=' .. tostring(src) .. ': rate limited')
         WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'evidence upload rate limited')
@@ -17147,8 +14526,6 @@ local function handleSecureEvidenceUpload(src, data)
         local payload = json.encode({
             captureId = capture.captureId,
             playerId = src,
-            -- Freeze identity at the durable ban boundary. Reading the numeric source again here
-            -- could attach a late chunk to a replacement connection after source reuse.
             playerName = capture.playerName,
             playerLicense = capture.playerLicense,
             detectionType = capture.detectionType,
@@ -17165,10 +14542,6 @@ local function handleSecureEvidenceUpload(src, data)
         else
             capture.phase = 'streaming'
             capture.beganAt = GetGameTimer()
-            -- All evidence phases use separate latent transfers. A local NUI send receipt proves
-            -- only that Cfx accepted the transfer, not that the server processed it before the
-            -- next transfer. Explicitly acknowledge the durable begin boundary before ui.js sends
-            -- chunk zero, otherwise a faster chunk can overtake begin and abort a valid capture.
             local acknowledged = sendSecureControl(src, 'evidence_upload_ack', {
                 captureId = capture.captureId,
                 nextChunk = capture.nextChunk,
@@ -17194,9 +14567,6 @@ local function handleSecureEvidenceUpload(src, data)
             WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, 'out-of-order or invalid chunk')
             return
         end
-        -- ui.js's 32KiB raw latent chunk base64-encodes to 43692 chars. 46000 leaves strict
-        -- encoding margin and stays under ingress.js's 64KiB evidence_upload kind limit, which is
-        -- the ceiling that actually bites first - well before the 192KiB transport frame cap.
         if type(data.chunkBase64) ~= 'string'
             or #data.chunkBase64 == 0
             or #data.chunkBase64 > 46000
@@ -17229,9 +14599,6 @@ local function handleSecureEvidenceUpload(src, data)
             capture.nextChunk = capture.nextChunk + 1
             capture.lastChunkAt = GetGameTimer()
             if capture.firstChunkAt == nil then capture.firstChunkAt = capture.lastChunkAt end
-            -- Replace the browser's former blind 20ms-per-frame throttle with a real bounded
-            -- application window. The acknowledgement is emitted only after ingress.js accepted
-            -- this chunk into the local FXServer spool; one latent frame may be in flight.
             if capture.nextChunk % WailsSessionSecurityPrivate.evidenceAckWindowChunks == 0 then
                 local acknowledged = sendSecureControl(src, 'evidence_upload_ack', {
                     captureId = capture.captureId,
@@ -17248,7 +14615,6 @@ local function handleSecureEvidenceUpload(src, data)
             end
         end
     elseif data.phase == 'finalize' then
-        -- 4MiB max clip / 16KiB latent chunks (see ui.js and ingress handlers) = 256 chunks.
         if capture.phase ~= 'streaming'
             or type(data.totalChunks) ~= 'number'
             or data.totalChunks < 0
@@ -17262,9 +14628,6 @@ local function handleSecureEvidenceUpload(src, data)
         end
         capture.phase = 'finalizing'
         capture.finalizeAt = GetGameTimer()
-        -- No separate screenshot phase anymore. Finalize now waits only for ingress.js to fsync
-        -- and atomically mark the local clip complete; remote ingress upload is replayed from that
-        -- durable server cache and no longer owns the player's kick latency.
         local payload = json.encode({
             captureId = capture.captureId,
             totalChunks = math.floor(data.totalChunks),
@@ -17273,10 +14636,6 @@ local function handleSecureEvidenceUpload(src, data)
             ingress():wailsEvidenceFinalize(payloadJson, requestId)
         end, 15000, payload)
 
-        -- callIngress yields. The old connection may drop and a new player can reuse this numeric
-        -- source with its own capture before the finalize ACK returns. Only the exact capture object
-        -- that started this await may clear/resolve the slot; playerDropped/timeout already resolve
-        -- the old promise independently.
         local stillCurrentCapture = pendingEvidenceCaptures[src] == capture
         local windowCloseOk, windowClosed = pcall(function()
             return ingress():wailsTransportSetEvidenceWindow(src, capture.captureId, false)
@@ -17339,9 +14698,6 @@ local function sanitizeClientLiveState(data, src)
     if type(data.ammo) == 'number' and data.ammo == data.ammo and data.ammo >= 0 and data.ammo <= 100000 then
         state.ammo = math.floor(data.ammo)
     end
-    -- Raw GetEntityHealth range (0-200ish, 100 = dead baseline), left unnormalized here just like
-    -- weapon/ammo above; the telemetry-divergence comparison normalizes both sides together with
-    -- the same max(0, raw-100) rule readTrustedPlayerState already uses.
     if type(data.health) == 'number' and data.health == data.health
         and data.health >= 0 and data.health <= 1000
     then
@@ -17371,7 +14727,6 @@ local function sanitizeClientLiveState(data, src)
         end
         if next(vehicle) then state.vehicle = vehicle end
     end
-    -- GetGameplayCamRot(2) in degrees, only for the camera anti-spoof comparison.
     if type(data.camRot) == 'table' then
         local cx, cz = data.camRot.x, data.camRot.z
         if type(cx) == 'number' and type(cz) == 'number' and cx == cx and cz == cz
@@ -17380,7 +14735,6 @@ local function sanitizeClientLiveState(data, src)
             state.camRot = { x = cx, z = cz, scriptCam = data.camRot.scriptCam == true }
         end
     end
-    -- Skip conditions the client's gameplay lanes exempt on, only for AntiSkipStateSpoof.
     if type(data.skip) == 'table' then
         state.skip = {
             cutscene = data.skip.cutscene == true,
@@ -17396,10 +14750,6 @@ local function sanitizeClientLiveState(data, src)
             state.skip.model = model
         end
     end
-    -- The client repeats the same three fingerprints in every frame (1/s). What follows is a pure
-    -- function of their (type, value) pairs, so when they equal the last triple this player had
-    -- accepted, the result is rebuilt from that triple instead of matched, de-duplicated, sorted
-    -- and concatenated again: same order, same tables, same signature.
     local memo = src and WailsSessionSecurityPrivate.liveStateIdentifierMemo[src]
     local given = data.extraIdentifiers
     if memo and type(given) == 'table' and #given == 3 then
@@ -17460,10 +14810,6 @@ local function sanitizeClientLiveState(data, src)
     return state
 end
 
--- Client telemetry payload values are display-only and separately rate-limited. They are never a
--- trusted input for detections or bans. A frame only counts as the second liveness channel if it
--- also carries the Lua-side monotonic counter that the authenticated heartbeat later corroborates;
--- a NUI-side loop of fresh AES-GCM live_state frames can no longer stand in for the real Lua thread.
 local PLAYER_LIVE_STATE_DEVLOG = {
     maxEntries = 8,
     maxMessageLength = 512,
@@ -17481,11 +14827,7 @@ local function collectLiveStateDevLogs(src, entries)
             and type(entry.message) == 'string'
             and #entry.message > 0
         then
-            -- Keep client text explicitly marked and server-timestamped. It is diagnostic data,
-            -- never a detection input, and only reaches the staff-only player-devlog stream.
             pushPlayerDevLog(src, entry.severity, 'client: ' .. entry.message:sub(1, PLAYER_LIVE_STATE_DEVLOG.maxMessageLength))
-            -- Clientloader anomalies are what a stuck join is diagnosed from; show them on the
-            -- console too (DevMode only), next to the server-side clientloader timings.
             if entry.message:sub(1, 13) == 'clientloader:' then
                 logDev(('client %s %s'):format(tostring(src), entry.message:sub(1, PLAYER_LIVE_STATE_DEVLOG.maxMessageLength)))
             end
@@ -17523,10 +14865,7 @@ local function handleSecureLiveState(src, data)
         secureLiveStateCounters[src] = luaCounter
         clientLiveState[src] = state
         local acceptedAt = GetGameTimer()
-        -- When this claim arrived, for the held-weapon comparison: an old claim is "no comparison".
         state.receivedAt = acceptedAt
-        -- AntiSkipStateSpoof judges a pair of consecutive claims. Copy the fields, never the table:
-        -- a reference would chain every claim of the session.
         if previous then
             state.previousSkip = previous.skip
             state.previousReceivedAt = previous.receivedAt
@@ -17535,9 +14874,6 @@ local function handleSecureLiveState(src, data)
         WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(acceptedAt)
         noteAcceptedLiveState(src, acceptedAt)
         collectLiveStateDevLogs(src, data.devLogs)
-        -- Player diagnostics share this already authenticated lane instead of opening another
-        -- client-triggered event. The actual panel upload runs in a separate thread so ingress
-        -- latency cannot delay live-state liveness accounting.
         flushPlayerDevLogForSource(src)
         if state.identifierSignature and state.identifierSignature ~= previousIdentifierSignature then
             Wails.SyncPlayerIdentifiers(src, true)
@@ -17546,9 +14882,6 @@ local function handleSecureLiveState(src, data)
 end
 secureMessageHandlers.live_state = handleSecureLiveState
 
--- Operator notice for server events the client dropped because their sender was not verified. Off
--- unless the server sets `wails_event_drop_notice 1`; one line per resource and event every five
--- minutes, so a flooding event cannot fill the console.
 WailsSessionSecurityPrivate.eventDropNoticeAt = {}
 WailsSessionSecurityPrivate.eventDropNoticeCount = 0
 function WailsSessionSecurityPrivate.emitEventDropNotice(resource, eventName)
@@ -17575,8 +14908,6 @@ function WailsSessionSecurityPrivate.emitEventDropNotice(resource, eventName)
     )
 end
 
--- shared.lua drop diagnostics from the client (see ReportInstalledDrop in client.lua). The client
--- names its own resource, so the line is a claim, and it is only ever written to that player's devlog.
 secureMessageHandlers.installed_drop = function(src, body)
     if not allowRequest(src, 'installeddrop') or type(body) ~= 'table' then return end
     local resource = body.resource
@@ -17591,10 +14922,6 @@ secureMessageHandlers.installed_drop = function(src, body)
     end
 end
 
--- Stores one authenticated client claim about which ped the client thinks it is driving. It makes
--- no decision: the OneSync sampler is the only place that compares it against the server's own
--- read. A malformed or replayed body is dropped silently and is never enforcement evidence - an
--- authenticated frame with a bad body proves a broken or mixed runtime session, not a cheat.
 secureMessageHandlers.ped_identity = function(src, body)
     if not allowRequest(src, 'pedidentity') or type(body) ~= 'table' then return end
     local sequence = tonumber(body.seq)
@@ -17610,8 +14937,6 @@ secureMessageHandlers.ped_identity = function(src, body)
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
     if epoch == nil then return end
     local previous = WailsSessionSecurityPrivate.pedIdentitySamples[src]
-    -- Strictly increasing per connection. Without this a replayed frame could supply the second
-    -- "independent" confirmation the lane requires from what is really one observation.
     if type(previous) == 'table' and previous.connectionEpoch == epoch
         and type(previous.sequence) == 'number' and sequence <= previous.sequence
     then
@@ -17651,9 +14976,6 @@ function WailsSessionSecurityPrivate.pruneWebrtcStreams(src, now)
             and elapsed > WailsSessionSecurityPrivate.webrtcClosingTtlMs
         )
         if expired then
-            -- A registry lease may expire, but the NUI PeerConnection does not disappear with the
-            -- Lua table entry. Close it through the encrypted channel before releasing the slot;
-            -- otherwise four forgotten five-minute streams can coexist with four newly-issued ones.
             local stopped = sendSecureControl(src, 'webrtc_stop_stream', { streamId = streamId })
             state.streams[streamId] = nil
             state.streamCount = math.max(0, state.streamCount - 1)
@@ -17922,10 +15244,6 @@ local function relayToTargetPlayer(payloadJson, messageType, streamAction)
         end
         registeredNew = existing == nil
     elseif streamAction == 'stop' then
-        -- An authorized stop must remain valid for an active issued stream even after the
-        -- signaling lease elapsed. Normal active streams have no signaling traffic after setup;
-        -- pruning them before this lookup used to discard the only binding and leave the NUI peer
-        -- running forever.
         local playerState = WailsSessionSecurityPrivate.webrtcClientSessions[playerId]
         if not playerState or not playerState.streams[data.streamId] then
             logDev(('webrtc: rejected %s push for unissued stream'):format(messageType))
@@ -17940,7 +15258,6 @@ local function relayToTargetPlayer(payloadJson, messageType, streamAction)
         if stream.phase == 'signaling' then stream.lastSeenAt = GetGameTimer() end
     end
 
-    -- Re-encode inside the encrypted per-player control session; no static client event remains.
     if not sendSecureControl(playerId, messageType, data) then
         if registeredNew then
             WailsSessionSecurityPrivate.removeWebrtcStream(playerId, data.streamId)
@@ -17967,9 +15284,6 @@ AddEventHandler('wails:push:webrtc:start_stream_request', function(capability, p
         return
     end
 
-    -- `probeId` only exists on the private heartbeat-recovery path. Bind the Panel-created
-    -- stream id before it reaches the NUI, so a later connected status must match both values.
-    -- Ordinary staff-initiated multistream traffic has no probeId and keeps its old behavior.
     if data.probeId ~= nil then
         local playerId = WailsSessionSecurityPrivate.resolveBoundPlayerTarget(data, 'playerId')
         local probe = playerId and heartbeatWebrtcProbes[playerId] or nil
@@ -18071,8 +15385,6 @@ local function handleSecureWebrtcClientEvent(src, body)
         payload = payload,
     })
     if not queued then
-        -- Never silently drop a valid answer/Trickle-ICE burst. A bounded overflow aborts this
-        -- server-issued stream, releases its queue entries and closes the NUI peer.
         WailsSessionSecurityPrivate.abortWebrtcStream(
             src,
             playerState,
@@ -18091,11 +15403,6 @@ local function handleSecureWebrtcClientEvent(src, body)
 end
 secureMessageHandlers.webrtc_client_event = handleSecureWebrtcClientEvent
 
--- Panel-initiated ban of a connected player (dashboard Live-Players tab → downstream push, same
--- generic channel as remote console / WebRTC). The Panel is the trust boundary (owner/admin auth
--- on the route), so this is safe to act on directly. Target is the live player's FXServer server
--- id; it runs through the normal pipeline (Panel ban record + drop + local identifier cache so the
--- player can't rejoin). A stale id (player already left) is a harmless no-op.
 AddEventHandler('wails:push:player:ban', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:player:ban') then return end
     local data = decodeJsonTable(payloadJson)
@@ -18120,8 +15427,6 @@ AddEventHandler('wails:push:player:ban', function(capability, payloadJson)
     reportAndBanPlayer(serverId, 'Manuell', reason, true)
 end)
 
--- Panel-initiated kick uses the same connection-bound target identity as a live ban but never
--- enters the ban pipeline or identifier cache. The player may reconnect immediately.
 AddEventHandler('wails:push:player:kick', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:player:kick') then return end
     local data = decodeJsonTable(payloadJson)
@@ -18141,9 +15446,6 @@ AddEventHandler('wails:push:player:kick', function(capability, payloadJson)
     DropPlayer(serverId, '[WailsAC]\nYou were kicked by a server administrator.')
 end)
 
--- Panel-initiated private messages use the same connection-bound target identity as live
--- moderation actions. Delivery then enters this player's encrypted server-to-client control
--- session and the client mirrors it into the existing NUI page; there is no broadcast event.
 AddEventHandler('wails:push:player:message', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:player:message') then return end
     local data = decodeJsonTable(payloadJson)
@@ -18183,36 +15485,7 @@ AddEventHandler('wails:push:player:message', function(capability, payloadJson)
     end
 end)
 
--- ===========================================================================
--- Native value watcher — Panel-triggered, admin/dev-only diagnostic tool.
---
--- Toggled ONLY from the Panel (Live-Players tab), gated there to Wails staff/admin — this server
--- never starts a watch on its own and a client can never request to be watched. On enable, this
--- server targets ONE connected player's client (see client.lua's own native-watch section) via
--- TriggerClientEvent, which runs a large best-effort Is*/Get*(ped) native list locally (client
--- context has more of these reliably; see client.lua header for why) and reports value CHANGES
--- back over wails:reportNativeWatch — validated/capped here like any other client-triggered event
--- (this is a NEW client->server channel, so it gets the same B1/B3-style discipline as detection
--- reports: session token check, rate limit, and a strict shape/size cap on the reported data).
---
--- On top of relaying the client's own reports, this section ALSO runs its own periodic, purely
--- server-authoritative cross-check for the small subset of natives OneSync makes readable server-
--- side (see readPlayerState above) — e.g. IsPedInAnyVehicle. If the client's reported value and
--- this server's own OneSync-read value disagree for >= NATIVE_WATCH_MISMATCH_THRESHOLD_MS, that's
--- logged as a distinct "mismatch" entry: a client native lying about entity state (the classic
--- symptom of a client-side native hook) shows up here even though this file can never see the hook
--- itself. No judgment/ban is made here — same as Wails.GetTrustedPlayerState, this only exposes a
--- trustworthy signal for a human (or a future Wails.Report-based detection) to act on.
--- ===========================================================================
-
--- Keep the state on Wails rather than introducing another local in the fused
--- top-level chunk. Lua counts the chunk's locals against its 200-register limit;
--- the callback wiring remains grouped in this lexical scope.
 do
--- `Wails.NativeWatch` is deliberately reserved before the public Wails table is locked. It is
--- therefore already a table here, so an `or { defaults... }` initializer would silently skip every
--- limit and make sanitizeChanges compare its numeric index against nil. Assign the fixed limits to
--- the reserved table explicitly.
 Wails.NativeWatch = Wails.NativeWatch or {}
 Wails.NativeWatch.CHECK_INTERVAL_MS = 500
 Wails.NativeWatch.MISMATCH_THRESHOLD_MS = 1000
@@ -18220,23 +15493,12 @@ Wails.NativeWatch.MAX_CHANGES_PER_REPORT = 50
 Wails.NativeWatch.MAX_NATIVE_NAME_LEN = 64
 Wails.NativeWatch.MAX_STRING_VALUE_LEN = 128
 
--- [serverId] = true while a watch session is active for that player.
 Wails.NativeWatch.active = {}
--- Monotonic per-player control revision. This is sent both in the atomic wails:init envelope and
--- on live toggles, so a delayed/stale server event cannot re-enable or disable the watcher.
 Wails.NativeWatch.revisions = {}
--- [serverId] = { [nativeName] = lastReportedValue } — cache of the client's own latest reports,
--- read by the cross-check loop below.
 Wails.NativeWatch.lastClientValue = {}
--- [serverId] = { [nativeName] = GetGameTimer() timestamp a disagreement was FIRST observed }.
 Wails.NativeWatch.mismatchSince = {}
--- [serverId] = { [nativeName] = true } once a sustained mismatch has been reported, so it isn't
--- re-reported every check tick — cleared as soon as the values agree again.
 Wails.NativeWatch.mismatchReported = {}
 
--- The subset of watched natives this server can ALSO read itself via OneSync (single ped arg,
--- same trust model as readPlayerState). Deliberately small and extensible — only add an entry once
--- you've confirmed the native is genuinely server-readable under OneSync on this build.
 Wails.NativeWatch.crossCheckNatives = {
     IsPedInAnyVehicle = function(ped) return IsPedInAnyVehicle(ped, false) end,
     IsPedSwimming = function(ped) return IsPedSwimming(ped) end,
@@ -18322,10 +15584,6 @@ function Wails.NativeWatch.isSimpleScalar(v)
     return false
 end
 
---- Client-reported change entries are fully client-controlled input on a NEW channel — never
---- trust the shape/size blindly. Caps the array length, restricts `native` to a short plain
---- string, and restricts `from`/`to` to simple JSON scalars (no nested tables/huge strings). Drops
---- individual malformed entries rather than rejecting the whole batch.
 function Wails.NativeWatch.sanitizeChanges(changes)
     if type(changes) ~= 'table' then return nil end
     local sanitized = {}
@@ -18343,8 +15601,6 @@ function Wails.NativeWatch.sanitizeChanges(changes)
     return sanitized
 end
 
--- Panel -> this server: start/stop watching one connected player. `enabled=false` for a player not
--- currently watched, or a stale/disconnected serverId, is a harmless no-op either way.
 AddEventHandler('wails:push:player:watchNatives', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:player:watchNatives') then return end
     local data = decodeJsonTable(payloadJson)
@@ -18372,12 +15628,8 @@ AddEventHandler('wails:push:player:watchNatives', function(capability, payloadJs
     end
 end)
 
--- Client -> this server: periodic batch of native value changes from the watched client's own
--- local loop (see client.lua). Hardened like any other client-triggered event.
 function Wails.NativeWatch.handleSecure(src, body)
     if not Wails.NativeWatch.active[src] then
-        -- Not currently being watched (never started, or already stopped/disconnected) — don't
-        -- trust a client's own claim about whether it should be reporting.
         logDev('ignoring native-watch report from ' .. src .. ': not currently watched')
         return
     end
@@ -18410,9 +15662,6 @@ function Wails.NativeWatch.handleSecure(src, body)
 end
 secureMessageHandlers.native_watch = Wails.NativeWatch.handleSecure
 
--- Native-invariant findings are client telemetry, not ban proof. Keep the accepted shape tiny,
--- correlate only with non-sensitive server context and persist it through the protected devlog
--- path. The independent server-side gameplay workers remain the only enforcement authority.
 secureMessageHandlers.native_invariant = function(src, body)
     if not allowRequest(src, 'nativeinvariant') or type(body) ~= 'table' then return end
     local allowedRules = {
@@ -18480,9 +15729,6 @@ AddEventHandler('playerDropped', function()
     Wails.NativeWatch.revisions[src] = nil
 end)
 
--- Server-authoritative cross-check loop: compares the watched client's latest self-reported value
--- against this server's own OneSync read for the natives in CROSS_CHECK_NATIVES, and reports a
--- sustained (>= NATIVE_WATCH_MISMATCH_THRESHOLD_MS) disagreement exactly once per mismatch episode.
 CreateThread(function()
     while true do
         Wait(Wails.NativeWatch.CHECK_INTERVAL_MS)
@@ -18509,10 +15755,6 @@ CreateThread(function()
                                     ) >= Wails.NativeWatch.MISMATCH_THRESHOLD_MS then
                                         Wails.NativeWatch.mismatchReported[serverId] = Wails.NativeWatch.mismatchReported[serverId] or {}
                                         Wails.NativeWatch.mismatchReported[serverId][nativeName] = true
-                                        -- native-watch test print, silenced 2026-07-23 (was already DEV-gated via logDev)
-                                        -- logDev(('native-watch MISMATCH %s for %s: client=%s server=%s'):format(
-                                        --     nativeName, tostring(serverId), tostring(clientValue), tostring(serverValue)
-                                        -- ))
                                         Wails.NativeWatch.sendReport(serverId, { {
                                             native = nativeName,
                                             from = clientValue,
@@ -18523,8 +15765,6 @@ CreateThread(function()
                                     end
                                 end
                             else
-                                -- Values agree again — clear tracking so a NEW sustained mismatch
-                                -- later is reported as its own episode.
                                 if Wails.NativeWatch.mismatchSince[serverId] then Wails.NativeWatch.mismatchSince[serverId][nativeName] = nil end
                                 if Wails.NativeWatch.mismatchReported[serverId] then Wails.NativeWatch.mismatchReported[serverId][nativeName] = nil end
                             end
@@ -18536,16 +15776,7 @@ CreateThread(function()
     end
 end)
 
-end -- native-watch scope
-
--- ===========================================================================
--- Remote console (ehemals stuff/server/console.lua)
---
--- Executes a command sent from the Panel via FXServer's ExecuteCommand native and reports back
--- a confirmation log entry over the existing log path (Console page). Arrives as a server push
--- (Panel -> FiveM), same generic downstream channel as WebRTC. ExecuteCommand gives no return
--- value / captured stdout, so this reports only that the command ran (or didn't), not its output.
--- ===========================================================================
+end
 
 AddEventHandler('wails:push:console:execute', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:console:execute') then return end
@@ -18589,16 +15820,6 @@ AddEventHandler('wails:push:console:execute', function(capability, payloadJson)
     end
 end)
 
--- Code/data watermark (forensic only, owner-triggered from the Panel, AGENTS.md
--- "Resource-Interlock"). Written to a local file that is deliberately NOT one of
--- INTEGRITY_CHECK_FILES/UPDATE_REQUIRED_FILES/interlockFiles above, so it never affects the
--- anti-crack hash check, the updater, or the resource-interlock mesh - it carries no
--- gameplay/auth weight, proves nothing except "which license this folder came from" if it ever
--- leaks. The value itself is an HMAC computed Panel-side; this file never sees the key that
--- produced it and cannot forge a different license's mark from a captured one.
--- WailsSessionSecurityPrivate field rather than any new local (even block-scoped/do-end - the
--- main chunk is already at its 200-local ceiling by this point in the file, leaving no headroom
--- for one more anywhere past here).
 WailsSessionSecurityPrivate.watermarkFilePath = 'stuff/server/.wails-watermark'
 AddEventHandler('wails:push:license_watermark', function(capability, payloadJson)
     if not guardInternalEvent(capability, 'wails:push:license_watermark') then return end
@@ -18625,13 +15846,6 @@ AddEventHandler('wails:push:license_watermark', function(capability, payloadJson
     logDev('watermark: written')
 end)
 
--- =============================================================================
--- Legacy server-authoritative detection suite
---
--- Active predecessor checks are rewritten onto the current policy and ban pipeline. No legacy
--- ban event, state bag, config transport or client-selected target survives this port. Every path
--- is gated only by its own Panel toggle.
--- =============================================================================
 ;(function()
     local rateWindows = {}
     local aggregateRateWindows = {}
@@ -18641,20 +15855,11 @@ end)
     local projectileOwnerStrikes = {}
     local weaponBlacklistStrikes = {}
     local burnPlayerStrikes = {}
-    -- Shared by the net-event checks that act on an entity the sender does not own. One table,
-    -- keyed per concern inside, because every separate local costs a slot against this closure's
-    -- 200-local limit.
     local foreignEntityEventStrikes = {}
     local pedTaskHijackLimits = {
         playerStrikes = 3,
-        -- Distinct NPCs, not events: a heist/guard script legitimately re-tasks a handful of
-        -- migrated guards, a puppeteering menu sweeps the whole ped pool.
         npcDistinctPedsForBan = 8,
         windowMs = 10000,
-        -- eTaskType indices (alloc8or eTaskType). givePedScriptedTaskEvent's taskId is documented
-        -- by CFX as the GetIsTaskActive id. Only tasks that turn a ped against someone: combat,
-        -- shooting/aiming, melee, arrest, vehicle attacks. If the id space ever differs, this set
-        -- simply never matches and the NPC lane fails open.
         aggressionTasks = {
             [62] = true, [63] = true, [128] = true, [200] = true, [286] = true, [289] = true,
             [290] = true, [295] = true, [296] = true, [307] = true, [314] = true, [343] = true,
@@ -18662,16 +15867,9 @@ end)
             [485] = true, [486] = true,
         },
     }
-    -- Server lanes over values the game client synchronises to the server (player game-state and
-    -- camera sync nodes, OneSync positions, vehicle health). A hook that lies to Wails' own client
-    -- checks does not change them. One table: every separate local costs a slot against this
-    -- closure's 200-local limit.
     local serverLaneState = {
         admissionGraceMs = 30000,
-        -- The held-state lanes judge five 1s samples (owner decision 2026-09-27: never slower than
-        -- 5s). live_state and the runtime parity probe send once a second for that reason.
         flagSpanMs = 5000,
-        -- Legitimate global buffs stay far below this; menus offer 2x-1000x.
         damageModifierCeiling = 5.0,
         freeCamDistance = 150.0,
         freeCamSpanMs = 5000,
@@ -18680,23 +15878,13 @@ end)
         cameraDivergenceDegrees = 20.0,
         cameraLogIntervalMs = 10000,
         camera = {},
-        -- AntiSkipStateSpoof. A hand-weapon hit must sit clearly between two consecutive claims
-        -- of the same skip state, so ordinary skew between the live_state and game-event lanes
-        -- at a cutscene boundary cannot place it inside. One such pair is not proof; three are.
         skipHitMarginMs = 500,
         skipClaimGapMs = 5000,
         skipStrikes = 3,
         skipWindowMs = 30000,
         skipJudged = {},
-        -- AntiVehicle/Death/Swim/Model/AttachStateSpoof: a claim the server contradicts directly,
-        -- held for five 1s samples. A claim older than skipClaimFreshMs no longer counts, so a
-        -- stale one cannot carry the span.
         skipClaimSpanMs = 5000,
         skipClaimFreshMs = 2500,
-        -- Vanilla weapons.meta WeaponRange (CyCoSnag/snag_weapon_metas, cross-checked against two
-        -- independent copies for WEAPON_ASSAULTRIFLE_MK2 and WEAPON_SNSPISTOL). The largest
-        -- component RangeModifier in every vanilla component meta is 1.25. Snipers, launchers and
-        -- vehicle weapons are absent on purpose: an unknown hash is never judged.
         weaponRangeNames = {
             [120] = {
                 'WEAPON_PISTOL', 'WEAPON_PISTOL_MK2', 'WEAPON_COMBATPISTOL', 'WEAPON_APPISTOL',
@@ -18720,11 +15908,8 @@ end)
             [30] = { 'WEAPON_DBSHOTGUN' },
         },
         componentRangeModifier = 1.25,
-        -- Desync and modest custom weapons.meta tuning. A server that streams much longer ranges
-        -- must keep AntiLongRangeHits off (stated on the Panel toggle).
         rangeFactor = 2.0,
         rangeSlack = 30.0,
-        -- Held weapons that legitimately cause damage or explosions far from the shooter.
         longRangeWeaponNames = {
             'WEAPON_SNIPERRIFLE', 'WEAPON_HEAVYSNIPER', 'WEAPON_HEAVYSNIPER_MK2', 'WEAPON_MARKSMANRIFLE',
             'WEAPON_MARKSMANRIFLE_MK2', 'WEAPON_PRECISIONRIFLE', 'WEAPON_MUSKET', 'WEAPON_RPG',
@@ -18732,9 +15917,6 @@ end)
             'WEAPON_COMPACTLAUNCHER', 'WEAPON_FIREWORK', 'WEAPON_RAILGUN', 'WEAPON_RAILGUNXM3',
             'WEAPON_EMPLAUNCHER',
         },
-        -- eExplosionTag (alloc8or) entries with no legitimate cause far from the sender: vehicles,
-        -- props and hand-held effects. Weapon, bomb, mine, cannon and projectile tags are left out
-        -- (remote detonation, air drops, long-range fire), so an unknown tag is never judged.
         remoteExplosionTypes = {
             [6] = true, [7] = true, [8] = true, [9] = true, [10] = true, [12] = true, [13] = true,
             [14] = true, [15] = true, [16] = true, [17] = true, [23] = true, [26] = true, [27] = true,
@@ -18748,11 +15930,6 @@ end)
         vehicleGodmodeWindowMs = 20000,
         vehicleShooterRadius = 250.0,
         vehicleHits = {},
-        -- AntiRemoteSpawn: an entity a player creates far from their own ped, right at another
-        -- player (vehicle rain, spawn-on-player, attacker peds, cages). The victim window reaches
-        -- well above the victim because rain drops vehicles from 20-40m. The delayed second look
-        -- is what separates "teleported to a garage and spawned there" (ped arrives) from a menu
-        -- (ped stays away); the strike count keeps a lone coincidence from banning.
         remoteSpawnDistance = 150.0,
         remoteSpawnVictimRadius = 10.0,
         remoteSpawnVictimBelow = 5.0,
@@ -18764,10 +15941,6 @@ end)
         remoteSpawnBurstMs = 3000,
         remoteSpawnPending = {},
         remoteSpawnLastStrike = {},
-        -- AntiRemoteKill. Kill-player menus fire ShootSingleBulletBetweenCoords half a metre above
-        -- the victim with the shooter as owner and a damage override of 999999, usually after
-        -- handing themselves a vehicle weapon on foot. Each of the signatures below cancels the hit
-        -- at once (the victim survives) and bans on a short strike series.
         killOverrideDamage = 1000,
         killStrikes = 2,
         killWindowMs = 30000,
@@ -18777,30 +15950,17 @@ end)
         killAimStrikes = 3,
         killAimWindowMs = 20000,
         killCamera = {},
-        -- AntiVehicleExplode. The kill-player payloads (a damage override, a vehicle weapon fired on
-        -- foot, a bullet that names another player's ped) work on a vehicle as well, and nothing judged
-        -- a vehicle as the target of a bullet. Every signature cancels the hit at once so the vehicle
-        -- survives; the second hit inside the window bans (owner decision 2026-10-08: cancel the
-        -- first, ban the next). A shooter far outside the weapon's reach only ever cancels.
         vehicleHitStrikes = 2,
         vehicleHitWindowMs = 30000,
         vehicleHitRate = {},
-        -- Most damage one shooter can deal to vehicles in a second before the rest is cancelled. A
-        -- minigun is ~1500/s on paper; this is a bound, not a measurement.
         vehicleDamageBudget = 3000,
         vehicleDamage = {},
-        -- Collapse watcher. A vehicle that was hit, started with at least collapseMinHealth (body +
-        -- engine each), and ends at collapseRatio of its starting health after at most collapseMaxHits
-        -- hits has not been shot down by any gun: the effect is the evidence. The first collapse is
-        -- undone, the second inside collapseWindowMs bans. Unmeasured, like every threshold here.
         vehicleWatch = {},
         vehicleWatchMax = 64,
         vehicleWatchTtlMs = 3000,
         collapseMinHealth = 800,
         collapseRatio = 0.25,
         collapseMaxHits = 10,
-        -- A shot-up fuel tank burns for seconds before the car blows; a collapse only counts when it
-        -- happens this fast after the first hit.
         collapseMaxMs = 2000,
         collapseStrikes = 2,
         collapseWindowMs = 120000,
@@ -18809,32 +15969,19 @@ end)
         collapseCancelMs = 4000,
         collapseCancelRadius = 10.0,
         collapseReportMs = 15000,
-        -- Explosion tags a vehicle produces (hi-octane, car, plane, bike, boat, ship, truck).
         vehicleExplosionTypes = { [6] = true, [7] = true, [8] = true, [10] = true, [15] = true, [16] = true, [17] = true },
-        -- AntiIllegalHits / AntiAimlessHits: a gun hit on another player that the shooter's own
-        -- replicated state cannot explain. Every signature cancels the hit (the victim survives);
-        -- the strike series decides the ban. State checks (dead, ragdoll) only count one strike
-        -- per spacing, so a hit reordered against the health/ragdoll sync around a death or a
-        -- stumble can never fill the series on its own.
         massKillVictims = 4,
         massKillWindowMs = 3000,
-        -- Fastest vanilla hand gun fires ~15 rounds/s; shotguns (pellets) and the minigun are never
-        -- counted. A zero-delay rapid fire lands one hit per frame.
         rapidFireHitsPerSecond = 25,
         rapidFireExemptNames = { 'WEAPON_MINIGUN' },
         rapidFireStrikes = 2,
         rapidFireWindowMs = 10000,
-        -- Beyond the default OneSync culling radius (424m) the victim does not exist on the
-        -- shooter's client, so nothing it fires can reach them. A server with a raised culling
-        -- radius must keep AntiIllegalHits off (stated on the Panel toggle).
         outOfScopeDistance = 600.0,
         stateHitStrikes = 3,
         stateHitWindowMs = 10000,
         stateHitSpacingMs = 1000,
         rareHitStrikes = 2,
         rareHitWindowMs = 30000,
-        -- hitComponent is the ragdoll component; 20 is the head (the stealth-kill tuple above uses
-        -- it too). Only hand guns at range, never a victim in a vehicle (often only the head shows).
         headComponent = 20,
         headshotSamples = 20,
         headshotLimit = 17,
@@ -18845,8 +15992,6 @@ end)
         aimWindowMs = 20000,
         behindBackMinDistance = 5.0,
         behindBackDegrees = 120.0,
-        -- The server camera pitch reads 90 degrees above the client's (AntiTelemetrySpoof), and the
-        -- shooter's eye sits ~0.6m above its ped origin.
         cameraPitchOffset = 90.0,
         cameraPitchDegrees = 45.0,
         cameraPitchMinDistance = 10.0,
@@ -18855,17 +16000,9 @@ end)
         hitRate = {},
         massKills = {},
         headshots = {},
-        -- AntiStateBagCrash. "crash nearby" writes 600 props into replicated player state bags that
-        -- other clients' scripts render (lib/lation_ui/prism/lation_chopshop:progressProps,
-        -- VehTempAttachObjects, the rpemotes ptfx keys). Those families get the client check's own
-        -- tight shape bounds; every other key only the loose ones, so a server that replicates a big
-        -- table of its own is not judged by the numbers meant for a progress bar.
         stateBagTightLimits = { topEntries = 10, nodes = 64, depth = 4, stringBytes = 8192 },
         stateBagLooseLimits = { topEntries = 2048, nodes = 16384, depth = 12, stringBytes = 262144 },
         stateBagCookie = nil,
-        -- AntiRemoteDetonation: hand-thrown/placed explosives (grenade, sticky, molotov, programmable
-        -- AR, proximity mine, pipe bomb) only explode where their thrower once stood within throwing
-        -- range. Launch positions are the thrower's OneSync position at startProjectileEvent.
         detonationTypes = { [0] = true, [2] = true, [3] = true, [25] = true, [40] = true, [43] = true },
         detonationSenderDistance = 150.0,
         detonationVictimRadius = 8.0,
@@ -18875,8 +16012,6 @@ end)
         detonationStrikes = 2,
         detonationWindowMs = 60000,
         projectileLaunches = {},
-        -- AntiRemoteVehicleControl (Ram Player): an empty vehicle that stays with a far-away owner
-        -- (menus switch migration off) and moves fast or jumps next to another player.
         remoteVehicleOwnerDistance = 150.0,
         remoteVehicleVictimRadius = 12.0,
         remoteVehicleSpeed = 8.0,
@@ -18885,10 +16020,6 @@ end)
         remoteVehicleWindowMs = 60000,
         remoteVehicleLast = {},
         remoteVehicleStruck = {},
-        -- AntiVehicleTelekinesis (Hulk, Physics Gun, Black Hole): existing empty vehicles moved by a
-        -- menu. Launch: speed gained faster than any empty car can gain it on its own (a free fall
-        -- is 10 m/s^2). Drag: moved by position every frame while its velocity stays zero.
-        -- Owner decision 2026-09-28: 150ms and two samples, a drag is judged after about 300ms.
         telekinesisScanMs = 150,
         telekinesisMaxGapMs = 1000,
         telekinesisLaunchDelta = 20.0,
@@ -18902,17 +16033,11 @@ end)
         telekinesisDragRate = 6.0,
         telekinesisDragMaxSpeed = 1.0,
         telekinesisDragSamples = 2,
-        -- At 150ms a scan often finds no new position from the owner yet. Such a sample neither
-        -- proves movement nor rest, so it holds the streak, for at most this long.
         telekinesisDragHoldMs = 400,
-        -- Scans a stationary car may reuse its last speed before it is read again (4 x 150ms).
         telekinesisSpeedReuse = 3,
-        -- A struck car is put back to its last parking spot (still for telekinesisAnchorMs, and
-        -- forgotten once it is driven at telekinesisDriveSpeed), at each of these delays.
         telekinesisAnchorMs = 3000,
         telekinesisDriveSpeed = 3.0,
         telekinesisRestoreMs = { 0, 250, 750, 1500, 3000, 5000, 8000 },
-        -- Owner decision 2026-09-27: the first car bans. Deleting alone let the menu grab the next one.
         telekinesisLaunchStrikes = 1,
         telekinesisDragStrikes = 1,
         telekinesisWindowMs = 60000,
@@ -18920,35 +16045,20 @@ end)
         telekinesisStruck = {},
         recentExplosions = {},
         recentExplosionNext = 1,
-        -- AntiTaskSpam (phantom "Lag Players"): a scenario started and cleared every 10ms floods
-        -- nearby clients with task updates. The replicated script task command, sampled every
-        -- 250ms, then flips on about every second sample; a player changing tasks by hand does not
-        -- come close to taskSpamChanges within taskSpamWindowMs.
         taskSpamWindowMs = 10000,
         taskSpamChanges = 16,
         taskSpam = {},
-        -- AntiSelfRevive (menu "Revive"): replicated health goes from dead to alive while no
-        -- instrumented script resurrected the player, txAdmin did not heal them and no server grant
-        -- covers it. Judged reviveJudgeDelayMs later so a witness that arrives after the health
-        -- update still counts; a witness counts from reviveWitnessBeforeMs before the revive.
         reviveDeadMinMs = 2000,
         reviveJudgeDelayMs = 3000,
         reviveWitnessBeforeMs = 15000,
         revive = {},
         txAdminHealAt = {},
         txAdminHealAllAt = nil,
-        -- AntiFrameworkSpawnAbuse: ESX's esx:spawnVehicle and QBCore's Spawn/CreateVehicle
-        -- callbacks spawn at whatever coordinates the client sends.
         frameworkSpawnDistance = 150.0,
         frameworkSpawnStrikes = 3,
         frameworkSpawnWindowMs = 60000,
         frameworkSpawnBurstMs = 3000,
         frameworkSpawnLastStrike = {},
-        -- AntiBlinkTeleport: menus warp next to a victim, act, and warp straight back inside one
-        -- movement sample (kick from vehicle, launch player, steal/delete vehicle), so the 1s
-        -- Teleport lane sees nothing. Sampled every 250ms: a jump beyond what the replicated speed
-        -- allows, then a jump back to within blinkReturnRadius of where it started inside
-        -- blinkWindowMs, is one blink. An ordinary teleport does not come back.
         blinkMinJump = 25.0,
         blinkSlack = 15.0,
         blinkReturnRadius = 15.0,
@@ -18956,13 +16066,6 @@ end)
         blinkStrikes = 2,
         blinkStrikeWindowMs = 120000,
         blink = {},
-        -- AntiVehicleHijack: menus warp into another player's car to get control of it, then warp
-        -- back and delete or steal it. Three lanes, all over replicated state: a warp from foot
-        -- into a foreign or occupied vehicle, sampled every 250ms (the 1s Teleport lane misses a
-        -- warp shorter than one sample); an owner that took a car from the player driving it, or
-        -- took an empty car another player used and stands next to from far away; and a car another player sat
-        -- in removed by a far-away owner. Only vehicles a player occupied within hijackTrackMs are
-        -- tracked. The 750ms is an estimate for the ownership migration on entering and leaving.
         hijackScanMs = 250,
         hijackWarpFloor = 10.0,
         hijackTrackMs = 10000,
@@ -18973,8 +16076,6 @@ end)
         hijackRemoveDistance = 50.0,
         hijackMarkMs = 30000,
         hijackDetailsMs = 2000,
-        -- RestoreHijackedVehicles: the removed car is recreated from its last snapshot; its last
-        -- driver goes back in if he sat in it within hijackDriverReturnMs and is still close.
         hijackDriverReturnMs = 15000,
         hijackDriverReturnRadius = 50.0,
         hijackGrantMs = 5000,
@@ -18982,104 +16083,47 @@ end)
         hijackPlayers = {},
         hijackVehicles = {},
         hijackMarked = {},
-        -- Bug Player (car variant, 2026-10-08): a menu sits in a car for a moment, then hangs it on
-        -- another player's ped (or the car that player drives) with absurd physics offsets. Judged
-        -- over the same occupant records as lane 2: a vehicle attached to a player, with a different
-        -- player in it within hijackAttachFreshMs, who is either still in it or not standing next to
-        -- the victim. The victim never counts as the offender, and a car the victim sat in too is
-        -- left alone (ambiguous). attachedVictims remembers who was hit, so the client reports a
-        -- hung car produces on the VICTIM's own client (Magneto, AntiAttachVehicles) are not bans.
         hijackAttachFreshMs = 8000,
         hijackAttachBystander = 6.0,
         attachedVictimMs = 20000,
         attachedVictims = {},
-        -- AntiPedClipping: a player who puts their ped inside another player's, so the physics throw
-        -- the other one away. Judged from the victim history (every player, every 250ms): the victim
-        -- leaves its spot faster than any ped runs and ragdolls, and the clipper stood inside that
-        -- spot right before or right after (a teleport-in shows only after, a walk-in with collision
-        -- off before). Ped capsules are about 0.3m in radius, so two peds that merely collide keep
-        -- their origins about 0.6m apart; within clipRadius one ped is inside the other.
         clipRadius = 0.5,
         clipHeight = 1.5,
-        -- Above a boosted sprint (10.6m/s) and at least clipLaunchMeters in one sample, so neither a
-        -- stumble after a bump nor the sync burst of one can reach it. The ragdoll flag may replicate
-        -- a sample after the jump, hence the lookback.
         clipLaunchRate = 12.0,
         clipLaunchMeters = 3.0,
         clipLookbackSamples = 4,
         clipPairGapMs = 400,
-        -- A player who arrived at the spot within clipArrivalMs (respawn, spawn point, elevator,
-        -- teleport) pushed into the other by being placed there. The victim arriving always excuses;
-        -- the clipper arriving excuses only a respawn or a witnessed teleport, because teleporting
-        -- into the victim is how menus do it.
         clipArrivalMs = 5000,
         clipArrivalJump = 10.0,
-        -- One launch can be a desync or an elevator; a clipper repeats it at once. The window is the
-        -- victim-restore incident window, so every launch that counts towards the ban is undone.
         clipStrikes = 2,
         clipWindowMs = 60000,
-        -- A launch this violent by a clipper that teleported into the spot (no witness, no respawn)
-        -- is the menu technique itself (Bug Player, teleport variant): no ped runs, stumbles or is
-        -- bumped at 25m/s, and a placement onto the victim's origin is not walking. It bans on the
-        -- first launch; anything weaker still needs clipStrikes.
         clipHardRate = 25.0,
         clipScanMs = 250,
         clipJudged = {},
-        -- AntiAttachToPlayer, ped half (Bug Player, ped variant): the menu hangs its own ped on the
-        -- victim's for a frame or two with a huge anchor offset and detaches, which throws the victim.
-        -- A player whose ped hangs on the victim's within attachLaunchLeadMs before the launch or
-        -- attachLaunchTrailMs after it, and did not already hang on it attachCarryMs before the launch.
-        -- A carry, cuff or drag has been attached for seconds before anything hits the carrier.
         attachLaunchLeadMs = 750,
         attachLaunchTrailMs = 750,
         attachCarryMs = 1500,
         attachLaunchJudged = {},
-        -- AntiReplicatedInvisible: IsEntityVisible is replicated. Moving on foot, or riding another
-        -- player's ped, while invisible for five 1s samples.
         invisibleSpanMs = 5000,
         invisibleMinRate = 1.5,
         invisiblePos = {},
-        -- AntiReplicatedFastRun: an on-foot horizontal rate above what sprinting produces even with
-        -- the 1.49 sprint multiplier drug scripts set (~10.6m/s), on four consecutive 1s samples.
         fastRunMinRate = 11.5,
-        -- Below fastRunMinRate only while no instrumented resource set a sprint, swim or move-rate
-        -- multiplier for the player in the last fastRunWitnessMs: that is what drug scripts do.
         fastRunLowRate = 9.5,
         fastRunWitnessMs = 900000,
         fastRunStrikes = 4,
         fastRunWindowMs = 8000,
         fastRunVehicleRadius = 20.0,
         fastRunVehicleSpeed = 5.0,
-        -- Slow noclip (part of NoClip): a ped the replicated state shows frozen or without collision that keeps
-        -- moving. Neither ever holds for a walking player, which is what the removed drift lane
-        -- lacked: it judged displacement against replicated speed alone and banned two clean
-        -- players. Each ~1s sample is one flag; two consecutive flags ban. The window has to cover
-        -- two samples at the slowest 1150ms cadence, so it is kept above 2 * 1150ms.
         slowNoClipMinRate = 2.0,
         slowNoClipStrikes = 2,
         slowNoClipWindowMs = 3000,
         slowNoClipWitnessMs = 5000,
-        -- AntiAttachToPlayer: a prop, vehicle or ped one player created, still owned by that player,
-        -- attached to another player's ped (cages, objects on the head, a car on the player). The
-        -- owner check is what separates it from picking something up: to attach, the picker must
-        -- own it. A vehicle on a ped is never legitimate; props and peds need two in the window.
         attachScanMs = 500,
-        -- Menus attach right after spawning. Older records are skipped, which bounds the scan. 60s since
-        -- 2026-10-08 (owner-authorised after Rule 2 confirmation; never run live), the lifetime of the
-        -- creator records: at 15s, spawning a car and attaching it later was never looked at. The scan
-        -- stays bounded by the record cap.
         attachFreshMs = 60000,
         attachStrikes = 2,
         attachWindowMs = 30000,
-        -- A vehicle attached to another player's ped migrates to that player at once (hexmenu
-        -- "Attach Vehicle"), so the owner check alone never fires for it. Within this window of its
-        -- creation the migrated owner is accepted too; a bike-carry script on the other player's
-        -- client needs control first and attaches well after it.
         attachMigratedVehicleMs = 2000,
         attachStruck = {},
-        -- DevMode-only measurement for "kick from vehicle": an enter-vehicle task with no vehicle
-        -- anywhere near, and a driver losing the seat right after. No verdict until a live run
-        -- shows what OneSync replicates of it.
         jackLogRadius = 15.0,
         jackCorrelationMs = 2000,
         jackSeenAt = nil,
@@ -19137,7 +16181,6 @@ end)
             'VEHICLE_WEAPON_RCTANK_FLAME', 'VEHICLE_WEAPON_RCTANK_ROCKET', 'VEHICLE_WEAPON_RCTANK_LAZER',
             'VEHICLE_WEAPON_BOMB', 'VEHICLE_WEAPON_BOMB_CLUSTER', 'VEHICLE_WEAPON_BOMB_GAS',
             'VEHICLE_WEAPON_BOMB_INCENDIARY', 'VEHICLE_WEAPON_BOMB_STANDARD_WIDE',
-            -- Seen in the leaked Macho menus (kill-player payloads).
             'VEHICLE_WEAPON_AATANK', 'VEHICLE_WEAPON_AKULA_TURRET', 'VEHICLE_WEAPON_AVENGER3_MINIGUN',
             'VEHICLE_WEAPON_BARRAGE_TOP_GL', 'VEHICLE_WEAPON_HACKER_MISSILE', 'VEHICLE_WEAPON_INSURGENT3_MINIGUN',
             'VEHICLE_WEAPON_MOGUL_DUAL_NOSE', 'VEHICLE_WEAPON_MOGUL_DUAL_TURRET', 'VEHICLE_WEAPON_MULE4_MG',
@@ -19148,7 +16191,6 @@ end)
             'VEHICLE_WEAPON_TURRET_VALKYRIE', 'VEHICLE_WEAPON_ZR3802_50CAL_LASER',
         },
     }
-    -- Resolves weapon hashes lazily: GetHashKey is not guaranteed before the first event.
     local function serverLaneWeaponInfo(weaponType)
         local lane = serverLaneState
         if not lane.weaponRanges then
@@ -19162,11 +16204,6 @@ end)
         local normalized = (tonumber(weaponType) or 0) % 4294967296
         return lane.weaponRanges[normalized], lane.longRangeWeapons[normalized] == true
     end
-    -- Kept together because the two thresholds only mean anything relative to each other: the
-    -- lower one cancels, the higher one bans, and a ban must never be reachable on fewer samples
-    -- than a cancel. The window has to span several throws - projectiles are far rarer than
-    -- bullets, so a window sized like the bullet check would expire between two legitimate ones
-    -- and the strike series could never complete.
     local projectileOwnerLimits = {
         cancelStrikes = 3,
         banStrikes = 6,
@@ -19175,14 +16212,8 @@ end)
     local spoofedBulletChallengeSequences = {}
     local weaponHistory = {}
     local trustedMovement = {}
-    -- Exposed by reference so handleSecureDetectionReport (defined earlier in this file, before
-    -- this local exists) can read the last OneSync sample this loop already took, without
-    -- reimplementing its own polling. See the 'NoClip' + 'frozen height-above-ground' branch there.
     WailsSessionSecurityPrivate.trustedMovement = trustedMovement
     local serverMovementStrikes = {}
-    -- Deliberately not sharing serverMovementStrikes: several movement branches clear that whole
-    -- player entry as a side effect of a clean or granted movement sample, which would silently
-    -- erase a ped-identity flag that has nothing to do with movement.
     local pedIdentityStrikes = {}
     local dropSnapshots = {}
     local soundDedup = {}
@@ -19204,9 +16235,6 @@ end)
         [2144528907] = true, [1155224728] = true, [3041872152] = true,
         [50118905] = true, [84788907] = true, [3959029566] = true,
     }
-    -- WaveShield deliberately excludes non-firearm/world-damage hashes from the spoofed-bullet
-    -- comparison. Without this set, ordinary melee, vehicle, fire and environmental damage can
-    -- be compared with the player's selected gun and create false positives.
     local ignoredSpoofedBulletWeapons = {
         [0] = true, [126349499] = true, [600439132] = true, [2725352035] = true,
         [1198879012] = true, [4222310262] = true, [2461879995] = true, [3425972830] = true,
@@ -19272,17 +16300,6 @@ end)
         return src and src > 0 and GetPlayerName(src) ~= nil and src or nil
     end
 
-    -- Scoped to the detection being enforced, so a group exempted from NoClip alone does not
-    -- also silence Teleport or SpeedHack coming out of this same lane. Entity/movement hot paths
-    -- ask about several scopes per player, so cache each answer for at most
-    -- BYPASS_SCOPE_CACHE_TTL_MS. Policy revision and connection-epoch changes invalidate it
-    -- immediately, so a bypass group edited in the panel still applies on the next heartbeat. The
-    -- TTL only bounds how late a change in the player's ACE-object membership (a group with
-    -- aceObjects, changed at runtime through server.cfg/txAdmin) is noticed: up to five seconds.
-    -- `nowHint` lets a caller that already holds a GetGameTimer reading for this tick pass it in
-    -- instead of making this function take another one. It is only ever a timer value; nothing about
-    -- the bypass decision itself can be influenced through it, and an absent or malformed hint
-    -- simply falls back to reading the clock here.
     local function bypassed(src, detectionType, nowHint)
         if type(detectionType) ~= 'string' or detectionType == '' then return false end
         local numericSrc = tonumber(src)
@@ -19291,19 +16308,6 @@ end)
         local connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[numericSrc] or 0
         local cached = bypassScopeCache[numericSrc]
         local now = type(nowHint) == 'number' and nowHint or GetGameTimer()
-        -- Fast path, and the reason this function was worth touching at all: the entity and damage
-        -- handlers ask about several scopes for the SAME player in one event, and the 250ms lane
-        -- asks four times per player per tick. Every one of those used to run validPlayer first,
-        -- which means a GetPlayerName native call across the Lua/C boundary, before it was allowed
-        -- to look at the cache it was going to hit anyway. On 64 slots that alone was roughly 2500
-        -- native calls a second spent proving something the cache entry already proves.
-        --
-        -- An entry that still matches this player's connection epoch and the current policy
-        -- revision was necessarily built while they were connected, and it cannot outlive them:
-        -- clearPlayerState drops it from playerDropped, and the 250ms lane drops it again for any
-        -- source whose ped has gone. So the probe would only ever repeat a proof already in hand.
-        -- An entry's checkedAt never changes, so an age already accepted for this exact `now` is
-        -- accepted again without recomputing it: the lanes ask several scopes per player per tick.
         local fresh = cached ~= nil
             and cached.revision == revision
             and cached.connectionEpoch == connectionEpoch
@@ -19314,8 +16318,6 @@ end)
             local fastResult = cached.scopes[detectionType]
             if fastResult ~= nil then return fastResult end
         end
-        -- Slow path keeps the full probe: building or refreshing an entry still has to establish
-        -- that this source is a real connected player before anything is cached against it.
         src = validPlayer(numericSrc)
         if src == nil then return false end
         if not fresh then
@@ -19334,9 +16336,6 @@ end)
         return result == true
     end
 
-    -- enabled() written out: this is asked about a few dozen scopes per player per 250ms tick, and
-    -- the extra call frame was a measurable share of it. Same value, including nil while the
-    -- authenticated configuration is not ready.
     local function activeFor(src, detectionType, nowHint)
         return WailsSessionSecurityPrivate.authConfigurationReady
             and detectionConfig[detectionType] == true
@@ -19357,13 +16356,6 @@ end)
         return false, nil
     end
 
-    -- Model names that belong to specific third-party resources, seeded so an owner enabling an
-    -- allowlist does not have to enumerate another script's props by hand. Ported from
-    -- WaveShield's autoWhiteListTable, minus its own admin resource. A set is only merged while
-    -- that exact resource is started, so a server that does not run it gains nothing; the
-    -- resource contributes only its presence, never any model of its own choosing, which keeps
-    -- this out of the trust boundary. It lives here and not in the policy because ox_inventory
-    -- and rcore_casino each exceed the 512-entry wire cap on their own.
     local RESOURCE_MODEL_ALLOWLIST_SEED = {
         WhiteListedObjects = {
             ['default'] = {
@@ -19970,12 +16962,6 @@ end)
         },
     }
 
-    -- Rebuilt only when the authenticated policy table is replaced or the started-resource set
-    -- changes, which are the only two things that can alter what belongs in these sets. The
-    -- previous shape hashed every entry on every lookup: with 212 blacklisted objects and 146
-    -- blacklisted vehicles that is hundreds of native calls per entity creation. Keyed on the
-    -- policy table's identity rather than a revision number because applyPolicySnapshot replaces
-    -- the table on every accepted commit, including the ones that do not advance a revision.
     local policyHashSetCache = { policy = nil, resourceGeneration = nil, sets = {} }
     local function policyHashSet(name)
         local policy = WailsSessionSecurityPrivate.legacyDetectionPolicy
@@ -19988,11 +16974,6 @@ end)
         local cached = policyHashSetCache.sets[name]
         if cached then return cached end
         local set = {}
-        -- A numeric entry is a raw model hash, not a name to hash. WaveShield's
-        -- transformTableValuesInHashKeys makes the same distinction and its Panel tells owners to
-        -- paste hashes, so without this every hash an owner enters silently matches nothing: it
-        -- would be hashed a second time as the literal string. Server-side collection can only
-        -- produce hashes in the first place, since a model name cannot be recovered from one.
         local function add(entry)
             local hash
             if type(entry) == 'number' then
@@ -20014,8 +16995,6 @@ end)
             if hash ~= math.floor(hash) then return end
             if hash < 0 then hash = hash + 4294967296 end
             if hash < 0 or hash > 4294967295 then return end
-            -- First writer wins so an owner's own entry keeps its name in the ban reason even when
-            -- a seeded set carries the same model.
             if set[hash] == nil then set[hash] = entry end
         end
         local values = policy[name]
@@ -20073,9 +17052,6 @@ end)
         return state.count >= limit, state.count
     end
 
-    -- Long-window aggregate guard for distributed low-and-slow abuse. It never bans by itself;
-    -- generous limits only cancel the excess operation and write one bounded player devlog. The
-    -- category-specific detections below still own all enforcement decisions and their switches.
     local function aggregateRateExceeded(src, family, familyLimit, includeGlobalTotal)
         src = validPlayer(src)
         if not src then return false, 0 end
@@ -20163,12 +17139,6 @@ end)
         return true, state.count
     end
 
-    -- AntiRemoteSpawn. Vehicle rain, "spawn ped/vehicle on player" and cages from the leaked Macho
-    -- menus all create the entity right at the victim while the menu user stands somewhere else.
-    -- Population type 5 counts as well: releasing the entity at once is how those menus walk past
-    -- the 6/7 checks. Cancelled at once so the victim is never hit; the strike only lands if the
-    -- creator is still far away a moment later, which excludes "teleported to the garage and
-    -- spawned the car in the same frame" where the server still had the old ped position.
     function serverLaneState.judgeRemoteSpawn(entity, sender, entityType, populationType)
         local lane = serverLaneState
         if entityType ~= 1 and entityType ~= 2 and entityType ~= 3 then return false end
@@ -20180,9 +17150,6 @@ end)
             local playerOk, isPlayer = pcall(IsPedAPlayer, entity)
             if not playerOk or isPlayer == true or isPlayer == 1 then return false end
         end
-        -- A mission train arrives as one creation per carriage, wherever the hosting client is, so
-        -- a legitimate metro script can create one far away next to a player at a station. A train
-        -- is therefore cancelled and logged, never struck.
         local isTrain = false
         if entityType == 2 then
             local typeOk, vehicleType = pcall(GetVehicleType, entity)
@@ -20195,7 +17162,6 @@ end)
         local entityOk, entityCoords = pcall(GetEntityCoords, entity)
         local senderOk, senderCoords = pcall(GetEntityCoords, senderPed)
         if not entityOk or not senderOk or not entityCoords or not senderCoords then return false end
-        -- Near the origin the position is most likely not written yet: never judged.
         if math.abs(entityCoords.x) <= 1.0 and math.abs(entityCoords.y) <= 1.0 then return false end
         local senderDistance = #(entityCoords - senderCoords)
         if senderDistance <= lane.remoteSpawnDistance then return false end
@@ -20247,8 +17213,6 @@ end)
                 logPlayerDev(sender, ('remote entity spawn not counted: creator is %.0fm from it now'):format(laterDistance))
                 return
             end
-            -- One strike per burst: a single job that spawns a vehicle with its guards is one
-            -- event, and a lone coincidence must never reach the threshold on its own.
             local now = GetGameTimer()
             local last = lane.remoteSpawnLastStrike[sender]
             if last and last.epoch == epoch
@@ -20306,8 +17270,6 @@ end)
         return false
     end
 
-    -- Only a write that arrived from a client is judged: a server resource setting the same key
-    -- runs inside that resource, so GetInvokingResource names it.
     function serverLaneState.judgeStateBagChange(bagName, key, value)
         local lane = serverLaneState
         if not enabled('AntiStateBagCrash') or type(bagName) ~= 'string' or type(key) ~= 'string' then return end
@@ -20333,7 +17295,6 @@ end)
         local tight = key:find(':progressProps$') ~= nil or key == 'VehTempAttachObjects' or key:sub(1, 4) == 'ptfx'
         local exceeded, what = lane.stateBagValueExceeds(value, tight and lane.stateBagTightLimits or lane.stateBagLooseLimits)
         if not exceeded then return end
-        -- Clear it first so it stops reaching everyone else, then ban the writer.
         pcall(function()
             if playerId then Player(playerId).state:set(key, nil, true) else Entity(entity).state:set(key, nil, true) end
         end)
@@ -20343,8 +17304,6 @@ end)
         ))
     end
 
-    -- A catch-all state bag handler makes FXServer decode every change for this runtime, so it
-    -- only exists while the switch is on for the license.
     function serverLaneState.syncStateBagWatch()
         local lane = serverLaneState
         local wanted = enabled('AntiStateBagCrash')
@@ -20360,7 +17319,6 @@ end)
         end
     end
 
-    -- DevMode only. Logs raw values, judges nothing.
     function serverLaneState.logRemoteJack(src, ped, now)
         local lane = serverLaneState
         local taskTypes, entering = {}, false
@@ -20414,8 +17372,6 @@ end)
         lane.jackSeats[src] = drivenVehicle
     end
 
-    -- AntiSlowNoClip signal. Frozen or collision-less, read from the replicated entity, never from
-    -- the client. A failed read is no signal: missing a noclip is the safe direction.
     function serverLaneState.slowNoClipSignal(ped)
         local frozenOk, frozen = pcall(IsEntityPositionFrozen, ped)
         if frozenOk and (frozen == true or frozen == 1) then return 'frozen' end
@@ -20426,8 +17382,6 @@ end)
         return nil
     end
 
-    -- Only evaluated for a sample that already runs faster than a sprint, so the vehicle scan is
-    -- rare. A read that fails counts as explained: missing a fast run is the safe direction.
     function serverLaneState.fastRunUnexplained(ped)
         local lane = serverLaneState
         local ragdollOk, ragdoll = pcall(IsPedRagdoll, ped)
@@ -20449,8 +17403,6 @@ end)
         return true
     end
 
-    -- The player a vehicle belongs to when it is not src's: the player who created it, else another
-    -- player sitting in it. Shared by the Teleport warp-in check and AntiVehicleHijack.
     function serverLaneState.foreignVehicleVictim(vehicle, src, ped)
         if type(vehicle) ~= 'number' or vehicle == 0 then return nil end
         local firstOk, first = pcall(NetworkGetFirstEntityOwner, vehicle)
@@ -20468,14 +17420,12 @@ end)
         return nil
     end
 
-    -- AntiBlinkTeleport, sampled every 250ms from OneSync positions. See the constants above.
     function serverLaneState.sampleBlink(src, ped, now)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
         local epoch = P.connectionEpochs[src]
         local posOk, pos = pcall(GetEntityCoords, ped)
         local healthOk, health = pcall(GetEntityHealth, ped)
-        -- Dead peds respawn elsewhere and a ped at the map origin is a placeholder, not a position.
         if not posOk or pos == nil or not healthOk or type(health) ~= 'number' or health <= 100
             or (math.abs(pos.x) < 1.0 and math.abs(pos.y) < 1.0)
         then
@@ -20507,8 +17457,6 @@ end)
         end
         local banned = false
         if judging and jump > envelope then
-            -- Read-only excuses: the server grant window and a recent client witness. A scripted
-            -- round trip (enter and leave a shell within seconds) announces both of its hops.
             local excused = P.hasClientReportActionWindow(src, 'AntiBlinkTeleport')
                 or P.clientMovementWitnessRecent(src, lane.blinkWindowMs, pos)
             if out and #(pos - out.from) <= lane.blinkReturnRadius then
@@ -20535,11 +17483,6 @@ end)
         return banned
     end
 
-    -- Sampled once per movement tick. Every lane has its own switch (off by default) and also
-    -- honours the bypass groups and installer exceptions of the client detection it mirrors, so an
-    -- admin exempted from AntiInvincible is not banned by its server-side twin.
-    -- AntiTaskSpam. Counts changes of the replicated script task command; any change counts, not only
-    -- scenarios, so a menu that toggles another task instead is caught the same way.
     function serverLaneState.sampleTaskSpam(src, ped, now)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
@@ -20568,8 +17511,6 @@ end)
         end
     end
 
-    -- AntiSelfRevive. Watched once a second from judgeReplicatedPlayerState; the verdict waits
-    -- reviveJudgeDelayMs for a witness still in flight.
     function serverLaneState.observeRevive(src, ped, now, rawHealth)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
@@ -20577,10 +17518,6 @@ end)
         local epoch = P.connectionEpochs[src]
         local state = lane.revive[src]
         if type(state) ~= 'table' or state.epoch ~= epoch or state.ped ~= ped then
-            -- A new ped (character switch, model change) starts alive by construction: no baseline.
-            -- A ped first read at 100 or below was never seen alive: it is not dead yet, it has not
-            -- spawned (character selection, loading), and its first health reading above 100 is the
-            -- spawn, not a revive. Only a death after a life this lane saw can be revived.
             lane.revive[src] = { epoch = epoch, ped = ped, seenAlive = rawHealth > 100 }
             return
         end
@@ -20602,7 +17539,6 @@ end)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
         if P.connectionEpochs[src] ~= epoch or not activeFor(src, 'AntiSelfRevive') then return end
-        -- Signed: timerElapsed clamps a negative span to 0, which would let any old witness pass.
         local function within(at)
             if type(at) ~= 'number' then return false end
             local after = P.timerDelta(at, revivedAt)
@@ -20630,8 +17566,6 @@ end)
         ))
     end
 
-    -- txAdmin heals from its own server code and announces it for exactly this purpose (third-party
-    -- resources that keep their own revive state). Only its own announcements count.
     function serverLaneState.recordTxAdminHeal(target)
         if GetInvokingResource() ~= 'monitor' then return end
         target = tonumber(target)
@@ -20669,15 +17603,6 @@ end)
         end
 
         if activeFor(src, 'AntiReplicatedPlayerFlags', now) then
-            -- A login or character-creator stage holds the ped frozen and invisible and invincible for
-            -- as long as the player sits there. Both reads come from the replicated entity; an
-            -- unreadable one is no excuse, so the old verdict stands.
-            --
-            -- Since 2026-10-08 (owner-authorised after Rule 2 confirmation; never run live) the stage
-            -- holds no weapon in hand: a public menu produces the same frozen + invisible + invincible
-            -- state with its noclip, invisible and godmode toggles, and a ped in that state that holds
-            -- a gun is a shooter, not a stage. An unreadable weapon keeps the exemption, so this can
-            -- only add verdicts for a ped whose held weapon the server actually saw.
             local parked = false
             if truthy(pcall(IsEntityPositionFrozen, ped)) then
                 local visibleOk, visible = pcall(IsEntityVisible, ped)
@@ -20727,9 +17652,6 @@ end)
             end
         end
 
-        -- Invisibility is replicated (other clients stop drawing the ped), so the server reads it
-        -- directly. Standing invisible is what character creators and cutscenes do; moving on foot
-        -- or riding another player's ped while invisible is the menu feature.
         if activeFor(src, 'AntiReplicatedInvisible', now) then
             local visibleOk, visible = pcall(IsEntityVisible, ped)
             local invisible = visibleOk and (visible == false or visible == 0)
@@ -20761,9 +17683,6 @@ end)
             lane.invisiblePos[src] = nil
         end
 
-        -- Skip-state anti-spoof. The client's gameplay lanes stand down during a cutscene or a
-        -- player switch; neither lets a player fire. Two consecutive claims of the same state with
-        -- the player's own hand-weapon hit on a ped between them is a claim the client made up.
         if activeFor(src, 'AntiSkipStateSpoof', now) then
             local live = clientLiveState[src]
             if type(live) == 'table' and lane.skipJudged[src] ~= live then
@@ -20792,9 +17711,6 @@ end)
             end
         end
 
-        -- Claims the server reads the truth of itself. "In a vehicle" silences the on-foot lanes
-        -- and "dead" nearly all of them; a client that keeps making either while its own replicated
-        -- ped is on foot, or alive, is lying about itself.
         do
             local live = clientLiveState[src]
             local skip = type(live) == 'table' and live.skip or nil
@@ -20827,8 +17743,6 @@ end)
                 end
             end
             if activeFor(src, 'AntiModelStateSpoof', now) then
-                -- Only a model the client reported twice in a row: a character creator cycling
-                -- through models is always ahead of replication and must never count.
                 local claimed = fresh and type(skip.model) == 'number'
                     and type(live.previousSkip) == 'table' and live.previousSkip.model == skip.model
                     and skip.model or nil
@@ -20854,8 +17768,6 @@ end)
             P.judgeRuntimeParity(src, now, ban)
         end
 
-        -- Camera anti-spoof. Whether the replicated rotation is world-absolute like
-        -- GetGameplayCamRot(2) is unmeasured, so DevMode logs both sides before anyone enables it.
         local live = clientLiveState[src]
         local claim = type(live) == 'table' and live.camRot or nil
         if not claim or type(live.receivedAt) ~= 'number'
@@ -20868,10 +17780,6 @@ end)
         if previous and previous.epoch == epoch and previous.receivedAt == live.receivedAt then return end
         local rotOk, rotation = pcall(GetPlayerCameraRotation, src)
         if not rotOk or not rotation then return end
-        -- GetPlayerCameraRotation's pitch sits 90 degrees above GetGameplayCamRot's: measured live
-        -- 2026-09-23, client -13.6 vs server 76.0 (89.6 apart) with the heading matching within 0.6.
-        -- Compared raw, every player standing still on foot for 10s was banned. Headings share one
-        -- convention. ponytail: one clean sample; confirm with more before trusting the offset.
         local rawServerPitch = math.deg(rotation.x)
         local serverPitch, serverHeading = rawServerPitch - 90.0, math.deg(rotation.z)
         local function angle(a, b) return math.abs((a - b + 180) % 360 - 180) end
@@ -20924,11 +17832,6 @@ end)
     for _, playerId in ipairs(GetPlayers()) do captureDropSnapshot(tonumber(playerId)) end
     AddEventHandler('playerJoining', function() captureDropSnapshot(source) end)
 
-    -- A 250ms server-only weapon history absorbs normal OneSync replication skew between a shot
-    -- payload and GetSelectedPedWeapon. Movement judgment remains at one second and uses only the
-    -- trusted state reader above; client telemetry never enters these decisions. The one thing this
-    -- loop does with it is the held-weapon comparison, where only a contradiction of the client's
-    -- claim by the server's own reads can count.
     CreateThread(function()
         local lastMovementAt = 0
         local nextMovementDelayMs = math.random(850, 1150)
@@ -20991,10 +17894,6 @@ end)
                                     connectionEpoch = WailsSessionSecurityPrivate.connectionEpochs[src],
                                 }
                             end
-                            -- Client claim against what OneSync replicates; see the held weapon claim
-                            -- block. The observer only reports a persistent contradiction. The verdict
-                            -- is taken from the server's own vehicle and health reads, never from
-                            -- the client's.
                             local heldRecord = weaponHistory[src]
                             if (heldWeaponActive or weaponSpoofActive)
                                 and heldRecord.connectionEpoch == WailsSessionSecurityPrivate.connectionEpochs[src]
@@ -21029,8 +17928,6 @@ end)
                                 end
                             end
                         end
-                        -- AntiRemoteKill camera history: the aim check only judges a hit while the
-                        -- replicated camera has been steady, so it needs the previous reading.
                         if activeFor(src, 'AntiRemoteKill', now) or activeFor(src, 'AntiAimlessHits', now) then
                             local rotOk, rotation = pcall(GetPlayerCameraRotation, src)
                             if rotOk and rotation then
@@ -21062,18 +17959,6 @@ end)
                             local jackOk, jackError = pcall(serverLaneState.logRemoteJack, src, ped, now)
                             if not jackOk then logDev('jack logger failed: ' .. tostring(jackError)) end
                         end
-                        -- WeaponBlacklist, server-authoritative. The client lane removes the weapon
-                        -- and reports, but it lives in the client VM: a chunk silenced below the Lua
-                        -- level carries any listed weapon untouched. GetSelectedPedWeapon is
-                        -- replicated by OneSync and is reachable for a mod menu in another process,
-                        -- so this is the same owner-curated policy enforced where it cannot be
-                        -- silenced. No new switch: same list, same detection, second path.
-                        --
-                        -- Strikes rather than one sample because replication can briefly report a
-                        -- weapon the player no longer holds, and because this judges possession
-                        -- over time - the client lane already handles the immediate removal.
-                        -- Only what is HELD is visible here; a listed weapon sitting unused in an
-                        -- inventory is invisible to this path and that is accepted.
                         if sampleMovement and activeFor(src, 'WeaponBlacklist', now) then
                             local heldOk, held = pcall(GetSelectedPedWeapon, ped)
                             local listed, listedName = false, nil
@@ -21088,9 +17973,6 @@ end)
                                     tostring(listedName or held),
                                     evidence
                                 ))
-                                -- Covers a silenced client: the owner-curated list enforced on the
-                                -- replicated weapon. Promoted to ban on owner request 2026-09-24,
-                                -- not yet run on a live FXServer.
                                 if confirmed then
                                     ban(src, 'WeaponBlacklist', ('Server replicated blacklisted weapon %s held %d times'):format(
                                         tostring(listedName or held),
@@ -21101,22 +17983,6 @@ end)
                                 weaponBlacklistStrikes[src]['held'] = nil
                             end
                         end
-                        -- Client/server ped cross-check. AntiPedModelChange itself runs entirely
-                        -- in the client VM, so a native hooked before our bootstrap can keep
-                        -- reporting the old model and the detector never observes the swap. This
-                        -- compares the client own authenticated claim against what OneSync
-                        -- replicates, which a mod menu in another process cannot reach.
-                        --
-                        -- Two independent flags, each requiring two confirmations:
-                        --   identity - the client says it is driving a different networked ped
-                        --   model    - same ped, different model
-                        --
-                        -- Everything below fails open. A missing, stale or already-judged sample,
-                        -- an unread server value, a ped that is not networked yet, or any ped or
-                        -- model change still settling on the server side clears the flags instead
-                        -- of accumulating them. Load-in, respawn and character switch all pass
-                        -- through exactly those states, which is what made the original detector
-                        -- ban on every join.
                         if activeFor(src, 'AntiPedModelChange') then
                             local flags = pedIdentityStrikes[src]
                             if not flags then
@@ -21140,9 +18006,6 @@ end)
                             then
                                 serverNetId = observedNetId
                             end
-                            -- The previous tick server-side reading. A ped or model that is still
-                            -- changing on this side cannot produce a meaningful comparison against
-                            -- a client sample taken at an unknown point inside that window.
                             local settled = serverModel ~= nil and serverModel ~= 0
                                 and serverNetId ~= nil and serverNetId ~= 0
                                 and flags.observedModel == serverModel
@@ -21207,11 +18070,7 @@ end)
                         local teleportActive = activeFor(src, 'Teleport', now)
                         local speedHackActive = activeFor(src, 'SpeedHack', now)
                         local noClipActive = activeFor(src, 'NoClip', now)
-                        -- AntiInfiniteRefill added solely so `current` gets computed for the
-                        -- health-telemetry-divergence check below; it does not otherwise
-                        -- participate in this block's existing Teleport/SpeedHack/NoClip candidates.
                         local healthTelemetryActive = activeFor(src, 'AntiInfiniteRefill', now)
-                        -- Part of the NoClip switch since 2026-10-07 (it used to be AntiSlowNoClip).
                         local slowNoClipActive = noClipActive
                         if sampleMovement
                             and (teleportActive or speedHackActive or noClipActive or healthTelemetryActive
@@ -21226,14 +18085,6 @@ end)
                                 or previous.connectionEpoch ~= current.connectionEpoch
                                 or previous.ped ~= current.ped or previous.status ~= 'ON_FOOT'
                             then
-                                -- Warp into a vehicle. The on-foot baseline resets on any status
-                                -- change, so a teleport straight into a seat was never judged. A
-                                -- ped has to stand next to a vehicle to enter it and the vehicle
-                                -- cannot move before it is seated, so the on-foot envelope applies
-                                -- with the vehicle's replicated speed. Into a vehicle another
-                                -- player created or sits in, one warp bans: that is the take-over
-                                -- used to delete or steal it. Only a server-issued movement grant
-                                -- excuses it; the forgeable client witness does not.
                                 local warpedIntoForeignVehicle = false
                                 if current and previous and teleportActive
                                     and current.status == 'IN_VEHICLE' and previous.status == 'ON_FOOT'
@@ -21246,8 +18097,6 @@ end)
                                     local warpDistance = math.sqrt(wx * wx + wy * wy + wz * wz)
                                     local warpElapsed = math.min(2.0, math.max(0.001,
                                         WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt) / 1000))
-                                    -- Sprinting to a door covers ~7m/s, so the ped's own last speed
-                                    -- is part of the envelope next to the vehicle's.
                                     local vehicleSpeed = current.vehicle and type(current.vehicle.speed) == 'number'
                                         and math.abs(current.vehicle.speed) or 0.0
                                     local pedSpeed = type(previous.speed) == 'number' and math.abs(previous.speed) or 0.0
@@ -21265,14 +18114,6 @@ end)
                                         end
                                     end
                                 end
-                                -- Teleport with or out of a vehicle. The on-foot lane only judges
-                                -- ON_FOOT -> ON_FOOT, so "teleport to waypoint" in a car, a warp
-                                -- from car to car and a jump out of a car were never judged. Same
-                                -- grant/witness/strike path as the on-foot lane; the envelope uses
-                                -- the fastest replicated ped or vehicle speed of both samples with
-                                -- 1.5x headroom for speed lagging behind coordinates. A vehicle
-                                -- attached to something (Cargobob, tow) can report zero speed
-                                -- while carried, so it is never judged.
                                 if current and previous and teleportActive and not warpedIntoForeignVehicle
                                     and (current.status == 'IN_VEHICLE' or previous.status == 'IN_VEHICLE')
                                     and (current.status == 'IN_VEHICLE' or current.status == 'ON_FOOT')
@@ -21308,10 +18149,6 @@ end)
                                         then
                                             local threshold = Wails.RuntimeSettings.TeleportDetectionThreshold or 2
                                             local confirmed, count = strikeState(serverMovementStrikes, src, 'teleport', threshold, 8000)
-                                            -- Long series (2026-10-08, owner-authorised after Rule 2 confirmation; never run
-                                            -- live): a player who waits more than 8s between two unexplained jumps never
-                                            -- reached the short series. Four in 120s (never fewer than the owner's threshold
-                                            -- plus one) do. A movement grant clears both series; an explained jump feeds neither.
                                             local longConfirmed, longCount = strikeState(
                                                 serverMovementStrikes, src, 'teleport-long', math.max(4, threshold + 1), 120000
                                             )
@@ -21335,8 +18172,6 @@ end)
                                         and current.vehicleStateKnown == true and now or nil
                                 end
                                 trustedMovement[src] = current
-                                -- Teleport strikes span status changes: a two-hop pattern across
-                                -- getting into a car must still add up. Speed/NoClip series reset.
                                 local teleportStrike = serverMovementStrikes[src] and serverMovementStrikes[src].teleport
                                 serverMovementStrikes[src] = teleportStrike and { teleport = teleportStrike } or nil
                             else
@@ -21349,14 +18184,6 @@ end)
                                 else
                                     current.noClipOnFootStableSince = nil
                                 end
-                                -- A normal post-connect spawn/character-load teleport can resolve
-                                -- over several sub-12m/s samples while OneSync-replicated speed
-                                -- still reads near zero (streaming-safe placement, ground-snap,
-                                -- eased position finalization) - indistinguishable at this layer
-                                -- from the slow-creep drift these candidates exist to catch. 10s
-                                -- mirrors the weapon-baseline admission grace (admitGraceMs in
-                                -- client.lua); unset admittedAt (pre-fix reconnect state after a
-                                -- resource restart) does not grant an exemption.
                                 local admittedAt = WailsSessionSecurityPrivate.admittedAt[src]
                                 local pastAdmissionGrace = type(admittedAt) ~= 'number'
                                     or WailsSessionSecurityPrivate.timerElapsed(now, admittedAt) >= 10000
@@ -21381,22 +18208,6 @@ end)
                                         or (type(previous.verticalVelocity) == 'number'
                                             and previous.verticalVelocity < -1.5))
                                 local descentVelocityInconclusive = descending and not fallVelocityObserved
-                                -- A fixed 50m threshold had no time or physics component at all,
-                                -- so ordinary free fall qualified: a falling ped keeps status
-                                -- ON_FOOT and covers 50-60m per one second sample, which reached
-                                -- the two-strike threshold without any teleport. Judge the
-                                -- displacement against what the replicated velocity could actually
-                                -- have produced instead. Both speeds come from OneSync, never from
-                                -- client telemetry.
-                                -- The clamp alone was not enough: GetEntitySpeed can still lag behind
-                                -- GetEntityCoords during a fall/dive (same OneSync desync noted on
-                                -- verticalVelocity above), so a confirmed or inconclusive descent -
-                                -- including the moment a ped plunges into water, before IsPedSwimming
-                                -- has replicated and status is still ON_FOOT - is excluded outright
-                                -- instead of trusting the lagging speed clamp to cover it. Actual
-                                -- swimming never reaches this branch at all: it requires
-                                -- current.status == 'ON_FOOT' for both samples above, and
-                                -- IsPedSwimming flips status to SWIMMING and resets the baseline.
                                 local replicatedSpeed = math.max(
                                     type(previous.speed) == 'number'
                                         and math.abs(previous.speed) or 0.0,
@@ -21407,19 +18218,6 @@ end)
                                     50.0,
                                     math.min(replicatedSpeed, 90.0) * math.min(elapsed, 2.0) + 25.0
                                 )
-                                -- A real fall/descent is vertical-dominated; a warp-teleport that
-                                -- merely ends >1.5m lower is not. Only the vertical-dominated case
-                                -- earns the teleport exemption, so a large horizontal displacement
-                                -- with a small downward bias is no longer waved through (the former
-                                -- `not (... or descentVelocityInconclusive)` exempted ANY descent,
-                                -- which made a downward warp invisible to every movement lane).
-                                -- The shared descentVelocityInconclusive is intentionally left
-                                -- untouched for the speed ceiling and noclip clear below: narrowing
-                                -- it there would drop the 60m/s fall ceiling on a forward glide and
-                                -- false-ban it. Residual: a warp steeper than ~45deg down still
-                                -- exempts, but it can barely traverse horizontally, and an
-                                -- upward/level hop is still caught. horizontalDistance is derived
-                                -- from dx/dy (distance already folds in dz).
                                 local horizontalDistance = math.sqrt(dx * dx + dy * dy)
                                 local descentIsFallShaped = fallVelocityObserved
                                     or (descentVelocityInconclusive
@@ -21427,14 +18225,6 @@ end)
                                 local teleportCandidate = teleportActive
                                     and distance > teleportAllowedDistance
                                     and not descentIsFallShaped
-                                -- Gravity inflates scalar speed with no hack involved: a falling ped
-                                -- keeps status ON_FOOT and reaches terminal velocity, so every sample
-                                -- of a parachute jump cleared the on-foot ceiling and the four strike
-                                -- series banned it. IsPedFalling and GetPedParachuteState do not exist
-                                -- server side, so the descent is established from replicated velocity
-                                -- exactly like the NoClip branch below. The ceiling is raised, never
-                                -- skipped: 60m/s is the same Falling limit the client detector already
-                                -- ships, and gravity does not carry an on-foot ped past it.
                                 local speedCandidate = speedHackActive and type(current.speed) == 'number'
                                     and current.speed > ((fallVelocityObserved
                                         or descentVelocityInconclusive) and 60 or 15)
@@ -21446,11 +18236,6 @@ end)
                                     and type(current.speed) == 'number'
                                     and distance > 10 and movementRate > 12 and current.speed < 1.5
                                     and math.abs(dz) <= 1.5
-                                -- AntiReplicatedFastRun: the band between a boosted sprint and the
-                                -- 15m/s SpeedHack ceiling, where a sprint-multiplier or move-rate
-                                -- menu runs and a hooked client check sees nothing. Horizontal rate
-                                -- from coordinates, never a descent (gravity), never a ragdoll, an
-                                -- attachment or a ped riding a moving vehicle it stands on.
                                 local fastRunCandidate = noClipStableOnFoot
                                     and not (fallVelocityObserved or descentVelocityInconclusive)
                                     and horizontalDistance / elapsed >= serverLaneState.fastRunLowRate
@@ -21460,12 +18245,6 @@ end)
                                             src, serverLaneState.fastRunWitnessMs
                                         ))
                                     and serverLaneState.fastRunUnexplained(current.ped)
-                                -- AntiSlowNoClip: the slow flight below every rate lane above. Gravity
-                                -- is excluded (a collision-less ped falls through the map with real
-                                -- velocity), as are attachments, ragdolls and moving vehicles next to
-                                -- the ped. A movement witness an instrumented resource announced in the
-                                -- last seconds excuses it read-only (spawn selectors freeze the ped and
-                                -- move it by coordinates).
                                 local slowNoClipSignal = nil
                                 if slowNoClipActive and noClipStableOnFoot and not fallVelocityObserved
                                     and movementRate >= serverLaneState.slowNoClipMinRate
@@ -21483,25 +18262,14 @@ end)
                                 local movementCandidate = teleportCandidate or speedCandidate
                                     or verticalNoClipCandidate or horizontalNoClipCandidate
                                     or fastRunCandidate or slowNoClipCandidate
-                                -- Grants are one-shot capabilities for an actual protected action.
-                                -- Do not consume one on a baseline or clean sample before the
-                                -- framework's delayed client teleport has replicated to OneSync.
                                 local granted = movementCandidate
                                     and WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
                                 if granted then
                                     serverMovementStrikes[src] = nil
                                 elseif teleportCandidate then
-                                    -- Only the Teleport lane may fall back to the bounded client
-                                    -- movement witness. SpeedHack and NoClip keep the server-issued
-                                    -- grant as their sole authority, so a forged witness can never
-                                    -- silence a replicated velocity contradiction. A consumed
-                                    -- witness suppresses this one adjudication and deliberately
-                                    -- does not erase an already recorded strike: the two-hop
-                                    -- pattern stays detectable across a single forged witness.
                                     if not WailsSessionSecurityPrivate.consumeClientMovementWitness(src, current.position) then
                                         local threshold = Wails.RuntimeSettings.TeleportDetectionThreshold or 2
                                         local confirmed = strikeState(serverMovementStrikes, src, 'teleport', threshold, 8000)
-                                        -- Long series, see the vehicle-transition site above.
                                         local longConfirmed, longCount = strikeState(
                                             serverMovementStrikes, src, 'teleport-long', math.max(4, threshold + 1), 120000
                                         )
@@ -21520,10 +18288,6 @@ end)
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src].speed = nil
                                 end
-                                -- A downward coordinate delta is never sufficient ban evidence.
-                                -- Negative server velocity confirms ordinary gravity; a stale or
-                                -- unavailable velocity makes the descent inconclusive. Both cases
-                                -- clear vertical strikes instead of accumulating a false NoClip ban.
                                 if fallVelocityObserved or descentVelocityInconclusive then
                                     if serverMovementStrikes[src] then
                                         serverMovementStrikes[src].noclip = nil
@@ -21558,11 +18322,6 @@ end)
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src]['slow-noclip'] = nil
                                 end
-                                -- A horizontal toggle-and-restore path can keep dz close to zero.
-                                -- Repeated large coordinate deltas with nearly stationary replicated
-                                -- velocity are a separate server-observed contradiction. Three hits,
-                                -- the existing movement-grant gate above and the ordinary NoClip
-                                -- switch keep legitimate scripted teleports out of this path.
                                 if not granted and horizontalNoClipCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'noclip-horizontal', 3, 10000)
                                     if confirmed then
@@ -21575,15 +18334,6 @@ end)
                                 trustedMovement[src] = current
                             end
                             if current and current.sampledAt == nil then current.sampledAt = now end
-                            -- Vehicle-side sibling of the ped NoClip correlation above. Deliberately
-                            -- a separate, parallel block rather than folded into the ON_FOOT-only
-                            -- if/else above it: that branch's condition, reset semantics and strike
-                            -- keys are load-bearing and already exercised, and mixing vehicle state
-                            -- into it risks the exact kind of regression AGENTS.md's "Fünf
-                            -- bestätigte Fallen" warns about. current/previous are still the same
-                            -- readTrustedPlayerState snapshots from above; current is a table, so
-                            -- fields added here are visible through the same trustedMovement[src]
-                            -- reference the branch above already stored - no reassignment needed.
                             if current and current.status == 'IN_VEHICLE' and current.vehicle
                                 and current.vehicle.position
                                 and previous and previous.connectionEpoch == current.connectionEpoch
@@ -21625,21 +18375,12 @@ end)
                             elseif current then
                                 current.vehicleNoClipStableSince = nil
                             end
-                            -- Client-telemetry-vs-OneSync divergence (speed/position/health). See
-                            -- "BEGIN client telemetry vs. OneSync divergence" above. Independent of
-                            -- the ped/vehicle correlation blocks above it - no previous-sample
-                            -- continuity needed, just this tick's current vs. the client's own
-                            -- live_state claim - so it runs whenever `current` is available at all.
                             if current then
                                 local live = clientLiveState[src]
                                 local liveFresh = type(live) == 'table' and type(live.receivedAt) == 'number'
                                     and WailsSessionSecurityPrivate.timerElapsed(now, live.receivedAt)
                                         <= WailsSessionSecurityPrivate.telemetryClaimLimits.freshMs
                                 if speedHackActive then
-                                    -- Only direction judged: OneSync replicates real speed, the
-                                    -- client's own claim about itself says otherwise. The reverse
-                                    -- (claim high, OneSync low) is what a stale/laggy claim looks
-                                    -- like and is never evidence.
                                     local speedDifferent = liveFresh and type(live.speed) == 'number'
                                         and current.status == 'ON_FOOT' and type(current.speed) == 'number'
                                         and current.speed > 8.0 and live.speed < 2.0
@@ -21661,11 +18402,6 @@ end)
                                         ))
                                     end
                                 end
-                                -- AntiNativeHookSpoof. Executor hooks below Lua (hexmenu at load:
-                                -- GetEntitySpeed 0.0 for every entity) make every claim exactly zero.
-                                -- A moving ped never reads exactly 0.0, and the replicated speed
-                                -- comes from the sync tree, which the hook does not touch. Lower
-                                -- than SpeedHack's 8 m/s on purpose: walking is enough.
                                 if activeFor(src, 'AntiNativeHookSpoof', now) then
                                     local limits = WailsSessionSecurityPrivate.nativeHookSpoofLimits
                                     local pedZero = liveFresh and live.speed == 0
@@ -21686,11 +18422,6 @@ end)
                                     end
                                 end
                                 if teleportActive then
-                                    -- Only judged while the server itself sees the player roughly
-                                    -- stationary: a fast-moving player naturally has a claim that
-                                    -- trails OneSync by this much, which is replication lag, not a
-                                    -- lie. Only direction judged: the client's claim stays put while
-                                    -- OneSync moved away and stayed there.
                                     local positionDifferent = liveFresh and type(live.position) == 'table'
                                         and current.status == 'ON_FOOT' and type(current.speed) == 'number'
                                         and current.speed < 2.0 and type(current.position) == 'table'
@@ -21706,10 +18437,6 @@ end)
                                     end
                                 end
                                 if healthTelemetryActive then
-                                    -- live.health is raw (see sanitizeClientLiveState); normalize
-                                    -- through the same max(0, raw-100) rule as current.health before
-                                    -- comparing. Only direction judged: OneSync shows real damage,
-                                    -- the client's own claim says healthy.
                                     local liveHealthNormalized = type(live) == 'table' and type(live.health) == 'number'
                                         and math.max(0, live.health - 100) or nil
                                     local healthDifferent = liveFresh and liveHealthNormalized ~= nil
@@ -21752,13 +18479,6 @@ end)
         ban(sender, 'AntiClearTasks', ('Attempted to clear player %s tasks'):format(tostring(owner)))
     end)
 
-    -- GIVE_PED_SCRIPTED_TASK_EVENT only exists when the task target is owned by someone else.
-    -- CFX added the hook (citizenfx/fivem PR 3096) because menus use TaskCombatPed/
-    -- TaskShootAtEntity on NPCs they do not own to attack players. Payload fields entityNetId and
-    -- taskId are CFX-documented. A player ped is never owned by anyone but its player, so a task on
-    -- a foreign one has no legitimate origin; the strike series only absorbs the unverified live
-    -- behaviour. The NPC lane cannot tell a migrated guard from a puppet, so it cancels
-    -- aggression tasks and bans only a sweep across many distinct NPCs.
     AddEventHandler('givePedScriptedTaskEvent', function(sender, data)
         if type(data) ~= 'table' then return end
         sender = validPlayer(sender)
@@ -21810,9 +18530,6 @@ end)
         end
     end)
 
-    -- pedGlobalId is the ped asking for the seat/door; the ped being jacked travels separately in
-    -- pedInSeat, so only the requester is judged. A foreign player ped as requester has no
-    -- legitimate sender. Field meaning is inferred from FXServer's parser, hence the series.
     AddEventHandler('vehicleComponentControlEvent', function(sender, data)
         if type(data) ~= 'table' then return end
         sender = validPlayer(sender)
@@ -21867,11 +18584,6 @@ end)
         if enabled('AntiRemoteDetonation') then serverLaneState.recordProjectileLaunch(sender) end
         local projectileWhitelistActive = activeFor(sender, 'ProjectileWhitelist')
         local projectileLimiterActive = activeFor(sender, 'ProjectileLimiter')
-        -- Hung on AntiSpoofedBullets rather than a new switch: this is the same judgment that
-        -- detection already makes for bullets - the client claims a weapon, OneSync says
-        -- otherwise - applied to the projectile carrier. A separate config key would be an
-        -- additive schema change for no semantic gain, and the owner has already decided
-        -- whether they want this comparison.
         local projectileOwnerActive = activeFor(sender, 'AntiSpoofedBullets')
         local weaponHash = data.weaponHash
         local projectileAllowed = policyHashContains('WhiteListedProjectiles', weaponHash)
@@ -21879,8 +18591,6 @@ end)
             CancelEvent()
             return ban(sender, 'ProjectileWhitelist', 'Projectile weapon was not allowlisted: ' .. tostring(weaponHash))
         end
-        -- Constant-time allowlist verdict first, guard second: a burst of allowlisted projectiles
-        -- must not silence the ban for a non-allowlisted one later in the same window.
         if (projectileWhitelistActive or projectileLimiterActive or projectileOwnerActive)
             and aggregateRateExceeded(sender, 'projectile', 72)
         then
@@ -21899,28 +18609,10 @@ end)
                 return ban(sender, 'ProjectileLimiter', ('Created %d projectiles in five seconds'):format(count))
             end
         end
-        -- Projectile carrier vs replicated weapon. The bullet lane compares these for
-        -- weaponDamageEvent; a projectile carries the same claim and had no comparison at all, so
-        -- a menu that spawns rockets while holding a pistol was invisible to the server.
-        --
-        -- Three guards, and every one of them is load-bearing rather than defensive padding:
-        --   * vehicles. A jet firing missiles produces projectiles while the ped holds no weapon
-        --     at all, so an occupant would fail this comparison on every single shot.
-        --   * the 750ms weapon history the bullet lane already maintains. Throwables switch the
-        --     ped back to the previous weapon immediately after the throw, so the replicated
-        --     weapon at judgment time is routinely the NEXT one, not the thrower.
-        --   * an action grant, same as the bullet lane, so a scripted throw is not evidence.
         if projectileOwnerActive and type(weaponHash) == 'number'
             and not WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon')
         then
             local senderPed = GetPlayerPed(sender)
-            -- Two natives and an explicit unknown, both copied from readTrustedPlayerState, which
-            -- has been reading this server-side for a long time. GetVehiclePedIsIn alone returns 0
-            -- during parts of an entry/exit animation while the ped is very much in the vehicle.
-            --
-            -- The unknown is the important half. A failed read is not evidence of being on foot,
-            -- and treating it as such is the difference between a missed detection and banning
-            -- every pilot on a server whose natives answer differently than assumed.
             local onFootKnown = false
             if senderPed and senderPed ~= 0 and DoesEntityExist(senderPed) then
                 local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, senderPed, false)
@@ -21933,11 +18625,6 @@ end)
             end
             if senderPed and onFootKnown then
                 local selectedOk, selected = pcall(GetSelectedPedWeapon, senderPed)
-                -- No `~= 0` exclusion here (see the matching comment on the weaponDamageEvent
-                -- bullet lane): an unarmed ped already reads as WEAPON_UNARMED and mismatches any
-                -- real carrier hash on its own, and a confirmed literal 0 has no more excuse here
-                -- than it does there. This lane is already cancel-and-warn only (see below), so
-                -- widening what feeds it does not change its risk profile.
                 if selectedOk and type(selected) == 'number' then
                     local normalizedSelected = selected < 0 and selected + 4294967296 or selected
                     local normalizedCarrier = weaponHash < 0 and weaponHash + 4294967296 or weaponHash
@@ -21958,8 +18645,6 @@ end)
                             projectileOwnerLimits.windowMs
                         )
                         if evidence >= projectileOwnerLimits.cancelStrikes then CancelEvent() end
-                        -- Cancel from cancelStrikes, ban from banStrikes. Promoted to ban on owner
-                        -- request 2026-09-24, not yet run on a live FXServer.
                         if evidence >= projectileOwnerLimits.banStrikes then
                             return ban(sender, 'AntiSpoofedBullets', ('Projectile carrier %s fired while the server replicates %s, %d times'):format(
                                 tostring(normalizedCarrier),
@@ -22000,8 +18685,6 @@ end)
         launches.next = launches.next % lane.detonationLaunchLimit + 1
     end
 
-    -- A thrown or placed explosive next to another player, set off by a sender far away who never
-    -- stood within throwing range of it. Returns true when the event was cancelled.
     function serverLaneState.judgeRemoteDetonation(sender, explosionType, data)
         local lane = serverLaneState
         local px, py, pz = tonumber(data.posX), tonumber(data.posY), tonumber(data.posZ)
@@ -22054,7 +18737,6 @@ end)
         return true
     end
 
-    -- AntiFrameworkSpawnAbuse, fed by the callback transports below.
     function serverLaneState.judgeFrameworkSpawn(src, coords, callbackName)
         local lane = serverLaneState
         local coordsType = type(coords)
@@ -22113,8 +18795,6 @@ end)
         end
     end
 
-    -- The transports as the frameworks ship them. An instrumented framework sends tokenized names,
-    -- so these plain handlers see an unprotected framework's traffic, or a raw send around it.
     RegisterNetEvent('QBCore:Server:TriggerCallback')
     AddEventHandler('QBCore:Server:TriggerCallback', function(name, _, coords)
         if name ~= 'QBCore:Server:SpawnVehicle' and name ~= 'QBCore:Server:CreateVehicle' then return end
@@ -22135,7 +18815,6 @@ end)
     AddEventHandler('explosionEvent', function(sender, data)
         sender = validPlayer(sender)
         if not sender or type(data) ~= 'table' then return end
-        -- Before any verdict or cancel: a vehicle thrown by this blast must not read as telekinesis.
         if enabled('AntiVehicleTelekinesis') then serverLaneState.recordExplosion(data) end
         if WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllExplosions == true
             and not bypassed(sender, 'CancelAllExplosions')
@@ -22150,9 +18829,6 @@ end)
         local remoteExplosionActive = activeFor(sender, 'AntiRemoteExplosions')
         local explosionType = tonumber(data.explosionType)
         if not explosionType then return end
-        -- DevMode: observation only, to line an explosion up against the hit-vehicle line above. A vehicle
-        -- that blows up from a hit is usually reported by its owner, who is often the victim, so this is
-        -- deliberately not a verdict.
         if DEV then
             local ownPed = GetPlayerPed(sender)
             local ownDistance = (ownPed and ownPed ~= 0 and tonumber(data.posX) and tonumber(data.posY) and tonumber(data.posZ))
@@ -22172,7 +18848,6 @@ end)
         then
             return
         end
-        -- AntiVehicleExplode: the blast of a vehicle this lane is following (or just undid) is stopped.
         if enabled('AntiVehicleExplode') and serverLaneState.judgeVehicleExplosion(explosionType, data, GetGameTimer()) then
             CancelEvent()
             return
@@ -22190,10 +18865,6 @@ end)
             CancelEvent()
             return ban(sender, 'InaudibleExplosion', 'Inaudible explosion type: ' .. tostring(explosionType))
         end
-        -- After the three constant-time payload judgements, never before them: a burst of benign
-        -- explosions must not buy immunity from the blacklist for the rest of the window. The
-        -- stateful limiter and the provenance-consuming spawn lane below stay behind the guard,
-        -- which is what it was built to bound.
         if (explosionBlacklistActive or invisibleExplosionActive or inaudibleExplosionActive
             or explosionLimiterActive or spawnExplosionActive or remoteExplosionActive)
             and aggregateRateExceeded(sender, 'explosion', 60)
@@ -22215,9 +18886,6 @@ end)
         end
         local weaponHash = tonumber(data.f164) or 0
         if weaponHash < 0 then weaponHash = weaponHash + 4294967296 end
-        -- An explosion of a type with no legitimate remote cause, next to another player, while the
-        -- sender stands far away on foot without a long-range weapon. The installer's entity window
-        -- is only read, never consumed: SpawnExplosion below owns the one-shot intents.
         if serverLaneState.remoteExplosionTypes[explosionType] == true
             and ignoredExplosionWeaponHashes[weaponHash] ~= true
             and remoteExplosionActive
@@ -22229,8 +18897,6 @@ end)
             local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, senderPed, false)
             local weaponOk, heldWeapon = pcall(GetSelectedPedWeapon, senderPed)
             local _, longRangeWeapon = serverLaneWeaponInfo(weaponOk and heldWeapon or 0)
-            -- Near the origin the position is most likely an entity-relative offset, not a world
-            -- position: never judged.
             if senderPed and senderPed ~= 0 and px and py and pz and (math.abs(px) > 1.0 or math.abs(py) > 1.0)
                 and vehicleOk and vehicle == 0 and weaponOk and not longRangeWeapon
             then
@@ -22272,12 +18938,6 @@ end)
             and ignoredExplosionWeaponHashes[weaponHash] ~= true
             and (not projectileExplosionTypes[explosionType] or data.f240 ~= true)
         then
-            -- These one-shot capabilities only authorize SpawnExplosion, and only for an event
-            -- this lane is actually about to judge. Resolving them any earlier spends the intent
-            -- that belongs to the next legitimate spawn on an event that returns benignly
-            -- (damageScale, type 11, the ignored weapon hashes) or that a different explosion rule
-            -- merely observes. Both sources are consumed together so a stale intent cannot survive
-            -- past an event the action grant already authorized.
             local hasExplosionActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
             local hasInstalledExplosionIntent =
                 WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'explosion', explosionType)
@@ -22292,31 +18952,12 @@ end)
     end)
 
     AddEventHandler('fireEvent', function(sender, data)
-        -- CancelAllFires is the pre-existing, unconditional, owner-controlled global switch. Kept
-        -- byte-for-byte the same condition and CancelEvent() call as before (same `sender`
-        -- reassignment idiom clearPedTasksEvent/giveWeaponEvent already use below); it just no
-        -- longer returns early, so the per-attacker check below still runs when the switch is off
-        -- (the default) or when this specific sender is bypassed from it.
         sender = validPlayer(sender)
         if WailsSessionSecurityPrivate.legacyDetectionPolicy.CancelAllFires == true
             and sender and not bypassed(sender, 'CancelAllFires')
         then
             CancelEvent()
         end
-        -- AntiBurnPlayer: unlike CancelAllFires (all-or-nothing, defaults off), this attributes a
-        -- fire specifically ignited on a player-owned ped the sender does not own - the "burn
-        -- player" griefing exploit - the same shape as the existing clearPedTasksEvent/
-        -- giveWeaponEvent foreign-ped checks right above, reusing foreignPlayerPed().
-        --
-        -- Payload shape (FXServer ServerGameState.cpp): CFireEvent is MSGPACK_DEFINE(fires), an
-        -- array, so Lua receives { fires } with one entry per fire carrying isEntity and
-        -- entityGlobalId. data.fires is accepted as well. Anything else is ignored - a wrong shape
-        -- costs missed coverage, never a false ban. Not yet seen on a live FXServer.
-        --
-        -- A strike series (not an instant ban like the sibling foreign-ped checks) absorbs that
-        -- same uncertainty plus ordinary fire spread from a legitimate throw touching a bystander
-        -- once. CancelEvent() still fires immediately on every candidate regardless of the strike
-        -- count, protecting the targeted player right away; only the ban is deferred.
         if not sender or not activeFor(sender, 'AntiBurnPlayer') or type(data) ~= 'table' then
             return
         end
@@ -22355,9 +18996,6 @@ end)
             CancelEvent()
             return ban(sender, 'ParticleWhitelist', 'Particle was not allowlisted: ' .. tostring(data.effectHash))
         end
-        -- The allowlist verdict is a constant-time hash lookup and now precedes the guard, so a
-        -- burst of allowlisted particles cannot buy immunity from it. The paths below read network
-        -- entities or consume provenance, which is exactly the work the guard exists to bound.
         if (particleWhitelistActive or attachedParticleActive or particleScaleActive
             or spawnParticleActive) and aggregateRateExceeded(sender, 'particle', 90)
         then
@@ -22379,9 +19017,6 @@ end)
             return ban(sender, 'ParticleScale', ('Particle scale exceeded limit: %.2f'):format(scale))
         end
         if spawnParticleActive and not particleAllowed then
-            -- As in explosionEvent: resolve provenance only where this lane actually judges. An
-            -- allowlisted particle, a rate-cancelled burst or a foreign particle rule must never
-            -- spend the one-shot intent belonging to the next legitimate spawn.
             local hasParticleActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
             local hasInstalledParticleIntent =
                 WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'particle', data.effectHash)
@@ -22395,9 +19030,6 @@ end)
         end
     end)
 
-    -- AntiRemoteKill, judged on a bullet hit against another player. Built from the kill-player
-    -- payloads of the leaked Macho menus; every signature cancels the hit so the victim survives.
-    -- Returns true when the event was cancelled.
     function serverLaneState.judgeRemoteKill(sender, senderPed, target, hitEntity, weaponType, damage, parentGlobalId)
         local lane = serverLaneState
         local payload = weaponType % 4294967296
@@ -22420,7 +19052,6 @@ end)
             end
             return true
         end
-        -- 1. Damage override. ShootSingleBulletBetweenCoords with 999999 damage; no gun does 1000.
         if damage >= lane.killOverrideDamage then
             return strike('kill-damage', lane.killStrikes, lane.killWindowMs,
                 ('Bullet hit with damage %.0f (weapon %.0f)'):format(damage, payload))
@@ -22430,13 +19061,10 @@ end)
         local movement = trustedMovement[sender]
         local onFoot = vehicleOk and vehicle == 0 and anyOk and anyVehicle ~= true and anyVehicle ~= 1
             and not (type(movement) == 'table' and movement.status == 'IN_VEHICLE')
-        -- 2. A vehicle weapon fired by a ped on foot (vehicle_weapon_subcar_mg is the favourite).
         if onFoot and lane.vehicleWeapons[payload] == true then
             return strike('kill-vehicle-weapon', lane.killStrikes, lane.killWindowMs,
                 ('Vehicle weapon %.0f fired on foot'):format(payload))
         end
-        -- 3. Framing: the bullet names another player's ped as its source. Only the shooter's own
-        -- client sends the damage event for its bullets, so the source is always its own ped.
         if parentGlobalId and parentGlobalId > 0 then
             local parentOk, parent = pcall(NetworkGetEntityFromNetworkId, parentGlobalId)
             if parentOk and parent and parent ~= 0 and parent ~= senderPed and DoesEntityExist(parent)
@@ -22446,8 +19074,6 @@ end)
                     ('Bullet attributed to another player\'s ped (weapon %.0f)'):format(payload))
             end
         end
-        -- 4. Aim direction: a gun hit on a player behind or beside a shooter whose camera has been
-        -- steady. A magic bullet leaves the camera wherever the menu user happened to look.
         local range, longRange = serverLaneWeaponInfo(payload)
         if not onFoot or not (range or longRange) then return false end
         local camera = lane.killCamera[sender]
@@ -22474,16 +19100,10 @@ end)
         local bearing = math.deg(math.atan(-dx, dy))
         local off = angle(heading, bearing)
         if off <= lane.killAimDegrees then return false end
-        -- Cancel only, never a ban (owner decision 2026-10-07): the bearing uses the victim's
-        -- replicated position, so a shooter who aims at a desynced copy of a live player (downed
-        -- or lying clone on his own client) lands here with an honest camera.
         return strike('kill-aim', lane.killAimStrikes, lane.killAimWindowMs,
             ('Gun hit %.0f degrees away from a steady camera (weapon %.0f)'):format(off, payload), true)
     end
 
-    -- AntiIllegalHits and AntiAimlessHits, judged on a bullet hit against another player: things
-    -- the shooter's replicated state says it cannot do right now. Every signature cancels the hit
-    -- so the victim survives. Returns true when the event was cancelled.
     function serverLaneState.judgeIllegalHit(sender, senderPed, target, hitEntity, weaponType, hitComponent,
         willKill, illegalActive, aimlessActive)
         local lane = serverLaneState
@@ -22529,7 +19149,6 @@ end)
                 return strike('AntiIllegalHits', 'hit-out-of-scope', lane.rareHitStrikes, lane.rareHitWindowMs,
                     ('Hit a player %.0fm away, beyond streaming range'):format(distance))
             end
-            -- Server ped health is 0-200 with 100 = dead (readTrustedPlayerState).
             local healthOk, health = pcall(GetEntityHealth, senderPed)
             if healthOk and type(health) == 'number' and health <= 100 then
                 return strike('AntiIllegalHits', 'hit-dead-shooter', lane.stateHitStrikes, lane.stateHitWindowMs,
@@ -22600,8 +19219,6 @@ end)
             end
         end
 
-        -- Aim checks: hand guns only (snipers, launchers and vehicle weapons are never judged), on
-        -- foot only (drive-by has its own aim state).
         if not aimlessActive or not range or not positioned then return false end
         local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, senderPed, false)
         local anyOk, anyVehicle = pcall(IsPedInAnyVehicle, senderPed, false)
@@ -22640,7 +19257,6 @@ end)
                     ('Hit a player %.0f degrees above/below a steady camera'):format(off))
             end
         end
-        -- Headshot ratio over the last hand-gun hits at range. Judged on the full window only.
         if range >= 120 and distance >= lane.headshotMinDistance then
             local targetVehicleOk, targetVehicle = pcall(GetVehiclePedIsIn, hitEntity, false)
             if targetVehicleOk and targetVehicle == 0 then
@@ -22674,10 +19290,6 @@ end)
         return false
     end
 
-    -- AntiVehicleExplode, judged on a bullet hit against a vehicle: the same payloads as AntiRemoteKill
-    -- aimed at a car, which then blows up under its driver. The first signature hit is cancelled
-    -- (the vehicle survives), the second inside the window bans; the distance signature never bans,
-    -- because a vehicle's replicated position drifts. Returns true when the event was cancelled.
     function serverLaneState.judgeVehicleHit(sender, senderPed, vehicle, weaponType, damage, parentGlobalId)
         local lane = serverLaneState
         local payload = weaponType % 4294967296
@@ -22702,14 +19314,10 @@ end)
             end
             return true
         end
-        -- 1. Damage override. No gun does 1000, whoever sits where.
         if damage >= lane.killOverrideDamage then
             return strike('vehicle-damage',
                 ('Bullet hit with damage %.0f (weapon %.0f)'):format(damage, payload))
         end
-        -- The shooter's own vehicle is never the target of this lane: a passenger shooting out of the
-        -- window hits the car he sits in. Both reads are needed, GetVehiclePedIsIn reports 0 during the
-        -- enter/exit animations.
         local vehicleOk, shooterVehicle = pcall(GetVehiclePedIsIn, senderPed, false)
         local inside = vehicleOk and shooterVehicle == vehicle
         if not inside then
@@ -22726,12 +19334,9 @@ end)
         local movement = trustedMovement[sender]
         local onFoot = vehicleOk and shooterVehicle == 0 and anyOk and anyVehicle ~= true and anyVehicle ~= 1
             and not (type(movement) == 'table' and movement.status == 'IN_VEHICLE')
-        -- 2. A vehicle weapon fired by a ped on foot.
         if onFoot and lane.vehicleWeapons[payload] == true then
             return strike('vehicle-weapon', ('Vehicle weapon %.0f fired on foot'):format(payload))
         end
-        -- 3. Framing: the bullet names another player's ped as its source. Only the shooter's own
-        -- client sends the damage event for its bullets, so the source is always its own ped.
         if parentGlobalId and parentGlobalId > 0 then
             local parentOk, parent = pcall(NetworkGetEntityFromNetworkId, parentGlobalId)
             if parentOk and parent and parent ~= 0 and parent ~= senderPed and DoesEntityExist(parent)
@@ -22743,10 +19348,6 @@ end)
         end
         local now = GetGameTimer()
         local epoch = WailsSessionSecurityPrivate.connectionEpochs[sender]
-        -- 4. Weapon identity: a bullet whose weapon is not the one the server sees in the shooter's hand
-        -- is not a gun the shooter fired (the magic-bullet lane for players, applied to vehicles). A
-        -- switch inside the last 750ms is the only excuse, because the weapon replication and the damage
-        -- event can arrive in either order. On foot only: vehicle weapons are never the selected weapon.
         if onFoot then
             local heldOk, held = pcall(GetSelectedPedWeapon, senderPed)
             if heldOk and type(held) == 'number' and payload ~= held % 4294967296
@@ -22764,9 +19365,6 @@ end)
             end
         end
         local weaponRange = serverLaneWeaponInfo(payload)
-        -- 5. Rapid fire: more hand-gun hits on vehicles in one second than any gun fires. Every hit past
-        -- the cap is cancelled; one fast window is one strike. Shotgun pellets (short range) and the
-        -- minigun are never counted, vehicle weapons have no hand-gun range at all.
         if weaponRange and weaponRange >= 120 then
             if not lane.rapidFireExempt then
                 local exempt = {}
@@ -22791,9 +19389,6 @@ end)
                 end
             end
         end
-        -- 6. Damage budget: the damage one shooter can deal to vehicles in a second is bounded by what a
-        -- gun fires, whatever the payload claims. Hits past the budget are cancelled, never banned: a
-        -- server that raised its weapon damage only loses vehicle damage, nobody is punished for it.
         local budget = lane.vehicleDamage[sender]
         if not budget or budget.epoch ~= epoch or WailsSessionSecurityPrivate.timerElapsed(now, budget.startedAt) >= 1000 then
             budget = { epoch = epoch, startedAt = now, total = 0 }
@@ -22804,7 +19399,6 @@ end)
             return strike('vehicle-budget',
                 ('%.0f damage dealt to vehicles within one second (weapon %.0f)'):format(budget.total, payload), true)
         end
-        -- 7. A hand gun hit on a vehicle farther away than the gun reaches. Cancel only.
         local range = onFoot and weaponRange or nil
         if range then
             local shooterOk, shooterCoords = pcall(GetEntityCoords, senderPed)
@@ -22818,15 +19412,10 @@ end)
                 end
             end
         end
-        -- The hit stands. The watcher below follows the vehicle for a few seconds: if it collapses with
-        -- far too few hits to explain it, the effect itself is the evidence, whatever the payload said.
         lane.noteVehicleHit(sender, vehicle, damage, now, epoch)
         return false
     end
 
-    -- Collapse watcher (AntiVehicleExplode, layer 2). Follows a hit vehicle for a few seconds. It does not
-    -- care how the damage was produced, only what it did: whatever the payload claimed, a vehicle that
-    -- loses almost everything to a handful of hits is undone and the shooter takes a strike.
     function serverLaneState.noteVehicleHit(sender, vehicle, damage, now, epoch)
         local lane = serverLaneState
         local watch = lane.vehicleWatch[vehicle]
@@ -22855,8 +19444,6 @@ end)
         watch.lastAt = now
     end
 
-    -- The collapse itself: restore what can be restored, remember where it happened so the owner's
-    -- explosion can be cancelled, and strike the shooter (the first strike never bans).
     function serverLaneState.vehicleCollapsed(vehicle, watch, now, body, engine)
         local lane = serverLaneState
         local posOk, pos = pcall(GetEntityCoords, vehicle)
@@ -22873,8 +19460,6 @@ end)
             end
             lane.collapsed[oldestKey] = nil
         end
-        -- Best effort: the server setters may be missing on an older build, and the owner's own copy
-        -- of a vehicle that already blew up cannot be taken back.
         if type(SetVehicleBodyHealth) == 'function' then pcall(SetVehicleBodyHealth, vehicle, watch.body + 0.0) end
         if type(SetVehicleEngineHealth) == 'function' then pcall(SetVehicleEngineHealth, vehicle, watch.engine + 0.0) end
         local confirmed, count = strikeState(
@@ -22913,9 +19498,6 @@ end)
         end
     end
 
-    -- An explosion with a vehicle tag next to a vehicle this lane is following, or where one just
-    -- collapsed. The owner's client reports a vehicle's explosion, so this is the one place the server
-    -- can still stop the blast the others would see. Returns true when the event should be cancelled.
     function serverLaneState.judgeVehicleExplosion(explosionType, data, now)
         local lane = serverLaneState
         if lane.vehicleExplosionTypes[explosionType] ~= true then return false end
@@ -22945,11 +19527,6 @@ end)
         return false
     end
 
-    -- Client evidence (layer 3), judged on the server. The client says its own ped took a vehicle from
-    -- nearly full to nothing; that only counts if the server agrees: it saw the collapse itself, or the
-    -- vehicle is destroyed now, the reporter holds a hand gun (not a launcher or a thrown weapon) and
-    -- stood within its reach. The first confirmed report never bans, the second inside the window does.
-    -- Returns 'ban' when the normal ban path should run, anything else acknowledges the report.
     function serverLaneState.judgeCollapseReport(src, netId)
         local lane = serverLaneState
         local now = GetGameTimer()
@@ -23046,10 +19623,6 @@ end)
             ))
         end
 
-        -- The payload signature block above is pure field comparison, so it runs before the guard.
-        -- A cheat that first floods 300 ordinary damage events would otherwise be cancel-only for
-        -- the rest of the window and never reach its own AntiKill verdict. Everything below this
-        -- point reads peds, entities or rate state, which is the work the guard bounds.
         if senderDamageAggregateCounted
             and aggregateRateExceeded(sender, 'damage', 300)
         then
@@ -23070,8 +19643,6 @@ end)
         local senderPed = GetPlayerPed(sender)
         local hitEntity = type(data.hitGlobalId) == 'number'
             and data.hitGlobalId ~= 0 and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
-        -- Victim restore: a player this sender hit is put back if the sender is banned soon after; a
-        -- killing hit is also kept for the weapon-kill revive. One owner read serves both.
         if hitEntity ~= 0 and DoesEntityExist(hitEntity) and IsPedAPlayer(hitEntity) then
             local targetOwner = validPlayer(NetworkGetEntityOwner(hitEntity))
             if targetOwner and targetOwner ~= sender then
@@ -23097,11 +19668,6 @@ end)
                 return ban(sender, 'AntiKill', 'Repeated impossible-distance unarmed hits')
             end
         end
-        -- Kill Player (magic bullet): a gun hit on another player with a weapon the shooter's
-        -- replicated ped is not holding. Unlike the spoofed-bullet lane this also covers bullets
-        -- that name the shooter as owner (parentGlobalId ~= 0). Every such hit is cancelled; a
-        -- switch inside the last 750ms is the only excuse. On foot only: vehicle weapons are
-        -- never the selected weapon.
         if antiKillActive and (damageType == 3 or damageType == 10) and not fists
             and hitEntity ~= 0 and DoesEntityExist(hitEntity) and IsPedAPlayer(hitEntity)
             and validPlayer(NetworkGetEntityOwner(hitEntity)) ~= sender
@@ -23136,8 +19702,6 @@ end)
                 end
             end
         end
-        -- DevMode: every hit on another player with its raw payload, to read the signature of a
-        -- menu we have not seen yet straight out of the player dev log.
         local hitPlayerTarget = (DEV or remoteKillActive or illegalHitsActive or aimlessHitsActive)
             and hitEntity ~= 0 and DoesEntityExist(hitEntity)
             and IsPedAPlayer(hitEntity) and validPlayer(NetworkGetEntityOwner(hitEntity)) or nil
@@ -23177,8 +19741,6 @@ end)
                 return ban(sender, 'AntiSuperPunch', 'Unarmed impact exceeded the legacy entity threshold: ' .. tostring(damage))
             end
         end
-        -- DevMode: every bullet-type hit on a vehicle with its raw payload, to read the signature of the
-        -- explode-vehicle menu straight out of the player dev log.
         if DEV and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2 then
             local bodyOk, bodyHealth = pcall(GetVehicleBodyHealth, hitEntity)
             local engineOk, engineHealth = pcall(GetVehicleEngineHealth, hitEntity)
@@ -23200,8 +19762,6 @@ end)
         local lane = serverLaneState
         local hitExists = hitEntity ~= 0 and DoesEntityExist(hitEntity)
         local senderPedValid = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)
-        -- Evidence for AntiSkipStateSpoof: the first hand-weapon hit on a ped clearly after the
-        -- current claim arrived. Recorded on the claim itself, so the next claim inherits it.
         if hitExists and senderPedValid and GetEntityType(hitEntity) == 1 and serverLaneWeaponInfo(weaponType)
             and activeFor(sender, 'AntiSkipStateSpoof')
         then
@@ -23213,7 +19773,6 @@ end)
                 live.hitAt = hitAt
             end
         end
-        -- A player hit farther than the weapon can reach, from OneSync positions on both sides.
         if hitExists and senderPedValid and IsPedAPlayer(hitEntity) and activeFor(sender, 'AntiLongRangeHits') then
             local range = serverLaneWeaponInfo(weaponType)
             if range then
@@ -23234,17 +19793,10 @@ end)
                 end
             end
         end
-        -- Vehicle godmode, judged on the driver: several players keep hitting their vehicle and its
-        -- replicated body+engine health never drops. Same framing guards as Anti-Invincible V2 (at
-        -- least two distinct shooters, each within range of the vehicle).
         if hitExists and senderPedValid and damage > 0 and GetEntityType(hitEntity) == 2 then
             local driverPed = GetPedInVehicleSeat(hitEntity, -1)
             local driver = driverPed and driverPed ~= 0 and IsPedAPlayer(driverPed)
                 and validPlayer(NetworkGetEntityOwner(driverPed)) or nil
-            -- A passenger shooting out of the window hits the car he sits in, and a vehicle takes no
-            -- bullet damage from its own occupants. That is not godmode: such a hit counts for
-            -- nothing, so the driver is never judged for what his passengers do. Both reads are
-            -- needed, GetVehiclePedIsIn reports 0 during the enter/exit animations.
             local shooterInside = false
             if driver then
                 local insideOk, insideVehicle = pcall(GetVehiclePedIsIn, senderPed, false)
@@ -23279,7 +19831,6 @@ end)
                         window = { vehicle = hitEntity, epoch = epoch, startedAt = now, health = health, hits = 0, senders = {}, senderCount = 0 }
                         lane.vehicleHits[driver] = window
                     end
-                    -- A repair raises the baseline; it never counts as the godmode signature.
                     if health > window.health then window.health = health end
                     window.hits = window.hits + 1
                     if not window.senders[sender] then
@@ -23311,13 +19862,6 @@ end)
         local spoofCandidate = parentGlobalId == 0 and (damageType == 3 or damageType == 10)
             and (flags == 513 or flags == 1 or normalizedPayload == 911657153)
             and data.f133 ~= true and ignoredSpoofedBulletWeapons[normalizedPayload] ~= true
-        -- Gated on selectedWeaponOk rather than `selectedWeapon ~= 0`: an unarmed ped already reads
-        -- as WEAPON_UNARMED (2725352035, the `fists` hash above), which mismatches any real gun
-        -- payload through the ordinary branch below without any change here. What the old
-        -- `~= 0` guard actually excluded was a literal 0 read, which this file treats everywhere
-        -- else as "read failed / ped unknown" (see onFootKnown in the projectile carrier check
-        -- above), not as confirmed-unarmed. A CONFIRMED 0 - pcall succeeded, ped existed - has no
-        -- such excuse and is now judged like any other mismatch.
         if antiSpoofedBulletsActive and spoofCandidate and selectedWeaponOk
             and not WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon')
         then
@@ -23338,11 +19882,6 @@ end)
                     2500
                 )
                 if confirmed then
-                    -- Server-selected weapon replication and the damage event can arrive in a
-                    -- different order during a rapid legitimate switch. The third stable server
-                    -- mismatch may cancel the shot, but is not permanent ban proof by itself. The
-                    -- independently scheduled client sample below must corroborate two consecutive
-                    -- candidates before the normal authenticated report path can enforce.
                     CancelEvent()
                 end
                 if evidenceCount >= 2
@@ -23366,18 +19905,6 @@ end)
             end
         end
 
-        -- Independent of the weapon-identity check above: even when the replicated weapon and the
-        -- payload agree, GTA only produces gun damage from an aim state (drive-by excepted), so a
-        -- gun-shaped hit while OneSync reads no free-aim at all is not something ordinary fire
-        -- input produces. IsPlayerFreeAiming is not called anywhere else server-side in this
-        -- codebase, so whether OneSync keeps it meaningful for a REMOTE ped (as opposed to the
-        -- local player it is normally read for) is a plausible assumption, not a verified fact
-        -- (AGENTS.md Regel Nr. 3) - same trust level the projectile-carrier lane above already
-        -- documents for its own untested signal, so it gets the same treatment: cancel and strike
-        -- now, promote the confirmed branch to reportAndBanPlayer only once a live FXServer run
-        -- shows it does not fire on ordinary combat. Vehicle occupants are excluded outright:
-        -- drive-by has its own aim state this native was never confirmed to represent, and a
-        -- misread there would cancel every drive-by shot.
         if antiSpoofedBulletsActive and spoofCandidate and senderPedExists
             and not WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon')
         then
@@ -23396,8 +19923,6 @@ end)
                         3,
                         5000
                     )
-                    -- Promoted to ban on owner request 2026-09-24; one strike more than the old
-                    -- warning because the remote free-aim read is still unverified live.
                     if confirmed then
                         return ban(sender, 'AntiSpoofedBullets', ('Owner-less shot without server free-aim, %d times'):format(
                             evidenceCount
@@ -23413,26 +19938,16 @@ end)
             local targetPed = NetworkGetEntityFromNetworkId(data.hitGlobalId)
             local target = targetPed and targetPed ~= 0 and DoesEntityExist(targetPed)
                 and IsPedAPlayer(targetPed) and validPlayer(NetworkGetEntityOwner(targetPed)) or nil
-            -- The attacker fully controls data.hitGlobalId, so a cross-map spoofed damage event
-            -- could otherwise frame any target as invincible. Require the sender ped to be within a
-            -- generous weapon range of the target (both reads are server-authoritative). A failed
-            -- read counts as not-plausible and simply does not contribute: missing a far-sniper
-            -- godmode is the safe direction, false-banning an innocent target is not.
             local plausibleHit = false
             if target and senderPed and senderPed ~= 0 and DoesEntityExist(senderPed) then
                 local okS, sPos = pcall(GetEntityCoords, senderPed)
                 local okT, tPos = pcall(GetEntityCoords, targetPed)
                 plausibleHit = okS and okT and #(sPos - tPos) <= 250.0
             end
-            -- IsEntityDead is client-only (nil server-side). Server ped health is ~0-200 with
-            -- 100 = dead (see readTrustedPlayerState), so alive is > 100, not > 0.
             if target and target ~= sender and plausibleHit and GetEntityHealth(targetPed) > 100
                 and activeFor(target, 'Anti-Invincible V2')
                 and not WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
             then
-                -- This detection belongs to the target, not the attacker. Keep its thread budget
-                -- behind the target's exact bypass/grant checks. Count the global total here only
-                -- when no active sender-side damage lane already counted this same event.
                 if aggregateRateExceeded(
                     sender,
                     'damage:invincible',
@@ -23488,11 +20003,6 @@ end)
                         end
                         currentState.lastCounted = sequence
                         currentState.count = currentState.count + 1
-                        -- Require the no-damage observations to come from >= 2 distinct attackers
-                        -- before banning. A single griefer/spoofer - or a lone troll shooting a
-                        -- legitimately safezoned player - can no longer flag anyone; a real godmode
-                        -- cheater on a populated server is shot by many. `sender` is the outer
-                        -- handler's authenticated source, captured by this thread closure.
                         currentState.senders = currentState.senders or {}
                         if not currentState.senders[sender] then
                             currentState.senders[sender] = true
@@ -23541,10 +20051,6 @@ end)
         return false, count
     end
 
-    -- Player/script population (types 6/7) has a different trust model from ambient AI
-    -- population (type 5). Keep the normal entity families free of the AIv2 switches so an
-    -- independently enabled AI rule cannot sanitize a script entity or consume its one-shot
-    -- integration provenance before the dedicated Type-5 branch has even been selected.
     local function playerScriptEntityFamilyActiveFor(sender, entityType)
         if entityType == 2 then
             return activeFor(sender, 'SpawnVehicle')
@@ -23568,10 +20074,6 @@ end)
         return entityType == 0 and activeFor(sender, 'AntiPickupSpawn')
     end
 
-    -- A driven or occupied vehicle is never an AntiThrowVehicles candidate. Re-check every seat
-    -- before each delayed velocity sample because a player can enter between entityCreating and
-    -- the worker tick. An unavailable/failed seat read is inconclusive and therefore also skips
-    -- enforcement instead of risking a ban from incomplete OneSync state.
     local function vehicleHasAnyOccupant(vehicle)
         for seat = -1, 31 do
             local readOk, occupant = pcall(GetPedInVehicleSeat, vehicle, seat)
@@ -23580,11 +20082,6 @@ end)
         return false
     end
 
-    -- AntiRemoteVehicleControl (Ram Player). The menus grab a nearby car, request control, switch
-    -- its migration off, drop it 16m in front of the victim and push it at them. Nothing is created,
-    -- so AntiRemoteSpawn never sees it. What gives it away is ownership: an empty car stays with a
-    -- client that is nowhere near it, next to someone else, and moving. The car is deleted at once;
-    -- a second one within the window bans.
     function serverLaneState.scanRemoteVehicleControl(now)
         local lane = serverLaneState
         if not enabled('AntiRemoteVehicleControl') then
@@ -23669,7 +20166,6 @@ end)
             if not scanOk then logDev('remote vehicle scan failed: ' .. tostring(scanError)) end
         end
     end)
-    -- AntiVehicleExplode collapse watcher: only wakes the scan while a hit vehicle is being followed.
     CreateThread(function()
         while true do
             Wait(250)
@@ -23680,14 +20176,6 @@ end)
         end
     end)
 
-    -- AntiVehicleTelekinesis. Hulk, Physics Gun and Black Hole run in the executor's own runtime,
-    -- so no client-side check sees them; they move vehicles that already exist, so the creation
-    -- lanes never see them either, and the owner stands next to the car, so the ram lane does not.
-    -- What reaches the server is the car's motion. An empty, unattached car only speeds up through
-    -- gravity, a collision or an explosion; a sudden gain far beyond free fall is a launch. A car
-    -- that keeps moving by position while its replicated velocity reads zero is being dragged.
-    -- Collisions with a moving occupied vehicle or a train and recent explosions nearby are
-    -- excluded, so is every vehicle that is occupied, attached or a train.
     function serverLaneState.recordExplosion(data)
         local lane = serverLaneState
         local px, py, pz = tonumber(data.posX), tonumber(data.posY), tonumber(data.posZ)
@@ -23722,10 +20210,6 @@ end)
         return false
     end
 
-    -- Puts a grabbed car back where it stood, never deletes it: these are other players' cars.
-    -- SetEntityCoords/Rotation/Velocity are routed to the car's owner, and while that is still the
-    -- cheater his menu keeps moving it, so the reset repeats until the ban has dropped him and the
-    -- car has migrated. A car someone has climbed into since is left alone.
     function serverLaneState.restoreVehicle(vehicle, target, rotation)
         if not target then return end
         local function apply()
@@ -23751,8 +20235,6 @@ end)
         local vehiclesOk, vehicles = pcall(GetAllVehicles)
         if not vehiclesOk or type(vehicles) ~= 'table' then return end
         local seen, struck, candidates, fast = {}, {}, {}, {}
-        -- Read once per scan: the walk below neither yields nor writes any of these, and it runs for
-        -- every vehicle on the server six to seven times a second.
         local lastSamples, struckSamples = lane.telekinesisLast, lane.telekinesisStruck
         local speedReuse, ramSpeed, maxGapMs = lane.telekinesisSpeedReuse, lane.telekinesisRamSpeed, lane.telekinesisMaxGapMs
         local launchDelta, launchSpeed, launchAccel =
@@ -23760,20 +20242,12 @@ end)
         local dragMaxSpeed, dragRate, dragSamples, dragHoldMs =
             lane.telekinesisDragMaxSpeed, lane.telekinesisDragRate, lane.telekinesisDragSamples, lane.telekinesisDragHoldMs
         local anchorMs, driveSpeed = lane.telekinesisAnchorMs, lane.telekinesisDriveSpeed
-        -- With these two positive, a vehicle that has not moved and kept its speed can neither launch nor drag.
         local fastParkedOk = launchDelta > 0 and dragRate > 0
         for _, vehicle in ipairs(vehicles) do
             local last = lastSamples[vehicle]
             local coordsOk, coords = pcall(GetEntityCoords, vehicle)
-            -- The distance since the last scan, needed by up to five checks below; computed once.
             local moved = coordsOk and coords and last and #(coords - last.pos) or nil
             repeat
-                -- Steady state of a parked car: same position to the bit, anchor already taken, no
-                -- streak, no verdict, no pending strike. Every branch of the walk below then comes
-                -- out the same way (gained is 0, moved is 0, so neither launch nor drag can hold),
-                -- and the new sample would equal the last one except for the fields set here.
-                -- Updating the last sample in place skips the table, the chain and the distance to
-                -- the anchor; anything that is not exactly this case falls through to the full walk.
                 if moved == 0 and fastParkedOk and last.anchor ~= nil
                     and last.dragStreak == 0 and last.kind == nil
                     and last.speedAge < speedReuse
@@ -23803,10 +20277,6 @@ end)
                         end
                     end
                 end
-                -- Most vehicles are parked. One whose position did not change since the last scan keeps
-                -- its last speed instead of a second native read, but at most telekinesisSpeedReuse
-                -- scans in a row, so a car that only gains velocity (pinned against a wall) is still
-                -- read within 600ms.
                 local speedOk, speed, speedAge = true, nil, 0
                 if moved and type(last.speed) == 'number'
                     and last.speedAge < speedReuse and moved < 0.05
@@ -23837,7 +20307,6 @@ end)
                         elseif speed < dragMaxSpeed and last.speed < dragMaxSpeed
                             and moved * 1000 / elapsed >= dragRate
                         then
-                            -- Owner read only here: the streak must belong to one client throughout.
                             local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
                             sample.owner = ownerOk and owner or nil
                             local continued = last.dragStreak > 0 and sample.owner ~= nil and sample.owner == last.owner
@@ -23857,9 +20326,6 @@ end)
                             sample.owner, sample.rate = last.owner, last.rate
                         end
                     end
-                    -- The parking spot a grabbed car goes back to: where it last stood still for
-                    -- telekinesisAnchorMs. Driving it off forgets the spot, so a car parked somewhere
-                    -- new is never sent back to where it stood an hour ago.
                     if last and speed < 0.5 and moved < 0.2 then
                         sample.stillSince = last.stillSince or last.at
                         if now - sample.stillSince >= anchorMs
@@ -23875,8 +20341,6 @@ end)
             until true
         end
         lane.telekinesisLast = seen
-        -- Judged after the walk: the ban below can yield, and the verdicts need the whole scan's
-        -- fast vehicles to rule out a collision.
         for _, sample in ipairs(candidates) do
             local vehicle = sample.handle
             local ownerOk, owner = pcall(NetworkGetEntityOwner, vehicle)
@@ -23937,9 +20401,6 @@ end)
         end
     end)
 
-    -- AntiVehicleHijack / RestoreHijackedVehicles. See the constants above. The snapshot is what a
-    -- removed car is recreated from: position and heading every scan, model and type once, plate
-    -- and colours every hijackDetailsMs and only while the restore switch is on. Tuning is lost.
     function serverLaneState.readHijackSnapshot(vehicle, previous, now, details)
         local P = WailsSessionSecurityPrivate
         local coordsOk, coords = pcall(GetEntityCoords, vehicle)
@@ -23975,9 +20436,6 @@ end)
         return snapshot
     end
 
-    -- Recreates a hijacked car that was removed. Its last driver is put back only if he drove it
-    -- within hijackDriverReturnMs, is still in the same connection, alive, on foot and close; a
-    -- movement grant first so the warp lane and Teleport do not read the seat as a warp.
     function serverLaneState.restoreHijackedVehicle(snapshot, attacker, driver, driverAt, driverEpoch)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
@@ -24032,9 +20490,6 @@ end)
     function serverLaneState.scanVehicleHijack(now)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
-        -- The occupant records also feed the victim guard for Magneto and AntiAttachVehicles reports
-        -- (lane 4), so the scan runs for those too. Without AntiVehicleHijack it only keeps records:
-        -- every verdict below still goes through activeFor(..., 'AntiVehicleHijack').
         if not enabled('AntiVehicleHijack') and not enabled('Magneto') and not enabled('AntiAttachVehicles') then
             if next(lane.hijackPlayers) ~= nil or next(lane.hijackVehicles) ~= nil or next(lane.hijackMarked) ~= nil
                 or next(lane.attachedVictims) ~= nil
@@ -24078,9 +20533,6 @@ end)
                             end
                         end
                     end
-                    -- Lane 1: from foot into a foreign or occupied vehicle, farther than the ped's or
-                    -- the vehicle's speed covers. Only a server movement grant excuses it. Trains are
-                    -- never tracked, so a metro script seating its passengers is never judged.
                     local last = lane.hijackPlayers[src]
                     local admittedAt = P.admittedAt[src]
                     if record and last and last.vehicle == 0 and last.epoch == epoch and last.ped == ped
@@ -24107,14 +20559,6 @@ end)
         end
         lane.hijackPlayers = players
 
-        -- Lane 2 over the tracked vehicles. Keys first: the removal below must not disturb the walk.
-        --
-        -- Not part of the car's world (2026-10-09, owner-authorised after a live false ban): a player whose
-        -- ban pipeline runs sits in the solo bucket, still connected, at the car he owned or sat in. The
-        -- car stays behind and migrates to the nearest player of its own bucket, possibly far away, who
-        -- then looked like he took it over next to "player N" - the banned player himself. A player in
-        -- another routing bucket, under a running ban, or gone since is never a victim, never the driver,
-        -- and his earlier use or ownership never makes the car someone else's.
         local function outsideOf(src, vehicleBucket)
             if banInProgress[src] or not validPlayer(src) then return true end
             return vehicleBucket ~= nil and buckets[src] ~= nil and buckets[src] ~= vehicleBucket
@@ -24141,17 +20585,12 @@ end)
                 local driverOk, driverPed = pcall(GetPedInVehicleSeat, vehicle, -1)
                 local driver = driverOk and pedOwners[driverPed] or nil
                 if driver and outsideOf(driver, vehicleBucket) then driver = nil end
-                -- Who held the car while driving it in this stint. A takeover needs the driver to
-                -- have owned it first: a driver who never got the car (migration lag on entering, a
-                -- seat swap, a cheater sitting in the victim's car) never makes its owner a hijacker.
                 if not driver then
                     record.drivenOwned = nil
                 elseif driver == owner then
                     record.drivenOwned = driver
                 end
                 local attachedOk, attachedTo = pcall(GetEntityAttachedTo, vehicle)
-                -- Lane 4: hung on a player (or on the car one drives) by someone else who sat in it a
-                -- moment ago. The attach persists for seconds, so one 250ms sample sees it.
                 if attachedOk and type(attachedTo) == 'number' and attachedTo ~= 0 then
                     local victim = pedOwners[attachedTo]
                     if not victim then
@@ -24168,8 +20607,6 @@ end)
                             if src ~= victim and validPlayer(src) and seat.epoch == P.connectionEpochs[src]
                                 and P.timerElapsed(now, seat.at) <= lane.hijackAttachFreshMs
                             then
-                                -- Still in it, or not standing next to the victim: a rider who got off
-                                -- and a friend who picked the bike up stand together.
                                 local near = seat.at ~= now and positions[src] and positions[victim]
                                     and #(positions[src] - positions[victim]) <= lane.hijackAttachBystander
                                 if not near then offender = src break end
@@ -24198,10 +20635,6 @@ end)
                     elseif driverOk and driverPed == 0 and positions[owner]
                         and #(positions[owner] - record.snapshot.pos) > lane.hijackOwnerDistance
                     then
-                        -- Someone other than the owner used and owned this car within the window, and
-                        -- someone other than the owner stands next to it: the owner took it over from
-                        -- far away. Only empty: a passenger waiting while the driver walks off keeps
-                        -- the driver as owner up to the scope radius.
                         local usedByOther, ownedByOther = false, false
                         for src in pairs(record.occupants) do
                             if src ~= owner and not outsideOf(src, vehicleBucket) then usedByOther = true break end
@@ -24223,8 +20656,6 @@ end)
                 end
                 local held = record.takeover
                 if takeover and held and held.owner == owner and held.kind == takeover.kind then
-                    -- An excused takeover stays excused for as long as it lasts: the grant is spent
-                    -- once, not once per scan.
                     if not held.excused and P.timerElapsed(now, held.since) >= lane.hijackTakeoverMs then
                         local distance = positions[owner] and #(positions[owner] - record.snapshot.pos) or 0.0
                         verdicts[#verdicts + 1] = {
@@ -24250,8 +20681,6 @@ end)
         end
         for _, vehicle in ipairs(expired) do lane.hijackMarked[vehicle] = nil end
 
-        -- Judged after the walks: the ban below can yield. The car is marked before the ban, because
-        -- the menu may delete it while the ban pipeline runs.
         for _, verdict in ipairs(verdicts) do
             local record = lane.hijackVehicles[verdict.vehicle]
             local offender = verdict.offender
@@ -24272,20 +20701,12 @@ end)
                 } or nil
                 P.recordCheatIncident(offender, verdict.pos, verdict.victim)
                 logPlayerDev(offender, 'vehicle hijack: ' .. verdict.reason)
-                -- The hung car keeps throwing the victim after the ban. The server cannot detach it,
-                -- so it goes, and with RestoreHijackedVehicles it comes back from the snapshot (marked
-                -- above, restored by judgeHijackRemoval). Without restore the car is left alone: the
-                -- owner decides whether a possibly player-owned car may be removed.
                 if verdict.attach and exists and details then pcall(DeleteEntity, verdict.vehicle) end
                 ban(offender, 'AntiVehicleHijack', verdict.reason)
             end
         end
     end
 
-    -- Lane 3 and the restore of a car struck by lanes 1-2. entityRemoved cannot be cancelled, so
-    -- a remote delete is only judged afterwards: a car a still-connected other player sat in within
-    -- hijackRemoveMs, removed while its owner is farther than hijackRemoveDistance. A player whose
-    -- own car is removed is never judged, nor is a car whose last user dropped (cleanup on drop).
     function serverLaneState.judgeHijackRemoval(vehicle, now)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
@@ -24336,9 +20757,6 @@ end)
         end
     end)
 
-    -- AntiPedClipping. See the constants above. The newest launch of a player within the lookback:
-    -- two on-foot samples of the same live, unattached ped far apart, the ped ragdolling from the
-    -- second one on.
     function serverLaneState.findPedLaunch(history)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
@@ -24365,9 +20783,6 @@ end)
         return math.sqrt(dx * dx + dy * dy)
     end
 
-    -- Why a player may have been placed where they stand, from their own history between
-    -- untilAt - clipArrivalMs and untilAt: 'respawn' (dead or a new ped), 'teleport' (a jump no ped
-    -- runs) or 'unknown' (history too short: just joined). nil when they got there on their own.
     function serverLaneState.pedArrival(history, untilAt)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
@@ -24382,7 +20797,6 @@ end)
             if P.timerDelta(sample.at, untilAt) > 0 then break end
             if P.timerDelta(sample.at, since) >= 0 then
                 if sample.health <= 100 or (previous and previous.ped ~= sample.ped) then return 'respawn' end
-                -- A placement, not a throw: an earlier launch of the same player is no arrival.
                 if previous and not previous.ragdoll and not sample.ragdoll
                     and lane.horizontalDistance(sample.pos, previous.pos) >= lane.clipArrivalJump
                 then
@@ -24401,8 +20815,6 @@ end)
         if not activeFor(attacker, 'AntiPedClipping', now) then return false end
         local admittedAt = P.admittedAt[attacker]
         if type(admittedAt) ~= 'number' or P.timerElapsed(now, admittedAt) < lane.admissionGraceMs then return false end
-        -- The clipper was not thrown itself: on foot, alive, not ragdolling, not attached (carry,
-        -- cuff, drag, tackle) and the same ped on both samples.
         for _, sample in ipairs({ case.before, case.after }) do
             if not sample.onFoot or sample.ragdoll or sample.attached or sample.health <= 100
                 or sample.ped ~= case.before.ped
@@ -24435,8 +20847,6 @@ end)
         P.recordCheatIncident(attacker, case.from.pos, victim, case.from.at)
         local confirmed, count = strikeState(foreignEntityEventStrikes, attacker, 'ped-clipping',
             lane.clipStrikes, lane.clipWindowMs)
-        -- The teleport variant of Bug Player: arrived by an unwitnessed jump and the victim left at a
-        -- speed nothing else throws a ped at. The first one is enough.
         local hard = attackerArrival == 'teleport' and jump / elapsed * 1000 >= lane.clipHardRate
         if hard then confirmed, count = true, math.max(count, lane.clipStrikes) end
         logPlayerDev(attacker, ('ped inside player %d, who was thrown %.0fm at %.0fm/s %d/%d%s'):format(
@@ -24453,8 +20863,6 @@ end)
         ))
     end
 
-    -- Candidates are collected first: the ban can yield and the history tables must not be walked
-    -- across a yield.
     function serverLaneState.scanPedClipping(now)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
@@ -24499,10 +20907,6 @@ end)
             if not judgeOk then logDev('ped clipping judge failed: ' .. tostring(judgeError)) end
         end
     end
-    -- AntiAttachToPlayer, ped half (Bug Player, ped variant). Reads the same victim history as the
-    -- clipping lane: a launched player (on foot, ragdolling, fast), and another player whose ped hung
-    -- on the victim's ped around the launch but not seconds before it. The attach lasts a frame or two,
-    -- so this fires only when a 250ms sample happened to catch it; a miss is no verdict.
     function serverLaneState.judgePedAttachLaunch(case, now)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
@@ -24544,7 +20948,6 @@ end)
             if type(history) == 'table' and history.epoch == P.connectionEpochs[victim] then
                 local from, to = lane.findPedLaunch(history)
                 local judged = lane.attachLaunchJudged[victim]
-                -- One throw is several launch samples in a row; the follow-ups are the same case.
                 if from and not (judged and judged.epoch == history.epoch
                     and P.timerDelta(from.at, judged.at) <= lane.attachCarryMs)
                 then
@@ -24568,8 +20971,6 @@ end)
                                 end
                             end
                             if hung then
-                                -- Already hanging on it seconds earlier is a carry, cuff or drag. No sample
-                                -- from that long ago (just joined) cannot be told apart, so it is no verdict.
                                 local earlier, gap = P.victimSampleNearest(other, from.at - lane.attachCarryMs)
                                 if earlier and gap <= lane.clipPairGapMs and earlier.parent ~= from.ped then
                                     found[#found + 1] = {
@@ -24588,8 +20989,6 @@ end)
         end
     end
 
-    -- A client report that a hung car makes on the victim's own client is not the victim's cheat. Only
-    -- while the vehicle lane saw the car hung on this player by someone else who sat in it (lane 4).
     function WailsSessionSecurityPrivate.isForeignAttachVictim(src)
         local lane = serverLaneState
         local entry = lane.attachedVictims[src]
@@ -24612,9 +21011,6 @@ end)
         end
     end)
 
-    -- AntiAttachToPlayer. Walks the creator records (what players created in the last minute), not
-    -- the world, so the cost follows spawn volume. Candidates are collected first: the ban below can
-    -- yield, and the record table must not be walked across a yield.
     function serverLaneState.scanAttachedToPlayers(now)
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
@@ -24646,7 +21042,6 @@ end)
             if modelOk and type(model) == 'number' and model % 4294967296 == record.model
                 and not (record.entityType == 1 and IsPedAPlayer(entity))
             then
-                -- Still owned by its creator: whoever picks an object up has to own it to attach it.
                 local owner = NetworkGetEntityOwner(entity)
                 local migratedVehicle = record.entityType == 2 and owner == victim
                     and P.timerElapsed(now, record.at) <= lane.attachMigratedVehicleMs
@@ -24692,22 +21087,10 @@ end)
     end)
 
 
-    -- Population arrives in waves whenever the world changes under a player: the join, and every
-    -- routing-bucket move (multicharacter and housing scripts put a player into a private bucket,
-    -- where the game fills the new surroundings at once, sitting scenario peds included). Those
-    -- entities are Population type 5, and FXServer derives HasEntityBeenMarkedAsNoLongerNeeded from
-    -- `popType == POPTYPE_RANDOM_AMBIENT` itself (ServerGameState_Scripting.cpp, GH-2203), so the
-    -- "released" marker is true for every one of them: it is not evidence of a menu spawn. The
-    -- released-ped lane therefore waits out this window. Only events the server itself controls
-    -- open it (a bucket change, the admission); a teleport or respawn is client-driven and never
-    -- does, so a cheater cannot open it on demand.
     serverLaneState.releasedPedArrival = {
         graceMs = 180000,
         pollMs = 500,
         logEveryMs = 5000,
-        -- A menu spawns the ped at the spawner's feet or a few metres in front. Ambient population is
-        -- created out of the player's immediate reach: the first live ban after the window was a
-        -- generic pedestrian 29m away. Past this radius the lane neither cancels nor bans.
         banRadius = 10.0,
         bucket = {},
         epoch = {},
@@ -24715,8 +21098,6 @@ end)
         loggedAt = {},
     }
 
-    -- Records the sender's routing bucket, and the moment it last changed (or was first seen). Read
-    -- lazily by the judgement as well: a ped can arrive within one poll of the bucket move.
     function serverLaneState.refreshPedArrival(src, now)
         local arrival = serverLaneState.releasedPedArrival
         local bucketReadOk, bucket = pcall(GetPlayerRoutingBucket, src)
@@ -24745,8 +21126,6 @@ end)
         end
     end
 
-    -- True while the sender is inside a population wave. A missing record never reads as settled
-    -- (it is refreshed first), and a missing admission simply contributes nothing.
     function serverLaneState.pedArrivalGrace(src, now)
         local arrival = serverLaneState.releasedPedArrival
         local P = WailsSessionSecurityPrivate
@@ -24759,9 +21138,6 @@ end)
         return inGrace, sinceChange, sinceAdmit
     end
 
-    -- One line of context for a released ped, for the ban reason and the player's devlog: distance to
-    -- the sender, routing buckets, the population type the server saw, the creating script (none
-    -- for population) and how long ago the last arrival event was. Every read is best-effort.
     function serverLaneState.describeReleasedPed(ped, sender, sinceChange, sinceAdmit)
         local function read(fn, ...)
             local ok, value = pcall(fn, ...)
@@ -24791,8 +21167,6 @@ end)
         return table.concat(parts, ' ')
     end
 
-    -- True only when both positions were read and the ped stands within banRadius of the sender's
-    -- own ped. An unreadable position is "not near": a missed judgement, never a ban.
     function serverLaneState.entityNearSender(entity, sender, radius)
         local entityOk, entityCoords = pcall(GetEntityCoords, entity)
         local senderPedOk, senderPed = pcall(GetPlayerPed, sender)
@@ -24823,13 +21197,6 @@ end)
     end
     -- END released ped arrival window
 
-    -- SpawnObject bans only an object that appears within the spawner's reach. Live report
-    -- 2026-09-29: a cheater's object took the victim down with him, same model, two kick-only
-    -- detections in a row. The likeliest cause is a victim client running an exploited script that
-    -- networks a prop without an intent -- the lane cannot tell that from a menu spawn by ownership
-    -- alone. A menu spawns at its own feet or a few metres ahead, so an object created further away
-    -- is still cancelled when nothing attributes it (as before) but no longer banned. The ban
-    -- reason carries the context, so a repeat is diagnosable from the panel alone.
     serverLaneState.objectSpawn = {
         banRadius = 15.0,
         logEveryMs = 5000,
@@ -24892,9 +21259,6 @@ end)
         ))
     end
 
-    -- True when the entity was handled (cancelled, with or without a ban). `attributed` is the
-    -- handler's own hasEntityProvenance() answer, asked for every object near or far, so a
-    -- legitimate server-side spawn spends its own intent; an attributed object is never touched.
     function serverLaneState.judgeUnattributedObject(entity, sender, model, attributed)
         if attributed == true then return false end
         local nearOk, near = pcall(serverLaneState.entityNearSender, entity, sender, serverLaneState.objectSpawn.banRadius)
@@ -24923,9 +21287,6 @@ end)
         end
     end)
 
-    -- Network ownership can migrate after creation. Both AIv2 prevention and AntiThrowVehicles
-    -- require current and first owner to remain bound to the same connected player. A failed or
-    -- incomplete read is inconclusive and must not cancel an entity.
     local function entityRemainsAttributedToPlayer(entity, sender)
         local currentReadOk, currentOwner = pcall(NetworkGetEntityOwner, entity)
         local firstReadOk, firstOwner = pcall(NetworkGetFirstEntityOwner, entity)
@@ -24943,24 +21304,12 @@ end)
         return value == true or value == 1
     end
 
-    -- AntiThrowVehicles has two lanes carrying one meaning: an empty, player-attributed vehicle
-    -- moving in a way a freshly created vehicle cannot. The delayed lane proves it across four
-    -- 200ms samples and can therefore use the lower sustained bar; the creation lane sees exactly
-    -- one reading and must stay clearly above it. They live in one table so the instant bar can
-    -- never silently drift below the sustained one -- scripts/test-wails-security.mjs pins the
-    -- relation between them, not the individual numbers.
     local releasedVehicleLimits = {
         sustainedThrowMps = 24.0,
         creationThrowMps = 50.0,
-        -- WaveShield's staged-spawn radius, measured from the spawning player's own ped.
         stagedSpawnRadius = 3.0,
     }
 
-    -- WaveShield's AIv2 vehicle path does not treat population type 5 by itself as malicious. It
-    -- additionally requires the entity to have been released by a script and to have been
-    -- player-owned. Preserve that stronger shape, add stable owner attribution and fail open
-    -- whenever a build-specific native is unavailable. WaveShield's alternative `train` condition
-    -- is deliberately omitted because an ordinary ambient train can satisfy it.
     local function hasReleasedPlayerOwnedVehicle(vehicle, sender)
         if not vehicleRemainsAttributedToPlayer(vehicle, sender) then return false end
         local markedReadOk, markedNoLongerNeeded = pcall(HasEntityBeenMarkedAsNoLongerNeeded, vehicle)
@@ -24972,12 +21321,6 @@ end)
         return false
     end
 
-    -- WaveShield's second AIv2 vehicle branch, which the first port left out entirely: a released
-    -- vehicle the player never owned, standing still with the engine off and unlocked doors,
-    -- materializing within arm's reach of the spawner. That is the classic menu-spawn shape and is
-    -- a genuinely different signature from the released-player-owned one above, which is why
-    -- WaveShield keeps both. Every native read fails open, so a build missing one of them simply
-    -- produces no evidence rather than a wrong verdict. Prevention-only, like its sibling.
     local function hasStagedVehicleSpawnEvidence(vehicle, sender)
         if not vehicleRemainsAttributedToPlayer(vehicle, sender) then return false end
         local markedReadOk, markedNoLongerNeeded = pcall(HasEntityBeenMarkedAsNoLongerNeeded, vehicle)
@@ -25003,10 +21346,6 @@ end)
         return true, 'released-staged-at-spawner'
     end
 
-    -- WaveShield's ped task branch contains expressly noisy fallbacks, waits inside entityCreating
-    -- and even documents that it sometimes deletes legitimate peds. Wails therefore uses only the
-    -- stable-owner + released marker here; the handler adds a bounded six-in-one-second threshold
-    -- before cancelling. Native failure remains untouched and this branch never bans.
     local function hasPedAiV2Evidence(ped, sender)
         if not entityRemainsAttributedToPlayer(ped, sender) then return false end
         local playerReadOk, playerPed = pcall(IsPedAPlayer, ped)
@@ -25015,21 +21354,11 @@ end)
         return markedReadOk and nativeResultIsTrue(markedNoLongerNeeded)
     end
 
-    -- SpawnPed on the released lane. A menu that spawns a networked ped and releases it at once
-    -- lands here as population type 5 and never meets the type-6/7 check. The released marker adds
-    -- nothing to that: FXServer computes it from the population type (see the arrival window above),
-    -- so an ambient ped carries it as well -- the first live false ban (a multicharacter scene's
-    -- sitting ped) came from assuming otherwise. What separates the two is context, hence the
-    -- arrival window. Only a server-side intent or entity grant attributes the ped; a client script
-    -- that networks and releases its own ped is banned exactly like on 6/7. The ban reason carries
-    -- the context (distance, buckets, timings) so a repeat is diagnosable from the panel alone.
     local function handleUnattributedReleasedPed(ped, sender)
         if not hasPedAiV2Evidence(ped, sender) then return false end
         local modelOk, model = pcall(GetEntityModel, ped)
         if not modelOk or type(model) ~= 'number' or model == 0 then return false end
         local now = GetGameTimer()
-        -- A fault in the window bookkeeping is a missed judgement, never a ban: a false ban costs
-        -- a customer more than one missed ped, and the lane is otherwise silent about it.
         local graceOk, inGrace, sinceChange, sinceAdmit = pcall(serverLaneState.pedArrivalGrace, sender, now)
         if not graceOk then
             logDev('released ped arrival window failed: ' .. tostring(inGrace))
@@ -25039,8 +21368,6 @@ end)
             pcall(serverLaneState.logReleasedPedSkip, sender, ped, model, sinceChange, sinceAdmit, now)
             return false
         end
-        -- Checked before any grant or intent is touched: a ped we leave alone must not eat the
-        -- attribution of the next real spawn.
         local nearOk, nearSpawner = pcall(serverLaneState.releasedPedNearSpawner, ped, sender)
         if not nearOk or nearSpawner ~= true then
             pcall(
@@ -25086,16 +21413,6 @@ end)
         return speed
     end
 
-    -- Population type 5 is a vehicle a script has released. WaveShield does not treat that alone
-    -- as malicious, but it keeps three separate judgements on this lane and the first port
-    -- returned before all of them: the curated model blacklist, an instant AntiThrowVehicles
-    -- reading, and the two AIv2 shapes. The blacklist matters most -- spawning a vehicle and
-    -- immediately marking it as no longer needed is the standard way to walk a blacklisted model
-    -- past a check that only looks at population types 6/7.
-    -- SpawnVehicle on the released lane, the vehicle twin of handleUnattributedReleasedPed: a menu
-    -- car spawned and released at once arrives as type 5 and never met the 6/7 check, so AIv2 only
-    -- cancelled it. Called only once a released signature already holds; provenance is spent
-    -- here and nowhere earlier, so an unjudged entity never takes a later script spawn's intent.
     local function banUnattributedReleasedVehicle(vehicle, sender, evidenceKind)
         local modelOk, model = pcall(GetEntityModel, vehicle)
         if not modelOk or type(model) ~= 'number' or model == 0 then return false end
@@ -25130,9 +21447,6 @@ end)
                     ):format(tostring(blacklistedName)))
                 end
             end
-            -- Single-sample lane, so it carries the higher bar and the same attribution and
-            -- occupancy guards as the delayed one. An empty vehicle cannot be created already
-            -- travelling at this speed without something driving it from outside the game.
             if throwActive then
                 local speedReadOk, speed = pcall(GetEntitySpeed, vehicle)
                 if speedReadOk and type(speed) == 'number' and speed == speed
@@ -25165,8 +21479,6 @@ end)
         local staged, stagedKind = hasStagedVehicleSpawnEvidence(vehicle, sender)
         if staged and spawnActive and banUnattributedReleasedVehicle(vehicle, sender, stagedKind) then return end
         if not aiV2Active then return end
-        -- Rebind immediately before cancellation: the reads above are an external boundary and
-        -- ownership may migrate independently of this handler.
         if staged and DoesEntityExist(vehicle)
             and entityRemainsAttributedToPlayer(vehicle, sender)
         then
@@ -25192,18 +21504,11 @@ end)
         local sender = validPlayer(NetworkGetEntityOwner(entity))
         if not sender then return end
         local entityType = GetEntityType(entity)
-        -- Creator record for the netId-based client reports, before any lane can return. Ambient
-        -- population (types 1-4) is never the subject of such a report and is skipped for cost.
         local recordCreator = enabled('AntiSpawnIsolatedVehicles') or enabled('AntiMonitorInjection')
             or enabled('AntiAttachToPlayer')
         if (entityType == 3 or entityType == 1 or entityType == 2)
             and (recordCreator or enabled('AntiRemoteSpawn'))
         then
-            -- FXServer queues entityCreating onto the main thread after the sync thread accepted the
-            -- create, so the current owner can already be someone else: a menu that attaches its
-            -- spawn to another player's ped hands it to that player at once, and the victim was
-            -- recorded as the creator and banned (hexmenu "Attach Vehicle"). The first owner is the
-            -- client that sent the create. Unresolvable means no record, which means no ban.
             local firstOk, firstOwner = pcall(NetworkGetFirstEntityOwner, entity)
             local creator = firstOk and validPlayer(firstOwner) or nil
             if creator then
@@ -25228,11 +21533,6 @@ end)
             return
         end
         local populationType = GetEntityPopulationType(entity)
-        -- OneSync can briefly assign ambient population to a nearby player or expose an incomplete
-        -- population value while entityCreating is running. Types 1-4 are ordinary gameplay
-        -- population and never enter player-spawn attribution. Type 5 is isolated below for the
-        -- dedicated AIv2 switches before model reads or provenance consumption; it must not leak
-        -- into blacklist/whitelist/limiter decisions. Unknown/out-of-range state is inconclusive.
         if isPed or isVehicle then
             if type(populationType) ~= 'number' or populationType < 1 or populationType > 7 then return end
             if populationType <= 4 then
@@ -25245,9 +21545,6 @@ end)
                     return
                 end
 
-                -- Vehicles keep their own released-lane handler because, unlike peds, WaveShield
-                -- judges more than the AIv2 switch here: a released vehicle still has to face the
-                -- curated model blacklist and the instant AntiThrowVehicles reading.
                 if isVehicle then
                     return handleReleasedVehicleCreation(entity, sender, spawnVehicleAiActive)
                 end
@@ -25256,7 +21553,6 @@ end)
                 if not spawnPedAiActive then return end
                 local hasAiEvidence = hasPedAiV2Evidence(entity, sender)
                 local evidenceKind
-                -- Do not let a migrated/inconclusive sample advance the sender's burst bucket.
                 if hasAiEvidence and entityRemainsAttributedToPlayer(entity, sender) then
                     local exceeded, count = exceedsRate(sender, 'entity:ai-ped-marked', 6, 1000)
                     hasAiEvidence = exceeded
@@ -25264,8 +21560,6 @@ end)
                 else
                     hasAiEvidence = false
                 end
-                -- Rebind immediately before cancellation: although this handler does not yield,
-                -- native reads are an external boundary and ownership may migrate independently.
                 if hasAiEvidence and DoesEntityExist(entity)
                     and entityRemainsAttributedToPlayer(entity, sender)
                 then
@@ -25277,17 +21571,11 @@ end)
                 end
                 return
             end
-            -- AIv2 is Type-5-only. With no normal player/script family active, types 6/7 must
-            -- return before model sanitization and before either one-shot provenance source.
             if not playerScriptFamilyActive then return end
         end
         local firstOwner = NetworkGetFirstEntityOwner(entity)
         if firstOwner ~= sender then
             if isPed or isVehicle then
-                -- The current owner is the player this entity was attached to, possibly the victim,
-                -- so nothing is judged or banned against it. The curated model lists still keep a
-                -- listed model out of the world, as a cancellation only, which bans nobody. Before
-                -- this, a migrated vehicle or ped skipped every model check.
                 local migratedModel = GetEntityModel(entity)
                 if type(migratedModel) == 'number' and migratedModel ~= 0 then
                     if isVehicle and (populationType == 6 or populationType == 7)
@@ -25315,15 +21603,6 @@ end)
             CancelEvent()
             return
         end
-        -- Consume the exact one-shot installer intent independently from the broader entity grant.
-        -- VehicleBlacklist uses only this resource/native/type/model proof; a generic grace cannot
-        -- turn into a blacklist bypass. Current and first network owner were already bound to the
-        -- same player above, so the intent is also tied to the entity attributed to that player.
-        --
-        -- Resolved lazily and at most once. Two different orderings need that: an entity cancelled
-        -- by the aggregate guard below must not spend the intent belonging to the next legitimate
-        -- spawn, and the blacklist verdict genuinely depends on the intent, so it cannot simply be
-        -- moved above the guard instead. A memoized resolver satisfies both.
         local entityProvenanceState = nil
         local function resolveEntityProvenance()
             if entityProvenanceState == nil then
@@ -25364,10 +21643,6 @@ end)
         if entityType == 2 then
             local vehicleBlacklisted, blacklistedVehicle = policyHashContains('BlackListedVehicles', model)
             local vehicleAllowed = policyHashContains('WhiteListedVehicles', model)
-            -- A population vehicle can be network-owned by a nearby player without that player
-            -- having created it. Network ownership alone is therefore not ban attribution.
-            -- Only population types 6/7 enter the player/script-created blacklist path; ambient
-            -- types 1-5 remain untouched by VehicleBlacklist even when their model is listed.
             if activeFor(sender, 'VehicleBlacklist') and vehicleBlacklisted and isPlayerOrScriptVehicle then
                 CancelEvent()
                 if hasInstalledEntityIntent() then return end
@@ -25377,8 +21652,6 @@ end)
                 CancelEvent()
                 return ban(sender, 'VehicleWhitelist', 'Vehicle was not present in the legacy whitelist: ' .. tostring(model))
             end
-            -- VehicleLimiter is a player/script spawn-rate rule. Ambient population types 1-5 may
-            -- be assigned to a nearby network owner but are never added to that player's counter.
             if vehicleLimiterApplies then
                 local exceeded, count = entityRateExceeded(
                     sender,
@@ -25413,9 +21686,6 @@ end)
                         local firstGain = speeds[2] - speeds[1]
                         local secondGain = speeds[3] - speeds[2]
                         local thirdGain = speeds[4] - speeds[3]
-                        -- Ordinary momentum after a player exits is safe. A clear slowdown at any
-                        -- point disproves sustained acceleration, while small positive corrections
-                        -- remain below the repeated-gain threshold.
                         if firstGain <= -3.0 or secondGain <= -3.0 or thirdGain <= -3.0 then return end
                         local repeatedSignificantAcceleration =
                             (firstGain >= 4.0 and secondGain >= 4.0)
@@ -25553,12 +21823,6 @@ end)
             return
         end
 
-        -- The aggregate guard bounds work under a flood, so it must never run before the two
-        -- deterministic signature judgements above. Filling this bucket with benign synced scenes
-        -- would otherwise buy permanent immunity from the blacklisted-animation ban for the rest
-        -- of the window: every later event, cheat signature included, would only be cancelled.
-        -- Both checks above are constant-time table lookups and range compares, so evaluating
-        -- them first costs nothing even while a flood is in progress.
         if aggregateRateExceeded(sender, 'control-request', 60) then
             CancelEvent()
             return
@@ -25573,9 +21837,6 @@ end)
                 local exceeded, count = exceedsRate(sender, 'request-control', 3, 5000)
                 if exceeded then
                     CancelEvent()
-                    -- Current network ownership can migrate during legitimate synchronized
-                    -- scenes. It is sufficient to prevent and diagnose repeated foreign-control
-                    -- requests, but it is not creator/malice evidence for a permanent ban.
                     logPlayerDev(sender, ('blocked %d repeated foreign-owner synced-scene requests'):format(count))
                     return
                 end
@@ -25583,10 +21844,6 @@ end)
         end
     end)
 
-    -- FiveM allocates synced-scene ids per player: (serverId - 1) * 64 + slot
-    -- (gta-net-five NetworkSynchronisedSceneHacks.cpp). Only the scene's owner updates or stops it,
-    -- so a foreign id is someone stopping another player's animation. Prevention only: the owner
-    -- derivation comes from client code, not from a live capture, so it never bans.
     local function handleForeignSyncedSceneControl(sender, data)
         if type(data) ~= 'table' then return end
         sender = validPlayer(sender)

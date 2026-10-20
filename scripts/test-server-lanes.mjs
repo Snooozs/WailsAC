@@ -28,16 +28,16 @@ const fireHandler = between("    AddEventHandler('fireEvent'", "    AddEventHand
 const damageBlock = between("        local lane = serverLaneState\n        local hitExists", "        local senderPedExists = ", "damage lanes");
 const claimPairing = between("        if previous then\n            state.previousSkip", "            state.previousHitAt = previous.hitAt\n        end", "skip claim pairing", true);
 const sanitizeLiveState = between("local function sanitizeClientLiveState(data, src)", "\n    return state\nend", "sanitizeClientLiveState", true);
-const killBlock = between("        -- Kill Player (magic bullet)", "        if antiSuperPunchActive and fists then", "kill lane");
-const pedArrival = between("    -- Population arrives in waves whenever the world changes under a player", "    -- END released ped arrival window", "ped arrival window");
-const objectSpawnBlock = between("    -- SpawnObject bans only an object that appears within the spawner's reach.", "    -- END SpawnObject proximity", "spawn object proximity");
+const killBlock = between("        if antiKillActive and (damageType == 3 or damageType == 10) and not fists", "        if antiSuperPunchActive and fists then", "kill lane");
+const pedArrival = between("    serverLaneState.releasedPedArrival = {", "    -- END released ped arrival window", "ped arrival window");
+const objectSpawnBlock = between("    serverLaneState.objectSpawn = {", "    -- END SpawnObject proximity", "spawn object proximity");
 const releasedPedHelpers = between("    local function entityRemainsAttributedToPlayer(entity, sender)", "    local function readAntiThrowVehicleSpeed(", "released ped helpers");
 const releasedVehicleBan = between("    local function banUnattributedReleasedVehicle", "    local function handleReleasedVehicleCreation", "released vehicle ban");
-const warpBlock = between("                                -- Warp into a vehicle.", "                                if current then\n", "vehicle warp lane");
-const explosionBlock = between("        -- An explosion of a type with no legitimate remote cause", "        if spawnExplosionActive", "explosion lane");
+const warpBlock = between("                                local warpedIntoForeignVehicle = false", "                                if current then\n", "vehicle warp lane");
+const explosionBlock = between("        if serverLaneState.remoteExplosionTypes[explosionType] == true", "        if spawnExplosionActive", "explosion lane");
 const remoteKillJudge = between("    function serverLaneState.judgeRemoteKill(", "    AddEventHandler('weaponDamageEvent'", "remote kill judge");
-const vehicleHitBlock = between("        -- DevMode: every bullet-type hit on a vehicle", "        local lane = serverLaneState\n        local hitExists", "vehicle hit call site");
-const vehicleExplosionLog = between("        -- DevMode: observation only, to line an explosion up", "        if tonumber(data.damageScale or 0) <= 0", "vehicle explosion dev log");
+const vehicleHitBlock = between("        if DEV and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2 then", "        local lane = serverLaneState\n        local hitExists", "vehicle hit call site");
+const vehicleExplosionLog = between("        if DEV then\n            local ownPed = GetPlayerPed(sender)", "        if tonumber(data.damageScale or 0) <= 0", "vehicle explosion dev log");
 const collapseArbiter = between("WailsSessionSecurityPrivate.vehicleCollapseReportPattern = ", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "collapse report arbiter");
 // Both report lanes arbitrate the client's collapse report, the explosion handler asks the lane before any
 // other explosion rule, and the watcher thread only wakes while a vehicle is being followed.
@@ -49,17 +49,17 @@ assert.doesNotMatch(vehicleHitBlock.split("if vehicleExplodeActive")[0], /Cancel
 assert.doesNotMatch(vehicleExplosionLog, /CancelEvent|ban\(|return/);
 // The lane counts toward the per-sender damage aggregate guard like every other damage lane.
 assert.match(server, /local senderDamageAggregateCounted = antiKillActive[\s\S]{0,260}or vehicleExplodeActive/);
-const remoteSpawnJudge = between("    function serverLaneState.judgeRemoteSpawn(", "    -- Sampled once per movement tick.", "remote spawn judge");
+const remoteSpawnJudge = between("    function serverLaneState.judgeRemoteSpawn(", "    function serverLaneState.sampleTaskSpam(src, ped, now)", "remote spawn judge");
 const detonationBlock = between("    function serverLaneState.recordProjectileLaunch(sender)", "    AddEventHandler('explosionEvent'", "detonation and framework lanes");
 const ramScan = between("    function serverLaneState.scanRemoteVehicleControl(now)", "    CreateThread(function()\n        while true do\n            Wait(1000)\n            local scanOk", "ram scan");
 const telekinesisScan = between("    function serverLaneState.recordExplosion(data)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.telekinesisScanMs)", "telekinesis scan");
-const selfReviveLanes = between("    -- AntiTaskSpam. Counts changes of the replicated script task command", "    -- END AntiSelfRevive", "task spam and self revive");
+const selfReviveLanes = between("    function serverLaneState.sampleTaskSpam(src, ped, now)", "    -- END AntiSelfRevive", "task spam and self revive");
 const reviveWitnessGate = between("WailsSessionSecurityPrivate.reviveWitnesses = {}", "function WailsSessionSecurityPrivate.consumeClientHealthRefillWitness(target)", "revive witness gate");
-const victimRestoreBlock = between("WailsSessionSecurityPrivate.victimRestore = {", "-- Evidence is best-effort and never delays a ban indefinitely.", "victim restore");
+const victimRestoreBlock = between("WailsSessionSecurityPrivate.victimRestore = {", "function WailsSessionSecurityPrivate.logEvidenceTiming(capture)", "victim restore");
 const creatorArbitration = between("WailsSessionSecurityPrivate.entityCreatorLimits = {", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "creator arbitration");
 const attachScan = between("    function serverLaneState.scanAttachedToPlayers(now)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.attachScanMs)", "attach scan");
-const sprintWitness = between("WailsSessionSecurityPrivate.clientSprintWitnesses = {}", "-- Single-use. Consuming outside the TTL", "sprint witness");
-const foreignVehicle = between("    function serverLaneState.foreignVehicleVictim(vehicle, src, ped)", "    -- AntiBlinkTeleport, sampled every 250ms", "foreign vehicle helper");
+const sprintWitness = between("WailsSessionSecurityPrivate.clientSprintWitnesses = {}", "function WailsSessionSecurityPrivate.consumeClientMovementWitness(target, position)", "sprint witness");
+const foreignVehicle = between("    function serverLaneState.foreignVehicleVictim(vehicle, src, ped)", "    function serverLaneState.sampleBlink(src, ped, now)", "foreign vehicle helper");
 const hijackLanes = between("    function serverLaneState.readHijackSnapshot(", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.hijackScanMs)", "vehicle hijack lanes");
 const pedClippingLane = between("    function serverLaneState.findPedLaunch(history)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.clipScanMs)", "ped clipping lane");
 const weaponSpoofJudge = between("WailsSessionSecurityPrivate.weaponSpoofIgnoredHeld = {", "-- END held weapon claim comparison", "weapon spoof judge");

@@ -82,7 +82,7 @@ const between = (source, start, end) => {
 // ---- 2. server.lua refreshBanList ---------------------------------------------------------------
 {
   const helpers = between(serverLua, "WailsSessionSecurityPrivate.validateBanSnapshot = function(data)", "refreshBanList = function(connectionEpoch, cacheMutationRevision)");
-  const refresh = between(serverLua, "refreshBanList = function(connectionEpoch, cacheMutationRevision)", "-- `force` is for the boot load and operator-driven unbans");
+  const refresh = between(serverLua, "refreshBanList = function(connectionEpoch, cacheMutationRevision)", "WailsSessionSecurityPrivate.refreshBanListSafely = function(force)");
   const reuseMs = Number(serverLua.match(/WailsSessionSecurityPrivate\.BAN_SNAPSHOT_REUSE_MAX_MS = (\d+)/)[1]);
   assert.equal(reuseMs, 300000, "a reused set is revalidated in full at least every five minutes");
   assert.match(serverLua, /WailsSessionSecurityPrivate\.lastBanSnapshot = nil\n/);
@@ -90,7 +90,7 @@ const between = (source, start, end) => {
   const publishAt = refresh.indexOf("bannedIdentifiers = mergedSet");
   const recordAt = refresh.indexOf("WailsSessionSecurityPrivate.lastBanSnapshot =");
   assert.ok(publishAt > 0 && recordAt > publishAt, "the reuse record is written only after the set was published");
-  assert.match(refresh.slice(publishAt), /if result\.unchanged ~= true then\s+-- Only a set that was validated and published may be offered for reuse\.\s+WailsSessionSecurityPrivate\.lastBanSnapshot =/);
+  assert.match(refresh.slice(publishAt), /if result\.unchanged ~= true then\s+WailsSessionSecurityPrivate\.lastBanSnapshot =/);
   assert.equal([...refresh.matchAll(/lastBanSnapshot =/g)].length, 1);
 
   const steps = Number(process.env.BAN_REUSE_STEPS || 400);

@@ -252,7 +252,7 @@ console.log("Routing secret, client signature (real Lua VM): PASS (valid secret 
 
 // ---- 3. server.lua: issue, acknowledge, enforce ----------------------------------------------------------
 const serverStart = serverLua.indexOf("WailsSessionSecurityPrivate.routingSecrets = {}");
-const serverEnd = serverLua.indexOf("--- Creates the per-player watchdog state", serverStart);
+const serverEnd = serverLua.indexOf("local function newTransportWatchState(src)", serverStart);
 assert.ok(serverStart > 0 && serverEnd > serverStart, "routing secret block not found in server.lua");
 const serverBlock = serverLua.slice(serverStart, serverEnd);
 const hex = (n) => n.toString(16).padStart(32, "0");
@@ -354,8 +354,8 @@ console.log("Routing secret, server.lua issue/ack/enforce (real Lua VM): PASS (i
 
 // ---- 4. client.lua: validate, store, acknowledge, hand out only to integrated resources --------------------
 const SEED64 = "5e".repeat(32);
-const clientStart = clientLua.indexOf("-- Routing secret (server.lua routingEnvelope");
-const clientEnd = clientLua.indexOf("-- Ban hologram: purely cosmetic", clientStart);
+const clientStart = clientLua.indexOf("do\n    local R = { secret = nil, seed = nil }");
+const clientEnd = clientLua.indexOf("do\n    local H = {", clientStart);
 assert.ok(clientStart > 0 && clientEnd > clientStart, "routing secret block not found in client.lua");
 const clientBlock = clientLua.slice(clientStart, clientEnd);
 
@@ -411,7 +411,7 @@ assert.equal(holderBaseline, [
 console.log("Routing secret, client.lua holder (real Lua VM): PASS (malformed field refused, an init without it keeps the old one, nil for monitor and unintegrated callers)");
 
 // ---- 4c. server.lua: decoy in GlobalState, real seed only through the integrated-only export ------------
-const seedStart = serverLua.indexOf("do\n    -- Private routing (opt-in, convar `wails_decoy_seed 1`");
+const seedStart = serverLua.indexOf("do\n    local function randomSeed()");
 const seedEnd = serverLua.indexOf("if not internalCapabilityOk", seedStart);
 assert.ok(seedStart > 0 && seedEnd > seedStart, "seed block not found in server.lua");
 const seedBlock = serverLua.slice(seedStart, seedEnd);
@@ -753,7 +753,7 @@ const mutations = [
       "")), privateServerBaseline],
   ["shared server: the seed key is believed in private mode",
     () => privateServerVector(mutate(sharedLua,
-      "        if privateRouting.mode() then\n            -- The key now holds the decoy; never derive from it.", "        if false then\n            -- The key now holds the decoy; never derive from it.")), privateServerBaseline],
+      "        if privateRouting.mode() then\n            eventSubstitution, eventInverseSubstitution, privateRouting.decoy = nil, nil, nil", "        if false then\n            -- The key now holds the decoy; never derive from it.")), privateServerBaseline],
   ["shared server: no retry when Wails does not answer",
     () => privateServerVector(mutate(sharedLua, "                privateRouting.retry()\n", "")), privateServerBaseline],
   ["shared server: old decoy handlers survive a reseed",
@@ -780,7 +780,7 @@ console.log(`Routing secret mutations: ${mutations.length} weakened variants all
 assert.match(ingressJs, /registerPrivateExport\('wailsRoutingSecret', \(\) => nodeCrypto\.randomBytes\(16\)\.toString\('hex'\)\)/,
   "the secret comes from the CSPRNG in ingress.js");
 // The value rides the one-shot Lua-only wails:init and never the control channel, which the NUI page decrypts.
-assert.match(serverLua, /DEV,\s*\n\s*--[^\n]*\n\s*WailsSessionSecurityPrivate\.routingEnvelope\(src\)\s*\n\s*\)/, "last field of wails:init");
+assert.match(serverLua, /DEV,\s*\n\s*WailsSessionSecurityPrivate\.routingEnvelope\(src\)\s*\n\s*\)/, "last field of wails:init");
 assert.doesNotMatch(serverLua.replace(/--[^\n]*/g, ""), /sendSecureControl\([^)]*routing_secret'/, "never sent over the control channel");
 assert.doesNotMatch(clientLua.replace(/--[^\n]*/g, ""), /secureControlHandlers\.routing_secret/, "no control-channel handler for it");
 assert.match(clientLua, /devModeEnvelope,\s*\n\s*routingEnvelope\s*\n\)/, "the init handler takes the field");

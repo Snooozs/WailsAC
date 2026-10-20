@@ -48,7 +48,7 @@ const REFERENCE_CONSUME_ROUTING_SIGNATURE = String.raw`    local routingSignatur
 
 `;
 
-const CURRENT_CONSUME_ROUTING_SIGNATURE = between(shared, "    -- One flat ledger keyed by sender, event and signature.", "    local function reportEventViolation(");
+const CURRENT_CONSUME_ROUTING_SIGNATURE = between(shared, "    local routingSignatures = {}", "    local function reportEventViolation(");
 
 // The entries a ledger holds, as sorted "sender|event|signature=stamp" lines: the nested reference
 // is walked, the flat one decoded from its keys. Equal text means equal entries, whatever the shape.

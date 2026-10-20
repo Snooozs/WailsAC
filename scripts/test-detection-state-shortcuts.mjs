@@ -20,7 +20,7 @@ function without(source, shortcut, replacement) {
   return source.replace(shortcut, replacement);
 }
 
-const ledger = extract("    local strikeLedger, strikeLedgerMutation = (function()", "\n    -- Per-key boolean authorities");
+const ledger = extract("    local strikeLedger, strikeLedgerMutation = (function()", "\n    local allowedWeaponsAuthority, allowedWeaponsMutation,");
 const ledgerShortcut = `            if operation == 'reset' and packedA == nil and packedB == nil
                 and Trusted.rawget(strikeMirror, key) == nil and Trusted.rawget(timeMirror, key) == nil
             then

@@ -12,7 +12,7 @@ const sharedJs = read("../Wails/stuff/shared/shared.js");
 const types = read("../Panel/packages/types/src/index.ts");
 const configurationPage = read("../Panel/apps/web/app/dashboard/server/[serverId]/configuration/page.tsx");
 
-const startMarker = "    -- AntiChangeOutfit. A menu's \"change outfit\"";
+const startMarker = "    local OUTFIT = {";
 const endMarker = "    -- END AntiChangeOutfit\n";
 const start = client.indexOf(startMarker);
 const end = client.indexOf(endMarker, start);

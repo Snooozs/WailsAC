@@ -17,7 +17,7 @@ const ingressHandlers = toLf(fs.readFileSync(path.join(root, "Panel", "apps", "i
 
 // The JS export wraps this JSON array in { players: ... }; Lua must not wrap it too.
 const playerSyncSource = server.slice(server.indexOf("function Wails.SyncPlayerIdentifiers("),
-  server.indexOf("-- Ban enforcement at the door:"));
+  server.indexOf("WailsSessionSecurityPrivate.validateAdmissionIdentifiers = function(identifiers)"));
 const playerSyncVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(playerSyncVm);
 const playerSyncVector = `
@@ -341,7 +341,7 @@ console.log("panel-managed bypass groups (real Lua VM): PASS");
 
 const moderationNotifySource = server.slice(
   server.indexOf("function WailsSessionSecurityPrivate.notifyGameplayBypassHolders"),
-  server.indexOf("--- Creates the per-player watchdog state"),
+  server.indexOf("local function newTransportWatchState(src)"),
 );
 assert.ok(moderationNotifySource.length > 0, "missing moderation notify helper");
 const moderationNotifyVm = lauxlib.luaL_newstate();
@@ -678,7 +678,7 @@ assert.match(ingressHandlers, /banIdentifierAlias\.upsert/);
 
 // The signature consumes exactly three fresh, validated, sorted string identifiers.
 const liveStateSource = server.slice(server.indexOf("local function sanitizeClientLiveState(data, src)"),
-  server.indexOf("\n-- Client telemetry payload values are display-only"));
+  server.indexOf("\nlocal PLAYER_LIVE_STATE_DEVLOG = {"));
 const directSignature = "state.identifierSignature = identifiers[1].value .. '|' .. identifiers[2].value\n"
   + "                .. '|' .. identifiers[3].value";
 assert.ok(liveStateSource.includes(directSignature));
@@ -772,19 +772,19 @@ const healthBlock = (start, end) => {
   return server.slice(from, to);
 };
 const healthWitnessSource = healthBlock(
-  "function WailsSessionSecurityPrivate.recordClientHealthRefillWitness(", "-- Weapon counterpart,");
+  "function WailsSessionSecurityPrivate.recordClientHealthRefillWitness(", "WailsSessionSecurityPrivate.clientWeaponWitnesses = {}");
 const healthAckSource = healthBlock("local function normalizeDetectionReportId(",
   "WailsSessionSecurityPrivate.disconnectClientSession = function(");
 const healthHeartbeatSource = healthBlock("local function handleHeartbeatDetectionReportWitness(",
-  "-- Never log packet contents here:");
+  "local function describeHeartbeatPacketValue(value)");
 const healthSecureSource = healthBlock("local function isClientDetectionReady(",
-  "-- handleNativeProvenanceObservation / native_provenance_observation REMOVED");
+  "local secureMessageHandlers = {");
 const healthObservationSource = healthBlock("RegisterNetEvent('wails:installedActionObservation')",
-  "-- Managed client resources must announce");
+  "WailsSessionSecurityPrivate.isInstalledEventProtectionReady = function(src)");
 const healthTimerSource = healthBlock("function WailsSessionSecurityPrivate.timerDelta(",
   "function WailsSessionSecurityPrivate.ensureConnectionEpoch(");
 const reportActionWindowSource = healthBlock("function WailsSessionSecurityPrivate.hasClientReportActionWindow(",
-  "-- Owner-curated ped models");
+  "WailsSessionSecurityPrivate.allowedPedModelCache = { policy = nil, set = {} }");
 const reportActionCategories = healthBlock("    clientReportActionCategories = {", "    installedActionNativeCategories = {");
 const healthCategories = healthBlock("    installedActionNativeCategories = {", "    installedIntentNativeKinds = {");
 const healthConstants = ["clientHealthRefillWitnessTtlMs", "clientHealthRefillWitnessBudget",
@@ -803,7 +803,7 @@ for (const carrier of [healthHeartbeatSource, healthSecureSource]) {
 assertOrdered(healthObservationSource, "matchesCurrentPublicSession(", "recordClientHealthRefillWitness(");
 assertOrdered(healthObservationSource, "isInstalledIntegrationResource(originResource)", "recordClientHealthRefillWitness(");
 const healthOuterSecure = healthBlock("AddEventHandler('wails:transport:v2:message',",
-  "-- Fired when the first client admission pass");
+  "RegisterServerEvent('wails:bootstrapCompromised')");
 for (const gate of ["guardInternalEvent(", "meta.sessionId ~= state.transportSessionId",
   "meta.epoch ~= state.transportSessionEpoch", "state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[src]"]) {
   assertOrdered(healthOuterSecure, gate, "handler(src, body, meta)");
@@ -1131,11 +1131,11 @@ const vehiclePrefix = vehicleSource("    threadRuntime.create(function()\n      
 const vehicleBody = vehicleSource("                    do\n                        local vehicleDetectionEnabled = enabled('AntiVehicleModifications')",
   "                    if inVehicle then");
 const vehicleNative = vehicleSource("    local native = function(name, fallback, ...) LPH_ATTRIBUTES(PRESET(FAST))",
-  "    -- These side-effect natives");
+  "    local function togglePickupForPlayer(playerId, pickupHash, enabledForPlayer)");
 const vehicleGate = vehicleSource("                    local inVehicle = ",
   "                    local vehicleSpeed =", client.indexOf(vehiclePrefix));
 const vehicleSuffix = vehicleSource("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then",
-  "\n\n    -- Adaptive poll rate.", client.indexOf(vehicleBody));
+  "\n\n    local aimPollFast = true", client.indexOf(vehicleBody));
 const soloBody = vehicleSource("                    if enabled('AntiSoloSession') then",
   "                    do\n                        local vehicleDetectionEnabled");
 assert.doesNotMatch(soloBody, /print\(|confirm\(|RoutingBucket|TriggerServerEvent|hasGrant\(/);

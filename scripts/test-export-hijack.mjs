@@ -39,11 +39,11 @@ const helperStart = client.indexOf("Trusted.registerInstalledActionExport = func
 const helper = client.slice(helperStart, client.indexOf("\nend", helperStart));
 assert.match(helper, /internalAddEventHandler\('__cfx_export_Wails_' \.\. name/);
 assert.match(helper, /Trusted\.ExportRegistrations\[name\] = \(Trusted\.ExportRegistrations\[name\] or 0\) \+ 1/, "every registration is counted");
-const workerStart = client.indexOf("-- Export ownership: who answers Wails' own exports");
+const workerStart = client.indexOf("do\n            local hijackOn, stopOn = enabled('AntiResourceHijack'), enabled('AntiResourceStop')");
 const workerEnd = client.indexOf("::continueResourceScan::", workerStart);
 assert.ok(workerStart > 0 && workerEnd > workerStart, "worker block not found");
 const worker = client.slice(workerStart, workerEnd);
-assert.match(worker, /\n            do\n/, "the block sits in its own do-block: the continue label may not be in the scope of a local");
+assert.match(worker, /^do\n/, "the block sits in its own do-block: the continue label may not be in the scope of a local");
 assert.match(worker, /confirm\(\s*'AntiResourceHijack', 'export-owner:' \.\. exportName, 2, ownership\.ownWindowMs/);
 assert.match(worker, /confirm\(\s*'AntiResourceHijack', 'export-owner:' \.\. resourceName, 2,\s*ownership\.resourceWindowMs/);
 assert.match(worker, /verdict == 'vanished' and stopOn[\s\S]{0,260}stateValue == 'started'[\s\S]{0,400}'AntiResourceStop', 'resource-export:' \.\. resourceName, 2,[\s\S]{0,400}'resource'\s*\)/, "a vanished export only counts while the resource still claims to run, and a server-side resource grant excuses it");

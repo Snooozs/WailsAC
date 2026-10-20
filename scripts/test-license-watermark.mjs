@@ -23,14 +23,14 @@ const between = (source, start, end) => {
 const handlerBlock = between(
   serverLua,
   "WailsSessionSecurityPrivate.watermarkFilePath = 'stuff/server/.wails-watermark'",
-  "\n\n-- =============================================================================",
+  "\n\n;(function()",
 );
 assert.match(handlerBlock, /AddEventHandler\('wails:push:license_watermark', function\(capability, payloadJson\)/);
 assert.match(handlerBlock, /if not guardInternalEvent\(capability, 'wails:push:license_watermark'\) then return end/);
 // Never one of the checked/updated file sets - a watermark write must not be able to interact
 // with the anti-crack hash check, the updater, or the resource-interlock mesh.
 const integrityBlock = between(serverLua, "local INTEGRITY_CHECK_FILES = {", "local function verifyIntegrity()");
-const updateBlock = between(serverLua, "local UPDATE_REQUIRED_FILES = {", "-- Native/environment shape checks");
+const updateBlock = between(serverLua, "local UPDATE_REQUIRED_FILES = {", "local function checkMetatables()");
 const interlockBlock = between(serverLua, "WailsSessionSecurityPrivate.interlockFiles = {", "WailsSessionSecurityPrivate.interlockFail");
 for (const block of [integrityBlock, updateBlock, interlockBlock]) {
   assert.doesNotMatch(block, /\.wails-watermark/, "the watermark file must never join a checked/managed file set");

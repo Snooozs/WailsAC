@@ -460,12 +460,12 @@ const bypassTtlMatch = server.match(/local BYPASS_SCOPE_CACHE_TTL_MS = (\d+)/);
 assert.ok(bypassTtlMatch, "bypassed() TTL constant must exist");
 const bypassTtlMs = Number(bypassTtlMatch[1]);
 assert.equal(bypassTtlMs, 5000, "bypass scope cache TTL is 5s (owner decision 2026-10-05)");
-const validPlayer = between("    local function validPlayer(src)", "    -- Scoped to the detection being enforced");
+const validPlayer = between("    local function validPlayer(src)", "    local function bypassed(src, detectionType, nowHint)");
 const timerHelpers = between(
   "function WailsSessionSecurityPrivate.timerDelta(later, earlier)",
   "function WailsSessionSecurityPrivate.timerReached(now, deadline)",
 );
-const shippedSanitize = between("local function sanitizeClientLiveState(data, src)", "-- Client telemetry payload values are display-only");
+const shippedSanitize = between("local function sanitizeClientLiveState(data, src)", "local PLAYER_LIVE_STATE_DEVLOG = {");
 const shippedInitKeyBatch = between("    local heartbeatKeyBatchJson = ingress():wailsHeartbeatKeyBatch(src)\n", "\n    TriggerClientEvent(\n        'wails:init',");
 const keyBatchDecoders = between("local hexToBytesServer = (function()", "local function decodeTransportSessionIdentity");
 const telekinesisHelpers = between("    function serverLaneState.recordExplosion(data)", "    function serverLaneState.scanVehicleTelekinesis(now)");
@@ -473,7 +473,7 @@ const shippedScan = between(
   "    function serverLaneState.scanVehicleTelekinesis(now)",
   "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.telekinesisScanMs)",
 );
-const vehicleHasAnyOccupant = between("    local function vehicleHasAnyOccupant(vehicle)", "    -- AntiRemoteVehicleControl (Ram Player)");
+const vehicleHasAnyOccupant = between("    local function vehicleHasAnyOccupant(vehicle)", "    function serverLaneState.scanRemoteVehicleControl(now)");
 const strikeState = between(
   "    local function strikeState(storage, src, key, threshold, windowMs)",
   "        return true, state.count\n    end",

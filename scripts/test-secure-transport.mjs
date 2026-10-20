@@ -905,7 +905,7 @@ assert.equal(transport.destroySession(92), true);
       assert.equal((source.match(/if count > (\d+) then return nil end/g) || []).length >= 1, true, `${name} key limit missing`);
       assert.doesNotMatch(source, /count = count \+ 1\s*(?:--[^\n]*\n\s*)?if count > 128 then return nil end/,
         `${name} still caps the policy at 128 keys`);
-      assert.match(source, new RegExp(`count = count \\+ 1\\s*--[^\\n]*\\n\\s*if count > ${limit} then return nil end`),
+      assert.match(source, new RegExp(`count = count \\+ 1\\s*(?:--[^\\n]*\\n\\s*)?if count > ${limit} then return nil end`),
         `${name} must use ingress.js's limit`);
     }
     const defaults = types.slice(

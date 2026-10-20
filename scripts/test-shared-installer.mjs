@@ -260,7 +260,7 @@ const autoClientLoaderBrokerStart = serverLua.indexOf(
   "WailsSessionSecurityPrivate.autoClientLoaderBroker = {",
 );
 const autoClientLoaderBrokerEnd = serverLua.indexOf(
-  "-- Compatibility exports remain", autoClientLoaderBrokerStart,
+  "exports('IsAutoClientLoaderReady', function(serverId)", autoClientLoaderBrokerStart,
 );
 assert.ok(autoClientLoaderBrokerStart >= 0 && autoClientLoaderBrokerEnd > autoClientLoaderBrokerStart);
 const autoClientLoaderBroker = serverLua.slice(autoClientLoaderBrokerStart, autoClientLoaderBrokerEnd);
@@ -475,11 +475,11 @@ function rpcBlock(start, end) {
   assert.ok(first >= 0 && last > first);
   return rpcSource.slice(first, last);
 }
-const rpcValidator = rpcBlock("local validEventName = function(eventName) LPH_ATTRIBUTES(VM(NONE))", "\n-- Keep FiveM's bootstrap/control-plane");
+const rpcValidator = rpcBlock("local validEventName = function(eventName) LPH_ATTRIBUTES(VM(NONE))", "\nlocal ignoredEventExact = {");
 const rpcHelper = rpcBlock("local function installedRpcName(", "\nif isServer then");
-const rpcDispatch = rpcBlock("    local function authorizeInstalledServerEvent(", "\n    -- WaveShield's GenerateEventSignature.");
+const rpcDispatch = rpcBlock("    local function authorizeInstalledServerEvent(", "\n    local routingSequence = math.random(1000, 9999)");
 // Starts at the virtualized send halves the pass-through wrappers tail-call (2026-10-02).
-const rpcWrappers = rpcBlock("    -- The managed send: caller walk, injected-caller report", "\nend\n\nlocal persistentObservationNatives");
+const rpcWrappers = rpcBlock("    local function sendManagedServerEvent(eventName, ...)", "\nend\n\nlocal persistentObservationNatives");
 assert.doesNotMatch(rpcSource, /\boriginalSelect\b/);
 assert.match(rpcHelper, /installedRpcName\(eventName, name\)/);
 assert.match(rpcDispatch, /installedRpcName\(eventName, packedArgs\[1\]\)/);
@@ -634,8 +634,8 @@ assert.deepEqual(rpcProjectionResults, [3360]);
 // success report, and that a resource only ever gets its own payload.
 function eolOf(text) { return text.includes("\r\n") ? "\r\n" : "\n"; }
 const clientloaderTransferBlock = clientLua.slice(
-  clientLua.indexOf("-- Auto Clientloader transfer (Beta)."),
-  clientLua.indexOf("-- [4/4] Native value watcher"),
+  clientLua.indexOf("do\n    local CL = {"),
+  clientLua.indexOf("local NATIVE_WATCH_LIST = {"),
 );
 assert.ok(clientloaderTransferBlock.length > 1000, "the client-side clientloader block must be locatable");
 // Every Wails client export goes through one helper that registers the export event on the
@@ -2602,9 +2602,9 @@ assert.deepEqual(luaDeclaredLibraryFileResults, [
 ], "a file of a declared external resource creates an intent only when it is readable and its call line names the native");
 
 const frameworkIgnoreHelper = rpcBlock('local function isTrustedFrameworkCallbackEvent(eventName)',
-  '\n-- Cfx exports are resolved over the local event bus.');
-const ignoredEventTables = rpcBlock('local ignoredEventExact = {', '\n-- ox_lib/esx_lib callbacks');
-const ignoredEventHelper = rpcBlock('local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(VM(NONE))', '\n-- Framework callback systems');
+  '\nlocal isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(VM(NONE))');
+const ignoredEventTables = rpcBlock('local ignoredEventExact = {', '\nlocal trustedOxCallbackProtocol = originalStringLower(currentResourceName or \'\') == \'ox_lib\'');
+const ignoredEventHelper = rpcBlock('local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(VM(NONE))', '\nlocal function installedRpcName(eventName, name)');
 const frameworkIgnoreGate = `    if ignoredEventExact[eventName] == true
         or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
             and isTrustedFrameworkCallbackEvent(eventName))
@@ -3809,7 +3809,7 @@ for (const isServer of [false, true]) {
     NetworkStartSoloTutorialSession, NetworkEndTutorialSession, SetEntityVisible = start, stop, visible
     function SetPlayerModel() events[#events + 1] = 'model'; return 9 end
     ${rpcBlock('local hookArgument = {', '\nlocal provenanceCheckedNatives')}
-    ${rpcBlock('local provenanceCheckedNatives = {', '\n-- The send half of an observation')}
+    ${rpcBlock('local provenanceCheckedNatives = {', '\nlocal function sendObservation(action, nativeName, target, detail)')}
     ${rpcBlock('local function installHook(', '\nlocal function installEntityIntentHook(')}
     ${tutorialLuaHooks}
     installHook('SetPlayerModel', 'appearance', nil)
@@ -3859,7 +3859,7 @@ assert.deepEqual(tutorialJsEvents, ["start", "end", "appearance:SetPlayerModel:u
   assert.deepEqual(names(luaSet, /(\w+) = true/g), expected);
   assert.deepEqual(names(jsSet, /"(\w+)"/g), expected);
   assert.match(sharedLua, /if guardOnly then return end\s*if not isServer and provenanceCheckedNatives\[nativeName\] ~= true then return end/);
-  assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, modelResolver\)\s*if guardOnly then return end[^\n]*\n[^\n]*\n\s*if not isServer then return end/);
+  assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, modelResolver\)\s*if guardOnly then return end\s*if not isServer then return end/);
   assert.match(sharedJs, /function wrap\(name, action, predicate, detailResolver\) \{\s*if \(!isServer && !clientObservedNatives\.has\(name\)\) return;/);
   assert.match(sharedJs, /function wrapEntityIntent\(name, modelResolver\) \{[^\n]*\n[^\n]*\n\s*if \(!isServer\) return;/);
 }
@@ -5180,7 +5180,7 @@ assert.deepEqual(escrowServerResults, [1, 1, 1, 0, 0, 0, 1, 1, 0, 1, 0, 0],
   "the escrow placeholder callsite and destination hold for an escrow-marked installed resource only");
 const installedEventConsumerStart = serverLua.indexOf("exports('ConsumeInstalledServerEvent'");
 const installedEventConsumerEnd = serverLua.indexOf(
-  "-- Server-authoritative short-lived authorization",
+  "exports('GrantPlayerAction', function(serverId, action, durationMs)",
   installedEventConsumerStart,
 );
 const installedEventConsumer = serverLua.slice(installedEventConsumerStart, installedEventConsumerEnd);
@@ -5244,7 +5244,7 @@ const compatibilityHelpersStart = serverLua.indexOf(
   "function WailsSessionSecurityPrivate.validInstalledEventPayload",
 );
 const compatibilityHelpersEnd = serverLua.indexOf(
-  "-- Auto Clientloader uses one server broker",
+  "WailsSessionSecurityPrivate.autoClientLoaderBroker = {",
   compatibilityHelpersStart,
 );
 assert.ok(compatibilityHelpersStart >= 0 && compatibilityHelpersEnd > compatibilityHelpersStart);
@@ -5319,7 +5319,7 @@ assert.match(serverLua, /consumeInstalledEntityIntent\(sender, 'particle', data\
 const bootInstallerStart = serverLua.indexOf(
   "if connected and WailsSessionSecurityPrivate.completeBootPreflight()",
 );
-const bootInstallerEnd = serverLua.indexOf("-- Boot-time self-update", bootInstallerStart);
+const bootInstallerEnd = serverLua.indexOf("    local recoveryBackoffMs = WailsSessionSecurityPrivate.reconnectInitialBackoffMs", bootInstallerStart);
 assert.ok(bootInstallerStart >= 0 && bootInstallerEnd > bootInstallerStart);
 const bootInstaller = serverLua.slice(bootInstallerStart, bootInstallerEnd);
 assert.ok(

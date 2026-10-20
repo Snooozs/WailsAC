@@ -139,7 +139,7 @@ Trusted.OutfitObservationNatives = {}
 Trusted.ProvenanceCheckedObservationNatives = {CreateCam=true, CreateCamera=true, CreateCamWithParams=true, CreateCameraWithParams=true, DestroyCam=true, DestroyAllCams=true, RenderScriptCams=true}
 Trusted.InstalledProtectionStates = {}
 Trusted.ServerConsumedObservationNatives = {}
-${extract(client, "    Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction'", "\nend\n\n-- \u0060GetResourceState")}
+${extract(client, "    Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction'", "\nend\n\ndo\n    local signalInstalledRuntimeReady = Trusted.SignalInstalledRuntimeReady")}
 local function configure(list) trustedSessionState.legacyDetectionPolicy = {FreeCamWhitelist=list} end
 local function created(handle, cameraType) return observe('CreateCam', {handle=handle, cameraType=cameraType, resource='shop'}) end
 configure({})
@@ -207,7 +207,7 @@ Trusted.TrackInstalledCamera('shop','DestroyAllCams')
 assert(not Trusted.IsWhitelistedFreeCamera(10))
 local secureControlHandlers, nui = {}, {}
 local function internalSendNUIMessage(message) nui[#nui+1]=message; return true end
-${extract(client, "secureControlHandlers.session_gate = function(data)", "\n-- Private Panel message.")}
+${extract(client, "secureControlHandlers.session_gate = function(data)", "\nsecureControlHandlers.admin_message = function(data)")}
 for _, phase in ipairs({'loading','admitted','hidden'}) do
   assert(secureControlHandlers.session_gate({phase=phase}))
   assert(nui[#nui].phase==phase and nui[#nui].type=='wails_session_toast')

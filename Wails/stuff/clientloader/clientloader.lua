@@ -1,16 +1,9 @@
--- Wails Auto Clientloader (Beta)
-
+-- stub only, no logic in here. it all lives in client.lua and server.lua
 if IsDuplicityVersion() then return end
 
 local resourceName = GetCurrentResourceName()
 local wailsReady = false
 local started = false
--- Resource interlock (AGENTS.md "Datei-Verriegelung"): this stub is installed only into a
--- resource that already depends on Wails, so Wails is guaranteed to start first - a real boot
--- never needs anywhere close to this long. A manifest edited to strip that dependency is exactly
--- the tamper case this bounds: if Wails never answers within it, stop probing for good instead of
--- retrying forever. GetGameTimer() is per client session (resets at reconnect), so a plain
--- subtraction is fine at this five-minute horizon - it only wraps after ~24.8 days.
 local PROBE_DEADLINE_MS = 300000
 local probeStartedAt = GetGameTimer()
 
@@ -32,8 +25,6 @@ local function run(files)
         end
     end
 
-    -- The resource started long before its scripts arrived, so the payload's own start handlers
-    -- missed the real events. Re-emit both names for the common onResourceStart init pattern.
     for _, startEvent in ipairs({ 'onClientResourceStart', 'onResourceStart' }) do
         local emitted, emitError = pcall(TriggerEvent, startEvent, resourceName)
         if not emitted then
@@ -43,7 +34,6 @@ local function run(files)
     pcall(function() exports.Wails:ClientLoaderDone() end)
 end
 
--- The export hands the files out exactly once, so a wake and a fallback poll cannot both run them.
 local function tryLoad()
     if started then return end
     local ok, files = pcall(function() return exports.Wails:ClientLoaderPoll() end)
@@ -76,8 +66,6 @@ CreateThread(function()
         end
     end
     if deadlineHit then
-        -- Never reached ClientLoaderPoll, so nothing here can run the real payload anyway - idle
-        -- instead of retrying forever.
         while true do Wait(60000) end
     end
 end)

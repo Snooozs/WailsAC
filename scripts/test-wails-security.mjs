@@ -96,7 +96,7 @@ for (const [name, source] of [
 // silently disable the affected protection. Keep every Trusted namespace reference backed by a
 // boot-time capture; this catches omissions such as using Trusted.string.lower without defining it.
 const trustedUtilityStart = client.indexOf("local Trusted = {");
-const trustedUtilityEnd = client.indexOf("-- These helpers must be raw-resolved", trustedUtilityStart);
+const trustedUtilityEnd = client.indexOf("if Trusted.type(protectedDynamicFunctions.DuplicateFunctionReference) ~= 'function'", trustedUtilityStart);
 assert.notEqual(trustedUtilityStart, -1, "client Trusted table must exist");
 assert.notEqual(trustedUtilityEnd, -1, "client Trusted table must have a bounded end marker");
 const trustedUtilityBlock = client.slice(trustedUtilityStart, trustedUtilityEnd);
@@ -179,8 +179,8 @@ assert.match(nodeTransport, /hasOnlyKeys\(message, CLIENT_MESSAGE_KEYS\)/);
 
 const liveStateTelemetryBlock = blockBetween(
   client,
-  "-- Display-only live telemetry.",
-  "--- Requests a confirmed player ban from the server",
+  "threadRuntime.create(function()\n    while true do\n        Trusted.Citizen.Wait(1000)",
+  "local trustedBanPlayerBody = function(detectionType, reason)",
 );
 assert.match(
   liveStateTelemetryBlock,
@@ -319,8 +319,8 @@ assert.match(client, /updatePublicNativeEntry\('Wait', Trusted\.PublicSurface\.d
 
 const legacyClientDetectionSuite = blockBetween(
   client,
-  "-- Legacy gameplay detection suite",
-  "-- The predecessor NoClip family remains a separate worker",
+  ";(function()\n    local suite = {",
+  ";(function()\n    local legacyNc = {",
 );
 const legacyEnabledAuthorityBlock = blockBetween(
   legacyClientDetectionSuite,
@@ -330,23 +330,23 @@ const legacyEnabledAuthorityBlock = blockBetween(
 const legacyReportAuthorityBlock = blockBetween(
   legacyClientDetectionSuite,
   "local report = (function(authorityA, authorityB, authorityC, authorityD, authorityE)",
-  "-- WaveShield's client honeypots",
+  "local clientTriggerHoneypots = {",
 );
 const legacyLocalGuardTableBlock = blockBetween(
   legacyClientDetectionSuite,
   "local trustedLegacyLocalGuard = {",
-  "-- Upgrade the bootstrap caller fence",
+  "privateInternalApis.LegacyDetectionAuthorityFence = (function(guard)",
 );
 const legacyExtendedCallerFenceBlock = blockBetween(
   legacyClientDetectionSuite,
   "privateInternalApis.LegacyDetectionAuthorityFence = (function(guard)",
-  "-- Roster worker. Its own wait and commit run the authority fence above",
+  "threadRuntime.create(function()\n        while true do\n            waitForGameplayDetection(\n                'legacyLocalGuard', trustedSessionState.sessionAdmittedAt == 0 and 1250 or 5000",
 );
 assert.doesNotMatch(legacyClientDetectionSuite, /\bWails\.Native\b|\bWails\.BanPlayer\b/);
 const legacyNativeDispatch = blockBetween(
   legacyClientDetectionSuite,
   "local native = function(name, fallback, ...) LPH_ATTRIBUTES(PRESET(FAST))",
-  "-- These side-effect natives",
+  "local function togglePickupForPlayer(playerId, pickupHash, enabledForPlayer)",
 );
 const noClipNativeDispatch = blockBetween(
   client,
@@ -417,7 +417,7 @@ for (const authorityName of [
 }
 assert.match(legacyClientDetectionSuite, /waitForGameplayDetection\(/);
 assert.match(legacyClientDetectionSuite, /privatePinnedNative\('GetEntityProofs'\)/);
-const predecessorNoClip = client.slice(client.indexOf("-- The predecessor NoClip family remains a separate worker"));
+const predecessorNoClip = client.slice(client.indexOf(";(function()\n    local legacyNc = {"));
 assert.doesNotMatch(predecessorNoClip, /local fn = Wails\.Native\[name\]/);
 assert.match(predecessorNoClip, /local fn = protectedDynamicFunctions\[name\]/);
 
@@ -503,7 +503,7 @@ for (const toggle of ["Teleport", "SpeedHack", "Invisible", "InfiniteAmmo", "Exp
 const playerScriptEntityActivation = blockBetween(
   server,
   "local function playerScriptEntityFamilyActiveFor(sender, entityType)",
-  "-- A driven or occupied vehicle is never an AntiThrowVehicles candidate.",
+  "local function vehicleHasAnyOccupant(vehicle)",
 );
 assert.doesNotMatch(
   playerScriptEntityActivation,
@@ -536,7 +536,7 @@ assert.match(
 const releasedVehicleLimitsBlock = blockBetween(
   server,
   "local releasedVehicleLimits = {",
-  "-- WaveShield's AIv2 vehicle path does not treat population type 5",
+  "local function hasReleasedPlayerOwnedVehicle(vehicle, sender)",
 );
 const sustainedThrowMps = Number(releasedVehicleLimitsBlock.match(/sustainedThrowMps = ([\d.]+)/)?.[1]);
 const creationThrowMps = Number(releasedVehicleLimitsBlock.match(/creationThrowMps = ([\d.]+)/)?.[1]);
@@ -573,7 +573,7 @@ assert.match(
 const type5AiBranch = blockBetween(
   aiPopulationDetection,
   "if populationType == 5 then",
-  "-- AIv2 is Type-5-only.",
+  "if not playerScriptFamilyActive then return end",
 );
 assert.match(
   type5AiBranch,
@@ -726,7 +726,7 @@ assert.match(server, /isInstalledEventProtectionReady[\s\S]*clientReadyConfirmed
 const installedEventConsumer = blockBetween(
   server,
   "exports('ConsumeInstalledServerEvent'",
-  "-- Server-authoritative short-lived authorization",
+  "exports('GrantPlayerAction', function(serverId, action, durationMs)",
 );
 assert.match(
   installedEventConsumer,
@@ -837,7 +837,7 @@ assert.match(server, /exact = instrumented and entry\.truncated ~= true/);
 const bootInstaller = blockBetween(
   server,
   "if connected and WailsSessionSecurityPrivate.completeBootPreflight()",
-  "-- Boot-time self-update",
+  "    local recoveryBackoffMs = WailsSessionSecurityPrivate.reconnectInitialBackoffMs",
 );
 assert.ok(
   bootInstaller.indexOf("ensureSharedInstallerReady()")
@@ -1071,7 +1071,7 @@ assert.match(server, /RegisterCommand\('wails', function\(source, args\)\s*\n\s*
 const sharedBanPipeline = blockBetween(
   server,
   "local function reportAndBanPlayer",
-  "-- Disconnect detections run after FXServer",
+  "function WailsSessionSecurityPrivate.stageDisconnectedBan(snapshot, detectionType, reason)",
 );
 assert.doesNotMatch(
   sharedBanPipeline,
@@ -1082,7 +1082,7 @@ assert.doesNotMatch(
 const heartbeatReportWitness = blockBetween(
   server,
   "local function handleHeartbeatDetectionReportWitness",
-  "-- Never log packet contents here",
+  "local function describeHeartbeatPacketValue(value)",
 );
 const heartbeatTamperGate = heartbeatReportWitness.indexOf("if detectionType == 'AntiCheatTamper' then");
 const heartbeatTypeGate = heartbeatReportWitness.indexOf("or (not alwaysOnReport and reportConfig[detectionType] ~= true)");
@@ -1100,7 +1100,7 @@ assert.match(
   /acknowledgeDurableDetectionReport\(src, reportId, detectionType, reasonText, reportRevision\)[\s\S]*return true/,
 );
 
-const legacyDetectionSuite = server.slice(server.indexOf("-- Legacy server-authoritative detection suite"));
+const legacyDetectionSuite = server.slice(server.indexOf(";(function()"));
 const fxServerDetectionProtections = blockBetween(
   server,
   "fxServerDetectionProtections = {",
@@ -2466,7 +2466,7 @@ assert.match(
 const configurationPushHandler = blockBetween(
   server,
   "AddEventHandler('wails:push:configuration:update'",
-  "-- NUI -> client -> server evidence relay",
+  "function WailsSessionSecurityPrivate.failEvidenceCapture(src, capture, reason, retryable)",
 );
 assert.match(server, /local WailsSessionSecurityPrivate = \{/);
 assert.doesNotMatch(server, /\nWailsSessionSecurityPrivate = \{/);
@@ -2583,7 +2583,7 @@ assert.match(server, /if WailsSessionSecurityPrivate\.selfHealAttempted then ret
 const selfHealBrake = blockBetween(
   server,
   "WailsSessionSecurityPrivate.requestSelfHealRestart = function",
-  "-- A resource that cannot authenticate because it is older",
+  "WailsSessionSecurityPrivate.attemptSelfHealUpdate = function(reason)",
 );
 assert.match(selfHealBrake, /GetResourceKvpString/);
 assert.match(selfHealBrake, /if previousOk and previous == target then/);
@@ -2609,7 +2609,7 @@ assert.doesNotMatch(sharedLua, /\bLPH_(?:NO_VIRTUALIZE|JIT_MAX|JIT|JIT_ULTRA|NO_
 assert.doesNotMatch(client, /upvalueName == 'callback[ABC]'/);
 const callbackCellBinding = blockBetween(
   client,
-  "-- Bind the three callbackA/B/C cells by position, once,",
+  "local callbackCells = {}",
   "local record = {",
 );
 assert.match(callbackCellBinding, /if upvalueValue == callback then/);
@@ -2891,7 +2891,7 @@ assert.match(authoritativePolicyAcceptBlock, /policySynchronized = true\s*\n\s*o
 const controlPlaneHeartbeatBlock = blockBetween(
   server,
   "local function heartbeat()",
-  "-- Boot-time self-update",
+  "local UPDATE_REQUIRED_FILES = {",
 );
 assert.match(
   controlPlaneHeartbeatBlock,
@@ -2990,7 +2990,7 @@ assert.equal(
 assert.doesNotMatch(server, /previousDetectionConfig(?:Revision|ExpiresAt)?/);
 for (const policyReportBlock of [
   reportHandler,
-  blockBetween(server, "local function handleHeartbeatDetectionReportWitness", "-- Never log packet contents here"),
+  blockBetween(server, "local function handleHeartbeatDetectionReportWitness", "local function describeHeartbeatPacketValue(value)"),
 ]) {
   const unresolvedStart = policyReportBlock.indexOf("if not reportConfig then");
   assert.notEqual(unresolvedStart, -1, "missing unresolved policy-revision branch");
@@ -3009,7 +3009,7 @@ assert.match(
 const configurationUpdateHandler = blockBetween(
   client,
   "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate)",
-  "-- Routed through Wails.Native",
+  "internalRegisterNetEvent('wails:init')",
 );
 assert.match(
   configurationUpdateHandler,
@@ -3045,7 +3045,7 @@ assert.match(configurationUpdateHandler, /trustedDetectionConfigView = trustedWa
 const nativeCrossCheck = blockBetween(
   client,
   "local nativeCrossCheckConfig",
-  "-- Devlog drain thread for the native-provenance-by-debug.getinfo check REMOVED",
+  "local transportBacking = {}",
 );
 assert.match(nativeCrossCheck, /enabled = true/);
 // The server's pulse baseline requires every lane to advance PAST the counter it saw on the first
@@ -3285,10 +3285,9 @@ assert.match(client, /local bootstrapDebugSetHook = debug and debug\.sethook/);
 const bootstrapHookFence = blockBetween(
   client,
   "local bootstrapGetHookType = bootstrapType(bootstrapDebugGetHook)",
-  "-- Keep the actual global table itself in a local upvalue.",
+  "local globalEnvironment = _G",
 );
 assert.match(bootstrapHookFence, /bootstrapGetHookType == 'nil' and bootstrapSetHookType == 'nil'/);
-assert.match(bootstrapHookFence, /Expected stock-Cfx capability shape/);
 assert.match(bootstrapHookFence, /bootstrap-debug-hook-api/);
 assert.match(bootstrapHookFence, /bootstrapPcall\(bootstrapDebugSetHook\)/);
 assert.match(bootstrapHookFence, /hookVerifyOk, remainingHook = bootstrapPcall\(bootstrapDebugGetHook\)/);
@@ -3345,7 +3344,7 @@ assert.match(client, /pcall\(lazyNativeIndex, globalEnvironment, name\)/);
 const dynamicFunctionResolverBlock = blockBetween(
   client,
   "local protectedDynamicFunctions = {}",
-  "-- The public Wails.Native view must never point at the same table",
+  "local publicNativeBacking = {}",
 );
 assert.match(
   dynamicFunctionResolverBlock,
@@ -3415,8 +3414,8 @@ lua.lua_close(dynamicBridgeResolveVm);
 // verify its runtime source and proven primitive upvalues before the synchronous snapshot re-read.
 const lazyNativeAdmissionFence = blockBetween(
   client,
-  "-- Most GTA named natives are resolved through `_G`'s lazy __index loader.",
-  "-- Keep the actual global table itself in a local upvalue.",
+  "local nativeLoaderReady = false",
+  "local globalEnvironment = _G",
 );
 assert.match(lazyNativeAdmissionFence, /source == 'citizen:\/scripting\/lua\/natives_loader\.lua'/);
 assert.match(lazyNativeAdmissionFence, /loaderUpvalues\.rg == bootstrapRawget/);
@@ -3431,7 +3430,7 @@ assert.match(lazyNativeAdmissionFence, /loaderUpvalueCount == 7/);
 assert.match(lazyNativeAdmissionFence, /signalBootstrapCompromise\('lazy-native-loader-provenance'\)/);
 assert.match(
   client,
-  /The bootstrap admission pass above validated this exact metatable slot[\s\S]*local mtOk, globalMetatable = pcall\(debug\.getmetatable, globalEnvironment\)[\s\S]*pcall\(lazyNativeIndex, globalEnvironment, name\)/,
+  /local mtOk, globalMetatable = pcall\(debug\.getmetatable, globalEnvironment\)[\s\S]*pcall\(lazyNativeIndex, globalEnvironment, name\)/,
 );
 assert.ok(
   client.indexOf("pcall(lazyNativeIndex, globalEnvironment, name)")
@@ -3656,11 +3655,6 @@ for (const privateNative of [
 ]) {
   assert.match(privateNativeKeysBlock, new RegExp(`\\b${privateNative} = true`));
 }
-const cfxRuntimeRequiredGlobalsBlock = blockBetween(
-  client,
-  "-- Cfx's MsgPack function-reference extension performs these two lookups",
-  "local function readonlyPublicNativePairs",
-);
 for (const runtimeHelper of ["DuplicateFunctionReference", "DeleteFunctionReference"]) {
   assert.match(privateNativeKeysBlock, new RegExp(`${runtimeHelper} = true`));
   assert.ok(
@@ -3724,7 +3718,7 @@ for (const name of [
 const publicInternalApiDenyBlock = blockBetween(
   client,
   "local blockedInternalApi = Trusted.PublicSurface.deny",
-  "-- Added 2026-07-25 (Codex bypass review)",
+  "local blockedEventBridge = Trusted.PublicSurface.deny",
 );
 assert.match(publicInternalApiDenyBlock, /local blockedInternalApi = Trusted\.PublicSurface\.deny/);
 assert.match(publicInternalApiDenyBlock, /wrappedNativeWrappers\[name\] = blockedInternalApi/);
@@ -3745,8 +3739,8 @@ assert.match(client, /local blockedEventBridge = Trusted\.PublicSurface\.deny/);
 assert.match(client, /Trusted\.pcall\(privateInternalApis\.RegisterResourceAsEventHandler, eventName\)/);
 const dynamicNativePublicSealBlock = blockBetween(
   client,
-  "-- A generated named-native Lua stub commonly retains the raw dispatcher in its own upvalues.",
-  "-- Cfx's global metatable lazily resolves named natives through __index",
+  "for i = 1, #PROTECTED_DYNAMIC_FUNCTION_NAMES do\n        local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[i]\n        if Trusted.type(protectedDynamicFunctions[name]) == 'function' then",
+  "if Trusted.type(Trusted.metatableSnapshots.globalMetatable) ~= 'table' then",
 );
 assert.match(
   dynamicNativePublicSealBlock,
@@ -3761,7 +3755,7 @@ assert.match(
 assert.match(dynamicNativePublicSealBlock, /Trusted\.rawset\(globalEnvironment, name, runtimeOriginal\)/);
 const directEventBridgeBlock = blockBetween(
   client,
-  "-- The scheduler-level TriggerServerEvent wrapper performs a fresh global lookup",
+  "do\n    local trustedTriggerServerEventInternal = protectedDynamicFunctions.TriggerServerEventInternal",
   "Trusted.metatableSnapshots = {",
 );
 assert.match(directEventBridgeBlock, /for i = 1, 64 do/);
@@ -3851,7 +3845,7 @@ assert.match(client, /rejectNativeExecBootstrap\('missing-direct-nui-bridge'\)/)
 // eventHandlers identity and expected upvalue shape before any Wails net/NUI handler is installed.
 const registrationBridgeFence = blockBetween(
   client,
-  "-- RegisterNetEvent/AddEventHandler/RemoveEventHandler are Lua scheduler closures",
+  "do\n    local schedulerEventHandlers = nil",
   "Trusted.metatableSnapshots = {",
 );
 assert.match(registrationBridgeFence, /schedulerSource\(fn\) ~= 'citizen:\/scripting\/lua\/scheduler\.lua'/);
@@ -3872,8 +3866,8 @@ assert.match(registrationBridgeFence, /Trusted\.registrationBridgeReady = addRea
 assert.match(client, /or Trusted\.registrationBridgeReady ~= true/);
 const registrationAbortFence = blockBetween(
   client,
-  "-- Do not continue with attacker-supplied registration closures",
-  "-- Public registration/NUI globals are deny-only.",
+  "if Trusted.registrationBridgeReady ~= true then",
+  "local internalTriggerServerEvent = trustedTriggerServerEvent",
 );
 assert.match(registrationAbortFence, /if Trusted\.registrationBridgeReady ~= true then/);
 assert.match(registrationAbortFence, /'wails:bootstrapCompromised'/);
@@ -3939,7 +3933,6 @@ const livePlayerStateBlock = blockBetween(
 );
 assert.match(livePlayerStateBlock, /state\.ped = nil/);
 assert.match(livePlayerStateBlock, /state\.vehicleStateKnown = nil/);
-assert.match(livePlayerStateBlock, /strict schema/);
 assert.match(livePlayerStateBlock, /clientState\.fps ~= nil then state\.fps = clientState\.fps/);
 assert.match(client, /local transportBacking = \{\}/);
 assert.doesNotMatch(client, /local transportBacking = \{\s*Send\s*=/);
@@ -3951,9 +3944,9 @@ for (const [start, end, capabilityPattern] of [
   ["internalRegisterNUICallback('secure_transport_packet'", "internalRegisterNUICallback('secure_transport_ready'", /transportBrowserReady ~= true[\s\S]*Trusted\.type\(transportBrowserCapability\) ~= 'string'/],
   ["internalRegisterNUICallback('secure_transport_ready'", "internalRegisterNUICallback('identifier_fingerprint'", /transportBrowserReady == true[\s\S]*Trusted\.type\(transportBrowserCapability\) == 'string'/],
   ["internalRegisterNUICallback('secure_transport_status'", "local nativeWatchRevision", /transportBrowserReady == true[\s\S]*Trusted\.type\(transportBrowserCapability\) == 'string'/],
-  ["internalRegisterNUICallback('secure_transport_control'", "-- Client liveness heartbeat", /transportBrowserReady ~= true[\s\S]*Trusted\.type\(transportBrowserCapability\) ~= 'string'/],
+  ["internalRegisterNUICallback('secure_transport_control'", "local HEARTBEAT_SEND_INTERVAL_MS = 5000", /transportBrowserReady ~= true[\s\S]*Trusted\.type\(transportBrowserCapability\) ~= 'string'/],
   ["internalRegisterNUICallback('webrtc_event'", "internalRegisterNUICallback('evidence_upload'", /Trusted\.type\(webrtcBrowserCapability\) ~= 'string'/],
-  ["internalRegisterNUICallback('evidence_upload'", "-- [4/4] Native value watcher", /Trusted\.type\(webrtcBrowserCapability\) ~= 'string'/],
+  ["internalRegisterNUICallback('evidence_upload'", "local NATIVE_WATCH_LIST = {", /Trusted\.type\(webrtcBrowserCapability\) ~= 'string'/],
 ]) {
   assert.match(blockBetween(client, start, end), capabilityPattern);
 }
@@ -4230,7 +4223,7 @@ assert.doesNotMatch(protectCitizenNativeBlock, /validateNativeCallStack/);
 const publicThreadLockBlock = blockBetween(
   nativeExecBlock,
   "local blockedPublicCreateThread = Trusted.PublicSurface.deny",
-  "-- Upvalue mutation bypasses every public-slot identity check",
+  "local function protectDebugFunction(name)",
 );
 assert.match(publicThreadLockBlock, /local blockedPublicCreateThread = Trusted\.PublicSurface\.deny/);
 assert.match(publicThreadLockBlock, /wrappedCitizenMembers\.CreateThread = blockedPublicCreateThread/);
@@ -4272,7 +4265,7 @@ const internalAddEventHandlerBlock = blockBetween(
 );
 const nativeExecCacheBootstrapBlock = blockBetween(
   client,
-  "-- Complete the staged native-exec cache registration only after the canonical event ledger is",
+  ";(function(callbackA, callbackB, callbackC)",
   "local internalSendNUIMessage = (function(rawSendNuiMessage)",
 );
 assert.doesNotMatch(
@@ -4448,10 +4441,6 @@ assert.ok(
 );
 assert.match(
   nativeExecBlock,
-  /CancelEvent remains pinned and private, but must not use the native-exec stack gate/,
-);
-assert.match(
-  nativeExecBlock,
   /if name ~= 'SetEntityCoords' then PRIVATE_NATIVE_KEYS\[name\] = true end\s*\n\s*protectNative\(name\)/,
   "every protected execution native except the reviewed NoClip recovery call must stay private",
 );
@@ -4491,12 +4480,12 @@ for (const name of protectedExecNames) {
 const detection1CodeBlock = blockBetween(
   nativeExecBlock,
   "if info.short_src == '?' then",
-  "-- DETECTION #1.3-#1.6",
+  "local level, levelInfo = searchInStacksDesc(stacks, 'citizen:/scripting/lua/scheduler.lua', 64, 69, 67, 'wrap')",
 );
 assert.match(detection1CodeBlock, /return false, 'exec#1:' \.\. funcName\s*\n\s*end/);
 assert.doesNotMatch(detection1CodeBlock, /source == '=\?'/, "detection #1 must reject on short_src=='?' alone, not require source=='=?' too");
 assert.doesNotMatch(detection1CodeBlock, /info2\.name/, "detection #1 must reject on short_src=='?' alone, not require info2.name too");
-const laterEarlyExitBlock = blockBetween(nativeExecBlock, "-- DETECTION #1.3-#1.6", "-- Function-boundary validation");
+const laterEarlyExitBlock = blockBetween(nativeExecBlock, "local level, levelInfo = searchInStacksDesc(stacks, 'citizen:/scripting/lua/scheduler.lua', 64, 69, 67, 'wrap')", "if info.what == 'Lua' and info.namewhat ~= 'metamethod' and info2.namewhat ~= '' and");
 assert.doesNotMatch(
   laterEarlyExitBlock,
   /info\.short_src == '\?'/,
@@ -4628,8 +4617,8 @@ assert.match(
 );
 const publicDynamicDenyBlock = blockBetween(
   nativeExecBlock,
-  "-- A generated named-native Lua stub commonly retains the raw dispatcher",
-  "-- Cfx's global metatable lazily resolves named natives through __index",
+  "for i = 1, #PROTECTED_DYNAMIC_FUNCTION_NAMES do\n        local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[i]\n        if Trusted.type(protectedDynamicFunctions[name]) == 'function' then",
+  "if Trusted.type(Trusted.metatableSnapshots.globalMetatable) ~= 'table' then",
 );
 assert.match(publicDynamicDenyBlock, /for i = 1, #PROTECTED_DYNAMIC_FUNCTION_NAMES do/);
 assert.match(publicDynamicDenyBlock, /wrappedNativeWrappers\[name\] = Trusted\.PublicSurface\.deny/);
@@ -4738,7 +4727,7 @@ assert.ok(
 const preResolvedNativeGateBlock = blockBetween(
   nativeExecBlock,
   "local function protectPreResolvedNative(name, original)",
-  "--- Wraps globalEnvironment[name]",
+  "local function protectNative(name)",
 );
 assert.match(preResolvedNativeGateBlock, /Trusted\.WailsCoroutines\[runningThread\] ~= true/);
 assert.match(preResolvedNativeGateBlock, /reportTamper\('native-exec-unisolated', name\)/);
@@ -4757,7 +4746,7 @@ assert.match(preResolvedNativeGateBlock, /protectedDynamicFunctions\[name\] == n
 assert.match(nativeCrossCheck, /namedBoolean ~= nil and rawBoolean ~= nil and namedBoolean == rawBoolean/);
 assert.match(nativeCrossCheck, /Trusted\.type\(namedValue\) == 'number'/);
 assert.match(nativeCrossCheck, /Trusted\.type\(rawValue\) == 'number'/);
-assert.match(nativeCrossCheck, /return false\s*\n\s*end\s*\n\s*-- These markers/);
+assert.match(nativeCrossCheck, /return false\s*\n\s*end\s*\n\s*local crossCheckResultMarkers = \{/);
 assert.doesNotMatch(nativeCrossCheck, /noteWeakExecutionAnomaly\('native-cross-check-call'/);
 assert.match(nativeCrossCheck, /clearWeakExecutionAnomaly\('native-cross-check-call', 'player-ped'\)/);
 assert.match(nativeCrossCheck, /mismatchStreaks\[target\.name\] = nil/);
@@ -4799,7 +4788,7 @@ assert.doesNotMatch(trustedIsEnabledBlock, /return trustedDetectionConfig\[detec
 const gameplayDecisionLeaseBlock = blockBetween(
   client,
   "trustedWailsTable.IsEnabled = trustedIsEnabledBody",
-  "-- Keep the compatibility table identity",
+  "trustedWailsTable.Functions = {}",
 );
 assert.match(
   gameplayDecisionLeaseBlock,
@@ -4835,7 +4824,7 @@ assert.match(
 assert.match(client, /not \(Trusted\.heartbeatWakeRequested and waited >= 250\)/, "early heartbeats stay at least 250ms apart");
 assert.match(
   client,
-  /Trusted\.Citizen\.Wait\(1000\)\s*-- Trusted\.threadPrint\('liveState'\)/,
+  /Trusted\.Citizen\.Wait\(1000\)\s*if sessionToken then/,
   "live_state runs at 1s: the held-state server lanes judge five 1s samples",
 );
 assert.equal(
@@ -4986,7 +4975,7 @@ const legacyStateAuthorityBlock = blockBetween(
 const heartbeatFieldSanitizerBlock = blockBetween(
   client,
   "local function sanitizeHeartbeatField(value, maxLength, allowComma)",
-  "-- Identifies this exact loaded client chunk",
+  "local clientBootGeneration = Trusted.string.gsub(",
 );
 const detectionQueueRepairBlock = blockBetween(
   client,
@@ -5015,7 +5004,7 @@ assert.doesNotMatch(legacyClientDetectionSuite, /devToolsReported/);
 const preexistingWailsDiagnostic = blockBetween(
   client,
   "if preexistingWailsValue ~= nil then",
-  "-- debug.sethook can target a single coroutine.",
+  "local function clearCurrentDebugHook(context)",
 );
 assert.match(preexistingWailsDiagnostic, /bootstrap cleared pre-existing Wails global/);
 assert.match(preexistingWailsDiagnostic, /queueLiveStateDevLog\('warn'/);
@@ -5023,7 +5012,7 @@ assert.doesNotMatch(preexistingWailsDiagnostic, /reportTamper/);
 const serverDetectionWitnessHandler = blockBetween(
   server,
   "local function handleHeartbeatDetectionReportWitness(src, reportWitness)",
-  "-- Never log packet contents here",
+  "local function describeHeartbeatPacketValue(value)",
 );
 assert.match(serverDetectionWitnessHandler, /if reportWitness == '-' then return true end/);
 assert.match(
@@ -5222,9 +5211,9 @@ assert.match(client, /verifyTrustedDebugReferences\(\)/);
 assert.match(client, /verifySecurityCoroutineContext\('wails-watchdog'\)/);
 
 const weakAnomalyHelpers = blockBetween(client, 'local WEAK_EXECUTION_ANOMALY_THRESHOLD = 3',
-  '-- This observes only the currently-running Wails security coroutine.');
+  'local function verifySecurityCoroutineContext(context)');
 const securityContextSource = blockBetween(client, 'local function verifySecurityCoroutineContext(context)',
-  '-- Re-check the private debug roots');
+  'local function verifyTrustedDebugReferences()');
 const contextResetPattern = /weakExecutionAnomalies\[context \.\. ':' \.\. '(coroutine-[^']+)'\] = nil/g;
 assert.equal([...securityContextSource.matchAll(contextResetPattern)].length, 3);
 const previousSecurityContext = securityContextSource
@@ -5328,7 +5317,7 @@ lua.lua_close(contextResetVm);
 const initHandler = blockBetween(
   client,
   "internalAddEventHandler('wails:init'",
-  "-- Bootstrap recovery is intentionally static",
+  "threadRuntime.create(function()\n    Trusted.Citizen.Wait(0)",
 );
 assert.match(client, /isAuthoritativeServerEvent = function\(eventName\)/);
 assert.match(client, /Trusted\.rawget\(globalEnvironment, 'source'\) ~= 65535/);
@@ -5420,10 +5409,9 @@ assert.match(client, /Trusted\.pcall\(Trusted\.debug\.sethook\)/);
 const clearCurrentDebugHookBlock = blockBetween(
   client,
   "local function clearCurrentDebugHook(context)",
-  "-- Keep this tiny guard outside Luraph virtualization",
+  "local CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS = 1000",
 );
 assert.match(clearCurrentDebugHookBlock, /getHookType == 'nil' and setHookType == 'nil'/);
-assert.match(clearCurrentDebugHookBlock, /Stock Cfx deliberately omits both APIs/);
 assert.match(clearCurrentDebugHookBlock, /context \.\. ':missing'\)\s*end\s*\n\s*return false/);
 assert.match(clearCurrentDebugHookBlock, /context \.\. ':get-failed'\)\s*end\s*\n\s*return false/);
 assert.match(clearCurrentDebugHookBlock, /return clearOk and verifyOk and remainingHook == nil/);
@@ -5437,7 +5425,7 @@ assert.match(client, /context \.\. ':clear-failed'/);
 const reportScriptErrorBlock = blockBetween(
   client,
   "local function reportScriptError(sourceLabel, message)",
-  "-- Uses the shared Trusted.debug.getinfo",
+  "threadRuntime.wrap = function(",
 );
 assert.match(reportScriptErrorBlock, /Trusted\.ReportAuthenticatedScriptError/);
 assert.doesNotMatch(reportScriptErrorBlock, /reportTamper|trustedTriggerServerEvent/);
@@ -5459,7 +5447,7 @@ assert.match(
 const globalWatchdogPulseBlock = blockBetween(
   client,
   "local watchdogContextOk = false",
-  "-- [1b/4] Native-call stack validation",
+  "local function initNativeExecValidation()",
 );
 assert.match(globalWatchdogPulseBlock, /watchdogContextOk = verifyTrustedPublicClosures\(step - 3\) == true/);
 // Since 2026-10-02 the verifier runs as four parts on window steps 4-7 and the pulse advances once
@@ -5477,7 +5465,7 @@ assert.match(globalWatchdogPulseBlock, /if step >= 4 and verifyTrustedPublicClos
 const trustedPublicClosureVerifier = blockBetween(
   client,
   "verifyTrustedPublicClosures = function(part) LPH_ATTRIBUTES(PRESET(FAST))",
-  "-- [3/3] Client WebRTC glue",
+  "local webrtcBrowserCapability = nil",
 );
 // Four parts, one per window step 4-7; every part repairs the debug roots and shared cells first.
 assert.match(trustedPublicClosureVerifier, /^verifyTrustedPublicClosures = function\(part\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)\s*\n\s*verifyTrustedDebugReferences\(\)\s*\n\s*local closureIntegrityOk = true/);
@@ -5905,7 +5893,7 @@ assert.match(nui, /const DISPLAY_MS = 3000/);
 const moderationNotifyHelper = blockBetween(
   server,
   "function WailsSessionSecurityPrivate.notifyGameplayBypassHolders",
-  "--- Creates the per-player watchdog state",
+  "local function newTransportWatchState(src)",
 );
 assert.match(moderationNotifyHelper, /WailsSessionSecurityPrivate\.hasGameplayBypass\(recipient\)/);
 assert.match(moderationNotifyHelper, /sendSecureControl\(recipient, 'ban_notify', payload\)/);
@@ -5913,7 +5901,7 @@ assert.doesNotMatch(moderationNotifyHelper, /TriggerClientEvent|TriggerClientEve
 const centralBanPipeline = blockBetween(
   server,
   "local function reportAndBanPlayer",
-  "-- Disconnect detections run after FXServer",
+  "function WailsSessionSecurityPrivate.stageDisconnectedBan(snapshot, detectionType, reason)",
 );
 assert.match(centralBanPipeline, /dropForDetection\(detectionType, 'kick'\)/);
 assert.match(centralBanPipeline, /dropForDetection\(banRecord\.detectionType, 'ban'/);
@@ -6073,7 +6061,7 @@ assert.ok(
 const signedUpdaterBlock = blockBetween(
   server,
   "local UPDATE_REQUIRED_FILES = {",
-  "-- Native/environment shape checks",
+  "local function checkMetatables()",
 );
 assert.match(signedUpdaterBlock, /local stagePath = f\.path \.\. '\.wails-update-stage'/);
 assert.match(
@@ -6132,7 +6120,7 @@ assert.match(server, /SetPlayerRoutingBucket, src, targetBucket/);
 const identifierSyncBlock = blockBetween(
   server,
   "function Wails.SyncPlayerIdentifiers",
-  "-- Ban enforcement at the door:",
+  "WailsSessionSecurityPrivate.validateAdmissionIdentifiers = function(identifiers)",
 );
 assert.match(identifierSyncBlock, /local connectionEpoch = WailsSessionSecurityPrivate\.ensureConnectionEpoch\(src\)/);
 assert.match(
@@ -6144,7 +6132,7 @@ assert.match(identifierSyncBlock, /if includeIpInBan or identifier\.type ~= 'IP'
 const transportProtocolFaultBlock = blockBetween(
   server,
   "local function disconnectForTransportProtocolFault",
-  "-- WebRTC heartbeat-liveness probe",
+  "local function makeHeartbeatWebrtcProbeId(src)",
 );
 assert.match(transportProtocolFaultBlock, /WailsSessionSecurityPrivate\.disconnectClientSession/);
 assert.match(transportProtocolFaultBlock, /Secure client transport failed/);
@@ -6152,7 +6140,7 @@ assert.doesNotMatch(transportProtocolFaultBlock, /reportAndBanPlayer|queueOfflin
 const evidenceTransportRetryBlock = blockBetween(
   server,
   "WailsSessionSecurityPrivate.retryableEvidenceTransportFaults = {",
-  "-- Every challenge and every real report uses the same opaque AES-GCM carrier lanes.",
+  "CreateThread(function()\n    local LATE_INIT_SCAN_INTERVAL_MS = 1000",
 );
 assert.match(
   evidenceTransportRetryBlock,
@@ -6301,7 +6289,7 @@ assert.ok(
   "an authenticated capture abort must resolve the ban worker even after the bulk evidence budget is exhausted",
 );
 assert.match(
-  blockBetween(client, "internalRegisterNUICallback('evidence_upload'", "-- [4/4] Native value watcher"),
+  blockBetween(client, "internalRegisterNUICallback('evidence_upload'", "local NATIVE_WATCH_LIST = {"),
   /isCaptureAbort[\s\S]*failureCode = data\.failureCode/,
 );
 assert.match(nui, /const NORMAL_CAPTURE_WIDTH = 1280/);
@@ -6405,7 +6393,7 @@ assert.match(
   /privateInternalApis\.TriggerLatentServerEvent[\s\S]*512 \* 1024[\s\S]*data\.frameJson/,
 );
 assert.match(
-  blockBetween(client, "internalRegisterNUICallback('evidence_upload'", "-- [4/4] Native value watcher"),
+  blockBetween(client, "internalRegisterNUICallback('evidence_upload'", "local NATIVE_WATCH_LIST = {"),
   /secureSend\('evidence_upload', payload, 'bulk', nil, data\.sendReceipt, 'latent'\)/,
 );
 const evidenceDevLogCallback = blockBetween(
@@ -6994,12 +6982,12 @@ assert.match(banExportBlock, /connectionEpochs\[targetId\] ~= connectionEpoch/);
 const offlineBanReplayBlock = blockBetween(
   server,
   "local function flushOneOfflineBan(record)",
-  "-- Soft counterpart to lockProtectionGate",
+  "WailsSessionSecurityPrivate.PANEL_UPDATE_REASON = 'panel update in progress'",
 );
 const cachedEvidenceFunctionsBlock = blockBetween(
   server,
   "OFFLINE_STATE.validEvidenceAckData = function(result)",
-  "-- A valid ingress ACK is not enough to retire a ban",
+  "OFFLINE_STATE.removeDurableRecord = function(record)",
 );
 const replayEvidencePosition = offlineBanReplayBlock.indexOf(
   "OFFLINE_STATE.resolveCachedEvidence(record)",
@@ -7452,7 +7440,7 @@ assert.match(requiredPermissionsBlock, /lockProtectionGate\('required server\.cf
 const npcPopulationRequirement = blockBetween(
   server,
   "WailsSessionSecurityPrivate.enforceNpcPopulationRequirement = function(policy)",
-  "-- ---------------------------------------------------------------------------\n-- Offline mode",
+  "local OFFLINE_STATE = {",
 );
 assert.match(npcPopulationRequirement, /policy\.DisableNPCPopulation ~= true then return true/);
 assert.match(npcPopulationRequirement, /GetConvar\('onesync_population', 'true'\)/);
@@ -7483,8 +7471,8 @@ const protectionLockBlock = blockBetween(
 );
 const supportNoticeBlock = blockBetween(
   server,
-  "-- Panel text for a closed gate.",
-  "-- Exposed on the Wails global so later blocks",
+  "WailsSessionSecurityPrivate.supportGateRules = {",
+  "AddEventHandler('wails:internal:result', function(capability, requestId, resultJson)",
 );
 assert.match(
   protectionLockBlock,
@@ -7703,7 +7691,7 @@ lua.lua_close(integrityVerdictVm);
 const controlPlaneResyncBlock = blockBetween(
   server,
   "WailsSessionSecurityPrivate.resyncAfterControlPlaneFault = function(reason)",
-  "-- Fetch and queued-ban uploads",
+  "CreateThread(function()\n    while true do\n        Wait(250)",
 );
 assert.match(controlPlaneResyncBlock, /controlPlaneResyncGeneration \+ 1/);
 assert.match(controlPlaneResyncBlock, /authConfigurationReady = false/);
@@ -7720,7 +7708,7 @@ assert.doesNotMatch(
 const bootPreflightBlock = blockBetween(
   server,
   "WailsSessionSecurityPrivate.completeBootPreflight = function()",
-  "-- Pulls the license's ban list",
+  "function WailsSessionSecurityPrivate.banRefreshAuthorityLost(",
 );
 assert.match(server, /bootPreflightGeneration = nil/);
 assert.ok(
@@ -7822,7 +7810,7 @@ assert.match(
 const offlineBanBlock = blockBetween(
   banPipeline,
   "if not ingress():wailsIsConnected() then",
-  "-- Immediate enforcement must not wait for evidence or a solo bucket.",
+  "if enforcedImmediately then",
 );
 assert.match(
   banPipeline,
@@ -7978,7 +7966,7 @@ for (const guard of ["localBanOnly ~= true", "interruptionActive", "faultLatched
 }
 assert.match(localBanWindow, /timerReached\(GetGameTimer\(\), OFFLINE_STATE\.deadline\)/, "the window ends at the grace deadline");
 assert.match(
-  server.slice(server.indexOf("local function queueOfflineBan(record)"), server.indexOf("-- Soft counterpart to lockProtectionGate")),
+  server.slice(server.indexOf("local function queueOfflineBan(record)"), server.indexOf("WailsSessionSecurityPrivate.PANEL_UPDATE_REASON = 'panel update in progress'")),
   /OFFLINE_STATE\.localBanOnly = true/,
   "only queueOfflineBan opens the local-ban-only window",
 );
@@ -8007,7 +7995,7 @@ assert.equal(
 const offlineQueueBlock = blockBetween(
   server,
   "local function queueOfflineBan(record)",
-  "-- Soft counterpart to lockProtectionGate",
+  "WailsSessionSecurityPrivate.PANEL_UPDATE_REASON = 'panel update in progress'",
 );
 assert.match(offlineQueueBlock, /OFFLINE_STATE\.cacheRecordForReconciliation\(record\)/);
 assert.match(offlineQueueBlock, /lockProtectionGate\('offline ban queue capacity exceeded'\)/);
@@ -8111,12 +8099,12 @@ assert.ok(
 const refreshBanListBlock = blockBetween(
   server,
   "refreshBanList = function(connectionEpoch, cacheMutationRevision)",
-  "-- `force` is for the boot load and operator-driven unbans",
+  "WailsSessionSecurityPrivate.refreshBanListSafely = function(force)",
 );
 const banCacheMutationBlock = blockBetween(
   server,
   "WailsSessionSecurityPrivate.cacheBannedIdentifier = function(identifier, cacheEntry)",
-  "-- Console output",
+  "local DEV = false",
 );
 const internalCallbackLeaseBlock = blockBetween(
   client,
@@ -8293,8 +8281,8 @@ assert.match(
 );
 const healthTelemetryBlock = blockBetween(
   server,
-  "-- Health / compliance telemetry.",
-  "-- Per-player bootstrap/session marker.",
+  "local HEALTH_REPORT_INTERVAL_MS = 60000",
+  "math.randomseed(math.floor((os.clock() * 1000000) % 2147483647) + os.time())",
 );
 assert.doesNotMatch(
   healthTelemetryBlock,
@@ -8814,7 +8802,7 @@ assert.doesNotMatch(serverSameTokenKeyMismatchBlock, /heartbeatKeyBatches\[src\]
 const serverHeartbeatKeyInstallBlock = blockBetween(
   sendClientInitHeartbeatBlock,
   "if not existing then",
-  "-- heartbeatLastSeenAt is deliberately NOT seeded here",
+  "else\n        heartbeatKeyBatches[src] = nil",
 );
 assert.match(
   serverHeartbeatKeyInstallBlock,
@@ -8988,7 +8976,7 @@ assert.match(
 const admissionHandler = blockBetween(
   server,
   "AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)",
-  "-- Fail-closed, not fail-silent: playerConnecting can approve a player",
+  "AddEventHandler('playerJoining', function()\n    local src = source",
 );
 assert.doesNotMatch(
   admissionHandler,
@@ -9002,7 +8990,7 @@ assert.doesNotMatch(
 // attributable native callsite, and guard those helper locals against replacement.
 const installedRuntimeReadyClientBlock = blockBetween(
   client,
-  "-- `GetResourceState('Wails') == 'started'` can become visible",
+  "do\n    local signalInstalledRuntimeReady = Trusted.SignalInstalledRuntimeReady",
   "internalAddEventHandler('onClientResourceStop'",
 );
 assert.ok(
@@ -9147,7 +9135,6 @@ const legacyRuntimeReset = blockBetween(
 assert.doesNotMatch(legacyRuntimeReset, /state\.pickupHashes = nil/);
 assert.doesNotMatch(legacyRuntimeReset, /state\.pickupSuppressionApplied = false/);
 assert.match(legacyRuntimeReset, /if preserveEvidence == true then/);
-assert.match(legacyRuntimeReset, /kill\/resurrect cycles from laundering evidence/);
 const preserveEvidenceReset = blockBetween(
   legacyRuntimeReset,
   "if preserveEvidence == true then",
@@ -9430,12 +9417,12 @@ assert.doesNotMatch(legacyClientDetectionSuite, /suite\.states\.textureBaseline\
 const spoofedBulletClientBlock = blockBetween(
   legacyClientDetectionSuite,
   "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.spoofedBulletCheck)",
-  "-- A client-side action grant is notification",
+  "local function hasGrant(action)",
 );
 const spoofedBulletChallengeCapsuleBlock = blockBetween(
   legacyClientDetectionSuite,
   "local spoofedBulletChallengeState, spoofedBulletChallengeMutation = (function()",
-  "-- Match WaveShield's second-side spoofed-bullet confirmation",
+  "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.spoofedBulletCheck)",
 );
 assert.match(spoofedBulletClientBlock, /currentWeapon == selectedServerWeapon and spoofedWeapon ~= selectedServerWeapon/);
 assert.match(spoofedBulletClientBlock, /if confirmations >= 2 and report\(/);
@@ -9473,7 +9460,7 @@ assert.doesNotMatch(spoofedBulletServerBlock, /normalizedPayload,[\s\S]*damageTi
 // The weapon-identity lane itself never bans; only its client corroboration can. The unaimed-shot
 // lane after it bans on its own (owner decision 2026-09-24), so the check stops at its marker.
 assert.doesNotMatch(
-  spoofedBulletServerBlock.slice(0, spoofedBulletServerBlock.indexOf('Independent of the weapon-identity check above')),
+  spoofedBulletServerBlock.slice(0, spoofedBulletServerBlock.indexOf('if antiSpoofedBulletsActive and spoofCandidate and senderPedExists')),
   /\bban\(sender, 'AntiSpoofedBullets'/,
 );
 assert.match(server, /AntiSpoofedBullets = \{ weapon = true \}/);
@@ -9484,7 +9471,7 @@ assert.match(server, /AntiSpoofedBullets = \{ weapon = true \}/);
 assert.match(spoofedBulletServerBlock, /if antiSpoofedBulletsActive and spoofCandidate and selectedWeaponOk/);
 assert.doesNotMatch(spoofedBulletServerBlock, /and selectedWeapon ~= 0\b/);
 {
-  const unaimedMarkerIndex = spoofedBulletServerBlock.indexOf('Independent of the weapon-identity check above');
+  const unaimedMarkerIndex = spoofedBulletServerBlock.indexOf('if antiSpoofedBulletsActive and spoofCandidate and senderPedExists');
   assert.notEqual(unaimedMarkerIndex, -1, 'missing unaimed-shot block marker');
   const unaimedBlock = spoofedBulletServerBlock.slice(unaimedMarkerIndex);
   // Promoted to ban on owner request 2026-09-24, still unverified live: every shot is cancelled,
@@ -10132,7 +10119,7 @@ assert.match(teleportHeartbeatWitnessHandler, /if detectionType == 'Teleport' th
 const heartbeatTeleportCandidateBlock = blockBetween(
   teleportHeartbeatWitnessHandler,
   "if detectionType == 'Teleport' then",
-  "-- The Poly1305 heartbeat is an independently authenticated fallback carrier.",
+  "reportAndBanPlayer(\n        src,\n        detectionType,\n        reasonText,",
 );
 assert.doesNotMatch(
   heartbeatTeleportCandidateBlock,
@@ -10460,7 +10447,7 @@ assert.doesNotMatch(
 const sessionPlayerDroppedHandler = blockBetween(
   server,
   "AddEventHandler('playerDropped', function()",
-  "-- Detection reports from clients / bans",
+  "WailsSessionSecurityPrivate.victimRestore = {",
 );
 assert.match(
   sessionPlayerDroppedHandler,
@@ -10481,7 +10468,7 @@ assert.ok(
 const heartbeatEventHandler = blockBetween(
   server,
   "AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)",
-  "-- Heartbeat loss is reconnect-only and never durable ban evidence.",
+  "CreateThread(function()\n    while true do\n        Wait(CLIENT_HEARTBEAT_CHECK_INTERVAL_MS)",
 );
 assert.match(
   client,
@@ -10572,7 +10559,7 @@ assert.match(reportHandler, /not isClientDetectionReady\(src\)/);
 assert.match(heartbeatEventHandler, /Client protection channels desynchronized\. Please reconnect/);
 const heartbeatIdentityBindingBlock = blockBetween(
   heartbeatEventHandler,
-  "-- Bind before charging the public event's bucket.",
+  "local identityToken, identityTransportSessionId, identityTransportSessionEpochPart =",
   "if not allowRequest(src, 'heartbeat') then",
 );
 assert.match(
@@ -10742,7 +10729,7 @@ assert.match(markSpawnedBlock, /state\.heartbeatDeadline = now \+ HEARTBEAT_FIRS
 const newTransportWatchStateBlock = blockBetween(
   server,
   "local function newTransportWatchState(src)",
-  "-- This runs synchronously while the resource chunk is still loading",
+  "for _, playerId in ipairs(GetPlayers()) do\n    local src = tonumber(playerId)",
 );
 const existingPedIsolationBlock = blockBetween(
   newTransportWatchStateBlock,
@@ -10809,7 +10796,7 @@ assert.match(
 );
 const restartPlayerPreseedBlock = blockBetween(
   server,
-  "-- This runs synchronously while the resource chunk is still loading",
+  "for _, playerId in ipairs(GetPlayers()) do\n    local src = tonumber(playerId)",
   "heartbeatContainment.isolate = function(src)",
 );
 assert.match(restartPlayerPreseedBlock, /for _, playerId in ipairs\(GetPlayers\(\)\) do/);
@@ -10845,8 +10832,8 @@ assert.equal(
 
 const watchdogLoopTail = blockBetween(
   server,
-  "-- A client that never completed WebCrypto/NUI bootstrap is unprotected",
-  "-- Browser-side WebCrypto initialization failures",
+  "if not state.banning\n                        and not state.ready",
+  "RegisterNetEvent('wails:transportInitFailed')",
 );
 
 // The readiness branch must stay independent of state.ready: the encrypted transport can become
@@ -10867,13 +10854,13 @@ assert.match(
 assert.match(watchdogLoopTail, /Client protection did not become ready/);
 assert.match(
   watchdogLoopTail,
-  /Please reconnect\.'\)\s*\n\s*end\s*\n\s*\n\s*-- Deliberately NOT nested under "not state\.ready"/,
+  /Please reconnect\.'\)\s*\n\s*end\s*\n\s*\n\s*if not state\.banning\s*\n\s*and \(not liveness or not liveness\.clientReadyConfirmed\)/,
   "the readiness branch must stay a sibling of the initDeadline check (closed with its own 'end' first), not nested inside it",
 );
 const bootstrapWatchdogLoop = blockBetween(
   server,
-  "-- Every challenge and every real report uses the same opaque AES-GCM carrier lanes.",
-  "-- Browser-side WebCrypto initialization failures",
+  "CreateThread(function()\n    local LATE_INIT_SCAN_INTERVAL_MS = 1000",
+  "RegisterNetEvent('wails:transportInitFailed')",
 );
 assert.ok(
   bootstrapWatchdogLoop.indexOf("WailsSessionSecurityPrivate.noteBootstrapWatchdogTick(now)")
@@ -10893,7 +10880,7 @@ assert.match(
 // A watchdog interval delayed by FXServer itself must clear suspicion and open bounded grace.
 const heartbeatMonitorLoop = blockBetween(
   server,
-  "-- Heartbeat loss is reconnect-only and never durable ban evidence.",
+  "CreateThread(function()\n    while true do\n        Wait(CLIENT_HEARTBEAT_CHECK_INTERVAL_MS)",
   "AddEventHandler('wails:transport:v2:violation'",
 );
 assert.match(
@@ -10998,7 +10985,7 @@ assert.match(client, /local liveStateCounter = 0/);
 const clientHeartbeatThreadBlock = blockBetween(
   client,
   "local function ensureHeartbeatThreadStarted()",
-  "-- Key refills deliberately bypass the NUI/AES control route",
+  "internalRegisterNetEvent(HEARTBEAT_KEY_REFILL_EVENT)",
 );
 assert.match(
   clientHeartbeatThreadBlock,
@@ -11129,7 +11116,7 @@ const gameplayLeaseBlock = blockBetween(
 const gameplayCycleAuthorityBlock = blockBetween(
   client,
   "local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIBUTES(PRESET(FAST))",
-  "-- No internal detection code needs the compatibility-facing Wait function any longer",
+  "updatePublicNativeEntry('Wait', Trusted.PublicSurface.deny)",
 );
 assert.match(gameplayLeaseBlock, /gameplayThread = 0/);
 assert.match(gameplayLeaseBlock, /gameplayDecision = 0/);
@@ -11174,7 +11161,7 @@ assert.doesNotMatch(gameplayCycleAuthorityBlock, /VM\(NONE\)/);
   );
   assert.ok(crasherInterval, "antiPlayerCrasher must keep a randomized poll interval");
   const sampleWindow = client.match(
-    /-- Sample window, coupled to the poll interval above[\s\S]*?% 4294967296 > (\d+)/,
+    /if invalidSamples == 0[\s\S]*?% 4294967296 > (\d+)/,
   );
   assert.ok(sampleWindow, "antiPlayerCrasher must keep its documented sample window");
   const minInterval = Number(crasherInterval[1]);
@@ -11613,12 +11600,12 @@ assert.match(server, /crossChannelLiveness\[src\] = nil/);
 const heartbeatSchedulerHelpers = blockBetween(
   server,
   "WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive = function(now)",
-  "-- Returns true only after both authenticated lanes were established",
+  "local function noteAcceptedHeartbeat(",
 );
 const heartbeatCounterLeadHelper = blockBetween(
   server,
   "WailsSessionSecurityPrivate.noteLiveStateCounterLead = function(",
-  "-- Returns true only once two valid live_state frames",
+  "local function noteAcceptedLiveState(src, acceptedAt)",
 );
 const heartbeatHitchVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(heartbeatHitchVm);
@@ -11871,7 +11858,7 @@ assert.match(browserTransport, /await nuiCallback\('secure_transport_control'[\s
 const transportInstallBlock = blockBetween(
   client,
   "local function installTransportConfig(configJson)",
-  "-- SendNUIMessage is not a queued delivery mechanism",
+  "local function issueTransportBrowserChallenge(candidate)",
 );
 assert.match(transportInstallBlock, /local replacingTransportSession = transportSessionId ~= nil/);
 assert.match(transportInstallBlock, /privateInternalApis\.RetireProtectedEventHandler\(registration\.handler\)/);
@@ -12379,7 +12366,7 @@ assert.match(bansPage, /\$\{ban\.evidenceUrl\}\/screenshot\.webp/);
 
 // Repeated transport_ready frames are idempotent and cannot re-arm the bootstrap deadline once it
 // has already been cleared - only the initial not-yet-ready -> ready transition does that.
-const readyHandler = blockBetween(server, "local function handleSecureTransportReady", "-- Client liveness heartbeat (user-authored");
+const readyHandler = blockBetween(server, "local function handleSecureTransportReady", "local POLY_LIMB_BITS = 13");
 assert.match(readyHandler, /if not state\.ready then[\s\S]*state\.initDeadline = 0/);
 assert.match(readyHandler, /noteBootstrapWatchdogTick\(GetGameTimer\(\)\)/);
 assert.match(readyHandler, /logBootstrapStage\([\s\S]*'transport_ready'/);
@@ -12418,7 +12405,7 @@ assert.doesNotMatch(initFailureHandler, /reportAndBanPlayer\(/);
 // application path (detections, evidence, WebRTC, live state) must use the encrypted dispatcher,
 // with no legacy downgrade handler left registered.
 assert.match(client, /local sessionToken\s*\n/);
-assert.match(client, /sessionToken = nil -- private only/);
+assert.match(client, /^sessionToken = nil$/m);
 for (const legacyEvent of [
   "wails:reportDetection",
   "wails:reportLiveState",
@@ -12488,7 +12475,7 @@ for (const [eventName, clientKey] of [
 const actionGrantHandler = blockBetween(
   client,
   "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.actionGrantUpdate)",
-  "-- Routed through Wails.Native",
+  "internalRegisterNetEvent('wails:init')",
 );
 assert.match(actionGrantHandler, /isAuthoritativeServerEvent\('action-grant-update'\)/);
 assert.match(actionGrantHandler, /token ~= sessionToken/);
@@ -13034,7 +13021,7 @@ assert.deepEqual(
 );
 const vehicleLimiterHandler = blockBetween(
   entityCreatingHandler,
-  "-- VehicleLimiter is a player/script spawn-rate rule.",
+  "if vehicleLimiterApplies then",
   "if activeFor(sender, 'AntiThrowVehicles')",
 );
 assert.match(
@@ -13295,7 +13282,6 @@ const clientObservationExportStart = client.indexOf("Trusted.pcall(Trusted.regis
 const clientObservationExportEnd = client.indexOf("internalAddEventHandler('onClientResourceStop'", clientObservationExportStart);
 assert.ok(clientObservationExportStart >= 0 && clientObservationExportEnd > clientObservationExportStart);
 const clientObservationExport = client.slice(clientObservationExportStart, clientObservationExportEnd);
-assert.match(clientObservationExport, /All other observations remain diagnostics/);
 assert.match(
   clientObservationExport,
   /if action == 'camera' and Trusted\.ProvenanceCheckedObservationNatives\[nativeName\] == true then\s*trustedSessionState\.installedCameraActionAt = now\s*Trusted\.TrackInstalledCamera\(invokingResource, nativeName, detail\)\s*end/,
@@ -13320,9 +13306,8 @@ assert.match(server, /remainingUses = 1,[\s\S]*?resource = invokingResource/);
 const publicInstalledObservation = blockBetween(
   server,
   "RegisterNetEvent('wails:installedActionObservation')",
-  "-- Managed client resources must announce",
+  "WailsSessionSecurityPrivate.isInstalledEventProtectionReady = function(src)",
 );
-assert.match(publicInstalledObservation, /bounded telemetry/);
 assert.doesNotMatch(publicInstalledObservation, /grantPlayerAction\(|recordInstalledPersistentState\(|recordInstalledEntityIntent\(/);
 // The only thing a client observation may do is record a bounded witness. It still creates no
 // grant, intent or persistent state. Exactly four witnesses exist and each is narrowly keyed:
@@ -13558,12 +13543,7 @@ const legacyClientGrantBoundary = blockBetween(
   "local function hasGrant(action)",
   "local function resetStrike",
 );
-assert.match(legacyClientGrantBoundary, /return false/);
-assert.match(
-  client,
-  /A client-side action grant is notification, never an anti-cheat bypass decision/,
-  "a mutable client grant local must not suppress a detection before the server evaluates it",
-);
+assert.match(legacyClientGrantBoundary, /return false/, "a mutable client grant local must not suppress a detection before the server evaluates it");
 const secureDetectionHandler = blockBetween(
   server,
   "local function handleSecureDetectionReport(src, body)",
@@ -13783,7 +13763,7 @@ assert.match(server, /validBanAckData\(result, banRecord\.banId\)/);
 const wailsCommandSurface = blockBetween(
   server,
   "RegisterCommand('wails',",
-  "-- Keep the old console-only alias",
+  "RegisterCommand('wailsban', function(source, args)",
 );
 assert.match(wailsCommandSurface, /if source ~= 0 then return end/);
 assert.match(wailsCommandSurface, /command == 'ban'/);
@@ -13945,7 +13925,7 @@ for (const retiredControlKind of [
 const nativeWatchUpdateHandler = blockBetween(
   client,
   "internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.nativeWatchUpdate)",
-  "---------------------Anti Noclip",
+  "threadRuntime.create(function()\n    local state = {",
 );
 assert.match(
   nativeWatchUpdateHandler,
@@ -15589,7 +15569,7 @@ lua.lua_close(spoolFailureVm);
 const offlineQueueFunctionBlock = blockBetween(
   server,
   "OFFLINE_STATE.recordKey = function(record)",
-  "-- Replays every queued offline ban",
+  "OFFLINE_STATE.abandonRejectedRecord = function(record, resultError)",
 );
 const offlineQueueVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(offlineQueueVm);
@@ -15739,7 +15719,7 @@ lua.lua_close(offlineQueueVm);
 const admissionAndOpenGateBlock = blockBetween(
   server,
   "WailsSessionSecurityPrivate.isProtectionReadyForAdmission = function(requireOpenGate)",
-  "-- Auth handshake + WebSocket session",
+  "local hasConnectedBefore = false",
 );
 const controlPlaneVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(controlPlaneVm);
@@ -15975,7 +15955,7 @@ lua.lua_close(preflightVm);
 const isolationManagerBlock = blockBetween(
   server,
   "WailsSessionSecurityPrivate.isolations = {}",
-  "-- Transport liveness is a server-owned anti-bypass signal",
+  "local TRANSPORT_INIT_TIMEOUT_MS = 500000",
 );
 assert.match(isolationManagerBlock, /claims = \{\}/);
 assert.match(isolationManagerBlock, /entry\.claims\[claimId\] = true/);
@@ -17153,7 +17133,7 @@ lua.lua_close(detectionQueueVm);
 const preReadyLatchBlock = blockBetween(
   client,
   "local setPreReadyMandatoryReport, takePreReadyMandatoryReport = (function()",
-  "-- Scheduling is not liveness.",
+  "local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIBUTES(PRESET(FAST))",
 );
 const preReadyLatchVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(preReadyLatchVm);
@@ -18146,7 +18126,7 @@ assert.match(
 assert.doesNotMatch(nodeTransport, /SecurityCoverageAcknowledgedFingerprint/);
 assert.match(
   server,
-  /elseif key == 'DisableBypassesForAdmins' then[\s\S]*Rolling compatibility only[\s\S]*if type\(value\) ~= 'boolean' then return nil end/,
+  /elseif key == 'DisableBypassesForAdmins' then[\s\S]*if type\(value\) ~= 'boolean' then return nil end/,
 );
 assert.match(
   legacyEnabledAuthorityBlock,
@@ -18183,7 +18163,7 @@ assert.match(server, /not alwaysOnReport and reportConfig\[detectionType\] ~= tr
 // The predecessor NoClip family is additive: the existing V1-V15 worker remains first and the
 // separately toggle-gated legacy worker follows it. It must never replace or wrap the current block.
 const currentNoClipWorker = noclipStartIndex;
-const legacyNoClipWorker = client.indexOf("-- The predecessor NoClip family remains a separate worker");
+const legacyNoClipWorker = client.indexOf(";(function()\n    local legacyNc = {");
 assert.ok(currentNoClipWorker >= 0, "current V1-V15 NoClip worker missing");
 assert.ok(legacyNoClipWorker > currentNoClipWorker, "legacy NoClip worker must follow current V1-V15");
 assert.match(client.slice(legacyNoClipWorker), /return isDetectionEnabled\('NoClip'\)/);
@@ -18398,7 +18378,7 @@ for (const [key, minimum] of [["BlackListedObjects", 200], ["BlackListedVehicles
   const repairBlock = blockBetween(
     client,
     "local function repairProtectedMetatable(",
-    "\n-- PRESET(FAST)",
+    "\nthreadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))\n    local INTEGRITY_WINDOW_STEPS = 8",
   );
   // Both sit inside their integrity window step since 2026-10-02 (step 0 and step 3), hence the
   // deeper indent; the wails block ends at that step's closing `end`.
@@ -18409,7 +18389,7 @@ for (const [key, minimum] of [["BlackListedObjects", 200], ["BlackListedVehicles
   );
   const wailsRepairBlock = blockBetween(
     client,
-    "            -- Public getmetatable(Wails)",
+    "            local mtOk, currentWailsMetatable",
     "\n        end",
   );
 
@@ -18558,7 +18538,7 @@ return table.concat(results, '\\n')
 {
   const serverSource = fs.readFileSync(path.join(HERE, "..", "Wails/stuff/server/server.lua"), "utf8");
   const start = serverSource.indexOf("local trustedServerWailsTable = Wails");
-  const end = serverSource.indexOf("-- Panel-only view model");
+  const end = serverSource.indexOf("local function readPlayerState(playerId)");
   assert.ok(start > 0 && end > start, "server Wails metatable block must be locatable");
   const block = serverSource.slice(start, end);
   const run = (blind, swap) => {

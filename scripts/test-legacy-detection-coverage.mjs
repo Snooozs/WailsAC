@@ -126,7 +126,7 @@ assert.match(server, /policyHashContains\('BlackListedPeds', model\)/);
 assert.match(server, /policyHashContains\('BlackListedObjects', model\)/);
 assert.match(server, /policyNumber\('ProjectilesLimitIn5Seconds'\)/);
 assert.match(server, /policyNumber\('ExplosionWindowMs'\)/);
-assert.ok(client.indexOf("-- The predecessor NoClip family remains a separate worker") > client.indexOf("Player tried to use noclip (V15 / Susano)"));
+assert.ok(client.indexOf(";(function()\n    local legacyNc = {") > client.indexOf("Player tried to use noclip (V15 / Susano)"));
 assert.match(client, /eventName == 'CEventGunShotBulletImpact'/);
 assert.match(client, /if eventName ~= 'CEventGunShot' then return end/);
 assert.match(client, /internalAddEventHandler\('CEventGunShot'/);
@@ -322,7 +322,7 @@ assert.doesNotMatch(stateBagHandler, /#value <= 10/);
 assert.match(stateBagHandler, /sourcePlayer ~= native\('PlayerId', -2\)/);
 assert.match(stateBagHandler, /report\(\s*'StateBagCrashPayload'/s);
 assert.doesNotMatch(stateBagHandler, /\bQuitGame\s*\(|while\s+true\s+do/);
-const playerCrasherStart = client.indexOf("-- Task index 67, TASK_HELI_PASSENGER_RAPPEL");
+const playerCrasherStart = client.indexOf("local function isRappelVehicle(vehicle)");
 const playerCrasherWorkerStart = client.indexOf("threadRuntime.create(function()", playerCrasherStart + 80);
 const playerCrasherEnd = client.indexOf("threadRuntime.create(function()", playerCrasherWorkerStart + 40);
 assert.ok(playerCrasherStart >= 0 && playerCrasherEnd > playerCrasherStart, "missing AntiPlayerCrasher worker");
@@ -341,7 +341,7 @@ assert.ok(
 );
 assert.match(client, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
 assert.doesNotMatch(client, /currentNoClipStrike\('V15'/);
-const noClipWorkers = client.slice(client.indexOf("---------------------Anti Noclip"));
+const noClipWorkers = client.slice(client.indexOf("threadRuntime.create(function()\n    local state = {"));
 // The one allowed call is the V13/V14 flag reset (owner-authorised 2026-10-08): it puts a flagged ped back on
 // its last grounded position on flags one and two. Nothing else in the NoClip workers may move a ped.
 assert.equal(noClipWorkers.match(/SetEntityCoords/g)?.length ?? 0, 1);
@@ -736,8 +736,8 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     2,
     'the unknown-script path and the near-player no-script path report, nothing else',
   );
-  const notNetworkedMarker = lane.indexOf('Owned, script-attributed, but never registered');
-  const monitorMarker = lane.indexOf("-- A vehicle whose owning script is monitor");
+  const notNetworkedMarker = lane.indexOf("if netOk and Trusted.type(netId) == 'number' and netId == 0 then");
+  const monitorMarker = lane.indexOf("if firstObservedVehicle and monitorOn");
   assert.ok(notNetworkedMarker > 0 && monitorMarker > notNetworkedMarker, 'isolated-vehicle path markers moved');
   const noScript = lane.slice(
     lane.indexOf("not (Trusted.type(script) == 'string' and script ~= '')"),
@@ -769,7 +769,7 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
 // the three wild-attack animals as peds. Every report names the entity by netId so the server can
 // ban its recorded creator instead of a player the entity migrated to.
 {
-  const vehicleCheck = client.slice(client.indexOf("-- A vehicle whose owning script is monitor"));
+  const vehicleCheck = client.slice(client.indexOf("if firstObservedVehicle and monitorOn"));
   assert.match(vehicleCheck.slice(0, 1400), /firstObservedVehicle and monitorOn\s*and native\('GetEntityScript', nil, vehicle\) == 'monitor'/);
   // The four pool switches are read once per pass (nothing in the pass yields), not per vehicle.
   assert.match(client, /state\.collapseOn = enabled\('AntiVehicleExplode'\)\s*local magnetoOn, attachOn = enabled\('Magneto'\), enabled\('AntiAttachVehicles'\)\s*local isolatedOn, monitorOn = enabled\('AntiSpawnIsolatedVehicles'\), enabled\('AntiMonitorInjection'\)\s*if magnetoOn or attachOn or isolatedOn or monitorOn or state\.collapseOn then/);
@@ -780,13 +780,13 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   assert.doesNotMatch(client, /ClearEntityLastDamageEntity/);
   assert.match(client, /'HasEntityBeenDamagedByWeapon', 'HasEntityBeenDamagedByEntity'/);
   assert.match(client, /'Vehicle collapsed under the reporter netId=%d'/);
-  const vehiclePass = blockBetween(client, "local magnetoOn, attachOn = enabled('Magneto')", "-- Peds and objects for AntiMonitorInjection.");
+  const vehiclePass = blockBetween(client, "local magnetoOn, attachOn = enabled('Magneto')", "if monitorOn then");
   assert.equal(vehiclePass.split("enabled('").length - 1, 4, "no per-vehicle policy reads inside the pass");
   // txAdmin's own server-side spawns carry monitor on the client too: the client never deletes, the
   // server deletes only after confirming the reporter created the entity.
   assert.doesNotMatch(vehicleCheck.slice(0, 1400), /deleteVehicle|DeleteEntity/, 'the client never deletes a monitor-owned vehicle');
   assert.match(vehicleCheck.slice(0, 1400), /type=2 model=%s netId=%s/);
-  const poolScan = client.slice(client.indexOf('-- Peds and objects for AntiMonitorInjection.'));
+  const poolScan = client.slice(client.indexOf('if monitorOn then'));
   assert.match(poolScan.slice(0, 3000), /native\('GetEntityScript', nil, entity\) == 'monitor'/);
   // The set walk runs outside the VM; it must hand back exactly what the former inline walk built:
   // the whole pool as a set, and the handles missing from the previous set, in pool order.
@@ -1103,7 +1103,7 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
 // decision and reported as NoClip); frozen + moving on consecutive samples, with
 // vehicle/attach/death/cutscene/switch excluded.
 {
-  const block = client.slice(client.indexOf("            -- Frozen-ped flight."));
+  const block = client.slice(client.indexOf("            if isDetectionEnabled('NoClip') then\n                local flightOk, flightError = Trusted.pcall(function()"));
   const body = block.slice(0, 2900);
   assert.match(body, /if isDetectionEnabled\('NoClip'\) then/, 'the frozen lane rides on the NoClip switch');
   assert.match(body, /IsEntityPositionFrozen/);
@@ -1120,7 +1120,7 @@ assert.doesNotMatch(sharedTypes, /AntiFrozenNoClip/);
 // "legitimate movement" state that excuses the NoClip lanes has a ceiling. Reported as NoClip; same
 // ineligible set as the frozen lane.
 {
-  const block = client.slice(client.indexOf("            -- Movement-state ceilings: how long"));
+  const block = client.slice(client.indexOf("            if isDetectionEnabled('NoClip') then\n                local stateOk, stateError = Trusted.pcall(function()"));
   const body = block.slice(0, 4500);
   assert.match(body, /if isDetectionEnabled\('NoClip'\) then/, 'the state lane rides on the NoClip switch');
   for (const skip of ['IsPedInAnyVehicle', 'IsEntityAttached', 'IsPedDeadOrDying', 'IsCutscenePlaying', 'IsPlayerSwitchInProgress']) {
@@ -1288,7 +1288,7 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
     "eviction must be gated before a weapon is queued for removal",
   );
   // The counting itself is the outside-the-VM helper; a miss is counted before it is compared.
-  const missHelper = blockBetween(client, "Trusted.weaponMissEvictions = function", "-- Every export registered here");
+  const missHelper = blockBetween(client, "Trusted.weaponMissEvictions = function", "Trusted.ExportRegistrations = {}");
   assert.match(missHelper, /local misses = \(missStreak\[normalized\] or 0\) \+ 1\s*\n\s*missStreak\[normalized\] = misses\s*\n\s*if misses >= limit then/);
   // The threshold is a relationship to the scan cadence, not a free number: it has to
   // outlast the ordinary transients that make an owned weapon read as absent (asset streaming, a
@@ -1356,7 +1356,7 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
   const judging = blockBetween(
     client,
     "elseif enabled('AntiWeaponSpawner') and not transitionSettling then",
-    "-- A baseline/grant covers one continuous ownership period",
+    "local missStreak = state.weaponMissStreak",
   );
   assert.match(
     judging,
@@ -1544,7 +1544,7 @@ console.log("Legacy detection Alt->Neu coverage matrix: PASS");
     "vehicle sanitize is sent after the admission gate and before the kick-only drop");
   assert.equal(server.split("'vehicle_sanitize'").length - 1, 1, "exactly one server sender of vehicle_sanitize");
   assert.equal(server.split("sanitizeDetectedVehicle").length - 1, 2, "sanitize is only reached from reportAndBanPlayer");
-  const block = client.slice(client.indexOf("local S = { pending = false, vehicles = {}"), client.indexOf("-- Auto Clientloader transfer (Beta)."));
+  const block = client.slice(client.indexOf("local S = { pending = false, vehicles = {}"), client.indexOf("do\n    local CL = {"));
   const handler = block.slice(block.indexOf("secureControlHandlers.vehicle_sanitize"), block.indexOf("function S.flag"));
   assert.doesNotMatch(handler, /privatePinnedNative|S\.read|S\.apply/, "the control handler never touches natives");
   for (const name of ["SetVehicleCheatPowerIncrease", "SetVehicleEngineTorqueMultiplier", "SetVehicleEnginePowerMultiplier",

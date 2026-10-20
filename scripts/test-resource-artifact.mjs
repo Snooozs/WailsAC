@@ -29,7 +29,7 @@ const buildScript = read("scripts/build-resource.mjs");
 const updateBlock = blockBetween(
   server,
   "local UPDATE_REQUIRED_FILES = {",
-  "-- Native/environment shape checks",
+  "local function checkMetatables()",
 );
 const integrityBlock = blockBetween(
   server,

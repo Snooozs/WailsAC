@@ -462,7 +462,7 @@ function blockBetween(source, start, end) {
   const lane = blockBetween(
     server,
     "if sampleMovement and activeFor(src, 'WeaponBlacklist', now) then",
-    'Client/server ped cross-check',
+    "if activeFor(src, 'AntiPedModelChange') then",
   );
   assert.match(lane, /policyHashContains\('BlackListedWeapons', held\)/);
   // Replication can briefly report a weapon the player no longer holds, so one sample is not a

@@ -4,7 +4,7 @@ import { lua, lauxlib, lualib, to_luastring } from "fengari";
 
 const client = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8");
 const start = client.indexOf("Trusted.PROFILER_SCOPES_BUILD = false");
-const end = client.indexOf("-- Detection code must never obtain a native", start);
+const end = client.indexOf("local privatePinnedNative = function(name) LPH_ATTRIBUTES(PRESET(FAST))", start);
 assert(start >= 0 && end > start, "profiler helpers must be extracted from the shipped client");
 const helpers = client.slice(start, end);
 

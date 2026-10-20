@@ -38,7 +38,7 @@ assert.match(
   /native_invariant:\s*Object\.freeze\(\{ maxBytes: 16 \* 1024, burst: 12 \}\)/,
   "native-invariant telemetry must be admitted by the encrypted ingress kind allowlist",
 );
-assert.doesNotMatch(client.match(/-- Native invariant engine[\s\S]*?-- Legacy gameplay detection suite/)?.[0] ?? "", /BanPlayer|reportTamper/);
+assert.doesNotMatch(client.match(/Trusted\.pcall\(function\(\)\n    local catalog = \{\}[\s\S]*?;\(function\(\)\n    local suite = \{/)?.[0] ?? "", /BanPlayer|reportTamper/);
 assert.match(client, /entityGeneration = entityGeneration/);
 assert.match(client, /connectionGeneration = connectionGeneration/);
 assert.match(client, /policyRevision = detectionConfigRevision/);
@@ -53,7 +53,7 @@ assert.match(client, /waitForGameplayDetection\(\s*'nativeInvariant',\s*trustedS
   const poll = /waitForGameplayDetection\(\s*'nativeInvariant',[\s\S]{0,120}?Trusted\.math\.random\((\d+), (\d+)\)/.exec(client);
   assert.ok(poll, "nativeInvariant's poll must stay greppable");
   const slowest = Number(poll[2]);
-  const catalog = client.match(/-- Native invariant engine[\s\S]*?-- Legacy gameplay detection suite/)?.[0] ?? "";
+  const catalog = client.match(/Trusted\.pcall\(function\(\)\n    local catalog = \{\}[\s\S]*?;\(function\(\)\n    local suite = \{/)?.[0] ?? "";
   const rules = [...catalog.matchAll(/confirmations = (\d+), windowMs = (\d+)/g)];
   assert.ok(rules.length >= 10, "the invariant rule catalog must stay greppable");
   for (const [, confirmations, windowMs] of rules) {
@@ -67,7 +67,7 @@ assert.match(client, /catalogNative\('IsPedArmed', '\(ped,7\)', 'boolean'/);
 assert.match(client, /catalogNative\('GetSelectedPedWeapon', '\(ped\)', 'hash'/);
 assert.match(client, /armed = pinned\('IsPedArmed', ctx\.ped, 7\) == true/);
 assert.match(client, /selectedWeaponPresent = finiteNumber\(selectedWeapon\) and selectedWeapon ~= 0/);
-const invariantBlock = client.match(/-- Native invariant engine[\s\S]*?-- Legacy gameplay detection suite/)?.[0] ?? "";
+const invariantBlock = client.match(/Trusted\.pcall\(function\(\)\n    local catalog = \{\}[\s\S]*?;\(function\(\)\n    local suite = \{/)?.[0] ?? "";
 assert.doesNotMatch(invariantBlock, /RemoveAllPedWeapons|SetEntityCoords/);
 // The window is derived from this worker's own 850-1150ms poll, not written out here: three
 // hits need two intervals, so a window near that figure resets just short of the threshold
@@ -85,7 +85,9 @@ assert.match(client, /legacyNcStrike\('fall-config-bypass', 3, LEGACY_NC_CONFIRM
   );
 }
 assert.match(server, /nativeinvariant = \{ burst = 12, window = 60000 \}/);
-assert.match(server, /Native-invariant findings are client telemetry, not ban proof/);
+const invariantHandler = server.slice(server.indexOf("secureMessageHandlers.native_invariant = function(src, body)"), server.indexOf("\nend\n", server.indexOf("secureMessageHandlers.native_invariant = function(src, body)")));
+assert.ok(invariantHandler.length > 100, "the native_invariant handler must stay greppable");
+assert.doesNotMatch(invariantHandler, /reportAndBanPlayer|BanPlayer|DropPlayer/, "native-invariant findings are telemetry, not ban proof");
 assert.match(server, /serverPed=%s owner=%s bucket=%s/);
 
 function evaluate(rule, values, history) {

@@ -40,7 +40,7 @@ assert.match(devModeConfirmedBlock, /return DEV == true and Wails\.RuntimeSettin
 const tamperBlock = between(
   serverLua,
   "local function reportServerTamper(reason)",
-  "\n    -- Retries a few times before giving up.",
+  "\n    local reported = false",
 );
 assert.match(tamperBlock, /if WailsSessionSecurityPrivate\.devModeConfirmed\(\) then/);
 assert.match(tamperBlock, /logDev\('server tamper suppressed by DevMode/);
@@ -53,7 +53,7 @@ assert.ok(tamperBlock.indexOf("return", suppressAt) < tamperBlock.indexOf("lockP
 const scanBlock = between(
   serverLua,
   "local DEBUG_TOOL_SCAN_TIMEOUT_MS = ",
-  "\n    -- Log-only until confirmed clean against a real box",
+  "\n    if not runExperimentalChecks() then return end",
 );
 // The scan goes through the requestId/event pattern (AGENTS.md "JS-Export-Ergebnisse laufen über
 // Events"), never a synchronous export return.

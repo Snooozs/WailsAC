@@ -49,13 +49,13 @@ const description = configurationPage.match(/key === "AntiESP"\) \{\s*\n\s*retur
 assert.doesNotMatch(description, /origin|0,0,0|coordinate|occlu|native|teleport|position/i, "the description must not explain the mechanism");
 
 // ---- Client: pinned natives, literal exec call outside pcall, view-only block ----
-const startMarker = "-- Anti ESP (Beta, RuntimeLicenseSettings.AntiESP";
-const endMarker = "-- Victim restore:";
+const startMarker = "do\n    local E = {";
+const endMarker = "do\n    local V = { pendingHealth = nil }";
 const start = client.indexOf(startMarker);
 const end = client.indexOf(endMarker, start);
 assert.ok(start > 0 && end > start, "Anti ESP block not found");
 const segment = client.slice(start, end);
-const block = segment.slice(segment.indexOf("\ndo\n") + 1);
+const block = segment;
 
 const protectedList = client.slice(
   client.indexOf("local PROTECTED_DYNAMIC_FUNCTION_NAMES = {"),

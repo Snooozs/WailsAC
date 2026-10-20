@@ -34,7 +34,7 @@ function fenceLayer(start) {
 
 const cycleBlock = between(
   "local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIBUTES(PRESET(FAST))",
-  "-- No internal detection code needs the compatibility-facing Wait function any longer",
+  "updatePublicNativeEntry('Wait', Trusted.PublicSurface.deny)",
 );
 const legacyFence = fenceLayer("    privateInternalApis.LegacyDetectionAuthorityFence = (function(guard)");
 const lateFence = fenceLayer(
@@ -45,7 +45,7 @@ const noClipFence = fenceLayer(
 );
 const eventFence = between(
   "        local authorityFence = Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence')\n        if authorityFence ~= nil then",
-  "        -- Cfx runs event/NUI callbacks in scheduler-owned coroutines",
+  "        local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil\n        local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil\n        if runningThread then Trusted.WailsCoroutines[runningThread] = true end\n        local results = Trusted.table.pack(Trusted.pcall(trustedCallback, ...))",
 );
 
 // Structural guarantees the behaviour below depends on.

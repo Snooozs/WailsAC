@@ -692,10 +692,6 @@ const mutations = [
     /repeated report/],
   // Unbounded queueing would swallow the report of a player producing dozens of weapons.
   [`        if pending.count >= P.weaponArbitration.maxPending then
-            -- Overflow is judged now instead of queued (see maxPending's own comment): a player
-            -- already producing more distinct weapons than one legitimate loadout does isn't worth
-            -- waiting on. No liveness gate here anymore either (2026-09-22, owner-authorized) - see
-            -- decideWeaponSuspicion for the reasoning and the accepted false-positive trade-off.
             return false
         end
 `, "", /overflow|queue fills to its bound/],

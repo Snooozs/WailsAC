@@ -179,7 +179,7 @@ assert.match(
 const heightFreezeCorroboration = extract(
   server,
   "if detectionType == 'NoClip' and type(reason) == 'string'",
-  "\n    end\n\n    -- Vehicle mirror of the frozen-height corroboration above",
+  "\n    end\n\n    if detectionType == 'NoClip' and type(reason) == 'string'\n        and reason:find('Occupied vehicle frozen height-above-ground', 1, true)",
   "frozen-height corroboration branch",
 );
 assert.match(
@@ -276,8 +276,8 @@ assert.match(
 );
 const vehicleHeightFreezeCorroboration = extract(
   server,
-  "-- Vehicle mirror of the frozen-height corroboration above",
-  "\n    end\n\n    -- AntiCheatTamper returned",
+  "if detectionType == 'NoClip' and type(reason) == 'string'\n        and reason:find('Occupied vehicle frozen height-above-ground', 1, true)",
+  "\n    end\n\n    reportAndBanPlayer(\n        src,\n        detectionType,\n        reason,",
   "vehicle frozen-height corroboration branch",
 );
 assert.match(

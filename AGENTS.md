@@ -155,7 +155,7 @@ Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventio
 
 ## Coding-Konventionen (aus dem Altprojekt übernommen, weiterhin gültig)
 
-- Minimale Kommentare – Code soll durch Naming selbsterklärend sein
+- Minimale Kommentare – Code soll durch Naming selbsterklärend sein. Seit 2026-10-20 (Owner): keine Kommentare, außer kurzen dort, wo eine Änderung ohne Hinweis gefährlich wäre (Reihenfolge, 200-Locals-Grenze, `VM(NONE)`/`PRESET(FAST)`); die Begründung gehört in den Commit-Body und hierher, Tests pinnen Code, nie Kommentartext
 - `pcall()`/`xpcall()` um alles, was extern/unsicher sein könnte
 - `table.concat(parts)` statt wiederholter String-Konkatenation in Lua (O(n²)-Falle)
 - Namespacing: `Wails.*` global, `_*` für private Funktionen, `CAPS_CASE` für Konstanten,

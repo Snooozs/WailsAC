@@ -1,93 +1,23 @@
--- =============================================================================
--- Wails Anticheat — CLIENT (fused)
--- The order in this file is intentional: invoker → main → webrtc → native-watch. The invoker
--- block MUST run first so it snapshots the natives before anything else in this resource's
--- Lua environment can reassign a global variable.
--- Previously: stuff/client/{invoker,main,webrtc}.lua. [4/4] (native-watch) was added later.
--- =============================================================================
-
--- `_ENV` is a lexical upvalue, not an ordinary `_G` table member. Capture this fused chunk's
--- actual environment before any other Wails code runs. The dedicated guard below uses only
--- localized FiveM/Lua references, so it can restore this upvalue and report the tamper even after
--- hostile code changed THIS chunk's `_ENV` to nil or to a fake table.
---
--- A separately compiled executor chunk has its own `_ENV` upvalue. Its own `_ENV = nil` does not
--- modify Wails and is intentionally not treated as a Wails compromise; targeting a Wails closure's
--- `_ENV` upvalue is the state this guard protects.
 -- BEGIN LPH DEV SHIM (unobfuscated runs only; the build strips these lines from the Luraph upload)
--- Luraph v15 consumes LPH_ATTRIBUTES(...) at compile time and reserves these names. Unobfuscated, each
--- attribute call is an ordinary call to a no-op. (Globals, not locals: this file is at the 200-local limit.)
+-- globals, not locals (200 local limit). NONE and FAST need a value or the deny gate recurses
 if not LPH_OBFUSCATED then
     LPH_ATTRIBUTES = function() end
     VM = function() end
     PRESET = function() end
     ERROR_HANDLING = function() end
-    -- Attribute arguments must be defined: reading an undefined global after the bootstrap trips the
-    -- public deny gate, and `deny` itself carries an attribute call, so it would recurse without end.
     NONE = false
     FAST = false
 end
 -- END LPH DEV SHIM
 LPH_ATTRIBUTES(ERROR_HANDLING(false))
+-- grab _ENV before anything else runs
 local trustedChunkEnvironment = _ENV
 
 
 
--- ----------------------------------------------------------------------------
--- [1/3] Native invoker — MUST run first.
---
--- Snapshots every enumerable global FUNCTION *and* every global TABLE (Lua's own string/table/
--- math/os/debug libraries, FiveM/CitizenFX framework tables like Citizen/json, etc.) available at
--- this exact moment into Wails.Native. Required metatable-resolved game natives are captured by
--- explicit name immediately afterwards. The resulting snapshot is frozen: a captured function can't be
--- overwritten, an already-captured table's own members can't be overwritten either (one level
--- deep — matches how these libraries are actually shaped, e.g. string.format), and the
--- Wails.Native slot itself can't be replaced wholesale. Framework/stdlib consumers call through
--- Wails.Native; the curated game-native surface is additionally pinned into raw global slots so
--- existing bare calls resolve to the same captured references and can be restored by the watchdog.
---
--- Capturing tables by *reference* alone (without also freezing their contents) would not be
--- enough: `_G.string = nil` doesn't touch the table object our cache still points to, so a
--- bare reference survives that — but `string.format = function() return "" end` mutates the
--- SAME table object we hold a reference to, so a bare reference alone does NOT survive that.
--- Freezing each captured table's members closes that gap too — but ONLY for a hand-picked
--- allowlist of known-static standard-library tables (string/table/math/os/io/debug/json/utf8/
--- coroutine/package). FiveM has special *dynamic* proxy globals (Entity, Player, GlobalState,
--- LocalPlayer) implemented via metatables for live, on-access state lookups, not static data —
--- deep-freezing one of those would silently replace live behavior with a dead snapshot of
--- whatever pairs() happened to enumerate at this exact tick. Anything not on the allowlist gets
--- a bare reference only (still enough to survive `SomeTable = nil`, just not in-place member
--- mutation of that specific table).
---
--- KNOWN LIMIT — method-call syntax bypasses the string freeze: Lua's `(...):format(...)` and
--- `("x"):upper()` colon-call sugar resolves through the *live* string metatable
--- (`getmetatable("").__index`), NOT through our frozen Wails.Native.string proxy. The frozen
--- `string` entry therefore only protects EXPLICIT `Wails.Native.string.format(...)` calls; any
--- `:format`/`:gsub`/etc. colon-call in the codebase still routes through the real `string` table.
--- The watchdog now restores and latches such member mutations, but an explicit
--- Wails.Native.string.<fn>(s, ...) call remains the immediate, no-race path for security logic.
---
--- WHAT THIS PROTECTS AGAINST: something else running in THIS resource's own Lua environment
--- reassigning a bare global, nil-ing out a whole library table, or mutating a library table's
--- members in place — as long as it happens *after* this block's first tick, and as long as our
--- own code actually calls through Wails.Native instead of the bare global. Every blocked
--- overwrite is ALSO reported to the server as a tamper signal (reportTamper below).
---
--- WHAT THIS DOES NOT PROTECT AGAINST:
--- 1. An external, DLL-injected mod menu hooking the actual native dispatch below the Lua VM.
---    The real mitigation is server-authoritative cross-checking — see the server file's
---    live-state section (readPlayerState via OneSync).
--- 2. Tampering that happens *before* this block's first tick. The guard immediately below
---    reports that to the server so the untrusted session stays isolated and is disconnected.
---    Bootstrap metadata/capability checks are deliberately not permanent-ban evidence: the client
---    cannot distinguish an injector from a Cfx/Luraph runtime contract change at this point.
--- ----------------------------------------------------------------------------
-
+-- 200 local limit: new top level stuff goes in a table or a do block, not a new local
+-- native invoker. has to run first, before anything can reassign a global
 do
-    -- Do not use an unchecked live `type` lookup to validate `type` itself. The reviewed executor
-    -- payloads replace type/pcall/rawget with nil or no-op functions; the old loop called the
-    -- compromised value first and could die with a plain Lua error before emitting the dedicated
-    -- bootstrap-tamper event.
     local bootstrapGlobal = _G
     local bootstrapType = type
     local bootstrapPcall = pcall
@@ -110,9 +40,6 @@ do
     local bootstrapDebugSetHook = debug and debug.sethook
 
     local function signalBootstrapCompromise(name)
-        -- Calling a non-nil but non-callable replacement will intentionally stop this chunk. When
-        -- the genuine bridge still exists, the event is emitted synchronously before the chunk
-        -- returns and the server rejects the untrusted session without creating a durable ban.
         if bootstrapTriggerServerEvent ~= nil then
             bootstrapTriggerServerEvent('wails:bootstrapCompromised', name)
             return
@@ -139,9 +66,6 @@ do
         return
     end
 
-    -- Category checks alone accept the common `local e=function() end; type=e; pcall=e` payload.
-    -- Probe the small subset of standard semantics this bootstrap actually relies on before taking
-    -- any snapshot. This remains deliberately side-effect free outside a disposable local table.
     local primitiveProbeOk, primitiveProbePassed = bootstrapPcall(function()
         if bootstrapType(nil) ~= 'nil'
             or bootstrapType({}) ~= 'table'
@@ -217,7 +141,6 @@ do
     for i = 1, #requiredPrimitives do
         local name = requiredPrimitives[i]
         if bootstrapType(bootstrapRawget(bootstrapGlobal, name)) ~= 'function' then
-            -- If TriggerServerEvent itself is the broken primitive we can't report it; fail loud.
             signalBootstrapCompromise(name)
             return
         end
@@ -233,17 +156,6 @@ do
         end
     end
 
-    -- A table can survive while the one member Wails needs has already been replaced with a no-op
-    -- (`debug.getinfo = function() end`, `json.decode = function() end`, ...). Validate the small,
-    -- security-critical table surface now, before it is captured as the trusted baseline.
-    -- Returns nil on success, or a short tag naming the exact failed condition on failure - the
-    -- original all-or-nothing boolean collapsed every one of these into the single reason
-    -- "library-semantics", which made a real Luraph-build false-positive (2026-07-25, string.dump
-    -- turned out to still be one guess among several possible causes, see below) undiagnosable from
-    -- the incident record alone. The tag flows through signalBootstrapCompromise to the existing
-    -- wails:bootstrapCompromised rejection path, where it is bounded for diagnostics but can never
-    -- create a durable ban. This adds no new exposure; it only makes the already-sent rejection
-    -- reason actionable.
     local libraryProbeOk, libraryProbeFailure = bootstrapPcall(function()
         if string.sub('Wails', 1, 1) ~= 'W' then return 'string.sub' end
         if string.byte('A') ~= 65 then return 'string.byte' end
@@ -284,27 +196,7 @@ do
         table.sort(sortable)
         if sortable[1] ~= 1 or sortable[2] ~= 2 then return 'table.sort' end
 
-        -- Root cause of the real-build false-ban, confirmed 2026-07-25 via the per-condition tag
-        -- above (reason came back exactly "library-semantics:debug.getupvalue"): Luraph virtualizes
-        -- every closure in this block by default. A virtualized debugProbe is, at the real Lua VM
-        -- level, Luraph's own generic interpreter-dispatch closure - its real upvalues are Luraph's
-        -- bytecode/constant tables, not this file's local `captured`. debug.getupvalue was therefore
-        -- correctly reporting the truth about a virtualized closure; the check just wasn't testing
-        -- what it thought it was testing. The VM(NONE) attribute keeps this one closure's real compiled
-        -- form literal even under Luraph (same technique already used for chunkEnvironmentGuard
-        -- further below, for the identical reason: debug-introspection semantics need a genuine,
-        -- unvirtualized closure to mean anything). This is not a weaker check - debugProbe is
-        -- disposable/local-only and never does anything security-relevant itself, so exempting it
-        -- from virtualization costs nothing while making the introspection primitives it tests
-        -- (debug.getupvalue/debug.getinfo) mean what they're supposed to mean again.
-        -- The probe and the value it captures MUST live in the same non-virtualized scope. When
-        -- `captured` was a local of this (virtualized) enclosing function, the non-virtualized
-        -- probe captured it across the VM boundary, Luraph marshalled it, and the identity no
-        -- longer matched - rejecting every joiner with exactly the "debug.getupvalue" fault this
-        -- check is supposed to raise only for a genuine runtime defect. Attributes are inherited,
-        -- so the inner closure needs no marker of its own.
-        -- Cells are located by VALUE, never by index: Luraph strips upvalue names, and on an
-        -- unobfuscated build the VM(NONE) call is a real global read that adds an _ENV cell.
+        -- VM(NONE): inspects its own closure, virtualizing it gives false tamper bans
         local debugProbeOk, debugProbeFault = (function() LPH_ATTRIBUTES(VM(NONE))
             local captured = {}
             local debugProbe = function() return captured end
@@ -329,35 +221,6 @@ do
             return debugProbeFault
         end
 
-        -- `string.dump` is an independent provenance primitive: it produces a binary chunk for a
-        -- normal Lua closure, but refuses every real C/runtime closure. Check that behavior on a
-        -- known local closure now so the provenance pass below does not blindly trust a hostile
-        -- replacement of string.dump either.
-        --
-        -- Luraph disables string.dump's FUNCTIONAL behavior in a real obfuscated build - preventing
-        -- bytecode extraction of its own protected chunk is the whole point of the tool - so requiring
-        -- a successful dump unconditionally false-positived every join on a real Luraph build
-        -- (bootstrap-compromise ban, reason "library-semantics", first confirmed 2026-07-25). A first
-        -- fix (accept dump failing as long as debug.getinfo still reports string.dump's own identity
-        -- as a genuine C function) did NOT resolve it on a second real-build test - meaning the actual
-        -- failure is either this dump-identity check ALSO failing under this Luraph build (e.g. if it
-        -- nils string.dump out entirely instead of leaving a C function that merely errors on call,
-        -- debug.getinfo(nil, 'S') fails too), or a different condition in this same probe entirely.
-        -- Rather than guess a third time, this whole function now reports exactly which condition
-        -- failed instead of collapsing everything into one opaque "library-semantics" tag - see the
-        -- comment on libraryProbeOk above.
-        --
-        -- That is NOT a reason to skip this check under LPH_OBFUSCATED: that global is unconditionally
-        -- true in every real deployment, so trusting it blindly would remove this entire layer for
-        -- 100% of production traffic - exactly where it matters most, and exactly the "just disable
-        -- the check" shortcut that reopens the hole this file exists to close.
-        -- Same VM(NONE) reasoning as debugProbe above, applied preemptively: string.dump
-        -- extracts a closure's actual compiled bytecode, so if THIS closure were left virtualized,
-        -- a successful dump would capture Luraph's interpreter dispatch bytecode instead of a
-        -- normal compiled closure - an unrelated, second way for this self-test to misfire under a
-        -- real Luraph build that hasn't been observed yet (the getupvalue failure above returned
-        -- before ever reaching this code), but there is no reason to wait for a third failed report
-        -- to apply a fix that is already known-correct.
         local dumpOk, dumped = bootstrapPcall(string.dump, function() LPH_ATTRIBUTES(VM(NONE)) return true end, true)
         if dumpOk == true then
             if bootstrapType(dumped) == 'string' and string.byte(dumped, 1) == 27 then return nil end
@@ -380,19 +243,6 @@ do
         return
     end
 
-    -- A pre-bootstrap executor can replace a core primitive with a Lua closure that faithfully
-    -- forwards ordinary calls and only filters Wails later (for example a debug wrapper).
-    -- Category and behavior probes alone cannot distinguish that closure from the original. For
-    -- the standard-library primitives and Cfx scheduler bindings below, however, the origin is
-    -- deterministic: they must be non-dumpable C/runtime closures and debug.getinfo must describe
-    -- them as C code. This is deliberately limited to stable runtime primitives, not FiveM game
-    -- natives: Cfx can implement public bridges differently across artifacts, so asserting a C
-    -- source for those would create a false-ban risk without adding a real trust boundary.
-    --
-    -- This is an admission check, not the only defense. A hostile native/engine hook could forge
-    -- both introspection primitives before this chunk starts; pure Lua cannot prove authenticity
-    -- against that threat. The later protected-native stack/file validation and server-authoritative
-    -- state checks remain the independent layers for it.
     local function isTrustedRuntimePrimitive(fn)
         if bootstrapType(fn) ~= 'function' then return false end
 
@@ -461,36 +311,9 @@ do
         end
     end
 
-    -- Keep artifact-specific native dispatch helpers out of this admission set. The previous
-    -- aggregate rollout mixed those helpers with ordinary Lua/Cfx runtime primitives and therefore
-    -- could not identify the one incompatible slot after a clean live join failed. The entries now
-    -- admitted above are deliberately narrower and individually named: Lua's opened base/table/
-    -- math/coroutine libraries, Cfx's rapidjson library, and CreateThread/Wait, which current Cfx
-    -- registers directly in g_citizenLib as Lua C functions. These higher-order/identity primitives
-    -- receive private Wails closures or gate every protected native, so accepting a behaviorally
-    -- correct preboot Lua forwarder would expose the entire session. InvokeNative/GetNative/
-    -- LoadNative remain outside this generic C-closure contract and retain their specialized fences.
-
-    -- Cfx intentionally opens a restricted debug library (`lua_fx_opendebug`), not Lua's full
-    -- stock debug library. Current stock clients expose getinfo/getmetatable/getupvalue/
-    -- setmetatable/traceback, but not setupvalue/gethook/sethook. Absence of those three members is
-    -- therefore the expected clean-client capability shape, not evidence of preboot tampering.
-    --
-    -- A runtime that exposes BOTH hook primitives gets the stronger hook fence below. A partial or
-    -- malformed pair is still rejected fail-closed because it cannot be checked safely, but the
-    -- server treats every bootstrap rejection as reconnect-only rather than a permanent ban.
-    --
-    -- A hook installed on this resource's main bootstrap coroutine runs before any of the
-    -- long-lived watchdog threads exist. It can observe each subsequently-created private closure,
-    -- recover its upvalues and selectively rewrite event/report state before the per-thread
-    -- clearCurrentDebugHook() calls ever get a turn. Checking only inside those child threads was
-    -- therefore too late. Clear the genuine current-thread hook first, verify the clear, report the
-    -- preboot compromise synchronously, and abort this chunk so no private session/key material is
-    -- initialized under an already-observed execution context.
     local bootstrapGetHookType = bootstrapType(bootstrapDebugGetHook)
     local bootstrapSetHookType = bootstrapType(bootstrapDebugSetHook)
     if bootstrapGetHookType == 'nil' and bootstrapSetHookType == 'nil' then
-        -- Expected stock-Cfx capability shape.
     elseif bootstrapGetHookType ~= 'function' or bootstrapSetHookType ~= 'function' then
         signalBootstrapCompromise('bootstrap-debug-hook-api')
         return
@@ -512,13 +335,6 @@ do
         end
     end
 
-    -- Most GTA named natives are resolved through `_G`'s lazy __index loader. Trusting whatever
-    -- preboot code placed there made every protectedDynamicFunctions baseline attacker-selected,
-    -- including the raw event/NUI bridges used later. This closure is genuine Lua (so it cannot use
-    -- the non-dumpable-C primitive rule), but Cfx's loader has a stable runtime-owned source and
-    -- closes directly over the already-proven rawget/rawset/type/load/Citizen.LoadNative roots.
-    -- Validate those identities before resolving a single named native, then carry this exact
-    -- admitted closure forward instead of re-reading the mutable metatable slot.
     local nativeLoaderReady = false
     local globalMetatableOk, globalMetatable = bootstrapPcall(debug.getmetatable, bootstrapGlobal)
     local lazyNativeIndex = globalMetatableOk
@@ -572,28 +388,14 @@ do
     end
 end
 
--- Keep the actual global table itself in a local upvalue. Replacing the public `_G` slot later
--- must not hide a TriggerServerEvent overwrite from the watchdog below.
 local globalEnvironment = _G
 local bootstrapNext = next
--- VERSION is normally absent, but reviewed injectors use it as a durable alias back to the real
--- global table before destroying the remaining slots. Preserve its boot value (including nil) so
--- creating or replacing that alias is observable even though it was not enumerable in the snapshot.
 local trustedVersionGlobal = rawget(globalEnvironment, 'VERSION')
 
--- Never inherit an attacker-precreated Wails table. A protected hostile metatable on an existing
--- table makes ordinary setmetatable() fail before any watchdog can start; a hostile __newindex can
--- also swallow every API slot installed below. This resource owns the name, but no other client
--- chunk needs the implementation object: all user detections intentionally live in this fused
--- chunk and therefore resolve the lexical local below. Keep `_G.Wails` empty so injected sibling
--- code cannot rawset a private API/native proxy for one scheduler slice and win a TOCTOU race.
 local preexistingWailsValue = rawget(globalEnvironment, 'Wails')
 local Wails = {}
 rawset(globalEnvironment, 'Wails', nil)
 
--- Forward declaration so freezeTable's __newindex (created before the snapshot runs) can close
--- over the tamper reporter that is only wired up *after* the snapshot captured a trusted
--- TriggerServerEvent reference.
 local reportTamper
 local frozenTableBackings = {}
 local frozenTableBaselines = {}
@@ -601,21 +403,13 @@ local frozenTableProxies = {}
 local frozenTableMetatables = {}
 local frozenTableMetatableFields = {}
 
--- Lua's pairs() protocol returns iterator, state, initial-key. Returning a private backing table as
--- the state hands that table straight to the caller (`local _, backing = pairs(proxy)`). Always
--- enumerate a disposable copy instead: callers may mutate the returned state, but never the
--- security-critical source.
 local function readonlyPairs(source)
     local copy = {}
     for key, value in bootstrapNext, source do copy[key] = value end
     return bootstrapNext, copy, nil
 end
 
--- These host-level primitives are kept for Wails' private implementation but are deliberately not
--- published through the convenience Wails.Native view. Exposing them there would give injected Lua
--- a second route around the guarded public event/NUI APIs after those globals had been wrapped.
 local PRIVATE_NATIVE_KEYS = {
-    -- Trust-boundary APIs: Wails uses private capability-wrapped locals instead.
     TriggerServerEvent = true,
     TriggerLatentServerEvent = true,
     TriggerEvent = true,
@@ -633,8 +427,6 @@ local PRIVATE_NATIVE_KEYS = {
     TriggerLatentServerEventInternal = true,
     RegisterResourceAsEventHandler = true,
 
-    -- Raw runtime/introspection/loader surfaces are useful internally, but publishing them through
-    -- Wails.Native gives injected Lua a cleaner post-boot foothold than the guarded globals do.
     Citizen = true,
     debug = true,
     io = true,
@@ -659,9 +451,6 @@ local PRIVATE_NATIVE_KEYS = {
     DeleteFunctionReference = true,
     CreateThreadOld = true,
 
-    -- Destructive/control natives are needed only by Wails' private call-gate (if at all),
-    -- never by user-authored detections through the public Wails.Native proxy. Keeping these
-    -- out of the proxy closes a same-environment executor's direct write/delete foothold.
     QuitGame = true,
     ToggleUsePickupsForPlayer = true,
     DisableVehicleWeapon = true,
@@ -676,9 +465,6 @@ local PRIVATE_NATIVE_KEYS = {
     ClearPedLastWeaponDamage = true,
     ClearEntityLastWeaponDamage = true,
 
-    -- Resource KVP is used only by Wails' private device-identifier bootstrap. Publishing either
-    -- the reader or any writer/delete/enumerator lets same-context code rotate or harvest that
-    -- identifier without touching a watched slot.
     GetResourceKvpString = true,
     GetResourceKvpInt = true,
     GetResourceKvpFloat = true,
@@ -693,19 +479,6 @@ local PRIVATE_NATIVE_KEYS = {
     FindKvp = true,
     EndFindKvp = true,
 }
-
--- Cfx's MsgPack function-reference extension performs these two lookups through this resource's
--- live `_G` whenever it decodes a callback and later releases it during garbage collection. They
--- are named native stubs, so pairs(_G) does not see them until the first lookup. Sealing the lazy
--- loader before resolving them made DuplicateFunctionReference nil during ordinary event decoding;
--- denying them after resolution would likewise corrupt Cfx's reference counts.
---
--- Keep the exact admitted Cfx identities live and watchdog-protected, but exclude both helpers from
--- the public Wails.Native proxy above. A forwarding wrapper would be weaker because its original
--- function becomes an extractable upvalue; these narrow ref-count operations expose no Wails token
--- or transport capability themselves. The sealing loop uses an explicit two-name comparison
--- instead of another top-level table because this fused Lua chunk is already at Lua's 200-local
--- compilation ceiling.
 
 local function readonlyPublicNativePairs(source)
     local copy = {}
@@ -754,19 +527,12 @@ for name, value in pairs(_G) do
         if kind == 'function' then
             nativeSnapshot[name] = value
         elseif kind == 'table' then
-            -- The frozen entry is a NEW proxy table. Keep the real global identity separately:
-            -- comparing _G.json against nativeSnapshot.json would compare the legitimate original
-            -- table with our own proxy and therefore false-positive on every client after 1 second.
             originalTableIdentities[name] = value
             nativeSnapshot[name] = DEEP_FREEZE_TABLES[name] and freezeTable(name, value) or value
         end
     end
 end
 
--- FiveM resolves GTA natives lazily through the environment's __index, so pairs(_G) never sees
--- most of them. Resolve and pin only the security/telemetry surface Wails actually needs plus the
--- concrete shadow targets from the reviewed executor payloads. A name is protected only when this
--- real client build resolved it to a function at boot; unavailable/renamed natives are skipped.
 local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetGameTimer', 'GetFrameTime', 'GetCurrentResourceName', 'PlayerPedId', 'PlayerId', 'GetPlayerPed', 'QuitGame',
     'TriggerEventInternal', 'TriggerServerEventInternal', 'TriggerLatentServerEventInternal',
@@ -802,7 +568,6 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'GetEntitySpeed', 'GetAmmoInPedWeapon', 'IsPedInAnyVehicle', 'GetEntityHealth', 'GetPedArmour',
     'GetEntityMatrix', 'GetFinalRenderedCamCoord', 'GetFollowPedCamViewMode',
     'GetEntityCollisionDisabled',
-    -- Heading / no-ground NoClip checks (inside the noClipV1V15 worker).
     'GetEntityHeading', 'StartShapeTestRay', 'HasCollisionLoadedAroundEntity',
     'GetRenderingCam', 'IsCinematicCamRendering', 'IsCinematicIdleCamRendering',
     'IsPlayerSwitchInProgress', 'IsCutscenePlaying', 'IsPlayerCamControlDisabled', 'IsPauseMenuActive',
@@ -864,28 +629,17 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'SetResourceKvp', 'SetResourceKvpNoSync', 'SetResourceKvpInt', 'SetResourceKvpIntNoSync',
     'SetResourceKvpFloat', 'SetResourceKvpFloatNoSync', 'DeleteResourceKvp',
     'StartFindKvp', 'FindKvp', 'EndFindKvp',
-    -- Ban-hologram rendering (cosmetic only, see the secureControlHandlers.ban_hologram block).
     'CreateRuntimeTxd', 'CreateRuntimeTextureFromImage', 'DrawSprite', 'World3dToScreen2d',
     'SetTextScale', 'SetTextFont', 'SetTextProportional', 'SetTextColour', 'SetTextDropshadow',
     'SetTextEdge', 'SetTextEntry', 'SetTextCentre', 'AddTextComponentString', 'DrawText', 'DrawMarker',
     'CreatePed', 'SetEntityInvincible', 'SetBlockingOfNonTemporaryEvents', 'SetEntityCollision',
     'FreezeEntityPosition', 'TaskStartScenarioInPlace', 'SetModelAsNoLongerNeeded', 'SetEntityAlpha',
-    -- Vehicle sanitize after an enforced AntiVehicleModifications report (vehicle_sanitize block).
     'SetVehicleCheatPowerIncrease', 'SetVehicleEngineTorqueMultiplier', 'SetVehicleEnginePowerMultiplier',
     'ModifyVehicleTopSpeed', 'SetVehicleGravityAmount', 'SetVehicleMaxSpeed',
-    -- Anti ESP (Beta, the anti_esp block below the ban hologram).
     'GetActivePlayers', 'NetworkGetPlayerCoords',
 }
 local protectedDynamicFunctions = {}
 do
-    -- A preboot injector can place a fake function in a raw `_G.Name` slot while leaving Cfx's
-    -- genuine lazy-native loader untouched. Ordinary entries retain the compatibility fallback
-    -- needed by framework APIs the native loader does not own. TriggerEventInternal is different:
-    -- the private installed-runtime emitter depends on it as a trust boundary, and Cfx exposes a
-    -- generated native wrapper for it, so that exact slot is forcibly re-resolved below.
-    -- The bootstrap admission pass above validated this exact metatable slot. The fused top-level
-    -- chunk has not yielded since then, so no other Lua coroutine can replace it between admission
-    -- and this one re-read; the later global-metatable watchdog owns post-boot mutations.
     local mtOk, globalMetatable = pcall(debug.getmetatable, globalEnvironment)
     local lazyNativeIndex = mtOk and type(globalMetatable) == 'table'
         and rawget(globalMetatable, '__index')
@@ -894,11 +648,6 @@ do
         local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[i]
         local value = nil
         if name == 'TriggerEventInternal' then
-            -- The runtime-ready emitter below must never inherit a preboot selective forwarder.
-            -- Cfx's admitted lazy loader first returns an existing raw slot, so temporarily clear
-            -- this exact bridge and force it to rebuild the genuine @TriggerEventInternal.lua
-            -- wrapper from Citizen.LoadNative. The top-level chunk has not yielded; restore the
-            -- previous slot on any incompatibility, but do not admit it into the private baseline.
             local previousValue = rawget(globalEnvironment, name)
             rawset(globalEnvironment, name, nil)
             local loadOk, loadedValue = false, nil
@@ -929,16 +678,6 @@ do
 
 end
 
--- The public Wails.Native view must never point at the same table the watchdog treats as its
--- authority. A pre-captured debug.getupvalue can inspect public proxy closures even after the
--- public debug table has been blocked. It may therefore reach and mutate this disposable public
--- backing, but never nativeSnapshot/publicNativeBaseline; the watchdog repairs any divergence.
---
--- Public global/Citizen capability slots are a different trust boundary from this chunk-private
--- Wails.Native proxy. Never publish a Lua guard which closes over Trusted, a raw native, a report
--- function or a validator: a genuine debug.getupvalue saved before this chunk started could extract
--- those values without changing any watched identity. Every denied public slot shares this literal
--- zero-upvalue function instead. Private Wails.Native entries keep the real guarded wrappers.
 local publicNativeBacking = {}
 local publicNativeBaseline = {}
 local function updatePublicNativeEntry(name, value)
@@ -958,10 +697,6 @@ for name, value in bootstrapNext, nativeSnapshot do
     end
 end
 
--- Capture registration/NUI primitives and the two resource-owned KVP calls before their public
--- globals become deny-only/call-gated blockers. Host-created NUI callback coroutines are
--- deliberately NOT enrolled as Wails scheduler threads, so the identifier callback must use these
--- narrow originals instead of temporarily authorizing an entire externally-entered callback.
 local privateInternalApis = {
     RegisterNetEvent = nativeSnapshot.RegisterNetEvent,
     AddEventHandler = nativeSnapshot.AddEventHandler,
@@ -974,42 +709,8 @@ local privateInternalApis = {
     SetResourceKvp = protectedDynamicFunctions.SetResourceKvp,
 }
 
--- Trusted references captured from the snapshot, immune to later global reassignment.
---
--- trustedTriggerServerEvent is deliberately its OWN name, not a Trusted.* field below: it has its
--- own identity-coupled optimization/reassignment logic further down (the do...end block that
--- extracts the scheduler's private msgpack_pack_args via debug.getupvalue) - this is the single
--- most security-critical delivery path in the file (every encrypted frame goes through it), kept
--- deliberately separate from the generic primitive table rather than folded in with everything
--- else (2026-07-25 cleanup decision, see the plan this was scoped against).
 local trustedTriggerServerEvent = nativeSnapshot.TriggerServerEvent
 
--- ----------------------------------------------------------------------------
--- One place for every simple Lua-stdlib/Citizen primitive shortcut this file uses internally
--- (2026-07-25 cleanup, consolidating what used to be ~40 separate top-level `local trustedX = ...`
--- locals - the user's own words: "sonst ist der ganze code voller müll", after today's ad-hoc
--- additions produced literal duplicate captures of the same value in two different places). Named/
--- structured to mirror the real stdlib as closely as possible (Trusted.string.sub,
--- Trusted.debug.getinfo, Trusted.Citizen.CreateThread) - conceptually the same idea as the public
--- Wails.Native/Wails.Functions surface further down, but this table is NEVER exposed publicly and
--- stays a plain local: the entire point of a "trusted" reference is that nothing outside this exact
--- lexical scope can ever reach or replace it, which a public table by definition cannot guarantee.
---
--- Deliberately NOT included here, with reasons: trustedTriggerServerEvent (see its own comment
--- just above); every bootstrap-phase `bootstrapX`/`debugProbe` local far above (a different phase,
--- verified and used BEFORE this table or even nativeSnapshot fully exist, as an intentionally
--- independent second root of trust); and every "state cell" elsewhere in this file
--- (trustedBanPlayer/trustedTransport/trustedWailsTable/trustedIsEnabled/trustedFunctions/
--- trustedSessionState/trustedDetectionConfig/trustedSecureSend/trustedDebugReferenceBaseline/the
--- metatable-baseline variables) - those are not interchangeable utility shortcuts, each is one
--- specific, meaningfully-named state holder the watchdog compares against, and folding them in here
--- would reduce clarity, not improve it.
---
--- Anything meant to be SAFELY reachable by future user-authored detections still belongs in the
--- separate Wails.Functions section further down (see its own header comment), never here directly -
--- this table holds the raw, occasionally-dangerous primitives (debug.setupvalue, Citizen.InvokeNative)
--- that Wails.Functions deliberately does NOT expose.
--- ----------------------------------------------------------------------------
 local Trusted = {
     GetGameTimer = nativeSnapshot.GetGameTimer,
     rawget = nativeSnapshot.rawget,
@@ -1062,13 +763,6 @@ local Trusted = {
         sqrt = nativeSnapshot.math.sqrt,
     },
     maxSecureTransportFrameBytes = 192 * 1024,
-    -- Kept private before their public table members are wrapped further down. These power
-    -- integrity repair; only the curated, safety-wrapped subset in Wails.Functions is ever exposed
-    -- publicly - never these raw primitives themselves (e.g. debug.setupvalue/sethook must never be
-    -- reachable that way - see that section's own reasoning). Trusted.debug.getinfo specifically is
-    -- also used by wrapThreadFunctionForErrorBan below (needs a working getinfo before
-    -- protectDebugFunction, much further down, replaces the public debug.getinfo with a wrapper
-    -- that reports tamper on every call).
     debug = {
         getinfo = nativeSnapshot.debug and nativeSnapshot.debug.getinfo,
         getupvalue = nativeSnapshot.debug and nativeSnapshot.debug.getupvalue,
@@ -1082,22 +776,6 @@ local Trusted = {
         running = nativeSnapshot.coroutine and nativeSnapshot.coroutine.running,
         status = nativeSnapshot.coroutine and nativeSnapshot.coroutine.status,
     },
-    -- Citizen.CreateThread/InvokeNative captured HERE, before initNativeExecValidation (much
-    -- further down) ever runs - Citizen is not one of DEEP_FREEZE_TABLE_NAMES (a live, mutable
-    -- framework table, see its own reasoning elsewhere in this file), so nativeSnapshot.Citizen is
-    -- the SAME live table protectCitizenNative later replaces with public deny entries. Real
-    -- incident, 2026-07-25:
-    -- InvokeNative used to be captured much later (right before the native-cross-check thread,
-    -- after initNativeExecValidation had already run) - by then it was already the then-current
-    -- protectCitizenNative validating wrapper, not the raw native, so every
-    -- cross-check tick called INTO that validator instead of around it, and pcall-wrapping the call
-    -- made pcall itself the wrapper's visible direct caller (a synthetic [C] frame) - tripped the
-    -- validator's very first check, reported as native-exec:exec-direct-source:InvokeNative, with
-    -- no rate limit or weak-observation gate on that category - banned on the very first
-    -- cross-check tick after join. Capturing here, before any wrapping exists, sidesteps the
-    -- public surface entirely rather than needing to satisfy it. Citizen.CreateThread is reassigned
-    -- below (Trusted.Citizen.CreateThread = wrapper) once wrapThreadFunctionForErrorBan exists -
-    -- a normal table-field reassignment, no different from the old bare-local reassignment.
     Citizen = {
         CreateThread = nativeSnapshot.Citizen and nativeSnapshot.Citizen.CreateThread,
         Wait = nativeSnapshot.Citizen and nativeSnapshot.Citizen.Wait,
@@ -1114,21 +792,11 @@ local Trusted = {
     },
 }
 
--- DEBUG-PROFILERSCOPE (temporary, strip with the rest of that instrumentation). Same requirement as
--- the block below: resolve while the lazy native loader is still reachable. A later `_G.X` from
--- inside the sealed chunk returns nil for anything not pinned, which is why an earlier attempt
--- recorded a 190MB trace containing no named scope at all. Deliberately kept out of
--- PROTECTED_DYNAMIC_FUNCTION_NAMES and out of nativeSnapshot: debug-only instrumentation has no
--- business in the watched security baseline. This must sit AFTER the Trusted table exists - placing
--- it up in the native-pinning loop indexed a nil Trusted and took the whole resource down.
 for _, debugName in Trusted.ipairs({ 'ProfilerEnterScope', 'ProfilerExitScope' }) do
     local resolveOk, resolved = Trusted.pcall(function() return globalEnvironment[debugName] end)
     if resolveOk and Trusted.type(resolved) == 'function' then Trusted[debugName] = resolved end
 end
 
--- These helpers must be raw-resolved before the lazy native loader is sealed. A runtime/artifact
--- without either capability cannot safely decode or release Cfx function references, so reject the
--- session now with a bounded bootstrap diagnostic instead of crashing scheduler.lua on first use.
 if Trusted.type(protectedDynamicFunctions.DuplicateFunctionReference) ~= 'function'
     or Trusted.type(protectedDynamicFunctions.DeleteFunctionReference) ~= 'function'
 then
@@ -1140,16 +808,7 @@ then
     return
 end
 
--- Validate the ACTUAL post-obfuscation blocker identities before even the temporary public
--- CreateThread slot below can expose one. VM(NONE) is expected to leave these blockers with no
--- capturable state; if a future Luraph build changes that contract, stop the whole fused chunk and
--- emit the unconditional bootstrap-compromise signal instead of publishing an interpreter-state
--- closure.
 do
-    -- What must never be reachable here is Wails state. An unobfuscated build additionally carries
-    -- an _ENV upvalue, because the VM(NONE) call wrapping these blockers is an ordinary
-    -- global read until Luraph consumes it - that one cell holds the chunk environment the caller
-    -- already has, so it is the single tolerated exception. Everything else still fails closed.
     local function blockerHasUpvalues(fn)
         if Trusted.type(fn) ~= 'function' or Trusted.type(Trusted.debug.getupvalue) ~= 'function' then
             return true
@@ -1171,24 +830,10 @@ do
     end
 end
 
--- Citizen's scheduler catches an uncaught thread error but only prints it and terminates that one
--- coroutine. Wrap every Wails-owned thread so a post-init failure is reported through the current
--- authenticated session and the server can force a clean reconnect. A Lua bug, native signature
--- drift or Luraph incompatibility is an operational fault, not proof of cheating, so this path must
--- never feed the permanent tamper/ban latch.
---
--- Placed here (right after capturing the raw CreateThread) and not later alongside
--- protectNative/protectCitizenNative in initNativeExecValidation: Wails' own earliest threads
--- (chunkEnvironmentGuard, the invoker watchdog) start well before that later init function runs, so
--- wrapping CreateThread any later would leave those specific threads uncovered.
 local threadRuntime = {
     rawCreateThread = Trusted.Citizen.CreateThread,
     registerGameplayWorkerOwner = nil,
 }
--- Threads created through Wails' private scheduler wrapper are the only coroutines allowed to
--- reach the Anti-Unisolated-Execution native gates. A pre-saved raw CreateThread can still spawn
--- code, but that coroutine never enters this private registry and therefore cannot source-spoof
--- its way through validateNativeCallStack.
 Trusted.WailsCoroutines = {}
 local function reportScriptError(sourceLabel, message)
     local detail = Trusted.string.sub(Trusted.tostring(message), 1, 200)
@@ -1200,21 +845,6 @@ local function reportScriptError(sourceLabel, message)
         )
     end
 end
--- Uses the shared Trusted.debug.getinfo captured above (NOT a fresh nativeSnapshot.debug.getinfo
--- lookup inside the closure below). debug is one of the DEEP_FREEZE_TABLE_NAMES:
--- nativeSnapshot.debug is a proxy whose __index reads from frozenTableBackings.debug, and
-    -- protectDebugFunction('getinfo') (much later in this same chunk, inside initNativeExecValidation)
-    -- deliberately overwrites THAT backing entry with the zero-upvalue deny function - by design,
-    -- since Wails' own code is never
--- supposed to call the public debug table after bootstrap (see that function's own comment). Real
--- incident, 2026-07-25: this used to do a fresh `nativeSnapshot.debug.getinfo` lookup INSIDE the
--- returned closure below on every single thread invocation - since every thread in this resource
-    -- now runs through the public deny entry, and initNativeExecValidation finishes before the first
--- CreateThread-spawned thread gets its first tick (the whole top-level chunk runs synchronously to
-    -- completion first), that fresh lookup always got the blocked entry, not the real getinfo, and
-    -- every wrapped thread lost its source inspection. Using the pre-captured reference instead -
-    -- captured before
--- protectDebugFunction has run - is immune to whatever the backing table becomes afterward.
 threadRuntime.wrap = function(
     fn,
     gameplayWorkerName,
@@ -1255,11 +885,7 @@ threadRuntime.wrap = function(
                 return
             end
         end
-        -- Keep entry identities across yields; source metadata is only needed after a failure.
         local sourceFn, sourceGetInfo, sourcePcall = fn, Trusted.debug.getinfo, Trusted.pcall
-        -- pcall is provenance-admitted before any private closure exists. Passing `fn` through a
-        -- merely behavior-probed xpcall wrapper let a preboot forwarder retain every Wails worker
-        -- closure and recursively inspect its session/native state.
         local results = Trusted.table.pack(sourcePcall(sourceFn, ...))
         if runningThread then Trusted.WailsCoroutines[runningThread] = nil end
         if results[1] ~= true then
@@ -1276,11 +902,6 @@ threadRuntime.wrap = function(
         return Trusted.table.unpack(results, 2, results.n)
     end
 end
--- The private runtime owns every Wails thread callsite and applies the error/lease wrapper
--- automatically. Do not publish that wrapper through _G/Citizen: it retains the
--- broad Trusted table and raw scheduler function by design. User-authored code in this fused chunk
--- uses the lexical Wails.Native.CreateThread entry; the public aliases are deny-only from the first
--- synchronous bootstrap pass, not merely after the final end-of-chunk seal.
 threadRuntime.create = function(fn, gameplayWorkerName)
     local registerOwner = Trusted.rawget(threadRuntime, 'registerGameplayWorkerOwner')
     if gameplayWorkerName ~= nil then
@@ -1313,24 +934,9 @@ Trusted.PublicSurface.globalOverrides.CreateThread = Trusted.PublicSurface.deny
 Trusted.rawset(globalEnvironment, 'CreateThread', Trusted.PublicSurface.deny)
 if Trusted.type(nativeSnapshot.Citizen) == 'table' then
     Trusted.rawset(nativeSnapshot.Citizen, 'CreateThread', Trusted.PublicSurface.deny)
-    -- Wait takes no function argument (it's a plain yield/sleep primitive), so it needs no
-    -- error-catching wrap - just pin the genuine original onto the Citizen member too. The bare
-    -- global `Wait` slot was already in protectedGlobalFunctions and re-asserted every tick; this
-    -- specific member slot was not (confirmed real gap, 2026-07-25: a live incident hooked
-    -- Citizen.CreateThread/Citizen.Wait directly with zero tamper signal from Wails, because Citizen
-    -- is deliberately not deep-frozen like string/table/etc - see DEEP_FREEZE_TABLE_NAMES above -
-    -- and neither name was ever in the curated wrappedCitizenMembers set down in
-    -- initNativeExecValidation, which only covered InvokeNative/GetNative/LoadNative/the runtime
-    -- setters). This one-time pin is only the first half of the fix - see wrappedCitizenMembers.
-    -- CreateThread/.Wait registration further down for the periodic re-assertion that actually
-    -- closes the gap against a POST-boot overwrite of just this one table member.
     Trusted.rawset(nativeSnapshot.Citizen, 'Wait', Trusted.Citizen.Wait)
 end
 
--- The public debug table is deliberately replaced with blocking wrappers later in this chunk.
--- Keep a private, immutable-at-bootstrap reference set as a second root of trust: a pre-captured
--- debug.setupvalue can otherwise swap a local `trustedDebug*` cell while leaving every public
--- debug slot and its wrapper identity looking correct.
 local trustedDebugReferenceBaseline = {
     getinfo = Trusted.debug.getinfo,
     getupvalue = Trusted.debug.getupvalue,
@@ -1345,20 +951,10 @@ local trustedDebugReferenceBaseline = {
     privateRegisterNuiCallbackType = privateInternalApis.RegisterNuiCallbackType,
     privateRegisterResourceAsEventHandler = privateInternalApis.RegisterResourceAsEventHandler,
 }
--- Assigned immediately before the first Wails event registration. The scheduler watchdog and
--- registration bridge share this lexical capability, while no public/mirror table contains the
--- canonical records, their count, or their retirement state.
 local protectedHandlerLedger
 local isAuthoritativeServerEvent
 local sessionToken
 
--- The scheduler-level TriggerServerEvent wrapper performs a fresh global lookup of
--- TriggerServerEventInternal on every send. Merely capturing that high-level wrapper therefore
--- does not protect delivery if the low-level global is shadowed between watchdog ticks. Extract
--- the scheduler's private MessagePack argument encoder once and call the already-pinned internal
--- native directly. This is a required invariant: retaining the high-level wrapper as a fallback
--- would let an artifact-layout change (or a preboot selective forwarder) silently suppress reports
--- after the public low-level bridge is blocked below.
 do
     local trustedTriggerServerEventInternal = protectedDynamicFunctions.TriggerServerEventInternal
     local trustedTriggerEventInternal = protectedDynamicFunctions.TriggerEventInternal
@@ -1404,9 +1000,6 @@ do
     then
         trustedTriggerServerEvent = function(eventName, ...)
             local payload = trustedMsgpackPackArgs(...)
-            -- Keep Cfx's exact buffer-length path. msgpack_pack_args can return a binary buffer
-            -- (the Poly1305 heartbeat tag routinely contains NUL bytes), so Lua's generic length
-            -- operator is not the transport contract here. scheduler.lua uses payload:len() too.
             return trustedTriggerServerEventInternal(eventName, payload, payload:len())
         end
         privateInternalApis.TriggerLatentServerEvent = function(eventName, bps, ...)
@@ -1418,12 +1011,6 @@ do
                 Trusted.tonumber(bps)
             )
         end
-        -- Cfx's high-level TriggerEvent resolves the public TriggerEventInternal global at call
-        -- time. Wails intentionally seals that public bridge below, so using the high-level
-        -- wrapper afterwards is a silent no-op. Retain only this fixed-name/no-argument local
-        -- signal capability: it cannot dispatch an attacker-chosen event or payload, while still
-        -- using the same provenance-validated MessagePack encoder and raw Cfx bridge as the
-        -- authenticated network fast path above.
         Trusted.SignalInstalledRuntimeReady = function()
             local payload = trustedMsgpackPackArgs()
             return trustedTriggerEventInternal(
@@ -1432,8 +1019,6 @@ do
                 payload:len()
             )
         end
-        -- Same discipline: one fixed local event, whose only argument is the resource name the
-        -- managed stubs compare against their own. It wakes the stub whose payload is ready.
         Trusted.SignalClientLoaderReady = function(resource)
             local payload = trustedMsgpackPackArgs(Trusted.tostring(resource))
             return trustedTriggerEventInternal(
@@ -1442,16 +1027,10 @@ do
                 payload:len()
             )
         end
-        -- AntiEventBlock: one local gameEventTriggered under a fresh name, whose only argument is a
-        -- nonce only Wails knows. Wails' own handler must see it.
         Trusted.SignalEventCanary = function(name, nonce)
             local payload = trustedMsgpackPackArgs(Trusted.tostring(name), { Trusted.tostring(nonce) })
             return trustedTriggerEventInternal('gameEventTriggered', payload, payload:len())
         end
-        -- AntiResourceHijack: asks one export event how many handlers answer it. Cfx exports are
-        -- local events whose handlers each hand their function to the callback they are given, so
-        -- the number of calls is the number of handlers. The name is confined to the export
-        -- namespace and the only payload is a counter, so this cannot dispatch anything else.
         Trusted.ProbeExportHandlers = function(eventName)
             if Trusted.type(eventName) ~= 'string' or #eventName > 200
                 or Trusted.string.sub(eventName, 1, 13) ~= '__cfx_export_'
@@ -1467,17 +1046,10 @@ do
         end
         Trusted.eventBridgeReady = true
     else
-        -- No high-level fallback. Once the public TriggerServerEventInternal slot is denied, such a
-        -- wrapper would either become a total black hole or remain an attacker-controlled selective
-        -- forwarder. Keeping a no-upvalue blocker makes the server's bootstrap/heartbeat timeout the
-        -- deterministic fail-closed path on an incompatible artifact.
         trustedTriggerServerEvent = function() return nil end
     end
 end
 
--- Pin the NUI raw sender with the same artifact/provenance discipline. The stock high-level
--- SendNUIMessage wrapper captures `_sendNuiMessage` but resolves json.encode through its live
--- environment. Calling the raw sender with Wails' frozen encoder removes that mutable lookup.
 do
     local highLevelNuiSender = nativeSnapshot.SendNUIMessage
     local capturedRawNuiSender = nil
@@ -1517,12 +1089,6 @@ do
         and probeValue.wailsProbe == 17
 end
 
--- RegisterNetEvent/AddEventHandler/RemoveEventHandler are Lua scheduler closures, so the generic
--- non-dumpable-C provenance test above cannot cover them. Merely checking `type == function`
--- admitted a preboot selective forwarder: it could register every harmless callback while
--- retaining, wrapping or suppressing wails:init/refill/ACK handlers and harvesting their session
--- material. Validate that all three closures come from Cfx's scheduler and share its exact private
--- eventHandlers table before any Wails handler is registered.
 do
     local schedulerEventHandlers = nil
 
@@ -1595,9 +1161,6 @@ do
         error = 'function',
         eventHandlers = 'table',
     }, {
-        -- Cfx localizes Lua's original `error` at scheduler.lua load time and RemoveEventHandler
-        -- closes over that local. It does not access any global and therefore has no `_ENV`
-        -- upvalue. Requiring `_ENV` here rejected every clean current Cfx client.
         error = Trusted.error,
     })
     local registryMetaOk, registryMetatable = Trusted.pcall(
@@ -1607,9 +1170,6 @@ do
     Trusted.registrationBridgeReady = addReady and registerReady and removeReady
         and registryMetaOk and registryMetatable == nil
     if Trusted.registrationBridgeReady then
-        -- Retain the exact scheduler registry after admission. Sensitive handlers are sealed below
-        -- and continuously checked against this independent boot identity; validating the three
-        -- closure shapes once and then discarding their shared table left later raw mutations blind.
         Trusted.schedulerEventHandlers = schedulerEventHandlers
         nativeSnapshot.__wailsSchedulerEventHandlers = schedulerEventHandlers
     end
@@ -1645,37 +1205,6 @@ if Trusted.type(Trusted.debug.getmetatable) == 'function' then
     end
 end
 
--- Can this runtime actually answer the question every metatable identity check below asks?
---
--- Fifteen objects carry a deliberately poisoned __metatable - _G's metatable, the Wails table, the
--- Native proxy, the transport and detection-config views, and all ten deep-frozen stdlib proxies -
--- and every one is then verified by comparing debug.getmetatable(obj) against a privately held
--- reference. That comparison only means anything while debug.getmetatable IGNORES __metatable.
--- Stock Lua does. FiveM is not stock Lua, it was never checked, and it does not:
---
---   _VERSION                        = LuaGLM 5.4
---   debug.getmetatable == getmetatable = true      <- the plain one; honours __metatable
---   debug.getmetatable(poisoned)    = false        <- the poison value, not the metatable
---   debug.setmetatable(poisoned, m) = error "cannot change a protected metatable"
---
--- (measured on a live client, 2026-09-04). So all fifteen mismatched at once, on a completely clean
--- client, every sweep - and every one of those contexts is durable-ban evidence server-side. That
--- is the reported ban: `global-environment-metatable:identity`, the first of the fifteen the sweep
--- reaches, twelve findings deep by heartbeat 12. AGENTS.md already records one mass false-ban of
--- exactly this class (`library-semantics:debug.getupvalue` under Luraph). Testing the assumption
--- costs three lines; assuming it cost the whole player base.
---
--- What this does NOT cost, and the reason the identity half is simply dropped rather than rebuilt
--- on a sentinel: the third line above means no code in this Lua state can swap a protected
--- metatable in the first place. setmetatable and debug.setmetatable both refuse it. The identity
--- comparison was watching for something the __metatable poison already makes impossible here, while
--- the field walks - which read through the private reference and never involved __metatable at all
--- - are the ones that catch a replaced __index, and they keep running in both runtimes.
---
--- The probe uses a throwaway table, so it settles the primitive's behaviour without touching
--- anything protected. A false result is NOT a tamper signal: it says nothing about the player, only
--- about the runtime. If FiveM ever ships a transparent debug.getmetatable, this flips back to true
--- on its own and the identity checks light up again with no code change.
 Trusted.metatableIntrospectionTrusted = false
 do
     if Trusted.type(Trusted.debug.getmetatable) == 'function'
@@ -1697,89 +1226,18 @@ local function readClientTimer()
     return value
 end
 
--- High-rate gameplay workers (aimBot at 75-135ms while aiming, internalCheat at 100/40ms, freeCam
--- at 200-300ms) used to cross the full gameplay cycle fence - owner/pending capsule votes, ticket
--- capsules, progress capsules, the legacy authority fence twice and a roster walk - once per
--- SAMPLE, ~20 times a second between them. They now take several samples per fence cycle, with
--- exactly the same wait between samples, and commit one fence cycle per this budget. Every wait
--- between two samples is a resumeOnly crossing (the shape resourceLiveness already uses), so the
--- post-yield authority fence still repairs a swapped worker local before the next sample reads it;
--- what is no longer paid per sample is the commit half, its ticket/progress capsules and the
--- roster walk. Each worker still proves a cycle about once a second, far inside the heartbeat's 30s
--- stall window, and nothing a sample reads or decides changes.
 Trusted.GAMEPLAY_SAMPLE_BATCH_MS = 1000
 
--- DEBUG-THREADPRINT (temporary, strip before release): one line per loop iteration of every Wails
--- thread, tagged with that thread's own name. Timing it from inside Lua turned out not to be
--- possible - GetGameTimer is a per-frame cached value, so a body that never yields always measures
--- exactly zero, and os.clock is not reachable in FiveM's client Lua - so this reports WHEN each
--- thread runs and lets the resmon spike be matched against the names scrolling past instead.
--- DISABLED 2026-08-30 (kept, not deleted): the per-iteration console spam has served its purpose.
--- Re-enable by uncommenting this definition and the call sites, each marked DEBUG-THREADPRINT.
--- Trusted.threadPrint = function(name)
---     if Trusted.type(Trusted.print) ~= 'function' then return end
---     Trusted.pcall(Trusted.print, '^5[Wails-THREAD]^7 ' .. Trusted.tostring(name))
--- end
-
--- Build switch for the profiler instrumentation below, and the DevMode coupling.
---
--- Ship at false. Flip PROFILER_SCOPES_BUILD to true for a measuring build; separately, a license
--- with DevMode set in the Panel turns the scopes on by itself, so a staff install is profilable
--- without rebuilding. DevMode is read from the authenticated init envelope and from the policy
--- snapshot, never guessed locally.
---
--- It is a switch at all because the instrumentation is not free when nobody is recording. Every
--- scope call was a function call into resolveProfilerScopeNatives, a Trusted index, a pcall into
--- the native, a coroutine.running() and a weak-table read plus write - and, for the fence, a label
--- lookup on top. That is roughly ten virtualized operations plus a native transition, about two
--- hundred times a second, permanently, to record nothing. Under Luraph those are the expensive kind.
---
--- Two flags, not one, and the asymmetry is the point. Several workers hold a scope open ACROSS
--- their Citizen.Wait - the loop closes the previous iteration's scope at the top - so a switch that
--- gated both halves would, on a live DevMode toggle, skip an End for a Begin that already happened
--- and leave that coroutine's nesting wrong for the rest of the session. Ends are therefore gated on
--- a latch that is set the first time any scope actually opens and never cleared: once anything has
--- been opened, Ends always run and drain correctly, and profilerScopeEnd is a no-op at depth zero.
--- Until then an End site is a single field read.
---
--- A chunk-level local would have been one operation cheaper, but the main function is already at
--- its 200-local ceiling (trap 1 in AGENTS.md), so these live on Trusted. Reads are still just an
--- upvalue read plus a field read, and the arguments - including gameplayCycleLabel's string
--- lookups - are not evaluated at all.
 Trusted.PROFILER_SCOPES_BUILD = false
 Trusted.PROFILER_SCOPES = Trusted.PROFILER_SCOPES_BUILD
 Trusted.PROFILER_SCOPES_ANY = Trusted.PROFILER_SCOPES_BUILD
 
--- VEHICLE-MODIFIER-PROBE (temporary, flip only for a controlled livetest): gates the
--- GetVehicleTopSpeedModifier/GetVehicleCheatPowerIncrease/GetVehicleGravityAmount direct-read
--- checks in the AntiVehicleModifications cycle below. WaveShield's own version bans
--- unconditionally on these three natives with no exemption mechanism, which would flag any
--- nitro/tuning script that never calls this codebase's GrantPlayerAction('vehicle', ...).
--- Ships false until a real FXServer test with real tuning/nitro resources running confirms the
--- thresholds do not false-positive; the checks themselves are otherwise fully wired (confirm(),
--- the 'vehicle' grant, the same strike pattern as every sibling vehicle check).
 Trusted.VEHICLE_MODIFIER_PROBE_ENABLED = false
 
--- DEBUG-PROFILERSCOPE (temporary, strip before release, pairs with DEBUG-THREADPRINT): names a
--- region for FiveM's own profiler (`profiler record N` / `profiler view`). Needed because the whole
--- client is one fused chunk, so every Wails coroutine shows up in a trace as the same anonymous
--- `thread @Wails/stuff/client/client.lua[3..3]` and the expensive one cannot be told from the free
--- one. Unlike Trusted.clientProfiler these scopes are real: that one measures with GetGameTimer,
--- which is a per-frame cached value, so any body that does not yield always measures exactly zero.
--- Depth is tracked per coroutine so an End can never pop a scope this worker did not open. Several
--- of these loops wait at the top, which means their End sits before the Wait and runs once before
--- anything has been opened; without this it would close somebody else's region and silently
--- misattribute the entire trace.
---
--- Resolved through a plain `_G` index, never rawget. Game natives are produced on demand by _G's
--- __index metatable and are invisible to rawget, so the first version of this silently resolved nil
--- and recorded an entire 190MB trace containing not one named scope.
 Trusted.profilerScopeDepth = Trusted.setmetatable({}, { __mode = 'k' })
 Trusted.profilerScopeNatives = nil
 Trusted.resolveProfilerScopeNatives = function()
     if Trusted.profilerScopeNatives ~= nil then return Trusted.profilerScopeNatives end
-    -- Bootstrap captures come first. The `_G` fallback exists only for the case where this file is
-    -- loaded without that bootstrap block having run; inside the hardened chunk it resolves nil.
     local enter, exit = Trusted.ProfilerEnterScope, Trusted.ProfilerExitScope
     local ok = true
     if Trusted.type(enter) ~= 'function' or Trusted.type(exit) ~= 'function' then
@@ -1790,8 +1248,6 @@ Trusted.resolveProfilerScopeNatives = function()
     if ok and Trusted.type(enter) == 'function' and Trusted.type(exit) == 'function' then
         Trusted.profilerScopeNatives = { enter = enter, exit = exit }
     else
-        -- Say so loudly instead of no-opping. A silent failure here costs a full record/view/
-        -- download cycle before anyone notices the trace is unusable.
         Trusted.profilerScopeNatives = false
         if Trusted.type(Trusted.print) == 'function' then
             Trusted.pcall(Trusted.print,
@@ -1805,8 +1261,6 @@ Trusted.profilerScopeBegin = function(name)
     if natives == nil then natives = Trusted.resolveProfilerScopeNatives() end
     if not natives then return end
     if not Trusted.pcall(natives.enter, name) then return end
-    -- Latch the End gate only once a scope has actually opened, so Ends can drain a Begin that
-    -- happened before the switch was turned back off.
     Trusted.PROFILER_SCOPES_ANY = true
     local co = Trusted.coroutine.running and Trusted.coroutine.running() or nil
     if co then Trusted.profilerScopeDepth[co] = (Trusted.profilerScopeDepth[co] or 0) + 1 end
@@ -1822,19 +1276,7 @@ Trusted.profilerScopeEnd = function()
     Trusted.profilerScopeDepth[co] = depth - 1
 end
 
--- Detection code must never obtain a native through the compatibility-facing
--- Wails.Native proxy. That proxy intentionally has a disposable public backing
--- so integrations cannot reach the real snapshot, but a pre-captured debug
--- primitive could still replace one public entry for a single detection tick
--- and restore it before the watchdog observes the change. Keep this accessor
--- lexical and read only from the bootstrap-pinned table instead. It deliberately
--- returns no raw table, bridge, or mutable compatibility object to callers.
--- PRESET(FAST) for the same reason as the fence and the two watchdogs: high-frequency shared
--- infrastructure with no detection semantics of its own. This is a table read plus a type check,
--- and it is reached from 114 direct call sites plus every single native() call in the client -
--- easily the most executed function in the chunk. JIT keeps it inside the VM (so it is not plain
--- readable bytecode an attacker can locate and stub out, which is exactly what a devirtualized
--- native accessor would be); it only drops the per-opcode security passes.
+-- PRESET(FAST) on purpose, never VM(NONE) on the native dispatcher
 local privatePinnedNative = function(name) LPH_ATTRIBUTES(PRESET(FAST))
     local fn = protectedDynamicFunctions[name]
     if Trusted.type(fn) ~= 'function' then return nil end
@@ -1850,20 +1292,11 @@ local latchedTamperFindings = {}
 local latchedTamperSet = {}
 local pendingTamperFindings = {}
 local pendingTamperSet = {}
--- A blocked call outside a Wails-owned coroutine is useful telemetry and reaches the server's
--- containment carrier immediately. It is not, by itself, durable evidence of an overwrite: Cfx
--- callback scheduling and a resource regression can produce the same stack shape. Do not copy
--- this context into the heartbeat's terminal finding field, which used to turn a blocked call into
--- a generic reconnect for a legitimate player.
 local pendingDetectionReports = {}
 local pendingDetectionReportSet = {}
 local detectionReportAlreadySent = false
 local trustedDetectionReportAlreadySent = false
 local liveStateCounter = 0
--- Declared before the heartbeat detection-witness helpers so every fallback report is bound to
--- the exact Panel policy snapshot under which the local finding was raised. The actual config
--- tables live in the main block further below; only these scalar revision cells must be visible
--- this early.
 local detectionConfigRevision = 0
 local trustedDetectionConfigRevision = 0
 local gameplayProofRevision = 0
@@ -1876,10 +1309,6 @@ local securityThreadPulses = {
     nativeCrossCheck = 0,
     gameplayThread = 0,
     gameplayDecision = 0,
-    -- Keep the heartbeat wire format stable while proving every independent gameplay worker.
-    -- `gameplayThread` advances only after every worker below advanced at least once; stopping a
-    -- single detector therefore stalls the authenticated aggregate instead of being hidden by the
-    -- remaining workers.
     gameplayWorkers = {
         nativeInvariant = { pulse = 0, committed = 0 },
         vanity = { pulse = 0, committed = 0 },
@@ -1899,11 +1328,6 @@ local securityThreadPulses = {
     nativeWatchGeneration = 0,
     latchedHardTamperFinding = nil,
 }
--- Mandatory honeypots can fire while this freshly restarted resource is still waiting for
--- wails:init. Keep exactly one private capsule: a mutable field on securityThreadPulses could be
--- cleared with one rawset after the honeypot fired, erasing the only pre-session witness. The
--- issued/consumed pair and the capsule's duplicated scalar snapshot make a one-cell mutation
--- detectable while keeping the latch strictly bounded.
 local setPreReadyMandatoryReport, takePreReadyMandatoryReport = (function()
     local issued = 0
     local consumed = 0
@@ -1938,9 +1362,6 @@ local setPreReadyMandatoryReport, takePreReadyMandatoryReport = (function()
     end
 
     local function takeReport()
-        -- Consuming the only pre-ready honeypot witness is privileged. The public BanPlayer
-        -- closure necessarily reaches the setter; keep the consumer in a separate closure so that
-        -- recursive inspection of the public report path cannot invoke it at all.
         if Trusted.type(isAuthoritativeServerEvent) ~= 'function'
             or not isAuthoritativeServerEvent('pre-ready-mandatory-report-take')
         then
@@ -1966,25 +1387,11 @@ local setPreReadyMandatoryReport, takePreReadyMandatoryReport = (function()
     end
     return setReport, takeReport
 end)()
--- Scheduling is not liveness. Each worker is declared synchronously while this chunk registers its
--- thread, bound to the real scheduler coroutine before its body starts, and receives exactly one
--- private cycle ticket after every trusted yield. Commit consumes that ticket before it can advance
--- the heartbeat pulse, so a direct or out-of-band commit cannot manufacture liveness.
---
--- Detect, never repair (owner decision 2026-10-01). Every owner, ticket and progress value used to
--- live in three private tables and every reference in five upvalues, re-elected by majority vote and
--- rewritten on every crossing. That redundancy only existed to know which value to restore; an
--- attacker able to poison one private cell through a pre-captured debug primitive reaches the other
--- copies the same way, and it was the second-largest cost in the client. Now there is one private
--- record per worker, any mismatch is a tamper finding plus a failed crossing (the worker errors out,
--- its pulse stops, the server ends the session), and the finding itself carries the ban.
+-- PRESET(FAST) on purpose, not VM(NONE)
 local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIBUTES(PRESET(FAST))
     local records = {}
     local sequence = 0
     local aggregate = 0
-    -- Number of roster workers whose pulse is ahead of its committed value. Exact, because records
-    -- only change in this block: a worker's first commit after an aggregate step increments it, the
-    -- aggregate step recounts it with the literal roster walk below.
     local advancedWorkers = 0
 
     local function isRosterWorker(workerName)
@@ -1998,7 +1405,6 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
             or workerName == 'internalCheat'
     end
 
-    -- Public compatibility mirror only; nothing trusted reads it back.
     local function publishWorkerMirror(workerName, record)
         local workerMirrors = Trusted.rawget(securityThreadPulses, 'gameplayWorkers')
         if Trusted.type(workerMirrors) ~= 'table' then
@@ -2041,9 +1447,6 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
     end
     Trusted.rawset(threadRuntime, 'registerGameplayWorkerOwner', registerOwner)
 
-    -- The three mirrors of the authority fence are written together during the synchronous
-    -- bootstrap and never again, so any disagreement afterwards is tampering. Reported, not
-    -- re-elected.
     local function runAuthorityFence(context)
         local authorityFence = Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence')
         if authorityFence == nil then return true end
@@ -2075,12 +1478,8 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
     Trusted.rawset(trustedDebugReferenceBaseline, 'gameplayThreadPulseReader', readAggregatePulse)
     Trusted.rawset(nativeSnapshot, '__wailsGameplayThreadPulseReader', readAggregatePulse)
 
-    -- Cycle clocks, keyed by worker. waitFn stamps when the fence work starts and when it hands
-    -- control back to the worker body; commitFn closes both out. Diagnostics only - a missing or
-    -- stale entry simply produces no sample.
     local gameplayCycleClocks = {}
 
-    -- About a dozen distinct worker names for the life of the client, so each label is built once.
     local gameplayCycleLabels = {}
     local function gameplayCycleLabel(workerName, prefix)
         local byPrefix = gameplayCycleLabels[prefix]
@@ -2101,15 +1500,9 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
             return Trusted.error('waitForGameplayDetection requires a duration', 2)
         end
         Trusted.Citizen.Wait(duration)
-        -- Trusted.threadPrint(workerName) -- DEBUG-THREADPRINT
-        -- DEBUG-PROFILERSCOPE. Skipped for a resume: a batch opens one scope on its first pass and
-        -- commits once, so a second scope here would never be balanced.
         if not resumeOnly then
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin(gameplayCycleLabel(workerName, 'wails-fence:')) end
         end
-        -- Trusted.profilingActive mirrors nativeWatchExpectedEnabled, which is declared far below
-        -- this block. The clock is only ever consumed by clientProfiler.record, which no-ops on the
-        -- same flag, so skipping it while profiling is off is exactly equivalent.
         local cycleClock = nil
         if Trusted.profilingActive == true then
             cycleClock = gameplayCycleClocks[workerName]
@@ -2120,10 +1513,6 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
             cycleClock.fenceStartedAt = readClientTimer()
             cycleClock.bodyStartedAt = 0
         end
-        -- The coroutine is the authority, not the call stack: under a virtualizing obfuscator
-        -- debug.getinfo(2) reports the VM's dispatch closure, never this file's worker function.
-        -- The caller observation is still compared with itself across wait/commit, which uses one
-        -- mechanism on both sides.
         local callerInfo = Trusted.debug.getinfo(2, 'f')
         local caller = Trusted.type(callerInfo) == 'table' and callerInfo.func or nil
         local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
@@ -2163,7 +1552,6 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
             Trusted.clientProfiler.record('gameplay-cycle', cycleClock.fenceStartedAt)
             cycleClock.bodyStartedAt = handedBackAt
         end
-        -- DEBUG-PROFILERSCOPE: fence is done here, the worker body starts.
         if not resumeOnly then
             if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin(gameplayCycleLabel(workerName, 'wails-body:')) end
@@ -2171,7 +1559,6 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
         return true
     end
 
-    -- Literal on purpose: the roster is fixed in code, not in a table a caller could shrink.
     local function rosterAdvanced()
         local function advanced(name)
             local record = records[name]
@@ -2186,8 +1573,6 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
     end
 
     local function commitRoster()
-        -- antiPlayerCrasher is deliberately absent, exactly as before this rewrite: it is part of
-        -- the quorum but never reset, so after its first cycle it counts as advanced for good.
         local function commit(name)
             local record = records[name]
             record.committed = record.pulse
@@ -2210,7 +1595,7 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
     end
 
     local function commitFn(workerName, cycleOk, cycleError)
-        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE: closes the wails-body scope
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
         local commitClock = gameplayCycleClocks[workerName]
         if commitClock and commitClock.bodyStartedAt > 0 then
             Trusted.clientProfiler.record(
@@ -2232,8 +1617,6 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
             end
             return Trusted.error('gameplay cycle commit had no matching owner ticket', 2)
         end
-        -- Consume before the completion fence or the error path: a failed detector body may retry on
-        -- its next loop, but it must not leave a reusable ticket behind.
         record.ticket = 0
         record.ticketCaller = nil
         if runAuthorityFence(gameplayCycleLabel(workerName, 'completion:')) ~= true then
@@ -2256,7 +1639,6 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
         publishWorkerMirror(workerName, record)
         if not wasAdvanced then
             advancedWorkers = advancedWorkers + 1
-            -- The count only decides when the literal walk runs; the walk decides the aggregate.
             if advancedWorkers >= 13 then
                 if rosterAdvanced() then
                     commitRoster()
@@ -2272,22 +1654,13 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
     end
     return waitFn, commitFn
 end)()
--- No internal detection code needs the compatibility-facing Wait function any longer. Do not retain
--- an otherwise unnecessary public timing hook for a same-context executor to interpose on.
 updatePublicNativeEntry('Wait', Trusted.PublicSurface.deny)
 local MAX_PENDING_LIVE_STATE_DEVLOGS = 8
 local MAX_LIVE_STATE_DEVLOG_MESSAGE_LENGTH = 512
--- Mirrors the server's single DEV switch, delivered in the wails:init envelope. Everything the
--- client wants to say about itself goes through devLog, which routes into the same authenticated
--- live_state lane as the rest of the client diagnostics - so it reaches the operator's server
--- console instead of the player's F8, and costs nothing at all while DEV is off.
 local clientDevMode = false
 
 local pendingLiveStateDevLogs = {}
 
--- Player diagnostics piggyback on the already authenticated live_state packet. This remains
--- diagnostic-only: the server timestamps, attributes, validates and persists the entries; a
--- client-provided entry can never influence a detection or ban decision.
 local function queueLiveStateDevLog(severity, message)
     if Trusted.type(severity) ~= 'string' or Trusted.type(message) ~= 'string' then return end
     if severity ~= 'info' and severity ~= 'ok' and severity ~= 'warn' and severity ~= 'dev' then return end
@@ -2299,12 +1672,6 @@ local function queueLiveStateDevLog(severity, message)
     }
 end
 
--- Lua GC pause 600 (Owner-Entscheidung 2026-10-10; 800 seit 2026-10-09). An F8 profiler recording of the obfuscated
--- build showed 3-14ms pauses in random Wails scopes and none in other resources; a controlled comparison of GC
--- settings in one session (40s each) had incremental pause 400 at 42% less time in ticks over 3ms than FiveM's
--- default, generational no better, fine steps worse, and 800 measured no better than 400. The owner chose 600: a
--- collection starts only when the heap has grown to six times what survived the last one. Costs memory (the heap
--- may reach six times its live size, DevMode logs it as 'gc probe'). Only this resource's Lua state.
 if Trusted.type(Trusted.collectgarbage) == 'function' then
     Trusted.pcall(Trusted.collectgarbage, 'incremental', 600, 100, 13)
 end
@@ -2324,12 +1691,7 @@ reportTamper = function(context, key)
     local keyOk, keyText = Trusted.pcall(Trusted.tostring, key)
     if not contextOk or not keyOk then return end
     local finding = contextText .. ':' .. keyText
-    -- Visible while it happens, not only in the ban reason afterwards. Latched findings are
-    -- deduplicated further down; this line is the raw per-report trace.
     Trusted.devLog('tamper finding: ' .. finding)
-    -- The heartbeat has a bounded single-reason field. Prefer the first server-classified, proven
-    -- mutation independently from the ordinary 16-entry diagnostic list, so cheap soft findings
-    -- cannot occupy slot one (or fill the list) and downgrade a later real mutation to reconnect.
     local provenContext = (contextText == 'debug-private-reference' and keyText == 'identity')
         or contextText == 'chunk-environment-upvalue'
         or contextText == 'global-environment-metatable'
@@ -2386,11 +1748,6 @@ reportTamper = function(context, key)
     end
 end
 
--- Weak execution-context anomalies are intentionally not treated like a direct protected-slot
--- overwrite. Citizen threads legitimately yield through Wait(), and transient scheduler states
--- must never create a one-off ban. Only three consecutive observations in the SAME Wails security
--- thread are promoted into the normal tamper pipeline. A real public coroutine-table replacement
--- is still a hard finding through the frozen-library watchdog above.
 local WEAK_EXECUTION_ANOMALY_THRESHOLD = 3
 local weakExecutionAnomalies = {}
 
@@ -2408,11 +1765,6 @@ local function clearWeakExecutionAnomaly(context, key)
     weakExecutionAnomalies[context .. ':' .. key] = nil
 end
 
--- This observes only the currently-running Wails security coroutine. It cannot and must not try
--- to enumerate arbitrary executor coroutines: those are outside this resource's authority and
--- FiveM/NUI routinely creates legitimate scheduler coroutines. A malformed context here is a weak
--- signal and therefore uses the threshold above, while a debug hook on this same thread is handled
--- separately as a direct hard finding by clearCurrentDebugHook().
 local function verifySecurityCoroutineContext(context)
     if Trusted.type(Trusted.coroutine.running) ~= 'function' or
        Trusted.type(Trusted.coroutine.status) ~= 'function' then
@@ -2438,10 +1790,6 @@ local function verifySecurityCoroutineContext(context)
     return true
 end
 
--- Re-check the private debug roots periodically, not just their public wrappers. Identity drift
--- against this already-established baseline is direct post-bootstrap mutation evidence. Do not
--- repeatedly reinterpret debug.getinfo's own source metadata here: Cfx/Luraph may legitimately
--- alter that metadata contract, while identity comparison remains deterministic.
 local function verifyTrustedDebugReferences()
     local repaired = false
     if Trusted.debug.getinfo ~= trustedDebugReferenceBaseline.getinfo then
@@ -2475,10 +1823,6 @@ local function verifyTrustedDebugReferences()
     if repaired and reportTamper then reportTamper('debug-private-reference', 'identity') end
 end
 
--- The heartbeat is a backup carrier for an already-latched tamper signal. A count alone is useless
--- for incident response (and made an investigation of a join-time false ban impossible), so send
--- the first exact finding too. Keep a strictly bounded, protocol-safe alphabet because this string
--- is parsed before MAC verification on the server; the MAC still authenticates the final payload.
 local function sanitizeHeartbeatField(value, maxLength, allowComma)
     local ok, text = Trusted.pcall(Trusted.tostring, value)
     if not ok then text = 'unknown' end
@@ -2490,10 +1834,6 @@ local function sanitizeHeartbeatField(value, maxLength, allowComma)
     return text ~= '' and text or 'unknown'
 end
 
--- Identifies this exact loaded client chunk, not the player/account. A client-resource restart
--- creates a fresh table/coroutine identity even when GetGameTimer happens to be close to its prior
--- value. The server binds this generation to the AES and heartbeat session so a new chunk can
--- never restart counters/nonces under an old key domain.
 local clientBootGeneration = Trusted.string.gsub(
     Trusted.tostring({}) .. Trusted.tostring(Trusted.coroutine.running()) .. Trusted.tostring(readClientTimer()),
     '[^%w]',
@@ -2892,9 +2232,6 @@ local heartbeatTamperReason = (function()
             Trusted.rawset(canonical, item.capsule, item.view.id)
         end
 
-        -- Any shape, alias, capsule or scalar drift is private-state mutation. Report it as the
-        -- proven context carried by the authenticated heartbeat instead of allowing a rewritten
-        -- report to downgrade itself to a candidate-only detection.
         if repaired and reportTamper then
             reportTamper('wails-private-state-leak', 'detection-report-queue')
         end
@@ -2907,18 +2244,12 @@ local function notePendingDetectionReport(detectionType, reason)
     local typeText = sanitizeHeartbeatField(detectionType or 'unknown', MAX_HEARTBEAT_DETECTION_TYPE_LENGTH, false)
     local reasonText = sanitizeHeartbeatField(reason or '', MAX_HEARTBEAT_DETECTION_REASON_LENGTH, false)
 
-    -- A still-pending identical finding already owns both delivery lanes. Treat it as accepted by
-    -- the local queue instead of allocating another id on every detector tick. Different findings
-    -- remain independent, so one slow ACK can no longer silence the rest of the detector suite.
     local existingReportId = heartbeatTamperReason('find', {
         detectionType = typeText,
         reason = reasonText,
     })
     if existingReportId then return existingReportId, false end
 
-    -- Never evict an unacknowledged finding. The previous ring-buffer behaviour removed the
-    -- oldest (and therefore usually most urgent) heartbeat witness when the queue filled. Keep the
-    -- bounded queue fail-closed and let callers retry after an authenticated ACK frees a slot.
     if #pendingDetectionReports >= MAX_PENDING_DETECTION_REPORTS then
         return nil, false
     end
@@ -2955,25 +2286,13 @@ local function heartbeatDetectionReportWitness()
     return heartbeatTamperReason('witness', securityThreadPulses.heartbeat)
 end
 if preexistingWailsValue ~= nil then
-    -- A resource restart may leave an old, inaccessible global table visible for the first tick
-    -- of the replacement chunk. We discard it synchronously above and never use it to construct
-    -- any trusted state, so its mere presence is not post-bootstrap mutation evidence. Latching it
-    -- into the authenticated heartbeat instead created a deterministic reconnect loop on clean
-    -- Cfx restarts before live state, streams, or evidence could initialize.
-    --
-    -- Actual writes after this point remain protected by the global-slot watchdog below and still
-    -- become authenticated tamper findings. Keep this boot observation diagnostic-only.
     queueLiveStateDevLog('warn', 'bootstrap cleared pre-existing Wails global')
 end
 
--- debug.sethook can target a single coroutine. Checking only the main watchdog coroutine leaves
--- heartbeat/native-watch threads observable and interruptible through a pre-captured raw debug
--- reference, so every long-running security thread calls this helper from inside its own context.
 local function clearCurrentDebugHook(context)
     local getHookType = Trusted.type(Trusted.debug.gethook)
     local setHookType = Trusted.type(Trusted.debug.sethook)
     if getHookType == 'nil' and setHookType == 'nil' then
-        -- Stock Cfx deliberately omits both APIs. There is no hook capability to inspect or clear.
         return true
     end
     if getHookType ~= 'function' or setHookType ~= 'function' then
@@ -2999,18 +2318,15 @@ local function clearCurrentDebugHook(context)
     return true
 end
 
--- Keep this tiny guard outside Luraph virtualization: if the fused chunk's `_ENV` upvalue itself
--- is destroyed, the recovery path must not depend on a virtual machine that may consult that same
--- environment. Every callable used after the comparison is a trusted local captured above.
 local CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS = 1000
+-- VM(NONE): inspects its own closure
 local chunkEnvironmentGuard = function() LPH_ATTRIBUTES(VM(NONE))
     local hookCheckTicks = 0
     local hookCheckEveryTicks = Trusted.math.floor(CHUNK_ENVIRONMENT_HOOK_CHECK_INTERVAL_MS / 250)
     while true do
-        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
         Trusted.Citizen.Wait(250)
-        -- Trusted.threadPrint('chunkEnvironmentGuard') -- DEBUG-THREADPRINT
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('chunkEnvironmentGuard') end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('chunkEnvironmentGuard') end
         hookCheckTicks = hookCheckTicks + 1
         local guardPass = true
         if hookCheckTicks >= hookCheckEveryTicks then
@@ -3019,8 +2335,6 @@ local chunkEnvironmentGuard = function() LPH_ATTRIBUTES(VM(NONE))
                 and verifySecurityCoroutineContext('chunk-environment')
         end
         if _ENV ~= trustedChunkEnvironment then
-            -- SETUPVAL does not index the current environment, so this assignment still works when
-            -- `_ENV` is nil. Restore first, then send the guaranteed-ban tamper event directly.
             _ENV = trustedChunkEnvironment
             Trusted.pcall(reportTamper, 'chunk-environment-upvalue', '_ENV')
             Trusted.pcall(
@@ -3039,9 +2353,6 @@ Trusted.pcall(threadRuntime.create, chunkEnvironmentGuard)
 
 local function flushTamperReport()
     if #pendingTamperFindings == 0 or Trusted.type(trustedTriggerServerEvent) ~= 'function' then return end
-    -- Do not pass private findings to an unproven higher-order sorting implementation. The
-    -- finding cap is sixteen, so a tiny in-place insertion sort is bounded and removes that
-    -- callback/data exfiltration surface without changing the deterministic aggregate format.
     for index = 2, #pendingTamperFindings do
         local value = pendingTamperFindings[index]
         local cursor = index - 1
@@ -3059,10 +2370,6 @@ local function flushTamperReport()
 end
 
 local WAILS_METATABLE_LOCK = 'Wails:locked'
--- __newindex only runs for absent keys; it cannot prevent replacing an already-present protected
--- slot anyway. Use the genuine raw C primitive directly so this public metatable exposes no
--- Trusted/reporting closure through pre-captured debug introspection. The watchdog below remains
--- the actual authority for every protected slot.
 local trustedWailsNewIndex = nativeSnapshot.rawset
 local wailsMetatable = {
     __newindex = trustedWailsNewIndex,
@@ -3072,15 +2379,9 @@ local trustedWailsMetatableFields = {
     __newindex = trustedWailsNewIndex,
     __metatable = WAILS_METATABLE_LOCK,
 }
--- Never trust or publish through `_G.Wails` after this point. `rawset(_G, 'Wails', fake)` bypasses
--- a table metatable completely; the private lexical identity is the stable root used by this fused
--- chunk, while the watchdog keeps the public slot nil and treats any value there as injection.
 local trustedWailsTable = Wails
 setmetatable(trustedWailsTable, wailsMetatable)
 local nativeProxyMetatable = {
-    -- These public metamethods intentionally close over only the disposable public backing. In
-    -- particular they do not expose Trusted, reportTamper, nativeSnapshot, or any raw bridge through
-    -- debug.getupvalue held before bootstrap.
     __index = function(_, key) return publicNativeBacking[key] end,
     __newindex = function() end,
     __metatable = false,
@@ -3094,40 +2395,8 @@ local trustedNativeProxyMetatableFields = {
 }
 trustedWailsTable.Native = setmetatable({}, nativeProxyMetatable)
 
--- Keep the trusted native proxy in a local upvalue. A hostile `rawset(Wails, "Native", fake)`
--- bypasses Wails' __newindex guard, but it cannot rewrite this local reference. The watchdog below
--- restores the public slot for later user detections and reports the tamper through the already
--- captured TriggerServerEvent reference.
 local Native = trustedWailsTable.Native
--- Period of both watchdogs, and therefore of flushTamperReport's static-event send below.
---
--- Raised from 1000 to 2000 on the owner's explicit call (2026-09-02). The two watchdogs measured
--- 27.5 of the client's 38.1 ms/s, and by then they were already sliced into four sub-ticks, hoisted
--- and JIT-marked - there was no structural work left in them, only their coverage. Halving how
--- often that coverage runs is the one remaining lever and it buys roughly 13.7 ms/s, more than
--- every other client change combined.
---
--- What it costs, stated plainly because it is a real trade and not a free win:
---   * An overwritten native/global slot now persists up to 2s instead of 1s before it is restored
---     and reported.
---   * flushTamperReport's static wails:nativeTampered send moves from 1s to 2s. The latched finding
---     also rides every authenticated heartbeat, which is already 2s, so both channels now sit at
---     the same latency rather than one being twice as fast.
---   * The comments at the transport-shadow and heartbeat-self-check sites quote this window as part
---     of their reasoning; both were updated with this change rather than left stating 1s.
---
--- Raised again from 2000 to 5000 on the owner's explicit call (2026-10-02), together with the client
--- heartbeat: everything that ran every 2s now runs every 5s. A swapped slot or closure cell is now
--- restored and reported within 5s instead of 2s, the static tamper flush follows, and the pulse
--- window is 5s against the server's 30s stall window.
 local NATIVE_SLOT_GUARD_INTERVAL_MS = 5000
--- One full pass of each slot watchdog (global integrity sweep, native-exec slot/record audit).
--- Decoupled from NATIVE_SLOT_GUARD_INTERVAL_MS on 2026-10-01: the two sweeps were the largest
--- remaining cost once the fences went detect-only, and nothing in them repairs anything Wails itself
--- depends on - Wails reads its own private references, so a swapped public slot is a tripwire, not a
--- working bypass. Every slot is still visited once per period; the pulse and the findings flush run
--- once per NATIVE_SLOT_GUARD_INTERVAL_MS window. The period must be a whole number of those windows,
--- so with the 5s window (2026-10-02) it moved from 8s to 10s.
 Trusted.WATCHDOG_SWEEP_PERIOD_MS = 10000
 local trustedBanPlayer = nil
 local trustedTransport = nil
@@ -3160,14 +2429,6 @@ local protectedGlobalFunctions = {
     'rawdecode',
 }
 
--- The static list above preserves explicit review intent, but FiveM artifacts add/remove globals
--- over time. Protect every function that was actually enumerable at this boot as well, so a new
--- Cfx runtime helper cannot silently sit outside the watchdog merely because its name was unknown
--- when this file was written. `nativeSnapshot` also holds a few Wails-private authority mirrors;
--- they are intentionally never globals. Adding one of those helpers to this loop made the
--- watchdog create a missing `_G.__wails…` slot and report its own write as global-native-slot on
--- a clean join. Only a snapshot function that still occupies the same real global slot belongs
--- to the public-global watchdog.
 local protectedGlobalFunctionSet = {}
 for i = 1, #protectedGlobalFunctions do
     protectedGlobalFunctionSet[protectedGlobalFunctions[i]] = true
@@ -3192,17 +2453,6 @@ local function repairProtectedMetatable(object, expectedMetatable, expectedField
         return
     end
 
-    -- Take the mismatch branch only when the identity question was actually ANSWERED, and answered
-    -- wrong. Two things used to land here that are not mutations: a failed read (`not mtOk`), and a
-    -- comparison this runtime cannot answer at all - see the metatableIntrospectionTrusted probe.
-    -- Both fire on a completely clean client, and this context is durable-ban evidence server-side.
-    --
-    -- The early return is the other half, and the more damaging one: it skipped the field walks
-    -- below. Those compare and repair through the private metatable reference this function already
-    -- holds, so __metatable never affected them - they are the part that still works, and the part
-    -- that actually catches a mutation (a replaced __index is the attack; a replaced metatable
-    -- object is not even reachable on FiveM, where setmetatable and debug.setmetatable both refuse
-    -- a protected metatable). Falling through keeps them running in every runtime.
     local mtOk, currentMetatable
     if Trusted.metatableIntrospectionTrusted then
         mtOk, currentMetatable = Trusted.pcall(Trusted.debug.getmetatable, object)
@@ -3229,30 +2479,7 @@ local function repairProtectedMetatable(object, expectedMetatable, expectedField
     end
 end
 
--- PRESET(FAST), same class as the gameplay cycle fence and the native-exec watchdog: shared
--- security infrastructure that runs on a fixed cadence, not detection logic. This is the largest
--- per-tick sweep in the client - the public native baseline and backing, every name in
--- PROTECTED_DYNAMIC_FUNCTION_NAMES, and four member walks for each deep-frozen stdlib table - so
--- it pays the VM's per-instruction cost more than anything else here. Everything the sweep does is
--- identity comparison and restoration; lowering the bytecode security passes changes none of it,
--- and the block stays virtualized.
 threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
-    -- Sliced the same way the native-slot sweep is, and for the same reason: the sweep measured
-    -- 2.141ms in one burst once a second, and its three index-addressable loops - 272 dynamic native
-    -- names, 122 protected globals, ten deep-frozen tables with four member walks each - are about
-    -- three quarters of that. Each sub-tick now walks its own quarter of those, so a full pass still
-    -- completes once per NATIVE_SLOT_GUARD_INTERVAL_MS and every name is still visited exactly once
-    -- per period; only the per-frame share drops.
-    --
-    -- The two hash walks over the public native tables are sliced too, but by a key snapshot
-    -- rather than a carried cursor: the second one removes entries as it goes, and resuming a
-    -- `next` cursor on a removed key is how a sweep starts silently skipping its own baseline.
-    --
-    -- 2026-10-02: thirty-two 250ms ticks instead of four 2s ones. Same 8s period for the lists, and
-    -- everything that used to run once per 2s sub-tick (the fixed slot checks, the closure verifier,
-    -- the flush) still runs once per 2s window - but each piece gets its own tick of that window
-    -- (INTEGRITY_WINDOW_STEPS), so no single frame carries the whole window. Detection latency is
-    -- unchanged; only the per-frame burst is gone.
     local INTEGRITY_WINDOW_STEPS = 8
     local INTEGRITY_PHASES = INTEGRITY_WINDOW_STEPS
         * Trusted.math.floor(Trusted.WATCHDOG_SWEEP_PERIOD_MS / NATIVE_SLOT_GUARD_INTERVAL_MS)
@@ -3260,32 +2487,17 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
     local integrityPhase = 0
     local integrityWindowOk = true
     local integrityEmptySet = {}
-    -- Reused across periods so a sweep does not allocate two arrays every second. Only phase 0
-    -- writes them; the other three phases read a fixed prefix of what phase 0 recorded.
     local publicBaselineKeys, publicBaselineKeyCount = {}, 0
     local publicBackingKeys, publicBackingKeyCount = {}, 0
-    -- Derive each range directly from its phase; no cursor or helper call is needed.
     while true do
-        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
         Trusted.Citizen.Wait(integrityInterval)
-        -- Trusted.threadPrint('globalIntegrityWatchdog') -- DEBUG-THREADPRINT
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('globalIntegrityWatchdog') end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('globalIntegrityWatchdog') end
         local phase = integrityPhase
         integrityPhase = (integrityPhase + 1) % INTEGRITY_PHASES
-        -- Which piece of the 2s window this tick carries; see INTEGRITY_WINDOW_STEPS.
         local step = phase % INTEGRITY_WINDOW_STEPS
         local watchdogContextOk = false
         local integrityOk, integrityError = Trusted.pcall(function()
-        -- Bound once for this sub-tick from the same Trusted slots the literal calls used to read
-        -- per iteration. The dynamic-name sweep further down already did exactly this for three
-        -- slots and states the reason; the rest of the body simply never got the same treatment,
-        -- and its loops walk the public-native baseline, the protected globals and every
-        -- deep-frozen member, so they were paying several hundred pure lookups per sub-tick.
-        --
-        -- Same safety argument, unchanged: this body never yields, so no Trusted slot can be
-        -- swapped between binding and use - which is the single property the literal form exists
-        -- to guarantee. Binding that spans a yield would NOT be equivalent, which is why these
-        -- stay inside the per-tick body and are not hoisted to chunk scope.
         local sweepRawget, sweepRawset, sweepNext = Trusted.rawget, Trusted.rawset, Trusted.next
         local sweepTostring = Trusted.tostring
         local sweepGlobalOverrides = Trusted.PublicSurface.globalOverrides
@@ -3294,12 +2506,6 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
         if step == 0 then
             if sweepGlobalMetatable then
                 local sweepGlobalFields = sweepMetatableSnapshots.globalFields
-                -- Same rule as repairProtectedMetatable, and this is the site that actually fired: _G's
-                -- metatable carries __metatable=false from initNativeExecValidation, and it is the
-                -- first of the fifteen the sweep reaches, so it is what landed in
-                -- latchedHardTamperFinding and became the ban reason. The else branch below is the
-                -- field walk, which works in every runtime and must not be skipped over an identity
-                -- comparison the runtime cannot answer.
                 local globalMtOk, currentGlobalMetatable
                 if Trusted.metatableIntrospectionTrusted then
                     globalMtOk, currentGlobalMetatable = Trusted.pcall(Trusted.debug.getmetatable, globalEnvironment)
@@ -3347,18 +2553,7 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 'native-proxy-metatable'
             )
         end
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:publicNative') end -- DEBUG-PROFILERSCOPE
-        -- These two walks used to run whole on phase 0, which is what made one sub-tick in four
-        -- cost several times the others - the visible spike. They could not carry a `next` cursor
-        -- across sub-ticks because the second one removes entries as it goes, and resuming a cursor
-        -- on a removed key is how a sweep starts silently skipping the rest of its own baseline.
-        --
-        -- So the cursor is not carried: the key sets are snapshotted into arrays on phase 0 and
-        -- indexed by phase after that. An array index cannot be invalidated by a later deletion,
-        -- and every name is still visited exactly once per NATIVE_SLOT_GUARD_INTERVAL_MS.
-        --
-        -- A name that appears mid-period is picked up in the next one, which is exactly what
-        -- already happened to anything added after phase 0's walk had passed it.
+        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:publicNative') end
         if phase == 0 then
             publicBaselineKeyCount = 0
             for name in sweepNext, publicNativeBaseline do
@@ -3377,8 +2572,6 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
         for keyIndex = baselineFirst, baselineLast do
             local name = publicBaselineKeys[keyIndex]
             local expected = name ~= nil and sweepRawget(publicNativeBaseline, name) or nil
-            -- A name dropped from the baseline since the snapshot is not a finding, it is simply
-            -- gone; the second walk is what removes its backing entry.
             if expected ~= nil and sweepRawget(publicNativeBacking, name) ~= expected then
                 sweepRawset(publicNativeBacking, name, expected)
                 if reportTamper then reportTamper('public-native-backing', sweepTostring(name)) end
@@ -3396,10 +2589,8 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 if reportTamper then reportTamper('public-native-extra', sweepTostring(name)) end
             end
         end
-        -- Restore every framework/stdlib function the encrypted transport depends on. A simple
-        -- Lua wrapper cannot selectively spare heartbeat traffic without touching one of these.
-        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:globalFunctions') end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
+        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:globalFunctions') end
         local globalCount = #protectedGlobalFunctions
         local globalFirst = globalCount <= 0 and 1 or Trusted.math.floor(globalCount * phase / INTEGRITY_PHASES) + 1
         local globalLast = globalCount <= 0 and 0 or Trusted.math.floor(globalCount * (phase + 1) / INTEGRITY_PHASES)
@@ -3411,17 +2602,13 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 if reportTamper then reportTamper('global-native-slot', name) end
             end
         end
-        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:dynamicNames') end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
+        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:dynamicNames') end
         local dynamicCount = #PROTECTED_DYNAMIC_FUNCTION_NAMES
         local dynamicFirst = dynamicCount <= 0 and 1 or Trusted.math.floor(dynamicCount * phase / INTEGRITY_PHASES) + 1
         local dynamicLast = dynamicCount <= 0 and 0 or Trusted.math.floor(dynamicCount * (phase + 1) / INTEGRITY_PHASES)
         for dynamicIndex = dynamicFirst, dynamicLast do
             local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[dynamicIndex]
-            -- nativeSnapshot is updated together with every legitimate private wrapper install and
-            -- is independent from the table every detector reads. Treating the live private table
-            -- as its own authority let a retained debug/rawset capability replace a getter forever:
-            -- the watchdog then faithfully restored the attacker's function into _G as well.
             local privateExpected = nativeSnapshot[name]
             if privateExpected and protectedDynamicFunctions[name] ~= privateExpected then
                 protectedDynamicFunctions[name] = privateExpected
@@ -3433,12 +2620,8 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 if reportTamper then reportTamper('dynamic-native-slot', name) end
             end
         end
-        -- Non-static framework tables are not deep-frozen, but their public global identity is
-        -- still part of the baseline. This covers Citizen/Entity/Player/new artifact tables
-        -- without copying their live proxy contents.
-        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:tableIdentities') end -- DEBUG-PROFILERSCOPE
-        -- Small and hash-keyed, so it keeps the original cadence rather than being sliced.
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
+        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:tableIdentities') end
         local tableIdentitySweep = phase == 0 and originalTableIdentities or integrityEmptySet
         for tableName, original in sweepNext, tableIdentitySweep do
             if sweepRawget(globalEnvironment, tableName) ~= original then
@@ -3446,9 +2629,8 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 if reportTamper then reportTamper('global-library-slot', tableName) end
             end
         end
-        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:deepFreeze') end -- DEBUG-PROFILERSCOPE
-        -- Sliced by table, which carries the four member walks inside each one with it.
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
+        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:deepFreeze') end
         local freezeCount = #DEEP_FREEZE_TABLE_NAMES
         local freezeFirst = freezeCount <= 0 and 1 or Trusted.math.floor(freezeCount * phase / INTEGRITY_PHASES) + 1
         local freezeLast = freezeCount <= 0 and 0 or Trusted.math.floor(freezeCount * (phase + 1) / INTEGRITY_PHASES)
@@ -3499,11 +2681,8 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 end
             end
         end
-        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
         if step == 1 then
-            -- String method syntax (`value:sub(...)`) resolves through the shared string metatable
-            -- before it ever looks at the public `_G.string` slot. Repair the complete baseline instead
-            -- of only __index so an injected extra metamethod cannot become a hidden execution hook.
             if Trusted.metatableSnapshots.stringMetatable then
                 repairProtectedMetatable(
                     '',
@@ -3516,20 +2695,12 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 sweepRawset(trustedWailsTable, 'Native', Native)
                 if reportTamper then reportTamper('wails-native-slot', 'Native') end
             end
-            -- The legitimate proxy owns no raw keys at all. A curated purge list is structurally
-            -- incomplete (json/debug/Citizen/new artifact names used to survive); remove every shadow.
             for name in sweepNext, Native do
                 sweepRawset(Native, name, nil)
                 if reportTamper then reportTamper('native-shadow', sweepTostring(name)) end
             end
             local expectedBanPlayer = trustedBanPlayer
             if trustedDebugReferenceBaseline.banPlayerAuthorityA ~= nil then
-                -- Allocation-free restatement of the five-entry table plus 5x5 nested loop this used to
-                -- build on every sub-tick, four times a second, forever. Exactly the rewrite
-                -- ownerMajorityFive in the gameplay cycle already got, and for the same reason; this
-                -- copy was simply missed. Same 25 comparisons and the same tie rule - tally each of the
-                -- five by scanning all five, highest tally wins, first position wins a tie, which the
-                -- strict `>` preserves - with none of the 50 table indices and no per-tick table.
                 local authorityA = trustedDebugReferenceBaseline.banPlayerAuthorityA
                 local authorityB = trustedDebugReferenceBaseline.banPlayerAuthorityB
                 local authorityC = trustedDebugReferenceBaseline.banPlayerAuthorityC
@@ -3539,7 +2710,6 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 if authorityA == authorityB and authorityA == authorityC
                     and authorityA == authorityD and authorityA == authorityE
                 then
-                    -- Exact, not an approximation: five equal values necessarily tally five below.
                     bestCandidate, bestVotes = authorityA, 5
                 else
                     local votesA = (authorityA == authorityA and 1 or 0) + (authorityB == authorityA and 1 or 0)
@@ -3623,9 +2793,6 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
             end
         end
         if step == 2 then
-            -- DetectionConfig isn't in protectedWailsSlots (see its declaration above), so this is the
-            -- ONLY defense against both a hostile Wails.DetectionConfig = fake AND a rawset bypass -
-            -- restoring the last legitimately-issued readonly view, same as Transport just above.
             if trustedDetectionConfigView and sweepRawget(trustedWailsTable, 'DetectionConfig') ~= trustedDetectionConfigView then
                 sweepRawset(trustedWailsTable, 'DetectionConfig', trustedDetectionConfigView)
                 if reportTamper then reportTamper('wails-api-slot', 'DetectionConfig') end
@@ -3651,9 +2818,6 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                         if reportTamper then reportTamper('detection-config-public-backing', sweepTostring(key)) end
                     end
                 end
-                -- After the walk above the backing holds every baseline key, so it holds an extra key
-                -- exactly when it holds more keys. Counting is cheaper than a lookup per key; the
-                -- per-key walk that removes and reports the extras runs whenever there is one.
                 local backingCount = 0
                 for _ in sweepNext, trustedDetectionConfigPublicBacking do backingCount = backingCount + 1 end
                 if backingCount ~= baselineCount then
@@ -3667,13 +2831,6 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
             end
         end
         if step == 3 then
-            -- Public getmetatable(Wails) intentionally returns only WAILS_METATABLE_LOCK. Use the
-            -- privately captured debug primitive for identity/field repair so poisoning __metatable
-            -- cannot make setmetatable throw and kill this watchdog.
-            -- Same rule again. trustedWailsTable's __metatable is WAILS_METATABLE_LOCK rather than
-            -- false, which changes nothing: a runtime whose debug.getmetatable honours __metatable
-            -- hands back the lock instead of wailsMetatable, so this mismatched too - and took the
-            -- wails-metatable-field walk in the else branch down with it.
             local mtOk, currentWailsMetatable
             if Trusted.metatableIntrospectionTrusted then
                 mtOk, currentWailsMetatable = Trusted.pcall(Trusted.debug.getmetatable, trustedWailsTable)
@@ -3698,8 +2855,6 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 end
             end
         end
-        -- The closure verifier is split into four parts of its own; each takes one tick, so the
-        -- verifier as a whole still completes once per window.
         if step >= 4 and verifyTrustedPublicClosures then
             watchdogContextOk = verifyTrustedPublicClosures(step - 3) == true
         end
@@ -3707,8 +2862,6 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
             flushTamperReport()
         end
         end)
-        -- The pulse still advances once per 2s, as it did when one sub-tick carried the whole
-        -- window, and only when every tick of that window ran and every verifier part passed.
         if not integrityOk then
             integrityWindowOk = false
             reportScriptError('global-watchdog', integrityError)
@@ -3724,100 +2877,12 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
     end
 end)
 
--- ----------------------------------------------------------------------------
--- [1b/4] Native-call stack validation ("IsValidExecution", ported 2026-07-23 from the pre-rewrite
--- project's stuff/include.lua + stuff/client/main.lua — user-directed first-pass 1:1 port, meant to
--- be reworked afterward, not a final design). Different failure mode than the invoker/watchdog
--- above: that protects WHETHER a captured reference is still the expected one; this validates WHO
--- is actually calling a curated set of natives Wails' own code has no legitimate reason to ever
--- call (SetEntityHealth, CreateVehicle, CreatePed, SetPlayerInvincible, ...) by walking the Lua call
--- stack (debug.getinfo) and cross-checking it against the ACTUAL source file content on disk for
--- this resource — a call whose reported stack/line doesn't match real, unmodified source is treated
--- as injected code executing inside Wails' own environment. Same threat model as the boot invoker
--- above (code running inside Wails' own Lua VM that isn't Wails' own legitimate script), NOT a
--- player's own native-level mod menu below the Lua VM — that remains only reachable by
--- server-authoritative cross-checking (see the server file's live-state section).
---
--- ADAPTATIONS FROM THE ORIGINAL (disclosed, not silent):
--- - No LPH_* Luraph macros in this native-watch block. The selective performance hints below are
---   reserved for the heartbeat's isolated, arithmetic-heavy Poly1305 path; this event-driven
---   validation code does not justify exposing a wider surface for a marginal gain.
--- - No Configuration.Beta.AntiUnisolatedInjection/IgnoredExecutionPatterns gate. Wails receives
---   policy through its authenticated init channel, but deliberately does not accept customer-owned
---   hashes as bypasses for a mandatory anti-tamper boundary. The compatibility field remains in the
---   wire schema for predecessor configs and is intentionally not exposed in the Panel UI.
--- - Collapsed the original two-layer design (a shared include.lua stack-gathers, then calls across
---   an exports() boundary into main.lua's validator) into one direct function call — this project
---   is a single fused chunk, so the cross-resource export boundary the original needed doesn't
---   apply. Stack-depth offsets were re-derived for this shallower call shape, not copied verbatim
---   (the original's exact numbers are structurally tied to its extra indirection layer).
--- - Reports through the existing reportTamper()/flushTamperReport() aggregate pipeline
---   (wails:nativeTampered) instead of the original's separate Wails.DetectPlayer/AntiCrack.BlackList
---   path — this project doesn't have that pipeline, and this is the same signal category as every
---   other invoker finding above.
--- - Detection #8 (tamper-checks the original's own include.lua at a hardcoded line) dropped
---   outright — the file structure it defended doesn't exist in this fused-chunk layout.
--- - Native list trimmed to the concrete, unambiguous ones from the original (entity/ped/vehicle/
---   object manipulation natives, plus TriggerEvent/TriggerServerEvent/RegisterCommand/InvokeNative/
---   RenderScriptCams). Deliberately NOT wrapping pcall/xpcall/CreateThread/load: those are both
---   extremely hot-path (called constantly, including by this project's own Native.pcall/
---   Native.CreateThread-based code and by whatever gameplay detections get added to this file later
---   per CLAUDE.md) and structurally risky to self-wrap (this validator's own internals must never
---   go through a wrapped primitive they themselves gate, or every call recurses into itself).
---   Revisit if the rework pass wants them back with real profiling data.
--- - Its own dedicated periodic re-assert loop for the newly wrapped native slots, separate from the
---   invoker watchdog above — keeps this addition self-contained for the rework pass instead of
---   threading new state through the existing, already-dense watchdog body.
---
--- Host scheduler line-number whitelists were removed: they are private Cfx implementation details,
--- not a stable security contract. The durable boundary is the private coroutine lease plus exact
--- runtime-slot ownership; development-only source checks are limited to this resource's own file.
--- ----------------------------------------------------------------------------
-
--- REMOVED 2026-07-25 (native-provenance-by-C-check, was here as checkNativeProvenance +
--- PROTECTED_NATIVE_PROVENANCE_NAMES inside initNativeExecValidation below): re-arming it produced
--- a mass false-ban on the very first live join
--- (execution-anomaly-threshold:native-provenance:CancelEvent,DeleteObject,DeletePed,... - basically
--- the entire PROTECTED_NATIVE_PROVENANCE_NAMES set at once). This was not a targeting/logic bug
--- like the earlier same-day false-bans - the check's whole premise is false on this platform.
--- Confirmed against the real local FXServer install's own
--- citizen/scripting/lua/natives_server.lua: EVERY named native, including harmless framework calls
--- like GetGameTimer, is generated as `function Global.GetGameTimer() return
--- _in(0xa4ea0691, _rl) end` - a genuine LUA function calling Citizen.InvokeNative internally, never
--- a raw C function - and natives_loader.lua's `__index` metamethod resolves any not-yet-seen name
--- the same way (Citizen.LoadNative + load()). debug.getinfo(fn,'S').what therefore reports 'Lua'
--- for every legitimate native on this runtime, tampered or not - there is no threshold, set
--- difference, or log-only cooldown that fixes a check whose "trusted" case can never actually
--- happen. This is exactly the risk the original provenancePrimitives bootstrap comment already
--- flagged for game natives specifically ("Cfx can implement public bridges differently, a C-source
--- requirement risks false bans") - this feature ignored that same warning for the exact same class
--- of function. The independent native cross-check further down (compares a named native's return
--- value against a raw Citizen.InvokeNative call using the same hash, not debug.getinfo) does not
--- share this flaw and remains the real pre-boot cross-check defense.
-
--- Wrapped in a real function (not a plain do...end block): a bare `return` inside a do...end block
--- doesn't exit just that block, it exits the enclosing function/chunk - since this sits directly at
--- the top level of the file, an early `return` in a plain do...end would have silently aborted
--- everything after it (sections [2/3]/[3/3]/native-watch included). Caught in review before deploy.
 local function initNativeExecValidation()
-    -- No local shadow copies of Trusted.debug.getinfo/ipairs/pairs/string.find/string.match/
-    -- string.gsub/table.insert/table.remove here anymore (2026-07-25 cleanup) - this function
-    -- already closes over the single top-level Trusted table as an upvalue, a per-function shadow
-    -- of the exact same values added nothing but another place for the same name to drift.
     local trustedLoadResourceFile = protectedDynamicFunctions.LoadResourceFile
     local trustedGetResourceState = protectedDynamicFunctions.GetResourceState
     local trustedGetCurrentResourceName = protectedDynamicFunctions.GetCurrentResourceName
 
-    -- This validator is only useful when it can establish a real source/resource boundary. A
-    -- pre-bootstrap executor could previously nil one of these dynamic helpers: the invoker would
-    -- snapshot that absence and this function would silently return, leaving every protected native
-    -- and Citizen raw-dispatch entry unwrapped. That is an Anti-Unisolated-Execution bypass, not a
-    -- benign feature downgrade. Keep the client running so the ordinary heartbeat/transport path
-    -- can report the latched finding, but never make the disabled validator invisible.
     local function rejectNativeExecBootstrap(reason)
-        -- Missing/private host capabilities are a fail-closed runtime admission failure, not proof
-        -- that the player changed them. Without this validator the native-exec pulse never becomes
-        -- healthy, so the server keeps the player isolated and reconnects the session.
         reportScriptError('native-exec-bootstrap', reason)
     end
 
@@ -3879,22 +2944,13 @@ local function initNativeExecValidation()
         return
     end
 
-    -- GetResourceState is also used for every later source-file validation. Confirm its basic
-    -- contract up front instead of allowing a pre-bootstrap replacement to make every later
-    -- callsite look unverifiable or attacker-controlled.
     local stateOk, resourceState = Trusted.pcall(trustedGetResourceState, resourceName)
     if not stateOk or (resourceState ~= 'starting' and resourceState ~= 'started') then
         rejectNativeExecBootstrap('invalid-resource-state')
         return
     end
 
-    -- This resource deliberately has exactly one client script (fxmanifest.lua). Therefore any
-    -- non-Citizen caller of a protected execution native must resolve back to this single file.
-    -- Accepting a valid-looking line in an arbitrary other resource allowed a pre-loaded executor
-    -- to spoof that other resource's source metadata and satisfy the old content-only check.
     local WAILS_CLIENT_SCRIPT_PATH = 'stuff/client/client.lua'
-    -- Split the token so this scanner does not find its own source-code string literal and mark
-    -- the entire fused file as containing C-style comments.
     local C_COMMENT_OPEN = '/' .. '*'
 
     local CITIZEN_PREFIX = 'citizen:/scripting/lua/'
@@ -3903,12 +2959,6 @@ local function initNativeExecValidation()
     local BLACKLISTED_SOURCES = { ['[string ""]'] = true }
     local FUNCTION_START_TERMS = { 'function', 'CreateThread', 'SetTimeout', 'AddEventHandler' }
 
-    -- ----- caches (same shape as the original: hash-free string keys here for auditability, a
-    -- perf-only difference from the original's numeric hash - see the file's own header note) -----
-    -- siteValidityCache/activeLinesCache aren't LRU-tracked like the file caches below: their keys
-    -- are bounded by Wails' own static call sites (fixed source/line/funcName tuples), not by
-    -- anything an attacker can inflate, so unbounded growth isn't realistically reachable - the
-    -- size cap below is a cheap safety valve, not a load-bearing defense.
     local siteValidityCache = {}
     local activeLinesCache = {}
     local UNBOUNDED_CACHE_SAFETY_CAP = 5000
@@ -3948,11 +2998,6 @@ local function initNativeExecValidation()
         end
     end
 
-    -- The canonical handler seal is constructed after this validator. Registering these callbacks
-    -- through the raw Cfx bridge here made them look like foreign pre-existing handlers when the
-    -- later resource lifecycle callbacks were sealed, producing a clean-client permanent ban.
-    -- Stage the callback behind three identities during the non-yielding bootstrap and admit it
-    -- through internalAddEventHandler as soon as the ledger exists.
     Trusted.rawset(privateInternalApis, 'NativeExecResourceCacheHandler', clearResourceCaches)
     Trusted.rawset(
         trustedDebugReferenceBaseline,
@@ -4025,21 +3070,8 @@ local function initNativeExecValidation()
         return lines, hasComments
     end
 
-    -- Source-line provenance is useful in the unobfuscated development artifact, but Luraph
-    -- deliberately collapses/rebuilds those line tables. Trying to guess individual valid
-    -- callsites from a token such as `_ENV`/`getfenv` inside one huge generated line made the
-    -- validator both bypassable and prone to banning legitimate production calls.
-    --
-    -- The build marker is the authoritative switch for source-line validation. Guessing Luraph
-    -- from line counts/line lengths made protection behavior depend on the obfuscator's output
-    -- formatting and could route a legitimate production build through development-only source
-    -- checks. The private coroutine lease remains mandatory in both modes, so setting this flag
-    -- cannot make an external coroutine authorized.
     local obfuscatedClientArtifact = LPH_OBFUSCATED == true
 
-    -- debug.getinfo doesn't count lines inside C-style /* */ comments the way the raw file does,
-    -- so the "slow path" below remaps a reported line number onto the real file line when a file
-    -- is known to contain any - same reasoning as the original.
     local function doesLineContainString(resource, fileName, lineNumber, stringToFind)
         if not resource or not fileName or Trusted.type(lineNumber) ~= 'number' or lineNumber <= 0 then
             return nil, false
@@ -4058,7 +3090,6 @@ local function initNativeExecValidation()
         for _, line in Trusted.ipairs(lines) do
             local trimmedLine = Trusted.string.match(line, '^%s*(.-)%s*$') or ''
             if Trusted.string.sub(trimmedLine, 1, 2) == '--' or Trusted.string.sub(trimmedLine, 1, 4) == '--[[' then
-                -- comment line, does not count
             else
                 if not inComment and Trusted.string.sub(trimmedLine, 1, 2) == C_COMMENT_OPEN then inComment = true end
                 if inComment and Trusted.string.match(trimmedLine, '%*/$') then inComment = false end
@@ -4090,21 +3121,10 @@ local function initNativeExecValidation()
         local cached = activeLinesCache[cacheKey]
         if cached and cached.hash == activeLinesHash then return cached.isValid end
 
-        -- FXServer's own internal scripting files (scheduler.lua etc.) are genuinely trustworthy
-        -- and never '@'-prefixed, so they'd otherwise hit the "can't resolve a resource file" path
-        -- right below - carve them out explicitly first, same as isCallSiteValid does.
         if Trusted.string.sub(info.short_src, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then return true end
 
         local resource, fileName = getResourceAndFileNamesOfSource(info.short_src)
         if not resource or not fileName then
-            -- Closes a bypass found during adversarial self-review 2026-07-23 (fixed 2026-07-24):
-            -- this used to `return true` here - "can't cross-check a dynamically-loaded chunk's
-            -- content against a real file, so assume it's fine" - which meant ANY caller whose own
-            -- containing function came from an anonymous load()/loadstring() chunk skipped this
-            -- entire structural check with zero scrutiny (ported faithfully from the original,
-            -- which has the exact same shortcut). None of the natives this file wraps have any
-            -- legitimate reason to ever be called from a dynamically-loaded chunk within Wails' own
-            -- resource, so "can't verify" now fails closed instead of auto-passing.
             activeLinesCache[cacheKey] = { isValid = false, hash = activeLinesHash }
             trackCacheEntry(activeLinesCacheByResource, resourceName, cacheKey)
             return false
@@ -4147,9 +3167,6 @@ local function initNativeExecValidation()
         return isValid
     end
 
-    -- info4/fullSource params dropped: the original CheckIsValidExecution(resourceName, info4,
-    -- fullSource, source, currentLine, funcName, nativeName) never actually read either of them in
-    -- its body either (confirmed against the source this was ported from) - not a behavior change.
     local function isCallSiteValid(source, currentLine, funcName)
         local cacheKey = Trusted.table.concat(
             { Trusted.tostring(source), Trusted.tostring(funcName), Trusted.tostring(currentLine) }, '|')
@@ -4162,11 +3179,6 @@ local function initNativeExecValidation()
             return true
         end
 
-        -- Closes the same bypass as validateActiveLines above (adversarial self-review 2026-07-23,
-        -- fixed 2026-07-24): loadCall used to auto-pass here too - "can't check a dynamically-loaded
-        -- chunk's content against a real file" defaulted to trusting it rather than rejecting it.
-        -- None of the natives this validates have any legitimate reason to be called from a
-        -- dynamically-loaded chunk within Wails' own resource, so fail closed instead.
         local resource, fileName, loadCall = getResourceAndFileNamesOfSource(source)
         if loadCall then
             siteValidityCache[cacheKey] = false
@@ -4207,9 +3219,6 @@ local function initNativeExecValidation()
         return nil, nil
     end
 
-    --- Returns isValid, shortReason (shortReason is nil when isValid). Ported detection numbering
-    --- kept as-is (with #8 dropped, see the block header) purely so this stays cross-referenceable
-    --- against the original during the rework pass.
     local function validateNativeCallStack(funcName, stacks, additionalStacks)
         additionalStacks = additionalStacks or 0
         local wrapperFrame = stacks[1 + additionalStacks] or {}
@@ -4219,19 +3228,10 @@ local function initNativeExecValidation()
 
         local functionToCheck = (info2.name and info2.name ~= '?' and info2.name ~= '') and info2.name or funcName
 
-        -- DETECTION #4: a real Lua tail call removes its caller from the stack. `name == nil` is
-        -- not evidence of that: ordinary anonymous callbacks invoked through pcall/xpcall have no
-        -- inferable name either. Lua 5.4 exposes the actual condition through `istailcall` on the
-        -- callee frame (requested by gatherStack's `t` option), so use that authoritative bit.
         if wrapperFrame.istailcall == true then
             return false, 'exec#4:' .. funcName
         end
 
-        -- gatherStack(2) runs inside a helper called by the native wrapper. Entry 1 is therefore
-        -- the wrapper and entry 2 is the real immediate caller. The legacy checks below mostly
-        -- inspect entry 3 (the caller's parent), which made a Citizen scheduler parent an
-        -- accidental allow-all. Validate the immediate callsite first and fail closed before any
-        -- parent-frame shortcut can run.
         local directCaller = stacks[2 + additionalStacks] or {}
         local directSource = directCaller.short_src
         if Trusted.type(directSource) ~= 'string'
@@ -4253,14 +3253,6 @@ local function initNativeExecValidation()
             return false, 'exec-direct-callsite:' .. funcName
         end
 
-        -- Retired detection #6: exact line tuples inside Cfx's scheduler.lua/deferred.lua are not
-        -- an API contract and shifted in newer artifacts. A few coincidental matches could arm the
-        -- old global calibration counter and then reject every legitimate callback using a shifted
-        -- tuple. Resource ownership, private coroutine enrolment, exact protected-slot fencing and
-        -- the remaining callsite checks provide the stable boundaries; host file line numbers do
-        -- not participate in enforcement.
-
-        -- DETECTION #7: Luraph obfuscation bypass attempt.
         if info.source and Trusted.string.find(info.source, 'Luraph', 1, true) then
             if not Trusted.string.match(info.source, '^Luraph%s+$') or
                info.linedefined ~= 1 or info.currentline ~= 1 or info.lastlinedefined ~= 1 then
@@ -4268,26 +3260,14 @@ local function initNativeExecValidation()
             end
         end
 
-        -- DETECTION #3: blacklisted source (e.g. an anonymous load()'d string).
         if BLACKLISTED_SOURCES[info.short_src] then
             return false, 'exec#3:' .. funcName
         end
 
-        -- DETECTION #1: unknown/undeterminable source ("Macho"-style injection). short_src == '?'
-        -- means Lua could not resolve ANY source info for this call - by construction that should
-        -- never legitimately happen for one of the natives this file wraps (Wails' own code never
-        -- calls any of them - confirmed by scanning the whole file for bare call sites). Found
-        -- during a second adversarial review pass (2026-07-24): this used to only reject when
-        -- source == '=?' AND info2.name was present too (ported verbatim from the original); a
-        -- short_src=='?' call that didn't also match those two extra conditions fell through to the
-        -- later early-exit below and was auto-trusted. Closed by making short_src=='?' alone
-        -- sufficient here, and removing it from that later early-exit (which now only carves out
-        -- genuinely trustworthy citizen:/ sources, not "unknown for any reason").
         if info.short_src == '?' then
             return false, 'exec#1:' .. funcName
         end
 
-        -- DETECTION #1.3-#1.6: injected-coroutine variants, all anchored at the scheduler's wrap().
         local level, levelInfo = searchInStacksDesc(stacks, 'citizen:/scripting/lua/scheduler.lua', 64, 69, 67, 'wrap')
         if level and levelInfo then
             local underInfo = stacks[level - 1]
@@ -4319,14 +3299,10 @@ local function initNativeExecValidation()
             end
         end
 
-        -- short_src == '?' is deliberately NOT carved out here anymore - detection #1 above is now
-        -- the sole authority on that case and already returned false for it if reached this far.
         if Trusted.string.sub(info.short_src, 1, CITIZEN_PREFIX_LEN) == CITIZEN_PREFIX then
             return true
         end
 
-        -- Function-boundary validation: the caller's own containing function must really look like
-        -- a function in this resource's real source (start/end/name/active-lines all cross-checked).
         if info.what == 'Lua' and info.namewhat ~= 'metamethod' and info2.namewhat ~= '' and
            info.linedefined > 0 and info.lastlinedefined > 0 and info.short_src and info.short_src ~= '?' and
            (funcName ~= 'pcall' or info4.name ~= 'require') then
@@ -4355,7 +3331,6 @@ local function initNativeExecValidation()
             end
         end
 
-        -- DETECTION #2: main-chunk injection.
         if info.what == 'main' and (info.namewhat == 'upvalue' or (not info.name and info.namewhat == '')) and
            info.linedefined == 0 and info.lastlinedefined == 0 and info.currentline > 0 then
             local shortSrc = info.short_src
@@ -4368,15 +3343,12 @@ local function initNativeExecValidation()
         return true
     end
 
-    -- Reusable stack buffer, cleared and refilled per call to avoid a table allocation on every
-    -- single wrapped native invocation.
     local stackBuffer = {}
     local stackBufferSize = 0
     local function gatherStack(startLevel)
         for i = 1, stackBufferSize do stackBuffer[i] = nil end
         stackBufferSize = 0
         for i = startLevel, startLevel + 24 do
-            -- Only frame 3 feeds validateActiveLines; all frames still need source/name/line/tail data.
             local info = Trusted.debug.getinfo(i, i == startLevel + 2 and 'SnlLt' or 'Snlt')
             if not info then break end
             stackBuffer[i - startLevel + 1] = info
@@ -4385,7 +3357,6 @@ local function initNativeExecValidation()
         return stackBuffer
     end
 
-    -- ----- native wrapping -----
     local wrappedNativeWrappers = {}
     local wrappedCitizenMembers = {}
     local wrappedDebugMembers = {}
@@ -4395,16 +3366,6 @@ local function initNativeExecValidation()
         HB_Event_Token = true,
     }
 
-    -- Cfx writes every lazily generated named native back into the receiver table. A preboot
-    -- injector could therefore resolve an otherwise-unlisted setter before this chunk starts and
-    -- leave the resulting `@NativeName.lua` stub in `_G`: the bootstrap snapshot would preserve
-    -- that raw slot, while the curated PROTECTED_EXEC_NATIVES list below would never wrap it. The
-    -- post-bootstrap `__index` deny gate cannot help because no lookup is needed anymore.
-    --
-    -- Apply the cheap coroutine-membership gate to EVERY genuine pre-resolved Cfx native stub,
-    -- not just the curated high-risk names. Curated entries still receive the heavier source/stack
-    -- validator below. Framework functions from scheduler.lua are deliberately excluded; their
-    -- source is `citizen:/...`, not Cfx's exact per-native `@<name>.lua` stub identity.
     local function protectPreResolvedNative(name, original)
         local privateWrapper = function(...)
             local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
@@ -4438,14 +3399,9 @@ local function initNativeExecValidation()
         end
     end
 
-    --- Wraps globalEnvironment[name] so every call is validated against the current Lua call stack
-    --- before the real native runs. A rejected call is reported (aggregated, see reportTamper
-    --- above) and NEVER reaches the real native - unlike the read-only watchdog above, this can
-    --- actively block, since a legitimate caller inside Wails' own resource is never expected to
-    --- hit these detections in the first place.
     local function protectNative(name)
         local original = globalEnvironment[name]
-        if Trusted.type(original) ~= 'function' then return end -- not present on this build, skip
+        if Trusted.type(original) ~= 'function' then return end
 
         local privateWrapper = function(...)
             local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
@@ -4461,9 +3417,6 @@ local function initNativeExecValidation()
                 end
             end
             if not obfuscatedClientArtifact then
-                -- Level 1 = this wrapper itself, so real callers start at level 2. Source-line
-                -- validation is intentionally a development-artifact proof only; see the
-                -- obfuscatedClientArtifact explanation above.
                 local stacks = gatherStack(2)
                 local callOk, isValid, reason = Trusted.pcall(validateNativeCallStack, name, stacks, 0)
                 if not callOk or not isValid then
@@ -4477,8 +3430,6 @@ local function initNativeExecValidation()
         end
 
         wrappedNativeWrappers[name] = Trusted.PublicSurface.deny
-        -- Keep private call baselines aligned with the guarded wrapper, while both public watchdogs
-        -- use PublicSurface.globalOverrides and restore only the zero-upvalue deny function.
         nativeSnapshot[name] = privateWrapper
         if protectedDynamicFunctions[name] ~= nil then
             protectedDynamicFunctions[name] = privateWrapper
@@ -4488,37 +3439,7 @@ local function initNativeExecValidation()
         Trusted.rawset(globalEnvironment, name, Trusted.PublicSurface.deny)
     end
 
-    -- Entity/ped/vehicle/object manipulation natives Wails' own code has no legitimate reason to
-    -- ever call, plus a handful of moderate-frequency control-flow natives from the original list.
-    -- See the block header for which natives were deliberately left out and why.
-    --
-    -- TriggerServerEvent is deliberately NOT in this list (removed 2026-07-24, caused a real false
-    -- ban on join - root-caused below). It's also listed in protectedGlobalFunctions above, whose
-    -- watchdog restores _G[name] back to nativeSnapshot[name] (the ORIGINAL unwrapped native) every
-    -- tick. protectNative below only ever sets the raw global, never nativeSnapshot - so that
-    -- watchdog kept undoing this one's wrapper, and THIS block's own watchdog kept reinstalling it
-    -- right back, every single tick, forever: two watchdogs fighting over the same slot, each firing
-    -- reportTamper on every flip (global-native-slot vs native-exec-shadow). That's a continuous
-    -- stream of aggregated findings that inevitably flushes into wails:nativeTampered and bans -
-    -- confirmed in the wild as "native-exec-shadow:TriggerServerEvent" on every join. The
-    -- load()/loadstring() wrappers below hit the exact same nativeSnapshot conflict but were fixed
-    -- correctly (nativeSnapshot[name] = wrapper, so the existing watchdog defends OUR wrapper
-    -- instead of fighting it) - that fix should have been applied here too, but TriggerServerEvent
-    -- carries a stronger reason to just leave it unwrapped entirely: Native.TriggerServerEvent is
-    -- the delivery path for EVERY encrypted secure-transport frame (heartbeat acks, detection
-    -- reports, evidence chunks, webrtc signaling - see the secure_transport_packet handler further
-    -- down). Routing that hot, mission-critical path through a validator still this freshly-written
-    -- is a worse trade than losing native-exec stack validation for this one native; the existing
-    -- protectedGlobalFunctions watchdog already covers "is the reference still correct" for it.
-    -- 'InvokeNative' (bare global) deliberately NOT here (removed 2026-07-24, fourth adversarial
-    -- review pass) - it was a no-op. The real low-level native-dispatch mechanism underneath every
-    -- named native is Citizen.InvokeNative (a table member, not a bare global) - confirmed via
-    -- existing precedent in server.lua, which already treats Citizen.InvokeNative as the trusted
-    -- reference for its own debug-tool detection. protectNative's own safety guard
-    -- (`if type(original) ~= 'function' then return end`) meant wrapping the nonexistent bare
-    -- global silently did nothing, giving a false sense of coverage. See protectCitizenNative below
-    -- for the real fix - closes what would otherwise be a near-total bypass of every native this
-    -- file wraps (Citizen.InvokeNative(rawHash, ...) skips every one of these named wrappers).
+    -- CancelEvent and SetNuiFocus are not in here on purpose
     local PROTECTED_EXEC_NATIVES = {
         'TriggerEvent', 'TriggerLatentServerEvent', 'RegisterCommand',
         'RenderScriptCams',
@@ -4529,15 +3450,9 @@ local function initNativeExecValidation()
         'CreateObject', 'CreateObjectNoOffset', 'CreateVehicle', 'CreatePed',
         'CreatePedInsideVehicle', 'ClonePed', 'ClonePedEx', 'SpawnVehicle', 'SpawnObject',
         'SetStateBagValue',
-        -- Added 2026-07-25 (Codex bypass review): weapon/movement/vehicle-cheat natives that were
-        -- reachable completely unchecked - not listed here, not in PROTECTED_DYNAMIC_FUNCTION_NAMES
-        -- either, so neither call-gated nor even identity-watchdogged. Same "Wails' own code never
-        -- legitimately calls these" reasoning as the rest of this list.
         'GiveWeaponToPed', 'AddAmmoToPed', 'SetPedInfiniteAmmo', 'SetRunSprintMultiplierForPlayer',
         'SetPedMoveRateOverride', 'SetEntityVelocity', 'ApplyForceToEntity',
         'SetVehicleCheatPowerIncrease', 'NetworkSetInSpectatorMode', 'SetNightvision', 'AddExplosion',
-        -- Same class, second pass: common movement/collision, weapon/ammo and vehicle-state setters
-        -- that a same-environment executor would otherwise be able to call by name from Wails.
         'SetEntityCollision', 'SetEntityCompletelyDisableCollision', 'SetEntityNoCollisionEntity',
         'FreezeEntityPosition', 'SetEntityAlpha', 'ResetEntityAlpha',
         'SetPedArmour', 'SetPedMaxHealth', 'SetEntityMaxHealth', 'SetPedCanRagdoll',
@@ -4546,22 +3461,10 @@ local function initNativeExecValidation()
         'ModifyVehicleTopSpeed', 'SetVehicleEnginePowerMultiplier', 'SetVehicleEngineTorqueMultiplier',
         'SetVehicleFixed', 'SetVehicleEngineHealth', 'SetVehicleBodyHealth', 'SetVehicleUndriveable',
         'NetworkResurrectLocalPlayer', 'ResurrectPed', 'ClearPedTasksImmediately',
-        -- Already hidden from Wails.Native, but the named global wrappers also need a call gate:
-        -- generated CFX native wrappers retain their own pre-Wails raw dispatcher and therefore do
-        -- not pass through the later Citizen.InvokeNative wrapper.
         'QuitGame', 'ToggleUsePickupsForPlayer', 'DisableVehicleWeapon',
         'SetEntityAsMissionEntity', 'DeleteVehicle', 'DeleteObject', 'DeletePed',
         'RemoveWeaponFromPed', 'DeleteEntity', 'DetachEntity',
         'SetWeaponDamageModifier', 'ClearPedLastWeaponDamage', 'ClearEntityLastWeaponDamage',
-        -- CancelEvent remains pinned and private, but must not use the native-exec stack gate.
-        -- FiveM can invoke its client event-cancellation path through an opaque host callback with
-        -- no stable Lua source/line. Treating that shape as a direct executor source produced the
-        -- live false reconnect `exec-direct-source:CancelEvent` even after all managed-resource
-        -- hooks were uninstalled. The ordinary identity watchdog and the server-authoritative
-        -- transport/heartbeat checks remain in force; only this non-attributable stack heuristic
-        -- is removed.
-        -- Wails' identifier bootstrap calls the private pre-captured references. No user detection
-        -- needs resource-KVP mutation or enumeration.
         'GetResourceKvpString', 'GetResourceKvpInt', 'GetResourceKvpFloat',
         'SetResourceKvp', 'SetResourceKvpNoSync', 'SetResourceKvpInt', 'SetResourceKvpIntNoSync',
         'SetResourceKvpFloat', 'SetResourceKvpFloatNoSync', 'DeleteResourceKvp',
@@ -4569,24 +3472,14 @@ local function initNativeExecValidation()
     }
     for i = 1, #PROTECTED_EXEC_NATIVES do
         local name = PROTECTED_EXEC_NATIVES[i]
-        -- The existing user-authored NoClip recovery path legitimately uses SetEntityCoords.
-        -- Every other setter/control primitive is private to the gate and must not be discoverable
-        -- through the convenience Wails.Native proxy.
         if name ~= 'SetEntityCoords' then PRIVATE_NATIVE_KEYS[name] = true end
         protectNative(name)
     end
 
-    -- load()/loadstring() previously used a validating wrapper to reject forged debug chunk names.
-    -- The wrapper itself retained the raw compiler and Trusted, so a pre-saved genuine
-    -- debug.getupvalue turned the guard into a capability extractor. This fused resource has no
-    -- legitimate runtime compiler call at all: deny the complete public surface instead.
     local function protectLoadFunction(name)
         local original = globalEnvironment[name]
-        if Trusted.type(original) ~= 'function' then return end -- not present on this build (e.g. loadstring on Lua 5.4), skip
+        if Trusted.type(original) ~= 'function' then return end
 
-        -- This fused chunk never legitimately loads post-bootstrap Lua. A validating public wrapper
-        -- would retain both the raw compiler and Trusted through Lua upvalues; deny the capability
-        -- outright and keep no callable public path to the original.
         wrappedNativeWrappers[name] = Trusted.PublicSurface.denyLoader
         nativeSnapshot[name] = Trusted.PublicSurface.denyLoader
         Trusted.PublicSurface.globalOverrides[name] = Trusted.PublicSurface.denyLoader
@@ -4597,10 +3490,6 @@ local function initNativeExecValidation()
     protectLoadFunction('load')
     protectLoadFunction('loadstring')
 
-    -- This fused resource has no legitimate post-bootstrap file loader. Unlike load(), these APIs
-    -- can manufacture caller-controlled source identities without passing through the chunkname
-    -- wrapper above. Install a blocker even when the artifact exposed no function at boot, so a
-    -- preboot nil -> late restore cannot silently re-open either path.
     local blockedFileLoader = Trusted.PublicSurface.denyLoader
     for _, name in Trusted.ipairs({ 'loadfile', 'dofile' }) do
         wrappedNativeWrappers[name] = blockedFileLoader
@@ -4609,11 +3498,6 @@ local function initNativeExecValidation()
         Trusted.rawset(globalEnvironment, name, blockedFileLoader)
     end
 
-    -- Event/NUI registration and runtime bridges are deny-only on the public surface. The previous
-    -- wrappers closed directly over a reusable capability, the raw original and a mutable nesting
-    -- counter. A debug.getupvalue reference held before Wails boot could read those values without
-    -- changing any watched slot. Core registrations now use privateInternalApis directly below;
-    -- this single blocker has no upvalues at all.
     local blockedInternalApi = Trusted.PublicSurface.deny
     local function protectInternalApi(name)
         wrappedNativeWrappers[name] = blockedInternalApi
@@ -4639,31 +3523,6 @@ local function initNativeExecValidation()
         protectInternalApi(name)
     end
 
-    -- Added 2026-07-25 (Codex bypass review). TriggerServerEventInternal/TriggerEventInternal/
-    -- TriggerLatentServerEventInternal/RegisterResourceAsEventHandler sit one layer below the public
-    -- TriggerServerEvent/TriggerEvent/AddEventHandler/RegisterNetEvent wrappers protectInternalApi
-    -- guards above - CFX's own scheduler.lua implements those public functions by calling straight
-    -- into these bridges. Until now the four were only in PROTECTED_DYNAMIC_FUNCTION_NAMES (identity
-    -- watchdog: restores the reference if overwritten) but never call-gated, so a pre-saved raw
-    -- reference to e.g. TriggerServerEventInternal fires an arbitrary server net event directly,
-    -- completely skipping the guarded high-level API.
-    --
-    -- protectNative's generic validateNativeCallStack cannot be reused here: it explicitly REJECTS a
-    -- direct citizen:-prefixed caller (see 'exec-direct-citizen' above) - correct for natives like
-    -- SetEntityHealth, where scheduler.lua calling directly would itself be anomalous, but backwards
-    -- for these four, where scheduler.lua calling directly is the ONLY legitimate shape (that's
-    -- literally how CFX implements TriggerServerEvent/AddEventHandler/RegisterNetEvent under the
-    -- hood). Wails' own code never calls any of these four directly - the sole exception,
-    -- TriggerServerEventInternal's fast path above (trustedTriggerServerEventInternal), captures its
-    -- reference from protectedDynamicFunctions BEFORE this wrapper installs and never touches the
-    -- global again, so it is unaffected by anything below. The correct polarity is therefore inverted
-    -- from protectNative: allow only when the immediate caller is genuinely citizen:-sourced, reject
-    -- and report everything else.
-    --
-    -- nativeSnapshot/protectedDynamicFunctions are kept in sync with the wrapper (same fix protectNative
-    -- already applies) - otherwise the general invoker watchdog would restore the raw original every
-    -- tick while this wrapper reinstalls itself, the exact two-watchdogs-fighting bug documented above
-    -- for TriggerServerEvent (continuous reportTamper flapping that flushes into a guaranteed ban).
     local blockedEventBridge = Trusted.PublicSurface.deny
     local function protectEventBridge(name)
         wrappedNativeWrappers[name] = blockedEventBridge
@@ -4682,20 +3541,12 @@ local function initNativeExecValidation()
         protectEventBridge(name)
     end
 
-    -- The InvokeNative/GetNative/LoadNative family recreates or directly exposes raw native
-    -- dispatch. Wails captured the exact internal primitives in Trusted.Citizen before touching the
-    -- live Citizen table, so no public caller needs these members. They are deny-only rather than
-    -- validating wrappers: any wrapper capable of forwarding would itself retain the raw dispatcher
-    -- in a Lua upvalue that a pre-saved genuine debug.getupvalue could extract.
     local function protectCitizenNative(name)
         local citizenTable = nativeSnapshot.Citizen
         if Trusted.type(citizenTable) ~= 'table' then return end
         local original = citizenTable[name]
         if Trusted.type(original) ~= 'function' then return end
 
-        -- Wails' raw dispatcher was captured in Trusted.Citizen before this public live table was
-        -- changed. Publishing a validating wrapper here would hand a pre-saved debug.getupvalue the
-        -- raw dispatcher and the entire Trusted table. The public dispatcher is therefore deny-only.
         wrappedCitizenMembers[name] = Trusted.PublicSurface.deny
         Trusted.rawset(citizenTable, name, Trusted.PublicSurface.deny)
     end
@@ -4705,27 +3556,11 @@ local function initNativeExecValidation()
     protectCitizenNative('GetNative')
     protectCitizenNative('LoadNative')
 
-    -- CreateThread is public-denied from the first synchronous bootstrap pass; Wait remains the
-    -- genuine scheduler primitive because yielding by itself grants no Wails coroutine membership.
     if Trusted.type(nativeSnapshot.Citizen) == 'table' then
         wrappedCitizenMembers.CreateThread = Trusted.PublicSurface.deny
         wrappedCitizenMembers.Wait = Trusted.Citizen.Wait
     end
 
-    -- Every OTHER Citizen member, blanket cheap identity-only re-assertion (2026-07-25, user request
-    -- after the CreateThread/Wait incident: "wirklich ALLES was möglich ist"). This list was pulled
-    -- directly from FXServer's own real scripting runtime (grepped every `Citizen\.\w+` reference
-    -- across citizen/scripting/lua/{scheduler,natives_loader,natives_server,graph}.lua on the actual
-    -- local FXServer install, not guessed from memory or documentation) - it is the authoritative
-    -- set of members that exist at all, not a curated guess. These are ordinary runtime helpers, not
-    -- Wails-authored forwarding wrappers, so they retain their boot identities and get cheap
-    -- capture-once/restore-if-diverged coverage only.
-    --
-    -- AwaitSentinel is expected to be a no-op here: scheduler.lua calls it once at its own load time
-    -- and immediately sets `Citizen.AwaitSentinel = nil` afterwards (confirmed in the same real
-    -- source), so by the time this file's invoker runs it is already nil, not a function - the
-    -- Trusted.type guard below simply skips it, same as it would for any other absent/renamed member
-    -- on a future FXServer artifact.
     local CITIZEN_REMAINING_WATCHED_MEMBERS = {
         'Await', 'AwaitSentinel', 'CanonicalizeRef', 'ClearTimeout', 'CreateThreadNow',
         'GetFunctionReference', 'Graph', 'InvokeFunctionReference', 'PointerValueFloat',
@@ -4745,12 +3580,6 @@ local function initNativeExecValidation()
         end
     end
 
-    -- The scheduler installs these host callbacks before any resource script starts and keeps its
-    -- real routines in private locals. Wails never has a legitimate reason to replace them later.
-    -- Leaving the public setters callable lets injected Lua replace the entire event dispatcher or
-    -- function-reference machinery without changing a table member, so an identity watchdog alone
-    -- cannot observe the attack. Trap the invocation itself and keep the slots re-asserted by the
-    -- wrappedCitizenMembers watchdog below.
     local function blockCitizenRuntimeSetter(name)
         local citizenTable = nativeSnapshot.Citizen
         if Trusted.type(citizenTable) ~= 'table' then return end
@@ -4772,9 +3601,6 @@ local function initNativeExecValidation()
         blockCitizenRuntimeSetter(name)
     end
 
-    -- Once this fused chunk has finished creating its fixed set of top-level threads, public
-    -- CreateThread becomes deny-only. Internal runtime paths retain Trusted.Citizen.CreateThread.
-    -- This prevents post-boot injected code from enrolling its own coroutine in the registry above.
     local blockedPublicCreateThread = Trusted.PublicSurface.deny
     Trusted.lockPublicThreadCreation = function()
         wrappedCitizenMembers.CreateThread = blockedPublicCreateThread
@@ -4792,16 +3618,6 @@ local function initNativeExecValidation()
         end
     end
 
-    -- Upvalue mutation bypasses every public-slot identity check: the function object stays exactly
-    -- the same while debug.setupvalue swaps its private dependencies. Protect the introspection and
-    -- mutation entry points themselves. Wails never legitimately calls these PUBLIC debug members
-    -- (its integrity code holds private references captured above), so this boundary is intentionally
-    -- stricter than the general native validator: only a direct Citizen-internal caller is allowed.
-    -- Injected/resource code is blocked, latched and reported before the debug primitive can run.
-    --
-    -- Updating frozenTableBackings is essential: Wails.Native.debug is a readonly proxy over that
-    -- backing. Leaving the original C function there would hand an attacker the exact bypass again
-    -- even after the public global debug table was wrapped.
     local function protectDebugFunction(name)
         local debugTable = originalTableIdentities.debug
         local debugBacking = frozenTableBackings.debug
@@ -4815,9 +3631,6 @@ local function initNativeExecValidation()
         local original = Trusted.rawget(debugTable, name)
         if Trusted.type(original) ~= 'function' then return end
 
-        -- Citizen's scheduler and Wails both captured private references before this point. Keep the
-        -- public table as a zero-upvalue deny surface; a reporting wrapper would itself expose its
-        -- reportTamper/Trusted dependency graph to a pre-saved genuine debug.getupvalue.
         wrappedDebugMembers[name] = Trusted.PublicSurface.deny
         debugBacking[name] = Trusted.PublicSurface.deny
         debugBaseline[name] = Trusted.PublicSurface.deny
@@ -4833,18 +3646,10 @@ local function initNativeExecValidation()
         protectDebugFunction(PROTECTED_DEBUG_FUNCTIONS[i])
     end
 
-    -- A generated named-native Lua stub commonly retains the raw dispatcher in its own upvalues.
-    -- Even read-only natives therefore cannot remain in public _G after an attacker had a chance to
-    -- save the genuine debug.getupvalue before this resource booted. Wails already captured every
-    -- reviewed callable in nativeSnapshot/protectedDynamicFunctions and the lexical Wails.Native
-    -- proxy; replace the public aliases only. This deliberately happens after all specialized
-    -- installers above have captured/constructed their private values.
     for i = 1, #PROTECTED_DYNAMIC_FUNCTION_NAMES do
         local name = PROTECTED_DYNAMIC_FUNCTION_NAMES[i]
         if Trusted.type(protectedDynamicFunctions[name]) == 'function' then
             if name == 'DuplicateFunctionReference' or name == 'DeleteFunctionReference' then
-                -- MsgPack decoding and its __gc finalizer run before/outside Wails callback leases.
-                -- Keep the raw runtime helper instead of routing it through a stack/coroutine gate.
                 local runtimeOriginal = protectedDynamicFunctions[name]
                 wrappedNativeWrappers[name] = runtimeOriginal
                 nativeSnapshot[name] = runtimeOriginal
@@ -4859,12 +3664,6 @@ local function initNativeExecValidation()
         end
     end
 
-    -- Cfx's global metatable lazily resolves named natives through __index and writes the result
-    -- into whatever receiver table it is given. Calling that raw metamethod with a disposable
-    -- receiver previously returned an unwrapped native without changing any watched _G slot.
-    -- Every native Wails legitimately needs has already been resolved above. Replace the loader
-    -- with a no-upvalue deny function instead of publishing a guard closure which itself retains
-    -- the original loader and all private native baselines through debug.getupvalue.
     if Trusted.type(Trusted.metatableSnapshots.globalMetatable) ~= 'table' then
         rejectNativeExecBootstrap('missing-global-metatable')
         return
@@ -4879,10 +3678,6 @@ local function initNativeExecValidation()
     Trusted.metatableSnapshots.globalFields.__index = blockedGlobalNativeIndex
     Trusted.metatableSnapshots.globalFields.__metatable = false
 
-    -- Cheap safety valve for siteValidityCache/activeLinesCache (see their declaration above for
-    -- why unbounded growth isn't realistically reachable here - this is defense-in-depth, not a
-    -- load-bearing guard). Bounded iteration: bails the moment it confirms the cache is oversized,
-    -- never walks further than UNBOUNDED_CACHE_SAFETY_CAP + 1 entries.
     local function clearCacheIfOversized(cache)
         local count = 0
         for _ in Trusted.pairs(cache) do
@@ -4894,33 +3689,7 @@ local function initNativeExecValidation()
         end
     end
 
-    -- Periodic native-provenance-by-debug.getinfo check REMOVED 2026-07-25 - see the removal note
-    -- near this function's old top-level `nativeProvenanceMismatches` declaration far above for the
-    -- full reasoning (confirmed against real FXServer source: every named native, including harmless
-    -- framework calls, is a genuine Lua function, so "must currently be C" can never pass on this
-    -- platform, live incident: banned on join for CancelEvent/DeleteObject/DeletePed/... on
-    -- essentially the whole PROTECTED_DYNAMIC_FUNCTION_NAMES \ PROTECTED_EXEC_NATIVES set at once).
-
-    -- Dedicated re-assert loop for these slots (see "own dedicated periodic re-assert loop" in the
-    -- block header for why this isn't folded into the invoker watchdog above in this first pass).
-    -- PRESET(FAST), same reasoning as the gameplay cycle fence: this is high-frequency shared
-    -- security infrastructure, not detection logic. It stays inside the VM; only the extra
-    -- bytecode security passes come off.
     threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
-        -- The slot sweep walks several hundred entries. Doing that in one burst once a second put
-        -- the whole cost into a single frame, which is what a resmon peak measures. Splitting it
-        -- over four sub-ticks keeps the coverage identical - every slot is still visited once per
-        -- NATIVE_SLOT_GUARD_INTERVAL_MS - while the per-frame share drops to a quarter.
-        --
-        -- Safe to resume with `next` across ticks: wrappedNativeWrappers is fully populated during
-        -- the synchronous bootstrap above and never written again afterwards, so the cursor key
-        -- cannot be removed under us. The cursor is reset whenever a tick fails, so even an
-        -- unexpected mutation degrades to a restarted sweep rather than a repeating error.
-        --
-        -- 2026-10-02: sixteen 500ms ticks instead of four 2s ones, same 8s period. The record audit
-        -- and its cross-check get half the ticks each (AUDIT_SLICES), and the parts that ran once
-        -- per 2s sub-tick (execution-context check, library members) still run once per 2s window
-        -- of SWEEP_WINDOW_STEPS ticks. Same coverage and latency, a quarter of the per-frame burst.
         local SWEEP_WINDOW_STEPS = 4
         local SWEEP_PHASES = SWEEP_WINDOW_STEPS
             * Trusted.math.floor(Trusted.WATCHDOG_SWEEP_PERIOD_MS / NATIVE_SLOT_GUARD_INTERVAL_MS)
@@ -4928,24 +3697,9 @@ local function initNativeExecValidation()
         local sweepInterval = Trusted.math.floor(Trusted.WATCHDOG_SWEEP_PERIOD_MS / SWEEP_PHASES)
         local sweepBudget = 0
         for _ in Trusted.pairs(wrappedNativeWrappers) do sweepBudget = sweepBudget + 1 end
-        -- +1 so an entry count that does not divide evenly still completes inside one full period.
         sweepBudget = Trusted.math.floor(sweepBudget / SWEEP_PHASES) + 1
         local sweepCursor = nil
         local sweepPhase = 0
-        -- Callback-cell verification cadence, expressed as a RELATIONSHIP to the watchdog period
-        -- rather than as a second constant beside it. Sub-scope profiling put the record audit at
-        -- 2.937ms against 0.110/0.028/0.021ms for everything else in this worker, and inside the
-        -- record audit the cost is concentrated in one place: three pcall(debug.getupvalue) per
-        -- active record, about 81 debug-library calls per pass. There is no cheaper stand-in - the
-        -- upvalue has to be read to know it is unchanged - so the only lever is how often.
-        --
-        -- Deriving it from the period is the point. Both numbers move together, so a later change
-        -- to NATIVE_SLOT_GUARD_INTERVAL_MS cannot silently stretch or collapse the window a swapped
-        -- handler body can live in: that window stays about four seconds either way. Writing it as
-        -- a bare "every 4th period" would have made the doubling above quietly turn 4s into 8s,
-        -- which is exactly the silent-coupling failure AGENTS.md warns about for sample intervals.
-        -- 2026-10-01: with the period at WATCHDOG_SWEEP_PERIOD_MS the window equals one period, so
-        -- the cell audit runs on every pass. 2026-10-02: follows the period to 10s.
         local CELL_AUDIT_WINDOW_MS = 10000
         local cellAuditEveryNPeriods = Trusted.math.floor(
             CELL_AUDIT_WINDOW_MS / Trusted.WATCHDOG_SWEEP_PERIOD_MS
@@ -4953,33 +3707,6 @@ local function initNativeExecValidation()
         if cellAuditEveryNPeriods < 1 then cellAuditEveryNPeriods = 1 end
         local cellAuditCountdown = 0
         local cellAuditDue = true
-        -- Protected-event audit cursor, carried across sub-ticks. A trace put the record audit at
-        -- 2.48ms in one burst once a second while the four sub-ticks around it did 0.19ms each, so
-        -- it is sliced the same way the slot sweep above already is: a quarter of the ledger per
-        -- sub-tick, one complete pass per NATIVE_SLOT_GUARD_INTERVAL_MS. Coverage and worst-case
-        -- detection latency are unchanged - every record is still visited once per period - only
-        -- the per-frame share drops to a quarter.
-        --
-        -- auditExpected accumulates across the slices because the cross-check that consumes it has
-        -- to see the COMPLETE record set: it deletes scheduler/mirror handlers that no record
-        -- accounts for, so running it against a partial set would remove live handlers. It is
-        -- therefore gated on the pass actually finishing, and any change to the ledger size
-        -- restarts the pass rather than mixing two generations.
-        --
-        -- The two halves are separated in TIME rather than sharing a sub-tick. The record pass runs
-        -- on the first AUDIT_SLICES ticks, the cross-check on the remaining ones against the set
-        -- the last record tick froze. That is what removes the burst: before, one sub-tick in four
-        -- carried a whole record slice AND the entire cross-check, which is the 6-14ms outlier a
-        -- profile of the shipping build shows. Since 2026-10-02 each half is spread over eight
-        -- 500ms ticks instead of two 2s ones.
-        --
-        -- The period is unchanged at NATIVE_SLOT_GUARD_INTERVAL_MS and so is the detection latency:
-        -- the pass still completes and is still cross-checked inside one period.
-        --
-        -- The frozen set is only usable while the ledger it was built from is unchanged. If the
-        -- count moves between phase 1 and either cross-check half, the whole cross-check is skipped
-        -- for this period rather than run against a stale set - skipping finds nothing, running
-        -- stale deletes live handlers, so the fail-safe direction is obvious.
         local auditCount = 0
         local auditExpected = nil
         local auditEmptySet = {}
@@ -4988,29 +3715,18 @@ local function initNativeExecValidation()
         local auditRecordKeys, auditRecordKeyCount = {}, 0
         local auditMirrorKeys, auditMirrorKeyCount = {}, 0
         while true do
-            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
             Trusted.Citizen.Wait(sweepInterval)
-            -- Trusted.threadPrint('nativeExecWatchdog') -- DEBUG-THREADPRINT
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExecWatchdog') end -- DEBUG-PROFILERSCOPE
-            -- Position inside the current 2s window, read before the tick advances sweepPhase. The
-            -- context check and the pulse it gates stay at once per window, as they were per sub-tick.
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExecWatchdog') end
             local windowStep = sweepPhase % SWEEP_WINDOW_STEPS
             local executionContextOk = windowStep == SWEEP_WINDOW_STEPS - 1
                 and clearCurrentDebugHook('native-exec-watchdog')
                 and verifySecurityCoroutineContext('native-exec-watchdog')
             local tickOk, tickError = Trusted.pcall(function()
-            -- Bound once for this sub-tick, exactly as the sibling globalIntegrityWatchdog body
-            -- does and for the same reason: the slot sweep walks a quarter of several hundred
-            -- wrappers and the record audit runs about fourteen type checks per record, all of
-            -- which were plain table lookups on every iteration.
-            --
-            -- Same safety argument: this body never yields, so nothing can swap a Trusted slot
-            -- between binding and use. A binding that spanned a yield would not be equivalent,
-            -- which is why these stay per-tick rather than moving to chunk scope.
             local tickRawget, tickRawset, tickNext = Trusted.rawget, Trusted.rawset, Trusted.next
             local tickType, tickTostring = Trusted.type, Trusted.tostring
             local tickFloor = Trusted.math.floor
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:slotSweep') end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:slotSweep') end
             local swept = 0
             while swept < sweepBudget do
                 local name, wrapper = tickNext(wrappedNativeWrappers, sweepCursor)
@@ -5022,28 +3738,12 @@ local function initNativeExecValidation()
                 end
                 swept = swept + 1
             end
-            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
-            -- Everything below used to be gated to one sub-tick in four, which put the whole
-            -- remainder of this worker into a single frame. Named sub-scopes then measured that
-            -- remainder: libraries 0.028ms, privateApi 0.018ms, ledgerAuthority 0.110ms and caches
-            -- 0.021ms, against records at 2.937ms. The cheap sections were never worth gating - the
-            -- record audit was the entire reason the gate existed - so they simply run every
-            -- sub-tick now, which also checks them four times as often rather than less.
-            -- Since 2026-10-02 the library members run once per 2s window (windowStep 0), as they
-            -- did per 2s sub-tick before; privateApi and ledgerAuthority run every 500ms tick, the
-            -- latter because each record/cross-check slice needs this tick's validated count.
-            --
-            -- Only the cache trim and the tamper flush stay per-period, to leave the outbound
-            -- report cadence exactly where it was.
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
             sweepPhase = sweepPhase + 1
             local fullPeriod = sweepPhase >= SWEEP_PHASES
             if fullPeriod then sweepPhase = 0 end
-            -- 0-based index of this sub-tick within the period. sweepPhase has already been advanced
-            -- and wrapped above, so it reads 1..SWEEP_PHASES-1, then 0; the record pass runs on the
-            -- first AUDIT_SLICES ticks and the cross-check on the rest, against the set the last
-            -- record tick froze.
             local auditPhase = fullPeriod and (SWEEP_PHASES - 1) or (sweepPhase - 1)
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:libraries') end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:libraries') end
             if windowStep == 0 then
                 local citizenTable = nativeSnapshot.Citizen
                 if tickType(citizenTable) == 'table' then
@@ -5076,8 +3776,8 @@ local function initNativeExecValidation()
                     end
                 end
             end
-            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (libraries)
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:privateApi') end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:privateApi') end
             local privateApiMetatableOk, privateApiMetatable = Trusted.pcall(
                 Trusted.debug.getmetatable,
                 privateInternalApis
@@ -5101,12 +3801,8 @@ local function initNativeExecValidation()
                     reportTamper('wails-private-state-leak', 'private-api:' .. apiName)
                 end
             end
-            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (privateApi)
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:ledgerAuthority') end -- DEBUG-PROFILERSCOPE
-            -- Keep the authoritative registration ledger behind the private registration bridge.
-            -- The public/diagnostic mirror and scheduler entry are both disposable: rebuilding
-            -- only from either of those two mutable tables let an attacker erase both coherently
-            -- and remove an init, honeypot, NUI or gameplay handler without a watchdog finding.
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:ledgerAuthority') end
             local schedulerHandlers = trustedDebugReferenceBaseline.schedulerEventHandlers
             local protectedMirror = trustedDebugReferenceBaseline.protectedHandlerMirror
             local ledgerA = tickRawget(privateInternalApis, 'ProtectedHandlerLedger')
@@ -5180,18 +3876,11 @@ local function initNativeExecValidation()
                     Trusted.pcall(Trusted.debug.setmetatable, schedulerHandlers, nil)
                     reportTamper('wails-private-state-leak', 'event-registry-metatable')
                 end
-                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (ledgerAuthority)
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:records') end -- DEBUG-PROFILERSCOPE
-                -- Phase 0 always starts a fresh pass; phase 1 continues it only while the ledger it
-                -- began against is still the same size. Mixing records from two generations into one
-                -- accumulator is what would let the cross-check below delete a handler that is
-                -- perfectly live, so a change abandons the pass instead of resuming it.
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
+                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:records') end
                 if auditPhase == 0 then
                     auditExpected = {}
                     auditCount = protectedCount
-                    -- Decided once, at the start of the pass, so both halves of the same pass agree.
-                    -- Deciding per half would check one part of the ledger and skip the other in the
-                    -- same period, which is a coverage hole rather than a cadence.
                     cellAuditDue = cellAuditCountdown <= 0
                     cellAuditCountdown = cellAuditDue
                         and (cellAuditEveryNPeriods - 1)
@@ -5241,24 +3930,6 @@ local function initNativeExecValidation()
                         reportTamper('wails-private-state-leak', 'event-canonical-record:'
                             .. tickTostring(recordIndex))
                     elseif recordActive == true then
-                        -- Verify the three callback cells by the POSITIONS bound at registration
-                        -- time, never by upvalue name. Luraph strips upvalue names even from an
-                        -- non-virtualized closure, so the previous name comparison counted
-                        -- zero of three on every real obfuscated build and reported an
-                        -- authenticated hard tamper finding for all 27 protected events on every
-                        -- join - while the unobfuscated build passed. Value identity against
-                        -- innerCallback is the property this audit actually needs; the names were
-                        -- only ever a way to find the cells, and internalAddEventHandler now does
-                        -- that once while the closure is provably pristine.
-                        --
-                        -- Gated on cellAuditDue: this loop is the single most expensive thing in
-                        -- either watchdog (three debug-library calls per active record, ~81 per
-                        -- pass, and the record audit measured 2.937ms against 0.110ms for the next
-                        -- largest section). It now runs on a period derived from the watchdog
-                        -- interval so the window a swapped handler body can live in stays at about
-                        -- four seconds regardless of that interval. Everything else in this record
-                        -- audit - shape validation, alias and duplicate-key detection, and the
-                        -- cross-check that removes unaccounted handlers - still runs every pass.
                         local callbackCells = cellAuditDue and record.callbackCells or nil
                         for cellIndex = 1, callbackCells and #callbackCells or 0 do
                             local upvalueIndex = callbackCells[cellIndex]
@@ -5308,10 +3979,7 @@ local function initNativeExecValidation()
                     end
                 end
 
-                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (records)
-                -- The last record slice completed the pass, so hand the set over to the cross-check
-                -- phases and snapshot both key lists now. Arrays rather than a `next` cursor for the
-                -- same reason as the integrity walks: the mirror walk deletes entries as it goes.
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                 if auditPhase == AUDIT_SLICES - 1 and auditExpected ~= nil and auditCount == protectedCount then
                     auditPending = auditExpected
                     auditPendingCount = auditCount
@@ -5328,14 +3996,6 @@ local function initNativeExecValidation()
                 end
                 auditExpected = auditPhase == AUDIT_SLICES - 1 and nil or auditExpected
 
-                -- The cross-check removes every scheduler and mirror handler that no ledger record
-                -- accounts for. It may therefore only ever see a COMPLETE set built from the ledger
-                -- as it is right now: a partial or stale set deletes live handlers instead of
-                -- finding tampered ones. Both conditions are re-checked on every half.
-                --
-                -- Expressed by feeding the walks an empty set rather than by returning early: an
-                -- early return would also skip the tamper flush below, and a pass that restarts
-                -- mid-period would then hold findings back for several periods.
                 local crossCheckUsable = auditPhase >= AUDIT_SLICES
                     and auditPending ~= nil
                     and auditPendingCount == protectedCount
@@ -5350,7 +4010,7 @@ local function initNativeExecValidation()
                     mirrorLast = tickFloor(auditMirrorKeyCount * (slice + 1) / AUDIT_SLICES)
                 end
                 if auditPhase == SWEEP_PHASES - 1 then auditPending = nil end
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:crossCheck') end -- DEBUG-PROFILERSCOPE
+                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:crossCheck') end
                 for keyIndex = crossCheckFirst, crossCheckLast do
                     local eventName = auditRecordKeys[keyIndex]
                     local expected = eventName ~= nil and tickRawget(expectedByEvent, eventName) or nil
@@ -5418,30 +4078,22 @@ local function initNativeExecValidation()
                             .. tickTostring(eventName))
                     end
                 end
-                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (crossCheck)
-            else
-                -- DEBUG-PROFILERSCOPE: the ledgerAuthority scope is still open on this path,
-                -- because the records/crossCheck scopes that would have closed it are skipped.
                 if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
-                -- The ledger root is unusable this tick, so any half-finished pass is abandoned
-                -- rather than resumed against whatever the ledger becomes next.
+            else
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                 auditExpected = nil
-                -- The frozen set goes with it. It was built from a ledger root that is no longer
-                -- trustworthy, and the cross-check deletes on the strength of that set.
                 auditPending = nil
                 reportTamper('wails-private-state-leak', 'event-canonical-root')
             end
             if fullPeriod then
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:caches') end -- DEBUG-PROFILERSCOPE
+                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:caches') end
                 clearCacheIfOversized(siteValidityCache)
                 clearCacheIfOversized(activeLinesCache)
                 flushTamperReport()
-                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (caches)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
             end
             end)
             if not tickOk then
-                -- Restart the sweep rather than resuming from a cursor whose key may no longer be
-                -- in the table; a stale cursor would otherwise fail every following tick too.
                 sweepCursor = nil
                 sweepPhase = 0
                 reportScriptError('native-exec-watchdog', tickError)
@@ -5454,10 +4106,6 @@ end
 
 initNativeExecValidation()
 
--- Do not continue with attacker-supplied registration closures after merely latching a finding:
--- that forwarder controls whether the later init/refill/ACK handlers exist at all. The direct,
--- already-proven TriggerServerEvent bridge can still deliver the unconditional bootstrap report;
--- aborting here leaves no heartbeat emulator/session material behind.
 if Trusted.registrationBridgeReady ~= true then
     Trusted.pcall(
         trustedTriggerServerEvent,
@@ -5467,22 +4115,6 @@ if Trusted.registrationBridgeReady ~= true then
     return
 end
 
--- Resource interlock, client half (AGENTS.md "Datei-Verriegelung"): the Wails files only run
--- together. Every file this client downloads must be readable and non-empty; the server-only
--- files (server.lua, ingress.js) are invisible here and are covered by the server-side mesh and
--- the heartbeat. A missing peer means this chunk is running without its siblings.
---
--- This must NOT halt the chunk here (an earlier version did, with an immediate static-event
--- report and a junk loop in place of the rest of boot): halting before session/heartbeat ever
--- exist leaves the finding with exactly one, unauthenticated, well-known-named
--- TriggerServerEvent as its only path to the server - precisely the kind of single blockable
--- channel reportTamper's own heartbeat-mirrored latch exists to avoid (see ensureHeartbeatThreadStarted's
--- "second, independent channel" comment below). Latching through reportTamper instead means the
--- finding also rides every subsequent authenticated heartbeat probe once the session is up -
--- a same-environment hook would have to block that Poly1305-authenticated, per-boot-random
--- carrier too, not just one static name. Boot continues normally; the server (never the client)
--- turns a proven latch into a ban. Block-scoped: this chunk is one main function and every
--- top-level local counts against the 200 limit.
 do
     local interlockOk = false
     local missingPeer = 'unknown-resource-name'
@@ -5506,17 +4138,11 @@ do
         end
     end
     if not interlockOk then
-        -- Best-effort immediate signal (matches wails:bootstrapCompromised's other pre-session call
-        -- sites) - may or may not survive an event blocker, hence the latch below as the real channel.
         Trusted.pcall(trustedTriggerServerEvent, 'wails:bootstrapCompromised', 'resource-interlock')
         reportTamper('resource-interlock', missingPeer)
     end
 end
 
--- Public registration/NUI globals are deny-only. Core code uses pre-captured originals that are
--- never reachable from the public Wails.Native proxy. AddEventHandler's scheduler implementation
--- performs a public RegisterResourceAsEventHandler lookup; that slot is intentionally blocked, so
--- repeat the host registration through the private raw bridge after updating the scheduler table.
 local internalTriggerServerEvent = trustedTriggerServerEvent
 privateInternalApis.schedulerEventHandlers = Trusted.schedulerEventHandlers
 protectedHandlerLedger = (function()
@@ -5652,22 +4278,11 @@ protectedHandlerLedger = (function()
         return registration, true
     end
 
-    -- VM(NONE) for the same reason as detectionConfigFingerprint: this runs twice on every
-    -- `count` call, walks both 512-slot journals, and measured 1.638ms per period as
-    -- `nativeExec:ledgerAuthority`. It is a structural sequence/seal walk over integers and table
-    -- keys - it carries no detection semantics and no secret, so the VM dispatch per comparison is
-    -- pure cost. The tamper decisions it feeds stay virtualized in the caller.
     local validateSequence = function(sequence, seal, expectedCount, bidirectional) LPH_ATTRIBUTES(VM(NONE))
         local intact = sequence[seal] == seal
         if not intact then sequence[seal] = seal end
         local reverseByIndex = {}
         local floor = Trusted.math.floor
-        -- The slot walk below stops at `bound` instead of 512. Past the highest integer key in
-        -- 1..512 and the highest index any reverse entry names, every slot is empty and named by
-        -- nothing, so the walk there could only note a gap that nothing after it reads; an
-        -- expectedCount above that is still caught by the final highest check. A slot the walk
-        -- itself fills further up (the forward repair with a numeric value) raises the bound before
-        -- it is passed. Same result and the same repairs, ~100 slots instead of 512.
         local bound = 512
         if bidirectional then
             bound = 0
@@ -5730,9 +4345,6 @@ protectedHandlerLedger = (function()
             local capsule = Trusted.rawget(records, recordIndex)
             local record, recordIntact = readRecordCapsule(capsule)
             if recordIntact ~= true or record == nil then
-                -- Preserve an unreadable capsule so compaction can never turn corruption into a
-                -- clean deletion. The caller reports the damaged ledger and the watchdog fails
-                -- closed on that same record.
                 retained[#retained + 1] = capsule
                 intact = false
             else
@@ -5769,9 +4381,6 @@ protectedHandlerLedger = (function()
     end
 
     return function(operation, value)
-        -- Every watchdog/registration/retirement pass starts with `count`, and none of those
-        -- synchronous passes yields. Reuse that validation for the per-record reads instead of
-        -- rescanning both 512-slot journals twice for every protected callback.
         if operation == 'record' then
             local capsule = Trusted.rawget(records, value)
             if Trusted.type(capsule) ~= 'function' then return nil, false end
@@ -5817,9 +4426,6 @@ protectedHandlerLedger = (function()
         local intact = recordsIntact and retirementsIntact
         if operation == 'count' then return count, intact end
         if operation == 'append' then
-            -- Dynamic secure-transport lanes are the only legitimately retired handlers. Compact
-            -- them before the fixed journal ceiling so a clean long-lived client cannot exhaust
-            -- the ledger after repeated authenticated session rotations.
             if count >= 96 and retirementCount > 0 then
                 intact = compactRetiredRecords() and intact
             end
@@ -5843,9 +4449,6 @@ protectedHandlerLedger = (function()
                     break
                 end
             end
-            -- The check belongs inside the ledger, not only in the convenience wrapper. Otherwise
-            -- a caller that reached this closure could invoke `retire` directly and bypass the
-            -- wrapper's dynamic-lane restriction.
             if not eligible then return false, intact end
             for index = 1, retirementCount do
                 local registration, retirementIntact = readRetirementCapsule(
@@ -5927,17 +4530,8 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
     local pendingNetEvents = privateInternalApis.pendingNetEvents
     local networked = Trusted.type(pendingNetEvents) == 'table'
         and Trusted.rawget(pendingNetEvents, eventName) == true
-    -- A deliberately local-triggerable network event is admitted only for the replicated
-    -- honeypot lane below.  Its first registration still has to pass internalRegisterNetEvent;
-    -- the explicit flag merely lets the two additional sealed callbacks share that already
-    -- registered scheduler lane without calling RegisterNetEvent again (which clears its
-    -- existing Cfx handlers).
     if allowLocalNetworkEvent == true then networked = true end
     if networked then Trusted.rawset(pendingNetEvents, eventName, nil) end
-    -- Keep three independent callback cells. The scheduler/mirror/ledger all intentionally share
-    -- the wrapper identity, so checking identity alone cannot notice debug.setupvalue replacing its
-    -- live callback. A single changed cell is repaired by majority before attacker code can run;
-    -- loss of a majority fails closed and becomes authenticated hard-tamper evidence.
     local callbackA = callback
     local callbackB = callback
     local callbackC = callback
@@ -5949,12 +4543,6 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
     local invokingResourceC = protectedDynamicFunctions.GetInvokingResource
     local invokingResourceD = protectedDynamicFunctions.GetInvokingResource
     local invokingResourceE = protectedDynamicFunctions.GetInvokingResource
-    -- VM(NONE), for the reason AGENTS.md trap 3 spells out: the canonical-record audit
-    -- reads this closure's own upvalues by name (callbackA/B/C, see the event-callback-shape
-    -- check) and Luraph's virtualization replaces them with its interpreter's cells. The audit then
-    -- counts zero of three and reports authenticated tamper - a false ban for every joiner on an
-    -- obfuscated build, while an unobfuscated one passes. Keeping this one wrapper as real compiled
-    -- bytecode is the same trade already made for debugProbe and chunkEnvironmentGuard.
     local wrappedCallback = function(...) LPH_ATTRIBUTES(VM(NONE))
         local trustedCallback = nil
         if callbackA == callbackB or callbackA == callbackC then
@@ -6017,9 +4605,6 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
             return
         end
         if trustedNetworked and not trustedLocalNetwork then
-            -- Enforce server provenance at the sealed scheduler boundary as well as inside each
-            -- callback. Replacing the shared isAuthoritativeServerEvent local can no longer turn a
-            -- local TriggerEvent into a valid ACK/init/config transition.
             if Trusted.rawget(globalEnvironment, 'source') ~= 65535 then
                 if reportTamper then reportTamper('server-event-source', eventName) end
                 return
@@ -6058,11 +4643,6 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
                 return
             end
         end
-        -- Event and NUI callbacks do not pass through waitForGameplayDetection before using legacy
-        -- helpers. Apply the same authority fence at the scheduler boundary, while the callback is
-        -- still under Wails' sealed wrapper and before attacker-controlled state can be sampled. A
-        -- missing fence is valid only during the synchronous bootstrap that installs it. The three
-        -- mirrors are written together and never again, so a disagreement is reported, not repaired.
         local authorityFence = Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence')
         if authorityFence ~= nil then
             if Trusted.type(authorityFence) ~= 'function'
@@ -6079,10 +4659,6 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
                 return
             end
         end
-        -- Cfx runs event/NUI callbacks in scheduler-owned coroutines, not through our private
-        -- CreateThread wrapper. Lease that already-private callback coroutine only for the exact
-        -- registered callback duration; otherwise legitimate Wails handlers calling a protected
-        -- native are indistinguishable from unisolated executor threads.
         local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
         local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
         if runningThread then Trusted.WailsCoroutines[runningThread] = true end
@@ -6124,12 +4700,6 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
         return registration
     end
 
-    -- Bind the three callbackA/B/C cells by position, once, while this closure is still exactly
-    -- what this chunk just built. `callback` is a per-registration closure, so no other upvalue of
-    -- wrappedCallback can hold it: identity alone locates the cells without ever reading a name.
-    -- A build whose obfuscator folds or lifts them yields fewer than three and is logged as build
-    -- drift, NOT latched as a finding - a Cfx/Luraph contract change must never ban a whole server,
-    -- and wrappedCallback's own call-time majority vote still repairs and reports a swapped cell.
     local callbackCells = {}
     for upvalueIndex = 1, 64 do
         local readOk, upvalueName, upvalueValue = Trusted.pcall(
@@ -6214,9 +4784,6 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
     end
     mirrorRecords[key] = wrappedCallback
 
-    -- Close the pre-watchdog window as well. Multiple Wails callbacks on one local event are kept
-    -- through their canonical records; anything else inside this resource-local scheduler entry
-    -- was not registered by this fused chunk.
     local allowedHandlers = {}
     for recordIndex = 1, protectedCount do
         local candidate, candidateIntact = handlerLedger('record', recordIndex)
@@ -6317,9 +4884,6 @@ local internalRegisterNUICallback = function(callbackType, callback)
     end)
 end
 
--- Complete the staged native-exec cache registration only after the canonical event ledger is
--- available. Both callbacks are now indistinguishable from every other Wails-owned sealed local
--- handler and therefore cannot trip event-handler-preexisting during a clean client bootstrap.
 ;(function(callbackA, callbackB, callbackC)
     local callback = callbackA == callbackB and callbackA
         or callbackA == callbackC and callbackA
@@ -6386,14 +4950,7 @@ isAuthoritativeServerEvent = function(eventName)
     return true
 end
 
--- ----------------------------------------------------------------------------
--- [2/3] Client main — session token + detection config + report/enabled helpers.
--- ----------------------------------------------------------------------------
-
-sessionToken = nil -- private only; never published on Wails
--- One private identity keeps the legitimate live session/transport values which change during
--- wails:init. Reusing this slot instead of adding another top-level local also keeps the fused chunk
--- within Lua 5.4's 200-local compilation limit.
+sessionToken = nil
 local trustedSessionState = {
     token = nil,
     transportSessionId = nil,
@@ -6420,28 +4977,15 @@ local trustedSessionState = {
     installedEventBridges = {},
     installedEventBridgeBuckets = {},
     installedEventBridgeSequences = {},
-    -- Game timer at which the server confirmed this player left the bootstrap solo bucket, or 0
-    -- while that confirmation has not arrived. The weapon inventory baseline reads it; see the
-    -- latch guard in the legacy suite for why a missing confirmation is capped rather than trusted.
     sessionAdmittedAt = 0,
-    -- Game timer of the heartbeat-ready transition (clientFullyInitialized), 0 before it. Caps how
-    -- long gameplay detections wait for the admission frame; see trustedIsEnabledBody.
     fullyInitializedAt = 0,
 }
 
--- detectionConfig is the actual source of truth IsEnabled reads from - never exposed directly on
--- any public table, so no amount of tampering with Wails.DetectionConfig (replace the slot, mutate
--- a member, rawset a shadow) can affect what IsEnabled returns. Wails.DetectionConfig itself is
--- only ever a READONLY view built by makeReadonlyConfigView below, purely for a user detection
--- that wants to display/introspect the config - writes to it are dropped and reported as tamper,
--- reads pass through to the real table. wails:init (below) is the only legitimate writer.
-local detectionConfig = {} -- nothing enabled until the server relays real config via wails:init
+local detectionConfig = {}
 local trustedDetectionConfig = detectionConfig
 local trustedDetectionConfigSnapshot = {}
 trustedSessionState.detectionConfig = detectionConfig
 trustedSessionState.detectionConfigSnapshot = trustedDetectionConfigSnapshot
--- Evidence is opt-in and starts disabled until the server-authenticated init carries the Panel
--- setting. This is also checked by the NUI callback and the encrypted evidence-control handler.
 local gameplayProofEnabled = false
 local trustedGameplayProofEnabled = false
 local clientFullyInitialized = false
@@ -6464,10 +5008,8 @@ local function sanitizeDetectionConfig(config)
         if Trusted.type(key) ~= 'string' or #key < 1 or #key > 64 then return nil end
         if value ~= true and value ~= false then return nil end
         count = count + 1
-        -- 1024 since 0.3.72 (was 128); must match ingress.js MAX_POLICY_CONFIGURATION_KEYS.
+        -- same limit as MAX_POLICY_CONFIGURATION_KEYS in ingress.js
         if count > 1024 then return nil end
-        -- Mandatory trust-boundary controls are not customer policy. Strip rolling/legacy keys
-        -- instead of allowing a stored `false` to become an off switch for self-protection.
         if key ~= 'AntiCheatTamper'
             and key ~= 'AntiVanity'
             and key ~= 'AntiUnisolatedInjection'
@@ -6506,11 +5048,6 @@ Trusted.sanitizeLegacyDetectionPolicy = function(policy)
         LuaMenuWhitelist = 'stringList', VehicleSpeedToleranceKmh = 'number',
         FreeCamWhitelist = 'stringList',
     }
-    -- Keep this side compatible with the immediately previous Panel contract. Additive fields
-    -- may be absent and retain their previous behavior. Every unknown key and
-    -- every other missing field still rejects the init envelope, which is why this set has to be
-    -- kept in lockstep with server.lua's copy: a key the Panel can send but this validator does
-    -- not know is not a tolerated extra, it rejects the whole policy snapshot.
     local additiveKeys = { BlackListedAnimations = true, AllowedPedModels = true,
         LuaMenuWhitelist = true, VehicleSpeedToleranceKmh = true, FreeCamWhitelist = true }
     local absentAdditiveKeys = 0
@@ -6611,11 +5148,6 @@ Trusted.legacyDetectionPolicyCompatible = function(config, policy)
     return true
 end
 
--- Keep the client population state in lockstep with the authenticated Panel policy. This is the
--- same population suppression sequence WaveShield uses: without it, ambient traffic can still be
--- attributed to a player by OneSync and make SpawnVehicleAI's server-side Type-5 check noisy.
--- Every native is resolved from the private bootstrap snapshot; a missing build-specific native
--- is skipped rather than preventing the remaining population controls from being applied.
 local npcPopulationSuppressedByWails = false
 Trusted.applyNpcPopulationPolicy = function(disabled)
     local function callPopulationNative(name, ...)
@@ -6643,9 +5175,6 @@ Trusted.applyNpcPopulationPolicy = function(disabled)
         end
         callPopulationNative('DistantCopCarSirens', false)
     else
-        -- An initially disabled Panel switch must be a true no-op: Wails must not rewrite another
-        -- population resource's state. Only undo settings after this exact client previously ran
-        -- Wails' suppression branch.
         if not npcPopulationSuppressedByWails then return end
         npcPopulationSuppressedByWails = false
         callPopulationNative('SetRandomEventFlag', true)
@@ -6668,8 +5197,6 @@ Trusted.applyNpcPopulationPolicy = function(disabled)
     end
 end
 
--- FiveM emits this before a local ambient ped exists. Cancelling only while the authenticated
--- DisableNPCPopulation policy is active prevents ambient peds from reaching OneSync ownership.
 internalAddEventHandler('populationPedCreating', function()
     if trustedSessionState.legacyDetectionPolicy.DisableNPCPopulation == true then
         local cancelEvent = protectedDynamicFunctions.CancelEvent
@@ -6687,38 +5214,9 @@ local function detectionConfigsEqual(a, b)
     return true
 end
 
--- Revision equality alone does not prove the private table still contains the policy that revision
--- names. A pre-captured debug primitive could mutate detectionConfig and its repair snapshot
--- together, then keep echoing the unchanged revision. Recompute two deterministic 31-bit rolling
--- witnesses from the ACTUAL decision table on every heartbeat. Poly1305 authenticates the resulting
--- field; this is an integrity witness, not a replacement cryptographic primitive.
--- Sorting every nested blacklist/whitelist on every two-second heartbeat was the dominant
--- obfuscated-client spike. Cache only the canonical key order per table identity; every call still
--- enumerates the live table, validates its complete key set and hashes every current value. A key
--- addition/removal invalidates and rebuilds the plan, so this changes allocation cost, not the
--- authenticated integrity semantics.
 Trusted.detectionFingerprintKeyPlans = Trusted.setmetatable({}, { __mode = 'k' })
--- Every string and number is folded as a digest of its own bytes, and that digest is cached by the
--- VALUE. A value is immutable, so a cache hit is exactly the digest a fresh walk would compute; a
--- tampered entry is a different value and misses. What still runs per heartbeat is the walk over the
--- live tables, one lookup and one fold per entry - not one fold per byte of every list entry, which
--- had become most of the client's executed Lua once the default model lists grew to hundreds of
--- names. Signed zero and NaN are never cached by value (0 and -0.0 share a table key but format
--- differently; NaN is not a valid key), so they are formatted every time. Bounded: the cache is
--- dropped when it passes 16384 entries.
 Trusted.detectionFingerprintDigests = { count = 0 }
--- VM(NONE), not PRESET(FAST). A profiler trace of a real obfuscated build put this single
--- call at 7.783ms average inside every two-second heartbeat - 78% of the whole heartbeat and the
--- largest single frame contributor in the client. That is roughly 2.8us per elementary operation
--- for `h = (h * 131 + b) % M`, which is not an algorithmic problem: JIT_MAX keeps a block inside
--- Luraph's VM and only drops bytecode security passes, so every one of the ~2780 folds this
--- performs was a VM dispatch. Taking it out of the VM is the only lever that moves it.
---
--- Safe to un-virtualize, unlike a detection body: this is an unkeyed hash over policy the server
--- already holds its own copy of. Reading the algorithm grants nothing - an attacker with client
--- control can always fingerprint a retained honest table while running a tampered one, and the
--- keyed part of the heartbeat is the Poly1305 tag over the plaintext, which stays virtualized.
--- Nothing introspects this closure, so trap 3 in AGENTS.md does not apply in either direction.
+-- VM(NONE) on purpose. server rolls the same arithmetic, change both or neither
 local detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES(VM(NONE))
     local fingerprintType, fingerprintNext = Trusted.type, Trusted.next
     local fingerprintStringByte, fingerprintFormat = Trusted.string.byte, Trusted.string.format
@@ -6730,8 +5228,6 @@ local detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES
     local string1, string2 = digests.string1, digests.string2
     local number1, number2 = digests.number1, digests.number2
     local hash1, hash2 = 104729, 130363
-    -- The server computes the identical digests and folds from its own copy and compares; the
-    -- arithmetic stays below 2^39, exact in Lua 5.4 integers on both sides.
     local function digestBytes(value, digest1, digest2)
         local length = #value
         digest1 = (digest1 * 131 + length) % 2147483647
@@ -6763,8 +5259,6 @@ local detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES
             keys[#keys + 1] = key
             lookup[key] = true
         end
-        -- Keep private fingerprint state away from the non-proven higher-order sorting slot.
-        -- Config tables are capped, so deterministic insertion sorting is safely bounded here.
         for index = 2, #keys do
             local key = keys[index]
             local keyType = fingerprintType(key)
@@ -6821,13 +5315,9 @@ local detectionConfigFingerprint = function(config, legacyPolicy) LPH_ATTRIBUTES
             local count = #keys
             hash1 = (hash1 * 131 + count) % 2147483647
             hash2 = (hash2 * 137 + count) % 2147483629
-            -- Each key and each scalar entry is folded right here, with exactly the digest and the
-            -- fold visit() would apply to it, in the same order (key, then entry). Only a nested
-            -- table recurses. Two calls per entry were most of what remained of this walk.
             for index = 1, count do
                 local key = keys[index]
                 local digest1, digest2
-                -- orderedKeys only ever returns string and number keys.
                 if fingerprintType(key) == 'string' then
                     digest1, digest2 = string1[key], string2[key]
                     if digest1 == nil then
@@ -6906,8 +5396,6 @@ local function makeReadonlyConfigView(source)
         publicBaseline[key] = value
     end
     local configMetatable = {
-        -- The metatable exposes only a disposable copy. Even pre-captured raw debug introspection
-        -- cannot recover the private detectionConfig table through this public view.
         __index = publicBacking,
         __newindex = function() end,
         __metatable = false,
@@ -6943,9 +5431,6 @@ local c2sLaneSet = {}
 local registeredControlLanes = {}
 local supplementaryIdentifiers = {}
 
--- Public diagnostic events are useful only when bound to the exact currently installed
--- server-issued session. Without all three identities a stale event from a previous source
--- generation could disconnect a newly-connected player who reused the same numeric source.
 Trusted.ReportSessionBoundFailure = function(eventName, code, detail)
     if Trusted.type(sessionToken) ~= 'string'
         or Trusted.type(transportSessionId) ~= 'string'
@@ -7023,69 +5508,11 @@ local function secureSend(messageType, payload, priority, lane, receiptId, deliv
         },
     })
 end
-local trustedSecureSend = secureSend -- separate upvalue cell for closure-integrity repair
+local trustedSecureSend = secureSend
 
--- ----------------------------------------------------------------------------
--- Raw-hash cross-check for a small set of simple, well-understood Ped-typed getter natives
--- natives (2026-07-25, user request following a real incident where CreateThread/Wait were hooked
--- pre-boot with zero signal - see the client.lua invoker/watchdog changes earlier the same day).
--- Compares the NAMED native (what a normal detection would call, kept in sync with the live global
--- by the watchdog above) against a raw Citizen.InvokeNative(hash, ...) call using that same native's
--- real hash - two structurally independent paths to the same piece of engine truth. A hooked NAMED
--- global cannot fake the raw path too without ALSO hooking Citizen.InvokeNative itself (separately
--- identity-watched, see wrappedCitizenMembers above), so a persistent mismatch is strong,
--- hook-agnostic evidence - unlike every identity-based check elsewhere in this file, it does not
--- matter whether the hook was installed before or after this file's own boot, since it never
--- compares against a stored baseline at all, only against the engine's own answer right now.
---
--- IMPORTANT: the raw call runs in the CLIENT Lua VM, so these must be the original GTA V
--- 64-bit native hashes, not the short CFX/server-binding hashes from natives_server.js. The latter
--- resolve for named wrappers but return zero/false when sent through this client raw path (the live
--- diagnostic exposed exactly that mistake). CFX-only natives such as NetworkGetEntityOwner and
--- NetworkGetFirstEntityOwner are intentionally excluded: they have no corresponding GTA 64-bit
--- hash that can be used as an independent client raw call.
---
--- A single mismatch is never a ban signal. Sequential getters can race a changing value and native
--- result conventions can drift between artifacts. The worker keeps the same target selected and
--- only latches `native-cross-check-confirmed` after three consecutive mismatches; any clean match
--- resets that target. The server currently treats this reworked signal as quarantine/reconnect-only
--- until its exact target/calling conventions pass a fresh live artifact test; the server-side
--- hard-context allowlist remains the only authority that can later arm it.
--- Measured cost on a real server, 2026-07-25: ~0.12ms per tick at the original 5s interval/
--- all-3-natives-per-tick design - more than double the ENTIRE rest of the anticheat's periodic cost
--- (the heartbeat alone was ~0.05ms). Native calls are comparatively expensive in FiveM. User
--- feedback after seeing that number: the absolute cost isn't the real problem, the 5s cadence is -
--- one rotating native per 15s tick instead of three per 5s tick is the agreed middle ground (~9x
--- fewer native calls per unit time than the original, not 18x, but visibly less "every 5 seconds").
---
--- Expanded 2026-07-25 from 3 to 14 targets (user request: "wir brauchen die gleiche prot für alle"),
--- Expanded 2026-07-25 from 3 to the currently verified GTA-client targets. Natives with an extra
--- optional argument carry `secondArgument` below so the raw call has the same argument shape as the
--- named wrapper (GetEntityCoords and IsPedInAnyVehicle both have a second BOOL parameter). The
--- remaining client-only or setter natives are deliberately not included: a raw getter comparison
--- is only useful when both sides are known to address the same engine function.
---
--- Type-aware: `result` describes how the two returned values get compared (exact for integers,
--- logical equivalence for booleans, small-epsilon for float/vector). The raw call uses the same
--- marker order as Cfx's generated Lua native wrappers: `hash, ped, _r, _ri/_rf/_rv`, where `_r`
--- is ReturnResultAnyway() and the typed marker follows it. Omitting `_r` made InvokeNative return
--- false on the live FXServer; passing only the typed marker made it return zero values.
 local nativeCrossCheckConfig = {
-    -- Re-armed 2026-07-25 (was disabled after the 0.12ms/5s performance complaint, redesigned to
-    -- 1 native/15s in the meantime - see this table's own history further down). User explicitly
-    -- asked why not bannend, given a false positive on the CONTROLLED TEST SERVER just means
-    -- checking the devlog, not banning a real paying customer - re-verify live there.
     enabled = true,
     intervalMs = 15000,
-    -- Bootstrap warmup. The server's pulse baseline snapshots each lane's counter at the FIRST
-    -- heartbeat and then requires every lane to advance past it before it releases the joining
-    -- player from the spawn isolation bucket. This loop already runs one pass at boot, so that
-    -- pass is inside the baseline - and the next one is 15s away, which is what kept players in
-    -- the solo session for ~32s while every other lane had long since reported.
-    --
-    -- Running the first few rotations quickly guarantees an advance within ~1s of whenever the
-    -- baseline lands. Nothing is skipped or relaxed: the same checks run, just sooner, and four
-    -- of the twelve targets now get covered in the first seconds instead of the first minute.
     warmupPasses = 4,
     warmupIntervalMs = 1000,
     targets = {
@@ -7103,14 +5530,6 @@ local nativeCrossCheckConfig = {
         { name = 'IsPedOnMount', hash = 0x460BC76A0E10655E, result = 'bool' },
     },
 }
--- nativeCrossCheckValuesMatch and its epsilon are declared INSIDE this if-block on purpose, not as
--- top-level locals - both are only ever needed here, and this file is already tight against Lua's
--- 200-active-local-per-function ceiling (see nativeCrossCheckConfig's own comment on that incident
--- earlier today). A block-scoped local's slot is freed once its `end` is reached, so keeping these
--- inside the `if` costs nothing after this block finishes, unlike a top-level local which stays
--- "active" for the rest of the file. No local shadow of Trusted.math.abs here either (2026-07-25
--- cleanup) - the global Trusted table is already an upvalue here, a per-block shadow of the exact
--- same value added nothing.
 if nativeCrossCheckConfig.enabled
     and Trusted.type(Trusted.Citizen.InvokeNative) == 'function'
     and Trusted.type(Trusted.Citizen.ReturnResultAnyway) == 'function'
@@ -7127,7 +5546,6 @@ then
         end
         if resultType == 'hash' then
             if Trusted.type(namedValue) ~= 'number' or Trusted.type(rawValue) ~= 'number' then return false end
-            -- Hash-returning wrappers may expose the same uint32 as signed or unsigned Lua numbers.
             local modulo = 4294967296
             return namedValue % modulo == rawValue % modulo
         end
@@ -7158,8 +5576,6 @@ then
         end
         return false
     end
-    -- These markers are process-level values in the Cfx Lua loader. Capture them once and reuse
-    -- them for every raw invocation, exactly like citizen/scripting/lua/natives_loader.lua does.
     local crossCheckResultMarkers = {
         base = Trusted.Citizen.ReturnResultAnyway(),
         int = Trusted.Citizen.ResultAsInteger(),
@@ -7198,8 +5614,7 @@ then
         local mismatchStreaks = {}
         local REQUIRED_CONSECUTIVE_MISMATCHES = 3
         while true do
-            -- Trusted.threadPrint('nativeCrossCheck') -- DEBUG-THREADPRINT
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeCrossCheck') end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeCrossCheck') end
             local executionContextOk = clearCurrentDebugHook('native-cross-check')
                 and verifySecurityCoroutineContext('native-cross-check')
             local pedOk, ped = Trusted.pcall(nativeSnapshot.PlayerPedId)
@@ -7221,12 +5636,6 @@ then
                             local streak = (mismatchStreaks[target.name] or 0) + 1
                             mismatchStreaks[target.name] = streak
                             if streak >= REQUIRED_CONSECUTIVE_MISMATCHES then
-                                -- One raw/named disagreement is not durable-ban proof: sequential
-                                -- getters can race state changes and native result conventions can
-                                -- drift with an artifact. Keep the same target selected and require
-                                -- three consecutive mismatches. A clean comparison resets the
-                                -- streak; call failures are availability diagnostics, never cheat
-                                -- evidence.
                                 if reportTamper then
                                     reportTamper('native-cross-check-confirmed', target.name)
                                 end
@@ -7243,18 +5652,12 @@ then
                     nextTargetIndex = nextTargetIndex % #targets + 1
                 end
             else
-                -- PlayerPedId can legitimately be unavailable during spawn/model transitions.
-                -- Do not accumulate misses across the whole session into a fake tamper finding.
                 clearWeakExecutionAnomaly('native-cross-check-call', 'player-ped')
             end
-            -- This is a scheduler lease, not a promise that every artifact exposes every raw/native
-            -- result on every tick. Call failures already feed the weak-anomaly/tamper path above;
-            -- coupling liveness to `checkCompleted` raced the 30s ready deadline after one benign
-            -- native failure because this loop runs only every 15s.
             if executionContextOk then
                 securityThreadPulses.nativeCrossCheck = securityThreadPulses.nativeCrossCheck + 1
             end
-            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
             if completedPasses < nativeCrossCheckConfig.warmupPasses then
                 completedPasses = completedPasses + 1
                 Trusted.Citizen.Wait(nativeCrossCheckConfig.warmupIntervalMs)
@@ -7267,13 +5670,6 @@ else
     reportScriptError('native-cross-check-bootstrap', 'missing-prerequisite')
 end
 
--- Devlog drain thread for the native-provenance-by-debug.getinfo check REMOVED 2026-07-25 along
--- with the check itself (see the removal note far above, near where nativeProvenanceMismatches used
--- to be declared) - there is nothing left to drain.
-
--- Do not publish secureSend. Exposing Transport.Send handed injected Lua a first-class encryption
--- oracle even after SendNUIMessage itself was capability-guarded. All legitimate callers in this
--- fused chunk use the private lexical function directly.
 local transportBacking = {}
 local transportMetatable = {
     __index = transportBacking,
@@ -7360,12 +5756,6 @@ local function installTransportConfig(configJson)
         nextC2sLaneSet[c2sName] = i
     end
 
-    -- Register only after the entire config has passed validation. A transport rotation owns a
-    -- completely new set of random S2C event names. Retaining the old handlers forever let delayed
-    -- old-session frames enter the current browser queue and grew three closures per rotation. Remove
-    -- the known handler registrations where the runtime supports it; every closure is additionally
-    -- bound to the exact session identity so a failed/unsupported removal still becomes a silent
-    -- stale-frame drop rather than a reconnect loop.
     local replacingTransportSession = transportSessionId ~= nil
         and (transportSessionId ~= config.sessionId or transportEpoch ~= config.epoch)
     if replacingTransportSession then
@@ -7374,10 +5764,6 @@ local function installTransportConfig(configJson)
                 and registration.handler ~= nil
                 and Trusted.type(privateInternalApis.RemoveEventHandler) == 'function'
             then
-                -- Stop guarding this exact dynamic lane before asking Cfx to remove it; otherwise
-                -- the watchdog would correctly interpret the legitimate rotation as tampering and
-                -- resurrect the stale session callback. Retirement changes only the matching
-                -- canonical record, never every handler sharing an event name.
                 if Trusted.type(privateInternalApis.RetireProtectedEventHandler) ~= 'function'
                     or privateInternalApis.RetireProtectedEventHandler(registration.handler) ~= true
                 then
@@ -7398,9 +5784,6 @@ local function installTransportConfig(configJson)
             local laneSessionEpoch = config.epoch
             internalRegisterNetEvent(laneName)
             local handlerRegistration = internalAddEventHandler(laneName, function(frameJson)
-                -- RegisterNetEvent is callable from the same client context too. Only the reserved
-                -- server net id is authoritative; reject and latch local TriggerEvent/Internal
-                -- attempts before their attacker-controlled frame reaches the NUI decrypt queue.
                 if not isAuthoritativeServerEvent('transport-control:' .. laneName) then
                     return
                 end
@@ -7410,9 +5793,6 @@ local function installTransportConfig(configJson)
                 if Trusted.type(frameJson) ~= 'string'
                     or #frameJson > Trusted.maxSecureTransportFrameBytes
                 then
-                    -- This frame originated on the authoritative server lane. Corruption,
-                    -- truncation or a server-side oversize regression is not authenticated client
-                    -- misconduct; force a fresh session instead of latching a permanent tamper ban.
                     Trusted.ReportClientProtocolFailure('control-frame-invalid')
                     return
                 end
@@ -7441,10 +5821,6 @@ local function installTransportConfig(configJson)
     return true
 end
 
--- SendNUIMessage is not a queued delivery mechanism during page startup. The browser therefore
--- calls this only after ui.js's secure-transport block (top of the file, see its own marker
--- comments) installed its message listener; only then do we post the cached bootstrap. A NUI
--- reload repeats the callback and receives the same live session.
 local function issueTransportBrowserChallenge(candidate)
     if Trusted.type(sessionToken) ~= 'string'
         or Trusted.type(transportSessionId) ~= 'string'
@@ -7495,10 +5871,6 @@ internalRegisterNUICallback('secure_transport_browser_ready', function(data, cb)
         cb({ success = false, error = 'transport_session_pending' })
         return
     end
-    -- Do not trust a callback merely because it supplied a well-shaped capability: __cfx_nui
-    -- callbacks are local events underneath and an injected chunk can invoke that route too. Prove
-    -- the caller owns this resource's actual NUI document by sending a challenge that only
-    -- SendNUIMessage delivers to that document; the page must echo it through the confirm callback.
     if not issueTransportBrowserChallenge(data.browserCapability) then
         cb({ success = false, error = 'browser_challenge_pending' })
         return
@@ -7537,16 +5909,9 @@ internalRegisterNUICallback('secure_transport_browser_confirm', function(data, c
     if previousBrowserCapability ~= transportBrowserCapability
         and sessionToken ~= nil
     then
-        -- Bind the first proven NUI capability to the server, too. Without that initial nil->value
-        -- request the server cannot distinguish the next real CEF reload from first boot and may
-        -- hand the fresh document an old AES key/sequence domain. A later capability change asks
-        -- the server for one atomic AES+heartbeat rotation.
         if previousBrowserCapability == nil then
             heartbeatBrowserCapability = transportBrowserCapability
         else
-            -- Keep old-token heartbeats bound to the old browser generation until the rotated
-            -- wails:init commits. This closes the event-order race where the heartbeat could reach
-            -- the server before requestInit and look like a generation change under the old key.
             pendingBrowserRotationCapability = transportBrowserCapability
         end
         internalTriggerServerEvent(
@@ -7579,9 +5944,6 @@ internalRegisterNUICallback('secure_transport_packet', function(data, cb)
     transportLastFailure = nil
     local sentOk
     if data.delivery == 'latent' then
-        -- Cfx's latent carrier is explicitly designed for multi-KiB payloads and internally meters
-        -- bytes instead of filling the normal reliable-event queue. The encrypted frame and dynamic
-        -- session event name are unchanged; only the Cfx delivery primitive differs.
         sentOk = Trusted.pcall(
             privateInternalApis.TriggerLatentServerEvent,
             data.eventName,
@@ -7682,14 +6044,8 @@ local secureControlHandlers = {}
 local setNativeWatchEnabled
 local nativeWatchRevision = 0
 local nativeWatchExpectedEnabled = false
--- Public mirror of the gate above, read by the gameplay cycle fence, which sits far above this
--- declaration and therefore cannot see the local. Keep the two assigned together; the fence uses
--- it only to decide whether to keep timing clocks at all, never for any enforcement decision.
 Trusted.profilingActive = false
 
--- The staff-controlled native watch is the existing diagnostic mode. Keep profiling dormant for
--- ordinary players and send at most one bounded summary per window through the authenticated
--- live-state dev-log lane; it never affects detection, transport, or enforcement state.
 do
     local profileState = {
         windowStartedAt = 0,
@@ -7699,10 +6055,6 @@ do
         lanes = {
             'heartbeat', 'heartbeat-config', 'heartbeat-mac', 'heartbeat-send',
             'live-state', 'native-watch',
-            -- Gameplay workers were entirely unmeasured: a periodic client stall could be
-            -- attributed to any of twelve loops and to the shared cycle machinery, with nothing to
-            -- separate them. `gameplay-cycle` is the wait/commit fence overhead every worker pays
-            -- whether its detection is switched on or off; the per-worker lanes are the bodies.
             'gameplay-cycle',
             'gameplay:nativeInvariant', 'gameplay:vanity', 'gameplay:legacyLocalGuard',
             'gameplay:executorSampler', 'gameplay:legacyMain',
@@ -7721,8 +6073,6 @@ do
     end
 
     Trusted.clientProfiler = {
-        -- The gameplay cycle sits above nativeWatchExpectedEnabled's declaration and cannot read
-        -- it directly. Expose the same gate so those clocks cost nothing while profiling is off.
         active = function() return nativeWatchExpectedEnabled end,
         reset = function()
             reset(0)
@@ -7799,54 +6149,7 @@ internalRegisterNUICallback('secure_transport_control', function(data, cb)
     cb({ success = true })
 end)
 
--- ----------------------------------------------------------------------------
--- Client liveness heartbeat (user-authored originally, redesigned 2026-07-24 — kept as its own
--- distinct mechanism, separate from the encrypted AES-GCM detection/evidence/webrtc carriers
--- above). History:
---   1. Key was a hardcoded string baked into the client - replaced with a real per-session key
---      generated server-side by Node's CSPRNG.
---   2. Plaintext was tostring(a function reference) - meaningless, the server never actually
---      checked it. Replaced with a strictly-increasing counter the server tracks per player, so a
---      captured packet can't be replayed later.
---   3. The original's own internal self-checks (comparing key/nonce/counter against hardcoded
---      values, plus a `richtig1..richtig8`/SetTimeout self-heal loop comparing this function and
---      its inner helpers against backup references) were never ported: in that project's presumed
---      multi-file layout a bare global could plausibly be reassigned by something else running in
---      the same environment. Here every one of these is a genuine Lua `local` inside this single
---      fused chunk - not reachable or reassignable from any other code at all, hook or not - and
---      the always-running watchdog thread just above already restores/reports tampering with the
---      bare globals (string/table/math/TriggerServerEvent/etc.) this function's helpers read from,
---      within NATIVE_SLOT_GUARD_INTERVAL_MS (5s). A second, narrower self-check here would just be
---      dead code checking a condition that can't occur in this architecture.
---   4. Redesigned 2026-07-24 (perf + correctness follow-up to the ChaCha20-Poly1305 version this
---      replaced): the counter has no confidentiality requirement, only authenticity, so encrypting
---      it with a hand-rolled ARX cipher was solving a problem this heartbeat never had - and was
---      the sole source of every bug this mechanism ever had (see git history / project memory).
---      Now authenticate-only: Poly1305 tags the plaintext counter directly, keyed by a genuinely
---      random one-time key the server pre-generates and hands out ahead of use (real CSPRNG
---      output, never derived from anything, so there is no key-schedule/cipher to get subtly
---      wrong). Both sides index into their local copy of the key batch by
---      (counter - batch start), not by consumption order, so one ordinary lost heartbeat packet
---      can never desync the two sides - see server.lua's mirrored comment. No nonce is needed
---      anymore either: uniqueness comes from each key being used exactly once, not from a per-
---      message nonce.
--- ----------------------------------------------------------------------------
-
--- Lowered from 5000ms (2026-07-24, same day as the Poly1305 redesign above): a tick is now a
--- single cheap Poly1305 call instead of two ChaCha20 block computations, so there is no longer a
--- performance reason to keep this slow - a stopped/hooked client is now detected roughly 2.5x
--- faster. See server.lua's CLIENT_HEARTBEAT_MISS_THRESHOLD_MS/CLIENT_HEARTBEAT_CHECK_INTERVAL_MS
--- and ingress.js's HEARTBEAT_KEY_*_BATCH_SIZE, which are all scaled together with this value.
---
--- Back to 5000ms after admission on the owner's explicit call (2026-10-02, "alles, was alle 2s
--- läuft, auf 5s"). Before admission the 1s cadence below is unchanged. The server's miss threshold
--- moved with it; its counter budget keeps the 2s divisor, which a slower client always fits. The
--- key batches last 2.5x longer, so they need no change. The NUI liveness check rides this cadence.
 local HEARTBEAT_SEND_INTERVAL_MS = 5000
--- The server pushes a refill directly over an authoritative server->client net event once the
--- authenticated heartbeat reaches the low-water mark. Heartbeat keys never travel through the NUI
--- AES/WebCrypto channel: that page is intentionally treated as a presentation/transport layer,
--- not as a place where one-time heartbeat secrets may be exposed.
 local HEARTBEAT_KEY_REFILL_EVENT = 'wails:heartbeat:key-refill'
 local HEARTBEAT_READY_EVENT = 'wails:heartbeat:ready'
 local AUTHORITATIVE_CLIENT_EVENTS = {
@@ -7861,31 +6164,12 @@ local AUTHORITATIVE_CLIENT_EVENTS = {
     resourceCatalogUpdate = 'wails:resource-catalog:update',
 }
 local REQUIRED_HEARTBEAT_SUCCESSES = 3
-local heartbeatKeyBatch = {} -- [i] = raw 32-byte one-time key; index (counter - heartbeatBatchStartCounter)
+local heartbeatKeyBatch = {}
 local heartbeatBatchStartCounter = 0
-local heartbeatSessionFingerprint = nil -- first key ever seen this session; nil until wails:init's first real batch
+local heartbeatSessionFingerprint = nil
 local heartbeatCounter = 0
 local heartbeatThreadStarted = false
 
--- One wails:init and one key refill each decode a batch of 320 hex-encoded 32-byte keys, which is
--- 10240 bytes, and the per-byte shape below cost two library calls plus a table append for each of
--- them - roughly 150k virtualized operations inside a single frame, twice per session and then
--- every ~10 minutes. That is a hitch, not a cost.
---
--- string.gsub accepts a table as the replacement, so a 1024-entry pair map (all four case
--- combinations of every byte, built once) turns the whole 64-character key into ONE C call with no
--- Lua loop at all. Measured 4.7x in fengari (scripts/test-heartbeat-crypto.mjs); under Luraph the
--- gap is larger, because what disappears is precisely the virtualized loop while gsub stays native.
---
--- The validation is equivalent, not merely similar. gsub's matches are non-overlapping and
--- left-to-right, so getting exactly #hex/2 matches of two characters each from a string of length
--- #hex requires them to tile it without gaps - which is exactly the aligned pairs the old loop
--- stepped through. Any non-hex character anywhere makes the count fall short and returns nil, and a
--- half-decodable batch is still rejected whole.
---
--- VM(NONE) on the same criterion as poly1305 below: no secret and no detection semantics
--- live in this code. It is hex decoding; the secret is the key material it carries, which a process
--- with full control can read either way.
 local hexToBytes = (function()
     local hexPairToByte = {}
     local hexDigits = '0123456789abcdef0123456789ABCDEF'
@@ -7904,10 +6188,6 @@ local hexToBytes = (function()
     end
 end)()
 
--- The encoding direction of the hexToBytes rewrite above, and the same reasoning: a Lua loop over
--- a string is the shape that virtualizes worst, so it becomes one gsub through a 256-entry table
--- and no Lua loop at all. `.` matches every byte including NUL, which a raw Poly1305 tag routinely
--- contains, and the replacement count is checked so a partial pass can never return a short string.
 local bytesToHex = (function()
     local byteToHexPair = {}
     for byteValue = 0, 255 do
@@ -7922,9 +6202,6 @@ local bytesToHex = (function()
     end
 end)()
 
--- Decodes and validates a JSON array of hex-encoded 32-byte keys (from wails:init or the
--- authoritative server heartbeat-refill event) - nil (not a partial array) on any malformed entry, matching
--- server.lua's decodeHeartbeatKeyBatchJson: a batch that's half-decodable is not safely usable.
 local function decodeHeartbeatKeyBatch(keys)
     if Trusted.type(keys) ~= 'table' or #keys == 0 then return nil end
     local decoded = {}
@@ -7936,56 +6213,19 @@ local function decodeHeartbeatKeyBatch(keys)
     return decoded
 end
 
--- ----------------------------------------------------------------------------
--- Poly1305 authentication tag (RFC 8439 §2.5), the ONLY crypto primitive this heartbeat uses since
--- the 2026-07-24 redesign (see header comment above - a ChaCha20 keystream previously sat on top
--- of this to encrypt the counter, removed entirely since the counter has no confidentiality
--- requirement). Uses 13-bit limbs (10 limbs = 130 bits) rather than the usual 26-bit/5-limb
--- reference layout: the standard layout's intermediate multiply-accumulate sums need ~56 bits of
--- precision, which plain Lua numbers cannot represent exactly (53-bit mantissa) - 13-bit limbs keep
--- every intermediate comfortably under 40 bits. Verified byte-for-byte against Node's native
--- chacha20-poly1305 (real OpenSSL, not a self-consistency check) and against the RFC 8439 §2.5.2
--- published test vector - see scripts/test-heartbeat-crypto.mjs.
--- ----------------------------------------------------------------------------
--- Keep ten 13-bit float limbs: Lua 5.4 supports wider integers, but the repository's Fengari
--- oracle does not. Every partial product and folded sum stays below 2^40, exactly representable
--- in both runtimes. Tests compare the resulting tags and block products with a BigInt RFC oracle.
+-- 13 bit float limbs on purpose, 26 bit int limbs cant be checked in fengari
+-- the poly functions are VM(NONE): no secrets in them, hot path. dont virtualize
 local POLY_LIMB_BITS = 13
 local POLY_LIMB_SIZE = 2 ^ POLY_LIMB_BITS
 local POLY_NUM_LIMBS = 10
--- 2^130 - 5 in 13-bit limbs (all-ones limbs except the lowest, which is 5 less).
 local POLY_P_LIMBS = {
     POLY_LIMB_SIZE - 5, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1,
     POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1, POLY_LIMB_SIZE - 1,
 }
 
--- Packs up to 17 bytes (LE), optionally with one extra "1" bit appended right after the data (the
--- per-block padding RFC 8439 §2.5.1 requires), into POLY_NUM_LIMBS limbs, LSB-first. Never holds
--- more than ~20 bits in the rolling buffer at once.
--- The Poly1305 block below is VM(NONE) for the same measured reason as
--- detectionConfigFingerprint. Once the fingerprint came out of the VM, the MAC became the
--- heartbeat's remaining cost: 2.236ms of a 3.056ms heartbeat, emulating 130-bit arithmetic in Lua
--- limbs where every partial product was a VM dispatch.
---
--- Same criterion, and it holds here too: this is RFC 8439, a published standard. All of its
--- security is in the one-time key, which arrives from the server per counter and lives in a table,
--- not in this code. Un-virtualizing reveals an algorithm anyone can read in the RFC and no key.
--- What stays virtualized is everything that decides something: the heartbeat's tamper witnesses,
--- the enforcement paths and the detection bodies.
--- Writes into a caller-owned limbs table and reads the block straight out of `data` between
--- `first` and `last`. Two allocations per 16-byte block are gone with it: the closure this used to
--- declare and call once per byte, and the substring poly1305Mac used to cut for every block.
--- Mirrors the server's polyBytesToLimbs exactly; the two must keep producing identical tags.
---
--- The arithmetic is byte-identical to the closure form - the pad bit is the same `push(1, 1)`
--- written out, and the same trailing partial limb is flushed afterwards.
 local polyBytesToLimbs = function(limbs, data, first, last, addPadBit) LPH_ATTRIBUTES(VM(NONE))
     local floor, byte = Trusted.math.floor, Trusted.string.byte
     local limbSize, limbBits, numLimbs = POLY_LIMB_SIZE, POLY_LIMB_BITS, POLY_NUM_LIMBS
-    -- A whole 16-byte block (every message block but the last, and r): the same ten limbs read
-    -- straight off four 32-bit words instead of a byte-at-a-time bit buffer. Float arithmetic like
-    -- the general path below (fengari's integers are 32-bit), and the same values: limb k holds
-    -- bits 13k..13k+12 and the pad is bit 128, the top limb's bit 11.
     if last - first == 15 then
         local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 =
             byte(data, first, last)
@@ -8033,9 +6273,6 @@ local polyBytesToLimbs = function(limbs, data, first, last, addPadBit) LPH_ATTRI
     return limbs
 end
 
--- Inverse of polyBytesToLimbs, fixed at 16 output bytes - only used after the accumulator has
--- already been reduced to fit in 128 bits.
--- Pack all numeric bytes in one call instead of concatenating sixteen strings.
 local polyLimbsToBytes16 = function(limbs) LPH_ATTRIBUTES(VM(NONE))
     local bytes = {}
     local bitBuffer, bitCount, byteIndex = 0, 0, 1
@@ -8059,9 +6296,6 @@ local polyLimbsToBytes16 = function(limbs) LPH_ATTRIBUTES(VM(NONE))
     )
 end
 
--- RFC 8439 §2.5.1 clamp, applied directly to the raw r bytes before limb-splitting.
--- Same clamp, two C calls instead of thirty-four: one multi-return string.byte in, one
--- sixteen-argument string.char out. The masked positions and their masks are unchanged.
 local polyClampR = function(rBytes) LPH_ATTRIBUTES(VM(NONE))
     local b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11, b12, b13, b14, b15, b16 =
         Trusted.string.byte(rBytes, 1, 16)
@@ -8077,25 +6311,16 @@ local polyClampR = function(rBytes) LPH_ATTRIBUTES(VM(NONE))
     )
 end
 
--- h = (h + block) * r mod (2^130 - 5), all in 13-bit limbs. Every intermediate product/sum here
--- stays comfortably under 2^40 - see the header comment above for why that matters in plain Lua.
--- `d` and `out` are supplied by the caller and reused within one MAC. Fold the 100 products
--- directly into ten accumulators instead of zeroing, accumulating and folding nineteen table
--- slots. The carry chain is unchanged; no scratch state is shared between MAC calls.
 local polyBlock = function(h, blockLimbs, d, out,
                                              r1, r2, r3, r4, r5, r6, r7, r8, r9, r10) LPH_ATTRIBUTES(VM(NONE))
     local floor = Trusted.math.floor
     local limbSize, numLimbs = POLY_LIMB_SIZE, POLY_NUM_LIMBS
-    -- h + block straight into locals. Nothing reads h after this: the caller hands it back as the
-    -- next block's output buffer, which gets all ten limbs written.
     local h1, h2, h3, h4, h5 = h[1] + blockLimbs[1], h[2] + blockLimbs[2], h[3] + blockLimbs[3],
         h[4] + blockLimbs[4], h[5] + blockLimbs[5]
     local h6, h7, h8, h9, h10 = h[6] + blockLimbs[6], h[7] + blockLimbs[7], h[8] + blockLimbs[8],
         h[9] + blockLimbs[9], h[10] + blockLimbs[10]
     local s2, s3, s4, s5 = r2 * 5, r3 * 5, r4 * 5, r5 * 5
     local s6, s7, s8, s9, s10 = r6 * 5, r7 * 5, r8 * 5, r9 * 5, r10 * 5
-    -- Fold terms above bit 129 as they are multiplied: 2^130 = 5 modulo p.
-    -- All sums stay below 2^40, exactly representable with the existing 13-bit float limbs.
     local d0 = h1*r1  + h2*s10 + h3*s9  + h4*s8  + h5*s7  + h6*s6  + h7*s5  + h8*s4  + h9*s3  + h10*s2
     local d1 = h1*r2  + h2*r1  + h3*s10 + h4*s9  + h5*s8  + h6*s7  + h7*s6  + h8*s5  + h9*s4  + h10*s3
     local d2 = h1*r3  + h2*r2  + h3*r1  + h4*s10 + h5*s9  + h6*s8  + h7*s7  + h8*s6  + h9*s5  + h10*s4
@@ -8107,8 +6332,6 @@ local polyBlock = function(h, blockLimbs, d, out,
     local d8 = h1*r9  + h2*r8  + h3*r7  + h4*r6  + h5*r5  + h6*r4  + h7*r3  + h8*r2  + h9*r1  + h10*s10
     local d9 = h1*r10 + h2*r9  + h3*r8  + h4*r7  + h5*r6  + h6*r5  + h7*r4  + h8*r3  + h9*r2  + h10*r1
 
-    -- The same carry chain, one limb after another, in locals instead of a scratch table (`d` is
-    -- kept in the signature and no longer used).
     local carry = 0
     local v = d0 + carry
     out[1] = v % limbSize; carry = floor(v / limbSize)
@@ -8157,9 +6380,6 @@ end
 
 local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(VM(NONE))
     local floor, byte, char = Trusted.math.floor, Trusted.string.byte, Trusted.string.char
-    -- Scratch owned by this call and reused across every block below. Per-call rather than shared
-    -- upvalues on purpose: it measured the same either way, and a crypto primitive that keeps no
-    -- state between calls cannot be made to leak one call's intermediates into the next.
     local rLimbs, blockLimbs = {}, {}
     local scratchD, scratchOut = {}, {}
     polyBytesToLimbs(rLimbs, polyClampR(Trusted.string.sub(otk, 1, 16)), 1, 16, false)
@@ -8170,24 +6390,19 @@ local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(VM(NONE))
     local h = {}
     for i = 1, POLY_NUM_LIMBS do h[i] = 0 end
 
-    -- Blocks are addressed by offset instead of being cut out of msg, so a 450-byte heartbeat no
-    -- longer allocates twenty-nine substrings on its way through the accumulator.
     local pos, n = 1, #msg
     while pos <= n do
         local last = pos + Trusted.math.min(16, n - pos + 1) - 1
         polyBytesToLimbs(blockLimbs, msg, pos, last, true)
-        -- The next block overwrites every limb in the previous accumulator's buffer.
         h, scratchOut = polyBlock(h, blockLimbs, scratchD, scratchOut,
             r1, r2, r3, r4, r5, r6, r7, r8, r9, r10), h
         pos = last + 1
     end
 
     if polyLimbsGE(h, POLY_P_LIMBS) then h = polyLimbsSub(h, POLY_P_LIMBS) end
-    h[POLY_NUM_LIMBS] = h[POLY_NUM_LIMBS] % 2048 -- keep only the low 11 bits of the top limb -> h mod 2^128
+    h[POLY_NUM_LIMBS] = h[POLY_NUM_LIMBS] % 2048
 
     local hBytes = polyLimbsToBytes16(h)
-    -- Same little-endian add of s with the same carry chain, written out so the tail costs two C
-    -- calls instead of sixteen string.chars plus a concat.
     local h1, h2, h3, h4, h5, h6, h7, h8, h9, h10, h11, h12, h13, h14, h15, h16 =
         byte(hBytes, 1, 16)
     local s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, s12, s13, s14, s15, s16 =
@@ -8212,25 +6427,15 @@ local poly1305Mac = function(msg, otk) LPH_ATTRIBUTES(VM(NONE))
     return char(m1, m2, m3, m4, m5, m6, m7, m8, m9, m10, m11, m12, m13, m14, m15, m16)
 end
 
--- zumserver: the trusted captured TriggerServerEvent reference, not the bare global - same
--- reasoning as flushTamperReport above, a same-environment wrapper/no-op on the bare global must
--- not be able to silently eat heartbeat traffic.
 local zumserver = trustedTriggerServerEvent
 
 local function ensureHeartbeatThreadStarted()
     if heartbeatThreadStarted then return end
     heartbeatThreadStarted = true
     threadRuntime.create(function()
-        -- Config witness reuse (Owner-Entscheidung 2026-10-09: the heartbeat may be a little weaker).
-        -- The fingerprint walk is most of a heartbeat's cost. After admission, an unchanged config
-        -- (same tables, same revision) reuses the last value for at most four heartbeats in a row, and
-        -- each heartbeat recomputes with probability 1/4 (owner widened it 2026-10-09 from two / 1/3),
-        -- so a manipulated entry is seen within five heartbeats and the recompute point cannot be
-        -- predicted. Any policy change recomputes at once.
         local witnessFingerprint, witnessConfig, witnessPolicy, witnessRevision, witnessReuse
         while true do
-            -- Trusted.threadPrint('heartbeat') -- DEBUG-THREADPRINT
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat') end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat') end
             local profileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
             local heartbeatContextOk = clearCurrentDebugHook('heartbeat')
                 and verifySecurityCoroutineContext('heartbeat')
@@ -8242,17 +6447,9 @@ local function ensureHeartbeatThreadStarted()
                 if heartbeatContextOk then
                     securityThreadPulses.heartbeat = securityThreadPulses.heartbeat + 1
                 end
-                -- Second, independent channel for the same latched tamper signal flushTamperReport
-                -- already sends every NATIVE_SLOT_GUARD_INTERVAL_MS over the static
-                -- wails:nativeTampered event: if that specific static event were ever the one thing
-                -- a same-environment hook managed to intercept, this Poly1305-authenticated
-                -- heartbeat - different key(s), different event, different carrier entirely -
-                -- still gets the same tamper signal through. It sends both the count and the first
-                -- exact finding: count preserves escalation context; the reason makes a heartbeat-
-                -- first ban diagnosable even when the static aggregate event loses the race.
                 local tamperCount = #latchedTamperFindings
                 local configProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:config') end -- DEBUG-PROFILERSCOPE
+                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:config') end
                 local configFingerprint
                 local witnessPolicyNow = trustedSessionState.legacyDetectionPolicy
                 if witnessFingerprint ~= nil
@@ -8310,7 +6507,7 @@ local function ensureHeartbeatThreadStarted()
                         end
                     end
                 end
-                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:config)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                 if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('heartbeat-config', configProfileStartedAt) end
                 local plaintext = 'v9|' .. Trusted.table.concat({
                     sessionToken,
@@ -8338,28 +6535,19 @@ local function ensureHeartbeatThreadStarted()
                     Trusted.tostring(securityThreadPulses.nativeCrossCheck),
                     Trusted.tostring(gameplayThreadPulse),
                     Trusted.tostring(securityThreadPulses.gameplayDecision),
-                    -- Dev mode is server-owned state the client only mirrors. Carrying it inside
-                    -- the MAC'd payload makes the local copy provable: the server knows what it
-                    -- sent, so a client claiming anything else has had the local overwritten.
                     clientDevMode and '1' or '0',
                 }, '|')
-                -- Keep the Cfx/msgpack boundary text-only. A raw Poly1305 tag routinely contains
-                -- NUL bytes; strict lowercase hex removes the malformed-buffer class without
-                -- changing the authenticated value.
                 local macProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:mac') end -- DEBUG-PROFILERSCOPE
+                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:mac') end
                 local tag = bytesToHex(poly1305Mac(plaintext, key))
-                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:mac)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                 if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('heartbeat-mac', macProfileStartedAt) end
                 local sendProfileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
-                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:send') end -- DEBUG-PROFILERSCOPE
+                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('heartbeat:send') end
                 Trusted.pcall(zumserver, 'machmaldieseseinedingoderso', plaintext, tag)
-                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (heartbeat:send)
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                 if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('heartbeat-send', sendProfileStartedAt) end
 
-                -- Used one-time keys can never authenticate a future counter or a replay. Compact
-                -- in bounded chunks so multi-day sessions do not retain tens of thousands of dead
-                -- 32-byte strings; startCounter preserves the global counter-to-key mapping.
                 if keyIndex >= 256 then
                     local remainingKeys = {}
                     for i = keyIndex + 1, #heartbeatKeyBatch do
@@ -8369,21 +6557,9 @@ local function ensureHeartbeatThreadStarted()
                     heartbeatBatchStartCounter = heartbeatCounter
                 end
             end
-            -- If key is nil (batch exhausted and a refill hasn't landed yet), this tick is simply
-            -- skipped - heartbeatCounter is NOT advanced, so the next successful send just needs to
-            -- be greater than the last one the server accepted, same as it always has. A gap here
-            -- reads as a slightly longer heartbeat interval, not a replay/desync - see
-            -- HEARTBEAT_FIRST_MISS_GRACE_MS/the miss-check thread in server.lua for what happens if
-            -- this genuinely never recovers.
             if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('heartbeat', profileStartedAt) end
             Trusted.lastHeartbeatCompletedAt = readClientTimer()
-            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
-            -- Admission is decided on authenticated heartbeats only (ready, then its confirmation,
-            -- then the release). Until admitted, the server's nudge and the ready handler pull the
-            -- next heartbeat forward instead of leaving each step to the 2s cadence, and the base
-            -- cadence is 1s (ready needs three heartbeats). The counter still advances by one per
-            -- packet, never more often than every 250ms; the server's counter budget, heartbeat
-            -- bucket (15/10s) and pulse stall timeouts are time-based and allow this.
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
             Trusted.heartbeatWakeRequested = false
             if trustedSessionState.sessionAdmittedAt ~= 0 then
                 Trusted.Citizen.Wait(HEARTBEAT_SEND_INTERVAL_MS)
@@ -8400,15 +6576,8 @@ local function ensureHeartbeatThreadStarted()
     end)
 end
 
--- Register the fixed heartbeat coroutine before the end-of-chunk CreateThread seal. It remains
--- dormant while no authenticated key batch exists, and ensureHeartbeatThreadStarted() therefore
--- becomes an idempotent readiness signal instead of a post-boot thread-creation capability.
 ensureHeartbeatThreadStarted()
 
--- Key refills deliberately bypass the NUI/AES control route. That page receives plaintext control
--- payloads after WebCrypto decryption, so placing one-time heartbeat keys there would let a local
--- NUI/executor path harvest fresh keys and forge an arbitrary higher counter. The reserved source
--- check below accepts only the actual server net-event sender (65535).
 internalRegisterNetEvent(HEARTBEAT_KEY_REFILL_EVENT)
 internalAddEventHandler(HEARTBEAT_KEY_REFILL_EVENT, function(token, firstCounter, refillJson)
     if not isAuthoritativeServerEvent('heartbeat-key-refill') then return end
@@ -8421,7 +6590,7 @@ internalAddEventHandler(HEARTBEAT_KEY_REFILL_EVENT, function(token, firstCounter
         return
     end
     local expectedFirstCounter = heartbeatBatchStartCounter + #heartbeatKeyBatch + 1
-    if firstCounter < expectedFirstCounter then return end -- idempotent delayed duplicate
+    if firstCounter < expectedFirstCounter then return end
     if firstCounter ~= expectedFirstCounter then
         Trusted.ReportClientProtocolFailure('gapped-heartbeat-refill')
         return
@@ -8437,9 +6606,6 @@ internalAddEventHandler(HEARTBEAT_KEY_REFILL_EVENT, function(token, firstCounter
     end
 end)
 
--- Gameplay detections remain disabled until the server has accepted three authenticated
--- heartbeats for this session. The reserved source check prevents a same-context TriggerEvent
--- from faking the ready state; Anti-Tamper infrastructure itself never uses IsEnabled.
 internalRegisterNetEvent(HEARTBEAT_READY_EVENT)
 internalAddEventHandler(HEARTBEAT_READY_EVENT, function(token, successCount)
     if not isAuthoritativeServerEvent('heartbeat-ready') then return end
@@ -8462,12 +6628,9 @@ internalAddEventHandler(HEARTBEAT_READY_EVENT, function(token, successCount)
     elseif preReadyPending and Trusted.type(trustedBanPlayer) == 'function' then
         trustedBanPlayer('AntiTriggerClientEvent', preReadyReason)
     end
-    -- The server confirms readiness from this client's next heartbeat; send it now.
     Trusted.heartbeatWakeRequested = true
 end)
 
--- Server nudge while the player is held in spawn isolation: send the next heartbeat early. Only
--- moves a genuine heartbeat forward; it carries no data and cannot change what is authenticated.
 internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.heartbeatNow)
 internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.heartbeatNow, function(token)
     if not isAuthoritativeServerEvent('heartbeat-now') then return end
@@ -8475,27 +6638,9 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.heartbeatNow, function(token
     Trusted.heartbeatWakeRequested = true
 end)
 
--- NUI liveness watchdog. Rides the C2S heartbeat's own 2s cadence instead of inventing a new
--- interval (see "Ein Sample-Intervall ist nie allein änderbar"). ui.js holds no heartbeat secrets
--- by design (see the comment above HEARTBEAT_KEY_REFILL_EVENT); this check therefore only proves
--- that SendNUIMessage still reaches the actually-loaded document and that document still answers,
--- bound to the already-proven browserCapability from the one-time bootstrap handshake above
--- (issueTransportBrowserChallenge). It is NOT a cryptographic proof against a script that already
--- runs inside that same loaded page (same accepted limit as every other client-side self-check in
--- this file) - it catches a dead/frozen/replaced NUI process and a hook that blocks this specific
--- message, not a same-page script that can already observe and answer the challenge honestly.
---
--- Armed: a confirmed miss streak calls reportTamper(), which lands in the same aggregate latch as
--- every other tamper finding and flushes into the unconditional wails:nativeTampered ban path
--- (flushTamperReport, no server-side threshold beyond "this event arrived"). missStrikes is
--- therefore deliberately wider than the heartbeat's own retry budget: 5 consecutive misses on the
--- 5s cadence (2s until 2026-10-02) is 25s of total NUI silence after at least one earlier confirm
--- this session, giving a
--- transient CEF/loading-screen stall real room before this becomes irreversible. Tighten only
--- after live-server data shows 10s is still generous.
 local nuiLiveness = {
     capability = nil,
-    pending = nil, -- { nonce = string }
+    pending = nil,
     nonceCounter = 0,
     missStreak = 0,
     everConfirmed = false,
@@ -8524,8 +6669,6 @@ threadRuntime.create(function()
     while true do
         Trusted.Citizen.Wait(HEARTBEAT_SEND_INTERVAL_MS)
         if nuiLiveness.capability ~= transportBrowserCapability then
-            -- A fresh bootstrap handshake (first boot or NUI reload) already proved the roundtrip
-            -- once on its own; do not blame the new document for a challenge the old one never got.
             nuiLiveness.capability = transportBrowserCapability
             nuiLiveness.pending = nil
             nuiLiveness.missStreak = 0
@@ -8552,8 +6695,6 @@ end)
 internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck)
 internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionReportAck, function(token, reportId)
     if not isAuthoritativeServerEvent('detection-report-ack') or token ~= sessionToken then return end
-    -- Delayed duplicate ACKs are harmless. Only the exact still-pending report may release the
-    -- one-shot; an arbitrary report id must never unlock it.
     if clearPendingDetectionReport(token, reportId) then
         local reportPending = #pendingDetectionReports > 0
         detectionReportAlreadySent = reportPending
@@ -8574,7 +6715,7 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate, funct
         Trusted.ReportClientProtocolFailure('invalid-detection-config-revision')
         return
     end
-    if revision < detectionConfigRevision then return end -- delayed duplicate from an older snapshot
+    if revision < detectionConfigRevision then return end
     local cleanConfig = sanitizeDetectionConfig(configuration)
     local cleanLegacyPolicy = Trusted.sanitizeLegacyDetectionPolicy(legacyPolicy)
     if not cleanConfig or not cleanLegacyPolicy
@@ -8591,22 +6732,13 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.detectionConfigUpdate, funct
         Trusted.ReportClientProtocolFailure('detection-config-revision-collision')
         return
     end
-    -- Keep initialization/heartbeat readiness unchanged: this is a live toggle update for the
-    -- current authenticated session, not a new session. Replace the private source of truth and
-    -- every integrity baseline/view together inside this non-yielding handler.
     detectionConfig = cleanConfig
     trustedSessionState.legacyDetectionPolicy = cleanLegacyPolicy
     Trusted.applyNpcPopulationPolicy(cleanLegacyPolicy.DisableNPCPopulation == true)
     updateDetectionConfigBaseline(detectionConfig)
     detectionConfigRevision = revision
     trustedDetectionConfigRevision = revision
-    -- Mirrors the server-owned diagnostics switch in the same revision that changed it, so a live
-    -- Panel toggle cannot leave this local disagreeing with the value the heartbeat witness is
-    -- checked against. Strictly a boolean, like the wails:init envelope: anything else leaves the
-    -- previous value in place rather than silently turning diagnostics off.
     if Trusted.type(devMode) == 'boolean' then clientDevMode = devMode end
-    -- DevMode turns the profiler scopes on without a rebuild. PROFILER_SCOPES_BUILD still wins,
-    -- so a measuring build stays on even for a license that has DevMode off.
     Trusted.PROFILER_SCOPES = Trusted.PROFILER_SCOPES_BUILD or clientDevMode == true
     if Trusted.PROFILER_SCOPES then Trusted.PROFILER_SCOPES_ANY = true end
     trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
@@ -8714,14 +6846,10 @@ Trusted.HasActionGrant = function(action, expectedNativeName, expectedDetail)
 end
 
 Trusted.HasInstalledActionObservation = function(action)
-    -- A client resource can call ObserveInstalledAction directly, so its declaration is telemetry,
-    -- never enforcement authority. Only the server-issued action-grant event may suppress a check.
     return false
 end
 
 Trusted.ConsumeInstalledEntityObservation = function(model)
-    -- Exact model claims from the client have the same trust problem as blanket action claims.
-    -- Server resources can create authoritative entity intents through the server-side export.
     return false
 end
 
@@ -8777,9 +6905,6 @@ Trusted.TrackInstalledCamera = function(resource, nativeName, detail)
     cameras[handle] = { resource = resource, cameraType = cameraType }
 end
 
--- The attribution record of a camera the installer assigned to a running integrated resource that
--- is rendering right now; nil for anything else. A stopped resource or a destroyed handle drops
--- the record, so a reused handle number never inherits it.
 Trusted.GetInstalledRenderingCamera = function(handle)
     local camera = trustedSessionState.installedCameras[handle]
     if not camera then return nil end
@@ -8886,9 +7011,6 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.resourceCatalogUpdate, funct
     local expected = {}
     for index = 1, #resources do
         local name = resources[index]
-        -- Same rule the server builds the catalog with (buildStartedResourceCatalog): FXServer starts
-        -- folders named with spaces, brackets, '+' or non-ASCII, and rejecting one dropped every
-        -- player of that server on join (live 2026-10-04). Names are only table keys here.
         if Trusted.type(name) ~= 'string' or #name < 1 or #name > 128
             or Trusted.string.find(name, '%c')
         then
@@ -8904,18 +7026,7 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.resourceCatalogUpdate, funct
     trustedSessionState.resourceCatalogGraceUntil = (privatePinnedNative('GetGameTimer')() + 30000) % 4294967296
 end)
 
--- Cfx's exports(name, fn) registers through the PUBLIC AddEventHandler at call time
--- (citizen/scripting/lua/scheduler.lua), which initNativeExecValidation() has already sealed to a
--- no-op by the time this runs: every export registered that way silently never existed (measured
--- live 2026-09-23: "No such export" for all four below). Register the export event itself through
--- the private bridge - exactly what exports() would have added, with a ledger record.
--- txAdmin "wild attack" animals (FiveM list in monitor's cl_trollactions.lua), the one entity
--- monitor legitimately creates client-side. Unsigned joaat of a_c_chimp, a_c_rottweiler, a_c_coyote.
 Trusted.TxAdminWildAttackModels = { [2825402133] = true, [2506301981] = true, [1682622302] = true }
--- AntiMonitorInjection's pool walk: the pool as a set, plus the entities missing from the previous
--- pass's set (none while that is nil). Runs over up to 4096 ped and object handles every legacyMain
--- pass, and is pure table work with no secret and no verdict - each new entity is judged by the
--- virtualized caller - so it sits outside the VM like the other structural walks.
 Trusted.poolNewEntities = function(pool, known) LPH_ATTRIBUTES(VM(NONE))
     local current, fresh = {}, {}
     for index = 1, #pool do
@@ -8925,14 +7036,6 @@ Trusted.poolNewEntities = function(pool, known) LPH_ATTRIBUTES(VM(NONE))
     end
     return current, fresh
 end
--- The mechanical halves of the weapon baseline scan in legacyMain (every scanIntervalMs, about three seconds, over a
--- catalog of up to a hundred or more entries). Both are pure table work: they get plain tables, decide nothing and report nothing, so like
--- poolNewEntities they sit outside the VM. Everything that judges stays in the virtualized caller: the suspicion
--- reset (resetStrike), the eviction gate (transitionSettling / dead), the allowed-weapon removal and the latch.
--- weaponCatalogPartition: one walk that clears the miss streak of every observed weapon (also after an interrupted
--- scan) and, only for a complete scan, collects the unowned ones and drops their suspect ammo / reported-at entries.
--- It returns the unowned list and the weapons whose suspect ammo it dropped, in catalog order; the caller resets the
--- strike of each of those.
 Trusted.weaponCatalogPartition = function(catalog, observed, missStreak, scanInterrupted, suspectAmmo, reportedAt, suspectIdle, reportedIdle) LPH_ATTRIBUTES(VM(NONE))
     local unowned, unownedCount, droppedSuspects, droppedCount = {}, 0, {}, 0
     for index = 1, #catalog do
@@ -8954,8 +7057,6 @@ Trusted.weaponCatalogPartition = function(catalog, observed, missStreak, scanInt
     end
     return unowned, droppedSuspects
 end
--- weaponMissEvictions: counts one more miss for each unowned weapon and returns the ones that reached the limit.
--- Whether eviction is allowed at all (settling, dead) is decided by the caller before it calls this.
 Trusted.weaponMissEvictions = function(unowned, missStreak, limit) LPH_ATTRIBUTES(VM(NONE))
     local evictable, evictableCount = {}, 0
     for index = 1, #unowned do
@@ -8969,16 +7070,11 @@ Trusted.weaponMissEvictions = function(unowned, missStreak, limit) LPH_ATTRIBUTE
     end
     return evictable
 end
--- How many of `total` entries are due when `elapsedMs` of a `periodMs` round have passed (every entry once per
--- period): none for an elapsed time that is not plausible (a clock step back reads as a huge unsigned value), all of
--- them once a whole period or more has passed.
 Trusted.pickupSliceCount = function(total, elapsedMs, periodMs)
     if elapsedMs >= 2147483648 then return 0 end
     if elapsedMs >= periodMs then return total end
     return Trusted.math.floor(total * elapsedMs / periodMs)
 end
--- Every export registered here, with how many handlers each name must have: AntiResourceHijack asks
--- the export events who answers and compares.
 Trusted.ExportRegistrations = {}
 Trusted.registerInstalledActionExport = function(name, fn)
     local registered = internalAddEventHandler('__cfx_export_Wails_' .. name, function(setCallback)
@@ -8989,13 +7085,6 @@ Trusted.registerInstalledActionExport = function(name, fn)
     end
     return registered
 end
--- AntiResourceHijack (export ownership) and the export half of AntiResourceStop. Pure judgement
--- helpers; the resourceLiveness worker owns cadence, strikes and reporting.
--- A Cfx export is a local event whose handlers each hand their function to the callback they are
--- given. A second handler on one of Wails' exports, or a second one on a resource's WailsIsAlive,
--- lets other code answer in Wails' place: that is a hijack, and no sealed global is involved.
--- A WailsIsAlive handler that was there and is gone while the resource still reads as started is a
--- stopped runtime that GetResourceState and the cached export no longer show.
 Trusted.ExportOwnership = {
     resourceRotation = 6,
     ownWindowMs = 45000,
@@ -9030,8 +7119,6 @@ function Trusted.ExportOwnership.declaredCopies(resourceName, metadataCount, met
     end
     return copies
 end
--- One resource's WailsIsAlive export. Returns 'hijack' (more handlers than the manifest declares
--- copies of the shared script), 'vanished' (it answered before, now nothing does) or nil.
 function Trusted.ExportOwnership.judgeResource(resourceName, probe, metadataCount, metadataValue)
     local found = probe('__cfx_export_' .. resourceName .. '_WailsIsAlive')
     if Trusted.type(found) ~= 'number' then return nil end
@@ -9061,14 +7148,6 @@ if Trusted.registerInstalledActionExport then
         SetWeaponDamageModifier = true, N_0x4757f00bc6323cfe = true,
         MumbleSetTalkerProximity = true, NetworkSetTalkerProximity = true,
         MumbleSetAudioOutputDistance = true,
-        -- Every call hands over a DIFFERENT weapon, and the observation below is throttled per
-        -- (action, native) with no regard for the weapon. Left out of this set, a loadout of N
-        -- weapons given in one pass (ESX hands out its whole loadout in a single loop) reached the
-        -- server as ONE observation: the first weapon was attributed, the other N-1 arrived at the
-        -- inventory lane unattributed and were banned. shared.lua already keeps these natives in its
-        -- own persistent set and de-duplicates per weapon there, so nothing is lost by not
-        -- throttling a second time here; the per-resource 80/10s bucket and the server's own
-        -- weapon-observation bucket still bound a resource that floods.
         GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,
     }
 
@@ -9129,8 +7208,6 @@ if Trusted.registerInstalledActionExport then
 
         local bridgeKey = invokingResource .. '\0' .. runtimeKind
         if trustedSessionState.installedEventBridges[bridgeKey] ~= nil then
-            -- The managed shared script is prepended to the manifest and gets the opaque callable
-            -- exactly once. A later executor/export call cannot retrieve the existing capability.
             return false
         end
 
@@ -9153,10 +7230,6 @@ if Trusted.registerInstalledActionExport then
                 or Trusted.type(transportSessionId) ~= 'string'
                 or Trusted.type(transportEpoch) ~= 'number'
             then
-                -- The resource-side installer uses this explicit result to queue its own startup
-                -- callbacks. Its event authorization is independent from HEARTBEAT_READY: this
-                -- bridge is already bound to the authenticated token and transport identity,
-                -- while clientFullyInitialized remains the separate gameplay-detection gate.
                 return 'pending'
             end
 
@@ -9199,19 +7272,12 @@ if Trusted.registerInstalledActionExport then
         SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
         NetworkResurrectLocalPlayer = true,
         SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
-        -- Invincibility held by a script excuses AntiInvincible; injected code must not earn that.
         SetEntityInvincible = true, SetPlayerInvincible = true, SetEntityCanBeDamaged = true,
-        -- Camera attribution and the camera settle window excuse a script camera from the freecam
-        -- checks; a camera made by injected code must earn neither.
         CreateCam = true, CreateCamera = true, CreateCamWithParams = true, CreateCameraWithParams = true,
         DestroyCam = true, DestroyAllCams = true, RenderScriptCams = true,
-        -- Dressing the player excuses a clothing change from AntiChangeOutfit; injected code must not
-        -- earn that (see Trusted.recordInstalledOutfitAction).
         SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
         SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
-        -- A plate set by an integrated resource excuses AntiVehiclePlateChanger; injected code must not.
         SetVehicleNumberPlateText = true,
-        -- Infinite ammo / stamina a managed script grants itself; injected code must not earn that.
         SetPedInfiniteAmmo = true, SetPedInfiniteAmmoClip = true,
         RestorePlayerStamina = true, ResetPlayerStamina = true,
     }
@@ -9219,11 +7285,6 @@ if Trusted.registerInstalledActionExport then
         SetEntityInvincible = 'invincible', SetPlayerInvincible = 'invincible',
         SetEntityCanBeDamaged = 'undamageable',
     }
-    -- The client observations the server acts on (wails:installedActionObservation): the movement,
-    -- sprint, model, weapon-handover and health-refill witnesses. It drops every other one, after
-    -- spending a slot of the player's 'installed' bucket on it, so those are not sent: a busy HUD or
-    -- vehicle script can no longer crowd a witness out of that bucket. shared.lua/shared.js do not
-    -- hook the others on the client at all.
     Trusted.ServerConsumedObservationNatives = {
         SetEntityCoords = true, SetEntityCoordsNoOffset = true, SetPedCoordsKeepVehicle = true,
         SetPedIntoVehicle = true, TaskWarpPedIntoVehicle = true, StartPlayerTeleport = true,
@@ -9231,11 +7292,6 @@ if Trusted.registerInstalledActionExport then
         SetPlayerModel = true, GiveWeaponToPed = true, GiveDelayedWeaponToPed = true,
         SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true, NetworkResurrectLocalPlayer = true,
     }
-    -- AntiChangeOutfit witness. A clothing native called by an integrated resource on the player's
-    -- own ped stamps the time; the lane explains a change it sees within a few seconds of the stamp.
-    -- Client-side only: it is never sent to the server and never becomes a grant. A call the
-    -- provenance walk could not account for (a menu injected into the resource) stamps nothing, which
-    -- is what makes its change read as unexplained.
     Trusted.OutfitObservationNatives = {
         SetPedComponentVariation = true, SetPedPropIndex = true, ClearPedProp = true, ClearAllPedProps = true,
         SetPedRandomComponentVariation = true, SetPedRandomProps = true, SetPedDefaultComponentVariation = true,
@@ -9259,10 +7315,6 @@ if Trusted.registerInstalledActionExport then
         trustedSessionState.installedOutfitActionAt = privatePinnedNative('GetGameTimer')()
         return true
     end
-    -- AntiVehiclePlateChanger witness, same shape as the outfit one: an integrated resource changing
-    -- the plate of the vehicle the player sits in stamps the time, client-side only, never sent to the
-    -- server and never a grant. The hook only matches the occupied vehicle, and a call the provenance
-    -- walk could not account for (a menu injected into the resource) stamps nothing.
     function Trusted.recordInstalledPlateAction(unmanaged)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
@@ -9282,8 +7334,6 @@ if Trusted.registerInstalledActionExport then
         trustedSessionState.installedPlateActionAt = privatePinnedNative('GetGameTimer')()
         return true
     end
-    -- Who may vouch for a client-local exemption: an integrated, running resource, never Wails itself
-    -- and never a call the provenance walk could not account for. Returns the resource name.
     function Trusted.managedObservationResource(unmanaged)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
@@ -9302,16 +7352,11 @@ if Trusted.registerInstalledActionExport then
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return nil end
         return invokingResource
     end
-    -- AntiInfiniteStamina witness: a managed script restoring the player's stamina (arena and
-    -- minigame servers do it every few frames) stamps the time. Client-side only, never a grant.
     function Trusted.recordInstalledStaminaAction(unmanaged)
         if Trusted.managedObservationResource(unmanaged) == nil then return false end
         trustedSessionState.installedStaminaActionAt = privatePinnedNative('GetGameTimer')()
         return true
     end
-    -- InfiniteAmmo / AntiNoReload witness: a managed script that switched infinite ammo (per weapon)
-    -- or an infinite clip on for the player's ped holds it until it switches it off, the ped changes
-    -- or the resource stops. Kept per resource and scope, bound to the ped it was set on.
     function Trusted.recordInstalledAmmoState(nativeName, detail, unmanaged)
         local resource = Trusted.managedObservationResource(unmanaged)
         if resource == nil or Trusted.type(detail) ~= 'table' then return false end
@@ -9330,8 +7375,6 @@ if Trusted.registerInstalledActionExport then
         end
         return true
     end
-    -- True while a managed script holds infinite ammo for this weapon (scope 'ammo') or an infinite
-    -- clip ('clip') on this ped.
     function Trusted.installedAmmoHeld(ped, weapon, clipOnly)
         local wanted = (not clipOnly) and Trusted.type(weapon) == 'number'
             and ('ammo:' .. Trusted.string.format('%.0f', weapon % 4294967296)) or nil
@@ -9365,18 +7408,9 @@ if Trusted.registerInstalledActionExport then
         then
             return false
         end
-        -- shared.lua flags a call its provenance walk cannot account for (injected or forged).
-        -- A weapon give would otherwise mint an attribution for the menu's weapon, a teleport a
-        -- movement witness that excuses it, a model or health change the matching witness. Refused
-        -- whether or not AntiCodeInjection is on: this only withholds an exemption, it bans nothing.
-        -- Limit: the flag is supplied by the caller. Only calls that go through shared.lua set it. A
-        -- caller that invokes this export directly leaves it out and is not refused, because the
-        -- export cannot see the calling code. Closing that needs a capability held by shared.lua
-        -- alone, which is an architecture change and not made here.
         if unmanaged == true and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then
             return false
         end
-        -- A movement witness is bound to where the script sent the player; without one it is none.
         if action == 'movement' then
             if Trusted.type(detail) ~= 'table' then return false end
             local x, y, z = Trusted.tonumber(detail.x), Trusted.tonumber(detail.y), Trusted.tonumber(detail.z)
@@ -9398,18 +7432,10 @@ if Trusted.registerInstalledActionExport then
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
 
         local now = privatePinnedNative('GetGameTimer')()
-        -- Ahead of the bucket: a resource busy with other observed natives must not lose the
-        -- attribution of a camera it creates, or the freecam movement-key/look-away signatures would judge that camera.
-        -- The seven natives are all provenance-checked above; the rest of the camera category
-        -- (spectator, night vision) is not, so it opens no settle window.
         if action == 'camera' and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then
             trustedSessionState.installedCameraActionAt = now
             Trusted.TrackInstalledCamera(invokingResource, nativeName, detail)
         end
-        -- Invincibility a managed script holds on this player (a character creator, spawn protection)
-        -- is the script's own choice; AntiInvincible skips while one holds it. Kept per resource and
-        -- per state like the server's persistent rules, so a later `false` from the same resource
-        -- clears it, and bound to the ped it was set on. Client-side only, never sent anywhere.
         if Trusted.InstalledProtectionStates[nativeName] then
             local on = detail == true or detail == 1
             if on or detail == false or detail == 0 then
@@ -9418,7 +7444,6 @@ if Trusted.registerInstalledActionExport then
                 local active = (group == 'undamageable') ~= on
                 local key = invokingResource .. '\0' .. group
                 if active then
-                    -- SetPlayerInvincible belongs to the player and survives a model change.
                     holders[key] = { group = group, resource = invokingResource,
                         ped = nativeName ~= 'SetPlayerInvincible' and protectedDynamicFunctions.PlayerPedId() or nil }
                 else
@@ -9427,10 +7452,6 @@ if Trusted.registerInstalledActionExport then
             end
             return true
         end
-        -- Camera attribution (tracked above) excuses only that camera from the freecam checks and
-        -- the exact resource:type FreeCamWhitelist. It never creates a generic action grant.
-        -- All other observations remain diagnostics, not weapon/texture/entity authorization, and
-        -- only the ones the server turns into a witness travel there.
         if Trusted.ServerConsumedObservationNatives[nativeName] ~= true then return true end
         local bucket = trustedSessionState.installedActionBuckets[invokingResource]
         if not bucket or (now - bucket.startedAt) % 4294967296 > 10000 then
@@ -9462,14 +7483,6 @@ if Trusted.registerInstalledActionExport then
     end)
 end
 
--- `GetResourceState('Wails') == 'started'` can become visible to dependent client resources while
--- this fused chunk is still inside FiveM's queued initialization batch. Publish readiness only
--- after all installer-facing exports above are callable. A target loaded later probes this local
--- event; a target already waiting receives the broadcast below. Neither event is networked.
--- Never route this through the protected high-level TriggerEvent wrapper: passing that wrapper
--- straight to pcall produces a source-less direct caller, while its later global Internal lookup
--- points at Wails' intentionally sealed public slot. The private capability is fixed to the one
--- readiness event and was built from the provenance-checked raw bridge above.
 do
     local signalInstalledRuntimeReady = Trusted.SignalInstalledRuntimeReady
     internalAddEventHandler('__cfx_internal:wails:installed-runtime-probe', function()
@@ -9496,8 +7509,6 @@ do
         end
         Trusted.pcall(signalInstalledRuntimeReady)
     end)
-    -- Schedule before the final thread-creation seal. This gives the fixed emitter Wails' private
-    -- error/ownership boundary and reaches targets which probed before this handler existed.
     threadRuntime.create(signalInstalledRuntimeReady)
 end
 
@@ -9567,9 +7578,6 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.actionGrantUpdate, function(
     end
 end)
 
--- Routed through Wails.Native (see invoker block above) rather than bare globals — a same-
--- environment tamper attempt that wraps/no-ops the bare TriggerServerEvent would otherwise
--- neuter our own reporting pipeline even with the snapshot in place.
 internalRegisterNetEvent('wails:init')
 internalAddEventHandler('wails:init', function(
     token,
@@ -9585,8 +7593,6 @@ internalAddEventHandler('wails:init', function(
     devModeEnvelope,
     routingEnvelope
 )
-    -- Cfx net events are also locally triggerable. For a server -> client event the runtime sets
-    -- source to the reserved net id 65535; anything else is a same-context injection attempt.
     if not isAuthoritativeServerEvent('wails:init') then
         return
     end
@@ -9618,7 +7624,7 @@ internalAddEventHandler('wails:init', function(
     if sessionToken == token
         and (configRevision < detectionConfigRevision or proofRevision < gameplayProofRevision)
     then
-        return -- delayed duplicate init from an older policy snapshot
+        return
     end
     if sessionToken == token
         and configRevision == detectionConfigRevision
@@ -9638,9 +7644,6 @@ internalAddEventHandler('wails:init', function(
         Trusted.ReportClientProtocolFailure('init-gameplay-proof-revision-collision')
         return
     end
-    -- Validate the independent native-watch revision before installTransportConfig registers
-    -- lanes or mutates transport state. Previously an equal-revision collision was discovered
-    -- only after token/config/transport had already committed, leaving a malformed init half-live.
     if not tokenChanged
         and nativeWatchRevisionEnvelope == nativeWatchRevision
         and nativeWatchEnabledEnvelope ~= nativeWatchExpectedEnabled
@@ -9659,8 +7662,6 @@ internalAddEventHandler('wails:init', function(
         and heartbeatSessionFingerprint ~= nil
         and heartbeatSessionFingerprint ~= decodedKeys[1]
     then
-        -- A cryptographic batch is session state. Replacing it under the same token would carry a
-        -- stale Ready/pulse baseline into a new key domain; reconnect into an atomic fresh session.
         Trusted.ReportClientProtocolFailure('heartbeat-batch-without-session-rotation')
         return
     end
@@ -9669,13 +7670,7 @@ internalAddEventHandler('wails:init', function(
         return
     end
 
-    -- Commit the new session only after every component validated. A malformed init must never
-    -- become the new trusted token/config baseline and then fail later in transport/key parsing.
     if tokenChanged then
-        -- A server token change is not proof that an already-latched local report was delivered.
-        -- Keep its heartbeat witness until the new server session explicitly ACKs it. Clearing this
-        -- queue here let a forced requestInit rotation erase a detection between secure-send loss
-        -- and the two-heartbeat fallback.
         if #pendingDetectionReports == 0 then
             detectionReportAlreadySent = false
             trustedDetectionReportAlreadySent = false
@@ -9708,9 +7703,6 @@ internalAddEventHandler('wails:init', function(
         trustedSessionState.installedEventBridgeBuckets = {}
         trustedSessionState.installedEventBridgeSequences = {}
     end
-    -- Real config lands in the private local; the public slot only ever gets a fresh readonly
-    -- view over it. wails:init can legitimately fire more than once (reconnect, config push),
-    -- which is exactly why DetectionConfig isn't in protectedWailsSlots - see its declaration.
     detectionConfig = cleanConfig
     trustedSessionState.legacyDetectionPolicy = cleanLegacyPolicy
     Trusted.applyNpcPopulationPolicy(cleanLegacyPolicy.DisableNPCPopulation == true)
@@ -9719,11 +7711,7 @@ internalAddEventHandler('wails:init', function(
     trustedDetectionConfigRevision = configRevision
     gameplayProofEnabled = gameplayProof == true
     trustedGameplayProofEnabled = gameplayProofEnabled
-    -- Strictly a boolean from the authenticated envelope: anything else leaves diagnostics off, so
-    -- a malformed or spoofed init can only ever be quieter than intended, never louder.
     clientDevMode = devModeEnvelope == true
-    -- DevMode turns the profiler scopes on without a rebuild. PROFILER_SCOPES_BUILD still wins,
-    -- so a measuring build stays on even for a license that has DevMode off.
     Trusted.PROFILER_SCOPES = Trusted.PROFILER_SCOPES_BUILD or clientDevMode == true
     if Trusted.PROFILER_SCOPES then Trusted.PROFILER_SCOPES_ANY = true end
     Trusted.devLog(Trusted.string.format(
@@ -9738,9 +7726,6 @@ internalAddEventHandler('wails:init', function(
     trustedGameplayProofRevision = proofRevision
     trustedWailsTable.DetectionConfig = makeReadonlyConfigView(detectionConfig)
     trustedDetectionConfigView = trustedWailsTable.DetectionConfig
-    -- This state rides inside the atomic init envelope so a client-resource restart cannot
-    -- silently lose an already-active staff diagnostic. Live changes use the separately
-    -- source-checked authoritative event registered beside the watcher implementation below.
     if tokenChanged or nativeWatchRevisionEnvelope >= nativeWatchRevision then
         nativeWatchRevision = nativeWatchRevisionEnvelope
         nativeWatchExpectedEnabled = nativeWatchEnabledEnvelope
@@ -9748,14 +7733,6 @@ internalAddEventHandler('wails:init', function(
         if setNativeWatchEnabled then setNativeWatchEnabled(nativeWatchEnabledEnvelope) end
     end
 
-    -- Only reset the counter/batch when the batch actually changed (compared by its first
-    -- key) - wails:init fires more than once per connection for the SAME batch (playerJoining
-    -- + this client's own wails:requestInit thread below both fire on every normal join), and
-    -- resetting on every fire raced against the already-running heartbeat thread: a heartbeat
-    -- accepted between two same-batch wails:init fires got rejected as a replay the moment the
-    -- second reset landed after it. See server.lua's mirrored fix for the full timeline, and
-    -- the separate append-only server heartbeat-refill event above (which must never re-trigger
-    -- this reset).
     if heartbeatSessionFingerprint ~= decodedKeys[1] then
         heartbeatKeyBatch = decodedKeys
         heartbeatBatchStartCounter = 0
@@ -9771,36 +7748,15 @@ internalAddEventHandler('wails:init', function(
     end
 end)
 
--- Bootstrap recovery is intentionally static; all normal client->server traffic, including the
--- liveness challenge response, moves to the encrypted dynamic carriers after wails:init.
--- A resource restart does not fire playerJoining again for an already connected player.
--- Request the existing per-player secure session once this client resource has booted so reporting
--- works after `restart Wails` without requiring the player to reconnect.
 threadRuntime.create(function()
     Trusted.Citizen.Wait(0)
     internalTriggerServerEvent('wails:requestInit', clientBootGeneration, transportBrowserCapability)
 end)
 
--- Display-only live telemetry. Some OneSync builds expose speed/ammo/model natives unreliably
--- on the server, so the server may use this authenticated, rate-limited snapshot as a fallback
--- for the Panel's live player card. It is never a ban signal. The one narrow exception is the
--- server's comparison of the held weapon against what OneSync replicates for the same ped
--- (server.lua, "held weapon claim comparison"): there the contradiction is the signal, never the
--- claim, and the verdict rests on the server's own reads of the ped.
---
--- Sampled once a second: the server's held-state lanes judge five 1s samples (never slower than
--- 5s, owner decision 2026-09-27), and admission establishes this lane after four frames. 1/s is
--- what the livestate buckets allow (server.lua 12/10s, ingress.js 20/10s).
 threadRuntime.create(function()
     while true do
         Trusted.Citizen.Wait(1000)
-        -- Trusted.threadPrint('liveState') -- DEBUG-THREADPRINT
         if sessionToken then
-            -- This snapshot is display-only. Keep it away from the heartbeat's current and next
-            -- work window so two periodic jobs do not land in one resmon frame. The next window is
-            -- one send interval after the last heartbeat (admitted cadence; before admission the
-            -- heartbeat runs every second and only the first rule applies). It used to be a fixed
-            -- 1600-2250ms, from when that interval was 2s.
             local heartbeatCompletedAt = Trusted.lastHeartbeatCompletedAt
             if Trusted.type(heartbeatCompletedAt) == 'number' and heartbeatCompletedAt > 0 then
                 local sinceHeartbeat = (readClientTimer() - heartbeatCompletedAt) % 4294967296
@@ -9814,14 +7770,6 @@ threadRuntime.create(function()
                 end
             end
             local profileStartedAt = nativeWatchExpectedEnabled and readClientTimer() or 0
-            -- DEBUG-PROFILERSCOPE: opened after the phase-separation waits above, so the scope
-            -- measures the snapshot itself and not the deliberate idle that keeps it out of the
-            -- heartbeat's frame.
-            -- DEBUG-GCPROBE: DevMode only, measurement only, no decision hangs on it. An F8 profiler recording
-            -- of the obfuscated build shows 3-14ms pauses roughly once a second in random Wails scopes and
-            -- none in other resources, which looks like the Lua GC. A drop of the heap size between two
-            -- samples is a finished collection; the dev log shows heap and drops to line up with a recording.
-            -- Deliberately does not ask for the GC mode: collectgarbage('incremental') would also switch it.
             if clientDevMode and Trusted.type(Trusted.collectgarbage) == 'function' then
                 Trusted.pcall(function()
                     local gc = Trusted.collectgarbage
@@ -9840,14 +7788,9 @@ threadRuntime.create(function()
                 end)
             end
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('liveState') end
-            -- PRESET(FAST) on the sampler body (owner decision 2026-10-10): the only strictly periodic
-            -- (1/s, no jitter) item of the client, shown as a regular pulse in resmon. Stays in the VM,
-            -- only lighter bytecode passes; the sampled values and their order are unchanged.
             Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
                 local ped = protectedDynamicFunctions.PlayerPedId()
                 local weaponHash = protectedDynamicFunctions.GetSelectedPedWeapon(ped)
-                -- Read by AntiIllegalHits' unarmed-gunshot check: a ped seen holding a weapon a moment
-                -- ago is not judged on a late gunshot event that reads unarmed.
                 if weaponHash ~= 0 and weaponHash ~= -1569615261 then Trusted.ownArmedSeenAt = readClientTimer() end
                 local nextLiveStateCounter = liveStateCounter + 1
                 local fps = nil
@@ -9861,10 +7804,6 @@ threadRuntime.create(function()
                         if sampledFps >= 1 and sampledFps <= 1000 then fps = sampledFps end
                     end
                 end
-                -- position/health feed the server's telemetry-divergence comparison (server.lua,
-                -- observeTelemetryClaim/judgeTelemetryClaimMismatch): display-only claims about the
-                -- SAME ped the server already reads over OneSync, never a trusted input by
-                -- themselves. A persistent mismatch is the signal, never this claim alone.
                 local pedCoordsOk, pedCoords = Trusted.pcall(protectedDynamicFunctions.GetEntityCoords, ped)
                 local state = {
                     luaCounter = Trusted.tostring(nextLiveStateCounter),
@@ -9878,8 +7817,6 @@ threadRuntime.create(function()
                 if pedCoordsOk and pedCoords then
                     state.position = { x = pedCoords.x, y = pedCoords.y, z = pedCoords.z }
                 end
-                -- Compared server-side against the replicated player camera (anti-spoof): a value
-                -- that keeps moving is much harder to fake consistently than a static one.
                 local camRotOk, camRot = Trusted.pcall(protectedDynamicFunctions.GetGameplayCamRot, 2)
                 local renderingOk, renderingCam = Trusted.pcall(protectedDynamicFunctions.GetRenderingCam)
                 if camRotOk and camRot then
@@ -9889,16 +7826,12 @@ threadRuntime.create(function()
                         scriptCam = not renderingOk or renderingCam ~= -1,
                     }
                 end
-                -- The same skip conditions the gameplay lanes exempt on, read through the same
-                -- pinned references. A cheat that forces one to true to silence those lanes also
-                -- reports it here, and the server checks it against the player's own weapon hits.
                 local cutsceneOk, cutscene = Trusted.pcall(protectedDynamicFunctions.IsCutscenePlaying)
                 local switchOk, playerSwitch = Trusted.pcall(protectedDynamicFunctions.IsPlayerSwitchInProgress)
                 state.skip = {
                     cutscene = cutsceneOk and (cutscene == true or cutscene == 1),
                     playerSwitch = switchOk and (playerSwitch == true or playerSwitch == 1),
                 }
-                -- Read once in the block below and reused for state.vehicle (same tick, same values).
                 local inVehicleOk, inVehicle, handleOk, handle = false, nil, false, nil
                 do
                     local spectatorOk, spectator = Trusted.pcall(protectedDynamicFunctions.NetworkIsInSpectatorMode)
@@ -9910,8 +7843,6 @@ threadRuntime.create(function()
                     inVehicleOk, inVehicle = Trusted.pcall(protectedDynamicFunctions.IsPedInAnyVehicle, ped, false)
                     local vehicleClaim = inVehicleOk and (inVehicle == true or inVehicle == 1)
                     if vehicleClaim then
-                        -- A local vehicle (dealership preview) does not exist server-side, so the
-                        -- server legitimately sees the player on foot. Never claim one.
                         handleOk, handle = Trusted.pcall(protectedDynamicFunctions.GetVehiclePedIsIn, ped, false)
                         if handleOk and Trusted.type(handle) == 'number' and handle ~= 0 then
                             local networkedOk, networked = Trusted.pcall(protectedDynamicFunctions.NetworkGetEntityIsNetworked, handle)
@@ -9925,9 +7856,6 @@ threadRuntime.create(function()
                     if modelOk and Trusted.type(model) == 'number' and model == Trusted.math.floor(model) then
                         state.skip.model = model % 4294967296
                     end
-                    -- Seated in a vehicle the ped is attached to it, and the server reads vehicle
-                    -- occupancy separately; a local parent (sit/emote prop) does not exist
-                    -- server-side. Neither is claimed. A spoofed attachment with no parent at all is.
                     local attachedOk, attached = Trusted.pcall(protectedDynamicFunctions.IsEntityAttached, ped)
                     local attachClaim = attachedOk and (attached == true or attached == 1)
                         and not (inVehicleOk and (inVehicle == true or inVehicle == 1))
@@ -9971,36 +7899,12 @@ threadRuntime.create(function()
                 end
             end)
             if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('live-state', profileStartedAt) end
-            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
         end
     end
 end)
 
--- The vehicle lock trigger (command `wailsvehiclelock` and its key mapping) was removed on 2026-10-09.
--- It sent `vehicle_lock_request`, a message kind that was never in ingress.js KIND_LIMITS, so every use
--- ended the session with "Secure client transport failed"; it had no default key and was never
--- documented, so nothing relied on it. The server handler (secureMessageHandlers.vehicle_lock_request)
--- stays dormant: ingress.js rejects the kind before it gets there. Bringing the feature back means
--- adding the kind to KIND_LIMITS, a test, and a decision about the lock enforcement that would then
--- revert other scripts' lock changes on vehicles a player locked through it.
-
---- Requests a confirmed player ban from the server for validation + enforcement.
---- @param detectionType string one of the categories from CLAUDE.md (e.g. "Teleport", "NoClip")
---- @param reason string human-readable reason shown in the Panel's ban list
--- User-authored detections call the single public entry point `Wails.BanPlayer(type, reason)`.
--- The function still sends a validated detection report over the authenticated transport; the
--- server remains the only side that actually decides/enforces the ban.
--- Calls the private secureSend directly, NOT Transport.Send/Wails.Transport.Send. The watchdog
--- above only clears a rawset(Transport, "Send", noop) shadow once every
--- NATIVE_SLOT_GUARD_INTERVAL_MS (5000ms) - an attacker who sets the shadow, waits for exactly this
--- call to route through it, then clears the shadow again before the next tick would silently eat
--- every detection report and never show up as a lasting mismatch. Ordinary table/global shadowing
--- cannot touch secureSend; the debug-upvalue path is separately blocked and repaired below.
 local trustedBanPlayerBody = function(detectionType, reason)
-    -- The one-shot flags are derived state, not an authority of their own. Setting both mirror
-    -- cells to true used to suppress every future detection without creating a witness because the
-    -- watchdog only checked that the two values agreed. A legitimate latch always has an actual
-    -- pending report entry, and an ACK removes that entry and both flags atomically.
     heartbeatTamperReason(true)
     local reportPending = #pendingDetectionReports > 0
     if detectionReportAlreadySent ~= reportPending
@@ -10027,9 +7931,6 @@ local trustedBanPlayerBody = function(detectionType, reason)
     local reportId, isNewReport = notePendingDetectionReport(detectionType, reason)
     if not reportId then return false end
     if not isNewReport then return true end
-    -- Own the aggregate pending latch as soon as this local finding exists. A transient/forced
-    -- secureSend failure must not delete its independent heartbeat witness. Only an authenticated
-    -- ACK for each exact id removes it; other findings can use the remaining bounded queue slots.
     detectionReportAlreadySent = true
     trustedDetectionReportAlreadySent = true
     secureSend('detection_report', {
@@ -10040,9 +7941,6 @@ local trustedBanPlayerBody = function(detectionType, reason)
     }, 'critical')
     return true
 end
--- Do not use NO_UPVALUES here: Luraph only permits that macro for Lua runtimes with
--- getfenv/setfenv, while FiveM runs Lua 5.4. These bodies are instead protected by the stable
--- upvalue baseline/recovery below, which works on the actual target runtime.
 trustedWailsTable.BanPlayer = trustedBanPlayerBody
 trustedBanPlayer = trustedWailsTable.BanPlayer
 trustedDebugReferenceBaseline.banPlayerAuthorityA = trustedBanPlayer
@@ -10051,18 +7949,11 @@ trustedDebugReferenceBaseline.banPlayerAuthorityC = trustedBanPlayer
 trustedDebugReferenceBaseline.banPlayerAuthorityD = trustedBanPlayer
 trustedDebugReferenceBaseline.banPlayerAuthorityE = trustedBanPlayer
 
---- Detections should check this before running their loop body, so a Panel-side toggle
---- (delivered at auth handshake) actually disables them without a resource restart.
--- Reads the private detectionConfig, never trustedWailsTable.DetectionConfig - see that variable's
--- declaration for why the public slot can never be trusted for this, even fully replaced.
 local trustedIsEnabledBody = function(detectionType)
     if detectionConfig ~= trustedDetectionConfig then
         detectionConfig = trustedDetectionConfig
         if reportTamper then reportTamper('detection-config-upvalue', 'identity') end
     end
-    -- Return the authenticated snapshot value, never a live table value which can be changed and
-    -- restored between watchdog ticks. Only the requested key is repaired here; the periodic full
-    -- scan still removes unrelated extras without adding an O(config-size) cost to 100 ms workers.
     local expected = Trusted.rawget(trustedDetectionConfigSnapshot, detectionType)
     if Trusted.rawget(trustedDetectionConfig, detectionType) ~= expected then
         Trusted.rawset(trustedDetectionConfig, detectionType, expected)
@@ -10072,13 +7963,6 @@ local trustedIsEnabledBody = function(detectionType)
     end
     if detectionType == 'AntiCheatTamper' or detectionType == 'AntiVanity' then return true end
     if not clientFullyInitialized then return false end
-    -- Gameplay detections wait for admission: the server releases the player from the spawn solo
-    -- bucket only after the Auto Clientloader ran everything (and otherwise right after the
-    -- heartbeat is confirmed), so until then nothing a detection sees can affect anyone. Worker
-    -- threads keep running and pulsing - only the answer is "off" - because admission itself waits
-    -- on those pulses. A client that withholds the admission frame gets detections back after the
-    -- cap; the server additionally ignores gameplay reports before it admitted the player.
-    -- ponytail: fixed 5 min cap, tie it to the loader's own deadline if joins ever take longer.
     if trustedSessionState.sessionAdmittedAt == 0 then
         local initializedAt = trustedSessionState.fullyInitializedAt
         if initializedAt == 0 or readClientTimer() - initializedAt < 300000 then return false end
@@ -10091,26 +7975,8 @@ local isDetectionEnabled = function(detectionType)
     securityThreadPulses.gameplayDecision = securityThreadPulses.gameplayDecision + 1
     return trustedIsEnabledBody(detectionType)
 end
--- `isDetectionEnabled` is the actual predicate every gameplay detector closes over. The public
--- Wails.IsEnabled slot and its private body were already guarded, but this small lexical forwarder
--- was not independently retained. An executor that changes just this upvalue could therefore make
--- every legacy detector return false while leaving the Panel-policy heartbeat fingerprint intact.
--- Keep an independent identity witness so that narrow local replacement is repaired and reported.
 local trustedIsDetectionEnabled = isDetectionEnabled
 
--- Ped identity sample for the server-side cross-check. This is deliberately NOT part of the
--- display-only live_state snapshot: that one is documented as never usable for a detection, and a
--- witness the server adjudicates has to be its own authenticated message kind.
---
--- What it is for: AntiPedModelChange runs entirely in the client VM, so a hooked GetEntityModel
--- can simply keep reporting the old model and the detector never observes the swap at all. The
--- server reads the same ped over OneSync, where a mod menu in another process cannot reach. The
--- sequence number exists so the server adjudicates each sample at most once - its own sampler runs
--- faster than this cadence, and re-judging one stale sample twice would turn a single replication
--- skew into the two independent confirmations the lane requires.
---
--- Placed after trustedIsEnabledBody because it is the private, snapshot-backed enable check; the
--- raw detectionConfig table is repairable-but-writable between watchdog ticks.
 threadRuntime.create(function()
     local sequence = 0
     while true do
@@ -10137,15 +8003,9 @@ threadRuntime.create(function()
     end
 end)
 
--- Keep the compatibility table identity, but expose no introspection helper. The previous
--- GetFunctionSource closure captured the complete Trusted table as a single upvalue, making raw
--- debug primitives and Citizen.InvokeNative recoverable through a public function.
 trustedWailsTable.Functions = {}
 trustedFunctions = trustedWailsTable.Functions
 
--- Public function identity alone is insufficient: debug.setupvalue can rewrite a closure while
--- leaving `before == Wails.BanPlayer` true. This runtime verifier repairs both public bodies and
--- their mutable state if a pre-captured debug primitive bypasses the public debug wrappers above.
 local function captureStableUpvalues(fn, excludedNames)
     local baseline = {}
     if Trusted.type(Trusted.debug.getupvalue) ~= 'function' then return baseline end
@@ -10163,8 +8023,6 @@ local publicClosureBaselines = {
     {
         label = 'BanPlayer',
         fn = trustedBanPlayer,
-        -- These are legitimate live cells. Their current authoritative values are restored
-        -- explicitly below; freezing the boot-time nil values here used to undo wails:init.
         upvalues = captureStableUpvalues(trustedBanPlayer, {
             sessionToken = true,
             secureSend = true,
@@ -10179,11 +8037,6 @@ local publicClosureBaselines = {
     {
         label = 'heartbeatTamperReason',
         fn = heartbeatTamperReason,
-        -- BanPlayer deliberately reaches the queue repairer. Baseline that nested closure too so
-        -- replacing its private canonical-root upvalue cannot turn queue validation into an
-        -- attacker-selected empty ledger while the public BanPlayer identity remains unchanged.
-        -- Count and sequence pairs legitimately change on enqueue/ACK. Each has an independent
-        -- mirror checked by the capsule ledger, so do not freeze them to their boot-time zero.
         upvalues = captureStableUpvalues(heartbeatTamperReason, {
             canonicalCount = true,
             canonicalCountMirror = true,
@@ -10195,7 +8048,6 @@ local publicClosureBaselines = {
     {
         label = 'IsEnabled',
         fn = trustedIsEnabled,
-        -- detectionConfig is replaced whenever a valid server init/config update arrives.
         upvalues = captureStableUpvalues(trustedIsEnabled, {
             detectionConfig = true,
             trustedDetectionConfig = true,
@@ -10207,18 +8059,11 @@ local publicClosureBaselines = {
     {
         label = 'isDetectionEnabled',
         fn = trustedIsDetectionEnabled,
-        -- The decision pulse and the private IsEnabled body are both immutable dependencies. A
-        -- changed result with the same function identity is just as dangerous as replacing the
-        -- forwarder outright, so include both in the ordinary upvalue baseline.
         upvalues = captureStableUpvalues(trustedIsDetectionEnabled),
     },
     {
         label = 'secureSend',
         fn = trustedSecureSend,
-        -- The session/browser fields legitimately change during wails:init and NUI recovery.
-        -- All remaining dependencies (the private capability, SendNUI bridge and trusted type
-        -- primitive) must never change; an upvalue swap here would otherwise silence every secure
-        -- report while Wails.BanPlayer itself still has the correct function identity.
         upvalues = captureStableUpvalues(trustedSecureSend, {
             transportSessionId = true,
             transportEpoch = true,
@@ -10238,14 +8083,11 @@ local publicClosureBaselines = {
     },
 }
 
--- Share only name-to-index discovery within one non-yielding watchdog pass. Values are always
--- read live, including previously found cells; no layout or integrity verdict survives a tick.
 local restoreNamedUpvalue = function(fn, functionName, targetName, expectedValue, scans) LPH_ATTRIBUTES(PRESET(FAST))
     if Trusted.type(Trusted.debug.getupvalue) ~= 'function' then return true end
     if Trusted.type(fn) ~= 'function' then return false end
     local scan = scans[fn]
     if not scan then
-        -- Function keys hold name indices; table keys hold their next unread index.
         scan = {}
         scans[scan] = 1
         scans[fn] = scan
@@ -10260,7 +8102,6 @@ local restoreNamedUpvalue = function(fn, functionName, targetName, expectedValue
             return true
         end
         if not knownIndex then
-            -- Keep the first occurrence, matching the original per-name search.
             if scan[name] == nil then scan[name] = i end
             scans[scan] = i + 1
         end
@@ -10279,16 +8120,10 @@ local restoreNamedUpvalue = function(fn, functionName, targetName, expectedValue
     return true
 end
 
--- 2026-10-02: one call per part, each on its own integrity tick (see INTEGRITY_WINDOW_STEPS), and
--- the four parts together are the former single pass. The debug-root and shared-cell repairs are a
--- handful of comparisons and run with every part, so each part starts from repaired roots and cells
--- exactly as the single pass did.
 verifyTrustedPublicClosures = function(part) LPH_ATTRIBUTES(PRESET(FAST))
     verifyTrustedDebugReferences()
     local closureIntegrityOk = true
 
-    -- Repair shared lexical cells first. setupvalue on either private body updates the same cell
-    -- every other Wails closure sees, which is why comparing only the public function is useless.
     if sessionToken ~= trustedSessionState.token then
         sessionToken = trustedSessionState.token
         if reportTamper then reportTamper('closure-upvalue', 'BanPlayer.sessionToken') end
@@ -10437,7 +8272,6 @@ verifyTrustedPublicClosures = function(part) LPH_ATTRIBUTES(PRESET(FAST))
     end
 
     if part == 3 then
-        -- Restore in-place edits such as `for k in pairs(config) do config[k] = false end`.
         for key, expected in Trusted.next, trustedDetectionConfigSnapshot do
             if Trusted.rawget(trustedDetectionConfig, key) ~= expected then
                 Trusted.rawset(trustedDetectionConfig, key, expected)
@@ -10454,8 +8288,6 @@ verifyTrustedPublicClosures = function(part) LPH_ATTRIBUTES(PRESET(FAST))
     end
 
     local executionContextOk = verifySecurityCoroutineContext('wails-watchdog')
-    -- Verify every upvalue exposed by the public functions themselves. Normal callers cannot
-    -- introspect these (debug APIs are guarded above); this closes the pre-captured-debug case.
     if Trusted.type(Trusted.debug.getupvalue) == 'function' then
         for i = 1, #publicClosureBaselines do
             local closure = publicClosureBaselines[i]
@@ -10491,12 +8323,6 @@ verifyTrustedPublicClosures = function(part) LPH_ATTRIBUTES(PRESET(FAST))
     local hookOk = clearCurrentDebugHook('wails-watchdog')
     return executionContextOk and hookOk and closureIntegrityOk
 end
-
--- ----------------------------------------------------------------------------
--- [3/3] Client WebRTC glue — thin relay between the NUI page (web/ui.js) and the
--- server webrtc section. Never touches the WebRTC/WebGL logic itself, just moves
--- JSON both directions across the NUI boundary. Routed through Wails.Native.
--- ----------------------------------------------------------------------------
 
 local webrtcBrowserCapability = nil
 local webrtcBrowserCandidate = nil
@@ -10633,17 +8459,6 @@ internalRegisterNUICallback('webrtc_event', function(data, cb)
     cb(sent and { success = true } or { success = false, error = 'transport_unavailable' })
 end)
 
--- Evidence clips are created by the NUI's local ring buffer only after the server asks for a
--- capture as part of a pending ban. The NUI never receives a target player id: FXServer's event
--- `source` remains the authoritative identity on the server-side upload path.
--- Note: this can only ever confirm that TriggerServerEvent was actually called, not that FXServer
--- accepted the resulting network event - a payload big enough to overflow the reliable-event size
--- ceiling still fires this callback with success = true, since that failure happens beneath Lua's
--- visibility (see AGENTS.md's evidence-upload debugging history). What this DOES fix: the
--- callback used to report success = true unconditionally even when the `if` below was false and
--- TriggerServerEvent was never called at all (no SessionToken yet, or a malformed NUI payload) -
--- ui.js had no way to tell "sent, might have been dropped" apart from "never sent", which cost
--- real debugging time chasing the wrong half of the pipeline.
 internalRegisterNUICallback('evidence_dev_log', function(data, cb)
     if Trusted.type(data) ~= 'table'
         or Trusted.type(webrtcBrowserCapability) ~= 'string'
@@ -10680,9 +8495,6 @@ internalRegisterNUICallback('evidence_upload', function(data, cb)
         cb({ success = false, error = 'invalid_payload' })
         return
     end
-    -- `sendReceipt` is local browser/Lua backpressure metadata, never part of the authenticated
-    -- server payload. The browser waits for ui.js to finish WebCrypto + the NUI packet callback
-    -- before posting the next chunk, so a bounded queue cannot silently discard evidence.
     local payload = {
         captureId = data.captureId,
         phase = data.phase,
@@ -10702,10 +8514,6 @@ secureControlHandlers.evidence_upload_ack = function(data)
         or Trusted.string.match(data.captureId, '^%d+%-%d+%-%d+$') == nil
         or Trusted.type(data.nextChunk) ~= 'number'
         or data.nextChunk ~= Trusted.math.floor(data.nextChunk)
-        -- Zero acknowledges the locally durable begin phase. Positive values acknowledge the
-        -- next chunk index, so ui.js never lets separate latent transfers overtake each other.
-        -- Keep this aligned with the server/browser 4MiB / 16KiB contract: a valid capture may
-        -- finish at nextChunk 256, especially for a five-second 720p/40fps high-motion clip.
         or data.nextChunk < 0
         or data.nextChunk > 256
     then
@@ -10746,22 +8554,10 @@ secureControlHandlers.webrtc_stop_stream = function(data)
     return sendWebrtcNuiMessage({ type = 'stop_stream', data = { streamId = data.streamId } })
 end
 
--- Session toast. Cosmetic mirror of the server's bootstrap admission: 'loading' while the player
--- sits in the spawn solo bucket, 'admitted' once server.lua released them into their real routing
--- bucket. Deliberately NOT gated on gameplayProofEnabled or any capability — it drives no capture,
--- reads no state and returns no value to the server, so a client that drops or fakes it changes
--- nothing. Admission itself stays server-authoritative in server.lua's spawn isolation.
 secureControlHandlers.session_gate = function(data)
     if data.phase ~= 'loading' and data.phase ~= 'admitted' and data.phase ~= 'hidden' then
         return false, 'invalid_phase'
     end
-    -- `phase` alone cannot carry this: with WailsConnectionLogs disabled both the loading and the
-    -- release send arrive as 'hidden', so the cosmetic string is not a usable admission signal.
-    -- The separate flag is, and it is set once per session - a later frame cannot revoke it.
-    --
-    -- Only reachable from an authenticated, session-bound control frame, so this cannot be forged.
-    -- It can be withheld by a fully controlled client, which is why the consumer caps the wait
-    -- instead of blocking on it forever.
     if data.admitted == true and trustedSessionState.sessionAdmittedAt == 0 then
         local timerOk, admittedAt = Trusted.pcall(privatePinnedNative('GetGameTimer'))
         if timerOk and Trusted.type(admittedAt) == 'number' then
@@ -10771,9 +8567,6 @@ secureControlHandlers.session_gate = function(data)
     return internalSendNUIMessage({ type = 'wails_session_toast', phase = data.phase })
 end
 
--- Private Panel message. It arrives inside the same authenticated per-player control session as
--- the join toast and WebRTC commands, then crosses only the local client -> NUI boundary. This is
--- cosmetic and has no client acknowledgement that could influence server-side state.
 secureControlHandlers.admin_message = function(data)
     if Trusted.type(data.sender) ~= 'string'
         or #data.sender < 1
@@ -10798,9 +8591,6 @@ secureControlHandlers.admin_message = function(data)
     })
 end
 
--- Ban/kick overlay for trusted staff. Recipient selection happens exclusively on the FXServer via
--- the live Wails.Bypass ACE; this client only validates the authenticated control payload and
--- mirrors it into its own NUI. No acknowledgement can influence the enforcement that already ran.
 secureControlHandlers.ban_notify = function(data)
     if data.action ~= 'ban' and data.action ~= 'kick' then return false, 'invalid_action' end
     if Trusted.type(data.player) ~= 'string'
@@ -10835,10 +8625,6 @@ secureControlHandlers.ban_notify = function(data)
     })
 end
 
--- Server-authoritative result of a vehicle_lock_request (server.lua,
--- secureMessageHandlers.vehicle_lock_request). The actual lock/unlock already happened
--- server-side, or didn't - this arrives after the fact and cannot influence it. No NUI surface for
--- it yet, so this is a validated no-op until one exists.
 secureControlHandlers.vehicle_lock_result = function(data)
     if Trusted.type(data.netId) ~= 'number' or data.netId ~= Trusted.math.floor(data.netId) or data.netId <= 0 then
         return false, 'invalid_net_id'
@@ -10847,19 +8633,8 @@ secureControlHandlers.vehicle_lock_result = function(data)
     return true
 end
 
--- Routing secret (server.lua routingEnvelope, shared.lua generateRoutingSignature). The event
--- substitution seed sits in GlobalState and is readable by any code on this client, so on its own
--- it proves nothing. This value arrives only on the encrypted control session and is handed out
--- only to a resource the installer integrated: code injected into monitor (guard-only marker) or
--- an unintegrated resource asks and gets nil. It does not stop code that runs inside an integrated
--- resource - nothing client-side can - which is why the server only ever drops on a mismatch.
--- Acknowledging is what arms enforcement on the server, so a client that never gets here is simply
--- not enforced. One block-scoped local, same reason as the hologram block below.
 do
     local R = { secret = nil, seed = nil }
-    -- The value arrives as the last field of the one-shot Lua-only wails:init, like the heartbeat key
-    -- batch, and never over the control channel: the NUI page decrypts every control frame and must
-    -- not hold one-time secrets. Absent (nil) is valid; a present but malformed field fails the init.
     function Trusted.validRoutingEnvelope(envelope)
         if envelope == nil then return true end
         if Trusted.type(envelope) ~= 'table' then return false end
@@ -10869,8 +8644,6 @@ do
         then
             return false
         end
-        -- Private routing (server convar wails_decoy_seed) adds the real event seed; GlobalState only
-        -- carries a decoy then. Absent in public routing.
         if seed ~= nil and (Trusted.type(seed) ~= 'string' or #seed ~= 64
             or Trusted.string.match(seed, '^[0-9a-f]+$') == nil)
         then
@@ -10878,15 +8651,11 @@ do
         end
         return true
     end
-    -- Only a valid table replaces the held values: a repeated init without the field (the server
-    -- could not create one) must not erase a secret the server still enforces.
     function Trusted.storeRoutingEnvelope(envelope)
         if Trusted.type(envelope) == 'table' then
             R.secret, R.seed = envelope.secret, envelope.seed
         end
     end
-    -- Sent after transport_ready: the server enforces from the acknowledgement on (or, at the latest,
-    -- when its deadline runs out).
     function Trusted.sendRoutingAck()
         if R.secret ~= nil then secureSend('routing_secret_ack', { secret = R.secret }, 'critical') end
     end
@@ -10902,24 +8671,12 @@ do
     end
 end
 
--- Ban hologram: purely cosmetic ban-pipeline side effect (server.lua's broadcastBanHologram). A
--- floating Wails logo + red ban text over a small clown hologram with two rotating scan rings, at
--- the server-reported ban position, for every OTHER connected player near it. Adapted from the
--- visually-approved prototype in test/test_detections/[Not_Testet]/ban_hologram/ - no detection
--- logic, no ban decision, no client acknowledgement that could feed back into anything server-side.
--- Everything (constants, mutable state, every helper) lives as fields on ONE table behind ONE
--- block-scoped local: this file sits right at the 200-active-locals ceiling (see AGENTS.md), so
--- even a handful of separate `local function` helpers here was enough to tip it over - measured,
--- not guessed (a real fengari compile failed at 13 separate locals before this consolidation).
 do
     local H = {
         DURATION_MS = 10000,
         FADE_OUT_MS = 1800,
-        active = nil, -- { x=, y=, z=, expiresAt=, clownPed=entity|nil }
+        active = nil,
     }
-    -- The generic native() helper is a local of the later legacy-detection closure and is NOT in
-    -- scope here; a bare `native(...)` resolves to a nil global and kills the whole chunk at load.
-    -- Same body as native(), on H so it costs no top-level local.
     function H.native(name, fallback, ...)
         local fn = protectedDynamicFunctions[name]
         if Trusted.type(fn) ~= 'function' then return fallback end
@@ -10928,20 +8685,10 @@ do
         return value
     end
     H.CLOWN_MODEL = H.native('GetHashKey', 0, 's_m_y_clown_01')
-    -- CreateRuntimeTxd is on the native-exec guarded list (PROTECTED_EXEC_NATIVES): it must be a
-    -- literal privatePinnedNative('CreateRuntimeTxd') call on its own line, never routed through
-    -- native()'s generic pcall wrapper - that extra C frame fails the stack-source gate, and the
-    -- file-content call-site check below needs the literal name text on the exact calling line.
-    -- It must also run inside a registered Wails thread: called at chunk load it was reported as
-    -- native-exec-unisolated on every join. The hologram thread below calls this once at its start.
     function H.createTexture()
         if Trusted.type(privatePinnedNative('CreateRuntimeTxd')) == 'function' then
             H.txd = privatePinnedNative('CreateRuntimeTxd')('wails_ban_hologram')
         end
-        -- A server that updated through the signed bundle may not have the file (the bundle carries
-        -- no logo), and the engine then draws its blue placeholder box instead of nothing. Only
-        -- build the texture from a file that is really there and really a PNG; without it the
-        -- hologram simply has no logo.
         H.texture = nil
         if H.txd and H.logoFileReady() then
             local texture = H.native('CreateRuntimeTextureFromImage', nil, H.txd, 'logo', 'web/logo.png')
@@ -10958,25 +8705,16 @@ do
     end
 
     function H.isFiniteCoordinate(value)
-        -- Same NaN/Inf guard readTrustedPlayerState uses server-side for the same kind of value.
         return Trusted.type(value) == 'number' and value == value and Trusted.math.abs(value) < Trusted.math.huge
     end
 
     function H.worldToScreen(x, y, z)
-        -- Multi-return native: native()'s single-value wrapper would silently drop sx/sy, so this
-        -- goes through privatePinnedNative directly, same convention as the GetActiveScreenResolution
-        -- call further down.
-        -- BOOL natives can come back as the number 1 instead of true (same as the vehicle probes),
-        -- so a strict `== true` hid the logo and both text lines on every frame.
         local ok, onScreen, sx, sy = Trusted.pcall(privatePinnedNative('World3dToScreen2d'), x, y, z)
         if not ok or (onScreen ~= true and onScreen ~= 1) then return nil end
         if Trusted.type(sx) ~= 'number' or Trusted.type(sy) ~= 'number' then return nil end
         return sx, sy
     end
 
-    -- DeleteEntity/CreatePed/SetEntityInvincible/SetEntityCollision/FreezeEntityPosition/
-    -- SetEntityAlpha below are all on the same native-exec guarded list as CreateRuntimeTxd above -
-    -- every one of them is a literal privatePinnedNative('Name') call, never native().
     function H.deleteClown()
         local active = H.active
         if active and active.clownPed and H.native('DoesEntityExist', false, active.clownPed) then
@@ -10995,8 +8733,6 @@ do
         end
         if not H.native('HasModelLoaded', false, H.CLOWN_MODEL) then return nil end
         if Trusted.type(privatePinnedNative('CreatePed')) ~= 'function' then return nil end
-        -- No ped scale native exists (only objects/vehicles have one); sinking the ped into the
-        -- marker socket stands in for a "smaller" clown, same trick as the prototype.
         local ped = privatePinnedNative('CreatePed')(4, H.CLOWN_MODEL, x, y, z - 1.4, 0.0, false, false)
         if Trusted.type(ped) ~= 'number' or ped == 0 then return nil end
         if Trusted.type(privatePinnedNative('SetEntityInvincible')) == 'function' then
@@ -11040,24 +8776,15 @@ do
         H.native('DrawText', nil, sx, sy)
     end
 
-    -- Flat spinning disc for the traveling scan rings; rotate=true lets the engine spin it, no
-    -- manual angle math needed.
     function H.drawRing(x, y, z, radius, r, g, b, a)
         H.native('DrawMarker', nil, 1, x, y, z, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
             radius, radius, 0.06, r, g, b, a, false, true, 2, true, nil, nil, false)
     end
 
-    -- The NUI-callback dispatch this handler runs on is its OWN event-handler coroutine, never one
-    -- of threadRuntime's registered Wails threads - protectNative's native-exec-unisolated check
-    -- would reject CreatePed/DeleteEntity/etc. called directly from here. So this only ever writes
-    -- a plain data field; the render thread below (which IS a registered thread) does the actual
-    -- delete-old/spawn-new work on its own next tick.
     secureControlHandlers.ban_hologram = function(data)
         if not H.isFiniteCoordinate(data.x) or not H.isFiniteCoordinate(data.y) or not H.isFiniteCoordinate(data.z) then
             return false, 'invalid_position'
         end
-        -- Single active slot, same as the prototype: a new ban_hologram message replaces whatever
-        -- is currently showing instead of stacking multiple hologram instances.
         H.pendingPosition = { x = data.x, y = data.y, z = data.z }
         return true
     end
@@ -11111,28 +8838,6 @@ do
     end)
 end
 
--- Anti ESP (Beta, RuntimeLicenseSettings.AntiESP, off by default). Not a detection: no report, no
--- ban, nothing goes back to the server. While a player is not in view, their local copy is moved to
--- the origin so an ESP/wallhack overlay reading positions draws nothing useful. Pure client work;
--- the server only decides per player whether it runs (anti_esp control message, a Panel bypass
--- group that covers AntiESP keeps that player's view untouched).
---
--- It is expensive by design, which is why the Panel puts it behind a performance confirmation: every
--- frame, every streamed player. Measured on a test client (resmon, the same checks as a standalone
--- script, 100 simulated players): ~0.3 ms idle, ~0.6 ms with everyone hidden. Not measured under
--- Luraph and never run on a real FXServer. Cost levers, each trading effect for frame time:
--- CHECK_EVERY (how often a visible/off-screen player is re-examined; a player entering the view
--- while occluded can show for up to that many loop passes), MARGIN (screen edge reserve that hides
--- them before they enter) and LOOP_WAIT_MS (loop pass interval).
---
--- Position source: NetworkGetPlayerCoords stays real while the local ped sits at the origin
--- (verified in the standalone script: entity 0,0,1 vs net -65,-119,57). GetEntityCoords /
--- IsEntityOnScreen on a hidden ped read the origin and must never decide the "in view" question.
---
--- One table behind one block-scoped local (200-locals ceiling, same as the hologram above).
--- SetEntityCoords is on the native-exec guarded list: it stays a literal privatePinnedNative call
--- outside any pcall frame, in the registered thread. Everything that only reads runs in ONE pcall
--- per pass (sweep) and only collects the handles to hide.
 do
     local E = {
         enabled = false,
@@ -11162,8 +8867,6 @@ do
         return value
     end
 
-    -- BOOL natives can come back as 1/0 instead of true/false (see World3dToScreen2d above). Both
-    -- helpers treat anything else, nil included, as "unknown", and unknown never hides a player.
     function E.isTrue(value) return value == true or value == 1 end
     function E.isFalse(value) return value == false or value == 0 end
 
@@ -11171,7 +8874,6 @@ do
         return (now - since) % 4294967296
     end
 
-    -- Resolved once per thread start; any missing native turns the feature off rather than guessing.
     function E.bind()
         local names = {
             'GetActivePlayers', 'GetPlayerPed', 'PlayerId', 'IsEntityOccluded', 'IsEntityVisible',
@@ -11187,8 +8889,6 @@ do
         E.fnOccluded = privatePinnedNative('IsEntityOccluded')
         E.fnVisible = privatePinnedNative('IsEntityVisible')
         E.fnScreen = privatePinnedNative('GetScreenCoordFromWorldCoord')
-        -- Optional: without it the in-view gate is off and every streamed player is protected
-        -- every pass, which is correct but costs more.
         E.fnNetCoords = privatePinnedNative('NetworkGetPlayerCoords')
         if Trusted.type(E.fnNetCoords) ~= 'function' then E.fnNetCoords = nil end
         return true
@@ -11196,16 +8896,12 @@ do
 
     function E.isSuspended()
         if trustedSessionState.sessionAdmittedAt == 0 then return true end
-        -- Spectating (txAdmin, staff tools), cutscenes and the character switch show somebody else's
-        -- view or no gameplay view at all.
         if E.isTrue(E.native('NetworkIsInSpectatorMode', false)) then return true end
         if E.isTrue(E.native('IsCutscenePlaying', false)) then return true end
         if E.isTrue(E.native('IsPlayerSwitchInProgress', false)) then return true end
         return false
     end
 
-    -- "In view" from the real network position with an edge margin. Anything unreadable counts as in
-    -- view: failing open here means protecting a player too often, never leaving one exposed.
     function E.onScreen(id)
         local fnNet = E.fnNetCoords
         if not fnNet then return true end
@@ -11242,9 +8938,6 @@ do
         E.list, E.ids, E.reasons = list, ids, reasons
     end
 
-    -- One pass, reads only. Players in view are examined every pass when hidden and on every
-    -- CHECK_EVERY-th pass otherwise; players out of view are not touched until the next poll finds
-    -- them back in view. Collects the handles to hide into E.toHide.
     function E.sweep()
         local list, ids, reasons, toHide = E.list, E.ids, E.reasons, E.toHide
         local frames, every = E.frames, E.CHECK_EVERY
@@ -11305,14 +8998,11 @@ do
         E.rosterAt = 0
     end
 
-    -- Other client lanes read other players' positions off the local copy; while this feature holds
-    -- a player at the origin those reads are wrong. AntiWallHits asks before judging.
     Trusted.IsAntiEspHidden = function(ped)
         local reason = E.reasons[ped]
         return reason == E.OCCLUDED or reason == E.INVISIBLE
     end
 
-    -- Runs on the NUI-callback dispatch, which is not a registered thread: it only stores a flag.
     secureControlHandlers.anti_esp = function(data)
         if Trusted.type(data.enabled) ~= 'boolean' then return false, 'invalid_enabled' end
         E.enabled = data.enabled
@@ -11346,9 +9036,6 @@ do
                         E.hideCount = 0
                         if not Trusted.pcall(E.sweep) then
                             E.hideCount = 0
-                            -- Counted over a window, not as a streak: only passes that poll touch
-                            -- a native, so a broken one fails on a fraction of the passes and a
-                            -- streak would be reset by every pass in between.
                             if E.elapsed(now, E.errorWindowAt) > E.FAULT_WINDOW_MS then
                                 E.errorWindowAt, E.errors = now, 0
                             end
@@ -11359,6 +9046,7 @@ do
                             end
                         end
                         for i = 1, E.hideCount do
+                            -- literal call on its own line, the native exec guard reads this line. dont wrap it in a pcall
                             privatePinnedNative('SetEntityCoords')(E.toHide[i], 0.0, 0.0, 0.0, false, false, false, false)
                         end
                         E.hides = E.hides + E.hideCount
@@ -11385,10 +9073,6 @@ do
     end)
 end
 
--- Victim restore: the server puts back the health a banned cheater took from this player (server.lua
--- reviveRecentVictims). Teleport and revive happen server-side; SetEntityHealth has no server RPC.
--- Same shape as the hologram: the handler runs outside a registered thread and only stores the
--- value, the thread applies it with the literal pinned call the native-exec guard requires.
 do
     local V = { pendingHealth = nil }
     secureControlHandlers.victim_restore = function(data)
@@ -11409,19 +9093,11 @@ do
                     privatePinnedNative('SetEntityHealth')(ped, health)
                 end
             end
-            -- Idles for the whole session; the server's two restore passes are 3.5s apart, so a
-            -- second of latency on a cosmetic health restore costs nothing.
             Trusted.Citizen.Wait(1000)
         end
     end)
 end
 
--- Vehicle sanitize: once the server has decided to enforce an AntiVehicleModifications report
--- (after bypass groups and installed/granted vehicle actions, which only the server knows), it
--- tells this client to put the vehicle back to stock and keep it there. The client never decides
--- this itself: a legitimate nitro script's report is exempted server-side and must keep working.
--- Covers the stat multipliers and a speed cap at the detection's own limit; handling floats have
--- no readable stock value and stay as they are. Same handler/thread split as victim_restore.
 do
     local S = { pending = false, vehicles = {}, count = 0, maxVehicles = 8 }
     function S.read(name, fallback, ...)
@@ -11449,8 +9125,6 @@ do
         S.vehicles[vehicle] = { cap = cap }
         S.count = S.count + 1
     end
-    -- The setters are on the native-exec guarded list: each must be a literal pinned call on its
-    -- own line inside this registered thread (see the ban-hologram block for why).
     function S.apply(vehicle, entry)
         if Trusted.type(privatePinnedNative('SetVehicleCheatPowerIncrease')) == 'function' then
             privatePinnedNative('SetVehicleCheatPowerIncrease')(vehicle, 1.0)
@@ -11473,7 +9147,6 @@ do
     end
     threadRuntime.create(function()
         while true do
-            -- Read only when used: with nothing pending and nothing flagged the loop just idles.
             local ped = (S.pending or S.count > 0) and S.read('PlayerPedId', 0) or 0
             if S.pending then
                 S.pending = false
@@ -11498,13 +9171,6 @@ do
     end)
 end
 
--- Tamper enforcement (owner decision 2026-10-01). The server bans and drops a confirmed
--- AntiCheatTamper finding; this only handles a client that is still running afterwards. It never
--- decides anything on its own: it acts on an authenticated server control frame, which server.lua
--- sends only for an AntiCheatTamper ban; DevMode does not disarm it. Five seconds after that frame - the
--- server's drop should long have arrived - the game is quit. If it is still running two seconds
--- later (QuitGame hooked or stubbed below Lua), this thread stops yielding for good, which freezes
--- the Lua runtime and with it anything injected code could still do.
 do
     local TE = { armedAt = nil, quitIssued = false, QUIT_AFTER_MS = 5000, FREEZE_AFTER_MS = 7000 }
     secureControlHandlers.tamper_enforce = function()
@@ -11513,8 +9179,6 @@ do
         end
         return true
     end
-    -- QuitGame is on the native-exec guarded list: a literal pinned call on its own line inside
-    -- this registered thread (see the ban-hologram block for why).
     threadRuntime.create(function()
         while true do
             Trusted.Citizen.Wait(TE.armedAt ~= nil and 250 or 1000)
@@ -11534,14 +9198,6 @@ do
     end)
 end
 
--- Auto Clientloader transfer (Beta). Each managed target resource carries only a readable stub
--- (stuff/clientloader/clientloader.lua) that pulls its finished Lua from the two exports below and
--- runs it in its own resource. Everything else - broker requests, chunk validation and ACKs,
--- checksums, execution order, the delivery-token bootstrap handshake and all deadlines - happens here, inside the
--- obfuscated chunk, once for all resources. server.lua's broker is unchanged apart from sending to
--- fixed event names with the target resource as the first argument. Nothing here is detection
--- logic, and nothing here executes payload code: that stays in the target resource.
--- One table behind one local, because of the 200-active-locals ceiling (AGENTS.md trap 1).
 do
     local CL = {
         requestEvent = '__wails_clientloader:request',
@@ -11565,9 +9221,6 @@ do
         resources = {},
     }
 
-    -- djb2, identical to server.lua's autoClientLoaderHash. A per-byte loop over every 64 KiB chunk:
-    -- no secret and no detection semantics, the same criterion as the Poly1305 helpers, so it is
-    -- kept out of the VM (AGENTS.md trap 3) rather than paying the per-instruction dispatch.
     CL.hash = function(value) LPH_ATTRIBUTES(VM(NONE))
         local hash = 5381
         local byte = Trusted.string.byte
@@ -11577,9 +9230,6 @@ do
         return hash
     end
 
-    -- Payload chunks arrive base64-encoded inside the encrypted control channel (JSON cannot carry
-    -- arbitrary source bytes). Strict: any character outside the alphabet or misplaced padding
-    -- rejects the whole chunk, never a partial decode.
     CL.base64Values = {}
     do
         local alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
@@ -11651,10 +9301,6 @@ do
         Trusted.pcall(trustedTriggerServerEvent, eventName, ...)
     end
 
-    -- One ACK event per control frame, never one per chunk. FXServer rate-limits incoming net
-    -- events per player and silently drops the excess; a frame of thirty small files acknowledged
-    -- chunk by chunk burst past that limit and took the resource's success event down with it,
-    -- which held the player in spawn isolation for good (live, esx_skin and esx_accessories).
     function CL.queueAck(resource, deliveryToken, fileIndex, chunkIndex)
         CL.pendingAcks[#CL.pendingAcks + 1] = { resource, deliveryToken, fileIndex, chunkIndex }
     end
@@ -11666,10 +9312,6 @@ do
         CL.send(CL.chunkAckEvent, acks)
     end
 
-    -- Join toast lines, cosmetic only: admission and detections are decided by the server. Sent from
-    -- the first received chunk on, when the NUI is certainly up (the broker delivers only after the
-    -- secure transport handshake, which requires it).
-    -- kind: 'active' (first chunk) | 'loading' (first bootstrap); the NUI renders the text.
     function CL.progress(kind)
         Trusted.pcall(internalSendNUIMessage, { type = 'wails_session_toast', phase = 'progress', kind = kind })
     end
@@ -11683,8 +9325,6 @@ do
             Trusted.tostring(fileName or '?'))
     end
 
-    -- The invoking resource is the only identity a stub has. It must be a managed Auto Clientloader
-    -- resource, and it only ever receives its own payload.
     function CL.isManagedResource(resource)
         if not CL.validResourceName(resource) or resource == 'Wails'
             or Trusted.string.lower(resource) == 'monitor'
@@ -11706,10 +9346,6 @@ do
         return invoking
     end
 
-    -- Transfers must run in resource START order: that is FiveM's dependency order, and the broker
-    -- executes strictly in request order. Iterating a hash table instead sent esx_multicharacter
-    -- before esx_skin/esx_identity/esx_context and left the player on a black screen. CL.order keeps
-    -- creation order; a restarted resource gets a fresh entry at the end.
     CL.order = {}
     function CL.ensureState(resource)
         local state = CL.resources[resource]
@@ -11727,10 +9363,6 @@ do
         return state
     end
 
-    -- The server streams payloads ahead of execution; execution order is decided only here. The
-    -- first unfinished entry in start order is the only one that may bootstrap, so a fully received
-    -- resource ('loaded') waits for every resource that started before it. A failed entry stops the
-    -- chain: the server drops the player for it anyway.
     function CL.advance()
         for index = 1, #CL.order do
             local entry = CL.order[index]
@@ -11859,11 +9491,6 @@ do
         state.lastProgressAt = readClientTimer()
     end)
 
-    -- Payload chunks: only through the encrypted, session-bound control channel, never a plaintext
-    -- net event an event logger could record. Anything well-formed is accepted (true) even when it
-    -- is stale or rejected by onChunk: a false here is reported as control_failed and replaces the
-    -- whole transport session. One frame carries several chunks: the NUI decrypts frames strictly
-    -- one after another, so one frame per file made small-file resources the slowest part of a join.
     secureControlHandlers.clientloader_chunks = function(data)
         local chunks = data.chunks
         if Trusted.type(chunks) ~= 'table' or #chunks < 1 or #chunks > 512 then
@@ -11889,8 +9516,6 @@ do
         return true
     end
 
-    -- The server confirms each success; until then the worker below repeats it. One lost success
-    -- used to hold the player in spawn isolation until the delivery deadline dropped them.
     internalRegisterNetEvent(CL.successAckEvent)
     internalAddEventHandler(CL.successAckEvent, function(resource, deliveryToken)
         local state = CL.resources[resource]
@@ -11914,13 +9539,10 @@ do
         Trusted.pcall(Trusted.SignalClientLoaderReady, resource)
     end)
 
-    -- Managed resources only ever start after Wails (the installer never converts one that started
-    -- earlier), so this handler sees every one of them, in start order.
     internalAddEventHandler('onClientResourceStart', function(resource)
         if CL.isManagedResource(resource) then CL.ensureState(resource) end
     end)
 
-    -- A restarted resource starts a fresh delivery; server.lua ends the old one on its side.
     internalAddEventHandler('onClientResourceStop', function(resource)
         if Trusted.type(resource) ~= 'string' then return end
         local state = CL.resources[resource]
@@ -11932,13 +9554,11 @@ do
     end)
 
     if Trusted.registerInstalledActionExport then
-        -- Returns nil while the payload is not ready yet, the file list exactly once, or 'failed'.
         Trusted.registerInstalledActionExport('ClientLoaderPoll', function()
             local resource = CL.invokingManagedResource()
             if not resource then return 'failed' end
             local state = CL.resources[resource]
             if Trusted.type(state) ~= 'table' then
-                -- Only if the start event was missed; ordering then falls back to first contact.
                 CL.ensureState(resource)
                 return nil
             end
@@ -11959,7 +9579,6 @@ do
                     .. Trusted.tostring(Trusted.type(state) == 'table' and state.phase or 'none'))
                 return
             end
-            -- success before the next bootstrap: both are ordered net events from this client.
             state.phase = 'finished'
             state.successSentAt = readClientTimer()
             state.successSends = 1
@@ -11971,17 +9590,12 @@ do
     threadRuntime.create(function()
         while true do
             local active, settled = false, false
-            -- Safety net for a head entry that went stale (resource stopped) while others wait.
             CL.advance()
             local now = readClientTimer()
             for index = 1, #CL.order do
                 local entry = CL.order[index]
                 local resource, state = entry.resource, entry.state
-                -- A stopped or restarted resource leaves a stale entry behind; skip it.
                 local phase = CL.resources[resource] == state and state.phase or 'stale'
-                -- Neither this loop nor CL.advance does anything with these again: a confirmed (or
-                -- given-up) success, and a stale entry that is terminal or already logged. A failed
-                -- live entry stays, it stops CL.advance's chain.
                 if phase == 'finished' and (state.confirmed or state.successSends >= 30)
                     or phase == 'stale' and (entry.reported or state.phase == 'finished'
                         or state.phase == 'failed')
@@ -11994,18 +9608,12 @@ do
                     if now - state.lastProgressAt >= CL.timeoutMs then
                         CL.fail(resource, state, 'initialization_timeout', resource)
                     elseif now >= state.nextSendAt then
-                        -- Once the broker knows this resource the request is only a safety net
-                        -- against a lost status event; repeating it every second per resource would
-                        -- flood the server on a large base. Scheduled BEFORE the send: a transfer
-                        -- that completes during it moves to the bootstrap phase, whose own schedule
-                        -- this must not overwrite.
                         state.nextSendAt = now + (state.acknowledged and 15000 or 1000)
                         CL.send(CL.requestEvent, resource)
                     end
                 elseif phase == 'loaded' then
                     active = true
                 elseif phase == 'bootstrapping' then
-                    -- CL.advance sent the first bootstrap; this only retries a lost one.
                     active = true
                     if now - state.phaseStartedAt >= CL.bootstrapTimeoutMs then
                         CL.fail(resource, state, 'bootstrap_timeout', resource)
@@ -12027,8 +9635,6 @@ do
                     end
                 end
             end
-            -- Without this every managed resource stayed in both walks twice a second for the rest
-            -- of the session. Rebuilt only when something settled, so a quiet pass allocates nothing.
             if settled then
                 local kept = {}
                 for index = 1, #CL.order do
@@ -12042,30 +9648,7 @@ do
     end)
 end
 
--- ----------------------------------------------------------------------------
--- [4/4] Native value watcher — Panel-triggered, admin/dev-only diagnostic tool.
---
--- Watches a large, best-effort list of read-only client-side Is*/Get*(ped/player) natives and
--- reports every value CHANGE (not every value) to the server — e.g. IsPedFalling flipping
--- false -> true. This client NEVER starts watching itself: it only ever runs after the server
--- targets it through the source-checked, session-token- and revision-bound native-watch event,
--- which the server only ever sends in response to a Panel action gated there to Wails staff/admin.
---
--- GAME NATIVE READS USE PRIVATE PINNED REFERENCES. FiveM normally resolves them lazily through
--- `_G.__index`, so they are absent from pairs(_G). The bootstrap explicitly resolves every name
--- below into protectedDynamicFunctions. The watcher calls that private table directly; it does not
--- re-read either the mutable raw global slot or the public Wails.Native proxy on each sample.
--- This still cannot detect an engine-level native dispatcher hook below Lua; server-authoritative
--- OneSync remains necessary.
---
--- Single-context (ped, playerId) natives only — no arbitrary/unknown arguments, so nothing here can
--- reference an invalid handle and crash the client. A couple of natives that need one extra FIXED
--- constant (e.g. IsPedArmed's weapon-type bitmask) are wrapped the same way. Best-effort: some of
--- these may not exist on a given build; buildAvailableNativeWatchList() below silently drops any
--- entry whose native isn't a function at watch-start, and every call is still pcall-guarded on top
--- of that (a wrong signature just means that one entry never contributes a value, never a crash).
 local NATIVE_WATCH_LIST = {
-    -- Movement / locomotion
     { name = 'IsPedFalling', context = 'ped' },
     { name = 'IsPedRagdoll', context = 'ped' },
     { name = 'IsPedRunning', context = 'ped' },
@@ -12087,20 +9670,18 @@ local NATIVE_WATCH_LIST = {
     { name = 'IsPedGettingUp', context = 'ped' },
     { name = 'IsPedGettingIntoAVehicle', context = 'ped' },
 
-    -- Combat / weapon state
     { name = 'IsPedShooting', context = 'ped' },
     { name = 'IsPedReloading', context = 'ped' },
     { name = 'IsPedInMeleeCombat', context = 'ped' },
     { name = 'IsPedDoingDriveby', context = 'ped' },
     { name = 'IsPedAimingFromCover', context = 'ped' },
     { name = 'IsPedInCover', context = 'ped' },
-    { name = 'IsPedArmed', context = 'ped', extra = 7 }, -- 7 = all weapon types bitmask
+    { name = 'IsPedArmed', context = 'ped', extra = 7 },
     { name = 'IsPedCurrentWeaponSilenced', context = 'ped' },
     { name = 'IsPedGoingIntoCover', context = 'ped' },
     { name = 'IsPlayerFreeAiming', context = 'playerId' },
     { name = 'IsPlayerTargettingAnything', context = 'playerId' },
 
-    -- Health / status
     { name = 'IsPedDeadOrDying', context = 'ped', extra = true },
     { name = 'IsEntityDead', context = 'ped' },
     { name = 'IsPedFatallyInjured', context = 'ped' },
@@ -12112,7 +9693,6 @@ local NATIVE_WATCH_LIST = {
     { name = 'IsPedJacking', context = 'ped' },
     { name = 'IsEntityInvincible', context = 'ped' },
 
-    -- Vehicle-related
     { name = 'IsPedInAnyVehicle', context = 'ped', extra = false },
     { name = 'IsPedInAnyPoliceVehicle', context = 'ped' },
     { name = 'IsPedInAnyHeli', context = 'ped' },
@@ -12123,12 +9703,10 @@ local NATIVE_WATCH_LIST = {
     { name = 'IsPedHangingOnToVehicle', context = 'ped' },
     { name = 'IsPedOnMount', context = 'ped' },
 
-    -- Camera (client-only — no server equivalent, still useful telemetry)
     { name = 'IsAimCamActive' },
     { name = 'IsFirstPersonAimCamActive' },
     { name = 'IsGameplayCamRendering' },
 
-    -- Numeric getters (still worth diffing on change)
     { name = 'GetEntityHealth', context = 'ped' },
     { name = 'GetPedArmour', context = 'ped' },
     { name = 'GetEntitySpeed', context = 'ped' },
@@ -12136,18 +9714,10 @@ local NATIVE_WATCH_LIST = {
 }
 
 local NATIVE_WATCH_INTERVAL_MS = 250
--- Was a hardcoded `false` that needed an edit and a rebuild to flip, and printed into the player's
--- own F8 console where no operator would ever see it. It follows the server's DEV switch now, and
--- its output goes through devLog into the same lane as every other client diagnostic.
 
--- Must stay in lockstep with the server and ingress schemas. A fresh watch contains 57
--- readable values on the current list, so its baseline is delivered in two bounded frames.
 local NATIVE_WATCH_MAX_CHANGES_PER_REPORT = 50
--- Browser WebSocket state is intentionally not persisted. Re-announce a bounded full baseline so
--- a dashboard that reconnects after a short network blip gets a complete feed again without an
--- operator having to stop/start the watcher or wait for a value to change.
 
-local nativeWatchAvailable = nil -- built lazily on first start; entries confirmed to exist on this build
+local nativeWatchAvailable = nil
 local nativeWatchBaseline = {}
 local nativeWatchRunning = false
 local nativeWatchTickCount = 0
@@ -12156,30 +9726,18 @@ local function buildAvailableNativeWatchList()
     local available = {}
     local missing = {}
     for _, entry in Trusted.ipairs(NATIVE_WATCH_LIST) do
-        -- The bootstrap pinned available protected game natives into `_G`, so this lookup verifies
-        -- that this build supplied the native and that the watch entry can safely run.
         if Trusted.type(protectedDynamicFunctions[entry.name]) == 'function' then
             Trusted.table.insert(available, entry)
         else
             Trusted.table.insert(missing, entry.name)
         end
     end
-    -- Native-watch test prints, silenced 2026-07-23 (was previously deliberately not gated behind
-    -- DEV - kept as comments rather than deleted in case the count is needed again to debug
-    -- native-watch reporting nothing).
-    -- print(('^3[Wails]^7 native-watch: %d/%d natives available'):format(#available, #NATIVE_WATCH_LIST))
-    -- if #missing > 0 then
-    --     print('^3[Wails]^7 native-watch: unavailable -> ' .. table.concat(missing, ', '))
-    -- end
     return available
 end
 
 setNativeWatchEnabled = function(enabled)
     if not enabled then
         Trusted.clientProfiler.reset()
-        -- Retain a monotonic policy-generation diagnostic while disarming the one fixed worker.
-        -- No replacement worker is created: fast disable/enable transitions therefore cannot leave
-        -- two overlapping native-watch loops alive.
         securityThreadPulses.nativeWatchGeneration = securityThreadPulses.nativeWatchGeneration + 1
         nativeWatchRunning = false
         nativeWatchBaseline.__snapshotInProgress = false
@@ -12187,15 +9745,11 @@ setNativeWatchEnabled = function(enabled)
         nativeWatchBaseline.__nextResyncAt = 0
         return true
     end
-    if nativeWatchRunning then return true end -- already running
+    if nativeWatchRunning then return true end
 
     securityThreadPulses.nativeWatchGeneration = securityThreadPulses.nativeWatchGeneration + 1
     nativeWatchRunning = true
     Trusted.clientProfiler.reset()
-    -- A watcher that only reports later transitions is indistinguishable from a broken transport
-    -- while the player is idle. Keep its initial readings as a bounded, transport-retryable
-    -- snapshot (entries omit `from`) so the Panel can confirm both activation and the native
-    -- surface immediately. Subsequent entries retain the normal from -> to delta form.
     nativeWatchBaseline = { __pending = {} }
     nativeWatchTickCount = 0
     nativeWatchBaseline.__snapshotInProgress = true
@@ -12207,32 +9761,18 @@ setNativeWatchEnabled = function(enabled)
     return true
 end
 
--- One fixed watcher is registered before CreateThread is sealed. Policy changes only arm/disarm
--- this coroutine and reset its bounded snapshot state; they never expose a reusable post-boot
--- scheduler capability or create overlapping generations after a fast disable/enable transition.
 threadRuntime.create(function()
     while true do
-        -- Staff diagnostic. Unarmed - which is every ordinary client - this loop used to wake four
-        -- times a second purely to test one boolean, making it one of the most frequent threads in
-        -- the resource for no work at all. Idling at 1000ms is safe against the pulse contract:
-        -- the pulse is only bumped inside the armed branch below, and the server drops the
-        -- expectation entirely while native-watch is off (nativeWatchPulse = nil). Arming is
-        -- noticed within one idle interval, so the first pulse lands ~1.25s in, against the
-        -- server's 6000ms HEARTBEAT_NATIVE_WATCH_PULSE_TIMEOUT_MS.
-        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
         Trusted.Citizen.Wait(nativeWatchRunning and NATIVE_WATCH_INTERVAL_MS or 1000)
-        -- Trusted.threadPrint('nativeWatch') -- DEBUG-THREADPRINT
-        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeWatch') end -- DEBUG-PROFILERSCOPE
+        if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeWatch') end
         if nativeWatchRunning then
             local profileStartedAt = readClientTimer()
             local nativeWatchContextOk = clearCurrentDebugHook('native-watch')
                 and verifySecurityCoroutineContext('native-watch')
             nativeWatchTickCount = nativeWatchTickCount + 1
 
-            -- pcall around the whole tick: a single misbehaving native/metatable must not be able
-            -- to kill this loop (or, worse, propagate into an uncaught client-side error).
             local tickOk, tickError = Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
-                -- PlayerPedId/PlayerId are game natives too (bare, same reasoning as the watch list).
                 local ctx = {
                     ped = protectedDynamicFunctions.PlayerPedId(),
                     playerId = protectedDynamicFunctions.PlayerId(),
@@ -12241,7 +9781,6 @@ threadRuntime.create(function()
                 local pending = nativeWatchBaseline.__pending
                 local callErrors = 0
                 for _, entry in Trusted.ipairs(nativeWatchAvailable) do
-                    -- Read the live private slot; only string conversion needs a Lua callback.
                     local fn = protectedDynamicFunctions[entry.name]
                     local callOk, value = true, nil
                     if entry.stringify then
@@ -12264,8 +9803,6 @@ threadRuntime.create(function()
                         local prev = nativeWatchBaseline[entry.name]
                         if prev == nil then
                             nativeWatchBaseline[entry.name] = value
-                            -- `to` is mandatory at every downstream boundary. Ignore a native
-                            -- with no usable return value instead of queuing an invalid JSON entry.
                             if value ~= nil then
                                 Trusted.table.insert(pending, { native = entry.name, to = value })
                             end
@@ -12344,10 +9881,6 @@ threadRuntime.create(function()
     end
 end)
 
--- Do not accept this security-relevant switch back from the NUI plaintext-control callback. The
--- browser legitimately sees decrypted control messages, so a manipulated page could otherwise
--- call the same callback directly and stop the watcher. Only the actual server net source, current
--- session token and a monotonic revision may change it.
 internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.nativeWatchUpdate)
 internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.nativeWatchUpdate, function(token, revision, enabled)
     if not isAuthoritativeServerEvent('native-watch-update') or token ~= sessionToken then return end
@@ -12376,15 +9909,6 @@ internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.nativeWatchUpdate, function(
     end
 end)
 
--- ----------------------------------------------------------------------------
--- Native invariant engine (telemetry-only until its legitimate-state matrix passes live).
---
--- Each rotating rule captures every value it compares in one entity/policy generation. The
--- declarative evaluator deliberately supports more rule kinds than are currently armed so future
--- additions do not grow one-off strike machines. Call-stack/native identity failures stay in the
--- always-on anti-tamper path above; gameplay contradictions remain behind their own detection
--- switch. No rule below bans, kicks or grants a bypass.
--- ----------------------------------------------------------------------------
 Trusted.pcall(function()
     local catalog = {}
     local function catalogNative(name, argumentForm, resultType, hash, stability, cost, serverSource)
@@ -12402,8 +9926,6 @@ Trusted.pcall(function()
             invariant = previous.invariant == true,
         }
     end
-    -- Consolidate every protected getter/predicate reference, even where a raw hash or server
-    -- equivalent has not been verified yet. Unknown metadata is explicit, never guessed.
     for _, name in Trusted.ipairs(PROTECTED_DYNAMIC_FUNCTION_NAMES) do
         if Trusted.type(name) == 'string'
             and (name:match('^Get') or name:match('^Is') or name:match('^Has')
@@ -12497,8 +10019,6 @@ Trusted.pcall(function()
 
     local function coordinateDistance(current, previous)
         if vectorMagnitude(current) == nil or vectorMagnitude(previous) == nil then return nil end
-        -- Numeric components work for both CitizenFX vectors and plain Lua tables. Never invoke a
-        -- potentially absent/forged vector subtraction metamethod inside this long-running worker.
         local dx = current.x - previous.x
         local dy = current.y - previous.y
         local dz = current.z - previous.z
@@ -12637,8 +10157,6 @@ Trusted.pcall(function()
             end,
         },
         {
-            -- Existing NoClip contradiction, kept telemetry-only here. The original V1 rule below
-            -- remains untouched and separately regression-tested.
             name = 'ped-player-climbing-implication', kind = 'implication', left = 'pedClimbing', right = 'playerClimbing',
             classification = 'telemetry-only', securityClass = 'gameplay', detection = 'NoClip',
             confirmations = 3, windowMs = 15000,
@@ -12648,13 +10166,9 @@ Trusted.pcall(function()
             } end,
         },
         {
-            -- IsPedArmed returns a boolean; comparing it with the numeric flag values 2/4 was the
-            -- legacy bug. A zero selected hash while the same ped reports armed is useful
-            -- anti-bypass telemetry, but not sufficient ban proof and must never mutate weapons.
             name = 'armed-selected-weapon-implication', kind = 'implication',
             left = 'armed', right = 'selectedWeaponPresent',
             classification = 'telemetry-only', securityClass = 'integrity',
-            -- 12000 since the poll moved to ~5s (2026-10-02): 8000 would be unreachable.
             confirmations = 3, windowMs = 12000,
             sample = function(ctx)
                 local selectedWeapon = pinned('GetSelectedPedWeapon', ctx.ped)
@@ -12666,8 +10180,6 @@ Trusted.pcall(function()
             end,
         },
         {
-            -- Declares the supported client/server comparison form. The client has no authoritative
-            -- server value in this sample, so it can never fire by itself.
             name = 'server-speed-cross-check', kind = 'cross-check', client = 'speed', server = 'serverSpeed', epsilon = 3.0,
             classification = 'telemetry-only', securityClass = 'gameplay', detection = 'NoClip',
             confirmations = 3, windowMs = 15000,
@@ -12681,24 +10193,8 @@ Trusted.pcall(function()
     local diagnosticCooldownMs = 30000
 
     threadRuntime.create(function()
-        -- Reused across rules and cycles. Every rule used to be handed a freshly built four-field
-        -- table, so a cycle allocated one per rule for a value none of them keeps: the sample
-        -- functions read ped/playerId/model/vehicle off it and return a separate table, which is
-        -- the one the rule state retains as history. The sampling rate is untouched - it cannot be
-        -- lowered, see the note below - so the allocation is the only thing there was to remove.
         local ruleContext = { ped = 0, playerId = -1, model = 0, vehicle = 0 }
         while true do
-            -- A narrow jitter prevents an executor from reliably restoring a forged native value
-            -- between two predictable samples. Rule windows use GetGameTimer(), so this changes
-            -- neither their confirmation count nor any gameplay ignore condition.
-            -- Five seconds, jittered (owner call 2026-10-02, was two). The tightest rule in the
-            -- catalog above needs three confirmations inside 12000ms; three samples at this cadence
-            -- span at most 10200ms, so every configured window is still reachable. Do not raise this
-            -- further without re-checking the smallest `windowMs` against
-            -- (confirmations - 1) * slowest poll - the previous round-robin design missed those
-            -- windows entirely and the rules could never confirm. 1s until admission, because
-            -- admission waits for every gameplay worker to cycle (luaMenu); the rules are
-            -- telemetry, so the denser samples there only make a window easier to fill.
             waitForGameplayDetection(
                 'nativeInvariant',
                 trustedSessionState.sessionAdmittedAt == 0 and 1000 or Trusted.math.random(4900, 5100)
@@ -12718,11 +10214,6 @@ Trusted.pcall(function()
                 lastPed, lastModel, lastVehicle = ped, model, vehicle
                 states = {}
             end
-            -- Sample every enabled rule in the same jittered cycle. The former one-rule round robin
-            -- revisited a rule only every 12.1-15.4 seconds; three-confirmation windows of 8-15
-            -- seconds could therefore never reach their threshold. These rules are bounded,
-            -- read-only telemetry (eleven catalog entries), so a complete pass is both cheap and
-            -- makes the configured confirmation windows meaningful.
             ruleContext.ped = ped
             ruleContext.playerId = playerId
             ruleContext.model = model
@@ -12787,13 +10278,6 @@ Trusted.pcall(function()
     end, 'nativeInvariant')
 end)
 
--- ----------------------------------------------------------------------------
--- Legacy gameplay detection suite
---
--- Rewritten from the active checks in the predecessor resource. Every report path is controlled
--- only by its own Panel toggle. AntiVanity and every trust-boundary/self-protection layer are
--- non-configurable and always on; NoClip remains an independently toggleable gameplay layer.
--- ----------------------------------------------------------------------------
 ;(function()
     local suite = {
         states = {
@@ -12835,10 +10319,6 @@ end)
             weaponAmmoNextCheckAt = 0,
             weaponInventoryNextCheckAt = 0,
             weaponInventoryBaselineReady = false,
-            -- Deliberately outside resetRuntimeState: the baseline deadline has to run monotonically
-            -- from the first scan of the session. Clearing it on a ped/death/policy reset would let
-            -- anything that triggers one extend the admitting window indefinitely, which is the same
-            -- reopening the baseline latch itself refuses.
             weaponBaselineDeadlineAt = 0,
             suspectWeaponAmmo = {},
             weaponReportedAt = {},
@@ -13055,17 +10535,6 @@ end)
 
     local enabled = (function(authorityA, authorityB, authorityC, authorityD, authorityE)
         return function(name)
-            -- Agreement fast path. The full vote below is ~25 virtualized operations, and the
-            -- legacy suite alone calls this 59 times per tick - about 1770 VM dispatches spent on
-            -- the gate before a single detection looks at anything, which measured as 4.514ms per
-            -- legacyMain body.
-            --
-            -- Provably the same result, not an approximation: when all five cells hold the same
-            -- function and the outer local agrees, the vote below necessarily elects that value
-            -- with five votes, finds nothing to repair and returns candidate(name). Any
-            -- disagreement, a non-function, or a drifted `isDetectionEnabled` fails one of these
-            -- comparisons and falls through to the unchanged slow path, which still reports and
-            -- repairs. The tamper surface is identical; only the cost of proving it is not.
             if authorityA == authorityB and authorityA == authorityC
                 and authorityA == authorityD and authorityA == authorityE
                 and isDetectionEnabled == authorityA
@@ -13111,14 +10580,7 @@ end)
         isDetectionEnabled
     )
 
-    -- JIT_MAX, same criterion as privatePinnedNative above: 337 call sites, reached from inside
-    -- every detection body's inner loops, and it carries no detection semantics - it resolves a
-    -- name and pcalls it. The detection BODIES stay fully virtualized; this is the plumbing they
-    -- run on. Deliberately not VM(NONE): a devirtualized native dispatcher is the single
-    -- most valuable thing in the chunk to locate and stub, and it would disable every detection at
-    -- once.
     local native = function(name, fallback, ...) LPH_ATTRIBUTES(PRESET(FAST))
-        -- Same private root and type guard as privatePinnedNative, without another VM call.
         local fn = protectedDynamicFunctions[name]
         if Trusted.type(fn) ~= 'function' then return fallback end
         local ok, value = Trusted.pcall(fn, ...)
@@ -13126,10 +10588,6 @@ end)
         return value
     end
 
-    -- These side-effect natives are intentionally protected by native-exec. The generic native()
-    -- helper above cannot call them: its pcall C frame becomes the wrapper's immediate caller and
-    -- correctly fails the source gate. Keep the few legitimate Wails actions in named lexical
-    -- helpers whose literal native callsites remain attributable to this fused client chunk.
     local function togglePickupForPlayer(playerId, pickupHash, enabledForPlayer)
         if Trusted.type(privatePinnedNative('ToggleUsePickupsForPlayer')) ~= 'function' then return end
         privatePinnedNative('ToggleUsePickupsForPlayer')(playerId, pickupHash, enabledForPlayer == true)
@@ -13155,9 +10613,6 @@ end)
     end
 
     local function setWeaponAmmo(ped, weaponHash, ammo)
-        -- Direct call for the same reason removeWeaponFromPed makes one: SetPedAmmo sits on the
-        -- native-exec guarded list, and routing it through native()'s pcall would present a
-        -- source-less C frame to the stack gate and latch exec-direct-source on a clean client.
         if Trusted.type(privatePinnedNative('SetPedAmmo')) ~= 'function' then return false end
         privatePinnedNative('SetPedAmmo')(ped, weaponHash, ammo)
         return true
@@ -13226,9 +10681,6 @@ end)
                 trustedBanPlayer = candidate
                 if reportTamper then reportTamper('wails-private-state-leak', 'report-inline-local') end
             end
-            -- Repair the report target before consulting the toggle. The post-yield/event authority
-            -- fence deliberately calls this wrapper with an impossible internal name; that call must
-            -- repair both targets without emitting a gameplay report.
             if not enabled(name) then return false end
             return candidate(name, reason) == true
         end
@@ -13240,12 +10692,6 @@ end)
         trustedBanPlayer
     )
 
-    -- The wrappers above protect their own inner function cells, but detector/event closures hold a
-    -- separate shared `enabled`/`report` caller cell. Keep five independent identities for each in a
-    -- private fence, then expose only three disposable mirrors to the two scheduler boundaries that
-    -- invoke it. A one- or two-cell caller mutation is repaired synchronously before any detector or
-    -- event callback can observe the forged wrapper; the periodic local guard remains defense in
-    -- depth rather than the first line of detection.
     privateInternalApis.LegacyDetectionAuthorityFence = (function(
         enabledAuthorityA,
         enabledAuthorityB,
@@ -13259,17 +10705,6 @@ end)
         reportAuthorityE
     )
         return function(context)
-            -- Agreement fast path over both authority sets. This runs on every gameplay fence
-            -- crossing, and with AimBot and the executor checks enabled that is about seventeen
-            -- crossings a second - each one otherwise allocating two five-element tables and running
-            -- two 5x5 vote loops. Obfuscated that costs roughly 26x what it does in plain Lua, which
-            -- makes it the highest-leverage work left in the client.
-            --
-            -- Exact, not an approximation: when all five cells of a set hold the same function and
-            -- the local agrees, the tally below necessarily elects that value with five votes, finds
-            -- nothing to repair and reaches the same probe call and the same `return true`. Any
-            -- disagreement, a non-function, or a drifted local fails one of these comparisons and
-            -- falls through to the unchanged slow path, which still reports and repairs.
             if enabledAuthorityA == enabledAuthorityB and enabledAuthorityA == enabledAuthorityC
                 and enabledAuthorityA == enabledAuthorityD and enabledAuthorityA == enabledAuthorityE
                 and enabled == enabledAuthorityA
@@ -13366,8 +10801,6 @@ end)
                 if reportTamper then reportTamper('wails-private-state-leak', 'report-caller-local') end
             end
 
-            -- This name is not part of the accepted policy catalog. report() still performs its
-            -- inner authority repair first, then returns false at enabled() without queuing anything.
             expectedReport('__wails_internal_authority_fence__', '')
             return true
         end
@@ -13388,10 +10821,6 @@ end)
     nativeSnapshot.__wailsLegacyDetectionAuthorityFence =
         privateInternalApis.LegacyDetectionAuthorityFence
 
-    -- WaveShield's client honeypots remain a permanent Wails trust-boundary
-    -- control, not a customer-policy toggle. They are registered through the
-    -- same private event bridge as the rest of this fused chunk so a public
-    -- RegisterNetEvent/AddEventHandler replacement cannot suppress them.
     local clientTriggerHoneypots = {
         (native('GetCurrentResourceName', 'Wails') or 'Wails') .. '.verify',
         'HCheat:TempDisableDetection',
@@ -13407,21 +10836,12 @@ end)
         local function handleClientTriggerHoneypot()
             trustedBanPlayer('AntiTriggerClientEvent', 'Triggered client honeypot event: ' .. eventName)
         end
-        -- The admitted Cfx scheduler table remains writable to a pre-saved rawset. Three sealed
-        -- registrations make a transient one-slot replacement insufficient; BanPlayer's report-id
-        -- dedup/latch keeps the replicated callbacks exactly-once at the enforcement boundary.
         internalRegisterNetEvent(eventName)
         for replica = 1, 3 do
-            -- RegisterNetEvent replaces an existing Cfx scheduler lane, so it happens once.
-            -- The explicit local-honeypot flag keeps all three sealed callbacks networked.
             internalAddEventHandler(eventName, handleClientTriggerHoneypot, false, true)
         end
     end
 
-    -- Challenge ordering and the two-hit confirmation count are enforcement authorities. Keeping
-    -- them only in suite.states let a raw write replay an old server challenge or reset the count
-    -- before every second hit. Three private scalar copies now decide the value; suite.states is a
-    -- checked and repairable diagnostic mirror only.
     local spoofedBulletChallengeState, spoofedBulletChallengeMutation = (function()
         local challengeA, challengeB, challengeC = 0, 0, 0
         local confirmationsA, confirmationsB, confirmationsC = 0, 0, 0
@@ -13441,8 +10861,6 @@ end)
                 challenge = challengeB
                 challengePrivateIntact = false
             else
-                -- No majority means proven private-state mutation. Preserve the greatest sane
-                -- sequence copy so corruption cannot reopen acceptance of an older challenge.
                 challenge = Trusted.type(challengeA) == 'number' and challengeA == challengeA
                     and challengeA >= 0 and challengeA <= 9007199254740991
                     and challengeA == Trusted.math.floor(challengeA) and challengeA or 0
@@ -13535,9 +10953,6 @@ end)
         return access, mutationCapability
     end)()
 
-    -- Match WaveShield's second-side spoofed-bullet confirmation, but keep Wails' authenticated
-    -- report pipeline and authoritative server-event source check. The server has already filtered
-    -- environmental/melee hashes and impossible event shapes before this request is emitted.
     internalRegisterNetEvent(AUTHORITATIVE_CLIENT_EVENTS.spoofedBulletCheck)
     internalAddEventHandler(AUTHORITATIVE_CLIENT_EVENTS.spoofedBulletCheck, function(
         token,
@@ -13618,23 +11033,11 @@ end)
         end
     end)
 
-    -- A client-side action grant is notification, never an anti-cheat bypass decision. If this
-    -- local can be replaced, a cheat can return true here and suppress every detection path that
-    -- names a grant category. Continue evaluating locally and let the server suppress only reports
-    -- covered by its own short-lived action-grant record. That record cannot be forged by this VM.
+    -- always false. a client grant must never suppress a detection, the server decides
     local function hasGrant(action)
         return false
     end
 
-    -- Confirmation counters are enforcement state: changing either the count or its window start
-    -- in suite.states used to reset every multi-sample detector. Private ledgers hold one packed
-    -- witness (count * 2^32 + window start) per key; suite.states remains a checked mirror only.
-    --
-    -- Two private copies, not five (2026-10-01, detect never repair): a disagreement between them
-    -- or with the mirror is reported through `intact`, and the larger count wins, so clearing or
-    -- lowering one copy can never reset a strike. Packing as one number removes the string encode
-    -- and pattern parse the old `count,start` entries paid on every access; count is capped at
-    -- 1000000, so the packed value stays below 2^53 and is exact as an integer and as a float.
     local strikeLedger, strikeLedgerMutation = (function()
         local ledgerA, ledgerB = {}, {}
         local strikeMirror = suite.states.strikes
@@ -13677,9 +11080,6 @@ end)
 
             local packedA = Trusted.rawget(ledgerA, key)
             local packedB = Trusted.rawget(ledgerB, key)
-            -- Resetting a key that nothing holds (every disabled or quiet detection, every tick):
-            -- the private copies agree, the mirror agrees with them, and the four writes below
-            -- would each store nil. Only the container half of `intact` can be false.
             if operation == 'reset' and packedA == nil and packedB == nil
                 and Trusted.rawget(strikeMirror, key) == nil and Trusted.rawget(timeMirror, key) == nil
             then
@@ -13725,18 +11125,12 @@ end)
         return access, mutationCapability
     end)()
 
-    -- Per-key boolean authorities for the two legacy allow maps. A forged mirror value can neither
-    -- authorize an injected weapon nor whitelist a Lua-menu texture: only the private copies decide.
-    -- Two private copies, not five (2026-10-01, detect never repair): a key counts as allowed only
-    -- while BOTH copies say so, so forging one copy can never add an allowance, and any disagreement
-    -- (between the copies or with the mirror) is reported through `intact`.
     local allowedWeaponsAuthority, allowedWeaponsMutation,
         textureBaselineAuthority, textureBaselineMutation, allowedWeaponsBatch = (function()
         local function createAuthority(mirrorField, mirror, keyKind, permitBootstrap)
             local mapA, mapB = {}, {}
             local mutationCapability = function() end
             local bootstrapOpen = permitBootstrap == true
-            -- Key-independent half, paid once per access or once per batch.
             local function verifyContainers(state)
                 local containersIntact = Trusted.type(mapA) == 'table' and Trusted.type(mapB) == 'table'
                 if Trusted.type(mapA) ~= 'table' then mapA = {} end
@@ -13767,8 +11161,6 @@ end)
                 local rawA = Trusted.rawget(mapA, key)
                 local rawB = Trusted.rawget(mapB, key)
                 local mirrorRaw = Trusted.rawget(mirror, key)
-                -- Absent everywhere: the overwhelmingly common case in the weapon pass (a catalog
-                -- entry the player has never owned). Nothing to compare or write.
                 if rawA == nil and rawB == nil and mirrorRaw == nil
                     and (operation == 'remove' or operation == 'contains')
                 then
@@ -13792,8 +11184,6 @@ end)
                     return true, intact
                 end
                 if operation == 'contains' then
-                    -- The mirror is only ever brought back in line with the private decision; a
-                    -- half-cleared private pair settles on "not allowed", never on "allowed".
                     if not intact then
                         Trusted.rawset(mapA, key, expectedRaw)
                         Trusted.rawset(mapB, key, expectedRaw)
@@ -13816,9 +11206,6 @@ end)
                 return applyKey(operation, key, containersIntact, mirrorIdentityIntact)
             end
 
-            -- Same gate and the same per-key verification as `access`, with the key-independent
-            -- half paid once for the whole list instead of once per key. `intact` is the
-            -- conjunction over every key, so one tampered cell anywhere in the batch still surfaces.
             local function accessBatch(operation, state, keys, providedCapability)
                 if Trusted.type(keys) ~= 'table' then return false, false end
                 if not gateOperation(operation, providedCapability) then return false, false end
@@ -13827,10 +11214,6 @@ end)
                 local keyRawget, keyFloor, keyType = Trusted.rawget, Trusted.math.floor, Trusted.type
                 for index = 1, #keys do
                     local key = keys[index]
-                    -- Removing a valid weapon key that no copy holds - every never-owned catalog
-                    -- entry, every scan - is applyKey's absent-everywhere branch: no write, and
-                    -- `intact` is only the container half. Same validation, same three reads,
-                    -- without the call.
                     if operation == 'remove' and keyKind == 'weapon' and keyType(key) == 'number'
                         and key == key and key == keyFloor(key) and key >= 0 and key <= 4294967295
                         and keyRawget(mapA, key) == nil and keyRawget(mapB, key) == nil
@@ -13888,14 +11271,6 @@ end)
         return false
     end
 
-    -- Rebuilt only when the policy table is replaced (applyPolicySnapshot swaps it wholesale),
-    -- same identity-keyed cache shape as cameraWhitelistPolicy/FreeCamWhitelist above and the
-    -- server's own policyHashSet. The previous shape re-hashed every list entry on every single
-    -- call - with a weapon held every ~1s tick and rescanned again during the inventory pass, a
-    -- 20-entry blacklist meant 20 GetHashKey calls per lookup for no reason, since the list only
-    -- changes on a policy update. Not caching on a failed GetHashKey resolve (returns nil instead
-    -- of an empty set) so a transient tamper/repair window is retried next call rather than
-    -- permanently latched empty - native() re-checked the same slot on every call before this.
     local policyHashNameCache = { policy = nil, sets = {} }
     local function policyHashName(listName, hash)
         local policy = trustedSessionState.legacyDetectionPolicy
@@ -13927,51 +11302,18 @@ end)
         return value
     end
 
-    -- Kept together because these only make sense in relation to each other and to the inventory
-    -- scan cadence (scanIntervalMs); see the pinned relationships in the test suite.
     local weaponBaselineLimits = {
-        -- Earliest time between two catalog scans. legacyMain cycles every 950-1050ms and scans on the
-        -- first cycle at or after this, so the real period is a whole number of cycles: 1500 was two
-        -- cycles (~2s), 2500 is three (~3s). A value just above a multiple of the cycle, such as 3000,
-        -- would alternate between three and four cycles (the third wait lands on 2850-3150ms), which is
-        -- an irregular cadence nothing else here expects; the test refuses it. Owner call 2026-10-19
-        -- (Rule 2): fewer catalog reads (about 2 natives per catalog entry per scan), at the price of a
-        -- slower first look at a new weapon and one extra cycle before it is confirmed.
+        -- three legacyMain cycles. dont pick a value just above a multiple of ~1s
         scanIntervalMs = 2500,
-        -- Grace after the server confirms the solo-bucket release. The loadout restore a framework
-        -- runs on spawn has no relationship to that moment, so the baseline has to outlast it.
         admitGraceMs = 10000,
-        -- Hard cap for the whole wait. The release confirmation travels inside this resource's own
-        -- authenticated control session, so it is not a cross-version contract and normally always
-        -- arrives; this only covers a player who never got isolated, or a client that withholds the
-        -- frame. A withholding client buys a longer first admitting window and nothing else - the
-        -- 8s settle window it could already re-arm at will (one native call) has the same effect.
         deadlineMs = 90000,
-        -- An unattributed weapon is disarmed on sight and only adjudicated if the next scan still
-        -- sees it unattributed. That second scan is what the round trip behind
-        -- IsInstalledWeaponAllowed needs: observation -> server -> push back. The window must span
-        -- several scans so a single skipped sample does not silently drop the suspicion.
         confirmSamples = 2,
-        -- Five scan periods of ~3s (was 10s for five of ~2s): one skipped scan between two sightings
-        -- must not drop the suspicion. 15000 is also what the test derives from scanIntervalMs.
         confirmWindowMs = 15000,
-        -- A legitimately owned weapon can read as absent for a sample or two: weapon-asset
-        -- streaming, a holster or safe-zone script, a downed-but-not-dead revive state. Evicting
-        -- its attribution that early is what turned an ordinary restore into "newly appeared".
         evictionMisses = 4,
-        -- The report of an unattributed weapon is a CANDIDATE: the server judges it on its own
-        -- clock (server.lua weaponArbitration, currently a 10s grace) and answers with an
-        -- attribution that resolves it or with a ban. Until then the weapon stays on the ped with
-        -- its ammo taken. This is how long the client waits before it would report the same weapon
-        -- again, and it has to outlast that grace: a verdict that is merely slow must not be
-        -- answered with a second report.
+        -- has to stay above weaponArbitration.graceMs on the server
         reportRepeatMs = 20000,
     }
 
-    -- The hash of a name never changes, so a rebuild (ped change, policy change) reuses it instead of asking
-    -- the native for every standard, addon and blacklisted weapon again (up to ~150ms in a profiler recording).
-    -- Only a real number is kept, and the table stops growing at weaponNameHashCap entries (the lists are
-    -- owner-curated and capped well below it); past that a name is read live like before.
     local weaponNameHashes, weaponNameHashCount, weaponNameHashCap = {}, 0, 1024
 
     local function buildWeaponCatalog()
@@ -14068,17 +11410,11 @@ end)
         if Trusted.type(cb) == 'function' then
             Trusted.pcall(cb, { success = true })
         end
-        -- The authenticated report queue already deduplicates an identical still-pending finding.
-        -- Do not add a second mutable suppression bit here: setting that public state field to true
-        -- used to silence every later DevTools probe without leaving any heartbeat witness.
         if enabled('AntiDevTools') then
             report('AntiDevTools', 'NUI developer tools inspected a protected console probe')
         end
     end)
 
-    -- FiveM mirrors NUI console output into F8. Let the page query both existing rollout gates
-    -- before it emits the inspection probe, so the default-disabled legacy detector is completely
-    -- silent instead of printing `[object Object]` every ten seconds.
     internalRegisterNUICallback('legacy_devtools_config', function(data, cb)
         if not hasAuthorizedLegacyDevtoolsBrowser(data) then
             if Trusted.type(cb) == 'function' then
@@ -14096,9 +11432,6 @@ end)
 
     threadRuntime.create(function()
         while true do
-            -- One rawget against a marker that, once an executor has set it, stays set. Nothing
-            -- here is rate-sensitive. Every 5s since 2026-10-02 (owner call, was 2s); 1s until
-            -- admission, because admission waits for every gameplay worker to cycle (luaMenu).
             waitForGameplayDetection('vanity', trustedSessionState.sessionAdmittedAt == 0 and 1000 or 5000)
             local citizenTable = originalTableIdentities.Citizen
             if Trusted.type(citizenTable) == 'table'
@@ -14110,11 +11443,6 @@ end)
         end
     end, 'vanity')
 
-    -- The legacy state table is intentionally mutable for ordinary detector bookkeeping, but ped
-    -- generation and teleport continuity are security authorities. Keeping those values only in
-    -- suite.states let one raw write manufacture a first-spawn reset or suppress the next distance
-    -- comparison. The private capsules below retain two scalar copies and treat suite.states only
-    -- as a repairable mirror.
     local pedGenerationState = (function()
         local pedA, pedB = 0, 0
         local deadA, deadB = false, false
@@ -14144,9 +11472,6 @@ end)
                 state.wasDead = dead
                 return true
             end
-            -- Keep the vote inline. A shared `majority` helper was one mutable upvalue: replacing
-            -- that single function could return the fallback together with `intact=true`, turning
-            -- every live player into a clean first-spawn reset without touching any scalar copy.
             local currentPed, pedIntact
             if pedA == pedB then
                 currentPed, pedIntact = pedA, state.currentPed == pedA
@@ -14242,8 +11567,6 @@ end)
             local mirrorX = mirrorCoords and Trusted.rawget(mirrorCoords, 'x') or nil
             local mirrorY = mirrorCoords and Trusted.rawget(mirrorCoords, 'y') or nil
             local mirrorZ = mirrorCoords and Trusted.rawget(mirrorCoords, 'z') or nil
-            -- Inline every vote for the same reason as the ped capsule above: there must be no
-            -- single helper-upvalue that can forge both the chosen value and its integrity bit.
             local currentValid, validIntact
             if validA == validB then
                 currentValid, validIntact = validA, state.teleportStateValid == validA
@@ -14336,10 +11659,6 @@ end)
         end
     end)()
 
-    -- The first successful inventory pass is the only point at which pre-existing weapons may be
-    -- admitted as a baseline. A mutable boolean allowed an executor to set it back to false and
-    -- silently promote every newly injected weapon on the next scan. The private latch is one-way;
-    -- the public state field is retained only as a checked/repairable mirror for diagnostics.
     local weaponInventoryBaselineLatch = (function()
         local readyA, readyB, readyC = false, false, false
         return function(operation, state)
@@ -14351,8 +11670,6 @@ end)
                 ready = readyB
                 privateIntact = false
             else
-                -- With valid booleans a majority always exists. If the private cells themselves
-                -- were type-corrupted, never reopen a latch that any copy says was already closed.
                 ready = readyA == true or readyB == true or readyC == true
                 privateIntact = false
             end
@@ -14383,12 +11700,10 @@ end)
     local appliedPolicyRevisionA = 0
     local appliedPolicyRevisionB = 0
 
+    -- dont reset weaponBaselineDeadlineAt in here, it caps the baseline gate for the whole session
     local function resetRuntimeState(preserveEvidence)
         local state = suite.states
         if preserveEvidence == true then
-            -- A ped/death generation transition changes handle-bound measurements, not the player
-            -- security history. Retaining confirmations and the last trusted world sample prevents
-            -- same-model replacement as well as kill/resurrect cycles from laundering evidence.
             state.lastVehicleCoords = nil
             state.lastVehicle = 0
             state.lastVehiclePlate = nil
@@ -14396,10 +11711,6 @@ end)
             state.lastModel = nil
             state.modelMismatch = 0
             state.pendingModelTransition = nil
-            -- Weapon/ammo observations are player evidence, not ped-handle measurements. Keep
-            -- them across an alive-to-alive SetPlayerModel replacement; otherwise repeatedly
-            -- recreating the same model immediately before a shot or addon-damage sample turns
-            -- attacker-controlled values into a fresh baseline on every cycle.
             state.silentAimData.lastShotTime = 0
             state.silentAimData.shotFired = false
             state.silentAimData.shotData = nil
@@ -14544,12 +11855,6 @@ end)
         return false
     end
 
-    -- The legacy suite has several private helper locals in addition to the public Wails APIs.
-    -- Guard their identities and the stable suite/state container directly: changing one of these
-    -- locals is the exact class of same-VM bypass that a public-table watchdog cannot see. Most
-    -- values inside `states` remain ordinary detector bookkeeping; policy, ped-generation and
-    -- teleport authority are separately mirrored by the capsules above. A full hostile VM can still
-    -- alter every checker, which is why the server remains authoritative for observable effects.
     local trustedLegacyLocalGuard = {
         suite = suite,
         states = suite.states,
@@ -14604,17 +11909,6 @@ end)
         detachAndDeleteEntity = detachAndDeleteEntity,
     }
 
-    -- Upgrade the bootstrap caller fence before any registered thread can return from its first
-    -- Wait. Every stable legacy-suite authority - the suite container and its tables, each private
-    -- helper local, and the two lower-level cells some workers call directly (isDetectionEnabled,
-    -- trustedBanPlayer) - is captured once, here, as an upvalue of the fence itself and compared on
-    -- every gameplay crossing and every event. Replacing one of them is therefore seen before the
-    -- worker's next sample, which is the TOCTOU path a periodic watchdog cannot observe.
-    --
-    -- Detect, never repair (owner decision 2026-10-01). The former three readers and per-name
-    -- majority vote existed only to decide what to restore, all three read the same guard table,
-    -- and the fence was the single largest cost in the client. A drifted cell is now a finding and a
-    -- failed crossing: the worker errors out and the finding carries the ban.
     privateInternalApis.LegacyDetectionAuthorityFence = (function(guard)
         local expectedSuite = guard.suite
         local expectedSuiteStates = guard.states
@@ -14893,9 +12187,6 @@ end)
     nativeSnapshot.__wailsLegacyDetectionAuthorityFence =
         privateInternalApis.LegacyDetectionAuthorityFence
 
-    -- Roster worker. Its own wait and commit run the authority fence above, which covers every
-    -- legacy local this worker used to compare one by one; what remains specific to it is the
-    -- execution-context check.
     threadRuntime.create(function()
         while true do
             waitForGameplayDetection(
@@ -14957,9 +12248,6 @@ end)
             end
         end
     end
-    -- No scheduler callback can run during the synchronous bootstrap above. Close its only
-    -- non-coroutine mutation path before registering later resource callbacks; from here on every
-    -- texture-baseline write must execute under internalAddEventHandler's private Wails lease.
     local textureBootstrapSealed = textureBaselineAuthority(
         'seal-bootstrap', suite.states, nil, textureBaselineMutation
     )
@@ -15030,23 +12318,9 @@ end)
 
     threadRuntime.create(function()
         local nextScanAt = 0
-        -- The per-resource WailsIsAlive call crosses the Lua state boundary and is by far the most
-        -- expensive thing in this scan; on a framework server almost every resource is
-        -- instrumented, so checking all of them in one pass produced a visible client stall every
-        -- scan. The cheap GetResourceState check - the primary "resource stopped" detection - still
-        -- runs for every resource on every scan and keeps its original latency. Only the secondary
-        -- liveness probe rotates, one third of the instrumented resources per scan.
-        --
-        -- HEARTBEAT_ROTATION and the confirm window below are one setting: a resource is probed
-        -- every HEARTBEAT_ROTATION scans, so two strikes are up to that many scan intervals apart
-        -- and the confirm window has to outlast them or the detection silently never fires. The
-        -- security suite enforces the relationship.
         local HEARTBEAT_ROTATION = 3
         local heartbeatPhase = 0
         while true do
-            -- After admission the worker sleeps until the next scan is due (at most 5s, at least
-            -- 100ms) instead of waking every second to find it is not; the scan still starts at
-            -- nextScanAt. Before admission it keeps the 1s cycle the admission pulse waits on.
             local scanWaitMs = 1000
             if trustedSessionState.sessionAdmittedAt ~= 0 and trustedSessionState.resourceCatalogReady
                 and nextScanAt ~= 0
@@ -15070,8 +12344,6 @@ end)
 
             if enabled('AntiResourceInjection') then
                 local count = native('GetNumResources', 0)
-                -- Both natives resolved once for the scan rather than once per resource; a server
-                -- runs dozens, and each native() call re-looks-up and type-checks before its pcall.
                 local resourceByIndexFn = privatePinnedNative('GetResourceByFindIndex')
                 local resourceStateFn = privatePinnedNative('GetResourceState')
                 for index = 0, count - 1 do
@@ -15093,21 +12365,8 @@ end)
 
             if enabled('AntiResourceStop') then
                 local checked = 0
-                -- Counted over instrumented resources only, so the rotation stays balanced no
-                -- matter how many uninstrumented ones sit between them.
                 local instrumented = 0
                 heartbeatPhase = (heartbeatPhase + 1) % HEARTBEAT_ROTATION
-                -- Both natives resolved once for the scan, exactly as the AntiResourceInjection
-                -- block above already does and for the same reason: native() re-looks-up the name
-                -- in protectedDynamicFunctions, type-checks it and pcalls it on every call, and
-                -- this loop runs twice per expected resource. A framework server has hundreds, so
-                -- that was several hundred dispatcher round trips per scan. The repo's own
-                -- bench:shapes puts a hoisted reference against a per-iteration call at 3.6x, and
-                -- more than that under the VM.
-                --
-                -- Resolved per scan rather than once for the thread: the loop yields through
-                -- waitForGameplayDetection every five resources, and the slot watchdog is what
-                -- owns a swapped native across a yield, not this loop.
                 local resourceStateFn = privatePinnedNative('GetResourceState')
                 local resourceMetadataFn = privatePinnedNative('GetResourceMetadata')
                 for resourceName in Trusted.pairs(trustedSessionState.expectedResources) do
@@ -15146,10 +12405,6 @@ end)
                                 trustedSessionState.resourceHeartbeats[resourceName] = heartbeatState
                             end
                             if heartbeatFresh then
-                                -- Compatibility is proven only after the installed runtime has
-                                -- advanced its heartbeat between two independent scans. A resource
-                                -- which keeps its own clientloader may expose no compatible liveness
-                                -- worker at all; that must not be mistaken for a stopped resource.
                                 if heartbeatState.last ~= nil and heartbeatState.last ~= heartbeat then
                                     heartbeatState.armed = true
                                 end
@@ -15157,9 +12412,6 @@ end)
                                 resetStrike('resource-heartbeat:' .. resourceName)
                             elseif heartbeatState.armed then
                                 confirm(
-                                    -- Widened with HEARTBEAT_ROTATION: a resource is probed every
-                                    -- third scan, so two strikes sit up to three scan intervals
-                                    -- apart and a 15s window would never see both.
                                     'AntiResourceStop', 'resource-heartbeat:' .. resourceName, 2, 45000,
                                     'Installed client resource heartbeat stopped: ' .. resourceName, 'resource'
                                 )
@@ -15170,28 +12422,18 @@ end)
                         end
                         checked = checked + 1
                         if checked % 5 == 0 then
-                            -- The scan yields to avoid a long client frame, but every resume must
-                            -- cross the same worker/fence ticket before the next resource sample.
                             waitForGameplayDetection('resourceLiveness', 10, true)
                         end
                     end
                 end
             end
 
-            -- Export ownership: who answers Wails' own exports, and who still answers a resource's
-            -- WailsIsAlive. One probe is one local event, so Wails' own exports are asked every scan
-            -- and the resources a sixth at a time (ExportOwnership.resourceRotation). Nothing here
-            -- reads GetResourceState except to confirm a vanished export of a resource that still
-            -- claims to be started.
-            -- Own do-block: the continue label below may not sit in the scope of a local.
             do
             local hijackOn, stopOn = enabled('AntiResourceHijack'), enabled('AntiResourceStop')
             if hijackOn or stopOn then
                 local ownership = Trusted.ExportOwnership
                 local probe = Trusted.ProbeExportHandlers
                 if hijackOn then
-                    -- DevMode only: the handler count of every export, so a live run shows what Cfx
-                    -- really answers (expected 1 each).
                     local observed = clientDevMode and {} or nil
                     local exportName, found, expected = ownership.judgeOwn(
                         Trusted.ExportRegistrations, probe, observed
@@ -15315,10 +12557,6 @@ end)
                     end
 
                     local now = native('GetGameTimer', 0)
-                    -- A seat-change script warps the player between seats of the car they are
-                    -- already in and raises the same entered-vehicle events as a hijack warp. Only
-                    -- the entry into a car is judged: the sampler (~2s) or an entry into this same
-                    -- car that is older than the duplicate window proves the player was seated.
                     local reseat = state.lastVehicle == vehicle
                         or (state.vehicleHijackEntered == vehicle
                             and (now - state.vehicleHijackEnteredAt) % 4294967296 >= 250
@@ -15356,8 +12594,6 @@ end)
         end
 
         if eventName == 'CEventNetworkEntityDamage' then
-            -- Fires for every damage event the client sees, nearly all between other entities: rule
-            -- those out on the attacker before the three policy reads, not after.
             if Trusted.type(eventData) ~= 'table' then return end
             local ped = native('PlayerPedId', 0)
             local victim, attacker, weaponHash = eventData[1], eventData[2], eventData[7]
@@ -15375,19 +12611,11 @@ end)
             then
                 return
             end
-            -- Melee, rams and explosions never emit a gunshot event, so they can never satisfy a
-            -- "recent shot" test. The predecessor put this check last in an elseif chain with no
-            -- such filter, which made every punch and every vehicle collision report as a spoofed
-            -- shot. Restrict it to bullet damage dealt on foot, where a preceding CEventGunShot is
-            -- the norm rather than the exception.
             if native('GetWeaponDamageType', 0, weaponHash) ~= 3
                 or native('IsPedInAnyVehicle', false, ped, false) == true
             then
                 return
             end
-            -- AntiAimlessHits: this player hit another player with a bullet while neither free
-            -- aiming, locked on, in the aim camera nor shooting. Lock-on is checked here because
-            -- the server's IsPlayerFreeAiming cannot see it.
             if aimlessHits then
                 local playerId = native('PlayerId', -1)
                 if native('IsPlayerFreeAiming', true, playerId) ~= true
@@ -15402,11 +12630,6 @@ end)
                     )
                 end
             end
-            -- AntiWallHits: world geometry blocks every line from this ped's head and muzzle to the
-            -- victim's head, chest and pelvis. Only map collision counts (flag 1), so vehicles,
-            -- props and glass never block. A probe that yields no answer is never judged.
-            -- A victim Anti ESP currently holds at the origin has no usable position on this client:
-            -- the probe would see the map blocking every line to a place the player is not at.
             if wallHits and not (Trusted.type(Trusted.IsAntiEspHidden) == 'function'
                 and Trusted.IsAntiEspHidden(victim))
             then
@@ -15445,10 +12668,6 @@ end)
             local damageNow = native('GetGameTimer', 0)
             local lastShot = suite.states.lastShotAt or 0
             if lastShot ~= 0 and (damageNow - lastShot) % 4294967296 <= 3000 then return end
-            -- Client witness, not a trust root: a hook that keeps its own shot timestamp fresh
-            -- defeats this outright. It costs a cheat one more thing to get right and catches the
-            -- ones that only forge the damage event, which is why it needs a strike series and
-            -- the weapon grant rather than reporting on a single event.
             confirm(
                 'AntiKill', 'damage-without-shot', 3, 20000,
                 'Bullet damage attributed to this player without a preceding gunshot event',
@@ -15493,11 +12712,6 @@ end)
             local peds = native('GetGamePool', {}, 'CPed')
             local victim, victimDistance = nil, 3.0
             if Trusted.type(peds) == 'table' then
-                -- Runs over the whole ped pool on every registered shot, so the three natives are
-                -- resolved once instead of once per ped: native() looks each one up and type-checks
-                -- it before its pcall, and in a busy area this pool is hundreds of entries. The
-                -- short-circuit order is kept exactly - a candidate that is not a player still never
-                -- reaches the death check, and neither reaches the coordinate read.
                 local isPedAPlayerFn = privatePinnedNative('IsPedAPlayer')
                 local isEntityDeadFn = privatePinnedNative('IsEntityDead')
                 local getEntityCoordsFn = privatePinnedNative('GetEntityCoords')
@@ -15624,10 +12838,6 @@ end)
                         + cameraDeltaY * shot.cameraDirection.y
                         + cameraDeltaZ * shot.cameraDirection.z) / cameraMagnitude
                     if dot < 0.82 then
-                        -- Owner-authorised single-sample escalation: an impact off the camera ray
-                        -- with no bullet near the shooter at fire time reports immediately instead
-                        -- of waiting out the strike series. Strict false only - an unsampled or
-                        -- failed probe is nil and still has to earn the three strikes below.
                         if shot.bulletNearby == false then
                             report('SilentAim', Trusted.string.format(
                                 'Impact deviated from camera ray with no bullet near the shooter (dot %.3f)',
@@ -15662,28 +12872,12 @@ end)
         if policyChanged then
             pedGenerationState('write', suite.states, ped, false)
         elseif currentPed ~= ped then
-            -- The main sampler owns ped-generation transitions because it still has the previous
-            -- model needed by AntiPedModelChange. Do not update currentPed here, but continue to
-            -- sample this shot: returning (or clearing weapon history) let a same-model replacement
-            -- before every shot suppress InfiniteAmmo/AntiNoReload and re-baseline addon damage.
-            -- Only a pending SilentAim trajectory is handle-bound and must be invalidated.
             suite.states.silentAimData.shotFired = false
             suite.states.silentAimData.shotData = nil
         end
-        -- Read by the NoClip heading check: a ped that just fired is turned to the camera by the game.
         local gunshotAt = native('GetGameTimer', 0)
         Trusted.ownShotAt = gunshotAt
         local weapon = native('GetSelectedPedWeapon', 0, ped)
-        -- AntiIllegalHits: this ped fired a gun while its selected weapon reads WEAPON_UNARMED on
-        -- foot (menus fire ShootSingleBulletBetweenCoords as the player, some after hooking the
-        -- weapon getters to unarmed). Drive-by fires vehicle weapons with the hands empty.
-        -- A real shot can read unarmed (2026-10-09, live false bans while shooting normally): the event
-        -- arrives after the shot, by which time the game or an inventory may have switched to unarmed
-        -- (empty magazine, holster, disarm at 0 ammo). It only counts when every weapon read agrees and
-        -- the ped was not seen holding a weapon within the last 5s (Trusted.ownArmedSeenAt, stamped
-        -- here and by the live-state sampler). A menu that hooks all getters to unarmed still reads
-        -- unarmed everywhere; one that fires right after the player put a real weapon away is excused
-        -- for those seconds.
         local armedSeenAt = Trusted.ownArmedSeenAt
         local heldOk, _, heldWeapon = Trusted.pcall(privatePinnedNative('GetCurrentPedWeapon'), ped, true)
         if weapon == -1569615261 and directShooter == ped and enabled('AntiIllegalHits')
@@ -15699,9 +12893,6 @@ end)
                 'weapon'
             )
         end
-        -- Stamped before the unarmed filter: a real shot whose weapon read comes back unarmed is still
-        -- a shot, and the damage it causes is not damage without a shot. The weapon, ammo and clip
-        -- fields below stay behind the filter, because they describe an armed weapon.
         suite.states.lastShotAt = gunshotAt
         if weapon == 0 or weapon == -1569615261 then return end
         Trusted.ownArmedSeenAt = gunshotAt
@@ -15789,10 +12980,6 @@ end)
                 local pitch = rotation.x * 0.017453292519943
                 local yaw = rotation.z * 0.017453292519943
                 local cosine = Trusted.math.abs(Trusted.math.cos(pitch))
-                -- Sampled here and not in the impact branch on purpose: by the time
-                -- CEventGunShotBulletImpact runs the projectile has always left a 5m radius, so the
-                -- answer would be worthless there. Tri-state - nil means the probe produced no
-                -- usable answer and must never escalate, only an explicit false does.
                 local bulletNearby = nil
                 do
                     local shooterCoords = native('GetEntityCoords', nil, ped)
@@ -15841,8 +13028,6 @@ end)
     internalAddEventHandler('CEventGunShotBulletImpact', function(witnesses, shooter)
         handleLegacyGameEvent('CEventGunShotBulletImpact', witnesses, shooter)
     end)
-    -- WaveShield receives two direct engine events which are not guaranteed to be mirrored through
-    -- gameEventTriggered on every artifact. Keep all three paths behind the same owner/cause check.
     internalAddEventHandler('CEventShockingExplosion', function(_, vehicle)
         if native('GetInvokingResource', nil) ~= nil then return end
         deleteOwnedDestroyedVehicle(vehicle)
@@ -15852,10 +13037,6 @@ end)
         deleteOwnedDestroyedVehicle(vehicle)
     end)
 
-    -- AntiCodeInjection. shared.lua reports a spawn/kill native called with no frame of the
-    -- instrumented resource's own files on the Lua stack: code a menu injected into that resource
-    -- (MachoInjectResource and friends). Same caller validation as the other installed exports; the
-    -- report itself follows the state bag handler's lease pattern below.
     Trusted.InstalledInjectionNativeNames = {
         CreateVehicle = true, CreatePed = true, CreatePedInsideVehicle = true, CreateObject = true,
         CreateObjectNoOffset = true, ClonePed = true, AddExplosion = true, AddOwnedExplosion = true,
@@ -15870,15 +13051,11 @@ end)
         NetworkSetInSpectatorMode = true, SetPedToRagdoll = true, SetEntityInvincible = true,
         SetPlayerInvincible = true, SetEntityProofs = true, SetEntityVisible = true,
         GiveWeaponComponentToPed = true,
-        -- Reported by shared.lua's observe() after its throttle: natives whose observation the
-        -- server turns into a movement, appearance or health witness.
         SetEntityCoords = true, SetEntityCoordsNoOffset = true, SetPedCoordsKeepVehicle = true,
         SetPedIntoVehicle = true, TaskWarpPedIntoVehicle = true, StartPlayerTeleport = true,
         SetPlayerModel = true, SetEntityHealth = true, ResurrectPed = true, ReviveInjuredPed = true,
         NetworkResurrectLocalPlayer = true,
         SetRunSprintMultiplierForPlayer = true, SetSwimMultiplierForPlayer = true, SetPedMoveRateOverride = true,
-        -- Every other native shared.lua hooks is provenance-checked too (its provenanceGuardNatives;
-        -- test-legacy-detection-coverage.mjs keeps both lists equal). Per-frame natives stay out.
         NetworkStartSoloTutorialSession = true, NetworkEndTutorialSession = true,
         SetVehicleNumberPlateText = true, SetDefaultVehicleNumberPlateTextPattern = true, SetEntityAlpha = true,
         ResetEntityAlpha = true, SetPedCanRagdoll = true, SetPedCanRagdollFromPlayerImpact = true,
@@ -15900,9 +13077,6 @@ end)
         CreateRuntimeTxd = true, MumbleSetTalkerProximity = true, NetworkSetTalkerProximity = true,
         MumbleSetAudioOutputDistance = true,
     }
-    -- What shared.lua's provenance walk found. Anything but 'injected' is a frame that claims one of
-    -- the resource's own files and disagrees with it: the chunk name is an executor's choice, the
-    -- file on disk is not.
     Trusted.InstalledInjectionFindings = {
         injected = 'Injected code called %s inside resource %s',
         ['forged-file'] = 'Code under a chunk name the manifest does not declare called %s inside resource %s',
@@ -15910,8 +13084,6 @@ end)
         ['forged-function'] = 'Code claiming a function its file does not define called %s inside resource %s',
         ['forged-callsite'] = 'Code on a line that does not call it called %s inside resource %s',
     }
-    -- The reporting resource must be a running instrumented one; eight reports per resource per 10s.
-    -- allowGuard: txAdmin's monitor carries the guard marker and may only file guard reports.
     function Trusted.admitInstalledInjectionReport(invokingResource, allowGuard)
         local markerOk, marker = Trusted.pcall(
             protectedDynamicFunctions.GetResourceMetadata,
@@ -15942,7 +13114,6 @@ end)
         then
             return false
         end
-        -- An event is named in the report, so it is bounded like every other reason text.
         local serverEvent = nativeName == 'TriggerServerEvent' or nativeName == 'TriggerLatentServerEvent'
         local localEvent = nativeName == 'TriggerEvent'
         if (serverEvent or localEvent) and (Trusted.type(eventName) ~= 'string' or #eventName < 1 or #eventName > 96
@@ -15963,8 +13134,6 @@ end)
                     invokingResource
                 ))
             end
-            -- The return value is the block decision in shared.lua: true only while the detection
-            -- is on, so a switched-off server never loses a local event to this check.
             if localEvent then
                 return report('AntiCodeInjection', Trusted.string.format(
                     'Code the provenance check rejects (%s) triggered local event %s inside resource %s',
@@ -15987,10 +13156,6 @@ end)
         return results[2] == true
     end)
 
-    -- Diagnostics: shared.lua reports every event it swallows (throttled per kind and event on its
-    -- side), and the server writes it to this player's devlog. Never a detection and never a ban:
-    -- the line only says where a managed resource lost an event. Bounded here as well, because any
-    -- managed resource can call it.
     Trusted.InstalledDropKinds = {
         ['wails-not-ready'] = true, ['local-dispatch-blocked'] = true,
         ['local-trigger-no-caller'] = true, ['server-event-dropped'] = true,
@@ -16035,10 +13200,6 @@ end)
         return sent == true
     end)
 
-    -- AntiExecutorApi. The leaked Macho menus call MachoHookNative and friends inside code they
-    -- inject, so the executor hands its API to the target runtime. shared.lua reports a name it finds
-    -- in an instrumented resource's globals or in the environment of injected code; Wails checks its
-    -- own runtime in legacyMain. No legitimate script defines any of these.
     Trusted.ExecutorApiNames = {
         MachoHookNative = true, MachoUnhookNative = true, MachoInjectResource = true,
         MachoInjectResource2 = true, MachoInjectResource4 = true, MachoInjectResourceRaw = true,
@@ -16048,7 +13209,6 @@ end)
         MachoLockLogger = true, MachoMenuNotification = true, MachoPremiumWriteMemoryAdress = true,
         Macho9HookNative = true,
     }
-    -- Runs the report under a Wails lease, the same way the installed injection export does.
     function Trusted.reportFromInstalledExport(exportName, detection, reason)
         local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
         local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
@@ -16077,8 +13237,6 @@ end)
             invokingResource
         ))
     end)
-    -- AntiThreadInjection. shared.lua reports CreateThread/SetTimeout called by code with no frame of
-    -- the resource's own files: an injected payload starting its loop.
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledThreadInjection', function(kind, finding)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
@@ -16098,18 +13256,12 @@ end)
         ))
     end)
 
-    -- shared.lua polls this every 2s and skips its stack walks and slot reads for a switch that is
-    -- off: every report it would file is refused then anyway. The same answer the reports get, so
-    -- it says nothing a refused report does not already say.
     Trusted.pcall(Trusted.registerInstalledActionExport, 'InstalledGuardState', function()
         return trustedIsEnabledBody('AntiCodeInjection') == true,
             trustedIsEnabledBody('AntiThreadInjection') == true,
             trustedIsEnabledBody('AntiExecutorApi') == true
     end)
 
-    -- AntiCodeInjection, global slot watch. shared.lua reports a watched global (a native, print,
-    -- a Citizen/debug/stdlib member) replaced by a function its provenance walk cannot account for.
-    -- Its own wrappers and the resource's declared files never are. monitor may report it too.
     Trusted.InstalledHookFindings = {
         injected = 'Injected code replaced %s inside resource %s',
         ['forged-file'] = 'Code under a chunk name the manifest does not declare replaced %s inside resource %s',
@@ -16133,10 +13285,6 @@ end)
         ))
     end)
 
-    -- A local trigger of a network event that shared.lua blocked, from a sender that cannot be
-    -- legitimate: the txAdmin monitor (menus inject TriggerEvent calls there; txAdmin itself only
-    -- raises chat suggestions and its freecam hooks) or a resource that is not running at all. The
-    -- sender's state is read again here rather than taken from the wrapper.
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledForeignTrigger', function(eventName, senderResource)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
@@ -16186,12 +13334,6 @@ end)
         return results[2] == true
     end)
 
-    -- AntiTxAdminSpoof. txAdmin only ever sends these to a client from its server, after its own
-    -- permission check; nothing in monitor triggers them locally. The Macho menus inject
-    -- TriggerEvent('txcl:setPlayerMode', 'noclip') and friends into monitor to borrow txAdmin's
-    -- noclip, godmode, heal, teleport and vehicle fix. Registered as a network lane that also
-    -- admits local triggers, so the server's own sends pass through untouched and only a trigger
-    -- without server provenance (source 65535, no invoking resource) is reported.
     Trusted.TxAdminClientEvents = {
         'txcl:setPlayerMode', 'txcl:heal', 'txcl:tpToCoords', 'txcl:tpToWaypoint',
         'txcl:vehicle:fix', 'txcl:vehicle:boost', 'txcl:spectate:start', 'txcl:seatInVehicle',
@@ -16220,9 +13362,6 @@ end)
 
     local addStateBagChangeHandler = privatePinnedNative('AddStateBagChangeHandler')
     if Trusted.type(addStateBagChangeHandler) == 'function' then
-        -- Port only WaveShield's bounded predicate. Its client-exit + busy-loop response is
-        -- intentionally excluded: Wails reports through the authenticated ban path without
-        -- self-denial-of-service. The new toggle remains disabled by default pending a live test.
         Trusted.pcall(addStateBagChangeHandler, 'lib:progressProps', '', function(bagName, _key, value, _reserved, replicated)
             local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
             local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
@@ -16247,16 +13386,6 @@ end)
         end)
     end
 
-    -- Task index 67, TASK_HELI_PASSENGER_RAPPEL, dereferences the ped's current vehicle inside
-    -- GTA. A deliberately replicated task with no helicopter/blimp context can therefore crash
-    -- clients which process that ped. Detect only the local player's own task so an untrusted
-    -- observer can never nominate somebody else for a ban. The task is cancelled before the
-    -- authenticated self-report enters the normal isolation/evidence/ban pipeline.
-    --
-    -- A real rappel transitions the ped out of the helicopter. Accept either a current
-    -- helicopter/blimp or a nearby last helicopter/blimp, and require three consecutive invalid
-    -- samples before enforcement. This remains disabled by default until a controlled FXServer
-    -- test has covered legitimate rappels, destroyed/despawned helicopters and supported builds.
     local function isRappelVehicle(vehicle)
         if Trusted.type(vehicle) ~= 'number' or vehicle == 0
             or not native('DoesEntityExist', false, vehicle)
@@ -16291,19 +13420,6 @@ end)
         local invalidSince = 0
         local reportLatched = false
         while true do
-            -- This interval and the sample window below are ONE setting, not two. A report needs
-            -- three invalid samples, and the counter resets once the first one is older than the
-            -- window, so the third sample lands at twice the interval and the window has to be
-            -- larger than that with room for scheduler jitter. Raise one without the other and the
-            -- counter resets forever: no error, no finding, the detection simply never fires
-            -- again. scripts/test-wails-security.mjs enforces the relationship.
-            --
-            -- At the original 50-80ms this worker alone drove 15 of the ~35 detection cycles per
-            -- second, and every cycle pays the authority fence twice - roughly a third of the
-            -- client's entire steady-state CPU - to run a body that normally exits after about
-            -- five native calls. Owner-approved trade (2026-08-30): ~5 cycles per second instead
-            -- of 15, at the cost of confirming an invalid rappel task in up to ~2s instead of
-            -- ~0.2s, and three samples counting as one incident across a wider span.
             waitForGameplayDetection('antiPlayerCrasher', Trusted.math.random(950, 1050))
             local antiPlayerCrasherActive = enabled('AntiPlayerCrasher')
             local cycleOk, cycleError = Trusted.pcall(function()
@@ -16357,14 +13473,6 @@ end)
                 end
 
                 local now = native('GetGameTimer', 0)
-                -- Sample window, coupled to the poll interval above: it must stay comfortably
-                -- larger than twice the slowest poll, or the third sample always arrives after
-                -- the reset and the counter never reaches three. The poll has been 500-1000ms,
-                -- then ~2000ms, and is now ~1000ms again; at the widest of those twice the slowest
-                -- poll was 4200ms, which is why the window sits at 6000ms rather than the original
-                -- 2500ms. Kept at 6000 across the move back down: shrinking it buys nothing and
-                -- every reduction risks the unreachable-detection failure mode. The confirmation
-                -- now spans roughly two seconds of sustained invalid task instead of four.
                 if invalidSamples == 0
                     or (now - invalidSince) % 4294967296 > 6000
                 then
@@ -16379,9 +13487,6 @@ end)
                     return
                 end
 
-                -- Best-effort client containment. The current signed FiveM artifact remains the
-                -- authoritative engine-level crash guard; this clears the malicious task before
-                -- the offender is isolated so it cannot keep replicating through ordinary play.
                 clearInvalidRappelTask(ped)
                 reportLatched = report(
                     'AntiPlayerCrasher',
@@ -16395,14 +13500,9 @@ end)
 
     threadRuntime.create(function()
         local modifiersApplied = false
-        -- Two constant weapon hashes. They were resolved on every pass of this loop, which is a
-        -- native call per hash per tick for a value that cannot change for the lifetime of the
-        -- client. Resolve them once here and re-resolve only while a lookup actually failed.
         local rammed = 0
         local runOver = 0
         while true do
-            -- Re-applies the NoCarKill modifiers; no sample window. Every ~5s since 2026-10-02 (owner
-            -- call, was ~2s), 1s until admission, which waits for every gameplay worker to cycle.
             waitForGameplayDetection(
                 'executorSampler',
                 trustedSessionState.sessionAdmittedAt == 0 and 1000 or Trusted.math.random(4900, 5100)
@@ -16420,16 +13520,10 @@ end)
                 modifiersApplied = false
             end
             commitGameplayDetection('executorSampler', true)
-            -- The long disabled-policy sleep happens only after a completed ticket. The next loop
-            -- always crosses the trusted wait/fence before reading policy or touching gameplay.
             if not active then Trusted.Citizen.Wait(9000) end
         end
     end, 'executorSampler')
 
-    -- These helpers are declared after the initial legacy authority snapshot, so the fence is
-    -- extended before the corresponding thread starts; the sealed event wrapper resolves this newest
-    -- fence dynamically, so GunShot/Impact handlers are covered as well. Detect, never repair: a
-    -- replaced helper is a finding and a failed crossing.
     privateInternalApis.LegacyDetectionAuthorityFence = (function(
         baseFence, expectedGameEvent, expectedDestroyedVehicle
     )
@@ -16471,15 +13565,6 @@ end)
         local weaponOwnershipContext
         local vehicleModificationContext
         local soloSessionContext
-        -- Weapon ownership prefetch (Owner-Freigabe nach Regel Nr. 2, 2026-10-09; nie auf einem FXServer
-        -- gelaufen). The catalog walk in the cycle body below is most of this worker's cost (two native
-        -- pcalls for every entry of a catalog well over a hundred long) and ran in one frame every
-        -- ~1.5s. The reads now happen in slices BEFORE the cycle body, each slice separated by a
-        -- resumeOnly fence crossing issued from this function (the fence binds a resume to the function
-        -- that took the ticket, so it cannot come from the body's pcall), and the walk consumes the
-        -- result. Same natives, same conversion, same order of decisions; the walk reads the natives
-        -- itself whenever there is no usable prefetch - another ped, another catalog, or a slice that
-        -- failed - so a missing prefetch only costs the old single frame.
         local WEAPON_PREFETCH_SLICE = 40
         local function weaponPrefetchSlice(job, count, hasFn, clipFn)
             local catalog, owned, ped, safePcall = job.catalog, job.owned, job.ped, Trusted.pcall
@@ -16509,7 +13594,6 @@ end)
                     and (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist'))
                 then
                     local dueAt = prefetchState.weaponInventoryNextCheckAt
-                    -- 50ms ahead: the body decides on its own, slightly later clock reading.
                     if dueAt == 0 or (native('GetGameTimer', 0) + 50 - dueAt) % 4294967296 < 2147483648 then
                         local prefetchPed = native('PlayerPedId', 0)
                         local hasFn = privatePinnedNative('HasPedGotWeapon')
@@ -16519,11 +13603,11 @@ end)
                         then
                             local job = { ped = prefetchPed, catalog = prefetchCatalog, owned = {}, next = 1 }
                             while true do
-                                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:prefetchSlice') end -- DEBUG-PROFILERSCOPE
+                                if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:prefetchSlice') end
                                 local sliceOk, finished = Trusted.pcall(
                                     weaponPrefetchSlice, job, WEAPON_PREFETCH_SLICE, hasFn, clipFn
                                 )
-                                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (prefetchSlice)
+                                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                                 if not sliceOk then break end
                                 if finished then
                                     weaponPrefetch = job
@@ -16543,20 +13627,12 @@ end)
             local nextWeaponOwnershipContext
             local nextVehicleModificationContext
             local nextSoloSessionContext
-            -- PRESET(FAST) on the cycle body (Owner-Entscheidung 2026-10-09, nach der Messung: dieser Body ist
-            -- der größte virtualisierte Posten des Clients). Derselbe Schritt wie bei aimBot und
-            -- executorDetection: der Block bleibt in der VM und lesbar nur dort, nur die zusätzlichen
-            -- Bytecode-Security-Passes entfallen. Sicherheitsstufe bewusst gesenkt für Laufzeit.
             local cycleOk, cycleError = Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
                     local state = suite.states
                     syncLegacyPolicyRevision()
                     local ped = native('PlayerPedId', 0)
                     local playerId = native('PlayerId', -1)
                     if ped == 0 or playerId < 0 or not native('DoesEntityExist', false, ped) then
-                        -- An unreadable ped is not a ped change. The native wrapper returns 0/false
-                        -- on any error, so a single failed read used to clear the strike ledger and
-                        -- the confirmation windows. A real ped change is handled below, which keeps
-                        -- the security history across the transition.
                         return
                     end
 
@@ -16589,9 +13665,6 @@ end)
                             )
                         end
                         if modelTransition then
-                            -- SetPlayerModel replaces the ped handle. Preserve the pre-reset model
-                            -- long enough to verify the replacement on the next stable sample;
-                            -- otherwise the new model launders itself into lastModel immediately.
                             state.pendingModelTransition = {
                                 from = previousModel,
                                 to = nextModel,
@@ -16604,17 +13677,6 @@ end)
                     local coords = native('GetEntityCoords', nil, ped)
                     local speed = native('GetEntitySpeed', 0, ped)
 
-                    -- Loading, respawn, character switch and cutscenes all pass through states that
-                    -- several lanes below cannot distinguish from cheat evidence: a framework
-                    -- places the spawning ped with ragdoll disabled, and the weapon inventory reads
-                    -- empty for a sample before the loadout is restored. Both produced real bans on
-                    -- a live server (AntiNoRagdoll on load, AntiWeaponSpawner on a legitimately
-                    -- owned WEAPON_PISTOL). Same remedy the NoClip lane already documents: arm a
-                    -- settle window on every transition and let the affected lanes skip it, instead
-                    -- of weakening their individual predicates.
-                    -- A ped or death change arms the window at once. The native triggers (fade, cutscene,
-                    -- switch) arm it only for a capped time. A hook that holds one of them true used to
-                    -- re-arm the window on every cycle, and every lane that waits for it stayed silent.
                     do
                     local pedOrDeathChanged = previousPed ~= ped or previousDead ~= dead
                     local nativeTrigger = native('IsPlayerSwitchInProgress', false) == true
@@ -16630,15 +13692,6 @@ end)
                     local nativeWithinCap = nativeTrigger
                         and (settleClock - state.settleNativeSince) % 4294967296 <= 60000
                     if pedOrDeathChanged or nativeWithinCap then
-                        -- Which trigger armed the window decides whether it may also attribute a
-                        -- weapon, because the weapon baseline is the only lane where the window
-                        -- grants something permanent rather than just skipping a sample. Death and
-                        -- a screen fade are one native call away from any executor, so a window
-                        -- armed only by those must never admit. A ped replacement is the one
-                        -- trigger that cannot be faked quietly: it runs the generation transition
-                        -- and replicates a new entity the server sees. The flag is sticky for the
-                        -- life of the window - a fade re-arming the same window must not downgrade
-                        -- a character switch that is still in progress.
                         if previousPed ~= ped then
                             state.settleFromPedChange = true
                         elseif state.transitionSettleUntil == 0 then
@@ -16663,17 +13716,6 @@ end)
                     local vehicle = inVehicle and native('GetVehiclePedIsIn', 0, ped, false) or 0
                     local vehicleSpeed = vehicle ~= 0 and native('GetEntitySpeed', 0.0, vehicle) or 0.0
 
-                    -- Second AntiTeleportInVehicle signal, taken from the predecessor's idea but not
-                    -- its mechanism. It watched CTaskEnterVehicle (163) and reported when a player
-                    -- was seated without it; at this worker's 1900-2100ms cadence a normal entry
-                    -- animation frequently finishes between two samples, so that transient would
-                    -- have banned honest players for ordinary driving. Distance is a state rather
-                    -- than a transient and survives any poll rate: a player who did not walk to the
-                    -- car did not walk to the car, whichever sample observes it.
-                    --
-                    -- The timer is read here rather than reusing detectionNow: that local is only
-                    -- declared further down this same function, so referencing it from here
-                    -- resolved to a nil global and made every on-foot sample store a nil timestamp.
                     do
                         local entryNow = native('GetGameTimer', 0)
                         if enabled('AntiTeleportInVehicle') and not hasGrant('movement')
@@ -16682,15 +13724,10 @@ end)
                             and Trusted.type(state.lastOnFootAt) == 'number'
                         then
                             local elapsed = (entryNow - state.lastOnFootAt) % 4294967296
-                            -- Falling and parachuting cover ground far faster than any gait, and
-                            -- the player is still on foot throughout. Same reason the OneSync
-                            -- teleport lane carries a velocity envelope instead of a fixed distance.
                             local airborne = native('GetPedParachuteState', 0, ped) > 0
                                 or native('IsPedFalling', false, ped) == true
                             if elapsed > 0 and elapsed <= 5000 and not airborne then
                                 local walked = #(native('GetEntityCoords', nil, vehicle) - state.lastOnFootCoords)
-                                -- 12 m/s is generous for a sprinting ped; the 30m floor absorbs one
-                                -- missed sample so a single scheduler hiccup cannot create evidence.
                                 local reachable = Trusted.math.max(30.0, elapsed / 1000.0 * 12.0)
                                 if walked > reachable then
                                     confirm(
@@ -16729,17 +13766,6 @@ end)
                         and Trusted.math.abs(coords.x) < Trusted.math.huge
                         and Trusted.math.abs(coords.y) < Trusted.math.huge
                         and Trusted.math.abs(coords.z) < Trusted.math.huge
-                    -- Physical animation states (falling, ragdoll, attachment, parachute, cutscene)
-                    -- are observations, not authorization. Treating any of them as a full baseline
-                    -- reset let an attacker assert one spoofed predicate for one sample, move, and
-                    -- re-arm at the destination. Only the bounded first-spawn grace resets
-                    -- continuity; a server-issued movement grant suppresses the resulting report on
-                    -- the server without turning a client bit into authority. A capped speed/time
-                    -- envelope preserves normal fast movement without allowing a hooked speed
-                    -- native to expand its own exemption arbitrarily. The client report is only a
-                    -- candidate; permanent Teleport enforcement is corroborated from OneSync on
-                    -- the server because cutscenes and client-only framework teleports cannot be
-                    -- distinguished safely from this Lua VM alone.
                     local movementAuthorized = teleportGraceActive
                     local pedSpeedFinite = Trusted.type(speed) == 'number' and speed == speed
                         and Trusted.math.abs(speed) < Trusted.math.huge
@@ -16749,11 +13775,6 @@ end)
                     if inVehicle and vehicleSpeedFinite then
                         movementSpeed = Trusted.math.max(movementSpeed, Trusted.math.abs(vehicleSpeed))
                     end
-                    -- Dead-ped coordinates are not an authorization boundary and must not replace
-                    -- the last trusted live baseline. A full dead sampler tick previously wrote the
-                    -- corpse position and marked continuity invalid, so resurrection at a displaced
-                    -- destination was accepted as a fresh baseline. Skip dead samples completely;
-                    -- the first live sample after resurrection is compared with the pre-death point.
                     if coordinatesFinite and not dead then
                         local currentCoords = { x = coords.x, y = coords.y, z = coords.z }
                         if movementAuthorized then
@@ -16784,17 +13805,6 @@ end)
                                 local observedSpeed = Trusted.math.max(movementSpeed, previousSpeed)
                                 local maximumTrustedSpeed = inVehicle and 120.0 or 30.0
                                 observedSpeed = Trusted.math.min(observedSpeed, maximumTrustedSpeed)
-                                -- The cap must stay above the slowest poll of this worker, or a
-                                -- legitimately fast player is judged against an envelope covering
-                                -- less time than actually elapsed - a 1500ms cap at a ~2000ms poll
-                                -- would have allowed a vehicle only 200m for two seconds of travel
-                                -- that can legitimately cover 240m, banning fast aircraft on sight.
-                                -- The poll is back at ~1000ms, so 3000ms no longer binds in steady
-                                -- state and only limits forgiveness after a scheduler hitch.
-                                -- Deliberately not lowered with the poll: this direction is the
-                                -- lenient one, and every metre taken off it is a false ban on a
-                                -- player whose sample was late. Only ever raise it with the poll,
-                                -- never independently.
                                 local envelopeElapsedMs = Trusted.math.min(elapsedMs, 3000)
                                 local allowedDistance = Trusted.math.max(
                                     50.0,
@@ -16841,10 +13851,6 @@ end)
                             and not native('NetworkIsInSpectatorMode', false)
                         ) or climbing
                         if validSpeedState and not hasGrant('movement') then
-                            -- 9.5 m/s, not 14.0: a GTA sprint tops out near 7 m/s, so the old
-                            -- ceiling left a wide band in which a moderate speed hack simply did
-                            -- not register. The strike series below absorbs the margin the old
-                            -- ceiling was carrying.
                             local maxSpeed, action = 9.5, 'Default'
                             if native('IsEntityInAir', false, ped) then
                                 if native('IsPedFalling', false, ped)
@@ -16877,9 +13883,6 @@ end)
                         resetStrike('speed-hack:Climbing')
                     end
 
-                    -- WaveShield's four independent FreeCam paths are evaluated every three
-                    -- seconds and retain its two samples / nine second confirmation windows. Wails
-                    -- additionally honours the authenticated camera grant before any path can fire.
                     local freecamNow = native('GetGameTimer', 0)
                     if enabled('AntiFreeCam') and (state.freecamNextCheckAt == 0
                         or (freecamNow - state.freecamNextCheckAt) % 4294967296 < 2147483648)
@@ -16918,11 +13921,6 @@ end)
                             resetStrike('freecam-occluded')
                             resetStrike('freecam-distance-fov')
                         end
-                        -- Owner decision 2026-10-09 (Rule 2 confirmed): a camera the installer attributed to a
-                        -- running integrated resource is that resource's own camera (death-screen freecam,
-                        -- shops), same as in the movement-key/look-away signatures; the rendering-camera flag
-                        -- below no longer needs a FreeCamWhitelist entry for it. Only this flag: the other
-                        -- branches are unchanged. Unattributed (injected) cameras stay judged.
                         local installerCamera = not whitelistedCamera and renderingCam ~= -1
                             and Trusted.IsInstalledRenderingCamera(renderingCam)
                         if installerCamera then resetStrike('freecam-rendering-camera') end
@@ -16937,19 +13935,6 @@ end)
                             and onScreen and occluded
                         then
                             report('AntiFreeCam', 'FreeCam Phaze screen/occlusion contradiction')
-                        -- A rendering camera on its own is not freecam evidence. Death cams,
-                        -- clothing and vehicle shops, housing previews and menu cameras all
-                        -- render script cams for far longer than the 3000ms check interval,
-                        -- and the camera grant that was meant to excuse them cannot fire for
-                        -- any of them: grants only come from a server-side ObserveInstalledAction
-                        -- and every one of those cameras is created client-side. That made this
-                        -- branch a deterministic ban on ESX death cams rather than an occasional
-                        -- one. Require the camera to be somewhere the ped is not; distanceFromCam
-                        -- falls back to 0.0 when the camera coordinate cannot be read, so a
-                        -- failed read counts as legitimate rather than as evidence.
-                        -- Join window (owner-authorised 2026-10-08 after Rule 2 confirmation): camera scripts from the
-                        -- join flow stay active for a while after admission. For 30s after admission, and before it,
-                        -- this one flag is not evaluated. Every other freecam branch stays live.
                         elseif common and renderingCam ~= -1
                             and not installerCamera
                             and not distanceIsLegit
@@ -17034,38 +14019,13 @@ end)
                     end
 
                     local detectionNow = native('GetGameTimer', 0)
-                    -- Phase stagger (2026-10-10): the 10s checks here (invisible, night vision, AFK, pickup (now sliced, see below)
-                    -- and weaponDamage below) all armed on the same first pass and then stayed on the same
-                    -- cycle forever, so every tenth second one cycle carried all of them (~5.8ms in a profiler
-                    -- recording against ~1.7ms for an ordinary one). The first run is unchanged; only the due
-                    -- time after it is pushed back once (night vision 2s, invisible 4s, AFK 6s, weaponDamage 1s, so it leaves the cycles the 2s catalog pass runs on; invisible stays below its 15s confirm window), which keeps each
-                    -- check at its 10s period and just moves its phase. Re-arming after a reset to 0 staggers again.
                     if enabled('Invisible') and (state.invisibleNextCheckAt == 0
                         or (detectionNow - state.invisibleNextCheckAt) % 4294967296 < 2147483648)
                     then
                         state.invisibleNextCheckAt = (detectionNow + (state.invisibleNextCheckAt == 0 and 14000 or 10000)) % 4294967296
-                        -- WaveShield's primary check is script visibility. Keep Wails' alpha and
-                        -- engine-visibility observations as additional evidence, but preserve the
-                        -- original two strikes / fifteen seconds confirmation window.
                         local invisible = not native('IsEntityVisibleToScript', true, ped)
                             or not native('IsEntityVisible', true, ped)
                             or native('GetEntityAlpha', 255, ped) < 180
-                        -- A character creator holds the ped invisible for minutes, and the only
-                        -- escape this lane had was the `appearance` action grant, which lasts
-                        -- 3000ms. So the creator survived the first sample and was banned by the
-                        -- second one ten seconds later - reported from a live server.
-                        --
-                        -- Same skip AntiFreeCam already uses, for the same reason and with the same
-                        -- residual: NUI focus is client-side and a cheat can set it. It is
-                        -- self-limiting though - holding focus routes input to the NUI, so the
-                        -- player cannot move or look around. Invisible AND unable to play is not a
-                        -- state worth buying.
-                        --
-                        -- The strike reset is load-bearing, not tidiness: without it a strike set
-                        -- before the menu opened survives it, and the first sample after closing
-                        -- the creator is the second strike - the ban simply moves to the moment the
-                        -- player leaves the menu.
-                        -- Wails' own short input-probe focus (AntiInternalCheat) is not a menu.
                         local menuFocused = native('IsNuiFocused', true) == true
                             and not trustedSessionState.nuiFocusOwned
                         if menuFocused or transitionSettling then
@@ -17087,22 +14047,12 @@ end)
                         or (detectionNow - state.protectionNextCheckAt) % 4294967296 < 2147483648)
                     then
                         state.protectionNextCheckAt = (detectionNow + 1500) % 4294967296
-                        -- A character creator keeps the ped invincible for minutes, and the only other
-                        -- escape here is the `protection` grant, which lasts 3000ms: the creator was banned
-                        -- on the second sample ~3s in (live report, 2026-10-03). Same skip as Invisible
-                        -- above, with the same residual: NUI focus is client-side and a cheat can set it,
-                        -- but holding focus routes input to the NUI, so the player cannot play. The strike
-                        -- reset is load-bearing, or the ban only moves to the moment the menu closes.
                         local invincibleMenuFocused = native('IsNuiFocused', true) == true
                             and not trustedSessionState.nuiFocusOwned
                         local invincibleStateValid = not hasGrant('protection') and not dead
                             and not native('IsEntityPositionFrozen', false, ped)
                             and not native('IsPlayerCamControlDisabled', false, playerId)
                             and not native('IsPedRunningRagdollTask', false, ped)
-                        -- A managed script that set the invincibility itself (creator, multicharacter,
-                        -- spawn protection) holds it for as long as it likes; the 3000ms grant does not
-                        -- cover that (live false ban 2026-10-04, ~14s after the creator closed).
-                        -- ObserveInstalledAction records it only for provenance-checked calls.
                         local heldInvincible, heldUndamageable = false, false
                         for _, holder in Trusted.pairs(trustedSessionState.installedProtectionHolders) do
                             if holder.ped == nil or holder.ped == ped then
@@ -17166,10 +14116,6 @@ end)
                         state.lastHealth = native('GetEntityHealth', 0, ped)
                     end
 
-                    -- Armour has no delta lane of its own: AntiOverrideHealthStats only judges the
-                    -- absolute ceiling (armour > 100) and AntiInfiniteRefill only tracks health, so
-                    -- a cheat that repeatedly refills 0 -> 100 stayed inside both. Mirrors the
-                    -- health lane exactly, including its protection grant.
                     if enabled('AntiInfiniteRefill') and not hasGrant('protection') and not dead then
                         local armourValue = native('GetPedArmour', 0, ped)
                         if Trusted.type(armourValue) == 'number'
@@ -17191,10 +14137,6 @@ end)
                         state.lastArmourValue = native('GetPedArmour', 0, ped)
                     end
 
-                    -- Reserve ammo rising without an instrumented giver. A reload moves rounds from
-                    -- the reserve into the clip and leaves the total flat, so only an actual grant
-                    -- of ammo reaches this branch. Ammunation, pickups and job scripts run through
-                    -- the installed AddAmmoToPed/SetPedAmmo natives and hold the weapon grant.
                     if enabled('AntiAmmoGive') and not hasGrant('weapon') and not dead then
                         local currentWeapon = native('GetSelectedPedWeapon', 0, ped)
                         local ammoTotal = native('GetAmmoInPedWeapon', -1, ped, currentWeapon)
@@ -17220,17 +14162,9 @@ end)
                         state.lastAmmoTotal = nil
                     end
 
-                    -- Mitigation, never a ban. Which client started an animation is not observable
-                    -- from Lua, so the player carrying a blacklisted clip is as likely to be the
-                    -- victim of a forced animation as its author. Clearing the task on our own ped
-                    -- ends the grief without attributing it to anybody.
                     if enabled('ForcedAnimationBlock') and not dead then
                         local blacklist = trustedSessionState.legacyDetectionPolicy.BlackListedAnimations
                         if Trusted.type(blacklist) == 'table' then
-                            -- Hoisted once per tick instead of resolved through native() on every
-                            -- blacklist entry: the repeated cost was the protectedDynamicFunctions
-                            -- lookup, not the varying dictionary/clip args, same shape already fixed
-                            -- for hexToBytes/policyHashContains.
                             local isPlayingAnim = privatePinnedNative('IsEntityPlayingAnim')
                             if isPlayingAnim then
                                 for index = 1, #blacklist do
@@ -17261,26 +14195,15 @@ end)
                     then
                         state.combatProofNextCheckAt = (detectionNow + 1500) % 4294967296
                     if not hasGrant('protection') and not dead then
-                        -- GetEntityProofs returns its own success value before the eight proof
-                        -- outputs. pcall adds another value in front of that. Keep both layers
-                        -- explicit so the native success flag, fireProof or collisionProof can
-                        -- never be mistaken for a combat proof again. WaveShield intentionally
-                        -- treats only bullet/melee immunity as AntiNoCombatDamages.
                         local callOk, nativeOk, bulletProof, _, _, _, meleeProof =
                             Trusted.pcall(privatePinnedNative('GetEntityProofs'), ped)
                         local proofReadOk = callOk and (nativeOk == true or nativeOk == 1)
                         local proofed = proofReadOk and (bulletProof == true or bulletProof == 1
                             or meleeProof == true or meleeProof == 1)
                         if proofed then
-                            -- This follows WaveShield's semantic threshold (a real bullet/melee
-                            -- proof is enough), while retaining the corrected pcall/native return
-                            -- layout above so ordinary successful reads can never look like proof.
                             report('AntiNoCombatDamages', 'Bullet or melee combat proof is enabled')
                         end
                     else
-                        -- A protection grant is the Wails equivalent of WaveShield's explicit
-                        -- proofsEnabled integration signal; never infer a combat-proof finding
-                        -- while that server-authorized grace is active.
                     end
                     elseif not enabled('AntiNoCombatDamages') then
                         state.combatProofNextCheckAt = 0
@@ -17290,9 +14213,6 @@ end)
                         or (detectionNow - state.ragdollNextCheckAt) % 4294967296 < 2147483648)
                     then
                         state.ragdollNextCheckAt = (detectionNow + 5000) % 4294967296
-                    -- transitionSettling is load-bearing here, not defensive padding: a
-                    -- framework places the spawning ped with ragdoll disabled, and this lane
-                    -- banned real players on load for exactly that.
                     if not hasGrant('appearance') and not dead and not inVehicle
                         and not transitionSettling
                         and native('IsPlayerFreeForAmbientTask', false, playerId)
@@ -17319,11 +14239,6 @@ end)
                     else
                         state.spectate = 0
                     end
-                    -- A consecutive-sample counter, so it is coupled to this worker's poll and
-                    -- must move with it: two samples meant roughly four seconds of held spectator
-                    -- mode at the old ~2000ms poll, and leaving the threshold alone across the
-                    -- halving would have silently cut the required persistence in half. Four
-                    -- samples at ~1000ms restores the original four seconds.
                     if state.spectate >= 4 then report('AntiSpectate', 'Network spectator mode stayed active') end
 
                     if enabled('AntiSuperJump') and not hasGrant('movement')
@@ -17341,10 +14256,6 @@ end)
                     else
                         state.stamina = 0
                     end
-                    -- Also a consecutive-sample counter. Unlike spectate above, eight samples at
-                    -- the current ~1000ms poll is exactly the eight seconds the reason string
-                    -- claims; at the previous ~2000ms poll it was sixteen. Left at eight on
-                    -- purpose - the halving made the message true rather than breaking it.
                     if state.stamina >= 8 then report('AntiInfiniteStamina', 'Sprint stamina remained full for eight seconds') end
 
                     if enabled('AntiNightVisions') and (state.nightVisionNextCheckAt == 0
@@ -17376,8 +14287,6 @@ end)
                                 and pendingTransition.ped == ped and pendingTransition.to == model
                                 and not dead and native('HasModelLoaded', false, model)
                             if transitionAge < 500 then
-                                -- Require a second stable sample instead of enforcing in the same
-                                -- scheduler pass that first observed the replacement.
                             elseif transitionStillValid then
                                 if report('AntiPedModelChange', Trusted.string.format(
                                     'Player ped generation changed model from %s to %s without an appearance grant',
@@ -17447,12 +14356,6 @@ end)
                                 )
                             end
                         end
-                        -- Every pickup hash is switched off again about every 10s, as before, but spread over
-                        -- the cycles instead of ~300 guarded native calls in one (each one walks the
-                        -- native-exec source/stack gate: the bulk of the ~5.8ms that landed on one cycle
-                        -- every tenth second in a profiler recording). The first pass after arming or a
-                        -- reset (pickupNextCheckAt == 0) still does all of them at once; after that each
-                        -- cycle does the share the elapsed time calls for and the cursor walks round the list.
                         local pickupTotal = #state.pickupHashes
                         local pickupCount = pickupTotal
                         if pickupTotal > 0 and state.pickupNextCheckAt ~= 0 then
@@ -17464,19 +14367,12 @@ end)
                             state.pickupCursor = 0
                             state.pickupNextCheckAt = detectionNow
                         elseif pickupCount > 0 then
-                            -- Advance by exactly the time these hashes stand for, so the period stays 10s.
                             state.pickupNextCheckAt = (state.pickupNextCheckAt
                                 + Trusted.math.floor(pickupCount * 10000 / pickupTotal)) % 4294967296
                         end
                         local pickupCursor = state.pickupCursor or 0
                         for step = 0, pickupCount - 1 do
                             local index = (pickupCursor + step) % pickupTotal + 1
-                            -- This side-effect native is protected by native-exec's source/stack gate.
-                            -- Do not route it through native(): that helper invokes through pcall, so
-                            -- the gate sees pcall's source-less C frame as the direct caller and
-                            -- latches exec-direct-source on a clean client. The lexical projection
-                            -- still resolves the same private guarded wrapper, while this direct call
-                            -- preserves the real client.lua callsite for validation.
                             togglePickupForPlayer(playerId, state.pickupHashes[index], false)
                         end
                         if pickupTotal > 0 then state.pickupCursor = (pickupCursor + pickupCount) % pickupTotal end
@@ -17519,18 +14415,6 @@ end)
                             reportedAt = {}
                             state.weaponReportedAt = reportedAt
                         end
-                        -- Closing the latch on the first settled sample was still too early. That
-                        -- sample runs while the framework is very often not finished handing over
-                        -- the loadout: the settle window is armed by transients (screen fade, player
-                        -- switch) sampled at this worker's ~1s cadence, so a fade that opens and
-                        -- closes between two samples arms nothing at all, and a restore that lands
-                        -- more than 8s after the last observed transient lands on a closed latch.
-                        -- Both produced exactly the WEAPON_PISTOL join ban this lane keeps getting
-                        -- reported for.
-                        --
-                        -- The server already knows the one moment that is not a guess: the player
-                        -- left the bootstrap solo bucket. Wait for that plus a grace, and cap the
-                        -- wait so a client that never reports it cannot hold the latch open forever.
                         if state.weaponBaselineDeadlineAt == 0 then
                             state.weaponBaselineDeadlineAt =
                                 (detectionNow + weaponBaselineLimits.deadlineMs) % 4294967296
@@ -17545,35 +14429,12 @@ end)
                             baselineGateOpen = admittedFor < 2147483648
                                 and admittedFor >= weaponBaselineLimits.admitGraceMs
                         end
-                        -- A dead ped owns nothing, so its inventory is never a usable baseline.
-                        -- Capturing it produced the other half of the join ban: a Wails restart
-                        -- while the player happened to be dead latched an empty set, and the real
-                        -- loadout returning on respawn was then "unattributed".
                         if dead then baselineGateOpen = false end
                         local observedWeapons = {}
-                        -- Both natives were resolved through a table lookup on every iteration of a
-                        -- catalog that is well over a hundred entries, and native() adds its own
-                        -- pcall on top. Resolve once for the pass instead. GetAmmoInClip is also
-                        -- only consulted when HasPedGotWeapon already said no - the `or` below
-                        -- always had that shape, the call was simply hoisted above it - so an owned
-                        -- weapon no longer pays for both. Neither change alters which weapons are
-                        -- reported as owned.
                         local hasPedGotWeaponFn = privatePinnedNative('HasPedGotWeapon')
                         local getAmmoInClipFn = privatePinnedNative('GetAmmoInClip')
-                        -- The blacklist branch below breaks out of the catalog walk (the unattributed
-                        -- branch no longer does: it reports and leaves the weapon in place), so
-                        -- observedWeapons is only a complete picture when the walk ran to the end.
-                        -- Eviction reads it as "everything not in here is not owned", which is the
-                        -- same mistake the ledger cross-check documents: acting on a partial set
-                        -- removes live entries. It bit hardest where the break is not followed by a
-                        -- kick - a report that is refused (bypass group, rate bucket, a ban already
-                        -- in progress) still breaks, so a bypassed player carrying a blacklisted
-                        -- weapon lost the rest of their baseline on every single scan.
                         local scanInterrupted = false
-                        -- The catalog and pcall are read once for the walk, the hash once per entry.
                         local walkCatalog, walkPcall = state.weaponCatalog, Trusted.pcall
-                        -- Reads made in slices before this cycle (see weaponPrefetchSlice) are used only
-                        -- for the same ped and the same catalog table; anything else reads live.
                         local prefetchedOwned = weaponPrefetch ~= nil and weaponPrefetch.ped == ped
                             and weaponPrefetch.catalog == walkCatalog and weaponPrefetch.owned or nil
                         for index = 1, #walkCatalog do
@@ -17596,18 +14457,6 @@ end)
                                 end
                                 if ownsWeapon then
                                     observedWeapons[candidate.normalized] = true
-                                    -- Nothing can be adjudicated while a transition settles, and
-                                    -- until now nothing was prevented either: a weapon spawned
-                                    -- inside the window was freely usable for eight seconds and
-                                    -- only then judged. Take its ammo for the duration instead.
-                                    -- The case this is for is the death-armed window, the one an
-                                    -- executor arms for free - what it spawns there cannot be
-                                    -- fired before the window ends and the lane reports it.
-                                    --
-                                    -- The spared set is exactly the judging branch's: local
-                                    -- baseline or installed attribution, nothing else. If those
-                                    -- two ever diverge, this disarms weapons the lane would have
-                                    -- accepted.
                                     if transitionSettling and enabled('AntiWeaponSpawner')
                                         and disarmedAmmo[candidate.normalized] == nil
                                     then
@@ -17628,9 +14477,6 @@ end)
                                             end
                                         end
                                     end
-                                    -- Blacklist policy is authoritative even on the first inventory
-                                    -- pass. The previous nesting silently promoted a blacklisted
-                                    -- weapon into the trusted baseline whenever it existed at join.
                                     local blacklistedWeapon = policyHashName(
                                         'BlackListedWeapons',
                                         candidate.hash
@@ -17643,18 +14489,6 @@ end)
                                     elseif not inventoryBaselineReady
                                         or (transitionSettling and state.settleFromPedChange == true)
                                     then
-                                        -- A weapon that first appears inside the window has to be
-                                        -- attributed, not merely spared. Sparing only the report
-                                        -- left the spawn loadout out of the baseline entirely, so
-                                        -- the first scan after the window reported it as
-                                        -- unattributed - the WEAPON_PISTOL join ban this window was
-                                        -- added to prevent, moved eight seconds later.
-                                        --
-                                        -- The join needs no trigger check: the latch is still open
-                                        -- there, and it stays open until the world has settled (see
-                                        -- the deferred mark below). Only a window that reopens
-                                        -- admission on an already-closed latch has to prove it was
-                                        -- a ped replacement.
                                         local _, allowedStateIntact = allowedWeaponsAuthority(
                                             'allow', state, candidate.normalized, allowedWeaponsMutation
                                         )
@@ -17672,15 +14506,6 @@ end)
                                         if not attributed
                                             and Trusted.IsInstalledWeaponAllowed(candidate.normalized)
                                         then
-                                            -- An attribution proves the ownership period it was
-                                            -- issued in, but it evaporates for reasons that say
-                                            -- nothing about the weapon: IsInstalledWeaponAllowed
-                                            -- drops owners whose resource is no longer started, and
-                                            -- that resource calling RemoveAllPedWeapons clears its
-                                            -- whole set. Restarting an inventory script therefore
-                                            -- turned every weapon it had handed out into a ban.
-                                            -- Pin it into the local baseline, where the miss-streak
-                                            -- eviction below is what expires it instead.
                                             local _, pinIntact = allowedWeaponsAuthority(
                                                 'allow', state, candidate.normalized, allowedWeaponsMutation
                                             )
@@ -17696,22 +14521,12 @@ end)
                                             .. Trusted.tostring(candidate.normalized)
                                         if attributed then
                                             if suspect ~= nil then
-                                                -- Suspicion resolved, and in practice this is the
-                                                -- common exit: the attribution round trip
-                                                -- (client observation -> server -> push back) lands
-                                                -- between the two scans. Give the ammo back.
                                                 setWeaponAmmo(ped, suspect.hash, suspect.ammo)
                                                 suspectAmmo[candidate.normalized] = nil
                                                 reportedAt[candidate.normalized] = nil
                                                 resetStrike(strikeKey)
                                             end
                                         else
-                                            -- One sample was never enough here, and removing the
-                                            -- weapon on that sample is why: the evidence deleted
-                                            -- itself, so a second look was impossible and the lane
-                                            -- had no choice but to ban immediately. Take the ammo
-                                            -- instead. The weapon stays observable and unusable,
-                                            -- and the scan after this one decides.
                                             if suspect == nil then
                                                 local ammo = native(
                                                     'GetAmmoInPedWeapon', -1, ped, candidate.hash
@@ -17723,13 +14538,6 @@ end)
                                                 }
                                                 setWeaponAmmo(ped, candidate.hash, 0)
                                             end
-                                            -- The report is a candidate that the server judges (see
-                                            -- weaponBaselineLimits.reportRepeatMs). The weapon stays
-                                            -- where it is, disarmed. Removing it here used to be the
-                                            -- last step before a ban this client executed on its own;
-                                            -- with the server now able to resolve the suspicion, the
-                                            -- same removal would strip an honest player's weapon before
-                                            -- that verdict has even arrived.
                                             local lastReportedAt = reportedAt[candidate.normalized]
                                             local awaitingVerdict = lastReportedAt ~= nil
                                                 and (detectionNow - lastReportedAt) % 4294967296
@@ -17748,36 +14556,13 @@ end)
                                 end
                             end
                         end
-                        -- A baseline/grant covers one continuous ownership period. Removing and
-                        -- later reacquiring the weapon requires fresh attribution.
-                        --
-                        -- Collected first, then cleared in one batch. This called the authority once
-                        -- per unowned catalog entry - well over a hundred times per scan, each
-                        -- repeating the same capability, coroutine-context, container-type and
-                        -- mirror-identity checks before it reached the key. The batch pays that half
-                        -- once and still verifies every key individually, so no cell is checked less
-                        -- often than before and a single tampered one still reports.
-                        --
-                        -- One walk also clears the miss streak of every observed weapon (see below).
-                        -- The two only touch disjoint state - suspicion/report/strike entries of
-                        -- unowned weapons here, miss streaks of owned ones there - so running them
-                        -- in one pass changes nothing but the second walk over the catalog.
                         local missStreak = state.weaponMissStreak
                         if Trusted.type(missStreak) ~= 'table' then
                             missStreak = {}
                             state.weaponMissStreak = missStreak
                         end
-                        -- Nothing in the walk adds to either table, so an empty one stays empty.
                         local suspectIdle = Trusted.next(suspectAmmo) == nil
                         local reportedIdle = Trusted.next(reportedAt) == nil
-                        -- The walk itself is Trusted.weaponCatalogPartition (pure table work, outside the VM).
-                        -- A suspicion is about a weapon that is present. Once it is gone the suspicion has to
-                        -- go with it, strike included, and this is load-bearing rather than tidiness: a
-                        -- retained strike means the weapon coming back legitimately would be adjudicated on
-                        -- its FIRST sighting - reinstating exactly the single-sample ban the confirmation
-                        -- above exists to remove, and doing it on the drop-and-restore path that already
-                        -- produced false bans. The helper only drops the suspect ammo; the strike reset, which
-                        -- is state the verdict reads, stays here for every weapon whose suspect ammo it dropped.
                         local unownedWeapons, droppedSuspects = Trusted.weaponCatalogPartition(
                             state.weaponCatalog, observedWeapons, missStreak, scanInterrupted,
                             suspectAmmo, reportedAt, suspectIdle, reportedIdle
@@ -17785,29 +14570,8 @@ end)
                         for index = 1, #droppedSuspects do
                             resetStrike('weapon-unattributed:' .. Trusted.tostring(droppedSuspects[index]))
                         end
-                        -- Eviction, not detection, is what produced the AntiWeaponSpawner false
-                        -- ban. A weapon that is legitimately owned but momentarily unobserved (the
-                        -- ped is being replaced, the player is dead, the loadout is mid-restore)
-                        -- lost its baseline entry here, and the next scan saw the restored weapon
-                        -- as newly appeared with no installer attribution to fall back on - the
-                        -- attribution only exists if some instrumented resource called
-                        -- GiveWeaponToPed on the client, which is not how a server-side or
-                        -- pre-existing loadout arrives.
-                        --
-                        -- Two guards, both only on the removal path. Adding a weapon still enters
-                        -- adjudication immediately, so this opens no window in which a spawned
-                        -- weapon goes unnoticed: a cheater who drops and re-takes a weapon buys a
-                        -- few extra scans of grace, which is worth trading for a class of ban on
-                        -- honest players.
-                        --
-                        -- Two misses (~3s) was still inside the normal transient: weapon-asset
-                        -- streaming, a holster or safe-zone script, and above all a downed-but-not-
-                        -- dead revive state, which strips weapons while IsPedDeadOrDying stays
-                        -- false so the `not dead` guard below never engages.
                         local evictableWeapons = {}
                         if not transitionSettling and not dead then
-                            -- A genuine removal stays absent, so it still loses attribution a few scans
-                            -- later. A short run of missed observations does not.
                             evictableWeapons = Trusted.weaponMissEvictions(
                                 unownedWeapons, missStreak, weaponBaselineLimits.evictionMisses
                             )
@@ -17820,26 +14584,7 @@ end)
                                 reportTamper('wails-private-state-leak', 'allowed-weapon-remove')
                             end
                         end
-                        -- Closing the latch mid-transition is what made the join ban possible: the
-                        -- first scan runs behind the loading screen with an empty inventory, so the
-                        -- baseline it captured was empty and everything the framework handed over a
-                        -- moment later was already too late. A settled world is now the first of
-                        -- two conditions; baselineGateOpen above is the second, because "settled"
-                        -- is inferred from client-visible transients and says nothing about whether
-                        -- the framework has finished handing over the loadout.
-                        --
-                        -- Residual, unchanged in kind: an executor that keeps re-arming the window
-                        -- (a screen fade costs one native call) keeps the latch open and therefore
-                        -- keeps admitting. It could equally re-arm the window every eight seconds
-                        -- under the old rule, so waiting on the server's admission confirmation
-                        -- widens the first window without adding a way to hold it open forever -
-                        -- that is what weaponBaselineLimits.deadlineMs caps.
                         if not transitionSettling then
-                            -- Give back what the settle window took. Unconditional on purpose, and
-                            -- deliberately separate from suspectAmmo: this container is emptied on
-                            -- a timer (the window ended), the suspicion container is emptied on an
-                            -- outcome (attributed, gone, or adjudicated). Sharing one container
-                            -- would make the settle timer silently re-arm a suspect weapon.
                             for _, entry in Trusted.pairs(disarmedAmmo) do
                                 if Trusted.type(entry) == 'table' then
                                     setWeaponAmmo(ped, entry.hash, entry.ammo)
@@ -17847,11 +14592,6 @@ end)
                             end
                             disarmedAmmo = {}
                             state.disarmedWeaponAmmo = disarmedAmmo
-                            -- An interrupted walk never reached the rest of the catalog, so latching
-                            -- here would freeze a baseline containing only the entries before the
-                            -- break and every weapon after it would read as newly appeared on the
-                            -- next complete scan. The latch is one-shot, so this has to be right the
-                            -- first time; waiting for a complete walk costs at most one scan.
                             if baselineGateOpen and not scanInterrupted then
                                 local baselineMarked, baselineMarkIntact =
                                     weaponInventoryBaselineLatch('mark', state)
@@ -17925,8 +14665,6 @@ end)
                             and selectedWeapon >= -2147483648 and selectedWeapon <= 4294967295
                             and selectedWeapon == Trusted.math.floor(selectedWeapon) and selectedWeapon ~= 0
                         then
-                            -- One inconsistent equip sample is not proof; keep the context private
-                            -- and require the same state on the next regular worker tick.
                             nextWeaponOwnershipContext = Trusted.tostring(ped) .. ':'
                                 .. Trusted.tostring(normalizedWeaponHash(currentWeapon)) .. ':'
                                 .. Trusted.tostring(normalizedWeaponHash(selectedWeapon)) .. ':'
@@ -17998,11 +14736,7 @@ end)
                     then
                         state.weaponDamageNextCheckAt = (detectionNow + (state.weaponDamageNextCheckAt == 0 and 11000 or 10000)) % 4294967296
                         if enabled('AntiWeaponComponentModifier') then
-                            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:weaponComponents') end -- DEBUG-PROFILERSCOPE
-                            -- 64 component names, each hashed from a constant string on every pass
-                            -- and each resolving GetWeaponComponentHudStats through a fresh table
-                            -- lookup. Cached the same way the pickup hashes above already are; the
-                            -- damage gate is read once instead of once per component.
+                            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:weaponComponents') end
                             if Trusted.type(state.weaponComponentHashes) ~= 'table' then
                                 state.weaponComponentHashes = {}
                                 for componentIndex = 1, #suite.weaponComponentNames do
@@ -18050,7 +14784,7 @@ end)
                                     end
                                 end
                             end
-                            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (legacy:weaponComponents)
+                            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                         end
 
                         if enabled('AntiWeaponDamagesModifier') and holding
@@ -18157,7 +14891,6 @@ end)
                         native('RequestModel', nil, 1885233650)
                     end
 
-                    -- AntiExecutorApi in Wails' own runtime, every 5s, once per name per session.
                     if enabled('AntiExecutorApi') then
                         local now = native('GetGameTimer', nil)
                         if Trusted.type(now) == 'number' and now == now and Trusted.math.abs(now) < Trusted.math.huge
@@ -18177,12 +14910,6 @@ end)
                         end
                     end
 
-                    -- AntiNativeHookSpoof. Executor hooks below Lua lie to every runtime alike, so
-                    -- runtime parity cannot see them; the game's own invariants can. hexmenu hooks
-                    -- both at load, before any option is used: GetEntitySpeed reads 0.0 for every
-                    -- entity, HasPedGotWeapon false for the own ped. GetEntitySpeed is the length
-                    -- of GetEntityVelocity, and every ped always holds WEAPON_UNARMED. A failed read
-                    -- resets the streak, so only three contradicting samples in a row report.
                     if enabled('AntiNativeHookSpoof') and not dead then
                         local speed = native('GetEntitySpeed', nil, ped)
                         local velocity = native('GetEntityVelocity', nil, ped)
@@ -18213,10 +14940,6 @@ end)
                         resetStrike('unarmed-hook')
                     end
 
-                    -- AntiEventBlock. Menus switch gameEventTriggered off (MachoBlockEvent) before a
-                    -- silent kill so damage-driven client checks never see it. Wails sends itself a
-                    -- local probe every 10-20s and judges it one cycle later: a probe its own
-                    -- handler never received is a blocked dispatcher. Three in a row report.
                     if enabled('AntiEventBlock') then
                         local now = native('GetGameTimer', nil)
                         if Trusted.type(now) == 'number' and now == now and Trusted.math.abs(now) < Trusted.math.huge then
@@ -18327,18 +15050,6 @@ end)
                             local boostActive = native('IsVehicleRocketBoostActive', nil, vehicle)
                             local model = native('GetEntityModel', 0, vehicle)
 
-                            -- Vehicle stat-modifier probe (WaveShield-derived, owner-confirmed
-                            -- 2026-09-22). Unlike the speed/acceleration check below, this reads
-                            -- the vehicle's configured stat multipliers directly, so it catches a
-                            -- modification the instant it is set instead of waiting for it to
-                            -- show up in observed physics. Deliberately independent of the
-                            -- boost/pitch preconditions below - a raw native read needs none of
-                            -- that noise filtering. Thresholds and the three per-model overrides
-                            -- (bikes/muscle cars with a higher vanilla top-speed modifier) are
-                            -- WaveShield's own calibrated values, kept as-is rather than
-                            -- re-derived from guesswork. confirm() checks enabled(name) and the
-                            -- 'vehicle' grant on every call, same as every sibling vehicle check
-                            -- in this cycle - the build flag below is the only extra gate.
                             if Trusted.VEHICLE_MODIFIER_PROBE_ENABLED
                                 and native('GetPedInVehicleSeat', 0, vehicle, -1) == ped
                             then
@@ -18468,9 +15179,6 @@ end)
                                 ), 'movement'
                             )
                         end
-                        -- New vehicle detections share this sampler instead of each spawning their
-                        -- own thread: the obfuscated client is thread-cost sensitive, and vehicle,
-                        -- vehicleCoords and previousVehicle are already resolved here.
                         if vehicle == previousVehicle then
                             do
                                 local driver = native('GetPedInVehicleSeat', 0, vehicle, -1) == ped
@@ -18490,11 +15198,6 @@ end)
                                     )
                                 end
 
-                                -- Passive only. The predecessor probe wrote SetVehicleEngineHealth
-                                -- twice a second to see whether the write stuck; that races every
-                                -- legitimate damage script, replicates to other players, and never
-                                -- restores the true value. Read the damage flag instead, and let the
-                                -- server confirm it over OneSync before this can ever ban.
                                 if enabled('AntiVehicleGodmode') and driver
                                     and not hasGrant('vehicle') and not hasGrant('protection')
                                     and native('GetEntityCanBeDamaged', true, vehicle) == false
@@ -18505,11 +15208,6 @@ end)
                                     )
                                 end
 
-                                -- Vehicle-side sibling of the ped NoClip family: none of the 15+
-                                -- ped checks fire while the ped sits still inside a vehicle whose
-                                -- own collision was disabled to drive it through geometry. Rides
-                                -- under the same NoClip switch, same 'vehicle' grant as the other
-                                -- occupied-vehicle checks above.
                                 if enabled('NoClip') and driver and not hasGrant('vehicle')
                                     and native('GetEntityCollisionDisabled', false, vehicle) == true
                                     and vehicleCoords and state.lastVehicleCoords
@@ -18524,19 +15222,6 @@ end)
                                     )
                                 end
 
-                                -- Vehicle mirror of the ped 'height-freeze' signature (client.lua's
-                                -- legacyNc worker): the vehicle-noclip check above only catches a
-                                -- native that disagrees with displacement. A native hooked/stubbed to
-                                -- just keep returning its last (or a fixed 0.00) value defeats that
-                                -- comparison outright without needing to also fake this one. Same
-                                -- idea as the ped check, applied to the vehicle entity: the native
-                                -- stops moving while the vehicle's actual world Z keeps moving away
-                                -- from where it last changed.
-                                -- Airborne only: a vehicle on its wheels holds a constant
-                                -- height-above-ground by definition, so on any slope (LA river
-                                -- channel ramps) its Z moves while the reading stays put - the exact
-                                -- signature, from a clean driver. OneSync sees the same real slope,
-                                -- so the server corroboration cannot filter it out either.
                                 if enabled('NoClip') and driver and not hasGrant('vehicle') and vehicleCoords
                                     and native('IsEntityInAir', false, vehicle) == true
                                     and native('IsVehicleOnAllWheels', true, vehicle) == false
@@ -18565,8 +15250,6 @@ end)
 
                                 if enabled('AntiVehicleFuel') and driver and not hasGrant('vehicle') then
                                     local fuel = native('GetVehicleFuelLevel', -1.0, vehicle)
-                                    -- Servers running a statebag fuel script never write this native
-                                    -- at all, in which case it reads 0 and the branch is inert.
                                     if Trusted.type(fuel) == 'number' and fuel > 150.0 then
                                         confirm(
                                             'AntiVehicleFuel', 'vehicle-fuel', 2, 8000,
@@ -18578,11 +15261,6 @@ end)
 
                                 if enabled('AntiVehicleParachute') and driver and not hasGrant('vehicle')
                                     and native('IsVehicleParachuteActive', false, vehicle) == true
-                                    -- The Ruiner 2000 ships with a deployable parachute, so an
-                                    -- active one is not evidence there. This exemption is stock
-                                    -- knowledge and deliberately narrow: a server running addon
-                                    -- vehicles that carry the parachute flag has to extend it, or
-                                    -- their drivers collect strikes for using the car as intended.
                                     and native('GetEntityModel', 0, vehicle) ~= native('GetHashKey', 0, 'ruiner2')
                                 then
                                     confirm(
@@ -18593,9 +15271,6 @@ end)
 
                                 if enabled('AntiBulletproofTires') and driver and not hasGrant('vehicle') then
                                     local class = native('GetVehicleClass', -1, vehicle)
-                                    -- Classes whose wheels legitimately do not burst, or have none.
-                                    -- The predecessor returned out of its while loop for these,
-                                    -- which terminated the whole detection thread for the session.
                                     if class ~= 10 and class ~= 11 and class ~= 13 and class ~= 14
                                         and class ~= 15 and class ~= 16 and class ~= 19 and class ~= 21
                                         and native('GetVehicleTyresCanBurst', true, vehicle) == false
@@ -18609,11 +15284,6 @@ end)
                                     end
                                 end
 
-                                -- Driver and network owner only. A colour change replicates to
-                                -- every occupant, so a passenger counted the driver's cycle and
-                                -- was kicked for it. Ownership covers the inverse: a cheater who
-                                -- takes control of someone's car to cycle its colour owns it at
-                                -- that moment, so the driver no longer does and is not judged.
                                 local rainbowJudged = enabled('AntiRainbowVehicle') and driver
                                     and native('NetworkGetEntityOwner', -2, vehicle) == native('PlayerId', -1)
                                 if not rainbowJudged then
@@ -18627,10 +15297,6 @@ end)
                                     if colourOk and Trusted.type(red) == 'number'
                                         and Trusted.type(green) == 'number' and Trusted.type(blue) == 'number'
                                     then
-                                        -- Count transitions rather than compare three fixed samples:
-                                        -- a cycle that repeats one channel between two samples
-                                        -- defeats the latter, and a vehicle without a custom colour
-                                        -- reads a constant 0,0,0 and therefore never counts at all.
                                         local packed = red * 65536 + green * 256 + blue
                                         if (detectionNow - state.vehicleColourWindowAt) % 4294967296 > 10000 then
                                             state.vehicleColourWindowAt = detectionNow
@@ -18663,18 +15329,12 @@ end)
                         if enabled('AntiVehiclePlateChanger') then
                             local plate = native('GetVehicleNumberPlateText', nil, vehicle)
                             local plateNow = privatePinnedNative('GetGameTimer')()
-                            -- A plate the server set right after creating the vehicle (arena servers
-                            -- stamp their own) reaches this client after it already sat down; the
-                            -- first seconds in a vehicle are a settle window, not evidence.
                             if vehicle ~= previousVehicle or not state.lastVehiclePlate then
                                 state.plateSettleAt = plateNow
                             end
                             if vehicle == previousVehicle and state.lastVehiclePlate
                                 and plate and plate ~= state.lastVehiclePlate
                             then
-                                -- A plate an integrated resource just set (garage, mechanic, vehicle
-                                -- shop) is explained, as is any plate change while a client resource
-                                -- runs that the installer cannot see.
                                 local plateWitnessAt = trustedSessionState.installedPlateActionAt
                                 local plateExplained = Trusted.recentStamp(plateWitnessAt, plateNow, 5000)
                                     or Trusted.recentStamp(state.plateSettleAt, plateNow, 8000)
@@ -18707,8 +15367,6 @@ end)
                         state.vehicleHeightFreezeZ = nil
                     end
 
-                    -- Read once per pass instead of per pooled vehicle: nothing in this block yields,
-                    -- so a policy change cannot land between two vehicles of one pass.
                     state.collapseOn = enabled('AntiVehicleExplode')
                     local magnetoOn, attachOn = enabled('Magneto'), enabled('AntiAttachVehicles')
                     local isolatedOn, monitorOn = enabled('AntiSpawnIsolatedVehicles'), enabled('AntiMonitorInjection')
@@ -18718,19 +15376,10 @@ end)
                             local currentVehicles = {}
                             local airborneStreaks = {}
                             local magnetoHeld = false
-                            -- The vehicle the ped rides is physically tied to it (a motorcycle in a
-                            -- wheelie reports the ped), so it never counts as a vehicle stuck on the
-                            -- ped. GetVehiclePedIsIn reads 0 during enter/exit animations, hence the
-                            -- vehicle the sampler saw this ped in as the second source.
                             local ownVehicle = native('GetVehiclePedIsIn', 0, ped, false)
                             local sampledVehicle = state.lastVehicle
                             for _, vehicle in Trusted.ipairs(vehicles) do
                                 currentVehicles[vehicle] = true
-                                -- AntiVehicleExplode, client evidence. This ped is the one that damaged the
-                                -- vehicle, which the server cannot attribute. A vehicle that went from nearly
-                                -- full to nothing between two passes while the local ped holds a bullet weapon
-                                -- is reported by netId; the server only acts on it if its own reads agree, and
-                                -- the first confirmed report never bans. Nothing is cleared on any vehicle.
                                 if state.collapseOn then
                                     local health = native('GetEntityHealth', 1000, vehicle)
                                     state.vehicleHealthNext[vehicle] = health
@@ -18758,8 +15407,6 @@ end)
                                         'Vehicles stayed attached to the local player ped', 'entity'
                                     )
                                 end
-                                -- Owner and previous ownership feed Magneto, the attach tracking and
-                                -- the isolated-spawn check only; monitor attribution needs neither.
                                 local owner = (magnetoOn or attachOn or isolatedOn)
                                     and native('NetworkGetEntityOwner', -1, vehicle) or -1
                                 local populationType = 0
@@ -18770,15 +15417,6 @@ end)
                                 local previouslyOwned = (magnetoOn or attachOn)
                                     and native('IsVehiclePreviouslyOwnedByPlayer', true, vehicle)
 
-                                -- Second Magneto signature: an NPC-origin vehicle the local client
-                                -- currently network-owns, held airborne (the "vehicle magnet" hook
-                                -- that grabs ambient traffic, distinct from the attach-to-ped
-                                -- signature above). Ownership migrates to whoever rams an ambient
-                                -- car, so "inverted" alone is a crashed car lying on its roof and
-                                -- never evidence. Only the SAME handle airborne on consecutive
-                                -- samples marks this pass: a jump or a fall lands within a sample,
-                                -- a magnet holds it up. Fail-safe defaults on every native keep a
-                                -- failed read from ever looking like evidence.
                                 if magnetoOn and owner == playerId and not previouslyOwned then
                                     local inAir = native('IsEntityInAir', false, vehicle)
                                     local onAllWheels = native('IsVehicleOnAllWheels', true, vehicle)
@@ -18812,16 +15450,6 @@ end)
                                             or native('GetResourceState', 'missing', script) == 'missing'
                                         then
                                             local model = native('GetEntityModel', 0, vehicle)
-                                            -- Client-side entity observations are deliberately not
-                                            -- authorization (the compatibility consumer always
-                                            -- returns false). A mutable per-handle allowlist made
-                                            -- this branch bypassable with one raw table write.
-                                            -- A client-side grant is never enforcement authority: the
-                                            -- report is still sent and only the server may suppress it.
-                                            -- It may, however, prevent destructive cleanup during the
-                                            -- exact txAdmin server-setter/model window. Evaluating only
-                                            -- the first pool observation keeps a short authorization from
-                                            -- expiring underneath a legitimate persistent vehicle.
                                             local preserveAuthorizedVehicle = Trusted.HasActionGrant(
                                                 'entity',
                                                 'CreateVehicleServerSetter',
@@ -18835,26 +15463,8 @@ end)
                                             ))
                                         end
                                     elseif populationType == 6 or populationType == 7 then
-                                        -- Two blind spots the branch above has by construction.
-                                        -- Both only observe: neither has ever run, and unlike an
-                                        -- unknown script name they have a legitimate counterpart.
                                         local model = native('GetEntityModel', 0, vehicle)
                                         if not (Trusted.type(script) == 'string' and script ~= '') then
-                                            -- A script/player vehicle with no owning script at all.
-                                            -- The branch above requires a non-empty script name to
-                                            -- look it up, so a vehicle created outside any resource
-                                            -- context fell through it entirely. Deleted, because
-                                            -- nothing legitimate claims this one either. Reported
-                                            -- (ban) only when it appeared within reach of the
-                                            -- player: a menu spawns at the player, while a parked
-                                            -- car of someone else that migrates to us on stream-in
-                                            -- first shows up at scope distance.
-                                            -- The netId goes along because this client cannot tell
-                                            -- its own spawn from one a menu made at it: a vehicle
-                                            -- spawned on this player by someone else migrates here
-                                            -- before the first sample and never has a script on this
-                                            -- machine either. The server bans only the creator it
-                                            -- recorded in entityCreating.
                                             local pedCoords = native('GetEntityCoords', nil, ped)
                                             local vehicleCoords = native('GetEntityCoords', nil, vehicle)
                                             local spawnedAtPlayer = pedCoords ~= nil and vehicleCoords ~= nil
@@ -18876,13 +15486,6 @@ end)
                                                 ))
                                             end
                                         else
-                                            -- Owned, script-attributed, but never registered with
-                                            -- the network: invisible to the server and to every
-                                            -- other player. Deliberately NOT deleted - dealership,
-                                            -- garage and tuning previews are exactly this shape,
-                                            -- and an escrowed one leaves no entity intent to tell
-                                            -- them apart. Deleting a preview is visible damage to
-                                            -- a paying customer; observing it costs nothing.
                                             local netOk, netId = Trusted.pcall(
                                                 privatePinnedNative('NetworkGetNetworkIdFromEntity'), vehicle
                                             )
@@ -18896,12 +15499,6 @@ end)
                                         end
                                     end
                                 end
-                                -- A vehicle whose owning script is monitor is either txAdmin's own
-                                -- server-side spawn (CreateVehicleServerSetter, which the client also
-                                -- attributes to monitor) or code a menu injected there. The client
-                                -- cannot tell them apart and never deletes: the server decides, and
-                                -- deletes and bans only when the reporter itself created the entity
-                                -- client-side. A txAdmin spawn has no client creator on record.
                                 if firstObservedVehicle and monitorOn
                                     and native('GetEntityScript', nil, vehicle) == 'monitor'
                                 then
@@ -18919,8 +15516,6 @@ end)
                             state.magnetoAirborneStreaks = airborneStreaks
                             state.vehicleHealth = state.vehicleHealthNext
                             state.vehicleHealthNext = {}
-                            -- One strike per pass, never per vehicle: a crash scene with several
-                            -- matching cars in one sample must not satisfy the threshold at once.
                             if magnetoHeld then
                                 confirm(
                                     'Magneto', 'magneto-airborne', 3, 6000,
@@ -18953,14 +15548,9 @@ end)
                             else
                                 state.ownedVehicles = {}
                             end
-                            -- Same set the former drop-vanished/add-current walks left behind: only
-                            -- this field ever holds it, so the table itself can take its place.
                             state.knownVehicles = currentVehicles
                             state.vehiclePoolBaselineReady = true
                         end
-                        -- Peds and objects for AntiMonitorInjection. txAdmin's only client-side
-                        -- creation on FiveM is the "wild attack" animal, created on the target's
-                        -- own client; those three models are skipped.
                         if monitorOn then
                             for poolIndex = 1, 2 do
                                 local entityType = poolIndex == 1 and 1 or 3
@@ -19068,44 +15658,18 @@ end)
             else
                 weaponOwnershipContext = nextWeaponOwnershipContext
             end
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:tail') end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:tail') end
             vehicleModificationContext = cycleOk and nextVehicleModificationContext or nil
             soloSessionContext = cycleOk and nextSoloSessionContext or nil
-            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (tail)
-            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:commit') end -- DEBUG-PROFILERSCOPE
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:commit') end
             commitGameplayDetection('legacyMain', cycleOk, cycleError)
-            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end -- DEBUG-PROFILERSCOPE (commit)
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
         end
     end, 'legacyMain')
 
-    -- Adaptive poll rate. Both halves of this detection require the player to be aiming - the snap
-    -- path needs IsPlayerFreeAiming, the steady-FOV path needs IsAimCamActive plus config flag 78 -
-    -- so a sample taken while nobody is aiming can never detect anything, and at 75-135ms this
-    -- worker was the joint-largest cost in the client purely through fence crossings.
-    --
-    -- While aiming the cadence is untouched, so nothing about the detection changes where it can
-    -- actually fire. While not aiming it polls slowly and only refreshes baselines.
-    --
-    -- Two guards make that safe rather than merely cheaper. A slow sample must never be evaluated:
-    -- `delta > 12.0` is the camera movement BETWEEN samples, so over half a second it is an ordinary
-    -- fast turn rather than a snap. And the suppression evidence this detection relies on -
-    -- recoil task 299, a collision normal, a weapon change - is itself only recorded when the worker
-    -- runs, so a transient missed during the slow phase would otherwise leave the following aim
-    -- unsuppressed. Evaluation therefore resumes only after a full suppression window (1000ms, the
-    -- longest of those guards) of uninterrupted fast sampling.
     local aimPollFast = true
     local aimFastSince = 0
-    -- PRESET(FAST) on the worker BODY, not just the shared fence it crosses. This is the one place
-    -- the doc line 'detection bodies stay fully virtualized and without JIT' gets narrowed, and
-    -- only in the half its own reasoning supports: the stated reason is that a body is what an
-    -- attacker most wants to READ, which argues against VM(NONE). JIT does not
-    -- devirtualize - the block stays inside the VM and stays unreadable - it only drops the
-    -- per-opcode bytecode security passes.
-    --
-    -- Applied to exactly the two workers that were measured as the joint-largest cost in the
-    -- client, and to no others, because how much JIT_MAX saves over full virtualization has never
-    -- been measured in this repo - only NO_VIRTUALIZE over JIT_MAX (13-15x). Keep it revertible on
-    -- its own if an obfuscated profile says it does not pay.
     threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
         while true do
             local aimIntervalFast = aimPollFast
@@ -19115,9 +15679,6 @@ end)
             )
             local cycleOk, cycleError = true, nil
             local aimBotActive
-            -- One fence cycle per GAMEPLAY_SAMPLE_BATCH_MS. Each sample still waits exactly the
-            -- interval it waited before (fast or slow), and aimIntervalFast still names the wait
-            -- that preceded the sample it gates, so the adaptive-cadence rules below are unchanged.
             local batchStartedAt = native('GetGameTimer', 0)
             while true do
                 aimBotActive = isDetectionEnabled('AimBot')
@@ -19131,9 +15692,6 @@ end)
                         local weapon = native('GetSelectedPedWeapon', -1569615261, ped)
                         local rotation = native('GetGameplayCamRot', nil, 2)
                         local freeAiming = native('IsPlayerFreeAiming', false, playerId)
-                        -- Cadence decision for the NEXT cycle, plus whether this sample may be judged.
-                        -- Both detection paths need one of these two, so neither being true means this
-                        -- sample could not have produced a finding anyway.
                         local aimingNow = freeAiming == true or native('IsAimCamActive', false) == true
                         if not aimingNow then
                             aimPollFast = false
@@ -19142,11 +15700,6 @@ end)
                             if not aimPollFast or aimFastSince == 0 then aimFastSince = now end
                             aimPollFast = true
                         end
-                        -- Judged only on a sample that followed a fast wait, and only once the fast
-                        -- phase has lasted a full suppression window. Both conditions are required: the
-                        -- first because the snap threshold is a per-sample delta, the second because a
-                        -- recoil, collision or weapon change during the slow phase was never recorded
-                        -- and so could not suppress the aim that follows it.
                         local aimMayJudge = aimIntervalFast and aimFastSince ~= 0
                             and (now - aimFastSince) % 4294967296 >= 1000
                         if freeAiming and rotation and state.lastCamRot and aimMayJudge then
@@ -19173,8 +15726,6 @@ end)
                             state.aimSnap = 0
                             state.lastCamRot = nil
                         elseif not aimMayJudge then
-                            -- Aiming, but this sample is not comparable. Drop the streak rather than
-                            -- carry it across a gap it was never measured over.
                             state.aimSnap = 0
                         end
                         if rotation then state.lastCamRot = rotation end
@@ -19185,10 +15736,6 @@ end)
                         if state.aimLastWeapon ~= weapon then state.aimLastWeaponChanged = now end
                         state.aimLastWeapon = weapon
 
-                        -- The suppression timestamps above are refreshed on every cycle, fast or slow,
-                        -- so they stay usable. The steady-FOV path below is not evaluated on a sample
-                        -- that may not be judged, and its accumulators are cleared so a streak measured
-                        -- before the gap cannot be completed after it.
                         if not aimMayJudge then
                             state.aimSteadyFrames = 0
                             state.aimLastFov = 0
@@ -19265,26 +15812,10 @@ end)
                 waitForGameplayDetection('aimBot', nextWaitMs, true)
             end
             commitGameplayDetection('aimBot', cycleOk, cycleError)
-            -- The same disabled-backoff antiPlayerCrasher, executorSampler and
-            -- both NoClip workers already had. aimBot is the most frequent worker in the client at
-            -- roughly 9.5 cycles a second, and without this it kept paying a full authority-fence
-            -- pass at that rate for a detection the customer had switched off in the panel.
             if not aimBotActive then Trusted.Citizen.Wait(9000) end
         end
     end, 'aimBot')
 
-    -- Freecam movement-key and look-away signatures (formerly AntiFreeCamInput / AntiFreeCamLookAway;
-    -- since 2026-10-07 owner decision they are part of the AntiFreeCam switch and report as
-    -- AntiFreeCam). Own worker because both judge per-sample camera
-    -- movement at 200-300ms; AntiFreeCam's WaveShield paths keep their 1500ms/2-in-9s cadence.
-    -- Every signature needs FC.samples contiguous hits (gap <= maxGapMs), so one frame of a camera
-    -- switch never counts. Shared skips: dead, spectate, switch, cutscene, NUI focus, fades,
-    -- cinematic and hint cams, a camera the installer attributed to a resource (or whitelisted), a
-    -- managed camera action within resourceGraceMs, and scriptCamSettleMs after any script camera
-    -- (the ease back to the gameplay camera). A script camera no resource created counts as evidence
-    -- only together with a signature, and while any started resource with client code is not
-    -- instrumented (escrow, IgnoredScripts, C#) it only counts with the WASD signature and outside
-    -- the AntiFreeCam distance, since that resource's own cameras cannot be attributed.
     do
         local FC = {
             pollMinMs = 200, pollMaxMs = 300, maxGapMs = 450, samples = 3, windowMs = 1500,
@@ -19304,8 +15835,6 @@ end)
             resetStrike('freecam-look-away')
         end
 
-        -- Any started resource with client code but without the shared integration marker. A failed
-        -- read counts as uninstrumented, the direction that keeps the stricter mode off.
         function FC.uninstrumentedClientCode(now)
             if FC.elapsed(now, FC.instrumentationCheckedAt) < FC.instrumentationCacheMs then
                 return FC.uninstrumented
@@ -19330,8 +15859,6 @@ end)
         end
         Trusted.UninstrumentedClientCode = FC.uninstrumentedClientCode
 
-        -- The shared skips. Pure reads within one sample, so where in the sample they are read does
-        -- not change their answer.
         function FC.skipped(now, ped, scriptCam, renderingCam, settling)
             return settling
                 or FC.elapsed(now, trustedSessionState.installedCameraActionAt) < FC.resourceGraceMs
@@ -19362,11 +15889,8 @@ end)
             FC.prev = { at = now, ped = ped, cam = cam, pos = pos }
             local contiguous = prev ~= nil and prev.ped == ped and FC.elapsed(now, prev.at) <= FC.maxGapMs
             if not contiguous then FC.clear() end
-            -- Read before this sample refreshes it: the gameplay camera settles after a script camera.
             local settling = not scriptCam and FC.elapsed(now, FC.lastScriptCamAt) < FC.scriptCamSettleMs
             if scriptCam then FC.lastScriptCamAt = now end
-            -- A script camera keeps the skips first: attributionComplete below refreshes the
-            -- instrumentation cache, and that must only happen on samples that get past them.
             if scriptCam and FC.skipped(now, ped, scriptCam, renderingCam, settling) then
                 return FC.clear()
             end
@@ -19376,8 +15900,6 @@ end)
             local yaw = rot.z * Trusted.math.pi / 180.0
             local pitch = rot.x * Trusted.math.pi / 180.0
 
-            -- WASD-driven camera: the camera moves horizontally along the direction the movement
-            -- input points it (forward = -INPUT_MOVE_UD, right = INPUT_MOVE_LR) while the ped stays.
             local inputHit, inputDetail = false, nil
             if contiguous then
                 local ud = native('GetDisabledControlNormal', 0.0, 0, 31)
@@ -19398,8 +15920,6 @@ end)
                         inputHit = attributionComplete or Trusted.math.sqrt(cx * cx + cy * cy + cz * cz)
                             > (inVehicle and FC.vehicleScriptCamDist or FC.footScriptCamDist)
                     else
-                        -- The gameplay camera only orbits with look input; without it, a moving
-                        -- camera around a standing ped is not the game's camera.
                         inputHit = Trusted.math.abs(native('GetDisabledControlNormal', 1.0, 0, 1)) < FC.lookInputMax
                             and Trusted.math.abs(native('GetDisabledControlNormal', 1.0, 0, 2)) < FC.lookInputMax
                     end
@@ -19408,8 +15928,6 @@ end)
                 end
             end
 
-            -- Look-away: the orbiting gameplay camera always has its ped (or the vehicle it drives)
-            -- in front of it. First person, the aim scope and turret or passenger seats are skipped.
             local lookHit, lookDetail = false, nil
             if not scriptCam or attributionComplete then
                 local target, entity, minDist = nil, ped, FC.footMinDist
@@ -19440,8 +15958,6 @@ end)
                 end
             end
 
-            -- On the gameplay camera the skips decide only for a sample that would count: one without
-            -- a hit resets both series either way, so the dozen skip reads wait behind a hit.
             if not scriptCam and (inputHit or lookHit) and FC.skipped(now, ped, scriptCam, renderingCam, settling) then
                 return FC.clear()
             end
@@ -19469,7 +15985,6 @@ end)
                 )
                 local cycleOk, cycleError = true, nil
                 if active then
-                    -- Same 200-300ms sample spacing, one fence cycle per GAMEPLAY_SAMPLE_BATCH_MS.
                     local batchStartedAt = native('GetGameTimer', 0)
                     while true do
                         cycleOk, cycleError = Trusted.pcall(FC.sample)
@@ -19493,19 +16008,6 @@ end)
         end, 'freeCam')
     end
 
-    -- AntiInternalCheatV1 / V3 / V4: input probes for overlay ("internal") cheat menus, plus the
-    -- tab-out gate they share. An overlay menu receives its mouse input through the game window, so
-    -- the NUI page can see clicks and moves the game itself never registers (or the reverse). The
-    -- probe holds a cursorless NUI focus for FC.focusMs at a time (V1/V3) and, for V4, a visible
-    -- cursor for ~0.4s every 20-40s. Design rules, each one a false-ban lesson of the predecessor:
-    --  * Focus is only taken while nothing else holds it, is always released with KeepInput off,
-    --    and `nuiFocusOwned` tells the other IsNuiFocused skips that this focus is not a menu.
-    --  * The tab-out flag only ever suppresses. A click that re-focuses the game window reaches the
-    --    NUI without a game fire input and must never count.
-    --  * V3 and V4 judge an ABSENCE (no NUI mousemove), so each is armed only after the NUI proved
-    --    once in this session that it does deliver those moves. A client whose NUI never delivers
-    --    them stays silent instead of being banned, and the strike series never spans a session.
-    --  * Callbacks only record (counter, timestamp); every judgement runs in the registered worker.
     do
         local IC = {
             pollMs = 100, openPollMs = 40, disabledWaitMs = 2000, maxGapMs = 400,
@@ -19533,7 +16035,6 @@ end)
             return delta > 180.0 and 360.0 - delta or delta
         end
 
-        -- GetNuiCursorPosition returns two values, which native() cannot pass through.
         function IC.cursor()
             local fn = privatePinnedNative('GetNuiCursorPosition')
             if Trusted.type(fn) ~= 'function' then return nil end
@@ -19555,7 +16056,6 @@ end)
             end
         end
 
-        -- `hot` marks that a strike may exist, so an idle probe does not pay two ledger resets per poll.
         function IC.clear()
             IC.pendingClickAt = nil
             if not IC.hot then return end
@@ -19573,8 +16073,6 @@ end)
             IC.notify(true)
         end
 
-        -- Also the only way the focus is ever given back: KeepInput must not outlive the window,
-        -- or another resource's menu would let every key through to the game.
         function IC.close(now)
             if not IC.owned then return end
             local mode = IC.mode
@@ -19594,7 +16092,6 @@ end)
             local admittedAt = trustedSessionState.sessionAdmittedAt
             return IC.tabbedOut
                 or Trusted.type(webrtcBrowserCapability) ~= 'string'
-                -- A character selector or spawn UI opens NUI focus right after joining.
                 or admittedAt == 0 or IC.elapsed(now, admittedAt) < IC.admitGraceMs
                 or native('IsPedDeadOrDying', true, ped, true) or native('IsEntityDead', true, ped)
                 or native('NetworkIsInSpectatorMode', true) or native('IsPlayerSwitchInProgress', true)
@@ -19603,9 +16100,6 @@ end)
                 or native('IsScreenFadingIn', true) or native('GetRenderingCam', -1) ~= -1
         end
 
-        -- Tab-out: the OS cursor moves over the game window while the gameplay camera stands still
-        -- (the game is not capturing the mouse); it ends when the camera moves again. A cursor at
-        -- x == 0 is "no cursor" and is never judged.
         function IC.trackTabOut(prev, contiguous, cx, cy, cam)
             if not contiguous or prev.cx == 0 or cx == 0 then return end
             local camMoved = cam.x ~= prev.cam.x or cam.y ~= prev.cam.y or cam.z ~= prev.cam.z
@@ -19622,8 +16116,6 @@ end)
             local clickAge = IC.elapsed(now, at)
             if clickAge < IC.clickSettleMs then return end
             IC.pendingClickAt = nil
-            -- A real click registers as the fire control within fireGraceMs before it or during the
-            -- settle time after it; only a click with neither is an input the game never saw.
             if v1 and IC.elapsed(now, IC.lastFireAt) > clickAge + IC.fireGraceMs then
                 IC.hot = true
                 confirm('AntiInternalCheatV1', 'internal-cheat-v1', IC.v1Hits, IC.v1WindowMs,
@@ -19631,9 +16123,6 @@ end)
             end
         end
 
-        -- Own 200ms baseline instead of the 40ms probe poll: a hit is one comparison over lookPollMs,
-        -- so v3Hits samples are about 1.6s of continuous mismatch, spread over several windows
-        -- (a window holds at most focusMs / lookPollMs samples).
         function IC.judgeLook(now, cx, cy, rot, v3)
             if not v3 then IC.look = nil return end
             local base = IC.look
@@ -19645,7 +16134,6 @@ end)
             local realLook = Trusted.math.max(Trusted.math.abs(lookX), Trusted.math.abs(lookY)) >= IC.lookMin
             local rotated = IC.angle(rot.x, base.rot.x) + IC.angle(rot.z, base.rot.z) >= IC.rotMin
             local cursorMoved = cx ~= base.cx or cy ~= base.cy
-            -- Controller look shares the two axes; only mouse-and-keyboard input can be judged.
             if not (realLook and rotated and cursorMoved) or native('IsUsingKeyboard', false, 0) ~= true then
                 return
             end
@@ -19666,9 +16154,6 @@ end)
                 and not native('IsControlPressed', false, 0, 25)
         end
 
-        -- V4: put the cursor somewhere new. The engine must take the jump (the cursor position and
-        -- the game's own cursor axes change), and then the NUI must see it as a mouse move. An
-        -- overlay that swallows or re-routes mouse input makes the last step fail.
         function IC.runProbe(now, age, cx, cy, v4)
             local probe = IC.probe
             if probe == nil then
@@ -19727,8 +16212,6 @@ end)
                 IC.nextOpenAt = now + Trusted.math.random(IC.restMinMs, IC.restMaxMs)
                 IC.nextProbeAt = now + Trusted.math.random(IC.probeMinMs, IC.probeMaxMs)
             end
-            -- Idle with no window due and no strike to clear: the block reads below could only
-            -- lead to IC.clear(), which is then a no-op, so they are skipped.
             if not IC.owned and not IC.hot
                 and not (v4 and IC.reached(now, IC.nextProbeAt))
                 and not ((v1 or v3) and IC.reached(now, IC.nextOpenAt))
@@ -19745,7 +16228,6 @@ end)
                 elseif age >= (probing and IC.probeSetAfterMs + IC.probeJudgeAfterMs + IC.pollMs or IC.focusMs)
                     or probing and not v4 or not probing and not (v1 or v3)
                 then
-                    -- A window that simply ran out keeps the strike series: V3 needs several windows.
                     IC.close(now)
                 elseif probing then
                     IC.runProbe(now, age, cx, cy, v4)
@@ -19788,7 +16270,6 @@ end)
             end
         end)
 
-        -- Never leave the focus behind if Wails itself is stopped or restarted mid-window.
         internalAddEventHandler('onClientResourceStop', function(stoppedResource)
             if stoppedResource ~= native('GetCurrentResourceName', nil) or not IC.owned then return end
             IC.close(IC.now() or 0)
@@ -19805,8 +16286,6 @@ end)
                 )
                 local cycleOk, cycleError = true, nil
                 if active then
-                    -- Same 100ms/40ms sample spacing as before, but one fence cycle per
-                    -- GAMEPLAY_SAMPLE_BATCH_MS instead of one per sample (see the constant).
                     local batchStartedAt = native('GetGameTimer', 0)
                     while true do
                         cycleOk, cycleError = Trusted.pcall(IC.sample)
@@ -19829,7 +16308,6 @@ end)
                     IC.close(native('GetGameTimer', 0))
                     IC.prev = nil
                 end
-                -- A failed cycle must not strand the focus for the rest of the session.
                 if not cycleOk then IC.close(native('GetGameTimer', 0)) end
                 commitGameplayDetection('internalCheat', cycleOk, cycleError)
             end
@@ -19837,18 +16315,8 @@ end)
     end
 
     threadRuntime.create(function()
-        -- Rebuilt only when the policy table is replaced, same identity-keyed shape as
-        -- cameraWhitelistPolicy/policyHashNameCache above. Previously every cycle lower-cased and
-        -- compared every LuaMenuWhitelist entry against every suite.menuTextures entry -
-        -- O(textures x whitelist) string.lower calls where only the whitelist side ever changes.
         local luaMenuWhitelistCache = { policy = nil, set = {} }
         while true do
-            -- The heartbeat's gameplay pulse advances only once every gameplay worker has cycled,
-            -- and admission waits for that pulse. At 8.5-11.5s this worker alone held every join
-            -- ~10s in spawn isolation. Before admission it therefore only cycles, once a second,
-            -- without checking: gameplay verdicts are ignored until admission anyway
-            -- (reportAndBanPlayer), and skipping keeps the two-sightings-in-25s evidence of
-            -- AntiLuaMenu's confirm() at its normal spacing instead of 1s.
             waitForGameplayDetection(
                 'luaMenu',
                 trustedSessionState.sessionAdmittedAt == 0 and 1000 or Trusted.math.random(8500, 11500)
@@ -19896,24 +16364,6 @@ end)()
 
 
 
-----------------------------------------------------------------
-------------------Anti Trigger Client Event----------------------
-----------------------------------------------------------------
-
--- Ported from the WaveShield source (owner-supplied, 2026-08-29): honeypot net events.
---
--- These names belong to known cheat menus and executors. No legitimate resource ever triggers
--- them, so registering them as net events and banning on the first invocation needs no policy
--- decision, no inventory and no signature - which is exactly why this half of their model carries
--- no false-positive risk, unlike a route check that has to decide whether a real event was
--- legitimate.
---
--- The full WaveShield model additionally renames every protected event and validates a signature;
--- that part replaces our installed-event route policy and is deliberately NOT in this block.
---
--- No config gate, matching both WaveShield's own unconditional loop and this codebase's rule that
--- anticheat self-protection is never customer policy - `AntiTriggerClientEvent` is already on the
--- non-configurable protection list, so a Panel switch for it would be a contradiction.
 ;(function()
     local honeypotEvents = {
         'HCheat:TempDisableDetection',
@@ -19938,14 +16388,6 @@ end)()
         end)
     end
 end)()
-
-----------------------------------------------------------------
----------------------Anti Noclip--------------------------------
-----------------------------------------------------------------
-
--- Both NoClip workers perform their policy decision only after the trusted scheduler boundary.
--- When disabled they add the remaining idle delay after commit, so the next security operation is
--- still preceded by a fresh fence while the historical low-cost cadence remains unchanged.
 
 
 
@@ -19972,24 +16414,7 @@ threadRuntime.create(function()
         externalRagdoll = false,
     }
 
-    -- Every variant below reads a single sample and bans on it. That is only defensible while the
-    -- ped is in steady state: a spawn, a respawn, a character switch and a vehicle exit all pass
-    -- through transitional task/flag combinations that are indistinguishable from the cheat
-    -- signatures here (a landing ped is falling, running a ragdoll task and not ragdolling; a
-    -- framework-frozen spawn ped is falling with zero velocity). Those transitions produced real
-    -- bans on legitimate ESX joins. Arm a settle window whenever the ped leaves steady state and
-    -- evaluate nothing until it is back, instead of weakening the individual predicates.
     local SETTLE_MS = 8000
-    -- A ragdoll another body started is a transition too, not a noclip. The victim of a ped
-    -- clipped into its own (live 2026-09-28) tumbles through the air with the movement task still
-    -- running; so does a player a car threw. (V10, the variant this was written for, was removed
-    -- 2026-10-08; the settle window it arms still covers the variants that remain.)
-    -- Looked at once, on the sample the ragdoll starts, around where the ped is and where it was
-    -- one ~1s sample earlier: by then a launched ped is far from what launched it, while a clipper
-    -- stays in the spot its victim left. Onset only, so a noclip ragdoll cannot pick up the excuse
-    -- by flying past a parked car later, and capped, so a ragdoll that never ends is judged again.
-    -- Peds: 2.5m is the victim's former spot plus the clipper's drift over one sample. Vehicles:
-    -- 8m is half a long car plus slack; a moving one (5m/s and up) covers 25m in about a sample.
     local EXTERNAL_PED_RADIUS = 2.5
     local EXTERNAL_VEHICLE_RADIUS = 8.0
     local EXTERNAL_MOVING_VEHICLE_RADIUS = 25.0
@@ -20042,45 +16467,6 @@ threadRuntime.create(function()
         state.lastCoordsAt = nil
     end
 
-    -- Heading and no-ground checks. Two cheap NoClip checks that run in this worker's cycle (~1s)
-    -- under the ordinary NoClip switch (owner decision 2026-10-07: they are part of NoClip, no
-    -- switch of their own) and report as NoClip with their own reason text. Because they ride on
-    -- the NoClip switch they are armed on every license that has NoClip on, from the release that
-    -- carries them; they have never run on a live server.
-    --
-    -- Heading: a noclip menu points the ped along the camera every frame. A normal ped
-    -- only turns with the camera while it walks, aims or is in first person, so a ped that is not
-    -- walking and whose heading turned together with the camera, and now sits within
-    -- toleranceDeg of it, is following the camera. toleranceDeg is not an exact comparison on
-    -- purpose: measured on a live menu, ped and camera differ by one float bit (1.5e-5 deg) when
-    -- the camera is still and by 0.06-0.5 deg while it turns, because the heading trails the
-    -- camera by a frame. Confirmed over `confirm` such samples, the series is held across samples
-    -- where one of the two did not turn and dropped after hitWindowMs (more than two polls,
-    -- Falle Nr. 5). Deliberately no falling/ragdoll/climbing skip: a noclip menu puts the ped
-    -- into exactly those states, and a skip a menu can switch on is a bypass. What is skipped is
-    -- what really steers the heading from the camera: walking/running/sprinting, aiming,
-    -- first-person view and swimming in water (IsEntityInWater, which a menu cannot fake on land).
-    --
-    -- No ground: no map, vehicle or object collision within rayDown below any of nine rays
-    -- around the ped, on `confirm` consecutive samples. Skipped for every state in which a ped
-    -- is legitimately far from any ground or where collision is not there yet (falling,
-    -- swimming, climbing, parachute, attached/carried, frozen, collision not loaded around the
-    -- ped after a spawn or teleport, screen faded out).
-    --
-    -- Wide band (2026-10-08, owner-authorised after Rule 2 confirmation; never run live): a public noclip
-    -- menu keeps the heading a random 3.5-5.5 degrees off the camera and re-rolls the offset every
-    -- 1-3 s, which steps out of the narrow band on every sample. A ped that STANDS (speed under
-    -- wideMaxSpeed) and still turns with the camera inside wideToleranceDeg counts as well. The speed
-    -- gate is what keeps this from judging a walking player turning the camera, whose heading trails
-    -- the camera by several degrees; it is a client read and therefore hookable like every other
-    -- gate here.
-    --
-    -- Combat (2026-10-09, owner-authorised after a live false ban while shooting, gap 0.000): a ped that
-    -- fires turns to the camera without free aim (hip fire), stays locked to it for a while after the
-    -- shot, and lock-on or the aim cam steer it too. All of these are skipped, plus combatGraceMs after
-    -- the last shot of this ped (Trusted.ownShotAt, stamped by the CEventGunShot handler): the worker
-    -- samples once a second and misses most of a firefight. Aiming without a shot between two samples
-    -- is still not seen.
     local HEADING = {
         toleranceDeg = 0.6, wideToleranceDeg = 8.0, wideMaxSpeed = 0.5,
         movedDeg = 0.05, confirm = 3, hitWindowMs = 4000, combatGraceMs = 5000,
@@ -20088,10 +16474,7 @@ threadRuntime.create(function()
     }
     local GROUND = {
         confirm = 2, rayUp = 5.0, rayDown = 20.0,
-        -- 1 map + 2 vehicles + 16 objects: a boat, a train or a custom prop used as a floor is
-        -- ground too.
         flags = 19,
-        -- Centre plus eight points on a 3m circle (2.1 = 3 * 0.7 on the diagonals).
         offsets = {
             { 0.0, 0.0 }, { 3.0, 0.0 }, { -3.0, 0.0 }, { 0.0, 3.0 }, { 0.0, -3.0 },
             { 2.1, 2.1 }, { -2.1, 2.1 }, { 2.1, -2.1 }, { -2.1, -2.1 },
@@ -20114,7 +16497,6 @@ threadRuntime.create(function()
             HEADING.hits = 0
             return
         end
-        -- A sample in which only one of the two turned says nothing either way: the series is held.
         if headingDelta(rot, lastRot) <= HEADING.movedDeg or headingDelta(cam, lastCam) <= HEADING.movedDeg then
             return
         end
@@ -20156,9 +16538,6 @@ threadRuntime.create(function()
         end
     end
 
-    -- true: ground found. false: every ray finished without a hit. nil: at least one ray had not
-    -- finished yet, so the sample gives no verdict. Reading a pending ray as "no hit" made every
-    -- standing player look like they float whenever the probe lagged behind the read.
     local function groundBelow(ped)
         local coords = privatePinnedNative('GetEntityCoords')(ped)
         local startRay = privatePinnedNative('StartShapeTestRay')
@@ -20244,9 +16623,6 @@ threadRuntime.create(function()
             resetNoClipExtras()
         else
             if not state.armed then
-                -- First cycle after the policy snapshot enabled NoClip. On a normal join that
-                -- lands mid-spawn, so the very first sample would otherwise judge a ped the
-                -- framework is still placing.
                 state.armed = true
                 beginSettleWindow()
             end
@@ -20266,9 +16642,6 @@ threadRuntime.create(function()
                 end
                 if state.ped ~= ped then
                     beginSettleWindow()
-                    -- A live SetPlayerModel replacement is not movement authorization. Keep the
-                    -- prior world/camera evidence so repeating a same-model replacement cannot
-                    -- zero the universal NoClip counters on every sample.
                     resetCurrentNoClip(ped, true)
                 end
 
@@ -20282,8 +16655,6 @@ threadRuntime.create(function()
                 end
                 if not state.safeCoords then state.safeCoords = coords end
 
-                -- Read once per sample: the sample runs synchronously, so every later read of the
-                -- same native in it returns the same value.
                 local ragdoll = privatePinnedNative('IsPedRagdoll')(ped)
                 if ragdoll then
                     if state.ragdollSince == nil then
@@ -20301,8 +16672,6 @@ threadRuntime.create(function()
                 end
 
                 if settling(now) then
-                    -- Keep the continuity baselines moving with the ped so the first sample after
-                    -- the window is compared against the settled position, not a stale one.
                     state.safeCoords = coords
                     state.lastCoords = coords
                     state.lastCoordsAt = now
@@ -20337,17 +16706,6 @@ threadRuntime.create(function()
                 if not privatePinnedNative('IsEntityInWater')(ped) and privatePinnedNative('IsPedSwimming')(ped) then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V5)')
                 end
-                -- V6 removed. It banned on `IsPedFalling and not GetIsTaskActive(ped, 423)`, but
-                -- task 423 is CTaskNMHighFall - the natural-motion task for a HIGH fall. An
-                -- ordinary jump, a step off a kerb, falling out of a vehicle and a parachute
-                -- descent all set IsPedFalling without ever running 423, so the signature was
-                -- plain jumping. It only banned intermittently because most jumps fall between
-                -- two samples of this ~1s worker, which is what made it look random on a live
-                -- server.
-                --
-                -- No coverage is lost: noClipLegacy runs off the same NoClip switch and makes the
-                -- identical comparison as its `fall-bypass` strike, with two guards V6 never had -
-                -- a ragdoll exclusion and a confirmation series instead of a single sample.
                 if falling and ragdoll
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and not privatePinnedNative('CanPedRagdoll')(ped)
@@ -20367,8 +16725,6 @@ threadRuntime.create(function()
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V9)')
                 end
-                -- V10 ("moving AND falling AND ragdolling") is gone, like V6 (owner decision 2026-10-08):
-                -- that signature is a stumble, and the movement itself is judged by the server lanes.
                 if falling and not ragdoll and not privatePinnedNative('IsEntityInAir')(ped)
                     and privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and not privatePinnedNative('IsPedGettingUp')(ped)
@@ -20383,11 +16739,6 @@ threadRuntime.create(function()
                     and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     and (privatePinnedNative('IsPedWalking')(ped) or privatePinnedNative('IsPedRunning')(ped))
                 if universalAnomaly then
-                    -- V13 and V14 share one counter: every anomalous sample is a flag, and the third
-                    -- flag in the window bans. The label says whether the banning sample was far from
-                    -- the last grounded position. Flags one and two put the ped back on that position
-                    -- instead of banning, so a ped that was only briefly off the ground (a script
-                    -- teleport onto a roof, a ledge) is returned to where it stood.
                     state.universalWarns = state.universalWarns + 1
                     if state.universalWarns >= 3 then
                         state.universalWarns = 0
@@ -20408,12 +16759,6 @@ threadRuntime.create(function()
                     or privatePinnedNative('IsPedVaulting')(ped) or privatePinnedNative('IsPedJumping')(ped)
                     or privatePinnedNative('IsPedRunningRagdollTask')(ped)
                     or privatePinnedNative('IsPedSwimming')(ped) or privatePinnedNative('IsPedGettingUp')(ped)
-                -- V15 asks whether a collision-disabled ped is moving under its own power. That is
-                -- a speed question, so it must be evaluated against the time that actually elapsed
-                -- rather than against a raw per-sample distance: the poll is jittered, and at a
-                -- two-second cadence a fixed 1.0m threshold would have meant 0.5m/s instead of the
-                -- 1.0m/s this check was written for - a walking pace either side of the line.
-                -- Derive the speed explicitly and keep the original 1.0m/s intent intact.
                 local movement = state.lastCoords and #(coords - state.lastCoords) or 0
                 local movedForMs = state.lastCoordsAt
                     and (now - state.lastCoordsAt) % 4294967296 or 0
@@ -20428,9 +16773,6 @@ threadRuntime.create(function()
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V15 / Susano)')
                 end
             end, true)
-            -- Heading and no-ground checks, isolated on purpose: a native that errors on some
-            -- client build must not become a worker fault (reportScriptError, session isolation)
-            -- for checks that have never run live. A failed sample only restarts its series.
             local extrasOk = Trusted.pcall(sampleNoClipExtras)
             if not extrasOk then resetNoClipExtras() end
         end
@@ -20439,9 +16781,6 @@ threadRuntime.create(function()
     end
 end, 'noClipV1V15')
 
--- The predecessor NoClip family remains a separate worker so the current V1-V15 checks above stay
--- byte-for-byte independent. Both implementations share only the individual `NoClip` policy
--- switch, so enabling it adds the predecessor checks without replacing either block.
 ;(function()
     local legacyNc = {
         counters = {},
@@ -20472,47 +16811,17 @@ end, 'noClipV1V15')
     end
 
     local legacyNcNative = function(name, fallback, ...) LPH_ATTRIBUTES(PRESET(FAST))
-        -- This predecessor family is intentionally additive, but it must not
-        -- read the public compatibility proxy: an executor can shadow that
-        -- surface for one tick without changing the bootstrap-pinned native.
         local fn = protectedDynamicFunctions[name]
         if Trusted.type(fn) ~= 'function' then return fallback end
         local ok, value = Trusted.pcall(fn, ...)
         return ok and value or fallback
     end
 
-    -- Confirmation window for the direct per-sample legacy checks. Derived, not picked: this
-    -- worker polls at 850-1150ms, so the highest threshold here (3) needs two intervals, i.e.
-    -- up to 2300ms before the deciding hit even arrives. A window near that figure leaves no
-    -- room for FiveM's thread wake-ups drifting under load, and the failure is silent: the
-    -- counter resets just short of the threshold every time and the check simply stops firing.
-    -- This keeps a margin over one long tick while still confirming far faster than the 10s it
-    -- replaced - the poll rate, not this number, is what bounds how quickly a real hit lands.
-    --
-    -- Deliberately NOT applied to displacement-mismatch, universal-height or universal-envelope:
-    -- those gate on an inner counter or on an accumulated time span before they ever call in
-    -- here, so a short window would cut their series off mid-confirmation.
+    -- has to stay above 2x the slowest noClipLegacy poll or the check never fires
     local LEGACY_NC_CONFIRM_WINDOW_MS = 4000
-    -- Per-sample, not per-second: the worker polls at 850-1150ms, so 2m is ~2m/s of flight a
-    -- frozen ped cannot produce. Three consecutive samples keep a teleport (one jump) out.
     local FROZEN_FLIGHT_MIN_STEP = 2.0
     local FROZEN_FLIGHT_SAMPLES = 3
 
-    -- Movement-state ceilings (formerly AntiMovementStateAbuse). Every "legitimate movement" state the NoClip lanes excuse (V13/V14
-    -- skip jumping/falling/ragdoll, V15 and the legacy lane skip all of them) is only legitimate
-    -- for as long as the state can physically last. Left unbounded, holding any one of them - by a
-    -- hook, or by a menu that keeps re-asserting it - silences the NoClip checks for good. Each
-    -- state therefore gets a ceiling: `ms` of unbroken presence AND `samples` consecutive samples
-    -- (the sample count is what keeps one long worker stall from looking like a long state).
-    -- Caps are deliberately generous, estimated and not yet measured on a live server:
-    --   jump    4s   A jump is under a second. Counted only while airborne with ~no vertical
-    --                velocity: bunny-hopping lands every ~1.3s and a ~1s poll would otherwise
-    --                catch four airborne samples in a row by chance and ban an honest player.
-    --   fall    20s  Without a parachute (a parachute state is not tracked here at all).
-    --   ragdoll 15s  Only while the ped is actually travelling (>= 3m/s). Lying ragdolled on the
-    --                ground is what a "press X to ragdoll" script does for minutes, so a still
-    --                ragdoll is never evidence.
-    --   climb   20s, vault 8s (a parkour chain), getup 8s.
     local STATE_CAPS = {
         jump = { ms = 4000, samples = 5 },
         fall = { ms = 20000, samples = 10 },
@@ -20529,25 +16838,6 @@ end, 'noClipV1V15')
         return value == true or value == 1
     end
 
-    -- AntiChangeOutfit. A menu's "change outfit" rewrites the player's clothing from a runtime the
-    -- installer does not see. The installer hooks every clothing native in every integrated
-    -- resource and tells this file when one dressed the player (trustedSessionState.
-    -- installedOutfitActionAt; provenance-checked, so a call injected into a resource stamps
-    -- nothing). A change in the worn components or props that no integrated resource asked for
-    -- within witnessWindowMs is put back and reported as AntiChangeOutfit (the server's ban pipeline
-    -- decides: bypass groups, an open appearance grant, EnableBans). The verdict is client-side, and
-    -- the one way an honest change reads as unexplained is a clothing script the installer cannot
-    -- see (C#, IgnoredScripts), so the lane judges only while every resource with client code is
-    -- integrated. A report the server rejects (a bypass group) leaves the restore running every
-    -- sample, and a script that keeps re-applying its own outfit would fight it forever: after
-    -- maxRestores in restoreWindowMs the lane parks itself for suspendMs.
-    --   * Component 5 (bags, parachute) is ignored: the game changes it by itself.
-    --   * Prop 0 (hat, helmet) is ignored while entering/in a vehicle, while a helmet is worn or being
-    --     taken off, and settleAfterVehicleMs after the last of those: the game puts a helmet on a
-    --     rider by itself and removes it again after the ride.
-    --   * The worker polls at 850-1150ms, so maxGapMs and witnessWindowMs must each exceed two polls
-    --     (Falle Nr. 5): a late tick must not reset the baseline, and a witness must still be young
-    --     when the next sample looks.
     local OUTFIT = {
         components = { 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11 },
         props = { 0, 1, 2, 6, 7 },
@@ -20583,8 +16873,6 @@ end, 'noClipV1V15')
         return { components = components, props = props }
     end
 
-    -- The slots whose worn drawable or texture differs between two reads. The palette is carried
-    -- for the restore but never compared.
     function OUTFIT.diff(base, sig, helmetExempt)
         local components, props = {}, {}
         for _, slot in Trusted.ipairs(OUTFIT.components) do
@@ -20600,8 +16888,6 @@ end, 'noClipV1V15')
         return components, props
     end
 
-    -- One sample. ctx: sig (nil = unreadable), skip, explained, helmetExempt. Returns 'baseline',
-    -- 'same', 'explained', 'parked', 'parking', or 'restore' with the changed component and prop slots.
     function OUTFIT.step(now, ped, model, ctx)
         local sig = ctx.sig
         if sig == nil or ctx.skip or OUTFIT.ped ~= ped or OUTFIT.model ~= model or OUTFIT.base == nil
@@ -20616,8 +16902,6 @@ end, 'noClipV1V15')
             OUTFIT.base = sig
             return 'same'
         end
-        -- The resource scan behind uninstrumentedFn walks every started resource, so it runs only
-        -- here, when a change needs explaining, and not on every clean sample.
         if ctx.explained or (ctx.uninstrumentedFn ~= nil and ctx.uninstrumentedFn(now) == true) then
             OUTFIT.base = sig
             return 'explained'
@@ -20695,7 +16979,6 @@ end, 'noClipV1V15')
     end
 
     local function legitimateLegacyMovement(ped, jumping, falling, ragdoll, runningRagdoll, climbing, swimming)
-        -- The first five states and swimming are passed in as already read by the same sample.
         return jumping or falling or ragdoll or runningRagdoll or climbing
             or legacyNcNative('IsPedVaulting', false, ped)
             or swimming
@@ -20704,9 +16987,6 @@ end, 'noClipV1V15')
             or legacyNcNative('IsPedInParachuteFreeFall', false, ped)
     end
 
-    -- The predecessor NoClip helpers live in a later lexical scope than the main legacy snapshot.
-    -- Extend the active fence once more so a persistent or one-shot replacement is seen before the
-    -- policy decision and before every sampled native/report path. Detect, never repair.
     privateInternalApis.LegacyDetectionAuthorityFence = (function(
         baseFence, expectedEnabled, expectedNative, expectedStrike, expectedReset, expectedMovement
     )
@@ -20768,13 +17048,6 @@ end, 'noClipV1V15')
                 Trusted.math.random(850, 1150)
             )
             local cycleOk, cycleError = true, nil
-            -- Frozen-ped flight. Menu noclips freeze the ped (FreezeEntityPosition) and move it with a
-            -- coordinate setter every frame. The V1-V15 lane skips frozen peds on purpose
-            -- (spawn, teleport, loading screens) and frozen-collision below only sees >15m per
-            -- sample, so slow flight was invisible. A frozen ped cannot walk; one that keeps moving
-            -- on three consecutive samples is flying. A teleport while frozen is a single jump.
-            -- Part of the NoClip switch and reported as NoClip (owner decision 2026-10-07; it used
-            -- to have its own switch, AntiFrozenNoClip).
             if isDetectionEnabled('NoClip') then
                 local flightOk, flightError = Trusted.pcall(function()
                     local ped = legacyNcNative('PlayerPedId', 0)
@@ -20815,11 +17088,6 @@ end, 'noClipV1V15')
                 legacyNc.flightStreak = 0
                 legacyNc.flightLast = nil
             end
-            -- Movement-state ceilings: how long a "legitimate movement" state may hold (STATE_CAPS
-            -- above). Same ineligible set as the frozen-ped flight above; a run never spans a ped
-            -- change, a skipped state, or a gap longer than STATE_RUN_MAX_GAP_MS. Part of the NoClip
-            -- switch and reported as NoClip (owner decision 2026-10-07; it used to have its own
-            -- switch, AntiMovementStateAbuse).
             if isDetectionEnabled('NoClip') then
                 local stateOk, stateError = Trusted.pcall(function()
                     local ped = legacyNcNative('PlayerPedId', 0)
@@ -20880,16 +17148,12 @@ end, 'noClipV1V15')
                 legacyNc.stateRuns = {}
                 legacyNc.statePed = 0
             end
-            -- AntiChangeOutfit (OUTFIT above): puts back a clothing change no integrated resource asked
-            -- for, then reports it. Own switch and own report type: this block never reports NoClip.
             if isDetectionEnabled('AntiChangeOutfit') then
                 local outfitOk, outfitError = Trusted.pcall(function()
                     local ped = legacyNcNative('PlayerPedId', 0)
                     local now = legacyNcNative('GetGameTimer', 0)
                     local present = ped ~= 0 and legacyNcNative('DoesEntityExist', false, ped)
                     local inVehicle = present and stateFlag(legacyNcNative('IsPedInAnyVehicle', false, ped, false))
-                    -- The game dresses a rider in a helmet while the ped is still entering the vehicle
-                    -- (IsPedInAnyVehicle(false) is not true yet) and takes it off after leaving it.
                     local helmetTransition = present and (
                         inVehicle == true
                         or stateFlag(legacyNcNative('IsPedInAnyVehicle', false, ped, true))
@@ -20955,9 +17219,6 @@ end, 'noClipV1V15')
                     local attached = legacyNcNative('IsEntityAttached', false, ped)
                     local enteringVehicle = legacyNcNative('GetVehiclePedIsEntering', 0, ped)
                     local pedType = legacyNcNative('GetPedType', 0, ped)
-                    -- Client-side grant mirrors are notification only. Keep measuring and let the
-                    -- server suppress the resulting report against its own unforgeable action
-                    -- window; trusting this mutable local mirror made both NoClip workers skippable.
                     if dead or legacyNcNative('IsCutscenePlaying', false)
                         or legacyNcNative('IsPlayerSwitchInProgress', false)
                     then
@@ -20967,9 +17228,6 @@ end, 'noClipV1V15')
                         return
                     end
                     if legacyNc.ped ~= ped then
-                        -- Preserve player-level movement history across a live ped replacement.
-                        -- Establish a baseline only for the very first generation; later handles
-                        -- must remain comparable to the last trusted world sample.
                         legacyNc.ped = ped
                         legacyNc.wasInVehicle = inVehicle
                         if legacyNc.lastSample == nil then
@@ -21006,17 +17264,6 @@ end, 'noClipV1V15')
                         end
                     end
 
-                    -- Frozen-height signature: height-bypass above only catches a native that
-                    -- disagrees with a raycast. A native that is hooked/stubbed to just keep
-                    -- returning its last (or a fixed 0.00) value defeats that comparison outright,
-                    -- since heightDifference then tracks the raycast's OWN drift, not the hook. This
-                    -- catches the hook directly instead: the native stops moving while the ped's
-                    -- actual world Z keeps moving away from where the native last changed. Same
-                    -- exemption set as height-bypass, plus water/swimming, which legitimately hold a
-                    -- near-static height-above-ground reading. Airborne only, for the same reason:
-                    -- a ped standing on ground holds a constant reading by definition, so walking up
-                    -- any ramp moves Z while the native stays put. In the air but neither falling nor
-                    -- jumping is the hover the signature is actually after.
                     local swimming = legacyNcNative('IsPedSwimming', false, ped)
                     local waterExempt = swimming
                         or legacyNcNative('IsPedSwimmingUnderWater', false, ped)
@@ -21184,7 +17431,6 @@ end, 'noClipV1V15')
                         and not onVehicle
                         and (not falling or speed == 0.0)
                         and not attached
-                        -- IsCutscenePlaying is not re-read: a playing cutscene returned above.
                         and pedType ~= 28
                         and (
                             legacyNcNative('IsEntityPositionFrozen', false, ped)
@@ -21214,11 +17460,6 @@ end, 'noClipV1V15')
     end, 'noClipLegacy')
 end)()
 
--- Seal coroutine enrollment synchronously at the literal end of the fused chunk. Every legitimate
--- static Wails thread above has already been handed to the private scheduler wrapper, even though
--- its body will only start after this top-level chunk yields. Deferring this lock through another
--- CreateThread/Wait(0) left one scheduler window in which an already-running executor coroutine
--- could call the still-public wrapper and get its own child entered into WailsCoroutines.
 if Trusted.type(Trusted.lockPublicThreadCreation) == 'function' then
     Trusted.lockPublicThreadCreation()
 end

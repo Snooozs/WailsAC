@@ -12,8 +12,8 @@ function between(text, start, end) {
   return text.slice(first, last);
 }
 function validator(text) {
-  return between(text, "local WAILS_CLIENT_SCRIPT_PATH =", "    -- The canonical handler seal")
-    + between(text, "local function getResourceAndFileNamesOfSource", "    -- ----- native wrapping -----");
+  return between(text, "local WAILS_CLIENT_SCRIPT_PATH =", "    Trusted.rawset(privateInternalApis, 'NativeExecResourceCacheHandler', clearResourceCaches)")
+    + between(text, "local function getResourceAndFileNamesOfSource", "    local wrappedNativeWrappers = {}");
 }
 const selective = "i == startLevel + 2 and 'SnlLt' or 'Snlt'";
 assert.ok(source.includes(selective));
@@ -22,7 +22,7 @@ assert.equal((source.match(/validateActiveLines\(info\)/g) || []).length, 2, "on
 const predicate = between(source, "local function isTrustedRuntimePrimitive(fn)", "    local provenancePrimitives =");
 const threadEntry = source.match(/\{ 'Citizen\.CreateThreadNow', Citizen\.CreateThreadNow \},/);
 assert.ok(threadEntry, "the immediate scheduler must participate in bootstrap admission");
-const deny = between(source, "local blockedInternalApi = Trusted.PublicSurface.deny", "    -- Added 2026-07-25 (Codex bypass review)");
+const deny = between(source, "local blockedInternalApi = Trusted.PublicSurface.deny", "    local blockedEventBridge = Trusted.PublicSurface.deny");
 const privateKeys = between(source, "local PRIVATE_NATIVE_KEYS =", "local function readonlyPublicNativePairs");
 const publicUpdate = between(source, "local function updatePublicNativeEntry(", "\nend") + "\nend";
 

@@ -12,7 +12,7 @@ function extract(start, end) {
 const prepare = extract("WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function", "WailsSessionSecurityPrivate.isAutoClientLoaderSessionReady = function");
 const acknowledgements = extract("WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount = function", "WailsSessionSecurityPrivate.sendAutoClientLoaderStatus = function");
 const worker = extract("WailsSessionSecurityPrivate.startAutoClientLoaderTransferWorker = function", "WailsSessionSecurityPrivate.trackAutoClientLoaderPlayer = function");
-const lifecycle = extract("AddEventHandler('onResourceStop', function(stoppedResource)", "-- Compatibility exports remain");
+const lifecycle = extract("AddEventHandler('onResourceStop', function(stoppedResource)", "exports('IsAutoClientLoaderReady', function(serverId)");
 const stateFunctions = extract("WailsSessionSecurityPrivate.forgetAutoClientLoaderResource = function", "WailsSessionSecurityPrivate.failAutoClientLoaderPlayer = function");
 const base64 = extract("WailsSessionSecurityPrivate.base64Alphabet =", "WailsSessionSecurityPrivate.prepareAutoClientLoaderPayload = function");
 const deadline = extract("WailsSessionSecurityPrivate.startAutoClientLoaderDeliveryDeadline = function", "WailsSessionSecurityPrivate.autoClientLoaderFileChunkCount = function");
