@@ -6,7 +6,8 @@
 //
 //   node scripts/build-resource.mjs          -> prod build (obfuscates all resource JS, default)
 //   node scripts/build-resource.mjs --prod   -> same, explicit
-//   node scripts/build-resource.mjs --dev    -> dev build, everything copied verbatim
+//   node scripts/build-resource.mjs --dev    -> dev build, everything copied verbatim, into dist/Wails-dev
+//                                               (never dist/Wails; override with --out <dir>)
 //
 // Obfuscation split (see AGENTS.md "Build & Obfuscation"):
 //   - Wails/stuff/server/ingress.js  -> js-confuser (target=node), prod only.
@@ -49,7 +50,8 @@ const __dirname = path.dirname(__filename);
 const REPO_ROOT = path.resolve(__dirname, "..");
 
 const SRC_DIR = path.join(REPO_ROOT, "Wails");
-const OUT_DIR = path.join(REPO_ROOT, "dist", "Wails");
+const RELEASE_OUT_DIR = path.join(REPO_ROOT, "dist", "Wails");
+const OUT_DIR = resolveOutDir(process.argv.slice(2));
 const V15_DIR = path.join(REPO_ROOT, "dist", "luraph-v15");
 const WS_PACKAGE_DIR = path.join(REPO_ROOT, "node_modules", "ws");
 
@@ -85,6 +87,19 @@ function shouldCopyResourceEntry(sourcePath) {
       relativePath === runtimeDirectory
       || relativePath.startsWith(`${runtimeDirectory}${path.sep}`))
     && !relativePath.endsWith(".wails-update-stage");
+}
+
+// Dev builds default to dist/Wails-dev and may never write into dist/Wails, the release candidate.
+function resolveOutDir(argv) {
+  const isDev = argv.includes("--dev");
+  const flagIndex = argv.indexOf("--out");
+  const requested = flagIndex === -1 ? (isDev ? "dist/Wails-dev" : "dist/Wails") : argv[flagIndex + 1];
+  if (!requested || requested.startsWith("--")) throw new Error("--out needs a directory argument.");
+  const resolved = path.resolve(REPO_ROOT, requested);
+  if (isDev && resolved === RELEASE_OUT_DIR) {
+    throw new Error("Dev builds must not write into dist/Wails (the release candidate). Use --out dist/Wails-dev.");
+  }
+  return resolved;
 }
 
 function parseMode(argv) {
@@ -350,6 +365,11 @@ async function main() {
   const fileCount = countFiles(OUT_DIR);
 
   if (mode === "dev") {
+    fs.writeFileSync(
+      path.join(OUT_DIR, "DEV-BUILD-UNOBFUSCATED-DO-NOT-DEPLOY.txt"),
+      "Unobfuscated development build for the test box only.\nNever ship this to customers. The release stays obfuscated (dist/Wails).\n",
+      "utf8",
+    );
     console.log("=".repeat(70));
     console.log("WAILS RESOURCE BUILD — DEV MODE");
     console.log("UNOBFUSCATED DEV BUILD — do not deploy this to a production server.");
