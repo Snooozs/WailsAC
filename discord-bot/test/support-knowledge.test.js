@@ -5,8 +5,13 @@ const test = require("node:test");
 const { loadConfig } = require("../src/config");
 const { TRIAL_ENDS_AT, WAILS_SUPPORT_KNOWLEDGE, buildSupportKnowledge, trialActive } = require("../src/support-knowledge");
 
-const PLANS_FILE = path.join(__dirname, "..", "..", "Panel", "apps", "server", "src", "lib", "plans.ts");
-const DOCS_FILE = path.join(__dirname, "..", "..", "Panel", "apps", "web", "app", "docs", "page.tsx");
+const ROOT = path.join(__dirname, "..", "..");
+const PLANS_FILE = path.join(ROOT, "Panel", "apps", "server", "src", "lib", "plans.ts");
+const DOCS_FILE = path.join(ROOT, "Panel", "apps", "web", "app", "docs", "page.tsx");
+const CONFIG_PAGE = path.join(ROOT, "Panel", "apps", "web", "app", "dashboard", "server", "[serverId]", "configuration", "page.tsx");
+const PRIVACY_FILE = path.join(ROOT, "Panel", "apps", "web", "lib", "privacy-content.ts");
+const SERVER_LUA = path.join(ROOT, "Wails", "stuff", "server", "server.lua");
+const INGRESS_JS = path.join(ROOT, "Wails", "stuff", "server", "ingress.js");
 const BEFORE_TRIAL_END = Date.parse("2026-10-21T12:00:00Z");
 const AFTER_TRIAL_END = Date.parse("2026-11-01T00:00:00Z");
 
@@ -57,6 +62,8 @@ test("support knowledge carries the basic requirements and setup steps", () => {
     "Server Details",
     "IgnoredScripts",
     "wails_ignore",
+    "Players install nothing",
+    "wails uninstall first",
   ]) {
     assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(fact), `missing: ${fact}`);
   }
@@ -72,6 +79,67 @@ test("console commands and ACE names match the public docs page", { skip: !fs.ex
   const aceNames = [...new Set(docs.match(/wails\.(?:integration|strict)\.[a-z-]+/g) ?? [])];
   assert.ok(aceNames.length >= 5, "docs ACE names not found");
   for (const ace of aceNames) assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(ace), `missing ACE: ${ace}`);
+});
+
+test("the player messages quoted in the knowledge are the ones the resource really shows", { skip: !fs.existsSync(SERVER_LUA) }, () => {
+  const server = fs.readFileSync(SERVER_LUA, "utf8");
+  for (const message of [
+    "Server protection is temporarily unavailable",
+    "This server is temporarily unavailable because its protection service cannot be verified",
+    "Client protection did not become ready",
+    "Secure transport initialization failed",
+    "Your FiveM identifiers could not be verified. Please restart FiveM and reconnect.",
+    "Too many failed connection attempts. Please wait a few minutes and try again.",
+    "VPN or proxy connections are not allowed on this server",
+    "Your Steam account has an active VAC ban",
+    "Your Discord account is too new to join this server",
+    "Discord must be linked to your FiveM account",
+    "Another connection is already using this FiveM account",
+    "You were kicked by a server administrator",
+  ]) {
+    assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(message), `knowledge misses: ${message}`);
+    assert.ok(server.includes(message), `server.lua no longer shows: ${message}`);
+  }
+});
+
+test("the firewall hostname in the knowledge is the one ingress.js connects to", { skip: !fs.existsSync(INGRESS_JS) }, () => {
+  assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes("ingress.wailsac.eu"));
+  assert.ok(fs.readFileSync(INGRESS_JS, "utf8").includes("ingress.wailsac.eu"));
+});
+
+test("settings and lists the knowledge points to exist on the Configuration page", { skip: !fs.existsSync(CONFIG_PAGE) }, () => {
+  const page = fs.readFileSync(CONFIG_PAGE, "utf8");
+  for (const name of [
+    "AddonWeapons",
+    "BlackListedWeapons",
+    "IgnoredEvents",
+    "IgnoredScripts",
+    "Wails Connection Logs",
+    "Enable Discord logs",
+    "Show IP address",
+  ]) {
+    assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(name), `knowledge misses: ${name}`);
+    assert.ok(page.includes(name), `Configuration page no longer has: ${name}`);
+  }
+
+  const webhookTypes = [...page.matchAll(/\["(\w+)Webhook",/g)].map((match) => match[1].replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase());
+  assert.ok(webhookTypes.length >= 7, "webhook fields not found");
+  const knowledge = WAILS_SUPPORT_KNOWLEDGE.toLowerCase();
+  for (const type of webhookTypes) assert.ok(knowledge.includes(type), `knowledge misses webhook type: ${type}`);
+});
+
+test("data retention numbers match the privacy page", { skip: !fs.existsSync(PRIVACY_FILE) }, () => {
+  const privacy = fs.readFileSync(PRIVACY_FILE, "utf8");
+  assert.match(privacy, /server metrics are deleted after 90 days/);
+  assert.match(privacy, /log batches are deleted after 14 days/);
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /server metrics 90 days/);
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /developer log batches 14 days/);
+});
+
+test("features that are not rolled out yet and unverified claims stay out", () => {
+  assert.doesNotMatch(WAILS_SUPPORT_KNOWLEDGE, /Anti ESP|ban hologram/i);
+  assert.doesNotMatch(WAILS_SUPPORT_KNOWLEDGE, /cannot be transferred to another account/);
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /Do not compare it with other anticheats/);
 });
 
 test("support knowledge forbids explaining detections and contains no protection internals", () => {

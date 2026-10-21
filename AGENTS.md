@@ -3986,7 +3986,15 @@ wird und nie die aufrufende Resource.
   eine Funktion (`buildSupportKnowledge(now)`, `ai-support-service.js` baut den System-Prompt pro
   Anfrage): Setup, Dashboard-Seiten, Bypass, Script-Integrationen und Fehlerbilder stehen darin, die
   Konsolenbefehle und ACE-Namen gleicht der Test mit der Docs-Seite ab. Nicht aufnehmen: Escrow-Support
-  (aendert sich mit dem naechsten Resource-Release), Standard-Konfiguration neuer Lizenzen.
+  (aendert sich mit dem naechsten Resource-Release), Standard-Konfiguration neuer Lizenzen und alles,
+  was noch nicht ausgerollt ist (Anti ESP, Ban-Hologramm: der Test pinnt ihre Abwesenheit, erst mit dem
+  Release aufnehmen). Seit 2026-10-21 zusaetzlich: Spieler-Rauswurfmeldungen, Webhook-Anleitung,
+  Datenschutz-Zusammenfassung, Netzwerk (`ingress.wailsac.eu`), Deinstallation und Konto. Der Test
+  gleicht die zitierten Meldungen mit `server.lua`, den Hostnamen mit `ingress.js`, Listen- und
+  Webhook-Namen mit der Configuration-Seite und die Aufbewahrungsfristen mit `/privacy` ab; aendert
+  sich dort ein Text, muss der Bot-Text nachgezogen werden. Bewusst offen (Owner-Wissen, der Bot sagt
+  „weiss ich nicht“): Windows/Linux, offiziell unterstuetzte Frameworks, Betrieb neben anderen
+  Anticheats, Reaktionszeiten, Wiedereroeffnung des Shops.
 - **Lizenzen sind nicht kaeuflich (Owner-Entscheidung 2026-10-09, nach Rueckfrage; nur Frontend,
   nicht ausgerollt).** Bisher hat niemand gezahlt. `/shop` und `/dashboard/shop` zeigen nur noch
   „not for sale right now“ mit Discord-Link, Preise/Zahlarten sind aus Landingpage, Footer, Nav, Ticker

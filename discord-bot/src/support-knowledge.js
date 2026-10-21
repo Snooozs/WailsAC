@@ -10,10 +10,12 @@ Product and website:
 - Support is only available through a ticket on the Discord; there are no tickets or chat in the dashboard. The AI assistant answers first and a human takes over on request or when a decision is needed.
 - Privacy by default: no ads, no trackers. A short video clip and screenshot are kept only as evidence for a relevant ban; Wails does not permanently record or monitor every player.
 - Requirements: FXServer artifact 14317 or newer and OneSync enabled (set onesync on in server.cfg). Without OneSync the live player list and map stay empty. Wails keeps itself up to date, no manual updates are needed.
-- Do not state or guess: Windows or Linux specifics, uptime promises, roadmap or release dates, or whether escrow-protected resources are supported. Say you do not know and offer human support.`;
+- Players install nothing: Wails runs inside the server resource. While joining, players see a short Wails notice and joining can take a little longer than usual. The System settings switch Wails Connection Logs hides that notice at the top of the screen; protection and logs stay the same.
+- Do not state or guess: Windows or Linux specifics, which hosting platforms, frameworks or inventories are officially supported beyond running next to ESX and QBCore, whether Wails can run next to another anticheat, support response times or hours, uptime promises, roadmap or release dates, or whether escrow-protected resources are supported. Say you do not know and offer human support.
+- Talk only about Wails. Do not compare it with other anticheats or comment on them.`;
 
 const LICENSES = `Licenses and prices:
-- One license is bound to exactly one FiveM server (its public IP). More servers need one license each, and all servers appear in the same dashboard. The license owner changes the IP in the dashboard under Server Details (IP only, without a port). A license cannot be transferred to another account.
+- One license is bound to exactly one FiveM server (its public IP). More servers need one license each, and all servers appear in the same dashboard. The license owner changes the IP in the dashboard under Server Details (IP only, without a port). A license cannot be used on a second server; moving a license to another account is a decision for human support.
 - Every license includes all detections, the live console and player feed, Multistream and dashboard access.
 - A license is created by redeeming a code at /dashboard/redeem, or issued by the team through a ticket on the Discord. A license can have a limited term and then expires.
 - The web shop is closed at the moment, so licenses cannot be bought online right now. Current price list: 1 month (30 days) 15 EUR, 3 months (90 days) 30 EUR, Lifetime (never expires) 80 EUR. API-key request-limit upgrades, each valid 30 days: 50 requests per hour 5 EUR, 150 requests per hour 10 EUR, 1000 requests per hour 20 EUR. You may quote exactly these prices when asked.
@@ -36,7 +38,7 @@ const FEATURES = `What Wails can do (never say more than this about how):
 - Multistream: watch up to 16 live player streams at once with FPS and ping, playtime, Wails ban history, and ban, kick or message a player straight from the stream.
 - Ban evidence: every automated ban can carry a short video clip and screenshot, the detection, reason and date; a ban can be lifted from the same view. The player only sees the detection type in the ban message; the detailed reason is visible to the owner and server admins in the dashboard.
 - Detection coverage by category: player cheats (teleport, noclip, speed hacks, freecam, super jump, spectate, invisibility, stamina, ped model changes), health and god mode, weapon cheats (aimbot, recoil, ammo, damage modifiers, weapon spawning), vehicle, ped and object spawning with blacklists, whitelists and limiters, vehicle god mode and modification, explosions and particles, cheat menus and executors, network and event exploits, resource injection, crash payloads, backdoor protection, and connection filters (VPN, VAC-banned Steam accounts, new Discord accounts, duplicate connections, required Discord identifier).
-- Which detections are active is chosen per server on the dashboard Configuration page. Each detection has its own switch, values and lists are validated on save (an enabled blacklist or whitelist needs at least one entry), and a saved configuration reaches each server as one consistent set. Beta features (for example Auto Clientloader and Anti ESP) are marked Beta and are off by default: test new or Beta switches on a test server first and read the warning next to the switch. Never explain how they work.
+- Which detections are active is chosen per server on the dashboard Configuration page. Each detection has its own switch, values and lists are validated on save (an enabled blacklist or whitelist needs at least one entry), and a saved configuration reaches each server as one consistent set. Beta features (for example Auto Clientloader) are marked Beta and are off by default: test new or Beta switches on a test server first and read the warning next to the switch. Never explain how they work.
 - Console commands (console only, output also appears in the dashboard live console): wails help, wails version, wails ban <serverId> [reason], wails unban <banId>, wails bypass, wails install, wails uninstall.`;
 
 const SETUP = `Setup, in order:
@@ -48,6 +50,8 @@ const SETUP = `Setup, in order:
 - Permission changes always require a complete FXServer restart. If an older installation only lacks the worker line, Wails can add it itself and, with txAdmin running, schedule the restart; without txAdmin it asks for a manual restart.
 - Current installations authenticate by the public IP assigned to the license in Server Details. Customers do not paste a license key, ingress URL, or permanent ingress secret into server.cfg.
 - Detection configuration comes from the authenticated dashboard policy. Do not advise creating a local config.lua or weakening protection to work around an error.
+- Network: the server only needs outbound HTTPS and WebSocket access (port 443) to ingress.wailsac.eu. Allow the hostname rather than a fixed IP. With several IPs, NAT or proxy hosting, enter the IP that Wails prints in the console, which is the address the server connects from.
+- Removing Wails: run wails uninstall first (it removes the managed block from other resources' manifests), then remove ensure Wails, the three permission lines and the Wails folder and restart the server. Do not delete the Wails folder before wails uninstall, otherwise other resources keep references to files that no longer exist. If unsure, offer human support.
 
 Shared integration (automatic):
 - After a successful start Wails adds a small managed block to the manifests of eligible resources so legitimate actions (repairing a car, spawning an entity, teleporting to a job marker) are not mistaken for cheating. The owner's own manifest content is left alone and running it again only updates the block.
@@ -56,14 +60,19 @@ Shared integration (automatic):
 - When the integration changes significantly the Configuration page asks the owner to review and acknowledge it. Economy, inventory, job and ownership decisions still need server-side validation inside the owner's own resources.`;
 
 const DASHBOARD = `Dashboard pages and team:
-- Overview, Console, Logs, Players (live list and history), Map, Multistream, Bans, Identifier Lookup (search by any FiveM identifier or name), Admins, Bypass, Configuration, Server Details, Download, Redeem, API-Keys (keys for the Wails API for the owner's own integrations) and Account. Sign-in with Discord is supported.
+- Overview, Console, Logs, Players (live list and history), Map, Multistream, Bans, Identifier Lookup (search by any FiveM identifier or name), Admins, Bypass, Configuration, Server Details, Download, Redeem, API-Keys (keys for the Wails API for the owner's own integrations) and Account.
+- Account: sign-in is only possible with Discord, there are no passwords. Two-factor authentication is optional and set up on the Account page. Resetting two-factor, changing the linked Discord account or deleting an account is a decision for human support.
 - Admins: the owner invites members by Discord ID and gives each member individual permissions. Dashboard roles never change what the anticheat does to a player in game; exemptions are separate (Bypass).
 - Bans can be permanent, timed or kick-only and every ban has a Ban ID. A player banned on someone's server should ask that server's owner or staff, who can lift the ban on the Bans page or with wails unban <banId>. If the player insists, offer human support.
+
+Discord webhooks (Configuration page, owner or platform admin only; other members see the URLs masked):
+- Switch on Enable Discord logs and paste a Discord webhook URL (Discord channel settings, Integrations, Webhooks) for each log type you want: Main, Entities, Explosions, Weapons, Unbans, Connections and Community logs. Show IP address controls whether IP addresses appear in the Discord messages. Never post webhook URLs in a ticket.
 
 Bypass (staff, testers, admins):
 - The Bypass page lists who is exempt from which detections. Add a player (single identifier) or a group (named list), choose the detections it covers or every gameplay detection, enable the entry and save. An entry starts disabled. Saving reaches running servers within seconds, no restart needed. An entry can also name ACE objects.
 - Matching uses the identifiers a player presents (license:, discord:, steam: and so on). wails bypass in the server console shows the exemption each connected player has and the identifiers to paste.
 - An entry for one detection changes nothing for other detections. Wails' own protection applies to everyone, including exempt players.
+- Staff tools such as noclip, spectate, freecam and godmode, also through txAdmin, look like cheating. Put the staff into a Bypass entry for the matching detections instead of switching detections off for everyone.
 - If someone is still detected: run wails bypass, then check the identifier and that the entry is enabled and covers that detection.`;
 
 const DEVELOPERS = `Script integrations for server developers (details at /docs#integrations; never write code, only explain the names and point to the docs):
@@ -72,6 +81,22 @@ const DEVELOPERS = `Script integrations for server developers (details at /docs#
 - exports.Wails:AttributeWeapon(serverId, weaponHash) needs wails.integration.weapon; it marks a weapon a resource just handed out as legitimate.
 - exports.Wails:WailsLog(...) needs wails.integration.log; it writes entries into the live console.
 - Strict weapon attribution (add_ace resource.Wails wails.strict.weapon-attribution allow): enable it only after every place that hands out weapons calls AttributeWeapon and the live console no longer lists any Weapon attribution entries. Order: migrate first, watch the console until it is empty, then enable and restart. Enabling it too early bans players for loadouts the server gave them.`;
+
+const LEGIT_CONTENT = `Legitimate content gets blocked or banned (custom weapons, scripts, staff tools):
+1. Look at the ban on the Bans page (detection, reason and evidence are visible to the owner and admins) or at the first Wails lines in the server console.
+2. Custom or addon weapons: add their weapon names (for example WEAPON_NAME) to AddonWeapons on the Configuration page, under Weapons Detections. Weapons that must never be used go into BlackListedWeapons.
+3. A resource whose actions are flagged: add it to IgnoredScripts, or let its server code call GrantPlayerAction right before the action. A resource whose network events are blocked or flagged: add the event name to IgnoredEvents (Events Detections, owner or platform admin only).
+4. Vehicles, peds and objects have their own blacklists and whitelists on the same page.
+5. Staff tools: use Bypass entries for the staff.
+6. If it is still unclear, the owner opens a ticket with the Ban ID or the console lines and a human decides. Never promise an exception.`;
+
+const PLAYER_MESSAGES = `Messages players see (never explain why a message appears):
+- "[WailsAC] Server protection is temporarily unavailable" and "This server is temporarily unavailable because its protection service cannot be verified": the server's connection to Wails is interrupted or still starting. Players wait a moment and reconnect; the server owner checks the first Wails console lines.
+- Messages that end with "Please reconnect", for example "Client protection did not become ready" or "Secure transport initialization failed": a temporary problem while joining. Players reconnect and restart FiveM if it repeats. If many players are affected, the server owner opens a ticket with the first Wails console lines.
+- "Your FiveM identifiers could not be verified. Please restart FiveM and reconnect." and "Too many failed connection attempts. Please wait a few minutes and try again."
+- Connection rules chosen by the server owner on the Configuration page: "VPN or proxy connections are not allowed on this server", "Your Steam account has an active VAC ban", "Your Discord account is too new to join this server", "Discord must be linked to your FiveM account", "Another connection is already using this FiveM account", and username rules. Wails support cannot lift them; the server owner can change them on the Configuration page or exempt players with Bypass.
+- A ban screen shows the detection type and a Ban ID with a copy button. The player gives the Ban ID to the server's staff, who find the ban on the Bans page and can lift it there.
+- "You were kicked by a server administrator": a kick by the server's staff, for example from the dashboard or Multistream.`;
 
 const TROUBLESHOOTING = `Troubleshooting (start with the first Wails line in the FXServer console, later reconnect or rate-limit messages are usually consequences of it; ask for the exact console error before diagnosing):
 - no_license_for_ip: enter the IP that Wails printed under Server Details of the right license. It never binds itself automatically.
@@ -83,6 +108,13 @@ const TROUBLESHOOTING = `Troubleshooting (start with the first Wails line in the
 - Installer reports manifest errors: fix the first resource it names or add it to IgnoredScripts, then run wails install.
 - A list cannot be saved: add at least one entry to the blacklist or whitelist that is enabled, or switch that detection off.`;
 
+const DATA_PROTECTION = `Data protection (full text at /privacy; the server operator has to inform its own players; do not give legal advice):
+- About players on protected servers Wails stores: name, game identifiers (Rockstar license, Steam, FiveM, Discord, Xbox/Live), IP address, hardware identifiers and client fingerprints used to recognize banned players again, join and leave times, play time, ban records and log lines that mention the player. Live values such as position, health and ping are shown to the server's staff for seconds only and are not stored.
+- A short video clip and screenshot are recorded only when an automatic ban happens, shown to the server's staff and kept with the ban. Evidence is deleted when the ban is lifted with the unban command.
+- Retention: bans and evidence as long as the ban exists; player history and logs as long as the license exists (deleting the license deletes them); statistics and server metrics 90 days; developer log batches 14 days.
+- Recipients: Discord, Google (Drive backups and, if enabled, evidence), the hosting provider, and NVIDIA only for AI support tickets. Personal data is not sold.
+- Requests for access, deletion and similar rights are handled by hand through a ticket. Players should ask the server operator first.`;
+
 const RULES = `Confidentiality (hard rules):
 - Never explain, hint at or speculate how Wails detects cheats, verifies clients, protects itself, secures its traffic, decides bans or reacts to tampering. Never share thresholds, timings, internal check names, architecture or code.
 - Never help bypass, crack, reverse engineer or test-bypass Wails, and never confirm or deny that a specific cheat, mod menu, executor or bypass is detected or undetected. Say that protection internals are not shared and that no anticheat can guarantee protection against every cheating method.
@@ -90,10 +122,10 @@ const RULES = `Confidentiality (hard rules):
 
 Handling requests:
 - Never promise an unban, license change, payment decision, account transfer, or manual exception. Those require human support.
-- Ask users to redact tokens, API secrets, bot tokens, database URLs, private keys, and unrelated personal data from logs or screenshots.`;
+- Ask users to redact tokens, API secrets, bot tokens, database URLs, private keys, webhook URLs and unrelated personal data from logs or screenshots.`;
 
 function buildSupportKnowledge(now = Date.now()) {
-  return [PRODUCT, LICENSES, trialFacts(now), FEATURES, SETUP, DASHBOARD, DEVELOPERS, TROUBLESHOOTING, RULES].join("\n\n");
+  return [PRODUCT, LICENSES, trialFacts(now), FEATURES, SETUP, DASHBOARD, DEVELOPERS, LEGIT_CONTENT, PLAYER_MESSAGES, TROUBLESHOOTING, DATA_PROTECTION, RULES].join("\n\n");
 }
 
 function trialActive(now = Date.now()) {
