@@ -636,6 +636,50 @@ Panel/
 - **Identifier-Lookup (2026-10-21):** das Feld schlägt nach zwei Buchstaben Spieler vor (`usePlayerSuggestions`,
   derselbe `/players?search=`-Endpunkt mit `limit=8`, 180 ms entprellt); ein Vorschlag sucht den Spieler über
   seine License. Die Ergebnisse sind Karten (`components/player-lookup-card.tsx`).
+- **Spieler-Screenshots / Live-Karten (2026-10-21, von Claude; Owner-Auftrag, keine Detection; Panel in
+  `37581fb`, Resource-Seite nicht ausgerollt, nie auf einem FXServer oder echten Client gelaufen).** Der
+  Live-Tab der Players-Seite zeigt jeden Spieler als kleine Karte wie eine Multistream-Kachel (Bild,
+  FPS/Ping/Status, Name, Health, Fahrzeug oder Waffe); ein Klick öffnet einen Dialog mit Stream, Fakten und der
+  3D-Karte, die dem Spieler folgt. Die Tabelle bleibt hinter einem Cards/List-Schalter. Das Bild ist ein
+  Ingame-Screenshot alle 10 s, **nur solange ein Panel-Browser den Live-Tab offen hat**:
+  * **Lease statt Dauerbetrieb.** Der Browser erneuert bei sichtbarem Tab zur halben Laufzeit (~22 s)
+    `POST /licenses/:id/screenshots/lease` (45 s Laufzeit); `apps/server` schiebt sie als bestätigten Downstream-Typ `screenshot:lease` (höchstens
+    einmal pro 10 s und Lizenz) an die Resource. Ohne Lease fordert `server.lua` nichts an; sie läuft nach
+    ihrer Laufzeit von selbst ab (die Resource nimmt höchstens 120 s an). Die Route ist vom Audit-Ledger und vom Admin-Discord-Kanal
+    ausgenommen, sonst schriebe jede offene Seite eine Zeile pro Erneuerung.
+  * **Resource.** Der Block „Own closure“ hinter dem Watermark-Handler in `server.lua` (`P.screenshots`) fragt
+    reihum jeden zugelassenen Spieler mit bereitem Transport alle 10 s an (ein Request pro 125 ms, also höchstens
+    480/min; das Panel-Budget `playerScreenshot` in `work-rate-limits.ts` muss darüber bleiben, der Test pinnt es).
+    Der Request trägt eine Nonce (`wailsRoutingSecret`) als verschlüsseltes `screenshot_request`; `client.lua`
+    reicht sie an die NUI, `web/ui.js` zeichnet den gemeinsamen Capture auf 480×270, kodiert JPEG (Qualität
+    0,6 → 0,26, bis ≤ 40 KiB) und liefert über den NUI-Callback `screenshot_result` zurück (Page-Capability und
+    Nonce werden geprüft, eine Antwort pro Request). Weiter als `secureSend('screenshot', …, 'bulk', …,
+    'latent')`; der Server prüft Nonce, Connection-Epoch, Lease, Alphabet und Größe erneut, höchstens sechs
+    Uploads gleichzeitig, und gibt das Bild über `wailsSendPlayerScreenshot` an das Panel. Ein leerer Frame
+    (Fade, Ladebildschirm) wird nach dem normalen Intervall neu versucht, ein Capture-Fehler nach 30 s.
+    Die Capture wird nur über `stopCapturingIfIdle()` freigegeben (30 s nach der letzten Anfrage) und berührt
+    weder Viewer noch Qualitätswechsel oder Evidence.
+  * **Panel-Seite.** `ingress-api` prüft JPEG-Magic (`FF D8 FF … FF D9`, höchstens 40 KiB), gleicht gegen den
+    Live-Roster ab und legt das Bild zwei Minuten in Redis ab. **Nichts davon geht nach Postgres oder in den
+    Evidence-Store.** Über den Realtime-Kanal reist nur der Stempel (Server-ID, Epoch, Boot-ID, Zeit) als
+    `player:screenshot`, gesperrt wie der Roster über `PLAYERS_LOOKUP`; `apps/server` liefert die Bytes und
+    lehnt jede Anfrage ab, deren Epoch oder Boot-ID nicht zum Stempel passt, damit eine wiederverwendete
+    FiveM-ID nie das Bild des Vorgängers zeigt.
+  * **Vierstellenvertrag der Nachrichtenart `screenshot`:** `secureSend` in `client.lua`, `KIND_LIMITS` in
+    `ingress.js` (64 KiB, Burst 3; ein Überlauf ist `screenshot_rate_exceeded`, nur Log, nie Session-Ersatz),
+    `secureMessageHandlers` plus `RATE_LIMITS.screenshot` in `server.lua`. Das Push-Typ-Paar ist
+    `ALLOWED_DOWNSTREAM_PUSH_TYPES` (`ingress.js`) und die Listen in `downstream-delivery.ts` und `hub.ts`. Das Base64-Limit
+    54616 steht in `packages/types`, `server.lua`, `client.lua` und `ingress.js` und wird von
+    `scripts/test-player-screenshots.mjs` verglichen (echte Lua-VM für Scheduler und Relay, Mutationen).
+  * **Version gate.** `SCREENSHOT_MIN_VERSION` in `packages/types` ist ein Platzhalter (`0.4.28`): das Panel
+    erneuert nur für Server ab dieser Version eine Lease; ältere Resources ignorieren den unbekannten
+    Push-Typ ohnehin. **Beim Release auf die echte Versionsnummer setzen, erst Resource, dann Panel** (Regel Nr. 4).
+  * **Offen:** (1) `/privacy` (`lib/privacy-content.ts`) nennt nur Ban-Evidence, nicht diese Live-Bilder (zwei
+    Minuten Redis, nur für Staff mit Spielerzugriff); der Satz gehört mit dem Resource-Release hinein, nicht
+    vorher. (2) Kosten des zusätzlichen Capture-Betriebs auf schwacher GPU/CPU ungemessen: der Capture läuft
+    bis 30 s nach der letzten Anfrage, also nur während ein Panel-Browser die Seite offen hat.
+    (3) Livetest nötig: dass der gemeinsame Capture ein lesbares Bild liefert (`checkGameViewHealth`) und dass
+    ein Join mit offener Seite keine `Secure client transport failed`-Meldung auslöst.
 - **Multistream:** implementiert, aber **noch nicht gegen einen echten verbundenen Spieler getestet** –
   höchstes technisches Risiko im ganzen Feature. Video-Quelle ist `Wails/web/ui.js` (NUI-Page,
   `ui_page 'web/ui.html'`) mit einem reverse-engineerten WebGL-Trick ohne natives Modul und ohne externe

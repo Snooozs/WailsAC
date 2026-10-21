@@ -3539,6 +3539,7 @@ local RATE_LIMITS = {
     clientloaderack = { burst = 2048, window = 10000 },
     vehiclelock = { burst = 8, window = 10000 },
     routingsecret = { burst = 4, window = 30000 },
+    screenshot = { burst = 3, window = 10000 },
 }
 local rateBuckets = {}
 
@@ -11010,6 +11011,7 @@ WailsSessionSecurityPrivate.retryableEvidenceTransportFaults = {
 
 WailsSessionSecurityPrivate.logOnlyTransportFaults = {
     detection_report_rate_exceeded = true,
+    screenshot_rate_exceeded = true,
 }
 
 AddEventHandler(Wails.internalEvent('wails:transport:v2:violation'), function(
@@ -15915,6 +15917,169 @@ AddEventHandler(Wails.internalEvent('wails:push:license_watermark'), function(ca
     end
     logDev('watermark: written')
 end)
+
+-- Own closure: keeps the chunk's 200-locals budget untouched. SPACING_MS caps requests at 480/min,
+-- the budget of `playerScreenshot` in work-rate-limits.ts; change them together.
+;(function()
+    local P = WailsSessionSecurityPrivate
+    local S = {
+        INTERVAL_MS = 10000,
+        SPACING_MS = 125,
+        REPLY_TIMEOUT_MS = 8000,
+        FAILURE_BACKOFF_MS = 30000,
+        RETRY_NOT_READY_MS = 2000,
+        ROSTER_REFRESH_MS = 1000,
+        MIN_LEASE_SECONDS = 5,
+        MAX_LEASE_SECONDS = 120,
+        JPEG_BASE64_MIN = 16,
+        JPEG_BASE64_MAX = 54616, -- ceil(SCREENSHOT_MAX_JPEG_BYTES / 3) * 4, the same limit as ingress.js and the Panel
+        MAX_UPLOADS_IN_FLIGHT = 6,
+        leaseUntil = nil,
+        pending = {},
+        nextDue = {},
+        roster = {},
+        rosterAt = nil,
+        cursor = 0,
+        uploadsInFlight = 0,
+    }
+    P.screenshots = S
+
+    function S.leaseActive(now)
+        return S.leaseUntil ~= nil and not P.timerReached(now, S.leaseUntil)
+    end
+
+    function S.eligible(src, now)
+        local due = S.nextDue[src]
+        if due ~= nil and not P.timerReached(now, due) then return false end
+        if S.pending[src] ~= nil then return false end
+        if type(P.admittedAt[src]) ~= 'number' then return false end
+        local watch = transportWatch[src]
+        if not watch or not watch.ready or watch.banning then return false end
+        return GetPlayerName(src) ~= nil
+    end
+
+    function S.refreshRoster(now)
+        if S.rosterAt ~= nil and P.timerElapsed(now, S.rosterAt) < S.ROSTER_REFRESH_MS then return end
+        S.rosterAt = now
+        local roster = {}
+        for _, playerId in ipairs(GetPlayers()) do
+            local src = tonumber(playerId)
+            if src then roster[#roster + 1] = src end
+        end
+        S.roster = roster
+        for src, request in pairs(S.pending) do
+            if P.timerElapsed(now, request.at) >= S.REPLY_TIMEOUT_MS then S.pending[src] = nil end
+        end
+    end
+
+    function S.requestNext(now)
+        local roster = S.roster
+        local count = #roster
+        for step = 1, count do
+            local index = (S.cursor + step - 1) % count + 1
+            local src = roster[index]
+            if S.eligible(src, now) then
+                S.cursor = index
+                if not ingress():wailsIsConnected() then return end
+                local nonceOk, nonce = pcall(function() return ingress():wailsRoutingSecret() end)
+                if not nonceOk or type(nonce) ~= 'string' then return end
+                local epoch = P.connectionEpochs[src]
+                if epoch ~= nil and sendSecureControl(src, 'screenshot_request', { nonce = nonce }) then
+                    S.pending[src] = { nonce = nonce, epoch = epoch, at = now }
+                    S.nextDue[src] = now + S.INTERVAL_MS
+                else
+                    S.nextDue[src] = now + S.RETRY_NOT_READY_MS
+                end
+                return
+            end
+        end
+    end
+
+    CreateThread(function()
+        while true do
+            Wait(S.SPACING_MS)
+            if S.leaseUntil ~= nil then
+                local now = GetGameTimer()
+                if P.timerReached(now, S.leaseUntil) then
+                    S.leaseUntil = nil
+                    S.pending = {}
+                    S.nextDue = {}
+                    S.roster = {}
+                    S.rosterAt = nil
+                else
+                    S.refreshRoster(now)
+                    S.requestNext(now)
+                end
+            end
+        end
+    end)
+
+    AddEventHandler(Wails.internalEvent('wails:push:screenshot:lease'), function(capability, payloadJson)
+        if not guardInternalEvent(capability, 'wails:push:screenshot:lease') then return end
+        local data = decodeJsonTable(payloadJson)
+        local seconds = data and data.seconds
+        if type(seconds) ~= 'number'
+            or seconds ~= math.floor(seconds)
+            or seconds < S.MIN_LEASE_SECONDS
+            or seconds > S.MAX_LEASE_SECONDS
+        then
+            logDev('screenshot lease rejected: bad payload')
+            return
+        end
+        local now = GetGameTimer()
+        if not S.leaseActive(now) then logDev(('screenshot lease started for %d s'):format(seconds)) end
+        S.leaseUntil = now + seconds * 1000
+    end)
+
+    AddEventHandler('playerDropped', function()
+        local src = source
+        S.pending[src] = nil
+        S.nextDue[src] = nil
+    end)
+
+    secureMessageHandlers.screenshot = function(src, body)
+        if not allowRequest(src, 'screenshot') or type(body) ~= 'table' then return end
+        local request = S.pending[src]
+        if not request or body.nonce ~= request.nonce or request.epoch ~= P.connectionEpochs[src] then return end
+        S.pending[src] = nil -- one answer per request, whatever it says
+
+        local now = GetGameTimer()
+        if body.ok ~= true then
+            S.nextDue[src] = now + (body.reason == 'error' and S.FAILURE_BACKOFF_MS or S.INTERVAL_MS)
+            return
+        end
+        local jpeg = body.jpeg
+        if type(jpeg) ~= 'string'
+            or #jpeg < S.JPEG_BASE64_MIN
+            or #jpeg > S.JPEG_BASE64_MAX
+            or jpeg:find('[^A-Za-z0-9+/=]') ~= nil
+        then
+            return
+        end
+        if not S.leaseActive(now) or S.uploadsInFlight >= S.MAX_UPLOADS_IN_FLIGHT then return end
+
+        local encodeOk, payload = pcall(json.encode, {
+            serverId = src,
+            connectionEpoch = request.epoch,
+            resourceBootId = P.resourceBootId,
+            jpeg = jpeg,
+        })
+        if not encodeOk or type(payload) ~= 'string' then return end
+
+        S.uploadsInFlight = S.uploadsInFlight + 1
+        CreateThread(function()
+            local callOk, result = pcall(callIngress, function(payloadJson, requestId)
+                ingress():wailsSendPlayerScreenshot(payloadJson, requestId)
+            end, 10000, payload)
+            S.uploadsInFlight = S.uploadsInFlight - 1
+            if not callOk then
+                logDev('screenshot upload failed: ' .. tostring(result))
+            elseif type(result) == 'table' and result.ok ~= true and result.error ~= 'stale_player' then
+                logDev('screenshot upload rejected: ' .. tostring(result.error or 'unknown error'))
+            end
+        end)
+    end
+end)()
 
 ;(function()
     local rateWindows = {}

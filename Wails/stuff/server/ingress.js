@@ -158,6 +158,7 @@ const ALLOWED_DOWNSTREAM_PUSH_TYPES = new Set([
     'player:kick',
     'player:message',
     'player:watchNatives',
+    'screenshot:lease',
     'console:execute',
     'license_watermark',
 ]);
@@ -3499,6 +3500,9 @@ registerPrivateExport('wailsSyncPlayers', (playersJson, requestId) =>
 registerPrivateExport('wailsSyncLiveState', (playersJson, requestId) =>
     deliver(requestId, withTimeout(send('playerState', { players: JSON.parse(playersJson) }), 10000, 'playerState'))
 );
+registerPrivateExport('wailsSendPlayerScreenshot', (payloadJson, requestId) =>
+    deliver(requestId, withTimeout(send('playerScreenshot', JSON.parse(payloadJson)), 10000, 'playerScreenshot'))
+);
 registerPrivateExport('wailsEvidenceStart', (payloadJson) => evidenceStart(JSON.parse(payloadJson)));
 registerPrivateExport('wailsEvidenceChunk', (payloadJson) => evidenceChunk(JSON.parse(payloadJson)));
 registerPrivateExport('wailsCreateEvidenceCaptureId', (playerId, timerValue) =>
@@ -3741,6 +3745,9 @@ const WailsTransportV2 = (() => {
         // replaces the session: without this entry every join ended in "Secure client transport
         // failed" (2026-10-08, found on the owner's test server).
         routing_secret_ack: Object.freeze({ maxBytes: 1024, burst: 4 }),
+        // One JPEG (at most 40 KiB, 54616 base64 characters) per request. Exceeding the burst is only
+        // dropped, never a session replacement: a picture is not worth ending a join.
+        screenshot: Object.freeze({ maxBytes: 64 * 1024, burst: 3 }),
     });
     const MAX_UINT64 = (1n << 64n) - 1n;
     // Keep carrier names within conservative lengths while retaining distinct lanes for selective
@@ -4129,6 +4136,9 @@ const WailsTransportV2 = (() => {
             // report is not lost: an unacknowledged finding stays in the client's queue and rides the
             // heartbeat. Named apart so server.lua can log it without ending the session.
             return { ok: false, authenticated: false, error: 'detection_report_rate_exceeded' };
+        }
+        if (!kindBudget.ok && kindBudget.error === 'message_kind_rate_exceeded' && message.t === 'screenshot') {
+            return { ok: false, authenticated: false, error: 'screenshot_rate_exceeded' };
         }
         if (!kindBudget.ok) {
             // A valid peer can exceed a rate bucket because of queue retries or a rolling-deploy

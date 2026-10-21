@@ -23,8 +23,8 @@ const between = (source, start, end) => {
 const handlerBlock = between(
   serverLua,
   "WailsSessionSecurityPrivate.watermarkFilePath = 'stuff/server/.wails-watermark'",
-  "\n\n;(function()",
-);
+  "\nend)\n",
+) + "\nend)";
 assert.match(handlerBlock, /AddEventHandler\(Wails\.internalEvent\('wails:push:license_watermark'\), function\(capability, payloadJson\)/);
 assert.match(handlerBlock, /if not guardInternalEvent\(capability, 'wails:push:license_watermark'\) then return end/);
 // Never one of the checked/updated file sets - a watermark write must not be able to interact

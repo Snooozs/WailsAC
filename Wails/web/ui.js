@@ -2977,6 +2977,89 @@
     stopCapturingIfIdle();
   }
 
+  // Player screenshots (Panel Players page, AGENTS.md "Spieler-Screenshots"): reuses the shared
+  // capture, touches no viewer/quality/evidence path, releases only through stopCapturingIfIdle().
+  const SCREENSHOT_WIDTH = 480;
+  const SCREENSHOT_HEIGHT = 270;
+  // Same limit as SCREENSHOT_MAX_JPEG_BYTES in packages/types and KIND_LIMITS.screenshot in ingress.js.
+  const SCREENSHOT_MAX_JPEG_BYTES = 40 * 1024;
+  const SCREENSHOT_JPEG_QUALITIES = [0.6, 0.48, 0.36, 0.26];
+  const SCREENSHOT_CAPTURE_RELEASE_MS = 30_000;
+  const SCREENSHOT_REQUEST_TIMEOUT_MS = 10_000;
+  let screenshotBusy = false;
+  let screenshotCanvas = null;
+  let screenshotReleaseTimer = null;
+
+  function armScreenshotCaptureRelease() {
+    if (screenshotReleaseTimer) clearTimeout(screenshotReleaseTimer);
+    screenshotReleaseTimer = setTimeout(() => {
+      screenshotReleaseTimer = null;
+      if (!screenshotBusy) stopCapturingIfIdle();
+    }, SCREENSHOT_CAPTURE_RELEASE_MS);
+  }
+
+  function screenshotBlobToBase64(blob) {
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        const text = String(reader.result);
+        const comma = text.indexOf(',');
+        if (comma < 0) reject(new Error('screenshot_read_failed'));
+        else resolve(text.slice(comma + 1));
+      };
+      reader.onerror = () => reject(reader.error || new Error('screenshot_read_failed'));
+      reader.readAsDataURL(blob);
+    });
+  }
+
+  // null for a flat frame (fade, loading screen, dead hook): nothing to show, not an error.
+  async function captureScreenshotBlob() {
+    await ensureCapturing();
+    const source = captureCanvas;
+    if (!source || !gameView || !gameView.isAlive()) throw new Error('capture_unavailable');
+    if (!checkGameViewHealth(source, false)) return null;
+    if (!screenshotCanvas) {
+      screenshotCanvas = document.createElement('canvas');
+      screenshotCanvas.width = SCREENSHOT_WIDTH;
+      screenshotCanvas.height = SCREENSHOT_HEIGHT;
+    }
+    const context = screenshotCanvas.getContext('2d', { alpha: false });
+    if (!context) throw new Error('screenshot_canvas_unavailable');
+    context.drawImage(source, 0, 0, source.width, source.height, 0, 0, SCREENSHOT_WIDTH, SCREENSHOT_HEIGHT);
+    for (const quality of SCREENSHOT_JPEG_QUALITIES) {
+      const blob = await new Promise((resolve) => screenshotCanvas.toBlob(resolve, 'image/jpeg', quality));
+      if (!blob) throw new Error('screenshot_encode_failed');
+      if (blob.size <= SCREENSHOT_MAX_JPEG_BYTES) return blob;
+    }
+    throw new Error('screenshot_too_large');
+  }
+
+  async function handleScreenshotRequest(nonce) {
+    if (typeof nonce !== 'string' || !/^[0-9a-f]{32}$/.test(nonce)) return;
+    if (screenshotBusy) return;
+    screenshotBusy = true;
+    let result;
+    try {
+      const blob = await Promise.race([
+        captureScreenshotBlob(),
+        sleep(SCREENSHOT_REQUEST_TIMEOUT_MS).then(() => {
+          throw new Error('screenshot_timeout');
+        }),
+      ]);
+      result = blob ? { ok: true, jpeg: await screenshotBlobToBase64(blob) } : { ok: false, reason: 'blank' };
+    } catch (error) {
+      result = { ok: false, reason: 'error' };
+    } finally {
+      screenshotBusy = false;
+    }
+    armScreenshotCaptureRelease();
+    fetch(`https://${GetParentResourceName()}/screenshot_result`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json; charset=UTF-8' },
+      body: JSON.stringify({ browserCapability: webrtcBrowserCapability, nonce, ...result }),
+    }).catch(() => {});
+  }
+
   // =========================================================================
   // NUI message dispatch (Lua -> here, via SendNUIMessage in stuff/client/webrtc.lua)
   // =========================================================================
@@ -3031,6 +3114,9 @@
         break;
       case 'capture_evidence':
         captureEvidence(data.captureId);
+        break;
+      case 'capture_screenshot':
+        handleScreenshotRequest(data.nonce);
         break;
       case 'evidence_upload_ack':
         acceptEvidenceServerAck(data.captureId, data.nextChunk);

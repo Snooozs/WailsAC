@@ -8891,6 +8891,54 @@ secureControlHandlers.evidence_capture = function(data)
     return sendWebrtcNuiMessage({ type = 'capture_evidence', data = { captureId = data.captureId } })
 end
 
+-- Own closure: keeps the chunk's 200-locals budget untouched.
+;(function()
+    Trusted.screenshot = { pendingNonce = nil }
+    local JPEG_BASE64_MAX = 54616 -- same limit as ingress.js KIND_LIMITS.screenshot
+
+    secureControlHandlers.screenshot_request = function(data)
+        local nonce = data.nonce
+        if Trusted.type(nonce) ~= 'string'
+            or #nonce ~= 32
+            or Trusted.string.match(nonce, '^[0-9a-f]+$') == nil
+        then
+            return false, 'invalid_screenshot_request'
+        end
+        Trusted.screenshot.pendingNonce = nonce
+        return sendWebrtcNuiMessage({ type = 'capture_screenshot', data = { nonce = nonce } })
+    end
+
+    internalRegisterNUICallback('screenshot_result', function(data, cb)
+        if Trusted.type(data) ~= 'table'
+            or Trusted.type(webrtcBrowserCapability) ~= 'string'
+            or data.browserCapability ~= webrtcBrowserCapability
+            or Trusted.type(data.nonce) ~= 'string'
+            or data.nonce ~= Trusted.screenshot.pendingNonce
+        then
+            cb({ success = false, error = 'invalid_payload' })
+            return
+        end
+        Trusted.screenshot.pendingNonce = nil
+
+        local payload = { nonce = data.nonce, ok = data.ok == true }
+        if payload.ok then
+            if Trusted.type(data.jpeg) ~= 'string'
+                or #data.jpeg < 16
+                or #data.jpeg > JPEG_BASE64_MAX
+                or Trusted.string.find(data.jpeg, '[^A-Za-z0-9+/=]') ~= nil
+            then
+                cb({ success = false, error = 'invalid_image' })
+                return
+            end
+            payload.jpeg = data.jpeg
+        else
+            payload.reason = data.reason == 'error' and 'error' or 'blank'
+        end
+        local sent = secureSend('screenshot', payload, 'bulk', nil, nil, 'latent')
+        cb(sent and { success = true } or { success = false, error = 'transport_unavailable' })
+    end)
+end)()
+
 secureControlHandlers.webrtc_start_stream = function(data)
     return sendWebrtcNuiMessage({ type = 'start_stream', data = {
         streamId = data.streamId,
