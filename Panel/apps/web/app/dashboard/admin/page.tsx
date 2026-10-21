@@ -35,7 +35,7 @@ function SystemMetricsCard() {
                 <span>CPU ({metrics.cpu.cores} cores)</span>
                 <span>{metrics.cpu.percent}%</span>
               </div>
-              <Progress value={metrics.cpu.percent} className="h-1.5\" />
+              <Progress value={metrics.cpu.percent} className="h-1.5" />
             </div>
             <div className="space-y-1">
               <div className="flex justify-between text-xs text-muted-foreground">
@@ -44,7 +44,7 @@ function SystemMetricsCard() {
                   {metrics.ram.usedGB} / {metrics.ram.totalGB} GB
                 </span>
               </div>
-              <Progress value={metrics.ram.percent} className="h-1.5\" />
+              <Progress value={metrics.ram.percent} className="h-1.5" />
             </div>
             {metrics.disk.totalGB > 0 && (
               <div className="space-y-1">
@@ -54,7 +54,7 @@ function SystemMetricsCard() {
                     {metrics.disk.usedGB} / {metrics.disk.totalGB} GB
                   </span>
                 </div>
-                <Progress value={metrics.disk.percent} className="h-1.5\" />
+                <Progress value={metrics.disk.percent} className="h-1.5" />
               </div>
             )}
             <div className="flex justify-between text-xs text-muted-foreground">
@@ -79,13 +79,13 @@ function QuickActionsCard() {
         <CardTitle>Quick Actions</CardTitle>
       </CardHeader>
       <CardContent className="space-y-2">
-        <Button variant="outline" className="w-full justify-start\" nativeButton={false} render={<Link href="/dashboard/admin/users" />}>
+        <Button variant="outline" className="w-full justify-start" nativeButton={false} render={<Link href="/dashboard/admin/users" />}>
           <Users className="size-4" /> Manage users
         </Button>
-        <Button variant="outline" className="w-full justify-start\" nativeButton={false} render={<Link href="/dashboard/admin/servers" />}>
+        <Button variant="outline" className="w-full justify-start" nativeButton={false} render={<Link href="/dashboard/admin/servers" />}>
           <KeyRound className="size-4" /> Generate redemption keys
         </Button>
-        <Button variant="outline" className="w-full justify-start\" nativeButton={false} render={<Link href="/dashboard/admin/coupons" />}>
+        <Button variant="outline" className="w-full justify-start" nativeButton={false} render={<Link href="/dashboard/admin/coupons" />}>
           <Gift className="size-4" /> Manage coupons
         </Button>
       </CardContent>

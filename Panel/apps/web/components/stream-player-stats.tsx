@@ -79,8 +79,8 @@ export function StreamPlayerStats({
 
         {stats.isLoading ? (
           <div className="space-y-2" aria-label="Loading player stats">
-            <Skeleton className="h-12\" />
-            <Skeleton className="h-20\" />
+            <Skeleton className="h-12" />
+            <Skeleton className="h-20" />
           </div>
         ) : stats.isError || !stats.data ? (
           <p className="border border-destructive/30 p-2 text-xs text-destructive">

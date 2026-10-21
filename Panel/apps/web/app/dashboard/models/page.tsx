@@ -73,7 +73,7 @@ function ModelDetailDialog({ model }: { model: GtaModel }) {
             <p className="truncate font-mono text-sm">{model.name}</p>
             <p className="font-mono text-xs text-muted-foreground">{model.hash}</p>
           </div>
-          <Badge variant="outline" className="shrink-0\">
+          <Badge variant="outline" className="shrink-0">
             {CATEGORY_LABEL[model.category]}
           </Badge>
         </CardContent>

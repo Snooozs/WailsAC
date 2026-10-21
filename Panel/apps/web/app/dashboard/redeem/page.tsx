@@ -55,7 +55,7 @@ export default function RedeemPage() {
                 className="font-mono"
               />
             </div>
-            <Button className="w-full\" disabled={!key.trim() || redeem.isPending} onClick={submit}>
+            <Button className="w-full" disabled={!key.trim() || redeem.isPending} onClick={submit}>
               {redeem.isPending ? "Redeeming…" : "Redeem"}
             </Button>
           </CardContent>

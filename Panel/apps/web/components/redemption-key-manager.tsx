@@ -77,7 +77,7 @@ export function GenerateRedemptionKeysDialog() {
           <div className="space-y-2">
             <Label>Duration</Label>
             <Select value={duration} onValueChange={(value) => setDuration((value as RedemptionKeyDuration) ?? "month")}>
-              <SelectTrigger className="w-full\">
+              <SelectTrigger className="w-full">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>

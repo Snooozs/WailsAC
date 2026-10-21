@@ -47,7 +47,7 @@ export function NavUser({
               />
             }
           >
-            <UserAvatar image={user.image} className="h-8 w-8\" fallback={initials} />
+            <UserAvatar image={user.image} className="h-8 w-8" fallback={initials} />
             <div className="grid flex-1 text-left text-sm leading-tight">
               <span className="truncate font-semibold">{user.username}</span>
               <span className="truncate text-xs text-muted-foreground">{user.email}</span>
@@ -55,13 +55,13 @@ export function NavUser({
             <ChevronsUpDown className="ml-auto size-4" />
           </DropdownMenuTrigger>
           <DropdownMenuContent
-            className="w-(--anchor-width) min-w-56\"
+            className="w-(--anchor-width) min-w-56"
             side={isMobile ? "bottom" : "right"}
             align="end"
           >
             <DropdownMenuLabel className="p-0 font-normal">
               <div className="flex items-center gap-2 px-1 py-1.5 text-left text-sm">
-                <UserAvatar image={user.image} className="h-8 w-8\" fallback={initials} />
+                <UserAvatar image={user.image} className="h-8 w-8" fallback={initials} />
                 <div className="grid flex-1 text-left text-sm leading-tight">
                   <span className="truncate font-semibold">{user.username}</span>
                   <span className="truncate text-xs text-muted-foreground">{user.email}</span>

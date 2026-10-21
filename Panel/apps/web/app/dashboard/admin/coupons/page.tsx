@@ -81,7 +81,7 @@ function CreateCouponDialog() {
             <div className="space-y-2">
               <Label>Type</Label>
               <Select value={discountType} onValueChange={(v) => setDiscountType((v as "PERCENTAGE" | "FIXED") ?? "PERCENTAGE")}>
-                <SelectTrigger className="w-full\">
+                <SelectTrigger className="w-full">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>

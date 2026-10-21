@@ -38,7 +38,7 @@ function ServerCard({ license, info, isLoading }: { license: License; info?: Ser
           <span className="text-muted-foreground">Expires</span>
           <span>{license.expiresAt ? formatRelative(license.expiresAt) : "Never"}</span>
         </div>
-        <Button variant="outline" size="sm" className="w-full\" nativeButton={false} render={<Link href={`/dashboard/server/${license.id}`} />}>
+        <Button variant="outline" size="sm" className="w-full" nativeButton={false} render={<Link href={`/dashboard/server/${license.id}`} />}>
           Manage
         </Button>
       </CardContent>
@@ -53,7 +53,7 @@ export default function DashboardPage() {
 
   return (
     <div className="flex flex-1 flex-col">
-      <PageHeader title="Dashboard" description="Live numbers across every Wails server, plus your own servers" />
+      <PageHeader bleed title="Dashboard" description="Live numbers across every Wails server, plus your own servers" />
       <div className="flex-1 space-y-6 p-4 md:p-6">
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
           <StatCard label="Total bans" icon={Gavel} value={stats?.totalBans ?? 0} isLoading={statsLoading} />

@@ -36,7 +36,7 @@ function makeSprite(rgb: string) {
 
 const rnd = (a: number, b: number) => a + Math.random() * (b - a);
 
-export function ParticleField() {
+export function ParticleField({ className = "fx" }: { className?: string }) {
   const ref = useRef<HTMLCanvasElement>(null);
 
   useEffect(() => {
@@ -191,5 +191,5 @@ export function ParticleField() {
     };
   }, []);
 
-  return <canvas ref={ref} className="fx" aria-hidden="true" />;
+  return <canvas ref={ref} className={className} aria-hidden="true" />;
 }

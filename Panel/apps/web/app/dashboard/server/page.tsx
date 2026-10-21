@@ -47,7 +47,7 @@ export default function ServerListPage() {
 
   return (
     <div className="flex flex-1 flex-col">
-      <PageHeader title="Servers" description="All servers linked to your account" />
+      <PageHeader bleed title="Servers" description="All servers linked to your account" />
       <div className="flex-1 space-y-3 p-4 md:p-6">
         {isLoading
           ? Array.from({ length: 3 }).map((_, i) => <Skeleton key={i} className="h-24" />)
