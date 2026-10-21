@@ -2189,7 +2189,7 @@ function isIgnoredEvent(eventName) {
     "SetRunSprintMultiplierForPlayer", "SetSwimMultiplierForPlayer", "SetPedMoveRateOverride",
     "CreateCam", "CreateCamera", "CreateCamWithParams", "CreateCameraWithParams", "DestroyCam",
     "DestroyAllCams", "RenderScriptCams", "SetEntityInvincible", "SetPlayerInvincible", "SetEntityCanBeDamaged",
-    "SetWeaponRecoilShakeAmplitude",
+    "SetWeaponRecoilShakeAmplitude", "SetEntityProofs",
     "SetPedComponentVariation", "SetPedPropIndex", "ClearPedProp", "ClearAllPedProps",
     "SetPedRandomComponentVariation", "SetPedRandomProps", "SetPedDefaultComponentVariation",
     "SetVehicleNumberPlateText", "SetPedInfiniteAmmo", "SetPedInfiniteAmmoClip",
