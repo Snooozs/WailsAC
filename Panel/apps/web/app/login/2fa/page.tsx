@@ -6,7 +6,6 @@ import { useState } from "react";
 import { toast } from "sonner";
 
 import { AuthCard } from "@/components/auth-card";
-import { Button } from "@/components/ui/button";
 import { InputOTP, InputOTPGroup, InputOTPSlot } from "@/components/ui/input-otp";
 import { authClient } from "@/lib/auth-client";
 
@@ -32,22 +31,20 @@ export default function TwoFactorPage() {
       title="Two-factor code"
       description="Enter the 6-digit code from your authenticator app"
       footer={
-        <Link href="/login/recovery" className="text-primary hover:underline">
-          Lost access to your authenticator app?
-        </Link>
+        <Link href="/login/recovery">Lost access to your authenticator app?</Link>
       }
     >
-      <form className="flex flex-col items-center gap-4" onSubmit={handleSubmit}>
+      <form className="aform otp-form" onSubmit={handleSubmit}>
         <InputOTP maxLength={6} value={code} onChange={setCode}>
           <InputOTPGroup>
             {Array.from({ length: 6 }).map((_, i) => (
-              <InputOTPSlot key={i} index={i} />
+              <InputOTPSlot key={i} index={i} className="otp-slot" />
             ))}
           </InputOTPGroup>
         </InputOTP>
-        <Button type="submit" className="w-full rounded-none" disabled={code.length !== 6 || pending}>
+        <button type="submit" className="btn white lg" disabled={code.length !== 6 || pending}>
           {pending ? "Checking…" : "Confirm"}
-        </Button>
+        </button>
       </form>
     </AuthCard>
   );

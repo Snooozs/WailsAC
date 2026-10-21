@@ -523,13 +523,6 @@
   }
 }
 
-/* Auth pages. The landing page and the other public pages carry their own scoped styles in components/landing. */
-.site-glow {
-  background:
-    radial-gradient(55% 70% at 80% 45%, oklch(0.55 0.24 25 / 0.3), transparent 70%),
-    repeating-linear-gradient(115deg, transparent 0 46px, oklch(0.55 0.24 25 / 0.06) 46px 47px);
-}
-
 @media (prefers-reduced-motion: reduce) {
   [data-slot="sidebar-content"]
     :is([data-slot="sidebar-menu-button"], [data-slot="sidebar-menu-sub-button"])[data-active],

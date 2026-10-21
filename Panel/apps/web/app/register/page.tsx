@@ -5,7 +5,6 @@ import { useState } from "react";
 import { toast } from "sonner";
 
 import { AuthCard } from "@/components/auth-card";
-import { Button } from "@/components/ui/button";
 import { authClient } from "@/lib/auth-client";
 
 export default function RegisterPage() {
@@ -36,20 +35,13 @@ export default function RegisterPage() {
       footer={
         <>
           Already registered?{" "}
-          <Link href="/login" className="text-primary hover:underline">
-            Sign in with Discord
-          </Link>
+          <Link href="/login">Sign in with Discord</Link>
         </>
       }
     >
-      <Button
-        type="button"
-        className="h-12 w-full rounded-none font-display text-lg uppercase tracking-wide"
-        disabled={pending}
-        onClick={registerWithDiscord}
-      >
+      <button type="button" className="btn white lg" disabled={pending} onClick={registerWithDiscord}>
         {pending ? "Redirecting…" : "Register with Discord"}
-      </Button>
+      </button>
     </AuthCard>
   );
 }
