@@ -74,7 +74,7 @@ const configurationPage = read("Panel/apps/web/app/dashboard/server/[serverId]/c
 const serverDetailsPage = read("Panel/apps/web/app/dashboard/server/[serverId]/page.tsx");
 const adminsPage = read("Panel/apps/web/app/dashboard/server/[serverId]/admins/page.tsx");
 const docsPage = read("Panel/apps/web/app/docs/page.tsx");
-const publicNav = read("Panel/apps/web/components/public-nav.tsx");
+const publicNav = read("Panel/apps/web/components/landing/landing-nav.tsx");
 const appSidebar = read("Panel/apps/web/components/app-sidebar.tsx");
 const commandPalette = read("Panel/apps/web/components/command-palette.tsx");
 const bansPage = read("Panel/apps/web/app/dashboard/server/[serverId]/bans/page.tsx");
@@ -6190,8 +6190,8 @@ assert.match(
 // client re-sends a finding that keeps firing, and ingress.js names the case apart for this.
 assert.match(
   evidenceTransportRetryBlock,
-  /logOnlyTransportFaults = \{\s*detection_report_rate_exceeded = true,\s*\}/,
-  "only the over-budget detection report may be log-only at the transport violation handler",
+  /logOnlyTransportFaults = \{\s*detection_report_rate_exceeded = true,\s*screenshot_rate_exceeded = true,\s*\}/,
+  "only the over-budget detection report and the over-budget player screenshot may be log-only at the transport violation handler",
 );
 assert.match(
   evidenceTransportRetryBlock,

@@ -410,7 +410,7 @@ async function main() {
   // in the sources. A missing shim marker or a leftover v14 macro aborts the build.
   fs.rmSync(V15_DIR, { recursive: true, force: true });
   fs.mkdirSync(V15_DIR, { recursive: true });
-  const DEV_SHIM = /-- BEGIN LPH DEV SHIM[^\n]*\n[\s\S]*?-- END LPH DEV SHIM\n/;
+  const DEV_SHIM = /-- BEGIN LPH DEV SHIM[^\n]*\n[\s\S]*?-- END LPH DEV SHIM\r?\n/;
   for (const relativePath of LURAPH_FILES_REL) {
     const name = path.basename(relativePath);
     const verbatim = fs.readFileSync(path.join(OUT_DIR, relativePath), "utf8");
