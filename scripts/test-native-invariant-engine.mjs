@@ -7,9 +7,10 @@ import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const client = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "client", "client.lua"), "utf8");
-const server = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server", "server.lua"), "utf8");
-const ingress = fs.readFileSync(path.join(repoRoot, "Wails", "stuff", "server", "ingress.js"), "utf8");
+const readSource = (...parts) => fs.readFileSync(path.join(repoRoot, ...parts), "utf8").replace(/\r\n/g, "\n");
+const client = readSource("Wails", "stuff", "client", "client.lua");
+const server = readSource("Wails", "stuff", "server", "server.lua");
+const ingress = readSource("Wails", "stuff", "server", "ingress.js");
 
 for (const kind of ["equality", "implication", "exclusive", "range", "sequence", "cross-check"]) {
   assert.match(client, new RegExp(`rule\\.kind == '${kind.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}'`));
