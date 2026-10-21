@@ -18,6 +18,9 @@ const GTA_EXTENT = {
 const WORLD_WIDTH = GTA_EXTENT.maxX - GTA_EXTENT.minX;
 const WORLD_HEIGHT = GTA_EXTENT.maxY - GTA_EXTENT.minY;
 
+/** The world rectangle the map tiles cover, in GTA metres. Square, so one size serves both axes. */
+export const GTA_WORLD = { ...GTA_EXTENT, width: WORLD_WIDTH, height: WORLD_HEIGHT };
+
 export const MAP_TILE_SIZE = 256;
 export const MAP_MAX_ZOOM = 5;
 

@@ -592,10 +592,36 @@ Panel/
   server-seitig (OneSync, kein Client-Roundtrip). WS-Message-Typ `playerState` → Redis
   `license:{id}:live-players` (`EX 10`, bewusst kein Postgres, siehe `handlePlayerState` in
   `apps/ingress-api/src/handlers.ts`) → `players:live` an den Browser (`apps/web/lib/use-live-channel.ts`).
-  Map: aus dem Altprojekt geerbte Leaflet+`CRS.Simple`-Integration (`apps/web/components/gta-map.tsx`,
-  `apps/web/lib/map/coordinate-utils.ts`) mit den kopierten Tile-Assets
-  (`apps/web/public/map-tiles/{atlas,grid,satelite}`, 318 MB – bewusst 1:1 übernommene Bilder, keine
-  Logik).
+  Map: seit 2026-10-21 eine 3D-Karte statt der Leaflet-Karte (`/dashboard/server/[id]/map`, Eintrag
+  „Map“ in der Server-Navigation). Dieselben Tile-Assets (`apps/web/public/map-tiles/{atlas,grid,satelite}`,
+  318 MB – bewusst 1:1 übernommene Bilder), dazu three.js. Aufbau in `apps/web/lib/map3d/`:
+  `world.ts` (Szenenraum in Metern, x Ost, z Süd, y Höhe; Kachelmathematik; ein Test pinnt die
+  Übereinstimmung mit `lib/map/coordinate-utils.ts`), `terrain-layer.ts` (Quadtree-LOD über die Kacheln
+  der Stufen 0–5, Fallback auf die nächste fertige Elternkachel, Skirts gegen Risse, LRU-Cache von 420
+  Texturen), `shaders.ts`, `lighting.ts` (Tag, Goldene Stunde, Nacht), `player-layer.ts` (Pins, Trails,
+  Namensschilder über CSS2D, Glättung zwischen den 2-s-Updates), `engine.ts` (Kamera, Flüge, Picking),
+  UI in `components/map3d/`. three.js und die Engine laden nur auf dieser Seite (`next/dynamic`,
+  `ssr: false`). Die alte `components/gta-map.tsx` wird nicht mehr benutzt.
+  **Das Relief ist geschätzt, nicht gemessen.** Es gibt im Repo keine Höhendaten. `heights.bin` unter
+  `public/map-heights/` (Uint16 little endian, Zeile 0 = Norden, skaliert zwischen `minZ`/`maxZ` aus
+  `heights.json`, 1024², Wasser negativ, Land ≥ 0,6 m) erzeugt `apps/web/scripts/map-heights/derive-heights.mjs`
+  aus dem Wasserumriss des Atlas, dem Kontrast und der Helligkeit der Satellitenbilder und einer Rangfolge
+  der zerklüfteten Flächen: Gebirge im Norden, Vinewood Hills, flaches Los Santos stimmen grob, Einzelheiten
+  nicht. Spieler-Pins sitzen deshalb immer auf der gezeichneten Oberfläche (ihre Höhe zählt nur, wenn sie
+  mehr als 90 m darüber liegen), und `heights.json` trägt `"source": "estimated"`, das HUD zeigt dann
+  „Estimated“. Echte Höhen (ein In-Game-Scan mit `GetGroundZFor_3dCoord`) ersetzen die Datei ohne
+  Codeänderung; mit `"source": "measured"` verschwindet die Kennzeichnung. Fehlt die Datei, läuft die Karte
+  flach. **Nie auf einer schwachen GPU gemessen**, in der Vorschau lief sie in Software-Rendering.
+- **Models-Vorschaubilder (2026-10-21):** Fahrzeuge, Peds und Waffen laden ihr Bild live von
+  `docs.fivem.net` (nichts wird gespeichert oder weiterverteilt); dafür steht dieser eine Host in der
+  `img-src` der CSP (`lib/content-security-policy.ts`, ein Test pinnt die Liste der fremden Bild-Hosts) und die
+  Anfrage geht ohne Referrer raus. Objekte haben keine adressierbare Bildquelle: `gta-objects.xyz`, die alte
+  Quelle, leitet inzwischen auf eine Werbedomain um und darf **nicht** wieder in die CSP; die Vorschau-IDs der
+  PlebMasters Forge sind undurchsichtig (nicht der Namens-Hash). Objekte zeigen eine Platzhalter-Kachel und im
+  Dialog einen Link auf die Forge-Suche.
+- **Identifier-Lookup (2026-10-21):** das Feld schlägt nach zwei Buchstaben Spieler vor (`usePlayerSuggestions`,
+  derselbe `/players?search=`-Endpunkt mit `limit=8`, 180 ms entprellt); ein Vorschlag sucht den Spieler über
+  seine License. Die Ergebnisse sind Karten (`components/player-lookup-card.tsx`).
 - **Multistream:** implementiert, aber **noch nicht gegen einen echten verbundenen Spieler getestet** –
   höchstes technisches Risiko im ganzen Feature. Video-Quelle ist `Wails/web/ui.js` (NUI-Page,
   `ui_page 'web/ui.html'`) mit einem reverse-engineerten WebGL-Trick ohne natives Modul und ohne externe
