@@ -1,6 +1,19 @@
 "use client";
 
-import { ChevronLeft, ChevronRight, Copy, ImageOff, Search } from "lucide-react";
+import {
+  Box,
+  Car,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Crosshair,
+  ExternalLink,
+  Flame,
+  ImageOff,
+  Search,
+  UserRound,
+  type LucideIcon,
+} from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 
@@ -18,9 +31,25 @@ import {
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
-import { GTA_MODELS, gtaHashFormats, gtaModelImageUrl, type GtaModel, type GtaModelCategory } from "@/lib/gta-models";
+import {
+  GTA_MODELS,
+  gtaHashFormats,
+  gtaModelExternalPreview,
+  gtaModelImageUrl,
+  type GtaModel,
+  type GtaModelCategory,
+} from "@/lib/gta-models";
+import { cn } from "@/lib/utils";
 
 type Category = GtaModelCategory;
+
+const CATEGORY_ICON: Record<Category, LucideIcon> = {
+  vehicles: Car,
+  peds: UserRound,
+  weapons: Crosshair,
+  objects: Box,
+  explosions: Flame,
+};
 
 const CATEGORY_LABEL: Record<Category, string> = {
   vehicles: "Vehicles",
@@ -32,33 +61,45 @@ const CATEGORY_LABEL: Record<Category, string> = {
 
 const PAGE_SIZE = 60;
 
-function ModelImage({ model }: { model: GtaModel }) {
+const THUMB_FRAME =
+  "relative flex w-full items-center justify-center overflow-hidden bg-[radial-gradient(70%_90%_at_50%_0%,oklch(0.604_0.213_29/0.16),transparent_75%)] bg-muted/30";
+
+function ModelThumb({ model, className }: { model: GtaModel; className?: string }) {
   const url = gtaModelImageUrl(model);
   const [failed, setFailed] = useState(false);
+  const Icon = CATEGORY_ICON[model.category];
 
   if (!url || failed) {
+    const Fallback = url ? ImageOff : Icon;
     return (
-      <div className="flex h-40 items-center justify-center border bg-muted/40 text-muted-foreground">
-        <ImageOff className="size-8" />
+      <div className={cn(THUMB_FRAME, "text-muted-foreground/60", className)}>
+        <Fallback className="size-9" strokeWidth={1.4} />
       </div>
     );
   }
 
   return (
-    // Live hotlink to docs.fivem.net / gta-objects.xyz (see gtaModelImageUrl) - not a Next/Image
-    // asset since these are unpredictable third-party URLs we don't control or optimize.
-    // eslint-disable-next-line @next/next/no-img-element
-    <img
-      src={url}
-      alt={model.name}
-      className="h-40 w-full border object-contain bg-muted/40"
-      onError={() => setFailed(true)}
-    />
+    <div className={cn(THUMB_FRAME, className)}>
+      {/* Live hotlink to docs.fivem.net (see gtaModelImageUrl), not a Next/Image asset: the URL is
+          third-party and the CSP only allows that one host. The referrer is withheld so the panel
+          address never reaches it. */}
+      {/* eslint-disable-next-line @next/next/no-img-element */}
+      <img
+        src={url}
+        alt={model.name}
+        loading="lazy"
+        decoding="async"
+        referrerPolicy="no-referrer"
+        className="size-full object-contain p-2"
+        onError={() => setFailed(true)}
+      />
+    </div>
   );
 }
 
 function ModelDetailDialog({ model }: { model: GtaModel }) {
   const formats = gtaHashFormats(model.hash);
+  const externalPreview = gtaModelExternalPreview(model);
   const rows = [
     { label: "Hex", value: formats.hex },
     { label: "Decimal (unsigned)", value: formats.decimalUnsigned },
@@ -67,8 +108,13 @@ function ModelDetailDialog({ model }: { model: GtaModel }) {
 
   return (
     <Dialog>
-      <DialogTrigger render={<Card className="cursor-pointer transition-colors hover:bg-muted/40" />}>
-        <CardContent className="flex items-center justify-between py-3">
+      <DialogTrigger
+        render={
+          <Card className="cursor-pointer gap-0 py-0 text-left transition-colors hover:bg-muted/40 hover:ring-primary/30" />
+        }
+      >
+        <ModelThumb model={model} className="h-36 border-b" />
+        <CardContent className="flex items-center justify-between gap-2 py-3">
           <div className="min-w-0">
             <p className="truncate font-mono text-sm">{model.name}</p>
             <p className="font-mono text-xs text-muted-foreground">{model.hash}</p>
@@ -83,7 +129,17 @@ function ModelDetailDialog({ model }: { model: GtaModel }) {
           <DialogTitle className="font-mono">{model.name}</DialogTitle>
           <DialogDescription>{CATEGORY_LABEL[model.category]}</DialogDescription>
         </DialogHeader>
-        <ModelImage model={model} />
+        <ModelThumb model={model} className="h-56 rounded-lg border" />
+        {externalPreview && (
+          <Button
+            variant="outline"
+            size="sm"
+            nativeButton={false}
+            render={<a href={externalPreview} target="_blank" rel="noopener noreferrer" />}
+          >
+            <ExternalLink className="size-4" /> Preview on PlebMasters Forge
+          </Button>
+        )}
         <div className="space-y-2">
           {rows.map((row) => (
             <div key={row.label} className="flex items-center justify-between gap-3 border px-3 py-2">
@@ -166,7 +222,7 @@ export default function ModelsPage() {
         </Tabs>
       </div>
 
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
         {paginated.map((model) => (
           <ModelDetailDialog key={`${model.category}-${model.name}`} model={model} />
         ))}

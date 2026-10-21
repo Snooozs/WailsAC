@@ -39,25 +39,29 @@ export function gtaHashFormats(hash: string): { hex: string; decimalUnsigned: st
 }
 
 /**
- * Ported from the old project (WailsAC/Panel/apps/web/src/components/model-card.tsx) — never a
- * bundled asset, always a live hotlink to FiveM's own official docs site (vehicles/peds/weapons)
- * or gta-objects.xyz (a community-maintained prop gallery, for objects). Nothing is stored or
- * redistributed by us, so this sidesteps the Rockstar-asset-hosting concern entirely. Explosions
- * have no image source (they're type IDs, not real models) — callers should skip rendering an
- * <img> for that category.
+ * Preview images are never a bundled asset, always a live hotlink to FiveM's own docs site
+ * (vehicles, peds, weapons), so nothing is stored or redistributed by us. Objects have no image
+ * source we can address: the community galleries use opaque preview ids, and the one the old
+ * project used (gta-objects.xyz) now redirects to an ad domain, so it must not be allowed in the
+ * CSP again. Explosions are type IDs, not models. Callers skip the <img> for both and can link
+ * out with gtaModelExternalPreview.
  */
 export function gtaModelImageUrl(model: GtaModel): string | null {
-  const name = model.name.toLowerCase();
   switch (model.category) {
     case "vehicles":
-      return `https://docs.fivem.net/vehicles/${name}.webp`;
+      return `https://docs.fivem.net/vehicles/${model.name.toLowerCase()}.webp`;
     case "peds":
-      return `https://docs.fivem.net/peds/${name}.webp`;
+      return `https://docs.fivem.net/peds/${model.name.toLowerCase()}.webp`;
     case "weapons":
       return `https://docs.fivem.net/weapons/${model.name.toUpperCase()}.png`;
     case "objects":
-      return `https://gta-objects.xyz/gallery/objects/${name}.jpg`;
     case "explosions":
       return null;
   }
+}
+
+/** Search page on the PlebMasters Forge for an object: a link the user opens, not a hotlink. */
+export function gtaModelExternalPreview(model: GtaModel): string | null {
+  if (model.category !== "objects") return null;
+  return `https://forge.plebmasters.de/objects?search=${encodeURIComponent(model.name)}`;
 }

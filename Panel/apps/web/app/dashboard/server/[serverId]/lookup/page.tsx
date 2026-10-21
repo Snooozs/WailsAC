@@ -1,77 +1,86 @@
 "use client";
 
-import { Search } from "lucide-react";
+import { SearchX, UserSearch } from "lucide-react";
 import { useParams } from "next/navigation";
 import { useState } from "react";
 
 import { PageHeader } from "@/components/page-header";
-import { Badge } from "@/components/ui/badge";
+import { PlayerLookupCard, PlayerLookupSkeleton } from "@/components/player-lookup-card";
+import { PlayerSearchCombobox, type PlayerLookupTarget } from "@/components/player-search-combobox";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent } from "@/components/ui/card";
-import { Input } from "@/components/ui/input";
-import { formatDate, formatPlaytime } from "@/lib/format";
 import { usePlayers } from "@/lib/queries";
 
 export default function LookupPage() {
   const params = useParams<{ serverId: string }>();
   const [query, setQuery] = useState("");
-  const [submitted, setSubmitted] = useState("");
-  const { data: players } = usePlayers(params.serverId, submitted);
+  const [target, setTarget] = useState<PlayerLookupTarget | null>(null);
+  const { data: players, isLoading } = usePlayers(params.serverId, target?.term ?? "");
+
+  const submit = () => {
+    const term = query.trim();
+    setTarget(term ? { term, label: term } : null);
+  };
+
+  const results = target ? players : undefined;
 
   return (
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader title="Identifier Lookup" description="Search by any FiveM identifier or name" />
 
       <form
-        className="flex max-w-xl gap-2"
-        onSubmit={(e) => {
-          e.preventDefault();
-          setSubmitted(query);
+        className="flex max-w-3xl items-start gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
         }}
       >
-        <Input
-          placeholder="e.g. license2:..., fivem:..., or player name"
+        <PlayerSearchCombobox
+          licenseId={params.serverId}
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onValueChange={setQuery}
+          onSelect={(player) => {
+            setQuery(player.playerName);
+            setTarget({ term: player.playerLicense, label: player.playerName });
+          }}
+          onSubmit={submit}
         />
-        <Button type="submit">
-          <Search className="size-4" /> Search
+        <Button type="submit" className="h-11 rounded-xl px-5" disabled={!query.trim()}>
+          Look up
         </Button>
       </form>
 
-      {submitted && (
-        <div className="space-y-3">
-          {players?.length === 0 && (
-            <p className="text-sm text-muted-foreground">No matches for &quot;{submitted}&quot;.</p>
+      {!target && (
+        <div className="flex max-w-3xl flex-col items-center gap-3 rounded-2xl border border-dashed bg-card/40 px-6 py-14 text-center">
+          <span className="flex size-12 items-center justify-center rounded-full bg-primary/12 text-primary">
+            <UserSearch className="size-6" />
+          </span>
+          <p className="font-medium">Find a player</p>
+          <p className="max-w-md text-sm text-muted-foreground">
+            Type at least two letters of a name and pick a suggestion, or paste a full identifier such as a license,
+            Steam, Discord or HWID value.
+          </p>
+        </div>
+      )}
+
+      {target && isLoading && <PlayerLookupSkeleton />}
+
+      {target && !isLoading && results && (
+        <div className="max-w-5xl space-y-4">
+          {results.length > 0 && (
+            <p className="text-sm text-muted-foreground">
+              {results.length === 1 ? "1 player" : `${results.length} players`} found for{" "}
+              <span className="font-medium text-foreground">&quot;{target.label}&quot;</span>
+            </p>
           )}
-          {players?.map((player) => (
-            <Card key={player.id}>
-              <CardContent className="space-y-3 py-4">
-                <div className="flex items-center justify-between">
-                  <p className="font-semibold">{player.playerName}</p>
-                  {player.isBanned && (
-                    <Badge variant="outline" className="border-primary/50 text-primary">
-                      Banned
-                    </Badge>
-                  )}
-                </div>
-                <div className="grid gap-1.5 sm:grid-cols-2">
-                  {player.identifiers.map((id) => (
-                    <div key={id.value} className="flex items-center gap-2 font-mono text-xs text-muted-foreground">
-                      <Badge variant="outline">
-                        {id.type}
-                      </Badge>
-                      {id.value}
-                    </div>
-                  ))}
-                </div>
-                <div className="flex gap-6 text-xs text-muted-foreground">
-                  <span>Playtime: {formatPlaytime(player.playTimeMinutes)}</span>
-                  <span>First joined: {formatDate(player.firstJoin)}</span>
-                  <span>Last joined: {formatDate(player.lastJoin)}</span>
-                </div>
-              </CardContent>
-            </Card>
+          {results.length === 0 && (
+            <div className="flex max-w-3xl flex-col items-center gap-2 rounded-2xl border border-dashed bg-card/40 px-6 py-12 text-center">
+              <SearchX className="size-8 text-muted-foreground" />
+              <p className="font-medium">No matches for &quot;{target.label}&quot;</p>
+              <p className="text-sm text-muted-foreground">Check the spelling or try another identifier of the player.</p>
+            </div>
+          )}
+          {results.map((player) => (
+            <PlayerLookupCard key={player.id} player={player} />
           ))}
         </div>
       )}

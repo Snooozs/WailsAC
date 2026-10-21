@@ -207,8 +207,11 @@ export async function updatePolicy(
 // Players
 // ---------------------------------------------------------------------------
 
-export async function getPlayers(licenseId: string, search?: string): Promise<Player[]> {
-  const qs = search ? `?search=${encodeURIComponent(search)}` : "";
+export async function getPlayers(licenseId: string, search?: string, limit?: number): Promise<Player[]> {
+  const query = new URLSearchParams();
+  if (search) query.set("search", search);
+  if (limit) query.set("limit", String(limit));
+  const qs = query.size > 0 ? `?${query.toString()}` : "";
   return request(`/licenses/${licenseId}/players${qs}`);
 }
 

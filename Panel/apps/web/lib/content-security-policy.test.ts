@@ -25,6 +25,16 @@ describe("content security policy", () => {
     expect(policy).toContain("form-action 'self'");
   });
 
+  it("lets images load from FiveM's docs for the model previews and from no other third party", () => {
+    const policy = buildContentSecurityPolicy("n", false);
+    const imgSrc = policy.split("; ").find((part) => part.startsWith("img-src "))?.split(" ") ?? [];
+    const apiOrigin = new URL(process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001").origin;
+    expect(imgSrc.filter((source) => source.startsWith("https://") && source !== apiOrigin)).toEqual([
+      "https://cdn.discordapp.com",
+      "https://docs.fivem.net",
+    ]);
+  });
+
   it("creates a different base64 nonce for every response", () => {
     const first = createCspNonce();
     const second = createCspNonce();

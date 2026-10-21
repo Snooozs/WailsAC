@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
@@ -115,6 +115,21 @@ export function usePlayers(licenseId: string, search?: string) {
   return useQuery({
     queryKey: ["players", licenseId, search ?? ""],
     queryFn: () => api.getPlayers(licenseId, search),
+  });
+}
+
+export const PLAYER_SUGGESTION_MIN_CHARS = 2;
+export const PLAYER_SUGGESTION_LIMIT = 8;
+
+/** Autocomplete for the lookup field: the same search the lookup runs, capped to a handful of rows
+ *  and only once a few characters are typed. The previous list stays visible while the next one loads. */
+export function usePlayerSuggestions(licenseId: string, term: string) {
+  return useQuery({
+    queryKey: ["player-suggestions", licenseId, term],
+    queryFn: () => api.getPlayers(licenseId, term, PLAYER_SUGGESTION_LIMIT),
+    enabled: term.length >= PLAYER_SUGGESTION_MIN_CHARS,
+    placeholderData: keepPreviousData,
+    staleTime: 30_000,
   });
 }
 

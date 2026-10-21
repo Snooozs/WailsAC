@@ -15,7 +15,7 @@ export function buildContentSecurityPolicy(nonce: string, isDevelopment: boolean
     "base-uri 'self'",
     `script-src ${scriptSources.join(" ")}`,
     "style-src 'self' 'unsafe-inline'",
-    `img-src 'self' data: blob: https://cdn.discordapp.com ${apiOrigin}`,
+    `img-src 'self' data: blob: https://cdn.discordapp.com https://docs.fivem.net ${apiOrigin}`,
     "font-src 'self' data:",
     `connect-src 'self' ${apiOrigin} ${wsOrigin}`,
     `media-src 'self' blob: ${apiOrigin}`,
