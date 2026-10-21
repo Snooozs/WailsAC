@@ -601,7 +601,13 @@ Panel/
   Texturen), `shaders.ts`, `lighting.ts` (Tag, Goldene Stunde, Nacht), `player-layer.ts` (Spieler als Punkte
   konstanter Bildschirmgröße, Trails, Namensschilder über CSS2D, Glättung zwischen den 2-s-Updates;
   Treffer-Erkennung im Bildschirmraum, nicht per Raycast), `groups.ts` (Hotspots), `engine.ts` (Kamera,
-  Flüge, Picking), UI in `components/map3d/`.
+  Flüge, Picking), UI in `components/map3d/`. **Blickkegel:** hinter jedem Punkt liegt ein Fächer in die
+  Richtung des `heading` (GTA-Heading läuft gegen den Uhrzeigersinn: 0 Nord, 90 West, `headingDirection` in
+  `world.ts`, getestet). Er ist ein gedrehter Point-Sprite: der Vertex-Shader projiziert die Blickrichtung
+  auf den Bildschirm und gibt den Winkel weiter, so folgt der Kegel jeder Kamera-Drehung und -Neigung wie bei
+  Apple Karten. Sichtbar bis etwa 6,5 km Kamera-Abstand (davor ausgeblendet), beim gewählten Spieler immer;
+  Tote haben keinen, Hotspot-Mitglieder einen roten; abschaltbar mit „Facing“ im Layer-Panel.
+  **Falle:** `half` ist in GLSL ein reserviertes Wort, nie als Variablenname im Shader.
   **Hotspots (2026-10-21):** Spieler, die höchstens `hotspot` Meter (Standard 70, Regler 0–300, 0 = aus, im
   Layer-Panel) voneinander entfernt stehen, bilden verkettet eine Gruppe; ihre Punkte werden rot, dazu eine
   rote Glut mit Zähler, und die Spielerliste markiert sie. Gerechnet wird in `groups.ts` (reine Funktion,

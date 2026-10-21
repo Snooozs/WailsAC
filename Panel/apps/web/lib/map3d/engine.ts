@@ -312,6 +312,10 @@ export class Map3DEngine {
     this.players.setTrails(on);
   }
 
+  setHeadingCones(on: boolean): void {
+    this.players.setHeadingCones(on);
+  }
+
   // ---- picking -----------------------------------------------------------------------------------
 
   private ndc(event: PointerEvent | MouseEvent): THREE.Vector2 {

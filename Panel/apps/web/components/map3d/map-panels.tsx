@@ -7,6 +7,7 @@ import {
   Footprints,
   Minus,
   Mountain,
+  Navigation2,
   Plus,
   RotateCcw,
   Route,
@@ -91,7 +92,7 @@ function Toggle({ checked, onChange, icon: Icon, label }: { checked: boolean; on
       aria-checked={checked}
       onClick={() => onChange(!checked)}
       className={cn(
-        "flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-2.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60",
+        "flex min-w-0 items-center justify-center gap-1 rounded-xl border px-1.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60",
         checked ? "border-primary/60 bg-primary/20 text-white" : "border-white/10 bg-white/5 text-white/65 hover:bg-white/10"
       )}
     >
@@ -106,6 +107,8 @@ export type LayerState = {
   relief: number;
   labels: boolean;
   trails: boolean;
+  /** The fan in front of each dot that shows which way the player faces. */
+  heading: boolean;
   /** Metres within which players count as one hotspot; 0 turns it off. */
   hotspot: number;
 };
@@ -178,9 +181,10 @@ export function LayerPanel({
           className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/15 accent-[#ff2d2d]"
         />
       </div>
-      <div className="flex gap-2">
+      <div className="grid grid-cols-3 gap-1.5">
         <Toggle checked={state.labels} onChange={(labels) => onChange({ labels })} icon={Tag} label="Names" />
         <Toggle checked={state.trails} onChange={(trails) => onChange({ trails })} icon={Route} label="Trails" />
+        <Toggle checked={state.heading} onChange={(heading) => onChange({ heading })} icon={Navigation2} label="Facing" />
       </div>
     </div>
   );

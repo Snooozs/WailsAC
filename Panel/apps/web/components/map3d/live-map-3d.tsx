@@ -10,7 +10,7 @@ import { DEFAULT_GROUP_RADIUS, groupPlayers } from "@/lib/map3d/groups";
 import type { LivePlayerState } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const DEFAULT_LAYERS: LayerState = { style: "satelite", lighting: "day", relief: 1.4, labels: true, trails: true, hotspot: DEFAULT_GROUP_RADIUS };
+const DEFAULT_LAYERS: LayerState = { style: "satelite", lighting: "day", relief: 1.4, labels: true, trails: true, heading: true, hotspot: DEFAULT_GROUP_RADIUS };
 
 function hasWebGl(): boolean {
   try {
@@ -73,6 +73,7 @@ export function LiveMap3D({ licenseId, players }: { licenseId: string; players: 
     engine.setExaggeration(initial.relief);
     engine.setLabels(initial.labels);
     engine.setTrails(initial.trails);
+    engine.setHeadingCones(initial.heading);
     engine.setGroupRadius(initial.hotspot);
     engine.setPlayers(initialPlayers.map(toView));
     engine
@@ -108,6 +109,7 @@ export function LiveMap3D({ licenseId, players }: { licenseId: string; players: 
   useEffect(() => engineRef.current?.setExaggeration(layers.relief), [layers.relief]);
   useEffect(() => engineRef.current?.setLabels(layers.labels), [layers.labels]);
   useEffect(() => engineRef.current?.setTrails(layers.trails), [layers.trails]);
+  useEffect(() => engineRef.current?.setHeadingCones(layers.heading), [layers.heading]);
   useEffect(() => engineRef.current?.setGroupRadius(layers.hotspot), [layers.hotspot]);
   useEffect(() => engineRef.current?.setSelected(selectedId), [selectedId]);
   useEffect(() => engineRef.current?.follow(followId), [followId]);

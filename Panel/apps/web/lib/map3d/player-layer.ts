@@ -3,8 +3,8 @@ import { CSS2DObject } from "three/addons/renderers/CSS2DRenderer.js";
 
 import { DEFAULT_GROUP_RADIUS, groupPlayers, type PlayerGroup } from "@/lib/map3d/groups";
 import type { HeightField } from "@/lib/map3d/heightfield";
-import { DOT_FRAGMENT, DOT_VERTEX, HALO_FRAGMENT, HALO_VERTEX } from "@/lib/map3d/shaders";
-import { gtaToScene } from "@/lib/map3d/world";
+import { CONE_FRAGMENT, CONE_VERTEX, DOT_FRAGMENT, DOT_VERTEX, HALO_FRAGMENT, HALO_VERTEX } from "@/lib/map3d/shaders";
+import { gtaToScene, headingDirection } from "@/lib/map3d/world";
 
 export type PlayerStatus = "ON_FOOT" | "IN_VEHICLE" | "SWIMMING" | "DEAD";
 
@@ -30,6 +30,13 @@ export const STATUS_COLOR: Record<PlayerStatus, string> = {
 const DOT_COLOR: Record<PlayerStatus, string> = { ...STATUS_COLOR, DEAD: "#9ca3af" };
 const GROUP_COLOR = "#ff2d2d";
 
+// The view cone takes its own colour: a white dot would leave a white fan that vanishes on bright ground.
+const CONE_COLOR: Record<PlayerStatus, string> = { ON_FOOT: "#4da3ff", IN_VEHICLE: "#38bdf8", SWIMMING: "#2dd4bf", DEAD: "#9ca3af" };
+const CONE_LENGTH = 64;
+const SELECTED_CONE_LENGTH = 92;
+const CONE_VISIBLE_UNTIL = 6500;
+const CONE_FADE_RANGE = 3000;
+
 const DOT_SIZE = 30;
 const GROUP_DOT_SIZE = 34;
 const MIN_HALO_PIXELS = 58;
@@ -48,6 +55,7 @@ type Marker = {
   target: THREE.Vector3;
   shown: THREE.Vector3;
   gtaZ: number;
+  heading: number;
   fresh: boolean;
   grouped: boolean;
   label: CSS2DObject;
@@ -66,15 +74,19 @@ export class PlayerLayer {
   private readonly markers = new Map<number, Marker>();
   private readonly time = { value: 0 };
   private readonly scale = { value: 1 };
+  private readonly aspect = { value: 1 };
   private readonly dotMaterial: THREE.ShaderMaterial;
   private readonly haloMaterial: THREE.ShaderMaterial;
+  private readonly coneMaterial: THREE.ShaderMaterial;
   private readonly dots = new THREE.Points(new THREE.BufferGeometry());
   private readonly halos = new THREE.Points(new THREE.BufferGeometry());
+  private readonly cones = new THREE.Points(new THREE.BufferGeometry());
   private readonly badges: Badge[] = [];
   private groups: PlayerGroup[] = [];
   private groupRadius = DEFAULT_GROUP_RADIUS;
   private capacity = 0;
   private haloCapacity = 0;
+  private coneCapacity = 0;
   private selected: number | null = null;
   private hovered: number | null = null;
   private labels = true;
@@ -100,15 +112,25 @@ export class PlayerLayer {
       blending: THREE.AdditiveBlending,
       uniforms: { uTime: this.time, uScale: this.scale },
     });
+    this.coneMaterial = new THREE.ShaderMaterial({
+      vertexShader: CONE_VERTEX,
+      fragmentShader: CONE_FRAGMENT,
+      transparent: true,
+      depthTest: false,
+      depthWrite: false,
+      uniforms: { uScale: this.scale, uAspect: this.aspect },
+    });
     this.dots.material = this.dotMaterial;
     this.halos.material = this.haloMaterial;
-    for (const points of [this.dots, this.halos]) {
+    this.cones.material = this.coneMaterial;
+    for (const points of [this.dots, this.halos, this.cones]) {
       points.frustumCulled = false;
       points.geometry.setDrawRange(0, 0);
     }
     this.halos.renderOrder = 900;
+    this.cones.renderOrder = 950;
     this.dots.renderOrder = 1000;
-    this.group.add(this.halos, this.dots);
+    this.group.add(this.halos, this.cones, this.dots);
   }
 
   get count(): number {
@@ -125,6 +147,10 @@ export class PlayerLayer {
 
   setTrails(on: boolean): void {
     this.trails = on;
+  }
+
+  setHeadingCones(on: boolean): void {
+    this.cones.visible = on;
   }
 
   setSelected(id: number | null): void {
@@ -170,7 +196,7 @@ export class PlayerLayer {
   private createMarker(player: PlayerView): Marker {
     const element = document.createElement("div");
     element.className =
-      "pointer-events-none flex -translate-y-5 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/15 bg-black/65 px-1.5 py-0.5 text-[11px] font-medium text-white shadow-lg backdrop-blur-sm";
+      "pointer-events-none flex translate-x-4 items-center gap-1.5 whitespace-nowrap rounded-md border border-white/15 bg-black/65 px-1.5 py-0.5 text-[11px] font-medium text-white shadow-lg backdrop-blur-sm";
     const labelDot = document.createElement("span");
     labelDot.className = "size-1.5 rounded-full";
     const labelText = document.createElement("span");
@@ -194,6 +220,7 @@ export class PlayerLayer {
       target,
       shown: target.clone(),
       gtaZ: player.z,
+      heading: player.heading,
       fresh: true,
       grouped: false,
       label,
@@ -220,6 +247,7 @@ export class PlayerLayer {
       const [sx, , sz] = gtaToScene(player.x, player.y);
       marker.target.set(sx, 0, sz);
       marker.gtaZ = player.z;
+      marker.heading = Number.isFinite(player.heading) ? player.heading : 0;
       marker.name = player.name;
       marker.labelText.textContent = player.name;
     }
@@ -262,6 +290,17 @@ export class PlayerLayer {
     geometry.setAttribute("aSize", new THREE.BufferAttribute(new Float32Array(this.capacity), 1).setUsage(THREE.DynamicDrawUsage));
   }
 
+  private ensureConeCapacity(count: number): void {
+    if (count <= this.coneCapacity) return;
+    this.coneCapacity = Math.max(64, count * 2);
+    const geometry = this.cones.geometry;
+    geometry.setAttribute("position", new THREE.BufferAttribute(new Float32Array(this.coneCapacity * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    geometry.setAttribute("aColor", new THREE.BufferAttribute(new Float32Array(this.coneCapacity * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    geometry.setAttribute("aDir", new THREE.BufferAttribute(new Float32Array(this.coneCapacity * 3), 3).setUsage(THREE.DynamicDrawUsage));
+    geometry.setAttribute("aSize", new THREE.BufferAttribute(new Float32Array(this.coneCapacity), 1).setUsage(THREE.DynamicDrawUsage));
+    geometry.setAttribute("aAlpha", new THREE.BufferAttribute(new Float32Array(this.coneCapacity), 1).setUsage(THREE.DynamicDrawUsage));
+  }
+
   private ensureHaloCapacity(count: number): void {
     if (count <= this.haloCapacity) return;
     this.haloCapacity = Math.max(32, count * 2);
@@ -291,11 +330,20 @@ export class PlayerLayer {
     this.clock += dt;
     this.time.value = this.clock;
     this.scale.value = pixelRatio;
+    this.aspect.value = camera.aspect;
     const glide = 1 - Math.exp(-dt * 4.5);
     const metersPerPixelPerUnit = (2 * Math.tan((camera.fov * Math.PI) / 360)) / Math.max(1, viewportHeight);
     const maxHalo = Math.min(MAX_HALO_PIXELS, this.maxPointSize / Math.max(1, pixelRatio));
 
     this.ensureDotCapacity(this.markers.size);
+    this.ensureConeCapacity(this.markers.size);
+    const coneGeometry = this.cones.geometry;
+    const conePositions = coneGeometry.getAttribute("position") as THREE.BufferAttribute | undefined;
+    const coneColors = coneGeometry.getAttribute("aColor") as THREE.BufferAttribute | undefined;
+    const coneDirections = coneGeometry.getAttribute("aDir") as THREE.BufferAttribute | undefined;
+    const coneSizes = coneGeometry.getAttribute("aSize") as THREE.BufferAttribute | undefined;
+    const coneAlphas = coneGeometry.getAttribute("aAlpha") as THREE.BufferAttribute | undefined;
+    const maxCone = this.maxPointSize / Math.max(1, pixelRatio) / 2;
     const dotGeometry = this.dots.geometry;
     const positions = dotGeometry.getAttribute("position") as THREE.BufferAttribute | undefined;
     const colors = dotGeometry.getAttribute("aColor") as THREE.BufferAttribute | undefined;
@@ -305,6 +353,7 @@ export class PlayerLayer {
     const groupColor = new THREE.Color(GROUP_COLOR);
     const color = new THREE.Color();
     let index = 0;
+    let coneIndex = 0;
     for (const marker of this.markers.values()) {
       const surface = field.surface(marker.target.x, marker.target.z, exaggeration);
       const airborne = Math.max(0, marker.gtaZ - field.at(marker.target.x, marker.target.z) - AIRBORNE_SLACK);
@@ -329,6 +378,17 @@ export class PlayerLayer {
       }
 
       const distance = camera.position.distanceTo(marker.shown);
+      const coneAlpha = selected ? 1 : THREE.MathUtils.clamp((CONE_VISIBLE_UNTIL - distance) / CONE_FADE_RANGE, 0, 1);
+      if (marker.status !== "DEAD" && coneAlpha > 0.01 && conePositions && coneColors && coneDirections && coneSizes && coneAlphas) {
+        const [dx, dz] = headingDirection(marker.heading);
+        conePositions.setXYZ(coneIndex, marker.shown.x, marker.shown.y, marker.shown.z);
+        color.set(marker.grouped ? GROUP_COLOR : CONE_COLOR[marker.status]);
+        coneColors.setXYZ(coneIndex, color.r, color.g, color.b);
+        coneDirections.setXYZ(coneIndex, dx, 0, dz);
+        coneSizes.setX(coneIndex, Math.min(maxCone, selected ? SELECTED_CONE_LENGTH : CONE_LENGTH) * 2);
+        coneAlphas.setX(coneIndex, selected ? 1 : coneAlpha * 0.85);
+        coneIndex++;
+      }
       const crowded = marker.grouped && distance > GROUP_LABEL_DISTANCE;
       const showLabel = selected || hovered || (this.labels && distance < LABEL_DISTANCE && !crowded);
       marker.label.position.copy(marker.shown);
@@ -339,6 +399,8 @@ export class PlayerLayer {
     }
     dotGeometry.setDrawRange(0, index);
     for (const attribute of [positions, colors, states, sizes]) if (attribute) attribute.needsUpdate = true;
+    coneGeometry.setDrawRange(0, coneIndex);
+    for (const attribute of [conePositions, coneColors, coneDirections, coneSizes, coneAlphas]) if (attribute) attribute.needsUpdate = true;
 
     this.updateGroups(camera, metersPerPixelPerUnit, maxHalo);
   }
@@ -417,7 +479,9 @@ export class PlayerLayer {
     this.badges.length = 0;
     this.dots.geometry.dispose();
     this.halos.geometry.dispose();
+    this.cones.geometry.dispose();
     this.dotMaterial.dispose();
     this.haloMaterial.dispose();
+    this.coneMaterial.dispose();
   }
 }

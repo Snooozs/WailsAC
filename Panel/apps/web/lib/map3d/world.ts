@@ -26,6 +26,15 @@ export function sceneToGta(sceneX: number, sceneZ: number): { x: number; y: numb
   return { x: sceneX + CENTER_X, y: -sceneZ + CENTER_Y };
 }
 
+/**
+ * The way a player faces, as a unit vector in scene space. GTA headings run counter-clockwise from
+ * north: 0 faces north (-z), 90 faces west (-x), 180 south, 270 east.
+ */
+export function headingDirection(headingDegrees: number): [number, number] {
+  const radians = (headingDegrees * Math.PI) / 180;
+  return [-Math.sin(radians), -Math.cos(radians)];
+}
+
 export function tileSize(level: number): number {
   return WORLD_SIZE / 2 ** level;
 }

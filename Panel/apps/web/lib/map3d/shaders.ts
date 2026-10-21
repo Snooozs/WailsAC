@@ -248,3 +248,54 @@ void main() {
   #include <colorspace_fragment>
 }
 `;
+
+// The view cone: a fan that leaves the dot in the direction the player faces, like the heading beam in
+// Apple Maps. It is a point sprite turned on screen, so it follows the camera when the map rotates or
+// tilts: the vertex shader projects the heading direction and hands the resulting screen angle on.
+export const CONE_VERTEX = /* glsl */ `
+attribute vec3 aColor;
+attribute vec3 aDir;     // unit vector in scene space, y = 0
+attribute float aSize;   // pixels, twice the length of the fan
+attribute float aAlpha;
+uniform float uScale;
+uniform float uAspect;
+varying vec3 vColor;
+varying float vAlpha;
+varying float vAngle;
+
+void main() {
+  vColor = aColor;
+  vAlpha = aAlpha;
+  vec4 from = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  vec4 to = projectionMatrix * modelViewMatrix * vec4(position + aDir * 12.0, 1.0);
+  vec2 d = to.xy / to.w - from.xy / from.w;
+  d.x *= uAspect;
+  vAngle = length(d) < 1e-7 ? 1.5708 : atan(d.y, d.x);
+  gl_Position = from;
+  gl_PointSize = aSize * uScale;
+}
+`;
+
+export const CONE_FRAGMENT = /* glsl */ `
+varying vec3 vColor;
+varying float vAlpha;
+varying float vAngle;
+
+void main() {
+  vec2 p = gl_PointCoord * 2.0 - 1.0;
+  p.y = -p.y;
+  float c = cos(vAngle);
+  float s = sin(vAngle);
+  vec2 q = vec2(c * p.x + s * p.y, -s * p.x + c * p.y);
+  float r = length(q);
+  if (r > 1.0 || r < 0.01) discard;
+  float off = abs(atan(q.y, q.x));
+  float spread = 0.62;
+  float edge = 1.0 - smoothstep(spread - 0.2, spread, off);
+  float fade = 1.0 - smoothstep(0.12, 1.0, r);
+  float start = smoothstep(0.0, 0.1, r);
+  float alpha = edge * fade * start * 0.95 * vAlpha;
+  gl_FragColor = vec4(vColor, alpha);
+  #include <colorspace_fragment>
+}
+`;

@@ -9,6 +9,7 @@ import {
   shouldSplit,
   tileOrigin,
   tileSize,
+  headingDirection,
   tileUrl,
   worldUv,
 } from "@/lib/map3d/world";
@@ -48,6 +49,20 @@ describe("3D map world space", () => {
       expect(u).toBeCloseTo(lng / 256, 6);
       expect(v).toBeCloseTo(lat / 256, 6);
     }
+  });
+
+  it("turns a GTA heading into a direction: 0 north, 90 west, counter-clockwise", () => {
+    const close = (actual: [number, number], expected: [number, number]) => {
+      expect(actual[0]).toBeCloseTo(expected[0], 9);
+      expect(actual[1]).toBeCloseTo(expected[1], 9);
+    };
+    close(headingDirection(0), [0, -1]);
+    close(headingDirection(90), [-1, 0]);
+    close(headingDirection(180), [0, 1]);
+    close(headingDirection(270), [1, 0]);
+    close(headingDirection(360), [0, -1]);
+    const [x, z] = headingDirection(37);
+    expect(Math.hypot(x, z)).toBeCloseTo(1, 9);
   });
 
   it("lays tiles out the way the files are numbered", () => {
