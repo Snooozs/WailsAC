@@ -726,3 +726,70 @@ describe("public ban channel scope and duration", () => {
     expect(text).toContain("\n**Duration:** 7 days");
   });
 });
+
+describe("player connection messages", () => {
+  const joined = {
+    type: "player:joined",
+    data: { player: { id: 7, license: "license:abc", name: "Someone", ping: 31, health: 200, armor: 0, status: "ON_FOOT" } },
+  };
+  const playerRow = {
+    playerName: "Someone",
+    playTimeSeconds: 120,
+    identifiers: [{ type: "DISCORD", value: "discord:533330827287724050", isCurrent: true }],
+  };
+  const settingsFor = (licenseId: string, settings: Record<string, unknown>) => {
+    dbMock.license.findUnique.mockResolvedValue({
+      id: licenseId, serverName: "Wails Test", serverIp: "203.0.113.10", settings,
+    });
+  };
+
+  it("does not read the player, or wait for its identifiers, when no channel would get the message", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    // Logging is on and a connections webhook is saved, but connection logging itself is not.
+    settingsFor("license-connections-no-sink", {
+      EnableDiscordLogs: true, LogConnectionsToDiscord: false, ConnectionsWebhook: licenseBanUrl,
+    });
+
+    await observeLicenseDiscordEvent("license-connections-no-sink", joined);
+    await observeLicenseDiscordEvent("license-connections-no-sink", { ...joined, type: "player:left" });
+    await flushDiscordWebhookQueue();
+
+    expect(dbMock.player.findUnique).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+    // The persistent audit record is a separate duty and still happens.
+    expect(dbMock.auditEvent.create).toHaveBeenCalledTimes(2);
+  });
+
+  it("still reports a join to the staff players channel and lists the identifiers", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_PLAYERS = globalBanUrl;
+    settingsFor("license-connections-global", { EnableDiscordLogs: false });
+    dbMock.player.findUnique.mockResolvedValue(playerRow);
+
+    await observeLicenseDiscordEvent("license-connections-global", joined);
+    await flushDiscordWebhookQueue();
+
+    expect(dbMock.player.findUnique).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${globalBanUrl}?wait=true&with_components=true`);
+    expect(JSON.stringify(JSON.parse(String(fetchMock.mock.calls[0]![1].body)))).toContain("discord:533330827287724050");
+  });
+
+  it("still reports a join to the connections webhook of the license when connection logging is on", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    settingsFor("license-connections-own", {
+      EnableDiscordLogs: true, LogConnectionsToDiscord: true, ConnectionsWebhook: licenseBanUrl,
+    });
+    dbMock.player.findUnique.mockResolvedValue(playerRow);
+
+    await observeLicenseDiscordEvent("license-connections-own", joined);
+    await flushDiscordWebhookQueue();
+
+    expect(dbMock.player.findUnique).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0]![0])).toBe(`${licenseBanUrl}?wait=true&with_components=true`);
+  });
+});

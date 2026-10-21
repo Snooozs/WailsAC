@@ -323,8 +323,17 @@ async function recordPlayerIdentifiers(
   const returning = unique.filter((identifier) => knownKeys.has(identifierKey(identifier)));
   const fresh = unique.filter((identifier) => !knownKeys.has(identifierKey(identifier)));
 
+  // isCurrent is indexed, so every flip rewrites the row in all four indexes. An identifier that is
+  // current now and returns now keeps its flag and is only bumped below; the old pass cleared it
+  // here and set it again, two index rewrites per returning identifier on every join.
   await db.playerIdentifier.updateMany({
-    where: { playerId, isCurrent: true },
+    where: {
+      playerId,
+      isCurrent: true,
+      ...(returning.length > 0
+        ? { NOT: { OR: returning.map(({ type, value }) => ({ type, value })) } }
+        : {}),
+    },
     data: { isCurrent: false },
   });
   if (returning.length > 0) {

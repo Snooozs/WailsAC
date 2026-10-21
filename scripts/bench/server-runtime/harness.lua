@@ -20,8 +20,9 @@
 -- GetAllObjects) walk realistic sizes. Every replicated read is consistent with what the ghost
 -- reports, so no lane should ever judge.
 --
--- What it is not: an FXServer measurement. No combat, no entityCreating/weaponDamage/explosion
--- events, no Panel pushes after boot, other resources (and shared.lua's server branch in them) only
+-- What it is not: an FXServer measurement. No combat unless BENCH_DAMAGE_RATE asks for it, no
+-- explosion events, no entityCreating unless BENCH_ENTITY_RATE asks for it, no Panel pushes after boot, other resources
+-- (and shared.lua's server branch in them) only
 -- with --resources and only with the synthetic workload, no client-side shared.lua and no
 -- shared.js, no Node/V8 runtime (ingress.js is a fake,
 -- its real cost is not measured), no network latency beyond one frame, no evidence capture, no
@@ -34,7 +35,10 @@
 -- Run it through `npm run bench:server` (scripts/bench-server-runtime.mjs). Environment:
 -- BENCH_HOOK=<n> samples every n VM instructions, BENCH_FCLASS=1 lists virtualized functions,
 -- BENCH_FT=1 thread x function, BENCH_LINES=<linedefined> line-level for those functions,
--- BENCH_COUNTS=1 message/native counts, BENCH_VERBOSE=1 server prints and protocol traces.
+-- BENCH_COUNTS=1 message/native counts, BENCH_VERBOSE=1 server prints and protocol traces,
+-- BENCH_ENTITY_RATE=<n> entity creations per second for the whole server (see the block above the
+-- main loop; the runner then switches the spawn trio off, as new licenses have it).
+-- BENCH_DAMAGE_RATE=<n> weapon damage events (a gunfight) per second for the whole server.
 --
 -- usage: lua harness.lua <server.lua> <seconds> <profile> <players> <policy.lua> <resource dir>
 local io, dofile, os, require = io, dofile, os, require
@@ -1121,7 +1125,8 @@ local defaults = {
     GetVehicleDoorLockStatus = T(1), GetVehicleType = T('automobile'), GetVehicleNumberPlateText = T('BENCH001'),
     GetVehicleColours = function() return 0, 0 end, GetVehicleHandbrake = T(false),
     HasVehicleBeenOwnedByPlayer = function(v) local e = ent(v) return e ~= nil and e.driver ~= nil end,
-    GetSelectedPedWeapon = T(UNARMED), GetCurrentPedWeapon = function() return true, UNARMED end,
+    GetSelectedPedWeapon = function(h) local e = ent(h) return e and e.weapon or UNARMED end,
+    GetCurrentPedWeapon = function() return true, UNARMED end,
     GetPedScriptTaskCommand = T(0x811E343C), GetPedScriptTaskStage = T(3), GetPedSpecificTaskType = T(0),
     IsPedRagdoll = T(false), IsPedFatallyInjured = T(false), IsPedDeadOrDying = T(false), IsEntityDead = T(false),
     IsPedSwimming = T(false), IsPedHandcuffed = T(false), GetPedSourceOfDeath = T(0), GetPedCauseOfDeath = T(0),
@@ -2258,6 +2263,120 @@ if BENCH.resources > 0 then
     end
 end
 
+-- Entity creation events (BENCH_ENTITY_RATE per second for the whole server, default 0 = off, so the
+-- default run keeps its numbers). Every creation FXServer announces runs through Wails' entityCreating
+-- handler; on a busy server that is dozens a second (ambient population, customer scripts, props).
+-- The mix is deliberately plain: mostly ambient peds and vehicles (population 1-4), some released
+-- (5) and script-owned (6/7) vehicles, peds and objects, a few owned by someone other than the first
+-- owner (migration). The entity exists only for the duration of its event.
+do
+    local rate = tonumber(os.getenv('BENCH_ENTITY_RATE') or '0')
+    local acc, seed = 0, 0x2f6b9d1
+    local function r() seed = (seed * 1103515245 + 12345) % 2147483648 return seed / 2147483648 end
+    local MIX = {
+        { 0.50, 'ped', function() return 1 + math.floor(r() * 4) end },
+        { 0.20, 'vehicle', function() return 1 + math.floor(r() * 4) end },
+        { 0.08, 'ped', function() return 5 end },
+        { 0.06, 'vehicle', function() return 5 end },
+        { 0.07, 'vehicle', function() return 6 + math.floor(r() * 2) end },
+        { 0.04, 'ped', function() return 6 + math.floor(r() * 2) end },
+        { 0.05, 'object', function() return 7 end },
+    }
+    local models = { ped = { 'a_m_y_hipster_01', 's_m_y_cop_01', 'a_f_y_tourist_01' },
+        vehicle = { 'adder', 'sultan', 'blista', 'police' }, object = { 'prop_bench_01a', 'prop_cs_burger_01' } }
+    BENCH.entityEvents = 0
+    BENCH.driveEntities = function(dtMs)
+        if rate <= 0 or #W.connected == 0 then return end
+        acc = acc + rate * dtMs / 1000
+        while acc >= 1 do
+            acc = acc - 1
+            local owner = W.connected[math.floor(r() * #W.connected) + 1]
+            local roll, kind, popType = r(), nil, nil
+            for _, row in ipairs(MIX) do
+                roll = roll - row[1]
+                if roll <= 0 then kind, popType = row[2], row[3]() break end
+            end
+            if not kind then kind, popType = 'ped', 2 end
+            local list = models[kind]
+            local firstOwner = r() < 0.05 and W.connected[math.floor(r() * #W.connected) + 1] or owner
+            local at = W.players[owner].ped
+            local e = addEntity(kind, joaat(list[math.floor(r() * #list) + 1]),
+                at.x + (r() - 0.5) * 60, at.y + (r() - 0.5) * 60, GROUND_Z,
+                { popType = popType, owner = owner, firstOwner = firstOwner })
+            dispatchEvent('entityCreating', { e.handle, n = 1 }, '', nil, nil, false)
+            -- gone again at once: the creator records, which a later entity-lifetime scenario would
+            -- have to model, are dropped the way entityRemoved drops them
+            dispatchEvent('entityRemoved', { e.handle, n = 1 }, '', nil, nil, false)
+            local pool = kind == 'vehicle' and W.vehicles or kind == 'ped' and W.peds or W.objects
+            pool[#pool] = nil
+            W.entities[e.handle], W.byNetId[e.netId] = nil, nil
+            BENCH.entityEvents = BENCH.entityEvents + 1
+        end
+    end
+end
+
+-- Weapon damage events (BENCH_DAMAGE_RATE per second for the whole server, default 0 = off, so the
+-- default run keeps its numbers). A gunfight is the other place a busy server spends its time: every
+-- bullet that lands is a weaponDamageEvent that runs through Wails' handler. The shooter holds a pistol
+-- for the length of the event only (the 250ms loop never sees it, so the held-weapon lanes have nothing
+-- to judge), the payload is an ordinary pistol hit at close range, and the target is moved next to the
+-- shooter for the event and put back: 60% another player, 25% an ambient ped, 15% a parked vehicle.
+do
+    local rate = tonumber(os.getenv('BENCH_DAMAGE_RATE') or '0')
+    local acc, seed = 0, 0x5c3a9d7
+    local function r() seed = (seed * 1103515245 + 12345) % 2147483648 return seed / 2147483648 end
+    local PISTOL = joaat('WEAPON_PISTOL')
+    BENCH.damageEvents = 0
+    BENCH.driveDamage = function(dtMs)
+        if rate <= 0 or #W.connected < 2 then return end
+        -- healed only after a pause in the hits: a refill while an earlier hit is still being judged
+        -- would look like four hits without damage
+        for _, id in ipairs(W.connected) do
+            local ped = W.players[id].ped
+            if ped.health < 150 and nowMs - (ped.lastHitAt or 0) > 1500 then ped.health = 200 end
+        end
+        acc = acc + rate * dtMs / 1000
+        while acc >= 1 do
+            acc = acc - 1
+            local shooter = W.players[W.connected[math.floor(r() * #W.connected) + 1]]
+            if shooter and shooter.joined and not shooter.dropped and not shooter.vehicle then
+                local roll, target = r(), nil
+                if roll < 0.60 then
+                    local other = W.players[W.connected[math.floor(r() * #W.connected) + 1]]
+                    if other and other ~= shooter and other.joined and not other.dropped and not other.vehicle then
+                        target = other.ped
+                    end
+                elseif roll < 0.85 then
+                    target = W.peds[math.floor(r() * #W.peds) + 1]
+                else
+                    target = W.vehicles[math.floor(r() * #W.vehicles) + 1]
+                end
+                if target and target ~= shooter.ped then
+                    local at = shooter.ped
+                    local x, y, z = target.x, target.y, target.z
+                    target.x, target.y, target.z = at.x + 3.0, at.y, at.z
+                    at.weapon = PISTOL
+                    dispatchEvent('weaponDamageEvent', { shooter.id, {
+                        damageType = 3, weaponType = PISTOL, overrideDefaultDamage = false, hitEntityWeapon = false,
+                        hitWeaponAmmoAttachment = false, silenced = false, damageFlags = 524290, hasActionResult = false,
+                        actionResultName = 0, actionResultId = 0, weaponDamage = 26, hitGlobalId = target.netId,
+                        parentGlobalId = 0, damageTime = 12345, hitComponent = math.floor(r() * 21), willKill = false,
+                    }, n = 2 }, '', nil, nil, false)
+                    at.weapon = nil
+                    target.x, target.y, target.z = x, y, z
+                    -- A hit that lands costs health (a player who never lost any would look invincible
+                    -- to the server); the fight heals itself so nobody walks into the dead-player lanes.
+                    if target.player then
+                        target.health = target.health - 1
+                        target.lastHitAt = nowMs
+                    end
+                    BENCH.damageEvents = BENCH.damageEvents + 1
+                end
+            end
+        end
+    end
+end
+
 -- main loop
 local FRAME_MS = 16
 local endAt = nowMs + SIM_SECONDS * 1000
@@ -2293,6 +2412,7 @@ while nowMs < endAt do
     end
     if PH.phase == 'settle' or PH.phase == 'steady' then driveResourceTraffic(FRAME_MS) end
     updateWorld(FRAME_MS / 1000)
+    if PH.phase == 'settle' or PH.phase == 'steady' then BENCH.driveEntities(FRAME_MS) BENCH.driveDamage(FRAME_MS) end
     local runnable = {}
     for _, t in ipairs(threads) do
         if not t.dead and not t.parked and t.wake <= nowMs then runnable[#runnable + 1] = t end
@@ -2365,6 +2485,9 @@ if BENCH.resources > 0 and (BENCH.resourceSent or 0) > 0 then
     if delivered < BENCH.resourceSent * 0.97 then
         incident('ROUTING', ('only %d of %d resource events were delivered'):format(delivered, BENCH.resourceSent))
     end
+end
+if BENCH.damageEvents > 0 or BENCH.entityEvents > 0 then
+    print(string.format('SCENARIO EVENTS damage=%d entity=%d (whole run, warmup included)', BENCH.damageEvents, BENCH.entityEvents))
 end
 print(string.format('measured %.1fs (after %.0fs warmup), players=%d admitted=%d, gate=%s, incidents=%d',
     measuredSeconds, WARMUP_MS / 1000, PLAYER_COUNT, admitted, tostring(serverInternals.gateOpen()), #incidents))

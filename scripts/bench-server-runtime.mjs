@@ -67,7 +67,11 @@ const warmupMs = Number(process.env.BENCH_WARMUP_MS || String(20000 + players * 
 const dataDir = path.join(cacheDir, "data");
 fs.mkdirSync(dataDir, { recursive: true });
 const typesModule = path.join(root, "Panel/packages/types/src/index.ts");
-const policyFile = path.join(dataDir, `server-policy-${profile}.lua`);
+// With BENCH_ENTITY_RATE the harness creates script-owned entities without an installer intent, which
+// the spawn trio bans on sight. New licenses start with exactly these three off (NEW_LICENSE_DISABLED_
+// DETECTIONS), so the entity scenario runs with them off too; the default run is unchanged.
+const entityScenario = Number(process.env.BENCH_ENTITY_RATE || "0") > 0;
+const policyFile = path.join(dataDir, `server-policy-${profile}${entityScenario ? "-entities" : ""}.lua`);
 const snapshot = spawnSync(process.execPath, [
   "--experimental-strip-types",
   "--no-warnings",
@@ -79,6 +83,9 @@ const snapshot = spawnSync(process.execPath, [
   const configuration = Object.fromEntries(
     Object.keys(t.DEFAULT_LICENSE_CONFIGURATION).map((key) => [key, enabled]),
   );
+  if (${JSON.stringify(entityScenario)}) {
+    for (const key of ["SpawnVehicle", "SpawnPed", "SpawnObject"]) configuration[key] = false;
+  }
   // Two bypass groups like a real server has them: staff (all detections; player 1 is a member)
   // and a scoped group. The harness derives player n's license as 40 hex digits of n.
   const license = (n) => "license:" + n.toString(16).padStart(40, "0");
