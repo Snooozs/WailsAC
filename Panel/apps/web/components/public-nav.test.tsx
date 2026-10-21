@@ -11,6 +11,12 @@ vi.mock("@/lib/auth-client", () => ({
   useSession: authMocks.useSession,
 }));
 
+// next/font only works through the Next compiler, so the font loaders are stubbed out here.
+vi.mock("@/components/landing/fonts", () => ({
+  geist: { variable: "" },
+  geistMono: { variable: "" },
+}));
+
 describe("PublicNav session actions", () => {
   afterEach(() => {
     cleanup();
@@ -25,9 +31,9 @@ describe("PublicNav session actions", () => {
 
     render(<PublicNav />);
 
-    expect(screen.getByRole("button", { name: /dashboard/i })).toHaveAttribute("href", "/dashboard");
-    expect(screen.queryByRole("button", { name: "Login" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Register" })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /dashboard/i })).toHaveAttribute("href", "/dashboard");
+    expect(screen.queryByRole("link", { name: "Log in" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Register" })).not.toBeInTheDocument();
   });
 
   it("shows login and registration only to guests", () => {
@@ -35,9 +41,10 @@ describe("PublicNav session actions", () => {
 
     render(<PublicNav />);
 
-    expect(screen.getByRole("button", { name: "Login" })).toHaveAttribute("href", "/login");
-    expect(screen.getByRole("button", { name: "Register" })).toHaveAttribute("href", "/register");
-    expect(screen.queryByRole("button", { name: /dashboard/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Log in" })).toHaveAttribute("href", "/login");
+    expect(screen.getByRole("link", { name: "Register" })).toHaveAttribute("href", "/register");
+    expect(screen.queryByRole("link", { name: /dashboard/i })).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "Get access" })).toHaveAttribute("href", "/shop");
     expect(screen.queryByText(/fight chat control/i)).not.toBeInTheDocument();
     expect(screen.queryByLabelText(/recommended privacy tools/i)).not.toBeInTheDocument();
   });
@@ -48,7 +55,7 @@ describe("PublicNav session actions", () => {
     render(<PublicNav />);
 
     expect(screen.getByTestId("public-session-loading")).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Login" })).not.toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Register" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Log in" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "Register" })).not.toBeInTheDocument();
   });
 });

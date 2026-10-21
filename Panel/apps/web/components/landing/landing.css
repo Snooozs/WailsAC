@@ -363,3 +363,8 @@ html:has(.lp) { scroll-behavior: smooth; }
 }
 .lp .btn.skeleton { width: 150px; padding: 0; border-color: var(--lp-line-soft); background: rgba(255, 255, 255, 0.03); pointer-events: none; }
 .lp .ans ol { list-style: decimal; }
+
+/* Nav and footer on the other public pages: same look, but the page body stays outside .lp. */
+.lp.lp-chrome { min-height: 0; background: transparent; overflow: visible; }
+.lp .nav-spacer { height: 76px; }
+.lp.lp-chrome footer { margin-top: 0; }

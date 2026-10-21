@@ -8,14 +8,16 @@ import { useSession } from "@/lib/auth-client";
 
 import { Ico } from "./icons";
 
-const LINKS = [
-  { href: "/#clips", label: "Clips" },
-  { href: "/#faq", label: "FAQ" },
-  { href: "/#access", label: "Get access" },
-  { href: "/docs", label: "Docs" },
-];
+import "./landing.css";
 
-export function LandingNav() {
+export function LandingNav({ accessHref = "/#access" }: { accessHref?: string }) {
+  const links = [
+    { href: "/#clips", label: "Clips" },
+    { href: "/#faq", label: "FAQ" },
+    { href: accessHref, label: "Get access" },
+    { href: "/docs", label: "Docs" },
+  ];
+
   const { data: session, isPending } = useSession();
   const [scrolled, setScrolled] = useState(false);
 
@@ -34,7 +36,7 @@ export function LandingNav() {
           Wails
         </Link>
         <div className="links">
-          {LINKS.map((link) => (
+          {links.map((link) => (
             <Link key={link.href} href={link.href}>
               {link.label}
             </Link>
