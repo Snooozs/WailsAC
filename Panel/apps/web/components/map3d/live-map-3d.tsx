@@ -1,6 +1,6 @@
 "use client";
 
-import { Layers, Loader2, TriangleAlert, Users } from "lucide-react";
+import { Layers, Loader2, LocateFixed, TriangleAlert, Users } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { CoordinateReadout, GLASS, LayerPanel, NavControls, PlayerPanel, type LayerState } from "@/components/map3d/map-panels";
@@ -35,7 +35,21 @@ function toView(player: LivePlayerState): PlayerView {
 /** A FiveM source id is reused after a disconnect, so a selection is the id together with the license behind it. */
 type Selection = { id: number; license: string };
 
-export function LiveMap3D({ licenseId, players }: { licenseId: string; players: LivePlayerState[] }) {
+/**
+ * The 3D map. In `compact` mode it is a small view that follows one player (`focusPlayerId`):
+ * no panels, only the navigation buttons, for use beside a live stream.
+ */
+export function LiveMap3D({
+  licenseId,
+  players,
+  focusPlayerId,
+  compact = false,
+}: {
+  licenseId: string;
+  players: LivePlayerState[];
+  focusPlayerId?: number;
+  compact?: boolean;
+}) {
   const containerRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<Map3DEngine | null>(null);
   const [supported] = useState(() => (typeof document === "undefined" ? true : hasWebGl()));
@@ -88,9 +102,20 @@ export function LiveMap3D({ licenseId, players }: { licenseId: string; players: 
     };
   }, [supported]);
 
-  const selectedPlayer = selection ? players.find((player) => player.id === selection.id && player.license === selection.license) ?? null : null;
+  const focused = focusPlayerId === undefined ? null : (players.find((player) => player.id === focusPlayerId) ?? null);
+  const picked = selection ? (players.find((player) => player.id === selection.id && player.license === selection.license) ?? null) : null;
+  const selectedPlayer = compact ? focused : picked;
   const selectedId = selectedPlayer?.id ?? null;
-  const followId = following ? selectedId : null;
+  const followId = compact ? selectedId : following ? selectedId : null;
+
+  const placedFor = useRef<number | null>(null);
+  useEffect(() => {
+    if (!compact || !focused || placedFor.current === focused.id) return;
+    const engine = engineRef.current;
+    if (!engine) return;
+    placedFor.current = focused.id;
+    engine.flyToGta(focused.position.x, focused.position.y, { distance: 420, pitch: 55 }, false);
+  }, [compact, focused]);
 
   const groups = useMemo(
     () => groupPlayers(players.map((player) => ({ id: player.id, x: player.position.x, z: player.position.y })), layers.hotspot),
@@ -143,6 +168,17 @@ export function LiveMap3D({ licenseId, players }: { licenseId: string; players: 
       <div ref={containerRef} className="absolute inset-0" />
 
       <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between gap-3 p-3">
+        {compact ? (
+          <div className="flex min-h-0 flex-1 items-start">
+            {focused ? (
+              <span className={cn(GLASS, "flex items-center gap-2 px-3 py-1.5 text-xs")}>
+                <LocateFixed className="size-3.5 text-primary" /> Following {focused.name}
+              </span>
+            ) : (
+              <span className={cn(GLASS, "px-3 py-1.5 text-xs text-white/70")}>This player is no longer connected</span>
+            )}
+          </div>
+        ) : (
         <div className="flex min-h-0 flex-1 items-start justify-between gap-3">
           <div className={cn("pointer-events-auto flex-col gap-2", selectedPlayer ? "hidden @4xl:flex" : "flex")}>
             {showLayers ? (
@@ -184,6 +220,7 @@ export function LiveMap3D({ licenseId, players }: { licenseId: string; players: 
             )}
           </div>
         </div>
+        )}
         <div className="flex items-end justify-between gap-3">
           <div className="pointer-events-auto flex items-end gap-2">
             <NavControls
@@ -199,7 +236,7 @@ export function LiveMap3D({ licenseId, players }: { licenseId: string; players: 
             />
             <CoordinateReadout cursor={cursor} />
           </div>
-          <p className="pointer-events-none hidden text-[11px] text-white/40 md:block">Drag to pan · right-drag to rotate · scroll to zoom · click a dot for the live view</p>
+          {!compact && <p className="pointer-events-none hidden text-[11px] text-white/40 md:block">Drag to pan · right-drag to rotate · scroll to zoom · click a dot for the live view</p>}
         </div>
       </div>
 

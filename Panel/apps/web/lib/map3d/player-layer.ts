@@ -138,7 +138,10 @@ export class PlayerLayer {
   }
 
   position(id: number): THREE.Vector3 | null {
-    return this.markers.get(id)?.shown ?? null;
+    const marker = this.markers.get(id);
+    if (!marker) return null;
+    // A marker that has not been through its first update is still at the origin: its target is the truth.
+    return marker.fresh ? marker.target : marker.shown;
   }
 
   setLabels(on: boolean): void {

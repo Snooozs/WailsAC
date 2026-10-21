@@ -1451,3 +1451,61 @@ export const EVENT_ROUTE_EVENT_NAME_MAX = 160;
 export const EVENT_ROUTE_RESOURCE_NAME_MAX = 128;
 export const EVENT_ROUTE_SOURCE_FILE_MAX = 256;
 
+
+/**
+ * Player screenshots (2026-10-21). While a staff browser has the Players page open, the Panel renews
+ * a short lease; the resource then has each connected player's client capture one small JPEG every
+ * SCREENSHOT_INTERVAL_MS and uploads it. Nothing is captured without a lease.
+ */
+export const SCREENSHOT_INTERVAL_MS = 10_000;
+export const SCREENSHOT_LEASE_SECONDS = 45;
+/** How long the latest screenshot of a connection stays fetchable. */
+export const SCREENSHOT_MAX_AGE_MS = 90_000;
+/** Largest JPEG a client may send, in bytes. The resource, ingress and Panel all enforce it. */
+export const SCREENSHOT_MAX_JPEG_BYTES = 40 * 1024;
+/** First resource release that understands the screenshot lease and sends screenshots. The Panel
+ * only renews a lease for a server at or above it, because a resource without the push type would
+ * just ignore it. Set it to the version this change is actually published as (Regel Nr. 4). */
+export const SCREENSHOT_MIN_VERSION = "0.4.28";
+
+/** One fetchable screenshot, named by the connection it belongs to rather than by a player identifier. */
+export type ScreenshotStamp = {
+  serverId: number;
+  connectionEpoch: number;
+  resourceBootId: string;
+  /** Unix milliseconds the Panel stored it. */
+  at: number;
+  bytes: number;
+};
+
+export function screenshotKey(stamp: Pick<ScreenshotStamp, "serverId" | "connectionEpoch" | "resourceBootId">): string {
+  return `${stamp.serverId}:${stamp.connectionEpoch}:${stamp.resourceBootId}`;
+}
+
+export function supportsScreenshots(resourceVersion: string | null | undefined): boolean {
+  return Boolean(resourceVersion) && compareWailsVersions(resourceVersion as string, SCREENSHOT_MIN_VERSION) >= 0;
+}
+
+/** Base64 characters that can carry SCREENSHOT_MAX_JPEG_BYTES (every three bytes become four). */
+export const SCREENSHOT_MAX_BASE64_CHARS = Math.ceil(SCREENSHOT_MAX_JPEG_BYTES / 3) * 4;
+/** Redis lifetime of a stored screenshot; a little over SCREENSHOT_MAX_AGE_MS so a late read still finds it. */
+export const SCREENSHOT_REDIS_TTL_SECONDS = 120;
+/** One lease push per license per window, however many staff browsers renew at once. */
+export const SCREENSHOT_LEASE_PUSH_COOLDOWN_SECONDS = 10;
+
+// apps/server reads what apps/ingress-api writes; the two share no runtime code, so both build the
+// Redis keys through these two functions instead of repeating the template.
+/** Hash of every connection's latest stamp, field = server id. */
+export function screenshotIndexKey(licenseId: string): string {
+  return `license:${licenseId}:screenshots`;
+}
+
+/** The JPEG bytes of one connection's latest screenshot. Naming the connection in the key means a
+ * reused FiveM server id can never be served the previous player's picture. */
+export function screenshotImageKey(licenseId: string, stamp: Pick<ScreenshotStamp, "serverId" | "connectionEpoch" | "resourceBootId">): string {
+  return `license:${licenseId}:screenshot:${screenshotKey(stamp)}`;
+}
+
+export function screenshotLeaseCooldownKey(licenseId: string): string {
+  return `license:${licenseId}:screenshot-lease-push`;
+}

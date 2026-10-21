@@ -973,9 +973,14 @@ function redactAuditValue(value: unknown, depth = 0): unknown {
   return result;
 }
 
+// A heartbeat, not an action: an open Players page renews its screenshot lease every few seconds, which
+// would otherwise fill the audit ledger and the admin Discord channel with one row per renewal.
+const UNAUDITED_PANEL_ROUTES = /^\/api\/licenses\/[^/]+\/screenshots\/lease$/;
+
 export const discordAuditMiddleware: RequestHandler = (req, res, next) => {
   const method = req.method.toUpperCase();
   const startedAt = Date.now();
+  if (UNAUDITED_PANEL_ROUTES.test(req.originalUrl.split("?")[0] ?? "")) return next();
   const skipDedicatedChannel = /^\/api\/(?:tickets|chat)(?:\/|$)/.test(req.originalUrl);
 
   res.on("finish", () => {

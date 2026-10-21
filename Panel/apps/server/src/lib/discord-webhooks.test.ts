@@ -116,6 +116,55 @@ describe("persistent panel audit", () => {
   });
 });
 
+describe("unaudited heartbeat routes", () => {
+  it("does not write an audit row or a Discord log for a screenshot lease renewal", async () => {
+    const fetchMock = successfulFetch();
+    vi.stubGlobal("fetch", fetchMock);
+    process.env.DISCORD_WEBHOOK_ADMIN = globalBanUrl;
+    const response = Object.assign(new EventEmitter(), { statusCode: 200 });
+    const next = vi.fn();
+    discordAuditMiddleware(
+      {
+        method: "POST",
+        originalUrl: "/api/licenses/lic-1/screenshots/lease",
+        user: { id: "user-1", username: "staff", isAdmin: false },
+        body: {},
+        query: {},
+        ip: "203.0.113.5",
+        get: vi.fn().mockReturnValue("Vitest"),
+      } as never,
+      response as never,
+      next,
+    );
+
+    response.emit("finish");
+    await flushDiscordWebhookQueue();
+
+    expect(next).toHaveBeenCalledTimes(1);
+    expect(dbMock.auditEvent.create).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("still audits every other mutation next to it", async () => {
+    const response = Object.assign(new EventEmitter(), { statusCode: 200 });
+    discordAuditMiddleware(
+      {
+        method: "POST",
+        originalUrl: "/api/licenses/lic-1/screenshots/lease/extra",
+        user: { id: "user-1", username: "staff", isAdmin: false },
+        body: {},
+        query: {},
+        ip: "203.0.113.5",
+        get: vi.fn().mockReturnValue("Vitest"),
+      } as never,
+      response as never,
+      vi.fn(),
+    );
+    response.emit("finish");
+    await vi.waitFor(() => expect(dbMock.auditEvent.create).toHaveBeenCalled());
+  });
+});
+
 describe("Discord webhook delivery", () => {
   it("delivers a routine log without pinging the channel, with redirects disabled", async () => {
     const fetchMock = successfulFetch();

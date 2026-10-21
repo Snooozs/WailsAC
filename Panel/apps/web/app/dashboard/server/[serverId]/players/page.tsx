@@ -1,12 +1,15 @@
 "use client";
 
-import { Ban, Eye, EyeOff, Search } from "lucide-react";
+import { Ban, Eye, EyeOff, LayoutGrid, List, Search } from "lucide-react";
 import { useParams } from "next/navigation";
 import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { toast } from "sonner";
 
+import { LivePlayerCard } from "@/components/live-player-card";
 import { PageHeader } from "@/components/page-header";
+import { PlayerViewDialog } from "@/components/player-view-dialog";
+import { stampFor } from "@/components/player-screenshot";
 import { LivePlayerStatusBadge } from "@/components/status-badge";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -26,12 +29,22 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Textarea } from "@/components/ui/textarea";
+import { useScreenshotLease } from "@/hooks/use-screenshot-lease";
 import { useSession } from "@/lib/auth-client";
 import { formatDate, formatPlaytime, formatRelative, maskIdentifier } from "@/lib/format";
 import { formatGtaHash, formatGtaModelName, getGtaModel } from "@/lib/gta-model-lookup";
-import type { LivePlayerState } from "@/lib/types";
+import { SCREENSHOT_INTERVAL_MS, supportsScreenshots, type LivePlayerState } from "@/lib/types";
 import type { NativeWatchEntry } from "@/lib/use-live-channel";
-import { usePlayers, useLivePlayers, useLicenseCounts, useBanLivePlayer, useToggleNativeWatch, useNativeWatchFeed } from "@/lib/queries";
+import {
+  usePlayers,
+  useLivePlayers,
+  useLicenseCounts,
+  useBanLivePlayer,
+  useServerInfo,
+  useScreenshotStamps,
+  useToggleNativeWatch,
+  useNativeWatchFeed,
+} from "@/lib/queries";
 
 type BanLivePlayerForm = { reason: string };
 
@@ -249,6 +262,16 @@ export default function PlayersPage() {
   const { data: session } = useSession();
   const isAdmin = session?.user?.isAdmin ?? false;
 
+  const [tab, setTab] = useState<"live" | "history">("live");
+  const [viewMode, setViewMode] = useState<"cards" | "list">("cards");
+  const [openPlayerId, setOpenPlayerId] = useState<number | null>(null);
+  const { data: serverInfo } = useServerInfo(params.serverId);
+  const screenshotsSupported = supportsScreenshots(serverInfo?.version);
+  const liveTabActive = tab === "live";
+  useScreenshotLease(params.serverId, screenshotsSupported && liveTabActive && serverInfo?.isOnline === true);
+  const { data: screenshotStamps } = useScreenshotStamps(params.serverId, liveTabActive && screenshotsSupported);
+  const openPlayer = openPlayerId === null ? null : (livePlayers?.find((player) => player.id === openPlayerId) ?? null);
+
   // Wails-staff-only diagnostic (see Wails/CLAUDE.md) — nothing stops toggling more than one
   // player's native watch on the backend, but this page only ever tracks the one toggled from
   // here, matching the intended one-player-at-a-time workflow.
@@ -259,7 +282,7 @@ export default function PlayersPage() {
     <div className="flex-1 space-y-4 p-4 md:p-6">
       <PageHeader title="Players" description={`${knownPlayers ?? 0} known players`} />
 
-      <Tabs defaultValue="live">
+      <Tabs value={tab} onValueChange={(value) => setTab(value === "history" ? "history" : "live")}>
         <TabsList>
           <TabsTrigger value="live">
             Live {livePlayers && livePlayers.length > 0 ? `(${livePlayers.length})` : ""}
@@ -270,8 +293,69 @@ export default function PlayersPage() {
         </TabsList>
 
         <TabsContent value="live" className="space-y-4 pt-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <p className="text-xs text-muted-foreground">
+              {screenshotsSupported
+                ? `A screenshot of every player is taken every ${SCREENSHOT_INTERVAL_MS / 1000} seconds while this page is open.`
+                : serverInfo?.isOnline
+                  ? "Screenshots need a newer Wails version on this server."
+                  : "Screenshots appear while the server is online."}
+            </p>
+            <div role="group" aria-label="View" className="flex rounded-lg border p-0.5">
+              {([
+                { mode: "cards", label: "Cards", icon: LayoutGrid },
+                { mode: "list", label: "List", icon: List },
+              ] as const).map(({ mode, label, icon: Icon }) => (
+                <button
+                  key={mode}
+                  type="button"
+                  aria-pressed={viewMode === mode}
+                  onClick={() => setViewMode(mode)}
+                  className={
+                    "flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors " +
+                    (viewMode === mode ? "bg-primary text-primary-foreground" : "text-muted-foreground hover:text-foreground")
+                  }
+                >
+                  <Icon className="size-3.5" /> {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
           {isLoadingLive ? (
             <Skeleton className="h-96 w-full" />
+          ) : viewMode === "cards" ? (
+            livePlayers && livePlayers.length > 0 ? (
+              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-4">
+                {livePlayers.map((player) => (
+                  <LivePlayerCard
+                    key={`${player.id}:${player.connectionEpoch}:${player.resourceBootId}`}
+                    licenseId={params.serverId}
+                    player={player}
+                    stamp={stampFor(screenshotStamps, player)}
+                    screenshotsSupported={screenshotsSupported}
+                    onOpen={() => setOpenPlayerId(player.id)}
+                    actions={
+                      <>
+                        {isAdmin && (
+                          <NativeWatchToggleButton
+                            licenseId={params.serverId}
+                            player={player}
+                            isWatching={watchedServerId === player.id}
+                            onToggle={(watching) => setWatchedServerId(watching ? player.id : null)}
+                          />
+                        )}
+                        <BanLivePlayerDialog licenseId={params.serverId} player={player} />
+                      </>
+                    }
+                  />
+                ))}
+              </div>
+            ) : (
+              <p className="border p-8 text-center text-sm text-muted-foreground">
+                Nobody is online right now, or the anticheat is disconnected.
+              </p>
+            )
           ) : (
             <div className="border">
               <Table>
@@ -449,6 +533,15 @@ export default function PlayersPage() {
           )}
         </TabsContent>
       </Tabs>
+
+      <PlayerViewDialog
+        licenseId={params.serverId}
+        playerId={openPlayerId}
+        players={livePlayers ?? []}
+        stamp={openPlayer ? stampFor(screenshotStamps, openPlayer) : undefined}
+        screenshotsSupported={screenshotsSupported}
+        onClose={() => setOpenPlayerId(null)}
+      />
     </div>
   );
 }

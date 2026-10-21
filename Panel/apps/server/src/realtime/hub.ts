@@ -68,6 +68,7 @@ const REQUIRED_DOWNSTREAM_TYPES = new Set([
   "player:kick",
   "player:message",
   "player:watchNatives",
+  "screenshot:lease",
   "console:execute",
   "license_watermark",
 ]);
@@ -441,6 +442,7 @@ export function canReceiveRealtimeEvent(
   }
   if (
     eventType === "players:live"
+    || eventType === "player:screenshot"
     || eventType === "player:joined"
     || eventType === "player:left"
     || eventType.startsWith("webrtc:")

@@ -204,6 +204,7 @@ describe("realtime trust boundary", () => {
     expect(canReceiveRealtimeEvent(none, "log:created")).toBe(false);
     expect(canReceiveRealtimeEvent(none, "players:live")).toBe(false);
     expect(canReceiveRealtimeEvent(none, "webrtc:answer")).toBe(false);
+    expect(canReceiveRealtimeEvent(none, "player:screenshot")).toBe(false);
 
     expect(canReceiveRealtimeEvent(
       { ...none, permissions: ["MANAGE_BANS"] },
@@ -221,6 +222,14 @@ describe("realtime trust boundary", () => {
       { ...none, permissions: ["PLAYERS_LOOKUP"] },
       "webrtc:answer"
     )).toBe(true);
+    expect(canReceiveRealtimeEvent(
+      { ...none, permissions: ["PLAYERS_LOOKUP"] },
+      "player:screenshot"
+    )).toBe(true);
+    expect(canReceiveRealtimeEvent(
+      { ...none, permissions: ["VIEW_LOGS", "MANAGE_BANS"] },
+      "player:screenshot"
+    )).toBe(false);
     expect(canReceiveRealtimeEvent(
       { fullAccess: true, permissions: [], canSeeReason: true },
       "future:event"

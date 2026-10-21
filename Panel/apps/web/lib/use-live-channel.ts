@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import type { Ban, LicenseEvent, LivePlayerState, NativeWatchChange, ServerLog } from "@/lib/types";
+import { screenshotKey, type Ban, type LicenseEvent, type LivePlayerState, type NativeWatchChange, type ScreenshotStamp, type ServerLog } from "@/lib/types";
 
 const WS_URL = (process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001").replace(/^http/, "ws");
 
@@ -28,6 +28,10 @@ type NativeWatchEvent = {
     snapshotStart?: boolean;
   };
 };
+
+// The ingress publishes this when a player's screenshot has been stored: only the stamp travels, the
+// picture itself is fetched as an image (see screenshotImageUrl).
+type ScreenshotEvent = { type: "player:screenshot"; data: { stamp: ScreenshotStamp } };
 
 // Every message on this channel is the same unified envelope `{ type, data }` (see
 // publishLicenseEvent in apps/ingress-api/src/realtime.ts and apps/server/src/realtime/hub.ts):
@@ -154,7 +158,7 @@ export function useLiveChannel(licenseId: string | undefined) {
       };
 
       ws.onmessage = (event) => {
-      let data: LicenseEvent | ServerHealthEvent | NativeWatchEvent;
+      let data: LicenseEvent | ServerHealthEvent | NativeWatchEvent | ScreenshotEvent;
       try {
         data = JSON.parse(event.data);
       } catch {
@@ -186,6 +190,17 @@ export function useLiveChannel(licenseId: string | undefined) {
         // Full snapshot replace, not an append — every tick from the FiveM server carries the
         // complete currently-connected roster (see handlePlayerState in apps/ingress-api).
         queryClient.setQueryData<LivePlayerState[]>(["live-players", licenseId], data.data.players);
+      }
+
+      if (data.type === "player:screenshot") {
+        const stamp = data.data?.stamp;
+        if (stamp && typeof stamp.serverId === "number" && typeof stamp.at === "number") {
+          queryClient.setQueryData<ScreenshotStamp[]>(["screenshots", licenseId], (previous) => {
+            const key = screenshotKey(stamp);
+            const others = (previous ?? []).filter((entry) => screenshotKey(entry) !== key);
+            return [...others, stamp];
+          });
+        }
       }
 
       if (data.type.startsWith("webrtc:")) {

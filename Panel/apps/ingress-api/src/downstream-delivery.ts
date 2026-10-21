@@ -16,6 +16,7 @@ const ALLOWED_DOWNSTREAM_TYPES = new Set([
   "player:kick",
   "player:message",
   "player:watchNatives",
+  "screenshot:lease",
   "console:execute",
 ]);
 
@@ -31,6 +32,7 @@ const ACKNOWLEDGEABLE_DOWNSTREAM_TYPES = new Set([
   "player:kick",
   "player:message",
   "player:watchNatives",
+  "screenshot:lease",
   "console:execute",
 ]);
 const RAW_DOWNSTREAM_TYPES = new Set([

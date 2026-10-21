@@ -244,9 +244,9 @@ export class Map3DEngine {
     };
   }
 
-  flyToGta(x: number, y: number, view: { distance?: number; pitch?: number; azimuth?: number } = {}): void {
+  flyToGta(x: number, y: number, view: { distance?: number; pitch?: number; azimuth?: number } = {}, animate = true): void {
     const [sx, , sz] = gtaToScene(x, y);
-    this.flyTo(new THREE.Vector3(sx, 0, sz), view);
+    this.flyTo(new THREE.Vector3(sx, 0, sz), view, animate);
   }
 
   flyToPlayer(id: number): void {

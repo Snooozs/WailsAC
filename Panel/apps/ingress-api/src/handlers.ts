@@ -23,6 +23,14 @@ import {
   toRuntimeLicenseSettings,
   truncateUtf8Bytes,
 } from "@wails/types";
+import {
+  SCREENSHOT_MAX_BASE64_CHARS,
+  SCREENSHOT_MAX_JPEG_BYTES,
+  SCREENSHOT_REDIS_TTL_SECONDS,
+  screenshotImageKey,
+  screenshotIndexKey,
+  type ScreenshotStamp,
+} from "@wails/types";
 import { toBanSnapshotEntry, wireAppealUrl } from "./ban-snapshot.js";
 import { publishLicenseEvent } from "./realtime.js";
 import {
@@ -630,6 +638,85 @@ export async function handlePlayerState(license: License, payload: unknown): Pro
     }
   }
   return { ok: true };
+}
+
+const playerScreenshotSchema = z.object({
+  serverId: z.number().int().min(1).max(65_535),
+  connectionEpoch: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
+  resourceBootId: z.string().regex(/^[a-f0-9]{64}$/),
+  jpeg: z.string().min(16).max(SCREENSHOT_MAX_BASE64_CHARS).regex(/^[A-Za-z0-9+/]+={0,2}$/),
+}).strict();
+
+/** A JPEG starts with FF D8 FF and ends with FF D9. Anything else is not a picture the Panel will
+ * store, whatever the client claims; the browser is only ever handed these bytes as image/jpeg. */
+function isPlausibleJpeg(bytes: Buffer): boolean {
+  return bytes.length >= 128
+    && bytes.length <= SCREENSHOT_MAX_JPEG_BYTES
+    && bytes[0] === 0xff
+    && bytes[1] === 0xd8
+    && bytes[2] === 0xff
+    && bytes[bytes.length - 2] === 0xff
+    && bytes[bytes.length - 1] === 0xd9;
+}
+
+async function currentLivePlayers(licenseId: string): Promise<z.infer<typeof livePlayerSchema>[]> {
+  const raw = await redis.get(livePlayersKey(licenseId));
+  if (!raw) return [];
+  const cached = liveSnapshotCache.get(licenseId);
+  if (cached && cached.raw === raw) return cached.players;
+  try {
+    const parsed = playerStateBatchSchema.safeParse({ players: JSON.parse(raw) });
+    return parsed.success ? parsed.data.players : [];
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * One in-game screenshot of one connected player (see Wails/web/ui.js). It is kept in Redis for a
+ * couple of minutes and is never written to Postgres or to the evidence store: a screenshot is a
+ * live aid for staff watching the Players page, not a record. Only the stamp goes out over the
+ * realtime channel, the picture itself is fetched by the browser from apps/server. A frame for a
+ * connection the roster does not currently list is dropped, because the roster is what binds a
+ * numeric FiveM id to one player.
+ */
+export async function handlePlayerScreenshot(license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = playerScreenshotSchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+
+  const jpeg = Buffer.from(parsed.data.jpeg, "base64");
+  if (!isPlausibleJpeg(jpeg)) return { ok: false, error: "invalid_image" };
+
+  const players = await currentLivePlayers(license.id);
+  const player = players.find((entry) => entry.id === parsed.data.serverId);
+  if (
+    !player
+    || player.connectionEpoch !== parsed.data.connectionEpoch
+    || player.resourceBootId !== parsed.data.resourceBootId
+  ) {
+    return { ok: false, error: "stale_player" };
+  }
+
+  const stamp: ScreenshotStamp = {
+    serverId: parsed.data.serverId,
+    connectionEpoch: parsed.data.connectionEpoch,
+    resourceBootId: parsed.data.resourceBootId,
+    at: Date.now(),
+    bytes: jpeg.length,
+  };
+  const indexKey = screenshotIndexKey(license.id);
+  await redis
+    .multi()
+    .set(screenshotImageKey(license.id, stamp), jpeg, "EX", SCREENSHOT_REDIS_TTL_SECONDS)
+    .hset(indexKey, String(stamp.serverId), JSON.stringify(stamp))
+    .expire(indexKey, SCREENSHOT_REDIS_TTL_SECONDS)
+    .exec();
+  publishLicenseEvent(license.id, "player:screenshot", { stamp });
+  return { ok: true };
+}
+
+export async function clearPlayerScreenshots(licenseId: string): Promise<void> {
+  await redis.del(screenshotIndexKey(licenseId));
 }
 
 const reportBanSchema = z.object({

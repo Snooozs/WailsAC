@@ -133,6 +133,17 @@ export function usePlayerSuggestions(licenseId: string, term: string) {
   });
 }
 
+/** Which connections have a fresh screenshot, kept current by the `player:screenshot` event. */
+export function useScreenshotStamps(licenseId: string, enabled = true) {
+  return useQuery({
+    queryKey: ["screenshots", licenseId],
+    queryFn: () => api.getScreenshotStamps(licenseId),
+    enabled,
+    staleTime: 5_000,
+    refetchInterval: 30_000,
+  });
+}
+
 export function usePlayer(id: string) {
   return useQuery({ queryKey: ["player", id], queryFn: () => api.getPlayer(id) });
 }

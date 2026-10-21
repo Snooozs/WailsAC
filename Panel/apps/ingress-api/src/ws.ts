@@ -106,10 +106,12 @@ import {
   handleLogs,
   handleNativeWatch,
   handlePlayers,
+  handlePlayerScreenshot,
   handlePlayerState,
   handleReportIntegrity,
   handleWebrtcClientEvent,
   isTamperError,
+  clearPlayerScreenshots,
   livePlayersKey,
   setGameplayProofEnabled,
   type HandlerResult,
@@ -695,6 +697,8 @@ async function routeMessage(
       return handlePlayers(license, message.payload);
     case "playerState":
       return handlePlayerState(license, message.payload);
+    case "playerScreenshot":
+      return handlePlayerScreenshot(license, message.payload);
     case "ban":
       return handleBan(license, message.payload);
     case "unban":
@@ -1440,6 +1444,7 @@ export function attachIngressWebSocket(server: Server): WebSocketServer {
             if (!released || !wasCurrentLocalSocket) return;
             await Promise.allSettled([
               redis.del(livePlayersKey(license.id)),
+              clearPlayerScreenshots(license.id),
               closeOpenPlayerSessions(license.id, "INGRESS_DISCONNECTED"),
               db.serverInfo.updateMany({
                 where: { licenseId: license.id },

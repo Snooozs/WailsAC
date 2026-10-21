@@ -30,6 +30,10 @@ export const MESSAGE_WORK_RATE_LIMITS = {
   // for normal join traffic, bounded so a repeatedly-reconnecting banned player can't turn this
   // into an unlimited external-API-call path.
   checkSteamBan: { capacity: 30, windowMs: 60_000 },
+  // The resource spaces screenshot requests at least 125 ms apart across all players (8/s, 480/min),
+  // and only while a staff browser holds a lease. 720/min leaves a margin for a reconnect burst
+  // while still bounding what a compromised licensed server can push into Redis.
+  playerScreenshot: { capacity: 720, windowMs: 60_000 },
   // Only reachable when bannedIdentifiers already matched - i.e. only a banned identity retrying
   // reconnects can trigger this at all. Bounded so that retry loop can't hammer the evidence store.
   getBanEvidence: { capacity: 20, windowMs: 60_000 },

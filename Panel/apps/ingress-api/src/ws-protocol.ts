@@ -14,6 +14,7 @@ const MESSAGE_TYPES_WITH_PAYLOAD = new Set([
   "healthReport",
   "players",
   "playerState",
+  "playerScreenshot",
   "ban",
   "unban",
   "logs",
@@ -43,6 +44,7 @@ export type IncomingMessage = {
   | { type: "healthReport"; payload: unknown }
   | { type: "players"; payload: unknown }
   | { type: "playerState"; payload: unknown }
+  | { type: "playerScreenshot"; payload: unknown }
   | { type: "ban"; payload: unknown }
   | { type: "unban"; payload: unknown }
   | { type: "logs"; payload: unknown }

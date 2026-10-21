@@ -33,6 +33,7 @@ const { redisMock, dbMock, publishLicenseEventMock, execFileMock } = vi.hoisted(
       get: vi.fn(),
       del: vi.fn(),
       publish: vi.fn(),
+      multi: vi.fn(),
     },
     dbMock: {
       serverInfo: { upsert: vi.fn() },
@@ -95,6 +96,8 @@ import {
   handleHealthReport,
   handlePlayers,
   handlePlayerState,
+  handlePlayerScreenshot,
+  clearPlayerScreenshots,
   handleBan,
   handleUnban,
   handleGetBans,
@@ -121,7 +124,7 @@ import {
   resetLiveSnapshotCache,
 } from "./handlers.js";
 import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
-import { toRuntimeLicenseSettings } from "@wails/types";
+import { SCREENSHOT_MAX_JPEG_BYTES, SCREENSHOT_REDIS_TTL_SECONDS, screenshotImageKey, screenshotIndexKey, toRuntimeLicenseSettings } from "@wails/types";
 import { createHash, generateKeyPairSync } from "node:crypto";
 
 const fakeLicense = { id: "lic-1", appealDiscordUrl: "https://discord.gg/wails-test" } as unknown as License;
@@ -2595,5 +2598,124 @@ describe("confirmed one-shot ban evidence", () => {
       fakeLicense,
       uploadPayload("999-223456-654324", video)
     )).toEqual({ ok: false, error: "gameplay_proof_disabled" });
+  });
+});
+
+describe("handlePlayerScreenshot", () => {
+  const livePlayer = {
+    id: 7,
+    license: "license:abc123",
+    name: "TestPlayer",
+    connectionEpoch: 3,
+    resourceBootId: RESOURCE_BOOT_ID,
+    ping: 25,
+    health: 200,
+    armor: 0,
+    heading: 0,
+    position: { x: 1, y: 2, z: 3 },
+    status: "ON_FOOT",
+  };
+  const jpegBytes = (length: number) => {
+    const bytes = Buffer.alloc(length, 0x41);
+    bytes[0] = 0xff;
+    bytes[1] = 0xd8;
+    bytes[2] = 0xff;
+    bytes[length - 2] = 0xff;
+    bytes[length - 1] = 0xd9;
+    return bytes;
+  };
+  const payload = (overrides: Record<string, unknown> = {}) => ({
+    serverId: 7,
+    connectionEpoch: 3,
+    resourceBootId: RESOURCE_BOOT_ID,
+    jpeg: jpegBytes(2_000).toString("base64"),
+    ...overrides,
+  });
+  let chain: { set: ReturnType<typeof vi.fn>; hset: ReturnType<typeof vi.fn>; expire: ReturnType<typeof vi.fn>; exec: ReturnType<typeof vi.fn> };
+
+  beforeEach(() => {
+    chain = {
+      set: vi.fn().mockReturnThis(),
+      hset: vi.fn().mockReturnThis(),
+      expire: vi.fn().mockReturnThis(),
+      exec: vi.fn().mockResolvedValue([]),
+    };
+    redisMock.multi.mockReturnValue(chain);
+    redisMock.get.mockResolvedValue(JSON.stringify([livePlayer]));
+  });
+
+  it("stores the picture for a listed connection and announces only its stamp", async () => {
+    const before = Date.now();
+    const result = await handlePlayerScreenshot(fakeLicense, payload());
+
+    expect(result).toEqual({ ok: true });
+    const stamp = {
+      serverId: 7,
+      connectionEpoch: 3,
+      resourceBootId: RESOURCE_BOOT_ID,
+      at: expect.any(Number),
+      bytes: 2_000,
+    };
+    expect(chain.set).toHaveBeenCalledWith(
+      screenshotImageKey("lic-1", stamp),
+      expect.any(Buffer),
+      "EX",
+      SCREENSHOT_REDIS_TTL_SECONDS
+    );
+    const stored = chain.set.mock.calls[0]![1] as Buffer;
+    expect(stored.equals(jpegBytes(2_000))).toBe(true);
+    expect(chain.hset).toHaveBeenCalledWith(screenshotIndexKey("lic-1"), "7", expect.stringContaining('"serverId":7'));
+    expect(chain.expire).toHaveBeenCalledWith(screenshotIndexKey("lic-1"), SCREENSHOT_REDIS_TTL_SECONDS);
+    const [, , event] = publishLicenseEventMock.mock.calls.find((call) => call[1] === "player:screenshot")!;
+    expect(event).toEqual({ stamp });
+    expect(event.stamp.at).toBeGreaterThanOrEqual(before);
+    expect(JSON.stringify(event)).not.toContain(payload().jpeg);
+  });
+
+  it("names the connection in the key, so a reused server id never reaches the earlier player's picture", () => {
+    const first = screenshotImageKey("lic-1", { serverId: 7, connectionEpoch: 3, resourceBootId: RESOURCE_BOOT_ID });
+    const second = screenshotImageKey("lic-1", { serverId: 7, connectionEpoch: 4, resourceBootId: RESOURCE_BOOT_ID });
+    expect(first).not.toBe(second);
+  });
+
+  it.each([
+    ["bytes that are not a JPEG", { jpeg: Buffer.alloc(2_000, 0x41).toString("base64") }, "invalid_image"],
+    ["a JPEG that was cut short", { jpeg: jpegBytes(2_000).subarray(0, 1_000).toString("base64") }, "invalid_image"],
+    ["a tiny blob", { jpeg: jpegBytes(40).toString("base64") }, "invalid_image"],
+    ["an oversized picture", { jpeg: jpegBytes(SCREENSHOT_MAX_JPEG_BYTES + 3_000).toString("base64") }, "invalid_body"],
+    ["text that is not base64", { jpeg: "not base64 at all!!" }, "invalid_body"],
+    ["an unknown extra field", { extra: 1 }, "invalid_body"],
+    ["a server id outside the FiveM range", { serverId: 70_000 }, "invalid_body"],
+    ["a malformed boot id", { resourceBootId: "short" }, "invalid_body"],
+  ])("rejects %s and stores nothing", async (_label, overrides, error) => {
+    const result = await handlePlayerScreenshot(fakeLicense, payload(overrides));
+
+    expect(result).toEqual({ ok: false, error });
+    expect(redisMock.multi).not.toHaveBeenCalled();
+    expect(publishLicenseEventMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["another epoch", { connectionEpoch: 4 }],
+    ["another boot", { resourceBootId: "c".repeat(64) }],
+    ["a player that is not listed", { serverId: 8 }],
+  ])("drops a frame for %s", async (_label, overrides) => {
+    const result = await handlePlayerScreenshot(fakeLicense, payload(overrides));
+
+    expect(result).toEqual({ ok: false, error: "stale_player" });
+    expect(redisMock.multi).not.toHaveBeenCalled();
+  });
+
+  it("drops a frame when no roster exists at all", async () => {
+    redisMock.get.mockResolvedValue(null);
+
+    expect(await handlePlayerScreenshot(fakeLicense, payload())).toEqual({ ok: false, error: "stale_player" });
+    expect(redisMock.multi).not.toHaveBeenCalled();
+  });
+
+  it("forgets every stamp of a license when its socket goes away", async () => {
+    await clearPlayerScreenshots("lic-1");
+
+    expect(redisMock.del).toHaveBeenCalledWith(screenshotIndexKey("lic-1"));
   });
 });

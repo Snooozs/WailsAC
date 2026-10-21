@@ -13,6 +13,7 @@ import type {
   Permission,
   Player,
   ReleaseFile,
+  ScreenshotStamp,
   RedemptionKey,
   ServerInfo,
   ServerLog,
@@ -226,6 +227,27 @@ export async function getPlayer(id: string): Promise<Player | null> {
 
 export async function getLivePlayers(licenseId: string): Promise<LivePlayerState[]> {
   return request(`/licenses/${licenseId}/live-players`);
+}
+
+export async function getScreenshotStamps(licenseId: string): Promise<ScreenshotStamp[]> {
+  return request(`/licenses/${licenseId}/screenshots`);
+}
+
+/** Keeps the resource capturing for a little longer; see SCREENSHOT_LEASE_SECONDS. */
+export async function renewScreenshotLease(licenseId: string): Promise<void> {
+  await request(`/licenses/${licenseId}/screenshots/lease`, { method: "POST" });
+}
+
+/** The image itself is fetched by the browser, with the session cookie, as a plain <img>. The
+ * connection epoch and boot id bind it to one connection, so a reused FiveM source id can never show
+ * the previous player's picture. `at` only busts the cache when a newer one has arrived. */
+export function screenshotImageUrl(licenseId: string, stamp: ScreenshotStamp): string {
+  const query = new URLSearchParams({
+    epoch: String(stamp.connectionEpoch),
+    boot: stamp.resourceBootId,
+    v: String(stamp.at),
+  });
+  return `${API_URL}/api/licenses/${licenseId}/live-players/${stamp.serverId}/screenshot?${query.toString()}`;
 }
 
 export async function getLivePlayerStats(input: {
