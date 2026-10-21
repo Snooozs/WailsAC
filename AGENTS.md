@@ -2857,7 +2857,19 @@ deployed/getestet.
     Frame/Aufrufstelle gecacht.
   - **Owner-Entscheidung:** auch `forged-callsite` bannt, trotz Hinweis auf Aliase in Tabellen, Wrapper
     und obfuskierten Code, der den Namen noch irgendwo enthält.
-  - **Bewacht** sind die 35 Natives mit Hash plus jede Native, die `shared.lua` hookt, außer denen, die
+  - **Roher Hash-Aufruf (`Citizen.InvokeNative(<Hash>)`): 63 Natives (Stand 2026-10-21, Owner-Auftrag nach
+    Regel Nr. 2; nie auf einem Client gelaufen).** Vorher 35 (Spawn/Kill/Übernahme), seit dem Datum zusätzlich die
+    Bewegungs-, Aussehens-, Gesundheits-, Ausdauer-, Fahrzeug-Leistungs- und Munitions-Natives, die ein Menü am
+    ehesten per Hash ruft (`SetEntityCoords`, `SetEntityHealth`, `SetPedIntoVehicle`, `SetPlayerModel`, `ResurrectPed`,
+    `ModifyVehicleTopSpeed`, `AddAmmoToPed`, `RemoveAllPedWeapons` u. a., 28 Stück). Die Hashes stammen aus der
+    citizenfx/natives-Dokumentation (jeweils der erste Hash der Seite, mit einer Kontrollnative gegengeprüft) und sind
+    in `test-injection-hash-guard.mjs` einzeln festgenagelt. Ein falscher Hash meldet nichts statt falsch zu melden.
+    Es greift hinter demselben Schalter `AntiCodeInjection` und derselben Herkunftsprüfung wie der Aufruf per Name;
+    benannte Aufrufe laufen nie durch `guardedInvokeNative`, weil Cfx' Native-Stubs `Citizen.InvokeNative` beim Laden
+    in einen lokalen Wert kopieren, die Laufzeitkosten gewöhnlicher Scripts ändern sich also nicht.
+    `SetVehicleEnginePowerMultiplier` hat keine eigene Doku-Seite (Alias von `ModifyVehicleTopSpeed`) und bleibt ohne
+    Hash. Noch ohne Hash: Partikel-, Kamera- und UI-Natives sowie die übrigen Setter ohne belegten Hash.
+  - **Bewacht** sind die 63 Natives mit Hash plus jede Native, die `shared.lua` hookt, außer denen, die
     Scripts jeden Frame rufen: `SetPedMoveRateOverride` (meldet stattdessen die gedrosselte Beobachtung),
     `SetVehicleEngineTorqueMultiplier`, `SetWeaponDamageModifierThisFrame`, `DrawSprite`,
     Control/Cursor/Keyboard-Update, Scaleform- und Texture-Dict-Requests. `client.lua`s
