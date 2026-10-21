@@ -607,7 +607,7 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'IsPedWearingHelmet', 'IsPedTakingOffHelmet',
     'NetworkGetNetworkIdFromEntity', 'GetNetworkTime', 'SetEntityCoords',
     'GetControlNormal', 'GetTimeSinceLastInput', 'GetNuiCursorPosition', 'GetActiveScreenResolution',
-    'SetCursorLocation', 'IsNuiFocused', 'IsHudComponentActive', 'IsDisabledControlPressed',
+    'SetCursorLocation', 'IsNuiFocused', 'IsNuiFocusKeepingInput', 'IsHudComponentActive', 'IsDisabledControlPressed',
     'SetNuiFocus', 'SetNuiFocusKeepInput',
     'IsWarningMessageActive', 'GetWarningMessageTitleHash', 'IsPlayerControlOn',
     'IsPedFalling', 'IsPedRagdoll', 'CanPedRagdoll', 'IsPedRunning', 'IsPedSprinting', 'IsPedStrafing', 'IsPedWalking',
@@ -999,10 +999,12 @@ do
         and lengthOk
     then
         trustedTriggerServerEvent = function(eventName, ...)
+            Trusted.pcall(Trusted.checkStringApi)
             local payload = trustedMsgpackPackArgs(...)
             return trustedTriggerServerEventInternal(eventName, payload, payload:len())
         end
         privateInternalApis.TriggerLatentServerEvent = function(eventName, bps, ...)
+            Trusted.pcall(Trusted.checkStringApi)
             local payload = trustedMsgpackPackArgs(...)
             return privateInternalApis.TriggerLatentServerEventInternal(
                 eventName,
@@ -1449,7 +1451,17 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
 
     local function runAuthorityFence(context)
         local authorityFence = Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence')
-        if authorityFence == nil then return true end
+        if authorityFence == nil then
+            if Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence') ~= nil
+                or Trusted.rawget(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence') ~= nil
+            then
+                if reportTamper then
+                    reportTamper('wails-private-state-leak', 'legacy-authority-fence-removed')
+                end
+                return false
+            end
+            return true
+        end
         if Trusted.type(authorityFence) ~= 'function'
             or Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence') ~= authorityFence
             or Trusted.rawget(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence') ~= authorityFence
@@ -1747,6 +1759,196 @@ reportTamper = function(context, key)
         queueLiveStateDevLog('warn', 'runtime tamper finding: ' .. finding)
     end
 end
+
+-- these only report/repair what the sweeps already treat as tamper, just at the moment of use
+Trusted.rawequal = nativeSnapshot.rawequal
+Trusted.sameObject = function(a, b) LPH_ATTRIBUTES(VM(NONE))
+    local rawEqual = Trusted.rawequal
+    if Trusted.type(rawEqual) ~= 'function' then return a == b end
+    return rawEqual(a, b)
+end
+
+-- stricter behaviour that stays dormant until a testbox has shown it is safe; DevMode says what it would do
+Trusted.ENFORCE_NUI_KEEP_INPUT_LIMIT = false
+Trusted.ENFORCE_PREEXISTING_WAILS_KICK = false
+
+-- never runs a __tostring of a key somebody else planted in a table we sweep
+Trusted.keyText = function(key) LPH_ATTRIBUTES(VM(NONE))
+    local kind = Trusted.type(key)
+    if kind == 'string' then return key end
+    if kind == 'number' or kind == 'boolean' then return Trusted.tostring(key) end
+    return '<' .. kind .. '>'
+end
+
+Trusted.checkStringApi = function() LPH_ATTRIBUTES(PRESET(FAST))
+    local stringLib = originalTableIdentities.string
+    local baseline = frozenTableBaselines.string
+    if Trusted.type(stringLib) == 'table' and Trusted.type(baseline) == 'table' then
+        local expected = Trusted.rawget(baseline, 'len')
+        if Trusted.type(expected) == 'function' and Trusted.rawget(stringLib, 'len') ~= expected then
+            Trusted.rawset(stringLib, 'len', expected)
+            reportTamper('global-library-member', 'string.len')
+        end
+    end
+    local snapshots = Trusted.metatableSnapshots
+    local stringMetatable = snapshots and snapshots.stringMetatable
+    if Trusted.type(stringMetatable) ~= 'table' then return end
+    local expectedIndex = Trusted.type(snapshots.stringFields) == 'table'
+        and Trusted.rawget(snapshots.stringFields, '__index') or nil
+    if expectedIndex ~= nil
+        and not Trusted.sameObject(Trusted.rawget(stringMetatable, '__index'), expectedIndex)
+    then
+        Trusted.rawset(stringMetatable, '__index', expectedIndex)
+        reportTamper('string-metatable', 'field:__index')
+    end
+    local readOk, currentMetatable = Trusted.pcall(Trusted.getmetatable, '')
+    if readOk and not Trusted.sameObject(currentMetatable, stringMetatable) then
+        Trusted.pcall(Trusted.debug.setmetatable, '', stringMetatable)
+        reportTamper('string-api', 'metatable-identity')
+    end
+end
+
+-- first sight of an engine-only event arriving with an invoking resource, DevMode only, never enforced
+Trusted.engineEventProbe = {
+    onClientResourceStart = true, onClientResourceStop = true, populationPedCreating = true,
+    gameEventTriggered = true, CEventGunShot = true, CEventGunShotBulletImpact = true,
+    CEventShockingExplosion = true, CEventShockingFire = true,
+}
+Trusted.engineEventProbeSeen = {}
+Trusted.engineEventProbeCount = 0
+Trusted.eventEntryGuard = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+    local citizen = nativeSnapshot.Citizen
+    local members = Trusted.citizenMemberBaseline
+    if Trusted.type(citizen) == 'table' and Trusted.type(members) == 'table' then
+        local expected = Trusted.rawget(members, 'CreateThreadNow')
+        if Trusted.type(expected) == 'function' and Trusted.rawget(citizen, 'CreateThreadNow') ~= expected then
+            Trusted.rawset(citizen, 'CreateThreadNow', expected)
+            reportTamper('citizen-member-shadow', 'CreateThreadNow')
+        end
+    end
+    local stringLib = originalTableIdentities.string
+    local baseline = frozenTableBaselines.string
+    if Trusted.type(stringLib) == 'table' and Trusted.type(baseline) == 'table' then
+        local expectedSub = Trusted.rawget(baseline, 'sub')
+        if Trusted.type(expectedSub) == 'function' and Trusted.rawget(stringLib, 'sub') ~= expectedSub then
+            Trusted.rawset(stringLib, 'sub', expectedSub)
+            reportTamper('global-library-member', 'string.sub')
+        end
+        local expectedFormat = Trusted.rawget(baseline, 'format')
+        if Trusted.type(expectedFormat) == 'function' and Trusted.rawget(stringLib, 'format') ~= expectedFormat then
+            Trusted.rawset(stringLib, 'format', expectedFormat)
+            reportTamper('global-library-member', 'string.format')
+        end
+    end
+    if clientDevMode and Trusted.engineEventProbe[eventName] == true
+        and Trusted.engineEventProbeCount < 64
+    then
+        local getInvokingResource = protectedDynamicFunctions.GetInvokingResource
+        if Trusted.type(getInvokingResource) == 'function' then
+            local invokedOk, invoker = Trusted.pcall(getInvokingResource)
+            if invokedOk and invoker ~= nil and invoker ~= false then
+                local key = eventName .. '|' .. Trusted.tostring(invoker)
+                if not Trusted.engineEventProbeSeen[key] then
+                    Trusted.engineEventProbeSeen[key] = true
+                    Trusted.engineEventProbeCount = Trusted.engineEventProbeCount + 1
+                    Trusted.devLog('engine event ' .. eventName .. ' carried invoking resource ' .. Trusted.tostring(invoker))
+                end
+            end
+        end
+    end
+end
+
+Trusted.droppedDetectionReports = 0
+Trusted.noteDroppedDetectionReport = function(detectionType)
+    local dropped = Trusted.droppedDetectionReports + 1
+    Trusted.droppedDetectionReports = dropped
+    if dropped == 1 or dropped % 20 == 0 then
+        Trusted.devLog('detection report queue full: ' .. Trusted.tostring(dropped)
+            .. ' dropped (latest ' .. Trusted.tostring(detectionType) .. ')')
+    end
+end
+
+-- measure-only: the live runtime's shape, so stricter bootstrap checks can be sized before they exist
+Trusted.runtimeMeasurements = {}
+Trusted.measureRuntime = function() LPH_ATTRIBUTES(PRESET(FAST))
+    local lines = Trusted.runtimeMeasurements
+    local candidates = {
+        { 'type', Trusted.type }, { 'pcall', Trusted.pcall }, { 'xpcall', Trusted.xpcall },
+        { 'tonumber', Trusted.tonumber }, { 'tostring', Trusted.tostring }, { 'error', Trusted.error },
+        { 'rawget', Trusted.rawget }, { 'rawset', Trusted.rawset }, { 'rawequal', Trusted.rawequal },
+        { 'setmetatable', Trusted.setmetatable }, { 'getmetatable', Trusted.getmetatable },
+        { 'pairs', Trusted.pairs }, { 'next', Trusted.next }, { 'ipairs', Trusted.ipairs },
+        { 'string.sub', Trusted.string.sub }, { 'string.byte', Trusted.string.byte },
+        { 'string.char', Trusted.string.char }, { 'string.format', Trusted.string.format },
+        { 'string.find', Trusted.string.find }, { 'string.lower', Trusted.string.lower },
+        { 'string.match', Trusted.string.match }, { 'string.gsub', Trusted.string.gsub },
+        { 'table.concat', Trusted.table.concat }, { 'table.sort', Trusted.table.sort },
+        { 'table.insert', Trusted.table.insert }, { 'table.pack', Trusted.table.pack },
+        { 'table.unpack', Trusted.table.unpack }, { 'table.remove', Trusted.table.remove },
+        { 'math.random', Trusted.math.random }, { 'math.floor', Trusted.math.floor },
+        { 'math.min', Trusted.math.min }, { 'math.max', Trusted.math.max }, { 'math.abs', Trusted.math.abs },
+        { 'json.encode', Trusted.json.encode }, { 'json.decode', Trusted.json.decode },
+        { 'coroutine.running', Trusted.coroutine.running }, { 'coroutine.status', Trusted.coroutine.status },
+        { 'Citizen.Wait', Trusted.Citizen.Wait }, { 'Citizen.InvokeNative', Trusted.Citizen.InvokeNative },
+        { 'debug.getinfo', Trusted.debug.getinfo }, { 'debug.getupvalue', Trusted.debug.getupvalue },
+    }
+    local withUpvalues, checked = {}, 0
+    for index = 1, #candidates do
+        local entry = candidates[index]
+        if Trusted.type(entry[2]) == 'function' then
+            checked = checked + 1
+            local infoOk, info = Trusted.pcall(Trusted.debug.getinfo, entry[2], 'u')
+            if infoOk and Trusted.type(info) == 'table' and Trusted.type(info.nups) == 'number' and info.nups > 0 then
+                withUpvalues[#withUpvalues + 1] = entry[1] .. '(' .. Trusted.tostring(info.nups) .. ')'
+            end
+        end
+    end
+    lines[#lines + 1] = 'runtime: ' .. Trusted.tostring(checked) .. ' primitives checked, with upvalues: '
+        .. (#withUpvalues > 0 and Trusted.table.concat(withUpvalues, ',') or 'none')
+
+    local snapshots = Trusted.metatableSnapshots
+    local lazyIndex = snapshots and Trusted.type(snapshots.globalFields) == 'table'
+        and Trusted.rawget(snapshots.globalFields, '__index') or nil
+    if Trusted.type(lazyIndex) ~= 'function' then
+        lines[#lines + 1] = 'runtime: lazy native loader is not a function'
+    else
+        local nativeEnv = nil
+        for index = 1, 32 do
+            local readOk, name, value = Trusted.pcall(Trusted.debug.getupvalue, lazyIndex, index)
+            if not readOk or name == nil then break end
+            if name == 'nativeEnv' and Trusted.type(value) == 'table' then nativeEnv = value end
+        end
+        if nativeEnv == nil then
+            lines[#lines + 1] = 'runtime: lazy native loader has no nativeEnv upvalue'
+        else
+            local citizen = nativeSnapshot.Citizen
+            local expectedNative2 = Trusted.type(citizen) == 'table' and Trusted.rawget(citizen, 'InvokeNative2') or nil
+            local metatableOk, envMetatable = Trusted.pcall(Trusted.getmetatable, nativeEnv)
+            lines[#lines + 1] = 'runtime: native loader env _in='
+                .. (Trusted.rawget(nativeEnv, '_in') == Trusted.Citizen.InvokeNative and 'ok' or 'differs')
+                .. ' _in2=' .. (Trusted.rawget(nativeEnv, '_in2') == expectedNative2 and 'ok' or 'differs')
+                .. ' metatable=' .. (metatableOk and (envMetatable == nil and 'none' or 'set') or 'unreadable')
+        end
+    end
+
+    local getHookType, setHookType = Trusted.type(Trusted.debug.gethook), Trusted.type(Trusted.debug.sethook)
+    local mainHook, threadReadable = 'n/a', 'n/a'
+    if getHookType == 'function' then
+        local hookOk, hook = Trusted.pcall(Trusted.debug.gethook)
+        mainHook = hookOk and (hook == nil and 'none' or 'set') or 'error'
+        local runningOk, thread = Trusted.pcall(Trusted.coroutine.running)
+        threadReadable = (runningOk and Trusted.pcall(Trusted.debug.gethook, thread)) and 'yes' or 'no'
+    end
+    lines[#lines + 1] = 'runtime: debug hooks gethook=' .. getHookType .. ' sethook=' .. setHookType
+        .. ' main=' .. mainHook .. ' thread-readable=' .. threadReadable
+end
+Trusted.runtimeMeasurementsSent = false
+Trusted.flushRuntimeMeasurements = function()
+    if Trusted.runtimeMeasurementsSent or not clientDevMode then return end
+    Trusted.runtimeMeasurementsSent = true
+    for index = 1, #Trusted.runtimeMeasurements do Trusted.devLog(Trusted.runtimeMeasurements[index]) end
+end
+Trusted.pcall(Trusted.measureRuntime)
 
 local WEAK_EXECUTION_ANOMALY_THRESHOLD = 3
 local weakExecutionAnomalies = {}
@@ -2251,6 +2453,7 @@ local function notePendingDetectionReport(detectionType, reason)
     if existingReportId then return existingReportId, false end
 
     if #pendingDetectionReports >= MAX_PENDING_DETECTION_REPORTS then
+        Trusted.noteDroppedDetectionReport(detectionType)
         return nil, false
     end
 
@@ -2287,6 +2490,10 @@ local function heartbeatDetectionReportWitness()
 end
 if preexistingWailsValue ~= nil then
     queueLiveStateDevLog('warn', 'bootstrap cleared pre-existing Wails global')
+    if Trusted.ENFORCE_PREEXISTING_WAILS_KICK then
+        Trusted.pcall(trustedTriggerServerEvent, 'wails:bootstrapCompromised', 'preexisting-wails-global')
+        return
+    end
 end
 
 local function clearCurrentDebugHook(context)
@@ -2468,7 +2675,7 @@ local function repairProtectedMetatable(object, expectedMetatable, expectedField
     for key in Trusted.next, expectedMetatable do
         if expectedFields[key] == nil then
             Trusted.rawset(expectedMetatable, key, nil)
-            if reportTamper then reportTamper(context, 'extra:' .. Trusted.tostring(key)) end
+            if reportTamper then reportTamper(context, 'extra:' .. Trusted.keyText(key)) end
         end
     end
     for key, expected in Trusted.next, expectedFields do
@@ -2500,6 +2707,7 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
         local integrityOk, integrityError = Trusted.pcall(function()
         local sweepRawget, sweepRawset, sweepNext = Trusted.rawget, Trusted.rawset, Trusted.next
         local sweepTostring = Trusted.tostring
+        local sweepSame, sweepKeyText = Trusted.sameObject, Trusted.keyText
         local sweepGlobalOverrides = Trusted.PublicSurface.globalOverrides
         local sweepMetatableSnapshots = Trusted.metatableSnapshots
         local sweepGlobalMetatable = sweepMetatableSnapshots.globalMetatable
@@ -2519,7 +2727,7 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                     for key in sweepNext, sweepGlobalMetatable do
                         if sweepGlobalFields[key] == nil then
                             sweepRawset(sweepGlobalMetatable, key, nil)
-                            if reportTamper then reportTamper('global-environment-metatable', sweepTostring(key)) end
+                            if reportTamper then reportTamper('global-environment-metatable', sweepKeyText(key)) end
                         end
                     end
                     for key, expected in sweepNext, sweepGlobalFields do
@@ -2530,7 +2738,7 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                     end
                 end
             end
-            if sweepRawget(globalEnvironment, '_G') ~= globalEnvironment then
+            if not sweepSame(sweepRawget(globalEnvironment, '_G'), globalEnvironment) then
                 sweepRawset(globalEnvironment, '_G', globalEnvironment)
                 if reportTamper then reportTamper('global-environment-slot', '_G') end
             end
@@ -2624,7 +2832,7 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('integrity:tableIdentities') end
         local tableIdentitySweep = phase == 0 and originalTableIdentities or integrityEmptySet
         for tableName, original in sweepNext, tableIdentitySweep do
-            if sweepRawget(globalEnvironment, tableName) ~= original then
+            if not sweepSame(sweepRawget(globalEnvironment, tableName), original) then
                 sweepRawset(globalEnvironment, tableName, original)
                 if reportTamper then reportTamper('global-library-slot', tableName) end
             end
@@ -2640,7 +2848,7 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
             local backing = frozenTableBackings[tableName]
             local baseline = frozenTableBaselines[tableName]
             local proxy = frozenTableProxies[tableName]
-            if original and sweepRawget(globalEnvironment, tableName) ~= original then
+            if original and not sweepSame(sweepRawget(globalEnvironment, tableName), original) then
                 sweepRawset(globalEnvironment, tableName, original)
                 if reportTamper then reportTamper('global-library-slot', tableName) end
             end
@@ -2658,13 +2866,13 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 for member in sweepNext, original do
                     if sweepRawget(baseline, member) == nil then
                         sweepRawset(original, member, nil)
-                        if reportTamper then reportTamper('global-library-extra', tableName .. '.' .. sweepTostring(member)) end
+                        if reportTamper then reportTamper('global-library-extra', tableName .. '.' .. sweepKeyText(member)) end
                     end
                 end
                 for member in sweepNext, backing do
                     if sweepRawget(baseline, member) == nil then
                         sweepRawset(backing, member, nil)
-                        if reportTamper then reportTamper('library-public-extra', tableName .. '.' .. sweepTostring(member)) end
+                        if reportTamper then reportTamper('library-public-extra', tableName .. '.' .. sweepKeyText(member)) end
                     end
                 end
             end
@@ -2677,7 +2885,7 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
                 )
                 for member in sweepNext, proxy do
                     sweepRawset(proxy, member, nil)
-                    if reportTamper then reportTamper('library-shadow', tableName .. '.' .. sweepTostring(member)) end
+                    if reportTamper then reportTamper('library-shadow', tableName .. '.' .. sweepKeyText(member)) end
                 end
             end
         end
@@ -2883,6 +3091,8 @@ local function initNativeExecValidation()
     local trustedGetCurrentResourceName = protectedDynamicFunctions.GetCurrentResourceName
 
     local function rejectNativeExecBootstrap(reason)
+        Trusted.nativeExecBootstrapFault = reason
+        queueLiveStateDevLog('warn', 'native-exec bootstrap rejected: ' .. Trusted.tostring(reason))
         reportScriptError('native-exec-bootstrap', reason)
     end
 
@@ -3579,6 +3789,7 @@ local function initNativeExecValidation()
             end
         end
     end
+    Trusted.citizenMemberBaseline = wrappedCitizenMembers
 
     local function blockCitizenRuntimeSetter(name)
         local citizenTable = nativeSnapshot.Citizen
@@ -3659,6 +3870,7 @@ local function initNativeExecValidation()
             else
                 wrappedNativeWrappers[name] = Trusted.PublicSurface.deny
                 Trusted.PublicSurface.globalOverrides[name] = Trusted.PublicSurface.deny
+                updatePublicNativeEntry(name, Trusted.PublicSurface.deny)
                 Trusted.rawset(globalEnvironment, name, Trusted.PublicSurface.deny)
             end
         end
@@ -3725,6 +3937,7 @@ local function initNativeExecValidation()
             local tickOk, tickError = Trusted.pcall(function()
             local tickRawget, tickRawset, tickNext = Trusted.rawget, Trusted.rawset, Trusted.next
             local tickType, tickTostring = Trusted.type, Trusted.tostring
+            local tickSame = Trusted.sameObject
             local tickFloor = Trusted.math.floor
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExec:slotSweep') end
             local swept = 0
@@ -3747,7 +3960,7 @@ local function initNativeExecValidation()
             if windowStep == 0 then
                 local citizenTable = nativeSnapshot.Citizen
                 if tickType(citizenTable) == 'table' then
-                    if tickRawget(globalEnvironment, 'Citizen') ~= citizenTable then
+                    if not tickSame(tickRawget(globalEnvironment, 'Citizen'), citizenTable) then
                         tickRawset(globalEnvironment, 'Citizen', citizenTable)
                         if reportTamper then reportTamper('global-library-slot', 'Citizen') end
                     end
@@ -4643,6 +4856,7 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
                 return
             end
         end
+        Trusted.pcall(Trusted.eventEntryGuard, eventName)
         local authorityFence = Trusted.rawget(privateInternalApis, 'LegacyDetectionAuthorityFence')
         if authorityFence ~= nil then
             if Trusted.type(authorityFence) ~= 'function'
@@ -4658,6 +4872,12 @@ local internalAddEventHandler = function(eventName, callback, retirable, allowLo
                 reportScriptError('event-authority-fence:' .. Trusted.tostring(eventName), fenceResult)
                 return
             end
+        elseif Trusted.rawget(trustedDebugReferenceBaseline, 'legacyDetectionAuthorityFence') ~= nil
+            or Trusted.rawget(nativeSnapshot, '__wailsLegacyDetectionAuthorityFence') ~= nil
+        then
+            reportTamper('wails-private-state-leak', 'event-authority-fence-removed:'
+                .. Trusted.tostring(eventName))
+            return
         end
         local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
         local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
@@ -4980,6 +5200,44 @@ local trustedSessionState = {
     sessionAdmittedAt = 0,
     fullyInitializedAt = 0,
 }
+
+-- a foreign NUI that holds focus excuses the creator-style checks, but one that also lets the game keep
+-- its input is not a menu the player is stuck in: after the limit the excuse ends (dormant, see ENFORCE_)
+Trusted.NUI_KEEP_INPUT_EXCUSE_MS = 30000
+Trusted.NUI_KEEP_INPUT_GAP_MS = 15000
+Trusted.nuiKeepInputSince = nil
+Trusted.nuiKeepInputSeenAt = 0
+Trusted.nuiKeepInputLogged = false
+Trusted.foreignNuiFocusExcuses = function() LPH_ATTRIBUTES(PRESET(FAST))
+    local focusOk, focused = Trusted.pcall(protectedDynamicFunctions.IsNuiFocused)
+    if not focusOk then return true end
+    if focused ~= true and focused ~= 1 then
+        Trusted.nuiKeepInputSince = nil
+        return false
+    end
+    if trustedSessionState.nuiFocusOwned then return false end
+    local keepOk, keeping = Trusted.pcall(protectedDynamicFunctions.IsNuiFocusKeepingInput)
+    if not keepOk then return true end
+    if keeping ~= true and keeping ~= 1 then
+        Trusted.nuiKeepInputSince = nil
+        return true
+    end
+    local now = readClientTimer()
+    if Trusted.nuiKeepInputSince == nil
+        or (now - Trusted.nuiKeepInputSeenAt) % 4294967296 > Trusted.NUI_KEEP_INPUT_GAP_MS
+    then
+        Trusted.nuiKeepInputSince = now
+        Trusted.nuiKeepInputLogged = false
+    end
+    Trusted.nuiKeepInputSeenAt = now
+    if (now - Trusted.nuiKeepInputSince) % 4294967296 < Trusted.NUI_KEEP_INPUT_EXCUSE_MS then return true end
+    if not Trusted.nuiKeepInputLogged then
+        Trusted.nuiKeepInputLogged = true
+        Trusted.devLog('foreign NUI focus has kept game input for over 30 s'
+            .. (Trusted.ENFORCE_NUI_KEEP_INPUT_LIMIT and ', checks resume' or ', checks would resume (not enforced)'))
+    end
+    return not Trusted.ENFORCE_NUI_KEEP_INPUT_LIMIT
+end
 
 local detectionConfig = {}
 local trustedDetectionConfig = detectionConfig
@@ -7802,6 +8060,12 @@ internalAddEventHandler('wails:init', function(
     elseif preReadyPending and Trusted.type(trustedBanPlayer) == 'function' then
         trustedBanPlayer('AntiTriggerClientEvent', preReadyReason)
     end
+    Trusted.pcall(Trusted.flushRuntimeMeasurements)
+    local bootstrapFault = Trusted.nativeExecBootstrapFault
+    if bootstrapFault ~= nil then
+        Trusted.nativeExecBootstrapFault = nil
+        reportScriptError('native-exec-bootstrap', bootstrapFault)
+    end
 end)
 
 threadRuntime.create(function()
@@ -8138,6 +8402,43 @@ local publicClosureBaselines = {
         upvalues = captureStableUpvalues(internalTriggerServerEvent),
     },
 }
+
+do
+    local auditTargets = {
+        { trustedBanPlayerBody, {
+            'sessionToken', 'secureSend', 'detectionReportAlreadySent', 'trustedDetectionReportAlreadySent',
+            'clientFullyInitialized', 'trustedClientFullyInitialized', 'detectionConfigRevision',
+            'trustedDetectionConfigRevision',
+        } },
+        { trustedIsEnabledBody, {
+            'detectionConfig', 'trustedDetectionConfig', 'trustedDetectionConfigSnapshot',
+            'clientFullyInitialized', 'trustedClientFullyInitialized',
+        } },
+        { trustedSecureSend, { 'transportSessionId', 'transportEpoch' } },
+        { heartbeatTamperReason, { 'sessionToken' } },
+    }
+    local wanted, found = 0, 0
+    if Trusted.type(Trusted.debug.getupvalue) == 'function' then
+        for targetIndex = 1, #auditTargets do
+            local names = {}
+            for index = 1, 30 do
+                local readOk, name = Trusted.pcall(Trusted.debug.getupvalue, auditTargets[targetIndex][1], index)
+                if not readOk or name == nil then break end
+                names[name] = true
+            end
+            local targets = auditTargets[targetIndex][2]
+            for nameIndex = 1, #targets do
+                wanted = wanted + 1
+                if names[targets[nameIndex]] then found = found + 1 end
+            end
+        end
+    end
+    if found < wanted then
+        queueLiveStateDevLog('warn', Trusted.string.format(
+            'closure upvalue audit by name resolves %d of %d targets', found, wanted
+        ))
+    end
+end
 
 local restoreNamedUpvalue = function(fn, functionName, targetName, expectedValue, scans) LPH_ATTRIBUTES(PRESET(FAST))
     if Trusted.type(Trusted.debug.getupvalue) ~= 'function' then return true end
@@ -10890,6 +11191,11 @@ end)
     for i = 1, #clientTriggerHoneypots do
         local eventName = clientTriggerHoneypots[i]
         local function handleClientTriggerHoneypot()
+            -- a server relay that forwards a cheat menu's event must not ban the player it lands on
+            if Trusted.rawget(globalEnvironment, 'source') == 65535 then
+                Trusted.devLog('client honeypot event ' .. eventName .. ' arrived from the server, ignored')
+                return
+            end
             trustedBanPlayer('AntiTriggerClientEvent', 'Triggered client honeypot event: ' .. eventName)
         end
         internalRegisterNetEvent(eventName)
@@ -13973,7 +14279,7 @@ end)
                             and not transitionSettling
                             and not native('NetworkIsInSpectatorMode', true)
                             and not native('IsPlayerSwitchInProgress', true)
-                            and not (native('IsNuiFocused', true) and not trustedSessionState.nuiFocusOwned)
+                            and not Trusted.foreignNuiFocusExcuses()
                             and not native('IsCutscenePlaying', true)
 
                         if common and hasScreenCoord and screenX == 0 and screenY == 0
@@ -14071,8 +14377,7 @@ end)
                         local invisible = not native('IsEntityVisibleToScript', true, ped)
                             or not native('IsEntityVisible', true, ped)
                             or native('GetEntityAlpha', 255, ped) < 180
-                        local menuFocused = native('IsNuiFocused', true) == true
-                            and not trustedSessionState.nuiFocusOwned
+                        local menuFocused = Trusted.foreignNuiFocusExcuses()
                         if menuFocused or transitionSettling then
                             resetStrike('invisible')
                         elseif invisible and not hasGrant('appearance') and not dead
@@ -14092,8 +14397,7 @@ end)
                         or (detectionNow - state.protectionNextCheckAt) % 4294967296 < 2147483648)
                     then
                         state.protectionNextCheckAt = (detectionNow + 1500) % 4294967296
-                        local invincibleMenuFocused = native('IsNuiFocused', true) == true
-                            and not trustedSessionState.nuiFocusOwned
+                        local invincibleMenuFocused = Trusted.foreignNuiFocusExcuses()
                         local invincibleStateValid = not hasGrant('protection') and not dead
                             and not native('IsEntityPositionFrozen', false, ped)
                             and not native('IsPlayerCamControlDisabled', false, playerId)
@@ -15915,7 +16219,7 @@ end)
                 or native('IsPedDeadOrDying', true, ped, true) or native('IsEntityDead', true, ped)
                 or native('NetworkIsInSpectatorMode', true) or native('IsPlayerSwitchInProgress', true)
                 or native('IsCutscenePlaying', true)
-                or (native('IsNuiFocused', true) and not trustedSessionState.nuiFocusOwned)
+                or Trusted.foreignNuiFocusExcuses()
                 or native('IsScreenFadedOut', true) or native('IsScreenFadingOut', true)
                 or native('IsScreenFadingIn', true)
                 or native('IsCinematicCamRendering', true) or native('IsCinematicIdleCamRendering', true)

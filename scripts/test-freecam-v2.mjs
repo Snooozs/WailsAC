@@ -65,6 +65,9 @@ local function native(name, default, ...)
     if value == nil then return default end
     return value
 end
+Trusted.foreignNuiFocusExcuses = function()
+    return native('IsNuiFocused', true) and not trustedSessionState.nuiFocusOwned
+end
 local function isDetectionEnabled(name) return config[name] == true end
 local enabled = isDetectionEnabled
 local function resetStrike(key) strikes[key] = nil end

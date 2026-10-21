@@ -27,14 +27,17 @@ assert.ok(num("v3WindowMs") > num("restMaxMs") + num("focusMs"), "the V3 series 
 assert.ok(num("probeCalibrations") >= 2 && num("v4Hits") >= 3 && num("v1Hits") >= 2);
 assert.ok(num("admitGraceMs") >= 30000);
 
-// The focus is always given back with KeepInput off, and every other IsNuiFocused skip knows the
-// focus can be Wails' own.
+// The focus is always given back with KeepInput off, and every other foreign-focus skip (AntiFreeCam,
+// Invisible, AntiInvincible, the freeCam worker) goes through one helper that knows the focus can be
+// Wails' own and ends the excuse for a focus that keeps the game's input.
 assert.match(block, /native\('SetNuiFocus', nil, false, false\)\s*native\('SetNuiFocusKeepInput', nil, false\)/);
-assert.match(client, /not \(native\('IsNuiFocused', true\) and not trustedSessionState\.nuiFocusOwned\)/);
-assert.match(client, /native\('IsNuiFocused', true\) == true\s*and not trustedSessionState\.nuiFocusOwned/);
-assert.match(client, /or \(native\('IsNuiFocused', true\) and not trustedSessionState\.nuiFocusOwned\)/);
-// 5 since AntiInvincible got the creator skip (2026-10-03); it uses the same form as Invisible.
-assert.equal((client.match(/native\('IsNuiFocused'/g) || []).length, 5, "a new IsNuiFocused reader must decide on nuiFocusOwned");
+assert.match(client, /and not Trusted\.foreignNuiFocusExcuses\(\)/);
+assert.match(client, /local menuFocused = Trusted\.foreignNuiFocusExcuses\(\)/);
+assert.match(client, /local invincibleMenuFocused = Trusted\.foreignNuiFocusExcuses\(\)/);
+assert.match(client, /or Trusted\.foreignNuiFocusExcuses\(\)\s*\n\s*or native\('IsScreenFadedOut', true\)/);
+assert.equal((client.match(/Trusted\.foreignNuiFocusExcuses\(\)/g) || []).length, 4, "four skip sites share the helper");
+// The only direct reader left is this worker's own contiguity check, which never excuses a detection.
+assert.equal((client.match(/native\('IsNuiFocused'/g) || []).length, 1, "a new IsNuiFocused reader must go through the helper");
 // Roster and protected natives.
 assert.match(client, /internalCheat = \{ pulse = 0, committed = 0 \}/);
 assert.match(client, /advanced\('internalCheat'\)/);

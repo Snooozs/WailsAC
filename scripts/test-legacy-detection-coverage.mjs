@@ -1196,9 +1196,10 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
   const start = client.indexOf("local invisible = not native('IsEntityVisibleToScript'");
   assert.ok(start > -1, 'the Invisible lane must stay greppable');
   const lane = client.slice(start, start + 2200);
-  // Same skip AntiFreeCam already uses. Self-limiting: holding NUI focus routes input to the
-  // menu, so the player cannot move or look around while it is held.
-  assert.match(lane, /IsNuiFocused/);
+  // Same skip AntiFreeCam already uses, through the shared helper: holding NUI focus routes input to the
+  // menu, so the player cannot move or look around while it is held (a focus that keeps the game's
+  // input stops excusing it, see Trusted.foreignNuiFocusExcuses).
+  assert.match(lane, /Trusted\.foreignNuiFocusExcuses\(\)/);
   assert.match(lane, /transitionSettling/);
   // Load-bearing, not tidiness: a strike set before the menu opened otherwise survives it, and
   // the first sample after closing the creator is the second strike. Without the reset the ban
@@ -1220,8 +1221,7 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
   const start = client.indexOf("if enabled('AntiInvincible') and (state.protectionNextCheckAt == 0");
   assert.ok(start > -1, 'the AntiInvincible lane must stay greppable');
   const lane = client.slice(start, start + 3200);
-  assert.match(lane, /IsNuiFocused/);
-  assert.match(lane, /trustedSessionState\.nuiFocusOwned/);
+  assert.match(lane, /Trusted\.foreignNuiFocusExcuses\(\)/);
   assert.ok(
     lane.includes("if invincibleMenuFocused or transitionSettling then"),
     'the skip has to gate the evaluation itself, not sit beside it',

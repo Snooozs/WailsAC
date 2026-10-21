@@ -1197,6 +1197,53 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   verschlüsselten Heartbeat-Probe übertragen. Eine anschließende Restaurierung öffentlicher Globals
   löscht damit nicht mehr die historische Manipulation. Der Server validiert/normalisiert sowohl
   Aggregate als auch Heartbeat-Failure-Listen vor der Ban-Reason.
+- **Selbstschutz-Härtung an den Verwendungsstellen (Stand 2026-10-21, von Claude; nur Lua-VM und
+  `bench:client` geprüft, nie auf einem FXServer).** Die Zusatzprüfungen unten melden nur, was die Sweeps
+  ohnehin als Tamper werten (gleiche Kontexte, gleiche Basislinien), nur früher oder ohne die bisherige
+  Umgehung. Die zwei Verschärfungen, die eine Entscheidung ändern (NUI-Eingabe-Limit, Kick bei vorhandenem
+  `Wails`-Global), hat der Owner nach Regel Nr. 2 ausdrücklich bestätigt; sie sind eingebaut, aber ruhend
+  (siehe `ENFORCE_`-Schalter unten und beim `Invisible`-Eintrag). Der Bench zeigt auf dem sauberen Client
+  keinen Fund (etwa +1 % virtualisierte Instruktionen).
+  * Tabellen-Slots (`_G._G`, die Bibliothekstabellen, `Citizen`) werden mit `rawequal` verglichen
+    (`Trusted.sameObject`); ein `__eq` auf einer untergeschobenen Tabelle beantwortete den `~=`-Vergleich.
+    Fehlt `rawequal`, gilt `==` wie zuvor: kein neuer Bootstrap-Zwang, also keine neue Aussperrung.
+  * Ein fremder Schlüssel in einer gesweepten Tabelle läuft nie durch sein `__tostring`
+    (`Trusted.keyText`); ein werfendes `__tostring` brach den Durchlauf vor `reportTamper` ab.
+  * `Trusted.checkStringApi` läuft vor jedem Server-Send (`payload:len()` löst über die öffentliche
+    String-Bibliothek auf): `string.len`, `__index` der String-Metatable und die Identität der Metatable
+    selbst. Letzteres (`string-api:metatable-identity`) ist bewusst **kein** Ban-Kontext, weil nie live
+    geprüft ist, ob FiveM die Metatable je selbst tauscht; ein Fund ist ein Kick.
+  * `Trusted.eventEntryGuard` läuft am Eingang jedes Event-Wrappers und prüft `Citizen.CreateThreadNow`,
+    `string.sub` und `string.format` (der Cfx-Scheduler liest sie bei jedem Event) gegen dieselben
+    Basislinien wie die Watchdogs. Ohne Citizen-Basislinie (Native-Exec-Bootstrap abgebrochen) prüft er
+    Citizen nicht.
+  * Ein entfernter Authority-Fence (primär `nil`, Spiegel gesetzt) ist ein Fund in `runAuthorityFence`
+    und im Event-Wrapper; vor der ersten Installation bleibt `nil` gültig.
+  * Bricht der Native-Exec-Aufbau ab, geht der Grund als `wails:scriptError` an den Server, sobald eine
+    Session existiert (vorher stumm; der Server kickte erst über den stehenden Puls).
+  * `Wails.Native` hält für gesperrte kuratierte Natives nur noch den Deny-Stub.
+  * Die Client-Honeypots (`antilynx8:crashuser` und Verwandte, `<Resource>.verify`) bannen nicht mehr, wenn
+    das Event mit `source == 65535` vom Server ankommt: ein Relay in einer Kundenresource, das das Event
+    eines Cheat-Menüs weiterreicht, bannte sonst das Opfer (`AntiTriggerClientEvent` ist nicht ausnehmbar).
+    Ein lokaler Auslöser bannt wie zuvor; die Server-Zustellung steht im DevMode-Log. Das verengt nur.
+  * Ein schon vor dem Chunk gesetztes `Wails`-Global wird weiter nur im DevMode-Log gemeldet; der Kick
+    über `wails:bootstrapCompromised` (reconnect, kein Ban) hängt an `Trusted.ENFORCE_PREEXISTING_WAILS_KICK`
+    und ist ruhend, bis eine Testbox gezeigt hat, dass kein legitimer Pfad das Global vorher setzt.
+  * Beide `ENFORCE_`-Schalter sind Konstanten im Quelltext, kein Panel-Schlüssel (kein Vier-Stellen-
+    Vertrag, kein Flotteneingriff); sie umzulegen heißt Code ändern, den Pin in
+    `scripts/test-bypass-hardening.mjs` anpassen und eine Resource ausrollen.
+  * DevMode-Diagnose, nie erzwungen: `closure upvalue audit by name resolves N of M targets` (die
+    namensbasierte Reparatur ist im Luraph-Build vermutlich blind; zwei Ziele von `BanPlayer` und eines von
+    `IsEnabled` sind auch unobfuskiert keine Upvalues), `detection report queue full` und die
+    Engine-Event-Probe (`engine event X carried invoking resource Y`).
+  * **Bewusst offen, braucht erst Livetest, sonst Aussperrung der Flotte:** Upvalue-Freiheit der geprüften
+    C-Primitive (ein `coroutine.wrap`-Forwarder besteht die jetzige Prüfung), Prüfung der `nativeEnv` des
+    Lazy-Native-Loaders, Hook-API-Pflicht und Hook-Prüfung pro Thread, Herkunftsprüfung für Engine-Events.
+    Dafür misst `Trusted.measureRuntime` einmal beim Laden (nur Beschreibung, nie ein Fund, nie ein Abbruch)
+    und schreibt die Zeilen `runtime: …` beim ersten `wails:init` ins Dev-Log, falls DevMode an ist:
+    Primitive mit Upvalues, `_in`/`_in2`/Metatable der `nativeEnv`, Hook-API und Hook des Hauptthreads.
+    Dasselbe außerhalb von Wails misst `test/test_detections/[Not_Testet]/hardening_probe/` (F8-Ausgabe).
+  * Test: `scripts/test-bypass-hardening.mjs` (echte Lua-VM, jeder Vektor mit abgelehnter Mutation).
 - **`Wails.IsEnabled`/`Wails.DetectionConfig`/`Wails.Report` gegen drei Bypässe gehärtet
   (Stand 2026-07-22, User-gemeldet, von Claude).** `IsEnabled` war nicht in `protectedWailsSlots` —
   `Wails.IsEnabled = function() return false end` hätte jede sauber prüfende User-Detection
@@ -2163,6 +2210,17 @@ deployed/getestet.
   `AntiFreeCam`; ein Character-Creator dauert Minuten, der `appearance`-Grant nur 3000 ms). Restrisiko
   bekannt und selbstbegrenzend: wer NUI-Fokus hält, kann sich nicht bewegen. Der `resetStrike` im Skip ist
   tragend: ohne ihn wird der Ban nur auf den Moment des Menü-Schließens verschoben.
+  **Das gilt nicht, wenn der Fokus die Spieleingabe durchlässt (Stand 2026-10-21, Owner-Freigabe nach
+  Regel Nr. 2; ruhend, nie auf einem FXServer gelaufen).** `SetNuiFocusKeepInput(true)` lässt den Spieler
+  laufen, schießen und sich umsehen; eine fremde Resource kann damit AntiFreeCam, Invisible, AntiInvincible
+  und den freeCam-Worker dauerhaft stummschalten. Alle vier Skips laufen deshalb über
+  `Trusted.foreignNuiFocusExcuses` (eigener Fokus von Wails: nie entschuldigt; Fokus ohne Eingabe: wie
+  bisher entschuldigt; Fokus mit Eingabe: entschuldigt nur 30 s am Stück, Lücken über 15 s starten die
+  Uhr neu; fehlt `IsNuiFocusKeepingInput`, bleibt alles beim Alten). Der Schalter
+  `Trusted.ENFORCE_NUI_KEEP_INPUT_LIMIT` steht auf `false`: erst nach einer Testbox, die in DevMode
+  `foreign NUI focus has kept game input for over 30 s, checks would resume (not enforced)` nur für echte
+  Cheats und nicht für Telefon-/HUD-/Creator-Scripts zeigt, wird er umgelegt. Offen: ob ein Creator
+  `KeepInput` setzt und dabei legitim unsichtbar oder unverwundbar bleibt; das würde dann Fehlbans erzeugen.
 - **`AntiPedModelChange`: Appearance-Witness-Budget 20 pro 60 s** (ein Character-Creator ist ein Fluss
   von Modellwechseln; `SetPlayerModel` ist client-only, der Witness also die einzige Ausnahme — sein Budget
   wird wie beim Waffen-Witness am ehrlichen Worst Case bemessen, es begrenzt Spam, nie einen Angreifer).

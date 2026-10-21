@@ -3581,7 +3581,12 @@ assert.match(client, /local originalTableIdentities = \{\}/);
 assert.match(client, /local frozenTableBaselines = \{\}/);
 assert.match(client, /originalTableIdentities\[name\] = value/);
 assert.match(client, /frozenTableBaselines\[name\] = baseline/);
-assert.match(client, /sweepRawget\(globalEnvironment, tableName\) ~= original/);
+assert.match(client, /not sweepSame\(sweepRawget\(globalEnvironment, tableName\), original\)/);
+assert.doesNotMatch(
+  client,
+  /sweepRawget\(globalEnvironment, tableName\) ~= original/,
+  "a table slot must be compared with rawequal: an __eq on a planted table answers a plain comparison",
+);
 // Both watchdog bodies read and write through aliases bound once per sub-tick. What the literal
 // Trusted.* form exists to guarantee is that the sweep restores through the trusted primitive
 // rather than a bare global, so that is asserted directly: the aliases are bound from exactly
@@ -3635,7 +3640,7 @@ for (const [label, bindAnchor] of [
   );
 }
 assert.match(client, /(?:Trusted\.rawset|sweepRawset|tickRawset)\(globalEnvironment, name, trusted\)/);
-assert.match(client, /(?:Trusted\.rawget|sweepRawget|tickRawget)\(globalEnvironment, '_G'\) ~= globalEnvironment/);
+assert.match(client, /not sweepSame\(sweepRawget\(globalEnvironment, '_G'\), globalEnvironment\)/);
 assert.match(client, /local trustedVersionGlobal = rawget\(globalEnvironment, 'VERSION'\)/);
 assert.match(client, /(?:Trusted\.rawget|sweepRawget|tickRawget)\(globalEnvironment, 'VERSION'\) ~= trustedVersionGlobal/);
 assert.match(client, /reportTamper\('global-environment-slot', 'VERSION'\)/);
@@ -4602,7 +4607,7 @@ for (const name of [
   assert.match(protectedDebugTable, new RegExp(`'${name}'`), `dangerous debug.${name} must remain wrapped`);
 }
 assert.match(nativeExecBlock, /local wrappedCitizenMembers = \{\}/);
-assert.match(nativeExecBlock, /(?:Trusted\.rawget|tickRawget)\(globalEnvironment, 'Citizen'\) ~= citizenTable/);
+assert.match(nativeExecBlock, /not tickSame\(tickRawget\(globalEnvironment, 'Citizen'\), citizenTable\)/);
 assert.match(nativeExecBlock, /reportTamper\('citizen-member-shadow', name\)/);
 assert.match(nativeExecBlock, /reportTamper\('debug-member-shadow', name\)/);
 assert.doesNotMatch(client, /GetFunctionSource\s*=\s*function/);
@@ -4965,7 +4970,11 @@ assert.match(
 );
 assert.match(client, /label = 'heartbeatTamperReason',[\s\S]*canonicalCount = true,[\s\S]*canonicalSequenceMirror = true/);
 assert.match(clientDetectionWitnessBlock, /heartbeatTamperReason\('find', \{/);
-assert.match(clientDetectionWitnessBlock, /if #pendingDetectionReports >= MAX_PENDING_DETECTION_REPORTS then\s*\n\s*return nil, false/);
+assert.match(
+  clientDetectionWitnessBlock,
+  /if #pendingDetectionReports >= MAX_PENDING_DETECTION_REPORTS then\s*\n\s*Trusted\.noteDroppedDetectionReport\(detectionType\)\s*\n\s*return nil, false/,
+  "a full queue still drops the new report, but it is counted instead of vanishing",
+);
 assert.doesNotMatch(clientDetectionWitnessBlock, /Trusted\.table\.remove\(pendingDetectionReports, 1\)/);
 assert.match(clientDetectionWitnessBlock, /local reportPending = #pendingDetectionReports > 0/);
 assert.match(clientDetectionWitnessBlock, /reportTamper\('detection-report-state', 'heartbeat-latch-invariant'\)/);
@@ -18447,7 +18456,7 @@ for (const [key, minimum] of [["BlackListedObjects", 200], ["BlackListedVehicles
   const globalRepairBlock = blockBetween(
     client,
     "            if sweepGlobalMetatable then",
-    "\n            if sweepRawget(globalEnvironment, '_G')",
+    "\n            if not sweepSame(sweepRawget(globalEnvironment, '_G')",
   );
   const wailsRepairBlock = blockBetween(
     client,
@@ -18485,6 +18494,7 @@ local reportTamper = function(context, key) reported[#reported + 1] = context ..
 local Trusted = {
   type = type, pcall = pcall, next = next, tostring = tostring,
   rawget = rawget, rawset = rawset, print = function() end,
+  keyText = function(key) return tostring(key) end,
   debug = { getmetatable = realGetmetatable, setmetatable = debug.setmetatable },
 }
 
@@ -18529,6 +18539,7 @@ ${repairBlock.replace(/^/gm, "  ")}
     local sweepGlobalMetatable = expectedMetatable
     local sweepMetatableSnapshots = { globalFields = fields }
     local sweepNext, sweepRawget, sweepRawset, sweepTostring = next, rawget, rawset, tostring
+    local sweepKeyText = function(key) return tostring(key) end
 ${globalRepairBlock}
   else
     local trustedWailsTable = object
