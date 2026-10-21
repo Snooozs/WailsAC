@@ -3982,7 +3982,11 @@ wird und nie die aufrufende Resource.
 - **`src/support-knowledge.js` enthaelt nie Detection-/Schutz-Interna** (Funktionsweise, Schwellen,
   Transport, Selbstschutz): nur Links, Setup und Faehigkeiten auf Kategorie-Ebene. Das Modell soll
   Nachfragen dazu ablehnen; `test/support-knowledge.test.js` sucht Interna-Begriffe und prueft, dass
-  keine Preise genannt werden.
+  genau die Preise aus `plans.ts` genannt werden (siehe naechster Punkt). Der Text ist seit 2026-10-21
+  eine Funktion (`buildSupportKnowledge(now)`, `ai-support-service.js` baut den System-Prompt pro
+  Anfrage): Setup, Dashboard-Seiten, Bypass, Script-Integrationen und Fehlerbilder stehen darin, die
+  Konsolenbefehle und ACE-Namen gleicht der Test mit der Docs-Seite ab. Nicht aufnehmen: Escrow-Support
+  (aendert sich mit dem naechsten Resource-Release), Standard-Konfiguration neuer Lizenzen.
 - **Lizenzen sind nicht kaeuflich (Owner-Entscheidung 2026-10-09, nach Rueckfrage; nur Frontend,
   nicht ausgerollt).** Bisher hat niemand gezahlt. `/shop` und `/dashboard/shop` zeigen nur noch
   „not for sale right now“ mit Discord-Link, Preise/Zahlarten sind aus Landingpage, Footer, Nav, Ticker
@@ -4005,7 +4009,11 @@ wird und nie die aufrufende Resource.
   offen ist, liefert ein weiterer Klick denselben Code (Advisory-Lock pro Discord-ID). Der Bot
   verlangt die Verified-Rolle und ein Discord-Konto ab `TRIAL_MIN_ACCOUNT_AGE_DAYS` (Default 7).
   Am Ende läuft die Lizenz einfach ab wie jede andere (`license_expired`, Gate zu, Spieler fliegen);
-  das ist so gewollt, die Server-Owner sind selbst zuständig.
+  das ist so gewollt, die Server-Owner sind selbst zuständig. **Das Kampagnenende steht an drei
+  Stellen** und muss bei einer Verlängerung gemeinsam wandern: `TRIAL_CAMPAIGN_ENDS_AT` im Panel,
+  `TRIAL_ENDS_AT` in `discord-bot/src/support-knowledge.js` (danach sagt der Bot „Testphase beendet“,
+  ohne Neustart, und `/licensede` und `/licenseen` lassen den Trial-Satz weg) und der feste Text
+  „free until October 31“ in `trial-service.js` (Trial-Panel im Discord).
 - **Support nur noch über Discord (Owner-Entscheidung 2026-10-04).** Panel-Chat und Panel-Tickets
   sind entfernt (Seiten, Sidebar, Routen, Cleanup-Job). Die Tabellen `Ticket`/`TicketMessage`/
   `TicketTranscript`/`ChatMessage` und `User.chatMutedUntil` bleiben in der DB (Regel 4: keine
@@ -4027,6 +4035,11 @@ wird und nie die aufrufende Resource.
 
 ## Arbeiten an `client.lua`: fünf bestätigte Fallen
 
+  **Ausnahme Bot (Owner-Entscheidung 2026-10-21, nicht ausgerollt):** der Wissenstext des Discord-Bots
+  nennt die Preisliste aus `plans.ts` wieder (1 Monat 15, 3 Monate 30, Lifetime 80 EUR, API-Upgrades
+  5/10/20 EUR), sagt aber ausdruecklich, dass der Shop geschlossen ist; keine Zahlarten, Rabatte oder
+  Kaufversprechen. Aendert sich `plans.ts`, schlaegt der Bot-Test fehl, bis der Text nachgezogen ist.
+  Die Website selbst zeigt weiterhin keine Preise.
 Diese haben jeweils schon einmal echten Schaden angerichtet (False-Bans auf jedem Join, eine
 Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder auslöst). Vor jeder
 Änderung an `client.lua` gegenprüfen:

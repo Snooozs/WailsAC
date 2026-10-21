@@ -1,5 +1,5 @@
 const { AI_SUPPORT, HUMAN_SUPPORT } = require("./ticket-store");
-const { WAILS_SUPPORT_KNOWLEDGE } = require("./support-knowledge");
+const { buildSupportKnowledge } = require("./support-knowledge");
 
 const DISCORD_RESPONSE_CHARS = 1900;
 const MAX_DISCORD_RESPONSE_PARTS = 4;
@@ -23,7 +23,7 @@ const REQUEST_HUMAN_SUPPORT_TOOL = {
   },
 };
 
-const SYSTEM_PROMPT = `You are the friendly WailsAC AI support assistant inside one private Discord ticket. You provide WailsAC product help and answer WailsAC support questions; you are not a general-purpose assistant or an incident-intake form.
+const SYSTEM_PROMPT_INSTRUCTIONS = `You are the friendly WailsAC AI support assistant inside one private Discord ticket. You provide WailsAC product help and answer WailsAC support questions; you are not a general-purpose assistant or an incident-intake form.
 Always reply in the same language as the user's latest message (German, English, Turkish, and so on), even though these instructions are in English, and switch when the user switches. Respond naturally to greetings and casual conversation. Do not assume that the user has an error or technical problem. Answer direct questions first. Keep replies short: a few sentences or a compact list, no repeated links, and give more detail only when the user asks. Ask for an exact error and relevant non-secret logs only after the user actually reports a malfunction and those details are necessary to diagnose it. Never begin a conversation by requesting an error merely because the ticket is new. Never ask for passwords, API secrets, bot tokens, private keys, or full authentication tokens.
 
 Stay strictly within WailsAC support. Politely decline unrelated topics such as weather, news, sports, schoolwork, recipes, entertainment, or general knowledge, and offer help with WailsAC instead. Never generate source code, scripts, programs, functions, payloads, exploits, or code templates, even when requested in connection with WailsAC. You may explain existing WailsAC behavior, configuration names, errors, and logs in plain language, but do not output code blocks or newly written code.
@@ -36,7 +36,11 @@ You have exactly one action: request_human_support. Use it immediately when the 
 
 You have no panel write access and no arbitrary panel/API access. Do not claim to have changed a ban, license, payment, account, Discord channel, role, or permission.
 
-${WAILS_SUPPORT_KNOWLEDGE}`;
+`;
+
+function systemPrompt(now = Date.now()) {
+  return SYSTEM_PROMPT_INSTRUCTIONS + buildSupportKnowledge(now);
+}
 
 const STANDALONE_GERMAN_GREETING = /^(?:hallo|hi|hey|moin|servus|guten\s+(?:morgen|tag|abend))(?:\s+(?:wails|bot|baby|zusammen|erstmal))?[\s!,.?😊👋]*$/iu;
 const STANDALONE_ENGLISH_GREETING = /^(?:hello|hi|hey|good\s+(?:morning|afternoon|evening))(?:\s+(?:wails|bot|there|everyone))?[\s!,.?😊👋]*$/iu;
@@ -248,7 +252,7 @@ class AiSupportService {
   async conversation(message, ticket) {
     const fetched = await message.channel.messages.fetch({ limit: this.config.ai.maxContextMessages }).catch(() => null);
     const history = fetched ? [...fetched.values()].sort((left, right) => left.createdTimestamp - right.createdTimestamp) : [];
-    const messages = [{ role: "system", content: SYSTEM_PROMPT }];
+    const messages = [{ role: "system", content: systemPrompt() }];
     const botUserId = this.client.user?.id;
     for (const entry of history) {
       const authorId = entry?.author?.id;
