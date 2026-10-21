@@ -17475,6 +17475,7 @@ end)()
         if type(value) == 'string' then
             return #value > limits.stringBytes, 'string length'
         end
+        if type(value) == 'function' then return true, 'function reference' end
         if type(value) ~= 'table' then return false end
         local stack, stackCount = { value }, 1
         local depths = { [value] = 1 }
@@ -17483,9 +17484,9 @@ end)()
             local current = stack[stackCount]
             stack[stackCount] = nil
             stackCount = stackCount - 1
+            if rawget(current, '__cfx_functionReference') ~= nil then return true, 'function reference' end
             local depth = depths[current]
             local entries = 0
-        if type(value) == 'function' then return true, 'function reference' end
             for key, child in pairs(current) do
                 entries = entries + 1
                 nodes = nodes + 1
@@ -17496,7 +17497,6 @@ end)()
                     stringBytes = stringBytes + #child
                 elseif type(child) == 'table' and depths[child] == nil then
                     if depth >= limits.depth then return true, 'depth' end
-            if rawget(current, '__cfx_functionReference') ~= nil then return true, 'function reference' end
                     depths[child] = depth + 1
                     stackCount = stackCount + 1
                     stack[stackCount] = child
@@ -17536,6 +17536,12 @@ end)()
             if playerId then Player(playerId).state:set(key, nil, true) else Entity(entity).state:set(key, nil, true) end
         end)
         local keyText = #key <= 64 and not key:find('[%z\r\n]') and key or 'unprintable'
+        if what == 'function reference' then
+            ban(src, 'AntiStateBagCrash', ('Replicated state bag %s key %s carried a function reference'):format(
+                playerId and 'player' or 'entity', keyText
+            ))
+            return
+        end
         ban(src, 'AntiStateBagCrash', ('Replicated state bag %s key %s exceeded the %s limit'):format(
             playerId and 'player' or 'entity', keyText, tostring(what)
         ))
@@ -17546,12 +17552,6 @@ end)()
         local wanted = enabled('AntiStateBagCrash')
         if wanted and lane.stateBagCookie == nil then
             local addOk, cookie = pcall(AddStateBagChangeHandler, nil, nil, function(bagName, key, value)
-        if what == 'function reference' then
-            ban(src, 'AntiStateBagCrash', ('Replicated state bag %s key %s carried a function reference'):format(
-                playerId and 'player' or 'entity', keyText
-            ))
-            return
-        end
                 local judgeOk, judgeError = pcall(lane.judgeStateBagChange, bagName, key, value)
                 if not judgeOk then logDev('state bag judge failed: ' .. tostring(judgeError)) end
             end)
