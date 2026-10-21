@@ -10590,7 +10590,7 @@ end)
     }
 
     local enabled = (function(authorityA, authorityB, authorityC, authorityD, authorityE)
-        return function(name)
+        return function(name) LPH_ATTRIBUTES(PRESET(FAST))
             if authorityA == authorityB and authorityA == authorityC
                 and authorityA == authorityD and authorityA == authorityE
                 and isDetectionEnabled == authorityA
@@ -11101,7 +11101,7 @@ end)
         local mutationCapability = function() end
         local STRIKE_PACK = 4294967296
         local STRIKE_PACKED_MAX = 1000000 * STRIKE_PACK + 4294967295
-        local function decode(packed)
+        local function decode(packed) LPH_ATTRIBUTES(PRESET(FAST))
             if Trusted.type(packed) ~= 'number' or packed ~= Trusted.math.floor(packed)
                 or packed < 0 or packed > STRIKE_PACKED_MAX
             then
@@ -11110,7 +11110,7 @@ end)
             local count = Trusted.math.floor(packed / STRIKE_PACK)
             return count, packed - count * STRIKE_PACK
         end
-        local function access(operation, state, key, now, windowMs, providedCapability)
+        local function access(operation, state, key, now, windowMs, providedCapability) LPH_ATTRIBUTES(PRESET(FAST))
             if providedCapability ~= mutationCapability then return nil, false end
             local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
             if not runningThread or Trusted.WailsCoroutines[runningThread] ~= true then
@@ -11187,7 +11187,7 @@ end)
             local mapA, mapB = {}, {}
             local mutationCapability = function() end
             local bootstrapOpen = permitBootstrap == true
-            local function verifyContainers(state)
+            local function verifyContainers(state) LPH_ATTRIBUTES(PRESET(FAST))
                 local containersIntact = Trusted.type(mapA) == 'table' and Trusted.type(mapB) == 'table'
                 if Trusted.type(mapA) ~= 'table' then mapA = {} end
                 if Trusted.type(mapB) ~= 'table' then mapB = {} end
@@ -11196,7 +11196,7 @@ end)
                 return containersIntact, mirrorIdentityIntact
             end
 
-            local function gateOperation(operation, providedCapability)
+            local function gateOperation(operation, providedCapability) LPH_ATTRIBUTES(PRESET(FAST))
                 if operation == 'contains' then return true end
                 if providedCapability ~= mutationCapability then return false end
                 local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
@@ -11207,7 +11207,7 @@ end)
                 return true
             end
 
-            local function applyKey(operation, key, containersIntact, mirrorIdentityIntact)
+            local function applyKey(operation, key, containersIntact, mirrorIdentityIntact) LPH_ATTRIBUTES(PRESET(FAST))
                 local validKey = keyKind == 'weapon' and Trusted.type(key) == 'number'
                     and key == key and key == Trusted.math.floor(key) and key >= 0 and key <= 4294967295
                     or keyKind == 'texture' and Trusted.type(key) == 'string'
@@ -11250,7 +11250,7 @@ end)
                 return false, false
             end
 
-            local function access(operation, state, key, providedCapability)
+            local function access(operation, state, key, providedCapability) LPH_ATTRIBUTES(PRESET(FAST))
                 if operation == 'seal-bootstrap' then
                     if providedCapability ~= mutationCapability then return false, false end
                     if keyKind ~= 'texture' or bootstrapOpen ~= true then return false, false end
@@ -11262,7 +11262,7 @@ end)
                 return applyKey(operation, key, containersIntact, mirrorIdentityIntact)
             end
 
-            local function accessBatch(operation, state, keys, providedCapability)
+            local function accessBatch(operation, state, keys, providedCapability) LPH_ATTRIBUTES(PRESET(FAST))
                 if Trusted.type(keys) ~= 'table' then return false, false end
                 if not gateOperation(operation, providedCapability) then return false, false end
                 local containersIntact, mirrorIdentityIntact = verifyContainers(state)
@@ -11297,7 +11297,7 @@ end)
         return allowedAuthority, allowedMutation, textureAuthority, textureMutation, allowedBatch
     end)()
 
-    local function resetStrike(key)
+    local function resetStrike(key) LPH_ATTRIBUTES(PRESET(FAST))
         local reset, intact = strikeLedger(
             'reset', suite.states, key, nil, nil, strikeLedgerMutation
         )

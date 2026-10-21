@@ -4159,6 +4159,18 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      dokumentierten Faktoren (13,6 / ~8 / 1,4) etwa −8 % der gewichteten Server-Last; **erst ein Luraph-Build
      mit resmon bestätigt das.** Die Bench-Wandzeit gilt dem unobfuskierten Code. Wer weitere Helfer so
      einstuft, wählt nur solche ohne Schwellen und ohne Schalterfunktion.
+   - **Entscheidungs-Glue des Clients auf `PRESET(FAST)` (Owner-Entscheidung 2026-10-21, „auf fast machen“;
+     nie unter Luraph gelaufen).** Der `enabled`-Wrapper, das Strike-Ledger (`decode`, `access`, `resetStrike`) und
+     die Waffen-/Textur-Authority (`verifyContainers`, `gateOperation`, `applyKey`, `access`, `accessBatch`) laufen
+     bei jedem Sample jedes Workers. Bench (120 s, mit WebRTC-Handshake): virtualisiert 18.791 → 14.811 Instr./s,
+     `PRESET(FAST)` 28.098 → 33.058 (enthält die Dev-Shim-Aufrufe der Attribute, die Luraph entfernt); mit den
+     dokumentierten Faktoren (13,6 / 7–9) etwa −4 bis −5 % der gewichteten Client-Last, zusammen mit dem Leerlauf-Umbau
+     vom selben Tag ca. −8 %. **Bewusst nicht in der Liste:** `trustedIsEnabledBody` und `isDetectionEnabled`. Der
+     Closure-Integritäts-Watchdog liest ihre Upvalues namentlich (`captureStableUpvalues`/`restoreNamedUpvalue`,
+     Baselines `IsEnabled`/`isDetectionEnabled`), und was `debug.getupvalue` für eine Closure liefert, hängt von ihrer
+     Luraph-Klasse ab; eine falsche Annahme wäre ein `closure-upvalue`-Tamper bei jedem Client. Ändern erst mit einem
+     Luraph-Build, an dem man es prüfen kann (≈ weitere −3 %). Nie `VM(NONE)` für diese Kette: ein gestubbter Schalter
+     legt alle Detections still. Test: `test-client-glue-classes.mjs`.
    - **Der Server-Fingerprint bleibt `PRESET(FAST)`, ist aber gecacht**
      (`WailsSessionSecurityPrivate.cachedDetectionConfigFingerprint`, läuft nur bei Policy-Wechsel statt
      32×/s auf einem 64-Slot-Server). Der Cache hängt an **beiden Tabellen-Identitäten und der

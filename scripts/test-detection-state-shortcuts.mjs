@@ -7,6 +7,9 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { lua, lauxlib, lualib } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+
+installDevShim(lauxlib);
 
 const client = readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 function extract(start, end) {
