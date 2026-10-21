@@ -2059,7 +2059,7 @@ end
 WailsSessionSecurityPrivate.weaponMirrorLimits = { maxHashes = 128 }
 WailsSessionSecurityPrivate.weaponAttributionMirror = {}
 WailsSessionSecurityPrivate.weaponAttributionSeenAt = nil
-function WailsSessionSecurityPrivate.normalizeWeaponHash(value)
+function WailsSessionSecurityPrivate.normalizeWeaponHash(value) LPH_ATTRIBUTES(VM(NONE))
     if type(value) ~= 'number' or value ~= value or value ~= math.floor(value)
         or value < -2147483648 or value > 4294967295
     then
@@ -11124,46 +11124,50 @@ CreateThread(function()
                         transportWatch[src] = state
                     end
 
-                    if not state.banning and not state.ready and not state.spawned then
-                        markSpawnedIfMoved(src, state, now)
-                    end
+                    local steadyLiveness = crossChannelLiveness[src]
+                    -- Every check below needs a missing handshake or a missing readiness confirmation.
+                    if not (state.banning or (state.ready and steadyLiveness and steadyLiveness.clientReadyConfirmed)) then
+                        if not state.banning and not state.ready and not state.spawned then
+                            markSpawnedIfMoved(src, state, now)
+                        end
 
-                    local liveness = crossChannelLiveness[src]
-                    if not state.banning and not WailsSessionSecurityPrivate.reassertBootstrapIsolation(src, state, now) then
-                        state.banning = true
-                        DropPlayer(src, '[WailsAC]\nClient protection isolation could not be reasserted. Please reconnect.')
-                    end
+                        local liveness = crossChannelLiveness[src]
+                        if not state.banning and not WailsSessionSecurityPrivate.reassertBootstrapIsolation(src, state, now) then
+                            state.banning = true
+                            DropPlayer(src, '[WailsAC]\nClient protection isolation could not be reasserted. Please reconnect.')
+                        end
 
-                    if not state.banning
-                        and not state.ready
-                        and WailsSessionSecurityPrivate.timerReached(now, state.initDeadline)
-                    then
-                        state.banning = true
-                        logPlayerDev(src, 'transport bootstrap never completed; disconnecting')
-                        WailsSessionSecurityPrivate.emitSupportNotice(
-                            'Bootstrap timeout',
-                            ('A client did not finish the secure handshake within %ds of spawning and was disconnected (reached: %s). No ban was issued.'):format(
-                                math.floor(TRANSPORT_INIT_TIMEOUT_MS / 1000),
-                                WailsSessionSecurityPrivate.supportStageSummary(state)
+                        if not state.banning
+                            and not state.ready
+                            and WailsSessionSecurityPrivate.timerReached(now, state.initDeadline)
+                        then
+                            state.banning = true
+                            logPlayerDev(src, 'transport bootstrap never completed; disconnecting')
+                            WailsSessionSecurityPrivate.emitSupportNotice(
+                                'Bootstrap timeout',
+                                ('A client did not finish the secure handshake within %ds of spawning and was disconnected (reached: %s). No ban was issued.'):format(
+                                    math.floor(TRANSPORT_INIT_TIMEOUT_MS / 1000),
+                                    WailsSessionSecurityPrivate.supportStageSummary(state)
+                                )
                             )
-                        )
-                        DropPlayer(src, '[WailsAC]\nHeartbeat could not start (2).\nPlease reconnect.')
-                    end
+                            DropPlayer(src, '[WailsAC]\nHeartbeat could not start (2).\nPlease reconnect.')
+                        end
 
-                    if not state.banning
-                        and (not liveness or not liveness.clientReadyConfirmed)
-                        and WailsSessionSecurityPrivate.timerReached(now, state.heartbeatDeadline)
-                    then
-                        state.banning = true
-                        logPlayerDev(src, 'client readiness never confirmed; disconnecting')
-                        WailsSessionSecurityPrivate.emitSupportNotice(
-                            'Readiness timeout',
-                            ('A client did not confirm readiness within %ds and was disconnected (reached: %s). No ban was issued.'):format(
-                                math.floor(HEARTBEAT_FIRST_MISS_GRACE_MS / 1000),
-                                WailsSessionSecurityPrivate.supportStageSummary(state)
+                        if not state.banning
+                            and (not liveness or not liveness.clientReadyConfirmed)
+                            and WailsSessionSecurityPrivate.timerReached(now, state.heartbeatDeadline)
+                        then
+                            state.banning = true
+                            logPlayerDev(src, 'client readiness never confirmed; disconnecting')
+                            WailsSessionSecurityPrivate.emitSupportNotice(
+                                'Readiness timeout',
+                                ('A client did not confirm readiness within %ds and was disconnected (reached: %s). No ban was issued.'):format(
+                                    math.floor(HEARTBEAT_FIRST_MISS_GRACE_MS / 1000),
+                                    WailsSessionSecurityPrivate.supportStageSummary(state)
+                                )
                             )
-                        )
-                        DropPlayer(src, '[WailsAC]\nClient protection did not become ready.\nPlease reconnect.')
+                            DropPlayer(src, '[WailsAC]\nClient protection did not become ready.\nPlease reconnect.')
+                        end
                     end
                 end
             end
@@ -16466,16 +16470,15 @@ end)
         if detectionConfig[detectionType] ~= true then return false end
         local cached = bypassScopeCache[src]
         if cached ~= nil then
-            local now = nowHint
-            if type(now) ~= 'number' then now = GetGameTimer() end
-            if cached.freshAt == now
+            if nowHint == nil then nowHint = GetGameTimer() end
+            if cached.freshAt == nowHint
                 and cached.revision == P.gameplayBypassPolicyGeneration
                 and cached.connectionEpoch == (P.connectionEpochs[src] or 0)
             then
                 local answer = cached.scopes[detectionType]
                 if answer ~= nil then return not answer end
             end
-            return not bypassed(src, detectionType, now)
+            return not bypassed(src, detectionType, nowHint)
         end
         return not bypassed(src, detectionType, nowHint)
     end
@@ -19789,23 +19792,23 @@ end)
         local senderPed = GetPlayerPed(sender)
         local hitEntity = type(data.hitGlobalId) == 'number'
             and data.hitGlobalId ~= 0 and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
-        if hitEntity ~= 0 and DoesEntityExist(hitEntity) and IsPedAPlayer(hitEntity) then
-            local targetOwner = validPlayer(NetworkGetEntityOwner(hitEntity))
-            if targetOwner and targetOwner ~= sender then
-                WailsSessionSecurityPrivate.recordCheatIncident(sender, nil, targetOwner)
-                if data.willKill == true then
-                    local victims = WailsSessionSecurityPrivate.deadPlayersByAttacker[sender]
-                    if type(victims) ~= 'table' then
-                        victims = {}
-                        WailsSessionSecurityPrivate.deadPlayersByAttacker[sender] = victims
-                    end
-                    if #victims >= 32 then table.remove(victims, 1) end
-                    victims[#victims + 1] = { at = os.time(), target = targetOwner }
+        local hitLive = hitEntity ~= 0 and DoesEntityExist(hitEntity)
+        local hitIsPlayerPed = hitLive and IsPedAPlayer(hitEntity)
+        local hitOwner = hitIsPlayerPed and validPlayer(NetworkGetEntityOwner(hitEntity)) or nil
+        local senderPedLive = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)
+        if hitOwner and hitOwner ~= sender then
+            WailsSessionSecurityPrivate.recordCheatIncident(sender, nil, hitOwner)
+            if data.willKill == true then
+                local victims = WailsSessionSecurityPrivate.deadPlayersByAttacker[sender]
+                if type(victims) ~= 'table' then
+                    victims = {}
+                    WailsSessionSecurityPrivate.deadPlayersByAttacker[sender] = victims
                 end
+                if #victims >= 32 then table.remove(victims, 1) end
+                victims[#victims + 1] = { at = os.time(), target = hitOwner }
             end
         end
-        if antiKillActive and fists and flags == 522 and hitEntity ~= 0
-            and DoesEntityExist(hitEntity) and senderPed ~= 0
+        if antiKillActive and fists and flags == 522 and hitLive and senderPed ~= 0
             and #(GetEntityCoords(senderPed) - GetEntityCoords(hitEntity)) > 5.0
         then
             local exceeded = exceedsRate(sender, 'anti-kill:punch-distance', 10, 2500)
@@ -19815,9 +19818,8 @@ end)
             end
         end
         if antiKillActive and (damageType == 3 or damageType == 10) and not fists
-            and hitEntity ~= 0 and DoesEntityExist(hitEntity) and IsPedAPlayer(hitEntity)
-            and validPlayer(NetworkGetEntityOwner(hitEntity)) ~= sender
-            and senderPed ~= 0 and DoesEntityExist(senderPed)
+            and hitIsPlayerPed and hitOwner ~= sender
+            and senderPedLive
             and not WailsSessionSecurityPrivate.hasActionGrant(sender, 'weapon')
         then
             local payload = weaponType % 4294967296
@@ -19849,8 +19851,7 @@ end)
             end
         end
         local hitPlayerTarget = (DEV or remoteKillActive or illegalHitsActive or aimlessHitsActive)
-            and hitEntity ~= 0 and DoesEntityExist(hitEntity)
-            and IsPedAPlayer(hitEntity) and validPlayer(NetworkGetEntityOwner(hitEntity)) or nil
+            and hitOwner or nil
         if hitPlayerTarget == sender then hitPlayerTarget = nil end
         if DEV and hitPlayerTarget then
             logPlayerDev(sender, ('hit player %d weapon=%.0f damage=%s override=%s flags=%s type=%s parent=%s willKill=%s held=%s'):format(
@@ -19860,7 +19861,7 @@ end)
             ))
         end
         if hitPlayerTarget and (damageType == 3 or damageType == 10) and not fists
-            and senderPed ~= 0 and DoesEntityExist(senderPed)
+            and senderPedLive
             and remoteKillActive
             and serverLaneState.judgeRemoteKill(
                 sender, senderPed, hitPlayerTarget, hitEntity, weaponType, damage, parentGlobalId
@@ -19869,7 +19870,7 @@ end)
             return
         end
         if hitPlayerTarget and (damageType == 3 or damageType == 10) and not fists
-            and senderPed ~= 0 and DoesEntityExist(senderPed)
+            and senderPedLive
             and (illegalHitsActive or aimlessHitsActive)
             and serverLaneState.judgeIllegalHit(
                 sender, senderPed, hitPlayerTarget, hitEntity, weaponType, hitComponent,
@@ -19881,13 +19882,13 @@ end)
         if antiSuperPunchActive and fists then
             local impossiblePlayerPunch = parentGlobalId == 0 and damageType == 3 and damage > 500
             local impossibleVehiclePunch = data.hasImpactDir == true and damageType == 1 and damage > 400
-                and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2
+                and hitLive and GetEntityType(hitEntity) == 2
             if impossiblePlayerPunch or impossibleVehiclePunch then
                 CancelEvent()
                 return ban(sender, 'AntiSuperPunch', 'Unarmed impact exceeded the legacy entity threshold: ' .. tostring(damage))
             end
         end
-        if DEV and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2 then
+        if DEV and hitLive and GetEntityType(hitEntity) == 2 then
             local bodyOk, bodyHealth = pcall(GetVehicleBodyHealth, hitEntity)
             local engineOk, engineHealth = pcall(GetVehicleEngineHealth, hitEntity)
             logPlayerDev(sender, ('hit vehicle owner=%s weapon=%.0f damage=%s override=%s flags=%s type=%s parent=%s held=%s body=%s engine=%s'):format(
@@ -19898,17 +19899,18 @@ end)
             ))
         end
         if vehicleExplodeActive and (damageType == 3 or damageType == 10) and not fists
-            and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2
-            and senderPed ~= 0 and DoesEntityExist(senderPed)
+            and hitLive and GetEntityType(hitEntity) == 2
+            and senderPedLive
             and serverLaneState.judgeVehicleHit(sender, senderPed, hitEntity, weaponType, damage, parentGlobalId)
         then
             return
         end
 
         local lane = serverLaneState
-        local hitExists = hitEntity ~= 0 and DoesEntityExist(hitEntity)
-        local senderPedValid = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)
-        if hitExists and senderPedValid and GetEntityType(hitEntity) == 1 and serverLaneWeaponInfo(weaponType)
+        local hitExists = hitLive
+        local senderPedValid = senderPedLive
+        local hitType = hitExists and senderPedValid and GetEntityType(hitEntity) or nil
+        if hitType == 1 and serverLaneWeaponInfo(weaponType)
             and activeFor(sender, 'AntiSkipStateSpoof')
         then
             local live = clientLiveState[sender]
@@ -19919,7 +19921,7 @@ end)
                 live.hitAt = hitAt
             end
         end
-        if hitExists and senderPedValid and IsPedAPlayer(hitEntity) and activeFor(sender, 'AntiLongRangeHits') then
+        if hitExists and senderPedValid and hitIsPlayerPed and activeFor(sender, 'AntiLongRangeHits') then
             local range = serverLaneWeaponInfo(weaponType)
             if range then
                 local distance = #(GetEntityCoords(senderPed) - GetEntityCoords(hitEntity))
@@ -19939,7 +19941,8 @@ end)
                 end
             end
         end
-        if hitExists and senderPedValid and damage > 0 and GetEntityType(hitEntity) == 2 then
+        local mayHaveYielded = false
+        if hitType == 2 and damage > 0 then
             local driverPed = GetPedInVehicleSeat(hitEntity, -1)
             local driver = driverPed and driverPed ~= 0 and IsPedAPlayer(driverPed)
                 and validPlayer(NetworkGetEntityOwner(driverPed)) or nil
@@ -19987,6 +19990,7 @@ end)
                         and WailsSessionSecurityPrivate.timerElapsed(now, window.startedAt) >= lane.vehicleGodmodeMinMs
                     then
                         lane.vehicleHits[driver] = nil
+                        mayHaveYielded = true
                         ban(driver, 'AntiReplicatedVehicleGodmode', ('Vehicle took %d hits from %d players without losing health'):format(
                             window.hits, window.senderCount
                         ))
@@ -19995,7 +19999,10 @@ end)
             end
         end
 
-        local senderPedExists = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)
+        local senderPedExists = senderPedLive
+        if mayHaveYielded then
+            senderPedExists = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)
+        end
         local selectedWeaponOk, selectedWeapon = false, 0
         if senderPedExists then
             local weaponOk, weaponValue = pcall(GetSelectedPedWeapon, senderPed)
@@ -20081,11 +20088,14 @@ end)
         if enabled('Anti-Invincible V2') and damage > 0
             and type(data.hitGlobalId) == 'number' and data.hitGlobalId ~= 0
         then
-            local targetPed = NetworkGetEntityFromNetworkId(data.hitGlobalId)
-            local target = targetPed and targetPed ~= 0 and DoesEntityExist(targetPed)
-                and IsPedAPlayer(targetPed) and validPlayer(NetworkGetEntityOwner(targetPed)) or nil
+            local targetPed, target = hitEntity, hitOwner
+            if mayHaveYielded then
+                targetPed = NetworkGetEntityFromNetworkId(data.hitGlobalId)
+                target = targetPed and targetPed ~= 0 and DoesEntityExist(targetPed)
+                    and IsPedAPlayer(targetPed) and validPlayer(NetworkGetEntityOwner(targetPed)) or nil
+            end
             local plausibleHit = false
-            if target and senderPed and senderPed ~= 0 and DoesEntityExist(senderPed) then
+            if target and senderPedExists then
                 local okS, sPos = pcall(GetEntityCoords, senderPed)
                 local okT, tPos = pcall(GetEntityCoords, targetPed)
                 plausibleHit = okS and okT and #(sPos - tPos) <= 250.0
@@ -20393,13 +20403,18 @@ end)
         for _, vehicle in ipairs(vehicles) do
             local last = lastSamples[vehicle]
             local coordsOk, coords = pcall(GetEntityCoords, vehicle)
-            local moved = coordsOk and coords and last and #(coords - last.pos) or nil
+            local moved
+            if last and coordsOk and coords then moved = #(coords - last.pos) end
             repeat
-                if moved == 0 and fastParkedOk and last.anchor ~= nil
-                    and last.dragStreak == 0 and last.kind == nil
-                    and last.speedAge < speedReuse
-                    and struckSamples[vehicle] == nil
-                then
+                local rest
+                if moved == 0 and fastParkedOk then
+                    rest = last.rest
+                    if rest == nil then
+                        rest = last.anchor ~= nil and last.dragStreak == 0 and last.kind == nil
+                        last.rest = rest
+                    end
+                end
+                if rest and last.speedAge < speedReuse and struckSamples[vehicle] == nil then
                     local lastSpeed, elapsed = last.speed, now - last.at
                     if lastSpeed < ramSpeed and elapsed > 0 and elapsed <= maxGapMs then
                         local settled = nil
@@ -20407,8 +20422,13 @@ end)
                         if lastSpeed < 0.5 then
                             settled = last.stillSince or last.at
                             newStill = settled
-                            if now - settled >= anchorMs and #(coords - last.anchor.pos) > 0.5 then
-                                settled = false
+                            if now - settled >= anchorMs then
+                                local far = last.anchorFar
+                                if far == nil then
+                                    far = #(coords - last.anchor.pos) > 0.5
+                                    last.anchorFar = far
+                                end
+                                if far then settled = false end
                             end
                         elseif lastSpeed >= driveSpeed then
                             settled = false
@@ -20433,14 +20453,21 @@ end)
                     speedOk, speed = pcall(GetEntitySpeed, vehicle)
                 end
                 if coordsOk and coords and speedOk and type(speed) == 'number' and speed == speed then
-                    if moved == 0 and parkedRefreshOk and speed < 0.5 and last.anchor ~= nil
-                        and last.dragStreak == 0 and last.kind == nil and last.rammer == nil
+                    if rest and parkedRefreshOk and speed < 0.5 and last.rammer == nil
                         and struckSamples[vehicle] == nil
                     then
                         local gap = now - last.at
                         if gap > 0 and gap <= maxGapMs then
                             local stillSince = last.stillSince or last.at
-                            if not (now - stillSince >= anchorMs and #(coords - last.anchor.pos) > 0.5) then
+                            local far = false
+                            if now - stillSince >= anchorMs then
+                                far = last.anchorFar
+                                if far == nil then
+                                    far = #(coords - last.anchor.pos) > 0.5
+                                    last.anchorFar = far
+                                end
+                            end
+                            if not far then
                                 last.prev = last.pos
                                 last.pos = coords
                                 last.speed = speed

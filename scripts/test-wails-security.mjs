@@ -1562,7 +1562,7 @@ assert.match(
 );
 assert.match(
   legacyDetectionSuite,
-  /local bypassScopeCache = \{\}[\s\S]*local revision = WailsSessionSecurityPrivate\.gameplayBypassPolicyGeneration[\s\S]*local fresh = cached ~= nil\s+and cached\.revision == revision\s+and cached\.connectionEpoch == connectionEpoch\s+and \(cached\.freshAt == now\s+or WailsSessionSecurityPrivate\.timerElapsed\(now, cached\.checkedAt\) <= BYPASS_SCOPE_CACHE_TTL_MS\)[\s\S]*if not fresh then\s+cached = \{/,
+  /local bypassScopeCache = \{\}[\s\S]*local revision = WailsSessionSecurityPrivate\.gameplayBypassPolicyGeneration[\s\S]*local fresh = cached ~= nil\s+and cached\.revision == revision\s+and cached\.connectionEpoch == connectionEpoch\s+and \(cached\.freshAt == now\s+or WailsSessionSecurityPrivate\.timerElapsed\(now, cached\.checkedAt\) <= BYPASS_SCOPE_CACHE_TTL_MS\)[\s\S]*if not fresh then[\s\S]*cached = \{/,
   "hot detection paths must not resolve identifiers and bypass groups again on every event",
 );
 assert.match(
@@ -1590,6 +1590,7 @@ const bypassCacheVector = `
     gameplayBypassPolicyGeneration = 0,
     connectionEpochs = { [7] = 1 },
     timerElapsed = function(current, previous) return current - previous end,
+    bypassGroupsUseAce = function() return true end,
     hasGameplayBypass = function(src, detectionType)
       assert(src == 7 and detectionType == "NoClip")
       bypassResolutions = bypassResolutions + 1
@@ -9508,7 +9509,7 @@ assert.doesNotMatch(
 );
 const spoofedBulletServerBlock = blockBetween(
   server,
-  "local senderPedExists = senderPed and senderPed ~= 0 and DoesEntityExist(senderPed)",
+  "local senderPedExists = senderPedLive",
   "if enabled('Anti-Invincible V2')",
 );
 assert.match(spoofedBulletServerBlock, /local stableWeaponMismatch = normalizedPayload ~= normalizedSelected/);
@@ -10892,7 +10893,7 @@ assert.equal(
 
 const watchdogLoopTail = blockBetween(
   server,
-  "if not state.banning\n                        and not state.ready",
+  "if not state.banning\n                            and not state.ready",
   "RegisterNetEvent('wails:transportInitFailed')",
 );
 

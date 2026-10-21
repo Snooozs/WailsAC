@@ -1014,8 +1014,8 @@ return 'ok'
     assert.throws(() => run(`bypassGroupsUseAce mutation ${name}`, aceProgram(mutated)), /differs|scanned|scan/, `mutation not caught: ${name}`);
   }
   const activeMutations = [
-    ["hit ignores freshness", (s) => s.replace("if cached.freshAt == now\n                and cached.revision", "if cached.revision")],
-    ["a missing hint is taken as the cached time", (s) => s.replace("if type(now) ~= 'number' then now = GetGameTimer() end", "if type(now) ~= 'number' then now = cached.freshAt end")],
+    ["hit ignores freshness", (s) => s.replace("if cached.freshAt == nowHint\n                and cached.revision", "if cached.revision")],
+    ["a missing hint is taken as the cached time", (s) => s.replace("if nowHint == nil then nowHint = GetGameTimer() end", "if nowHint == nil then nowHint = cached.freshAt end")],
     ["hit ignores the revision", (s) => s.replace("\n                and cached.revision == P.gameplayBypassPolicyGeneration", "")],
     ["hit ignores the connection epoch", (s) => s.replace("\n                and cached.connectionEpoch == (P.connectionEpochs[src] or 0)", "")],
     ["hit returns the raw answer", (s) => s.replace("return not answer end", "return answer end")],
@@ -1079,7 +1079,11 @@ ${telekinesisConstants}
 ${scanSource}
     local function dumpSample(sample)
         local keys = {}
-        for key in pairs(sample) do keys[#keys + 1] = key end
+        -- rest and anchorFar are caches the shipped scan keeps on a sample; they are checked against
+        -- what they cache in dump() below, so the state comparison leaves them out
+        for key in pairs(sample) do
+            if key ~= 'rest' and key ~= 'anchorFar' then keys[#keys + 1] = key end
+        end
         table.sort(keys)
         local out = {}
         for _, key in ipairs(keys) do
@@ -1095,7 +1099,17 @@ ${scanSource}
         for handle in pairs(serverLaneState.telekinesisLast) do handles[#handles + 1] = handle end
         table.sort(handles)
         local out = {}
-        for _, handle in ipairs(handles) do out[#out + 1] = handle .. ':' .. dumpSample(serverLaneState.telekinesisLast[handle]) end
+        for _, handle in ipairs(handles) do
+            local sample = serverLaneState.telekinesisLast[handle]
+            -- a cached flag must always equal the value it stands for
+            if sample.rest ~= nil and sample.rest ~= (sample.anchor ~= nil and sample.dragStreak == 0 and sample.kind == nil) then
+                error('rest flag is stale on vehicle ' .. handle)
+            end
+            if sample.anchorFar ~= nil and sample.anchorFar ~= (#(sample.pos - sample.anchor.pos) > 0.5) then
+                error('anchor distance is stale on vehicle ' .. handle)
+            end
+            out[#out + 1] = handle .. ':' .. dumpSample(sample)
+        end
         local struck = {}
         for handle, untilAt in pairs(serverLaneState.telekinesisStruck) do struck[#struck + 1] = handle .. '<' .. untilAt end
         table.sort(struck)
@@ -1157,6 +1171,7 @@ local reference, referenceLane = ${instance(REFERENCE_TELEKINESIS_SCAN)}
 `;
   const telekinesisProgram = (shippedSource) => telekinesisPrefix(shippedSource) + `
 local launches, drags = 0, 0
+local restKept, farKept = 0, 0
 for scan = 1, 2500 do
     clock = clock + pick({ 150, 150, 150, 150, 16, 140, 160, 300, 1200, 0, 5, 2 })
     for handle, e in pairs(vehicles) do
@@ -1233,8 +1248,13 @@ for scan = 1, 2500 do
     local _, launchCount = a:gsub('launched', '')
     local _, dragCount = a:gsub('dragged', '')
     launches, drags = launchCount, dragCount
+    for _, kept in pairs(shippedLane.telekinesisLast) do
+        if kept.rest == true then restKept = restKept + 1 end
+        if kept.anchorFar ~= nil then farKept = farKept + 1 end
+    end
 end
 assert(launches > 0 and drags > 0, 'the vectors must reach both verdicts: ' .. launches .. '/' .. drags)
+assert(restKept > 1000 and farKept > 200, 'the shortcut was never taken: ' .. restKept .. '/' .. farKept)
 return launches .. ':' .. drags
 `;
   // The random walk above reaches the refresh rarely and never in the corners, so one car is also
@@ -1301,21 +1321,27 @@ return 'ok'
     ["refresh keeps the old time", (s) => s.replace("                                last.at = now\n                                last.stillSince = stillSince", "                                last.stillSince = stillSince")],
     ["refresh forgets the previous position", (s) => s.replace("                                last.prev = last.pos\n                                last.pos = coords\n                                last.speed", "                                last.pos = coords\n                                last.speed")],
     ["refresh forgets the still timer", (s) => s.replace("                                last.stillSince = stillSince\n                                seen[vehicle] = last", "                                seen[vehicle] = last")],
-    ["refresh ignores a moving car", (s) => s.replace("if moved == 0 and parkedRefreshOk and speed < 0.5", "if moved ~= nil and moved < 0.05 and parkedRefreshOk and speed < 0.5")],
-    ["refresh ignores the speed", (s) => s.replace("and parkedRefreshOk and speed < 0.5 and last.anchor", "and parkedRefreshOk and last.anchor")],
-    ["refresh ignores a missing anchor", (s) => s.replace("parkedRefreshOk and speed < 0.5 and last.anchor ~= nil\n", "parkedRefreshOk and speed < 0.5\n")],
-    ["refresh ignores a drag streak", (s) => s.replace("                        and last.dragStreak == 0 and last.kind == nil and last.rammer == nil\n", "                        and last.kind == nil and last.rammer == nil\n")],
+    ["a car that crept counts as parked", (s) => s.replace("if moved == 0 and fastParkedOk then", "if moved ~= nil and moved < 0.05 and fastParkedOk then")],
+    ["refresh ignores the speed", (s) => s.replace("if rest and parkedRefreshOk and speed < 0.5 and last.rammer == nil", "if rest and parkedRefreshOk and last.rammer == nil")],
+    ["parked ignores a missing anchor", (s) => s.replace("rest = last.anchor ~= nil and last.dragStreak == 0 and last.kind == nil", "rest = last.dragStreak == 0 and last.kind == nil")],
+    ["parked ignores a drag streak", (s) => s.replace("rest = last.anchor ~= nil and last.dragStreak == 0 and last.kind == nil", "rest = last.anchor ~= nil and last.kind == nil")],
+    ["parked flag is never rebuilt", (s) => s.replace("                    if rest == nil then\n", "                    if rest == nil and last.dragStreak == nil then\n")],
     ["refresh ignores an open strike", (s) => s.replace("last.rammer == nil\n                        and struckSamples[vehicle] == nil\n                    then\n                        local gap", "last.rammer == nil\n                    then\n                        local gap")],
+    ["fast path ignores an open strike", (s) => s.replace("if rest and last.speedAge < speedReuse and struckSamples[vehicle] == nil then", "if rest and last.speedAge < speedReuse then")],
+    ["fast path ignores the speed age", (s) => s.replace("if rest and last.speedAge < speedReuse and struckSamples[vehicle] == nil then", "if rest and struckSamples[vehicle] == nil then")],
     ["refresh ignores the gap limit", (s) => s.replace("if gap > 0 and gap <= maxGapMs then", "if gap > 0 then")],
     ["refresh ignores a stale gap", (s) => s.replace("if gap > 0 and gap <= maxGapMs then", "if gap <= maxGapMs then")],
-    ["refresh skips the re-anchor", (s) => s.replace("if not (now - stillSince >= anchorMs and #(coords - last.anchor.pos) > 0.5) then", "if true then")],
+    ["refresh skips the re-anchor", (s) => s.replace("                            if not far then", "                            if true then")],
+    ["fast path skips the re-anchor", (s) => s.replace("                                if far then settled = false end", "                                if false then settled = false end")],
+    ["anchor distance limit is wrong", (s) => s.replace("far = #(coords - last.anchor.pos) > 0.5\n                                    last.anchorFar = far\n                                end\n                                if far then", "far = #(coords - last.anchor.pos) > 0.55\n                                    last.anchorFar = far\n                                end\n                                if far then")],
+    ["anchor distance cached forever across anchors", (s) => s.replace("sample.anchor = { pos = coords, rot = rotationOk and rotation or nil }", "sample.anchor = { pos = coords, rot = rotationOk and rotation or nil }\n                            sample.anchorFar = true")],
   ];
   const caughtBy = (mutated, program) => {
     try {
       run("telekinesis mutation", program(mutated));
       return false;
     } catch (error) {
-      return /differs|attempt to index/.test(String(error.message));
+      return /differs|attempt to index|stale|never taken/.test(String(error.message));
     }
   };
   for (const [name, mutate] of parkedMutations) {
@@ -1853,6 +1879,8 @@ return tostring(hits)
     "function WailsSessionSecurityPrivate.timerDelta(later, earlier)",
     "function WailsSessionSecurityPrivate.timerElapsed(later, earlier)",
     "function WailsSessionSecurityPrivate.timerReached(now, deadline)",
+    // a hash range check and one modulo: no secret, no decision, 3.9k virtualised instructions a second
+    "function WailsSessionSecurityPrivate.normalizeWeaponHash(value)",
   ]) {
     assert.match(header(signature), /LPH_ATTRIBUTES\(VM\(NONE\)\)$/, `${signature} must run unvirtualised`);
   }

@@ -28,6 +28,8 @@ const taskHandlers = between("    AddEventHandler('givePedScriptedTaskEvent'", "
 const sceneHandler = between("    local function handleForeignSyncedSceneControl", "    local function handleSoundExploit", "scene handler");
 const fireHandler = between("    AddEventHandler('fireEvent'", "    AddEventHandler('ptFxEvent'", "fire handler");
 const damageBlock = between("        local lane = serverLaneState\n        local hitExists", "        local senderPedExists = ", "damage lanes");
+// what the handler reads about the hit entity and the shooter once, before the lanes use it
+const hitFacts = between("        local hitLive = hitEntity ~= 0", "        if hitOwner and hitOwner ~= sender then", "hit facts");
 const claimPairing = between("        if previous then\n            state.previousSkip", "            state.previousHitAt = previous.hitAt\n        end", "skip claim pairing", true);
 const sanitizeLiveState = between("local function sanitizeClientLiveState(data, src)", "\n    return state\nend", "sanitizeClientLiveState", true);
 const killBlock = between("        if antiKillActive and (damageType == 3 or damageType == 10) and not fists", "        if antiSuperPunchActive and fists then", "kill lane");
@@ -38,7 +40,7 @@ const releasedVehicleBan = between("    local function banUnattributedReleasedVe
 const warpBlock = between("                                local warpedIntoForeignVehicle = false", "                                if current then\n", "vehicle warp lane");
 const explosionBlock = between("        if serverLaneState.remoteExplosionTypes[explosionType] == true", "        if spawnExplosionActive", "explosion lane");
 const remoteKillJudge = between("    function serverLaneState.judgeRemoteKill(", "    AddEventHandler('weaponDamageEvent'", "remote kill judge");
-const vehicleHitBlock = between("        if DEV and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2 then", "        local lane = serverLaneState\n        local hitExists", "vehicle hit call site");
+const vehicleHitBlock = between("        if DEV and hitLive and GetEntityType(hitEntity) == 2 then", "        local lane = serverLaneState\n        local hitExists", "vehicle hit call site");
 const vehicleExplosionLog = between("        if DEV then\n            local ownPed = GetPlayerPed(sender)", "        if tonumber(data.damageScale or 0) <= 0", "vehicle explosion dev log");
 const collapseArbiter = between("WailsSessionSecurityPrivate.vehicleCollapseReportPattern = ", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "collapse report arbiter");
 // Both report lanes arbitrate the client's collapse report, the explosion handler asks the lane before any
@@ -188,6 +190,7 @@ local function damageLane(sender, data)
     local damage = tonumber(data.weaponDamage) or 0
     local senderPed = GetPlayerPed(sender)
     local hitEntity = type(data.hitGlobalId) == 'number' and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
+${hitFacts}
 ${damageBlock}
 end
 weaponHistory, ignoredSpoofedBulletWeapons, grants, intents = {}, {}, {}, {}
@@ -207,6 +210,7 @@ local function killLane(sender, data, antiKillActive)
     local fists = weaponType == 2725352035
     local senderPed = GetPlayerPed(sender)
     local hitEntity = type(data.hitGlobalId) == 'number' and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
+${hitFacts}
 ${killBlock}
 end
 function NetworkGetFirstEntityOwner(e) return entities[e] and (entities[e].firstOwner or entities[e].owner) or -1 end
@@ -1661,6 +1665,7 @@ local function vehicleLane(sender, data)
     local vehicleExplodeActive = activeFor(sender, 'AntiVehicleExplode')
     local senderPed = GetPlayerPed(sender)
     local hitEntity = type(data.hitGlobalId) == 'number' and NetworkGetEntityFromNetworkId(data.hitGlobalId) or 0
+${hitFacts}
 ${vehicleHitBlock}
 end
 restored = {}

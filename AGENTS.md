@@ -4662,6 +4662,60 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Tests: `test-server-hot-paths.mjs` (Abschnitt 2b: der Fall mit ACE-Objekten muss Aufrufe und Cache auf den
    Buchstaben gleich halten, der ACE-freie Fall nur die Antworten, mit Mutationen für Epoche, Revision,
    Epoche 0 und ACE-Policy; `bypassGroupsUseAce` einzeln mit Zähler für die Memo).
+   **Server-Hotpath-Runde, Teil 4 (2026-10-21, verlustfrei bis auf eine benannte Luraph-Klasse; nie auf einem
+   FXServer gelaufen).** Neues Bench-Szenario `BENCH_DAMAGE_RATE=<n>` (Treffer pro Sekunde für den ganzen Server,
+   ein Schusswechsel mit Pistole auf Spieler, Umgebungs-Peds und Fahrzeuge; der Schütze hält die Waffe nur für
+   die Dauer des Events, ein getroffener Spieler verliert Leben, geheilt wird erst nach einer Treffer-Pause, sonst
+   sähe er für `Anti-Invincible V2` unverwundbar aus). Vor dieser Runde fehlte der Posten, der auf Kampfservern
+   (Gangwar/Arena) am häufigsten läuft, im Bench ganz: ein `weaponDamageEvent` kostete 816 virtualisierte + 396
+   `PRESET(FAST)`-Instruktionen und 59 Engine-Abfragen. Fünf Änderungen, jede gegen den eingefrorenen Altcode in
+   fengari bewiesen:
+   (1) `activeFor` prüft den Zeitparameter mit `== nil` statt mit `type(...)`: das ist der meistgerufene Server-Helfer
+   (rund 3.200 Aufrufe/s bei 32 Spielern), der Aufruf mit einem Nicht-Zahl-Hinweis nimmt denselben Weg über
+   `bypassed` und endet im selben Ergebnis und Cache-Zustand (`test-server-hot-paths.mjs`, Abschnitt 2b, mit dem
+   Hinweis `'bad'`). (2) Der Telekinese-Scan (150 ms über alle Fahrzeuge, größter Einzelposten des Servers) merkt
+   sich pro Sample lazy, ob das Fahrzeug „ruht“ (`rest`: Anker gesetzt, keine Drag-Serie, kein Urteil) und ob die
+   Anker-Distanz über 0,5 m liegt (`anchorFar`), statt es für jedes geparkte Fahrzeug in jedem Scan aus drei Feldern
+   bzw. einer Vektordifferenz neu zu rechnen. Beide Werte gelten nur für den Sample, in dem sie stehen (Position und
+   Anker ändern sich nur in einem neuen Sample), und werden erst im ersten Scan gebildet, der sie braucht. **Einzige
+   Abweichung vom Buchstaben des Altcodes:** `moved == 0` war schon vorher „Länge der Differenz ist 0“; ein Positions-
+   wechsel unterhalb von etwa 1e-19 m (die Quadratsumme läuft in Float32 auf 0) würde `anchorFar` aus der Position des
+   Vorscans statt der des aktuellen Scans lesen, und das nur, wenn dabei zufällig genau die 0,5-m-Grenze überschritten
+   wird; erreichbar ist das mit OneSync-Koordinaten nicht. Der Test prüft jeden Sample auf frische Caches (`stale`)
+   und fängt 19 Mutationen. (3) Der `weaponDamageEvent`-Handler liest, was er über das getroffene Entity und den
+   Schützen wissen will (existiert es, ist es ein Spieler-Ped, wem gehört es, welchen Typ hat es, existiert der
+   Schützen-Ped), einmal in `hitLive`/`hitIsPlayerPed`/`hitOwner`/`senderPedLive`/`hitType`, statt es bis zu siebenmal
+   zu erfragen. **Tragend ist die Yield-Grenze:** der einzige Aufruf im Handler, der den Thread unterbrechen kann
+   und danach weiterläuft, ist `ban(driver, 'AntiReplicatedVehicleGodmode', ...)` (Evidence-Capture); danach ist die
+   Welt womöglich eine andere, deshalb setzt der Zweig `mayHaveYielded = true`, und `senderPedExists` und das Ziel von
+   `Anti-Invincible V2` werden dann frisch gelesen wie vorher. Wer im Handler eine weitere Stelle einbaut, die ein
+   Urteil fällt und danach nicht zurückkehrt, setzt dasselbe Flag. Test: `test-damage-handler.mjs` (Handler gegen
+   `scripts/reference-lua/weapon-damage-handler.lua` in einer simulierten Welt, 3.000 Treffer, davon 500 gezielt
+   gebaute Paare für den Yield; der Ban verändert die Welt wie ein suspendierter Thread; 15 Mutationen). Die
+   Pins in `test-server-lanes.mjs` (`hitFacts`) und `test-wails-security.mjs` folgen dem neuen Text.
+   (4) Die Transport-Wächterschleife (alle 100 ms über alle Spieler) verlässt einen Spieler mit abgeschlossenem
+   Handshake und bestätigter Readiness nach zwei Tabellenzugriffen: jede ihrer Prüfungen braucht einen fehlenden
+   Handshake oder eine fehlende Bestätigung, und `reassertBootstrapIsolation` kehrt für einen bestätigten oder
+   bannenden Spieler ohnehin sofort zurück (der Test pinnt diese zwei Zeilen). `test-transport-watch.mjs` gegen
+   `scripts/reference-lua/transport-watch-loop.lua`, 6.000 Runden. (5) **Luraph-Klasse, nicht Verhalten:**
+   `normalizeWeaponHash` (Wertebereichsprüfung und ein Modulo, 3,9k virtualisierte Instruktionen/s) läuft jetzt
+   `VM(NONE)` nach demselben Kriterium wie die Zeitarithmetik (kein Geheimnis, keine Detection-Semantik); die
+   Klasse ist in `test-server-hot-paths.mjs` gepinnt und mit einer Zeile rückgängig zu machen.
+   **Gemessen** (32 Spieler, alles an, `--compare HEAD`, 60 s, gleicher Bench): Leerlauf virtualisiert
+   335.706 → 313.531 Instr./s (−6,6 %), `PRESET(FAST)` 63.200 → 56.543 (−10,5 %), unvirtualisiert 74.705 → 79.819
+   (+6,9 %, `normalizeWeaponHash`), gewichtet (13,6/8/1,4) 5,18 → 4,83 Mio. (−6,7 %); Telekinese-Scan 109.159 →
+   97.469 (−10,7 %), `activeFor` 56.497 → 49.872 `PRESET(FAST)` (−11,7 %), Transport-Wächterschleife 12.046 →
+   5.473 virtualisiert (−54,6 %). Mit 71 Treffern/s: ein Treffer 816 → 735 virtualisiert (−9,9 %), 396 → 360
+   `PRESET(FAST)` (−9,1 %), Engine-Abfragen je Treffer 58,7 → 41,1 (−30 %). **Nicht gebaut, weil Owner-Entscheidung
+   (Regel Nr. 2/4, Stand dieser Runde unverändert offen):** `scanVehicleTelekinesis` auf `PRESET(FAST)` (rechnerisch
+   −5,6 × 97.469 virtualisierte Instr./s, etwa −10,5 % gewichtet) oder sein 150-ms-Takt auf 250 ms (etwa −10 %);
+   der Körper des 250-ms-Spielerloops auf `PRESET(FAST)` (der Körper allein 40k virtualisiert/s, etwa −4 %
+   gewichtet; mit seinen Helfern `judgeReplicatedPlayerState`, `sampleBlink`, `recordVictimHistory`,
+   `observeTelemetryDivergence`, `readTrustedPlayerState`, zusammen 130k/s, etwa −14 %). Der Loop selbst ist flach
+   (jede Zeile unter 6 %), weitere verlustfreie Kürzungen dort sind je unter 1 %. Auf Clientseite
+   steht außerdem `EVIDENCE_PREROLL_ENABLED = true` in `web/ui.js` (Testbox-Stand): die dauerhafte Frame-Beschaffung
+   ist der größte nicht gemessene Client-Posten und gehört vor einem Flotten-Release auf einer Testbox mit FPS-Anzeige
+   gemessen.
    **Server-Start: der Luraph-Prolog von `shared.lua` ist der Kostenblock (gemessen 2026-10-05).**
    FXServer startet Resources nacheinander auf dem Main-Thread, und jede instrumentierte Resource
    kompiliert und initialisiert die komplette obfuskierte `shared.lua` (Client- und Server-Zweig in einer
