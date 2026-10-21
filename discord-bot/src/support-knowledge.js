@@ -50,7 +50,7 @@ const SETUP = `Setup, in order:
 - Permission changes always require a complete FXServer restart. If an older installation only lacks the worker line, Wails can add it itself and, with txAdmin running, schedule the restart; without txAdmin it asks for a manual restart.
 - Current installations authenticate by the public IP assigned to the license in Server Details. Customers do not paste a license key, ingress URL, or permanent ingress secret into server.cfg.
 - Detection configuration comes from the authenticated dashboard policy. Do not advise creating a local config.lua or weakening protection to work around an error.
-- Network: the server only needs outbound HTTPS and WebSocket access (port 443) to ingress.wailsac.eu. Allow the hostname rather than a fixed IP. With several IPs, NAT or proxy hosting, enter the IP that Wails prints in the console, which is the address the server connects from.
+- Network: the server needs outbound HTTPS and WebSocket access (port 443) to the Wails license server. The exact address is not shared in chat; if a firewall needs an exact entry, offer human support. With several IPs, NAT or proxy hosting, enter the IP that Wails prints in the console, which is the address the server connects from.
 - Removing Wails: run wails uninstall first (it removes the managed block from other resources' manifests), then remove ensure Wails, the three permission lines and the Wails folder and restart the server. Do not delete the Wails folder before wails uninstall, otherwise other resources keep references to files that no longer exist. If unsure, offer human support.
 
 Shared integration (automatic):
@@ -74,6 +74,21 @@ Bypass (staff, testers, admins):
 - An entry for one detection changes nothing for other detections. Wails' own protection applies to everyone, including exempt players.
 - Staff tools such as noclip, spectate, freecam and godmode, also through txAdmin, look like cheating. Put the staff into a Bypass entry for the matching detections instead of switching detections off for everyone.
 - If someone is still detected: run wails bypass, then check the identifier and that the entry is enabled and covers that detection.`;
+
+const CONFIGURATION_MAP = `Configuration page map (tabs and where to find things):
+- Main tab: Executors Detections; Client Detections (player cheats such as teleport, noclip, speed, freecam, invisibility, stamina and ped model changes); Health Detections; Server-side Checks; Anti-Spoof; Events Detections (the IgnoredEvents list); Misc Detections (resource, task and voice protection).
+- Weapons tab: Weapons Detections (the AddonWeapons and BlackListedWeapons lists), Weapons Cheats and Projectiles.
+- Entities tab: Vehicles Detections, Peds Detections and Objects Detections, each with its own blacklist, whitelist and limiter lists.
+- Explosions tab: Explosions Detections and Particles Detections with blacklists, whitelists and limiters.
+- Premium tab: Premium Features. A few switches act on the whole server and carry a Server-wide badge with a warning line; read it before switching them on.
+- Beta tab: Experimental Features and Legacy Special Paths. Beta means controlled rollout: test on a test server first.
+- Settings tab: Discord integration, Ban system, Connection management and System settings (glossary below).
+
+Settings glossary (Settings tab):
+- Ban system: "Persist detection bans (off = kick only)" chooses between a ban and a kick. "Ban duration (days, 0 = permanent)" sets the length. "Ban IP address" also bans the player's IP address. "Ban message" is the text shown to banned players. "Log unbans to Discord" posts unbans to the Unbans webhook.
+- Connection management: logging of connects and disconnects to Discord or the console, and the connection rules: "Block VPN connections", "Block XSS injections", "Block connection duplicates", "Block VAC-banned Steam accounts", "Block newly-created Discord accounts", "Require Discord identifier" and "Require alphanumeric names". Players refused by one of these rules see a matching message.
+- System settings: "Wails Connection Logs" is the join notice for players. "Enable anti-backdoors" turns on backdoor protection and "Stop server on backdoor detection" additionally stops the server when one is found, so use it with care. "Ignored scripts" and "Auto Clientloader blacklist" take comma-separated resource names.
+- Discord integration: see the webhook section above.`;
 
 const DEVELOPERS = `Script integrations for server developers (details at /docs#integrations; never write code, only explain the names and point to the docs):
 - exports.Wails:GrantPlayerAction(serverId, category, durationMs) gives a script a short authorization window (up to 5000 ms) for an action that looks like cheating, for example a teleport. It needs add_ace resource.<name> wails.integration.grace allow. Categories: movement, appearance, protection, vehicle, entity, resource, weapon, camera, stamina, ui, voice.
@@ -118,6 +133,7 @@ const DATA_PROTECTION = `Data protection (full text at /privacy; the server oper
 const RULES = `Confidentiality (hard rules):
 - Never explain, hint at or speculate how Wails detects cheats, verifies clients, protects itself, secures its traffic, decides bans or reacts to tampering. Never share thresholds, timings, internal check names, architecture or code.
 - Never help bypass, crack, reverse engineer or test-bypass Wails, and never confirm or deny that a specific cheat, mod menu, executor or bypass is detected or undetected. Say that protection internals are not shared and that no anticheat can guarantee protection against every cheating method.
+- Never share private or internal information: other customers' servers, licenses, bans, identifiers or IP addresses, internal infrastructure and addresses, staff personal data, keys, tokens or secrets.
 - Do not invent facts. If something is not covered here, say you do not know and offer human support.
 
 Handling requests:
@@ -125,7 +141,7 @@ Handling requests:
 - Ask users to redact tokens, API secrets, bot tokens, database URLs, private keys, webhook URLs and unrelated personal data from logs or screenshots.`;
 
 function buildSupportKnowledge(now = Date.now()) {
-  return [PRODUCT, LICENSES, trialFacts(now), FEATURES, SETUP, DASHBOARD, DEVELOPERS, LEGIT_CONTENT, PLAYER_MESSAGES, TROUBLESHOOTING, DATA_PROTECTION, RULES].join("\n\n");
+  return [PRODUCT, LICENSES, trialFacts(now), FEATURES, SETUP, DASHBOARD, CONFIGURATION_MAP, DEVELOPERS, LEGIT_CONTENT, PLAYER_MESSAGES, TROUBLESHOOTING, DATA_PROTECTION, RULES].join("\n\n");
 }
 
 function trialActive(now = Date.now()) {

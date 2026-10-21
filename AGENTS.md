@@ -3989,8 +3989,10 @@ wird und nie die aufrufende Resource.
   (aendert sich mit dem naechsten Resource-Release), Standard-Konfiguration neuer Lizenzen und alles,
   was noch nicht ausgerollt ist (Anti ESP, Ban-Hologramm: der Test pinnt ihre Abwesenheit, erst mit dem
   Release aufnehmen). Seit 2026-10-21 zusaetzlich: Spieler-Rauswurfmeldungen, Webhook-Anleitung,
-  Datenschutz-Zusammenfassung, Netzwerk (`ingress.wailsac.eu`), Deinstallation und Konto. Der Test
-  gleicht die zitierten Meldungen mit `server.lua`, den Hostnamen mit `ingress.js`, Listen- und
+  Datenschutz-Zusammenfassung, Deinstallation, Konto, Wegweiser durch die Configuration-Seite und
+  Einstellungs-Glossar. Die Adresse des Lizenzservers (`ingress.wailsac.eu`) nennt der Bot bewusst nicht
+  und eine Regel verbietet private/interne Infos (Owner-Vorgabe 2026-10-21, der Test pinnt beides). Der Test
+  gleicht die zitierten Meldungen mit `server.lua`, Tabs, Abschnitte, Einstellungs-Labels, Listen- und
   Webhook-Namen mit der Configuration-Seite und die Aufbewahrungsfristen mit `/privacy` ab; aendert
   sich dort ein Text, muss der Bot-Text nachgezogen werden. Bewusst offen (Owner-Wissen, der Bot sagt
   „weiss ich nicht“): Windows/Linux, offiziell unterstuetzte Frameworks, Betrieb neben anderen

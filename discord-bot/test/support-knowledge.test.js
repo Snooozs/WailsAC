@@ -102,9 +102,36 @@ test("the player messages quoted in the knowledge are the ones the resource real
   }
 });
 
-test("the firewall hostname in the knowledge is the one ingress.js connects to", { skip: !fs.existsSync(INGRESS_JS) }, () => {
-  assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes("ingress.wailsac.eu"));
-  assert.ok(fs.readFileSync(INGRESS_JS, "utf8").includes("ingress.wailsac.eu"));
+test("the knowledge does not name internal addresses and forbids sharing private information", { skip: !fs.existsSync(INGRESS_JS) }, () => {
+  const host = /https?:\/\/([a-z0-9.-]+\.wailsac\.eu)/.exec(fs.readFileSync(INGRESS_JS, "utf8"))?.[1];
+  assert.ok(host, "ingress.js no longer names its host");
+  assert.ok(!WAILS_SUPPORT_KNOWLEDGE.includes(host), "the knowledge names the license server address");
+  assert.doesNotMatch(WAILS_SUPPORT_KNOWLEDGE, /\b(?:api|ingress)\.wailsac\.eu\b/);
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /Never share private or internal information/);
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /exact address is not shared in chat/);
+});
+
+test("the Configuration page map names tabs, sections and labels that exist on the page", { skip: !fs.existsSync(CONFIG_PAGE) }, () => {
+  const page = fs.readFileSync(CONFIG_PAGE, "utf8");
+  for (const name of [
+    "Executors Detections", "Client Detections", "Health Detections", "Server-side Checks", "Anti-Spoof",
+    "Events Detections", "Misc Detections", "Weapons Detections", "Weapons Cheats", "Projectiles",
+    "Vehicles Detections", "Peds Detections", "Objects Detections", "Explosions Detections",
+    "Particles Detections", "Premium Features", "Experimental Features", "Legacy Special Paths",
+    "Discord integration", "Ban system", "Connection management", "System settings",
+    "Persist detection bans (off = kick only)", "Ban duration (days, 0 = permanent)", "Ban IP address",
+    "Ban message", "Log unbans to Discord", "Block VPN connections", "Block XSS injections",
+    "Block connection duplicates", "Block VAC-banned Steam accounts", "Block newly-created Discord accounts",
+    "Require Discord identifier", "Require alphanumeric names", "Wails Connection Logs",
+    "Enable anti-backdoors", "Stop server on backdoor detection",
+  ]) {
+    assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(name), `knowledge misses: ${name}`);
+    assert.ok(page.includes(`"${name}"`), `Configuration page no longer has: ${name}`);
+  }
+  for (const tab of ["Main", "Weapons", "Entities", "Explosions", "Premium", "Beta", "Settings"]) {
+    assert.ok(page.includes(`label: "${tab}"`), `Configuration page no longer has the ${tab} tab`);
+    assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(`${tab} tab`), `knowledge misses the ${tab} tab`);
+  }
 });
 
 test("settings and lists the knowledge points to exist on the Configuration page", { skip: !fs.existsSync(CONFIG_PAGE) }, () => {
