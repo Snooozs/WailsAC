@@ -119,7 +119,7 @@ export default function MultistreamPage() {
             <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
             <Input
               placeholder="Search players…"
-              className="rounded-none pl-8"
+              className="pl-8"
               value={search}
               onChange={(event) => setSearch(event.target.value)}
             />

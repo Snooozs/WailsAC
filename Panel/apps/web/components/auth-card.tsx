@@ -1,7 +1,6 @@
 import Image from "next/image";
 import Link from "next/link";
 
-import { geist, geistMono } from "@/components/landing/fonts";
 import { ParticleField } from "@/components/landing/particle-field";
 
 import "@/components/landing/landing.css";
@@ -18,7 +17,7 @@ export function AuthCard({
   footer?: React.ReactNode;
 }) {
   return (
-    <div className={`lp lp-auth ${geist.variable} ${geistMono.variable}`}>
+    <div className="lp lp-auth">
       <ParticleField />
       <div className="auth">
         <Link className="brand" href="/">

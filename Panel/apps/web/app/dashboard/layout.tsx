@@ -23,12 +23,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     <AppProviders>
       <SidebarProvider>
         <AppSidebar />
-        <SidebarInset className="min-h-svh bg-background">
+        <SidebarInset className="min-h-svh min-w-0 bg-background">
           <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
             <SidebarTrigger className="-ml-1" />
             <Separator orientation="vertical" className="h-4" />
           </header>
-          <div className="flex flex-1 flex-col">{children}</div>
+          <div className="flex min-w-0 flex-1 flex-col">{children}</div>
         </SidebarInset>
       </SidebarProvider>
     </AppProviders>

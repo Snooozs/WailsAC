@@ -63,7 +63,7 @@ export default function ConsolePage() {
           <div className="border-t p-3">
             <Input
               placeholder="Enter a command and press Enter…"
-              className="rounded-none font-mono"
+              className="font-mono"
               value={command}
               onChange={(e) => setCommand(e.target.value)}
               onKeyDown={(e) => {

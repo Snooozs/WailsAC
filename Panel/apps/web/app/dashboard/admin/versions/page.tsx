@@ -124,7 +124,7 @@ function PushVersionDialog() {
         if (!next) reset();
       }}
     >
-      <DialogTrigger render={<Button className="rounded-none" />}>
+      <DialogTrigger render={<Button />}>
         <Plus className="size-4" /> New version
       </DialogTrigger>
       <DialogContent>
@@ -141,7 +141,6 @@ function PushVersionDialog() {
               value={version}
               onChange={(event) => setVersion(event.target.value)}
               placeholder="e.g. 0.1.2"
-              className="rounded-none"
             />
           </div>
           <div className="space-y-2">
@@ -150,13 +149,11 @@ function PushVersionDialog() {
               value={changelog}
               onChange={(event) => setChangelog(event.target.value)}
               rows={5}
-              className="rounded-none"
             />
           </div>
         </div>
         <DialogFooter>
           <Button
-            className="rounded-none"
             disabled={!version.trim() || !changelog.trim() || createVersion.isPending}
             onClick={() =>
               createVersion.mutate(
@@ -216,7 +213,7 @@ function PushHotfixDialog() {
         }
       }}
     >
-      <DialogTrigger render={<Button variant="outline" className="rounded-none" />}>
+      <DialogTrigger render={<Button variant="outline" />}>
         <FileUp className="size-4" /> Push hotfix
       </DialogTrigger>
       <DialogContent className="sm:max-w-2xl">
@@ -278,7 +275,6 @@ function PushHotfixDialog() {
 
         <DialogFooter>
           <Button
-            className="rounded-none"
             disabled={queued.length === 0 || unobfuscatedLuaFiles.length > 0 || pushHotfix.isPending}
             onClick={() =>
               pushHotfix.mutate(queued, {
@@ -355,7 +351,7 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
         }
       }}
     >
-      <DialogTrigger render={<Button variant="outline" size="sm" className="rounded-none" />}>
+      <DialogTrigger render={<Button variant="outline" size="sm" />}>
         <FolderOpen className="size-4" /> Files
       </DialogTrigger>
       <DialogContent className="sm:max-w-3xl">
@@ -458,7 +454,6 @@ function ReleaseFilesDialog({ version }: { version: Version }) {
         {!isPublished && (
           <DialogFooter>
             <Button
-              className="rounded-none"
               disabled={queued.length === 0 || unobfuscatedLuaFiles.length > 0 || upload.isPending}
               onClick={() =>
                 upload.mutate(
@@ -526,7 +521,7 @@ export default function AdminVersionsPage() {
                   <span className="text-xs text-muted-foreground">{formatDate(version.updatedAt)}</span>
                   {version.hasBundle && current?.id !== version.id && (
                     <AlertDialog>
-                      <AlertDialogTrigger render={<Button size="sm" variant="outline" className="rounded-none" />}>
+                      <AlertDialogTrigger render={<Button size="sm" variant="outline" />}>
                         Roll forward
                       </AlertDialogTrigger>
                       <AlertDialogContent>
@@ -540,9 +535,8 @@ export default function AdminVersionsPage() {
                           </AlertDialogDescription>
                         </AlertDialogHeader>
                         <AlertDialogFooter>
-                          <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+                          <AlertDialogCancel>Cancel</AlertDialogCancel>
                           <AlertDialogAction
-                            className="rounded-none"
                             onClick={() =>
                               rollback.mutate(version.version, {
                                 onSuccess: (result) => toast.success(`Published v${result.version} from v${version.version}`),
@@ -557,7 +551,7 @@ export default function AdminVersionsPage() {
                     </AlertDialog>
                   )}
                   {/* Published versions can still be running on customer servers; deleting the row would make the integrity check read the reported version as fabricated. */}
-                  {!version.hasBundle && <Button size="icon-sm" variant="outline" className="rounded-none text-destructive" onClick={() => deleteVersion.mutate(version.version, { onSuccess: () => toast.success(`Deleted v${version.version}`), onError: () => toast.error("Could not delete version") })}><Trash2 className="size-3.5" /></Button>}
+                  {!version.hasBundle && <Button size="icon-sm" variant="outline" className="text-destructive" onClick={() => deleteVersion.mutate(version.version, { onSuccess: () => toast.success(`Deleted v${version.version}`), onError: () => toast.error("Could not delete version") })}><Trash2 className="size-3.5" /></Button>}
                   <ReleaseFilesDialog version={version} />
                 </div>
               </CardContent>

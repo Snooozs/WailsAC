@@ -1,23 +1,17 @@
 import type { Metadata } from "next";
-import { Anton, Inter, JetBrains_Mono } from "next/font/google";
+import { Geist, Geist_Mono } from "next/font/google";
 import { headers } from "next/headers";
 import "./globals.css";
 
 import { Providers } from "@/components/providers";
 
-const inter = Inter({
+const geist = Geist({
   variable: "--font-sans",
   subsets: ["latin"],
 });
 
-const jetbrainsMono = JetBrains_Mono({
+const geistMono = Geist_Mono({
   variable: "--font-mono",
-  subsets: ["latin"],
-});
-
-const anton = Anton({
-  variable: "--font-display",
-  weight: "400",
   subsets: ["latin"],
 });
 
@@ -37,7 +31,7 @@ export default async function RootLayout({
   return (
     <html
       lang="de"
-      className={`${inter.variable} ${jetbrainsMono.variable} ${anton.variable} dark`}
+      className={`${geist.variable} ${geistMono.variable} dark`}
       suppressHydrationWarning
     >
       <body className="min-h-screen antialiased">

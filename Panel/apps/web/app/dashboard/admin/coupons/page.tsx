@@ -60,7 +60,7 @@ function CreateCouponDialog() {
         if (!o) reset();
       }}
     >
-      <DialogTrigger render={<Button className="rounded-none" />}>
+      <DialogTrigger render={<Button />}>
         <Plus className="size-4" /> New coupon
       </DialogTrigger>
       <DialogContent>
@@ -71,17 +71,17 @@ function CreateCouponDialog() {
         <div className="space-y-3">
           <div className="space-y-2">
             <Label>Code</Label>
-            <Input value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} placeholder="e.g. SUMMER25" className="rounded-none font-mono" />
+            <Input value={code} onChange={(e) => setCode(e.target.value.toUpperCase())} placeholder="e.g. SUMMER25" className="font-mono" />
           </div>
           <div className="space-y-2">
             <Label>Latest versions (optional)</Label>
-            <Input value={validLatestVersions} onChange={(e) => setValidLatestVersions(e.target.value)} placeholder="e.g. 1.0.0, 1.1.0 (empty = all)" className="rounded-none font-mono" />
+            <Input value={validLatestVersions} onChange={(e) => setValidLatestVersions(e.target.value)} placeholder="e.g. 1.0.0, 1.1.0 (empty = all)" className="font-mono" />
           </div>
           <div className="grid grid-cols-2 gap-3">
             <div className="space-y-2">
               <Label>Type</Label>
               <Select value={discountType} onValueChange={(v) => setDiscountType((v as "PERCENTAGE" | "FIXED") ?? "PERCENTAGE")}>
-                <SelectTrigger className="w-full rounded-none">
+                <SelectTrigger className="w-full\">
                   <SelectValue />
                 </SelectTrigger>
                 <SelectContent>
@@ -92,17 +92,16 @@ function CreateCouponDialog() {
             </div>
             <div className="space-y-2">
               <Label>Discount</Label>
-              <Input type="number" min={1} value={discountAmount} onChange={(e) => setDiscountAmount(e.target.value)} className="rounded-none" />
+              <Input type="number" min={1} value={discountAmount} onChange={(e) => setDiscountAmount(e.target.value)} />
             </div>
           </div>
           <div className="space-y-2">
             <Label>Maximum uses (optional)</Label>
-            <Input type="number" min={1} value={maxUses} onChange={(e) => setMaxUses(e.target.value)} placeholder="Unlimited" className="rounded-none" />
+            <Input type="number" min={1} value={maxUses} onChange={(e) => setMaxUses(e.target.value)} placeholder="Unlimited" />
           </div>
         </div>
         <DialogFooter>
           <Button
-            className="rounded-none"
             disabled={!code.trim() || !discountAmount || createCoupon.isPending}
             onClick={() =>
               createCoupon.mutate(
@@ -161,7 +160,7 @@ export default function AdminCouponsPage() {
                 <TableRow key={coupon.id}>
                   <TableCell className="font-mono font-medium">{coupon.code}</TableCell>
                   <TableCell>
-                    <Badge variant="outline" className="rounded-none">
+                    <Badge variant="outline">
                       {coupon.discountType === "PERCENTAGE" ? `${coupon.discountAmount}%` : `${coupon.discountAmount} €`}
                     </Badge>
                   </TableCell>
@@ -175,7 +174,7 @@ export default function AdminCouponsPage() {
                   </TableCell>
                   <TableCell className="text-right">
                     <AlertDialog>
-                      <AlertDialogTrigger render={<Button size="icon-sm" variant="outline" className="rounded-none text-destructive" />}>
+                      <AlertDialogTrigger render={<Button size="icon-sm" variant="outline" className="text-destructive" />}>
                         <Trash2 className="size-4" />
                       </AlertDialogTrigger>
                       <AlertDialogContent>
@@ -184,9 +183,8 @@ export default function AdminCouponsPage() {
                           <AlertDialogDescription>This cannot be undone.</AlertDialogDescription>
                         </AlertDialogHeader>
                         <AlertDialogFooter>
-                          <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+                          <AlertDialogCancel>Cancel</AlertDialogCancel>
                           <AlertDialogAction
-                            className="rounded-none"
                             onClick={() => {
                               deleteCoupon.mutate(coupon.id);
                               toast.success("Coupon deleted");

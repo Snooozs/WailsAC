@@ -52,10 +52,10 @@ export default function RedeemPage() {
                 onChange={(e) => setKey(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && submit()}
                 placeholder="REDEEM-XXXX-XXXX-XXXX"
-                className="rounded-none font-mono"
+                className="font-mono"
               />
             </div>
-            <Button className="w-full rounded-none" disabled={!key.trim() || redeem.isPending} onClick={submit}>
+            <Button className="w-full\" disabled={!key.trim() || redeem.isPending} onClick={submit}>
               {redeem.isPending ? "Redeeming…" : "Redeem"}
             </Button>
           </CardContent>

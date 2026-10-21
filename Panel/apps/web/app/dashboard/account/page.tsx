@@ -82,7 +82,7 @@ function EnableTwoFactorDialog({ onEnabled }: { onEnabled: (backupCodes: string[
         if (!o) reset();
       }}
     >
-      <DialogTrigger render={<Button size="sm" variant="outline" className="rounded-none" />}>Enable</DialogTrigger>
+      <DialogTrigger render={<Button size="sm" variant="outline" />}>Enable</DialogTrigger>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Set up 2FA</DialogTitle>
@@ -99,7 +99,6 @@ function EnableTwoFactorDialog({ onEnabled }: { onEnabled: (backupCodes: string[
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="rounded-none"
               onKeyDown={(e) => e.key === "Enter" && password && handleStart()}
             />
           </div>
@@ -122,7 +121,6 @@ function EnableTwoFactorDialog({ onEnabled }: { onEnabled: (backupCodes: string[
         <DialogFooter>
           {step === "start" && (
             <Button
-              className="rounded-none"
               disabled={(needsPassword && !password) || pending}
               onClick={handleStart}
             >
@@ -130,7 +128,7 @@ function EnableTwoFactorDialog({ onEnabled }: { onEnabled: (backupCodes: string[
             </Button>
           )}
           {step === "verify" && (
-            <Button className="rounded-none" disabled={code.length !== 6 || pending} onClick={handleVerify}>
+            <Button disabled={code.length !== 6 || pending} onClick={handleVerify}>
               Confirm
             </Button>
           )}
@@ -176,7 +174,7 @@ function DisableTwoFactorDialog() {
         if (!o) reset();
       }}
     >
-      <DialogTrigger render={<Button size="sm" variant="outline" className="rounded-none text-destructive" />}>
+      <DialogTrigger render={<Button size="sm" variant="outline" className="text-destructive" />}>
         Disable
       </DialogTrigger>
       <DialogContent>
@@ -193,7 +191,6 @@ function DisableTwoFactorDialog() {
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              className="rounded-none"
               onKeyDown={(e) => e.key === "Enter" && password && handleDisable()}
             />
           </div>
@@ -201,7 +198,6 @@ function DisableTwoFactorDialog() {
         <DialogFooter>
           <Button
             variant="destructive"
-            className="rounded-none"
             disabled={(needsPassword && !password) || pending}
             onClick={handleDisable}
           >
@@ -231,11 +227,11 @@ export default function AccountPage() {
           <CardContent className="space-y-4">
             <div className="space-y-2">
               <Label>Username</Label>
-              <Input value={username} readOnly className="rounded-none" />
+              <Input value={username} readOnly />
             </div>
             <div className="space-y-2">
               <Label>E-Mail</Label>
-              <Input value={session?.user?.email ?? ""} disabled className="rounded-none" />
+              <Input value={session?.user?.email ?? ""} disabled />
             </div>
           </CardContent>
         </Card>
@@ -272,7 +268,7 @@ export default function AccountPage() {
             ))}
           </div>
           <DialogFooter>
-            <Button className="rounded-none" onClick={() => setNewBackupCodes(null)}>
+            <Button onClick={() => setNewBackupCodes(null)}>
               Close
             </Button>
           </DialogFooter>

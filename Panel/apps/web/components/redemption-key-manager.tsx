@@ -65,7 +65,7 @@ export function GenerateRedemptionKeysDialog() {
 
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogTrigger render={<Button className="rounded-none" />}>
+      <DialogTrigger render={<Button />}>
         <Plus className="size-4" /> Generate Keys
       </DialogTrigger>
       <DialogContent>
@@ -77,7 +77,7 @@ export function GenerateRedemptionKeysDialog() {
           <div className="space-y-2">
             <Label>Duration</Label>
             <Select value={duration} onValueChange={(value) => setDuration((value as RedemptionKeyDuration) ?? "month")}>
-              <SelectTrigger className="w-full rounded-none">
+              <SelectTrigger className="w-full\">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
@@ -91,12 +91,11 @@ export function GenerateRedemptionKeysDialog() {
           </div>
           <div className="space-y-2">
             <Label>Quantity</Label>
-            <Input type="number" min={1} max={50} value={count} onChange={(event) => setCount(event.target.value)} className="rounded-none" />
+            <Input type="number" min={1} max={50} value={count} onChange={(event) => setCount(event.target.value)} />
           </div>
         </div>
         <DialogFooter>
           <Button
-            className="rounded-none"
             disabled={createKeys.isPending}
             onClick={() =>
               createKeys.mutate(
@@ -139,7 +138,7 @@ export function RedemptionKeysTable() {
         </div>
         <div className="relative w-full max-w-sm">
           <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-          <Input placeholder="Search codes…" className="rounded-none pl-8" value={searchInput} onChange={(event) => setSearchInput(event.target.value)} />
+          <Input placeholder="Search codes…" className="pl-8" value={searchInput} onChange={(event) => setSearchInput(event.target.value)} />
         </div>
       </div>
       {isLoading ? (
@@ -174,11 +173,11 @@ export function RedemptionKeysTable() {
                   <TableCell className="text-muted-foreground">{formatDuration(key)}</TableCell>
                   <TableCell>
                     {key.redeemedAt ? (
-                      <Badge variant="outline" className="rounded-none border-muted-foreground/30 text-muted-foreground">
+                      <Badge variant="outline" className="border-muted-foreground/30 text-muted-foreground">
                         Redeemed {key.redeemedByUsername ? `by ${key.redeemedByUsername}` : ""}
                       </Badge>
                     ) : (
-                      <Badge variant="outline" className="rounded-none border-emerald-500/40 text-emerald-500">
+                      <Badge variant="outline" className="border-emerald-500/40 text-emerald-500">
                         <KeyRound className="size-3" /> Available
                       </Badge>
                     )}
@@ -191,7 +190,7 @@ export function RedemptionKeysTable() {
                           <Button
                             size="icon-sm"
                             variant="outline"
-                            className="rounded-none text-destructive"
+                            className="text-destructive"
                             aria-label={`Delete redemption key ${key.code}`}
                           />
                         }
@@ -206,9 +205,8 @@ export function RedemptionKeysTable() {
                           </AlertDialogDescription>
                         </AlertDialogHeader>
                         <AlertDialogFooter>
-                          <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+                          <AlertDialogCancel>Cancel</AlertDialogCancel>
                           <AlertDialogAction
-                            className="rounded-none"
                             disabled={deleteKey.isPending}
                             onClick={() =>
                               deleteKey.mutate(key.id, {

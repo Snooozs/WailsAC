@@ -34,14 +34,11 @@ describe("StreamPlayerActions", () => {
 
     const actionGroup = screen.getByRole("group", { name: "Moderate Test Player" });
     const buttons = screen.getAllByRole("button");
-    expect(actionGroup).toHaveClass("absolute", "bottom-2", "right-3", "rounded-none");
+    expect(actionGroup).toHaveClass("absolute", "bottom-2", "right-3");
     expect(actionGroup).not.toHaveClass("top-2", "rounded-full");
     expect(buttons[0]).toHaveAccessibleName("Ban Test Player");
-    expect(buttons[0]).toHaveClass("rounded-none");
     expect(buttons[1]).toHaveAccessibleName("Kick Test Player");
-    expect(buttons[1]).toHaveClass("rounded-none");
     expect(buttons[2]).toHaveAccessibleName("Message Test Player");
-    expect(buttons[2]).toHaveClass("rounded-none");
   });
 
   it("submits a reasoned ban bound to the viewed connection", () => {

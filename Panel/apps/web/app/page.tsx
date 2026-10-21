@@ -3,7 +3,6 @@ import Image, { type StaticImageData } from "next/image";
 import Link from "next/link";
 
 import { Faq } from "@/components/landing/faq";
-import { geist, geistMono } from "@/components/landing/fonts";
 import { Ico } from "@/components/landing/icons";
 import { LandingFooter } from "@/components/landing/landing-footer";
 import { LandingNav } from "@/components/landing/landing-nav";
@@ -93,7 +92,7 @@ function ClipTrack({ clips, reverse }: { clips: typeof CLIPS; reverse?: boolean 
 
 export default function LandingPage() {
   return (
-    <div className={`lp ${geist.variable} ${geistMono.variable}`}>
+    <div className="lp">
       <ParticleField />
       <LandingNav />
 

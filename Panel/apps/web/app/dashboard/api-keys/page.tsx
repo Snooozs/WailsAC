@@ -17,7 +17,7 @@ export default function ApiKeysPage() {
           <div className="flex size-16 items-center justify-center border bg-muted/40">
             <KeyRound className="size-7 text-muted-foreground" />
           </div>
-          <Badge variant="outline" className="rounded-none uppercase tracking-widest">
+          <Badge variant="outline" className="uppercase tracking-widest">
             Coming soon
           </Badge>
           <div className="max-w-lg space-y-2">

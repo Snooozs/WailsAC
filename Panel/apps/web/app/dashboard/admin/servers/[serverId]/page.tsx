@@ -181,7 +181,7 @@ function Activity({ serverId }: { serverId: string }) {
               {listIsTruncated && ` Showing the ${players?.length} most recent.`}
             </p>
           </div>
-          <Badge variant="outline" className="rounded-none">{knownPlayers} players</Badge>
+          <Badge variant="outline">{knownPlayers} players</Badge>
         </div>
         <Table>
           <TableHeader>
@@ -203,7 +203,7 @@ function Activity({ serverId }: { serverId: string }) {
                 <TableCell>
                   <Badge
                     variant="outline"
-                    className={player.isBanned ? "rounded-none border-primary/50 text-primary" : "rounded-none border-emerald-500/40 text-emerald-500"}
+                    className={player.isBanned ? "border-primary/50 text-primary" : "border-emerald-500/40 text-emerald-500"}
                   >
                     {player.isBanned ? "Banned" : "Active"}
                   </Badge>
@@ -273,7 +273,7 @@ function DevLogEntries({ serverId, scope }: { serverId: string; scope: DevLogSco
                   {entry.player?.playerName ?? "Server"} · Last {formatDevLogTime(entry.lastAtMs)}
                 </p>
               </div>
-              <Badge variant="outline" className="shrink-0 rounded-none tabular-nums">×{entry.count}</Badge>
+              <Badge variant="outline" className="shrink-0 tabular-nums">×{entry.count}</Badge>
             </CollapsibleTrigger>
             <CollapsibleContent>
               <div className="border-t bg-muted/20 px-4 py-3 text-xs text-muted-foreground">
@@ -332,21 +332,20 @@ export default function AdminServerDetailsPage() {
         actions={
           <div className="flex flex-wrap items-center gap-2">
             {access?.hasDashboardAccess && (
-              <Button className="rounded-none" onClick={() => router.push(`/dashboard/server/${serverId}`)}>
+              <Button onClick={() => router.push(`/dashboard/server/${serverId}`)}>
                 Open customer dashboard
               </Button>
             )}
             {access?.temporaryAccessExpiresAt && (
               <Button
                 variant="destructive"
-                className="rounded-none"
                 disabled={revokeAccess.isPending}
                 onClick={revoke}
               >
                 Revoke access
               </Button>
             )}
-            <Button variant="outline" className="rounded-none" onClick={() => router.push("/dashboard/admin/servers")}>
+            <Button variant="outline" onClick={() => router.push("/dashboard/admin/servers")}>
               <ArrowLeft className="size-4" /> All servers
             </Button>
           </div>
@@ -377,7 +376,6 @@ export default function AdminServerDetailsPage() {
                 <Button
                   key={minutes}
                   variant={minutes === 30 ? "default" : "outline"}
-                  className="rounded-none"
                   disabled={grantAccess.isPending}
                   onClick={() => grant(minutes)}
                 >
@@ -398,11 +396,11 @@ export default function AdminServerDetailsPage() {
           )}
         </div>
         <Tabs defaultValue={initialTab}>
-        <TabsList className="rounded-none">
-          <TabsTrigger value="overview" className="rounded-none"><ShieldCheck className="size-4" /> Overview</TabsTrigger>
-          <TabsTrigger value="logs" className="rounded-none"><FileText className="size-4" /> Logs</TabsTrigger>
-          <TabsTrigger value="activity" className="rounded-none"><Users className="size-4" /> Activity</TabsTrigger>
-          <TabsTrigger value="devlogs" className="rounded-none">Devlogs</TabsTrigger>
+        <TabsList>
+          <TabsTrigger value="overview"><ShieldCheck className="size-4" /> Overview</TabsTrigger>
+          <TabsTrigger value="logs"><FileText className="size-4" /> Logs</TabsTrigger>
+          <TabsTrigger value="activity"><Users className="size-4" /> Activity</TabsTrigger>
+          <TabsTrigger value="devlogs">Devlogs</TabsTrigger>
         </TabsList>
         <TabsContent value="overview" className="grid gap-4 pt-4 lg:grid-cols-2">
           <ServerDetails serverId={serverId} />
@@ -416,10 +414,10 @@ export default function AdminServerDetailsPage() {
         </TabsContent>
         <TabsContent value="devlogs" className="space-y-4 pt-4">
           <div className="flex gap-1">
-            <Button variant={devLogScope === "SERVER" ? "default" : "outline"} className="rounded-none" onClick={() => setDevLogScope("SERVER")}>
+            <Button variant={devLogScope === "SERVER" ? "default" : "outline"} onClick={() => setDevLogScope("SERVER")}>
               Server side
             </Button>
-            <Button variant={devLogScope === "PLAYER" ? "default" : "outline"} className="rounded-none" onClick={() => setDevLogScope("PLAYER")}>
+            <Button variant={devLogScope === "PLAYER" ? "default" : "outline"} onClick={() => setDevLogScope("PLAYER")}>
               Players
             </Button>
           </div>

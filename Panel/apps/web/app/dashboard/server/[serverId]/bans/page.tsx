@@ -89,7 +89,7 @@ function BanDetailSheet({
               </section>
               <div className="space-y-1">
                 <p className="text-xs text-muted-foreground">Detection</p>
-                <Badge variant="outline" className="rounded-none">
+                <Badge variant="outline">
                   {ban.detectionType}
                 </Badge>
               </div>
@@ -150,7 +150,7 @@ function BanDetailSheet({
                         key={`${identifier.type}-${identifier.value}`}
                         className="flex items-center justify-between gap-2 px-2 py-1.5 text-xs even:bg-muted/40"
                       >
-                        <Badge variant="outline" className="rounded-none shrink-0">
+                        <Badge variant="outline" className="shrink-0">
                           {identifier.type}
                         </Badge>
                         <span className="truncate font-mono text-muted-foreground">{identifier.value}</span>
@@ -162,7 +162,7 @@ function BanDetailSheet({
             </div>
             <SheetFooter>
               {!ban.revokedAt && <AlertDialog>
-                <AlertDialogTrigger render={<Button variant="outline" className="rounded-none text-destructive" />}>
+                <AlertDialogTrigger render={<Button variant="outline" className="text-destructive" />}>
                   <Trash2 className="size-4" /> Unban
                 </AlertDialogTrigger>
                 <AlertDialogContent>
@@ -173,9 +173,8 @@ function BanDetailSheet({
                     </AlertDialogDescription>
                   </AlertDialogHeader>
                   <AlertDialogFooter>
-                    <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+                    <AlertDialogCancel>Cancel</AlertDialogCancel>
                     <AlertDialogAction
-                      className="rounded-none"
                       onClick={() => {
                         deleteBan.mutate(ban.id);
                         toast.success(`${ban.playerName} unbanned`);
@@ -214,7 +213,7 @@ export default function BansPage() {
       />
       <div className="relative max-w-sm">
         <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-        <Input placeholder="Search by player or reason…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <Input placeholder="Search by player or reason…" className="pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
       </div>
 
       {isLoading ? (
@@ -242,7 +241,7 @@ export default function BansPage() {
                 >
                   <TableCell className="font-medium">{ban.playerName}</TableCell>
                   <TableCell>
-                    <Badge variant="outline" className="rounded-none">
+                    <Badge variant="outline">
                       {ban.detectionType}
                     </Badge>
                   </TableCell>
@@ -262,7 +261,7 @@ export default function BansPage() {
                   </TableCell>
                   <TableCell className="text-right" onClick={(e) => e.stopPropagation()}>
                     {!ban.revokedAt && <AlertDialog>
-                      <AlertDialogTrigger render={<Button variant="ghost" size="icon-sm" className="rounded-none text-destructive" />}>
+                      <AlertDialogTrigger render={<Button variant="ghost" size="icon-sm" className="text-destructive" />}>
                         <Trash2 className="size-4" />
                       </AlertDialogTrigger>
                       <AlertDialogContent>
@@ -273,9 +272,8 @@ export default function BansPage() {
                           </AlertDialogDescription>
                         </AlertDialogHeader>
                         <AlertDialogFooter>
-                          <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+                          <AlertDialogCancel>Cancel</AlertDialogCancel>
                           <AlertDialogAction
-                            className="rounded-none"
                             onClick={() => {
                               deleteBan.mutate(ban.id);
                               toast.success(`${ban.playerName} unbanned`);

@@ -169,7 +169,7 @@ export function StreamViewer({
         ) : !videoHasRenderedFrame ? (
           <VideoOff className="size-6 text-muted-foreground/40" />
         ) : null}
-        <div className="absolute left-2 top-2 z-10 flex items-center gap-2 rounded-none border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-semibold tabular-nums shadow-sm backdrop-blur-sm">
+        <div className="absolute left-2 top-2 z-10 flex items-center gap-2 border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-semibold tabular-nums shadow-sm backdrop-blur-sm">
           <span className="text-emerald-400">FPS {displayedFps ?? "—"}</span>
           <span aria-hidden="true" className="h-3 w-px bg-white/15" />
           <span className="text-orange-400">Ping {displayedPing} ms</span>
@@ -198,14 +198,14 @@ export function StreamViewer({
           <Badge
             variant="outline"
             className={
-              "rounded-none bg-black/55 backdrop-blur-sm " +
+              "rounded-md bg-black/55 backdrop-blur-sm " +
               (displayedStatus === "connected" ? "border-primary/50 text-primary" : "border-muted-foreground/30 text-muted-foreground")
             }
           >
             {displayedStatus === "connected" ? "● LIVE" : displayedStatus === "connecting" ? "Connecting…" : displayedStatus === "error" ? "Error" : "Disconnected"}
           </Badge>
         </div>
-        <span className="absolute bottom-2 left-2 z-10 max-w-[calc(100%_-_7rem)] truncate rounded-none border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-medium shadow-sm backdrop-blur-sm">
+        <span className="absolute bottom-2 left-2 z-10 max-w-[calc(100%_-_7rem)] truncate border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-medium shadow-sm backdrop-blur-sm">
           {playerName}
         </span>
       </CardContent>

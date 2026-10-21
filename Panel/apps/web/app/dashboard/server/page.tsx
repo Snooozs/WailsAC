@@ -32,7 +32,7 @@ function ServerRow({ license, info, isLoading }: { license: License; info?: Serv
             <p className="text-muted-foreground">Expires</p>
             <p>{license.expiresAt ? formatDate(license.expiresAt) : "Never"}</p>
           </div>
-          <Button size="sm" variant="outline" className="rounded-none" nativeButton={false} render={<Link href={`/dashboard/server/${license.id}`} />}>
+          <Button size="sm" variant="outline" nativeButton={false} render={<Link href={`/dashboard/server/${license.id}`} />}>
             Manage <ArrowRight className="size-4" />
           </Button>
         </div>

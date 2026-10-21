@@ -31,11 +31,10 @@ export default function LookupPage() {
       >
         <Input
           placeholder="e.g. license2:..., fivem:..., or player name"
-          className="rounded-none"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
-        <Button type="submit" className="rounded-none">
+        <Button type="submit">
           <Search className="size-4" /> Search
         </Button>
       </form>
@@ -51,7 +50,7 @@ export default function LookupPage() {
                 <div className="flex items-center justify-between">
                   <p className="font-semibold">{player.playerName}</p>
                   {player.isBanned && (
-                    <Badge variant="outline" className="rounded-none border-primary/50 text-primary">
+                    <Badge variant="outline" className="border-primary/50 text-primary">
                       Banned
                     </Badge>
                   )}
@@ -59,7 +58,7 @@ export default function LookupPage() {
                 <div className="grid gap-1.5 sm:grid-cols-2">
                   {player.identifiers.map((id) => (
                     <div key={id.value} className="flex items-center gap-2 font-mono text-xs text-muted-foreground">
-                      <Badge variant="outline" className="rounded-none">
+                      <Badge variant="outline">
                         {id.type}
                       </Badge>
                       {id.value}

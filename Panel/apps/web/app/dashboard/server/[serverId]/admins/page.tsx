@@ -127,7 +127,7 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
         if (!o) reset();
       }}
     >
-      <DialogTrigger render={<Button className="rounded-none" />}>
+      <DialogTrigger render={<Button />}>
         <UserPlus className="size-4" /> Add admin
       </DialogTrigger>
       <DialogContent>
@@ -142,7 +142,6 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
               value={discordQuery}
               onChange={(e) => setDiscordQuery(e.target.value)}
               placeholder="123456789012345678 or username"
-              className="rounded-none"
             />
           </div>
 
@@ -172,7 +171,6 @@ function AddMemberDialog({ licenseId }: { licenseId: string }) {
         </div>
         <DialogFooter>
           <Button
-            className="rounded-none"
             disabled={!lookupUser || addMember.isPending}
             onClick={() => {
               if (!lookupUser) return;
@@ -211,7 +209,7 @@ function EditPermissionsDialog({ licenseId, member }: { licenseId: string; membe
         if (o) setPermissions(delegatablePermissions(member.permissions));
       }}
     >
-      <DialogTrigger render={<Button variant="ghost" size="icon-sm" className="rounded-none" />}>
+      <DialogTrigger render={<Button variant="ghost" size="icon-sm" />}>
         <Edit className="size-4" />
       </DialogTrigger>
       <DialogContent>
@@ -225,7 +223,6 @@ function EditPermissionsDialog({ licenseId, member }: { licenseId: string; membe
         />
         <DialogFooter>
           <Button
-            className="rounded-none"
             disabled={updatePermissions.isPending}
             onClick={() =>
               updatePermissions.mutate(
@@ -279,7 +276,7 @@ export default function AdminsPage() {
                       <span className="text-xs text-muted-foreground">No permissions</span>
                     ) : (
                       member.permissions.map((perm) => (
-                        <Badge key={perm} variant="outline" className="rounded-none text-xs">
+                        <Badge key={perm} variant="outline" className="text-xs">
                           {perm}
                         </Badge>
                       ))
@@ -292,7 +289,7 @@ export default function AdminsPage() {
                   <Button
                     variant="ghost"
                     size="icon-sm"
-                    className="rounded-none text-destructive"
+                    className="text-destructive"
                     onClick={() => {
                       removeMember.mutate(member.id);
                       toast.success(`${member.displayName} removed`);

@@ -58,7 +58,7 @@ export function StreamPlayerStats({
             type="button"
             variant="ghost"
             size="icon-xs"
-            className="size-5 rounded-none border border-white/10 bg-black/35 font-mono text-xs text-foreground shadow-sm backdrop-blur-md hover:bg-white/10"
+            className="size-5 border border-white/10 bg-black/35 font-mono text-xs text-foreground shadow-sm backdrop-blur-md hover:bg-white/10"
             aria-label={`View stats for ${player.name}`}
             title={`View stats for ${player.name}`}
           />
@@ -70,7 +70,7 @@ export function StreamPlayerStats({
         side="bottom"
         align="end"
         sideOffset={6}
-        className="w-[30rem] max-w-[calc(100vw_-_2rem)] rounded-none border-border bg-background/80 p-3 backdrop-blur-md"
+        className="w-[30rem] max-w-[calc(100vw_-_2rem)] border-border bg-background/80 p-3 backdrop-blur-md"
       >
         <PopoverHeader>
           <PopoverTitle className="truncate">{player.name}</PopoverTitle>
@@ -79,8 +79,8 @@ export function StreamPlayerStats({
 
         {stats.isLoading ? (
           <div className="space-y-2" aria-label="Loading player stats">
-            <Skeleton className="h-12 rounded-none" />
-            <Skeleton className="h-20 rounded-none" />
+            <Skeleton className="h-12\" />
+            <Skeleton className="h-20\" />
           </div>
         ) : stats.isError || !stats.data ? (
           <p className="border border-destructive/30 p-2 text-xs text-destructive">

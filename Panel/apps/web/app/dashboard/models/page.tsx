@@ -73,7 +73,7 @@ function ModelDetailDialog({ model }: { model: GtaModel }) {
             <p className="truncate font-mono text-sm">{model.name}</p>
             <p className="font-mono text-xs text-muted-foreground">{model.hash}</p>
           </div>
-          <Badge variant="outline" className="shrink-0 rounded-none">
+          <Badge variant="outline" className="shrink-0\">
             {CATEGORY_LABEL[model.category]}
           </Badge>
         </CardContent>
@@ -140,7 +140,7 @@ export default function ModelsPage() {
           <Search className="pointer-events-none absolute left-2.5 top-2 size-4 text-muted-foreground" />
           <Input
             placeholder="Search by model or hash…"
-            className="rounded-none pl-8"
+            className="pl-8"
             value={search}
             onChange={(e) => {
               setSearch(e.target.value);
@@ -155,10 +155,10 @@ export default function ModelsPage() {
             setPage(1);
           }}
         >
-          <TabsList className="rounded-none">
-            <TabsTrigger value="all" className="rounded-none">All</TabsTrigger>
+          <TabsList>
+            <TabsTrigger value="all">All</TabsTrigger>
             {(Object.keys(CATEGORY_LABEL) as Category[]).map((c) => (
-              <TabsTrigger key={c} value={c} className="rounded-none">
+              <TabsTrigger key={c} value={c}>
                 {CATEGORY_LABEL[c]}
               </TabsTrigger>
             ))}
@@ -182,7 +182,6 @@ export default function ModelsPage() {
             <Button
               variant="outline"
               size="icon-sm"
-              className="rounded-none"
               disabled={page === 1}
               onClick={() => setPage((p) => Math.max(1, p - 1))}
             >
@@ -194,7 +193,6 @@ export default function ModelsPage() {
             <Button
               variant="outline"
               size="icon-sm"
-              className="rounded-none"
               disabled={page === totalPages}
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
             >

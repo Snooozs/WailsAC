@@ -30,9 +30,9 @@ export default function LogsPage() {
       <PageHeader title="Logs" description="System and anti-cheat events for this server" />
 
       <Tabs value={tab} onValueChange={(v) => setTab(v as ServerLog["severity"] | "all")}>
-        <TabsList className="rounded-none">
+        <TabsList>
           {TABS.map((t) => (
-            <TabsTrigger key={t.value} value={t.value} className="rounded-none">
+            <TabsTrigger key={t.value} value={t.value}>
               {t.label}
             </TabsTrigger>
           ))}

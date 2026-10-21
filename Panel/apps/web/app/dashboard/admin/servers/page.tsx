@@ -66,11 +66,10 @@ function BanReasonDialog({ license, open, onOpenChange }: { license: AdminLicens
         </DialogHeader>
         <div className="space-y-2">
           <Label>Reason</Label>
-          <Input value={reason} onChange={(event) => setReason(event.target.value)} className="rounded-none" placeholder="e.g. chargeback" />
+          <Input value={reason} onChange={(event) => setReason(event.target.value)} placeholder="e.g. chargeback" />
         </div>
         <DialogFooter>
           <Button
-            className="rounded-none"
             disabled={reason.trim().length < 3 || toggleBan.isPending}
             onClick={() =>
               toggleBan.mutate(
@@ -120,27 +119,27 @@ function LicenseRow({ license }: { license: AdminLicense }) {
       <TableCell>
         {license.isBanned ? (
           <div className="max-w-52 text-left">
-            <Badge variant="outline" className="rounded-none border-primary/50 text-primary">
+            <Badge variant="outline" className="border-primary/50 text-primary">
               Suspended
             </Badge>
             {license.banReason && <p className="mt-1 truncate text-xs text-muted-foreground">{license.banReason}</p>}
           </div>
         ) : (
-          <Badge variant="outline" className="rounded-none border-emerald-500/40 text-emerald-500">
+          <Badge variant="outline" className="border-emerald-500/40 text-emerald-500">
             Active
           </Badge>
         )}
       </TableCell>
       <TableCell className="text-right">
         <div className="flex justify-end gap-1" onClick={(event) => event.stopPropagation()}>
-          <Button size="icon-sm" variant="outline" className="rounded-none" onClick={() => router.push(detailUrl)} title="Open admin details">
+          <Button size="icon-sm" variant="outline" onClick={() => router.push(detailUrl)} title="Open admin details">
             <ExternalLink className="size-4" />
           </Button>
           <DropdownMenu>
-            <DropdownMenuTrigger render={<Button size="icon-sm" variant="outline" className="rounded-none" />}>
+            <DropdownMenuTrigger render={<Button size="icon-sm" variant="outline" />}>
               <MoreHorizontal className="size-4" />
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="end" className="rounded-none">
+            <DropdownMenuContent align="end">
               <DropdownMenuItem
                 onClick={() => {
                   if (license.isBanned) {
@@ -210,8 +209,8 @@ function LicenseRow({ license }: { license: AdminLicense }) {
               <AlertDialogDescription>The server must enter its IP in the panel again before it can reconnect.</AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
-              <AlertDialogAction className="rounded-none" onClick={() => resetIp.mutate(license.id, { onSuccess: () => toast.success("IP reset") })}>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction onClick={() => resetIp.mutate(license.id, { onSuccess: () => toast.success("IP reset") })}>
                 Reset
               </AlertDialogAction>
             </AlertDialogFooter>
@@ -227,10 +226,9 @@ function LicenseRow({ license }: { license: AdminLicense }) {
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>
-              <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
               <AlertDialogAction
                 variant="destructive"
-                className="rounded-none"
                 onClick={() =>
                   deleteLicense.mutate(license.id, {
                     onSuccess: () => toast.success(`${license.serverName} deleted`),
@@ -268,7 +266,7 @@ export default function AdminServersPage() {
         <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
         <Input
           placeholder="License key, server name or IP…"
-          className="rounded-none pl-8"
+          className="pl-8"
           value={search}
           onChange={(event) => setSearch(event.target.value)}
         />

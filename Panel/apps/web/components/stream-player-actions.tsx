@@ -141,7 +141,7 @@ export function StreamPlayerActions({
     <div
       role="group"
       aria-label={`Moderate ${player.name}`}
-      className="absolute bottom-2 right-3 z-20 flex max-w-[calc(100%_-_1rem)] items-center gap-1 rounded-none border border-white/10 bg-black/55 p-1 shadow-sm backdrop-blur-sm"
+      className="absolute bottom-2 right-3 z-20 flex max-w-[calc(100%_-_1rem)] items-center gap-1 border border-white/10 bg-black/55 p-1 shadow-sm backdrop-blur-sm"
     >
       <Dialog
         open={banOpen}
@@ -159,7 +159,7 @@ export function StreamPlayerActions({
               type="button"
               variant="ghost"
               size="icon-sm"
-              className="rounded-none text-red-400 hover:bg-red-500/15 hover:text-red-300"
+              className="text-red-400 hover:bg-red-500/15 hover:text-red-300"
               aria-label={`Ban ${player.name}`}
               title={`Ban ${player.name}`}
             />
@@ -182,7 +182,6 @@ export function StreamPlayerActions({
               maxLength={300}
               onChange={(event) => setReason(event.target.value)}
               placeholder="e.g. using a cheat menu"
-              className="rounded-none"
             />
             {reasonError ? <p className="text-xs text-destructive">{reasonError}</p> : null}
           </div>
@@ -190,7 +189,6 @@ export function StreamPlayerActions({
             <Button
               type="button"
               variant="outline"
-              className="rounded-none"
               disabled={banLivePlayer.isPending}
               onClick={closeBanDialog}
             >
@@ -199,7 +197,6 @@ export function StreamPlayerActions({
             <Button
               type="button"
               variant="destructive"
-              className="rounded-none"
               disabled={banLivePlayer.isPending}
               onClick={banPlayer}
             >
@@ -218,7 +215,7 @@ export function StreamPlayerActions({
               type="button"
               variant="ghost"
               size="icon-sm"
-              className="rounded-none text-orange-400 hover:bg-orange-500/15 hover:text-orange-300"
+              className="text-orange-400 hover:bg-orange-500/15 hover:text-orange-300"
               aria-label={`Kick ${player.name}`}
               title={`Kick ${player.name}`}
             />
@@ -234,13 +231,12 @@ export function StreamPlayerActions({
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="rounded-none" disabled={kickLivePlayer.isPending}>
+            <AlertDialogCancel disabled={kickLivePlayer.isPending}>
               Cancel
             </AlertDialogCancel>
             <AlertDialogAction
               type="button"
               variant="destructive"
-              className="rounded-none"
               disabled={kickLivePlayer.isPending}
               onClick={kickPlayer}
             >
@@ -268,7 +264,7 @@ export function StreamPlayerActions({
               type="button"
               variant="ghost"
               size="icon-sm"
-              className="rounded-none text-sky-400 hover:bg-sky-500/15 hover:text-sky-300"
+              className="text-sky-400 hover:bg-sky-500/15 hover:text-sky-300"
               aria-label={`Message ${player.name}`}
               title={`Message ${player.name}`}
             />
@@ -292,7 +288,6 @@ export function StreamPlayerActions({
               autoFocus
               onChange={(event) => setMessage(event.target.value)}
               placeholder="Type a message for this player…"
-              className="rounded-none"
             />
             {messageError ? <p className="text-xs text-destructive">{messageError}</p> : null}
           </div>
@@ -300,7 +295,6 @@ export function StreamPlayerActions({
             <Button
               type="button"
               variant="outline"
-              className="rounded-none"
               disabled={sendLivePlayerMessage.isPending}
               onClick={closeMessageDialog}
             >
@@ -308,7 +302,6 @@ export function StreamPlayerActions({
             </Button>
             <Button
               type="button"
-              className="rounded-none"
               disabled={sendLivePlayerMessage.isPending}
               onClick={sendMessage}
             >

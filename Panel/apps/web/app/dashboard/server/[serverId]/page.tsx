@@ -64,13 +64,12 @@ function ServerDetailsCard({ licenseId }: { licenseId: string }) {
                 <Input
                   id="serverIp"
                   placeholder="e.g. 203.0.113.5"
-                  className="rounded-none font-mono"
+                  className="font-mono"
                   value={serverIp}
                   onChange={(e) => setServerIpOverride(e.target.value)}
                 />
               </div>
               <Button
-                className="rounded-none"
                 disabled={!hasUnsavedChange || updateSettings.isPending}
                 onClick={() =>
                   updateSettings.mutate(
@@ -131,14 +130,12 @@ function BanReceiptSettingsCard({ licenseId }: { licenseId: string }) {
                 id="appealDiscordUrl"
                 type="url"
                 placeholder="https://discord.gg/your-server"
-                className="rounded-none"
                 value={appealDiscordUrl}
                 onChange={(e) => setAppealDiscordUrlOverride(e.target.value)}
               />
               <p className="text-xs text-muted-foreground">Leave blank to stop attaching the link to future receipts.</p>
             </div>
             <Button
-              className="rounded-none"
               disabled={!hasUnsavedChange || updateSettings.isPending}
               onClick={() =>
                 updateSettings.mutate(
@@ -200,7 +197,6 @@ function HealthCard({ licenseId }: { licenseId: string }) {
                     <Badge
                       variant="outline"
                       className={cn(
-                        "rounded-none",
                         passed ? "border-emerald-500/40 text-emerald-500" : "border-red-600/60 text-red-500"
                       )}
                     >

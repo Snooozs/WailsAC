@@ -55,7 +55,7 @@ export default function DownloadPage() {
               </p>
             </div>
           )}
-          <Button className="rounded-none" disabled={!latest || isDownloading} onClick={download}>
+          <Button disabled={!latest || isDownloading} onClick={download}>
             {isDownloading ? <Loader2 className="size-4 animate-spin" /> : <Download className="size-4" />}
             Download resource
           </Button>

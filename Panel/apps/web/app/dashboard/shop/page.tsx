@@ -17,7 +17,7 @@ export default function ShopPage() {
       <CardContent className="space-y-4">
         <p className="text-sm text-muted-foreground">To get a license, join our Discord and open a ticket. If you already have a redemption code, use the Redeem page.</p>
         <ul className="space-y-2 text-sm">{FEATURES.map((feature) => <li key={feature} className="flex items-center gap-2"><Check className="size-4 text-primary" /> {feature}</li>)}</ul>
-        <Button className="rounded-none" nativeButton={false} render={<a href={DISCORD_URL} target="_blank" rel="noopener noreferrer" />}>Open the Discord</Button>
+        <Button nativeButton={false} render={<a href={DISCORD_URL} target="_blank" rel="noopener noreferrer" />}>Open the Discord</Button>
       </CardContent>
     </Card>
   </div>;

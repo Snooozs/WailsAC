@@ -1,5 +1,4 @@
 import { LandingFooter } from "./landing-footer";
-import { geist, geistMono } from "./fonts";
 import { Ico } from "./icons";
 import { LandingNav } from "./landing-nav";
 import { ParticleField } from "./particle-field";
@@ -8,7 +7,7 @@ import { DISCORD_URL } from "@/lib/site-links";
 /** Frame for every public page except the landing page: particles, floating nav, footer. */
 export function PageShell({ children }: { children: React.ReactNode }) {
   return (
-    <div className={`lp lp-page ${geist.variable} ${geistMono.variable}`}>
+    <div className="lp lp-page">
       <ParticleField />
       <LandingNav accessHref="/shop" />
       <main>{children}</main>

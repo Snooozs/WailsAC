@@ -7,7 +7,7 @@ export function OnlineBadge({ isOnline }: { isOnline: boolean }) {
     <Badge
       variant="outline"
       className={cn(
-        "gap-1.5 rounded-none",
+        "gap-1.5",
         isOnline ? "border-emerald-500/40 text-emerald-500" : "border-muted-foreground/30 text-muted-foreground"
       )}
     >
@@ -33,7 +33,7 @@ const LIVE_STATUS_LABELS: Record<string, string> = {
 
 export function LivePlayerStatusBadge({ status }: { status: string }) {
   return (
-    <Badge variant="outline" className={cn("rounded-none", LIVE_STATUS_STYLES[status])}>
+    <Badge variant="outline" className={cn("rounded-md", LIVE_STATUS_STYLES[status])}>
       {LIVE_STATUS_LABELS[status] ?? status}
     </Badge>
   );
@@ -51,7 +51,7 @@ const SEVERITY_STYLES: Record<string, string> = {
 
 export function SeverityBadge({ severity }: { severity: string }) {
   return (
-    <Badge variant="outline" className={cn("rounded-none capitalize", SEVERITY_STYLES[severity])}>
+    <Badge variant="outline" className={cn("rounded-md capitalize", SEVERITY_STYLES[severity])}>
       {severity}
     </Badge>
   );
@@ -63,7 +63,7 @@ export function VersionStatusBadge({ onLatest }: { onLatest: boolean }) {
   return (
     <Badge
       variant="outline"
-      className={cn("rounded-none", onLatest ? "border-emerald-500/40 text-emerald-500" : "border-amber-500/40 text-amber-500")}
+      className={cn("rounded-md", onLatest ? "border-emerald-500/40 text-emerald-500" : "border-amber-500/40 text-amber-500")}
     >
       {onLatest ? "Current" : "Outdated"}
     </Badge>
@@ -100,7 +100,7 @@ export function ChecksSummaryBadge({
     .map(([name]) => name);
 
   const badge = (
-    <Badge variant="outline" className={cn("rounded-none", HEALTH_STATUS_STYLES[status])}>
+    <Badge variant="outline" className={cn("rounded-md", HEALTH_STATUS_STYLES[status])}>
       {HEALTH_STATUS_LABELS[status] ?? status}
     </Badge>
   );

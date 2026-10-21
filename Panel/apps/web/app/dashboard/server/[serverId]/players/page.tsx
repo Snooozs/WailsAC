@@ -84,7 +84,7 @@ function BanLivePlayerDialog({ licenseId, player }: { licenseId: string; player:
         if (!o) reset();
       }}
     >
-      <DialogTrigger render={<Button variant="ghost" size="icon-sm" className="rounded-none text-destructive" />}>
+      <DialogTrigger render={<Button variant="ghost" size="icon-sm" className="text-destructive" />}>
         <Ban className="size-4" />
       </DialogTrigger>
       <DialogContent>
@@ -100,12 +100,11 @@ function BanLivePlayerDialog({ licenseId, player }: { licenseId: string; player:
             <Textarea
               {...register("reason", { validate: validateBanReason })}
               placeholder="e.g. using a cheat menu (video evidence available)"
-              className="rounded-none"
             />
             {errors.reason && <p className="text-xs text-destructive">{errors.reason.message}</p>}
           </div>
           <DialogFooter>
-            <Button type="submit" className="rounded-none" disabled={banLivePlayer.isPending}>
+            <Button type="submit" disabled={banLivePlayer.isPending}>
               {banLivePlayer.isPending ? "Banning…" : "Ban"}
             </Button>
           </DialogFooter>
@@ -157,7 +156,7 @@ function NativeWatchToggleButton({
     <Button
       variant="ghost"
       size="icon-sm"
-      className={`rounded-none ${isWatching ? "text-amber-500" : ""}`}
+      className={`${isWatching ? "text-amber-500" : ""}`}
       disabled={toggleNativeWatch.isPending}
       onClick={handleClick}
       title={isWatching ? "Stop native monitoring" : "Monitor natives"}
@@ -193,7 +192,7 @@ function NativeWatchFeed({
       >
         <div className="flex items-center gap-2">
           {entry.mismatch && (
-            <Badge variant="outline" className="rounded-none border-destructive/50 text-destructive">
+            <Badge variant="outline" className="border-destructive/50 text-destructive">
               Client/server discrepancy
             </Badge>
           )}
@@ -214,7 +213,7 @@ function NativeWatchFeed({
     <div className="border">
       <div className="flex items-center justify-between border-b bg-muted/30 px-3 py-2">
         <p className="text-sm font-medium">Native monitoring: {playerName}</p>
-        <Badge variant="outline" className="rounded-none">
+        <Badge variant="outline">
           {entries?.length ?? 0} events
         </Badge>
       </div>
@@ -261,11 +260,11 @@ export default function PlayersPage() {
       <PageHeader title="Players" description={`${knownPlayers ?? 0} known players`} />
 
       <Tabs defaultValue="live">
-        <TabsList className="rounded-none">
-          <TabsTrigger value="live" className="rounded-none">
+        <TabsList>
+          <TabsTrigger value="live">
             Live {livePlayers && livePlayers.length > 0 ? `(${livePlayers.length})` : ""}
           </TabsTrigger>
-          <TabsTrigger value="history" className="rounded-none">
+          <TabsTrigger value="history">
             History
           </TabsTrigger>
         </TabsList>
@@ -387,7 +386,7 @@ export default function PlayersPage() {
             <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
             <Input
               placeholder="Name, Steam/Discord/HWID/IP…"
-              className="rounded-none pl-8"
+              className="pl-8"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
             />
@@ -422,11 +421,11 @@ export default function PlayersPage() {
                         <TableCell className="text-muted-foreground">{formatRelative(player.lastJoin)}</TableCell>
                         <TableCell>
                           {player.isBanned ? (
-                            <Badge variant="outline" className="rounded-none border-primary/50 text-primary">
+                            <Badge variant="outline" className="border-primary/50 text-primary">
                               Banned
                             </Badge>
                           ) : (
-                            <Badge variant="outline" className="rounded-none border-emerald-500/40 text-emerald-500">
+                            <Badge variant="outline" className="border-emerald-500/40 text-emerald-500">
                               Active
                             </Badge>
                           )}

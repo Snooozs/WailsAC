@@ -40,7 +40,7 @@ describe("StreamViewer metrics", () => {
     const { rerender } = render(<StreamViewer {...viewerProps} />);
     const fps = screen.getByText("FPS 58");
     expect(fps).toHaveClass("text-emerald-400");
-    expect(fps.parentElement).toHaveClass("absolute", "left-2", "top-2", "rounded-none");
+    expect(fps.parentElement).toHaveClass("absolute", "left-2", "top-2");
     expect(fps.parentElement).not.toHaveClass("rounded-full");
     expect(screen.getByText("Ping 24 ms")).toHaveClass("text-orange-400");
 
@@ -93,7 +93,7 @@ describe("StreamViewer metrics", () => {
     const overlay = status.parentElement;
     expect(overlay).toHaveClass("absolute", "right-2", "top-2");
     expect(overlay?.children[0]).toBe(screen.getByTestId("stream-player-stats"));
-    expect(status).toHaveClass("rounded-none", "bg-black/55");
+    expect(status).toHaveClass("bg-black/55");
     expect(status).not.toHaveClass("bottom-2");
   });
 
@@ -109,7 +109,6 @@ describe("StreamViewer metrics", () => {
       "left-2",
       "max-w-[calc(100%_-_7rem)]",
       "truncate",
-      "rounded-none",
       "border",
       "bg-black/55"
     );

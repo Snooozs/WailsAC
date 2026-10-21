@@ -48,7 +48,7 @@ export default function AdminUsersPage() {
       <PageHeader title="Users" description={`${users?.length ?? 0} registered accounts`} />
       <div className="relative max-w-sm">
         <Search className="absolute left-2.5 top-2.5 size-4 text-muted-foreground" />
-        <Input placeholder="Username or email…" className="rounded-none pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
+        <Input placeholder="Username or email…" className="pl-8" value={search} onChange={(e) => setSearch(e.target.value)} />
       </div>
       {isLoading ? (
         <Skeleton className="h-96 w-full" />
@@ -79,11 +79,11 @@ export default function AdminUsersPage() {
                   <TableCell className="text-muted-foreground">{formatDate(user.createdAt)}</TableCell>
                   <TableCell>
                     {user.isBanned ? (
-                      <Badge variant="outline" className="rounded-none border-primary/50 text-primary">
+                      <Badge variant="outline" className="border-primary/50 text-primary">
                         Suspended
                       </Badge>
                     ) : (
-                      <Badge variant="outline" className="rounded-none border-emerald-500/40 text-emerald-500">
+                      <Badge variant="outline" className="border-emerald-500/40 text-emerald-500">
                         Active
                       </Badge>
                     )}
@@ -95,14 +95,13 @@ export default function AdminUsersPage() {
                           <Button
                             size="icon-sm"
                             variant="outline"
-                            className="rounded-none"
                             disabled={user.id === currentUserId}
                           />
                         }
                       >
                         <MoreHorizontal className="size-4" />
                       </DropdownMenuTrigger>
-                      <DropdownMenuContent align="end" className="rounded-none">
+                      <DropdownMenuContent align="end">
                         <DropdownMenuItem
                           onClick={() => {
                             toggleAdmin.mutate(user.id);
@@ -142,9 +141,8 @@ export default function AdminUsersPage() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel className="rounded-none">Cancel</AlertDialogCancel>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              className="rounded-none"
               onClick={() => {
                 if (!deleteTarget) return;
                 deleteUser.mutate(deleteTarget.id, {

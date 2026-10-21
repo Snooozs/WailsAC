@@ -38,7 +38,7 @@ function ServerCard({ license, info, isLoading }: { license: License; info?: Ser
           <span className="text-muted-foreground">Expires</span>
           <span>{license.expiresAt ? formatRelative(license.expiresAt) : "Never"}</span>
         </div>
-        <Button variant="outline" size="sm" className="w-full rounded-none" nativeButton={false} render={<Link href={`/dashboard/server/${license.id}`} />}>
+        <Button variant="outline" size="sm" className="w-full\" nativeButton={false} render={<Link href={`/dashboard/server/${license.id}`} />}>
           Manage
         </Button>
       </CardContent>

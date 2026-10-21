@@ -13,8 +13,8 @@
   --lp-dim: #75686a;
   --lp-red: #e5352b;
   --lp-red-hi: #ff5b4f;
-  --lp-sans: var(--font-geist), system-ui, -apple-system, "Segoe UI", sans-serif;
-  --lp-mono: var(--font-geist-mono), ui-monospace, "Cascadia Mono", Consolas, monospace;
+  --lp-sans: var(--font-sans), system-ui, -apple-system, "Segoe UI", sans-serif;
+  --lp-mono: var(--font-mono), ui-monospace, "Cascadia Mono", Consolas, monospace;
   color-scheme: dark;
 }
 
