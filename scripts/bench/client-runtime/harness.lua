@@ -1031,6 +1031,10 @@ local function processNui()
                 end
             elseif t == 'secure_transport_liveness_challenge' then
                 nuiTrigger('secure_transport_liveness_confirm', { nonce = msg.data and msg.data.nonce })
+            elseif t == 'webrtc_capability_challenge' then
+                nuiTrigger('webrtc_browser_confirm', {
+                    challenge = msg.data and msg.data.challenge, browserCapability = msg.browserCapability,
+                })
             end
         end
     end
@@ -1109,6 +1113,12 @@ local function processServer()
         S.transportReadyResult = nuiTrigger('secure_transport_ready', {
             sessionId = S.transport.sessionId, epoch = S.transport.epoch, browserCapability = S.activeCapability,
         })
+    end
+    -- The page's second handshake (WebRTC/NUI capability). Without it webrtcBrowserCapability stays nil and
+    -- the internalCheat worker never leaves its blocked state, which would hide its real idle cost.
+    if S.transportReadyTried and not S.webrtcReadyTried then
+        S.webrtcReadyTried = true
+        S.webrtcReadyResult = nuiTrigger('webrtc_browser_ready', { browserCapability = hex(64) })
     end
     if S.initSent and not S.readySent and S.heartbeats >= 3 then
         S.readySent = true

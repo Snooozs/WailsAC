@@ -105,7 +105,8 @@ local function native(name, default, ...)
     if value == nil then return default end
     return value
 end
-local function isDetectionEnabled(name) return config[name] == true end
+local enabledCalls = 0
+local function isDetectionEnabled(name) enabledCalls = enabledCalls + 1 return config[name] == true end
 local enabled = isDetectionEnabled
 local function resetStrike(key) strikes[key] = nil end
 local function confirm(name, key, threshold, windowMs, reason, grant)
@@ -398,6 +399,26 @@ assert(#calls == 0, 'no probe while shooting')
 start(); drive = walk
 run(120000)
 assert(#calls == 0 and #sent == 0 and #reports == 0)
+
+-- 12. An idle sample (no window open, nothing due) asks the enable switches once per sample, for the
+--     batch loop's own check, and not three more times inside the sample: those answers cannot
+--     change what an idle sample does. Kept last: it restarts the worker.
+start(); config.AntiInternalCheatV1, config.AntiInternalCheatV3, config.AntiInternalCheatV4 = true, true, true
+drive = walk
+trustedSessionState.sessionAdmittedAt = now
+tick()
+local idleCalls, idleTicks = 0, 0
+while not owned() and idleTicks < 40 do
+    local before = enabledCalls
+    tick()
+    if not owned() then
+        idleCalls = idleCalls + (enabledCalls - before)
+        idleTicks = idleTicks + 1
+    end
+end
+assert(idleTicks >= 20, 'the idle stretch before the first window must span many samples')
+-- one ask per sample in the batch loop plus one per batch start (a batch is ten samples)
+assert(idleCalls <= idleTicks * 1.25, 'idle samples asked ' .. idleCalls .. ' times in ' .. idleTicks .. ' samples')
 return #reports
 `;
 

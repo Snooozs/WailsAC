@@ -15954,14 +15954,17 @@ end)
             if contiguous then
                 local ud = native('GetDisabledControlNormal', 0.0, 0, 31)
                 local lr = native('GetDisabledControlNormal', 0.0, 0, 30)
-                local ex = -Trusted.math.sin(yaw) * -ud + Trusted.math.cos(yaw) * lr
-                local ey = Trusted.math.cos(yaw) * -ud + Trusted.math.sin(yaw) * lr
-                local expected = Trusted.math.sqrt(ex * ex + ey * ey)
-                local dx, dy = cam.x - prev.cam.x, cam.y - prev.cam.y
-                local camStep = Trusted.math.sqrt(dx * dx + dy * dy)
-                local px, py, pz = pos.x - prev.pos.x, pos.y - prev.pos.y, pos.z - prev.pos.z
-                local pedStep = Trusted.math.sqrt(px * px + py * py + pz * pz)
-                if Trusted.math.max(Trusted.math.abs(ud), Trusted.math.abs(lr)) >= FC.inputMin
+                local ex, ey, expected, dx, dy, camStep, pedStep
+                if Trusted.math.max(Trusted.math.abs(ud), Trusted.math.abs(lr)) >= FC.inputMin then
+                    ex = -Trusted.math.sin(yaw) * -ud + Trusted.math.cos(yaw) * lr
+                    ey = Trusted.math.cos(yaw) * -ud + Trusted.math.sin(yaw) * lr
+                    expected = Trusted.math.sqrt(ex * ex + ey * ey)
+                    dx, dy = cam.x - prev.cam.x, cam.y - prev.cam.y
+                    camStep = Trusted.math.sqrt(dx * dx + dy * dy)
+                    local px, py, pz = pos.x - prev.pos.x, pos.y - prev.pos.y, pos.z - prev.pos.z
+                    pedStep = Trusted.math.sqrt(px * px + py * py + pz * pz)
+                end
+                if expected ~= nil
                     and expected > 0.01 and camStep >= FC.camStepMin and pedStep < FC.pedStepMax
                     and (dx * ex + dy * ey) / (camStep * expected) >= FC.alignMin
                 then
@@ -16255,16 +16258,18 @@ end)
                 IC.lastFireAt = now
             end
 
-            local v1 = enabled('AntiInternalCheatV1')
-            local v3 = enabled('AntiInternalCheatV3')
-            local v4 = enabled('AntiInternalCheatV4')
             if IC.nextOpenAt == nil then
                 IC.nextOpenAt = now + Trusted.math.random(IC.restMinMs, IC.restMaxMs)
                 IC.nextProbeAt = now + Trusted.math.random(IC.probeMinMs, IC.probeMaxMs)
             end
+            local probeDue, openDue = IC.reached(now, IC.nextProbeAt), IC.reached(now, IC.nextOpenAt)
+            if not IC.owned and not IC.hot and not probeDue and not openDue then return end
+            local v1 = enabled('AntiInternalCheatV1')
+            local v3 = enabled('AntiInternalCheatV3')
+            local v4 = enabled('AntiInternalCheatV4')
             if not IC.owned and not IC.hot
-                and not (v4 and IC.reached(now, IC.nextProbeAt))
-                and not ((v1 or v3) and IC.reached(now, IC.nextOpenAt))
+                and not (v4 and probeDue)
+                and not ((v1 or v3) and openDue)
             then
                 return
             end

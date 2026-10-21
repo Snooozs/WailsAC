@@ -4352,6 +4352,19 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Verhältnis beider (hier 4×) — so entstand eine erste, falsche Angabe von ~410 Natives/s. `BENCH_NATIVES_BY_THREAD`
    zählt deshalb nur noch im Messfenster; `BENCH_BURST_NATIVE=<Name>` gibt die reale Periode und die Aufrufe pro Burst
    einer Native an, ohne der Konstante zu trauen, die sie steuern soll.
+   **Das Bench-NUI führt seit 2026-10-21 auch den WebRTC-Capability-Handshake aus** (`webrtc_browser_ready`/
+   `webrtc_browser_confirm`). Ohne ihn blieb `webrtcBrowserCapability` nil, der `internalCheat`-Worker war in jedem
+   Sample „blockiert“ und wurde in einem Zustand gemessen, den ein echter Client nie hat (sein Leerlauf fehlte ganz).
+   Werte aus der Zeit davor taugen für diesen Worker nicht als Vergleich. Kurze Läufe (10 s Messfenster) treffen
+   zufällig ein Fokusfenster oder nicht: für Worker mit Zufallstakt `--seconds 150` oder mehr nehmen.
+   **`internalCheat` und `freeCam` fragen im Leerlauf die Schalter nicht mehr (2026-10-21, verlustfrei).** Ein Sample
+   ohne offenes Fenster, ohne Treffer und ohne fälligen Termin kehrte erst nach drei `enabled(...)` zurück
+   (je ~58 virtualisierte Instruktionen über `enabled` → `isDetectionEnabled` → `trustedIsEnabledBody`); die
+   Fälligkeit wird jetzt zuerst geprüft. `freeCam` rechnet die Trigonometrie der Eingabe-Prüfung erst, wenn eine
+   Bewegungstaste gehalten wird. Bench (120 s, mit Handshake): `internalCheat` virtualisiert 4.619 → 3.572 Instr./s,
+   `freeCam` 2.050 → 1.802, Client gesamt virtualisiert −5,6 %, gewichtet ca. −3 %. Der Puls
+   `securityThreadPulses.gameplayDecision` zählt dadurch langsamer, die Server-Frist verlangt nur ein Vorrücken
+   innerhalb von 30 s. Test: `test-internal-cheat.mjs` (Abschnitt 1b).
    **Unvirtualisierte Instruktionen sind unter Luraph um Größenordnungen billiger** als virtualisierte
    und JIT-Instruktionen; für resmon zählen vor allem `virt`/`jit`.
 
