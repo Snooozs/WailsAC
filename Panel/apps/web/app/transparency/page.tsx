@@ -1,8 +1,12 @@
 import { Camera, Database, EyeOff, ShieldCheck } from "lucide-react";
+import type { Metadata } from "next";
 
-import { PublicNav } from "@/components/public-nav";
-import { SiteFooter } from "@/components/site-footer";
-import { SitePageHeader } from "@/components/site-page-header";
+import { PageHeader, PageShell } from "@/components/landing/page-kit";
+
+export const metadata: Metadata = {
+  title: "Transparency | Wails Anticheat",
+  description: "What each Wails protection mechanism is for, and what it does not collect.",
+};
 
 const PRINCIPLES = [
   {
@@ -27,39 +31,35 @@ const PRINCIPLES = [
 
 export default function TransparencyPage() {
   return (
-    <div className="flex min-h-screen flex-col bg-black text-white">
-      <PublicNav />
-      <main className="flex-1">
-        <SitePageHeader
-          kicker="transparency"
-          title="Security should be"
-          accent="explainable."
-          description="Wails is designed to detect cheating in a verifiable way without becoming a surveillance black box. This page explains what each protection mechanism is for."
-        />
+    <PageShell>
+      <PageHeader
+        kicker="transparency"
+        title="Security should be"
+        accent="explainable."
+        description="Wails is designed to detect cheating in a verifiable way without becoming a surveillance black box. This page explains what each protection mechanism is for."
+      />
 
-        <section className="mx-auto max-w-6xl px-4 py-16 md:px-6">
-          <div className="grid gap-px border border-zinc-800 bg-zinc-800 md:grid-cols-3">
-            {PRINCIPLES.map((principle) => (
-              <div key={principle.title} className="bg-black p-7">
-                <principle.icon className="size-6 text-primary" />
-                <h2 className="mt-5 font-display text-[26px] uppercase leading-none">{principle.title}</h2>
-                <p className="mt-3 text-[15px] leading-7 text-zinc-400">{principle.description}</p>
-              </div>
-            ))}
-          </div>
-
-          <div className="mt-6 flex gap-4 border border-primary/30 bg-primary/5 p-7">
-            <ShieldCheck className="mt-1 size-5 shrink-0 text-primary" aria-hidden="true" />
-            <div>
-              <h2 className="font-display text-[26px] uppercase leading-none">Evidence, not surveillance</h2>
-              <p className="mt-3 max-w-3xl text-[15px] leading-7 text-zinc-400">
-                The evidence feature supports later verification of a specific ban. It documents one concrete incident instead of continuously monitoring every player.
-              </p>
+      <div className="in tgrid">
+        <div className="g3">
+          {PRINCIPLES.map((principle) => (
+            <div key={principle.title} className="dcard tprin">
+              <principle.icon className="lic" />
+              <h2>{principle.title}</h2>
+              <p>{principle.description}</p>
             </div>
+          ))}
+        </div>
+
+        <div className="dnote tnote">
+          <ShieldCheck className="lic" aria-hidden="true" />
+          <div>
+            <h2>Evidence, not surveillance</h2>
+            <p>
+              The evidence feature supports later verification of a specific ban. It documents one concrete incident instead of continuously monitoring every player.
+            </p>
           </div>
-        </section>
-      </main>
-      <SiteFooter />
-    </div>
+        </div>
+      </div>
+    </PageShell>
   );
 }

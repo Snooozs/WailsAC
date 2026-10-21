@@ -7,6 +7,7 @@ import { geist, geistMono } from "@/components/landing/fonts";
 import { Ico } from "@/components/landing/icons";
 import { LandingFooter } from "@/components/landing/landing-footer";
 import { LandingNav } from "@/components/landing/landing-nav";
+import { AccessCard } from "@/components/landing/page-kit";
 import { PanelDemo } from "@/components/landing/panel-demo";
 import { ParticleField } from "@/components/landing/particle-field";
 import { DISCORD_URL, tiktokVideoUrl } from "@/lib/site-links";
@@ -58,15 +59,6 @@ const CLIP_THUMBNAILS: Record<string, StaticImageData> = {
   "7691787502323076385": clip7691787502323076385,
   "7691992188430912801": clip7691992188430912801,
 };
-
-const ACCESS_POINTS = [
-  "Every detection, no premium tier",
-  "Web panel for all your servers",
-  "Live console and player feed",
-  "Multistream",
-  "Bypass groups for staff",
-  "Updates itself",
-];
 
 function formatViews(views: number) {
   return views >= 1000 ? `${(views / 1000).toFixed(1).replace(/\.0$/, "")}K` : String(views);
@@ -161,27 +153,7 @@ export default function LandingPage() {
         <section className="access-sec" id="access">
           <div className="in">
             <h2>Get access</h2>
-            <div className="access">
-              <div className="l">
-                <h3>Not for sale right now.</h3>
-                <p>
-                  Licenses can&apos;t be bought at the moment. If you want to run Wails on your server, join our Discord and
-                  open a ticket.
-                </p>
-                <a className="btn white" href={DISCORD_URL} target="_blank" rel="noopener noreferrer">
-                  <Ico name="chat" />
-                  Join the Discord
-                </a>
-              </div>
-              <ul className="r">
-                {ACCESS_POINTS.map((point) => (
-                  <li key={point}>
-                    <Ico name="check" />
-                    {point}
-                  </li>
-                ))}
-              </ul>
-            </div>
+            <AccessCard />
           </div>
         </section>
 

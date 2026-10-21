@@ -210,51 +210,6 @@
     border-top-width: 2px;
   }
 
-  /* Landing-page product showcases keep a restrained neutral border while one narrow red
-     highlight slowly travels around the complete card. The opaque surface sits above the
-     rotating gradient, so the animation is visible only in the one-pixel perimeter and never
-     overlays or recolors the screenshots. */
-  .landing-showcase-frame {
-    position: relative;
-    isolation: isolate;
-    overflow: hidden;
-    padding: 1px;
-    background: oklch(0.225 0.01 25);
-  }
-
-  .landing-showcase-frame::before {
-    content: "";
-    position: absolute;
-    inset: -100%;
-    z-index: 0;
-    pointer-events: none;
-    background: conic-gradient(
-      from -90deg,
-      transparent 0deg,
-      transparent 326deg,
-      oklch(0.55 0.24 25 / 0.14) 334deg,
-      oklch(0.66 0.27 25 / 0.96) 344deg,
-      oklch(0.82 0.18 25) 349deg,
-      oklch(0.55 0.24 25 / 0.24) 354deg,
-      transparent 360deg
-    );
-    animation: wails-showcase-border-orbit 10s linear infinite;
-  }
-
-  .landing-showcase-frame-delayed::before {
-    animation-delay: -5s;
-  }
-
-  .landing-showcase-surface {
-    position: relative;
-    z-index: 1;
-    overflow: hidden;
-    min-width: 0;
-    height: 100%;
-    background: oklch(0.095 0 0);
-    color: white;
-  }
-
   /* Primary buttons get a subtle red bottom-shadow for depth */
   [data-slot="button"].bg-primary,
   [data-slot="button"][class*="bg-primary"] {
@@ -568,91 +523,11 @@
   }
 }
 
-@keyframes wails-showcase-border-orbit {
-  to {
-    transform: rotate(1turn);
-  }
-}
-
-/* Public site (landing, docs, shop, legal, auth). The dashboard never uses these classes. */
+/* Auth pages. The landing page and the other public pages carry their own scoped styles in components/landing. */
 .site-glow {
   background:
     radial-gradient(55% 70% at 80% 45%, oklch(0.55 0.24 25 / 0.3), transparent 70%),
     repeating-linear-gradient(115deg, transparent 0 46px, oklch(0.55 0.24 25 / 0.06) 46px 47px);
-}
-
-.site-glow-bottom {
-  background: radial-gradient(50% 80% at 50% 100%, oklch(0.55 0.24 25 / 0.3), transparent 70%);
-}
-
-.site-strike {
-  position: relative;
-  display: inline-block;
-}
-
-.site-strike::after {
-  content: "";
-  position: absolute;
-  left: -2%;
-  right: -2%;
-  top: 52%;
-  height: 0.11em;
-  background: var(--primary);
-  transform: rotate(-4deg);
-  transform-origin: left;
-  animation: wails-site-strike 0.5s 0.5s cubic-bezier(0.2, 0.8, 0.2, 1) both;
-}
-
-@keyframes wails-site-strike {
-  from {
-    transform: rotate(-4deg) scaleX(0);
-  }
-  to {
-    transform: rotate(-4deg) scaleX(1);
-  }
-}
-
-.site-phone {
-  position: absolute;
-  aspect-ratio: 9 / 16;
-  overflow: hidden;
-  border: 2px solid white;
-  background: black;
-  transition: transform 0.35s cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-
-.site-phone-left {
-  transform: translateX(-60%) rotate(-10deg) scale(0.84);
-  filter: brightness(0.55);
-}
-
-.site-phone-right {
-  transform: translateX(60%) rotate(9deg) scale(0.84);
-  filter: brightness(0.55);
-}
-
-.site-fan:hover .site-phone-left {
-  transform: translateX(-70%) rotate(-12deg) scale(0.85);
-}
-
-.site-fan:hover .site-phone-right {
-  transform: translateX(70%) rotate(11deg) scale(0.85);
-}
-
-.site-ticker-track {
-  display: flex;
-  width: max-content;
-  animation: wails-site-ticker var(--site-ticker-duration, 60s) linear infinite;
-}
-
-.site-ticker:hover .site-ticker-track {
-  animation-play-state: paused;
-}
-
-@keyframes wails-site-ticker {
-  to {
-    transform: translateX(-50%);
-  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -677,19 +552,5 @@
     --wails-shop-featured-progress: 360deg;
     animation: none;
     opacity: 0.38;
-  }
-
-  .landing-showcase-frame::before {
-    animation: none;
-    transform: rotate(45deg);
-  }
-
-  .site-strike::after,
-  .site-ticker-track {
-    animation: none;
-  }
-
-  .site-phone {
-    transition: none;
   }
 }
