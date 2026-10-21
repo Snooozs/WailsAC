@@ -6,7 +6,7 @@ const PRODUCT = `Approved WailsAC support facts:
 
 Product and website:
 - Wails is a standalone FiveM anticheat with a web dashboard. It is not an ESX or QBCore framework resource: it runs next to ESX, QBCore and other frameworks with minimal overhead and needs no edits to their files.
-- Website and dashboard: https://wailsac.eu (register: /register, license info: /shop, docs: /docs, transparency: /transparency, privacy policy: /privacy, downloads: /dashboard/download, redeem a code: /dashboard/redeem, terms: /dashboard/tos). Community Discord: https://discord.gg/wails.
+- Website and dashboard: https://wailsac.eu (register: /register, license info: /shop, docs: /docs, transparency: /transparency, privacy policy: /privacy, downloads: /dashboard/download, redeem a code: /dashboard/redeem, terms: /dashboard/tos). Community Discord: https://discord.gg/wails. The docs cover quick start, server.cfg, shared integration, console commands, detection bypass, configuration, script integrations and troubleshooting.
 - Support is only available through a ticket on the Discord; there are no tickets or chat in the dashboard. The AI assistant answers first and a human takes over on request or when a decision is needed.
 - Privacy by default: no ads, no trackers. A short video clip and screenshot are kept only as evidence for a relevant ban; Wails does not permanently record or monitor every player.
 - Requirements: FXServer artifact 14317 or newer and OneSync enabled (set onesync on in server.cfg). Without OneSync the live player list and map stay empty. Wails keeps itself up to date, no manual updates are needed.
@@ -18,6 +18,7 @@ const LICENSES = `Licenses and prices:
 - One license is bound to exactly one FiveM server (its public IP). More servers need one license each, and all servers appear in the same dashboard. The license owner changes the IP in the dashboard under Server Details (IP only, without a port). A license cannot be used on a second server; moving a license to another account is a decision for human support.
 - Every license includes all detections, the live console and player feed, Multistream and dashboard access.
 - A license is created by redeeming a code at /dashboard/redeem, or issued by the team through a ticket on the Discord. A license can have a limited term and then expires.
+- When a license expires, is banned or suspended, protection closes: players are removed and new joins are refused until a valid license is active. The owner can instead remove Wails from the server (see Removing Wails).
 - The web shop is closed at the moment, so licenses cannot be bought online right now. Current price list: 1 month (30 days) 15 EUR, 3 months (90 days) 30 EUR, Lifetime (never expires) 80 EUR. API-key request-limit upgrades, each valid 30 days: 50 requests per hour 5 EUR, 150 requests per hour 10 EUR, 1000 requests per hour 20 EUR. You may quote exactly these prices when asked.
 - Never quote any other price, discount, coupon or payment method, and never promise that a license can be bought, reserved or discounted. If someone wants to buy, say the shop is closed right now, give the price list and offer human support in the ticket.
 - You cannot look up a user's license, ban or account. Do not guess their status.`;
@@ -30,7 +31,7 @@ function trialFacts(now) {
   return `Free trial (until 31 October 2026):
 - A button in the Discord gives a personal trial key. Requirements: the Verified role and a Discord account that is at least 7 days old. At most 3 trial licenses per Discord account.
 - Redeem the key at /dashboard/redeem within 1 hour, then enter the server IP under Server Details on the license.
-- Every trial license ends on 31 October 2026. After that date the free trial is over.`;
+- Every trial license ends on 31 October 2026. After that date the free trial is over and protection closes: players are removed and new joins are refused until the server has a valid license or runs without Wails (see Removing Wails).`;
 }
 
 const FEATURES = `What Wails can do (never say more than this about how):
@@ -90,6 +91,56 @@ Settings glossary (Settings tab):
 - System settings: "Wails Connection Logs" is the join notice for players. "Enable anti-backdoors" turns on backdoor protection and "Stop server on backdoor detection" additionally stops the server when one is found, so use it with care. "Ignored scripts" and "Auto Clientloader blacklist" take comma-separated resource names.
 - Discord integration: see the webhook section above.`;
 
+const PAGE_DETAILS = `Page details:
+- Logs: filter tabs All, Detections, Warnings, Critical and Info. The detailed text of detection and critical entries is visible to the owner and server admins only; other members see the type and severity.
+- Players: a Live tab (players online now) and a History tab (every known player with names, identifiers, sessions, play time and ban history). The search box takes a name, Steam, Discord, hardware ID or IP. Player data and the Map stay empty without OneSync.
+- Map: online players live on the GTA V map.
+- Bans: all bans of the server with search, the evidence clip and screenshot where one exists, the reason (owner and admins only) and a button to lift a ban.
+- Identifier Lookup: search any FiveM identifier or name to see a player's known identifiers and history.
+- Multistream: a searchable player list and a video grid with up to 16 streams; ban, kick or send a private message from a stream card. A card shows a loading state until the first video frame arrives. If a stream does not start, check that the player is online and try again; if it keeps failing, open a ticket.
+- Console: live server and anticheat logs and a command box for members with the right to run commands. The answers of arbitrary commands are not sent back, so a command can run without visible output; the output of wails commands appears as Wails Command lines.
+- Download: the latest version with its publish date, the release files and a Changelog. Wails installs later releases by itself from signed files; wails version shows the running version.
+- Redeem: codes look like REDEEM-XXXX-XXXX-XXXX and work once. Messages: "Invalid code", "This code has already been redeemed" and "This code has expired. Request a new one in our Discord". After a successful redeem the new license opens; set the IP under Server Details.
+- API-Keys: keys for the Wails API for the owner's own tools. Every key has an hourly request limit; larger limits are in the price list.
+- Server name: Wails copies the server name from sv_hostname every time it starts, so a name changed in the dashboard is overwritten.
+
+Team permissions:
+- The owner gives each invited member one or more of: ALL, MANAGE_ADMINS (manage members), MANAGE_BANS, PLAYERS_LOOKUP, VIEW_LOGS, RUN_COMMANDS and CONFIGURATION. The person signs in with the invited Discord account to get access.
+- Only the owner (and Wails platform admins) change webhooks, Enable Discord logs, Show IP address, Bypass entries, Ignored scripts, the Auto Clientloader blacklist and IgnoredEvents; other members see webhook URLs masked. Dashboard rights never exempt anyone from detections.
+- Keep webhook URLs secret and give wails.integration.* ACE rights only to resources that need them.`;
+
+const TUNING = `Tuning against false alarms (Configuration page; nothing here explains how detections work):
+- A pencil icon sits next to a few switches: Anti Lua Menu (whitelist the exact names your own scripts use), Anti-Vehicle Modifications (adjust the speed margin), Anti FreeCam (exempt trusted resource cameras; the resource needs the Wails integration) and Teleport (how strict it is).
+- Health Detections has the field ClientReviveEvent: the revive event that Wails triggers to bring back players a banned cheater had killed. The default fits ESX (esx_ambulancejob:revive); QBCore servers enter hospital:client:Revive.
+- Vehicle, ped and object whitelists ship empty on purpose: fill them with the models your scripts really spawn before you switch the matching detection on. Model names and raw hashes both work. Custom weapons go into AddonWeapons.
+- Change weapon lists while the server is empty.
+- Options such as DisableNPCPopulation, CancelAllExplosions, CancelAllFires, NoCarKill and DeleteVehicleOnDestroy change gameplay for everyone, are not cheat detections and start off.
+- Switches marked Server-wide on the Premium tab reconfigure the whole FXServer until the next restart; read the warning line before switching them on.
+
+Recommended rollout for a new server (advice from Wails, not a requirement):
+1. Start on a test server or at a quiet time.
+2. Keep "Persist detection bans (off = kick only)" off at first, so detections only kick while you watch the Logs page for false alarms.
+3. Put staff and testers into Bypass entries before they test.
+4. Fill the whitelists and add custom weapons to AddonWeapons before switching the matching detections on.
+5. Switch stricter and Beta detections on one at a time and test each on a test server.
+6. When the Logs page stays quiet during normal play, switch bans on and set the ban duration.`;
+
+const SWITCH_GUIDE = `What the switches are aimed at (names as shown on the Configuration page; "test first" means test on a test server first; for a switch not listed here do not guess, offer human support):
+- Executors and menus: Anti Internal Cheat V1, Anti Internal Cheat V3 and Anti Internal Cheat V4 (cheat overlays and internal menus); Anti Lua Menu (known cheat menus); Anti Executor Api (cheat executors); Anti Code Injection, Anti Thread Injection and Anti Resource Hijack (menus running code inside or taking over your resources, test first); Anti Monitor Injection (injection through txAdmin); Anti Tx Admin Spoof (faked txAdmin actions); Anti Native Spoof and Anti Native Hook Spoof (cheats that fake game values); Anti Event Block (menus that switch off game events); Anti Weapon Spoof (menus that hide held weapons).
+- Player cheats: NoClip (put staff who use a noclip tool in a bypass group); Anti FreeCam and Anti Freecam (Server) (free-camera cheats, staff go into Bypass); Anti Godmode & Super Jump (godmode, super jump and damage boosts); Anti Replicated Invisible (invisibility, staff who use noclip or txAdmin tools go into Bypass); Anti Replicated Fast Run (fast-run and move-rate menus, scripts that boost player speed can trip it, test first); Anti Self Revive (revive menus); Anti Change Outfit (outfit menus, test first, staff who use an outfit menu go into Bypass); Anti-Solo Session (players entering solo sessions without permission); Anti Camera Spoof, Anti Cutscene Spoof, Anti Vehicle Spoof, Anti Death Spoof, Anti Swim Spoof, Anti Model Spoof and Anti Attach Spoof (cheats that fake the camera, a cutscene or spectate mode, being in a vehicle, being dead, swimming, the player model or being attached).
+- Attacks on other players: Anti Remote Kill (kill-player menus, the hit is always blocked); Anti Remote Spawn (spawn-on-player and vehicle-rain menus); Anti Remote Explosions and Anti Remote Detonation (explosives set off remotely next to players); Anti Vehicle Explode (menus that blow up other players' vehicles, test first); Anti Vehicle Hijack (menus that steal or delete other players' vehicles, test first) and Restore Hijacked Vehicles (needs Anti Vehicle Hijack, recreates a stolen and deleted vehicle, tuning and damage are lost); Anti Remote Vehicle Control (menus that drive vehicles into players); Anti Vehicle Telekinesis (menus that throw or drag other players' vehicles, the vehicle is put back); Anti Ped Clipping (players who bug into others to throw them, test first); Anti Task Spam (menus that lag nearby players with animation spam); Anti Attach To Player (menus that attach props, peds or vehicles to players, the entities are deleted); Anti Burn Player (menus that set players on fire); Anti Blink Teleport (teleport to a player and straight back, test first); Anti Framework Spawn Abuse (abuse of the ESX and QBCore vehicle spawn callbacks); Anti Throw Vehicles; Anti Ped Task Hijack (players controlling other players or NPCs); Anti Foreign Net Events (players controlling someone else's vehicle).
+- Weapons: Anti Weapon Spawner (spawned weapons); Aimbot; Anti Illegal Hits (hits a shooter cannot legitimately make, test first on servers with heavily customised weapons); Anti Aimless Hits (aim-assist and silent-aim style hits, test first); Anti Wall Hits (shooting through walls, test first); Anti Long-Range Hits (shooting from impossible distances, keep it off when weapon ranges are modified).
+- Spawning: Spawn Vehicle, Spawn Ped and Spawn Object are only for servers that create every vehicle, ped and prop on the server (spawns by client scripts such as a garage or shop are blocked and the player is banned, so leave them off if your scripts spawn on the client). Spawn Vehicle AI and Spawn Ped AI block vehicles and peds created by spawn menus (prevention only, never a permanent ban). Vehicle Blacklist rejects blacklisted vehicle models.
+- Other: Anti Vehicle Godmode (vehicles that take no damage); Anti-Player Crasher (major crash methods used by cheaters); Anti State Bag Crash (a crash method used by cheaters); Anti Net Event Abuse (blocks engine events only cheats send); Anti-Vehicle Modifications (modified vehicles, speed and handling cheats).`;
+
+const DISCORD_SERVER = `Discord server and tickets:
+- Verification works with the verification button (if the server asks for it, react to the rules message first).
+- Tickets are created with the ticket panel button. The AI assistant answers the ticket owner first; the human support button or asking for a person hands the ticket over, after which the AI stays silent.
+- Customer role: license owners get the Customer role automatically, checked every few minutes, when they use the same Discord account on the dashboard. It is removed when no valid license is left.
+
+Short glossary:
+- ACE: FXServer's permission system, configured in server.cfg. OneSync: FiveM's server synchronization mode, which Wails needs. txAdmin: FXServer's web admin tool. Identifier: an account ID of a player such as license:, steam:, discord:, fivem: or xbl:. Ban ID: the unique ID of a ban. Bypass: an exemption from chosen detections.`;
+
 const DEVELOPERS = `Script integrations for server developers (details at /docs#integrations; never write code, only explain the names and point to the docs):
 - exports.Wails:GrantPlayerAction(serverId, category, durationMs) gives a script a short authorization window (up to 5000 ms) for an action that looks like cheating, for example a teleport. It needs add_ace resource.<name> wails.integration.grace allow. Categories: movement, appearance, protection, vehicle, entity, resource, weapon, camera, stamina, ui, voice.
 - exports.Wails:BanPlayer(serverId, reason) needs wails.integration.ban; the ban uses the normal ban pipeline and appears in the dashboard like any other ban.
@@ -119,6 +170,7 @@ const TROUBLESHOOTING = `Troubleshooting (start with the first Wails line in the
 - License server unavailable: check outbound HTTPS and WebSocket access and wait a moment. Repeated restarts hit the authentication rate limit and slow the recovery down. If the connection drops while players are online they stay for two minutes and bans made meanwhile are queued; if it is not back by then, protection cannot be verified and every player is removed with "Server protection is temporarily unavailable", and new joins wait until the connection is back.
 - Required permission missing: put all three lines above ensure Wails and restart the whole FXServer process.
 - Player data or map stay empty: OneSync is not enabled.
+- The server shows offline in the dashboard: it is not connected to Wails (resource not started, IP mismatch, expired or banned license, or blocked outbound access). Ask for the first Wails console line.
 - An expired, banned or suspended license keeps protection closed. A suspension can happen automatically and needs human support. Wails files must not be modified.
 - Installer reports manifest errors: fix the first resource it names or add it to IgnoredScripts, then run wails install.
 - A list cannot be saved: add at least one entry to the blacklist or whitelist that is enabled, or switch that detection off.`;
@@ -141,7 +193,7 @@ Handling requests:
 - Ask users to redact tokens, API secrets, bot tokens, database URLs, private keys, webhook URLs and unrelated personal data from logs or screenshots.`;
 
 function buildSupportKnowledge(now = Date.now()) {
-  return [PRODUCT, LICENSES, trialFacts(now), FEATURES, SETUP, DASHBOARD, CONFIGURATION_MAP, DEVELOPERS, LEGIT_CONTENT, PLAYER_MESSAGES, TROUBLESHOOTING, DATA_PROTECTION, RULES].join("\n\n");
+  return [PRODUCT, LICENSES, trialFacts(now), FEATURES, SETUP, DASHBOARD, PAGE_DETAILS, CONFIGURATION_MAP, TUNING, SWITCH_GUIDE, DISCORD_SERVER, DEVELOPERS, LEGIT_CONTENT, PLAYER_MESSAGES, TROUBLESHOOTING, DATA_PROTECTION, RULES].join("\n\n");
 }
 
 function trialActive(now = Date.now()) {

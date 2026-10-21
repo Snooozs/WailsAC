@@ -4055,6 +4055,15 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
 Änderung an `client.lua` gegenprüfen:
 
 1. **200-aktive-Locals-Grenze pro Function.** Die fusionierte Datei ist aus Compiler-Sicht EINE
+  **Ausbau 2026-10-21 (Owner: „alles was geht, keine privaten Infos“):** Seiten-Details, Team-Rechte,
+  Feinjustierung gegen Fehlalarme (`ClientReviveEvent`, Stift-Symbole, leere Whitelists), empfohlene
+  Einfuehrung, Schalter-Leitfaden, Discord-Server (Customer-Rolle, Tickets), Glossar und die Folgen eines
+  Lizenzablaufs (Schutz schliesst, Spieler fliegen; wichtig fuer Trial-Server am 31.10.). Der Leitfaden
+  stuetzt sich auf die kundensichtbaren Hinweise der Configuration-Seite (`optionDescription`): der Test
+  leitet die Schalter von dort ab und verlangt, dass jeder im Leitfaden steht (neue Hinweise zwingen zum
+  Nachziehen; nicht ausgerollte stehen in der Ausnahmeliste des Tests). Bewusst ohne Cheat-, Menue- oder
+  Executor-Namen (der Test pinnt das, auch wenn ein Panel-Hinweis sie nennt). Der Text ist ~32 KB gross
+  (ca. 8k Tokens pro Antwort); waechst er weiter, sollte der Bot nur die zur Frage passenden Abschnitte laden.
    Main Function, also zählt **jedes** Top-Level-`local` in der GESAMTEN Datei gegen dasselbe
    Limit. Überschreiten wirft `"too many local variables (limit is 200) in main function"` – die
    Resource lädt dann überhaupt nicht mehr, das ist kein Lint-Hinweis. Zweimal real passiert

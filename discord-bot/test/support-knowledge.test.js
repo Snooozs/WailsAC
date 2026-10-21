@@ -10,7 +10,11 @@ const PLANS_FILE = path.join(ROOT, "Panel", "apps", "server", "src", "lib", "pla
 const DOCS_FILE = path.join(ROOT, "Panel", "apps", "web", "app", "docs", "page.tsx");
 const CONFIG_PAGE = path.join(ROOT, "Panel", "apps", "web", "app", "dashboard", "server", "[serverId]", "configuration", "page.tsx");
 const PRIVACY_FILE = path.join(ROOT, "Panel", "apps", "web", "lib", "privacy-content.ts");
-const SERVER_LUA = path.join(ROOT, "Wails", "stuff", "server", "server.lua");
+const TYPES_INDEX = path.join(ROOT, "Panel", "packages", "types", "src", "index.ts");
+const POLICY_FILE = path.join(ROOT, "Panel", "packages", "types", "src", "legacy-detection-policy.ts");
+const REDEEM_PAGE = path.join(ROOT, "Panel", "apps", "web", "app", "dashboard", "redeem", "page.tsx");
+const LOGS_PAGE = path.join(ROOT, "Panel", "apps", "web", "app", "dashboard", "server", "[serverId]", "logs", "page.tsx");
+const SERVER_LUA =path.join(ROOT, "Wails", "stuff", "server", "server.lua");
 const INGRESS_JS = path.join(ROOT, "Wails", "stuff", "server", "ingress.js");
 const BEFORE_TRIAL_END = Date.parse("2026-10-21T12:00:00Z");
 const AFTER_TRIAL_END = Date.parse("2026-11-01T00:00:00Z");
@@ -155,7 +159,72 @@ test("settings and lists the knowledge points to exist on the Configuration page
   for (const type of webhookTypes) assert.ok(knowledge.includes(type), `knowledge misses webhook type: ${type}`);
 });
 
-test("data retention numbers match the privacy page", { skip: !fs.existsSync(PRIVACY_FILE) }, () => {
+test("the switch guide names every detection the Configuration page explains", { skip: !fs.existsSync(CONFIG_PAGE) }, () => {
+  const page = fs.readFileSync(CONFIG_PAGE, "utf8");
+  const body = page.slice(page.indexOf("function optionDescription"), page.indexOf("function matchesQuery"));
+  const keys = [...new Set([...body.matchAll(/key === "(\w+)"/g)].map((match) => match[1]))];
+  assert.ok(keys.length >= 50, "optionDescription hints not found");
+  const labelBlock = /const DETECTION_LABELS[^{]*\(\{([\s\S]*?)\}\);/.exec(page)?.[1] ?? "";
+  const labels = Object.fromEntries([...labelBlock.matchAll(/(\w+): "([^"]+)"/g)].map((match) => [match[1], match[2]]));
+  assert.ok(Object.keys(labels).length >= 20, "DETECTION_LABELS not found");
+  const humanize = (value) => value
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .replace(/[_-]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  const normalized = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
+  const knowledge = normalized(WAILS_SUPPORT_KNOWLEDGE);
+  const notYetPublic = new Set(["DevMode", "AutoUpdate", "AutoClientLoader", "AntiESP", "WailsConnectionLogs", "BanHologram"]);
+  for (const key of keys) {
+    if (notYetPublic.has(key) || key.startsWith("WhiteListed")) continue;
+    const label = labels[key] ?? humanize(key);
+    assert.ok(knowledge.includes(normalized(label)), `switch guide misses: ${label} (${key})`);
+  }
+});
+
+test("team permissions, revive event and Redeem messages match the dashboard source", { skip: !fs.existsSync(TYPES_INDEX) || !fs.existsSync(REDEEM_PAGE) || !fs.existsSync(POLICY_FILE) }, () => {
+  const types = fs.readFileSync(TYPES_INDEX, "utf8");
+  const permissions = /export type Permission = ([^;]+);/.exec(types)?.[1].match(/"(\w+)"/g)?.map((value) => value.replace(/"/g, "")) ?? [];
+  assert.ok(permissions.length >= 7, "Permission union not found");
+  for (const permission of permissions) assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(permission), `knowledge misses permission: ${permission}`);
+
+  const policy = fs.readFileSync(POLICY_FILE, "utf8");
+  const reviveDefault = /ClientReviveEvent: "([^"]+)"/.exec(policy)?.[1];
+  assert.ok(reviveDefault && WAILS_SUPPORT_KNOWLEDGE.includes(reviveDefault), "knowledge misses the ClientReviveEvent default");
+
+  const redeem = fs.readFileSync(REDEEM_PAGE, "utf8");
+  for (const message of ["Invalid code", "This code has already been redeemed", "This code has expired. Request a new one in our Discord", "REDEEM-XXXX-XXXX-XXXX"]) {
+    assert.ok(redeem.includes(message), `Redeem page no longer says: ${message}`);
+    assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(message), `knowledge misses: ${message}`);
+  }
+});
+
+test("logs tabs and docs sections named in the knowledge exist", { skip: !fs.existsSync(LOGS_PAGE) || !fs.existsSync(DOCS_FILE) }, () => {
+  const logs = fs.readFileSync(LOGS_PAGE, "utf8");
+  for (const label of [...logs.matchAll(/label: "(\w+)"/g)].map((match) => match[1])) {
+    assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(label), `knowledge misses Logs tab: ${label}`);
+  }
+  const docs = fs.readFileSync(DOCS_FILE, "utf8");
+  const sections = [...(/const DOCS_NAV = \[([\s\S]*?)\] as const;/.exec(docs)?.[1] ?? "").matchAll(/label: "([^"]+)"/g)].map((match) => match[1].toLowerCase());
+  assert.ok(sections.length >= 8, "DOCS_NAV not found");
+  for (const section of sections) assert.ok(WAILS_SUPPORT_KNOWLEDGE.toLowerCase().includes(section), `knowledge misses docs section: ${section}`);
+});
+
+test("expiry consequences, rollout advice and Discord server facts are in the knowledge", () => {
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /protection closes: players are removed and new joins are refused/);
+  assert.match(buildSupportKnowledge(BEFORE_TRIAL_END), /free trial is over and protection closes/);
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /Recommended rollout for a new server/);
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /Customer role/);
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /copies the server name from sv_hostname/);
+  assert.match(WAILS_SUPPORT_KNOWLEDGE, /hospital:client:Revive/);
+});
+
+test("the knowledge names no cheat menus, executors or their features", () => {
+  assert.doesNotMatch(WAILS_SUPPORT_KNOWLEDGE, /\b(?:macho|phantom|hexmenu|eulen|skript\.?gg|redengine|hulk|physics gun|black hole|lag players)\b/i);
+});
+
+test("data retention numbers match the privacy page",{ skip: !fs.existsSync(PRIVACY_FILE) }, () => {
   const privacy = fs.readFileSync(PRIVACY_FILE, "utf8");
   assert.match(privacy, /server metrics are deleted after 90 days/);
   assert.match(privacy, /log batches are deleted after 14 days/);
