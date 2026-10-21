@@ -683,6 +683,29 @@ function WailsSessionSecurityPrivate.bypassIdentifierSet(src)
     return set
 end
 
+WailsSessionSecurityPrivate.bypassAceMemo = setmetatable({}, { __mode = 'k' })
+-- Only an ACE object can change a player's bypass answer while the policy and the connection stay the
+-- same (identifiers are fixed per connection), which is the one reason the answer cache has an age
+-- limit. A policy that lists none needs no age limit. Memoised per group list, which is never written
+-- in place (see bypassListSet); a policy snapshot replaces it.
+function WailsSessionSecurityPrivate.bypassGroupsUseAce() LPH_ATTRIBUTES(PRESET(FAST))
+    local groups = Wails.RuntimeSettings and Wails.RuntimeSettings.BypassGroups
+    if type(groups) ~= 'table' then return false end
+    local memo = WailsSessionSecurityPrivate.bypassAceMemo
+    local known = memo[groups]
+    if known ~= nil then return known end
+    local uses = false
+    for index = 1, #groups do
+        local group = groups[index]
+        if type(group) == 'table' and type(group.aceObjects) == 'table' and #group.aceObjects > 0 then
+            uses = true
+            break
+        end
+    end
+    memo[groups] = uses
+    return uses
+end
+
 function WailsSessionSecurityPrivate.hasGameplayBypass(src, detectionType) LPH_ATTRIBUTES(PRESET(FAST))
     src = tonumber(src)
     if not src or src <= 0 or GetPlayerName(src) == nil then return false end
@@ -16411,12 +16434,22 @@ end)
         src = validPlayer(numericSrc)
         if src == nil then return false end
         if not fresh then
-            cached = {
-                revision = revision,
-                connectionEpoch = connectionEpoch,
-                checkedAt = now,
-                scopes = {},
-            }
+            if cached ~= nil
+                and cached.revision == revision
+                and cached.connectionEpoch == connectionEpoch
+                and connectionEpoch ~= 0
+                and not WailsSessionSecurityPrivate.bypassGroupsUseAce()
+            then
+                cached.checkedAt = now
+                cached.freshAt = now
+            else
+                cached = {
+                    revision = revision,
+                    connectionEpoch = connectionEpoch,
+                    checkedAt = now,
+                    scopes = {},
+                }
+            end
             bypassScopeCache[src] = cached
         end
         local cachedResult = cached.scopes[detectionType]
@@ -16432,12 +16465,17 @@ end)
         if not ready then return ready end
         if detectionConfig[detectionType] ~= true then return false end
         local cached = bypassScopeCache[src]
-        if cached ~= nil and nowHint ~= nil and cached.freshAt == nowHint
-            and cached.revision == P.gameplayBypassPolicyGeneration
-            and cached.connectionEpoch == (P.connectionEpochs[src] or 0)
-        then
-            local answer = cached.scopes[detectionType]
-            if answer ~= nil then return not answer end
+        if cached ~= nil then
+            local now = nowHint
+            if type(now) ~= 'number' then now = GetGameTimer() end
+            if cached.freshAt == now
+                and cached.revision == P.gameplayBypassPolicyGeneration
+                and cached.connectionEpoch == (P.connectionEpochs[src] or 0)
+            then
+                local answer = cached.scopes[detectionType]
+                if answer ~= nil then return not answer end
+            end
+            return not bypassed(src, detectionType, now)
         end
         return not bypassed(src, detectionType, nowHint)
     end

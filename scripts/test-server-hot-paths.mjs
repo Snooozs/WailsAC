@@ -726,7 +726,7 @@ local log
 clock, players, truth = 4294960000.0, {}, {}
 function GetGameTimer() return clock end
 function GetPlayerName(src) return players[src] and 'p' or nil end
-sharedP = { timerModulus = 4294967296, timerHalfRange = 2147483648, gameplayBypassPolicyGeneration = 1, connectionEpochs = {} }
+sharedP = { timerModulus = 4294967296, timerHalfRange = 2147483648, gameplayBypassPolicyGeneration = 1, connectionEpochs = {}, bypassGroupsUseAce = function() return true end }
 do
     local WailsSessionSecurityPrivate = sharedP
     ${timerHelpers}
@@ -777,10 +777,12 @@ return tostring(calls)
 
 // ---- 2b. activeFor() answers a fresh cache hit itself -------------------------------------------
 // activeFor asked bypassed() every time, a second PRESET(FAST) call per scope and player on every
-// 250ms tick. A hit on an entry that is current for this very `now` now returns from activeFor with
-// the same stored answer. Everything else still goes through bypassed(), so the cache is only ever
-// written there. Compared with the frozen pair (old activeFor over the frozen bypassed()), strictly:
-// nil and false are different answers, and the cache must be the same afterwards.
+// 250ms tick, and every call from an event handler (which passes no time) read the timer inside it as
+// well. A hit on an entry that is current for this very `now` (the caller's, or one timer read in
+// activeFor) now returns from activeFor with the same stored answer. Everything else still goes
+// through bypassed(), so the cache is only ever written there. Compared with the frozen pair (old
+// activeFor over the frozen bypassed()), strictly: nil and false are different answers, and the cache
+// must be the same afterwards.
 const REFERENCE_ACTIVE_FOR = String.raw`    local function activeFor(src, detectionType, nowHint)
         return WailsSessionSecurityPrivate.authConfigurationReady
             and detectionConfig[detectionType] == true
@@ -789,13 +791,14 @@ const REFERENCE_ACTIVE_FOR = String.raw`    local function activeFor(src, detect
 `;
 const shippedActiveFor = between("    local function activeFor(src, detectionType, nowHint)", "    local function policyNumber(name)");
 {
-  const harness = (shippedActiveSource) => `${RNG}
+  const harness = (shippedActiveSource, aceFree = false, shippedBypassedSource = shippedBypassed) => `${RNG}
 local log
+local aceFree = ${aceFree}
 clock, players, truth = 4294960000.0, {}, {}
 detectionConfig = {}
 function GetGameTimer() return clock end
 function GetPlayerName(src) return players[src] and 'p' or nil end
-sharedP = { timerModulus = 4294967296, timerHalfRange = 2147483648, gameplayBypassPolicyGeneration = 1, connectionEpochs = {} }
+sharedP = { timerModulus = 4294967296, timerHalfRange = 2147483648, gameplayBypassPolicyGeneration = 1, connectionEpochs = {}, holder = {}, bypassGroupsUseAce = function() return not aceFree end }
 do
     local WailsSessionSecurityPrivate = sharedP
     ${timerHelpers}
@@ -807,6 +810,11 @@ local function instance(bypassedSource, activeSource)
         local WailsSessionSecurityPrivate = setmetatable({
             hasGameplayBypass = function(src, detectionType)
                 log[#log + 1] = tostring(src) .. ':' .. tostring(detectionType)
+                if aceFree then
+                    -- without ACE objects the answer is a function of policy, player and connection only
+                    return (src * 7 + #tostring(detectionType) + (sharedP.connectionEpochs[src] or 0)
+                        + sharedP.gameplayBypassPolicyGeneration + (sharedP.holder[src] or 0)) % 3 == 0
+                end
                 return truth[tostring(src) .. ':' .. tostring(detectionType)] == true
             end,
         }, { __index = sharedP })
@@ -832,15 +840,19 @@ local function instance(bypassedSource, activeSource)
             end
             return table.concat(out, ' ')
         end
-        return function(newLog, ...) log = newLog return activeFor(...) end, dump
+        local function drop(src) bypassScopeCache[src] = nil end
+        return function(newLog, ...) log = newLog return activeFor(...) end, dump, drop
     end)()
 end
-local reference, referenceDump = instance(${luaLong(REFERENCE_BYPASSED)}, ${luaLong(REFERENCE_ACTIVE_FOR)})
-local shipped, shippedDump = instance(${luaLong(shippedBypassed)}, ${luaLong(shippedActiveSource)})
+local reference, referenceDump, referenceDrop = instance(${luaLong(REFERENCE_BYPASSED)}, ${luaLong(REFERENCE_ACTIVE_FOR)})
+local shipped, shippedDump, shippedDrop = instance(${luaLong(shippedBypassedSource)}, ${luaLong(shippedActiveSource)})
 
 local scopes = { 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason', '', false }
-local calls, hits = 0, 0
+local calls, hits, shippedAsks, referenceAsks = 0, 0, 0, 0
 local lastCall = nil
+-- A connection epoch is never handed out twice, as on the server.
+local epochCounter = 100
+local function newEpoch() epochCounter = epochCounter + 10 return epochCounter end
 for src = 1, 5 do players[src] = true sharedP.connectionEpochs[src] = src end
 sharedP.authConfigurationReady = true
 for _, name in ipairs({ 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason' }) do detectionConfig[name] = true end
@@ -850,7 +862,11 @@ local function compare(step, src, scope, hint)
     local b = reference(logB, src, scope, hint)
     calls = calls + 1
     if #logA == 0 and a ~= nil then hits = hits + 1 end
+    shippedAsks, referenceAsks = shippedAsks + #logA, referenceAsks + #logB
     if a ~= b then error(('activeFor differs at step %d: %s vs %s'):format(step, tostring(a), tostring(b))) end
+    -- A policy without ACE objects may keep an entry past its age limit, so only the answers have to
+    -- match there; with ACE objects the helper calls and the cache must match too.
+    if aceFree then return end
     if table.concat(logA, ',') ~= table.concat(logB, ',') then
         error(('hasGameplayBypass calls differ at step %d: %s / %s'):format(step, table.concat(logA, ','), table.concat(logB, ',')))
     end
@@ -859,6 +875,15 @@ local function compare(step, src, scope, hint)
 end
 for step = 1, 20000 do
     local r = rand(100)
+    -- Without ACE objects only the age limit separates the two, so let it expire more often than
+    -- the policy or a connection changes.
+    if aceFree and r > 90 and chance(0.85) then r = 90 end
+    if aceFree and chance(0.02) then
+        -- a connecting handle nobody tracks (no epoch) goes to another player
+        sharedP.holder[6] = (sharedP.holder[6] or 0) + 1
+        sharedP.connectionEpochs[6] = nil
+        players[6] = true
+    end
     if r <= 45 then
         -- same tick: nothing moves, the answers come from the cache
     elseif r <= 75 then clock = clock + 250
@@ -871,13 +896,19 @@ for step = 1, 20000 do
         if r == 91 then
             sharedP.gameplayBypassPolicyGeneration = sharedP.gameplayBypassPolicyGeneration + 1
         else
-            sharedP.connectionEpochs[src] = (sharedP.connectionEpochs[src] or 0) + 10
+            sharedP.connectionEpochs[src] = newEpoch()
         end
         compare(step, src, scope, clock)
     elseif r <= 94 then
         local src = rand(6)
         players[src] = not players[src] or nil
-        if players[src] then sharedP.connectionEpochs[src] = (sharedP.connectionEpochs[src] or 0) + 10 end
+        if players[src] then
+            sharedP.connectionEpochs[src] = newEpoch()
+        else
+            -- playerDropped clears the answers of the slot before anyone can ask again
+            shippedDrop(src)
+            referenceDrop(src)
+        end
     elseif r <= 96 then
         local ready = pick({ true, true, true, false, 'unset' })
         if ready == 'unset' then ready = nil end
@@ -886,6 +917,9 @@ for step = 1, 20000 do
         local value = pick({ true, true, false, 'unset', 1 })
         if value == 'unset' then value = nil end
         detectionConfig[pick({ 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason', '' })] = value
+    elseif aceFree then
+        -- the only way an answer changes without ACE objects: a new policy
+        sharedP.gameplayBypassPolicyGeneration = sharedP.gameplayBypassPolicyGeneration + 1
     else
         truth[rand(6) .. ':' .. pick({ 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason' })] = chance(0.5)
     end
@@ -903,15 +937,87 @@ for step = 1, 20000 do
     lastCall = { src = src, scope = scope, hint = hint }
     compare(step, src, scope, hint)
 end
-return calls .. ':' .. hits
+return calls .. ':' .. hits .. ':' .. shippedAsks .. ':' .. referenceAsks
 `;
   const result = run("activeFor differential", harness(shippedActiveFor));
   const [activeCalls, activeHits] = result.split(":").map(Number);
   assert.ok(activeHits > 2000, `the vectors must reach the cache-hit path (${activeHits})`);
+  // ACE objects in the policy: the age limit stays, so the helper calls and the cache match to the letter.
+  const [, , aceShippedAsks, aceReferenceAsks] = result.split(":").map(Number);
+  assert.equal(aceShippedAsks, aceReferenceAsks, "with ACE objects every entry is rebuilt at the age limit, as before");
+  const acePolicyMutation = shippedBypassed.replace(
+    "\n                and not WailsSessionSecurityPrivate.bypassGroupsUseAce()", "");
+  assert.notEqual(acePolicyMutation, shippedBypassed, "mutation anchor missing: renews although ACE objects are used");
+  assert.throws(() => run("bypassed mutation renews with ACE", harness(shippedActiveFor, false, acePolicyMutation)),
+    /differ/, "mutation not caught: renews although ACE objects are used");
+  // No ACE objects: an entry past its age limit is kept (same revision, same connection) and renewed
+  // instead of rebuilt. The answers are the same, there are far fewer helper calls.
+  const aceFreeResult = run("activeFor ACE-free policy", harness(shippedActiveFor, true)).split(":").map(Number);
+  const [, , freeShippedAsks, freeReferenceAsks] = aceFreeResult;
+  assert.ok(freeShippedAsks * 2 < freeReferenceAsks, `no ACE objects, no rebuilds (${freeShippedAsks} of ${freeReferenceAsks} asks)`);
+  const aceFreeMutations = [
+    // Epoch 0 is a connection nobody tracks yet (a connecting temporary handle); another player can get
+    // the same handle, so such an entry still ends at the age limit.
+    ["renews a connection without an epoch", (s) => s.replace("\n                and connectionEpoch ~= 0", "")],
+    ["renews across connections", (s) => s.replace("                and cached.connectionEpoch == connectionEpoch\n                and connectionEpoch ~= 0\n", "                and connectionEpoch ~= 0\n")],
+    ["renews across policies", (s) => s.replace("            if cached ~= nil\n                and cached.revision == revision\n                and cached.connectionEpoch == connectionEpoch\n                and connectionEpoch ~= 0\n", "            if cached ~= nil\n                and cached.connectionEpoch == connectionEpoch\n                and connectionEpoch ~= 0\n")],
+  ];
+  for (const [name, mutate] of aceFreeMutations) {
+    const mutated = mutate(shippedBypassed);
+    assert.notEqual(mutated, shippedBypassed, `mutation anchor missing: ${name}`);
+    assert.throws(() => run(`bypassed mutation ${name}`, harness(shippedActiveFor, true, mutated)), /differ/, `mutation not caught: ${name}`);
+  }
+  // The question itself: does the policy list an ACE object anywhere? Memoised per group list.
+  const shippedUseAce = between("function WailsSessionSecurityPrivate.bypassGroupsUseAce()", "function WailsSessionSecurityPrivate.hasGameplayBypass(");
+  const aceProgram = (source) => `
+local WailsSessionSecurityPrivate = { bypassAceMemo = setmetatable({}, { __mode = 'k' }) }
+Wails = {}
+${source}
+local P = WailsSessionSecurityPrivate
+local scans = 0
+local function counted(items)
+    return setmetatable({}, { __len = function() scans = scans + 1 return #items end, __index = items })
+end
+local function check(name, expected)
+    local got = P.bypassGroupsUseAce()
+    if got ~= expected then error(('bypassGroupsUseAce differs for %s: %s'):format(name, tostring(got))) end
+end
+Wails.RuntimeSettings = nil check('no settings', false)
+Wails.RuntimeSettings = {} check('no groups key', false)
+Wails.RuntimeSettings = { BypassGroups = 'x' } check('groups not a table', false)
+Wails.RuntimeSettings = { BypassGroups = {} } check('no groups', false)
+Wails.RuntimeSettings = { BypassGroups = { { enabled = true, identifiers = { 'a' }, aceObjects = {} } } } check('empty ACE list', false)
+Wails.RuntimeSettings = { BypassGroups = { { enabled = true, identifiers = { 'a' } }, 'junk', { aceObjects = 7 } } } check('malformed entries', false)
+Wails.RuntimeSettings = { BypassGroups = { { enabled = true, aceObjects = { 'staff' } } } } check('one ACE object', true)
+Wails.RuntimeSettings = { BypassGroups = { { enabled = true, aceObjects = {} }, { enabled = false, aceObjects = { 'staff' } } } } check('a disabled group still counts', true)
+Wails.RuntimeSettings = { BypassGroups = { { enabled = true }, { enabled = true }, { aceObjects = { 'late' } } } } check('the last group', true)
+-- the same list is scanned once; a new snapshot brings a new list and is scanned again
+local list = { { enabled = true, aceObjects = counted({ 'staff' }) } }
+Wails.RuntimeSettings = { BypassGroups = list }
+check('memo first', true) check('memo second', true) check('memo third', true)
+if scans ~= 1 then error('the same group list was scanned ' .. scans .. ' times, want 1') end
+Wails.RuntimeSettings = { BypassGroups = { { enabled = true, aceObjects = counted({}) } } }
+check('new list without ACE', false) check('new list without ACE again', false)
+if scans ~= 2 then error('a new group list must be scanned once more, scans=' .. scans) end
+return 'ok'
+`;
+  assert.equal(run("bypassGroupsUseAce", aceProgram(shippedUseAce)), "ok");
+  const aceMutations = [
+    ["an empty list counts", (s) => s.replace("#group.aceObjects > 0", "true")],
+    ["only the first group counts", (s) => s.replace("            uses = true\n            break\n        end\n    end", "            uses = true\n            break\n        end\n        break\n    end")],
+    ["nothing is memoised", (s) => s.replace("    memo[groups] = uses\n", "")],
+    ["a non-table is ACE", (s) => s.replace("if type(groups) ~= 'table' then return false end", "if type(groups) ~= 'table' then return true end")],
+  ];
+  for (const [name, mutate] of aceMutations) {
+    const mutated = mutate(shippedUseAce);
+    assert.notEqual(mutated, shippedUseAce, `mutation anchor missing: ${name}`);
+    assert.throws(() => run(`bypassGroupsUseAce mutation ${name}`, aceProgram(mutated)), /differs|scanned|scan/, `mutation not caught: ${name}`);
+  }
   const activeMutations = [
-    ["hit ignores the hint", (s) => s.replace("nowHint ~= nil and cached.freshAt == nowHint", "cached.freshAt == nowHint")],
-    ["hit ignores the revision", (s) => s.replace("and cached.revision == P.gameplayBypassPolicyGeneration", "")],
-    ["hit ignores the connection epoch", (s) => s.replace("and cached.connectionEpoch == (P.connectionEpochs[src] or 0)", "")],
+    ["hit ignores freshness", (s) => s.replace("if cached.freshAt == now\n                and cached.revision", "if cached.revision")],
+    ["a missing hint is taken as the cached time", (s) => s.replace("if type(now) ~= 'number' then now = GetGameTimer() end", "if type(now) ~= 'number' then now = cached.freshAt end")],
+    ["hit ignores the revision", (s) => s.replace("\n                and cached.revision == P.gameplayBypassPolicyGeneration", "")],
+    ["hit ignores the connection epoch", (s) => s.replace("\n                and cached.connectionEpoch == (P.connectionEpochs[src] or 0)", "")],
     ["hit returns the raw answer", (s) => s.replace("return not answer end", "return answer end")],
     ["hit ignores the switch", (s) => s.replace("if detectionConfig[detectionType] ~= true then return false end", "")],
     ["hit forgets the readiness", (s) => s.replace("if not ready then return ready end", "")],
@@ -922,7 +1028,7 @@ return calls .. ':' .. hits
     assert.notEqual(mutated, shippedActiveFor, `mutation anchor missing: ${name}`);
     assert.throws(() => run(`activeFor mutation ${name}`, harness(mutated)), /differ/, `mutation not caught: ${name}`);
   }
-  console.log(`activeFor(): shipped == reference over ${activeCalls} calls (${activeHits} answered without bypassed()), ${activeMutations.length} mutations caught`);
+  console.log(`activeFor(): shipped == reference over ${activeCalls} calls (${activeHits} answered without bypassed()), ${activeMutations.length} mutations caught; without ACE objects ${freeShippedAsks} helper calls instead of ${freeReferenceAsks}, ${aceFreeMutations.length + 1 + aceMutations.length} more mutations caught`);
 }
 
 // ---- 3. vehicle telekinesis scan ----------------------------------------------------------------

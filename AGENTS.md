@@ -4631,15 +4631,37 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    (3) Parity-Lane (`judgeRuntimeParity`, 1×/s je Spieler): `'parity-'..field` wird einmal gebaut,
    Skalarfelder werden inline verglichen, und ein Feld ohne Abweichung und ohne offenes Mismatch (`lane.armed`)
    geht nicht an `observeTelemetryDivergence` (97.851 → 2.249 Aufrufe über 9000 Urteile, dieselben 23 Bans).
-   **Was die Messung nicht sieht:** `entityCreating`, `weaponDamageEvent`, `explosionEvent` und `ptFxEvent`
-   fehlen im Bench, auf einem vollen Server dürften sie einen großen Teil der echten Last stellen (jede
-   Entity-Erzeugung läuft durch bis zu zwölf `activeFor`). Dafür zuerst ein Bench-Szenario bauen, nicht
+   **Was die Messung nicht sieht:** `weaponDamageEvent`, `explosionEvent` und `ptFxEvent` fehlen im Bench
+   (`entityCreating` seit Teil 3 über `BENCH_ENTITY_RATE`), auf einem vollen Server dürften sie einen großen
+   Teil der echten Last stellen. Dafür zuerst ein Bench-Szenario bauen, nicht
    geraten optimieren. **Boden:** der Telekinese-Scan bleibt der größte Posten (~109k von 340k virtualisierten
    Instr./s). Verlustfrei wäre noch ein `rest`-Flag am Sample (geschätzt −7 Instr. je Fahrzeug und Scan); alles
    darüber ist Policy: `scanVehicleTelekinesis` auf `PRESET(FAST)` (geschätzt −11 % gewichtet) oder ein
    250-ms-Takt statt 150 ms (ebenfalls ca. −11 %). Das Client-Profil ist flach (größte Einzelfunktion, die Legacy-
    Authority-Fence, 3,9 % aller im Bench gezählten Instruktionen, der Rest unter 3,5 %): verlustfrei gibt es dort
    nichts Nennenswertes mehr, weniger hieße seltener oder schwächer prüfen.
+   **Server-Hotpath-Runde, Teil 3 (2026-10-21, verlustfrei; nie auf einem FXServer gelaufen).** Neues
+   Bench-Szenario: `BENCH_ENTITY_RATE=<n>` (Erzeugungen pro Sekunde für den ganzen Server, Standard 0 = aus,
+   dann bleibt der Standardlauf unverändert) feuert `entityCreating` und danach `entityRemoved` für eine
+   Mischung aus Umgebungs-Peds/-Fahrzeugen (Population 1–4), freigegebenen (5), Script-Fahrzeugen/-Peds (6/7) und
+   Objekten, 5 % mit anderem ersten Besitzer. Mit dem Szenario läuft der Lauf mit ausgeschaltetem Spawn-Trio
+   (wie bei neuen Lizenzen; das Trio bannt Script-Entities ohne Intent und macht den Lauf ungültig), die
+   Policy-Datei heißt dann `server-policy-<profil>-entities.lua`. Gemessen vorher: 301 virtualisierte und 365
+   `PRESET(FAST)`-Instruktionen je Erzeugung, davon fast alles die Bypass-Kette (`activeFor`, `bypassed`,
+   `hasGameplayBypass`). Zwei Änderungen: (1) `activeFor` liest für einen Aufruf ohne Zeitangabe (jeder
+   Event-Handler) den Timer einmal selbst und beantwortet einen frischen Treffer damit, statt in `bypassed` noch
+   einmal den Timer zu lesen. (2) Der Antwort-Cache eines Spielers wird nach 5 s nicht mehr verworfen und neu
+   aufgebaut, wenn kein Eintrag in `BypassGroups` ein ACE-Objekt hat (`bypassGroupsUseAce`, je Gruppenliste
+   gemerkt): dann ändert sich eine Antwort nur mit Policy-Revision oder Verbindung, beides verwirft den Eintrag
+   weiter sofort; der Eintrag wird nur erneuert (`checkedAt`, `freshAt`). Nicht erneuert wird ein Eintrag ohne
+   Verbindungsepoche (`connectionEpoch == 0`, ein noch nicht verfolgtes Verbindungs-Handle, das ein anderer Spieler
+   bekommen kann), und die Prüfung `validPlayer` läuft vor der Erneuerung wie vor dem Neuaufbau. Gemessen
+   (32 Spieler, alles an): `PRESET(FAST)` 126.880 → 62.855 Instr./s (−50 % gegenüber dem Stand vor Teil 2),
+   virtualisiert 366.118 → 335.325 (−8,4 %), Selbstzeit 82,8 → 69,5 ms/s (−16 %), gewichtet rund −15 %. Mit
+   40 Erzeugungen/s: Handler je Erzeugung 269 virtualisiert + 184 `PRESET(FAST)` (vorher 301 + 365).
+   Tests: `test-server-hot-paths.mjs` (Abschnitt 2b: der Fall mit ACE-Objekten muss Aufrufe und Cache auf den
+   Buchstaben gleich halten, der ACE-freie Fall nur die Antworten, mit Mutationen für Epoche, Revision,
+   Epoche 0 und ACE-Policy; `bypassGroupsUseAce` einzeln mit Zähler für die Memo).
    **Server-Start: der Luraph-Prolog von `shared.lua` ist der Kostenblock (gemessen 2026-10-05).**
    FXServer startet Resources nacheinander auf dem Main-Thread, und jede instrumentierte Resource
    kompiliert und initialisiert die komplette obfuskierte `shared.lua` (Client- und Server-Zweig in einer
