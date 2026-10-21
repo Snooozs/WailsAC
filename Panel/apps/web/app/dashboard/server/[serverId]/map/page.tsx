@@ -26,7 +26,7 @@ export default function MapPage() {
       <PageHeader title="Live Map" description="Every connected player on a 3D map of San Andreas, updated live" />
       <div className="min-h-[540px] flex-1">
         <div className="h-[calc(100svh-19rem)] min-h-[540px]">
-          <LiveMap3D players={livePlayers ?? []} />
+          <LiveMap3D licenseId={params.serverId} players={livePlayers ?? []} />
         </div>
       </div>
     </div>

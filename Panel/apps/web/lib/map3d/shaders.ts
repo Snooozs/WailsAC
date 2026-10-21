@@ -180,3 +180,71 @@ void main() {
   #include <colorspace_fragment>
 }
 `;
+
+// Players are drawn as flat dots of a constant size on screen, whatever the zoom, so a lone player
+// stays findable from 15 km up and does not swell into a blob close to the ground.
+export const DOT_VERTEX = /* glsl */ `
+attribute vec3 aColor;
+attribute vec2 aState;   // x: selected, y: hovered
+attribute float aSize;   // pixels
+uniform float uScale;
+varying vec3 vColor;
+varying vec2 vState;
+
+void main() {
+  vColor = aColor;
+  vState = aState;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  gl_PointSize = aSize * uScale * (1.0 + 0.3 * aState.x + 0.18 * aState.y);
+}
+`;
+
+export const DOT_FRAGMENT = /* glsl */ `
+uniform float uTime;
+varying vec3 vColor;
+varying vec2 vState;
+
+void main() {
+  vec2 p = gl_PointCoord * 2.0 - 1.0;
+  float d = length(p);
+  if (d > 1.0) discard;
+  float core = 1.0 - smoothstep(0.37, 0.41, d);
+  float rim = smoothstep(0.37, 0.41, d) * (1.0 - smoothstep(0.49, 0.53, d));
+  float glow = (1.0 - smoothstep(0.5, 1.0, d)) * (0.3 + 0.5 * vState.y);
+  float pulse = 0.6 + 0.4 * sin(uTime * 4.0);
+  float ring = vState.x * smoothstep(0.7, 0.74, d) * (1.0 - smoothstep(0.82, 0.88, d)) * pulse;
+  float alpha = clamp(core + rim + ring + glow, 0.0, 1.0);
+  vec3 col = (vColor * (core + glow) + vec3(1.0) * rim + vec3(1.0, 0.36, 0.31) * ring) / max(core + rim + ring + glow, 0.001);
+  gl_FragColor = vec4(col, alpha);
+  #include <colorspace_fragment>
+}
+`;
+
+export const HALO_VERTEX = /* glsl */ `
+attribute float aSize;   // pixels
+attribute float aPower;  // 0..1, grows with the number of players
+uniform float uScale;
+varying float vPower;
+
+void main() {
+  vPower = aPower;
+  gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+  gl_PointSize = aSize * uScale;
+}
+`;
+
+export const HALO_FRAGMENT = /* glsl */ `
+uniform float uTime;
+varying float vPower;
+
+void main() {
+  vec2 p = gl_PointCoord * 2.0 - 1.0;
+  float d = length(p);
+  if (d > 1.0) discard;
+  float breathe = 1.0 + 0.07 * sin(uTime * 2.2);
+  float body = pow(1.0 - d, 1.8) * 0.55 * vPower * breathe;
+  float ring = smoothstep(0.8, 0.86, d) * (1.0 - smoothstep(0.9, 0.96, d)) * 0.5 * vPower;
+  gl_FragColor = vec4(vec3(1.0, 0.13, 0.12), clamp(body + ring, 0.0, 1.0));
+  #include <colorspace_fragment>
+}
+`;

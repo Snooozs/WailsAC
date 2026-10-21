@@ -27,6 +27,7 @@ export type EngineEvents = {
   onCamera?: (info: CameraInfo) => void;
   onCursor?: (cursor: CursorInfo) => void;
   onSelect?: (id: number | null) => void;
+  onHover?: (id: number | null) => void;
 };
 
 const MIN_DISTANCE = 22;
@@ -59,7 +60,7 @@ export class Map3DEngine {
   private readonly camera = new THREE.PerspectiveCamera(50, 1, 1, 90_000);
   private readonly controls: OrbitControls;
   private readonly lighting = createLightingUniforms();
-  private readonly players = new PlayerLayer();
+  private readonly players: PlayerLayer;
   private readonly raycaster = new THREE.Raycaster();
   private readonly resizeObserver: ResizeObserver;
   private readonly sky: THREE.Mesh;
@@ -77,6 +78,7 @@ export class Map3DEngine {
   private emitted = 0;
   private cursorAt = 0;
   private pointerDown: { x: number; y: number; at: number } | null = null;
+  private hoveredId: number | null = null;
   private disposed = false;
   private ready = false;
   private width = 1;
@@ -89,6 +91,9 @@ export class Map3DEngine {
   ) {
     this.renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+    const gl = this.renderer.getContext();
+    const pointRange = gl.getParameter(gl.ALIASED_POINT_SIZE_RANGE) as Float32Array | number[] | null;
+    this.players = new PlayerLayer(pointRange ? Number(pointRange[1]) : 64);
     this.renderer.domElement.className = "absolute inset-0 z-0 size-full outline-none";
     this.renderer.domElement.tabIndex = 0;
     container.appendChild(this.renderer.domElement);
@@ -295,6 +300,10 @@ export class Map3DEngine {
     this.players.resetTrails();
   }
 
+  setGroupRadius(meters: number): void {
+    this.players.setGroupRadius(meters);
+  }
+
   setLabels(on: boolean): void {
     this.players.setLabels(on);
   }
@@ -349,9 +358,7 @@ export class Map3DEngine {
     this.pointerDown = null;
     if (!down || event.button !== 0) return;
     if (Math.hypot(event.clientX - down.x, event.clientY - down.y) > 5 || performance.now() - down.at > 450) return;
-    this.raycaster.setFromCamera(this.ndc(event), this.camera);
-    const hit = this.raycaster.intersectObjects(this.players.pickables(), false)[0];
-    const id = hit ? this.players.idOf(hit.object) : null;
+    const id = this.players.pick(event.clientX, event.clientY, this.renderer.domElement.getBoundingClientRect(), this.camera);
     this.events.onSelect?.(id);
   };
 
@@ -359,6 +366,13 @@ export class Map3DEngine {
     const now = performance.now();
     if (now - this.cursorAt < 45 || event.buttons !== 0) return;
     this.cursorAt = now;
+    const hovered = this.players.pick(event.clientX, event.clientY, this.renderer.domElement.getBoundingClientRect(), this.camera);
+    if (hovered !== this.hoveredId) {
+      this.hoveredId = hovered;
+      this.players.setHover(hovered);
+      this.renderer.domElement.style.cursor = hovered === null ? "" : "pointer";
+      this.events.onHover?.(hovered);
+    }
     const point = this.pickGround(this.ndc(event));
     if (!point) {
       this.events.onCursor?.(null);
@@ -370,6 +384,12 @@ export class Map3DEngine {
 
   private readonly onPointerLeave = () => {
     this.events.onCursor?.(null);
+    if (this.hoveredId !== null) {
+      this.hoveredId = null;
+      this.players.setHover(null);
+      this.renderer.domElement.style.cursor = "";
+      this.events.onHover?.(null);
+    }
   };
 
   private readonly onDoubleClick = (event: MouseEvent) => {
@@ -437,7 +457,7 @@ export class Map3DEngine {
     }
 
     const stats = this.terrain?.update(this.camera, this.height);
-    this.players.update(dt, this.camera, this.field, this.exaggeration);
+    this.players.update(dt, this.camera, this.field, this.exaggeration, this.height, this.renderer.getPixelRatio());
     this.renderer.render(this.scene, this.camera);
     this.labelRenderer.render(this.scene, this.camera);
 

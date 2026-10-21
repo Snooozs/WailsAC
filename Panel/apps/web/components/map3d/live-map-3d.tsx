@@ -4,11 +4,13 @@ import { Layers, Loader2, TriangleAlert, Users } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { CoordinateReadout, GLASS, LayerPanel, NavControls, PlayerPanel, type LayerState } from "@/components/map3d/map-panels";
+import { PlayerDock } from "@/components/map3d/player-dock";
 import { Map3DEngine, type CameraInfo, type CursorInfo, type EngineStatus, type PlayerView } from "@/lib/map3d/engine";
+import { DEFAULT_GROUP_RADIUS, groupPlayers } from "@/lib/map3d/groups";
 import type { LivePlayerState } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const DEFAULT_LAYERS: LayerState = { style: "satelite", lighting: "day", relief: 1.4, labels: true, trails: true };
+const DEFAULT_LAYERS: LayerState = { style: "satelite", lighting: "day", relief: 1.4, labels: true, trails: true, hotspot: DEFAULT_GROUP_RADIUS };
 
 function hasWebGl(): boolean {
   try {
@@ -33,7 +35,7 @@ function toView(player: LivePlayerState): PlayerView {
 /** A FiveM source id is reused after a disconnect, so a selection is the id together with the license behind it. */
 type Selection = { id: number; license: string };
 
-export function LiveMap3D({ players }: { players: LivePlayerState[] }) {
+export function LiveMap3D({ licenseId, players }: { licenseId: string; players: LivePlayerState[] }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<Map3DEngine | null>(null);
   const [supported] = useState(() => (typeof document === "undefined" ? true : hasWebGl()));
@@ -62,6 +64,7 @@ export function LiveMap3D({ players }: { players: LivePlayerState[] }) {
       onSelect: (id) => {
         const player = id === null ? undefined : latest.current.players.find((entry) => entry.id === id);
         setSelection(player ? { id: player.id, license: player.license } : null);
+        setShowPlayers(true);
       },
     });
     engineRef.current = engine;
@@ -70,6 +73,7 @@ export function LiveMap3D({ players }: { players: LivePlayerState[] }) {
     engine.setExaggeration(initial.relief);
     engine.setLabels(initial.labels);
     engine.setTrails(initial.trails);
+    engine.setGroupRadius(initial.hotspot);
     engine.setPlayers(initialPlayers.map(toView));
     engine
       .init()
@@ -83,8 +87,20 @@ export function LiveMap3D({ players }: { players: LivePlayerState[] }) {
     };
   }, [supported]);
 
-  const selectedId = selection && players.some((player) => player.id === selection.id && player.license === selection.license) ? selection.id : null;
+  const selectedPlayer = selection ? players.find((player) => player.id === selection.id && player.license === selection.license) ?? null : null;
+  const selectedId = selectedPlayer?.id ?? null;
   const followId = following ? selectedId : null;
+
+  const groups = useMemo(
+    () => groupPlayers(players.map((player) => ({ id: player.id, x: player.position.x, z: player.position.y })), layers.hotspot),
+    [players, layers.hotspot]
+  );
+  const groupedIds = useMemo(() => new Set(groups.flatMap((group) => group.ids)), [groups]);
+  const neighbours = useMemo(() => {
+    const own = groups.find((group) => selectedId !== null && group.ids.includes(selectedId));
+    if (!own) return [];
+    return own.ids.filter((id) => id !== selectedId).flatMap((id) => players.find((player) => player.id === id) ?? []);
+  }, [groups, players, selectedId]);
 
   useEffect(() => engineRef.current?.setPlayers(players.map(toView)), [players]);
   useEffect(() => engineRef.current?.setStyle(layers.style), [layers.style]);
@@ -92,6 +108,7 @@ export function LiveMap3D({ players }: { players: LivePlayerState[] }) {
   useEffect(() => engineRef.current?.setExaggeration(layers.relief), [layers.relief]);
   useEffect(() => engineRef.current?.setLabels(layers.labels), [layers.labels]);
   useEffect(() => engineRef.current?.setTrails(layers.trails), [layers.trails]);
+  useEffect(() => engineRef.current?.setGroupRadius(layers.hotspot), [layers.hotspot]);
   useEffect(() => engineRef.current?.setSelected(selectedId), [selectedId]);
   useEffect(() => engineRef.current?.follow(followId), [followId]);
 
@@ -120,12 +137,12 @@ export function LiveMap3D({ players }: { players: LivePlayerState[] }) {
   }
 
   return (
-    <div className="relative h-full w-full overflow-hidden rounded-2xl border bg-black">
+    <div className="@container relative h-full w-full overflow-hidden rounded-2xl border bg-black">
       <div ref={containerRef} className="absolute inset-0" />
 
       <div className="pointer-events-none absolute inset-0 z-10 flex flex-col justify-between gap-3 p-3">
         <div className="flex min-h-0 flex-1 items-start justify-between gap-3">
-          <div className="pointer-events-auto flex flex-col gap-2">
+          <div className={cn("pointer-events-auto flex-col gap-2", selectedPlayer ? "hidden @4xl:flex" : "flex")}>
             {showLayers ? (
               <LayerPanel state={layers} reliefSource={status.relief} onChange={(patch) => setLayers((current) => ({ ...current, ...patch }))} />
             ) : (
@@ -135,16 +152,27 @@ export function LiveMap3D({ players }: { players: LivePlayerState[] }) {
             )}
           </div>
           <div className="pointer-events-auto flex max-h-full min-h-0 flex-col items-end gap-2">
-            {showPlayers ? (
+            {selectedPlayer ? (
+              <PlayerDock
+                licenseId={licenseId}
+                player={selectedPlayer}
+                neighbours={neighbours}
+                hotspotRadius={layers.hotspot}
+                following={following}
+                onFollow={setFollowing}
+                onBack={() => choose(null)}
+                onSelectOther={choose}
+              />
+            ) : showPlayers ? (
               <PlayerPanel
                 players={visiblePlayers}
                 total={players.length}
+                hotspots={groups.length}
+                groupedIds={groupedIds}
                 search={search}
                 onSearch={setSearch}
                 selectedId={selectedId}
-                followId={followId}
                 onSelect={choose}
-                onFollow={(id) => setFollowing(id !== null)}
                 onClose={() => setShowPlayers(false)}
               />
             ) : (
@@ -169,12 +197,12 @@ export function LiveMap3D({ players }: { players: LivePlayerState[] }) {
             />
             <CoordinateReadout cursor={cursor} />
           </div>
-          <p className="pointer-events-none hidden text-[11px] text-white/40 md:block">Drag to pan · right-drag to rotate · scroll to zoom · double-click to fly there</p>
+          <p className="pointer-events-none hidden text-[11px] text-white/40 md:block">Drag to pan · right-drag to rotate · scroll to zoom · click a dot for the live view</p>
         </div>
       </div>
 
       {status.phase === "loading" && (
-        <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/55">
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/55">
           <div className={cn(GLASS, "flex items-center gap-3 px-4 py-3 text-sm")}>
             <Loader2 className="size-4 animate-spin text-primary" />
             Loading the terrain
@@ -183,7 +211,7 @@ export function LiveMap3D({ players }: { players: LivePlayerState[] }) {
         </div>
       )}
       {status.phase === "error" && (
-        <div className="absolute inset-0 flex items-center justify-center bg-black/80 p-6 text-center">
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 p-6 text-center">
           <div className="max-w-sm space-y-2">
             <TriangleAlert className="mx-auto size-8 text-primary" />
             <p className="font-medium">The map stopped</p>

@@ -598,9 +598,17 @@ Panel/
   `world.ts` (Szenenraum in Metern, x Ost, z Süd, y Höhe; Kachelmathematik; ein Test pinnt die
   Übereinstimmung mit `lib/map/coordinate-utils.ts`), `terrain-layer.ts` (Quadtree-LOD über die Kacheln
   der Stufen 0–5, Fallback auf die nächste fertige Elternkachel, Skirts gegen Risse, LRU-Cache von 420
-  Texturen), `shaders.ts`, `lighting.ts` (Tag, Goldene Stunde, Nacht), `player-layer.ts` (Pins, Trails,
-  Namensschilder über CSS2D, Glättung zwischen den 2-s-Updates), `engine.ts` (Kamera, Flüge, Picking),
-  UI in `components/map3d/`. three.js und die Engine laden nur auf dieser Seite (`next/dynamic`,
+  Texturen), `shaders.ts`, `lighting.ts` (Tag, Goldene Stunde, Nacht), `player-layer.ts` (Spieler als Punkte
+  konstanter Bildschirmgröße, Trails, Namensschilder über CSS2D, Glättung zwischen den 2-s-Updates;
+  Treffer-Erkennung im Bildschirmraum, nicht per Raycast), `groups.ts` (Hotspots), `engine.ts` (Kamera,
+  Flüge, Picking), UI in `components/map3d/`.
+  **Hotspots (2026-10-21):** Spieler, die höchstens `hotspot` Meter (Standard 70, Regler 0–300, 0 = aus, im
+  Layer-Panel) voneinander entfernt stehen, bilden verkettet eine Gruppe; ihre Punkte werden rot, dazu eine
+  rote Glut mit Zähler, und die Spielerliste markiert sie. Gerechnet wird in `groups.ts` (reine Funktion,
+  getestet), derselbe Aufruf speist die Karte und das Dock. **Klick auf einen Punkt** öffnet im Dock
+  (`player-dock.tsx`) denselben `StreamViewer` wie Multistream (Live-Bild, Ban/Kick/Nachricht, Stats) samt
+  Infos und den Mitspielern des Hotspots; der Stream startet erst nach 700 ms Ruhe der Auswahl, damit
+  schnelles Durchklicken nicht pro Punkt eine Aufnahme beim Spieler startet, und lässt sich im Dock abschalten. three.js und die Engine laden nur auf dieser Seite (`next/dynamic`,
   `ssr: false`). Die alte `components/gta-map.tsx` wird nicht mehr benutzt.
   **Das Relief ist geschätzt, nicht gemessen.** Es gibt im Repo keine Höhendaten. `heights.bin` unter
   `public/map-heights/` (Uint16 little endian, Zeile 0 = Norden, skaliert zwischen `minZ`/`maxZ` aus

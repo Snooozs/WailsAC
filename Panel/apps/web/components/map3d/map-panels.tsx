@@ -3,9 +3,8 @@
 import {
   Car,
   Compass,
+  Flame,
   Footprints,
-  Heart,
-  LocateFixed,
   Minus,
   Mountain,
   Plus,
@@ -19,12 +18,10 @@ import {
   Tag,
   Users,
   Waves,
-  Wifi,
   X,
   type LucideIcon,
 } from "lucide-react";
 
-import { Button } from "@/components/ui/button";
 import { formatGtaModelName, getGtaModel } from "@/lib/gta-model-lookup";
 import type { HeightSource } from "@/lib/map3d/heightfield";
 import { LIGHTING_LABEL, type LightingPreset } from "@/lib/map3d/lighting";
@@ -109,6 +106,8 @@ export type LayerState = {
   relief: number;
   labels: boolean;
   trails: boolean;
+  /** Metres within which players count as one hotspot; 0 turns it off. */
+  hotspot: number;
 };
 
 export function LayerPanel({
@@ -161,6 +160,24 @@ export function LayerPanel({
           />
         </div>
       )}
+      <div className="space-y-1.5">
+        <div className="flex items-center justify-between text-xs">
+          <span className="flex items-center gap-1.5 font-medium text-white/80">
+            <Flame className="size-3.5 text-[#ff5b4f]" /> Hotspots
+          </span>
+          <span className="font-mono text-white/70">{state.hotspot === 0 ? "off" : `${state.hotspot} m`}</span>
+        </div>
+        <input
+          type="range"
+          min={0}
+          max={300}
+          step={10}
+          value={state.hotspot}
+          aria-label="Hotspot radius"
+          onChange={(event) => onChange({ hotspot: Number(event.target.value) })}
+          className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/15 accent-[#ff2d2d]"
+        />
+      </div>
       <div className="flex gap-2">
         <Toggle checked={state.labels} onChange={(labels) => onChange({ labels })} icon={Tag} label="Names" />
         <Toggle checked={state.trails} onChange={(trails) => onChange({ trails })} icon={Route} label="Trails" />
@@ -242,7 +259,7 @@ export function CoordinateReadout({ cursor }: { cursor: { x: number; y: number; 
   );
 }
 
-function PlayerRow({ player, selected, onSelect }: { player: LivePlayerState; selected: boolean; onSelect: () => void }) {
+function PlayerRow({ player, selected, grouped, onSelect }: { player: LivePlayerState; selected: boolean; grouped: boolean; onSelect: () => void }) {
   const Icon = STATUS_ICON[player.status];
   const vehicle = formatGtaModelName(getGtaModel(player.vehicle?.model, "vehicles"));
   return (
@@ -256,13 +273,17 @@ function PlayerRow({ player, selected, onSelect }: { player: LivePlayerState; se
           selected ? "bg-primary/20 ring-1 ring-primary/50" : "hover:bg-white/8"
         )}
       >
-        <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-white/8" style={{ color: STATUS_COLOR[player.status] }}>
+        <span
+          className={cn("flex size-8 shrink-0 items-center justify-center rounded-full bg-white/8", grouped && "ring-2 ring-[#ff2d2d]/80")}
+          style={{ color: STATUS_COLOR[player.status] }}
+        >
           <Icon className="size-4" />
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium">{player.name}</span>
           <span className="block truncate text-[11px] text-white/55">
             {player.status === "IN_VEHICLE" && vehicle ? vehicle : STATUS_LABEL[player.status]}
+            {grouped && <span className="text-[#ff7a70]"> · with others</span>}
           </span>
         </span>
         <span className="font-mono text-[11px] text-white/45">{player.ping} ms</span>
@@ -271,39 +292,27 @@ function PlayerRow({ player, selected, onSelect }: { player: LivePlayerState; se
   );
 }
 
-function Stat({ icon: Icon, label, value }: { icon: LucideIcon; label: string; value: string }) {
-  return (
-    <div className="rounded-xl bg-white/6 px-2.5 py-2">
-      <p className="flex items-center gap-1 text-[10px] uppercase tracking-wide text-white/50">
-        <Icon className="size-3" /> {label}
-      </p>
-      <p className="mt-0.5 text-sm font-semibold tabular-nums">{value}</p>
-    </div>
-  );
-}
-
 export function PlayerPanel({
   players,
   total,
+  hotspots,
+  groupedIds,
   search,
   onSearch,
   selectedId,
-  followId,
   onSelect,
-  onFollow,
   onClose,
 }: {
   players: LivePlayerState[];
   total: number;
+  hotspots: number;
+  groupedIds: Set<number>;
   search: string;
   onSearch: (value: string) => void;
   selectedId: number | null;
-  followId: number | null;
   onSelect: (id: number | null) => void;
-  onFollow: (id: number | null) => void;
   onClose: () => void;
 }) {
-  const selected = players.find((player) => player.id === selectedId) ?? null;
   return (
     <div className={cn(GLASS, "flex max-h-full w-72 flex-col overflow-hidden")}>
       <div className="flex items-center gap-2 border-b border-white/10 px-3 py-2.5">
@@ -311,6 +320,11 @@ export function PlayerPanel({
         <p className="flex-1 text-sm font-semibold">
           Players <span className="font-normal text-white/50">{total}</span>
         </p>
+        {hotspots > 0 && (
+          <span className="flex items-center gap-1 rounded-full bg-[#ff2d2d]/20 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#ff7a70]">
+            <Flame className="size-3" /> {hotspots}
+          </span>
+        )}
         <button type="button" aria-label="Hide the player list" onClick={onClose} className="rounded-lg p-1 text-white/60 hover:bg-white/10 hover:text-white">
           <X className="size-4" />
         </button>
@@ -327,41 +341,12 @@ export function PlayerPanel({
       </div>
       <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5">
         {players.map((player) => (
-          <PlayerRow key={player.id} player={player} selected={player.id === selectedId} onSelect={() => onSelect(player.id === selectedId ? null : player.id)} />
+          <PlayerRow key={player.id} player={player} selected={player.id === selectedId} grouped={groupedIds.has(player.id)} onSelect={() => onSelect(player.id === selectedId ? null : player.id)} />
         ))}
         {players.length === 0 && (
           <li className="px-3 py-6 text-center text-xs text-white/50">{total === 0 ? "Nobody is online right now." : "No player matches."}</li>
         )}
       </ul>
-      {selected && (
-        <div className="space-y-2 border-t border-white/10 p-3">
-          <div className="flex items-center justify-between gap-2">
-            <p className="truncate text-sm font-semibold">{selected.name}</p>
-            <span className="shrink-0 rounded-full bg-white/10 px-2 py-0.5 text-[10px] uppercase tracking-wide" style={{ color: STATUS_COLOR[selected.status] }}>
-              {STATUS_LABEL[selected.status]}
-            </span>
-          </div>
-          <div className="grid grid-cols-3 gap-1.5">
-            <Stat icon={Heart} label="Health" value={`${Math.round(selected.health)}`} />
-            <Stat icon={Wifi} label="Ping" value={`${selected.ping} ms`} />
-            <Stat icon={Car} label="Speed" value={selected.speed === undefined ? "–" : `${(selected.speed * 3.6).toFixed(0)} km/h`} />
-          </div>
-          <p className="font-mono text-[11px] text-white/55">
-            {selected.position.x.toFixed(0)}, {selected.position.y.toFixed(0)}, {selected.position.z.toFixed(0)}
-          </p>
-          <Button
-            size="sm"
-            variant="outline"
-            className={cn(
-              "w-full rounded-xl border-white/15 text-white",
-              followId === selected.id ? "border-primary/60 bg-primary hover:bg-primary/90" : "bg-transparent hover:bg-white/10"
-            )}
-            onClick={() => onFollow(followId === selected.id ? null : selected.id)}
-          >
-            <LocateFixed className="size-4" /> {followId === selected.id ? "Following" : "Follow"}
-          </Button>
-        </div>
-      )}
     </div>
   );
 }
