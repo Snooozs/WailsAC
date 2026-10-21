@@ -4405,6 +4405,17 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    misst das echte `ingress.js` (Boot-Handshake, Join, C2S/S2C-Frames, Panel-Socket) und rechnet auf N
    Spieler hoch; immer unter Node 22 laufen lassen (FXServer-Version, das Skript warnt sonst).
 
+   **Der Resource-Katalog pro Join ist gecacht (2026-10-21, verlustfrei; nie auf einem FXServer gelaufen).**
+   `buildStartedResourceCatalog` lief bei jedem Join und jedem Lifecycle-Broadcast über alle Resources (zwei
+   Natives je Resource, im Bench ~11.700 virtualisierte Instruktionen und ~4.000 Natives pro Join).
+   Die Antwort wird jetzt wiederverwendet, solange `startedResourceGeneration` (hochgezählt von
+   `onResourceStart`/`onResourceStop`), `GetNumResources()` und ein Höchstalter von
+   `startedResourceCatalogMaxAgeMs` (15 s) unverändert sind; das Höchstalter fängt einen Start oder Stopp ab, zu dem
+   FXServer kein Event auslöst (der Client wertet den Katalog für `AntiResourceInjection`/`AntiResourceStop` aus, deshalb
+   bewusst kurz: ein Join-Schub nach einem Neustart rebuildet nur alle 15 s statt pro Spieler). Alle Aufrufer übergeben
+   die Liste nur an `TriggerClientEvent`, sie wird nirgends verändert.
+   Bench, 32 Joins: virtualisiert pro Join 30.966 → 19.384, Host 7.644 → 3.756. Test: `test-resource-catalog-cache.mjs`
+   (echte Lua-VM gegen den alten Scan, drei Mutationen geprüft).
    **Server-Start: der Luraph-Prolog von `shared.lua` ist der Kostenblock (gemessen 2026-10-05).**
    FXServer startet Resources nacheinander auf dem Main-Thread, und jede instrumentierte Resource
    kompiliert und initialisiert die komplette obfuskierte `shared.lua` (Client- und Server-Zweig in einer

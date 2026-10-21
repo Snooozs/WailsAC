@@ -175,6 +175,7 @@ local WailsSessionSecurityPrivate = {
     },
     blockedNetGameEventsApplied = {},
     startedResourceGeneration = 0,
+    startedResourceCatalogMaxAgeMs = 15000,
     blockedNetGameEventRestartAnnounced = {},
     detectionConfigHistoryMax = 32,
     protectionHardLockReason = nil,
@@ -1389,8 +1390,15 @@ function WailsSessionSecurityPrivate.pushInstalledWeaponUpdate(target, nativeNam
     return true
 end
 function WailsSessionSecurityPrivate.buildStartedResourceCatalog()
+    local P = WailsSessionSecurityPrivate
+    local total, cached = GetNumResources(), P.startedResourceCatalogCache
+    if cached ~= nil and cached.generation == P.startedResourceGeneration and cached.total == total
+        and P.timerElapsed(GetGameTimer(), cached.at) < P.startedResourceCatalogMaxAgeMs
+    then
+        return cached.resources
+    end
     local resources = {}
-    local count = math.min(GetNumResources(), 2048)
+    local count = math.min(total, 2048)
     for index = 0, count - 1 do
         local name = GetResourceByFindIndex(index)
         if type(name) == 'string' and #name >= 1 and #name <= 128 and not name:find('%c')
@@ -1400,6 +1408,9 @@ function WailsSessionSecurityPrivate.buildStartedResourceCatalog()
         end
     end
     table.sort(resources)
+    P.startedResourceCatalogCache = {
+        generation = P.startedResourceGeneration, total = total, at = GetGameTimer(), resources = resources,
+    }
     return resources
 end
 function WailsSessionSecurityPrivate.pushResourceCatalog(target, catalog)
