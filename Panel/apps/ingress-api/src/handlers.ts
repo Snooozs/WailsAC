@@ -103,6 +103,17 @@ export async function blacklistLicense(licenseId: string, reason: string): Promi
   });
 }
 
+// status columns only: health/securityCoverage are large JSON blobs no heartbeat consumer reads
+const HEARTBEAT_INFO_SELECT = {
+  licenseId: true,
+  isOnline: true,
+  playerCount: true,
+  maxSlots: true,
+  version: true,
+  lastActiveAt: true,
+  updatedAt: true,
+} as const;
+
 const heartbeatSchema = z.object({
   isOnline: z.boolean(),
   playerCount: z.number().int().min(0).max(4096),
@@ -118,6 +129,7 @@ export async function handleHeartbeat(license: License, payload: unknown): Promi
     where: { licenseId: license.id },
     create: { licenseId: license.id, ...parsed.data, lastActiveAt: new Date() },
     update: { ...parsed.data, lastActiveAt: new Date() },
+    select: HEARTBEAT_INFO_SELECT,
   });
 
   publishLicenseEvent(license.id, "server:heartbeat", { info });
@@ -547,6 +559,30 @@ export async function closeOpenPlayerSessions(
 
 const LIVE_PLAYERS_TTL_SECONDS = 10; // ~5x the FiveM broadcast interval — safety net for a dead connection
 
+// Keyed by the exact JSON we wrote, so a hit is only ever the validated result of that very string.
+const LIVE_SNAPSHOT_CACHE_TTL_MS = 60_000;
+const liveSnapshotCache = new Map<string, { raw: string; players: z.infer<typeof livePlayerSchema>[]; at: number }>();
+let liveSnapshotCachePrunedAt = 0;
+
+function rememberLiveSnapshot(
+  licenseId: string,
+  raw: string,
+  players: z.infer<typeof livePlayerSchema>[],
+  now: number,
+): void {
+  liveSnapshotCache.set(licenseId, { raw, players, at: now });
+  if (now - liveSnapshotCachePrunedAt < LIVE_SNAPSHOT_CACHE_TTL_MS / 2) return;
+  liveSnapshotCachePrunedAt = now;
+  for (const [id, entry] of liveSnapshotCache) {
+    if (now - entry.at > LIVE_SNAPSHOT_CACHE_TTL_MS) liveSnapshotCache.delete(id);
+  }
+}
+
+export function resetLiveSnapshotCache(): void {
+  liveSnapshotCache.clear();
+  liveSnapshotCachePrunedAt = 0;
+}
+
 /**
  * Ephemeral "who's online right now" snapshot — unlike handlePlayers (historical roster,
  * Postgres), this is latest-state-only and lives in Redis with a short TTL so a crashed/dropped
@@ -560,7 +596,11 @@ export async function handlePlayerState(license: License, payload: unknown): Pro
 
   let previousPlayers: z.infer<typeof livePlayerSchema>[] = [];
   const previousJson = await redis.get(livePlayersKey(license.id));
-  if (previousJson) {
+  const now = Date.now();
+  const cached = liveSnapshotCache.get(license.id);
+  if (previousJson && cached && cached.raw === previousJson) {
+    previousPlayers = cached.players;
+  } else if (previousJson) {
     try {
       const previous = playerStateBatchSchema.safeParse({ players: JSON.parse(previousJson) });
       if (previous.success) previousPlayers = previous.data.players;
@@ -570,7 +610,9 @@ export async function handlePlayerState(license: License, payload: unknown): Pro
     }
   }
 
-  await redis.set(livePlayersKey(license.id), JSON.stringify(parsed.data.players), "EX", LIVE_PLAYERS_TTL_SECONDS);
+  const snapshotJson = JSON.stringify(parsed.data.players);
+  await redis.set(livePlayersKey(license.id), snapshotJson, "EX", LIVE_PLAYERS_TTL_SECONDS);
+  rememberLiveSnapshot(license.id, snapshotJson, parsed.data.players, now);
   publishLicenseEvent(license.id, "players:live", { players: parsed.data.players });
 
   const previousByLicense = new Map(previousPlayers.map((player) => [player.license, player]));

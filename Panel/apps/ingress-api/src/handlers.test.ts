@@ -118,6 +118,7 @@ import {
   setGameplayProofEnabled,
   MAX_PLAYER_IDENTIFIERS,
   resetIntegrityReferenceCache,
+  resetLiveSnapshotCache,
 } from "./handlers.js";
 import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
 import { toRuntimeLicenseSettings } from "@wails/types";
@@ -154,6 +155,7 @@ const banRecord = {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  resetLiveSnapshotCache();
   setGameplayProofEnabled("lic-1", true);
 
   execFileMock.mockImplementation((...args: unknown[]) => {
@@ -603,6 +605,32 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
     }));
   });
 
+  it("handleHeartbeat reads and publishes only the status columns, never the JSON blobs", async () => {
+    const result = await handleHeartbeat(fakeLicense, {
+      isOnline: true,
+      playerCount: 3,
+      maxSlots: 32,
+      version: "1.0.0",
+    });
+
+    expect(result).toEqual({ ok: true });
+    const call = dbMock.serverInfo.upsert.mock.calls[0]?.[0] as { select: Record<string, boolean> };
+    expect(call.select).toEqual({
+      licenseId: true,
+      isOnline: true,
+      playerCount: true,
+      maxSlots: true,
+      version: true,
+      lastActiveAt: true,
+      updatedAt: true,
+    });
+    expect(call.select).not.toHaveProperty("health");
+    expect(call.select).not.toHaveProperty("securityCoverage");
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "server:heartbeat", {
+      info: expect.objectContaining({ isOnline: true, playerCount: 1, maxSlots: 32, version: "1.0.0" }),
+    });
+  });
+
   it("handleHeartbeat rejects a non-boolean isOnline", async () => {
     const result = await handleHeartbeat(fakeLicense, {
       isOnline: "yes",
@@ -968,6 +996,48 @@ describe("handlePlayerState — optional live-state fields (fps/speed/weapon/amm
       where: { id: "player-1" },
       data: { playTimeSeconds: { increment: expect.any(Number) } },
     });
+  });
+
+  it("reuses the validated snapshot it wrote last tick instead of parsing it again", async () => {
+    await handlePlayerState(fakeLicense, { players: [validPlayer] });
+    const written = redisMock.set.mock.calls[0]?.[1] as string;
+    vi.clearAllMocks();
+    redisMock.set.mockResolvedValue("OK");
+    redisMock.get.mockResolvedValueOnce(written);
+    const parse = vi.spyOn(JSON, "parse");
+
+    const result = await handlePlayerState(fakeLicense, { players: [] });
+    const parsedSnapshot = parse.mock.calls.some(([text]) => text === written);
+    parse.mockRestore();
+
+    expect(result).toEqual({ ok: true });
+    expect(parsedSnapshot).toBe(false);
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:left", { player: validPlayer });
+  });
+
+  it("falls back to full validation when Redis holds a snapshot this process did not write", async () => {
+    await handlePlayerState(fakeLicense, { players: [validPlayer] });
+    const other = { ...validPlayer, license: "license:other", id: 2 };
+    vi.clearAllMocks();
+    redisMock.set.mockResolvedValue("OK");
+    redisMock.get.mockResolvedValueOnce(JSON.stringify([other]));
+
+    const result = await handlePlayerState(fakeLicense, { players: [validPlayer] });
+
+    expect(result).toEqual({ ok: true });
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:left", { player: other });
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:joined", { player: validPlayer });
+  });
+
+  it("does not trust the cache once the Redis key has expired", async () => {
+    await handlePlayerState(fakeLicense, { players: [validPlayer] });
+    vi.clearAllMocks();
+    redisMock.set.mockResolvedValue("OK");
+    redisMock.get.mockResolvedValueOnce(null);
+
+    await handlePlayerState(fakeLicense, { players: [validPlayer] });
+
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:joined", { player: validPlayer });
   });
 
   it("rejects the whole batch when a trusted-state field has the wrong type (speed as string)", async () => {
