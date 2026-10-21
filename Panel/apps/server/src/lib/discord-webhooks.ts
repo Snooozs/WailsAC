@@ -772,7 +772,18 @@ async function dispatchPlayerConnection(
   const playerLicense = typeof value.license === "string" ? value.license : null;
   if (!playerLicense) return;
 
-  const contextPromise = licenseContext(licenseId);
+  const context = await licenseContext(licenseId);
+  if (!context) return;
+  // The message below is built from a player row with every identifier, and a joining player's row
+  // can take up to three seconds to appear. Nothing is sent without a destination, so a server with
+  // neither the global players channel nor a connections webhook of its own skips the lookups.
+  const globalSink = Boolean(process.env[GLOBAL_WEBHOOK_ENV.players]);
+  const licenseSink = context.settings.EnableDiscordLogs === true
+    && context.settings.LogConnectionsToDiscord === true
+    && typeof context.settings.ConnectionsWebhook === "string"
+    && context.settings.ConnectionsWebhook !== "";
+  if (!globalSink && !licenseSink) return;
+
   const findPlayer = () => db.player.findUnique({
       where: { licenseId_playerLicense: { licenseId, playerLicense } },
       include: { identifiers: true },
@@ -786,8 +797,6 @@ async function dispatchPlayerConnection(
     await delay(750);
     player = await findPlayer();
   }
-  const context = await contextPromise;
-  if (!context) return;
 
   const details = [
     `ID **${md(value.id)}**`,

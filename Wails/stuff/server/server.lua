@@ -12600,6 +12600,11 @@ WailsSessionSecurityPrivate.runtimeParityFields = {
     'health', 'weapon', 'model', 'position', 'camRot',
     'cutscene', 'playerSwitch', 'spectator', 'dead', 'inVehicle', 'swimming', 'attached',
 }
+WailsSessionSecurityPrivate.runtimeParityKinds = {}
+for _, field in ipairs(WailsSessionSecurityPrivate.runtimeParityFields) do
+    WailsSessionSecurityPrivate.runtimeParityKinds[field] = 'parity-' .. field
+end
+WailsSessionSecurityPrivate.runtimeParityStructured = { position = true, camRot = true }
 
 function WailsSessionSecurityPrivate.runtimeParityLane(src)
     local P = WailsSessionSecurityPrivate
@@ -12768,23 +12773,38 @@ function WailsSessionSecurityPrivate.judgeRuntimeParity(src, now, ban)
         and P.timerElapsed(now, js.at) <= limits.freshMs
         and P.timerElapsed(lua.at, luaPrevious.at) <= limits.pairGapMs
         and P.timerElapsed(js.at, jsPrevious.at) <= limits.pairGapMs
+    local armed = lane.armed
+    if armed == nil then
+        armed = {}
+        lane.armed = armed
+    end
+    local kinds, structured = P.runtimeParityKinds, P.runtimeParityStructured
     for _, field in ipairs(P.runtimeParityFields) do
         local different = false
         if comparable then
             local a, b, c, d = luaPrevious[field], lua[field], jsPrevious[field], js[field]
-            different = a ~= nil and b ~= nil and c ~= nil and d ~= nil
-                and not (field == 'camRot' and (a.scriptCam or b.scriptCam or c.scriptCam or d.scriptCam))
-                and P.runtimeParityAgrees(field, a, b, true)
-                and P.runtimeParityAgrees(field, c, d, true)
-                and not P.runtimeParityAgrees(field, b, d, false)
+            if a ~= nil and b ~= nil and c ~= nil and d ~= nil then
+                if structured[field] then
+                    different = not (field == 'camRot' and (a.scriptCam or b.scriptCam or c.scriptCam or d.scriptCam))
+                        and P.runtimeParityAgrees(field, a, b, true)
+                        and P.runtimeParityAgrees(field, c, d, true)
+                        and not P.runtimeParityAgrees(field, b, d, false)
+                else
+                    different = a == b and c == d and b ~= d
+                end
+            end
         end
-        if P.observeTelemetryDivergence(src, 'parity-' .. field, different, now, limits.spanMs) then
-            ban(src, 'AntiNativeSpoof', ('Lua runtime reported %s=%s while the independent runtime read %s'):format(
-                field,
-                P.describeRuntimeParityValue(field, lua[field]),
-                P.describeRuntimeParityValue(field, js[field])
-            ))
-            return
+        if different or armed[field] then
+            local confirmed = P.observeTelemetryDivergence(src, kinds[field], different, now, limits.spanMs)
+            armed[field] = different and not confirmed
+            if confirmed then
+                ban(src, 'AntiNativeSpoof', ('Lua runtime reported %s=%s while the independent runtime read %s'):format(
+                    field,
+                    P.describeRuntimeParityValue(field, lua[field]),
+                    P.describeRuntimeParityValue(field, js[field])
+                ))
+                return
+            end
         end
     end
 end
@@ -16407,9 +16427,19 @@ end)
     end
 
     local function activeFor(src, detectionType, nowHint) LPH_ATTRIBUTES(PRESET(FAST))
-        return WailsSessionSecurityPrivate.authConfigurationReady
-            and detectionConfig[detectionType] == true
-            and not bypassed(src, detectionType, nowHint)
+        local P = WailsSessionSecurityPrivate
+        local ready = P.authConfigurationReady
+        if not ready then return ready end
+        if detectionConfig[detectionType] ~= true then return false end
+        local cached = bypassScopeCache[src]
+        if cached ~= nil and nowHint ~= nil and cached.freshAt == nowHint
+            and cached.revision == P.gameplayBypassPolicyGeneration
+            and cached.connectionEpoch == (P.connectionEpochs[src] or 0)
+        then
+            local answer = cached.scopes[detectionType]
+            if answer ~= nil then return not answer end
+        end
+        return not bypassed(src, detectionType, nowHint)
     end
 
     local function policyNumber(name)
@@ -20321,6 +20351,7 @@ end)
             lane.telekinesisDragMaxSpeed, lane.telekinesisDragRate, lane.telekinesisDragSamples, lane.telekinesisDragHoldMs
         local anchorMs, driveSpeed = lane.telekinesisAnchorMs, lane.telekinesisDriveSpeed
         local fastParkedOk = launchDelta > 0 and dragRate > 0
+        local parkedRefreshOk = fastParkedOk and launchSpeed > 0.5 and ramSpeed > 0.5
         for _, vehicle in ipairs(vehicles) do
             local last = lastSamples[vehicle]
             local coordsOk, coords = pcall(GetEntityCoords, vehicle)
@@ -20364,6 +20395,25 @@ end)
                     speedOk, speed = pcall(GetEntitySpeed, vehicle)
                 end
                 if coordsOk and coords and speedOk and type(speed) == 'number' and speed == speed then
+                    if moved == 0 and parkedRefreshOk and speed < 0.5 and last.anchor ~= nil
+                        and last.dragStreak == 0 and last.kind == nil and last.rammer == nil
+                        and struckSamples[vehicle] == nil
+                    then
+                        local gap = now - last.at
+                        if gap > 0 and gap <= maxGapMs then
+                            local stillSince = last.stillSince or last.at
+                            if not (now - stillSince >= anchorMs and #(coords - last.anchor.pos) > 0.5) then
+                                last.prev = last.pos
+                                last.pos = coords
+                                last.speed = speed
+                                last.speedAge = speedAge
+                                last.at = now
+                                last.stillSince = stillSince
+                                seen[vehicle] = last
+                                break
+                            end
+                        end
+                    end
                     local sample = {
                         handle = vehicle, pos = coords, speed = speed, speedAge = speedAge, at = now, dragStreak = 0,
                         anchor = last and last.anchor or nil,

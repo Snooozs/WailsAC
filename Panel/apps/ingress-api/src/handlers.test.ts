@@ -405,8 +405,19 @@ describe("schema validation rejects malformed payloads before any DB/Redis call"
       },
       select: { type: true, value: true },
     });
+    // Only identifiers that are not coming back lose the current flag; the returning ones keep it
+    // and are bumped by the second update, so none of them is flipped off and on again.
     expect(dbMock.playerIdentifier.updateMany).toHaveBeenNthCalledWith(1, {
-      where: { playerId: "player-1", isCurrent: true },
+      where: {
+        playerId: "player-1",
+        isCurrent: true,
+        NOT: {
+          OR: [
+            { type: "STEAM", value: "steam:123" },
+            { type: "IP", value: "ip:203.0.113.42" },
+          ],
+        },
+      },
       data: { isCurrent: false },
     });
     expect(dbMock.playerIdentifier.updateMany).toHaveBeenNthCalledWith(2, {

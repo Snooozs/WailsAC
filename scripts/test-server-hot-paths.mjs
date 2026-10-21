@@ -775,6 +775,156 @@ return tostring(calls)
   console.log(`bypassed(): shipped == reference over ${calls} calls (answers, helper calls, cache state)`);
 }
 
+// ---- 2b. activeFor() answers a fresh cache hit itself -------------------------------------------
+// activeFor asked bypassed() every time, a second PRESET(FAST) call per scope and player on every
+// 250ms tick. A hit on an entry that is current for this very `now` now returns from activeFor with
+// the same stored answer. Everything else still goes through bypassed(), so the cache is only ever
+// written there. Compared with the frozen pair (old activeFor over the frozen bypassed()), strictly:
+// nil and false are different answers, and the cache must be the same afterwards.
+const REFERENCE_ACTIVE_FOR = String.raw`    local function activeFor(src, detectionType, nowHint)
+        return WailsSessionSecurityPrivate.authConfigurationReady
+            and detectionConfig[detectionType] == true
+            and not bypassed(src, detectionType, nowHint)
+    end
+`;
+const shippedActiveFor = between("    local function activeFor(src, detectionType, nowHint)", "    local function policyNumber(name)");
+{
+  const harness = (shippedActiveSource) => `${RNG}
+local log
+clock, players, truth = 4294960000.0, {}, {}
+detectionConfig = {}
+function GetGameTimer() return clock end
+function GetPlayerName(src) return players[src] and 'p' or nil end
+sharedP = { timerModulus = 4294967296, timerHalfRange = 2147483648, gameplayBypassPolicyGeneration = 1, connectionEpochs = {} }
+do
+    local WailsSessionSecurityPrivate = sharedP
+    ${timerHelpers}
+end
+local function instance(bypassedSource, activeSource)
+    return (function()
+        local bypassScopeCache = {}
+        local BYPASS_SCOPE_CACHE_TTL_MS = ${bypassTtlMs}
+        local WailsSessionSecurityPrivate = setmetatable({
+            hasGameplayBypass = function(src, detectionType)
+                log[#log + 1] = tostring(src) .. ':' .. tostring(detectionType)
+                return truth[tostring(src) .. ':' .. tostring(detectionType)] == true
+            end,
+        }, { __index = sharedP })
+        local detectionConfig = detectionConfig
+        ${validPlayer}
+        local load = load
+        local chunk = bypassedSource .. '\\n' .. activeSource .. '\\nreturn bypassed, activeFor'
+        local bypassed, activeFor = load(
+            'local bypassScopeCache, BYPASS_SCOPE_CACHE_TTL_MS, WailsSessionSecurityPrivate, detectionConfig, validPlayer, GetPlayerName, GetGameTimer, LPH_ATTRIBUTES, PRESET, FAST = ...\\n' .. chunk
+        )(bypassScopeCache, BYPASS_SCOPE_CACHE_TTL_MS, WailsSessionSecurityPrivate, detectionConfig, validPlayer, GetPlayerName, GetGameTimer, LPH_ATTRIBUTES, PRESET, FAST)
+        local function dump()
+            local keys = {}
+            for src in pairs(bypassScopeCache) do keys[#keys + 1] = src end
+            table.sort(keys)
+            local out = {}
+            for _, src in ipairs(keys) do
+                local entry = bypassScopeCache[src]
+                local scopes = {}
+                for scope, value in pairs(entry.scopes) do scopes[#scopes + 1] = scope .. '=' .. tostring(value) end
+                table.sort(scopes)
+                out[#out + 1] = ('%s{%s,%s,%s,%s}'):format(tostring(src), tostring(entry.revision),
+                    tostring(entry.connectionEpoch), tostring(entry.checkedAt), table.concat(scopes, ';'))
+            end
+            return table.concat(out, ' ')
+        end
+        return function(newLog, ...) log = newLog return activeFor(...) end, dump
+    end)()
+end
+local reference, referenceDump = instance(${luaLong(REFERENCE_BYPASSED)}, ${luaLong(REFERENCE_ACTIVE_FOR)})
+local shipped, shippedDump = instance(${luaLong(shippedBypassed)}, ${luaLong(shippedActiveSource)})
+
+local scopes = { 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason', '', false }
+local calls, hits = 0, 0
+local lastCall = nil
+for src = 1, 5 do players[src] = true sharedP.connectionEpochs[src] = src end
+sharedP.authConfigurationReady = true
+for _, name in ipairs({ 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason' }) do detectionConfig[name] = true end
+local function compare(step, src, scope, hint)
+    local logA, logB = {}, {}
+    local a = shipped(logA, src, scope, hint)
+    local b = reference(logB, src, scope, hint)
+    calls = calls + 1
+    if #logA == 0 and a ~= nil then hits = hits + 1 end
+    if a ~= b then error(('activeFor differs at step %d: %s vs %s'):format(step, tostring(a), tostring(b))) end
+    if table.concat(logA, ',') ~= table.concat(logB, ',') then
+        error(('hasGameplayBypass calls differ at step %d: %s / %s'):format(step, table.concat(logA, ','), table.concat(logB, ',')))
+    end
+    local stateA, stateB = shippedDump(), referenceDump()
+    if stateA ~= stateB then error(('cache differs at step %d:\\n%s\\n%s'):format(step, stateA, stateB)) end
+end
+for step = 1, 20000 do
+    local r = rand(100)
+    if r <= 45 then
+        -- same tick: nothing moves, the answers come from the cache
+    elseif r <= 75 then clock = clock + 250
+    elseif r <= 85 then clock = clock + pick({ 1, 999, 1000, 1001, 750, 4999, 5000, 5001 })
+    elseif r <= 90 then clock = clock + pick({ 5000, 100000, -40, -2000 })
+    elseif r <= 92 then
+        -- fill an entry for this very tick, change what it was built under, then ask again
+        local src, scope = rand(5), pick({ 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason' })
+        compare(step, src, scope, clock)
+        if r == 91 then
+            sharedP.gameplayBypassPolicyGeneration = sharedP.gameplayBypassPolicyGeneration + 1
+        else
+            sharedP.connectionEpochs[src] = (sharedP.connectionEpochs[src] or 0) + 10
+        end
+        compare(step, src, scope, clock)
+    elseif r <= 94 then
+        local src = rand(6)
+        players[src] = not players[src] or nil
+        if players[src] then sharedP.connectionEpochs[src] = (sharedP.connectionEpochs[src] or 0) + 10 end
+    elseif r <= 96 then
+        local ready = pick({ true, true, true, false, 'unset' })
+        if ready == 'unset' then ready = nil end
+        sharedP.authConfigurationReady = ready
+    elseif r <= 98 then
+        local value = pick({ true, true, false, 'unset', 1 })
+        if value == 'unset' then value = nil end
+        detectionConfig[pick({ 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason', '' })] = value
+    else
+        truth[rand(6) .. ':' .. pick({ 'NoClip', 'AimBot', 'Teleport', 'SpeedHack', 'AntiKill', 'SuspiciousDropReason' })] = chance(0.5)
+    end
+    if clock >= 4294967296 then clock = clock - 4294967296 end
+    if clock < 0 then clock = clock + 4294967296 end
+    local src = pick({ 1, 2, 3, 4, 5, 6, 1, 2, 3, '3', 0, -1, 'x', 2.0 })
+    local scope = pick(scopes)
+    if scope == false then scope = nil end
+    local hint = pick({ clock, clock, clock, clock, nil, 'bad', clock - 1 })
+    if lastCall and chance(0.4) then
+        -- ask the same question again right after whatever just changed (the same tick)
+        src, scope, hint = lastCall.src, lastCall.scope, lastCall.hint
+        if type(hint) == 'number' and chance(0.7) then hint = clock end
+    end
+    lastCall = { src = src, scope = scope, hint = hint }
+    compare(step, src, scope, hint)
+end
+return calls .. ':' .. hits
+`;
+  const result = run("activeFor differential", harness(shippedActiveFor));
+  const [activeCalls, activeHits] = result.split(":").map(Number);
+  assert.ok(activeHits > 2000, `the vectors must reach the cache-hit path (${activeHits})`);
+  const activeMutations = [
+    ["hit ignores the hint", (s) => s.replace("nowHint ~= nil and cached.freshAt == nowHint", "cached.freshAt == nowHint")],
+    ["hit ignores the revision", (s) => s.replace("and cached.revision == P.gameplayBypassPolicyGeneration", "")],
+    ["hit ignores the connection epoch", (s) => s.replace("and cached.connectionEpoch == (P.connectionEpochs[src] or 0)", "")],
+    ["hit returns the raw answer", (s) => s.replace("return not answer end", "return answer end")],
+    ["hit ignores the switch", (s) => s.replace("if detectionConfig[detectionType] ~= true then return false end", "")],
+    ["hit forgets the readiness", (s) => s.replace("if not ready then return ready end", "")],
+    ["readiness folded to false", (s) => s.replace("if not ready then return ready end", "if not ready then return false end")],
+  ];
+  for (const [name, mutate] of activeMutations) {
+    const mutated = mutate(shippedActiveFor);
+    assert.notEqual(mutated, shippedActiveFor, `mutation anchor missing: ${name}`);
+    assert.throws(() => run(`activeFor mutation ${name}`, harness(mutated)), /differ/, `mutation not caught: ${name}`);
+  }
+  console.log(`activeFor(): shipped == reference over ${activeCalls} calls (${activeHits} answered without bypassed()), ${activeMutations.length} mutations caught`);
+}
+
 // ---- 3. vehicle telekinesis scan ----------------------------------------------------------------
 {
   const instance = (scanSource) => `(function()
@@ -854,7 +1004,7 @@ ${scanSource}
         return dump()
     end, serverLaneState
 end)()`;
-  const program = `${RNG}
+  const telekinesisPrefix = (shippedSource) => `${RNG}
 clock, sharedEnabled, bypass, grants, windows = 1000000.0, { AntiVehicleTelekinesis = true }, {}, {}, {}
 world = { V = {} }
 local V = world.V
@@ -868,6 +1018,7 @@ local function newVehicle(handle)
     vehicles[handle] = {
         pos = vec(rand(60) * 1.0, rand(60) * 1.0, 30.0), speed = 0.0, owner = rand(6) - 1, attached = 0,
         vtype = chance(0.05) and 'train' or 'automobile', driver = 0, mode = 'parked',
+        sticky = chance(0.6),
     }
 end
 for handle = 1, 40 do newVehicle(handle * 4) end
@@ -895,22 +1046,41 @@ function world.GetVehicleType(v) return vehicles[v] and vehicles[v].vtype or 'au
 function world.GetPedInVehicleSeat(v, seat) return seat == -1 and vehicles[v] and vehicles[v].driver or 0 end
 function world.GetPlayerPed(src) return src > 0 and src < 6 and src * 100 or 0 end
 
-local shipped, shippedLane = ${instance(shippedScan)}
+local shipped, shippedLane = ${instance(shippedSource)}
 local reference, referenceLane = ${instance(REFERENCE_TELEKINESIS_SCAN)}
-
+`;
+  const telekinesisProgram = (shippedSource) => telekinesisPrefix(shippedSource) + `
 local launches, drags = 0, 0
 for scan = 1, 2500 do
-    clock = clock + pick({ 150, 150, 150, 150, 16, 140, 160, 300, 1200, 0 })
+    clock = clock + pick({ 150, 150, 150, 150, 16, 140, 160, 300, 1200, 0, 5, 2 })
     for handle, e in pairs(vehicles) do
         e.coordsFail, e.nanSpeed = chance(0.01), chance(0.01)
         local r = rand(1000)
+        -- Most parked cars stay parked for a long time: only a car that has been still for the anchor
+        -- time takes the in-place paths, and the random walk below almost never leaves one alone that long.
+        if e.sticky and (e.mode == 'parked' or e.mode == 'creep') and rand(100) <= 96 then r = 999 end
         if r <= 15 then e.mode = 'drive'
         elseif r <= 30 then e.mode = 'drag'
         elseif r <= 35 then e.mode = 'launch'
         elseif r <= 55 then e.mode = 'parked'
         elseif r <= 75 then e.mode = 'jitter'
-        elseif r <= 100 then e.mode = 'pinned' end
-        if e.mode == 'parked' then
+        elseif r <= 100 then e.mode = 'pinned'
+        elseif r <= 125 then e.mode = 'creep'
+        elseif r <= 135 then e.mode = 'bump' end
+        if e.mode == 'bump' then
+            -- Thrown for one scan, then lying still where it landed: the next scan finds the same
+            -- position and a speed under the still limit, but the sample behind it carries a verdict.
+            e.speed = 40.0
+            e.pos = vec(e.pos.x, e.pos.y, e.pos.z + 6.0)
+            e.owner = 0   -- nobody to strike: the sample keeps its verdict kind and no strike blocks the refresh
+            e.mode = 'parked'
+        elseif e.mode == 'creep' then
+            -- Parked, but the position moves by less than the reuse (0.05) and still (0.2) limits, at the
+            -- scan gaps (16 ms .. 1200 ms) where such a step is, or is not, a drag rate.
+            e.speed = chance(0.9) and 0.0 or 0.3
+            if chance(0.5) then e.pos = vec(e.pos.x + pick({ 0.01, 0.03, 0.049, 0.05, 0.06, 0.1, 0.19, 0.21 }), e.pos.y, e.pos.z) end
+            if chance(0.15) then e.mode = 'parked' end
+        elseif e.mode == 'parked' then
             e.speed = chance(0.9) and 0.0 or 0.3
         elseif e.mode == 'pinned' then
             -- Not moving but reporting speed (against a wall): around the drive (3) and ram (10) limits.
@@ -961,8 +1131,93 @@ end
 assert(launches > 0 and drags > 0, 'the vectors must reach both verdicts: ' .. launches .. '/' .. drags)
 return launches .. ':' .. drags
 `;
-  const result = run("telekinesis scan differential", program);
+  // The random walk above reaches the refresh rarely and never in the corners, so one car is also
+  // walked through them by hand, scan by scan, next to the reference.
+  const telekinesisScenario = (shippedSource) => telekinesisPrefix(shippedSource) + `
+for handle in pairs(vehicles) do vehicles[handle] = nil end
+local function step(label, dt)
+    clock = clock + dt
+    local a, b = shipped(clock), reference(clock)
+    if a ~= b then error(('telekinesis scenario differs at %s:\\n--- shipped\\n%s\\n--- reference\\n%s'):format(label, a, b)) end
+end
+vehicles[4] = { pos = vec(10.0, 10.0, 30.0), speed = 0.0, owner = 0, attached = 0, vtype = 'automobile', driver = 0, mode = 'parked' }
+local e = vehicles[4]
+-- Parked long enough to hold an anchor, then through several speed re-reads (a creeping engine reads 0.3).
+for i = 1, 40 do
+    e.speed = (i % 5 == 0) and 0.3 or 0.0
+    step('park ' .. i, 150)
+end
+e.speed = 0.0
+-- Thrown for one scan (verdict launch, nobody to strike), then lying still where it landed.
+e.speed = 40.0; e.pos = vec(10.0, 10.0, 36.0)
+step('bump', 150)
+e.speed = 0.0
+for i = 1, 12 do step('after bump ' .. i, 150) end
+for i = 1, 30 do step('settle ' .. i, 150) end
+-- Sub-0.05 steps at gaps where that is, and is not, a drag rate.
+for _, gap in ipairs({ 5, 150, 2, 16, 150, 5 }) do
+    e.pos = vec(e.pos.x + 0.049, e.pos.y, e.pos.z)
+    step('creep ' .. gap, gap)
+    for i = 1, 6 do step('hold ' .. gap .. ' ' .. i, 150) end
+end
+-- Lifted by a metre and left there: the spot is re-anchored once it has been still long enough, at
+-- whichever scan (fast, or speed read) that falls on.
+for wait = 17, 26 do
+    e.pos = vec(e.pos.x, e.pos.y, e.pos.z + 1.0)
+    step('lift ' .. wait, 150)
+    for i = 1, wait do step('lifted ' .. wait .. ' ' .. i, 150) end
+end
+-- A gap over the limit, and a gap of zero.
+for i = 1, 6 do step('before long gap ' .. i, 150) end
+step('long gap', 1200)
+step('zero gap', 0)
+for i = 1, 8 do step('after gap ' .. i, 150) end
+-- Thrown with a player to strike: the open strike keeps the car out of the refresh.
+e.owner = 2
+e.speed = 40.0; e.pos = vec(e.pos.x, e.pos.y, e.pos.z + 6.0)
+step('strike', 150)
+e.speed = 0.0
+for i = 1, 14 do step('struck ' .. i, 150) end
+return 'ok'
+`;
+  assert.equal(run("telekinesis scenario", telekinesisScenario(shippedScan)), "ok");
+  const result = run("telekinesis scan differential", telekinesisProgram(shippedScan));
   console.log(`telekinesis scan: shipped == reference over 2500 scans (state, native calls, verdicts; ${result.split(":")[0]} launch / ${result.split(":")[1]} drag log lines)`);
+  // A parked car that stays parked is refreshed in place on the scan that reads its speed. Every
+  // condition and every field of that shortcut has to matter to the comparison above, or the
+  // comparison does not cover it. Two checks are deliberately not on this list because no input can
+  // reach them: a sample with a verdict kind (launch) is always followed by a scan that reuses its
+  // speed, and only samples that were fast carry `rammer`, which clears the anchor the refresh needs.
+  // They stay in the shortcut so that it does not depend on that argument.
+  const parkedMutations = [
+    ["refresh keeps the old speed", (s) => s.replace("                                last.speed = speed\n", "")],
+    ["refresh keeps the old speed age", (s) => s.replace("last.speedAge = speedAge\n                                last.at = now", "last.at = now")],
+    ["refresh keeps the old time", (s) => s.replace("                                last.at = now\n                                last.stillSince = stillSince", "                                last.stillSince = stillSince")],
+    ["refresh forgets the previous position", (s) => s.replace("                                last.prev = last.pos\n                                last.pos = coords\n                                last.speed", "                                last.pos = coords\n                                last.speed")],
+    ["refresh forgets the still timer", (s) => s.replace("                                last.stillSince = stillSince\n                                seen[vehicle] = last", "                                seen[vehicle] = last")],
+    ["refresh ignores a moving car", (s) => s.replace("if moved == 0 and parkedRefreshOk and speed < 0.5", "if moved ~= nil and moved < 0.05 and parkedRefreshOk and speed < 0.5")],
+    ["refresh ignores the speed", (s) => s.replace("and parkedRefreshOk and speed < 0.5 and last.anchor", "and parkedRefreshOk and last.anchor")],
+    ["refresh ignores a missing anchor", (s) => s.replace("parkedRefreshOk and speed < 0.5 and last.anchor ~= nil\n", "parkedRefreshOk and speed < 0.5\n")],
+    ["refresh ignores a drag streak", (s) => s.replace("                        and last.dragStreak == 0 and last.kind == nil and last.rammer == nil\n", "                        and last.kind == nil and last.rammer == nil\n")],
+    ["refresh ignores an open strike", (s) => s.replace("last.rammer == nil\n                        and struckSamples[vehicle] == nil\n                    then\n                        local gap", "last.rammer == nil\n                    then\n                        local gap")],
+    ["refresh ignores the gap limit", (s) => s.replace("if gap > 0 and gap <= maxGapMs then", "if gap > 0 then")],
+    ["refresh ignores a stale gap", (s) => s.replace("if gap > 0 and gap <= maxGapMs then", "if gap <= maxGapMs then")],
+    ["refresh skips the re-anchor", (s) => s.replace("if not (now - stillSince >= anchorMs and #(coords - last.anchor.pos) > 0.5) then", "if true then")],
+  ];
+  const caughtBy = (mutated, program) => {
+    try {
+      run("telekinesis mutation", program(mutated));
+      return false;
+    } catch (error) {
+      return /differs|attempt to index/.test(String(error.message));
+    }
+  };
+  for (const [name, mutate] of parkedMutations) {
+    const mutated = mutate(shippedScan);
+    assert.notEqual(mutated, shippedScan, `mutation anchor missing: ${name}`);
+    assert.ok(caughtBy(mutated, telekinesisScenario) || caughtBy(mutated, telekinesisProgram), `mutation not caught: ${name}`);
+  }
+  console.log(`telekinesis scan: parked-car refresh pinned by ${parkedMutations.length} mutations`);
 }
 
 // ---- 4. live_state extraIdentifiers memo -------------------------------------------------------
@@ -1070,6 +1325,248 @@ return ('%d %d %d'):format(compared, memoHits, withIdentifiers)
     assert.throws(() => run(`live_state memo mutation ${name}`, harness(() => mutated)), /differs/, `mutation not caught: ${name}`);
   }
   console.log(`live_state identifiers: shipped == reference over ${compared} frames (${memoHits} from the memo, ${withIdentifiers} with a triple), ${mutations.length} mutations caught`);
+}
+
+// ---- 4b. runtime parity lane --------------------------------------------------------------------
+// judgeRuntimeParity runs once a second per player and asked observeTelemetryDivergence about all twelve
+// fields every time, built 'parity-' .. field twelve times, and called runtimeParityAgrees (a string
+// dispatch) three times per field. Now: kind names are built once, plain fields compare inline, and a
+// field that is not different and has no open mismatch is not asked about at all (the lane remembers
+// which fields it left with an open mismatch). Same bans, same disconnects and same open mismatches as
+// the frozen function, over random Lua/JS frames that agree, diverge on one field, go stale and reconnect.
+const REFERENCE_JUDGE_RUNTIME_PARITY = String.raw`function WailsSessionSecurityPrivate.judgeRuntimeParity(src, now, ban)
+    local P = WailsSessionSecurityPrivate
+    local limits = P.runtimeParityLimits
+    local lane = P.runtimeParityLane(src)
+    lane.watchSince = lane.watchSince or now
+    if lane.forged then
+        lane.forged, lane.forgedSince, lane.forgedCount = nil, nil, nil
+        if lane.forgedJudgedAt == nil
+            or P.timerElapsed(now, lane.forgedJudgedAt) >= P.telemetryClaimLimits.rejudgeMs
+        then
+            lane.forgedJudgedAt = now
+            ban(src, 'AntiNativeSpoof', 'A second source kept writing to the runtime parity lane')
+        end
+        return
+    end
+    if lane.token == nil then
+        if P.timerElapsed(now, lane.watchSince) >= limits.bindDeadlineMs then
+            lane.watchSince = now
+            P.disconnectClientSession(src, '[WailsAC]\nClient protection lane missing.\nPlease reconnect.')
+        end
+        return
+    end
+    local live = clientLiveState[src]
+    local luaFresh = type(live) == 'table' and type(live.receivedAt) == 'number'
+        and P.timerElapsed(now, live.receivedAt) <= limits.freshMs
+    if P.timerElapsed(now, lane.lastAt) >= limits.silenceMs then
+        if luaFresh then
+            lane.lastAt = now
+            P.disconnectClientSession(src, '[WailsAC]\nClient protection lane stopped.\nPlease reconnect.')
+        end
+        return
+    end
+    if luaFresh and (lane.lua == nil or lane.lua.at ~= live.receivedAt) then
+        lane.luaPrevious, lane.lua = lane.lua, P.runtimeParityLuaSample(live)
+    end
+    local lua, luaPrevious, js, jsPrevious = lane.lua, lane.luaPrevious, lane.js, lane.jsPrevious
+    local comparable = luaFresh and lua ~= nil and luaPrevious ~= nil and js ~= nil and jsPrevious ~= nil
+        and P.timerElapsed(now, js.at) <= limits.freshMs
+        and P.timerElapsed(lua.at, luaPrevious.at) <= limits.pairGapMs
+        and P.timerElapsed(js.at, jsPrevious.at) <= limits.pairGapMs
+    for _, field in ipairs(P.runtimeParityFields) do
+        local different = false
+        if comparable then
+            local a, b, c, d = luaPrevious[field], lua[field], jsPrevious[field], js[field]
+            different = a ~= nil and b ~= nil and c ~= nil and d ~= nil
+                and not (field == 'camRot' and (a.scriptCam or b.scriptCam or c.scriptCam or d.scriptCam))
+                and P.runtimeParityAgrees(field, a, b, true)
+                and P.runtimeParityAgrees(field, c, d, true)
+                and not P.runtimeParityAgrees(field, b, d, false)
+        end
+        if P.observeTelemetryDivergence(src, 'parity-' .. field, different, now, limits.spanMs) then
+            ban(src, 'AntiNativeSpoof', ('Lua runtime reported %s=%s while the independent runtime read %s'):format(
+                field,
+                P.describeRuntimeParityValue(field, lua[field]),
+                P.describeRuntimeParityValue(field, js[field])
+            ))
+            return
+        end
+    end
+end
+`;
+{
+  const parityBlock = between(
+    "-- BEGIN client telemetry vs. OneSync divergence (speed/position/health)",
+    "-- END client telemetry vs. OneSync divergence",
+  );
+  const shippedJudge = between("function WailsSessionSecurityPrivate.judgeRuntimeParity(src, now, ban)", "-- END client telemetry vs. OneSync divergence");
+  assert.ok(parityBlock.includes(shippedJudge), "the shipped judge sits inside the parity block");
+  const referenceBlock = parityBlock.replace(shippedJudge, () => REFERENCE_JUDGE_RUNTIME_PARITY);
+  assert.notEqual(referenceBlock, parityBlock);
+  const harness = (shippedBlock) => `${RNG}
+local function build(block)
+    local clientLiveState = {}
+    local out = {}
+    local WailsSessionSecurityPrivate = { connectionEpochs = {}, timerModulus = 4294967296, timerHalfRange = 2147483648 }
+    ${timerHelpers}
+    function WailsSessionSecurityPrivate.disconnectClientSession(src, message)
+        out[#out + 1] = 'disconnect ' .. src .. ' ' .. (message:gsub('\\n', ' '))
+    end
+    local P = WailsSessionSecurityPrivate
+    local chunk = load('local WailsSessionSecurityPrivate, clientLiveState = ...\\n' .. block .. '\\nreturn true')
+    chunk(WailsSessionSecurityPrivate, clientLiveState)
+    local function ban(src, detection, reason) out[#out + 1] = 'ban ' .. src .. ' ' .. detection .. ' ' .. reason end
+    local vm = { P = P, live = clientLiveState, out = out, ban = ban, observed = 0 }
+    local observe = P.observeTelemetryDivergence
+    P.observeTelemetryDivergence = function(...)
+        vm.observed = vm.observed + 1
+        return observe(...)
+    end
+    return vm
+end
+local reference, shipped = build(${luaLong(referenceBlock)}), build(${luaLong(shippedBlock)})
+
+local function dumpState(vm)
+    local parts = {}
+    for src = 1, 3 do
+        local epoch = vm.P.connectionEpochs[src]
+        local bySrc = vm.P.telemetryClaimState[src]
+        if bySrc then
+            local kinds = {}
+            for kind in pairs(bySrc) do kinds[#kinds + 1] = kind end
+            table.sort(kinds)
+            for _, kind in ipairs(kinds) do
+                local s = bySrc[kind]
+                -- an empty state, or one left by an earlier connection, is not an open mismatch
+                if s.connectionEpoch == epoch and (s.mismatchSince ~= nil or s.judgedAt ~= nil) then
+                    parts[#parts + 1] = ('%d/%s{%s,%s}'):format(src, kind, tostring(s.mismatchSince), tostring(s.judgedAt))
+                end
+            end
+        end
+        local lane = vm.P.runtimeParity[src]
+        if lane then
+            parts[#parts + 1] = ('lane%d{%s,%s,%s,%s,%s,%s,%s}'):format(src, tostring(lane.epoch), tostring(lane.token),
+                tostring(lane.sequence), tostring(lane.lastAt), tostring(lane.watchSince), tostring(lane.forged),
+                tostring(lane.forgedJudgedAt))
+        end
+    end
+    parts[#parts + 1] = table.concat(vm.out, '|')
+    return table.concat(parts, ' ')
+end
+
+local TOKEN = ('a'):rep(32)
+local clock = 100000.0
+local world = {}
+for src = 1, 3 do
+    for _, vm in ipairs({ reference, shipped }) do vm.P.connectionEpochs[src] = src end
+    world[src] = { regime = 'same', seq = 0, token = TOKEN, weapon = 1000, health = 150, model = 77,
+        x = 10.0, y = 20.0, z = 30.0, camX = 5.0, camZ = 90.0 }
+end
+local regimes = { 'same', 'same', 'same', 'weapon', 'model', 'health', 'position', 'camRot', 'flag', 'flag2', 'bind' }
+local FLAGS = { 'cutscene', 'playerSwitch', 'spectator', 'dead', 'inVehicle', 'swimming', 'attached' }
+local steps, bans, clears = 0, 0, 0
+for step = 1, 9000 do
+    clock = clock + pick({ 250, 500, 900, 1000, 1000, 1000, 1100, 1500, 2500, 3500, 6000 })
+    local src = rand(3)
+    local w = world[src]
+    local roll = rand(100)
+    if roll <= 8 then w.regime = pick(regimes) end
+    if roll > 8 and roll <= 14 then w.weapon = w.weapon + 1 end
+    if roll > 14 and roll <= 18 then w.x = w.x + pick({ 0.2, 0.6, 4.0 }) end
+    if roll > 18 and roll <= 21 then w.camZ = (w.camZ + pick({ 10.0, 40.0, 200.0 })) % 360 end
+    if roll == 22 then
+        for _, vm in ipairs({ reference, shipped }) do vm.P.connectionEpochs[src] = vm.P.connectionEpochs[src] + 10 end
+        w.token = ('b'):rep(31) .. string.char(97 + rand(6))
+    end
+    local lua = {
+        receivedAt = clock, health = w.health, weapon = w.weapon, position = { x = w.x, y = w.y, z = w.z },
+        camRot = { x = w.camX, z = w.camZ, scriptCam = chance(0.02) },
+        skip = { model = w.model },
+    }
+    for _, flag in ipairs(FLAGS) do lua.skip[flag] = chance(0.03) end
+    local js = {
+        health = w.health, weapon = w.weapon, model = w.model, position = { x = w.x, y = w.y, z = w.z },
+        camRot = { x = w.camX, z = w.camZ, scriptCam = chance(0.02) },
+    }
+    for _, flag in ipairs(FLAGS) do js[flag] = lua.skip[flag] end
+    if w.regime == 'weapon' then js.weapon = js.weapon + 5
+    elseif w.regime == 'model' then js.model = js.model + 1
+    elseif w.regime == 'health' then js.health = js.health + 25
+    elseif w.regime == 'position' then js.position.x = js.position.x + 6.0
+    elseif w.regime == 'camRot' then js.camRot.z = (js.camRot.z + 45.0) % 360
+    elseif w.regime == 'flag' then js.dead = not js.dead
+    elseif w.regime == 'flag2' then js.inVehicle = not js.inVehicle; js.swimming = not js.swimming end
+    local deliverLive = chance(0.85)
+    for _, vm in ipairs({ reference, shipped }) do
+        if deliverLive then
+            local copy = { receivedAt = lua.receivedAt, health = lua.health, weapon = lua.weapon,
+                position = { x = lua.position.x, y = lua.position.y, z = lua.position.z },
+                camRot = { x = lua.camRot.x, z = lua.camRot.z, scriptCam = lua.camRot.scriptCam }, skip = {} }
+            for k, v in pairs(lua.skip) do copy.skip[k] = v end
+            vm.live[src] = copy
+        end
+    end
+    if chance(0.85) and w.regime ~= 'bind' then
+        w.seq = w.seq + 1
+        local seq = chance(0.02) and 0 or w.seq
+        for _, vm in ipairs({ reference, shipped }) do
+            vm.P.acceptRuntimeParitySample(src, w.token, seq, {
+                health = js.health, weapon = js.weapon, model = js.model,
+                position = { x = js.position.x, y = js.position.y, z = js.position.z },
+                camRot = { x = js.camRot.x, z = js.camRot.z, scriptCam = js.camRot.scriptCam },
+                cutscene = js.cutscene, playerSwitch = js.playerSwitch, spectator = js.spectator, dead = js.dead,
+                inVehicle = js.inVehicle, swimming = js.swimming, attached = js.attached,
+            }, clock)
+        end
+    elseif chance(0.05) then
+        -- a second writer, with its own token
+        for _, vm in ipairs({ reference, shipped }) do vm.P.acceptRuntimeParitySample(src, ('c'):rep(32), 1, js, clock) end
+    end
+    local before = #reference.out
+    local a = reference.P.judgeRuntimeParity(src, clock, reference.ban)
+    local b = shipped.P.judgeRuntimeParity(src, clock, shipped.ban)
+    steps = steps + 1
+    if a ~= b then error(('parity lane returns differ at step %d: %s vs %s'):format(step, tostring(a), tostring(b))) end
+    local da, db = dumpState(reference), dumpState(shipped)
+    if da ~= db then error(('parity lane differs at step %d:\\n  reference %s\\n  shipped   %s'):format(step, da, db)) end
+    if #reference.out > before and reference.out[#reference.out]:find('^ban ') then bans = bans + 1 end
+    local anyOpen = false
+    for kind, state in pairs(reference.P.telemetryClaimState[src] or {}) do
+        if state.mismatchSince ~= nil then anyOpen = true end
+    end
+    if not anyOpen and shipped.P.runtimeParity[src] and shipped.P.runtimeParity[src].armed then clears = clears + 1 end
+end
+return steps .. ':' .. bans .. ':' .. clears .. ':' .. reference.observed .. ':' .. shipped.observed
+`;
+  const [steps, bans, clears, referenceAsks, shippedAsks] = run("runtime parity lane", harness(parityBlock)).split(":").map(Number);
+  assert.equal(steps, 9000);
+  assert.ok(bans > 10, `the vectors must confirm mismatches (${bans})`);
+  assert.ok(clears > 500, `the vectors must close mismatches again (${clears})`);
+  // The point of the change: fields that are not different and have nothing to close are not asked about.
+  assert.ok(shippedAsks * 4 < referenceAsks, `the lane must stop asking about quiet fields (${shippedAsks} of ${referenceAsks})`);
+  const parityMutations = [
+    ["a cleared mismatch is never reported", (s) => s.replace("if different or armed[field] then", "if different then")],
+    ["a mismatch is never remembered", (s) => s.replace("armed[field] = different and not confirmed", "armed[field] = false")],
+    ["plain fields compare one side only", (s) => s.replace("different = a == b and c == d and b ~= d", "different = a == b and b ~= d")],
+    ["plain fields ignore the second pair", (s) => s.replace("different = a == b and c == d and b ~= d", "different = c == d and b ~= d")],
+    ["plain fields ignore the divergence", (s) => s.replace("different = a == b and c == d and b ~= d", "different = a == b and c == d")],
+    ["structured fields compare inline", (s) => s.replace("if structured[field] then", "if false then")],
+    ["one kind for every field", (s) => s.replace("P.observeTelemetryDivergence(src, kinds[field], different", "P.observeTelemetryDivergence(src, 'parity-health', different")],
+  ];
+  for (const [name, mutate] of parityMutations) {
+    const mutated = parityBlock.replace(shippedJudge, () => mutate(shippedJudge));
+    assert.notEqual(mutated, parityBlock, `mutation anchor missing: ${name}`);
+    assert.throws(() => run(`parity lane mutation ${name}`, harness(mutated)), /differ/, `mutation not caught: ${name}`);
+  }
+  // Remembering a mismatch for ever is harmless to the answers (the extra asks are no-ops), so only the
+  // count of asks can tell it apart.
+  const foreverArmed = parityBlock.replace(shippedJudge, () => shippedJudge.replace("armed[field] = different and not confirmed", "armed[field] = true"));
+  assert.notEqual(foreverArmed, parityBlock, "mutation anchor missing: a mismatch is remembered for ever");
+  const [, , , foreverReferenceAsks, foreverShippedAsks] = run("parity lane mutation forever", harness(foreverArmed)).split(":").map(Number);
+  assert.equal(foreverReferenceAsks, referenceAsks, "the reference asks the same however the shipped lane is changed");
+  assert.ok(foreverShippedAsks > shippedAsks * 1.2, `a lane that never lets go of a field must show up in the count of asks (${foreverShippedAsks} against ${shippedAsks})`);
+  console.log(`runtime parity lane: shipped == reference over ${steps} judgments (${bans} bans, ${clears} closed mismatches, ${shippedAsks} asks instead of ${referenceAsks}), ${parityMutations.length + 1} mutations caught`);
 }
 
 // ---- 5. heartbeat key batch memo in sendClientInit ---------------------------------------------
