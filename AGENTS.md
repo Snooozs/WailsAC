@@ -671,9 +671,10 @@ Panel/
     `ALLOWED_DOWNSTREAM_PUSH_TYPES` (`ingress.js`) und die Listen in `downstream-delivery.ts` und `hub.ts`. Das Base64-Limit
     54616 steht in `packages/types`, `server.lua`, `client.lua` und `ingress.js` und wird von
     `scripts/test-player-screenshots.mjs` verglichen (echte Lua-VM für Scheduler und Relay, Mutationen).
-  * **Version gate.** `SCREENSHOT_MIN_VERSION` in `packages/types` ist ein Platzhalter (`0.4.28`): das Panel
+  * **Version gate.** `SCREENSHOT_MIN_VERSION` in `packages/types` ist `0.4.51` (Owner-Angabe 2026-10-21): das Panel
     erneuert nur für Server ab dieser Version eine Lease; ältere Resources ignorieren den unbekannten
-    Push-Typ ohnehin. **Beim Release auf die echte Versionsnummer setzen, erst Resource, dann Panel** (Regel Nr. 4).
+    Push-Typ ohnehin. **Das Release mit der Resource-Seite muss genau diese Version (oder höher) tragen; erst
+    Resource ausrollen, dann Panel** (Regel Nr. 4).
   * **Offen:** (1) `/privacy` (`lib/privacy-content.ts`) nennt nur Ban-Evidence, nicht diese Live-Bilder (zwei
     Minuten Redis, nur für Staff mit Spielerzugriff); der Satz gehört mit dem Resource-Release hinein, nicht
     vorher. (2) Kosten des zusätzlichen Capture-Betriebs auf schwacher GPU/CPU ungemessen: der Capture läuft

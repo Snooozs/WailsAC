@@ -1465,8 +1465,9 @@ export const SCREENSHOT_MAX_AGE_MS = 90_000;
 export const SCREENSHOT_MAX_JPEG_BYTES = 40 * 1024;
 /** First resource release that understands the screenshot lease and sends screenshots. The Panel
  * only renews a lease for a server at or above it, because a resource without the push type would
- * just ignore it. Set it to the version this change is actually published as (Regel Nr. 4). */
-export const SCREENSHOT_MIN_VERSION = "0.4.28";
+ * just ignore it. The release that carries the resource side has to be this version or later
+ * (Regel Nr. 4: resource first, Panel second). */
+export const SCREENSHOT_MIN_VERSION = "0.4.51";
 
 /** One fetchable screenshot, named by the connection it belongs to rather than by a player identifier. */
 export type ScreenshotStamp = {
