@@ -524,6 +524,21 @@
       und Clientloader an, 30 min spielen -> kein Report; Menü-Payload in `any` -> Report.
       `MachoInjectThread` getrennt testen. (3) Resmon mit und ohne die erweiterte Guard-Liste
       (`SetEntityVisible`/`NetworkRequestControlOfEntity` laufen in manchen Scripts jeden Frame).
+- [ ] **Anti-Execution-Schicht als Ganzes auf einer Testbox laufen lassen (Stand 2026-10-21), vor dem
+      Einschalten bei Kunden.** Fasst die Einzelpunkte oben zusammen (Herkunftsprüfung/monitor-Guard,
+      On-Inject-Erkennung, Macho-Runden 1–6, Parity, Slot-Wächter) und ergänzt, was nur der ausgelieferte
+      Build zeigt. (1) **Immer den Luraph-Build testen, nie den Dev-Build:** die 25-Frame-Stack-Prüfung läuft nur im
+      Dev-Build (`obfuscatedClientArtifact`, siehe AGENTS.md „Was von der Native-Exec-Abwehr im ausgelieferten Build
+      wirklich läuft“); beim Kunden tragen Deny-Stubs, Coroutine-Isolation und Watchdogs. (2) Ehrlicher Lauf, 24 h:
+      `AntiCodeInjection`, `AntiThreadInjection`, `AntiExecutorApi`, `AntiMonitorInjection`, `AntiTxAdminSpoof`,
+      `AntiNativeHookSpoof`, `AntiNativeSpoof` an, DevMode an, ESX und QBCore mit ox_lib und Auto Clientloader, zwei bis
+      drei Spieler, dazwischen Resource-Restarts und ein Server-Neustart. Ziel null Meldungen und kein
+      `native-exec-unisolated`/`native-exec-shadow`; jede Zeile aus dem Dev-Log sichern. Eine Meldung bei sauberem Spiel
+      ist ein Fehlban-Fund, kein Messrauschen. (3) Kontrollierter Executor-Test (eigene Testbox, eigenes Konto): Macho in
+      `monitor`, in eine beliebige Resource, in Wails selbst; je Wächter festhalten, ob er meldet. Offene Frage dazu: wird
+      ein Aufruf eines Deny-Stubs in Wails' eigener Runtime überhaupt gesehen (heute nein, siehe AGENTS.md)? (4) resmon
+      mit und ohne die Wächter auf einem Server mit 200+ Resources. (5) Ergebnis als Tabelle (Wächter × Szenario ×
+      meldet/meldet nicht) hier eintragen, erst danach Bestandslizenzen (Regel Nr. 4).
 - [ ] **`AntiSlowNoClip` (jetzt unter `NoClip`) live verifizieren (Stand 2026-09-27).** (1) Liefern
       `IsEntityPositionFrozen`/`GetEntityCollisionDisabled` serverseitig den replizierten Zustand?
       Ped per Script einfrieren bzw. Kollision aus -> DevMode/Konsole prüfen. (2) Menü-Noclip auf

@@ -835,6 +835,20 @@ Quellcode-Prüfpfad des Entwicklungsbuilds; der Coroutine-Schutz bleibt in beide
 `scripts/test-native-execution.mjs` prüft diese Grenzen und bietet mit `--bench <Commit>` einen
 lokalen Quellstandvergleich; das ersetzt keine FXServer-/Luraph-Messung.
 
+**Was von der Native-Exec-Abwehr im ausgelieferten (Luraph-)Build wirklich läuft (2026-10-21).**
+`obfuscatedClientArtifact` (`LPH_OBFUSCATED == true`, streng) schaltet in `protectNative` die 25-Frame-Stack-
+Validierung (`gatherStack` + `validateNativeCallStack`: Aufrufstelle, Funktionskopf, Active-Lines, Callsite;
+Meldungen `native-exec`, `exec-direct-*`) ab, weil Stack-Introspektion unter Virtualisierung nichts Belastbares
+liefert. Beim Kunden gelten also nur: (1) die öffentlichen Slots der `PROTECTED_EXEC_NATIVES` (92 Stück) sind
+Deny-Stubs (`return nil`, rufen nie die Native, **melden nichts**); (2) der private Wrapper führt nur in einer
+registrierten Wails-Coroutine aus, sonst Tamper `native-exec-unisolated` (`protectPreResolvedNative` kennt von
+vornherein nur diese Prüfung); (3) Schreibzugriffe auf die State-Bag-Tokens werden gemeldet; (4) die Watchdogs
+setzen ersetzte Slots zurück (`native-exec-shadow`). Die Stack-Prüfung gibt es nur im Dev-Build. **Bekannte Lücke:**
+Ein Aufruf eines Deny-Stubs aus injiziertem Code wird neutralisiert, aber nicht gesehen. Das zu schließen ist
+Detection-Logik (Regel Nr. 2) und muss die Upvalue-Freiheit der Stubs wahren (Bootstrap-Check
+`public-blocker-upvalue`). `scripts/test-prod-exec-path.mjs` fährt den echten Quelltext beider Wrapper mit
+`LPH_OBFUSCATED` an und aus und pinnt genau diese Unterschiede (Mutationen geprüft).
+
 **Server-autoritative Trusted-State (`Wails.GetTrustedPlayerState`).** Die meisten echten Cheats
 (Teleport/SpeedHack/Invincibility/InfiniteAmmo) ändern den *echten* Spielzustand über legitime
 Native-Calls, und dieser wird über OneSync repliziert – ein client-seitiger Native-Hook kann nur
