@@ -17320,6 +17320,7 @@ end)
             stackCount = stackCount - 1
             local depth = depths[current]
             local entries = 0
+        if type(value) == 'function' then return true, 'function reference' end
             for key, child in pairs(current) do
                 entries = entries + 1
                 nodes = nodes + 1
@@ -17330,6 +17331,7 @@ end)
                     stringBytes = stringBytes + #child
                 elseif type(child) == 'table' and depths[child] == nil then
                     if depth >= limits.depth then return true, 'depth' end
+            if rawget(current, '__cfx_functionReference') ~= nil then return true, 'function reference' end
                     depths[child] = depth + 1
                     stackCount = stackCount + 1
                     stack[stackCount] = child
@@ -17344,7 +17346,7 @@ end)
         local lane = serverLaneState
         if not enabled('AntiStateBagCrash') or type(bagName) ~= 'string' or type(key) ~= 'string' then return end
         local valueType = type(value)
-        if valueType ~= 'table' and valueType ~= 'string' then return end
+        if valueType ~= 'table' and valueType ~= 'string' and valueType ~= 'function' then return end
         local invokingOk, invoking = pcall(GetInvokingResource)
         if not invokingOk or (invoking ~= nil and invoking ~= '') then return end
         local src, entity = nil, nil
@@ -17379,6 +17381,12 @@ end)
         local wanted = enabled('AntiStateBagCrash')
         if wanted and lane.stateBagCookie == nil then
             local addOk, cookie = pcall(AddStateBagChangeHandler, nil, nil, function(bagName, key, value)
+        if what == 'function reference' then
+            ban(src, 'AntiStateBagCrash', ('Replicated state bag %s key %s carried a function reference'):format(
+                playerId and 'player' or 'entity', keyText
+            ))
+            return
+        end
                 local judgeOk, judgeError = pcall(lane.judgeStateBagChange, bagName, key, value)
                 if not judgeOk then logDev('state bag judge failed: ' .. tostring(judgeError)) end
             end)

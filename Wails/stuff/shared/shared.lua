@@ -2487,6 +2487,14 @@ if not isServer then
         installHook(nativeName, 'voice', nil, hookArgument.first)
     end
 
+    local vehicleTuningGuardEnabled = false
+    local vehicleTuningGuardNatives = {
+        SetVehicleModKit = false, SetVehicleMod = false, ToggleVehicleMod = false, SetVehicleColours = false,
+        SetVehicleExtraColours = false, SetVehicleCustomPrimaryColour = false,
+        SetVehicleCustomSecondaryColour = false, SetVehicleWindowTint = false, SetVehicleWheelType = false,
+        SetVehicleLivery = false, SetVehicleNeonLightEnabled = false, SetVehicleNeonLightsColour = false,
+        SetVehicleXenonLightsColour = false, SetVehicleTyreSmokeColor = false,
+    }
     local injectionGuardNatives = {
         CreateVehicle = 0xAF35D0D2583051B0, CreatePed = 0xD49F9B0955C367DE,
         CreatePedInsideVehicle = 0x7DD959874C1FD534, CreateObject = 0x509D5878EB39E842,
@@ -2538,9 +2546,12 @@ if not isServer then
         CreateRuntimeTxd = false, MumbleSetTalkerProximity = false, NetworkSetTalkerProximity = false,
         MumbleSetAudioOutputDistance = false,
     }
+    if vehicleTuningGuardEnabled == true then
+        for nativeName in pairs(vehicleTuningGuardNatives) do injectionGuardNatives[nativeName] = false end
+    end
     local injectionGuardHashes = {}
     local injectionReportedAt = {}
-    local function reportInjectedCall(nativeName)
+    local function reportInjectedCall(nativeName, skipCallsite)
         if not wailsRuntimeExportsReady or not installedGuardSwitches.codeInjection
             or originalType(clientCallerProvenance) ~= 'function'
         then
@@ -2548,6 +2559,7 @@ if not isServer then
         end
         local ok, finding = originalPcall(clientCallerProvenance, nativeName, false)
         if not ok or finding == nil then return end
+        if skipCallsite == true and finding == 'forged-callsite' then return end
         local throttleKey = nativeName .. ':' .. finding
         local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
         local last = injectionReportedAt[throttleKey]
@@ -2605,6 +2617,59 @@ if not isServer then
         originalCitizenInternals.InvokeNative = guardedInvokeNative
     end
 
+    if originalType(Citizen) == 'table' then
+        local nativeHandleNames = setmetatable({}, { __mode = 'k' })
+        local function guardedNameForHash(hash)
+            local nativeName = injectionGuardHashes[hash]
+            if nativeName == nil and originalType(hash) == 'string' then
+                nativeName = injectionGuardHashes[tonumber(hash)]
+            end
+            return nativeName
+        end
+        local originalInvokeNative2 = originalCitizenInternals.InvokeNative2
+        if originalType(originalInvokeNative2) == 'function' then
+            local guardedInvokeNative2 = function(handle, ...) LPH_ATTRIBUTES(VM(NONE))
+                if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
+                    local nativeName = nativeHandleNames[handle]
+                    if nativeName == nil then nativeName = guardedNameForHash(handle) end
+                    if nativeName ~= nil then reportInjectedCall(nativeName, true) end
+                end
+                return originalInvokeNative2(handle, ...)
+            end
+            Citizen.InvokeNative2 = guardedInvokeNative2
+        end
+        local originalGetNative = originalRawget(Citizen, 'GetNative')
+        if originalType(originalGetNative) == 'function' then
+            local guardedGetNative = function(hash, ...) LPH_ATTRIBUTES(VM(NONE))
+                local handle = originalGetNative(hash, ...)
+                local nativeName = guardedNameForHash(hash)
+                if nativeName ~= nil then
+                    local handleType = originalType(handle)
+                    if handleType == 'function' or handleType == 'userdata' or handleType == 'table' then
+                        nativeHandleNames[handle] = nativeName
+                    end
+                    if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
+                        reportInjectedCall(nativeName, true)
+                    end
+                end
+                return handle
+            end
+            Citizen.GetNative = guardedGetNative
+        end
+        local originalLoadNative = originalRawget(Citizen, 'LoadNative')
+        if originalType(originalLoadNative) == 'function' then
+            local guardedLoadNative = function(name, ...) LPH_ATTRIBUTES(VM(NONE))
+                if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection
+                    and originalType(name) == 'string' and injectionGuardNatives[name] ~= nil
+                then
+                    reportInjectedCall(name, true)
+                end
+                return originalLoadNative(name, ...)
+            end
+            Citizen.LoadNative = guardedLoadNative
+        end
+    end
+
     local executorGuard = {
         apiNames = {
             'MachoHookNative', 'MachoUnhookNative', 'MachoInjectResource', 'MachoInjectResource2',
@@ -2612,6 +2677,7 @@ if not isServer then
             'MachoInjectJavaScript', 'MachoResourceStop', 'MachoResourceStart', 'MachoResourceInjectable',
             'MachoBlockEvent', 'MachoCreateDui', 'MachoSendDuiMessage', 'MachoWebRequest',
             'MachoLockLogger', 'MachoMenuNotification', 'MachoPremiumWriteMemoryAdress', 'Macho9HookNative',
+            'ambani',
         },
         reported = {},
         threadReportedAt = {},
@@ -2631,7 +2697,13 @@ if not isServer then
         for index = 1, #executorGuard.apiNames do
             local apiName = executorGuard.apiNames[index]
             local readOk, value = originalPcall(originalRawget, environment, apiName)
-            if readOk and value ~= nil then executorGuard.report(apiName, where) end
+            if readOk and value ~= nil then
+                if apiName ~= 'ambani'
+                    or originalType(value) == 'table' and originalType(originalRawget(value, 'InjectResource')) == 'function'
+                then
+                    executorGuard.report(apiName, where)
+                end
+            end
         end
     end
     function executorGuard.checkThread(kind)
@@ -2751,6 +2823,7 @@ if not isServer then
         'GetPlayerName', 'GetPlayerServerId', 'GetGameTimer', 'IsControlPressed', 'IsDisabledControlPressed',
         'IsControlJustPressed', 'IsDisabledControlJustPressed', 'GetEntityModel', 'GetEntityAttachedTo',
         'IsEntityAttached', 'GetEntityCollisionDisabled', 'IsEntityPositionFrozen', 'NetworkGetEntityOwner',
+        'ExecuteCommand', 'GetStateBagValue', 'SetStateBagValue',
     }
     for nativeName in pairs(injectionGuardNatives) do slotWatch.natives[#slotWatch.natives + 1] = nativeName end
     for _, nativeName in ipairs(slotWatch.natives) do

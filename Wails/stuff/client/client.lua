@@ -13427,6 +13427,11 @@ end)
         SetSeethrough = true, DisplayOnscreenKeyboard = true, DisplayOnscreenKeyboardWithLongerInitialString = true,
         CreateRuntimeTxd = true, MumbleSetTalkerProximity = true, NetworkSetTalkerProximity = true,
         MumbleSetAudioOutputDistance = true,
+        SetVehicleModKit = true, SetVehicleMod = true, ToggleVehicleMod = true, SetVehicleColours = true,
+        SetVehicleExtraColours = true, SetVehicleCustomPrimaryColour = true, SetVehicleCustomSecondaryColour = true,
+        SetVehicleWindowTint = true, SetVehicleWheelType = true, SetVehicleLivery = true,
+        SetVehicleNeonLightEnabled = true, SetVehicleNeonLightsColour = true, SetVehicleXenonLightsColour = true,
+        SetVehicleTyreSmokeColor = true,
     }
     Trusted.InstalledInjectionFindings = {
         injected = 'Injected code called %s inside resource %s',
@@ -13558,7 +13563,7 @@ end)
         MachoResourceStop = true, MachoResourceStart = true, MachoResourceInjectable = true,
         MachoBlockEvent = true, MachoCreateDui = true, MachoSendDuiMessage = true, MachoWebRequest = true,
         MachoLockLogger = true, MachoMenuNotification = true, MachoPremiumWriteMemoryAdress = true,
-        Macho9HookNative = true,
+        Macho9HookNative = true, ambani = true,
     }
     function Trusted.reportFromInstalledExport(exportName, detection, reason)
         local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
@@ -13736,6 +13741,50 @@ end)
             return Trusted.table.unpack(results, 2, results.n)
         end)
     end
+
+    threadRuntime.create(function()
+        if Trusted.type(addStateBagChangeHandler) ~= 'function' then return end
+        local serverId = 0
+        for _ = 1, 1200 do
+            local candidate = native('GetPlayerServerId', 0, native('PlayerId', -2))
+            if Trusted.type(candidate) == 'number' and candidate > 0 then
+                serverId = candidate
+                break
+            end
+            Trusted.Citizen.Wait(1000)
+        end
+        if serverId <= 0 then return end
+        Trusted.pcall(addStateBagChangeHandler, nil, 'player:' .. Trusted.tostring(serverId), function(bagName, _key, value, _reserved, replicated)
+            if replicated ~= true or Trusted.type(value) ~= 'table' then return end
+            local runningThread = Trusted.coroutine.running and Trusted.coroutine.running() or nil
+            local previousLease = runningThread and Trusted.WailsCoroutines[runningThread] or nil
+            if runningThread then Trusted.WailsCoroutines[runningThread] = true end
+            local results = Trusted.table.pack(Trusted.pcall(function()
+                if not enabled('StateBagCrashPayload') then return end
+                local carriesReference = Trusted.rawget(value, '__cfx_functionReference') ~= nil
+                if not carriesReference then
+                    local key, child = nil, nil
+                    for _ = 1, 8 do
+                        key, child = Trusted.next(value, key)
+                        if key == nil then break end
+                        if Trusted.type(child) == 'table' and Trusted.rawget(child, '__cfx_functionReference') ~= nil then
+                            carriesReference = true
+                            break
+                        end
+                    end
+                end
+                if not carriesReference then return end
+                if native('GetPlayerFromStateBagName', -1, bagName) ~= native('PlayerId', -2) then return end
+                report('StateBagCrashPayload', 'Replicated own state bag carried a function reference')
+            end))
+            if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
+            if results[1] ~= true then
+                reportScriptError('statebag:own-function-reference', results[2])
+                return
+            end
+            return Trusted.table.unpack(results, 2, results.n)
+        end)
+    end)
 
     local function isRappelVehicle(vehicle)
         if Trusted.type(vehicle) ~= 'number' or vehicle == 0

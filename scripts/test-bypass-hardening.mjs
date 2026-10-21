@@ -750,4 +750,123 @@ assert.match(
 // The name-based upvalue audit says how much of it can see anything.
 assert.match(client, /closure upvalue audit by name resolves %d of %d targets/);
 
-console.log("bypass hardening: PASS (helpers, measurement, fence reader, focus helper, honeypot, pre-existing global and call sites; every vector has a rejected mutation)");
+// A function reference in the local player's own replicated state bag (how a menu launders a native call
+// through the engine's call-ref routine). Only the local player's bag is registered, so the handler does not
+// run for every state bag change in range, and only a change this client replicated is judged: a server
+// script that writes into the bag arrives with replicated=false and is never reported.
+const bagWatchBlock = blockBetween(
+  client,
+  "    threadRuntime.create(function()\n        if Trusted.type(addStateBagChangeHandler) ~= 'function' then return end",
+  "\n    local function isRappelVehicle(vehicle)",
+);
+const bagWatchVector = (block, scenario) => `
+local results = {}
+local function note(label, value) results[#results + 1] = label .. '=' .. tostring(value) end
+local registrations, reports, scriptErrors = {}, {}, {}
+local serverIdSequence = ${scenario.ids}
+local idCalls, waits = 0, 0
+local ownPlayer, bagOwner, switchOn = 7, 7, true
+local function native(name, default, ...)
+    if name == 'GetPlayerServerId' then
+        idCalls = idCalls + 1
+        return serverIdSequence[math.min(idCalls, #serverIdSequence)]
+    elseif name == 'PlayerId' then return ownPlayer
+    elseif name == 'GetPlayerFromStateBagName' then return bagOwner end
+    return default
+end
+local function enabled(name) return switchOn and name == 'StateBagCrashPayload' end
+local function report(kind, text) reports[#reports + 1] = kind .. ':' .. text end
+local function reportScriptError(label) scriptErrors[#scriptErrors + 1] = label end
+local Trusted = {
+    type = type, pcall = pcall, tostring = tostring, rawget = rawget, next = next, coroutine = coroutine,
+    table = table, WailsCoroutines = {}, Citizen = { Wait = function() waits = waits + 1 end },
+}
+local threadRuntime = { create = function(fn) fn() end }
+local addStateBagChangeHandler = function(keyFilter, bagFilter, handler)
+    registrations[#registrations + 1] = { key = keyFilter, bag = bagFilter, handler = handler }
+    return 1
+end
+
+${block}
+
+local function funcRef() return setmetatable({ __cfx_functionReference = 'cheat:1:77' }, { __call = function() end }) end
+local function fire(value, replicated)
+    local before = #reports
+    registrations[1].handler('player:42', 'safeRun', value, 0, replicated)
+    return #reports - before
+end
+note('registrations', #registrations)
+if #registrations == 1 then
+    note('key-filter', registrations[1].key)
+    note('bag-filter', registrations[1].bag)
+    note('reference', fire(funcRef(), true))
+    note('nested-reference', fire({ inner = funcRef() }, true))
+    note('not-replicated', fire(funcRef(), false))
+    note('replicated-nil', fire(funcRef(), nil))
+    note('string', fire('x', true))
+    note('number', fire(5, true))
+    note('plain-table', fire({ name = 'police', grade = 2 }, true))
+    note('callback-field', fire({ callback = 'text' }, true))
+    switchOn = false
+    note('switched-off', fire(funcRef(), true))
+    switchOn = true
+    bagOwner = 99
+    note('other-player-bag', fire(funcRef(), true))
+    bagOwner = 7
+    note('errors', #scriptErrors)
+    note('lease-cleared', next(Trusted.WailsCoroutines) == nil)
+end
+note('waits', waits)
+return table.concat(results, '\\n')
+`;
+const bagWatchExpected = [
+  "registrations=1",
+  "key-filter=nil",
+  "bag-filter=player:42",
+  "reference=1",
+  "nested-reference=1",
+  "not-replicated=0",
+  "replicated-nil=0",
+  "string=0",
+  "number=0",
+  "plain-table=0",
+  "callback-field=0",
+  "switched-off=0",
+  "other-player-bag=0",
+  "errors=0",
+  "lease-cleared=true",
+  "waits=0",
+].join("\n");
+assert.equal(
+  runLua(bagWatchVector(bagWatchBlock, { ids: "{ 42 }" })),
+  bagWatchExpected,
+  "the shipped own-state-bag watcher must behave as specified",
+);
+{
+  const waitsForId = runLua(bagWatchVector(bagWatchBlock, { ids: "{ 0, 0, 42 }" }));
+  assert.equal(waitsForId, bagWatchExpected.replace("waits=0", "waits=2"), "it waits for the server id before registering");
+  const neverJoined = runLua(bagWatchVector(bagWatchBlock, { ids: "{ 0 }" }));
+  assert.equal(neverJoined, "registrations=0\nwaits=1200", "no id, no registration, and the wait is bounded");
+}
+for (const [label, mutate] of [
+  ["a catch-all key filter", (text) => text.replace("addStateBagChangeHandler, nil, 'player:'", "addStateBagChangeHandler, 'lib:progressProps', 'player:'")],
+  ["every bag instead of the own one", (text) => text.replace("addStateBagChangeHandler, nil, 'player:' .. Trusted.tostring(serverId)", "addStateBagChangeHandler, nil, ''")],
+  ["server-written changes judged", (text) => text.replace("if replicated ~= true or Trusted.type(value) ~= 'table' then return end", "if Trusted.type(value) ~= 'table' then return end")],
+  ["the switch ignored", (text) => text.replace("if not enabled('StateBagCrashPayload') then return end", "")],
+  ["nested references missed", (text) => text.replace("for _ = 1, 8 do", "for _ = 1, 0 do")],
+  ["another player's bag judged", (text) => text.replace("if native('GetPlayerFromStateBagName', -1, bagName) ~= native('PlayerId', -2) then return end", "")],
+  ["any table is a reference", (text) => text.replace("local carriesReference = Trusted.rawget(value, '__cfx_functionReference') ~= nil", "local carriesReference = true")],
+  ["no lease cleanup", (text) => text.replace("if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end", "")],
+]) {
+  const mutated = mutate(bagWatchBlock);
+  assert.notEqual(mutated, bagWatchBlock, `mutation did not apply: ${label}`);
+  let outcome;
+  try {
+    outcome = runLua(bagWatchVector(mutated, { ids: "{ 42 }" }));
+  } catch (error) {
+    outcome = `threw: ${error.message}`;
+  }
+  assert.notEqual(outcome, bagWatchExpected, `the vector must catch: ${label}`);
+}
+
+console.log("bypass hardening: PASS (helpers, measurement, fence reader, focus helper, honeypot, pre-existing global, own state bag watcher and call sites; every vector has a rejected mutation)");

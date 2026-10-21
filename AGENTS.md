@@ -1244,6 +1244,50 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
     Primitive mit Upvalues, `_in`/`_in2`/Metatable der `nativeEnv`, Hook-API und Hook des Hauptthreads.
     Dasselbe außerhalb von Wails misst `test/test_detections/[Not_Testet]/hardening_probe/` (F8-Ausgabe).
   * Test: `scripts/test-bypass-hardening.mjs` (echte Lua-VM, jeder Vektor mit abgelehnter Mutation).
+- **Alternative Native-Einstiege, State-Bag-Funktionsreferenzen und Executor-Namen (Stand 2026-10-21, von
+  Claude; Owner-Auftrag nach Analyse von vier Cheat-Snippets; nur Lua-VM und `bench:client`, nie auf einem
+  FXServer).** Anlass: ein WaveShield-Namensfilter-/Hook-Bypass, eine `ambani.InjectResource`-Injektion, ein
+  Fahrzeug-Tuning-Skript und ein „SafeRunNative“-Waescher über Funktionsreferenzen in State Bags. Direkte
+  Wirkung auf Wails: keine (sie zielen auf WaveShields Namen und Events). Auf Wails angepasst führen sie zu
+  einem Kick (blockierte Events) oder in die bestehenden Wächter, außer an den Stellen unten, die vorher
+  ungewacht waren. Alles hängt an bestehenden Schaltern; es gibt keinen neuen Config-Schlüssel.
+  * `shared.lua` bewacht `Citizen.InvokeNative2`, `Citizen.GetNative` und `Citizen.LoadNative` mit derselben
+    Herkunftsprüfung und denselben Namen wie `Citizen.InvokeNative` (`AntiCodeInjection`). `GetNative` merkt
+    sich das Handle zum Namen (schwache Tabelle), damit ein späteres `InvokeNative2(handle, …)` denselben
+    Namen meldet; `LoadNative` meldet nur Namen aus der Guard-Liste. Ein Befund `forged-callsite` wird dort
+    **bewusst ignoriert** (`reportInjectedCall(name, true)`): die Zeile eines `GetNative`-Aufrufs nennt die
+    Native nie, ehrlicher Code würde sonst gemeldet. Cfx' generierte Stubs behalten ihre eigenen Upvalue-
+    Kopien dieser drei Funktionen, es wird also nur gesehen, wer über die `Citizen`-Tabelle geht. Wer das
+    Handle schon vor dem Laden von `shared.lua` hatte, bleibt unsichtbar.
+  * Server, `AntiStateBagCrash`: ein Wert mit `__cfx_functionReference` (auch eine Ebene tiefer) oder vom Typ
+    `function` in einem vom Client geschriebenen Bag wird gelöscht und bannt den Schreiber. Das Feld hat die
+    entpackte Cfx-Funktionsreferenz nach dem Wissen des Autors, **nicht am Live-Server geprüft**. Server-
+    Resources sind wie bisher ausgenommen (`GetInvokingResource`).
+  * Client, `StateBagCrashPayload`: ein eigener Handler nur auf dem Bag des lokalen Spielers
+    (`player:<serverId>`, Registrierung erst wenn die Server-ID da ist, höchstens 20 Minuten Warten) meldet
+    eine Funktionsreferenz im Wert. Nur `replicated == true` wird beurteilt: so steht es beim bestehenden
+    `lib:progressProps`-Handler, Änderungen vom Server (ein Server-Script, das in den Bag schreibt) kommen
+    mit `false` an und werden nie gemeldet. Ein rein lokaler Schreibvorgang (`replicated == false`) bleibt
+    damit unsichtbar, genau der Fall des Wäschers; dort trägt nur der Slot-Wächter. **Livetest offen:** ob
+    ein lokales `state:set(…, true)` den Handler mit `replicated == true` auslöst, und wie `bagFilter` matcht.
+  * `slotWatch` beobachtet zusätzlich `ExecuteCommand`, `GetStateBagValue`, `SetStateBagValue` (ein durch
+    Lua ersetzter Slot wird über seinen Chunk beurteilt wie die übrigen Natives).
+  * `AntiExecutorApi` kennt `ambani`, aber in `shared.lua` nur, wenn die Tabelle auch `InjectResource` als
+    Funktion trägt: das Wort kann ein Resource-Autor als Namensraum nutzen. In Wails' eigener Runtime gilt
+    der Name allein. Namensbasiert ist das nur eine Momentaufnahme eines Executors; ein umbenannter wird
+    nicht gesehen.
+  * **Ruhend:** `vehicleTuningGuardEnabled = false` in `shared.lua`. Mit `true` kommen 14 Tuning-Natives
+    (`SetVehicleMod`, `ToggleVehicleMod`, die Farb-, Neon-, Livery-, Reifenrauch-, Fenstertönungs- und
+    Radtyp-Setter) in die Guard-Liste und werden beim Aufruf aus fremdem Code gemeldet. Die Namen stehen
+    schon in `Trusted.InstalledInjectionNativeNames`, umlegen heißt also nur die eine Konstante in
+    `shared.lua` plus Pin und Release. Erst mit Livetest an einem echten Tuning-Shop (esx_lscustoms,
+    qb-customs): sie laufen dort in Schüben, und jeder Aufruf durchläuft die Stack-Prüfung. Nicht in der
+    Liste: `SetEntityAsMissionEntity` und `TaskLeaveVehicle` (allgemein, zu häufig).
+  * **Nicht gebaut:** der „Crasher“ aus dem Menü. Der eingefügte Code war ein Native-Wäscher, kein Crasher;
+    für `AntiPlayerCrasher` (heute nur Task 67 mit Rappel-Fahrzeug) braucht es den echten Crasher-Code oder
+    ein beobachtetes Paket.
+  * Test: `scripts/test-alternate-native-guard.mjs` (echte Lua-VM, zehn abgelehnte Mutationen),
+    `scripts/test-bypass-hardening.mjs` (Bag-Handler), `scripts/test-server-lanes.mjs` (Funktionsreferenz).
 - **`Wails.IsEnabled`/`Wails.DetectionConfig`/`Wails.Report` gegen drei Bypässe gehärtet
   (Stand 2026-07-22, User-gemeldet, von Claude).** `IsEnabled` war nicht in `protectedWailsSlots` —
   `Wails.IsEnabled = function() return false end` hätte jede sauber prüfende User-Detection

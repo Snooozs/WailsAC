@@ -869,10 +869,20 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   // reported from its throttled observation instead).
   const guardNames = [...sharedGuard.matchAll(/(\w+) = (?:0x[0-9A-Fa-f]+|false)/g)].map((match) => match[1]);
   assert.ok(guardNames.length > 90, 'guard list unexpectedly short');
+  // The vehicle tuning natives are a second table that shared.lua merges into the guard only while
+  // vehicleTuningGuardEnabled is true. It ships false: flipping it needs a livetest with a real tuning
+  // shop (esx_lscustoms, qb-customs), because tuning natives run in bursts at every apply.
+  const tuningStart = sharedLua.indexOf('local vehicleTuningGuardNatives = {');
+  const tuningTable = sharedLua.slice(tuningStart, sharedLua.indexOf('\n    }\n', tuningStart));
+  const tuningNames = [...tuningTable.matchAll(/(\w+) = false/g)].map((match) => match[1]);
+  assert.equal(tuningNames.length, 14, 'vehicle tuning guard list changed');
+  assert.match(sharedLua, /local vehicleTuningGuardEnabled = false\n/, 'the vehicle tuning guard ships dormant');
+  assert.match(sharedLua, /if vehicleTuningGuardEnabled == true then\s*for nativeName in pairs\(vehicleTuningGuardNatives\) do injectionGuardNatives\[nativeName\] = false end\s*end/);
+  for (const name of tuningNames) assert.ok(!guardNames.includes(name), `${name} must not be in the active guard list while dormant`);
   assert.deepEqual(
     injectionNames.filter((name) => !['TriggerServerEvent', 'TriggerLatentServerEvent', 'TriggerEvent', 'SetPedMoveRateOverride'].includes(name)).sort(),
-    [...guardNames].sort(),
-    'shared.lua guards exactly the natives client.lua accepts reports for',
+    [...guardNames, ...tuningNames].sort(),
+    'shared.lua guards exactly the natives client.lua accepts reports for (the dormant tuning table included)',
   );
   // Every native shared.lua hooks is guarded, unless scripts call it every frame.
   const perFrame = ['SetPedMoveRateOverride', 'SetVehicleEngineTorqueMultiplier', 'SetWeaponDamageModifierThisFrame',
@@ -1006,7 +1016,12 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   const clientNames = [...clientList.slice(0, clientList.indexOf("}")).matchAll(/(\w+) = true/g)].map((match) => match[1]).sort();
   assert.ok(sharedNames.length >= 10, "executor API list unexpectedly short");
   assert.deepEqual(sharedNames, clientNames, "shared.lua and client.lua must scan for the same executor API names");
-  assert.ok(sharedNames.every((name) => name.startsWith("Macho")), "only executor-specific names; a generic name would ban legitimate scripts");
+  // Macho* names exist in no legitimate script. `ambani` is the table another executor puts in the
+  // environment, a word a resource author could use as a namespace, so shared.lua only reports it when the
+  // table also carries InjectResource.
+  assert.deepEqual(sharedNames.filter((name) => !name.startsWith("Macho")), ["ambani"],
+    "only executor-specific names; a generic name would ban legitimate scripts");
+  assert.match(sharedLua, /if apiName ~= 'ambani'\s*or originalType\(value\) == 'table' and originalType\(originalRawget\(value, 'InjectResource'\)\) == 'function'\s*then\s*executorGuard\.report\(apiName, where\)/);
   const apiExport = client.slice(client.indexOf("'ReportInstalledExecutorApi', function(apiName, where)")).slice(0, 1400);
   assert.match(apiExport, /Trusted\.ExecutorApiNames\[apiName\] ~= true\s*or \(where ~= 'global' and where ~= 'env'\)/);
   assert.match(apiExport, /if not Trusted\.admitInstalledInjectionReport\(invokingResource, true\) then return false end/);
