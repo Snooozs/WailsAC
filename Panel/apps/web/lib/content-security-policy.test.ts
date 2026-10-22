@@ -35,6 +35,18 @@ describe("content security policy", () => {
     ]);
   });
 
+  it("lets the Globe fetch its map from exactly the style, tile and imagery hosts and nothing else third-party", () => {
+    const policy = buildContentSecurityPolicy("n", false);
+    const connectSrc = policy.split("; ").find((part) => part.startsWith("connect-src "))?.split(" ") ?? [];
+    const apiOrigin = new URL(process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:3001").origin;
+    expect(connectSrc.filter((source) => source.startsWith("https://") && source !== apiOrigin)).toEqual([
+      "https://basemaps.cartocdn.com",
+      "https://tiles.basemaps.cartocdn.com",
+      "https://gibs.earthdata.nasa.gov",
+    ]);
+    expect(policy).toContain("worker-src 'self' blob:");
+  });
+
   it("creates a different base64 nonce for every response", () => {
     const first = createCspNonce();
     const second = createCspNonce();

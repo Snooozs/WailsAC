@@ -3,6 +3,8 @@ import type {
   AuditEvent,
   Ban,
   Coupon,
+  GlobeSnapshot,
+  GlobeStats,
   License,
   LicenseConfiguration,
   LicenseSettings,
@@ -227,6 +229,20 @@ export async function getPlayer(id: string): Promise<Player | null> {
 
 export async function getLivePlayers(licenseId: string): Promise<LivePlayerState[]> {
   return request(`/licenses/${licenseId}/live-players`);
+}
+
+/** Where the connected and the recently joined players come from, blurred, plus the saved country list. */
+export async function getGlobe(licenseId: string): Promise<GlobeSnapshot> {
+  return request(`/licenses/${licenseId}/globe`);
+}
+
+export async function getGlobeStats(licenseId: string): Promise<GlobeStats> {
+  return request(`/licenses/${licenseId}/globe/stats`);
+}
+
+/** Owner or platform admin only. An empty list lifts the restriction. */
+export async function saveAllowedCountries(licenseId: string, countries: string[]): Promise<{ allowedCountries: string[] }> {
+  return request(`/licenses/${licenseId}/globe/allowed-countries`, { method: "PUT", body: JSON.stringify({ countries }) });
 }
 
 export async function getScreenshotStamps(licenseId: string): Promise<ScreenshotStamp[]> {

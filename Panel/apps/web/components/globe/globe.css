@@ -1,0 +1,45 @@
+/* The circles, the warning triangles and the two notes are DOM nodes the map engine moves on every
+   frame, so they are styled here instead of with utility classes. */
+.gl-stage { --mk: oklch(0.42 0.15 26); --mk-edge: oklch(0.93 0.03 26); }
+.gl-stage .maplibregl-canvas { outline: none; }
+.gl-stage.picking .maplibregl-canvas { cursor: pointer; }
+.gl-stage .maplibregl-ctrl-attrib { background: rgba(0, 0, 0, 0.4) !important; color: rgba(255, 255, 255, 0.4) !important; font-size: 10px; border-radius: 8px 0 0 0; }
+.gl-stage .maplibregl-ctrl-attrib a { color: rgba(255, 255, 255, 0.5) !important; }
+
+.gl-mk { position: absolute; left: 0; top: 0; pointer-events: none; will-change: transform; }
+.gl-mk .gl-bub, .gl-mk .gl-pulse { position: absolute; left: 0; top: 0; width: var(--s); height: var(--s); margin: calc(var(--s) / -2) 0 0 calc(var(--s) / -2); border-radius: 50%; }
+.gl-mk .gl-bub { pointer-events: auto; cursor: pointer; background: var(--mk); border: 1.5px solid var(--mk-edge);
+  box-shadow: 0 0 0 3px color-mix(in oklab, var(--mk) 26%, transparent), 0 1px 6px rgba(0, 0, 0, 0.6); transition: transform 0.15s; }
+.gl-mk .gl-bub:hover { transform: scale(1.12); }
+.gl-mk .gl-pulse { border: 2px solid var(--mk-edge); opacity: 0; pointer-events: none; }
+.gl-mk.fresh .gl-pulse { animation: gl-ripple 1.7s ease-out infinite; }
+.gl-mk.sel .gl-bub { border-color: #fff; box-shadow: 0 0 0 5px color-mix(in oklab, var(--mk) 48%, transparent), 0 2px 10px rgba(0, 0, 0, 0.6); }
+.gl-stage.picking .gl-mk { opacity: 0.4; }
+.gl-stage.picking .gl-mk .gl-bub, .gl-stage.picking .gl-mk .gl-vpn { pointer-events: none; }
+@keyframes gl-ripple { 0% { transform: scale(1); opacity: 0.9; } 100% { transform: scale(5.5); opacity: 0; } }
+
+.gl-mk .gl-vpn { position: absolute; left: 11px; top: -10px; width: 20px; height: 20px; display: none; place-items: center; pointer-events: auto; cursor: pointer; transition: transform 0.15s; filter: drop-shadow(0 1px 3px rgba(0, 0, 0, 0.75)); }
+.gl-mk.has-vpn .gl-vpn { display: grid; }
+.gl-mk .gl-vpn:hover { transform: scale(1.18); }
+.gl-mk .gl-vpn svg { width: 18px; height: 18px; }
+
+.gl-tip, .gl-vpnnote { position: absolute; left: 0; top: 0; pointer-events: none; }
+.gl-tip { z-index: 6; opacity: 0; transition: opacity 0.12s; min-width: 190px; max-width: 260px; padding: 10px 12px; font-size: 12px; user-select: none; }
+.gl-tip.on { opacity: 1; }
+.gl-tip .t1 { font-weight: 600; font-size: 13px; display: flex; align-items: center; gap: 8px; }
+.gl-tip .t2 { color: rgba(255, 255, 255, 0.6); margin-top: 3px; }
+.gl-tip .t3 { color: rgba(255, 255, 255, 0.6); margin-top: 6px; padding-top: 6px; border-top: 1px solid rgba(255, 255, 255, 0.08); font-family: var(--font-mono, ui-monospace, monospace); font-size: 11px; }
+.gl-tip .t2 .gl-flag { vertical-align: -3px; }
+.gl-flag { width: 22px; height: 16px; border-radius: 3px; object-fit: cover; flex: none; background: rgba(255, 255, 255, 0.08); box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.2); }
+
+.gl-vpnnote { z-index: 7; display: none; align-items: center; gap: 8px; padding: 8px 12px; font-size: 12.5px; white-space: nowrap; }
+.gl-vpnnote.on { display: flex; animation: gl-pop 0.18s ease-out; }
+.gl-vpnnote svg { width: 16px; height: 16px; flex: none; }
+@keyframes gl-pop { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: none; } }
+
+.gl-feed-scroll { scrollbar-width: thin; scrollbar-color: oklch(0.5 0.17 26) transparent; }
+@keyframes gl-slide { from { opacity: 0; transform: translateY(-8px); background: oklch(0.42 0.15 26 / 0.25); } to { opacity: 1; transform: none; } }
+.gl-slide { animation: gl-slide 0.5s ease-out; }
+.gl-appear { animation: gl-pop 0.22s ease-out; }
+@keyframes gl-fade { from { opacity: 0; } to { opacity: 1; } }
+.gl-fade { animation: gl-fade 0.18s ease-out; }
