@@ -1349,7 +1349,7 @@
         healthCheckCanvas.width = HEALTH_CHECK_SAMPLE_SIZE;
         healthCheckCanvas.height = HEALTH_CHECK_SAMPLE_SIZE;
       }
-      const ctx = healthCheckCanvas.getContext('2d');
+      const ctx = healthCheckCanvas.getContext('2d', { willReadFrequently: true });
       if (!ctx) return false;
 
       const samples = HEALTH_CHECK_SAMPLE_POINTS.map(([xFraction, yFraction]) =>
