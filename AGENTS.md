@@ -251,7 +251,7 @@ Datei liest, die Verträge kennt, deren Bruch lautlos passiert:
   wird ignoriert). **Livetest offen:** meldet FXServer in `onResourceStop` für ein per Skript ausgelöstes
   `stop Wails` schon `stopping`? Sonst bleiben dabei Spieler verbunden.
 - **Owner-only-Einstellungen im Panel (2026-10-21).** Webhooks, `ShowIpAddress`, `EnableDiscordLogs`,
-  `Log*ToDiscord`, `BypassGroups`, `IgnoredScripts`, `ClientLoaderBlacklist` und in der Policy `IgnoredEvents`/
+  `Log*ToDiscord`, `BypassGroups`, `AllowedCountries`, `IgnoredScripts`, `ClientLoaderBlacklist` und in der Policy `IgnoredEvents`/
   `IgnoredExecutionPatterns` ändert nur Owner oder Plattform-Admin (`OWNER_ONLY_*` in `@wails/types`); andere
   Mitglieder sehen Webhooks maskiert. Anti-Crack-Gründe sieht nur Staff. **Bewusst offen (kein Code):**
   2FA greift beim Discord-Login nicht (better-auth prüft sie nur bei E-Mail/Username/Telefon), die
@@ -681,6 +681,45 @@ Panel/
     bis 30 s nach der letzten Anfrage, also nur während ein Panel-Browser die Seite offen hat.
     (3) Livetest nötig: dass der gemeinsame Capture ein lesbares Bild liefert (`checkGameViewHealth`) und dass
     ein Join mit offener Seite keine `Secure client transport failed`-Meldung auslöst.
+- **Globe und erlaubte Länder (2026-10-22, von Claude; Owner-Auftrag, die Länder-Sperre mit Doppelbestätigung nach
+  Regel Nr. 2; committet, nicht deployt, nie gegen einen FXServer oder einen echten Spieler gelaufen).** Seite
+  `/dashboard/server/[serverId]/globe` unter „Map“ (MapLibre-Globus, Natural-Earth-Länder, Flaggen lokal):
+  * **Datenfluss ohne Resource-Release.** Der Roster-Sync beim Join (`handlePlayers`, trägt den `ip:`-Identifier)
+    ruft `recordPlayerGeo` (`ingress-api/src/globe-store.ts`): DB-IP Lite City (`@ip-location-db/dbip-city-mmdb`,
+    CC BY 4.0, ~134 MB, wird beim ersten Lookup vollständig in den Speicher geladen, `lib/geo.ts`) liefert Land und
+    Stadtpunkt; der Punkt wird deterministisch (SHA-256 aus Lizenz-ID und IP) um höchstens 3 km verschoben
+    (`blurPoint`), gezeichnet wird ein 5-km-Gebiet. Ablage nur in Redis (`globeGeoKey`/`globeVpnKey`/`globeJoinsKey`/
+    `globeSeenKey` in `@wails/types`), nie die IP, nie Postgres. Ein nicht platzierbarer Spieler (private IP, nicht
+    gelistet) bekommt keinen Punkt und löscht einen früheren.
+  * **Recent joins zählen ab dem eigenen Join.** `handlePlayerState` ruft beim ersten Auftauchen `recordGlobeJoin`
+    (Zeit der Panel-Uhr, ZSET); `seen` (Lizenz|Epoch|BootId) verhindert, dass ein Ingress-Reconnect oder ein
+    abgelaufener Live-Snapshot einen noch verbundenen Spieler neu „joinen“ lässt. 15 Minuten
+    (`GLOBE_RECENT_JOIN_WINDOW_MS`) ab `joinedAt`, pro Spieler, kein globales Leeren; `recent` im Snapshot kommt
+    nur aus diesem Record. Spieler, die schon vor dem Panel-Deploy online waren, haben bis zum Rejoin keinen Punkt.
+  * **VPN-Dreieck ist reine Anzeige.** `lib/vpn-check.ts` fragt dieselbe Quelle wie der Anti-VPN
+    (`blackbox.ipinfo.app`) für jeden Join, **unabhängig vom `AntiVPN`-Schalter**, Antwort 6 h pro IP-Digest im Cache,
+    höchstens 6 parallel (64 Warteschlange), jeder Fehler heißt „unbekannt“, nie ein Block. **Datenschutz:**
+    Spieler-IPs gehen damit auch bei Servern mit ausgeschaltetem Anti-VPN von unserer Infrastruktur an einen
+    Drittdienst; `/privacy` nennt das.
+  * **Statistik:** Joins = `PlayerSession.joinedAt`, Bans = `Ban.bannedAt`, Kicks = AuditEvent
+    `POST /api/licenses/:id/live-players/:n/kick` mit 200. **Nur Panel-Kicks**: Kicks der Resource (Kick-only,
+    Heartbeat) haben keine Panel-Spur.
+  * **`RuntimeLicenseSettings.AllowedCountries`** (leer = aus, nie auf der Leitung; nie Default „an“, Regel Nr. 4).
+    Vier-Stellen-Vertrag erfüllt (`ingress.js` Allowlist und Validator, `server.lua` `validateRuntimeSettings` mit
+    Obergrenze `seen > 28`, `licenses.ts`, `license-configuration.ts`), zusätzlich `OWNER_ONLY`. Gespeichert wird über
+    `PUT /licenses/:id/globe/allowed-countries` (Owner oder Plattform-Admin, Policy-Pfad mit Revision), gesendet nur
+    an Resources ab `ALLOWED_COUNTRIES_SETTING_MIN_VERSION` (**steht auf 0.4.52, beim Release auf die echte
+    Versionsnummer setzen; erst Resource, dann Panel**).
+  * **Join-Block** in `playerConnecting` hinter AntiSteamBan, im Bypass-ausnehmbaren Block: `connectionCountryAllowed`
+    fragt über die neue Ingress-Nachricht `lookupCountry` (`ws-protocol.ts`, `ws.ts`, `work-rate-limits.ts` 600/min,
+    `wailsLookupCountry` in `ingress.js`) das Land der Endpoint-IP. **Jede Unsicherheit lässt den Spieler rein**
+    (kein Endpoint, Timeout, Fehler, Land unbekannt, lokales Budget 240/min ausgeschöpft); lokal Cache 5 min/2048
+    Einträge. Das lokale Budget und der Cache existieren, weil das Panel einen Socket bei Überschreiten seines
+    Arbeitsbudgets schließt. Test: `scripts/test-country-gate.mjs` (echte Lua-VM, 11 Mutationen).
+  * **Offen:** Livetest des Join-Blocks auf einem FXServer; GeoIP ist nicht exakt (Mobilfunk/CGNAT, WARP, Starlink
+    landen im falschen Land und sperren ehrliche Spieler aus); Speicher (~140 MB RSS) und Image-Größe von
+    ingress-api; CARTO-Lizenz für Style und Vektorkacheln im kommerziellen Betrieb ungeprüft; Kosovo und andere
+    Gebiete ohne eigenen ISO-Code in Natural Earth; die Karte wurde nie auf schwacher GPU gemessen.
 - **Multistream:** implementiert, aber **noch nicht gegen einen echten verbundenen Spieler getestet** –
   höchstes technisches Risiko im ganzen Feature. Video-Quelle ist `Wails/web/ui.js` (NUI-Page,
   `ui_page 'web/ui.html'`) mit einem reverse-engineerten WebGL-Trick ohne natives Modul und ohne externe

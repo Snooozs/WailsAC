@@ -3,9 +3,11 @@ import { z } from "zod";
 import { canonicalizeIpAddress } from "@wails/crypto";
 import { db, Prisma } from "@wails/database";
 import {
+  ALLOWED_COUNTRIES_MAX,
   BAN_SNAPSHOT_WIRE_LIMITS,
   DEFAULT_LICENSE_CONFIGURATION,
   fitsUtf8Bytes,
+  isCountryCode,
   isLegacyDetectionPolicy,
   legacyDetectionPolicyByteViolations,
   legacyDetectionPolicyCompatibilityErrors,
@@ -238,7 +240,7 @@ function isMissingActiveDownstreamOwner(error: unknown, licenseId: string): bool
  * so makes the dashboard invite a retry that merely creates another revision. The resource
  * reconciles the latest revision on its heartbeat/getPolicy path. Keep the missed immediate
  * delivery observable in both logs and the response header without misreporting the save. */
-async function publishCommittedPolicySnapshot(
+export async function publishCommittedPolicySnapshot(
   license: Parameters<typeof publishLicensePolicySnapshot>[0]
 ): Promise<boolean> {
   try {
@@ -420,6 +422,18 @@ const settingsRecordSchema = z
     }
     if (settings.AntiESP !== undefined && typeof settings.AntiESP !== "boolean") {
       ctx.addIssue({ code: "custom", path: ["AntiESP"], message: "Anti ESP must be a boolean." });
+    }
+    // Every entry has to be one the resource accepts: a code it rejects costs a server its whole
+    // policy snapshot, not just this list.
+    if (settings.AllowedCountries !== undefined
+      && (!Array.isArray(settings.AllowedCountries)
+        || settings.AllowedCountries.length > ALLOWED_COUNTRIES_MAX
+        || settings.AllowedCountries.some((code) => !isCountryCode(code)))) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["AllowedCountries"],
+        message: "Allowed countries must be a list of two-letter upper-case country codes.",
+      });
     }
     if (settings.TeleportDetectionThreshold !== undefined
       && !z.number().int().min(1).max(5).safeParse(settings.TeleportDetectionThreshold).success) {

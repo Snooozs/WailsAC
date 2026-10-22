@@ -1,5 +1,17 @@
 # TODO
 
+- [ ] **Livetest Globe und erlaubte Länder (Stand 2026-10-22, vor dem Deploy zwingend).** Panel-Teil und
+      Join-Block sind committet und in Vitest/Lua-VM geprüft, nichts lief gegen einen FXServer, ein Panel-Deploy
+      oder den Browser unter Last. Auf einer Testbox mit Staging-Panel: (1) Join mit echter IP: erscheint nach dem
+      Rejoin ein Punkt im richtigen Land, und fällt der Spieler exakt 15 Minuten nach seinem eigenen Join aus
+      „Recent joins“ (Panel-Neustart dazwischen darf die Zeit nicht zurücksetzen)? (2) VPN-Dreieck mit einem
+      echten VPN, Anti-VPN am Server **aus**. (3) `AllowedCountries` mit eigenem Land: Join geht, mit fremdem
+      Land: „Players from your country…“-Abweisung; Bypass-Gruppe geht trotzdem durch; lokale/unbekannte IP
+      geht durch; Ingress-Socket mitten im Join getrennt geht durch. (4) Mobilfunk-/CGNAT-Spieler im richtigen
+      Land? (5) Ingress-Speicher (~140 MB GeoIP) und Image-Größe auf dem Produktivhost prüfen, Container-Limit
+      beachten. (6) `ALLOWED_COUNTRIES_SETTING_MIN_VERSION` (0.4.52) auf die echte Versionsnummer setzen, erst
+      Resource ausrollen, dann Panel (Regel Nr. 4). (7) CARTO-Lizenz für Style/Kacheln im kommerziellen Betrieb
+      klären, sonst eigenen Kachel-Anbieter eintragen (CSP, `lib/map3d`-unabhängig).
 - [ ] **Livetest `AntiResourceHijack` und der Export-Teil von `AntiResourceStop` (Stand 2026-10-08, Beta, aus).**
       Gebaut und in einer Lua-VM geprüft (`test-export-hijack.mjs`), nie auf einem echten Client gelaufen. Die
       Prüfung hängt an drei Annahmen über Cfx, die nur ein Livetest beantwortet: (1) lässt sich ein Cfx-Export-Event

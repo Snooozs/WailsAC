@@ -1085,12 +1085,31 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
             clean[key] = copied
         elseif key == 'DisableBypassesForAdmins' then
             if type(value) ~= 'boolean' then return nil end
+        elseif key == 'AllowedCountries' then
+            if type(value) ~= 'table' or #value > 256 then return nil end
+            local copied = {}
+            local entries = 0
+            for index, entry in pairs(value) do
+                if type(index) ~= 'number'
+                    or index ~= math.floor(index)
+                    or index < 1
+                    or index > #value
+                    or type(entry) ~= 'string'
+                    or not entry:match('^[A-Z][A-Z]$')
+                then
+                    return nil
+                end
+                entries = entries + 1
+                copied[index] = entry
+            end
+            if entries ~= #value then return nil end
+            clean[key] = copied
         else
             return nil
         end
         seen = seen + 1
     end
-    if seen < 16 or seen > 27 then return nil end
+    if seen < 16 or seen > 28 then return nil end
     if clean.WailsConnectionLogs == nil then clean.WailsConnectionLogs = true end
     if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
     if clean.DevMode == nil then clean.DevMode = false end
@@ -8361,6 +8380,71 @@ function WailsSessionSecurityPrivate.connectionUsesVpn(src, deferrals)
     return Citizen.Await(result) == true
 end
 
+WailsSessionSecurityPrivate.countryLookup = {
+    cacheMs = 300000,
+    cacheMax = 2048,
+    budget = 240,
+    budgetWindowMs = 60000,
+    cache = {},
+    cacheSize = 0,
+    windowStartedAt = nil,
+    used = 0,
+}
+
+-- True unless the connecting address is positively known to be outside `allowed`. Every doubt lets
+-- the player in: no endpoint, a lookup that failed or timed out, an address the database cannot
+-- place, a malformed answer, or a burst of lookups past the local budget. A refused join that was a
+-- GeoIP gap costs a customer a player; an admitted one costs nothing the other checks do not cover.
+-- The budget keeps a connection flood from turning into lookup traffic that would trip the license
+-- server's own work limit and close the socket.
+function WailsSessionSecurityPrivate.connectionCountryAllowed(src, allowed)
+    local state = WailsSessionSecurityPrivate.countryLookup
+    local endpoint = GetPlayerEndpoint(src)
+    if type(endpoint) ~= 'string' or endpoint == '' then return true end
+
+    local now = GetGameTimer()
+    local country = nil
+    local cached = state.cache[endpoint]
+    if cached and WailsSessionSecurityPrivate.timerElapsed(now, cached.at) < state.cacheMs then
+        country = cached.country
+    else
+        if state.windowStartedAt == nil
+            or WailsSessionSecurityPrivate.timerElapsed(now, state.windowStartedAt) >= state.budgetWindowMs
+        then
+            state.windowStartedAt = now
+            state.used = 0
+        end
+        if state.used >= state.budget then
+            logDev('country lookup budget exhausted, letting the connection in')
+            return true
+        end
+        state.used = state.used + 1
+
+        local ok, result = pcall(callIngress, function(requestId)
+            ingress():wailsLookupCountry(endpoint, requestId)
+        end, 3500)
+        if not ok or type(result) ~= 'table' or result.ok ~= true or type(result.data) ~= 'table' then
+            return true
+        end
+        country = result.data.country
+        if type(country) ~= 'string' or not country:match('^[A-Z][A-Z]$') then
+            return true
+        end
+        if state.cacheSize >= state.cacheMax then
+            state.cache = {}
+            state.cacheSize = 0
+        end
+        if state.cache[endpoint] == nil then state.cacheSize = state.cacheSize + 1 end
+        state.cache[endpoint] = { country = country, at = now }
+    end
+
+    if type(country) ~= 'string' then return true end
+    for index = 1, #allowed do
+        if allowed[index] == country then return true end
+    end
+    return false
+end
+
 function WailsSessionSecurityPrivate.discordAccountTooNew(src, thresholdMs)
     local raw = GetPlayerIdentifierByType(src, 'discord')
     if type(raw) ~= 'string' or raw == '' then return false end
@@ -8434,6 +8518,13 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
             and WailsSessionSecurityPrivate.hasActiveSteamBan(src)
         then
             WailsSessionSecurityPrivate.connectionPolicyReject(deferrals, src, name, 'Your Steam account has an active VAC ban.')
+            return
+        end
+        local allowedCountries = Wails.RuntimeSettings.AllowedCountries
+        if type(allowedCountries) == 'table' and #allowedCountries > 0
+            and not WailsSessionSecurityPrivate.connectionCountryAllowed(src, allowedCountries)
+        then
+            WailsSessionSecurityPrivate.connectionPolicyReject(deferrals, src, name, 'Players from your country are not allowed to join this server.')
             return
         end
         if Wails.RuntimeSettings.AntiNewDiscordAccount == true

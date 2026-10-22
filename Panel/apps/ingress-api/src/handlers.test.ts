@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import type { License } from "@wails/database";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
@@ -26,8 +26,12 @@ import path from "node:path";
  * integration territory, out of scope for this handler-level unit suite.
  */
 
-const { redisMock, dbMock, publishLicenseEventMock, execFileMock } = vi.hoisted(() => {
+const { redisMock, dbMock, publishLicenseEventMock, execFileMock, globeStoreMock } = vi.hoisted(() => {
   return {
+    globeStoreMock: {
+      recordGlobeJoin: vi.fn(),
+      recordPlayerGeo: vi.fn(),
+    },
     redisMock: {
       set: vi.fn(),
       get: vi.fn(),
@@ -87,6 +91,12 @@ vi.mock("node:child_process", () => ({
   execFile: execFileMock,
 }));
 
+// The Globe's Redis bookkeeping has its own suite (globe-store.test.ts); here only the calls matter.
+vi.mock("./globe-store.js", () => ({
+  recordGlobeJoin: globeStoreMock.recordGlobeJoin,
+  recordPlayerGeo: globeStoreMock.recordPlayerGeo,
+}));
+
 // Static import (not top-level `await import`): Vitest hoists the vi.mock calls above all imports,
 // so the mocks are registered before handlers.js's module-level `new Redis()` / realtime import
 // runs. Top-level await would additionally trip `tsc --noEmit` (TS1309) under this package's
@@ -108,6 +118,7 @@ import {
   handleBlacklist,
   handleWebrtcClientEvent,
   handleHeartbeatWebrtcProbeRequest,
+  handleLookupCountry,
   handleNativeWatch,
   livePlayersKey,
   blacklistLicense,
@@ -123,6 +134,7 @@ import {
   resetIntegrityReferenceCache,
   resetLiveSnapshotCache,
 } from "./handlers.js";
+import { setGeoReadersForTests } from "./lib/geo.js";
 import { canonicalBundleBytes, signBundle, verifyBundleSignature } from "@wails/crypto";
 import { SCREENSHOT_MAX_JPEG_BYTES, SCREENSHOT_REDIS_TTL_SECONDS, screenshotImageKey, screenshotIndexKey, toRuntimeLicenseSettings } from "@wails/types";
 import { createHash, generateKeyPairSync } from "node:crypto";
@@ -183,6 +195,8 @@ beforeEach(() => {
   redisMock.get.mockResolvedValue(null);
   redisMock.del.mockResolvedValue(1);
   redisMock.publish.mockResolvedValue(1);
+  globeStoreMock.recordGlobeJoin.mockResolvedValue(undefined);
+  globeStoreMock.recordPlayerGeo.mockResolvedValue(undefined);
 
   dbMock.serverInfo.upsert.mockResolvedValue({
     id: "info-1",
@@ -924,6 +938,81 @@ describe("MAX_PLAYER_IDENTIFIERS — the wire limit for one player's identifier 
   });
 });
 
+describe("Globe — location record and country lookup", () => {
+  const identifiers = [
+    { type: "LICENSE", value: "license:abc" },
+    { type: "IP", value: "ip:203.0.113.9" },
+  ];
+
+  it("hands the roster's identifiers to the location record without waiting for it", async () => {
+    let finish: (() => void) | undefined;
+    globeStoreMock.recordPlayerGeo.mockReturnValueOnce(new Promise<void>((resolve) => { finish = resolve; }));
+
+    const result = await handlePlayers(fakeLicense, {
+      players: [{ playerLicense: "license:abc", playerName: "Test", identifiers }],
+    });
+
+    expect(result).toEqual({ ok: true });
+    expect(globeStoreMock.recordPlayerGeo).toHaveBeenCalledWith(redisMock, "lic-1", "license:abc", identifiers);
+    finish?.();
+  });
+
+  it("does not let a failing location record fail the roster sync", async () => {
+    globeStoreMock.recordPlayerGeo.mockRejectedValueOnce(new Error("redis down"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const result = await handlePlayers(fakeLicense, {
+      players: [{ playerLicense: "license:abc", playerName: "Test", identifiers }],
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    warn.mockRestore();
+
+    expect(result).toEqual({ ok: true });
+  });
+
+  describe("handleLookupCountry", () => {
+    const record = (country: string | null) => country === null
+      ? null
+      : { country_code: country, latitude: 50, longitude: 8 };
+    beforeEach(() => {
+      setGeoReadersForTests({
+        v4: { get: (ip: string) => record(ip === "203.0.113.9" ? "DE" : null) } as never,
+        v6: { get: (ip: string) => record(ip === "2001:db8::1" ? "FR" : null) } as never,
+      });
+    });
+    afterEach(() => setGeoReadersForTests(undefined));
+
+    it("answers with the country of a public address in any of the shapes a roster uses", async () => {
+      for (const ip of ["203.0.113.9", "ip:203.0.113.9", "::ffff:203.0.113.9", "203.0.113.9:30120"]) {
+        expect(await handleLookupCountry(fakeLicense, { ip })).toEqual({ ok: true, data: { country: "DE" } });
+      }
+      expect(await handleLookupCountry(fakeLicense, { ip: "2001:db8::1" })).toEqual({
+        ok: true,
+        data: { country: "FR" },
+      });
+    });
+
+    it("answers null, never an error, for anything it cannot place, so the resource lets the player in", async () => {
+      for (const ip of ["198.51.100.1", "not-an-ip", "999.1.1.1"]) {
+        expect(await handleLookupCountry(fakeLicense, { ip })).toEqual({ ok: true, data: { country: null } });
+      }
+      setGeoReadersForTests(null);
+      expect(await handleLookupCountry(fakeLicense, { ip: "203.0.113.9" })).toEqual({
+        ok: true,
+        data: { country: null },
+      });
+    });
+
+    it("rejects a malformed body", async () => {
+      expect(await handleLookupCountry(fakeLicense, {})).toEqual({ ok: false, error: "invalid_body" });
+      expect(await handleLookupCountry(fakeLicense, { ip: "203.0.113.9", extra: 1 })).toEqual({
+        ok: false,
+        error: "invalid_body",
+      });
+    });
+  });
+});
+
 describe("handlePlayerState — optional live-state fields (fps/speed/weapon/ammo/vehicle)", () => {
   const validPlayer = {
     id: 1,
@@ -967,6 +1056,38 @@ describe("handlePlayerState — optional live-state fields (fps/speed/weapon/amm
     expect(dbMock.playerSession.create).toHaveBeenCalledWith({
       data: { licenseId: "lic-1", playerId: "player-1" },
     });
+  });
+
+  it("starts the Globe join window for the connection the player joined with", async () => {
+    await handlePlayerState(fakeLicense, { players: [validPlayer] });
+
+    expect(globeStoreMock.recordGlobeJoin).toHaveBeenCalledTimes(1);
+    expect(globeStoreMock.recordGlobeJoin).toHaveBeenCalledWith(
+      redisMock,
+      "lic-1",
+      "license:abc123",
+      "TestPlayer",
+      { epoch: 1, bootId: RESOURCE_BOOT_ID },
+    );
+  });
+
+  it("does not let a failing Globe record cost the roster update", async () => {
+    globeStoreMock.recordGlobeJoin.mockRejectedValueOnce(new Error("redis down"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+
+    const result = await handlePlayerState(fakeLicense, { players: [validPlayer] });
+    warn.mockRestore();
+
+    expect(result).toEqual({ ok: true });
+    expect(publishLicenseEventMock).toHaveBeenCalledWith("lic-1", "player:joined", { player: validPlayer });
+  });
+
+  it("does not start a Globe window for a player who was already in the previous snapshot", async () => {
+    redisMock.get.mockResolvedValueOnce(JSON.stringify([validPlayer]));
+
+    await handlePlayerState(fakeLicense, { players: [validPlayer] });
+
+    expect(globeStoreMock.recordGlobeJoin).not.toHaveBeenCalled();
   });
 
   it("does not emit a duplicate join when the player already existed in the previous live snapshot", async () => {

@@ -458,12 +458,14 @@ export * from "./legacy-detection-policy.ts";
 export * from "./lua-obfuscation.ts";
 export * from "./utf8.ts";
 export * from "./wire-limits.ts";
+export * from "./globe.ts";
 import {
   toLegacyDetectionPolicy,
   type LegacyDetectionPolicy,
 } from "./legacy-detection-policy.ts";
 import { fitsUtf8Bytes, truncateUtf8Bytes } from "./utf8.ts";
 import { RUNTIME_SETTING_WIRE_LIMITS } from "./wire-limits.ts";
+import { ALLOWED_COUNTRIES_SETTING_MIN_VERSION, toAllowedCountries } from "./globe.ts";
 
 /** Detection toggles for one server, keyed by detection name (e.g. "Teleport", "NoClip"). */
 export type LicenseConfiguration = Record<string, boolean>;
@@ -875,6 +877,9 @@ export const OWNER_ONLY_LICENSE_SETTING_KEYS = [
   "EnableDiscordLogs",
   "LogUnbansToDiscord",
   "LogConnectionsToDiscord",
+  // Decides who may join at all, so a delegated CONFIGURATION member must not be able to lock the
+  // owner's players out.
+  "AllowedCountries",
 ] as const;
 
 /** Owner-only entries inside the LegacyDetectionPolicy object. */
@@ -1016,6 +1021,12 @@ export type RuntimeLicenseSettings = {
    * there until someone updates by hand. An empty list and an absent key mean the same thing to
    * every reader, so absence is the safe way to say it. */
   BypassGroups?: BypassGroup[];
+  /** Customer policy, off while empty: when set, only players whose connecting IP resolves to one of
+   * these ISO 3166-1 alpha-2 countries may join. A player whose country cannot be determined is let
+   * in, and a Bypass group exempts its members. Omitted entirely when empty and for resources older
+   * than ALLOWED_COUNTRIES_SETTING_MIN_VERSION, for the same reason as BypassGroups: an unknown
+   * runtime key takes the whole auth response down (see the Vier-Stellen-Vertrag in AGENTS.md). */
+  AllowedCountries?: string[];
 };
 
 /** One indivisible, versioned runtime-policy snapshot. Partial updates are deliberately not part
@@ -1142,6 +1153,14 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
   } else {
     delete result.AntiESP;
   }
+  // Like BypassGroups: an empty list is the same as an absent key to every reader, so absence is
+  // the safe way to say it.
+  const allowedCountries = toAllowedCountries(input.AllowedCountries);
+  if (allowedCountries.length > 0) {
+    result.AllowedCountries = allowedCountries;
+  } else {
+    delete result.AllowedCountries;
+  }
 
   for (const [key, defaultValue] of Object.entries(RUNTIME_LICENSE_SETTINGS_DEFAULTS)) {
     if (key === "BypassGroups") continue;
@@ -1242,6 +1261,9 @@ export function toLicensePolicySnapshot(license: {
   }
   if (!clientVersion || compareWailsVersions(clientVersion, ANTI_ESP_SETTING_MIN_VERSION) < 0) {
     delete runtimeSettings.AntiESP;
+  }
+  if (!clientVersion || compareWailsVersions(clientVersion, ALLOWED_COUNTRIES_SETTING_MIN_VERSION) < 0) {
+    delete runtimeSettings.AllowedCountries;
   }
   const legacyDetectionPolicy = toLegacyDetectionPolicy(license.settings);
   if (!clientVersion || compareWailsVersions(clientVersion, "0.2.49") < 0) {
@@ -1485,6 +1507,11 @@ export function screenshotKey(stamp: Pick<ScreenshotStamp, "serverId" | "connect
 
 export function supportsScreenshots(resourceVersion: string | null | undefined): boolean {
   return Boolean(resourceVersion) && compareWailsVersions(resourceVersion as string, SCREENSHOT_MIN_VERSION) >= 0;
+}
+
+export function supportsAllowedCountries(resourceVersion: string | null | undefined): boolean {
+  return Boolean(resourceVersion)
+    && compareWailsVersions(resourceVersion as string, ALLOWED_COUNTRIES_SETTING_MIN_VERSION) >= 0;
 }
 
 /** Base64 characters that can carry SCREENSHOT_MAX_JPEG_BYTES (every three bytes become four). */

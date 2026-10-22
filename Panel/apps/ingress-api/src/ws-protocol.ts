@@ -31,6 +31,7 @@ const MESSAGE_TYPES_WITH_PAYLOAD = new Set([
   "proposeEventRoutes",
   "reportIntegrity",
   "checkSteamBan",
+  "lookupCountry",
   "getBanEvidence",
 ] as const);
 const MESSAGE_TYPES_WITHOUT_PAYLOAD = new Set(["getBans", "getPolicy"] as const);
@@ -64,6 +65,7 @@ export type IncomingMessage = {
   | { type: "getEventRoutes" }
   | { type: "reportIntegrity"; payload: unknown }
   | { type: "checkSteamBan"; payload: unknown }
+  | { type: "lookupCountry"; payload: unknown }
   | { type: "getBanEvidence"; payload: unknown }
 );
 

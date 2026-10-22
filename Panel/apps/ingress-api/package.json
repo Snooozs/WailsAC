@@ -15,12 +15,14 @@
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@ip-location-db/dbip-city-mmdb": "^2.3.2026060513",
     "@wails/crypto": "*",
     "@wails/database": "*",
     "@wails/types": "*",
     "express": "^5.1.0",
     "express-rate-limit": "^8.5.2",
     "ioredis": "^5.4.1",
+    "maxmind": "^5.0.7",
     "proxy-addr": "^2.0.7",
     "ws": "^8.18.0",
     "zod": "^4.4.3"
