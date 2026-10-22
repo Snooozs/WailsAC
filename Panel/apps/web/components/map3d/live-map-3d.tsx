@@ -10,7 +10,7 @@ import { DEFAULT_GROUP_RADIUS, groupPlayers } from "@/lib/map3d/groups";
 import type { LivePlayerState } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const DEFAULT_LAYERS: LayerState = { style: "satelite", lighting: "day", relief: 1.4, labels: true, trails: true, heading: true, hotspot: DEFAULT_GROUP_RADIUS };
+const DEFAULT_LAYERS: LayerState = { style: "satelite", lighting: "day", relief: 0.4, labels: true, trails: true, heading: true, hotspot: DEFAULT_GROUP_RADIUS };
 
 function hasWebGl(): boolean {
   try {
