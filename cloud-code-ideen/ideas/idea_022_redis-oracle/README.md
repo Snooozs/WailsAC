@@ -19,6 +19,7 @@ tests use one node holding all slots.
 ## How it works
 
 * `src/redis-server.mjs` starts and stops the throwaway server (`startTempRedis({ extraArgs, inheritDefaults, dir })`).
+* `startTempCluster()` starts a cluster-enabled node on its own cluster-bus port: a cluster node also listens on client port + 10000 (10000 for `--port 0`), so two of them started in parallel by different test files collided and one died, which showed up as an intermittent `ECONNREFUSED` in the full run (found by the full run, not by running the files one at a time). `startTempRedis` now reports an early exit with the server's stderr instead of retrying a dead socket.
 * `src/resp.mjs` speaks RESP2 over the socket: `eval`, `get`, `set … EX/PX/NX`, hashes, sorted sets, `multi().…exec()`, `publish`,
   `subscribe`, and any other command by name.
 * `test/support.mjs` loads the real modules with `tools/load-panel-module.mjs` (`INGRESS_SRC` points the same tests at a changed copy for the

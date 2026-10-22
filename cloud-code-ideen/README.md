@@ -12,6 +12,7 @@ Start with `STATUS.md`, then `FINDINGS.md`, then the experiment READMEs.
 ```
 README.md               this file
 STATUS.md               current state, blockers, next action
+FINAL-REPORT.md         the end-of-mission report (14 items), refreshed at the end of the session
 IDEEN-REGISTER.md       every idea with status and verification level
 FINDINGS.md             confirmed facts and hypotheses about the existing product (with evidence levels)
 PROJECT-MAP.md          architecture inventory
@@ -24,7 +25,9 @@ checkpoints/LATEST.md   resume point for the next session
 
 ## Running things
 
-Requirements: Node >= 22.18 (runs `.ts` with erasable syntax directly), no `npm install`.
+Requirements: Node >= 22.18 (runs `.ts` with erasable syntax directly), no `npm install`. Several ideas use local tools when they exist and skip
+with a message when they do not: PostgreSQL 16 server binaries (throwaway cluster in `/dev/shm`), `redis-server` (throwaway instance on a unix
+socket), bash, and a Chromium/Playwright install. None of them is ever pointed at anything but its own temporary data.
 Browser tests use a Playwright install found via `npm root -g` or `$PLAYWRIGHT_MODULE` and skip with a
 message when none exists.
 

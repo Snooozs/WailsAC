@@ -1,12 +1,12 @@
 {
-  "at": "2026-10-22T10:39:29.957Z",
+  "at": "2026-10-22T11:16:25.604Z",
   "rows": [
     {
       "idea": "idea_001_cfg-doctor",
       "pass": 28,
       "fail": 0,
       "skipped": 0,
-      "seconds": "2.7",
+      "seconds": "2.2",
       "status": 0
     },
     {
@@ -14,7 +14,7 @@
       "pass": 27,
       "fail": 0,
       "skipped": 0,
-      "seconds": "2.4",
+      "seconds": "2.3",
       "status": 0
     },
     {
@@ -22,7 +22,7 @@
       "pass": 22,
       "fail": 0,
       "skipped": 0,
-      "seconds": "7.9",
+      "seconds": "7.0",
       "status": 0
     },
     {
@@ -30,7 +30,7 @@
       "pass": 14,
       "fail": 0,
       "skipped": 0,
-      "seconds": "4.8",
+      "seconds": "4.4",
       "status": 0
     },
     {
@@ -38,7 +38,7 @@
       "pass": 17,
       "fail": 0,
       "skipped": 0,
-      "seconds": "2.4",
+      "seconds": "1.9",
       "status": 0
     },
     {
@@ -46,7 +46,7 @@
       "pass": 21,
       "fail": 0,
       "skipped": 0,
-      "seconds": "3.5",
+      "seconds": "2.9",
       "status": 0
     },
     {
@@ -54,7 +54,7 @@
       "pass": 50,
       "fail": 0,
       "skipped": 0,
-      "seconds": "2.3",
+      "seconds": "2.0",
       "status": 0
     },
     {
@@ -62,7 +62,7 @@
       "pass": 27,
       "fail": 0,
       "skipped": 0,
-      "seconds": "3.6",
+      "seconds": "3.3",
       "status": 0
     },
     {
@@ -70,7 +70,7 @@
       "pass": 29,
       "fail": 0,
       "skipped": 0,
-      "seconds": "5.9",
+      "seconds": "5.7",
       "status": 0
     },
     {
@@ -78,7 +78,7 @@
       "pass": 69,
       "fail": 0,
       "skipped": 0,
-      "seconds": "52.8",
+      "seconds": "51.5",
       "status": 0
     },
     {
@@ -86,7 +86,7 @@
       "pass": 244,
       "fail": 0,
       "skipped": 0,
-      "seconds": "62.2",
+      "seconds": "59.9",
       "status": 0
     },
     {
@@ -94,7 +94,7 @@
       "pass": 49,
       "fail": 0,
       "skipped": 0,
-      "seconds": "4.1",
+      "seconds": "3.9",
       "status": 0
     },
     {
@@ -102,7 +102,7 @@
       "pass": 82,
       "fail": 0,
       "skipped": 0,
-      "seconds": "108.6",
+      "seconds": "106.8",
       "status": 0
     },
     {
@@ -110,7 +110,7 @@
       "pass": 95,
       "fail": 0,
       "skipped": 0,
-      "seconds": "3.0",
+      "seconds": "3.2",
       "status": 0
     },
     {
@@ -126,7 +126,7 @@
       "pass": 70,
       "fail": 0,
       "skipped": 2,
-      "seconds": "28.1",
+      "seconds": "28.0",
       "status": 0
     },
     {
@@ -134,20 +134,28 @@
       "pass": 65,
       "fail": 0,
       "skipped": 4,
-      "seconds": "12.6",
+      "seconds": "12.3",
       "status": 0
     },
     {
       "idea": "idea_022_redis-oracle",
-      "pass": 73,
+      "pass": 80,
       "fail": 0,
       "skipped": 0,
-      "seconds": "6.4",
+      "seconds": "7.3",
+      "status": 0
+    },
+    {
+      "idea": "idea_023_ci-gates",
+      "pass": 11,
+      "fail": 0,
+      "skipped": 0,
+      "seconds": "8.5",
       "status": 0
     }
   ],
   "total": {
-    "pass": 1092,
+    "pass": 1110,
     "fail": 0,
     "skipped": 6
   }

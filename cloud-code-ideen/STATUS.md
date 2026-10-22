@@ -1,6 +1,6 @@
 # STATUS
 
-Updated: 2026-10-22 12:35 Europe/Berlin (session started 04:03, deadline 14:00).
+Updated: 2026-10-22 13:05 Europe/Berlin (session started 04:03, deadline 14:00).
 
 ## Done (all committed and pushed to `claude/beautiful-curie-o5ac3f`)
 - Workspace, PROJECT-MAP, FINDINGS (22 confirmed items, rest marked as reported), IDEEN-REGISTER.
@@ -51,8 +51,10 @@ Updated: 2026-10-22 12:35 Europe/Berlin (session started 04:03, deadline 14:00).
   mutations caught; static Redis write ledger `REDIS-LEDGER.md`). Produced **F-043** (the production Redis snapshots to disk with its defaults:
   pending sessions with the caller IP in clear and the control-plane session keys, live data and Globe records reach `dump.rdb`), F-044
   (CROSSSLOT on Redis Cluster), F-045 (AGENTS.md vs the token script) and extended F-035 to E3.
+- IDEA-023 CI gates runner — PASSED (11 tests, 16/16 mutations caught). Runs the nine CLI gates (003, 007, 008, 014, 015, 017, 018, 019, 022) against
+  the repository as checked out in about nine seconds; found that a bare `--check` was silently ignored by the 007/008/014 CLIs (now exit 2).
 - Patches prepared, `git apply --check`-verified and proof-checked by the harnesses, **not applied**: `patches/0001` (F-001), `0002` (F-039, F-040), `0003` (F-041).
-- Total at the last full run (12:38, mutation harnesses excluded): 1092 passed, 0 failed, 6 skipped (the PROPOSED-gated tests of patches 0002/0003, which pass only on patched scripts); see `reports/last-test-run.json` (refresh with `node tools/run-all-tests.mjs`; the number in that file is the one that counts).
+- Total at the last full run (13:20, mutation harnesses excluded): 1110 passed, 0 failed, 6 skipped (the PROPOSED-gated tests of patches 0002/0003, which pass only on patched scripts); see `reports/last-test-run.json` (refresh with `node tools/run-all-tests.mjs`; the number in that file is the one that counts).
 
 ## In progress / next (in this order)
 1. Refresh `reports/last-test-run.json` (`node tools/run-all-tests.mjs`) and keep the register current.

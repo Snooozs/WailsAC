@@ -4,7 +4,7 @@
 import { after, before, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { load, redisAvailable, snapshot, sleep, hex } from './support.mjs'
-import { startTempRedis } from '../src/redis-server.mjs'
+import { startTempCluster, startTempRedis } from '../src/redis-server.mjs'
 
 const skip = !redisAvailable() && 'no local redis-server'
 
@@ -173,7 +173,7 @@ describe('socket-ownership.ts against a real Redis', { skip }, () => {
   })
 
   it('cluster: the lease and generation keys share a hash slot, the boot key does not, so acquire fails with CROSSSLOT in a cluster', async () => {
-    const cluster = await startTempRedis({ extraArgs: ['--cluster-enabled', 'yes', '--cluster-config-file', 'nodes.conf'] })
+    const cluster = await startTempCluster()
     try {
       const c = await cluster.open()
       await c.call('CLUSTER', 'ADDSLOTSRANGE', 0, 16383)

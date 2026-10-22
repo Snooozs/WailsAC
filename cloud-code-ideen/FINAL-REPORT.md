@@ -10,15 +10,15 @@ real FXServer, on production or against a real customer.
 
 ## 1. Ideas investigated
 
-22 register rows (`IDEEN-REGISTER.md`): 19 PASSED, 1 BLOCKED (anti-cheat detections), 1 DUPLICATE (011, of 003/C09), 1 REJECTED (012, wire the
-dead command palette: integration work, no design question). Also three exploration passes (panel UX, backend authorization, onboarding and
+23 register rows (`IDEEN-REGISTER.md`): 20 PASSED, 1 BLOCKED (anti-cheat detections), 1 DUPLICATE (011, of 003/C09), 1 REJECTED (012, wire the
+dead command palette: integration work, no design question). Also four exploration passes (panel UX, backend authorization, onboarding and
 messages, cross-file contracts) whose claims stayed pointers (E1) unless a later idea re-read them.
 
 ## 2. Genuinely new (checked against the repository, per the register's "New?" column)
 
 New: 001 server.cfg Doctor, 002 Console Explainer + Redactor, 004 Detection Health, 005 Player Timeline, 006 Configuration history,
 007 Route guard matrix, 010 Tier-aware export, 013 IP Pin Advisor, 014 Index coverage, 016 License expiry guard, 018 Privacy claims ledger,
-019 Environment contract, 020 Deploy script harness, 021 Ops scripts harness, 022 Redis oracle. Partly new: 003 Contract Lint (C02/C03 Panel side,
+019 Environment contract, 020 Deploy script harness, 021 Ops scripts harness, 022 Redis oracle, 023 CI gates runner. Partly new: 003 Contract Lint (C02/C03 Panel side,
 C04 and the BLIND mode are new; C01/C05–C08 duplicate existing text pins), 008 Panel scanner (jsx-a11y has related rules but is not
 installed and is blind to Base UI render triggers; the query-error and toast rules have no equivalent), 015 Migration safety linter (idea 014
 replayed migrations for indexes only), 017 Schema drift (`prisma migrate diff` does the same job where Prisma's engines install).
@@ -47,13 +47,14 @@ Every idea has a README with the question, the status, how it works, what is hel
 | 020 | `idea_020_deploy-harness` | the committed `deploy-remote.sh` run under bash with stand-in docker/curl; page tests | 70 (+2 gated) | 126 |
 | 021 | `idea_021_ops-scripts` | the four daily ops scripts run against stand-ins for docker, Drive, Discord | 65 (+4 gated) | 143 |
 | 022 | `idea_022_redis-oracle` | the ingress/server Redis Lua scripts and lifetimes on a real redis-server 7.0.15 | see `reports/last-test-run.json` | 78 |
+| 023 | `idea_023_ci-gates` | one runner for the nine CLI gates above, each with its baseline; `known` verdict for the F-001 pair | see `reports/last-test-run.json` | 16 |
 
 Totals and the per-idea counts are in `reports/last-test-run.json` (regenerate with `node tools/run-all-tests.mjs`; mutation harnesses are
 separate and slow, one at a time on four cores). "Gated" tests pass only on the patched scripts of `patches/0002` and `0003`.
 
 ## 4. What passed
 
-Everything listed in section 3 passes its own tests; the last full run was 1092+ passing, 0 failing, 6 gated skips (exact figure in
+Everything listed in section 3 passes its own tests; the last full run (13:20) was 1110 passing, 0 failing, 6 gated skips (exact figure in
 `reports/last-test-run.json`). Every mutation harness ends with zero survivors; the harnesses found real problems in the tests (stand-ins that
 did not look hard enough, a harness that executed nothing, an equivalent-mutant list that had to be pruned) and in the tools (a scanner bug where
 a constant matched inside a longer constant name, a check that held vacuously on an empty tree). "PASSED" always means the idea's own tests
@@ -69,7 +70,7 @@ pass; it never means the idea works in production.
 * **Backend / database:** index coverage, migration safety linter, schema drift on a real PostgreSQL, Redis oracle.
 * **Ops / production safety:** deploy script and daily ops scripts executed in sandboxes, environment contract.
 * **Privacy / compliance:** ledger of the privacy text against the code, with suggested wording.
-* **Developer tooling:** contract lint, `tools/` (module loader that runs real Panel TypeScript in place, throwaway PostgreSQL, browser helper,
+* **Developer tooling:** contract lint, a runner for all gates (023, which also found that a bare `--check` was silently ignored by three of the CLIs), `tools/` (module loader that runs real Panel TypeScript in place, throwaway PostgreSQL, browser helper,
   test runner).
 
 ## 6. Panel prototypes

@@ -3,7 +3,7 @@
 import { after, before, describe, it } from 'node:test'
 import assert from 'node:assert/strict'
 import { load, redisAvailable, snapshot, sleep, hex, withRedis } from './support.mjs'
-import { startTempRedis } from '../src/redis-server.mjs'
+import { startTempCluster, startTempRedis } from '../src/redis-server.mjs'
 
 const skip = !redisAvailable() && 'no local redis-server'
 
@@ -148,12 +148,14 @@ describe('session-token.ts against a real Redis', { skip }, () => {
     await redis.pexpire(st.pendingSessionKey(token), 50)
     await redis.pexpire(st.pendingSessionIndexKey('lic-1', hex('b')), 50)
     await sleep(120)
-    assert.equal(await redis.dbsize(), 0)
+    // GET, not DBSIZE: Redis deletes an expired key when it is read or on its next active-expiry pass (every 100 ms, sampled), and DBSIZE still counts the ones not yet swept.
+    assert.equal(await redis.get(st.pendingSessionKey(token)), null)
+    assert.equal(await redis.get(st.pendingSessionIndexKey('lic-1', hex('b'))), null)
     assert.deepEqual(await st.redeemSessionToken(redis, token, 'lic-1'), { status: 'unknown' })
   })
 
   it('the issue script reaches a key it was not given in KEYS (the superseded token): fine on one Redis, a CROSSSLOT error in a cluster', async () => {
-    const cluster = await startTempRedis({ extraArgs: ['--cluster-enabled', 'yes', '--cluster-config-file', 'nodes.conf'] })
+    const cluster = await startTempCluster()
     try {
       const c = await cluster.open()
       await c.call('CLUSTER', 'ADDSLOTSRANGE', 0, 16383)

@@ -9,6 +9,8 @@ import { countsByKey, renderMarkdown } from '../src/report.ts'
 
 const args = process.argv.slice(2)
 const flag = (name) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3)
+// A bare --check (or --write) compares (writes) nothing; it used to be silently ignored, which let a CI step pass without comparing.
+for (const name of ['check', 'write']) if (args.includes(`--${name}`)) { console.error(`--${name} needs a value: --${name}=<file>`); process.exit(2) }
 const panel = resolve(args.find((a) => !a.startsWith('--')) ?? new URL('../../../../Panel', import.meta.url).pathname)
 const { ts } = await loadTypeScript(panel)
 const dbDir = join(panel, 'packages/database/prisma')
