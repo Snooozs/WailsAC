@@ -167,4 +167,8 @@ E1 (reported, not verified): the items under "Reported, not verified" at the end
 6. Remaining candidates: the Redis writes of `handlers.ts` and the maintenance locks against a real Redis, an ingress-api WebSocket message
    matrix, the E1 list in `FINDINGS.md`.
 
-Written at: see the git log of this file.
+Reproducibility: at 13:33 the pushed HEAD was checked out into a clean detached worktree (nothing untracked, no cache) and `ci-gates.mjs` (8 pass, 1 known,
+0 fail) and the suites of ideas 019, 020 and 022 passed there; the worktree was removed afterwards.
+
+Written at: 2026-10-22 13:35 Europe/Berlin (deadline 14:00). Work stopped here on purpose: nothing substantial was started in the last half hour. The
+mission prompt was re-sent twice during the session without a stop instruction; it was treated as a continuation.
