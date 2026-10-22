@@ -2362,7 +2362,7 @@ do
     GetEntitySpeed = function(e) reads = reads + 1 return realSpeed(e) end
     for _ = 1, 12 do tkScan() end
     GetEntitySpeed = realSpeed
-    check('ten parked cars over twelve scans read their speed once in four scans', reads, 30)
+    check('ten parked cars over twelve scans read their speed once per telekinesisSpeedReuse + 1 scans', reads, 10 * 12 // (serverLaneState.telekinesisSpeedReuse + 1))
 end
 for phase = 0, 4 do
     tkWorld()
@@ -3999,10 +3999,10 @@ function serverLaneStateHijackMs() {
 assert.match(server, /if activeFor\(src, 'AntiBlinkTeleport', now\) then\s*local blinkOk, blinkError = pcall\(serverLaneState\.sampleBlink, src, ped, now\)[\s\S]{0,200}elseif serverLaneState\.blink\[src\] then\s*serverLaneState\.blink\[src\] = nil/,
   "the blink sampler runs on the 250ms tick only while its switch is on, and forgets its baseline when off");
 {
-  const loopStart = server.indexOf("        while true do\n            Wait(250)");
+  const loopStart = server.indexOf("        while true do\n            Wait(500)");
   const sampleAt = server.indexOf("pcall(serverLaneState.sampleBlink, src, ped, now)");
   const movementGateAt = server.indexOf("local sampleMovement = now < lastMovementAt");
-  assert.ok(loopStart > 0 && sampleAt > loopStart && movementGateAt > loopStart, "blink sampler must live in the 250ms loop");
+  assert.ok(loopStart > 0 && sampleAt > loopStart && movementGateAt > loopStart, "blink sampler must live in the 500ms loop");
   const sampleBlock = server.slice(sampleAt - 200, sampleAt);
   assert.doesNotMatch(sampleBlock, /if sampleMovement/, "blink must not be throttled to the 1s movement sample");
 }

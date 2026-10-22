@@ -322,12 +322,12 @@ if not isServer and originalType(originalTriggerEvent) == 'function' then
     originalPcall(originalTriggerEvent, installedRuntimeProbeEvent, currentResourceName)
 end
 
--- VM(NONE) only for wrappers that pass traffic through. anything that decides or reports stays virtualized
-local wailsRuntimeBootstrapPending = function() LPH_ATTRIBUTES(VM(NONE))
+-- owner rule 2026-10-22: no VM(NONE) in this file. the pass-through layer runs PRESET(FAST) like the rest
+local wailsRuntimeBootstrapPending = function() LPH_ATTRIBUTES(PRESET(FAST))
     return not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce
 end
 
-local validEventName = function(eventName) LPH_ATTRIBUTES(VM(NONE))
+local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
     return type(eventName) == 'string'
         and #eventName >= 1
         and #eventName <= 160
@@ -476,7 +476,7 @@ local function isTrustedFrameworkCallbackEvent(eventName)
     return false
 end
 
-local isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(VM(NONE))
+local isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
     return validEventName(eventName)
         and originalStringSub(eventName, 1, 13) == '__cfx_export_'
 end
@@ -632,7 +632,7 @@ if originalType(AddStateBagChangeHandler) == 'function' then
     end)
 end
 
-local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(VM(NONE))
+local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
     if not validEventName(eventName) then return false end
     if ignoredEventExact[eventName] == true
         or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
@@ -773,7 +773,7 @@ if isServer then
         return false
     end
 
-    local dispatchProtectedEvent = function(eventName, ...) LPH_ATTRIBUTES(VM(NONE))
+    local dispatchProtectedEvent = function(eventName, ...) LPH_ATTRIBUTES(PRESET(FAST))
         local sender = tonumber(source)
         if sender and sender > 0 and networkEvents[eventName] == true
             and not isIgnoredEvent(eventName)
@@ -785,7 +785,7 @@ if isServer then
         return fanoutProtectedEvent(eventName, ...)
     end
 
-    fanoutProtectedEvent = function(eventName, ...) LPH_ATTRIBUTES(VM(NONE))
+    fanoutProtectedEvent = function(eventName, ...) LPH_ATTRIBUTES(PRESET(FAST))
         local callbacks = protectedEventCallbacks[eventName]
         if type(callbacks) ~= 'table' then return nil end
         if protectedEventCallbacksDirty[eventName] == true then
@@ -891,7 +891,7 @@ if isServer then
         local ok, registration = originalPcall(
             originalAddEventHandler,
             eventName,
-            function(...) LPH_ATTRIBUTES(VM(NONE)) return dispatchProtectedEvent(eventName, ...) end
+            function(...) LPH_ATTRIBUTES(PRESET(FAST)) return dispatchProtectedEvent(eventName, ...) end
         )
         if not ok then
             protectedEventDispatchers[eventName] = nil
@@ -1546,7 +1546,7 @@ else
     end
     clientFunctionProvenance = provenance.judgeFunction
 
-    local authoritativeServerCallback = function() LPH_ATTRIBUTES(VM(NONE))
+    local authoritativeServerCallback = function() LPH_ATTRIBUTES(PRESET(FAST))
         if type(originalRawget) ~= 'function' or originalRawget(_G, 'source') ~= 65535
             or type(originalGetInvokingResource) ~= 'function'
         then
@@ -1627,7 +1627,7 @@ else
 
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
-        return function(...) LPH_ATTRIBUTES(VM(NONE))
+        return function(...) LPH_ATTRIBUTES(PRESET(FAST))
             if wailsRuntimeBootstrapPending() then return callback(...) end
             if not wailsRuntimeExportsReady then
                 dropDiagnostics.notReady(eventName)
@@ -1697,7 +1697,7 @@ else
     end
 
     if guardOnly and type(originalTriggerEvent) == 'function' then
-        TriggerEvent = function(eventName, ...) LPH_ATTRIBUTES(VM(NONE))
+        TriggerEvent = function(eventName, ...) LPH_ATTRIBUTES(PRESET(FAST))
             if originalType(eventName) == 'string' and not isCfxLocalExportEvent(eventName)
                 and installedGuardSwitches.codeInjection
                 and injectedLocalTriggerBlocked(eventName)
@@ -1722,7 +1722,7 @@ else
     end
 
     if not guardOnly and type(originalTriggerEvent) == 'function' then
-        TriggerEvent = function(eventName, ...) LPH_ATTRIBUTES(VM(NONE))
+        TriggerEvent = function(eventName, ...) LPH_ATTRIBUTES(PRESET(FAST))
             if wailsRuntimeBootstrapPending() then
                 return originalTriggerEvent(eventName, ...)
             end
@@ -1906,7 +1906,7 @@ else
     end
 
     if not guardOnly and type(originalTriggerServerEvent) == 'function' then
-        TriggerServerEvent = function(eventName, ...) LPH_ATTRIBUTES(VM(NONE))
+        TriggerServerEvent = function(eventName, ...) LPH_ATTRIBUTES(PRESET(FAST))
             if wailsRuntimeBootstrapPending() then
                 return bootstrapServerSend(originalTriggerServerEvent, eventName, nil, false, ...)
             end
@@ -1919,7 +1919,7 @@ else
         end
     end
     if not guardOnly and type(originalTriggerLatentServerEvent) == 'function' then
-        TriggerLatentServerEvent = function(eventName, bps, ...) LPH_ATTRIBUTES(VM(NONE))
+        TriggerLatentServerEvent = function(eventName, bps, ...) LPH_ATTRIBUTES(PRESET(FAST))
             if wailsRuntimeBootstrapPending() then
                 return bootstrapServerSend(originalTriggerLatentServerEvent, eventName, bps, true, ...)
             end
@@ -2028,7 +2028,7 @@ else
         return nil
     end
 
-    bridge.eligible = function(eventName, payload) LPH_ATTRIBUTES(VM(NONE))
+    bridge.eligible = function(eventName, payload) LPH_ATTRIBUTES(PRESET(FAST))
         if originalType(payload) ~= 'string' or not validEventName(eventName) then return false end
         if not refreshEventSubstitution() then return false end
         if unconvertEvent(eventName) ~= nil then return false end
@@ -2036,7 +2036,7 @@ else
     end
 
     if bridge.layoutOk then
-        rawset(_G, 'TriggerServerEventInternal', function(eventName, payload, payloadLength) LPH_ATTRIBUTES(VM(NONE))
+        rawset(_G, 'TriggerServerEventInternal', function(eventName, payload, payloadLength) LPH_ATTRIBUTES(PRESET(FAST))
             if not bridge.eligible(eventName, payload) then
                 return bridge.raw(eventName, payload, payloadLength)
             end
@@ -2049,7 +2049,7 @@ else
             end
             return bridge.sendManaged(false, eventName, payload, nil)
         end)
-        rawset(_G, 'TriggerLatentServerEventInternal', function(eventName, payload, payloadLength, bps) LPH_ATTRIBUTES(VM(NONE))
+        rawset(_G, 'TriggerLatentServerEventInternal', function(eventName, payload, payloadLength, bps) LPH_ATTRIBUTES(PRESET(FAST))
             if not bridge.eligible(eventName, payload) then
                 return bridge.rawLatent(eventName, payload, payloadLength, bps)
             end
@@ -2082,7 +2082,7 @@ local persistentObservationNatives = {
     NetworkSetTalkerProximity = true, MumbleSetAudioOutputDistance = true,
 }
 
-local observationDetailKey = function(nativeName, detail) LPH_ATTRIBUTES(VM(NONE))
+local observationDetailKey = function(nativeName, detail) LPH_ATTRIBUTES(PRESET(FAST))
     if originalType(detail) == 'table' and detail.x ~= nil and detail.y ~= nil then
         return originalTostring(originalMathFloor((tonumber(detail.x) or 0) / 10)) .. ':'
             .. originalTostring(originalMathFloor((tonumber(detail.y) or 0) / 10))
@@ -2102,7 +2102,7 @@ local observationDetailKey = function(nativeName, detail) LPH_ATTRIBUTES(VM(NONE
     return originalTostring(detail)
 end
 
-local vehicleStateDetail = function(vehicle, value) LPH_ATTRIBUTES(VM(NONE))
+local vehicleStateDetail = function(vehicle, value) LPH_ATTRIBUTES(PRESET(FAST))
     local entityNetId = nil
     if originalType(NetworkGetNetworkIdFromEntity) == 'function' and vehicle and vehicle ~= 0 then
         local ok, result = originalPcall(NetworkGetNetworkIdFromEntity, vehicle)
@@ -2112,14 +2112,14 @@ local vehicleStateDetail = function(vehicle, value) LPH_ATTRIBUTES(VM(NONE))
 end
 
 local hookArgument = {
-    first = function(value) LPH_ATTRIBUTES(VM(NONE)) return value end,
-    second = function(_, value) LPH_ATTRIBUTES(VM(NONE)) return value end,
-    third = function(_, _, value) LPH_ATTRIBUTES(VM(NONE)) return value end,
-    fourth = function(_, _, _, value) LPH_ATTRIBUTES(VM(NONE)) return value end,
-    fifth = function(_, _, _, _, value) LPH_ATTRIBUTES(VM(NONE)) return value end,
-    yes = function() LPH_ATTRIBUTES(VM(NONE)) return true end,
-    no = function() LPH_ATTRIBUTES(VM(NONE)) return false end,
-    toggle = function(_, value) LPH_ATTRIBUTES(VM(NONE))
+    first = function(value) LPH_ATTRIBUTES(PRESET(FAST)) return value end,
+    second = function(_, value) LPH_ATTRIBUTES(PRESET(FAST)) return value end,
+    third = function(_, _, value) LPH_ATTRIBUTES(PRESET(FAST)) return value end,
+    fourth = function(_, _, _, value) LPH_ATTRIBUTES(PRESET(FAST)) return value end,
+    fifth = function(_, _, _, _, value) LPH_ATTRIBUTES(PRESET(FAST)) return value end,
+    yes = function() LPH_ATTRIBUTES(PRESET(FAST)) return true end,
+    no = function() LPH_ATTRIBUTES(PRESET(FAST)) return false end,
+    toggle = function(_, value) LPH_ATTRIBUTES(PRESET(FAST))
         if isServer then return value end
         return (value == true or value == 1) and 1 or 0
     end,
@@ -2173,7 +2173,7 @@ local function sendObservation(action, nativeName, target, detail)
     end)
 end
 
-local observe = function(action, nativeName, target, detail) LPH_ATTRIBUTES(VM(NONE))
+local observe = function(action, nativeName, target, detail) LPH_ATTRIBUTES(PRESET(FAST))
     if not wailsRuntimeExportsReady then return end
     local now = GetGameTimer()
     if action ~= 'entity' then
@@ -2198,15 +2198,15 @@ local observe = function(action, nativeName, target, detail) LPH_ATTRIBUTES(VM(N
     sendObservation(action, nativeName, target, detail)
 end
 
-local clientPed = function(entity) LPH_ATTRIBUTES(VM(NONE))
+local clientPed = function(entity) LPH_ATTRIBUTES(PRESET(FAST))
     return not isServer and entity == PlayerPedId() and entity or nil
 end
 
-local clientPlayer = function(player) LPH_ATTRIBUTES(VM(NONE))
+local clientPlayer = function(player) LPH_ATTRIBUTES(PRESET(FAST))
     return not isServer and player == PlayerId() and player or nil
 end
 
-local serverPlayerForPed = function(ped) LPH_ATTRIBUTES(VM(NONE))
+local serverPlayerForPed = function(ped) LPH_ATTRIBUTES(PRESET(FAST))
     if not isServer or not ped or ped == 0 or type(IsPedAPlayer) ~= 'function'
         or not IsPedAPlayer(ped) or type(NetworkGetEntityOwner) ~= 'function'
     then
@@ -2215,12 +2215,12 @@ local serverPlayerForPed = function(ped) LPH_ATTRIBUTES(VM(NONE))
     return NetworkGetEntityOwner(ped)
 end
 
-local playerPedTarget = function(ped) LPH_ATTRIBUTES(VM(NONE))
+local playerPedTarget = function(ped) LPH_ATTRIBUTES(PRESET(FAST))
     if isServer then return serverPlayerForPed(ped) end
     return clientPed(ped)
 end
 
-local playerTarget = function(player) LPH_ATTRIBUTES(VM(NONE))
+local playerTarget = function(player) LPH_ATTRIBUTES(PRESET(FAST))
     if isServer then
         local target = tonumber(player)
         return target and target > 0 and GetPlayerName(target) ~= nil and target or nil
@@ -2228,7 +2228,7 @@ local playerTarget = function(player) LPH_ATTRIBUTES(VM(NONE))
     return clientPlayer(player)
 end
 
-local vehicleTarget = function(vehicle) LPH_ATTRIBUTES(VM(NONE))
+local vehicleTarget = function(vehicle) LPH_ATTRIBUTES(PRESET(FAST))
     if not vehicle or vehicle == 0 then return nil end
     if isServer then
         if type(NetworkGetEntityOwner) == 'function' then
@@ -2248,7 +2248,7 @@ local function installHook(nativeName, action, predicate, detailResolver)
     if not isServer and provenanceCheckedNatives[nativeName] ~= true then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
-    _G[nativeName] = function(...) LPH_ATTRIBUTES(VM(NONE))
+    _G[nativeName] = function(...) LPH_ATTRIBUTES(PRESET(FAST))
         local target = true
         if predicate then
             local ok, result = pcall(predicate, ...)
@@ -2271,24 +2271,24 @@ local function installEntityIntentHook(nativeName, modelResolver)
     if not isServer then return end
     local original = _G[nativeName]
     if type(original) ~= 'function' then return end
-    _G[nativeName] = function(...) LPH_ATTRIBUTES(VM(NONE))
+    _G[nativeName] = function(...) LPH_ATTRIBUTES(PRESET(FAST))
         local ok, model = pcall(modelResolver, ...)
         if ok and model ~= nil then observe('entity', nativeName, true, model) end
         return original(...)
     end
 end
 
-local entityModel = function(entity) LPH_ATTRIBUTES(VM(NONE))
+local entityModel = function(entity) LPH_ATTRIBUTES(PRESET(FAST))
     if type(GetEntityModel) ~= 'function' or not entity or entity == 0 then return nil end
     return GetEntityModel(entity)
 end
 
-local coordinateDestination = function(_, x, y, z) LPH_ATTRIBUTES(VM(NONE))
+local coordinateDestination = function(_, x, y, z) LPH_ATTRIBUTES(PRESET(FAST))
     x, y, z = tonumber(x), tonumber(y), tonumber(z)
     if isServer or not x or not y or not z then return nil end
     return { x = x, y = y, z = z }
 end
-local vehicleDestination = function(_, vehicle) LPH_ATTRIBUTES(VM(NONE))
+local vehicleDestination = function(_, vehicle) LPH_ATTRIBUTES(PRESET(FAST))
     if isServer or type(GetEntityCoords) ~= 'function' or not vehicle or vehicle == 0 then return nil end
     local ok, coords = pcall(GetEntityCoords, vehicle)
     if not ok or coords == nil then return nil end
@@ -2298,7 +2298,7 @@ installHook('SetPedCoordsKeepVehicle', 'movement', playerPedTarget, coordinateDe
 for _, nativeName in ipairs({ 'SetPedIntoVehicle', 'TaskWarpPedIntoVehicle' }) do
     installHook(nativeName, 'movement', playerPedTarget, vehicleDestination)
 end
-local movedPlayerTarget = function(entity) LPH_ATTRIBUTES(VM(NONE))
+local movedPlayerTarget = function(entity) LPH_ATTRIBUTES(PRESET(FAST))
     if not isServer then
         local ped = PlayerPedId()
         if entity == ped then return entity end
@@ -2343,7 +2343,7 @@ end
 installHook('SetEntityProofs', 'protection', playerPedTarget, function(
     _, bulletProof, fireProof, explosionProof, collisionProof, meleeProof,
     steamProof, p7, drownProof
-) LPH_ATTRIBUTES(VM(NONE))
+) LPH_ATTRIBUTES(PRESET(FAST))
     return {
         bulletProof = bulletProof, fireProof = fireProof, explosionProof = explosionProof,
         collisionProof = collisionProof, meleeProof = meleeProof, steamProof = steamProof,
@@ -2359,7 +2359,7 @@ for _, nativeName in ipairs({ 'RestorePlayerStamina', 'ResetPlayerStamina' }) do
     installHook(nativeName, 'stamina', playerTarget)
 end
 if not isServer then
-    local ammoState = function(_, toggle, weapon) LPH_ATTRIBUTES(VM(NONE))
+    local ammoState = function(_, toggle, weapon) LPH_ATTRIBUTES(PRESET(FAST))
         return { on = toggle == true or toggle == 1, weapon = weapon }
     end
     installHook('SetPedInfiniteAmmo', 'weapon', playerPedTarget, ammoState)
@@ -2367,7 +2367,7 @@ if not isServer then
 end
 if not isServer then
     local speedObservedAt = {}
-    local boostedTarget = function(nativeName, target, value) LPH_ATTRIBUTES(VM(NONE))
+    local boostedTarget = function(nativeName, target, value) LPH_ATTRIBUTES(PRESET(FAST))
         value = tonumber(value)
         if not target or not value or value <= 1.0 then return nil end
         local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
@@ -2376,13 +2376,13 @@ if not isServer then
         speedObservedAt[nativeName] = now
         return target
     end
-    installHook('SetRunSprintMultiplierForPlayer', 'stamina', function(player, multiplier) LPH_ATTRIBUTES(VM(NONE))
+    installHook('SetRunSprintMultiplierForPlayer', 'stamina', function(player, multiplier) LPH_ATTRIBUTES(PRESET(FAST))
         return boostedTarget('SetRunSprintMultiplierForPlayer', clientPlayer(player), multiplier)
     end)
-    installHook('SetSwimMultiplierForPlayer', 'stamina', function(player, multiplier) LPH_ATTRIBUTES(VM(NONE))
+    installHook('SetSwimMultiplierForPlayer', 'stamina', function(player, multiplier) LPH_ATTRIBUTES(PRESET(FAST))
         return boostedTarget('SetSwimMultiplierForPlayer', clientPlayer(player), multiplier)
     end)
-    installHook('SetPedMoveRateOverride', 'stamina', function(ped, rate) LPH_ATTRIBUTES(VM(NONE))
+    installHook('SetPedMoveRateOverride', 'stamina', function(ped, rate) LPH_ATTRIBUTES(PRESET(FAST))
         return boostedTarget('SetPedMoveRateOverride', clientPed(ped), rate)
     end)
 end
@@ -2399,7 +2399,7 @@ for _, nativeName in ipairs({
 }) do
     installHook(nativeName, 'vehicle', vehicleTarget, vehicleStateDetail)
 end
-installHook('SetVehicleHandlingFloat', 'vehicle', vehicleTarget, function(vehicle, _, field, value) LPH_ATTRIBUTES(VM(NONE))
+installHook('SetVehicleHandlingFloat', 'vehicle', vehicleTarget, function(vehicle, _, field, value) LPH_ATTRIBUTES(PRESET(FAST))
     local detail = vehicleStateDetail(vehicle, value)
     detail.field = field
     return detail
@@ -2431,7 +2431,7 @@ if not isServer then
         'SetWeaponDamageModifier', 'SetWeaponDamageModifierThisFrame', 'N_0x4757f00bc6323cfe',
         'SetWeaponRecoilShakeAmplitude',
     }) do
-        installHook(nativeName, 'weapon', nil, function(weaponHash, value) LPH_ATTRIBUTES(VM(NONE))
+        installHook(nativeName, 'weapon', nil, function(weaponHash, value) LPH_ATTRIBUTES(PRESET(FAST))
             return { weaponHash = weaponHash, value = value }
         end)
     end
@@ -2453,7 +2453,7 @@ if not isServer then
     }) do
         local original = _G[nativeName]
         if not guardOnly and type(original) == 'function' then
-            _G[nativeName] = function(cameraType, ...) LPH_ATTRIBUTES(VM(NONE))
+            _G[nativeName] = function(cameraType, ...) LPH_ATTRIBUTES(PRESET(FAST))
                 local handle = original(cameraType, ...)
                 pcall(observe, 'camera', nativeName, true, { handle = handle, cameraType = cameraType })
                 return handle
@@ -2462,7 +2462,7 @@ if not isServer then
     end
     installHook('DestroyCam', 'camera', nil, hookArgument.first)
     installHook('DestroyAllCams', 'camera')
-    installHook('RenderScriptCams', 'camera', nil, function(render, ease, easeTime) LPH_ATTRIBUTES(VM(NONE))
+    installHook('RenderScriptCams', 'camera', nil, function(render, ease, easeTime) LPH_ATTRIBUTES(PRESET(FAST))
         return { toggle = render, ease = ease, easeTime = easeTime }
     end)
     installHook('NetworkSetInSpectatorMode', 'camera', nil, hookArgument.first)
@@ -2593,7 +2593,7 @@ if not isServer then
         if hash then injectionGuardHashes[hash] = nativeName end
         local original = _G[nativeName]
         if originalType(original) == 'function' then
-            _G[nativeName] = function(...) LPH_ATTRIBUTES(VM(NONE))
+            _G[nativeName] = function(...) LPH_ATTRIBUTES(PRESET(FAST))
                 if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
                     reportInjectedCall(nativeName)
                 end
@@ -2603,7 +2603,7 @@ if not isServer then
     end
     local originalInvokeNative = originalCitizenInternals.InvokeNative
     if originalType(originalInvokeNative) == 'function' and originalType(Citizen) == 'table' then
-        local guardedInvokeNative = function(hash, ...) LPH_ATTRIBUTES(VM(NONE))
+        local guardedInvokeNative = function(hash, ...) LPH_ATTRIBUTES(PRESET(FAST))
             if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
                 local nativeName = injectionGuardHashes[hash]
                 if nativeName == nil and originalType(hash) == 'string' then
@@ -2628,7 +2628,7 @@ if not isServer then
         end
         local originalInvokeNative2 = originalCitizenInternals.InvokeNative2
         if originalType(originalInvokeNative2) == 'function' then
-            local guardedInvokeNative2 = function(handle, ...) LPH_ATTRIBUTES(VM(NONE))
+            local guardedInvokeNative2 = function(handle, ...) LPH_ATTRIBUTES(PRESET(FAST))
                 if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
                     local nativeName = nativeHandleNames[handle]
                     if nativeName == nil then nativeName = guardedNameForHash(handle) end
@@ -2640,7 +2640,7 @@ if not isServer then
         end
         local originalGetNative = originalRawget(Citizen, 'GetNative')
         if originalType(originalGetNative) == 'function' then
-            local guardedGetNative = function(hash, ...) LPH_ATTRIBUTES(VM(NONE))
+            local guardedGetNative = function(hash, ...) LPH_ATTRIBUTES(PRESET(FAST))
                 local handle = originalGetNative(hash, ...)
                 local nativeName = guardedNameForHash(hash)
                 if nativeName ~= nil then
@@ -2658,7 +2658,7 @@ if not isServer then
         end
         local originalLoadNative = originalRawget(Citizen, 'LoadNative')
         if originalType(originalLoadNative) == 'function' then
-            local guardedLoadNative = function(name, ...) LPH_ATTRIBUTES(VM(NONE))
+            local guardedLoadNative = function(name, ...) LPH_ATTRIBUTES(PRESET(FAST))
                 if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection
                     and originalType(name) == 'string' and injectionGuardNatives[name] ~= nil
                 then
@@ -2744,7 +2744,7 @@ if not isServer then
     end
     function executorGuard.wrap(kind, original)
         if originalType(original) ~= 'function' then return nil end
-        return function(...) LPH_ATTRIBUTES(VM(NONE))
+        return function(...) LPH_ATTRIBUTES(PRESET(FAST))
             if wailsRuntimeExportsReady
                 and (installedGuardSwitches.threadInjection or installedGuardSwitches.executorApi)
             then
@@ -2877,12 +2877,12 @@ if not isServer then
 
     local wailsAliveHeartbeat = type(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
     originalPcall(function()
-        originalExports('WailsIsAlive', function() LPH_ATTRIBUTES(VM(NONE))
+        originalExports('WailsIsAlive', function() LPH_ATTRIBUTES(PRESET(FAST))
             return true, wailsAliveHeartbeat
         end)
     end)
     if originalType(originalCreateThread) == 'function' and originalType(originalWait) == 'function' then
-        originalCreateThread(function() LPH_ATTRIBUTES(VM(NONE))
+        originalCreateThread(function() LPH_ATTRIBUTES(PRESET(FAST))
             local tick = 0
             while true do
                 originalWait(1000)

@@ -195,7 +195,7 @@ assert.match(client, /enabled\('AntiInfiniteStamina'\) and not hasGrant\('stamin
 assert.match(client, /native\('IsPedSprinting', false, ped\)/);
 assert.match(client, /local stamina = native\('GetPlayerSprintStaminaRemaining', 0, playerId\)/);
 assert.match(client, /state\.stamina = stamina >= 99\.5 and \(state\.stamina \+ 1\) or 0/);
-assert.match(client, /state\.stamina >= 8 then report\('AntiInfiniteStamina'/);
+assert.match(client, /state\.stamina >= 5 then report\('AntiInfiniteStamina'/);
 for (const strikeKey of [
   "ammo-total:", "health-refill", "vehicle-teleport", "vehicle-plate", "voice-range",
 ]) {
@@ -260,7 +260,7 @@ assert.match(sharedLua, /weaponHash = weaponHash, value = value/);
 // argument pickers since 2026-10-02.
 assert.match(sharedLua, /installHook\('RequestStreamedTextureDict', 'ui', nil, hookArgument\.first\)/);
 assert.match(sharedLua, /installHook\(nativeName, 'voice', nil, hookArgument\.first\)/);
-assert.match(sharedLua, /first = function\(value\) LPH_ATTRIBUTES\(VM\(NONE\)\) return value end,\s*\n\s*second = function\(_, value\) LPH_ATTRIBUTES\(VM\(NONE\)\) return value end,\s*\n\s*third = function\(_, _, value\) LPH_ATTRIBUTES\(VM\(NONE\)\) return value end,\s*\n\s*fourth = function\(_, _, _, value\) LPH_ATTRIBUTES\(VM\(NONE\)\) return value end,\s*\n\s*fifth = function\(_, _, _, _, value\) LPH_ATTRIBUTES\(VM\(NONE\)\) return value end,\s*\n\s*yes = function\(\) LPH_ATTRIBUTES\(VM\(NONE\)\) return true end,\s*\n\s*no = function\(\) LPH_ATTRIBUTES\(VM\(NONE\)\) return false end,/);
+assert.match(sharedLua, /first = function\(value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return value end,\s*\n\s*second = function\(_, value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return value end,\s*\n\s*third = function\(_, _, value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return value end,\s*\n\s*fourth = function\(_, _, _, value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return value end,\s*\n\s*fifth = function\(_, _, _, _, value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return value end,\s*\n\s*yes = function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return true end,\s*\n\s*no = function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return false end,/);
 assert.match(sharedJs, /wrapEntityIntent\("AddExplosion"/);
 assert.match(sharedJs, /\(weaponHash, value\) => \(\{ weaponHash, value \}\)/);
 assert.match(sharedLua, /RenderScriptCams'.*toggle = render, ease = ease, easeTime = easeTime/s);
@@ -362,7 +362,7 @@ assert.doesNotMatch(magnetoPoolLoop, /'magneto-airborne'/, "Magneto airborne mus
 assert.doesNotMatch(magnetoPoolLoop, /IsEntityUpsidedown/, "an inverted car is not Magneto evidence");
 assert.match(
   client.slice(magnetoPoolEnd, magnetoPoolEnd + 800),
-  /if magnetoHeld then\s+confirm\(\s+'Magneto', 'magneto-airborne', 3, 6000,/,
+  /if magnetoHeld then\s+confirm\(\s+'Magneto', 'magneto-airborne', 3, 12000,/,
 );
 // Magneto attach-to-ped: the vehicle the ped rides is tied to it by the game (a motorcycle in a wheelie
 // reports the ped), which banned honest riders. The ridden vehicle (current, and the one the sampler saw
@@ -375,8 +375,8 @@ assert.match(
 );
 assert.match(
   magnetoPoolLoop,
-  /if magnetoOn and vehicle ~= ownVehicle and vehicle ~= sampledVehicle\s+and native\('GetEntityAttachedTo', 0, vehicle\) == ped\s+then\s+confirm\(\s+'Magneto', 'magneto', 3, 6000,/,
-  "Magneto attach-to-ped must skip the ridden vehicle and keep the 3-in-6s strike",
+  /if magnetoOn and vehicle ~= ownVehicle and vehicle ~= sampledVehicle\s+and native\('GetEntityAttachedTo', 0, vehicle\) == ped\s+then\s+confirm\(\s+'Magneto', 'magneto', 3, 12000,/,
+  "Magneto attach-to-ped must skip the ridden vehicle and keep the 3-in-12s strike",
 );
 assert.match(server, /return state\.count >= limit, state\.count/);
 assert.match(server, /stageDisconnectedBan/);
@@ -1133,7 +1133,7 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   }
   assert.match(body, /trustedBanPlayer\('NoClip'/);
   assert.doesNotMatch(client, /isDetectionEnabled\('AntiFrozenNoClip'\)|trustedBanPlayer\('AntiFrozenNoClip'/, 'no switch or report type of its own');
-  assert.match(client, /local FROZEN_FLIGHT_MIN_STEP = 2\.0\s*local FROZEN_FLIGHT_SAMPLES = 3/);
+  assert.match(client, /local FROZEN_FLIGHT_MIN_STEP = 4\.0\s*local FROZEN_FLIGHT_SAMPLES = 3/);
 }
 assert.doesNotMatch(server, /AntiFrozenNoClip/);
 assert.doesNotMatch(sharedTypes, /AntiFrozenNoClip/);
@@ -1162,14 +1162,17 @@ assert.doesNotMatch(sharedTypes, /AntiFrozenNoClip/);
   const entries = [...caps.matchAll(/(\w+) = \{ ms = (\d+), samples = (\d+) \}/g)];
   assert.deepEqual(entries.map((entry) => entry[1]).sort(), ['climb', 'fall', 'getup', 'jump', 'ragdoll', 'vault']);
   for (const [, name, ms, samples] of entries) {
-    // One long worker stall must never look like a long state: several samples are always required.
-    assert.ok(Number(samples) >= 4, `${name} needs at least four consecutive samples`);
+    // One long worker stall must never look like a long state: several samples are always required. The jump run
+    // is the one exception, three samples (Owner 2026-10-22, with the worker at ~2 s three samples already span
+    // the 4 s cap); the gap that ends a run below keeps a stall from filling it.
+    const minimumSamples = name === "jump" ? 3 : 4;
+    assert.ok(Number(samples) >= minimumSamples, `${name} needs at least ${minimumSamples} consecutive samples`);
     assert.ok(Number(ms) >= 4000, `${name} cap must not drop below the 4s jump ceiling`);
   }
-  // The gap that ends a run must exceed two polls of the slowest worker cadence (850-1150ms), or a
+  // The gap that ends a run must exceed two polls of the slowest worker cadence (1700-2300ms), or a
   // single late tick would reset every run and the lane would silently never fire.
   const gap = Number(client.match(/local STATE_RUN_MAX_GAP_MS = (\d+)/)[1]);
-  assert.ok(gap >= 2 * 1150, 'run gap must exceed two slow polls');
+  assert.ok(gap >= 2 * 2300, 'run gap must exceed two slow polls');
 }
 assert.doesNotMatch(server, /AntiMovementStateAbuse/);
 assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
@@ -1193,7 +1196,7 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
   // answers false while the switch is off, so the switch read changes nothing but the cost.
   assert.match(sharedLua, /local function injectedLocalTriggerBlocked\(eventName\)\s*if not wailsRuntimeExportsReady or not installedGuardSwitches\.codeInjection/);
   assert.match(sharedLua, /if isCfxLocalExportEvent\(eventName\) or isIgnoredEvent\(eventName\) then\s*return originalTriggerEvent\(eventName, \.\.\.\)\s*end\s*if installedGuardSwitches\.codeInjection and injectedLocalTriggerBlocked\(eventName\) then\s*return nil\s*end/);
-  assert.match(sharedLua, /if guardOnly and type\(originalTriggerEvent\) == 'function' then\s*TriggerEvent = function\(eventName, \.\.\.\) LPH_ATTRIBUTES\(VM\(NONE\)\)\s*if originalType\(eventName\) == 'string' and not isCfxLocalExportEvent\(eventName\)\s*and installedGuardSwitches\.codeInjection\s*and injectedLocalTriggerBlocked\(eventName\)/);
+  assert.match(sharedLua, /if guardOnly and type\(originalTriggerEvent\) == 'function' then\s*TriggerEvent = function\(eventName, \.\.\.\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)\s*if originalType\(eventName\) == 'string' and not isCfxLocalExportEvent\(eventName\)\s*and installedGuardSwitches\.codeInjection\s*and injectedLocalTriggerBlocked\(eventName\)/);
 }
 
 // A weapon handed over by injected code must not mint an attribution while AntiCodeInjection is on.

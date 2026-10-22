@@ -13,6 +13,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const toLf = (text) => text.split("\r\n").join("\n");

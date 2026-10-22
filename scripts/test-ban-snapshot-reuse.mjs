@@ -13,6 +13,8 @@ import vm from "node:vm";
 import nodeCrypto from "node:crypto";
 import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const serverLua = fs.readFileSync(path.join(ROOT, "Wails/stuff/server/server.lua"), "utf8").replace(/\r\n/g, "\n");

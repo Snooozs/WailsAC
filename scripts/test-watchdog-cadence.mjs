@@ -130,13 +130,15 @@ const windowMs2s = Number(flushMatch[1]);
   // Since 2026-10-02 both watchdogs tick many times per period, and the pulse advances once per
   // window of NATIVE_SLOT_GUARD_INTERVAL_MS (when every tick of the window ran). That window must stay
   // well inside the server's security-pulse stall window, or a slow sweep reads as a dead watchdog.
-  // The margin was 10x at the 2s window; with the owner's 5s window (2026-10-02) it is 6x, so the
-  // floor is 5x: four full windows plus one late one still advance the pulse in time.
+  // The margin was 10x at the 2s window and 6x at the 5s window (2026-10-02); the owner's 10s window
+  // (2026-10-22, the longest self-protection interval he allows) leaves 3x, so the floor is 3x: two
+  // full windows plus one late one still advance the pulse in time. Do not lower it further, and do not
+  // lengthen the window without raising the server's pulse timeout first.
   const server = fs.readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8");
   const stall = server.match(/^local HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS = (\d+)$/m);
   assert.ok(stall, "could not read HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS");
   assert.ok(
-    windowMs2s * 5 <= Number(stall[1]),
+    windowMs2s * 3 <= Number(stall[1]),
     `watchdog pulse window ${windowMs2s}ms is too close to the ${stall[1]}ms pulse stall window`,
   );
   // The window is a whole number of periods' sub-divisions, or the window steps drift against the

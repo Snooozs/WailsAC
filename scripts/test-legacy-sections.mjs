@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { lua, lauxlib, lualib, to_luastring } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const client = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 
@@ -11,7 +13,7 @@ const SECTIONS = [
   "vehiclePool", "isolatedVehicle", "voice",
 ].map((name) => `legacy:${name}`);
 
-const threadStart = client.indexOf("    threadRuntime.create(function()\n        local weaponOwnershipContext");
+const threadStart = client.indexOf("    threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))\n        local weaponOwnershipContext");
 const threadEnd = client.indexOf("    end, 'legacyMain')", threadStart);
 assert.ok(threadStart > 0 && threadEnd > threadStart, "legacyMain thread must be found");
 const thread = client.slice(threadStart, threadEnd);
@@ -80,6 +82,7 @@ local function makeEnv(failAfterOuter)
         type = type, pcall = pcall, setmetatable = setmetatable,
         coroutine = { running = function() return activeThread end },
         print = function() end, ProfilerEnterScope = enter, ProfilerExitScope = exit,
+        stallSection = function() end,
     }
     ${profilerText}
     ${helper}

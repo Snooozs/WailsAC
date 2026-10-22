@@ -1963,7 +1963,7 @@ deployed/getestet.
   allgemeine Bewegungsfreigabe. Client-Beobachtungen erteilen keine Ausnahme.
 - `AntiVehicleModifications` ersetzt die drei alten Speed-/Handling-Schalter. Der vorhandene
   `legacyMain`-Worker prüft den vom Owner gelieferten Geschwindigkeits-/Beschleunigungsvergleich
-  im 950–1050ms-Takt, mit dessen Rocket-Boost-, Fahrzeugtyp-, Fahrer-, Kollisions- und Pitch-Filtern.
+  im 950–1050ms-Takt (seit 2026-10-22 1450–1550ms, siehe „Takt-Runde 2026-10-22“), mit dessen Rocket-Boost-, Fahrzeugtyp-, Fahrer-, Kollisions- und Pitch-Filtern.
   Fahrzeugstatus, Bodenkontakt und Rocket-Boost akzeptieren positive Native-BOOLs auch als Zahl
   `1`; der gemeinsame `inVehicle`-Wert wird dafür in einen echten Lua-Boolean umgewandelt.
   Der Sample-Kontext bleibt privat; Ped-/Policy-Wechsel, ungültige Messungen und Workerfehler
@@ -2527,8 +2527,8 @@ deployed/getestet.
     `weaponBaselineLimits.reportRepeatMs` erneut gemeldet; diese Zahl muss die Server-Gnadenfrist
     übertreffen, `test-legacy-detection-coverage.mjs` pinnt die Beziehung, nicht die Zahlen.
   * **Scan-Takt ~3 s (2026-10-19, Owner-Auftrag nach Regel Nr. 2 mit Doppelbestätigung; nie auf einem FXServer
-    gelaufen).** `weaponBaselineLimits.scanIntervalMs` = 2500 ersetzt das Literal 1500. `legacyMain` zykelt alle
-    950–1050 ms und scannt beim ersten Zyklus ab diesem Zeitpunkt, die reale Periode ist deshalb eine ganze Zahl
+    gelaufen).** `weaponBaselineLimits.scanIntervalMs` = 2500 ersetzt das Literal 1500. `legacyMain` zykelte alle
+    950–1050 ms (seit 2026-10-22 1450–1550 ms, der Scan bleibt bei zwei Zyklen ≈ 3 s) und scannt beim ersten Zyklus ab diesem Zeitpunkt, die reale Periode ist deshalb eine ganze Zahl
     von Zyklen: 1500 waren zwei (~2 s, nicht 1,5 s), 2500 sind drei (~3 s). Ein Wert knapp über einem Vielfachen
     wie 3000 würde zufällig zwischen drei und vier Zyklen wechseln (die dritte Wartezeit liegt bei 2850–3150 ms);
     der Test lehnt das ab und leitet jede Beziehung aus der realen Periode ab, nicht aus der Konstante.
@@ -2978,7 +2978,7 @@ deployed/getestet.
 - **Macho-Menü-Lanes, Runde 4 (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, alle
   fünf neuen Schalter aus; nie auf einem FXServer gelaufen).** Server-Godmode war schon da
   (`Anti-Invincible V2`) und wurde nicht dupliziert.
-  - **`AntiBlinkTeleport`** (Server, 250-ms-Takt, `serverLaneState.sampleBlink`): Menüs warpen zum
+  - **`AntiBlinkTeleport`** (Server, 250-ms-Takt, seit 2026-10-22 500 ms, `serverLaneState.sampleBlink`): Menüs warpen zum
     Opfer, handeln und warpen innerhalb einer Sekunde zurück (Kick from Vehicle, Launch Player,
     Steal/Delete Vehicle); die 1-s-Teleport-Lane sieht das nie. Sprung über der Speed-Hülle
     (`max(25 m, Speed × Zeit × 1,5 + 15 m)`), dann Rücksprung auf ≤ 15 m an den Startpunkt in ≤ 6 s =
@@ -3284,7 +3284,9 @@ deployed/getestet.
     Panel wirkt damit nach höchstens 5 s. Ein fehlgeschlagener Export-Aufruf wird nicht gecacht. Wer die
     Antwort von `IsInstalledEventIgnored` künftig von etwas anderem abhängig macht (Spielerzustand, Zeit),
     muss den Cache mitziehen. Test: Cache-Vektor in `test-shared-installer.mjs`.
-  - **`shared.lua` hat eine unvirtualisierte Durchreich-Schicht (Owner-Entscheidung 2026-10-02).**
+  - **Überholt am 2026-10-22: `shared.lua` hat keine einzige `VM(NONE)`-Funktion mehr, die ganze Schicht läuft
+    `PRESET(FAST)` (Regel unter „VM(NONE) nur für Rechnen und Vergleichen“). Der Rest dieses Absatzes ist der alte Stand.
+    Alt: `shared.lua` hatte eine unvirtualisierte Durchreich-Schicht (Owner-Entscheidung 2026-10-02).**
     `shared.lua` läuft in jeder instrumentierten Resource, jeder Aufruf durch einen Wrapper war voll
     virtualisierter Code. `VM(NONE)` tragen jetzt nur die Teile, die fremden Traffic
     durchreichen und nichts entscheiden: Bereitschafts-, Namens- und Ignore-Prüfungen
@@ -3499,7 +3501,7 @@ deployed/getestet.
     trotzdem ausdrücklich wieder gewollt. **Restlücken:** ein Noclip knapp über dem Boden wird nie gesehen,
     und die `falling`-Ausnahme verschluckt den Check, wenn das Menü den Ped in `falling` hält.
   * **Takt:** die Heading-Schwellen wurden bei 100 ms gemessen, der Worker pollt im ~1-s-Takt
-    (950–1050 ms, in `test-wails-security.mjs`/`test-detection-evasion.mjs` gepinnt); drei Treffer
+    (950–1050 ms, seit 2026-10-22 1425–1575 ms, in `test-wails-security.mjs`/`test-detection-evasion.mjs` gepinnt); drei Treffer
     heißen hier also etwa drei Sekunden Kamerabewegung am Stück. Ein schnellerer Takt bräuchte die
     Batch-Form von `internalCheat`/`freeCam` (`resumeOnly`-Waits) und ändert den gepinnten Worker.
   * Server: `NoClip` hat schon `movement` in `clientReportActionCategories`, ein offenes Server-Grant-
@@ -3514,11 +3516,11 @@ deployed/getestet.
   Wirken Machos Hooks nur in der injizierten Runtime (`monitor`), bleibt die Lane stumm.
 - **`AntiVehicleTelekinesis` (Stand 2026-09-28, von Claude; nach Regel Nr. 2 autorisiert, Schalter
   aus; vom Owner am 2026-09-28 live mit phantom bestätigt: Erkennung, Ban und Zurücksetzen bei 150 ms/
-  2 Samples. Offen laut TODO.md: Gegentests und resmon auf einem vollen Server).** phantom/Macho „Hulk“, „Physic(s)
+  2 Samples (seit 2026-10-22 Scan 250 ms, siehe „Takt-Runde 2026-10-22“). Offen laut TODO.md: Gegentests und resmon auf einem vollen Server).** phantom/Macho „Hulk“, „Physic(s)
   Gun“ und „Black Hole“ laufen in Machos eigenem Runtime (kein Client-Check sieht sie), bewegen
   **vorhandene** Autos (`AntiThrowVehicles` urteilt nur bei `entityCreating`) und der Owner steht
   daneben (`AntiRemoteVehicleControl` verlangt > 150 m). Server-Scan alle 150 ms über `GetAllVehicles`
-  (Owner-Vorgabe 2026-09-28, vorher 250 ms):
+  (Owner-Vorgabe 2026-09-28, vorher 250 ms; Owner-Entscheidung 2026-10-22: wieder 250 ms):
   **Launch** = leeres Auto gewinnt ≥ 20 m/s mit ≥ 40 m/s² auf ≥ 25 m/s (freier Fall: 10 m/s²) ->
   sofort Ban. **Drag** = 2 Samples in Folge (~300 ms) ≥ 6 m/s Bewegung per
   Position bei replizierter Geschwindigkeit < 1 m/s, gleicher Owner -> sofort Ban. Ein Scan ohne neue
@@ -3557,7 +3559,7 @@ deployed/getestet.
     eingeschaltetem `AntiCodeInjection`, und nur dann wird das Event verworfen. Ein ausgeschalteter
     Server verliert also nie ein Event an diese Prüfung. Meldung gedrosselt pro Event und Fund (5 s),
     Prüfung und Block-Entscheidung pro Aufruf.
-  - **`AntiTaskSpam`** (Server, 250-ms-Takt): „Lag Players“ startet alle 10 ms ein Scenario und löscht
+  - **`AntiTaskSpam`** (Server, 250-ms-Takt, seit 2026-10-22 500 ms): „Lag Players“ startet alle 10 ms ein Scenario und löscht
     es. Gezählt werden Wechsel des replizierten `GetPedScriptTaskCommand`, jede Art, nicht nur
     Scenarios; 16 in 10 s -> Ban. Ein Wechsel alle 700 ms (Emotes von Hand) bleibt darunter. Ein neuer
     Ped startet die Zählung neu. Offen: wie oft der Server den Task-Stand eines eingefrorenen Peds
@@ -3761,7 +3763,7 @@ deployed/getestet.
     und ein dauerhaft festgeklebter Angreifer (test2 „Freeze Player“) sieht aus wie ein Piggyback-Script.
 - **`AntiFreeCamInput` / `AntiFreeCamLookAway` *[Seit 2026-10-07 kein eigener Schalter mehr, siehe „Sieben Schalter sind in NoClip und AntiFreeCam aufgegangen“; der Text darunter beschreibt den damaligen Stand.]* (Stand 2026-09-28, von Claude; nach Regel Nr. 2
   autorisiert, beide aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Eigener
-  Gameplay-Worker `freeCam` (200–300 ms, seit 2026-10-22 400–600 ms), steht in allen Roster-Stellen (`gameplayWorkers`,
+  Gameplay-Worker `freeCam` (200–300 ms, seit 2026-10-22 800–1200 ms), steht in allen Roster-Stellen (`gameplayWorkers`,
   `knownWorker`, `captureProgress`/`commitProgress`, Hint-Schwelle = Rostergröße 12, Profiler-Lane).
   Ein neuer Worker muss dort überall rein, sonst meldet der Fence `gameplay-roster` als Tamper.
   Beide urteilen nach 3 zusammenhängenden Samples (Lücke ≤ 450 ms, Fenster 1500 ms), das
@@ -4073,7 +4075,7 @@ deployed/getestet.
     ein Livetest zeigt, dass keine verbleibende Variante es braucht.
 - **Die direkten `legacyNcStrike`-Fenster hängen an der Poll-Rate, nicht an einer Zahl.**
   `LEGACY_NC_CONFIRM_WINDOW_MS` gilt für die neun Checks, bei denen jeder Sample-Treffer direkt zählt.
-  Hergeleitet: `noClipLegacy` pollt 850–1150ms, die höchste Schwelle (3) braucht bis zu 2300ms bis zum
+  Hergeleitet: `noClipLegacy` pollt 850–1150ms (seit 2026-10-22 1275–1725ms, Fenster 6000), die höchste Schwelle (3) braucht bis zu 2300ms bis zum
   entscheidenden Treffer — ein Fenster nahe dieser Zahl setzt den Zähler bei einem langen Tick jedes Mal
   knapp vor der Schwelle zurück, und die Detection feuert lautlos nie mehr. Der Test pinnt diese
   Ungleichung, nicht den Wert. **Ausdrücklich ausgenommen** sind `displacement-mismatch`,
@@ -4489,6 +4491,55 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      serverseitig ausgestellten Einmalschlüssel liegt). Virtualisiert bleibt alles, was *entscheidet*:
      Tamper-Witnesses, Enforcement-Pfade und die Detection-Bodies. Wer eine dieser Funktionen zurück auf
      `JIT_MAX` stellt, holt sich Faktor 13–15 auf dieser Strecke zurück.
+   - **`VM(NONE)` nur für Rechnen und Vergleichen (Owner-Entscheidung 2026-10-22; Anlass: Luraph-Support nannte
+     `VM(NONE)` praktisch unobfuskiert; auf keinem Luraph-Build gelaufen).** Erlaubt ist `VM(NONE)` nur noch (a) für
+     Code, der viel rechnet (Poly1305, Config-Fingerprint samt `visit`/`orderedKeys`, `validateSequence`, die Mengen-
+     und Eviction-Schleifen, Base64/Hex, Zeit-Arithmetik und `normalizeWeaponHash` am Server, `CL.hash`) und (b) für
+     Code, der gespeicherte Originale mit dem Jetzt-Zustand vergleicht oder seine eigene Closure untersucht und
+     deshalb nicht virtualisiert sein darf (`debugProbe`, der `string.dump`-Test, `chunkEnvironmentGuard`, die
+     upvalue-freien `deny`-Stubs, `sameObject`, `keyText`, `wrappedCallback`, dessen Upvalue-Kopien der Watchdog
+     positionsweise liest, siehe Falle 3). **Alles andere ist mindestens `PRESET(FAST)`.** Das sind 24 Stellen in
+     `client.lua` und 13 in `server.lua`; **`shared.lua` hat keine mehr** (vorher 57, die komplette Durchreich-Schicht
+     der Event-/Thread-/Native-Wrapper und Hooks, die in jede Kundenresource kopiert wird und für jeden lesbar ist).
+     `scripts/test-client-glue-classes.mjs` hält die Liste fest: eine neue `VM(NONE)`-Funktion fällt dort auf und
+     muss mit ihrem Grund eingetragen werden; `test-shared-installer.mjs` verbietet `VM(NONE)` in `shared.lua`.
+     **Preis (Bench, `bench:server --resources 40 --players 16`, nur der Server-Zweig von `shared.lua`):** die
+     gewichtete Last der Schicht verdoppelt sich (etwa 41k auf 80k Einheiten, gewichtet 13,6/8/1,4), grob +1 ms/s je
+     40 Resources am Server, hochgerechnet etwa +5 ms/s bei 200 Resources mit dem synthetischen Verkehr des
+     Benchs. **Der Client-Zweig (Event-Wrapper, Native-Hooks, `Citizen.InvokeNative`-Guard auf dem Spieler-PC) ist
+     nicht gemessen;** dort wird jeder Aufruf durch die Schicht etwa 5,7-mal teurer und die Kosten wachsen mit dem
+     Event-Verkehr der Resource. **Nicht in Tests prüfbar, nur am Luraph-Build:** die Aufrufer-Suche und die
+     Herkunftsprüfung gehen die Frames durch (`for level = 3, 100`); virtualisierte Wrapper liefern dort Luraphs
+     Interpreter-Frames statt der Wrapper. Vor einem Release also Join, Events zwischen Resources, Hooks und
+     `AntiCodeInjection` (Fehlalarme!) auf einer Box mit Luraph-Build prüfen (TODO.md). Rückweg bei Fehlalarmen:
+     in `shared.lua` die betroffene Funktion wieder auf `VM(NONE)` stellen, den Test dafür anpassen.
+     **Nicht auf FAST gestellt:** die Mathe-Schleifen. Auf FAST kostet der Client dort etwa +19 % Lua-Last
+     (11.663 Instruktionen/s, +1,9 ms/s), und der Config-Fingerprint hat auf `JIT_MAX` 7,8 ms pro Neuberechnung gebraucht.
+   - **Alles, was messbar Last trägt, läuft in Client und Server `PRESET(FAST)` (Owner-Auftrag 2026-10-22: „so viel
+     wie es geht, nicht nur die shared“; auf keinem Luraph-Build gelaufen).** Gemessen wurde mit dem Bench, jede
+     voll virtualisierte Funktion nach Instruktionen pro Sekunde sortiert (Skript-Idee: `bench:client` mit
+     `BENCH_FT=1` und der Klassenzeile `ft virt|jit|novirt`, `bench:server` mit `BENCH_FT=1 BENCH_TOPF=400`).
+     **Server:** 59 Funktionen (alles ab etwa 100 Instruktionen/s; die größten sind `scanVehicleTelekinesis`,
+     der 250-ms-Spielerloop, `judgeReplicatedPlayerState`, `sampleBlink`, `recordVictimHistory`,
+     `scanVehicleHijack`, `findPedLaunch`, `sanitizeClientLiveState`, `observeTelemetryDivergence`,
+     `observeHeldWeaponClaim`) von voll virtualisiert auf FAST. Gewichtete Server-Last (13,6/8/1,4) 4,47 → 2,98
+     Mio. Einheiten, also etwa **−33 %**; voll virtualisiert bleiben nur noch ~2.000 Instruktionen/s. **Client:** 44
+     Funktionen (alles ab etwa 35 Instruktionen/s: Samples von `internalCheat`/`freeCam`/Outfit, die Thread-
+     Körper von `legacyMain`, `resourceLiveness`, `nativeInvariant`, `freeCam`, `internalCheat`, `noClipLegacy`,
+     Kapsel-Leser, `privateWrapper`) gewichtet **−12 %** (409k → 360k). Kalte Funktionen bleiben voll virtualisiert,
+     sie kosten nichts und sind so schwerer zu lesen. **Bewusst nicht angefasst:** die Closures, die der Upvalue-
+     Abgleich namentlich liest (`trustedIsEnabledBody`, `isDetectionEnabled`, `trustedBanPlayerBody`, `secureSend`,
+     `chunkEnvironmentGuard`, `heartbeatTamperReason`, `internalTriggerServerEvent`; ihre Klasse bestimmt, was
+     `debug.getupvalue` liefert, das braucht einen Luraph-Build), die `antiPlayerCrasher`-Körper (ein Pin verbietet
+     FAST ohne Profil) und `checkNativeShapes`. **Keine Verhaltensänderung:** nur das Attribut an der Kopfzeile, die
+     Funktionsrümpfe sind unverändert, der Dev-Shim macht die Attribute zu No-ops, alle 72 Tests der Sicherheitskette
+     bleiben grün. Die Test-Anker, die Thread-Köpfe als Text suchen, tragen jetzt das Attribut mit
+     (`scripts/test-client-glue-classes.mjs` pinnt die wichtigsten Köpfe, die Mindestzahlen und die nicht angefassten
+     Closures). **Regel für neue Funktionen:** läuft sie mehrmals pro Sekunde oder pro Spieler, gehört sie auf FAST;
+     erst der Bench (`BENCH_FT=1`) sagt, ob sie ins Gewicht fällt. **Rückweg bei Fehlalarmen oder Auffälligkeiten:**
+     das Attribut an der betroffenen Kopfzeile entfernen (eine Zeile, keine Logik betroffen). **Offen, nur am
+     Luraph-Build prüfbar:** dass Join, Heartbeat und alle Detections wie vorher laufen und kein `closure-upvalue`-
+     Tamper entsteht; der Gewinn selbst ist ein Instruktions-Proxy, keine resmon-Zahl.
    - **Server-Helfer auf jedem Spieler-Tick (2026-10-20, Owner-Freigabe „verlustfrei"; Wirkung nur als
      Proxy gemessen, nie am obfuskierten Build).** `npm run bench:server` (32 Spieler, alle Detections,
      Windows mit w64devkit) zeigte `bypassed`, `activeFor`, `hasGameplayBypass` und `timerElapsed` mit zusammen
@@ -4527,7 +4578,9 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      drei Heartbeats (~15 s) statt nach einem auf; gemessen sinkt der unvirtualisierte Heartbeat-Anteil im
      Mittel um etwa 40 %, die Spitze eines Neuberechnens bleibt. Die Guards stehen in
      `test-wails-security.mjs`.
-   - **Detection-Bodies bleiben voll virtualisiert und ohne JIT** — sie sind das, was ein Angreifer am
+   - **Überholt am 2026-10-22 (Owner-Auftrag „so viel wie es geht“): die heißen Detection-Bodies laufen jetzt
+     `PRESET(FAST)`, siehe die Regel unter „Alles, was messbar Last trägt“; kalter Code bleibt voll virtualisiert.
+     Der Rest dieses Absatzes ist der alte Stand.** Alt: **Detection-Bodies bleiben voll virtualisiert und ohne JIT** — sie sind das, was ein Angreifer am
      ehesten lesen will. Ausnahme: `executorDetection` und `aimBot` tragen `PRESET(FAST)`; das
      Verhältnis JIT_MAX zu voller Virtualisierung wurde in diesem Repo **nie gemessen** (gemessen ist nur
      NO_VIRTUALIZE gegen JIT_MAX mit 13–15×). Zahlt es sich im obfuskierten Profil nicht aus, ist der
@@ -4610,6 +4663,16 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Sample-Scopes merken sich lokal (`sampleScope`), ob ihr Begin lief, und enden nur dann: der Body-Scope des
    Zyklus ist während des Batches offen, ein End ohne Begin (Schalter zwischendurch aus, `PROFILER_SCOPES_ANY`
    steht schon) würde ihn sonst abräumen. Test: `scripts/test-sample-scopes.mjs`.
+   **Stall-Diagnose (2026-10-22, nur DevMode, keine Detection; nur Lua-VM-Test, nie auf einem Client).** Anlass: in jeder `profiler record`-
+   Aufnahme des Tages steht einmal ein 120–150-ms-Freeze im Wails-Tick, jedes Mal in einem anderen Abschnitt (zuletzt `noClipLegacy`),
+   dazu ein 15,8-ms-Nachbeben im Fence von `aimBot`; im Bench taucht er nicht auf, ein voller Lua-Collect des Bench-Zustands dauert nur
+   4 ms, und mit allen Panel-Schaltern aus war er weg (ein Minuten-Capture kann ihn aber auch verfehlen). `Trusted.stallBegin`/`stallEnd`/
+   `stallSection` (hinter `Trusted.PROFILER_SCOPES`, also ohne DevMode ein Boolean-Test) messen jede Arbeitsscheibe eines Workers von
+   direkt nach `Citizen.Wait` (der Fence liegt damit in der Scheibe) bis zum nächsten Wait oder Commit und jeden `legacyMain`-Abschnitt;
+   ab 30 ms (`Trusted.STALL_NOTE_MS`) schreibt `Trusted.devLog` eine Zeile `stall: <Worker>[/<Abschnitt>] held the game thread for N ms
+   (heap A -> B KB, +-D KB)`, höchstens eine pro Sekunde. **Lesen:** ein starker Heap-Rückgang (mehrere MB) in derselben Zeile heißt
+   GC-Pause; ein unveränderter Heap bei einem langen Worker heißt Engine/OS oder eine langsame Native (dann den Abschnitt im Trace
+   ansehen). Test: `scripts/test-stall-diagnostic.mjs`. Bench ohne DevMode: 295.666 → 295.978 (Rauschen).
 
    **Selbstschutz erkennt und bannt, er repariert nicht (Owner-Entscheidung 2026-10-01).** Die
    Mehrfach-Redundanz (drei Kapsel-Tabellen, fünf gewählte Referenzen, Mehrheitswahl bei jedem Crossing)
@@ -4633,10 +4696,24 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      Strike-Einträge sind eine gepackte Zahl (`count * 2^32 + Fensterstart`, unter 2⁵³).
    - **Slot-Watchdogs** (Integritäts-Sweep, Native-Exec-Slot/Record-Audit): ein voller Durchlauf pro
      `Trusted.WATCHDOG_SWEEP_PERIOD_MS` (10s). Abdeckung unverändert, Puls und Tamper-Flush laufen
-     einmal pro Fenster `NATIVE_SLOT_GUARD_INTERVAL_MS` (5s), im 30s-Stall-Fenster; die Periode muss
+     einmal pro Fenster `NATIVE_SLOT_GUARD_INTERVAL_MS` (10s seit 2026-10-22, Owner-Vorgabe „kein
+     Selbstschutz-Intervall über 10s"), im 30s-Stall-Fenster; die Periode muss
      ein Vielfaches des Fensters sein. Wails liest eigene private Referenzen, ein getauschter
      öffentlicher Slot ist ein Stolperdraht, kein funktionierender Bypass — die längere Latenz ist der
-     bewusste Tausch.
+     bewusste Tausch. **Fenster 5s → 10s (2026-10-22, nur Selbstschutz, kein Gameplay-Takt; nie auf
+     einem FXServer gelaufen):** Fenster und Periode sind jetzt gleich lang, ein Durchlauf hat 8
+     (Integrität) bzw. 4 (Native-Exec) Ticks statt 16 bzw. 8; der Slot-Walk ist je Tick doppelt so groß.
+     Bench: gewichtete Client-Kosten −2,9 % (4 Seeds, Rauschen ±0,25 %), größte Einzelspitze des
+     Native-Exec-Watchdogs 18,4k → 27,9k Instruktionen, des Integritäts-Watchdogs 7,4k → 9,2k (beide
+     unter der `legacyMain`-Spitze von 45k). Der Server wartet 30s auf einen Puls: die Reserve ist damit
+     3× statt 6× (Pin in `test-watchdog-cadence.mjs` von 5× auf 3×; weiter senken oder das Fenster
+     verlängern geht nur nach Anhebung von `HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS`). Ein gefundener
+     Tamper wird bis zu 10s später gemeldet; ein längerer Stall (> 20s Spielstand-Hänger) endet als
+     Reconnect-Kick, nie als Ban. Gemessen und bewusst nicht umgesetzt (Rauschen oder Kopplung):
+     `legacyLocalGuard`/`resourceLiveness`-Zwischenwecker auf 10s (kein messbarer Gewinn), Heartbeat auf 10s
+     (−1,0 %, bräuchte `CLIENT_HEARTBEAT_MISS_THRESHOLD_MS` ≈ 24s und verdoppelt Kick- und Tamper-Latenz),
+     `nativeInvariant` auf 10s (−0,7 %, die engste Regel hat 12s Fenster bei 3 Bestätigungen und wäre
+     unerreichbar).
    - **2 s → 5 s (Owner-Vorgabe 2026-10-02: „was jede 2 Sek. ist, auf jede 5 verlegen").** Fenster
      `NATIVE_SLOT_GUARD_INTERVAL_MS` 5s (Slot-/Closure-Checks, Tamper-Flush, Watchdog-Pulse), Periode
      8s → 10s, Client-Heartbeat nach der Admission `HEARTBEAT_SEND_INTERVAL_MS` 5s (vor der Admission
@@ -4952,7 +5029,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Sample-Takt der Detections); weniger davon wäre ein schwächerer Schutz, nicht eine Optimierung.
 
    **Hochfrequente Gameplay-Worker bündeln Samples pro Fence-Zyklus (Stand 2026-10-01).** `aimBot`
-   (75–135ms beim Zielen), `internalCheat` (250/40ms, bis 2026-10-22 100/40ms) und `freeCam` (400–600ms, bis 2026-10-22 200–300ms) committen einen
+   (75–135ms beim Zielen), `internalCheat` (500/40ms, bis 2026-10-22 100/40ms) und `freeCam` (800–1200ms, bis 2026-10-22 200–300ms) committen einen
    Gameplay-Zyklus pro `Trusted.GAMEPLAY_SAMPLE_BATCH_MS` (1000ms) statt pro Sample; der Abstand
    zwischen zwei Samples ist unverändert. Jeder Yield zwischen zwei Samples ist ein `resumeOnly`-Crossing
    (`waitForGameplayDetection(name, ms, true)`), **nie** ein roher `Citizen.Wait`: die Post-Yield-Fence
@@ -5107,6 +5184,76 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    `test-internal-cheat-idle.mjs`, `test-freecam-v2.mjs`, `test-outfit-lane.mjs` (Gate als ausgelieferter Text in der VM).
    **Livetest offen:** mit einem echten Client prüfen, dass Tab-out und Fokusfenster wie vorher greifen, ein Freecam
    (WASD) weiter gemeldet wird (jetzt nach 1,2–1,8 s) und ein Helm-/Fahrzeugwechsel keinen Outfit-Rücksetzer auslöst.
+
+   **Takt-Runde 2026-10-22 (Owner-Tabelle; nach Regel Nr. 2 mit Doppelbestätigung: der Owner hat die Risiken je Punkt ausdrücklich
+   verstanden und freigegeben; nie auf einem FXServer oder Client gelaufen; nicht ausgerollt, Defaults unverändert).** Freigegeben
+   waren S1 (Selbstschutz), D2, D4, D5, D9 (1,5 s), D10 (1,5 s), D11 (1,5 s), V1 (250 ms) und V2 (500 ms); ausdrücklich **nicht**
+   freigegeben und nicht gebaut: D3 (Waffen-Scan), D6 (Outfit), D7 (`luaMenu`), D8 (`antiPlayerCrasher`), D12 (`liveState`),
+   S2–S5, die Fence-Skips F1/F2 und das 20-s-Watchdog-Fenster. Die gekoppelten Werte wanderten mit (Falle Nr. 5), jeweils so, dass
+   eine Schwelle ihre Geschwindigkeit, ein Fenster ihre Probenzahl und eine Detection ihre Erreichbarkeit behält:
+   * **Client.** `aimBot` Leerlauf 400–600 → 900–1100 ms (schneller Takt und 1-s-Aufwärmzeit unverändert; das Aufschalten wird
+     bis zu 1,1 s statt 0,6 s später bemerkt). `freeCam` 400–600 → 800–1200 ms, `maxGapMs` 1800, `windowMs` 6000, `camStepMin` 3,0
+     und `pedStepMax` 1,2 (Geschwindigkeiten 3 und 1,2 m/s wie zuvor), Ban nach ~2,4–3,6 s. `internalCheat` Leerlauf 250 → 500 ms,
+     `maxGapMs` 800 (die Test-Schwellen des Idle-Tests stehen auf 0,8/0,99, weil der Leerlauf-Anteil sinkt). `noClipLegacy`
+     850–1150 → 1275–1725 ms mit `LEGACY_NC_CONFIRM_WINDOW_MS` 6000 (wie zuvor ≈ 1,7× die doppelte Poll-Zeit), `FROZEN_FLIGHT_MIN_STEP` 3,0
+     (2 m/s), `STATE_CAPS.jump.samples` 4 (Haltezeit ≈ 4–5 s statt 6 s), `frozen-collision` > 22,5 m (15 m/s) und
+     `OUTFIT.everyCycles` 1 (Probenabstand 1,3–1,7 s; der Outfit-Lauf wird nie langsamer als die freigegebenen ≈ 2 s, `maxGapMs` und
+     `witnessWindowMs` 5000 behalten ihre zwei-Proben-Reserve). `noClipV1V15` 950–1050 → 1425–1575 ms (V15 und die Boden-/
+     Heading-Serien sind zeit- bzw. lückenbasiert und brauchen keine Anpassung; die Boden-Serie braucht 2 Proben = ~3 s).
+     `legacyMain` 950–1050 → 1450–1550 ms: die vier `+1500`-Timer (FreeCam-Legacy, `AntiInvincible`, `AntiNoCombatDamages`,
+     `AntiPedModelChange`) stehen auf `+1400`, sonst würfelte der ±50-ms-Jitter jeden Zyklus zwischen 1,5 und 3 s (Alias-Effekt);
+     alle neun `3-in-6000`-Fenster stehen auf 9000 (gleiche Probenzahl pro Fenster), `AntiSpectate` 4 → 3 und `AntiInfiniteStamina`
+     8 → 6 Proben (Zeit bleibt ≈ 3 bzw. 8 s), Fahrzeug-Teleport > 400 → 600 m und Fahrzeug-NoClip > 2 → 3 m pro Probe (Geschwindigkeit
+     bleibt), `AntiVehicleModifications` verwirft Proben erst ab 3 statt 2 s Abstand. Bewusst unverändert: Waffen-Scan
+     (`scanIntervalMs` 2500 = weiterhin zwei Zyklen ≈ 3 s, die Toleranzen bleiben), Health-/Armour-/Munitions-/Motor-Sprünge (Ereignis-,
+     keine Raten-Schwellen), `hitWindowMs` 4000, die 10–30-s-Fenster, die Teleport-Hülle (auf 3000 ms gedeckelt, größer als der Poll).
+     Ein Zeitraum, der sich ändert: Invisible, Night Vision, AFK, Waffenschaden und Pickups laufen weiter alle ~10 s (auf Zyklusgrenzen
+     gerundet, 10,2–10,9 s).
+   * **Server.** Telekinese-Scan 150 → 250 ms, `telekinesisSpeedReuse` 3 → 2 (Alter eines wiederverwendeten Speeds bis ~750 ms statt
+     600 ms; `telekinesisDragHoldMs` 400 ms ist zeitbasiert und bleibt). Die Spielerschleife (Replikations-Lanes, Blink, TaskSpam,
+     Kamera-Verlauf, Opfer-Verlauf) 250 → 500 ms, `clipLookbackSamples` 4 → 2 (1 s wie zuvor); die `sampleMovement`-Lane bleibt bei
+     850–1150 ms und fällt damit auf Vielfache von 500 ms (1,0 oder 1,5 s, Mittel ~1,2 s). Folgen: ein Warp-und-zurück unter 500 ms
+     Verweildauer wird von Blink nicht gesehen, `AntiTaskSpam` hat höchstens 20 Proben in 10 s (Schwelle 16 bleibt), Ped-Clipping und
+     die Attach-Lane sind gröber (`clipPairGapMs` 400 ms trifft mit 500-ms-Proben weiter, weil die nächstgelegene Probe höchstens
+     250 ms entfernt ist), die Kamera-Stabilität (zwei Proben ≤ 30°) wird seltener erfüllt (weniger Urteile, kein Fehlbanrisiko).
+   * **Messung (Bench-Proxy, 4 Seeds, 600 s, Rauschen ±0,3 %):** Client gewichtet 357.435 → 295.666 (−17,3 %; davon S1 −2,9 %), Server
+     (32 Spieler) 2.979.766 → 2.160.883 (−27,5 %). Unter Luraph und auf einem FXServer ungemessen.
+   * **Tests, die mitgewandert sind:** `test-watchdog-cadence` (Reserve zum 30-s-Pulsfenster 5× → 3×), `test-gameplay-sample-batching`,
+     `test-internal-cheat-idle` (Kontiguitäts-Grenze aus der Quelle, Schwellen), `test-outfit-lane`, `test-detection-evasion`,
+     `test-legacy-detection-coverage`, `test-wails-security`, `test-server-authority`, `test-weapon-ownership`, `test-heading-ground`,
+     `test-server-lanes` (Speed-Reuse aus der Quelle) und `test-server-hot-paths` (die Telekinese-Läufe schreiten in Scans der
+     ausgelieferten Periode und überspannen die Anker-Schwelle aus `telekinesisAnchorMs`).
+   **Zwei-Sekunden-Runde 2026-10-22 (spätere Freigabe am selben Tag, Owner: „Risiken verstanden und freigegeben: legacyMain,
+   noClipLegacy und noClipV1V15 auf ~2 s, inklusive der automatisch auf ~4 s steigenden Waffen-Prüfung (D3 hiermit auch freigegeben)“;
+   nie auf einem FXServer oder Client gelaufen; nicht ausgerollt).** Löst die 1,5-s-Werte der Takt-Runde oben für diese drei Worker ab:
+   `legacyMain` 1450–1550 → 1900–2100 ms, `noClipLegacy` 1275–1725 → 1700–2300 ms, `noClipV1V15` 1425–1575 → 1900–2100 ms.
+   * **Waffen-Prüfung ≈ 4 s statt ≈ 3 s:** `scanIntervalMs` 2500 bleibt, sind jetzt zwei Zyklen (3,8–4,2 s, ohne Münzwurf).
+     `confirmWindowMs` 15000 → 18000 (der Test verlangt ≥ 2 × Proben × schlechteste Periode = 16,8 s). Die Kette bis zum Ban wird um etwa
+     4 s länger (erste Sichtung bis 4 s spät, bestätigende Sichtung 4 s danach, dann die Server-Gnadenfrist von 5 s).
+   * **Mitgewandert (`noClipLegacy`, `noClipV1V15`):** `LEGACY_NC_CONFIRM_WINDOW_MS` 6000 → 8000, `FROZEN_FLIGHT_MIN_STEP` 3,0 → 4,0 m und
+     `frozen-collision` 22,5 → 30 m (Geschwindigkeiten 2 und 15 m/s bleiben), `STATE_RUN_MAX_GAP_MS` 3000 → 5000 (der Test verlangt ≥ 2 ×
+     langsamster Poll), Heading-`hitWindowMs` 4000 → 5000. `STATE_CAPS.jump.samples` 4 → 3 (Owner-Wunsch, danach: die einzige Ausnahme von der
+     Test-Regel „mindestens vier Proben“): drei Proben im 2-s-Takt spannen 3,4–4,6 s, die 4000-ms-Obergrenze trägt wieder, die Haltezeit
+     liegt bei ≈ 4–5 s. Ein einzelner Hänger kann den Lauf nicht füllen, weil `STATE_RUN_MAX_GAP_MS` (5000) ihn beendet und alle drei
+     Proben „in der Luft, kaum vertikal“ lesen müssen. Der Outfit-Lauf sampelt weiter jeden Zyklus
+     (Abstand 1,7–2,3 s, ≈ die freigegebenen 2 s).
+   * **Mitgewandert (`legacyMain`):** Die 10-s-Prüfungen (Invisible, Night Vision, AFK, Waffenschaden) stehen auf 9500 ms (fünf Zyklen sind
+     immer 9,5–10,5 s statt eines Münzwurfs zwischen 10 und 12 s), ihre Erst-Abstände auf 13000/11000/15000/17000 (7/6/8/9 Zyklen,
+     verschiedene Phasen; Invisible bleibt mit 13,3–14,7 s unter seinem 15-s-Fenster). Die neun `3-in-…`-Fenster 9000 → 12000
+     (sechs Proben pro Fenster wie zuvor), `AntiInfiniteStamina` 6 → 5 Proben, Fahrzeug-Teleport > 600 → 800 m, Fahrzeug-NoClip > 3 → 4 m
+     pro Probe, die Fahrzeug-Beschleunigung verwirft Proben ab 4 s Abstand, und die Teleport-Hülle deckelt den Zeitraum erst bei 5000 ms
+     statt 3000 ms (sonst hätte ein Hänger von 1 s bei 2-s-Zyklus ein schnelles Fahrzeug über `Tempo × 3 s + 20 m` gebracht).
+     `AntiSpectate` bleibt bei 3 Proben (≈ 4 s Spanne).
+   * **Messung (Bench-Proxy, 4 Seeds, 600 s):** Client gewichtet 295.978 → 269.836 (−8,8 %); seit dem Morgen 357.435 → 269.836 (−24,5 %).
+   * **Folgen und offen:** jede Probe dieser drei Worker ist bis zu 2,1–2,3 s alt, ein NoClip-Ban braucht etwa 6 s, die Waffen-Kette ist
+     länger, die Sprung-Lane langsamer. Die Test-Mocks der Worker (`test-server-authority`, `test-weapon-ownership`) und die Relationen in
+     `test-heading-ground`, `test-outfit-lane`, `test-legacy-detection-coverage` (Reihenfolge, Lücke, Fenster) folgen jetzt 1,7–2,3 s. Der
+     Livetest-Punkt in TODO.md gilt auch hierfür.
+
+   **Livetest offen (alles):** ein Spieler, der im Normalbetrieb nichts auslöst (Fahrzeug, Schießen, Heilen, Munition, Outfit), ein
+   Freecam/Noclip-Menü, das weiter gemeldet wird (jetzt bis zu ~1 s später je Probe), die Server-Lanes Telekinese und Blink mit einem
+   echten Menü, und die Frage, ob die Server-Spielerschleife mit 500 ms eine der Lanes unerreichbar gemacht hat, die ihre Schwelle
+   in Proben zählt.
 
 4. **fengari ist nicht bitgenau Lua 5.4.** Als Test-Orakel meldet es für nativ implementierte
    Funktionen `debug.getinfo(fn,'S').what == 'J'` statt `'C'`. Runtime-Tests deshalb gegen

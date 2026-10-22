@@ -11,6 +11,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const client = fs
   .readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8")
@@ -20,8 +22,12 @@ const blockStart = client.indexOf("    do\n        local IC = {");
 const blockEnd = client.indexOf(endMarker, blockStart);
 assert.ok(blockStart > 0 && blockEnd > blockStart, "internalCheat worker block not found");
 const block = client.slice(blockStart, blockEnd + endMarker.length);
+// The contiguity bound is probed at bound - 1, bound and bound + 1; it moves with the shipped poll rate.
+const gapMatch = block.match(/maxGapMs = (\d+)/);
+assert.ok(gapMatch, "IC.maxGapMs not found");
+const maxGapMs = Number(gapMatch[1]);
 
-const sampleStart = block.indexOf("        function IC.sample()\n");
+const sampleStart = block.indexOf("        function IC.sample() LPH_ATTRIBUTES(PRESET(FAST))\n");
 const sampleEnd = block.indexOf("            local blocked = IC.blocked(now, ped)\n");
 assert.ok(sampleStart > 0 && sampleEnd > sampleStart, "IC.sample not found");
 const shippedSample = block.slice(sampleStart, sampleEnd);
@@ -253,7 +259,7 @@ local function run(makeLoader, seed, mode, seconds)
     if mode == 'cam' and drng(60) == 0 then camMode = drng(3) == 0 and 'nil' or 'ok' end
     if mode == 'cam' and drng(50) == 0 then fadeMode = drng(2) == 0 and 'throw' or 'ok' end
     if not quiet and drng(300) == 0 then fadingOut = not fadingOut end
-    if not quiet and drng(60) == 0 then now = now + ({ 399 - lastWait, 400 - lastWait, 401 - lastWait, 1500 })[drng(4) + 1] end
+    if not quiet and drng(60) == 0 then now = now + ({ ${maxGapMs - 1} - lastWait, ${maxGapMs} - lastWait, ${maxGapMs + 1} - lastWait, 1500 })[drng(4) + 1] end
     if not quiet and now >= nextToggle then
       nextToggle = now + 3000 + drng(9000)
       for _, key in ipairs({ 'AntiInternalCheatV1', 'AntiInternalCheatV3', 'AntiInternalCheatV4' }) do
@@ -322,8 +328,11 @@ assert(windowsOpened > 200, 'the random play must open many windows, opened ' ..
 assert(bans >= 1, 'the random play must reach at least one ban, got ' .. bans)
 assert(rotReadsShipped < rotReadsPrevious, 'camera rotation reads ' .. rotReadsShipped .. ' vs ' .. rotReadsPrevious)
 assert(nativesShipped < nativesPrevious, 'natives ' .. nativesShipped .. ' vs ' .. nativesPrevious)
-assert(calmRotShipped < calmRotPrevious * 0.7, 'calm play: camera rotation reads ' .. calmRotShipped .. ' vs ' .. calmRotPrevious)
-assert(calmNativesShipped < calmNativesPrevious * 0.98, 'calm play: natives ' .. calmNativesShipped .. ' vs ' .. calmNativesPrevious)
+-- 0.7 at the 250 ms idle poll, 0.8 at 500 ms (2026-10-22): the shortcut only skips idle samples, and a slower
+-- idle poll shrinks the idle share of all samples (the 40 ms window samples stay), so the ratio rises
+-- although the total number of reads falls.
+assert(calmRotShipped < calmRotPrevious * 0.8, 'calm play: camera rotation reads ' .. calmRotShipped .. ' vs ' .. calmRotPrevious)
+assert(calmNativesShipped < calmNativesPrevious * 0.99, 'calm play: natives ' .. calmNativesShipped .. ' vs ' .. calmNativesPrevious)
 LAST_SUMMARY = table.concat({ compared, windowsOpened, bans, calmRotShipped, calmRotPrevious, calmNativesShipped, calmNativesPrevious }, ',')
 `;
 

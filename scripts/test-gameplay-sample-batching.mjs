@@ -81,7 +81,7 @@ for (const [name, block] of workers) {
 // The sample spacing inside a batch is the spacing the worker used before batching.
 assert.match(
   workers[0][1],
-  /local nextWaitMs = aimIntervalFast and Trusted\.math\.random\(75, 135\)\s*\n\s*or Trusted\.math\.random\(400, 600\)/,
+  /local nextWaitMs = aimIntervalFast and Trusted\.math\.random\(75, 135\)\s*\n\s*or Trusted\.math\.random\(900, 1100\)/,
 );
 assert.match(workers[0][1], /aimIntervalFast = aimPollFast\s*\n\s*local nextWaitMs/);
 assert.match(workers[1][1], /local nextWaitMs = Trusted\.math\.random\(FC\.pollMinMs, FC\.pollMaxMs\)/);

@@ -638,7 +638,7 @@ end
 function WailsSessionSecurityPrivate.timerReached(now, deadline) LPH_ATTRIBUTES(VM(NONE))
     return WailsSessionSecurityPrivate.timerDelta(now, deadline) >= 0
 end
-function WailsSessionSecurityPrivate.ensureConnectionEpoch(src)
+function WailsSessionSecurityPrivate.ensureConnectionEpoch(src) LPH_ATTRIBUTES(PRESET(FAST))
     local epoch = WailsSessionSecurityPrivate.connectionEpochs[src]
     if epoch then return epoch end
     WailsSessionSecurityPrivate.nextConnectionEpoch = WailsSessionSecurityPrivate.nextConnectionEpoch + 1
@@ -911,7 +911,7 @@ function WailsSessionSecurityPrivate.cachedDetectionConfigFingerprint(config, le
     return value
 end
 
-function WailsSessionSecurityPrivate.validateDetectionConfiguration(config)
+function WailsSessionSecurityPrivate.validateDetectionConfiguration(config) LPH_ATTRIBUTES(PRESET(FAST))
     if type(config) ~= 'table' then return nil end
     local clean = {}
     local count = 0
@@ -939,7 +939,7 @@ function WailsSessionSecurityPrivate.validateDetectionConfiguration(config)
     return clean
 end
 -- new settings key: also ROLLING_RUNTIME_SETTING_KEYS in ingress.js, licenses.ts, license-configuration.ts
-function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
+function WailsSessionSecurityPrivate.validateRuntimeSettings(settings) LPH_ATTRIBUTES(PRESET(FAST))
     if type(settings) ~= 'table' then return nil end
     local booleanKeys = {
         EnableBans = true,
@@ -1132,7 +1132,7 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)
     end
     return clean
 end
-function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)
+function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy) LPH_ATTRIBUTES(PRESET(FAST))
     if type(policy) ~= 'table' then return nil end
     local schema = {
         ClientReviveEvent = 'string', IgnoredEvents = 'stringList',
@@ -1356,7 +1356,7 @@ function WailsSessionSecurityPrivate.matchesCurrentPublicSession(
     token,
     transportSessionId,
     transportSessionEpoch
-)
+) LPH_ATTRIBUTES(PRESET(FAST))
     local state = transportWatch[src]
     return state ~= nil
         and state.banning ~= true
@@ -1591,7 +1591,7 @@ function WailsSessionSecurityPrivate.hasInstalledPersistentDetection(target, det
     end
     return false
 end
-function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detectionType)
+function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detectionType) LPH_ATTRIBUTES(PRESET(FAST))
     if WailsSessionSecurityPrivate.hasInstalledPersistentDetection(target, detectionType) then
         return true
     end
@@ -3101,7 +3101,7 @@ function WailsSessionSecurityPrivate.commitPolicySnapshot(snapshot, broadcast)
     return true
 end
 
-local function getCrossChannelLiveness(src)
+local function getCrossChannelLiveness(src) LPH_ATTRIBUTES(PRESET(FAST))
     local state = crossChannelLiveness[src]
     if state then return state end
     state = {
@@ -3124,7 +3124,7 @@ local function getCrossChannelLiveness(src)
     return state
 end
 
-WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive = function(now)
+WailsSessionSecurityPrivate.isHeartbeatSchedulerGraceActive = function(now) LPH_ATTRIBUTES(PRESET(FAST))
     if WailsSessionSecurityPrivate.heartbeatSchedulerGraceUntil == 0 then return false end
     if WailsSessionSecurityPrivate.timerReached(
         now,
@@ -3176,7 +3176,7 @@ local function noteAcceptedHeartbeat(
     securityPulsesReady,
     policyCurrent,
     schedulerGraceActive
-)
+) LPH_ATTRIBUTES(PRESET(FAST))
     local state = getCrossChannelLiveness(src)
     local watchState = transportWatch[src]
     if state.heartbeatTotal == 0 then
@@ -3244,7 +3244,7 @@ WailsSessionSecurityPrivate.noteLiveStateCounterLead = function(
     acceptedLiveStateCounter,
     heartbeatLiveStateCounter,
     schedulerGraceActive
-)
+) LPH_ATTRIBUTES(PRESET(FAST))
     local lead = type(acceptedLiveStateCounter) == 'number'
         and type(heartbeatLiveStateCounter) == 'number'
         and (acceptedLiveStateCounter - heartbeatLiveStateCounter)
@@ -3265,7 +3265,7 @@ WailsSessionSecurityPrivate.noteLiveStateCounterLead = function(
         lead
 end
 
-local function noteAcceptedLiveState(src, acceptedAt)
+local function noteAcceptedLiveState(src, acceptedAt) LPH_ATTRIBUTES(PRESET(FAST))
     local state = getCrossChannelLiveness(src)
     local watchState = transportWatch[src]
     if state.liveStateTotal == 0 then
@@ -3427,7 +3427,7 @@ WailsSessionSecurityPrivate.logInstalledEventReject = function(src, reason, even
         WailsSessionSecurityPrivate.boundedPublicDiagnostic(resource, 80)
     ))
 end
-WailsSessionSecurityPrivate.logBootstrapStage = function(src, state, stage, details)
+WailsSessionSecurityPrivate.logBootstrapStage = function(src, state, stage, details) LPH_ATTRIBUTES(PRESET(FAST))
     if type(state) ~= 'table'
         or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[src]
         or type(stage) ~= 'string'
@@ -3585,7 +3585,7 @@ local RATE_LIMITS = {
 }
 local rateBuckets = {}
 
-local function allowRequest(src, class)
+local function allowRequest(src, class) LPH_ATTRIBUTES(PRESET(FAST))
     local cfg = RATE_LIMITS[class]
     local buckets = rateBuckets[class]
     if not buckets then
@@ -3740,13 +3740,13 @@ then
     return
 end
 
-local function isTrustedInternalEvent(capability)
+local function isTrustedInternalEvent(capability) LPH_ATTRIBUTES(PRESET(FAST))
     if capability ~= internalEventCapability then return false end
     local ok, invokingResource = trustedPcall(trustedGetInvokingResource)
     return ok and invokingResource == resourceName
 end
 
-local function guardInternalEvent(capability, eventName)
+local function guardInternalEvent(capability, eventName) LPH_ATTRIBUTES(PRESET(FAST))
     if isTrustedInternalEvent(capability) then return true end
     logDev('blocked untrusted internal event: ' .. tostring(eventName))
     return false
@@ -6838,7 +6838,7 @@ WailsSessionSecurityPrivate.validateBanSnapshot = function(data)
     return validatedSet, identifierCount
 end
 
-refreshBanList = function(connectionEpoch, cacheMutationRevision)
+refreshBanList = function(connectionEpoch, cacheMutationRevision) LPH_ATTRIBUTES(PRESET(FAST))
     if not OFFLINE_STATE.spoolHealthy then
         lockProtectionGate('offline ban spool requires operator intervention', true)
         return false
@@ -7539,7 +7539,7 @@ WailsSessionSecurityPrivate.applyBootstrapHitchGrace = function(now, elapsed)
     return affected, extended
 end
 
-WailsSessionSecurityPrivate.noteBootstrapWatchdogTick = function(now)
+WailsSessionSecurityPrivate.noteBootstrapWatchdogTick = function(now) LPH_ATTRIBUTES(PRESET(FAST))
     local elapsed = WailsSessionSecurityPrivate.timerElapsed(
         now,
         WailsSessionSecurityPrivate.bootstrapWatchdogLastCheckAt
@@ -7801,7 +7801,7 @@ heartbeatContainment.isolate = function(src)
     return true
 end
 
-heartbeatContainment.restore = function(src)
+heartbeatContainment.restore = function(src) LPH_ATTRIBUTES(PRESET(FAST))
     local state = transportWatch[src]
     if not state or not state.heartbeatIsolation then return true end
     if not restorePlayerFromSoloSession(src, state.heartbeatIsolation) then return false end
@@ -8826,7 +8826,7 @@ WailsSessionSecurityPrivate.victimRestore = {
     passesMs = { 1500, 5000 }, grantMs = 5000,
 }
 
-function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now)
+function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now) LPH_ATTRIBUTES(PRESET(FAST))
     local cfg = WailsSessionSecurityPrivate.victimRestore
     local healthOk, health = pcall(GetEntityHealth, ped)
     local posOk, pos = pcall(GetEntityCoords, ped)
@@ -10412,14 +10412,14 @@ local HEARTBEAT_SECURITY_PULSE_FIELDS = {
     { key = 'gameplayDecision', label = 'gameplay-decision-gate', timeout = HEARTBEAT_FAST_SECURITY_PULSE_TIMEOUT_MS },
 }
 
-local function isValidHeartbeatSecurityPulse(value)
+local function isValidHeartbeatSecurityPulse(value) LPH_ATTRIBUTES(PRESET(FAST))
     return type(value) == 'number'
         and value == math.floor(value)
         and value >= 0
         and value <= HEARTBEAT_SECURITY_PULSE_MAX
 end
 
-local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues)
+local function validateHeartbeatSecurityPulses(src, acceptedTimer, pulseValues) LPH_ATTRIBUTES(PRESET(FAST))
     local batch = heartbeatKeyBatches[src]
     if not batch then return false, 'regression', 'missing-key-batch' end
     local state = batch.securityPulses
@@ -10536,7 +10536,7 @@ end
 
 
 RegisterNetEvent('machmaldieseseinedingoderso')
-AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
+AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag) LPH_ATTRIBUTES(PRESET(FAST))
     local src = source
     if not sessionTokens[src] then return end
     if type(plaintext) ~= 'string'
@@ -11036,7 +11036,7 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag)
 end)
 end
 
-CreateThread(function()
+CreateThread(function() LPH_ATTRIBUTES(PRESET(FAST))
     while true do
         Wait(CLIENT_HEARTBEAT_CHECK_INTERVAL_MS)
         local now = GetGameTimer()
@@ -11049,7 +11049,7 @@ CreateThread(function()
             ))
         end
         for src, lastSeenAt in pairs(heartbeatLastSeenAt) do
-            local checkOk, checkError = pcall(function()
+            local checkOk, checkError = pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
             if schedulerGraceActive then
                 heartbeatMissPending[src] = nil
             elseif WailsSessionSecurityPrivate.timerElapsed(now, lastSeenAt)
@@ -11180,7 +11180,7 @@ AddEventHandler(Wails.internalEvent('wails:transport:v2:violation'), function(
     )
 end)
 
-CreateThread(function()
+CreateThread(function() LPH_ATTRIBUTES(PRESET(FAST))
     local LATE_INIT_SCAN_INTERVAL_MS = 1000
     local lateInitScanAt = 0
     while true do
@@ -12547,7 +12547,7 @@ WailsSessionSecurityPrivate.heldWeaponClaimLimits = {
 }
 WailsSessionSecurityPrivate.heldWeaponClaims = {}
 WailsSessionSecurityPrivate.unarmedWeaponHash = 2725352035
-function WailsSessionSecurityPrivate.observeHeldWeaponClaim(src, serverHeld, serverChangedAt, now)
+function WailsSessionSecurityPrivate.observeHeldWeaponClaim(src, serverHeld, serverChangedAt, now) LPH_ATTRIBUTES(PRESET(FAST))
     local P = WailsSessionSecurityPrivate
     local limits = P.heldWeaponClaimLimits
     local epoch = P.connectionEpochs[src]
@@ -12667,7 +12667,7 @@ WailsSessionSecurityPrivate.telemetryClaimLimits = {
 }
 WailsSessionSecurityPrivate.nativeHookSpoofLimits = { minServerSpeed = 3.0, spanMs = 5000 }
 WailsSessionSecurityPrivate.telemetryClaimState = {}
-function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now, spanMs)
+function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDifferent, now, spanMs) LPH_ATTRIBUTES(PRESET(FAST))
     local P = WailsSessionSecurityPrivate
     local limits = P.telemetryClaimLimits
     local epoch = P.connectionEpochs[src]
@@ -13031,7 +13031,7 @@ local secureMessageHandlers = {
     end,
 }
 
-AddEventHandler(Wails.internalEvent('wails:transport:v2:message'), function(capability, src, messageType, bodyJson, metaJson)
+AddEventHandler(Wails.internalEvent('wails:transport:v2:message'), function(capability, src, messageType, bodyJson, metaJson) LPH_ATTRIBUTES(PRESET(FAST))
     if not guardInternalEvent(capability, 'wails:transport:v2:message') then return end
     src = tonumber(src)
     if not src or GetPlayerName(src) == nil or not sessionTokens[src] then return end
@@ -14047,10 +14047,10 @@ local readTrustedPlayerState = (function()
         optional = resolved
         return optional
     end
-    local function readVectorXYZ(vector) return vector.x, vector.y, vector.z end
+    local function readVectorXYZ(vector) LPH_ATTRIBUTES(PRESET(FAST)) return vector.x, vector.y, vector.z end
     local function readVectorZ(vector) return vector.z end
 
-    return function(playerId)
+    return function(playerId) LPH_ATTRIBUTES(PRESET(FAST))
     local targetId = tonumber(playerId)
     if not targetId or targetId < 1 then return nil end
     local natives = optional
@@ -14263,7 +14263,7 @@ CreateThread(function()
     end
 end)
 
-local function readPlayerState(playerId)
+local function readPlayerState(playerId) LPH_ATTRIBUTES(PRESET(FAST))
     local state = readTrustedPlayerState(playerId)
     if not state then return nil end
 
@@ -14287,7 +14287,7 @@ local broadcastLiveState = (function()
     local function dispatchLiveState(playersJson, requestId)
         ingress():wailsSyncLiveState(playersJson, requestId)
     end
-    return function()
+    return function() LPH_ATTRIBUTES(PRESET(FAST))
     local connectedPlayers = GetPlayers()
     local players = {}
 
@@ -14648,7 +14648,7 @@ local function handleSecureEvidenceUpload(src, data)
 end
 secureMessageHandlers.evidence_upload = handleSecureEvidenceUpload
 
-local function sanitizeClientLiveState(data, src)
+local function sanitizeClientLiveState(data, src) LPH_ATTRIBUTES(PRESET(FAST))
     if type(data) ~= 'table' then return nil end
     local state = {}
     if type(data.fps) == 'number' and data.fps == data.fps
@@ -14783,7 +14783,7 @@ local PLAYER_LIVE_STATE_DEVLOG = {
     severities = { info = true, ok = true, warn = true, dev = true },
 }
 
-local function collectLiveStateDevLogs(src, entries)
+local function collectLiveStateDevLogs(src, entries) LPH_ATTRIBUTES(PRESET(FAST))
     if type(entries) ~= 'table' then return end
     local count = math.min(#entries, PLAYER_LIVE_STATE_DEVLOG.maxEntries)
     for index = 1, count do
@@ -14802,7 +14802,7 @@ local function collectLiveStateDevLogs(src, entries)
     end
 end
 
-local function handleSecureLiveState(src, data)
+local function handleSecureLiveState(src, data) LPH_ATTRIBUTES(PRESET(FAST))
     if not allowRequest(src, 'livestate') then return end
     local luaCounter = type(data) == 'table' and data.luaCounter or nil
     if type(luaCounter) ~= 'string' or #luaCounter == 0 or #luaCounter > 20 or luaCounter:find('%D') then
@@ -16174,7 +16174,7 @@ end)()
         remoteVehicleWindowMs = 60000,
         remoteVehicleLast = {},
         remoteVehicleStruck = {},
-        telekinesisScanMs = 150,
+        telekinesisScanMs = 250,
         telekinesisMaxGapMs = 1000,
         telekinesisLaunchDelta = 20.0,
         telekinesisLaunchAccel = 40.0,
@@ -16188,7 +16188,7 @@ end)()
         telekinesisDragMaxSpeed = 1.0,
         telekinesisDragSamples = 2,
         telekinesisDragHoldMs = 400,
-        telekinesisSpeedReuse = 3,
+        telekinesisSpeedReuse = 2,
         telekinesisAnchorMs = 3000,
         telekinesisDriveSpeed = 3.0,
         telekinesisRestoreMs = { 0, 250, 750, 1500, 3000, 5000, 8000 },
@@ -16245,7 +16245,7 @@ end)()
         clipHeight = 1.5,
         clipLaunchRate = 12.0,
         clipLaunchMeters = 3.0,
-        clipLookbackSamples = 4,
+        clipLookbackSamples = 2,
         clipPairGapMs = 400,
         clipArrivalMs = 5000,
         clipArrivalJump = 10.0,
@@ -16444,12 +16444,12 @@ end)()
         [444598281] = true, [173650] = true, [2236392730] = true, [109036198] = true,
     }
 
-    local function enabled(name)
+    local function enabled(name) LPH_ATTRIBUTES(PRESET(FAST))
         return WailsSessionSecurityPrivate.authConfigurationReady
             and detectionConfig[name] == true
     end
 
-    local function validPlayer(src)
+    local function validPlayer(src) LPH_ATTRIBUTES(PRESET(FAST))
         src = tonumber(src)
         return src and src > 0 and GetPlayerName(src) ~= nil and src or nil
     end
@@ -17141,7 +17141,7 @@ end)()
     }
 
     local policyHashSetCache = { policy = nil, resourceGeneration = nil, sets = {} }
-    local function policyHashSet(name)
+    local function policyHashSet(name) LPH_ATTRIBUTES(PRESET(FAST))
         local policy = WailsSessionSecurityPrivate.legacyDetectionPolicy
         local resourceGeneration = WailsSessionSecurityPrivate.startedResourceGeneration
         if policyHashSetCache.policy ~= policy
@@ -17196,7 +17196,7 @@ end)()
         return set
     end
 
-    local function policyHashContains(name, candidate)
+    local function policyHashContains(name, candidate) LPH_ATTRIBUTES(PRESET(FAST))
         if type(candidate) ~= 'number' then return false, nil end
         local normalized = candidate
         if normalized < 0 then normalized = normalized + 4294967296 end
@@ -17606,7 +17606,7 @@ end)()
         return nil
     end
 
-    function serverLaneState.sampleBlink(src, ped, now)
+    function serverLaneState.sampleBlink(src, ped, now) LPH_ATTRIBUTES(PRESET(FAST))
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
         local epoch = P.connectionEpochs[src]
@@ -17669,7 +17669,7 @@ end)()
         return banned
     end
 
-    function serverLaneState.sampleTaskSpam(src, ped, now)
+    function serverLaneState.sampleTaskSpam(src, ped, now) LPH_ATTRIBUTES(PRESET(FAST))
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
         local commandOk, command = pcall(GetPedScriptTaskCommand, ped)
@@ -17697,7 +17697,7 @@ end)()
         end
     end
 
-    function serverLaneState.observeRevive(src, ped, now, rawHealth)
+    function serverLaneState.observeRevive(src, ped, now, rawHealth) LPH_ATTRIBUTES(PRESET(FAST))
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
         if type(rawHealth) ~= 'number' then return end
@@ -17770,17 +17770,17 @@ end)()
     end)
     -- END AntiSelfRevive
 
-    local function judgeReplicatedPlayerState(src, ped, now)
+    local function judgeReplicatedPlayerState(src, ped, now) LPH_ATTRIBUTES(PRESET(FAST))
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
         local admittedAt = P.admittedAt[src]
         if type(admittedAt) ~= 'number' or P.timerElapsed(now, admittedAt) < lane.admissionGraceMs then return end
         local healthOk, rawHealth = pcall(GetEntityHealth, ped)
         local alive = healthOk and type(rawHealth) == 'number' and rawHealth > 100
-        local function exempt(detection)
+        local function exempt(detection) LPH_ATTRIBUTES(PRESET(FAST))
             return bypassed(src, detection, now) or P.hasClientReportActionWindow(src, detection)
         end
-        local function truthy(ok, value) return ok and (value == true or value == 1) end
+        local function truthy(ok, value) LPH_ATTRIBUTES(PRESET(FAST)) return ok and (value == true or value == 1) end
 
         if healthOk and activeFor(src, 'AntiSelfRevive', now) then
             serverLaneState.observeRevive(src, ped, now, rawHealth)
@@ -17964,7 +17964,7 @@ end)()
         if not rotOk or not rotation then return end
         local rawServerPitch = math.deg(rotation.x)
         local serverPitch, serverHeading = rawServerPitch - 90.0, math.deg(rotation.z)
-        local function angle(a, b) return math.abs((a - b + 180) % 360 - 180) end
+        local function angle(a, b) LPH_ATTRIBUTES(PRESET(FAST)) return math.abs((a - b + 180) % 360 - 180) end
         local sample = {
             epoch = epoch, receivedAt = live.receivedAt, claimX = claim.x, claimZ = claim.z,
             serverPitch = serverPitch, serverHeading = serverHeading,
@@ -18014,11 +18014,11 @@ end)()
     for _, playerId in ipairs(GetPlayers()) do captureDropSnapshot(tonumber(playerId)) end
     AddEventHandler('playerJoining', function() captureDropSnapshot(source) end)
 
-    CreateThread(function()
+    CreateThread(function() LPH_ATTRIBUTES(PRESET(FAST))
         local lastMovementAt = 0
         local nextMovementDelayMs = math.random(850, 1150)
         while true do
-            Wait(250)
+            Wait(500)
             local revision = WailsSessionSecurityPrivate.detectionConfigRevision
             if observedConfigRevision ~= revision then
                 rateWindows = {}
@@ -18303,7 +18303,7 @@ end)()
                                     and previous.connectionEpoch == current.connectionEpoch
                                     and previous.ped == current.ped
                                 then
-                                    local function fastest(state)
+                                    local function fastest(state) LPH_ATTRIBUTES(PRESET(FAST))
                                         local pedSpeed = type(state.speed) == 'number' and math.abs(state.speed) or 0.0
                                         local carSpeed = state.vehicle and type(state.vehicle.speed) == 'number'
                                             and math.abs(state.vehicle.speed) or 0.0
@@ -18608,7 +18608,7 @@ end)()
                                         and current.status == 'ON_FOOT' and type(current.speed) == 'number'
                                         and current.speed < 2.0 and type(current.position) == 'table'
                                         and not WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
-                                        and (function()
+                                        and (function() LPH_ATTRIBUTES(PRESET(FAST))
                                             local dx = current.position.x - live.position.x
                                             local dy = current.position.y - live.position.y
                                             local dz = current.position.z - live.position.z
@@ -20271,7 +20271,7 @@ end)()
         return false
     end
 
-    function serverLaneState.scanRemoteVehicleControl(now)
+    function serverLaneState.scanRemoteVehicleControl(now) LPH_ATTRIBUTES(PRESET(FAST))
         local lane = serverLaneState
         if not enabled('AntiRemoteVehicleControl') then
             lane.remoteVehicleLast, lane.remoteVehicleStruck = {}, {}
@@ -20415,7 +20415,7 @@ end)()
         end
     end
 
-    function serverLaneState.scanVehicleTelekinesis(now)
+    function serverLaneState.scanVehicleTelekinesis(now) LPH_ATTRIBUTES(PRESET(FAST))
         local lane = serverLaneState
         if not enabled('AntiVehicleTelekinesis') then
             lane.telekinesisLast, lane.telekinesisStruck, lane.recentExplosions = {}, {}, {}
@@ -20627,7 +20627,7 @@ end)()
         end
     end)
 
-    function serverLaneState.readHijackSnapshot(vehicle, previous, now, details)
+    function serverLaneState.readHijackSnapshot(vehicle, previous, now, details) LPH_ATTRIBUTES(PRESET(FAST))
         local P = WailsSessionSecurityPrivate
         local coordsOk, coords = pcall(GetEntityCoords, vehicle)
         if not coordsOk or not coords then return previous end
@@ -20713,7 +20713,7 @@ end)()
         return true
     end
 
-    function serverLaneState.scanVehicleHijack(now)
+    function serverLaneState.scanVehicleHijack(now) LPH_ATTRIBUTES(PRESET(FAST))
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
         if not enabled('AntiVehicleHijack') and not enabled('Magneto') and not enabled('AntiAttachVehicles') then
@@ -20785,7 +20785,7 @@ end)()
         end
         lane.hijackPlayers = players
 
-        local function outsideOf(src, vehicleBucket)
+        local function outsideOf(src, vehicleBucket) LPH_ATTRIBUTES(PRESET(FAST))
             if banInProgress[src] or not validPlayer(src) then return true end
             return vehicleBucket ~= nil and buckets[src] ~= nil and buckets[src] ~= vehicleBucket
         end
@@ -20983,7 +20983,7 @@ end)()
         end
     end)
 
-    function serverLaneState.findPedLaunch(history)
+    function serverLaneState.findPedLaunch(history) LPH_ATTRIBUTES(PRESET(FAST))
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
         local samples = history.samples
@@ -21089,7 +21089,7 @@ end)()
         ))
     end
 
-    function serverLaneState.scanPedClipping(now)
+    function serverLaneState.scanPedClipping(now) LPH_ATTRIBUTES(PRESET(FAST))
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
         if not enabled('AntiPedClipping') then
@@ -21162,7 +21162,7 @@ end)()
         ))
     end
 
-    function serverLaneState.scanPedAttachLaunch(now)
+    function serverLaneState.scanPedAttachLaunch(now) LPH_ATTRIBUTES(PRESET(FAST))
         local P = WailsSessionSecurityPrivate
         local lane = serverLaneState
         if not enabled('AntiAttachToPlayer') then
@@ -21324,7 +21324,7 @@ end)()
         loggedAt = {},
     }
 
-    function serverLaneState.refreshPedArrival(src, now)
+    function serverLaneState.refreshPedArrival(src, now) LPH_ATTRIBUTES(PRESET(FAST))
         local arrival = serverLaneState.releasedPedArrival
         local bucketReadOk, bucket = pcall(GetPlayerRoutingBucket, src)
         if not bucketReadOk or type(bucket) ~= 'number' then return end
@@ -21334,7 +21334,7 @@ end)()
         end
     end
 
-    function serverLaneState.pollPedArrivals(now)
+    function serverLaneState.pollPedArrivals(now) LPH_ATTRIBUTES(PRESET(FAST))
         local arrival = serverLaneState.releasedPedArrival
         local seen = {}
         for _, name in ipairs(GetPlayers()) do

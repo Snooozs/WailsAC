@@ -1128,7 +1128,7 @@ const vehicleSource = (start, end, from = 0) => {
   assert.ok(first >= 0 && last > first, `missing vehicle source: ${start}`);
   return client.slice(first, last);
 };
-const vehiclePrefix = vehicleSource("    threadRuntime.create(function()\n        local weaponOwnershipContext",
+const vehiclePrefix = vehicleSource("    threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))\n        local weaponOwnershipContext",
   "                    local state = suite.states");
 const vehicleBody = vehicleSource("                    do\n                        local vehicleDetectionEnabled = enabled('AntiVehicleModifications')",
   "                    if inVehicle then");
@@ -1162,7 +1162,7 @@ local function report(name, reason)
 end
 local threadRuntime = { create = function(fn) worker = coroutine.create(fn) end }
 local function waitForGameplayDetection(name, delay)
-  assert(name == 'legacyMain' and delay >= 950 and delay <= 1050); coroutine.yield()
+  assert(name == 'legacyMain' and delay >= 1900 and delay <= 2100); coroutine.yield()
 end
 local function commitGameplayDetection(name, ok) commits[#commits + 1] = ok end
 local suite = { states = {} } -- no weapon catalog, so the worker's weapon prefetch stays off here
@@ -1229,7 +1229,7 @@ local function queueLiveStateDevLog(severity, message)
 end
 local threadRuntime = { create = function(fn) worker = coroutine.create(fn) end }
 local function waitForGameplayDetection(name, delay)
-  assert(name == 'legacyMain' and delay >= 950 and delay <= 1050)
+  assert(name == 'legacyMain' and delay >= 1900 and delay <= 2100)
   coroutine.yield()
 end
 local function commitGameplayDetection(name, ok) commits[#commits + 1] = ok end
@@ -1344,7 +1344,7 @@ for _, changed in ipairs({ {vehicle = 11, speed = 100}, {ped = 2, driver = 2, sp
   {revision = 2, speed = 100} }) do
   fresh(); step({speed = 10}); assert(step(changed) == 0, 'entity/policy continuity')
 end
-fresh(); step({speed = 10, now = 10000}); assert(step({speed = 100, now = 12000}) == 0)
+fresh(); step({speed = 10, now = 10000}); assert(step({speed = 100, now = 14000}) == 0)
 fresh(); step({speed = 10, now = 10000}); assert(step({speed = 100, now = 10000}) == 0)
 fresh(); step({speed = 10, now = 10000}); assert(step({speed = 100, now = 9999}) == 0)
 fresh(); step({speed = 10, now = 4294966796}); assert(step({speed = 30, now = 500}) == 1)
@@ -1364,7 +1364,7 @@ local function reference(s)
     and s.wheels and not s.collision and math.abs(s.pitch) < 5.0 then
     local elapsed = (s.now - lastTime) / 1000.0
     if s.max > 0.0 and s.speed <= s.max * 1.5 then boostVehicle = 0 end
-    if s.vehicle == lastVehicle and elapsed > 0.0 and elapsed < 2.0 then
+    if s.vehicle == lastVehicle and elapsed > 0.0 and elapsed < 4.0 then
       local acceleration = (s.speed - lastSpeed) / elapsed
       local tooFast = boostVehicle ~= s.vehicle and s.max > 0.0 and s.speed > s.max * 1.5
       if tooFast or acceleration > 15.0 then result = tooFast and 'Top Speed' or 'Acceleration' end

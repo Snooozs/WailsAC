@@ -378,6 +378,32 @@
       zu keinem Treffer. (3) `AntiChangeOutfit`: Helm auf- und absetzen, Motorrad/Auto ein- und aussteigen (auch kurz),
       Kleidungsladen, Skin-Menü: kein Rücksetzer; ein Menü-Outfit-Wechsel ohne Skript wird weiter zurückgesetzt.
       (4) `profiler record`: `sample:internalCheat` etwa 4 statt 10 Samples pro Sekunde, `sample:freeCam` etwa 2 statt 4.
+- [ ] **`shared.lua` ohne `VM(NONE)` am Luraph-Build prüfen (Stand 2026-10-22, Owner-Regel „VM(NONE) nur für Rechnen und
+      Vergleichen“).** Alle 57 Durchreich-Funktionen laufen jetzt `PRESET(FAST)`. Nur im Lua-Test und im Bench geprüft, nie
+      virtualisiert. Mit einem Luraph-Build auf der Testbox mit mehreren Resources (ESX/QBCore, ox_lib): (1) Join und
+      Charakterauswahl laufen durch, Events zwischen Resources (Client→Server, lokal, Callbacks) kommen an; (2) keine
+      `AntiCodeInjection`-/`AntiThreadInjection`-Funde für ehrlichen Code (die Frame-Suche zählt Luraphs Interpreter-Frames
+      mit); (3) Native-Hooks (Teleport, Modell, Heilung, Waffen) setzen weiter ihre Witnesses; (4) `profiler record` auf
+      einem Client mit 50+ Resources: `shared.lua`-Zeit je Resource vorher (ca. 0,18 ms/s) und nachher vergleichen, der
+      Event-Verkehr bestimmt den Aufpreis (Server-Bench: Schicht etwa doppelt so teuer, +1 ms/s je 40 Resources).
+- [ ] **Heiße Client-/Server-Funktionen auf `PRESET(FAST)` am Luraph-Build prüfen (Stand 2026-10-22, Owner-Auftrag „so viel
+      wie es geht“).** 59 Server- und 44 Client-Funktionen von voll virtualisiert auf FAST (Instruktions-Proxy: Server etwa
+      −33 %, Client −12 %). Nur im Lua-Test und im Bench geprüft. Auf der Testbox mit Luraph-Build: (1) Join, Heartbeat und
+      Admission wie vorher, keine `closure-upvalue`-/`native-exec`-Tamper-Funde auf einem sauberen Client; (2) Server-Konsole
+      ohne neue Warnungen, alle Lanes (Telekinese, Blink, Hijack, Live-State) feuern bei einem absichtlichen Gegentest weiter;
+      (3) `profiler record` Client vorher/nachher und `resmon` am Server vorher/nachher. Rückweg: das Attribut an der
+      betroffenen Kopfzeile entfernen.
+- [ ] **Takt-Runde 2026-10-22: Livetest (Owner-Freigabe S1, D2, D4, D5, D9, D10, D11, V1, V2; nur Lua-VM, Bench und
+      Quelltexttests).** Alles Takte, deren gekoppelte Werte mitgewandert sind (Liste in AGENTS.md „Takt-Runde 2026-10-22“).
+      Auf der Testbox mit Luraph-Build: (1) ein ehrlicher Spieler ohne Menü löst nichts aus, auch nicht beim Schießen, Heilen,
+      Munition Aufnehmen, Fahren mit Düsenflugzeug/Boost, Outfit-/Helmwechsel und im Character-Creator; (2) ein Freecam- und ein
+      Noclip-Menü werden weiter gemeldet (jetzt bis zu ~1 s später je Probe, `freeCam` nach ~2,4–3,6 s); (3) die Wegwerf-Lanes
+      Telekinese (Drag/Launch) und Blink mit einem echten Menü; (4) `AntiTaskSpam`, Ped-Clipping und die Attach-Lane auf dem Server
+      mit 500-ms-Spielerschleife; (5) Watchdog-Fenster 10 s: kein „watchdog became invalid“-Kick bei einem Client mit kurzem
+      Hänger (Ladebildschirm 10–20 s); (6) `profiler record` Client vorher/nachher (erwartet etwa −17 % Wails-Zeit, Server −27 %).
+      Rückweg je Punkt: die Zahlen stehen im Commit-Body und in AGENTS.md. Zusätzlich für die Zwei-Sekunden-Runde: (7) eine Waffe, die
+      ein Menü vergibt, wird nach etwa 4–9 s erkannt (zwei Sichtungen im Abstand von 4 s plus Server-Gnadenfrist); (8) ein schneller Flug
+      oder eine Autofahrt mit Ladehänger löst keinen Teleport-Fund aus; (9) die Invisible-/AFK-/Night-Vision-Prüfungen laufen etwa alle 10 s.
 - [ ] **Messprotokoll für das, was in Wails' Lua-Profil nicht vorkommt (Stand 2026-10-22).** (1) `shared.lua` je Resource:
       Testserver mit 50–100 Lua-Resources starten, `profiler record 5000` im DevMode, die `tick (<Resource>)`-Zeilen nach
       `thread @Wails/stuff/shared/shared.lua` durchsehen: Zeit je Resource und Sekunde, Spitzen alle 5 s. (2) Ladezeit: Zeit vom

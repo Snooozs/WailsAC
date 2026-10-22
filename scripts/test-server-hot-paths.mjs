@@ -479,7 +479,7 @@ const strikeState = between(
   "        return true, state.count\n    end",
   true,
 );
-const telekinesisConstants = between("        telekinesisScanMs = 150,", "        telekinesisStruck = {},", true);
+const telekinesisConstants = between("        telekinesisScanMs = 250,", "        telekinesisStruck = {},", true);
 const nonExemptibleBlock = server.slice(server.indexOf("nonExemptibleDetections = {"));
 const nonExemptibleTypes = [
   ...nonExemptibleBlock.slice(0, nonExemptibleBlock.indexOf("},")).matchAll(/(\w+) = true,/g),
@@ -1168,12 +1168,14 @@ function world.GetPlayerPed(src) return src > 0 and src < 6 and src * 100 or 0 e
 
 local shipped, shippedLane = ${instance(shippedSource)}
 local reference, referenceLane = ${instance(REFERENCE_TELEKINESIS_SCAN)}
+-- The walks below step in scans of the shipped period, so they straddle the same thresholds at any period.
+local SCAN = shippedLane.telekinesisScanMs
 `;
   const telekinesisProgram = (shippedSource) => telekinesisPrefix(shippedSource) + `
 local launches, drags = 0, 0
 local restKept, farKept = 0, 0
 for scan = 1, 2500 do
-    clock = clock + pick({ 150, 150, 150, 150, 16, 140, 160, 300, 1200, 0, 5, 2 })
+    clock = clock + pick({ SCAN, SCAN, SCAN, SCAN, 16, SCAN - 10, SCAN + 10, SCAN * 2, 1200, 0, 5, 2 })
     for handle, e in pairs(vehicles) do
         e.coordsFail, e.nanSpeed = chance(0.01), chance(0.01)
         local r = rand(1000)
@@ -1271,39 +1273,40 @@ local e = vehicles[4]
 -- Parked long enough to hold an anchor, then through several speed re-reads (a creeping engine reads 0.3).
 for i = 1, 40 do
     e.speed = (i % 5 == 0) and 0.3 or 0.0
-    step('park ' .. i, 150)
+    step('park ' .. i, SCAN)
 end
 e.speed = 0.0
 -- Thrown for one scan (verdict launch, nobody to strike), then lying still where it landed.
 e.speed = 40.0; e.pos = vec(10.0, 10.0, 36.0)
-step('bump', 150)
+step('bump', SCAN)
 e.speed = 0.0
-for i = 1, 12 do step('after bump ' .. i, 150) end
-for i = 1, 30 do step('settle ' .. i, 150) end
+for i = 1, 12 do step('after bump ' .. i, SCAN) end
+for i = 1, 30 do step('settle ' .. i, SCAN) end
 -- Sub-0.05 steps at gaps where that is, and is not, a drag rate.
-for _, gap in ipairs({ 5, 150, 2, 16, 150, 5 }) do
+for _, gap in ipairs({ 5, SCAN, 2, 16, SCAN, 5 }) do
     e.pos = vec(e.pos.x + 0.049, e.pos.y, e.pos.z)
     step('creep ' .. gap, gap)
-    for i = 1, 6 do step('hold ' .. gap .. ' ' .. i, 150) end
+    for i = 1, 6 do step('hold ' .. gap .. ' ' .. i, SCAN) end
 end
 -- Lifted by a metre and left there: the spot is re-anchored once it has been still long enough, at
 -- whichever scan (fast, or speed read) that falls on.
-for wait = 17, 26 do
+local anchorSteps = math.ceil(shippedLane.telekinesisAnchorMs / SCAN)
+for wait = anchorSteps - 3, anchorSteps + 6 do
     e.pos = vec(e.pos.x, e.pos.y, e.pos.z + 1.0)
-    step('lift ' .. wait, 150)
-    for i = 1, wait do step('lifted ' .. wait .. ' ' .. i, 150) end
+    step('lift ' .. wait, SCAN)
+    for i = 1, wait do step('lifted ' .. wait .. ' ' .. i, SCAN) end
 end
 -- A gap over the limit, and a gap of zero.
-for i = 1, 6 do step('before long gap ' .. i, 150) end
+for i = 1, 6 do step('before long gap ' .. i, SCAN) end
 step('long gap', 1200)
 step('zero gap', 0)
-for i = 1, 8 do step('after gap ' .. i, 150) end
+for i = 1, 8 do step('after gap ' .. i, SCAN) end
 -- Thrown with a player to strike: the open strike keeps the car out of the refresh.
 e.owner = 2
 e.speed = 40.0; e.pos = vec(e.pos.x, e.pos.y, e.pos.z + 6.0)
-step('strike', 150)
+step('strike', SCAN)
 e.speed = 0.0
-for i = 1, 14 do step('struck ' .. i, 150) end
+for i = 1, 14 do step('struck ' .. i, SCAN) end
 return 'ok'
 `;
   assert.equal(run("telekinesis scenario", telekinesisScenario(shippedScan)), "ok");

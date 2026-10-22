@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const client = readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 function extract(start, end, from = 0) {
@@ -13,7 +15,7 @@ const native = extract("    local native = function(name, fallback, ...) LPH_ATT
 const ledger = extract("    local strikeLedger, strikeLedgerMutation = (function()", "\n    local allowedWeaponsAuthority, allowedWeaponsMutation,");
 const confirmation = extract("    local function resetStrike(key)", "    local function policyHashName(");
 const hash = extract("    local function normalizedWeaponHash(value)", "    local function buildWeaponCatalog()");
-const prefix = extract("    threadRuntime.create(function()\n        local weaponOwnershipContext", "                    local state = suite.states");
+const prefix = extract("    threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))\n        local weaponOwnershipContext", "                    local state = suite.states");
 const ownership = extract("                    local selectedWeapon = native('GetSelectedPedWeapon', 0, ped)", "                    if holding and weapon ~= 0 and weapon ~= -1569615261 then");
 const blacklistStart = client.indexOf("                    if holding and weapon ~= 0 and weapon ~= -1569615261 then", client.indexOf(ownership));
 const blacklist = extract("                    if holding and weapon ~= 0 and weapon ~= -1569615261 then", "                        local damageType =", blacklistStart);
@@ -93,7 +95,7 @@ local function runtime()
         Trusted.WailsCoroutines[co] = true
     end }
     local function waitForGameplayDetection(name, delay)
-        assert(name == 'legacyMain' and delay >= 950 and delay <= 1050)
+        assert(name == 'legacyMain' and delay >= 1900 and delay <= 2100)
         coroutine.yield()
     end
     local function commitGameplayDetection(name, ok, err)
