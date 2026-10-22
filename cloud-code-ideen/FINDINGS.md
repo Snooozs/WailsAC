@@ -224,6 +224,64 @@ accessibility rules were checked in Chromium. Totals on the current sources:
 Not claimed: that these are the only occurrences (the scanner reads known shapes), or the severity: a Q1 hit on an
 admin page used by two people is not the same as one on the customer dashboard.
 
+### F-021 Seven filters on large tables that no index serves — E3 (index facts, verdicts) + E2 (cadence and context read)
+`ideas/idea_014_index-coverage/INDEX-COVERAGE.md` replays the 44 migrations to the indexes the database really has
+and reduces 215 Prisma calls to their filter shape. The index facts and the verdicts agree with SQLite's planner on the
+same indexes; PostgreSQL itself was not run, and the production image is `postgres:16-alpine` (compose file, read), so
+no btree skip scan (that arrived in PostgreSQL 18, from memory of its notes) can rescue the second item.
+- **`Ban` by `bannedAt` (4 sites).** `bannedAt >= 24 h ago` is counted in `GET /api/stats/global` (cached 15 s, shared by
+  all dashboards), `GET /api/admin/ban-stats` (staff, uncached), `GET /v1/stats` (API-key endpoint, uncached) and the
+  hourly metrics cycle in ingress. No index of `bans` starts with `bannedAt`: they lead with `licenseId` or are `expiresAt` alone. The
+  unfiltered `db.ban.count()` next to two of them reads every row too.
+- **`GET /v1/player/:identifier`** (`routes/v1/index.ts:137`) filters `PlayerIdentifier` by `value` alone. The comment
+  above the route says `@@index([type, value])` makes it "a straightforward indexed lookup rather than a scan"; with
+  `type` first it does not. `AGENTS.md` already lists `@@index([value])` as a known deferred change.
+- **Hourly retention deletes** (`maintenance.ts:130,132`): `ServerMetrics` by `timestamp` and `DevLogBatch` by
+  `createdAt`; both tables' indexes lead with `licenseId`. `server_metrics` gets one row per server per hour and is
+  kept 90 days (constants read).
+Not claimed: any timing. There are no row counts here; whether any of these hurts depends on table size. Fix
+directions (not applied): `@@index([bannedAt])` and `@@index([value])` are additive but take a write lock on a large
+table without `CONCURRENTLY`, which `AGENTS.md` Regel Nr. 4 puts behind an owner decision and a deploy slot; the stats
+endpoints could share the 15-second cache that `/api/stats/global` already has. 18 further scan sites are on small tables
+(`Version.isActive`, `ServerInfo.isOnline`, `License(isBanned, expiresAt)`) and are listed in the report only.
+
+### F-022 `bans.playerId` has no index, and four one-to-many includes load bans by it — E3 (index) + E2 (Prisma behaviour not run)
+No index of `bans` starts with `playerId` (`[licenseId, playerId, bannedAt]` leads with `licenseId`; the legacy unique
+on `playerId` was dropped by `20260726133000_drop_legacy_ban_player_unique_index`). The tool finds the include sites:
+`players.ts:23` (list) and `:51` (`/players/:id`), `v1/index.ts:107` (`/player/search`) and `:137`
+(`/player/:identifier`, nested `player → bans`). Prisma loads a one-to-many include as a second query on the child's
+key (documented behaviour, E2, not executed here), so each of these reads `bans` by `playerId` without a matching
+index, and `bans` is one table for all customers. The `ON DELETE CASCADE` from `Player` is **dormant**: nothing in the
+Panel deletes a player, and the only license delete (`DELETE /api/admin/licenses/:id`, `admin.ts:880`) answers 409 `server_has_history` when the license
+has players or bans, so it would matter only for deletion outside the Panel or a future erase feature.
+`DevLogBatch.playerId` (SetNull) is the same shape with no include on it. Six smaller tables have the same gap on
+their user/license keys (`TicketMessage`, `ChatMessage`, `PendingPayment` ×2, `RedemptionKey`,
+`TemporaryServerAccess`) and are not worth a write lock. Fix direction (not applied): `@@index([playerId])` on `Ban`,
+subject to the same owner decision as F-021.
+
+### F-023 Nine redundant indexes, five of them a `@unique` next to an `@@index` on the same columns — E3 (tool) + E2 (schema read)
+A plain index that is a leading prefix of another index costs a write on every insert and update and serves no lookup
+the longer index cannot. I read the declarations in `schema.prisma`: `RedemptionKey.code`, `APIKey.accessKey`,
+`PendingPayment.orderId` and `.heleketUuid` (each `@unique` and also `@@index`), `ServerMetrics`
+(`@@unique([licenseId, timestamp])` and `@@index([licenseId, timestamp])`); `Member` (`@@index([licenseId])` under
+`@@unique([licenseId, discordId])`); `BanIdentifier` and `BanIdentifierAlias` (`@@index([banId])` under
+`@@unique([banId, type, value])`); and `bans_licenseId_idx`, which only the database has (F-024). Dropping one leaves
+its foreign key indexed, because the longer index leads with the same column. Write amplification matters most on the
+identifier tables, which are written on every join and ban (`AGENTS.md`, "Panel-Schreiblast pro Join"). Not claimed:
+a measured saving. Fix direction (not applied): remove the `@@index` lines and add `DROP INDEX` migrations.
+
+### F-024 `schema.prisma` and the migrations disagree about two indexes — E3 (replay) + E2 (migrations read)
+`bans_licenseId_idx` was created in the init migration and never dropped; `schema.prisma` does not declare it (it is
+also redundant, F-023). `player_sessions_one_open_per_player` is a partial unique index created by raw SQL in
+`20260726221500_player_sessions_and_identifier_history`; `schema.prisma` cannot express it. This confirms the E1 note
+that the open-session index exists only in a migration. `packages/database/package.json` defines
+`"migrate": "prisma migrate dev"`; `migrate dev` generates its next migration from the difference between
+`schema.prisma` and the migrated database, and an index the schema lacks is what that difference proposes to drop
+(Prisma's documented behaviour for indexes it cannot represent; not run here). A developer who runs it after an
+unrelated schema change would see the guard for "at most one open session per player" in the generated SQL.
+Fix direction (not applied): a comment next to `PlayerSession` in `schema.prisma`, and the baseline check of the tool
+in CI so a third difference cannot appear silently.
+
 ## Reported, not verified (E1) — check before acting
 
 - **Rate limiting gaps** (agent): checkout, players search (unanchored `ILIKE`), Discord lookup
@@ -235,11 +293,9 @@ admin page used by two people is not the same as one on the customer dashboard.
 - **Owner-only gating inconsistency** (agent): a platform admin who is also a CONFIGURATION member
   can edit webhooks/allowed countries/DevMode without a temporary access window.
 - **Raw Prisma ban in `ban:created`** (agent): ingress publishes the raw record; the hub only nulls `reason`.
-- **Prisma indexes** (agent): `Ban.bannedAt` alone, `PlayerIdentifier/BanIdentifier/BanIdentifierAlias`
-  `value`-only lookups (`@@index([type, value])` cannot serve them; AGENTS.md already records
-  `@@index([value])` as a deliberately deferred change that needs a deploy slot), `DevLogBatch.createdAt`,
-  `License(isBanned, expiresAt)`, trigram needs for `contains`/`insensitive` searches. A schema drift:
-  the partial unique index on open `PlayerSession` exists only in a migration (agent).
+- **Prisma indexes** — checked, see F-021 to F-024. What stays unverified: `License(isBanned, expiresAt)` (a
+  small table, listed in the report) and trigram needs for `contains`/`insensitive` searches (five sites on large
+  tables, rule I3 in the report; nothing recognises a trigram index, so none was looked for).
 - **Large lists** (agent): bans and admin tables load everything, logs cap at 200 without a cursor,
   players default 500/max 2000, history search is not debounced.
 - **Accessibility, remaining** (agent): colour-only severity in the console, two `h1` on server pages.

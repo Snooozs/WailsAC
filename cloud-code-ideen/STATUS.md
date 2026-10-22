@@ -1,6 +1,6 @@
 # STATUS
 
-Updated: 2026-10-22 ~05:48 Europe/Berlin (session started 04:03, deadline 14:00).
+Updated: 2026-10-22 06:24 Europe/Berlin (session started 04:03, deadline 14:00).
 
 ## Done (all committed and pushed to `claude/beautiful-curie-o5ac3f`)
 - Workspace, PROJECT-MAP, FINDINGS (22 confirmed items, rest marked as reported), IDEEN-REGISTER.
@@ -20,10 +20,15 @@ Updated: 2026-10-22 ~05:48 Europe/Berlin (session started 04:03, deadline 14:00)
 - IDEA-008 Panel scanner — PASSED (28 tests, 29 mutations caught; Chromium oracle for the accessibility rules).
   Produced F-020 and upgraded F-013 (57 sites where a failed request looks like "no data"; 6 success toasts that
   fire before the answer; 10 unnamed icon buttons). `PANEL-SCAN.md`, `scan-baseline.json`.
+- IDEA-014 Index coverage — PASSED (tests incl. SQLite `EXPLAIN QUERY PLAN` as independent planner on 1500 random cases
+  and on every real OR-branch and foreign key; 119 mutations caught, the first round left 27 of 94 alive and led to
+  fixes). Replays the migrations to the real indexes, reads 215 Prisma calls. Produced F-021 (seven large-table
+  scans), F-022 (`bans.playerId` unindexed, loaded by four includes), F-023 (nine redundant indexes), F-024 (two
+  schema-vs-migration differences). `INDEX-COVERAGE.md`, `index-baseline.json`.
 - Total at the last full run: see `reports/last-test-run.json` (expected 207 pass, 0 fail).
 
 ## In progress / next (in this order)
-1. IDEA-012 query-to-index coverage (static: Prisma schema vs `where` shapes in routes), IDEA-010 tier-aware export; then ideas from the register that are still DISCOVERED.
+1. IDEA-010 tier-aware export of bans/logs; then docs-vs-routes drift linter for the public `/v1` API, license-expiry / trial-end impact checker, ingress-api route/WebSocket matrix; then ideas from the register that are still DISCOVERED.
 2. More F-00x patches only where a confirmed bug has a small, `git apply --check`-verified fix.
 
 ## Blockers and scope limits
