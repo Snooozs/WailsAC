@@ -9,6 +9,8 @@ import { LandingNav } from "@/components/landing/landing-nav";
 import { AccessCard } from "@/components/landing/page-kit";
 import { PanelDemo } from "@/components/landing/panel-demo";
 import { ParticleField } from "@/components/landing/particle-field";
+import { JsonLd } from "@/components/json-ld";
+import { organizationJsonLd, pageMetadata, SITE_DESCRIPTION, softwareJsonLd } from "@/lib/seo";
 import { DISCORD_URL, tiktokVideoUrl } from "@/lib/site-links";
 import clip7690454272542068000 from "@/public/showcase/tiktok/7690454272542068000.jpg";
 import clip7690584015383907617 from "@/public/showcase/tiktok/7690584015383907617.jpg";
@@ -23,11 +25,11 @@ import clip7691992188430912801 from "@/public/showcase/tiktok/769199218843091280
 
 import "@/components/landing/landing.css";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = pageMetadata({
   title: "Wails Anticheat | FiveM anticheat",
-  description:
-    "Wails catches cheaters on your FiveM server, keeps a clip and a screenshot of every automated ban and lets you watch 16 players live.",
-};
+  description: SITE_DESCRIPTION,
+  path: "/",
+});
 
 // View counts are a snapshot from the TikTok profile, not live numbers.
 const CLIPS = [
@@ -93,6 +95,7 @@ function ClipTrack({ clips, reverse }: { clips: typeof CLIPS; reverse?: boolean 
 export default function LandingPage() {
   return (
     <div className="lp">
+      <JsonLd data={[organizationJsonLd(), softwareJsonLd()]} />
       <ParticleField />
       <LandingNav />
 
