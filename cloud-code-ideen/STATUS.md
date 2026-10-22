@@ -47,7 +47,7 @@ Updated: 2026-10-22 12:35 Europe/Berlin (session started 04:03, deadline 14:00).
 - IDEA-021 Ops scripts harness — PASSED (stand-ins for docker, Google Drive, Discord; 143/143 mutations caught). Produced F-041
   (an unknown option makes both prune scripts run for real; `prune-releases.sh` is fail-open on a docker error) and F-042 (`drive-backup.sh`
   silent without a webhook; `KEEP=0`).
-- IDEA-022 Redis oracle — PASSED (the Panel's own Lua scripts, lifetimes and key contents executed on a real throwaway `redis-server` 7.0.15; 67/67
+- IDEA-022 Redis oracle — PASSED (the Panel's own Lua scripts, lifetimes and key contents executed on a real throwaway `redis-server` 7.0.15; 78/78
   mutations caught; static Redis write ledger `REDIS-LEDGER.md`). Produced **F-043** (the production Redis snapshots to disk with its defaults:
   pending sessions with the caller IP in clear and the control-plane session keys, live data and Globe records reach `dump.rdb`), F-044
   (CROSSSLOT on Redis Cluster), F-045 (AGENTS.md vs the token script) and extended F-035 to E3.

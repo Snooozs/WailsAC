@@ -15,6 +15,7 @@ const TESTS = {
   'redis-rate-limit.ts': ['rate-limit.test.mjs'],
   'globe-store.ts': ['globe-store.test.mjs'],
   'control-plane-crypto.ts': ['exchange.test.mjs'],
+  'hub.ts': ['downstream.test.mjs'],
 }
 
 // A child `node --test` that inherits NODE_TEST_CONTEXT believes it runs inside the parent's test run and executes nothing (exit 0).
@@ -29,11 +30,13 @@ export function applyMutation(source, [, name, find, replace]) {
 export function runMutations({ only } = {}) {
   const copy = mkdtempSync(join(tmpdir(), 'wails-redis-mut-'))
   const src = join(copy, 'src')
+  const hub = join(copy, 'hub.ts')
+  cpSync(repoPath('Panel/apps/server/src/realtime/hub.ts'), hub)
   cpSync(repoPath('Panel/apps/ingress-api/src'), src, { recursive: true, filter: (p) => !/\.test\.ts$/.test(p) })
   const survivors = []
   const results = []
   const runTests = (file) => spawnSync('node', ['--no-warnings', '--test', ...TESTS[file].map((t) => join(here, t))], {
-    env: { ...childEnvironment(), INGRESS_SRC: src }, encoding: 'utf8', timeout: 300_000,
+    env: { ...childEnvironment(), INGRESS_SRC: src, HUB_SRC: hub }, encoding: 'utf8', timeout: 300_000,
   })
   try {
     // Control: the unchanged copy must pass, or "a test failed" would only mean "the copy does not load".
@@ -45,7 +48,7 @@ export function runMutations({ only } = {}) {
     for (const mutation of MUTATIONS) {
       const [file, name] = mutation
       if (only && !only.has(`${file}|${name}`)) continue
-      const path = join(src, file)
+      const path = file === 'hub.ts' ? hub : join(src, file)
       const original = readFileSync(path, 'utf8')
       writeFileSync(path, applyMutation(original, mutation))
       const run = runTests(file)

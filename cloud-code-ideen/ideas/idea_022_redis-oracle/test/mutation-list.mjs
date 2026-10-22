@@ -4,6 +4,7 @@ const O = 'socket-ownership.ts'
 const R = 'redis-rate-limit.ts'
 const G = 'globe-store.ts'
 const C = 'control-plane-crypto.ts'
+const H = 'hub.ts' // apps/server/src/realtime/hub.ts
 export const MUTATIONS = [
   // session-token.ts
   [S, 'the replay marker lives 30 s', 'const REDEEMED_SESSION_TTL_SECONDS = 300;', 'const REDEEMED_SESSION_TTL_SECONDS = 30;'],
@@ -77,4 +78,16 @@ export const MUTATIONS = [
   [C, 'the request is opened without its AAD', 'decipher.setAAD(httpAad("request", envelope.exchangeId));', ''],
   [C, 'an envelope with extra fields is accepted', 'if (Object.keys(envelope).some((key) => !["version", "exchangeId", "nonce", "ciphertext"].includes(key))) {', 'if (false) {'],
   [C, 'the exchange record is stored without a lifetime', '    "EX",\n    CONTROL_PLANE_KEY_EXCHANGE_TTL_SECONDS,\n    "NX"', '    "NX"'],
+  // hub.ts (the server side of the downstream push: PUBLISH_REQUIRED_TO_OWNER_SCRIPT)
+  [H, 'no owner still publishes', 'if not owner then\n  return { 0, "" }', 'if false then\n  return { 0, "" }'],
+  [H, 'an owner without a separator is accepted', 'if not separator then\n  return { -1, owner }', 'if false then\n  return { -1, owner }'],
+  [H, 'a 20-digit generation is accepted', 'or string.len(generation) > 19', 'or string.len(generation) > 20'],
+  [H, 'a generation may start with 0', '"^[1-9][0-9]*$"', '"^[0-9]*$"'],
+  [H, 'the token length is not checked', 'or string.len(ownerToken) ~= 64', 'or false'],
+  [H, 'the token may hold any characters', 'or not string.match(ownerToken, "^[a-f0-9]+$") then', 'or false then'],
+  [H, 'generation and token swap places', 'ARGV[2] .. generation .. ARGV[3] .. ownerToken .. ARGV[4]', 'ARGV[2] .. ownerToken .. ARGV[3] .. generation .. ARGV[4]'],
+  [H, 'the envelope goes to another channel', 'redis.call("PUBLISH", ARGV[1], message)', 'redis.call("PUBLISH", ARGV[1] .. "x", message)'],
+  [H, 'the owner is not reported back', 'return { subscribers, owner }', 'return { subscribers, "" }'],
+  [H, 'an invalid owner is published', '  return { -1, owner }\nend\nlocal message', '  local ignored = 1\nend\nlocal message'],
+  [H, 'the token starts at the separator', 'string.sub(owner, separator + 1)', 'string.sub(owner, separator)'],
 ]
