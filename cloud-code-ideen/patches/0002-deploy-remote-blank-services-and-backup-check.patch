@@ -1,0 +1,28 @@
+Subject: deploy-remote.sh: refuse a SERVICES value of only blanks; make the empty-backup check able to fail
+
+Proposed by cloud-code-ideen/ideas/idea_020_deploy-harness (findings F-039, F-040). NOT APPLIED: dist/Panel is production deploy
+tooling (AGENTS.md rule 4). Check with `git apply --check`. The harness's KNOWN GAP tests for these two findings fail against a patched
+script on purpose; the PROPOSED tests in the same files pass only against it.
+
+---
+--- a/dist/Panel/deploy-remote.sh
++++ b/dist/Panel/deploy-remote.sh
+@@ -36,6 +36,8 @@
+ for service in $APP_SERVICES; do
+   case " $ALL_SERVICES " in *" $service "*) ;; *) fail "unknown service in SERVICES: $service" ;; esac
+ done
++# Blanks only: the loop above has nothing to reject, and `build`/`up` with no service name act on every service of the project.
++[ -n "${APP_SERVICES//[[:space:]]/}" ] || fail "SERVICES names no service"
+ 
+ # --------------------------------------------------------------------- maintenance page
+ # Apache serves /srv/wails-panel/maintenance for wailsac.eu while status.json exists, and as the
+@@ -189,7 +191,8 @@
+ mkdir -p "$ROOT/backups"
+ BACKUP="$ROOT/backups/$RELEASE.sql.gz"
+ docker exec wails-panel-postgres-1 pg_dump -U wails wails_panel | gzip > "$BACKUP"
+-[ -s "$BACKUP" ] || fail "backup $BACKUP is empty"
++# gzip turns an empty dump into 20 bytes, so `-s` alone cannot see one: the archive must be intact and hold at least one byte.
++gzip -t "$BACKUP" && [ "$(gzip -dc "$BACKUP" | head -c 1 | wc -c)" -gt 0 ] || fail "backup $BACKUP is empty or unreadable"
+ echo "backup: $BACKUP ($(du -h "$BACKUP" | cut -f1))"
+ # Each deploy dump is ~300 MB and they were never removed: 98 of them filled 14 GB by 2026-10-03.
+ # Keep the newest KEEP_BACKUPS (this one included); the daily Drive backup is the long-term copy.

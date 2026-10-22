@@ -1,6 +1,6 @@
 # STATUS
 
-Updated: 2026-10-22 10:55 Europe/Berlin (session started 04:03, deadline 14:00).
+Updated: 2026-10-22 12:15 Europe/Berlin (session started 04:03, deadline 14:00).
 
 ## Done (all committed and pushed to `claude/beautiful-curie-o5ac3f`)
 - Workspace, PROJECT-MAP, FINDINGS (22 confirmed items, rest marked as reported), IDEEN-REGISTER.
@@ -42,11 +42,18 @@ Updated: 2026-10-22 10:55 Europe/Berlin (session started 04:03, deadline 14:00).
 - IDEA-019 Environment contract — PASSED (110 tests, 367/367 mutations caught; the compose reader equals `docker compose config`
   on all 8 services and 51 values). Produced **F-037** (`STEAM_API_KEY` never reaches the ingress container, so the Steam ban check
   cannot work in the compose deployment; the one error of its run) and F-038. `ENV-CONTRACT.md`, `env-baseline.json`.
-- Total at the last full run: see `reports/last-test-run.json` (refresh with `node tools/run-all-tests.mjs`; the number in that file is the one that counts).
+- IDEA-020 Deploy script harness — PASSED (70 tests incl. 7 real-Chromium page tests, 126/126 mutations caught). Runs the committed `deploy-remote.sh` in a sandbox with stand-in
+  `docker`/`curl`. Produced F-039 (whitespace-only `SERVICES` names no service for `build`/`up`) and F-040 (the empty-backup guard cannot fire).
+- IDEA-021 Ops scripts harness — PASSED (stand-ins for docker, Google Drive, Discord; 143/143 mutations caught). Produced F-041
+  (an unknown option makes both prune scripts run for real; `prune-releases.sh` is fail-open on a docker error) and F-042 (`drive-backup.sh`
+  silent without a webhook; `KEEP=0`).
+- Patches prepared, `git apply --check`-verified and proof-checked by the harnesses, **not applied**: `patches/0001` (F-001), `0002` (F-039, F-040), `0003` (F-041).
+- Total at the last full run (12:12, mutation harnesses excluded): 1019 passed, 0 failed, 6 skipped (the PROPOSED-gated tests of patches 0002/0003, which pass only on patched scripts); see `reports/last-test-run.json` (refresh with `node tools/run-all-tests.mjs`; the number in that file is the one that counts).
 
 ## In progress / next (in this order)
 1. Refresh `reports/last-test-run.json` (`node tools/run-all-tests.mjs`) and keep the register current.
-2. Candidates not started: docs-vs-routes drift for the public `/v1` API, ingress-api WebSocket message matrix (what each message type needs in
+   Run the mutation harnesses one at a time (4 cores).
+2. Candidates not started: ingress-api WebSocket message matrix (what each message type needs in
    `ws.ts`, `handlers.ts`, `work-rate-limits.ts` and `ws-protocol.ts`), a Redis key and TTL ledger (keys written in `ingress-api`/`server` against
    the privacy text and the maintenance job), more ideas from the register that are still DISCOVERED.
 3. More F-00x patches only where a confirmed bug has a small, `git apply --check`-verified fix.

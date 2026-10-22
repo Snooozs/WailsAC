@@ -1,10 +1,11 @@
-# Checkpoint — 2026-10-22 ~10:55 Europe/Berlin
+# Checkpoint — 2026-10-22 ~12:15 Europe/Berlin
 
 Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "In progress / next" in STATUS.
 
-- Completed and pushed: IDEA-001 to 008, 010, 014, 015, 016, 017, 018 (ideas/idea_NNN_*). IDEA-019 (env contract, 367/367 mutations caught) is committed with them.
+- Completed and pushed: IDEA-001 to 008, 010, 014 to 021 (ideas/idea_NNN_*). IDEA-020 (126/126 mutations, 70 tests) and IDEA-021 (143/143 mutations)
+  and patches 0002/0003 are in the same commit as this checkpoint. Last full run (mutation harnesses excluded): 1019 passed, 0 failed, 6 skipped.
 - Headline findings: F-001 (+ patches/0001, not applied), F-024..F-031 (schema and migration facts), F-032..F-036 (privacy policy vs
-  code), **F-037 (`STEAM_API_KEY` never reaches the ingress container)**, F-038. Details only in `FINDINGS.md`.
+  code), **F-037 (`STEAM_API_KEY` never reaches the ingress container)**, F-038, F-039/F-040 (deploy script), F-041/F-042 (daily ops scripts). Details only in `FINDINGS.md`.
 - Run all tests: `node tools/run-all-tests.mjs` (slow; the mutation harnesses are heavy, run them one at a time on this 4-core box:
   two at once pushed the load average past 30). Single idea: `node --no-warnings --test ideas/idea_0NN_*/test/<name>.test.mjs`.
 - Tools: tools/serve.mjs, strip-ts.mjs, browser.mjs (global Playwright), load-panel-module.mjs (imports real Panel TS read-only through
@@ -23,6 +24,11 @@ Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "In progres
   * Vendor a parser into an idea (and test that the copy equals the original) so each idea stands alone.
   * `docker compose config` works without a daemon and is an independent reader of the compose file; give it an empty environment and
     made-up values so no variable of the machine can leak in.
+  * A script can be tested like a library: run the committed file under real bash with stand-in `docker`/`curl` first in the `PATH`, record every
+    call with the state of the site at that moment, and test the stand-ins too (one with a syntax error made every "docker failed" test pass
+    for the wrong reason). A stand-in must fail loudly on a call it does not know.
+  * The status file a shell script writes can be shown by the real page in Chromium (IDEA-020 `page.test.mjs`); CSS-uppercased text is read with
+    `textContent()`, not `innerText()`.
   * Do not run two mutation harnesses together on 4 cores; start one in the background, write documents meanwhile.
 - Open for the owner (also in STATUS): detections stay blocked until the double confirmation text in STATUS is answered; patch 0001 is not
   applied; AGENTS.md says `main` but this session was told to use the branch.

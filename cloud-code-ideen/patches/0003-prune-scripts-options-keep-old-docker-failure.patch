@@ -1,0 +1,63 @@
+Subject: prune scripts: reject unknown options, validate KEEP_OLD, stop when docker cannot list containers
+
+Proposed by cloud-code-ideen/ideas/idea_021_ops-scripts (finding F-041). NOT APPLIED: Panel/scripts is installed on the host as is
+(AGENTS.md rule 4). Check with `git apply --check`. The harness's KNOWN GAP tests for F-041 fail against patched scripts on purpose; the
+PROPOSED tests in the same files pass only against them.
+
+---
+--- a/Panel/scripts/prune-releases.sh
++++ b/Panel/scripts/prune-releases.sh
+@@ -20,8 +20,14 @@
+ RELEASES_DIR=${RELEASES_DIR:-/srv/wails-panel/releases}
+ CURRENT_LINK=${CURRENT_LINK:-/srv/wails-panel/current}
+ KEEP_OLD=${KEEP_OLD:-2}
++usage() { echo "usage: $0 [--dry-run]" >&2; exit 2; }
+ DRY_RUN=false
+-[[ ${1:-} == "--dry-run" ]] && DRY_RUN=true
++case "$#:${1:-}" in
++  0:) ;;
++  1:--dry-run) DRY_RUN=true ;;
++  *) usage ;;
++esac
++[[ $KEEP_OLD =~ ^[0-9]+$ ]] || { echo "KEEP_OLD must be a whole number, got '$KEEP_OLD'" >&2; exit 2; }
+ 
+ [[ -d $RELEASES_DIR ]] || { echo "no releases directory at $RELEASES_DIR" >&2; exit 1; }
+ 
+@@ -29,13 +35,16 @@
+ if current=$(readlink -f "$CURRENT_LINK" 2>/dev/null) && [[ -n $current ]]; then
+   protected+=("$current")
+ fi
+-# Compose stores the directory it was invoked from on every container it creates.
++# Compose stores the directory it was invoked from on every container it creates. If docker cannot answer, the
++# running releases are unknown and nothing is removed.
++workdirs=$(docker ps -q | xargs -r docker inspect \
++  --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' | sort -u) \
++  || { echo "docker did not list the running containers; not pruning" >&2; exit 1; }
+ while read -r workdir; do
+   [[ -z $workdir ]] && continue
+   resolved=$(readlink -f "${workdir%/Panel}" 2>/dev/null) || continue
+   protected+=("$resolved")
+-done < <(docker ps -q 2>/dev/null | xargs -r docker inspect \
+-  --format '{{index .Config.Labels "com.docker.compose.project.working_dir"}}' 2>/dev/null | sort -u)
++done <<<"$workdirs"
+ 
+ is_protected() {
+   local candidate=$1 entry
+--- a/Panel/scripts/prune-docker-images.sh
++++ b/Panel/scripts/prune-docker-images.sh
+@@ -22,8 +22,14 @@
+ 
+ IMAGE_PREFIX=${IMAGE_PREFIX:-wails-panel-}
+ KEEP_OLD=${KEEP_OLD:-2}
++usage() { echo "usage: $0 [--dry-run]" >&2; exit 2; }
+ DRY_RUN=false
+-[[ ${1:-} == "--dry-run" ]] && DRY_RUN=true
++case "$#:${1:-}" in
++  0:) ;;
++  1:--dry-run) DRY_RUN=true ;;
++  *) usage ;;
++esac
++[[ $KEEP_OLD =~ ^[0-9]+$ ]] || { echo "KEEP_OLD must be a whole number, got '$KEEP_OLD'" >&2; exit 2; }
+ 
+ echo "=== buildkit/buildx cache ==="
+ if $DRY_RUN; then

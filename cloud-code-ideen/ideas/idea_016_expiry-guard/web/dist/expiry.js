@@ -34,8 +34,8 @@ export function parseInstant(value                           )                {
   const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|[+-]\d{2}:\d{2})$/.exec(value)
   if (!m) return null
   const [, y, mo, d, h, mi, s] = m
-  const probe = new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s)))
-  if (probe.getUTCFullYear() !== Number(y) || probe.getUTCMonth() !== Number(mo) - 1 || probe.getUTCDate() !== Number(d) || Number(h) > 23 || Number(mi) > 59 || Number(s) > 59) return null
+  // Date.parse rejects month 13, minute 60 and the like, but rolls 02-30 and 24:00:00 over into the next day: that is caught here
+  if (new Date(Date.UTC(Number(y), Number(mo) - 1, Number(d), Number(h), Number(mi), Number(s))).getUTCDate() !== Number(d)) return null
   const t = Date.parse(value)
   return Number.isFinite(t) ? t : null
 }
@@ -88,12 +88,11 @@ export function formatInstant(iso        , timeZone        )         {
 /** The end in UTC and, when the zone differs, in the viewer's zone. */
 export function formatEnd(iso        , viewerZone        )         {
   const utc = formatInstant(iso, 'UTC')
-  if (viewerZone === 'UTC') return utc
   const local = formatInstant(iso, viewerZone)
   return local === utc ? utc : `${utc} (${local})`
 }
 
-const BIDI_AND_CONTROL = /[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g
+const BIDI_AND_CONTROL = /[\u0000-\u001f\u007f-\u009f\u061c\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g
 
 /** A server name is free text (it follows `sv_hostname`). As plain text for a page or a message: no control or
  * direction-override characters (an override would reverse the text after it), one line, at most 64 characters, cut

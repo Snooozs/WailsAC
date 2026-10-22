@@ -28,7 +28,7 @@ export function planNotices(licenses               , now      , sent            
   const window = (options.expiredWindowDays ?? 7) * DAY_MS
   const notices           = []
   for (const license of licenses) {
-    if (license.isBanned || license.expiresAt === null) continue
+    if (license.isBanned) continue
     const end = parseInstant(license.expiresAt)
     if (end === null) continue
     const msLeft = end - now.getTime()
@@ -37,7 +37,7 @@ export function planNotices(licenses               , now      , sent            
     if (stage === 0 && -msLeft > window) continue
     // already told at this stage or at a more urgent one (a smaller number): nothing new to say
     if (ALL_STAGES.some((s) => s <= stage && sent.has(noticeKey(license.id, end, s)))) continue
-    notices.push({ key: noticeKey(license.id, end, stage), licenseId: license.id, serverName: license.serverName, licenseType: license.licenseType, expiresAt: license.expiresAt, stage, msLeft })
+    notices.push({ key: noticeKey(license.id, end, stage), licenseId: license.id, serverName: license.serverName, licenseType: license.licenseType, expiresAt: license.expiresAt          , stage, msLeft })
   }
   return notices.sort((a, b) => a.stage - b.stage || a.msLeft - b.msLeft || (a.licenseId < b.licenseId ? -1 : 1))
 }

@@ -458,6 +458,57 @@ same value). `INGRESS_URL` is listed in the example and used by nothing (the com
 `GOOGLE_DRIVE_ROOT_FOLDER`, `DISCORD_CUSTOMER_ROLE_ID`, `NEXT_PUBLIC_DISCORD_URL` and `NEXT_PUBLIC_SITE_URL` can only have their
 code defaults in production because nothing passes them (info).
 
+### F-039 `deploy-remote.sh` with a `SERVICES` value of only whitespace builds and recreates every service of the compose project — E3 (the committed script executed in a sandbox) + E1 (what Compose does with no service name)
+`SERVICES` is meant to be a list of `ingress-api`, `server` and `web`. The script tests it with `[ -n "${SERVICES:-}" ]`, so `" "`, a tab or a
+newline counts as "a partial deploy"; the loop that checks every name then has nothing to check; and `$DC build $APP_SERVICES` and
+`$DC up -d --no-deps --force-recreate $APP_SERVICES` expand to **no service names at all**. IDEA-020 ran the committed script with stand-in
+`docker` and `curl` commands: for `SERVICES=" "` the calls are `build migrate`, `run --rm --no-deps migrate`, `build`,
+`up -d --no-deps --force-recreate` and `ps`, no maintenance page, and `current` is not moved (it is a "partial deploy"). By Docker
+Compose's documentation `up` without service names acts on all services of the project, which here are postgres, redis, ingress-api, server, web,
+coturn and the two one-shot services — a database restart and a dropped ingress, which AGENTS.md rule 4 treats as a fleet intervention. That
+last step is documentation, not something this sandbox could run (no daemon). How likely: `deploy.bat` writes `SERVICES=%*`; an empty
+argument list gives an empty value (a full deploy, as intended) and a quoted space gives `" "` with the quotes (refused as an unknown
+service; reasoned from the batch syntax, the batch file was not run here). The value reaches the script only if someone runs it by hand or changes the batch file. Fix, one line after the name loop:
+`[ -n "$(echo $APP_SERVICES)" ] || fail "SERVICES names no service"` (word splitting drops the whitespace). Not applied (production
+file, rule 4). A test in `idea_020_deploy-harness/test/edge.test.mjs` pins today's behaviour as KNOWN GAP and will fail, on purpose, when it is fixed. A proposed patch for
+F-039 and F-040 is `patches/0002-…patch` (`git apply --check` passes; with it exactly the three KNOWN GAP tests fail and the PROPOSED tests pass); not applied.
+
+### F-040 The "backup is empty" guard of `deploy-remote.sh` cannot fire — E3 (gzip measured, script executed in a sandbox)
+`docker exec … pg_dump … | gzip > "$BACKUP"` is followed by `[ -s "$BACKUP" ] || fail "backup $BACKUP is empty"`. `printf '' | gzip | wc -c` is
+**20**: gzip turns "nothing" into a 20-byte file, so the test is true for every outcome in which the pipeline itself succeeded. A failing
+`pg_dump` is caught by `set -o pipefail` (a test shows the deploy stops before the first Compose call); the guard was meant for the case
+where `pg_dump` exits 0 and prints nothing. IDEA-020's stand-in `docker exec` does exactly that: the deploy goes on and prints
+`backup: … (4.0K)` (`du` rounds a 20-byte file up to one block). Whether that case can happen with the real client is not known, so this is a
+dead guard rather than a demonstrated risk. A check that works: `gzip -t "$BACKUP"` plus a minimum size, or `zcat "$BACKUP" | head -c 1 | wc -c`
+greater than zero (a real dump always starts with a comment header). Not applied (production file).
+
+### F-041 `prune-releases.sh` and `prune-docker-images.sh` treat an unknown option as "not a dry run"; `prune-releases.sh` also carries on when docker cannot answer — E3 (both scripts executed in a sandbox with a stand-in `docker`)
+Both daily clean-up scripts take `[--dry-run]` and test it with `[[ ${1:-} == "--dry-run" ]]`. Anything else in that place — `--dryrun`, `-n`,
+`--dry`, `-h`, `dry-run`, or `--dry-run` as the second argument — is not rejected: the script runs for real. In the sandbox `prune-releases.sh --dryrun`
+removed three of six release directories, and `prune-docker-images.sh -n` cleared the build cache and removed three image tags. The usage line
+is the only help there is. A person trying to see what the script would do is exactly who types a flag from memory. Fix: refuse anything but no
+argument or `--dry-run` (`exit 2` with the usage line).
+The second difference is between the siblings. When `docker ps` fails (a docker restart at the minute the timer fires), `prune-docker-images.sh`
+stops before removing any tag, because `running_images=$(… | sort -u)` fails under `set -e` and `pipefail`. `prune-releases.sh` reads its
+running containers inside `done < <(docker ps -q | xargs -r docker inspect …)`, a process substitution whose failure `set -e` does not see:
+the list of protected releases silently shrinks to `current`, and in the sandbox a release that a container runs from (and that
+`docker compose` re-reads its configuration from) was removed. Likelihood is small (docker unavailable at that moment, and a running service
+outside `current` plus the two newest releases); the effect is that the running container keeps running but `up`/`restart`/`logs` for it fail until
+a redeploy. Fix: collect the list first and stop if it fails. Third, `KEEP_OLD=-1` and `KEEP_OLD=2.5` keep no backup release (the second prints an
+arithmetic error and goes on); a word aborts with "unbound variable", which is safe. None applied: `Panel/scripts` is installed on the host as is (rule 4).
+Tests in `idea_021_ops-scripts/test/{releases,images}.test.mjs` pin today's behaviour as KNOWN GAP and fail, on purpose, when a script is fixed. A proposed patch is
+`patches/0003-…patch` (`git apply --check` passes; with it exactly the four KNOWN GAP tests fail and the PROPOSED tests pass); not applied.
+
+### F-042 `drive-backup.sh`: a failure is silent without `DISCORD_WEBHOOK_SERVER`, and `KEEP=0` trashes the dump it just uploaded — E3 (sandbox with stand-ins for docker, Google Drive and the webhook)
+The script's own header says "a backup that fails silently is worse than none"; its only alarm is the Discord post, which `notify_failure` skips
+without a webhook value, so a run that fails in a host whose env file has no `DISCORD_WEBHOOK_SERVER` (or after a typo in the name) is visible only
+as a failed systemd unit. The sandbox shows the exit code is non-zero and no request goes out. `KEEP=0` (an environment override, not the timer's
+default of 14) selects `.files[0:]`, which includes the new dump, so after a successful upload every dump is moved to the Drive trash. What
+holds, checked with made-up credentials: every failure path (dump, restore check, token, upload session, upload, size mismatch, listing,
+trashing) sends exactly one alarm, no secret and no access token appears in the alarm or in the output, the working directory is always removed,
+nothing is sent to Google before the dump has been checked with `pg_restore --list`, and nothing is trashed after a failed upload. The ordering of "newest"
+is Drive's (`orderBy=createdTime desc`); the script does not sort, which is fine as long as the API honours the parameter.
+
 ## Reported, not verified (E1) — check before acting
 
 - **Rate limiting gaps** (agent): checkout, players search (unanchored `ILIKE`), Discord lookup
