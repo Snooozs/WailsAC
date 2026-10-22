@@ -21,7 +21,7 @@ Updated: 2026-10-22 06:24 Europe/Berlin (session started 04:03, deadline 14:00).
   Produced F-020 and upgraded F-013 (57 sites where a failed request looks like "no data"; 6 success toasts that
   fire before the answer; 10 unnamed icon buttons). `PANEL-SCAN.md`, `scan-baseline.json`.
 - IDEA-014 Index coverage — PASSED (tests incl. SQLite `EXPLAIN QUERY PLAN` as independent planner on 1500 random cases
-  and on every real OR-branch and foreign key; 119 mutations caught, the first round left 27 of 94 alive and led to
+  and on every real OR-branch and foreign key; 122 mutations caught, the first round left 27 of 94 alive and led to
   fixes). Replays the migrations to the real indexes, reads 215 Prisma calls. Produced F-021 (seven large-table
   scans), F-022 (`bans.playerId` unindexed, loaded by four includes), F-023 (nine redundant indexes), F-024 (two
   schema-vs-migration differences). `INDEX-COVERAGE.md`, `index-baseline.json`.

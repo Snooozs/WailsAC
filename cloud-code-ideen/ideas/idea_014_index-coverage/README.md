@@ -38,7 +38,9 @@ workspace must not touch.
   equality, then one range column or the ORDER BY may follow; partial indexes are ignored (no planner proves a
   query's `WHERE` implies theirs). Verdicts: `point` (unique index fully constrained, at most one row, nothing to
   sort), `indexed`, `range-only`, `relation`, `unknown`, `unfiltered`, `scan`; a query is as good as its worst
-  OR-branch.
+  OR-branch. The order is `covered` (the index gives it; columns fixed by an equality do not count), `partial` (the
+  index gives the start, the rest is sorted within ties; PostgreSQL 13 and later do that as an incremental sort, from
+  memory of its notes) or `needed`.
 * `src/analyze.ts` — ties it together and applies the rules below. `LARGE_MODELS` is a list I wrote of the tables
   that grow with customer data; it decides severity, not the verdict.
 * `src/sqlite.ts` — builds the same tables and indexes in SQLite (`node:sqlite`) and reads `EXPLAIN QUERY PLAN`.
@@ -80,12 +82,12 @@ Run: `node --no-warnings --test "test/*.test.mjs"` (or `node tools/run-all-tests
 |---|---|
 | Schema, migration replay (order, drop, rename, constraints, partial, multi-line) and query extraction on hand-written inputs, including every operator, wrapper, cap and unknown shape | executed |
 | Prefix rule, ranking of several indexes, sort coverage, point lookups, worst-branch | executed |
-| **SQLite as an independent planner:** 1500 random index sets × query shapes (some indexes partial or unique); the kind (`indexed`/`range-only`/`scan`) must equal SQLite's plan, a "sort covered" verdict must mean SQLite builds no temp b-tree, a point lookup must need no sort in SQLite either; non-vacuity counters for sorts, point sorts and partial indexes | executed (SQLite, not PostgreSQL) |
+| **SQLite as an independent planner:** 1500 random index sets × query shapes (some indexes partial or unique, ORDER BY of one or two columns); the kind (`indexed`/`range-only`/`scan`) must equal SQLite's plan; a "sort covered" verdict must mean SQLite sorts nothing (neither `FOR ORDER BY` nor `FOR LAST TERM OF ORDER BY`), a "partial" verdict must mean SQLite forced onto that very index (`INDEXED BY`) sorts only the last terms; a point lookup needs no sort in SQLite either; non-vacuity counters for sorts, partial sorts, point sorts and partial indexes | executed (SQLite, not PostgreSQL) |
 | Every readable OR-branch of the real queries (≥ 180) equals SQLite's plan on the migrated indexes; all 33 real foreign keys: "has a leading index" equals SQLite searching the child by that key | executed (real Panel sources, read-only) |
 | Counts equal independent text counts (models, indexes, Prisma call sites); the seven scans, two drifts, nine redundant indexes and several verdicts pinned from my own reading of the code and the migrations | executed / read by me |
 | Rules I1–I5, D1, D2, F1, X1 each fire on an invented world and stay quiet on the neighbouring case | executed |
 | Report and CLI: line-number-free keys, committed baseline equals the current result, ratchet fails only on worse | executed |
-| **119 mutations** of `schema/migrations/queries/coverage/analyze/sqlite/report` (each broken in a temp copy, the other tests run against it) | each caught |
+| **122 mutations** of `schema/migrations/queries/coverage/analyze/sqlite/report` (each broken in a temp copy, the other tests run against it) | each caught |
 
 The first round of mutation testing left 27 of 94 breaks undetected. That produced: tests for operators, wrappers and
 the 16-branch cap; a real analyzer test world; the rule that a point lookup needs no sort (SQLite agrees); partial

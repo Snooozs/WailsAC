@@ -17,6 +17,8 @@ test('property: on random index sets and random query shapes the verdict equals 
   let compared = 0
   let sortChecked = 0
   let sorted = 0
+  let partialChecked = 0
+  let rightPart = 0
   let partialSkipped = 0
   let pointSorts = 0
   const kinds = new Set()
@@ -32,7 +34,7 @@ test('property: on random index sets and random query shapes the verdict equals 
     for (let k = 0; k < 25; k++) {
       const branch = { eq: [], range: [], text: [], relation: [], partial: false }
       for (const c of cols) { const r = rand(); if (r < 0.3) branch.eq.push(c); else if (r < 0.4) branch.range.push(c); else if (r < 0.46) branch.text.push(c) }
-      const orderBy = rand() < 0.3 ? [pick(cols)] : []
+      const orderBy = rand() < 0.35 ? [pick(cols), ...(rand() < 0.5 ? [pick(cols)] : [])].filter((c, i, all) => all.indexOf(c) === i) : []
       // The kind is compared without ORDER BY: with one, SQLite may prefer walking an ordered index over a range search, a planner choice
       // that says nothing about whether the filter is served.
       const plan = sqliteMod.planOf(db, sqliteMod.sqlForBranch('T', branch, []))
@@ -40,13 +42,22 @@ test('property: on random index sets and random query shapes the verdict equals 
       const expected = KIND[mine.verdict]
       kinds.add(`${expected}`)
       assert.equal(plan.kind, expected, `${JSON.stringify(indexes)} ${sqliteMod.sqlForBranch('T', branch, [])} -> mine ${mine.verdict}, sqlite: ${plan.text}`)
+      const ordered = orderBy.length ? sqliteMod.planOf(db, sqliteMod.sqlForBranch('T', branch, orderBy)) : null
+      // SQLite chooses by its own cost model; to ask "does the index the analysis chose give the order" it is told to use exactly that index
+      const forced = mine.index && mine.sort !== 'none' && mine.sort !== 'needed' ? sqliteMod.planOf(db, sqliteMod.sqlForBranch('T', branch, orderBy, sqliteMod.indexName('T', indexes, mine.index))) : null
       if (mine.sort === 'covered') {
         sortChecked++
-        const ordered = sqliteMod.planOf(db, sqliteMod.sqlForBranch('T', branch, orderBy))
-        assert.equal(ordered.tempSort, false, `${JSON.stringify(indexes)} ${sqliteMod.sqlForBranch('T', branch, orderBy)}: mine says the order comes from the index, sqlite sorts: ${ordered.text}`)
+        assert.equal(ordered.tempSort || ordered.rightPartSort, false, `${JSON.stringify(indexes)} ${sqliteMod.sqlForBranch('T', branch, orderBy)}: mine says the order comes from the index, sqlite sorts: ${ordered.text}`)
         if (mine.verdict === 'point') pointSorts++
+        if (forced) assert.equal(forced.tempSort || forced.rightPartSort, false, `forced index: ${forced.text}`)
       }
-      if (orderBy.length > 0 && sqliteMod.planOf(db, sqliteMod.sqlForBranch('T', branch, orderBy)).tempSort) sorted++
+      if (mine.sort === 'partial') {
+        partialChecked++
+        assert.equal(forced.tempSort, false, `${JSON.stringify(indexes)} ${sqliteMod.sqlForBranch('T', branch, orderBy)}: mine says the chosen index gives the start of the order, sqlite sorts everything even when forced to use it: ${forced.text}`)
+        assert.equal(forced.rightPartSort, true, `${JSON.stringify(indexes)} ${sqliteMod.sqlForBranch('T', branch, orderBy, sqliteMod.indexName('T', indexes, mine.index))} (mine: ${JSON.stringify(mine)}): the rest of the order is sorted within the index order, plan: ${forced.text}`)
+      }
+      if (ordered?.tempSort) sorted++
+      if (ordered?.rightPartSort) rightPart++
       if (indexes.some((i) => i.partial && i.columns.every((c) => branch.eq.includes(c)))) partialSkipped++
       compared++
     }
@@ -54,6 +65,8 @@ test('property: on random index sets and random query shapes the verdict equals 
   assert.equal(compared, 1500)
   assert.ok(sortChecked >= 30, `${sortChecked} covered sorts checked`)
   assert.ok(sorted >= 30, `${sorted} cases in which SQLite really had to sort: the ORDER BY reaches the oracle`)
+  assert.ok(partialChecked >= 10, `${partialChecked} partial sorts checked`)
+  assert.ok(rightPart >= 10, `${rightPart} cases in which SQLite sorted only the right part of the ORDER BY: the oracle sees those too`)
   assert.ok(pointSorts >= 5, `${pointSorts} point lookups with an ORDER BY: SQLite needs no sort for them either`)
   assert.ok(partialSkipped >= 20, `${partialSkipped} cases in which a partial index could have been (wrongly) used`)
   assert.deepEqual([...kinds].sort(), ['indexed', 'range-only', 'scan'], 'all three outcomes occur')
@@ -72,7 +85,7 @@ test('every real query shape: the verdict of each readable OR-branch equals SQLi
       const plan = sqliteMod.planOf(db, sql)
       if (l.result.branches[i].sort === 'covered') {
         const ordered = sqliteMod.planOf(db, sqliteMod.sqlForBranch(l.query.model, b, l.query.orderBy))
-        assert.equal(ordered.tempSort, false, `${l.query.file}:${l.query.line}: ordered by ${l.query.orderBy}, sqlite sorts: ${ordered.text}`)
+        assert.equal(ordered.tempSort || ordered.rightPartSort, false, `${l.query.file}:${l.query.line}: ordered by ${l.query.orderBy}, sqlite sorts: ${ordered.text}`)
         coveredSorts++
       }
       assert.equal(plan.kind, KIND[l.result.branches[i].verdict], `${l.query.file}:${l.query.line} ${l.query.model}: ${sql} -> ${l.result.branches[i].verdict}, sqlite: ${plan.text}`)

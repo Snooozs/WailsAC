@@ -23,19 +23,33 @@ export function buildDatabase(schema: Schema, indexes: Record<string, IndexLike[
   return db
 }
 
-export function sqlForBranch(table: string, branch: Branch, orderBy: readonly string[]): string | null {
+/** The name `buildDatabase` gave an index: partial indexes are not created and do not count. */
+export function indexName(model: string, indexes: readonly IndexLike[], target: IndexLike): string | null {
+  let n = 0
+  for (const idx of indexes) {
+    if (idx.partial) continue
+    if (idx === target) return `${model}_${n}`
+    n++
+  }
+  return null
+}
+
+/** `indexedBy` makes SQLite use exactly the index the analysis chose, so the plan answers "does that index give the order". */
+export function sqlForBranch(table: string, branch: Branch, orderBy: readonly string[], indexedBy?: string | null): string | null {
   if (branch.partial || branch.relation.length > 0) return null
   const where = [...branch.eq.map((c) => `${q(c)} = ?`), ...branch.range.map((c) => `${q(c)} > ?`), ...branch.text.map((c) => `${q(c)} LIKE ?`)]
-  return `SELECT * FROM ${q(table)}${where.length ? ` WHERE ${where.join(' AND ')}` : ''}${orderBy.length ? ` ORDER BY ${orderBy.map(q).join(', ')}` : ''}`
+  return `SELECT * FROM ${q(table)}${indexedBy ? ` INDEXED BY ${q(indexedBy)}` : ''}${where.length ? ` WHERE ${where.join(' AND ')}` : ''}${orderBy.length ? ` ORDER BY ${orderBy.map(q).join(', ')}` : ''}`
 }
 
 export type PlanKind = 'indexed' | 'range-only' | 'scan'
-export function planOf(db: DatabaseSync, sql: string): { kind: PlanKind; eqTerms: number; text: string; tempSort: boolean } {
+export function planOf(db: DatabaseSync, sql: string): { kind: PlanKind; eqTerms: number; text: string; tempSort: boolean; rightPartSort: boolean } {
   const rows = db.prepare(`EXPLAIN QUERY PLAN ${sql}`).all() as Array<{ detail: string }>
   const tempSort = rows.some((r) => r.detail.includes('USE TEMP B-TREE FOR ORDER BY'))
+  // SQLite sorts only the trailing terms when the index gives the leading ones
+  const rightPartSort = rows.some((r) => /USE TEMP B-TREE FOR (RIGHT PART OF|LAST (\d+ )?TERMS? OF) ORDER BY/.test(r.detail))
   const search = rows.map((r) => r.detail).find((d) => d.startsWith('SEARCH'))
-  if (!search) return { kind: 'scan', eqTerms: 0, text: rows.map((r) => r.detail).join(' | '), tempSort }
+  if (!search) return { kind: 'scan', eqTerms: 0, text: rows.map((r) => r.detail).join(' | '), tempSort, rightPartSort }
   const terms = /\(([^)]*)\)/.exec(search)?.[1] ?? ''
   const eqTerms = (terms.match(/=\?/g) ?? []).length
-  return { kind: eqTerms > 0 ? 'indexed' : 'range-only', eqTerms, text: search, tempSort }
+  return { kind: eqTerms > 0 ? 'indexed' : 'range-only', eqTerms, text: search, tempSort, rightPartSort }
 }

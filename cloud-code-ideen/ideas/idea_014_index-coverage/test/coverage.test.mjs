@@ -40,7 +40,7 @@ test('ORDER BY: covered when the columns right after the equality prefix are the
   assert.equal(ev({ eq: ['lic'] }, indexes, []).sort, 'none')
   assert.equal(ev({ eq: ['x'] }, indexes, ['at']).sort, 'needed', 'no usable index, a sort is needed')
   assert.equal(ev({ eq: ['lic'] }, [idx(['lic', 'at', 'z'])], ['at', 'z']).sort, 'covered')
-  assert.equal(ev({ eq: ['lic'] }, [idx(['lic', 'at'])], ['at', 'z']).sort, 'needed')
+  assert.equal(ev({ eq: ['lic'] }, [idx(['lic', 'at'])], ['at', 'z']).sort, 'partial', 'the index gives the start of the order')
 })
 
 test('a query with OR branches: the sort is needed if any branch needs it, covered when all that have one are covered', () => {
@@ -58,8 +58,25 @@ test('an ORDER BY column that an equality fixes does not need the index to give 
   assert.equal(ev({ eq: ['lic'], range: ['at'] }, keyset, ['at', 'id']).sort, 'covered')
   assert.equal(ev({ eq: ['lic'] }, [idx(['lic', 'at'])], ['lic', 'at']).sort, 'covered', 'the equality column may appear in the ORDER BY')
   assert.equal(ev({ eq: ['x'] }, [idx(['other'])], ['x']).sort, 'covered', 'nothing to sort by when every ordering column is constant, even without a usable index')
-  assert.equal(ev({ eq: ['lic'] }, [idx(['lic', 'at'])], ['at', 'id']).sort, 'needed', 'a free column after the covered one still needs a sort')
+  assert.equal(ev({ eq: ['lic'] }, [idx(['lic', 'at'])], ['at', 'id']).sort, 'partial', 'a free column after the covered one is sorted within ties')
   assert.equal(ev({ eq: ['lic', 'id'] }, [idx(['lic', 'at'])], ['id', 'at']).sort, 'covered')
+})
+
+test('ORDER BY: partial when the index gives the start of the order and the rest is a sort within ties', () => {
+  const indexes = [idx(['lic', 'at'])]
+  assert.equal(ev({ eq: ['lic'] }, indexes, ['at', 'id']).sort, 'partial')
+  assert.equal(ev({ eq: ['lic'] }, indexes, ['at']).sort, 'covered')
+  assert.equal(ev({ eq: ['lic'] }, indexes, ['id', 'at']).sort, 'needed', 'the start of the order is not the index')
+  assert.equal(ev({ eq: ['lic'] }, indexes, ['x', 'y']).sort, 'needed')
+  const q = (branches, orderBy) => coverageMod.evaluateQuery({ branches: branches.map(branch), orderBy }, [idx(['lic', 'at']), idx(['x'])])
+  assert.equal(q([{ eq: ['lic'] }], ['at', 'id']).sort, 'partial')
+  assert.equal(q([{ eq: ['lic'] }, { eq: ['x'] }], ['at', 'id']).sort, 'needed', 'one branch with a full sort makes the query need one')
+  assert.equal(q([{ eq: ['lic'] }, { eq: ['lic'] }], ['at']).sort, 'covered')
+  const partialIndex = idx(['a', 'o'], false, { name: 'partialIdx' })
+  const plain = idx(['a', 'z'], false, { name: 'plain' })
+  assert.equal(ev({ eq: ['a'] }, [plain, partialIndex], ['o', 'id']).index.name, 'partialIdx', 'an index that gives the start of the order wins over one that gives none')
+  const full = idx(['a', 'o', 'id'], false, { name: 'full' })
+  assert.equal(ev({ eq: ['a'] }, [partialIndex, full], ['o', 'id']).index.name, 'full', 'covering the whole order beats covering the start')
 })
 
 test('a point lookup returns at most one row, so there is nothing to sort', () => {
