@@ -1,0 +1,268 @@
+{
+  "viewer": "member",
+  "input": {
+    "player": {
+      "id": "ply_alex",
+      "licenseId": "lic_demo",
+      "playerName": "Alex Example",
+      "playerLicense": "license:SYNTHETIC0001",
+      "identifiers": [
+        {
+          "type": "LICENSE",
+          "value": "license:SYNTHETIC0001",
+          "firstSeenAt": "2026-10-01T18:02:11.000Z",
+          "lastSeenAt": "2026-10-18T21:40:00.000Z",
+          "seenCount": 14,
+          "isCurrent": true
+        },
+        {
+          "type": "STEAM",
+          "value": "steam:SYNTH0001",
+          "firstSeenAt": "2026-10-01T18:02:12.000Z",
+          "lastSeenAt": "2026-10-18T21:40:00.000Z",
+          "seenCount": 14,
+          "isCurrent": true
+        },
+        {
+          "type": "DISCORD",
+          "value": "discord:100000000000000001",
+          "firstSeenAt": "2026-10-01T18:02:12.000Z",
+          "lastSeenAt": "2026-10-18T21:40:00.000Z",
+          "seenCount": 14,
+          "isCurrent": true
+        },
+        {
+          "type": "HWID",
+          "value": "hwid:SYNTHHW-A",
+          "firstSeenAt": "2026-10-01T18:02:13.000Z",
+          "lastSeenAt": "2026-10-12T20:00:00.000Z",
+          "seenCount": 9,
+          "isCurrent": false
+        },
+        {
+          "type": "HWID",
+          "value": "hwid:SYNTHHW-B",
+          "firstSeenAt": "2026-10-13T19:31:00.000Z",
+          "lastSeenAt": "2026-10-18T21:40:00.000Z",
+          "seenCount": 5,
+          "isCurrent": true
+        }
+      ],
+      "firstJoin": "2026-10-01T18:02:11.000Z",
+      "lastJoin": "2026-10-18T21:40:00.000Z",
+      "playTimeMinutes": 845,
+      "isBanned": true
+    },
+    "sessions": [
+      {
+        "id": "s1",
+        "joinedAt": "2026-10-01T18:02:11Z",
+        "leftAt": "2026-10-01T22:30:00Z",
+        "durationSeconds": 16069,
+        "dropReason": "Exiting"
+      },
+      {
+        "id": "s2",
+        "joinedAt": "2026-10-12T19:00:00Z",
+        "leftAt": "2026-10-12T20:41:40Z",
+        "durationSeconds": 6100,
+        "dropReason": "Banned by Wails"
+      },
+      {
+        "id": "s3",
+        "joinedAt": "2026-10-12T22:10:00Z",
+        "leftAt": "2026-10-13T01:00:00Z",
+        "durationSeconds": 10200,
+        "dropReason": "Exiting"
+      },
+      {
+        "id": "s4",
+        "joinedAt": "2026-10-13T19:31:00Z",
+        "leftAt": "2026-10-13T23:50:00Z",
+        "durationSeconds": 15540,
+        "dropReason": "Exiting"
+      },
+      {
+        "id": "s5",
+        "joinedAt": "2026-10-18T21:00:00Z",
+        "leftAt": "2026-10-18T21:31:12Z",
+        "durationSeconds": 1872,
+        "dropReason": "Banned by Wails"
+      },
+      {
+        "id": "s6",
+        "joinedAt": "2026-10-18T21:40:00Z",
+        "leftAt": null,
+        "durationSeconds": null,
+        "dropReason": null
+      }
+    ],
+    "bans": [
+      {
+        "id": "ban_1",
+        "licenseId": "lic_demo",
+        "playerId": "ply_alex",
+        "playerName": "Alex Example",
+        "reason": null,
+        "detectionType": "AntiNoCombatDamages",
+        "evidenceUrl": null,
+        "ruleVersion": "0.4.51",
+        "evidenceHash": null,
+        "appealDiscordUrl": null,
+        "bannedAt": "2026-10-12T20:41:30.000Z",
+        "expiresAt": null,
+        "bannedBy": "Wails Anticheat",
+        "revokedAt": "2026-10-12T22:05:00.000Z",
+        "revokedBy": "ServerOwner",
+        "identifiers": [
+          {
+            "type": "LICENSE",
+            "value": "license:SYNTHETIC0001"
+          },
+          {
+            "type": "STEAM",
+            "value": "steam:SYNTH0001"
+          },
+          {
+            "type": "HWID",
+            "value": "hwid:SYNTHHW-A"
+          }
+        ]
+      },
+      {
+        "id": "ban_2",
+        "licenseId": "lic_demo",
+        "playerId": "ply_alex",
+        "playerName": "Alex Example",
+        "reason": null,
+        "detectionType": "NoClip",
+        "evidenceUrl": "https://panel.example/api/licenses/lic_demo/evidence/1760000000-1-1",
+        "ruleVersion": "0.4.51",
+        "evidenceHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "appealDiscordUrl": null,
+        "bannedAt": "2026-10-18T21:31:10.000Z",
+        "expiresAt": null,
+        "bannedBy": "Wails Anticheat",
+        "revokedAt": null,
+        "revokedBy": null,
+        "identifiers": [
+          {
+            "type": "LICENSE",
+            "value": "license:SYNTHETIC0001"
+          },
+          {
+            "type": "STEAM",
+            "value": "steam:SYNTH0001"
+          },
+          {
+            "type": "HWID",
+            "value": "hwid:SYNTHHW-A"
+          }
+        ]
+      }
+    ],
+    "logs": [
+      {
+        "id": "log_1",
+        "licenseId": "lic_demo",
+        "severity": "detection",
+        "category": "NoClip",
+        "message": "Details nur für Panel-Admins sichtbar",
+        "playerName": "Alex Example",
+        "createdAt": "2026-10-18T21:29:40.000Z"
+      },
+      {
+        "id": "log_2",
+        "licenseId": "lic_demo",
+        "severity": "detection",
+        "category": "NoClip",
+        "message": "Details nur für Panel-Admins sichtbar",
+        "playerName": "Alex Example",
+        "createdAt": "2026-10-18T21:30:20.000Z"
+      },
+      {
+        "id": "log_3",
+        "licenseId": "lic_demo",
+        "severity": "warning",
+        "category": "Connection",
+        "message": "ping spike 480 ms",
+        "playerName": "Alex Example",
+        "createdAt": "2026-10-18T21:25:00.000Z"
+      },
+      {
+        "id": "log_4",
+        "licenseId": "lic_demo",
+        "severity": "critical",
+        "category": "AntiNoCombatDamages",
+        "message": "Details nur für Panel-Admins sichtbar",
+        "playerName": "Alex Example",
+        "createdAt": "2026-10-12T20:41:00.000Z"
+      },
+      {
+        "id": "log_5",
+        "licenseId": "lic_demo",
+        "severity": "info",
+        "category": "Join",
+        "message": "connected",
+        "playerName": "Alex Example",
+        "createdAt": "2026-10-18T21:00:00.000Z"
+      }
+    ],
+    "namesakes": 0,
+    "audit": [],
+    "unverifiedDetections": [
+      "AntiReplicatedPlayerFlags",
+      "AntiReplicatedFreeCam",
+      "AntiLongRangeHits",
+      "AntiRemoteExplosions",
+      "AntiReplicatedVehicleGodmode",
+      "AntiTelemetrySpoof",
+      "AntiSkipStateSpoof",
+      "AntiVehicleStateSpoof",
+      "AntiDeathStateSpoof",
+      "AntiSwimStateSpoof",
+      "AntiModelStateSpoof",
+      "AntiAttachStateSpoof",
+      "AntiNativeSpoof",
+      "AntiPedTaskHijack",
+      "AntiForeignNetEvents",
+      "AntiRemoteSpawn",
+      "AntiRemoteKill",
+      "AntiMonitorInjection",
+      "AntiCodeInjection",
+      "AntiTxAdminSpoof",
+      "AntiStateBagCrash",
+      "AntiRemoteVehicleControl",
+      "AntiVehicleTelekinesis",
+      "AntiVehicleHijack",
+      "RestoreHijackedVehicles",
+      "AntiPedClipping",
+      "AntiTaskSpam",
+      "AntiSelfRevive",
+      "AntiRemoteDetonation",
+      "AntiFrameworkSpawnAbuse",
+      "AntiBlinkTeleport",
+      "AntiReplicatedFastRun",
+      "AntiReplicatedInvisible",
+      "AntiAttachToPlayer",
+      "AntiWeaponSpoof",
+      "AntiEventBlock",
+      "AntiExecutorApi",
+      "AntiThreadInjection",
+      "AntiNativeHookSpoof",
+      "AntiIllegalHits",
+      "AntiAimlessHits",
+      "AntiWallHits",
+      "AntiInternalCheatV1",
+      "AntiInternalCheatV3",
+      "AntiInternalCheatV4",
+      "AntiChangeOutfit",
+      "AntiResourceHijack",
+      "AntiVehicleExplode",
+      "AntiNoCombatDamages",
+      "AntiNoRecoil"
+    ],
+    "liveNow": true,
+    "now": "2026-10-18T21:55:00Z"
+  }
+}

@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Player investigation timeline</title>
+  <link rel="stylesheet" href="../../../tools/wails-theme.css">
+  <style>
+    main { max-width: 980px; margin: 0 auto; padding: 20px 16px 64px; }
+    h1 { font-size: 20px; margin: 0; }
+    .muted { color: var(--muted-foreground); }
+    header.top { display: flex; flex-wrap: wrap; gap: 12px; justify-content: space-between; align-items: end; margin-bottom: 14px; }
+    .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 8px; margin-bottom: 14px; }
+    .stat { background: var(--card); border: 1px solid var(--border); border-radius: calc(var(--radius) - 2px); padding: 8px 10px; }
+    .stat b { display: block; font-size: 18px; }
+    .stat span { font-size: 12px; color: var(--muted-foreground); }
+    .warnings { border: 1px solid var(--warn); border-radius: calc(var(--radius) - 2px); padding: 8px 12px; margin-bottom: 14px; }
+    .warnings ul { margin: 4px 0 0; padding-left: 18px; }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 14px; }
+    button, select { background: var(--secondary); color: var(--foreground); border: 1px solid var(--border); border-radius: calc(var(--radius) - 2px); padding: 5px 10px; font: inherit; cursor: pointer; }
+    button[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
+    button:hover { filter: brightness(1.15); }
+    .viewer { display: flex; align-items: center; gap: 6px; }
+    .session { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 10px; }
+    .session > .head { width: 100%; display: flex; flex-wrap: wrap; gap: 6px 14px; align-items: baseline; text-align: left; background: transparent; border: 0; border-radius: var(--radius); padding: 10px 12px; }
+    .session > .head .when { font-weight: 600; }
+    .session .events { list-style: none; margin: 0; padding: 0 12px 10px 12px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; }
+    .session[data-collapsed="true"] .events { display: none; }
+    .event { border: 1px solid var(--border); border-left-width: 4px; border-radius: calc(var(--radius) - 4px); padding: 6px 10px; background: var(--background); min-width: 0; }
+    .event[data-kind="ban"] { border-left-color: var(--destructive); }
+    .event[data-kind="unban"] { border-left-color: var(--ok); }
+    .event[data-kind="ban-expired"] { border-left-color: var(--muted-foreground); }
+    .event[data-kind="log"][data-severity="detection"], .event[data-kind="log"][data-severity="critical"] { border-left-color: var(--warn); }
+    .event[data-kind="log"][data-severity="info"], .event[data-kind="log"][data-severity="warning"] { border-left-color: var(--info); }
+    .event[data-kind="identifier"] { border-left-color: var(--chart-3); }
+    .event[data-kind="audit"] { border-left-color: var(--chart-5); }
+    .event .line { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+    .event time { font: 12px var(--font-mono); color: var(--muted-foreground); }
+    .event .title { font-weight: 600; overflow-wrap: anywhere; }
+    .event .detail { color: var(--muted-foreground); overflow-wrap: anywhere; margin: 2px 0 0; }
+    .badges { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+    .badge { font: 11px var(--font-mono); padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted-foreground); }
+    .badge[data-tone="warn"] { color: var(--warn); border-color: var(--warn); }
+    .badge[data-tone="info"] { color: var(--info); border-color: var(--info); }
+    .badge[data-tone="bad"] { color: var(--destructive); border-color: var(--destructive); }
+    .leading { margin: 6px 0 0; padding-left: 18px; font-size: 13px; color: var(--muted-foreground); }
+    .hint { margin: 6px 0 0; font-size: 13px; border-left: 3px solid var(--warn); padding-left: 8px; }
+    .outside > h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted-foreground); margin: 18px 0 8px; }
+    .empty { padding: 24px; text-align: center; color: var(--muted-foreground); border: 1px dashed var(--border); border-radius: var(--radius); }
+    .error { padding: 12px; border: 1px solid var(--destructive); border-radius: var(--radius); }
+  </style>
+</head>
+<body>
+<main>
+  <header class="top">
+    <div>
+      <h1 id="name">Player</h1>
+      <div class="muted" id="subtitle"></div>
+    </div>
+    <div class="viewer" role="group" aria-label="Viewer role (demo)">
+      <span class="muted">Viewing as</span>
+      <button type="button" id="as-admin" aria-pressed="true">Server admin</button>
+      <button type="button" id="as-member" aria-pressed="false">Member (ban + log access only)</button>
+    </div>
+  </header>
+  <section class="stats" id="stats" aria-label="Summary"></section>
+  <section class="warnings" id="warnings" hidden aria-label="Data quality notes"></section>
+  <section class="controls" aria-label="Filters">
+    <span class="muted">Show</span>
+    <button type="button" data-kind="ban" aria-pressed="true">Bans</button>
+    <button type="button" data-kind="log" aria-pressed="true">Logs</button>
+    <button type="button" data-kind="identifier" aria-pressed="true">Identifiers</button>
+    <button type="button" data-kind="audit" aria-pressed="true">Panel actions</button>
+    <label class="muted" for="severity">Log severity</label>
+    <select id="severity"><option value="all">all</option><option value="detection">detection and critical</option><option value="warning">warning and above</option></select>
+  </section>
+  <div id="timeline" aria-live="polite"></div>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

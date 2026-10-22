@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Detection health</title>
+  <link rel="stylesheet" href="../../../tools/wails-theme.css">
+  <style>
+    main { max-width: 1040px; margin: 0 auto; padding: 20px 16px 64px; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    .muted { color: var(--muted-foreground); }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 14px 0; }
+    button, select { background: var(--secondary); color: var(--foreground); border: 1px solid var(--border); border-radius: calc(var(--radius) - 2px); padding: 5px 10px; font: inherit; cursor: pointer; }
+    button[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
+    details.how { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; margin-bottom: 14px; }
+    details.how p { margin: 6px 0 0; color: var(--muted-foreground); }
+    .wrap { overflow-x: auto; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
+    table { border-collapse: collapse; width: 100%; min-width: 760px; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th button { background: transparent; border: 0; padding: 0; font: inherit; font-weight: 600; color: var(--foreground); cursor: pointer; }
+    th[aria-sort="ascending"] button::after { content: " ▲"; }
+    th[aria-sort="descending"] button::after { content: " ▼"; }
+    td.num { text-align: right; font-variant-numeric: tabular-nums; }
+    tr:last-child td { border-bottom: 0; }
+    .name { font-weight: 600; }
+    .reason { font-size: 12px; color: var(--muted-foreground); max-width: 46ch; }
+    .badge { display: inline-block; font: 11px var(--font-mono); padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted-foreground); margin-left: 6px; white-space: nowrap; }
+    .badge[data-tone="warn"] { color: var(--warn); border-color: var(--warn); }
+    .badge[data-tone="bad"] { color: var(--destructive); border-color: var(--destructive); }
+    .badge[data-tone="ok"] { color: var(--ok); border-color: var(--ok); }
+    .badge[data-tone="info"] { color: var(--info); border-color: var(--info); }
+    svg.spark { width: 84px; height: 24px; }
+    svg.spark polyline { fill: none; stroke: var(--chart-2); stroke-width: 1.6; }
+    .empty { padding: 28px; text-align: center; color: var(--muted-foreground); }
+    .error { padding: 12px; border: 1px solid var(--destructive); border-radius: var(--radius); margin-top: 12px; }
+    .note { font-size: 12px; color: var(--muted-foreground); margin-top: 10px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Detection health</h1>
+  <div class="muted" id="subtitle">Which detections produce bans that get revoked?</div>
+  <details class="how">
+    <summary>How to read this</summary>
+    <p><b>Revoked is not the same as wrongly banned.</b> Owners also unban after an appeal or after testing with their own account. The numbers are a reason to look at a detection, not a verdict.</p>
+    <p>"Quick" means revoked within 24 hours. Ratios use a cautious estimate (Wilson interval) so that 2 of 3 bans is not treated like 200 of 300. With fewer than 5 bans in the period nothing is judged. Owner-made bans are left out.</p>
+  </details>
+  <div class="controls" role="group" aria-label="Controls">
+    <label for="window" class="muted">Period</label>
+    <select id="window"><option value="7">7 days</option><option value="30" selected>30 days</option><option value="58">58 days</option></select>
+    <span class="muted">Show</span>
+    <button type="button" data-attention="all" aria-pressed="true">All</button>
+    <button type="button" data-attention="review" aria-pressed="false">Review</button>
+    <button type="button" data-attention="watch" aria-pressed="false">Watch</button>
+    <span style="flex:1"></span>
+    <button type="button" id="fleet" aria-pressed="false">Fleet view (staff)</button>
+  </div>
+  <div class="wrap"><table id="table"><caption class="muted" style="text-align:left;padding:8px 10px" id="caption"></caption><thead></thead><tbody></tbody></table></div>
+  <div id="state" aria-live="polite"></div>
+  <p class="note" id="footnote"></p>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

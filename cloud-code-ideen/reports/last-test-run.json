@@ -1,12 +1,12 @@
 {
-  "at": "2026-10-22T02:35:07.347Z",
+  "at": "2026-10-22T02:46:52.480Z",
   "rows": [
     {
       "idea": "idea_001_cfg-doctor",
       "pass": 28,
       "fail": 0,
       "skipped": 0,
-      "seconds": "1.9",
+      "seconds": "1.8",
       "status": 0
     },
     {
@@ -14,7 +14,7 @@
       "pass": 27,
       "fail": 0,
       "skipped": 0,
-      "seconds": "2.1",
+      "seconds": "1.9",
       "status": 0
     },
     {
@@ -22,12 +22,28 @@
       "pass": 22,
       "fail": 0,
       "skipped": 0,
-      "seconds": "7.0",
+      "seconds": "6.5",
+      "status": 0
+    },
+    {
+      "idea": "idea_004_detection-health",
+      "pass": 12,
+      "fail": 0,
+      "skipped": 0,
+      "seconds": "2.0",
+      "status": 0
+    },
+    {
+      "idea": "idea_005_player-timeline",
+      "pass": 17,
+      "fail": 0,
+      "skipped": 0,
+      "seconds": "1.9",
       "status": 0
     }
   ],
   "total": {
-    "pass": 77,
+    "pass": 106,
     "fail": 0,
     "skipped": 0
   }

@@ -27,7 +27,15 @@ export async function importPanelModule(relativePathFromRepo, options = {}) {
       export async function resolve(specifier, context, next) {
         if (specifier === '@wails/types') return { url: target, shortCircuit: true };
         if (Object.prototype.hasOwnProperty.call(stubs, specifier)) return { url: stubs[specifier], shortCircuit: true };
-        return next(specifier, context);
+        try {
+          return await next(specifier, context);
+        } catch (error) {
+          // The Panel imports its own TypeScript as "./x.js". Node does not map that to x.ts, so retry once.
+          if (error && error.code === 'ERR_MODULE_NOT_FOUND' && /^\\.{1,2}\\/.*\\.js$/.test(specifier)) {
+            return next(specifier.slice(0, -3) + '.ts', context);
+          }
+          throw error;
+        }
       }`
     register(`data:text/javascript,${encodeURIComponent(hooks)}`)
     registered = true
