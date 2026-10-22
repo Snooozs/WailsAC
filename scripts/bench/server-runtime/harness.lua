@@ -5,7 +5,7 @@
 -- ingress.js that serves every export server.lua calls (auth + policy snapshot, integrity VERIFIED,
 -- heartbeat key batches, transport sessions, ban list, logs) and delivers results through
 -- wails:internal:result like the real one. N simulated players connect through playerConnecting/
--- playerJoining, pass the admission and then send live_state, runtime-parity probes and
+-- playerJoining, pass the admission and then send live_state and
 -- Poly1305-authenticated v9 heartbeats at the real cadence. It then attributes CPU time and VM
 -- instructions per thread and per function, split into virtualized / PRESET(FAST) /
 -- VM(NONE) like bench:client.
@@ -1737,15 +1737,12 @@ newGhost = function(p)
         joinedAt = nowMs,
         bootGeneration = alnum(32),
         browserGeneration = hex(64),
-        parityToken = hex(32),
-        paritySeq = 0,
         nextRequestInitAt = nowMs + 1500,
         heartbeatCounter = 0,
         liveStateCounter = 0,
         pulses = 0,
         nextHeartbeatAt = math.huge,
         nextLiveStateAt = math.huge,
-        nextParityAt = math.huge,
         lane = 0,
         c2sSequence = 0,
         ready = false,
@@ -1841,22 +1838,6 @@ local function ghostLiveState(g)
     ghostSendMessage(g, 'live_state', body)
 end
 
-local function ghostParity(g)
-    local p = g.player
-    local e = p.ped
-    g.paritySeq = g.paritySeq + 1
-    count('c2s:runtimeParity')
-    triggerFromNet('wails:runtimeParity', g.id, g.parityToken, g.paritySeq, {
-        health = e.health,
-        weapon = UNARMED % 4294967296,
-        model = e.model % 4294967296,
-        position = { x = e.x, y = e.y, z = e.z },
-        camRot = { x = p.camPitch, z = camYaw(p), scriptCam = false },
-        cutscene = false, playerSwitch = false, spectator = false, dead = false,
-        inVehicle = p.vehicle ~= nil, swimming = false, attached = false,
-    })
-end
-
 local function ghostHeartbeat(g)
     if not serverInternals or not g.token or not g.init then return end
     local s = sessions[g.id]
@@ -1930,7 +1911,6 @@ local function ghostProcessInbox(g)
                 if g.routing then ghostSendMessage(g, 'routing_secret_ack', { secret = g.routing.secret }) end
                 g.nextHeartbeatAt = nowMs + 300
                 g.nextLiveStateAt = nowMs + 200
-                g.nextParityAt = nowMs + 500
             end
         elseif ev.name == 'wails:heartbeat:ready' then
             if a[1] == g.token and not g.ready then
@@ -1971,10 +1951,6 @@ runGhosts = function()
             if nowMs >= g.nextLiveStateAt then
                 g.nextLiveStateAt = nowMs + 1000
                 ghostLiveState(g)
-            end
-            if nowMs >= g.nextParityAt then
-                g.nextParityAt = nowMs + 800 + math.floor(random() * 400)
-                ghostParity(g)
             end
             if nowMs >= g.nextHeartbeatAt then
                 g.nextHeartbeatAt = nowMs + (g.admitted and 5000 or 1000)

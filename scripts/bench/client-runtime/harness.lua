@@ -22,8 +22,13 @@
 -- combat events, no other resources calling Wails exports, and no V8 runtime. Use it to compare two
 -- revisions of client.lua, not to predict an absolute resmon value.
 --
+-- BENCH_SEED=<n> seeds math.random so two revisions draw the same jitter; BENCH_TRACE_NATIVES=<file>
+-- writes every native call (thread, name, arguments) in order, so two revisions that must behave the
+-- same can be compared call for call (scripts/trace-natives-diff.mjs).
+--
 -- usage: lua harness.lua <client.lua> [seconds] [profile]
 local io, dofile, os, require = io, dofile, os, require
+if os.getenv('BENCH_SEED') then math.randomseed(tonumber(os.getenv('BENCH_SEED'))) end
 local fxc = require("fxc")
 local cpuns = fxc.cpuns
 local wrapC = fxc.wrap
@@ -763,6 +768,7 @@ local function hashFor(name)
     return pseudoHash
 end
 
+local TRACE_NATIVES = os.getenv('BENCH_TRACE_NATIVES') and assert(io.open(os.getenv('BENCH_TRACE_NATIVES'), 'wb')) or nil
 local function invokeByName(name, ...)
     local impl = nativeImpl[name]
     if not impl then
@@ -770,6 +776,25 @@ local function invokeByName(name, ...)
         nativeImpl[name] = impl
     end
     nativeCalls[name] = (nativeCalls[name] or 0) + 1
+    if TRACE_NATIVES then
+        local top = frames[#frames]
+        local parts = { top and top.label or '-', name }
+        for i = 1, select('#', ...) do
+            local v = select(i, ...)
+            local kind = type(v)
+            if kind == 'number' then parts[#parts + 1] = string.format('%.6g', v)
+            elseif kind == 'string' and #v > 80 then
+                -- JSON key order differs per process (string hash seed); length plus byte sum does not
+                local sum = 0
+                for byteIndex = 1, #v do sum = sum + v:byte(byteIndex) end
+                parts[#parts + 1] = 'str(' .. #v .. ',' .. sum .. ')'
+            elseif kind == 'string' or kind == 'boolean' or kind == 'nil' then parts[#parts + 1] = tostring(v)
+            elseif kind == 'table' and rawget(v, 'x') ~= nil then
+                parts[#parts + 1] = string.format('v(%.4g,%.4g,%.4g)', v.x, v.y or 0, v.z or 0)
+            else parts[#parts + 1] = kind end
+        end
+        TRACE_NATIVES:write(table.concat(parts, '|'), '\n')
+    end
     if BURST_NATIVE ~= nil and name == BURST_NATIVE and measuring then
         if burstLastAt == nil or nowMs - burstLastAt > 300 then
             burstStarts[#burstStarts + 1] = nowMs
@@ -1348,6 +1373,7 @@ for _, w in ipairs(benchWorstFrames) do print(string.format('  worst frame %8d i
 print(string.format('TOTAL self: %.1f us/s  (%.4f ms/frame @60fps)', totalSelf / 1000 / measuredSeconds, totalSelf / 1e6 / measuredSeconds / 60))
 local bootStat = stats.boot
 if bootStat then print(string.format('boot: %.1f ms', bootStat.self / 1e6)) end
+if TRACE_NATIVES then TRACE_NATIVES:close() end
 if os.getenv('BENCH_COUNTS') == '1' then
     local keys = {}
     for k in pairs(S.counts) do keys[#keys + 1] = k end

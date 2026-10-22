@@ -3314,8 +3314,9 @@ deployed/getestet.
   daraus `installedOutfitActionAt` (rein lokal, nie zum Server, nie ein Grant). Ein Aufruf, den die
   Provenance-Prüfung nicht erklärt (Menü, in die Resource injiziert), stempelt nichts. Die Lane sitzt als
   Geschwisterblock im `noClipLegacy`-Worker (kein neuer Worker, kein Roster-Eintrag): sie liest alle
-  Komponenten (außer 5) und die Props 0/1/2/6/7 des eigenen Peds; eine Änderung, die kein Stempel der letzten
-  4 s erklärt, wird auf den zuletzt akzeptierten Stand **zurückgesetzt und danach als `AntiChangeOutfit` gemeldet**
+  Komponenten (außer 5) und die Props 0/1/2/6/7 des eigenen Peds (seit 2026-10-22 in jedem zweiten Worker-Zyklus,
+  siehe „B1 bis B3“ unten); eine Änderung, die kein Stempel der letzten
+  5 s erklärt (vorher 4 s), wird auf den zuletzt akzeptierten Stand **zurückgesetzt und danach als `AntiChangeOutfit` gemeldet**
   (`trustedBanPlayer`, beim ersten unerklärten Treffer; Bypass-Gruppen, ein offenes Server-`appearance`-
   Grant-Fenster und `EnableBans` entscheidet die normale Report-Pipeline, kein eigener Ban-Pfad). Das Urteil
   ist clientseitig, und ein Kleidungs-Script, das der Installer nicht sieht, ist der einzige Weg, wie eine
@@ -3408,7 +3409,7 @@ deployed/getestet.
     Fenster nimmt also aus. Tests: `test-heading-ground.mjs` (echte Lua-VM, 67 Fälle, 10 Mutationen).
 - **`AntiNativeHookSpoof` (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, Schalter
   aus; nie auf einem FXServer gelaufen).** Hooks unterhalb von Lua (`MachoHookNative`) belügen jede
-  Runtime gleich, die Runtime-Parity-Lane sieht sie nicht. hexmenu setzt beim Laden, vor jeder
+  Runtime gleich. hexmenu setzt beim Laden, vor jeder
   Menüaktion, `GetEntitySpeed` für jedes Entity auf `0.0` und `HasPedGotWeapon` für den eigenen Ped auf
   `false`. Client (`legacyMain`): `GetEntitySpeed == 0` bei `|GetEntityVelocity| > 5` bzw.
   `HasPedGotWeapon(ped, WEAPON_UNARMED) == false`, je drei Samples in Folge, nie tot. Server
@@ -3663,7 +3664,7 @@ deployed/getestet.
     und ein dauerhaft festgeklebter Angreifer (test2 „Freeze Player“) sieht aus wie ein Piggyback-Script.
 - **`AntiFreeCamInput` / `AntiFreeCamLookAway` *[Seit 2026-10-07 kein eigener Schalter mehr, siehe „Sieben Schalter sind in NoClip und AntiFreeCam aufgegangen“; der Text darunter beschreibt den damaligen Stand.]* (Stand 2026-09-28, von Claude; nach Regel Nr. 2
   autorisiert, beide aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Eigener
-  Gameplay-Worker `freeCam` (200–300 ms), steht in allen Roster-Stellen (`gameplayWorkers`,
+  Gameplay-Worker `freeCam` (200–300 ms, seit 2026-10-22 400–600 ms), steht in allen Roster-Stellen (`gameplayWorkers`,
   `knownWorker`, `captureProgress`/`commitProgress`, Hint-Schwelle = Rostergröße 12, Profiler-Lane).
   Ein neuer Worker muss dort überall rein, sonst meldet der Fence `gameplay-roster` als Tamper.
   Beide urteilen nach 3 zusammenhängenden Samples (Lücke ≤ 450 ms, Fenster 1500 ms), das
@@ -3726,8 +3727,8 @@ deployed/getestet.
 - **Server-Lanes ueber replizierten Zustand (Stand 2026-09-23, von Claude; nach Regel Nr. 2
   autorisiert; nie auf einem FXServer gelaufen).** Eigene Schalter, alle standardmaessig aus
   und in der Panel-Sektion „Server-side Checks". **Zustandslanes urteilen nach 5 s (Owner-Vorgabe
-  2026-09-27, nach Regel Nr. 2 freigegeben: nie langsamer als 5 s).** Dafuer senden `live_state` und die
-  Runtime-Parity-Probe im 1-s-Takt, und eine Claim bzw. ein Probe-Wert zaehlt nur 2,5 s bzw. 3 s frisch,
+  2026-09-27, nach Regel Nr. 2 freigegeben: nie langsamer als 5 s).** Dafuer sendet `live_state` im 1-s-Takt,
+  und ein Claim zaehlt nur 2,5 s frisch,
   damit ein veralteter Wert die Spanne nicht allein traegt. Zaehllanes („3 Treffer in X s") behalten ihr
   Fenster: sie bannen ohnehin beim N-ten Treffer, ein kuerzeres Fenster machte sie nur umgehbar.
   `test-server-lanes.mjs` pinnt die 5-s-Obergrenze und die Frische als Beziehung. Bewusst **nicht** an die bestehenden Client-Schalter
@@ -3812,27 +3813,24 @@ deployed/getestet.
     im Schusswechsel mehrfach, die Paar-Prüfung setzt einen durchgehenden Zustand voraus),
     `IsPedFalling`/Fallschirm (keine Server-Native), `IsEntityPositionFrozen` (Server-Native
     unverifiziert).
-  - `AntiNativeSpoof` (Stand 2026-09-27, von Claude; Owner-Freigabe nach Regel Nr. 2; nie auf einem
-    FXServer gelaufen): **Runtime-Parity-Lane**. Wails' eigenes `fxmanifest.lua` laedt
-    `stuff/shared/shared.js` zusaetzlich als `client_script`; laeuft die Datei auf dem Client in der
-    Resource `Wails`, verzweigt sie in einen reinen Probe-Modus (keine Hooks) und liest in V8 dieselben
-    Natives wie der `live_state`-Sampler in `client.lua` (Health, Waffe, Modell, Position, Kamera und
-    alle Skip-Flags, mit denselben Local-Vehicle-/Local-Parent-Ausnahmen). Sie sendet alle 0,8-1,2 s
-    `wails:runtimeParity` direkt an den Server, unter einem Token, den sie selbst erzeugt und den Lua
-    nie sieht. Ein Spoof im Lua-Runtime kann V8 nicht mitbeantworten: sind beide Seiten je ueber zwei
-    Samples stabil und widersprechen sich 5 s lang -> Ban. Ein zweiter Schreiber auf der Lane (fremder
-    Token, kaputte Frames oder Bucket-Ueberlauf, solange der echte Token schreibt; 8 in 30 s) -> Ban.
-    Lane nie aufgebaut (60 s) oder verstummt (30 s, waehrend Lua weiterschreibt) -> nur Kick. Ein
-    Token, der 3 s geschwiegen hat, darf abgeloest werden (Frame im Flug nach `restart Wails`).
-    **Warum keine eigene Datei:** `validateUpdateFiles` verlangt exakt die eigene
-    `UPDATE_REQUIRED_FILES`-Menge; eine neue Datei im signierten Bundle wuerde jeder ausgerollte Server
-    als `invalid_update_file_count` ablehnen. Deshalb nur ein neuer Manifest-Eintrag auf eine
-    bestehende, bereits signierte und integritaetsgepruefte Datei, plus
-    `ALLOWED_CLIENT_SCRIPTS` in `server.lua` (sonst Tamper). **Grenze:** ein Hook unterhalb beider
-    Runtimes (Native-Handler des Spiels) luegt beiden gleich; wer die Net-Events der Probe auf
-    Engine-Ebene verwirft und selbst faelscht, faellt nur ueber den Stille-Kick auf. Tests:
-    `scripts/test-runtime-parity.mjs` (shared.js in Node-vm, Feldliste gegen den Server) und
-    `scripts/test-server-lanes.mjs`.
+  - `AntiNativeSpoof` (Runtime-Parity-Lane) **ist aus der Resource entfernt (2026-10-22, Owner-Entscheidung nach
+    Regel Nr. 2 mit Doppelbestätigung; nur statisch getestet, nicht ausgerollt, kein Livetest).** Die Lane las
+    in einer zweiten Laufzeit (V8, `shared.js` als `client_script` im Wails-Manifest) dieselben Natives wie der
+    `live_state`-Sampler und verglich sie serverseitig mit Lua. Grund: FiveM tickt jede Script-Laufzeit einer
+    Resource in jedem Frame, auch ohne Arbeit. Ein `profiler record`-Mitschnitt (35,7 s, 140 FPS, unobfuskierter
+    Build) zeigte pro Frame einen leeren `tick (Wails)` (Median 32 µs, 4,5 ms/s, rund 40 % der Wails-Zeit),
+    zusätzlich zum Lua-Tick; die Probe selbst kostete etwa 0,3 ms/s (ein Tick von 160-200 µs im Abstand von
+    etwa 1 s). Das zahlte jeder Client jeder Lizenz, auch bei ausgeschaltetem Schalter. Heute: `fxmanifest.lua`
+    hat nur `client.lua` als `client_script` (`test-wails-security.mjs` pinnt das), `shared.js` bleibt in `files`
+    (andere Resources laden es) und in `ALLOWED_CLIENT_SCRIPTS`, weil ein vor dem Schreiben von `fxmanifest.lua`
+    abgebrochenes Update sonst das Gate schließen würde. Server-Handler, Rate-Klasse und Urteil sind gelöscht.
+    Der Schlüssel `AntiNativeSpoof` bleibt im Katalog und im Panel (Regel Nr. 4: ausgerollte Resources lesen ihn
+    weiter; derselbe Test verlangt, dass die Resource ihn nicht mehr referenziert), bei Resources ab dieser
+    Version ist der Schalter wirkungslos. Offen: Schlüssel samt Panel-Schalter entfernen, sobald die Flotte die
+    neue Resource hat (Detection-Key-Grenze und Regel Nr. 4 beachten). **Kommt die Lane zurück, kostet jede
+    zusätzliche Script-Laufzeit (V8, vermutlich auch C#) wieder diesen Frame-Tick.** Die Lane war nie auf einem
+    FXServer gelaufen, ihre Trefferquote ist nie gemessen worden; ihre Tests (`test-runtime-parity.mjs`, Abschnitte
+    in `test-server-lanes.mjs` und `test-server-hot-paths.mjs`) sind mit gelöscht, die Historie steht im Git-Log.
   `observeTelemetryDivergence` hat dafuer einen optionalen `spanMs`. Verhaltenstest:
   `scripts/test-server-lanes.mjs` (echte Lua-VM, ausgelieferte Bloecke, gestubbte Welt).
 - **Die serverweiten Nebenwirkungen stehen sichtbar am Panel-Schalter, nicht im Tooltip.**
@@ -4495,6 +4493,26 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    und nie gelöscht. Gepinnt: die Flagge liefert `false` aus, kein Scope-Aufruf steht außerhalb des
    Gates. Aktive Scopes lesen den Native-Cache direkt (ein fehlendes Native-Paar bleibt als `false`
    gecacht); die Diagnose-`record`-Aufrufe prüfen den Native-Watch-Schalter am Aufrufort.
+   **`legacyMain` ist im Profil in 25 Abschnitte geteilt (2026-10-22, nur Messpunkte, Owner-Auftrag nach einem
+   `profiler record` mit 3,5 ms Selbstzeit pro schwerem Zyklus ohne erklärenden Scope).** Unter
+   `wails-body:legacyMain` erscheinen `legacy:setup`, `movement`, `speedHack`, `freeCam`, `invisible`, `invincible`,
+   `health`, `animation`, `combatProofs`, `spectateJumpStamina`, `pedChecks`, `pickups`, `weaponScan`,
+   `weaponHeld`, `weaponDamage`, `hitbox`, `executorApi`, `nativeHookSpoof`, `eventBlock`, `soloSession`,
+   `vehicleMods`, `inVehicle`, `vehiclePool`, `isolatedVehicle` und `voice`, jeweils vom Anfang des Abschnitts bis
+   zum nächsten. Der Helfer `legacySection(name)` schließt den offenen Abschnitt und öffnet den nächsten; das
+   Schließen nach dem `pcall` fängt Fehler und frühe `return` ab (ein offener Abschnitt würde sonst den
+   Body-Scope vom `commitFn`-End verdrängen). Jede Stelle ist `if Trusted.PROFILER_SCOPES then legacySection(...) end`,
+   ohne DevMode kostet das 25 Feldzugriffe pro Zyklus. `profilerScopeBegin` liefert dafür `true`, wenn der Scope
+   offen ist. Wer einen Abschnitt einfügt, muss ihn in `scripts/test-legacy-sections.mjs` eintragen; der Test
+   fährt den ausgelieferten Text mit Fehler, frühem Ende und Live-Umschalten in einer Lua-VM.
+   **Auch die Zwischen-Samples der Batch-Worker haben Scopes (2026-10-22, nur Messpunkte).** Ein Gameplay-Zyklus
+   von `aimBot`, `freeCam` und `internalCheat` nimmt mehrere Samples hintereinander und kreuzt dazwischen den Fence
+   nur als `resumeOnly`-Aufruf; diese Läufe (bei `internalCheat` alle 100 ms, seit 2026-10-22 im Leerlauf 250 ms) standen im Profil als unbeschrifteter
+   Thread-Rest (~0,9 ms/s). Jetzt öffnet `waitFn` im `resumeOnly`-Zweig `wails-resume:<Worker>` (schließt vor dem
+   `return true`), und jedes Sample liegt in `sample:aimBot`, `sample:freeCam` bzw. `sample:internalCheat`. Die
+   Sample-Scopes merken sich lokal (`sampleScope`), ob ihr Begin lief, und enden nur dann: der Body-Scope des
+   Zyklus ist während des Batches offen, ein End ohne Begin (Schalter zwischendurch aus, `PROFILER_SCOPES_ANY`
+   steht schon) würde ihn sonst abräumen. Test: `scripts/test-sample-scopes.mjs`.
 
    **Selbstschutz erkennt und bannt, er repariert nicht (Owner-Entscheidung 2026-10-01).** Die
    Mehrfach-Redundanz (drei Kapsel-Tabellen, fünf gewählte Referenzen, Mehrheitswahl bei jedem Crossing)
@@ -4648,7 +4666,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    `wails:internal:result` liefert (Auth mit Policy-Snapshot aus dem Panel-eigenen
    `toLicensePolicySnapshot`, Integrität `VERIFIED`, 400 Bans, Key-Batches, Transport-Sessions). N Spieler
    (`--players`, Default 32) durchlaufen `playerConnecting`/`playerJoining` und die echte Admission und
-   schicken danach live_state, Runtime-Parity und Poly1305-gesicherte v9-Heartbeats im echten Takt; ein
+   schicken danach live_state und Poly1305-gesicherte v9-Heartbeats im echten Takt; ein
    Teil steht, ein Teil läuft, einige fahren, dazu geparkte Fahrzeuge, Peds und Objekte für die Pool-Scans.
    Der Snapshot enthält zwei Bypass-Gruppen (Staff mit einem der Spieler, eine Gruppe mit Scope), weil
    echte Server sie haben und `bypassed` sonst nie den teuren Pfad nimmt. Der simulierte Client ist ein
@@ -4713,7 +4731,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    (`moved == 0`, Anker, kein Strike, `0 < Lücke ≤ telekinesisMaxGapMs`, Anker nicht neu zu setzen), wird in
    place fortgeschrieben statt eine neue Sample-Tabelle samt aller Zweige zu bauen. Die Prüfungen auf `kind`
    und `rammer` sind Absicherung (laut Test unerreichbar), das Re-Anker-Verhalten ist erreichbar und gepinnt.
-   (3) Parity-Lane (`judgeRuntimeParity`, 1×/s je Spieler): `'parity-'..field` wird einmal gebaut,
+   (3) Parity-Lane (`judgeRuntimeParity`, seit 2026-10-22 entfernt, siehe `AntiNativeSpoof`): `'parity-'..field` wird einmal gebaut,
    Skalarfelder werden inline verglichen, und ein Feld ohne Abweichung und ohne offenes Mismatch (`lane.armed`)
    geht nicht an `observeTelemetryDivergence` (97.851 → 2.249 Aufrufe über 9000 Urteile, dieselben 23 Bans).
    **Was die Messung nicht sieht:** `weaponDamageEvent`, `explosionEvent` und `ptFxEvent` fehlen im Bench
@@ -4837,7 +4855,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Sample-Takt der Detections); weniger davon wäre ein schwächerer Schutz, nicht eine Optimierung.
 
    **Hochfrequente Gameplay-Worker bündeln Samples pro Fence-Zyklus (Stand 2026-10-01).** `aimBot`
-   (75–135ms beim Zielen), `internalCheat` (100/40ms) und `freeCam` (200–300ms) committen einen
+   (75–135ms beim Zielen), `internalCheat` (250/40ms, bis 2026-10-22 100/40ms) und `freeCam` (400–600ms, bis 2026-10-22 200–300ms) committen einen
    Gameplay-Zyklus pro `Trusted.GAMEPLAY_SAMPLE_BATCH_MS` (1000ms) statt pro Sample; der Abstand
    zwischen zwei Samples ist unverändert. Jeder Yield zwischen zwei Samples ist ein `resumeOnly`-Crossing
    (`waitForGameplayDetection(name, ms, true)`), **nie** ein roher `Citizen.Wait`: die Post-Yield-Fence
@@ -4893,6 +4911,105 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    und `shared.lua` hängen) und die Startspitzen direkt nach dem Join. **Offen:** `shared.lua`s Sekunden-Thread im
    Wails-Resource zeigt weiter 3–4,5 ms alle ~10 s (Ursache ungeklärt, möglicherweise GC), und die tatsächliche
    Wirkung aller Punkte unter Luraph ist ungemessen.
+
+   **Luraph-Profil und zwei weitere verlustfreie Kürzungen (Stand 2026-10-22, Owner-Freigabe „nur verlustfrei“; nie auf
+   einem FXServer gelaufen; Tests `scripts/test-weapon-component-slices.mjs`, `scripts/test-internal-cheat-idle.mjs`).**
+   Erste Aufnahme des Luraph-Builds (21 s, DevMode-Messpunkte, `AntiPickupSpawn` und `internalCheat` an, ~144 FPS):
+   Wails 18,2 ms/s von 27,5 ms/s Skriptzeit (1,8 % eines Threads, im Dev-Build waren es 3,15). `AntiPickupSpawn` kostet
+   dort nur 0,32 ms/s; die 3,4 ms aus dem Dev-Profil waren die 25-Frame-Stack-Prüfung, die es nur im Dev-Build gibt.
+   Inklusive Zeit je Worker in ms/s: `internalCheat` 4,2, `legacyMain` 3,8, `freeCam` 2,1, `noClipLegacy` 1,8, Integritäts-
+   Watchdog 1,1. 18 von 3000 Frames hatten einen Wails-Tick über 3 ms (Frame im Median 7,5 statt 7,0 ms), kein Frame über
+   12 ms trug Wails-Zeit. Die Spitzen (4–5,7 ms) entstehen, wenn der `legacyMain`-Zyklus (~2 ms) mit `legacy:weaponComponents`
+   (1,7 ms, alle ~10 s) oder einem anderen Worker im selben Frame zusammenfällt. Zwei Änderungen, keine ändert Takt, Schwelle
+   oder Urteil:
+   (1) **Komponenten-Scan in Scheiben:** `AntiWeaponComponentModifier` las 64 Komponenten in einem Frame. Der Durchlauf
+   startet weiter am 10-s-Tor, prüft aber in fünf aufeinanderfolgenden Zyklen je höchstens 13 Komponenten
+   (`Trusted.weaponComponentSliceEnd`, `Trusted.WEAPON_COMPONENT_SLICES`, Cursor `state.weaponComponentCursor`). Gleich
+   bleiben Reihenfolge, Urteil und Abbruch beim ersten Fund (der Fund beendet den Durchlauf wie vorher); Ausschalten des
+   Schalters, Ped-/Policy-Reset (`resetRuntimeState`) und ein Stall mitten im Durchlauf (kein Neustart, nichts doppelt)
+   sind gepinnt. Die Komponenten werden weiter einmal pro ~10 s gelesen, nur nicht mehr zum selben Zeitpunkt; der
+   Schalter `AntiWeaponDamagesModifier` wird je Scheibe gelesen statt einmal je Durchlauf. (2) **`internalCheat`-Leerlauf:**
+   `IC.sample` liest `GetFinalRenderedCamRot` erst, wenn das Ergebnis gebraucht wird (Fenster offen, `hot` oder fällig; im
+   Leerlauf eine Native weniger von sieben), `IC.prev` trägt nur noch die gelesenen Felder, und Cursor-Lesen,
+   Contiguity-Test und die zwei Fälligkeitstests stehen inline statt in vier Hilfsfunktionen (`IC.cursor` entfällt, `IC.elapsed`/
+   `IC.reached` bleiben für die übrigen Stellen). Ein nicht lesbarer Winkel gilt weiter als nicht beurteilbar (Fenster zu,
+   Serie zurückgesetzt); nur im Leerlauf wird er nicht mehr geprüft, weil er dort nichts entscheidet. Der Differenztest fährt
+   den ausgelieferten Block und den alten Block durch zufällige Verläufe (Fenster, Tab-out, Klicks, Blocker, Ped-Wechsel,
+   Lesefehler, Zeitsprünge an der 400-ms-Grenze) und verlangt gleiche Fokus-Aufrufe, Reports, Strikes, Nachrichten und Waits in
+   jedem Tick. **Messung (nur Proxy, `bench:client` 90 s, vorher/nachher):** `internalCheat` 27.098 → 25.770 virtualisierte
+   Instruktionen/s (−4,9 %), Client gesamt virtualisiert −1,2 %. Unter Luraph geschätzt 0,3–0,6 ms/s, nicht gemessen; die
+   Spitzen verlieren die 1,7 ms des Komponenten-Scans. **Bewusst nicht gebaut (Owner-Entscheidung, Regel Nr. 2/Falle 5):** ein
+   langsamerer Leerlauf-Takt (100 ms halten Contiguity, Tab-out und `lastFireAt` frisch; **am selben Tag vom Owner freigegeben, siehe „B1 bis B3“**), `PRESET(FAST)` auf `IC.sample`/
+   `IC.trackTabOut` (senkt die Sicherheitsstufe) und alles am Fence-Crossing zwischen den Samples (rund 0,87 ms/s plus
+   0,79 ms/s Thread-Wrapper, das ist der Gameplay-Cycle-Fence). **Offen:** ein neues Luraph-Profil nach dem Release zeigt, ob
+   die Kürzungen dort ankommen.
+
+   **Native-Referenzen einmal auflösen (Stand 2026-10-22, Owner: „alles, verlustfrei“; nie auf einem FXServer gelaufen).**
+   Jeder `native(name, fallback, …)`-Aufruf ist ein virtualisierter Funktionsaufruf mit Tabellenzugriff, Typtest und `pcall`;
+   bei rund 600 Native-Aufrufen pro Sekunde (Bench) ist das der größte einzelne Posten von Wails, nicht der Wrapper-Körper
+   (der ist schon schlank). `internalCheat` (`IC.sample`, `IC.blocked`, Schleife), `freeCam` (`FC.sample`, Schleife),
+   der Outfit-Lauf (`OUTFIT.read`, 43 Natives pro Sekunde) und `noClipV1V15` (88 Aufrufstellen) lösen ihre Natives jetzt beim
+   Thread-Start bzw. beim ersten Lesen über `privatePinnedNative` auf und rufen sie als `local ok, v = pcall(ref, …)` mit
+   demselben Fallback wie vorher; `noClipV1V15` nutzt `PN.Name(…)` statt `privatePinnedNative('Name')(…)`. Eine fehlende
+   Native bleibt ein Fehlschlag (`pcall(nil)` ist `false`, der Fallback greift wie bei `native()`). Eine vorab aufgelöste
+   Referenz ignoriert einen späteren Austausch des Tabelleneintrags und ist damit nicht schwächer als der Tabellenzugriff.
+   **Exec-Natives bleiben literal** (`SetEntityCoords` in `noClipV1V15`): ihr Aufruf muss auf einer eigenen Zeile mit dem Namen
+   stehen, sonst scheitert im Dev-Build das Stack-Gate. Selten laufende Zweige (Fahrzeug, Script-Kamera, Fenster schließen,
+   Probe) und `noClipLegacy` (105 Aufrufstellen mit der Fallback-Regel `ok and value or fallback`) blieben bewusst auf dem
+   Wrapper. **Stille Fehlerrichtung:** ein vertippter oder nicht gepinnter Name löst zu `nil` auf, der Read liefert still den
+   Fallback und die Prüfung sieht nichts mehr. Dagegen `scripts/test-native-hoisting.mjs` (Quelltext: jeder `NR.`/`PN.`-Zugriff
+   steht in der Auflösungsliste, jeder Name ist ein gepinntes Native und kein Exec-Native, die gehobenen Reads kommen nicht über
+   den Wrapper zurück) und `scripts/trace-natives-diff.mjs`.
+   **`scripts/trace-natives-diff.mjs <a|git:REV> <b|git:REV>`** bootet beide `client.lua` im Bench mit gleichem Seed und
+   vergleicht jeden Native-Aufruf in Reihenfolge (Thread, Name, Argumente); identisch heißt Exit 0, sonst erste Abweichung und
+   Aufrufzahlen je Thread/Native. Dafür bekam der Harness `BENCH_SEED` und `BENCH_TRACE_NATIVES`, und `runtime-setup.mjs` baut
+   Lua mit festem String-Hash-Seed (`lstate.c`, nur im Cache): sonst unterscheiden sich `pairs()`-Reihenfolgen und die
+   JSON-Schlüsselfolge je Prozess. Die Hoisting-Runde ist gegen den Stand davor über 90 s und 50.822 Aufrufe identisch; das
+   Orakel sieht nur die Pfade eines ruhenden Spielers zu Fuß (Fahrzeug, Kampf, Script-Kamera nicht), dafür gelten die
+   Worker-Tests mit eigenen Stubs. Die Test-Stubs für `privatePinnedNative` schlagen den Wert beim Aufruf nach, weil die Testwelt
+   (anders als ein echtes Native) ihre Werte ändert. **Messung (Bench-Proxy, 90 s, vorher/nachher dieser Session):** Client gesamt
+   149.817 → 138.583 Instruktionen/s (−7,5 %, gewichtet 13,6/8/1,4 rund −7 %); `internalCheat` −27 %, `freeCam` −17 %,
+   `noClipV1V15` −15 %, `noClipLegacy` −8 %. Unter Luraph ungemessen.
+   **Was verlustfrei nicht mehr geht (Stand dieser Runde, mit Zahlen aus dem Luraph-Profil vom 2026-10-22):** das Wails-Gerüst ist
+   flach (größte Einzelposten: Authority-Fence 4 %, Native-Wrapper und `enabled`-Kette je ~3 %); Fence und Thread-Wrapper
+   (4,8 ms/s) sind Selbstschutz. Weitere Senkung kostet Erkennung oder Sicherheitsstufe und braucht Owner-Entscheidungen:
+   Takte (`internalCheat`-Leerlauf, `freeCam` und Outfit sind seit B1 bis B3 unten gesenkt; offen: Waffen-Scan ~3 s), Beta-Defaults neuer Lizenzen
+   (**bleiben an**, Owner 2026-10-22: damit sichtbar wird, was Fehlbans macht),
+   `PRESET(FAST)` auf Detection-Bodies (server: Telekinese-Scan ~30 % der gewichteten Last, −12 % bei FAST). Ungemessen und
+   wahrscheinlich größer als alles in Wails: `shared.lua` je instrumentierter Resource (~0,15–0,2 ms/s je Resource im Profil,
+   Hochrechnung 25–45 ms/s bei 150–250 Resources) samt Luraph-Prolog beim Laden, und die NUI-Seite (`EVIDENCE_PREROLL_ENABLED`
+   hält zwei Encoder dauerhaft, gemessen ~4 % eines Kerns je Encoder).
+
+   **B1 bis B3: langsamere Takte für `internalCheat`, `freeCam` und den Outfit-Lauf (Stand 2026-10-22; Owner hat die Risiken
+   nach Regel Nr. 2 ausdrücklich bestätigt und autorisiert; nie auf einem FXServer gelaufen; nicht ausgerollt, Defaults
+   unverändert, alle Detections bleiben an wie bisher).** Die Takte sind Detection-Verhalten, deshalb stehen hier die
+   gekoppelten Grenzen, die mitwandern mussten (Falle Nr. 5: eine Per-Sample-Distanz ist eine Geschwindigkeit, ein Fenster
+   unter zwei Polls macht die Detection unerreichbar).
+   (B1) `internalCheat`: Leerlauf-Takt `IC.pollMs` 100 → 250 ms; Fenster bleiben bei 40 ms. `maxGapMs` bleibt 400 (Reserve für
+   einen Frame-Hitch auf dem Leerlauf-Takt: 150 ms statt 300 ms, ein längerer Hitch bricht die Contiguity und setzt die
+   Serien zurück, löst nie einen Ban aus). Das Probe-Fenster hing zufällig an `IC.pollMs` als Reserve für sein letztes
+   Sample (80 + 350 + pollMs); dafür gibt es jetzt `probeCloseMarginMs = 100`, die Fensterlänge bleibt 530 ms. Der Fehlalarm-
+   Weg, der entsteht: `lastFireAt` kann im Leerlauf bis zu 250 ms alt sein; ein Schuss in dieser Lücke vor dem Öffnen des
+   Fensters fehlt in der 3-s-Rückschau von V1. Ein Klick im Fenster wird mit 40 ms gesehen und bringt seinen eigenen Schuss
+   mit; betroffen wäre nur ein Fenster, das direkt nach einem kurzen Schuss aufgeht und dann einen Klick ohne Schuss sieht.
+   Tab-out wird einen Sample später erkannt.
+   (B2) `freeCam`: Poll 200–300 → 400–600 ms, `maxGapMs` 450 → 900, `windowMs` 1500 → 3000 (drei Samples im größten Abstand),
+   `camStepMin` 0,75 → 1,5 und `pedStepMax` 0,3 → 0,6: beide sind Distanzen pro Sample und behalten damit ihre Geschwindigkeit
+   (3 m/s Kamera, 1,2 m/s Ped); ohne diese Anpassung hätten die doppelten Schritte mehr ehrliche Kamera-Bewegungen als
+   Freecam gezählt. Zeit bis zum Ban nach drei zusammenhängenden Treffern: etwa 1,2–1,8 s statt 0,6–0,9 s; `samples = 3`
+   bleibt. `test-freecam-v2.mjs` pinnt die Geschwindigkeits-Beziehungen und rechnet die Szenarien mit `POLL`/`FLY`.
+   (B3) Outfit: `OUTFIT.everyCycles = 2` (Tor am Anfang der Stichprobe, bevor irgendeine Native gelesen wird; ein
+   ausgeschalteter Schalter setzt den Zähler zurück, der erste Zyklus danach läuft sofort). Abstand zweier Samples damit
+   1,7–2,3 s; `maxGapMs` 3000 → 5000 und `witnessWindowMs` 4000 → 5000 (je mindestens zwei Sample-Abstände; das längere
+   Zeugenfenster entschuldigt eine Änderung, die bis zu 5 s nach einer ehrlichen Skript-Änderung kommt, statt 4 s). Der
+   Helm-/Fahrzeug-Schutz (Prop 0) sieht Ein- und Ausstieg jetzt im Abstand von 2 s statt 1 s; ein Wechsel von unter 2 s
+   zwischen zwei Samples sieht er nicht, dafür gilt weiter die Nachlaufzeit von 5 s nach dem letzten gesehenen Fahrzeug.
+   **Messung (Bench-Proxy, 90 s, gegen den Stand vor dieser Session):** Client gesamt 150.092 → 123.635 Instruktionen/s
+   (−17,6 %, gewichtet 13,6/8/1,4 etwa −17 %); `internalCheat` −43 %, `freeCam` −58 %, `noClipLegacy` −31 %. Unter Luraph
+   ungemessen. Tests: `test-internal-cheat.mjs` (Beziehungen und Leerlauf-Fenster aus `pollMs` abgeleitet),
+   `test-internal-cheat-idle.mjs`, `test-freecam-v2.mjs`, `test-outfit-lane.mjs` (Gate als ausgelieferter Text in der VM).
+   **Livetest offen:** mit einem echten Client prüfen, dass Tab-out und Fokusfenster wie vorher greifen, ein Freecam
+   (WASD) weiter gemeldet wird (jetzt nach 1,2–1,8 s) und ein Helm-/Fahrzeugwechsel keinen Outfit-Rücksetzer auslöst.
 
 4. **fengari ist nicht bitgenau Lua 5.4.** Als Test-Orakel meldet es für nativ implementierte
    Funktionen `debug.getinfo(fn,'S').what == 'J'` statt `'C'`. Runtime-Tests deshalb gegen

@@ -20,7 +20,6 @@ files {
 
 client_scripts {
     'stuff/client/client.lua',
-    'stuff/shared/shared.js',
 }
 
 server_scripts {

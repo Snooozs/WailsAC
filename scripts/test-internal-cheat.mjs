@@ -17,6 +17,11 @@ const block = client.slice(blockStart, blockEnd + endMarker.length);
 const num = (name) => Number(block.match(new RegExp(`${name} = (\\d+(?:\\.\\d+)?)`))[1]);
 assert.ok(num("maxGapMs") > num("pollMs"), "a normal poll must never break contiguity");
 assert.ok(num("pollMs") >= num("openPollMs"));
+// Idle poll 250 ms (Owner-Freigabe 2026-10-22, was 100): the gap that still counts as contiguous must leave room
+// for a frame hitch on top of one idle poll, and a probe window keeps the margin it always had for its last sample.
+assert.ok(num("maxGapMs") - num("pollMs") >= 100, "an idle poll plus a 100ms hitch must stay contiguous");
+assert.ok(num("probeCloseMarginMs") >= num("openPollMs"), "the probe window outlives its judging sample");
+assert.doesNotMatch(block, /IC\.probeSetAfterMs \+ IC\.probeJudgeAfterMs \+ IC\.pollMs/, "the probe window length must not follow the idle poll");
 assert.ok(num("fireGraceMs") > num("clickSettleMs"), "the fire grace must outlast the settle time");
 assert.ok(num("clickSettleMs") > num("openPollMs"), "the settle time must span at least one fire sample");
 assert.ok(num("restMinMs") >= num("focusMs"), "the focus must be given back before the next one is taken");
@@ -79,6 +84,7 @@ for (const key of ["AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCh
 }
 
 const vector = `
+local IDLE_POLL_MS = ${num("pollMs")}
 local now = 1000
 local world, config, reports, strikes, calls, sent = {}, {}, {}, {}, {}, {}
 local cx, cy = 500, 400
@@ -94,9 +100,13 @@ local function internalRegisterNUICallback(name, fn) callbacks[name] = fn end
 local function internalAddEventHandler(name, fn) handlers[name] = fn end
 local function privatePinnedNative(name)
     if name == 'GetGameTimer' then return function() return now end end
-    local f = world[name]
-    if type(f) == 'function' then return f end
-    return nil
+    if world[name] == nil then return nil end
+    -- a real native never changes, the test world does: look the value up when the call happens
+    return function(...)
+        local value = world[name]
+        if type(value) == 'function' then return value(...) end
+        return value
+    end
 end
 local function native(name, default, ...)
     local value = world[name]
@@ -411,7 +421,9 @@ drive = walk
 trustedSessionState.sessionAdmittedAt = now
 tick()
 local idleCalls, idleTicks = 0, 0
-while not owned() and idleTicks < 40 do
+-- The stretch stays inside the first rest (restMinMs = 6000), where every sample is an idle one.
+local idleSamples = math.floor(5000 / IDLE_POLL_MS)
+while not owned() and idleTicks < idleSamples do
     local before = enabledCalls
     tick()
     if not owned() then
@@ -419,9 +431,9 @@ while not owned() and idleTicks < 40 do
         idleTicks = idleTicks + 1
     end
 end
-assert(idleTicks >= 20, 'the idle stretch before the first window must span many samples')
--- one ask per sample in the batch loop plus one per batch start (a batch is ten samples)
-assert(idleCalls <= idleTicks * 1.25, 'idle samples asked ' .. idleCalls .. ' times in ' .. idleTicks .. ' samples')
+assert(idleTicks >= idleSamples - 2, 'the idle stretch before the first window must span many samples')
+-- one ask per sample in the batch loop plus one per batch start (a batch is GAMEPLAY_SAMPLE_BATCH_MS / poll samples)
+assert(idleCalls <= idleTicks * (1 + IDLE_POLL_MS / 1000) + 1, 'idle samples asked ' .. idleCalls .. ' times in ' .. idleTicks .. ' samples')
 return #reports
 `;
 

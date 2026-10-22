@@ -5086,8 +5086,8 @@ const legacyTamperWitnessBlock = serverDetectionWitnessHandler.slice(
 assert.match(legacyTamperWitnessBlock, /WailsSessionSecurityPrivate\.disconnectClientSession\(/);
 assert.doesNotMatch(legacyTamperWitnessBlock, /reportAndBanPlayer|acknowledgeDurableDetectionReport/);
 assert.match(noclipDraft, /universalWarns = 0/);
-assert.match(noclipDraft, /universalWindowAt = privatePinnedNative\('GetGameTimer'\)\(\)/);
-assert.match(noclipDraft, /local now = privatePinnedNative\('GetGameTimer'\)\(\)/);
+assert.match(noclipDraft, /universalWindowAt = PN\.GetGameTimer\(\)/);
+assert.match(noclipDraft, /local now = PN\.GetGameTimer\(\)/);
 assert.match(noclipDraft, /if \(now - state\.universalWindowAt\) % 4294967296 >= 30000/);
 assert.doesNotMatch(noclipDraft, /currentNoClipStrike|state\.strikes|state\.strikeTimes/);
 // V6 is gone and V10 now confirms, so the single-sample contract covers the rest. Both were
@@ -5123,16 +5123,16 @@ assert.equal(
   "V13 must appear exactly once, on the third-flag ban branch",
 );
 // Falling/ragdoll/climbing are read once per sample; every check reads the cached values.
-assert.match(noclipDraft, /local ragdoll = privatePinnedNative\('IsPedRagdoll'\)\(ped\)/);
-assert.match(noclipDraft, /local falling = privatePinnedNative\('IsPedFalling'\)\(ped\)/);
-assert.match(noclipDraft, /local climbing = privatePinnedNative\('IsPedClimbing'\)\(ped\)/);
+assert.match(noclipDraft, /local ragdoll = PN\.IsPedRagdoll\(ped\)/);
+assert.match(noclipDraft, /local falling = PN\.IsPedFalling\(ped\)/);
+assert.match(noclipDraft, /local climbing = PN\.IsPedClimbing\(ped\)/);
 // The V1-V15 body only: AntiHeadingNoClip/AntiNoGround define their own helpers ahead of the loop and
 // read their own states under their own switches.
 const noclipLoopBody = noclipDraft.slice(noclipDraft.indexOf("    while true do"));
 for (const name of ["IsPedFalling", "IsPedRagdoll", "IsPedClimbing"]) {
-  assert.equal(noclipLoopBody.split(`privatePinnedNative('${name}')(ped)`).length - 1, 1, `${name} is read once per sample`);
+  assert.equal(noclipLoopBody.split(`PN.${name}(ped)`).length - 1, 1, `${name} is read once per sample`);
 }
-assert.match(noclipDraft, /if falling and ragdoll\s*and privatePinnedNative\('IsPedRunningRagdollTask'\)\(ped\)\s*and not privatePinnedNative\('CanPedRagdoll'\)\(ped\)\s*then\s*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
+assert.match(noclipDraft, /if falling and ragdoll\s*and PN\.IsPedRunningRagdollTask\(ped\)\s*and not PN\.CanPedRagdoll\(ped\)\s*then\s*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
 assert.match(noclipDraft, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V7\)'\)/);
 // V6 and V10 must not come back, in either spelling.
 assert.doesNotMatch(client, /noclip \(V10/);
@@ -5140,7 +5140,7 @@ assert.doesNotMatch(client, /NOCLIP_RAGDOLL_MOTION_SAMPLES|ragdollMotionRun/);
 assert.doesNotMatch(noclipDraft, /noclip \(V6\)/);
 assert.doesNotMatch(noclipDraft, /GetIsTaskActive'\)\(ped, 423\)/);
 assert.match(noclipDraft, /lastCoords = nil/);
-assert.match(noclipDraft, /privatePinnedNative\('GetEntityCollisionDisabled'\)\(ped\)/);
+assert.match(noclipDraft, /PN\.GetEntityCollisionDisabled\(ped\)/);
 // V15's threshold is a speed, not a per-sample distance. It was written as a bare `movement >= 1.0`
 // while the worker happened to poll at ~1000ms, which silently tied the intended 1.0m/s to one
 // specific interval - the jitter alone already made it mean 0.87-1.18m/s, and doubling the poll
@@ -5155,7 +5155,7 @@ assert.doesNotMatch(
   "V15 must not compare a raw per-sample distance against a speed threshold",
 );
 assert.match(noclipDraft, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
-assert.match(noclipDraft, /privatePinnedNative\('IsPedClimbing'\)\(ped\)[\s\S]*privatePinnedNative\('IsPlayerClimbing'\)\(playerId\)/);
+assert.match(noclipDraft, /PN\.IsPedClimbing\(ped\)[\s\S]*PN\.IsPlayerClimbing\(playerId\)/);
 assert.doesNotMatch(noclipDraft, /Wait\(30000\)/);
 // Exactly one reset call, and it is the V13/V14 flag reset (see the shared counter pin above).
 assert.equal(noclipDraft.match(/SetEntityCoords/g)?.length ?? 0, 1);
@@ -18132,6 +18132,12 @@ assert.match(antiSoloSessionMigration, /"updatedAt" = CURRENT_TIMESTAMP/);
 assert.match(disableNoClipMigration, /jsonb_set\([\s\S]*'\{NoClip\}'[\s\S]*'false'::jsonb/);
 assert.match(disableNoClipMigration, /"policyRevision" = "policyRevision" \+ 1/);
 assert.match(disableNoClipMigration, /"updatedAt" = CURRENT_TIMESTAMP/);
+// Catalog keys the current resource has no lane for: they stay so fleet resources that still ship the lane
+// keep receiving them (Rule No. 4), and the resource must not quietly grow a reference back.
+const catalogKeysWithoutResourceLane = new Set(["AntiNativeSpoof"]);
+// A second script runtime in the Wails manifest (V8) is ticked every frame even when idle: about 32 us a
+// frame, 4.5 ms/s at 140 FPS, on every client of every license.
+assert.match(manifest, /client_scripts \{\s*'stuff\/client\/client\.lua',?\s*\}/, "Wails must ship client.lua as its only client script");
 for (const item of legacyDetectionItems) {
   const escaped = item.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   assert.match(
@@ -18141,7 +18147,11 @@ for (const item of legacyDetectionItems) {
   );
   const hasRuntimeReference = client.includes(`'${item}'`) || client.includes(`"${item}"`)
     || server.includes(`'${item}'`) || server.includes(`"${item}"`);
-  assert.equal(hasRuntimeReference, true, `missing client/server implementation reference for detection catalog item: ${item}`);
+  if (catalogKeysWithoutResourceLane.has(item)) {
+    assert.equal(hasRuntimeReference, false, `the resource references ${item} again, which has no lane here since 2026-10-22`);
+  } else {
+    assert.equal(hasRuntimeReference, true, `missing client/server implementation reference for detection catalog item: ${item}`);
+  }
   assert.ok(configurationPage.includes(`"${item}"`), `missing editable Panel control for detection: ${item}`);
 }
 for (const category of ["Main", "Weapons", "Entities", "Explosions", "Premium", "Beta", "Settings"]) {

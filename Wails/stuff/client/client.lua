@@ -1266,6 +1266,7 @@ Trusted.profilerScopeBegin = function(name)
     Trusted.PROFILER_SCOPES_ANY = true
     local co = Trusted.coroutine.running and Trusted.coroutine.running() or nil
     if co then Trusted.profilerScopeDepth[co] = (Trusted.profilerScopeDepth[co] or 0) + 1 end
+    return true
 end
 Trusted.profilerScopeEnd = function()
     local co = Trusted.coroutine.running and Trusted.coroutine.running() or nil
@@ -1514,6 +1515,8 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
         Trusted.Citizen.Wait(duration)
         if not resumeOnly then
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin(gameplayCycleLabel(workerName, 'wails-fence:')) end
+        else
+            if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin(gameplayCycleLabel(workerName, 'wails-resume:')) end
         end
         local cycleClock = nil
         if Trusted.profilingActive == true then
@@ -1567,6 +1570,8 @@ local waitForGameplayDetection, commitGameplayDetection = (function() LPH_ATTRIB
         if not resumeOnly then
             if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin(gameplayCycleLabel(workerName, 'wails-body:')) end
+        else
+            if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
         end
         return true
     end
@@ -7334,6 +7339,11 @@ Trusted.pickupSliceCount = function(total, elapsedMs, periodMs)
     if elapsedMs >= periodMs then return total end
     return Trusted.math.floor(total * elapsedMs / periodMs)
 end
+Trusted.WEAPON_COMPONENT_SLICES = 5
+Trusted.weaponComponentSliceEnd = function(cursor, total) LPH_ATTRIBUTES(VM(NONE))
+    local last = cursor + Trusted.math.floor((total + Trusted.WEAPON_COMPONENT_SLICES - 1) / Trusted.WEAPON_COMPONENT_SLICES) - 1
+    return last < total and last or total
+end
 Trusted.ExportRegistrations = {}
 Trusted.registerInstalledActionExport = function(name, fn)
     local registered = internalAddEventHandler('__cfx_export_Wails_' .. name, function(setCallback)
@@ -12185,6 +12195,7 @@ end)
         state.weaponAmmo = {}
         state.weaponDamage = {}
         state.weaponDamageNextCheckAt = 0
+        state.weaponComponentCursor = nil
         state.weaponAmmoNextCheckAt = 0
         state.weaponInventoryNextCheckAt = 0
         state.pickupNextCheckAt = 0
@@ -14032,6 +14043,16 @@ end)
             job.next = last + 1
             return job.next > #catalog
         end
+        local legacySectionOpen = false
+        local function legacySection(name)
+            if legacySectionOpen then
+                if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
+                legacySectionOpen = false
+            end
+            if name ~= nil then
+                if Trusted.PROFILER_SCOPES then legacySectionOpen = Trusted.profilerScopeBegin(name) == true end
+            end
+        end
         while true do
             waitForGameplayDetection('legacyMain', Trusted.math.random(950, 1050))
             local weaponPrefetch = nil
@@ -14076,6 +14097,7 @@ end)
             local nextVehicleModificationContext
             local nextSoloSessionContext
             local cycleOk, cycleError = Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:setup') end
                     local state = suite.states
                     syncLegacyPolicyRevision()
                     local ped = native('PlayerPedId', 0)
@@ -14223,6 +14245,7 @@ end)
                     if inVehicle and vehicleSpeedFinite then
                         movementSpeed = Trusted.math.max(movementSpeed, Trusted.math.abs(vehicleSpeed))
                     end
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:movement') end
                     if coordinatesFinite and not dead then
                         local currentCoords = { x = coords.x, y = coords.y, z = coords.z }
                         if movementAuthorized then
@@ -14280,6 +14303,7 @@ end)
                     state.teleportInVehicle = inVehicle == true
 
                     local speedNow = native('GetGameTimer', 0)
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:speedHack') end
                     if enabled('SpeedHack') and (state.speedNextCheckAt == 0
                         or (speedNow - state.speedNextCheckAt) % 4294967296 < 2147483648)
                     then
@@ -14332,6 +14356,7 @@ end)
                     end
 
                     local freecamNow = native('GetGameTimer', 0)
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:freeCam') end
                     if enabled('AntiFreeCam') and (state.freecamNextCheckAt == 0
                         or (freecamNow - state.freecamNextCheckAt) % 4294967296 < 2147483648)
                     then
@@ -14467,6 +14492,7 @@ end)
                     end
 
                     local detectionNow = native('GetGameTimer', 0)
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:invisible') end
                     if enabled('Invisible') and (state.invisibleNextCheckAt == 0
                         or (detectionNow - state.invisibleNextCheckAt) % 4294967296 < 2147483648)
                     then
@@ -14490,6 +14516,7 @@ end)
                         resetStrike('invisible')
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:invincible') end
                     if enabled('AntiInvincible') and (state.protectionNextCheckAt == 0
                         or (detectionNow - state.protectionNextCheckAt) % 4294967296 < 2147483648)
                     then
@@ -14534,6 +14561,7 @@ end)
                         resetStrike('invincible-damageable')
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:health') end
                     if enabled('AntiOverrideHealthStats') and not hasGrant('protection') and not dead then
                         local health = native('GetEntityHealth', 0, ped)
                         local maxHealth = native('GetEntityMaxHealth', 0, ped)
@@ -14608,6 +14636,7 @@ end)
                         state.lastAmmoTotal = nil
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:animation') end
                     if enabled('ForcedAnimationBlock') and not dead then
                         local blacklist = trustedSessionState.legacyDetectionPolicy.BlackListedAnimations
                         if Trusted.type(blacklist) == 'table' then
@@ -14636,6 +14665,7 @@ end)
                     end
 
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:combatProofs') end
                     if enabled('AntiNoCombatDamages') and (state.combatProofNextCheckAt == 0
                         or (detectionNow - state.combatProofNextCheckAt) % 4294967296 < 2147483648)
                     then
@@ -14683,6 +14713,7 @@ end)
                         resetStrike('no-ragdoll')
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:spectateJumpStamina') end
                     if enabled('AntiSpectate') and not hasGrant('camera') then
                         state.spectate = native('NetworkIsInSpectatorMode', false)
                             and (state.spectate + 1) or 0
@@ -14708,6 +14739,7 @@ end)
                     end
                     if state.stamina >= 8 then report('AntiInfiniteStamina', 'Sprint stamina remained full for eight seconds') end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:pedChecks') end
                     if enabled('AntiNightVisions') and (state.nightVisionNextCheckAt == 0
                         or (detectionNow - state.nightVisionNextCheckAt) % 4294967296 < 2147483648)
                     then
@@ -14788,6 +14820,7 @@ end)
                         report('AntiInputBox', 'Onscreen keyboard opened without a UI authorization')
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:pickups') end
                     if enabled('AntiPickupSpawn') then
                         if Trusted.type(state.pickupHashes) ~= 'table' then
                             state.pickupHashes = {}
@@ -14837,6 +14870,7 @@ end)
                         end
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:weaponScan') end
                     if (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist'))
                         and (state.weaponInventoryNextCheckAt == 0
                             or (detectionNow - state.weaponInventoryNextCheckAt) % 4294967296 < 2147483648)
@@ -15056,6 +15090,7 @@ end)
                     end
 
                     local selectedWeapon = native('GetSelectedPedWeapon', 0, ped)
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:weaponHeld') end
                     local holding, weapon = false, selectedWeapon
                     local weaponCallOk, weaponHolding, currentWeapon =
                         Trusted.pcall(privatePinnedNative('GetCurrentPedWeapon'), ped, true)
@@ -15181,11 +15216,17 @@ end)
 
                     end
 
-                    if (enabled('AntiWeaponDamagesModifier') or enabled('AntiWeaponComponentModifier'))
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:weaponDamage') end
+                    local weaponDamageDue = (enabled('AntiWeaponDamagesModifier') or enabled('AntiWeaponComponentModifier'))
                         and (state.weaponDamageNextCheckAt == 0
                             or (detectionNow - state.weaponDamageNextCheckAt) % 4294967296 < 2147483648)
-                    then
+                    if weaponDamageDue then
                         state.weaponDamageNextCheckAt = (detectionNow + (state.weaponDamageNextCheckAt == 0 and 11000 or 10000)) % 4294967296
+                        if state.weaponComponentCursor == nil and enabled('AntiWeaponComponentModifier') then
+                            state.weaponComponentCursor = 1
+                        end
+                    end
+                    if state.weaponComponentCursor ~= nil then
                         if enabled('AntiWeaponComponentModifier') then
                             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:weaponComponents') end
                             if Trusted.type(state.weaponComponentHashes) ~= 'table' then
@@ -15198,7 +15239,11 @@ end)
                             end
                             local componentHudStatsFn = privatePinnedNative('GetWeaponComponentHudStats')
                             local componentDamageEnabled = enabled('AntiWeaponDamagesModifier')
-                            for componentIndex = 1, #suite.weaponComponentNames do
+                            local componentTotal = #suite.weaponComponentNames
+                            local componentFirst = state.weaponComponentCursor
+                            local componentLast = Trusted.weaponComponentSliceEnd(componentFirst, componentTotal)
+                            state.weaponComponentCursor = componentLast < componentTotal and componentLast + 1 or nil
+                            for componentIndex = componentFirst, componentLast do
                                 local componentName = suite.weaponComponentNames[componentIndex]
                                 local componentHash = state.weaponComponentHashes[componentIndex]
                                 local statsOk, componentExists = Trusted.pcall(
@@ -15220,6 +15265,7 @@ end)
                                             componentName,
                                             damageModifier
                                         ))
+                                        state.weaponComponentCursor = nil
                                         break
                                     elseif accuracyModifier > 1.2 or rangeDamageModifier > 1.0
                                         or rangeModifier > 1.0
@@ -15231,13 +15277,17 @@ end)
                                             rangeDamageModifier,
                                             rangeModifier
                                         ))
+                                        state.weaponComponentCursor = nil
                                         break
                                     end
                                 end
                             end
                             if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
+                        else
+                            state.weaponComponentCursor = nil
                         end
-
+                    end
+                    if weaponDamageDue then
                         if enabled('AntiWeaponDamagesModifier') and holding
                             and weapon ~= 0 and weapon ~= -1569615261
                         then
@@ -15294,6 +15344,7 @@ end)
                         state.weaponDamageNextCheckAt = 0
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:hitbox') end
                     if enabled('AntiHitboxModifier') and native('HasModelLoaded', false, 1885233650) then
                         local dimensionsOk, minimum, maximum =
                             Trusted.pcall(privatePinnedNative('GetModelDimensions'), 1885233650)
@@ -15342,6 +15393,7 @@ end)
                         native('RequestModel', nil, 1885233650)
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:executorApi') end
                     if enabled('AntiExecutorApi') then
                         local now = native('GetGameTimer', nil)
                         if Trusted.type(now) == 'number' and now == now and Trusted.math.abs(now) < Trusted.math.huge
@@ -15361,6 +15413,7 @@ end)
                         end
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:nativeHookSpoof') end
                     if enabled('AntiNativeHookSpoof') and not dead then
                         local speed = native('GetEntitySpeed', nil, ped)
                         local velocity = native('GetEntityVelocity', nil, ped)
@@ -15391,6 +15444,7 @@ end)
                         resetStrike('unarmed-hook')
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:eventBlock') end
                     if enabled('AntiEventBlock') then
                         local now = native('GetGameTimer', nil)
                         if Trusted.type(now) == 'number' and now == now and Trusted.math.abs(now) < Trusted.math.huge then
@@ -15425,6 +15479,7 @@ end)
                         resetStrike('event-canary')
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:soloSession') end
                     if enabled('AntiSoloSession') then
                         local sample = soloSessionContext
                         local now = native('GetGameTimer', nil)
@@ -15446,6 +15501,7 @@ end)
                         end
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:vehicleMods') end
                     do
                         local vehicleDetectionEnabled = enabled('AntiVehicleModifications')
                         local native, report = native, report
@@ -15614,6 +15670,7 @@ end)
                         end
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:inVehicle') end
                     if inVehicle then
                         local vehicle = native('GetVehiclePedIsIn', 0, ped, false)
                         local vehicleCoords = vehicle ~= 0 and native('GetEntityCoords', nil, vehicle) or nil
@@ -15818,6 +15875,7 @@ end)
                         state.vehicleHeightFreezeZ = nil
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:vehiclePool') end
                     state.collapseOn = enabled('AntiVehicleExplode')
                     local magnetoOn, attachOn = enabled('Magneto'), enabled('AntiAttachVehicles')
                     local isolatedOn, monitorOn = enabled('AntiSpawnIsolatedVehicles'), enabled('AntiMonitorInjection')
@@ -16046,6 +16104,7 @@ end)
                         resetStrike('isolated-vehicle')
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:isolatedVehicle') end
                     if enabled('AntiSpawnIsolatedVehicles') and inVehicle then
                         local currentVehicle = native('GetVehiclePedIsIn', 0, ped, false)
                         local populationType = currentVehicle ~= 0
@@ -16083,6 +16142,7 @@ end)
                         end
                     end
 
+                    if Trusted.PROFILER_SCOPES then legacySection('legacy:voice') end
                     if enabled('AntiVoiceExploits') then
                         local networkRange = native('NetworkGetTalkerProximity', 0)
                         local mumbleRange = native('MumbleGetTalkerProximity', 0)
@@ -16109,6 +16169,7 @@ end)
             else
                 weaponOwnershipContext = nextWeaponOwnershipContext
             end
+            if Trusted.PROFILER_SCOPES_ANY and legacySectionOpen then legacySection(nil) end
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:tail') end
             vehicleModificationContext = cycleOk and nextVehicleModificationContext or nil
             soloSessionContext = cycleOk and nextSoloSessionContext or nil
@@ -16134,6 +16195,8 @@ end)
             while true do
                 aimBotActive = isDetectionEnabled('AimBot')
                 if aimBotActive then
+                    local sampleScope = false
+                    if Trusted.PROFILER_SCOPES then sampleScope = Trusted.profilerScopeBegin('sample:aimBot') == true end
                     cycleOk, cycleError = Trusted.pcall(function()
                         local ped = native('PlayerPedId', 0)
                         local playerId = native('PlayerId', -1)
@@ -16244,6 +16307,7 @@ end)
                         state.aimReferenceCamRot = rotation
                         state.aimReferenceHeading = heading
                     end)
+                    if sampleScope and Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                 else
                     suite.states.aimSnap = 0
                     suite.states.lastCamRot = nil
@@ -16269,13 +16333,25 @@ end)
 
     do
         local FC = {
-            pollMinMs = 200, pollMaxMs = 300, maxGapMs = 450, samples = 3, windowMs = 1500,
+            pollMinMs = 400, pollMaxMs = 600, maxGapMs = 900, samples = 3, windowMs = 3000,
             disabledWaitMs = 2000, resourceGraceMs = 2000, scriptCamSettleMs = 2000,
-            inputMin = 0.5, camStepMin = 0.75, pedStepMax = 0.3, alignMin = 0.8, lookInputMax = 0.05,
+            inputMin = 0.5, camStepMin = 1.5, pedStepMax = 0.6, alignMin = 0.8, lookInputMax = 0.05,
             footMinDist = 2.0, vehicleMinDist = 15.0, footScriptCamDist = 25.0, vehicleScriptCamDist = 50.0,
             instrumentationCacheMs = 10000,
             prev = nil, lastScriptCamAt = nil, instrumentationCheckedAt = nil, uninstrumented = true,
         }
+
+        local NR, guarded = {}, Trusted.pcall
+        function FC.resolveNatives()
+            local names = {
+                'GetGameTimer', 'PlayerPedId', 'GetFinalRenderedCamCoord', 'GetFinalRenderedCamRot', 'GetEntityCoords',
+                'GetRenderingCam', 'IsPedInAnyVehicle', 'GetDisabledControlNormal', 'GetFollowPedCamViewMode',
+                'IsFirstPersonAimCamActive', 'GetPedBoneCoords', 'IsEntityOnScreen',
+            }
+            for index = 1, #names do
+                NR[names[index]] = privatePinnedNative(names[index])
+            end
+        end
 
         function FC.elapsed(now, since)
             return since ~= nil and (now - since) % 4294967296 or 4294967296
@@ -16327,34 +16403,55 @@ end)
         end
 
         function FC.sample()
-            local now = native('GetGameTimer', 0)
-            local ped = native('PlayerPedId', 0)
-            local cam = native('GetFinalRenderedCamCoord', nil)
-            local rot = native('GetFinalRenderedCamRot', nil, 2)
-            local pos = ped ~= 0 and native('GetEntityCoords', nil, ped) or nil
-            local renderingCam = native('GetRenderingCam', -1)
+            local ok, now = guarded(NR.GetGameTimer)
+            if not ok then now = 0 end
+            local ped
+            ok, ped = guarded(NR.PlayerPedId)
+            if not ok then ped = 0 end
+            local cam
+            ok, cam = guarded(NR.GetFinalRenderedCamCoord)
+            if not ok then cam = nil end
+            local rot
+            ok, rot = guarded(NR.GetFinalRenderedCamRot, 2)
+            if not ok then rot = nil end
+            local pos = nil
+            if ped ~= 0 then
+                ok, pos = guarded(NR.GetEntityCoords, ped)
+                if not ok or not pos then pos = nil end
+            end
+            local renderingCam
+            ok, renderingCam = guarded(NR.GetRenderingCam)
+            if not ok then renderingCam = -1 end
             local scriptCam = renderingCam ~= -1
             local prev = FC.prev
             FC.prev = nil
             if not cam or not rot or not pos then return FC.clear() end
             FC.prev = { at = now, ped = ped, cam = cam, pos = pos }
-            local contiguous = prev ~= nil and prev.ped == ped and FC.elapsed(now, prev.at) <= FC.maxGapMs
+            local contiguous = prev ~= nil and prev.ped == ped and (now - prev.at) % 4294967296 <= FC.maxGapMs
             if not contiguous then FC.clear() end
-            local settling = not scriptCam and FC.elapsed(now, FC.lastScriptCamAt) < FC.scriptCamSettleMs
+            local lastScriptCamAt = FC.lastScriptCamAt
+            local settling = not scriptCam
+                and (lastScriptCamAt ~= nil and (now - lastScriptCamAt) % 4294967296 or 4294967296) < FC.scriptCamSettleMs
             if scriptCam then FC.lastScriptCamAt = now end
             if scriptCam and FC.skipped(now, ped, scriptCam, renderingCam, settling) then
                 return FC.clear()
             end
 
-            local inVehicle = native('IsPedInAnyVehicle', true, ped, false) == true
+            local inVehicleRead
+            ok, inVehicleRead = guarded(NR.IsPedInAnyVehicle, ped, false)
+            if not ok then inVehicleRead = true end
+            local inVehicle = inVehicleRead == true
             local attributionComplete = scriptCam and not FC.uninstrumentedClientCode(now)
             local yaw = rot.z * Trusted.math.pi / 180.0
             local pitch = rot.x * Trusted.math.pi / 180.0
 
             local inputHit, inputDetail = false, nil
             if contiguous then
-                local ud = native('GetDisabledControlNormal', 0.0, 0, 31)
-                local lr = native('GetDisabledControlNormal', 0.0, 0, 30)
+                local ud, lr
+                ok, ud = guarded(NR.GetDisabledControlNormal, 0, 31)
+                if not ok then ud = 0.0 end
+                ok, lr = guarded(NR.GetDisabledControlNormal, 0, 30)
+                if not ok then lr = 0.0 end
                 local ex, ey, expected, dx, dy, camStep, pedStep
                 if Trusted.math.max(Trusted.math.abs(ud), Trusted.math.abs(lr)) >= FC.inputMin then
                     ex = -Trusted.math.sin(yaw) * -ud + Trusted.math.cos(yaw) * lr
@@ -16392,10 +16489,23 @@ end)
                     then
                         target, entity, minDist = native('GetEntityCoords', nil, vehicle), vehicle, FC.vehicleMinDist
                     end
-                elseif scriptCam or native('GetFollowPedCamViewMode', 4) ~= 4
-                    and not native('IsFirstPersonAimCamActive', true)
-                then
-                    target = native('GetPedBoneCoords', nil, ped, 31086, 0.0, 0.0, 0.0)
+                else
+                    local watch = scriptCam
+                    if not watch then
+                        local viewMode
+                        ok, viewMode = guarded(NR.GetFollowPedCamViewMode)
+                        if not ok then viewMode = 4 end
+                        if viewMode ~= 4 then
+                            local aiming
+                            ok, aiming = guarded(NR.IsFirstPersonAimCamActive)
+                            if not ok then aiming = true end
+                            watch = not aiming
+                        end
+                    end
+                    if watch then
+                        ok, target = guarded(NR.GetPedBoneCoords, ped, 31086, 0.0, 0.0, 0.0)
+                        if not ok then target = nil end
+                    end
                 end
                 if target then
                     local tx, ty, tz = target.x - cam.x, target.y - cam.y, target.z - cam.z
@@ -16405,7 +16515,13 @@ end)
                         local fy = Trusted.math.cos(yaw) * Trusted.math.cos(pitch)
                         local fz = Trusted.math.sin(pitch)
                         local facing = (fx * tx + fy * ty + fz * tz) / distance
-                        lookHit = facing < 0.0 and native('IsEntityOnScreen', true, entity) ~= true
+                        lookHit = false
+                        if facing < 0.0 then
+                            local onScreen
+                            ok, onScreen = guarded(NR.IsEntityOnScreen, entity)
+                            if not ok then onScreen = true end
+                            lookHit = onScreen ~= true
+                        end
                         lookDetail = Trusted.string.format('%.1fm, facing %.2f, %s', distance, facing,
                             scriptCam and 'script camera' or 'gameplay camera')
                     end
@@ -16431,6 +16547,7 @@ end)
         end
 
         threadRuntime.create(function()
+            FC.resolveNatives()
             while true do
                 local active = isDetectionEnabled('AntiFreeCam')
                 waitForGameplayDetection(
@@ -16439,15 +16556,22 @@ end)
                 )
                 local cycleOk, cycleError = true, nil
                 if active then
-                    local batchStartedAt = native('GetGameTimer', 0)
+                    local timerOk, batchStartedAt = guarded(NR.GetGameTimer)
+                    if not timerOk then batchStartedAt = 0 end
                     while true do
+                        local sampleScope = false
+                        if Trusted.PROFILER_SCOPES then sampleScope = Trusted.profilerScopeBegin('sample:freeCam') == true end
                         cycleOk, cycleError = Trusted.pcall(FC.sample)
+                        if sampleScope and Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                         if not cycleOk then break end
                         if not isDetectionEnabled('AntiFreeCam') then
                             break
                         end
                         local nextWaitMs = Trusted.math.random(FC.pollMinMs, FC.pollMaxMs)
-                        if (native('GetGameTimer', 0) - batchStartedAt) % 4294967296 + nextWaitMs
+                        local nowMs
+                        timerOk, nowMs = guarded(NR.GetGameTimer)
+                        if not timerOk then nowMs = 0 end
+                        if (nowMs - batchStartedAt) % 4294967296 + nextWaitMs
                             > Trusted.GAMEPLAY_SAMPLE_BATCH_MS
                         then
                             break
@@ -16464,7 +16588,7 @@ end)
 
     do
         local IC = {
-            pollMs = 100, openPollMs = 40, disabledWaitMs = 2000, maxGapMs = 400,
+            pollMs = 250, openPollMs = 40, disabledWaitMs = 2000, maxGapMs = 400, probeCloseMarginMs = 100,
             focusMs = 1500, restMinMs = 6000, restMaxMs = 10000,
             clickSettleMs = 120, fireGraceMs = 3000, v1Hits = 2, v1WindowMs = 60000,
             lookMin = 0.02, rotMin = 0.05, lookPollMs = 200, moveSilenceMs = 1000, v3Hits = 8, v3WindowMs = 30000,
@@ -16475,6 +16599,19 @@ end)
             moveSeq = 0, lastMoveAt = nil, pendingClickAt = nil, lastFireAt = nil,
             v3Calibrated = false, v4Answers = 0, probe = nil,
         }
+
+        local NR, guarded = {}, Trusted.pcall
+        function IC.resolveNatives()
+            local names = {
+                'GetGameTimer', 'PlayerPedId', 'GetNuiCursorPosition', 'GetGameplayCamCoord', 'GetFinalRenderedCamRot',
+                'IsControlPressed', 'IsDisabledControlPressed', 'IsPedDeadOrDying', 'IsEntityDead',
+                'NetworkIsInSpectatorMode', 'IsPlayerSwitchInProgress', 'IsCutscenePlaying', 'IsPauseMenuActive',
+                'IsScreenFadedOut', 'IsScreenFadingOut', 'IsScreenFadingIn', 'GetRenderingCam',
+            }
+            for index = 1, #names do
+                NR[names[index]] = privatePinnedNative(names[index])
+            end
+        end
 
         function IC.elapsed(now, since)
             return since ~= nil and (now - since) % 4294967296 or 4294967296
@@ -16487,14 +16624,6 @@ end)
         function IC.angle(a, b)
             local delta = Trusted.math.abs(a - b) % 360.0
             return delta > 180.0 and 360.0 - delta or delta
-        end
-
-        function IC.cursor()
-            local fn = privatePinnedNative('GetNuiCursorPosition')
-            if Trusted.type(fn) ~= 'function' then return nil end
-            local ok, x, y = Trusted.pcall(fn)
-            if not ok or Trusted.type(x) ~= 'number' or Trusted.type(y) ~= 'number' then return nil end
-            return x, y
         end
 
         function IC.now()
@@ -16544,14 +16673,32 @@ end)
 
         function IC.blocked(now, ped)
             local admittedAt = trustedSessionState.sessionAdmittedAt
-            return IC.tabbedOut
+            if IC.tabbedOut
                 or Trusted.type(webrtcBrowserCapability) ~= 'string'
                 or admittedAt == 0 or IC.elapsed(now, admittedAt) < IC.admitGraceMs
-                or native('IsPedDeadOrDying', true, ped, true) or native('IsEntityDead', true, ped)
-                or native('NetworkIsInSpectatorMode', true) or native('IsPlayerSwitchInProgress', true)
-                or native('IsCutscenePlaying', true) or native('IsPauseMenuActive', true)
-                or native('IsScreenFadedOut', true) or native('IsScreenFadingOut', true)
-                or native('IsScreenFadingIn', true) or native('GetRenderingCam', -1) ~= -1
+            then
+                return true
+            end
+            local ok, value = guarded(NR.IsPedDeadOrDying, ped, true)
+            if not ok or value then return true end
+            ok, value = guarded(NR.IsEntityDead, ped)
+            if not ok or value then return true end
+            ok, value = guarded(NR.NetworkIsInSpectatorMode)
+            if not ok or value then return true end
+            ok, value = guarded(NR.IsPlayerSwitchInProgress)
+            if not ok or value then return true end
+            ok, value = guarded(NR.IsCutscenePlaying)
+            if not ok or value then return true end
+            ok, value = guarded(NR.IsPauseMenuActive)
+            if not ok or value then return true end
+            ok, value = guarded(NR.IsScreenFadedOut)
+            if not ok or value then return true end
+            ok, value = guarded(NR.IsScreenFadingOut)
+            if not ok or value then return true end
+            ok, value = guarded(NR.IsScreenFadingIn)
+            if not ok or value then return true end
+            ok, value = guarded(NR.GetRenderingCam)
+            return ok and value ~= -1
         end
 
         function IC.trackTabOut(prev, contiguous, cx, cy, cam)
@@ -16640,30 +16787,41 @@ end)
         end
 
         function IC.sample()
-            local now = native('GetGameTimer', 0)
-            local ped = native('PlayerPedId', 0)
-            local cx, cy = IC.cursor()
-            local cam = native('GetGameplayCamCoord', nil)
-            local rot = native('GetFinalRenderedCamRot', nil, 2)
+            local ok, now = guarded(NR.GetGameTimer)
+            if not ok then now = 0 end
+            local ped
+            ok, ped = guarded(NR.PlayerPedId)
+            if not ok then ped = 0 end
+            local cx, cy
+            local cursorOk, cursorX, cursorY = guarded(NR.GetNuiCursorPosition)
+            if cursorOk and Trusted.type(cursorX) == 'number' and Trusted.type(cursorY) == 'number' then
+                cx, cy = cursorX, cursorY
+            end
+            local cam
+            ok, cam = guarded(NR.GetGameplayCamCoord)
+            if not ok then cam = nil end
             local prev = IC.prev
             IC.prev = nil
-            if cx == nil or not cam or not rot or ped == 0 then
+            if cx == nil or not cam or ped == 0 then
                 IC.close(now)
                 return IC.clear()
             end
-            IC.prev = { at = now, ped = ped, cx = cx, cy = cy, cam = cam, rot = rot, moveSeq = IC.moveSeq }
-            local contiguous = prev ~= nil and prev.ped == ped and IC.elapsed(now, prev.at) <= IC.maxGapMs
+            IC.prev = { at = now, ped = ped, cx = cx, cy = cy, cam = cam }
+            local contiguous = prev ~= nil and prev.ped == ped and (now - prev.at) % 4294967296 <= IC.maxGapMs
             if not contiguous then IC.clear() end
             IC.trackTabOut(prev, contiguous, cx, cy, cam)
-            if native('IsControlPressed', false, 0, 24) or native('IsDisabledControlPressed', false, 0, 24) then
-                IC.lastFireAt = now
-            end
+            local pressed
+            ok, pressed = guarded(NR.IsControlPressed, 0, 24)
+            if not (ok and pressed) then ok, pressed = guarded(NR.IsDisabledControlPressed, 0, 24) end
+            if ok and pressed then IC.lastFireAt = now end
 
             if IC.nextOpenAt == nil then
                 IC.nextOpenAt = now + Trusted.math.random(IC.restMinMs, IC.restMaxMs)
                 IC.nextProbeAt = now + Trusted.math.random(IC.probeMinMs, IC.probeMaxMs)
             end
-            local probeDue, openDue = IC.reached(now, IC.nextProbeAt), IC.reached(now, IC.nextOpenAt)
+            local nextProbeAt, nextOpenAt = IC.nextProbeAt, IC.nextOpenAt
+            local probeDue = nextProbeAt == nil or (now - nextProbeAt) % 4294967296 < 2147483648
+            local openDue = nextOpenAt == nil or (now - nextOpenAt) % 4294967296 < 2147483648
             if not IC.owned and not IC.hot and not probeDue and not openDue then return end
             local v1 = enabled('AntiInternalCheatV1')
             local v3 = enabled('AntiInternalCheatV3')
@@ -16674,6 +16832,13 @@ end)
             then
                 return
             end
+            local rot
+            ok, rot = guarded(NR.GetFinalRenderedCamRot, 2)
+            if not ok or not rot then
+                IC.prev = nil
+                IC.close(now)
+                return IC.clear()
+            end
             local blocked = IC.blocked(now, ped)
             if IC.owned then
                 local age = IC.elapsed(now, IC.openedAt)
@@ -16681,7 +16846,7 @@ end)
                 if blocked or not contiguous then
                     IC.close(now)
                     IC.clear()
-                elseif age >= (probing and IC.probeSetAfterMs + IC.probeJudgeAfterMs + IC.pollMs or IC.focusMs)
+                elseif age >= (probing and IC.probeSetAfterMs + IC.probeJudgeAfterMs + IC.probeCloseMarginMs or IC.focusMs)
                     or probing and not v4 or not probing and not (v1 or v3)
                 then
                     IC.close(now)
@@ -16732,6 +16897,7 @@ end)
         end)
 
         threadRuntime.create(function()
+            IC.resolveNatives()
             while true do
                 local active = isDetectionEnabled('AntiInternalCheatV1')
                     or isDetectionEnabled('AntiInternalCheatV3')
@@ -16742,9 +16908,13 @@ end)
                 )
                 local cycleOk, cycleError = true, nil
                 if active then
-                    local batchStartedAt = native('GetGameTimer', 0)
+                    local timerOk, batchStartedAt = guarded(NR.GetGameTimer)
+                    if not timerOk then batchStartedAt = 0 end
                     while true do
+                        local sampleScope = false
+                        if Trusted.PROFILER_SCOPES then sampleScope = Trusted.profilerScopeBegin('sample:internalCheat') == true end
                         cycleOk, cycleError = Trusted.pcall(IC.sample)
+                        if sampleScope and Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                         if not cycleOk then break end
                         if not (isDetectionEnabled('AntiInternalCheatV1')
                             or isDetectionEnabled('AntiInternalCheatV3')
@@ -16753,7 +16923,10 @@ end)
                             break
                         end
                         local nextWaitMs = IC.owned and IC.openPollMs or IC.pollMs
-                        if (native('GetGameTimer', 0) - batchStartedAt) % 4294967296 + nextWaitMs
+                        local nowMs
+                        timerOk, nowMs = guarded(NR.GetGameTimer)
+                        if not timerOk then nowMs = 0 end
+                        if (nowMs - batchStartedAt) % 4294967296 + nextWaitMs
                             > Trusted.GAMEPLAY_SAMPLE_BATCH_MS
                         then
                             break
@@ -16870,6 +17043,62 @@ threadRuntime.create(function()
         externalRagdoll = false,
     }
 
+    local PN = {}
+    do
+        local names = {
+            'CanPedRagdoll',
+            'DoesEntityExist',
+            'GetEntityCollisionDisabled',
+            'GetEntityCoords',
+            'GetEntityHeading',
+            'GetEntityHeightAboveGround',
+            'GetEntityMatrix',
+            'GetEntitySpeed',
+            'GetEntityVelocity',
+            'GetFinalRenderedCamCoord',
+            'GetFinalRenderedCamRot',
+            'GetFollowPedCamViewMode',
+            'GetGamePool',
+            'GetGameTimer',
+            'GetPedParachuteState',
+            'HasCollisionLoadedAroundEntity',
+            'IsAimCamActive',
+            'IsCutscenePlaying',
+            'IsEntityAttached',
+            'IsEntityInAir',
+            'IsEntityInWater',
+            'IsEntityPositionFrozen',
+            'IsFirstPersonAimCamActive',
+            'IsPedClimbing',
+            'IsPedDeadOrDying',
+            'IsPedFalling',
+            'IsPedGettingUp',
+            'IsPedInAnyVehicle',
+            'IsPedInParachuteFreeFall',
+            'IsPedJumping',
+            'IsPedOnFoot',
+            'IsPedRagdoll',
+            'IsPedReloading',
+            'IsPedRunning',
+            'IsPedRunningRagdollTask',
+            'IsPedShooting',
+            'IsPedSprinting',
+            'IsPedSwimming',
+            'IsPedVaulting',
+            'IsPedWalking',
+            'IsPlayerClimbing',
+            'IsPlayerFreeAiming',
+            'IsPlayerSwitchInProgress',
+            'IsPlayerTargettingAnything',
+            'IsScreenFadedOut',
+            'PlayerId',
+            'PlayerPedId',
+        }
+        for index = 1, #names do
+            PN[names[index]] = privatePinnedNative(names[index])
+        end
+    end
+
     local SETTLE_MS = 8000
     local EXTERNAL_PED_RADIUS = 2.5
     local EXTERNAL_VEHICLE_RADIUS = 8.0
@@ -16883,15 +17112,15 @@ threadRuntime.create(function()
             if previous then nearest = Trusted.math.min(nearest, #(at - previous)) end
             return nearest
         end
-        for _, other in Trusted.ipairs(privatePinnedNative('GetGamePool')('CPed') or {}) do
-            if other ~= ped and distance(privatePinnedNative('GetEntityCoords')(other)) <= EXTERNAL_PED_RADIUS then
+        for _, other in Trusted.ipairs(PN.GetGamePool('CPed') or {}) do
+            if other ~= ped and distance(PN.GetEntityCoords(other)) <= EXTERNAL_PED_RADIUS then
                 return true
             end
         end
-        for _, vehicle in Trusted.ipairs(privatePinnedNative('GetGamePool')('CVehicle') or {}) do
-            local gap = distance(privatePinnedNative('GetEntityCoords')(vehicle))
+        for _, vehicle in Trusted.ipairs(PN.GetGamePool('CVehicle') or {}) do
+            local gap = distance(PN.GetEntityCoords(vehicle))
             if gap <= EXTERNAL_VEHICLE_RADIUS or (gap <= EXTERNAL_MOVING_VEHICLE_RADIUS
-                and privatePinnedNative('GetEntitySpeed')(vehicle) >= EXTERNAL_MOVING_VEHICLE_SPEED)
+                and PN.GetEntitySpeed(vehicle) >= EXTERNAL_MOVING_VEHICLE_SPEED)
             then
                 return true
             end
@@ -16900,7 +17129,7 @@ threadRuntime.create(function()
     end
 
     local function beginSettleWindow()
-        state.settleUntil = privatePinnedNative('GetGameTimer')() + SETTLE_MS
+        state.settleUntil = PN.GetGameTimer() + SETTLE_MS
     end
 
     local function settling(now)
@@ -16918,7 +17147,7 @@ threadRuntime.create(function()
         if preserveEvidence == true then return end
         state.safeCoords = nil
         state.universalWarns = 0
-        state.universalWindowAt = privatePinnedNative('GetGameTimer')()
+        state.universalWindowAt = PN.GetGameTimer()
         state.lastCoords = nil
         state.lastCoordsAt = nil
     end
@@ -16945,8 +17174,8 @@ threadRuntime.create(function()
     end
 
     local function sampleHeading(ped, now)
-        local rot = privatePinnedNative('GetEntityHeading')(ped) % 360.0
-        local cam = privatePinnedNative('GetFinalRenderedCamRot')(2).z % 360.0
+        local rot = PN.GetEntityHeading(ped) % 360.0
+        local cam = PN.GetFinalRenderedCamRot(2).z % 360.0
         local lastRot, lastCam, lastPed = HEADING.rot, HEADING.cam, HEADING.ped
         HEADING.ped, HEADING.rot, HEADING.cam = ped, rot, cam
         if lastRot == nil or lastPed ~= ped then
@@ -16956,18 +17185,18 @@ threadRuntime.create(function()
         if headingDelta(rot, lastRot) <= HEADING.movedDeg or headingDelta(cam, lastCam) <= HEADING.movedDeg then
             return
         end
-        if privatePinnedNative('IsPedWalking')(ped) or privatePinnedNative('IsPedRunning')(ped)
-            or privatePinnedNative('IsPedSprinting')(ped)
-            or privatePinnedNative('GetFollowPedCamViewMode')() == 4
-            or privatePinnedNative('IsPlayerFreeAiming')(privatePinnedNative('PlayerId')())
-            or privatePinnedNative('IsPlayerTargettingAnything')(privatePinnedNative('PlayerId')())
-            or privatePinnedNative('IsAimCamActive')()
-            or privatePinnedNative('IsFirstPersonAimCamActive')()
-            or privatePinnedNative('IsPedShooting')(ped)
-            or privatePinnedNative('IsPedReloading')(ped)
+        if PN.IsPedWalking(ped) or PN.IsPedRunning(ped)
+            or PN.IsPedSprinting(ped)
+            or PN.GetFollowPedCamViewMode() == 4
+            or PN.IsPlayerFreeAiming(PN.PlayerId())
+            or PN.IsPlayerTargettingAnything(PN.PlayerId())
+            or PN.IsAimCamActive()
+            or PN.IsFirstPersonAimCamActive()
+            or PN.IsPedShooting(ped)
+            or PN.IsPedReloading(ped)
             or (Trusted.type(Trusted.ownShotAt) == 'number'
                 and (now - Trusted.ownShotAt) % 4294967296 <= HEADING.combatGraceMs)
-            or (privatePinnedNative('IsPedSwimming')(ped) and privatePinnedNative('IsEntityInWater')(ped))
+            or (PN.IsPedSwimming(ped) and PN.IsEntityInWater(ped))
         then
             HEADING.hits = 0
             return
@@ -16975,7 +17204,7 @@ threadRuntime.create(function()
         local gap = headingDelta(rot, cam)
         if gap >= HEADING.toleranceDeg
             and (gap >= HEADING.wideToleranceDeg
-                or privatePinnedNative('GetEntitySpeed')(ped) >= HEADING.wideMaxSpeed)
+                or PN.GetEntitySpeed(ped) >= HEADING.wideMaxSpeed)
         then
             HEADING.hits = 0
             return
@@ -16995,7 +17224,7 @@ threadRuntime.create(function()
     end
 
     local function groundBelow(ped)
-        local coords = privatePinnedNative('GetEntityCoords')(ped)
+        local coords = PN.GetEntityCoords(ped)
         local startRay = privatePinnedNative('StartShapeTestRay')
         local readRay = privatePinnedNative('GetShapeTestResult')
         local pending = false
@@ -17020,12 +17249,12 @@ threadRuntime.create(function()
         if GROUND.ped ~= ped then
             GROUND.ped, GROUND.hits = ped, 0
         end
-        if privatePinnedNative('IsPedFalling')(ped) or privatePinnedNative('IsPedSwimming')(ped)
-            or privatePinnedNative('IsPedClimbing')(ped) or privatePinnedNative('IsEntityAttached')(ped)
-            or privatePinnedNative('IsEntityPositionFrozen')(ped) or privatePinnedNative('IsScreenFadedOut')()
-            or privatePinnedNative('IsPedInParachuteFreeFall')(ped)
-            or privatePinnedNative('GetPedParachuteState')(ped) > 0
-            or not privatePinnedNative('HasCollisionLoadedAroundEntity')(ped)
+        if PN.IsPedFalling(ped) or PN.IsPedSwimming(ped)
+            or PN.IsPedClimbing(ped) or PN.IsEntityAttached(ped)
+            or PN.IsEntityPositionFrozen(ped) or PN.IsScreenFadedOut()
+            or PN.IsPedInParachuteFreeFall(ped)
+            or PN.GetPedParachuteState(ped) > 0
+            or not PN.HasCollisionLoadedAroundEntity(ped)
         then
             GROUND.hits = 0
             return
@@ -17052,17 +17281,17 @@ threadRuntime.create(function()
     end
 
     local function sampleNoClipExtras()
-        local ped = privatePinnedNative('PlayerPedId')()
-        if ped == 0 or not privatePinnedNative('DoesEntityExist')(ped)
-            or privatePinnedNative('IsPedDeadOrDying')(ped, true)
-            or privatePinnedNative('IsPedInAnyVehicle')(ped, false)
-            or privatePinnedNative('IsCutscenePlaying')()
-            or privatePinnedNative('IsPlayerSwitchInProgress')()
+        local ped = PN.PlayerPedId()
+        if ped == 0 or not PN.DoesEntityExist(ped)
+            or PN.IsPedDeadOrDying(ped, true)
+            or PN.IsPedInAnyVehicle(ped, false)
+            or PN.IsCutscenePlaying()
+            or PN.IsPlayerSwitchInProgress()
         then
             resetNoClipExtras()
             return
         end
-        sampleHeading(ped, privatePinnedNative('GetGameTimer')())
+        sampleHeading(ped, PN.GetGameTimer())
         sampleGround(ped)
     end
 
@@ -17083,14 +17312,14 @@ threadRuntime.create(function()
                 beginSettleWindow()
             end
             cycleOk, cycleError = Trusted.pcall(function()
-                local ped = privatePinnedNative('PlayerPedId')()
-                local playerId = privatePinnedNative('PlayerId')()
-                if ped == 0 or not privatePinnedNative('DoesEntityExist')(ped)
-                    or privatePinnedNative('IsPedDeadOrDying')(ped, true)
-                    or privatePinnedNative('IsPedInAnyVehicle')(ped, false)
-                    or privatePinnedNative('IsCutscenePlaying')()
-                    or privatePinnedNative('IsPlayerSwitchInProgress')()
-                    or privatePinnedNative('IsEntityPositionFrozen')(ped)
+                local ped = PN.PlayerPedId()
+                local playerId = PN.PlayerId()
+                if ped == 0 or not PN.DoesEntityExist(ped)
+                    or PN.IsPedDeadOrDying(ped, true)
+                    or PN.IsPedInAnyVehicle(ped, false)
+                    or PN.IsCutscenePlaying()
+                    or PN.IsPlayerSwitchInProgress()
+                    or PN.IsEntityPositionFrozen(ped)
                 then
                     beginSettleWindow()
                     resetCurrentNoClip(ped)
@@ -17101,17 +17330,17 @@ threadRuntime.create(function()
                     resetCurrentNoClip(ped, true)
                 end
 
-                local height = privatePinnedNative('GetEntityHeightAboveGround')(ped)
-                local vel = privatePinnedNative('GetEntityVelocity')(ped)
-                local coords = privatePinnedNative('GetEntityCoords')(ped)
-                local now = privatePinnedNative('GetGameTimer')()
+                local height = PN.GetEntityHeightAboveGround(ped)
+                local vel = PN.GetEntityVelocity(ped)
+                local coords = PN.GetEntityCoords(ped)
+                local now = PN.GetGameTimer()
                 if (now - state.universalWindowAt) % 4294967296 >= 30000 then
                     state.universalWindowAt = now
                     state.universalWarns = 0
                 end
                 if not state.safeCoords then state.safeCoords = coords end
 
-                local ragdoll = privatePinnedNative('IsPedRagdoll')(ped)
+                local ragdoll = PN.IsPedRagdoll(ped)
                 if ragdoll then
                     if state.ragdollSince == nil then
                         state.ragdollSince = now
@@ -17135,65 +17364,65 @@ threadRuntime.create(function()
                     return
                 end
 
-                local falling = privatePinnedNative('IsPedFalling')(ped)
-                local climbing = privatePinnedNative('IsPedClimbing')(ped)
+                local falling = PN.IsPedFalling(ped)
+                local climbing = PN.IsPedClimbing(ped)
                 if climbing
-                    and not privatePinnedNative('IsPlayerClimbing')(playerId)
-                    and privatePinnedNative('GetEntityCollisionDisabled')(ped)
+                    and not PN.IsPlayerClimbing(playerId)
+                    and PN.GetEntityCollisionDisabled(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V1)')
                 end
 
-                local _, _, _, matrixPosition = privatePinnedNative('GetEntityMatrix')(ped)
-                local camera = privatePinnedNative('GetFinalRenderedCamCoord')()
+                local _, _, _, matrixPosition = PN.GetEntityMatrix(ped)
+                local camera = PN.GetFinalRenderedCamCoord()
                 if matrixPosition and camera and state.safeCoords
                     and #(state.safeCoords - matrixPosition) > 0.05
                     and #(state.safeCoords - camera) < 0.05
-                    and privatePinnedNative('GetFollowPedCamViewMode')() ~= 0
+                    and PN.GetFollowPedCamViewMode() ~= 0
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V2)')
                 end
 
-                if ragdoll and falling and privatePinnedNative('GetEntityCollisionDisabled')(ped)
-                    and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
+                if ragdoll and falling and PN.GetEntityCollisionDisabled(ped)
+                    and not PN.IsPedRunningRagdollTask(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V4)')
                 end
-                if not privatePinnedNative('IsEntityInWater')(ped) and privatePinnedNative('IsPedSwimming')(ped) then
+                if not PN.IsEntityInWater(ped) and PN.IsPedSwimming(ped) then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V5)')
                 end
                 if falling and ragdoll
-                    and privatePinnedNative('IsPedRunningRagdollTask')(ped)
-                    and not privatePinnedNative('CanPedRagdoll')(ped)
+                    and PN.IsPedRunningRagdollTask(ped)
+                    and not PN.CanPedRagdoll(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V7)')
                 end
                 if ragdoll and falling
-                    and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
-                    and not privatePinnedNative('IsPedGettingUp')(ped)
+                    and not PN.IsPedRunningRagdollTask(ped)
+                    and not PN.IsPedGettingUp(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V8)')
                 end
-                if falling and not ragdoll and privatePinnedNative('IsPedOnFoot')(ped)
-                    and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
+                if falling and not ragdoll and PN.IsPedOnFoot(ped)
+                    and not PN.IsPedRunningRagdollTask(ped)
                     and Trusted.math.abs(vel.z) < 0.02 and Trusted.math.abs(vel.y) < 0.02
                     and Trusted.math.abs(vel.x) < 0.02
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V9)')
                 end
-                if falling and not ragdoll and not privatePinnedNative('IsEntityInAir')(ped)
-                    and privatePinnedNative('IsPedRunningRagdollTask')(ped)
-                    and not privatePinnedNative('IsPedGettingUp')(ped)
+                if falling and not ragdoll and not PN.IsEntityInAir(ped)
+                    and PN.IsPedRunningRagdollTask(ped)
+                    and not PN.IsPedGettingUp(ped)
                 then
                     trustedBanPlayer('NoClip', 'Player tried to use noclip (V11)')
                 end
 
                 local universalAnomaly = height > 5 and not falling and not ragdoll
-                    and privatePinnedNative('IsPedOnFoot')(ped)
-                    and not privatePinnedNative('IsEntityInWater')(ped)
-                    and not privatePinnedNative('IsPedJumping')(ped)
-                    and not privatePinnedNative('IsPedRunningRagdollTask')(ped)
-                    and (privatePinnedNative('IsPedWalking')(ped) or privatePinnedNative('IsPedRunning')(ped))
+                    and PN.IsPedOnFoot(ped)
+                    and not PN.IsEntityInWater(ped)
+                    and not PN.IsPedJumping(ped)
+                    and not PN.IsPedRunningRagdollTask(ped)
+                    and (PN.IsPedWalking(ped) or PN.IsPedRunning(ped))
                 if universalAnomaly then
                     state.universalWarns = state.universalWarns + 1
                     if state.universalWarns >= 3 then
@@ -17211,18 +17440,18 @@ threadRuntime.create(function()
                 end
 
                 local legitimate = climbing or falling or ragdoll
-                    or privatePinnedNative('IsPlayerClimbing')(playerId)
-                    or privatePinnedNative('IsPedVaulting')(ped) or privatePinnedNative('IsPedJumping')(ped)
-                    or privatePinnedNative('IsPedRunningRagdollTask')(ped)
-                    or privatePinnedNative('IsPedSwimming')(ped) or privatePinnedNative('IsPedGettingUp')(ped)
+                    or PN.IsPlayerClimbing(playerId)
+                    or PN.IsPedVaulting(ped) or PN.IsPedJumping(ped)
+                    or PN.IsPedRunningRagdollTask(ped)
+                    or PN.IsPedSwimming(ped) or PN.IsPedGettingUp(ped)
                 local movement = state.lastCoords and #(coords - state.lastCoords) or 0
                 local movedForMs = state.lastCoordsAt
                     and (now - state.lastCoordsAt) % 4294967296 or 0
                 state.lastCoords = coords
                 state.lastCoordsAt = now
                 if movedForMs > 0 and movedForMs < 10000
-                    and privatePinnedNative('IsPedOnFoot')(ped)
-                    and privatePinnedNative('GetEntityCollisionDisabled')(ped)
+                    and PN.IsPedOnFoot(ped)
+                    and PN.GetEntityCollisionDisabled(ped)
                     and not legitimate
                     and movement / (movedForMs / 1000.0) >= 1.0
                 then
@@ -17297,9 +17526,10 @@ end, 'noClipV1V15')
     local OUTFIT = {
         components = { 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11 },
         props = { 0, 1, 2, 6, 7 },
-        witnessWindowMs = 4000,
+        everyCycles = 2, cycles = 0,
+        witnessWindowMs = 5000,
         settleAfterVehicleMs = 5000,
-        maxGapMs = 3000,
+        maxGapMs = 5000,
         maxRestores = 3,
         restoreWindowMs = 60000,
         suspendMs = 300000,
@@ -17307,23 +17537,39 @@ end, 'noClipV1V15')
         restores = {}, suspendedAt = nil,
     }
 
+    function OUTFIT.resolve()
+        OUTFIT.drawableFn = privatePinnedNative('GetPedDrawableVariation')
+        OUTFIT.textureFn = privatePinnedNative('GetPedTextureVariation')
+        OUTFIT.paletteFn = privatePinnedNative('GetPedPaletteVariation')
+        OUTFIT.propIndexFn = privatePinnedNative('GetPedPropIndex')
+        OUTFIT.propTextureFn = privatePinnedNative('GetPedPropTextureIndex')
+        OUTFIT.resolved = true
+    end
+
     function OUTFIT.read(ped)
+        if not OUTFIT.resolved then OUTFIT.resolve() end
+        local guarded = Trusted.pcall
+        local drawableFn, textureFn, paletteFn = OUTFIT.drawableFn, OUTFIT.textureFn, OUTFIT.paletteFn
         local components, props = {}, {}
         for _, slot in Trusted.ipairs(OUTFIT.components) do
-            local drawable = legacyNcNative('GetPedDrawableVariation', nil, ped, slot)
-            local texture = legacyNcNative('GetPedTextureVariation', nil, ped, slot)
-            local palette = legacyNcNative('GetPedPaletteVariation', nil, ped, slot)
-            if Trusted.type(drawable) ~= 'number' or Trusted.type(texture) ~= 'number'
+            local drawableOk, drawable = guarded(drawableFn, ped, slot)
+            local textureOk, texture = guarded(textureFn, ped, slot)
+            local paletteOk, palette = guarded(paletteFn, ped, slot)
+            if not (drawableOk and textureOk and paletteOk)
+                or Trusted.type(drawable) ~= 'number' or Trusted.type(texture) ~= 'number'
                 or Trusted.type(palette) ~= 'number'
             then
                 return nil
             end
             components[slot] = { drawable, texture, palette }
         end
+        local propIndexFn, propTextureFn = OUTFIT.propIndexFn, OUTFIT.propTextureFn
         for _, slot in Trusted.ipairs(OUTFIT.props) do
-            local index = legacyNcNative('GetPedPropIndex', nil, ped, slot)
-            local texture = legacyNcNative('GetPedPropTextureIndex', nil, ped, slot)
-            if Trusted.type(index) ~= 'number' or Trusted.type(texture) ~= 'number' then return nil end
+            local indexOk, index = guarded(propIndexFn, ped, slot)
+            local textureOk, texture = guarded(propTextureFn, ped, slot)
+            if not (indexOk and textureOk) or Trusted.type(index) ~= 'number' or Trusted.type(texture) ~= 'number' then
+                return nil
+            end
             props[slot] = { index, texture }
         end
         return { components = components, props = props }
@@ -17606,6 +17852,8 @@ end, 'noClipV1V15')
             end
             if isDetectionEnabled('AntiChangeOutfit') then
                 local outfitOk, outfitError = Trusted.pcall(function()
+                    OUTFIT.cycles = OUTFIT.cycles + 1
+                    if (OUTFIT.cycles - 1) % OUTFIT.everyCycles ~= 0 then return end
                     local ped = legacyNcNative('PlayerPedId', 0)
                     local now = legacyNcNative('GetGameTimer', 0)
                     local present = ped ~= 0 and legacyNcNative('DoesEntityExist', false, ped)
@@ -17649,6 +17897,7 @@ end, 'noClipV1V15')
                 if not outfitOk then reportScriptError('gameplay:changeOutfit', outfitError) end
             else
                 OUTFIT.base, OUTFIT.restores, OUTFIT.suspendedAt = nil, {}, nil
+                OUTFIT.cycles = 0
             end
             local noClipActive = legacyNcEnabled()
             if not noClipActive then

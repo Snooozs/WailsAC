@@ -338,16 +338,41 @@
       Schwimmen: Tauchen, Jetski, Aus-dem-Wasser-Klettern. Modell: Character-Creator, Kleidungsladen,
       Ped-Menü für Admins. Angehängt: Carry/Huckepack, Handschellen/Eskortieren, Kofferraum,
       Sitz-Scripts, Tow-Truck.
-- [ ] **`AntiNativeSpoof` (Runtime-Parity-Lane) live verifizieren (Stand 2026-09-27).** Nur
-      statisch/fengari/Node-vm, Schalter aus. (1) Zuerst prüfen, dass `shared.js` als Client-Script
-      in Wails überhaupt startet (V8 im Client, F8 ohne Fehler) und `wails:runtimeParity` alle ~2 s
-      beim Server ankommt (DevMode). (2) Schalter an, 5 Minuten normal spielen, Auto fahren,
-      schwimmen, sterben und respawnen, Cutscene, Character-Creator, Kleidungsladen, Autohaus-Vorschau,
-      Carry/Sitz-Scripts: kein Ban, kein Kick. (3) Gegentest: eine Native nur in Lua spoofen (z.B.
-      `GetEntityHealth` im Wails-Lua-Env überschreiben) -> Ban nach ~5 s. (4) Gegentest: aus Lua
-      `TriggerServerEvent('wails:runtimeParity', ...)` mit eigenem Token feuern -> Ban (zweiter
-      Schreiber). (5) Nach `restart Wails` darf kein Spieler gekickt oder gebannt werden. (6) Resmon:
-      Wails-Client mit JS-Runtime messen.
+- [ ] **Parity-Lane entfernt: Livetest (Stand 2026-10-22).** Nur statisch getestet. (1) Testbox mit dem neuen
+      Bundle: normal joinen, `AntiNativeSpoof` an und 3 Minuten spielen: kein Kick „Client protection lane
+      missing“. (2) `profiler record 5000` im DevMode: Wails-Ticks ohne Kind sollten von etwa 5000 auf fast 0
+      fallen (vorher 4999 in 5000 Frames). (3) Update-Pfad: ein Server mit der alten Resource zieht per
+      Self-Update das neue Bundle, startet einmal neu, danach läuft alles. (4) Erst dann Release; das Panel
+      bleibt unverändert, der Schlüssel `AntiNativeSpoof` wird erst nach der Flotte entfernt.
+- [ ] **Komponenten-Scan in Scheiben und `internalCheat`-Leerlauf: Livetest (Stand 2026-10-22).** Nur
+      statisch/Lua-VM getestet. (1) Testbox, Luraph-Build, DevMode, `AntiWeaponComponentModifier` an:
+      `profiler record` zeigt `legacy:weaponComponents` fünfmal pro 10 s mit je etwa 0,3 ms statt einmal mit
+      1,7 ms; Mod-Waffenkomponente (Damage-Modifier über 1,1) wird weiter innerhalb von ~10 s gemeldet.
+      (2) `AntiInternalCheatV1/V3/V4` an: Fokusfenster öffnen sich wie vorher (Native-Zahlen im DevMode-Log
+      unverändert bis auf `GetFinalRenderedCamRot`), `sample:internalCheat` im Profil kleiner als die 248 µs
+      der Aufnahme vom 2026-10-22. (3) Gesamtprofil neu aufnehmen und mit 18,2 ms/s (Wails) vergleichen.
+- [ ] **Native-Referenzen einmal auflösen: Livetest (Stand 2026-10-22).** Nur Lua-VM, Bench-Trace und Quelltexttest.
+      (1) Luraph-Build, DevMode: `internalCheat`, `freeCam`, Outfit-Lauf und `noClipV1V15` lösen ihre Reads über Referenzen
+      auf; ein fehlender Name würde still den Fallback liefern, also im Dev-Log prüfen, dass `AntiInternalCheatV1/V3/V4`,
+      `AntiFreeCam`, `AntiChangeOutfit` und `NoClip` weiter greifen: Tab-out schließt das Fokusfenster, Freecam-Gegentest meldet,
+      Outfit-Wechsel ohne Script wird zurückgesetzt. (2) Aufnahme vergleichen: `sample:internalCheat` und `sample:freeCam`
+      je Sample gegen 248 µs bzw. 303 µs vom 2026-10-22.
+- [ ] **B1 bis B3 (langsamere Takte) live verifizieren (Stand 2026-10-22).** `internalCheat`-Leerlauf 250 ms,
+      `freeCam` 400–600 ms, Outfit jeder zweite Zyklus. Nur Lua-VM und Bench getestet. Auf der Testbox mit allen
+      Detections an und je einem Fehlbau-Gegentest: (1) `AntiInternalCheatV1/V3/V4`: Tab-out schließt das Fokusfenster
+      weiter, ein Schuss unmittelbar vor dem Öffnen des Fensters führt zu keinem V1-Strike (mehrfach schnell tippen und
+      schießen, 10 Minuten), ein erfundener Klick ohne Schuss wird weiter gezählt. (2) `AntiFreeCam`: WASD-Freecam wird
+      gemeldet (jetzt nach etwa 1,2–1,8 s), Kamera-Orbit mit der Maus, Rückwärtslaufen gegen eine Wand und Zielen führen
+      zu keinem Treffer. (3) `AntiChangeOutfit`: Helm auf- und absetzen, Motorrad/Auto ein- und aussteigen (auch kurz),
+      Kleidungsladen, Skin-Menü: kein Rücksetzer; ein Menü-Outfit-Wechsel ohne Skript wird weiter zurückgesetzt.
+      (4) `profiler record`: `sample:internalCheat` etwa 4 statt 10 Samples pro Sekunde, `sample:freeCam` etwa 2 statt 4.
+- [ ] **Messprotokoll für das, was in Wails' Lua-Profil nicht vorkommt (Stand 2026-10-22).** (1) `shared.lua` je Resource:
+      Testserver mit 50–100 Lua-Resources starten, `profiler record 5000` im DevMode, die `tick (<Resource>)`-Zeilen nach
+      `thread @Wails/stuff/shared/shared.lua` durchsehen: Zeit je Resource und Sekunde, Spitzen alle 5 s. (2) Ladezeit: Zeit vom
+      Connect bis zur Zulassung mit 0, 50 und 150 instrumentierten Resources, gleiche Maschine. (3) Speicher: `resmon` Memory
+      der Client-Resources vor und nach der Instrumentierung. (4) NUI-Prozess: Task-Manager-CPU und GPU des
+      `FiveM_*Browser`-Prozesses mit `EVIDENCE_PREROLL_ENABLED` an und aus, jeweils 5 Minuten im Leerlauf. (5) `bench:client`
+      und `bench:server` mit derselben Revision danach wiederholen, damit der Proxy zu den echten Zahlen kalibriert wird.
 
 - [ ] **Macho-Menü-Lanes live verifizieren (Stand 2026-09-27).** `AntiRemoteSpawn`, `AntiRemoteKill`,
       `AntiMonitorInjection`, `AntiCodeInjection` und die Creator-Arbitrierung von
@@ -526,7 +551,7 @@
       (`SetEntityVisible`/`NetworkRequestControlOfEntity` laufen in manchen Scripts jeden Frame).
 - [ ] **Anti-Execution-Schicht als Ganzes auf einer Testbox laufen lassen (Stand 2026-10-21), vor dem
       Einschalten bei Kunden.** Fasst die Einzelpunkte oben zusammen (Herkunftsprüfung/monitor-Guard,
-      On-Inject-Erkennung, Macho-Runden 1–6, Parity, Slot-Wächter) und ergänzt, was nur der ausgelieferte
+      On-Inject-Erkennung, Macho-Runden 1–6, Slot-Wächter) und ergänzt, was nur der ausgelieferte
       Build zeigt. (1) **Immer den Luraph-Build testen, nie den Dev-Build:** die 25-Frame-Stack-Prüfung läuft nur im
       Dev-Build (`obfuscatedClientArtifact`, siehe AGENTS.md „Was von der Native-Exec-Abwehr im ausgelieferten Build
       wirklich läuft“); beim Kunden tragen Deny-Stubs, Coroutine-Isolation und Watchdogs. (2) Ehrlicher Lauf, 24 h:

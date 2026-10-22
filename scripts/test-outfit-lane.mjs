@@ -26,8 +26,12 @@ const NATIVES = [
 
 // ---- Timing relations (Falle Nr. 5): the worker polls at 850-1150ms ----
 const num = (name) => Number(block.match(new RegExp(`${name} = (\\d+)`))[1]);
-assert.ok(num("maxGapMs") >= 2 * 1150, "a late tick must not reset the baseline");
-assert.ok(num("witnessWindowMs") >= 2 * 1150, "a witness must outlive the next sample");
+// The lane samples every second worker cycle (Owner-Freigabe 2026-10-22, was every cycle): the spacing
+// between two samples is everyCycles x 850-1150ms, and both windows keep their two-samples margin.
+const sampleSpacingMs = num("everyCycles") * 1150;
+assert.ok(num("everyCycles") >= 1 && num("everyCycles") <= 3, "the lane must not be sampled more rarely than every third cycle");
+assert.ok(num("maxGapMs") >= 2 * sampleSpacingMs, "a late tick must not reset the baseline");
+assert.ok(num("witnessWindowMs") >= 2 * sampleSpacingMs, "a witness must outlive the next sample");
 assert.ok(num("maxRestores") >= 2, "a single restore must not park the lane");
 assert.ok(num("suspendMs") > num("restoreWindowMs"), "parking must outlast the window that triggered it");
 // Component 5 (bags, parachute) is the game's own and never compared.
@@ -78,6 +82,31 @@ assert.match(worker, /OUTFIT\.restore\(ped, components, props\)[\s\S]*trustedBan
 assert.doesNotMatch(worker, /trustedBanPlayer\('NoClip'|reportTamper|secureSend|confirm\(/, "AntiChangeOutfit must not borrow another report type or its own transport");
 assert.match(fs.readFileSync(new URL("../Wails/stuff/server/server.lua", import.meta.url), "utf8"), /AntiChangeOutfit = \{ appearance = true \}/, "a server appearance grant excuses the report");
 assert.match(worker, /uninstrumentedFn = Trusted\.UninstrumentedClientCode/, "an uninstrumented client resource pauses the lane");
+// The gate is the first thing the sample does, and a switched-off lane starts counting again.
+const gateLines = worker.match(/OUTFIT\.cycles = OUTFIT\.cycles \+ 1\n\s+if \(OUTFIT\.cycles - 1\) % OUTFIT\.everyCycles ~= 0 then return end/);
+assert.ok(gateLines, "the lane is gated to every everyCycles-th worker cycle before any native is read");
+assert.ok(worker.indexOf(gateLines[0]) < worker.indexOf("legacyNcNative('PlayerPedId'"), "the gate precedes every read");
+assert.match(worker, /OUTFIT\.base, OUTFIT\.restores, OUTFIT\.suspendedAt = nil, \{\}, nil\n\s+OUTFIT\.cycles = 0/, "switching the lane off restarts the count");
+const gateVm = lauxlib.luaL_newstate();
+lualib.luaL_openlibs(gateVm);
+const gateProgram = `
+local OUTFIT = { cycles = 0, everyCycles = ${num("everyCycles")} }
+local function sample()
+  ${gateLines[0]}
+  return true
+end
+local ran = {}
+for cycle = 1, 9 do ran[cycle] = sample() == true end
+for cycle = 1, 9 do
+  local expected = (cycle - 1) % OUTFIT.everyCycles == 0
+  assert(ran[cycle] == expected, 'cycle ' .. cycle .. ' ran=' .. tostring(ran[cycle]))
+end
+OUTFIT.cycles = 0
+assert(sample() == true, 'the first cycle after the lane is switched on samples at once')
+return 1
+`;
+assert.equal(lauxlib.luaL_dostring(gateVm, to_luastring(gateProgram)), lua.LUA_OK, "gate vector: " + to_jsstring(lua.lua_tostring(gateVm, -1)));
+lua.lua_close(gateVm);
 assert.doesNotMatch(worker, /Trusted\.UninstrumentedClientCode\(now\)/, "the resource scan must not run on every clean sample");
 assert.match(block, /ctx\.uninstrumentedFn ~= nil and ctx\.uninstrumentedFn\(now\) == true/, "the scan is consulted only once a change needs explaining");
 // The game's own helmet: entering a vehicle (IsPedInAnyVehicle(false) is not true yet), wearing it and
@@ -110,9 +139,20 @@ local function check(label, actual, expected)
     if actual ~= expected then error(label .. ': got ' .. tostring(actual) .. ', expected ' .. tostring(expected), 0) end
 end
 
-local Trusted = { ipairs = ipairs, type = type }
+local Trusted = { ipairs = ipairs, type = type, pcall = pcall }
 local world = {}
 local calls = {}
+local function privatePinnedNative(name)
+    -- a real native never changes, the test world does: look the value up when the call happens
+    return function(...)
+        local value = world[name]
+        if type(value) == 'function' then
+            calls[#calls + 1] = { name = name, args = { ... } }
+            return value(...)
+        end
+        return value
+    end
+end
 local function legacyNcNative(name, fallback, ...)
     local value = world[name]
     if type(value) == 'function' then

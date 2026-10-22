@@ -49,7 +49,7 @@ const players = Number(option("--players", "2048"));
 const compareRev = option("--compare", null);
 
 // Cadences per player and second (server.lua/client.lua constants, as bench:server counts them for
-// an admitted player): live_state 1/s, runtime parity goes straight to Lua, heartbeat every 5s and
+// an admitted player): live_state 1/s, heartbeat every 5s and
 // a 320-key refill every 320 heartbeats; S2C control frames are rare once admitted.
 const RATES = {
   c2sLiveState: 1.0,

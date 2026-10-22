@@ -18,6 +18,13 @@ const num = (name) => Number(block.match(new RegExp(`${name} = (\\d+(?:\\.\\d+)?
 assert.ok(num("maxGapMs") > num("pollMaxMs"), "maxGapMs must exceed the slowest poll");
 assert.ok(num("windowMs") >= num("samples") * num("maxGapMs"), "window must hold samples x maxGapMs");
 assert.ok(num("samples") >= 2, "one sample is never enough: a camera switch spans one frame");
+// camStepMin and pedStepMax are distances per sample and so really speeds: they scale with the poll. At the
+// 400-600ms poll (Owner-Freigabe 2026-10-22, was 200-300ms) they keep the speeds the 250ms worker had.
+const meanPollMs = (num("pollMinMs") + num("pollMaxMs")) / 2;
+assert.ok(Math.abs((num("camStepMin") * 1000) / meanPollMs - 3.0) < 0.05, "camStepMin must stay 3 m/s of camera travel");
+assert.ok(Math.abs((num("pedStepMax") * 1000) / meanPollMs - 1.2) < 0.05, "pedStepMax must stay 1.2 m/s of ped travel");
+assert.ok(num("pollMinMs") * 2 > num("pollMaxMs"), "the jitter band must stay narrow enough for the window");
+assert.ok(num("maxGapMs") - num("pollMaxMs") >= 200, "a slow poll plus a hitch must stay contiguous");
 assert.ok(num("resourceGraceMs") === 2000 && num("scriptCamSettleMs") === 2000);
 // Both reports honour the server camera grant, and the gameplay roster knows the worker.
 assert.match(block, /confirm\('AntiFreeCam', 'freecam-input', FC\.samples, FC\.windowMs,[\s\S]{0,160}'camera'\)/);
@@ -59,6 +66,15 @@ local Trusted = {
     GAMEPLAY_SAMPLE_BATCH_MS = 1000,
 }
 local trustedSessionState = { installedCameras = {}, installedCameraActionAt = nil }
+local function privatePinnedNative(name)
+    if world[name] == nil then return nil end
+    -- a real native never changes, the test world does: look the value up when the call happens
+    return function(...)
+        local value = world[name]
+        if type(value) == 'function' then return value(...) end
+        return value
+    end
+end
 local function native(name, default, ...)
     local value = world[name]
     if type(value) == 'function' then return value(...) end
@@ -94,6 +110,7 @@ local function base()
     trustedSessionState.installedCameras = {}
     trustedSessionState.installedCameraActionAt = nil
     world.PlayerPedId = 7
+    world.GetGameTimer = now
     world.GetRenderingCam = -1
     world.GetEntityCoords = v(0, 0, 0)
     world.GetFinalRenderedCamCoord = v(0, -4, 1)
@@ -112,8 +129,10 @@ local function base()
     world.GetNumResources = 0
     config.AntiFreeCam = true
 end
+local POLL = ${(num("pollMinMs") + num("pollMaxMs")) / 2}
+local FLY = ${num("camStepMin") * 2}
 local function tick(step)
-    now = now + (step or 250)
+    now = now + (step or POLL)
     world.GetGameTimer = now
     local ok, err = coroutine.resume(worker)
     assert(ok, err)
@@ -128,7 +147,7 @@ end
 local function flyForward(samples, step)
     for _ = 1, samples do
         local c = world.GetFinalRenderedCamCoord
-        world.GetFinalRenderedCamCoord = v(c.x, c.y + (step or 1.5), c.z)
+        world.GetFinalRenderedCamCoord = v(c.x, c.y + (step or FLY), c.z)
         tick()
     end
 end
@@ -150,27 +169,27 @@ input(-1.0, 0.0, 0.4); flyForward(6)
 assert(#reports == 1, 'look input excuses the gameplay camera')
 
 -- 3. Camera moves against the input direction: not the input driving it.
-input(-1.0, 0.0); flyForward(6, -1.5)
+input(-1.0, 0.0); flyForward(6, -FLY)
 assert(#reports == 1, 'movement opposite to the input')
 
 -- 4. Ped walks with the camera: not a freecam.
 for _ = 1, 6 do
     local p = world.GetEntityCoords
-    world.GetEntityCoords = v(p.x, p.y + 1.5, p.z)
+    world.GetEntityCoords = v(p.x, p.y + FLY / 2, p.z)
     flyForward(1)
 end
 assert(#reports == 1, 'ped moving with the camera')
 
 -- 5. A gap beyond maxGapMs breaks the streak.
 world.GetEntityCoords = v(0, 0, 0)
-flyForward(2); now = now + 400; flyForward(2)
+flyForward(2); now = now + POLL; flyForward(2)
 assert(#reports == 1, 'a stalled sample must restart the series')
 flyForward(2)
 assert(#reports == 2, 'a contiguous series after the stall still reports')
 
 -- 6. A managed resource camera action opens a 2000ms window.
 trustedSessionState.installedCameraActionAt = now
-flyForward(6)
+flyForward(math.floor(2000 / POLL) - 1)
 assert(#reports == 2, 'no judgement inside the resource camera window')
 tick(2000); flyForward(4)
 assert(#reports == 3, 'judged again after the window')
@@ -191,7 +210,7 @@ world.GetResourceMetadata = function(_, key) return nil end
 world.GetNumResourceMetadata = function(_, key) return key == 'client_script' and 1 or 0 end
 world.GetFinalRenderedCamCoord = v(0, 0, 1)
 tick()
-flyForward(5, 1.0) -- camera stays within 25m of the ped (0..6m)
+flyForward(5, FLY * 0.7) -- camera stays within 25m of the ped (0..10m), steps still above camStepMin
 assert(#reports == 3, 'close unattributed script camera with escrowed resources present')
 world.GetFinalRenderedCamCoord = v(0, 30, 1)
 tick()
@@ -214,7 +233,7 @@ assert(#reports == 5 and reports[5]:find('faced away', 1, true), 'unattributed s
 world.GetRenderingCam = -1
 world.GetFinalRenderedCamCoord = v(0, 4, 1) -- the ped (0,0,0.7) is behind this camera
 world.IsEntityOnScreen = false
-for _ = 1, 7 do tick() end
+for _ = 1, math.floor(2000 / POLL) - 1 do tick() end
 assert(#reports == 5, 'gameplay camera settling after a script camera')
 for _ = 1, 3 do tick() end
 assert(#reports == 6 and reports[6]:find('faced away', 1, true), 'gameplay camera facing away')

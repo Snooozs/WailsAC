@@ -71,7 +71,7 @@ for (const [name, block] of workers) {
   // The batch is bounded by the shared budget, measured from the batch start.
   assert.match(
     block,
-    /\(native\('GetGameTimer', 0\) - batchStartedAt\) % 4294967296 \+ nextWaitMs\s*\n\s*> Trusted\.GAMEPLAY_SAMPLE_BATCH_MS/,
+    /\((?:native\('GetGameTimer', 0\)|nowMs) - batchStartedAt\) % 4294967296 \+ nextWaitMs\s*\n\s*> Trusted\.GAMEPLAY_SAMPLE_BATCH_MS/,
     `${name}: the batch must end inside GAMEPLAY_SAMPLE_BATCH_MS (wrap-safe)`,
   );
   // A failed sample ends the batch before anything else runs, so the commit reports it.

@@ -58,6 +58,13 @@ export function prepareLuaRuntime() {
   const luaBin = path.join(luaSrc, windows ? "lua.exe" : "lua");
   if (!fs.existsSync(luaBin)) {
     if (!fs.existsSync(path.join(luaSrc, "lapi.c"))) run("tar", ["xzf", luaTar, "-C", cacheDir]);
+    // A fixed string-hash seed makes table iteration order, and with it the whole bench, reproducible
+    // (scripts/trace-natives-diff.mjs compares two revisions call for call).
+    const lstate = path.join(luaSrc, "lstate.c");
+    const lstateText = fs.readFileSync(lstate, "utf8");
+    if (!lstateText.includes("WAILS_BENCH_FIXED_SEED")) {
+      fs.writeFileSync(lstate, `/* WAILS_BENCH_FIXED_SEED */\n#define luai_makeseed(L) 0u\n${lstateText}`);
+    }
     run("make", ["-C", path.join(cacheDir, `lua-${LUA_VERSION}`), windows ? "mingw" : "linux"], { stdio: "ignore" });
   }
 

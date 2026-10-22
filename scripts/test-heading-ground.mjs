@@ -59,7 +59,7 @@ const headingFn = extract(worker, "    local function sampleHeading(ped, now)", 
 assert.doesNotMatch(headingFn, /IsPedFalling|IsPedRagdoll|IsPedClimbing|IsEntityAttached|IsPedInCover|IsPedInMeleeCombat|IsPedUsingAnyScenario/,
   "the heading check must not skip states a noclip menu produces");
 // Swimming is only excused in water, which a menu cannot fake on land.
-assert.match(headingFn, /IsPedSwimming'\)\(ped\) and privatePinnedNative\('IsEntityInWater'\)\(ped\)/);
+assert.match(headingFn, /PN\.IsPedSwimming\(ped\) and PN\.IsEntityInWater\(ped\)/);
 const extras = extract(worker, "    local HEADING = {", "    while true do", "extras");
 // Owner decision (2026-10-07): part of NoClip, so they report as NoClip and never under a type or
 // switch of their own; they bring no transport of their own either.
@@ -160,8 +160,13 @@ local natives = {
     GetEntitySpeed = function() return world.speed or 0.0 end,
 }
 function privatePinnedNative(name)
-    pinned[name] = (pinned[name] or 0) + 1
-    return natives[name] or error('unpinned native ' .. name, 0)
+    local fn = natives[name]
+    if fn == nil then return nil end
+    -- the worker resolves its natives once; what counts as a read is a call
+    return function(...)
+        pinned[name] = (pinned[name] or 0) + 1
+        return fn(...)
+    end
 end
 Trusted = {
     pcall = pcall, ipairs = ipairs, math = math, string = string, type = type,
@@ -511,17 +516,17 @@ function mutate(label, from, to) {
   assert.equal(result.ok, false, `mutation not caught: ${label}`);
 }
 mutate("tolerance far too small", `toleranceDeg = ${toleranceDeg}`, "toleranceDeg = 0.01");
-mutate("walking no longer excused", "privatePinnedNative('IsPedWalking')(ped) or ", "false or ");
-mutate("water-less swimming excused", "(privatePinnedNative('IsPedSwimming')(ped) and privatePinnedNative('IsEntityInWater')(ped))", "privatePinnedNative('IsPedSwimming')(ped)");
-mutate("a falling skip sneaks into the heading check", "            or privatePinnedNative('GetFollowPedCamViewMode')() == 4", "            or privatePinnedNative('IsPedFalling')(ped)\n            or privatePinnedNative('GetFollowPedCamViewMode')() == 4");
-mutate("shooting is no longer excused", "            or privatePinnedNative('IsPedShooting')(ped)\n", "\n");
+mutate("walking no longer excused", "PN.IsPedWalking(ped) or ", "false or ");
+mutate("water-less swimming excused", "(PN.IsPedSwimming(ped) and PN.IsEntityInWater(ped))", "PN.IsPedSwimming(ped)");
+mutate("a falling skip sneaks into the heading check", "            or PN.GetFollowPedCamViewMode() == 4", "            or PN.IsPedFalling(ped)\n            or PN.GetFollowPedCamViewMode() == 4");
+mutate("shooting is no longer excused", "            or PN.IsPedShooting(ped)\n", "\n");
 mutate("the combat grace is gone", "and (now - Trusted.ownShotAt) % 4294967296 <= HEADING.combatGraceMs)", "and false)");
 mutate("one sample bans the ground check", "        confirm = 2, rayUp", "        confirm = 1, rayUp");
-mutate("collision-not-loaded no longer excused", "            or not privatePinnedNative('HasCollisionLoadedAroundEntity')(ped)\n", "\n");
+mutate("collision-not-loaded no longer excused", "            or not PN.HasCollisionLoadedAroundEntity(ped)\n", "\n");
 mutate("a one-sided turn resets the series", "<= HEADING.movedDeg then\n            return", "<= HEADING.movedDeg then\n            HEADING.hits = 0\n            return");
 mutate("the series never expires", "(now - HEADING.lastHitAt) % 4294967296 > HEADING.hitWindowMs", "false");
 mutate("a failing native is a worker fault", "local extrasOk = Trusted.pcall(sampleNoClipExtras)", "sampleNoClipExtras() local extrasOk = true");
-mutate("the wide band ignores the speed gate", "or privatePinnedNative('GetEntitySpeed')(ped) >= HEADING.wideMaxSpeed", "or false");
+mutate("the wide band ignores the speed gate", "or PN.GetEntitySpeed(ped) >= HEADING.wideMaxSpeed", "or false");
 mutate("the wide band collapses to the narrow one", `wideToleranceDeg = ${wideToleranceDeg}`, `wideToleranceDeg = ${toleranceDeg}`);
 mutate("the wide band has no upper edge", "(gap >= HEADING.wideToleranceDeg\n                or ", "(false\n                or ");
 mutate("the checks run without the NoClip switch", "            resetNoClipExtras()\n        else", "            resetNoClipExtras()\n            Trusted.pcall(sampleNoClipExtras)\n        else");

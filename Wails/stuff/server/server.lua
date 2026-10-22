@@ -3553,7 +3553,6 @@ local RATE_LIMITS = {
     installeddrop = { burst = 30, window = 60000 },
     livestate = { burst = 12, window = 10000 },
     pedidentity = { burst = 8, window = 10000 },
-    runtimeparity = { burst = 24, window = 10000 },
     heartbeat = { burst = 15, window = 10000 },
     heartbeatMalformedLog = { burst = 2, window = 10000 },
     evidence = { burst = 264, window = 10000 },
@@ -5816,6 +5815,7 @@ local ALLOWED_SERVER_SCRIPTS = {
     ['stuff/server/ingress.js'] = true,
     ['stuff/server/server.lua'] = true,
 }
+-- shared.js stays allowed: an update interrupted before fxmanifest.lua is written would otherwise lock the gate
 local ALLOWED_CLIENT_SCRIPTS = { ['stuff/client/client.lua'] = true, ['stuff/shared/shared.js'] = true }
 
 local function checkResourceScriptAllowList(metadataKey, allowList)
@@ -8655,7 +8655,6 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.pendingWeaponSuspicions[src] = nil
     WailsSessionSecurityPrivate.heldWeaponClaims[src] = nil
     WailsSessionSecurityPrivate.pedIdentitySamples[src] = nil
-    WailsSessionSecurityPrivate.runtimeParity[src] = nil
     WailsSessionSecurityPrivate.installedPersistentStates[src] = nil
     WailsSessionSecurityPrivate.deadPlayersByAttacker[src] = nil
     WailsSessionSecurityPrivate.victimHistory[src] = nil
@@ -12606,237 +12605,6 @@ function WailsSessionSecurityPrivate.observeTelemetryDivergence(src, kind, isDif
     state.mismatchSince = nil
     return true
 end
-
-WailsSessionSecurityPrivate.runtimeParityLimits = {
-    freshMs = 3000,
-    pairGapMs = 3000,
-    spanMs = 5000,
-    rebindSilenceMs = 3000,
-    forgedFrames = 8,
-    forgedWindowMs = 30000,
-    bindDeadlineMs = 60000,
-    silenceMs = 30000,
-    positionStableMeters = 0.5,
-    positionDivergenceMeters = 3.0,
-    angleStableDegrees = 2.0,
-    angleDivergenceDegrees = 20.0,
-}
-WailsSessionSecurityPrivate.runtimeParity = {}
-WailsSessionSecurityPrivate.runtimeParityFlags = {
-    'cutscene', 'playerSwitch', 'spectator', 'dead', 'inVehicle', 'swimming', 'attached',
-}
-WailsSessionSecurityPrivate.runtimeParityFields = {
-    'health', 'weapon', 'model', 'position', 'camRot',
-    'cutscene', 'playerSwitch', 'spectator', 'dead', 'inVehicle', 'swimming', 'attached',
-}
-WailsSessionSecurityPrivate.runtimeParityKinds = {}
-for _, field in ipairs(WailsSessionSecurityPrivate.runtimeParityFields) do
-    WailsSessionSecurityPrivate.runtimeParityKinds[field] = 'parity-' .. field
-end
-WailsSessionSecurityPrivate.runtimeParityStructured = { position = true, camRot = true }
-
-function WailsSessionSecurityPrivate.runtimeParityLane(src)
-    local P = WailsSessionSecurityPrivate
-    local epoch = P.connectionEpochs[src]
-    local lane = P.runtimeParity[src]
-    if type(lane) ~= 'table' or lane.epoch ~= epoch then
-        lane = { epoch = epoch, sequence = 0 }
-        P.runtimeParity[src] = lane
-    end
-    return lane
-end
-
-function WailsSessionSecurityPrivate.noteRuntimeParityForgery(src, now)
-    local P = WailsSessionSecurityPrivate
-    local limits = P.runtimeParityLimits
-    local lane = P.runtimeParityLane(src)
-    if type(lane.lastAt) ~= 'number' or P.timerElapsed(now, lane.lastAt) >= limits.rebindSilenceMs
-    then
-        return
-    end
-    if lane.forgedSince == nil or P.timerElapsed(now, lane.forgedSince) > limits.forgedWindowMs then
-        lane.forgedSince, lane.forgedCount = now, 0
-    end
-    lane.forgedCount = lane.forgedCount + 1
-    if lane.forgedCount >= limits.forgedFrames then lane.forged = true end
-end
-
-function WailsSessionSecurityPrivate.sanitizeRuntimeParitySample(data)
-    if type(data) ~= 'table' then return nil end
-    local function finite(value, limit)
-        return type(value) == 'number' and value == value and math.abs(value) <= limit
-    end
-    local sample = {}
-    if finite(data.health, 100000) and data.health >= 0 then sample.health = data.health end
-    for _, key in ipairs({ 'weapon', 'model' }) do
-        local value = data[key]
-        if type(value) == 'number' and value >= 0 and value < 4294967296 and value == math.floor(value) then
-            sample[key] = value
-        end
-    end
-    local position = data.position
-    if type(position) == 'table' and finite(position.x, 20000) and finite(position.y, 20000)
-        and finite(position.z, 20000)
-    then
-        sample.position = { x = position.x, y = position.y, z = position.z }
-    end
-    local camRot = data.camRot
-    if type(camRot) == 'table' and finite(camRot.x, 360) and finite(camRot.z, 360) then
-        sample.camRot = { x = camRot.x, z = camRot.z, scriptCam = camRot.scriptCam == true }
-    end
-    for _, key in ipairs(WailsSessionSecurityPrivate.runtimeParityFlags) do
-        sample[key] = data[key] == true
-    end
-    return sample
-end
-
-function WailsSessionSecurityPrivate.acceptRuntimeParitySample(src, token, sequence, data, now)
-    local P = WailsSessionSecurityPrivate
-    local limits = P.runtimeParityLimits
-    if type(token) ~= 'string' or #token ~= 32 or token:find('[^0-9a-f]')
-        or type(sequence) ~= 'number' or sequence ~= math.floor(sequence)
-        or sequence < 1 or sequence > 1000000000000
-    then
-        P.noteRuntimeParityForgery(src, now)
-        return false
-    end
-    local sample = P.sanitizeRuntimeParitySample(data)
-    if not sample then
-        P.noteRuntimeParityForgery(src, now)
-        return false
-    end
-    local lane = P.runtimeParityLane(src)
-    if lane.token ~= token then
-        if lane.token ~= nil and type(lane.lastAt) == 'number'
-            and P.timerElapsed(now, lane.lastAt) < limits.rebindSilenceMs
-        then
-            P.noteRuntimeParityForgery(src, now)
-            return false
-        end
-        lane.token, lane.sequence = token, 0
-        lane.js, lane.jsPrevious = nil, nil
-        lane.forgedSince, lane.forgedCount = nil, nil
-    end
-    if sequence <= lane.sequence then return false end
-    lane.sequence = sequence
-    lane.lastAt = now
-    sample.at = now
-    lane.jsPrevious, lane.js = lane.js, sample
-    return true
-end
-
-function WailsSessionSecurityPrivate.runtimeParityLuaSample(live)
-    local sample = { at = live.receivedAt }
-    if type(live.health) == 'number' then sample.health = live.health end
-    local weapon = tonumber(live.weapon)
-    if weapon and weapon == math.floor(weapon) then sample.weapon = weapon % 4294967296 end
-    sample.position = live.position
-    sample.camRot = live.camRot
-    if type(live.skip) == 'table' then
-        sample.model = live.skip.model
-        for _, key in ipairs(WailsSessionSecurityPrivate.runtimeParityFlags) do
-            sample[key] = live.skip[key] == true
-        end
-    end
-    return sample
-end
-
-function WailsSessionSecurityPrivate.runtimeParityAgrees(field, a, b, settled)
-    local limits = WailsSessionSecurityPrivate.runtimeParityLimits
-    if field == 'position' then
-        local dx, dy, dz = a.x - b.x, a.y - b.y, a.z - b.z
-        local distance = math.sqrt(dx * dx + dy * dy + dz * dz)
-        return distance <= (settled and limits.positionStableMeters or limits.positionDivergenceMeters)
-    end
-    if field == 'camRot' then
-        local tolerance = settled and limits.angleStableDegrees or limits.angleDivergenceDegrees
-        return math.abs((a.z - b.z + 180) % 360 - 180) <= tolerance and math.abs(a.x - b.x) <= tolerance
-    end
-    return a == b
-end
-
-function WailsSessionSecurityPrivate.describeRuntimeParityValue(field, value)
-    if field == 'position' then return ('%.1f,%.1f,%.1f'):format(value.x, value.y, value.z) end
-    if field == 'camRot' then return ('%.0f/%.0f'):format(value.x, value.z) end
-    if type(value) == 'number' then return ('%.0f'):format(value) end
-    return tostring(value)
-end
-
-function WailsSessionSecurityPrivate.judgeRuntimeParity(src, now, ban)
-    local P = WailsSessionSecurityPrivate
-    local limits = P.runtimeParityLimits
-    local lane = P.runtimeParityLane(src)
-    lane.watchSince = lane.watchSince or now
-    if lane.forged then
-        lane.forged, lane.forgedSince, lane.forgedCount = nil, nil, nil
-        if lane.forgedJudgedAt == nil
-            or P.timerElapsed(now, lane.forgedJudgedAt) >= P.telemetryClaimLimits.rejudgeMs
-        then
-            lane.forgedJudgedAt = now
-            ban(src, 'AntiNativeSpoof', 'A second source kept writing to the runtime parity lane')
-        end
-        return
-    end
-    if lane.token == nil then
-        if P.timerElapsed(now, lane.watchSince) >= limits.bindDeadlineMs then
-            lane.watchSince = now
-            P.disconnectClientSession(src, '[WailsAC]\nClient protection lane missing.\nPlease reconnect.')
-        end
-        return
-    end
-    local live = clientLiveState[src]
-    local luaFresh = type(live) == 'table' and type(live.receivedAt) == 'number'
-        and P.timerElapsed(now, live.receivedAt) <= limits.freshMs
-    if P.timerElapsed(now, lane.lastAt) >= limits.silenceMs then
-        if luaFresh then
-            lane.lastAt = now
-            P.disconnectClientSession(src, '[WailsAC]\nClient protection lane stopped.\nPlease reconnect.')
-        end
-        return
-    end
-    if luaFresh and (lane.lua == nil or lane.lua.at ~= live.receivedAt) then
-        lane.luaPrevious, lane.lua = lane.lua, P.runtimeParityLuaSample(live)
-    end
-    local lua, luaPrevious, js, jsPrevious = lane.lua, lane.luaPrevious, lane.js, lane.jsPrevious
-    local comparable = luaFresh and lua ~= nil and luaPrevious ~= nil and js ~= nil and jsPrevious ~= nil
-        and P.timerElapsed(now, js.at) <= limits.freshMs
-        and P.timerElapsed(lua.at, luaPrevious.at) <= limits.pairGapMs
-        and P.timerElapsed(js.at, jsPrevious.at) <= limits.pairGapMs
-    local armed = lane.armed
-    if armed == nil then
-        armed = {}
-        lane.armed = armed
-    end
-    local kinds, structured = P.runtimeParityKinds, P.runtimeParityStructured
-    for _, field in ipairs(P.runtimeParityFields) do
-        local different = false
-        if comparable then
-            local a, b, c, d = luaPrevious[field], lua[field], jsPrevious[field], js[field]
-            if a ~= nil and b ~= nil and c ~= nil and d ~= nil then
-                if structured[field] then
-                    different = not (field == 'camRot' and (a.scriptCam or b.scriptCam or c.scriptCam or d.scriptCam))
-                        and P.runtimeParityAgrees(field, a, b, true)
-                        and P.runtimeParityAgrees(field, c, d, true)
-                        and not P.runtimeParityAgrees(field, b, d, false)
-                else
-                    different = a == b and c == d and b ~= d
-                end
-            end
-        end
-        if different or armed[field] then
-            local confirmed = P.observeTelemetryDivergence(src, kinds[field], different, now, limits.spanMs)
-            armed[field] = different and not confirmed
-            if confirmed then
-                ban(src, 'AntiNativeSpoof', ('Lua runtime reported %s=%s while the independent runtime read %s'):format(
-                    field,
-                    P.describeRuntimeParityValue(field, lua[field]),
-                    P.describeRuntimeParityValue(field, js[field])
-                ))
-                return
-            end
-        end
-    end
-end
 -- END client telemetry vs. OneSync divergence
 
 local function isClientDetectionReady(src)
@@ -13230,18 +12998,6 @@ AddEventHandler('wails:bootstrapCompromised', function(primitiveName)
         src,
         ('[WailsAC]\nClient runtime could not be admitted (%s).\nPlease reconnect.'):format(primitive)
     )
-end)
-
-RegisterServerEvent('wails:runtimeParity')
-AddEventHandler('wails:runtimeParity', function(token, sequence, data)
-    local src = tonumber(source)
-    if not src or src <= 0 then return end
-    local now = GetGameTimer()
-    if not allowRequest(src, 'runtimeparity') then
-        WailsSessionSecurityPrivate.noteRuntimeParityForgery(src, now)
-        return
-    end
-    WailsSessionSecurityPrivate.acceptRuntimeParitySample(src, token, sequence, data, now)
 end)
 
 RegisterServerEvent('wails:nativeTampered')
@@ -18076,10 +17832,6 @@ end)()
                     ban(src, 'AntiAttachStateSpoof', 'Client kept reporting an attached ped while the replicated ped was free')
                 end
             end
-        end
-
-        if activeFor(src, 'AntiNativeSpoof', now) then
-            P.judgeRuntimeParity(src, now, ban)
         end
 
         local live = clientLiveState[src]
