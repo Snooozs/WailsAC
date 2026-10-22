@@ -60,6 +60,9 @@ test('an ORDER BY column that an equality fixes does not need the index to give 
   assert.equal(ev({ eq: ['x'] }, [idx(['other'])], ['x']).sort, 'covered', 'nothing to sort by when every ordering column is constant, even without a usable index')
   assert.equal(ev({ eq: ['lic'] }, [idx(['lic', 'at'])], ['at', 'id']).sort, 'partial', 'a free column after the covered one is sorted within ties')
   assert.equal(ev({ eq: ['lic', 'id'] }, [idx(['lic', 'at'])], ['id', 'at']).sort, 'covered')
+  assert.equal(ev({ eq: ['b'], range: ['d'] }, [idx(['d', 'b', 'a'])], ['d', 'a']).sort, 'covered', 'an equality column in the middle of the index does not break the order')
+  assert.equal(ev({ eq: ['a', 'c'] }, [idx(['a', 'b', 'c', 'o'])], ['b', 'o']).sort, 'covered', 'the same after an equality prefix: (a, b, c, o) with a and c fixed orders by b, o')
+  assert.equal(ev({ eq: ['a'] }, [idx(['a', 'b', 'c', 'o'])], ['b', 'o']).sort, 'partial', 'but c is free here, so only b is given')
 })
 
 test('ORDER BY: partial when the index gives the start of the order and the rest is a sort within ties', () => {

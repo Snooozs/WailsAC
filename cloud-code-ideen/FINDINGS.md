@@ -226,9 +226,10 @@ admin page used by two people is not the same as one on the customer dashboard.
 
 ### F-021 Seven filters on large tables that no index serves — E3 (index facts, verdicts) + E2 (cadence and context read)
 `ideas/idea_014_index-coverage/INDEX-COVERAGE.md` replays the 44 migrations to the indexes the database really has
-and reduces 215 Prisma calls to their filter shape. The index facts and the verdicts agree with SQLite's planner on the
-same indexes; PostgreSQL itself was not run, and the production image is `postgres:16-alpine` (compose file, read), so
-no btree skip scan (that arrived in PostgreSQL 18, from memory of its notes) can rescue the second item.
+and reduces 215 Prisma calls to their filter shape. The index facts equal what a PostgreSQL 16.15 has after applying the 44 real migrations (`pg_index`, `pg_constraint`),
+and the verdicts agree with that server's planner and with SQLite's. The production image is `postgres:16-alpine`
+(compose file, read), the same major version, so no btree skip scan (PostgreSQL 18, from memory of its notes) can rescue the
+second item. Timings below are from a throwaway server with synthetic rows (`PG-MEASUREMENTS.md`, medians of five).
 - **`Ban` by `bannedAt` (4 sites).** `bannedAt >= 24 h ago` is counted in `GET /api/stats/global` (cached 15 s, shared by
   all dashboards), `GET /api/admin/ban-stats` (staff, uncached), `GET /v1/stats` (API-key endpoint, uncached) and the
   hourly metrics cycle in ingress. No index of `bans` starts with `bannedAt`: they lead with `licenseId` or are `expiresAt` alone. The
@@ -239,8 +240,13 @@ no btree skip scan (that arrived in PostgreSQL 18, from memory of its notes) can
 - **Hourly retention deletes** (`maintenance.ts:130,132`): `ServerMetrics` by `timestamp` and `DevLogBatch` by
   `createdAt`; both tables' indexes lead with `licenseId`. `server_metrics` gets one row per server per hour and is
   kept 90 days (constants read).
-Not claimed: any timing. There are no row counts here; whether any of these hurts depends on table size. Fix
-directions (not applied): `@@index([bannedAt])` and `@@index([value])` are additive but take a write lock on a large
+Measured (synthetic: 300 000 bans, 600 000 identifiers, 648 000 metric rows): counting the last 24 h of bans 87–128 ms
+as a Seq Scan, 3 ms with an index on `bannedAt`; the identifier lookup by `value` 96 ms as a Seq Scan, 0.11 ms with an
+index on `value` and **0.14 ms with the existing `(type, value)` index when `type` is added to the `where`** (`seed.ts` and the ingress
+simulator store values with their type prefix, E2; whether real resource data does the same and how the prefix maps to the
+enum is not checked); the hourly
+`server_metrics` delete reads all 648 000 rows (157 ms) to find nothing older than 90 days. These are not emergencies
+at this size; they grow linearly with the tables. Real row counts are unknown here. Fix directions (not applied): `@@index([bannedAt])` and `@@index([value])` are additive but take a write lock on a large
 table without `CONCURRENTLY`, which `AGENTS.md` Regel Nr. 4 puts behind an owner decision and a deploy slot; the stats
 endpoints could share the 15-second cache that `/api/stats/global` already has. 18 further scan sites are on small tables
 (`Version.isActive`, `ServerInfo.isOnline`, `License(isBanned, expiresAt)`) and are listed in the report only.
@@ -254,7 +260,10 @@ key (documented behaviour, E2, not executed here), so each of these reads `bans`
 index, and `bans` is one table for all customers. The `ON DELETE CASCADE` from `Player` is **dormant**: nothing in the
 Panel deletes a player, and the only license delete (`DELETE /api/admin/licenses/:id`, `admin.ts:880`) answers 409 `server_has_history` when the license
 has players or bans, so it would matter only for deletion outside the Panel or a future erase feature.
-`DevLogBatch.playerId` (SetNull) is the same shape with no include on it. Six smaller tables have the same gap on
+Measured: loading the bans of 500 players is a Seq Scan of 56 ms today and 5.6 ms with an index on `bans.playerId`.
+The dormant cascade is expensive: deleting the 500 players of one license took 29–30 s (300 000 bans, 100 000 dev-log
+batches), 17 s of it the `bans_playerId_fkey` check and 10 s the `dev_log_batches_playerId_fkey` one; an index on
+`bans.playerId` alone brings it to 9.9 s, the `dev_log_batches` key needs one too. `DevLogBatch.playerId` (SetNull) is the same shape with no include on it. Six smaller tables have the same gap on
 their user/license keys (`TicketMessage`, `ChatMessage`, `PendingPayment` ×2, `RedemptionKey`,
 `TemporaryServerAccess`) and are not worth a write lock. Fix direction (not applied): `@@index([playerId])` on `Ban`,
 subject to the same owner decision as F-021.
@@ -267,8 +276,11 @@ the longer index cannot. I read the declarations in `schema.prisma`: `Redemption
 `@@unique([licenseId, discordId])`); `BanIdentifier` and `BanIdentifierAlias` (`@@index([banId])` under
 `@@unique([banId, type, value])`); and `bans_licenseId_idx`, which only the database has (F-024). Dropping one leaves
 its foreign key indexed, because the longer index leads with the same column. Write amplification matters most on the
-identifier tables, which are written on every join and ban (`AGENTS.md`, "Panel-Schreiblast pro Join"). Not claimed:
-a measured saving. Fix direction (not applied): remove the `@@index` lines and add `DROP INDEX` migrations.
+identifier tables, which are written on every join and ban (`AGENTS.md`, "Panel-Schreiblast pro Join"). Measured:
+50 000 inserts into a table with a unique constraint took 530 ms and 800 ms with a duplicate index next to it (+50 %, about 5 µs
+per row). The affected tables are small or written in small batches (`redemption_keys`, `api_keys`, `pending_payments`,
+`members`, hourly `server_metrics`, a few `ban_identifiers` per ban), so this is housekeeping, not a hot spot. Fix direction
+(not applied): remove the `@@index` lines and add `DROP INDEX` migrations.
 
 ### F-024 `schema.prisma` and the migrations disagree about two indexes — E3 (replay) + E2 (migrations read)
 `bans_licenseId_idx` was created in the init migration and never dropped; `schema.prisma` does not declare it (it is

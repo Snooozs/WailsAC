@@ -5,7 +5,9 @@ what their role may not see, without turning player names into spreadsheet attac
 reads the whole table in one go?
 
 Status: **PASSED as a prototype.** Pure code plus a demo page; executed against synthetic data through the real
-Panel serializers. No route was added to the Panel, no database was used, no file was written outside this workspace.
+Panel serializers. No route was added to the Panel and no file was written outside this workspace. The `where`
+objects were also run against a **throwaway local PostgreSQL 16** with the real `bans` table (44 real migrations
+replayed); no production or customer database was touched.
 
 ## Problem
 
@@ -93,6 +95,8 @@ Run: `node --no-warnings --test "test/*.test.mjs"` (or `node tools/run-all-tests
 | **SQLite as the independent evaluator:** the in-memory evaluator (the one the demo page uses as its database) and SQLite return the same ids in the same order for about 400 random request shapes with and without cursor | executed |
 | State filters equal the Bans page's definition of active; active, revoked, expired partition the set; boundaries (expires exactly now, range ends inclusive) | executed |
 | Index analysis of the export's own queries against the real schema | executed (real Panel sources, read-only) |
+| **PostgreSQL 16 as the third evaluator** (`test/postgres.test.mjs`): the `where` objects, rendered to SQL, return the same ids in the same order as the in-memory evaluator for 300 random request shapes (with/without cursor) on the real `bans` table; reading in pages of 17 with the keyset cursor returns each of 300 bans exactly once, ties included | executed (synthetic rows, throwaway cluster) |
+| Plan shape of a deep page on 40 000 rows with the proposed index `(licenseId, bannedAt, id)`: the Prisma-expressible OR form is an index scan with a **Filter**, the row-value form `("bannedAt", id) < (…)` is an **Index Cond** | executed (plan only; timings in `ideas/idea_014_index-coverage/PG-MEASUREMENTS.md`) |
 | **Page in real Chromium:** tiers lock the reason column and network identifiers, the downloaded files equal the library output computed in Node for six request shapes (owner/member, bans/logs, CSV/JSONL, state, date range, byte order mark, IP/HWID), Python parses the CSV, hostile names are guarded, reversed range / empty result / row cap / failed data load show messages and disable download, 375 px has no sideways scroll, every control has a name. Screenshots in `reports/idea_010/` | executed |
 | **76 mutations** of `csv.ts`/`export.ts`/`where.ts` (each broken in a temp copy, the other tests run against it) | each caught (one equivalent mutation was removed, see below) |
 
@@ -109,8 +113,16 @@ with the intended meaning, so the builders needed explicit expectations.
   rate limiter configuration and permission wiring would decide the details. The permission (`MANAGE_BANS` for bans,
   `VIEW_LOGS` for logs) copies the read routes; a separate export permission is a product decision.
 * **Prisma was not involved.** The `where` objects are plain data; Prisma's reading of them (for example
-  `revokedAt: { not: null }`) is assumed to match the evaluator, which SQLite confirms only for SQL semantics.
-  ISO strings stand in for `Date` values.
+  `revokedAt: { not: null }`) is assumed to match the evaluator. SQLite and PostgreSQL confirm the SQL meaning of
+  the rendered conditions, not what Prisma would generate. ISO strings stand in for `Date` values.
+* **The keyset form Prisma can express is the slow one on deep pages.** Prisma has no row-value comparison, so the
+  proposal uses `bannedAt < t OR (bannedAt = t AND id < x)`. On the throwaway PostgreSQL the planner keeps that as an
+  index scan with a filter. Measured in `ideas/idea_014_index-coverage/PG-MEASUREMENTS.md` (one license with 100 000
+  bans, median of 5): a later page takes 67.6 ms with the proposed index `(licenseId, bannedAt, id)` (57.2 ms without
+  it, so the index does not help that form on deep pages), the same page as `("bannedAt", id) < (…)` through raw SQL
+  2.1 ms; the first page drops from 38.5 ms to 1.9 ms with the index. At export frequency (a few per hour, 100 000-row
+  cap, 500 rows per page) 60 ms per page is harmless; if exports ever get hot, use `$queryRaw` with the row-value
+  comparison. Numbers come from a synthetic table on a local server, not production hardware or data.
 * **Excel and LibreOffice were not run.** The formula guard follows the OWASP list (`= + - @`, tab, carriage return)
   and is checked against a CSV parser, not against a spreadsheet. A guarded cell shows a visible apostrophe in some
   programs; that is the price of the guard.

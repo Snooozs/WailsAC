@@ -3,8 +3,8 @@
 **Question it answers:** which detections produce bans that get revoked afterwards, and is that
 getting better or worse?
 
-Status: **PASSED as a prototype** (executed against synthetic data; PostgreSQL text not executed,
-nothing run against production, no real FXServer).
+Status: **PASSED as a prototype** (executed against synthetic data; the PostgreSQL text was executed on a throwaway
+PostgreSQL 16 against the real `bans` table, median included; nothing run against production, no real FXServer).
 
 ## Problem
 
@@ -85,19 +85,17 @@ from the workspace root).
 | Beta/enabled flags from the real production list and a real configuration object | executed (imports the production type module read-only) |
 | Invariants on random data (60 seeded rounds) | executed |
 | **SQLite aggregation equals `detectionHealth` on random data** including other licenses, anomalies and exact boundaries (60 rounds) | executed via `node:sqlite` |
+| **The PostgreSQL text equals `detectionHealth` on random data, the median included** (`percentile_cont`): a throwaway PostgreSQL 16.15 with the 44 real migrations applied, rows inserted into the real `bans` table, 60 rounds, > 100 groups compared and > 60 medians within 1e-6; the license filter leads an index of `bans` (EXPLAIN) | executed (PostgreSQL 16, synthetic rows) |
 | Fleet view aggregates counts, exposes no identifiers; one noisy license is not a fleet signal | executed |
 | Page in real Chromium: renders, sorts, filters, period change, fleet toggle, error state; no horizontal page overflow at 375 px | executed, screenshots in `reports/idea_004/` |
 | 9 mutations (24 h threshold, plain proportion instead of Wilson, negative durations, manual bans, window boundary, expired vs revoked, single-license fleet signal, SQL license filter, SQL boundary) | each caught by at least one test |
 
-Result of the last run: 12 tests, 12 pass, 0 fail.
+Result of the last run: 14 tests, 14 pass, 0 fail (12 without a local PostgreSQL: the two PostgreSQL tests skip and say so).
 
 ## Limits — read before trusting the numbers
 
-* The **PostgreSQL text was not executed** (no PostgreSQL server in this workspace). The SQLite
-  variant is the same logic in another dialect, and the *median* is not part of the SQL
-  differential test (SQLite has no `percentile_cont`); the median is computed in TypeScript and
-  covered by the hand-checked scenario. Before shipping, run the PostgreSQL text against a copy of
-  a database.
+* The PostgreSQL text was executed (see Verification) on a local PostgreSQL 16 and agrees with the TypeScript code; it
+  has not run on production data or a production-sized table, and the SQLite variant remains the cheaper test.
 * Data is **synthetic**. The thresholds (24 h, 5 bans, 0.20) are reasoned, not tuned on real bans.
 * `withoutEvidence` counts bans whose `evidenceUrl` is empty. `DELETE /bans/:id` removes the stored
   clip but writes only `revokedAt`/`revokedBy` (read in `bans.ts`), so the URL stays and the column

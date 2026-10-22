@@ -94,6 +94,7 @@ const MUTATIONS = [
   ['coverage', 'the worst verdict is the best one', 'RANK.indexOf(a) >= RANK.indexOf(b) ? a : b', 'RANK.indexOf(a) >= RANK.indexOf(b) ? b : a'],
   ['coverage', 'the first OR branch decides', 'for (const r of results) verdict = worst(verdict, r.verdict)', ''],
   ['coverage', 'a sort that is needed in one branch only is covered', "results.some((r) => r.sort === 'needed') ? 'needed'", "results.every((r) => r.sort === 'needed') ? 'needed'"],
+  ['coverage', 'an equality column inside the index breaks the order', "index.columns.slice(k).filter((c) => !eq.has(c))", "index.columns.slice(k)"],
   ['coverage', 'equality columns count in the ORDER BY', "const order = orderBy.filter((c) => !eq.has(c))", "const order = [...orderBy]"],
   ['coverage', 'a fully constant ORDER BY still needs a sort', "verdict === 'point' || order.length === 0 || best?.sortCovered", "verdict === 'point' || best?.sortCovered"],
   ['coverage', 'the order is covered from any position of the index', "while (matched < order.length && after[matched] === order[matched]) matched++", "matched = order.filter((c) => after.includes(c)).length"],

@@ -8,7 +8,7 @@ Updated: 2026-10-22 07:20 Europe/Berlin (session started 04:03, deadline 14:00).
 - IDEA-002 Console Explainer + Redactor — PASSED (27 tests).
 - IDEA-003 Contract Lint — PASSED (22 tests); found **F-001** (license_watermark push can never be
   delivered), patch 0001 prepared and `git apply --check`-verified, not applied.
-- IDEA-004 Detection Health — PASSED (12 tests; SQL differential in SQLite; PostgreSQL text not executed).
+- IDEA-004 Detection Health — PASSED (14 tests; SQL differential in SQLite and in a throwaway PostgreSQL 16 incl. the median).
 - IDEA-005 Player Investigation Timeline — PASSED (17 tests).
 - IDEA-006 Configuration change history — PASSED (22 tests; replay-vs-stored-state property test,
   33 mutations, real-Chromium UI test with three viewers). Produced F-015 (lost update on the
@@ -21,12 +21,12 @@ Updated: 2026-10-22 07:20 Europe/Berlin (session started 04:03, deadline 14:00).
   Produced F-020 and upgraded F-013 (57 sites where a failed request looks like "no data"; 6 success toasts that
   fire before the answer; 10 unnamed icon buttons). `PANEL-SCAN.md`, `scan-baseline.json`.
 - IDEA-014 Index coverage — PASSED (tests incl. SQLite `EXPLAIN QUERY PLAN` as independent planner on 1500 random cases
-  and on every real OR-branch and foreign key; 122 mutations caught, the first round left 27 of 94 alive and led to
-  fixes). Replays the migrations to the real indexes, reads 215 Prisma calls. Produced F-021 (seven large-table
+  and on every real OR-branch and foreign key; 123 mutations caught, the first round left 27 of 94 alive and led to
+  fixes; PostgreSQL 16 planner as a second oracle, measured costs in `PG-MEASUREMENTS.md`). Replays the migrations to the real indexes, reads 215 Prisma calls. Produced F-021 (seven large-table
   scans), F-022 (`bans.playerId` unindexed, loaded by four includes), F-023 (nine redundant indexes), F-024 (two
   schema-vs-migration differences). `INDEX-COVERAGE.md`, `index-baseline.json`.
-- IDEA-010 Tier-aware export — PASSED (27 tests, 76 mutations caught; Python csv module as independent reader, SQLite as
-  evaluator for the where objects, real-Chromium page whose downloads equal the library output). Rows come from the
+- IDEA-010 Tier-aware export — PASSED (30 tests, 76 mutations caught; Python csv module as independent reader, SQLite and
+  PostgreSQL as evaluators for the where objects, real-Chromium page whose downloads equal the library output). Rows come from the
   real serializers so a role cannot export what it cannot see; formula guard for attacker-chosen player names; keyset
   pagination; POST so the audit ledger records it. Produced F-025 (GETs are never audited) and fed two fixes back into
   IDEA-014's sort model. The route is a proposal only.
@@ -43,8 +43,10 @@ Updated: 2026-10-22 07:20 Europe/Berlin (session started 04:03, deadline 14:00).
   *"Detection logic can cause false positives, unintended bans and server problems. New detections
   would stay disabled by default until tested in a controlled FXServer. Do you understand these risks
   and explicitly authorise me to write detection logic for <task> in cloud-code-ideen/?"*
-- No dependency installs; no `node_modules`; no real Lua; nothing was run against an FXServer, a
-  PostgreSQL server or production.
+- No dependency installs; no `node_modules`; no real Lua; nothing was run against an FXServer or production.
+  A **throwaway local PostgreSQL 16** (apt package present on this machine, `tools/tmp-postgres.mjs`: private
+  directory under /dev/shm, no listener, removed on exit) runs the real migrations on synthetic data; it never held
+  customer data and never connected to anything else.
 - Exploration-agent claims are pointers only (their line numbers were unreliable); see FINDINGS.
 - Open question for the owner: AGENTS.md says the default target is `main`; this session was assigned
   the branch `claude/beautiful-curie-o5ac3f` and only pushed there. No PR was opened.

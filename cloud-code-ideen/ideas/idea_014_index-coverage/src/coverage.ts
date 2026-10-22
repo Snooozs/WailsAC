@@ -25,7 +25,8 @@ export function evaluateBranch(branch: Branch, orderBy: readonly string[], index
     while (k < index.columns.length && eq.has(index.columns[k])) k++
     const rangeNext = k < index.columns.length && range.has(index.columns[k])
     if (k === 0 && !rangeNext) continue
-    const after = index.columns.slice(k)
+    // an index column fixed by an equality is a constant in the result, so it does not stand between two ordering columns
+    const after = index.columns.slice(k).filter((c) => !eq.has(c))
     let matched = 0
     while (matched < order.length && after[matched] === order[matched]) matched++
     const sortCovered = order.length > 0 && matched === order.length

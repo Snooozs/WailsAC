@@ -1,6 +1,5 @@
-// The aggregation as SQL. POSTGRES is what a route would run; SQLITE is the same logic in SQLite's
-// dialect and is what the tests execute against the TypeScript implementation (no PostgreSQL server
-// is available in this workspace, so the PostgreSQL text itself has NOT been executed).
+// The aggregation as SQL. POSTGRES is what a route would run (test/postgres.test.mjs runs it on a throwaway
+// PostgreSQL 16); SQLITE is the same logic in SQLite's dialect, the cheaper differential test.
 // Window and exclusions mirror detectionHealth(): bans in [now - windowDays, now], not 'Manuell'.
 
 export const POSTGRES = `

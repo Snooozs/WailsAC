@@ -4,12 +4,13 @@
 filter, which indexes are dead weight, and where do `schema.prisma` and the migrations disagree about what the
 database really has?
 
-Status: **PASSED as a prototype.** Run against the real sources (read-only). No database was used; the one
-independent check is SQLite's query planner on the same index set (see Verification).
+Status: **PASSED as a prototype.** Run against the real sources (read-only). The independent checks are a throwaway
+PostgreSQL 16 (the major version production runs, `tools/tmp-postgres.mjs`: private directory, no listener, removed on
+exit) that the real migrations are applied to, and SQLite's planner on the same index set. Nothing real was connected.
 
 ## Problem
 
-Nobody reads the indexes against the queries. `@@index([type, value])` looks like it serves a lookup by `value`;
+Nobody reads the indexes against the queries (the Panel's tests never run a database). `@@index([type, value])` looks like it serves a lookup by `value`;
 it does not (btree prefix rule). A comment in `routes/v1/index.ts` says exactly that it does ("a straightforward
 indexed lookup rather than a scan"). The first exploration listed index suspects as agent claims (E1), and
 `AGENTS.md` records one deferred index (`@@index([value])`) as a decision that needs a deploy slot, not as a measured
@@ -74,6 +75,22 @@ workspace must not touch.
 
 `INDEX-COVERAGE.md` lists every call that no index serves (also on small tables) and the index inventory per model.
 
+## Measured on a throwaway PostgreSQL 16 (synthetic rows, this sandbox)
+
+`scripts/measure.mjs` builds the real schema from the migrations, fills it (300 000 bans, 150 000 players, 600 000
+identifiers, 648 000 metric rows, 100 000 dev-log batches) and times the questions behind the findings; the result is
+`PG-MEASUREMENTS.md` (medians of five runs, warm cache). Orders of magnitude, not production latency:
+
+| question | today | with the index |
+|---|---|---|
+| count bans of the last 24 h | Seq Scan, 87–128 ms | Bitmap Index Scan on `bannedAt`, 3 ms |
+| identifier lookup by `value` alone | Seq Scan, 96 ms | 0.11 ms with an index on `value`; **0.14 ms with the existing `(type, value)` index if `type` is given** |
+| load the bans of 500 players (an `include`) | Seq Scan, 56 ms | 5.6 ms with an index on `bans.playerId` |
+| delete the 500 players of one license (cascade) | 29–30 s, of which `bans_playerId_fkey` 17 s and `dev_log_batches_playerId_fkey` 10 s | 9.9 s (the `dev_log_batches` key is still unindexed) |
+| hourly `DELETE FROM server_metrics WHERE timestamp < …` | Seq Scan over 648 000 rows, 157 ms | not measured with an index |
+| one export page of a 100 000-ban license | Sort over all its bans, 33–39 ms | 2 ms with `(licenseId, bannedAt, id)` for the first page; a deep page written as Prisma's `OR` keyset stays at 60–68 ms (index scan + filter), written as a row-value comparison 2 ms |
+| 50 000 inserts with a duplicate index next to a unique constraint | 530 ms | 800 ms with the duplicate (+50 %) |
+
 ## Verification
 
 Run: `node --no-warnings --test "test/*.test.mjs"` (or `node tools/run-all-tests.mjs` at the workspace root).
@@ -82,12 +99,15 @@ Run: `node --no-warnings --test "test/*.test.mjs"` (or `node tools/run-all-tests
 |---|---|
 | Schema, migration replay (order, drop, rename, constraints, partial, multi-line) and query extraction on hand-written inputs, including every operator, wrapper, cap and unknown shape | executed |
 | Prefix rule, ranking of several indexes, sort coverage, point lookups, worst-branch | executed |
-| **SQLite as an independent planner:** 1500 random index sets × query shapes (some indexes partial or unique, ORDER BY of one or two columns); the kind (`indexed`/`range-only`/`scan`) must equal SQLite's plan; a "sort covered" verdict must mean SQLite sorts nothing (neither `FOR ORDER BY` nor `FOR LAST TERM OF ORDER BY`), a "partial" verdict must mean SQLite forced onto that very index (`INDEXED BY`) sorts only the last terms; a point lookup needs no sort in SQLite either; non-vacuity counters for sorts, partial sorts, point sorts and partial indexes | executed (SQLite, not PostgreSQL) |
+| **The 44 real migrations are applied to PostgreSQL 16.15 from an empty database** (all apply); the replayed index set equals `pg_index` exactly (104 indexes: name, table, columns, unique, primary, partial); the 33 foreign keys the schema declares equal `pg_constraint` including their delete behaviour; "has a leading index" for each foreign key equals the planner's choice with sequential scans forbidden | executed (PostgreSQL 16, no data) |
+| **PostgreSQL's planner as the oracle for the verdicts:** all readable OR-branches of the real queries (≥ 180) agree; on 1500 random index sets × query shapes (tables with 20 000 rows and `ANALYZE`): whenever the analysis says `scan`, PostgreSQL finds no index with a constrained leading column; whenever it says `indexed` or `range-only`, a table that has *only* the chosen index is served exactly that way, and with all indexes present PostgreSQL still takes an equality prefix; a `covered` order needs no Sort and a `partial` order an Incremental Sort on a single-index table with sequential scans, bitmap scans (and for `covered` full sorts) forbidden | executed (PostgreSQL 16) |
+| Known divergence, pinned by a test: PostgreSQL uses a partial index when the query implies its predicate (`left_at IS NULL`); the analysis ignores partial indexes | executed |
+| **SQLite as a second independent planner:** 1500 random index sets × query shapes (some indexes partial or unique, ORDER BY of one or two columns); the kind (`indexed`/`range-only`/`scan`) must equal SQLite's plan; a "sort covered" verdict must mean SQLite sorts nothing (neither `FOR ORDER BY` nor `FOR LAST TERM OF ORDER BY`), a "partial" verdict must mean SQLite forced onto that very index (`INDEXED BY`) sorts only the last terms; a point lookup needs no sort in SQLite either; non-vacuity counters for sorts, partial sorts, point sorts and partial indexes | executed (SQLite, not PostgreSQL) |
 | Every readable OR-branch of the real queries (≥ 180) equals SQLite's plan on the migrated indexes; all 33 real foreign keys: "has a leading index" equals SQLite searching the child by that key | executed (real Panel sources, read-only) |
 | Counts equal independent text counts (models, indexes, Prisma call sites); the seven scans, two drifts, nine redundant indexes and several verdicts pinned from my own reading of the code and the migrations | executed / read by me |
 | Rules I1–I5, D1, D2, F1, X1 each fire on an invented world and stay quiet on the neighbouring case | executed |
 | Report and CLI: line-number-free keys, committed baseline equals the current result, ratchet fails only on worse | executed |
-| **122 mutations** of `schema/migrations/queries/coverage/analyze/sqlite/report` (each broken in a temp copy, the other tests run against it) | each caught |
+| **123 mutations** of `schema/migrations/queries/coverage/analyze/sqlite/report` (each broken in a temp copy, the other tests run against it) | each caught |
 
 The first round of mutation testing left 27 of 94 breaks undetected. That produced: tests for operators, wrappers and
 the 16-branch cap; a real analyzer test world; the rule that a point lookup needs no sort (SQLite agrees); partial
@@ -96,8 +116,10 @@ indexes that no longer hide behind the signature of a full index; an ORDER BY co
 
 ## Limits — read before trusting it
 
-* **PostgreSQL's planner was not run.** The verdict rests on the btree prefix rule. It differs from PostgreSQL
-  where the planner chooses a sequential scan although an index could serve (small tables, low selectivity), and on
+* **The verdict is the btree prefix rule, checked against PostgreSQL 16 on synthetic data, not against production.** A
+  `range-only` verdict means "an index can serve a range on its first column"; whether the planner prefers it depends on
+  selectivity (the random test shows cases where it takes another path). Partial indexes whose predicate the query implies
+  are used by PostgreSQL and ignored here (pinned). The rule also differs where the planner picks a sequential scan although an index could serve (small tables, low selectivity), and on
   **PostgreSQL 18, which added skip scans** for multicolumn btree indexes (from memory of its release notes, not checked here): a lookup by `value` on `(type, value)`
   could then be served when `type` has few distinct values. The production compose file pins `postgres:16-alpine`
   (E2), where the rule holds.
