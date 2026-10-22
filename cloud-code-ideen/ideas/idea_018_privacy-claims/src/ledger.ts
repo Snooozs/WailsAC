@@ -1,0 +1,173 @@
+// What a person decided when they last read the privacy policy against the code: for every sentence what kind of claim it is
+// and which checks speak to it (with a fingerprint of the exact words), what each check was found to say, and a decision for
+// every column and every host the code has. test/ledger.test.mjs fails when any of it no longer matches the policy or the
+// code, and the failure names the thing to look at again.
+import type { Verdict } from './checks.ts'
+
+export interface LedgerEntry {
+  id: string
+  /** Fingerprint of the sentence as it was reviewed. */
+  fp: string
+  /** code: checks exist; organizational / legal / external: nothing in this repository can show it; unchecked: could be, is not. */
+  kind: 'code' | 'organizational' | 'legal' | 'external' | 'unchecked'
+  checks?: string[]
+  note?: string
+}
+
+export const LEDGER: LedgerEntry[] = [
+  { id: '1.1', fp: 'f2b642ab7c48', kind: 'organizational', note: "who runs the service" },
+  { id: '1.2', fp: '7419920f3998', kind: 'organizational', note: "the contact channel; the Discord link in the footer is not checked" },
+  { id: '1.3', fp: '3b3a5fa7fc67', kind: 'legal', note: "roles of operator and server owner" },
+  { id: '2.1', fp: '283470a4feb9', kind: 'code', checks: ['no-third-party-scripts-fonts'] },
+  { id: '2.2', fp: '1c8174a16f9f', kind: 'organizational', note: "any web server sees the address it answers" },
+  { id: '2.3', fp: '3470c57cee94', kind: 'code', checks: ['browser-third-party-contacts'] },
+  { id: '3.1', fp: '02cbd83ae0f8', kind: 'code', checks: ['login-discord-only', 'no-password-storage'] },
+  { id: '3.2', fp: '133ddae8ac9a', kind: 'code', checks: ['profile-fields', 'oauth-tokens-stored'] },
+  { id: '3.3', fp: 'ce3f4967331d', kind: 'code', checks: ['guild-join-scope'] },
+  { id: '3.4', fp: 'd14c6a9aa9de', kind: 'code', checks: ['session-no-ip-ua'] },
+  { id: '3.5', fp: 'e637d237cfd6', kind: 'code', checks: ['twofactor-secret'] },
+  { id: '3.6', fp: '3bc19fcfc580', kind: 'code', checks: ['audit-with-ip-ua'] },
+  { id: '3.7', fp: '488af4138647', kind: 'legal', note: "legal basis" },
+  { id: '4.1', fp: '80b1e1c07048', kind: 'code', checks: ['license-fields'] },
+  { id: '4.2', fp: 'a61c9c7662c0', kind: 'code', checks: ['license-fields'] },
+  { id: '5.1', fp: '57df6972d2cd', kind: 'code', checks: ['identifier-types'] },
+  { id: '5.2', fp: 'c0f61d1242f4', kind: 'code', checks: ['player-history-fields'] },
+  { id: '5.3', fp: '1aa47303bf66', kind: 'code', checks: ['live-values-redis-only'] },
+  { id: '5.4', fp: '1dab2a001f9f', kind: 'code', checks: ['geo-no-ip', 'geo-retention'] },
+  { id: '5.5', fp: '5a16f89a43fd', kind: 'code', checks: ['vpn-lookup'] },
+  { id: '5.6', fp: 'fc34118a7473', kind: 'unchecked', note: "where evidence is recorded and stored is read in AGENTS.md only; no check written yet" },
+  { id: '5.7', fp: '564525d4469b', kind: 'legal', note: "purpose and legal basis" },
+  { id: '5.8', fp: 'e32b976b506d', kind: 'organizational', note: "what the server operator tells its players" },
+  { id: '5.9', fp: '948da9f6da55', kind: 'legal', note: "processing on behalf of the operator" },
+  { id: '6.1', fp: '232f85d39499', kind: 'external', note: "Discord and the bot store ticket content; Discord is not in this repository" },
+  { id: '6.2', fp: '4457fe49482c', kind: 'code', checks: ['ai-support-gated'] },
+  { id: '7.1', fp: '0094cbc71c57', kind: 'code', checks: ['browser-third-party-contacts', 'server-third-party-contacts'] },
+  { id: '7.2', fp: '5a1893fb2083', kind: 'code', checks: ['server-third-party-contacts'] },
+  { id: '7.3', fp: '27f4ff96b354', kind: 'code', checks: ['server-third-party-contacts'] },
+  { id: '7.4', fp: '81c0e24828e2', kind: 'code', checks: ['server-third-party-contacts'] },
+  { id: '7.5', fp: 'cfb412a701ba', kind: 'external', note: "the hosting provider is not named in the repository" },
+  { id: '7.6', fp: 'd5c73e7aa7fe', kind: 'legal', note: "transfer mechanisms" },
+  { id: '7.7', fp: '5c5db459c107', kind: 'organizational', note: "no sale of data; nothing in the code sells anything, nothing can prove it" },
+  { id: '8.1', fp: '1933b79ed6e7', kind: 'code', checks: ['retention-jobs'] },
+  { id: '8.2', fp: 'aefc4000ab6b', kind: 'code', checks: ['evidence-deleted-on-unban', 'revoked-bans-kept'] },
+  { id: '8.3', fp: '2c05368aa963', kind: 'code', checks: ['license-delete-cascades'] },
+  { id: '8.4', fp: '0cf67193548c', kind: 'code', checks: ['account-delete-leftovers', 'legacy-support-tables'] },
+  { id: '8.5', fp: '962955078e19', kind: 'external', note: "backups run from a deploy script and a timer on the server; their schedule and age are not in the repository" },
+  { id: '9.1', fp: 'c07738e75814', kind: 'legal', note: "rights under the GDPR" },
+  { id: '9.2', fp: '3b60c6bc698f', kind: 'organizational', note: "requests are handled by hand" },
+  { id: '9.3', fp: '67e92617ef1b', kind: 'legal', note: "supervisory authority" },
+  { id: '10.1', fp: '58498ed30506', kind: 'legal', note: "changes to the policy" },
+]
+
+/** What each check answered when the ledger was last reviewed. A different answer means the code or the text moved. */
+export const EXPECTED: Record<string, Verdict> = {
+  'login-discord-only': 'holds',
+  'no-password-storage': 'gap',
+  'profile-fields': 'holds',
+  'oauth-tokens-stored': 'gap',
+  'guild-join-scope': 'holds',
+  'session-no-ip-ua': 'holds',
+  'twofactor-secret': 'holds',
+  'audit-with-ip-ua': 'holds',
+  'license-fields': 'holds',
+  'identifier-types': 'holds',
+  'player-history-fields': 'holds',
+  'live-values-redis-only': 'holds',
+  'geo-no-ip': 'holds',
+  'geo-retention': 'gap',
+  'vpn-lookup': 'holds',
+  'evidence-deleted-on-unban': 'holds',
+  'revoked-bans-kept': 'gap',
+  'retention-jobs': 'holds',
+  'license-delete-cascades': 'holds',
+  'account-delete-leftovers': 'gap',
+  'legacy-support-tables': 'gap',
+  'no-third-party-scripts-fonts': 'holds',
+  'browser-third-party-contacts': 'gap',
+  'server-third-party-contacts': 'gap',
+  'ai-support-gated': 'holds',
+}
+
+/** The finding that records each gap (FINDINGS.md). */
+export const GAP_FINDING: Record<string, string> = {
+  'no-password-storage': 'F-034',
+  'oauth-tokens-stored': 'F-033',
+  'geo-retention': 'F-035',
+  'revoked-bans-kept': 'F-036',
+  'account-delete-leftovers': 'F-036',
+  'legacy-support-tables': 'F-036',
+  'browser-third-party-contacts': 'F-032',
+  'server-third-party-contacts': 'F-032',
+}
+
+export type ColumnClass = 'identity' | 'network' | 'credential' | 'content' | 'operational'
+export interface ColumnDecision { cls: ColumnClass; /** Sentences of the policy that cover it; empty: none does. */ covered: string[]; note: string }
+
+/** One line per column that can hold something about a person (see inventory.ts for how they are found). */
+export const COLUMNS: Record<string, ColumnDecision> = {
+  'Account.accessToken': { cls: 'credential', covered: [], note: 'Discord OAuth access token, kept to add the user to the Discord server and to look up the avatar (F-033)' },
+  'Account.accountId': { cls: 'identity', covered: ['3.2'], note: 'the Discord account id, "your Discord account link"' },
+  'Account.idToken': { cls: 'credential', covered: [], note: 'OAuth id token, stored by the sign-in library (F-033)' },
+  'Account.password': { cls: 'credential', covered: [], note: 'a password hash for accounts from before the Discord-only sign-in; the text says there are no passwords (F-034)' },
+  'Account.refreshToken': { cls: 'credential', covered: [], note: 'Discord OAuth refresh token, used to renew the guild-join permission (F-033)' },
+  'APIKey.accessKey': { cls: 'operational', covered: [], note: 'public half of an API key the user creates' },
+  'APIKey.name': { cls: 'operational', covered: [], note: 'a label the user types' },
+  'APIKey.secretKeyHash': { cls: 'credential', covered: [], note: 'hash of the secret half of an API key' },
+  'AuditEvent.actorId': { cls: 'identity', covered: ['3.6'], note: '"your account"' },
+  'AuditEvent.actorName': { cls: 'identity', covered: ['3.6'], note: '"your account"' },
+  'AuditEvent.ipAddress': { cls: 'network', covered: ['3.6'], note: '"your IP address"' },
+  'AuditEvent.metadata': { cls: 'content', covered: ['3.6'], note: 'details of the action, with secrets removed' },
+  'AuditEvent.userAgent': { cls: 'network', covered: ['3.6'], note: '"browser information"' },
+  'Ban.appealDiscordUrl': { cls: 'operational', covered: [], note: 'the server\'s own appeal channel' },
+  'Ban.bannedBy': { cls: 'identity', covered: ['5.2'], note: '"who banned"' },
+  'Ban.evidenceHash': { cls: 'operational', covered: [], note: 'hash of the evidence clip' },
+  'Ban.evidenceUrl': { cls: 'operational', covered: ['5.6'], note: 'the address of the evidence clip' },
+  'Ban.reason': { cls: 'content', covered: ['5.2'], note: '"ban records (reason, …)"' },
+  'Ban.revokedBy': { cls: 'identity', covered: [], note: 'the staff name that lifted the ban; the text names who banned, not who lifted' },
+  'BanIdentifier.value': { cls: 'identity', covered: ['5.1', '5.2'], note: 'the identifiers (including the IP) a ban covers' },
+  'BanIdentifierAlias.value': { cls: 'identity', covered: ['5.1', '5.2'], note: 'identifiers learned after a ban matched' },
+  'ChatMessage.content': { cls: 'content', covered: [], note: 'community chat of the old panel; no code reads or writes it (F-036)' },
+  'Coupon.code': { cls: 'operational', covered: [], note: 'a discount code' },
+  'DevLogBatch.encryptedKey': { cls: 'credential', covered: [], note: 'the encrypted key of an encrypted developer log batch' },
+  'EventRoute.eventName': { cls: 'operational', covered: [], note: 'the name of a game event' },
+  'License.appealDiscordUrl': { cls: 'operational', covered: [], note: 'the server\'s appeal channel' },
+  'License.bannerUrl': { cls: 'operational', covered: [], note: 'an image address the owner sets' },
+  'License.banReason': { cls: 'content', covered: [], note: 'why Wails suspended the license' },
+  'License.licenseKey': { cls: 'credential', covered: ['4.1'], note: 'the license' },
+  'License.serverIp': { cls: 'network', covered: ['4.1'], note: '"the server\'s public IP address"' },
+  'License.serverName': { cls: 'operational', covered: ['4.1'], note: '"the server name"' },
+  'License.configuration': { cls: 'operational', covered: ['4.1'], note: 'the detection switches' },
+  'License.settings': { cls: 'content', covered: ['4.1'], note: '"its settings": webhook addresses and the identifiers of staff in bypass groups can be in here' },
+  'ServerInfo.health': { cls: 'operational', covered: ['4.2'], note: 'self-check results of the resource' },
+  'ServerInfo.securityCoverage': { cls: 'operational', covered: ['4.2'], note: 'resource names, hashes and event names' },
+  'DevLogBatch.severityCounts': { cls: 'operational', covered: [], note: 'counts of log lines by severity' },
+  'VersionBundle.files': { cls: 'operational', covered: [], note: 'the files of a release' },
+  'Member.discordId': { cls: 'identity', covered: ['4.1'], note: '"the members … you assign"' },
+  'Member.displayName': { cls: 'identity', covered: ['4.1'], note: '"the members … you assign"' },
+  'PendingPayment.deliveredLicenseKey': { cls: 'credential', covered: [], note: 'the license a payment delivered; payments are switched off' },
+  'Player.playerName': { cls: 'identity', covered: ['5.1'], note: '"the player name"' },
+  'PlayerIdentifier.value': { cls: 'identity', covered: ['5.1'], note: 'the identifiers, including the IP, hardware ids and client fingerprints' },
+  'PlayerSession.dropReason': { cls: 'content', covered: ['5.2'], note: 'why a player left' },
+  'RedemptionKey.code': { cls: 'credential', covered: [], note: 'a code that creates a license' },
+  'RedemptionKey.discordId': { cls: 'identity', covered: [], note: 'the Discord id of whoever asked the bot for a trial code; stays on the row (F-036)' },
+  'ServerLog.message': { cls: 'content', covered: ['5.2'], note: '"server log lines that mention the player"' },
+  'ServerLog.playerName': { cls: 'identity', covered: ['5.2'], note: '"server log lines that mention the player"' },
+  'Session.ipAddress': { cls: 'network', covered: ['3.4'], note: 'emptied when a session is created' },
+  'Session.token': { cls: 'credential', covered: ['3.4'], note: 'the session cookie' },
+  'Session.userAgent': { cls: 'network', covered: ['3.4'], note: 'emptied when a session is created' },
+  'Ticket.title': { cls: 'content', covered: [], note: 'panel tickets of the old panel; no code reads or writes it (F-036)' },
+  'TicketMessage.content': { cls: 'content', covered: [], note: 'panel tickets of the old panel; no code reads or writes it (F-036)' },
+  'TicketTranscript.authorName': { cls: 'identity', covered: [], note: 'copy of a ticket author\'s name, no link to the account (F-036)' },
+  'TicketTranscript.deletedByName': { cls: 'identity', covered: [], note: 'the staff name that deleted a ticket (F-036)' },
+  'TicketTranscript.messages': { cls: 'content', covered: [], note: 'copy of a ticket\'s messages, no link to the account (F-036)' },
+  'TicketTranscript.title': { cls: 'content', covered: [], note: 'copy of a ticket title (F-036)' },
+  'TwoFactor.backupCodes': { cls: 'credential', covered: [], note: 'backup codes stored next to the secret; the text names only the secret' },
+  'TwoFactor.secret': { cls: 'credential', covered: ['3.5'], note: '"the secret needed for it"' },
+  'User.email': { cls: 'identity', covered: ['3.2'], note: '"email address"' },
+  'User.image': { cls: 'identity', covered: ['3.2'], note: '"avatar URL"' },
+  'User.legacyKeyLookupHash': { cls: 'credential', covered: [], note: 'lookup hash of an anonymous account key from the earlier sign-in (F-034)' },
+  'User.name': { cls: 'identity', covered: ['3.2'], note: '"display name"' },
+  'User.username': { cls: 'identity', covered: ['3.2'], note: '"username"' },
+  'Verification.identifier': { cls: 'operational', covered: [], note: 'what a one-time verification is for; filled by the sign-in library' },
+  'Verification.value': { cls: 'credential', covered: [], note: 'a one-time verification value' },
+}

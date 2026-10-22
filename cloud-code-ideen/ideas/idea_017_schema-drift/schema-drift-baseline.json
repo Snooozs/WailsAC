@@ -1,0 +1,28 @@
+{
+  "entries": [
+    {
+      "kind": "index_extra",
+      "table": "bans",
+      "object": "bans_licenseId_idx",
+      "severity": "warn"
+    },
+    {
+      "kind": "column_nullability",
+      "table": "coupons",
+      "object": "validLatestVersions",
+      "severity": "warn"
+    },
+    {
+      "kind": "enum_order",
+      "table": "",
+      "object": "IdentifierType",
+      "severity": "info"
+    },
+    {
+      "kind": "index_not_expressible",
+      "table": "player_sessions",
+      "object": "player_sessions_one_open_per_player",
+      "severity": "info"
+    }
+  ]
+}

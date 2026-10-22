@@ -373,6 +373,88 @@ code as long as no row is written with NULL; the difference is that a developer 
 migration they did not ask for. Also reported, harmless: the enum `IdentifierType` lists its values in another order in the
 schema than the database has them (`ALTER TYPE … ADD VALUE` appends).
 
+### F-032 The privacy policy does not name four hosts the browser may contact, nor the Steam API that receives a player's Steam ID — E2 (code and text read; IDEA-018's checks executed on the real files)
+The Content-Security-Policy (`apps/web/lib/content-security-policy.ts`) lets a logged-in visitor's browser contact
+`docs.fivem.net` (`img-src`; the Models page hotlinks vehicle, ped and weapon pictures, `lib/gta-models.ts`) and, for the Globe
+page, `basemaps.cartocdn.com`, `tiles.basemaps.cartocdn.com` and `gibs.earthdata.nasa.gov` (`connect-src`; style, tiles and
+imagery). Section 2 of `/privacy` names one third party the browser talks to (Discord's image servers, for profile pictures) and
+section 7 lists recipients; none of the four appears in either. These requests carry the visitor's address like any other.
+On the server side, `ingress-api/src/handlers.ts:977` (`handleCheckSteamBan`) sends a joining player's Steam ID64 to
+`api.steampowered.com` when a server has the Steam-ban check on and a key is configured (the code comment says the call is made
+there so the key does not ship in every customer's resource); section 7 names Discord, Google, NVIDIA and ipinfo.app as
+recipients and not Steam (section 5 lists Steam only as one of the identifiers received). **As deployed today that call is not
+made**: the compose file never passes `STEAM_API_KEY` to the ingress container (F-037), so the handler returns "not banned"
+before it reaches Steam; the sentence would be needed once the key is passed. AGENTS.md records the hosts and an
+unchecked CARTO licence question; it does not record that `/privacy` is silent about them, and it says the VPN lookup is in the
+text, which it is. Not a legal opinion: which of these a policy must name is for the owner (and a lawyer) to say; the finding is
+the factual difference between what the code contacts and what the page lists. IDEA-018's ledger closes it by itself once a
+sentence in section 2 or 7 names each host (the checks read the text).
+
+### F-033 Discord access, refresh and id tokens are stored and used, and the policy's list of stored profile fields has none of them — E2
+`Account` (`schema.prisma:63`) has `accessToken`, `refreshToken`, `idToken` and `scope`; `auth.ts` does not set the sign-in
+library's `encryptOAuthTokens`, and three files read them (`lib/discord-guild-join.ts` renews the token and adds the user to the
+Wails Discord, `lib/session-avatar.ts` and `lib/discord.ts` look up the avatar). Section 3 of `/privacy` lists "Discord account
+link, username, display name, email address and avatar URL" and that sign-in asks for permission to add the user to the Discord
+server; it does not say that the tokens that permission produces are kept. Whether the tokens are stored in plain text in
+the database cannot be told from the code alone (the library's default is plain), only that the application does not turn
+encryption on.
+
+### F-034 "We have no passwords" — the schema and `auth.ts` still handle password hashes — E2
+`Account.password` exists, `auth.ts` configures `emailAndPassword.password.hash/verify` with a comment saying the hooks let
+two-factor verification check "passwords stored before the Discord-only switch", and `User.legacyKeyLookupHash` holds a lookup
+hash for anonymous and imported account keys. New sign-ins cannot create a password (e-mail sign-in is off), so the sentence is
+true for them; for older accounts it depends on whether such rows exist, which only a look at the database can show (not done,
+and not to be done here). The ledger flags the sentence as a gap for as long as the code path exists and the sentence says it
+does not.
+
+### F-035 The map position is shown for 15 minutes and stored for up to 24 hours; the VPN answer is cached for 6 hours — E2
+Section 5 says the country and blurred position are kept "while the player is online and for 15 minutes after joining". The Globe
+page reads only players who are online or joined in the last 15 minutes (`GLOBE_RECENT_JOIN_WINDOW_MS`), but
+`ingress-api/src/globe-store.ts` sets a 24-hour expiry on the whole Redis hash each time any player of that server is recorded
+(`GEO_HASH_TTL_SECONDS`), and the entries of players who left are removed earlier only when somebody opens the Globe page
+(`pruneStaleGeo`, `routes/globe.ts`). So a record can outlive the displayed window by up to a day. The record is `{ c, la, lo, t }`
+(country, blurred latitude and longitude, time; confirmed from the type and the single write), no address. The VPN answer is cached
+for 6 hours under a SHA-256 digest of the address (`vpnCacheKey`), which makes "checked every time a player joins" more cautious
+than the code; the digest is not mentioned. Redis only, nothing in PostgreSQL.
+
+### F-036 What stays after a ban is lifted, an account is deleted, or the old panel tickets and chat were switched off — E2
+Lifting a ban (console command or panel) deletes its evidence first and marks the row revoked; nothing deletes the `Ban` row or its
+`BanIdentifier`/`BanIdentifierAlias` rows (identifiers including IP and hardware ids) before the license itself goes. Deleting a
+user cascades their sessions, accounts, two-factor secret, API keys, tickets and chat messages, but `Member.displayName` and
+`Member.discordId` stay (the `userId` link is set to null), `RedemptionKey.discordId` stays on the row, and `TicketTranscript`
+holds author names and message texts as plain copies with no link to the account. The panel tickets and chat were removed in
+October (AGENTS.md, rule 4: the tables stay); no code reads, writes or deletes `Ticket`, `TicketMessage`, `TicketTranscript` or
+`ChatMessage` any more, so whatever rows they hold are kept without end. Section 8 says ban records are kept "as long as the ban
+exists", account data "until the account is deleted" and names the audit log as the exception; it mentions none of the above.
+Whether the old tables hold rows in production was not looked at.
+
+### F-037 `STEAM_API_KEY` is documented for ingress-api and never passed to its container, so the Steam ban check cannot work in production — E2 (compose, example and code read; IDEA-019's rules executed on them)
+`Panel/.env.production.example:97` says: "AntiSteamBan (server.lua). Steam Web API key for GetPlayerBans, used by ingress-api's
+checkSteamBan handler. Missing/empty fails open to 'not banned' - never an outage." `ingress-api/src/handlers.ts:56` reads
+`process.env.STEAM_API_KEY ?? ""` and `:973` returns `{ vacBanned: false }` when it is empty. `docker-compose.prod.yml` lists
+twelve variables for the `ingress-api` service and `STEAM_API_KEY` is not one of them; the file has no `env_file:` and
+`deploy-remote.sh` runs `docker compose --env-file .env.production -f …`, which only feeds `${…}` substitution inside the compose
+file. So whatever the operator writes after `STEAM_API_KEY=` in `.env.production`, the container never sees it, the handler
+always answers "not banned", and a server with `AntiSteamBan` switched on gets no Steam ban check at all (the failure is silent
+by design: fail-open). What this does not show: the running container's environment was not inspected (no access, and none
+sought), and a different compose file on the host could differ from the committed one. Also a privacy side effect, in F-032:
+as long as the key is not passed, no Steam ID leaves the system. The fix is one line under `ingress-api: environment:`
+(`STEAM_API_KEY: ${STEAM_API_KEY:-}`); it is a compose change and a deploy (rule 4), so it is not proposed as a patch here.
+IDEA-019 reports it as the one **error** of its run.
+
+### F-038 Smaller disagreements between the code, the compose file and the example — E2
+Found by IDEA-019's rules E1–E5; none stops anything, each is a place where an operator or a later change can be misled.
+`DEVLOG_PRIVATE_KEY` is substituted by the compose file (`:219`, the key that decrypts staff-only developer logs) and appears in
+no example, `PRODUCTION.md` or README: nobody setting up a second instance is told about it, and unset it becomes an empty
+string and the feature is off. `WEB_URL` is read by `server/src/lib/discord-webhooks.ts:83` (links in Discord embeds) with the
+default `https://wailsac.eu`; the compose file passes `WEB_ORIGIN: ${WEB_URL},…` and not `WEB_URL`, so a deployment on another
+domain gets embeds that link to `wailsac.eu`. `PANEL_API_URL: ${API_URL}` is passed without a default while the code falls back
+with `??`: if `API_URL` were left empty the empty string beats the fallback (harmless today because `BETTER_AUTH_URL` needs the
+same value). `INGRESS_URL` is listed in the example and used by nothing (the compose file hard-codes `http://ingress-api:3002`).
+`TURN_REALM` is passed to `server`, which never names it (coturn uses it). `EVIDENCE_PENDING_MAX_BYTES`, `GEOIP_DB_DIR`,
+`GOOGLE_DRIVE_ROOT_FOLDER`, `DISCORD_CUSTOMER_ROLE_ID`, `NEXT_PUBLIC_DISCORD_URL` and `NEXT_PUBLIC_SITE_URL` can only have their
+code defaults in production because nothing passes them (info).
+
 ## Reported, not verified (E1) — check before acting
 
 - **Rate limiting gaps** (agent): checkout, players search (unanchored `ILIKE`), Discord lookup
