@@ -428,7 +428,7 @@ October (AGENTS.md, rule 4: the tables stay); no code reads, writes or deletes `
 exists", account data "until the account is deleted" and names the audit log as the exception; it mentions none of the above.
 Whether the old tables hold rows in production was not looked at.
 
-### F-037 `STEAM_API_KEY` is documented for ingress-api and never passed to its container, so the Steam ban check cannot work in production — E2 (compose, example and code read; IDEA-019's rules executed on them)
+### F-037 `STEAM_API_KEY` is documented for ingress-api and never passed to its container, so the Steam ban check cannot work in production — E3 (the committed compose file resolved by `docker compose config`) + E2 (example and code read)
 `Panel/.env.production.example:97` says: "AntiSteamBan (server.lua). Steam Web API key for GetPlayerBans, used by ingress-api's
 checkSteamBan handler. Missing/empty fails open to 'not banned' - never an outage." `ingress-api/src/handlers.ts:56` reads
 `process.env.STEAM_API_KEY ?? ""` and `:973` returns `{ vacBanned: false }` when it is empty. `docker-compose.prod.yml` lists
@@ -440,7 +440,10 @@ by design: fail-open). What this does not show: the running container's environm
 sought), and a different compose file on the host could differ from the committed one. Also a privacy side effect, in F-032:
 as long as the key is not passed, no Steam ID leaves the system. The fix is one line under `ingress-api: environment:`
 (`STEAM_API_KEY: ${STEAM_API_KEY:-}`); it is a compose change and a deploy (rule 4), so it is not proposed as a patch here.
-IDEA-019 reports it as the one **error** of its run.
+IDEA-019 reports it as the one **error** of its run, and its `test/docker.test.mjs` re-checks the mechanism with Docker's own reader: `docker compose config`
+(no daemon needed, run with an empty environment and made-up values for every substituted variable, including `STEAM_API_KEY=SYN_STEAM_API_KEY`) resolves
+the `ingress-api` service without `STEAM_API_KEY`, and no value of any service contains the made-up key. The same test shows that IDEA-019's compose
+reader agrees with Docker on all eight services (environment keys, build argument keys and 51 values).
 
 ### F-038 Smaller disagreements between the code, the compose file and the example — E2
 Found by IDEA-019's rules E1–E5; none stops anything, each is a place where an operator or a later change can be misled.

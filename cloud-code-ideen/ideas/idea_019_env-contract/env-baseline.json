@@ -1,0 +1,88 @@
+{
+  "entries": [
+    {
+      "rule": "E1",
+      "service": "ingress-api",
+      "name": "STEAM_API_KEY",
+      "severity": "error"
+    },
+    {
+      "rule": "E1",
+      "service": "server",
+      "name": "WEB_URL",
+      "severity": "warn"
+    },
+    {
+      "rule": "E2",
+      "service": "server",
+      "name": "DEVLOG_PRIVATE_KEY",
+      "severity": "warn"
+    },
+    {
+      "rule": "E3",
+      "service": "(example)",
+      "name": "INGRESS_URL",
+      "severity": "warn"
+    },
+    {
+      "rule": "E3",
+      "service": "(example)",
+      "name": "STEAM_API_KEY",
+      "severity": "warn"
+    },
+    {
+      "rule": "E5",
+      "service": "ingress-api",
+      "name": "PANEL_API_URL",
+      "severity": "warn"
+    },
+    {
+      "rule": "E1",
+      "service": "ingress-api",
+      "name": "EVIDENCE_PENDING_MAX_BYTES",
+      "severity": "info"
+    },
+    {
+      "rule": "E1",
+      "service": "ingress-api",
+      "name": "EVIDENCE_UPLOAD_BUDGET_BYTES_PER_HOUR",
+      "severity": "info"
+    },
+    {
+      "rule": "E1",
+      "service": "ingress-api",
+      "name": "GEOIP_DB_DIR",
+      "severity": "info"
+    },
+    {
+      "rule": "E1",
+      "service": "ingress-api",
+      "name": "GOOGLE_DRIVE_ROOT_FOLDER",
+      "severity": "info"
+    },
+    {
+      "rule": "E1",
+      "service": "server",
+      "name": "DISCORD_CUSTOMER_ROLE_ID",
+      "severity": "info"
+    },
+    {
+      "rule": "E1",
+      "service": "web",
+      "name": "NEXT_PUBLIC_DISCORD_URL",
+      "severity": "info"
+    },
+    {
+      "rule": "E1",
+      "service": "web",
+      "name": "NEXT_PUBLIC_SITE_URL",
+      "severity": "info"
+    },
+    {
+      "rule": "E4",
+      "service": "server",
+      "name": "TURN_REALM",
+      "severity": "info"
+    }
+  ]
+}

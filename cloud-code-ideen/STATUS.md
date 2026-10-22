@@ -1,6 +1,6 @@
 # STATUS
 
-Updated: 2026-10-22 07:20 Europe/Berlin (session started 04:03, deadline 14:00).
+Updated: 2026-10-22 10:55 Europe/Berlin (session started 04:03, deadline 14:00).
 
 ## Done (all committed and pushed to `claude/beautiful-curie-o5ac3f`)
 - Workspace, PROJECT-MAP, FINDINGS (22 confirmed items, rest marked as reported), IDEEN-REGISTER.
@@ -30,11 +30,26 @@ Updated: 2026-10-22 07:20 Europe/Berlin (session started 04:03, deadline 14:00).
   real serializers so a role cannot export what it cannot see; formula guard for attacker-chosen player names; keyset
   pagination; POST so the audit ledger records it. Produced F-025 (GETs are never audited) and fed two fixes back into
   IDEA-014's sort model. The route is a proposal only.
-- Total at the last full run: see `reports/last-test-run.json` (expected 207 pass, 0 fail).
+- IDEA-015 Migration safety linter — PASSED (320/320 mutations caught; 69 fixtures; the lock mode and rewrite of 40 statements measured
+  on a throwaway PostgreSQL 16). Produced F-026 (a migration changes every license's configuration without raising `policyRevision`),
+  F-027 (the CI deploy migrates an empty database, two migrations fail on a table with rows), F-028 (`unique_account_and_member`
+  is additive in name and narrowing in effect).
+- IDEA-016 License expiry guard — PASSED (173/173 mutations caught; the ingress boundary executed with the real modules). Produced F-029
+  (no dashboard state for an ended license, end printed without a time zone) and a proposal; F-030 (three different Discord invite links).
+- IDEA-017 Schema drift — PASSED (219/219 mutations caught: 201 pure, 18 on PostgreSQL). Produced F-031.
+- IDEA-018 Privacy claims ledger — PASSED (95 non-mutation tests, 418/418 mutations caught; 42 sentences, 25 checks: 17 hold, 8 gaps;
+  65 PII-candidate columns, every third-party host decided). Produced F-032..F-036 (policy vs code), `PRIVACY-CLAIMS.md`, `SUGGESTED-WORDING.md`.
+- IDEA-019 Environment contract — PASSED (110 tests, 367/367 mutations caught; the compose reader equals `docker compose config`
+  on all 8 services and 51 values). Produced **F-037** (`STEAM_API_KEY` never reaches the ingress container, so the Steam ban check
+  cannot work in the compose deployment; the one error of its run) and F-038. `ENV-CONTRACT.md`, `env-baseline.json`.
+- Total at the last full run: see `reports/last-test-run.json` (refresh with `node tools/run-all-tests.mjs`; the number in that file is the one that counts).
 
 ## In progress / next (in this order)
-1. Migration safety linter (AGENTS.md Regel Nr. 4 for `migrations/`: additive only, lock hazards, data changes to customer tables, header claim vs content; reuses idea_014's SQL splitter); then docs-vs-routes drift linter for the public `/v1` API, license-expiry / trial-end impact checker, ingress-api route/WebSocket matrix; then ideas from the register that are still DISCOVERED.
-2. More F-00x patches only where a confirmed bug has a small, `git apply --check`-verified fix.
+1. Refresh `reports/last-test-run.json` (`node tools/run-all-tests.mjs`) and keep the register current.
+2. Candidates not started: docs-vs-routes drift for the public `/v1` API, ingress-api WebSocket message matrix (what each message type needs in
+   `ws.ts`, `handlers.ts`, `work-rate-limits.ts` and `ws-protocol.ts`), a Redis key and TTL ledger (keys written in `ingress-api`/`server` against
+   the privacy text and the maintenance job), more ideas from the register that are still DISCOVERED.
+3. More F-00x patches only where a confirmed bug has a small, `git apply --check`-verified fix.
 
 ## Blockers and scope limits
 - **Anti-cheat detections are not built.** AGENTS.md rule 2 requires an explicit double confirmation
@@ -46,7 +61,8 @@ Updated: 2026-10-22 07:20 Europe/Berlin (session started 04:03, deadline 14:00).
 - No dependency installs; no `node_modules`; no real Lua; nothing was run against an FXServer or production.
   A **throwaway local PostgreSQL 16** (apt package present on this machine, `tools/tmp-postgres.mjs`: private
   directory under /dev/shm, no listener, removed on exit) runs the real migrations on synthetic data; it never held
-  customer data and never connected to anything else.
+  customer data and never connected to anything else. `docker compose config` (client only, no daemon, empty environment, made-up
+  values) is used as a parser oracle for the compose file in IDEA-019; no container was started.
 - Exploration-agent claims are pointers only (their line numbers were unreliable); see FINDINGS.
 - Open question for the owner: AGENTS.md says the default target is `main`; this session was assigned
   the branch `claude/beautiful-curie-o5ac3f` and only pushed there. No PR was opened.
