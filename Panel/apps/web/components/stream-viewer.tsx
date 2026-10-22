@@ -3,22 +3,20 @@
 import { useEffect, useRef, useState } from "react";
 import { VideoOff } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 import { Card, CardContent } from "@/components/ui/card";
 import { StreamPlayerActions } from "@/components/stream-player-actions";
 import { StreamPlayerStats } from "@/components/stream-player-stats";
-import { useStreamViewer } from "@/lib/webrtc/use-stream-viewer";
+import { useStreamViewer, type StreamFailure } from "@/lib/webrtc/use-stream-viewer";
 
 const STREAM_METRIC_REFRESH_MS = 3_000;
-const STREAM_REFRESH_HINT_DELAY_MS = 10_000;
+const STREAM_RETRY_HINT_DELAY_MS = 10_000;
 
-function StreamConnectingPlaceholder() {
-  const [showRefreshHint, setShowRefreshHint] = useState(false);
+function StreamConnectingPlaceholder({ onRetry }: { onRetry: () => void }) {
+  const [showRetry, setShowRetry] = useState(false);
 
   useEffect(() => {
-    const hintTimer = window.setTimeout(
-      () => setShowRefreshHint(true),
-      STREAM_REFRESH_HINT_DELAY_MS
-    );
+    const hintTimer = window.setTimeout(() => setShowRetry(true), STREAM_RETRY_HINT_DELAY_MS);
 
     return () => window.clearTimeout(hintTimer);
   }, []);
@@ -30,8 +28,35 @@ function StreamConnectingPlaceholder() {
         className="size-12 animate-spin rounded-full border-[3px] border-red-500/20 border-t-red-500"
       />
       <span className="text-sm font-medium text-white/70">
-        {showRefreshHint ? "Please refresh the panel." : "Connecting, please wait"}
+        {showRetry ? "Still connecting…" : "Connecting, please wait"}
       </span>
+      {showRetry ? (
+        <Button type="button" size="sm" variant="outline" onClick={onRetry}>
+          Retry now
+        </Button>
+      ) : null}
+    </div>
+  );
+}
+
+function StreamFailedPlaceholder({
+  failure,
+  onRetry,
+}: {
+  failure: StreamFailure | null;
+  onRetry: () => void;
+}) {
+  return (
+    <div className="flex flex-col items-center gap-3" role="alert">
+      <VideoOff className="size-6 text-muted-foreground/40" />
+      <span className="text-sm font-medium text-white/70">
+        {failure === "no_relay"
+          ? "The relay server is full or unreachable."
+          : "Could not connect to this player."}
+      </span>
+      <Button type="button" size="sm" variant="outline" onClick={onRetry}>
+        Reconnect
+      </Button>
     </div>
   );
 }
@@ -69,7 +94,7 @@ export function StreamViewer({
    *  fixed 16:9 grid cell. */
   large?: boolean;
 }) {
-  const { stream, status, markVideoFrameReady } = useStreamViewer(
+  const { stream, status, failure, markVideoFrameReady, retry } = useStreamViewer(
     licenseId,
     { playerId, playerLicense, connectionEpoch, resourceBootId },
     true
@@ -165,9 +190,9 @@ export function StreamViewer({
           />
         ) : null}
         {!videoHasRenderedFrame && !streamUnavailable ? (
-          <StreamConnectingPlaceholder />
+          <StreamConnectingPlaceholder onRetry={retry} />
         ) : !videoHasRenderedFrame ? (
-          <VideoOff className="size-6 text-muted-foreground/40" />
+          <StreamFailedPlaceholder failure={failure} onRetry={retry} />
         ) : null}
         <div className="absolute left-2 top-2 z-10 flex items-center gap-2 border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-semibold tabular-nums shadow-sm backdrop-blur-sm">
           <span className="text-emerald-400">FPS {displayedFps ?? "—"}</span>

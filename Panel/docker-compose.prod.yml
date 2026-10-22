@@ -99,7 +99,7 @@ services:
       - "--realm=${TURN_REALM}"
       - "--listening-port=3478"
       - "--min-port=49160"
-      - "--max-port=49200"
+      - "--max-port=49359"
       - "--external-ip=${TURN_EXTERNAL_IP}"
       # The relay is reachable by every dashboard viewer with valid credentials, and all viewers
       # share one TURN username, so peers are limited instead of users (no user-quota). Without
@@ -118,7 +118,7 @@ services:
     ports:
       - "3478:3478"
       - "3478:3478/udp"
-      - "49160-49200:49160-49200/udp"
+      - "49160-49359:49160-49359/udp"
     # Own network: the relay needs only its published ports. Off the application network, a
     # compromised relay cannot reach Redis or Postgres.
     networks: [turn]

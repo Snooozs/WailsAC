@@ -426,6 +426,7 @@ local WailsSessionSecurityPrivate = {
     evidenceAckWindowChunks = 1,
     webrtcClientSessions = {},
     webrtcMaxActiveStreams = 4,
+    webrtcEvictMinAgeMs = 20000,
     webrtcMaxInFlight = 1,
     webrtcMaxQueuedEvents = 32,
     webrtcMaxQueuedBytes = 1024 * 1024,
@@ -15202,6 +15203,28 @@ function WailsSessionSecurityPrivate.pruneWebrtcStreams(src, now)
     return state
 end
 
+function WailsSessionSecurityPrivate.evictStaleWebrtcStream(src, state, now)
+    local oldestId, oldestAge = nil, nil
+    for streamId, stream in pairs(state.streams) do
+        local age = WailsSessionSecurityPrivate.timerElapsed(now, stream.createdAt or stream.lastSeenAt)
+        if age >= WailsSessionSecurityPrivate.webrtcEvictMinAgeMs
+            and (oldestAge == nil or age > oldestAge)
+        then
+            oldestId, oldestAge = streamId, age
+        end
+    end
+    if oldestId == nil then return false end
+    if not sendSecureControl(src, 'webrtc_stop_stream', { streamId = oldestId }) then return false end
+    WailsSessionSecurityPrivate.purgeWebrtcQueueForStream(state, oldestId)
+    state.streams[oldestId] = nil
+    state.streamCount = math.max(0, state.streamCount - 1)
+    logDev(('webrtc: evicted stale stream %s for %s to make room'):format(
+        tostring(oldestId),
+        tostring(src)
+    ))
+    return true
+end
+
 function WailsSessionSecurityPrivate.registerWebrtcStream(src, streamId)
     if not WailsSessionSecurityPrivate.validWebrtcStreamId(streamId) then
         return nil, 'invalid stream id'
@@ -15226,10 +15249,12 @@ function WailsSessionSecurityPrivate.registerWebrtcStream(src, streamId)
         if stream.phase == 'signaling' then stream.lastSeenAt = now end
         return stream
     end
-    if state.streamCount >= WailsSessionSecurityPrivate.webrtcMaxActiveStreams then
+    if state.streamCount >= WailsSessionSecurityPrivate.webrtcMaxActiveStreams
+        and not WailsSessionSecurityPrivate.evictStaleWebrtcStream(src, state, now)
+    then
         return nil, 'active stream limit reached'
     end
-    stream = { lastSeenAt = now, phase = 'signaling' }
+    stream = { lastSeenAt = now, createdAt = now, phase = 'signaling' }
     state.streams[streamId] = stream
     state.streamCount = state.streamCount + 1
     return stream

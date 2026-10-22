@@ -745,6 +745,22 @@ Panel/
   serialisierte Idle-Freigabe mit erneuter Prüfung der aktiven und anlaufenden Streams, statt die
   Capture-Quelle unnötig auf 720p umzubauen. Die Seite ist nur per `tsc --noEmit`/`eslint` geprüft, kein
   echter Browser-Test.
+  **TURN-Kapazität (2026-10-22, von Claude; nicht ausgerollt, nie gegen einen FXServer gelaufen).** Der Viewer
+  nutzt seit `9b4ec3e1` nur noch das Relay (`iceTransportPolicy: relay`), Multistream hängt damit allein an
+  coturn. Ein `iceCandidatePoolSize` über 0 öffnet beim Erzeugen der PeerConnection so viele TURN-Allocations
+  (gemessen in Chromium 152: 10 statt 1) und coturn hatte nur 41 Relay-Ports: wenige Streams ließen den
+  Viewer ohne Relay-Kandidaten, nur der 12-s-Timeout meldete das. Heute: Pool 0 auf Viewer und NUI,
+  Relay-Range 49160-49359 (`docker-compose.prod.yml`, Test pinnt Range und Publish gemeinsam), der Viewer
+  bricht ohne Relay-Kandidat sofort ab (`failure: "no_relay"`), wartet vor dem dritten Versuch 2 s und hat
+  einen Retry-Knopf statt „Please refresh the panel“; alle Signaling-Aufrufe haben ein 10-s-Timeout, weil
+  ein hängender Stop sonst den nächsten Start desselben Spielers blockiert (`pendingStops`). Die NUI beendet
+  einen Stream, der 40 s nach dem Start nicht `connected` ist (`STREAM_CONNECT_DEADLINE_MS`, Backstop für einen
+  verlorenen Stop, sonst hielt er Capture, Server-Slot und TURN-Ports bis zum Spielneustart), und `server.lua`
+  räumt bei erreichtem Limit (4 pro Spieler) den ältesten Stream ab 20 s Alter ab, statt jeden Start still
+  abzulehnen. **Ausrollen:** Panel-Web zuerst (Pool 0 und Retry wirken sofort), coturn-Recreate trennt laufende
+  Streams und braucht die Firewall-Freigabe der ganzen Range auf dem Host, NUI/`server.lua` erst mit dem
+  nächsten Resource-Release. **Offen:** Livetest, ob FiveMs CEF den Pool genauso anlegt; coturn-Logs
+  (Allocation-Fehler 508) zeigen, ob die Range bei euch wirklich voll war.
 
 **Payments (Heleket, nicht Stripe):** Shop (`/dashboard/shop`) und API-Key-Upgrades laufen über
 Heleket, einen Krypto-only-Payment-Gateway – bewusste Entscheidung gegen Stripe/generische

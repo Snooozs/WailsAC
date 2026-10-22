@@ -31,8 +31,8 @@ services:
       - "--realm=wails.local"
       - "--listening-port=3478"
       - "--min-port=49160"
-      - "--max-port=49200"
+      - "--max-port=49359"
     ports:
       - "3478:3478"
       - "3478:3478/udp"
-      - "49160-49200:49160-49200/udp"
+      - "49160-49359:49160-49359/udp"

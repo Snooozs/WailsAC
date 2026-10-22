@@ -2665,6 +2665,12 @@
   // Only heartbeat-recovery streams carry a probe id. Keeping it alongside the connection means
   // normal staff multistreams never emit liveness evidence by accident.
   const heartbeatProbeStreams = new Map(); // streamId -> { probeId, healthChecks }
+  // A stream that never reaches "connected" (viewer gone, stop lost, relay unreachable) otherwise
+  // keeps the 1080p capture, its server-side slot and its TURN allocations until the game
+  // restarts: the connection stays new/connecting, which none of the state handlers below ends.
+  // The Panel's own attempt gives up after 12 s, so this is only the backstop for a lost stop.
+  const STREAM_CONNECT_DEADLINE_MS = 40000;
+  const streamConnectDeadlines = new Map(); // streamId -> timeout
   // Toggling a card off and straight back on is the normal Multistream workflow. Releasing the
   // shared capture the instant the last viewer leaves made every such restart pay a full canvas +
   // WebGL hook + captureStream rebuild - and the hook needs its own warmup before it delivers real
@@ -2690,6 +2696,23 @@
       releaseMultistreamCaptureWhenIdle(requestedStreams, activeConnections)
         .catch((err) => console.error('[Wails] Failed to release idle multistream capture:', err));
     }, MULTISTREAM_IDLE_RELEASE_DELAY_MS);
+  }
+
+  function clearStreamConnectDeadline(streamId) {
+    const timer = streamConnectDeadlines.get(streamId);
+    if (timer !== undefined) clearTimeout(timer);
+    streamConnectDeadlines.delete(streamId);
+  }
+
+  function armStreamConnectDeadline(streamId) {
+    clearStreamConnectDeadline(streamId);
+    streamConnectDeadlines.set(streamId, setTimeout(() => {
+      streamConnectDeadlines.delete(streamId);
+      if (!requestedStreams.has(streamId)) return;
+      const pc = activeConnections.get(streamId);
+      if (pc && pc.connectionState === 'connected') return;
+      stopStream(streamId, 'connect_timeout');
+    }, STREAM_CONNECT_DEADLINE_MS));
   }
 
   function log(...args) {
@@ -2721,10 +2744,12 @@
     ];
 
     const finalIceServers = iceServers && iceServers.length ? [...stunServers, ...iceServers] : stunServers;
+    // Pool size 0: every pooled session opens its own TURN allocation as soon as the connection is
+    // constructed (10 for this connection, measured), and the relay has a limited port range.
     const pc = new RTCPeerConnection({
       iceServers: finalIceServers,
       iceTransportPolicy: 'all',
-      iceCandidatePoolSize: 10,
+      iceCandidatePoolSize: 0,
       bundlePolicy: 'max-bundle',
       rtcpMuxPolicy: 'require',
     });
@@ -2749,6 +2774,7 @@
         const timer = connectionDisconnectTimers.get(streamId);
         if (timer) clearTimeout(timer);
         connectionDisconnectTimers.delete(streamId);
+        clearStreamConnectDeadline(streamId);
         reportHeartbeatProbeHealth(streamId);
       }
       if (pc.connectionState === 'disconnected') {
@@ -2828,6 +2854,7 @@
   async function handleStartStream(streamId, iceServers, probeId) {
     requestedStreams.add(streamId);
     cancelMultistreamIdleRelease();
+    armStreamConnectDeadline(streamId);
     if (iceServers && iceServers.length) streamIceServers.set(streamId, iceServers);
     if (!pendingRemoteIceCandidates.has(streamId)) pendingRemoteIceCandidates.set(streamId, []);
     if (typeof probeId === 'string' && probeId.length > 0 && probeId.length <= 128) {
@@ -2946,6 +2973,7 @@
     log('stopping stream', streamId, 'reason:', reason);
 
     requestedStreams.delete(streamId);
+    clearStreamConnectDeadline(streamId);
     const disconnectTimer = connectionDisconnectTimers.get(streamId);
     if (disconnectTimer) clearTimeout(disconnectTimer);
     connectionDisconnectTimers.delete(streamId);
