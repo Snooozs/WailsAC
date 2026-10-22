@@ -1,11 +1,11 @@
-# Checkpoint — 2026-10-22 ~05:15 Europe/Berlin
+# Checkpoint — 2026-10-22 ~05:35 Europe/Berlin
 
 Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "In progress / next" in STATUS.
 
-- Completed: IDEA-001 to 006 (ideas/idea_00N_*), docs; the last commit is on the branch.
+- Completed: IDEA-001 to 007 (ideas/idea_00N_*), docs; the last commit is on the branch.
 - Key result: F-001 + patches/0001 (license_watermark allow-list). Verify with
   `node --no-warnings ideas/idea_003_contract-lint/bin/lint.mjs ..` (exit 1 until patch applied).
-- Run all tests: `node tools/run-all-tests.mjs` (expects 128 pass at this checkpoint).
+- Run all tests: `node tools/run-all-tests.mjs` (expects 179 pass at this checkpoint).
 - Tools: tools/serve.mjs, strip-ts.mjs, browser.mjs (global Playwright), load-panel-module.mjs
   (imports real Panel TS read-only through a resolver hook; maps `./x.js` to `x.ts`), run-all-tests.mjs,
   wails-theme.css.
@@ -18,4 +18,10 @@ Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "In progres
   output for leaked key names; an `ignored` attempt and a route label can name a hidden setting; a
   mutation that survives may be an equivalent mutant (dead defence), pin it with a synthetic helper
   instead of deleting the check; audit bodies are what was submitted, not what the server kept.
-- Next: IDEA-007 (route guard matrix generator), then IDEA-008 / IDEA-010.
+- IDEA-007 lessons: execute the real modules under stubs as ground truth for a static extractor (a recording
+  `express`, tagged callables so argument identity survives); a mutation that survives can mean the test itself is
+  vacuous (a renamed helper left the chain broken, so the depth limit was never exercised); `plain object[key]`
+  lookups hit Object.prototype names, use hasOwn; stop traversal inside the access primitives or every route reads
+  as admin-aware; TypeScript comes from /opt/node-tools here (Panel declares ^5).
+- Next: IDEA-008 (panel state/a11y scanner) or IDEA-010 (tier-aware export); both reuse tools/load-panel-module.mjs
+  and the TypeScript loader in ideas/idea_007_route-matrix/src/sources.ts.

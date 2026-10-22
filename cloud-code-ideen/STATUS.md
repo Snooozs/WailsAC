@@ -1,9 +1,9 @@
 # STATUS
 
-Updated: 2026-10-22 ~05:15 Europe/Berlin (session started 04:03, deadline 14:00).
+Updated: 2026-10-22 ~05:35 Europe/Berlin (session started 04:03, deadline 14:00).
 
 ## Done (all committed and pushed to `claude/beautiful-curie-o5ac3f`)
-- Workspace, PROJECT-MAP, FINDINGS (17 confirmed items, rest marked as reported), IDEEN-REGISTER.
+- Workspace, PROJECT-MAP, FINDINGS (21 confirmed items, rest marked as reported), IDEEN-REGISTER.
 - IDEA-001 server.cfg Doctor + IP pin advisor — PASSED (28 tests, static).
 - IDEA-002 Console Explainer + Redactor — PASSED (27 tests).
 - IDEA-003 Contract Lint — PASSED (22 tests); found **F-001** (license_watermark push can never be
@@ -13,10 +13,14 @@ Updated: 2026-10-22 ~05:15 Europe/Berlin (session started 04:03, deadline 14:00)
 - IDEA-006 Configuration change history — PASSED (22 tests; replay-vs-stored-state property test,
   33 mutations, real-Chromium UI test with three viewers). Produced F-015 (lost update on the
   configuration save routes), F-016 (what the audit ledger can show), F-017 (types comment vs code).
-- Total at the last full run: 128 pass, 0 fail (`reports/last-test-run.json`).
+- IDEA-007 Route guard matrix — PASSED (51 tests; real route modules and real index.ts run under stubs match
+  the extracted registrations; 38 mutations caught). Produced F-012b (unreachable duplicate route), F-018 (API key
+  needs only membership, dormant), F-019 (unbounded ban list). `ROUTE-MATRIX.md` and `route-matrix.json` are the
+  matrix of the Panel as checked out.
+- Total at the last full run: see `reports/last-test-run.json` (expected 179 pass, 0 fail).
 
 ## In progress / next (in this order)
-1. IDEA-007 route guard matrix generator, IDEA-008 panel state/a11y scanner, IDEA-010 tier-aware export.
+1. IDEA-008 panel state/a11y scanner, IDEA-010 tier-aware export; then ideas from the register that are still DISCOVERED.
 2. More F-00x patches only where a confirmed bug has a small, `git apply --check`-verified fix.
 
 ## Blockers and scope limits

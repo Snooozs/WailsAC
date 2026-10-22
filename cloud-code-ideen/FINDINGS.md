@@ -111,12 +111,21 @@ See IDEA-003: C01 (protocol), C03 (message kinds), C04 (release files), C05 (bun
   no such label (grep over `app/` and `components/` finds it only in the docs page). The IP card is
   titled "Server-IP" (E1).
 - IP change lock (E1): owners can change the IP once per 7 days and the first pin starts the timer; docs and bot say nothing.
+- `routes/v1/index.ts` comments (E2): `/stats` says it differs from `GET /api/stats/global`, "which scopes to the
+  caller's own licenses", but `routes/stats.ts` is network-wide on purpose (owner decision 2026-10-03, comment
+  there); the same file points to a `routes/public.ts` that does not exist.
 
 ### F-012 Dead or unreachable panel code — E2
 `components/command-palette.tsx` has no importer anywhere in `app/`, `components/`, `lib/` or `hooks/`.
 `RedemptionKeyManager` sends only `search` (`lib/api/client.ts` `getRedemptionKeys`) although the
 server paginates (E1: default 20), so the admin sees at most 20 keys while the header shows the
 total (E1).
+
+### F-012b A second route registration that can never run, with ~50 lines of retired code behind it — E3 (tool) + E2
+`routes/admin.ts` registers `POST /admin/versions/bundle` twice (lines 729 and 738). The first answers
+`410 zip_upload_retired` and never calls `next()`, so the second handler (with its multer upload and the
+`/* c8 ignore */` compatibility block after an unconditional `return`) is unreachable. Found by rule R2 of
+`ideas/idea_007_route-matrix`; the comment at 739 says "Keep the route temporarily".
 
 ### F-013 A failed fetch looks like "no data" on the bans page — E2 (bans) / E1 (rest)
 `server/[serverId]/bans/page.tsx` has no `isError`/`error` handling at all (grep). A failed request
@@ -168,6 +177,34 @@ comment says "the owner-only values are shown read-only". AGENTS.md matches the 
 sehen Webhooks maskiert"). Low severity (documentation only), but it matters for any new view: copy the
 code's behaviour or decide deliberately. IDEA-006 hides owner-only *changes* from members on purpose and
 documents that it is stricter than the page.
+
+### F-018 An API key needs only membership to be created, serves permissioned data, and outlives the membership — E2 (dormant)
+Found through the `license:member` class of the route matrix (`ideas/idea_007_route-matrix`).
+- `POST /api/api-keys` authorises with `getOwnedLicense`, which is the dashboard scope: the owner, **any**
+  member (even one with an empty permission list) or a staff member with a temporary window
+  (`lib/license-access.ts`, read). The comment in `routes/evidence.ts` records that exactly this level was
+  once the evidence gate and was raised to `MANAGE_BANS`.
+- A key reads, per `routes/v1/index.ts`, the license's active bans with identifiers (`/bans/recent`,
+  `/bans/search`, which also filters on the redacted `reason`, see F-002) and its players with all identifiers
+  (`/player/search`): the data behind `MANAGE_BANS` and `PLAYERS_LOOKUP`.
+- `apiAuthMiddleware` checks key status, license ban and license expiry only; it does not re-check that the
+  creator is still a member, and `DELETE /members/:id` (`routes/members.ts`) does not touch `APIKey`.
+- **Dormant:** `API_KEYS_ENABLED = false` in `routes/api-keys.ts` makes all four key routes answer 410, so
+  nobody can create one now. Keys minted while the feature was enabled would still authenticate on `/v1`;
+  whether any exist is not knowable from the code (E1, check the table).
+- Before re-enabling: require `getLicenseForPermission(..., "MANAGE_BANS")` plus `PLAYERS_LOOKUP` (or owner only)
+  at creation, and revoke or re-check keys when a member is removed. Not applied.
+
+### F-019 The active-ban list of a license is returned whole — E2 (route) + E3 (tool)
+`GET /api/licenses/:id/bans` (`routes/bans.ts:19`) calls `db.ban.findMany` without `take`, with
+`include: { player: true, identifiers: true }`, and serialises every active ban on each request (read).
+The route matrix lists 20 route registrations whose own file holds a `findMany` without `take`
+(`ROUTE-MATRIX.md`, note R5). Most read small fixed-size tables (versions, coupons, the caller's own API keys).
+The ban list is the one that grows with a customer's data: a new license collected 17 false bans in three days
+(`AGENTS.md`), and a revoked ban leaves the list but an active one stays until it expires. `/licenses/:id/counts`
+was added to spare the overview page this cost (comment in `licenses.ts`), so the ban page is the remaining
+unbounded read. Logs are capped (`take: 200`, no cursor; see the E1 "Large lists" item). Fix direction (not
+applied): a `take` plus cursor on this route and a page size in the Panel table.
 
 ## Reported, not verified (E1) — check before acting
 

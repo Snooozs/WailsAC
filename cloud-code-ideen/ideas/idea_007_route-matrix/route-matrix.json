@@ -1,0 +1,1247 @@
+{
+  "rows": [
+    {
+      "id": "ALL /api/auth/*splat",
+      "class": "public",
+      "chain": [],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/payments/webhook/heleket",
+      "class": "public",
+      "chain": [
+        "express.raw@route"
+      ],
+      "flags": [
+        "unaudited-mutation"
+      ],
+      "body": "signature:verifyHeleketSignature"
+    },
+    {
+      "id": "GET /api/stats/global",
+      "class": "session-only",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses",
+      "class": "scoped-list",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/server-info",
+      "class": "scoped-list",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id",
+      "class": "license:member+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/info",
+      "class": "license:member",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/health",
+      "class": "license:member+admin-gate",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/metrics",
+      "class": "license:member",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/counts",
+      "class": "license:MANAGE_BANS|PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "PATCH /api/licenses/:id",
+      "class": "license:CONFIGURATION+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:settingsSchema"
+    },
+    {
+      "id": "GET /api/licenses/:id/configuration",
+      "class": "license:CONFIGURATION",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/settings",
+      "class": "license:CONFIGURATION+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "PATCH /api/licenses/:id/settings",
+      "class": "license:CONFIGURATION+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:settingsSchemaV2"
+    },
+    {
+      "id": "PATCH /api/licenses/:id/policy",
+      "class": "license:CONFIGURATION+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:policyUpdateSchema"
+    },
+    {
+      "id": "PATCH /api/licenses/:id/configuration",
+      "class": "license:CONFIGURATION",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:configurationSchema"
+    },
+    {
+      "id": "GET /api/licenses/:id/players",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/players/:id",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/live-players",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/live-players/:serverId/stats",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/licenses/:id/live-players/:serverId/ban",
+      "class": "license:MANAGE_BANS",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:banLivePlayerSchema,liveSnapshotSchema"
+    },
+    {
+      "id": "POST /api/licenses/:id/live-players/:serverId/kick",
+      "class": "license:MANAGE_BANS",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:kickLivePlayerSchema,liveSnapshotSchema"
+    },
+    {
+      "id": "POST /api/licenses/:id/live-players/:serverId/message",
+      "class": "license:MANAGE_BANS",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:liveSnapshotSchema,messageLivePlayerSchema"
+    },
+    {
+      "id": "GET /api/licenses/:id/screenshots",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/live-players/:serverId/screenshot",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/licenses/:id/screenshots/lease",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/globe",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/globe/stats",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "PUT /api/licenses/:id/globe/allowed-countries",
+      "class": "license:CONFIGURATION+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:allowedCountriesSchema"
+    },
+    {
+      "id": "POST /api/licenses/:id/webrtc/request-stream",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:liveSnapshotSchema,requestStreamSchema"
+    },
+    {
+      "id": "POST /api/licenses/:id/webrtc/claim-heartbeat-liveness-probe",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:heartbeatProbeClaimSchema,liveSnapshotSchema"
+    },
+    {
+      "id": "POST /api/licenses/:id/webrtc/offer",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:liveSnapshotSchema,offerSchema,targetIdentitySchema"
+    },
+    {
+      "id": "POST /api/licenses/:id/webrtc/ice-candidate",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:iceCandidateSchema,liveSnapshotSchema,targetIdentitySchema"
+    },
+    {
+      "id": "POST /api/licenses/:id/webrtc/stop-stream",
+      "class": "license:PLAYERS_LOOKUP",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:liveSnapshotSchema,stopStreamSchema,targetIdentitySchema"
+    },
+    {
+      "id": "GET /api/licenses/:id/evidence/:captureId",
+      "class": "license:MANAGE_BANS",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/evidence/:captureId/:fileName",
+      "class": "license:MANAGE_BANS",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/licenses/:id/console/execute",
+      "class": "license:owner",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:executeSchema"
+    },
+    {
+      "id": "POST /api/licenses/:id/watermark/push",
+      "class": "license:owner",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/bans",
+      "class": "license:MANAGE_BANS",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/licenses/:id/bans",
+      "class": "license:MANAGE_BANS",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:createBanSchema,liveSnapshotSchema"
+    },
+    {
+      "id": "DELETE /api/bans/:id",
+      "class": "license:MANAGE_BANS",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/logs",
+      "class": "license:VIEW_LOGS",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/discord/lookup",
+      "class": "license:owner+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/discord/lookup/:discordId",
+      "class": "license:owner+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/licenses/:id/members",
+      "class": "license:owner+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/licenses/:id/members",
+      "class": "license:owner+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:addMemberSchema"
+    },
+    {
+      "id": "PATCH /api/members/:id",
+      "class": "license:owner+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:updateMemberPermissionsSchema"
+    },
+    {
+      "id": "DELETE /api/members/:id",
+      "class": "license:owner+admin-aware",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/api-keys",
+      "class": "user-scoped",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/api-keys",
+      "class": "license:member",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:createSchema"
+    },
+    {
+      "id": "DELETE /api/api-keys/:id",
+      "class": "user-scoped",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "PATCH /api/api-keys/:id/status",
+      "class": "user-scoped",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:updateStatusSchema"
+    },
+    {
+      "id": "GET /api/versions",
+      "class": "entitlement",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/versions/download",
+      "class": "entitlement",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/redeem",
+      "class": "user-scoped",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "schema:redeemSchema"
+    },
+    {
+      "id": "GET /api/payments/plans",
+      "class": "session-only",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/payments/plans/:planId/checkout",
+      "class": "user-scoped",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "schema:checkoutSchema"
+    },
+    {
+      "id": "GET /api/payments/:orderId/status",
+      "class": "user-scoped",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/admin/licenses/:id/temporary-access",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/admin/licenses/:id/temporary-access",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "schema:grantSchema"
+    },
+    {
+      "id": "DELETE /api/admin/licenses/:id/temporary-access",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/admin/system-metrics",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/admin/ban-stats",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/admin/servers/:licenseId/audit-events",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/admin/server-health",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/admin/devlogs",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/admin/redemption-keys",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/admin/redemption-keys",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "schema:createRedemptionKeysSchema"
+    },
+    {
+      "id": "DELETE /api/admin/redemption-keys/:id",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/admin/coupons",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "PATCH /api/admin/coupons/:id/toggle",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/admin/coupons",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "schema:createCouponSchema"
+    },
+    {
+      "id": "DELETE /api/admin/coupons/:id",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/admin/versions",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/admin/versions/:version/rollback",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "DELETE /api/admin/versions/:version",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/admin/versions",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "schema:upsertVersionSchema"
+    },
+    {
+      "id": "GET /api/admin/versions/:version/files",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/admin/versions/hotfix/files",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount",
+        "releaseFileUpload.array@route"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "schema:uploadReleaseFieldsSchema"
+    },
+    {
+      "id": "POST /api/admin/versions/:version/files",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount",
+        "releaseFileUpload.array@route"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "schema:uploadReleaseFieldsSchema"
+    },
+    {
+      "id": "DELETE /api/admin/versions/:version/files",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "schema:deleteReleaseFilesSchema"
+    },
+    {
+      "id": "POST /api/admin/versions/bundle",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/admin/versions/bundle",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount",
+        "bundleUpload.single@route"
+      ],
+      "flags": [
+        "shadowed-by-line-N"
+      ],
+      "body": "schema:uploadBundleFieldsSchema"
+    },
+    {
+      "id": "GET /api/admin/users",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "PATCH /api/admin/users/:id/toggle-ban",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "PATCH /api/admin/users/:id/toggle-admin",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "DELETE /api/admin/users/:id",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /api/admin/licenses",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "PATCH /api/admin/licenses/:id/toggle-ban",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "schema:toggleLicenseBanSchema"
+    },
+    {
+      "id": "DELETE /api/admin/licenses/:id",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/admin/licenses/:id/reset-ip",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /api/admin/licenses/:id/modify-duration",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "schema:modifyDurationSchema"
+    },
+    {
+      "id": "POST /api/admin/licenses/:licenseId/native-watch",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@mount"
+      ],
+      "flags": [],
+      "body": "schema:liveSnapshotSchema,nativeWatchSchema"
+    },
+    {
+      "id": "GET /api/admin/servers/:id/devlogs",
+      "class": "admin",
+      "chain": [
+        "requireTrustedOrigin@global",
+        "discordAuditMiddleware@global",
+        "requireAuth@global",
+        "requireAdmin@fall-through",
+        "requireAdmin@fall-through"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /v1/auth/verify",
+      "class": "api-key",
+      "chain": [
+        "apiAuthMiddleware@mount"
+      ],
+      "flags": [
+        "unaudited-mutation"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /v1/keys/usage",
+      "class": "api-key",
+      "chain": [
+        "apiAuthMiddleware@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /v1/stats",
+      "class": "api-key",
+      "chain": [
+        "apiAuthMiddleware@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /v1/bans/recent",
+      "class": "api-key",
+      "chain": [
+        "apiAuthMiddleware@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /v1/bans/search",
+      "class": "api-key",
+      "chain": [
+        "apiAuthMiddleware@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /v1/player/search",
+      "class": "api-key",
+      "chain": [
+        "apiAuthMiddleware@mount"
+      ],
+      "flags": [],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /v1/player/:identifier",
+      "class": "api-key",
+      "chain": [
+        "apiAuthMiddleware@mount"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "POST /internal/trial-keys",
+      "class": "shared-secret",
+      "chain": [
+        "requireTrialBotSecret@route"
+      ],
+      "flags": [
+        "unaudited-mutation"
+      ],
+      "body": "schema:trialKeySchema"
+    },
+    {
+      "id": "GET /internal/customer-discord-ids",
+      "class": "shared-secret",
+      "chain": [
+        "requireTrialBotSecret@route"
+      ],
+      "flags": [
+        "uncapped-list"
+      ],
+      "body": "n/a"
+    },
+    {
+      "id": "GET /healthz",
+      "class": "public",
+      "chain": [],
+      "flags": [],
+      "body": "n/a"
+    }
+  ],
+  "findings": [
+    {
+      "rule": "R2",
+      "severity": "warn",
+      "row": "POST /api/admin/versions/bundle"
+    }
+  ]
+}
