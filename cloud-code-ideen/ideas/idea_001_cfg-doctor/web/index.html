@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wails server.cfg check</title>
+  <link rel="stylesheet" href="../../../tools/wails-theme.css">
+  <style>
+    main { max-width: 960px; margin: 0 auto; padding: 24px 16px 64px; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    p.lead { color: var(--muted-foreground); margin: 0 0 20px; max-width: 70ch; }
+    .grid { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+    @media (max-width: 760px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+    .card { min-width: 0; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+    label { display: block; font-weight: 600; margin-bottom: 6px; }
+    textarea { width: 100%; min-height: 320px; resize: vertical; background: var(--background); color: var(--foreground);
+      border: 1px solid var(--input); border-radius: calc(var(--radius) - 2px); padding: 10px; font: 13px/1.5 var(--font-mono); }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    button { background: var(--secondary); color: var(--foreground); border: 1px solid var(--border); border-radius: calc(var(--radius) - 2px);
+      padding: 6px 12px; font: inherit; cursor: pointer; }
+    button:hover { background: var(--accent); }
+    button.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
+    .verdict { display: flex; align-items: center; gap: 10px; font-weight: 600; margin-bottom: 12px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--muted-foreground); flex: none; }
+    .verdict[data-state="ready"] .dot { background: var(--ok); }
+    .verdict[data-state="blocked"] .dot { background: var(--destructive); }
+    ul.findings { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    li.finding { border: 1px solid var(--border); border-left-width: 4px; border-radius: calc(var(--radius) - 2px); padding: 10px 12px; background: var(--background); }
+    li.finding[data-severity="error"] { border-left-color: var(--destructive); }
+    li.finding[data-severity="warning"] { border-left-color: var(--warn); }
+    li.finding[data-severity="info"] { border-left-color: var(--info); }
+    .tag { font: 11px var(--font-mono); text-transform: uppercase; letter-spacing: .04em; color: var(--muted-foreground); }
+    .finding h3 { margin: 2px 0 4px; font-size: 14px; }
+    .finding p { margin: 0 0 6px; color: var(--muted-foreground); }
+    code.fix { display: block; background: var(--muted); border-radius: 6px; padding: 6px 8px; font: 12.5px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+    .block { margin-top: 12px; }
+    .block pre { margin: 6px 0; background: var(--muted); border-radius: 6px; padding: 10px; font: 12.5px var(--font-mono); overflow-x: auto; }
+    .fixlabel { font-size: 12px; color: var(--muted-foreground); margin: 6px 0 2px; }
+    .where { font: 12px var(--font-mono); color: var(--muted-foreground); }
+    label.check { font-weight: 400; margin-top: 10px; }
+    .note { font-size: 12px; color: var(--muted-foreground); margin-top: 12px; }
+    .empty { color: var(--muted-foreground); }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Check your server.cfg before you restart</h1>
+  <p class="lead">Paste your <code>server.cfg</code>. The check runs entirely in your browser; nothing is uploaded. It looks for the lines Wails needs and for the mistakes that keep protection closed after a full restart.</p>
+  <div class="grid">
+    <section class="card" aria-labelledby="cfg-label">
+      <label id="cfg-label" for="cfg">server.cfg</label>
+      <textarea id="cfg" spellcheck="false" autocomplete="off" aria-describedby="cfg-help"></textarea>
+      <label class="check"><input type="checkbox" id="npc"> I use <em>Disable NPC population</em> in the dashboard</label>
+      <p id="cfg-help" class="note">Files loaded with <code>exec</code> are not read. Paste their content where the <code>exec</code> line is.</p>
+      <div class="row">
+        <button class="primary" id="check" type="button">Check</button>
+        <button type="button" data-example="good">Example: correct</button>
+        <button type="button" data-example="order">Example: permissions below ensure</button>
+        <button type="button" data-example="worker">Example: worker permission missing</button>
+      </div>
+    </section>
+    <section class="card" aria-labelledby="result-title">
+      <h2 id="result-title" class="tag" style="margin:0 0 8px">Result</h2>
+      <div id="result" aria-live="polite"><p class="empty">Paste a config and press Check.</p></div>
+    </section>
+  </div>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

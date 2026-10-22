@@ -1,0 +1,47 @@
+/* Design tokens copied (read-only) from Panel/apps/web/app/globals.css (dark theme) so that
+   prototypes in this workspace look like the real panel. Copy, not import: the workspace must
+   not depend on production files. If the panel tokens change, re-copy. */
+:root {
+  --radius: 0.625rem;
+  --background: oklch(0.114 0.009 354);
+  --foreground: oklch(0.934 0.009 26);
+  --card: oklch(0.145 0.013 9);
+  --card-foreground: oklch(0.934 0.009 26);
+  --popover: oklch(0.163 0.016 4);
+  --primary: oklch(0.604 0.213 29);
+  --primary-foreground: oklch(1 0 0);
+  --secondary: oklch(0.184 0.019 7);
+  --muted: oklch(0.184 0.019 7);
+  --muted-foreground: oklch(0.698 0.015 12);
+  --accent: oklch(0.205 0.024 9);
+  --destructive: oklch(0.604 0.213 29);
+  --border: oklch(0.241 0.028 8);
+  --input: oklch(0.284 0.037 9);
+  --ring: oklch(0.688 0.201 28);
+  --chart-1: oklch(0.62 0.22 28);
+  --chart-2: oklch(0.7 0.19 22);
+  --chart-3: oklch(0.76 0.16 36);
+  --chart-4: oklch(0.54 0.18 16);
+  --chart-5: oklch(0.46 0.14 10);
+  --sidebar: oklch(0.116 0.011 360);
+  --sidebar-accent: oklch(0.183 0.028 12);
+  --sidebar-border: oklch(0.211 0.028 12);
+  /* Status colours are not part of the panel tokens; derived for prototypes only. */
+  --ok: oklch(0.72 0.15 150);
+  --warn: oklch(0.8 0.14 85);
+  --info: oklch(0.72 0.1 240);
+  --font-sans: "Geist", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "Geist Mono", ui-monospace, monospace;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--background);
+  color: var(--foreground);
+  font-family: var(--font-sans);
+  font-size: 14px;
+  line-height: 1.5;
+}
+a { color: inherit; }
+:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }

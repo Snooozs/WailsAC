@@ -1,0 +1,169 @@
+# FINDINGS — confirmed facts and hypotheses about the existing Wails product
+
+Date of inspection: 2026-10-22 (Europe/Berlin night session). Production code was only read,
+never modified or run against live systems.
+
+## Evidence levels
+
+| Level | Meaning |
+|---|---|
+| **E3 executed** | I ran the real production code (read-only) and observed the behaviour |
+| **E2 read** | I read the code path myself, end to end, in this session |
+| **E1 reported** | An exploration agent reported it; I did not re-read it. **Pointers only.** |
+
+**Method note.** The exploration agents' line numbers were wrong for the backend report (for
+example it cited `bans.ts:392-415` and `redeem.ts:430` while the files have 136 and 57 lines), and
+its claims sometimes mixed files. Every item I carry as E2/E3 was re-read by me. Everything marked
+E1 may be wrong in detail; check before acting.
+
+---
+
+## Confirmed (E2/E3)
+
+### F-001 `license_watermark` push can never be delivered — E3 (function) + E2 (pipeline)
+`Panel/apps/server/src/routes/console.ts` (`POST /licenses/:id/watermark/push`) publishes
+`{ type: "license_watermark" }` through `publishDownstreamEventRequired`. The type is in the hub's
+`REQUIRED_DOWNSTREAM_TYPES` and in `ingress.js`'s `ALLOWED_DOWNSTREAM_PUSH_TYPES`, but **not** in
+`ALLOWED_DOWNSTREAM_TYPES` / `ACKNOWLEDGEABLE_DOWNSTREAM_TYPES` of
+`Panel/apps/ingress-api/src/downstream-delivery.ts`.
+- E3: running the real `decodeDownstreamMessage` returns `null` for `license_watermark` and a
+  decoded event for `console:execute` (`ideas/idea_003_contract-lint/test/watermark-repro.test.ts`).
+- E2: `ws.ts` does `const decoded = decodeDownstreamMessage(message); if (!decoded) return;` (no ACK),
+  and `publishDownstreamEventRequired` rejects with `downstream_delivery_timeout` after
+  `DOWNSTREAM_ACK_TIMEOUT_MS`, which the route turns into `503 server_unavailable`.
+- Existing tests mock the publisher (`console.test.ts`) and `test-license-watermark.mjs` only tests
+  the Lua handler, so nothing connects the two halves.
+- Impact: the forensic watermark feature (AGENTS.md "Code-/Daten-Watermarking") is dead on the
+  Panel→resource path. Nothing breaks for customers; the feature simply never works. Not yet
+  deployed to production per AGENTS.md, so there is no live regression.
+- Fix: `patches/0001-allow-license-watermark-downstream.patch` (two lines; `git apply --check` passes).
+  With the patch applied in memory the contract lint has 0 violations. Order note for rule 4: this is
+  Panel-only and additive, no resource release required for the route to start working.
+
+### F-002 `GET /v1/bans/search` filters on a field it redacts — E2
+`Panel/apps/server/src/routes/v1/index.ts`: the query matches `reason contains q`, but the response
+goes through `serializeBan(ban, false)`. A holder of an API key can recover the hidden reason by
+substring probing (a classic oracle). Mitigations that exist: API-key creation is disabled
+(`API_KEYS_ENABLED=false`, E1), `q` ≤ 100 chars, `take: 50`. Existing keys are reported as still
+working (E1). Fix: drop the `reason` clause from the v1 search (keep `playerName`).
+
+### F-003 `GET /v1/bans/recent` accepts a negative or fractional `limit` — E2 (Prisma semantics from docs, not run)
+`const limit = Math.min(Number(req.query.limit) || 20, 100)`. `-1000000` passes through as a negative
+`take`; Prisma documents negative `take` as "from the end", i.e. an effectively unbounded read of
+that license's own active bans. `1.5` is not an integer and should fail validation (500). Scoped to
+the key's license, so low severity. Fix: `z.coerce.number().int().min(1).max(100)`.
+
+### F-004 `DELETE /bans/:id` overwrites revoke metadata on repeat calls — E2
+`bans.ts` does `tx.ban.update({ where: { id } , data: { revokedAt: new Date(), revokedBy } })` with no
+`revokedAt: null` guard, then publishes `ban:deleted` again. A second call (a double click, a
+script, another member) replaces `revokedAt`/`revokedBy`, so the record of who unbanned and when
+can be rewritten, and the realtime event repeats. The ingress path (`wails unban`) is atomic
+(`updateMany … revokedAt: null`, E1). Fix: `updateMany` with `revokedAt: null` and 404/409 when count is 0.
+
+### F-005 A ban with a non-Panel `evidenceUrl` cannot be revoked — E2
+`handlers.ts` accepts `evidenceUrl: z.string().url().max(2048)` from the resource with no
+origin/pattern check. Both revocation paths (`bans.ts` DELETE and ingress `unbanPlayer`) require the URL
+to match `/api/licenses/<id>/evidence/<captureId>` and otherwise fail closed (`503
+evidence_cleanup_not_configured` / `evidence_cleanup_failed`). A ban stored with any other URL (bug,
+format change, modified resource on the owner's own server) stays active until someone edits the
+database. Options for the owner (a decision, not a patch): constrain the schema to the Panel pattern,
+or treat non-matching URLs as "no local evidence to delete" on revoke.
+
+### F-006 Redemption claim and license creation are not one transaction — E2
+`redeem.ts` claims the code (`updateMany … redeemedAt: null`) and then calls `license.create`
+separately. If the create throws, the code stays claimed and no license exists; the customer must
+contact support. The claim itself is correctly atomic. Fix: wrap both in `db.$transaction`.
+
+### F-007 `POST /redeem` has no rate limit and codes have 48 bits — E2
+`redeem.ts` has no limiter and `apps/server/src/index.ts` contains no rate-limit middleware for
+`/api` (grep). `generateRedemptionCode()` is `REDEEM-` + three groups of `randomBytes(2)` = 48 bits.
+Online guessing at 48 bits is impractical, so this is defence in depth, but the three outcomes
+(`invalid_code` 404, `already_redeemed` 400, `code_expired` 400) also confirm which codes exist.
+Trial codes carry `discordId` (schema) but `redeem.ts` never compares it with the redeemer, so a
+trial code can be passed on (E2, by design unless the Discord ID should bind it).
+
+### F-008 Unban and member changes are audited without `licenseId` — E2 (bans) / E1 (members)
+`discordAuditMiddleware` derives `licenseId` from `/licenses/<id>` in the URL. `DELETE /api/bans/:id`
+has no such segment, so the AuditEvent row has `licenseId = null` and does not appear in a
+license-scoped audit view; the Panel's `activity` tab for a server therefore misses unbans. The row
+still carries `targetType: "bans"`, `targetId: <banId>`. Fix: resolve the license from the ban in the
+route and set it, or look the ban up in the middleware.
+
+### F-009 Audit bodies and Discord admin posts contain free text in clear — E2
+The same middleware stores `redactAuditValue(req.body)` and posts `JSON.stringify(body)` to the admin
+Discord channel. Redaction is by key name; ban `reason`, console `command` and live-player `message`
+bodies are therefore stored and posted as written. Whether that is acceptable is a policy decision.
+
+### F-010 Contract-lint baseline — E3
+See IDEA-003: C01 (protocol), C03 (message kinds), C04 (release files), C05 (bundle chain), C06
+(identifier limit), C07 (policy key limit) and C08 (runtime setting keys) agree today; only C02
+(F-001) fails.
+
+### F-011 Documentation contradicts the manifest and the code — E2
+- OneSync: `docs/customer-setup.md` says that without OneSync "player data or the map remain empty".
+  `Wails/fxmanifest.lua` declares `dependencies { '/server:14317', '/onesync' }`, so FXServer refuses
+  to start the resource; the error comes from FXServer. The bot's knowledge text repeats the old
+  symptom (E1).
+- "No convars": `server.lua` hard-locks and stops itself when the dashboard switch
+  `DisableNPCPopulation` is on and `onesync_population` is not `false` (it prints
+  `set onesync_population false`). Not in the customer docs or the bot (E1: grep).
+- "Server Details": the docs and the bot tell customers to open **Server Details**; the dashboard has
+  no such label (grep over `app/` and `components/` finds it only in the docs page). The IP card is
+  titled "Server-IP" (E1).
+- IP change lock (E1): owners can change the IP once per 7 days and the first pin starts the timer; docs and bot say nothing.
+
+### F-012 Dead or unreachable panel code — E2
+`components/command-palette.tsx` has no importer anywhere in `app/`, `components/`, `lib/` or `hooks/`.
+`RedemptionKeyManager` sends only `search` (`lib/api/client.ts` `getRedemptionKeys`) although the
+server paginates (E1: default 20), so the admin sees at most 20 keys while the header shows the
+total (E1).
+
+### F-013 A failed fetch looks like "no data" on the bans page — E2 (bans) / E1 (rest)
+`server/[serverId]/bans/page.tsx` has no `isError`/`error` handling at all (grep). A failed request
+renders "No bans found". The agent reports the same for the dashboard home ("You have not registered a
+server yet"), logs, history and the configuration page (E1). There is no `error.tsx`, `not-found.tsx`
+or `loading.tsx` under `app/` (E1).
+
+### F-014 CI runs Node 24 while the resource declares Node 22; lint is never run — E2
+`.github/workflows/ci.yml` uses `node-version: 24` in all jobs and has no `lint` step;
+`Wails/fxmanifest.lua` says `node_version '22'`. `ingress.js` is shipped to run on Node 22
+(AGENTS.md: "immer unter Node 22 laufen lassen"). Differences between the two are untested in CI.
+
+## Reported, not verified (E1) — check before acting
+
+- **Rate limiting gaps** (agent): checkout, players search (unanchored `ILIKE`), Discord lookup
+  (outbound call without timeout), evidence download (buffered), WebRTC signalling (each mints a
+  TURN credential), console execute, WebSocket upgrades, `/internal`.
+- **Cross-tenant ban lookups** (agent): live-player stats query reads bans without a license filter;
+  `/v1/player/:identifier` is cross-license by design (comment in code, E2) and returns
+  `detectionType` and `bannedAt` including revoked bans.
+- **Owner-only gating inconsistency** (agent): a platform admin who is also a CONFIGURATION member
+  can edit webhooks/allowed countries/DevMode without a temporary access window.
+- **Raw Prisma ban in `ban:created`** (agent): ingress publishes the raw record; the hub only nulls `reason`.
+- **Prisma indexes** (agent): `Ban.bannedAt` alone, `PlayerIdentifier/BanIdentifier/BanIdentifierAlias`
+  `value`-only lookups (`@@index([type, value])` cannot serve them; AGENTS.md already records
+  `@@index([value])` as a deliberately deferred change that needs a deploy slot), `DevLogBatch.createdAt`,
+  `License(isBanned, expiresAt)`, trigram needs for `contains`/`insensitive` searches. A schema drift:
+  the partial unique index on open `PlayerSession` exists only in a migration (agent).
+- **Large lists** (agent): bans and admin tables load everything, logs cap at 200 without a cursor,
+  players default 500/max 2000, history search is not debounced.
+- **Accessibility** (agent): icon-only buttons without `aria-label`, clickable table rows with no
+  keyboard path, ~17 `<Label>` without `htmlFor`, colour-only severity in the console, two `h1` on
+  server pages.
+- **Success toast before result** (agent): unban, remove admin, coupon delete, user toggles fire
+  the success toast without checking the response.
+- **Resource messages without an action** (agent): `Server tamper detected: <reason>` has no
+  guidance; integrity mismatch and update failures are `logDev` only; `Fatal resource error E2/E4/E5`
+  (interlock) causes a txAdmin restart loop and is undocumented; the 50-odd player kick texts say only
+  "please reconnect".
+- **Test infrastructure** (agent): the stale hand-copied `ingress.js` extract in
+  `test-wails-security.mjs` that says `AUTH_PROTOCOL_VERSION = 4`; two real-Lua checks skip silently
+  without the bench-built Lua; the Discord bot's `node --test` suite is in no workflow.
+- **TODO.md items that are tooling, not detections** (agent): release-checklist script, uptime
+  alerting, split of `client.lua`/`server.lua` with a build step, Discord status embed.
+
+## Not touched on purpose
+
+- Detection logic: AGENTS.md rule 2 requires an explicit double confirmation by the owner, and the
+  scratch exception covers only `test/test_detections/`. No detection was written. See
+  `STATUS.md` for the text that asks for that confirmation.

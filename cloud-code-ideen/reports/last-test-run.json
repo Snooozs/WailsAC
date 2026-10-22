@@ -1,0 +1,26 @@
+{
+  "at": "2026-10-22T02:21:39.881Z",
+  "rows": [
+    {
+      "idea": "idea_001_cfg-doctor",
+      "pass": 20,
+      "fail": 0,
+      "skipped": 0,
+      "seconds": "1.7",
+      "status": 0
+    },
+    {
+      "idea": "idea_003_contract-lint",
+      "pass": 22,
+      "fail": 0,
+      "skipped": 0,
+      "seconds": "6.7",
+      "status": 0
+    }
+  ],
+  "total": {
+    "pass": 42,
+    "fail": 0,
+    "skipped": 0
+  }
+}
