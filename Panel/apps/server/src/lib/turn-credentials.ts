@@ -29,9 +29,17 @@ export function generateTurnCredentials(): { iceServers: RTCIceServerLike[] } | 
   return {
     iceServers: [
       { urls: [TURN_URL.replace(/^turn:/, "stun:")] },
-      { urls: [TURN_URL], username, credential },
+      { urls: turnUrls(), username, credential },
     ],
   };
+}
+
+/** UDP first, TCP as the second URL of the same server. A browser never falls back from UDP to TCP
+ * by itself, and a network that drops UDP to the relay (measured 2026-10-22: no UDP answer from
+ * port 3478 while TCP answered in 190 ms) left the viewer without any relay candidate. */
+export function turnUrls(): string[] {
+  if (/[?&]transport=/.test(TURN_URL)) return [TURN_URL];
+  return [TURN_URL, `${TURN_URL}${TURN_URL.includes("?") ? "&" : "?"}transport=tcp`];
 }
 
 type RTCIceServerLike = { urls: string[]; username?: string; credential?: string };

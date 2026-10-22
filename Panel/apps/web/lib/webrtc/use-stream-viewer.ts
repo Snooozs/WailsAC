@@ -30,6 +30,10 @@ export const VIEWER_PEER_CONNECTION_CONFIG = {
 
 const WEBRTC_DISCONNECT_GRACE_MS = 8_000;
 const WEBRTC_CONNECT_TIMEOUT_MS = 12_000;
+// The relay answers over TCP within a fraction of a second. A viewer without a single relay
+// candidate after this long has no path at all; retrying cannot change that, so it stops here
+// and says so instead of spinning for the whole connect timeout three times.
+const RELAY_CANDIDATE_DEADLINE_MS = 5_000;
 const MAX_AUTOMATIC_RETRIES = 2;
 // Retry attempts from this one on wait first, so TURN allocations of the failed attempt can be
 // released instead of being stacked on top of the next attempt.
@@ -159,6 +163,7 @@ export function useStreamViewer(
     let retryRequested = false;
     let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let connectTimer: ReturnType<typeof setTimeout> | null = null;
+    let relayTimer: ReturnType<typeof setTimeout> | null = null;
     let offerPublished = false;
     let sawRelayCandidate = false;
     let wakeStartDelay: (() => void) | null = null;
@@ -184,8 +189,19 @@ export function useStreamViewer(
     const clearConnectionTimers = () => {
       if (disconnectTimer !== null) clearTimeout(disconnectTimer);
       if (connectTimer !== null) clearTimeout(connectTimer);
+      if (relayTimer !== null) clearTimeout(relayTimer);
       disconnectTimer = null;
       connectTimer = null;
+      relayTimer = null;
+    };
+    const failWithoutRelay = () => {
+      if (cancelled || retryRequested) return;
+      console.warn(
+        "[Wails/stream-viewer] No relay candidate: the relay server gave this browser no address. "
+        + "Check that the relay is reachable over UDP and TCP (port 3478) from this network."
+      );
+      clearConnectionTimers();
+      setCurrentStatus("error", "no_relay");
     };
     const confirmConnected = () => {
       const pc = pcRef.current;
@@ -349,6 +365,8 @@ export function useStreamViewer(
           log("connection state ->", pc.connectionState);
           if (cancelled) return;
           if (pc.connectionState === "connected") {
+            if (relayTimer !== null) clearTimeout(relayTimer);
+            relayTimer = null;
             confirmConnected();
           } else if (pc.connectionState === "disconnected") {
             // WebRTC commonly reports a transient disconnect while ICE changes route. Do not tear
@@ -370,7 +388,11 @@ export function useStreamViewer(
         pc.onicecandidate = (event) => {
           if (event.candidate) {
             log("local ICE candidate:", event.candidate.candidate);
-            if (/ typ relay\b/.test(event.candidate.candidate)) sawRelayCandidate = true;
+            if (/ typ relay\b/.test(event.candidate.candidate)) {
+              sawRelayCandidate = true;
+              if (relayTimer !== null) clearTimeout(relayTimer);
+              relayTimer = null;
+            }
             const candidate = event.candidate.toJSON();
             if (!offerPublished) {
               if (pendingLocalCandidates.length >= MAX_PENDING_ICE_CANDIDATES) {
@@ -387,8 +409,7 @@ export function useStreamViewer(
             // The viewer only talks through the relay. Gathering that ends without one will never
             // connect, so fail now instead of spinning until the connect timeout.
             if (!sawRelayCandidate && pcRef.current === pc && streamIdRef.current === streamId) {
-              console.warn("[Wails/stream-viewer] The relay returned no candidate (full or unreachable)");
-              retryOrFail("no_relay_candidate", "no_relay");
+              failWithoutRelay();
             }
           }
         };
@@ -396,6 +417,14 @@ export function useStreamViewer(
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         if (cancelled || pcRef.current !== pc || streamIdRef.current !== streamId) return;
+        if (!sawRelayCandidate) {
+          relayTimer = setTimeout(() => {
+            relayTimer = null;
+            if (!sawRelayCandidate && pcRef.current === pc && streamIdRef.current === streamId) {
+              failWithoutRelay();
+            }
+          }, RELAY_CANDIDATE_DEADLINE_MS);
+        }
         log("local description (offer) set, sending to FiveM");
         const localDescription = pc.localDescription ?? offer;
         await api.sendStreamOffer(licenseId, streamId, {

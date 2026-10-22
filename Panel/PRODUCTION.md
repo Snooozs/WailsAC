@@ -22,6 +22,15 @@ shared directory.
 
 ## Routine checks
 
+TURN reachability, from the network you want to test (not from the server itself):
+
+```bash
+node scripts/probe-turn.mjs <TURN_HOST>
+```
+
+All four lines must say `PASS`. `FAIL` on the UDP lines with `PASS` on TCP means UDP does not reach the
+server (provider firewall, host firewall or the Docker publish), and Multistream cannot connect.
+
 Run these commands from `/srv/wails-panel/current/Panel`:
 
 ```bash

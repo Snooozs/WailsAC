@@ -313,7 +313,78 @@ describe("useStreamViewer restart lifecycle", () => {
       for (let index = 0; index < 40; index += 1) await Promise.resolve();
     });
 
-    it("fails fast when gathering ends without a relay candidate and recovers through retry()", async () => {
+    const streamError = (streamId: string) => act(() => {
+      liveChannel.webrtcEvents.dispatchEvent(new CustomEvent("webrtc:stream_error", {
+        detail: { data: { streamId, error: "offer_failed" } },
+      }));
+    });
+
+    it("stops at once, without retrying, when gathering ends without a relay candidate", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(api, "requestStream")
+        .mockResolvedValueOnce({ streamId: FIRST_STREAM_ID, iceServers: [] })
+        .mockResolvedValueOnce({ streamId: SECOND_STREAM_ID, iceServers: [] });
+      vi.spyOn(api, "stopStream").mockResolvedValue();
+      const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+      await flush();
+
+      act(() => FakePeerConnection.instances[0]!.onicecandidate?.(iceEvent(null)));
+      await flush();
+
+      // A retry cannot create a relay path; it would only repeat the wait.
+      expect(viewer.result.current.status).toBe("error");
+      expect(viewer.result.current.failure).toBe("no_relay");
+      expect(api.requestStream).toHaveBeenCalledTimes(1);
+
+      // retry() starts over with a fresh budget, no page refresh involved.
+      act(() => viewer.result.current.retry());
+      await flush();
+      expect(viewer.result.current.status).toBe("connecting");
+      expect(viewer.result.current.failure).toBeNull();
+      expect(api.requestStream).toHaveBeenCalledTimes(2);
+      viewer.unmount();
+    });
+
+    it("gives up after five seconds when the relay never hands out an address", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(api, "requestStream").mockResolvedValue({ streamId: FIRST_STREAM_ID, iceServers: [] });
+      vi.spyOn(api, "stopStream").mockResolvedValue();
+      const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+      await flush();
+
+      // Only a host candidate: a silent relay (UDP dropped) leaves gathering open for ~40 s.
+      act(() => FakePeerConnection.instances[0]!.onicecandidate?.(iceEvent("candidate:1 1 udp 2122260223 192.0.2.10 50000 typ host")));
+      await act(async () => vi.advanceTimersByTimeAsync(4_999));
+      expect(viewer.result.current.status).toBe("connecting");
+
+      await act(async () => vi.advanceTimersByTimeAsync(1));
+      expect(viewer.result.current.status).toBe("error");
+      expect(viewer.result.current.failure).toBe("no_relay");
+      expect(api.requestStream).toHaveBeenCalledTimes(1);
+      viewer.unmount();
+    });
+
+    it("does not give up when a relay candidate arrives in time", async () => {
+      vi.useFakeTimers();
+      vi.spyOn(api, "requestStream").mockResolvedValue({ streamId: FIRST_STREAM_ID, iceServers: [] });
+      vi.spyOn(api, "stopStream").mockResolvedValue();
+      const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
+      await flush();
+
+      await act(async () => vi.advanceTimersByTimeAsync(800));
+      act(() => {
+        const pc = FakePeerConnection.instances[0]!;
+        pc.onicecandidate?.(iceEvent(RELAY_CANDIDATE));
+        pc.onicecandidate?.(iceEvent(null));
+      });
+      await act(async () => vi.advanceTimersByTimeAsync(5_000));
+
+      expect(viewer.result.current.status).toBe("connecting");
+      expect(api.requestStream).toHaveBeenCalledTimes(1);
+      viewer.unmount();
+    });
+
+    it("retries other failures twice, backing off before the last attempt, then offers retry()", async () => {
       vi.useFakeTimers();
       vi.spyOn(api, "requestStream")
         .mockResolvedValueOnce({ streamId: FIRST_STREAM_ID, iceServers: [] })
@@ -325,14 +396,12 @@ describe("useStreamViewer restart lifecycle", () => {
       await flush();
       expect(api.requestStream).toHaveBeenCalledTimes(1);
 
-      // First failure: replaced at once, no waiting for the 12 s connect timeout.
-      act(() => FakePeerConnection.instances[0]!.onicecandidate?.(iceEvent(null)));
+      streamError(FIRST_STREAM_ID);
       await flush();
       expect(api.requestStream).toHaveBeenCalledTimes(2);
-      expect(viewer.result.current.status).toBe("connecting");
 
-      // Second failure: the next attempt backs off so the failed attempt's allocations can go.
-      act(() => FakePeerConnection.instances[1]!.onicecandidate?.(iceEvent(null)));
+      // The next attempt backs off so the failed attempt's allocations can go.
+      streamError(SECOND_STREAM_ID);
       await flush();
       expect(api.requestStream).toHaveBeenCalledTimes(2);
       await act(async () => vi.advanceTimersByTimeAsync(1_999));
@@ -341,48 +410,29 @@ describe("useStreamViewer restart lifecycle", () => {
       await flush();
       expect(api.requestStream).toHaveBeenCalledTimes(3);
 
-      // Retry budget used up: an error that says why, not an endless spinner.
-      act(() => FakePeerConnection.instances[2]!.onicecandidate?.(iceEvent(null)));
+      streamError(THIRD_STREAM_ID);
       expect(viewer.result.current.status).toBe("error");
-      expect(viewer.result.current.failure).toBe("no_relay");
+      expect(viewer.result.current.failure).toBe("other");
 
-      // retry() starts over immediately with a fresh budget, no page refresh involved.
       act(() => viewer.result.current.retry());
       await flush();
       expect(viewer.result.current.status).toBe("connecting");
-      expect(viewer.result.current.failure).toBeNull();
       expect(api.requestStream).toHaveBeenCalledTimes(4);
-      viewer.unmount();
-    });
-
-    it("keeps waiting when the relay did produce a candidate", async () => {
-      vi.useFakeTimers();
-      vi.spyOn(api, "requestStream").mockResolvedValue({ streamId: FIRST_STREAM_ID, iceServers: [] });
-      vi.spyOn(api, "stopStream").mockResolvedValue();
-      const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
-      await flush();
-
-      act(() => {
-        const pc = FakePeerConnection.instances[0]!;
-        pc.onicecandidate?.(iceEvent(RELAY_CANDIDATE));
-        pc.onicecandidate?.(iceEvent(null));
-      });
-      await flush();
-
-      expect(api.requestStream).toHaveBeenCalledTimes(1);
-      expect(viewer.result.current.status).toBe("connecting");
       viewer.unmount();
     });
 
     it("never leaves the next mount waiting when it is unmounted during a backoff", async () => {
       vi.useFakeTimers();
-      vi.spyOn(api, "requestStream").mockResolvedValue({ streamId: FIRST_STREAM_ID, iceServers: [] });
+      vi.spyOn(api, "requestStream")
+        .mockResolvedValueOnce({ streamId: FIRST_STREAM_ID, iceServers: [] })
+        .mockResolvedValueOnce({ streamId: SECOND_STREAM_ID, iceServers: [] })
+        .mockResolvedValue({ streamId: THIRD_STREAM_ID, iceServers: [] });
       vi.spyOn(api, "stopStream").mockResolvedValue();
       const viewer = renderHook(() => useStreamViewer("license-1", TARGET, true));
       await flush();
-      act(() => FakePeerConnection.instances[0]!.onicecandidate?.(iceEvent(null)));
+      streamError(FIRST_STREAM_ID);
       await flush();
-      act(() => FakePeerConnection.instances[1]!.onicecandidate?.(iceEvent(null)));
+      streamError(SECOND_STREAM_ID);
       await flush();
       expect(api.requestStream).toHaveBeenCalledTimes(2);
 

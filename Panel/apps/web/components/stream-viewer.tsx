@@ -51,7 +51,7 @@ function StreamFailedPlaceholder({
       <VideoOff className="size-6 text-muted-foreground/40" />
       <span className="text-sm font-medium text-white/70">
         {failure === "no_relay"
-          ? "The relay server is full or unreachable."
+          ? "Could not reach the relay server."
           : "Could not connect to this player."}
       </span>
       <Button type="button" size="sm" variant="outline" onClick={onRetry}>

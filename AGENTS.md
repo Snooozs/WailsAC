@@ -761,6 +761,18 @@ Panel/
   Streams und braucht die Firewall-Freigabe der ganzen Range auf dem Host, NUI/`server.lua` erst mit dem
   nächsten Resource-Release. **Offen:** Livetest, ob FiveMs CEF den Pool genauso anlegt; coturn-Logs
   (Allocation-Fehler 508) zeigen, ob die Range bei euch wirklich voll war.
+  **Gemessener Befund, der „kein Bild“ trotz dieser Änderungen erklärt (2026-10-22, von Claude, aus dem Heimnetz des
+  Owners; die Pool-/Port-Theorie war nicht der Blocker).** `turn:<host>:3478` antwortet über **UDP nicht** (STUN-Binding
+  und Allocate ohne Zugangsdaten: keine Antwort, während öffentliche STUN-Server im selben Netz sofort antworten; ein
+  Chromium sammelt 7 s lang nichts) und über **TCP sofort** (401 mit Realm `wailsac.eu`, 190 ms). Der Viewer hat seit
+  `9b4ec3e1` nur Relay-Kandidaten und fragte die URL ohne `?transport=tcp`; ein Browser fällt von UDP nie selbst auf
+  TCP zurück, also bekam er null Kandidaten und die Verhandlung konnte nie zustande kommen. Heute: `turnUrls()`
+  (`turn-credentials.ts`) bietet UDP und `?transport=tcp` als zwei URLs desselben Servers, und der Viewer gibt nach 5 s
+  ohne Relay-Kandidat endgültig auf (`failure: "no_relay"`, kein Retry, Hinweis in der Konsole).
+  `scripts/probe-turn.mjs <host>` prüft von jedem Netz aus UDP/TCP-Binding und die 401-Antwort. **Offen und
+  Infrastruktur (Regel Nr. 4):** warum UDP 3478 nicht ankommt (Provider-/Host-Firewall, Docker-Publish) ist nicht
+  geklärt, und ob die UDP-Relay-Ports 49160-49359 aus dem Netz eines Spielers erreichbar sind, ist ungeprüft; TCP
+  trägt nur die Steuerverbindung zum Relay, die Medien laufen über dessen UDP-Port.
 
 **Payments (Heleket, nicht Stripe):** Shop (`/dashboard/shop`) und API-Key-Upgrades laufen über
 Heleket, einen Krypto-only-Payment-Gateway – bewusste Entscheidung gegen Stripe/generische

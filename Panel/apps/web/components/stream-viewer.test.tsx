@@ -114,12 +114,12 @@ describe("StreamViewer metrics", () => {
     expect(retry).toHaveBeenCalledTimes(1);
   });
 
-  it("names a full or unreachable relay as the reason when no relay candidate came up", () => {
+  it("names the relay as the reason when no relay candidate came up", () => {
     vi.mocked(useStreamViewer).mockReturnValue(viewerState({ status: "error", failure: "no_relay" }));
 
     render(<StreamViewer {...viewerProps} />);
 
-    expect(screen.getByRole("alert")).toHaveTextContent("The relay server is full or unreachable.");
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not reach the relay server.");
   });
 
   it("groups the stats trigger directly left of the status at the top right", () => {
