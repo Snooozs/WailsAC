@@ -61,6 +61,56 @@ describe("resource download entitlement", () => {
     expect(dbMock.version.findMany).not.toHaveBeenCalled();
   });
 
+  describe("release list", () => {
+    const release = (version: string) => ({
+      id: `version-${version}`,
+      version,
+      changelog: `Changes in ${version}`,
+      updatedAt: new Date("2026-10-01T10:00:00.000Z"),
+      isActive: true,
+      bundle: { id: `bundle-${version}` },
+    });
+    const listed = async () => {
+      const response = await fetch(`${await startServer()}/versions`);
+      expect(response.status).toBe(200);
+      return ((await response.json()) as Array<{ version: string }>).map((entry) => entry.version);
+    };
+
+    it("lists every release while there are no more than ten", async () => {
+      dbMock.version.findMany.mockResolvedValue(["0.4.2", "0.4.10", "0.4.9"].map(release));
+      expect(await listed()).toEqual(["0.4.10", "0.4.9", "0.4.2"]);
+    });
+
+    it("lists the newest ten, ordered by version rather than by text or insertion", async () => {
+      const all = Array.from({ length: 12 }, (_, index) => `0.4.${index + 1}`);
+      dbMock.version.findMany.mockResolvedValue([...all].reverse().map(release));
+      const versions = await listed();
+      expect(versions).toHaveLength(10);
+      expect(versions[0]).toBe("0.4.12");
+      expect(versions[9]).toBe("0.4.3");
+      expect(versions).not.toContain("0.4.1");
+      expect(versions).not.toContain("0.4.2");
+    });
+
+    it("drops the oldest entry when a new release arrives", async () => {
+      const ten = Array.from({ length: 10 }, (_, index) => `0.4.${index + 1}`);
+      dbMock.version.findMany.mockResolvedValue(ten.map(release));
+      expect(await listed()).toContain("0.4.1");
+
+      dbMock.version.findMany.mockResolvedValue([...ten, "0.4.11"].map(release));
+      const after = await listed();
+      expect(after).toHaveLength(10);
+      expect(after[0]).toBe("0.4.11");
+      expect(after).not.toContain("0.4.1");
+    });
+
+    it("never deletes anything: it only reads", async () => {
+      dbMock.version.findMany.mockResolvedValue(Array.from({ length: 15 }, (_, index) => release(`0.4.${index + 1}`)));
+      await listed();
+      expect(Object.keys(dbMock.version)).toEqual(["findMany"]);
+    });
+  });
+
   it("denies an authenticated account without an active owned license", async () => {
     const response = await fetch(`${await startServer()}/versions/download`);
     expect(response.status).toBe(403);

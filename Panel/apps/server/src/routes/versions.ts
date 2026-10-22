@@ -7,6 +7,8 @@ import { createRateLimiter } from "../lib/rate-limit.js";
 import { hasActiveAccessibleLicense } from "../lib/license-access.js";
 
 export const versionsRouter = Router({ caseSensitive: true });
+/** The Download page lists the newest releases only; a newer one pushes the oldest off the list. */
+export const DOWNLOAD_VERSIONS_SHOWN = 10;
 const MAX_DOWNLOAD_FILES = 250;
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
 const DOWNLOAD_LIMIT = 5;
@@ -44,7 +46,9 @@ versionsRouter.get("/versions", async (req, res) => {
     include: { bundle: { select: { id: true } } },
   });
   versions.sort((a, b) => compareWailsVersions(b.version, a.version));
-  res.json(versions.map(serializeVersion));
+  // Only a view: older releases stay published, because a server still running one would otherwise
+  // be reported as an unknown version.
+  res.json(versions.slice(0, DOWNLOAD_VERSIONS_SHOWN).map(serializeVersion));
 });
 
 versionsRouter.get("/versions/download", async (req, res) => {
