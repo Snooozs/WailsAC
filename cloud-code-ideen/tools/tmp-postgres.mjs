@@ -45,13 +45,18 @@ export async function startTempPostgres({ settings = {} } = {}) {
   process.on('exit', stop)
 
   const psqlArgs = (db) => ['-X', '-h', dir, '-p', port, '-U', 'postgres', '-d', db, '-v', 'ON_ERROR_STOP=1']
-  const run = (sql, { db = 'postgres', tuples = true } = {}) => {
-    const r = asPostgres('psql', [...psqlArgs(db), ...(tuples ? ['-At'] : []), '-f', '-'], { input: sql })
+  const run = (sql, { db = 'postgres', tuples = true, quiet = false, single = false } = {}) => {
+    const r = asPostgres('psql', [...psqlArgs(db), ...(quiet ? ['-q'] : []), ...(single ? ['-1'] : []), ...(tuples ? ['-At'] : []), '-f', '-'], { input: sql })
     if (r.status !== 0) throw new Error(`psql failed (${r.status}): ${r.stderr.trim()}\n--- sql ---\n${sql.slice(0, 600)}`)
     return r.stdout
   }
-  const tryRun = (sql, { db = 'postgres' } = {}) => {
-    const r = asPostgres('psql', [...psqlArgs(db), '-At', '-f', '-'], { input: sql })
+  const tryRun = (sql, { db = 'postgres', single = false } = {}) => {
+    const r = asPostgres('psql', [...psqlArgs(db), ...(single ? ['-1'] : []), '-At', '-f', '-'], { input: sql })
+    return { ok: r.status === 0, stdout: r.stdout, stderr: r.stderr.trim() }
+  }
+  /** Sends the whole string as ONE simple query (`psql -c`): the server splits it and runs it as an implicit transaction. */
+  const simple = (sql, { db = 'postgres' } = {}) => {
+    const r = asPostgres('psql', [...psqlArgs(db), '-At', '-c', sql])
     return { ok: r.status === 0, stdout: r.stdout, stderr: r.stderr.trim() }
   }
   /** Runs statements and returns the output of each `SELECT`/`EXPLAIN` separated by a marker line. */
@@ -61,5 +66,5 @@ export async function startTempPostgres({ settings = {} } = {}) {
     return out.split(`${marker}\n`).slice(0, statements.length).map((s) => s.replace(/\n$/, ''))
   }
   const createDb = (name) => { run(`CREATE DATABASE "${name}"`); return name }
-  return { dir, port, run, tryRun, batch, createDb, stop, version: () => run('SHOW server_version').trim() }
+  return { dir, port, run, tryRun, simple, batch, createDb, stop, version: () => run('SHOW server_version').trim() }
 }

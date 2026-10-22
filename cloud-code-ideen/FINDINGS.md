@@ -294,6 +294,11 @@ unrelated schema change would see the guard for "at most one open session per pl
 Fix direction (not applied): a comment next to `PlayerSession` in `schema.prisma`, and the baseline check of the tool
 in CI so a third difference cannot appear silently.
 
+**Confirmed a second way (IDEA-017):** the migrations replayed on PostgreSQL and the DDL implied by `schema.prisma` compared
+column by column, index by index and foreign key by foreign key (282 / 72 / 33) differ in exactly these two indexes plus the two
+items of F-031. CI compares nothing (`migrate deploy` only, `ci.yml:78`), so a third difference would not be noticed;
+`ideas/idea_017_schema-drift/` has the check with a baseline.
+
 ### F-025 A GET never reaches the audit ledger, so reading all of a license's players and bans leaves no trace — E2
 `discordAuditMiddleware` writes an `AuditEvent` only for POST, PUT, PATCH and DELETE (`discord-webhooks.ts`, the
 `res.on("finish")` filter, read). Every read route is therefore unaudited: `GET /licenses/:id/bans` returns the ban
@@ -304,6 +309,69 @@ ban) are written to an audit log", which is accurate for writes and says nothing
 is a defect. A viewing log would be noisy (the same reason the screenshot lease is excluded), and the permission model
 already limits who reads. It matters for a new bulk-read feature: the export prototype (IDEA-010) is a POST for exactly
 this reason, so that the existing middleware records who took which range of data out.
+
+### F-026 `20260813160000_disable_unverified_detection_rollout` changes every license's configuration without raising `policyRevision` — E3 (rows on PostgreSQL) + E2 (mechanism read)
+The migration `UPDATE "licenses" SET "configuration" = "configuration" || '{…false…}'` for all rows (no WHERE) and sets a
+new column default. `policyRevision` had existed since `20260729090000_license_policy_revision`. The migration linter
+(IDEA-015) reports M7 for exactly this file and no other; on the throwaway PostgreSQL the seeded licenses row changed in
+`configuration` and not in `policyRevision`. Every later configuration migration (`20260814120000`, `20260831100500`,
+`20260905120000`, `20260905130000`) raises it. By AGENTS.md, a resource accepts policy only by monotone revision and the
+heartbeat answer carries the database revision, so a migration that changes the policy under an unchanged revision is
+invisible to a connected resource until it reconnects (mechanism read, not run). The migration predates the production
+release; whether any server ever ran that window is not known. Not a current defect, a pattern the linter now catches.
+
+### F-027 The CI deploy applies migrations to an empty database; two migrations fail as soon as a table has a row — E3 (executed) + E2 (workflow read)
+`.github/workflows/ci.yml` runs `prisma migrate deploy` on a fresh database and then seeds. On PostgreSQL 16.15 with one
+coherent row in every table, `20260711223205_ingress_secret_encrypted` (`ADD COLUMN "ingressSecretEncrypted" … NOT NULL`
+without default) and `20260713021806_extend_payments_and_api_keys` (`ADD COLUMN "ownerId" … NOT NULL` on
+`pending_payments`) fail with "contains null values"; from an empty database all 44 apply. Both predate the release.
+The point is the method, not the two files: no step in the repository ever runs a migration against a table that has a
+row, and the Panel's own unique-index migration (`20261010`) needs a hand-written duplicate check for the same reason.
+The linter calls both files an M3 error, and generates the read-only pre-flight query that would have shown the problem.
+
+### F-028 `20261010120000_unique_account_and_member` is additive in name and narrowing in effect, and the owner's duplicate check is exactly right — E3
+The header says "Additive: two unique indexes, nothing dropped or renamed". True for drops and renames; the two unique
+indexes are still the narrowing kind (M3): they fail on duplicates and make older code that writes a duplicate fail.
+The file says so and ships `scripts/check-unique-duplicates.sql`. The generated pre-flight queries (IDEA-015) return the
+same duplicate groups as that script on 25 random datasets, including NULLs (the script's `discordId IS NOT NULL` is
+correct: PostgreSQL does not compare NULLs in a unique index). Positive finding: the hand-made check was sound; the
+tool makes it automatic for the next file. Build locks: both indexes are built without CONCURRENTLY under a lock that
+blocks writes to `account` and `members` (small tables, information level).
+
+### F-029 The dashboard has no state for a license that has ended or is about to, and prints the end without a time zone — E2 (code read) + E3 (the ingress boundary executed)
+`Panel/apps/web/app/dashboard/page.tsx:39` prints `formatRelative(license.expiresAt)` after the label "Expires";
+`app/dashboard/server/page.tsx:33` prints `formatDate` (`lib/format.ts`: date-fns `format(…, "MMM d, yyyy HH:mm")`, which uses the
+viewer's zone and prints no zone). A search of `app/`, `components/` and `lib/` for "expired" and "expiring" finds nothing about
+licenses (only the redeem code and the screenshot age). So a license that ended two days ago reads "Expires | 2 days ago" (the
+string date-fns builds for a past date with `addSuffix`; date-fns is not installed here, so this one string was not run) with
+no colour, no banner and no hint that protection stopped. What the end does is known and was run: the ingress refuses a license
+whose end is strictly in the past (`license-check.ts`, executed through `tools/load-panel-module.mjs` at the boundary and on 300
+random offsets in IDEA-016's `consistency.test.mjs`), the resource closes its gate and players are dropped (AGENTS.md), and the bot
+only drops the customer role at its next sync. AGENTS.md records the owner's decision that trial licenses simply end and server
+owners are responsible; this finding does not question that, only that nothing tells them. The trial campaign ends every trial
+at one instant, 2026-10-31T23:59:59+01:00. Two facts that decide what a notice may say, both read and pinned by test: redeeming a
+code **creates a second license** (`redeem.ts` has `license.create` and no update), and `serverIp` is unique with a one-change-a-week
+limit for owners (clearing counts), so "redeem a new code" is not a renewal; only staff extend (`admin.ts`). The first draft of the
+copy said "redeem a new code"; the test now pins its absence. The places that decide "expired" differ at the exact millisecond of
+the end (ingress: `expiresAt < now` is expired; customer role, license list, metrics: `expiresAt > now` is active), which is
+harmless at one millisecond and pinned so that nobody copies the wrong one. IDEA-016 holds the module, a demo and a bot-side proposal.
+
+### F-030 Three different Discord invite links in the repository — E2
+`Panel/apps/web/lib/site-links.ts:1` has `https://discord.gg/wails` (landing page, footer, docs, closed-shop page),
+`components/checkout-dialog.tsx:25` defaults to `https://discord.gg/6bCaNecCZQ` (overridable with `NEXT_PUBLIC_DISCORD_URL`), and
+`docs/adaptive-ban-card.md` names `https://discord.gg/wailsac`. Which of them is current cannot be told from here (no network,
+and an invite can be a vanity name or a code); a link in a message about a license that just ended is the one place a dead
+invite does damage. IDEA-016's notices take the link as a parameter and print none when it is absent; the owner has to name the
+one source.
+
+### F-031 `coupons.validLatestVersions` is NOT NULL in the database; the list columns Prisma wrote itself are nullable — E3 (catalog diff) + E2 (migrations read)
+`20260726090000_server_history_controls` adds `"validLatestVersions" TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[]`; the init
+migration, written by Prisma, has `"permissions" TEXT[] DEFAULT ARRAY[]::TEXT[]` (nullable) and every other scalar list in the schema
+follows that shape. The comparison of `schema.prisma` with the migrated database reports this one column as a nullability
+difference (a warning, because what Prisma's diff makes of a stricter list column is not known here: not run). Harmless for the
+code as long as no row is written with NULL; the difference is that a developer who runs `prisma migrate dev` may get a
+migration they did not ask for. Also reported, harmless: the enum `IdentifierType` lists its values in another order in the
+schema than the database has them (`ALTER TYPE … ADD VALUE` appends).
 
 ## Reported, not verified (E1) — check before acting
 
