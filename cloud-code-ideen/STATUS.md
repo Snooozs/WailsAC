@@ -1,9 +1,9 @@
 # STATUS
 
-Updated: 2026-10-22 ~05:35 Europe/Berlin (session started 04:03, deadline 14:00).
+Updated: 2026-10-22 ~05:48 Europe/Berlin (session started 04:03, deadline 14:00).
 
 ## Done (all committed and pushed to `claude/beautiful-curie-o5ac3f`)
-- Workspace, PROJECT-MAP, FINDINGS (21 confirmed items, rest marked as reported), IDEEN-REGISTER.
+- Workspace, PROJECT-MAP, FINDINGS (22 confirmed items, rest marked as reported), IDEEN-REGISTER.
 - IDEA-001 server.cfg Doctor + IP pin advisor — PASSED (28 tests, static).
 - IDEA-002 Console Explainer + Redactor — PASSED (27 tests).
 - IDEA-003 Contract Lint — PASSED (22 tests); found **F-001** (license_watermark push can never be
@@ -17,10 +17,13 @@ Updated: 2026-10-22 ~05:35 Europe/Berlin (session started 04:03, deadline 14:00)
   the extracted registrations; 38 mutations caught). Produced F-012b (unreachable duplicate route), F-018 (API key
   needs only membership, dormant), F-019 (unbounded ban list). `ROUTE-MATRIX.md` and `route-matrix.json` are the
   matrix of the Panel as checked out.
-- Total at the last full run: see `reports/last-test-run.json` (expected 179 pass, 0 fail).
+- IDEA-008 Panel scanner — PASSED (28 tests, 29 mutations caught; Chromium oracle for the accessibility rules).
+  Produced F-020 and upgraded F-013 (57 sites where a failed request looks like "no data"; 6 success toasts that
+  fire before the answer; 10 unnamed icon buttons). `PANEL-SCAN.md`, `scan-baseline.json`.
+- Total at the last full run: see `reports/last-test-run.json` (expected 207 pass, 0 fail).
 
 ## In progress / next (in this order)
-1. IDEA-008 panel state/a11y scanner, IDEA-010 tier-aware export; then ideas from the register that are still DISCOVERED.
+1. IDEA-012 query-to-index coverage (static: Prisma schema vs `where` shapes in routes), IDEA-010 tier-aware export; then ideas from the register that are still DISCOVERED.
 2. More F-00x patches only where a confirmed bug has a small, `git apply --check`-verified fix.
 
 ## Blockers and scope limits

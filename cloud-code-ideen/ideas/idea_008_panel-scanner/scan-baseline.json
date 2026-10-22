@@ -1,0 +1,798 @@
+{
+  "counts": {
+    "A1 app/dashboard/admin/coupons/page.tsx": 1,
+    "A1 app/dashboard/admin/servers/page.tsx": 1,
+    "A1 app/dashboard/admin/users/page.tsx": 1,
+    "A1 app/dashboard/admin/versions/page.tsx": 1,
+    "A1 app/dashboard/models/page.tsx": 2,
+    "A1 app/dashboard/server/[serverId]/admins/page.tsx": 2,
+    "A1 app/dashboard/server/[serverId]/bans/page.tsx": 1,
+    "A1 app/dashboard/server/[serverId]/players/page.tsx": 1,
+    "A2 app/dashboard/account/page.tsx": 5,
+    "A2 app/dashboard/admin/coupons/page.tsx": 5,
+    "A2 app/dashboard/admin/servers/page.tsx": 1,
+    "A2 app/dashboard/admin/versions/page.tsx": 2,
+    "A2 app/dashboard/server/[serverId]/admins/page.tsx": 2,
+    "A2 app/dashboard/server/[serverId]/players/page.tsx": 1,
+    "A2 components/redemption-key-manager.tsx": 2,
+    "A3 app/dashboard/admin/servers/page.tsx": 1,
+    "A3 app/dashboard/server/[serverId]/bans/page.tsx": 1,
+    "Q1 app/dashboard/admin/coupons/page.tsx": 1,
+    "Q1 app/dashboard/admin/page.tsx": 5,
+    "Q1 app/dashboard/admin/servers/[serverId]/page.tsx": 7,
+    "Q1 app/dashboard/admin/servers/page.tsx": 1,
+    "Q1 app/dashboard/admin/users/page.tsx": 1,
+    "Q1 app/dashboard/admin/versions/page.tsx": 2,
+    "Q1 app/dashboard/download/page.tsx": 1,
+    "Q1 app/dashboard/page.tsx": 3,
+    "Q1 app/dashboard/server/[serverId]/admins/page.tsx": 1,
+    "Q1 app/dashboard/server/[serverId]/bans/page.tsx": 1,
+    "Q1 app/dashboard/server/[serverId]/bypass/page.tsx": 2,
+    "Q1 app/dashboard/server/[serverId]/configuration/page.tsx": 3,
+    "Q1 app/dashboard/server/[serverId]/console/page.tsx": 1,
+    "Q1 app/dashboard/server/[serverId]/layout.tsx": 2,
+    "Q1 app/dashboard/server/[serverId]/logs/page.tsx": 1,
+    "Q1 app/dashboard/server/[serverId]/lookup/page.tsx": 1,
+    "Q1 app/dashboard/server/[serverId]/map/page.tsx": 1,
+    "Q1 app/dashboard/server/[serverId]/multistream/page.tsx": 1,
+    "Q1 app/dashboard/server/[serverId]/page.tsx": 7,
+    "Q1 app/dashboard/server/[serverId]/players/page.tsx": 6,
+    "Q1 app/dashboard/server/page.tsx": 2,
+    "Q1 components/app-sidebar.tsx": 2,
+    "Q1 components/checkout-dialog.tsx": 1,
+    "Q1 components/command-palette.tsx": 1,
+    "Q1 components/globe/globe-view.tsx": 1,
+    "Q1 components/player-search-combobox.tsx": 1,
+    "Q1 components/redemption-key-manager.tsx": 1,
+    "T1 app/dashboard/admin/coupons/page.tsx": 1,
+    "T1 app/dashboard/admin/users/page.tsx": 2,
+    "T1 app/dashboard/server/[serverId]/admins/page.tsx": 1,
+    "T1 app/dashboard/server/[serverId]/bans/page.tsx": 2
+  },
+  "findings": [
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/account/page.tsx",
+      "line": 97,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Password</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/account/page.tsx",
+      "line": 189,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Password</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/account/page.tsx",
+      "line": 229,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Username</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/account/page.tsx",
+      "line": 233,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>E-Mail</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/account/page.tsx",
+      "line": 246,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label className=\"font-normal\">2FA enabled</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/admin/coupons/page.tsx",
+      "line": 73,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Code</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/admin/coupons/page.tsx",
+      "line": 77,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Latest versions (optional)</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/admin/coupons/page.tsx",
+      "line": 82,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Type</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/admin/coupons/page.tsx",
+      "line": 94,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Discount</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/admin/coupons/page.tsx",
+      "line": 99,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Maximum uses (optional)</Label>"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/coupons/page.tsx",
+      "line": 136,
+      "message": "useCoupons is read in AdminCouponsPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: coupons, isLoading } = useCoupons()"
+    },
+    {
+      "rule": "A1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/coupons/page.tsx",
+      "line": 177,
+      "message": "icon-only button with no aria-label, title or visible text: a screen reader announces only \"button\"",
+      "detail": "<AlertDialogTrigger render={<Button size=\"icon-sm\" variant=\"outline\" className=\"text-destr"
+    },
+    {
+      "rule": "T1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/coupons/page.tsx",
+      "line": 190,
+      "message": "success toast fires right after an un-awaited mutate call, before the request has answered",
+      "detail": "toast.success(\"Coupon deleted\");"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/page.tsx",
+      "line": 21,
+      "message": "useSystemMetrics is read in SystemMetricsCard without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: metrics } = useSystemMetrics()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/page.tsx",
+      "line": 97,
+      "message": "useGlobalStats is read in AdminOverviewPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: stats, isLoading: statsLoading } = useGlobalStats()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/page.tsx",
+      "line": 98,
+      "message": "useAdminBanStats is read in AdminOverviewPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: banStats, isLoading: banStatsLoading } = useAdminBanStats()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/page.tsx",
+      "line": 99,
+      "message": "useLicenses is read in AdminOverviewPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: licenses, isLoading: licensesLoading } = useLicenses()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/page.tsx",
+      "line": 100,
+      "message": "useUsers is read in AdminOverviewPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: users, isLoading: usersLoading } = useUsers()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/servers/[serverId]/page.tsx",
+      "line": 44,
+      "message": "useServerHealth is read in HealthChecks without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: health, isLoading } = useServerHealth(serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/servers/[serverId]/page.tsx",
+      "line": 88,
+      "message": "useLicense is read in ServerDetails without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: license, isLoading: licenseLoading } = useLicense(serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/servers/[serverId]/page.tsx",
+      "line": 89,
+      "message": "useServerInfo is read in ServerDetails without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: info, isLoading: infoLoading } = useServerInfo(serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/servers/[serverId]/page.tsx",
+      "line": 138,
+      "message": "useLogs is read in ServerLogs without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: logs, isLoading } = useLogs(serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/servers/[serverId]/page.tsx",
+      "line": 164,
+      "message": "usePlayers is read in Activity without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: players, isLoading } = usePlayers(serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/servers/[serverId]/page.tsx",
+      "line": 165,
+      "message": "useLicenseCounts is read in Activity without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: counts } = useLicenseCounts(serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/servers/[serverId]/page.tsx",
+      "line": 166,
+      "message": "useServerAuditEvents is read in Activity without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: auditEvents, isLoading: auditLoading } = useServerAuditEvents(serverId)"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/admin/servers/page.tsx",
+      "line": 68,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Reason</Label>"
+    },
+    {
+      "rule": "A3",
+      "severity": "info",
+      "file": "app/dashboard/admin/servers/page.tsx",
+      "line": 109,
+      "message": "<TableRow> reacts to a click but cannot be reached or activated with the keyboard",
+      "detail": "<TableRow className=\"cursor-pointer\" onClick={() => router.push(detailUrl)}> <TableCell cl"
+    },
+    {
+      "rule": "A1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/servers/page.tsx",
+      "line": 139,
+      "message": "icon-only button with no aria-label, title or visible text: a screen reader announces only \"button\"",
+      "detail": "<DropdownMenuTrigger render={<Button size=\"icon-sm\" variant=\"outline\" />}> <MoreHorizontal"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/servers/page.tsx",
+      "line": 250,
+      "message": "useAdminLicenses is read in AdminServersPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: licenses, isLoading } = useAdminLicenses()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/users/page.tsx",
+      "line": 36,
+      "message": "useUsers is read in AdminUsersPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: users, isLoading } = useUsers()"
+    },
+    {
+      "rule": "A1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/users/page.tsx",
+      "line": 93,
+      "message": "icon-only button with no aria-label, title or visible text: a screen reader announces only \"button\"",
+      "detail": "<DropdownMenuTrigger render={ <Button size=\"icon-sm\" variant=\"outline\" disabled={user.id ="
+    },
+    {
+      "rule": "T1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/users/page.tsx",
+      "line": 108,
+      "message": "success toast fires right after an un-awaited mutate call, before the request has answered",
+      "detail": "toast.success(user.isAdmin ? `${user.username} is no longer an admin` : `${user.username} "
+    },
+    {
+      "rule": "T1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/users/page.tsx",
+      "line": 116,
+      "message": "success toast fires right after an un-awaited mutate call, before the request has answered",
+      "detail": "toast.success(user.isBanned ? `${user.username} unsuspended` : `${user.username} suspended"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/admin/versions/page.tsx",
+      "line": 139,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Version</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/admin/versions/page.tsx",
+      "line": 147,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Changelog</Label>"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/versions/page.tsx",
+      "line": 308,
+      "message": "useReleaseFiles is read in ReleaseFilesDialog without isError/error: a failed request looks like \"no data\"",
+      "detail": "stored = useReleaseFiles(version.version, open)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/versions/page.tsx",
+      "line": 487,
+      "message": "useAdminVersions is read in AdminVersionsPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: versions, isLoading } = useAdminVersions()"
+    },
+    {
+      "rule": "A1",
+      "severity": "warn",
+      "file": "app/dashboard/admin/versions/page.tsx",
+      "line": 554,
+      "message": "icon-only button with no aria-label, title or visible text: a screen reader announces only \"button\"",
+      "detail": "<Button size=\"icon-sm\" variant=\"outline\" className=\"text-destructive\" onClick={() => delet"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/download/page.tsx",
+      "line": 16,
+      "message": "useVersions is read in DownloadPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: versions, isLoading } = useVersions()"
+    },
+    {
+      "rule": "A1",
+      "severity": "warn",
+      "file": "app/dashboard/models/page.tsx",
+      "line": 238,
+      "message": "icon-only button with no aria-label, title or visible text: a screen reader announces only \"button\"",
+      "detail": "<Button variant=\"outline\" size=\"icon-sm\" disabled={page === 1} onClick={() => setPage((p) "
+    },
+    {
+      "rule": "A1",
+      "severity": "warn",
+      "file": "app/dashboard/models/page.tsx",
+      "line": 249,
+      "message": "icon-only button with no aria-label, title or visible text: a screen reader announces only \"button\"",
+      "detail": "<Button variant=\"outline\" size=\"icon-sm\" disabled={page === totalPages} onClick={() => set"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/page.tsx",
+      "line": 50,
+      "message": "useGlobalStats is read in DashboardPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: stats, isLoading: statsLoading } = useGlobalStats()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/page.tsx",
+      "line": 51,
+      "message": "useLicenses is read in DashboardPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: licenses, isLoading: licensesLoading } = useLicenses()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/page.tsx",
+      "line": 52,
+      "message": "useServerInfos is read in DashboardPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: serverInfos, isLoading: serverInfosLoading } = useServerInfos()"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/server/[serverId]/admins/page.tsx",
+      "line": 140,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Discord ID or username</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/server/[serverId]/admins/page.tsx",
+      "line": 165,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Permissions</Label>"
+    },
+    {
+      "rule": "A1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/admins/page.tsx",
+      "line": 212,
+      "message": "icon-only button with no aria-label, title or visible text: a screen reader announces only \"button\"",
+      "detail": "<DialogTrigger render={<Button variant=\"ghost\" size=\"icon-sm\" />}> <Edit className=\"size-4"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/admins/page.tsx",
+      "line": 253,
+      "message": "useMembers is read in AdminsPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: members, isLoading } = useMembers(params.serverId)"
+    },
+    {
+      "rule": "A1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/admins/page.tsx",
+      "line": 289,
+      "message": "icon-only button with no aria-label, title or visible text: a screen reader announces only \"button\"",
+      "detail": "<Button variant=\"ghost\" size=\"icon-sm\" className=\"text-destructive\" onClick={() => { remov"
+    },
+    {
+      "rule": "T1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/admins/page.tsx",
+      "line": 295,
+      "message": "success toast fires right after an un-awaited mutate call, before the request has answered",
+      "detail": "toast.success(`${member.displayName} removed`);"
+    },
+    {
+      "rule": "T1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/bans/page.tsx",
+      "line": 180,
+      "message": "success toast fires right after an un-awaited mutate call, before the request has answered",
+      "detail": "toast.success(`${ban.playerName} unbanned`);"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/bans/page.tsx",
+      "line": 199,
+      "message": "useBans is read in BansPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: bans, isLoading } = useBans(params.serverId)"
+    },
+    {
+      "rule": "A3",
+      "severity": "info",
+      "file": "app/dashboard/server/[serverId]/bans/page.tsx",
+      "line": 237,
+      "message": "<TableRow> reacts to a click but cannot be reached or activated with the keyboard",
+      "detail": "<TableRow key={ban.id} className=\"cursor-pointer\" onClick={() => setSelectedBan(ban)} > <T"
+    },
+    {
+      "rule": "A1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/bans/page.tsx",
+      "line": 264,
+      "message": "icon-only button with no aria-label, title or visible text: a screen reader announces only \"button\"",
+      "detail": "<AlertDialogTrigger render={<Button variant=\"ghost\" size=\"icon-sm\" className=\"text-destruc"
+    },
+    {
+      "rule": "T1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/bans/page.tsx",
+      "line": 279,
+      "message": "success toast fires right after an un-awaited mutate call, before the request has answered",
+      "detail": "toast.success(`${ban.playerName} unbanned`);"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/bypass/page.tsx",
+      "line": 17,
+      "message": "useLicenseSettings is read in BypassPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: settings, isLoading } = useLicenseSettings(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/bypass/page.tsx",
+      "line": 18,
+      "message": "useLicense is read in BypassPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: license } = useLicense(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/configuration/page.tsx",
+      "line": 916,
+      "message": "useConfiguration is read in ConfigurationPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: configuration, isLoading: configurationLoading } = useConfiguration(params.serverI"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/configuration/page.tsx",
+      "line": 917,
+      "message": "useLicense is read in ConfigurationPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: license, isLoading: licenseLoading } = useLicense(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/configuration/page.tsx",
+      "line": 918,
+      "message": "useLicenseSettings is read in ConfigurationPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: settings, isLoading: settingsLoading } = useLicenseSettings(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/console/page.tsx",
+      "line": 24,
+      "message": "useLogs is read in ConsolePage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: logs, isLoading } = useLogs(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/layout.tsx",
+      "line": 13,
+      "message": "useLicense is read in ServerLayout without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: license, isLoading: licenseLoading } = useLicense(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/layout.tsx",
+      "line": 14,
+      "message": "useServerInfo is read in ServerLayout without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: info, isLoading: infoLoading } = useServerInfo(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/logs/page.tsx",
+      "line": 26,
+      "message": "useLogs is read in LogsPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: logs, isLoading } = useLogs(params.serverId, tab === \"all\" ? undefined : tab)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/lookup/page.tsx",
+      "line": 17,
+      "message": "usePlayers is read in LookupPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: players, isLoading } = usePlayers(params.serverId, target?.term ?? \"\")"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/map/page.tsx",
+      "line": 22,
+      "message": "useLivePlayers is read in MapPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: livePlayers } = useLivePlayers(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/multistream/page.tsx",
+      "line": 66,
+      "message": "useLivePlayers is read in MultistreamPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: players, isLoading } = useLivePlayers(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/page.tsx",
+      "line": 35,
+      "message": "useLicense is read in ServerDetailsCard without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: license, isLoading } = useLicense(licenseId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/page.tsx",
+      "line": 107,
+      "message": "useLicense is read in BanReceiptSettingsCard without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: license, isLoading } = useLicense(licenseId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/page.tsx",
+      "line": 163,
+      "message": "useServerHealth is read in HealthCard without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: health, isLoading } = useServerHealth(licenseId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/page.tsx",
+      "line": 220,
+      "message": "useServerInfo is read in ServerOverviewPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: info, isLoading: infoLoading } = useServerInfo(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/page.tsx",
+      "line": 221,
+      "message": "useServerMetrics is read in ServerOverviewPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: metrics, isLoading: metricsLoading } = useServerMetrics(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/page.tsx",
+      "line": 222,
+      "message": "useLicenseCounts is read in ServerOverviewPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: counts } = useLicenseCounts(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/page.tsx",
+      "line": 223,
+      "message": "useLogs is read in ServerOverviewPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: logs } = useLogs(params.serverId)"
+    },
+    {
+      "rule": "A1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/players/page.tsx",
+      "line": 100,
+      "message": "icon-only button with no aria-label, title or visible text: a screen reader announces only \"button\"",
+      "detail": "<DialogTrigger render={<Button variant=\"ghost\" size=\"icon-sm\" className=\"text-destructive\""
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "app/dashboard/server/[serverId]/players/page.tsx",
+      "line": 112,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Reason</Label>"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/players/page.tsx",
+      "line": 194,
+      "message": "useNativeWatchFeed is read in NativeWatchFeed without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: entries } = useNativeWatchFeed(licenseId, serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/players/page.tsx",
+      "line": 255,
+      "message": "usePlayers is read in PlayersPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: players, isLoading } = usePlayers(params.serverId, search)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/players/page.tsx",
+      "line": 256,
+      "message": "useLicenseCounts is read in PlayersPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: counts } = useLicenseCounts(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/players/page.tsx",
+      "line": 261,
+      "message": "useLivePlayers is read in PlayersPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: livePlayers, isLoading: isLoadingLive } = useLivePlayers(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/players/page.tsx",
+      "line": 268,
+      "message": "useServerInfo is read in PlayersPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: serverInfo } = useServerInfo(params.serverId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/[serverId]/players/page.tsx",
+      "line": 272,
+      "message": "useScreenshotStamps is read in PlayersPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: screenshotStamps } = useScreenshotStamps(params.serverId, liveTabActive && screens"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/page.tsx",
+      "line": 45,
+      "message": "useLicenses is read in ServerListPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: licenses, isLoading } = useLicenses()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "app/dashboard/server/page.tsx",
+      "line": 46,
+      "message": "useServerInfos is read in ServerListPage without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: serverInfos, isLoading: serverInfosLoading } = useServerInfos()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "components/app-sidebar.tsx",
+      "line": 87,
+      "message": "useLicenses is read in AppSidebar without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: licenses } = useLicenses()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "components/app-sidebar.tsx",
+      "line": 88,
+      "message": "useServerInfos is read in AppSidebar without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: serverInfos } = useServerInfos()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "components/checkout-dialog.tsx",
+      "line": 34,
+      "message": "usePlans is read in CheckoutDialogSession without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: plans } = usePlans()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "components/command-palette.tsx",
+      "line": 31,
+      "message": "useLicenses is read in CommandPalette without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data: licenses } = useLicenses()"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "components/globe/globe-view.tsx",
+      "line": 54,
+      "message": "useGlobe is read in GlobeView without isError/error: a failed request looks like \"no data\"",
+      "detail": "globe = useGlobe(licenseId)"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "components/player-search-combobox.tsx",
+      "line": 55,
+      "message": "usePlayerSuggestions is read in PlayerSearchCombobox without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data, isFetching } = usePlayerSuggestions(licenseId, debounced)"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "components/redemption-key-manager.tsx",
+      "line": 78,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Duration</Label>"
+    },
+    {
+      "rule": "A2",
+      "severity": "info",
+      "file": "components/redemption-key-manager.tsx",
+      "line": 93,
+      "message": "label has no htmlFor and wraps no form control: it labels nothing",
+      "detail": "<Label>Quantity</Label>"
+    },
+    {
+      "rule": "Q1",
+      "severity": "warn",
+      "file": "components/redemption-key-manager.tsx",
+      "line": 124,
+      "message": "useRedemptionKeys is read in RedemptionKeysTable without isError/error: a failed request looks like \"no data\"",
+      "detail": "{ data, isLoading } = useRedemptionKeys(search)"
+    }
+  ]
+}

@@ -1,11 +1,11 @@
-# Checkpoint — 2026-10-22 ~05:35 Europe/Berlin
+# Checkpoint — 2026-10-22 ~05:48 Europe/Berlin
 
 Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "In progress / next" in STATUS.
 
-- Completed: IDEA-001 to 007 (ideas/idea_00N_*), docs; the last commit is on the branch.
+- Completed: IDEA-001 to 008 (ideas/idea_00N_*), docs; the last commit is on the branch.
 - Key result: F-001 + patches/0001 (license_watermark allow-list). Verify with
   `node --no-warnings ideas/idea_003_contract-lint/bin/lint.mjs ..` (exit 1 until patch applied).
-- Run all tests: `node tools/run-all-tests.mjs` (expects 179 pass at this checkpoint).
+- Run all tests: `node tools/run-all-tests.mjs` (expects 207 pass at this checkpoint).
 - Tools: tools/serve.mjs, strip-ts.mjs, browser.mjs (global Playwright), load-panel-module.mjs
   (imports real Panel TS read-only through a resolver hook; maps `./x.js` to `x.ts`), run-all-tests.mjs,
   wails-theme.css.
@@ -23,5 +23,9 @@ Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "In progres
   vacuous (a renamed helper left the chain broken, so the depth limit was never exercised); `plain object[key]`
   lookups hit Object.prototype names, use hasOwn; stop traversal inside the access primitives or every route reads
   as admin-aware; TypeScript comes from /opt/node-tools here (Panel declares ^5).
-- Next: IDEA-008 (panel state/a11y scanner) or IDEA-010 (tier-aware export); both reuse tools/load-panel-module.mjs
-  and the TypeScript loader in ideas/idea_007_route-matrix/src/sources.ts.
+- IDEA-008 lessons: check a static rule's *semantics* in the real browser (CDP accessibility tree, `label.control`,
+  Tab+Enter) instead of trusting the rule author; mutation testing finds dead special cases (an sr-only branch did
+  nothing); "unknown content" must lean toward "named" or the rule drowns in false positives; spread props mean
+  "cannot judge".
+- Next: IDEA-012 (query-to-index coverage: Prisma schema @@index vs where shapes in apps/server routes, reuses the
+  TypeScript loader in ideas/idea_007_route-matrix/src/sources.ts), then IDEA-010 (tier-aware export).

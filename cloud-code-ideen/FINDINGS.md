@@ -127,11 +127,13 @@ total (E1).
 `/* c8 ignore */` compatibility block after an unconditional `return`) is unreachable. Found by rule R2 of
 `ideas/idea_007_route-matrix`; the comment at 739 says "Keep the route temporarily".
 
-### F-013 A failed fetch looks like "no data" on the bans page — E2 (bans) / E1 (rest)
+### F-013 A failed fetch looks like "no data" on the bans page — E2 (bans) / E3 (scanner, 57 sites)
 `server/[serverId]/bans/page.tsx` has no `isError`/`error` handling at all (grep). A failed request
-renders "No bans found". The agent reports the same for the dashboard home ("You have not registered a
-server yet"), logs, history and the configuration page (E1). There is no `error.tsx`, `not-found.tsx`
-or `loading.tsx` under `app/` (E1).
+renders "No bans found". `ideas/idea_008_panel-scanner` (rule Q1) finds the same in 57 places in 27 files,
+among them the dashboard home (stats show 0, "Your servers" stays empty), the server layout (title
+"Unknown server"), logs, console, lookup, map, multistream, configuration, bypass and the admin pages; see
+F-020. The app has no `QueryCache` error handler (`components/app-providers.tsx`, read). There is no
+`error.tsx`, `not-found.tsx` or `loading.tsx` under `app/` (E1).
 
 ### F-014 CI runs Node 24 while the resource declares Node 22; lint is never run — E2
 `.github/workflows/ci.yml` uses `node-version: 24` in all jobs and has no `lint` step;
@@ -206,6 +208,22 @@ was added to spare the overview page this cost (comment in `licenses.ts`), so th
 unbounded read. Logs are capped (`take: 200`, no cursor; see the E1 "Large lists" item). Fix direction (not
 applied): a `take` plus cursor on this route and a page size in the Panel table.
 
+### F-020 Panel scan: error states, success toasts, button names, labels, keyboard rows — E3 (scanner) + E2 (hits read)
+`ideas/idea_008_panel-scanner/PANEL-SCAN.md` lists every hit with file and line; the browser semantics of the
+accessibility rules were checked in Chromium. Totals on the current sources:
+- **Q1, 57 hits in 27 files:** a query result is shown without ever reading `isError`/`error`/`status`. I read
+  the server layout (`useLicense`: "Unknown server" header on failure), the dashboard home (`useGlobalStats`:
+  zeros) and the bans page (F-013). No global handler exists, so every one of them shows its empty state.
+- **T1, 6 hits:** `x.mutate(...); toast.success(...)` in the same click handler: unban (bans page, twice), remove
+  member, coupon delete, toggle admin, toggle suspension. The success toast shows even if the request fails;
+  I read all six blocks.
+- **A1, 10 hits:** icon-only buttons with no name: pagination chevrons on the models page, the delete/edit triggers
+  on the bans, admins, players, coupons, versions and users pages (several are Base UI `render={<Button/>}` triggers).
+- **A2, 18 hits:** `<Label>` that labels nothing (account, coupon, version, admin dialogs, redemption keys).
+- **A3, 2 hits:** the clickable rows of the bans and admin servers tables have no keyboard path (their inner buttons do).
+Not claimed: that these are the only occurrences (the scanner reads known shapes), or the severity: a Q1 hit on an
+admin page used by two people is not the same as one on the customer dashboard.
+
 ## Reported, not verified (E1) — check before acting
 
 - **Rate limiting gaps** (agent): checkout, players search (unanchored `ILIKE`), Discord lookup
@@ -224,11 +242,9 @@ applied): a `take` plus cursor on this route and a page size in the Panel table.
   the partial unique index on open `PlayerSession` exists only in a migration (agent).
 - **Large lists** (agent): bans and admin tables load everything, logs cap at 200 without a cursor,
   players default 500/max 2000, history search is not debounced.
-- **Accessibility** (agent): icon-only buttons without `aria-label`, clickable table rows with no
-  keyboard path, ~17 `<Label>` without `htmlFor`, colour-only severity in the console, two `h1` on
-  server pages.
-- **Success toast before result** (agent): unban, remove admin, coupon delete, user toggles fire
-  the success toast without checking the response.
+- **Accessibility, remaining** (agent): colour-only severity in the console, two `h1` on server pages.
+  The icon-only buttons, clickable rows and unlabeled `<Label>`s of the same item are confirmed and
+  located by the scanner (F-020).
 - **Resource messages without an action** (agent): `Server tamper detected: <reason>` has no
   guidance; integrity mismatch and update failures are `logDev` only; `Fatal resource error E2/E4/E5`
   (interlock) causes a txAdmin restart loop and is undocumented; the 50-odd player kick texts say only
