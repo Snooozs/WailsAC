@@ -1,14 +1,21 @@
-# Checkpoint — 2026-10-22 ~04:50 Europe/Berlin
+# Checkpoint — 2026-10-22 ~05:15 Europe/Berlin
 
-Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "Next concrete action".
+Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "In progress / next" in STATUS.
 
-- Completed: IDEA-001 (ideas/idea_001_cfg-doctor), IDEA-003 (ideas/idea_003_contract-lint), docs.
+- Completed: IDEA-001 to 006 (ideas/idea_00N_*), docs; the last commit is on the branch.
 - Key result: F-001 + patches/0001 (license_watermark allow-list). Verify with
   `node --no-warnings ideas/idea_003_contract-lint/bin/lint.mjs ..` (exit 1 until patch applied).
-- Run all tests: `node tools/run-all-tests.mjs` (expects 42 pass at this checkpoint).
+- Run all tests: `node tools/run-all-tests.mjs` (expects 128 pass at this checkpoint).
 - Tools: tools/serve.mjs, strip-ts.mjs, browser.mjs (global Playwright), load-panel-module.mjs
-  (imports real Panel TS read-only through a resolver hook), run-all-tests.mjs, wails-theme.css.
+  (imports real Panel TS read-only through a resolver hook; maps `./x.js` to `x.ts`), run-all-tests.mjs,
+  wails-theme.css.
 - Pitfalls learned: `node --test dir/` fails, use globs; an overlay/mutation helper must apply its
   patch eagerly or a stale pattern shows up as a "blind" rule; grid items with `white-space: pre`
-  need `minmax(0,1fr)` or the mobile layout overflows.
+  need `minmax(0,1fr)` or the mobile layout overflows; check screenshots, they found a timestamp bug
+  that DOM assertions had not; a vacuous assertion (`... || true`) slipped into a UI test once, grep for it.
 - Exploration agents finished; their reports are summarised in FINDINGS (E1 items).
+- IDEA-006 lessons: mask by role at three levels (staff / owner / member) and test the *text* of the
+  output for leaked key names; an `ignored` attempt and a route label can name a hidden setting; a
+  mutation that survives may be an equivalent mutant (dead defence), pin it with a synthetic helper
+  instead of deleting the check; audit bodies are what was submitted, not what the server kept.
+- Next: IDEA-007 (route guard matrix generator), then IDEA-008 / IDEA-010.

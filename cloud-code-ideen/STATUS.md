@@ -1,17 +1,23 @@
 # STATUS
 
-Updated: 2026-10-22 ~04:50 Europe/Berlin (session started 04:03, deadline 14:00).
+Updated: 2026-10-22 ~05:15 Europe/Berlin (session started 04:03, deadline 14:00).
 
-## Done
-- Workspace, PROJECT-MAP, FINDINGS (14 confirmed items, rest marked as reported), IDEEN-REGISTER.
-- IDEA-001 server.cfg Doctor — PASSED (20 tests, static).
-- IDEA-003 Contract Lint — PASSED (22 tests); found **F-001** (license_watermark push can never be delivered), patch 0001 prepared and `git apply --check`-verified, not applied.
+## Done (all committed and pushed to `claude/beautiful-curie-o5ac3f`)
+- Workspace, PROJECT-MAP, FINDINGS (17 confirmed items, rest marked as reported), IDEEN-REGISTER.
+- IDEA-001 server.cfg Doctor + IP pin advisor — PASSED (28 tests, static).
+- IDEA-002 Console Explainer + Redactor — PASSED (27 tests).
+- IDEA-003 Contract Lint — PASSED (22 tests); found **F-001** (license_watermark push can never be
+  delivered), patch 0001 prepared and `git apply --check`-verified, not applied.
+- IDEA-004 Detection Health — PASSED (12 tests; SQL differential in SQLite; PostgreSQL text not executed).
+- IDEA-005 Player Investigation Timeline — PASSED (17 tests).
+- IDEA-006 Configuration change history — PASSED (22 tests; replay-vs-stored-state property test,
+  33 mutations, real-Chromium UI test with three viewers). Produced F-015 (lost update on the
+  configuration save routes), F-016 (what the audit ledger can show), F-017 (types comment vs code).
+- Total at the last full run: 128 pass, 0 fail (`reports/last-test-run.json`).
 
 ## In progress / next (in this order)
-1. IDEA-002 Console Explainer + Redactor (grounded in the real message strings, drift test against server.lua).
-2. IDEA-005 Player Investigation Timeline and IDEA-006 Configuration change history (panel prototypes with fixtures).
-3. IDEA-004 Detection Health analytics (needs a new read endpoint; prototype as pure aggregation + page).
-4. IDEA-007 route guard matrix generator, IDEA-008 panel state/a11y scanner, IDEA-010 export.
+1. IDEA-007 route guard matrix generator, IDEA-008 panel state/a11y scanner, IDEA-010 tier-aware export.
+2. More F-00x patches only where a confirmed bug has a small, `git apply --check`-verified fix.
 
 ## Blockers and scope limits
 - **Anti-cheat detections are not built.** AGENTS.md rule 2 requires an explicit double confirmation
@@ -20,14 +26,13 @@ Updated: 2026-10-22 ~04:50 Europe/Berlin (session started 04:03, deadline 14:00)
   *"Detection logic can cause false positives, unintended bans and server problems. New detections
   would stay disabled by default until tested in a controlled FXServer. Do you understand these risks
   and explicitly authorise me to write detection logic for <task> in cloud-code-ideen/?"*
-- No dependency installs; no `node_modules`; no real Lua; nothing was run against an FXServer.
+- No dependency installs; no `node_modules`; no real Lua; nothing was run against an FXServer, a
+  PostgreSQL server or production.
 - Exploration-agent claims are pointers only (their line numbers were unreliable); see FINDINGS.
+- Open question for the owner: AGENTS.md says the default target is `main`; this session was assigned
+  the branch `claude/beautiful-curie-o5ac3f` and only pushed there. No PR was opened.
 
 ## Latest test run
 `node tools/run-all-tests.mjs` → see `reports/last-test-run.json`.
-
-## Next concrete action
-Write IDEA-002: extract the message catalogue from `server.lua`/`ingress.js`, build matcher +
-redactor + CLI + page, add a test that every catalogue anchor still exists in `server.lua`.
 
 Checkpoint: `checkpoints/LATEST.md`.

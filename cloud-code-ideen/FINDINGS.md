@@ -129,6 +129,46 @@ or `loading.tsx` under `app/` (E1).
 `Wails/fxmanifest.lua` says `node_version '22'`. `ingress.js` is shipped to run on Node 22
 (AGENTS.md: "immer unter Node 22 laufen lassen"). Differences between the two are untested in CI.
 
+### F-015 Two people on the configuration page can silently undo each other — E2 (code) + E3 (effect with the real helpers)
+`PATCH /licenses/:id/policy` (and `/settings`, `/configuration`) replace the whole stored state with
+the submitted body. `policyUpdateSchema` is `.strict()` with only `configuration` and `settings`, so a
+client cannot even send the revision it started from, and `updateLicenseWithPolicyRevision`
+(`lib/license-policy.ts`) updates `where: { id }` and only *increments* `policyRevision`. Grepping
+`apps` for `If-Match`, `expectedRevision`, `ifMatch`, `baseRevision` finds nothing.
+- E3 (simulated route, real helpers): a member switches `NoClip`; the owner's page, opened earlier,
+  saves a different field; the stored `NoClip` goes back to its old value and nothing is rejected
+  (`ideas/idea_006_config-history/test/history.test.mjs`, test "lost update").
+- Impact: an owner can lose a detection switch, a bypass group or a list entry that someone else saved
+  minutes before, with a success toast. The audit ledger shows both saves, so it is recoverable by hand.
+- Related E2: `bypass/page.tsx` comments "Only this field travels … a bypass save could quietly revert a
+  setting someone changed on another page", but the code sends `{ ...(settings ?? {}), BypassGroups: draft }`,
+  i.e. the whole cached settings object. The comment describes the intent; the code does not do it.
+- Fix direction (not applied): an `expectedRevision` in the policy body with `where: { id, policyRevision }`
+  and a 409 the dashboard turns into "someone else changed this, reload". Additive for older pages only if
+  the field is optional at first. Needs an owner decision (rule 4: Panel changes are deploys).
+
+### F-016 What the audit ledger can and cannot show about configuration saves — E3 (real middleware executed)
+Running the real `discordAuditMiddleware` against a stubbed database shows what `AuditEvent.metadata`
+holds for a save: the whole submitted body, redacted **by key name** (all webhook settings become
+`[redacted]`), arrays cut at 100 entries, depth limited. Consequences, all demonstrated:
+- A webhook address change is invisible (only "something was saved").
+- Edits beyond the 100th entry of a list are invisible. The default `BlackListedVehicles` (146) and
+  `BlackListedObjects` (212) are already over that, so the first edit to either is partly unrecorded.
+- A dashboard save carries the whole state, so the body says what was submitted, not what the server
+  kept: for a non-owner the server restores owner-only keys and for a non-staff caller `DevMode`/
+  `AutoUpdate` (`preserveAdminOnlySettings`), and the ledger still shows the submitted value.
+  A history built on it must re-apply that rule (done in IDEA-006).
+- Nothing in `apps` or `packages` deletes audit rows, and `(licenseId, createdAt)` is indexed.
+
+### F-017 `@wails/types` says a delegated member "sees none" of the owner-only settings; the code shows them read-only — E2
+`packages/types/src/index.ts` (comment above `OWNER_ONLY_LICENSE_SETTING_KEYS`): "A delegated
+CONFIGURATION member sees and writes none of them." The code: `GET /licenses/:id/settings` and the
+policy response go through `settingsForViewer`, which masks **only webhooks**; the configuration page
+comment says "the owner-only values are shown read-only". AGENTS.md matches the code ("andere Mitglieder
+sehen Webhooks maskiert"). Low severity (documentation only), but it matters for any new view: copy the
+code's behaviour or decide deliberately. IDEA-006 hides owner-only *changes* from members on purpose and
+documents that it is stricter than the page.
+
 ## Reported, not verified (E1) — check before acting
 
 - **Rate limiting gaps** (agent): checkout, players search (unanchored `ILIKE`), Discord lookup

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Configuration history</title>
+  <link rel="stylesheet" href="../../../tools/wails-theme.css">
+  <style>
+    main { max-width: 900px; margin: 0 auto; padding: 20px 16px 64px; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    .muted { color: var(--muted-foreground); }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: end; margin: 14px 0; }
+    .field { display: grid; gap: 3px; font-size: 12px; color: var(--muted-foreground); }
+    button, select, input[type="search"] { background: var(--secondary); color: var(--foreground); border: 1px solid var(--border); border-radius: calc(var(--radius) - 2px); padding: 5px 10px; font: inherit; }
+    button { cursor: pointer; }
+    button[aria-pressed="true"] { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
+    label.check { display: flex; gap: 6px; align-items: center; font-size: 13px; color: var(--foreground); padding-bottom: 6px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 10px 14px; margin-bottom: 14px; }
+    .card h2 { font-size: 13px; margin: 0 0 4px; }
+    .card ul { margin: 4px 0 0; padding-left: 18px; }
+    .card[data-tone="warn"] { border-color: var(--warn); }
+    .day { font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted-foreground); margin: 18px 0 8px; }
+    ol.entries { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+    .entry { background: var(--card); border: 1px solid var(--border); border-left-width: 4px; border-radius: calc(var(--radius) - 2px); padding: 8px 12px; min-width: 0; }
+    .entry[data-status="rejected"] { border-left-color: var(--destructive); }
+    .entry[data-status="baseline"] { border-left-color: var(--info); }
+    .entry[data-status="applied"] { border-left-color: var(--ok); }
+    .entry .head { display: flex; flex-wrap: wrap; gap: 4px 10px; align-items: baseline; }
+    .entry time { font: 12px var(--font-mono); color: var(--muted-foreground); }
+    .entry .who { font-weight: 600; }
+    .changes { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 4px; }
+    .change { display: flex; flex-wrap: wrap; gap: 2px 8px; align-items: baseline; min-width: 0; }
+    .change .key { font-weight: 600; overflow-wrap: anywhere; }
+    .change .detail { color: var(--muted-foreground); overflow-wrap: anywhere; }
+    .change .sub { flex-basis: 100%; margin: 0; padding-left: 14px; font-size: 13px; color: var(--muted-foreground); overflow-wrap: anywhere; }
+    .badge { display: inline-block; font: 11px var(--font-mono); padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted-foreground); white-space: nowrap; }
+    .badge[data-tone="ok"] { color: var(--ok); border-color: var(--ok); }
+    .badge[data-tone="bad"] { color: var(--destructive); border-color: var(--destructive); }
+    .badge[data-tone="warn"] { color: var(--warn); border-color: var(--warn); }
+    .badge[data-tone="info"] { color: var(--info); border-color: var(--info); }
+    .note { margin: 6px 0 0; font-size: 13px; border-left: 3px solid var(--warn); padding-left: 8px; color: var(--muted-foreground); }
+    .empty { padding: 24px; text-align: center; color: var(--muted-foreground); border: 1px dashed var(--border); border-radius: var(--radius); }
+    .error { padding: 12px; border: 1px solid var(--destructive); border-radius: var(--radius); }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Configuration history</h1>
+  <div class="muted" id="subtitle">Who changed which setting, and when.</div>
+
+  <div class="controls" role="group" aria-label="Filters">
+    <div class="field">Viewing as
+      <span>
+        <button type="button" id="as-owner" aria-pressed="true">Owner</button>
+        <button type="button" id="as-member" aria-pressed="false">Delegated member</button>
+        <button type="button" id="as-staff" aria-pressed="false">Wails staff</button>
+      </span>
+    </div>
+    <label class="field">Person <select id="actor"><option value="">Everyone</option></select></label>
+    <label class="field">What <select id="scope">
+      <option value="">Everything</option><option value="detection">Detections</option><option value="setting">Settings</option><option value="policy">Lists and options</option>
+    </select></label>
+    <label class="field">Search <input type="search" id="search" placeholder="e.g. NoClip" autocomplete="off"></label>
+    <label class="check"><input type="checkbox" id="restores"> Only changes that put back someone else's</label>
+    <label class="check"><input type="checkbox" id="rejected" checked> Show rejected saves</label>
+  </div>
+
+  <div id="completeness"></div>
+  <div id="history"></div>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
