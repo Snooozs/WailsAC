@@ -1,6 +1,6 @@
 # STATUS
 
-Updated: 2026-10-22 06:24 Europe/Berlin (session started 04:03, deadline 14:00).
+Updated: 2026-10-22 07:20 Europe/Berlin (session started 04:03, deadline 14:00).
 
 ## Done (all committed and pushed to `claude/beautiful-curie-o5ac3f`)
 - Workspace, PROJECT-MAP, FINDINGS (22 confirmed items, rest marked as reported), IDEEN-REGISTER.
@@ -25,10 +25,15 @@ Updated: 2026-10-22 06:24 Europe/Berlin (session started 04:03, deadline 14:00).
   fixes). Replays the migrations to the real indexes, reads 215 Prisma calls. Produced F-021 (seven large-table
   scans), F-022 (`bans.playerId` unindexed, loaded by four includes), F-023 (nine redundant indexes), F-024 (two
   schema-vs-migration differences). `INDEX-COVERAGE.md`, `index-baseline.json`.
+- IDEA-010 Tier-aware export — PASSED (27 tests, 76 mutations caught; Python csv module as independent reader, SQLite as
+  evaluator for the where objects, real-Chromium page whose downloads equal the library output). Rows come from the
+  real serializers so a role cannot export what it cannot see; formula guard for attacker-chosen player names; keyset
+  pagination; POST so the audit ledger records it. Produced F-025 (GETs are never audited) and fed two fixes back into
+  IDEA-014's sort model. The route is a proposal only.
 - Total at the last full run: see `reports/last-test-run.json` (expected 207 pass, 0 fail).
 
 ## In progress / next (in this order)
-1. IDEA-010 tier-aware export of bans/logs; then docs-vs-routes drift linter for the public `/v1` API, license-expiry / trial-end impact checker, ingress-api route/WebSocket matrix; then ideas from the register that are still DISCOVERED.
+1. Migration safety linter (AGENTS.md Regel Nr. 4 for `migrations/`: additive only, lock hazards, data changes to customer tables, header claim vs content; reuses idea_014's SQL splitter); then docs-vs-routes drift linter for the public `/v1` API, license-expiry / trial-end impact checker, ingress-api route/WebSocket matrix; then ideas from the register that are still DISCOVERED.
 2. More F-00x patches only where a confirmed bug has a small, `git apply --check`-verified fix.
 
 ## Blockers and scope limits

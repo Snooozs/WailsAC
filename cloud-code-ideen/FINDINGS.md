@@ -282,6 +282,17 @@ unrelated schema change would see the guard for "at most one open session per pl
 Fix direction (not applied): a comment next to `PlayerSession` in `schema.prisma`, and the baseline check of the tool
 in CI so a third difference cannot appear silently.
 
+### F-025 A GET never reaches the audit ledger, so reading all of a license's players and bans leaves no trace — E2
+`discordAuditMiddleware` writes an `AuditEvent` only for POST, PUT, PATCH and DELETE (`discord-webhooks.ts`, the
+`res.on("finish")` filter, read). Every read route is therefore unaudited: `GET /licenses/:id/bans` returns the ban
+list with all identifiers to any member with `MANAGE_BANS`, `GET /licenses/:id/players` and `GET /players/:id` return identifiers to
+`PLAYERS_LOOKUP`, and the live-player data goes to the dashboard over the WebSocket. The privacy page
+(`privacy-content.ts`) says that "actions you take in the panel (for example changing a server's configuration or a
+ban) are written to an audit log", which is accurate for writes and says nothing about reads. Not claimed: that this
+is a defect. A viewing log would be noisy (the same reason the screenshot lease is excluded), and the permission model
+already limits who reads. It matters for a new bulk-read feature: the export prototype (IDEA-010) is a POST for exactly
+this reason, so that the existing middleware records who took which range of data out.
+
 ## Reported, not verified (E1) — check before acting
 
 - **Rate limiting gaps** (agent): checkout, players search (unanchored `ILIKE`), Discord lookup

@@ -1,0 +1,104 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Export</title>
+  <link rel="stylesheet" href="../../../tools/wails-theme.css">
+  <style>
+    main { max-width: 960px; margin: 0 auto; padding: 20px 16px 64px; }
+    h1 { font-size: 20px; margin: 0 0 4px; }
+    h2 { font-size: 13px; margin: 0 0 8px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted-foreground); }
+    .muted { color: var(--muted-foreground); }
+    button, select, input[type="date"] { background: var(--secondary); color: var(--foreground); border: 1px solid var(--border); border-radius: calc(var(--radius) - 2px); padding: 5px 10px; font: inherit; }
+    button { cursor: pointer; }
+    button[aria-pressed="true"], button.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
+    button:disabled { opacity: .5; cursor: not-allowed; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; margin: 12px 0; }
+    .field { display: grid; gap: 3px; font-size: 12px; color: var(--muted-foreground); }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 12px 14px; margin-bottom: 14px; min-width: 0; }
+    .cols { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 6px 14px; }
+    label.check { display: flex; gap: 6px; align-items: start; font-size: 13px; }
+    label.check input { margin-top: 3px; }
+    label.check[data-locked="true"] { color: var(--muted-foreground); }
+    .lock { display: block; font-size: 11px; color: var(--warn); }
+    .hint { font-size: 12px; color: var(--muted-foreground); margin: 4px 0 0; }
+    .summary { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; }
+    .summary strong { font-size: 18px; }
+    .error { padding: 10px 12px; border: 1px solid var(--destructive); border-radius: var(--radius); margin: 10px 0; }
+    .done { padding: 10px 12px; border: 1px solid var(--ok); border-radius: var(--radius); margin: 10px 0; }
+    .scroll { overflow-x: auto; }
+    table { border-collapse: collapse; width: 100%; font: 12px var(--font-mono); }
+    th, td { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; }
+    th { color: var(--muted-foreground); font-weight: 500; }
+    td.guarded { color: var(--warn); }
+    .tabs button { margin-right: 6px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Export</h1>
+  <div class="muted" id="server">Download your bans or logs as a file.</div>
+
+  <div class="row" role="group" aria-label="Viewing as">
+    <div class="field">Viewing as
+      <span>
+        <button type="button" id="as-owner" aria-pressed="true">Owner</button>
+        <button type="button" id="as-member" aria-pressed="false">Member with Manage bans</button>
+      </span>
+    </div>
+  </div>
+
+  <div class="tabs" role="group" aria-label="What to export">
+    <button type="button" id="tab-bans" aria-pressed="true">Bans</button>
+    <button type="button" id="tab-logs" aria-pressed="false">Logs</button>
+  </div>
+
+  <section class="card" aria-labelledby="h-filter" style="margin-top:12px">
+    <h2 id="h-filter">Which rows</h2>
+    <div class="row">
+      <label class="field" id="state-field">State <select id="state">
+        <option value="all">All bans (history)</option><option value="active">Active</option><option value="revoked">Revoked</option><option value="expired">Expired</option>
+      </select></label>
+      <fieldset id="severity-field" style="border:0;padding:0;margin:0;display:none"><legend class="field" style="padding:0">Severity</legend>
+        <span style="display:flex;gap:10px;flex-wrap:wrap">
+          <label class="check"><input type="checkbox" name="sev" value="info"> Info</label>
+          <label class="check"><input type="checkbox" name="sev" value="warning"> Warning</label>
+          <label class="check"><input type="checkbox" name="sev" value="detection"> Detection</label>
+          <label class="check"><input type="checkbox" name="sev" value="critical"> Critical</label>
+        </span>
+      </fieldset>
+      <label class="field">From <input type="date" id="from"></label>
+      <label class="field">To <input type="date" id="to"></label>
+    </div>
+  </section>
+
+  <section class="card" aria-labelledby="h-cols">
+    <h2 id="h-cols">Columns</h2>
+    <div class="cols" id="columns"></div>
+    <p class="hint" id="column-hint"></p>
+  </section>
+
+  <section class="card" aria-labelledby="h-format">
+    <h2 id="h-format">File</h2>
+    <div class="row">
+      <label class="field">Format <select id="format"><option value="csv">CSV (spreadsheet)</option><option value="jsonl">JSON Lines</option></select></label>
+      <label class="check" id="bom-field"><input type="checkbox" id="bom"> <span>Excel: add a UTF-8 marker so umlauts and symbols show correctly</span></label>
+      <label class="check" id="net-field"><input type="checkbox" id="network"> <span>Include IP addresses and hardware ids <span class="lock" id="net-lock"></span></span></label>
+    </div>
+    <p class="hint">Cells that begin with = + - or @ are written with a leading apostrophe, so a spreadsheet shows them as text instead of running them. Player names are chosen by the players.</p>
+  </section>
+
+  <div id="message" role="status" aria-live="polite"></div>
+
+  <section class="card" aria-labelledby="h-prev">
+    <h2 id="h-prev">Preview</h2>
+    <div class="summary"><strong id="count">0</strong><span id="count-note" class="muted"></span></div>
+    <div class="scroll"><table id="preview" aria-label="First rows of the file"></table></div>
+  </section>
+
+  <div class="row"><button type="button" id="download" class="primary">Download</button></div>
+</main>
+<script type="module" src="app.js"></script>
+</body>
+</html>
