@@ -69,6 +69,8 @@ Updated: 2026-10-22 12:35 Europe/Berlin (session started 04:03, deadline 14:00).
   would stay disabled by default until tested in a controlled FXServer. Do you understand these risks
   and explicitly authorise me to write detection logic for <task> in cloud-code-ideen/?"*
 - No dependency installs; no `node_modules`; no real Lua; nothing was run against an FXServer or production.
+  A **throwaway local `redis-server` 7.0.15** (installed on this machine; `ideas/idea_022_redis-oracle/src/redis-server.mjs`: unix socket in a private
+  directory under /dev/shm, nothing persisted, removed on exit) runs the Panel's Redis scripts in IDEA-022; it never held customer data.
   A **throwaway local PostgreSQL 16** (apt package present on this machine, `tools/tmp-postgres.mjs`: private
   directory under /dev/shm, no listener, removed on exit) runs the real migrations on synthetic data; it never held
   customer data and never connected to anything else. `docker compose config` (client only, no daemon, empty environment, made-up
@@ -80,4 +82,4 @@ Updated: 2026-10-22 12:35 Europe/Berlin (session started 04:03, deadline 14:00).
 ## Latest test run
 `node tools/run-all-tests.mjs` → see `reports/last-test-run.json`.
 
-Checkpoint: `checkpoints/LATEST.md`.
+Checkpoint: `checkpoints/LATEST.md`. Final report (draft, refreshed at the end): `FINAL-REPORT.md`.
