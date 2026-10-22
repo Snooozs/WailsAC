@@ -1,9 +1,9 @@
-# Checkpoint — 2026-10-22 ~12:15 Europe/Berlin
+# Checkpoint — 2026-10-22 ~12:35 Europe/Berlin
 
 Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "In progress / next" in STATUS.
 
-- Completed and pushed: IDEA-001 to 008, 010, 014 to 021 (ideas/idea_NNN_*). IDEA-020 (126/126 mutations, 70 tests) and IDEA-021 (143/143 mutations)
-  and patches 0002/0003 are in the same commit as this checkpoint. Last full run (mutation harnesses excluded): 1019 passed, 0 failed, 6 skipped.
+- Completed and pushed: IDEA-001 to 008, 010, 014 to 022 (022 = Redis oracle, 67/67 mutations, F-043..F-045) (ideas/idea_NNN_*). IDEA-020 (126/126 mutations, 70 tests) and IDEA-021 (143/143 mutations)
+  and patches 0002/0003 went up in 6dcaf9a9; IDEA-022 is in the commit after it. Last full run (mutation harnesses excluded): 1092 passed, 0 failed, 6 skipped.
 - Headline findings: F-001 (+ patches/0001, not applied), F-024..F-031 (schema and migration facts), F-032..F-036 (privacy policy vs
   code), **F-037 (`STEAM_API_KEY` never reaches the ingress container)**, F-038, F-039/F-040 (deploy script), F-041/F-042 (daily ops scripts). Details only in `FINDINGS.md`.
 - Run all tests: `node tools/run-all-tests.mjs` (slow; the mutation harnesses are heavy, run them one at a time on this 4-core box:
@@ -29,6 +29,9 @@ Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "In progres
     for the wrong reason). A stand-in must fail loudly on a call it does not know.
   * The status file a shell script writes can be shown by the real page in Chromium (IDEA-020 `page.test.mjs`); CSS-uppercased text is read with
     `textContent()`, not `innerText()`.
+  * A real `redis-server` is on this box and `ioredis` is not: a 100-line RESP client (`ideas/idea_022_redis-oracle/src/resp.mjs`) was enough to run the
+    Panel's own Redis modules unmodified. Fakes that recognise a Lua script by `script.includes(...)` never run the script; run it. A mutation harness
+    needs a control run on the unchanged copy (a child `node --test` that inherits `NODE_TEST_CONTEXT` runs nothing and exits 0).
   * Do not run two mutation harnesses together on 4 cores; start one in the background, write documents meanwhile.
 - Open for the owner (also in STATUS): detections stay blocked until the double confirmation text in STATUS is answered; patch 0001 is not
   applied; AGENTS.md says `main` but this session was told to use the branch.

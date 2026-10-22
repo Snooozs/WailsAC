@@ -407,7 +407,7 @@ true for them; for older accounts it depends on whether such rows exist, which o
 and not to be done here). The ledger flags the sentence as a gap for as long as the code path exists and the sentence says it
 does not.
 
-### F-035 The map position is shown for 15 minutes and stored for up to 24 hours; the VPN answer is cached for 6 hours — E2
+### F-035 The map position is shown for 15 minutes and stored for up to 24 hours (longer while joins continue); the VPN answer is cached for 6 hours — E2, lifetimes E3 since IDEA-022
 Section 5 says the country and blurred position are kept "while the player is online and for 15 minutes after joining". The Globe
 page reads only players who are online or joined in the last 15 minutes (`GLOBE_RECENT_JOIN_WINDOW_MS`), but
 `ingress-api/src/globe-store.ts` sets a 24-hour expiry on the whole Redis hash each time any player of that server is recorded
@@ -416,6 +416,14 @@ page reads only players who are online or joined in the last 15 minutes (`GLOBE_
 (country, blurred latitude and longitude, time; confirmed from the type and the single write), no address. The VPN answer is cached
 for 6 hours under a SHA-256 digest of the address (`vpnCacheKey`), which makes "checked every time a player joins" more cautious
 than the code; the digest is not mentioned. Redis only, nothing in PostgreSQL.
+**Executed (IDEA-022, real redis-server 7.0.15, the Panel's own `globe-store.ts`):** the 24-hour lifetime is renewed by every write to
+the hash, so it is "up to a day after the *last* join on that server", not "up to a day": a player who left stays in the hash for as long as
+anyone keeps joining and nobody opens the Globe page (23 hours of waiting simulated by shortening the lifetime to the hour left; the earlier
+player's field was still there with its original time). The cache key is `globe:vpn:` plus the first 32 hex characters of SHA-256 of the
+address: no readable address, but the address can be recovered from it by enumeration (65,536 candidates tried in well under a second; measured
+~725,000 SHA-256 per second on one core in Node, so the whole IPv4 space is about an hour and a half of one core by extrapolation, not measured).
+"Redis never holds a readable IP" (comment in `globe-store.ts`) is true; "no IP" is not the same thing. Also executed: with the production Redis'
+default snapshot rules (F-043) all of this reaches the disk of the Redis host.
 
 ### F-036 What stays after a ban is lifted, an account is deleted, or the old panel tickets and chat were switched off — E2
 Lifting a ban (console command or panel) deletes its evidence first and marks the row revoked; nothing deletes the `Ban` row or its
@@ -508,6 +516,43 @@ holds, checked with made-up credentials: every failure path (dump, restore check
 trashing) sends exactly one alarm, no secret and no access token appears in the alarm or in the output, the working directory is always removed,
 nothing is sent to Google before the dump has been checked with `pg_restore --list`, and nothing is trashed after a failed upload. The ordering of "newest"
 is Drive's (`orderBy=createdTime desc`); the script does not sort, which is fine as long as the API honours the parameter.
+
+### F-043 The production Redis snapshots to disk with its built-in defaults, so "held for seconds only" data, session keys and caller IPs reach `dump.rdb` — E3 (the compose command line executed on a real redis-server 7.0.15) + E1 (the `redis:7-alpine` image version was not run)
+`docker-compose.prod.yml` starts `redis-server --requirepass …` with `./.docker-data/redis:/data` mounted and no `save`, `appendonly` or config
+file. Started with exactly that command line, a real Redis reports `save = 3600 1 300 100 60 10000` and `appendonly = no`: snapshot rules are
+active (IDEA-022 `persistence.test.mjs`). The image tag is `redis:7-alpine`, which is not the version tested here; the default snapshot rules are
+the same in every 7.x I know of, but that is E1. What sits in Redis: the pending-session record with the **caller IP in clear and, for a protocol-5
+session, the control-plane session keys** (≤ 120 s), the live player snapshot (names, positions, health), up to two minutes of screenshot JPEG per
+server, the Globe records (F-035) and their VPN verdicts. A test writes a pending session through the Panel's own code, issues `SAVE`, restarts a
+second server on the same directory and finds the record again with the IP and its remaining lifetime. Consequences: (1) `/privacy` says the live
+values "are held for seconds only and are not stored in the database"; they are not in PostgreSQL, but a snapshot copy lives on the host's disk
+until the next snapshot replaces it (an hour at the latest while anything changes, the file stays when the server is idle), and the deploy keeps
+`.docker-data/redis` across releases on purpose; (2) after a Redis restart a pending session token is valid again for the rest of its life;
+(3) anyone who can read `.docker-data/redis/dump.rdb` (host root, a backup of the data directory) reads session keys of sessions that may still be
+live. For contrast, the earlier step is sealed: the key-exchange record (IP and master key) is AES-GCM encrypted at rest under a key derived from the
+signing key (`exchange.test.mjs` finds neither in the stored value), while the pending-session record that follows holds the keys *derived* from that
+master key, and the IP, in clear. This is probably intended for continuity; it is not what the privacy text says. Proposal, not applied (`dist/Panel`, compose are production
+deploy files): `--save ""` and `--appendonly no` on the Redis command, or one sentence in `/privacy`. Which of the two is the owner's decision; as far as I can tell
+nothing in the Panel needs the data to survive a Redis restart (all lifetimes are short; `ingress:socket-owner:{id}:generation` is the one key
+without a lifetime, and losing it only restarts the counter at 1, the owner value also carries a random token).
+
+### F-044 `socket-ownership.ts` and `session-token.ts` cannot run on Redis Cluster: the scripts mix keys of different hash slots — E3 (a cluster-enabled redis-server answers CROSSSLOT)
+`downstream-delivery.ts` builds the owner keys with a `{licenseId}` hash tag so that lease and generation share a slot, which reads like a
+cluster-compatibility intention. `ingressSocketBootKey` (`ingress:socket-boot:<id>`) has no tag, and the acquire script takes all three keys.
+A single node started with `--cluster-enabled yes` and all 16,384 slots refuses `acquireSocketOwnership` with `CROSSSLOT` (CLUSTER KEYSLOT shows the
+lease and generation in one slot and the boot key in another; a control script over two `{x}` keys runs). `issuePendingSessionToken` fails the same way
+(pending and index key differ, and the script also deletes a key it was not given in `KEYS`). Production runs one Redis container, so nothing is
+broken today; the finding is that the hash tags suggest a property the code does not have, and a move to a managed or clustered Redis would
+fail at the first `/auth` and the first ingress socket. The fix is small (tag the boot key `{id}`, tag the pending and index keys with the license)
+and changes live key names, so it needs a deploy plan; not proposed as a patch here.
+
+### F-045 AGENTS.md says the session token is deleted on every WebSocket connect attempt; the code leaves it when the caller's license does not match — E3 (Lua script executed on a real Redis) + E2 (`ws.ts` read)
+AGENTS.md (Ingress-Auth step 2 and "Session-Token ist single-use"): the Redis entry is deleted "sofort beim WS-Connect-Versuch (egal ob er am Ende
+erfolgreich ist)". `ws.ts` first resolves the license from the caller IP and then calls `redeemSessionToken` with that license id; the script returns
+`license_mismatch` **without** deleting the record when `decoded.licenseId` differs, and the code comment says why ("A stolen token presented from another
+host can neither consume the victim's token nor blacklist the victim"). Executed: a token tried by two other licenses stays redeemable by its own
+license, afterwards a different license sees `license_mismatch`, not `replayed`; 50 parallel redemptions of one token give exactly one `redeemed`.
+The token is also left alone when no license matches the caller's IP (the upgrade is refused before redemption). So the behaviour is better than the sentence (a stolen token cannot burn the real one), and the sentence is stale. A documentation fix, nothing to change in code.
 
 ## Reported, not verified (E1) — check before acting
 
