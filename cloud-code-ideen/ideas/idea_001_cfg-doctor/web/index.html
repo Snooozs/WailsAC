@@ -34,10 +34,18 @@
     .finding p { margin: 0 0 6px; color: var(--muted-foreground); }
     code.fix { display: block; background: var(--muted); border-radius: 6px; padding: 6px 8px; font: 12.5px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
     .block { margin-top: 12px; }
-    .block pre { margin: 6px 0; background: var(--muted); border-radius: 6px; padding: 10px; font: 12.5px var(--font-mono); overflow-x: auto; }
+    .block pre { margin: 6px 0; background: var(--muted); border-radius: 6px; padding: 10px; font: 12.5px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
     .fixlabel { font-size: 12px; color: var(--muted-foreground); margin: 6px 0 2px; }
     .where { font: 12px var(--font-mono); color: var(--muted-foreground); }
     label.check { font-weight: 400; margin-top: 10px; }
+    .ipcard { margin-top: 16px; }
+    input#ip { width: 100%; background: var(--background); color: var(--foreground); border: 1px solid var(--input); border-radius: calc(var(--radius) - 2px); padding: 8px 10px; font: 13px var(--font-mono); }
+    .ipresult { margin-top: 10px; display: grid; gap: 6px; }
+    .ipresult .badge { display: inline-block; font: 11px var(--font-mono); text-transform: uppercase; letter-spacing: .04em; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--border); width: fit-content; }
+    .ipresult[data-level="good"] .badge { color: var(--ok); border-color: var(--ok); }
+    .ipresult[data-level="warn"] .badge { color: var(--warn); border-color: var(--warn); }
+    .ipresult[data-level="error"] .badge { color: var(--destructive); border-color: var(--destructive); }
+    .ipresult p { margin: 0; color: var(--muted-foreground); }
     .note { font-size: 12px; color: var(--muted-foreground); margin-top: 12px; }
     .empty { color: var(--muted-foreground); }
   </style>
@@ -64,6 +72,12 @@
       <div id="result" aria-live="polite"><p class="empty">Paste a config and press Check.</p></div>
     </section>
   </div>
+  <section class="card ipcard" aria-labelledby="ip-label">
+    <label id="ip-label" for="ip">Check the IP before you pin it on the license</label>
+    <p class="note" style="margin-top:0">Paste the address Wails printed (<em>Detected public IP</em>) or the one you plan to enter. Owners can change the pin only once every 7 days.</p>
+    <input id="ip" type="text" inputmode="text" autocomplete="off" spellcheck="false" placeholder="e.g. 203.0.113.7" aria-describedby="ip-result">
+    <div id="ip-result" aria-live="polite" class="ipresult"></div>
+  </section>
 </main>
 <script type="module" src="./app.js"></script>
 </body>

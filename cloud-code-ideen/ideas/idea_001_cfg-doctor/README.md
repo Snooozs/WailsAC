@@ -1,7 +1,8 @@
-# IDEA-001 — server.cfg Doctor
+# IDEA-001 / IDEA-013 — server.cfg Doctor and IP Pin Advisor
 
-Static pre-flight check for the `server.cfg` lines Wails needs. Runs as a Node CLI and as a
-browser page (nothing is uploaded). No dependencies.
+Static pre-flight checks for the two things every customer must get right before Wails connects:
+the `server.cfg` lines (IDEA-001) and the IP pinned on the license (IDEA-013). Runs as a Node CLI
+and as one browser page (nothing is uploaded). No dependencies.
 
 ## Problem
 
@@ -22,7 +23,26 @@ page; there is no way to check a config before restarting.
 - Not found anywhere: a linter for the cfg, order checking, spelling checks ("wails" vs "Wails"),
   ACE inheritance/deny handling.
 
-## What it checks
+## IP Pin Advisor (IDEA-013)
+
+The Panel accepts **any syntactically valid IP** for a license (`canonicalizeIpAddress`, read:
+no range check) and an owner may change the pin **once every 7 days** (`licenses.ts`,
+`SERVER_IP_CHANGE_COOLDOWN_MS`, clearing counts as a change; platform admins are exempt). A LAN
+address, `0.0.0.0`, a CGNAT address, a pasted port or a typo therefore silently burns the week.
+The advisor cleans what customers paste (`:30120`, `[v6]:port`, `http://…/info.json`, the trailing
+dot of the console sentence), shows what the Panel would store, classifies it (public, private,
+CGNAT, loopback, link-local, unique-local, documentation, multicast, unspecified, broadcast,
+reserved) and says what to do. IPv4-mapped IPv6 is judged as IPv4, exactly as the Panel stores it.
+
+- **Differential test against the real `canonicalizeIpAddress`** (executed read-only through
+  `tools/load-panel-module.mjs`, native `argon2` import stubbed): a 46-string corpus plus 4000
+  seeded random IPv4/IPv6 strings must give identical results, and the test asserts that at least
+  400 valid samples per family were produced so agreement on "both reject" cannot make it vacuous.
+- Mutation checks: leading-zero rule, IPv4-mapped collapse, zero-run compression and five range
+  boundaries each fail a test. An initial run of the boundary mutation (CGNAT upper bound) was *not*
+  caught; the boundary table test was added because of that.
+
+## What the doctor checks
 
 | ID | Severity | Meaning |
 |---|---|---|
@@ -66,7 +86,7 @@ message when none is available.
 
 ## Verification actually performed
 
-- 19 tests pass: tokenizer, ACE model (sub-objects, remove_ace/remove_principal, inheritance,
+- 28 tests pass (cfg doctor 20, IP advisor 8): tokenizer, ACE model (sub-objects, remove_ace/remove_principal, inheritance,
   deny), every finding ID, exec expansion/loops, BOM/CRLF/empty input, file-qualified locations,
   suggested block self-check, and a real-Chromium UI test (examples, text-not-markup injection
   check, no horizontal overflow at 375 px, no console errors).
@@ -76,6 +96,11 @@ message when none is available.
   `white-space: pre` content at 375 px); fixed, screenshots in `reports/idea_001/`.
 
 ## Limits and unverified assumptions
+
+- IP classes follow the IANA special-purpose registries from memory of RFC 6890/5737/6598/4193;
+  they were not checked against the registry text in this session. Advice for `reserved` is deliberately vague.
+- The advisor cannot know the address the server really connects out from; it only helps the
+  customer not to pin something that cannot be right.
 
 - **Not run against a real FXServer.** The tokenizer rules (`#`/`//` comments, `;` separator,
   quoting) are assumptions about FXServer's console parser, not verified. Wails' own startup

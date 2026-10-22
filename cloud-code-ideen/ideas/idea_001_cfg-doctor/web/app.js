@@ -1,4 +1,4 @@
-import { diagnose } from './dist/index.js'
+import { diagnose, adviseIp } from './dist/index.js'
 
 const EXAMPLES = {
   good: `set onesync on\nadd_ace resource.Wails command allow\nadd_unsafe_child_process_permission "Wails"\nadd_unsafe_worker_permission "Wails"\n\nensure chat\nensure Wails\n`,
@@ -71,3 +71,22 @@ for (const button of document.querySelectorAll('[data-example]')) {
     run()
   })
 }
+
+const ipInput = document.getElementById('ip')
+const ipResult = document.getElementById('ip-result')
+const LEVEL_LABEL = { good: 'plausible', warn: 'probably wrong', error: 'cannot be used' }
+function renderIp() {
+  ipResult.replaceChildren()
+  const value = ipInput.value
+  if (value.trim() === '') {
+    ipResult.removeAttribute('data-level')
+    return
+  }
+  const advice = adviseIp(value)
+  ipResult.setAttribute('data-level', advice.level)
+  const head = el('div', {}, el('span', { class: 'badge' }, LEVEL_LABEL[advice.level]))
+  ipResult.append(head)
+  if (advice.canonical) ipResult.append(el('p', { id: 'ip-canonical' }, `Stored as: ${advice.canonical} (${advice.klass})`))
+  for (const note of advice.notes) ipResult.append(el('p', {}, note))
+}
+ipInput.addEventListener('input', renderIp)

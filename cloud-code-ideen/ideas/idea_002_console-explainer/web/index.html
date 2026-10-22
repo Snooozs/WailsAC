@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Wails log explainer</title>
+  <link rel="stylesheet" href="../../../tools/wails-theme.css">
+  <style>
+    main { max-width: 1040px; margin: 0 auto; padding: 24px 16px 64px; }
+    h1 { font-size: 22px; margin: 0 0 4px; }
+    p.lead { color: var(--muted-foreground); margin: 0 0 20px; max-width: 72ch; }
+    .grid { display: grid; gap: 16px; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); align-items: start; }
+    @media (max-width: 800px) { .grid { grid-template-columns: minmax(0, 1fr); } }
+    .card { min-width: 0; background: var(--card); border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; }
+    label { display: block; font-weight: 600; margin-bottom: 6px; }
+    label.check { font-weight: 400; margin-top: 10px; }
+    textarea { width: 100%; min-height: 300px; resize: vertical; background: var(--background); color: var(--foreground); border: 1px solid var(--input); border-radius: calc(var(--radius) - 2px); padding: 10px; font: 12.5px/1.5 var(--font-mono); }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+    button { background: var(--secondary); color: var(--foreground); border: 1px solid var(--border); border-radius: calc(var(--radius) - 2px); padding: 6px 12px; font: inherit; cursor: pointer; }
+    button:hover { background: var(--accent); }
+    button.primary { background: var(--primary); border-color: var(--primary); color: var(--primary-foreground); }
+    .tag { font: 11px var(--font-mono); text-transform: uppercase; letter-spacing: .04em; color: var(--muted-foreground); }
+    .note { font-size: 12px; color: var(--muted-foreground); margin: 8px 0 0; }
+    .empty { color: var(--muted-foreground); }
+    ul.groups { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px; }
+    li.group { border: 1px solid var(--border); border-left-width: 4px; border-radius: calc(var(--radius) - 2px); padding: 10px 12px; background: var(--background); }
+    li.group[data-severity="error"] { border-left-color: var(--destructive); }
+    li.group[data-severity="warning"] { border-left-color: var(--warn); }
+    li.group[data-severity="info"] { border-left-color: var(--info); }
+    li.group[data-severity="ok"] { border-left-color: var(--ok); }
+    .group h3 { margin: 2px 0 4px; font-size: 14px; overflow-wrap: anywhere; }
+    .group p { margin: 0 0 6px; color: var(--muted-foreground); overflow-wrap: anywhere; }
+    .group ol { margin: 4px 0 0; padding-left: 20px; }
+    .group li { margin: 2px 0; overflow-wrap: anywhere; }
+    .facts { font: 12px var(--font-mono); background: var(--muted); border-radius: 6px; padding: 6px 8px; margin: 0 0 6px; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .unknown { margin-top: 12px; }
+    .unknown code { display: block; font: 12px var(--font-mono); overflow-wrap: anywhere; white-space: pre-wrap; color: var(--muted-foreground); }
+    pre.redacted { margin: 6px 0; background: var(--muted); border-radius: 6px; padding: 10px; font: 12px var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 260px; overflow: auto; }
+    .redactcard { margin-top: 16px; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>What does this Wails message mean?</h1>
+  <p class="lead">Paste lines from the FXServer console or the dashboard console (or what a player saw). Everything runs in your browser; nothing is uploaded. Below the explanation you get a copy with private data removed that is safe to post in a ticket.</p>
+  <div class="grid">
+    <section class="card" aria-labelledby="log-label">
+      <label id="log-label" for="log">Log text</label>
+      <textarea id="log" spellcheck="false" autocomplete="off"></textarea>
+      <div class="row">
+        <button class="primary" id="explain" type="button">Explain</button>
+        <button type="button" id="example">Load an example</button>
+      </div>
+    </section>
+    <section class="card" aria-labelledby="result-title">
+      <h2 id="result-title" class="tag" style="margin:0 0 8px">Explanation</h2>
+      <div id="result" aria-live="polite"><p class="empty">Paste a log and press Explain.</p></div>
+    </section>
+  </div>
+  <section class="card redactcard" aria-labelledby="redact-title">
+    <h2 id="redact-title" class="tag" style="margin:0 0 8px">Copy for a ticket (private data removed)</h2>
+    <label class="check"><input type="checkbox" id="keepip"> Keep the server address printed after "Detected public IP" (support needs it to help with the IP pin)</label>
+    <pre class="redacted" id="redacted" tabindex="0" aria-label="Redacted log text"></pre>
+    <div class="row"><button type="button" id="copy">Copy redacted text</button><span id="redact-summary" class="note" aria-live="polite"></span></div>
+    <p class="note">IPs, player identifiers, tokens, webhooks, e-mail addresses and user names in file paths are replaced. Player names are replaced only where Wails prints them in its own lines; a name in any other text is not recognised, so read the result before you post it.</p>
+  </section>
+</main>
+<script type="module" src="./app.js"></script>
+</body>
+</html>

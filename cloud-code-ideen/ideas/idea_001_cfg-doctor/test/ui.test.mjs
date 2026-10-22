@@ -47,6 +47,20 @@ test('web prototype: examples render the expected verdicts (real Chromium)', asy
     await page.uncheck('#npc')
     assert.equal(await page.locator('li.finding').count(), 0)
 
+    // IP advisor card
+    await page.fill('#ip', '192.168.1.20:30120')
+    assert.equal(await page.getAttribute('#ip-result', 'data-level'), 'warn')
+    assert.match(await page.textContent('#ip-canonical'), /Stored as: 192\.168\.1\.20 \(private\)/)
+    assert.match(await page.textContent('#ip-result'), /Removed the port :30120/)
+    await page.fill('#ip', '8.8.8.8')
+    assert.equal(await page.getAttribute('#ip-result', 'data-level'), 'good')
+    await page.fill('#ip', '0.0.0.0')
+    assert.equal(await page.getAttribute('#ip-result', 'data-level'), 'error')
+    await page.fill('#ip', '<img src=x onerror="window.__pwned2=1">')
+    assert.equal(await page.evaluate(() => window.__pwned2), undefined)
+    await page.fill('#ip', '')
+    assert.equal(await page.locator('#ip-result *').count(), 0)
+
     // Untrusted text must be rendered as text, never as markup.
     await page.fill('#cfg', 'ensure <img src=x onerror="window.__pwned=1">\n')
     await page.click('#check')
@@ -54,6 +68,7 @@ test('web prototype: examples render the expected verdicts (real Chromium)', asy
 
     await page.setViewportSize({ width: 375, height: 800 })
     await page.click('[data-example="order"]')
+    await page.fill('#ip', '100.64.1.2')
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
     assert.ok(overflow <= 0, `horizontal overflow at 375px: ${overflow}px`)
     await page.screenshot({ path: join(shots, 'mobile-order.png'), fullPage: true })
