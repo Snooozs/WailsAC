@@ -40,6 +40,14 @@ describe("license settings", () => {
     expect(withLicenseSettingsDefaults({ AntiESP: true }).AntiESP).toBe(true);
     expect(withLicenseSettingsDefaults({ AntiESP: "true" as unknown as boolean }).AntiESP).toBe(false);
   });
+  it("defaults the allowed countries to none (everyone may join) and never writes a bad code", () => {
+    expect(defaultLicenseSettings().AllowedCountries).toEqual([]);
+    expect(licenseSettingKeys.has("AllowedCountries")).toBe(true);
+    expect(withLicenseSettingsDefaults({}).AllowedCountries).toEqual([]);
+    expect(withLicenseSettingsDefaults({ AllowedCountries: ["us", "DE", "DE"] }).AllowedCountries).toEqual(["DE", "US"]);
+    expect(withLicenseSettingsDefaults({ AllowedCountries: ["DEU", "1", ""] }).AllowedCountries).toEqual([]);
+    expect(withLicenseSettingsDefaults({ AllowedCountries: "DE" as unknown as string[] }).AllowedCountries).toEqual([]);
+  });
   it("keeps existing policy values when adding the optional detection settings", () => {
     const policy = defaultLegacyDetectionPolicy();
     const { LuaMenuWhitelist: _list, FreeCamWhitelist: _cameras, VehicleSpeedToleranceKmh: _speed, ...previous } = policy;

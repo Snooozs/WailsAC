@@ -2,11 +2,14 @@ import { Camera, Database, EyeOff, ShieldCheck } from "lucide-react";
 import type { Metadata } from "next";
 
 import { PageHeader, PageShell } from "@/components/landing/page-kit";
+import { pageMetadata } from "@/lib/seo";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = pageMetadata({
   title: "Transparency | Wails Anticheat",
-  description: "What each Wails protection mechanism is for, and what it does not collect.",
-};
+  description:
+    "What each protection mechanism of the Wails FiveM anticheat is for, and what it does not collect from your players.",
+  path: "/transparency",
+});
 
 const PRINCIPLES = [
   {

@@ -2,6 +2,7 @@ import {
   DEFAULT_LICENSE_CONFIGURATION,
   NEW_LICENSE_CONFIGURATION,
   defaultLegacyDetectionPolicy,
+  toAllowedCountries,
   toLegacyDetectionPolicy,
   RUNTIME_LICENSE_SETTINGS_DEFAULTS,
   type BypassGroup,
@@ -65,6 +66,9 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   // Storage only, like AntiSteamBan above: off by default, and RUNTIME_LICENSE_SETTINGS_DEFAULTS
   // omits it so `false` never travels to a resource that does not know the key.
   AntiESP: false,
+  // Storage only, like BypassGroups: an empty list never travels to a resource, and empty means
+  // every country may join (Regel Nr. 4: never defaulted on).
+  AllowedCountries: [],
   LegacyDetectionPolicy: defaultLegacyDetectionPolicy(),
 });
 
@@ -93,6 +97,7 @@ export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseS
     BanHologram: typeof supportedSettings.BanHologram === "boolean"
       ? supportedSettings.BanHologram : true,
     AntiESP: supportedSettings.AntiESP === true,
+    AllowedCountries: toAllowedCountries(supportedSettings.AllowedCountries),
     TeleportDetectionThreshold: Number.isInteger(supportedSettings.TeleportDetectionThreshold)
       && Number(supportedSettings.TeleportDetectionThreshold) >= 1
       && Number(supportedSettings.TeleportDetectionThreshold) <= 5

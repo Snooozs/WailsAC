@@ -104,6 +104,7 @@ import {
   handleEvidenceUpload,
   handleHeartbeatWebrtcProbeRequest,
   handleLogs,
+  handleLookupCountry,
   handleNativeWatch,
   handlePlayers,
   handlePlayerScreenshot,
@@ -727,6 +728,8 @@ async function routeMessage(
       return handleGetBans(license);
     case "checkSteamBan":
       return handleCheckSteamBan(license, message.payload);
+    case "lookupCountry":
+      return handleLookupCountry(license, message.payload);
     case "getBanEvidence":
       return handleGetBanEvidence(license, message.payload);
     case "proposeEventRoutes":

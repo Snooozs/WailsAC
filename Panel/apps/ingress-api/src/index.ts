@@ -9,6 +9,7 @@ import { startIngressMaintenance } from "./maintenance.js";
 import { startEvidenceOffload } from "./evidence-store/index.js";
 import { ingressSecurityHeaders } from "./security-headers.js";
 import { checkIngressReadiness } from "./readiness.js";
+import { warmGeoDatabase } from "./lib/geo.js";
 
 const PORT = Number(process.env.PORT ?? 3002);
 
@@ -63,6 +64,8 @@ app.use((error: unknown, _req: express.Request, res: express.Response, next: exp
   }
   return res.status(500).json({ error: "internal_error" });
 });
+
+warmGeoDatabase();
 
 const server = createServer(app);
 const wss = attachIngressWebSocket(server);

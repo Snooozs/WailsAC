@@ -33,6 +33,8 @@ import {
 } from "@wails/types";
 import { toBanSnapshotEntry, wireAppealUrl } from "./ban-snapshot.js";
 import { publishLicenseEvent } from "./realtime.js";
+import { recordGlobeJoin, recordPlayerGeo } from "./globe-store.js";
+import { lookupGeo, parseIp } from "./lib/geo.js";
 import {
   deleteEvidenceCapture,
   EVIDENCE_STORAGE_DIR,
@@ -382,6 +384,10 @@ export async function handlePlayers(license: License, payload: unknown): Promise
 
     const seenAt = new Date();
     await recordPlayerIdentifiers(player.id, p.identifiers, seenAt);
+    // Where the player joins from, for the Globe page. Display-only and best effort: it must not
+    // delay or fail the roster sync, and the address is not kept.
+    void recordPlayerGeo(redis, license.id, p.playerLicense, p.identifiers)
+      .catch((error) => console.warn(`[globe] location record failed for ${license.id}`, error));
 
     if (matchedBan) {
       banMatch ??= matchedBan;
@@ -638,6 +644,12 @@ export async function handlePlayerState(license: License, payload: unknown): Pro
     if (!previousByLicense.has(player.license)) {
       await openPlayerSession(license, player);
       publishLicenseEvent(license.id, "player:joined", { player });
+      // The Globe's 15 minutes start here, when the player is actually on the game server. A Redis
+      // hiccup must never cost the roster update.
+      await recordGlobeJoin(redis, license.id, player.license, player.name, {
+        epoch: player.connectionEpoch,
+        bootId: player.resourceBootId,
+      }).catch((error) => console.warn(`[globe] join record failed for ${license.id}`, error));
     }
   }
   for (const player of previousPlayers) {
@@ -972,6 +984,23 @@ export async function handleCheckSteamBan(license: License, payload: unknown): P
     // same direction server.lua's own hasActiveSteamBan already fails on any doubt.
     return { ok: true, data: { vacBanned: false } };
   }
+}
+
+const lookupCountrySchema = z.object({
+  ip: z.string().min(2).max(64),
+}).strict();
+
+/**
+ * Country of a connecting IP for the allowed-countries check in server.lua's playerConnecting.
+ * Resolved here so the GeoIP database never ships inside every customer's FXServer. `country: null`
+ * means "could not be determined" - a private address, one the database does not list, or a database
+ * that did not load - and the resource lets such a player in: unknown is never a reason to refuse.
+ */
+export async function handleLookupCountry(_license: License, payload: unknown): Promise<HandlerResult> {
+  const parsed = lookupCountrySchema.safeParse(payload);
+  if (!parsed.success) return { ok: false, error: "invalid_body" };
+  const ip = parseIp(parsed.data.ip);
+  return { ok: true, data: { country: ip ? (lookupGeo(ip)?.country ?? null) : null } };
 }
 
 const getBanEvidenceSchema = z.object({

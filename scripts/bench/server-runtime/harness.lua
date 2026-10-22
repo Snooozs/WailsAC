@@ -1616,6 +1616,7 @@ fakeIngress.wailsBlacklist = function(...)
     deliverResult(args[args.n], { ok = true })
 end
 fakeIngress.wailsCheckSteamBan = okDeliver({ ok = true, banned = false })
+fakeIngress.wailsLookupCountry = okDeliver({ ok = true, data = {} })
 fakeIngress.wailsGetBanEvidence = okDeliver({ ok = false })
 fakeIngress.wailsCreateBanId = function() return hex(8) .. '-' .. hex(4) .. '-4' .. hex(3) .. '-8' .. hex(3) .. '-' .. hex(12) end
 fakeIngress.wailsCreateEvidenceCaptureId = function() return '1-1-1' end

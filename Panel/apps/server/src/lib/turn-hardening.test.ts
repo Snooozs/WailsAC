@@ -59,8 +59,25 @@ describe("production coturn", () => {
       "--use-auth-secret",
       "--static-auth-secret=${TURN_SECRET}",
       "--min-port=49160",
-      "--max-port=49200",
+      "--max-port=49359",
       "--external-ip=${TURN_EXTERNAL_IP}",
     ]));
+  });
+
+  it("publishes exactly the relay range coturn allocates from", () => {
+    // A relay port coturn hands out but Docker does not publish is a candidate no peer can reach.
+    const service = compose.slice(compose.indexOf("\n  coturn:"));
+    const published = service.match(/"(\d+)-(\d+):(\d+)-(\d+)\/udp"/);
+    const min = Number(args.find((arg) => arg.startsWith("--min-port="))?.split("=")[1]);
+    const max = Number(args.find((arg) => arg.startsWith("--max-port="))?.split("=")[1]);
+    expect(published?.slice(1).map(Number)).toEqual([min, max, min, max]);
+  });
+
+  it("offers far more relay ports than one stream's connections can consume", () => {
+    // Each Multistream connection allocates at least one relay port per side. 41 ports ran out
+    // after a handful of streams; the range must stay roomy even if a browser pools allocations.
+    const min = Number(args.find((arg) => arg.startsWith("--min-port="))?.split("=")[1]);
+    const max = Number(args.find((arg) => arg.startsWith("--max-port="))?.split("=")[1]);
+    expect(max - min + 1).toBeGreaterThanOrEqual(200);
   });
 });

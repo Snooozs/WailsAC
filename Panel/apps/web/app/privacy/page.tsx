@@ -2,11 +2,13 @@ import type { Metadata } from "next";
 
 import { PageHeader, PageShell } from "@/components/landing/page-kit";
 import { PRIVACY_SECTIONS } from "@/lib/privacy-content";
+import { pageMetadata } from "@/lib/seo";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = pageMetadata({
   title: "Privacy Policy | Wails Anticheat",
   description: "What data Wails Anticheat processes, why, and how to exercise your rights.",
-};
+  path: "/privacy",
+});
 
 export default function PublicPrivacyPage() {
   return (

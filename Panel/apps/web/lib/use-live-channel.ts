@@ -192,6 +192,12 @@ export function useLiveChannel(licenseId: string | undefined) {
         queryClient.setQueryData<LivePlayerState[]>(["live-players", licenseId], data.data.players);
       }
 
+      // Not in the LicenseEvent union (ingress-api publishes them from handlePlayerState), so compared as strings.
+      if ((data.type as string) === "player:joined" || (data.type as string) === "player:left") {
+        // The Globe polls too, but a join or a leave should show at once, not at the next tick.
+        queryClient.invalidateQueries({ queryKey: ["globe", licenseId] });
+      }
+
       if (data.type === "player:screenshot") {
         const stamp = data.data?.stamp;
         if (stamp && typeof stamp.serverId === "number" && typeof stamp.at === "number") {

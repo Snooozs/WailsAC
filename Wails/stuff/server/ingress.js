@@ -232,6 +232,9 @@ const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     // Off by default: the Panel only ever sends an explicit `true`, and only to resources new
     // enough to list it here (ANTI_ESP_SETTING_MIN_VERSION in @wails/types).
     'AntiESP',
+    // Omitted while the list is empty, and only sent to resources new enough to list it here
+    // (ALLOWED_COUNTRIES_SETTING_MIN_VERSION in @wails/types).
+    'AllowedCountries',
 ]);
 
 function validRuntimeSettings(value) {
@@ -272,6 +275,11 @@ function validRuntimeSettings(value) {
         && (value.AntiNewDiscordAccount === undefined || typeof value.AntiNewDiscordAccount === 'boolean')
         && (value.BanHologram === undefined || typeof value.BanHologram === 'boolean')
         && (value.AntiESP === undefined || typeof value.AntiESP === 'boolean')
+        && (value.AllowedCountries === undefined
+            || (Array.isArray(value.AllowedCountries)
+                && value.AllowedCountries.length <= 256
+                && value.AllowedCountries.every((entry) =>
+                    typeof entry === 'string' && /^[A-Z]{2}$/.test(entry))))
         // Bounds mirror the Panel's zod schema and the Lua validator. Absent is the normal case:
         // the Panel only sends this once a license actually has a group.
         && (value.BypassGroups === undefined
@@ -3564,6 +3572,12 @@ registerPrivateExport('wailsGetPolicy', (requestId) =>
 // everything else here instead of calling Steam directly from Lua.
 registerPrivateExport('wailsCheckSteamBan', (steamId64, requestId) =>
     deliver(requestId, withTimeout(send('checkSteamBan', { steamId64 }), 4000, 'checkSteamBan'))
+);
+// Allowed countries: the GeoIP database lives in ingress-api, not in this distributed resource, so
+// the connecting address round-trips through the same authenticated session. Only reached while
+// the license has a non-empty country list; server.lua lets the player in on any doubt.
+registerPrivateExport('wailsLookupCountry', (ip, requestId) =>
+    deliver(requestId, withTimeout(send('lookupCountry', { ip }), 3000, 'lookupCountry'))
 );
 // Ban-screen evidence screenshot, fetched on demand only when a banned identity actually tries to
 // reconnect (see server.lua's ban-check loop) - never bulk-fetched with the ban list itself.

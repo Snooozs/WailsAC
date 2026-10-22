@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  ALLOWED_COUNTRIES_SETTING_MIN_VERSION,
   ANTI_ESP_SETTING_MIN_VERSION,
   BAN_HOLOGRAM_SETTING_MIN_VERSION,
   CONFIGURATION_KEYS_SINCE_WIDE_POLICY,
@@ -72,6 +73,28 @@ describe("authoritative ingress policy snapshots", () => {
       });
       const off = await loadLicensePolicySnapshot("license-1", ANTI_ESP_SETTING_MIN_VERSION);
       expect(off?.runtimeSettings).not.toHaveProperty("AntiESP");
+    }
+  });
+  it("sends AllowedCountries only when it is not empty and only to resources that know the key", async () => {
+    dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1, configuration: { AntiFreeCam: true }, gameplayProofEnabled: false,
+      settings: { AllowedCountries: ["us", "DE", "DE", "xyz", 5, ""] },
+    });
+    const older = await loadLicensePolicySnapshot("license-1", ALLOWED_COUNTRIES_SETTING_MIN_VERSION.replace(/\d+$/, (patch) => String(Number(patch) - 1)));
+    const unknown = await loadLicensePolicySnapshot("license-1");
+    const current = await loadLicensePolicySnapshot("license-1", ALLOWED_COUNTRIES_SETTING_MIN_VERSION);
+    expect(older?.runtimeSettings).not.toHaveProperty("AllowedCountries");
+    expect(unknown?.runtimeSettings).not.toHaveProperty("AllowedCountries");
+    // Normalised: upper case, each once, sorted, nothing that is not a two-letter code.
+    expect(current?.runtimeSettings.AllowedCountries).toEqual(["DE", "US"]);
+
+    // An empty list means "everyone may join" and must never travel: an older resource would reject
+    // the unknown key and a newer one reads absence as the same thing.
+    for (const stored of [{ AllowedCountries: [] }, {}, { AllowedCountries: "DE" }, { AllowedCountries: [1, "x"] }]) {
+      dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1, configuration: { AntiFreeCam: true }, gameplayProofEnabled: false,
+        settings: stored,
+      });
+      const off = await loadLicensePolicySnapshot("license-1", ALLOWED_COUNTRIES_SETTING_MIN_VERSION);
+      expect(off?.runtimeSettings).not.toHaveProperty("AllowedCountries");
     }
   });
   it("gates the new client detection settings on the authenticated resource version", async () => {

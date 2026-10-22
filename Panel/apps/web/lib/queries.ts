@@ -2,7 +2,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
-import type { LicenseConfiguration, Permission, ServerLog } from "@/lib/types";
+import type { GlobeSnapshot, LicenseConfiguration, Permission, ServerLog } from "@/lib/types";
 import { useLiveChannelConnected, type NativeWatchEntry } from "@/lib/use-live-channel";
 
 export function useLicenses(search?: string) {
@@ -156,6 +156,43 @@ export function useLivePlayers(licenseId: string) {
     // Fallback poll for the brief window before the WS connects (or if it drops) — the
     // players:live WS push (see use-live-channel.ts) is the primary, faster update path.
     refetchInterval: liveChannelConnected ? false : 15_000,
+  });
+}
+
+/**
+ * The Globe's players and saved country list. Polled while the tab is visible; joins and leaves on the
+ * live channel invalidate it at once (see use-live-channel.ts), so the poll only has to cover the
+ * moment a location or a VPN answer arrives a little after the join.
+ */
+export function useGlobe(licenseId: string) {
+  return useQuery({
+    queryKey: ["globe", licenseId],
+    queryFn: () => api.getGlobe(licenseId),
+    refetchInterval: 4_000,
+    refetchIntervalInBackground: false,
+  });
+}
+
+export function useGlobeStats(licenseId: string) {
+  return useQuery({
+    queryKey: ["globe-stats", licenseId],
+    queryFn: () => api.getGlobeStats(licenseId),
+    refetchInterval: 30_000,
+    refetchIntervalInBackground: false,
+  });
+}
+
+export function useSaveAllowedCountries(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (countries: string[]) => api.saveAllowedCountries(licenseId, countries),
+    onSuccess: ({ allowedCountries }) => {
+      queryClient.setQueryData<GlobeSnapshot>(["globe", licenseId], (previous) =>
+        previous ? { ...previous, allowedCountries } : previous
+      );
+      queryClient.invalidateQueries({ queryKey: ["globe", licenseId] });
+      queryClient.invalidateQueries({ queryKey: ["license-settings", licenseId] });
+    },
   });
 }
 

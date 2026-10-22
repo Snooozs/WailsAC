@@ -1,12 +1,14 @@
 import type { Metadata } from "next";
 
 import { PageHeader, PageShell } from "@/components/landing/page-kit";
+import { pageMetadata } from "@/lib/seo";
 import { TOS_SECTIONS } from "@/lib/tos-content";
 
-export const metadata: Metadata = {
+export const metadata: Metadata = pageMetadata({
   title: "Terms of Service | Wails Anticheat",
-  description: "The terms for using Wails Anticheat.",
-};
+  description: "The terms for using Wails Anticheat, the FiveM anticheat with proof for every ban.",
+  path: "/tos",
+});
 
 export default function PublicTosPage() {
   return (

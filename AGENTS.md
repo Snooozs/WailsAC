@@ -251,7 +251,7 @@ Datei liest, die Verträge kennt, deren Bruch lautlos passiert:
   wird ignoriert). **Livetest offen:** meldet FXServer in `onResourceStop` für ein per Skript ausgelöstes
   `stop Wails` schon `stopping`? Sonst bleiben dabei Spieler verbunden.
 - **Owner-only-Einstellungen im Panel (2026-10-21).** Webhooks, `ShowIpAddress`, `EnableDiscordLogs`,
-  `Log*ToDiscord`, `BypassGroups`, `IgnoredScripts`, `ClientLoaderBlacklist` und in der Policy `IgnoredEvents`/
+  `Log*ToDiscord`, `BypassGroups`, `AllowedCountries`, `IgnoredScripts`, `ClientLoaderBlacklist` und in der Policy `IgnoredEvents`/
   `IgnoredExecutionPatterns` ändert nur Owner oder Plattform-Admin (`OWNER_ONLY_*` in `@wails/types`); andere
   Mitglieder sehen Webhooks maskiert. Anti-Crack-Gründe sieht nur Staff. **Bewusst offen (kein Code):**
   2FA greift beim Discord-Login nicht (better-auth prüft sie nur bei E-Mail/Username/Telefon), die
@@ -681,6 +681,45 @@ Panel/
     bis 30 s nach der letzten Anfrage, also nur während ein Panel-Browser die Seite offen hat.
     (3) Livetest nötig: dass der gemeinsame Capture ein lesbares Bild liefert (`checkGameViewHealth`) und dass
     ein Join mit offener Seite keine `Secure client transport failed`-Meldung auslöst.
+- **Globe und erlaubte Länder (2026-10-22, von Claude; Owner-Auftrag, die Länder-Sperre mit Doppelbestätigung nach
+  Regel Nr. 2; committet, nicht deployt, nie gegen einen FXServer oder einen echten Spieler gelaufen).** Seite
+  `/dashboard/server/[serverId]/globe` unter „Map“ (MapLibre-Globus, Natural-Earth-Länder, Flaggen lokal):
+  * **Datenfluss ohne Resource-Release.** Der Roster-Sync beim Join (`handlePlayers`, trägt den `ip:`-Identifier)
+    ruft `recordPlayerGeo` (`ingress-api/src/globe-store.ts`): DB-IP Lite City (`@ip-location-db/dbip-city-mmdb`,
+    CC BY 4.0, ~134 MB, wird beim ersten Lookup vollständig in den Speicher geladen, `lib/geo.ts`) liefert Land und
+    Stadtpunkt; der Punkt wird deterministisch (SHA-256 aus Lizenz-ID und IP) um höchstens 3 km verschoben
+    (`blurPoint`), gezeichnet wird ein 5-km-Gebiet. Ablage nur in Redis (`globeGeoKey`/`globeVpnKey`/`globeJoinsKey`/
+    `globeSeenKey` in `@wails/types`), nie die IP, nie Postgres. Ein nicht platzierbarer Spieler (private IP, nicht
+    gelistet) bekommt keinen Punkt und löscht einen früheren.
+  * **Recent joins zählen ab dem eigenen Join.** `handlePlayerState` ruft beim ersten Auftauchen `recordGlobeJoin`
+    (Zeit der Panel-Uhr, ZSET); `seen` (Lizenz|Epoch|BootId) verhindert, dass ein Ingress-Reconnect oder ein
+    abgelaufener Live-Snapshot einen noch verbundenen Spieler neu „joinen“ lässt. 15 Minuten
+    (`GLOBE_RECENT_JOIN_WINDOW_MS`) ab `joinedAt`, pro Spieler, kein globales Leeren; `recent` im Snapshot kommt
+    nur aus diesem Record. Spieler, die schon vor dem Panel-Deploy online waren, haben bis zum Rejoin keinen Punkt.
+  * **VPN-Dreieck ist reine Anzeige.** `lib/vpn-check.ts` fragt dieselbe Quelle wie der Anti-VPN
+    (`blackbox.ipinfo.app`) für jeden Join, **unabhängig vom `AntiVPN`-Schalter**, Antwort 6 h pro IP-Digest im Cache,
+    höchstens 6 parallel (64 Warteschlange), jeder Fehler heißt „unbekannt“, nie ein Block. **Datenschutz:**
+    Spieler-IPs gehen damit auch bei Servern mit ausgeschaltetem Anti-VPN von unserer Infrastruktur an einen
+    Drittdienst; `/privacy` nennt das.
+  * **Statistik:** Joins = `PlayerSession.joinedAt`, Bans = `Ban.bannedAt`, Kicks = AuditEvent
+    `POST /api/licenses/:id/live-players/:n/kick` mit 200. **Nur Panel-Kicks**: Kicks der Resource (Kick-only,
+    Heartbeat) haben keine Panel-Spur.
+  * **`RuntimeLicenseSettings.AllowedCountries`** (leer = aus, nie auf der Leitung; nie Default „an“, Regel Nr. 4).
+    Vier-Stellen-Vertrag erfüllt (`ingress.js` Allowlist und Validator, `server.lua` `validateRuntimeSettings` mit
+    Obergrenze `seen > 28`, `licenses.ts`, `license-configuration.ts`), zusätzlich `OWNER_ONLY`. Gespeichert wird über
+    `PUT /licenses/:id/globe/allowed-countries` (Owner oder Plattform-Admin, Policy-Pfad mit Revision), gesendet nur
+    an Resources ab `ALLOWED_COUNTRIES_SETTING_MIN_VERSION` (**steht auf 0.4.52, beim Release auf die echte
+    Versionsnummer setzen; erst Resource, dann Panel**).
+  * **Join-Block** in `playerConnecting` hinter AntiSteamBan, im Bypass-ausnehmbaren Block: `connectionCountryAllowed`
+    fragt über die neue Ingress-Nachricht `lookupCountry` (`ws-protocol.ts`, `ws.ts`, `work-rate-limits.ts` 600/min,
+    `wailsLookupCountry` in `ingress.js`) das Land der Endpoint-IP. **Jede Unsicherheit lässt den Spieler rein**
+    (kein Endpoint, Timeout, Fehler, Land unbekannt, lokales Budget 240/min ausgeschöpft); lokal Cache 5 min/2048
+    Einträge. Das lokale Budget und der Cache existieren, weil das Panel einen Socket bei Überschreiten seines
+    Arbeitsbudgets schließt. Test: `scripts/test-country-gate.mjs` (echte Lua-VM, 11 Mutationen).
+  * **Offen:** Livetest des Join-Blocks auf einem FXServer; GeoIP ist nicht exakt (Mobilfunk/CGNAT, WARP, Starlink
+    landen im falschen Land und sperren ehrliche Spieler aus); Speicher (~140 MB RSS) und Image-Größe von
+    ingress-api; CARTO-Lizenz für Style und Vektorkacheln im kommerziellen Betrieb ungeprüft; Kosovo und andere
+    Gebiete ohne eigenen ISO-Code in Natural Earth; die Karte wurde nie auf schwacher GPU gemessen.
 - **Multistream:** implementiert, aber **noch nicht gegen einen echten verbundenen Spieler getestet** –
   höchstes technisches Risiko im ganzen Feature. Video-Quelle ist `Wails/web/ui.js` (NUI-Page,
   `ui_page 'web/ui.html'`) mit einem reverse-engineerten WebGL-Trick ohne natives Modul und ohne externe
@@ -706,6 +745,22 @@ Panel/
   serialisierte Idle-Freigabe mit erneuter Prüfung der aktiven und anlaufenden Streams, statt die
   Capture-Quelle unnötig auf 720p umzubauen. Die Seite ist nur per `tsc --noEmit`/`eslint` geprüft, kein
   echter Browser-Test.
+  **TURN-Kapazität (2026-10-22, von Claude; nicht ausgerollt, nie gegen einen FXServer gelaufen).** Der Viewer
+  nutzt seit `9b4ec3e1` nur noch das Relay (`iceTransportPolicy: relay`), Multistream hängt damit allein an
+  coturn. Ein `iceCandidatePoolSize` über 0 öffnet beim Erzeugen der PeerConnection so viele TURN-Allocations
+  (gemessen in Chromium 152: 10 statt 1) und coturn hatte nur 41 Relay-Ports: wenige Streams ließen den
+  Viewer ohne Relay-Kandidaten, nur der 12-s-Timeout meldete das. Heute: Pool 0 auf Viewer und NUI,
+  Relay-Range 49160-49359 (`docker-compose.prod.yml`, Test pinnt Range und Publish gemeinsam), der Viewer
+  bricht ohne Relay-Kandidat sofort ab (`failure: "no_relay"`), wartet vor dem dritten Versuch 2 s und hat
+  einen Retry-Knopf statt „Please refresh the panel“; alle Signaling-Aufrufe haben ein 10-s-Timeout, weil
+  ein hängender Stop sonst den nächsten Start desselben Spielers blockiert (`pendingStops`). Die NUI beendet
+  einen Stream, der 40 s nach dem Start nicht `connected` ist (`STREAM_CONNECT_DEADLINE_MS`, Backstop für einen
+  verlorenen Stop, sonst hielt er Capture, Server-Slot und TURN-Ports bis zum Spielneustart), und `server.lua`
+  räumt bei erreichtem Limit (4 pro Spieler) den ältesten Stream ab 20 s Alter ab, statt jeden Start still
+  abzulehnen. **Ausrollen:** Panel-Web zuerst (Pool 0 und Retry wirken sofort), coturn-Recreate trennt laufende
+  Streams und braucht die Firewall-Freigabe der ganzen Range auf dem Host, NUI/`server.lua` erst mit dem
+  nächsten Resource-Release. **Offen:** Livetest, ob FiveMs CEF den Pool genauso anlegt; coturn-Logs
+  (Allocation-Fehler 508) zeigen, ob die Range bei euch wirklich voll war.
 
 **Payments (Heleket, nicht Stripe):** Shop (`/dashboard/shop`) und API-Key-Upgrades laufen über
 Heleket, einen Krypto-only-Payment-Gateway – bewusste Entscheidung gegen Stripe/generische

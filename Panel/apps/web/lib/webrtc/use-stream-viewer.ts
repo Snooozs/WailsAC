@@ -5,6 +5,9 @@ import * as api from "@/lib/api/client";
 import { waitForLiveChannelConnected, webrtcEvents } from "@/lib/use-live-channel";
 
 export type StreamStatus = "connecting" | "connected" | "disconnected" | "error";
+/** Why a stream ended in "error": the relay never produced a candidate (full, unreachable, bad
+ * credentials) or anything else. */
+export type StreamFailure = "no_relay" | "other";
 type PreauthorizedStream = {
   streamId: string;
   iceServers: RTCIceServer[];
@@ -12,10 +15,15 @@ type PreauthorizedStream = {
 
 /** The viewer is the dashboard owner's browser. Gathering host or server-reflexive candidates would
  * put the viewer's own addresses into the signalling and send third-party STUN servers a request
- * for every stream, so the only path is the relay the Panel hands out per stream. */
+ * for every stream, so the only path is the relay the Panel hands out per stream.
+ *
+ * The candidate pool stays at 0: a non-zero pool makes the browser open that many TURN
+ * allocations the moment the connection is constructed (measured: 10 per connection), and the
+ * relay only has a few dozen ports, so four streams were enough to leave the viewer without any
+ * relay candidate. */
 export const VIEWER_PEER_CONNECTION_CONFIG = {
   iceTransportPolicy: "relay",
-  iceCandidatePoolSize: 10,
+  iceCandidatePoolSize: 0,
   bundlePolicy: "max-bundle",
   rtcpMuxPolicy: "require",
 } as const satisfies RTCConfiguration;
@@ -23,6 +31,10 @@ export const VIEWER_PEER_CONNECTION_CONFIG = {
 const WEBRTC_DISCONNECT_GRACE_MS = 8_000;
 const WEBRTC_CONNECT_TIMEOUT_MS = 12_000;
 const MAX_AUTOMATIC_RETRIES = 2;
+// Retry attempts from this one on wait first, so TURN allocations of the failed attempt can be
+// released instead of being stacked on top of the next attempt.
+const BACKOFF_FROM_RETRY = 2;
+const RETRY_BACKOFF_MS = 2_000;
 const MAX_PENDING_ICE_CANDIDATES = 64;
 
 // Unchecking a player unmounts its viewer. The stop request used to be fire-and-forget, so a fast
@@ -107,12 +119,18 @@ export function useStreamViewer(
     key: connectionKey,
     stream: null,
   });
-  const [statusState, setStatusState] = useState<{ key: string; status: StreamStatus }>({
+  const [statusState, setStatusState] = useState<{
+    key: string;
+    status: StreamStatus;
+    failure: StreamFailure | null;
+  }>({
     key: connectionKey,
     status: "connecting",
+    failure: null,
   });
   const stream = streamState.key === connectionKey ? streamState.stream : null;
   const status = statusState.key === connectionKey ? statusState.status : "connecting";
+  const failure = statusState.key === connectionKey && status === "error" ? statusState.failure : null;
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const streamIdRef = useRef<string | null>(null);
   const receivedStreamRef = useRef<MediaStream | null>(null);
@@ -125,6 +143,14 @@ export function useStreamViewer(
     renderedStreamRef.current = renderedStream;
     confirmConnectedRef.current();
   }, []);
+  // The way out of "Error" or a spinner that does not finish: a fresh negotiation with a fresh
+  // retry budget, without reloading the whole Panel.
+  const retry = useCallback(() => {
+    if (!enabled) return;
+    automaticRetriesRef.current = 0;
+    setStatusState({ key: connectionKey, status: "connecting", failure: null });
+    setAttempt((current) => current + 1);
+  }, [enabled, connectionKey]);
 
   useEffect(() => {
     if (!enabled) return;
@@ -134,6 +160,8 @@ export function useStreamViewer(
     let disconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let connectTimer: ReturnType<typeof setTimeout> | null = null;
     let offerPublished = false;
+    let sawRelayCandidate = false;
+    let wakeStartDelay: (() => void) | null = null;
     let receivedStream: MediaStream | null = null;
     let requestedStreamId: string | null = null;
     let settleStartup!: () => void;
@@ -147,8 +175,8 @@ export function useStreamViewer(
     });
     const pendingLocalCandidates: RTCIceCandidateInit[] = [];
     const remoteCandidates = new RemoteIceCandidateQueue();
-    const setCurrentStatus = (nextStatus: StreamStatus) => {
-      setStatusState({ key: connectionKey, status: nextStatus });
+    const setCurrentStatus = (nextStatus: StreamStatus, nextFailure: StreamFailure | null = null) => {
+      setStatusState({ key: connectionKey, status: nextStatus, failure: nextFailure });
     };
     const setCurrentStream = (nextStream: MediaStream | null) => {
       setStreamState({ key: connectionKey, stream: nextStream });
@@ -174,11 +202,12 @@ export function useStreamViewer(
       setCurrentStatus("connected");
     };
     confirmConnectedRef.current = confirmConnected;
-    const retryOrFail = (reason: string) => {
+    const retryOrFail = (reason: string, failure: StreamFailure = "other") => {
       if (cancelled || retryRequested) return;
       if (preauthorizedStream || automaticRetriesRef.current >= MAX_AUTOMATIC_RETRIES) {
         console.warn("[Wails/stream-viewer] Stream negotiation failed:", reason);
-        setCurrentStatus("error");
+        clearConnectionTimers();
+        setCurrentStatus("error", failure);
         return;
       }
       retryRequested = true;
@@ -255,6 +284,21 @@ export function useStreamViewer(
           settleStartup();
           return;
         }
+        if (automaticRetriesRef.current >= BACKOFF_FROM_RETRY) {
+          await new Promise<void>((resolve) => {
+            const timer = setTimeout(done, RETRY_BACKOFF_MS);
+            function done() {
+              clearTimeout(timer);
+              wakeStartDelay = null;
+              resolve();
+            }
+            wakeStartDelay = done;
+          });
+          if (cancelled) {
+            settleStartup();
+            return;
+          }
+        }
         await waitForLiveChannelConnected(licenseId, abortController.signal);
         if (cancelled) {
           settleStartup();
@@ -326,6 +370,7 @@ export function useStreamViewer(
         pc.onicecandidate = (event) => {
           if (event.candidate) {
             log("local ICE candidate:", event.candidate.candidate);
+            if (/ typ relay\b/.test(event.candidate.candidate)) sawRelayCandidate = true;
             const candidate = event.candidate.toJSON();
             if (!offerPublished) {
               if (pendingLocalCandidates.length >= MAX_PENDING_ICE_CANDIDATES) {
@@ -339,6 +384,12 @@ export function useStreamViewer(
             }
           } else {
             log("local ICE gathering complete");
+            // The viewer only talks through the relay. Gathering that ends without one will never
+            // connect, so fail now instead of spinning until the connect timeout.
+            if (!sawRelayCandidate && pcRef.current === pc && streamIdRef.current === streamId) {
+              console.warn("[Wails/stream-viewer] The relay returned no candidate (full or unreachable)");
+              retryOrFail("no_relay_candidate", "no_relay");
+            }
           }
         };
 
@@ -375,6 +426,7 @@ export function useStreamViewer(
     return () => {
       cancelled = true;
       abortController.abort();
+      wakeStartDelay?.();
       clearConnectionTimers();
       remoteCandidates.clear();
       pendingLocalCandidates.length = 0;
@@ -412,5 +464,5 @@ export function useStreamViewer(
     attempt,
   ]);
 
-  return { stream, status, markVideoFrameReady };
+  return { stream, status, failure, markVideoFrameReady, retry };
 }

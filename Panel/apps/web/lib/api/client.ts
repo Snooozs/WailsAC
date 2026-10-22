@@ -3,6 +3,8 @@ import type {
   AuditEvent,
   Ban,
   Coupon,
+  GlobeSnapshot,
+  GlobeStats,
   License,
   LicenseConfiguration,
   LicenseSettings,
@@ -229,6 +231,20 @@ export async function getLivePlayers(licenseId: string): Promise<LivePlayerState
   return request(`/licenses/${licenseId}/live-players`);
 }
 
+/** Where the connected and the recently joined players come from, blurred, plus the saved country list. */
+export async function getGlobe(licenseId: string): Promise<GlobeSnapshot> {
+  return request(`/licenses/${licenseId}/globe`);
+}
+
+export async function getGlobeStats(licenseId: string): Promise<GlobeStats> {
+  return request(`/licenses/${licenseId}/globe/stats`);
+}
+
+/** Owner or platform admin only. An empty list lifts the restriction. */
+export async function saveAllowedCountries(licenseId: string, countries: string[]): Promise<{ allowedCountries: string[] }> {
+  return request(`/licenses/${licenseId}/globe/allowed-countries`, { method: "PUT", body: JSON.stringify({ countries }) });
+}
+
 export async function getScreenshotStamps(licenseId: string): Promise<ScreenshotStamp[]> {
   return request(`/licenses/${licenseId}/screenshots`);
 }
@@ -366,6 +382,17 @@ export type StreamPlayerTarget = {
   resourceBootId: string;
 };
 
+// A signaling call that never answers used to freeze the card on "Connecting" for good, and a
+// stop that never settles blocked the next start of the same player (see pendingStops in
+// use-stream-viewer.ts). Every call is bounded, so a hung request becomes an ordinary failure.
+const WEBRTC_API_TIMEOUT_MS = 10_000;
+
+function webrtcTimeout(): { signal?: AbortSignal } {
+  return typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+    ? { signal: AbortSignal.timeout(WEBRTC_API_TIMEOUT_MS) }
+    : {};
+}
+
 export async function requestStream(
   licenseId: string,
   target: StreamPlayerTarget
@@ -373,6 +400,7 @@ export async function requestStream(
   return request(`/licenses/${licenseId}/webrtc/request-stream`, {
     method: "POST",
     body: JSON.stringify(target),
+    ...webrtcTimeout(),
   });
 }
 
@@ -387,6 +415,7 @@ export async function claimHeartbeatLivenessProbe(
   return request(`/licenses/${licenseId}/webrtc/claim-heartbeat-liveness-probe`, {
     method: "POST",
     body: JSON.stringify({ ...target, probeId }),
+    ...webrtcTimeout(),
   });
 }
 
@@ -398,6 +427,7 @@ export async function sendStreamOffer(
   await request(`/licenses/${licenseId}/webrtc/offer`, {
     method: "POST",
     body: JSON.stringify({ streamId, offer }),
+    ...webrtcTimeout(),
   });
 }
 
@@ -409,6 +439,7 @@ export async function sendStreamIceCandidate(
   await request(`/licenses/${licenseId}/webrtc/ice-candidate`, {
     method: "POST",
     body: JSON.stringify({ streamId, candidate }),
+    ...webrtcTimeout(),
   });
 }
 
@@ -416,6 +447,7 @@ export async function stopStream(licenseId: string, streamId: string): Promise<v
   await request(`/licenses/${licenseId}/webrtc/stop-stream`, {
     method: "POST",
     body: JSON.stringify({ streamId }),
+    ...webrtcTimeout(),
   });
 }
 

@@ -17,7 +17,8 @@ shared directory.
 - Web: `https://wailsac.eu/`
 - Dashboard API: `https://api.wailsac.eu/healthz`
 - FiveM ingress: `https://ingress.wailsac.eu/healthz`
-- TURN/STUN: UDP and TCP `3478`; UDP relay ports `49160-49200`
+- TURN/STUN: UDP and TCP `3478`; UDP relay ports `49160-49359` (each Multistream connection holds
+  at least one relay port on each side; a firewall in front of the host must allow the whole range)
 
 ## Routine checks
 

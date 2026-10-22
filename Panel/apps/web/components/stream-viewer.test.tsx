@@ -25,17 +25,32 @@ const viewerProps = {
   ping: 24,
 };
 const markVideoFrameReady = vi.fn();
+const retry = vi.fn();
+
+type ViewerState = ReturnType<typeof useStreamViewer>;
+
+function viewerState(overrides: Partial<ViewerState> = {}): ViewerState {
+  return {
+    stream: null,
+    status: "connecting",
+    failure: null,
+    markVideoFrameReady,
+    retry,
+    ...overrides,
+  };
+}
 
 describe("StreamViewer metrics", () => {
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
     vi.restoreAllMocks();
+    retry.mockClear();
   });
 
   it("shows player FPS and server Ping with the requested colors and refreshes both every three seconds", () => {
     vi.useFakeTimers();
-    vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "disconnected", markVideoFrameReady });
+    vi.mocked(useStreamViewer).mockReturnValue(viewerState({ status: "disconnected" }));
 
     const { rerender } = render(<StreamViewer {...viewerProps} />);
     const fps = screen.getByText("FPS 58");
@@ -54,15 +69,15 @@ describe("StreamViewer metrics", () => {
   });
 
   it("does not invent a frame rate before client telemetry is available", () => {
-    vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "disconnected", markVideoFrameReady });
+    vi.mocked(useStreamViewer).mockReturnValue(viewerState({ status: "disconnected" }));
 
     render(<StreamViewer {...viewerProps} fps={undefined} />);
     expect(screen.getByText("FPS —")).toBeInTheDocument();
   });
 
-  it("shows a red loading circle while connecting and suggests refreshing after ten seconds", () => {
+  it("shows a red loading circle while connecting and offers a retry after ten seconds", () => {
     vi.useFakeTimers();
-    vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "connecting", markVideoFrameReady });
+    vi.mocked(useStreamViewer).mockReturnValue(viewerState());
 
     render(<StreamViewer {...viewerProps} />);
 
@@ -76,16 +91,39 @@ describe("StreamViewer metrics", () => {
       "border-t-red-500"
     );
     expect(connectionStatus.querySelector("svg")).toBeNull();
-    expect(screen.queryByText("Please refresh the panel.")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry now" })).not.toBeInTheDocument();
 
     act(() => vi.advanceTimersByTime(10_000));
 
-    expect(connectionStatus).toHaveTextContent("Please refresh the panel.");
+    expect(connectionStatus).toHaveTextContent("Still connecting…");
     expect(screen.queryByText("Connecting, please wait")).not.toBeInTheDocument();
+    expect(screen.queryByText(/refresh the panel/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: "Retry now" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it("replaces a dead end with a Reconnect button instead of asking for a page refresh", () => {
+    vi.mocked(useStreamViewer).mockReturnValue(viewerState({ status: "error", failure: "other" }));
+
+    render(<StreamViewer {...viewerProps} />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("Could not connect to this player.");
+    expect(screen.queryByText(/refresh the panel/i)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Reconnect" }));
+    expect(retry).toHaveBeenCalledTimes(1);
+  });
+
+  it("names a full or unreachable relay as the reason when no relay candidate came up", () => {
+    vi.mocked(useStreamViewer).mockReturnValue(viewerState({ status: "error", failure: "no_relay" }));
+
+    render(<StreamViewer {...viewerProps} />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent("The relay server is full or unreachable.");
   });
 
   it("groups the stats trigger directly left of the status at the top right", () => {
-    vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "connecting", markVideoFrameReady });
+    vi.mocked(useStreamViewer).mockReturnValue(viewerState());
 
     render(<StreamViewer {...viewerProps} />);
 
@@ -98,7 +136,7 @@ describe("StreamViewer metrics", () => {
   });
 
   it("shows the player name in a square responsive overlay at the bottom left", () => {
-    vi.mocked(useStreamViewer).mockReturnValue({ stream: null, status: "connected", markVideoFrameReady });
+    vi.mocked(useStreamViewer).mockReturnValue(viewerState({ status: "connected" }));
 
     render(<StreamViewer {...viewerProps} />);
 
@@ -120,42 +158,34 @@ describe("StreamViewer metrics", () => {
     const firstStream = {} as MediaStream;
     const replacementStream = {} as MediaStream;
     const confirmFrame = vi.fn();
-    vi.mocked(useStreamViewer).mockReturnValue({
-      stream: null,
-      status: "connecting",
-      markVideoFrameReady: confirmFrame,
-    });
+    vi.mocked(useStreamViewer).mockReturnValue(viewerState({ markVideoFrameReady: confirmFrame }));
     const { container, rerender } = render(<StreamViewer {...viewerProps} />);
 
     act(() => vi.advanceTimersByTime(6_000));
-    vi.mocked(useStreamViewer).mockReturnValue({
-      stream: firstStream,
-      status: "connecting",
-      markVideoFrameReady: confirmFrame,
-    });
+    vi.mocked(useStreamViewer).mockReturnValue(
+      viewerState({ stream: firstStream, markVideoFrameReady: confirmFrame })
+    );
     rerender(<StreamViewer {...viewerProps} />);
     expect(container.querySelector("video")).toHaveClass("opacity-0");
     expect(screen.getByText("Connecting, please wait")).toBeInTheDocument();
 
-    vi.mocked(useStreamViewer).mockReturnValue({
-      stream: null,
-      status: "connecting",
-      markVideoFrameReady: confirmFrame,
-    });
+    vi.mocked(useStreamViewer).mockReturnValue(viewerState({ markVideoFrameReady: confirmFrame }));
     rerender(<StreamViewer {...viewerProps} />);
     act(() => vi.advanceTimersByTime(4_000));
-    expect(screen.getByText("Please refresh the panel.")).toBeInTheDocument();
+    expect(screen.getByText("Still connecting…")).toBeInTheDocument();
 
-    vi.mocked(useStreamViewer).mockReturnValue({
-      stream: replacementStream,
-      status: "connected",
-      markVideoFrameReady: confirmFrame,
-    });
+    vi.mocked(useStreamViewer).mockReturnValue(
+      viewerState({
+        stream: replacementStream,
+        status: "connected",
+        markVideoFrameReady: confirmFrame,
+      })
+    );
     rerender(<StreamViewer {...viewerProps} />);
     const video = container.querySelector("video")!;
     expect(video).toHaveClass("opacity-0");
     expect(screen.getByText("Connecting…")).toBeInTheDocument();
-    expect(screen.getByText("Please refresh the panel.")).toBeInTheDocument();
+    expect(screen.getByText("Still connecting…")).toBeInTheDocument();
 
     Object.defineProperties(video, {
       readyState: { value: HTMLMediaElement.HAVE_CURRENT_DATA },

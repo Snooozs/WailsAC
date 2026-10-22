@@ -4,6 +4,7 @@ import { headers } from "next/headers";
 import "./globals.css";
 
 import { Providers } from "@/components/providers";
+import { SITE_IMAGE, SITE_NAME, SITE_URL } from "@/lib/seo";
 
 const geist = Geist({
   variable: "--font-sans",
@@ -16,8 +17,12 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata: Metadata = {
+  metadataBase: new URL(SITE_URL),
   title: "Wails Panel",
   description: "Wails Anti-Cheat – Server and license management",
+  applicationName: SITE_NAME,
+  openGraph: { type: "website", siteName: SITE_NAME, images: [SITE_IMAGE] },
+  twitter: { card: "summary", images: [SITE_IMAGE.url] },
 };
 
 export default async function RootLayout({
@@ -30,7 +35,7 @@ export default async function RootLayout({
   const nonce = (await headers()).get("x-nonce") ?? undefined;
   return (
     <html
-      lang="de"
+      lang="en"
       className={`${geist.variable} ${geistMono.variable} dark`}
       suppressHydrationWarning
     >

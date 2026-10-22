@@ -2534,7 +2534,7 @@ assert.match(
 );
 assert.match(
   server,
-  /if seen < 16 or seen > 27 then return nil end/,
+  /if seen < 16 or seen > 28 then return nil end/,
   "the runtime settings key count must tolerate a Panel with or without the additive keys",
 );
 // An additive runtime setting has to be optional in ingress.js's allowlist too. It validates the
@@ -12117,7 +12117,7 @@ const createNuiWebrtcLifecycleForTest = Function(
   "setTimeout",
   "clearTimeout",
   '"use strict";\n' + nuiWebrtcLifecycle +
-    "\nreturn { activeConnections, requestedStreams, pendingRemoteIceCandidates, handleStartStream, handleOffer, handleIceCandidate, stopStream, MULTISTREAM_IDLE_RELEASE_DELAY_MS };",
+    "\nreturn { activeConnections, requestedStreams, pendingRemoteIceCandidates, handleStartStream, handleOffer, handleIceCandidate, stopStream, MULTISTREAM_IDLE_RELEASE_DELAY_MS, STREAM_CONNECT_DEADLINE_MS };",
 );
 const testCaptureStream = { getVideoTracks: () => [] };
 let releaseStoppedWarmup;
@@ -12215,22 +12215,79 @@ const graceLifecycle = createNuiWebrtcLifecycleForTest(
   },
   (id) => graceTimers.delete(id),
 );
+const idleReleaseTimers = () => [...graceTimers.values()]
+  .filter((timer) => timer.delay === graceLifecycle.MULTISTREAM_IDLE_RELEASE_DELAY_MS);
 await graceLifecycle.handleStartStream("first", [], undefined);
 graceLifecycle.stopStream("first", "requested");
 assert.equal(graceReleases, 0, "the last viewer must not release the capture synchronously");
-assert.equal(graceTimers.size, 1, "the last viewer must arm exactly one idle release");
-assert.equal(
-  [...graceTimers.values()][0].delay,
-  graceLifecycle.MULTISTREAM_IDLE_RELEASE_DELAY_MS,
-  "the idle release must be armed with the documented grace period",
-);
+assert.equal(graceTimers.size, 1, "a stopped stream must leave only the idle release armed");
+assert.equal(idleReleaseTimers().length, 1, "the last viewer must arm exactly one idle release");
 await graceLifecycle.handleStartStream("second", [], undefined);
-assert.equal(graceTimers.size, 0, "a restart inside the grace window must disarm the pending release");
+assert.equal(idleReleaseTimers().length, 0, "a restart inside the grace window must disarm the pending release");
 graceLifecycle.stopStream("second", "requested");
-const [pendingGraceRelease] = [...graceTimers.values()];
+assert.equal(graceTimers.size, 1, "stopping the restarted stream must disarm its connect deadline");
+const [pendingGraceRelease] = idleReleaseTimers();
 pendingGraceRelease.callback();
 await Promise.resolve();
 assert.equal(graceReleases, 1, "an expired grace window must still release a capture nobody watches");
+// A stream that never connects must end itself: the Panel's stop can be lost, and a connection that
+// stays new/connecting is ended by nothing else, so it would keep the capture and its relay ports.
+const deadlineTimers = new Map();
+let deadlineTimerId = 0;
+const deadlineMessages = [];
+const deadlineLifecycle = createNuiWebrtcLifecycleForTest(
+  async (_url, init) => {
+    deadlineMessages.push(JSON.parse(init.body));
+    return { status: 204 };
+  },
+  () => "Wails",
+  "test-capability",
+  async () => testCaptureStream,
+  () => {},
+  async () => {},
+  (callback, delay) => {
+    deadlineTimerId += 1;
+    deadlineTimers.set(deadlineTimerId, { callback, delay });
+    return deadlineTimerId;
+  },
+  (id) => deadlineTimers.delete(id),
+);
+assert.notEqual(
+  deadlineLifecycle.STREAM_CONNECT_DEADLINE_MS,
+  deadlineLifecycle.MULTISTREAM_IDLE_RELEASE_DELAY_MS,
+  "the two timers are told apart by their delay in these tests",
+);
+const connectDeadlineTimers = () => [...deadlineTimers.values()]
+  .filter((timer) => timer.delay === deadlineLifecycle.STREAM_CONNECT_DEADLINE_MS);
+assert.ok(
+  deadlineLifecycle.STREAM_CONNECT_DEADLINE_MS > 12000,
+  "the NUI deadline is only a backstop and must outlast the Panel's own 12 s connect attempt",
+);
+await deadlineLifecycle.handleStartStream("silent", [], undefined);
+assert.equal(connectDeadlineTimers().length, 1, "every started stream must arm a connect deadline");
+connectDeadlineTimers()[0].callback();
+assert.equal(deadlineLifecycle.requestedStreams.has("silent"), false, "a stream that never connected must be stopped");
+assert.equal(
+  deadlineMessages.some(({ eventType, data }) =>
+    eventType === "stream_stopped" && data.streamId === "silent" && data.reason === "connect_timeout"),
+  true,
+  "the server must be told, or its slot stays occupied",
+);
+await deadlineLifecycle.handleStartStream("live", [], undefined);
+let liveClosed = false;
+deadlineLifecycle.activeConnections.set("live", {
+  connectionState: "connected",
+  getSenders: () => [],
+  close: () => { liveClosed = true; },
+});
+connectDeadlineTimers().at(-1).callback();
+assert.equal(deadlineLifecycle.requestedStreams.has("live"), true, "a connected stream must outlive the deadline");
+assert.equal(liveClosed, false);
+assert.doesNotMatch(
+  nui,
+  /iceCandidatePoolSize:\s*[1-9]/,
+  "a non-zero candidate pool opens that many TURN allocations per connection and exhausts the relay ports",
+);
 assert.doesNotMatch(
   blockBetween(nui, "function stopCapturingIfIdle()", "// =========================================================================\n  // WebRTC:"),
   /gameplayProofEnabled/,

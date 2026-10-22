@@ -69,7 +69,7 @@ export class Map3DEngine {
   private heightTexture: THREE.Texture | null = null;
   private detailTexture: THREE.Texture | null = null;
 
-  private exaggeration = 1.4;
+  private exaggeration = 0.4;
   private tween: Tween | null = null;
   private followId: number | null = null;
   private lastFollow: THREE.Vector3 | null = null;
