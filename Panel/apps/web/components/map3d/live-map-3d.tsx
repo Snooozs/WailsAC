@@ -175,7 +175,7 @@ export function LiveMap3D({
                 <LocateFixed className="size-3.5 text-primary" /> Following {focused.name}
               </span>
             ) : (
-              <span className={cn(GLASS, "px-3 py-1.5 text-xs text-white/70")}>This player is no longer connected</span>
+              <span className={cn(GLASS, "px-3 py-1.5 text-xs text-muted-foreground")}>This player is no longer connected</span>
             )}
           </div>
         ) : (
@@ -236,25 +236,25 @@ export function LiveMap3D({
             />
             <CoordinateReadout cursor={cursor} />
           </div>
-          {!compact && <p className="pointer-events-none hidden text-[11px] text-white/40 md:block">Drag to pan · right-drag to rotate · scroll to zoom · click a dot for the live view</p>}
+          {!compact && <p className="pointer-events-none hidden text-[11px] text-muted-foreground/70 md:block">Drag to pan · right-drag to rotate · scroll to zoom · click a dot for the live view</p>}
         </div>
       </div>
 
       {status.phase === "loading" && (
-        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-black/55">
+        <div className="pointer-events-none absolute inset-0 z-20 flex items-center justify-center bg-background/70">
           <div className={cn(GLASS, "flex items-center gap-3 px-4 py-3 text-sm")}>
             <Loader2 className="size-4 animate-spin text-primary" />
             Loading the terrain
-            <span className="font-mono text-xs text-white/50">{status.tilesLoaded} tiles</span>
+            <span className="font-mono text-xs text-muted-foreground">{status.tilesLoaded} tiles</span>
           </div>
         </div>
       )}
       {status.phase === "error" && (
-        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 p-6 text-center">
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-background/85 p-6 text-center">
           <div className="max-w-sm space-y-2">
             <TriangleAlert className="mx-auto size-8 text-primary" />
             <p className="font-medium">The map stopped</p>
-            <p className="text-sm text-white/60">{status.message}</p>
+            <p className="text-sm text-muted-foreground">{status.message}</p>
           </div>
         </div>
       )}

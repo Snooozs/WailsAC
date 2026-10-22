@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { GLASS } from "@/components/map3d/map-panels";
 import { PlayerFacts, STATUS_LABEL } from "@/components/map3d/player-facts";
 import { StreamViewer } from "@/components/stream-viewer";
+import { Button } from "@/components/ui/button";
 import { useDebouncedValue } from "@/hooks/use-debounced-value";
 import { STATUS_COLOR } from "@/lib/map3d/player-layer";
 import type { LivePlayerState } from "@/lib/types";
@@ -68,12 +69,12 @@ export function PlayerDock({
 
   return (
     <div className={cn(GLASS, "flex max-h-full w-[26rem] max-w-[calc(100vw-3rem)] flex-col overflow-hidden", className)}>
-      <div className="flex items-center gap-2 border-b border-white/10 px-2.5 py-2">
-        <button type="button" onClick={onBack} aria-label={`Back to ${backLabel.toLowerCase()}`} className="flex items-center gap-1 rounded-lg px-1.5 py-1 text-xs text-white/70 hover:bg-white/10 hover:text-white">
-          <ArrowLeft className="size-3.5" /> {backLabel}
-        </button>
+      <div className="flex items-center gap-2 border-b border-border px-2.5 py-2">
+        <Button type="button" variant="ghost" size="xs" onClick={onBack} aria-label={`Back to ${backLabel.toLowerCase()}`}>
+          <ArrowLeft /> {backLabel}
+        </Button>
         <p className="min-w-0 flex-1 truncate text-center text-sm font-semibold">{player.name}</p>
-        <span className="shrink-0 rounded-full bg-white/10 px-2 py-0.5 text-[10px] uppercase tracking-wide" style={{ color: STATUS_COLOR[player.status] }}>
+        <span className="shrink-0 rounded-md bg-muted px-2 py-0.5 text-[10px] uppercase tracking-wide" style={{ color: STATUS_COLOR[player.status] }}>
           {STATUS_LABEL[player.status]}
         </span>
       </div>
@@ -93,7 +94,7 @@ export function PlayerDock({
               ping={player.ping}
             />
           ) : (
-            <div className="flex aspect-video items-center justify-center rounded-xl border border-white/10 bg-black/40 text-sm text-white/60">
+            <div className="flex aspect-video items-center justify-center rounded-lg border border-border bg-secondary text-sm text-muted-foreground">
               {streamOn ? (
                 <span className="flex items-center gap-2">
                   <Loader2 className="size-4 animate-spin" /> Starting the live view
@@ -106,31 +107,20 @@ export function PlayerDock({
             </div>
           )}
           <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => setStreamOn((on) => !on)}
-              className="flex flex-1 items-center justify-center gap-1.5 rounded-xl border border-white/15 px-3 py-1.5 text-xs font-medium text-white/85 hover:bg-white/10"
-            >
-              {streamOn ? <VideoOff className="size-3.5" /> : <Video className="size-3.5" />} {streamOn ? "Stop live view" : "Start live view"}
-            </button>
+            <Button type="button" variant="outline" size="sm" className="flex-1" onClick={() => setStreamOn((on) => !on)}>
+              {streamOn ? <VideoOff /> : <Video />} {streamOn ? "Stop live view" : "Start live view"}
+            </Button>
             {onFollow && (
-              <button
-                type="button"
-                onClick={() => onFollow(!following)}
-                className={cn(
-                  "flex flex-1 items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium",
-                  following ? "border-primary/60 bg-primary text-white hover:bg-primary/90" : "border-white/15 text-white/85 hover:bg-white/10"
-                )}
-              >
-                <LocateFixed className="size-3.5" /> {following ? "Following" : "Follow"}
-              </button>
+              <Button type="button" variant={following ? "default" : "outline"} size="sm" className="flex-1" aria-pressed={following} onClick={() => onFollow(!following)}>
+                <LocateFixed /> {following ? "Following" : "Follow"}
+              </Button>
             )}
           </div>
         </div>
 
         {neighbours.length > 0 && onSelectOther && (
-          <div className="rounded-xl border border-[#ff2d2d]/35 bg-[#ff2d2d]/10 p-2.5">
-            <p className="flex items-center gap-1.5 text-xs font-semibold text-[#ff8a80]">
+          <div className="rounded-lg border border-destructive/35 bg-destructive/10 p-2.5">
+            <p className="flex items-center gap-1.5 text-xs font-semibold text-destructive">
               <Flame className="size-3.5" /> Hotspot: {neighbours.length + 1} players within {hotspotRadius} m
             </p>
             <div className="mt-2 flex flex-wrap gap-1.5">
@@ -139,7 +129,7 @@ export function PlayerDock({
                   key={other.id}
                   type="button"
                   onClick={() => onSelectOther(other.id)}
-                  className="rounded-full bg-black/40 px-2.5 py-1 text-xs text-white/90 ring-1 ring-white/10 hover:bg-white/15"
+                  className="rounded-md bg-secondary px-2.5 py-1 text-xs text-foreground ring-1 ring-border hover:bg-accent"
                 >
                   {other.name}
                 </button>
@@ -156,11 +146,11 @@ export function PlayerDock({
           <button
             type="button"
             onClick={copy}
-            className="flex w-full items-center justify-between gap-2 rounded-xl bg-white/6 px-3 py-2 text-left font-mono text-xs text-white/80 hover:bg-white/10"
+            className="flex w-full items-center justify-between gap-2 rounded-lg bg-secondary px-3 py-2 text-left font-mono text-xs text-foreground hover:bg-accent"
             title="Copy the coordinates"
           >
             <span className="truncate">{coordinates}</span>
-            {copied ? <Check className="size-3.5 shrink-0 text-emerald-400" /> : <Copy className="size-3.5 shrink-0 text-white/50" />}
+            {copied ? <Check className="size-3.5 shrink-0 text-emerald-400" /> : <Copy className="size-3.5 shrink-0 text-muted-foreground" />}
           </button>
         )}
       </div>

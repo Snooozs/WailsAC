@@ -31,7 +31,7 @@ import { MAP_STYLE_LABEL, type MapStyle } from "@/lib/map3d/world";
 import type { LivePlayerState } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-export const GLASS = "rounded-2xl border border-white/10 bg-black/55 text-white shadow-2xl shadow-black/40 backdrop-blur-md";
+export const GLASS = "rounded-xl border border-border bg-popover/90 text-popover-foreground shadow-2xl shadow-black/40 backdrop-blur-md";
 
 const STATUS_LABEL: Record<LivePlayerState["status"], string> = {
   ON_FOOT: "On foot",
@@ -59,7 +59,7 @@ function Segmented<T extends string>({
   label: string;
 }) {
   return (
-    <div role="radiogroup" aria-label={label} className="grid auto-cols-fr grid-flow-col gap-1 rounded-xl bg-white/5 p-1">
+    <div role="radiogroup" aria-label={label} className="grid auto-cols-fr grid-flow-col gap-1 rounded-lg bg-secondary p-1">
       {options.map((option) => {
         const Icon = option.icon;
         const active = option.value === value;
@@ -71,8 +71,8 @@ function Segmented<T extends string>({
             aria-checked={active}
             onClick={() => onChange(option.value)}
             className={cn(
-              "flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60",
-              active ? "bg-primary/90 text-white shadow" : "text-white/70 hover:bg-white/10 hover:text-white"
+              "flex items-center justify-center gap-1.5 rounded-md px-2 py-1.5 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+              active ? "bg-primary text-primary-foreground shadow" : "text-muted-foreground hover:bg-accent hover:text-accent-foreground"
             )}
           >
             {Icon && <Icon className="size-3.5" />}
@@ -92,8 +92,8 @@ function Toggle({ checked, onChange, icon: Icon, label }: { checked: boolean; on
       aria-checked={checked}
       onClick={() => onChange(!checked)}
       className={cn(
-        "flex min-w-0 items-center justify-center gap-1 rounded-xl border px-1.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60",
-        checked ? "border-primary/60 bg-primary/20 text-white" : "border-white/10 bg-white/5 text-white/65 hover:bg-white/10"
+        "flex min-w-0 items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-xs font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+        checked ? "border-primary/60 bg-primary/15 text-foreground" : "border-border bg-secondary text-muted-foreground hover:bg-accent hover:text-accent-foreground"
       )}
     >
       <Icon className="size-3.5" /> {label}
@@ -143,12 +143,12 @@ export function LayerPanel({
       {reliefSource !== "none" && (
         <div className="space-y-1.5">
           <div className="flex items-center justify-between text-xs">
-            <span className="flex items-center gap-1.5 font-medium text-white/80">
+            <span className="flex items-center gap-1.5 font-medium text-foreground">
               <Mountain className="size-3.5" /> Relief
             </span>
             <span className="flex items-center gap-1.5">
-              {reliefSource === "estimated" && <span className="rounded-full bg-white/10 px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-white/60">Estimated</span>}
-              <span className="font-mono text-white/70">×{state.relief.toFixed(1)}</span>
+              {reliefSource === "estimated" && <span className="rounded-md bg-muted px-1.5 py-0.5 text-[10px] uppercase tracking-wide text-muted-foreground">Estimated</span>}
+              <span className="font-mono text-muted-foreground">×{state.relief.toFixed(1)}</span>
             </span>
           </div>
           <input
@@ -159,16 +159,16 @@ export function LayerPanel({
             value={state.relief}
             aria-label="Relief exaggeration"
             onChange={(event) => onChange({ relief: Number(event.target.value) })}
-            className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/15 accent-[#ff5b4f]"
+            className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-input accent-primary"
           />
         </div>
       )}
       <div className="space-y-1.5">
         <div className="flex items-center justify-between text-xs">
-          <span className="flex items-center gap-1.5 font-medium text-white/80">
-            <Flame className="size-3.5 text-[#ff5b4f]" /> Hotspots
+          <span className="flex items-center gap-1.5 font-medium text-foreground">
+            <Flame className="size-3.5 text-primary" /> Hotspots
           </span>
-          <span className="font-mono text-white/70">{state.hotspot === 0 ? "off" : `${state.hotspot} m`}</span>
+          <span className="font-mono text-muted-foreground">{state.hotspot === 0 ? "off" : `${state.hotspot} m`}</span>
         </div>
         <input
           type="range"
@@ -178,7 +178,7 @@ export function LayerPanel({
           value={state.hotspot}
           aria-label="Hotspot radius"
           onChange={(event) => onChange({ hotspot: Number(event.target.value) })}
-          className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-white/15 accent-[#ff2d2d]"
+          className="h-1.5 w-full cursor-pointer appearance-none rounded-full bg-input accent-primary"
         />
       </div>
       <div className="grid grid-cols-3 gap-1.5">
@@ -197,7 +197,7 @@ function NavButton({ label, onClick, children }: { label: string; onClick: () =>
       aria-label={label}
       title={label}
       onClick={onClick}
-      className="flex size-9 items-center justify-center rounded-xl text-white/80 transition-colors hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60"
+      className="flex size-9 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-accent-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60"
     >
       {children}
     </button>
@@ -227,7 +227,7 @@ export function NavControls({
       <NavButton label="Zoom out" onClick={() => onZoom(1.8)}>
         <Minus className="size-4" />
       </NavButton>
-      <div className="my-0.5 h-px w-6 bg-white/10" />
+      <div className="my-0.5 h-px w-6 bg-border" />
       <NavButton label="Face north" onClick={onResetNorth}>
         <Compass className="size-4 transition-transform" style={{ transform: `rotate(${-azimuth}deg)` }} />
       </NavButton>
@@ -243,21 +243,21 @@ export function NavControls({
 
 export function CoordinateReadout({ cursor }: { cursor: { x: number; y: number; altitude: number } | null }) {
   return (
-    <div className={cn(GLASS, "flex items-center gap-3 px-3 py-1.5 font-mono text-[11px] text-white/75")}>
+    <div className={cn(GLASS, "flex items-center gap-3 px-3 py-1.5 font-mono text-[11px] text-muted-foreground")}>
       {cursor ? (
         <>
           <span>
-            X <b className="text-white">{cursor.x.toFixed(0)}</b>
+            X <b className="text-foreground">{cursor.x.toFixed(0)}</b>
           </span>
           <span>
-            Y <b className="text-white">{cursor.y.toFixed(0)}</b>
+            Y <b className="text-foreground">{cursor.y.toFixed(0)}</b>
           </span>
           <span>
-            Z <b className="text-white">{cursor.altitude.toFixed(0)} m</b>
+            Z <b className="text-foreground">{cursor.altitude.toFixed(0)} m</b>
           </span>
         </>
       ) : (
-        <span className="text-white/50">Move over the map for coordinates</span>
+        <span className="text-muted-foreground/70">Move over the map for coordinates</span>
       )}
     </div>
   );
@@ -273,24 +273,24 @@ function PlayerRow({ player, selected, grouped, onSelect }: { player: LivePlayer
         onClick={onSelect}
         aria-pressed={selected}
         className={cn(
-          "flex w-full items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/60",
-          selected ? "bg-primary/20 ring-1 ring-primary/50" : "hover:bg-white/8"
+          "flex w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring/60",
+          selected ? "bg-primary/15 ring-1 ring-primary/50" : "hover:bg-accent"
         )}
       >
         <span
-          className={cn("flex size-8 shrink-0 items-center justify-center rounded-full bg-white/8", grouped && "ring-2 ring-[#ff2d2d]/80")}
+          className={cn("flex size-8 shrink-0 items-center justify-center rounded-full bg-secondary", grouped && "ring-2 ring-destructive/80")}
           style={{ color: STATUS_COLOR[player.status] }}
         >
           <Icon className="size-4" />
         </span>
         <span className="min-w-0 flex-1">
           <span className="block truncate text-sm font-medium">{player.name}</span>
-          <span className="block truncate text-[11px] text-white/55">
+          <span className="block truncate text-[11px] text-muted-foreground">
             {player.status === "IN_VEHICLE" && vehicle ? vehicle : STATUS_LABEL[player.status]}
-            {grouped && <span className="text-[#ff7a70]"> · with others</span>}
+            {grouped && <span className="text-destructive"> · with others</span>}
           </span>
         </span>
-        <span className="font-mono text-[11px] text-white/45">{player.ping} ms</span>
+        <span className="font-mono text-[11px] text-muted-foreground/70">{player.ping} ms</span>
       </button>
     </li>
   );
@@ -319,28 +319,28 @@ export function PlayerPanel({
 }) {
   return (
     <div className={cn(GLASS, "flex max-h-full w-72 flex-col overflow-hidden")}>
-      <div className="flex items-center gap-2 border-b border-white/10 px-3 py-2.5">
+      <div className="flex items-center gap-2 border-b border-border px-3 py-2.5">
         <Users className="size-4 text-primary" />
         <p className="flex-1 text-sm font-semibold">
-          Players <span className="font-normal text-white/50">{total}</span>
+          Players <span className="font-normal text-muted-foreground">{total}</span>
         </p>
         {hotspots > 0 && (
-          <span className="flex items-center gap-1 rounded-full bg-[#ff2d2d]/20 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[#ff7a70]">
+          <span className="flex items-center gap-1 rounded-md bg-destructive/15 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-destructive">
             <Flame className="size-3" /> {hotspots}
           </span>
         )}
-        <button type="button" aria-label="Hide the player list" onClick={onClose} className="rounded-lg p-1 text-white/60 hover:bg-white/10 hover:text-white">
+        <button type="button" aria-label="Hide the player list" onClick={onClose} className="rounded-lg p-1 text-muted-foreground hover:bg-accent hover:text-accent-foreground">
           <X className="size-4" />
         </button>
       </div>
-      <div className="relative border-b border-white/10 p-2">
-        <Search className="pointer-events-none absolute left-4 top-1/2 size-3.5 -translate-y-1/2 text-white/45" />
+      <div className="relative border-b border-border p-2">
+        <Search className="pointer-events-none absolute left-4 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
         <input
           value={search}
           onChange={(event) => onSearch(event.target.value)}
           placeholder="Find a player"
           aria-label="Find a player"
-          className="h-8 w-full rounded-lg border border-white/10 bg-white/6 pl-8 pr-2 text-xs text-white outline-none placeholder:text-white/40 focus-visible:border-primary/60"
+          className="h-8 w-full rounded-lg border border-input bg-secondary pl-8 pr-2 text-xs text-foreground outline-none placeholder:text-muted-foreground focus-visible:border-ring focus-visible:ring-2 focus-visible:ring-ring/40"
         />
       </div>
       <ul className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5">
@@ -348,7 +348,7 @@ export function PlayerPanel({
           <PlayerRow key={player.id} player={player} selected={player.id === selectedId} grouped={groupedIds.has(player.id)} onSelect={() => onSelect(player.id === selectedId ? null : player.id)} />
         ))}
         {players.length === 0 && (
-          <li className="px-3 py-6 text-center text-xs text-white/50">{total === 0 ? "Nobody is online right now." : "No player matches."}</li>
+          <li className="px-3 py-6 text-center text-xs text-muted-foreground">{total === 0 ? "Nobody is online right now." : "No player matches."}</li>
         )}
       </ul>
     </div>
