@@ -1,9 +1,9 @@
-# Checkpoint — 2026-10-22 ~13:30 Europe/Berlin
+# Checkpoint — 2026-10-22 ~13:33 Europe/Berlin
 
 Resume with: read `STATUS.md`, `IDEEN-REGISTER.md`, then continue at "In progress / next" in STATUS.
 
 - Completed and pushed: IDEA-001 to 008, 010, 014 to 023 (022 = Redis oracle, 78/78 mutations, F-043..F-045; 023 = CI gates runner, 16/16 mutations) (ideas/idea_NNN_*). IDEA-020 (126/126 mutations, 70 tests) and IDEA-021 (143/143 mutations)
-  and patches 0002/0003 went up in 6dcaf9a9; IDEA-022 is in the commit after it. Last full run (mutation harnesses excluded): 1110 passed, 0 failed, 6 skipped.
+  and patches 0002/0003 went up in 6dcaf9a9; IDEA-022 is in the commit after it. Last full run (mutation harnesses excluded): 1112 passed, 0 failed, 6 skipped.
 - Headline findings: F-001 (+ patches/0001, not applied), F-024..F-031 (schema and migration facts), F-032..F-036 (privacy policy vs
   code), **F-037 (`STEAM_API_KEY` never reaches the ingress container)**, F-038, F-039/F-040 (deploy script), F-041/F-042 (daily ops scripts), **F-043 (production Redis snapshots to disk: caller IP and session keys in `dump.rdb`)**, F-044/F-045. Details only in `FINDINGS.md`.
 - Gates: `node --no-warnings ideas/idea_023_ci-gates/bin/ci-gates.mjs` (about 9 s). Final report: `FINAL-REPORT.md`.

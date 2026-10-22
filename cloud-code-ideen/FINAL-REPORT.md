@@ -46,7 +46,7 @@ Every idea has a README with the question, the status, how it works, what is hel
 | 019 | `idea_019_env-contract` | env reads in code vs compose vs `.env.production.example`; `docker compose config` as second reader | 110 | 367 |
 | 020 | `idea_020_deploy-harness` | the committed `deploy-remote.sh` run under bash with stand-in docker/curl; page tests | 70 (+2 gated) | 126 |
 | 021 | `idea_021_ops-scripts` | the four daily ops scripts run against stand-ins for docker, Drive, Discord | 65 (+4 gated) | 143 |
-| 022 | `idea_022_redis-oracle` | the ingress/server Redis Lua scripts and lifetimes on a real redis-server 7.0.15 | 80 | 78 |
+| 022 | `idea_022_redis-oracle` | the ingress/server Redis Lua scripts and lifetimes on a real redis-server 7.0.15 | 82 | 78 |
 | 023 | `idea_023_ci-gates` | one runner for the nine CLI gates above, each with its baseline; `known` verdict for the F-001 pair | 11 | 16 |
 
 Totals and the per-idea counts are in `reports/last-test-run.json` (regenerate with `node tools/run-all-tests.mjs`; mutation harnesses are
@@ -54,7 +54,7 @@ separate and slow, one at a time on four cores). "Gated" tests pass only on the 
 
 ## 4. What passed
 
-Everything listed in section 3 passes its own tests; the last full run (13:20) was 1110 passing, 0 failing, 6 gated skips (exact figure in
+Everything listed in section 3 passes its own tests; the last full run (13:31) was 1112 passing, 0 failing, 6 gated skips (exact figure in
 `reports/last-test-run.json`). Every mutation harness (006, 007, 008, 010, 014–023; ideas 001–005 have none) ends with zero survivors; the harnesses found real problems in the tests (stand-ins that
 did not look hard enough, a harness that executed nothing, an equivalent-mutant list that had to be pruned) and in the tools (a scanner bug where
 a constant matched inside a longer constant name, a check that held vacuously on an empty tree). "PASSED" always means the idea's own tests

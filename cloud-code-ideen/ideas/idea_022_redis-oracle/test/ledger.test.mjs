@@ -29,6 +29,24 @@ describe('the scanner (synthetic sources)', () => {
   })
 })
 
+describe('key templates that two apps must spell the same', () => {
+  // The live roster is written by ingress-api (handlers.ts, its own livePlayersKey) and read by three files of apps/server that repeat the template
+  // by hand; the Globe and screenshot keys went through shared builders in @wails/types for exactly this reason.
+  const normalized = (template) => template.replace(/\$\{[^}]+\}/g, '${id}')
+  const templates = (file, pattern) => [...readFileSync(repoPath(file), 'utf8').matchAll(pattern)].map((m) => normalized(m[1]))
+  it('the writer and the three readers of the live roster use one template', () => {
+    const writer = templates('Panel/apps/ingress-api/src/handlers.ts', /function livePlayersKey\([^)]*\)[^{]*\{\s*return `([^`]+)`/g)
+    assert.deepEqual(writer, ['license:${id}:live-players'])
+    for (const file of ['Panel/apps/server/src/lib/live-player-target.ts', 'Panel/apps/server/src/routes/globe.ts', 'Panel/apps/server/src/routes/live-players.ts']) {
+      assert.deepEqual(templates(file, /redis\.get\(`([^`]*live-players)`\)/g), writer, file)
+    }
+  })
+  it('the matcher finds what it is meant to find (a renamed key in one reader would make the test above fail)', () => {
+    assert.deepEqual([...'redis.get(`license:${license.id}:live-players`)'.matchAll(/redis\.get\(`([^`]*live-players)`\)/g)].map((m) => normalized(m[1])), ['license:${id}:live-players'])
+    assert.deepEqual([...'redis.get(`license:${license.id}:liveplayers`)'.matchAll(/redis\.get\(`([^`]*live-players)`\)/g)], [])
+  })
+})
+
 describe('the Panel as checked out', () => {
   const ledger = buildLedger(repoPath(''))
 
