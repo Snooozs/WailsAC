@@ -527,7 +527,7 @@ server, the Globe records (F-035) and their VPN verdicts. A test writes a pendin
 second server on the same directory and finds the record again with the IP and its remaining lifetime. Consequences: (1) `/privacy` says the live
 values "are held for seconds only and are not stored in the database"; they are not in PostgreSQL, but a snapshot copy lives on the host's disk
 until the next snapshot replaces it (an hour at the latest while anything changes, the file stays when the server is idle), and the deploy keeps
-`.docker-data/redis` across releases on purpose; (2) after a Redis restart a pending session token is valid again for the rest of its life;
+`.docker-data/redis` across releases on purpose; (2) after a Redis restart a pending session token that was in the last snapshot is valid again for the rest of its life;
 (3) anyone who can read `.docker-data/redis/dump.rdb` (host root, a backup of the data directory) reads session keys of sessions that may still be
 live. For contrast, the earlier step is sealed: the key-exchange record (IP and master key) is AES-GCM encrypted at rest under a key derived from the
 signing key (`exchange.test.mjs` finds neither in the stored value), while the pending-session record that follows holds the keys *derived* from that

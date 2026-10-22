@@ -1,7 +1,7 @@
 # FINAL REPORT — Wails autonomous R&D session, 2026-10-22
 
 Session 04:03 → deadline 14:00 Europe/Berlin. Branch `claude/beautiful-curie-o5ac3f` (no PR opened). Everything below lives in
-`cloud-code-ideen/`; nothing outside it was changed, nothing was deployed, no customer data or secret was read, no ban/kick/license
+`cloud-code-ideen/`; nothing outside it was changed, nothing was deployed, no customer data was accessed and no secret was read (this checkout holds only `.env.production.example` files, no `.env`), no ban/kick/license
 action was taken, the existing `test/` directory was not touched. State of the report: see "Written at" at the end.
 
 How to read the verification words: **E3** = executed here; **E2** = read in the source; **E1** = reported by an exploration agent or by
@@ -46,8 +46,8 @@ Every idea has a README with the question, the status, how it works, what is hel
 | 019 | `idea_019_env-contract` | env reads in code vs compose vs `.env.production.example`; `docker compose config` as second reader | 110 | 367 |
 | 020 | `idea_020_deploy-harness` | the committed `deploy-remote.sh` run under bash with stand-in docker/curl; page tests | 70 (+2 gated) | 126 |
 | 021 | `idea_021_ops-scripts` | the four daily ops scripts run against stand-ins for docker, Drive, Discord | 65 (+4 gated) | 143 |
-| 022 | `idea_022_redis-oracle` | the ingress/server Redis Lua scripts and lifetimes on a real redis-server 7.0.15 | see `reports/last-test-run.json` | 78 |
-| 023 | `idea_023_ci-gates` | one runner for the nine CLI gates above, each with its baseline; `known` verdict for the F-001 pair | see `reports/last-test-run.json` | 16 |
+| 022 | `idea_022_redis-oracle` | the ingress/server Redis Lua scripts and lifetimes on a real redis-server 7.0.15 | 80 | 78 |
+| 023 | `idea_023_ci-gates` | one runner for the nine CLI gates above, each with its baseline; `known` verdict for the F-001 pair | 11 | 16 |
 
 Totals and the per-idea counts are in `reports/last-test-run.json` (regenerate with `node tools/run-all-tests.mjs`; mutation harnesses are
 separate and slow, one at a time on four cores). "Gated" tests pass only on the patched scripts of `patches/0002` and `0003`.
@@ -55,7 +55,7 @@ separate and slow, one at a time on four cores). "Gated" tests pass only on the 
 ## 4. What passed
 
 Everything listed in section 3 passes its own tests; the last full run (13:20) was 1110 passing, 0 failing, 6 gated skips (exact figure in
-`reports/last-test-run.json`). Every mutation harness ends with zero survivors; the harnesses found real problems in the tests (stand-ins that
+`reports/last-test-run.json`). Every mutation harness (006, 007, 008, 010, 014–023; ideas 001–005 have none) ends with zero survivors; the harnesses found real problems in the tests (stand-ins that
 did not look hard enough, a harness that executed nothing, an equivalent-mutant list that had to be pruned) and in the tools (a scanner bug where
 a constant matched inside a longer constant name, a check that held vacuously on an empty tree). "PASSED" always means the idea's own tests
 pass; it never means the idea works in production.
@@ -76,7 +76,7 @@ pass; it never means the idea works in production.
 ## 6. Panel prototypes
 
 Static pages with screenshots from real Chromium, driven by the real libraries (no mock of the logic under test): `ideas/idea_001…/web`
-(doctor), `idea_002…/web` (explainer), `idea_004…/web` (health, fleet view for staff), `idea_005…/web` (timeline, three roles), `idea_006…/web`
+(doctor), `idea_002…/web` (explainer), `idea_004…/web` (health, fleet view for staff), `idea_005…/web` (timeline, admin and member views), `idea_006…/web`
 (history, owner/member), `idea_010…/web` (export, downloads equal library output), `idea_016…/web` (expiry notices, trial ended). Screenshots in
 `reports/idea_NNN/`. They are prototypes outside the Panel; none is wired into `Panel/apps/web`.
 
@@ -144,7 +144,7 @@ E1 (reported, not verified): the items under "Reported, not verified" at the end
 * Patches (verified with `git apply --check`, proof-checked by the harnesses, **not applied**): `patches/0001-…watermark…`, `0002-…deploy-remote…`, `0003-…prune-scripts…`.
 * Tools: `tools/` (`load-panel-module.mjs`, `tmp-postgres.mjs`, `browser.mjs`, `serve.mjs`, `strip-ts.mjs`, `run-all-tests.mjs`).
 * Reports: `reports/idea_NNN/*.png`, `reports/last-test-run.json`.
-* Commits on the branch: `git log claude/beautiful-curie-o5ac3f -- cloud-code-ideen` (all 16 commits touching it carry the two trailers; the branch differs from `main` only inside `cloud-code-ideen/`, checked with `git diff --name-only`).
+* Commits on the branch: `git log claude/beautiful-curie-o5ac3f -- cloud-code-ideen` (every commit touching it carries the two trailers; the branch differs from `main` only inside `cloud-code-ideen/`, checked with `git diff --name-only`).
 
 ## 13. Mocked versus real
 

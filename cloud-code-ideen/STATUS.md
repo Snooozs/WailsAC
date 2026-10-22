@@ -1,9 +1,9 @@
 # STATUS
 
-Updated: 2026-10-22 13:05 Europe/Berlin (session started 04:03, deadline 14:00).
+Updated: 2026-10-22 13:30 Europe/Berlin (session started 04:03, deadline 14:00).
 
 ## Done (all committed and pushed to `claude/beautiful-curie-o5ac3f`)
-- Workspace, PROJECT-MAP, FINDINGS (22 confirmed items, rest marked as reported), IDEEN-REGISTER.
+- Workspace, PROJECT-MAP, FINDINGS (45 numbered findings F-001..F-045 plus a list of reported-only items), IDEEN-REGISTER.
 - IDEA-001 server.cfg Doctor + IP pin advisor — PASSED (28 tests, static).
 - IDEA-002 Console Explainer + Redactor — PASSED (27 tests).
 - IDEA-003 Contract Lint — PASSED (22 tests); found **F-001** (license_watermark push can never be

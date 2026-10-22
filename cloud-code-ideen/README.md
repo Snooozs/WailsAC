@@ -34,6 +34,7 @@ message when none exists.
 ```bash
 node tools/run-all-tests.mjs                 # every experiment, one table; exit 1 on any failure
 node tools/run-all-tests.mjs --only=idea_003 # one experiment
+node --no-warnings ideas/idea_023_ci-gates/bin/ci-gates.mjs   # every CLI gate against the real repo with its baseline (about 9 s)
 node --no-warnings ideas/idea_003_contract-lint/bin/lint.mjs ..   # lint the real repo (read-only)
 node tools/serve.mjs .                       # static server for the HTML prototypes (port 4173)
 ```
