@@ -255,15 +255,34 @@ export function useKickLivePlayer(licenseId: string) {
   });
 }
 
-export function useSendLivePlayerMessage(licenseId: string) {
+export function useSavePlayerNote(licenseId: string) {
+  const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (input: {
       serverId: number;
       playerLicense: string;
       connectionEpoch: number;
       resourceBootId: string;
-      message: string;
-    }) => api.sendLivePlayerMessage({ licenseId, ...input }),
+      text: string;
+    }) => api.savePlayerNote({ licenseId, ...input }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["live-player-stats", licenseId] });
+    },
+  });
+}
+
+export function useDeletePlayerNote(licenseId: string) {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (input: {
+      serverId: number;
+      playerLicense: string;
+      connectionEpoch: number;
+      resourceBootId: string;
+    }) => api.deletePlayerNote({ licenseId, ...input }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["live-player-stats", licenseId] });
+    },
   });
 }
 

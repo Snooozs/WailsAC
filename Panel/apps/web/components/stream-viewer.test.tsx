@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import type { RefObject } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { useStreamViewer } from "@/lib/webrtc/use-stream-viewer";
@@ -10,8 +11,12 @@ vi.mock("@/lib/webrtc/use-stream-viewer", () => ({
 vi.mock("@/components/stream-player-actions", () => ({
   StreamPlayerActions: () => <div data-testid="stream-player-actions" />,
 }));
+const { statsProps } = vi.hoisted(() => ({ statsProps: vi.fn() }));
 vi.mock("@/components/stream-player-stats", () => ({
-  StreamPlayerStats: () => <button data-testid="stream-player-stats">?</button>,
+  StreamPlayerStats: (props: { anchorRef?: RefObject<HTMLElement | null> }) => {
+    statsProps(props);
+    return <button data-testid="stream-player-stats">?</button>;
+  },
 }));
 
 const viewerProps = {
@@ -131,8 +136,17 @@ describe("StreamViewer metrics", () => {
     const overlay = status.parentElement;
     expect(overlay).toHaveClass("absolute", "right-2", "top-2");
     expect(overlay?.children[0]).toBe(screen.getByTestId("stream-player-stats"));
-    expect(status).toHaveClass("bg-black/55");
+    expect(status).toHaveClass("bg-popover/85");
     expect(status).not.toHaveClass("bottom-2");
+  });
+
+  it("anchors the stats popover to the whole card so it opens below the live view", () => {
+    vi.mocked(useStreamViewer).mockReturnValue(viewerState());
+
+    const { container } = render(<StreamViewer {...viewerProps} />);
+
+    const { anchorRef } = statsProps.mock.calls.at(-1)![0] as { anchorRef: RefObject<HTMLElement | null> };
+    expect(anchorRef.current).toBe(container.querySelector('[data-slot="card"]'));
   });
 
   it("shows the player name in a square responsive overlay at the bottom left", () => {
@@ -148,7 +162,7 @@ describe("StreamViewer metrics", () => {
       "max-w-[calc(100%_-_7rem)]",
       "truncate",
       "border",
-      "bg-black/55"
+      "bg-popover/85"
     );
   });
 

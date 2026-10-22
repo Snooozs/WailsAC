@@ -323,25 +323,41 @@ export async function kickLivePlayer(input: {
   });
 }
 
-// Sends a private in-game chat message to only the selected live connection. The complete
-// identity prevents a stale Multistream card from messaging a different player after FiveM
-// reuses the same numeric server id.
-export async function sendLivePlayerMessage(input: {
+// Saves this server's short staff note about the selected live connection. The text is checked
+// again on the server (length, links, profanity); a refusal carries a ready-to-show `message`.
+export async function savePlayerNote(input: {
   licenseId: string;
   serverId: number;
   playerLicense: string;
   connectionEpoch: number;
   resourceBootId: string;
-  message: string;
+  text: string;
 }): Promise<void> {
-  await request(`/licenses/${input.licenseId}/live-players/${input.serverId}/message`, {
-    method: "POST",
+  await request(`/licenses/${input.licenseId}/live-players/${input.serverId}/note`, {
+    method: "PUT",
     body: JSON.stringify({
       playerLicense: input.playerLicense,
       connectionEpoch: input.connectionEpoch,
       resourceBootId: input.resourceBootId,
-      message: input.message,
+      text: input.text,
     }),
+  });
+}
+
+export async function deletePlayerNote(input: {
+  licenseId: string;
+  serverId: number;
+  playerLicense: string;
+  connectionEpoch: number;
+  resourceBootId: string;
+}): Promise<void> {
+  const query = new URLSearchParams({
+    playerLicense: input.playerLicense,
+    connectionEpoch: String(input.connectionEpoch),
+    resourceBootId: input.resourceBootId,
+  });
+  await request(`/licenses/${input.licenseId}/live-players/${input.serverId}/note?${query.toString()}`, {
+    method: "DELETE",
   });
 }
 

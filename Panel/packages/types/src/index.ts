@@ -143,6 +143,21 @@ export type LivePlayerBanSummary = {
   reason: string;
   bannedAt: string;
   active: boolean;
+  /** ISO 3166-1 alpha-2 country of the server that issued the ban, null when it cannot be told. Never
+   * the server's name or address. */
+  country: string | null;
+};
+
+/** A staff note about the player. A note from another server carries only that server's country. */
+export type LivePlayerNote = {
+  id: string;
+  text: string;
+  updatedAt: string;
+  /** Written on this server; only these can be edited or removed from here. */
+  own: boolean;
+  /** Panel username of the author, for this server's own note only. */
+  author: string | null;
+  country: string | null;
 };
 
 /** Small, privacy-bounded profile shown from a live Multistream tile. Cross-license entries expose
@@ -150,7 +165,10 @@ export type LivePlayerBanSummary = {
 export type LivePlayerStats = {
   globalBanCount: number;
   playTimeSeconds: number;
+  /** The newest LIVE_PLAYER_BAN_LIST_LIMIT bans; `globalBanCount` still counts all of them. */
   recentBans: LivePlayerBanSummary[];
+  notes: LivePlayerNote[];
+  canEditNote: boolean;
 };
 
 export type Ban = {
@@ -459,6 +477,7 @@ export * from "./lua-obfuscation.ts";
 export * from "./utf8.ts";
 export * from "./wire-limits.ts";
 export * from "./globe.ts";
+export * from "./player-note.ts";
 import {
   toLegacyDetectionPolicy,
   type LegacyDetectionPolicy,

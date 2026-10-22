@@ -100,6 +100,7 @@ export function StreamViewer({
     true
   );
   const videoRef = useRef<HTMLVideoElement>(null);
+  const cardRef = useRef<HTMLDivElement>(null);
   const latestFpsRef = useRef(displayableFps(fps));
   const latestPingRef = useRef(displayablePing(ping));
   const [displayedFps, setDisplayedFps] = useState<number | null>(() => displayableFps(fps));
@@ -170,7 +171,7 @@ export function StreamViewer({
   }, []);
 
   return (
-    <Card className="p-0">
+    <Card ref={cardRef} className="p-0">
       <CardContent
         className={
           "relative flex items-center justify-center bg-black/50 p-0 " +
@@ -194,9 +195,9 @@ export function StreamViewer({
         ) : !videoHasRenderedFrame ? (
           <StreamFailedPlaceholder failure={failure} onRetry={retry} />
         ) : null}
-        <div className="absolute left-2 top-2 z-10 flex items-center gap-2 border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-semibold tabular-nums shadow-sm backdrop-blur-sm">
+        <div className="absolute left-2 top-2 z-10 flex items-center gap-2 rounded-md border border-border bg-popover/85 px-2.5 py-1 text-[11px] font-semibold tabular-nums shadow-sm backdrop-blur-md">
           <span className="text-emerald-400">FPS {displayedFps ?? "—"}</span>
-          <span aria-hidden="true" className="h-3 w-px bg-white/15" />
+          <span aria-hidden="true" className="h-3 w-px bg-border" />
           <span className="text-orange-400">Ping {displayedPing} ms</span>
         </div>
         <StreamPlayerActions
@@ -211,6 +212,7 @@ export function StreamViewer({
         />
         <div className="absolute right-2 top-2 z-20 flex items-center gap-1">
           <StreamPlayerStats
+            anchorRef={cardRef}
             licenseId={licenseId}
             player={{
               id: playerId,
@@ -223,14 +225,14 @@ export function StreamViewer({
           <Badge
             variant="outline"
             className={
-              "rounded-md bg-black/55 backdrop-blur-sm " +
+              "rounded-md bg-popover/85 backdrop-blur-md " +
               (displayedStatus === "connected" ? "border-primary/50 text-primary" : "border-muted-foreground/30 text-muted-foreground")
             }
           >
             {displayedStatus === "connected" ? "● LIVE" : displayedStatus === "connecting" ? "Connecting…" : displayedStatus === "error" ? "Error" : "Disconnected"}
           </Badge>
         </div>
-        <span className="absolute bottom-2 left-2 z-10 max-w-[calc(100%_-_7rem)] truncate border border-white/10 bg-black/55 px-2.5 py-1 text-[11px] font-medium shadow-sm backdrop-blur-sm">
+        <span className="absolute bottom-2 left-2 z-10 max-w-[calc(100%_-_7rem)] truncate rounded-md border border-border bg-popover/85 px-2.5 py-1 text-[11px] font-medium shadow-sm backdrop-blur-md">
           {playerName}
         </span>
       </CardContent>

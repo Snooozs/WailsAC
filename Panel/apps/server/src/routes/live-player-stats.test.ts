@@ -7,22 +7,38 @@ const {
   getLicenseForPermissionMock,
   isLicenseAdminTierMock,
   matchesLivePlayerTargetMock,
+  noteDeleteManyMock,
+  noteFindManyMock,
+  noteUpsertMock,
   playerFindUniqueMock,
   resolveLivePlayerTargetMock,
+  serverCountryMock,
 } = vi.hoisted(() => ({
   banFindManyMock: vi.fn(),
   getLicenseForPermissionMock: vi.fn(),
   isLicenseAdminTierMock: vi.fn(),
   matchesLivePlayerTargetMock: vi.fn(),
+  noteDeleteManyMock: vi.fn(),
+  noteFindManyMock: vi.fn(),
+  noteUpsertMock: vi.fn(),
   playerFindUniqueMock: vi.fn(),
   resolveLivePlayerTargetMock: vi.fn(),
+  serverCountryMock: vi.fn(),
 }));
 
 vi.mock("@wails/database", () => ({
   db: {
     player: { findUnique: playerFindUniqueMock },
     ban: { findMany: banFindManyMock },
+    playerNote: {
+      findMany: noteFindManyMock,
+      upsert: noteUpsertMock,
+      deleteMany: noteDeleteManyMock,
+    },
   },
+}));
+vi.mock("../lib/server-country.js", () => ({
+  serverCountry: serverCountryMock,
 }));
 vi.mock("ioredis", () => ({
   default: vi.fn(function RedisMock() {
@@ -46,11 +62,12 @@ import { livePlayersRouter } from "./live-players.js";
 const RESOURCE_BOOT_ID = "b".repeat(64);
 let httpServer: Server | null = null;
 
-async function startServer(): Promise<string> {
+async function startServer(userId = "member-1"): Promise<string> {
   const app = express();
+  app.use(express.json());
   app.use((req, _res, next) => {
     req.user = {
-      id: "member-1",
+      id: userId,
       username: "member",
       email: "member@example.test",
       isAdmin: false,
@@ -109,6 +126,7 @@ describe("live-player stats", () => {
         bannedAt: new Date("2026-08-29T12:00:00.000Z"),
         expiresAt: null,
         revokedAt: null,
+        license: { serverIp: "198.51.100.10" },
         identifiers: [{ value: "license:player" }],
         identifierAliases: [],
       },
@@ -120,13 +138,18 @@ describe("live-player stats", () => {
         bannedAt: new Date("2026-08-28T12:00:00.000Z"),
         expiresAt: null,
         revokedAt: new Date("2026-08-28T13:00:00.000Z"),
+        license: { serverIp: "203.0.113.9" },
         identifiers: [],
         identifierAliases: [{ value: "license:player" }],
       },
     ]);
+    serverCountryMock.mockImplementation(async (ip: string | null) =>
+      ip === "198.51.100.10" ? "DE" : ip === "203.0.113.9" ? "US" : null,
+    );
+    noteFindManyMock.mockResolvedValue([]);
   });
 
-  it("returns exact local playtime and privacy-bounded global ban reasons", async () => {
+  it("returns exact local playtime, privacy-bounded global ban reasons and the ban server country", async () => {
     const baseUrl = await startServer();
     const query = new URLSearchParams({
       playerLicense: "license:player",
@@ -144,13 +167,17 @@ describe("live-player stats", () => {
           reason: "Manual review details",
           bannedAt: "2026-08-29T12:00:00.000Z",
           active: true,
+          country: "DE",
         },
         {
           reason: "NoClip",
           bannedAt: "2026-08-28T12:00:00.000Z",
           active: false,
+          country: "US",
         },
       ],
+      notes: [],
+      canEditNote: true,
     });
     expect(getLicenseForPermissionMock).toHaveBeenCalledWith(
       "license-1",
@@ -177,5 +204,256 @@ describe("live-player stats", () => {
     expect(resolveLivePlayerTargetMock).not.toHaveBeenCalled();
     expect(playerFindUniqueMock).not.toHaveBeenCalled();
     expect(banFindManyMock).not.toHaveBeenCalled();
+  });
+
+  it("returns this server's note first and other servers' notes with only a country", async () => {
+    noteFindManyMock.mockResolvedValue([
+      {
+        id: "note-foreign",
+        licenseId: "license-2",
+        playerLicense: "license:player",
+        text: "Cheats with a menu, banned twice",
+        authorName: "other-staff",
+        updatedAt: new Date("2026-10-20T10:00:00.000Z"),
+        license: { serverIp: "203.0.113.9" },
+      },
+      {
+        id: "note-foreign-duplicate",
+        licenseId: "license-2",
+        playerLicense: "steam:abc",
+        text: "older note of the same server",
+        authorName: "other-staff",
+        updatedAt: new Date("2026-10-19T10:00:00.000Z"),
+        license: { serverIp: "203.0.113.9" },
+      },
+      {
+        id: "note-own-other-key",
+        licenseId: "license-1",
+        playerLicense: "steam:abc",
+        text: "belongs to another player record",
+        authorName: "member",
+        updatedAt: new Date("2026-10-18T10:00:00.000Z"),
+        license: { serverIp: "198.51.100.10" },
+      },
+      {
+        id: "note-own",
+        licenseId: "license-1",
+        playerLicense: "license:player",
+        text: "Warned about boosting",
+        authorName: "member",
+        updatedAt: new Date("2026-10-17T10:00:00.000Z"),
+        license: { serverIp: "198.51.100.10" },
+      },
+    ]);
+    const baseUrl = await startServer();
+    const query = new URLSearchParams({
+      playerLicense: "license:player",
+      connectionEpoch: "7",
+      resourceBootId: RESOURCE_BOOT_ID,
+    });
+    const response = await fetch(`${baseUrl}/licenses/license-1/live-players/42/stats?${query}`);
+    const body = await response.json();
+
+    expect(response.status).toBe(200);
+    expect(body.notes).toEqual([
+      {
+        id: "note-own",
+        text: "Warned about boosting",
+        updatedAt: "2026-10-17T10:00:00.000Z",
+        own: true,
+        author: "member",
+        country: "DE",
+      },
+      {
+        id: "note-foreign",
+        text: "Cheats with a menu, banned twice",
+        updatedAt: "2026-10-20T10:00:00.000Z",
+        own: false,
+        author: null,
+        country: "US",
+      },
+    ]);
+    expect(JSON.stringify(body)).not.toContain("other-staff");
+    expect(noteFindManyMock).toHaveBeenCalledWith(expect.objectContaining({
+      where: { playerLicense: { in: expect.arrayContaining(["license:player"]) } },
+    }));
+  });
+
+  it("reports that staff without ban permission cannot edit the note", async () => {
+    getLicenseForPermissionMock.mockImplementation(async (_id: string, _user: unknown, permission: string) =>
+      permission === "PLAYERS_LOOKUP" ? { id: "license-1", ownerId: "member-1", members: [] } : null,
+    );
+    const baseUrl = await startServer();
+    const query = new URLSearchParams({
+      playerLicense: "license:player",
+      connectionEpoch: "7",
+      resourceBootId: RESOURCE_BOOT_ID,
+    });
+    const response = await fetch(`${baseUrl}/licenses/license-1/live-players/42/stats?${query}`);
+
+    expect((await response.json()).canEditNote).toBe(false);
+  });
+
+  it("lists at most ten bans and keeps the count of all of them", async () => {
+    banFindManyMock.mockResolvedValue(
+      Array.from({ length: 14 }, (_, index) => ({
+        id: `ban-${index}`,
+        licenseId: "license-2",
+        reason: "private",
+        detectionType: "NoClip",
+        bannedAt: new Date(Date.UTC(2026, 7, 29 - index)),
+        expiresAt: null,
+        revokedAt: null,
+        license: { serverIp: null },
+        identifiers: [{ value: "license:player" }],
+        identifierAliases: [],
+      })),
+    );
+    const baseUrl = await startServer();
+    const query = new URLSearchParams({
+      playerLicense: "license:player",
+      connectionEpoch: "7",
+      resourceBootId: RESOURCE_BOOT_ID,
+    });
+    const body = await (await fetch(`${baseUrl}/licenses/license-1/live-players/42/stats?${query}`)).json();
+
+    expect(body.globalBanCount).toBe(14);
+    expect(body.recentBans).toHaveLength(10);
+    expect(body.recentBans[0].country).toBeNull();
+  });
+});
+
+describe("live-player notes", () => {
+  const target = {
+    playerLicense: "license:player",
+    connectionEpoch: 7,
+    resourceBootId: RESOURCE_BOOT_ID,
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getLicenseForPermissionMock.mockResolvedValue({ id: "license-1", ownerId: "member-1", members: [] });
+    resolveLivePlayerTargetMock.mockResolvedValue({ playerId: 42, ...target });
+    matchesLivePlayerTargetMock.mockReturnValue(true);
+    playerFindUniqueMock.mockResolvedValue({ id: "player-1" });
+    noteUpsertMock.mockResolvedValue({});
+    noteDeleteManyMock.mockResolvedValue({ count: 1 });
+  });
+
+  async function putNote(baseUrl: string, text: string) {
+    return fetch(`${baseUrl}/licenses/license-1/live-players/42/note`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...target, text }),
+    });
+  }
+
+  it("saves one normalised note per server and player", async () => {
+    const baseUrl = await startServer("writer-save");
+    const response = await putNote(baseUrl, "  Uses   a menu\n and boosts  ");
+
+    expect(response.status).toBe(200);
+    expect(getLicenseForPermissionMock).toHaveBeenCalledWith(
+      "license-1",
+      expect.objectContaining({ id: "writer-save" }),
+      "MANAGE_BANS",
+    );
+    expect(noteUpsertMock).toHaveBeenCalledWith({
+      where: { licenseId_playerLicense: { licenseId: "license-1", playerLicense: "license:player" } },
+      create: {
+        licenseId: "license-1",
+        playerLicense: "license:player",
+        text: "Uses a menu and boosts",
+        authorName: "member",
+      },
+      update: { text: "Uses a menu and boosts", authorName: "member" },
+    });
+  });
+
+  it.each([
+    ["", "empty"],
+    ["x".repeat(201), "too_long"],
+    ["join discord.gg/abcd now", "link"],
+    ["see https://example.test", "link"],
+    ["what a f u c k e r", "profanity"],
+    ["sch3iße player", "profanity"],
+    ["zero\u200Bwidth", "control_characters"],
+  ])("rejects %j as %s without touching the database", async (text, problem) => {
+    const baseUrl = await startServer("writer-reject");
+    const response = await putNote(baseUrl, text);
+    const body = await response.json();
+
+    expect(response.status).toBe(400);
+    expect(body).toMatchObject({ error: "invalid_note", problem });
+    expect(noteUpsertMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses a stale player target and an unknown player", async () => {
+    const baseUrl = await startServer("writer-stale");
+    matchesLivePlayerTargetMock.mockReturnValueOnce(false);
+    expect((await putNote(baseUrl, "fine")).status).toBe(409);
+
+    playerFindUniqueMock.mockResolvedValueOnce(null);
+    expect((await putNote(baseUrl, "fine")).status).toBe(404);
+    expect(noteUpsertMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses staff without ban permission and unknown body fields", async () => {
+    const baseUrl = await startServer("writer-forbidden");
+    getLicenseForPermissionMock.mockResolvedValueOnce(null);
+    expect((await putNote(baseUrl, "fine")).status).toBe(404);
+
+    const extra = await fetch(`${baseUrl}/licenses/license-1/live-players/42/note`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...target, text: "fine", licenseId: "license-2" }),
+    });
+    expect(extra.status).toBe(400);
+    expect(noteUpsertMock).not.toHaveBeenCalled();
+  });
+
+  it("limits how often one staff member can write notes", async () => {
+    const baseUrl = await startServer("writer-flood");
+    for (let index = 0; index < 20; index += 1) {
+      expect((await putNote(baseUrl, `note ${index}`)).status).toBe(200);
+    }
+    const limited = await putNote(baseUrl, "one too many");
+
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBeTruthy();
+    expect(noteUpsertMock).toHaveBeenCalledTimes(20);
+  });
+
+  it("deletes only this server's note", async () => {
+    const baseUrl = await startServer("writer-delete");
+    const query = new URLSearchParams({
+      playerLicense: "license:player",
+      connectionEpoch: "7",
+      resourceBootId: RESOURCE_BOOT_ID,
+    });
+    const response = await fetch(`${baseUrl}/licenses/license-1/live-players/42/note?${query}`, {
+      method: "DELETE",
+    });
+
+    expect(response.status).toBe(200);
+    expect(noteDeleteManyMock).toHaveBeenCalledWith({
+      where: { licenseId: "license-1", playerLicense: "license:player" },
+    });
+  });
+
+  it("does not delete on a stale target", async () => {
+    const baseUrl = await startServer("writer-delete-stale");
+    matchesLivePlayerTargetMock.mockReturnValueOnce(false);
+    const query = new URLSearchParams({
+      playerLicense: "license:player",
+      connectionEpoch: "7",
+      resourceBootId: RESOURCE_BOOT_ID,
+    });
+    const response = await fetch(`${baseUrl}/licenses/license-1/live-players/42/note?${query}`, {
+      method: "DELETE",
+    });
+
+    expect(response.status).toBe(409);
+    expect(noteDeleteManyMock).not.toHaveBeenCalled();
   });
 });

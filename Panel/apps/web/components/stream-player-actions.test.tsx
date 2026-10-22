@@ -1,16 +1,14 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const { banMutate, kickMutate, messageMutate } = vi.hoisted(() => ({
+const { banMutate, kickMutate } = vi.hoisted(() => ({
   banMutate: vi.fn(),
   kickMutate: vi.fn(),
-  messageMutate: vi.fn(),
 }));
 
 vi.mock("@/lib/queries", () => ({
   useBanLivePlayer: () => ({ mutate: banMutate, isPending: false }),
   useKickLivePlayer: () => ({ mutate: kickMutate, isPending: false }),
-  useSendLivePlayerMessage: () => ({ mutate: messageMutate, isPending: false }),
 }));
 
 import { StreamPlayerActions } from "./stream-player-actions";
@@ -29,7 +27,7 @@ describe("StreamPlayerActions", () => {
     vi.clearAllMocks();
   });
 
-  it("renders ban, kick, and private message actions from left to right", () => {
+  it("renders only the ban and kick actions, ban first", () => {
     render(<StreamPlayerActions licenseId="license-1" player={player} />);
 
     const actionGroup = screen.getByRole("group", { name: "Moderate Test Player" });
@@ -38,7 +36,8 @@ describe("StreamPlayerActions", () => {
     expect(actionGroup).not.toHaveClass("top-2", "rounded-full");
     expect(buttons[0]).toHaveAccessibleName("Ban Test Player");
     expect(buttons[1]).toHaveAccessibleName("Kick Test Player");
-    expect(buttons[2]).toHaveAccessibleName("Message Test Player");
+    expect(buttons).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: /message/i })).toBeNull();
   });
 
   it("submits a reasoned ban bound to the viewed connection", () => {
@@ -72,25 +71,6 @@ describe("StreamPlayerActions", () => {
         playerLicense: "license:player",
         connectionEpoch: 7,
         resourceBootId: "b".repeat(64),
-      },
-      expect.objectContaining({ onSuccess: expect.any(Function), onError: expect.any(Function) })
-    );
-  });
-
-  it("sends a private message bound to the viewed connection", () => {
-    render(<StreamPlayerActions licenseId="license-1" player={player} />);
-
-    fireEvent.click(screen.getByRole("button", { name: "Message Test Player" }));
-    fireEvent.change(screen.getByLabelText("Message"), { target: { value: "Please open a support ticket." } });
-    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-
-    expect(messageMutate).toHaveBeenCalledWith(
-      {
-        serverId: 42,
-        playerLicense: "license:player",
-        connectionEpoch: 7,
-        resourceBootId: "b".repeat(64),
-        message: "Please open a support ticket.",
       },
       expect.objectContaining({ onSuccess: expect.any(Function), onError: expect.any(Function) })
     );

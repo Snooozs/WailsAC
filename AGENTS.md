@@ -612,7 +612,7 @@ Panel/
   Layer-Panel) voneinander entfernt stehen, bilden verkettet eine Gruppe; ihre Punkte werden rot, dazu eine
   rote Glut mit Zähler, und die Spielerliste markiert sie. Gerechnet wird in `groups.ts` (reine Funktion,
   getestet), derselbe Aufruf speist die Karte und das Dock. **Klick auf einen Punkt** öffnet im Dock
-  (`player-dock.tsx`) denselben `StreamViewer` wie Multistream (Live-Bild, Ban/Kick/Nachricht, Stats) samt
+  (`player-dock.tsx`) denselben `StreamViewer` wie Multistream (Live-Bild, Ban/Kick, Stats) samt
   Infos und den Mitspielern des Hotspots; der Stream startet erst nach 700 ms Ruhe der Auswahl, damit
   schnelles Durchklicken nicht pro Punkt eine Aufnahme beim Spieler startet, und lässt sich im Dock abschalten. three.js und die Engine laden nur auf dieser Seite (`next/dynamic`,
   `ssr: false`). Die alte `components/gta-map.tsx` wird nicht mehr benutzt.
@@ -794,8 +794,10 @@ Output-Capture möglich, dokumentierte Einschränkung). Nutzt denselben generisc
 `license:{id}:downstream`-Push-Kanal, der ursprünglich für Multistream gebaut wurde – unverändert
 wiederverwendet, keine Änderung an `ingress-api`/`ingress.js` nötig.
 
-**Multistream-Live-Aktionen:** Ban, Kick und private Spielernachricht laufen aus der Stream-Karte
-über den bestätigten `license:{id}:downstream`-Pfad. Alle drei binden die vollständige Live-
+**Multistream-Live-Aktionen:** Ban und Kick laufen aus der Stream-Karte über den bestätigten
+`license:{id}:downstream`-Pfad (die Schaltfläche für die private Spielernachricht ist seit 2026-10-22 aus
+dem Panel entfernt, `POST /licenses/:id/live-players/:n/message` und der Resource-Push `player:message`
+bestehen unverändert weiter). Alle Aktionen binden die vollständige Live-
 Identität `(serverId, playerLicense, connectionEpoch, resourceBootId)` erneut an den aktuellen
 Spieler, bevor `server.lua` handelt; eine alte Browserkarte kann nach Wiederverwendung derselben
 numerischen FiveM-ID kein neues Ziel treffen. `player:message` liefert höchstens 300 Zeichen über
@@ -804,6 +806,34 @@ validiert Absender und Text erneut und reicht beides ausschließlich an die loka
 `web/ui.js` zeigt die Figma-basierte Wails-Nachrichtenkarte drei Sekunden lang an, ohne zusätzliche
 Anführungszeichen um den Nachrichtentext. Es gibt weder
 `chat:addMessage` noch einen `-1`-/Server-Broadcast.
+
+**Spieler-Stats: Notizen, Ban-Land, Popover (Stand 2026-10-22, von Claude; Owner-Auftrag, keine Detection;
+nur Panel, nicht deployt, nie mit echten Spielerdaten gelaufen).** Das „?“ der Stream-Karte (auch im
+Map-Dock) öffnet das Stats-Popover unterhalb der **ganzen Karte** (`anchorRef` auf dem Card-Element,
+Base-UI-`anchor`), nie über dem Live-Bild. Bans stehen erst nach „Show bans“ da und tragen das Land des
+Servers, der gebannt hat (`serverCountry(ban.license.serverIp)`, nie Name oder Adresse). Gelistet werden die
+neuesten `LIVE_PLAYER_BAN_LIST_LIMIT` (10), `globalBanCount` zählt alle; **in der DB wird nichts gelöscht**.
+- **Notizen:** Modell `PlayerNote` (Migration `20261022120000_player_notes`, rein additiv: neue Tabelle
+  `player_notes`; **vor dem Server-Deploy anwenden**, sonst scheitert der Stats-Endpunkt). Eine Notiz pro
+  (Lizenz, `playerLicense`); andere Server sehen sie, wenn ihr Spieler denselben stabilen Identifier trägt
+  (`stableValues`, dieselbe Menge wie beim Ban-Abgleich). Eine fremde Notiz trägt nur Text, Datum und das Land
+  des Autor-Servers, nie Servername, Adresse oder Autor; die eigene zeigt den Panel-Usernamen. Schreiben
+  (`PUT`/`DELETE /licenses/:id/live-players/:n/note`) braucht `MANAGE_BANS`, bindet die Live-Identität wie
+  Ban/Kick und ist auf 20 Schreibvorgänge pro 10 min und Nutzer begrenzt (in-memory, ein Container).
+  `checkPlayerNote` (`packages/types/src/player-note.ts`) gilt serverseitig verbindlich und im Dashboard vorab:
+  200 Zeichen, eine Zeile, keine Links/Einladungen, keine Steuer-/Bidi-/Zero-Width-Zeichen, Schimpfwortfilter
+  (EN, DE, einige weitere Sprachen; Leetspeak, Wiederholungen, gespreizte Buchstaben; mehrdeutige Wörter wie
+  „dick“, „suka“, „mongo“ stehen bewusst nicht drin). Der Filter ist Best-Effort.
+- **Übersetzung** läuft ausschließlich im Browser (Chromium `LanguageDetector`/`Translator`, `lib/translate.ts`):
+  kein Drittdienst, kein Server-Aufruf, ohne diese APIs gibt es keinen Knopf. Ist das Erkennungsmodell noch nicht
+  geladen, steht der Knopf an jeder Notiz und die Erkennung läuft erst beim Klick.
+- **Map-UI:** `GLASS`, Layer-/Spieler-/Nav-Panels, Facts und Dock nutzen Theme-Tokens (`popover`, `border`,
+  `secondary`, `accent`, `primary`, `destructive`, `muted-foreground`) statt `white`/`black`-Alphas und Hex-Rot;
+  Meter: Health `--primary`, Armor `--chart-3`. `GLASS` gilt auch für die Globe-Panels, deren Innenfarben
+  (`text-white/…`) unverändert blieben.
+- **Offen:** `/privacy` nennt die Notizen noch nicht (Panel-Text, Owner entscheidet den Zeitpunkt); es gibt
+  keinen Moderationsweg für fremde Notizen (nur per DB); die Oberfläche wurde nur mit vorbefülltem Query-Cache in
+  einer Vorschau gesehen, nicht mit echten Daten; Übersetzung nur in Chromium.
 
 **Ban-/Kick-Notify für ACE-Admins:** Jeder durch `reportAndBanPlayer` tatsächlich vollzogene Ban,
 jeder Kick-only-Fallback dieses Pfads und der verbindungsgebundene Panel-Kick erzeugen eine lokale

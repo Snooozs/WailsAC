@@ -163,6 +163,7 @@ model License {
   logs                      ServerLog[]
   devLogBatches             DevLogBatch[]
   bans                      Ban[]
+  playerNotes               PlayerNote[]
   players                   Player[]
   apiKeys                   APIKey[]
   temporaryServerAccesses   TemporaryServerAccess[]
@@ -458,6 +459,25 @@ model BanIdentifierAlias {
   @@index([type, value])
   @@index([banId])
   @@map("ban_identifier_aliases")
+}
+
+// Short staff note about a player (2026-10-22). Written on one server, keyed by that server's
+// Player.playerLicense, and shown on every server whose copy of the player carries the same stable
+// identifier. Another server sees the text and the author server's country only, never its name,
+// address or author. One note per server and player; saving again replaces it.
+model PlayerNote {
+  id            String   @id @default(cuid())
+  licenseId     String
+  license       License  @relation(fields: [licenseId], references: [id], onDelete: Cascade)
+  playerLicense String
+  text          String
+  authorName    String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@unique([licenseId, playerLicense])
+  @@index([playerLicense])
+  @@map("player_notes")
 }
 
 // ---------------------------------------------------------------------------

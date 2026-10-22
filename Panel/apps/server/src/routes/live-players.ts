@@ -2,12 +2,22 @@ import { Router } from "express";
 import { z } from "zod";
 import Redis from "ioredis";
 import { db } from "@wails/database";
-import type { LivePlayerStats } from "@wails/types";
+import {
+  LIVE_PLAYER_BAN_LIST_LIMIT,
+  LIVE_PLAYER_NOTES_FOREIGN_LIMIT,
+  PLAYER_NOTE_MAX_RAW_LENGTH,
+  PLAYER_NOTE_PROBLEM_TEXT,
+  checkPlayerNote,
+  type LivePlayerNote,
+  type LivePlayerStats,
+} from "@wails/types";
 import { getLicenseForPermission, isLicenseAdminTier } from "../lib/license-access.js";
 import {
   matchesLivePlayerTarget,
   resolveLivePlayerTarget,
 } from "../lib/live-player-target.js";
+import { createRateLimiter } from "../lib/rate-limit.js";
+import { serverCountry } from "../lib/server-country.js";
 import { publishDownstreamEventRequired } from "../realtime/hub.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
@@ -49,6 +59,14 @@ const livePlayerStatsQuerySchema = z.object({
   connectionEpoch: z.coerce.number().int().min(1).max(Number.MAX_SAFE_INTEGER),
   resourceBootId: z.string().regex(/^[a-f0-9]{64}$/),
 }).strict();
+const playerNoteBodySchema = kickLivePlayerSchema.extend({
+  text: z.string().max(PLAYER_NOTE_MAX_RAW_LENGTH),
+}).strict();
+
+// Notes are shown to other customers, so writing them is bounded per staff member.
+const noteWriteLimiter = createRateLimiter({ maxEntries: 5_000 });
+const NOTE_WRITES_PER_WINDOW = 20;
+const NOTE_WRITE_WINDOW_MS = 10 * 60_000;
 
 function isClientFingerprint(value: string): boolean {
   return /^(?:fid|sid|sid2):[0-9a-f]{64}$/.test(value);
@@ -134,6 +152,7 @@ livePlayersRouter.get("/licenses/:id/live-players/:serverId/stats", async (req, 
       bannedAt: true,
       expiresAt: true,
       revokedAt: true,
+      license: { select: { serverIp: true } },
       identifiers: {
         where: { value: { in: matchValues } },
         select: { value: true },
@@ -159,18 +178,160 @@ livePlayersRouter.get("/licenses/:id/live-players/:serverId/stats", async (req, 
     ? Math.max(0, Math.floor((now.getTime() - player.sessions[0].joinedAt.getTime()) / 1_000))
     : 0;
   const canSeeOwnServerReason = isLicenseAdminTier(license, req.user!.id);
+  // Only the newest bans are listed; older ones stay in the database and in globalBanCount.
+  const listedBans = matchedBans.slice(0, LIVE_PLAYER_BAN_LIST_LIMIT);
+  const banCountries = await Promise.all(listedBans.map((ban) => serverCountry(ban.license.serverIp)));
+
+  const noteRows = await db.playerNote.findMany({
+    where: { playerLicense: { in: [...stableValues] } },
+    select: {
+      id: true,
+      licenseId: true,
+      playerLicense: true,
+      text: true,
+      authorName: true,
+      updatedAt: true,
+      license: { select: { serverIp: true } },
+    },
+    orderBy: { updatedAt: "desc" },
+    take: 50,
+  });
+  const seenNoteLicenses = new Set<string>();
+  const noteSources = noteRows.filter((row) => {
+    if (row.licenseId === license.id && row.playerLicense !== target.playerLicense) return false;
+    if (seenNoteLicenses.has(row.licenseId)) return false;
+    seenNoteLicenses.add(row.licenseId);
+    return true;
+  });
+  const ownNoteSource = noteSources.find((row) => row.licenseId === license.id);
+  const foreignNoteSources = noteSources
+    .filter((row) => row.licenseId !== license.id)
+    .slice(0, LIVE_PLAYER_NOTES_FOREIGN_LIMIT);
+  const notes: LivePlayerNote[] = await Promise.all(
+    [...(ownNoteSource ? [ownNoteSource] : []), ...foreignNoteSources].map(async (row) => {
+      const own = row.licenseId === license.id;
+      return {
+        id: row.id,
+        text: row.text,
+        updatedAt: row.updatedAt.toISOString(),
+        own,
+        author: own ? row.authorName : null,
+        country: await serverCountry(row.license.serverIp),
+      };
+    }),
+  );
+  const canEditNote = (await getLicenseForPermission(license.id, req.user!, "MANAGE_BANS")) !== null;
+
   const stats: LivePlayerStats = {
     globalBanCount: matchedBans.length,
     playTimeSeconds: Math.max(0, player.playTimeSeconds) + openSessionSeconds,
-    recentBans: matchedBans.slice(0, 10).map((ban) => ({
+    recentBans: listedBans.map((ban, index) => ({
       reason: ban.licenseId === license.id && canSeeOwnServerReason
         ? ban.reason
         : ban.detectionType,
       bannedAt: ban.bannedAt.toISOString(),
       active: ban.revokedAt === null && (ban.expiresAt === null || ban.expiresAt > now),
+      country: banCountries[index] ?? null,
     })),
+    notes,
+    canEditNote,
   };
   res.json(stats);
+});
+
+/** Saves this server's note about the exact live player selected in the Panel. The note is keyed by
+ * the player's license on this server, replaces an earlier note of this server, and is shown (text and
+ * country only) on every server that sees the same player. Same live-connection binding as ban and
+ * kick, so an old browser card can never write onto a different player after a source id is reused. */
+livePlayersRouter.put("/licenses/:id/live-players/:serverId/note", async (req, res) => {
+  const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_BANS");
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  const serverId = Number(req.params.serverId);
+  if (!Number.isInteger(serverId) || serverId < 1 || serverId > 65_535) {
+    return res.status(400).json({ error: "invalid_server_id" });
+  }
+
+  const parsed = playerNoteBodySchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_body" });
+
+  const checked = checkPlayerNote(parsed.data.text);
+  if (!checked.ok) {
+    return res.status(400).json({
+      error: "invalid_note",
+      problem: checked.problem,
+      message: PLAYER_NOTE_PROBLEM_TEXT[checked.problem],
+    });
+  }
+
+  const target = await resolveLivePlayerTarget(license.id, serverId);
+  if (
+    !target
+    || !matchesLivePlayerTarget(target, {
+      playerId: serverId,
+      playerLicense: parsed.data.playerLicense,
+      connectionEpoch: parsed.data.connectionEpoch,
+      resourceBootId: parsed.data.resourceBootId,
+    })
+  ) {
+    return res.status(409).json({ error: "stale_player_target" });
+  }
+
+  const limit = noteWriteLimiter(`note:${req.user!.id}`, NOTE_WRITES_PER_WINDOW, NOTE_WRITE_WINDOW_MS);
+  if (!limit.allowed) {
+    res.setHeader("Retry-After", String(Math.max(1, Math.ceil((limit.resetAt - Date.now()) / 1_000))));
+    return res.status(429).json({ error: "rate_limited" });
+  }
+
+  const player = await db.player.findUnique({
+    where: { licenseId_playerLicense: { licenseId: license.id, playerLicense: target.playerLicense } },
+    select: { id: true },
+  });
+  if (!player) return res.status(404).json({ error: "player_not_found" });
+
+  await db.playerNote.upsert({
+    where: { licenseId_playerLicense: { licenseId: license.id, playerLicense: target.playerLicense } },
+    create: {
+      licenseId: license.id,
+      playerLicense: target.playerLicense,
+      text: checked.text,
+      authorName: req.user!.username,
+    },
+    update: { text: checked.text, authorName: req.user!.username },
+  });
+  res.json({ ok: true });
+});
+
+/** Removes this server's note about the selected live player. Notes of other servers are never touched. */
+livePlayersRouter.delete("/licenses/:id/live-players/:serverId/note", async (req, res) => {
+  const license = await getLicenseForPermission(req.params.id, req.user!, "MANAGE_BANS");
+  if (!license) return res.status(404).json({ error: "not_found" });
+
+  const serverId = Number(req.params.serverId);
+  if (!Number.isInteger(serverId) || serverId < 1 || serverId > 65_535) {
+    return res.status(400).json({ error: "invalid_server_id" });
+  }
+
+  const parsed = livePlayerStatsQuerySchema.safeParse(req.query);
+  if (!parsed.success) return res.status(400).json({ error: "invalid_query" });
+
+  const target = await resolveLivePlayerTarget(license.id, serverId);
+  if (
+    !target
+    || !matchesLivePlayerTarget(target, {
+      playerId: serverId,
+      playerLicense: parsed.data.playerLicense,
+      connectionEpoch: parsed.data.connectionEpoch,
+      resourceBootId: parsed.data.resourceBootId,
+    })
+  ) {
+    return res.status(409).json({ error: "stale_player_target" });
+  }
+
+  await db.playerNote.deleteMany({
+    where: { licenseId: license.id, playerLicense: target.playerLicense },
+  });
+  res.json({ ok: true });
 });
 
 /**
