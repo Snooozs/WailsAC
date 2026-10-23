@@ -5870,6 +5870,16 @@ local function reportServerTamper(reason)
         logDev('server tamper suppressed by DevMode (would have locked the protection gate and blacklisted the license): ' .. reason)
         return
     end
+    if WailsSessionSecurityPrivate.ENFORCE_SOFT_ENVIRONMENT_TAMPER == true
+        and WailsSessionSecurityPrivate.isEnvironmentalTamper(reason)
+    then
+        lockProtectionGate('server environment: ' .. reason, true)
+        WailsSessionSecurityPrivate.emitSupportNotice(
+            'Protection stopped',
+            'The protection stopped because of this server environment (see the server console). The license was not reported.'
+        )
+        return
+    end
     lockProtectionGate('server tamper: ' .. reason, true)
 
     local reported = false
@@ -5887,6 +5897,7 @@ local function reportServerTamper(reason)
     end
     if not reported then
         logDev('failed to report server tamper after 3 attempts: ' .. reason)
+        pcall(SetResourceKvp, 'wails:tamper:pending', WailsSessionSecurityPrivate.tamperClass(reason))
     end
 
 end
@@ -5895,6 +5906,244 @@ local function latchPendingServerTamper(reason)
     reason = tostring(reason)
     if not pendingTamperReason then pendingTamperReason = reason end
     lockProtectionGate('server tamper pending report: ' .. reason, true)
+end
+
+-- Tamper review 2026-10-23. Every ENFORCE_ switch is off: the paths below only log until the owner flips one after
+-- a testbox run. They are source constants, not panel keys.
+WailsSessionSecurityPrivate.ENFORCE_POST_READY_COOLDOWN = false
+WailsSessionSecurityPrivate.ENFORCE_JOIN_TIMEOUT_FAILURES = false
+WailsSessionSecurityPrivate.ENFORCE_EARLY_TAMPER = false
+WailsSessionSecurityPrivate.ENFORCE_TAMPER_BAN_WITHOUT_BANS = false
+WailsSessionSecurityPrivate.ENFORCE_SOFT_ENVIRONMENT_TAMPER = false
+WailsSessionSecurityPrivate.observedAt = {}
+WailsSessionSecurityPrivate.postReadyKicks = {}
+WailsSessionSecurityPrivate.maskedTamper = {}
+WailsSessionSecurityPrivate.fastCadence = {}
+WailsSessionSecurityPrivate.fxProtectionDrift = {}
+WailsSessionSecurityPrivate.ingressObservationTexts = {
+    I1 = 'the integrity digests handed over by server.lua differ from the files on disk',
+    I2 = 'a file verified at boot changed on disk afterwards',
+    I3 = 'the wall clock and the monotonic clock disagree',
+}
+
+function WailsSessionSecurityPrivate.observeOnce(key, text)
+    local P = WailsSessionSecurityPrivate
+    local now = GetGameTimer()
+    local last = P.observedAt[key]
+    if last and P.timerElapsed(now, last) < 300000 then return false end
+    P.observedAt[key] = now
+    logDev('[observe] ' .. tostring(text))
+    return true
+end
+
+function WailsSessionSecurityPrivate.isEnvironmentalTamper(reason)
+    return type(reason) == 'string'
+        and (reason:find('^resource renamed', 1) ~= nil
+            or reason:find('^debug/analysis tool detected', 1) ~= nil
+            or reason:find('^data%.json present', 1) ~= nil)
+end
+
+function WailsSessionSecurityPrivate.tamperClass(reason)
+    reason = tostring(reason)
+    if reason:find('^resource renamed', 1) then return 'rename' end
+    if reason:find('^debug/analysis tool', 1) then return 'debug-tool' end
+    if reason:find('^data%.json', 1) then return 'artifact' end
+    if reason:find('^unexpected ', 1) then return 'manifest' end
+    if reason:find('metatable', 1, true) then return 'metatable' end
+    return 'other'
+end
+
+function WailsSessionSecurityPrivate.tamperKeepsBan(detectionType)
+    local P = WailsSessionSecurityPrivate
+    if detectionType ~= 'AntiCheatTamper' then return false end
+    if P.ENFORCE_TAMPER_BAN_WITHOUT_BANS == true then return true end
+    P.observeOnce('tamper-without-bans', 'a tamper finding was reduced to a kick because bans are switched off for this license')
+    return false
+end
+
+function WailsSessionSecurityPrivate.notePostReadyKick(license, message)
+    local P = WailsSessionSecurityPrivate
+    if type(license) ~= 'string' or license == '' then return end
+    local now = GetGameTimer()
+    local entry = P.postReadyKicks[license]
+    if not entry or P.timerElapsed(now, entry.startedAt) > 1800000 then
+        entry = { count = 0, startedAt = now }
+        P.postReadyKicks[license] = entry
+    end
+    entry.count = entry.count + 1
+    if entry.count < 4 then return end
+    entry.count = 0
+    entry.startedAt = now
+    if P.ENFORCE_POST_READY_COOLDOWN == true then
+        local failures = P.admissionFailureLog[license]
+        if not failures then
+            failures = { count = 0, windowStartAt = now }
+            P.admissionFailureLog[license] = failures
+        end
+        failures.cooldownUntil = now + P.admissionLoopLimits.cooldownMs
+    end
+    P.observeOnce('post-ready-kicks:' .. license, ('a license reached four kicks after ready within 30 minutes (latest: %s)'):format(
+        (tostring(message):gsub('%s+', ' '))
+    ))
+end
+
+function WailsSessionSecurityPrivate.noteJoinTimeout(src, stage)
+    local P = WailsSessionSecurityPrivate
+    if P.ENFORCE_JOIN_TIMEOUT_FAILURES == true then
+        local license = GetPlayerIdentifierByType(src, 'license')
+        for _ = 1, 4 do P.recordAdmissionFailure(license) end
+        return
+    end
+    P.observeOnce('join-timeout:' .. tostring(src), ('a client timed out in the %s phase; it would count as four admission failures'):format(tostring(stage)))
+end
+
+function WailsSessionSecurityPrivate.observeEarlyTamper(src, tamperCount, tamperFinding)
+    local P = WailsSessionSecurityPrivate
+    if tamperCount < 1 then
+        P.maskedTamper[src] = nil
+        return false
+    end
+    if not P.classifyClientTamperSummary(tamperFinding) then return false end
+    if P.ENFORCE_EARLY_TAMPER == true then
+        P.maskedTamper[src] = nil
+        P.enforceAuthenticatedClientTamper(src, tamperFinding, ('heartbeat/%d'):format(tamperCount))
+        return true
+    end
+    P.maskedTamper[src] = { finding = tamperFinding, at = GetGameTimer() }
+    return false
+end
+
+function WailsSessionSecurityPrivate.noteMaskedTamper(src, message)
+    local P = WailsSessionSecurityPrivate
+    local entry = P.maskedTamper[src]
+    if entry == nil then return end
+    P.maskedTamper[src] = nil
+    if P.timerElapsed(GetGameTimer(), entry.at) > 15000 then return end
+    P.observeOnce('masked-tamper:' .. tostring(src), ('a kick masked a proven tamper finding (%s): %s'):format(
+        tostring(entry.finding):sub(1, 60),
+        (tostring(message):gsub('%s+', ' '))
+    ))
+end
+
+function WailsSessionSecurityPrivate.observeAdmissionCadence(src, acceptedTimer, lastCounterAt)
+    local P = WailsSessionSecurityPrivate
+    local admittedAt = P.admittedAt[src]
+    if not admittedAt or not lastCounterAt then
+        P.fastCadence[src] = nil
+        return
+    end
+    if P.timerElapsed(acceptedTimer, admittedAt) > 20000
+        and P.timerElapsed(acceptedTimer, lastCounterAt) < 2500
+    then
+        local streak = (P.fastCadence[src] or 0) + 1
+        P.fastCadence[src] = streak
+        if streak >= 3 then
+            P.observeOnce('cadence:' .. tostring(src), 'a client still heartbeats at the pre-admission cadence long after the admitted frame')
+        end
+    else
+        P.fastCadence[src] = nil
+    end
+end
+
+function WailsSessionSecurityPrivate.observeLiveStateDrop(src, state, acceptedAt, acceptedCounter, claimedCounter)
+    local P = WailsSessionSecurityPrivate
+    if type(acceptedCounter) ~= 'number' or type(claimedCounter) ~= 'number' then return end
+    if claimedCounter - acceptedCounter <= 12 then
+        state.dropLagConfirmations = 0
+        state.dropLagFirstAt = 0
+        return
+    end
+    if (state.dropLagConfirmations or 0) == 0 then state.dropLagFirstAt = acceptedAt end
+    state.dropLagConfirmations = (state.dropLagConfirmations or 0) + 1
+    if state.dropLagConfirmations >= 4 and P.timerElapsed(acceptedAt, state.dropLagFirstAt) >= 15000 then
+        P.observeOnce('livestate-drop:' .. tostring(src), ('live_state frames are not arriving (claimed %s, accepted %s)'):format(
+            tostring(claimedCounter),
+            tostring(acceptedCounter)
+        ))
+    end
+end
+
+function WailsSessionSecurityPrivate.observeTamperSurface()
+    local P = WailsSessionSecurityPrivate
+    local now = GetGameTimer()
+    if P.surfaceCheckedAt and P.timerElapsed(now, P.surfaceCheckedAt) < 30000 then return end
+    P.surfaceCheckedAt = now
+
+    local sharedOk, sharedCount = pcall(GetNumResourceMetadata, resourceName, 'shared_script')
+    if sharedOk and type(sharedCount) == 'number' and sharedCount > 0 then
+        P.observeOnce('manifest-shared', 'the manifest declares shared_script entries')
+    end
+    local pageOk, pageValue = pcall(GetResourceMetadata, resourceName, 'ui_page', 0)
+    if pageOk and pageValue ~= 'web/ui.html' then
+        P.observeOnce('manifest-ui-page', 'the manifest ui_page differs from the shipped one')
+    end
+    local expectedFiles = {
+        ['web/ui.html'] = true, ['web/ui.js'] = true, ['web/logo.png'] = true,
+        ['stuff/clientloader/clientloader.lua'] = true, ['stuff/shared/shared.lua'] = true,
+        ['stuff/shared/shared.js'] = true,
+    }
+    local filesOk, fileCount = pcall(GetNumResourceMetadata, resourceName, 'file')
+    if filesOk and type(fileCount) == 'number' then
+        for index = 0, fileCount - 1 do
+            local entryOk, entry = pcall(GetResourceMetadata, resourceName, 'file', index)
+            if entryOk and not expectedFiles[entry] then
+                P.observeOnce('manifest-file', 'the manifest declares a file entry the release does not ship')
+                break
+            end
+        end
+    end
+
+    for _, exportName in ipairs({
+        'wailsHashIntegrityContent', 'wailsIsConnected',
+        'wailsHasUnsafeChildProcessPermission', 'wailsHasUnsafeWorkerPermission',
+    }) do
+        local handlers = 0
+        local probeOk = pcall(TriggerEvent, '__cfx_export_' .. resourceName .. '_' .. exportName, function()
+            handlers = handlers + 1
+        end)
+        if probeOk and handlers > 1 then
+            P.observeOnce('export-shadow:' .. exportName, 'more than one handler answers an internal export')
+        end
+    end
+
+    for _, rule in ipairs(P.fxServerDetectionProtections) do
+        if rule.managed == true then
+            local readOk, current = P.readFxServerDetectionProtection(rule)
+            if readOk and current ~= rule.enabledValue then
+                local seen = (P.fxProtectionDrift[rule.convar] or 0) + 1
+                P.fxProtectionDrift[rule.convar] = seen
+                if seen == 2 then
+                    P.emitSupportNotice(
+                        'Server setting changed',
+                        'A server setting that Wails applied was changed afterwards; the matching protection is not active.'
+                    )
+                end
+            elseif readOk then
+                P.fxProtectionDrift[rule.convar] = nil
+            end
+        end
+    end
+
+    local observedOk, codes = pcall(function() return ingress():wailsTamperObservations() end)
+    if observedOk and type(codes) == 'string' then
+        for code in codes:gmatch('[^,]+') do
+            local text = P.ingressObservationTexts[code]
+            if text then P.observeOnce('ingress:' .. code, text) end
+        end
+    end
+
+    local pendingOk, pendingClass = pcall(GetResourceKvpString, 'wails:tamper:pending')
+    if pendingOk and type(pendingClass) == 'string' and pendingClass:find('^[%w%-]+$') and #pendingClass <= 24 then
+        local connectedOk, connected = pcall(function() return ingress():wailsIsConnected() end)
+        if connectedOk and connected == true then
+            logDev('[observe] pending protection finding class: ' .. pendingClass)
+            P.emitSupportNotice(
+                'Protection finding',
+                'A protection finding was recorded that could not be reported at that time. The license was not changed; details are only available with DevMode enabled.'
+            )
+            pcall(DeleteResourceKvp, 'wails:tamper:pending')
+        end
+    end
 end
 
 local ENFORCE_EXPERIMENTAL_CHECKS = false
@@ -7229,6 +7478,7 @@ CreateThread(function()
         end
 
         runExperimentalChecks()
+        pcall(WailsSessionSecurityPrivate.observeTamperSurface)
     end
 end)
 
@@ -9152,7 +9402,9 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         DropPlayer(src, dropMessage or (configuredBanMessage .. '\nReason: ' .. tostring(currentDetectionType)))
     end
 
-    if Wails.RuntimeSettings.EnableBans ~= true then
+    if Wails.RuntimeSettings.EnableBans ~= true
+        and not WailsSessionSecurityPrivate.tamperKeepsBan(detectionType)
+    then
         logPlayerWarn(src, ('kick-only detection: type=%s reason=%s'):format(
             tostring(detectionType),
             WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
@@ -10103,7 +10355,10 @@ WailsSessionSecurityPrivate.disconnectClientSession = function(src, message)
     local liveness = crossChannelLiveness[src]
     if not liveness or not liveness.clientReadyIssued then
         WailsSessionSecurityPrivate.recordAdmissionFailure(GetPlayerIdentifierByType(src, 'license'))
+    else
+        pcall(WailsSessionSecurityPrivate.notePostReadyKick, GetPlayerIdentifierByType(src, 'license'), message)
     end
+    pcall(WailsSessionSecurityPrivate.noteMaskedTamper, src, message)
     local isolated = heartbeatContainment.isolate(src)
     local state = transportWatch[src]
     if state then
@@ -10747,6 +11002,9 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag) LPH_ATTR
             '[WailsAC]\nClient heartbeat counter jumped outside its time window.\nPlease reconnect.'
         )
     end
+    local earlyOk, earlyEnforced = pcall(WailsSessionSecurityPrivate.observeEarlyTamper, src, tamperCount, tamperFinding)
+    if earlyOk and earlyEnforced == true then return end
+    pcall(WailsSessionSecurityPrivate.observeAdmissionCadence, src, acceptedTimer, lastCounterAt)
 
     if configRevision == WailsSessionSecurityPrivate.detectionConfigRevision
         and clientDevMode ~= DEV
@@ -10994,6 +11252,14 @@ AddEventHandler('machmaldieseseinedingoderso', function(plaintext, tag) LPH_ATTR
             )
             return
         end
+        pcall(
+            WailsSessionSecurityPrivate.observeLiveStateDrop,
+            src,
+            livenessState,
+            acceptedAt,
+            acceptedLiveStateCounter,
+            liveStateCounter
+        )
     else
         livenessState.counterLeadConfirmations = 0
         livenessState.counterLeadFirstAt = 0
@@ -11236,6 +11502,7 @@ CreateThread(function() LPH_ATTRIBUTES(PRESET(FAST))
                         then
                             state.banning = true
                             logPlayerDev(src, 'transport bootstrap never completed; disconnecting')
+                            pcall(WailsSessionSecurityPrivate.noteJoinTimeout, src, 'bootstrap')
                             WailsSessionSecurityPrivate.emitSupportNotice(
                                 'Bootstrap timeout',
                                 ('A client did not finish the secure handshake within %ds of spawning and was disconnected (reached: %s). No ban was issued.'):format(
@@ -11252,6 +11519,7 @@ CreateThread(function() LPH_ATTRIBUTES(PRESET(FAST))
                         then
                             state.banning = true
                             logPlayerDev(src, 'client readiness never confirmed; disconnecting')
+                            pcall(WailsSessionSecurityPrivate.noteJoinTimeout, src, 'readiness')
                             WailsSessionSecurityPrivate.emitSupportNotice(
                                 'Readiness timeout',
                                 ('A client did not confirm readiness within %ds and was disconnected (reached: %s). No ban was issued.'):format(
@@ -13085,7 +13353,13 @@ RegisterServerEvent('wails:bootstrapCompromised')
 AddEventHandler('wails:bootstrapCompromised', function(primitiveName)
     local src = source
     local primitive = WailsSessionSecurityPrivate.boundedPublicDiagnostic(primitiveName, 96)
-    logPlayerDev(src, 'rejecting client bootstrap for ' .. src .. ': ' .. primitive)
+    local baseName, detailCode = primitive:match('^(lazy%-native%-loader%-provenance):([%w%?]+)$')
+    if not baseName then
+        baseName, detailCode = primitive:match('^(event%-registration%-provenance):([%w%?]+)$')
+    end
+    if baseName then primitive = baseName end
+    logPlayerDev(src, 'rejecting client bootstrap for ' .. src .. ': ' .. primitive
+        .. (detailCode and (' [' .. detailCode .. ']') or ''))
     WailsSessionSecurityPrivate.disconnectClientSession(
         src,
         ('[WailsAC]\nClient runtime could not be admitted (%s).\nPlease reconnect.'):format(primitive)
@@ -17291,6 +17565,8 @@ end)()
         serverMovementStrikes[src] = nil
         pedIdentityStrikes[src] = nil
         WailsSessionSecurityPrivate.admittedAt[src] = nil
+        WailsSessionSecurityPrivate.maskedTamper[src] = nil
+        WailsSessionSecurityPrivate.fastCadence[src] = nil
         soundDedup[src] = nil
         bypassScopeCache[src] = nil
         WailsSessionSecurityPrivate.clientMovementWitnesses[src] = nil

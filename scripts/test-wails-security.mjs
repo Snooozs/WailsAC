@@ -3449,7 +3449,8 @@ assert.match(lazyNativeAdmissionFence, /loaderUpvalues\.nilCache/);
 assert.match(lazyNativeAdmissionFence, /loaderUpvalues\.nativeEnv/);
 assert.match(lazyNativeAdmissionFence, /loaderUpvaluesExact/);
 assert.match(lazyNativeAdmissionFence, /loaderUpvalueCount == 7/);
-assert.match(lazyNativeAdmissionFence, /signalBootstrapCompromise\('lazy-native-loader-provenance'\)/);
+assert.match(lazyNativeAdmissionFence, /signalBootstrapCompromise\('lazy-native-loader-provenance:' \.\. nativeLoaderDetail\)/);
+assert.match(lazyNativeAdmissionFence, /nativeLoaderDetail = \(source == 'citizen:\/scripting\/lua\/natives_loader\.lua' and 'S' or 's'\)/);
 assert.match(
   client,
   /local mtOk, globalMetatable = pcall\(debug\.getmetatable, globalEnvironment\)[\s\S]*pcall\(lazyNativeIndex, globalEnvironment, name\)/,
@@ -3898,7 +3899,7 @@ const registrationAbortFence = blockBetween(
 );
 assert.match(registrationAbortFence, /if Trusted\.registrationBridgeReady ~= true then/);
 assert.match(registrationAbortFence, /'wails:bootstrapCompromised'/);
-assert.match(registrationAbortFence, /'event-registration-provenance'/);
+assert.match(registrationAbortFence, /'event-registration-provenance:' \.\. \(Trusted\.registrationBridgeDetail or '\?'\)/);
 assert.match(registrationAbortFence, /\n\s*return\s*\nend/);
 assert.match(client, /SendNuiMessage = protectedDynamicFunctions\.SendNuiMessage/);
 assert.match(client, /local internalSendNUIMessage = \(function\(rawSendNuiMessage\)/);

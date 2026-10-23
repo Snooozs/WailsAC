@@ -336,6 +336,7 @@ do
     end
 
     local nativeLoaderReady = false
+    local nativeLoaderDetail = '?'
     local globalMetatableOk, globalMetatable = bootstrapPcall(debug.getmetatable, bootstrapGlobal)
     local lazyNativeIndex = globalMetatableOk
         and bootstrapType(globalMetatable) == 'table'
@@ -370,6 +371,16 @@ do
             loaderUpvalueCount = loaderUpvalueCount + 1
             loaderUpvalues[name] = value
         end
+        nativeLoaderDetail = (source == 'citizen:/scripting/lua/natives_loader.lua' and 'S' or 's')
+            .. (loaderUpvaluesUnique and 'U' or 'u')
+            .. (loaderUpvaluesExact and 'E' or 'e')
+            .. (loaderUpvalueCount == 7 and 'C' or 'c')
+            .. (loaderUpvalues.rg == bootstrapRawget and loaderUpvalues.rs == bootstrapRawset
+                and loaderUpvalues.type == bootstrapType and loaderUpvalues.load == bootstrapLoad
+                and 'I' or 'i')
+            .. (loaderUpvalues._ln == Citizen.LoadNative and 'L' or 'l')
+            .. (bootstrapType(loaderUpvalues.nilCache) == 'table'
+                and bootstrapType(loaderUpvalues.nativeEnv) == 'table' and 'T' or 't')
         nativeLoaderReady = source == 'citizen:/scripting/lua/natives_loader.lua'
             and loaderUpvaluesUnique
             and loaderUpvaluesExact
@@ -383,7 +394,7 @@ do
             and bootstrapType(loaderUpvalues.nativeEnv) == 'table'
     end
     if not nativeLoaderReady then
-        signalBootstrapCompromise('lazy-native-loader-provenance')
+        signalBootstrapCompromise('lazy-native-loader-provenance:' .. nativeLoaderDetail)
         return
     end
 end
@@ -1171,6 +1182,8 @@ do
     )
     Trusted.registrationBridgeReady = addReady and registerReady and removeReady
         and registryMetaOk and registryMetatable == nil
+    Trusted.registrationBridgeDetail = (addReady and 'A' or 'a') .. (registerReady and 'R' or 'r')
+        .. (removeReady and 'M' or 'm') .. (registryMetaOk and registryMetatable == nil and 'G' or 'g')
     if Trusted.registrationBridgeReady then
         Trusted.schedulerEventHandlers = schedulerEventHandlers
         nativeSnapshot.__wailsSchedulerEventHandlers = schedulerEventHandlers
@@ -1960,6 +1973,20 @@ Trusted.measureRuntime = function() LPH_ATTRIBUTES(PRESET(FAST))
     end
     lines[#lines + 1] = 'runtime: ' .. Trusted.tostring(checked) .. ' primitives checked, with upvalues: '
         .. (#withUpvalues > 0 and Trusted.table.concat(withUpvalues, ',') or 'none')
+
+    Trusted.pcall(function()
+        local typeMetatables = {}
+        for typeName, sample in Trusted.pairs({ number = 0, boolean = true, ['function'] = Trusted.type }) do
+            local typeMtOk, typeMt = Trusted.pcall(Trusted.debug.getmetatable, sample)
+            typeMetatables[#typeMetatables + 1] = typeName .. '='
+                .. (typeMtOk and (typeMt == nil and 'none' or 'set') or 'unreadable')
+        end
+        Trusted.table.sort(typeMetatables)
+        local directThread = Trusted.coroutine.running()
+        local pcallOk, pcallThread = Trusted.pcall(Trusted.coroutine.running)
+        lines[#lines + 1] = 'runtime: type metatables ' .. Trusted.table.concat(typeMetatables, ',')
+            .. ' pcall-transparent=' .. (pcallOk and pcallThread == directThread and 'yes' or 'no')
+    end)
 
     local snapshots = Trusted.metatableSnapshots
     local lazyIndex = snapshots and Trusted.type(snapshots.globalFields) == 'table'
@@ -4378,7 +4405,7 @@ if Trusted.registrationBridgeReady ~= true then
     Trusted.pcall(
         trustedTriggerServerEvent,
         'wails:bootstrapCompromised',
-        'event-registration-provenance'
+        'event-registration-provenance:' .. (Trusted.registrationBridgeDetail or '?')
     )
     return
 end
@@ -6822,6 +6849,8 @@ local function ensureHeartbeatThreadStarted()
                 end
                 if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
                 if nativeWatchExpectedEnabled then Trusted.clientProfiler.record('heartbeat-config', configProfileStartedAt) end
+                -- a finding latched above must not travel next to the earlier count: the server drops that packet
+                if Trusted.ENFORCE_FRESH_TAMPER_COUNT == true then tamperCount = #latchedTamperFindings end
                 local plaintext = 'v9|' .. Trusted.table.concat({
                     sessionToken,
                     transportSessionId,
@@ -13803,6 +13832,7 @@ end)
     -- FXServer). Flip one after the livetest in TODO.md shows no report for honest play. Not a panel key.
     Trusted.ENFORCE_DYNAMIC_GUARDS = false
     Trusted.ENFORCE_JS_GUARDS = false
+    Trusted.ENFORCE_FRESH_TAMPER_COUNT = false
     Trusted.DynamicGuardNames = {
         load = true, loadstring = true, LoadResourceFile = true, WailsExports = true,
         FreezeEntityPosition = true, SetEntityCollision = true, SetPlayerControl = true,

@@ -3124,6 +3124,71 @@ deployed/getestet.
     `test-slot-watch.mjs` (die neuen Blöcke liegen außerhalb) und die Fake-`exports` der Harnesses in
     `test-shared-installer.mjs` (einfache Tabellen ohne Cfx-Metatable oder mit Raw-Key `Wails`: der Guard installiert
     sich dort nicht).
+- **Anti-Tamper-Review (Stand 2026-10-23, von Claude; Owner-Auftrag nach Regel Nr. 2 mit Doppelbestätigung, nur
+  Selbstschutz; nie auf einem FXServer oder Luraph-Build gelaufen, kein Test ausgeführt, weil der Owner die
+  Node-Installation abgelehnt hat).** Acht Durchgänge über `client.lua`, `server.lua`, `ingress.js`, `shared.lua`/
+  `shared.js` und `ui.js`. Umgesetzt ist, was entweder nichts an einer Entscheidung ändert oder nur beobachtet; jede
+  Verschärfung steht hinter einer Quelltext-Konstante auf `false`.
+  * **Aktiv, ändert keine Entscheidung gegen einen ehrlichen Spieler.** (1) `lazy-native-loader-provenance` und
+    `event-registration-provenance` tragen einen Zusatz `:<Buchstaben>` (Quelle, Eindeutigkeit, Exaktheit, Anzahl 7,
+    Identität der gefangenen Primitive, `LoadNative`, Tabellen bzw. Add/Register/Remove/Metatable-Brücke; Großbuchstabe
+    = ok, Kleinbuchstabe = Teilprüfung fehlgeschlagen). Der Server trennt ihn im Handler `wails:bootstrapCompromised` ab,
+    und zwar nur für genau diese zwei Namen (andere Signale wie `primitive-provenance:pcall` bleiben im Kick-Text
+    unverändert): der Kick-Text bleibt der Basisname, die Buchstaben stehen nur im Dev-Log (`rejecting client
+    bootstrap … [SUECILT]`). Zweck: ein Fehlverhalten auf einem Kundenclient, das heute jeden Join an dieser Stelle
+    beendet, ohne zu sagen welche Teilprüfung. (2) `Trusted.measureRuntime` schreibt eine weitere Messzeile
+    (`runtime: type metatables … pcall-transparent=…`), nur Beschreibung. (3) `reportServerTamper`: scheitert der
+    Panel-Report dreimal, merkt sich die Resource eine kurze Klasse (`rename`, `debug-tool`, `artifact`, `manifest`,
+    `metatable`, `other`, nie den Grund) im Resource-KVP `wails:tamper:pending`; sobald der Ingress verbunden ist, erscheint
+    **eine** Support-Notiz `Protection finding` **ohne** die Klasse (Tamper-Arten erreichen das Panel nie roh, siehe
+    `supportGateText`), die Klasse steht nur im Dev-Log, danach wird der Schlüssel gelöscht. Die Lizenz wird dadurch nicht
+    verändert. (4) `WailsSessionSecurityPrivate.observeTamperSurface` (alle 30 s aus dem
+    periodischen Tamper-Thread): Manifest-Abweichungen (`shared_script`, `ui_page`, nicht ausgelieferte `file`-
+    Einträge), Zählung der Handler auf vier internen Exports (mehr als einer = Überlagerung), Drift verwalteter
+    FXServer-Convars (zwei aufeinanderfolgende Lesungen, dann **eine** Support-Notiz `Server setting changed`), und die
+    Beobachtungscodes von `ingress.js`.
+  * **Nur Dev-Log (`[observe] …`, höchstens eine Zeile pro Schlüssel und 5 Minuten, nie ein Ban, nie ein Kick).**
+    Vier Kicks nach `ready` innerhalb von 30 Minuten pro Lizenz; Bootstrap- und Readiness-Timeout (zählen heute nicht als
+    Zulassungsfehler); ein bewiesener Tamper-Fund im Heartbeat, hinter dem ein anderer Kick binnen 15 s lag
+    („maskiert“); Heartbeats im Vor-Zulassungs-Takt (unter 2,5 s) lange nach der Zulassung; `live_state`-Zähler, die dem
+    Server um mehr als 12 voraus bleiben (Gegenrichtung zu `noteLiveStateCounterLead`); ein Tamper-Ban, der wegen
+    `EnableBans == false` ein Kick wurde. `ingress.js`: **I1** die dem Panel gemeldeten Integritäts-Digests weichen von
+    den Dateien auf der Platte ab (Vergleich über einen eigenen Lesevorgang, zweiter Blick nach 2 s), **I2** eine beim Boot
+    verifizierte Datei hat sich danach geändert (alle fünf Minuten im Interlock-Sweep, derselbe zweite Blick), **I3** Wanduhr
+    und `process.hrtime()` driften um mehr als 15 s auseinander. `Date.now()` bleibt die Uhr des Interlocks
+    (`test-interlock.mjs` fährt dessen Fake-Uhr). Export `wailsTamperObservations` (kommaseparierte Codes, nur gleiche
+    Resource). Keine der Beobachtungen reicht ans Panel.
+  * **Ruhende Schalter (`WailsSessionSecurityPrivate.ENFORCE_*` in `server.lua`, dazu `Trusted.ENFORCE_FRESH_TAMPER_COUNT`
+    in `client.lua`; Quelltext-Konstanten, kein Panel-Schlüssel, kein Vier-Stellen-Vertrag; umlegen heißt Code ändern, Pin
+    ergänzen, Resource ausrollen).** `Trusted.ENFORCE_FRESH_TAMPER_COUNT` liest `tamperCount` im Heartbeat erst nach dem
+    Config-Fingerprint und den vier Pulse-Reader-Prüfungen neu. Heute kann ein dort gelatchter Fund (`wails-private-state-
+    leak`) hinter einem Zähler von 0 reisen, der Server lehnt das Paket als formfalsch ab
+    (`(tamperCount == 0 and tamperFinding ~= '-')`) und der Fall endet als Kick statt als Ban. Umgelegt wird aus Kick
+    ein Ban: erst nach einer Testbox, die zeigt, dass diese Prüfungen bei ehrlichen Clients nie auslösen.
+    `ENFORCE_EARLY_TAMPER` wertet einen bewiesenen Fund im Heartbeat **vor** den ~14 Kick-Toren aus (heute entscheidet
+    das erste greifende Tor, ein Cheater mit Fund und zweiter Auffälligkeit wird nur gekickt);
+    `ENFORCE_TAMPER_BAN_WITHOUT_BANS` lässt einen `AntiCheatTamper` auch bei `EnableBans == false` bannen;
+    `ENFORCE_POST_READY_COOLDOWN` und `ENFORCE_JOIN_TIMEOUT_FAILURES` schalten die beiden Zähler oben auf die
+    bestehende Zulassungs-Abkühlung (`recordAdmissionFailure`, 10 Minuten, nie ein Ban);
+    `ENFORCE_SOFT_ENVIRONMENT_TAMPER` behandelt Umgebungsbefunde (`resource renamed`, Debug-Tool, `data.json`) als
+    `lockProtectionGate` mit Support-Notiz **ohne** `wailsBlacklist` (Gegenstück: heute sperrt ein Debug-Tool-Fund
+    ausnahmslos die Lizenz; ein Fehlalarm kostet dort einen Kunden die Lizenz). Jede Umlegung braucht vorher Testbox-
+    Zeilen aus dem Dev-Log.
+  * **Bewusst nicht gebaut.** Eine Protokolländerung am Heartbeat, die den Client stärker an den Server bindet (Dreier-/
+    Vierervertrag, Flotteneingriff, Regel Nr. 4); Änderungen an den Gameplay-/Legacy-Fences, am Bootstrap-Selbstcheck
+    und an der Ban-Pipeline; Jitter für die Watchdog-Takte (Falle Nr. 5 und `test-watchdog-cadence.mjs`); ein
+    generischer Kick-Text (der Basisname hilft dem Support); die Toleranz von Einzel-Sample-Bans für `debug-hook` und die
+    `_ENV`-Befunde und die Cfx-Pins (erst Messdaten); die Drift der Debug-Tool-Liste; der Ersatz der Wanduhr im Interlock
+    durch eine monotone Uhr (nur Beobachtung I3); das Entfernen des zweiten Honeypot-Blocks in `client.lua`
+    (nachweislich toter Code: `RegisterNetEvent` steht nicht in `PROTECTED_DYNAMIC_FUNCTION_NAMES`, `protectedDynamic
+    Functions` wird nur für diese Liste gefüllt).
+  * **Von Hand geprüfte Pins:** die zwei geänderten Regexe in `test-wails-security.mjs` (Suffixe der Bootstrap-Signale),
+    Heartbeat-Reihenfolge (`if tamperCount > 0 then` bleibt vor `handleHeartbeatDetectionReportWitness` und dem
+    Readiness-Block), die Watchdog-Kick-Fenster (`emitSupportNotice(…)` unverändert vor `DropPlayer`), die Extraktion von
+    `recordAdmissionFailure … disconnectClientSession` (`test-admission-loop.mjs`: neue Aufrufe sind `pcall`s auf Felder,
+    die dort fehlen), die Extraktion von `reportServerTamper` bis `local reported = false` (`test-debug-tool-scan.mjs`),
+    `test-interlock.mjs` (erstes 10-s-Intervall bleibt der Tick, der Ein-Zeilen-Pin der Integritätsfreigabe bleibt, zweiter
+    Blick über Timeouts mit `delay == 2000`) und `test-tamper-enforcement.mjs`.
 - **Export-Besitz: `AntiResourceHijack` und der Export-Teil von `AntiResourceStop` (Stand 2026-10-08, von
   Claude; nach Regel Nr. 2 autorisiert, Schalter aus und in der Beta-Liste; nie auf einem FXServer oder
   Client gelaufen, Checkliste in TODO.md).** Ein Cfx-Export ist ein lokales Event `__cfx_export_<res>_<name>`,

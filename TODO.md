@@ -601,6 +601,22 @@
       ohne die Wrapper auf einem Server mit 200+ Resources. (6) Erst danach die Konstanten einzeln umlegen und
       `AGENTS.md` nachziehen. **Offen und bewusst nicht gebaut:** Aufrufe der Deny-Stubs in Wails' eigener Runtime
       (`blockerHasUpvalues`, siehe AGENTS.md), `setTimeout` in JS, Exports anderer Resources.
+- [ ] **Anti-Tamper-Review vom 2026-10-23 auf einer Testbox beobachten, danach erst Schalter umlegen.** Details und
+      Begründungen stehen in AGENTS.md („Anti-Tamper-Review“). (1) **Zuerst `npm run test:security` laufen lassen:
+      nichts davon wurde ausgeführt**, nur Pins von Hand gelesen (`test-wails-security`, `test-interlock`,
+      `test-admission-loop`, `test-debug-tool-scan`, `test-tamper-enforcement`, `test-legacy-detection-coverage`).
+      (2) DevMode an, Luraph-Build, 24 h mit ehrlichen Spielern, Dev-Log nach `[observe]` durchsuchen: jede Zeile bei
+      sauberem Spiel ist ein Fund für die Schwellen (`post-ready-kicks`, `join-timeout`, `masked-tamper`, `cadence`,
+      `livestate-drop`, `manifest-*`, `export-shadow`, `ingress:I1/I2/I3`). Besonders: meldet `I1` auf einem
+      sauberen Server (Dekodierung Lua-String → JS-String gegen `readFileSync(…,'utf8')` bei Nicht-ASCII-Bytes), und wie
+      oft `I3` bei VM-Pausen/NTP-Sprüngen. (3) Jeder Join mit `wails:bootstrapCompromised`: steht im Dev-Log
+      `[SUECILT]`/`[ARMG]` mit Kleinbuchstaben? Daraus ableiten, welche Teilprüfung bei welchem Client scheitert, bevor
+      irgendetwas daran geändert wird. (4) `Server setting changed`/`Protection finding` im Panel: nur nach echter
+      Änderung bzw. echtem Report-Ausfall? (5) Erst danach die `ENFORCE_*`-Konstanten in `server.lua` einzeln umlegen
+      (`Trusted.ENFORCE_FRESH_TAMPER_COUNT` in `client.lua` zuerst: trägt ein ehrlicher Client je einen
+      `wails-private-state-leak` aus den Pulse-Reader-Prüfungen? Dann bleibt er aus; danach `EARLY_TAMPER`, dann `JOIN_TIMEOUT_FAILURES`/`POST_READY_COOLDOWN`;
+      `SOFT_ENVIRONMENT_TAMPER` und `TAMPER_BAN_WITHOUT_BANS` sind Owner-Entscheidungen), AGENTS.md nachziehen. **Offen und bewusst nicht gebaut:**
+      Heartbeat-Protokolländerung, Fence-/Bootstrap-/Ban-Pfade, Jitter der Watchdog-Takte, Toleranz der Einzel-Sample-Bans.
 - [ ] **Anti-Execution-Schicht als Ganzes auf einer Testbox laufen lassen (Stand 2026-10-21), vor dem
       Einschalten bei Kunden.** Fasst die Einzelpunkte oben zusammen (Herkunftsprüfung/monitor-Guard,
       On-Inject-Erkennung, Macho-Runden 1–6, Slot-Wächter) und ergänzt, was nur der ausgelieferte

@@ -1059,6 +1059,82 @@ let interlockLastAttachAt = Date.now();
 // note there. Player transport sessions and heartbeat keys are not issued before it.
 let integrityVerifiedThisBoot = false;
 
+// Tamper review 2026-10-23: observation only. server.lua reads these codes through wailsTamperObservations
+// and writes them to the dev log; nothing below stops, blocks or bans.
+const tamperObservations = new Set();
+const INTEGRITY_OBSERVED_FILES = INTERLOCK_PEER_FILES.concat([INTERLOCK_SELF_FILE]);
+const CLOCK_DIVERGENCE_MS = 15000;
+const VERIFIED_DIGEST_SWEEP_EVERY = 5;
+let integrityBootDigests = null;
+let clockProbe = null;
+
+function integrityDiskDigest(resourceRoot, relativePath) {
+    try {
+        const text = nodeFs.readFileSync(nodePath.join(resourceRoot, relativePath), 'utf8');
+        if (Buffer.byteLength(text, 'utf8') > MAX_INTEGRITY_FILE_BYTES) return null;
+        return nodeCrypto.createHash('sha256').update(text, 'utf8').digest('hex');
+    } catch (_) {
+        return null;
+    }
+}
+
+function integrityDigestsDiffer(resourceRoot, digests) {
+    for (const [relativePath, expected] of digests) {
+        const actual = integrityDiskDigest(resourceRoot, relativePath);
+        if (actual !== null && actual !== expected) return true;
+    }
+    return false;
+}
+
+function collectIntegrityDigests(payload) {
+    const digests = new Map();
+    const files = payload && Array.isArray(payload.files) ? payload.files : [];
+    for (const entry of files) {
+        if (entry && typeof entry.path === 'string' && typeof entry.sha256 === 'string'
+            && /^[0-9a-f]{64}$/.test(entry.sha256) && INTEGRITY_OBSERVED_FILES.includes(entry.path)) {
+            digests.set(entry.path, entry.sha256);
+        }
+    }
+    return digests;
+}
+
+function observeDigestsAgainstDisk(digests, code) {
+    if (!currentResourceName || typeof global.GetResourcePath !== 'function') return;
+    if (digests === null || digests.size === 0 || tamperObservations.has(code)) return;
+    const resourceRoot = global.GetResourcePath(currentResourceName);
+    if (!integrityDigestsDiffer(resourceRoot, digests)) return;
+    const recheck = setTimeout(() => {
+        try {
+            if (integrityDigestsDiffer(resourceRoot, digests)) tamperObservations.add(code);
+        } catch (_) {}
+    }, INTERLOCK_RECHECK_DELAY_MS);
+    if (recheck && typeof recheck.unref === 'function') recheck.unref();
+}
+
+function observeReportedIntegrityDigests(payload) {
+    observeDigestsAgainstDisk(collectIntegrityDigests(payload), 'I1');
+}
+
+function rememberVerifiedIntegrityDigests(payload) {
+    if (integrityBootDigests !== null) return;
+    const digests = collectIntegrityDigests(payload);
+    if (digests.size > 0) integrityBootDigests = digests;
+}
+
+function observeVerifiedDigestDrift() {
+    observeDigestsAgainstDisk(integrityBootDigests, 'I2');
+}
+
+function observeClockDivergence(wallNow) {
+    const hr = process.hrtime();
+    const monotonicNow = hr[0] * 1000 + hr[1] / 1e6;
+    if (clockProbe !== null) {
+        const drift = Math.abs((wallNow - clockProbe.wall) - (monotonicNow - clockProbe.monotonic));
+        if (drift > CLOCK_DIVERGENCE_MS) tamperObservations.add('I3');
+    }
+    clockProbe = { wall: wallNow, monotonic: monotonicNow };
+}
+
 function interlockPeerMissing(resourceRoot) {
     return INTERLOCK_PEER_FILES.some((relativePath) => {
         try { return nodeFs.statSync(nodePath.join(resourceRoot, relativePath)).size === 0; } catch (_) { return true; }
@@ -1085,6 +1161,7 @@ function interlockFail(code) {
 
 registerPrivateExport('wailsLuaAttach', () => { interlockLastAttachAt = Date.now(); });
 registerPrivateExport('wailsInterlockFail', (code) => interlockFail(String(code).slice(0, 8)));
+registerPrivateExport('wailsTamperObservations', () => Array.from(tamperObservations).sort().join(','));
 if (currentResourceName && typeof global.GetResourcePath === 'function') {
     const resourceRoot = global.GetResourcePath(currentResourceName);
     if (interlockPeerMissing(resourceRoot)) {
@@ -1092,8 +1169,10 @@ if (currentResourceName && typeof global.GetResourcePath === 'function') {
     } else {
         let lastSweepAt = Date.now();
         let lastTickAt = Date.now();
+        let sweepCount = 0;
         const interlockTimer = setInterval(() => {
             const now = Date.now();
+            try { observeClockDivergence(now); } catch (_) {}
             if (now - lastTickAt > INTERLOCK_STARVED_TICK_MS) interlockLastAttachAt = now;
             lastTickAt = now;
             if (now - interlockLastAttachAt > INTERLOCK_MAX_SILENCE_MS) {
@@ -1102,6 +1181,10 @@ if (currentResourceName && typeof global.GetResourcePath === 'function') {
                 lastSweepAt = now;
                 if (interlockPeerMissing(resourceRoot)) {
                     setTimeout(() => { if (interlockPeerMissing(resourceRoot)) interlockFail('E5'); }, INTERLOCK_RECHECK_DELAY_MS);
+                }
+                sweepCount += 1;
+                if (sweepCount % VERIFIED_DIGEST_SWEEP_EVERY === 0) {
+                    try { observeVerifiedDigestDrift(); } catch (_) {}
                 }
             }
         }, INTERLOCK_TICK_MS);
@@ -3658,6 +3741,7 @@ registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) => {
         });
         return;
     }
+    try { observeReportedIntegrityDigests(payload); } catch (_) {}
     deliver(
         requestId,
         withTimeout(send('reportIntegrity', payload), 15000, 'reportIntegrity').then((ack) => {
@@ -3665,6 +3749,9 @@ registerPrivateExport('wailsReportIntegrity', (payloadJson, requestId) => {
             // integrity report of THIS boot. Never reset on reconnect - an offline-mode grace
             // period must keep refilling the sessions it already issued.
             if (integrityVerdictGrantsSessions(ack)) integrityVerifiedThisBoot = true;
+            if (integrityVerdictGrantsSessions(ack)) {
+                try { rememberVerifiedIntegrityDigests(payload); } catch (_) {}
+            }
             return ack;
         })
     );
