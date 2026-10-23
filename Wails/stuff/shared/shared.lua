@@ -393,6 +393,24 @@ local ignoredEventPrefixes = {
     'pmc__callback_retval:',
     '_WS:webrtc:',
 }
+-- answers that depend on the event name alone; both tables are bounded because injected code picks names
+local eventNameMemo = { prefixes = {}, prefixCount = 0, exports = {}, exportCount = 0 }
+function eventNameMemo.ignoredByPrefix(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+    local matched = eventNameMemo.prefixes[eventName]
+    if matched ~= nil then return matched end
+    matched = false
+    for index = 1, #ignoredEventPrefixes do
+        local prefix = ignoredEventPrefixes[index]
+        if originalStringSub(eventName, 1, #prefix) == prefix then
+            matched = true
+            break
+        end
+    end
+    if eventNameMemo.prefixCount >= 2048 then eventNameMemo.prefixes, eventNameMemo.prefixCount = {}, 0 end
+    eventNameMemo.prefixes[eventName] = matched
+    eventNameMemo.prefixCount = eventNameMemo.prefixCount + 1
+    return matched
+end
 
 local trustedOxCallbackProtocol = originalStringLower(currentResourceName or '') == 'ox_lib'
 local trustedXlibCallbackProtocol = originalStringLower(currentResourceName or '') == 'es_extended'
@@ -477,8 +495,16 @@ local function isTrustedFrameworkCallbackEvent(eventName)
 end
 
 local isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
-    return validEventName(eventName)
+    local known = eventNameMemo.exports[eventName]
+    if known ~= nil then return known end
+    local isExport = validEventName(eventName)
         and originalStringSub(eventName, 1, 13) == '__cfx_export_'
+    if originalType(eventName) == 'string' and #eventName <= 160 then
+        if eventNameMemo.exportCount >= 2048 then eventNameMemo.exports, eventNameMemo.exportCount = {}, 0 end
+        eventNameMemo.exports[eventName] = isExport
+        eventNameMemo.exportCount = eventNameMemo.exportCount + 1
+    end
+    return isExport
 end
 
 local eventSubstitution, eventInverseSubstitution = nil, nil
@@ -640,10 +666,7 @@ local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
     then
         return true
     end
-    for index = 1, #ignoredEventPrefixes do
-        local prefix = ignoredEventPrefixes[index]
-        if originalStringSub(eventName, 1, #prefix) == prefix then return true end
-    end
+    if eventNameMemo.ignoredByPrefix(eventName) then return true end
     if not wailsRuntimeExportsReady then return false end
     local cache, now = ignoredEventCache, nil
     if originalType(originalGetGameTimer) == 'function' then now = originalGetGameTimer() end
@@ -1474,56 +1497,74 @@ else
     function provenance.check(nativeName, allowRuntimeCaller)
         local getInfo = provenance.getInfo
         if originalType(getInfo) ~= 'function' then return nil end
-        local accounted, direct, wrapperTail = false, nil, false
+        local classified, toNumber = provenance.classified, provenance.toNumber
+        local badClass, accountedClass = provenance.badClass, provenance.accountedClass
+        local accounted, haveDirect, wrapperTail = false, false, false
+        local directClass, directResource, directPath, directLine
         for level = 2, 100 do
             local info = getInfo(level, 'Slt')
             if originalType(info) ~= 'table' then break end
-            if info.what == 'Lua' or info.what == 'main' then
-                local class, resourceName, path = provenance.classify(info.source)
-                if class == 'foreign' or class == 'forged-file' then
+            local what = info.what
+            if what == 'Lua' or what == 'main' then
+                local source = info.source
+                local class, resourceName, path
+                local cached = classified[source]
+                if cached then
+                    class, resourceName, path = cached[1], cached[2], cached[3]
+                else
+                    class, resourceName, path = provenance.classify(source)
+                end
+                if badClass[class] then
                     return class == 'foreign' and 'injected' or class
                 end
+                local currentLine
                 if resourceName then
-                    local verdict = provenance.frameVerdict(info, resourceName, path)
+                    currentLine = toNumber(info.currentline) or -1
+                    local byLine = provenance.frames[source]
+                    local verdict = byLine and byLine[currentLine * 16777216 + (toNumber(info.linedefined) or -1)]
+                    if verdict == nil then verdict = provenance.frameVerdict(info, resourceName, path) end
                     if verdict ~= true then return verdict end
                 end
                 if class == 'shared' then
-                    if direct == nil then wrapperTail = info.istailcall == true end
-                elseif direct == nil then
-                    direct = { class = class, resourceName = resourceName, path = path,
-                        line = provenance.toNumber(info.currentline) or -1 }
+                    if not haveDirect then wrapperTail = info.istailcall == true end
+                elseif not haveDirect then
+                    haveDirect = true
+                    directClass, directResource, directPath = class, resourceName, path
+                    directLine = currentLine or toNumber(info.currentline) or -1
                 end
-                if class == 'own' or class == 'external' or class == 'loader' or class == 'wails'
-                    or class == 'opaque'
-                then
-                    accounted = true
-                end
+                if accountedClass[class] then accounted = true end
             end
         end
-        if direct == nil then return 'injected' end
-        if direct.class ~= 'own' and direct.class ~= 'external' and direct.class ~= 'loader'
-            and direct.class ~= 'wails' and direct.class ~= 'opaque'
-            and not (allowRuntimeCaller and direct.class == 'runtime')
+        if not haveDirect then return 'injected' end
+        if directClass ~= 'own' and directClass ~= 'external' and directClass ~= 'loader'
+            and directClass ~= 'wails' and directClass ~= 'opaque'
+            and not (allowRuntimeCaller and directClass == 'runtime')
         then
             return 'injected'
         end
-        if not accounted and not (allowRuntimeCaller and direct.class == 'runtime') then return 'injected' end
-        if not wrapperTail and (direct.class == 'own' or direct.class == 'external') then
+        if not accounted and not (allowRuntimeCaller and directClass == 'runtime') then return 'injected' end
+        if not wrapperTail and (directClass == 'own' or directClass == 'external') then
             local byNative = provenance.callsites[nativeName]
             if not byNative then
                 byNative = {}
                 provenance.callsites[nativeName] = byNative
             end
-            local siteKey = direct.path .. '\0' .. direct.line
-            local ok = byNative[siteKey]
+            local byPath = byNative[directPath]
+            if not byPath then
+                byPath = {}
+                byNative[directPath] = byPath
+            end
+            local ok = byPath[directLine]
             if ok == nil then
-                ok = provenance.callsite(direct.resourceName, direct.path, direct.line, nativeName)
-                byNative[siteKey] = ok
+                ok = provenance.callsite(directResource, directPath, directLine, nativeName)
+                byPath[directLine] = ok
             end
             if not ok then return 'forged-callsite' end
         end
         return nil
     end
+    provenance.badClass = { foreign = true, ['forged-file'] = true }
+    provenance.accountedClass = { own = true, external = true, loader = true, wails = true, opaque = true }
     clientCallerProvenance = provenance.check
 
     function provenance.judgeFunction(fn)

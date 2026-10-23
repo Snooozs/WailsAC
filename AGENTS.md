@@ -3379,6 +3379,30 @@ deployed/getestet.
   - **`provenance.classify` ist pro Chunk-Name gecacht** (höchstens 512 Namen, darüber wird gerechnet):
     das Ergebnis hängt nur vom Chunk-Namen und von Manifest-Daten ab, die genau einmal beim Laden
     gelesen werden. Wer künftig Klassifizierungs-Eingaben zur Laufzeit ändert, muss den Cache leeren.
+  - **Der Stack-Walk liest seine Cache-Treffer in der Schleife (Stand 2026-10-23, von Claude; verlustfrei, nie unter
+    Luraph oder auf einem FXServer gelaufen).** `provenance.check` ruft für einen Frame, dessen Quelle und (Zeile,
+    Funktionskopf) schon im Cache stehen, weder `classify` noch `frameVerdict` auf, prüft die Klassen über zwei Tabellen
+    (`badClass`, `accountedClass`) statt über Vergleichsketten, hält den direkten Aufrufer in Locals und merkt die
+    Aufrufstellen zweistufig (Pfad, Zeile) statt über einen pro Aufruf gebauten String. `eventNameMemo` merkt zwei
+    Antworten, die nur am Eventnamen hängen: den Präfix-Treffer von `isIgnoredEvent` und die Export-Frage von
+    `isCfxLocalExportEvent` (je höchstens 2048 Namen, nur Namen bis 160 Zeichen); Stack-Prüfung und Wails-Export von
+    `isIgnoredEvent` laufen unverändert bei jedem Aufruf. Gemessen in fengari als VM-Instruktionen pro Aufruf (ein Proxy,
+    kein Luraph-Wert): lokales `TriggerEvent` 680 → 544, Net-Event-Handler 266 → 203, bewachter Native 352 → 308,
+    `TriggerServerEvent` 525 → 462, `CreateThread` 350 → 306, je eigener Stack-Frame 62 → 52. Der Rest eines
+    `TriggerEvent` sind der Walk selbst, dreimal `validEventName` und der Zeit-/Export-Teil von `isIgnoredEvent`.
+    `scripts/test-shared-provenance-walk.mjs` hält beides gegen den eingefrorenen alten Code (zufällige Stacks aus
+    allen Frame-Arten inkl. Tail-Call-Wrapper und Cache-Reset mitten im Walk, 7000 Namens-Operationen, 18 Mutationen).
+    **Nicht gebaut, weil es Erkennung ändert (Owner-Entscheidung nach Regel Nr. 2):** (a) die Injection-Guard-Prüfung
+    pro Native wie bei den neun dynamischen Natives auf höchstens alle 250 ms drosseln (heute läuft für jeden Aufruf
+    einer bewachten Native ein voller Walk, auch bei Natives, die Skripte jeden Frame rufen, etwa `SetEntityHealth`;
+    ein injizierter Aufruf kurz nach einem ehrlichen bliebe dann ungesehen), (b) Slot-Wächter und
+    `InstalledGuardState`-Abfrage von 5 s auf 10 s (der Slot-Check ist der Großteil der rund 310 Instruktionen/s
+    Dauerlast pro instrumentierter Resource), (c) Executor-Scan von 5 s auf 10 s.
+  - **Die NUI liest den Game-Canvas nur im DevMode zurück (Stand 2026-10-23, von Claude).** Der 5-s-Health-Check von
+    `web/ui.js` (fünf `drawImage`/`getImageData`-Proben vom WebGL-Canvas, ein GPU-Synchronpunkt) lieferte sein Ergebnis
+    nur an die Konsole (`lastHealthCheckOk` wird nirgends gelesen) und läuft jetzt nur bei `window.__wailsDevMode ===
+    true`. Der „context lost“-Hinweis und die Proben beim Capture-Aufbau (`waitForGameViewFrame`, Screenshot-Pfad) sind
+    unverändert. Wirkung nur auf die Konsole eines Spielers ohne DevMode; nie auf einem echten Client gemessen.
   - **Grenzen:** Aufrufe über Exports anderer Resources laufen in deren Lua-State und zeigen dort nur
     deren Frames. Code in Machos isolierter Runtime (`MachoIsolatedInject`) und Hooks unterhalb von Lua
     sieht keine Stack-Prüfung. Fehlalarm-Risiko: Code, der per `load()` ohne Chunk-Namen oder aus nicht

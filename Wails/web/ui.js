@@ -1405,6 +1405,7 @@
         lastHealthCheckOk = false;
         return;
       }
+      if (window.__wailsDevMode !== true) return;
       lastHealthCheckOk = checkGameViewHealth(canvas);
       if (!lastHealthCheckOk) {
         healthCheckConsecutiveFailures += 1;

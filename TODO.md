@@ -1,5 +1,12 @@
 # TODO
 
+- [ ] **Livetest shared.lua Stack-Walk, Namens-Zwischenspeicher und NUI-Health-Check (Stand 2026-10-23, vor dem
+      Release).** In fengari gegen den alten Code geprüft (`test-shared-provenance-walk.mjs`), nie unter Luraph oder auf
+      einem FXServer. Auf einer Testbox mit Luraph-Build: (1) AntiCodeInjection an: lokales `TriggerEvent`,
+      `TriggerServerEvent`, bewachte Natives und `CreateThread` aus eigenen Skripten laufen ohne Report und ohne
+      fehlende Events; ein eingeschleustes Skript wird weiter gemeldet. (2) resmon einer Resource mit viel
+      `TriggerEvent`-Verkehr vor und nach dem Release. (3) Ohne DevMode erscheinen keine „[Wails] GameView health
+      check“-Zeilen mehr in der NUI-Konsole, mit DevMode weiter; Multistream und Evidence-Screenshot unverändert.
 - [ ] **Livetest Globe und erlaubte Länder (Stand 2026-10-22, vor dem Deploy zwingend).** Panel-Teil und
       Join-Block sind committet und in Vitest/Lua-VM geprüft, nichts lief gegen einen FXServer, ein Panel-Deploy
       oder den Browser unter Last. Auf einer Testbox mit Staging-Panel: (1) Join mit echter IP: erscheint nach dem
