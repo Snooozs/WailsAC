@@ -3292,6 +3292,22 @@ deployed/getestet.
     bildet genau diesen Text nach (virtueller Pfad `\1<m>/<context>`) und prüft Zeilen/Funktionsköpfe
     dagegen; ein Modul ohne Text bleibt `forged-file`. Vorher meldete das Ersetzen von `rawset` durch
     `imports/table/shared.lua` jeden ox_lib-Client als `forged-file` (Kunden-Fehlban 2026-10-03).
+    **Dasselbe gilt für `esx_lib` (ESX' ox_lib-Fork „xLib“, Fehlban 2026-10-23, von Claude; Owner-Freigabe nach
+    Regel Nr. 2; nie auf einem FXServer gelaufen).** Gemeldet wurde `Code the provenance check rejects
+    (forged-file) triggered local event xLib:cache:weapon inside resource esx_lib` (AntiCodeInjection, permanent).
+    Ursache: der Cache-Thread von esx_lib ist kein Manifest-Skript, sondern das Lazy-Modul `imports/cache/client.lua`
+    (`resource/cache/client.lua` enthält nur `local _ = xLib.cache`), geladen von `resource/init.lua` als
+    `@@esx_lib/cache/client.lua` (ohne `imports/`); die Konsumenten laden über `@esx_lib/imports.lua` als
+    `@@esx_lib/imports/<m>/<side>.lua`, beides über `shared .. '\n' .. side`. Die Sonderbehandlung hing
+    wörtlich an `'@ox_lib/'`, `cache/client.lua` ist im Manifest nicht deklariert, also `forged-file` bei
+    **jedem** `xLib:cache:*`-Event (`ped`, `vehicle`, `seat`, `weapon`) jedes Spielers eines `esx_lib`-Servers mit
+    eingeschaltetem AntiCodeInjection (bei neuen Lizenzen seit 2026-10-21 Standard). Heute:
+    `provenance.moduleLibraries` (`@ox_lib/`, `@esx_lib/`) steuert beide Zweige (eigene Resource und Konsument),
+    die Prüfung gegen den echten Dateitext bleibt. Layout aus esx_core `main` gelesen (`[core]/esx_lib`, 37 Module,
+    mit `shared.lua` **und** `client.lua` nur `colors` und `validation`); ältere oder abweichende esx_lib-Versionen
+    sind ungeprüft. Eine weitere Bibliothek mit demselben Lazy-Loader-Muster braucht einen Eintrag in dieser Tabelle,
+    sonst ist jeder ihrer Frames `forged-file`. Test: `test-shared-installer.mjs` (esx_lib-Cache-Modul im
+    TriggerEvent-Pfad, Konsumenten-Komposition, Pin auf die Tabelle).
   - **Escrow-Resources (`.fxap`) werden instrumentiert und über einen Platzhalter-Callsite beurteilt (Stand
     2026-10-05, Owner-Freigabe; nie auf einem FXServer mit Wails gelaufen, Debug-Werte gemessen).**
     **Gemessen** (`test/escrow_probe`, Client und Server identisch): jeder Frame einer escrowten Datei meldet

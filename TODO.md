@@ -617,6 +617,16 @@
       `wails-private-state-leak` aus den Pulse-Reader-Prüfungen? Dann bleibt er aus; danach `EARLY_TAMPER`, dann `JOIN_TIMEOUT_FAILURES`/`POST_READY_COOLDOWN`;
       `SOFT_ENVIRONMENT_TAMPER` und `TAMPER_BAN_WITHOUT_BANS` sind Owner-Entscheidungen), AGENTS.md nachziehen. **Offen und bewusst nicht gebaut:**
       Heartbeat-Protokolländerung, Fence-/Bootstrap-/Ban-Pfade, Jitter der Watchdog-Takte, Toleranz der Einzel-Sample-Bans.
+- [ ] **esx_lib-Fehlban (xLib:cache:*) live prüfen, bevor die Resource ausgerollt wird (Stand 2026-10-23).**
+      (1) **Zuerst `npm run test:security` bzw. `node scripts/test-shared-installer.mjs`: der Fix und seine neuen Vektoren
+      (esx_lib-Cache-Modul im TriggerEvent-Pfad, Konsumenten-Komposition) wurden nie ausgeführt.** (2) Testbox mit
+      ESX Legacy (`esx_lib` aus esx_core), Luraph-Build, AntiCodeInjection an, DevMode an: Waffe ziehen und wegstecken,
+      ein- und aussteigen, Sitz wechseln, Charakter laden. Erwartung: keine Meldung `forged-file`/`forged-line`/
+      `forged-function` für `xLib:cache:*`, in esx_lib und in es_extended. (3) Dieselbe Box mit einer älteren esx_lib-Version,
+      falls Kunden eine fahren (anderes Layout bleibt `forged-file`). (4) Im Panel alle Bans mit Grund `xLib:cache`
+      lizenzübergreifend suchen und aufheben (Owner-Abfrage; eine Instrumentierung auf einem Kundenserver mit
+      AntiCodeInjection an hat jeden Spieler beim ersten Cache-Event gebannt). (5) Jede weitere Bibliothek mit
+      Lazy-Loader nach Muster ox_lib/esx_lib gehört in `provenance.moduleLibraries` (`shared.lua`).
 - [ ] **Anti-Execution-Schicht als Ganzes auf einer Testbox laufen lassen (Stand 2026-10-21), vor dem
       Einschalten bei Kunden.** Fasst die Einzelpunkte oben zusammen (Herkunftsprüfung/monitor-Guard,
       On-Inject-Erkennung, Macho-Runden 1–6, Slot-Wächter) und ergänzt, was nur der ausgelieferte

@@ -1539,6 +1539,83 @@ assert.deepEqual(oxLibComposedResults, [
   "pastComposedEnd=CreateVehicle/forged-line",
 ], "ox_lib consumers: a module with shared.lua and client.lua is judged against the text ox_lib actually loads");
 
+// esx_lib (ESX's ox_lib fork, "xLib"). Its resource/init.lua names a lazy module '@@esx_lib/<module>/<side>.lua'
+// over shared.lua .. '\n' .. <side>.lua, and its imports.lua (the include other resources use) names it
+// '@@esx_lib/imports/<module>/<side>.lua'. esx_lib's own cache thread is such a module (imports/cache/client.lua),
+// so before 2026-10-23 every xLib:cache:* event it triggered was reported as forged-file and banned the player
+// (AntiCodeInjection, "xLib:cache:weapon inside resource esx_lib"). Judged exactly like ox_lib's modules now.
+const esxLibCacheModule = [
+  "local cache = {}",
+  "local last = false",
+  "local function set(key, value)",
+  "    TriggerEvent(('xLib:cache:%s'):format(key), value, cache[key])",
+  "end",
+  "function FireCache() set('weapon', 1) return 0 end",
+  "return cache",
+].join("\n");
+const esxLibTriggerResults = runLuaVector(`${provenanceSetup("esx_lib")}
+  metadata.client_script = { 'resource/**/client.lua', '@Wails/stuff/shared/shared.lua' }
+  metadata.shared_script = { 'config.lua', 'resource/init.lua', 'resource/**/shared.lua' }
+  metadata.file = { 'imports.lua', 'imports/**/client.lua', 'imports/**/shared.lua' }
+  ACCEPT = true
+  function exports.Wails:ReportInstalledInjection(nativeName, eventName, finding)
+    REPORTS[#REPORTS + 1] = nativeName .. '/' .. tostring(eventName) .. '/' .. tostring(finding)
+    return ACCEPT
+  end
+  FILES['esx_lib/imports/cache/client.lua'] = ${JSON.stringify(esxLibCacheModule)}
+  FILES['esx_lib/resource/cache/client.lua'] = 'local _ = xLib.cache'
+  ${sharedLua}
+  ${provenanceReady}
+  DELIVERED = 0
+  AddEventHandler('xLib:cache:weapon', function() DELIVERED = DELIVERED + 1 end)
+  load(FILES['esx_lib/imports/cache/client.lua'], '@@esx_lib/cache/client.lua')()
+  local function case(label, code, chunk)
+    local before = DELIVERED
+    local result = run(label, code, chunk)
+    return result .. ':' .. tostring(DELIVERED - before)
+  end
+  local results = {
+    case('lazyModule', 'FireCache()', '@@esx_lib/resource/cache/client.lua'),
+    case('pastModuleEnd', string.rep('\\n', 40) .. "TriggerEvent('xLib:cache:weapon')", '@@esx_lib/cache/client.lua'),
+    case('forgedHeader', "local x = 0\\nlocal f = function() TriggerEvent('xLib:cache:weapon') end\\nf()", '@@esx_lib/cache/client.lua'),
+    case('unknownModule', "TriggerEvent('xLib:cache:weapon')", '@@esx_lib/nosuch/client.lua'),
+    case('undeclaredFile', "TriggerEvent('xLib:cache:weapon')", '@@esx_lib/evil.lua'),
+    case('injected', "TriggerEvent('xLib:cache:weapon')", '?['),
+  }
+  return table.concat(results, ';')
+`, 1);
+assert.deepEqual(esxLibTriggerResults[0].split(";"), [
+  "lazyModule=clean:1",
+  "pastModuleEnd=TriggerEvent/xLib:cache:weapon/forged-line:0",
+  "forgedHeader=TriggerEvent/xLib:cache:weapon/forged-function:0",
+  "unknownModule=TriggerEvent/xLib:cache:weapon/forged-file:0",
+  "undeclaredFile=TriggerEvent/xLib:cache:weapon/forged-file:0",
+  "injected=TriggerEvent/xLib:cache:weapon/injected:0",
+], "esx_lib: its own lazy cache module triggers xLib:cache:* unreported; forged lines, headers, undeclared modules and injected code are still reported and dropped");
+
+const esxLibShared = "local shared = 1\nlocal more = 2";
+const esxLibClient = "function EsxColor(cb) cb() return 0 end";
+const esxLibComposedResults = runLuaVector(`${provenanceSetup("managed_resource")}
+  metadata.client_script = { 'client/*.lua', '@esx_lib/imports.lua', '@Wails/stuff/shared/shared.lua' }
+  FILES['managed_resource/client/main.lua'] = ${JSON.stringify(mainFile)}
+  FILES['managed_resource/client/callback.lua'] = 'function OnEnter() Direct() return 0 end'
+  FILES['esx_lib/imports/colors/shared.lua'] = ${JSON.stringify(esxLibShared)}
+  FILES['esx_lib/imports/colors/client.lua'] = ${JSON.stringify(esxLibClient)}
+  ${sharedLua}
+  ${provenanceReady}
+  load(${JSON.stringify(mainFile)}, '@@managed_resource/client/main.lua')()
+  load(FILES['managed_resource/client/callback.lua'], '@@managed_resource/client/callback.lua')()
+  load(FILES['esx_lib/imports/colors/shared.lua'] .. '\\n' .. FILES['esx_lib/imports/colors/client.lua'],
+    '@@esx_lib/imports/colors/client.lua')()
+  return run('composed', 'EsxColor(OnEnter)', '@@managed_resource/client/callback.lua'),
+    run('pastComposedEnd', string.rep('\\n', 40) .. 'CreateVehicle(1)', '@@esx_lib/imports/colors/client.lua')
+`, 2);
+assert.deepEqual(esxLibComposedResults, [
+  "composed=clean",
+  "pastComposedEnd=CreateVehicle/forged-line",
+], "esx_lib consumers: a module with shared.lua and client.lua is judged against the text esx_lib actually loads");
+assert.match(sharedLua, /moduleLibraries = \{ \['@ox_lib\/'\] = true, \['@esx_lib\/'\] = true \}/);
+
 // Guard switches: shared.lua polls InstalledGuardState from Wails on tick 1 of every five and runs
 // the slot check on tick 2 (both every 5s since 2026-10-02), and skips the stack walks, the slot reads
 // and the executor scan for a switch that is off. Before the first answer, and when an answer is

@@ -1218,6 +1218,7 @@ else
         ownPrefix = '@' .. originalStringLower(currentResourceName or '') .. '/',
         ownExact = {}, ownPatterns = {}, externalResources = {},
         files = {}, frames = {}, frameCount = 0, callsites = {},
+        moduleLibraries = { ['@ox_lib/'] = true, ['@esx_lib/'] = true },
         loadResourceFile = LoadResourceFile, getInfo = originalDebugGetInfo,
         gmatch = string.gmatch, match = string.match, toNumber = tonumber,
     }
@@ -1340,7 +1341,7 @@ else
             if not provenance.manifestKnown or provenance.declared(relative) then
                 return 'own', currentResourceName, path
             end
-            if provenance.ownPrefix == '@ox_lib/' then
+            if provenance.moduleLibraries[provenance.ownPrefix] then
                 local module, context = provenance.oxLibModule(path, false)
                 local dir = module and originalStringLower('imports/' .. module .. '/')
                 if dir and (provenance.declared(dir .. 'shared.lua') or provenance.declared(dir .. context .. '.lua'))
@@ -1354,7 +1355,7 @@ else
         local prefix = originalStringSub(lower, 1, slash)
         if provenance.externalResources[prefix] then
             local resourceName = originalStringSub(name, 2, slash - 1)
-            if prefix == '@ox_lib/' then
+            if provenance.moduleLibraries[prefix] then
                 local module, context = provenance.oxLibModule(path, true)
                 if module then return 'external', resourceName, '\1' .. module .. '/' .. context end
             end
