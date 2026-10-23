@@ -16732,8 +16732,10 @@ end)
             lookMin = 0.02, rotMin = 0.05, lookPollMs = 200, moveSilenceMs = 1000, v3Hits = 8, v3WindowMs = 30000,
             probeMinMs = 20000, probeMaxMs = 40000, probeSetAfterMs = 80, probeJudgeAfterMs = 350,
             probeCalibrations = 2, v4Hits = 3, v4WindowMs = 300000, admitGraceMs = 30000,
+            handSettleMs = 120, handHitchMs = 200, quietWaitMaxMs = 30000,
+            retryMinMs = 3000, retryMaxMs = 6000, quickRetries = 3, quickRetryCount = 0,
             tabbedOut = false, hot = false, owned = false, mode = nil, openedAt = nil,
-            nextOpenAt = nil, nextProbeAt = nil, prev = nil,
+            nextOpenAt = nil, nextProbeAt = nil, prev = nil, hand = nil, quietSince = nil,
             moveSeq = 0, lastMoveAt = nil, pendingClickAt = nil, lastFireAt = nil,
             v3Calibrated = false, v4Answers = 0, probe = nil,
         }
@@ -16790,6 +16792,7 @@ end)
             native('SetNuiFocusKeepInput', nil, true)
             IC.owned, IC.mode, IC.openedAt = true, mode, now
             IC.pendingClickAt, IC.probe, IC.look = nil, nil, nil
+            IC.hand, IC.quietSince = mode == 'probe' and { dirty = false } or nil, nil
             trustedSessionState.nuiFocusOwned = true
             IC.notify(true)
         end
@@ -16797,7 +16800,7 @@ end)
         function IC.close(now)
             if not IC.owned then return end
             local mode = IC.mode
-            IC.owned, IC.mode, IC.probe, IC.pendingClickAt = false, nil, nil, nil
+            IC.owned, IC.mode, IC.probe, IC.pendingClickAt, IC.hand = false, nil, nil, nil, nil
             trustedSessionState.nuiFocusOwned = false
             IC.notify(false)
             native('SetNuiFocus', nil, false, false)
@@ -16886,11 +16889,65 @@ end)
             end
         end
 
+        function IC.lookActive() LPH_ATTRIBUTES(PRESET(FAST))
+            local lookX = native('GetDisabledControlNormal', 0.0, 0, 1)
+            local lookY = native('GetDisabledControlNormal', 0.0, 0, 2)
+            return Trusted.math.max(Trusted.math.abs(lookX), Trusted.math.abs(lookY)) >= IC.lookMin
+        end
+
+        function IC.mouseQuiet(now) LPH_ATTRIBUTES(PRESET(FAST))
+            if not IC.lookActive() then
+                IC.quietSince = nil
+                return true
+            end
+            local since = IC.quietSince
+            if since == nil then
+                IC.quietSince = now
+                return false
+            end
+            return IC.elapsed(now, since) >= IC.quietWaitMaxMs
+        end
+
         function IC.probeAllowed(now, ped)
             return IC.elapsed(now, IC.lastFireAt) > 1500
                 and not native('IsPlayerFreeAiming', false, native('PlayerId', 0))
                 and not native('IsPedShooting', false, ped)
                 and not native('IsControlPressed', false, 0, 25)
+                and IC.mouseQuiet(now)
+        end
+
+        function IC.watchHand(now, cx, cy) LPH_ATTRIBUTES(PRESET(FAST))
+            local hand = IC.hand
+            if hand == nil or hand.dirty then return end
+            local last = hand.at
+            hand.at = now
+            if last ~= nil and IC.elapsed(now, last) > IC.handHitchMs then
+                hand.dirty = true
+                return
+            end
+            local probe = IC.probe
+            if probe == nil then
+                if hand.cx ~= nil and (cx ~= hand.cx or cy ~= hand.cy or IC.lookActive()) then
+                    hand.dirty = true
+                end
+                hand.cx, hand.cy = cx, cy
+                return
+            end
+            if IC.elapsed(now, probe.at) < IC.handSettleMs then return end
+            if hand.settledX == nil then
+                hand.settledX, hand.settledY = cx, cy
+                return
+            end
+            if cx ~= hand.settledX or cy ~= hand.settledY or IC.lookActive() then hand.dirty = true end
+        end
+
+        function IC.retryProbeSoon(now)
+            if IC.quickRetryCount >= IC.quickRetries then
+                IC.quickRetryCount = 0
+                return
+            end
+            IC.quickRetryCount = IC.quickRetryCount + 1
+            IC.nextProbeAt = now + Trusted.math.random(IC.retryMinMs, IC.retryMaxMs)
         end
 
         function IC.runProbe(now, age, cx, cy, v4)
@@ -16912,16 +16969,23 @@ end)
             local taken = (cx ~= probe.cx or cy ~= probe.cy)
                 and (native('GetControlNormal', 0.0, 0, 239) ~= probe.axisX
                     or native('GetControlNormal', 0.0, 0, 240) ~= probe.axisY)
+            local handTouched = IC.hand ~= nil and IC.hand.dirty
+            local inconclusive = false
             if taken then
                 if IC.moveSeq ~= probe.seq then
                     IC.v4Answers = IC.v4Answers + 1
                     resetStrike('internal-cheat-v4')
+                    IC.quickRetryCount = 0
+                elseif handTouched then
+                    inconclusive = true
                 elseif IC.v4Answers >= IC.probeCalibrations and v4 then
+                    IC.quickRetryCount = 0
                     confirm('AntiInternalCheatV4', 'internal-cheat-v4', IC.v4Hits, IC.v4WindowMs,
                         'A cursor jump reached the game but the NUI saw no mouse movement')
                 end
             end
             IC.close(now)
+            if inconclusive then IC.retryProbeSoon(now) end
         end
 
         function IC.sample() LPH_ATTRIBUTES(PRESET(FAST))
@@ -16989,6 +17053,7 @@ end)
                 then
                     IC.close(now)
                 elseif probing then
+                    IC.watchHand(now, cx, cy)
                     IC.runProbe(now, age, cx, cy, v4)
                 else
                     IC.judgeClick(now, v1)

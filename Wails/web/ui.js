@@ -3156,6 +3156,7 @@
         break;
       case 'internal_cheat_probe':
         internalCheatArmed = data.armed === true;
+        if (!internalCheatArmed) cancelInternalCheatMove();
         break;
       default:
         break;
@@ -3170,7 +3171,23 @@
   // =========================================================================
   let internalCheatArmed = false;
   let internalCheatLastMoveAt = 0;
+  let internalCheatMoveTimer = null;
   const INTERNAL_CHEAT_MOVE_THROTTLE_MS = 100;
+
+  function cancelInternalCheatMove() {
+    if (internalCheatMoveTimer === null) return;
+    clearTimeout(internalCheatMoveTimer);
+    internalCheatMoveTimer = null;
+  }
+
+  // A throttled move is sent once the window ends, never dropped: the V4 probe's cursor jump must reach Lua even
+  // when the player's own mouse move came less than 100 ms before it.
+  function flushInternalCheatMove() {
+    cancelInternalCheatMove();
+    if (!internalCheatArmed) return;
+    internalCheatLastMoveAt = performance.now();
+    postInternalCheat('internal_cheat_mousemove');
+  }
 
   function postInternalCheat(name) {
     if (!webrtcBrowserCapabilityConfirmed) return;
@@ -3192,10 +3209,12 @@
     'mousemove',
     () => {
       if (!internalCheatArmed) return;
-      const now = performance.now();
-      if (now - internalCheatLastMoveAt < INTERNAL_CHEAT_MOVE_THROTTLE_MS) return;
-      internalCheatLastMoveAt = now;
-      postInternalCheat('internal_cheat_mousemove');
+      const wait = INTERNAL_CHEAT_MOVE_THROTTLE_MS - (performance.now() - internalCheatLastMoveAt);
+      if (wait > 0) {
+        if (internalCheatMoveTimer === null) internalCheatMoveTimer = setTimeout(flushInternalCheatMove, wait);
+        return;
+      }
+      flushInternalCheatMove();
     },
     true,
   );

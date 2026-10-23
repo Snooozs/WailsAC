@@ -3937,6 +3937,17 @@ deployed/getestet.
     Fenster. Der Vorgänger-Zähler lief über die ganze Session und wurde nie zurückgesetzt (Fehlbans).
     **V4:** Cursor-Sprung per `SetCursorLocation`; Engine muss ihn annehmen (Cursor + Spiel-Achsen 239/240),
     dann muss die NUI ihn als `mousemove` sehen; 3 Fehlschläge in 5 min -> Ban, nie beim Zielen/Schießen.
+    **V4-Fehlban „Maus bewegt“ (Stand 2026-10-23, Owner-Freigabe nach Regel Nr. 2; nie auf einem FXServer gelaufen):**
+    Ein Spieler, der beim aufblitzenden Cursor die Maus bewegte, wurde gebannt. Zwei Maßnahmen, keine schaltet V4
+    ab: (1) `ui.js` sendet einen gedrosselten `mousemove` nach dem 100-ms-Fenster nach, statt ihn zu verwerfen (vorher
+    verschluckte eine Handbewegung kurz vor dem Sprung dessen eigenes Event). (2) Hat im Probenfenster eine Hand an der
+    Maus gelegen (Cursor bewegt sich außer durch den eigenen Sprung, Mauslook vor dem Sprung oder nach 120 ms
+    Einschwingzeit, Frame-Lücke über 200 ms), ist die Probe unbeurteilbar: kein Strike, kein Reset, Wiederholung nach
+    3–6 s (höchstens dreimal hintereinander, danach wieder 20–40 s). Eine Probe öffnet nur bei ruhiger Maus, spätestens
+    30 s nach Fälligkeit. Eine Handbewegung, die die NUI sieht, zählt weiter als Antwort. Kameradrehung allein ist kein
+    Handsignal (die Follow-Cam dreht beim Laufen und Fahren selbst). **Offen (Livetest):** liefert die Engine bei
+    sichtbarem Cursor Mauslook, ändert `SetCursorLocation` den Cursor sofort und bleibt er danach stehen, und bleibt V4
+    mit den Guards überhaupt erreichbar. Ein Dauer-Wackeln der Maus macht Proben unbeurteilbar (nur V1/V3 greifen dann).
   * **Kalibrierung ist der Fehlban-Schutz für V3/V4** (beide urteilen über eine *Abwesenheit*): scharf erst,
     nachdem die NUI in dieser Session mindestens einmal (V3) bzw. zweimal (V4) tatsächlich Bewegung geliefert
     hat. Ein Client, dessen NUI das strukturell nie tut, wird nie gebannt — ein Overlay, das von Anfang an
@@ -3944,7 +3955,7 @@ deployed/getestet.
   * **Bekannte Risiken:** ein fremdes NUI, das genau im Fenster den Fokus nimmt, wird beim Zurückgeben
     geschlossen (Chat, Inventar); Steam-/Discord-/NVIDIA-Overlay und Capture-Tools liefern Eingaben
     möglicherweise ebenfalls am Spiel vorbei; V4 unterbricht die Kameradrehung kurz. Test:
-    `scripts/test-internal-cheat.mjs` (echte Lua-VM, 11 Szenariengruppen, Mutationen geprüft).
+    `scripts/test-internal-cheat.mjs` (echte Lua-VM, 11 Szenariengruppen plus V4-Handszenarien und 13 Mutationen).
 - **`fireEvent` kommt als Array an.** `CFireEvent` ist `MSGPACK_DEFINE(fires)`, kein Map: Lua bekommt
   `{ fires }`, jedes Feuer mit `isEntity`/`entityGlobalId`. `AntiBurnPlayer` las bis 2026-09-23
   `data.entityId` auf oberster Ebene und konnte deshalb nie ausloesen; jetzt gelesen werden

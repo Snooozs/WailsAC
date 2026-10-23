@@ -2,6 +2,7 @@
 // in a real Lua VM against a stubbed world and pins the relations the worker depends on.
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import vm from "node:vm";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 import { installDevShim } from "./lph-dev-shim.mjs";
 installDevShim(lauxlib);
@@ -85,7 +86,7 @@ for (const key of ["AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCh
   assert.ok(since.includes(`"${key}"`), `${key} must be in CONFIGURATION_KEYS_SINCE_WIDE_POLICY`);
 }
 
-const vector = `
+const harness = (blockText) => `
 local IDLE_POLL_MS = ${num("pollMs")}
 local now = 1000
 local world, config, reports, strikes, calls, sent = {}, {}, {}, {}, {}, {}
@@ -139,7 +140,7 @@ local function waitForGameplayDetection(name, ms) assert(name == 'internalCheat'
 local function commitGameplayDetection(name, ok, err) assert(name == 'internalCheat') assert(ok, err) end
 
 local function loadBlock()
-${block}
+${blockText}
 end
 
 local function base()
@@ -210,7 +211,9 @@ end
 local function click() callbacks.internal_cheat_mousedown({ browserCapability = 'cap' }, function() end) end
 local function move() callbacks.internal_cheat_mousemove({ browserCapability = 'cap' }, function() end) end
 local function run(ms) local t0 = now while now - t0 < ms do tick() end end
+`;
 
+const scenarios = `
 -- 0. Every callback answers, an unauthorized page changes nothing.
 do
     local answered
@@ -439,11 +442,228 @@ assert(idleCalls <= idleTicks * (1 + IDLE_POLL_MS / 1000) + 1, 'idle samples ask
 return #reports
 `;
 
-const L = lauxlib.luaL_newstate();
-lualib.luaL_openlibs(L);
-const compiled = lauxlib.luaL_loadstring(L, to_luastring(vector));
-assert.equal(compiled, lua.LUA_OK, compiled === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(L, -1)));
-const ran = lua.lua_pcall(L, 0, 1, 0);
-assert.equal(ran, lua.LUA_OK, ran === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(L, -1)));
-lua.lua_close(L);
-console.log("AntiInternalCheatV1 / V3 / V4 worker (real Lua VM): PASS (11 scenario groups)");
+// V4 false ban: a player who moves the mouse while the probe's cursor is up. A hand on the mouse (cursor moves
+// other than the probe's own jump, mouse look, a frame hitch) makes the probe inconclusive: no strike, no
+// verdict, a quick retry. A clean unanswered probe must still count, or the guards would have switched V4 off.
+const handScenarios = `
+math.randomseed(12345)
+local setAt
+local function trackSet()
+    setAt = nil
+    local original = world.SetCursorLocation
+    world.SetCursorLocation = function(x, y) setAt = now return original(x, y) end
+end
+local function calibrated()
+    start(); config.AntiInternalCheatV4 = true; drive = walk
+    for _ = 1, 2 do
+        untilState(true, 60000)
+        while count('cursor') < 1 do tick() end
+        move()
+        untilState(false, 3000)
+        for key in pairs(calls) do calls[key] = nil end
+    end
+    trackSet()
+end
+local function afterSet(ms) return setAt ~= nil and now - setAt >= ms end
+local function probeWindow(hook, limit)
+    setAt = nil
+    untilState(true, limit or 60000)
+    local openedAt, n = now, 0
+    while owned() do
+        n = n + 1
+        tick(hook and hook(n))
+    end
+    lookInput = 0.0
+    return openedAt, now
+end
+
+local handCases = {
+    { 'a cursor that drifts after the jump settled', function()
+        local fired = false
+        return function() if afterSet(160) and not fired then fired = true cx = cx + 7 end end
+    end },
+    { 'a cursor that moves right before the jump', function()
+        local fired = false
+        return function(n) if n == 2 and not fired then fired = true cx = cx + 5 end end
+    end },
+    { 'mouse look right before the jump', function()
+        return function(n) lookInput = n == 2 and 0.3 or 0.0 end
+    end },
+    { 'mouse look after the jump settled', function()
+        local fired = false
+        return function()
+            if afterSet(160) and not fired then fired = true lookInput = 0.3 else lookInput = 0.0 end
+        end
+    end },
+    { 'a frame hitch after the jump', function()
+        local fired = false
+        return function() if setAt ~= nil and not fired then fired = true return 300 end end
+    end },
+}
+for _, case in ipairs(handCases) do
+    calibrated()
+    local lastClosedAt
+    for i = 1, 5 do
+        -- three quick retries after an inconclusive probe, then the normal 20-40 s again
+        local openedAt, closedAt = probeWindow(case[2](), (i >= 2 and i <= 4) and 9000 or 60000)
+        if i == 5 then assert(openedAt - lastClosedAt >= 19000, case[1] .. ': quick retries are limited') end
+        lastClosedAt = closedAt
+        assert(#reports == 0 and strikes['internal-cheat-v4'] == nil, case[1] .. ' must neither strike nor ban')
+    end
+    for _ = 1, 3 do probeWindow(nil) end
+    assert(#reports == 1 and reports[1] == 'AntiInternalCheatV4', case[1] .. ': clean unanswered probes still ban')
+end
+
+-- A probe waits for a quiet mouse, and a restless mouse delays it for 30 s at most.
+calibrated()
+lookInput = 0.3
+run(49000)
+assert(count('focus:true,true') == 0, 'no probe while the hand is on the mouse')
+lookInput = 0.0
+untilState(true, 1500)
+assert(has('focus:true,true'), 'the probe opens as soon as the mouse is quiet')
+calibrated()
+lookInput = 0.3
+untilState(true, 80000)
+assert(has('focus:true,true'), 'a restless mouse delays a probe, it does not cancel it')
+return #reports
+`;
+
+function execute(source) {
+  const L = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(L);
+  const compiled = lauxlib.luaL_loadstring(L, to_luastring(source));
+  if (compiled !== lua.LUA_OK) {
+    const message = to_jsstring(lua.lua_tostring(L, -1));
+    lua.lua_close(L);
+    return { ok: false, message };
+  }
+  const ran = lua.lua_pcall(L, 0, 1, 0);
+  const message = ran === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(L, -1));
+  lua.lua_close(L);
+  return { ok: ran === lua.LUA_OK, message };
+}
+const mainRun = execute(harness(block) + scenarios);
+assert.ok(mainRun.ok, mainRun.message);
+const handRun = execute(harness(block) + handScenarios);
+assert.ok(handRun.ok, handRun.message);
+
+// Every guard must be needed: the hand scenarios fail without it.
+const handMutations = [
+  ["no hand watching at all", (s) => s.replace("IC.watchHand(now, cx, cy)\n                    IC.runProbe", "IC.runProbe")],
+  ["a frame hitch is ignored", (s) => s.replace("if last ~= nil and IC.elapsed(now, last) > IC.handHitchMs then", "if false then")],
+  ["a cursor move before the jump is ignored", (s) => s.replace("(cx ~= hand.cx or cy ~= hand.cy or IC.lookActive())", "IC.lookActive()")],
+  ["mouse look before the jump is ignored", (s) => s.replace("(cx ~= hand.cx or cy ~= hand.cy or IC.lookActive())", "(cx ~= hand.cx or cy ~= hand.cy)")],
+  ["a cursor drift after the jump is ignored", (s) => s.replace("if cx ~= hand.settledX or cy ~= hand.settledY or IC.lookActive() then hand.dirty = true end", "if IC.lookActive() then hand.dirty = true end")],
+  ["mouse look after the jump is ignored", (s) => s.replace("if cx ~= hand.settledX or cy ~= hand.settledY or IC.lookActive() then hand.dirty = true end", "if cx ~= hand.settledX or cy ~= hand.settledY then hand.dirty = true end")],
+  ["a touched probe still counts", (s) => s.replace("elseif handTouched then", "elseif false then")],
+  ["no quick retry after an inconclusive probe", (s) => s.replace("if inconclusive then IC.retryProbeSoon(now) end", "")],
+  ["quick retries never end", (s) => s.replace("if IC.quickRetryCount >= IC.quickRetries then", "if false then")],
+  ["no quiet gate before a probe", (s) => s.replace("\n                and IC.mouseQuiet(now)", "")],
+  ["a restless mouse blocks the probe for good", (s) => s.replace("return IC.elapsed(now, since) >= IC.quietWaitMaxMs", "return false")],
+];
+for (const [label, mutate] of handMutations) {
+  const mutated = mutate(block);
+  assert.notEqual(mutated, block, `mutation did not apply: ${label}`);
+  assert.ok(!execute(harness(mutated) + handScenarios).ok, `mutation survived: ${label}`);
+}
+
+// The page side: a throttled mouse move is sent after the window, never dropped.
+const pageStart = ui.indexOf("  let internalCheatArmed = false;");
+const pageEnd = ui.indexOf("  // Establish a per-page capability");
+assert.ok(pageStart > 0 && pageEnd > pageStart, "internal cheat page block not found");
+assert.match(ui, /internalCheatArmed = data\.armed === true;\s*if \(!internalCheatArmed\) cancelInternalCheatMove\(\);/);
+const pageBlock = ui.slice(pageStart, pageEnd).replace(/\r\n?/g, "\n");
+
+function page(source) {
+  let clock = 1000;
+  let timerId = 0;
+  const posts = [];
+  const timers = new Map();
+  const listeners = {};
+  const context = vm.createContext({
+    webrtcBrowserCapabilityConfirmed: true,
+    webrtcBrowserCapability: "cap",
+    GetParentResourceName: () => "Wails",
+    fetch: (url) => {
+      posts.push({ at: clock, name: String(url).split("/").pop() });
+      return Promise.resolve();
+    },
+    performance: { now: () => clock },
+    setTimeout: (fn, ms) => {
+      timerId += 1;
+      timers.set(timerId, { fn, at: clock + ms });
+      return timerId;
+    },
+    clearTimeout: (id) => timers.delete(id),
+    window: { addEventListener: (type, fn) => { listeners[type] = fn; } },
+  });
+  vm.runInContext(source, context);
+  return {
+    posts,
+    move: () => listeners.mousemove(),
+    arm: (armed) => {
+      vm.runInContext(`internalCheatArmed = ${armed}`, context);
+      if (!armed) vm.runInContext("cancelInternalCheatMove()", context);
+    },
+    advance: (ms) => {
+      const target = clock + ms;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, timer]) => timer.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]);
+        clock = Math.max(clock, due[1].at);
+        due[1].fn();
+      }
+      clock = target;
+    },
+  };
+}
+
+function pageScenarios(source) {
+  // A mouse move of the player 30 ms before the probe's cursor jump: the jump's own move must still arrive.
+  let p = page(source);
+  p.arm(true);
+  p.move();
+  assert.equal(p.posts.length, 1, "the first move is sent at once");
+  p.advance(30);
+  p.move();
+  assert.equal(p.posts.length, 1, "a move inside the throttle window waits");
+  p.advance(100);
+  assert.equal(p.posts.length, 2, "a throttled move is sent after the window");
+  // A burst stays bounded.
+  p = page(source);
+  p.arm(true);
+  for (let i = 0; i < 60; i += 1) {
+    p.move();
+    p.advance(2);
+  }
+  p.advance(300);
+  assert.ok(p.posts.length >= 2 && p.posts.length <= 4, `a burst of moves must stay bounded, sent ${p.posts.length}`);
+  // Disarming drops a pending move, and an unarmed page sends nothing.
+  p = page(source);
+  p.arm(true);
+  p.move();
+  p.advance(10);
+  p.move();
+  p.arm(false);
+  p.advance(500);
+  assert.equal(p.posts.length, 1, "a pending move is dropped when the page is disarmed");
+  p = page(source);
+  p.move();
+  p.advance(500);
+  assert.equal(p.posts.length, 0, "an unarmed page never posts");
+}
+pageScenarios(pageBlock);
+for (const [label, mutate] of [
+  ["a throttled move is dropped", (s) => s.replace("if (internalCheatMoveTimer === null) internalCheatMoveTimer = setTimeout(flushInternalCheatMove, wait);\n        return;", "return;")],
+  ["the throttle is gone", (s) => s.replace("if (wait > 0) {", "if (false) {")],
+]) {
+  const mutated = mutate(pageBlock);
+  assert.notEqual(mutated, pageBlock, `mutation did not apply: ${label}`);
+  assert.throws(() => pageScenarios(mutated), `mutation survived: ${label}`);
+}
+console.log(
+  `AntiInternalCheatV1 / V3 / V4 worker (real Lua VM): PASS (11 scenario groups, V4 mouse-hand scenarios, ` +
+    `${handMutations.length} worker and 2 page mutations caught)`,
+);
