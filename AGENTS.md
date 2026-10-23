@@ -3379,19 +3379,30 @@ deployed/getestet.
   - **`provenance.classify` ist pro Chunk-Name gecacht** (höchstens 512 Namen, darüber wird gerechnet):
     das Ergebnis hängt nur vom Chunk-Namen und von Manifest-Daten ab, die genau einmal beim Laden
     gelesen werden. Wer künftig Klassifizierungs-Eingaben zur Laufzeit ändert, muss den Cache leeren.
-  - **Der Stack-Walk liest seine Cache-Treffer in der Schleife (Stand 2026-10-23, von Claude; verlustfrei, nie unter
-    Luraph oder auf einem FXServer gelaufen).** `provenance.check` ruft für einen Frame, dessen Quelle und (Zeile,
-    Funktionskopf) schon im Cache stehen, weder `classify` noch `frameVerdict` auf, prüft die Klassen über zwei Tabellen
-    (`badClass`, `accountedClass`) statt über Vergleichsketten, hält den direkten Aufrufer in Locals und merkt die
-    Aufrufstellen zweistufig (Pfad, Zeile) statt über einen pro Aufruf gebauten String. `eventNameMemo` merkt zwei
-    Antworten, die nur am Eventnamen hängen: den Präfix-Treffer von `isIgnoredEvent` und die Export-Frage von
-    `isCfxLocalExportEvent` (je höchstens 2048 Namen, nur Namen bis 160 Zeichen); Stack-Prüfung und Wails-Export von
-    `isIgnoredEvent` laufen unverändert bei jedem Aufruf. Gemessen in fengari als VM-Instruktionen pro Aufruf (ein Proxy,
-    kein Luraph-Wert): lokales `TriggerEvent` 680 → 544, Net-Event-Handler 266 → 203, bewachter Native 352 → 308,
-    `TriggerServerEvent` 525 → 462, `CreateThread` 350 → 306, je eigener Stack-Frame 62 → 52. Der Rest eines
-    `TriggerEvent` sind der Walk selbst, dreimal `validEventName` und der Zeit-/Export-Teil von `isIgnoredEvent`.
-    `scripts/test-shared-provenance-walk.mjs` hält beides gegen den eingefrorenen alten Code (zufällige Stacks aus
-    allen Frame-Arten inkl. Tail-Call-Wrapper und Cache-Reset mitten im Walk, 7000 Namens-Operationen, 18 Mutationen).
+  - **Der Stack-Walk und die Eventnamen laufen über Zwischenspeicher (Stand 2026-10-23, zwei Runden, von Claude;
+    verlustfrei, nie unter Luraph oder auf einem FXServer gelaufen).** `provenance.check` ruft für einen Frame, dessen
+    Quelle und (Zeile, Funktionskopf) schon im Cache stehen, weder `classify` noch `frameVerdict` auf, liest die
+    Cache-Zeile direkt in Locals, prüft schlechte Klassen über eine Tabelle, hält den direkten Aufrufer in Locals und
+    merkt die Aufrufstellen zweistufig (Pfad, Zeile). Das frühere `accounted`-Flag ist entfallen: der direkte Aufrufer
+    ist an der Stelle, an der es gelesen wurde, immer schon eine der fünf akzeptierten Klassen (oder `runtime` bei
+    `allowRuntimeCaller`), das Flag konnte nie ein anderes Ergebnis liefern. `eventNameMemo.records` hält pro
+    Eventname genau eine Antwort (`false` ungültig, `true` gültig ohne Besonderheit, sonst ein Record mit `exact`,
+    `prefix`, `ox`, `xlib`, `export`, `rpc`); `validEventName`, `isCfxLocalExportEvent`, `installedRpcName` und der
+    statische Teil von `isIgnoredEvent` lesen nur noch diesen Record (höchstens 2048 Namen, nur Namen bis 160
+    Zeichen). Die Framework-Callback-Stack-Prüfung läuft wie vorher nur, wenn der Name zu einem **aktivierten**
+    Protokoll passt; die beiden Protokoll-Flags werden bei jedem Aufruf live gelesen, nie gecacht. Stack-Prüfung und
+    Wails-Export von `isIgnoredEvent` laufen unverändert bei jedem Aufruf. `managedCallerInfo` merkt sich, welche
+    rohen Chunk-Namen Dateien der eigenen Resource sind (`ownSourceFiles`, höchstens 512), die Zeilenprüfung läuft
+    weiter bei jedem Aufruf. `observationDetailKey` verlässt Nicht-Tabellen nach einem Typtest, `playerPedTarget` ist
+    auf dem Client direkt `clientPed`, `generateRoutingSignature` baut kein Closure pro Aufruf, und der Executor-Scan
+    liest mit `rawget` direkt (auf einer Tabelle wirft es nie). Gemessen in fengari als VM-Instruktionen pro Aufruf
+    (ein Proxy, kein Luraph-Wert), `f879692` → jetzt: lokales `TriggerEvent` 680 → 409, Net-Event-Handler 266 → 117,
+    bewachter Native 352 → 265, `TriggerServerEvent` 525 → 284 (mit aktiver Tokenisierung 592 → 347), `CreateThread`
+    350 → 263, je eigener Stack-Frame 62 → 43. `scripts/test-shared-provenance-walk.mjs` hält jede dieser Stellen gegen
+    den eingefrorenen alten Code (zufällige Stacks aus allen Frame-Arten inkl. Tail-Call-Wrapper und Cache-Reset
+    mitten im Walk, 9000 Namens-Operationen samt 6000-Namen-Flut, 2500 Aufrufer-Stacks, Detail-Werte samt
+    Zugriffsreihenfolge, 15 Uhrenverhalten, Executor-Umgebungen mit Metatables; 48 Mutationen), das Splice-Paar in
+    `test-shared-installer.mjs` zusätzlich Ergebnis und Stack-/Export-Spur von `isIgnoredEvent` über 14720 Fälle.
     **Nicht gebaut, weil es Erkennung ändert (Owner-Entscheidung nach Regel Nr. 2):** (a) die Injection-Guard-Prüfung
     pro Native wie bei den neun dynamischen Natives auf höchstens alle 250 ms drosseln (heute läuft für jeden Aufruf
     einer bewachten Native ein voller Walk, auch bei Natives, die Skripte jeden Frame rufen, etwa `SetEntityHealth`;

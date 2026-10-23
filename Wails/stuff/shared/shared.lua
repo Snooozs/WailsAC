@@ -327,11 +327,13 @@ local wailsRuntimeBootstrapPending = function() LPH_ATTRIBUTES(PRESET(FAST))
     return not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce
 end
 
+-- one answer per event name: false = not a valid name, true = valid and nothing special, else a record of
+-- flags. names are picked by injected code too, so the table is bounded and long names are never stored
+local eventNameMemo = { records = {}, count = 0 }
 local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
-    return type(eventName) == 'string'
-        and #eventName >= 1
-        and #eventName <= 160
-        and eventName:find('[%z\r\n]') == nil
+    local record = eventNameMemo.records[eventName]
+    if record == nil then record = eventNameMemo.describe(eventName) end
+    return record ~= false
 end
 
 local ignoredEventExact = {
@@ -393,23 +395,35 @@ local ignoredEventPrefixes = {
     'pmc__callback_retval:',
     '_WS:webrtc:',
 }
--- answers that depend on the event name alone; both tables are bounded because injected code picks names
-local eventNameMemo = { prefixes = {}, prefixCount = 0, exports = {}, exportCount = 0 }
-function eventNameMemo.ignoredByPrefix(eventName) LPH_ATTRIBUTES(PRESET(FAST))
-    local matched = eventNameMemo.prefixes[eventName]
-    if matched ~= nil then return matched end
-    matched = false
-    for index = 1, #ignoredEventPrefixes do
-        local prefix = ignoredEventPrefixes[index]
-        if originalStringSub(eventName, 1, #prefix) == prefix then
-            matched = true
-            break
+function eventNameMemo.describe(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+    if originalType(eventName) ~= 'string' or #eventName > 160 then return false end
+    local record = false
+    if #eventName >= 1 and originalStringFind(eventName, '[%z\r\n]') == nil then
+        record = true
+        local exact = ignoredEventExact[eventName] == true
+        local prefix = false
+        for index = 1, #ignoredEventPrefixes do
+            local candidate = ignoredEventPrefixes[index]
+            if originalStringSub(eventName, 1, #candidate) == candidate then
+                prefix = true
+                break
+            end
+        end
+        local normalized = originalStringLower(eventName)
+        local oxCallback = normalized == 'ox_lib:validatecallback'
+        local ox = oxCallback or originalStringSub(normalized, 1, 8) == '__ox_cb_'
+        local xlib = normalized == 'xlib:validatecallback' or originalStringSub(normalized, 1, 10) == '__xlib_cb_'
+        local export = originalStringSub(eventName, 1, 13) == '__cfx_export_'
+        local rpc = oxCallback or normalized == 'esx:triggerservercallback'
+            or normalized == 'qbcore:server:triggercallback'
+        if exact or prefix or ox or xlib or export or rpc then
+            record = { exact = exact, prefix = prefix, ox = ox, xlib = xlib, export = export, rpc = rpc }
         end
     end
-    if eventNameMemo.prefixCount >= 2048 then eventNameMemo.prefixes, eventNameMemo.prefixCount = {}, 0 end
-    eventNameMemo.prefixes[eventName] = matched
-    eventNameMemo.prefixCount = eventNameMemo.prefixCount + 1
-    return matched
+    if eventNameMemo.count >= 2048 then eventNameMemo.records, eventNameMemo.count = {}, 0 end
+    eventNameMemo.records[eventName] = record
+    eventNameMemo.count = eventNameMemo.count + 1
+    return record
 end
 
 local trustedOxCallbackProtocol = originalStringLower(currentResourceName or '') == 'ox_lib'
@@ -495,16 +509,10 @@ local function isTrustedFrameworkCallbackEvent(eventName)
 end
 
 local isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
-    local known = eventNameMemo.exports[eventName]
-    if known ~= nil then return known end
-    local isExport = validEventName(eventName)
-        and originalStringSub(eventName, 1, 13) == '__cfx_export_'
-    if originalType(eventName) == 'string' and #eventName <= 160 then
-        if eventNameMemo.exportCount >= 2048 then eventNameMemo.exports, eventNameMemo.exportCount = {}, 0 end
-        eventNameMemo.exports[eventName] = isExport
-        eventNameMemo.exportCount = eventNameMemo.exportCount + 1
-    end
-    return isExport
+    local record = eventNameMemo.records[eventName]
+    if record == nil then record = eventNameMemo.describe(eventName) end
+    if record == true or record == false then return false end
+    return record.export
 end
 
 local eventSubstitution, eventInverseSubstitution = nil, nil
@@ -659,14 +667,18 @@ if originalType(AddStateBagChangeHandler) == 'function' then
 end
 
 local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
-    if not validEventName(eventName) then return false end
-    if ignoredEventExact[eventName] == true
-        or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
-            and isTrustedFrameworkCallbackEvent(eventName))
-    then
-        return true
+    local record = eventNameMemo.records[eventName]
+    if record == nil then record = eventNameMemo.describe(eventName) end
+    if record == false then return false end
+    if record ~= true then
+        if record.exact then return true end
+        if ((record.ox and trustedOxCallbackProtocol) or (record.xlib and trustedXlibCallbackProtocol))
+            and isTrustedFrameworkCallbackEvent(eventName)
+        then
+            return true
+        end
+        if record.prefix then return true end
     end
-    if eventNameMemo.ignoredByPrefix(eventName) then return true end
     if not wailsRuntimeExportsReady then return false end
     local cache, now = ignoredEventCache, nil
     if originalType(originalGetGameTimer) == 'function' then now = originalGetGameTimer() end
@@ -689,12 +701,9 @@ local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
 end
 
 local function installedRpcName(eventName, name)
-    if not validEventName(eventName) then return nil end
-    local normalized = originalStringLower(eventName)
-    local isRpcTransport = normalized == 'esx:triggerservercallback'
-        or normalized == 'qbcore:server:triggercallback'
-        or normalized == 'ox_lib:validatecallback'
-    if not isRpcTransport then return nil end
+    local record = eventNameMemo.records[eventName]
+    if record == nil then record = eventNameMemo.describe(eventName) end
+    if record == true or record == false or not record.rpc then return nil end
     if originalType(name) ~= 'string' or #name < 1 or #name > 160
         or originalStringFind(name, '[%z\r\n]') ~= nil
     then
@@ -1164,12 +1173,24 @@ else
     local isEscrowResource
     local externalCallsiteVerified
 
+    -- raw chunk name -> relative file of this resource, only for names that already passed every check below
+    local ownSourceFiles = { files = {}, count = 0 }
+
     local function managedCallerInfo(nativeName)
         if originalType(originalDebugGetInfo) ~= 'function' then return false end
         local expectedPrefix = '@' .. currentResourceName .. '/'
         for level = 3, 100 do
             local info = originalDebugGetInfo(level, 'Sl')
             if not info then break end
+            local knownFile = ownSourceFiles.files[info.source]
+            if knownFile ~= nil then
+                local knownLine = tonumber(info.currentline)
+                if knownLine and knownLine == originalMathFloor(knownLine)
+                    and knownLine >= 1 and knownLine <= 10000000
+                then
+                    return { file = knownFile, line = knownLine }
+                end
+            end
             local sourceName = info.source
             if originalType(sourceName) == 'string'
                 and originalStringSub(sourceName, 1, 2) == '@@'
@@ -1194,6 +1215,11 @@ else
                     and not originalStringFind(relativeSource, '../', 1, true)
                     and line and line == originalMathFloor(line) and line >= 1 and line <= 10000000
                 then
+                    if originalType(info.source) == 'string' then
+                        if ownSourceFiles.count >= 512 then ownSourceFiles.files, ownSourceFiles.count = {}, 0 end
+                        ownSourceFiles.files[info.source] = relativeSource
+                        ownSourceFiles.count = ownSourceFiles.count + 1
+                    end
                     return { file = relativeSource, line = line }
                 end
             end
@@ -1498,8 +1524,9 @@ else
         local getInfo = provenance.getInfo
         if originalType(getInfo) ~= 'function' then return nil end
         local classified, toNumber = provenance.classified, provenance.toNumber
-        local badClass, accountedClass = provenance.badClass, provenance.accountedClass
-        local accounted, haveDirect, wrapperTail = false, false, false
+        local badClass = provenance.badClass
+        local frames = provenance.frames
+        local haveDirect, wrapperTail = false, false
         local directClass, directResource, directPath, directLine
         for level = 2, 100 do
             local info = getInfo(level, 'Slt')
@@ -1507,32 +1534,32 @@ else
             local what = info.what
             if what == 'Lua' or what == 'main' then
                 local source = info.source
-                local class, resourceName, path
                 local cached = classified[source]
-                if cached then
-                    class, resourceName, path = cached[1], cached[2], cached[3]
-                else
-                    class, resourceName, path = provenance.classify(source)
-                end
+                if not cached then cached = { provenance.classify(source) } end
+                local class, resourceName, path = cached[1], cached[2], cached[3]
                 if badClass[class] then
                     return class == 'foreign' and 'injected' or class
                 end
                 local currentLine
                 if resourceName then
                     currentLine = toNumber(info.currentline) or -1
-                    local byLine = provenance.frames[source]
+                    local byLine = frames[source]
                     local verdict = byLine and byLine[currentLine * 16777216 + (toNumber(info.linedefined) or -1)]
-                    if verdict == nil then verdict = provenance.frameVerdict(info, resourceName, path) end
+                    if verdict == nil then
+                        verdict = provenance.frameVerdict(info, resourceName, path)
+                        frames = provenance.frames
+                    end
                     if verdict ~= true then return verdict end
                 end
-                if class == 'shared' then
-                    if not haveDirect then wrapperTail = info.istailcall == true end
-                elseif not haveDirect then
-                    haveDirect = true
-                    directClass, directResource, directPath = class, resourceName, path
-                    directLine = currentLine or toNumber(info.currentline) or -1
+                if not haveDirect then
+                    if class == 'shared' then
+                        wrapperTail = info.istailcall == true
+                    else
+                        haveDirect = true
+                        directClass, directResource, directPath = class, resourceName, path
+                        directLine = currentLine or toNumber(info.currentline) or -1
+                    end
                 end
-                if accountedClass[class] then accounted = true end
             end
         end
         if not haveDirect then return 'injected' end
@@ -1542,7 +1569,6 @@ else
         then
             return 'injected'
         end
-        if not accounted and not (allowRuntimeCaller and directClass == 'runtime') then return 'injected' end
         if not wrapperTail and (directClass == 'own' or directClass == 'external') then
             local byNative = provenance.callsites[nativeName]
             if not byNative then
@@ -1564,7 +1590,6 @@ else
         return nil
     end
     provenance.badClass = { foreign = true, ['forged-file'] = true }
-    provenance.accountedClass = { own = true, external = true, loader = true, wails = true, opaque = true }
     clientCallerProvenance = provenance.check
 
     function provenance.judgeFunction(fn)
@@ -1906,9 +1931,8 @@ else
     local lastRoutingStamp = 0
 
     generateRoutingSignature = function()
-        local stamp = 0
-        originalPcall(function() stamp = GetNetworkTime() end)
-        if originalType(stamp) ~= 'number' or stamp <= lastRoutingStamp then
+        local stampOk, stamp = originalPcall(GetNetworkTime)
+        if not stampOk or originalType(stamp) ~= 'number' or stamp <= lastRoutingStamp then
             stamp = lastRoutingStamp + 1
         end
         lastRoutingStamp = stamp
@@ -2131,20 +2155,21 @@ local persistentObservationNatives = {
 }
 
 local observationDetailKey = function(nativeName, detail) LPH_ATTRIBUTES(PRESET(FAST))
-    if originalType(detail) == 'table' and detail.x ~= nil and detail.y ~= nil then
+    if originalType(detail) ~= 'table' then return originalTostring(detail) end
+    if detail.x ~= nil and detail.y ~= nil then
         return originalTostring(originalMathFloor((tonumber(detail.x) or 0) / 10)) .. ':'
             .. originalTostring(originalMathFloor((tonumber(detail.y) or 0) / 10))
     end
-    if originalType(detail) == 'table' and detail.entityNetId ~= nil then
+    if detail.entityNetId ~= nil then
         return originalTostring(detail.entityNetId) .. ':' .. originalTostring(detail.value)
     end
-    if nativeName == 'SetEntityProofs' and originalType(detail) == 'table' then
+    if nativeName == 'SetEntityProofs' then
         return originalTostring(detail.bulletProof) .. ':' .. originalTostring(detail.fireProof)
             .. ':' .. originalTostring(detail.explosionProof) .. ':' .. originalTostring(detail.collisionProof)
             .. ':' .. originalTostring(detail.meleeProof) .. ':' .. originalTostring(detail.steamProof)
             .. ':' .. originalTostring(detail.p7) .. ':' .. originalTostring(detail.drownProof)
     end
-    if nativeName == 'SetVehicleHandlingFloat' and originalType(detail) == 'table' then
+    if nativeName == 'SetVehicleHandlingFloat' then
         return originalTostring(detail.field) .. ':' .. originalTostring(detail.value)
     end
     return originalTostring(detail)
@@ -2263,10 +2288,7 @@ local serverPlayerForPed = function(ped) LPH_ATTRIBUTES(PRESET(FAST))
     return NetworkGetEntityOwner(ped)
 end
 
-local playerPedTarget = function(ped) LPH_ATTRIBUTES(PRESET(FAST))
-    if isServer then return serverPlayerForPed(ped) end
-    return clientPed(ped)
-end
+local playerPedTarget = isServer and serverPlayerForPed or clientPed
 
 local playerTarget = function(player) LPH_ATTRIBUTES(PRESET(FAST))
     if isServer then
@@ -2742,10 +2764,11 @@ if not isServer then
     -- PRESET(FAST), never VM(NONE)
     function executorGuard.scan(environment, where) LPH_ATTRIBUTES(PRESET(FAST))
         if originalType(environment) ~= 'table' then return end
-        for index = 1, #executorGuard.apiNames do
-            local apiName = executorGuard.apiNames[index]
-            local readOk, value = originalPcall(originalRawget, environment, apiName)
-            if readOk and value ~= nil then
+        local apiNames = executorGuard.apiNames
+        for index = 1, #apiNames do
+            local apiName = apiNames[index]
+            local value = originalRawget(environment, apiName)
+            if value ~= nil then
                 if apiName ~= 'ambani'
                     or originalType(value) == 'table' and originalType(originalRawget(value, 'InjectResource')) == 'function'
                 then
