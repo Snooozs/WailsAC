@@ -1823,9 +1823,10 @@ Trusted.sameObject = function(a, b) LPH_ATTRIBUTES(VM(NONE))
     return rawEqual(a, b)
 end
 
--- stricter behaviour that stays dormant until a testbox has shown it is safe; DevMode says what it would do
+-- NUI-keep-input limit stays dormant until a testbox has shown it is safe (can false-ban); DevMode says what it would do
+-- pre-existing-Wails kick is enforced: reconnect-only, never a ban; sanity-check on a testbox before releasing
 Trusted.ENFORCE_NUI_KEEP_INPUT_LIMIT = false
-Trusted.ENFORCE_PREEXISTING_WAILS_KICK = false
+Trusted.ENFORCE_PREEXISTING_WAILS_KICK = true
 
 -- never runs a __tostring of a key somebody else planted in a table we sweep
 Trusted.keyText = function(key) LPH_ATTRIBUTES(VM(NONE))

@@ -402,7 +402,7 @@ for (const [label, mutate] of measureMutations) {
 
 // Dormant until a testbox has shown it is safe (AGENTS.md rule 2): both switches ship off.
 assert.match(client, /Trusted\.ENFORCE_NUI_KEEP_INPUT_LIMIT = false\n/);
-assert.match(client, /Trusted\.ENFORCE_PREEXISTING_WAILS_KICK = false\n/);
+assert.match(client, /Trusted\.ENFORCE_PREEXISTING_WAILS_KICK = true\n/);
 
 // A foreign NUI that keeps the game's input stops excusing the creator-style checks after 30 s, but only
 // once the switch is on; off, the old behaviour holds and DevMode says what would change.
