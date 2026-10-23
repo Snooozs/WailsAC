@@ -13799,6 +13799,63 @@ end)
         return results[2] == true
     end)
 
+    -- Observation only until these are flipped (owner rule 2026-10-23: new checks start off, never ran on a
+    -- FXServer). Flip one after the livetest in TODO.md shows no report for honest play. Not a panel key.
+    Trusted.ENFORCE_DYNAMIC_GUARDS = false
+    Trusted.ENFORCE_JS_GUARDS = false
+    Trusted.DynamicGuardNames = {
+        load = true, loadstring = true, LoadResourceFile = true, WailsExports = true,
+        FreezeEntityPosition = true, SetEntityCollision = true, SetPlayerControl = true,
+        SetVehicleDoorsLocked = true, SetVehicleDoorsLockedForAllPlayers = true,
+        SetNetworkIdCanMigrate = true, NetworkSetEntityInvisibleToNetwork = true,
+        SetPlayerWeaponDamageModifier = true, SetPlayerMeleeWeaponDamageModifier = true,
+    }
+    Trusted.JsGuardKinds = { ['executor-api'] = 'AntiExecutorApi', setTick = 'AntiThreadInjection', setInterval = 'AntiThreadInjection' }
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledDynamicGuard', function(name, finding)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or Trusted.type(name) ~= 'string' or Trusted.DynamicGuardNames[name] ~= true
+            or finding ~= nil and Trusted.InstalledInjectionFindings[finding] == nil
+        then
+            return false
+        end
+        local reason = Trusted.string.format(
+            Trusted.InstalledInjectionFindings[finding or 'injected'],
+            name,
+            invokingResource
+        )
+        if Trusted.ENFORCE_DYNAMIC_GUARDS ~= true then
+            Trusted.devLog('dynamic guard (observed only): ' .. reason)
+            return false
+        end
+        if not Trusted.admitInstalledInjectionReport(invokingResource) then return false end
+        return Trusted.reportFromInstalledExport('ReportInstalledDynamicGuard', 'AntiCodeInjection', reason)
+    end)
+    Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledJsGuard', function(kind, name)
+        local invokingResource = protectedDynamicFunctions.GetInvokingResource()
+        local detection = Trusted.type(kind) == 'string' and Trusted.JsGuardKinds[kind] or nil
+        if Trusted.type(invokingResource) ~= 'string' or invokingResource == '' or invokingResource == 'Wails'
+            or detection == nil
+            or kind == 'executor-api' and (Trusted.type(name) ~= 'string' or Trusted.ExecutorApiNames[name] ~= true)
+        then
+            return false
+        end
+        local reason
+        if kind == 'executor-api' then
+            reason = Trusted.string.format(
+                'Executor API %s found in the JavaScript runtime of resource %s', name, invokingResource
+            )
+        else
+            reason = Trusted.string.format('Injected JavaScript started %s inside resource %s', kind, invokingResource)
+        end
+        if Trusted.ENFORCE_JS_GUARDS ~= true then
+            Trusted.devLog('js guard (observed only): ' .. reason)
+            return false
+        end
+        if not Trusted.admitInstalledInjectionReport(invokingResource) then return false end
+        return Trusted.reportFromInstalledExport('ReportInstalledJsGuard', detection, reason)
+    end)
+
     Trusted.TxAdminClientEvents = {
         'txcl:setPlayerMode', 'txcl:heal', 'txcl:tpToCoords', 'txcl:tpToWaypoint',
         'txcl:vehicle:fix', 'txcl:vehicle:boost', 'txcl:spectate:start', 'txcl:seatInVehicle',

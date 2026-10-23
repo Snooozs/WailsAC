@@ -682,6 +682,7 @@ end
 
 local clientCallerProvenance = nil
 local clientFunctionProvenance = nil
+local clientChunkClassifier = nil
 local reportInjectedServerEvent = nil
 local installedGuardSwitches = { codeInjection = true, threadInjection = true, executorApi = true }
 
@@ -1545,6 +1546,11 @@ else
         return nil
     end
     clientFunctionProvenance = provenance.judgeFunction
+    clientChunkClassifier = function(source)
+        local cached = provenance.classified[source]
+        if cached then return cached[1], cached[2], cached[3] end
+        return provenance.classifyUncached(source)
+    end
 
     local authoritativeServerCallback = function() LPH_ATTRIBUTES(PRESET(FAST))
         if type(originalRawget) ~= 'function' or originalRawget(_G, 'source') ~= 65535
@@ -2765,6 +2771,145 @@ if not isServer then
             Citizen.SetTimeout = executorGuard.citizenSetTimeout
             originalCitizenWrappedApi.SetTimeout = executorGuard.citizenSetTimeout
         end
+    end
+
+    -- Reports below go to ReportInstalledDynamicGuard, which only logs to the dev console until client.lua
+    -- enforces them (Trusted.ENFORCE_DYNAMIC_GUARDS). Installed before slotWatch so its baseline is these wrappers.
+    if not guardOnly then
+        local dynamicGuard = { sampledAt = {}, reportedAt = {}, tracked = 0 }
+        function dynamicGuard.due(key, minimumMs) LPH_ATTRIBUTES(PRESET(FAST))
+            local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+            local last = dynamicGuard.sampledAt[key]
+            if last and now >= last and now - last < minimumMs then return false end
+            dynamicGuard.sampledAt[key] = now
+            return true
+        end
+        local function emitDynamicGuard(name, finding)
+            local throttleKey = name .. ':' .. finding
+            local now = originalType(originalGetGameTimer) == 'function' and originalGetGameTimer() or 0
+            local last = dynamicGuard.reportedAt[throttleKey]
+            if last and now >= last and now - last < 5000 then return end
+            if last == nil then
+                dynamicGuard.tracked = dynamicGuard.tracked + 1
+                if dynamicGuard.tracked > 64 then dynamicGuard.reportedAt, dynamicGuard.tracked = {}, 1 end
+            end
+            dynamicGuard.reportedAt[throttleKey] = now
+            originalPcall(function()
+                originalExports.Wails:ReportInstalledDynamicGuard(name, finding)
+            end)
+        end
+        local function reportDynamicGuard(name, searchName, skipCallsite, allowRuntime)
+            if not wailsRuntimeExportsReady or not installedGuardSwitches.codeInjection
+                or originalType(clientCallerProvenance) ~= 'function'
+            then
+                return
+            end
+            local ok, finding = originalPcall(clientCallerProvenance, searchName, allowRuntime == true)
+            if not ok or finding == nil then return end
+            if skipCallsite == true and finding == 'forged-callsite' then return end
+            emitDynamicGuard(name, finding)
+        end
+        local function reportForgedChunkName(name, chunkName)
+            if originalType(clientChunkClassifier) ~= 'function' or originalType(chunkName) ~= 'string'
+                or #chunkName < 2 or #chunkName > 512 or originalStringSub(chunkName, 1, 1) ~= '@'
+            then
+                return
+            end
+            local ok, class = originalPcall(clientChunkClassifier, chunkName)
+            if ok and class == 'forged-file' then emitDynamicGuard(name, 'forged-file') end
+        end
+        function dynamicGuard.checkLoad(_, chunkName) LPH_ATTRIBUTES(PRESET(FAST))
+            reportDynamicGuard('load', 'load', true, true)
+            reportForgedChunkName('load', chunkName)
+        end
+
+        for _, loadName in ipairs({ 'load', 'loadstring' }) do
+            local originalLoadFunction = originalRawget(_G, loadName)
+            if originalType(originalLoadFunction) == 'function' then
+                _G[loadName] = function(...) LPH_ATTRIBUTES(PRESET(FAST))
+                    if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
+                        originalPcall(dynamicGuard.checkLoad, ...)
+                    end
+                    return originalLoadFunction(...)
+                end
+            end
+        end
+
+        function dynamicGuard.checkResourceFile() LPH_ATTRIBUTES(PRESET(FAST))
+            if dynamicGuard.due('LoadResourceFile', 250) then
+                reportDynamicGuard('LoadResourceFile', 'LoadResourceFile', true, true)
+            end
+        end
+        function dynamicGuard.checkNative(nativeName) LPH_ATTRIBUTES(PRESET(FAST))
+            if dynamicGuard.due(nativeName, 250) then
+                reportDynamicGuard(nativeName, nativeName, false, false)
+            end
+        end
+
+        local originalLoadResourceFile = LoadResourceFile
+        if originalType(originalLoadResourceFile) == 'function' then
+            _G.LoadResourceFile = function(...) LPH_ATTRIBUTES(PRESET(FAST))
+                if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
+                    originalPcall(dynamicGuard.checkResourceFile)
+                end
+                return originalLoadResourceFile(...)
+            end
+        end
+
+        -- scripts call these in loops, so a native is judged at most four times a second
+        for _, nativeName in ipairs({
+            'FreezeEntityPosition', 'SetEntityCollision', 'SetPlayerControl', 'SetVehicleDoorsLocked',
+            'SetVehicleDoorsLockedForAllPlayers', 'SetNetworkIdCanMigrate',
+            'NetworkSetEntityInvisibleToNetwork', 'SetPlayerWeaponDamageModifier',
+            'SetPlayerMeleeWeaponDamageModifier',
+        }) do
+            local originalNative = _G[nativeName]
+            if originalType(originalNative) == 'function' then
+                _G[nativeName] = function(...) LPH_ATTRIBUTES(PRESET(FAST))
+                    if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
+                        originalPcall(dynamicGuard.checkNative, nativeName)
+                    end
+                    return originalNative(...)
+                end
+            end
+        end
+
+        -- Wails' client exports are for this file alone. exports.Wails becomes a raw key (other exports keep the
+        -- untouched Cfx lookup, no cost) and this file moves to a twin of the exports table without the key.
+        originalPcall(function()
+            if originalType(originalDebugGetInfo) ~= 'function' or originalType(getmetatable) ~= 'function'
+                or originalType(setmetatable) ~= 'function' or originalType(rawset) ~= 'function'
+            then
+                return
+            end
+            local selfInfo = originalDebugGetInfo(1, 'S')
+            local selfSource = originalType(selfInfo) == 'table' and selfInfo.source or nil
+            local exportsMeta = getmetatable(originalExports)
+            if originalType(selfSource) ~= 'string' or originalType(exportsMeta) ~= 'table'
+                or originalType(originalRawget(exportsMeta, '__index')) ~= 'function'
+                or originalType(originalRawget(exportsMeta, '__call')) ~= 'function'
+                or originalRawget(originalExports, 'Wails') ~= nil
+            then
+                return
+            end
+            local realWails = exportsMeta.__index(originalExports, 'Wails')
+            if originalType(realWails) ~= 'table' then return end
+            local internalExports = setmetatable({}, exportsMeta)
+            local guardProxy = setmetatable({}, {
+                __index = function(_, exportName) LPH_ATTRIBUTES(PRESET(FAST))
+                    if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
+                        local caller = originalDebugGetInfo(2, 'S')
+                        if originalType(caller) == 'table' and caller.source ~= selfSource then
+                            originalPcall(reportDynamicGuard, 'WailsExports', 'Wails', false, false)
+                        end
+                    end
+                    return realWails[exportName]
+                end,
+                __newindex = function() originalError('cannot set values on an export resource') end,
+            })
+            rawset(originalExports, 'Wails', guardProxy)
+            originalExports = internalExports
+        end)
     end
 
     local slotWatch = { reported = {}, groups = {}, groupByLibrary = {} }

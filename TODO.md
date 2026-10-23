@@ -587,6 +587,20 @@
       und Clientloader an, 30 min spielen -> kein Report; Menü-Payload in `any` -> Report.
       `MachoInjectThread` getrennt testen. (3) Resmon mit und ohne die erweiterte Guard-Liste
       (`SetEntityVisible`/`NetworkRequestControlOfEntity` laufen in manchen Scripts jeden Frame).
+- [ ] **Anti-Execution-Ergänzungen vom 2026-10-23 auf einer Testbox beobachten, danach erst scharf stellen.**
+      Alles steht auf `Trusted.ENFORCE_DYNAMIC_GUARDS = false` / `Trusted.ENFORCE_JS_GUARDS = false` (client.lua) und
+      schreibt nur Dev-Log-Zeilen `dynamic guard (observed only): …` bzw. `js guard (observed only): …`. (1) **Zuerst
+      `npm run test:security` und `npm run bench:client`/`bench:server` laufen lassen, nichts davon wurde ausgeführt.**
+      (2) Luraph-Build, DevMode an, ESX und QBCore mit ox_lib und Auto Clientloader, 24 h: jede Zeile sichern; eine Zeile
+      bei ehrlichem Spiel ist ein Fehlbann-Fund. Besonders `WailsExports` (meldet der Guard den Clientloader-Stub oder
+      `shared.lua` selbst?), `load` (ox_lib `require`, Clientloader-Chunks), `LoadResourceFile`, die neun Natives in
+      Garagen, Shops, Charakter-Creator und txAdmin-Noclip (`monitor` ist ausgenommen). (3) Meldet der `exports.Wails`-Guard
+      unter Luraph gar nichts, trifft `debug.getinfo(2)` den Aufrufer nicht. Dann Stufe prüfen, nicht lockern. (4) Macho in
+      eine JS-Resource injizieren (`MachoInjectJavaScript`): erscheint `js guard (observed only)`? Stimmt das
+      Stack-Format (`@resource/datei.js:zeile:spalte`) und bleibt ein Webpack-Build ohne Meldung? (5) resmon mit und
+      ohne die Wrapper auf einem Server mit 200+ Resources. (6) Erst danach die Konstanten einzeln umlegen und
+      `AGENTS.md` nachziehen. **Offen und bewusst nicht gebaut:** Aufrufe der Deny-Stubs in Wails' eigener Runtime
+      (`blockerHasUpvalues`, siehe AGENTS.md), `setTimeout` in JS, Exports anderer Resources.
 - [ ] **Anti-Execution-Schicht als Ganzes auf einer Testbox laufen lassen (Stand 2026-10-21), vor dem
       Einschalten bei Kunden.** Fasst die Einzelpunkte oben zusammen (Herkunftsprüfung/monitor-Guard,
       On-Inject-Erkennung, Macho-Runden 1–6, Slot-Wächter) und ergänzt, was nur der ausgelieferte

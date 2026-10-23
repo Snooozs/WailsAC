@@ -3079,6 +3079,51 @@ deployed/getestet.
   - **Gemeinsame Grenze:** Ein Tail-Call `return Native(...)` ohne weiteren Resource-Frame sieht aus wie
   injiziert. Kein legitimer `return CreateThread(...)` in 58 Thread-Starts der ESX-/QBCore-Quellen.
   Gefälschte Chunk-Namen prüft seit 2026-09-27 die Herkunftsprüfung gegen die Datei.
+- **Anti-Execution-Ergänzungen (Stand 2026-10-23, von Claude; Owner-Auftrag nach Regel Nr. 2 mit Doppelbestätigung; nur
+  Beobachtung, nichts bannt; nie auf einem FXServer oder Luraph-Build gelaufen, in dieser Session auch kein Test, weil
+  der Owner die Node-Installation abgelehnt hat).** Aus der Analyse vom selben Tag, vier der fünf Lücken:
+  * **Schalter.** `Trusted.ENFORCE_DYNAMIC_GUARDS` und `Trusted.ENFORCE_JS_GUARDS` (client.lua, hinter dem Export
+    `ReportInstalledForeignTrigger`) stehen auf `false`. Die neuen Exports `ReportInstalledDynamicGuard` und
+    `ReportInstalledJsGuard` prüfen Namen gegen feste Mengen und schreiben dann nur `dynamic guard (observed only): …`
+    ins Dev-Log (ohne das Report-Budget zu verbrauchen). Umlegen = Konstante auf `true`; die Meldung läuft dann mit
+    Marker-6-Prüfung und Budget 8/10 s als `AntiCodeInjection` bzw. `AntiExecutorApi`/`AntiThreadInjection` durch den
+    normalen Pfad. Die Prüfungen in `shared.lua` laufen in `pcall`, ein Fehler dort kann `load` nie brechen. Kein
+    Panel-Schlüssel, kein Vier-Stellen-Vertrag; die bestehenden Exports und ihre Test-Pins sind unverändert.
+  * **`load`/`loadstring` und `LoadResourceFile`** (shared.lua, Block direkt vor dem Slot-Wächter, damit dessen Baseline
+    diese Wrapper sind): Aufrufer mit Herkunftsfund (Runtime-Aufrufer erlaubt, `forged-callsite` ignoriert) und ein
+    Chunk-Name, der eine nicht deklarierte Datei der eigenen Resource beansprucht (`forged-file`, über
+    `clientChunkClassifier` = `provenance.classify`). `LoadResourceFile` wird höchstens viermal pro Sekunde beurteilt.
+    Offenes Fehlalarmrisiko: Skripte, die eigene Dateien mit `LoadResourceFile` plus selbst gebautem Chunk-Namen laden.
+  * **Neun weitere Natives** (`FreezeEntityPosition`, `SetEntityCollision`, `SetPlayerControl`, `SetVehicleDoorsLocked`,
+    `SetVehicleDoorsLockedForAllPlayers`, `SetNetworkIdCanMigrate`, `NetworkSetEntityInvisibleToNetwork`,
+    `SetPlayerWeaponDamageModifier`, `SetPlayerMeleeWeaponDamageModifier`) in einer eigenen Schleife, **nicht** in
+    `injectionGuardNatives`: `test-legacy-detection-coverage.mjs` gleicht diese Liste mit client.lua ab, und der
+    Hash-Pfad bleibt aus, weil keiner der Hashes geprüft ist. Jede Native wird höchstens alle 250 ms beurteilt (Skripte
+    rufen sie in Schleifen): ein Aufruf innerhalb von 250 ms nach einem ehrlichen Aufruf derselben Native bleibt
+    unbeurteilt. `monitor` ist ausgenommen, txAdmins Noclip ruft `SetEntityCollision` und `FreezeEntityPosition`
+    legitim.
+  * **`exports.Wails` gehört nur `shared.lua`.** `exports.Wails` wird ein Raw-Key auf einem Proxy, den Aufrufer außerhalb
+    der Datei durchlaufen (Herkunftsprüfung, Name `WailsExports`); `shared.lua` selbst wechselt auf einen Zwilling der
+    `exports`-Tabelle ohne den Key. Alle anderen Exports behalten den unveränderten Cfx-Weg, es entstehen dort keine
+    Kosten. Wird nur installiert, wenn die Metatable von `exports` genau der erwarteten Form entspricht, sonst nichts.
+    Grenze: Exports anderer Resources bleiben unbeobachtet (ein Hook auf jeden Export wäre ein Hotpath). Offen: ob
+    `debug.getinfo(2)` in der virtualisierten `__index` den Aufrufer trifft; im ungünstigen Fall meldet der Guard nichts
+    oder zählt Luraphs Frames mit, wie die übrigen Wächter (TODO.md).
+  * **JavaScript** (shared.js, nur Client): Executor-Namen auf `globalThis` alle 5 s im vorhandenen Sekunden-Intervall
+    und `setTick`/`setInterval` mit Stack-Prüfung des ersten Frames außerhalb der Datei (Resource-Skripte heißen
+    `@resource/…`, Webpack- und Runtime-Frames zählen als ehrlich), höchstens zehn Stack-Aufnahmen pro Sekunde.
+    `setTimeout` wird nicht gewrappt. Das V8-Stack-Format in FiveM ist nicht live geprüft. Vor dem Scharfstellen offen:
+    Stack-Aufnahme und Scan laufen unabhängig von den Panel-Schaltern (kein Gate wie in Lua), und die Heuristik hält
+    eine Resource mit `Error.prepareStackTrace` (Source-Maps) für injiziert.
+  * **Nicht gebaut: Aufrufe der Deny-Stubs in Wails' eigener Runtime.** `blockerHasUpvalues` (client.lua) erlaubt dem
+    Stub höchstens `_ENV` als Upvalue; jede Meldung bräuchte Globals, und wie Luraph (Static Environment) das in
+    Upvalues übersetzt, ist ohne Luraph-Build nicht prüfbar. Schlägt der Check fehl, löst `wails:bootstrapCompromised`
+    bei **jedem** Join aus. Erst mit einem Luraph-Build auf der Testbox anfassen.
+  * Es gibt keine neuen Tests. Von Hand geprüft wurden die Pins, die diese Stellen berühren: die Listengleichheit in
+    `test-legacy-detection-coverage.mjs`, die Extraktionsfenster in `test-alternate-native-guard.mjs` und
+    `test-slot-watch.mjs` (die neuen Blöcke liegen außerhalb) und die Fake-`exports` der Harnesses in
+    `test-shared-installer.mjs` (einfache Tabellen ohne Cfx-Metatable oder mit Raw-Key `Wails`: der Guard installiert
+    sich dort nicht).
 - **Export-Besitz: `AntiResourceHijack` und der Export-Teil von `AntiResourceStop` (Stand 2026-10-08, von
   Claude; nach Regel Nr. 2 autorisiert, Schalter aus und in der Beta-Liste; nie auf einem FXServer oder
   Client gelaufen, Checkliste in TODO.md).** Ein Cfx-Export ist ein lokales Event `__cfx_export_<res>_<name>`,

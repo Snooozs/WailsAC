@@ -2389,14 +2389,102 @@ function isIgnoredEvent(eventName) {
       wrap(name, "voice", undefined, (distance) => distance);
     }
 
+    // JavaScript counterpart of shared.lua's executor and thread guards. Reports go to ReportInstalledJsGuard,
+    // which only logs to the dev console until client.lua enforces them (Trusted.ENFORCE_JS_GUARDS).
+    const jsExecutorApiNames = [
+      "MachoHookNative", "MachoUnhookNative", "MachoInjectResource", "MachoInjectResource2",
+      "MachoInjectResource4", "MachoInjectResourceRaw", "MachoInjectThread", "MachoIsolatedInject",
+      "MachoInjectJavaScript", "MachoResourceStop", "MachoResourceStart", "MachoResourceInjectable",
+      "MachoBlockEvent", "MachoCreateDui", "MachoSendDuiMessage", "MachoWebRequest",
+      "MachoLockLogger", "MachoMenuNotification", "MachoPremiumWriteMemoryAdress", "Macho9HookNative",
+      "ambani",
+    ];
+    const jsGuardState = { reportedApis: new Set(), lastReportAt: new Map(), lastSampleAt: new Map() };
+    function jsGuardNow() {
+      try {
+        return typeof originalGetGameTimer === "function" ? originalGetGameTimer() : trustedDateNow();
+      } catch (_) { return null; }
+    }
+    function reportJsGuard(kind, name) {
+      const now = jsGuardNow();
+      const key = `${kind}\0${name}`;
+      const last = jsGuardState.lastReportAt.get(key);
+      if (typeof now === "number" && typeof last === "number" && now >= last && now - last < 5000) return;
+      if (typeof now === "number") jsGuardState.lastReportAt.set(key, now);
+      try {
+        const wailsExports = globalThis.exports && globalThis.exports.Wails;
+        if (wailsExports && typeof wailsExports.ReportInstalledJsGuard === "function") {
+          wailsExports.ReportInstalledJsGuard(kind, name);
+        }
+      } catch (_) {}
+    }
+    function scanJsExecutorApis() {
+      if (!wailsRuntimeExportsReady) return;
+      for (const apiName of jsExecutorApiNames) {
+        if (jsGuardState.reportedApis.has(apiName)) continue;
+        let present = false;
+        try {
+          if (Object.prototype.hasOwnProperty.call(globalThis, apiName)) {
+            const value = globalThis[apiName];
+            present = apiName === "ambani"
+              ? value !== null && typeof value === "object" && typeof value.InjectResource === "function"
+              : value !== undefined;
+          }
+        } catch (_) {}
+        if (!present) continue;
+        jsGuardState.reportedApis.add(apiName);
+        reportJsGuard("executor-api", apiName);
+      }
+    }
+    // The first stack frame outside this file decides. A resource script is named @resource/file.js, the same
+    // markers managedCallerInfo relies on; builtin frames carry no script location and are skipped.
+    function jsCallerLooksInjected() {
+      let stack = "";
+      try { stack = String(new trustedError().stack || ""); } catch (_) { return false; }
+      const lines = stack.replaceAll("\\", "/").split("\n");
+      for (let index = 1; index < lines.length; index += 1) {
+        const line = lines[index];
+        if (!/:\d+:\d+\)?\s*$/.test(line) || line.includes("Wails/stuff/shared/shared.js")) continue;
+        return !(line.includes("@") || line.includes("citizen:/") || line.includes("node:")
+          || line.includes("webpack"));
+      }
+      return false;
+    }
+    function jsSampleDue(key, minimumMs) {
+      const now = jsGuardNow();
+      if (typeof now !== "number") return true;
+      const last = jsGuardState.lastSampleAt.get(key);
+      if (typeof last === "number" && now >= last && now - last < minimumMs) return false;
+      jsGuardState.lastSampleAt.set(key, now);
+      return true;
+    }
+
     let wailsAliveHeartbeat = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
     if (typeof globalThis.exports === "function") {
       globalThis.exports("WailsIsAlive", () => [true, wailsAliveHeartbeat]);
     }
+    let jsGuardTick = 0;
     if (typeof setInterval === "function") {
       setInterval(() => {
         wailsAliveHeartbeat = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
+        jsGuardTick += 1;
+        if (jsGuardTick % 5 === 0) {
+          try { scanJsExecutorApis(); } catch (_) {}
+        }
       }, 1000);
+    }
+    // After the interval above, so this file's own timer is not judged. At most ten stack captures a second.
+    for (const timerName of ["setTick", "setInterval"]) {
+      const originalTimer = globalThis[timerName];
+      if (typeof originalTimer !== "function") continue;
+      globalThis[timerName] = function (...args) {
+        if (wailsRuntimeExportsReady) {
+          try {
+            if (jsSampleDue(timerName, 100) && jsCallerLooksInjected()) reportJsGuard(timerName);
+          } catch (_) {}
+        }
+        return originalTimer(...args);
+      };
     }
   }
 }
