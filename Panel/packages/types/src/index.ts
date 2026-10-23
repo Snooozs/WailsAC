@@ -477,6 +477,7 @@ export * from "./lua-obfuscation.ts";
 export * from "./utf8.ts";
 export * from "./wire-limits.ts";
 export * from "./globe.ts";
+export * from "./ip-block.ts";
 export * from "./player-note.ts";
 import {
   toLegacyDetectionPolicy,
@@ -485,6 +486,7 @@ import {
 import { fitsUtf8Bytes, truncateUtf8Bytes } from "./utf8.ts";
 import { RUNTIME_SETTING_WIRE_LIMITS } from "./wire-limits.ts";
 import { ALLOWED_COUNTRIES_SETTING_MIN_VERSION, toAllowedCountries } from "./globe.ts";
+import { BLOCKED_IPS_SETTING_MIN_VERSION, toBlockedIps } from "./ip-block.ts";
 
 /** Detection toggles for one server, keyed by detection name (e.g. "Teleport", "NoClip"). */
 export type LicenseConfiguration = Record<string, boolean>;
@@ -899,6 +901,8 @@ export const OWNER_ONLY_LICENSE_SETTING_KEYS = [
   // Decides who may join at all, so a delegated CONFIGURATION member must not be able to lock the
   // owner's players out.
   "AllowedCountries",
+  // Same reasoning as AllowedCountries, and the addresses are personal data.
+  "BlockedIPs",
 ] as const;
 
 /** Owner-only entries inside the LegacyDetectionPolicy object. */
@@ -1046,6 +1050,11 @@ export type RuntimeLicenseSettings = {
    * than ALLOWED_COUNTRIES_SETTING_MIN_VERSION, for the same reason as BypassGroups: an unknown
    * runtime key takes the whole auth response down (see the Vier-Stellen-Vertrag in AGENTS.md). */
   AllowedCountries?: string[];
+  /** Customer policy, off while empty: a player whose connecting IPv4 address is on this list cannot
+   * join, and a Bypass group exempts its members. Omitted entirely when empty and for resources older
+   * than BLOCKED_IPS_SETTING_MIN_VERSION, for the same reason as AllowedCountries: an unknown runtime
+   * key takes the whole auth response down (see the Vier-Stellen-Vertrag in AGENTS.md). */
+  BlockedIPs?: string[];
 };
 
 /** One indivisible, versioned runtime-policy snapshot. Partial updates are deliberately not part
@@ -1180,6 +1189,12 @@ export function toRuntimeLicenseSettings(settings: unknown): RuntimeLicenseSetti
   } else {
     delete result.AllowedCountries;
   }
+  const blockedIps = toBlockedIps(input.BlockedIPs);
+  if (blockedIps.length > 0) {
+    result.BlockedIPs = blockedIps;
+  } else {
+    delete result.BlockedIPs;
+  }
 
   for (const [key, defaultValue] of Object.entries(RUNTIME_LICENSE_SETTINGS_DEFAULTS)) {
     if (key === "BypassGroups") continue;
@@ -1283,6 +1298,9 @@ export function toLicensePolicySnapshot(license: {
   }
   if (!clientVersion || compareWailsVersions(clientVersion, ALLOWED_COUNTRIES_SETTING_MIN_VERSION) < 0) {
     delete runtimeSettings.AllowedCountries;
+  }
+  if (!clientVersion || compareWailsVersions(clientVersion, BLOCKED_IPS_SETTING_MIN_VERSION) < 0) {
+    delete runtimeSettings.BlockedIPs;
   }
   const legacyDetectionPolicy = toLegacyDetectionPolicy(license.settings);
   if (!clientVersion || compareWailsVersions(clientVersion, "0.2.49") < 0) {

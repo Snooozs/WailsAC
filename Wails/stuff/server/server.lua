@@ -1105,12 +1105,38 @@ function WailsSessionSecurityPrivate.validateRuntimeSettings(settings) LPH_ATTRI
             end
             if entries ~= #value then return nil end
             clean[key] = copied
+        elseif key == 'BlockedIPs' then
+            if type(value) ~= 'table' or #value > 256 then return nil end
+            local copied = {}
+            local entries = 0
+            for index, entry in pairs(value) do
+                if type(index) ~= 'number'
+                    or index ~= math.floor(index)
+                    or index < 1
+                    or index > #value
+                    or type(entry) ~= 'string'
+                    or #entry > 15
+                then
+                    return nil
+                end
+                local a, b, c, d = entry:match('^(%d+)%.(%d+)%.(%d+)%.(%d+)$')
+                if not a then return nil end
+                for _, octet in ipairs({ a, b, c, d }) do
+                    if #octet > 3 or (#octet > 1 and octet:sub(1, 1) == '0') or tonumber(octet) > 255 then
+                        return nil
+                    end
+                end
+                entries = entries + 1
+                copied[index] = entry
+            end
+            if entries ~= #value then return nil end
+            clean[key] = copied
         else
             return nil
         end
         seen = seen + 1
     end
-    if seen < 16 or seen > 28 then return nil end
+    if seen < 16 or seen > 29 then return nil end
     if clean.WailsConnectionLogs == nil then clean.WailsConnectionLogs = true end
     if clean.AutoClientLoader == nil then clean.AutoClientLoader = false end
     if clean.DevMode == nil then clean.DevMode = false end
@@ -8708,6 +8734,28 @@ function WailsSessionSecurityPrivate.discordAccountTooNew(src, thresholdMs)
     return (os.time() * 1000 - createdAtMs) < thresholdMs
 end
 
+WailsSessionSecurityPrivate.blockedIpSets = setmetatable({}, { __mode = 'k' })
+
+-- True only when the connecting IPv4 address is on the owner's list. Every doubt lets the player in:
+-- no endpoint, or a form that is not plain dotted decimal. No lookup and no network call, so nothing
+-- here can time out or fail. The set is built once per list; every policy snapshot brings a new table.
+function WailsSessionSecurityPrivate.connectionIpBlocked(src, blocked)
+    local endpoint = GetPlayerEndpoint(src)
+    if type(endpoint) ~= 'string' or endpoint == '' then return false end
+    local address = endpoint:match('^::[Ff][Ff][Ff][Ff]:(%d+%.%d+%.%d+%.%d+)$')
+        or endpoint:match('^(%d+%.%d+%.%d+%.%d+)$')
+        or endpoint:match('^(%d+%.%d+%.%d+%.%d+):%d+$')
+    if not address then return false end
+    local sets = WailsSessionSecurityPrivate.blockedIpSets
+    local set = sets[blocked]
+    if set == nil then
+        set = {}
+        for index = 1, #blocked do set[blocked[index]] = true end
+        sets[blocked] = set
+    end
+    return set[address] == true
+end
+
 function WailsSessionSecurityPrivate.hasActiveSteamBan(src)
     local raw = GetPlayerIdentifierByType(src, 'steam')
     if type(raw) ~= 'string' or raw == '' then return false end
@@ -8757,6 +8805,13 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
             and WailsSessionSecurityPrivate.findConnectedLicenseOwner(playerLicense, src)
         then
             WailsSessionSecurityPrivate.connectionPolicyReject(deferrals, src, name, 'Another connection is already using this FiveM account.')
+            return
+        end
+        local blockedIps = Wails.RuntimeSettings.BlockedIPs
+        if type(blockedIps) == 'table' and #blockedIps > 0
+            and WailsSessionSecurityPrivate.connectionIpBlocked(src, blockedIps)
+        then
+            WailsSessionSecurityPrivate.connectionPolicyReject(deferrals, src, name, 'Your IP address is blocked on this server.')
             return
         end
         if Wails.RuntimeSettings.AntiVPN == true

@@ -175,7 +175,7 @@ test("the switch guide names every detection the Configuration page explains", {
     .trim();
   const normalized = (text) => text.toLowerCase().replace(/[^a-z0-9]/g, "");
   const knowledge = normalized(WAILS_SUPPORT_KNOWLEDGE);
-  const notYetPublic = new Set(["DevMode", "AutoUpdate", "AutoClientLoader", "AntiESP", "WailsConnectionLogs", "BanHologram"]);
+  const notYetPublic = new Set(["DevMode", "AutoUpdate", "AutoClientLoader", "AntiESP", "WailsConnectionLogs", "BanHologram", "BlockedIPs"]);
   for (const key of keys) {
     if (notYetPublic.has(key) || key.startsWith("WhiteListed")) continue;
     const label = labels[key] ?? humanize(key);
@@ -233,7 +233,7 @@ test("data retention numbers match the privacy page",{ skip: !fs.existsSync(PRIV
 });
 
 test("features that are not rolled out yet and unverified claims stay out", () => {
-  assert.doesNotMatch(WAILS_SUPPORT_KNOWLEDGE, /Anti ESP|ban hologram/i);
+  assert.doesNotMatch(WAILS_SUPPORT_KNOWLEDGE, /Anti ESP|ban hologram|block custom ips/i);
   assert.doesNotMatch(WAILS_SUPPORT_KNOWLEDGE, /cannot be transferred to another account/);
   assert.match(WAILS_SUPPORT_KNOWLEDGE, /Do not compare it with other anticheats/);
 });

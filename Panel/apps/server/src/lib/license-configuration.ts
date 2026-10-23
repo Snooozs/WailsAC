@@ -3,6 +3,7 @@ import {
   NEW_LICENSE_CONFIGURATION,
   defaultLegacyDetectionPolicy,
   toAllowedCountries,
+  toBlockedIps,
   toLegacyDetectionPolicy,
   RUNTIME_LICENSE_SETTINGS_DEFAULTS,
   type BypassGroup,
@@ -69,6 +70,8 @@ const SETTINGS_DEFAULTS: Readonly<LicenseSettings> = Object.freeze({
   // Storage only, like BypassGroups: an empty list never travels to a resource, and empty means
   // every country may join (Regel Nr. 4: never defaulted on).
   AllowedCountries: [],
+  // Storage only, like AllowedCountries: an empty list never travels to a resource and blocks nobody.
+  BlockedIPs: [],
   LegacyDetectionPolicy: defaultLegacyDetectionPolicy(),
 });
 
@@ -98,6 +101,7 @@ export function withLicenseSettingsDefaults(settings: LicenseSettings): LicenseS
       ? supportedSettings.BanHologram : true,
     AntiESP: supportedSettings.AntiESP === true,
     AllowedCountries: toAllowedCountries(supportedSettings.AllowedCountries),
+    BlockedIPs: toBlockedIps(supportedSettings.BlockedIPs),
     TeleportDetectionThreshold: Number.isInteger(supportedSettings.TeleportDetectionThreshold)
       && Number(supportedSettings.TeleportDetectionThreshold) >= 1
       && Number(supportedSettings.TeleportDetectionThreshold) <= 5

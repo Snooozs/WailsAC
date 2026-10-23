@@ -235,6 +235,9 @@ const ROLLING_RUNTIME_SETTING_KEYS = new Set([
     // Omitted while the list is empty, and only sent to resources new enough to list it here
     // (ALLOWED_COUNTRIES_SETTING_MIN_VERSION in @wails/types).
     'AllowedCountries',
+    // Omitted while the list is empty, and only sent to resources new enough to list it here
+    // (BLOCKED_IPS_SETTING_MIN_VERSION in @wails/types).
+    'BlockedIPs',
 ]);
 
 function validRuntimeSettings(value) {
@@ -280,6 +283,12 @@ function validRuntimeSettings(value) {
                 && value.AllowedCountries.length <= 256
                 && value.AllowedCountries.every((entry) =>
                     typeof entry === 'string' && /^[A-Z]{2}$/.test(entry))))
+        && (value.BlockedIPs === undefined
+            || (Array.isArray(value.BlockedIPs)
+                && value.BlockedIPs.length <= 256
+                && value.BlockedIPs.every((entry) =>
+                    typeof entry === 'string'
+                    && /^(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$/.test(entry))))
         // Bounds mirror the Panel's zod schema and the Lua validator. Absent is the normal case:
         // the Panel only sends this once a license actually has a group.
         && (value.BypassGroups === undefined

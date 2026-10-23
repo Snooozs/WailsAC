@@ -61,6 +61,8 @@ import {
 } from "@/lib/queries";
 import {
   BETA_DETECTION_TYPES,
+  BLOCKED_IPS_MAX,
+  BLOCKED_IPS_SETTING_MIN_VERSION,
   DEFAULT_LEGACY_DETECTION_POLICY,
   DEFAULT_LICENSE_CONFIGURATION,
   NEW_LICENSE_CONFIGURATION,
@@ -72,6 +74,7 @@ import {
   OWNER_ONLY_LICENSE_SETTING_KEYS,
   RUNTIME_SETTING_WIRE_LIMITS,
   fitsUtf8Bytes,
+  isIpv4Address,
   utf8ByteLength,
   type LegacyDetectionPolicy,
   type LicenseConfiguration,
@@ -114,6 +117,7 @@ const SETTINGS_GROUPS = [
       ["LogOnConnect", "Log player connects", "boolean"],
       ["LogOnDisconnect", "Log player disconnects", "boolean"],
       ["AntiVPN", "Block VPN connections", "boolean"],
+      ["BlockedIPs", "Block custom IPs", "list"],
       ["AntiXSSInjections", "Block XSS injections", "boolean"],
       ["AntiConnectionDupe", "Block connection duplicates", "boolean"],
       ["AntiSteamBan", "Block VAC-banned Steam accounts", "boolean"],
@@ -377,6 +381,7 @@ const SETTINGS_DEFAULTS: Readonly<Record<string, string | number | boolean | str
   AntiESP: false,
   IgnoredScripts: [],
   ClientLoaderBlacklist: [],
+  BlockedIPs: [],
 });
 
 type AntiEspAcknowledgements = {
@@ -651,6 +656,9 @@ function optionDescription(key: string) {
   if (key === "VehicleBlacklist") {
     return "Rejects blacklisted vehicle models.";
   }
+  if (key === "BlockedIPs") {
+    return `Players connecting from these IPv4 addresses cannot join. Shared and mobile addresses can belong to many players, so list only addresses you are sure about. Put staff in a bypass group so they are never locked out. Requires Wails ${BLOCKED_IPS_SETTING_MIN_VERSION} or newer.`;
+  }
   if (key === "DevMode") {
     return "Prints the resource's full diagnostic output to the server console and forwards it to the staff log stream. Leave off for normal operation.";
   }
@@ -802,6 +810,7 @@ function ListOptionEditor({
   numberList,
   textureNames = false,
   cameraNames = false,
+  ipAddresses = false,
   locked = false,
   onChange,
 }: {
@@ -812,12 +821,14 @@ function ListOptionEditor({
   numberList: boolean;
   textureNames?: boolean;
   cameraNames?: boolean;
+  /** IPv4 addresses only: anything else is refused before it can reach the list. */
+  ipAddresses?: boolean;
   /** Visible but not editable for this viewer (owner-only setting). */
   locked?: boolean;
   onChange: (values: Array<string | number>) => void;
 }) {
   const [newItem, setNewItem] = useState("");
-  const maxItems = 512;
+  const maxItems = ipAddresses ? BLOCKED_IPS_MAX : 512;
 
   const addItems = (rawItems: string[]) => {
     const existing = new Set(values.map((value) => String(value).toLowerCase()));
@@ -826,6 +837,7 @@ function ListOptionEditor({
       if (values.length + additions.length >= maxItems) break;
       const trimmed = rawItem.trim();
       if (!trimmed || !fitsUtf8Bytes(trimmed, 128)) continue;
+      if (ipAddresses && !isIpv4Address(trimmed)) continue;
       if (textureNames && !/^[a-zA-Z0-9_.:/-]+$/.test(trimmed)) continue;
       if (cameraNames && !/^[a-zA-Z0-9_.-]+:[a-zA-Z0-9_]+$/.test(trimmed)) continue;
       const value = numberList ? Number(trimmed) : textureNames || cameraNames ? trimmed.toLowerCase() : trimmed;
@@ -838,7 +850,11 @@ function ListOptionEditor({
       additions.push(value);
     }
     if (additions.length === 0) {
-      if (rawItems.some((item) => item.trim())) toast.error(`No valid ${numberList ? "integer" : "list"} entries were added.`);
+      if (rawItems.some((item) => item.trim())) {
+        toast.error(ipAddresses
+          ? "No valid IPv4 addresses were added. Use the form 203.0.113.7."
+          : `No valid ${numberList ? "integer" : "list"} entries were added.`);
+      }
       return;
     }
     onChange([...values, ...additions]);
@@ -876,7 +892,7 @@ function ListOptionEditor({
             onChange={(event) => setNewItem(event.target.value)}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
-            placeholder={cameraNames ? "resource:CAMERA_TYPE" : textureNames ? "Exact name" : "Add a model name or hash, or paste a comma/newline separated list..."}
+            placeholder={cameraNames ? "resource:CAMERA_TYPE" : textureNames ? "Exact name" : ipAddresses ? "Add an IP address, or paste a comma/newline separated list..." : "Add a model name or hash, or paste a comma/newline separated list..."}
             className="flex-1"
           />
           <Button type="button" variant="outline" size="sm" onClick={() => addItems([newItem])}>Add</Button>
@@ -1090,7 +1106,7 @@ export default function ConfigurationPage() {
       values: { ...NEW_LICENSE_CONFIGURATION },
     });
     setSettingsDraft(Object.fromEntries(
-      Object.entries({ ...SETTINGS_DEFAULTS, IgnoredScripts: [], ClientLoaderBlacklist: [] })
+      Object.entries({ ...SETTINGS_DEFAULTS, IgnoredScripts: [], ClientLoaderBlacklist: [], BlockedIPs: [] })
         .filter(([key]) => !isOwnerOnlySetting(key)),
     ));
     setLegacyPolicyDraft(Object.fromEntries(
@@ -1320,6 +1336,7 @@ export default function ConfigurationPage() {
                 description={optionDescription(key)}
                 values={Array.isArray(value) ? value as string[] : []}
                 numberList={false}
+                ipAddresses={key === "BlockedIPs"}
                 locked={locked}
                 onChange={(entries) => setSettingsDraft((current) => ({
                   ...current,

@@ -5,9 +5,11 @@ import { db, Prisma } from "@wails/database";
 import {
   ALLOWED_COUNTRIES_MAX,
   BAN_SNAPSHOT_WIRE_LIMITS,
+  BLOCKED_IPS_MAX,
   DEFAULT_LICENSE_CONFIGURATION,
   fitsUtf8Bytes,
   isCountryCode,
+  isIpv4Address,
   isLegacyDetectionPolicy,
   legacyDetectionPolicyByteViolations,
   legacyDetectionPolicyCompatibilityErrors,
@@ -433,6 +435,17 @@ const settingsRecordSchema = z
         code: "custom",
         path: ["AllowedCountries"],
         message: "Allowed countries must be a list of two-letter upper-case country codes.",
+      });
+    }
+    // Same reasoning: an address the resource rejects costs a server its whole policy snapshot.
+    if (settings.BlockedIPs !== undefined
+      && (!Array.isArray(settings.BlockedIPs)
+        || settings.BlockedIPs.length > BLOCKED_IPS_MAX
+        || settings.BlockedIPs.some((address) => typeof address !== "string" || !isIpv4Address(address.trim())))) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["BlockedIPs"],
+        message: "Blocked IPs must be a list of IPv4 addresses such as 203.0.113.7.",
       });
     }
     if (settings.TeleportDetectionThreshold !== undefined

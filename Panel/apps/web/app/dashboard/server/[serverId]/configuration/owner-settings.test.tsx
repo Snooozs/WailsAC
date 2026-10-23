@@ -33,6 +33,7 @@ vi.mock("@/lib/queries", () => ({
       EntitiesWebhook: "",
       BanMessage: "You have been banned from this server.",
       IgnoredScripts: ["my_resource"],
+      BlockedIPs: ["203.0.113.7"],
       LegacyDetectionPolicy: {
         ...defaultLegacyDetectionPolicy(),
         IgnoredEvents: ["owner:event"],
@@ -92,6 +93,46 @@ describe("owner-only settings in the dashboard", () => {
     expect(screen.queryByLabelText("Remove owner:event")).toBeNull();
     expect(screen.queryByRole("button", { name: "Clear All" })).toBeNull();
   });
+
+  it("keeps the blocked IP list read-only for a member", () => {
+    render(<ConfigurationPage />);
+    fireEvent.change(screen.getByPlaceholderText("Search configuration options..."), { target: { value: "Block custom IPs" } });
+    expect(screen.getByText("203.0.113.7")).toBeInTheDocument();
+    expect(screen.getByText("Only the server owner can change this list.")).toBeInTheDocument();
+    expect(screen.queryByLabelText("Remove 203.0.113.7")).toBeNull();
+    expect(screen.queryByPlaceholderText("Add an IP address, or paste a comma/newline separated list...")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Clear All" })).toBeNull();
+  });
+
+  it("lets the owner add IPv4 addresses, refuses anything else and saves the list", async () => {
+    viewer.owner = true;
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    const user = userEvent.setup();
+    render(<ConfigurationPage />);
+    fireEvent.change(screen.getByPlaceholderText("Search configuration options..."), { target: { value: "Block custom IPs" } });
+    const input = screen.getByPlaceholderText("Add an IP address, or paste a comma/newline separated list...");
+
+    for (const bad of ["::1", "example.com", "256.1.1.1", "01.2.3.4", "203.0.113.0/24"]) {
+      await user.type(input, bad);
+      await user.click(screen.getByRole("button", { name: "Add" }));
+      expect(screen.queryByText(bad)).toBeNull();
+      await user.clear(input);
+    }
+    expect(screen.getByText("1 / 256 items")).toBeInTheDocument();
+
+    await user.type(input, "203.0.113.9");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    expect(screen.getByText("203.0.113.9")).toBeInTheDocument();
+    // The stored address is not added a second time.
+    await user.type(input, "203.0.113.7");
+    await user.click(screen.getByRole("button", { name: "Add" }));
+    expect(screen.getAllByText("203.0.113.7")).toHaveLength(1);
+
+    await user.click(screen.getByText("Save changes", { selector: "button" }));
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1));
+    const payload = save.mock.calls[0]![0] as { settings: Record<string, unknown> };
+    expect(payload.settings.BlockedIPs).toEqual(["203.0.113.7", "203.0.113.9"]);
+  }, 20_000);
 
   it("lets the owner see and edit the webhook and the lists", async () => {
     viewer.owner = true;

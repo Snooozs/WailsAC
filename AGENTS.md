@@ -251,7 +251,7 @@ Datei liest, die Verträge kennt, deren Bruch lautlos passiert:
   wird ignoriert). **Livetest offen:** meldet FXServer in `onResourceStop` für ein per Skript ausgelöstes
   `stop Wails` schon `stopping`? Sonst bleiben dabei Spieler verbunden.
 - **Owner-only-Einstellungen im Panel (2026-10-21).** Webhooks, `ShowIpAddress`, `EnableDiscordLogs`,
-  `Log*ToDiscord`, `BypassGroups`, `AllowedCountries`, `IgnoredScripts`, `ClientLoaderBlacklist` und in der Policy `IgnoredEvents`/
+  `Log*ToDiscord`, `BypassGroups`, `AllowedCountries`, `BlockedIPs`, `IgnoredScripts`, `ClientLoaderBlacklist` und in der Policy `IgnoredEvents`/
   `IgnoredExecutionPatterns` ändert nur Owner oder Plattform-Admin (`OWNER_ONLY_*` in `@wails/types`); andere
   Mitglieder sehen Webhooks maskiert. Anti-Crack-Gründe sieht nur Staff. **Bewusst offen (kein Code):**
   2FA greift beim Discord-Login nicht (better-auth prüft sie nur bei E-Mail/Username/Telefon), die
@@ -706,7 +706,7 @@ Panel/
     Heartbeat) haben keine Panel-Spur.
   * **`RuntimeLicenseSettings.AllowedCountries`** (leer = aus, nie auf der Leitung; nie Default „an“, Regel Nr. 4).
     Vier-Stellen-Vertrag erfüllt (`ingress.js` Allowlist und Validator, `server.lua` `validateRuntimeSettings` mit
-    Obergrenze `seen > 28`, `licenses.ts`, `license-configuration.ts`), zusätzlich `OWNER_ONLY`. Gespeichert wird über
+    Obergrenze `seen > 28`, seit `BlockedIPs` `seen > 29`, `licenses.ts`, `license-configuration.ts`), zusätzlich `OWNER_ONLY`. Gespeichert wird über
     `PUT /licenses/:id/globe/allowed-countries` (Owner oder Plattform-Admin, Policy-Pfad mit Revision), gesendet nur
     an Resources ab `ALLOWED_COUNTRIES_SETTING_MIN_VERSION` (**steht auf 0.4.52, beim Release auf die echte
     Versionsnummer setzen; erst Resource, dann Panel**).
@@ -720,6 +720,31 @@ Panel/
     landen im falschen Land und sperren ehrliche Spieler aus); Speicher (~140 MB RSS) und Image-Größe von
     ingress-api; CARTO-Lizenz für Style und Vektorkacheln im kommerziellen Betrieb ungeprüft; Kosovo und andere
     Gebiete ohne eigenen ISO-Code in Natural Earth; die Karte wurde nie auf schwacher GPU gemessen.
+- **Block custom IPs (Stand 2026-10-23, von Claude; Owner-Auftrag, Join-Sperre mit Doppelbestätigung nach Regel Nr. 2;
+  committet, nicht deployt, nie gegen einen FXServer gelaufen).** Listenfeld „Block custom IPs“ unter „Block VPN
+  connections“ (Configuration > Connection management), derselbe Listen-Editor wie die übrigen Listen
+  (`ListOptionEditor`, Modus `ipAddresses`: Add, Clear All, Einfügen mit Komma/Zeilenumbruch, höchstens 256 Einträge).
+  * **Nur genaue IPv4-Adressen, kein CIDR, kein IPv6** (Entwurf von Claude, vom Owner bestätigt; ein Tippfehler in einem
+    Netz könnte sonst ein ganzes Land aussperren, und das IPv6-Format von `GetPlayerEndpoint` ist ungeprüft). Eine Form,
+    die die Resource nicht kennt, wird nicht gespeichert statt still nie zu treffen. Die Prüfung steht an vier Stellen und
+    `scripts/test-ip-block.mjs` hält sie gegen dasselbe Korpus gleich: `isIpv4Address` (`packages/types/src/ip-block.ts`),
+    `licenses.ts`, der Validator in `ingress.js` und `validateRuntimeSettings` in `server.lua`. Kanonische Schreibweise
+    ohne führende Nullen.
+  * **`RuntimeLicenseSettings.BlockedIPs`** (leer = aus, nie auf der Leitung; nie Default „an“, Regel Nr. 4).
+    Vier-Stellen-Vertrag erfüllt, zusätzlich `OWNER_ONLY` (IPs sind personenbezogen; ein delegiertes
+    CONFIGURATION-Mitglied sieht die Liste schreibgeschützt und kann sie nicht ändern). Gesendet nur an Resources ab
+    `BLOCKED_IPS_SETTING_MIN_VERSION` (**steht auf 0.4.53, beim Release auf die echte Versionsnummer setzen; erst
+    Resource, dann Panel**).
+  * **Join-Block** in `playerConnecting` direkt hinter AntiConnectionDupe und **vor** dem VPN-Lookup, im
+    Bypass-ausnehmbaren Block (eine Bypass-Gruppe nimmt Staff aus, damit niemand sich selbst aussperrt):
+    `connectionIpBlocked` vergleicht `GetPlayerEndpoint` mit der Liste (Set pro Listen-Tabelle, jeder Snapshot bringt eine
+    neue). Kein Lookup und kein Netzwerkaufruf, also kein Timeout. Akzeptierte Formen des Endpoints: `a.b.c.d`,
+    `a.b.c.d:port`, `::ffff:a.b.c.d`. **Jede Unsicherheit lässt den Spieler rein** (kein Endpoint, IPv6, unlesbar). Die
+    Ablehnung nennt weder IP noch Liste. Wirkt nur auf neue Verbindungen, nie auf bereits verbundene Spieler.
+  * **Offen:** Livetest auf einem FXServer (liefert `GetPlayerEndpoint` hinter Cloudflare/Tunnel die Proxy-Adresse, dann
+    sperrt ein Eintrag alle dahinter); geteilte, mobile und CGNAT-Adressen sperren Unbeteiligte mit aus; die
+    Versionsnummer ist ein Platzhalter. Test: `scripts/test-ip-block.mjs` (echte Lua-VM, 9 Mutationen), Panel-Tests in
+    `policy.test.ts`, `license-configuration.test.ts`, `licenses-settings-hardening.test.ts`, `owner-settings.test.tsx`.
 - **Multistream:** implementiert, aber **noch nicht gegen einen echten verbundenen Spieler getestet** –
   höchstes technisches Risiko im ganzen Feature. Video-Quelle ist `Wails/web/ui.js` (NUI-Page,
   `ui_page 'web/ui.html'`) mit einem reverse-engineerten WebGL-Trick ohne natives Modul und ohne externe

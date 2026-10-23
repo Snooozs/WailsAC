@@ -3,6 +3,7 @@ import {
   ALLOWED_COUNTRIES_SETTING_MIN_VERSION,
   ANTI_ESP_SETTING_MIN_VERSION,
   BAN_HOLOGRAM_SETTING_MIN_VERSION,
+  BLOCKED_IPS_SETTING_MIN_VERSION,
   CONFIGURATION_KEYS_SINCE_WIDE_POLICY,
   DEFAULT_LICENSE_CONFIGURATION,
   LEGACY_CONFIGURATION_KEY_LIMIT,
@@ -95,6 +96,27 @@ describe("authoritative ingress policy snapshots", () => {
       });
       const off = await loadLicensePolicySnapshot("license-1", ALLOWED_COUNTRIES_SETTING_MIN_VERSION);
       expect(off?.runtimeSettings).not.toHaveProperty("AllowedCountries");
+    }
+  });
+  it("sends BlockedIPs only when it is not empty and only to resources that know the key", async () => {
+    dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1, configuration: { AntiFreeCam: true }, gameplayProofEnabled: false,
+      settings: { BlockedIPs: ["203.0.113.9", " 198.51.100.1 ", "203.0.113.9", "256.1.1.1", "01.2.3.4", "::1", "example.com", 5, ""] },
+    });
+    const older = await loadLicensePolicySnapshot("license-1", BLOCKED_IPS_SETTING_MIN_VERSION.replace(/\d+$/, (patch) => String(Number(patch) - 1)));
+    const unknown = await loadLicensePolicySnapshot("license-1");
+    const current = await loadLicensePolicySnapshot("license-1", BLOCKED_IPS_SETTING_MIN_VERSION);
+    expect(older?.runtimeSettings).not.toHaveProperty("BlockedIPs");
+    expect(unknown?.runtimeSettings).not.toHaveProperty("BlockedIPs");
+    // Normalised: trimmed, each once, numeric order, nothing that is not a plain IPv4 address.
+    expect(current?.runtimeSettings.BlockedIPs).toEqual(["198.51.100.1", "203.0.113.9"]);
+
+    // An empty list blocks nobody and must never travel: an older resource would reject the unknown key.
+    for (const stored of [{ BlockedIPs: [] }, {}, { BlockedIPs: "203.0.113.9" }, { BlockedIPs: [1, "x"] }]) {
+      dbMock.license.findUnique.mockResolvedValue({ policyRevision: 1, configuration: { AntiFreeCam: true }, gameplayProofEnabled: false,
+        settings: stored,
+      });
+      const off = await loadLicensePolicySnapshot("license-1", BLOCKED_IPS_SETTING_MIN_VERSION);
+      expect(off?.runtimeSettings).not.toHaveProperty("BlockedIPs");
     }
   });
   it("gates the new client detection settings on the authenticated resource version", async () => {

@@ -342,6 +342,69 @@ describe("owner-only settings", () => {
   });
 });
 
+describe("blocked IPs", () => {
+  const BAD_LISTS: Array<[string, unknown]> = [
+    ["IPv6", ["::1"]],
+    ["a hostname", ["example.com"]],
+    ["a network", ["203.0.113.0/24"]],
+    ["an octet over 255", ["256.1.1.1"]],
+    ["a leading zero", ["01.2.3.4"]],
+    ["too few octets", ["1.2.3"]],
+    ["a number", [5]],
+    ["not a list", "203.0.113.9"],
+    ["more than 256 entries", Array.from({ length: 257 }, (_, index) => `10.0.${Math.floor(index / 250)}.${index % 250}`)],
+  ];
+
+  it.each(BAD_LISTS)("refuses %s, on both save routes", async (_label, list) => {
+    await start({ id: "owner-1", isAdmin: false });
+    const settings = { ...defaultLicenseSettings(), BlockedIPs: list };
+    for (const [path, body] of [["/settings", settings], ["/policy", { configuration: {}, settings }]] as const) {
+      const response = await patch(path, body);
+      expect(response.status).toBe(400);
+    }
+    expect(updateLicenseWithPolicyRevisionMock).not.toHaveBeenCalled();
+  });
+
+  it("stores the owner's list trimmed, once each and in numeric order", async () => {
+    await start({ id: "owner-1", isAdmin: false });
+    const response = await patch("/settings", {
+      ...storedSettings(),
+      BlockedIPs: ["203.0.113.9", " 198.51.100.1 ", "203.0.113.9", "10.0.0.2"],
+    });
+    expect(response.status).toBe(200);
+    const written = updateLicenseWithPolicyRevisionMock.mock.calls[0]![1].settings as Record<string, unknown>;
+    expect(written.BlockedIPs).toEqual(["10.0.0.2", "198.51.100.1", "203.0.113.9"]);
+    expect((await response.json() as Record<string, unknown>).BlockedIPs).toEqual(["10.0.0.2", "198.51.100.1", "203.0.113.9"]);
+  });
+
+  it.each([["/settings", false], ["/policy", true]] as const)(
+    "keeps the stored list on a member's PATCH %s, whatever the dashboard posts",
+    async (path, wrapped) => {
+      getLicenseForPermissionMock.mockResolvedValue({
+        id: "license-1",
+        ownerId: "owner-1",
+        serverIp: "203.0.113.10",
+        configuration: withLicenseConfigurationDefaults({}),
+        settings: { ...storedSettings(), BlockedIPs: ["198.51.100.1"] },
+      });
+      await start({ id: "member-1", isAdmin: false });
+      const edit = { ...storedSettings(), BlockedIPs: ["203.0.113.9"] };
+      const response = await patch(path, wrapped ? { configuration: {}, settings: edit } : edit);
+      expect(response.status).toBe(200);
+      const written = updateLicenseWithPolicyRevisionMock.mock.calls[0]![1].settings as Record<string, unknown>;
+      expect(written.BlockedIPs).toEqual(["198.51.100.1"]);
+    },
+  );
+
+  it("lets a platform admin who is only a member change the list", async () => {
+    await start({ id: "staff-1", isAdmin: true });
+    const response = await patch("/settings", { ...storedSettings(), BlockedIPs: ["203.0.113.9"] });
+    expect(response.status).toBe(200);
+    const written = updateLicenseWithPolicyRevisionMock.mock.calls[0]![1].settings as Record<string, unknown>;
+    expect(written.BlockedIPs).toEqual(["203.0.113.9"]);
+  });
+});
+
 describe("single license response", () => {
   it("tells the dashboard whether the viewer owns the license", async () => {
     const { getOwnedLicense } = await import("../lib/license-access.js");

@@ -48,6 +48,16 @@ describe("license settings", () => {
     expect(withLicenseSettingsDefaults({ AllowedCountries: ["DEU", "1", ""] }).AllowedCountries).toEqual([]);
     expect(withLicenseSettingsDefaults({ AllowedCountries: "DE" as unknown as string[] }).AllowedCountries).toEqual([]);
   });
+  it("defaults the blocked IPs to none (nobody is blocked) and never writes a bad address", () => {
+    expect(defaultLicenseSettings().BlockedIPs).toEqual([]);
+    expect(licenseSettingKeys.has("BlockedIPs")).toBe(true);
+    expect(withLicenseSettingsDefaults({}).BlockedIPs).toEqual([]);
+    expect(withLicenseSettingsDefaults({ BlockedIPs: ["203.0.113.9", " 10.0.0.2", "203.0.113.9"] }).BlockedIPs)
+      .toEqual(["10.0.0.2", "203.0.113.9"]);
+    expect(withLicenseSettingsDefaults({ BlockedIPs: ["256.0.0.1", "01.2.3.4", "1.2.3", "::1", "1.2.3.4/24", ""] }).BlockedIPs)
+      .toEqual([]);
+    expect(withLicenseSettingsDefaults({ BlockedIPs: "203.0.113.9" as unknown as string[] }).BlockedIPs).toEqual([]);
+  });
   it("keeps existing policy values when adding the optional detection settings", () => {
     const policy = defaultLegacyDetectionPolicy();
     const { LuaMenuWhitelist: _list, FreeCamWhitelist: _cameras, VehicleSpeedToleranceKmh: _speed, ...previous } = policy;

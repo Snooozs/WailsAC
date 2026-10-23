@@ -12,6 +12,14 @@
       beachten. (6) `ALLOWED_COUNTRIES_SETTING_MIN_VERSION` (0.4.52) auf die echte Versionsnummer setzen, erst
       Resource ausrollen, dann Panel (Regel Nr. 4). (7) CARTO-Lizenz für Style/Kacheln im kommerziellen Betrieb
       klären, sonst eigenen Kachel-Anbieter eintragen (CSP, `lib/map3d`-unabhängig).
+- [ ] **Livetest Block custom IPs (Stand 2026-10-23, vor dem Deploy zwingend).** Panel-Teil und Join-Block sind
+      committet und in Vitest/Lua-VM geprüft, nichts lief gegen einen FXServer. Auf einer Testbox: (1) Liefert
+      `GetPlayerEndpoint` im `playerConnecting` die nackte IPv4 (Dev-Log), auch hinter Cloudflare/Tunnel? Steht dort die
+      Proxy-Adresse, sperrt ein Eintrag alle dahinter. (2) Eigene IP eintragen: Join wird mit „Your IP address is
+      blocked on this server.“ abgewiesen; mit Bypass-Gruppe geht er durch; ein bereits verbundener Spieler bleibt
+      verbunden. (3) Liste leeren: Join geht wieder, ohne Neustart. (4) Mitglied mit CONFIGURATION sieht die Liste nur
+      lesend und kann sie nicht ändern. (5) `BLOCKED_IPS_SETTING_MIN_VERSION` (0.4.53) auf die echte Versionsnummer
+      setzen, erst Resource ausrollen, dann Panel (Regel Nr. 4).
 - [ ] **Livetest `AntiResourceHijack` und der Export-Teil von `AntiResourceStop` (Stand 2026-10-08, Beta, aus).**
       Gebaut und in einer Lua-VM geprüft (`test-export-hijack.mjs`), nie auf einem echten Client gelaufen. Die
       Prüfung hängt an drei Annahmen über Cfx, die nur ein Livetest beantwortet: (1) lässt sich ein Cfx-Export-Event
