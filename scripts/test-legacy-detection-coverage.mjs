@@ -1195,7 +1195,7 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
   // The pass-throughs read the switch before calling the guard (2026-10-02); the guard itself still
   // answers false while the switch is off, so the switch read changes nothing but the cost.
   assert.match(sharedLua, /local function injectedLocalTriggerBlocked\(eventName\)\s*if not wailsRuntimeExportsReady or not installedGuardSwitches\.codeInjection/);
-  assert.match(sharedLua, /if isCfxLocalExportEvent\(eventName\) or isIgnoredEvent\(eventName\) then\s*return originalTriggerEvent\(eventName, \.\.\.\)\s*end\s*if installedGuardSwitches\.codeInjection and injectedLocalTriggerBlocked\(eventName\) then\s*return nil\s*end/);
+  assert.match(sharedLua, /if record == false then return nil end\s*if \(record ~= true and record\.export\) or isIgnoredEvent\(eventName\) then\s*return originalTriggerEvent\(eventName, \.\.\.\)\s*end\s*if installedGuardSwitches\.codeInjection and injectedLocalTriggerBlocked\(eventName\) then\s*return nil\s*end/);
   assert.match(sharedLua, /if guardOnly and type\(originalTriggerEvent\) == 'function' then\s*TriggerEvent = function\(eventName, \.\.\.\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)\s*if originalType\(eventName\) == 'string' and not isCfxLocalExportEvent\(eventName\)\s*and installedGuardSwitches\.codeInjection\s*and injectedLocalTriggerBlocked\(eventName\)/);
 }
 

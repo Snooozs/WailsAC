@@ -322,11 +322,6 @@ if not isServer and originalType(originalTriggerEvent) == 'function' then
     originalPcall(originalTriggerEvent, installedRuntimeProbeEvent, currentResourceName)
 end
 
--- owner rule 2026-10-22: no VM(NONE) in this file. the pass-through layer runs PRESET(FAST) like the rest
-local wailsRuntimeBootstrapPending = function() LPH_ATTRIBUTES(PRESET(FAST))
-    return not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce
-end
-
 -- one answer per event name: false = not a valid name, true = valid and nothing special, else a record of
 -- flags. names are picked by injected code too, so the table is bounded and long names are never stored
 local eventNameMemo = { records = {}, count = 0 }
@@ -1051,7 +1046,7 @@ if isServer then
     end
     if type(originalGetConvar) == 'function' then
         GetConvar = function(varName, ...)
-            if wailsRuntimeBootstrapPending() then return originalGetConvar(varName, ...) end
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then return originalGetConvar(varName, ...) end
             if not wailsRuntimeExportsReady then return '' end
             local blocked = false
             originalPcall(function()
@@ -1063,7 +1058,7 @@ if isServer then
     end
     if type(originalPerformHttpRequest) == 'function' then
         PerformHttpRequest = function(url, callback, method, data, headers, ...)
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return originalPerformHttpRequest(url, callback, method, data, headers, ...)
             end
             if not wailsRuntimeExportsReady then return nil end
@@ -1701,7 +1696,7 @@ else
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
         return function(...) LPH_ATTRIBUTES(PRESET(FAST))
-            if wailsRuntimeBootstrapPending() then return callback(...) end
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then return callback(...) end
             if not wailsRuntimeExportsReady then
                 dropDiagnostics.notReady(eventName)
                 return nil
@@ -1796,15 +1791,17 @@ else
 
     if not guardOnly and type(originalTriggerEvent) == 'function' then
         TriggerEvent = function(eventName, ...) LPH_ATTRIBUTES(PRESET(FAST))
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return originalTriggerEvent(eventName, ...)
             end
             if not wailsRuntimeExportsReady then
                 dropDiagnostics.notReady(eventName)
                 return nil
             end
-            if not validEventName(eventName) then return nil end
-            if isCfxLocalExportEvent(eventName) or isIgnoredEvent(eventName) then
+            local record = eventNameMemo.records[eventName]
+            if record == nil then record = eventNameMemo.describe(eventName) end
+            if record == false then return nil end
+            if (record ~= true and record.export) or isIgnoredEvent(eventName) then
                 return originalTriggerEvent(eventName, ...)
             end
             if installedGuardSwitches.codeInjection and injectedLocalTriggerBlocked(eventName) then
@@ -1979,7 +1976,7 @@ else
 
     if not guardOnly and type(originalTriggerServerEvent) == 'function' then
         TriggerServerEvent = function(eventName, ...) LPH_ATTRIBUTES(PRESET(FAST))
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return bootstrapServerSend(originalTriggerServerEvent, eventName, nil, false, ...)
             end
             if not wailsRuntimeExportsReady then
@@ -1992,7 +1989,7 @@ else
     end
     if not guardOnly and type(originalTriggerLatentServerEvent) == 'function' then
         TriggerLatentServerEvent = function(eventName, bps, ...) LPH_ATTRIBUTES(PRESET(FAST))
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return bootstrapServerSend(originalTriggerLatentServerEvent, eventName, bps, true, ...)
             end
             if not wailsRuntimeExportsReady then
@@ -2112,7 +2109,7 @@ else
             if not bridge.eligible(eventName, payload) then
                 return bridge.raw(eventName, payload, payloadLength)
             end
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return bridge.sendRouted(false, eventName, payload, nil)
             end
             if not wailsRuntimeExportsReady then
@@ -2125,7 +2122,7 @@ else
             if not bridge.eligible(eventName, payload) then
                 return bridge.rawLatent(eventName, payload, payloadLength, bps)
             end
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return bridge.sendRouted(true, eventName, payload, bps)
             end
             if not wailsRuntimeExportsReady then

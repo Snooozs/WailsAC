@@ -3409,6 +3409,28 @@ deployed/getestet.
     ein injizierter Aufruf kurz nach einem ehrlichen bliebe dann ungesehen), (b) Slot-Wächter und
     `InstalledGuardState`-Abfrage von 5 s auf 10 s (der Slot-Check ist der Großteil der rund 310 Instruktionen/s
     Dauerlast pro instrumentierter Resource), (c) Executor-Scan von 5 s auf 10 s.
+    **Dritte Runde (2026-10-23, nur Performance, kein Takt und keine Erkennung angefasst).** Die Bereitschaftsprüfung
+    `wailsRuntimeBootstrapPending()` ist entfallen, ihr Ausdruck steht inline an den acht Wrappern, und der
+    `TriggerEvent`-Wrapper liest den Namens-Record einmal statt drei Funktionen zu rufen (`validEventName`,
+    `isCfxLocalExportEvent`, `isIgnoredEvent` bleiben für alle anderen Aufrufer). Unter Luraph kostet jeder gesparte
+    virtualisierte Aufruf mehr als die Instruktionszahl zeigt. `TriggerEvent` 409 → 356, ignoriert 101 → 61, Präfix 107 → 67,
+    `TriggerServerEvent` 347 → 335 (ohne Tokens 284 → 272), Net-Event-Handler 117 → 105. **Geprüft und am Boden:** die
+    Slot-Wächter-Schleife (~11 Instruktionen pro Slot, ~87 Slots, zwei Drittel der 1498 pro 5 s), der Stack-Walk pro Frame
+    (`tonumber` ist ein C-Aufruf, Inlining brächte nichts), der Server-Eingang tokenisierter Events (~200, der Rest ist
+    Replay-Schutz und Entschlüsselung), `ingress.js` (OpenSSL dominiert den Frame-Pfad), die Native-Reads der
+    500-ms-Spielerschleife (Natives sind billig, der Rest wäre geteilter Zustand über Yield-Grenzen). **Nicht gebaut:**
+    (d) die Replay-Tabelle des Servers in zwei Generationen statt O(n)-Aufräumen: die Haltezeit der Einträge würde sich
+    ändern (Sicherheitsverhalten), (e) die Anti-Backdoor-Exports `CheckInstalledConvarAccess`/`CheckInstalledHttpRequest`
+    durch einen Vorfilter in `shared.lua` sparen: das wäre ein Umbau der Detection mit doppelt geführter Musterliste.
+    **Werkzeug `scripts/diff-shared-real-lua.mjs <a|git:REV> <b|git:REV> [--mode plain|hostile] [--side client|server]`:**
+    fährt zwei Stände von `shared.lua` im echten Lua 5.4 (das `bench:client` baut) durch eine Szenario-Matrix (277 Client-,
+    321 Server-Szenarien: eigener, injizierter und gefälschter Code in allen Stack-Formen, Tail-Calls, Coroutinen,
+    Ereignisnamen jeder Art, Throttle-Wiederholungen, Executor-Namen, ersetzte Slots, tokenisierte Ankünfte mit Replay,
+    veraltetem und fehlendem Stempel) und vergleicht jeden Export-Aufruf samt Argumenten; `hostile` biegt vorab
+    `debug.getinfo`. `f879692`, `2985d1f` und `f424cdc` gegen diesen Stand: identisch in allen drei Modi. Selbsttest mit
+    vier absichtlich veränderten Kopien (Walk gekürzt: 56 Szenarien weichen ab, ein Verdikt ausgelassen: 1,
+    Präfix-Ignore weg: 40 Client und 42 Server, Replay-Prüfung weg: 9). Bewusst nicht in `test:security`: der
+    Vergleichsstand ist eine wandernde Revision.
   - **Die NUI liest den Game-Canvas nur im DevMode zurück (Stand 2026-10-23, von Claude).** Der 5-s-Health-Check von
     `web/ui.js` (fünf `drawImage`/`getImageData`-Proben vom WebGL-Canvas, ein GPU-Synchronpunkt) lieferte sein Ergebnis
     nur an die Konsole (`lastHealthCheckOk` wird nirgends gelesen) und läuft jetzt nur bei `window.__wailsDevMode ===
