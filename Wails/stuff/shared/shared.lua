@@ -1702,8 +1702,8 @@ else
                 return nil
             end
             if clientNetworkEvents[eventName] == true
-                and not isIgnoredEvent(eventName)
                 and not authoritativeServerCallback()
+                and not isIgnoredEvent(eventName)
                 and foreignLocalDispatchBlocked(eventName)
             then
                 dropDiagnostics.report('local-dispatch-blocked', eventName)
@@ -2903,9 +2903,7 @@ if not isServer then
             end
         end
         function dynamicGuard.checkNative(nativeName) LPH_ATTRIBUTES(PRESET(FAST))
-            if dynamicGuard.due(nativeName, 250) then
-                reportDynamicGuard(nativeName, nativeName, false, false)
-            end
+            reportDynamicGuard(nativeName, nativeName, false, false)
         end
 
         local originalLoadResourceFile = LoadResourceFile
@@ -2919,6 +2917,8 @@ if not isServer then
         end
 
         -- scripts call these in loops, so a native is judged at most four times a second
+        local hasGameTimer = originalType(originalGetGameTimer) == 'function'
+        local sampledAt = dynamicGuard.sampledAt
         for _, nativeName in ipairs({
             'FreezeEntityPosition', 'SetEntityCollision', 'SetPlayerControl', 'SetVehicleDoorsLocked',
             'SetVehicleDoorsLockedForAllPlayers', 'SetNetworkIdCanMigrate',
@@ -2929,7 +2929,13 @@ if not isServer then
             if originalType(originalNative) == 'function' then
                 _G[nativeName] = function(...) LPH_ATTRIBUTES(PRESET(FAST))
                     if wailsRuntimeExportsReady and installedGuardSwitches.codeInjection then
-                        originalPcall(dynamicGuard.checkNative, nativeName)
+                        -- dynamicGuard.due, in place: most calls end here without a pcall or a second function
+                        local now = hasGameTimer and originalGetGameTimer() or 0
+                        local last = sampledAt[nativeName]
+                        if not (last and now >= last and now - last < 250) then
+                            sampledAt[nativeName] = now
+                            originalPcall(dynamicGuard.checkNative, nativeName)
+                        end
                     end
                     return originalNative(...)
                 end

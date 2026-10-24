@@ -3431,6 +3431,17 @@ deployed/getestet.
     vier absichtlich veränderten Kopien (Walk gekürzt: 56 Szenarien weichen ab, ein Verdikt ausgelassen: 1,
     Präfix-Ignore weg: 40 Client und 42 Server, Replay-Prüfung weg: 9). Bewusst nicht in `test:security`: der
     Vergleichsstand ist eine wandernde Revision.
+    **Runde 4 (Stand 2026-10-24, von Claude; verlustfrei bis auf eine Folge unten; nur fengari-VM geprüft).** (1) Der
+    Net-Handler fragt zuerst `authoritativeServerCallback()`, dann `isIgnoredEvent`: für Events, die der Server sendet,
+    entfällt die Abfrage samt `IsInstalledEventIgnored`-Export-Aufruf; alle Urteile bleiben gleich. Einzige sichtbare
+    Folge: eine geänderte `IgnoredEvents`-Liste greift für diese Events sofort statt erst nach dem 5-s-Cache-Fenster.
+    (2) Die neun Dynamic-Guard-Natives prüfen den 250-ms-Takt im Wrapper selbst, ohne `pcall` und zwei Funktionsaufrufe pro
+    Aufruf; Takt, Zeitrücksprung-Verhalten und Reports unverändert. Test: `scripts/test-shared-net-gate.mjs` (eingefrorene
+    Fassung gegen ausgelieferte, zwei Zufallsprogramme plus feste Taktfolge, sechs abgelehnte Mutationen).
+    **Offen, bewusst nicht gebaut:** der `IsInstalledEventIgnored`-Antwortcache wird alle 5 s ganz verworfen, danach kostet
+    jeder Name pro Resource wieder einen Export-Aufruf. Ein Generationszähler als vierter Rückgabewert von
+    `InstalledGuardState` (das fragt der Sekunden-Thread ohnehin alle 5 s) würde das auf einen Aufruf pro Resource und 5 s
+    senken, ändert aber das Protokoll zwischen `client.lua` und `shared.lua` und braucht einen Livetest.
   - **Die NUI liest den Game-Canvas nur im DevMode zurück (Stand 2026-10-23, von Claude).** Der 5-s-Health-Check von
     `web/ui.js` (fünf `drawImage`/`getImageData`-Proben vom WebGL-Canvas, ein GPU-Synchronpunkt) lieferte sein Ergebnis
     nur an die Konsole (`lastHealthCheckOk` wird nirgends gelesen) und läuft jetzt nur bei `window.__wailsDevMode ===
