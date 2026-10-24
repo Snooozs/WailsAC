@@ -844,7 +844,7 @@ assert.doesNotMatch(luaIgnoredPrefixes, /'__cfx_export_',/,
   "local Cfx exports must not bypass Lua network-event authorization");
 assert.doesNotMatch(jsIgnoredPrefixes, /"__cfx_export_",/,
   "local Cfx exports must not bypass JS network-event authorization");
-assert.match(sharedLua, /isCfxLocalExportEvent\(eventName\) or isIgnoredEvent\(eventName\)/);
+assert.match(sharedLua, /\(record ~= true and record\.export\) or isIgnoredEvent\(eventName\)/);
 assert.match(sharedJs, /isCfxLocalExportEvent\(eventName\) \|\| isIgnoredEvent\(eventName\)/);
 assert.match(sharedJs, /client_script '\$\{SHARED_LUA_PATH\}'/);
 assert.match(sharedJs, /server_script '\$\{SHARED_JS_PATH\}'/);

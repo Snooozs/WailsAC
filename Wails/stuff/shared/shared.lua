@@ -322,16 +322,13 @@ if not isServer and originalType(originalTriggerEvent) == 'function' then
     originalPcall(originalTriggerEvent, installedRuntimeProbeEvent, currentResourceName)
 end
 
--- owner rule 2026-10-22: no VM(NONE) in this file. the pass-through layer runs PRESET(FAST) like the rest
-local wailsRuntimeBootstrapPending = function() LPH_ATTRIBUTES(PRESET(FAST))
-    return not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce
-end
-
+-- one answer per event name: false = not a valid name, true = valid and nothing special, else a record of
+-- flags. names are picked by injected code too, so the table is bounded and long names are never stored
+local eventNameMemo = { records = {}, count = 0 }
 local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
-    return type(eventName) == 'string'
-        and #eventName >= 1
-        and #eventName <= 160
-        and eventName:find('[%z\r\n]') == nil
+    local record = eventNameMemo.records[eventName]
+    if record == nil then record = eventNameMemo.describe(eventName) end
+    return record ~= false
 end
 
 local ignoredEventExact = {
@@ -393,6 +390,36 @@ local ignoredEventPrefixes = {
     'pmc__callback_retval:',
     '_WS:webrtc:',
 }
+function eventNameMemo.describe(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+    if originalType(eventName) ~= 'string' or #eventName > 160 then return false end
+    local record = false
+    if #eventName >= 1 and originalStringFind(eventName, '[%z\r\n]') == nil then
+        record = true
+        local exact = ignoredEventExact[eventName] == true
+        local prefix = false
+        for index = 1, #ignoredEventPrefixes do
+            local candidate = ignoredEventPrefixes[index]
+            if originalStringSub(eventName, 1, #candidate) == candidate then
+                prefix = true
+                break
+            end
+        end
+        local normalized = originalStringLower(eventName)
+        local oxCallback = normalized == 'ox_lib:validatecallback'
+        local ox = oxCallback or originalStringSub(normalized, 1, 8) == '__ox_cb_'
+        local xlib = normalized == 'xlib:validatecallback' or originalStringSub(normalized, 1, 10) == '__xlib_cb_'
+        local export = originalStringSub(eventName, 1, 13) == '__cfx_export_'
+        local rpc = oxCallback or normalized == 'esx:triggerservercallback'
+            or normalized == 'qbcore:server:triggercallback'
+        if exact or prefix or ox or xlib or export or rpc then
+            record = { exact = exact, prefix = prefix, ox = ox, xlib = xlib, export = export, rpc = rpc }
+        end
+    end
+    if eventNameMemo.count >= 2048 then eventNameMemo.records, eventNameMemo.count = {}, 0 end
+    eventNameMemo.records[eventName] = record
+    eventNameMemo.count = eventNameMemo.count + 1
+    return record
+end
 
 local trustedOxCallbackProtocol = originalStringLower(currentResourceName or '') == 'ox_lib'
 local trustedXlibCallbackProtocol = originalStringLower(currentResourceName or '') == 'es_extended'
@@ -477,8 +504,10 @@ local function isTrustedFrameworkCallbackEvent(eventName)
 end
 
 local isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
-    return validEventName(eventName)
-        and originalStringSub(eventName, 1, 13) == '__cfx_export_'
+    local record = eventNameMemo.records[eventName]
+    if record == nil then record = eventNameMemo.describe(eventName) end
+    if record == true or record == false then return false end
+    return record.export
 end
 
 local eventSubstitution, eventInverseSubstitution = nil, nil
@@ -633,16 +662,17 @@ if originalType(AddStateBagChangeHandler) == 'function' then
 end
 
 local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
-    if not validEventName(eventName) then return false end
-    if ignoredEventExact[eventName] == true
-        or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
-            and isTrustedFrameworkCallbackEvent(eventName))
-    then
-        return true
-    end
-    for index = 1, #ignoredEventPrefixes do
-        local prefix = ignoredEventPrefixes[index]
-        if originalStringSub(eventName, 1, #prefix) == prefix then return true end
+    local record = eventNameMemo.records[eventName]
+    if record == nil then record = eventNameMemo.describe(eventName) end
+    if record == false then return false end
+    if record ~= true then
+        if record.exact then return true end
+        if ((record.ox and trustedOxCallbackProtocol) or (record.xlib and trustedXlibCallbackProtocol))
+            and isTrustedFrameworkCallbackEvent(eventName)
+        then
+            return true
+        end
+        if record.prefix then return true end
     end
     if not wailsRuntimeExportsReady then return false end
     local cache, now = ignoredEventCache, nil
@@ -666,12 +696,9 @@ local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
 end
 
 local function installedRpcName(eventName, name)
-    if not validEventName(eventName) then return nil end
-    local normalized = originalStringLower(eventName)
-    local isRpcTransport = normalized == 'esx:triggerservercallback'
-        or normalized == 'qbcore:server:triggercallback'
-        or normalized == 'ox_lib:validatecallback'
-    if not isRpcTransport then return nil end
+    local record = eventNameMemo.records[eventName]
+    if record == nil then record = eventNameMemo.describe(eventName) end
+    if record == true or record == false or not record.rpc then return nil end
     if originalType(name) ~= 'string' or #name < 1 or #name > 160
         or originalStringFind(name, '[%z\r\n]') ~= nil
     then
@@ -1019,7 +1046,7 @@ if isServer then
     end
     if type(originalGetConvar) == 'function' then
         GetConvar = function(varName, ...)
-            if wailsRuntimeBootstrapPending() then return originalGetConvar(varName, ...) end
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then return originalGetConvar(varName, ...) end
             if not wailsRuntimeExportsReady then return '' end
             local blocked = false
             originalPcall(function()
@@ -1031,7 +1058,7 @@ if isServer then
     end
     if type(originalPerformHttpRequest) == 'function' then
         PerformHttpRequest = function(url, callback, method, data, headers, ...)
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return originalPerformHttpRequest(url, callback, method, data, headers, ...)
             end
             if not wailsRuntimeExportsReady then return nil end
@@ -1141,12 +1168,24 @@ else
     local isEscrowResource
     local externalCallsiteVerified
 
+    -- raw chunk name -> relative file of this resource, only for names that already passed every check below
+    local ownSourceFiles = { files = {}, count = 0 }
+
     local function managedCallerInfo(nativeName)
         if originalType(originalDebugGetInfo) ~= 'function' then return false end
         local expectedPrefix = '@' .. currentResourceName .. '/'
         for level = 3, 100 do
             local info = originalDebugGetInfo(level, 'Sl')
             if not info then break end
+            local knownFile = ownSourceFiles.files[info.source]
+            if knownFile ~= nil then
+                local knownLine = tonumber(info.currentline)
+                if knownLine and knownLine == originalMathFloor(knownLine)
+                    and knownLine >= 1 and knownLine <= 10000000
+                then
+                    return { file = knownFile, line = knownLine }
+                end
+            end
             local sourceName = info.source
             if originalType(sourceName) == 'string'
                 and originalStringSub(sourceName, 1, 2) == '@@'
@@ -1171,6 +1210,11 @@ else
                     and not originalStringFind(relativeSource, '../', 1, true)
                     and line and line == originalMathFloor(line) and line >= 1 and line <= 10000000
                 then
+                    if originalType(info.source) == 'string' then
+                        if ownSourceFiles.count >= 512 then ownSourceFiles.files, ownSourceFiles.count = {}, 0 end
+                        ownSourceFiles.files[info.source] = relativeSource
+                        ownSourceFiles.count = ownSourceFiles.count + 1
+                    end
                     return { file = relativeSource, line = line }
                 end
             end
@@ -1474,56 +1518,73 @@ else
     function provenance.check(nativeName, allowRuntimeCaller)
         local getInfo = provenance.getInfo
         if originalType(getInfo) ~= 'function' then return nil end
-        local accounted, direct, wrapperTail = false, nil, false
+        local classified, toNumber = provenance.classified, provenance.toNumber
+        local badClass = provenance.badClass
+        local frames = provenance.frames
+        local haveDirect, wrapperTail = false, false
+        local directClass, directResource, directPath, directLine
         for level = 2, 100 do
             local info = getInfo(level, 'Slt')
             if originalType(info) ~= 'table' then break end
-            if info.what == 'Lua' or info.what == 'main' then
-                local class, resourceName, path = provenance.classify(info.source)
-                if class == 'foreign' or class == 'forged-file' then
+            local what = info.what
+            if what == 'Lua' or what == 'main' then
+                local source = info.source
+                local cached = classified[source]
+                if not cached then cached = { provenance.classify(source) } end
+                local class, resourceName, path = cached[1], cached[2], cached[3]
+                if badClass[class] then
                     return class == 'foreign' and 'injected' or class
                 end
+                local currentLine
                 if resourceName then
-                    local verdict = provenance.frameVerdict(info, resourceName, path)
+                    currentLine = toNumber(info.currentline) or -1
+                    local byLine = frames[source]
+                    local verdict = byLine and byLine[currentLine * 16777216 + (toNumber(info.linedefined) or -1)]
+                    if verdict == nil then
+                        verdict = provenance.frameVerdict(info, resourceName, path)
+                        frames = provenance.frames
+                    end
                     if verdict ~= true then return verdict end
                 end
-                if class == 'shared' then
-                    if direct == nil then wrapperTail = info.istailcall == true end
-                elseif direct == nil then
-                    direct = { class = class, resourceName = resourceName, path = path,
-                        line = provenance.toNumber(info.currentline) or -1 }
-                end
-                if class == 'own' or class == 'external' or class == 'loader' or class == 'wails'
-                    or class == 'opaque'
-                then
-                    accounted = true
+                if not haveDirect then
+                    if class == 'shared' then
+                        wrapperTail = info.istailcall == true
+                    else
+                        haveDirect = true
+                        directClass, directResource, directPath = class, resourceName, path
+                        directLine = currentLine or toNumber(info.currentline) or -1
+                    end
                 end
             end
         end
-        if direct == nil then return 'injected' end
-        if direct.class ~= 'own' and direct.class ~= 'external' and direct.class ~= 'loader'
-            and direct.class ~= 'wails' and direct.class ~= 'opaque'
-            and not (allowRuntimeCaller and direct.class == 'runtime')
+        if not haveDirect then return 'injected' end
+        if directClass ~= 'own' and directClass ~= 'external' and directClass ~= 'loader'
+            and directClass ~= 'wails' and directClass ~= 'opaque'
+            and not (allowRuntimeCaller and directClass == 'runtime')
         then
             return 'injected'
         end
-        if not accounted and not (allowRuntimeCaller and direct.class == 'runtime') then return 'injected' end
-        if not wrapperTail and (direct.class == 'own' or direct.class == 'external') then
+        if not wrapperTail and (directClass == 'own' or directClass == 'external') then
             local byNative = provenance.callsites[nativeName]
             if not byNative then
                 byNative = {}
                 provenance.callsites[nativeName] = byNative
             end
-            local siteKey = direct.path .. '\0' .. direct.line
-            local ok = byNative[siteKey]
+            local byPath = byNative[directPath]
+            if not byPath then
+                byPath = {}
+                byNative[directPath] = byPath
+            end
+            local ok = byPath[directLine]
             if ok == nil then
-                ok = provenance.callsite(direct.resourceName, direct.path, direct.line, nativeName)
-                byNative[siteKey] = ok
+                ok = provenance.callsite(directResource, directPath, directLine, nativeName)
+                byPath[directLine] = ok
             end
             if not ok then return 'forged-callsite' end
         end
         return nil
     end
+    provenance.badClass = { foreign = true, ['forged-file'] = true }
     clientCallerProvenance = provenance.check
 
     function provenance.judgeFunction(fn)
@@ -1635,7 +1696,7 @@ else
     local function guardedClientHandler(eventName, callback)
         if type(callback) ~= 'function' then return callback end
         return function(...) LPH_ATTRIBUTES(PRESET(FAST))
-            if wailsRuntimeBootstrapPending() then return callback(...) end
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then return callback(...) end
             if not wailsRuntimeExportsReady then
                 dropDiagnostics.notReady(eventName)
                 return nil
@@ -1730,15 +1791,17 @@ else
 
     if not guardOnly and type(originalTriggerEvent) == 'function' then
         TriggerEvent = function(eventName, ...) LPH_ATTRIBUTES(PRESET(FAST))
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return originalTriggerEvent(eventName, ...)
             end
             if not wailsRuntimeExportsReady then
                 dropDiagnostics.notReady(eventName)
                 return nil
             end
-            if not validEventName(eventName) then return nil end
-            if isCfxLocalExportEvent(eventName) or isIgnoredEvent(eventName) then
+            local record = eventNameMemo.records[eventName]
+            if record == nil then record = eventNameMemo.describe(eventName) end
+            if record == false then return nil end
+            if (record ~= true and record.export) or isIgnoredEvent(eventName) then
                 return originalTriggerEvent(eventName, ...)
             end
             if installedGuardSwitches.codeInjection and injectedLocalTriggerBlocked(eventName) then
@@ -1865,9 +1928,8 @@ else
     local lastRoutingStamp = 0
 
     generateRoutingSignature = function()
-        local stamp = 0
-        originalPcall(function() stamp = GetNetworkTime() end)
-        if originalType(stamp) ~= 'number' or stamp <= lastRoutingStamp then
+        local stampOk, stamp = originalPcall(GetNetworkTime)
+        if not stampOk or originalType(stamp) ~= 'number' or stamp <= lastRoutingStamp then
             stamp = lastRoutingStamp + 1
         end
         lastRoutingStamp = stamp
@@ -1914,7 +1976,7 @@ else
 
     if not guardOnly and type(originalTriggerServerEvent) == 'function' then
         TriggerServerEvent = function(eventName, ...) LPH_ATTRIBUTES(PRESET(FAST))
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return bootstrapServerSend(originalTriggerServerEvent, eventName, nil, false, ...)
             end
             if not wailsRuntimeExportsReady then
@@ -1927,7 +1989,7 @@ else
     end
     if not guardOnly and type(originalTriggerLatentServerEvent) == 'function' then
         TriggerLatentServerEvent = function(eventName, bps, ...) LPH_ATTRIBUTES(PRESET(FAST))
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return bootstrapServerSend(originalTriggerLatentServerEvent, eventName, bps, true, ...)
             end
             if not wailsRuntimeExportsReady then
@@ -2047,7 +2109,7 @@ else
             if not bridge.eligible(eventName, payload) then
                 return bridge.raw(eventName, payload, payloadLength)
             end
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return bridge.sendRouted(false, eventName, payload, nil)
             end
             if not wailsRuntimeExportsReady then
@@ -2060,7 +2122,7 @@ else
             if not bridge.eligible(eventName, payload) then
                 return bridge.rawLatent(eventName, payload, payloadLength, bps)
             end
-            if wailsRuntimeBootstrapPending() then
+            if not wailsRuntimeExportsReady and not wailsRuntimeStartedOnce then
                 return bridge.sendRouted(true, eventName, payload, bps)
             end
             if not wailsRuntimeExportsReady then
@@ -2090,20 +2152,21 @@ local persistentObservationNatives = {
 }
 
 local observationDetailKey = function(nativeName, detail) LPH_ATTRIBUTES(PRESET(FAST))
-    if originalType(detail) == 'table' and detail.x ~= nil and detail.y ~= nil then
+    if originalType(detail) ~= 'table' then return originalTostring(detail) end
+    if detail.x ~= nil and detail.y ~= nil then
         return originalTostring(originalMathFloor((tonumber(detail.x) or 0) / 10)) .. ':'
             .. originalTostring(originalMathFloor((tonumber(detail.y) or 0) / 10))
     end
-    if originalType(detail) == 'table' and detail.entityNetId ~= nil then
+    if detail.entityNetId ~= nil then
         return originalTostring(detail.entityNetId) .. ':' .. originalTostring(detail.value)
     end
-    if nativeName == 'SetEntityProofs' and originalType(detail) == 'table' then
+    if nativeName == 'SetEntityProofs' then
         return originalTostring(detail.bulletProof) .. ':' .. originalTostring(detail.fireProof)
             .. ':' .. originalTostring(detail.explosionProof) .. ':' .. originalTostring(detail.collisionProof)
             .. ':' .. originalTostring(detail.meleeProof) .. ':' .. originalTostring(detail.steamProof)
             .. ':' .. originalTostring(detail.p7) .. ':' .. originalTostring(detail.drownProof)
     end
-    if nativeName == 'SetVehicleHandlingFloat' and originalType(detail) == 'table' then
+    if nativeName == 'SetVehicleHandlingFloat' then
         return originalTostring(detail.field) .. ':' .. originalTostring(detail.value)
     end
     return originalTostring(detail)
@@ -2222,10 +2285,7 @@ local serverPlayerForPed = function(ped) LPH_ATTRIBUTES(PRESET(FAST))
     return NetworkGetEntityOwner(ped)
 end
 
-local playerPedTarget = function(ped) LPH_ATTRIBUTES(PRESET(FAST))
-    if isServer then return serverPlayerForPed(ped) end
-    return clientPed(ped)
-end
+local playerPedTarget = isServer and serverPlayerForPed or clientPed
 
 local playerTarget = function(player) LPH_ATTRIBUTES(PRESET(FAST))
     if isServer then
@@ -2701,10 +2761,11 @@ if not isServer then
     -- PRESET(FAST), never VM(NONE)
     function executorGuard.scan(environment, where) LPH_ATTRIBUTES(PRESET(FAST))
         if originalType(environment) ~= 'table' then return end
-        for index = 1, #executorGuard.apiNames do
-            local apiName = executorGuard.apiNames[index]
-            local readOk, value = originalPcall(originalRawget, environment, apiName)
-            if readOk and value ~= nil then
+        local apiNames = executorGuard.apiNames
+        for index = 1, #apiNames do
+            local apiName = apiNames[index]
+            local value = originalRawget(environment, apiName)
+            if value ~= nil then
                 if apiName ~= 'ambani'
                     or originalType(value) == 'table' and originalType(originalRawget(value, 'InjectResource')) == 'function'
                 then

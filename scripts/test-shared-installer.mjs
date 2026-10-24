@@ -475,7 +475,8 @@ function rpcBlock(start, end) {
   assert.ok(first >= 0 && last > first);
   return rpcSource.slice(first, last);
 }
-const rpcValidator = rpcBlock("local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))", "\nlocal ignoredEventExact = {");
+const rpcValidator = rpcBlock("local eventNameMemo = { records = {}, count = 0 }", "\nlocal ignoredEventExact = {");
+const ignoredEventTables = rpcBlock('local ignoredEventExact = {', '\nlocal trustedOxCallbackProtocol = originalStringLower(currentResourceName or \'\') == \'ox_lib\'');
 const rpcHelper = rpcBlock("local function installedRpcName(", "\nif isServer then");
 const rpcDispatch = rpcBlock("    local function authorizeInstalledServerEvent(", "\n    local routingSequence = math.random(1000, 9999)");
 // Starts at the virtualized send halves the pass-through wrappers tail-call (2026-10-02).
@@ -489,8 +490,10 @@ const oldRpcDispatch = rpcDispatch.replace("installedRpcName(eventName, packedAr
   "installedRpcName(eventName, originalTableUnpack(packedArgs, 1, packedArgs.n))");
 const rpcProjectionResults = runLuaVector(`
   local originalType, originalStringLower, originalStringFind = type, string.lower, string.find
+  local originalStringSub = string.sub
   local originalPcall, originalError = pcall, error
   ${rpcValidator}
+  ${ignoredEventTables}
   local function build(helperVersion)
     return function(event, payload, latent, tokenized, mode)
       local originalTableUnpack, originalSelect, originalTablePack
@@ -2680,20 +2683,52 @@ assert.deepEqual(luaDeclaredLibraryFileResults, [
 
 const frameworkIgnoreHelper = rpcBlock('local function isTrustedFrameworkCallbackEvent(eventName)',
   '\nlocal isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))');
-const ignoredEventTables = rpcBlock('local ignoredEventExact = {', '\nlocal trustedOxCallbackProtocol = originalStringLower(currentResourceName or \'\') == \'ox_lib\'');
 const ignoredEventHelper = rpcBlock('local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))', '\nlocal function installedRpcName(eventName, name)');
-const frameworkIgnoreGate = `    if ignoredEventExact[eventName] == true
+assert.equal([...rpcSource.matchAll(/isTrustedFrameworkCallbackEvent\(/g)].length, 2,
+  'the framework helper must have only the guarded caller');
+// Frozen copy of the helpers as they were before the per-name record memo (2985d1f). The new code must
+// answer, export and inspect the stack exactly like this; it may only do less work for the same event.
+const referenceValidEventName = `local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+    return type(eventName) == 'string'
+        and #eventName >= 1
+        and #eventName <= 160
+        and eventName:find('[%z\\r\\n]') == nil
+end`;
+const referenceEventNameMemo = `local eventNameMemo = { prefixes = {}, prefixCount = 0, exports = {}, exportCount = 0 }
+function eventNameMemo.ignoredByPrefix(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+    local matched = eventNameMemo.prefixes[eventName]
+    if matched ~= nil then return matched end
+    matched = false
+    for index = 1, #ignoredEventPrefixes do
+        local prefix = ignoredEventPrefixes[index]
+        if originalStringSub(eventName, 1, #prefix) == prefix then
+            matched = true
+            break
+        end
+    end
+    if eventNameMemo.prefixCount >= 2048 then eventNameMemo.prefixes, eventNameMemo.prefixCount = {}, 0 end
+    eventNameMemo.prefixes[eventName] = matched
+    eventNameMemo.prefixCount = eventNameMemo.prefixCount + 1
+    return matched
+end`;
+const referenceIgnoredHead = `local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+    if not validEventName(eventName) then return false end
+    if ignoredEventExact[eventName] == true
         or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
             and isTrustedFrameworkCallbackEvent(eventName))
     then
         return true
-    end`;
-assert.ok(ignoredEventHelper.includes(frameworkIgnoreGate));
-assert.equal([...rpcSource.matchAll(/isTrustedFrameworkCallbackEvent\(/g)].length, 2,
-  'the framework helper must have only the guarded caller');
-const previousIgnoredEventHelper = ignoredEventHelper.replace(frameworkIgnoreGate,
-  '    if ignoredEventExact[eventName] == true or isTrustedFrameworkCallbackEvent(eventName) then return true end');
+    end
+    if eventNameMemo.ignoredByPrefix(eventName) then return true end
+`;
+const ignoredTailMarker = '    if not wailsRuntimeExportsReady then return false end';
+assert.ok(ignoredEventHelper.includes(ignoredTailMarker));
+const referenceIgnoredEventHelper = referenceIgnoredHead + ignoredEventHelper.slice(ignoredEventHelper.indexOf(ignoredTailMarker));
+const ignoredEventConstants = ignoredEventTables.slice(0, ignoredEventTables.indexOf('function eventNameMemo.describe('));
+assert.ok(ignoredEventConstants.includes('local ignoredEventPrefixes = {') && !ignoredEventConstants.includes('describe'));
 const frameworkIgnoreGateResults = runLuaVector(`
+  local nativeTypeOf = type
+  ${ignoredEventConstants}
   local function build(previous)
     local nativeType = type
     local trace, counters, stackMode, exportMode = {}, {}, nil, nil
@@ -2708,6 +2743,7 @@ const frameworkIgnoreGateResults = runLuaVector(`
       counters.find = counters.find + 1
       return string.find(value, pattern)
     end
+    local originalStringFind = validationFind
     local function originalPcall(fn, ...)
       trace[#trace + 1] = 'pcall'
       return pcall(fn, ...)
@@ -2740,15 +2776,27 @@ const frameworkIgnoreGateResults = runLuaVector(`
       if exportMode == 'throw' then error('export failure', 0) end
       return exportMode == 'true' or (exportMode == 'configured' and name == 'configured:event')
     end
-    ${rpcValidator.replace('local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))',
-      'local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))\n    counters.valid = counters.valid + 1')
-      .replace('eventName:find(', 'validationFind(eventName, ')}
-    ${ignoredEventTables}
-    ${frameworkIgnoreHelper.replace('local function isTrustedFrameworkCallbackEvent(eventName)',
-      'local function isTrustedFrameworkCallbackEvent(eventName)\n    counters.helper = counters.helper + 1')}
+    local originalExports = exports
     local ignore
-    if previous then ${previousIgnoredEventHelper} ignore = isIgnoredEvent
-    else ${ignoredEventHelper} ignore = isIgnoredEvent end
+    if previous then
+      ${referenceValidEventName.replace('local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))',
+        'local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))\n    counters.valid = counters.valid + 1')
+        .replace('eventName:find(', 'validationFind(eventName, ')}
+      ${ignoredEventConstants}
+      ${referenceEventNameMemo}
+      ${frameworkIgnoreHelper.replace('local function isTrustedFrameworkCallbackEvent(eventName)',
+        'local function isTrustedFrameworkCallbackEvent(eventName)\n    counters.helper = counters.helper + 1')}
+      ${referenceIgnoredEventHelper}
+      ignore = isIgnoredEvent
+    else
+      ${rpcValidator.replace('local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))',
+        'local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))\n    counters.valid = counters.valid + 1')}
+      ${ignoredEventTables}
+      ${frameworkIgnoreHelper.replace('local function isTrustedFrameworkCallbackEvent(eventName)',
+        'local function isTrustedFrameworkCallbackEvent(eventName)\n    counters.helper = counters.helper + 1')}
+      ${ignoredEventHelper}
+      ignore = isIgnoredEvent
+    end
     return function(flags, event, ready, mode, stack)
       trustedOxCallbackProtocol, trustedXlibCallbackProtocol = flags % 2 == 1, flags >= 2
       wailsRuntimeExportsReady, exportMode, stackMode = ready, mode, stack
@@ -2756,47 +2804,67 @@ const frameworkIgnoreGateResults = runLuaVector(`
       trace, counters = {}, { valid = 0, helper = 0, types = 0, find = 0, lower = 0 }
       local result = table.pack(pcall(ignore, event))
       local verdict = tostring(result[1]) .. ':' .. result.n .. ':' .. tostring(result[2])
-      local valid = nativeType(event) == 'string' and #event >= 1 and #event <= 160
-        and string.find(event, '[%z\\r\\n]') == nil
-      local skipped = flags == 0 and valid and ignoredEventExact[event] ~= true
-      return verdict, table.concat(trace, '|'), counters, skipped
+      return verdict, table.concat(trace, '|'), counters
     end
   end
-  local old, current, cases, skipped = build(true), build(false), 0, 0
+  local old, current, cases, helperCalls = build(true), build(false), 0, 0
+  local oldTotals = { valid = 0, helper = 0, types = 0, find = 0, lower = 0 }
+  local newTotals = { valid = 0, helper = 0, types = 0, find = 0, lower = 0 }
   local events = {
     {}, { false }, { 17 }, { {} }, { '' }, { string.rep('a', 161) },
     { 'bad' .. string.char(0) .. 'name' }, { 'bad\\rname' }, { 'bad\\nname' },
     { 'ordinary:event' }, { 'configured:event' }, { 'onClientResourceStart' }, { '__cfx_nui:probe' },
-    { 'ox_lib:validateCallback' }, { '__ox_cb_inventory:take' },
-    { 'xLib:validateCallback' }, { '__xLib_cb_inventory:take' }, { string.rep('a', 160) },
+    { 'ox_lib:validateCallback' }, { '__ox_cb_inventory:take' }, { '__OX_CB_Mixed:case' },
+    { 'xLib:validateCallback' }, { '__xLib_cb_inventory:take' }, { 'txsv:something' }, { string.rep('a', 160) },
+    { 'ox_lib:validatecallback' }, { 'xlib:validatecallback' }, { '__cfx_export_probe' },
   }
+  local function pattern(name)
+    local lower = nativeTypeOf(name) == 'string' and name:lower() or ''
+    return lower == 'ox_lib:validatecallback' or lower:sub(1, 8) == '__ox_cb_',
+      lower == 'xlib:validatecallback' or lower:sub(1, 10) == '__xlib_cb_'
+  end
   for _, ready in ipairs({ false, true }) do
     for _, mode in ipairs({ 'true', 'false', 'throw', 'configured' }) do
       for _, stack in ipairs({ 'ox', 'ox16', 'xlib', 'xlib16', 'validation', 'forged', 'missing', 'unavailable', 'throw', 'at17' }) do
         -- Mutate both captured flags between calls: the gate must never cache their first value.
         for _, flags in ipairs({ 0, 1, 2, 3, 0, 3, 1, 0 }) do
           for _, event in ipairs(events) do
-            local oldResult, oldTrace, oldCounts, shouldSkip = old(flags, event[1], ready, mode, stack)
+            local oldResult, oldTrace, oldCounts = old(flags, event[1], ready, mode, stack)
             local newResult, newTrace, newCounts = current(flags, event[1], ready, mode, stack)
             assert(oldResult == newResult and oldTrace == newTrace, 'ignore result/export/stack trace changed')
             for _, counter in ipairs({ 'valid', 'helper', 'types', 'find', 'lower' }) do
-              assert(oldCounts[counter] - newCounts[counter] == (shouldSkip and 1 or 0),
-                counter .. ': only the impossible framework path may disappear')
+              oldTotals[counter] = oldTotals[counter] + oldCounts[counter]
+              newTotals[counter] = newTotals[counter] + newCounts[counter]
             end
-            if shouldSkip then
-              assert(oldCounts.helper == 1 and newCounts.helper == 0 and newCounts.valid == 1)
-              assert(not oldTrace:find('info:', 1, true), 'disabled protocols never inspect the stack')
-              skipped = skipped + 1
-            end
+            assert(newCounts.helper <= oldCounts.helper and newCounts.valid <= oldCounts.valid,
+              'the record memo never adds helper or validation calls')
+            -- The stack is inspected exactly for names that match an enabled callback protocol.
+            local name = event[1]
+            local oxPattern, xlibPattern = pattern(name)
+            local validName = nativeTypeOf(name) == 'string' and #name >= 1 and #name <= 160
+              and not name:find('[%z\\r\\n]')
+            local wantsHelper = validName and ignoredEventExact[name] ~= true
+              and ((flags % 2 == 1 and oxPattern) or (flags >= 2 and xlibPattern))
+            assert(newCounts.helper == (wantsHelper and 1 or 0), 'helper only for enabled callback protocols')
+            assert(not (flags == 0 and newTrace:find('info:', 1, true)), 'disabled protocols never inspect the stack')
+            helperCalls = helperCalls + newCounts.helper
             cases = cases + 1
           end
         end
       end
     end
   end
-  return cases, skipped
-`, 2);
-assert.deepEqual(frameworkIgnoreGateResults, [11520, 1920]);
+  -- A first sighting of a name costs one description (find + lower); every later call is a lookup.
+  -- Over the whole matrix the memo must come out far cheaper than validating and lowering every call.
+  for _, counter in ipairs({ 'valid', 'find' }) do
+    assert(newTotals[counter] * 4 < oldTotals[counter], counter .. ' work must drop to a fraction: '
+      .. newTotals[counter] .. ' vs ' .. oldTotals[counter])
+  end
+  assert(newTotals.lower < oldTotals.lower, 'lowering must only remain for enabled callback protocols')
+  return cases, helperCalls, oldTotals.valid - newTotals.valid
+`, 3);
+assert.equal(frameworkIgnoreGateResults[0], 2 * 4 * 10 * 8 * 23, 'case count');
+assert.ok(frameworkIgnoreGateResults[1] > 0 && frameworkIgnoreGateResults[2] > 0, 'the vector must reach the helper and save work');
 
 // isIgnoredEvent caches Wails' per-name answer (2026-10-02): every event a resource receives,
 // triggers or sends used to cost an export call. The cached helper must answer exactly what the
@@ -2808,7 +2876,7 @@ const ignoredEventCacheResults = runLuaVector(`
   local clock, exportCalls, configured, failing = 0, 0, {}, false
   local function originalGetGameTimer() return clock end
   local originalType, originalStringSub, originalStringLower = type, string.sub, string.lower
-  local originalPcall, originalStringGsub = pcall, string.gsub
+  local originalPcall, originalStringGsub, originalStringFind = pcall, string.gsub, string.find
   local trustedOxCallbackProtocol, trustedXlibCallbackProtocol, wailsRuntimeExportsReady = false, false, true
   local originalDebugGetInfo = nil
   local ignoredEventCache = { entries = {}, count = 0, resetAt = nil }

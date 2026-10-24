@@ -3379,6 +3379,63 @@ deployed/getestet.
   - **`provenance.classify` ist pro Chunk-Name gecacht** (höchstens 512 Namen, darüber wird gerechnet):
     das Ergebnis hängt nur vom Chunk-Namen und von Manifest-Daten ab, die genau einmal beim Laden
     gelesen werden. Wer künftig Klassifizierungs-Eingaben zur Laufzeit ändert, muss den Cache leeren.
+  - **Der Stack-Walk und die Eventnamen laufen über Zwischenspeicher (Stand 2026-10-23, zwei Runden, von Claude;
+    verlustfrei, nie unter Luraph oder auf einem FXServer gelaufen).** `provenance.check` ruft für einen Frame, dessen
+    Quelle und (Zeile, Funktionskopf) schon im Cache stehen, weder `classify` noch `frameVerdict` auf, liest die
+    Cache-Zeile direkt in Locals, prüft schlechte Klassen über eine Tabelle, hält den direkten Aufrufer in Locals und
+    merkt die Aufrufstellen zweistufig (Pfad, Zeile). Das frühere `accounted`-Flag ist entfallen: der direkte Aufrufer
+    ist an der Stelle, an der es gelesen wurde, immer schon eine der fünf akzeptierten Klassen (oder `runtime` bei
+    `allowRuntimeCaller`), das Flag konnte nie ein anderes Ergebnis liefern. `eventNameMemo.records` hält pro
+    Eventname genau eine Antwort (`false` ungültig, `true` gültig ohne Besonderheit, sonst ein Record mit `exact`,
+    `prefix`, `ox`, `xlib`, `export`, `rpc`); `validEventName`, `isCfxLocalExportEvent`, `installedRpcName` und der
+    statische Teil von `isIgnoredEvent` lesen nur noch diesen Record (höchstens 2048 Namen, nur Namen bis 160
+    Zeichen). Die Framework-Callback-Stack-Prüfung läuft wie vorher nur, wenn der Name zu einem **aktivierten**
+    Protokoll passt; die beiden Protokoll-Flags werden bei jedem Aufruf live gelesen, nie gecacht. Stack-Prüfung und
+    Wails-Export von `isIgnoredEvent` laufen unverändert bei jedem Aufruf. `managedCallerInfo` merkt sich, welche
+    rohen Chunk-Namen Dateien der eigenen Resource sind (`ownSourceFiles`, höchstens 512), die Zeilenprüfung läuft
+    weiter bei jedem Aufruf. `observationDetailKey` verlässt Nicht-Tabellen nach einem Typtest, `playerPedTarget` ist
+    auf dem Client direkt `clientPed`, `generateRoutingSignature` baut kein Closure pro Aufruf, und der Executor-Scan
+    liest mit `rawget` direkt (auf einer Tabelle wirft es nie). Gemessen in fengari als VM-Instruktionen pro Aufruf
+    (ein Proxy, kein Luraph-Wert), `f879692` → jetzt: lokales `TriggerEvent` 680 → 409, Net-Event-Handler 266 → 117,
+    bewachter Native 352 → 265, `TriggerServerEvent` 525 → 284 (mit aktiver Tokenisierung 592 → 347), `CreateThread`
+    350 → 263, je eigener Stack-Frame 62 → 43. `scripts/test-shared-provenance-walk.mjs` hält jede dieser Stellen gegen
+    den eingefrorenen alten Code (zufällige Stacks aus allen Frame-Arten inkl. Tail-Call-Wrapper und Cache-Reset
+    mitten im Walk, 9000 Namens-Operationen samt 6000-Namen-Flut, 2500 Aufrufer-Stacks, Detail-Werte samt
+    Zugriffsreihenfolge, 15 Uhrenverhalten, Executor-Umgebungen mit Metatables; 48 Mutationen), das Splice-Paar in
+    `test-shared-installer.mjs` zusätzlich Ergebnis und Stack-/Export-Spur von `isIgnoredEvent` über 14720 Fälle.
+    **Nicht gebaut, weil es Erkennung ändert (Owner-Entscheidung nach Regel Nr. 2):** (a) die Injection-Guard-Prüfung
+    pro Native wie bei den neun dynamischen Natives auf höchstens alle 250 ms drosseln (heute läuft für jeden Aufruf
+    einer bewachten Native ein voller Walk, auch bei Natives, die Skripte jeden Frame rufen, etwa `SetEntityHealth`;
+    ein injizierter Aufruf kurz nach einem ehrlichen bliebe dann ungesehen), (b) Slot-Wächter und
+    `InstalledGuardState`-Abfrage von 5 s auf 10 s (der Slot-Check ist der Großteil der rund 310 Instruktionen/s
+    Dauerlast pro instrumentierter Resource), (c) Executor-Scan von 5 s auf 10 s.
+    **Dritte Runde (2026-10-23, nur Performance, kein Takt und keine Erkennung angefasst).** Die Bereitschaftsprüfung
+    `wailsRuntimeBootstrapPending()` ist entfallen, ihr Ausdruck steht inline an den acht Wrappern, und der
+    `TriggerEvent`-Wrapper liest den Namens-Record einmal statt drei Funktionen zu rufen (`validEventName`,
+    `isCfxLocalExportEvent`, `isIgnoredEvent` bleiben für alle anderen Aufrufer). Unter Luraph kostet jeder gesparte
+    virtualisierte Aufruf mehr als die Instruktionszahl zeigt. `TriggerEvent` 409 → 356, ignoriert 101 → 61, Präfix 107 → 67,
+    `TriggerServerEvent` 347 → 335 (ohne Tokens 284 → 272), Net-Event-Handler 117 → 105. **Geprüft und am Boden:** die
+    Slot-Wächter-Schleife (~11 Instruktionen pro Slot, ~87 Slots, zwei Drittel der 1498 pro 5 s), der Stack-Walk pro Frame
+    (`tonumber` ist ein C-Aufruf, Inlining brächte nichts), der Server-Eingang tokenisierter Events (~200, der Rest ist
+    Replay-Schutz und Entschlüsselung), `ingress.js` (OpenSSL dominiert den Frame-Pfad), die Native-Reads der
+    500-ms-Spielerschleife (Natives sind billig, der Rest wäre geteilter Zustand über Yield-Grenzen). **Nicht gebaut:**
+    (d) die Replay-Tabelle des Servers in zwei Generationen statt O(n)-Aufräumen: die Haltezeit der Einträge würde sich
+    ändern (Sicherheitsverhalten), (e) die Anti-Backdoor-Exports `CheckInstalledConvarAccess`/`CheckInstalledHttpRequest`
+    durch einen Vorfilter in `shared.lua` sparen: das wäre ein Umbau der Detection mit doppelt geführter Musterliste.
+    **Werkzeug `scripts/diff-shared-real-lua.mjs <a|git:REV> <b|git:REV> [--mode plain|hostile] [--side client|server]`:**
+    fährt zwei Stände von `shared.lua` im echten Lua 5.4 (das `bench:client` baut) durch eine Szenario-Matrix (277 Client-,
+    321 Server-Szenarien: eigener, injizierter und gefälschter Code in allen Stack-Formen, Tail-Calls, Coroutinen,
+    Ereignisnamen jeder Art, Throttle-Wiederholungen, Executor-Namen, ersetzte Slots, tokenisierte Ankünfte mit Replay,
+    veraltetem und fehlendem Stempel) und vergleicht jeden Export-Aufruf samt Argumenten; `hostile` biegt vorab
+    `debug.getinfo`. `f879692`, `2985d1f` und `f424cdc` gegen diesen Stand: identisch in allen drei Modi. Selbsttest mit
+    vier absichtlich veränderten Kopien (Walk gekürzt: 56 Szenarien weichen ab, ein Verdikt ausgelassen: 1,
+    Präfix-Ignore weg: 40 Client und 42 Server, Replay-Prüfung weg: 9). Bewusst nicht in `test:security`: der
+    Vergleichsstand ist eine wandernde Revision.
+  - **Die NUI liest den Game-Canvas nur im DevMode zurück (Stand 2026-10-23, von Claude).** Der 5-s-Health-Check von
+    `web/ui.js` (fünf `drawImage`/`getImageData`-Proben vom WebGL-Canvas, ein GPU-Synchronpunkt) lieferte sein Ergebnis
+    nur an die Konsole (`lastHealthCheckOk` wird nirgends gelesen) und läuft jetzt nur bei `window.__wailsDevMode ===
+    true`. Der „context lost“-Hinweis und die Proben beim Capture-Aufbau (`waitForGameViewFrame`, Screenshot-Pfad) sind
+    unverändert. Wirkung nur auf die Konsole eines Spielers ohne DevMode; nie auf einem echten Client gemessen.
   - **Grenzen:** Aufrufe über Exports anderer Resources laufen in deren Lua-State und zeigen dort nur
     deren Frames. Code in Machos isolierter Runtime (`MachoIsolatedInject`) und Hooks unterhalb von Lua
     sieht keine Stack-Prüfung. Fehlalarm-Risiko: Code, der per `load()` ohne Chunk-Namen oder aus nicht
