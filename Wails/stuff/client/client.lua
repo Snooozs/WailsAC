@@ -7469,6 +7469,7 @@ Trusted.pickupSliceCount = function(total, elapsedMs, periodMs)
     if elapsedMs >= periodMs then return total end
     return Trusted.math.floor(total * elapsedMs / periodMs)
 end
+Trusted.PICKUP_WARMUP_CYCLES = 3
 Trusted.WEAPON_COMPONENT_SLICES = 5
 Trusted.weaponComponentSliceEnd = function(cursor, total) LPH_ATTRIBUTES(VM(NONE))
     local last = cursor + Trusted.math.floor((total + Trusted.WEAPON_COMPONENT_SLICES - 1) / Trusted.WEAPON_COMPONENT_SLICES) - 1
@@ -15087,13 +15088,27 @@ end)
                             pickupCount = Trusted.pickupSliceCount(
                                 pickupTotal, (detectionNow - state.pickupNextCheckAt) % 4294967296, 10000
                             )
+                            local pickupCap = Trusted.math.floor(
+                                (pickupTotal + Trusted.PICKUP_WARMUP_CYCLES - 1) / Trusted.PICKUP_WARMUP_CYCLES
+                            )
+                            if pickupCount > pickupCap then pickupCount = pickupCap end
                         end
                         if state.pickupNextCheckAt == 0 then
                             state.pickupCursor = 0
                             state.pickupNextCheckAt = detectionNow
+                            state.pickupWarmupLeft = Trusted.PICKUP_WARMUP_CYCLES
+                            state.pickupWarmupDone = 0
                         elseif pickupCount > 0 then
                             state.pickupNextCheckAt = (state.pickupNextCheckAt
                                 + Trusted.math.floor(pickupCount * 10000 / pickupTotal)) % 4294967296
+                        end
+                        if (state.pickupWarmupLeft or 0) > 0 and pickupTotal > 0 then
+                            pickupCount = Trusted.math.floor(
+                                (pickupTotal - state.pickupWarmupDone + state.pickupWarmupLeft - 1) / state.pickupWarmupLeft
+                            )
+                            state.pickupWarmupDone = state.pickupWarmupDone + pickupCount
+                            state.pickupWarmupLeft = state.pickupWarmupLeft - 1
+                            state.pickupNextCheckAt = detectionNow
                         end
                         local pickupCursor = state.pickupCursor or 0
                         for step = 0, pickupCount - 1 do

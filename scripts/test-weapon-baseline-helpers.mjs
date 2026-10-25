@@ -273,9 +273,9 @@ for (const [label, mutated] of [
 }
 
 // 4: the pickup suppression slice. The shipped block (cut out of the sampler) runs against a clock with irregular
-// cycle lengths: the first pass applies every hash, afterwards each hash is switched off again about every 10s and
-// a cycle never does more than its share; a long stall catches up in one go, and a reset (pickupNextCheckAt = 0)
-// starts a full pass again.
+// cycle lengths: the first pass (and the pass after a reset, pickupNextCheckAt = 0) is spread over
+// PICKUP_WARMUP_CYCLES cycles instead of one frame, afterwards each hash is switched off again about every 10s and
+// a cycle never does more than its share; a long stall is paid back at the same capped rate, never in one cycle.
 const sliceSource = between("local pickupTotal = #state.pickupHashes", "state.pickupSuppressionApplied = true");
 const sliceHelper = between("Trusted.pickupSliceCount = function", "Trusted.ExportRegistrations = {}");
 const sliceScenario = (block, helper) => `${prelude}
@@ -301,10 +301,19 @@ local function cycle()
   maxPerCycle = math.max(maxPerCycle, perCycle)
   return perCycle
 end
+local WARM = Trusted.PICKUP_WARMUP_CYCLES
+local warmCap = math.floor((TOTAL + WARM - 1) / WARM)
 local first = cycle()
-assert(first == TOTAL, 'first pass applies every hash, got ' .. first)
-maxPerCycle = 0
+assert(first == warmCap, 'the first pass is spread: expected ' .. warmCap .. ', got ' .. first)
 local total = first
+for _ = 2, WARM do
+  detectionNow = detectionNow + 800 + rand(500)
+  local share = cycle()
+  assert(share <= warmCap, 'a warm-up cycle never exceeds its share, got ' .. share)
+  total = total + share
+end
+assert(total == TOTAL, 'the warm-up covers every hash exactly once, got ' .. total)
+maxPerCycle = 0
 for step = 1, 90 do
   detectionNow = detectionNow + 800 + rand(500)
   total = total + cycle()
@@ -312,35 +321,54 @@ end
 local covered = 0
 for i = 1, TOTAL do if lastApplied[i] and detectionNow - lastApplied[i] <= 11500 then covered = covered + 1 end end
 local gapBeforeStall, peakBeforeStall = maxGap, maxPerCycle
--- a stall: 40s without a cycle catches up in one go
+-- a stall: 40s without a cycle is paid back at the capped rate, over several cycles
 detectionNow = detectionNow + 40000
 local stall = cycle()
--- a reset starts a full pass again
+local stallCycles, stallSum = 1, stall
+while stallSum < TOTAL * 2 and stallCycles < 20 do
+  detectionNow = detectionNow + 800 + rand(500)
+  local share = cycle()
+  if share > stall then stall = share end
+  stallSum = stallSum + share
+  stallCycles = stallCycles + 1
+end
+-- a reset starts a spread pass again: three cycles, every hash once
 state.pickupNextCheckAt = 0
 detectionNow = detectionNow + 1000
-local afterReset = cycle()
-return table.concat({ total, math.floor(gapBeforeStall), peakBeforeStall, covered, stall, afterReset }, ',')
+local afterReset, resetSum = cycle(), 0
+resetSum = afterReset
+for _ = 2, WARM do
+  detectionNow = detectionNow + 800 + rand(500)
+  local share = cycle()
+  if share > afterReset then afterReset = share end
+  resetSum = resetSum + share
+end
+return table.concat({ total, math.floor(gapBeforeStall), peakBeforeStall, covered, stall, afterReset, warmCap, resetSum }, ',')
 `;
 {
-  const [total, maxGap, maxPerCycle, covered, stall, afterReset] = run(sliceScenario(sliceSource, sliceHelper), "slice").split(",").map(Number);
+  const [total, maxGap, maxPerCycle, covered, stall, afterReset, warmCap, resetSum] = run(sliceScenario(sliceSource, sliceHelper), "slice").split(",").map(Number);
   // ~99 s of cycles at ~1.05s: every hash about 9.9 times, plus the first full pass
   assert.ok(total >= 305 * 9 && total <= 305 * 11.5, `each hash is re-applied about every 10s (calls ${total})`);
   assert.ok(maxGap <= 11500, `no hash waits much longer than its 10s period (${maxGap}ms)`);
   assert.ok(maxPerCycle <= 305 * 1.4 / 10 + 2, `a cycle does only its share (${maxPerCycle})`);
   assert.equal(covered, 305, "every hash was applied within the last 11.5s");
-  assert.equal(stall, 305, "a 40s stall catches up in one cycle");
-  assert.equal(afterReset, 305, "a reset starts a full pass again");
+  assert.equal(warmCap, 102, "three warm-up cycles over 305 hashes");
+  assert.ok(stall <= warmCap, `a 40s stall is paid back at the capped rate, not in one cycle (${stall})`);
+  assert.ok(afterReset <= warmCap, `a reset spreads its full pass (${afterReset})`);
+  assert.equal(resetSum, 305, "a reset still covers every hash within the warm-up");
   for (const [label, mutatedSource, mutatedHelper] of [
     ["the slice forgets to advance the cursor", sliceSource.replace(/if pickupTotal > 0 then state\.pickupCursor = [^\n]*\n/, ""), sliceHelper],
     ["the slice runs twice as fast", sliceSource, sliceHelper.replace("total * elapsedMs / periodMs", "total * elapsedMs * 2 / periodMs")],
-    ["the slice never catches up", sliceSource, sliceHelper.replace("if elapsedMs >= periodMs then return total end\n", "")],
+    ["a reset applies everything at once", sliceSource.replace("state.pickupWarmupLeft = Trusted.PICKUP_WARMUP_CYCLES", "state.pickupWarmupLeft = 1"), sliceHelper],
+    ["a stall is paid back in one cycle", sliceSource.replace("if pickupCount > pickupCap then pickupCount = pickupCap end", ""), sliceHelper],
+    ["the warm-up forgets to count what it applied", sliceSource.replace("state.pickupWarmupDone = state.pickupWarmupDone + pickupCount", ""), sliceHelper],
   ]) {
     assert.ok(mutatedSource !== sliceSource || mutatedHelper !== sliceHelper, `mutation did not apply: ${label}`);
     let caught = false;
     try {
-      const [mTotal, mGap, mPer, mCovered, mStall, mReset] = run(sliceScenario(mutatedSource, mutatedHelper), label).split(",").map(Number);
-      caught = !(mTotal >= 305 * 9 && mTotal <= 305 * 11.5 && mGap <= 11500 && mCovered === 305 && mStall === 305 && mReset === 305
-        && mPer <= 305 * 1.4 / 10 + 2);
+      const [mTotal, mGap, mPer, mCovered, mStall, mReset, mCap, mResetSum] = run(sliceScenario(mutatedSource, mutatedHelper), label).split(",").map(Number);
+      caught = !(mTotal >= 305 * 9 && mTotal <= 305 * 11.5 && mGap <= 11500 && mCovered === 305 && mStall <= mCap && mReset <= mCap
+        && mResetSum === 305 && mPer <= 305 * 1.4 / 10 + 2);
     } catch {
       caught = true;
     }
@@ -348,4 +376,4 @@ return table.concat({ total, math.floor(gapBeforeStall), peakBeforeStall, covere
   }
 }
 
-console.log("Weapon baseline helpers: PASS (400 random scans identical to the previous loops, hash cache identical and cheaper, pickup slice keeps the 10s period, 11 mutations caught)");
+console.log("Weapon baseline helpers: PASS (400 random scans identical to the previous loops, hash cache identical and cheaper, pickup slice keeps the 10s period and spreads resets and stalls, 13 mutations caught)");

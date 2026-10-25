@@ -480,7 +480,11 @@ assert.match(client, /'speed-hack:' \.\. action, 3, 12000/);
   assert.match(client, /state\.weaponDamageNextCheckAt = \(detectionNow \+ \(state\.weaponDamageNextCheckAt == 0 and \d+ or 9500\)\) % 4294967296/);
 }
 // The pickup suppression is sliced over the cycles (about every hash once per 10s) instead of ~300 guarded calls in one
-// cycle: the first pass after arming applies all of them, the cursor walks round, and the period stays 10s.
+// cycle: the first pass after arming (and after a reset) is spread over PICKUP_WARMUP_CYCLES cycles instead of one frame,
+// a stall is paid back at the same capped rate, the cursor walks round, and the period stays 10s.
+assert.match(client, /Trusted\.PICKUP_WARMUP_CYCLES = 3/);
+assert.match(client, /state\.pickupWarmupLeft = Trusted\.PICKUP_WARMUP_CYCLES/);
+assert.match(client, /if pickupCount > pickupCap then pickupCount = pickupCap end/);
 assert.match(client, /Trusted\.pickupSliceCount\(\s*pickupTotal, \(detectionNow - state\.pickupNextCheckAt\) % 4294967296, 10000\s*\)/);
 assert.match(client, /for step = 0, pickupCount - 1 do\s*\n\s*local index = \(pickupCursor \+ step\) % pickupTotal \+ 1/);
 assert.match(client, /\+ Trusted\.math\.floor\(pickupCount \* 10000 \/ pickupTotal\)\) % 4294967296/);

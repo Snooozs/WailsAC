@@ -5307,8 +5307,19 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    der Löwenanteil der ~5,8 ms. Jetzt trägt jeder Zyklus seinen Anteil (`Trusted.pickupSliceCount`, Cursor
    `state.pickupCursor`, `pickupNextCheckAt` ist nun die Zeit, bis zu der die Hashes abgearbeitet sind und rückt um genau die
    Zeit vor, für die die Hashes stehen): jeder Hash wird weiter etwa alle 10 s gesetzt, der erste Durchlauf nach dem Armieren
-   oder einem Reset (`pickupNextCheckAt == 0`) setzt wie bisher alle sofort, ein langer Stall holt alles in einem Zyklus
-   nach. Der Aufruf bleibt ein direkter, literaler `togglePickupForPlayer(playerId, state.pickupHashes[index], false)`.
+   oder einem Reset (`pickupNextCheckAt == 0`) setzte alle sofort, ein langer Stall holte alles in einem Zyklus nach
+   *(überholt am 2026-10-25, siehe unten)*. Der Aufruf bleibt ein direkter, literaler
+   `togglePickupForPlayer(playerId, state.pickupHashes[index], false)`.
+   **Der Durchlauf nach Armieren, Reset und Stall ist ebenfalls verteilt (2026-10-25, Owner-Auftrag; Detection-Logik nach Regel Nr. 2 mit
+   bestätigtem Risiko; nie auf FXServer/Client gelaufen, nicht ausgerollt).** Ursache der Messung: eine Aufnahme des Dev-Builds zeigte
+   35 Läufe von `legacy:pickups` mit im Schnitt 3,75 ms und einmal 30,2 ms (bei 183 Hashes, 115 Waffen- plus 68 weitere Pickups); im Dev-Build
+   kostet jeder Aufruf der geschützten Native die 25-Frame-Stack-Prüfung (`gatherStack` + `validateNativeCallStack`, ~100 µs; im Luraph-Build
+   entfällt sie). Jetzt: nach `pickupNextCheckAt == 0` läuft ein **Warm-up** über `Trusted.PICKUP_WARMUP_CYCLES` (3) Zyklen mit
+   `ceil(Rest / Zyklen übrig)` Hashes pro Zyklus (`state.pickupWarmupLeft`/`pickupWarmupDone`), danach der normale 10-s-Umlauf; ein Stall
+   zahlt mit demselben Deckel pro Zyklus zurück (`ceil(Gesamt / 3)`), nie in einem Zyklus. Die Folge ist eine kurze Lücke: nach einem Reset
+   sind bis zu ~6 s lang noch nicht alle Pickup-Typen unterdrückt (vorher sofort). Es ist keine Ban-Logik, ein Fehlban entsteht dadurch
+   nicht. `Trusted.PICKUP_WARMUP_CYCLES` auf 5 gäbe den flachsten Verlauf (dann ≤ ~10 s Lücke). Das Abschalten von `AntiPickupSpawn` stellt
+   weiterhin alle Hashes in einem Zug zurück (selten, nicht angefasst). Test: `test-weapon-baseline-helpers.mjs` (Abschnitt 4).
    Bench (Instruktions-Proxy, Idle-Spieler): größter `legacyMain`-Frame 82.900 → 39.100 Instruktionen. Nicht angefasst, weil
    in der Aufnahme nicht auffällig: `noClipLegacy`/`noClipV1V15`/`freeCam` (steady < 3 ms), die 12-/13-ms-Ausreißer von
    `antiPlayerCrasher` und der `legacyLocalGuard`-Fence (beide exakt im globalen Stall bei 148 s, in dem auch `monitor`

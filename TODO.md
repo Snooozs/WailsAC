@@ -431,7 +431,9 @@
       Freecam-/Noclip-/Waffen-/Fahrzeug-Menü wird weiter gemeldet; (4) im DevMode taucht kein dauerndes Abbrechen des Zyklusrests auf
       (`sliceReady` liefert nur bei Ped-/Tod-/Übergangswechsel `false`); (5) der Gameplay-Puls rückt weiter vor (kein
       „gameplay pulse“-Kick beim Join); (6) Resmon/Profil nach einem Ladebildschirm-Hänger: die Worker verteilen sich wieder auf ihre
-      Slots, kein Burst. Rückweg: in `legacyMain` die Scheiben wieder zu einem Körper zusammenfügen und die drei Waits auf den alten
+      Slots, kein Burst; (7) `AntiPickupSpawn` (Warm-up über 3 Zyklen, Stall-Deckel): nach Respawn/Policy-Wechsel kein einzelner
+      `legacy:pickups`-Block über ~10 ms mehr (Dev-Build) bzw. über 1 ms (Luraph), und nach einem Reset sind die Pickups binnen ~6 s
+      unterdrückt (einem Menü Pickups spawnen und einsammeln lassen). Rückweg: in `legacyMain` die Scheiben wieder zu einem Körper zusammenfügen und die drei Waits auf den alten
       `math.random`-Takt stellen (Commit-Body und AGENTS.md „Slot-Raster“).
 - [ ] **Messprotokoll für das, was in Wails' Lua-Profil nicht vorkommt (Stand 2026-10-22).** (1) `shared.lua` je Resource:
       Testserver mit 50–100 Lua-Resources starten, `profiler record 5000` im DevMode, die `tick (<Resource>)`-Zeilen nach
