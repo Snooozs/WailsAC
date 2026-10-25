@@ -5481,14 +5481,16 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      Livetest-Punkt in TODO.md gilt auch hierfür.
      *(Die Takte dieser drei Worker sind seit 2026-10-25 durch das Slot-Raster unten abgelöst: Periode und Wirkung bleiben, die Phase ist fest.)*
 
-   **Slot-Raster und `legacyMain` in fünf Scheiben (2026-10-25, Owner-Auftrag nach Regel Nr. 2 mit Doppelbestätigung; nie auf einem
+   **Slot-Raster und `legacyMain` in sechs Scheiben (2026-10-25, Owner-Auftrag nach Regel Nr. 2 mit Doppelbestätigung; nie auf einem
    FXServer, Client oder Luraph-Build gelaufen; nicht ausgerollt, kein Deploy).** `legacyMain`, `noClipV1V15` und `noClipLegacy` liefen
    mit derselben ~2-s-Periode und je eigenem, unabhängigem Jitter; ihre Phasen driften nur langsam auseinander, deshalb landeten sie
    minutenlang im selben Frame (die 2-s-Spitze).
    * **Raster.** `Trusted.GAMEPLAY_SLOTS` (client.lua, hinter `GAMEPLAY_SAMPLE_BATCH_MS`) und `Trusted.newSlotClock(slotMs)`: ein
      festes 2-s-Raster (`periodMs`), pro Worker ein Slot, Jitter (±100 ms) nur **innerhalb** des Slots, so dass er sich nicht
-     aufsummiert; die Raster-Phase (`phaseMs`) ist pro Sitzung zufällig, die Abstände der Slots sind fest. Slots in ms: `legacyMovement` 0,
-     `noClipV1V15` 285, `legacyPed` 570, `noClipLegacy` 855, `legacyWeapons` 1140, `legacySession` 1425, `legacyVehicle` 1710.
+     aufsummiert; die Raster-Phase (`phaseMs`) ist pro Sitzung zufällig, die Abstände der Slots sind fest. Slots in ms (acht, 250 auseinander): `legacyMovement` 0,
+     `noClipV1V15` 250, `legacyPed` 500, `noClipLegacy` 750, `legacyWeaponScan` 1000, `legacyWeaponHits` 1250, `legacySession` 1500,
+     `legacyVehicle` 1750. Der Abstand zweier Slots muss mindestens `2 * jitterMs + 50` betragen (der Test pinnt das); mit acht Slots ist
+     die Tabelle damit voll, ein neunter Slot bräuchte weniger Jitter.
      `clock.cycle()` liefert die Wartezeit bis zum nächsten Zyklus-Slot (`due += periodMs`, nicht „jetzt + Zufall“); verpasst ein Worker
      seinen Slot um mehr als `lateToleranceMs` (120, unter der halben Slot-Distanz), springt er auf den nächsten Slot statt Zyklen
      nachzuholen (ein 30-s-Hänger gibt keinen Burst); liefert der Timer 0, fällt die Wartezeit auf 2 s ± Jitter zurück.
@@ -5496,12 +5498,13 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      1,8–2,2 s** (vorher 1,9–2,1 s bzw. 1,7–2,3 s): jede an die Abtastrate gekoppelte Schwelle (Falle Nr. 5) muss weiter dagegen
      bestehen; die Tests leiten den Worst-Case aus `GAMEPLAY_SLOTS` ab (`scripts/gameplay-slots-helper.mjs`, `slotPoll`), nicht mehr aus
      einem `math.random(a, b)`. Ein neuer Worker im 2-s-Takt bekommt einen Slot in der Tabelle, keinen eigenen Zufallstakt.
-   * **Scheiben.** `legacyMain` bleibt **ein** Worker mit einem Fence-Zyklus und einem Commit; die 25 Abschnitte laufen in fünf
+   * **Scheiben.** `legacyMain` bleibt **ein** Worker mit einem Fence-Zyklus und einem Commit; die 25 Abschnitte laufen in sechs
      Scheiben nach Thema, die Reihenfolge der Abschnitte ist die alte, nur `voice` zieht nach vorn: (1) Bewegung: `setup`, `movement`,
      `speedHack`, `freeCam`; (2) Ped: `invisible`, `invincible`, `health`, `animation`, `combatProofs`, `spectateJumpStamina`,
-     `pedChecks`; (3) Waffen: `pickups`, `weaponScan`, `weaponHeld`, `weaponDamage`, `hitbox` (die Waffen-Vorablesung läuft am Anfang
-     dieser Scheibe); (4) Executor/Session: `executorApi`, `nativeHookSpoof`, `eventBlock`, `soloSession`, `voice`; (5) Fahrzeug und
-     Welt: `vehicleMods`, `inVehicle`, `vehiclePool` (mit dem Ped-/Objekt-Pool-Scan), `isolatedVehicle`. Zwischen den Scheiben stehen
+     `pedChecks`; (3) Waffen-Scan: `pickups`, `weaponScan` (die Waffen-Vorablesung läuft am Anfang dieser Scheibe); (4) Waffen-Treffer:
+     `weaponHeld`, `weaponDamage`, `hitbox` (liest die gehaltene Waffe selbst, `selectedWeapon` ist nicht geteilt); (5) Executor/Session:
+     `executorApi`, `nativeHookSpoof`, `eventBlock`, `soloSession`, `voice`; (6) Fahrzeug und Welt: `vehicleMods`, `inVehicle`,
+     `vehiclePool` (mit dem Ped-/Objekt-Pool-Scan), `isolatedVehicle`. Zwischen den Scheiben stehen
      `resumeOnly`-Crossings **aus der Thread-Funktion** (der Fence bindet ein Resume an die Funktion, die das Ticket nahm, nie aus dem
      `pcall`). Scheibe 1 veröffentlicht `state`, `ped`, `playerId`, `dead`, `previousPed`, `transitionSettling` und `nativeTrigger` in
      `sliceSnapshot`; die Abschnittstexte selbst sind unverändert. **Jede weitere Scheibe beginnt mit `sliceReady()`:** Ped und
@@ -5509,16 +5512,20 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      der Rest des Zyklus übersprungen (fail-open, nie ein Ban; der Tail setzt wie bei der frühen Rückkehr in `setup` zurück), und
      `inVehicle`, `vehicle` und `detectionNow` werden frisch gelesen. Ein `return` in Scheibe 1 beendet den Zyklus wie früher, ein Fehler
      in einer Scheibe beendet ihn und geht als `cycleOk = false` an den Commit. Die Zuordnung der Variablen wurde mit dem echten `luac`
-     geprüft: die Upvalues der fünf Scheiben sind genau die des alten Körpers plus `sliceSnapshot`.
+     geprüft: die Upvalues der sechs Scheiben sind genau die des alten Körpers plus `sliceSnapshot`.
    * **Bench (nur Proxy, `bench:client -- --seconds 150 --compare HEAD`).** Größter `legacyMain`-Frame 50.580 → 33.180 Instruktionen,
      typische Scheibe ~16k; die schwere ist die Waffen-Scheibe in jedem zweiten Zyklus (Waffen-Scan alle ~4 s, mit etwa der Hälfte
      emulierter Natives). Virtualisierte Instruktionen gesamt +4,1 % (Prologe, `sliceReady`, vier zusätzliche Crossings pro Zyklus). Unter
-     Luraph und im Spiel ungemessen; ob die 2-s-Spitze dort verschwindet, zeigt erst eine Aufnahme.
+     Luraph und im Spiel ungemessen; ob die 2-s-Spitze dort verschwindet, zeigt erst eine Aufnahme. **Zweiter Schnitt (Waffen in Scan und
+     Treffer, am selben Tag):** größter `legacyMain`-Frame 33.160 → 29.740 (−10 %), virtualisiert +0,9 % gegenüber dem Fünf-Scheiben-
+     Stand. Die verbleibende Spitze ist der Waffen-Scan selbst (Basislinien-Durchlauf in `weaponScan`, alle ~4 s, etwa zwei Drittel
+     davon emulierte Natives): der Schnitt entlastet die Scheibe nur um `weaponHeld`/`weaponDamage`/`hitbox`. Weiter drücken ginge nur
+     über einen geteilten Basislinien-Durchlauf, den Prefetch gibt es dafür schon.
    * **Offen.** (1) Späte Scheiben arbeiten mit einem Zustand, der bis zu ~1,7 s jünger ist als `setup`; `sliceReady` fängt Ped-,
      Tod- und Übergangswechsel, nicht jeden anderen Zustand. (2) Nicht im Raster: `freeCam`, `internalCheat`, `aimBot`,
      `antiPlayerCrasher`, `resourceLiveness` und die Watchdogs (alle anders getaktet) sowie die Server-Schleifen (Heartbeat-Monitor,
-     Live-State-Broadcast bei 17–32 Spielern, je 2 s). (3) Die Waffen-Scheibe bleibt die größte; sie ließe sich in Scan und Treffer
-     teilen. (4) Die Phase springt einmalig, wenn `GetGameTimer` überläuft (harmlos). Tests: `scripts/test-gameplay-slots.mjs`
+     Live-State-Broadcast bei 17–32 Spielern, je 2 s). (3) Die Scheiben haben nach Zeilen sehr unterschiedliche Größe; die
+     Waffen-Scan-Scheibe (Scan alle ~4 s) und die Fahrzeug-Scheibe sind die schwersten, gemessen wurde nur der Proxy. (4) Die Phase springt einmalig, wenn `GetGameTimer` überläuft (harmlos). Tests: `scripts/test-gameplay-slots.mjs`
      (Slot-Tabelle, die ausgelieferte Uhr in einer echten Lua-VM inkl. Timer-Überlauf, 3,5-s- und 30-s-Hänger und Timer-Ausfall mit fünf
      abgelehnten Mutationen, Scheiben-Struktur), `scripts/legacy-main-harness.mjs` (Harness-Kopf für die Abschnitts-Vektoren in
      `test-server-authority` und `test-weapon-ownership`).

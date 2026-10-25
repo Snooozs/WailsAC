@@ -38,15 +38,15 @@ assert.equal(
   SECTIONS.length,
   "no section call may sit outside the body",
 );
-// the definition, one call per section, five slice cleanups and the cycle-tail cleanup
-assert.equal((client.match(/legacySection\(/g) || []).length, SECTIONS.length + 1 + 5 + 1, "legacySection is local to the legacyMain thread");
+// the definition, one call per section, six slice cleanups and the cycle-tail cleanup
+assert.equal((client.match(/legacySection\(/g) || []).length, SECTIONS.length + 1 + 6 + 1, "legacySection is local to the legacyMain thread");
 for (const index of siteIndexes) {
   assert.ok(bodyLines[index + 1] && !/^\s*(and\b|or\b|then\b|else\b|elseif\b|end\b|\.\.|,|\))/.test(bodyLines[index + 1]),
     "a section site must not sit in front of a continuation line");
 }
 
 const sliceCleanup = "if Trusted.PROFILER_SCOPES_ANY and legacySectionOpen then legacySection(nil) end";
-assert.equal(body.split(sliceCleanup).length - 1, 5, "each of the five slices closes its open section after the pcall");
+assert.equal(body.split(sliceCleanup).length - 1, 6, "each of the six slices closes its open section after the pcall");
 const cleanup = "            if Trusted.PROFILER_SCOPES_ANY and legacySectionOpen then legacySection(nil) end";
 const afterBody = thread.slice(bodyEnd);
 const cleanupAt = afterBody.indexOf(cleanup);

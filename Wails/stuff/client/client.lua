@@ -1245,8 +1245,8 @@ Trusted.GAMEPLAY_SAMPLE_BATCH_MS = 1000
 
 Trusted.GAMEPLAY_SLOTS = {
     periodMs = 2000, jitterMs = 100, lateToleranceMs = 120,
-    legacyMovement = 0, noClipV1V15 = 285, legacyPed = 570, noClipLegacy = 855,
-    legacyWeapons = 1140, legacySession = 1425, legacyVehicle = 1710,
+    legacyMovement = 0, noClipV1V15 = 250, legacyPed = 500, noClipLegacy = 750,
+    legacyWeaponScan = 1000, legacyWeaponHits = 1250, legacySession = 1500, legacyVehicle = 1750,
 }
 
 Trusted.newSlotClock = function(slotMs) LPH_ATTRIBUTES(PRESET(FAST))
@@ -15018,7 +15018,7 @@ end)
                 end
             end
             if proceed then
-                waitForGameplayDetection('legacyMain', slotClock.within(SLOTS.legacyWeapons - SLOTS.legacyMovement), true)
+                waitForGameplayDetection('legacyMain', slotClock.within(SLOTS.legacyWeaponScan - SLOTS.legacyMovement), true)
                 local weaponPrefetch = nil
                 do
                     local prefetchState = suite.states
@@ -15060,7 +15060,7 @@ end)
                 if sliceReady() then
                     local sliceOk, sliceResult = Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
                     local state, ped, playerId, dead = sliceSnapshot.state, sliceSnapshot.ped, sliceSnapshot.playerId, sliceSnapshot.dead
-                    local previousPed, transitionSettling, inVehicle = sliceSnapshot.previousPed, sliceSnapshot.transitionSettling, sliceSnapshot.inVehicle
+                    local transitionSettling = sliceSnapshot.transitionSettling
                     local detectionNow = native('GetGameTimer', 0)
                     if Trusted.PROFILER_SCOPES then legacySection('legacy:pickups') end
                     if enabled('AntiPickupSpawn') then
@@ -15330,7 +15330,22 @@ end)
                         state.weaponInventoryNextCheckAt = 0
                         state.weaponCatalog = nil
                     end
-
+                    return true
+                    end)
+                    cycleOk, proceed = sliceOk, sliceOk and sliceResult == true
+                    if not sliceOk then cycleError = sliceResult end
+                    if Trusted.PROFILER_SCOPES_ANY and legacySectionOpen then legacySection(nil) end
+                else
+                    proceed = false
+                end
+            end
+            if proceed then
+                waitForGameplayDetection('legacyMain', slotClock.within(SLOTS.legacyWeaponHits - SLOTS.legacyMovement), true)
+                if sliceReady() then
+                    local sliceOk, sliceResult = Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))
+                    local state, ped, playerId, dead = sliceSnapshot.state, sliceSnapshot.ped, sliceSnapshot.playerId, sliceSnapshot.dead
+                    local previousPed, inVehicle = sliceSnapshot.previousPed, sliceSnapshot.inVehicle
+                    local detectionNow = native('GetGameTimer', 0)
                     local selectedWeapon = native('GetSelectedPedWeapon', 0, ped)
                     if Trusted.PROFILER_SCOPES then legacySection('legacy:weaponHeld') end
                     local holding, weapon = false, selectedWeapon

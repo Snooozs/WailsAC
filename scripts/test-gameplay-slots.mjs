@@ -3,7 +3,7 @@
 //
 // legacyMain, noClipV1V15 and noClipLegacy ran at the same ~2 s period with independent jitter, so
 // their cycles landed in the same frame for minutes at a time. They now wake on a fixed 2 s grid with
-// one slot each, jitter only inside the slot, and legacyMain's 25 sections run in five thematic slices
+// one slot each, jitter only inside the slot, and legacyMain's 25 sections run in six thematic slices
 // on their own slots (the three workers stay separate threads, each with its own fence).
 //
 // Vectors:
@@ -42,9 +42,9 @@ const slot = (name) => {
 };
 const S = Object.fromEntries(
   ["periodMs", "jitterMs", "lateToleranceMs", "legacyMovement", "noClipV1V15", "legacyPed", "noClipLegacy",
-    "legacyWeapons", "legacySession", "legacyVehicle"].map((name) => [name, slot(name)]),
+    "legacyWeaponScan", "legacyWeaponHits", "legacySession", "legacyVehicle"].map((name) => [name, slot(name)]),
 );
-const order = ["legacyMovement", "noClipV1V15", "legacyPed", "noClipLegacy", "legacyWeapons", "legacySession", "legacyVehicle"];
+const order = ["legacyMovement", "noClipV1V15", "legacyPed", "noClipLegacy", "legacyWeaponScan", "legacyWeaponHits", "legacySession", "legacyVehicle"];
 for (let index = 1; index < order.length; index++) {
   assert.ok(S[order[index]] > S[order[index - 1]], `${order[index]} must come after ${order[index - 1]}`);
 }
@@ -55,7 +55,7 @@ const spacings = order.map((name, index) => {
   return next - S[name];
 });
 const minSpacing = Math.min(...spacings);
-assert.ok(minSpacing > 2 * S.jitterMs + 50, `slots ${minSpacing} ms apart must clear both jitters (${2 * S.jitterMs}) with margin`);
+assert.ok(minSpacing >= 2 * S.jitterMs + 50, `slots ${minSpacing} ms apart must clear both jitters (${2 * S.jitterMs}) by at least one slow frame (50 ms)`);
 assert.ok(S.lateToleranceMs < minSpacing / 2, "late tolerance must stay below half a slot spacing");
 // The old polls were 1.9-2.1 s (legacyMain, noClipV1V15) and 1.7-2.3 s (noClipLegacy): every threshold in
 // the workers was sized against those. The slot grid may not leave that envelope.
@@ -90,12 +90,11 @@ local Trusted = { math = { random = rng } }
 ${clock}
 local slots = Trusted.GAMEPLAY_SLOTS
 local FRAME, EXEC = 7, 1
-local names = { 'legacyMovement', 'noClipV1V15', 'legacyPed', 'noClipLegacy', 'legacyWeapons', 'legacySession', 'legacyVehicle' }
--- legacyMain: slices 1, 3, 5, 6, 7 on one clock; the two noClip workers on their own clocks.
+local names = { 'legacyMovement', 'noClipV1V15', 'legacyPed', 'noClipLegacy', 'legacyWeaponScan', 'legacyWeaponHits', 'legacySession', 'legacyVehicle' }
+-- legacyMain: six slices on one clock; the two noClip workers on their own clocks.
 local legacy = Trusted.newSlotClock(slots.legacyMovement)
 local v1 = Trusted.newSlotClock(slots.noClipV1V15)
 local nc = Trusted.newSlotClock(slots.noClipLegacy)
-local legacyOrder = { 'legacyPed', 'legacyWeapons', 'legacySession', 'legacyVehicle' }
 local wakes = {}   -- { name, time }
 local pending = {} -- name -> time
 local legacyStep = 0
@@ -127,8 +126,10 @@ while true do
     legacyStep = 0
     pending.legacyPed = quantize(now + legacy.within(slots.legacyPed - slots.legacyMovement))
   elseif pick == 'legacyPed' then
-    pending.legacyWeapons = quantize(now + legacy.within(slots.legacyWeapons - slots.legacyMovement))
-  elseif pick == 'legacyWeapons' then
+    pending.legacyWeaponScan = quantize(now + legacy.within(slots.legacyWeaponScan - slots.legacyMovement))
+  elseif pick == 'legacyWeaponScan' then
+    pending.legacyWeaponHits = quantize(now + legacy.within(slots.legacyWeaponHits - slots.legacyMovement))
+  elseif pick == 'legacyWeaponHits' then
     pending.legacySession = quantize(now + legacy.within(slots.legacySession - slots.legacyMovement))
   elseif pick == 'legacySession' then
     pending.legacyVehicle = quantize(now + legacy.within(slots.legacyVehicle - slots.legacyMovement))
@@ -144,7 +145,8 @@ end
 -- result: per name "min,max,count,maxPhaseDev" plus the smallest cross-worker gap
 local last, stats, minGap, lastWake = {}, {}, 1e18, nil
 local slotOf = { legacyMovement = slots.legacyMovement, noClipV1V15 = slots.noClipV1V15, legacyPed = slots.legacyPed,
-  noClipLegacy = slots.noClipLegacy, legacyWeapons = slots.legacyWeapons, legacySession = slots.legacySession,
+  noClipLegacy = slots.noClipLegacy, legacyWeaponScan = slots.legacyWeaponScan,
+  legacyWeaponHits = slots.legacyWeaponHits, legacySession = slots.legacySession,
   legacyVehicle = slots.legacyVehicle }
 local from = now - ${scenario.measureLastMs}
 for _, wake in ipairs(wakes) do
@@ -210,7 +212,7 @@ const checkSteady = (result, label) => {
     assert.ok(r.max <= S.periodMs + loose, `${label}: ${name} slowest interval ${r.max}`);
     assert.ok(r.dev <= S.jitterMs + FRAME + EXEC + 2, `${label}: ${name} drifted ${r.dev} ms off its slot`);
   }
-  assert.ok(result.gap >= 40, `${label}: two workers woke ${result.gap} ms apart`);
+  assert.ok(result.gap >= 30, `${label}: two workers woke ${result.gap} ms apart`);
 };
 
 const outcome = (clock, scenario, label) => {
@@ -291,7 +293,8 @@ for (const name of original) assert.equal(occurrences(name), 1, `${name} runs in
 const sliceMarkers = [
   /slotClock\.cycle\(\)\)/,
   /slotClock\.within\(SLOTS\.legacyPed - SLOTS\.legacyMovement\), true\)/,
-  /slotClock\.within\(SLOTS\.legacyWeapons - SLOTS\.legacyMovement\), true\)/,
+  /slotClock\.within\(SLOTS\.legacyWeaponScan - SLOTS\.legacyMovement\), true\)/,
+  /slotClock\.within\(SLOTS\.legacyWeaponHits - SLOTS\.legacyMovement\), true\)/,
   /slotClock\.within\(SLOTS\.legacySession - SLOTS\.legacyMovement\), true\)/,
   /slotClock\.within\(SLOTS\.legacyVehicle - SLOTS\.legacyMovement\), true\)/,
 ];
@@ -308,7 +311,8 @@ const sliceSections = cuts.map((start, index) => {
 assert.deepEqual(sliceSections, [
   ["setup", "movement", "speedHack", "freeCam"],
   ["invisible", "invincible", "health", "animation", "combatProofs", "spectateJumpStamina", "pedChecks"],
-  ["pickups", "weaponScan", "weaponHeld", "weaponDamage", "hitbox"],
+  ["pickups", "weaponScan"],
+  ["weaponHeld", "weaponDamage", "hitbox"],
   ["executorApi", "nativeHookSpoof", "eventBlock", "soloSession", "voice"],
   ["vehicleMods", "inVehicle", "vehiclePool", "isolatedVehicle"],
 ], "thematic slices");
@@ -326,11 +330,20 @@ for (let index = 1; index < cuts.length; index++) {
   );
   assert.match(slice, /proceed = false/, `slice ${index + 1} aborts the rest of the cycle when the world changed`);
 }
-// The weapon prefetch moved with the weapon slice and keeps its resumeOnly crossings.
-const weaponSlice = thread.slice(cuts[2], cuts[3]);
-assert.ok(weaponSlice.includes("local weaponPrefetch = nil"), "prefetch lives in the weapon slice");
-assert.ok(weaponSlice.indexOf("local weaponPrefetch = nil") < weaponSlice.indexOf("legacy:pickups"), "prefetch precedes the weapon sections");
+// The weapon prefetch moved with the weapon scan slice and keeps its resumeOnly crossings; the consumer
+// (weaponScan) and the prefetch are in the same slice, the hits slice reads the held weapon fresh.
+const weaponScanSlice = thread.slice(cuts[2], cuts[3]);
+assert.ok(weaponScanSlice.includes("local weaponPrefetch = nil"), "prefetch lives in the weapon scan slice");
+assert.ok(weaponScanSlice.indexOf("local weaponPrefetch = nil") < weaponScanSlice.indexOf("legacy:pickups"), "prefetch precedes the weapon sections");
 assert.ok(!thread.slice(0, cuts[2]).includes("weaponPrefetchSlice, job"), "prefetch no longer runs at the cycle start");
+assert.ok(!thread.slice(cuts[3]).includes("weaponPrefetch"), "the hits slice and later slices never touch the prefetch");
+const weaponHitsSlice = thread.slice(cuts[3], cuts[4]);
+assert.match(
+  weaponHitsSlice,
+  /local selectedWeapon = native\('GetSelectedPedWeapon', 0, ped\)\n\s+if Trusted\.PROFILER_SCOPES then legacySection\('legacy:weaponHeld'\) end/,
+  "the hits slice reads the selected weapon itself, right before it judges it",
+);
+assert.ok(!weaponScanSlice.includes("selectedWeapon"), "the scan slice must not use the selected weapon");
 // Slice 1 publishes exactly what the later slices read; a later slice never reads a name slice 1 did not publish.
 const published = new Set(["state", "ped", "playerId", "dead", "previousPed", "transitionSettling", "nativeTrigger"]);
 for (const name of published) {

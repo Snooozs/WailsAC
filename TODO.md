@@ -423,7 +423,7 @@
       Rückweg je Punkt: die Zahlen stehen im Commit-Body und in AGENTS.md. Zusätzlich für die Zwei-Sekunden-Runde: (7) eine Waffe, die
       ein Menü vergibt, wird nach etwa 4–9 s erkannt (zwei Sichtungen im Abstand von 4 s plus Server-Gnadenfrist); (8) ein schneller Flug
       oder eine Autofahrt mit Ladehänger löst keinen Teleport-Fund aus; (9) die Invisible-/AFK-/Night-Vision-Prüfungen laufen etwa alle 10 s.
-- [ ] **Slot-Raster und `legacyMain` in fünf Scheiben: Livetest (Stand 2026-10-25; Owner-Freigabe nach Regel Nr. 2; nur Lua-VM,
+- [ ] **Slot-Raster und `legacyMain` in sechs Scheiben: Livetest (Stand 2026-10-25; Owner-Freigabe nach Regel Nr. 2; nur Lua-VM,
       Bench und Quelltexttests, nie auf FXServer oder Luraph-Build).** Auf der Testbox mit Luraph-Build: (1) `profiler record` Client
       vorher/nachher: die 2-s-Spitze von `wails-body:legacyMain` ist weg und die Scheiben (`legacy:setup` bis `legacy:voice`)
       liegen verteilt, nicht im selben Frame mit `noClipV1V15`/`noClipLegacy` (DevMode-Scopes an); (2) ein ehrlicher Spieler ohne Menü
