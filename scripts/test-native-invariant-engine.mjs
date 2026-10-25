@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
+import { slotPoll } from "./gameplay-slots-helper.mjs";
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const readSource = (...parts) => fs.readFileSync(path.join(repoRoot, ...parts), "utf8").replace(/\r\n/g, "\n");
@@ -76,10 +77,10 @@ assert.doesNotMatch(invariantBlock, /RemoveAllPedWeapons|SetEntityCoords/);
 assert.match(client, /legacyNcStrike\('fall-config-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS,/);
 {
   const windowMs = Number(/local LEGACY_NC_CONFIRM_WINDOW_MS = (\d+)/.exec(client)?.[1]);
-  const poll = /waitForGameplayDetection\(\s*'noClipLegacy',\s*Trusted\.math\.random\((\d+), (\d+)\)/.exec(client);
+  const poll = /waitForGameplayDetection\('noClipLegacy', slotClock\.cycle\(\)\)/.test(client) ? slotPoll(client) : null;
   assert.ok(Number.isInteger(windowMs), 'the legacy confirmation window must stay greppable');
   assert.ok(poll, "noClipLegacy's poll must stay greppable");
-  const worstCase = 2 * Number(poll[2]);
+  const worstCase = 2 * poll.maxMs;
   assert.ok(
     windowMs > worstCase,
     `a ${windowMs}ms window cannot confirm three hits that take up to ${worstCase}ms to arrive`,

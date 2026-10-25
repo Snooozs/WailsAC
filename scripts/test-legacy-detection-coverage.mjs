@@ -9,6 +9,7 @@ import {
   LEGACY_RUNTIME_SUPPLEMENTAL_KEYS,
   LEGACY_SPECIAL_PATH_MATRIX,
 } from "./legacy-detection-matrix.mjs";
+import { slotPoll } from "./gameplay-slots-helper.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 // Every source goes through one normaliser. Several assertions below match multi-line string
@@ -52,10 +53,8 @@ const weaponBaselineLimits = (() => {
 // or after scanIntervalMs, so the real period is a whole number of cycles. Every relationship below
 // is stated against that real period, derived from the source, never against the constant itself.
 const weaponScanCadence = (() => {
-  const wait = /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\((\d+), (\d+)\)\)/.exec(client);
-  assert.ok(wait, "legacyMain's cycle wait must stay greppable in client.lua");
-  const cycleMinMs = Number(wait[1]);
-  const cycleMaxMs = Number(wait[2]);
+  assert.match(client, /waitForGameplayDetection\('legacyMain', slotClock\.cycle\(\)\)/, "legacyMain's cycle wait must stay greppable in client.lua");
+  const { minMs: cycleMinMs, maxMs: cycleMaxMs } = slotPoll(client);
   // Fewest and most cycles that can pass before a scan is due (cycle length varies between min and max).
   const fewestCycles = Math.ceil(weaponBaselineLimits.scanIntervalMs / cycleMaxMs);
   const mostCycles = Math.ceil(weaponBaselineLimits.scanIntervalMs / cycleMinMs);
@@ -657,13 +656,10 @@ assert.ok(speedStrike, "the SpeedHack confirm call must remain greppable");
   // Both read from the source, never restated here. These used to be literals mirroring the
   // shipped values, which is the same drift trap the numbers themselves are: halving the poll or
   // the gate left the assertion passing against a cadence the client no longer runs at.
-  const legacyTick = client.match(
-    /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\(\d+, (\d+)\)\)/,
-  );
-  assert.ok(legacyTick, "legacyMain must keep a randomized poll interval");
+  assert.match(client, /waitForGameplayDetection\('legacyMain', slotClock\.cycle\(\)\)/, "legacyMain must keep a jittered slot poll");
   const speedGate = client.match(/state\.speedNextCheckAt = \(speedNow \+ (\d+)\)/);
   assert.ok(speedGate, "the SpeedHack lane must keep its own gate");
-  const workerTickMaxMs = Number(legacyTick[1]);
+  const workerTickMaxMs = slotPoll(client).maxMs;
   const gateMs = Number(speedGate[1]);
   // A check happens on the first tick at or after the gate expires, so the worst case is the gate
   // plus a whole tick.
@@ -1003,7 +999,7 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   assert.match(blocked.slice(0, 600), /localEventDispatchActive\[eventName\] ~= true\s*then\s*reportForeignLocalTrigger\(eventName\)\s*return true\s*end\s*return false/);
   const guarded = sharedLua.slice(sharedLua.indexOf('local function guardedClientHandler(eventName, callback)'));
   // The blocked branch may log the drop (diagnostics only), but must still return without the callback.
-  assert.match(guarded.slice(0, 1800), /if clientNetworkEvents\[eventName\] == true\s*and not isIgnoredEvent\(eventName\)\s*and not authoritativeServerCallback\(\)\s*and foreignLocalDispatchBlocked\(eventName\)\s*then\s*(?:dropDiagnostics\.report\([^\n]*\)\s*)?return\s*end\s*return callback\(\.\.\.\)/);
+  assert.match(guarded.slice(0, 1800), /if clientNetworkEvents\[eventName\] == true\s*and not authoritativeServerCallback\(\)\s*and not isIgnoredEvent\(eventName\)\s*and foreignLocalDispatchBlocked\(eventName\)\s*then\s*(?:dropDiagnostics\.report\([^\n]*\)\s*)?return\s*end\s*return callback\(\.\.\.\)/);
 }
 
 // AntiExecutorApi / AntiThreadInjection: shared.lua and the client agree on the executor API names,

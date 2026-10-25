@@ -10,6 +10,7 @@ import { Worker } from "node:worker_threads";
 import luaparse from "luaparse";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 import { installDevShim } from "./lph-dev-shim.mjs";
+import { slotPoll } from "./gameplay-slots-helper.mjs";
 installDevShim(lauxlib);
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -9699,11 +9700,12 @@ assert.match(teleportContinuityBlock, /observedSpeed \* \(envelopeElapsedMs \/ 1
 // numbers from the source and assert the relationship instead of pinning two magic constants
 // that can drift apart silently.
 {
-  const legacyMainPoll = client.match(
-    /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\((\d+), (\d+)\)\)/,
+  assert.match(
+    client,
+    /waitForGameplayDetection\('legacyMain', slotClock\.cycle\(\)\)/,
+    "legacyMain must keep a jittered slot poll interval",
   );
-  assert(legacyMainPoll, "legacyMain must keep a jittered numeric poll interval");
-  const slowestPollMs = Number(legacyMainPoll[2]);
+  const slowestPollMs = slotPoll(client).maxMs;
   const envelopeCapMs = Number(
     teleportContinuityBlock.match(/Trusted\.math\.min\(elapsedMs, (\d+)\)/)[1],
   );
@@ -11567,7 +11569,7 @@ assert.match(noclipDraft, /if preserveEvidence == true then return end/);
 assert.match(noclipDraft, /resetCurrentNoClip\(ped, true\)/);
 assert.match(
   noclipDraft,
-  /waitForGameplayDetection\(\s*'noClipV1V15',\s*Trusted\.math\.random\(1900, 2100\)[\s\S]*local noClipActive = isDetectionEnabled\('NoClip'\)[\s\S]*commitGameplayDetection\('noClipV1V15'[\s\S]*Trusted\.Citizen\.Wait\(9000\)/,
+  /waitForGameplayDetection\('noClipV1V15', slotClock\.cycle\(\)\)[\s\S]*local noClipActive = isDetectionEnabled\('NoClip'\)[\s\S]*commitGameplayDetection\('noClipV1V15'[\s\S]*Trusted\.Citizen\.Wait\(9000\)/,
   "NoClip must decide policy after its trusted boundary and retain a post-commit disabled idle",
 );
 assert.match(predecessorNoClip, /local noClipActive = legacyNcEnabled\(\)/);
@@ -11578,7 +11580,7 @@ assert.match(
   "a live ped generation change must preserve legacy NoClip movement continuity",
 );
 assert.doesNotMatch(client, /waitForNoClipActivation/);
-assert.match(client, /waitForGameplayDetection\('legacyMain', Trusted\.math\.random\(1900, 2100\)\)/);
+assert.match(client, /waitForGameplayDetection\('legacyMain', slotClock\.cycle\(\)\)/);
 // Before admission luaMenu only cycles (1s, no check) so the gameplay pulse cannot hold a join.
 assert.match(
   client,
@@ -13608,12 +13610,12 @@ lua.lua_close(txAdminVehicleAuthorizationVm);
 const isolatedVehicleProtection = blockBetween(
   client,
   "if isolatedOn and firstObservedVehicle",
-  "if enabled('AntiVoiceExploits') then",
+  "                    return true\n                    end)\n                    cycleOk, proceed = sliceOk",
 );
 const clientVehiclePopulationBoundary = blockBetween(
   client,
   "local owner = (magnetoOn or attachOn or isolatedOn)",
-  "if enabled('AntiVoiceExploits') then",
+  "                    return true\n                    end)\n                    cycleOk, proceed = sliceOk",
 );
 assert.match(
   clientVehiclePopulationBoundary,
@@ -13633,7 +13635,7 @@ assert.match(
 const isolatedDriverVehicleProtection = blockBetween(
   client,
   "if enabled('AntiSpawnIsolatedVehicles') and inVehicle then",
-  "if enabled('AntiVoiceExploits') then",
+  "                    return true\n                    end)\n                    cycleOk, proceed = sliceOk",
 );
 assert.match(
   isolatedDriverVehicleProtection,

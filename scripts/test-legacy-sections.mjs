@@ -9,8 +9,8 @@ const client = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", impor
 const SECTIONS = [
   "setup", "movement", "speedHack", "freeCam", "invisible", "invincible", "health", "animation",
   "combatProofs", "spectateJumpStamina", "pedChecks", "pickups", "weaponScan", "weaponHeld", "weaponDamage",
-  "hitbox", "executorApi", "nativeHookSpoof", "eventBlock", "soloSession", "vehicleMods", "inVehicle",
-  "vehiclePool", "isolatedVehicle", "voice",
+  "hitbox", "executorApi", "nativeHookSpoof", "eventBlock", "soloSession", "voice", "vehicleMods", "inVehicle",
+  "vehiclePool", "isolatedVehicle",
 ].map((name) => `legacy:${name}`);
 
 const threadStart = client.indexOf("    threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))\n        local weaponOwnershipContext");
@@ -19,7 +19,9 @@ assert.ok(threadStart > 0 && threadEnd > threadStart, "legacyMain thread must be
 const thread = client.slice(threadStart, threadEnd);
 
 const bodyStart = thread.indexOf("Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))\n                    if Trusted.PROFILER_SCOPES then legacySection('legacy:setup') end\n                    local state = suite.states");
-const bodyEnd = thread.indexOf("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then");
+// The body is five slices now (see test-gameplay-slots.mjs); the section sites still sit inside them, in
+// listed order, and every slice closes its open section before the next crossing.
+const bodyEnd = thread.indexOf("            if not cycleOk or nextWeaponOwnershipContext == nil then");
 assert.ok(bodyStart > 0 && bodyEnd > bodyStart, "legacyMain body must be found");
 const body = thread.slice(bodyStart, bodyEnd);
 
@@ -36,12 +38,15 @@ assert.equal(
   SECTIONS.length,
   "no section call may sit outside the body",
 );
-assert.equal((client.match(/legacySection\(/g) || []).length, SECTIONS.length + 2, "legacySection is local to the legacyMain thread");
+// the definition, one call per section, five slice cleanups and the cycle-tail cleanup
+assert.equal((client.match(/legacySection\(/g) || []).length, SECTIONS.length + 1 + 5 + 1, "legacySection is local to the legacyMain thread");
 for (const index of siteIndexes) {
   assert.ok(bodyLines[index + 1] && !/^\s*(and\b|or\b|then\b|else\b|elseif\b|end\b|\.\.|,|\))/.test(bodyLines[index + 1]),
     "a section site must not sit in front of a continuation line");
 }
 
+const sliceCleanup = "if Trusted.PROFILER_SCOPES_ANY and legacySectionOpen then legacySection(nil) end";
+assert.equal(body.split(sliceCleanup).length - 1, 5, "each of the five slices closes its open section after the pcall");
 const cleanup = "            if Trusted.PROFILER_SCOPES_ANY and legacySectionOpen then legacySection(nil) end";
 const afterBody = thread.slice(bodyEnd);
 const cleanupAt = afterBody.indexOf(cleanup);
@@ -50,7 +55,7 @@ assert.ok(cleanupAt > 0 && tailAt > cleanupAt, "the open section is closed after
 assert.equal(afterBody.split(cleanup).length, 2, "one cleanup");
 
 const helperStart = thread.indexOf("        local legacySectionOpen = false\n");
-const helperEnd = thread.indexOf("        while true do", helperStart);
+const helperEnd = thread.indexOf("        local SLOTS = Trusted.GAMEPLAY_SLOTS", helperStart);
 assert.ok(helperStart > 0 && helperEnd > helperStart && helperStart < bodyStart, "section helper sits before the loop");
 const helper = thread.slice(helperStart, helperEnd);
 

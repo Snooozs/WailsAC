@@ -30,12 +30,13 @@ const between = (from, to, label, start = 0) => {
 
 const sliceFunction = between(
   "        local function weaponPrefetchSlice(job, count, hasFn, clipFn)",
-  "        while true do\n            waitForGameplayDetection('legacyMain'",
+  "        local SLOTS = Trusted.GAMEPLAY_SLOTS",
   "weaponPrefetchSlice",
 );
+// The prefetch moved with the weapon slice: it runs at that slice's slot, before the weapon sections.
 const prefetchBlock = between(
-  "            local weaponPrefetch = nil\n            do\n",
-  "            local nextWeaponOwnershipContext",
+  "                local weaponPrefetch = nil\n                do\n",
+  "                if sliceReady() then",
   "prefetch block",
 );
 const consumer = between(
@@ -91,7 +92,7 @@ local WEAPON_PREFETCH_SLICE = 40
 local function cycle()
   ${helper}
   local weaponPrefetch = nil
-  ${block.replace("            local weaponPrefetch = nil\n", "")}
+  ${block.replace("                local weaponPrefetch = nil\n", "")}
   result = weaponPrefetch
 end
 local function run()
@@ -149,8 +150,8 @@ fail = {}
 `;
 
 const mutations = [
-  ["no ped re-check after the yield", (b) => b.replace("if native('PlayerPedId', 0) ~= prefetchPed\n                                    or prefetchState.weaponCatalog ~= prefetchCatalog", "if prefetchState.weaponCatalog ~= prefetchCatalog")],
-  ["no catalog re-check after the yield", (b) => b.replace("\n                                    or prefetchState.weaponCatalog ~= prefetchCatalog\n", "\n                                    or false\n")],
+  ["no ped re-check after the yield", (b) => b.replace("if native('PlayerPedId', 0) ~= prefetchPed\n                                        or prefetchState.weaponCatalog ~= prefetchCatalog", "if prefetchState.weaponCatalog ~= prefetchCatalog")],
+  ["no catalog re-check after the yield", (b) => b.replace("\n                                        or prefetchState.weaponCatalog ~= prefetchCatalog\n", "\n                                        or false\n")],
   ["crossing is not resumeOnly", (b) => b.replace("waitForGameplayDetection('legacyMain', 0, true)", "waitForGameplayDetection('legacyMain', 0)")],
   ["no due check", (b) => b.replace("if dueAt == 0 or (native('GetGameTimer', 0) + 50 - dueAt) % 4294967296 < 2147483648 then", "if true then")],
   ["prefetches with the detection off", (b) => b.replace("and (enabled('AntiWeaponSpawner') or enabled('WeaponBlacklist'))", "")],

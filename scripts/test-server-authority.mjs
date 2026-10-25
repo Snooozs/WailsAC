@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { lua, lauxlib, lualib, to_luastring } from "fengari";
 import { installDevShim } from "./lph-dev-shim.mjs";
+import { legacyMainHarness } from "./legacy-main-harness.mjs";
 installDevShim(lauxlib);
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -1128,18 +1129,15 @@ const vehicleSource = (start, end, from = 0) => {
   assert.ok(first >= 0 && last > first, `missing vehicle source: ${start}`);
   return client.slice(first, last);
 };
-const vehiclePrefix = vehicleSource("    threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))\n        local weaponOwnershipContext",
-  "                    local state = suite.states");
+const { header: vehiclePrefix, tail: vehicleSuffix } = legacyMainHarness(client);
 const vehicleBody = vehicleSource("                    do\n                        local vehicleDetectionEnabled = enabled('AntiVehicleModifications')",
   "                    if inVehicle then");
 const vehicleNative = vehicleSource("    local native = function(name, fallback, ...) LPH_ATTRIBUTES(PRESET(FAST))",
   "    local function togglePickupForPlayer(playerId, pickupHash, enabledForPlayer)");
 const vehicleGate = vehicleSource("                    local inVehicle = ",
-  "                    local vehicleSpeed =", client.indexOf(vehiclePrefix));
-const vehicleSuffix = vehicleSource("                end)\n            if not cycleOk or nextWeaponOwnershipContext == nil then",
-  "\n\n    local aimPollFast = true", client.indexOf(vehicleBody));
+  "                    local vehicleSpeed =", client.indexOf("        local sliceSnapshot = {}"));
 const soloBody = vehicleSource("                    if enabled('AntiSoloSession') then",
-  "                    do\n                        local vehicleDetectionEnabled");
+  "\n\n                    if Trusted.PROFILER_SCOPES then legacySection('legacy:voice') end");
 assert.doesNotMatch(soloBody, /print\(|confirm\(|RoutingBucket|TriggerServerEvent|hasGrant\(/);
 const soloVector = `
 local input, worker, detectionConfigRevision, now = {}, nil, 1, 0

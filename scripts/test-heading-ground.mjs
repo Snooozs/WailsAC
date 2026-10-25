@@ -173,6 +173,8 @@ end
 Trusted = {
     pcall = pcall, ipairs = ipairs, math = math, string = string, type = type,
     Citizen = { Wait = function() idleWaits = idleWaits + 1 end },
+    GAMEPLAY_SLOTS = { noClipV1V15 = 285 },
+    newSlotClock = function() return { cycle = function() return 2000 end } end,
 }
 function trustedBanPlayer(kind, reason) bans[#bans + 1] = { kind = kind, reason = reason } end
 function isDetectionEnabled(name) return enabled[name] == true end
