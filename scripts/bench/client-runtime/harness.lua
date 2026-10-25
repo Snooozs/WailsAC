@@ -13,10 +13,12 @@
 -- Run it through `npm run bench:client` (scripts/bench-client-runtime.mjs), which fetches Lua 5.4
 -- and the three Cfx system files into node_modules/.cache, builds fxc.so and generates the detection
 -- config from the Panel types. Environment: BENCH_HOOK=<n> samples every n VM instructions,
+-- BENCH_CALLS=1 counts Lua calls per function and class instead of instructions,
 -- BENCH_FCLASS=1 lists virtualized functions, BENCH_FT=1 thread x function, BENCH_LINES=<linedefined>
 -- line-level for those functions, BENCH_COUNTS=1 message/native counts, BENCH_VERBOSE=1,
 -- BENCH_NATIVES_BY_THREAD=1 (with BENCH_COUNTS=1) natives per thread, BENCH_ALLOC=1 (with BENCH_HOOK=<n>) heap growth
--- per thread and function.
+-- per thread and function, BENCH_DEVMODE=1 sends DevMode in wails:init (profiler scopes and the diag:* probes run,
+-- the report counts the markers; os.clock is real time here, so gap markers in the bench are not stalls).
 --
 -- What it is not: a FiveM measurement. Stub natives return an idle player standing on foot, no
 -- combat events, no other resources calling Wails exports, and no V8 runtime. Use it to compare two
@@ -407,7 +409,23 @@ local realGetinfoForHook = debug.getinfo
 -- L / HOOK_EVERY, i.e. L on average, and longer ones stay exact on average as well. The phase comes
 -- from a private LCG so the math.random stream client.lua draws from is untouched.
 local hookPhase = 0x2545F491
+-- BENCH_CALLS=1: a call hook instead of the count hook, counting Lua calls per function. Under Luraph every
+-- call into a virtualised function allocates its register frame, so calls per second of virt/jit functions are
+-- the proxy for the garbage the real client makes (about 2 MB/s there, about 30 KB/s here unobfuscated).
+local CALL_TRACK = os.getenv('BENCH_CALLS') == '1'
+local callsByFunc = {}
 local function installHook(co, label)
+    if CALL_TRACK then
+        realSethook(co, function()
+            if not measuring then return end
+            local info = realGetinfoForHook(2, 'S')
+            if info and info.what == 'Lua' then
+                local key = (info.short_src or '?'):gsub('^.*[/\\]', '') .. ':' .. tostring(info.linedefined)
+                callsByFunc[key] = (callsByFunc[key] or 0) + 1
+            end
+        end, 'c')
+        return
+    end
     if HOOK_EVERY <= 0 then return end
     hookPhase = (hookPhase * 1103515245 + 12345) % 2147483648
     local hook
@@ -601,6 +619,12 @@ local resourceFiles = {}
 local defaults = {
     PlayerPedId = T(PLAYER_PED), PlayerId = T(0), GetPlayerPed = T(PLAYER_PED),
     GetPlayerServerId = T(1), GetGameTimer = function() return math.floor(nowMs) end,
+    ProfilerEnterScope = function(name)
+        BENCH_SCOPES = (BENCH_SCOPES or 0) + 1
+        local kind = type(name) == 'string' and name:match('^(diag:[%w%-]+)')
+        if kind then BENCH_DIAG = BENCH_DIAG or {} BENCH_DIAG[kind] = (BENCH_DIAG[kind] or 0) + 1 end
+    end,
+    ProfilerExitScope = function() end,
     GetNetworkTime = function() return math.floor(nowMs) end,
     GetFrameTime = T(0.0166), GetFrameCount = function() return frameCount end,
     GetEntityCoords = function() return WORLD.pedCoords end,
@@ -1086,7 +1110,7 @@ local function sendInit()
     S.routingEnvelope = { secret = string.format('%032x', 0xA11CE) }
     if os.getenv('BENCH_DECOY') == '1' then S.routingEnvelope.seed = string.rep('5e', 32) end
     triggerNet('wails:init', S.token, buildConfig(), json.encode(S.transport), heartbeatKeyBatchJson(320),
-        false, 1, 1, 0, false, legacy, false, S.routingEnvelope)
+        false, 1, 1, 0, false, legacy, os.getenv('BENCH_DEVMODE') == '1', S.routingEnvelope)
     S.initSent = true
     S.browserReadyPending = true
 end
@@ -1352,6 +1376,21 @@ if HOOK_EVERY > 0 then
         for i = 1, math.min(120, #ft) do print(string.format('  ft %-80s %10.0f/s', ft[i][1], ft[i][2] / measuredSeconds)) end
     end
 end
+if CALL_TRACK then
+    local totals = { virt = 0, jit = 0, novirt = 0, host = 0 }
+    local rowsC = {}
+    for k, v in pairs(callsByFunc) do
+        local c = lphClass(k)
+        totals[c] = totals[c] + v
+        rowsC[#rowsC + 1] = { k, v, c }
+    end
+    print(string.format('CALLS /s: virt=%.0f jit=%.0f novirt=%.0f host=%.0f', totals.virt / measuredSeconds,
+        totals.jit / measuredSeconds, totals.novirt / measuredSeconds, totals.host / measuredSeconds))
+    table.sort(rowsC, function(a, b) return a[2] > b[2] end)
+    for i = 1, math.min(tonumber(os.getenv('BENCH_TOPF') or '60'), #rowsC) do
+        print(string.format('  calls %-34s %-6s %10.1f/s', rowsC[i][1], rowsC[i][3], rowsC[i][2] / measuredSeconds))
+    end
+end
 do
     local lr = {}
     for k, v in pairs(instrByLine) do lr[#lr + 1] = { k, v } end
@@ -1373,6 +1412,12 @@ for _, w in ipairs(benchWorstFrames) do print(string.format('  worst frame %8d i
 print(string.format('TOTAL self: %.1f us/s  (%.4f ms/frame @60fps)', totalSelf / 1000 / measuredSeconds, totalSelf / 1e6 / measuredSeconds / 60))
 local bootStat = stats.boot
 if bootStat then print(string.format('boot: %.1f ms', bootStat.self / 1e6)) end
+if os.getenv('BENCH_DEVMODE') == '1' then
+    local parts = {}
+    for kind, count in pairs(BENCH_DIAG or {}) do parts[#parts + 1] = kind .. '=' .. count end
+    table.sort(parts)
+    print(string.format('devmode: %d profiler scopes, diag markers %s', BENCH_SCOPES or 0, table.concat(parts, ' ')))
+end
 if TRACE_NATIVES then TRACE_NATIVES:close() end
 if os.getenv('BENCH_COUNTS') == '1' then
     local keys = {}

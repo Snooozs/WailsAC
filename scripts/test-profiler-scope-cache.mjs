@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { lua, lauxlib, lualib, to_luastring } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const client = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8");
 const start = client.indexOf("Trusted.PROFILER_SCOPES_BUILD = false");

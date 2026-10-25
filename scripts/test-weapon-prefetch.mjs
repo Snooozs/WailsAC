@@ -35,8 +35,8 @@ const sliceFunction = between(
 );
 // The prefetch moved with the weapon slice: it runs at that slice's slot, before the weapon sections.
 const prefetchBlock = between(
-  "                local weaponPrefetch = nil\n                do\n",
-  "                if sliceReady() then",
+  "                weaponPrefetch = nil\n                do\n",
+  "                if sliceReady(true) then",
   "prefetch block",
 );
 const consumer = between(
@@ -92,7 +92,7 @@ local WEAPON_PREFETCH_SLICE = 40
 local function cycle()
   ${helper}
   local weaponPrefetch = nil
-  ${block.replace("                local weaponPrefetch = nil\n", "")}
+  ${block.replace("                weaponPrefetch = nil\n", "")}
   result = weaponPrefetch
 end
 local function run()

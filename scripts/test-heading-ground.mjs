@@ -75,7 +75,7 @@ assert.doesNotMatch(client, /AntiHeadingNoClip|AntiNoGround'|'AntiNoGround/, "no
 // run live must not become a worker fault (reportScriptError, session isolation).
 assert.match(
   worker,
-  /local extrasOk = Trusted\.pcall\(sampleNoClipExtras\)\n\s*if not extrasOk then resetNoClipExtras\(\) end\n\s*end\n\s*commitGameplayDetection\('noClipV1V15', cycleOk, cycleError\)/,
+  /local extrasOk = Trusted\.pcall\(sampleNoClipExtras\)\n\s*if extrasScope then Trusted\.profilerScopeEnd\(\) end\n\s*if not extrasOk then resetNoClipExtras\(\) end\n\s*end\n\s*commitGameplayDetection\('noClipV1V15', cycleOk, cycleError\)/,
 );
 assert.match(worker, /if not noClipActive then\n\s*state\.armed = false\n\s*resetCurrentNoClip\(0\)\n\s*resetNoClipExtras\(\)/);
 // The worker's idle backoff is the original one: only the NoClip switch keeps it polling.

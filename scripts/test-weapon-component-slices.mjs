@@ -51,7 +51,7 @@ const referenceSweep = `
         and (state.weaponDamageNextCheckAt == 0
             or (detectionNow - state.weaponDamageNextCheckAt) % 4294967296 < 2147483648)
     if due then
-        state.weaponDamageNextCheckAt = (detectionNow + (state.weaponDamageNextCheckAt == 0 and 11000 or 10000)) % 4294967296
+        state.weaponDamageNextCheckAt = (detectionNow + (state.weaponDamageNextCheckAt == 0 and 14500 or 10000)) % 4294967296
         if enabled('AntiWeaponComponentModifier') then
             if Trusted.type(state.weaponComponentHashes) ~= 'table' then
                 state.weaponComponentHashes = {}

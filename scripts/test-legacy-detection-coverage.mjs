@@ -194,7 +194,7 @@ assert.match(client, /enabled\('AntiInfiniteStamina'\) and not hasGrant\('stamin
 assert.match(client, /native\('IsPedSprinting', false, ped\)/);
 assert.match(client, /local stamina = native\('GetPlayerSprintStaminaRemaining', 0, playerId\)/);
 assert.match(client, /state\.stamina = stamina >= 99\.5 and \(state\.stamina \+ 1\) or 0/);
-assert.match(client, /state\.stamina >= 8 then report\('AntiInfiniteStamina'/);
+assert.match(client, /state\.stamina >= 6 then report\('AntiInfiniteStamina'/);
 for (const strikeKey of [
   "ammo-total:", "health-refill", "vehicle-teleport", "vehicle-plate", "voice-range",
 ]) {
@@ -334,8 +334,8 @@ assert.match(playerCrasherBlock, /invalidSamples < 3/);
 assert.match(playerCrasherBlock, /ClearPedTasksImmediately/);
 assert.match(playerCrasherBlock, /report\(\s*'AntiPlayerCrasher'/s);
 assert.ok(
-  playerCrasherBlock.indexOf("clearInvalidRappelTask(ped)")
-    < playerCrasherBlock.indexOf("report(\n                    'AntiPlayerCrasher'"),
+  playerCrasherBlock.lastIndexOf("clearInvalidRappelTask(ped)")
+    < playerCrasherBlock.search(/report\(\n\s+'AntiPlayerCrasher'/),
   "AntiPlayerCrasher must clear the invalid task before entering the ban pipeline",
 );
 assert.match(client, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/);
@@ -361,7 +361,7 @@ assert.doesNotMatch(magnetoPoolLoop, /'magneto-airborne'/, "Magneto airborne mus
 assert.doesNotMatch(magnetoPoolLoop, /IsEntityUpsidedown/, "an inverted car is not Magneto evidence");
 assert.match(
   client.slice(magnetoPoolEnd, magnetoPoolEnd + 800),
-  /if magnetoHeld then\s+confirm\(\s+'Magneto', 'magneto-airborne', 3, 6000,/,
+  /if magnetoHeld then\s+confirm\(\s+'Magneto', 'magneto-airborne', 3, 9000,/,
 );
 // Magneto attach-to-ped: the vehicle the ped rides is tied to it by the game (a motorcycle in a wheelie
 // reports the ped), which banned honest riders. The ridden vehicle (current, and the one the sampler saw
@@ -374,7 +374,7 @@ assert.match(
 );
 assert.match(
   magnetoPoolLoop,
-  /if magnetoOn and vehicle ~= ownVehicle and vehicle ~= sampledVehicle\s+and native\('GetEntityAttachedTo', 0, vehicle\) == ped\s+then\s+confirm\(\s+'Magneto', 'magneto', 3, 6000,/,
+  /if magnetoOn and vehicle ~= ownVehicle and vehicle ~= sampledVehicle\s+and native\('GetEntityAttachedTo', 0, vehicle\) == ped\s+then\s+confirm\(\s+'Magneto', 'magneto', 3, 9000,/,
   "Magneto attach-to-ped must skip the ridden vehicle and keep the 3-in-12s strike",
 );
 assert.match(server, /return state\.count >= limit, state\.count/);
@@ -1067,11 +1067,12 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   // The canary lives in the existing legacyMain worker: a new gameplay worker would hold every
   // admission pulse behind its own cycle.
   const legacyMainStart = client.lastIndexOf("threadRuntime.create(function()", client.indexOf("if enabled('AntiEventBlock') then"));
-  // The worker declares its weapon prefetch helper before the loop, so the first wait is not within a few
-  // hundred characters any more; what matters is that it is this thread's own first wait.
-  const legacyMainWait = client.indexOf("waitForGameplayDetection('legacyMain'", legacyMainStart);
-  assert.ok(legacyMainWait > legacyMainStart && legacyMainWait - legacyMainStart < 6000, "the canary must run inside legacyMain");
-  assert.ok(!client.slice(legacyMainStart + 1, legacyMainWait).includes("threadRuntime.create("), "legacyMain's first wait belongs to the thread that holds the canary");
+  // The slice functions of legacyMain are declared inside the thread before its loop: the lane must sit between
+  // the thread's start and its closing `end, 'legacyMain')`, with no other thread created in between.
+  const legacyMainEnd = client.indexOf("end, 'legacyMain')", legacyMainStart);
+  const canaryAt = client.indexOf("if enabled('AntiEventBlock') then");
+  assert.ok(legacyMainEnd > canaryAt && canaryAt > legacyMainStart, "the canary must run inside legacyMain");
+  assert.ok(!client.slice(legacyMainStart + 1, legacyMainEnd).includes("threadRuntime.create("), "legacyMain's thread is the one that holds the canary");
 }
 // AntiNativeHookSpoof: invariants a hook below Lua breaks (hexmenu installs both at load). Client:
 // three contradicting samples in a row, any other sample (including a failed read) clears the
@@ -1083,9 +1084,10 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   assert.match(body, /native\('HasPedGotWeapon', nil, ped, -1569615261, false\)\s*if hasUnarmed == false or hasUnarmed == 0 then\s*confirm\(\s*'AntiNativeHookSpoof', 'unarmed-hook', 3, 10000,[\s\S]{0,200}\)\s*else\s*resetStrike\('unarmed-hook'\)/);
   assert.match(body, /else\s*resetStrike\('speed-hook'\)\s*resetStrike\('unarmed-hook'\)\s*end/);
   const legacyMainStart = client.lastIndexOf("threadRuntime.create(function()", client.indexOf("if enabled('AntiNativeHookSpoof') and not dead then"));
-  const legacyMainProbeWait = client.indexOf("waitForGameplayDetection('legacyMain'", legacyMainStart);
-  assert.ok(legacyMainProbeWait > legacyMainStart && legacyMainProbeWait - legacyMainStart < 6000, "the hook probe must run inside legacyMain");
-  assert.ok(!client.slice(legacyMainStart + 1, legacyMainProbeWait).includes("threadRuntime.create("), "legacyMain's first wait belongs to the thread that holds the hook probe");
+  const legacyMainProbeEnd = client.indexOf("end, 'legacyMain')", legacyMainStart);
+  const probeAt = client.indexOf("if enabled('AntiNativeHookSpoof') and not dead then");
+  assert.ok(legacyMainProbeEnd > probeAt && probeAt > legacyMainStart, "the hook probe must run inside legacyMain");
+  assert.ok(!client.slice(legacyMainStart + 1, legacyMainProbeEnd).includes("threadRuntime.create("), "legacyMain's thread is the one that holds the hook probe");
   assert.match(server, /or activeFor\(src, 'AntiReplicatedFastRun', now\)\s*or activeFor\(src, 'AntiNativeHookSpoof', now\)\)/);
   assert.match(server, /local pedZero = liveFresh and live\.speed == 0\s*and current\.status == 'ON_FOOT'/);
   assert.match(server, /observeTelemetryDivergence\(\s*src, 'hookedSpeed', pedZero or vehicleZero, now, limits\.spanMs\s*\)/);
@@ -1120,16 +1122,22 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
 // decision and reported as NoClip); frozen + moving on consecutive samples, with
 // vehicle/attach/death/cutscene/switch excluded.
 {
-  const block = client.slice(client.indexOf("            if isDetectionEnabled('NoClip') then\n                local flightOk, flightError = Trusted.pcall(function()"));
-  const body = block.slice(0, 2900);
-  assert.match(body, /if isDetectionEnabled\('NoClip'\) then/, 'the frozen lane rides on the NoClip switch');
+  // The check is built once before the worker loop (2026-10-25); the loop gates it on the NoClip switch.
+  const fnStart = client.indexOf("        local function frozenFlightCheck()\n");
+  const body = client.slice(fnStart, client.indexOf("        local function movementStateCheck()", fnStart));
+  assert.ok(fnStart > 0 && body.length > 500, 'frozen flight check found');
+  assert.match(
+    client,
+    /if isDetectionEnabled\('NoClip'\) then\n\s+if Trusted\.PROFILER_SCOPES then ncSection\('noclip:frozenFlight'\) end\n\s+local flightOk, flightError = Trusted\.pcall\(frozenFlightCheck\)/,
+    'the frozen lane rides on the NoClip switch',
+  );
   assert.match(body, /IsEntityPositionFrozen/);
   for (const skip of ['IsPedInAnyVehicle', 'IsEntityAttached', 'IsPedDeadOrDying', 'IsCutscenePlaying', 'IsPlayerSwitchInProgress']) {
     assert.ok(body.includes(`'${skip}'`), `frozen noclip must exclude ${skip}`);
   }
   assert.match(body, /trustedBanPlayer\('NoClip'/);
   assert.doesNotMatch(client, /isDetectionEnabled\('AntiFrozenNoClip'\)|trustedBanPlayer\('AntiFrozenNoClip'/, 'no switch or report type of its own');
-  assert.match(client, /local FROZEN_FLIGHT_MIN_STEP = 2\.0\s*local FROZEN_FLIGHT_SAMPLES = 3/);
+  assert.match(client, /local FROZEN_FLIGHT_MIN_STEP = 3\.0\s*local FROZEN_FLIGHT_SAMPLES = 3/);
 }
 assert.doesNotMatch(server, /AntiFrozenNoClip/);
 assert.doesNotMatch(sharedTypes, /AntiFrozenNoClip/);
@@ -1137,9 +1145,14 @@ assert.doesNotMatch(sharedTypes, /AntiFrozenNoClip/);
 // "legitimate movement" state that excuses the NoClip lanes has a ceiling. Reported as NoClip; same
 // ineligible set as the frozen lane.
 {
-  const block = client.slice(client.indexOf("            if isDetectionEnabled('NoClip') then\n                local stateOk, stateError = Trusted.pcall(function()"));
-  const body = block.slice(0, 4500);
-  assert.match(body, /if isDetectionEnabled\('NoClip'\) then/, 'the state lane rides on the NoClip switch');
+  const fnStart = client.indexOf("        local function movementStateCheck() LPH_ATTRIBUTES(PRESET(FAST))\n");
+  const body = client.slice(fnStart, client.indexOf("        local function outfitCheck()", fnStart));
+  assert.ok(fnStart > 0 && body.length > 500, 'movement state check found');
+  assert.match(
+    client,
+    /if isDetectionEnabled\('NoClip'\) then\n\s+if Trusted\.PROFILER_SCOPES then ncSection\('noclip:movementState'\) end\n\s+local stateOk, stateError = Trusted\.pcall\(movementStateCheck\)/,
+    'the state lane rides on the NoClip switch',
+  );
   for (const skip of ['IsPedInAnyVehicle', 'IsEntityAttached', 'IsPedDeadOrDying', 'IsCutscenePlaying', 'IsPlayerSwitchInProgress']) {
     assert.ok(body.includes(`'${skip}'`), `state abuse must exclude ${skip}`);
   }
@@ -1486,8 +1499,8 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
 // which is only declared further down the same function, so it resolved to a nil global and stored
 // a nil timestamp on every on-foot sample. Every use of that local must follow its declaration.
 {
-  const declaration = client.indexOf("local detectionNow = native('GetGameTimer', 0)");
-  assert.ok(declaration > -1, "detectionNow must still be declared in the sampler");
+  const declaration = client.indexOf("local detectionNow = sliceSnapshot.now");
+  assert.ok(declaration > -1, "detectionNow must still be declared in the sampler (each later slice reads it from sliceReady)");
   const before = client.slice(0, declaration);
   const stray = before.split("\n").filter((line) =>
     line.includes("detectionNow") && !line.trim().startsWith("--"));

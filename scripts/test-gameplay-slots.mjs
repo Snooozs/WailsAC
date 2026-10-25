@@ -2,8 +2,8 @@
 // Gameplay slot grid (Owner-Freigabe nach Regel Nr. 2, 2026-10-25).
 //
 // legacyMain, noClipV1V15 and noClipLegacy ran at the same period with independent jitter, so their
-// cycles landed in the same frame for minutes at a time. They now wake on a fixed grid (1 s, ten slots
-// 100 ms apart) with one slot each, jitter only inside the slot, and legacyMain's 25 sections run in six
+// cycles landed in the same frame for minutes at a time. They now wake on a fixed grid (1.5 s, ten slots
+// 150 ms apart) with one slot each, jitter only inside the slot, and legacyMain's 25 sections run in six
 // thematic slices on their own slots (the three workers stay separate threads, each with its own fence).
 //
 // Vectors:
@@ -42,9 +42,9 @@ const slot = (name) => {
 };
 const S = Object.fromEntries(
   ["periodMs", "jitterMs", "lateToleranceMs", "legacyMovement", "noClipV1V15", "legacyPed", "noClipLegacy",
-    "legacyWeaponScan", "legacyWeaponHits", "legacySession", "legacyVehicle"].map((name) => [name, slot(name)]),
+    "legacyWeaponScan", "noClipLegacyLate", "legacyWeaponHits", "legacySession", "legacyVehicle"].map((name) => [name, slot(name)]),
 );
-const order = ["legacyMovement", "noClipV1V15", "legacyPed", "noClipLegacy", "legacyWeaponScan", "legacyWeaponHits", "legacySession", "legacyVehicle"];
+const order = ["legacyMovement", "noClipV1V15", "legacyPed", "noClipLegacy", "legacyWeaponScan", "noClipLegacyLate", "legacyWeaponHits", "legacySession", "legacyVehicle"];
 for (let index = 1; index < order.length; index++) {
   assert.ok(S[order[index]] > S[order[index - 1]], `${order[index]} must come after ${order[index - 1]}`);
 }
@@ -57,10 +57,11 @@ const spacings = order.map((name, index) => {
 const minSpacing = Math.min(...spacings);
 assert.ok(minSpacing >= 2 * S.jitterMs + 50, `slots ${minSpacing} ms apart must clear both jitters (${2 * S.jitterMs}) by at least one slow frame (50 ms)`);
 assert.ok(S.lateToleranceMs < minSpacing / 2, "late tolerance must stay below half a slot spacing");
-// The thresholds in the three workers are the ones they had at their 1 s cycle (0.95-1.05 s for legacyMain and
-// noClipV1V15, 0.85-1.15 s for noClipLegacy). The slot grid may not leave the widest of those envelopes.
-assert.ok(S.periodMs + 2 * S.jitterMs <= 1150, "slowest sample interval must stay within the 1.15 s bound");
-assert.ok(S.periodMs - 2 * S.jitterMs >= 850, "fastest sample interval must stay within the 0.85 s bound");
+// The thresholds in the three workers are sized for their 1.5 s cycle (Owner-Freigabe nach Regel Nr. 2, 2026-10-25):
+// per-sample distances are speeds times 1.5 s, the gated checks run every second cycle, and the cycle-count
+// gates sit at least one slow frame (50 ms) inside a 1.45-1.55 s interval. The slot grid may not leave it.
+assert.ok(S.periodMs + 2 * S.jitterMs <= 1575, "slowest sample interval must stay within the 1.575 s bound");
+assert.ok(S.periodMs - 2 * S.jitterMs >= 1425, "fastest sample interval must stay within the 1.425 s bound");
 
 // ---------------------------------------------------------------------------------------------
 // 2. The slot clock in a real Lua VM.
@@ -90,8 +91,8 @@ local Trusted = { math = { random = rng } }
 ${clock}
 local slots = Trusted.GAMEPLAY_SLOTS
 local FRAME, EXEC = 7, 1
-local names = { 'legacyMovement', 'noClipV1V15', 'legacyPed', 'noClipLegacy', 'legacyWeaponScan', 'legacyWeaponHits', 'legacySession', 'legacyVehicle' }
--- legacyMain: six slices on one clock; the two noClip workers on their own clocks.
+local names = { 'legacyMovement', 'noClipV1V15', 'legacyPed', 'noClipLegacy', 'legacyWeaponScan', 'noClipLegacyLate', 'legacyWeaponHits', 'legacySession', 'legacyVehicle' }
+-- legacyMain: six slices on one clock; noClipV1V15 on its own clock; noClipLegacy: two halves on its own clock.
 local legacy = Trusted.newSlotClock(slots.legacyMovement)
 local v1 = Trusted.newSlotClock(slots.noClipV1V15)
 local nc = Trusted.newSlotClock(slots.noClipLegacy)
@@ -137,6 +138,8 @@ while true do
     pending.legacyMovement = quantize(now + legacy.cycle())
   elseif pick == 'noClipV1V15' then
     pending.noClipV1V15 = quantize(now + v1.cycle())
+  elseif pick == 'noClipLegacy' then
+    pending.noClipLegacyLate = quantize(now + nc.within(slots.noClipLegacyLate - slots.noClipLegacy))
   else
     pending.noClipLegacy = quantize(now + nc.cycle())
   end
@@ -145,7 +148,7 @@ end
 -- result: per name "min,max,count,maxPhaseDev" plus the smallest cross-worker gap
 local last, stats, minGap, lastWake = {}, {}, 1e18, nil
 local slotOf = { legacyMovement = slots.legacyMovement, noClipV1V15 = slots.noClipV1V15, legacyPed = slots.legacyPed,
-  noClipLegacy = slots.noClipLegacy, legacyWeaponScan = slots.legacyWeaponScan,
+  noClipLegacy = slots.noClipLegacy, legacyWeaponScan = slots.legacyWeaponScan, noClipLegacyLate = slots.noClipLegacyLate,
   legacyWeaponHits = slots.legacyWeaponHits, legacySession = slots.legacySession,
   legacyVehicle = slots.legacyVehicle }
 local from = now - ${scenario.measureLastMs}
@@ -230,9 +233,10 @@ checkSteady(outcome(clockText, {
   start: 5000, durationMs: 600000, measureLastMs: 60000, stallAt: 200000, stallMs: 3500,
 }, "stall"), "stall");
 // A 30 s freeze must not be paid back as a burst of catch-up cycles: after it, every worker runs at its
-// own pace again (a 1 s period gives at most ten wakes in the following ten seconds).
+// own pace again (one wake per period in the following ten seconds, plus slack for the first resync).
 const longStall = { start: 5000, durationMs: 90000, measureLastMs: 20000, stallAt: 20000, stallMs: 30000 };
-assert.ok(outcome(clockText, longStall, "long stall").burst <= 12, "long stall: no catch-up burst");
+const burstLimit = Math.ceil(10000 / S.periodMs) + 2;
+assert.ok(outcome(clockText, longStall, "long stall").burst <= burstLimit, "long stall: no catch-up burst");
 // A dead timer must never wedge a worker: waits fall back to the plain period.
 {
   const result = outcome(clockText, {
@@ -252,7 +256,7 @@ const mutate = (from, to, label) => {
 const mutants = {
   "jitter accumulates (old random poll)": clockText.replace(
     /clock\.cycle = function\(\)[\s\S]*?\n    end\n    clock\.within/,
-    "clock.cycle = function() return Trusted.math.random(1900, 2100) end\n    clock.within",
+    "clock.cycle = function() return Trusted.math.random(slots.periodMs - 50, slots.periodMs + 50) end\n    clock.within",
   ),
   "no resync after a stall": mutate("if late < HALF and late > slots.lateToleranceMs then due = alignedFrom(now) end", "", "resync"),
   "within ignores the slice offset": mutate("local ahead = (clock.due + extraMs - now) % WRAP", "local ahead = (clock.due - now) % WRAP", "offset"),
@@ -266,7 +270,7 @@ for (const [label, mutated] of Object.entries(mutants)) {
   try {
     checkSteady(outcome(mutated, { start: 5000, durationMs: 600000, measureLastMs: 60000 }, label), label);
     checkSteady(outcome(mutated, { start: 5000, durationMs: 600000, measureLastMs: 60000, stallAt: 200000, stallMs: 3500 }, label), label);
-    assert.ok(outcome(mutated, longStall, label).burst <= 12, label);
+    assert.ok(outcome(mutated, longStall, label).burst <= burstLimit, label);
     const broken = outcome(mutated, { start: 5000, durationMs: 120000, measureLastMs: 60000, brokenAt: 30000 }, label);
     for (const name of ["noClipV1V15", "noClipLegacy"]) {
       assert.ok(broken[name].n > 10 && broken[name].max <= S.periodMs + 2 * S.jitterMs + 2 * (FRAME + EXEC) + 2, label);
@@ -280,33 +284,26 @@ for (const [label, mutated] of Object.entries(mutants)) {
 // ---------------------------------------------------------------------------------------------
 // 3. The legacyMain slicing.
 const thread = between("        local SLOTS = Trusted.GAMEPLAY_SLOTS", "            if not cycleOk or nextWeaponOwnershipContext == nil then", "legacyMain thread");
-const sections = [...thread.matchAll(/legacySection\('legacy:([A-Za-z]+)'\)/g)].map((m) => m[1]).filter((name, index, all) => all.indexOf(name) === index);
+const loopAt = thread.indexOf("        while true do\n            waitForGameplayDetection('legacyMain', slotClock.cycle())");
+assert.ok(loopAt > 0, "legacyMain loop found");
+const functions = thread.slice(0, loopAt);
+const loop = thread.slice(loopAt);
+const SLICES = ["sliceMovement", "slicePed", "sliceWeaponScan", "sliceWeaponHits", "sliceSession", "sliceVehicle"];
+const sliceStarts = SLICES.map((name) => {
+  const at = functions.indexOf(`local function ${name}() LPH_ATTRIBUTES(PRESET(FAST))`);
+  assert.ok(at > 0, `${name} is built once before the loop`);
+  return at;
+});
+for (let index = 1; index < sliceStarts.length; index++) assert.ok(sliceStarts[index] > sliceStarts[index - 1], "slice functions in slot order");
+assert.ok(!loop.includes("Trusted.pcall(function()"), "the loop builds no closure per cycle");
 const original = [
   "setup", "movement", "speedHack", "freeCam", "invisible", "invincible", "health", "animation", "combatProofs",
   "spectateJumpStamina", "pedChecks", "pickups", "weaponScan", "weaponHeld", "weaponDamage", "hitbox", "executorApi",
   "nativeHookSpoof", "eventBlock", "soloSession", "vehicleMods", "inVehicle", "vehiclePool", "isolatedVehicle", "voice",
 ];
-assert.deepEqual([...sections].sort(), [...original].sort(), "every legacyMain section appears exactly once");
-const occurrences = (name) => (thread.match(new RegExp(`legacySection\\('legacy:${name}'\\) end`, "g")) || []).length;
-for (const name of original) assert.equal(occurrences(name), 1, `${name} runs in exactly one slice`);
-
-const sliceMarkers = [
-  /slotClock\.cycle\(\)\)/,
-  /slotClock\.within\(SLOTS\.legacyPed - SLOTS\.legacyMovement\), true\)/,
-  /slotClock\.within\(SLOTS\.legacyWeaponScan - SLOTS\.legacyMovement\), true\)/,
-  /slotClock\.within\(SLOTS\.legacyWeaponHits - SLOTS\.legacyMovement\), true\)/,
-  /slotClock\.within\(SLOTS\.legacySession - SLOTS\.legacyMovement\), true\)/,
-  /slotClock\.within\(SLOTS\.legacyVehicle - SLOTS\.legacyMovement\), true\)/,
-];
-const cuts = sliceMarkers.map((re) => {
-  const match = re.exec(thread);
-  assert.ok(match, `slice wait missing: ${re}`);
-  return match.index;
-});
-for (let index = 1; index < cuts.length; index++) assert.ok(cuts[index] > cuts[index - 1], "slices in slot order");
-const sliceSections = cuts.map((start, index) => {
-  const end = index + 1 < cuts.length ? cuts[index + 1] : thread.length;
-  return [...thread.slice(start, end).matchAll(/legacySection\('legacy:([A-Za-z]+)'\) end/g)].map((m) => m[1]);
+const sliceSections = sliceStarts.map((start, index) => {
+  const end = index + 1 < sliceStarts.length ? sliceStarts[index + 1] : functions.length;
+  return [...functions.slice(start, end).matchAll(/legacySection\('legacy:([A-Za-z]+)'\) end/g)].map((m) => m[1]);
 });
 assert.deepEqual(sliceSections, [
   ["setup", "movement", "speedHack", "freeCam"],
@@ -316,45 +313,77 @@ assert.deepEqual(sliceSections, [
   ["executorApi", "nativeHookSpoof", "eventBlock", "soloSession", "voice"],
   ["vehicleMods", "inVehicle", "vehiclePool", "isolatedVehicle"],
 ], "thematic slices");
-// Original relative order is kept; only voice moved forward into the session slice.
+assert.deepEqual([...sliceSections.flat()].sort(), [...original].sort(), "every legacyMain section runs in exactly one slice");
 const flat = sliceSections.flat().filter((name) => name !== "voice");
 assert.deepEqual(flat, original.filter((name) => name !== "voice"), "section order unchanged apart from voice");
 
-// Each later slice waits resumeOnly from the thread function, then re-validates the world.
-for (let index = 1; index < cuts.length; index++) {
-  const slice = thread.slice(cuts[index], index + 1 < cuts.length ? cuts[index + 1] : thread.length);
-  assert.match(slice, /if sliceReady\(\) then/, `slice ${index + 1} re-validates before it runs`);
-  assert.ok(
-    slice.indexOf("if sliceReady() then") < slice.indexOf("Trusted.pcall(function()"),
-    `slice ${index + 1}: sliceReady comes before the sampled body`,
-  );
-  assert.match(slice, /proceed = false/, `slice ${index + 1} aborts the rest of the cycle when the world changed`);
+// The loop waits resumeOnly from the thread function itself, re-validates, then calls the prebuilt slice.
+const loopWaits = [
+  /slotClock\.cycle\(\)\)/,
+  /slotClock\.within\(SLOTS\.legacyPed - SLOTS\.legacyMovement\), true\)/,
+  /slotClock\.within\(SLOTS\.legacyWeaponScan - SLOTS\.legacyMovement\), true\)/,
+  /slotClock\.within\(SLOTS\.legacyWeaponHits - SLOTS\.legacyMovement\), true\)/,
+  /slotClock\.within\(SLOTS\.legacySession - SLOTS\.legacyMovement\), true\)/,
+  /slotClock\.within\(SLOTS\.legacyVehicle - SLOTS\.legacyMovement\), true\)/,
+].map((re) => {
+  const match = re.exec(loop);
+  assert.ok(match, `slice wait missing: ${re}`);
+  return match.index;
+});
+for (let index = 1; index < loopWaits.length; index++) assert.ok(loopWaits[index] > loopWaits[index - 1], "waits in slot order");
+SLICES.forEach((name, index) => {
+  const call = loop.indexOf(`Trusted.pcall(${name})`);
+  assert.ok(call > loopWaits[index], `${name} is called after its wait`);
+  if (index > 0) {
+    // sliceReady reads the timer only for a slice that uses it, so the native call sequence stays that of the
+    // per-slice GetGameTimer reads it replaced (scripts/trace-natives-diff.mjs shows the sequence is identical).
+    const sliceBody = functions.slice(sliceStarts[index], index + 1 < sliceStarts.length ? sliceStarts[index + 1] : functions.length);
+    const usesNow = sliceBody.includes("sliceSnapshot.now");
+    const guard = `if sliceReady(${usesNow ? "true" : ""}) then`;
+    const ready = loop.lastIndexOf(guard, call);
+    assert.ok(ready > loopWaits[index] && ready < call, `${name} re-validates before it runs (${guard})`);
+  }
+});
+assert.ok(
+  !functions.slice(sliceStarts[0], sliceStarts[1]).includes("sliceSnapshot.now"),
+  "the first slice reads its own time; sliceSnapshot.now exists only for the slices behind sliceReady",
+);
+assert.equal(loop.split("proceed = false").length - 1, 5, "each later slice aborts the rest of the cycle when the world changed");
+assert.equal(loop.split("nextWeaponOwnershipContext, nextVehicleModificationContext, nextSoloSessionContext = nil, nil, nil").length - 1, 1, "next contexts reset once per cycle");
+
+// Natives the re-validation needs are resolved once, only from the pinned non-exec set.
+const resolver = /for _, name in Trusted\.ipairs\(\{([^}]*)\}\) do\s+SR\[name\] = privatePinnedNative\(name\)\s+end/.exec(functions);
+assert.ok(resolver, "slice natives are resolved once before the loop");
+const resolved = [...resolver[1].matchAll(/'([A-Za-z]+)'/g)].map((m) => m[1]);
+assert.equal(resolved.length, new Set(resolved).size, "no duplicate in the resolver list");
+const execStart = client.indexOf("local PROTECTED_EXEC_NATIVES = {");
+const execBlock = client.slice(execStart, client.indexOf("\n    }", execStart));
+assert.ok(execBlock.length > 200, "exec native table found");
+for (const name of resolved) {
+  assert.ok(functions.includes(`SR.${name}`), `${name} is used through SR`);
+  assert.ok(!execBlock.includes(`'${name}'`), `${name} is not an exec native`);
 }
-// The weapon prefetch moved with the weapon scan slice and keeps its resumeOnly crossings; the consumer
-// (weaponScan) and the prefetch are in the same slice, the hits slice reads the held weapon fresh.
-const weaponScanSlice = thread.slice(cuts[2], cuts[3]);
-assert.ok(weaponScanSlice.includes("local weaponPrefetch = nil"), "prefetch lives in the weapon scan slice");
-assert.ok(weaponScanSlice.indexOf("local weaponPrefetch = nil") < weaponScanSlice.indexOf("legacy:pickups"), "prefetch precedes the weapon sections");
-assert.ok(!thread.slice(0, cuts[2]).includes("weaponPrefetchSlice, job"), "prefetch no longer runs at the cycle start");
-assert.ok(!thread.slice(cuts[3]).includes("weaponPrefetch"), "the hits slice and later slices never touch the prefetch");
-const weaponHitsSlice = thread.slice(cuts[3], cuts[4]);
+for (const match of functions.matchAll(/SR\.([A-Za-z]+)/g)) assert.ok(resolved.includes(match[1]), `SR.${match[1]} is resolved`);
+
+const weaponScanSlice = functions.slice(sliceStarts[2], sliceStarts[3]);
+assert.ok(!weaponScanSlice.includes("selectedWeapon"), "the scan slice must not use the selected weapon");
 assert.match(
-  weaponHitsSlice,
+  functions.slice(sliceStarts[3], sliceStarts[4]),
   /local selectedWeapon = native\('GetSelectedPedWeapon', 0, ped\)\n\s+if Trusted\.PROFILER_SCOPES then legacySection\('legacy:weaponHeld'\) end/,
   "the hits slice reads the selected weapon itself, right before it judges it",
 );
-assert.ok(!weaponScanSlice.includes("selectedWeapon"), "the scan slice must not use the selected weapon");
-// Slice 1 publishes exactly what the later slices read; a later slice never reads a name slice 1 did not publish.
-const published = new Set(["state", "ped", "playerId", "dead", "previousPed", "transitionSettling", "nativeTrigger"]);
-for (const name of published) {
-  assert.ok(thread.includes(`sliceSnapshot.${name}`), `slice 1 publishes ${name}`);
-}
+assert.ok(loop.includes("weaponPrefetch = nil"), "the prefetch is reset in the weapon scan step of the loop");
+assert.ok(!functions.slice(sliceStarts[3]).includes("weaponPrefetch"), "the hits slice and later slices never touch the prefetch");
+
+// Slice 1 publishes exactly what the later slices read.
+const published = new Set(["state", "ped", "playerId", "dead", "previousPed", "transitionSettling", "nativeTrigger", "inVehicle", "vehicle", "now"]);
 for (const match of thread.matchAll(/sliceSnapshot\.([A-Za-z]+)/g)) {
-  assert.ok(published.has(match[1]) || ["inVehicle", "vehicle"].includes(match[1]), `unexpected snapshot field ${match[1]}`);
+  assert.ok(published.has(match[1]), `unexpected snapshot field ${match[1]}`);
 }
-// An early return in slice 1 (no ped, replaced ped) ends the cycle: the slice result gates everything after it.
+for (const name of ["state", "ped", "playerId", "dead", "previousPed", "transitionSettling", "nativeTrigger"]) {
+  assert.ok(functions.includes(`sliceSnapshot.${name}`), `slice 1 publishes ${name}`);
+}
 assert.match(thread, /cycleOk, proceed = sliceOk, sliceOk and sliceResult == true/, "slice result gates the next slice");
-// The three workers use the shared grid, not private random polls.
 assert.match(client, /waitForGameplayDetection\('noClipV1V15', slotClock\.cycle\(\)\)/);
 assert.match(client, /waitForGameplayDetection\('noClipLegacy', slotClock\.cycle\(\)\)/);
 assert.match(client, /newSlotClock\(Trusted\.GAMEPLAY_SLOTS\.noClipV1V15\)/);

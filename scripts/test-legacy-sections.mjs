@@ -18,12 +18,14 @@ const threadEnd = client.indexOf("    end, 'legacyMain')", threadStart);
 assert.ok(threadStart > 0 && threadEnd > threadStart, "legacyMain thread must be found");
 const thread = client.slice(threadStart, threadEnd);
 
-const bodyStart = thread.indexOf("Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))\n                    if Trusted.PROFILER_SCOPES then legacySection('legacy:setup') end\n                    local state = suite.states");
-// The body is five slices now (see test-gameplay-slots.mjs); the section sites still sit inside them, in
-// listed order, and every slice closes its open section before the next crossing.
-const bodyEnd = thread.indexOf("            if not cycleOk or nextWeaponOwnershipContext == nil then");
-assert.ok(bodyStart > 0 && bodyEnd > bodyStart, "legacyMain body must be found");
+const bodyStart = thread.indexOf("local function sliceMovement() LPH_ATTRIBUTES(PRESET(FAST))\n                    if Trusted.PROFILER_SCOPES then legacySection('legacy:setup') end\n                    local state = suite.states");
+// The body is six slice functions now, built once before the loop (see test-gameplay-slots.mjs); the
+// section sites still sit inside them, in listed order, and the loop closes the open section after each slice.
+const bodyEnd = thread.indexOf("        while true do\n            waitForGameplayDetection('legacyMain', slotClock.cycle())");
+const tailStart = thread.indexOf("            if not cycleOk or nextWeaponOwnershipContext == nil then");
+assert.ok(bodyStart > 0 && bodyEnd > bodyStart && tailStart > bodyEnd, "legacyMain body must be found");
 const body = thread.slice(bodyStart, bodyEnd);
+const loop = thread.slice(bodyEnd, tailStart);
 
 const siteLine = (name) => `                    if Trusted.PROFILER_SCOPES then legacySection('${name}') end`;
 const bodyLines = body.split("\n");
@@ -46,9 +48,10 @@ for (const index of siteIndexes) {
 }
 
 const sliceCleanup = "if Trusted.PROFILER_SCOPES_ANY and legacySectionOpen then legacySection(nil) end";
-assert.equal(body.split(sliceCleanup).length - 1, 6, "each of the six slices closes its open section after the pcall");
+assert.equal(loop.split(sliceCleanup).length - 1, 6, "the loop closes the open section after each of the six slices");
+assert.equal(body.split(sliceCleanup).length - 1, 0, "the slice functions leave closing to the loop");
 const cleanup = "            if Trusted.PROFILER_SCOPES_ANY and legacySectionOpen then legacySection(nil) end";
-const afterBody = thread.slice(bodyEnd);
+const afterBody = thread.slice(tailStart);
 const cleanupAt = afterBody.indexOf(cleanup);
 const tailAt = afterBody.indexOf("if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('legacy:tail') end");
 assert.ok(cleanupAt > 0 && tailAt > cleanupAt, "the open section is closed after the pcall and before legacy:tail");

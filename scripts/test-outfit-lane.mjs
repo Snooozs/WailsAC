@@ -75,10 +75,13 @@ for (const name of ["GetPedDrawableVariation", "GetPedTextureVariation", "GetPed
   assert.ok(protectedList.includes(`'${name}'`), `${name} must be in PROTECTED_DYNAMIC_FUNCTION_NAMES`);
 }
 // The lane never reports and never bans.
-const worker = client.slice(
-  client.indexOf("if isDetectionEnabled('AntiChangeOutfit') then"),
-  client.indexOf("local noClipActive = legacyNcEnabled()"),
-);
+// The sample is built once before the worker loop (2026-10-25); the loop dispatches it behind the switch.
+const outfitFnStart = client.indexOf("        local function outfitCheck() LPH_ATTRIBUTES(PRESET(FAST))\n");
+const outfitDispatchStart = client.indexOf("            if isDetectionEnabled('AntiChangeOutfit') then");
+const outfitDispatch = client.slice(outfitDispatchStart, client.indexOf("local noClipActive = legacyNcEnabled()", outfitDispatchStart));
+assert.ok(outfitFnStart > 0 && outfitDispatchStart > outfitFnStart, "outfit sample and dispatch found");
+assert.match(outfitDispatch, /if Trusted\.PROFILER_SCOPES then ncSection\('noclip:outfit'\) end\n\s+local outfitOk, outfitError = Trusted\.pcall\(outfitCheck\)/, "the switch dispatches the prebuilt sample");
+const worker = client.slice(outfitFnStart, client.indexOf("        local function legacyNoClipCheck()", outfitFnStart)) + outfitDispatch;
 assert.ok(worker.length > 200, "outfit worker block not found");
 // It restores first and then reports its own type through the normal ban pipeline, never as NoClip.
 assert.match(worker, /OUTFIT\.restore\(ped, components, props\)[\s\S]*trustedBanPlayer\('AntiChangeOutfit', reason\)/, "restore, then ban");

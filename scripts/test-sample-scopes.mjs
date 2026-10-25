@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { lua, lauxlib, lualib, to_luastring } from "fengari";
+import { installDevShim } from "./lph-dev-shim.mjs";
+installDevShim(lauxlib);
 
 const client = fs.readFileSync(new URL("../Wails/stuff/client/client.lua", import.meta.url), "utf8").replace(/\r\n/g, "\n");
 
@@ -57,12 +59,14 @@ for (const [worker, call] of Object.entries(simple)) {
 
 const aimAt = client.indexOf(beginLine("aimBot"));
 assert.ok(aimAt > 0 && client.indexOf(beginLine("aimBot"), aimAt + 1) < 0, "aimBot: one sample scope");
-const aimHead = client.slice(client.lastIndexOf("local sampleScope = false", aimAt), client.indexOf("cycleOk, cycleError = Trusted.pcall(function()", aimAt));
+// The sample is a function built once before the loop (aimSample); the loop only calls it.
+const aimCallLine = "cycleOk, cycleError = Trusted.pcall(aimSample, aimIntervalFast)";
+assert.ok(client.lastIndexOf("        local function aimSample(aimIntervalFast)\n", aimAt) > 0, "aimBot: the sample is built once ahead of the loop");
+const aimHead = client.slice(client.lastIndexOf("local sampleScope = false", aimAt), client.indexOf(aimCallLine, aimAt));
 assert.deepEqual(lines(aimHead).map((line) => line.trim()).filter(Boolean), ["local sampleScope = false", beginLine("aimBot")]);
-const aimCall = client.indexOf("cycleOk, cycleError = Trusted.pcall(function()", aimAt);
-const aimTailAt = client.indexOf("state.aimReferenceHeading = heading\n                    end)\n", aimCall);
-assert.ok(aimTailAt > aimCall, "aimBot pcall end found");
-const aimAfter = client.slice(aimTailAt + "state.aimReferenceHeading = heading\n                    end)\n".length);
+const aimCall = client.indexOf(aimCallLine, aimAt);
+assert.ok(aimCall > aimAt, "aimBot pcall found");
+const aimAfter = client.slice(client.indexOf("\n", aimCall) + 1);
 assert.equal(aimAfter.split("\n")[0].trim(), endLine, "aimBot: the end sits right behind the pcall");
 assert.match(aimAfter.split("\n")[1], /^\s{16}else$/, "aimBot: the end is inside the active branch");
 

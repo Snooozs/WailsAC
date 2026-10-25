@@ -3247,7 +3247,11 @@ deployed/getestet.
   ein kompromittierter Server-Resource ist keinem Spieler zuzuordnen, ein Fund könnte nur das Gate für alle
   schließen. Test: `scripts/test-export-hijack.mjs` (echte Lua-VM mit nachgebautem Event-Dispatcher, 14
   Mutationen). **Messen vor dem Einschalten:** die Zählung ist Event-Dispatch an alle VMs; resmon mit
-  Schalter an auf einem Server mit 200+ Resources.
+  Schalter an auf einem Server mit 200+ Resources. **Kosten aus einer Luraph-Aufnahme (2026-10-25, Testserver mit ~8 Resources):**
+  ein Scan kostete 2,5–3,7 ms in einem Frame, davon ~0,08 ms je Wails-Export-Probe im eigenen Handler (rund 20 Probes) und
+  ~1,6 ms, die die Aufnahme keinem Scope zuordnet; ob der Rest mit der Zahl der Resources wächst (Dispatch an jede Runtime), ist
+  ungemessen. Seit dem 25.10. abends laufen die Export-Probes in Fünfergruppen und der Resource-Scan in Gruppen zu 25, je durch ein
+  `resumeOnly`-Crossing getrennt (Regel 2, siehe „Hänger-Diagnose und zwei weitere Teilungen“).
 - **Herkunftsprüfung über den ganzen Stack (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert;
   läuft unter `AntiCodeInjection`/`AntiThreadInjection`, beide aus; nie auf einem FXServer gelaufen).**
   `provenance.check` in `shared.lua` (Client) ersetzt für die Wächter den Erste-Treffer-Walk von
@@ -4669,8 +4673,18 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    (`Trusted.pcall(function() LPH_ATTRIBUTES(PRESET(FAST))`) wird leichter; Werte und Reihenfolge bleiben, ein
    Aufteilen in zwei 500-ms-Hälften wurde bewusst nicht gebaut (Position und Gesundheit kämen aus verschiedenen
    Zeitpunkten, die Server-Lanes vergleichen genau diese Werte mit OneSync). Gepinnt in `test-wails-security.mjs`.
-   **Lua-GC steht fest auf `incremental`, Pause 600 (Owner-Entscheidung 2026-10-10, vorher 800 seit 2026-10-09; nie
-   auf einem Client außerhalb des Messlaufs gelaufen).** Eine F8-Profiler-Aufnahme des obfuskierten Builds zeigte etwa eine
+   **Lua-GC steht fest auf `incremental`, Pause 200, stepmul 10, stepsize 13 (Owner-Entscheidung 2026-10-25, vorher Pause 600
+   seit 2026-10-10 und 800 seit 2026-10-09; nicht ausgerollt).** Grund: die
+   DevMode-Aufnahme vom 2026-10-25 zeigt mit Heap- und GC-Markern, dass Pause 600 den Heap von ~16,5 MB auf ~98 MB wachsen lässt und
+   das Zyklusende alle ~41 s 150–165 ms Wails-Zeit kostet (siehe „Hänger-Diagnose und zwei weitere Teilungen“, Punkt (e)). Im Modell
+   sinkt der schlimmste Tick mit Pause 200 auf ~26–35 ms, ein Zyklus alle ~8 s, etwa 15 % mehr GC-Zeit gesamt. **Gemessen mit Pause 200
+   und stepmul 100** (Luraph, DevMode, 196 s): Heap 16,4 → 33 MB, ein Zyklus alle 8,8–9,7 s, sein Ende kostet einen einzigen Tick von
+   35–40 ms; Zeit in diesen Ticks 4,1 ms/s (mit Pause 600 waren es 3,7 ms/s). Ursache des Klumpens: Lua 5.4 rechnet die GC-Schuld eines
+   Ticks in Arbeitseinheiten (`stepmul` × Bytes/16); ein Wails-Tick allokiert ~80 KB, das deckt fast den ganzen Zyklus (Markieren und
+   Sweep) in einem Tick ab. **Deshalb stepmul 10:** im Modell (echtes Lua 5.4, 1,7 MB/s, 22 Ticks/s) fällt der schlimmste Tick von 21 auf
+   8 ms (stepmul 5: 5 ms), die GC-Zeit gesamt bleibt gleich, die Heap-Spitze steigt von 34,0 auf 35,6 MB. Der Lua-Hinweis „unter 100
+   wird der Kollektor zu langsam“ trifft hier nicht zu: der Zyklus endet im Modell nach ~2,4 MB Allokation. In FiveM ungemessen. Der Text darunter
+   beschreibt die Messung vom 10.10., die zur Pause 600 geführt hat. Eine F8-Profiler-Aufnahme des obfuskierten Builds zeigte etwa eine
    3–14-ms-Pause pro Sekunde in zufälligen Wails-Messpunkten und keine in anderen Resources. Ein Vergleich vier
    Einstellungen in einer Session (je ~37 s, ein Lauf): Pause 400 hatte ~40 % weniger Zeit in Ticks über 3 ms als
    FiveMs Standard, `generational` nichts, feine Schritte größere Ausreißer (33–48 ms); 800 war nicht besser als 400,
@@ -4893,7 +4907,10 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    Sample-Scopes merken sich lokal (`sampleScope`), ob ihr Begin lief, und enden nur dann: der Body-Scope des
    Zyklus ist während des Batches offen, ein End ohne Begin (Schalter zwischendurch aus, `PROFILER_SCOPES_ANY`
    steht schon) würde ihn sonst abräumen. Test: `scripts/test-sample-scopes.mjs`.
-   **Stall-Diagnose (2026-10-22, nur DevMode, keine Detection; nur Lua-VM-Test, nie auf einem Client).** Anlass: in jeder `profiler record`-
+   **Stall-Diagnose (2026-10-22, nur DevMode, keine Detection; nur Lua-VM-Test, nie auf einem Client).** *(Seit 2026-10-25 messen die
+   Helfer mit `os.clock` statt `GetGameTimer`: `GetGameTimer` steht vermutlich innerhalb eines Frames still (der Client prüft das jetzt
+   selbst, `diag:calibration`), dann hat die Diagnose einen Hänger innerhalb eines Frames nie gemeldet. Siehe „Hänger-Diagnose und zwei
+   weitere Teilungen“.)* Anlass: in jeder `profiler record`-
    Aufnahme des Tages steht einmal ein 120–150-ms-Freeze im Wails-Tick, jedes Mal in einem anderen Abschnitt (zuletzt `noClipLegacy`),
    dazu ein 15,8-ms-Nachbeben im Fence von `aimBot`; im Bench taucht er nicht auf, ein voller Lua-Collect des Bench-Zustands dauert nur
    4 ms, und mit allen Panel-Schaltern aus war er weg (ein Minuten-Capture kann ihn aber auch verfehlen). `Trusted.stallBegin`/`stallEnd`/
@@ -4933,6 +4950,8 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      bewusste Tausch. **Fenster 5s → 10s (2026-10-22, nur Selbstschutz, kein Gameplay-Takt; nie auf
      einem FXServer gelaufen):** Fenster und Periode sind jetzt gleich lang, ein Durchlauf hat 8
      (Integrität) bzw. 4 (Native-Exec) Ticks statt 16 bzw. 8; der Slot-Walk ist je Tick doppelt so groß.
+     *(Native-Exec seit 2026-10-25 wieder 8 Ticks, siehe „Overhead der Scheiben und Watchdog-Ticks“ bei den Takt-Runden: größter Tick
+     −35 %, Grundlast +2,8k Instruktionen/s; die Zahlen in diesem Absatz gelten für 4 Ticks.)*
      Bench: gewichtete Client-Kosten −2,9 % (4 Seeds, Rauschen ±0,25 %), größte Einzelspitze des
      Native-Exec-Watchdogs 18,4k → 27,9k Instruktionen, des Integritäts-Watchdogs 7,4k → 9,2k (beide
      unter der `legacyMain`-Spitze von 45k). Der Server wartet 30s auf einen Puls: die Reserve ist damit
@@ -5498,35 +5517,36 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
    FXServer, Client oder Luraph-Build gelaufen; nicht ausgerollt, kein Deploy).** `legacyMain`, `noClipV1V15` und `noClipLegacy` liefen
    mit derselben ~2-s-Periode und je eigenem, unabhängigem Jitter; ihre Phasen driften nur langsam auseinander, deshalb landeten sie
    minutenlang im selben Frame (die 2-s-Spitze).
-   * **Raster (1 s, zehn Slots à 100 ms; Owner-Auftrag „alles auf 1 s, alle 100 ms springt eine an“, später am selben Tag, dasselbe
-     Risiko bestätigt).** `Trusted.GAMEPLAY_SLOTS` (client.lua, hinter `GAMEPLAY_SAMPLE_BATCH_MS`) und `Trusted.newSlotClock(slotMs)`: ein
-     festes Raster (`periodMs` 1000), pro Worker ein Slot, Jitter (±25 ms) nur **innerhalb** des Slots, so dass er sich nicht
-     aufsummiert; die Raster-Phase (`phaseMs`) ist pro Sitzung zufällig, die Abstände der Slots sind fest. Die erste Fassung am selben
-     Tag lief auf einem 2-s-Raster (acht Slots à 250 ms, Jitter ±100 ms). Slots in ms: `legacyMovement` 0, `noClipV1V15` 100, `legacyPed` 200,
-     `noClipLegacy` 300, `legacyWeaponScan` 400, `legacyWeaponHits` 600, `legacySession` 700, `legacyVehicle` 800; **500 und 900 sind frei**
-     (Platz für die schwere Waffen-Scan-Scheibe und die Fahrzeug-Scheibe, später auch für weitere Slots). Der Abstand zweier Slots
-     muss mindestens `2 * jitterMs + 50` betragen (der Test pinnt das); ein engeres Raster bräuchte weniger Jitter, was die Zeitpunkte der
-     Proben berechenbarer macht (±25 ms statt ±100 ms; die zufällige Raster-Phase bleibt).
+   * **Raster (heute 1,5 s, zehn Slots à 150 ms).** `Trusted.GAMEPLAY_SLOTS` (client.lua, hinter `GAMEPLAY_SAMPLE_BATCH_MS`) und
+     `Trusted.newSlotClock(slotMs)`: ein festes Raster (`periodMs` 1500), pro Worker ein Slot, Jitter (±25 ms) nur **innerhalb** des Slots,
+     so dass er sich nicht aufsummiert; die Raster-Phase (`phaseMs`) ist pro Sitzung zufällig, die Abstände der Slots sind fest. Verlauf am
+     25.10.: zuerst 2 s (acht Slots à 250 ms, Jitter ±100 ms), dann 1 s (zehn Slots à 100 ms, Owner „alles auf 1 s, alle 100 ms springt eine
+     an“), abends 1,5 s (siehe „1,5-s-Raster“ unten). Slots in ms: `legacyMovement` 0, `noClipV1V15` 150, `legacyPed` 300,
+     `noClipLegacy` 450, `legacyWeaponScan` 600, `noClipLegacyLate` 750 (die zweite Hälfte von `noClipLegacy`, siehe „Hänger-Diagnose und zwei
+     weitere Teilungen“), `legacyWeaponHits` 900, `legacySession` 1050, `legacyVehicle` 1200; **1350 ist frei**. Der Abstand zweier Slots
+     muss mindestens `2 * jitterMs + 50` betragen (der Test pinnt das).
      `clock.cycle()` liefert die Wartezeit bis zum nächsten Zyklus-Slot (`due += periodMs`, nicht „jetzt + Zufall“); verpasst ein Worker
-     seinen Slot um mehr als `lateToleranceMs` (40, unter der halben Slot-Distanz), springt er auf den nächsten Slot statt Zyklen
-     nachzuholen (ein 30-s-Hänger gibt keinen Burst); liefert der Timer 0, fällt die Wartezeit auf 1 s ± Jitter zurück.
+     seinen Slot um mehr als `lateToleranceMs` (60, unter der halben Slot-Distanz), springt er auf den nächsten Slot statt Zyklen
+     nachzuholen (ein 30-s-Hänger gibt keinen Burst); liefert der Timer 0, fällt die Wartezeit auf die Periode ± Jitter zurück.
      `clock.within(extra)` terminiert die Scheiben innerhalb desselben Zyklus. **Der Abstand zweier Proben eines Workers liegt damit in
-     0,95–1,05 s**, genau dem, was `legacyMain` und `noClipV1V15` vor dem 22.10. hatten (`noClipLegacy`: 0,85–1,15 s); die Tests leiten den
-     Worst-Case aus `GAMEPLAY_SLOTS` ab (`scripts/gameplay-slots-helper.mjs`, `slotPoll`), nicht mehr aus einem `math.random(a, b)`, und
-     pinnen, dass das Raster diese Hülle (0,85–1,15 s) nicht verlässt. Ein neuer Worker im Raster bekommt einen Slot in der Tabelle,
-     keinen eigenen Zufallstakt.
-   * **Auf den 1-s-Stand zurückgestellte gekoppelte Werte (Falle Nr. 5; die Werte der Takt-Runde und der Zwei-Sekunden-Runde, nur für diese
-     drei Worker).** `legacyMain`: `weaponBaselineLimits.confirmWindowMs` 15000 (der Waffen-Scan alle 2500 ms ist wieder ein Dreifaches
-     des Zyklus, ~3 s), Teleport-Hülle gedeckelt bei 3000 ms, Gates `+1500` für FreeCam-Legacy, `AntiInvincible`, `AntiNoCombatDamages` und
-     `AntiPedModelChange`, die 10-s-Prüfungen `Invisible` 14000/10000, Night Vision 12000/10000, AFK 16000/10000, Waffenschaden
-     11000/10000, alle neun `3-in-6000`-Fenster (`AntiNoCombatDamages`, `AntiHitboxModifier`, `AntiVehicleModifications` ×3,
-     `AntiAttachVehicles`, `Magneto` ×2, `AntiVoiceExploits`), `AntiSpectate` 4 Proben, `AntiInfiniteStamina` 8 Proben, Fahrzeug-
-     Beschleunigung verwirft Proben ab 2 s, Fahrzeug-Teleport > 400 m und Fahrzeug-NoClip > 2 m pro Probe. `noClipLegacy`:
-     `LEGACY_NC_CONFIRM_WINDOW_MS` 4000, `FROZEN_FLIGHT_MIN_STEP` 2,0 m, Sprunglauf 5 Proben, `STATE_RUN_MAX_GAP_MS` 3000, Outfit-
-     Zeugenfenster 4000 und Lücke 3000, `frozen-collision` > 15 m. `noClipV1V15`: Heading-`hitWindowMs` 4000. Die Waffenkomponenten-
-     Scheiben (fünf Zyklen) und der Pickup-Warm-up (drei Zyklen) zählen Zyklen und sind jetzt halb so lang in der Zeit. Unverändert
-     (nicht im Raster): `freeCam`, `internalCheat`, `aimBot`, Selbstschutz-Fenster. Die Abweichungen zum Stand vor dem 22.10. sind nur noch
-     die Wartezeiten selbst (Slot-Uhr statt `math.random`), die Scheiben und die Abschnitt-Umstellung von `voice`.
+     1,45–1,55 s**; die Tests leiten den Worst-Case aus `GAMEPLAY_SLOTS` ab (`scripts/gameplay-slots-helper.mjs`, `slotPoll`), nicht aus
+     einem `math.random(a, b)`, und pinnen, dass das Raster die Hülle 1,425–1,575 s nicht verlässt. Ein neuer Worker im Raster bekommt
+     einen Slot in der Tabelle, keinen eigenen Zufallstakt.
+   * **Gekoppelte Werte am 1,5-s-Raster (Falle Nr. 5, nur diese drei Worker).** Geschwindigkeiten und Zeiträume bleiben, Probenzahlen
+     sinken. Alles, was Zyklen zählt, ist so gewählt, dass die Zykluszahl mit mindestens 50 ms Abstand eindeutig ist (sonst würfelt der
+     Jitter zwischen zwei Zykluszahlen). `legacyMain`: Waffen-Scan 2500 ms = genau zwei Zyklen (~3 s, wie am 1-s-Raster),
+     `weaponBaselineLimits.confirmWindowMs` 15000 unverändert; Teleport-Hülle gedeckelt bei 4500 ms (deckt zwei ausgelassene Zyklen);
+     die Gates von FreeCam-Legacy, `AntiInvincible`, `AntiNoCombatDamages` und `AntiPedModelChange` `+2250` = jeder zweite Zyklus (3 s statt
+     2 s); die 10-s-Prüfungen laufen alle sieben Zyklen (10000 → 10,5 s), Erst-Abstände `Invisible` 13000 (9 Zyklen, bleibt unter seinem
+     15-s-Fenster), Night Vision 11500 (8), AFK 16000 (11), Waffenschaden 14500 (10), vier verschiedene Phasen; alle neun Drei-Treffer-
+     Fenster 9000 (`AntiNoCombatDamages`, `AntiHitboxModifier`, `AntiVehicleModifications` ×3, `AntiAttachVehicles`, `Magneto` ×2,
+     `AntiVoiceExploits`); `AntiSpectate` 3 Proben (3 s), `AntiInfiniteStamina` 6 Proben (7,5 s); Fahrzeug-Beschleunigung verwirft Proben
+     ab 3 s, Fahrzeug-Teleport > 600 m und Fahrzeug-NoClip > 3 m pro Probe. `noClipLegacy`: `LEGACY_NC_CONFIRM_WINDOW_MS` 6000,
+     `FROZEN_FLIGHT_MIN_STEP` 3,0 m, Sprunglauf 4 Proben (4,5 s, die 4-s-Obergrenze bleibt), `STATE_RUN_MAX_GAP_MS` 4000 und Outfit-Lücke
+     4000 (je ein ausgelassener Zyklus, nicht zwei), Outfit-Zeugenfenster 4000, `frozen-collision` > 22,5 m. `noClipV1V15`: Heading-
+     `hitWindowMs` 4000 und `combatGraceMs` 5000 bleiben (beide über zwei Proben). Die Waffenkomponenten-Scheiben (fünf Zyklen, 7,5 s) und
+     der Pickup-Warm-up (drei Zyklen, 4,5 s) zählen Zyklen. Unverändert (nicht im Raster): `freeCam`, `internalCheat`, `aimBot`,
+     Selbstschutz-Fenster.
    * **Scheiben.** `legacyMain` bleibt **ein** Worker mit einem Fence-Zyklus und einem Commit; die 25 Abschnitte laufen in sechs
      Scheiben nach Thema, die Reihenfolge der Abschnitte ist die alte, nur `voice` zieht nach vorn: (1) Bewegung: `setup`, `movement`,
      `speedHack`, `freeCam`; (2) Ped: `invisible`, `invincible`, `health`, `animation`, `combatProofs`, `spectateJumpStamina`,
@@ -5541,7 +5561,12 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      der Rest des Zyklus übersprungen (fail-open, nie ein Ban; der Tail setzt wie bei der frühen Rückkehr in `setup` zurück), und
      `inVehicle`, `vehicle` und `detectionNow` werden frisch gelesen. Ein `return` in Scheibe 1 beendet den Zyklus wie früher, ein Fehler
      in einer Scheibe beendet ihn und geht als `cycleOk = false` an den Commit. Die Zuordnung der Variablen wurde mit dem echten `luac`
-     geprüft: die Upvalues der sechs Scheiben sind genau die des alten Körpers plus `sliceSnapshot`.
+     geprüft: die Upvalues der sechs Scheiben sind genau die des alten Körpers plus `sliceSnapshot`. **Seit 2026-10-25 sind die sechs
+     Scheiben benannte Funktionen** (`sliceMovement`, `slicePed`, `sliceWeaponScan`, `sliceWeaponHits`, `sliceSession`, `sliceVehicle`),
+     die einmal vor der Schleife gebaut werden; die Schleife ruft nur noch `Trusted.pcall(sliceX)` statt pro Zyklus sechs Closures mit
+     ihrem großen Upvalue-Satz zu erzeugen. `weaponPrefetch` und die drei `next…Context` sind dafür Thread-Locals vor der Schleife: der
+     Prefetch-Schritt setzt `weaponPrefetch` in jedem Zyklus zurück, bevor die Waffen-Scan-Scheibe es liest, die Schleife setzt die drei
+     Kontexte zu Zyklusbeginn auf `nil` (früher frische Locals pro Durchlauf).
    * **Bench (nur Proxy, `bench:client -- --seconds 150 --compare HEAD`).** Größter `legacyMain`-Frame 50.580 → 33.180 Instruktionen,
      typische Scheibe ~16k; die schwere ist die Waffen-Scheibe in jedem zweiten Zyklus (Waffen-Scan alle ~4 s, mit etwa der Hälfte
      emulierter Natives). Virtualisierte Instruktionen gesamt +4,1 % (Prologe, `sliceReady`, vier zusätzliche Crossings pro Zyklus). Unter
@@ -5554,7 +5579,120 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      sinkt dabei auf 24.060 Instruktionen, weil der Waffen-Scan nur noch ein Dreifaches des 1-s-Zyklus ist. Ein Teil dessen, was die Takt-
      Runden des 22.10. gespart hatten (gewichtet −24,5 % für den ganzen Client), ist damit zurück; wie viel, ist nicht gemessen. Unter
      Luraph ungemessen.
-   * **Offen.** (1) Späte Scheiben arbeiten mit einem Zustand, der bis zu ~0,8 s jünger ist als `setup`; `sliceReady` fängt Ped-,
+   * **Overhead der Scheiben und Watchdog-Ticks (2026-10-25, Owner: „verlustfrei“; Anlass: Luraph-Aufnahme, 63 s, in der `legacyMain`
+     fast die Hälfte der Wails-Zeit trug und die Scheiben-Verwaltung allein etwa 1,6 ms/s; nie auf einem FXServer oder Luraph-Build
+     gelaufen; nicht ausgerollt).** (a) Closures einmal bauen, siehe oben. (b) `sliceReady` löst seine neun Natives einmal beim
+     Thread-Start auf (`SR`, gepinnt, kein Exec-Native; der Test verlangt das und dass jeder `SR.`-Zugriff in der Liste steht) und ruft
+     sie als `pcall(ref, …)` mit demselben Fallback wie vorher. **`sliceReady(needsNow)` liest `GetGameTimer` nur für Scheiben, die
+     `sliceSnapshot.now` benutzen** (alle außer `sliceSession`): die erste Fassung las die Zeit in jeder Scheibe und rief damit
+     89 `GetGameTimer` mehr über 90 s auf als `HEAD`; `scripts/trace-natives-diff.mjs` hat es gezeigt, nicht die Tests. Der Test
+     pinnt jetzt `sliceReady(true)` genau dort, wo die Scheibe `sliceSnapshot.now` liest. (c) Der Native-Exec-Watchdog läuft in 8
+     statt 4 Ticks pro 10-s-Fenster (`SWEEP_WINDOW_STEPS` 8, Tick 1250 ms, Audit- und Cross-Check-Scheiben je ein Viertel statt ein
+     Halb); Abdeckung, Puls und Tamper-Flush einmal pro Fenster sind unverändert. **Gemessen** (`bench:client -- --seconds 150
+     --compare HEAD`, Proxy): größter Watchdog-Tick 28.500 → 18.500 Instruktionen (−35 %), dafür Watchdog-Last 8.185 → 10.963/s
+     (+2,8k): jeder Tick zahlt unabhängig von der Scheibe `trustedLedger('count')`, das beide Ledger-Sequenzen validiert
+     (`validateSequence`, ~6.800), dazu die Mehrheitsprüfung der Ledger-Referenzen und die Tick-Closure. Gewichtet (13,6/8/1,4) bleibt der
+     Client bei ≈ 358,9k gegen ≈ 358,6k (neutral); `legacyMain` `PRESET(FAST)` −4,7 %, größter `legacyMain`-Frame 24.000 → 23.700
+     (die Spitze ist der Waffen-Scan, siehe oben). Der größte Einzelframe des Clients bleibt der Heartbeat (`client.lua:6826`, 48.000,
+     Config-Fingerprint). **Beweis der Gleichwertigkeit:** `node scripts/trace-natives-diff.mjs git:HEAD Wails/stuff/client/client.lua`
+     meldet `IDENTICAL: 48533 native calls over 90s`, und die ganze Sicherheitskette ist grün. **Weiter senken ginge nur über den
+     Fixanteil je Tick** (Ledger-Zählung seltener als jeder Tick), das ändert die Prüffrequenz und ist eine Owner-Entscheidung.
+     Was der Trace nicht sieht: Fahrzeug, Kampf, Script-Kamera (ruhender Spieler zu Fuß), und alles unter Luraph.
+   * **Hänger-Diagnose und zwei weitere Teilungen (2026-10-25 abends, von Claude; die zwei Teilungen sind Detection-Abläufe und vom Owner
+     nach Regel Nr. 2 mit Doppelbestätigung autorisiert; nie auf einem FXServer, Client oder Luraph-Build gelaufen; nicht ausgerollt).**
+     Anlass: die Luraph-Aufnahme vom selben Tag (50 s, 180 FPS) zeigt den bekannten Hänger erneut, diesmal sauber zugeordnet: die einzigen
+     drei Frames über 12 ms (19,7 / 67,7 / 71,3 ms) bestehen fast ganz aus Wails-Ticks (17,7 / 65,5 / 68,0 ms), darin neun Blöcke von je
+     16–19 ms (einer 31 ms) in völlig unterschiedlichen, winzigen Scopes (Fence, Resume, `aimBot`-Sample, `antiPlayerCrasher`-Body, Lücken
+     zwischen Scopes); die Frames davor und danach sind normal. Ohne diese drei Frames kostet Wails 14,8 ms/s.
+     (a) **Diagnose, nur DevMode** (`Trusted.diag*`, direkt vor den Stall-Helfern): `profilerScopeBegin/End` messen mit einer Wanduhr
+     (`os.nanotime`, sonst `os.microtime`, sonst `os.clock`; **FiveMs Client-Lua hatte in der ersten Aufnahme damit keine**, siehe (d)) die Zeit
+     im Profiler-Native und die Lücke seit dem letzten Scope-Aufruf, `native()` und `legacyNcNative()` messen jeden Native. Pro Aufruf läuft
+     nur ein Schnellpfad (zwei Uhr-Lesungen, `collectgarbage('count')`, drei Vergleiche); nur wenn etwas auffällt, schreibt `diagSlow`
+     Marker-Scopes der Länge null in die Aufnahme: `diag:gap <ms> heap A->B` (Lücke innerhalb eines Frames ab 4 ms), `diag:profiler-block`
+     (Profiler-Native ab 2 ms), `diag:slow-native <Name>` (ab 2 ms), `diag:heap-drop` (ab 256 KB zwischen zwei Aufrufen), `diag:gc-cycle`
+     (Ende eines GC-Zyklus über einen sich selbst neu armierenden `__gc`-Sentinel), `diag:heap` alle 250 ms, höchstens 40 Marker pro Sekunde,
+     dazu alle 10 s eine Dev-Log-Zeile `diag: gaps=… gc-cycles=…`. `diag:calibration` prüft einmal, ob `GetGameTimer` innerhalb eines Frames
+     stillsteht (3 ms Spin mit `os.clock`); nur dann gilt „gleicher Timer = gleicher Frame“, sonst zählen erst Lücken ab 50 ms. Die
+     Stall-Helfer messen jetzt mit `os.clock` (`Trusted.stallNow`). Alle DevMode-Messhelfer tragen `PRESET(FAST)`, auch die alten
+     (`profilerScopeBegin/End`, `stall*`, `legacySection`): voll virtualisiert hätten sie die Aufnahme selbst verfälscht. **Gemessen
+     (Bench mit `BENCH_DEVMODE=1`, Proxy):** die erste, label-führende Fassung brachte im DevMode 37.300 virtualisierte Instruktionen/s
+     (HEAD im DevMode 9.000, ohne DevMode 3.000), die jetzige 3.400; gewichtet liegt der neue DevMode etwa 22 % über dem alten. Die nächste
+     DevMode-Aufnahme zeigt Wails deshalb etwas teurer als die letzte, allein durch die Messung. Ohne DevMode läuft davon nichts (der
+     Produktionspfad der Native-Wrapper ist unverändert, `test-hitch-diagnostic.mjs` vergleicht beide Zweige auf identische Rückgaben).
+     Neue Scopes: `wails-commit:<Worker>` (Ticket-Prüfung und Completion-Fence von `commitFn`, vorher ungescopt; `commitFn` wird nicht
+     gewrappt, die Aufruferprüfung `debug.getinfo(2)` bleibt), `noclip:frozenFlight|movementState|outfit|legacy`,
+     `liveness:injection|stop|hijackOwn|exportResources`, `v1v15:variants|extras`. Auswertung: `scripts/analyze-profile.mjs` (lädt
+     `localhost:29200/profileData.json` oder eine Datei, gibt Worker, Abschnitte, Spitzen, jeden langen Frame mit den Markern darum und ein
+     Urteil aus: Profiler-Artefakt, blockierender Native, GC-Pass oder Lua-/Engine-Zeit ohne GC-Spur).
+     (b) **B, `noClipLegacy` in zwei Hälften:** die vier Prüfungen sind einmal gebaute Funktionen (Upvalues mit `luac` gegen die alten
+     Closures verglichen: identisch); frozen flight, Bewegungszustände und Outfit laufen am Slot `noClipLegacy`, der Legacy-Block zwei Slots
+     später am Slot `noClipLegacyLate`, getrennt durch ein `resumeOnly`-Crossing aus dem Thread-Rumpf. Jede Prüfung misst einmal pro Zyklus.
+     (c) **A, `resourceLiveness` verteilt:** der Resource-Scan quert den Fence nach je 25 Resources, die Wails-Export-Probes laufen über einen
+     vorab kopierten Namenssnapshot (nie `pairs()` über einen Yield) in Fünfergruppen und brechen wie `judgeOwn` beim ersten Treffer ab
+     (`judgeOwnOne`, `judgeOwn` ist jetzt eine Schleife darüber). **Gemessen** (`bench:client -- --seconds 150 --compare HEAD`, Proxy, größter
+     Resume): `resourceLiveness` 36.500 → 12.500, `noClipLegacy` 18.000 → 11.900, dafür deren Last +3 % bzw. +4 % (zusätzliche Crossings),
+     virtualisiert gesamt +0,5 %. **Beweis:** mit Slot-Jitter 0 in beiden Ständen (sonst verschiebt der Jitter des neuen `within()` die
+     gemeinsame Zufallsfolge) macht jeder Thread dieselben Native-Aufrufe in derselben Reihenfolge mit denselben Argumenten wie HEAD; einzig
+     `noClipLegacy` hat einen Timer-Read pro Zyklus mehr (`within()`), `resourceLiveness` zusätzliche Timer-Reads und um zwei Ziffern
+     längere Funktionsreferenz-IDs in den Probe-Payloads.
+     (d) **Erste Luraph-Aufnahme mit diesem Stand (2026-10-25 abends, 110 s, 181 FPS, DevMode):** kein einziger `diag:`-Marker, obwohl
+     alle neuen Scopes da sind. Die Diagnose hing an `os.clock` und blieb ohne Uhr stumm; FiveMs Client-`os` hat `clock` offenbar nicht
+     (nur aus dem Ausbleiben geschlossen). Seitdem wählt sie die Uhr selbst, meldet beim ersten Scope immer `diag:clock source=… os=…
+     nanotime=… microtime=… clock=… time=…` und schreibt Heap-, Heap-Drop- und GC-Zyklus-Marker auch ohne Uhr (die Aufnahme stempelt sie;
+     Heap-Marker tragen `t=<GetGameTimer>`); nur Lücke, Profiler-Block und langsamer Native brauchen eine Uhr. Zahlen der Aufnahme: Wails
+     18,1 ms/s, ohne Stall-Frames 14,1 (vorher 14,8); `noClipLegacy` taucht nicht mehr unter den Ticks über 1,4 ms auf (vorher 32),
+     größter `resourceLiveness`-Tick 2,4 ms (vorher 3,7). **Der Hänger kommt periodisch:** drei Cluster bei 11,2 s, 60,0 s und 108,2 s, also
+     etwa alle 48–49 s, zusammen 465 ms in acht Frames (≈ 4 ms/s). In jedem Frame steckt die Zeit fast ganz in Wails-Ticks (Blöcke von
+     16–49 ms in beliebigen Scopes: Fence, Resume, `noclip:legacy`, `legacy:prefetchSlice`, `nativeExec:records`), die Ticks der anderen
+     Resources in denselben Frames sind normal, und kurz vor zwei Clustern laufen einzelne Abschnitte 3- bis 6-mal langsamer als sonst
+     (`legacy:pickups` 1,5 ms bei 11,08 s, `spectateJumpStamina` 0,85 ms bei 59,88 s). Das spricht für einen Vorgang im eigenen Lua-Zustand
+     von Wails, am ehesten die Speicherbereinigung (GC mit Pause 600); bewiesen ist es nicht, das zeigen erst die Heap- und GC-Marker der
+     nächsten Aufnahme.
+     (e) **Zweite Aufnahme (165 s, 122 FPS, DevMode, Marker vorhanden): der Hänger ist die GC von Wails.** Der Lua-Heap von Wails wächst
+     als Sägezahn von ~16,5 MB auf ~98 MB (das Sechsfache, genau Pause 600) und fällt in einem GC-Zyklus alle 40,6–42,0 s auf ~16,4 MB
+     zurück. Das Zyklusende kostet 150–165 ms Wails-Zeit: einmal verteilt auf drei Frames (Heap-Drops von 17, 9, 10, 19, 20 MB im Abstand
+     von ~17 ms, dann `diag:gc-cycle`), zweimal in einem einzigen Tick (153 ms und 164 ms, ein Drop von 81–82 MB). Wails ruft die GC nirgends
+     selbst auf; der Takt kommt allein aus ~2 MB/s Allokation (im echten Client, im Bench nur ~30 KB/s). **Mechanismus:** in der Sweep-Phase
+     zahlt jede Allokation GC-Arbeit ab (Schrittgröße 2^13 × `stepmul` 100), ein Schritt dieses Heaps kostet ~16 ms, und weil Wails nur ~24-mal
+     pro Sekunde tickt und dann ~85 KB auf einmal allokiert, landen mehrere Schritte in einem Tick. Ein Offline-Modell (echtes Lua 5.4.7,
+     ~16,5 MB Live-Heap, 2 MB/s Müll in Bursts zu 24 Ticks/s, mit mittellebigen Objekten) bildet das nach: `incremental 600/100/13` 79–84 ms
+     pro Tick, `200` 26–27 ms, `175` 21–23 ms, `150` 17–21 ms (dafür mehr Frames über 5 ms und +15–45 % GC-Zeit gesamt); `generational` 2–4 ms,
+     solange der Müll kurzlebig ist, 44–68 ms mit mittellebigen Objekten (große Sammlungen laufen dort nicht inkrementell). **Offen und
+     Owner-Entscheidung** (die Pause 600 hat der Owner am 2026-10-10 gewählt): welche Einstellung, gemessen mit einer DevMode-Aufnahme;
+     dauerhaft hilft nur weniger Allokation (die Allokation pro Abschnitt misst die Diagnose seit dem späten Abend, siehe „1,5-s-Raster“).
+     Das Modell liegt nicht im Repo.
+     Der Owner hat sich am selben Abend für Pause 200 entschieden (stepmul 100, stepsize 13 unverändert); die Messung in FiveM steht aus.
+     **Offen:** der Livetest (ein Resource-Start oder -Stopp mitten im Scan wird
+     eventuell einen Scan später bewertet), und ob die Diagnose den Hänger klärt, zeigt erst die nächste DevMode-Aufnahme. Tests:
+     `test-hitch-diagnostic.mjs` (echte Lua-VM, 53 Fälle, 7 Mutationen), `test-gameplay-slots.mjs` (zweite Hälfte als `within()`-Schritt in
+     der Simulation), `test-stall-diagnostic.mjs` (Hänger innerhalb eines Frames bei stehendem Frame-Timer).
+   * **1,5-s-Raster, Closures einmal bauen, Allokation pro Abschnitt (2026-10-25 spät, von Claude; das Raster ist Detection-Verhalten und
+     vom Owner nach Regel Nr. 2 mit Doppelbestätigung autorisiert: „Jede Prüfung misst dann alle 1,5 s statt jede Sekunde, Bans kommen bis zu
+     ~50 % später“; nie auf einem FXServer, Client oder Luraph-Build gelaufen; nicht ausgerollt).** (a) Raster und gekoppelte Werte siehe die
+     zwei Punkte oben. (b) **Closures:** `aimBot` (Probe, beim Zielen alle 75–135 ms), `antiPlayerCrasher` (Zyklus) und die Varianten von
+     `noClipV1V15` bauten pro Lauf eine neue Closure; sie sind jetzt einmal gebaute Funktionen (`aimSample(aimIntervalFast)`,
+     `crasherCycle(antiPlayerCrasherActive)`, `variantsCheck`). Die eine Schleifen-Variable, die sie lesen, geht als Argument hinein;
+     `luac -l -l` zeigt sonst dieselben Upvalues wie die alten Closures, die globalen Namen der Datei sind dieselben, und
+     `trace-natives-diff` meldet `IDENTICAL` (ruhender Spieler, `aimBot` zielt dort nie). `luaMenu` (alle ~10 s) blieb, wie es ist.
+     (c) **Allokation pro Abschnitt, nur DevMode:** `profilerScopeBegin/End` führen pro Coroutine einen Namensstapel; `diagObserve` schreibt
+     die Heap-Zunahme seit dem letzten Scope-Aufruf dem Scope gut, der dazwischen offen war, solange dieselbe Coroutine im selben Frame beide
+     Aufrufe gemacht hat (sonst `(between)`, ein Schrumpfen zählt als GC-Sweep und wird nicht verbucht; die eigene Arbeit der Probe wird aus
+     dem nächsten Abschnitt herausgerechnet). Alle 10 s Marker `diag:alloc <Scope> <x>KB/s` für die acht größten, `diag:alloc-total` und eine
+     Dev-Log-Zeile `diag: alloc …`; `analyze-profile.mjs` mittelt sie über die Aufnahme. Grenzen: `(between)` enthält alles ohne Scope (auch
+     Event-Handler), eine GC-Sweep-Phase drückt die Summe nach unten, und die Uhr der Probe ist im Bench Echtzeit (dort erscheint der
+     Bericht nicht, der Lua-Test deckt ihn ab). **Gemessen (Bench-Proxy, `--compare HEAD`, HEAD = 1-s-Raster ohne die Teilungen vom Abend):**
+     virtualisierte Instruktionen 41.344 → 36.377/s (−12 %), gewichtet (13,6/8/1,4) etwa −11 %; `legacyMain` −22 % (Waffen-Scan, 10-s-Prüfungen
+     und Pickups laufen nach Zeit, nicht nach Zyklus), `noClipLegacy` −31 %, `noClipV1V15` −33 %; der Native-Exec-Watchdog trägt +2,8k aus
+     den 8 Ticks (Owner: so lassen). Lua-Aufrufe im unobfuskierten Client nur ~800/s (`BENCH_CALLS=1`, neu im Harness), das erklärt die
+     ~2 MB/s Müll im echten Client allein nicht; wo er entsteht, zeigt erst die nächste DevMode-Aufnahme mit `diag:alloc`.
+     (d) **Erste Aufnahme mit `diag:alloc` (Luraph, DevMode, 196 s):** 1,73 MB/s, davon `(between)` 219, `legacy:pickups` 98,
+     `wails-body:legacyMain` 89, `nativeExec:records` 77, `legacy:weaponComponents` 71, `noclip:legacy` 68 KB/s, der Rest (~1 MB/s) in
+     kleinen Mengen über fast alle Scopes. Der Pickup-Pfad legt im Code keine Tabelle an und erzeugt trotzdem ~5 KB pro Toggle: Luraph legt
+     offenbar bei jedem virtualisierten Aufruf Speicher an (Schluss aus den Zahlen, nicht belegt). DevMode verdoppelt die virtualisierten
+     Aufrufe (`BENCH_CALLS=1`: 1488 statt 756 pro Sekunde), ein Kunde ohne DevMode erzeugt also vermutlich etwa halb so viel Müll. FiveMs
+     Client hat keine Uhr (keine `diag:clock`-/`diag:gap`-Marker); seitdem rufen `native()` und `legacyNcNative()` `diagTimedCall` nur
+     noch, wenn `Trusted.osClock` existiert, sonst wäre es ein zusätzlicher virtualisierter Aufruf pro Native ohne Nutzen.
+   * **Offen.** (1) Späte Scheiben arbeiten mit einem Zustand, der bis zu ~1,2 s jünger ist als `setup`; `sliceReady` fängt Ped-,
      Tod- und Übergangswechsel, nicht jeden anderen Zustand. (2) Nicht im Raster: `freeCam`, `internalCheat`, `aimBot`,
      `antiPlayerCrasher`, `resourceLiveness` und die Watchdogs (alle anders getaktet) sowie die Server-Schleifen (Heartbeat-Monitor,
      Live-State-Broadcast bei 17–32 Spielern, je 2 s). (3) Die Scheiben haben nach Zeilen sehr unterschiedliche Größe; die
@@ -5564,7 +5702,7 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      `test-server-authority` und `test-weapon-ownership`).
 
    **Livetest offen (alles):** ein Spieler, der im Normalbetrieb nichts auslöst (Fahrzeug, Schießen, Heilen, Munition, Outfit), ein
-   Freecam/Noclip-Menü, das weiter gemeldet wird (jetzt bis zu ~1 s später je Probe), die Server-Lanes Telekinese und Blink mit einem
+   Freecam/Noclip-Menü, das weiter gemeldet wird (jetzt bis zu ~1,5 s später je Probe), die Server-Lanes Telekinese und Blink mit einem
    echten Menü, und die Frage, ob die Server-Spielerschleife mit 500 ms eine der Lanes unerreichbar gemacht hat, die ihre Schwelle
    in Proben zählt.
 

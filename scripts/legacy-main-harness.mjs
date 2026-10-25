@@ -1,4 +1,4 @@
-// legacyMain runs its 25 sections in five slices on their own slots (see test-gameplay-slots.mjs). The
+// legacyMain runs its 25 sections in six slices on their own slots (see test-gameplay-slots.mjs). The
 // per-section vectors (server-authority, weapon-ownership, ...) still execute the SHIPPED section text
 // and the SHIPPED cycle tail in a real Lua VM, but around a small test-local thread header instead of the
 // production slice plumbing: a vector exercises a section's logic, the slice plumbing has its own test.
@@ -8,9 +8,7 @@ const HEADER_DECLARATIONS = [
   "        local weaponOwnershipContext\n",
   "        local vehicleModificationContext\n",
   "        local soloSessionContext\n",
-  "            local nextWeaponOwnershipContext\n",
-  "            local nextVehicleModificationContext\n",
-  "            local nextSoloSessionContext\n",
+  "        local nextWeaponOwnershipContext, nextVehicleModificationContext, nextSoloSessionContext\n",
 ];
 
 export function legacyMainHarness(client) {

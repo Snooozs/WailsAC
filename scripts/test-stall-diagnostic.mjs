@@ -21,7 +21,7 @@ assert.match(waitFn, /Trusted\.Citizen\.Wait\(duration\)\n\s+if Trusted\.PROFILE
   "the slice starts right after the wait, so the fence is inside it");
 const commitStart = client.indexOf("    local function commitFn(workerName, cycleOk, cycleError)\n");
 assert.match(client.slice(commitStart, commitStart + 400), /if Trusted\.PROFILER_SCOPES then Trusted\.stallEnd\(workerName\) end/, "the commit ends the slice");
-assert.match(client, /local function legacySection\(name\)\n\s+if Trusted\.PROFILER_SCOPES then Trusted\.stallSection\(name\) end/, "sections report to the diagnostic");
+assert.match(client, /local function legacySection\(name\)(?: LPH_ATTRIBUTES\(PRESET\(FAST\)\))?\n\s+if Trusted\.PROFILER_SCOPES then Trusted\.stallSection\(name\) end/, "sections report to the diagnostic");
 // The helpers themselves call each other; every call outside them has to sit under the DevMode gate.
 const outside = client.replace(helpers, "");
 let sites = 0;
@@ -101,6 +101,15 @@ clock = clock + 5000
 Trusted.stallBegin('x') clock = clock + 50
 Trusted.stallEnd('x')
 check('without a collector the heap reads as zero', #logs == 5 and logs[5]:find('0 -> 0 KB', 1, true))
+
+-- GetGameTimer stands still inside a frame; with os.clock an intra-frame stall is still measured
+local wall = 100.0
+Trusted.osClock = function() return wall end
+Trusted.stallLastNoteAt = 0
+local frozen = clock
+Trusted.stallBegin('antiPlayerCrasher') wall = wall + 0.0314
+Trusted.stallEnd('antiPlayerCrasher')
+check('an intra-frame stall is measured with the real clock', clock == frozen and #logs == 6 and logs[6]:find('31 ms', 1, true))
 return cases
 `;
 
@@ -124,7 +133,8 @@ assert.ok(shipped.ok, shipped.message);
 const mutations = [
   ["the threshold is ignored", (s) => s.replace("elapsed < Trusted.STALL_NOTE_MS or", "false or")],
   ["the throttle is gone", (s) => s.replace("or (now - Trusted.stallLastNoteAt) % 4294967296 < 1000", "")],
-  ["the heap before is not recorded", (s) => s.replace("slice.at, slice.heap = readClientTimer(), Trusted.stallHeap()", "slice.at, slice.heap = readClientTimer(), 0")],
+  ["the heap before is not recorded", (s) => s.replace("slice.at, slice.heap = Trusted.stallNow(), Trusted.stallHeap()", "slice.at, slice.heap = Trusted.stallNow(), 0")],
+  ["the real clock is ignored", (s) => s.replace("    local clock = Trusted.osClock\n    if Trusted.type(clock) == 'function' then", "    local clock = nil\n    if Trusted.type(clock) == 'function' then")],
   ["a finished slice is not cleared", (s) => s.replace("    slice.at = nil\n", "")],
   ["the wrap is not handled", (s) => s.replace("local elapsed = (now - slice.at) % 4294967296", "local elapsed = now - slice.at")],
 ];

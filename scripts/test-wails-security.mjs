@@ -459,11 +459,11 @@ for (const nativeName of [
 ]) {
   assert.match(client, new RegExp(`'${nativeName}'`), `${nativeName} must be bootstrap-pinned`);
 }
-assert.match(client, /freecamNextCheckAt = \(freecamNow \+ 1500\) % 4294967296/);
+assert.match(client, /freecamNextCheckAt = \(freecamNow \+ 2250\) % 4294967296/);
 assert.match(client, /'freecam-occluded-foot', 2, 9000/);
 assert.match(client, /'freecam-occluded', 2, 9000/);
 assert.match(client, /'freecam-distance-fov', 2, 9000/);
-assert.match(client, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0[\s\S]*observedSpeed = Trusted\.math\.min\(observedSpeed, maximumTrustedSpeed\)[\s\S]*local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 3000\)[\s\S]*observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
+assert.match(client, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0[\s\S]*observedSpeed = Trusted\.math\.min\(observedSpeed, maximumTrustedSpeed\)[\s\S]*local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 4500\)[\s\S]*observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
 assert.match(client, /'speed-hack:' \.\. action, 3, 12000/);
 // The five 10s checks keep their period but are phase-staggered after the first (immediate) run, so they do not
 // share one cycle. The first interval of each is 10000 + its offset; invisible's must stay under its confirm window.
@@ -492,16 +492,16 @@ assert.match(client, /if state\.pickupNextCheckAt == 0 then\s*\n\s*state\.pickup
 assert.match(client, /'invisible', 2, 15000/);
 assert.match(client, /state\.ragdollNextCheckAt = \(detectionNow \+ 5000\) % 4294967296/);
 assert.match(client, /'no-ragdoll', 2, 15000/);
-assert.match(client, /state\.pedModelNextCheckAt = \(detectionNow \+ 1500\) % 4294967296/);
+assert.match(client, /state\.pedModelNextCheckAt = \(detectionNow \+ 2250\) % 4294967296/);
 assert.match(client, /state\.weaponAmmoNextCheckAt = \(detectionNow \+ 5000\) % 4294967296/);
-assert.match(client, /state\.combatProofNextCheckAt = \(detectionNow \+ 1500\) % 4294967296/);
+assert.match(client, /state\.combatProofNextCheckAt = \(detectionNow \+ 2250\) % 4294967296/);
 // A single proofed read is no longer a ban: three consecutive proofed reads confirm it, and an
 // integrated resource that set the proof holds the detection off like invincibility does.
 const combatProofConfirm = noCombatDamagesDetection.match(/confirm\('AntiNoCombatDamages', 'combat-proofs', (\d+), (\d+),/);
 assert.ok(combatProofConfirm, "AntiNoCombatDamages must confirm through a strike counter");
 assert.ok(
-  Number(combatProofConfirm[2]) > (Number(combatProofConfirm[1]) - 1) * 2500,
-  "AntiNoCombatDamages window must outlast its confirmations at the slowest poll (2.5 s)",
+  Number(combatProofConfirm[2]) > (Number(combatProofConfirm[1]) - 1) * 2 * slotPoll(client).maxMs,
+  "AntiNoCombatDamages window must outlast its confirmations at the slowest gated poll (every second cycle)",
 );
 assert.match(noCombatDamagesDetection, /resetStrike\('combat-proofs'\)/);
 assert.match(noCombatDamagesDetection, /Trusted\.installedCombatProofsHeld\(ped\)/);
@@ -5132,9 +5132,13 @@ assert.equal(
 assert.match(noclipDraft, /local ragdoll = PN\.IsPedRagdoll\(ped\)/);
 assert.match(noclipDraft, /local falling = PN\.IsPedFalling\(ped\)/);
 assert.match(noclipDraft, /local climbing = PN\.IsPedClimbing\(ped\)/);
-// The V1-V15 body only: AntiHeadingNoClip/AntiNoGround define their own helpers ahead of the loop and
-// read their own states under their own switches.
-const noclipLoopBody = noclipDraft.slice(noclipDraft.indexOf("    while true do"));
+// The V1-V15 body only (variantsCheck, built once ahead of the loop): AntiHeadingNoClip/AntiNoGround define their
+// own helpers and read their own states under their own switches.
+const noclipVariantsAt = noclipDraft.indexOf("    local function variantsCheck() LPH_ATTRIBUTES(PRESET(FAST))");
+const noclipSlotClockAt = noclipDraft.indexOf("    local slotClock = Trusted.newSlotClock(Trusted.GAMEPLAY_SLOTS.noClipV1V15)");
+assert.ok(noclipVariantsAt > 0 && noclipSlotClockAt > noclipVariantsAt, "the V1-V15 variants are one function built before the loop");
+assert.match(noclipDraft.slice(noclipSlotClockAt), /cycleOk, cycleError = Trusted\.pcall\(variantsCheck, true\)/);
+const noclipLoopBody = noclipDraft.slice(noclipVariantsAt, noclipSlotClockAt);
 for (const name of ["IsPedFalling", "IsPedRagdoll", "IsPedClimbing"]) {
   assert.equal(noclipLoopBody.split(`PN.${name}(ped)`).length - 1, 1, `${name} is read once per sample`);
 }
@@ -9295,7 +9299,7 @@ const infiniteStaminaBlock = blockBetween(
   "if enabled('AntiInfiniteStamina')",
   "if enabled('AntiNightVisions')",
 );
-assert.match(infiniteStaminaBlock, /state\.stamina >= 8[\s\S]*Sprint stamina remained full for eight seconds/);
+assert.match(infiniteStaminaBlock, /state\.stamina >= 6[\s\S]*Sprint stamina remained full for eight seconds/);
 assert.doesNotMatch(infiniteStaminaBlock, /remained exhausted|staminaSampleValid|MP0_STAMINA/);
 
 const vehicleModificationsBlock = blockBetween(
@@ -9308,7 +9312,7 @@ assert.match(vehicleModificationsBlock, /currentSpeed > speedLimit/);
 assert.match(vehicleModificationsBlock, /maxSpeed \+ tolerance \/ 3\.6/);
 assert.match(vehicleModificationsBlock, /or \(maxSpeed \* 1\.5\)/);
 assert.match(vehicleModificationsBlock, /local tooQuick = acceleration > 15\.0/);
-assert.match(vehicleModificationsBlock, /elapsed > 0\.0 and elapsed < 2\.0/);
+assert.match(vehicleModificationsBlock, /elapsed > 0\.0 and elapsed < 3\.0/);
 assert.match(vehicleModificationsBlock, /report\('AntiVehicleModifications'/);
 assert.match(vehicleModificationsBlock, /if nativeWatchExpectedEnabled then/);
 assert.match(vehicleModificationsBlock, /queueLiveStateDevLog\('dev', 'vehicle-probe '/);
@@ -9334,11 +9338,11 @@ assert.match(vehicleModificationsBlock, /native\('GetHashKey', 0, 'sanchez2'\)/)
 assert.match(vehicleModificationsBlock, /native\('GetHashKey', 0, 'banshee2'\)/);
 assert.match(vehicleModificationsBlock, /Trusted\.math\.floor\(cheatPower\) > 1/);
 assert.match(vehicleModificationsBlock, /Trusted\.math\.floor\(gravityAmount\) > 25/);
-assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-topspeed', 3, 6000/);
-assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-power', 3, 6000/);
-assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-gravity', 3, 6000/);
+assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-topspeed', 3, 9000/);
+assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-power', 3, 9000/);
+assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-gravity', 3, 9000/);
 for (const key of ["vehicle-modifier-topspeed", "vehicle-modifier-power", "vehicle-modifier-gravity"]) {
-  const confirmCall = new RegExp(`confirm\\(\\s*'AntiVehicleModifications', '${key}', 3, 6000,[\\s\\S]{0,400}?, 'vehicle'\\s*\\)`);
+  const confirmCall = new RegExp(`confirm\\(\\s*'AntiVehicleModifications', '${key}', 3, 9000,[\\s\\S]{0,400}?, 'vehicle'\\s*\\)`);
   assert.match(vehicleModificationsBlock, confirmCall, `${key} must pass the 'vehicle' grant to confirm()`);
 }
 assert.doesNotMatch(vehicleModificationsBlock, /print\(|hasGrant\(|FIREAC|VM\(NONE\)/);
@@ -9694,7 +9698,7 @@ const teleportContinuityBlock = blockBetween(
 assert.match(teleportContinuityBlock, /local currentCoords = \{ x = coords\.x, y = coords\.y, z = coords\.z \}/);
 assert.match(teleportContinuityBlock, /local elapsedMs = \(movementNow - teleportState\.at\) % 4294967296/);
 assert.match(teleportContinuityBlock, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0/);
-assert.match(teleportContinuityBlock, /local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 3000\)/);
+assert.match(teleportContinuityBlock, /local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 4500\)/);
 assert.match(teleportContinuityBlock, /observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
 
 // The envelope cap and legacyMain's own poll interval are one decision, not two. If the cap is
@@ -9739,7 +9743,7 @@ function teleportEnvelope(previous, current, elapsedMs, previousSpeed, currentSp
   const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
   const speedCap = inVehicle ? 120 : 30;
   const observedSpeed = Math.min(Math.max(previousSpeed, currentSpeed), speedCap);
-  return distance > Math.max(50, observedSpeed * (Math.min(elapsedMs, 3000) / 1000) + 20);
+  return distance > Math.max(50, observedSpeed * (Math.min(elapsedMs, 4500) / 1000) + 20);
 }
 assert.equal(
   teleportEnvelope({ x: 0, y: 0, z: 0 }, { x: 100, y: 0, z: 0 }, 1000, 0, 0),
@@ -13614,12 +13618,12 @@ lua.lua_close(txAdminVehicleAuthorizationVm);
 const isolatedVehicleProtection = blockBetween(
   client,
   "if isolatedOn and firstObservedVehicle",
-  "                    return true\n                    end)\n                    cycleOk, proceed = sliceOk",
+  "            return true\n        end\n        while true do",
 );
 const clientVehiclePopulationBoundary = blockBetween(
   client,
   "local owner = (magnetoOn or attachOn or isolatedOn)",
-  "                    return true\n                    end)\n                    cycleOk, proceed = sliceOk",
+  "            return true\n        end\n        while true do",
 );
 assert.match(
   clientVehiclePopulationBoundary,
@@ -13639,7 +13643,7 @@ assert.match(
 const isolatedDriverVehicleProtection = blockBetween(
   client,
   "if enabled('AntiSpawnIsolatedVehicles') and inVehicle then",
-  "                    return true\n                    end)\n                    cycleOk, proceed = sliceOk",
+  "            return true\n        end\n        while true do",
 );
 assert.match(
   isolatedDriverVehicleProtection,
