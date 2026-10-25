@@ -3,18 +3,23 @@
 import {
   AlertTriangle,
   Ban,
+  Box,
+  Bug,
+  Car,
   Check,
   FileWarning,
   Info,
   Loader2,
   Pencil,
+  PersonStanding,
   RotateCcw,
   Search,
   Server,
   Settings,
-  Shield,
   ShieldAlert,
   ShieldCheck,
+  Swords,
+  User,
   X,
   type LucideIcon,
 } from "lucide-react";
@@ -145,12 +150,14 @@ const CONFIG_TABS: ReadonlyArray<{
   label: string;
   icon: LucideIcon;
 }> = [
-  { value: "Main", label: "Main", icon: ShieldCheck },
+  { value: "Player", label: "Player", icon: User },
   { value: "Weapons", label: "Weapons", icon: Ban },
-  { value: "Entities", label: "Entities", icon: Shield },
+  { value: "Vehicles", label: "Vehicles", icon: Car },
+  { value: "Peds", label: "Peds", icon: PersonStanding },
+  { value: "Objects", label: "Objects", icon: Box },
   { value: "Explosions", label: "Explosions", icon: ShieldAlert },
-  { value: "Premium", label: "Premium", icon: ShieldCheck },
-  { value: "Beta", label: "Beta", icon: FileWarning },
+  { value: "Attacks", label: "Attacks", icon: Swords },
+  { value: "Executors", label: "Executors", icon: Bug },
   { value: "Settings", label: "Settings", icon: Settings },
 ];
 
@@ -164,130 +171,134 @@ type ConfigurationSection = {
 
 const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
   {
-    category: "Main",
-    title: "Executors Detections",
-    description: "Detect and block cheat executors and exploits",
-    detections: ["AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4"],
-  },
-  {
-    category: "Main",
-    title: "Client Detections",
-    description: "Prevent client-side cheats and exploits",
+    category: "Player",
+    title: "Movement",
+    description: "Teleport, noclip, speed and jump cheats",
     detections: [
-      "AntiLuaMenu", "Teleport", "NoClip", "AntiFreeCam",
-      "SpeedHack", "AntiNoRagdoll",
-      "AntiSpectate", "Invisible", "AntiSuperJump", "AntiInfiniteStamina",
-      "AntiPedModelChange", "AntiChangeOutfit", "AntiNightVisions", "AntiAFKBypass", "AntiInputBox",
-      "AntiSoloSession",
+      "Teleport", "NoClip", "SpeedHack", "AntiSuperJump", "AntiBlinkTeleport", "AntiReplicatedFastRun",
+      "AntiInfiniteStamina", "AntiNoRagdoll",
     ],
   },
   {
-    category: "Main",
+    category: "Player",
+    title: "Camera & Visibility",
+    description: "Freecam, spectate and invisibility cheats",
+    detections: [
+      "AntiFreeCam", "AntiReplicatedFreeCam", "AntiSpectate", "Invisible", "AntiReplicatedInvisible",
+      "AntiNightVisions",
+    ],
+  },
+  {
+    category: "Player",
     title: "Health Detections",
-    description: "Block health and damage manipulation",
+    description: "Block health, godmode and revive cheats",
     detections: [
-      "AntiInfiniteRefill", "AntiOverrideHealthStats", "AntiInvincible",
-      "Anti-Invincible V2", "AntiNoCombatDamages",
+      "AntiInfiniteRefill", "AntiOverrideHealthStats", "AntiInvincible", "Anti-Invincible V2",
+      "AntiReplicatedPlayerFlags", "AntiNoCombatDamages", "AntiSelfRevive",
     ],
-    policy: ["ClientReviveEvent"],
-  },
-  {
-    category: "Main",
-    title: "Server-side Checks",
-    description: "Judged only on the server",
-    detections: [
-      "AntiReplicatedPlayerFlags", "AntiReplicatedFreeCam", "AntiLongRangeHits",
-      "AntiRemoteExplosions", "AntiReplicatedVehicleGodmode", "AntiRemoteSpawn", "AntiRemoteKill",
-      "AntiVehicleExplode", "AntiStateBagCrash", "AntiRemoteVehicleControl", "AntiVehicleTelekinesis", "AntiVehicleHijack", "RestoreHijackedVehicles", "AntiPedClipping", "AntiTaskSpam", "AntiSelfRevive", "AntiRemoteDetonation",
-      "AntiFrameworkSpawnAbuse", "AntiBlinkTeleport", "AntiReplicatedFastRun",
-      "AntiReplicatedInvisible", "AntiAttachToPlayer",
+    policy: [
+      "ClientReviveEvent",
     ],
   },
   {
-    category: "Main",
-    title: "Anti-Spoof",
-    description: "Cheats that fake game values",
+    category: "Player",
+    title: "Appearance & Session",
+    description: "Model, outfit and session cheats",
     detections: [
-      "AntiNativeSpoof", "AntiTelemetrySpoof", "AntiSkipStateSpoof", "AntiVehicleStateSpoof",
-      "AntiDeathStateSpoof", "AntiSwimStateSpoof", "AntiModelStateSpoof", "AntiAttachStateSpoof",
-      "AntiWeaponSpoof", "AntiEventBlock", "AntiNativeHookSpoof",
+      "AntiPedModelChange", "AntiChangeOutfit", "AntiAFKBypass", "AntiSoloSession",
     ],
-  },
-  {
-    category: "Main",
-    title: "Events Detections",
-    description: "Protect against event triggering exploits",
-    policy: ["IgnoredEvents"],
-  },
-  {
-    category: "Main",
-    title: "Misc Detections",
-    description: "Resource, task and voice protection",
-    detections: [
-      "AntiResourceStop", "AntiResourceInjection", "AntiResourceHijack", "AntiMonitorInjection", "AntiCodeInjection",
-      "AntiExecutorApi", "AntiThreadInjection", "AntiTxAdminSpoof", "AntiDevTools",
-      "AntiClearTasks", "AntiBurnPlayer", "AntiVoiceExploits", "ForcedAnimationBlock",
-    ],
-    policy: ["BlackListedAnimations"],
   },
   {
     category: "Weapons",
     title: "Weapons Detections",
     description: "Control weapon spawning and management",
     detections: [
-      "AntiWeaponSpawner", "GiveWeapon", "AntiRemoveWeapons", "AntiSpoofedBullets",
-      "AntiKill", "AntiIllegalHits", "AntiAimlessHits", "AntiWallHits", "WeaponBlacklist",
+      "AntiWeaponSpawner", "GiveWeapon", "AntiRemoveWeapons", "WeaponBlacklist", "AntiWeaponSpoof",
     ],
-    policy: ["AddonWeapons", "BlackListedWeapons"],
+    policy: [
+      "AddonWeapons", "BlackListedWeapons",
+    ],
+  },
+  {
+    category: "Weapons",
+    title: "Aim & Hits",
+    description: "Aimbots and hits that cannot happen legitimately",
+    detections: [
+      "AimBot", "SilentAim", "AntiKill", "AntiSpoofedBullets", "AntiIllegalHits", "AntiAimlessHits",
+      "AntiWallHits", "AntiLongRangeHits", "AntiHitboxModifier",
+    ],
   },
   {
     category: "Weapons",
     title: "Weapons Cheats",
     description: "Prevent weapon property and combat manipulation",
     detections: [
-      "AimBot", "AntiWeaponComponentModifier", "AntiWeaponDamagesModifier",
-      "AntiAmmoCheating", "AntiAmmoGive", "InfiniteAmmo", "AntiNoReload", "ExplosiveBullets",
-      "AntiSuperPunch", "AntiHitboxModifier", "AntiNoRecoil",
+      "AntiWeaponComponentModifier", "AntiWeaponDamagesModifier", "AntiAmmoCheating", "AntiAmmoGive",
+      "InfiniteAmmo", "AntiNoReload", "AntiNoRecoil", "ExplosiveBullets", "AntiSuperPunch",
     ],
   },
   {
     category: "Weapons",
     title: "Projectiles",
     description: "Manage projectile usage and limitations",
-    detections: ["ProjectileWhitelist", "ProjectileLimiter"],
+    detections: [
+      "ProjectileWhitelist", "ProjectileLimiter",
+    ],
     policy: [
       "WhiteListedProjectiles", "ProjectilesLimitIn5Seconds", "ProjectileWindowMs",
       "LogProjectileSpawnsToConsole",
     ],
   },
   {
-    category: "Entities",
+    category: "Vehicles",
     title: "Vehicles Detections",
-    description: "Control vehicle spawning and manipulation",
+    description: "Control vehicle spawning",
     detections: [
       "SpawnVehicle", "SpawnVehicleAI", "AntiSpawnIsolatedVehicles", "VehicleBlacklist",
-      "VehicleWhitelist", "VehicleLimiter", "AntiThrowVehicles", "AntiTeleportInVehicle",
-      "AntiVehicleModifications", "AntiVehiclePlateChanger",
-      "AntiVehicleRepair", "AntiVehicleGodmode", "AntiVehicleFuel",
-      "AntiVehicleParachute", "AntiBulletproofTires", "AntiRainbowVehicle",
+      "VehicleWhitelist", "VehicleLimiter",
     ],
     policy: [
-      "BlackListedVehicles", "WhiteListedVehicles", "VehiclesLimitIn5Seconds",
-      "VehicleWindowMs", "LogVehicleSpawnsToConsole", "NoCarKill", "DeleteVehicleOnDestroy",
+      "BlackListedVehicles", "WhiteListedVehicles", "VehiclesLimitIn5Seconds", "VehicleWindowMs",
+      "LogVehicleSpawnsToConsole",
     ],
   },
   {
-    category: "Entities",
+    category: "Vehicles",
+    title: "Vehicle Cheats",
+    description: "Speed, repair, godmode and other vehicle cheats",
+    detections: [
+      "AntiVehicleModifications", "AntiTeleportInVehicle", "AntiVehicleGodmode",
+      "AntiReplicatedVehicleGodmode", "AntiVehicleRepair", "AntiVehicleFuel", "AntiVehicleParachute",
+      "AntiBulletproofTires", "AntiVehiclePlateChanger", "AntiRainbowVehicle",
+    ],
+    policy: [
+      "NoCarKill", "DeleteVehicleOnDestroy",
+    ],
+  },
+  {
+    category: "Vehicles",
+    title: "Vehicle Attacks",
+    description: "Menus that throw, steal or blow up other players' vehicles",
+    detections: [
+      "AntiThrowVehicles", "AntiVehicleTelekinesis", "AntiRemoteVehicleControl", "AntiVehicleHijack",
+      "RestoreHijackedVehicles", "AntiVehicleExplode", "AntiBombVehicles", "AntiForeignNetEvents",
+      "AntiFrameworkSpawnAbuse", "Magneto", "AntiAttachVehicles",
+    ],
+  },
+  {
+    category: "Peds",
     title: "Peds Detections",
     description: "Manage ped spawning and limitations",
-    detections: ["SpawnPed", "SpawnPedAI", "PedBlacklist", "PedWhitelist", "PedLimiter"],
+    detections: [
+      "SpawnPed", "SpawnPedAI", "PedBlacklist", "PedWhitelist", "PedLimiter",
+    ],
     policy: [
       "BlackListedPeds", "WhiteListedPeds", "PedsLimitIn5Seconds", "PedWindowMs",
       "DisableNPCPopulation", "LogPedSpawnsToConsole",
     ],
   },
   {
-    category: "Entities",
+    category: "Objects",
     title: "Objects Detections",
     description: "Control object spawning and management",
     detections: [
@@ -304,41 +315,84 @@ const CONFIGURATION_SECTIONS: ReadonlyArray<ConfigurationSection> = [
     description: "Manage explosion detection and prevention",
     detections: [
       "SpawnExplosion", "ExplosionBlacklist", "InvisibleExplosion", "InaudibleExplosion",
-      "ExplosionLimiter",
+      "ExplosionLimiter", "AntiRemoteExplosions", "AntiRemoteDetonation",
     ],
     policy: [
-      "BlackListedExplosions", "ExplosionsLimitIn5Seconds", "ExplosionWindowMs",
-      "CancelAllExplosions", "CancelAllFires", "LogExplosionSpawnsToConsole",
+      "BlackListedExplosions", "ExplosionsLimitIn5Seconds", "ExplosionWindowMs", "CancelAllExplosions",
+      "CancelAllFires", "LogExplosionSpawnsToConsole",
     ],
   },
   {
     category: "Explosions",
     title: "Particles Detections",
     description: "Control particle effects and limitations",
-    detections: ["SpawnParticle", "ParticleWhitelist", "AttachedParticle", "ParticleScale"],
-    policy: ["WhiteListedParticles", "MaxParticleScale", "LogParticleSpawnsToConsole"],
-  },
-  {
-    category: "Premium",
-    title: "Premium Features",
-    description: "Advanced protection features",
     detections: [
-      "AntiRequestControl", "AntiSoundExploits", "AntiRagdollExploit", "AntiBombVehicles",
-      "AntiNetEventAbuse", "AntiPedTaskHijack", "AntiForeignNetEvents",
+      "SpawnParticle", "ParticleWhitelist", "AttachedParticle", "ParticleScale",
+    ],
+    policy: [
+      "WhiteListedParticles", "MaxParticleScale", "LogParticleSpawnsToConsole",
     ],
   },
   {
-    category: "Beta",
-    title: "Experimental Features",
-    description: "Beta features under controlled rollout",
-    detections: ["SilentAim", "Magneto", "AntiAttachVehicles"],
+    category: "Attacks",
+    title: "Attacks on Players",
+    description: "Menus that kill, spawn on, attach to or control other players",
+    detections: [
+      "AntiRemoteKill", "AntiRemoteSpawn", "AntiAttachToPlayer", "AntiPedClipping",
+      "AntiPedTaskHijack", "AntiRequestControl", "AntiTaskSpam", "AntiClearTasks",
+      "AntiRagdollExploit", "AntiBurnPlayer", "ForcedAnimationBlock",
+    ],
+    policy: [
+      "BlackListedAnimations",
+    ],
   },
   {
-    category: "Beta",
-    title: "Legacy Special Paths",
-    description: "Crash and disconnect exploits",
-    detections: ["SuspiciousDropReason", "AntiPlayerCrasher", "ChatCrashPayload", "StateBagCrashPayload"],
-    policy: ["SuspiciousDropReasons", "ChatPayloadFragments"],
+    category: "Attacks",
+    title: "Crashers & Exploits",
+    description: "Crash, lag and disconnect exploits",
+    detections: [
+      "AntiPlayerCrasher", "AntiStateBagCrash", "StateBagCrashPayload", "ChatCrashPayload",
+      "SuspiciousDropReason", "AntiSoundExploits", "AntiVoiceExploits", "AntiNetEventAbuse",
+    ],
+    policy: [
+      "SuspiciousDropReasons", "ChatPayloadFragments",
+    ],
+  },
+  {
+    category: "Executors",
+    title: "Executors Detections",
+    description: "Detect and block cheat executors and menus",
+    detections: [
+      "AntiInternalCheatV1", "AntiInternalCheatV3", "AntiInternalCheatV4", "AntiLuaMenu",
+      "AntiExecutorApi", "AntiInputBox", "AntiDevTools",
+    ],
+  },
+  {
+    category: "Executors",
+    title: "Code Injection",
+    description: "Menus running code inside your resources",
+    detections: [
+      "AntiCodeInjection", "AntiThreadInjection", "AntiResourceInjection", "AntiResourceHijack",
+      "AntiResourceStop", "AntiMonitorInjection", "AntiTxAdminSpoof",
+    ],
+  },
+  {
+    category: "Executors",
+    title: "Anti-Spoof",
+    description: "Cheats that fake game values",
+    detections: [
+      "AntiNativeSpoof", "AntiNativeHookSpoof", "AntiEventBlock", "AntiTelemetrySpoof",
+      "AntiSkipStateSpoof", "AntiVehicleStateSpoof", "AntiDeathStateSpoof", "AntiSwimStateSpoof",
+      "AntiModelStateSpoof", "AntiAttachStateSpoof",
+    ],
+  },
+  {
+    category: "Executors",
+    title: "Events Detections",
+    description: "Protect against event triggering exploits",
+    policy: [
+      "IgnoredEvents",
+    ],
   },
 ];
 
@@ -447,7 +501,7 @@ const DETECTION_LABELS: Readonly<Record<string, string>> = Object.freeze({
   RestoreHijackedVehicles: "Restore Hijacked Vehicles",
   AntiPedClipping: "Anti Ped Clipping",
   AntiRemoteExplosions: "Anti Remote Explosions",
-  AntiReplicatedVehicleGodmode: "Anti Vehicle Godmode",
+  AntiReplicatedVehicleGodmode: "Anti Vehicle Godmode (Server)",
   AntiNativeSpoof: "Anti Native Spoof",
   AntiTelemetrySpoof: "Anti Camera Spoof",
   AntiSkipStateSpoof: "Anti Cutscene Spoof",
@@ -941,7 +995,7 @@ export default function ConfigurationPage() {
     !canManageOwnerSettings && (OWNER_ONLY_LICENSE_SETTING_KEYS as readonly string[]).includes(key);
   const isOwnerOnlyPolicyField = (key: string) =>
     !canManageOwnerSettings && (OWNER_ONLY_LEGACY_POLICY_KEYS as readonly string[]).includes(key);
-  const [activeTab, setActiveTab] = useState("Main");
+  const [activeTab, setActiveTab] = useState("Player");
   const [searchQuery, setSearchQuery] = useState("");
   const [serverName, setServerName] = useState<string | null>(null);
   const [serverIp, setServerIp] = useState<string | null>(null);
@@ -1611,17 +1665,6 @@ export default function ConfigurationPage() {
         </AlertDialogContent>
       </AlertDialog>
 
-      {hasPendingChanges ? (
-        <div className="flex items-center gap-3 border-l-[3px] border-l-yellow-500 bg-card p-3 ring-1 ring-foreground/10">
-          <AlertTriangle className="size-4 text-yellow-500" />
-          <p className="flex-1 text-sm">You have unsaved configuration changes.</p>
-          <Button size="sm" disabled={isSaving || isLoading} onClick={saveChanges}>
-            {isSaving ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
-            Save
-          </Button>
-        </div>
-      ) : null}
-
       {legacyRepair.disabled.length > 0 ? (
         <div className="flex items-start gap-3 border border-yellow-500/60 bg-yellow-500/10 p-3 text-sm text-yellow-200">
           <AlertTriangle className="mt-0.5 size-4 shrink-0" />
@@ -1631,9 +1674,13 @@ export default function ConfigurationPage() {
         </div>
       ) : null}
 
-      <Card>
-        <CardContent className="space-y-4">
-          <div className="relative">
+      <div className="sticky top-0 z-20 -mx-4 bg-background/70 px-4 py-2 backdrop-blur-md md:-mx-6 md:px-6">
+        <div
+          className={`flex flex-col gap-3 rounded-xl bg-card/90 p-3 ring-1 transition-shadow lg:flex-row lg:items-center ${
+            hasPendingChanges ? "ring-yellow-500/45 shadow-[0_0_24px_-8px] shadow-yellow-500/30" : "ring-foreground/10"
+          }`}
+        >
+          <div className="relative min-w-0 flex-1">
             <Search className="absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               value={searchQuery}
@@ -1642,26 +1689,30 @@ export default function ConfigurationPage() {
               className="pl-9"
             />
           </div>
-          <div className="flex flex-col justify-between gap-2 sm:flex-row">
-            <div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" disabled={isSaving || isLoading} onClick={resetToDefaults}>
-                <RotateCcw className="size-4" />
-                Reset
-              </Button>
-            </div>
-            <div className="flex flex-wrap gap-2">
-              <Button variant="outline" size="sm" disabled={!hasPendingChanges || isSaving} onClick={cancelChanges}>
-                <X className="size-4" />
-                Cancel changes
-              </Button>
-              <Button size="sm" disabled={!hasPendingChanges || isSaving || isLoading} onClick={saveChanges}>
-                {isSaving ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
-                Save changes
-              </Button>
-            </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Button variant="ghost" size="sm" disabled={isSaving || isLoading} onClick={resetToDefaults}>
+              <RotateCcw className="size-4" />
+              Reset
+            </Button>
+            <span aria-hidden className="mx-1 hidden h-5 w-px bg-border sm:block" />
+            <span
+              role="status"
+              className={`flex items-center gap-1.5 px-1 text-xs ${hasPendingChanges ? "text-yellow-500" : "text-muted-foreground"}`}
+            >
+              <span className={`size-1.5 rounded-full ${hasPendingChanges ? "animate-pulse bg-yellow-500" : "bg-muted-foreground/50"}`} />
+              {hasPendingChanges ? "Unsaved changes" : "No unsaved changes"}
+            </span>
+            <Button variant="outline" size="sm" disabled={!hasPendingChanges || isSaving} onClick={cancelChanges}>
+              <X className="size-4" />
+              Cancel changes
+            </Button>
+            <Button size="sm" disabled={!hasPendingChanges || isSaving || isLoading} onClick={saveChanges}>
+              {isSaving ? <Loader2 className="size-4 animate-spin" /> : <Check className="size-4" />}
+              Save changes
+            </Button>
           </div>
-        </CardContent>
-      </Card>
+        </div>
+      </div>
 
       {isLoading ? (
         <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -1709,8 +1760,8 @@ export default function ConfigurationPage() {
             <TabsContent key={value} value={value}>
               <div className="columns-1 gap-4 space-y-4 md:columns-2 xl:columns-3">
                 {CONFIGURATION_SECTIONS.filter((section) => section.category === value).map((section) => renderConfigurationSection(section))}
-                {value === "Beta" ? renderBetaFeatures() : null}
                 {value === "Settings" ? SETTINGS_GROUPS.map(renderSettingsGroup) : null}
+                {value === "Settings" ? renderBetaFeatures() : null}
                 {value === "Settings" ? renderServerSettings() : null}
                 {value === "Settings" ? renderAdminSettings() : null}
               </div>

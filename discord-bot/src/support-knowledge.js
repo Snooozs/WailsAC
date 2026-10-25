@@ -77,13 +77,15 @@ Bypass (staff, testers, admins):
 - If someone is still detected: run wails bypass, then check the identifier and that the entry is enabled and covers that detection.`;
 
 const CONFIGURATION_MAP = `Configuration page map (tabs and where to find things):
-- Main tab: Executors Detections; Client Detections (player cheats such as teleport, noclip, speed, freecam, invisibility, stamina and ped model changes); Health Detections; Server-side Checks; Anti-Spoof; Events Detections (the IgnoredEvents list); Misc Detections (resource, task and voice protection).
-- Weapons tab: Weapons Detections (the AddonWeapons and BlackListedWeapons lists), Weapons Cheats and Projectiles.
-- Entities tab: Vehicles Detections, Peds Detections and Objects Detections, each with its own blacklist, whitelist and limiter lists.
+- Player tab: Movement (teleport, noclip, speed, jump and stamina cheats); Camera & Visibility (freecam, spectate and invisibility); Health Detections (health, godmode and revive, with the ClientReviveEvent setting); Appearance & Session (ped model, outfit, AFK and solo session).
+- Weapons tab: Weapons Detections (the AddonWeapons and BlackListedWeapons lists), Aim & Hits, Weapons Cheats and Projectiles.
+- Vehicles tab: Vehicles Detections (vehicle spawning with its blacklist, whitelist and limiter lists), Vehicle Cheats and Vehicle Attacks.
+- Peds tab and Objects tab: Peds Detections and Objects Detections, each with its own blacklist, whitelist and limiter lists.
 - Explosions tab: Explosions Detections and Particles Detections with blacklists, whitelists and limiters.
-- Premium tab: Premium Features. A few switches act on the whole server and carry a Server-wide badge with a warning line; read it before switching them on.
-- Beta tab: Experimental Features and Legacy Special Paths. Beta means controlled rollout: test on a test server first.
-- Settings tab: Discord integration, Ban system, Connection management and System settings (glossary below).
+- Attacks tab: Attacks on Players and Crashers & Exploits.
+- Executors tab: Executors Detections (cheat executors and menus); Code Injection; Anti-Spoof; Events Detections (the IgnoredEvents list).
+- Settings tab: Discord integration, Ban system, Connection management, System settings and Beta Features (glossary below).
+- A few switches act on the whole server and carry a Server-wide badge with a warning line; read it before switching them on. A Beta badge means controlled rollout: test on a test server first.
 
 Settings glossary (Settings tab):
 - Ban system: "Persist detection bans (off = kick only)" chooses between a ban and a kick. "Ban duration (days, 0 = permanent)" sets the length. "Ban IP address" also bans the player's IP address. "Ban message" is the text shown to banned players. "Log unbans to Discord" posts unbans to the Unbans webhook.
@@ -115,7 +117,7 @@ const TUNING = `Tuning against false alarms (Configuration page; nothing here ex
 - Vehicle, ped and object whitelists ship empty on purpose: fill them with the models your scripts really spawn before you switch the matching detection on. Model names and raw hashes both work. Custom weapons go into AddonWeapons.
 - Change weapon lists while the server is empty.
 - Options such as DisableNPCPopulation, CancelAllExplosions, CancelAllFires, NoCarKill and DeleteVehicleOnDestroy change gameplay for everyone, are not cheat detections and start off.
-- Switches marked Server-wide on the Premium tab reconfigure the whole FXServer until the next restart; read the warning line before switching them on.
+- Switches marked Server-wide on the Configuration page reconfigure the whole FXServer until the next restart; read the warning line before switching them on.
 
 Recommended rollout for a new server (advice from Wails, not a requirement):
 1. Start on a test server or at a quiet time.
@@ -131,7 +133,7 @@ const SWITCH_GUIDE = `What the switches are aimed at (names as shown on the Conf
 - Attacks on other players: Anti Remote Kill (kill-player menus, the hit is always blocked); Anti Remote Spawn (spawn-on-player and vehicle-rain menus); Anti Remote Explosions and Anti Remote Detonation (explosives set off remotely next to players); Anti Vehicle Explode (menus that blow up other players' vehicles, test first); Anti Vehicle Hijack (menus that steal or delete other players' vehicles, test first) and Restore Hijacked Vehicles (needs Anti Vehicle Hijack, recreates a stolen and deleted vehicle, tuning and damage are lost); Anti Remote Vehicle Control (menus that drive vehicles into players); Anti Vehicle Telekinesis (menus that throw or drag other players' vehicles, the vehicle is put back); Anti Ped Clipping (players who bug into others to throw them, test first); Anti Task Spam (menus that lag nearby players with animation spam); Anti Attach To Player (menus that attach props, peds or vehicles to players, the entities are deleted); Anti Burn Player (menus that set players on fire); Anti Blink Teleport (teleport to a player and straight back, test first); Anti Framework Spawn Abuse (abuse of the ESX and QBCore vehicle spawn callbacks); Anti Throw Vehicles; Anti Ped Task Hijack (players controlling other players or NPCs); Anti Foreign Net Events (players controlling someone else's vehicle).
 - Weapons: Anti Weapon Spawner (spawned weapons); Aimbot; Anti Illegal Hits (hits a shooter cannot legitimately make, test first on servers with heavily customised weapons); Anti Aimless Hits (aim-assist and silent-aim style hits, test first); Anti Wall Hits (shooting through walls, test first); Anti Long-Range Hits (shooting from impossible distances, keep it off when weapon ranges are modified).
 - Spawning: Spawn Vehicle, Spawn Ped and Spawn Object are only for servers that create every vehicle, ped and prop on the server (spawns by client scripts such as a garage or shop are blocked and the player is banned, so leave them off if your scripts spawn on the client). Spawn Vehicle AI and Spawn Ped AI block vehicles and peds created by spawn menus (prevention only, never a permanent ban). Vehicle Blacklist rejects blacklisted vehicle models.
-- Other: Anti Vehicle Godmode (vehicles that take no damage); Anti-Player Crasher (major crash methods used by cheaters); Anti State Bag Crash (a crash method used by cheaters); Anti Net Event Abuse (blocks engine events only cheats send); Anti-Vehicle Modifications (modified vehicles, speed and handling cheats).`;
+- Other: Anti Vehicle Godmode (Server) (vehicles that take no damage); Anti-Player Crasher (major crash methods used by cheaters); Anti State Bag Crash (a crash method used by cheaters); Anti Net Event Abuse (blocks engine events only cheats send); Anti-Vehicle Modifications (modified vehicles, speed and handling cheats).`;
 
 const DISCORD_SERVER = `Discord server and tickets:
 - Verification works with the verification button (if the server asks for it, react to the rules message first).

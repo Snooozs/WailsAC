@@ -62,7 +62,7 @@ describe("Detection settings", () => {
   it("uses a themed Teleport select, saves the threshold, and restores saved values on cancel", async () => {
     const user = userEvent.setup();
     render(<ConfigurationPage />);
-    expect(screen.getAllByLabelText(/^Edit .* settings$/)).toHaveLength(3);
+    expect(screen.getAllByLabelText(/^Edit .* settings$/)).toHaveLength(2);
     await openSettings(user, "Edit Teleport settings");
     const threshold = await screen.findByLabelText("Detections before ban");
     expect(threshold).toHaveTextContent("2");
@@ -93,6 +93,7 @@ describe("Detection settings", () => {
   it("adds exact names, removes entries and saves the whitelist", async () => {
     const user = userEvent.setup();
     render(<ConfigurationPage />);
+    fireEvent.change(screen.getByPlaceholderText("Search configuration options..."), { target: { value: "AntiLuaMenu" } });
     await openSettings(user, "Edit Anti Lua Menu settings");
     const input = await screen.findByLabelText("Whitelisted names");
     fireEvent.paste(input, { clipboardData: { getData: () => "CommonMenu, commonmenu, other_texture" } });

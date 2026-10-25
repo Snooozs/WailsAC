@@ -45,16 +45,22 @@ import type { License } from "@/lib/types";
 
 const mainNav = [
   { title: "Dashboard", url: "/dashboard", icon: LayoutDashboard },
-  { title: "Docs", url: "/docs", icon: BookOpen },
-  { title: "Redeem", url: "/dashboard/redeem", icon: Gift },
-  { title: "Download", url: "/dashboard/download", icon: Download },
-  { title: "Models", url: "/dashboard/models", icon: Drama },
-  { title: "Get a license", url: "/dashboard/shop", icon: ShoppingCart },
-  { title: "ToS", url: "/dashboard/tos", icon: ScrollText },
 ];
 
-const communicationNav = [
+const licenseNav = [
+  { title: "Get a license", url: "/dashboard/shop", icon: ShoppingCart },
+  { title: "Redeem", url: "/dashboard/redeem", icon: Gift },
+  { title: "Download", url: "/dashboard/download", icon: Download },
+];
+
+const toolsNav = [
+  { title: "Models", url: "/dashboard/models", icon: Drama },
   { title: "API-Keys", url: "/dashboard/api-keys", icon: KeyRound },
+];
+
+const helpNav = [
+  { title: "Docs", url: "/docs", icon: BookOpen },
+  { title: "ToS", url: "/dashboard/tos", icon: ScrollText },
 ];
 
 const adminNav = [
@@ -124,7 +130,9 @@ export function AppSidebar(props: React.ComponentProps<typeof Sidebar>) {
       </SidebarHeader>
       <SidebarContent>
         <NavMain items={mainNav} />
-        <NavMain title="Community" items={communicationNav} />
+        <NavMain title="License" items={licenseNav} />
+        <NavMain title="Tools" items={toolsNav} />
+        <NavMain title="Help" items={helpNav} />
         {user.isAdmin && <NavMain title="Administration" items={adminNav} />}
         <NavServers items={navServers} />
       </SidebarContent>

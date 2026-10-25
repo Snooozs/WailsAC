@@ -118,10 +118,11 @@ test("the knowledge does not name internal addresses and forbids sharing private
 test("the Configuration page map names tabs, sections and labels that exist on the page", { skip: !fs.existsSync(CONFIG_PAGE) }, () => {
   const page = fs.readFileSync(CONFIG_PAGE, "utf8");
   for (const name of [
-    "Executors Detections", "Client Detections", "Health Detections", "Server-side Checks", "Anti-Spoof",
-    "Events Detections", "Misc Detections", "Weapons Detections", "Weapons Cheats", "Projectiles",
-    "Vehicles Detections", "Peds Detections", "Objects Detections", "Explosions Detections",
-    "Particles Detections", "Premium Features", "Experimental Features", "Legacy Special Paths",
+    "Movement", "Camera & Visibility", "Health Detections", "Appearance & Session", "Weapons Detections",
+    "Aim & Hits", "Weapons Cheats", "Projectiles", "Vehicles Detections", "Vehicle Cheats", "Vehicle Attacks",
+    "Peds Detections", "Objects Detections", "Explosions Detections", "Particles Detections",
+    "Attacks on Players", "Crashers & Exploits", "Executors Detections", "Code Injection", "Anti-Spoof",
+    "Events Detections", "Beta Features",
     "Discord integration", "Ban system", "Connection management", "System settings",
     "Persist detection bans (off = kick only)", "Ban duration (days, 0 = permanent)", "Ban IP address",
     "Ban message", "Log unbans to Discord", "Block VPN connections", "Block XSS injections",
@@ -132,7 +133,7 @@ test("the Configuration page map names tabs, sections and labels that exist on t
     assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(name), `knowledge misses: ${name}`);
     assert.ok(page.includes(`"${name}"`), `Configuration page no longer has: ${name}`);
   }
-  for (const tab of ["Main", "Weapons", "Entities", "Explosions", "Premium", "Beta", "Settings"]) {
+  for (const tab of ["Player", "Weapons", "Vehicles", "Peds", "Objects", "Explosions", "Attacks", "Executors", "Settings"]) {
     assert.ok(page.includes(`label: "${tab}"`), `Configuration page no longer has the ${tab} tab`);
     assert.ok(WAILS_SUPPORT_KNOWLEDGE.includes(`${tab} tab`), `knowledge misses the ${tab} tab`);
   }
