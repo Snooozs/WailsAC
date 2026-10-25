@@ -433,7 +433,12 @@
       „gameplay pulse“-Kick beim Join); (6) Resmon/Profil nach einem Ladebildschirm-Hänger: die Worker verteilen sich wieder auf ihre
       Slots, kein Burst; (7) `AntiPickupSpawn` (Warm-up über 3 Zyklen, Stall-Deckel): nach Respawn/Policy-Wechsel kein einzelner
       `legacy:pickups`-Block über ~10 ms mehr (Dev-Build) bzw. über 1 ms (Luraph), und nach einem Reset sind die Pickups binnen ~6 s
-      unterdrückt (einem Menü Pickups spawnen und einsammeln lassen). Rückweg: in `legacyMain` die Scheiben wieder zu einem Körper zusammenfügen und die drei Waits auf den alten
+      unterdrückt (einem Menü Pickups spawnen und einsammeln lassen); (8) das Raster läuft auf 1 s (zehn Slots à 100 ms, Jitter ±25 ms)
+      und alle an den Takt gekoppelten Werte von `legacyMain`, `noClipV1V15` und `noClipLegacy` stehen wieder auf dem Stand vor dem 22.10.
+      (Liste in AGENTS.md „Auf den 1-s-Stand zurückgestellte gekoppelte Werte“): ein ehrlicher Spieler (Fahrzeug, Fallen, Respawn,
+      Charaktererstellung, Outfit-/Helmwechsel, Schießen, Waffen aufnehmen) löst weder NoClip noch Heading/Boden noch die 3-in-6000-
+      Prüfungen aus, und die Mehrkosten (Bench +26 % virtualisierte Instruktionen) zeigen sich im Profil/resmon in der erwarteten
+      Größenordnung. Rückweg: in `legacyMain` die Scheiben wieder zu einem Körper zusammenfügen und die drei Waits auf den alten
       `math.random`-Takt stellen (Commit-Body und AGENTS.md „Slot-Raster“).
 - [ ] **Messprotokoll für das, was in Wails' Lua-Profil nicht vorkommt (Stand 2026-10-22).** (1) `shared.lua` je Resource:
       Testserver mit 50–100 Lua-Resources starten, `profiler record 5000` im DevMode, die `tick (<Resource>)`-Zeilen nach

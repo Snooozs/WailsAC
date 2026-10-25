@@ -5490,25 +5490,43 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      länger, die Sprung-Lane langsamer. Die Test-Mocks der Worker (`test-server-authority`, `test-weapon-ownership`) und die Relationen in
      `test-heading-ground`, `test-outfit-lane`, `test-legacy-detection-coverage` (Reihenfolge, Lücke, Fenster) folgen jetzt 1,7–2,3 s. Der
      Livetest-Punkt in TODO.md gilt auch hierfür.
-     *(Die Takte dieser drei Worker sind seit 2026-10-25 durch das Slot-Raster unten abgelöst: Periode und Wirkung bleiben, die Phase ist fest.)*
+     *(Überholt für `legacyMain`, `noClipV1V15` und `noClipLegacy` am 2026-10-25: sie laufen seit dem Slot-Raster unten auf einem 1-s-Raster,
+     und alle in den Takt-Runden des 22.10. verschobenen gekoppelten Werte dieser drei Worker stehen wieder auf ihrem 1-s-Stand. Für
+     `freeCam`, `internalCheat` und `aimBot` gelten die Werte der Runden weiter.)*
 
    **Slot-Raster und `legacyMain` in sechs Scheiben (2026-10-25, Owner-Auftrag nach Regel Nr. 2 mit Doppelbestätigung; nie auf einem
    FXServer, Client oder Luraph-Build gelaufen; nicht ausgerollt, kein Deploy).** `legacyMain`, `noClipV1V15` und `noClipLegacy` liefen
    mit derselben ~2-s-Periode und je eigenem, unabhängigem Jitter; ihre Phasen driften nur langsam auseinander, deshalb landeten sie
    minutenlang im selben Frame (die 2-s-Spitze).
-   * **Raster.** `Trusted.GAMEPLAY_SLOTS` (client.lua, hinter `GAMEPLAY_SAMPLE_BATCH_MS`) und `Trusted.newSlotClock(slotMs)`: ein
-     festes 2-s-Raster (`periodMs`), pro Worker ein Slot, Jitter (±100 ms) nur **innerhalb** des Slots, so dass er sich nicht
-     aufsummiert; die Raster-Phase (`phaseMs`) ist pro Sitzung zufällig, die Abstände der Slots sind fest. Slots in ms (acht, 250 auseinander): `legacyMovement` 0,
-     `noClipV1V15` 250, `legacyPed` 500, `noClipLegacy` 750, `legacyWeaponScan` 1000, `legacyWeaponHits` 1250, `legacySession` 1500,
-     `legacyVehicle` 1750. Der Abstand zweier Slots muss mindestens `2 * jitterMs + 50` betragen (der Test pinnt das); mit acht Slots ist
-     die Tabelle damit voll, ein neunter Slot bräuchte weniger Jitter.
+   * **Raster (1 s, zehn Slots à 100 ms; Owner-Auftrag „alles auf 1 s, alle 100 ms springt eine an“, später am selben Tag, dasselbe
+     Risiko bestätigt).** `Trusted.GAMEPLAY_SLOTS` (client.lua, hinter `GAMEPLAY_SAMPLE_BATCH_MS`) und `Trusted.newSlotClock(slotMs)`: ein
+     festes Raster (`periodMs` 1000), pro Worker ein Slot, Jitter (±25 ms) nur **innerhalb** des Slots, so dass er sich nicht
+     aufsummiert; die Raster-Phase (`phaseMs`) ist pro Sitzung zufällig, die Abstände der Slots sind fest. Die erste Fassung am selben
+     Tag lief auf einem 2-s-Raster (acht Slots à 250 ms, Jitter ±100 ms). Slots in ms: `legacyMovement` 0, `noClipV1V15` 100, `legacyPed` 200,
+     `noClipLegacy` 300, `legacyWeaponScan` 400, `legacyWeaponHits` 600, `legacySession` 700, `legacyVehicle` 800; **500 und 900 sind frei**
+     (Platz für die schwere Waffen-Scan-Scheibe und die Fahrzeug-Scheibe, später auch für weitere Slots). Der Abstand zweier Slots
+     muss mindestens `2 * jitterMs + 50` betragen (der Test pinnt das); ein engeres Raster bräuchte weniger Jitter, was die Zeitpunkte der
+     Proben berechenbarer macht (±25 ms statt ±100 ms; die zufällige Raster-Phase bleibt).
      `clock.cycle()` liefert die Wartezeit bis zum nächsten Zyklus-Slot (`due += periodMs`, nicht „jetzt + Zufall“); verpasst ein Worker
-     seinen Slot um mehr als `lateToleranceMs` (120, unter der halben Slot-Distanz), springt er auf den nächsten Slot statt Zyklen
-     nachzuholen (ein 30-s-Hänger gibt keinen Burst); liefert der Timer 0, fällt die Wartezeit auf 2 s ± Jitter zurück.
+     seinen Slot um mehr als `lateToleranceMs` (40, unter der halben Slot-Distanz), springt er auf den nächsten Slot statt Zyklen
+     nachzuholen (ein 30-s-Hänger gibt keinen Burst); liefert der Timer 0, fällt die Wartezeit auf 1 s ± Jitter zurück.
      `clock.within(extra)` terminiert die Scheiben innerhalb desselben Zyklus. **Der Abstand zweier Proben eines Workers liegt damit in
-     1,8–2,2 s** (vorher 1,9–2,1 s bzw. 1,7–2,3 s): jede an die Abtastrate gekoppelte Schwelle (Falle Nr. 5) muss weiter dagegen
-     bestehen; die Tests leiten den Worst-Case aus `GAMEPLAY_SLOTS` ab (`scripts/gameplay-slots-helper.mjs`, `slotPoll`), nicht mehr aus
-     einem `math.random(a, b)`. Ein neuer Worker im 2-s-Takt bekommt einen Slot in der Tabelle, keinen eigenen Zufallstakt.
+     0,95–1,05 s**, genau dem, was `legacyMain` und `noClipV1V15` vor dem 22.10. hatten (`noClipLegacy`: 0,85–1,15 s); die Tests leiten den
+     Worst-Case aus `GAMEPLAY_SLOTS` ab (`scripts/gameplay-slots-helper.mjs`, `slotPoll`), nicht mehr aus einem `math.random(a, b)`, und
+     pinnen, dass das Raster diese Hülle (0,85–1,15 s) nicht verlässt. Ein neuer Worker im Raster bekommt einen Slot in der Tabelle,
+     keinen eigenen Zufallstakt.
+   * **Auf den 1-s-Stand zurückgestellte gekoppelte Werte (Falle Nr. 5; die Werte der Takt-Runde und der Zwei-Sekunden-Runde, nur für diese
+     drei Worker).** `legacyMain`: `weaponBaselineLimits.confirmWindowMs` 15000 (der Waffen-Scan alle 2500 ms ist wieder ein Dreifaches
+     des Zyklus, ~3 s), Teleport-Hülle gedeckelt bei 3000 ms, Gates `+1500` für FreeCam-Legacy, `AntiInvincible`, `AntiNoCombatDamages` und
+     `AntiPedModelChange`, die 10-s-Prüfungen `Invisible` 14000/10000, Night Vision 12000/10000, AFK 16000/10000, Waffenschaden
+     11000/10000, alle neun `3-in-6000`-Fenster (`AntiNoCombatDamages`, `AntiHitboxModifier`, `AntiVehicleModifications` ×3,
+     `AntiAttachVehicles`, `Magneto` ×2, `AntiVoiceExploits`), `AntiSpectate` 4 Proben, `AntiInfiniteStamina` 8 Proben, Fahrzeug-
+     Beschleunigung verwirft Proben ab 2 s, Fahrzeug-Teleport > 400 m und Fahrzeug-NoClip > 2 m pro Probe. `noClipLegacy`:
+     `LEGACY_NC_CONFIRM_WINDOW_MS` 4000, `FROZEN_FLIGHT_MIN_STEP` 2,0 m, Sprunglauf 5 Proben, `STATE_RUN_MAX_GAP_MS` 3000, Outfit-
+     Zeugenfenster 4000 und Lücke 3000, `frozen-collision` > 15 m. `noClipV1V15`: Heading-`hitWindowMs` 4000. Die Waffenkomponenten-
+     Scheiben (fünf Zyklen) und der Pickup-Warm-up (drei Zyklen) zählen Zyklen und sind jetzt halb so lang in der Zeit. Unverändert
+     (nicht im Raster): `freeCam`, `internalCheat`, `aimBot`, Selbstschutz-Fenster. Die Abweichungen zum Stand vor dem 22.10. sind nur noch
+     die Wartezeiten selbst (Slot-Uhr statt `math.random`), die Scheiben und die Abschnitt-Umstellung von `voice`.
    * **Scheiben.** `legacyMain` bleibt **ein** Worker mit einem Fence-Zyklus und einem Commit; die 25 Abschnitte laufen in sechs
      Scheiben nach Thema, die Reihenfolge der Abschnitte ist die alte, nur `voice` zieht nach vorn: (1) Bewegung: `setup`, `movement`,
      `speedHack`, `freeCam`; (2) Ped: `invisible`, `invincible`, `health`, `animation`, `combatProofs`, `spectateJumpStamina`,
@@ -5531,8 +5549,12 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      Treffer, am selben Tag):** größter `legacyMain`-Frame 33.160 → 29.740 (−10 %), virtualisiert +0,9 % gegenüber dem Fünf-Scheiben-
      Stand. Die verbleibende Spitze ist der Waffen-Scan selbst (Basislinien-Durchlauf in `weaponScan`, alle ~4 s, etwa zwei Drittel
      davon emulierte Natives): der Schnitt entlastet die Scheibe nur um `weaponHeld`/`weaponDamage`/`hitbox`. Weiter drücken ginge nur
-     über einen geteilten Basislinien-Durchlauf, den Prefetch gibt es dafür schon.
-   * **Offen.** (1) Späte Scheiben arbeiten mit einem Zustand, der bis zu ~1,7 s jünger ist als `setup`; `sliceReady` fängt Ped-,
+     über einen geteilten Basislinien-Durchlauf, den Prefetch gibt es dafür schon. **Das 1-s-Raster kostet:** virtualisierte Instruktionen
+     gesamt +26,3 % gegenüber dem 2-s-Stand desselben Tages (32.387 → 40.908/s), Eigenzeit 6,8 → 8,2 ms/s; der größte `legacyMain`-Frame
+     sinkt dabei auf 24.060 Instruktionen, weil der Waffen-Scan nur noch ein Dreifaches des 1-s-Zyklus ist. Ein Teil dessen, was die Takt-
+     Runden des 22.10. gespart hatten (gewichtet −24,5 % für den ganzen Client), ist damit zurück; wie viel, ist nicht gemessen. Unter
+     Luraph ungemessen.
+   * **Offen.** (1) Späte Scheiben arbeiten mit einem Zustand, der bis zu ~0,8 s jünger ist als `setup`; `sliceReady` fängt Ped-,
      Tod- und Übergangswechsel, nicht jeden anderen Zustand. (2) Nicht im Raster: `freeCam`, `internalCheat`, `aimBot`,
      `antiPlayerCrasher`, `resourceLiveness` und die Watchdogs (alle anders getaktet) sowie die Server-Schleifen (Heartbeat-Monitor,
      Live-State-Broadcast bei 17–32 Spielern, je 2 s). (3) Die Scheiben haben nach Zeilen sehr unterschiedliche Größe; die

@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 import { installDevShim } from "./lph-dev-shim.mjs";
+import { slotPoll } from "./gameplay-slots-helper.mjs";
 installDevShim(lauxlib);
 
 const read = (path) => fs.readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n?/g, "\n");
@@ -39,10 +40,11 @@ const wideToleranceDeg = num(headingBlock, "wideToleranceDeg");
 const wideMaxSpeed = num(headingBlock, "wideMaxSpeed");
 const combatGraceMs = num(headingBlock, "combatGraceMs");
 // The grace has to outlast a poll, otherwise a firefight sampled between two shots is judged.
-assert.ok(combatGraceMs >= 2 * 2100 && combatGraceMs <= 10000, "the combat grace covers two polls and stays short");
-// The worker polls at 1900-2100ms (pinned elsewhere). A series window shorter than two polls would
-// reset the count just short of the threshold on every slow tick and the check would stop firing.
-assert.ok(hitWindowMs >= 2 * 2100, "the hit window must exceed two polls of the worker");
+const slowestPollMs = slotPoll(client).maxMs;
+assert.ok(combatGraceMs >= 2 * slowestPollMs && combatGraceMs <= 10000, "the combat grace covers two polls and stays short");
+// The worker polls on its slot, 0.95-1.05s apart (pinned in test-gameplay-slots). A series window shorter than
+// two polls would reset the count just short of the threshold on every slow tick and the check would stop firing.
+assert.ok(hitWindowMs >= 2 * slowestPollMs, "the hit window must exceed two polls of the worker");
 // Measured on a live menu: ped and camera differ by 1.5e-5 deg at rest and by up to ~0.5 deg while
 // the camera turns. Below that the check never fires on a turning camera; far above it is a guess.
 assert.ok(toleranceDeg >= 0.5 && toleranceDeg <= 2.0, "tolerance sits just above the measured turning lag");

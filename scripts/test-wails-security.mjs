@@ -459,17 +459,17 @@ for (const nativeName of [
 ]) {
   assert.match(client, new RegExp(`'${nativeName}'`), `${nativeName} must be bootstrap-pinned`);
 }
-assert.match(client, /freecamNextCheckAt = \(freecamNow \+ 1400\) % 4294967296/);
+assert.match(client, /freecamNextCheckAt = \(freecamNow \+ 1500\) % 4294967296/);
 assert.match(client, /'freecam-occluded-foot', 2, 9000/);
 assert.match(client, /'freecam-occluded', 2, 9000/);
 assert.match(client, /'freecam-distance-fov', 2, 9000/);
-assert.match(client, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0[\s\S]*observedSpeed = Trusted\.math\.min\(observedSpeed, maximumTrustedSpeed\)[\s\S]*local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 5000\)[\s\S]*observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
+assert.match(client, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0[\s\S]*observedSpeed = Trusted\.math\.min\(observedSpeed, maximumTrustedSpeed\)[\s\S]*local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 3000\)[\s\S]*observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
 assert.match(client, /'speed-hack:' \.\. action, 3, 12000/);
 // The five 10s checks keep their period but are phase-staggered after the first (immediate) run, so they do not
 // share one cycle. The first interval of each is 10000 + its offset; invisible's must stay under its confirm window.
 {
   const firstInterval = (key) => {
-    const match = new RegExp(`state\\.${key} = \\(detectionNow \\+ \\(state\\.${key} == 0 and (\\d+) or 9500\\)\\) % 4294967296`).exec(client);
+    const match = new RegExp(`state\\.${key} = \\(detectionNow \\+ \\(state\\.${key} == 0 and (\\d+) or 10000\\)\\) % 4294967296`).exec(client);
     assert.ok(match, `${key} must keep its 10s period with a first-arm stagger`);
     return Number(match[1]);
   };
@@ -477,7 +477,7 @@ assert.match(client, /'speed-hack:' \.\. action, 3, 12000/);
   assert.equal(new Set(first).size, first.length, "the staggered checks need distinct phases");
   assert.ok(first.every((value) => value > 10000 && value < 20000), "a stagger moves the phase by less than one period");
   assert.ok(firstInterval("invisibleNextCheckAt") < 15000, "invisible's first interval must stay inside its 15s confirm window");
-  assert.match(client, /state\.weaponDamageNextCheckAt = \(detectionNow \+ \(state\.weaponDamageNextCheckAt == 0 and \d+ or 9500\)\) % 4294967296/);
+  assert.match(client, /state\.weaponDamageNextCheckAt = \(detectionNow \+ \(state\.weaponDamageNextCheckAt == 0 and \d+ or 10000\)\) % 4294967296/);
 }
 // The pickup suppression is sliced over the cycles (about every hash once per 10s) instead of ~300 guarded calls in one
 // cycle: the first pass after arming (and after a reset) is spread over PICKUP_WARMUP_CYCLES cycles instead of one frame,
@@ -492,9 +492,9 @@ assert.match(client, /if state\.pickupNextCheckAt == 0 then\s*\n\s*state\.pickup
 assert.match(client, /'invisible', 2, 15000/);
 assert.match(client, /state\.ragdollNextCheckAt = \(detectionNow \+ 5000\) % 4294967296/);
 assert.match(client, /'no-ragdoll', 2, 15000/);
-assert.match(client, /state\.pedModelNextCheckAt = \(detectionNow \+ 1400\) % 4294967296/);
+assert.match(client, /state\.pedModelNextCheckAt = \(detectionNow \+ 1500\) % 4294967296/);
 assert.match(client, /state\.weaponAmmoNextCheckAt = \(detectionNow \+ 5000\) % 4294967296/);
-assert.match(client, /state\.combatProofNextCheckAt = \(detectionNow \+ 1400\) % 4294967296/);
+assert.match(client, /state\.combatProofNextCheckAt = \(detectionNow \+ 1500\) % 4294967296/);
 // A single proofed read is no longer a ban: three consecutive proofed reads confirm it, and an
 // integrated resource that set the proof holds the detection off like invincibility does.
 const combatProofConfirm = noCombatDamagesDetection.match(/confirm\('AntiNoCombatDamages', 'combat-proofs', (\d+), (\d+),/);
@@ -9295,7 +9295,7 @@ const infiniteStaminaBlock = blockBetween(
   "if enabled('AntiInfiniteStamina')",
   "if enabled('AntiNightVisions')",
 );
-assert.match(infiniteStaminaBlock, /state\.stamina >= 5[\s\S]*Sprint stamina remained full for eight seconds/);
+assert.match(infiniteStaminaBlock, /state\.stamina >= 8[\s\S]*Sprint stamina remained full for eight seconds/);
 assert.doesNotMatch(infiniteStaminaBlock, /remained exhausted|staminaSampleValid|MP0_STAMINA/);
 
 const vehicleModificationsBlock = blockBetween(
@@ -9308,7 +9308,7 @@ assert.match(vehicleModificationsBlock, /currentSpeed > speedLimit/);
 assert.match(vehicleModificationsBlock, /maxSpeed \+ tolerance \/ 3\.6/);
 assert.match(vehicleModificationsBlock, /or \(maxSpeed \* 1\.5\)/);
 assert.match(vehicleModificationsBlock, /local tooQuick = acceleration > 15\.0/);
-assert.match(vehicleModificationsBlock, /elapsed > 0\.0 and elapsed < 4\.0/);
+assert.match(vehicleModificationsBlock, /elapsed > 0\.0 and elapsed < 2\.0/);
 assert.match(vehicleModificationsBlock, /report\('AntiVehicleModifications'/);
 assert.match(vehicleModificationsBlock, /if nativeWatchExpectedEnabled then/);
 assert.match(vehicleModificationsBlock, /queueLiveStateDevLog\('dev', 'vehicle-probe '/);
@@ -9334,11 +9334,11 @@ assert.match(vehicleModificationsBlock, /native\('GetHashKey', 0, 'sanchez2'\)/)
 assert.match(vehicleModificationsBlock, /native\('GetHashKey', 0, 'banshee2'\)/);
 assert.match(vehicleModificationsBlock, /Trusted\.math\.floor\(cheatPower\) > 1/);
 assert.match(vehicleModificationsBlock, /Trusted\.math\.floor\(gravityAmount\) > 25/);
-assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-topspeed', 3, 12000/);
-assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-power', 3, 12000/);
-assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-gravity', 3, 12000/);
+assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-topspeed', 3, 6000/);
+assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-power', 3, 6000/);
+assert.match(vehicleModificationsBlock, /'AntiVehicleModifications', 'vehicle-modifier-gravity', 3, 6000/);
 for (const key of ["vehicle-modifier-topspeed", "vehicle-modifier-power", "vehicle-modifier-gravity"]) {
-  const confirmCall = new RegExp(`confirm\\(\\s*'AntiVehicleModifications', '${key}', 3, 12000,[\\s\\S]{0,400}?, 'vehicle'\\s*\\)`);
+  const confirmCall = new RegExp(`confirm\\(\\s*'AntiVehicleModifications', '${key}', 3, 6000,[\\s\\S]{0,400}?, 'vehicle'\\s*\\)`);
   assert.match(vehicleModificationsBlock, confirmCall, `${key} must pass the 'vehicle' grant to confirm()`);
 }
 assert.doesNotMatch(vehicleModificationsBlock, /print\(|hasGrant\(|FIREAC|VM\(NONE\)/);
@@ -9694,7 +9694,7 @@ const teleportContinuityBlock = blockBetween(
 assert.match(teleportContinuityBlock, /local currentCoords = \{ x = coords\.x, y = coords\.y, z = coords\.z \}/);
 assert.match(teleportContinuityBlock, /local elapsedMs = \(movementNow - teleportState\.at\) % 4294967296/);
 assert.match(teleportContinuityBlock, /local maximumTrustedSpeed = inVehicle and 120\.0 or 30\.0/);
-assert.match(teleportContinuityBlock, /local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 5000\)/);
+assert.match(teleportContinuityBlock, /local envelopeElapsedMs = Trusted\.math\.min\(elapsedMs, 3000\)/);
 assert.match(teleportContinuityBlock, /observedSpeed \* \(envelopeElapsedMs \/ 1000\.0\) \+ 20\.0/);
 
 // The envelope cap and legacyMain's own poll interval are one decision, not two. If the cap is
@@ -9739,7 +9739,7 @@ function teleportEnvelope(previous, current, elapsedMs, previousSpeed, currentSp
   const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
   const speedCap = inVehicle ? 120 : 30;
   const observedSpeed = Math.min(Math.max(previousSpeed, currentSpeed), speedCap);
-  return distance > Math.max(50, observedSpeed * (Math.min(elapsedMs, 5000) / 1000) + 20);
+  return distance > Math.max(50, observedSpeed * (Math.min(elapsedMs, 3000) / 1000) + 20);
 }
 assert.equal(
   teleportEnvelope({ x: 0, y: 0, z: 0 }, { x: 100, y: 0, z: 0 }, 1000, 0, 0),

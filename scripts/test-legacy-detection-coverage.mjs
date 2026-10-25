@@ -194,7 +194,7 @@ assert.match(client, /enabled\('AntiInfiniteStamina'\) and not hasGrant\('stamin
 assert.match(client, /native\('IsPedSprinting', false, ped\)/);
 assert.match(client, /local stamina = native\('GetPlayerSprintStaminaRemaining', 0, playerId\)/);
 assert.match(client, /state\.stamina = stamina >= 99\.5 and \(state\.stamina \+ 1\) or 0/);
-assert.match(client, /state\.stamina >= 5 then report\('AntiInfiniteStamina'/);
+assert.match(client, /state\.stamina >= 8 then report\('AntiInfiniteStamina'/);
 for (const strikeKey of [
   "ammo-total:", "health-refill", "vehicle-teleport", "vehicle-plate", "voice-range",
 ]) {
@@ -361,7 +361,7 @@ assert.doesNotMatch(magnetoPoolLoop, /'magneto-airborne'/, "Magneto airborne mus
 assert.doesNotMatch(magnetoPoolLoop, /IsEntityUpsidedown/, "an inverted car is not Magneto evidence");
 assert.match(
   client.slice(magnetoPoolEnd, magnetoPoolEnd + 800),
-  /if magnetoHeld then\s+confirm\(\s+'Magneto', 'magneto-airborne', 3, 12000,/,
+  /if magnetoHeld then\s+confirm\(\s+'Magneto', 'magneto-airborne', 3, 6000,/,
 );
 // Magneto attach-to-ped: the vehicle the ped rides is tied to it by the game (a motorcycle in a wheelie
 // reports the ped), which banned honest riders. The ridden vehicle (current, and the one the sampler saw
@@ -374,7 +374,7 @@ assert.match(
 );
 assert.match(
   magnetoPoolLoop,
-  /if magnetoOn and vehicle ~= ownVehicle and vehicle ~= sampledVehicle\s+and native\('GetEntityAttachedTo', 0, vehicle\) == ped\s+then\s+confirm\(\s+'Magneto', 'magneto', 3, 12000,/,
+  /if magnetoOn and vehicle ~= ownVehicle and vehicle ~= sampledVehicle\s+and native\('GetEntityAttachedTo', 0, vehicle\) == ped\s+then\s+confirm\(\s+'Magneto', 'magneto', 3, 6000,/,
   "Magneto attach-to-ped must skip the ridden vehicle and keep the 3-in-12s strike",
 );
 assert.match(server, /return state\.count >= limit, state\.count/);
@@ -1129,7 +1129,7 @@ assert.match(sharedLua, /local function installEntityIntentHook\(nativeName, mod
   }
   assert.match(body, /trustedBanPlayer\('NoClip'/);
   assert.doesNotMatch(client, /isDetectionEnabled\('AntiFrozenNoClip'\)|trustedBanPlayer\('AntiFrozenNoClip'/, 'no switch or report type of its own');
-  assert.match(client, /local FROZEN_FLIGHT_MIN_STEP = 4\.0\s*local FROZEN_FLIGHT_SAMPLES = 3/);
+  assert.match(client, /local FROZEN_FLIGHT_MIN_STEP = 2\.0\s*local FROZEN_FLIGHT_SAMPLES = 3/);
 }
 assert.doesNotMatch(server, /AntiFrozenNoClip/);
 assert.doesNotMatch(sharedTypes, /AntiFrozenNoClip/);
@@ -1165,10 +1165,10 @@ assert.doesNotMatch(sharedTypes, /AntiFrozenNoClip/);
     assert.ok(Number(samples) >= minimumSamples, `${name} needs at least ${minimumSamples} consecutive samples`);
     assert.ok(Number(ms) >= 4000, `${name} cap must not drop below the 4s jump ceiling`);
   }
-  // The gap that ends a run must exceed two polls of the slowest worker cadence (1700-2300ms), or a
-  // single late tick would reset every run and the lane would silently never fire.
+  // The gap that ends a run must exceed two polls of the worker's slowest cadence (its slot grid, see
+  // test-gameplay-slots), or a single late tick would reset every run and the lane would silently never fire.
   const gap = Number(client.match(/local STATE_RUN_MAX_GAP_MS = (\d+)/)[1]);
-  assert.ok(gap >= 2 * 2300, 'run gap must exceed two slow polls');
+  assert.ok(gap >= 2 * slotPoll(client).maxMs, 'run gap must exceed two slow polls');
 }
 assert.doesNotMatch(server, /AntiMovementStateAbuse/);
 assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);

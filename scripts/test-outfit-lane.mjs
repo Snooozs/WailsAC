@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import { lua, lauxlib, lualib, to_luastring, to_jsstring } from "fengari";
 import { installDevShim } from "./lph-dev-shim.mjs";
+import { slotPoll } from "./gameplay-slots-helper.mjs";
 installDevShim(lauxlib);
 
 const read = (path) => fs.readFileSync(new URL(path, import.meta.url), "utf8").replace(/\r\n?/g, "\n");
@@ -26,12 +27,11 @@ const NATIVES = [
   "SetPedRandomComponentVariation", "SetPedRandomProps", "SetPedDefaultComponentVariation",
 ];
 
-// ---- Timing relations (Falle Nr. 5): the worker polls at 1700-2300ms (2 s, Owner-Freigabe 2026-10-22) ----
+// ---- Timing relations (Falle Nr. 5): the worker polls on its slot, 0.95-1.05 s apart (see test-gameplay-slots) ----
 const num = (name) => Number(block.match(new RegExp(`${name} = (\\d+)`))[1]);
-// The lane samples every worker cycle again since the worker polls at 2 s (it was every second cycle at 1 s,
-// before that every cycle): the spacing between two samples is everyCycles x 1700-2300ms, about the 2 s the
-// owner approved, and both windows keep their two-samples margin.
-const sampleSpacingMs = num("everyCycles") * 2300;
+// The lane samples every worker cycle: the spacing between two samples is everyCycles x the slowest poll, and
+// both windows keep their two-samples margin.
+const sampleSpacingMs = num("everyCycles") * slotPoll(client).maxMs;
 assert.ok(num("everyCycles") >= 1 && num("everyCycles") <= 3, "the lane must not be sampled more rarely than every third cycle");
 assert.ok(num("maxGapMs") >= 2 * sampleSpacingMs, "a late tick must not reset the baseline");
 assert.ok(num("witnessWindowMs") >= 2 * sampleSpacingMs, "a witness must outlive the next sample");

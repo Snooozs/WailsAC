@@ -1,10 +1,10 @@
 #!/usr/bin/env node
 // Gameplay slot grid (Owner-Freigabe nach Regel Nr. 2, 2026-10-25).
 //
-// legacyMain, noClipV1V15 and noClipLegacy ran at the same ~2 s period with independent jitter, so
-// their cycles landed in the same frame for minutes at a time. They now wake on a fixed 2 s grid with
-// one slot each, jitter only inside the slot, and legacyMain's 25 sections run in six thematic slices
-// on their own slots (the three workers stay separate threads, each with its own fence).
+// legacyMain, noClipV1V15 and noClipLegacy ran at the same period with independent jitter, so their
+// cycles landed in the same frame for minutes at a time. They now wake on a fixed grid (1 s, ten slots
+// 100 ms apart) with one slot each, jitter only inside the slot, and legacyMain's 25 sections run in six
+// thematic slices on their own slots (the three workers stay separate threads, each with its own fence).
 //
 // Vectors:
 //   1. the slot table (order, spacing, worst-case sample interval against the old poll bounds),
@@ -57,10 +57,10 @@ const spacings = order.map((name, index) => {
 const minSpacing = Math.min(...spacings);
 assert.ok(minSpacing >= 2 * S.jitterMs + 50, `slots ${minSpacing} ms apart must clear both jitters (${2 * S.jitterMs}) by at least one slow frame (50 ms)`);
 assert.ok(S.lateToleranceMs < minSpacing / 2, "late tolerance must stay below half a slot spacing");
-// The old polls were 1.9-2.1 s (legacyMain, noClipV1V15) and 1.7-2.3 s (noClipLegacy): every threshold in
-// the workers was sized against those. The slot grid may not leave that envelope.
-assert.ok(S.periodMs + 2 * S.jitterMs <= 2300, "slowest sample interval must stay within the old 2.3 s bound");
-assert.ok(S.periodMs - 2 * S.jitterMs >= 1700, "fastest sample interval must stay within the old 1.7 s bound");
+// The thresholds in the three workers are the ones they had at their 1 s cycle (0.95-1.05 s for legacyMain and
+// noClipV1V15, 0.85-1.15 s for noClipLegacy). The slot grid may not leave the widest of those envelopes.
+assert.ok(S.periodMs + 2 * S.jitterMs <= 1150, "slowest sample interval must stay within the 1.15 s bound");
+assert.ok(S.periodMs - 2 * S.jitterMs >= 850, "fastest sample interval must stay within the 0.85 s bound");
 
 // ---------------------------------------------------------------------------------------------
 // 2. The slot clock in a real Lua VM.
@@ -230,9 +230,9 @@ checkSteady(outcome(clockText, {
   start: 5000, durationMs: 600000, measureLastMs: 60000, stallAt: 200000, stallMs: 3500,
 }, "stall"), "stall");
 // A 30 s freeze must not be paid back as a burst of catch-up cycles: after it, every worker runs at its
-// own pace again (a 2 s period gives at most five wakes in the following ten seconds).
+// own pace again (a 1 s period gives at most ten wakes in the following ten seconds).
 const longStall = { start: 5000, durationMs: 90000, measureLastMs: 20000, stallAt: 20000, stallMs: 30000 };
-assert.ok(outcome(clockText, longStall, "long stall").burst <= 7, "long stall: no catch-up burst");
+assert.ok(outcome(clockText, longStall, "long stall").burst <= 12, "long stall: no catch-up burst");
 // A dead timer must never wedge a worker: waits fall back to the plain period.
 {
   const result = outcome(clockText, {
@@ -266,7 +266,7 @@ for (const [label, mutated] of Object.entries(mutants)) {
   try {
     checkSteady(outcome(mutated, { start: 5000, durationMs: 600000, measureLastMs: 60000 }, label), label);
     checkSteady(outcome(mutated, { start: 5000, durationMs: 600000, measureLastMs: 60000, stallAt: 200000, stallMs: 3500 }, label), label);
-    assert.ok(outcome(mutated, longStall, label).burst <= 7, label);
+    assert.ok(outcome(mutated, longStall, label).burst <= 12, label);
     const broken = outcome(mutated, { start: 5000, durationMs: 120000, measureLastMs: 60000, brokenAt: 30000 }, label);
     for (const name of ["noClipV1V15", "noClipLegacy"]) {
       assert.ok(broken[name].n > 10 && broken[name].max <= S.periodMs + 2 * S.jitterMs + 2 * (FRAME + EXEC) + 2, label);

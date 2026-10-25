@@ -1244,9 +1244,9 @@ end
 Trusted.GAMEPLAY_SAMPLE_BATCH_MS = 1000
 
 Trusted.GAMEPLAY_SLOTS = {
-    periodMs = 2000, jitterMs = 100, lateToleranceMs = 120,
-    legacyMovement = 0, noClipV1V15 = 250, legacyPed = 500, noClipLegacy = 750,
-    legacyWeaponScan = 1000, legacyWeaponHits = 1250, legacySession = 1500, legacyVehicle = 1750,
+    periodMs = 1000, jitterMs = 25, lateToleranceMs = 40,
+    legacyMovement = 0, noClipV1V15 = 100, legacyPed = 200, noClipLegacy = 300,
+    legacyWeaponScan = 400, legacyWeaponHits = 600, legacySession = 700, legacyVehicle = 800,
 }
 
 Trusted.newSlotClock = function(slotMs) LPH_ATTRIBUTES(PRESET(FAST))
@@ -11859,7 +11859,7 @@ end)
         admitGraceMs = 10000,
         deadlineMs = 90000,
         confirmSamples = 2,
-        confirmWindowMs = 18000,
+        confirmWindowMs = 15000,
         evictionMisses = 4,
         -- has to stay above weaponArbitration.graceMs on the server
         reportRepeatMs = 20000,
@@ -14452,7 +14452,7 @@ end)
                                 local observedSpeed = Trusted.math.max(movementSpeed, previousSpeed)
                                 local maximumTrustedSpeed = inVehicle and 120.0 or 30.0
                                 observedSpeed = Trusted.math.min(observedSpeed, maximumTrustedSpeed)
-                                local envelopeElapsedMs = Trusted.math.min(elapsedMs, 5000)
+                                local envelopeElapsedMs = Trusted.math.min(elapsedMs, 3000)
                                 local allowedDistance = Trusted.math.max(
                                     50.0,
                                     observedSpeed * (envelopeElapsedMs / 1000.0) + 20.0
@@ -14536,7 +14536,7 @@ end)
                     if enabled('AntiFreeCam') and (state.freecamNextCheckAt == 0
                         or (freecamNow - state.freecamNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.freecamNextCheckAt = (freecamNow + 1400) % 4294967296
+                        state.freecamNextCheckAt = (freecamNow + 1500) % 4294967296
                         local renderingCam = native('GetRenderingCam', -1)
                         local camera = native('GetFinalRenderedCamCoord', nil)
                         local distanceFromCam = camera and #(camera - coords) or 0.0
@@ -14686,7 +14686,7 @@ end)
                     if enabled('Invisible') and (state.invisibleNextCheckAt == 0
                         or (detectionNow - state.invisibleNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.invisibleNextCheckAt = (detectionNow + (state.invisibleNextCheckAt == 0 and 13000 or 9500)) % 4294967296
+                        state.invisibleNextCheckAt = (detectionNow + (state.invisibleNextCheckAt == 0 and 14000 or 10000)) % 4294967296
                         local invisible = not native('IsEntityVisibleToScript', true, ped)
                             or not native('IsEntityVisible', true, ped)
                             or native('GetEntityAlpha', 255, ped) < 180
@@ -14710,7 +14710,7 @@ end)
                     if enabled('AntiInvincible') and (state.protectionNextCheckAt == 0
                         or (detectionNow - state.protectionNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.protectionNextCheckAt = (detectionNow + 1400) % 4294967296
+                        state.protectionNextCheckAt = (detectionNow + 1500) % 4294967296
                         local invincibleMenuFocused = Trusted.foreignNuiFocusExcuses()
                         local invincibleStateValid = not hasGrant('protection') and not dead
                             and not native('IsEntityPositionFrozen', false, ped)
@@ -14859,7 +14859,7 @@ end)
                     if enabled('AntiNoCombatDamages') and (state.combatProofNextCheckAt == 0
                         or (detectionNow - state.combatProofNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.combatProofNextCheckAt = (detectionNow + 1400) % 4294967296
+                        state.combatProofNextCheckAt = (detectionNow + 1500) % 4294967296
                     if not hasGrant('protection') and not dead and not Trusted.installedCombatProofsHeld(ped) then
                         local callOk, nativeOk, bulletProof, _, _, _, meleeProof =
                             Trusted.pcall(privatePinnedNative('GetEntityProofs'), ped)
@@ -14867,7 +14867,7 @@ end)
                         local proofed = proofReadOk and (bulletProof == true or bulletProof == 1
                             or meleeProof == true or meleeProof == 1)
                         if proofed then
-                            confirm('AntiNoCombatDamages', 'combat-proofs', 3, 12000,
+                            confirm('AntiNoCombatDamages', 'combat-proofs', 3, 6000,
                                 'Bullet or melee combat proof is enabled')
                         else
                             resetStrike('combat-proofs')
@@ -14910,7 +14910,7 @@ end)
                     else
                         state.spectate = 0
                     end
-                    if state.spectate >= 3 then report('AntiSpectate', 'Network spectator mode stayed active') end
+                    if state.spectate >= 4 then report('AntiSpectate', 'Network spectator mode stayed active') end
 
                     if enabled('AntiSuperJump') and not hasGrant('movement')
                         and native('IsPedDoingBeastJump', false, ped)
@@ -14927,13 +14927,13 @@ end)
                     else
                         state.stamina = 0
                     end
-                    if state.stamina >= 5 then report('AntiInfiniteStamina', 'Sprint stamina remained full for eight seconds') end
+                    if state.stamina >= 8 then report('AntiInfiniteStamina', 'Sprint stamina remained full for eight seconds') end
 
                     if Trusted.PROFILER_SCOPES then legacySection('legacy:pedChecks') end
                     if enabled('AntiNightVisions') and (state.nightVisionNextCheckAt == 0
                         or (detectionNow - state.nightVisionNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.nightVisionNextCheckAt = (detectionNow + (state.nightVisionNextCheckAt == 0 and 11000 or 9500)) % 4294967296
+                        state.nightVisionNextCheckAt = (detectionNow + (state.nightVisionNextCheckAt == 0 and 12000 or 10000)) % 4294967296
                     if not hasGrant('camera')
                         and not native('IsPedInAnyHeli', false, ped)
                         and native('IsGameplayCamRendering', true)
@@ -14950,7 +14950,7 @@ end)
                     if enabled('AntiPedModelChange') and (state.pedModelNextCheckAt == 0
                         or (detectionNow - state.pedModelNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.pedModelNextCheckAt = (detectionNow + 1400) % 4294967296
+                        state.pedModelNextCheckAt = (detectionNow + 1500) % 4294967296
                         local model = native('GetEntityModel', 0, ped)
                         local pendingTransition = state.pendingModelTransition
                         if pendingTransition then
@@ -14992,7 +14992,7 @@ end)
                     if enabled('AntiAFKBypass') and (state.afkNextCheckAt == 0
                         or (detectionNow - state.afkNextCheckAt) % 4294967296 < 2147483648)
                     then
-                        state.afkNextCheckAt = (detectionNow + (state.afkNextCheckAt == 0 and 15000 or 9500)) % 4294967296
+                        state.afkNextCheckAt = (detectionNow + (state.afkNextCheckAt == 0 and 16000 or 10000)) % 4294967296
                         for i = 1, #suite.afkTasks do
                             if native('GetIsTaskActive', false, ped, suite.afkTasks[i]) then
                                 report('AntiAFKBypass',
@@ -15493,7 +15493,7 @@ end)
                         and (state.weaponDamageNextCheckAt == 0
                             or (detectionNow - state.weaponDamageNextCheckAt) % 4294967296 < 2147483648)
                     if weaponDamageDue then
-                        state.weaponDamageNextCheckAt = (detectionNow + (state.weaponDamageNextCheckAt == 0 and 17000 or 9500)) % 4294967296
+                        state.weaponDamageNextCheckAt = (detectionNow + (state.weaponDamageNextCheckAt == 0 and 11000 or 10000)) % 4294967296
                         if state.weaponComponentCursor == nil and enabled('AntiWeaponComponentModifier') then
                             state.weaponComponentCursor = 1
                         end
@@ -15652,7 +15652,7 @@ end)
                                 )
                                 if minOffset > 0.01 or maxOffset > 0.01 then
                                 confirm(
-                                    'AntiHitboxModifier', 'hitbox', 3, 12000,
+                                    'AntiHitboxModifier', 'hitbox', 3, 6000,
                                     Trusted.string.format(
                                         'Freemode hitbox stayed changed (%.4f/%.4f)',
                                         minOffset, maxOffset
@@ -15794,7 +15794,7 @@ end)
                             or (Trusted.type(mumbleRange) == 'number' and mumbleRange >= 20 and mumbleRange < 3e38)
                         then
                             confirm(
-                                'AntiVoiceExploits', 'voice-range', 3, 12000,
+                                'AntiVoiceExploits', 'voice-range', 3, 6000,
                                 Trusted.string.format(
                                     'Voice range repeatedly exceeded limit (%.2f/%.2f)',
                                     networkRange or 0, mumbleRange or 0
@@ -15894,7 +15894,7 @@ end)
                                     end
                                     if topSpeedMod > topSpeedLimit then
                                         confirm(
-                                            'AntiVehicleModifications', 'vehicle-modifier-topspeed', 3, 12000,
+                                            'AntiVehicleModifications', 'vehicle-modifier-topspeed', 3, 6000,
                                             Trusted.string.format(
                                                 'Vehicle top speed modifier %.2f exceeded expected range',
                                                 topSpeedMod
@@ -15907,7 +15907,7 @@ end)
                                     and Trusted.math.floor(cheatPower) > 1
                                 then
                                     confirm(
-                                        'AntiVehicleModifications', 'vehicle-modifier-power', 3, 12000,
+                                        'AntiVehicleModifications', 'vehicle-modifier-power', 3, 6000,
                                         Trusted.string.format(
                                             'Vehicle cheat power increase %.2f exceeded expected range', cheatPower
                                         ), 'vehicle'
@@ -15918,7 +15918,7 @@ end)
                                     and Trusted.math.floor(gravityAmount) > 25
                                 then
                                     confirm(
-                                        'AntiVehicleModifications', 'vehicle-modifier-gravity', 3, 12000,
+                                        'AntiVehicleModifications', 'vehicle-modifier-gravity', 3, 6000,
                                         Trusted.string.format(
                                             'Vehicle gravity amount %.2f exceeded expected range', gravityAmount
                                         ), 'vehicle'
@@ -15956,7 +15956,7 @@ end)
                                     if maxSpeed > 0.0 and currentSpeed <= speedLimit then
                                         sample.boostVehicle = 0
                                     end
-                                    if vehicle == sample.lastVehicle and elapsed > 0.0 and elapsed < 4.0 then
+                                    if vehicle == sample.lastVehicle and elapsed > 0.0 and elapsed < 2.0 then
                                         local acceleration = (currentSpeed - sample.lastSpeed) / elapsed
                                         local tooFast = sample.boostVehicle ~= vehicle
                                             and maxSpeed > 0.0 and currentSpeed > speedLimit
@@ -15995,7 +15995,7 @@ end)
                         local previousVehicle = state.lastVehicle
                         if enabled('AntiTeleportInVehicle') and vehicle == previousVehicle
                             and vehicleCoords and state.lastVehicleCoords
-                            and #(vehicleCoords - state.lastVehicleCoords) > 800.0
+                            and #(vehicleCoords - state.lastVehicleCoords) > 400.0
                         then
                             confirm(
                                 'AntiTeleportInVehicle', 'vehicle-teleport', 2, 8000,
@@ -16037,7 +16037,7 @@ end)
                                 if enabled('NoClip') and driver and not hasGrant('vehicle')
                                     and native('GetEntityCollisionDisabled', false, vehicle) == true
                                     and vehicleCoords and state.lastVehicleCoords
-                                    and #(vehicleCoords - state.lastVehicleCoords) > 4.0
+                                    and #(vehicleCoords - state.lastVehicleCoords) > 2.0
                                 then
                                     confirm(
                                         'NoClip', 'vehicle-noclip', 3, 10000,
@@ -16180,7 +16180,7 @@ end)
 
                         if enabled('AntiAttachVehicles') and native('GetEntityAttachedTo', 0, vehicle) ~= 0 then
                             confirm(
-                                'AntiAttachVehicles', 'attached-vehicle', 3, 12000,
+                                'AntiAttachVehicles', 'attached-vehicle', 3, 6000,
                                 'Occupied vehicle stayed attached to another entity', 'entity'
                             )
                         end
@@ -16230,7 +16230,7 @@ end)
                                     and native('GetEntityAttachedTo', 0, vehicle) == ped
                                 then
                                     confirm(
-                                        'Magneto', 'magneto', 3, 12000,
+                                        'Magneto', 'magneto', 3, 6000,
                                         'Vehicles stayed attached to the local player ped', 'entity'
                                     )
                                 end
@@ -16345,7 +16345,7 @@ end)
                             state.vehicleHealthNext = {}
                             if magnetoHeld then
                                 confirm(
-                                    'Magneto', 'magneto-airborne', 3, 12000,
+                                    'Magneto', 'magneto-airborne', 3, 6000,
                                     'Locally-owned NPC vehicle stayed airborne', 'entity'
                                 )
                             end
@@ -17527,7 +17527,7 @@ threadRuntime.create(function()
 
     local HEADING = {
         toleranceDeg = 0.6, wideToleranceDeg = 8.0, wideMaxSpeed = 0.5,
-        movedDeg = 0.05, confirm = 3, hitWindowMs = 5000, combatGraceMs = 5000,
+        movedDeg = 0.05, confirm = 3, hitWindowMs = 4000, combatGraceMs = 5000,
         ped = 0, rot = nil, cam = nil, hits = 0, lastHitAt = 0,
     }
     local GROUND = {
@@ -17874,19 +17874,19 @@ end, 'noClipV1V15')
     end
 
     -- has to stay above 2x the slowest noClipLegacy poll or the check never fires
-    local LEGACY_NC_CONFIRM_WINDOW_MS = 8000
-    local FROZEN_FLIGHT_MIN_STEP = 4.0
+    local LEGACY_NC_CONFIRM_WINDOW_MS = 4000
+    local FROZEN_FLIGHT_MIN_STEP = 2.0
     local FROZEN_FLIGHT_SAMPLES = 3
 
     local STATE_CAPS = {
-        jump = { ms = 4000, samples = 3 },
+        jump = { ms = 4000, samples = 5 },
         fall = { ms = 20000, samples = 10 },
         ragdoll = { ms = 15000, samples = 8 },
         climb = { ms = 20000, samples = 10 },
         vault = { ms = 8000, samples = 4 },
         getup = { ms = 8000, samples = 4 },
     }
-    local STATE_RUN_MAX_GAP_MS = 5000
+    local STATE_RUN_MAX_GAP_MS = 3000
     local STATE_JUMP_MAX_VERTICAL = 2.0
     local STATE_RAGDOLL_MIN_SPEED = 3.0
 
@@ -17898,9 +17898,9 @@ end, 'noClipV1V15')
         components = { 0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 11 },
         props = { 0, 1, 2, 6, 7 },
         everyCycles = 1, cycles = 0,
-        witnessWindowMs = 5000,
+        witnessWindowMs = 4000,
         settleAfterVehicleMs = 5000,
-        maxGapMs = 5000,
+        maxGapMs = 3000,
         maxRestores = 3,
         restoreWindowMs = 60000,
         suspendMs = 300000,
@@ -18516,7 +18516,7 @@ end, 'noClipV1V15')
                     if legacyNc.lastStateValid and currentStateValid and legacyNc.lastCoords
                         and (Trusted.math.abs(legacyNc.lastSpeed - speed) < 0.05
                             or (speed < 1.2 and legacyNc.lastSpeed < 1.2))
-                        and #(legacyNc.lastCoords - coords) > 30.0
+                        and #(legacyNc.lastCoords - coords) > 15
                     then
                         legacyNcStrike(
                             'frozen-collision', 2, LEGACY_NC_CONFIRM_WINDOW_MS,
