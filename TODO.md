@@ -29,8 +29,8 @@
       Proxy-Adresse, sperrt ein Eintrag alle dahinter. (2) Eigene IP eintragen: Join wird mit „Your IP address is
       blocked on this server.“ abgewiesen; mit Bypass-Gruppe geht er durch; ein bereits verbundener Spieler bleibt
       verbunden. (3) Liste leeren: Join geht wieder, ohne Neustart. (4) Mitglied mit CONFIGURATION sieht die Liste nur
-      lesend und kann sie nicht ändern. (5) `BLOCKED_IPS_SETTING_MIN_VERSION` (0.4.53) auf die echte Versionsnummer
-      setzen, erst Resource ausrollen, dann Panel (Regel Nr. 4).
+      lesend und kann sie nicht ändern. (5) erledigt: `BLOCKED_IPS_SETTING_MIN_VERSION` steht auf 0.4.80, Resource
+      vor dem Panel ausgerollt.
 - [ ] **Livetest `AntiResourceHijack` und der Export-Teil von `AntiResourceStop` (Stand 2026-10-08, Beta, aus).**
       Gebaut und in einer Lua-VM geprüft (`test-export-hijack.mjs`), nie auf einem echten Client gelaufen. Die
       Prüfung hängt an drei Annahmen über Cfx, die nur ein Livetest beantwortet: (1) lässt sich ein Cfx-Export-Event

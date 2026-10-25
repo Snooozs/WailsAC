@@ -2,7 +2,7 @@
  * at least the version this change is actually published as (Regel Nr. 4: resource first, Panel
  * second); set too low, a resource that predates the key gets it on the wire and fails auth. The
  * dashboard also reads it to tell an owner that the block is not active yet on an older server. */
-export const BLOCKED_IPS_SETTING_MIN_VERSION = "0.4.53";
+export const BLOCKED_IPS_SETTING_MIN_VERSION = "0.4.80";
 
 /** At most this many addresses can be blocked. The resource enforces the same limit, and one entry that
  * it rejects costs a server its whole policy snapshot. */

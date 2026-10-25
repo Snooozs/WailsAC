@@ -733,8 +733,8 @@ Panel/
   * **`RuntimeLicenseSettings.BlockedIPs`** (leer = aus, nie auf der Leitung; nie Default „an“, Regel Nr. 4).
     Vier-Stellen-Vertrag erfüllt, zusätzlich `OWNER_ONLY` (IPs sind personenbezogen; ein delegiertes
     CONFIGURATION-Mitglied sieht die Liste schreibgeschützt und kann sie nicht ändern). Gesendet nur an Resources ab
-    `BLOCKED_IPS_SETTING_MIN_VERSION` (**steht auf 0.4.53, beim Release auf die echte Versionsnummer setzen; erst
-    Resource, dann Panel**).
+    `BLOCKED_IPS_SETTING_MIN_VERSION` (**0.4.80**, die erste veröffentlichte Resource mit `BlockedIPs`; 0.4.60 vom
+    2026-10-22 kennt den Schlüssel nicht und hätte bei 0.4.53 den Snapshot abgelehnt).
   * **Join-Block** in `playerConnecting` direkt hinter AntiConnectionDupe und **vor** dem VPN-Lookup, im
     Bypass-ausnehmbaren Block (eine Bypass-Gruppe nimmt Staff aus, damit niemand sich selbst aussperrt):
     `connectionIpBlocked` vergleicht `GetPlayerEndpoint` mit der Liste (Set pro Listen-Tabelle, jeder Snapshot bringt eine
