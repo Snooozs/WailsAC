@@ -3608,6 +3608,7 @@ local RATE_LIMITS = {
     vehiclelock = { burst = 8, window = 10000 },
     routingsecret = { burst = 4, window = 30000 },
     screenshot = { burst = 3, window = 10000 },
+    ingameadmin = { burst = 40, window = 10000 },
 }
 local rateBuckets = {}
 
@@ -11447,6 +11448,7 @@ WailsSessionSecurityPrivate.retryableEvidenceTransportFaults = {
 WailsSessionSecurityPrivate.logOnlyTransportFaults = {
     detection_report_rate_exceeded = true,
     screenshot_rate_exceeded = true,
+    ingame_admin_rate_exceeded = true,
 }
 
 AddEventHandler(Wails.internalEvent('wails:transport:v2:violation'), function(
@@ -15689,6 +15691,19 @@ local function handleSecureWebrtcClientEvent(src, body)
     end
     if stream.phase == 'signaling' then stream.lastSeenAt = GetGameTimer() end
 
+    if stream.ingameViewer ~= nil then
+        local forward = WailsSessionSecurityPrivate.ingameForwardStreamEvent
+        if type(forward) == 'function' then pcall(forward, src, data.streamId, stream, eventType, data) end
+        if eventType == 'stream_started' then
+            stream.phase = 'active'
+            stream.lastSeenAt = GetGameTimer()
+        end
+        if eventType == 'stream_stopped' or eventType == 'stream_error' then
+            WailsSessionSecurityPrivate.removeWebrtcStream(src, data.streamId)
+        end
+        return
+    end
+
     local payloadOk, payload = pcall(json.encode, {
         eventType = eventType,
         streamId = data.streamId,
@@ -16183,6 +16198,9 @@ end)
         JPEG_BASE64_MAX = 54616, -- ceil(SCREENSHOT_MAX_JPEG_BYTES / 3) * 4, the same limit as ingress.js and the Panel
         MAX_UPLOADS_IN_FLIGHT = 6,
         leaseUntil = nil,
+        ingameUntil = nil,
+        INGAME_LEASE_MS = 30000,
+        latest = {},
         pending = {},
         nextDue = {},
         roster = {},
@@ -16194,6 +16212,15 @@ end)
 
     function S.leaseActive(now)
         return S.leaseUntil ~= nil and not P.timerReached(now, S.leaseUntil)
+    end
+
+    -- The in-game panel keeps the capture running for its own cards; only a Panel lease uploads.
+    function S.setIngameLease(now)
+        S.ingameUntil = now + S.INGAME_LEASE_MS
+    end
+
+    function S.captureActive(now)
+        return S.leaseActive(now) or (S.ingameUntil ~= nil and not P.timerReached(now, S.ingameUntil))
     end
 
     function S.eligible(src, now)
@@ -16246,10 +16273,14 @@ end)
     CreateThread(function()
         while true do
             Wait(S.SPACING_MS)
-            if S.leaseUntil ~= nil then
+            if S.leaseUntil ~= nil or S.ingameUntil ~= nil then
                 local now = GetGameTimer()
-                if P.timerReached(now, S.leaseUntil) then
-                    S.leaseUntil = nil
+                if S.leaseUntil ~= nil and P.timerReached(now, S.leaseUntil) then S.leaseUntil = nil end
+                if S.ingameUntil ~= nil and P.timerReached(now, S.ingameUntil) then
+                    S.ingameUntil = nil
+                    S.latest = {}
+                end
+                if S.leaseUntil == nil and S.ingameUntil == nil then
                     S.pending = {}
                     S.nextDue = {}
                     S.roster = {}
@@ -16283,6 +16314,7 @@ end)
         local src = source
         S.pending[src] = nil
         S.nextDue[src] = nil
+        S.latest[src] = nil
     end)
 
     secureMessageHandlers.screenshot = function(src, body)
@@ -16304,6 +16336,7 @@ end)
         then
             return
         end
+        if S.ingameUntil ~= nil then S.latest[src] = { jpeg = jpeg, at = now, epoch = request.epoch } end
         if not S.leaseActive(now) or S.uploadsInFlight >= S.MAX_UPLOADS_IN_FLIGHT then return end
 
         local encodeOk, payload = pcall(json.encode, {
@@ -16327,6 +16360,735 @@ end)
             end
         end)
     end
+end)()
+
+-- Own closure: keeps the chunk's 200-locals budget untouched. In-game admin panel. Who may open it
+-- comes from the Panel (owner plus members with INGAME_PANEL, matched by the discord: identifier);
+-- every action is checked here again, the client and its NUI page decide nothing. Moving, freezing,
+-- healing and spectating run on short Wails action grants (P.grantPlayerAction), the same path an
+-- integrated resource uses, and never exempt anyone from self-protection.
+;(function()
+    local P = WailsSessionSecurityPrivate
+    local I = {
+        admins = {},
+        adminsAt = nil,
+        refreshing = false,
+        REFRESH_MS = 120000,
+        open = {},
+        OPEN_TTL_MS = 30000,
+        LOOP_MS = 2000,
+        ROSTER_LIMIT = 400,
+        ROSTER_CHUNK = 100,
+        rosterSeq = 0,
+        spectating = {},
+        GRANT_MS = 5000,
+        SPECTATE_FAR = 100.0,
+        frozen = {},
+        viewerStreams = {},
+        MAX_VIEWER_STREAMS = 9,
+        MAX_SHOTS = 12,
+        queryCache = {},
+        CACHE_MS = { logs = 5000, bans = 5000, globe = 10000, stats = 30000, history = 10000 },
+        budget = { tokens = 60, at = 0 },
+        BUDGET = 60,
+        BUDGET_WINDOW_MS = 60000,
+        turn = nil,
+        turnAt = nil,
+        turnLoading = false,
+        TURN_MS = 600000,
+        REDACTED = 'Details only for panel admins',
+        QUERY_KINDS = { lookup = true, logs = true, bans = true, globe = true, stats = true, history = true },
+        LOG_SEVERITIES = { all = true, info = true, warning = true, detection = true, critical = true },
+        REDACTED_SEVERITIES = { detection = true, critical = true },
+    }
+    P.ingame = I
+
+    function I.text(value, maxBytes)
+        if type(value) ~= 'string' then return nil end
+        value = (value:gsub('[%c]', ' '):gsub('%s+', ' '):match('^%s*(.-)%s*$')) or ''
+        if value == '' then return nil end
+        if #value > maxBytes then
+            local cut = maxBytes
+            while cut > 0 do
+                local nextByte = value:byte(cut + 1)
+                if not nextByte or nextByte < 0x80 or nextByte >= 0xC0 then break end
+                cut = cut - 1
+            end
+            value = value:sub(1, cut)
+        end
+        return value ~= '' and value or nil
+    end
+
+    function I.discordOf(src)
+        local ok, id = pcall(GetPlayerIdentifierByType, src, 'discord')
+        if not ok or type(id) ~= 'string' then return nil end
+        return id:match('^discord:(%d+)$')
+    end
+
+    -- Same rule as ingameAvatar in @wails/types: the NUI CSP allows images from Discord's CDN only.
+    function I.avatar(value)
+        if type(value) ~= 'string' or #value > 200 then return nil end
+        local prefix = 'https://cdn.discordapp.com/'
+        if value:sub(1, #prefix) ~= prefix then return nil end
+        local path = value:sub(#prefix + 1)
+        local ok = path:match('^avatars/%d+/[%w_]+%.%a+$') or path:match('^embed/avatars/%d+%.%a+$')
+        local ext = path:match('%.(%a+)$')
+        if not ok or not (ext == 'png' or ext == 'jpg' or ext == 'jpeg' or ext == 'webp' or ext == 'gif') then return nil end
+        return value
+    end
+
+    function I.adminFor(src)
+        local id = I.discordOf(src)
+        return id and I.admins[id] or nil
+    end
+
+    function I.supported()
+        local ok, value = pcall(function() return ingress():wailsIngameSupported() end)
+        return ok and value == true
+    end
+
+    function I.send(src, payload)
+        return sendSecureControl(src, 'ingame_admin', payload)
+    end
+
+    function I.spend(now)
+        local budget = I.budget
+        if P.timerElapsed(now, budget.at) >= I.BUDGET_WINDOW_MS then
+            budget.tokens = I.BUDGET
+            budget.at = now
+        end
+        if budget.tokens <= 0 then return false end
+        budget.tokens = budget.tokens - 1
+        return true
+    end
+
+    -- Yields. The global budget keeps every admin together under ingress-api's ingameQuery work
+    -- budget (120/min), which closes the socket when it is exceeded.
+    function I.query(payload)
+        if not I.supported() then return { ok = false, error = 'ingame_unsupported' } end
+        if not I.spend(GetGameTimer()) then return { ok = false, error = 'busy' } end
+        local encodeOk, body = pcall(json.encode, payload)
+        if not encodeOk or type(body) ~= 'string' then return { ok = false, error = 'invalid_query' } end
+        local callOk, result = pcall(callIngress, function(queryJson, requestId)
+            ingress():wailsIngameQuery(queryJson, requestId)
+        end, 10000, body)
+        if not callOk or type(result) ~= 'table' then return { ok = false, error = 'unavailable' } end
+        return result
+    end
+
+    function I.position(src)
+        local ped = GetPlayerPed(src)
+        if not ped or ped == 0 then return nil end
+        local ok, pos = pcall(GetEntityCoords, ped)
+        if not ok or not pos then return nil end
+        return { x = pos.x, y = pos.y, z = pos.z }
+    end
+
+    function I.serverName()
+        local name = GetConvar('sv_projectName', '')
+        if name == '' then name = GetConvar('sv_hostname', '') end
+        return I.text((name:gsub('%^%d', '')), 96) or 'FiveM Server'
+    end
+
+    function I.refreshAdmins()
+        if I.refreshing then return end
+        I.refreshing = true
+        CreateThread(function()
+            local result = I.query({ kind = 'admins' })
+            I.refreshing = false
+            local list = type(result) == 'table' and result.ok == true and type(result.data) == 'table'
+                and result.data.admins or nil
+            if type(list) ~= 'table' then
+                logDev('ingame: admin list refresh failed: '
+                    .. tostring(type(result) == 'table' and result.error or 'invalid result'))
+                return
+            end
+            local admins = {}
+            for index = 1, math.min(#list, 64) do
+                local entry = list[index]
+                if type(entry) == 'table'
+                    and type(entry.discordId) == 'string'
+                    and #entry.discordId >= 15 and #entry.discordId <= 21
+                    and entry.discordId:match('^%d+$') ~= nil
+                then
+                    admins[entry.discordId] = {
+                        name = I.text(entry.name, 64) or 'Admin',
+                        avatar = I.avatar(entry.avatar),
+                        bans = entry.bans == true,
+                        reasons = entry.reasons == true,
+                    }
+                end
+            end
+            I.admins = admins
+            I.adminsAt = GetGameTimer()
+            for src in pairs(I.open) do
+                if not I.adminFor(src) then I.closeFor(src, 'revoked') end
+            end
+            for src in pairs(I.spectating) do
+                if not I.adminFor(src) then I.stopSpectate(src, 'revoked') end
+            end
+        end)
+    end
+
+    function I.iceServers()
+        local now = GetGameTimer()
+        if (I.turnAt == nil or P.timerElapsed(now, I.turnAt) >= I.TURN_MS) and not I.turnLoading then
+            I.turnLoading = true
+            CreateThread(function()
+                local result = I.query({ kind = 'turn' })
+                I.turnLoading = false
+                local servers = type(result) == 'table' and result.ok == true and type(result.data) == 'table'
+                    and result.data.iceServers or nil
+                if type(servers) == 'table' then
+                    I.turn = servers
+                    I.turnAt = GetGameTimer()
+                end
+            end)
+        end
+        return I.turn or {}
+    end
+
+    function I.roster()
+        local list = {}
+        local now = GetGameTimer()
+        for _, playerId in ipairs(GetPlayers()) do
+            local ok, state = pcall(readPlayerState, playerId)
+            if ok and type(state) == 'table' and type(state.position) == 'table' then
+                local admittedAt = P.admittedAt[state.id]
+                list[#list + 1] = {
+                    id = state.id,
+                    n = I.text(state.name, 64) or ('#' .. tostring(state.id)),
+                    l = state.license,
+                    e = state.connectionEpoch,
+                    s = state.status,
+                    h = state.health,
+                    a = state.armor,
+                    p = state.ping,
+                    f = state.fps,
+                    sp = state.speed,
+                    w = state.weapon,
+                    am = state.ammo,
+                    v = state.vehicle and {
+                        m = state.vehicle.model,
+                        sp = state.vehicle.speed,
+                        h = state.vehicle.health,
+                    } or nil,
+                    x = state.position.x,
+                    y = state.position.y,
+                    z = state.position.z,
+                    hd = state.heading,
+                    fr = I.frozen[state.id] ~= nil or nil,
+                    t = type(admittedAt) == 'number' and P.timerElapsed(now, admittedAt) or nil,
+                }
+                if #list >= I.ROSTER_LIMIT then break end
+            end
+        end
+        return list
+    end
+
+    function I.pushRoster(src, roster)
+        roster = roster or I.roster()
+        I.rosterSeq = I.rosterSeq + 1
+        local parts = math.max(1, math.ceil(#roster / I.ROSTER_CHUNK))
+        for part = 1, parts do
+            local chunk = {}
+            for index = (part - 1) * I.ROSTER_CHUNK + 1, math.min(#roster, part * I.ROSTER_CHUNK) do
+                chunk[#chunk + 1] = roster[index]
+            end
+            I.send(src, {
+                t = 'roster',
+                seq = I.rosterSeq,
+                part = part,
+                parts = parts,
+                count = #roster,
+                players = chunk,
+            })
+        end
+    end
+
+    function I.openFor(src)
+        local admin = I.adminFor(src)
+        if not admin then
+            I.send(src, { t = 'state', ok = false, reason = I.supported() and 'no_access' or 'unavailable' })
+            if I.supported() and I.adminsAt == nil then I.refreshAdmins() end
+            return
+        end
+        local now = GetGameTimer()
+        I.open[src] = { at = now, epoch = P.connectionEpochs[src] }
+        I.send(src, {
+            t = 'state',
+            ok = true,
+            admin = { name = admin.name, avatar = admin.avatar, bans = admin.bans, reasons = admin.reasons },
+            server = {
+                name = I.serverName(),
+                version = tostring(WAILS_VERSION or ''),
+                maxPlayers = GetConvarInt('sv_maxclients', 0),
+                self = src,
+                panel = I.supported(),
+            },
+        })
+        I.pushRoster(src)
+        I.iceServers()
+        if P.screenshots and P.screenshots.setIngameLease then P.screenshots.setIngameLease(now) end
+    end
+
+    function I.closeFor(src, reason)
+        I.open[src] = nil
+        I.stopViewerStreams(src)
+        if reason then I.send(src, { t = 'closed', reason = reason }) end
+    end
+
+    function I.grantSpectator(src)
+        local scope = { remainingUses = 8, resource = 'Wails' }
+        P.grantPlayerAction(src, 'movement', I.GRANT_MS, scope)
+        P.grantPlayerAction(src, 'appearance', I.GRANT_MS, scope)
+        P.grantPlayerAction(src, 'camera', I.GRANT_MS, scope)
+        P.grantPlayerAction(src, 'protection', I.GRANT_MS, scope)
+    end
+
+    function I.stopSpectate(src, reason)
+        if not I.spectating[src] then return end
+        I.spectating[src] = nil
+        if GetPlayerName(src) == nil then return end
+        I.grantSpectator(src)
+        I.send(src, { t = 'spectate', on = false, reason = reason })
+    end
+
+    function I.reply(src, body, ok, err)
+        I.send(src, {
+            t = 'action',
+            id = type(body.id) == 'number' and body.id or nil,
+            action = type(body.action) == 'string' and body.action:sub(1, 32) or nil,
+            ok = ok == true,
+            error = err,
+        })
+    end
+
+    function I.target(body)
+        return P.resolveBoundPlayerTarget({
+            serverId = body.target,
+            playerLicense = body.license,
+            connectionEpoch = body.epoch,
+            resourceBootId = P.resourceBootId,
+        }, 'serverId')
+    end
+
+    function I.act(src, admin, body)
+        local action = body.action
+        if action == 'unban' then
+            if not admin.bans then return I.reply(src, body, false, 'no_permission') end
+            local banId = body.banId
+            if type(banId) ~= 'string' or #banId < 1 or #banId > 128 or banId:match('^[A-Za-z0-9_-]+$') == nil then
+                return I.reply(src, body, false, 'invalid_ban')
+            end
+            CreateThread(function()
+                local result = callIngress(function(id, requestId)
+                    ingress():wailsUnban(id, requestId)
+                end, 12000, banId)
+                local data = type(result) == 'table' and result.ok == true and result.data or nil
+                local ok = type(data) == 'table' and data.banId == banId
+                if ok then
+                    P.refreshBanListSafely(true)
+                    I.queryCache = {}
+                    logDev(('ingame: %s unbanned %s'):format(admin.name, banId))
+                end
+                I.reply(src, body, ok, not ok and 'unban_failed' or nil)
+            end)
+            return
+        end
+
+        local target = I.target(body)
+        if not target then return I.reply(src, body, false, 'stale_target') end
+        if target == src and action ~= 'heal' and action ~= 'freeze' and action ~= 'unfreeze' then
+            return I.reply(src, body, false, 'self')
+        end
+        local scope = { remainingUses = 8, resource = 'Wails' }
+
+        if action == 'spectate' then
+            local pos = I.position(target)
+            if not pos then return I.reply(src, body, false, 'stale_target') end
+            I.spectating[src] = { target = target, epoch = P.connectionEpochs[target] }
+            I.grantSpectator(src)
+            I.send(src, {
+                t = 'spectate',
+                on = true,
+                target = target,
+                name = I.text(GetPlayerName(target), 64),
+                x = pos.x,
+                y = pos.y,
+                z = pos.z,
+            })
+            return I.reply(src, body, true)
+        elseif action == 'goto' then
+            local pos = I.position(target)
+            if not pos then return I.reply(src, body, false, 'stale_target') end
+            P.grantPlayerAction(src, 'movement', I.GRANT_MS, scope)
+            local ped = GetPlayerPed(src)
+            pcall(SetEntityCoords, ped, pos.x + 1.0, pos.y + 1.0, pos.z, false, false, false, false)
+        elseif action == 'bring' then
+            local pos = I.position(src)
+            if not pos then return I.reply(src, body, false, 'unavailable') end
+            P.grantPlayerAction(target, 'movement', I.GRANT_MS, scope)
+            local ped = GetPlayerPed(target)
+            local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+            if vehicleOk and vehicle ~= 0 then pcall(ClearPedTasksImmediately, ped) end
+            pcall(SetEntityCoords, ped, pos.x + 1.0, pos.y, pos.z, false, false, false, false)
+        elseif action == 'freeze' or action == 'unfreeze' then
+            local freeze = action == 'freeze'
+            P.grantPlayerAction(target, 'movement', I.GRANT_MS, scope)
+            pcall(FreezeEntityPosition, GetPlayerPed(target), freeze)
+            I.frozen[target] = freeze and P.connectionEpochs[target] or nil
+        elseif action == 'heal' then
+            local ped = GetPlayerPed(target)
+            local healthOk, health = pcall(GetEntityHealth, ped)
+            P.grantPlayerAction(target, 'movement', I.GRANT_MS, scope)
+            P.grantPlayerAction(target, 'protection', I.GRANT_MS, scope)
+            if healthOk and type(health) == 'number' and health <= 100 then
+                if not P.fireFrameworkRevive(target) then return I.reply(src, body, false, 'revive_unavailable') end
+                P.reviveWitnesses[target] = { at = GetGameTimer(), connectionEpoch = P.connectionEpochs[target] }
+            elseif not sendSecureControl(target, 'victim_restore', { health = 200 }) then
+                return I.reply(src, body, false, 'unavailable')
+            end
+        elseif action == 'kick' then
+            local reason = I.text(body.reason, 200)
+            P.notifyGameplayBypassHolders('kick', GetPlayerName(target) or ('#' .. target), 'Admin Kick')
+            logDev(('ingame: %s kicked %s'):format(admin.name, tostring(target)))
+            DropPlayer(target, '[WailsAC]\nYou were kicked by a server administrator.'
+                .. (reason and ('\nReason: ' .. reason) or ''))
+        elseif action == 'ban' then
+            if not admin.bans then return I.reply(src, body, false, 'no_permission') end
+            local reason = I.text(body.reason, 220)
+            if not reason then return I.reply(src, body, false, 'reason_required') end
+            local text = ('In-game ban by %s: %s'):format(admin.name, reason)
+            CreateThread(function()
+                reportAndBanPlayer(target, 'Manuell', text, true)
+                I.queryCache = {}
+            end)
+        else
+            return I.reply(src, body, false, 'unknown_action')
+        end
+        I.reply(src, body, true)
+    end
+
+    function I.deliverQuery(src, body, result)
+        local admin = I.adminFor(src)
+        if not admin then return end
+        local data = type(result) == 'table' and result.ok == true and result.data or nil
+        local out = { t = 'result', id = type(body.id) == 'number' and body.id or nil, kind = body.kind }
+        if type(data) ~= 'table' then
+            out.ok = false
+            out.error = type(result) == 'table' and type(result.error) == 'string' and result.error:sub(1, 64) or 'unavailable'
+            I.send(src, out)
+            return
+        end
+        if body.kind == 'bans' and not admin.reasons and type(data.bans) == 'table' then
+            local bans = {}
+            for index, ban in ipairs(data.bans) do
+                local copy = {}
+                for key, value in pairs(ban) do copy[key] = value end
+                copy.reason = nil
+                bans[index] = copy
+            end
+            data = { bans = bans, active = data.active }
+        elseif body.kind == 'logs' and not admin.reasons and type(data.logs) == 'table' then
+            local logs = {}
+            for index, log in ipairs(data.logs) do
+                local copy = {}
+                for key, value in pairs(log) do copy[key] = value end
+                if I.REDACTED_SEVERITIES[copy.severity] then copy.message = I.REDACTED end
+                logs[index] = copy
+            end
+            data = { logs = logs }
+        elseif body.kind == 'globe' and type(data.players) == 'table' and #data.players > 300 then
+            local players = {}
+            for index = 1, 300 do players[index] = data.players[index] end
+            data = { players = players, joins24h = data.joins24h }
+        end
+        out.ok = true
+        out.data = data
+        I.send(src, out)
+    end
+
+    function I.handleQuery(src, body)
+        local kind = body.kind
+        if not I.QUERY_KINDS[kind] then return end
+        local payload = { kind = kind }
+        local cacheKey = kind
+        if kind == 'lookup' then
+            local query = I.text(body.query, 64)
+            if not query or #query < 2 then
+                return I.deliverQuery(src, body, { ok = false, error = 'query_too_short' })
+            end
+            payload.query = query
+            cacheKey = nil
+        elseif kind == 'history' or kind == 'bans' then
+            local query = I.text(body.query, 64)
+            if query then payload.query = query end
+            cacheKey = kind .. ':' .. (query or '')
+        elseif kind == 'logs' then
+            local severity = I.LOG_SEVERITIES[body.severity] and body.severity or 'all'
+            payload.severity = severity
+            cacheKey = 'logs:' .. severity
+        end
+        CreateThread(function()
+            local cached = cacheKey and I.queryCache[cacheKey]
+            local result
+            if cached and P.timerElapsed(GetGameTimer(), cached.at) < (I.CACHE_MS[kind] or 0) then
+                result = { ok = true, data = cached.data }
+            else
+                result = I.query(payload)
+                if cacheKey and type(result) == 'table' and result.ok == true then
+                    I.queryCache[cacheKey] = { at = GetGameTimer(), data = result.data }
+                end
+            end
+            I.deliverQuery(src, body, result)
+        end)
+    end
+
+    function I.sendShots(src, body)
+        local shots = P.screenshots and P.screenshots.latest
+        if type(shots) ~= 'table' or type(body.ids) ~= 'table' then return end
+        local sent = 0
+        for _, entry in ipairs(body.ids) do
+            if sent >= I.MAX_SHOTS then break end
+            local id = type(entry) == 'table' and tonumber(entry.id) or nil
+            local shot = id and shots[id] or nil
+            local seen = type(entry) == 'table' and tonumber(entry.at) or nil
+            if shot and shot.epoch == P.connectionEpochs[id] and (seen == nil or shot.at ~= seen) then
+                I.send(src, { t = 'shot', id = id, e = shot.epoch, at = shot.at, jpeg = shot.jpeg })
+                sent = sent + 1
+            end
+        end
+    end
+
+    function I.streamStart(src, body)
+        local target = I.target(body)
+        local ref = type(body.ref) == 'number' and body.ref or nil
+        local function fail(reason)
+            I.send(src, { t = 'stream', ev = 'failed', ref = ref, target = body.target, error = reason })
+        end
+        if not target then return fail('stale_target') end
+        local mine = I.viewerStreams[src] or {}
+        local count = 0
+        for _ in pairs(mine) do count = count + 1 end
+        if count >= I.MAX_VIEWER_STREAMS then return fail('stream_limit') end
+        local idOk, streamId = pcall(function() return ingress():wailsCreateBanId() end)
+        if not idOk or not P.validWebrtcStreamId(streamId) then return fail('unavailable') end
+        local stream = P.registerWebrtcStream(target, streamId)
+        if not stream then return fail('stream_unavailable') end
+        stream.ingameViewer = src
+        stream.ingameViewerEpoch = P.connectionEpochs[src]
+        local iceServers = I.iceServers()
+        if not sendSecureControl(target, 'webrtc_start_stream', { streamId = streamId, iceServers = iceServers }) then
+            P.removeWebrtcStream(target, streamId)
+            return fail('unavailable')
+        end
+        mine[streamId] = target
+        I.viewerStreams[src] = mine
+        I.send(src, { t = 'stream', ev = 'issued', ref = ref, streamId = streamId, target = target, iceServers = iceServers })
+    end
+
+    function I.streamOffer(src, body)
+        local streamId = body.streamId
+        local mine = I.viewerStreams[src]
+        local target = P.validWebrtcStreamId(streamId) and mine and mine[streamId] or nil
+        if not target then return end
+        local stream = P.requireWebrtcStream(target, streamId)
+        if not stream or stream.ingameViewer ~= src or stream.phase == 'closing' then return end
+        local offer = body.offer
+        if type(offer) ~= 'table' or offer.type ~= 'offer' or type(offer.sdp) ~= 'string'
+            or #offer.sdp < 1 or #offer.sdp > 64 * 1024
+        then
+            return
+        end
+        if stream.phase == 'signaling' then stream.lastSeenAt = GetGameTimer() end
+        sendSecureControl(target, 'webrtc_offer', { streamId = streamId, offer = { type = 'offer', sdp = offer.sdp } })
+    end
+
+    -- The viewer's own ICE candidates, trickled after the offer like the Panel viewer does.
+    function I.streamIce(src, body)
+        local streamId = body.streamId
+        local mine = I.viewerStreams[src]
+        local target = P.validWebrtcStreamId(streamId) and mine and mine[streamId] or nil
+        if not target or type(body.candidates) ~= 'table' then return end
+        local stream = P.requireWebrtcStream(target, streamId)
+        if not stream or stream.ingameViewer ~= src or stream.phase == 'closing' then return end
+        for index = 1, math.min(#body.candidates, 8) do
+            local entry = body.candidates[index]
+            if type(entry) == 'table' and type(entry.candidate) == 'string'
+                and #entry.candidate >= 1 and #entry.candidate <= 1024
+                and not entry.candidate:find('[%c]')
+            then
+                local candidate = { candidate = entry.candidate }
+                if type(entry.sdpMid) == 'string' and #entry.sdpMid <= 32 then candidate.sdpMid = entry.sdpMid end
+                if type(entry.sdpMLineIndex) == 'number' and entry.sdpMLineIndex >= 0 and entry.sdpMLineIndex <= 16
+                    and entry.sdpMLineIndex == math.floor(entry.sdpMLineIndex)
+                then
+                    candidate.sdpMLineIndex = entry.sdpMLineIndex
+                end
+                if type(entry.usernameFragment) == 'string' and #entry.usernameFragment <= 64 then
+                    candidate.usernameFragment = entry.usernameFragment
+                end
+                sendSecureControl(target, 'webrtc_ice_candidate', { streamId = streamId, candidate = candidate })
+            end
+        end
+        if stream.phase == 'signaling' then stream.lastSeenAt = GetGameTimer() end
+    end
+
+    function I.streamStop(src, streamId)
+        local mine = I.viewerStreams[src]
+        local target = mine and mine[streamId]
+        if not target then return end
+        mine[streamId] = nil
+        local state = P.webrtcClientSessions[target]
+        local stream = state and state.streams[streamId] or nil
+        if stream and stream.ingameViewer == src and stream.phase ~= 'closing' then
+            sendSecureControl(target, 'webrtc_stop_stream', { streamId = streamId })
+            stream.phase = 'closing'
+            stream.lastSeenAt = GetGameTimer()
+        end
+    end
+
+    function I.stopViewerStreams(src)
+        local mine = I.viewerStreams[src]
+        if not mine then return end
+        for streamId in pairs(mine) do I.streamStop(src, streamId) end
+        I.viewerStreams[src] = nil
+    end
+
+    -- Called by the WebRTC client-event handler for a stream this panel issued: the answer and the
+    -- player's candidates go to the admin's game client instead of the Panel.
+    P.ingameForwardStreamEvent = function(target, streamId, stream, eventType, data)
+        local viewer = stream.ingameViewer
+        if GetPlayerName(viewer) == nil or stream.ingameViewerEpoch ~= P.connectionEpochs[viewer] then
+            if stream.phase ~= 'closing' and eventType ~= 'stream_stopped' and eventType ~= 'stream_error' then
+                sendSecureControl(target, 'webrtc_stop_stream', { streamId = streamId })
+                stream.phase = 'closing'
+                stream.lastSeenAt = GetGameTimer()
+            end
+            return
+        end
+        local out = { t = 'stream', ev = eventType, streamId = streamId, target = target }
+        if eventType == 'answer' then
+            out.answer = data.answer
+        elseif eventType == 'ice_candidate' then
+            out.candidate = data.candidate
+        elseif eventType == 'stream_stopped' or eventType == 'stream_error' then
+            out.reason = type(data.reason) == 'string' and data.reason or data.error
+            local mine = I.viewerStreams[viewer]
+            if mine then mine[streamId] = nil end
+        elseif eventType ~= 'stream_started' then
+            return
+        end
+        I.send(viewer, out)
+    end
+
+    secureMessageHandlers.ingame_admin = function(src, body)
+        if not allowRequest(src, 'ingameadmin') or type(body) ~= 'table' or type(body.op) ~= 'string' then return end
+        if type(P.admittedAt[src]) ~= 'number' then return end
+        local op = body.op
+        if op == 'open' then return I.openFor(src) end
+        if op == 'spectate_stop' then return I.stopSpectate(src) end
+        local admin = I.adminFor(src)
+        local entry = I.open[src]
+        if not admin then
+            if entry then I.closeFor(src, 'revoked') end
+            return
+        end
+        if op == 'close' then return I.closeFor(src) end
+        if not entry or entry.epoch ~= P.connectionEpochs[src] then
+            I.send(src, { t = 'closed', reason = 'expired' })
+            return
+        end
+        entry.at = GetGameTimer()
+        if op == 'keepalive' then return end
+        if op == 'roster' then return I.pushRoster(src) end
+        if op == 'query' then return I.handleQuery(src, body) end
+        if op == 'action' then return I.act(src, admin, body) end
+        if op == 'shots' then return I.sendShots(src, body) end
+        if op == 'stream_start' then return I.streamStart(src, body) end
+        if op == 'stream_offer' then return I.streamOffer(src, body) end
+        if op == 'stream_ice' then return I.streamIce(src, body) end
+        if op == 'stream_stop' then
+            if P.validWebrtcStreamId(body.streamId) then I.streamStop(src, body.streamId) end
+            return
+        end
+    end
+
+    AddEventHandler(Wails.internalEvent('wails:push:ingame:refresh'), function(capability)
+        if not guardInternalEvent(capability, 'wails:push:ingame:refresh') then return end
+        I.refreshAdmins()
+    end)
+
+    AddEventHandler('playerDropped', function()
+        local src = source
+        I.open[src] = nil
+        I.stopViewerStreams(src)
+        I.spectating[src] = nil
+        I.frozen[src] = nil
+        for admin, spectate in pairs(I.spectating) do
+            if spectate.target == src then I.stopSpectate(admin, 'target_left') end
+        end
+    end)
+
+    CreateThread(function()
+        while true do
+            Wait(I.LOOP_MS)
+            local now = GetGameTimer()
+            local roster = nil
+            local anyOpen = false
+            for src, entry in pairs(I.open) do
+                if GetPlayerName(src) == nil
+                    or entry.epoch ~= P.connectionEpochs[src]
+                    or P.timerElapsed(now, entry.at) > I.OPEN_TTL_MS
+                then
+                    I.open[src] = nil
+                    I.stopViewerStreams(src)
+                else
+                    anyOpen = true
+                    roster = roster or I.roster()
+                    I.pushRoster(src, roster)
+                end
+            end
+            if anyOpen and P.screenshots and P.screenshots.setIngameLease then
+                P.screenshots.setIngameLease(now)
+            end
+            for src, spectate in pairs(I.spectating) do
+                if GetPlayerName(src) == nil then
+                    I.spectating[src] = nil
+                elseif GetPlayerName(spectate.target) == nil
+                    or spectate.epoch ~= P.connectionEpochs[spectate.target]
+                then
+                    I.stopSpectate(src, 'target_left')
+                else
+                    I.grantSpectator(src)
+                    local ok, state = pcall(readPlayerState, spectate.target)
+                    if ok and type(state) == 'table' and type(state.position) == 'table' then
+                        I.send(src, {
+                            t = 'spectate_pos',
+                            target = spectate.target,
+                            x = state.position.x,
+                            y = state.position.y,
+                            z = state.position.z,
+                            n = I.text(state.name, 64),
+                            h = state.health,
+                            a = state.armor,
+                            p = state.ping,
+                            s = state.status,
+                        })
+                    end
+                end
+            end
+            for src, epoch in pairs(I.frozen) do
+                if epoch ~= P.connectionEpochs[src] then I.frozen[src] = nil end
+            end
+            if I.supported() and not I.refreshing
+                and (I.adminsAt == nil or P.timerElapsed(now, I.adminsAt) >= I.REFRESH_MS)
+            then
+                I.refreshAdmins()
+            end
+        end
+    end)
 end)()
 
 ;(function()

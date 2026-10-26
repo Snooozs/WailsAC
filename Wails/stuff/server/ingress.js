@@ -83,6 +83,9 @@ let lastCloseWasPanelUpdate = false;
 // `socket`/`sessionInfo` at every one of their reset sites so the three can never point at
 // different connections.
 let controlPlaneState = null;
+// The socket on which the Panel sent `ingame:refresh`. Only that proves its ingress-api answers
+// `ingameQuery`; an older one closes the socket on the unknown message type.
+let ingameSupportedSocket = null;
 let activeConnectAttempt = null;
 const MAX_BUFFERED_PRECOMMIT_PUSHES = 64;
 const MAX_BUFFERED_PRECOMMIT_PUSH_BYTES = 2 * 1024 * 1024;
@@ -160,6 +163,7 @@ const ALLOWED_DOWNSTREAM_PUSH_TYPES = new Set([
     'player:watchNatives',
     'screenshot:lease',
     'console:execute',
+    'ingame:refresh',
     'license_watermark',
 ]);
 
@@ -3376,6 +3380,7 @@ function connect(version, mode) {
                         log('ignored unknown downstream push type:', message.type);
                         return;
                     }
+                    if (message.type === 'ingame:refresh') ingameSupportedSocket = ws;
                     log('push message received:', message.type);
                     const serialized = JSON.stringify(message);
                     const serializedBytes = Buffer.byteLength(serialized, 'utf8');
@@ -3404,6 +3409,7 @@ function connect(version, mode) {
                 // A deliberately closed stale socket must never clear a newer connection that
                 // completed while its close event was still queued.
                 if (activeConnectAttempt === attempt) activeConnectAttempt = null;
+                if (ingameSupportedSocket === ws) ingameSupportedSocket = null;
                 if (socket === ws) {
                     lastCloseWasPanelUpdate = !!event && event.code === 1012;
                     socket = null;
@@ -3665,6 +3671,22 @@ registerPrivateExport('wailsGetPolicy', (requestId) =>
 registerPrivateExport('wailsCheckSteamBan', (steamId64, requestId) =>
     deliver(requestId, withTimeout(send('checkSteamBan', { steamId64 }), 4000, 'checkSteamBan'))
 );
+// In-game admin panel reads. Refused locally until the Panel proved support on this socket, so a
+// rollback to an older ingress-api can never be handed a message type it answers by closing.
+registerPrivateExport('wailsIngameQuery', (queryJson, requestId) => {
+    let query = null;
+    try { query = JSON.parse(String(queryJson)); } catch (_) {}
+    if (!isPlainObject(query) || typeof query.kind !== 'string') {
+        deliverResult(requestId, { ok: false, error: 'invalid_query' });
+        return;
+    }
+    if (!socket || ingameSupportedSocket !== socket) {
+        deliverResult(requestId, { ok: false, error: 'ingame_unsupported' });
+        return;
+    }
+    deliver(requestId, withTimeout(send('ingameQuery', query), 8000, 'ingameQuery'));
+});
+registerPrivateExport('wailsIngameSupported', () => socket !== null && ingameSupportedSocket === socket);
 // Allowed countries: the GeoIP database lives in ingress-api, not in this distributed resource, so
 // the connecting address round-trips through the same authenticated session. Only reached while
 // the license has a non-empty country list; server.lua lets the player in on any doubt.
@@ -3858,6 +3880,10 @@ const WailsTransportV2 = (() => {
         // One JPEG (at most 40 KiB, 54616 base64 characters) per request. Exceeding the burst is only
         // dropped, never a session replacement: a picture is not worth ending a join.
         screenshot: Object.freeze({ maxBytes: 64 * 1024, burst: 3 }),
+        // In-game admin panel: one message per click, query, keepalive or stream signal (an offer, then
+        // its ICE candidates in batches of up to eight). Over budget is a drop and a log line in
+        // server.lua, never a session replacement for a staff member.
+        ingame_admin: Object.freeze({ maxBytes: 96 * 1024, burst: 40 }),
     });
     const MAX_UINT64 = (1n << 64n) - 1n;
     // Keep carrier names within conservative lengths while retaining distinct lanes for selective
@@ -4249,6 +4275,9 @@ const WailsTransportV2 = (() => {
         }
         if (!kindBudget.ok && kindBudget.error === 'message_kind_rate_exceeded' && message.t === 'screenshot') {
             return { ok: false, authenticated: false, error: 'screenshot_rate_exceeded' };
+        }
+        if (!kindBudget.ok && kindBudget.error === 'message_kind_rate_exceeded' && message.t === 'ingame_admin') {
+            return { ok: false, authenticated: false, error: 'ingame_admin_rate_exceeded' };
         }
         if (!kindBudget.ok) {
             // A valid peer can exceed a rate bucket because of queue retries or a rolling-deploy

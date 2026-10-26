@@ -648,6 +648,8 @@ local PROTECTED_DYNAMIC_FUNCTION_NAMES = {
     'SetVehicleCheatPowerIncrease', 'SetVehicleEngineTorqueMultiplier', 'SetVehicleEnginePowerMultiplier',
     'ModifyVehicleTopSpeed', 'SetVehicleGravityAmount', 'SetVehicleMaxSpeed',
     'GetActivePlayers', 'NetworkGetPlayerCoords',
+    'GetPlayerFromServerId', 'NetworkSetInSpectatorMode', 'SetEntityVisible', 'DoScreenFadeOut', 'DoScreenFadeIn',
+    'RequestCollisionAtCoord', 'IsControlJustPressed', 'IsDisabledControlJustPressed', 'DisableControlAction',
 }
 local protectedDynamicFunctions = {}
 do
@@ -9906,6 +9908,324 @@ do
                 end
             end
             Trusted.Citizen.Wait(1000)
+        end
+    end)
+end
+
+-- In-game admin panel (F10). The server decides who may open it and checks every request; this block
+-- only moves messages between the encrypted control channel and the NUI page, holds the NUI focus and
+-- runs spectate, whose natives must stay in this registered thread.
+do
+    local G = {
+        open = false,
+        focus = false,
+        toggle = false,
+        waitingSince = nil,
+        pendingState = nil,
+        token = nil,
+        keepaliveAt = 0,
+        spec = nil,
+        specStart = nil,
+        specStop = false,
+        back = nil,
+        specMoveAt = 0,
+        SPEC_FAR = 100.0,
+        OPS = {
+            keepalive = true, roster = true, query = true, action = true, shots = true,
+            stream_start = true, stream_offer = true, stream_ice = true, stream_stop = true,
+        },
+    }
+
+    function G.read(name, fallback, ...)
+        local fn = protectedDynamicFunctions[name]
+        if Trusted.type(fn) ~= 'function' then return fallback end
+        local ok, value = Trusted.pcall(fn, ...)
+        if not ok then return fallback end
+        return value
+    end
+
+    function G.toNui(data)
+        return internalSendNUIMessage({ type = 'wails_ingame', token = G.token, data = data })
+    end
+
+    function G.newToken()
+        local parts = {}
+        for index = 1, 4 do parts[index] = Trusted.string.format('%08x', Trusted.math.random(0, 0x7fffffff)) end
+        return Trusted.table.concat(parts)
+    end
+
+    function G.send(payload, priority)
+        return secureSend('ingame_admin', payload, priority or 'critical')
+    end
+
+    function G.closeLocal()
+        G.open = false
+        G.pendingState = nil
+        G.toNui({ t = 'hide' })
+    end
+
+    function G.text(value, maxBytes)
+        if Trusted.type(value) ~= 'string' or #value > maxBytes then return nil end
+        return value
+    end
+
+    function G.number(value)
+        if Trusted.type(value) ~= 'number' or value ~= value or value >= Trusted.math.huge or value <= -Trusted.math.huge then
+            return nil
+        end
+        return value
+    end
+
+    -- Only the fields the server reads, each with its type and size. Anything else is dropped here.
+    function G.request(data)
+        local body = { op = data.op }
+        body.id = G.number(data.id)
+        body.kind = G.text(data.kind, 16)
+        body.query = G.text(data.query, 64)
+        body.severity = G.text(data.severity, 16)
+        body.action = G.text(data.action, 16)
+        body.target = G.number(data.target)
+        body.license = G.text(data.license, 128)
+        body.epoch = G.number(data.epoch)
+        body.reason = G.text(data.reason, 300)
+        body.banId = G.text(data.banId, 128)
+        body.ref = G.number(data.ref)
+        body.streamId = G.text(data.streamId, 36)
+        if Trusted.type(data.ids) == 'table' then
+            local ids = {}
+            for index = 1, Trusted.math.min(#data.ids, 12) do
+                local entry = data.ids[index]
+                if Trusted.type(entry) == 'table' and G.number(entry.id) then
+                    ids[#ids + 1] = { id = entry.id, at = G.number(entry.at) }
+                end
+            end
+            body.ids = ids
+        end
+        if Trusted.type(data.offer) == 'table' and data.offer.type == 'offer' and G.text(data.offer.sdp, 64 * 1024) then
+            body.offer = { type = 'offer', sdp = data.offer.sdp }
+        end
+        if Trusted.type(data.candidates) == 'table' then
+            local candidates = {}
+            for index = 1, Trusted.math.min(#data.candidates, 8) do
+                local entry = data.candidates[index]
+                if Trusted.type(entry) == 'table' and G.text(entry.candidate, 1024) then
+                    candidates[#candidates + 1] = {
+                        candidate = entry.candidate,
+                        sdpMid = G.text(entry.sdpMid, 32),
+                        sdpMLineIndex = G.number(entry.sdpMLineIndex),
+                        usernameFragment = G.text(entry.usernameFragment, 64),
+                    }
+                end
+            end
+            body.candidates = candidates
+        end
+        return body
+    end
+
+    secureControlHandlers.ingame_admin = function(data)
+        if Trusted.type(data) ~= 'table' or Trusted.type(data.t) ~= 'string' then return false, 'invalid_ingame' end
+        local kind = data.t
+        if kind == 'state' then
+            G.waitingSince = nil
+            if data.ok == true then
+                G.pendingState = data
+            else
+                internalSendNUIMessage({ type = 'wails_ingame', data = { t = 'denied', reason = data.reason } })
+            end
+            return true
+        end
+        if kind == 'closed' then
+            G.closeLocal()
+            return true
+        end
+        if kind == 'spectate' then
+            if data.on == true then
+                if G.number(data.target) and G.number(data.x) and G.number(data.y) and G.number(data.z) then
+                    G.specStart = { target = data.target, x = data.x, y = data.y, z = data.z, name = data.name }
+                end
+            else
+                G.specStop = true
+            end
+            return true
+        end
+        if kind == 'spectate_pos' then
+            if G.spec and G.spec.target == data.target and G.number(data.x) and G.number(data.y) and G.number(data.z) then
+                G.spec.x, G.spec.y, G.spec.z = data.x, data.y, data.z
+            end
+            return G.toNui(data)
+        end
+        if not G.open and kind ~= 'action' and kind ~= 'stream' then return true end
+        return G.toNui(data)
+    end
+
+    internalRegisterNUICallback('ingame_request', function(data, cb)
+        if Trusted.type(data) ~= 'table' or G.token == nil or data.token ~= G.token or Trusted.type(data.op) ~= 'string' then
+            cb({ success = false })
+            return
+        end
+        local op = data.op
+        if op == 'close' then
+            G.closeLocal()
+            G.send({ op = 'close' })
+            cb({ success = true })
+            return
+        end
+        if op == 'spectate_stop' then
+            G.specStop = true
+            G.send({ op = 'spectate_stop' })
+            cb({ success = true })
+            return
+        end
+        if not G.OPS[op] then
+            cb({ success = false })
+            return
+        end
+        local sent = G.send(G.request(data), op == 'stream_offer' and 'bulk' or 'critical')
+        cb({ success = sent == true })
+    end)
+
+    function G.beginSpectate(spec)
+        local ped = G.read('PlayerPedId', 0)
+        if ped == 0 then return end
+        if not G.back then
+            local pos = G.read('GetEntityCoords', nil, ped)
+            if pos then G.back = { x = pos.x, y = pos.y, z = pos.z } end
+            G.read('DoScreenFadeOut', nil, 250)
+            Trusted.Citizen.Wait(300)
+            -- literal calls on their own lines, the native exec guard reads these lines
+            privatePinnedNative('FreezeEntityPosition')(ped, true)
+            privatePinnedNative('SetEntityVisible')(ped, false, false)
+            privatePinnedNative('SetEntityCollision')(ped, false, false)
+        end
+        G.read('RequestCollisionAtCoord', nil, spec.x, spec.y, spec.z)
+        privatePinnedNative('SetEntityCoords')(ped, spec.x, spec.y, spec.z - 20.0, false, false, false, false)
+        local targetPed = 0
+        for _ = 1, 50 do
+            local player = G.read('GetPlayerFromServerId', -1, spec.target)
+            if player ~= -1 then
+                targetPed = G.read('GetPlayerPed', 0, player)
+                if targetPed ~= 0 and G.read('DoesEntityExist', false, targetPed) == true then break end
+            end
+            targetPed = 0
+            Trusted.Citizen.Wait(100)
+        end
+        if targetPed == 0 then
+            G.endSpectate()
+            G.send({ op = 'spectate_stop' })
+            G.toNui({ t = 'spectate', on = false, reason = 'not_streamed' })
+            return
+        end
+        privatePinnedNative('NetworkSetInSpectatorMode')(true, targetPed)
+        G.read('DoScreenFadeIn', nil, 250)
+        G.spec = { target = spec.target, ped = targetPed, x = spec.x, y = spec.y, z = spec.z }
+        G.specMoveAt = readClientTimer()
+        internalSendNUIMessage({ type = 'wails_ingame', token = G.token, data = {
+            t = 'spectate', on = true, target = spec.target, name = spec.name,
+        } })
+    end
+
+    function G.endSpectate()
+        if not G.spec and not G.back then return end
+        local ped = G.read('PlayerPedId', 0)
+        G.spec = nil
+        if ped ~= 0 then
+            privatePinnedNative('NetworkSetInSpectatorMode')(false, ped)
+            if G.back then
+                privatePinnedNative('SetEntityCoords')(ped, G.back.x, G.back.y, G.back.z, false, false, false, false)
+            end
+            privatePinnedNative('SetEntityCollision')(ped, true, true)
+            privatePinnedNative('SetEntityVisible')(ped, true, false)
+            privatePinnedNative('FreezeEntityPosition')(ped, false)
+        end
+        G.back = nil
+        G.read('DoScreenFadeIn', nil, 250)
+        internalSendNUIMessage({ type = 'wails_ingame', token = G.token, data = { t = 'spectate', on = false } })
+    end
+
+    function G.tickSpectate(now)
+        G.read('DisableControlAction', nil, 0, 200, true)
+        if G.read('IsDisabledControlJustPressed', false, 0, 200) == true
+            or G.read('IsControlJustPressed', false, 0, 177) == true
+        then
+            G.specStop = true
+            G.send({ op = 'spectate_stop' })
+            return
+        end
+        if G.read('IsControlJustPressed', false, 0, 44) == true then
+            G.toNui({ t = 'spectate_switch', dir = -1 })
+        elseif G.read('IsControlJustPressed', false, 0, 38) == true then
+            G.toNui({ t = 'spectate_switch', dir = 1 })
+        end
+        if (now - G.specMoveAt) % 4294967296 < 2000 then return end
+        G.specMoveAt = now
+        local spec = G.spec
+        local ped = G.read('PlayerPedId', 0)
+        local pos = ped ~= 0 and G.read('GetEntityCoords', nil, ped) or nil
+        local far = not pos or ((pos.x - spec.x) ^ 2 + (pos.y - spec.y) ^ 2) > G.SPEC_FAR * G.SPEC_FAR
+        if far and ped ~= 0 then
+            privatePinnedNative('SetEntityCoords')(ped, spec.x, spec.y, spec.z - 20.0, false, false, false, false)
+        end
+        if G.read('DoesEntityExist', false, spec.ped) ~= true or far then
+            local player = G.read('GetPlayerFromServerId', -1, spec.target)
+            local targetPed = player ~= -1 and G.read('GetPlayerPed', 0, player) or 0
+            if targetPed ~= 0 and targetPed ~= spec.ped then
+                spec.ped = targetPed
+                privatePinnedNative('NetworkSetInSpectatorMode')(true, targetPed)
+            end
+        end
+    end
+
+    threadRuntime.create(function()
+        -- literal call on its own line, the native exec guard reads this line
+        privatePinnedNative('RegisterCommand')('wailspanel', function() G.toggle = true end, false)
+        G.read('RegisterKeyMapping', nil, 'wailspanel', 'Wails admin panel', 'keyboard', 'F10')
+        while true do
+            local now = readClientTimer()
+            if G.waitingSince and (now - G.waitingSince) % 4294967296 > 8000 then G.waitingSince = nil end
+            if G.toggle then
+                G.toggle = false
+                if G.open then
+                    G.closeLocal()
+                    G.send({ op = 'close' })
+                elseif not G.waitingSince then
+                    G.waitingSince = now
+                    G.send({ op = 'open' })
+                end
+            end
+            -- The internal-cheat probe briefly holds the NUI focus itself; never take it from a running probe.
+            if G.pendingState and not trustedSessionState.nuiFocusOwned then
+                local state = G.pendingState
+                G.pendingState = nil
+                G.token = G.newToken()
+                G.open = true
+                G.keepaliveAt = now
+                G.toNui(state)
+            end
+            local wantFocus = G.open and not trustedSessionState.nuiFocusOwned
+            if wantFocus ~= G.focus then
+                G.read('SetNuiFocus', nil, wantFocus, wantFocus)
+                G.read('SetNuiFocusKeepInput', nil, false)
+                G.focus = wantFocus
+            end
+            if G.open and (now - G.keepaliveAt) % 4294967296 >= 10000 then
+                G.keepaliveAt = now
+                G.send({ op = 'keepalive' })
+            end
+            if G.specStop then
+                G.specStop = false
+                G.endSpectate()
+            end
+            if G.specStart then
+                local spec = G.specStart
+                G.specStart = nil
+                G.beginSpectate(spec)
+            end
+            if G.spec then
+                G.tickSpectate(now)
+                Trusted.Citizen.Wait(0)
+            else
+                Trusted.Citizen.Wait(G.open and 50 or 150)
+            end
         end
     end)
 end
