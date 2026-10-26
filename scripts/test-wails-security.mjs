@@ -18224,8 +18224,8 @@ for (const item of legacyDetectionItems) {
   }
   assert.ok(configurationPage.includes(`"${item}"`), `missing editable Panel control for detection: ${item}`);
 }
-for (const category of ["Main", "Weapons", "Entities", "Explosions", "Premium", "Beta", "Settings"]) {
-  assert.ok(configurationPage.includes(`value: "${category}"`), `missing predecessor-style configuration tab: ${category}`);
+for (const category of ["Player", "Weapons", "Vehicles", "Peds", "Objects", "Explosions", "Attacks", "Executors", "Settings"]) {
+  assert.ok(configurationPage.includes(`value: "${category}"`), `missing configuration tab: ${category}`);
 }
 const legacyPolicyDefaultBlock = blockBetween(
   legacyPolicyTypes,
@@ -18249,16 +18249,29 @@ const configurationSectionsBlock = blockBetween(
   "const CONFIGURATION_SECTIONS",
   "const CONFIGURATION_CATEGORY_ICONS",
 );
+function configurationSectionDetections(category, title) {
+  const section = configurationSectionsBlock.match(
+    new RegExp(`category: "${category}",\\s*title: "${title}",[\\s\\S]*?detections: \\[([\\s\\S]*?)\\]`),
+  );
+  assert.ok(section, `missing configuration section: ${category} > ${title}`);
+  return section[1];
+}
+// Since d59532a6 the switches are grouped by topic, not by how they work.
 assert.match(
-  configurationSectionsBlock,
-  /"AntiInputBox",\s*\n\s*"AntiSoloSession"/,
-  "Anti-Solo Session must appear directly below Anti-Input Box in Main configuration",
+  configurationSectionDetections("Player", "Appearance & Session"),
+  /"AntiSoloSession"/,
+  "Anti-Solo Session belongs to Player > Appearance & Session",
+);
+assert.match(
+  configurationSectionDetections("Executors", "Executors Detections"),
+  /"AntiInputBox"/,
+  "Anti-Input Box belongs to Executors > Executors Detections",
 );
 assert.match(configurationPage, /AntiSoloSession:\s*"Anti-Solo Session"/);
 assert.match(
-  configurationSectionsBlock,
-  /"AntiTeleportInVehicle",\s*\n\s*"AntiVehicleModifications",/,
-  "Anti-Vehicle Modifications must appear directly below Anti-Teleport in Vehicle",
+  configurationSectionDetections("Vehicles", "Vehicle Cheats"),
+  /"AntiVehicleModifications", "AntiTeleportInVehicle",/,
+  "Anti-Vehicle Modifications must lead Vehicles > Vehicle Cheats, next to Anti-Teleport in Vehicle",
 );
 assert.match(configurationPage, /AntiVehicleModifications:\s*"Anti-Vehicle Modifications"/);
 for (const protectionKey of nonConfigurableProtectionKeys) {
