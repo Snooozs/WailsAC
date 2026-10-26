@@ -1,0 +1,16 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <!-- Same policy as Wails/web/ui.html, so a blocked inline style shows up here as a CSP error. -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; connect-src 'self' https: wss:; img-src 'self' data: blob: https://wailsac.eu https://cdn.discordapp.com; media-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'"
+    />
+    <title>Wails NUI harness</title>
+    <script src="nui-harness.js"></script>
+    <script src="../../../Wails/web/ui.js"></script>
+  </head>
+  <body></body>
+</html>

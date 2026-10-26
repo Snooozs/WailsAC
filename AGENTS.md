@@ -860,6 +860,75 @@ neuesten `LIVE_PLAYER_BAN_LIST_LIMIT` (10), `globalBanCount` zählt alle; **in d
   keinen Moderationsweg für fremde Notizen (nur per DB); die Oberfläche wurde nur mit vorbefülltem Query-Cache in
   einer Vorschau gesehen, nicht mit echten Daten; Übersetzung nur in Chromium.
 
+**In-game Admin-Panel (Stand 2026-10-26, von Claude; Owner-Auftrag, keine Detection; nicht committet, nicht
+ausgerollt, nie auf einem FXServer oder echten Client gelaufen).** F10 (Key-Mapping `wailspanel`) öffnet im Spiel
+ein Menü nach dem Panel-Design (Mockup `test/ui/wails-ingame-admin/`): Overview, Players (Karten, Liste, History),
+Multistream, Map, Globe, Bans, Lookup, Logs, dazu Spectate, Go to, Bring, Freeze, Heal/Revive, Kick, Ban, Unban.
+- **Rechte kommen aus dem Panel, nicht aus einer ACE.** Neuer Wert `Permission.INGAME_PANEL` (Migration
+  `20261026120000_ingame_panel_permission`, nur `ADD VALUE`), eigener Haken „In-game panel" auf der Admins-Seite.
+  `ALL` schließt ihn bewusst nicht ein (`hasPermission`). Der Owner hat ihn immer. Ban und Unban brauchen
+  zusätzlich `MANAGE_BANS` (oder `ALL`), Ban-Gründe und der Text von `detection`/`critical`-Logs dieselbe
+  Admin-Stufe wie im Dashboard (Owner oder `MANAGE_ADMINS`). Zugeordnet wird über den `discord:`-Identifier des
+  Spielers; wer FiveM nicht mit Discord verknüpft hat, bekommt das Menü nicht. Ein gebannter Panel-User fällt raus.
+  Das Menü zeigt Lizenz-Identifier, Bans und Logs auch ohne `PLAYERS_LOOKUP`/`VIEW_LOGS`: wer den Haken setzt,
+  gibt das frei.
+- **Ablauf.** `ingress-api` beantwortet die neue Nachricht `ingameQuery` (`ingame.ts`, Arten `admins`, `lookup`,
+  `history`, `logs`, `bans`, `globe`, `stats`, `turn`; Work-Budget 120/min). Die Resource holt die Admin-Liste
+  alle 120 s und sofort nach dem Push `ingame:refresh`, den `apps/server` bei jeder Mitglieder-Änderung schickt.
+  Ein entzogenes Recht schließt ein offenes Menü (`revoked`). Der Client schickt alles als verschlüsselte Art
+  `ingame_admin` (`client.lua` NUI-Callback `ingame_request` mit Token pro Öffnung → `secureSend`); `server.lua`
+  (`P.ingame`, eigene Closure) prüft bei **jeder** Nachricht Admission, Admin-Eintrag, offenes Menü derselben
+  Connection-Epoch (30 s TTL, Keepalive 10 s) und bindet jedes Ziel über `resolveBoundPlayerTarget` (Server-ID,
+  License, Epoch, Boot-ID). Die NUI-Seite entscheidet nichts. Ban läuft über `reportAndBanPlayer(…, 'Manuell',
+  'In-game ban by <Admin>: <Grund>')`, Unban über `wailsUnban`, Kick über `DropPlayer`.
+- **Profilbild und Name unten links (Owner-Bestätigung 2026-10-26 nach der Discord-Profilbild-Sperre, nur für
+  genau diese Änderung).** Wie in der Panel-Sidebar: Panel-Username und `User.image`, das das Panel beim Lesen der
+  Session selbst repariert. Nur Discord-CDN-URLs kommen durch (`ingameAvatar` in `@wails/types`, dieselbe Regel in
+  `server.lua` `I.avatar` und `ui.js` `AVATAR_URL`), geladen direkt von `cdn.discordapp.com` (in der `img-src` von
+  `ui.html`), nichts kopiert oder gecacht, ohne Bild bleiben die Initialen. Keine E-Mail wie im Panel: die
+  Admin-Liste läuft über den FXServer des Kunden. `UserAvatar`, `hydrateSessionUserAvatar` und der Discord-Login
+  sind unverändert.
+- **Grants, nie Selbstschutz.** Spectate, Go to, Bring, Freeze und Heal laufen über kurze Wails-Grants
+  (`movement`, `appearance`, `camera`, `protection`, ≤ 5 s, ≤ 8 Uses, beim Spectate alle 2 s erneuert). Nichts
+  davon nimmt Heartbeat, Tamper oder Transport aus; der Spectate-Client nutzt nur gepinnte Natives in einem
+  registrierten Thread, nie aus dem NUI-Callback.
+- **Was nicht auf die Leitung geht.** Keine IP (Roster ohne IP-Feld, `isIngameVisibleIdentifier` filtert `ip:`),
+  keine TURN-Credentials auf Anfrage der Seite (die Art `turn` fragt nur der Server selbst; `apps/server` legt
+  sie alle 20 min nach Redis `ingame:turn`), Ban-Gründe und Detection-Logtexte werden pro Admin in `server.lua`
+  entfernt. Das Panel liefert sie an die Resource des Owners; der Owner sieht sie dort ohnehin im Konsolen-Log.
+- **Streams und Bilder.** Multistream und der Spieler-Dialog nutzen den bestehenden WebRTC-Pfad, die NUI-Seite
+  des Admins ist der Viewer, auch für den eigenen Spieler (zum Testen allein auf einem Server; nur dann darf
+  der Viewer den direkten lokalen Weg nehmen, sonst nur Relay, damit der Spieler die Admin-IP nie sieht). Eine
+  Viewer schickt sein Angebot sofort und seine ICE-Kandidaten danach einzeln nach (`stream_ice`, wie der
+  Panel-Viewer; ein fester Sammel-Timeout verlor über TCP erreichte Relay-Adressen). Eine
+  Karte gilt erst als live, wenn Frames dekodiert werden (`getStats`), vorher zeigt sie den Verbindungsstand,
+  nach 20 s den Grund (Spiel hat nie geantwortet, keine ICE-Verbindung, verbunden ohne Video)
+  (`stream.ingameViewer`, höchstens 9 pro Admin, Antworten gehen über
+  `P.ingameForwardStreamEvent` an den Admin statt ans Panel). Spielerkarten bekommen die Screenshots des
+  bestehenden Schedulers über eine eigene In-game-Lease (30 s, `S.latest`, nur im Speicher), ohne Upload ans Panel.
+- **Versionen.** `ingress.js` beantwortet `ingameQuery` erst, nachdem das Panel auf diesem Socket `ingame:refresh`
+  geschickt hat; ein älteres Panel bekommt die unbekannte Art also nie (sonst Socket-Abbruch). Ältere Resources
+  ignorieren den Push (`ignored unknown downstream push type`, seit 2026-07-25). Neue Push-Art steht in
+  `ALLOWED_DOWNSTREAM_PUSH_TYPES`, `downstream-delivery.ts` und `hub.ts`; Rate-Klasse `ingameadmin` (40/10 s),
+  `KIND_LIMITS.ingame_admin` (96 KiB, Burst 40, Überlauf nur Log). Das globale Query-Budget der Resource (60/min)
+  muss unter dem Panel-Budget bleiben, der Test pinnt das.
+- **Daten in `ui.js`.** Waffen-, Fahrzeug- und Länderdaten stehen als generierter Block in `ui.js`
+  (`scripts/build-ingame-data.mjs`, `--check` läuft in `test:security`): die CSP der NUI-Seite erlaubt nur
+  Bilder von `wailsac.eu` (Karten-Kacheln, Flaggen), kein Fetch von Skripten oder JSON.
+- **Tests:** `scripts/test-ingame-admin.mjs` (Server-Block in echter Lua-VM, 15 Szenarien, 13 Mutationen,
+  Verträge über alle Dateien), `ingame.test.ts`, `members.test.ts`, Admins-Seite. Die NUI-Seite lief nur gegen
+  `test/ui/wails-ingame-admin/nui-harness.html` (gestubbte Antworten, echte WebRTC-Streams aus einem Canvas).
+- **Erster Livetest (2026-10-26, Owner allein auf dem Testserver):** Menü, Rechte, Bild/Name laufen; der
+  Multistream-Stream blieb schwarz. Messung dazu: UDP-Pakete an TURN 3478 kommen am Host an und werden ins
+  coturn-Containernetz weitergeleitet (DNAT-Zähler steigt), coturn antwortet (conntrack ohne `UNREPLIED`), die
+  Antwort erreicht das Netz des Owners aber nicht; seine Verbindung lief über eine VPN-/Rechenzentrums-Adresse.
+  Die frühere Annahme „UDP kommt am Server nicht an“ stimmt also nicht, verloren geht der Rückweg. Ob das am VPN
+  liegt oder bei jedem Spieler auftritt, ist offen; ohne funktionierenden Relay-Weg bleibt jeder fremde Stream
+  schwarz (Relay ist für den In-game-Viewer Pflicht). Der Selbst-Stream umgeht das und testet nur die Video-Kette.
+- **Offen (Livetest):** F10 und Fokus neben anderen NUI-Seiten (Telefon, Inventar) und dem `internalCheat`-Fokus,
+  Spectate (Kollision, Ziel weit weg, Q/E), Streams aus dem Spiel heraus, Revive über `ClientReviveEvent`,
+  Verhalten unter Luraph; Performance der NUI-Seite mit offenem Menü auf schwacher Hardware ist ungemessen.
+
 **Ban-/Kick-Notify für ACE-Admins:** Jeder durch `reportAndBanPlayer` tatsächlich vollzogene Ban,
 jeder Kick-only-Fallback dieses Pfads und der verbindungsgebundene Panel-Kick erzeugen eine lokale
 NUI-Karte für alle aktuell verbundenen Spieler, die im aktiven Policy-Snapshot von

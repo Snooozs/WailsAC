@@ -1864,7 +1864,7 @@ assert.match(licenseAccess, /export async function getLicenseForOwnerOrPlatformA
 assert.match(licenseAccess, /export async function getLicenseForExplicitPlatformAdminMembership\(/);
 assert.match(consoleRoute, /getLicenseForOwnerOrPlatformAdmin\(req\.params\.id, req\.user!\)/);
 assert.doesNotMatch(consoleRoute, /getLicenseForPermission\(req\.params\.id, req\.user!, "RUN_COMMANDS"\)/);
-assert.match(membersRoute, /const PERMISSION_VALUES = \["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION"\] as const/);
+assert.match(membersRoute, /const PERMISSION_VALUES = \["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION", "INGAME_PANEL"\] as const/);
 assert.doesNotMatch(membersRoute, /getLicenseForPermission\(/);
 assert.match(membersRoute, /getLicenseForOwnerOrPlatformAdmin\(/);
 assert.match(membersRoute, /getLicenseForExplicitPlatformAdminMembership\(/);
@@ -1874,8 +1874,10 @@ const adminPermissionOptions = blockBetween(adminsPage, "const PERMISSION_OPTION
 assert.doesNotMatch(sharedPermissionType, /BYPASS/);
 assert.doesNotMatch(databasePermissionEnum, /^\s*BYPASS\s*$/m);
 assert.doesNotMatch(adminPermissionOptions, /value:\s*["']BYPASS["']/);
-assert.match(todos, /`Wails\.MenuPerms`/);
-assert.match(todos, /bewusst noch keine\s+Laufzeitprüfung/);
+// The in-game admin menu takes its rights from the Panel (INGAME_PANEL), not from the ACE that was
+// once reserved for it: a runtime ACE check proved unreliable for the bypass, and ALL must not open it.
+assert.match(todos, /`INGAME_PANEL`/);
+assert.match(sharedTypes, /if \(permission === "INGAME_PANEL"\) return permissions\.includes\("INGAME_PANEL"\);/);
 assert.doesNotMatch(server, /Wails\.MenuPerms/);
 assert.doesNotMatch(client, /Wails\.MenuPerms/);
 
@@ -6201,8 +6203,8 @@ assert.match(
 // client re-sends a finding that keeps firing, and ingress.js names the case apart for this.
 assert.match(
   evidenceTransportRetryBlock,
-  /logOnlyTransportFaults = \{\s*detection_report_rate_exceeded = true,\s*screenshot_rate_exceeded = true,\s*\}/,
-  "only the over-budget detection report and the over-budget player screenshot may be log-only at the transport violation handler",
+  /logOnlyTransportFaults = \{\s*detection_report_rate_exceeded = true,\s*screenshot_rate_exceeded = true,\s*ingame_admin_rate_exceeded = true,\s*\}/,
+  "only the over-budget detection report, player screenshot and in-game admin request may be log-only at the transport violation handler",
 );
 assert.match(
   evidenceTransportRetryBlock,
@@ -8233,8 +8235,8 @@ assert.match(
 );
 assert.equal(
   [...server.matchAll(/refreshBanListSafely\(true\)/g)].length,
-  2,
-  "only the boot load and an operator unban may bypass the ban refresh interval floor",
+  3,
+  "only the boot load and an operator unban (console or in-game panel) may bypass the ban refresh interval floor",
 );
 assert.match(
   connectBlock,

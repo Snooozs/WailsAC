@@ -46,7 +46,7 @@ function between(text, startMarker, endMarker) {
 const serverBlock = between(
   serverLua,
   ";(function()\n    local P = WailsSessionSecurityPrivate\n    local S = {",
-  ";(function()\n    local rateWindows = {}",
+  ";(function()\n    local P = WailsSessionSecurityPrivate\n    local I = {",
 );
 const clientBlock = between(
   clientLua,
@@ -322,6 +322,18 @@ const serverScenarios = {
     end
     assert(#uploads == 6, 'at most six uploads run at once, got ' .. #uploads)
   `,
+  ingameLease: `
+    admit(1)
+    WailsSessionSecurityPrivate.screenshots.setIngameLease(now)
+    advance(300)
+    local request = lastRequest(1)
+    assert(request ~= nil, 'the in-game panel alone keeps the capture running')
+    reply(1, { nonce = request.nonce, ok = true, jpeg = '${JPEG}' })
+    assert(#uploads == 0, 'only a Panel lease uploads, got ' .. #uploads)
+    assert(WailsSessionSecurityPrivate.screenshots.latest[1] ~= nil, 'the picture is kept for the in-game cards')
+    advance(31000)
+    assert(next(WailsSessionSecurityPrivate.screenshots.latest) == nil, 'pictures are dropped when the in-game lease ends')
+  `,
   droppedPlayer: `
     admit(1)
     lease(45)
@@ -472,7 +484,10 @@ const serverMutations = [
   ["lease integer check", "or seconds ~= math.floor(seconds)", "", ["leaseValidation"]],
   ["interval between requests", "S.nextDue[src] = now + S.INTERVAL_MS\n                else", "S.nextDue[src] = now\n                else", ["staggered"]],
   ["rate limit", "if not allowRequest(src, 'screenshot') or type(body) ~= 'table' then return end", "if type(body) ~= 'table' then return end", ["rateLimited"]],
-  ["player drop cleanup", "        S.pending[src] = nil\n        S.nextDue[src] = nil\n    end)", "    end)", ["droppedPlayer"]],
+  ["player drop cleanup", "        S.pending[src] = nil\n        S.nextDue[src] = nil\n        S.latest[src] = nil\n    end)", "    end)", ["droppedPlayer"]],
+  ["in-game lease starts the capture", "if S.leaseUntil ~= nil or S.ingameUntil ~= nil then", "if S.leaseUntil ~= nil then", ["ingameLease"]],
+  ["in-game picture kept", "if S.ingameUntil ~= nil then S.latest[src] = { jpeg = jpeg, at = now, epoch = request.epoch } end", "", ["ingameLease"]],
+  ["in-game pictures dropped", "                    S.ingameUntil = nil\n                    S.latest = {}", "                    S.ingameUntil = nil", ["ingameLease"]],
   ["failure backoff", "(body.reason == 'error' and S.FAILURE_BACKOFF_MS or S.INTERVAL_MS)", "S.INTERVAL_MS", ["failureBackoff"]],
   ["unreachable license server", "if not ingress():wailsIsConnected() then return end", "", ["disconnected"]],
   ["stale player stays quiet", "result.error ~= 'stale_player'", "true", ["rejections"]],
@@ -529,7 +544,7 @@ assert.ok(
   "exceeding the screenshot burst is dropped, never a session replacement",
 );
 assert.ok(
-  serverLua.includes("logOnlyTransportFaults = {\n    detection_report_rate_exceeded = true,\n    screenshot_rate_exceeded = true,\n}"),
+  serverLua.includes("logOnlyTransportFaults = {\n    detection_report_rate_exceeded = true,\n    screenshot_rate_exceeded = true,\n"),
   "server.lua must treat that drop as log-only",
 );
 assert.ok(

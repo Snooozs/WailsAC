@@ -6,16 +6,20 @@ Regressionstests vorhanden sind. Ein automatischer Test wird nicht als FXServer-
 Diese Datei hält das Sicherheits-Ledger und die Live-Abnahme (ganz unten). Offene Feature-, Ops- und
 Clientloader-Punkte stehen in [TODO.md](TODO.md).
 
-## `Wails.MenuPerms` – bewusst nicht Teil dieses Arbeitspakets
+## In-game Admin-Panel – Rechte kommen aus dem Panel
 
-- [ ] Die ACE-Permission `Wails.MenuPerms` für ein zukünftiges Ingame-Adminmenü implementieren.
-- [ ] Vorher exakt festlegen, welche Menüaktionen sie erlaubt und welche serverseitigen Prüfungen
-  jede Aktion zusätzlich benötigt.
-- [ ] Sicherstellen, dass sie niemals `Wails.Bypass`, Konsolenrechte oder einen Bypass für
-  Heartbeat, Anti-Tamper, Anti-Bypass, Transport oder andere interne Schutzpfade erteilt.
-
-`Wails.MenuPerms` bleibt nur reserviert und dokumentiert. Es existiert bewusst noch keine
-Laufzeitprüfung und die Permission besitzt keine Laufzeitwirkung.
+- [x] Wer das Menü (F10) öffnen darf, legt das Panel fest: der Owner und jedes Mitglied mit der
+  Berechtigung `INGAME_PANEL` (Admins-Seite), im Spiel zugeordnet über den `discord:`-Identifier.
+  `ALL` schließt sie nicht ein. Die früher dafür reservierte ACE `Wails.MenuPerms` wird nicht gebaut:
+  eine ACE-Prüfung zur Laufzeit hat sich beim Bypass als unzuverlässig erwiesen.
+- [x] Jede Aktion prüft `server.lua` erneut gegen diese Liste und die gebundene Live-Identität des
+  Ziels (Lizenz, Connection-Epoch). Bannen und Entbannen verlangen zusätzlich `MANAGE_BANS`
+  (oder `ALL`), Ban-Gründe und Detection-Logtexte sieht nur die Admin-Stufe (Owner, `MANAGE_ADMINS`).
+- [x] Keine Aktion erteilt einen Bypass oder eine Ausnahme vom Selbstschutz. Spectate, Go to, Bring,
+  Freeze und Heal laufen über kurze Wails-Action-Grants (höchstens 5 s, beim Spectate alle 2 s
+  erneuert), denselben Weg wie eine integrierte Resource.
+- [ ] Livetest auf einem FXServer: Öffnen mit und ohne Recht, jede Aktion, Spectate über
+  Scope-Grenzen, Ingame-Multistream, Entzug des Rechts bei offenem Menü.
 
 ## Automatisch abgeschlossene Sicherheitsarbeiten
 
