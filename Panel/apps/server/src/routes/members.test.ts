@@ -2,7 +2,14 @@ import type { Server } from "node:http";
 import express from "express";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const { dbMock, getLicenseMock, getExplicitStaffLicenseMock, lookupDiscordGuildUserMock, lookupDiscordUserMock } = vi.hoisted(() => ({
+const {
+  dbMock,
+  getLicenseMock,
+  getExplicitStaffLicenseMock,
+  lookupDiscordGuildUserMock,
+  lookupDiscordUserMock,
+  publishDownstreamEventRequiredMock,
+} = vi.hoisted(() => ({
   dbMock: {
     member: {
       findMany: vi.fn(),
@@ -18,6 +25,7 @@ const { dbMock, getLicenseMock, getExplicitStaffLicenseMock, lookupDiscordGuildU
   getExplicitStaffLicenseMock: vi.fn(),
   lookupDiscordGuildUserMock: vi.fn(),
   lookupDiscordUserMock: vi.fn(),
+  publishDownstreamEventRequiredMock: vi.fn(),
 }));
 
 vi.mock("../lib/license-access.js", () => ({
@@ -29,6 +37,7 @@ vi.mock("../lib/discord.js", () => ({
   lookupDiscordUser: lookupDiscordUserMock,
 }));
 vi.mock("@wails/database", () => ({ db: dbMock }));
+vi.mock("../realtime/hub.js", () => ({ publishDownstreamEventRequired: publishDownstreamEventRequiredMock }));
 
 import { membersRouter } from "./members.js";
 
@@ -274,5 +283,71 @@ describe("adding a member under a parallel race", () => {
     });
     expect(response.status).toBe(500);
     consoleError.mockRestore();
+  });
+});
+
+describe("in-game panel permission", () => {
+  const created = {
+    id: "member-1",
+    licenseId: "license-1",
+    userId: null,
+    discordId: "123456789012345678",
+    displayName: "helper",
+    permissions: ["INGAME_PANEL"],
+    addedAt: new Date("2026-10-26T00:00:00Z"),
+  };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    getLicenseMock.mockResolvedValue({ id: "license-1", ownerId: "user-1" });
+    dbMock.member.findFirst.mockResolvedValue(null);
+    dbMock.account.findFirst.mockResolvedValue(null);
+    publishDownstreamEventRequiredMock.mockResolvedValue(1);
+  });
+
+  it("accepts INGAME_PANEL next to ALL and asks the server to reload its admin list", async () => {
+    dbMock.member.create.mockResolvedValue({ ...created, permissions: ["ALL", "INGAME_PANEL"] });
+    const response = await fetch(`${await startServer()}/licenses/license-1/members`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        discordId: "123456789012345678",
+        displayName: "helper",
+        permissions: ["ALL", "INGAME_PANEL"],
+      }),
+    });
+    expect(response.status).toBe(201);
+    expect(dbMock.member.create).toHaveBeenCalledWith(expect.objectContaining({
+      data: expect.objectContaining({ permissions: ["ALL", "INGAME_PANEL"] }),
+    }));
+    expect(publishDownstreamEventRequiredMock).toHaveBeenCalledWith("license-1", { type: "ingame:refresh" });
+  });
+
+  it("refreshes the admin list after a permission change and after a removal", async () => {
+    dbMock.member.findUnique.mockResolvedValue({ ...created, userId: null });
+    dbMock.member.update.mockResolvedValue(created);
+    dbMock.member.delete.mockResolvedValue(created);
+    const base = await startServer();
+
+    const patched = await fetch(`${base}/members/member-1`, {
+      method: "PATCH",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ permissions: ["INGAME_PANEL", "MANAGE_BANS"] }),
+    });
+    expect(patched.status).toBe(200);
+    const removed = await fetch(`${base}/members/member-1`, { method: "DELETE" });
+    expect(removed.status).toBe(204);
+    expect(publishDownstreamEventRequiredMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("still answers when the server is offline and the refresh cannot be delivered", async () => {
+    dbMock.member.create.mockResolvedValue(created);
+    publishDownstreamEventRequiredMock.mockRejectedValue(new Error("no_downstream_owner"));
+    const response = await fetch(`${await startServer()}/licenses/license-1/members`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ discordId: "123456789012345678", displayName: "helper", permissions: ["INGAME_PANEL"] }),
+    });
+    expect(response.status).toBe(201);
   });
 });

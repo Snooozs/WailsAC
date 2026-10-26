@@ -71,6 +71,7 @@ const REQUIRED_DOWNSTREAM_TYPES = new Set([
   "screenshot:lease",
   "console:execute",
   "license_watermark",
+  "ingame:refresh",
 ]);
 const BEST_EFFORT_DOWNSTREAM_TYPES = new Set([
   "configuration:update",

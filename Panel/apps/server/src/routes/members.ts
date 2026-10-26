@@ -1,11 +1,13 @@
 import { Router, type Request, type Response } from "express";
 import { z } from "zod";
 import { db, type Permission as DbPermission } from "@wails/database";
+import { INGAME_REFRESH_PUSH_TYPE } from "@wails/types";
 import {
   getLicenseForExplicitPlatformAdminMembership,
   getLicenseForOwnerOrPlatformAdmin,
 } from "../lib/license-access.js";
 import { invalidateLicensePermission } from "../lib/permission-cache.js";
+import { publishDownstreamEventRequired } from "../realtime/hub.js";
 import { lookupDiscordGuildUser, lookupDiscordUser, type DiscordUserPreview } from "../lib/discord.js";
 import { serializeMember } from "../serialize.js";
 
@@ -13,9 +15,9 @@ export const membersRouter = Router({ caseSensitive: true });
 
 const DISCORD_ID_REGEX = /^\d{15,21}$/;
 const DISCORD_USERNAME_REGEX = /^[a-z0-9._]{2,32}$/i;
-// Member permissions are deliberately dashboard-only. Neither an individual permission nor ALL
-// maps to Wails.Bypass; only the FXServer ACE system can grant that runtime exemption.
-const PERMISSION_VALUES = ["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION"] as const;
+// No permission, ALL included, exempts anyone from a detection; that lives in BypassGroups.
+// INGAME_PANEL opens the in-game admin menu and is never implied by ALL (see hasPermission).
+const PERMISSION_VALUES = ["ALL", "MANAGE_BANS", "PLAYERS_LOOKUP", "VIEW_LOGS", "CONFIGURATION", "INGAME_PANEL"] as const;
 const permissionsSchema = z.array(z.enum(PERMISSION_VALUES)).default([]);
 
 const linkedDiscordAccountSelect = {
@@ -61,6 +63,14 @@ async function getLicenseForMembershipManagement(
   const privilegedLicense = await getLicenseForOwnerOrPlatformAdmin(licenseId, user);
   if (privilegedLicense || !user.isAdmin) return privilegedLicense;
   return getLicenseForExplicitPlatformAdminMembership(licenseId, user);
+}
+
+/** The resource keeps its own copy of who may open the in-game panel; this asks it to fetch the new
+ * list now instead of at its next periodic refresh. An offline server has nothing to update. */
+function refreshIngameAdmins(licenseId: string): void {
+  void Promise.resolve()
+    .then(() => publishDownstreamEventRequired(licenseId, { type: INGAME_REFRESH_PUSH_TYPE }))
+    .catch(() => undefined);
 }
 
 function discordLookupFailure(res: Response, error: unknown): void {
@@ -197,6 +207,7 @@ membersRouter.post("/licenses/:id/members", async (req, res) => {
     throw error;
   }
   invalidateLicensePermission(license.id, discordAccount?.userId ?? undefined);
+  refreshIngameAdmins(license.id);
   res.status(201).json(serializeMember(member));
 });
 
@@ -216,6 +227,7 @@ membersRouter.patch("/members/:id", async (req, res) => {
     data: { permissions: parsed.data.permissions as DbPermission[] },
   });
   invalidateLicensePermission(member.licenseId, member.userId ?? undefined);
+  refreshIngameAdmins(member.licenseId);
   res.json(serializeMember(updated));
 });
 
@@ -226,5 +238,6 @@ membersRouter.delete("/members/:id", async (req, res) => {
   if (!license) return res.status(404).json({ error: "not_found" });
   await db.member.delete({ where: { id: member.id } });
   invalidateLicensePermission(member.licenseId, member.userId ?? undefined);
+  refreshIngameAdmins(member.licenseId);
   res.status(204).end();
 });

@@ -33,6 +33,7 @@ const MESSAGE_TYPES_WITH_PAYLOAD = new Set([
   "checkSteamBan",
   "lookupCountry",
   "getBanEvidence",
+  "ingameQuery",
 ] as const);
 const MESSAGE_TYPES_WITHOUT_PAYLOAD = new Set(["getBans", "getPolicy"] as const);
 const ALLOWED_ENVELOPE_KEYS = new Set(["type", "requestId", "payload"]);
@@ -67,6 +68,7 @@ export type IncomingMessage = {
   | { type: "checkSteamBan"; payload: unknown }
   | { type: "lookupCountry"; payload: unknown }
   | { type: "getBanEvidence"; payload: unknown }
+  | { type: "ingameQuery"; payload: unknown }
 );
 
 export type IncomingMessageParseResult =

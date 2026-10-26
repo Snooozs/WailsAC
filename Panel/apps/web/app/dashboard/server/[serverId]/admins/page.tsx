@@ -27,16 +27,23 @@ import { formatDate } from "@/lib/format";
 import type { Member, Permission } from "@/lib/types";
 import { useAddMember, useLookupDiscordUser, useMembers, useRemoveMember, useUpdateMemberPermissions } from "@/lib/queries";
 
-// Delegated members get dashboard-only permissions. No option, including ALL, exempts a player
-// from any detection; that is configured separately under Bypass and is never implied by a
-// dashboard role.
+// No option, including ALL, exempts a player from any detection; that is configured separately
+// under Bypass and is never implied by a dashboard role. The in-game panel is a separate grant that
+// ALL does not include.
 const PERMISSION_OPTIONS: { value: Permission; label: string; description: string }[] = [
-  { value: "ALL", label: "All dashboard permissions", description: "Full access to the delegatable dashboard actions below" },
+  { value: "ALL", label: "All dashboard permissions", description: "Full access to the dashboard permissions below, without the in-game panel" },
   { value: "MANAGE_BANS", label: "Manage bans", description: "View, create, and delete bans" },
   { value: "PLAYERS_LOOKUP", label: "Player lookup", description: "Search and view player records" },
   { value: "VIEW_LOGS", label: "View logs", description: "View server logs" },
   { value: "CONFIGURATION", label: "Configuration", description: "Change server settings and detection configuration" },
+  {
+    value: "INGAME_PANEL",
+    label: "In-game panel",
+    description: "Open the Wails admin menu in game with F10. Banning there also needs Manage bans. Their FiveM account must be linked to this Discord account.",
+  },
 ];
+
+const PERMISSION_LABELS = new Map(PERMISSION_OPTIONS.map((option) => [option.value, option.label]));
 
 const DELEGATABLE_PERMISSIONS = new Set<Permission>(PERMISSION_OPTIONS.map((option) => option.value));
 
@@ -71,7 +78,11 @@ function PermissionChecklist({
 }
 
 function togglePermission(permissions: Permission[], permission: Permission): Permission[] {
-  if (permission === "ALL") return permissions.includes("ALL") ? [] : ["ALL"];
+  const ingame = permissions.filter((p) => p === "INGAME_PANEL");
+  if (permission === "INGAME_PANEL") {
+    return ingame.length > 0 ? permissions.filter((p) => p !== "INGAME_PANEL") : [...permissions, "INGAME_PANEL"];
+  }
+  if (permission === "ALL") return permissions.includes("ALL") ? ingame : ["ALL", ...ingame];
   return permissions.includes(permission)
     ? permissions.filter((p) => p !== permission)
     : [...permissions.filter((p) => p !== "ALL"), permission];
@@ -277,7 +288,7 @@ export default function AdminsPage() {
                     ) : (
                       member.permissions.map((perm) => (
                         <Badge key={perm} variant="outline" className="text-xs">
-                          {perm}
+                          {PERMISSION_LABELS.get(perm) ?? perm}
                         </Badge>
                       ))
                     )}

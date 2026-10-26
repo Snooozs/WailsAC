@@ -18,6 +18,7 @@ const ALLOWED_DOWNSTREAM_TYPES = new Set([
   "player:watchNatives",
   "screenshot:lease",
   "console:execute",
+  "ingame:refresh",
 ]);
 
 // Configuration is a Postgres-authoritative wake-up hint, not a socket command. It deliberately
@@ -34,6 +35,7 @@ const ACKNOWLEDGEABLE_DOWNSTREAM_TYPES = new Set([
   "player:watchNatives",
   "screenshot:lease",
   "console:execute",
+  "ingame:refresh",
 ]);
 const RAW_DOWNSTREAM_TYPES = new Set([
   "configuration:update",

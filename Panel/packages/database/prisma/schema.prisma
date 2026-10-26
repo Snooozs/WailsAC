@@ -302,6 +302,7 @@ enum Permission {
   VIEW_LOGS
   RUN_COMMANDS
   CONFIGURATION
+  INGAME_PANEL
 }
 
 model Member {

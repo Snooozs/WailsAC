@@ -9,6 +9,7 @@ import {
   type IngressSessionMode,
 } from "./auth-protocol.js";
 import {
+  INGAME_REFRESH_PUSH_TYPE,
   INGRESS_SOCKET_OWNER_TAKEOVER_CHANNEL_PREFIX,
   ingressSocketOwnerKey,
   toLicensePolicySnapshot,
@@ -117,6 +118,7 @@ import {
   setGameplayProofEnabled,
   type HandlerResult,
 } from "./handlers.js";
+import { handleIngameQuery } from "./ingame.js";
 
 const REDIS_URL = process.env.REDIS_URL ?? "redis://localhost:56379";
 export const ingressRedis = new Redis(REDIS_URL);
@@ -732,6 +734,8 @@ async function routeMessage(
       return handleLookupCountry(license, message.payload);
     case "getBanEvidence":
       return handleGetBanEvidence(license, message.payload);
+    case "ingameQuery":
+      return handleIngameQuery(license, message.payload);
     case "proposeEventRoutes":
       return handleProposeEventRoutes(license, message.payload);
     case "getEventRoutes":
@@ -1173,6 +1177,12 @@ export function attachIngressWebSocket(server: Server): WebSocketServer {
           policyState.downstreamReady = true;
           policyState.initializing = false;
           startPolicyRefresh(policyState);
+          // The in-game panel handshake: a resource only sends `ingameQuery` after it saw this on the
+          // current socket, because an older ingress-api closes the socket on an unknown message type.
+          // Older resources ignore the unknown push type. Best effort; the next socket sends it again.
+          if (ws.readyState === ws.OPEN) {
+            ws.send(encodeOutboundFrame(policyState.controlPlane, JSON.stringify({ type: INGAME_REFRESH_PUSH_TYPE })));
+          }
           return true;
         } catch (error) {
           closeForPolicySyncFailure(policyState, error);

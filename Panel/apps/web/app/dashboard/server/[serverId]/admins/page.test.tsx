@@ -52,3 +52,25 @@ describe("Add admin preview", () => {
     expect(screen.getByText("Discord ID 1263091979307454496")).toBeInTheDocument();
   });
 });
+
+describe("In-game panel permission", () => {
+  it("is its own checkbox that ALL neither includes nor clears", () => {
+    vi.stubGlobal("PointerEvent", MouseEvent);
+    lookup.mockReturnValue({ data: undefined, isFetching: false, isError: false });
+    render(<AdminsPage />);
+    fireEvent.click(screen.getByRole("button", { name: /Add admin/ }));
+
+    const ingame = screen.getByRole("checkbox", { name: /In-game panel/ });
+    const all = screen.getByRole("checkbox", { name: /All dashboard permissions/ });
+    expect(ingame).not.toBeChecked();
+
+    fireEvent.click(ingame);
+    expect(ingame).toBeChecked();
+    fireEvent.click(all);
+    expect(all).toBeChecked();
+    expect(ingame).toBeChecked();
+    fireEvent.click(all);
+    expect(all).not.toBeChecked();
+    expect(ingame).toBeChecked();
+  });
+});

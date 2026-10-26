@@ -41,4 +41,8 @@ export const MESSAGE_WORK_RATE_LIMITS = {
   // Only reachable when bannedIdentifiers already matched - i.e. only a banned identity retrying
   // reconnects can trigger this at all. Bounded so that retry loop can't hammer the evidence store.
   getBanEvidence: { capacity: 20, windowMs: 60_000 },
+  // In-game admin panel reads (admin list, lookup, logs, bans, globe, stats, TURN). server.lua
+  // spends at most 60 a minute across every admin together, so a busy staff team never reaches this
+  // and a compromised server still cannot turn it into an unbounded database read.
+  ingameQuery: { capacity: 120, windowMs: 60_000 },
 } as const;

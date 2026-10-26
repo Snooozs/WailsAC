@@ -14,6 +14,7 @@ import {
 } from "./middleware/trusted-proxy.js";
 import { apiAuthMiddleware } from "./middleware/api-auth.middleware.js";
 import { attachRealtimeHub } from "./realtime/hub.js";
+import { startIngameTurnPublisher } from "./lib/ingame-turn.js";
 import { discordAuditMiddleware } from "./lib/discord-webhooks.js";
 import { getTrustedWebOrigins } from "./lib/trusted-origins.js";
 import { v1Router } from "./routes/v1/index.js";
@@ -112,6 +113,7 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
 
 const server = createServer(app);
 attachRealtimeHub(server);
+startIngameTurnPublisher();
 
 server.listen(PORT, () => {
   console.log(`@wails/server listening on http://localhost:${PORT}`);

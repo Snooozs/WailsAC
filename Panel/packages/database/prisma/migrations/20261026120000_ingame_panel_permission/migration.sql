@@ -1,0 +1,2 @@
+-- AlterEnum
+ALTER TYPE "Permission" ADD VALUE IF NOT EXISTS 'INGAME_PANEL';

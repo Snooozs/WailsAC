@@ -239,10 +239,21 @@ export type AuditEvent = {
 
 // "ALL" is only a wildcard inside this dashboard-permission union. It never grants an FXServer
 // ACE such as Wails.Bypass and does not exempt the license owner or a Member from detections.
-export type Permission = "ALL" | "MANAGE_ADMINS" | "MANAGE_BANS" | "PLAYERS_LOOKUP" | "VIEW_LOGS" | "RUN_COMMANDS" | "CONFIGURATION";
+export type Permission =
+  | "ALL"
+  | "MANAGE_ADMINS"
+  | "MANAGE_BANS"
+  | "PLAYERS_LOOKUP"
+  | "VIEW_LOGS"
+  | "RUN_COMMANDS"
+  | "CONFIGURATION"
+  | "INGAME_PANEL";
 
 export function hasPermission(permissions: Permission[], permission: Permission | "ANY"): boolean {
   if (permission === "ANY") return permissions.length > 0;
+  // The in-game menu is its own grant: it moves, freezes and heals players in the game, which no
+  // dashboard role implies, so ALL stays the dashboard wildcard and never opens it.
+  if (permission === "INGAME_PANEL") return permissions.includes("INGAME_PANEL");
   return permissions.includes(permission) || permissions.includes("ALL");
 }
 
@@ -479,6 +490,7 @@ export * from "./wire-limits.ts";
 export * from "./globe.ts";
 export * from "./ip-block.ts";
 export * from "./player-note.ts";
+export * from "./ingame.ts";
 import {
   toLegacyDetectionPolicy,
   type LegacyDetectionPolicy,
