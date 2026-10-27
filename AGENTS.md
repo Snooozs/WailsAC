@@ -4595,15 +4595,26 @@ wird und nie die aufrufende Resource.
   generisches HTTP/SQL/Code-Execution noch Panel-Schreibtools. Die vorhandenen Wails-API-Aufrufe
   bleiben feste read-only Slash-Commands und werden nicht automatisch Modell-Tools.
 - Der Chat-Client (`nvidia-client.js`) spricht jeden OpenAI-kompatiblen Endpoint; die `NVIDIA_*`-
-  Env-Namen sind Legacy. Produktiv laeuft `nvidia/nemotron-3-super-120b-a12b` auf NVIDIA (2,5-5 s
-  pro Antwort, gelegentliche HTTP-500 fangen die Retries ab, Prod: `NVIDIA_MAX_RETRIES=4`).
-  Verworfen am 2026-09-23: `deepseek-ai/deepseek-v4.1-flash` auf NVIDIA antwortete gar nicht, und
-  Gemini (`https://generativelanguage.googleapis.com/v1beta/openai`) hat im Free-Tier nur 20
-  Anfragen pro Modell und ist sonst 20-80 s langsam bzw. 503. Nur `*.nvidia.com` bekommt
-  `chat_template_kwargs` (Gemini lehnt das Feld mit HTTP 400 ab), alle anderen `reasoning_effort:
-  "minimal"`. Ein Timeout wird nie wiederholt, 429/5xx/Netzwerkfehler schon.
+  Env-Namen sind Legacy. Produktiv laeuft seit 2026-10-27 `nvidia/nemotron-3-ultra-550b-a55b` auf
+  NVIDIA (der Code-Default; mit dem vollen ~7.600-Token-Prompt 15-17 s pro Antwort, Handoff-Tool
+  funktioniert, Prod: `NVIDIA_MAX_RETRIES=4`, `NVIDIA_TIMEOUT_MS=60000`). Vorher lief
+  `nvidia/nemotron-3-super-120b-a12b`; NVIDIA beantwortet es (wie `nemotron-nano-3-30b-a3b`,
+  `kimi-k2.6`, `mistral-large-2-instruct`) inzwischen mit 404 „Function … Not found for account“,
+  obwohl es in `/v1/models` noch steht; laut Owner antwortete der Bot deshalb etwa eine Woche lang
+  nicht (seit wann NVIDIA es abgeschaltet hat, ist nicht belegt).
+  `z-ai/glm-5.3(-flash)` und `deepseek-ai/deepseek-v4.1-flash` nehmen Anfragen an, antworten aber
+  gar nicht (Timeout schon bei „Say hi“ mit 8 Tokens). Funktionierende Ausweichmodelle am
+  2026-10-27: `nvidia/nemotron-3.5-lightning-30b-a3b` (~11 s), `nvidia/nemotron-3.5-super-vl-120b-a12b`
+  (~28 s). Bei einem Ausfall zuerst eine Mini-Anfrage pro Modell vom Bot-Host aus schicken (404 vs.
+  Hängen unterscheiden), nicht am Prompt suchen. Der Bot laeuft auf dem Panel-Host unter
+  `/home/wails-bot`, in der tmux-Session `bot` (`npm run start`), nicht als Container.
+  Gemini (`https://generativelanguage.googleapis.com/v1beta/openai`, verworfen 2026-09-23) hat im
+  Free-Tier nur 20 Anfragen pro Modell und ist sonst 20-80 s langsam bzw. 503. Nur `*.nvidia.com`
+  bekommt `chat_template_kwargs` (Gemini lehnt das Feld mit HTTP 400 ab), alle anderen
+  `reasoning_effort: "minimal"`. Ein Timeout wird nie wiederholt, 429/5xx/Netzwerkfehler schon; ein
+  404 auch nicht (die Fehlermeldung im Log lautet dann `rejected the request (HTTP_404)`).
 - Aufrufe verwenden standardmaessig 30 (maximal 100) Discord-Nachrichten Kontext, 8192
-  Ausgabetokens und 120 Sekunden Timeout (Prod: 90 s, Mindestwert der Config 60 s). Ein
+  Ausgabetokens und 120 Sekunden Timeout (Prod: 60 s, Mindestwert der Config 60 s). Ein
   `finish_reason: length` wird hoechstens zweimal mit einer serverseitigen Fortsetzungsanweisung
   weitergefuehrt. Im Ticket wird waehrenddessen eine Platzhalternachricht angelegt und danach
   bearbeitet; laengere Antworten werden begrenzt auf mehrere Discord-Nachrichten aufgeteilt statt
