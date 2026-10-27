@@ -3241,6 +3241,11 @@ deployed/getestet.
     `setTimeout` wird nicht gewrappt. Das V8-Stack-Format in FiveM ist nicht live geprüft. Vor dem Scharfstellen offen:
     Stack-Aufnahme und Scan laufen unabhängig von den Panel-Schaltern (kein Gate wie in Lua), und die Heuristik hält
     eine Resource mit `Error.prepareStackTrace` (Source-Maps) für injiziert.
+    **Schreibgeschützte Timer (2026-10-27, Kundenticket, nie auf einem FXServer gelaufen):** In manchen Client-Runtimes
+    (gesehen bei `0r-hud-v3` und `screencapture` mit `citizen:scripting:v8-v12.4`) ist `setTick` schreibgeschützt.
+    `shared.js` ist strikt, die Zuweisung warf und meldete „Error loading script“; alle Hooks davor waren da schon
+    installiert, es fehlte nur der Timer-Wächter. Jetzt steht die Zuweisung in `try/catch`, ein schreibgeschützter
+    Timer bleibt ungewrappt. Test: Read-only-`setTick`-Vektor in `test-shared-installer.mjs`.
   * **Nicht gebaut: Aufrufe der Deny-Stubs in Wails' eigener Runtime.** `blockerHasUpvalues` (client.lua) erlaubt dem
     Stub höchstens `_ENV` als Upvalue; jede Meldung bräuchte Globals, und wie Luraph (Static Environment) das in
     Upvalues übersetzt, ist ohne Luraph-Build nicht prüfbar. Schlägt der Check fehl, löst `wails:bootstrapCompromised`

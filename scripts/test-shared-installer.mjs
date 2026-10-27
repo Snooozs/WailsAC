@@ -6461,4 +6461,60 @@ try {
   assert.equal(libraryLocalCalls, 1, "a library line naming only the server sender may not dispatch it locally");
 }
 
+// A runtime that exposes setTick read-only (seen in 0r-hud-v3 and screencapture on the v8-v12.4 client
+// runtime) must still load shared.js: the strict assignment threw and aborted the script. A writable timer
+// keeps its guard.
+{
+  const timerHandlers = new Map();
+  const addTimerHandler = (eventName, callback) => {
+    timerHandlers.set(eventName, [...(timerHandlers.get(eventName) || []), callback]);
+  };
+  const intervals = [];
+  const timerRuntime = {
+    Date, Error, Map, Set, JSON, Promise,
+    GetCurrentResourceName: () => "readonly_timer_resource",
+    GetInvokingResource: () => null,
+    GetNumResourceMetadata: () => 0,
+    GetResourceMetadata: () => null,
+    GetResourceState: () => "started",
+    IsDuplicityVersion: () => false,
+    LoadResourceFile: () => null,
+    TriggerServerEventInternal() {},
+    TriggerLatentServerEventInternal() {},
+    emitNet() {},
+    TriggerEventInternal(eventName, ...args) {
+      for (const callback of timerHandlers.get(eventName) || []) callback(...args);
+    },
+    emit(eventName, ...args) { return timerRuntime.TriggerEventInternal(eventName, ...args); },
+    on: addTimerHandler,
+    onNet: addTimerHandler,
+    AddEventHandler: addTimerHandler,
+    RegisterNetEvent: () => true,
+    setInterval(callback, ms) { intervals.push({ callback, ms }); return intervals.length; },
+    exports: {},
+    source: 0,
+  };
+  timerRuntime.globalThis = timerRuntime;
+  const originalSetTick = () => "original-setTick";
+  Object.defineProperty(timerRuntime, "setTick", {
+    value: originalSetTick, writable: false, enumerable: true, configurable: false,
+  });
+  const originalSetInterval = timerRuntime.setInterval;
+  const timerContext = vm.createContext(timerRuntime);
+  vm.runInContext(sharedJs, timerContext, { filename: "@Wails/stuff/shared/shared.js", timeout: 5000 });
+  assert.equal(vm.runInContext("setTick", timerContext), originalSetTick,
+    "a read-only setTick stays the runtime's own function");
+  assert.equal(vm.runInContext("setTick()", timerContext), "original-setTick");
+  assert.notEqual(vm.runInContext("setInterval", timerContext), originalSetInterval,
+    "a writable setInterval still gets its guard");
+  assert.equal(intervals.length, 1, "shared.js' own heartbeat interval was registered before the guards");
+  vm.runInContext("setInterval(() => {}, 250)", timerContext, { filename: "@readonly_timer_resource/client.js" });
+  assert.equal(intervals.length, 2, "the guarded setInterval still schedules through the original");
+  assert.equal(intervals[1].ms, 250);
+}
+
+// The read-only fix must stay an exception guard around the assignment, not a removal of the guard.
+assert.match(sharedJs, /try \{\n\s+globalThis\[timerName\] = function/,
+  "the timer guard assignment must be wrapped so a read-only timer cannot abort shared.js");
+
 console.log("shared integration/child installer tests: PASS");

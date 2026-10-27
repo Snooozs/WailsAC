@@ -2487,17 +2487,20 @@ function isIgnoredEvent(eventName) {
       }, 1000);
     }
     // After the interval above, so this file's own timer is not judged. At most ten stack captures a second.
+    // Read-only in some runtimes: this file is strict, the assignment throws there and must not abort the load.
     for (const timerName of ["setTick", "setInterval"]) {
       const originalTimer = globalThis[timerName];
       if (typeof originalTimer !== "function") continue;
-      globalThis[timerName] = function (...args) {
-        if (wailsRuntimeExportsReady) {
-          try {
-            if (jsSampleDue(timerName, 100) && jsCallerLooksInjected()) reportJsGuard(timerName);
-          } catch (_) {}
-        }
-        return originalTimer(...args);
-      };
+      try {
+        globalThis[timerName] = function (...args) {
+          if (wailsRuntimeExportsReady) {
+            try {
+              if (jsSampleDue(timerName, 100) && jsCallerLooksInjected()) reportJsGuard(timerName);
+            } catch (_) {}
+          }
+          return originalTimer(...args);
+        };
+      } catch (_) {}
     }
   }
 }
