@@ -6829,6 +6829,9 @@ WailsSessionSecurityPrivate.runSharedInstaller = function(mode, forceRestart)
                 :format(tostring(warning.resource)))
         elseif type(warning) == 'table' and warning.reason == 'monitor_guard_unwritable' then
             logWarn('Could not write the txAdmin monitor manifest; injection guard for monitor is inactive.')
+        elseif type(warning) == 'table' and warning.reason == 'stale_clientloader_state' then
+            logWarn(('Discarded an outdated Auto Clientloader state in %s; its manifest no longer contains the Wails loader.')
+                :format(tostring(warning.resource)))
         end
     end
     if #errors > 0 then
