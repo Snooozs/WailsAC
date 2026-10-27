@@ -1,6 +1,6 @@
 "use client";
 
-import { Ban, Gift, KeyRound, Server, ShieldUser, Users } from "lucide-react";
+import { Ban, Gift, KeyRound, Server, ShieldUser, UserSearch, Users } from "lucide-react";
 import Link from "next/link";
 
 import { PageHeader } from "@/components/page-header";
@@ -81,6 +81,9 @@ function QuickActionsCard() {
       <CardContent className="space-y-2">
         <Button variant="outline" className="w-full justify-start" nativeButton={false} render={<Link href="/dashboard/admin/users" />}>
           <Users className="size-4" /> Manage users
+        </Button>
+        <Button variant="outline" className="w-full justify-start" nativeButton={false} render={<Link href="/dashboard/admin/find-customer" />}>
+          <UserSearch className="size-4" /> Find customer
         </Button>
         <Button variant="outline" className="w-full justify-start" nativeButton={false} render={<Link href="/dashboard/admin/servers" />}>
           <KeyRound className="size-4" /> Generate redemption keys
