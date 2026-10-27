@@ -5585,6 +5585,7 @@ local trustedSessionState = {
     installedPlateActionAt = nil,
     installedStaminaActionAt = nil,
     installedAmmoHolders = {},
+    installedTutorialHolders = {},
     nuiFocusOwned = false,
     expectedResources = {},
     resourceHeartbeats = {},
@@ -7949,6 +7950,7 @@ if Trusted.registerInstalledActionExport then
         SetVehicleNumberPlateText = true,
         SetPedInfiniteAmmo = true, SetPedInfiniteAmmoClip = true,
         RestorePlayerStamina = true, ResetPlayerStamina = true,
+        NetworkStartSoloTutorialSession = true, NetworkEndTutorialSession = true,
     }
     Trusted.InstalledProtectionStates = {
         SetEntityInvincible = 'invincible', SetPlayerInvincible = 'invincible',
@@ -8100,6 +8102,28 @@ if Trusted.registerInstalledActionExport then
         end
         return false
     end
+    Trusted.TUTORIAL_END_GRACE_MS = 10000
+    function Trusted.recordInstalledTutorialState(nativeName, unmanaged)
+        local starting = nativeName == 'NetworkStartSoloTutorialSession'
+        local resource = Trusted.managedObservationResource(starting and unmanaged or nil)
+        if resource == nil then return false end
+        local holders = trustedSessionState.installedTutorialHolders
+        if starting then
+            holders[resource] = { endedAt = nil }
+        elseif holders[resource] then
+            holders[resource].endedAt = privatePinnedNative('GetGameTimer')()
+        end
+        return true
+    end
+    function Trusted.installedTutorialHeld(now)
+        local holders = trustedSessionState.installedTutorialHolders
+        for resource, holder in Trusted.pairs(holders) do
+            if holder.endedAt == nil then return true end
+            if Trusted.recentStamp(holder.endedAt, now, Trusted.TUTORIAL_END_GRACE_MS) then return true end
+            holders[resource] = nil
+        end
+        return false
+    end
     function Trusted.recentStamp(stampedAt, now, windowMs)
         return stampedAt ~= nil and (now - stampedAt) % 4294967296 < windowMs
     end
@@ -8115,6 +8139,9 @@ if Trusted.registerInstalledActionExport then
         end
         if nativeName == 'SetPedInfiniteAmmo' or nativeName == 'SetPedInfiniteAmmoClip' then
             return Trusted.recordInstalledAmmoState(nativeName, detail, unmanaged)
+        end
+        if nativeName == 'NetworkStartSoloTutorialSession' or nativeName == 'NetworkEndTutorialSession' then
+            return Trusted.recordInstalledTutorialState(nativeName, unmanaged)
         end
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
         local action = Trusted.type(nativeName) == 'string'
@@ -8248,6 +8275,7 @@ internalAddEventHandler('onClientResourceStop', function(stoppedResource)
             trustedSessionState.installedAmmoHolders[key] = nil
         end
     end
+    trustedSessionState.installedTutorialHolders[stoppedResource] = nil
     for _, runtimeKind in Trusted.ipairs({ 'lua', 'js' }) do
         local bridgeKey = stoppedResource .. '\0' .. runtimeKind
         trustedSessionState.installedEventBridges[bridgeKey] = nil
@@ -16349,7 +16377,9 @@ end)
                                 local detected = native('NetworkIsInTutorialSession', nil)
                                 if detected == false or detected == 0 then
                                     sample.wasDetected = false
-                                elseif (detected == true or detected == 1) and not sample.wasDetected then
+                                elseif (detected == true or detected == 1) and not sample.wasDetected
+                                    and not Trusted.installedTutorialHeld(now)
+                                then
                                     sample.wasDetected = report('AntiSoloSession', 'Tutorial session detected')
                                 end
                             end

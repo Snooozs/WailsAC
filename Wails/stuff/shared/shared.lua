@@ -2215,6 +2215,7 @@ local provenanceCheckedNatives = {
     SetVehicleNumberPlateText = true,
     SetPedInfiniteAmmo = true, SetPedInfiniteAmmoClip = true,
     RestorePlayerStamina = true, ResetPlayerStamina = true,
+    NetworkStartSoloTutorialSession = true, NetworkEndTutorialSession = true,
 }
 
 local function sendObservation(action, nativeName, target, detail)
@@ -2386,9 +2387,49 @@ for _, nativeName in ipairs({ 'SetEntityCoords', 'SetEntityCoordsNoOffset' }) do
     installHook(nativeName, 'movement', movedPlayerTarget, coordinateDestination)
 end
 installHook('StartPlayerTeleport', 'movement', playerTarget, coordinateDestination)
-if not isServer then
-    installHook('NetworkStartSoloTutorialSession', 'tutorial', nil, hookArgument.yes)
-    installHook('NetworkEndTutorialSession', 'tutorial', nil, hookArgument.no)
+if not isServer and not guardOnly then
+    -- Frameworks start the session while their scripts load, before Wails answers: the state is kept and sent later.
+    local tutorialHold = { state = nil, waiting = false }
+    local function sendTutorialState()
+        local state = tutorialHold.state
+        if state == nil then return end
+        pcall(function()
+            originalExports.Wails:ObserveInstalledAction(
+                state and 'NetworkStartSoloTutorialSession' or 'NetworkEndTutorialSession', state, nil)
+        end)
+    end
+    for _, nativeName in ipairs({ 'NetworkStartSoloTutorialSession', 'NetworkEndTutorialSession' }) do
+        local original = _G[nativeName]
+        local starting = nativeName == 'NetworkStartSoloTutorialSession'
+        if type(original) == 'function' then
+            _G[nativeName] = function(...) LPH_ATTRIBUTES(PRESET(FAST))
+                local managed = not starting
+                if starting and originalType(clientCallerProvenance) == 'function' then
+                    local ok, finding = originalPcall(clientCallerProvenance, nativeName, false)
+                    managed = ok and finding == nil
+                end
+                if managed then
+                    tutorialHold.state = starting
+                    if wailsRuntimeExportsReady then
+                        sendTutorialState()
+                    elseif not tutorialHold.waiting and originalType(originalCreateThread) == 'function'
+                        and originalType(originalWait) == 'function'
+                    then
+                        tutorialHold.waiting = true
+                        originalCreateThread(function()
+                            for _ = 1, 600 do
+                                if wailsRuntimeExportsReady then break end
+                                originalWait(500)
+                            end
+                            tutorialHold.waiting = false
+                            if wailsRuntimeExportsReady then sendTutorialState() end
+                        end)
+                    end
+                end
+                return original(...)
+            end
+        end
+    end
 end
 
 installHook('SetPlayerModel', 'appearance', playerTarget)

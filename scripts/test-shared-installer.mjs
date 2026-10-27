@@ -3937,10 +3937,11 @@ for (const [action, nativeNames] of Object.entries(legacyActionMappings)) {
   assert.match(sharedLua, /if tick % 5 == 2 then slotWatch\.check\(\) end/);
 }
 
-// On the client Wails acts only on the provenance-checked observations; it dropped every other one
-// (the tutorial start/end among them: the server handler has no tutorial branch). Those natives stay
-// unwrapped on the client, the consumed ones keep observing, and the server side is unchanged.
-const tutorialLuaHooks = rpcBlock("if not isServer then\n    installHook('NetworkStartSoloTutorialSession'", "\n\ninstallHook('SetPlayerModel'");
+// On the client Wails acts only on the provenance-checked observations; an unconsumed native stays
+// unwrapped there and the server side is unchanged. The tutorial start/end are consumed (AntiSoloSession
+// holder) and have a dedicated client hook that is run in test-tutorial-holder.mjs.
+assert.doesNotMatch(sharedLua, /installHook\('Network(?:StartSolo|End)TutorialSession'/,
+  "the tutorial natives use their own hook, not the throttled generic one");
 for (const isServer of [false, true]) {
   runLuaVector(`
     local isServer = ${isServer}
@@ -3949,24 +3950,18 @@ for (const isServer of [false, true]) {
       assert(target == true)
       events[#events + 1] = action .. ':' .. name .. ':' .. tostring(detail)
     end
-    local function start() events[#events + 1] = 'start'; return 7 end
-    local function stop() events[#events + 1] = 'end'; return 8 end
     local function visible() events[#events + 1] = 'visible'; return 10 end
-    NetworkStartSoloTutorialSession, NetworkEndTutorialSession, SetEntityVisible = start, stop, visible
+    SetEntityVisible = visible
     function SetPlayerModel() events[#events + 1] = 'model'; return 9 end
     ${rpcBlock('local hookArgument = {', '\nlocal provenanceCheckedNatives')}
     ${rpcBlock('local provenanceCheckedNatives = {', '\nlocal function sendObservation(action, nativeName, target, detail)')}
     ${rpcBlock('local function installHook(', '\nlocal function installEntityIntentHook(')}
-    ${tutorialLuaHooks}
     installHook('SetPlayerModel', 'appearance', nil)
     installHook('SetEntityVisible', 'appearance', nil, hookArgument.second)
-    assert(NetworkStartSoloTutorialSession == start and NetworkEndTutorialSession == stop,
-      'tutorial natives are never wrapped: client-only, and the client drops their observation')
     assert((SetEntityVisible == visible) == not isServer, 'an unconsumed native is wrapped on the server only')
-    assert(NetworkStartSoloTutorialSession() == 7 and NetworkEndTutorialSession() == 8)
     assert(SetPlayerModel() == 9 and SetEntityVisible(1, false) == 10)
-    local expected = isServer and 'start|end|appearance:SetPlayerModel:nil|model|appearance:SetEntityVisible:false|visible'
-      or 'start|end|appearance:SetPlayerModel:nil|model|visible'
+    local expected = isServer and 'appearance:SetPlayerModel:nil|model|appearance:SetEntityVisible:false|visible'
+      or 'appearance:SetPlayerModel:nil|model|visible'
     assert(table.concat(events, '|') == expected, table.concat(events, '|'))
   `, 0);
 }
@@ -3988,11 +3983,15 @@ const jsTutorialStart = sharedJs.indexOf('  if (!isServer) {\n    wrap("NetworkS
 assert.ok(jsWrapStart >= 0 && jsTutorialStart >= 0);
 vm.runInNewContext(sharedJs.slice(jsWrapStart, sharedJs.indexOf("  function wrapEntityIntent(", jsWrapStart))
   + sharedJs.slice(jsTutorialStart, sharedJs.indexOf('  wrap("SetVehicleNumberPlateText"', jsTutorialStart)), tutorialJsRuntime);
-assert.equal(tutorialJsRuntime.NetworkStartSoloTutorialSession, tutorialJsStart, "client tutorial natives stay unwrapped");
+assert.notEqual(tutorialJsRuntime.NetworkStartSoloTutorialSession, tutorialJsStart, "client tutorial natives are observed");
 assert.equal(tutorialJsRuntime.NetworkStartSoloTutorialSession(), 7);
 assert.equal(tutorialJsRuntime.NetworkEndTutorialSession(), 8);
 assert.equal(tutorialJsRuntime.SetPlayerModel(), 9);
-assert.deepEqual(tutorialJsEvents, ["start", "end", "appearance:SetPlayerModel:undefined", "model"]);
+assert.deepEqual(tutorialJsEvents, [
+  "tutorial:NetworkStartSoloTutorialSession:true", "start",
+  "tutorial:NetworkEndTutorialSession:false", "end",
+  "appearance:SetPlayerModel:undefined", "model",
+]);
 // The client hook sets of shared.lua and shared.js are client.lua's provenance-checked natives.
 {
   const luaSet = rpcBlock('local provenanceCheckedNatives = {', '\n}');

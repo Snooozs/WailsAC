@@ -2207,6 +2207,7 @@ function isIgnoredEvent(eventName) {
     "SetPedRandomComponentVariation", "SetPedRandomProps", "SetPedDefaultComponentVariation",
     "SetVehicleNumberPlateText", "SetPedInfiniteAmmo", "SetPedInfiniteAmmoClip",
     "RestorePlayerStamina", "ResetPlayerStamina",
+    "NetworkStartSoloTutorialSession", "NetworkEndTutorialSession",
   ]);
 
   function wrap(name, action, predicate, detailResolver) {

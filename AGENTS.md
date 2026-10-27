@@ -2084,12 +2084,26 @@ deployed/getestet.
   `legacyMain`-Worker, frühestens alle fünf Sekunden. `true` und `1` melden denselben Eintritt;
   erst ein angenommener Report setzt den privaten Merker. Negative Messungen, Ped-/Policy-Wechsel
   und Workerfehler setzen ihn zurück. Der Panel-Schalter startet deaktiviert; die Migration
-  deaktiviert auch zuvor eingeschaltete Platzhalter. Die serverseitige Lua-/JS-Instrumentierung
-  beobachtet Start/Ende der Tutorial-Session (clientseitig nicht mehr, seit 2026-10-03: Wails hat
-  diese Client-Beobachtung nie ausgewertet). Dauerhafte Ausnahmen entstehen ausschließlich über serverseitiges
-  `ObserveInstalledAction` für die installierte Resource; `NetworkEndTutorialSession` widerruft
-  deren Zustand. Zeitlich begrenzte Freigaben verwenden die eigene Aktion `tutorial`, keine
-  allgemeine Bewegungsfreigabe. Client-Beobachtungen erteilen keine Ausnahme.
+  deaktiviert auch zuvor eingeschaltete Platzhalter. Zeitlich begrenzte Freigaben verwenden die eigene
+  Aktion `tutorial`, keine allgemeine Bewegungsfreigabe.
+  **Tutorial-Session eines Frameworks (2026-10-27, Owner-Freigabe nach Regel Nr. 2 mit Doppelbestätigung,
+  Kundenticket; nie auf einem FXServer gelaufen).** `NetworkStartSoloTutorialSession` ist eine reine
+  Client-Native; die frühere serverseitige Ausnahme konnte sie nie sehen. Qbox (`qbx_core`) startet die
+  Session beim Laden von `client/character.lua` und in `chooseCharacter()` und beendet sie selbst in
+  `client/events.lua` (`QBCore:Client:OnPlayerLoaded`). Wails ließ den Spieler noch in der Charakterauswahl
+  zu, die Lane meldete ihn danach: Fehlban auf jedem Qbox-Server mit dem Schalter an. Jetzt hält ein
+  client-lokaler Halter (`trustedSessionState.installedTutorialHolders`, nie zum Server, nie ein Grant) die
+  Lane still, solange eine integrierte Resource (Marker `6`, herkunftsgeprüfter Start) ihre Session hält:
+  bis dieselbe Resource `NetworkEndTutorialSession` ruft (plus `Trusted.TUTORIAL_END_GRACE_MS`, 10 s, bis das
+  Ende wirkt) oder stoppt. Ein Ende einer anderen Resource löst den Halter nicht; ein Ende wird nie an der
+  Herkunft geprüft (es engt nur ein). `shared.lua` hat dafür einen eigenen Client-Hook statt des gedrosselten
+  generischen: die Herkunft wird beim Aufruf geprüft, der Zustand gemerkt und nachgereicht, sobald Wails
+  bereit ist (der Ladeaufruf von `qbx_core` kommt davor, höchstens 5 min Warten). `shared.js` beobachtet die
+  beiden Natives über den normalen `wrap` (ohne Herkunftsprüfung und ohne Nachreichen, wie die übrigen
+  JS-Hooks). **Lücken:** Code, der in einer integrierten Resource läuft, kann sich so eine Tutorial-Session
+  erlauben; beendet eine andere Resource die Session, bleibt der Halter bis zum Ende oder Stopp der
+  startenden Resource. Test: `test-tutorial-holder.mjs` (Hook, Halter und Lane in echter Lua-VM, vier
+  Mutationen abgelehnt), Fälle in `test-server-authority.mjs`.
 - `AntiVehicleModifications` ersetzt die drei alten Speed-/Handling-Schalter. Der vorhandene
   `legacyMain`-Worker prüft den vom Owner gelieferten Geschwindigkeits-/Beschleunigungsvergleich
   im 950–1050ms-Takt (seit 2026-10-22 1450–1550ms, siehe „Takt-Runde 2026-10-22“), mit dessen Rocket-Boost-, Fahrzeugtyp-, Fahrer-, Kollisions- und Pitch-Filtern.

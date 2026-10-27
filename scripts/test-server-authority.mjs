@@ -1143,6 +1143,7 @@ const soloVector = `
 local input, worker, detectionConfigRevision, now = {}, nil, 1, 0
 local reports, reads, commits = 0, 0, {}
 local Trusted = { type = type, math = math, pcall = pcall }
+function Trusted.installedTutorialHeld(at) assert(at == now); return input.held == true end
 local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 local protectedDynamicFunctions = {
   GetGameTimer = function() return now end,
@@ -1207,6 +1208,9 @@ fresh(); now = 4294966296; step({detected = false}, 1)
 assert(step({detected = true}, 4999) == 0); assert(step({detected = true}, 1) == 1)
 fresh(); step({detected = true, enabled = false}); assert(reads == 0)
 assert(step({detected = true}) == 1, 'enabling during an active session must detect it')
+fresh(); assert(step({detected = true, held = true}) == 0, 'a session an integrated resource holds is not judged')
+assert(step({detected = true, held = true}) == 0)
+assert(step({detected = true}) == 1, 'once the hold ends the still-active session is judged')
 `;
 const soloVm = lauxlib.luaL_newstate();
 lualib.luaL_openlibs(soloVm);
