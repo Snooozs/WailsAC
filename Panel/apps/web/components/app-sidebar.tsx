@@ -21,6 +21,7 @@ import {
   Tag,
   Terminal,
   TicketPercent,
+  UserSearch,
   Users,
   ScrollText,
 } from "lucide-react";
@@ -66,6 +67,7 @@ const helpNav = [
 const adminNav = [
   { title: "Admin-Dashboard", url: "/dashboard/admin", icon: LayoutDashboard },
   { title: "Users", url: "/dashboard/admin/users", icon: Users },
+  { title: "Find customer", url: "/dashboard/admin/find-customer", icon: UserSearch },
   { title: "Server", url: "/dashboard/admin/servers", icon: Server },
   { title: "Versions", url: "/dashboard/admin/versions", icon: Tag },
   { title: "Coupons", url: "/dashboard/admin/coupons", icon: TicketPercent },

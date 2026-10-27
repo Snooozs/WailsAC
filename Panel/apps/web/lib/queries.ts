@@ -2,7 +2,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
-import type { GlobeSnapshot, LicenseConfiguration, Permission, ServerLog } from "@/lib/types";
+import type { AdminCustomerFilter, GlobeSnapshot, LicenseConfiguration, Permission, ServerLog } from "@/lib/types";
 import { useLiveChannelConnected, type NativeWatchEntry } from "@/lib/use-live-channel";
 
 export function useLicenses(search?: string) {
@@ -561,11 +561,41 @@ export function useUsers() {
   return useQuery({ queryKey: ["users"], queryFn: api.getUsers });
 }
 
+export function useAdminCustomers(params: { q: string; filter: AdminCustomerFilter }) {
+  return useQuery({
+    queryKey: ["admin-customers", params.q, params.filter],
+    queryFn: () => api.getAdminCustomers(params),
+    placeholderData: keepPreviousData,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export function useAdminCustomer(id: string | null) {
+  const queryClient = useQueryClient();
+  const queryKey = ["admin-customer", id];
+  return useQuery({
+    queryKey,
+    // A reload of a profile that is already cached is not a second look, so the server skips its access log.
+    queryFn: () => api.getAdminCustomer(id!, { refresh: queryClient.getQueryData(queryKey) !== undefined }),
+    enabled: id !== null,
+    refetchOnWindowFocus: false,
+  });
+}
+
+/** Every account or server action changes what the Find customer list and profile show. */
+function invalidateCustomerQueries(queryClient: ReturnType<typeof useQueryClient>) {
+  queryClient.invalidateQueries({ queryKey: ["admin-customers"] });
+  queryClient.invalidateQueries({ queryKey: ["admin-customer"] });
+}
+
 export function useToggleUserBan() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => api.toggleUserBan(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["users"] }),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ["users"] });
+      invalidateCustomerQueries(queryClient);
+    },
   });
 }
 
@@ -581,7 +611,11 @@ export function useDeleteUser() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => api.deleteUser(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["users"] }),
+    onSuccess: (_data, id) => {
+      queryClient.invalidateQueries({ queryKey: ["users"] });
+      queryClient.removeQueries({ queryKey: ["admin-customer", id] });
+      invalidateCustomerQueries(queryClient);
+    },
   });
 }
 
@@ -592,6 +626,7 @@ export function useToggleLicenseBan() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["licenses"] });
       queryClient.invalidateQueries({ queryKey: ["admin-licenses"] });
+      invalidateCustomerQueries(queryClient);
     },
   });
 }
@@ -649,6 +684,7 @@ export function useDeleteLicense() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["licenses"] });
       queryClient.invalidateQueries({ queryKey: ["admin-licenses"] });
+      invalidateCustomerQueries(queryClient);
     },
   });
 }
@@ -660,6 +696,7 @@ export function useResetLicenseIp() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["licenses"] });
       queryClient.invalidateQueries({ queryKey: ["admin-licenses"] });
+      invalidateCustomerQueries(queryClient);
     },
   });
 }
@@ -672,6 +709,7 @@ export function useModifyLicenseDuration() {
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["licenses"] });
       queryClient.invalidateQueries({ queryKey: ["admin-licenses"] });
+      invalidateCustomerQueries(queryClient);
     },
   });
 }

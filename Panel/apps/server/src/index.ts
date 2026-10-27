@@ -35,6 +35,7 @@ import { apiKeysRouter } from "./routes/api-keys.js";
 import { versionsRouter } from "./routes/versions.js";
 import { adminRouter } from "./routes/admin.js";
 import { adminAccessRouter } from "./routes/admin-access.js";
+import { adminCustomersRouter } from "./routes/admin-customers.js";
 import { devlogsRouter } from "./routes/devlogs.js";
 import { redeemRouter } from "./routes/redeem.js";
 import { paymentsRouter, handleHeleketWebhook } from "./routes/payments.js";
@@ -89,6 +90,7 @@ app.use("/api", versionsRouter);
 app.use("/api", redeemRouter);
 app.use("/api", paymentsRouter);
 app.use("/api", requireAdmin, adminAccessRouter);
+app.use("/api", requireAdmin, adminCustomersRouter);
 app.use("/api", requireAdmin, adminRouter);
 app.use("/api", devlogsRouter);
 

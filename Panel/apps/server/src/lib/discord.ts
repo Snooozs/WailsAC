@@ -1,3 +1,10 @@
+import {
+  discordBadgesFromFlags,
+  discordColorHex,
+  type AdminCustomerDiscord,
+  type AdminCustomerDiscordRole,
+} from "@wails/types";
+
 const DISCORD_ID_REGEX = /^\d{17,20}$/;
 const DISCORD_USERNAME_REGEX = /^[a-z0-9._]{2,32}$/i;
 
@@ -93,6 +100,109 @@ export async function lookupDiscordGuildUser(username: string): Promise<DiscordU
 
   const preview = discordUserPreview(exact.user);
   return { ...preview, displayName: exact.nick?.trim() || preview.displayName };
+}
+
+type DiscordApiProfileUser = DiscordApiUser & {
+  banner?: string | null;
+  accent_color?: number | null;
+  public_flags?: number;
+};
+
+type DiscordApiProfileMember = {
+  nick?: string | null;
+  roles?: string[];
+  joined_at?: string | null;
+  premium_since?: string | null;
+};
+
+type DiscordApiRole = { id: string; name: string; color: number; position: number };
+
+export type DiscordProfile = Omit<AdminCustomerDiscord, "id" | "createdAt">;
+
+const GUILD_ROLES_TTL_MS = 5 * 60_000;
+let guildRolesCache: { guildId: string; at: number; roles: DiscordApiRole[] } | null = null;
+
+async function fetchGuildRoles(guildId: string, authorization: string): Promise<DiscordApiRole[]> {
+  if (guildRolesCache && guildRolesCache.guildId === guildId && Date.now() - guildRolesCache.at < GUILD_ROLES_TTL_MS) {
+    return guildRolesCache.roles;
+  }
+  const roles = (await fetchDiscordJson<DiscordApiRole[]>(`https://discord.com/api/v10/guilds/${guildId}/roles`, authorization)) ?? [];
+  guildRolesCache = { guildId, at: Date.now(), roles };
+  return roles;
+}
+
+function emptyDiscordProfile(status: DiscordProfile["status"]): DiscordProfile {
+  return {
+    status,
+    displayName: null,
+    username: null,
+    avatarUrl: null,
+    bannerUrl: null,
+    accentColor: null,
+    badges: [],
+    joinedGuildAt: null,
+    boostingSince: null,
+    roles: [],
+  };
+}
+
+function validIsoDate(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const time = Date.parse(value);
+  return Number.isNaN(time) ? null : new Date(time).toISOString();
+}
+
+/** What the bot can see about a customer's Discord account: the public profile, plus the membership and
+ * roles on our own Discord. Bio, mutual servers and connections are not available to bots. Never throws:
+ * an unreachable Discord API or a missing configuration is reported through `status`. */
+export async function lookupDiscordProfile(discordId: string): Promise<DiscordProfile> {
+  const token = discordBotToken();
+  if (!token) return emptyDiscordProfile("not_configured");
+  if (!DISCORD_ID_REGEX.test(discordId)) return emptyDiscordProfile("unavailable");
+  const authorization = `Bot ${token}`;
+
+  try {
+    const user = await fetchDiscordJson<DiscordApiProfileUser>(`https://discord.com/api/v10/users/${discordId}`, authorization);
+    if (!user) return emptyDiscordProfile("unavailable");
+
+    const guildId = discordGuildId();
+    let status: DiscordProfile["status"] = "guild_not_configured";
+    let member: DiscordApiProfileMember | null = null;
+    let roles: AdminCustomerDiscordRole[] = [];
+
+    if (guildId) {
+      member = await fetchDiscordJson<DiscordApiProfileMember>(
+        `https://discord.com/api/v10/guilds/${guildId}/members/${discordId}`,
+        authorization,
+      );
+      if (!member) {
+        status = "not_in_guild";
+      } else {
+        status = "ok";
+        const memberRoleIds = new Set(member.roles ?? []);
+        roles = (await fetchGuildRoles(guildId, authorization))
+          .filter((role) => role.id !== guildId && memberRoleIds.has(role.id))
+          .sort((a, b) => b.position - a.position)
+          .map((role) => ({ id: role.id, name: role.name, color: discordColorHex(role.color) }));
+      }
+    }
+
+    return {
+      status,
+      displayName: member?.nick?.trim() || user.global_name || user.username,
+      username: user.username,
+      avatarUrl: discordAvatarUrl(user.id, user.avatar),
+      bannerUrl: user.banner ? `https://cdn.discordapp.com/banners/${user.id}/${user.banner}.png?size=600` : null,
+      accentColor: discordColorHex(user.accent_color),
+      badges: discordBadgesFromFlags(user.public_flags),
+      joinedGuildAt: validIsoDate(member?.joined_at),
+      boostingSince: validIsoDate(member?.premium_since),
+      roles,
+    };
+  } catch (error) {
+    console.error("[discord] profile lookup failed", error instanceof Error ? error.message : error);
+    return emptyDiscordProfile("unavailable");
+  }
 }
 
 /** Resolve the linked user's own profile without depending on the optional global Discord bot. */

@@ -1,4 +1,7 @@
 import type {
+  AdminCustomerDetail,
+  AdminCustomerFilter,
+  AdminCustomerList,
   ApiKey,
   AuditEvent,
   Ban,
@@ -724,6 +727,21 @@ export async function toggleUserAdmin(id: string): Promise<void> {
 
 export async function deleteUser(id: string): Promise<void> {
   return request(`/admin/users/${id}`, { method: "DELETE" });
+}
+
+// ---------------------------------------------------------------------------
+// Find customer (admin)
+// ---------------------------------------------------------------------------
+
+export async function getAdminCustomers(params: { q: string; filter: AdminCustomerFilter }): Promise<AdminCustomerList> {
+  const query = new URLSearchParams({ filter: params.filter });
+  if (params.q) query.set("q", params.q);
+  return request(`/admin/customers?${query.toString()}`);
+}
+
+/** `refresh` marks a reload of a profile that is already open, which the server does not log as another look. */
+export async function getAdminCustomer(id: string, options: { refresh?: boolean } = {}): Promise<AdminCustomerDetail> {
+  return request(`/admin/customers/${encodeURIComponent(id)}${options.refresh ? "?refresh=1" : ""}`);
 }
 
 // ---------------------------------------------------------------------------

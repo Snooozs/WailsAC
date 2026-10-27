@@ -1066,6 +1066,31 @@ hat keinen echten FK/Cascade), Lizenz-Sperren+Grund/IP-Reset/Laufzeit-Anpassung 
 „Lizenzen“, nicht die Karten-basierte „Server“-Seite), Coupons und Versionen, Live-System-Metrics
 (`os`-Modul, CPU/RAM/Disk/Netzwerk) und eine Quick-Actions-Card auf dem Admin-Dashboard.
 
+**Find customer (2026-10-27, von Claude; Owner-Auftrag, nur Panel, keine Detection; committet, nicht deployt, nie
+gegen eine echte DB gelaufen).** Seite `/dashboard/admin/find-customer` (Sidebar „Find customer“ unter „Users“): eine
+Suche über Discord-ID, Username, E-Mail, Servername, Lizenzschlüssel, Server-IP und Login-IP des Kunden, Stat-Kacheln
+als Filter, Profil mit Discord-Karte, Servern und Aktivität, Aktionen direkt dort. Alles läuft über die bestehenden
+Admin-Endpunkte (`toggle-ban`, `modify-duration`, `reset-ip`, Löschen); neu sind nur zwei lesende Routen in
+`routes/admin-customers.ts` (`GET /admin/customers`, `GET /admin/customers/:userId`, hinter `requireAdmin`) und
+`lookupDiscordProfile` in `lib/discord.ts`.
+- **Discord-Daten** holt der Bot-Token: öffentliches Profil (Bild, Banner, Akzentfarbe, Badges), Mitgliedschaft auf
+  unserem Server (Beitritt, Boost, Rollen; Rollenliste 5 min gecacht). Braucht `DISCORD_BOT_TOKEN` und
+  `DISCORD_GUILD_ID` in der Server-Umgebung; fehlt etwas, nennt `status` den Grund und die Seite zeigt ihn an,
+  statt zu raten. Bio, gemeinsame Server und Verknüpfungen sind für Bots nicht abrufbar. Das Erstellungsdatum steht
+  in der Snowflake-ID (`discordSnowflakeTime`), ohne Anfrage.
+- **Zugriff wird protokolliert:** das Öffnen eines Profils schreibt ein `AuditEvent` (`VIEW /api/admin/customers/<id>`,
+  Profil zeigt E-Mail und Login-IP); ein Nachladen nach einer Aktion (`?refresh=1`) zählt nicht als zweiter Blick.
+  **Nicht protokolliert** wird die Listensuche, auch die nach einer Kunden-IP. `/privacy` nennt weder die Anzeige der
+  Login-IP noch die Suche danach; Text und Zeitpunkt entscheidet der Owner.
+- **Grenzen der echten API, bewusst nicht umgangen:** ein Server mit Spielern oder Bans lässt sich nicht löschen
+  (`409 server_has_history`, die Seite erklärt das und bietet Sperren an); ein Konto mit Servern lässt sich nicht
+  löschen (`user_has_licenses`); die eigene Sperre/Löschung ist verboten; eine Account-Sperre hat keinen gespeicherten
+  Grund (die Seite erfindet keinen). Eine Server-Sperre braucht mindestens 3 Zeichen Grund. Ein Cascade-Löschen von
+  Servern mit Verlauf wäre eine eigene Owner-Entscheidung (Bans müssen weiter durchgesetzt werden).
+- **Vor dem Deploy:** `deploy.bat server web` (Owner). Keine Migration, kein neuer Settings-Schlüssel, nichts davon
+  erreicht die Resource-Flotte. Tests: `lib/admin-customers.test.ts`, `routes/admin-customers.test.ts`,
+  `lib/discord.test.ts` (Profil), `components/admin-customers/admin-customers.test.ts`.
+
 **Discord-ID-Einladung:** `apps/server/src/lib/discord.ts` löst eine Discord-Snowflake-ID direkt
 über die Discord-REST-API mit Bot-Token auf (kein discord.js-Client/Gateway nötig für einen
 einzelnen Lookup). Braucht `DISCORD_BOT_TOKEN` in `apps/server/.env` (aktuell leer). Bewusst NICHT

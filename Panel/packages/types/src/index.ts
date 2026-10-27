@@ -489,6 +489,7 @@ export * from "./utf8.ts";
 export * from "./wire-limits.ts";
 export * from "./globe.ts";
 export * from "./ip-block.ts";
+export * from "./admin-customers.ts";
 export * from "./player-note.ts";
 export * from "./ingame.ts";
 import {
