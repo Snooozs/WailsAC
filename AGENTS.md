@@ -4661,16 +4661,29 @@ wird und nie die aufrufende Resource.
   TRIAL-Redemption-Code. Auth ist ein eigenes Shared-Secret `TRIAL_KEY_BOT_SECRET` (Panel und Bot),
   bewusst **kein** `/v1`-API-Key: den kann sich jeder Kunde selbst erzeugen. Der Code ist 1 h
   einlösbar (`RedemptionKey.redeemBy`), die Lizenz endet für alle fest am Kampagnenende
-  (`licenseExpiresAt`, Default `2026-10-31T23:59:59+01:00`, `TRIAL_CAMPAIGN_ENDS_AT`), danach
+  (`licenseExpiresAt`, Default `2026-12-31T23:59:59+01:00`, `TRIAL_CAMPAIGN_ENDS_AT`), danach
   antwortet der Endpunkt 410. Pro Discord-ID höchstens 3 eingelöste Trials, und solange ein Code
   offen ist, liefert ein weiterer Klick denselben Code (Advisory-Lock pro Discord-ID). Der Bot
   verlangt die Verified-Rolle und ein Discord-Konto ab `TRIAL_MIN_ACCOUNT_AGE_DAYS` (Default 7).
   Am Ende läuft die Lizenz einfach ab wie jede andere (`license_expired`, Gate zu, Spieler fliegen);
-  das ist so gewollt, die Server-Owner sind selbst zuständig. **Das Kampagnenende steht an drei
-  Stellen** und muss bei einer Verlängerung gemeinsam wandern: `TRIAL_CAMPAIGN_ENDS_AT` im Panel,
-  `TRIAL_ENDS_AT` in `discord-bot/src/support-knowledge.js` (danach sagt der Bot „Testphase beendet“,
-  ohne Neustart, und `/licensede` und `/licenseen` lassen den Trial-Satz weg) und der feste Text
-  „free until October 31“ in `trial-service.js` (Trial-Panel im Discord).
+  das ist so gewollt, die Server-Owner sind selbst zuständig.
+  **Verlängert bis Silvester (Owner-Entscheidung 2026-10-27):** Dankeschön an die Community, die
+  Beta-Phase endet nach Neujahr, danach wahrscheinlich ein Sale (angekündigt ohne Datum oder
+  Betrag; das Bot-Wissen nennt es genauso, ein Test verbietet Zahlen in dem Satz). Am selben Tag
+  ausgerollt: `TRIAL_CAMPAIGN_ENDS_AT` steht in den `.env.production` der laufenden Releases (Deploys
+  kopieren die Env des laufenden Server-Release), nur `server` neu erstellt, und die 52 schon
+  eingelösten Kampagnen-Lizenzen plus 67 Trial-Keys per DB von 31.10. auf 31.12. gesetzt (Backup
+  `/srv/wails-panel/backups/trial-extend-20261027T152127Z.dump.gz`). **Eine Lizenz trägt ihr Ende ab
+  dem Einlösen selbst**: eine Verlängerung braucht immer auch dieses DB-Update, sonst laufen die
+  bestehenden Trials zum alten Datum ab. **Das Datum steht an zwei Stellen:** `DEFAULT_CAMPAIGN_ENDS_AT`
+  in `trial-keys.ts` (in Prod gewinnt die Env) und `TRIAL_ENDS_AT`/`TRIAL_END_EN`/`TRIAL_END_DE` in
+  `discord-bot/src/support-knowledge.js`; `support-knowledge.test.js` vergleicht beide und die
+  Datumstexte. Alles, was der Bot zur Testphase sagt (Wissen, `/licensede`, `/licenseen`, Trial-Panel),
+  leitet sich daraus ab. **Das Trial-Panel im Discord pflegt sich selbst:** der Bot merkt sich jedes
+  gepostete Panel in `data/trial-panels.json` (ein älteres findet er einmalig per Scan der lesbaren
+  Textkanäle), bringt es beim Start und alle 10 min auf den Stand der Kampagne und schaltet den Button
+  nach dem Ende ab („Trial ended“). Ein nicht editierbares Panel bleibt in der Liste und wird erneut
+  versucht, ein gelöschtes fällt raus.
 - **Support nur noch über Discord (Owner-Entscheidung 2026-10-04).** Panel-Chat und Panel-Tickets
   sind entfernt (Seiten, Sidebar, Routen, Cleanup-Job). Die Tabellen `Ticket`/`TicketMessage`/
   `TicketTranscript`/`ChatMessage` und `User.chatMutedUntil` bleiben in der DB (Regel 4: keine
