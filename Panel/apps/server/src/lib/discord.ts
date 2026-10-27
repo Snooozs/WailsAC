@@ -119,6 +119,7 @@ type DiscordApiRole = { id: string; name: string; color: number; position: numbe
 
 export type DiscordProfile = Omit<AdminCustomerDiscord, "id" | "createdAt">;
 
+const DISCORD_IMAGE_HASH_REGEX = /^(?:a_)?[a-f0-9]{32}$/;
 const GUILD_ROLES_TTL_MS = 5 * 60_000;
 let guildRolesCache: { guildId: string; at: number; roles: DiscordApiRole[] } | null = null;
 
@@ -191,8 +192,12 @@ export async function lookupDiscordProfile(discordId: string): Promise<DiscordPr
       status,
       displayName: member?.nick?.trim() || user.global_name || user.username,
       username: user.username,
-      avatarUrl: discordAvatarUrl(user.id, user.avatar),
-      bannerUrl: user.banner ? `https://cdn.discordapp.com/banners/${user.id}/${user.banner}.png?size=600` : null,
+      avatarUrl: discordAvatarUrl(discordId, user.avatar),
+      // The banner ends up in a CSS url(), so only a well-formed image hash is built into it.
+      bannerUrl:
+        user.banner && DISCORD_IMAGE_HASH_REGEX.test(user.banner)
+          ? `https://cdn.discordapp.com/banners/${discordId}/${user.banner}.png?size=600`
+          : null,
       accentColor: discordColorHex(user.accent_color),
       badges: discordBadgesFromFlags(user.public_flags),
       joinedGuildAt: validIsoDate(member?.joined_at),

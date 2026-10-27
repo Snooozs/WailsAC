@@ -1,5 +1,6 @@
 import type { Server } from "node:http";
 import express from "express";
+import type { AdminCustomerDetail, AdminCustomerList } from "@wails/types";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const { dbMock, lookupDiscordProfileMock, serverCountryMock } = vi.hoisted(() => ({
@@ -111,7 +112,7 @@ describe("GET /admin/customers", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    const body = await response.json();
+    const body = (await response.json()) as AdminCustomerList;
     expect(body.customers).toEqual([
       {
         id: "user-1",
@@ -164,12 +165,12 @@ describe("GET /admin/customers", () => {
     );
     const baseUrl = await startServer();
 
-    const byServer = await (await fetch(`${baseUrl}/admin/customers?q=roleplay`)).json();
-    expect(byServer.customers[0].matchedBy).toEqual({ field: "Server name", value: "Alpha Roleplay" });
+    const byServer = (await (await fetch(`${baseUrl}/admin/customers?q=roleplay`)).json()) as AdminCustomerList;
+    expect(byServer.customers[0]?.matchedBy).toEqual({ field: "Server name", value: "Alpha Roleplay" });
 
     dbMock.session.findMany.mockResolvedValue([{ userId: "user-1", ipAddress: "198.51.100.20" }, { userId: "other", ipAddress: "198.51.100.21" }]);
-    const byIp = await (await fetch(`${baseUrl}/admin/customers?q=198.51.100`)).json();
-    expect(byIp.customers[0].matchedBy).toEqual({ field: "Customer IP", value: "198.51.100.20" });
+    const byIp = (await (await fetch(`${baseUrl}/admin/customers?q=198.51.100`)).json()) as AdminCustomerList;
+    expect(byIp.customers[0]?.matchedBy).toEqual({ field: "Customer IP", value: "198.51.100.20" });
     expect(dbMock.session.findMany).toHaveBeenCalledWith(
       expect.objectContaining({ where: { userId: { in: ["user-1"] }, ipAddress: { contains: "198.51.100" } } }),
     );
@@ -311,7 +312,7 @@ describe("GET /admin/customers/:userId", () => {
     const response = await fetch(`${baseUrl}/admin/customers/user-1`);
 
     expect(response.status).toBe(200);
-    const body = await response.json();
+    const body = (await response.json()) as AdminCustomerDetail;
     expect(body.user).toEqual({
       id: "user-1",
       username: "alpha",
@@ -328,7 +329,7 @@ describe("GET /admin/customers/:userId", () => {
       displayName: "Alpha",
       roles: [{ id: "r1", name: "Customer", color: "#2ecc71" }],
     });
-    expect(body.discord.createdAt).toBe(new Date(Number(BigInt("1263091979307454496") >> 22n) + 1_420_070_400_000).toISOString());
+    expect(body.discord?.createdAt).toBe(new Date(Number(BigInt("1263091979307454496") >> 22n) + 1_420_070_400_000).toISOString());
     expect(body.sessions).toEqual({
       open: 2,
       lastLoginAt: now.toISOString(),
@@ -417,7 +418,7 @@ describe("GET /admin/customers/:userId", () => {
     });
     const baseUrl = await startServer();
 
-    const body = await (await fetch(`${baseUrl}/admin/customers/user-1`)).json();
+    const body = (await (await fetch(`${baseUrl}/admin/customers/user-1`)).json()) as AdminCustomerDetail;
 
     expect(body.discord).toBeNull();
     expect(lookupDiscordProfileMock).not.toHaveBeenCalled();
@@ -428,7 +429,7 @@ describe("GET /admin/customers/:userId", () => {
     dbMock.session.findMany.mockResolvedValue([]);
     const baseUrl = await startServer();
 
-    const body = await (await fetch(`${baseUrl}/admin/customers/user-1`)).json();
+    const body = (await (await fetch(`${baseUrl}/admin/customers/user-1`)).json()) as AdminCustomerDetail;
 
     expect(body.servers).toEqual([]);
     expect(body.sessions).toMatchObject({ lastLoginAt: null, lastLoginIp: null });
