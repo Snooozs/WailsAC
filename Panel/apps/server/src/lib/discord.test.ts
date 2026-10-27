@@ -115,7 +115,7 @@ describe("Discord customer profile", () => {
     username: "customer",
     global_name: "Customer",
     avatar: "avatar_hash",
-    banner: "banner_hash",
+    banner: "0123456789abcdef0123456789abcdef",
     accent_color: 0x5865f2,
     public_flags: (1 << 9) | (1 << 22),
   };
@@ -154,7 +154,7 @@ describe("Discord customer profile", () => {
       displayName: "Customer",
       username: "customer",
       avatarUrl: `https://cdn.discordapp.com/avatars/${customerId}/avatar_hash.png`,
-      bannerUrl: `https://cdn.discordapp.com/banners/${customerId}/banner_hash.png?size=600`,
+      bannerUrl: `https://cdn.discordapp.com/banners/${customerId}/0123456789abcdef0123456789abcdef.png?size=600`,
       accentColor: "#5865f2",
       roles: [],
       joinedGuildAt: null,
@@ -228,6 +228,27 @@ describe("Discord customer profile", () => {
 
     const roleRequests = fetchMock.mock.calls.filter(([url]) => String(url).endsWith(`/guilds/${guildId}/roles`));
     expect(roleRequests).toHaveLength(1);
+  });
+
+  it("drops a banner hash that is not a Discord image hash", async () => {
+    vi.stubEnv("DISCORD_BOT_TOKEN", "bot-token");
+    vi.stubEnv("DISCORD_GUILD_ID", "");
+    vi.stubGlobal("fetch", routeFetch({
+      [`/users/${customerId}`]: () => json({ ...apiUser, banner: 'x") , url("https://evil.example/a.png' }),
+    }));
+
+    await expect(lookupDiscordProfile(customerId)).resolves.toMatchObject({ bannerUrl: null });
+  });
+
+  it("keeps an animated banner hash", async () => {
+    vi.stubEnv("DISCORD_BOT_TOKEN", "bot-token");
+    vi.stubEnv("DISCORD_GUILD_ID", "");
+    const hash = `a_${"0123456789abcdef".repeat(2)}`;
+    vi.stubGlobal("fetch", routeFetch({ [`/users/${customerId}`]: () => json({ ...apiUser, banner: hash }) }));
+
+    await expect(lookupDiscordProfile(customerId)).resolves.toMatchObject({
+      bannerUrl: `https://cdn.discordapp.com/banners/${customerId}/${hash}.png?size=600`,
+    });
   });
 
   it("reports an unknown Discord account as unavailable", async () => {

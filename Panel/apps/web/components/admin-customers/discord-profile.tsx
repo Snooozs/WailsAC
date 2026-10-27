@@ -13,6 +13,11 @@ import type { AdminCustomerDiscord } from "@/lib/types";
 import { fmtDate } from "./format";
 
 const BOOST_COLOR = "#f47fff";
+const HEX_COLOR = /^#[0-9a-f]{6}$/i;
+// Same shape the server builds; anything else never reaches a CSS url().
+const BANNER_URL = /^https:\/\/cdn\.discordapp\.com\/banners\/\d{17,20}\/(?:a_)?[a-f0-9]{32}\.png\?size=600$/;
+
+const safeColor = (color: string | null) => (color && HEX_COLOR.test(color) ? color : null);
 const CARD_LABEL = "text-[11px] font-semibold tracking-wide text-muted-foreground uppercase";
 
 const BADGE_STYLES: Record<string, { color: string; icon: LucideIcon }> = {
@@ -27,9 +32,10 @@ const BADGE_STYLES: Record<string, { color: string; icon: LucideIcon }> = {
 const DEFAULT_BADGE_STYLE = { color: "#94a3b8", icon: Sparkles };
 
 export function RoleChip({ name, color }: { name: string; color: string | null }) {
+  const dot = safeColor(color);
   return (
     <span className="inline-flex items-center gap-1.5 rounded-md border bg-muted/40 px-2 py-0.5 text-xs">
-      <span className="size-2.5 rounded-full bg-muted-foreground/60" style={color ? { background: color } : undefined} />
+      <span className="size-2.5 rounded-full bg-muted-foreground/60" style={dot ? { background: dot } : undefined} />
       {name}
     </span>
   );
@@ -66,7 +72,8 @@ function DiscordProfileCard({
   onCopy: (value: string) => void;
 }) {
   const name = discord.displayName ?? fallbackName;
-  const accent = discord.accentColor ?? "#e5484d";
+  const accent = safeColor(discord.accentColor) ?? "#e5484d";
+  const banner = discord.bannerUrl && BANNER_URL.test(discord.bannerUrl) ? discord.bannerUrl : null;
   const note = discordStatusNote(discord.status);
   const badges = discord.badges.map((badge) => ({ label: badge.label, ...(BADGE_STYLES[badge.key] ?? DEFAULT_BADGE_STYLE) }));
   if (discord.boostingSince) badges.push({ label: "Server Booster", color: BOOST_COLOR, icon: Rocket });
@@ -76,8 +83,8 @@ function DiscordProfileCard({
       <div
         className="relative h-24 bg-cover bg-center"
         style={
-          discord.bannerUrl
-            ? { backgroundImage: `url("${discord.bannerUrl}")` }
+          banner
+            ? { backgroundImage: `url("${banner}")` }
             : { background: `linear-gradient(135deg, ${accent}, ${accent}55)` }
         }
       >
@@ -90,7 +97,7 @@ function DiscordProfileCard({
             variant="secondary"
             aria-label="Open in Discord"
             nativeButton={false}
-            render={<a href={`https://discord.com/users/${discord.id}`} target="_blank" rel="noreferrer noopener" />}
+            render={<a href={`https://discord.com/users/${encodeURIComponent(discord.id)}`} target="_blank" rel="noreferrer noopener" />}
           >
             <ExternalLink />
           </Button>
