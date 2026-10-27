@@ -5694,7 +5694,8 @@ local function checkForUpdate()
     for _, f in ipairs(validatedFiles) do
         local originalReadOk, original = pcall(trustedLoadResourceFile, resourceName, f.path)
         if not originalReadOk or type(original) ~= 'string' then
-            logDev('update snapshot failed for ' .. f.path .. '; active files left untouched')
+            logWarn('Update snapshot failed for ' .. f.path
+                .. ' (file missing or unreadable); active files left untouched.')
             return false, false
         end
         originalFiles[f.path] = original
@@ -5705,9 +5706,9 @@ local function checkForUpdate()
             f.content
         )
         if not staged then
-            logDev(
-                'update staging failed for ' .. f.path .. ' (' .. tostring(stageError)
-                    .. '); active files left untouched'
+            logWarn(
+                'Update staging failed for ' .. f.path .. ' (' .. tostring(stageError)
+                    .. '); active files left untouched. Check free disk space and write permissions.'
             )
             return false, false
         end
@@ -5717,7 +5718,7 @@ local function checkForUpdate()
             stagePath
         )
         if not stageReadOk or stageReadback ~= f.content then
-            logDev('update staging readback changed for ' .. f.path .. '; active files left untouched')
+            logWarn('Update staging readback changed for ' .. f.path .. '; active files left untouched.')
             return false, false
         end
         stagedFiles[f.path] = stageReadback
@@ -5742,8 +5743,8 @@ local function checkForUpdate()
                     true
                 )
             end
-            logDev(
-                'update activation failed for ' .. f.path .. ' ('
+            logWarn(
+                'Update activation failed for ' .. f.path .. ' ('
                     .. tostring(activationError) .. '); rollback=' .. tostring(rollbackOk)
             )
             return false, false
@@ -5769,8 +5770,8 @@ local function checkForUpdate()
                     true
                 )
             end
-            logDev(
-                'update final-set verification failed for ' .. f.path
+            logWarn(
+                'Update final verification failed for ' .. f.path
                     .. '; rollback=' .. tostring(rollbackOk)
             )
             return false, false

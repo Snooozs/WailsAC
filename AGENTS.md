@@ -5907,6 +5907,12 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
   `fxmanifest.lua` (und damit die sichtbare Zielversion) wird absichtlich zuletzt geschrieben,
   damit ein Host-Abbruch vor dem Commit beim nächsten Boot erneut ein Update anfordert. Die
   Stage-Dateien sind nicht ausführbar und werden weder committed noch in `dist/` kopiert.
+  **Lokale Fehler nach dem Download sind normale Konsolenwarnungen (2026-10-27).** Snapshot, Staging,
+  Stage-Readback, Aktivierung und Endprüfung schreiben `Update … failed for <Datei> (<Grund>)` per
+  `logWarn`, nicht mehr nur ins DevMode-Log. Vorher sah ein Kunde nur „signed update preflight
+  unavailable“ in einer Schleife (Ticket 2026-10-27: 0.5.00 lud, wurde aber nie geschrieben, Grund nur mit
+  DevMode sichtbar). Abgelehnte Server-Antworten (Format, Version) bleiben `logDev`. Test: Updater-Vektor in
+  `test-resource-artifact.mjs` (alle fünf Stellen, je eine Mutation zurück auf `logDev` abgelehnt).
 - **Die Größe des signierten Bundles ist ein Vertrag zwischen vier Stellen.** Das komplette
   obfuskierte Resource-Set reist in genau einer WebSocket-Nachricht, und drei Resource-Konstanten
   entscheiden, ob sie ankommt: `MAX_INGRESS_WS_MESSAGE_BYTES` (32 MiB, zugleich `maxPayload` des

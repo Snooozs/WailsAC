@@ -104,6 +104,10 @@ local activationFailureConsumed = false
 local saveCalls = 0
 local ensureCalls = 0
 local hardLocks = {}
+local warnings = {}
+local loadCounts = {}
+local corruptPath = nil
+local corruptFromLoad = nil
 
 local function resetStorage()
     storage = {}
@@ -126,6 +130,24 @@ local function resetStorage()
     saveCalls = 0
     ensureCalls = 0
     hardLocks = {}
+    warnings = {}
+    loadCounts = {}
+    corruptPath = nil
+    corruptFromLoad = nil
+end
+
+local function warned(phase, filePath)
+    for _, message in ipairs(warnings) do
+        if message:find(phase, 1, true) and message:find(filePath, 1, true) then return true end
+    end
+    return false
+end
+
+local function warnedAboutFailure()
+    for _, message in ipairs(warnings) do
+        if message:find('failed', 1, true) or message:find('changed', 1, true) then return true end
+    end
+    return false
 end
 
 local function newFiles(version)
@@ -157,6 +179,8 @@ local function trustedSaveResourceFile(_, filePath, content)
 end
 
 local function trustedLoadResourceFile(_, filePath)
+    loadCounts[filePath] = (loadCounts[filePath] or 0) + 1
+    if filePath == corruptPath and loadCounts[filePath] >= corruptFromLoad then return 'corrupt' end
     return storage[filePath]
 end
 
@@ -169,7 +193,7 @@ local function ingress()
 end
 
 local function logDev() end
-local function logWarn() end
+local function logWarn(message) warnings[#warnings + 1] = tostring(message) end
 local function logOk() end
 local function lockProtectionGate(reason)
     hardLocks[#hardLocks + 1] = reason
@@ -192,6 +216,16 @@ for _, file in ipairs(updateResult.files) do
     assert(storage[file.path] == file.content)
     assert(storage[file.path .. '.wails-update-stage'] == file.content)
 end
+assert(not warnedAboutFailure(), 'a successful update must not warn about a failure')
+
+-- Every local failure after the download must reach the console without DevMode, naming the file.
+resetStorage()
+updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
+storage['web/ui.html'] = nil
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == false)
+assert(saveCalls <= 2)
+assert(warned('snapshot failed', 'web/ui.html'), 'snapshot failure must be a console warning')
 
 resetStorage()
 updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
@@ -202,6 +236,19 @@ assert(ensureCalls == 0)
 for _, file in ipairs(updateResult.files) do
     assert(storage[file.path] == 'old:' .. file.path)
 end
+assert(warned('staging failed', 'web/ui.html'), 'staging failure must be a console warning')
+assert(warned('write_failed', 'web/ui.html'), 'the warning must carry the write error')
+
+resetStorage()
+updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
+corruptPath = 'web/ui.js.wails-update-stage'
+corruptFromLoad = 2
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == false)
+for _, file in ipairs(updateResult.files) do
+    assert(storage[file.path] == 'old:' .. file.path)
+end
+assert(warned('staging readback changed', 'web/ui.js'), 'a changed stage readback must be a console warning')
 
 resetStorage()
 updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
@@ -214,6 +261,17 @@ assert(#hardLocks == 0)
 for _, file in ipairs(updateResult.files) do
     assert(storage[file.path] == 'old:' .. file.path)
 end
+assert(warned('activation failed', 'web/ui.js'), 'activation failure must be a console warning')
+
+resetStorage()
+updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
+corruptPath = 'stuff/shared/shared.js'
+corruptFromLoad = 3
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == false)
+assert(ensureCalls == 0)
+assert(warned('final verification failed', 'stuff/shared/shared.js'),
+    'final verification failure must be a console warning')
 
 resetStorage()
 updateResult = { ok = true, upToDate = false, version = '0.2.3', files = newFiles('0.2.2') }
