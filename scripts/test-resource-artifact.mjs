@@ -108,6 +108,17 @@ local warnings = {}
 local loadCounts = {}
 local corruptPath = nil
 local corruptFromLoad = nil
+local failStageOnlyForUpdate = false
+local probeSaves = 0
+local ingressCalls = 0
+local notices = {}
+local clock = 1000
+local function GetGameTimer() return clock end
+WailsSessionSecurityPrivate.timerElapsed = function(later, earlier) return math.max(0, later - earlier) end
+WailsSessionSecurityPrivate.emitSupportNotice = function(category, message)
+    notices[#notices + 1] = { category = category, message = message }
+    return true
+end
 
 local function resetStorage()
     storage = {}
@@ -134,6 +145,16 @@ local function resetStorage()
     loadCounts = {}
     corruptPath = nil
     corruptFromLoad = nil
+    failStageOnlyForUpdate = false
+    probeSaves = 0
+    ingressCalls = 0
+    notices = {}
+    WailsSessionSecurityPrivate.controlPlaneSessionMode = nil
+    local writeState = WailsSessionSecurityPrivate.updateWriteState
+    if writeState then
+        writeState.probeAt, writeState.failedAt, writeState.failedVersion = nil, nil, nil
+        writeState.warnedAt = {}
+    end
 end
 
 local function warned(phase, filePath)
@@ -165,8 +186,9 @@ local function newFiles(version)
 end
 
 local function trustedSaveResourceFile(_, filePath, content)
-    saveCalls = saveCalls + 1
-    if filePath == failStagePath then return false end
+    local probe = content:sub(1, 17) == 'wails write probe'
+    if probe then probeSaves = probeSaves + 1 else saveCalls = saveCalls + 1 end
+    if filePath == failStagePath and (not failStageOnlyForUpdate or not probe) then return false end
     if filePath == failActivationPath
         and content == 'new:' .. filePath
         and not activationFailureConsumed
@@ -185,6 +207,7 @@ local function trustedLoadResourceFile(_, filePath)
 end
 
 local function callIngress()
+    ingressCalls = ingressCalls + 1
     return updateResult
 end
 
@@ -242,7 +265,8 @@ assert(warned('write_failed', 'web/ui.html'), 'the warning must carry the write 
 resetStorage()
 updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
 corruptPath = 'web/ui.js.wails-update-stage'
-corruptFromLoad = 2
+-- The write probe reads this stage path back first, staging reads it twice after that.
+corruptFromLoad = 3
 scheduled, complete = checkForUpdate()
 assert(scheduled == false and complete == false)
 for _, file in ipairs(updateResult.files) do
@@ -279,6 +303,63 @@ scheduled, complete = checkForUpdate()
 assert(scheduled == false and complete == false)
 assert(saveCalls == 0)
 
+-- An update-only session whose folder is not writable never downloads the bundle it cannot install.
+resetStorage()
+WailsSessionSecurityPrivate.controlPlaneSessionMode = 'update_only'
+updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
+failStagePath = 'stuff/client/client.lua.wails-update-stage'
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == false)
+assert(ingressCalls == 0, 'an update-only session must not download an update it cannot write')
+assert(warned('cannot write its own files', 'stuff/client/client.lua.wails-update-stage'))
+assert(warned('write_failed', 'not downloaded until this is fixed'))
+assert(#notices == 1 and notices[1].category == 'Resource update', 'the panel gets one notice')
+for _, file in ipairs(updateResult.files) do assert(storage[file.path] == 'old:' .. file.path) end
+-- Inside the probe cache window: no new probe writes, no repeated warning.
+local probesBefore, warningsBefore = probeSaves, #warnings
+clock = clock + 1000
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == false and ingressCalls == 0)
+assert(probeSaves == probesBefore, 'the probe result is cached briefly')
+assert(#warnings == warningsBefore, 'the warning is throttled')
+-- Once the folder is writable again and the cache expired, the update proceeds normally.
+failStagePath = nil
+clock = clock + 20000
+scheduled, complete = checkForUpdate()
+assert(scheduled == true and complete == true and ingressCalls == 1)
+
+-- A full session keeps its normal check when the folder is not writable: an up-to-date server boots.
+resetStorage()
+updateResult = { ok = true, upToDate = true }
+failStagePath = 'fxmanifest.lua.wails-update-stage'
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == true, 'an up-to-date server is not held back by the probe')
+assert(ingressCalls == 1)
+assert(warned('Updates and saved bans fail', 'fxmanifest.lua.wails-update-stage'))
+
+-- A failure after the download pauses further downloads instead of fetching the bundle again at once.
+resetStorage()
+updateResult = { ok = true, upToDate = false, version = '0.2.2', files = newFiles('0.2.2') }
+failStagePath = 'web/ui.js.wails-update-stage'
+failStageOnlyForUpdate = true
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == false and ingressCalls == 1)
+assert(warned('staging failed', 'web/ui.js'))
+assert(#notices == 1 and notices[1].category == 'Resource update')
+clock = clock + 60000
+scheduled, complete = checkForUpdate()
+assert(scheduled == false and complete == false)
+assert(ingressCalls == 1, 'the same update must not be downloaded again right away')
+assert(warned('downloaded again in 4 minute', '0.2.2'))
+local backoffWarnings = #warnings
+clock = clock + 60000
+scheduled, complete = checkForUpdate()
+assert(ingressCalls == 1 and #warnings == backoffWarnings, 'the pause warning is throttled')
+failStagePath = nil
+clock = clock + 180000
+scheduled, complete = checkForUpdate()
+assert(scheduled == true and complete == true and ingressCalls == 2, 'the pause ends after five minutes')
+
 local sparse = newFiles('0.2.2')
 sparse[2] = nil
 local validated = validateUpdateFiles(sparse)
@@ -296,6 +377,16 @@ const runError = runStatus === lua.LUA_OK ? "" : to_jsstring(lua.lua_tostring(vm
 assert.equal(runStatus, lua.LUA_OK, `updater vector must run: ${runError}`);
 assert.equal(lua.lua_toboolean(vm, -1), true);
 lua.lua_close(vm);
+
+// An update-only session may send exactly one log category; server.lua and the panel must agree on it.
+const wsProtocol = read("Panel/apps/ingress-api/src/ws-protocol.ts");
+const panelUpdateCategory = /UPDATE_ONLY_NOTICE_CATEGORY = "([^"]+)"/.exec(wsProtocol)?.[1];
+const resourceUpdateCategory = /UPDATE_NOTICE_CATEGORY = '([^']+)'/.exec(server)?.[1];
+assert.ok(panelUpdateCategory, "ws-protocol.ts must define UPDATE_ONLY_NOTICE_CATEGORY");
+assert.equal(resourceUpdateCategory, panelUpdateCategory,
+  "server.lua's update notice category must match what the panel accepts on an update-only session");
+assert.match(server, /local function checkForUpdate\(\)\s*\n\s*if not WailsSessionSecurityPrivate\.updateDownloadAllowed\(GetGameTimer\(\)\) then return false, false end/,
+  "the write probe and the pause run before the bundle is requested");
 
 const luraphPaths = [
   "stuff/client/client.lua",

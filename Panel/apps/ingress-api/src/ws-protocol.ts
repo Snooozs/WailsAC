@@ -82,6 +82,18 @@ export type IncomingMessageParseResult =
         | "invalid_request_id";
     };
 
+/** The one non-update message an update-only session may send: a single warning line saying why
+ * the resource cannot install its update (it cannot write its own files). server.lua's
+ * UPDATE_NOTICE_CATEGORY must stay this exact string. */
+export const UPDATE_ONLY_NOTICE_CATEGORY = "Resource update";
+
+export function isUpdateOnlyNotice(message: IncomingMessage): boolean {
+  if (message.type !== "logs" || !isPlainObject(message.payload)) return false;
+  const logs = message.payload.logs;
+  if (!Array.isArray(logs) || logs.length !== 1 || !isPlainObject(logs[0])) return false;
+  return logs[0].category === UPDATE_ONLY_NOTICE_CATEGORY && logs[0].severity === "warning";
+}
+
 /** Two narrow large-frame exceptions exist: boot integrity and the confirmed one-shot evidence
  * upload. Every routine message remains capped at 512 KiB; legacy evidence chunks keep their
  * still-smaller dedicated ceiling. */

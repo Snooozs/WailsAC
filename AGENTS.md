@@ -5941,6 +5941,27 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
   unavailable“ in einer Schleife (Ticket 2026-10-27: 0.5.00 lud, wurde aber nie geschrieben, Grund nur mit
   DevMode sichtbar). Abgelehnte Server-Antworten (Format, Version) bleiben `logDev`. Test: Updater-Vektor in
   `test-resource-artifact.mjs` (alle fünf Stellen, je eine Mutation zurück auf `logDev` abgelehnt).
+  **Schreibprobe und Pause statt Download-Schleife (2026-10-27, nie auf einem FXServer gelaufen).** Ein
+  lokaler Fehler galt als `signed update preflight unavailable`, der Recovery-Backoff (250 ms bis 15 s)
+  lud das ganze Bundle sofort neu; das Panel-Budget `getUpdate` (2/min pro Socket) trennte beim dritten
+  Mal mit 1008, und jeder Download hielt den Server-Thread 0,7–1,5 s an. Jetzt prüft
+  `updateDownloadAllowed` vor `getUpdate`: (1) Nach einem lokalen Fehler nach dem Download (Snapshot,
+  Staging, Readback, Aktivierung, Endprüfung) lädt der Server 5 min lang nichts (`updateWriteState.backoffMs`,
+  nur im Speicher, ein Neustart hebt sie auf; die Version kennt er erst nach dem Download, die Pause gilt
+  deshalb für jedes Update). (2) Die Schreibprobe schreibt einen kurzen Text in alle neun
+  `*.wails-update-stage`-Pfade (die liegen nach jedem Update ohnehin herum, nur das Staging liest sie) und
+  liest ihn zurück, Ergebnis 15 s gecacht. Scheitert sie in einer `update_only`-Session, wird nicht geladen;
+  in einer vollen Session läuft `getUpdate` wie bisher (ein aktueller Server mit schreibgeschütztem Ordner
+  bootet weiter), es gibt nur die Warnung, dass Updates und gespeicherte Bans scheitern. Beide Wege geben
+  `(false, false)` zurück, also denselben Gate-Pfad wie ein gescheitertes Staging; einzige Abweichung: eine
+  `update_only`-Session ohne signiertes Bundle landet bei nicht beschreibbarem Ordner in
+  `enterOfflineModeOrLockGate` statt im harten Lock (Gate in beiden Fällen zu). Konsole und Panel-Notiz
+  (Kategorie `Resource update`) höchstens einmal pro Art und 5 min. **Panel-Seite:** In einer
+  `update_only`-Session lehnte der Ingress alles außer `getUpdate` ab, also kam keine Notiz an. Jetzt lässt
+  `isUpdateOnlyNotice` (`ws-protocol.ts`) genau eine `logs`-Zeile mit Severity `warning` und Kategorie
+  `UPDATE_ONLY_NOTICE_CATEGORY` durch; `test-resource-artifact.mjs` vergleicht sie mit `server.lua`s
+  `UPDATE_NOTICE_CATEGORY`. Reihenfolge egal: ein altes Panel lehnt die Zeile ab wie bisher. Tests:
+  Updater-Vektor (Probe, Cache, Drosselung, Pause, zwei Mutationen abgelehnt), `ws-protocol.test.ts`.
 - **Die Größe des signierten Bundles ist ein Vertrag zwischen vier Stellen.** Das komplette
   obfuskierte Resource-Set reist in genau einer WebSocket-Nachricht, und drei Resource-Konstanten
   entscheiden, ob sie ankommt: `MAX_INGRESS_WS_MESSAGE_BYTES` (32 MiB, zugleich `maxPayload` des

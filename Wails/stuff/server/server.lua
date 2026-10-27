@@ -5669,7 +5669,94 @@ WailsSessionSecurityPrivate.rollbackActivatedUpdate = function(originalFiles, at
     return rollbackOk, rollbackFailure
 end
 
+WailsSessionSecurityPrivate.UPDATE_NOTICE_CATEGORY = 'Resource update'
+WailsSessionSecurityPrivate.updateWriteState = {
+    probeTtlMs = 15000,
+    backoffMs = 300000,
+    warnIntervalMs = 300000,
+    probeAt = nil,
+    probeOk = nil,
+    probePath = nil,
+    probeError = nil,
+    failedAt = nil,
+    failedVersion = nil,
+    warnedAt = {},
+}
+
+WailsSessionSecurityPrivate.warnUpdateWrite = function(now, kind, consoleText, panelText)
+    local state = WailsSessionSecurityPrivate.updateWriteState
+    local last = state.warnedAt[kind]
+    if last and WailsSessionSecurityPrivate.timerElapsed(now, last) < state.warnIntervalMs then return false end
+    state.warnedAt[kind] = now
+    logWarn(consoleText)
+    WailsSessionSecurityPrivate.emitSupportNotice(WailsSessionSecurityPrivate.UPDATE_NOTICE_CATEGORY, panelText)
+    return true
+end
+
+WailsSessionSecurityPrivate.probeUpdateWritable = function(now)
+    local state = WailsSessionSecurityPrivate.updateWriteState
+    if state.probeAt and WailsSessionSecurityPrivate.timerElapsed(now, state.probeAt) < state.probeTtlMs then
+        return state.probeOk, state.probePath, state.probeError
+    end
+    local content = 'wails write probe ' .. tostring(now) .. '\n'
+    local writable, failedPath, failedError = true, nil, nil
+    for _, path in ipairs(UPDATE_REQUIRED_FILES) do
+        local stagePath = path .. '.wails-update-stage'
+        local written, writeError = WailsSessionSecurityPrivate.writeUpdateFileExactly(stagePath, content)
+        if not written then
+            writable, failedPath, failedError = false, stagePath, writeError
+            break
+        end
+    end
+    state.probeAt, state.probeOk, state.probePath, state.probeError = now, writable, failedPath, failedError
+    return writable, failedPath, failedError
+end
+
+WailsSessionSecurityPrivate.recordUpdateWriteFailure = function(version)
+    local state = WailsSessionSecurityPrivate.updateWriteState
+    state.failedAt = GetGameTimer()
+    state.failedVersion = tostring(version)
+    state.probeAt = nil
+    WailsSessionSecurityPrivate.emitSupportNotice(
+        WailsSessionSecurityPrivate.UPDATE_NOTICE_CATEGORY,
+        'A downloaded update could not be written on this server. Free disk space and make sure the user'
+            .. ' running FXServer owns the Wails folder; Wails retries in a few minutes.'
+    )
+end
+
+WailsSessionSecurityPrivate.updateDownloadAllowed = function(now)
+    local state = WailsSessionSecurityPrivate.updateWriteState
+    if state.failedAt then
+        local waited = WailsSessionSecurityPrivate.timerElapsed(now, state.failedAt)
+        if waited < state.backoffMs then
+            WailsSessionSecurityPrivate.warnUpdateWrite(now, 'backoff', (
+                'Update %s could not be written, so it is downloaded again in %d minute(s). Restart FXServer'
+                    .. ' after fixing disk space or folder permissions to retry right away.'
+            ):format(state.failedVersion, math.ceil((state.backoffMs - waited) / 60000)),
+                'A downloaded update could not be written on this server; Wails retries in a few minutes.')
+            return false
+        end
+        state.failedAt, state.failedVersion = nil, nil
+    end
+    local writable, failedPath, failedError = WailsSessionSecurityPrivate.probeUpdateWritable(now)
+    if writable then return true end
+    local updateOnly = WailsSessionSecurityPrivate.controlPlaneSessionMode == 'update_only'
+    WailsSessionSecurityPrivate.warnUpdateWrite(now, 'probe', (
+        'Wails cannot write its own files (%s: %s). %s Free disk space and make sure the user running'
+            .. ' FXServer owns the Wails folder.'
+    ):format(
+        tostring(failedPath),
+        tostring(failedError),
+        updateOnly and 'The required signed update is not downloaded until this is fixed.'
+            or 'Updates and saved bans fail until this is fixed.'
+    ), 'Wails cannot write its own files on this server, so updates cannot be installed and bans cannot'
+        .. ' be saved. Free disk space and make sure the user running FXServer owns the Wails folder,'
+        .. ' then restart.')
+    return not updateOnly
+end
+
 local function checkForUpdate()
+    if not WailsSessionSecurityPrivate.updateDownloadAllowed(GetGameTimer()) then return false, false end
     local result = callIngress(function(currentVersion, requestId)
         ingress():wailsGetUpdate(currentVersion, requestId)
     end, 130000, WAILS_VERSION)
@@ -5717,6 +5804,7 @@ local function checkForUpdate()
         if not originalReadOk or type(original) ~= 'string' then
             logWarn('Update snapshot failed for ' .. f.path
                 .. ' (file missing or unreadable); active files left untouched.')
+            WailsSessionSecurityPrivate.recordUpdateWriteFailure(result.version)
             return false, false
         end
         originalFiles[f.path] = original
@@ -5731,6 +5819,7 @@ local function checkForUpdate()
                 'Update staging failed for ' .. f.path .. ' (' .. tostring(stageError)
                     .. '); active files left untouched. Check free disk space and write permissions.'
             )
+            WailsSessionSecurityPrivate.recordUpdateWriteFailure(result.version)
             return false, false
         end
         local stageReadOk, stageReadback = pcall(
@@ -5740,6 +5829,7 @@ local function checkForUpdate()
         )
         if not stageReadOk or stageReadback ~= f.content then
             logWarn('Update staging readback changed for ' .. f.path .. '; active files left untouched.')
+            WailsSessionSecurityPrivate.recordUpdateWriteFailure(result.version)
             return false, false
         end
         stagedFiles[f.path] = stageReadback
@@ -5768,6 +5858,7 @@ local function checkForUpdate()
                 'Update activation failed for ' .. f.path .. ' ('
                     .. tostring(activationError) .. '); rollback=' .. tostring(rollbackOk)
             )
+            WailsSessionSecurityPrivate.recordUpdateWriteFailure(result.version)
             return false, false
         end
     end
@@ -5795,6 +5886,7 @@ local function checkForUpdate()
                 'Update final verification failed for ' .. f.path
                     .. '; rollback=' .. tostring(rollbackOk)
             )
+            WailsSessionSecurityPrivate.recordUpdateWriteFailure(result.version)
             return false, false
         end
     end

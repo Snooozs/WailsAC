@@ -15,8 +15,10 @@ import {
   INGRESS_ROUTINE_FRAME_MAX_BYTES,
   INGRESS_WS_MAX_PAYLOAD_BYTES,
   isIncomingMessageFrameSizeAllowed,
+  isUpdateOnlyNotice,
   parseIncomingMessage,
   runUpgradeSafely,
+  UPDATE_ONLY_NOTICE_CATEGORY,
   rejectIngressUpgrade,
   attachWebSocketErrorCleanup,
   closeSocketsForPanelUpdate,
@@ -26,6 +28,30 @@ import {
 } from "./ws-protocol.js";
 
 const REQUEST_ID = `${"a".repeat(24)}-1`;
+
+describe("update-only session notice", () => {
+  const notice = (entry: Record<string, unknown>, extra: Record<string, unknown>[] = []) => ({
+    type: "logs" as const,
+    payload: { logs: [entry, ...extra] },
+  });
+  const entry = { severity: "warning", category: UPDATE_ONLY_NOTICE_CATEGORY, message: "cannot write" };
+
+  it("lets exactly one warning line of the update category through", () => {
+    expect(isUpdateOnlyNotice(notice(entry))).toBe(true);
+  });
+
+  it("keeps every other message blocked on an update-only session", () => {
+    expect(isUpdateOnlyNotice(notice({ ...entry, category: "Protection gate" }))).toBe(false);
+    expect(isUpdateOnlyNotice(notice({ ...entry, severity: "info" }))).toBe(false);
+    expect(isUpdateOnlyNotice(notice({ ...entry, severity: "critical" }))).toBe(false);
+    expect(isUpdateOnlyNotice(notice(entry, [entry]))).toBe(false);
+    expect(isUpdateOnlyNotice({ type: "logs", payload: { logs: [] } })).toBe(false);
+    expect(isUpdateOnlyNotice({ type: "logs", payload: null })).toBe(false);
+    expect(isUpdateOnlyNotice({ type: "logs", payload: { logs: ["text"] } })).toBe(false);
+    expect(isUpdateOnlyNotice({ type: "devLogs", payload: { logs: [entry] } })).toBe(false);
+    expect(isUpdateOnlyNotice({ type: "heartbeat", payload: {} })).toBe(false);
+  });
+});
 
 describe("ingress WebSocket protocol shell", () => {
   it("destroys upgrade sockets for every unowned path", () => {

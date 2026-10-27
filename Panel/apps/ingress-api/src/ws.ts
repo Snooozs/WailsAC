@@ -69,6 +69,7 @@ import {
   INGRESS_EVIDENCE_UPLOAD_FRAME_MAX_BYTES,
   INGRESS_INTEGRITY_FRAME_MAX_BYTES,
   isIncomingMessageFrameSizeAllowed,
+  isUpdateOnlyNotice,
   parseIncomingMessage,
   rejectIngressUpgrade,
   runUpgradeSafely,
@@ -681,7 +682,7 @@ async function routeMessage(
   protocolVersion: number,
   clientVersion: string,
 ): Promise<HandlerResult> {
-  if (sessionMode === "update_only" && message.type !== "getUpdate") {
+  if (sessionMode === "update_only" && message.type !== "getUpdate" && !isUpdateOnlyNotice(message)) {
     return { ok: false, error: "update_only_session" };
   }
   switch (message.type) {
