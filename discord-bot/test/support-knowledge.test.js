@@ -3,7 +3,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const test = require("node:test");
 const { loadConfig } = require("../src/config");
-const { TRIAL_ENDS_AT, WAILS_SUPPORT_KNOWLEDGE, buildSupportKnowledge, trialActive } = require("../src/support-knowledge");
+const { TRIAL_END_DE, TRIAL_END_EN, TRIAL_ENDS_AT, WAILS_SUPPORT_KNOWLEDGE, buildSupportKnowledge, trialActive } = require("../src/support-knowledge");
 
 const ROOT = path.join(__dirname, "..", "..");
 const PLANS_FILE = path.join(ROOT, "Panel", "apps", "server", "src", "lib", "plans.ts");
@@ -17,7 +17,8 @@ const LOGS_PAGE = path.join(ROOT, "Panel", "apps", "web", "app", "dashboard", "s
 const SERVER_LUA =path.join(ROOT, "Wails", "stuff", "server", "server.lua");
 const INGRESS_JS = path.join(ROOT, "Wails", "stuff", "server", "ingress.js");
 const BEFORE_TRIAL_END = Date.parse("2026-10-21T12:00:00Z");
-const AFTER_TRIAL_END = Date.parse("2026-11-01T00:00:00Z");
+const AFTER_TRIAL_END = Date.parse("2027-01-01T00:00:00Z");
+const TRIAL_KEYS_FILE = path.join(ROOT, "Panel", "apps", "server", "src", "routes", "trial-keys.ts");
 
 test("support knowledge says the shop is closed, names the website and does not promise purchases", () => {
   assert.match(WAILS_SUPPORT_KNOWLEDGE, /web shop is closed/);
@@ -35,17 +36,37 @@ test("support knowledge quotes exactly the prices in plans.ts and no other amoun
 
 test("the free trial paragraph switches off after the campaign end", () => {
   const during = buildSupportKnowledge(BEFORE_TRIAL_END);
-  assert.match(during, /Free trial \(until 31 October 2026\)/);
+  assert.match(during, /Free trial \(until 31 December 2026\)/);
+  assert.match(during, /beta phase ends after New Year/);
   assert.match(during, /within 1 hour/);
   assert.match(during, /at least 7 days old/);
   assert.equal(trialActive(BEFORE_TRIAL_END), true);
 
   const after = buildSupportKnowledge(AFTER_TRIAL_END);
-  assert.match(after, /free trial ended on 31 October 2026/);
+  assert.match(after, /free trial ended on 31 December 2026/);
+  assert.match(after, /beta phase ends after New Year/);
   assert.doesNotMatch(after, /Verified role/);
   assert.doesNotMatch(after, /within 1 hour/);
   assert.equal(trialActive(AFTER_TRIAL_END), false);
   assert.ok(TRIAL_ENDS_AT > BEFORE_TRIAL_END && TRIAL_ENDS_AT < AFTER_TRIAL_END);
+});
+
+test("the bot ends the trial at the same moment as the panel and names that day", { skip: !fs.existsSync(TRIAL_KEYS_FILE) }, () => {
+  const panelDefault = fs.readFileSync(TRIAL_KEYS_FILE, "utf8").match(/DEFAULT_CAMPAIGN_ENDS_AT = "([^"]+)"/);
+  assert.ok(panelDefault, "trial-keys.ts no longer has DEFAULT_CAMPAIGN_ENDS_AT");
+  assert.equal(Date.parse(panelDefault[1]), TRIAL_ENDS_AT);
+  const day = (locale) => new Date(TRIAL_ENDS_AT).toLocaleDateString(locale, { timeZone: "Europe/Berlin", day: "numeric", month: "long", year: "numeric" });
+  assert.equal(day("en-GB"), TRIAL_END_EN);
+  assert.equal(day("de-DE"), TRIAL_END_DE);
+});
+
+test("the beta note promises no discount, date or amount", () => {
+  for (const now of [BEFORE_TRIAL_END, AFTER_TRIAL_END]) {
+    const note = buildSupportKnowledge(now).split("\n").find((line) => line.includes("beta phase ends"));
+    assert.ok(note);
+    assert.doesNotMatch(note, /\d|%|EUR|€/);
+    assert.match(note, /never promise a discount/);
+  }
 });
 
 test("the trial account age in the knowledge matches the bot default", () => {

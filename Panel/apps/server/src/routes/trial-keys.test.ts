@@ -79,7 +79,7 @@ import { redeemRouter } from "./redeem.js";
 
 const SECRET = "s".repeat(40);
 const DISCORD_ID = "623456789012345678";
-const CAMPAIGN_END = "2026-10-31T23:59:59+01:00";
+const CAMPAIGN_END = "2026-12-31T23:59:59+01:00";
 
 let httpServer: Server | null = null;
 
@@ -205,11 +205,11 @@ describe("trial keys", () => {
 
   it("never lets a redeem window run past the campaign end, and closes after it", async () => {
     const baseUrl = await startServer();
-    vi.setSystemTime(new Date("2026-10-31T22:30:00Z"));
+    vi.setSystemTime(new Date("2026-12-31T22:30:00Z"));
     const body = await keyBody(requestKey(baseUrl));
     expect(body.redeemBy).toBe(new Date(CAMPAIGN_END).toISOString());
 
-    vi.setSystemTime(new Date("2026-10-31T23:00:00Z"));
+    vi.setSystemTime(new Date("2026-12-31T23:00:00Z"));
     const ended = await requestKey(baseUrl, "723456789012345678");
     expect(ended.status).toBe(410);
   });

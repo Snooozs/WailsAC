@@ -77,6 +77,7 @@ async function main() {
       }
       await deployCommands(config, commands);
       if (customerRoleService.start()) console.log("Customer role sync started.");
+      if (trialService.configured) trialService.startPanelRefresh(readyClient);
     } catch (error) {
       console.error("Startup failed:", error instanceof Error ? error.message : error);
       process.exitCode = 1;

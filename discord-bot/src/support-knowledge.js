@@ -1,6 +1,8 @@
 // Sent to the model verbatim, so it must never contain how Wails detects or protects itself: category-level
 // capabilities only. Prices are checked against Panel/apps/server/src/lib/plans.ts by the test.
-const TRIAL_ENDS_AT = Date.parse("2026-10-31T23:59:59+01:00");
+const TRIAL_ENDS_AT = Date.parse("2026-12-31T23:59:59+01:00");
+const TRIAL_END_EN = "31 December 2026";
+const TRIAL_END_DE = "31. Dezember 2026";
 
 const PRODUCT = `Approved WailsAC support facts:
 
@@ -23,15 +25,21 @@ const LICENSES = `Licenses and prices:
 - Never quote any other price, discount, coupon or payment method, and never promise that a license can be bought, reserved or discounted. If someone wants to buy, say the shop is closed right now, give the price list and offer human support in the ticket.
 - You cannot look up a user's license, ban or account. Do not guess their status.`;
 
+const BETA_END_NOTE =
+  "The team announced that the beta phase ends after New Year and that there will probably be a big sale. There are no details, dates or prices yet: never promise a discount, a date or an amount, and point to the announcements on the Discord.";
+
 function trialFacts(now) {
   if (now > TRIAL_ENDS_AT) {
-    return `Free trial:
-- The free trial ended on 31 October 2026. No new trial keys are issued and trial licenses have expired. For a license, give the price list and offer human support.`;
+    return `Free trial and beta:
+- The free trial ended on ${TRIAL_END_EN}. No new trial keys are issued and trial licenses have expired. For a license, give the price list and offer human support.
+- ${BETA_END_NOTE}`;
   }
-  return `Free trial (until 31 October 2026):
+  return `Free trial (until ${TRIAL_END_EN}):
+- The free trial was extended to ${TRIAL_END_EN} as a thank you to the community.
 - A button in the Discord gives a personal trial key. Requirements: the Verified role and a Discord account that is at least 7 days old. At most 3 trial licenses per Discord account.
 - Redeem the key at /dashboard/redeem within 1 hour, then enter the server IP under Server Details on the license.
-- Every trial license ends on 31 October 2026. After that date the free trial is over and protection closes: players are removed and new joins are refused until the server has a valid license or runs without Wails (see Removing Wails).`;
+- Every trial license ends on ${TRIAL_END_EN}, also those redeemed before the extension. After that date the free trial is over and protection closes: players are removed and new joins are refused until the server has a valid license or runs without Wails (see Removing Wails).
+- ${BETA_END_NOTE}`;
 }
 
 const FEATURES = `What Wails can do (never say more than this about how):
@@ -204,4 +212,4 @@ function trialActive(now = Date.now()) {
 
 const WAILS_SUPPORT_KNOWLEDGE = buildSupportKnowledge();
 
-module.exports = { TRIAL_ENDS_AT, WAILS_SUPPORT_KNOWLEDGE, buildSupportKnowledge, trialActive };
+module.exports = { TRIAL_END_DE, TRIAL_END_EN, TRIAL_ENDS_AT, WAILS_SUPPORT_KNOWLEDGE, buildSupportKnowledge, trialActive };

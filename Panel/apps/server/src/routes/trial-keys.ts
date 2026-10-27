@@ -9,7 +9,7 @@ import { generateRedemptionCode } from "@wails/crypto";
 // touches a running server: an expired trial license simply stops authenticating, like any other.
 export const TRIAL_REDEEM_WINDOW_MS = 60 * 60 * 1000;
 export const TRIAL_LICENSES_PER_DISCORD_USER = 3;
-const DEFAULT_CAMPAIGN_ENDS_AT = "2026-10-31T23:59:59+01:00";
+const DEFAULT_CAMPAIGN_ENDS_AT = "2026-12-31T23:59:59+01:00";
 
 export const trialKeysRouter = Router({ caseSensitive: true });
 

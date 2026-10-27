@@ -6,7 +6,7 @@ const {
 } = require("discord.js");
 const { brandEmbed, createEmbed, logoAttachment } = require("./brand");
 const { isBotOwner, isStaff } = require("./permissions");
-const { trialActive } = require("./support-knowledge");
+const { TRIAL_END_DE, TRIAL_END_EN, trialActive } = require("./support-knowledge");
 
 function configuredLinks(config) {
   const links = [];
@@ -168,7 +168,7 @@ function createCommands({ client, config, panelClient, rulesGate, ticketService,
         const description = [
           "Wails schützt deinen FiveM-Server mit einer serverautoritativen Anticheat-Infrastruktur.",
           "Für eine Lizenz oder Support erstelle bitte ein Ticket.",
-          ...(trialActive() ? ["Kostenlose Testphase bis zum 31. Oktober 2026: Hol dir deinen Key über den Trial-Button im Discord."] : []),
+          ...(trialActive() ? [`Kostenlose Testphase bis zum ${TRIAL_END_DE}: Hol dir deinen Key über den Trial-Button im Discord.`] : []),
           configuredLinks(config),
         ].join("\n\n");
         const embed = brandEmbed(createEmbed().setTitle("Wails Lizenz & Support").setDescription(description));
@@ -181,7 +181,7 @@ function createCommands({ client, config, panelClient, rulesGate, ticketService,
         const description = [
           "Wails protects your FiveM server with a server-authoritative anticheat infrastructure.",
           "For licensing or support, please create a ticket.",
-          ...(trialActive() ? ["Free trial until 31 October 2026: get your key with the trial button on the Discord."] : []),
+          ...(trialActive() ? [`Free trial until ${TRIAL_END_EN}: get your key with the trial button on the Discord.`] : []),
           configuredLinks(config),
         ].join("\n\n");
         const embed = brandEmbed(createEmbed().setTitle("Wails Licensing & Support").setDescription(description));
