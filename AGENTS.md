@@ -2338,7 +2338,14 @@ deployed/getestet.
   Security-Hello-, Event-Signing-, NUI- und Framework-Bootstrap besitzt. Pro veränderter Resource
   speichert `.wails-clientloader-state.json` das Original samt
   SHA-256-Hashes; Ausschalten/Uninstall stellt es wieder her, während fremder Manifest-Drift
-  fail-closed nicht überschrieben wird. Die Cfx-Bootstrap-Ressourcen `mapmanager`, `spawnmanager`,
+  fail-closed nicht überschrieben wird (`auto_clientloader_manifest_changed`, schließt das Gate). Das gilt
+  nur, solange das Manifest noch den Wails-Loader trägt. Steht dort kein Loader mehr (Block,
+  `wails_auto_clientloader` oder Stub-Pfad), hat der Betreiber das Manifest ersetzt (Ticket 2026-10-27: Wails
+  entfernt, Resources neu hochgeladen, die Dot-Dateien blieben liegen, 64+ Fehler und jeder Join abgewiesen).
+  Dann wird der alte State verworfen, das Manifest auf der Platte ist das neue Original, und die Konsole meldet
+  `stale_clientloader_state` (Warnung, kein Fehler; steht in der Allowlist von `ingress.js`). Das gespeicherte
+  Original wird dabei nie zurückgeschrieben. Test: `test-shared-installer.mjs` (Re-Upload mit und ohne Auto
+  Clientloader, nur Shared-Block mit CRLF, `monitor`, drei Mutationen geprüft). Die Cfx-Bootstrap-Ressourcen `mapmanager`, `spawnmanager`,
   `basic-gamemode`, `hardcap`, `sessionmanager`, `chat`, `baseevents`, `rconlog` und `runcode`
   werden nie zum Auto Clientloader migriert, bleiben aber normal shared-instrumentiert. Alte
   verwaltete Loader-Stände in diesen Resources werden beim nächsten Installer-Lauf bytegenau

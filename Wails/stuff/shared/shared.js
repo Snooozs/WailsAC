@@ -712,6 +712,12 @@ function readClientLoaderState(nodeFs, nodeCrypto, statePath, manifestName) {
   return { ...state, original, raw };
 }
 
+function hasAutoClientLoaderTrace(manifest) {
+  return manifest.includes(CLIENTLOADER_BLOCK_START)
+    || /wails_auto_clientloader\s+['"]1['"]/i.test(manifest)
+    || manifest.toLowerCase().includes(CLIENTLOADER_PATH.toLowerCase());
+}
+
 function writeClientLoaderState(nodeFs, statePath, state) {
   const tempPath = `${statePath}.stage-${process.pid}`;
   const content = JSON.stringify(state);
@@ -914,20 +920,26 @@ async function runInstaller(input) {
       const original = nodeFs.readFileSync(manifestPath, "utf8");
       const originalHash = sha256Text(nodeCrypto, original);
       const statePath = nodePath.join(resourcePath, CLIENTLOADER_STATE_FILE);
-      const clientLoaderState = readClientLoaderState(nodeFs, nodeCrypto, statePath, resource.manifest);
+      let clientLoaderState = readClientLoaderState(nodeFs, nodeCrypto, statePath, resource.manifest);
+      let staleClientLoaderState = false;
+      if (clientLoaderState
+          && originalHash !== clientLoaderState.installedSha256
+          && originalHash !== clientLoaderState.originalSha256
+          && originalHash !== clientLoaderState.previousSha256) {
+        // Only a manifest that still carries the loader is ours to protect. Without it the owner
+        // replaced the manifest, and restoring the stored original would undo their change.
+        if (hasAutoClientLoaderTrace(original)) throw new Error("auto_clientloader_manifest_changed");
+        clientLoaderState = null;
+        staleClientLoaderState = true;
+        if (summary.clientLoader.warnings.length < 64) {
+          summary.clientLoader.warnings.push({ resource: name, reason: "stale_clientloader_state" });
+        }
+      }
       let baseManifest;
       if (clientLoaderState) {
-        if (originalHash !== clientLoaderState.installedSha256
-            && originalHash !== clientLoaderState.originalSha256
-            && originalHash !== clientLoaderState.previousSha256) {
-          throw new Error("auto_clientloader_manifest_changed");
-        }
         baseManifest = clientLoaderState.original;
       } else {
-        const hasOrphanedAutoClientLoader = original.includes(CLIENTLOADER_BLOCK_START)
-          || /wails_auto_clientloader\s+['"]1['"]/i.test(original)
-          || original.toLowerCase().includes(CLIENTLOADER_PATH.toLowerCase());
-        if (hasOrphanedAutoClientLoader) throw new Error("auto_clientloader_state_missing");
+        if (hasAutoClientLoaderTrace(original)) throw new Error("auto_clientloader_state_missing");
         const hasSharedManagedEntry = original.includes(MANAGED_BLOCK_START)
           || /wails_shared_integration/i.test(original)
           || /@Wails\/stuff\/(?:shared\/shared\.(?:lua|js)|include\.lua|wails\.(?:lua|js)|client\/include\.lua|server\/include\.lua)/i.test(original);
@@ -1070,8 +1082,9 @@ async function runInstaller(input) {
       } else if (clientLoaderState) {
         summary.clientLoader.restored += 1;
       }
+      const dropClientLoaderState = !autoClientLoaderManaged && (clientLoaderState || staleClientLoaderState);
       if (next === original) {
-        if (!autoClientLoaderManaged && clientLoaderState) nodeFs.rmSync(statePath, { force: true });
+        if (dropClientLoaderState) nodeFs.rmSync(statePath, { force: true });
         summary.unchanged += 1;
         continue;
       }
@@ -1101,7 +1114,7 @@ async function runInstaller(input) {
       } else {
         replaceFileWithRollback(nodeFs, nodePath, manifestPath, next);
       }
-      if (!autoClientLoaderManaged && clientLoaderState) nodeFs.rmSync(statePath, { force: true });
+      if (dropClientLoaderState) nodeFs.rmSync(statePath, { force: true });
       if (guardPlan) {
         if (hadManagedEntry) summary.updated += 1;
         else summary.installed += 1;

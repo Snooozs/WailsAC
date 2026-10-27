@@ -13774,7 +13774,7 @@ assert.deepEqual(
 );
 // Every warning reason the worker pushes must pass; an unknown one must not. Accepting only the
 // first made the whole result invalid, which locks the protection gate.
-for (const reason of ["started_before_wails", "monitor_guard_unwritable"]) {
+for (const reason of ["started_before_wails", "monitor_guard_unwritable", "stale_clientloader_state"]) {
   const withReason = JSON.parse(JSON.stringify(validExistingLoaderResult));
   withReason.clientLoader.warnings = [{ resource: "monitor", reason }];
   assert.deepEqual(validateSharedInstallerResultVector(withReason)?.clientLoader.warnings,

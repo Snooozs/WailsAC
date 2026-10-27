@@ -5497,7 +5497,9 @@ assert.match(sharedJs, /if \(\/wails_auto_clientloader\|@Wails\\\/stuff\\\/clien
 // A refused monitor write (read-only artifacts) is a warning, never an installer error that would
 // hold the restart; and the validator on the way to server.lua accepts every warning reason.
 assert.match(sharedJs, /summary\.clientLoader\.warnings\.push\(\{ resource: name, reason: "monitor_guard_unwritable" \}\);\s*\n\s*\}\s*\n\s*summary\.unchanged \+= 1;\s*\n\s*continue;/);
-for (const reason of ["existing_clientloader_detected", "started_before_wails", "monitor_guard_unwritable"]) {
+for (const reason of [
+  "existing_clientloader_detected", "started_before_wails", "monitor_guard_unwritable", "stale_clientloader_state",
+]) {
   assert.ok(sharedJs.includes(`reason: "${reason}"`), `shared.js must still push ${reason}`);
   assert.match(ingressJs, new RegExp(`'${reason}',`), `ingress.js must accept the ${reason} warning`);
 }
@@ -6284,6 +6286,76 @@ try {
   assert.deepEqual(driftResult.errors, [{ resource: "drift", error: "auto_clientloader_manifest_changed" }]);
   assert.equal(fs.readFileSync(driftManifestPath, "utf8"), drifted,
     "manifest drift must never be overwritten automatically");
+
+  // The owner replaced the converted manifest (re-upload after removing Wails). The leftover state
+  // file must not hold the gate: it is discarded and the manifest on disk becomes the new original.
+  const driftStatePath = path.join(driftPath, ".wails-clientloader-state.json");
+  const staleStateBefore = fs.readFileSync(driftStatePath, "utf8");
+  const reuploaded = "fx_version 'cerulean'\nclient_script 'client.lua'\n-- re-uploaded by the owner\n";
+  fs.writeFileSync(driftManifestPath, reuploaded);
+  const reuploadResult = runInstaller([driftResource], [], "install", true);
+  assert.deepEqual(reuploadResult.errors, []);
+  assert.deepEqual(reuploadResult.clientLoader.warnings, [{ resource: "drift", reason: "stale_clientloader_state" }]);
+  assert.equal(reuploadResult.clientLoader.installed, 1);
+  assert.equal(reuploadResult.clientLoader.restored, 0, "a stale state is never restored over the owner's manifest");
+  const reconverted = fs.readFileSync(driftManifestPath, "utf8");
+  assert.match(reconverted, /wails_auto_clientloader '1'/);
+  assert.match(reconverted, /-- re-uploaded by the owner/);
+  const reconvertedState = JSON.parse(fs.readFileSync(driftStatePath, "utf8"));
+  assert.notEqual(JSON.stringify(reconvertedState), staleStateBefore);
+  assert.equal(Buffer.from(reconvertedState.originalBase64, "base64").toString("utf8"), reuploaded);
+  const reuploadSecond = runInstaller([driftResource], [], "install", true);
+  assert.deepEqual(reuploadSecond.errors, []);
+  assert.deepEqual(reuploadSecond.clientLoader.warnings, []);
+  assert.equal(reuploadSecond.clientLoader.unchanged, 1);
+  assert.equal(fs.readFileSync(driftManifestPath, "utf8"), reconverted);
+
+  // Same with Auto Clientloader off and only the shared block left (CRLF from an FTP client): the
+  // shared block is rebuilt, the owner's lines stay, the state file goes.
+  const sharedOnly = [
+    "-- Wails shared integration (managed)",
+    "wails_shared_integration '6'",
+    "client_script '@Wails/stuff/shared/shared.lua'",
+    "-- /Wails shared integration",
+    "fx_version 'cerulean'",
+    "client_script 'client.lua'",
+    "-- owner edit",
+    "",
+  ].join("\r\n");
+  fs.writeFileSync(driftManifestPath, sharedOnly);
+  const sharedOnlyResult = runInstaller([driftResource], [], "install", false);
+  assert.deepEqual(sharedOnlyResult.errors, []);
+  assert.deepEqual(sharedOnlyResult.clientLoader.warnings, [{ resource: "drift", reason: "stale_clientloader_state" }]);
+  assert.ok(!fs.existsSync(driftStatePath), "a discarded state file must be removed when no loader is installed");
+  const sharedOnlyManifest = fs.readFileSync(driftManifestPath, "utf8");
+  assert.match(sharedOnlyManifest, /wails_shared_integration '6'/);
+  assert.match(sharedOnlyManifest, /-- owner edit/);
+  assert.doesNotMatch(sharedOnlyManifest, /wails_auto_clientloader|@Wails\/stuff\/clientloader/);
+  assert.equal(sharedOnlyManifest.match(/-- Wails shared integration \(managed\)/g)?.length, 1);
+
+  // monitor with a stale state after an artifact update: still only the guard block, never a loader.
+  const monitorArtifactUpdate = `${monitorOriginal}-- artifact update\n`;
+  const unrelatedOriginal = "fx_version 'bodacious'\n";
+  fs.writeFileSync(path.join(monitorPath, "fxmanifest.lua"), monitorArtifactUpdate);
+  fs.writeFileSync(path.join(monitorPath, ".wails-clientloader-state.json"), JSON.stringify({
+    version: 1,
+    manifest: "fxmanifest.lua",
+    originalBase64: Buffer.from(unrelatedOriginal, "utf8").toString("base64"),
+    originalSha256: sha256(unrelatedOriginal),
+    installedSha256: sha256(monitorPreviouslyInstalled),
+    previousSha256: sha256(unrelatedOriginal),
+  }));
+  const monitorStale = runInstaller([monitorResource], [], "install", true, []);
+  assert.deepEqual(monitorStale.errors, []);
+  assert.deepEqual(monitorStale.clientLoader.warnings, [{ resource: "monitor", reason: "stale_clientloader_state" }]);
+  assert.equal(fs.readFileSync(path.join(monitorPath, "fxmanifest.lua"), "utf8"), [
+    "-- Wails shared integration (managed)",
+    "wails_shared_integration 'guard'",
+    "client_script '@Wails/stuff/shared/shared.lua'",
+    "-- /Wails shared integration",
+    "",
+  ].join("\n") + monitorArtifactUpdate);
+  assert.ok(!fs.existsSync(path.join(monitorPath, ".wails-clientloader-state.json")));
 } finally {
   fs.rmSync(autoLoaderFixtureRoot, { recursive: true, force: true });
 }
