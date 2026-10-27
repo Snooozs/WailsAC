@@ -1930,6 +1930,16 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   reserviert. Der Record-Loss-Fault-Marker gilt erst nach byte-exaktem Readback als geschrieben;
   eine vorhandene Nullbyte-/Leerdatei ist beim Neustart ein harter Fault statt „kein Marker“; die
   A/B-Spool bleibt die versionierte Last-Good-Kette.
+  **Ein Spool-Fehler trennt jeden Spieler des Servers und steht seit 2026-10-27 ohne DevMode in der Konsole.**
+  Jeder Fehlerpfad von `queueOfflineBan` (Ban-ID, ungültiger Record, Encode, `SaveResourceFile`, Readback) endet in
+  `latchRecordLossFault` → `lockProtectionGate(…, true)`: Gate hart zu, **alle** Spieler getrennt („Server protection is
+  temporarily unavailable“), der Gebannte nur gekickt. Konsole: `ban could not be saved, player kicked instead:
+  type=<Detection>` (der Grund nur im Dev-Log, wie überall), `Saving <Datei> failed (<Fehler oder „SaveResourceFile
+  returned false“>)`, `Ban records could not be saved: <Grund>` und wohin der Marker ging. Ist
+  `stuff/server/.offline-ban-spool.fault` geschrieben, schließt jeder Neustart das Gate wieder; **kein Code löscht den
+  Marker**, „operator reconciliation“ heißt bisher: von Hand. Jedes spätere erfolgreiche `persistSpool` schreibt
+  `faulted = true` zusätzlich in die A/B-Slots, dann hält auch ein gelöschter Marker das Gate zu. Der Ban im Marker
+  (`faultRecord`) ist meist nirgends sonst gespeichert.
 - **Anti-Unisolated Thread-Enrollment:** Nur der private Scheduler-Wrapper trägt Coroutines in
   `Trusted.WailsCoroutines` ein. Nachdem am absoluten Ende des fusionierten Chunks alle statischen
   Wails-Threads angelegt wurden, werden `CreateThread`, `Citizen.CreateThread` und die öffentliche
@@ -2205,7 +2215,7 @@ deployed/getestet.
   Mutation ohne Listener schlägt fehl). Offen für den Livetest: ob FXServer den serverseitigen
   Change-Handler auch für einen serverseitigen GlobalState-Schreibvorgang auslöst.
   **Stille Abwürfe sind sichtbar.** `shared.lua` meldet jede Stelle, an der es ein Event verwirft
-  (`dropDiagnostics`: Wails nicht bereit, lokaler Dispatch blockiert, lokaler Trigger ohne Aufrufer,
+  (`dropDiagnostics`: Wails nicht bereit, lokaler Dispatch blockiert (mit `from <auslösende Resource>`), lokaler Trigger ohne Aufrufer,
   Server-Event nicht gesendet samt Grund aus `authorizeInstalledServerEvent`, veraltete Signatur,
   Routen neu registriert), gedrosselt auf einmal pro Art und Event in 30 s, über den Export
   `ReportInstalledDrop` (Client: `secureSend('installed_drop')`, ≤ 30/min; Server: ≤ 30/min pro

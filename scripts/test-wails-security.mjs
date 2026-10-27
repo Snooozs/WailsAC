@@ -7327,6 +7327,12 @@ assert.doesNotMatch(
   "the live player must not wait for remote evidence processing after the recorder stops",
 );
 assert.match(banPipeline, /queueOfflineBan\(banRecord\)[\s\S]*?if markTerminal\(\) then[\s\S]*?dropForDetection/);
+// A ban that could not be staged names its detection type in the console without DevMode; the
+// reason stays off the console like everywhere else.
+assert.match(
+  banPipeline,
+  /if not staged or not banRecord then\s*\n\s*logPlayerWarn\(src, \('ban could not be saved, player kicked instead: type=%s'\):format\(tostring\(detectionType\)\)\)/,
+);
 // Regression (2026-07-24, user-reported): the FXServer console log() lines used to print the full
 // reason - the Panel (already gated to admins via serializeBan) is now the ONLY place the full
 // reason is shown anywhere, not the operator console either. Locking in detectionType there too.
@@ -15580,6 +15586,14 @@ const spoolFailureVector = `
   local function lockProtectionGate(reason, hard)
     hardLocks[#hardLocks + 1] = { reason = reason, hard = hard }
   end
+  local warnings = {}
+  local function logWarn(message) warnings[#warnings + 1] = message end
+  local function warned(fragment)
+    for _, message in ipairs(warnings) do
+      if string.find(message, fragment, 1, true) then return true end
+    end
+    return false
+  end
   local function makeState()
     return {
       spoolPath = "stuff/server/.offline-ban-spool.json",
@@ -15631,6 +15645,7 @@ const spoolFailureVector = `
     validStoredSpoolState = OFFLINE_STATE.validStoredSpoolState,
     decodeSpoolSnapshot = OFFLINE_STATE.decodeSpoolSnapshot,
     applyStoredSpoolState = OFFLINE_STATE.applyStoredSpoolState,
+    saveFailureText = OFFLINE_STATE.saveFailureText,
     latchRecordLossFault = OFFLINE_STATE.latchRecordLossFault,
     persistSpool = OFFLINE_STATE.persistSpool,
     loadSpool = OFFLINE_STATE.loadSpool,
@@ -15660,6 +15675,7 @@ const spoolFailureVector = `
   for _, mode in ipairs({ "false", "throw" }) do
     storage = {}
     hardLocks = {}
+    warnings = {}
     cacheCalls = 0
     freshState()
     local record = atRiskRecord(mode)
@@ -15672,11 +15688,20 @@ const spoolFailureVector = `
     assert(type(storage[OFFLINE_STATE.faultPath]) == "string")
     assert(#hardLocks >= 1)
     assert(hardLocks[1].hard == true)
+    -- The cause reaches the console without DevMode: the failed slot with the SaveResourceFile
+    -- result, the latched reason, and where the marker went.
+    assert(warned("Saving stuff/server/.offline-ban-spool."), "slot save failure must be a console warning")
+    assert(warned(mode == "throw" and "simulated SaveResourceFile failure" or "SaveResourceFile returned false"))
+    assert(warned("Ban records could not be saved: offline ban spool could not be persisted"))
+    assert(warned("The ban fault marker was written to stuff/server/.offline-ban-spool.fault"))
 
     failSpoolMode = nil
     hardLocks = {}
+    warnings = {}
     freshState()
     assert(OFFLINE_STATE.loadSpool())
+    assert(warned("Ban records could not be saved: offline ban spool could not be persisted"),
+      "a marker found at start must name its reason again")
     assert(OFFLINE_STATE.faultLatched == true)
     assert(OFFLINE_STATE.faultReason == "offline ban spool could not be persisted")
     assert(OFFLINE_STATE.faultRecord.playerLicense == record.playerLicense)

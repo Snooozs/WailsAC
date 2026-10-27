@@ -243,6 +243,10 @@ function dropDiagnostics.report(kind, eventName, detail, target)
         originalExports.Wails:ReportInstalledDrop(kind, eventName, originalTostring(detail or ''), target)
     end)
 end
+function dropDiagnostics.invoker()
+    local ok, invoker = originalPcall(originalGetInvokingResource)
+    return 'from ' .. originalTostring(ok and invoker or 'unknown')
+end
 function dropDiagnostics.notReady(eventName)
     if not wailsRuntimeStartedOnce then return end
     dropDiagnostics.notReadyCount = dropDiagnostics.notReadyCount + 1
@@ -1706,7 +1710,7 @@ else
                 and not isIgnoredEvent(eventName)
                 and foreignLocalDispatchBlocked(eventName)
             then
-                dropDiagnostics.report('local-dispatch-blocked', eventName)
+                dropDiagnostics.report('local-dispatch-blocked', eventName, dropDiagnostics.invoker())
                 return
             end
             return callback(...)

@@ -4286,6 +4286,11 @@ OFFLINE_STATE.applyStoredSpoolState = function(stored)
     end
 end
 
+OFFLINE_STATE.saveFailureText = function(callOk, result)
+    if callOk then return 'SaveResourceFile returned false' end
+    return (tostring(result):gsub('[%c]', ' '):sub(1, 200))
+end
+
 OFFLINE_STATE.latchRecordLossFault = function(reason, record)
     reason = tostring(reason or 'offline ban record loss risk'):gsub('[\r\n]', ' ')
     if not OFFLINE_STATE.faultLatched then
@@ -4296,6 +4301,9 @@ OFFLINE_STATE.latchRecordLossFault = function(reason, record)
         OFFLINE_STATE.faultRecord = record
         OFFLINE_STATE.cacheRecordForReconciliation(record)
     end
+    logWarn('Ban records could not be saved: ' .. reason
+        .. '. Protection is locked and every player is disconnected.'
+        .. ' Check free disk space and write permissions on the Wails folder.')
     lockProtectionGate('offline ban persistence requires operator reconciliation', true)
     local markerOk, marker = pcall(json.encode, {
         version = 1,
@@ -4304,6 +4312,7 @@ OFFLINE_STATE.latchRecordLossFault = function(reason, record)
     })
     if not markerOk or type(marker) ~= 'string' then
         OFFLINE_STATE.spoolHealthy = false
+        logWarn('The ban fault marker could not be encoded.')
         return false
     end
     local writeOk, saved = pcall(
@@ -4315,6 +4324,10 @@ OFFLINE_STATE.latchRecordLossFault = function(reason, record)
     )
     if not writeOk or saved == false then
         OFFLINE_STATE.spoolHealthy = false
+        logWarn(('Saving %s failed (%s).'):format(
+            OFFLINE_STATE.faultPath,
+            OFFLINE_STATE.saveFailureText(writeOk, saved)
+        ))
         return false
     end
     local readOk, markerReadback = pcall(
@@ -4324,8 +4337,11 @@ OFFLINE_STATE.latchRecordLossFault = function(reason, record)
     )
     if not readOk or markerReadback ~= marker then
         OFFLINE_STATE.spoolHealthy = false
+        logWarn(('Readback of %s did not match what was written.'):format(OFFLINE_STATE.faultPath))
         return false
     end
+    logWarn(('The ban fault marker was written to %s and is read again on every start.')
+        :format(OFFLINE_STATE.faultPath))
     return true
 end
 
@@ -4392,6 +4408,10 @@ OFFLINE_STATE.persistSpool = function(atRiskRecord)
     )
     if not saveOk or saved == false then
         OFFLINE_STATE.spoolHealthy = false
+        logWarn(('Saving %s failed (%s).'):format(
+            OFFLINE_STATE.spoolPaths[targetSlot],
+            OFFLINE_STATE.saveFailureText(saveOk, saved)
+        ))
         OFFLINE_STATE.latchRecordLossFault(
             'offline ban spool could not be persisted',
             atRiskRecord
@@ -4417,6 +4437,7 @@ OFFLINE_STATE.persistSpool = function(atRiskRecord)
         or verifiedState ~= statePayload
     then
         OFFLINE_STATE.spoolHealthy = false
+        logWarn(('Readback of %s did not match what was written.'):format(OFFLINE_STATE.spoolPaths[targetSlot]))
         OFFLINE_STATE.latchRecordLossFault(
             'offline ban snapshot failed byte-exact readback verification',
             atRiskRecord
@@ -7311,6 +7332,7 @@ CreateThread(function()
     end
     if not checkRequiredServerPermissions() then return end
     if not OFFLINE_STATE.loadSpool() then
+        logWarn('The offline ban spool in stuff/server could not be read or is invalid; protection stays locked.')
         lockProtectionGate('offline ban spool is invalid or overflowed', true)
         return
     end
@@ -9570,7 +9592,8 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
     local staged
     staged, banRecord = queueOfflineBan(banRecord)
     if not staged or not banRecord then
-        logDev('failed to durably stage ban for ' .. tostring(src))
+        logPlayerWarn(src, ('ban could not be saved, player kicked instead: type=%s'):format(tostring(detectionType)))
+        logDev('unsaved ban reason: ' .. WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160))
         for _, id in ipairs(banIdentifierValues) do
             WailsSessionSecurityPrivate.cacheBannedIdentifier(id, { category = detectionType })
         end
