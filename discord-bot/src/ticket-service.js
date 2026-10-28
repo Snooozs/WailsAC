@@ -4,6 +4,7 @@ const {
   ButtonStyle,
   ChannelType,
   MessageFlags,
+  OverwriteType,
   PermissionFlagsBits,
 } = require("discord.js");
 const { brandEmbed, createEmbed, logoAttachment } = require("./brand");
@@ -15,13 +16,9 @@ const TICKET_CLOSE_ID = "wails:ticket:close";
 const TICKET_HUMAN_HANDOFF_ID = "wails:ticket:human-handoff";
 const VERIFY_ID = "wails:verify";
 
-const TICKET_PERMISSIONS = [
-  PermissionFlagsBits.ViewChannel,
-  PermissionFlagsBits.SendMessages,
-  PermissionFlagsBits.ReadMessageHistory,
-  PermissionFlagsBits.AttachFiles,
-  PermissionFlagsBits.EmbedLinks,
-];
+const TICKET_PERMISSION_NAMES = ["ViewChannel", "SendMessages", "ReadMessageHistory", "AttachFiles", "EmbedLinks"];
+const TICKET_PERMISSIONS = TICKET_PERMISSION_NAMES.map((name) => PermissionFlagsBits[name]);
+const TICKET_PERMISSION_GRANT = Object.fromEntries(TICKET_PERMISSION_NAMES.map((name) => [name, true]));
 
 function ticketPanelComponents() {
   return [
@@ -121,6 +118,49 @@ class TicketService {
         supportMode,
       });
     }
+    await this.syncStaffAccess();
+  }
+
+  staffRoleIds() {
+    return [...new Set([...this.config.discord.supportRoleIds, ...this.config.discord.adminRoleIds])];
+  }
+
+  async syncStaffAccess() {
+    const roleIds = this.staffRoleIds();
+    if (!roleIds.length) return;
+    const guildRoles = new Map();
+    for (const record of this.store.listAll()) {
+      const guild = this.client.guilds.cache.get(record.guildId) || (await this.client.guilds.fetch(record.guildId).catch(() => null));
+      const channel = guild ? await guild.channels.fetch(record.channelId).catch(() => null) : null;
+      if (!this.isOpenTicketChannel(channel)) continue;
+
+      if (!guildRoles.has(guild.id)) {
+        const present = [];
+        for (const roleId of roleIds) {
+          const role = guild.roles.cache.get(roleId) || (await guild.roles.fetch(roleId).catch(() => null));
+          if (role) present.push(roleId);
+          else logTicketEvent("ticket_staff_role_missing", { guildId: guild.id, roleId }, "warn");
+        }
+        guildRoles.set(guild.id, present);
+      }
+
+      for (const roleId of guildRoles.get(guild.id)) {
+        if (channel.permissionOverwrites.cache.get(roleId)?.allow.has(TICKET_PERMISSIONS)) continue;
+        const details = { guildId: guild.id, channelId: channel.id, ticketId: channel.id, roleId };
+        try {
+          await channel.permissionOverwrites.edit(roleId, TICKET_PERMISSION_GRANT, {
+            type: OverwriteType.Role,
+            reason: "Wails ticket staff access",
+          });
+          logTicketEvent("ticket_staff_access_granted", details);
+        } catch (error) {
+          logTicketEvent("ticket_staff_access_failed", {
+            ...details,
+            error: error instanceof Error ? error.message : String(error),
+          }, "error");
+        }
+      }
+    }
   }
 
   async withHandoffLock(channelId, operation) {
@@ -176,10 +216,7 @@ class TicketService {
       { id: guild.roles.everyone.id, deny: [PermissionFlagsBits.ViewChannel] },
       { id: interaction.user.id, allow: TICKET_PERMISSIONS },
       { id: this.client.user.id, allow: TICKET_PERMISSIONS },
-      ...[...new Set([...this.config.discord.supportRoleIds, ...this.config.discord.adminRoleIds])].map((id) => ({
-        id,
-        allow: TICKET_PERMISSIONS,
-      })),
+      ...this.staffRoleIds().map((id) => ({ id, allow: TICKET_PERMISSIONS })),
     ];
 
     const channel = await guild.channels.create({

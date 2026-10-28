@@ -4735,6 +4735,16 @@ wird und nie die aufrufende Resource.
   Sync alle `CUSTOMER_ROLE_SYNC_MINUTES` (5), beim Join sofort aus dem letzten Stand. Das Panel ist die
   Autorität; von Hand vergebene Customer-Rollen ohne Lizenz nimmt der nächste Sync wieder weg. Keine
   Panel-Antwort heißt „nichts ändern“, und eine leere Liste entzieht niemandem die Rolle.
+- **Staff-Zugriff auf Tickets (Stand 2026-10-29, von Claude; nicht ausgerollt).** Jede Rolle aus
+  `SUPPORT_ROLE_IDS` und `ADMIN_ROLE_IDS` bekommt in jedem Ticket View/Send/Read/Attach/Embed; Support-
+  Rollen werden bei Human-Tickets und beim Handoff gepingt und gelten als Staff (`isStaff`: Close,
+  `/closeall`, Panels, `/wails`). Neue Rolle = Eintrag in der Env-Liste und Bot-Neustart: `initialize()`
+  gleicht beim Start alle offenen Tickets aus `data/tickets.json` ab und ergänzt fehlende Overwrites
+  (nur hinzufügen, nie entfernen; eine aus der Env gestrichene Rolle behält ihre Overwrites in
+  bestehenden Tickets). Eine Rolle, die es in der Guild nicht gibt, oder ein fehlgeschlagenes Edit wird
+  geloggt und hält den Start nicht auf. Der Ping erreicht eine Rolle nur, wenn sie erwähnbar ist oder der
+  Bot „Alle Rollen erwähnen“ hat. Owner-Auftrag 2026-10-29: `1565079619512836136` soll in
+  `SUPPORT_ROLE_IDS` (Prod-Env noch nicht geändert).
 - Benoetigte Gateway-Intents: Guilds, GuildMembers, GuildMessageReactions, GuildMessages und
   MessageContent. Keine Administrator-Rolle verlangen; `ManageChannels` nur fuer Tickets/Handoff,
   `ManageRoles` nur fuer Verifikation und die Customer-Rolle, dazu View/Read/Send/Embed/Attach.

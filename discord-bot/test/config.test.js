@@ -37,6 +37,11 @@ test("AI support requires two distinct categories and a support role", () => {
   assert.throws(() => assertStartupConfig(missingCategories), /AI_TICKET_CATEGORY_ID/);
 });
 
+test("SUPPORT_ROLE_IDS takes several roles, including 19-digit IDs", () => {
+  const config = loadConfig({ ...BASE_ENV, SUPPORT_ROLE_IDS: "423456789012345678, 1565079619512836136" });
+  assert.deepEqual(config.discord.supportRoleIds, ["423456789012345678", "1565079619512836136"]);
+});
+
 test("AI token, context, reasoning, and timeout settings stay within safe bounds", () => {
   const config = loadConfig({
     ...BASE_ENV,
