@@ -1,8 +1,16 @@
-import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { keepPreviousData, useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 
 import * as api from "@/lib/api/client";
-import type { AdminCustomerFilter, GlobeSnapshot, LicenseConfiguration, Permission, ServerLog } from "@/lib/types";
+import type {
+  AdminCustomerFilter,
+  EmailPreferencesUpdate,
+  GlobeSnapshot,
+  LicenseConfiguration,
+  MailFolder,
+  Permission,
+  ServerLog,
+} from "@/lib/types";
 import { useLiveChannelConnected, type NativeWatchEntry } from "@/lib/use-live-channel";
 
 export function useLicenses(search?: string) {
@@ -761,5 +769,95 @@ export function useRedeemCode() {
       queryClient.invalidateQueries({ queryKey: ["licenses"] });
       queryClient.invalidateQueries({ queryKey: ["redemption-keys"] });
     },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Mail (admin)
+// ---------------------------------------------------------------------------
+
+const MAIL_POLL_MS = 30_000;
+
+function invalidateMailQueries(queryClient: ReturnType<typeof useQueryClient>) {
+  queryClient.invalidateQueries({ predicate: (query) => typeof query.queryKey[0] === "string" && query.queryKey[0].startsWith("mail-") });
+}
+
+export function useMailOverview() {
+  return useQuery({ queryKey: ["mail-overview"], queryFn: api.getMailOverview, refetchInterval: MAIL_POLL_MS });
+}
+
+export function useMailList(folder: MailFolder, q: string) {
+  return useInfiniteQuery({
+    queryKey: ["mail-list", folder, q],
+    queryFn: ({ pageParam }) => api.getMailList({ folder, q, cursor: pageParam }),
+    initialPageParam: null as string | null,
+    getNextPageParam: (lastPage) => lastPage.nextCursor,
+    placeholderData: keepPreviousData,
+    refetchInterval: MAIL_POLL_MS,
+  });
+}
+
+export function useMailThread(id: string | null) {
+  const queryClient = useQueryClient();
+  const queryKey = ["mail-thread", id];
+  return useQuery({
+    queryKey,
+    // A reload of a message that is already open is not a second look, so the server skips its access log.
+    queryFn: () => api.getMailThread(id!, { refresh: queryClient.getQueryData(queryKey) !== undefined }),
+    enabled: id !== null,
+    refetchOnWindowFocus: false,
+  });
+}
+
+export function useSendMail() {
+  const queryClient = useQueryClient();
+  return useMutation({ mutationFn: api.sendMail, onSuccess: () => invalidateMailQueries(queryClient) });
+}
+
+export function useUpdateMail() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, changes }: { id: string; changes: { read?: boolean; archived?: boolean; spam?: boolean } }) => api.updateMail(id, changes),
+    onSuccess: () => invalidateMailQueries(queryClient),
+  });
+}
+
+export function useDeleteMail() {
+  const queryClient = useQueryClient();
+  return useMutation({ mutationFn: api.deleteMail, onSuccess: () => invalidateMailQueries(queryClient) });
+}
+
+export function useRetryMail() {
+  const queryClient = useQueryClient();
+  return useMutation({ mutationFn: api.retryMail, onSuccess: () => invalidateMailQueries(queryClient) });
+}
+
+export function useSyncMail() {
+  const queryClient = useQueryClient();
+  return useMutation({ mutationFn: api.syncMail, onSuccess: () => invalidateMailQueries(queryClient) });
+}
+
+export function useMailRecipients(q: string) {
+  return useQuery({
+    queryKey: ["mail-recipients", q],
+    queryFn: () => api.getMailRecipients(q),
+    enabled: q.trim().length >= 2,
+    staleTime: 30_000,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Email preferences (own account)
+// ---------------------------------------------------------------------------
+
+export function useEmailPreferences() {
+  return useQuery({ queryKey: ["email-preferences"], queryFn: api.getEmailPreferences });
+}
+
+export function useUpdateEmailPreferences() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (changes: EmailPreferencesUpdate) => api.updateEmailPreferences(changes),
+    onSuccess: (preferences) => queryClient.setQueryData(["email-preferences"], preferences),
   });
 }

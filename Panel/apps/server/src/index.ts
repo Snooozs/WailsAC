@@ -41,6 +41,10 @@ import { redeemRouter } from "./routes/redeem.js";
 import { paymentsRouter, handleHeleketWebhook } from "./routes/payments.js";
 import { trialKeysRouter } from "./routes/trial-keys.js";
 import { customerDiscordIdsRouter } from "./routes/customer-discord-ids.js";
+import { adminMailRouter } from "./routes/admin-mail.js";
+import { emailPreferencesRouter } from "./routes/email-preferences.js";
+import { emailUnsubscribeRouter } from "./routes/email-unsubscribe.js";
+import { startMail } from "./lib/mail/index.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const trustedProxySubnets = parseTrustedProxySubnets(process.env.TRUSTED_PROXY_SUBNET);
@@ -61,6 +65,10 @@ app.all("/api/auth/*splat", toNodeHandler(auth));
 // Heleket signs the exact raw request body — same requirement as better-auth above, must be
 // mounted before express.json() so the body never gets JSON-parsed/re-serialized first.
 app.post("/api/payments/webhook/heleket", express.raw({ type: "*/*" }), handleHeleketWebhook);
+
+// Linked from mails and called by mail clients (RFC 8058); authenticated by its signed token, so it
+// sits outside /api and its session and origin checks.
+app.use(emailUnsubscribeRouter);
 
 app.use(express.json());
 
@@ -89,8 +97,10 @@ app.use("/api", apiKeysRouter);
 app.use("/api", versionsRouter);
 app.use("/api", redeemRouter);
 app.use("/api", paymentsRouter);
+app.use("/api", emailPreferencesRouter);
 app.use("/api", requireAdmin, adminAccessRouter);
 app.use("/api", requireAdmin, adminCustomersRouter);
+app.use("/api", requireAdmin, adminMailRouter);
 app.use("/api", requireAdmin, adminRouter);
 app.use("/api", devlogsRouter);
 
@@ -116,6 +126,7 @@ app.use((err: unknown, _req: express.Request, res: express.Response, _next: expr
 const server = createServer(app);
 attachRealtimeHub(server);
 startIngameTurnPublisher();
+startMail();
 
 server.listen(PORT, () => {
   console.log(`@wails/server listening on http://localhost:${PORT}`);

@@ -4,6 +4,7 @@ import { useState } from "react";
 import { toast } from "sonner";
 import QRCode from "qrcode";
 
+import { EmailPreferencesCard } from "@/components/email-preferences-card";
 import { PageHeader } from "@/components/page-header";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -252,6 +253,8 @@ export default function AccountPage() {
             </div>
           </CardContent>
         </Card>
+
+        <EmailPreferencesCard />
       </div>
 
       {/* Lives on the page, not in the enable dialog: enabling refreshes the session, which swaps

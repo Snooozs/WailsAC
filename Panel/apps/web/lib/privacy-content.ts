@@ -56,9 +56,20 @@ export const PRIVACY_SECTIONS: { title: string; items: string[] }[] = [
     ],
   },
   {
-    title: "7. Who receives data, and transfers outside the EU",
+    title: "7. Email",
     items: [
-      "Discord (login, support, notifications you set up for your server, profile pictures).",
+      "We send email from our own mail server for wailsac.eu, to the address of your Discord account. We only mail addresses that Discord reports as verified.",
+      "Always sent: notices about your account and access (two-factor authentication turned on or off, being added to or removed from a server's team, a new API key, a redeemed license).",
+      "Sent unless you turn them off: license reminders before and when a license ends, and server alerts when a server is offline or Wails reports a problem on it. The weekly summary is only sent if you turn it on. You can change this in your account settings or with the link in every such mail.",
+      "We keep a copy of every mail we send and of every mail sent to our addresses (for example support@wailsac.eu), to answer it and to see whether it was delivered. Our mail server checks incoming mail for spam. If mail to an address bounces for good, we store the address and stop mailing it.",
+      "When mail arrives, the sender, the subject and the first lines are posted to a private staff channel on our Discord server, so support sees it quickly.",
+      "Legal basis: contract (Art. 6(1)(b) GDPR) for notices about your account, licenses and servers; our legitimate interest in answering support mail and delivering reliably (Art. 6(1)(f) GDPR); your consent for the weekly summary (Art. 6(1)(a) GDPR), which you can withdraw at any time.",
+    ],
+  },
+  {
+    title: "8. Who receives data, and transfers outside the EU",
+    items: [
+      "Discord (login, support, notifications you set up for your server, profile pictures, and the sender and start of mail sent to us).",
       "Google (Google Drive): database backups and, if enabled, evidence clips and screenshots.",
       "NVIDIA: ticket messages, only when AI support is switched on.",
       "ipinfo.app: the IP address of a joining player, to find out whether it is a VPN or proxy.",
@@ -68,17 +79,18 @@ export const PRIVACY_SECTIONS: { title: string; items: string[] }[] = [
     ],
   },
   {
-    title: "8. How long we keep data",
+    title: "9. How long we keep data",
     items: [
       "Statistics and server metrics are deleted after 90 days. Developer log batches are deleted after 14 days.",
       "Ban records and their evidence are kept as long as the ban exists. Evidence is deleted when the ban is lifted with the unban command.",
       "Player history (names, identifiers, sessions) and server logs are kept as long as the server's license exists, unless deleted earlier. Deleting the license deletes them.",
       "Account data is kept until the account is deleted. The audit log is kept after that.",
+      "Automatic mails we sent are deleted after 12 months, mail marked as spam after 30 days, and delivery and DMARC reports after 90 days. Support mail is kept as long as the support case needs it and is then deleted by hand.",
       "Database backups are kept for a limited period and then replaced.",
     ],
   },
   {
-    title: "9. Your rights",
+    title: "10. Your rights",
     items: [
       "You have the right to access, correction, deletion, restriction of processing, data portability and objection under Art. 15 to 21 GDPR.",
       "To use them, open a ticket on our Discord. We may need to check that you are the person concerned. Requests are currently handled by hand.",
@@ -86,7 +98,7 @@ export const PRIVACY_SECTIONS: { title: string; items: string[] }[] = [
     ],
   },
   {
-    title: "10. Changes",
+    title: "11. Changes",
     items: [
       "We may update this policy when the service changes. The current version is always the one on this page.",
     ],

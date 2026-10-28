@@ -5,6 +5,8 @@ import type {
   ApiKey,
   AuditEvent,
   Ban,
+  EmailPreferences,
+  EmailPreferencesUpdate,
   Coupon,
   GlobeSnapshot,
   GlobeStats,
@@ -13,6 +15,11 @@ import type {
   LicenseSettings,
   LivePlayerState,
   LivePlayerStats,
+  MailFolder,
+  MailList,
+  MailOverview,
+  MailRecipientSuggestion,
+  MailThread,
   Member,
   NetworkStats,
   Permission,
@@ -742,6 +749,90 @@ export async function getAdminCustomers(params: { q: string; filter: AdminCustom
 /** `refresh` marks a reload of a profile that is already open, which the server does not log as another look. */
 export async function getAdminCustomer(id: string, options: { refresh?: boolean } = {}): Promise<AdminCustomerDetail> {
   return request(`/admin/customers/${encodeURIComponent(id)}${options.refresh ? "?refresh=1" : ""}`);
+}
+
+// ---------------------------------------------------------------------------
+// Mail (admin)
+// ---------------------------------------------------------------------------
+
+export async function getMailOverview(): Promise<MailOverview> {
+  return request("/admin/mail/overview");
+}
+
+export async function getMailList(params: { folder: MailFolder; q: string; cursor?: string | null }): Promise<MailList> {
+  const query = new URLSearchParams({ folder: params.folder });
+  if (params.q) query.set("q", params.q);
+  if (params.cursor) query.set("cursor", params.cursor);
+  return request(`/admin/mail?${query.toString()}`);
+}
+
+/** `refresh` marks a reload of a message that is already open, which the server does not log as another look. */
+export async function getMailThread(id: string, options: { refresh?: boolean } = {}): Promise<MailThread> {
+  return request(`/admin/mail/${encodeURIComponent(id)}${options.refresh ? "?refresh=1" : ""}`);
+}
+
+export async function sendMail(input: {
+  to: string;
+  cc: string;
+  subject: string;
+  text: string;
+  replyToId?: string | null;
+  files: File[];
+}): Promise<{ id: string; suppressed: string[] }> {
+  const formData = new FormData();
+  formData.append("to", input.to);
+  if (input.cc.trim()) formData.append("cc", input.cc);
+  formData.append("subject", input.subject);
+  formData.append("text", input.text);
+  if (input.replyToId) formData.append("replyToId", input.replyToId);
+  input.files.forEach((file) => formData.append("files", file, file.name));
+  return requestMultipart("/admin/mail/send", formData);
+}
+
+export async function updateMail(id: string, changes: { read?: boolean; archived?: boolean; spam?: boolean }): Promise<void> {
+  return request(`/admin/mail/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(changes) });
+}
+
+export async function deleteMail(id: string): Promise<void> {
+  return request(`/admin/mail/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+export async function retryMail(id: string): Promise<void> {
+  return request(`/admin/mail/${encodeURIComponent(id)}/retry`, { method: "POST" });
+}
+
+export async function syncMail(): Promise<{ ok: boolean; finished: boolean }> {
+  return request("/admin/mail/sync", { method: "POST" });
+}
+
+export async function getMailRecipients(q: string): Promise<MailRecipientSuggestion[]> {
+  return request(`/admin/mail/recipients?q=${encodeURIComponent(q)}`);
+}
+
+/** Fetched with the session cookie and saved through a blob URL; the API always serves it as a download. */
+export async function downloadMailAttachment(messageId: string, attachmentId: string, filename: string): Promise<void> {
+  const res = await fetch(`${API_URL}/api/admin/mail/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}`, {
+    credentials: "include",
+  });
+  if (!res.ok) throw new ApiError(res.status, res.statusText);
+  const url = URL.createObjectURL(await res.blob());
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+// ---------------------------------------------------------------------------
+// Email preferences (own account)
+// ---------------------------------------------------------------------------
+
+export async function getEmailPreferences(): Promise<EmailPreferences> {
+  return request("/account/email-preferences");
+}
+
+export async function updateEmailPreferences(changes: EmailPreferencesUpdate): Promise<EmailPreferences> {
+  return request("/account/email-preferences", { method: "PUT", body: JSON.stringify(changes) });
 }
 
 // ---------------------------------------------------------------------------

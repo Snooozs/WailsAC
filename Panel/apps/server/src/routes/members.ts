@@ -10,6 +10,7 @@ import { invalidateLicensePermission } from "../lib/permission-cache.js";
 import { publishDownstreamEventRequired } from "../realtime/hub.js";
 import { lookupDiscordGuildUser, lookupDiscordUser, type DiscordUserPreview } from "../lib/discord.js";
 import { serializeMember } from "../serialize.js";
+import { noticeMemberChange } from "../lib/mail/notices.js";
 
 export const membersRouter = Router({ caseSensitive: true });
 
@@ -208,6 +209,7 @@ membersRouter.post("/licenses/:id/members", async (req, res) => {
   }
   invalidateLicensePermission(license.id, discordAccount?.userId ?? undefined);
   refreshIngameAdmins(license.id);
+  noticeMemberChange({ license, member, actor: req.user!, change: "added" });
   res.status(201).json(serializeMember(member));
 });
 
@@ -228,6 +230,10 @@ membersRouter.patch("/members/:id", async (req, res) => {
   });
   invalidateLicensePermission(member.licenseId, member.userId ?? undefined);
   refreshIngameAdmins(member.licenseId);
+  const before = [...member.permissions].sort().join(",");
+  if ([...updated.permissions].sort().join(",") !== before) {
+    noticeMemberChange({ license, member: updated, actor: req.user!, change: "updated" });
+  }
   res.json(serializeMember(updated));
 });
 
@@ -239,5 +245,6 @@ membersRouter.delete("/members/:id", async (req, res) => {
   await db.member.delete({ where: { id: member.id } });
   invalidateLicensePermission(member.licenseId, member.userId ?? undefined);
   refreshIngameAdmins(member.licenseId);
+  noticeMemberChange({ license, member, actor: req.user!, change: "removed" });
   res.status(204).end();
 });

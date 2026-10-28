@@ -41,6 +41,7 @@ model User {
   redeemedKeys            RedemptionKey[]
   pendingPayments         PendingPayment[]
   temporaryServerAccesses TemporaryServerAccess[]
+  emailPreference         EmailPreference?
 
   @@map("user")
 }
@@ -801,4 +802,139 @@ model EventRouteStrictResource {
 
   @@unique([licenseId, resource])
   @@map("event_route_strict_resources")
+}
+
+// Panel mail (apps/server/src/lib/mail). Mail sent through and received by the own mail server for
+// wailsac.eu. No foreign key to User or License on the messages: like AuditEvent, the mail history
+// outlives a deleted account or server.
+enum MailDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum MailStatus {
+  RECEIVED
+  QUEUED
+  SENDING
+  SENT
+  FAILED
+  BOUNCED
+}
+
+enum MailKind {
+  // Inbound: written by a person (or an auto-reply), a DMARC/TLS report, or a delivery status notice.
+  RECEIVED
+  REPORT
+  BOUNCE
+  // Outbound: written in the panel, or sent by the panel on its own.
+  MANUAL
+  SYSTEM
+}
+
+model MailMessage {
+  id              String        @id @default(cuid())
+  direction       MailDirection
+  status          MailStatus
+  kind            MailKind
+  // The local mailbox: the one that received an inbound message, the one that sent an outbound one.
+  mailbox         String        @db.VarChar(255)
+  folder          String?       @db.VarChar(255)
+  imapUidValidity BigInt?
+  imapUid         Int?
+  messageId       String?       @db.VarChar(998)
+  inReplyTo       String?       @db.VarChar(998)
+  references      String[]      @default([])
+  // id of the first message of the conversation (its own id when it starts one).
+  threadId        String
+  category        String?       @db.VarChar(64)
+  fromAddress     String        @db.VarChar(320)
+  fromName        String?       @db.VarChar(255)
+  toAddresses     String[]
+  ccAddresses     String[]      @default([])
+  replyTo         String?       @db.VarChar(320)
+  subject         String        @db.VarChar(998)
+  textBody        String?
+  htmlBody        String?
+  snippet         String        @db.VarChar(300)
+  // Extra outbound headers (List-Unsubscribe and friends), as { name: value }.
+  headers         Json?
+  isSpam          Boolean       @default(false)
+  spamScore       Float?
+  authSummary     String?       @db.VarChar(255)
+  userId          String?
+  licenseId       String?
+  sentById        String?
+  sentByName      String?
+  // Automatic mails are idempotent on this key, so a scan that runs twice queues one mail.
+  dedupeKey       String?       @unique @db.VarChar(200)
+  attempts        Int           @default(0)
+  nextAttemptAt   DateTime?
+  lastError       String?       @db.VarChar(1000)
+  sentAt          DateTime?
+  receivedAt      DateTime?
+  readAt          DateTime?
+  archivedAt      DateTime?
+  createdAt       DateTime      @default(now())
+  updatedAt       DateTime      @updatedAt
+  attachments     MailAttachment[]
+
+  @@unique([mailbox, folder, imapUidValidity, imapUid])
+  @@index([direction, createdAt])
+  @@index([status, nextAttemptAt])
+  @@index([threadId])
+  @@index([messageId])
+  @@index([userId])
+  @@map("mail_messages")
+}
+
+model MailAttachment {
+  id          String      @id @default(cuid())
+  messageId   String
+  message     MailMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  filename    String      @db.VarChar(255)
+  contentType String      @db.VarChar(255)
+  size        Int
+  contentId   String?     @db.VarChar(255)
+  inline      Boolean     @default(false)
+  content     Bytes
+  createdAt   DateTime    @default(now())
+
+  @@index([messageId])
+  @@map("mail_attachments")
+}
+
+// Where the IMAP copy of each mailbox folder stopped. id is "<mailbox>|<folder>".
+model MailboxSyncState {
+  id          String    @id
+  mailbox     String    @db.VarChar(255)
+  folder      String    @db.VarChar(255)
+  uidValidity BigInt?
+  lastUid     Int       @default(0)
+  lastSyncAt  DateTime?
+  lastError   String?   @db.VarChar(1000)
+  updatedAt   DateTime  @updatedAt
+
+  @@map("mailbox_sync_states")
+}
+
+// What a customer gets by mail besides security and account notices, which always go out.
+model EmailPreference {
+  userId           String   @id
+  user             User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  licenseReminders Boolean  @default(true)
+  serverAlerts     Boolean  @default(true)
+  weeklyDigest     Boolean  @default(false)
+  locale           String   @default("en") @db.VarChar(5)
+  updatedAt        DateTime @updatedAt
+
+  @@map("email_preferences")
+}
+
+// Addresses that bounced hard. Automatic mails skip them; a manual mail shows a warning.
+model MailSuppression {
+  address   String   @id @db.VarChar(320)
+  reason    String   @db.VarChar(1000)
+  createdAt DateTime @default(now())
+
+  @@map("mail_suppressions")
 }

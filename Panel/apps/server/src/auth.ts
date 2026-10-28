@@ -9,6 +9,7 @@ import { parseTrustedProxySubnets } from "./middleware/trusted-proxy.js";
 import { discordAvatarUrl } from "./lib/discord.js";
 import { joinDiscordGuildInBackground } from "./lib/discord-guild-join.js";
 import { hydrateSessionUserAvatar } from "./lib/session-avatar.js";
+import { emitTwoFactorChange } from "./lib/auth-events.js";
 
 const trustedOrigins = getTrustedWebOrigins();
 const discordClientId = process.env.DISCORD_CLIENT_ID;
@@ -157,6 +158,12 @@ export const auth = betterAuth({
       update: {
         async before(user, context) {
           return { data: stripSelfServiceUsername(context?.path, stripPrivilegedAuthUserUpdate(user)) };
+        },
+        async after(user, context) {
+          // The 2FA plugin only writes twoFactorEnabled when it changes, and only on these paths.
+          if (context?.path?.startsWith("/two-factor/") && typeof user.twoFactorEnabled === "boolean") {
+            emitTwoFactorChange(user.id, user.twoFactorEnabled);
+          }
         },
       },
     },

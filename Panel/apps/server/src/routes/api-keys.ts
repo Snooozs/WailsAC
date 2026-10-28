@@ -4,6 +4,7 @@ import { db } from "@wails/database";
 import { generateApiKeyPair, hashSecret } from "@wails/crypto";
 import { serializeApiKey } from "../serialize.js";
 import { getOwnedLicense } from "../lib/license-access.js";
+import { noticeApiKeyCreated } from "../lib/mail/notices.js";
 
 export const apiKeysRouter = Router({ caseSensitive: true });
 const API_KEYS_ENABLED = false;
@@ -46,6 +47,7 @@ apiKeysRouter.post("/api-keys", async (req, res) => {
     include: licenseInclude,
   });
 
+  noticeApiKeyCreated(key, license.serverName);
   // secretKey is only ever shown once, right after creation — never again.
   res.status(201).json({ ...serializeApiKey(key), secretKeyMasked: secretKey });
 });

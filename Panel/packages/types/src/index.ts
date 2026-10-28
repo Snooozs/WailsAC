@@ -492,6 +492,7 @@ export * from "./ip-block.ts";
 export * from "./admin-customers.ts";
 export * from "./player-note.ts";
 export * from "./ingame.ts";
+export * from "./mail.ts";
 import {
   toLegacyDetectionPolicy,
   type LegacyDetectionPolicy,

@@ -54,7 +54,9 @@ export type GlobalDiscordWebhook =
   | "publicBans"
   | "antiCrack"
   | "server"
-  | "admin";
+  | "admin"
+  | "mailInbound"
+  | "mailOutbound";
 
 const GLOBAL_WEBHOOK_ENV: Record<GlobalDiscordWebhook, string> = {
   tickets: "DISCORD_WEBHOOK_TICKETS",
@@ -66,6 +68,8 @@ const GLOBAL_WEBHOOK_ENV: Record<GlobalDiscordWebhook, string> = {
   antiCrack: "DISCORD_WEBHOOK_ANTI_CRACK",
   server: "DISCORD_WEBHOOK_SERVER",
   admin: "DISCORD_WEBHOOK_ADMIN",
+  mailInbound: "DISCORD_WEBHOOK_MAIL_INBOUND",
+  mailOutbound: "DISCORD_WEBHOOK_MAIL_OUTBOUND",
 };
 
 const ALLOWED_DISCORD_HOSTS = new Set([
@@ -986,6 +990,20 @@ function redactAuditValue(value: unknown, depth = 0): unknown {
 // would otherwise fill the audit ledger and the admin Discord channel with one row per renewal.
 const UNAUDITED_PANEL_ROUTES = /^\/api\/licenses\/[^/]+\/screenshots\/lease$/;
 
+// Mail bodies stay out of the ledger and the admin channel: who wrote to whom and about what is
+// enough to audit, and the text itself is already stored with the message.
+const MAIL_CONTENT_ROUTES = /^\/api\/admin\/mail(?:\/|$)/;
+const MAIL_AUDIT_FIELDS = ["to", "cc", "subject", "replyToId", "read", "archived", "spam"] as const;
+
+function mailAuditBody(body: unknown): unknown {
+  if (!body || typeof body !== "object") return body;
+  const source = body as Record<string, unknown>;
+  const kept: Record<string, unknown> = {};
+  for (const key of MAIL_AUDIT_FIELDS) if (source[key] !== undefined) kept[key] = source[key];
+  if (typeof source.text === "string") kept.textLength = source.text.length;
+  return kept;
+}
+
 export const discordAuditMiddleware: RequestHandler = (req, res, next) => {
   const method = req.method.toUpperCase();
   const startedAt = Date.now();
@@ -994,8 +1012,8 @@ export const discordAuditMiddleware: RequestHandler = (req, res, next) => {
 
   res.on("finish", () => {
     if (!["POST", "PUT", "PATCH", "DELETE"].includes(method) || !req.user) return;
-    const body = redactAuditValue(req.body);
     const path = req.originalUrl.split("?")[0] ?? req.originalUrl;
+    const body = redactAuditValue(MAIL_CONTENT_ROUTES.test(path) ? mailAuditBody(req.body) : req.body);
     const licenseMatch = /\/licenses\/([^/]+)/.exec(path);
     let licenseId: string | null = null;
     if (licenseMatch?.[1]) {

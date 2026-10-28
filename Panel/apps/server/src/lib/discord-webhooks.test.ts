@@ -116,6 +116,30 @@ describe("persistent panel audit", () => {
   });
 });
 
+describe("mail routes in the audit", () => {
+  it("records who mailed whom and the subject, never the text", async () => {
+    const response = Object.assign(new EventEmitter(), { statusCode: 201 });
+    discordAuditMiddleware(
+      {
+        method: "POST",
+        originalUrl: "/api/admin/mail/send",
+        user: { id: "admin-1", username: "staff", isAdmin: true },
+        body: { to: "customer@example.com", subject: "Your ticket", text: "secret reply text" },
+        query: {},
+        ip: "203.0.113.5",
+        get: vi.fn().mockReturnValue("Vitest"),
+      } as never,
+      response as never,
+      vi.fn(),
+    );
+    response.emit("finish");
+    await vi.waitFor(() => expect(dbMock.auditEvent.create).toHaveBeenCalled());
+    const body = dbMock.auditEvent.create.mock.calls[0]![0].data.metadata.body;
+    expect(body).toEqual({ to: "customer@example.com", subject: "Your ticket", textLength: 17 });
+    expect(JSON.stringify(dbMock.auditEvent.create.mock.calls[0]![0])).not.toContain("secret reply text");
+  });
+});
+
 describe("unaudited heartbeat routes", () => {
   it("does not write an audit row or a Discord log for a screenshot lease renewal", async () => {
     const fetchMock = successfulFetch();

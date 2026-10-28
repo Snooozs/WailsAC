@@ -4,6 +4,7 @@ import { db } from "@wails/database";
 import { generateLicenseKey } from "@wails/crypto";
 import { defaultLicenseConfiguration, defaultLicenseSettings } from "../lib/license-configuration.js";
 import { serializeLicense } from "../serialize.js";
+import { noticeLicenseRedeemed } from "../lib/mail/notices.js";
 
 export const redeemRouter = Router({ caseSensitive: true });
 
@@ -53,5 +54,6 @@ redeemRouter.post("/redeem", async (req, res) => {
     },
   });
 
+  noticeLicenseRedeemed(license);
   res.status(201).json(serializeLicense(license));
 });

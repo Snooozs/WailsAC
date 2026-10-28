@@ -18,6 +18,7 @@ vi.mock("@/lib/auth-client", () => ({
 vi.mock("sonner", () => ({ toast: { success: toastSuccess, error: toastError } }));
 vi.mock("qrcode", () => ({ default: { toDataURL: vi.fn(async () => "data:image/png;base64,AAAA") } }));
 vi.mock("@/components/page-header", () => ({ PageHeader: () => null }));
+vi.mock("@/components/email-preferences-card", () => ({ EmailPreferencesCard: () => null }));
 
 // jsdom has no ResizeObserver; input-otp needs one to mount the code field.
 class ResizeObserverStub {

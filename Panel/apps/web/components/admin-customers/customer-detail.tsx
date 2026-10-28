@@ -258,6 +258,11 @@ export function CustomerDetail({
               <Fact icon={Mail} label="Email">
                 {user.email}
                 <CopyButton value={user.email} onCopy={onCopy} />
+                {!user.email.endsWith(".invalid") && (
+                  <Link href={`/dashboard/admin/mail?compose=${encodeURIComponent(user.email)}`} className="text-xs text-primary underline-offset-2 hover:underline">
+                    Write mail
+                  </Link>
+                )}
               </Fact>
               <Fact icon={Clock3} label="Registered">
                 {fmtDate(user.createdAt)} <span className="text-xs text-muted-foreground">{relative(user.createdAt)}</span>
