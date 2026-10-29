@@ -15,8 +15,8 @@ Antwort dieselbe Mail noch einmal von einer normalen Adresse schicken.
 |---|---|---|---|
 | 2026-10-29 | FiveMonitor, „Best FiveM anticheat in 2026: an honest comparison“ | Mail an info@asdsolutions.es über das Panel | gesendet, kein Bounce bei der Prüfung direkt danach |
 | 2026-10-29 | XGamingServer, „FiveM Anticheat Guide: Options, Setup & Layered Protection (2026)“ | Gast-Ticket auf billing.xgamingserver.com, Abteilung General Enquiries, Antwortadresse support@wailsac.eu | Ticket #926355 angelegt, Bestätigungsmail war direkt danach noch nicht im Panel |
-| – | VeryCloud, „Install an anticheat on your FiveM server“ | Mail an contact@verycloud.fr (Adresse für Partner, Reseller und Presse auf verycloud.fr/en-US/contact) | Text fertig, noch nicht gesendet |
-| – | CyberNex, „FiveM Anti-Cheat Guide - Protect Your RP Server from Cheaters“ | Mail an support@cybernex.lk (cybernex.lk/contact) | Text fertig, noch nicht gesendet |
+| 2026-10-29 | VeryCloud, „Install an anticheat on your FiveM server“ | Mail an contact@verycloud.fr (Adresse für Partner, Reseller und Presse auf verycloud.fr/en-US/contact) | **gebounct:** `550 5.7.1 … client [5.175.192.21] blocked using b.barracudacentral.org`. Nicht angekommen. Erneut senden, wenn die IP bei Barracuda ausgetragen ist, oder von einer anderen Adresse |
+| 2026-10-29 | CyberNex, „FiveM Anti-Cheat Guide - Protect Your RP Server from Cheaters“ | Mail an support@cybernex.lk (cybernex.lk/contact) | gesendet, kein Bounce bei der Prüfung direkt danach |
 
 Geprüft und verworfen (2026-10-29): der Medium-Artikel „FiveM Anticheat Comparison 2026: I Tested Every Major
 Option“ (Autor schreibt selbst, dass er an Fiveuxe beteiligt ist), fivemcoach.com (nennt eine Partnerschaft mit
@@ -96,7 +96,7 @@ snoozs, Wails Anticheat team
 
 ---
 
-## 3. VeryCloud (noch nicht gesendet)
+## 3. VeryCloud (gesendet 2026-10-29, gebounct: Barracuda-Sperrliste)
 
 **An:** contact@verycloud.fr
 **Betreff:** Wails Anticheat for your FiveM anticheat article
@@ -121,7 +121,7 @@ Wails Anticheat team · https://wailsac.eu
 
 ---
 
-## 4. CyberNex (noch nicht gesendet)
+## 4. CyberNex (gesendet 2026-10-29)
 
 **An:** support@cybernex.lk
 **Betreff:** Wails Anticheat for your FiveM anti-cheat guide
