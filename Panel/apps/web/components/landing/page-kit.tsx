@@ -1,3 +1,4 @@
+import { type Lang, LANDING_COPY } from "./copy";
 import { LandingFooter } from "./landing-footer";
 import { Ico } from "./icons";
 import { LandingNav } from "./landing-nav";
@@ -44,30 +45,20 @@ export function PageHeader({
 }
 
 /** The "not for sale" card, shared by the landing page and /shop. */
-export function AccessCard() {
-  const points = [
-    "Every detection, no premium tier",
-    "Web panel for all your servers",
-    "Live console and player feed",
-    "Multistream",
-    "Bypass groups for staff",
-    "Updates itself",
-  ];
+export function AccessCard({ lang = "en" }: { lang?: Lang }) {
+  const text = LANDING_COPY[lang].access;
   return (
     <div className="access">
       <div className="l">
-        <h3>Not for sale right now.</h3>
-        <p>
-          Licenses can&apos;t be bought at the moment. If you want to run Wails on your server, join our Discord and open a
-          ticket.
-        </p>
+        <h3>{text.title}</h3>
+        <p>{text.text}</p>
         <a className="btn white" href={DISCORD_URL} target="_blank" rel="noopener noreferrer">
           <Ico name="chat" />
-          Join the Discord
+          {text.button}
         </a>
       </div>
       <ul className="r">
-        {points.map((point) => (
+        {text.points.map((point) => (
           <li key={point}>
             <Ico name="check" />
             {point}

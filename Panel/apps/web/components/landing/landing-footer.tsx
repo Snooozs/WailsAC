@@ -3,15 +3,18 @@ import Link from "next/link";
 
 import { DISCORD_URL, TIKTOK_URL } from "@/lib/site-links";
 
+import { HOME, type Lang, LANDING_COPY } from "./copy";
+
 import "./landing.css";
 
-export function LandingFooter({ accessHref = "/#access" }: { accessHref?: string }) {
+export function LandingFooter({ accessHref, lang = "en" }: { accessHref?: string; lang?: Lang }) {
+  const text = LANDING_COPY[lang].footer;
   const links = [
-    { href: "/docs", label: "Docs" },
-    { href: accessHref, label: "Get access" },
-    { href: "/transparency", label: "Transparency" },
-    { href: "/tos", label: "Terms" },
-    { href: "/privacy", label: "Privacy" },
+    { href: "/docs", label: text.docs },
+    { href: accessHref ?? `${HOME[lang]}#access`, label: text.access },
+    { href: "/transparency", label: text.transparency },
+    { href: "/tos", label: text.terms },
+    { href: "/privacy", label: text.privacy },
   ];
 
   return (
@@ -33,6 +36,9 @@ export function LandingFooter({ accessHref = "/#access" }: { accessHref?: string
           <a href={TIKTOK_URL} target="_blank" rel="noopener noreferrer">
             TikTok
           </a>
+          <Link href={text.other.href} hrefLang={text.other.href === "/" ? "en" : "de"}>
+            {text.other.label}
+          </Link>
         </nav>
       </div>
     </footer>

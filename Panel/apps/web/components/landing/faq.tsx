@@ -2,15 +2,11 @@
 
 import { useRef, useState } from "react";
 
+import { type FaqEntry, type Lang, LANDING_COPY, SERVER_CFG } from "./copy";
 import { Ico } from "./icons";
 
-const SERVER_CFG = `add_ace resource.Wails command allow
-add_unsafe_child_process_permission "Wails"
-add_unsafe_worker_permission "Wails"
-
-ensure Wails`;
-
-function CopyBlock({ label, code }: { label: string; code: string }) {
+function CopyBlock({ label, code, lang }: { label: string; code: string; lang: Lang }) {
+  const text = LANDING_COPY[lang].copy;
   const [state, setState] = useState<"idle" | "copied" | "failed">("idle");
 
   async function copy() {
@@ -28,7 +24,7 @@ function CopyBlock({ label, code }: { label: string; code: string }) {
       <div className="ch">
         <span>{label}</span>
         <button className="copy" type="button" onClick={copy}>
-          {state === "copied" ? "Copied" : state === "failed" ? "Select it" : "Copy"}
+          {state === "copied" ? text.copied : state === "failed" ? text.failed : text.idle}
         </button>
       </div>
       <pre>{code}</pre>
@@ -91,59 +87,37 @@ function FaqItem({ question, defaultOpen, children }: { question: string; defaul
   );
 }
 
-export function Faq() {
+/** Inline code between backticks, the only markup the FAQ text uses. */
+function withCode(text: string) {
+  return text.split("`").map((part, index) => (index % 2 === 1 ? <code key={index}>{part}</code> : part));
+}
+
+function FaqAnswer({ entry, lang }: { entry: FaqEntry; lang: Lang }) {
+  return (
+    <>
+      {entry.paragraphs.map((paragraph) => (
+        <p key={paragraph}>{withCode(paragraph)}</p>
+      ))}
+      {entry.steps && (
+        <ol>
+          {entry.steps.map((step) => (
+            <li key={step}>{withCode(step)}</li>
+          ))}
+        </ol>
+      )}
+      {entry.serverCfg && <CopyBlock label="server.cfg" code={SERVER_CFG} lang={lang} />}
+    </>
+  );
+}
+
+export function Faq({ lang = "en" }: { lang?: Lang }) {
   return (
     <div className="faq">
-      <FaqItem question="How does installation work?" defaultOpen>
-        <p>Four steps, no framework edits.</p>
-        <ol>
-          <li>Redeem your license in the panel and add your server IP.</li>
-          <li>
-            Unzip the resource as <code>resources/Wails</code>.
-          </li>
-          <li>
-            Paste three lines into your <code>server.cfg</code>.
-          </li>
-          <li>Start the server. Wails connects and updates itself.</li>
-        </ol>
-        <CopyBlock label="server.cfg" code={SERVER_CFG} />
-      </FaqItem>
-      <FaqItem question="Does it work with ESX / QBCore?">
-        <p>Yep. Wails is standalone and runs next to ESX, QBCore or whatever you&apos;re using. No framework edits needed.</p>
-      </FaqItem>
-      <FaqItem question="Will it lag my server?">
-        <p>No. It&apos;s built to run next to your framework with minimal overhead.</p>
-      </FaqItem>
-      <FaqItem question="What kinds of cheats does it catch?">
-        <p>
-          Flying around, god mode, aim assist, spawning stuff, cheat menus and executors, server exploits and sketchy joins
-          like VPNs or fresh accounts. You choose what&apos;s on, per server. Every detection is included, no premium tier.
-        </p>
-      </FaqItem>
-      <FaqItem question="What if it bans the wrong guy?">
-        <p>
-          Every automated ban comes with a clip and a screenshot, so you can check it yourself. If it was wrong, unban in one
-          click. Put staff and testers in a bypass group so they never get hit.
-        </p>
-      </FaqItem>
-      <FaqItem question="Does it catch [insert menu name]?">
-        <p>
-          We don&apos;t name menus, cheaters read websites too. No anticheat catches literally everything. We just make
-          cheating on your server a really bad idea.
-        </p>
-      </FaqItem>
-      <FaqItem question="Does it update itself?">
-        <p>
-          Yes. Wails connects to the license server on every start and updates itself, so there is nothing to download by
-          hand.
-        </p>
-      </FaqItem>
-      <FaqItem question="I run more than one server.">
-        <p>One license per server, because it&apos;s tied to your server IP. All your servers show up in the same panel.</p>
-      </FaqItem>
-      <FaqItem question="How do I get a license?">
-        <p>Licenses can&apos;t be bought right now. Join our Discord and open a ticket, we&apos;ll sort you out there.</p>
-      </FaqItem>
+      {LANDING_COPY[lang].faq.map((entry) => (
+        <FaqItem key={entry.question} question={entry.question} defaultOpen={entry.open}>
+          <FaqAnswer entry={entry} lang={lang} />
+        </FaqItem>
+      ))}
     </div>
   );
 }

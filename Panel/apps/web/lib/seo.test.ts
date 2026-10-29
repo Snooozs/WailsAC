@@ -4,7 +4,17 @@ import { describe, expect, it } from "vitest";
 
 import robots from "@/app/robots";
 import sitemap from "@/app/sitemap";
-import { INDEXABLE_PATHS, jsonLdText, organizationJsonLd, pageMetadata, SITE_URL, softwareJsonLd } from "@/lib/seo";
+import { faqPlainText, LANDING_COPY } from "@/components/landing/copy";
+import {
+  faqJsonLd,
+  INDEXABLE_PATHS,
+  jsonLdText,
+  LANGUAGE_VERSIONS,
+  organizationJsonLd,
+  pageMetadata,
+  SITE_URL,
+  softwareJsonLd,
+} from "@/lib/seo";
 
 const appDir = path.join(__dirname, "..", "app");
 const read = (file: string) => readFileSync(path.join(appDir, file), "utf8");
@@ -38,6 +48,7 @@ describe("pageMetadata", () => {
   it("is used by every page the sitemap lists", () => {
     const sources: Record<string, string> = {
       "/": read("page.tsx"),
+      "/de": read("de/page.tsx"),
       "/docs": read("docs/layout.tsx"),
       "/transparency": read("transparency/page.tsx"),
       "/privacy": read("privacy/page.tsx"),
@@ -55,7 +66,48 @@ describe("pageMetadata", () => {
   });
 });
 
+describe("language versions", () => {
+  it("names every version of a page on every version, in the metadata and the sitemap", () => {
+    for (const [path, versions] of Object.entries(LANGUAGE_VERSIONS)) {
+      expect(Object.values(versions), path).toContain(path);
+      expect(LANGUAGE_VERSIONS[versions.en!], path).toEqual(versions);
+      const entry = sitemap().find((item) => item.url === (path === "/" ? SITE_URL : `${SITE_URL}${path}`));
+      expect(entry?.alternates?.languages, path).toEqual({ en: SITE_URL, de: `${SITE_URL}/de` });
+    }
+    const meta = pageMetadata({ title: "T", description: "D", path: "/de", languages: LANGUAGE_VERSIONS["/de"] });
+    expect(meta.alternates?.canonical).toBe("/de");
+    expect(meta.alternates?.languages).toEqual({ en: "/", de: "/de", "x-default": "/" });
+  });
+
+  it("serves both home pages through the same component", () => {
+    expect(read("page.tsx")).toContain('<LandingPage lang="en" />');
+    expect(read("de/page.tsx")).toContain('<LandingPage lang="de" />');
+  });
+
+  it("asks the same questions in both languages", () => {
+    const en = LANDING_COPY.en.faq;
+    const de = LANDING_COPY.de.faq;
+    expect(de).toHaveLength(en.length);
+    de.forEach((entry, index) => {
+      expect(entry.steps?.length ?? 0).toBe(en[index]!.steps?.length ?? 0);
+      expect(Boolean(entry.serverCfg)).toBe(Boolean(en[index]!.serverCfg));
+    });
+  });
+});
+
 describe("structured data", () => {
+  it("lists every FAQ answer as plain text", () => {
+    for (const lang of ["en", "de"] as const) {
+      const data = faqJsonLd(LANDING_COPY[lang].faq, lang);
+      expect(data.mainEntity).toHaveLength(LANDING_COPY[lang].faq.length);
+      for (const question of data.mainEntity) {
+        expect(question.acceptedAnswer.text).not.toContain("`");
+        expect(question.acceptedAnswer.text.length).toBeGreaterThan(10);
+      }
+    }
+    expect(faqPlainText({ question: "Q", paragraphs: ["Run `a`."], steps: ["One", "Two"] })).toBe("Run a. 1. One 2. Two");
+  });
+
   it("describes the organisation and the software with absolute addresses", () => {
     expect(organizationJsonLd()).toMatchObject({ "@type": "Organization", url: SITE_URL });
     expect(organizationJsonLd().logo.startsWith(SITE_URL)).toBe(true);

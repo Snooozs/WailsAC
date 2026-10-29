@@ -6,16 +6,19 @@ import { useEffect, useState } from "react";
 
 import { useSession } from "@/lib/auth-client";
 
+import { HOME, type Lang, LANDING_COPY } from "./copy";
 import { Ico } from "./icons";
 
 import "./landing.css";
 
-export function LandingNav({ accessHref = "/#access" }: { accessHref?: string }) {
+export function LandingNav({ accessHref, lang = "en" }: { accessHref?: string; lang?: Lang }) {
+  const text = LANDING_COPY[lang].nav;
+  const home = HOME[lang];
   const links = [
-    { href: "/#clips", label: "Clips" },
-    { href: "/#faq", label: "FAQ" },
-    { href: accessHref, label: "Get access" },
-    { href: "/docs", label: "Docs" },
+    { href: `${home}#clips`, label: text.clips },
+    { href: `${home}#faq`, label: text.faq },
+    { href: accessHref ?? `${home}#access`, label: text.access },
+    { href: "/docs", label: text.docs },
   ];
 
   const { data: session, isPending } = useSession();
@@ -31,7 +34,7 @@ export function LandingNav({ accessHref = "/#access" }: { accessHref?: string })
   return (
     <header>
       <nav className={scrolled ? "nav scrolled" : "nav"} aria-label="Main">
-        <Link className="brand" href="/">
+        <Link className="brand" href={HOME[lang]}>
           <Image src="/brand/wails-logo-mark.png" alt="" width={26} height={21} priority />
           Wails
         </Link>
@@ -48,15 +51,15 @@ export function LandingNav({ accessHref = "/#access" }: { accessHref?: string })
           ) : session ? (
             <Link className="btn sm" href="/dashboard">
               <Ico name="panel" />
-              Dashboard
+              {text.dashboard}
             </Link>
           ) : (
             <>
               <Link className="btn sm login" href="/login">
-                Log in
+                {text.login}
               </Link>
               <Link className="btn sm" href="/register">
-                Register
+                {text.register}
               </Link>
             </>
           )}

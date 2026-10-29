@@ -32,10 +32,12 @@ export default async function RootLayout({
 }>) {
   // Reading the nonce makes every page render per request. Next applies the proxy's CSP nonce only to
   // dynamic pages, so a statically prerendered page would ship inline scripts the policy blocks.
-  const nonce = (await headers()).get("x-nonce") ?? undefined;
+  const requestHeaders = await headers();
+  const nonce = requestHeaders.get("x-nonce") ?? undefined;
+  const lang = requestHeaders.get("x-lang") === "de" ? "de" : "en";
   return (
     <html
-      lang="en"
+      lang={lang}
       className={`${geist.variable} ${geistMono.variable} dark`}
       suppressHydrationWarning
     >

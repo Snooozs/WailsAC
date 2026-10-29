@@ -799,6 +799,14 @@ Panel/
   geklärt, und ob die UDP-Relay-Ports 49160-49359 aus dem Netz eines Spielers erreichbar sind, ist ungeprüft; TCP
   trägt nur die Steuerverbindung zum Relay, die Medien laufen über dessen UDP-Port.
 
+**Öffentliche Startseite auf Englisch und Deutsch (2026-10-29, von Claude; Owner-Auftrag für SEO; nicht deployt).** `/` und
+`/de` rendern dieselbe Komponente `components/landing/landing-page.tsx`; alle Texte beider Sprachen (Hero, FAQ, Zugang,
+Nav, Footer) stehen nur in `components/landing/copy.ts`. Wer einen englischen Text ändert, zieht den deutschen mit
+(`lib/seo.test.ts` prüft gleiche FAQ-Struktur). `proxy.ts` setzt `x-lang`, das Root-Layout liest es für `<html lang>`.
+`LANGUAGE_VERSIONS` in `lib/seo.ts` liefert hreflang für Metadaten und Sitemap, beide Startseiten tragen FAQPage-Daten.
+Für kundensichtbare Texte gilt dieselbe Grenze wie überall: nie erklären, wie erkannt wird. Search Console für die Domain
+`wailsac.eu` läuft im Google-Konto des Owners, die Sitemap ist dort seit 2026-10-29 eingereicht.
+
 **Payments (Heleket, nicht Stripe):** Shop (`/dashboard/shop`) und API-Key-Upgrades laufen über
 Heleket, einen Krypto-only-Payment-Gateway – bewusste Entscheidung gegen Stripe/generische
 Anbieter (alte Vorgabe des Nutzers). `apps/server/src/lib/heleket.ts` übernimmt Signing
