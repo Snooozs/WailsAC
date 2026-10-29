@@ -4,6 +4,7 @@ import Link from "next/link";
 import { JsonLd } from "@/components/json-ld";
 import { faqJsonLd, organizationJsonLd, softwareJsonLd } from "@/lib/seo";
 import { DISCORD_URL, tiktokVideoUrl } from "@/lib/site-links";
+import { trialActive } from "@/lib/trial";
 import clip7690454272542068000 from "@/public/showcase/tiktok/7690454272542068000.jpg";
 import clip7690584015383907617 from "@/public/showcase/tiktok/7690584015383907617.jpg";
 import clip7690910206967958816 from "@/public/showcase/tiktok/7690910206967958816.jpg";
@@ -15,12 +16,12 @@ import clip7691669664291687712 from "@/public/showcase/tiktok/769166966429168771
 import clip7691787502323076385 from "@/public/showcase/tiktok/7691787502323076385.jpg";
 import clip7691992188430912801 from "@/public/showcase/tiktok/7691992188430912801.jpg";
 
-import { HOME, type Lang, LANDING_COPY } from "./copy";
+import { HOME, type Lang, LANDING_COPY, landingFaq } from "./copy";
 import { Faq } from "./faq";
 import { Ico } from "./icons";
 import { LandingFooter } from "./landing-footer";
 import { LandingNav } from "./landing-nav";
-import { AccessCard } from "./page-kit";
+import { AccessCard, Pricing } from "./page-kit";
 import { PanelDemo } from "./panel-demo";
 import { ParticleField } from "./particle-field";
 
@@ -92,9 +93,11 @@ function ClipTrack({ clips, reverse }: { clips: typeof CLIPS; reverse?: boolean 
 export function LandingPage({ lang }: { lang: Lang }) {
   const text = LANDING_COPY[lang];
   const home = HOME[lang];
+  const trial = trialActive();
+  const faq = landingFaq(lang, trial);
   return (
     <div className="lp">
-      <JsonLd data={[organizationJsonLd(), softwareJsonLd(), faqJsonLd(text.faq, lang)]} />
+      <JsonLd data={[organizationJsonLd(), softwareJsonLd(), faqJsonLd(faq, lang)]} />
       <ParticleField />
       <LandingNav lang={lang} />
 
@@ -102,6 +105,12 @@ export function LandingPage({ lang }: { lang: Lang }) {
         <section className="hero">
           <div className="in">
             <div>
+              {trial && (
+                <Link className="beta-pill" href={`${home}#access`}>
+                  <b>{text.trial.badge}</b>
+                  {text.trial.pill}
+                </Link>
+              )}
               <h1>Wails Anticheat</h1>
               <p>
                 {text.hero.before}
@@ -111,7 +120,7 @@ export function LandingPage({ lang }: { lang: Lang }) {
               <div className="cta">
                 <Link className="btn white" href={`${home}#access`}>
                   <Ico name="spark" />
-                  {text.hero.access}
+                  {trial ? text.trial.heroCta : text.hero.access}
                 </Link>
                 <Link className="btn tint" href={`${home}#clips`}>
                   <Ico name="video" />
@@ -152,14 +161,15 @@ export function LandingPage({ lang }: { lang: Lang }) {
         <section className="faq-sec" id="faq">
           <div className="in">
             <h2>{text.faqTitle}</h2>
-            <Faq lang={lang} />
+            <Faq entries={faq} lang={lang} />
           </div>
         </section>
 
         <section className="access-sec" id="access">
           <div className="in">
             <h2>{text.accessTitle}</h2>
-            <AccessCard lang={lang} />
+            <AccessCard lang={lang} trial={trial} />
+            {trial && <Pricing lang={lang} />}
           </div>
         </section>
 

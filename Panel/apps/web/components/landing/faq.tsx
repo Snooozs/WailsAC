@@ -110,10 +110,10 @@ function FaqAnswer({ entry, lang }: { entry: FaqEntry; lang: Lang }) {
   );
 }
 
-export function Faq({ lang = "en" }: { lang?: Lang }) {
+export function Faq({ entries, lang = "en" }: { entries: FaqEntry[]; lang?: Lang }) {
   return (
     <div className="faq">
-      {LANDING_COPY[lang].faq.map((entry) => (
+      {entries.map((entry) => (
         <FaqItem key={entry.question} question={entry.question} defaultOpen={entry.open}>
           <FaqAnswer entry={entry} lang={lang} />
         </FaqItem>

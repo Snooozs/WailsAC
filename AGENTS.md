@@ -4704,6 +4704,13 @@ wird und nie die aufrufende Resource.
   Discord-Ticketweg als Kontakt. Ob das fuer Art. 13 DSGVO und § 5 DDG reicht, ist offen und nicht
   geprueft. Die Datenschutzseite stuetzt sich auf `docs/datenschutz-bestandsaufnahme.md`; Hoster und
   Cloudflare-Rolle sind dort als ungeklaert vermerkt und stehen auch auf der Seite nur allgemein.
+  **Startseite und `/shop` werben seit 2026-10-29 (Owner-Auftrag, nicht deployt) fuer die Gratis-Testphase
+  und zeigen die Beta-Preise** (15/30/80 € aus `plans.ts`, `lib/trial.test.ts` vergleicht) neben den
+  erwarteten Preisen nach der Beta (15–20/40/120 €, als „nicht final“ markiert, Owner: „oder zumindest
+  irgendwie so“). Texte nur in `components/landing/copy.ts` (`trial`, `pricing`, `trialParagraphs` an der
+  Lizenz-FAQ), gerendert werden sie nur bis `TRIAL_ENDS_AT` (`lib/trial.ts`): danach zeigen Startseite,
+  FAQ samt FAQPage-Daten und `/shop` von selbst wieder den „not for sale“-Stand ohne Preise. Der Shop bleibt
+  zu, kein Kaufversprechen. `/dashboard/shop` ist unveraendert.
 - **Gratis-Testphase (Stand 2026-10-03, Owner-Entscheidung).** `/trialsetup` postet einen Button;
   ein Klick holt über `POST /internal/trial-keys` (`apps/server/src/routes/trial-keys.ts`) einen
   TRIAL-Redemption-Code. Auth ist ein eigenes Shared-Secret `TRIAL_KEY_BOT_SECRET` (Panel und Bot),
@@ -4723,10 +4730,11 @@ wird und nie die aufrufende Resource.
   eingelösten Kampagnen-Lizenzen plus 67 Trial-Keys per DB von 31.10. auf 31.12. gesetzt (Backup
   `/srv/wails-panel/backups/trial-extend-20261027T152127Z.dump.gz`). **Eine Lizenz trägt ihr Ende ab
   dem Einlösen selbst**: eine Verlängerung braucht immer auch dieses DB-Update, sonst laufen die
-  bestehenden Trials zum alten Datum ab. **Das Datum steht an zwei Stellen:** `DEFAULT_CAMPAIGN_ENDS_AT`
-  in `trial-keys.ts` (in Prod gewinnt die Env) und `TRIAL_ENDS_AT`/`TRIAL_END_EN`/`TRIAL_END_DE` in
-  `discord-bot/src/support-knowledge.js`; `support-knowledge.test.js` vergleicht beide und die
-  Datumstexte. Alles, was der Bot zur Testphase sagt (Wissen, `/licensede`, `/licenseen`, Trial-Panel),
+  bestehenden Trials zum alten Datum ab. **Das Datum steht an drei Stellen:** `DEFAULT_CAMPAIGN_ENDS_AT`
+  in `trial-keys.ts` (in Prod gewinnt die Env), `TRIAL_ENDS_AT`/`TRIAL_END_EN`/`TRIAL_END_DE` in
+  `discord-bot/src/support-knowledge.js` und `TRIAL_ENDS_AT` in `Panel/apps/web/lib/trial.ts` (dazu die
+  Datumstexte in `components/landing/copy.ts`); `support-knowledge.test.js` und `lib/trial.test.ts`
+  vergleichen sie und die Datumstexte. Alles, was der Bot zur Testphase sagt (Wissen, `/licensede`, `/licenseen`, Trial-Panel),
   leitet sich daraus ab. **Das Trial-Panel im Discord pflegt sich selbst:** der Bot merkt sich jedes
   gepostete Panel in `data/trial-panels.json` (ein älteres findet er einmalig per Scan der lesbaren
   Textkanäle), bringt es beim Start und alle 10 min auf den Stand der Kampagne und schaltet den Button
@@ -4767,7 +4775,7 @@ wird und nie die aufrufende Resource.
   nennt die Preisliste aus `plans.ts` wieder (1 Monat 15, 3 Monate 30, Lifetime 80 EUR, API-Upgrades
   5/10/20 EUR), sagt aber ausdruecklich, dass der Shop geschlossen ist; keine Zahlarten, Rabatte oder
   Kaufversprechen. Aendert sich `plans.ts`, schlaegt der Bot-Test fehl, bis der Text nachgezogen ist.
-  Die Website selbst zeigt weiterhin keine Preise.
+  Die Website zeigt die Preise seit 2026-10-29 nur waehrend der Testphase (siehe „Lizenzen sind nicht kaeuflich“).
 Diese haben jeweils schon einmal echten Schaden angerichtet (False-Bans auf jedem Join, eine
 Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder auslöst). Vor jeder
 Änderung an `client.lua` gegenprüfen:

@@ -4,10 +4,11 @@ export type Lang = "en" | "de";
 export const HOME: Record<Lang, string> = { en: "/", de: "/de" };
 
 /** One FAQ answer. Text between backticks renders as inline code; `steps` is a numbered list and
- * `serverCfg` adds the copyable server.cfg block. */
+ * `serverCfg` adds the copyable server.cfg block. `trialParagraphs` replace `paragraphs` while the free trial runs. */
 export type FaqEntry = {
   question: string;
   paragraphs: string[];
+  trialParagraphs?: string[];
   steps?: string[];
   serverCfg?: boolean;
   open?: boolean;
@@ -47,6 +48,28 @@ const en = {
       "Bypass groups for staff",
       "Updates itself",
     ],
+  },
+  trial: {
+    badge: "Beta",
+    pill: "Free for every server until 31 December",
+    heroCta: "Start free trial",
+    title: "Completely free until 31 December.",
+    text: "Wails is in beta, so every server runs it for free until 31 December 2026. Every detection and the full panel, no payment and no card. Grab a trial key on our Discord and redeem it in the panel.",
+    button: "Get your free trial",
+    fine: "Needs a verified Discord account that is at least 7 days old. Up to 3 trial licenses per account.",
+  },
+  pricing: {
+    title: "Beta prices",
+    text: "When the beta ends after 31 December, prices go up.",
+    now: "Beta price",
+    later: "After the beta",
+    best: "Best value",
+    plans: [
+      { name: "1 month", now: "€15", later: "€15–20" },
+      { name: "3 months", now: "€30", later: "€40" },
+      { name: "Lifetime", now: "€80", later: "€120", best: true },
+    ],
+    note: "The shop isn't open yet, so licenses can't be bought online. Questions about a license? Open a ticket on our Discord. Prices after the beta aren't final.",
   },
   help: {
     title: "Need help?",
@@ -106,6 +129,9 @@ const en = {
     {
       question: "How do I get a license?",
       paragraphs: ["Licenses can't be bought right now. Join our Discord and open a ticket, we'll sort you out there."],
+      trialParagraphs: [
+        "Right now it's free: during the beta every server gets a free trial until 31 December 2026. Join our Discord, grab a trial key and redeem it in the panel.",
+      ],
     },
   ] satisfies FaqEntry[],
 };
@@ -138,6 +164,28 @@ const de: typeof en = {
       "Bypass-Gruppen für dein Team",
       "Aktualisiert sich selbst",
     ],
+  },
+  trial: {
+    badge: "Beta",
+    pill: "Gratis für jeden Server bis 31. Dezember",
+    heroCta: "Gratis testen",
+    title: "Komplett gratis bis 31. Dezember.",
+    text: "Wails ist in der Beta, deshalb läuft es bis zum 31. Dezember 2026 auf jedem Server gratis. Alle Detections und das ganze Panel, ohne Zahlung und ohne Karte. Hol dir auf unserem Discord einen Testschlüssel und löse ihn im Panel ein.",
+    button: "Gratis-Test holen",
+    fine: "Du brauchst einen verifizierten Discord-Account, der mindestens 7 Tage alt ist. Bis zu 3 Testlizenzen pro Account.",
+  },
+  pricing: {
+    title: "Beta-Preise",
+    text: "Wenn die Beta nach dem 31. Dezember endet, steigen die Preise.",
+    now: "Beta-Preis",
+    later: "Nach der Beta",
+    best: "Bestes Angebot",
+    plans: [
+      { name: "1 Monat", now: "15 €", later: "15–20 €" },
+      { name: "3 Monate", now: "30 €", later: "40 €" },
+      { name: "Lifetime", now: "80 €", later: "120 €", best: true },
+    ],
+    note: "Den Shop gibt es noch nicht, Lizenzen kann man nicht online kaufen. Fragen zu einer Lizenz? Öffne ein Ticket auf unserem Discord. Die Preise nach der Beta stehen noch nicht fest.",
   },
   help: {
     title: "Brauchst du Hilfe?",
@@ -197,11 +245,21 @@ const de: typeof en = {
     {
       question: "Wie bekomme ich eine Lizenz?",
       paragraphs: ["Lizenzen kann man gerade nicht kaufen. Komm auf unseren Discord und öffne ein Ticket, dort klären wir das."],
+      trialParagraphs: [
+        "Gerade ist es gratis: In der Beta bekommt jeder Server bis zum 31. Dezember 2026 eine kostenlose Testlizenz. Komm auf unseren Discord, hol dir einen Testschlüssel und löse ihn im Panel ein.",
+      ],
     },
   ],
 };
 
 export const LANDING_COPY: Record<Lang, typeof en> = { en, de };
+
+/** The FAQ as shown right now: answers switch back from their trial wording once the trial is over. */
+export function landingFaq(lang: Lang, trial: boolean): FaqEntry[] {
+  return LANDING_COPY[lang].faq.map(({ trialParagraphs, ...entry }) =>
+    trial && trialParagraphs ? { ...entry, paragraphs: trialParagraphs } : entry,
+  );
+}
 
 /** FAQ text without the inline code markers, for structured data. */
 export function faqPlainText(entry: FaqEntry): string {
