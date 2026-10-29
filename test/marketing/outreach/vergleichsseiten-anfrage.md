@@ -15,7 +15,8 @@ Antwort dieselbe Mail noch einmal von einer normalen Adresse schicken.
 |---|---|---|---|
 | 2026-10-29 | FiveMonitor, „Best FiveM anticheat in 2026: an honest comparison“ | Mail an info@asdsolutions.es über das Panel | gesendet, kein Bounce bei der Prüfung direkt danach |
 | 2026-10-29 | XGamingServer, „FiveM Anticheat Guide: Options, Setup & Layered Protection (2026)“ | Gast-Ticket auf billing.xgamingserver.com, Abteilung General Enquiries, Antwortadresse support@wailsac.eu | Ticket #926355 angelegt, Bestätigungsmail war direkt danach noch nicht im Panel |
-| 2026-10-29 | VeryCloud, „Install an anticheat on your FiveM server“ | Mail an contact@verycloud.fr (Adresse für Partner, Reseller und Presse auf verycloud.fr/en-US/contact) | **gebounct:** `550 5.7.1 … client [5.175.192.21] blocked using b.barracudacentral.org`. Nicht angekommen. Erneut senden, wenn die IP bei Barracuda ausgetragen ist, oder von einer anderen Adresse |
+| 2026-10-29 | VeryCloud, „Install an anticheat on your FiveM server“ | Mail an contact@verycloud.fr (Adresse für Partner, Reseller und Presse auf verycloud.fr/en-US/contact) | **gebounct:** `550 5.7.1 … client [5.175.192.21] blocked using b.barracudacentral.org`. Nicht angekommen |
+| 2026-10-29 | VeryCloud (zweiter Weg) | Gast-Ticket auf manager.verycloud.fr, Abteilung Service Commercial, Antwortadresse support@wailsac.eu, derselbe Text („mention this message“ statt „this mail“) | Ticket #FSC-648115 angelegt. Antworten kommen per Mail an; eine Antwort von uns per Mail scheitert an derselben Sperre, also über die Ticket-Ansicht antworten |
 | 2026-10-29 | CyberNex, „FiveM Anti-Cheat Guide - Protect Your RP Server from Cheaters“ | Mail an support@cybernex.lk (cybernex.lk/contact) | gesendet, kein Bounce bei der Prüfung direkt danach |
 
 Geprüft und verworfen (2026-10-29): der Medium-Artikel „FiveM Anticheat Comparison 2026: I Tested Every Major
@@ -96,9 +97,12 @@ snoozs, Wails Anticheat team
 
 ---
 
-## 3. VeryCloud (gesendet 2026-10-29, gebounct: Barracuda-Sperrliste)
+## 3. VeryCloud (Mail gebounct, danach als Ticket #FSC-648115 gesendet, 2026-10-29)
 
-**An:** contact@verycloud.fr
+Unsere Server-IP steht auf der Barracuda-Sperrliste. Die Austragung über barracudacentral.org/rbl/removal-request
+verlangt eine Telefonnummer und Name und E-Mail des „Barracuda Customer“, sie ist deshalb nicht gestellt.
+
+**An:** contact@verycloud.fr (Bounce), danach Ticket-Formular manager.verycloud.fr → Service Commercial
 **Betreff:** Wails Anticheat for your FiveM anticheat article
 
 ```
