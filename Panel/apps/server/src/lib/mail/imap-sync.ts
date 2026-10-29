@@ -3,7 +3,7 @@ import { simpleParser, type AddressObject, type ParsedMail } from "mailparser";
 import { db } from "@wails/database";
 import { enqueueGlobalDiscordLog } from "../discord-webhooks.js";
 import { normalizeAddress } from "./addresses.js";
-import { classifyInbound, type InboundFacts } from "./classify.js";
+import { classifyInbound, type InboundClass, type InboundFacts } from "./classify.js";
 import { mailConfig, syncedMailboxes, type MailboxConfig, type MailConfig } from "./config.js";
 import { newMailId, snippetOf } from "./queue.js";
 
@@ -83,6 +83,19 @@ function factsOf(parsed: ParsedMail, folder: string): InboundFacts {
     })),
     folder,
   };
+}
+
+export async function parseInbound(source: Buffer, folder: string): Promise<{ parsed: ParsedMail; facts: InboundFacts; classified: InboundClass }> {
+  // keepDeliveryStatus: without it mailparser folds a bounce's message/delivery-status part into
+  // the text, bounceOf() finds no recipients and no bounce ever marks its original BOUNCED.
+  const parsed = await simpleParser(source, {
+    skipTextToHtml: true,
+    skipImageLinks: true,
+    keepDeliveryStatus: true,
+    maxHtmlLengthToParse: MAX_HTML_CHARS,
+  });
+  const facts = factsOf(parsed, folder);
+  return { parsed, facts, classified: classifyInbound(facts) };
 }
 
 function inboundCard(message: { id: string; fromAddress: string; fromName: string | null; mailbox: string; subject: string; snippet: string; attachmentCount: number }, username: string | null, autoReply: boolean) {
@@ -182,9 +195,7 @@ async function storeInbound(
     return;
   }
 
-  const parsed = await simpleParser(source, { skipTextToHtml: true, skipImageLinks: true, maxHtmlLengthToParse: MAX_HTML_CHARS });
-  const facts = factsOf(parsed, folder);
-  const classified = classifyInbound(facts);
+  const { parsed, classified } = await parseInbound(source, folder);
   const messageId = angle(parsed.messageId);
 
   if (messageId) {
