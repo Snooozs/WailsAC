@@ -2126,6 +2126,10 @@ deployed/getestet.
 - `AntiVehicleModifications` ersetzt die drei alten Speed-/Handling-Schalter. Der vorhandene
   `legacyMain`-Worker prüft den vom Owner gelieferten Geschwindigkeits-/Beschleunigungsvergleich
   im 950–1050ms-Takt (seit 2026-10-22 1450–1550ms, siehe „Takt-Runde 2026-10-22“), mit dessen Rocket-Boost-, Fahrzeugtyp-, Fahrer-, Kollisions- und Pitch-Filtern.
+  **Seit 2026-11-05 (Owner-Freigabe nach Regel Nr. 2) wird die Beschleunigung (> 15 m/s²) bestätigt:** drei
+  Treffer in 9 s über `confirm` (Schlüssel `vehicle-modifier-acceleration`, ein `vehicle`-Grant setzt die
+  Serie zurück); die Top-Speed-Grenze meldet weiter beim ersten Sample. Vorher bannte ein einziges Sample
+  (Kundenserver 2026-11-05: 97,4 km/h, 17,87 m/s², normal fahrender Audi). Test: `test-server-authority.mjs`.
   Fahrzeugstatus, Bodenkontakt und Rocket-Boost akzeptieren positive Native-BOOLs auch als Zahl
   `1`; der gemeinsame `inVehicle`-Wert wird dafür in einen echten Lua-Boolean umgewandelt.
   Der Sample-Kontext bleibt privat; Ped-/Policy-Wechsel, ungültige Messungen und Workerfehler
@@ -2622,6 +2626,12 @@ deployed/getestet.
   `AntiFreeCam`; ein Character-Creator dauert Minuten, der `appearance`-Grant nur 3000 ms). Restrisiko
   bekannt und selbstbegrenzend: wer NUI-Fokus hält, kann sich nicht bewegen. Der `resetStrike` im Skip ist
   tragend: ohne ihn wird der Ban nur auf den Moment des Menü-Schließens verschoben.
+  **Seit 2026-11-05 (Owner-Freigabe nach Regel Nr. 2, nie auf einem Client gelaufen) zusätzlich übersprungen,
+  mit demselben Strike-Reset, solange ein Skript den Ped einfriert (`IsEntityPositionFrozen`) oder die
+  Kamerasteuerung nimmt (`IsPlayerCamControlDisabled`):** dieselben zwei Ausnahmen wie `AntiInvincible`, für
+  Charakter- und Spawn-Auswahl ohne NUI-Fokus (Kundenserver 2026-11-05). Restwert: ein Menü, das den Ped
+  einfriert, ist von dieser Lane ausgenommen, die NoClip-Lanes sehen die Bewegung. Test:
+  `test-invisible-scene.mjs`.
   **Das gilt nicht, wenn der Fokus die Spieleingabe durchlässt (Stand 2026-10-21, Owner-Freigabe nach
   Regel Nr. 2; ruhend, nie auf einem FXServer gelaufen).** `SetNuiFocusKeepInput(true)` lässt den Spieler
   laufen, schießen und sich umsehen; eine fremde Resource kann damit AntiFreeCam, Invisible, AntiInvincible
@@ -3849,7 +3859,11 @@ deployed/getestet.
     0,5 m/s). Grund: ein öffentliches Noclip-Menü hält das Heading zufällig 3,5–5,5° neben der Kamera und
     würfelt den Versatz alle 1–3 s neu, das schmale Band wurde damit jedes Mal zurückgesetzt. Das Speed-Gate
     ist tragend (ein gehender Spieler, der die Kamera dreht, hängt mehrere Grad hinterher) und, als Client-Read,
-    wie die übrigen Gates hookbar; die acht Grad sind geschätzt, nicht gemessen. Ein Sample, in dem sich nur
+    wie die übrigen Gates hookbar; die acht Grad sind geschätzt, nicht gemessen. **Seit 2026-11-05 ruhend
+    (`HEADING.wideBand = false`, Owner-Freigabe nach Regel Nr. 2):** auf einem Kundenserver trafen Lücken von 2,5° und
+    6,6° ehrliche Spieler (Fehlbans), die Werte stammen aus dem Log eines einzigen Menüs. Es zählt nur das
+    schmale, gemessene Band; wieder einschalten heißt die Konstante umlegen, erst mit gemessenen Daten
+    (`test-heading-ground.mjs` fährt das Band über `installWide`). Ein Sample, in dem sich nur
     eines von beiden gedreht hat, hält die Serie. Die schmale Toleranz ist
     gemessen, nicht geraten: am Noclip-Menü des Owners (100-ms-Takt) liegen Ped und Kamera in Ruhe um ein
     Float-Bit (1,5e-5°) auseinander und beim Drehen um 0,06–0,5°, weil das Heading der Kamera einen Frame
@@ -4223,19 +4237,27 @@ deployed/getestet.
   - `AntiReplicatedPlayerFlags`: `GetPlayerInvincible`, `IsPlayerUsingSuperJump`,
     Weapon/Melee-Damage-Modifier > 5,0 jeweils 5 s ununterbrochen -> Ban. 30 s Admission-Grace,
     tote Spieler nie.
-    **Login-Bühne (2026-10-07, Owner-Freigabe nach Regel Nr. 2, nie auf einem FXServer gelaufen):** ein
-    Ped, den der Server als eingefroren **und** unsichtbar liest (`IsEntityPositionFrozen` +
-    `IsEntityVisible`), wird für `replicated-invincible` nicht beurteilt (Livefehlban: Gangwar-Login hält
-    `SetEntityInvincible` clientseitig bis zum Spawn). Nur die Unverwundbarkeit, keine Client-Claims; jede
-    Hälfte allein entschuldigt nichts, ein unlesbarer Read ebenso wenig, und beim Verlassen der Bühne startet
-    die Spanne neu. **Seit 2026-10-08 nur ohne Waffe in der Hand** (Owner-Freigabe nach Regel Nr. 2, nie live
+    **Login-Bühne (2026-10-07, Owner-Freigabe nach Regel Nr. 2, nie auf einem FXServer gelaufen; seit
+    2026-11-05 ohne Sichtbarkeitsbedingung, Owner-Freigabe nach Regel Nr. 2):** ein Ped, den der Server als
+    eingefroren liest (`IsEntityPositionFrozen`) und der keine Waffe hält, wird für `replicated-invincible`
+    nicht beurteilt (Livefehlban: Gangwar-Login hält `SetEntityInvincible` clientseitig bis zum Spawn; am
+    2026-11-05 trafen Fehlbans auf einem Kundenserver Spieler in der Charakterauswahl, die sichtbar bleiben). Nur die
+    Unverwundbarkeit, keine Client-Claims; ein unlesbarer Read entschuldigt nichts, und beim Verlassen der
+    Bühne startet die Spanne neu. Der Helfer ist `serverLaneState.sceneHeld(ped, needHidden)`. **Seit 2026-10-08 nur ohne Waffe in der Hand** (Owner-Freigabe nach Regel Nr. 2, nie live
     gelaufen): ein Menü erzeugt denselben Zustand mit NoClip + Invisible + Godmode, und ein Ped in diesem
     Zustand mit gehaltener Waffe (`GetSelectedPedWeapon` weder 0 noch `WEAPON_UNARMED`) ist ein Schütze, keine
     Bühne. Ein unlesbarer Waffen-Read behält die Ausnahme, die Änderung kann also nur Urteile über eine
-    Waffe hinzufügen, die der Server wirklich gesehen hat. Restwert: wer sich einfriert und versteckt, darf
-    dabei ohne Waffe unverwundbar sein.
+    Waffe hinzufügen, die der Server wirklich gesehen hat. Restwert: wer sich einfriert, darf dabei ohne
+    Waffe unverwundbar sein. Der Damage-Modifier-Zweig hat keine Bühnen-Ausnahme (Kundenserver 2026-11-05: 50,04, Setzer
+    ungeklärt).
   - `AntiReplicatedFreeCam`: `IsPlayerInFreeCamMode` + `GetPlayerFocusPos` > 150 m vom Ped fuer 5 s.
-    Admin-Spectate (auch txAdmin) sieht identisch aus -> Staff in eine Bypass-Gruppe.
+    Admin-Spectate (auch txAdmin) sieht identisch aus -> Staff in eine Bypass-Gruppe. **Seit 2026-11-05
+    (Owner-Freigabe nach Regel Nr. 2, nie auf einem FXServer gelaufen) nicht beurteilt, solange der Ped
+    eingefroren, unsichtbar und ohne Waffe ist** (`sceneHeld(ped, true)`): die Spawn-Auswahl hält eine feste
+    Skript-Kamera weit vom Ped, auf einem Kundenserver viermal exakt 1316 m (Fehlbans). Jede Hälfte allein
+    entschuldigt nichts, eine gehaltene Waffe macht es zum Schützen. Restwert: wer sich einfriert, versteckt
+    und entwaffnet, darf eine ferne Freecam halten. Lässt eine Auswahl den Ped sichtbar, greift die Ausnahme
+    dort nicht (dann wäre „eingefroren“ allein der nächste Schritt, eine eigene Entscheidung).
   - `AntiLongRangeHits` (`weaponDamageEvent`): Treffer auf einen Spieler jenseits
     `WeaponRange * 1,25 (max. Komponenten-RangeModifier) * 2 + 30 m` -> Cancel, 3 in 15 s -> Ban.
     Reichweiten aus vanilla `weapons.meta` (Pistolen/SMGs/Gewehre/MGs 120 m, Schrotflinten 30-50 m),

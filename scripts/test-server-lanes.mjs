@@ -540,11 +540,17 @@ GetSelectedPedWeapon = function() error('no weapon read') end
 tickFor(30000)
 GetSelectedPedWeapon = realGetSelectedPedWeapon
 check('an unreadable weapon keeps the stage exemption', #bans, 0)
--- ... but either half alone is not an excuse.
+-- Character select keeps the ped in view: frozen and empty-handed is enough for the invincible check.
 stateWorld({ invincible = true, frozen = true })
 enabledSet.AntiReplicatedPlayerFlags = true
-tickFor(serverLaneState.flagSpanMs + 2000)
-check('frozen but visible invincible ped still bans', #bans, 1)
+tickFor(30000)
+check('frozen but visible empty-handed invincible ped (character select) is not judged', #bans, 0)
+for _, held in ipairs({ GetHashKey('WEAPON_PISTOL'), GetHashKey('WEAPON_HEAVYSNIPER') | 0x80000000 }) do
+    stateWorld({ invincible = true, frozen = true, weapon = held })
+    enabledSet.AntiReplicatedPlayerFlags = true
+    tickFor(serverLaneState.flagSpanMs + 2000)
+    check('frozen visible invincible ped holding a weapon bans (' .. tostring(held) .. ')', #bans, 1)
+end
 stateWorld({ invincible = true, visible = false })
 enabledSet.AntiReplicatedPlayerFlags = true
 tickFor(serverLaneState.flagSpanMs + 2000)
@@ -588,6 +594,34 @@ enabledSet.AntiReplicatedFreeCam = true
 bypass.AntiSpectate = true
 tickFor(25000)
 check('AntiSpectate bypass exempts free cam', #bans, 0)
+-- Spawn selector: the ped is frozen, hidden and empty-handed while a scripted camera sits far away.
+stateWorld({ freeCam = true, focus = vec(1316, 0, 0), frozen = true, visible = false })
+enabledSet.AntiReplicatedFreeCam = true
+tickFor(30000)
+check('free cam of a frozen, hidden, empty-handed ped (spawn selector) is not judged', #bans, 0)
+for _, held in ipairs({ GetHashKey('WEAPON_PISTOL'), GetHashKey('WEAPON_HEAVYSNIPER') | 0x80000000 }) do
+    stateWorld({ freeCam = true, focus = vec(1316, 0, 0), frozen = true, visible = false, weapon = held })
+    enabledSet.AntiReplicatedFreeCam = true
+    tickFor(serverLaneState.freeCamSpanMs + 2000)
+    check('free cam of a frozen, hidden ped holding a weapon bans (' .. tostring(held) .. ')', #bans, 1)
+end
+-- Either half alone is not an excuse for a far camera.
+stateWorld({ freeCam = true, focus = vec(1316, 0, 0), frozen = true })
+enabledSet.AntiReplicatedFreeCam = true
+tickFor(serverLaneState.freeCamSpanMs + 2000)
+check('free cam of a frozen but visible ped still bans', #bans, 1)
+stateWorld({ freeCam = true, focus = vec(1316, 0, 0), visible = false })
+enabledSet.AntiReplicatedFreeCam = true
+tickFor(serverLaneState.freeCamSpanMs + 2000)
+check('free cam of a hidden but unfrozen ped still bans', #bans, 1)
+stateWorld({ freeCam = true, focus = vec(1316, 0, 0), frozen = true, visible = false })
+enabledSet.AntiReplicatedFreeCam = true
+tickFor(30000)
+entities[101].frozen = false
+tickFor(serverLaneState.freeCamSpanMs - 1000)
+check('leaving the scene starts a fresh free cam span', #bans, 0)
+tickFor(3000)
+check('and bans once the far camera holds for the span', #bans, 1)
 
 -- Camera anti-spoof: the client claims degrees, the server replicates radians, and the server's
 -- pitch sits 90 degrees above the client's (measured live: client -13.6 = server 76.0).

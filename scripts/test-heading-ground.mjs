@@ -55,6 +55,9 @@ assert.ok(confirm >= 2, "one sample must never ban");
 assert.ok(wideToleranceDeg > 5.5 && wideToleranceDeg <= 12, "the wide band covers the measured menu offset and no more");
 assert.ok(wideToleranceDeg > toleranceDeg, "the wide band is wider than the narrow one");
 assert.ok(wideMaxSpeed > 0 && wideMaxSpeed <= 1.0, "the speed gate sits below a walk");
+// Dormant since 2026-11-05: honest players on a live server hit it (gaps of 2.5 and 6.6 degrees on a
+// standing ped); it came from one menu's log and was never measured on a fleet. Re-enable only with data.
+assert.match(headingBlock, /wideBand = false/, "the wide band ships dormant");
 assert.ok(num(extract(worker, "    local GROUND = {", "        ped = 0, hits = 0,", "ground block"), "confirm") >= 2, "one sample must never ban");
 
 // Owner decision (2026-10-07): no falling/ragdoll/climbing skip in the heading check, because a noclip
@@ -103,6 +106,19 @@ assert.match(server, /NoClip = \{ movement = true \}/, "a server movement grant 
 
 // ---- Behaviour (real Lua VM) -------------------------------------------------------------------------
 function program(workerSource) {
+  // The wide band ships dormant; installWide() runs the same worker with it switched on, so the dormant
+  // logic stays tested for the day measured data justifies turning it back on.
+  const wideSource = workerSource.replace("wideBand = false", "wideBand = true");
+  const stepper = `local co = coroutine.create(workerFn)
+    assert(coroutine.resume(co))
+    return function(times)
+        for _ = 1, times or 1 do
+            clock = clock + 1000
+            rayBase = #rays
+            local ok, err = coroutine.resume(co)
+            if not ok then error(err, 0) end
+        end
+    end`;
   return `
 local cases = 0
 local function check(label, actual, expected)
@@ -187,16 +203,11 @@ local workerFn
 threadRuntime = { create = function(fn) workerFn = fn end }
 local function install()
 ${workerSource}
-    local co = coroutine.create(workerFn)
-    assert(coroutine.resume(co))
-    return function(times)
-        for _ = 1, times or 1 do
-            clock = clock + 1000
-            rayBase = #rays
-            local ok, err = coroutine.resume(co)
-            if not ok then error(err, 0) end
-        end
-    end
+    ${stepper}
+end
+local function installWide()
+${wideSource}
+    ${stepper}
 end
 
 -- both ped and camera turn by delta; the camera leads the heading by gap degrees
@@ -253,39 +264,54 @@ sample(1)
 for _ = 1, 12 do turn(8.0, 1.0) sample(1) end
 check('a 1 degree gap on a moving ped never bans', mine(), 0)
 
--- Wide band: a menu that keeps the heading a few degrees off the camera, re-rolled every second or so.
+-- Shipped default: the wide band is dormant. A standing ped within a few degrees of the camera is what
+-- honest players produced live (gaps of 2.5 and 6.6 degrees on a standing ped), so it never bans.
+for _, gap in ipairs({ 2.487, 3.7, 5.2, 6.613, 7.9 }) do
+    reset()
+    sample = install()
+    sample(1)
+    for _ = 1, 12 do turn(8.0, gap) sample(1) end
+    check('shipped: a ' .. gap .. ' degree offset on a standing ped never bans', mine(), 0)
+end
 reset()
 sample = install()
+sample(1)
+for _, gap in ipairs({ 3.7, 5.2, 4.1, 5.4 }) do turn(8.0, gap) sample(1) end
+check('shipped: the menu offset series from the wide band never bans', mine(), 0)
+
+-- Wide band switched on: a menu that keeps the heading a few degrees off the camera, re-rolled every second or so.
+reset()
+sample = installWide()
 sample(1)
 for _, gap in ipairs({ 3.7, 5.2, 4.1, 5.4 }) do turn(8.0, gap) sample(1) end
 check('a 3.5-5.5 degree offset on a standing ped bans', count(H) >= 1, true)
 check('the wide band reports as NoClip', bans[1].kind, 'NoClip')
 reset()
-sample = install()
+sample = installWide()
 sample(1)
 for _ = 1, 3 do turn(8.0, ${wideToleranceDeg} - 0.1) sample(1) end
 check('just inside the wide band bans', count(H), 1)
 reset()
-sample = install()
+sample = installWide()
 sample(1)
 for _ = 1, 12 do turn(8.0, ${wideToleranceDeg} + 0.1) sample(1) end
 check('just outside the wide band never bans', mine(), 0)
 -- The speed gate: a ped that moves is not judged in the wide band, a ped just under the gate is.
 reset()
-sample = install()
+sample = installWide()
 world.speed = ${wideMaxSpeed}
 sample(1)
 for _ = 1, 12 do turn(8.0, 4.5) sample(1) end
 check('a ped at the speed gate is not judged in the wide band', mine(), 0)
 reset()
-sample = install()
+sample = installWide()
 world.speed = ${wideMaxSpeed} - 0.01
 sample(1)
 for _ = 1, 3 do turn(8.0, 4.5) sample(1) end
 check('a ped just under the speed gate is', count(H), 1)
 -- A walking player turning the camera trails it by several degrees: the walking gate still comes first.
 reset()
-sample = install()
+sample = installWide()
 world.walking, world.speed = true, 0.0
 sample(1)
 for _ = 1, 12 do turn(8.0, 4.5) sample(1) end
@@ -534,7 +560,9 @@ mutate("the series never expires", "(now - HEADING.lastHitAt) % 4294967296 > HEA
 mutate("a failing native is a worker fault", "local extrasOk = Trusted.pcall(sampleNoClipExtras)", "sampleNoClipExtras() local extrasOk = true");
 mutate("the wide band ignores the speed gate", "or PN.GetEntitySpeed(ped) >= HEADING.wideMaxSpeed", "or false");
 mutate("the wide band collapses to the narrow one", `wideToleranceDeg = ${wideToleranceDeg}`, `wideToleranceDeg = ${toleranceDeg}`);
-mutate("the wide band has no upper edge", "(gap >= HEADING.wideToleranceDeg\n                or ", "(false\n                or ");
+mutate("the wide band has no upper edge", "or gap >= HEADING.wideToleranceDeg\n                or ", "or false\n                or ");
+mutate("the wide band ships on", "wideBand = false", "wideBand = true");
+mutate("the dormant switch is ignored", "(not HEADING.wideBand\n                or ", "(false\n                or ");
 mutate("the checks run without the NoClip switch", "            resetNoClipExtras()\n        else", "            resetNoClipExtras()\n            Trusted.pcall(sampleNoClipExtras)\n        else");
 
-console.log(`Heading / no-ground NoClip checks (real Lua VM): PASS (${baseline.cases} cases, 15 rejected mutations)`);
+console.log(`Heading / no-ground NoClip checks (real Lua VM): PASS (${baseline.cases} cases, 17 rejected mutations)`);

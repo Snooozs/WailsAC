@@ -1236,9 +1236,14 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
     'the skip must clear the strike series, not merely skip the sample',
   );
   assert.ok(
-    lane.includes("if menuFocused or transitionSettling then"),
+    lane.includes("if menuFocused or transitionSettling or sceneHeld then"),
     'the skip has to gate the evaluation itself, not sit beside it',
   );
+  // A scene that freezes the ped or takes the camera away holds a hidden ped too (character select and
+  // spawn selector, which the NUI-focus skip does not reach). The AntiInvincible lane below keeps the same
+  // two natives; behaviour is pinned in test-invisible-scene.mjs.
+  assert.match(lane, /native\('IsEntityPositionFrozen', false, ped\)/);
+  assert.match(lane, /native\('IsPlayerCamControlDisabled', false, playerId\)/);
 }
 
 // AntiInvincible banned players in a character creator (live report 2026-10-03: "Player invincibility

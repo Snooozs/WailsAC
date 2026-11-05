@@ -19001,19 +19001,7 @@ end)()
         end
 
         if activeFor(src, 'AntiReplicatedPlayerFlags', now) then
-            local parked = false
-            if truthy(pcall(IsEntityPositionFrozen, ped)) then
-                local visibleOk, visible = pcall(IsEntityVisible, ped)
-                parked = visibleOk and (visible == false or visible == 0)
-                if parked then
-                    local weaponOk, weapon = pcall(GetSelectedPedWeapon, ped)
-                    if weaponOk and type(weapon) == 'number' and weapon % 4294967296 ~= 0
-                        and weapon % 4294967296 ~= P.unarmedWeaponHash
-                    then
-                        parked = false
-                    end
-                end
-            end
+            local parked = serverLaneState.sceneHeld(ped, false)
             local invincible = alive and not parked and truthy(pcall(GetPlayerInvincible, src))
                 and not exempt('AntiInvincible')
             if P.observeTelemetryDivergence(src, 'replicated-invincible', invincible, now, lane.flagSpanMs) then
@@ -19045,6 +19033,7 @@ end)()
             end
             local away = alive and distance > lane.freeCamDistance
                 and not exempt('AntiFreeCam') and not exempt('AntiSpectate')
+                and not serverLaneState.sceneHeld(ped, true)
             if P.observeTelemetryDivergence(src, 'replicated-freecam', away, now, lane.freeCamSpanMs) then
                 ban(src, 'AntiReplicatedFreeCam', ('Replicated free camera stayed %.0fm away from the player'):format(distance))
             end
@@ -19207,6 +19196,22 @@ end)()
                 claim.z, claim.x, serverHeading, serverPitch
             ))
         end
+    end
+
+    function serverLaneState.sceneHeld(ped, needHidden) LPH_ATTRIBUTES(PRESET(FAST))
+        local frozenOk, frozen = pcall(IsEntityPositionFrozen, ped)
+        if not (frozenOk and (frozen == true or frozen == 1)) then return false end
+        if needHidden then
+            local visibleOk, visible = pcall(IsEntityVisible, ped)
+            if not (visibleOk and (visible == false or visible == 0)) then return false end
+        end
+        local weaponOk, weapon = pcall(GetSelectedPedWeapon, ped)
+        if weaponOk and type(weapon) == 'number' and weapon % 4294967296 ~= 0
+            and weapon % 4294967296 ~= WailsSessionSecurityPrivate.unarmedWeaponHash
+        then
+            return false
+        end
+        return true
     end
 
     local function captureDropSnapshot(src)

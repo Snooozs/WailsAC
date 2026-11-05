@@ -15358,7 +15358,10 @@ end)
                             or not native('IsEntityVisible', true, ped)
                             or native('GetEntityAlpha', 255, ped) < 180
                         local menuFocused = Trusted.foreignNuiFocusExcuses()
-                        if menuFocused or transitionSettling then
+                        local sceneHeld = invisible and not menuFocused and not transitionSettling
+                            and (native('IsEntityPositionFrozen', false, ped)
+                                or native('IsPlayerCamControlDisabled', false, playerId))
+                        if menuFocused or transitionSettling or sceneHeld then
                             resetStrike('invisible')
                         elseif invisible and not hasGrant('appearance') and not dead
                             and not native('IsEntityAttached', false, ped)
@@ -16552,12 +16555,19 @@ end)
                                         local tooFast = sample.boostVehicle ~= vehicle
                                             and maxSpeed > 0.0 and currentSpeed > speedLimit
                                         local tooQuick = acceleration > 15.0
-                                        if tooFast or tooQuick then
+                                        if tooFast then
                                             report('AntiVehicleModifications', Trusted.string.format(
                                                 'Vehicle modification: %s (%.1f km/h, model max %.1f km/h, %.2f m/s2)',
-                                                tooFast and 'Top Speed' or 'Acceleration',
-                                                currentSpeed * 3.6, maxSpeed * 3.6, acceleration
+                                                'Top Speed', currentSpeed * 3.6, maxSpeed * 3.6, acceleration
                                             ))
+                                        elseif tooQuick then
+                                            confirm(
+                                                'AntiVehicleModifications', 'vehicle-modifier-acceleration', 3, 9000,
+                                                Trusted.string.format(
+                                                    'Vehicle modification: %s (%.1f km/h, model max %.1f km/h, %.2f m/s2)',
+                                                    'Acceleration', currentSpeed * 3.6, maxSpeed * 3.6, acceleration
+                                                ), 'vehicle'
+                                            )
                                         end
                                     end
                                     sample.lastVehicle, sample.lastSpeed, sample.lastTime = vehicle, currentSpeed, now
@@ -18215,7 +18225,7 @@ threadRuntime.create(function()
     end
 
     local HEADING = {
-        toleranceDeg = 0.6, wideToleranceDeg = 8.0, wideMaxSpeed = 0.5,
+        toleranceDeg = 0.6, wideToleranceDeg = 8.0, wideMaxSpeed = 0.5, wideBand = false,
         movedDeg = 0.05, confirm = 3, hitWindowMs = 4000, combatGraceMs = 5000,
         ped = 0, rot = nil, cam = nil, hits = 0, lastHitAt = 0,
     }
@@ -18265,7 +18275,8 @@ threadRuntime.create(function()
         end
         local gap = headingDelta(rot, cam)
         if gap >= HEADING.toleranceDeg
-            and (gap >= HEADING.wideToleranceDeg
+            and (not HEADING.wideBand
+                or gap >= HEADING.wideToleranceDeg
                 or PN.GetEntitySpeed(ped) >= HEADING.wideMaxSpeed)
         then
             HEADING.hits = 0

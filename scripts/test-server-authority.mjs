@@ -1241,6 +1241,22 @@ local function report(name, reason)
   reports[#reports + 1] = reason:find('Top Speed', 1, true) and 'Top Speed' or 'Acceleration'
   return input.accepted ~= false
 end
+-- Same contract as the shipped confirm: strikes count inside a window that opens at the first strike, a
+-- report resets them. Acceleration is the only caller here.
+local strikes = {}
+local function confirm(name, key, threshold, windowMs, reason, grant)
+  assert(name == 'AntiVehicleModifications' and key == 'vehicle-modifier-acceleration'
+    and threshold == 3 and windowMs == 9000 and grant == 'vehicle')
+  local entry = strikes[key]
+  if not entry or (input.now - entry.at) % 4294967296 > windowMs then
+    entry = { at = input.now, count = 0 }
+    strikes[key] = entry
+  end
+  entry.count = entry.count + 1
+  if entry.count < threshold then return false end
+  if report(name, reason) then strikes[key] = nil; return true end
+  return false
+end
 local fields = { IsPedInAnyVehicle = 'inVehicle', GetVehiclePedIsIn = 'vehicle',
   IsVehicleRocketBoostActive = 'boost', GetEntityModel = 'model', GetEntityPitch = 'pitch',
   GetPedInVehicleSeat = 'driver', IsEntityDead = 'dead', IsThisModelACar = 'car', IsThisModelABike = 'bike',
@@ -1288,7 +1304,22 @@ local function step(values)
   return #reports - before, reports[#reports]
 end
 local function fresh()
-  step({ enabled = false }); reports = {}
+  step({ enabled = false }); reports = {}; strikes = {}
+end
+-- Acceleration is confirmed: one baseline sample, then samples that each gain 'jump' m/s in one second.
+local function ramp(extra, from, jump, hits)
+  fresh()
+  local values, counts, why = {}, {}, nil
+  for k, v in pairs(extra or {}) do values[k] = v end
+  values.speed = from
+  step(values)
+  for i = 1, hits do
+    values.speed = from + i * jump
+    local n, reason = step(values)
+    counts[i] = n
+    if n > 0 then why = reason end
+  end
+  return counts, why
 end
 assert(coroutine.resume(worker))
 fresh(); assert(step({speed = 90.0}) == 0); assert(step({speed = 90.0}) == 0)
@@ -1302,14 +1333,29 @@ for _, tolerance in ipairs({0, 36, 180, 500}) do
 end
 fresh(); step({speed = 90, tolerance = -1}); assert(step({speed = 90, tolerance = -1}) == 0)
 assert(step({speed = 90.01, tolerance = -1}) == 1, 'default retains original margin')
-fresh(); step({speed = 20, tolerance = 500})
-count, why = step({speed = 36, tolerance = 500})
-assert(count == 1 and why == 'Acceleration', 'speed tolerance must not disable acceleration checks')
-fresh(); step(); assert(step({speed = 35.0}) == 0)
-fresh(); step(); count, why = step({speed = 35.01}); assert(count == 1 and why == 'Acceleration')
+local counts, accelWhy = ramp({tolerance = 500}, 20, 16, 3)
+assert(counts[1] == 0 and counts[2] == 0 and counts[3] == 1 and accelWhy == 'Acceleration',
+  'speed tolerance must not disable acceleration checks, and acceleration needs three samples')
+counts = ramp(nil, 20, 15.0, 3)
+assert(counts[1] == 0 and counts[2] == 0 and counts[3] == 0, 'exactly 15 m/s2 is allowed')
+counts, accelWhy = ramp(nil, 20, 15.01, 3)
+assert(counts[1] == 0 and counts[2] == 0 and counts[3] == 1 and accelWhy == 'Acceleration',
+  'just above 15 m/s2 counts, the third sample reports')
+counts = ramp(nil, 20, 16, 2)
+assert(counts[1] == 0 and counts[2] == 0, 'two accelerating samples never report')
+-- The strikes live in a 9 s window that opens at the first one: hits spread wider restart the count.
+fresh(); step({speed = 20}); assert(step({speed = 36}) == 0)
+for _ = 1, 9 do assert(step({speed = 36}) == 0) end
+assert(step({speed = 52}) == 0 and step({speed = 68}) == 0, 'hits more than 9 s apart restart the series')
+assert(step({speed = 84}) == 1, 'and the restarted series still reports on its third hit')
+-- A report resets the series.
+counts = ramp(nil, 10, 16, 3)
+assert(counts[3] == 1)
+assert(step({speed = 74}) == 0 and step({speed = 90}) == 0, 'a report starts a fresh series')
 fresh(); step({speed = 100, boost = true}); assert(step({speed = 100}) == 0)
 assert(step({speed = 100}) == 0, 'rocket coast preserves top-speed exemption')
-count, why = step({speed = 116}); assert(count == 1 and why == 'Acceleration')
+assert(step({speed = 116}) == 0 and step({speed = 132}) == 0, 'acceleration needs three samples while coasting too')
+count, why = step({speed = 148}); assert(count == 1 and why == 'Acceleration')
 step({speed = 80}); count, why = step({speed = 100}); assert(count == 1 and why == 'Top Speed')
 for _, watch in ipairs({false, true}) do
   for _, inVehicle in ipairs({true, 1}) do
@@ -1320,14 +1366,17 @@ for _, watch in ipairs({false, true}) do
         'positive native integers must reach the vehicle report')
       fresh()
       step({watch = watch, inVehicle = inVehicle, wheels = wheels, car = false, bike = 1, speed = 20})
-      assert(step({watch = watch, inVehicle = inVehicle, wheels = wheels, car = false, bike = 1, speed = 36}) == 1,
+      assert(step({watch = watch, inVehicle = inVehicle, wheels = wheels, car = false, bike = 1, speed = 36}) == 0)
+      assert(step({watch = watch, inVehicle = inVehicle, wheels = wheels, car = false, bike = 1, speed = 52}) == 0)
+      assert(step({watch = watch, inVehicle = inVehicle, wheels = wheels, car = false, bike = 1, speed = 68}) == 1,
         'positive native integers must reach the acceleration report')
     end
   end
   fresh(); step({watch = watch, speed = 100, boost = 1})
   assert(step({watch = watch, speed = 100}) == 0)
   assert(step({watch = watch, speed = 100}) == 0, 'integer rocket boost must preserve the coast exemption')
-  assert(step({watch = watch, speed = 116}) == 1, 'rocket coast still checks acceleration')
+  assert(step({watch = watch, speed = 116}) == 0 and step({watch = watch, speed = 132}) == 0)
+  assert(step({watch = watch, speed = 148}) == 1, 'rocket coast still checks acceleration')
 end
 for _, invalid in ipairs({ {driver = 2}, {dead = true}, {car = false}, {wheels = false},
   {collision = true}, {pitch = 5.0}, {pitch = -5.0}, {vehicle = 0}, {inVehicle = false},
@@ -1349,14 +1398,25 @@ end
 fresh(); step({speed = 10, now = 10000}); assert(step({speed = 100, now = 14000}) == 0)
 fresh(); step({speed = 10, now = 10000}); assert(step({speed = 100, now = 10000}) == 0)
 fresh(); step({speed = 10, now = 10000}); assert(step({speed = 100, now = 9999}) == 0)
-fresh(); step({speed = 10, now = 4294966796}); assert(step({speed = 30, now = 500}) == 1)
-fresh(); step({car = false, bike = true}); assert(step({car = false, bike = true, speed = 36}) == 1)
-fresh(); step({max = 0}); count, why = step({max = 0, speed = 36}); assert(count == 1 and why == 'Acceleration')
-fresh(); step({speed = 10, now = 10000}); assert(step({speed = 25.0, now = 10950}) == 1)
-fresh(); step({speed = 10, now = 10000}); assert(step({speed = 25.0, now = 11050}) == 0)
+fresh(); step({speed = 10, now = 4294966796})
+assert(step({speed = 30, now = 500}) == 0 and step({speed = 50, now = 1500}) == 0)
+assert(step({speed = 70, now = 2500}) == 1, 'a wrapped timer still counts acceleration')
+fresh(); step({car = false, bike = true})
+assert(step({car = false, bike = true, speed = 36}) == 0 and step({car = false, bike = true, speed = 52}) == 0)
+assert(step({car = false, bike = true, speed = 68}) == 1)
+fresh(); step({max = 0})
+assert(step({max = 0, speed = 36}) == 0 and step({max = 0, speed = 52}) == 0)
+count, why = step({max = 0, speed = 68}); assert(count == 1 and why == 'Acceleration')
+fresh(); step({speed = 10, now = 10000})
+assert(step({speed = 25.0, now = 10950}) == 0 and step({speed = 40.0, now = 11900}) == 0)
+assert(step({speed = 55.0, now = 12850}) == 1, '950 ms apart is above the limit')
+fresh(); step({speed = 10, now = 10000})
+assert(step({speed = 25.0, now = 11050}) == 0 and step({speed = 40.0, now = 12100}) == 0)
+assert(step({speed = 55.0, now = 13150}) == 0, '1050 ms apart is below the limit')
 
--- Independent transcription of the owner's sample, compared over ordinary native results.
+-- Independent transcription of the owner's sample (acceleration confirmed three times in 9 s since 2026-11-05), compared over ordinary native results.
 local lastVehicle, lastSpeed, lastTime, boostVehicle = 0, 0.0, 0, 0
+local referenceStrike
 local function reference(s)
   local result
   if s.vehicle ~= boostVehicle then boostVehicle = 0 end
@@ -1369,7 +1429,15 @@ local function reference(s)
     if s.vehicle == lastVehicle and elapsed > 0.0 and elapsed < 4.0 then
       local acceleration = (s.speed - lastSpeed) / elapsed
       local tooFast = boostVehicle ~= s.vehicle and s.max > 0.0 and s.speed > s.max * 1.5
-      if tooFast or acceleration > 15.0 then result = tooFast and 'Top Speed' or 'Acceleration' end
+      if tooFast then
+        result = 'Top Speed'
+      elseif acceleration > 15.0 then
+        if not referenceStrike or (s.now - referenceStrike.at) % 4294967296 > 9000 then
+          referenceStrike = { at = s.now, count = 0 }
+        end
+        referenceStrike.count = referenceStrike.count + 1
+        if referenceStrike.count >= 3 then referenceStrike = nil; result = 'Acceleration' end
+      end
     end
     lastVehicle, lastSpeed, lastTime = s.vehicle, s.speed, s.now
   else lastVehicle = 0 end
