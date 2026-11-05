@@ -444,6 +444,28 @@ check('an occupant hit does not count towards the two shooters', #bans, 0)
 vehicleWorld()
 for hit = 1, 8 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
 check('two outside shooters still ban', #bans, 1)
+-- Armored vanilla vehicles shrug off bullets by design: hits on them never build the godmode window.
+for _, name in ipairs(serverLaneState.armoredModelNames) do
+    vehicleWorld()
+    entities[200].model = GetHashKey(name)
+    for hit = 1, 12 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+    check('armored ' .. name .. ' is never judged for godmode', #bans, 0)
+end
+vehicleWorld()
+entities[200].model = GetHashKey('sultan')
+for hit = 1, 8 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('an ordinary model still bans', #bans, 1)
+vehicleWorld()
+entities[200].model = GetHashKey('rhino') - 4294967296
+for hit = 1, 12 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('a signed armored model hash is recognized', #bans, 0)
+vehicleWorld()
+local realGetEntityModel = GetEntityModel
+GetEntityModel = function() error('no model') end
+for hit = 1, 8 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+GetEntityModel = realGetEntityModel
+check('an unreadable model keeps the lane judging', #bans, 1)
+check('the armored list is the eight vanilla tanks and walkers', #serverLaneState.armoredModelNames, 8)
 
 -- ---- AntiRemoteExplosions ----
 local function explosionWorld()
@@ -622,6 +644,40 @@ tickFor(serverLaneState.freeCamSpanMs - 1000)
 check('leaving the scene starts a fresh free cam span', #bans, 0)
 tickFor(3000)
 check('and bans once the far camera holds for the span', #bans, 1)
+
+-- ---- scene snapshot written when a ban starts: DevMode only, observation only ----
+stateWorld({ frozen = true, visible = false, invincible = true, weaponModifier = 50.04, bucket = 7 })
+devLogs = {}
+DEV = true
+WailsSessionSecurityPrivate.describeBanScene(1, 'NoClip')
+check('one scene line is written', #devLogs, 1)
+for _, part in ipairs({ 'scene at ban: type=NoClip', 'frozen=true', 'visible=false', 'invincible=true',
+    'weaponModifier=50.04', 'bucket=7', 'inVehicle=false', 'freeCamDistance=-', 'health=200', 'sinceAdmission=60000ms' }) do
+    check('scene line carries ' .. part, devLogs[1]:find(part, 1, true) ~= nil, true)
+end
+stateWorld({ freeCam = true, focus = vec(1316, 0, 0) })
+devLogs = {}
+WailsSessionSecurityPrivate.describeBanScene(1, 'AntiReplicatedFreeCam')
+check('a free camera reports its distance', devLogs[1]:find('freeCamDistance=1316m', 1, true) ~= nil, true)
+stateWorld({ weapon = GetHashKey('WEAPON_PISTOL') })
+devLogs = {}
+WailsSessionSecurityPrivate.describeBanScene(1, 'AntiWeaponSpawner')
+check('a held weapon is reported as a number', devLogs[1]:find('weapon=' .. string.format('%.0f', GetHashKey('WEAPON_PISTOL')), 1, true) ~= nil, true)
+stateWorld({})
+devLogs = {}
+local realFrozen = IsEntityPositionFrozen
+IsEntityPositionFrozen = function() error('no flag') end
+WailsSessionSecurityPrivate.describeBanScene(1, 'NoClip')
+IsEntityPositionFrozen = realFrozen
+check('an unreadable native becomes a question mark, not an error', devLogs[1]:find('frozen=?', 1, true) ~= nil, true)
+devLogs = {}
+WailsSessionSecurityPrivate.describeBanScene(99, 'NoClip')
+check('an unknown player writes nothing', #devLogs, 0)
+DEV = false
+stateWorld({ frozen = true })
+devLogs = {}
+WailsSessionSecurityPrivate.describeBanScene(1, 'NoClip')
+check('without DevMode nothing is written', #devLogs, 0)
 
 -- Camera anti-spoof: the client claims degrees, the server replicates radians, and the server's
 -- pitch sits 90 degrees above the client's (measured live: client -13.6 = server 76.0).

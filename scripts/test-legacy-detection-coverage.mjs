@@ -1246,6 +1246,23 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
   assert.match(lane, /native\('IsPlayerCamControlDisabled', false, playerId\)/);
 }
 
+// AntiLuaMenu texture list: `shared` is a generic dictionary honest scripts load after the join (two
+// players banned for it in the same minute on a customer server, 2026-11-05). It stays out of the ban list;
+// vMenu's own baseline keeps it, so a server running vMenu is unaffected either way.
+{
+  const listOf = (name) => {
+    const start = client.indexOf(`        ${name} = {`);
+    assert.ok(start > -1, `${name} must stay greppable`);
+    return client.slice(start, client.indexOf("},", start));
+  };
+  const menuList = listOf("menuTextures");
+  assert.doesNotMatch(menuList, /'shared'/, "shared must not be a ban texture");
+  for (const texture of ["commonmenu", "commonmenutu", "mpleaderboard", "mpinventory", "mplobby", "__reaper18__", "kekhack_fivem_premium"]) {
+    assert.match(menuList, new RegExp(`'${texture}'`), `${texture} stays a ban texture`);
+  }
+  assert.match(listOf("vmenuTextures"), /'shared'/, "the vMenu baseline keeps shared");
+}
+
 // AntiInvincible banned players in a character creator (live report 2026-10-03: "Player invincibility
 // native stayed enabled", ~3s in). The creator holds the ped invincible for minutes; the `protection`
 // grant lasts 3000ms. Same skip and the same strike reset as Invisible, for the same reasons.

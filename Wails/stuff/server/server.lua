@@ -9652,6 +9652,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         if type(from) ~= 'number' then return 'n/a' end
         return ('%dms'):format(((to or GetGameTimer()) - from) % 4294967296)
     end
+    pcall(WailsSessionSecurityPrivate.describeBanScene, src, detectionType)
     pushPlayerDevLog(src, 'warn', ('ban pipeline started: detectionType=%s'):format(tostring(detectionType)))
     flushPlayerDevLogBuffer(playerLicense)
 
@@ -17293,6 +17294,7 @@ end)()
         vehicleGodmodeMinMs = 3000,
         vehicleGodmodeWindowMs = 20000,
         vehicleShooterRadius = 250.0,
+        armoredModelNames = { 'rhino', 'khanjali', 'apc', 'scarab', 'scarab2', 'scarab3', 'minitank', 'chernobog' },
         vehicleHits = {},
         remoteSpawnDistance = 150.0,
         remoteSpawnVictimRadius = 10.0,
@@ -19212,6 +19214,58 @@ end)()
             return false
         end
         return true
+    end
+
+    function serverLaneState.armoredVehicle(vehicle)
+        local lane = serverLaneState
+        local set = lane.armoredModelSet
+        if not set then
+            set = {}
+            for _, name in ipairs(lane.armoredModelNames) do
+                local hashOk, hash = pcall(GetHashKey, name)
+                if hashOk and type(hash) == 'number' then set[hash % 4294967296] = true end
+            end
+            lane.armoredModelSet = set
+        end
+        local modelOk, model = pcall(GetEntityModel, vehicle)
+        return modelOk and type(model) == 'number' and set[model % 4294967296] == true
+    end
+
+    function WailsSessionSecurityPrivate.describeBanScene(src, detectionType)
+        if not DEV then return end
+        local ped = GetPlayerPed(src)
+        if not ped or ped == 0 then return end
+        local function read(fn, ...)
+            local ok, value = pcall(fn, ...)
+            if not ok then return '?' end
+            if type(value) == 'number' then
+                if value == math.floor(value) then return ('%.0f'):format(value) end
+                return ('%.2f'):format(value)
+            end
+            return tostring(value)
+        end
+        local freeCamText = '-'
+        local freeOk, freeCam = pcall(IsPlayerInFreeCamMode, src)
+        if freeOk and (freeCam == true or freeCam == 1) then
+            local focusOk, focus = pcall(GetPlayerFocusPos, src)
+            local posOk, pedPosition = pcall(GetEntityCoords, ped)
+            freeCamText = (focusOk and posOk and focus and pedPosition)
+                and ('%.0fm'):format(#(focus - pedPosition)) or '?'
+        end
+        local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, ped, false)
+        local nowOk, now = pcall(GetGameTimer)
+        local admittedAt = WailsSessionSecurityPrivate.admittedAt[src]
+        local sinceAdmission = (nowOk and type(admittedAt) == 'number')
+            and ('%dms'):format(WailsSessionSecurityPrivate.timerElapsed(now, admittedAt)) or '-'
+        logPlayerDev(src, ('scene at ban: type=%s frozen=%s visible=%s collisionOff=%s weapon=%s invincible=%s '
+            .. 'health=%s speed=%s bucket=%s freeCamDistance=%s weaponModifier=%s inVehicle=%s attachedTo=%s '
+            .. 'sinceAdmission=%s'):format(
+            tostring(detectionType), read(IsEntityPositionFrozen, ped), read(IsEntityVisible, ped),
+            read(GetEntityCollisionDisabled, ped), read(GetSelectedPedWeapon, ped), read(GetPlayerInvincible, src),
+            read(GetEntityHealth, ped), read(GetEntitySpeed, ped), read(GetPlayerRoutingBucket, src), freeCamText,
+            read(GetPlayerWeaponDamageModifier, src), vehicleOk and tostring(vehicle ~= 0) or '?',
+            read(GetEntityAttachedTo, ped), sinceAdmission
+        ))
     end
 
     local function captureDropSnapshot(src)
@@ -21215,6 +21269,7 @@ end)()
                 and not bypassed(driver, 'AntiVehicleGodmode')
                 and not WailsSessionSecurityPrivate.hasClientReportActionWindow(driver, 'AntiVehicleGodmode')
                 and #(GetEntityCoords(senderPed) - GetEntityCoords(hitEntity)) <= lane.vehicleShooterRadius
+                and not lane.armoredVehicle(hitEntity)
             then
                 local bodyOk, body = pcall(GetVehicleBodyHealth, hitEntity)
                 local engineOk, engine = pcall(GetVehicleEngineHealth, hitEntity)

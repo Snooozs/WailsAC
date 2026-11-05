@@ -187,6 +187,8 @@ local function build(source, devFlag)
     lane.judgeRemoteKill = function(...) return verdict('judgeRemoteKill', ...) end
     lane.judgeIllegalHit = function(...) return verdict('judgeIllegalHit', ...) end
     lane.judgeVehicleHit = function(...) return verdict('judgeVehicleHit', ...) end
+    -- the armored-model exemption has its own behaviour test (test-server-lanes.mjs, real helper and handler)
+    lane.armoredVehicle = function() return false end
     env.serverLaneState = lane
     env.serverLaneWeaponInfo = function(w)
         w = w % 4294967296

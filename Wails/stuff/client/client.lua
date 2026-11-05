@@ -11555,7 +11555,7 @@ end)
             policyRevision = 0,
         },
         menuTextures = {
-            'commonmenu', 'commonmenutu', 'mpleaderboard', 'mpinventory', 'mplobby', 'shared',
+            'commonmenu', 'commonmenutu', 'mpleaderboard', 'mpinventory', 'mplobby',
             '__reaper18__', 'john', 'darkside', 'dopatest', 'fm', 'fs12', 'fs1', 'fs22', 'fs32',
             'fs62', 'hugeware2', 'hugeware', 'fs6', 'fs7', 'fs72', 'aafov', 'wave', 'vallmenu',
             'meow2', 'deadline', 'ismmenu', 'medusabannergif', 'absolute', 'absolute2', 'absolute3',

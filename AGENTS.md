@@ -2091,6 +2091,11 @@ deployed/getestet.
   erhalten beide Schlüssel nicht. `LuaMenuWhitelist` enthält maximal 512 exakte Textur-Namen
   (je 1–128 ASCII-Zeichen, ohne Wildcards, Vergleich ohne Groß-/Kleinschreibung), standardmäßig
   leer. Sie nimmt nur die Anti-Lua-Menü-Texturprüfung aus, nicht den Selbstschutz.
+  **Seit 2026-11-05 (Owner-Freigabe nach Regel Nr. 2) steht `shared` nicht mehr in der Ban-Texturliste
+  (`suite.menuTextures`):** ein generisches Dictionary, das ehrliche Skripte nach dem Join laden (auf einem
+  Kundenserver zwei Bans in derselben Minute); die vMenu-Baseline (`vmenuTextures`) behält es. Die übrigen
+  fünf Vanilla-Einträge (`commonmenu`, `commonmenutu`, `mpleaderboard`, `mpinventory`, `mplobby`) haben
+  dasselbe Risiko und sind bewusst nicht angefasst. Pin: `test-legacy-detection-coverage.mjs`.
   `VehicleSpeedToleranceKmh` erlaubt 0–500 zusätzliche km/h über dem Modellmaximum; `-1` bzw.
   ein leeres Panel-Feld behält den bisherigen Faktor 1,5. Beschleunigungsgrenze, Fahrfilter,
   Boost-Behandlung und Installer-Freigaben bleiben erhalten. Speichern/Abbrechen/Reset nutzen
@@ -4275,6 +4280,18 @@ deployed/getestet.
     sein eigenes Auto, das dadurch keinen Schaden nimmt — der Fahrer wurde dafür gebannt. Ein Treffer
     eines Insassen (`GetVehiclePedIsIn` oder Sitzscan −1…8, beides nötig wegen Ein-/Ausstiegsanimation)
     zählt weder als Treffer noch als Schütze.
+    **Gepanzerte Vanilla-Fahrzeuge werden nie beurteilt (2026-11-05, Owner-Freigabe nach Regel Nr. 2, nie
+    auf einem FXServer gelaufen):** Panzer und Läufer nehmen von Kugeln von Haus aus keinen Schaden
+    (Kundenserver: Ban durch zwei Schützen auf einen Panzer). `serverLaneState.armoredVehicle` vergleicht das
+    Modell mit `armoredModelNames` (rhino, khanjali, apc, scarab, scarab2, scarab3, minitank, chernobog), ein
+    nicht lesbares Modell heißt „beurteilen“. Restwert: ein Cheater im Panzer ist von dieser Lane
+    ausgenommen, eigene gepanzerte Modelle eines Servers deckt die Liste nicht ab (dort bleibt der Bypass).
+  - **Diagnose beim Ban (2026-11-05, nur DevMode, ändert kein Urteil):** `reportAndBanPlayer` schreibt vor der
+    Isolation eine Devlog-Zeile `scene at ban: …` (`WailsSessionSecurityPrivate.describeBanScene`: eingefroren,
+    sichtbar, Kollision, Waffe, Unverwundbarkeit, Health, Speed, Bucket, Freecam-Abstand, Damage-Modifier,
+    Fahrzeug, Attach, Zeit seit Admission). Jede Native läuft im `pcall` (ein Fehler wird zu `?`), ohne
+    DevMode werden keine Natives gelesen. Zweck: aus dem Log zu sehen, in welchem Zustand der Ped bei einem
+    Ban war, wenn niemand selbst auf dem Server joinen kann.
   - `AntiTelemetrySpoof`: `live_state.camRot` (Client, `GetGameplayCamRot(2)`, Grad) gegen
     `GetPlayerCameraRotation` (Server, Radiant, 10 Bit ~ 0,7 Grad). **Erste Live-Messung (2026-09-23):**
     Heading weltabsolut und gleich (-172 vs. 187,4, 0,6 Grad), der Server-**Pitch liegt 90 Grad hoeher**

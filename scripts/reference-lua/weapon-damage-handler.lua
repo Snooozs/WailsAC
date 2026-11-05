@@ -250,6 +250,7 @@
                 and not bypassed(driver, 'AntiVehicleGodmode')
                 and not WailsSessionSecurityPrivate.hasClientReportActionWindow(driver, 'AntiVehicleGodmode')
                 and #(GetEntityCoords(senderPed) - GetEntityCoords(hitEntity)) <= lane.vehicleShooterRadius
+                and not lane.armoredVehicle(hitEntity)
             then
                 local bodyOk, body = pcall(GetVehicleBodyHealth, hitEntity)
                 local engineOk, engine = pcall(GetVehicleEngineHealth, hitEntity)
