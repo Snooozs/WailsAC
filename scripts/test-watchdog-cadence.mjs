@@ -123,6 +123,24 @@ assert.ok(intervalMatch, "could not read WATCHDOG_SWEEP_PERIOD_MS");
 const intervalMs = Number(intervalMatch[1]);
 assert.match(client, /local sweepInterval = Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ SWEEP_PHASES\)/);
 assert.match(client, /local integrityInterval = Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ INTEGRITY_PHASES\)/);
+{
+  // The first five windows of both watchdogs run at boot pace (one full sweep every 2 s) so the first security
+  // pulse (which the server waits for before releasing the spawn bucket) does not take a full period. The sweep
+  // is the same, only its first 5 x eight ticks sit closer together; afterwards each loop falls back to its steady
+  // interval.
+  const bootMatch = client.match(/^Trusted\.WATCHDOG_BOOT_STEP_MS = (\d+)$/m);
+  assert.ok(bootMatch, "could not read WATCHDOG_BOOT_STEP_MS");
+  const bootStepMs = Number(bootMatch[1]);
+  const bootWindows = Number(client.match(/^Trusted\.WATCHDOG_BOOT_WINDOWS = (\d+)$/m)?.[1]);
+  assert.equal(bootWindows, 5, "the owner asked for exactly the first five windows at boot pace");
+  assert.ok(bootStepMs >= 125 && bootStepMs * 8 < intervalMs, "a boot window must be shorter than a steady period but not busy-loop");
+  assert.equal(bootStepMs * 8, 2000, "a boot window is two seconds");
+  assert.match(client, /local integrityWait = Trusted\.WATCHDOG_BOOT_STEP_MS\s*\n\s*local integrityBootTicks = INTEGRITY_WINDOW_STEPS \* Trusted\.WATCHDOG_BOOT_WINDOWS/);
+  assert.match(client, /Trusted\.Citizen\.Wait\(integrityWait\)[\s\S]{0,260}?if integrityBootTicks == 0 then integrityWait = integrityInterval end/);
+  assert.match(client, /local sweepWait = Trusted\.WATCHDOG_BOOT_STEP_MS\s*\n\s*local sweepBootTicks = SWEEP_WINDOW_STEPS \* Trusted\.WATCHDOG_BOOT_WINDOWS/);
+  assert.match(client, /Trusted\.Citizen\.Wait\(sweepWait\)[\s\S]{0,260}?if sweepBootTicks == 0 then sweepWait = sweepInterval end/);
+  assert.doesNotMatch(client, /Trusted\.Citizen\.Wait\((integrityInterval|sweepInterval)\)/, "steady interval must only be reached through the boot switch");
+}
 const flushMatch = client.match(/^local NATIVE_SLOT_GUARD_INTERVAL_MS = (\d+)$/m);
 assert.ok(flushMatch, "could not read NATIVE_SLOT_GUARD_INTERVAL_MS");
 const windowMs2s = Number(flushMatch[1]);

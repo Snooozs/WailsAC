@@ -21,7 +21,9 @@ local function fmt(value)
   if kind == 'number' or kind == 'boolean' or kind == 'nil' then return tostring(value) end
   return '<' .. kind .. '>'
 end
+local BENCH = os.getenv('SHARED_BENCH')
 local function record(name, ...)
+  if BENCH then return end
   local parts = {}
   for index = 1, select('#', ...) do parts[index] = fmt((select(index, ...))) end
   LOG[#LOG + 1] = name .. '(' .. concat(parts, ',') .. ')'
@@ -101,6 +103,11 @@ if MODE == 'hostile' then
   end
 end
 
+local bindSpec = os.getenv('SHARED_BENCH_BIND')
+if bindSpec then
+  local name, secret = bindSpec:match('^([^=]+)=(.*)$')
+  _G[name] = secret
+end
 local handle = assert(io.open(SHARED, 'rb')); local text = handle:read('a'); handle:close()
 assert(load(text, '@@Wails/stuff/shared/shared.lua'))()
 
@@ -136,6 +143,45 @@ FILES['ox_lib/init.lua'] = table.concat({
 }, '\n')
 local M = assert(load(MAIN, '@@managed_resource/client/main.lua'))()
 local L = assert(load(FILES['ox_lib/init.lua'], '@@ox_lib/init.lua'))()
+
+if BENCH then
+  -- Timing mode for scripts/bench-shared-obfuscators.mjs: hot paths first (they must see one layer of wrappers),
+  -- then repeated loads of the whole file.
+  local benchRunner, benchErr = load([==[
+local M, L, clock, floor = ...
+local function perCall(fn)
+  local n, elapsed = 2000, 0
+  repeat
+    local t = clock()
+    for _ = 1, n do fn() end
+    elapsed = clock() - t
+    if elapsed < 0.25 then n = n * 2 end
+  until elapsed >= 0.25
+  return elapsed / n * 1e9
+end
+local out = {}
+out[#out + 1] = 'ns_native ' .. floor(perCall(M.spawn))
+out[#out + 1] = 'ns_event ' .. floor(perCall(function() M.event('foo:bar') end))
+out[#out + 1] = 'ns_server_event ' .. floor(perCall(function() M.server('foo:bar') end))
+out[#out + 1] = 'ns_library_native ' .. floor(perCall(L.spawn))
+print(table.concat(out, ' | '))
+]==], '@citizen:/scripting/lua/scheduler.lua')
+  assert(benchRunner, benchErr)
+  assert(pcall(coroutine.wrap(benchRunner), M, L, os.clock, math.floor))
+  local clock = os.clock
+  local compile, run, loads = 0, 0, 0
+  repeat
+    local t0 = clock()
+    local fn = assert(load(text, '@@Wails/stuff/shared/shared.lua'))
+    local t1 = clock()
+    fn()
+    local t2 = clock()
+    compile, run, loads = compile + (t1 - t0), run + (t2 - t1), loads + 1
+  until compile + run >= 1.0 or loads >= 200
+  print(('load_compile_ms %.3f'):format(compile / loads * 1000))
+  print(('load_run_ms %.3f'):format(run / loads * 1000))
+  os.exit(0)
+end
 
 local netHandlerCalls = 0
 RegisterNetEvent('net:evt', function() netHandlerCalls = netHandlerCalls + 1 end)

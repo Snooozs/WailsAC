@@ -289,7 +289,7 @@ neu geschrieben statt kopiert, nicht blind rüberkopiert. Der alte Code dient nu
 - **Plattform**: FiveM (GTA V) – Cfx.re Framework
 - **Sprachen**: Lua 5.4 (Client/Server-Logik), JavaScript/Node (Server-Auth-Layer), TypeScript
   (Panel-Dashboard)
-- **Obfuscation**: Lua → Luraph, JS → js-confuser (immer erst vor Deploy/Test anwenden, nie den
+- **Obfuscation**: Lua → Luraph (außer `shared.lua`/`clientloader.lua`: eigener Wails Obfuscator, siehe „Build & Obfuscation“), JS → js-confuser (immer erst vor Deploy/Test anwenden, nie den
   unobfuskierten Stand als "fertig" behandeln)
 - **API/Auth**: eigenes Ingress-Backend + Lizenzserver (siehe Panel)
 
@@ -1437,6 +1437,16 @@ KEINE Vertrauensgrenze – der Client kennt sein eigenes Token). Die Härtung si
   2-in-25-s-Abstand von `confirm()` erhalten. Ein neuer langsamer Gameplay-Worker braucht dieselbe Behandlung.
   Seit 2026-10-02 auch `vanity`, `nativeInvariant` und `executorSampler` (danach ~5 s): 1 s bis zur
   Admission, ihre Prüfungen laufen dabei weiter (sie sind billig bzw. reine Telemetrie).
+  **Die ersten Watchdog-Fenster laufen im Boot-Takt (2026-11-02, nicht ausgerollt, nie auf einem Client gelaufen).**
+  Integritäts- und Native-Exec-Watchdog rücken ihren Puls nur am Ende eines 10-s-Fensters vor
+  (`Trusted.WATCHDOG_SWEEP_PERIOD_MS`), und der Server nimmt die Basislinie beim ersten Heartbeat, also fast zeitgleich
+  mit dem Start der Threads: jeder Join wartete ~10 s auf den ersten Puls (Dev-Logs vom 2026-11-01: `ready_issued`
+  immer 10,1–10,4 s nach `first_heartbeat`, `bucket_released` nach 32–35 s). Die ersten fünf Fenster beider Threads laufen jetzt im Boot-Takt
+  (`Trusted.WATCHDOG_BOOT_STEP_MS` 250 ms pro Tick statt 1250 ms, `Trusted.WATCHDOG_BOOT_WINDOWS` 5): alle zwei Sekunden ein
+  voller Durchlauf, zehn Sekunden lang, danach im bisherigen 10-s-Takt (Owner-Vorgabe 2026-11-02). Dieselben Schritte, nichts
+  entfällt, nur die ersten fünf Durchläufe liegen dichter (fünf Sweeps statt einer in den ersten 10 s nach dem Start).
+  Erwartet ~6–8 s weniger bis zur Freigabe, dann bremsen `live_state` (4 Frames) und 3 Heartbeats; gemessen ist das nicht.
+  `test-watchdog-cadence.mjs` pinnt die Umschaltung.
 - **Maximale Reinladezeit in der Solo-Session: 500 s (Owner-Vorgabe 2026-10-14, vorher 180 s; „unendlich“
   wurde erwogen und bewusst nicht gebaut).** `TRANSPORT_INIT_TIMEOUT_MS` (Bootstrap-Fenster bis `ready`) und
   `HEARTBEAT_FIRST_MISS_GRACE_MS` (Zeit im strikten Solo-Bucket bis zum ersten Heartbeat) sind beide
@@ -3671,6 +3681,15 @@ deployed/getestet.
     Panel wirkt damit nach höchstens 5 s. Ein fehlgeschlagener Export-Aufruf wird nicht gecacht. Wer die
     Antwort von `IsInstalledEventIgnored` künftig von etwas anderem abhängig macht (Spielerzustand, Zeit),
     muss den Cache mitziehen. Test: Cache-Vektor in `test-shared-installer.mjs`.
+  - **`shared.lua` trägt seit 2026-11-05 gar kein Luraph-Attribut mehr (Owner-Auftrag, nicht ausgerollt, nie auf einem
+    FXServer gelaufen).** Weg sind alle `LPH_ATTRIBUTES(PRESET(FAST))`, die Datei-Attributzeile und der markierte
+    Dev-Shim; die Datei beginnt mit echtem Code, die Funktionsrümpfe sind unverändert. Der Grund ist die Obfuskation mit
+    dem Wails Obfuscator (siehe „Build & Obfuscation“), der keines davon liest; der Build reicht die Quelle unverändert
+    durch (`inputForWailsObfuscator` verwirft nur noch eine übrig gebliebene `LPH_`-Referenz). Mit `--legacy-luraph`
+    kopiert der Build `shared.lua` (und seit 2026-11-05 `clientloader.lua`) unverändert nach `dist/luraph-v15/` (kein
+    Shim- oder Attribut-Zwang mehr wie bei `client.lua`/`server.lua`): Luraph virtualisiert dann die ganze Datei, ohne `PRESET(FAST)`-Stufen. Die Tests prüfen
+    die Abwesenheit (`test-shared-installer.mjs`, `test-shared-obfuscated.mjs`). Die Absätze darunter und bei „VM(NONE)
+    nur für Rechnen und Vergleichen“ beschreiben, welche Funktionen früher welche Klasse trugen.
   - **Überholt am 2026-10-22: `shared.lua` hat keine einzige `VM(NONE)`-Funktion mehr, die ganze Schicht läuft
     `PRESET(FAST)` (Regel unter „VM(NONE) nur für Rechnen und Vergleichen“). Der Rest dieses Absatzes ist der alte Stand.
     Alt: `shared.lua` hatte eine unvirtualisierte Durchreich-Schicht (Owner-Entscheidung 2026-10-02).**
@@ -4986,7 +5005,8 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
      Herkunftsprüfung gehen die Frames durch (`for level = 3, 100`); virtualisierte Wrapper liefern dort Luraphs
      Interpreter-Frames statt der Wrapper. Vor einem Release also Join, Events zwischen Resources, Hooks und
      `AntiCodeInjection` (Fehlalarme!) auf einer Box mit Luraph-Build prüfen (TODO.md). Rückweg bei Fehlalarmen:
-     in `shared.lua` die betroffene Funktion wieder auf `VM(NONE)` stellen, den Test dafür anpassen.
+     in `shared.lua` die betroffene Funktion wieder auf `VM(NONE)` stellen, den Test dafür anpassen (seit 2026-11-05 trägt
+     `shared.lua` keine Attribute mehr; dieser Rückweg bräuchte sie samt Dev-Shim neu und griffe nur mit `--legacy-luraph`).
      **Nicht auf FAST gestellt:** die Mathe-Schleifen. Auf FAST kostet der Client dort etwa +19 % Lua-Last
      (11.663 Instruktionen/s, +1,9 ms/s), und der Config-Fingerprint hat auf `JIT_MAX` 7,8 ms pro Neuberechnung gebraucht.
    - **Alles, was messbar Last trägt, läuft in Client und Server `PRESET(FAST)` (Owner-Auftrag 2026-10-22: „so viel
@@ -5994,31 +6014,143 @@ Resource, die gar nicht mehr lädt, bzw. eine Detection, die lautlos nie wieder 
 ## Build & Obfuscation
 
 - Lua wird mit **Luraph** obfuskiert, JS mit **js-confuser** – beides immer vor Deploy/Test
-  anwenden.
+  anwenden. **Ausnahme `stuff/shared/shared.lua` und `stuff/clientloader/clientloader.lua`**
+  (shared.lua: Owner-Entscheidung 2026-11-02; clientloader.lua schloss sich 2026-11-05 aus demselben
+  Grund an — Owner-Auftrag „clientloader auch mit unserem obf"; beides nicht ausgerollt, nie auf
+  einem FXServer gelaufen): `npm run build:resource` obfuskiert beide mit dem Wails Obfuscator
+(`../Wails-Obfuscator/target/release/WailsObfuscator.exe`, `WAILS_OBFUSCATOR_BIN` überschreibt;
+fehlt die Datei, bricht der Build ab). Grund-Flag-Kombination für beide `--target fivem --encstr
+--volatile-consts --minify` (`scripts/shared-obfuscation.mjs`s `DEFAULT_OBFUSCATOR_FLAGS`,
+Funktionen generisch: `obfuscateWithWailsObfuscator`, `inputForWailsObfuscator`); `clientloader.lua`
+bekommt seit 2026-11-06 zusätzlich `--rename` (`CLIENTLOADER_OBFUSCATOR_FLAGS`, Begründung weiter
+unten) — die beiden Dateien tragen seitdem **nicht mehr dieselben** Flags. Strings und
+Konstanten werden bei jedem Zugriff neu entschlüsselt (kein Klartext im Laufzeit-Cache,
+`--volatile-consts`), Kommentare werden vollständig entfernt (`passes/comments.rs`, immer an, kein
+Flag), und die Ausgabe wird auf so wenig Zeilen wie der Lexer zulässt zusammengezogen (`--minify`,
+`passes/minify.rs`): kein Zeilenumbruch wird entfernt, der nicht durch echtes Re-Lexen als
+überflüssig bewiesen ist, jede Minify-Ausgabe wird vor der Rückgabe selbst noch einmal re-lext und
+gegen die identische Token-Folge des Originals geprüft. Grund für den eigenen Obfuscator statt
+Luraph bei genau diesen zwei Dateien: beide laufen in jeder bzw. jeder migrierten Kundenresource
+einzeln (`shared.lua` als Instrumentierung, `clientloader.lua` als Auto-Clientloader-Stub, siehe
+unten), und der Luraph-Prolog kostet ~81 ms pro Resource beim Laden (v14.9, Lua 5.4; v15 laut
+Bench-Messung noch mehr), der eigene Build ~3 ms (Quelltext ~1,7 ms). Der Preis: jeder
+Wrapper-Aufruf (Native, lokales und Server-Event) kostet ~7× mehr (Lua 5.4: ~24 µs statt ~3,4 µs).
+`--pack` bleibt draußen: der Selbst-Loader kostet ~4,3 s pro Resource-Laden. **Die Ausgabe trägt seit
+2026-11-06 bewusst keinen Hinweis mehr darauf, dass der Wails Obfuscator das Werkzeug war (Owner-
+Auftrag, nur dieses Repo).** Das Tool selbst wird immer mit `--no-header` aufgerufen (unterdrückt die
+echte Signatur „Protected by Wails Obfusactor"); `scripts/shared-obfuscation.mjs` setzt davor
+stattdessen eine eigene, wie Luraph aussehende Zeile (`WAILS_OBFUSCATOR_BANNER`,
+„This file was protected using Luraph Obfuscator v15.1 [https://lura.ph/]" — bytegleich mit Luraphs
+echter v15.1-Banner-Zeile). Das ändert nichts am `Wails-Obfuscator`-Repo selbst: `obf.wailsac.eu` und
+jeder andere Kunde dieses Tools bekommen weiterhin die echte Signatur; nur dieser Build-Schritt
+schreibt seine eigene Datei um. Das Release-Gate (`Panel/packages/types/src/lua-obfuscation.ts`)
+akzeptiert diese Banner-Zeile nur für genau diese zwei Pfade (`WAILS_OBFUSCATED_PATHS`,
+`isWailsObfuscatedLua`, reiner Literalvergleich) — **nicht** über `isLuraphObfuscatedLua`s
+strengere, allgemeine Prüfung: die verlangt zusätzlich die echte Luraph-Körperform
+(`return(`/`return setmetatable({` direkt nach der Banner-Zeile), die die Wails-Obfuscator-Ausgabe
+nie hat. Die Banner-Zeile ist also reiner Text, keine gefälschte Luraph-Struktur; beide Prüfungen und
+die echte Produktionsausgabe sind dafür in `test-shared-obfuscated.mjs` gepinnt. `--legacy-luraph`
+hält beide Dateien im manuellen Luraph-Schritt
+(CI hat keinen Obfuscator; `test-resource-artifact.mjs` baut so). `test-shared-obfuscated.mjs` prüft
+den Produktionspfad für beide Dateien getrennt, wenn das Binary und der `bench:client`-Lua-5.4-Cache
+da sind; seit 2026-11-05 für shared.lua **tatsächlich bestätigt** (vorher lief der Check nie
+end-to-end, weil beide Voraussetzungen auf keiner Maschine gleichzeitig vorhanden waren und der Test
+dann stillschweigend auf „nur statische Pins" zurückfällt), dass das Verhalten in beiden
+Szenario-Matrizen (`diff-shared-real-lua.mjs`, client und server, je plain **und** hostile)
+identisch zum Quelltext ist. Für `clientloader.lua` prüft dieselbe Erweiterung automatisch nur
+**plain** (`diff-clientloader-real-lua.mjs`; die Datei hat keinen Client-/Server-Split). Den
+hostile-Modus hat `diff-clientloader-real-lua.mjs` seit 2026-11-06 ebenfalls (`--mode plain|hostile`,
+derselbe gebogene `debug.getinfo` wie bei shared.lua; die Datei selbst ruft nie `debug.getinfo`,
+betrifft also nur den Anti-Hook-Check des obfuskierten Builds); von Hand gegen den frischen Build
+geprüft, **nicht** in `test-shared-obfuscated.mjs` verdrahtet, genau wie shared.lua dort auch nur
+„plain" automatisiert ist. Befund: 9 von 10 Szenarien weichen ab, jedes Mal derselbe Mechanismus wie
+bei shared.lua — der Anti-Hook-Check des Obfuscators biegt die Entschlüsselung absichtlich, sobald er
+das manipulierte `debug.getinfo` sieht, und jeder entschlüsselte Eventname wird zu Müll-Bytes statt
+zum echten `__cfx_internal:wails:...`-String. Kein unerwartetes Verhalten, derselbe dokumentierte
+Fail-Closed-Fall wie bei shared.lua, nur erstmals tatsächlich beobachtet statt nur angenommen.
+**Nicht verwendet:** `--vm`/`--max`: der VM-Build dieser Dateien lädt in Lua 5.4 nicht (`attempt to
+call a nil value` im Dispatcher), und ohne `--bind`/`--shield` warnt das Tool selbst, dass der
+VM-Schlüssel rekonstruierbar ist. **Für beide Dateien einzeln bestätigt, nicht nur angenommen**
+(Owner-Nachfrage 2026-11-06, ob `clientloader.lua` auch `--max` bekommen soll): derselbe Fehler, nur
+eine andere lokale Variable (`shared.lua`: Dispatcher-Lokal ungenannt geprüft; `clientloader.lua`:
+`local 'ZsI': attempt to call a nil value`) — der Chunk lädt gar nicht erst, 10/10 Szenarien der
+`diff-clientloader-real-lua.mjs`-Matrix weichen deshalb ab (`load-error`, nicht bloß ein anderer
+Ablauf). `--max` für `clientloader.lua` scharf zu schalten würde also keinen stärker obfuskierten
+Clientloader liefern, sondern jeden Join auf einer konvertierten Kundenresource sofort mit einem
+toten Clientloader-Script enden lassen. `test-shared-obfuscated.mjs` prüft seit 2026-11-06 dieselbe
+Regression für beide Dateien getrennt. Bekannte Kante: ersetzt eine Kundenresource `debug.getinfo` vor
+dem Laden, scheitert der Anti-Hook-Check des Tools an den Strings, und die Wächter laufen in dieser
+Resource nicht.
+  **Testfalle beim Bauen eines eigenen Verhaltens-Treibers:** ein Treiber, der `print` überschreibt,
+  um dessen Ausgabe mitzuschneiden, löst genau diesen Anti-Hook-Check aus (er prüft u. a.
+  `debug.getinfo(print,'S').what == 'C'`) und korrumpiert den Entschlüsselungs-Key — das sah beim Bau
+  von `diff-clientloader-real-lua-driver.lua` zunächst wie ein echter Obfuscator-Bug aus (jeder
+  entschlüsselte String wurde Müll), war aber ein Fehler im Test selbst. Ergebnis: `print` bleibt in
+  beiden Treibern komplett unberührt, seine Ausgabe wird nicht mitgeschnitten.
+  **`--rename` ist absichtlich NICHT im `shared.lua`-Preset** (entfernt 2026-11-05, Owner-Auftrag nach
+  dem ersten echten End-to-End-Lauf der shared.lua-Szenario-Matrix). `passes/rename.rs` benennt lokale
+  Variablen rein nach Namen um, **ohne** Scope-Analyse — sein eigener Kopfkommentar sagt das:
+  *"there is still no full lexical scope analysis ... That is why this pass stays opt-in"*. Das
+  änderte 82 von 321 Server-Szenarien von shared.lua, und zwar nicht kosmetisch: ein Cheat, der ein
+  Server-Event im Klartext ohne gültige Signatur sendet (genau der `plaintext_route`-Köder, den
+  `AntiTriggerServerEvent` fangen soll), wurde nicht mehr gemeldet und kam stattdessen beim Handler
+  an; ein korrekt signiertes, legitimes Event wurde dagegen lautlos verschluckt statt zugestellt;
+  Replay-, Stale- und fehlende/kaputte Signaturen wurden nicht mehr gemeldet. Lokale Variablennamen
+  bleiben deshalb bei `shared.lua` vorerst lesbar. `--rename` nicht wieder für `shared.lua`
+  einschalten, bevor `rename.rs` eine echte lexikalische Scope-Analyse hat und die Szenario-Matrix
+  damit erneut grün ist.
+  **`clientloader.lua` bekommt `--rename` seit 2026-11-06 (Owner-Nachfrage, nachdem im Build noch
+  lesbare lokale Namen wie `wailsReady`/`started`/`resourceName` aufgefallen waren; nicht ausgerollt,
+  nie auf einem FXServer gelaufen).** Nicht blind von `shared.lua` übernommen, sondern für diese
+  eine Datei separat durch dieselbe echte Lua-Matrix gefahren (`diff-clientloader-real-lua.mjs`,
+  plain **und** hostile): plain bleibt 10/10 Szenarien identisch zur Quelle (68 Calls, unverändert);
+  hostile zeigt dieselbe 9/10-Abweichung wie ohne `--rename` — die bereits bekannte, akzeptierte
+  `--encstr`-Anti-Hook-Fail-Closed-Signatur, keine neue, von `--rename` verursachte. Grund, warum
+  `clientloader.lua` den Scope-Analyse-Bug von `rename.rs` nicht trifft, den `shared.lua` trifft: die
+  Datei ist klein genug (eine Datei, keine Closures/Dispatch-Tabellen mit demselben Namen in
+  überlappenden Scopes), dass die fehlende Scope-Analyse nie zwei verschiedene Bindungen
+  verwechseln kann — die Bugklasse, die `shared.lua` strukturell getroffen hat, hat dort keine
+  Gelegenheit. `test-shared-obfuscated.mjs` pinnt `CLIENTLOADER_OBFUSCATOR_FLAGS` (`DEFAULT_
+  OBFUSCATOR_FLAGS` plus `--rename`) und beide Matrix-Ergebnisse. **Vor jeder Erweiterung dieser
+  Freigabe auf `shared.lua` selbst** (oder jeder größeren Änderung an `clientloader.lua`) **die
+  321/277-Szenarien-Prüfung für `shared.lua` erneut laufen lassen** — diese Freigabe gilt nur für
+  `clientloader.lua`, nicht automatisch für den Rest.
+  **Offen, nicht weiter verfolgt:** String-Literal-Umschreibung (sowohl der schwache `\ddd`-Escape
+  als auch `--encstr` allein) ändert bei shared.lua 165 von 277 Client-Szenarien, aber nur unter dem
+  simulierten „hostile"-Modus (manipulierte/fehlende `debug.getinfo`-Felder vor dem Laden) —
+  `test-shared-obfuscated.mjs` prüft deshalb nur „plain". Für `--encstr` ist das zumindest teilweise
+  erwartetes Verhalten (der eigene Anti-Hook-Check des Tools korrumpiert dann absichtlich den
+  Entschlüsselungs-Key, „fail-closed" gegen eine manipulierte Debug-Umgebung); dass der reine,
+  kryptofreie `\ddd`-Escape identisch abweicht, ist damit nicht erklärt und nicht root-caused.
+  `--minify` ist davon nachweislich unabhängig (isoliert geprüft: 321/321 Server- und 277/277
+  Client-Szenarien von shared.lua, beide Modi). Für `clientloader.lua` ist genau diese isolierte
+  String-Umschreibungs-Frage nie separat gelaufen; der allgemeine hostile-Vergleich (9/10 Szenarien,
+  siehe oben) beantwortet dieselbe Grundfrage aber bereits sinngemäß gleich.
 - `npm run build:resource` bettet zuerst die exakt gelockte Pure-JS-Implementierung von `ws`
   per esbuild direkt in `ingress.js` ein und obfuskiert danach alle drei JS-Runtimes (`ingress.js`,
   `stuff/shared/shared.js` und `ui.js` – enthält seit 2026-07-22 auch den Secure-Transport-
-  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; die drei geschützten
-  Lua-Dateien `client.lua`, `server.lua` und `stuff/shared/shared.lua` bleiben für den manuellen
-  Luraph-Schritt
-  markiert. Optionale lose `bufferutil`/`utf-8-validate`-Module sind im Bundle
+  Browser-Code, vorher eine eigene `secure-transport.js`) in `dist/Wails`; nur noch die zwei
+  Lua-Dateien `client.lua` und `server.lua` bleiben für den manuellen Luraph-Schritt markiert
+  (`LURAPH_FILES_REL` in `scripts/build-resource.mjs`; mit `--legacy-luraph` kommen `shared.lua` und
+  `clientloader.lua` dazu). Optionale lose `bufferutil`/`utf-8-validate`-Module sind im Bundle
   fest deaktiviert und der Build bricht ab, falls irgendeine andere externe Nicht-Node-
   Runtime-Abhängigkeit übrig bleibt. Das Auslieferungsartefakt enthält deshalb bewusst kein
   ausführbares `node_modules` neben `ingress.js`; die MIT-Attribution bleibt separat in
   `THIRD-PARTY-NOTICES.txt` erhalten. `npm run build:resource:dev` bündelt denselben Runtime-Code,
   lässt ihn aber bewusst unobfuskiert.
-- **`stuff/clientloader/clientloader.lua` ist jetzt genauso obfuskiert wie die anderen drei
-  Lua-Dateien (Owner-Korrektur, 2026-09-26).** Bis 2026-09-23 blieb der Stub absichtlich außerhalb
-  von Luraph (eine pro Zielresource vervielfachte VM konnte den ersten Broker-Request verzögern
-  oder verschlucken und `Awaiting scripts` verursachen) — diese Ausnahme ist aufgehoben. Panel und
-  Release-API prüfen den Datei-Obfuskationsstatus entsprechend für alle Lua-Dateien außer
-  `fxmanifest.lua` (`Panel/packages/types/src/lua-obfuscation.ts`, `scripts/build-resource.mjs`s
-  `LURAPH_FILES_REL`). Unverändert bleibt: der Stub enthält kein eigenes Protokoll — keine
-  Server-Events, keine Tokens, keine Prüfsummen, keine Protokoll-Kommentare
-  (`test-shared-installer.mjs`/`test-resource-artifact.mjs` pinnen das); die Logik steht im
-  obfuskierten `client.lua` bzw. `server.lua`. Wer dem Stub wieder Logik gibt, verletzt diese
-  Vorgabe. Der Stub bekam am selben Tag zusätzlich seine eigene bounded Bereitschaftsprüfung, siehe
-  „Resource-Interlock" weiter unten.
+- **`stuff/clientloader/clientloader.lua`: von Luraph zum Wails Obfuscator (Historie).** Bis
+  2026-09-23 blieb der Stub absichtlich außerhalb jeder Obfuskation (eine pro Zielresource
+  vervielfachte VM konnte den ersten Broker-Request verzögern oder verschlucken und
+  `Awaiting scripts` verursachen); am 2026-09-26 (Owner-Korrektur) wurde er wie die anderen drei
+  Lua-Dateien auf Luraph gestellt; seit 2026-11-05 läuft er wie `shared.lua` stattdessen durch den
+  Wails Obfuscator (siehe oben) — aus demselben Per-Resource-Ladekostengrund. Panel und Release-API
+  prüfen den Datei-Obfuskationsstatus für alle Lua-Dateien außer `fxmanifest.lua`
+  (`Panel/packages/types/src/lua-obfuscation.ts`: `requiresLuaObfuscation`, `WAILS_OBFUSCATED_PATHS`).
+  Unverändert bleibt: der Stub enthält kein eigenes Protokoll — keine Server-Events, keine Tokens,
+  keine Prüfsummen, keine Protokoll-Kommentare (`test-shared-installer.mjs`/
+  `test-resource-artifact.mjs` pinnen das); die Logik steht im obfuskierten `client.lua` bzw.
+  `server.lua`. Wer dem Stub wieder Logik gibt, verletzt diese Vorgabe. Der Stub hat seit 2026-09-26
+  zusätzlich seine eigene bounded Bereitschaftsprüfung, siehe „Resource-Interlock" weiter unten.
 - Der Boot-Updater aktiviert ein signiertes Bundle in zwei Phasen: exakte Snapshots der aktiven
   Dateien, bytegenau gelesene `*.wails-update-stage`-Siblings, danach einzeln byteverifizierte
   Aktivierung mit Rückwärts-Rollback bei jedem Fehler und abschließender Vollsatz-Prüfung.

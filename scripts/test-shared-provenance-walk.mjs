@@ -399,19 +399,19 @@ console.log(`provenance.check mutants (${WALK_MUTANTS.length}) are all caught: P
 
 // ---- 2. event-name records ---------------------------------------------------------------------------
 // The helpers as they were before any name memo (f879692): every call validated and compared again.
-const REFERENCE_VALID = String.raw`local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+const REFERENCE_VALID = String.raw`local validEventName = function(eventName)
     return type(eventName) == 'string'
         and #eventName >= 1
         and #eventName <= 160
         and eventName:find('[%z\r\n]') == nil
 end
 `;
-const REFERENCE_EXPORT = String.raw`local isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+const REFERENCE_EXPORT = String.raw`local isCfxLocalExportEvent = function(eventName)
     return validEventName(eventName)
         and originalStringSub(eventName, 1, 13) == '__cfx_export_'
 end
 `;
-const REFERENCE_IGNORED = String.raw`local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+const REFERENCE_IGNORED = String.raw`local isIgnoredEvent = function(eventName)
     if not validEventName(eventName) then return false end
     if ignoredEventExact[eventName] == true
         or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
@@ -464,9 +464,9 @@ const nameValidator = between(shared, "local eventNameMemo = { records = {}, cou
 const nameTables = between(shared, "local ignoredEventExact = {", "\nlocal trustedOxCallbackProtocol = originalStringLower(currentResourceName or '') == 'ox_lib'");
 const nameConstants = nameTables.slice(0, nameTables.indexOf("function eventNameMemo.describe("));
 assert.ok(nameConstants.includes("local ignoredEventPrefixes = {") && !nameConstants.includes("describe"));
-const frameworkHelper = between(shared, "local function isTrustedFrameworkCallbackEvent(eventName)", "\nlocal isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))");
-const CURRENT_EXPORT = between(shared, "local isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))", "\nlocal eventSubstitution, eventInverseSubstitution = nil, nil");
-const CURRENT_IGNORED = between(shared, "local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))", "\nlocal function installedRpcName(eventName, name)");
+const frameworkHelper = between(shared, "local function isTrustedFrameworkCallbackEvent(eventName)", "\nlocal isCfxLocalExportEvent = function(eventName)");
+const CURRENT_EXPORT = between(shared, "local isCfxLocalExportEvent = function(eventName)", "\nlocal eventSubstitution, eventInverseSubstitution = nil, nil");
+const CURRENT_IGNORED = between(shared, "local isIgnoredEvent = function(eventName)", "\nlocal function installedRpcName(eventName, name)");
 const CURRENT_RPC = between(shared, "local function installedRpcName(eventName, name)", "\nlocal clientCallerProvenance = nil");
 
 const SPECIAL_NAMES = [
@@ -812,7 +812,7 @@ for (const [label, from, to] of CALLER_MUTANTS) {
 console.log(`managedCallerInfo mutants (${CALLER_MUTANTS.length}) are all caught: PASS`);
 
 // ---- 4. observationDetailKey and the player-ped target -----------------------------------------------
-const REFERENCE_DETAIL = String.raw`local observationDetailKey = function(nativeName, detail) LPH_ATTRIBUTES(PRESET(FAST))
+const REFERENCE_DETAIL = String.raw`local observationDetailKey = function(nativeName, detail)
     if originalType(detail) == 'table' and detail.x ~= nil and detail.y ~= nil then
         return originalTostring(originalMathFloor((tonumber(detail.x) or 0) / 10)) .. ':'
             .. originalTostring(originalMathFloor((tonumber(detail.y) or 0) / 10))
@@ -832,7 +832,7 @@ const REFERENCE_DETAIL = String.raw`local observationDetailKey = function(native
     return originalTostring(detail)
 end
 `;
-const CURRENT_DETAIL = between(shared, "local observationDetailKey = function(nativeName, detail) LPH_ATTRIBUTES(PRESET(FAST))", "\nlocal vehicleStateDetail");
+const CURRENT_DETAIL = between(shared, "local observationDetailKey = function(nativeName, detail)", "\nlocal vehicleStateDetail");
 
 function detailVector(detailText) {
   return `
@@ -1017,7 +1017,7 @@ for (const [label, from, to] of SIGNATURE_MUTANTS) {
 }
 console.log(`routing signature mutants (${SIGNATURE_MUTANTS.length}) are all caught: PASS`);
 
-const REFERENCE_SCAN = String.raw`function executorGuard.scan(environment, where) LPH_ATTRIBUTES(PRESET(FAST))
+const REFERENCE_SCAN = String.raw`function executorGuard.scan(environment, where)
         if originalType(environment) ~= 'table' then return end
         for index = 1, #executorGuard.apiNames do
             local apiName = executorGuard.apiNames[index]
@@ -1032,7 +1032,7 @@ const REFERENCE_SCAN = String.raw`function executorGuard.scan(environment, where
         end
     end
 `;
-const CURRENT_SCAN = between(shared, "    function executorGuard.scan(environment, where) LPH_ATTRIBUTES(PRESET(FAST))", "\n    function executorGuard.checkThread(kind)").replace(/^ {4}/, "");
+const CURRENT_SCAN = between(shared, "    function executorGuard.scan(environment, where)", "\n    function executorGuard.checkThread(kind)").replace(/^ {4}/, "");
 
 function scanVector(scanText) {
   const factory = (label, text) => `

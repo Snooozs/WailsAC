@@ -836,7 +836,7 @@ assert.match(sharedLua, /\['onClientMapStart'\] = true/);
 assert.match(sharedLua, /\['getMapDirectives'\] = true/);
 assert.match(sharedLua, /'mapmanager:'/);
 assert.match(sharedLua, /for level = 3, 100 do/);
-assert.match(sharedLua, /local isCfxLocalExportEvent = function\(eventName\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
+assert.match(sharedLua, /local isCfxLocalExportEvent = function\(eventName\)/);
 assert.doesNotMatch(sharedLua, /trustedCfxExportLookup|scheduler\.lua'[\s\S]*708/);
 assert.match(sharedJs, /"onClientMapStart"/);
 assert.match(sharedJs, /"getMapDirectives"/);
@@ -1884,7 +1884,7 @@ assert.doesNotMatch(client, /Wails\.MenuPerms/);
 // Public operational documentation must track the actual install and authorization contracts.
 // These are deliberately source-level assertions: a stale command or over-broad bypass statement
 // is an operational/security defect even when the application still compiles.
-assert.match(publicNav, /href: "\/docs", label: "Docs"/);
+assert.match(publicNav, /href: "\/docs", label: text\.docs/);
 assert.match(appSidebar, /title: "Docs", url: "\/docs"/);
 assert.match(commandPalette, /go\("\/docs"\)/);
 assert.match(
@@ -17386,7 +17386,7 @@ lua.lua_close(preReadyLatchVm);
 // Since 2026-10-02 the tick count is INTEGRITY_WINDOW_STEPS per 2s window (thirty-two 250ms ticks per
 // period); test-watchdog-cadence.mjs pins the derivation.
 assert.match(client, /local INTEGRITY_PHASES = INTEGRITY_WINDOW_STEPS\s*\n\s*\* Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ NATIVE_SLOT_GUARD_INTERVAL_MS\)\s*\n\s*local integrityInterval = Trusted\.math\.floor\(Trusted\.WATCHDOG_SWEEP_PERIOD_MS \/ INTEGRITY_PHASES\)/);
-assert.match(client, /threadRuntime\.create\(function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)[\s\S]{0,3200}?while true do[\s\S]{0,120}?\n\s*Trusted\.Citizen\.Wait\(integrityInterval\)[\s\S]{0,480}?\n\s*local watchdogContextOk/);
+assert.match(client, /threadRuntime\.create\(function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)[\s\S]{0,3200}?while true do[\s\S]{0,120}?\n\s*Trusted\.Citizen\.Wait\(integrityWait\)[\s\S]{0,480}?\n\s*local watchdogContextOk/);
 // The two public-native walks delete entries while iterating, so they must stay on the original
 // cadence rather than resume from a cursor that a removed key would invalidate.
 // The two public-native walks are sliced by a key SNAPSHOT, not by a carried cursor. The second

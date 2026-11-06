@@ -1,8 +1,8 @@
 #!/usr/bin/env node
 // Build tooling ONLY — no resource runtime/detection logic lives here.
 //
-// Produces a production-staged copy of Wails/ in dist/Wails/. It is NOT deploy-ready until the
-// four protected Lua chunks have been replaced by their manually generated Luraph outputs.
+// Produces a production-staged copy of Wails/ in dist/Wails/. It is NOT deploy-ready until the two
+// protected Luraph Lua chunks have been replaced by their manually generated outputs.
 //
 //   node scripts/build-resource.mjs          -> prod build (obfuscates all resource JS, default)
 //   node scripts/build-resource.mjs --prod   -> same, explicit
@@ -20,20 +20,26 @@
 //     against a real connected player even unobfuscated. controlFlowFlattening/deadCode restructure
 //     execution order and are the transforms most likely to disturb that sequence, so they're left
 //     off here.
+//   - Wails/stuff/shared/shared.lua
+//     Wails/stuff/clientloader/clientloader.lua -> Wails Obfuscator (see shared-obfuscation.mjs),
+//     prod only, automatic. clientloader.lua joined shared.lua on this path 2026-11-05 (was on the
+//     manual Luraph path below until then, for the same per-resource-load-cost reason shared.lua
+//     moved off it 2026-11-02 — both are loaded into every/every-migrated customer resource
+//     individually). --legacy-luraph (renamed from --shared-luraph the same day) keeps both of them
+//     on the manual Luraph path instead; CI has no Wails Obfuscator binary, so
+//     test-resource-artifact.mjs builds this way. clientloader.lua additionally gets --rename
+//     (2026-11-06, CLIENTLOADER_OBFUSCATOR_FLAGS) on top of shared.lua's preset — safe for this one
+//     file specifically, confirmed through the real-Lua scenario matrix; shared.lua stays without it
+//     (see shared-obfuscation.mjs for both findings).
 //   - Wails/stuff/client/client.lua
-//     Wails/stuff/server/server.lua
-//     Wails/stuff/shared/shared.lua
-//     Wails/stuff/clientloader/clientloader.lua -> Luraph, MANUAL step. The user has no Luraph API
-//       key and runs these four files through Luraph's web UI by hand before a real deploy. This
-//       script copies them verbatim into dist/ and prints/writes a checklist for that manual step;
-//       it does not attempt to call Luraph. The sources are written in Luraph v15 syntax (function
-//       attributes) with a marked dev shim for unobfuscated runs; the prod build also writes the
-//       upload-ready files to dist/luraph-v15/ (the sources with the dev shim stripped, clientloader.lua
-//       verbatim). dist/Wails keeps the unobfuscated originals so a forgotten replacement is still
-//       caught by the release obfuscation check. clientloader.lua was exempted 2026-07 (a per-target
-//       Luraph VM stalled the auto clientloader's first broker request, "Awaiting scripts") - it
-//       now carries its own bounded readiness check instead (AGENTS.md, "Resource interlock") and
-//       is obfuscated like the rest (Owner correction, 2026-09-26).
+//     Wails/stuff/server/server.lua -> Luraph, MANUAL step. The user has no Luraph API key and runs
+//       these two files through Luraph's web UI by hand before a real deploy (plus shared.lua and
+//       clientloader.lua too, under --legacy-luraph). This script copies them verbatim into dist/
+//       and prints/writes a checklist for that manual step; it does not attempt to call Luraph. The
+//       sources are written in Luraph v15 syntax (function attributes) with a marked dev shim for
+//       unobfuscated runs; the prod build also writes the upload-ready files to dist/luraph-v15/
+//       (the sources with the dev shim stripped). dist/Wails keeps the unobfuscated originals so a
+//       forgotten replacement is still caught by the release obfuscation check.
 //
 // This script does NOT sync anything to the FVM test server — that existing workflow
 // (raw Wails/ -> resources/Wails/ for fast iteration) is unaffected and unrelated to dist/.
@@ -44,6 +50,7 @@ import fs from "node:fs";
 import { builtinModules } from "node:module";
 import { build as esbuild } from "esbuild";
 import JsConfuser from "js-confuser";
+import { CLIENTLOADER_OBFUSCATOR_FLAGS, DEFAULT_OBFUSCATOR_FLAGS, defaultObfuscatorBin, obfuscateWithWailsObfuscator } from "./shared-obfuscation.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -64,11 +71,17 @@ const BROWSER_JS_RELS = [
 const SHARED_JS_RELS = [
   path.join("stuff", "shared", "shared.js"),
 ];
+const SHARED_LUA_REL = path.join("stuff", "shared", "shared.lua");
+const CLIENTLOADER_LUA_REL = path.join("stuff", "clientloader", "clientloader.lua");
+// Both shared.lua and clientloader.lua go through the Wails Obfuscator by default (see
+// shared-obfuscation.mjs), not Luraph; --legacy-luraph (renamed from --shared-luraph 2026-11-05,
+// now that clientloader.lua joined shared.lua on this path) falls back to the old all-manual-Luraph
+// flow for both — CI has no Wails Obfuscator binary, so test-resource-artifact.mjs builds this way.
+const LEGACY_LURAPH = process.argv.includes("--legacy-luraph");
 const LURAPH_FILES_REL = [
   path.join("stuff", "client", "client.lua"),
   path.join("stuff", "server", "server.lua"),
-  path.join("stuff", "shared", "shared.lua"),
-  path.join("stuff", "clientloader", "clientloader.lua"),
+  ...(LEGACY_LURAPH ? [SHARED_LUA_REL, CLIENTLOADER_LUA_REL] : []),
 ];
 const RUNTIME_STATE_RELS = new Set([
   path.normalize(path.join("stuff", "server", ".offline-ban-spool.json")),
@@ -303,20 +316,17 @@ ingress.js (including its bundled, pure-JS ws runtime), shared.js and ui.js (whi
 the secure-transport browser runtime) in this dist/ folder have ALREADY been obfuscated
 automatically (js-confuser).
 
-The four protected Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
+shared.lua and clientloader.lua are obfuscated automatically by Wails Obfuscator (the Wails-Obfuscator repo,
+banner kept), unless this build ran with --legacy-luraph.
+
+The protected Lua files below are still the VERBATIM source copies. Luraph is a paid web-based
 service (no local API key configured for this build), so obfuscating them is a manual step:
 
-  [ ] stuff/client/client.lua
-  [ ] stuff/server/server.lua
-  [ ] stuff/shared/shared.lua
-  [ ] stuff/clientloader/clientloader.lua
+__FILE_CHECKLIST__
 
 Luraph v15 inputs were generated automatically by this build:
 
-  dist/luraph-v15/client.lua
-  dist/luraph-v15/server.lua
-  dist/luraph-v15/shared.lua
-  dist/luraph-v15/clientloader.lua
+__V15_LIST__
 
 Steps:
   1. Upload each file from dist/luraph-v15/ (NOT the dist/Wails copies: those still carry the dev shim,
@@ -335,11 +345,8 @@ Steps:
      before shipping - sanity-check in a local test server first.
   3. Download the obfuscated output for each file and REPLACE the corresponding verbatim file
      in this dist/Wails/ folder (same relative path, same filename):
-       dist/Wails/stuff/client/client.lua
-       dist/Wails/stuff/server/server.lua
-       dist/Wails/stuff/shared/shared.lua
-       dist/Wails/stuff/clientloader/clientloader.lua
-  4. Only after all four replacements are done is dist/Wails/ actually deploy-ready.
+__REPLACE_LIST__
+  4. Only after all replacements are done is dist/Wails/ actually deploy-ready.
 
 Do not deploy dist/Wails/ with the verbatim .lua files still in place — that ships unobfuscated
 client/server logic.
@@ -407,14 +414,15 @@ async function main() {
 
   // Upload-ready Luraph v15 files: the sources with the marked dev shim (it defines the attribute calls
   // for unobfuscated runs, and v15 reserves those names) stripped out. The v15 syntax itself is already
-  // in the sources. A missing shim marker or a leftover v14 macro aborts the build.
+  // in the sources. A missing shim marker or a leftover v14 macro aborts the build (under --legacy-luraph,
+  // clientloader.lua and shared.lua carry no attributes and are copied as they are).
   fs.rmSync(V15_DIR, { recursive: true, force: true });
   fs.mkdirSync(V15_DIR, { recursive: true });
   const DEV_SHIM = /-- BEGIN LPH DEV SHIM[^\n]*\n[\s\S]*?-- END LPH DEV SHIM\r?\n/;
   for (const relativePath of LURAPH_FILES_REL) {
     const name = path.basename(relativePath);
     const verbatim = fs.readFileSync(path.join(OUT_DIR, relativePath), "utf8");
-    if (name === "clientloader.lua") {
+    if (name === "clientloader.lua" || name === "shared.lua") {
       fs.writeFileSync(path.join(V15_DIR, name), verbatim);
       continue;
     }
@@ -429,7 +437,26 @@ async function main() {
     fs.writeFileSync(path.join(V15_DIR, name), upload);
   }
 
-  fs.writeFileSync(path.join(OUT_DIR, "OBFUSCATION-TODO.txt"), OBFUSCATION_TODO_TEXT, "utf8");
+  if (!LEGACY_LURAPH) {
+    const bin = process.env.WAILS_OBFUSCATOR_BIN || defaultObfuscatorBin(REPO_ROOT);
+    // clientloader.lua gets --rename on top of the shared.lua preset (see shared-obfuscation.mjs for why
+    // that is safe for this one file and not for shared.lua).
+    for (const [rel, label, flags] of [
+      [SHARED_LUA_REL, "shared.lua", DEFAULT_OBFUSCATOR_FLAGS],
+      [CLIENTLOADER_LUA_REL, "clientloader.lua", CLIENTLOADER_OBFUSCATOR_FLAGS],
+    ]) {
+      const targetPath = path.join(OUT_DIR, rel);
+      const source = fs.readFileSync(targetPath, "utf8");
+      fs.writeFileSync(targetPath, obfuscateWithWailsObfuscator(source, { bin, flags, label }));
+    }
+  }
+
+  const todoNames = LURAPH_FILES_REL.map((rel) => rel.split(path.sep).join("/"));
+  const todoText = OBFUSCATION_TODO_TEXT
+    .replace("__FILE_CHECKLIST__", todoNames.map((rel) => `  [ ] ${rel}`).join("\n"))
+    .replace("__V15_LIST__", LURAPH_FILES_REL.map((rel) => `  dist/luraph-v15/${path.basename(rel)}`).join("\n"))
+    .replace("__REPLACE_LIST__", todoNames.map((rel) => `       dist/Wails/${rel}`).join("\n"));
+  fs.writeFileSync(path.join(OUT_DIR, "OBFUSCATION-TODO.txt"), todoText, "utf8");
 
   console.log("=".repeat(70));
   console.log("WAILS RESOURCE BUILD — PROD MODE");
@@ -439,6 +466,10 @@ async function main() {
   console.log(`Files copied: ${fileCount}`);
   console.log("ingress.js bundled + obfuscated: yes (ws embedded, js-confuser target=node)");
   console.log("shared.js obfuscated: yes (js-confuser universal CFX/Node subset)");
+  console.log(LEGACY_LURAPH
+    ? "shared.lua / clientloader.lua: left for the manual Luraph step (--legacy-luraph)"
+    : `shared.lua obfuscated: yes (Wails Obfuscator, ${DEFAULT_OBFUSCATOR_FLAGS.join(" ")})\n`
+      + `clientloader.lua obfuscated: yes (Wails Obfuscator, ${CLIENTLOADER_OBFUSCATOR_FLAGS.join(" ")})`);
   console.log(`ui.js (incl. secure-transport runtime) obfuscated: yes (js-confuser, target=browser)`);
   console.log("");
   console.log("!".repeat(70));
@@ -453,7 +484,7 @@ async function main() {
   }
   console.log("");
   console.log(`See ${path.join("dist", "Wails", "OBFUSCATION-TODO.txt")} for the full checklist.`);
-  console.log("Do NOT deploy dist/Wails/ until all four files above have been replaced.");
+  console.log(`Do NOT deploy dist/Wails/ until all ${LURAPH_FILES_REL.length} files above have been replaced.`);
   console.log("!".repeat(70));
 }
 

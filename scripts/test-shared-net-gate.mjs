@@ -27,10 +27,10 @@ const handlerGate = {
                 and foreignLocalDispatchBlocked(eventName)`,
 };
 const nativeCheck = {
-  shipped: `        function dynamicGuard.checkNative(nativeName) LPH_ATTRIBUTES(PRESET(FAST))
+  shipped: `        function dynamicGuard.checkNative(nativeName)
             reportDynamicGuard(nativeName, nativeName, false, false)
         end`,
-  frozen: `        function dynamicGuard.checkNative(nativeName) LPH_ATTRIBUTES(PRESET(FAST))
+  frozen: `        function dynamicGuard.checkNative(nativeName)
             if dynamicGuard.due(nativeName, 250) then
                 reportDynamicGuard(nativeName, nativeName, false, false)
             end

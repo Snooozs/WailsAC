@@ -65,7 +65,7 @@ assert.match(sharedLua, /originalType\(originalWait\) == 'function'/);
 assert.match(sharedLua, /originalCreateThread\(function\(\)[\s\S]*originalWait\(1000\)/);
 assert.doesNotMatch(sharedLua, /^\s*(?:CreateThread|Wait)\s*\(/m,
   "the installed Lua heartbeat must not return to mutable scheduler globals");
-assert.match(sharedLua, /local observationDetailKey = function\(nativeName, detail\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
+assert.match(sharedLua, /local observationDetailKey = function\(nativeName, detail\)/);
 assert.match(sharedLua, /previous\.detail == detailKey/);
 assert.match(sharedLua, /RegisterInstalledEventBridge/);
 // The Lua route no longer asks a policy whether a client event was legitimate: it is tokenized, so
@@ -108,7 +108,7 @@ assert.match(sharedLua, /originalRawget\(_G, 'source'\) ~= 65535/);
 assert.match(sharedLua, /localEventDispatchActive\[eventName\] = true/);
 assert.doesNotMatch(sharedLua, /^\s*Trigger(?:LatentServer|Server)?EventInternal\s*=/m);
 assert.doesNotMatch(sharedLua, /validatedDispatchTick/);
-assert.match(sharedLua, /local dispatchProtectedEvent = function\(eventName, \.\.\.\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
+assert.match(sharedLua, /local dispatchProtectedEvent = function\(eventName, \.\.\.\)/);
 assert.match(sharedLua, /originalCitizenCreateThreadNow\(function\(\)/);
 assert.doesNotMatch(sharedLua, /pendingInstalledServerEvents|queueInstalledServerEvent/);
 assert.match(sharedLua, /local function authorizeAndDispatchInstalledServerEvent/);
@@ -181,7 +181,7 @@ assert.match(sharedJs, /const crossReferencedResources = new Set\(\);/,
   "the installer must derive shim providers from @-references across all manifests");
 assert.match(sharedJs, /&& !clientLoaderBlacklist\.has\(normalizedName\)/,
   "the owner's blacklist must gate Auto Clientloader conversion");
-assert.match(sharedLua, /local isCfxLocalExportEvent = function\(eventName\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
+assert.match(sharedLua, /local isCfxLocalExportEvent = function\(eventName\)/);
 assert.match(sharedJs, /function isCfxLocalExportEvent/);
 assert.doesNotMatch(sharedLua, /\n\s*'__cfx_export_',/,
   "the generic Cfx export prefix must never bypass Lua network-event authorization");
@@ -2682,20 +2682,20 @@ assert.deepEqual(luaDeclaredLibraryFileResults, [
 ], "a file of a declared external resource creates an intent only when it is readable and its call line names the native");
 
 const frameworkIgnoreHelper = rpcBlock('local function isTrustedFrameworkCallbackEvent(eventName)',
-  '\nlocal isCfxLocalExportEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))');
-const ignoredEventHelper = rpcBlock('local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))', '\nlocal function installedRpcName(eventName, name)');
+  '\nlocal isCfxLocalExportEvent = function(eventName)');
+const ignoredEventHelper = rpcBlock('local isIgnoredEvent = function(eventName)', '\nlocal function installedRpcName(eventName, name)');
 assert.equal([...rpcSource.matchAll(/isTrustedFrameworkCallbackEvent\(/g)].length, 2,
   'the framework helper must have only the guarded caller');
 // Frozen copy of the helpers as they were before the per-name record memo (2985d1f). The new code must
 // answer, export and inspect the stack exactly like this; it may only do less work for the same event.
-const referenceValidEventName = `local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+const referenceValidEventName = `local validEventName = function(eventName)
     return type(eventName) == 'string'
         and #eventName >= 1
         and #eventName <= 160
         and eventName:find('[%z\\r\\n]') == nil
 end`;
 const referenceEventNameMemo = `local eventNameMemo = { prefixes = {}, prefixCount = 0, exports = {}, exportCount = 0 }
-function eventNameMemo.ignoredByPrefix(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+function eventNameMemo.ignoredByPrefix(eventName)
     local matched = eventNameMemo.prefixes[eventName]
     if matched ~= nil then return matched end
     matched = false
@@ -2711,7 +2711,7 @@ function eventNameMemo.ignoredByPrefix(eventName) LPH_ATTRIBUTES(PRESET(FAST))
     eventNameMemo.prefixCount = eventNameMemo.prefixCount + 1
     return matched
 end`;
-const referenceIgnoredHead = `local isIgnoredEvent = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))
+const referenceIgnoredHead = `local isIgnoredEvent = function(eventName)
     if not validEventName(eventName) then return false end
     if ignoredEventExact[eventName] == true
         or ((trustedOxCallbackProtocol or trustedXlibCallbackProtocol)
@@ -2779,8 +2779,8 @@ const frameworkIgnoreGateResults = runLuaVector(`
     local originalExports = exports
     local ignore
     if previous then
-      ${referenceValidEventName.replace('local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))',
-        'local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))\n    counters.valid = counters.valid + 1')
+      ${referenceValidEventName.replace('local validEventName = function(eventName)',
+        'local validEventName = function(eventName)\n    counters.valid = counters.valid + 1')
         .replace('eventName:find(', 'validationFind(eventName, ')}
       ${ignoredEventConstants}
       ${referenceEventNameMemo}
@@ -2789,8 +2789,8 @@ const frameworkIgnoreGateResults = runLuaVector(`
       ${referenceIgnoredEventHelper}
       ignore = isIgnoredEvent
     else
-      ${rpcValidator.replace('local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))',
-        'local validEventName = function(eventName) LPH_ATTRIBUTES(PRESET(FAST))\n    counters.valid = counters.valid + 1')}
+      ${rpcValidator.replace('local validEventName = function(eventName)',
+        'local validEventName = function(eventName)\n    counters.valid = counters.valid + 1')}
       ${ignoredEventTables}
       ${frameworkIgnoreHelper.replace('local function isTrustedFrameworkCallbackEvent(eventName)',
         'local function isTrustedFrameworkCallbackEvent(eventName)\n    counters.helper = counters.helper + 1')}
@@ -3887,12 +3887,12 @@ for (const [action, nativeNames] of Object.entries(legacyActionMappings)) {
   }
 }
 
-// Pass-through layer vs decisions. Owner call 2026-10-22 (after Luraph support called VM(NONE) practically
-// unobfuscated): shared.lua has no VM(NONE) function at all; the layer every event, thread start and hooked
-// native runs through uses PRESET(FAST). A pass-through never tail-calls into code that runs provenance.check:
-// that walk skips its callsite check when the outermost shared.lua frame was tail-called.
+// Pass-through layer vs decisions. shared.lua carries no Luraph attribute, macro or dev shim at all (owner call
+// 2026-11-05: the file is obfuscated by the Wails Obfuscator, which reads none of them). A pass-through never
+// tail-calls into code that runs provenance.check: that walk skips its callsite check when the outermost
+// shared.lua frame was tail-called.
 {
-  assert.doesNotMatch(sharedLua, /LPH_ATTRIBUTES\(VM\(NONE\)\)/, "shared.lua ships into every customer resource and has no VM(NONE) function");
+  assert.doesNotMatch(sharedLua, /LPH_|\bPRESET\(|\bVM\(|ERROR_HANDLING|LPH DEV SHIM/, "shared.lua carries no Luraph attribute, macro or dev shim");
   for (const name of [
     "managedCallerInfo", "sendObservation", "injectedLocalTriggerBlocked", "reportInjectedCall",
     "foreignLocalDispatchBlocked", "triggerNetEventLocally", "sendManagedServerEvent",
@@ -3901,38 +3901,30 @@ for (const [action, nativeNames] of Object.entries(legacyActionMappings)) {
     "installedResourceCrossResourceLocalCallback", "authorizeInstalledServerEvent",
     "dispatchInstalledServerEvent", "bootstrapServerSend",
   ]) {
-    assert.match(sharedLua, new RegExp(`local function ${name}\\(`), `${name} must stay a virtualized local function`);
+    assert.match(sharedLua, new RegExp(`local function ${name}\\(`), `${name} must stay a local function`);
   }
   for (const name of [
     "provenance.check", "provenance.classify", "provenance.frameVerdict", "provenance.callsite",
     "provenance.judgeFunction", "executorGuard.checkThread", "executorGuard.scan", "executorGuard.report",
     "slotWatch.check",
   ]) {
-    assert.match(sharedLua, new RegExp(`function ${name.replace(".", "\\.")}\\(`), `${name} must stay virtualized`);
+    assert.match(sharedLua, new RegExp(`function ${name.replace(".", "\\.")}\\(`), `${name} must stay a function of its own`);
   }
-  assert.match(sharedLua, /generateRoutingSignature = function\(\)/, "the routing signature stays virtualized");
-  // The two guards that run in every instrumented resource every 5s carry PRESET(FAST) (owner decision
-  // 2026-10-09): they stay in the VM with lighter security passes. They must never become VM(NONE);
-  // the judgement of a changed slot stays fully virtualized.
-  assert.match(sharedLua, /function slotWatch\.check\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
-  assert.match(sharedLua, /function executorGuard\.scan\(environment, where\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
-  assert.match(sharedLua, /function slotWatch\.judge\(group, index, current\)\n/, "the slot judgement carries no attribute");
+  assert.match(sharedLua, /generateRoutingSignature = function\(\)/, "the routing signature stays a function of its own");
+  assert.match(sharedLua, /function slotWatch\.check\(\)/);
+  assert.match(sharedLua, /function executorGuard\.scan\(environment, where\)/);
+  assert.match(sharedLua, /function slotWatch\.judge\(group, index, current\)\n/, "the slot judgement stays a function of its own");
   assert.doesNotMatch(
     sharedLua,
     /return (?:reportInjectedCall|executorGuard\.checkThread|sendObservation|observe|injectedLocalTriggerBlocked)\(/,
     "a pass-through must call the guards as statements, never as tail calls",
   );
-  // v15: the dev shim (marked, stripped from the Luraph upload by the build) defines the attribute
-  // calls for unobfuscated runs and must sit ahead of the file-level attribute and of every attribute call.
-  assert.match(sharedLua, /-- BEGIN LPH DEV SHIM[^\n]*\n(?:--[^\n]*\n)*if not LPH_OBFUSCATED then\n[\s\S]*?LPH_ATTRIBUTES = function\(\) end[\s\S]*?\nend\n-- END LPH DEV SHIM\nLPH_ATTRIBUTES\(ERROR_HANDLING\(false\)\)\n/,
-    "the unobfuscated build needs the dev shim, then the file-level attribute, before anything else runs");
-  assert.ok(sharedLua.indexOf("LPH_ATTRIBUTES = function") < sharedLua.indexOf("LPH_ATTRIBUTES(PRESET(FAST))"),
-    "the shim must precede every attribute call");
+  assert.ok(sharedLua.startsWith("local isServer = IsDuplicityVersion()\n"), "shared.lua starts with real code, no header ahead of it");
   // The once-a-second driver and the WailsIsAlive answer are pass-through; the scan and the slot
   // watch they schedule are called as statements.
-  assert.match(sharedLua, /originalCreateThread\(function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)\s*local tick = 0/,
+  assert.match(sharedLua, /originalCreateThread\(function\(\)\s*local tick = 0/,
     "the shared driver loop is pass-through layer");
-  assert.match(sharedLua, /originalExports\('WailsIsAlive', function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)/);
+  assert.match(sharedLua, /originalExports\('WailsIsAlive', function\(\)/);
   assert.match(sharedLua, /\n\s*executorGuard\.scan\(executorGuard\.resourceGlobals, 'global'\)\n/);
   assert.match(sharedLua, /if tick % 5 == 2 then slotWatch\.check\(\) end/);
 }

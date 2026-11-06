@@ -259,7 +259,7 @@ assert.match(sharedLua, /weaponHash = weaponHash, value = value/);
 // argument pickers since 2026-10-02.
 assert.match(sharedLua, /installHook\('RequestStreamedTextureDict', 'ui', nil, hookArgument\.first\)/);
 assert.match(sharedLua, /installHook\(nativeName, 'voice', nil, hookArgument\.first\)/);
-assert.match(sharedLua, /first = function\(value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return value end,\s*\n\s*second = function\(_, value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return value end,\s*\n\s*third = function\(_, _, value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return value end,\s*\n\s*fourth = function\(_, _, _, value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return value end,\s*\n\s*fifth = function\(_, _, _, _, value\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return value end,\s*\n\s*yes = function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return true end,\s*\n\s*no = function\(\) LPH_ATTRIBUTES\(PRESET\(FAST\)\) return false end,/);
+assert.match(sharedLua, /first = function\(value\) return value end,\s*\n\s*second = function\(_, value\) return value end,\s*\n\s*third = function\(_, _, value\) return value end,\s*\n\s*fourth = function\(_, _, _, value\) return value end,\s*\n\s*fifth = function\(_, _, _, _, value\) return value end,\s*\n\s*yes = function\(\) return true end,\s*\n\s*no = function\(\) return false end,/);
 assert.match(sharedJs, /wrapEntityIntent\("AddExplosion"/);
 assert.match(sharedJs, /\(weaponHash, value\) => \(\{ weaponHash, value \}\)/);
 assert.match(sharedLua, /RenderScriptCams'.*toggle = render, ease = ease, easeTime = easeTime/s);
@@ -1205,7 +1205,7 @@ assert.doesNotMatch(sharedTypes, /AntiMovementStateAbuse/);
   // answers false while the switch is off, so the switch read changes nothing but the cost.
   assert.match(sharedLua, /local function injectedLocalTriggerBlocked\(eventName\)\s*if not wailsRuntimeExportsReady or not installedGuardSwitches\.codeInjection/);
   assert.match(sharedLua, /if record == false then return nil end\s*if \(record ~= true and record\.export\) or isIgnoredEvent\(eventName\) then\s*return originalTriggerEvent\(eventName, \.\.\.\)\s*end\s*if installedGuardSwitches\.codeInjection and injectedLocalTriggerBlocked\(eventName\) then\s*return nil\s*end/);
-  assert.match(sharedLua, /if guardOnly and type\(originalTriggerEvent\) == 'function' then\s*TriggerEvent = function\(eventName, \.\.\.\) LPH_ATTRIBUTES\(PRESET\(FAST\)\)\s*if originalType\(eventName\) == 'string' and not isCfxLocalExportEvent\(eventName\)\s*and installedGuardSwitches\.codeInjection\s*and injectedLocalTriggerBlocked\(eventName\)/);
+  assert.match(sharedLua, /if guardOnly and type\(originalTriggerEvent\) == 'function' then\s*TriggerEvent = function\(eventName, \.\.\.\)\s*if originalType\(eventName\) == 'string' and not isCfxLocalExportEvent\(eventName\)\s*and installedGuardSwitches\.codeInjection\s*and injectedLocalTriggerBlocked\(eventName\)/);
 }
 
 // A weapon handed over by injected code must not mint an attribution while AntiCodeInjection is on.

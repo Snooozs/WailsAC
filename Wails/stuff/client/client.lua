@@ -3001,6 +3001,8 @@ trustedWailsTable.Native = setmetatable({}, nativeProxyMetatable)
 local Native = trustedWailsTable.Native
 local NATIVE_SLOT_GUARD_INTERVAL_MS = 10000
 Trusted.WATCHDOG_SWEEP_PERIOD_MS = 10000
+Trusted.WATCHDOG_BOOT_STEP_MS = 250
+Trusted.WATCHDOG_BOOT_WINDOWS = 5
 local trustedBanPlayer = nil
 local trustedTransport = nil
 local trustedIsEnabled = nil
@@ -3087,6 +3089,8 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
     local INTEGRITY_PHASES = INTEGRITY_WINDOW_STEPS
         * Trusted.math.floor(Trusted.WATCHDOG_SWEEP_PERIOD_MS / NATIVE_SLOT_GUARD_INTERVAL_MS)
     local integrityInterval = Trusted.math.floor(Trusted.WATCHDOG_SWEEP_PERIOD_MS / INTEGRITY_PHASES)
+    local integrityWait = Trusted.WATCHDOG_BOOT_STEP_MS
+    local integrityBootTicks = INTEGRITY_WINDOW_STEPS * Trusted.WATCHDOG_BOOT_WINDOWS
     local integrityPhase = 0
     local integrityWindowOk = true
     local integrityEmptySet = {}
@@ -3094,8 +3098,12 @@ threadRuntime.create(function() LPH_ATTRIBUTES(PRESET(FAST))
     local publicBackingKeys, publicBackingKeyCount = {}, 0
     while true do
         if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
-        Trusted.Citizen.Wait(integrityInterval)
+        Trusted.Citizen.Wait(integrityWait)
         if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('globalIntegrityWatchdog') end
+        if integrityBootTicks > 0 then
+            integrityBootTicks = integrityBootTicks - 1
+            if integrityBootTicks == 0 then integrityWait = integrityInterval end
+        end
         local phase = integrityPhase
         integrityPhase = (integrityPhase + 1) % INTEGRITY_PHASES
         local step = phase % INTEGRITY_WINDOW_STEPS
@@ -4303,6 +4311,8 @@ local function initNativeExecValidation()
             * Trusted.math.floor(Trusted.WATCHDOG_SWEEP_PERIOD_MS / NATIVE_SLOT_GUARD_INTERVAL_MS)
         local AUDIT_SLICES = Trusted.math.floor(SWEEP_PHASES / 2)
         local sweepInterval = Trusted.math.floor(Trusted.WATCHDOG_SWEEP_PERIOD_MS / SWEEP_PHASES)
+        local sweepWait = Trusted.WATCHDOG_BOOT_STEP_MS
+        local sweepBootTicks = SWEEP_WINDOW_STEPS * Trusted.WATCHDOG_BOOT_WINDOWS
         local sweepBudget = 0
         for _ in Trusted.pairs(wrappedNativeWrappers) do sweepBudget = sweepBudget + 1 end
         sweepBudget = Trusted.math.floor(sweepBudget / SWEEP_PHASES) + 1
@@ -4324,8 +4334,12 @@ local function initNativeExecValidation()
         local auditMirrorKeys, auditMirrorKeyCount = {}, 0
         while true do
             if Trusted.PROFILER_SCOPES_ANY then Trusted.profilerScopeEnd() end
-            Trusted.Citizen.Wait(sweepInterval)
+            Trusted.Citizen.Wait(sweepWait)
             if Trusted.PROFILER_SCOPES then Trusted.profilerScopeBegin('nativeExecWatchdog') end
+            if sweepBootTicks > 0 then
+                sweepBootTicks = sweepBootTicks - 1
+                if sweepBootTicks == 0 then sweepWait = sweepInterval end
+            end
             local windowStep = sweepPhase % SWEEP_WINDOW_STEPS
             local executionContextOk = windowStep == SWEEP_WINDOW_STEPS - 1
                 and clearCurrentDebugHook('native-exec-watchdog')

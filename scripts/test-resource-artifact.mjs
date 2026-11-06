@@ -392,6 +392,7 @@ const luraphPaths = [
   "stuff/client/client.lua",
   "stuff/server/server.lua",
   "stuff/shared/shared.lua",
+  "stuff/clientloader/clientloader.lua",
 ];
 // The development test bridge executes Lua sent by a local agent inside a game client. It lives
 // outside Wails/ and must never be pulled into a build.
@@ -407,11 +408,13 @@ if (fs.existsSync(artifactRoot)) {
 
 const bootstrapPath = "stuff/clientloader/clientloader.lua";
 // clientloader.lua was exempted from Luraph 2026-07 (a per-target VM stalled the auto
-// clientloader's first broker request, "Awaiting scripts"). It now carries its own bounded
-// readiness check (AGENTS.md, "Resource interlock") instead and is obfuscated like the rest
-// (Owner correction, 2026-09-26) - so it belongs in the manual checklist like every other Lua file.
+// clientloader's first broker request, "Awaiting scripts"), put on Luraph like every other Lua
+// file 2026-09-26, then moved to the Wails Obfuscator 2026-11-05 for the same per-resource-load
+// cost reason as shared.lua (scripts/shared-obfuscation.mjs). It only joins the manual Luraph
+// checklist under --legacy-luraph, same as shared.lua.
+assert.match(buildScript, /const CLIENTLOADER_LUA_REL = path\.join\("stuff", "clientloader", "clientloader\.lua"\)/);
 const luraphListBlock = blockBetween(buildScript, "const LURAPH_FILES_REL = [", "const RUNTIME_STATE_RELS");
-assert.match(luraphListBlock, /path\.join\("stuff", "clientloader", "clientloader\.lua"\)/);
+assert.match(luraphListBlock, /\.\.\.\(LEGACY_LURAPH \? \[SHARED_LUA_REL, CLIENTLOADER_LUA_REL\] : \[\]\)/);
 assert.doesNotMatch(buildScript, /clientloader\/clientloader\.lua must remain verbatim/);
 
 // The bootstrap's request loop must arm its deadline before the first request, not on the first
@@ -503,7 +506,9 @@ const sourceLuaHashes = () => Object.fromEntries(
 let stableSourceHashes = null;
 for (let attempt = 1; attempt <= 3; attempt += 1) {
   const hashesBeforeBuild = sourceLuaHashes();
-  const build = spawnSync(process.execPath, ["scripts/build-resource.mjs"], {
+  // --legacy-luraph: CI has no Wails Obfuscator binary; the obfuscated shared.lua/clientloader.lua are pinned by
+  // test-shared-obfuscated.mjs.
+  const build = spawnSync(process.execPath, ["scripts/build-resource.mjs", "--legacy-luraph"], {
     cwd: repoRoot,
     encoding: "utf8",
     maxBuffer: 16 * 1024 * 1024,
