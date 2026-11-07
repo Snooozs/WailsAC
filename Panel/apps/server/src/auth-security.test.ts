@@ -9,6 +9,7 @@ vi.hoisted(() => {
 
 import {
   auth,
+  deriveCrossSubDomainCookieDomain,
   discordUsername,
   isSelfServiceUsernameWrite,
   privilegedUserAdditionalFields,
@@ -183,5 +184,36 @@ describe("Two-factor password checks", () => {
   it("only asks for a password when the account has one", async () => {
     const context = await auth.$context;
     expect(context.getPlugin("two-factor")?.options?.allowPasswordless).toBe(true);
+  });
+});
+
+describe("Cross-subdomain session cookie domain", () => {
+  it("shares the apex domain of the first trusted web origin", () => {
+    expect(deriveCrossSubDomainCookieDomain(["https://wailsac.eu", "https://www.wailsac.eu"]))
+      .toBe(".wailsac.eu");
+  });
+
+  it("stays off for local/dev origins so local cookies behave as before", () => {
+    expect(deriveCrossSubDomainCookieDomain(["http://localhost:3000"])).toBeNull();
+    expect(deriveCrossSubDomainCookieDomain(["http://foo.localhost:3000"])).toBeNull();
+  });
+
+  it("stays off for a bare IP literal origin", () => {
+    expect(deriveCrossSubDomainCookieDomain(["http://127.0.0.1:3000"])).toBeNull();
+  });
+
+  it("stays off when there is no configured origin at all", () => {
+    expect(deriveCrossSubDomainCookieDomain([])).toBeNull();
+  });
+
+  it("the running auth instance actually enables it for the production-shaped origin configured in this test run", async () => {
+    const context = await auth.$context;
+    const domain = deriveCrossSubDomainCookieDomain(auth.options.trustedOrigins as string[]);
+    const crossSubDomainCookies = context.options.advanced?.crossSubDomainCookies;
+    if (domain) {
+      expect(crossSubDomainCookies).toMatchObject({ enabled: true, domain });
+    } else {
+      expect(crossSubDomainCookies).toMatchObject({ enabled: false });
+    }
   });
 });

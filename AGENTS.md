@@ -90,6 +90,14 @@ Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventio
   Entscheidung, damit Seed-Skript und Server dieselbe, selbst kontrollierte Hash-Logik nutzen.
 - **better-auth-Handler vor `express.json()` mounten** (`apps/server/src/index.ts`) – better-auth
   braucht den rohen Request-Body, `express.json()` würde ihn vorher konsumieren.
+- **Session-Cookie ist seit 2026-11-07 bewusst cross-subdomain geteilt (Pentest-Fund F-02).**
+  `apps/server/src/auth.ts`s `advanced.crossSubDomainCookies` ist in Produktion an
+  (`deriveCrossSubDomainCookieDomain` leitet `.wailsac.eu` aus dem ersten `WEB_ORIGIN`-Eintrag ab,
+  bleibt für `localhost`/IP-Hosts aus) – ohne das kann `apps/web/proxy.ts` das Cookie gar nicht
+  sehen (es wird von `api.wailsac.eu` gesetzt) und `/dashboard/*` lieferte unauthentifiziert HTTP 200
+  statt 401/Redirect. Die eigentliche Autorisierung bleibt serverseitig bei jedem Datenabruf; der
+  Proxy prüft nur, ob überhaupt ein Session-Cookie existiert, bevor er die Seite rendert. Nicht ohne
+  neuen Grund zurück auf `{ enabled: false }` stellen, sonst öffnet sich dieselbe Lücke wieder.
 - **ABSOLUTE SPERRZONE – Discord-Profilbilder nie wieder ändern.** Die Implementierung sämtlicher
   Discord-Profilbilder, insbesondere des Profilbilds unten links in der Sidebar, darf nicht mehr
   angefasst, refaktoriert, verschoben, ersetzt, „optimiert“, separat gecacht oder umgangen werden.

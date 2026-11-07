@@ -12,6 +12,30 @@ import { hydrateSessionUserAvatar } from "./lib/session-avatar.js";
 import { emitTwoFactorChange } from "./lib/auth-events.js";
 
 const trustedOrigins = getTrustedWebOrigins();
+
+/**
+ * The session cookie is set by this API's own origin (api.<domain>), so by default a browser
+ * never attaches it to a request against the separate web app's origin (<domain>) — the web
+ * app's Next.js proxy (middleware) can't see it and can only gate protected routes client-side
+ * after the page has already rendered. Sharing the cookie across subdomains via `Domain=.<domain>`
+ * lets the web app's proxy do a cheap, real auth check instead. The first trusted web origin is
+ * the apex production domain (WEB_ORIGIN="https://<domain>,..."); local/IP hosts have no
+ * subdomain hierarchy worth sharing, so cross-subdomain cookies stay off there, same as before.
+ */
+export function deriveCrossSubDomainCookieDomain(origins: string[]): string | null {
+  const [primary] = origins;
+  if (!primary) return null;
+  let hostname: string;
+  try {
+    hostname = new URL(primary).hostname;
+  } catch {
+    return null;
+  }
+  if (hostname === "localhost" || hostname.endsWith(".localhost") || /^[0-9.]+$/.test(hostname)) return null;
+  return `.${hostname}`;
+}
+
+const crossSubDomainCookieDomain = deriveCrossSubDomainCookieDomain(trustedOrigins);
 const discordClientId = process.env.DISCORD_CLIENT_ID;
 const discordClientSecret = process.env.DISCORD_CLIENT_SECRET;
 const trustedProxies = parseTrustedProxySubnets(process.env.TRUSTED_PROXY_SUBNET);
@@ -195,7 +219,9 @@ export const auth = betterAuth({
     },
   },
   advanced: {
-    crossSubDomainCookies: { enabled: false },
+    crossSubDomainCookies: crossSubDomainCookieDomain
+      ? { enabled: true, domain: crossSubDomainCookieDomain }
+      : { enabled: false },
     useSecureCookies: process.env.NODE_ENV === "production",
     ipAddress: {
       ipAddressHeaders: ["x-forwarded-for"],
