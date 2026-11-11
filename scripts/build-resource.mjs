@@ -48,6 +48,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import fs from "node:fs";
 import { builtinModules } from "node:module";
+import vm from "node:vm";
 import { build as esbuild } from "esbuild";
 import JsConfuser from "js-confuser";
 import { CLIENTLOADER_OBFUSCATOR_FLAGS, DEFAULT_OBFUSCATOR_FLAGS, defaultObfuscatorBin, obfuscateWithWailsObfuscator } from "./shared-obfuscation.mjs";
@@ -192,6 +193,36 @@ const JS_CONFUSER_SHARED_OPTIONS = {
   calculator: true,
   minify: true,
 };
+
+// js-confuser leaves multi-line template literals untouched, so these three script texts stayed readable in
+// the built ingress.js. In the prod build they become plain string literals first, which stringEncoding then
+// covers. The value is proven identical at build time (evaluated before and after); anything unexpected
+// (interpolation, a cooked template with escapes, a missing constant) fails the build.
+const FOLDED_SCRIPT_CONSTANTS = [
+  "WORKER_PERMISSION_PROBE_SOURCE",
+  "WINDOWS_WORKER_PERMISSION_REPAIR_SCRIPT",
+  "POSIX_WORKER_PERMISSION_REPAIR_SCRIPT",
+];
+
+function foldScriptLiterals(source) {
+  let folded = source;
+  for (const name of FOLDED_SCRIPT_CONSTANTS) {
+    // esbuild's minifySyntax joins neighbouring declarations (`const a = 1, NAME = ...`), so no keyword here.
+    const pattern = new RegExp(`(\\b${name}\\s*=\\s*)(String\\.raw)?\`([^\`]*)\``);
+    const match = folded.match(pattern);
+    if (!match) throw new Error(`${name}: script literal not found in ingress.js; update FOLDED_SCRIPT_CONSTANTS`);
+    const [whole, head, tag, body] = match;
+    if (body.includes("${")) throw new Error(`${name}: script literal has an interpolation and cannot be folded`);
+    if (!tag && body.includes("\\")) throw new Error(`${name}: untagged template with escapes cannot be folded safely`);
+    const original = vm.runInNewContext(`${tag ?? ""}\`${body}\``);
+    const literal = JSON.stringify(original);
+    if (typeof original !== "string" || vm.runInNewContext(literal) !== original) {
+      throw new Error(`${name}: folded literal does not evaluate to the original script`);
+    }
+    folded = folded.replace(whole, () => `${head}${literal}`);
+  }
+  return folded;
+}
 
 const NODE_BUILTINS = new Set(
   builtinModules.flatMap((name) => [name, name.replace(/^node:/, ""), `node:${name.replace(/^node:/, "")}`]),
@@ -393,7 +424,7 @@ async function main() {
   // --- prod mode ---
   for (const relativePath of SERVER_JS_RELS) {
     const targetPath = path.join(OUT_DIR, relativePath);
-    const source = fs.readFileSync(targetPath, "utf8");
+    const source = foldScriptLiterals(fs.readFileSync(targetPath, "utf8"));
     const result = await JsConfuser.obfuscate(source, JS_CONFUSER_OPTIONS);
     fs.writeFileSync(targetPath, result.code, "utf8");
   }

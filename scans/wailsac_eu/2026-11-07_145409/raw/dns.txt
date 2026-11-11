@@ -1,0 +1,107 @@
+=== A ===
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+Name:    wailsac.eu
+Addresses:  188.114.96.3
+	  188.114.97.3
+
+=== AAAA ===
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+Name:    wailsac.eu
+Addresses:  2a06:98c1:3121::3
+	  2a06:98c1:3120::3
+
+=== NS ===
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+wailsac.eu	nameserver = kirk.ns.cloudflare.com
+wailsac.eu	nameserver = jewel.ns.cloudflare.com
+=== MX ===
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+wailsac.eu	MX preference = 10, mail exchanger = mail.wailsac.eu
+=== TXT ===
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+wailsac.eu	text =
+
+	"heleket=403a8f3b"
+wailsac.eu	text =
+
+	"v=spf1 mx -all"
+wailsac.eu	text =
+
+	"google-site-verification=JVloDyzv5SdyezJEGnfCfm1Kr7_HzA0ml8dMTh85ZpM"
+=== SOA ===
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+wailsac.eu
+	primary name server = jewel.ns.cloudflare.com
+	responsible mail addr = dns.cloudflare.com
+	serial  = 2418544683
+	refresh = 10000 (2 hours 46 mins 40 secs)
+	retry   = 2400 (40 mins)
+	expire  = 604800 (7 days)
+	default TTL = 1800 (30 mins)
+=== CAA ===
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+Name:    wailsac.eu
+Addresses:  2a06:98c1:3120::3
+	  2a06:98c1:3121::3
+	  188.114.96.3
+	  188.114.97.3
+
+unknown query type: CAA
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+Name:    api.wailsac.eu
+Addresses:  2a06:98c1:3120::3
+	  2a06:98c1:3121::3
+	  188.114.97.3
+	  188.114.96.3
+
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+Name:    ingress.wailsac.eu
+Addresses:  2a06:98c1:3120::3
+	  2a06:98c1:3121::3
+	  188.114.96.3
+	  188.114.97.3
+
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+Name:    www.wailsac.eu
+Addresses:  2a06:98c1:3120::3
+	  2a06:98c1:3121::3
+	  188.114.97.3
+	  188.114.96.3
+
+Nicht autorisierende Antwort:
+Server:  UnKnown
+Address:  100.64.0.7
+
+Name:    mail.wailsac.eu
+Address:  5.175.192.21
+

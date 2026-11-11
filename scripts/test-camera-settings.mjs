@@ -138,6 +138,7 @@ Trusted.installedIntentNativeKinds, Trusted.InstalledPersistentObservationNative
 Trusted.OutfitObservationNatives = {}
 Trusted.ProvenanceCheckedObservationNatives = {CreateCam=true, CreateCamera=true, CreateCamWithParams=true, CreateCameraWithParams=true, DestroyCam=true, DestroyAllCams=true, RenderScriptCams=true}
 Trusted.InstalledProtectionStates = {}
+Trusted.InstalledStateRules = {}
 Trusted.ServerConsumedObservationNatives = {}
 ${extract(client, "    Trusted.pcall(Trusted.registerInstalledActionExport, 'ObserveInstalledAction'", "\nend\n\ndo\n    local signalInstalledRuntimeReady = Trusted.SignalInstalledRuntimeReady")}
 local function configure(list) trustedSessionState.legacyDetectionPolicy = {FreeCamWhitelist=list} end

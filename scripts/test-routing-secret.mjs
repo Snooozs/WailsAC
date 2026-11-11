@@ -807,7 +807,7 @@ for (const [name, source] of [["server.lua", serverLua], ["client.lua", clientLu
 }
 // Private routing is opt-in and stays off unless the operator sets the convar.
 assert.match(serverLua, /GetConvarInt\('wails_decoy_seed', 0\) == 1/, "off by default");
-assert.match(serverLua, /decoy_route = 'Triggered a protected server event on a decoy routing name'/, "a decoy trigger has its own reason");
+assert.match(serverLua, /decoy_route = 'Player tried to trigger server event \(V284\)'/, "a decoy trigger has its own reason");
 assert.doesNotMatch(serverLua.replace(/--[^\n]*/g, ""), /GlobalState\.wailsEventSubstitutionSeed = (?:realSeed|WailsSessionSecurityPrivate\.routingSeeds\.real)/,
   "the real seed is never published");
 const plaintextExport = serverLua.slice(serverLua.indexOf("exports('PlaintextRouteState'"), serverLua.indexOf("exports('ObserveInstalledAction'"));

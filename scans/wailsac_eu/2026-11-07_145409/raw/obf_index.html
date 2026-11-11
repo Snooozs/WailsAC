@@ -1,0 +1,398 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Wails — Lua &amp; Luau Obfuscation on a Real Bytecode VM</title>
+<meta name="description" content="Wails compiles your Lua/Luau script into an encrypted, polymorphic bytecode stream and runs it on a custom virtual machine generated fresh for every build.">
+<link rel="icon" href="assets/img/wails-logo.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="assets/css/style.css">
+<link rel="stylesheet" href="components/landing/landing.css">
+<link rel="stylesheet" href="assets/css/obfuscate-modal.css?v=6">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="shell nav">
+    <a href="#top" class="brand">
+      <img class="brand-mark" src="assets/img/wails-logo.png" alt="">
+      <span class="brand-name">WAILS</span>
+    </a>
+    <nav class="nav-links">
+      <a href="#pricing">Pricing</a>
+      <a href="#features">Protections</a>
+      <a href="#">Docs</a>
+    </nav>
+    <div class="nav-cta">
+      <a href="register" class="btn btn-primary">Get started</a>
+      <a href="login" class="btn btn-outline">Sign in</a>
+    </div>
+  </div>
+</header>
+
+<main id="top">
+
+  <!-- HERO -->
+  <section class="hero">
+    <div class="hero-bg" aria-hidden="true">
+      <div class="glow glow-a"></div>
+      <div class="glow glow-b"></div>
+      <canvas id="fx" class="fx"></canvas>
+    </div>
+
+    <div class="shell hero-inner">
+      <span class="eyebrow">Lua 5.1–5.4 · Luau · written in Rust</span>
+      <h1>A real bytecode VM.<br>Not a string shuffler.</h1>
+      <p class="lede">
+        Wails compiles your script into an encrypted, polymorphic bytecode stream and
+        executes it on a custom virtual machine generated fresh for every build.
+        Every transform is meaning-preserving — your script runs exactly the same.
+        Reading it is another story.
+      </p>
+      <div class="hero-cta">
+        <a href="#demo" class="btn btn-primary btn-lg">See it in action</a>
+        <a href="#features" class="btn btn-outline btn-lg">Explore the protections</a>
+      </div>
+
+    </div>
+
+    <svg class="hero-wave" viewBox="0 0 1440 80" preserveAspectRatio="none" aria-hidden="true">
+      <path d="M0,40 C360,90 1080,-10 1440,40 L1440,80 L0,80 Z"></path>
+    </svg>
+  </section>
+
+  <!-- LIVE DEMO -->
+  <section class="section" id="demo">
+    <div class="shell">
+      <div class="section-head">
+        <span class="kicker">Live demo</span>
+        <h2>Drag to compare</h2>
+        <p>Real output from the Wails CLI — nothing staged. On the left, a plain Lua
+          script. On the right, the exact same script after <code>--max</code>:
+          virtualized, encrypted and packed. Drag the handle or the tabs above the
+          window.</p>
+      </div>
+
+      <div class="code-window" id="codeWindow">
+        <div class="window-chrome">
+          <div class="window-tabs" role="tablist" aria-label="Compare source and obfuscated output">
+            <button class="tab active" id="tabLeft" role="tab" aria-selected="true" data-pos="4">
+              <svg viewBox="0 0 16 16" class="tab-icon"><path d="M3 2h7l3 3v9H3z" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+              unobfuscated.lua
+            </button>
+            <button class="tab" id="tabRight" role="tab" aria-selected="false" data-pos="96">
+              <svg viewBox="0 0 16 16" class="tab-icon lock"><rect x="3.5" y="7" width="9" height="6.5" rx="1.2" fill="none" stroke="currentColor" stroke-width="1.2"/><path d="M5.3 7V5.2a2.7 2.7 0 0 1 5.4 0V7" fill="none" stroke="currentColor" stroke-width="1.2"/></svg>
+              obfuscated.lua
+            </button>
+          </div>
+        </div>
+
+        <div class="compare-stage" id="compareStage" role="slider" tabindex="0"
+             aria-label="Obfuscation comparison slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50">
+
+          <div class="pane pane-clean">
+            <pre class="code-block"><code
+><span class="line"><span class="ln">1</span><span class="cd"><span class="com">-- A small sample script to try the obfuscator on.</span></span></span><span class="line"><span class="ln">2</span><span class="cd"><span class="kw">local</span> greeting <span class="op">=</span> <span class="str">"Hello"</span></span></span><span class="line"><span class="ln">3</span><span class="cd"><span class="kw">local</span> target <span class="op">=</span> <span class="str">"world"</span></span></span><span class="line"><span class="ln">4</span><span class="cd"></span></span><span class="line"><span class="ln">5</span><span class="cd"><span class="kw">local</span> <span class="kw">function</span> <span class="fn">join</span>(a, b)</span></span><span class="line"><span class="ln">6</span><span class="cd">    <span class="kw">return</span> a <span class="op">..</span> <span class="str">", "</span> <span class="op">..</span> b <span class="op">..</span> <span class="str">"!"</span></span></span><span class="line"><span class="ln">7</span><span class="cd"><span class="kw">end</span></span></span><span class="line"><span class="ln">8</span><span class="cd"></span></span><span class="line"><span class="ln">9</span><span class="cd"><span class="kw">local</span> <span class="kw">function</span> <span class="fn">countTo</span>(limit)</span></span><span class="line"><span class="ln">10</span><span class="cd">    <span class="kw">local</span> total <span class="op">=</span> <span class="num">0</span></span></span><span class="line"><span class="ln">11</span><span class="cd">    <span class="kw">for</span> i <span class="op">=</span> <span class="num">1</span>, limit <span class="kw">do</span></span></span><span class="line"><span class="ln">12</span><span class="cd">        total <span class="op">=</span> total <span class="op">+</span> i</span></span><span class="line"><span class="ln">13</span><span class="cd">    <span class="kw">end</span></span></span><span class="line"><span class="ln">14</span><span class="cd">    <span class="kw">return</span> total</span></span><span class="line"><span class="ln">15</span><span class="cd"><span class="kw">end</span></span></span><span class="line"><span class="ln">16</span><span class="cd"></span></span><span class="line"><span class="ln">17</span><span class="cd"><span class="bi">print</span>(<span class="fn">join</span>(greeting, target))</span></span><span class="line"><span class="ln">18</span><span class="cd"><span class="bi">print</span>(<span class="str">"sum 1..10 = "</span> <span class="op">..</span> <span class="fn">countTo</span>(<span class="num">10</span>))</span></span></code></pre>
+          </div>
+
+          <div class="pane pane-obf" id="paneObf">
+            <pre class="code-block code-block-obf"><code><span class="com">-- This code was Protected by Wails Obfusactor | https://obf.wailsac.eu</span>
+
+local fR0rI=5237 local B1dZ2SI="\030\249\153\054\216\077\194\107\115\136\081\063\141\058\233\117\166\056\204\081\221\182\105\065\216\004\020\035\192\227\207\050\105\132\069\146\144" local sp15Qg="\056\175\061\253\121\173\021\206\196\057\011\075\093\182\250\026\074\072\234\020\081\204\155" local YZzc="\038\106\057\204\125\049\133\231\139\129\248" local Yun="\149\229\214\017\076\168\067\181\242\197\062\052\233\201\164\242\158\186\061\011\215\134\098\214\041\007\192\246\136\176\054\024\247\216\218\077" local sbyte=string.byte local schar=string.char local tcat=table.concat local mfloor=math.floor local pUwiT7cR6={} do local zAsIIPfZL="SmrHRNB7gihqeTdIUtx26kz0/3CFJbY41VcnjP85lWaGDvsKp9OXwQ+yLEMfAouZ" for OCSm=1,64 do pUwiT7cR6[sbyte(zAsIIPfZL,OCSm)]=OCSm-1 end end local function jJt3(iZzJs) local kLGbbElva={} local nQ5X13cm=0 local E49Cx=#iZzJs local OCSm=1 while OCSm+3&lt;=E49Cx do local ZMdS=pUwiT7cR6[sbyte(iZzJs,OCSm)] local hLy3tBgVV=pUwiT7cR6[sbyte(iZzJs,OCSm+1)] local zk1=pUwiT7cR6[sbyte(iZzJs,OCSm+2)] local iO7=pUwiT7cR6[sbyte(iZzJs,OCSm+3)] nQ5X13cm=nQ5X13cm+1 kLGbbElva[nQ5X13cm]=schar(ZMdS*4+mfloor(hLy3tBgVV/16),(hLy3tBgVV%16)*16+mfloor(zk1/4),(zk1%4)*64+iO7) OCSm=OCSm+4 end local J2xMm=E49Cx-OCSm+1 if J2xMm==2 then local ZMdS=pUwiT7cR6[sbyte(iZzJs,OCSm)] local hLy3tBgVV=pUwiT7cR6[sbyte(iZzJs,OCSm+1)] nQ5X13cm=nQ5X13cm+1 kLGbbElva[nQ5X13cm]=schar(ZMdS*4+mfloor(hLy3tBgVV/16)) elseif J2xMm==3 then local ZMdS=pUwiT7cR6[sbyte(iZzJs,OCSm)] local hLy3tBgVV=pUwiT7cR6[sbyte(iZzJs,OCSm+1)] local zk1=pUwiT7cR6[sbyte(iZzJs,OCSm+2)] nQ5X13cm=nQ5X13cm+1 kLGbbElva[nQ5X13cm]=schar(ZMdS*4+mfloor(hLy3tBgVV/16),(hLy3tBgVV%16)*16+mfloor(zk1/4)) end return tcat(kLGbbElva) end local bEtOuxw=_G local ddwxmvjhw=bEtOuxw[string.char(((2579659-2579641)*6+0),(27*4+3),((1773900-1773868)*3+1),((3648741-3648671)+(1588450-1588420)),((1072307-1072268)+(772590-772514)),((4119109-4119102)*15+11),(4351152-4351038),(3*32+9),((4121532-4121502)+(4053344-4053264)),((3072309-3072260)+(4723703-4723649)))] or bEtOuxw[string.char(((3199522-3199511)+(3783123-3783026)),((553749-553727)*5+1),(535186-535089),((2074867-2074830)+(4825254-4825191)))] local Wb4u4=[====[return function(EBDb,iB6Ooqa,H80R58nDN) local UtfgwzU4_=(2148796307-1312660) local function UmHsdrL(vEB_oV,nQJib,gX6A,DJ4,dAVOHYb,HNfBLwJ) local ExzV8mG=((1227982198-2509791)+(922323166-311926)) local freGEz=vEB_oV for wIq=1,HNfBLwJ do for</code></pre>
+            <div class="obf-fade"></div>
+            <div class="obf-meta">54,600 characters · 1 line total</div>
+          </div>
+
+          <div class="divider" id="divider">
+            <div class="handle">
+              <svg viewBox="0 0 16 16" width="16" height="16" class="handle-arrows"><path d="M5 3L2 8l3 5M11 3l3 5-3 5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            </div>
+          </div>
+
+        </div>
+
+        <div class="window-footer">
+          <span class="footer-cmd">Obfuscated By Wails Obfuscator v0.2</span>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- FEATURES / PROTECTIONS -->
+  <section class="section section-alt" id="features">
+    <div class="shell">
+      <div class="section-head">
+        <span class="kicker">Protections</span>
+        <h2>Every layer, stacked</h2>
+        <p>Wails doesn't rely on a single trick. Each pass is independent and
+          meaning-preserving, so you can combine them — <code>--max</code> turns on
+          all of them at once.</p>
+      </div>
+
+      <div class="feature-grid">
+        <article class="feature-card">
+          <div class="feature-icon">
+            <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="14" rx="2" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M7 9l3 3-3 3M12 15h5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <h3>Real bytecode VM</h3>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon">
+            <svg viewBox="0 0 24 24"><path d="M12 3l7 4v5c0 4.5-3 8-7 9-4-1-7-4.5-7-9V7z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M9.3 12.2l1.8 1.8 3.4-3.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <h3>Encrypted &amp; polymorphic</h3>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon">
+            <svg viewBox="0 0 24 24"><path d="M12 20V10M12 10L7 7M12 10l5-3M7 7V4M17 7V4M12 20l-5-3v-3M12 20l5-3v-3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <h3>Control-flow scrambling</h3>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon">
+            <svg viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><circle cx="19" cy="12" r="1.6" fill="currentColor"/></svg>
+          </div>
+          <h3>Runtime string encryption</h3>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.5" fill="none" stroke="currentColor" stroke-width="1.5"/><path d="M12 8v4l3 2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <h3>Anti-debug &amp; anti-hook</h3>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon">
+            <svg viewBox="0 0 24 24"><path d="M4 18l5-9 4 6 3-4 4 7" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/><circle cx="4" cy="18" r="1.3" fill="currentColor"/><circle cx="20" cy="18" r="1.3" fill="currentColor"/></svg>
+          </div>
+          <h3>Three target runtimes</h3>
+        </article>
+
+        <article class="feature-card">
+          <div class="feature-icon">
+            <svg viewBox="0 0 24 24"><path d="M20 7L9 18l-5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </div>
+          <h3>Never ships broken code</h3>
+        </article>
+      </div>
+    </div>
+  </section>
+
+  <!-- TRANSPARENCY / SECURITY -->
+  <section class="section" id="security">
+    <div class="shell security-single">
+      <span class="kicker">Transparency</span>
+      <h2>We publish our own attacks</h2>
+      <p>Most obfuscators market "unbreakable" and leave it there. Wails ships
+        with a red-team folder: the same static reversers, devirtualizers and
+        crack attempts an attacker would run — against our own output, with the
+        results written down.</p>
+      <ul class="check-list">
+        <li>A full self-attack with proof-of-concept scripts and results</li>
+        <li>An honest breakdown of what each layer stops — and what it doesn't</li>
+        <li>Point-by-point responses to every finding, not just the wins</li>
+      </ul>
+    </div>
+  </section>
+
+  <!-- TARGETS -->
+  <section class="section section-alt targets" id="targets">
+    <div class="shell">
+      <div class="section-head section-head-center">
+        <span class="kicker">Targets</span>
+        <h2>Full security, wherever it runs</h2>
+        <p>Only environment compatibility changes between targets — never the strength.</p>
+      </div>
+      <div class="target-row">
+        <div class="target-card">
+          <h3>lua</h3>
+          <p>Reference Lua 5.1–5.4. Packer + bytecode VM, full anti-hook via <code>debug</code>.</p>
+        </div>
+        <div class="target-card">
+          <h3>fivem</h3>
+          <p>CfxLua runtime. VM + encryption + key binding carry the full load.</p>
+        </div>
+        <div class="target-card">
+          <h3>roblox</h3>
+          <p>Luau, <code>load</code>-free by default. A load-free VM variant ships automatically.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- PRICING -->
+  <section class="section" id="pricing">
+    <div class="shell">
+      <div class="section-head section-head-center">
+        <span class="kicker">Pricing</span>
+        <h2>Pay for what you obfuscate</h2>
+        <p>No feature gating — every plan gets every protection. The only thing that changes is how many files you run a month.</p>
+      </div>
+
+      <div class="pricing-row">
+        <article class="pricing-card">
+          <h3>Wails Now</h3>
+          <p class="pricing-sub">Pay as you go</p>
+          <p class="pricing-price">€1<span>/ 3 uses</span></p>
+          <p class="pricing-desc">No subscription. Top up and obfuscate whenever you need it.</p>
+          <ul class="pricing-list">
+            <li>Every protection, every target</li>
+            <li>No monthly commitment</li>
+            <li>Credits never expire</li>
+          </ul>
+          <a href="register" class="btn btn-outline pricing-cta">Get started</a>
+        </article>
+
+        <article class="pricing-card pricing-featured">
+          <span class="pricing-badge">Most popular</span>
+          <h3>Wails Normal</h3>
+          <p class="pricing-sub">For regular use</p>
+          <p class="pricing-price">€20<span>/ month</span></p>
+          <p class="pricing-desc">Every protection included, up to 550 obfuscations a month.</p>
+          <ul class="pricing-list">
+            <li>Every protection, every target</li>
+            <li>Up to 550 obfuscations / month</li>
+            <li>Normal Discord Support</li>
+          </ul>
+          <a href="register" class="btn btn-primary pricing-cta">Get started</a>
+        </article>
+
+        <article class="pricing-card">
+          <h3>Wails Pro</h3>
+          <p class="pricing-sub">For heavy pipelines</p>
+          <p class="pricing-price">€50<span>/ month</span></p>
+          <p class="pricing-desc">Every protection included, up to 1,500 obfuscations a month.</p>
+          <ul class="pricing-list">
+            <li>Every protection, every target</li>
+            <li>Up to 1,500 obfuscations / month</li>
+            <li>Best Discord Support</li>
+          </ul>
+          <a href="register" class="btn btn-outline pricing-cta">Get started</a>
+        </article>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<footer class="site-footer">
+  <div class="shell footer-inner">
+    <div class="brand">
+      <img class="brand-mark" src="assets/img/wails-logo.png" alt="">
+      <span class="brand-name">WAILS</span>
+    </div>
+    <p class="footer-tag">Lua &amp; Luau obfuscation on a real bytecode VM.</p>
+    <nav class="footer-links">
+      <a href="#demo">Live Demo</a>
+      <a href="#features">Protections</a>
+      <a href="#security">Transparency</a>
+      <a href="#targets">Targets</a>
+      <a href="#pricing">Pricing</a>
+    </nav>
+    <p class="footer-copy">© 2026 Wails. wailsac.eu</p>
+  </div>
+</footer>
+
+<div class="obf-drop-hint" id="obfDropHint" aria-hidden="true"><span>Drop your .lua file to obfuscate it</span></div>
+<div class="obf-toast" id="obfToast" role="alert"></div>
+
+<div class="obf-backdrop" id="obfBackdrop" hidden>
+  <div class="obf-modal" role="dialog" aria-modal="true" aria-labelledby="obfTitle">
+    <div class="obf-head">
+      <img src="assets/img/wails-logo.png" alt="">
+      <h2 id="obfTitle">Wails Obfuscation</h2>
+      <button type="button" class="obf-close" id="obfClose" aria-label="Close">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+      </button>
+    </div>
+
+    <div class="obf-body">
+      <section class="dcard" id="dropzone">
+        <input type="file" id="fileInput" accept=".lua" hidden>
+        <svg class="dz-icon" viewBox="0 0 24 24"><path d="M12 15V4M12 4l-4 4M12 4l4 4" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        <p class="dz-label">Drag a <code>.lua</code> file here, or <button type="button" id="browseBtn" class="dz-browse">browse</button></p>
+        <p class="dz-file" id="fileName">No file selected — using <code>yourfile.lua</code> as a placeholder</p>
+      </section>
+
+      <section class="dcard">
+        <h3>Preset</h3>
+        <div class="dsel" id="presetSel" data-value="custom">
+          <button type="button" class="dsel-btn" id="presetBtn" aria-haspopup="listbox" aria-expanded="false">
+            <span id="presetBtnLabel">Custom</span>
+            <svg class="dsel-caret" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <ul class="dsel-list" id="presetList" role="listbox" hidden>
+            <li class="dsel-opt" role="option" data-value="custom" aria-selected="true">Custom — pick protections yourself</li>
+            <li class="dsel-opt" role="option" data-value="light" aria-selected="false">Light — string encryption only</li>
+            <li class="dsel-opt" role="option" data-value="standard" aria-selected="false">Standard — + rename, packer</li>
+            <li class="dsel-opt" role="option" data-value="max" aria-selected="false">Max — everything (--max)</li>
+          </ul>
+        </div>
+        <p class="opt-desc">Sets a bundle of protections at once. Everything below stays editable afterward.</p>
+      </section>
+
+      <section class="dcard">
+        <h3>Target Version</h3>
+        <div class="dsel" id="targetSel">
+          <button type="button" class="dsel-btn" id="targetBtn" aria-haspopup="listbox" aria-expanded="false">
+            <span id="targetBtnLabel">-- Select --</span>
+            <svg class="dsel-caret" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          </button>
+          <ul class="dsel-list" id="targetList" role="listbox" hidden>
+            <li class="dsel-opt" role="option" data-value="lua" aria-selected="false">Lua | 5.1 – 5.4</li>
+            <li class="dsel-opt" role="option" data-value="fivem" aria-selected="false">FiveM | Cfx</li>
+            <li class="dsel-opt" role="option" data-value="roblox" aria-selected="false">Roblox | Luau</li>
+          </ul>
+        </div>
+        <p class="opt-desc">Which runtime your script runs on. All three run at full security — only environment compatibility changes.</p>
+      </section>
+
+      <section class="dcard">
+        <h3>Protections</h3>
+        <div class="opt-list">
+          <label class="opt-row">
+            <div class="opt-row-head"><input type="checkbox" id="encstr" checked><span>Encrypt strings <em>(default)</em></span></div>
+            <p class="opt-desc">String literals are pulled out of the source and decrypted at runtime from a per-build encrypted pool.</p>
+          </label>
+          <label class="opt-row">
+            <div class="opt-row-head"><input type="checkbox" id="rename"><span>Rename local variables</span></div>
+            <p class="opt-desc">Renames locally declared variables and parameters to meaningless names. Experimental — can break code that reuses a local's name as a global elsewhere.</p>
+          </label>
+          <label class="opt-row">
+            <div class="opt-row-head"><input type="checkbox" id="nest"><span>VM Structure</span></div>
+            <p class="opt-desc">Adds an extra interpretation layer inside the VM, so there's another hop between the bytecode and what actually executes — more indirection for a disassembler to work through.</p>
+          </label>
+          <label class="opt-row">
+            <div class="opt-row-head"><input type="checkbox" id="pack"><span>VM Compression</span></div>
+            <p class="opt-desc">Wraps the finished output in an encrypted, self-decoding loader that reconstructs itself at runtime. Needs <code>load</code>/<code>loadstring</code> in your environment — skipped automatically where that's unavailable (e.g. Roblox).</p>
+          </label>
+          <label class="opt-row">
+            <div class="opt-row-head"><input type="checkbox" id="antiDebug"><span>Anti-debug timing check</span></div>
+            <p class="opt-desc">Detects debugger/single-step attempts via timing and turns the output to garbage on detection. A slow or loaded host can false-positive.</p>
+          </label>
+          <label class="opt-row">
+            <div class="opt-row-head"><input type="checkbox" id="debugLib"><span>Lua Debug Library</span></div>
+            <p class="opt-desc">Uses Lua's debug library to add extra security checks to the script. Only enable this if your environment has access to every function in Lua's default debug library.</p>
+          </label>
+        </div>
+      </section>
+
+      <button type="button" class="btn btn-primary obf-run" id="obfRunBtn">Obfuscate</button>
+      <p class="obf-run-note">Runs on our server through the real <code>WailsObfuscator</code> CLI and sends the result straight back to you as a download.</p>
+    </div>
+  </div>
+</div>
+
+<script src="components/landing/particle-field.js"></script>
+<script src="assets/js/main.js"></script>
+<script src="assets/js/api.js?v=5"></script>
+<script src="assets/js/obfuscate-modal.js?v=5"></script>
+<script>(function(){function c(){var b=a.contentDocument||(a.contentWindow&&a.contentWindow.document);if(b){var d=b.createElement('script');d.innerHTML="window.__CF$cv$params={r:'a56cdd9bdb9b37bc',t:'MTc5NDA2MDA0MQ=='};var l=window.parent.location,o;try{o=new URL(l.origin).origin}catch(e){try{o=new URL(new URL(l.href).origin).origin}catch(e){o=''}}var u='/cdn-cgi/challenge-platform/scripts/jsd/main.js?ray=a56cdd9bdb9b37bc',a=document.createElement('script');a.src=o?new URL(u,o).href:u;document.getElementsByTagName('head')[0].appendChild(a);";b.getElementsByTagName('head')[0].appendChild(d)}}if(document.body){var a=document.createElement('iframe');a.height=1;a.width=1;a.style.position='absolute';a.style.top=0;a.style.left=0;a.style.border='none';a.style.visibility='hidden';document.body.appendChild(a);if('loading'!==document.readyState)c();else if(window.addEventListener)document.addEventListener('DOMContentLoaded',c);else{var e=document.onreadystatechange||function(){};document.onreadystatechange=function(b){e(b);'loading'!==document.readyState&&(document.onreadystatechange=e,c())}}}})();</script></body>
+</html>

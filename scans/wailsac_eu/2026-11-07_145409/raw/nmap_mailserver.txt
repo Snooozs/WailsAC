@@ -1,0 +1,11 @@
+# Nmap 7.80 scan initiated Sat Nov 07 14:57:42 2026 as: "C:\\Program Files (x86)\\Nmap\\nmap.exe" -Pn -sT -T4 --top-ports 200 -oN C:\\Users\\x\\Documents\\GitHub\\WailsAC\\scans\\wailsac_eu\\2026-11-07_145409\\raw\\nmap_mailserver.txt 5.175.192.21
+Nmap scan report for 5.175.192.21
+Host is up (0.031s latency).
+Not shown: 196 filtered ports
+PORT    STATE SERVICE
+22/tcp  open  ssh
+465/tcp open  smtps
+587/tcp open  submission
+993/tcp open  imaps
+
+# Nmap done at Sat Nov 07 14:58:09 2026 -- 1 IP address (1 host up) scanned in 26.92 seconds

@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9" xmlns:xhtml="http://www.w3.org/1999/xhtml">
+<url>
+<loc>https://wailsac.eu</loc>
+<xhtml:link rel="alternate" hreflang="en" href="https://wailsac.eu" />
+<xhtml:link rel="alternate" hreflang="de" href="https://wailsac.eu/de" />
+<priority>1</priority>
+</url>
+<url>
+<loc>https://wailsac.eu/de</loc>
+<xhtml:link rel="alternate" hreflang="en" href="https://wailsac.eu" />
+<xhtml:link rel="alternate" hreflang="de" href="https://wailsac.eu/de" />
+<priority>1</priority>
+</url>
+<url>
+<loc>https://wailsac.eu/docs</loc>
+<priority>0.6</priority>
+</url>
+<url>
+<loc>https://wailsac.eu/transparency</loc>
+<priority>0.6</priority>
+</url>
+<url>
+<loc>https://wailsac.eu/privacy</loc>
+<priority>0.6</priority>
+</url>
+<url>
+<loc>https://wailsac.eu/tos</loc>
+<priority>0.6</priority>
+</url>
+</urlset>

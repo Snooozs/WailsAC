@@ -1,5 +1,42 @@
 # TODO
 
+- [ ] **Livetest txAdmin-Brücke und Script-Kontext am Ban (Stand 2026-11-11, vor dem Release zwingend).** Nur in
+      einer Lua-VM geprüft (`test-txadmin-bridge.mjs`), nie auf einem FXServer. Auf der Testbox mit DevMode, allen
+      Detections an und **ohne** Bypass-Gruppe, als txAdmin-Admin: (1) Kommt `txsv:logger:menuEvent` überhaupt mit
+      `GetInvokingResource() == 'monitor'` an? Im Dev-Log muss `txAdmin player mode none -> noclip` stehen; fehlt die
+      Zeile, greift die ganze Brücke nicht. (2) Noclip zu Fuß und mit Fahrzeug je fünf Minuten, schnell und langsam,
+      dann aus großer Höhe ausschalten und fallen: kein Ban, kein Kick. (3) Godmode, während zwei Spieler auf den
+      Admin schießen. (4) Superjump mit Sprinten. (5) Teleport zu Koordinaten, zum Wegpunkt (auch auf einen Berg),
+      zu einem Spieler, Bring; je fünfmal in zwei Minuten. (6) Spectate starten, Ziel wechseln, beenden; Spectate auf
+      einen Spieler, der gerade disconnectet. (7) Heal selbst, Heal anderer, Heal alle; Fix; Boost und danach mit dem
+      Auto fahren, auch ein zweiter Spieler als Fahrer. (8) Gegenprobe: derselbe Admin schießt im Noclip auf einen
+      Spieler (Treffer-Lanes müssen weiter greifen), und ein Spieler **ohne** txAdmin-Recht löst
+      `txsv:req:changePlayerMode` aus (kein Halter, weiter gemeldet). (9) Bei einem beliebigen Testban steht im
+      Dev-Log `script context at ban: …` und, wenn ein Script beteiligt war, im Panel-Log eine Zeile der Kategorie
+      `Ban context` ohne Native-Namen. Offen im Code: txAdmin „Fahrzeug löschen“ gegen `AntiVehicleHijack` Lane 3,
+      Freeze, und ob Client-Rücksetzer (V13/V14, Outfit) einen Admin im Noclip stören.
+- [ ] **Livetest Client-Halter für Script-Zustände (Stand 2026-11-11, vor dem Release zwingend).** Nur in einer
+      Lua-VM geprüft (`test-installed-state-holders.mjs`), nie auf einem FXServer oder Client, auch nicht unter
+      dem Wails Obfuscator. Auf der Testbox mit DevMode, allen Detections an, **ohne** Bypass-Gruppe, mit einer
+      integrierten Test-Resource: (1) Jeder Halter erscheint im Dev-Log als `script state held: <Gruppe> by
+      <Resource>` und beim Gegenwert als `released`: `SetEntityVisible(ped, false)`, `SetEntityAlpha(ped, 100)`,
+      `SetPedCanRagdoll(ped, false)`, `NetworkSetInSpectatorMode(true, ped)`, `SetNightvision(true)`,
+      `SetSeethrough(true)`, `MumbleSetTalkerProximity(30.0)`, `SetWeaponDamageModifier(hash, 2.0)`,
+      `ModifyVehicleTopSpeed`/`SetVehicleEnginePowerMultiplier`/`SetVehicleCheatPowerIncrease`/
+      `SetVehicleEngineTorqueMultiplier`/`SetVehicleHandlingFloat` im Fahrersitz. Fehlt die Zeile, ist der Hook
+      oder die Herkunftsprüfung das Problem (kommt bei `false`-Aufrufen wirklich 0 an?). (2) Mit gesetztem Halter
+      je zwei Minuten: kein Ban für Invisible, AntiNoRagdoll, AntiSpectate, AntiNightVisions, AntiVoiceExploits,
+      AntiWeaponDamagesModifier (V106), AntiVehicleModifications (Nitro an, fahren, Nitro aus, ausrollen). (3)
+      Gegenprobe ohne Script (Menü oder Aufruf aus einer nicht integrierten Resource): dieselben Zustände werden
+      weiter gemeldet. (4) Resource stoppen, während ihr Halter steht: danach wird wieder gemeldet. (5) Ein
+      RageUI-/NativeUI-Menü einer integrierten Resource öffnen, das `commonmenu` lädt: kein AntiLuaMenu-Ban, auch
+      wenn die Resource das Dictionary schon beim Start (vor Wails) angefragt hat; dieselbe Textur aus einem Menü
+      in einer nicht integrierten Resource wird weiter gemeldet, solange kein ehrliches Script sie angefragt hat.
+      (6) JS-Resource: dieselben Aufrufe, Booleans kommen dort roh an. (7) Kosten: resmon einer Resource, die
+      `SetEntityAlpha`/`SetEntityVisible` jeden Frame auf viele Peds ruft (Charakterauswahl), vor und nach dem
+      Release; `npm run bench:client` und `scripts/diff-shared-real-lua.mjs` gegen den Stand davor sind noch nicht
+      gelaufen. (8) Server-Lanes derselben Zustände (V181, V184, V285, V286, V289) bannen weiter: das ist
+      erwartet, bis der Halter-Spiegel (B3) gebaut ist.
 - [ ] **Livetest shared.lua Stack-Walk, Namens-Zwischenspeicher und NUI-Health-Check (Stand 2026-10-23, vor dem
       Release).** In fengari gegen den alten Code geprüft (`test-shared-provenance-walk.mjs`), nie unter Luraph oder auf
       einem FXServer. Auf einer Testbox mit Luraph-Build: (1) AntiCodeInjection an: lokales `TriggerEvent`,
@@ -567,7 +604,7 @@
       Schichten 2 und 3 (Wächter, Explosions-Cancel, Client-Meldung): (3) setzt der Server ein zerstörtes Auto per
       `SetVehicleBodyHealth`/`SetVehicleEngineHealth` zurück, und sieht der Owner es wieder heil? (4) Cancelt
       der Server die Explosion, oder explodiert das Auto beim Owner trotzdem? (5) Erscheint nach dem Cheat
-      `Vehicle collapsed under the reporter netId=…` im Dev-Log und `client reported a vehicle collapse the server
+      `Player tried to explode vehicle (V136): <netId>` im Dev-Log und `client reported a vehicle collapse the server
       confirmed 1/2`? (6) Gegentests: Tank anschießen und warten, Raketenwerfer/Granate/Haftbombe auf ein Auto,
       Minigun auf ein Auto, explosive Sniper-Munition, Auto in die Wand fahren, Auto abschleppen/löschen.
 - [ ] **Anti-Kill-Erweiterung live verifizieren (Stand 2026-09-28).** `AntiIllegalHits`,

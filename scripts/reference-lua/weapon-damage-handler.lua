@@ -52,9 +52,7 @@
             ))
         ) then
             CancelEvent()
-            return ban(sender, 'AntiKill', ('Illegal damage payload weapon=%s damage=%s flags=%s'):format(
-                tostring(weaponType), tostring(damage), tostring(flags)
-            ))
+            return ban(sender, 'AntiKill', 'Player tried to kill players (V240)')
         end
 
         if senderDamageAggregateCounted
@@ -70,7 +68,7 @@
             local exceeded = exceedsRate(sender, 'anti-kill:stealth', 3, 5000)
             if exceeded then
                 CancelEvent()
-                return ban(sender, 'AntiKill', 'Repeated legacy stealth-kill damage tuple')
+                return ban(sender, 'AntiKill', 'Player tried to kill players (V241)')
             end
         end
 
@@ -99,7 +97,7 @@
             local exceeded = exceedsRate(sender, 'anti-kill:punch-distance', 10, 2500)
             if exceeded then
                 CancelEvent()
-                return ban(sender, 'AntiKill', 'Repeated impossible-distance unarmed hits')
+                return ban(sender, 'AntiKill', 'Player tried to kill players (V242)')
             end
         end
         if antiKillActive and (damageType == 3 or damageType == 10) and not fists
@@ -128,9 +126,7 @@
                         payload, held % 4294967296, count
                     ))
                     if confirmed then
-                        return ban(sender, 'AntiKill', ('Hit players with weapon %.0f while holding %.0f, %d times'):format(
-                            payload, held % 4294967296, count
-                        ))
+                        return ban(sender, 'AntiKill', 'Player tried to kill players (V243)')
                     end
                     return
                 end
@@ -172,7 +168,7 @@
                 and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2
             if impossiblePlayerPunch or impossibleVehiclePunch then
                 CancelEvent()
-                return ban(sender, 'AntiSuperPunch', 'Unarmed impact exceeded the legacy entity threshold: ' .. tostring(damage))
+                return ban(sender, 'AntiSuperPunch', 'Player tried to use super punch (V244)')
             end
         end
         if DEV and hitEntity ~= 0 and DoesEntityExist(hitEntity) and GetEntityType(hitEntity) == 2 then
@@ -219,9 +215,7 @@
                         distance, tostring(weaponType), cap, count
                     ))
                     if confirmed then
-                        return ban(sender, 'AntiLongRangeHits', ('Hit players at %.0fm with a %.0fm weapon %d times'):format(
-                            distance, range, count
-                        ))
+                        return ban(sender, 'AntiLongRangeHits', 'Player tried to land long range hits (V245)')
                     end
                     return
                 end
@@ -276,9 +270,7 @@
                         and WailsSessionSecurityPrivate.timerElapsed(now, window.startedAt) >= lane.vehicleGodmodeMinMs
                     then
                         lane.vehicleHits[driver] = nil
-                        ban(driver, 'AntiReplicatedVehicleGodmode', ('Vehicle took %d hits from %d players without losing health'):format(
-                            window.hits, window.senderCount
-                        ))
+                        ban(driver, 'AntiReplicatedVehicleGodmode', 'Player tried to use replicated vehicle godmode (V246)')
                     end
                 end
             end
@@ -359,9 +351,7 @@
                         5000
                     )
                     if confirmed then
-                        return ban(sender, 'AntiSpoofedBullets', ('Owner-less shot without server free-aim, %d times'):format(
-                            evidenceCount
-                        ))
+                        return ban(sender, 'AntiSpoofedBullets', 'Player tried to use spoofed bullets (V247)')
                     end
                 end
             end

@@ -1,0 +1,23 @@
+HTTP/1.1 200 OK
+Date: Sat, 07 Nov 2026 13:54:32 GMT
+Content-Type: text/html; charset=utf-8
+Transfer-Encoding: chunked
+Connection: keep-alive
+Server: cloudflare
+Cross-Origin-Opener-Policy: same-origin
+Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+Referrer-Policy: strict-origin-when-cross-origin
+Strict-Transport-Security: max-age=31536000; includeSubDomains; preload
+X-Content-Type-Options: nosniff
+X-Frame-Options: DENY
+content-security-policy: default-src 'self'; base-uri 'self'; script-src 'self' 'nonce-jMUmV0cJrIIvcPTW6j2Tvg=='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://cdn.discordapp.com https://docs.fivem.net https://api.wailsac.eu; font-src 'self' data:; connect-src 'self' https://api.wailsac.eu wss://api.wailsac.eu https://basemaps.cartocdn.com https://tiles.basemaps.cartocdn.com https://gibs.earthdata.nasa.gov; media-src 'self' blob: https://api.wailsac.eu; worker-src 'self' blob:; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'self'
+Vary: rsc,next-router-state-tree,next-router-prefetch,next-router-segment-prefetch,Accept-Encoding
+link: </_next/static/media/797e433ab948586e-s.p.0r6juujl39pe6.woff2>; rel=preload; as="font"; crossorigin=""; nonce="jMUmV0cJrIIvcPTW6j2Tvg=="; type="font/woff2", </_next/static/media/caa3a2e1cccd8315-s.p.0wgildi0cnwt9.woff2>; rel=preload; as="font"; crossorigin=""; nonce="jMUmV0cJrIIvcPTW6j2Tvg=="; type="font/woff2"
+Cache-Control: private, no-cache, no-store, max-age=0, must-revalidate
+Speculation-Rules: "/cdn-cgi/speculation"
+Report-To: {"group":"cf-nel","max_age":604800,"endpoints":[{"url":"https://a.nel.cloudflare.com/report/v4?s=GYGtqCfeNPMfYZ2mT1VCXTUT7M54eXCHsZ2hhWczzgUhFv2QjjGHtKxwzZQmvJzPOtqpLtMUSRNEjin%2BmvBcUjVyn6unjEE%2B1nUflCn9K9ylpu347PzmyHRRlYaB"}]}
+Nel: {"report_to":"cf-nel","success_fraction":0.0,"max_age":604800}
+cf-cache-status: DYNAMIC
+CF-RAY: a56cd496e9b330ca-FRA
+alt-svc: h3=":443"; ma=86400
+

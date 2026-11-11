@@ -169,6 +169,23 @@ Diese Datei ist die **einzige** Quelle der Wahrheit für Architektur & Konventio
 - Namespacing: `Wails.*` global, `_*` für private Funktionen, `CAPS_CASE` für Konstanten,
   `camelCase` für Funktionen/Variablen
 - Keine externen Framework-Abhängigkeiten im Client (nur FiveM-native APIs)
+- **Ban-Reasons sind Codes (Owner 2026-11-06).** Ein Reason verrät nichts über die Mechanik und lautet
+  `Player tried to <Handlung> (V<Nummer>)` (Handlung als Verb: `spawn ped`, `teleport`, `tamper the anticheat`;
+  Werkzeug oder Cheat-Art nach „use“: `use noclip`); was eine Nummer prüft, steht nur in
+  [docs/reason-codes.md](docs/reason-codes.md). Neue Nummer = höchste vergebene + 1 und nie wiederverwendet
+  (auch V16, der entfernte Wall-Probe, ist verbrannt); die Tabellenzeile kommt im selben Commit,
+  `scripts/test-reason-codes.mjs` hält Quelltext und Tabelle gleich. Messwerte (Abstände, Zähler, Gaps)
+  stehen nicht im Reason. Liest der Server einen Client-Reason per Muster (`reason:find`/`reason:match`),
+  hängt das Muster am Code (`'(V22)'`), nicht an einem Wortlaut, und ändert sich mit Client und Test in
+  einem Zug. Umgestellt sind alle Detection-Reasons in `client.lua` (V1 bis V171) und `server.lua`
+  (V172 bis V295). Hinter dem Code steht höchstens ein Name, den der Server oder ein Kunde braucht
+  (Resource, Event, Waffe, Modell, Netzwerk-ID); Messwerte gehören ins DevMode-Log
+  (`logPlayerDev`), nie in den Reason. Der Server liest Werte hinter diesen Codes (V80, V94, V136,
+  V139, V140, V143) und reagiert auf V22 und V129; `scripts/test-reason-codes.mjs` hält die Liste und
+  das Format auf Client-Seite gleich. Bewusst keine Codes: Reasons aus Admin-Hand (`Manuell`, In-game-Ban),
+  `ExternalResource` (Text der fremden Resource) und die Anti-Crack-/Tamper-Gründe des Servers
+  (`reportServerTamper`, klassifiziert per Präfix). Prints und Logzeilen für Kunden sind noch nicht
+  umgestellt.
 
 ## Git-Workflow
 
@@ -2678,6 +2695,122 @@ deployed/getestet.
   `AttributeWeapon` und `wails.strict.weapon-attribution` stehen dort inklusive der **Reihenfolge** (erst
   migrieren, Live-Konsole leerlaufen lassen, dann ACE setzen); die umgekehrte Reihenfolge bannt jeden
   Spieler für ein Loadout, das der Server selbst vergeben hat.
+- **Script-Herkunft: Aktions-Trail, Ban-Kontext und txAdmin-Brücke (Stand 2026-11-11, von Claude; Owner-Auftrag,
+  Detection-Logik nach Regel Nr. 2 mit Doppelbestätigung für alle Bausteine B1 bis B6 des Plans; nur Lua-VM,
+  nie auf einem FXServer, nicht ausgerollt).** Gesamtplan mit Inventar aller Ban-Codes, Lücken und den noch
+  nicht gebauten Bausteinen (Client-Halter, Halter-Spiegel, neue Hooks, Spawn-Witness, Fremdziel-Intents):
+  [docs/installer-attribution-plan.md](docs/installer-attribution-plan.md). Gebaut sind nur B0 (Serverteil) und B1,
+  beides in `server.lua`, ohne Client-, Panel- oder Protokolländerung:
+  * **Aktions-Trail.** `noteScriptAction` führt pro Spieler und Connection-Epoch einen Ring von 32 Einträgen
+    (Herkunft, Resource, Native, Kategorie, Ergebnis; gleiche Einträge in Folge zählen hoch statt den Ring zu
+    füllen). Geschrieben in `grantPlayerAction`, `recordInstalledPersistentState`, im Handler
+    `wails:installedActionObservation` (auch abgelehnte, nicht integrierte Resources) und für jedes
+    txAdmin-Menü-Event. Jeder Aufruf steht in `pcall`, weil die Test-Harnesses diese Stellen mit einem kleinen
+    `P` ausführen. Der Trail entscheidet nie etwas.
+  * **Ban-Kontext.** `logBanScriptContext` läuft in `reportAndBanPlayer` neben `describeBanScene` und im
+    Kick-only-Zweig: Dev-Log-Zeile `script context at ban: …` mit den Einträgen der letzten 15 s, die zur
+    Kategorie der Detection passen (höchstens 8, neueste zuerst), plus dem txAdmin-Zustand. Ohne DevMode geht
+    nur eine Zusammenfassung ins Panel (`emitPanelLog`, Kategorie `Ban context`): Resource-Namen und Kategorie,
+    **nie** Native-Namen, höchstens eine Zeile pro Spieler und 10 s, und nur wenn ein Script beteiligt war. Alle
+    Dashboard-Mitglieder sehen sie, deshalb gilt die Grenze für kundensichtbare Texte.
+  * **txAdmin-Brücke.** Der Handler `txsv:logger:menuEvent` reicht jede Aktion außer `spawnVehicle` an
+    `handleTxAdminMenuAction`. Geglaubt wird nur `GetInvokingResource() == 'monitor'`, laufendes `monitor` und
+    `allowed == true`; die Rechteprüfung macht txAdmin. Daraus entsteht `txAdminStates[src]`: Modus
+    (`noclip`, `godmode`, `superjump`), Spectate, Zeitfenster. `txAdminGrants(target, action)` beantwortet daraus
+    **Kategorien** und wird an genau zwei Stellen gefragt: am Anfang von `hasActionGrant` (ohne einen Grant zu
+    verbrauchen) und in `hasClientReportActionWindow` über `clientReportActionCategories`. Damit sind alle
+    Server-Lanes, die einen Grant lesen, und alle Client-Reports abgedeckt, ohne Eingriff in eine Lane.
+    Kategorien pro Zustand (`txAdminModeActions`): Noclip = movement, protection, appearance, camera, vehicle;
+    Godmode = protection; Superjump = movement, stamina; Spectate = movement, appearance, camera. **Nie** weapon,
+    entity, resource: Treffer-, Spawn- und Injection-Lanes bleiben für Admins scharf (der Test pinnt das).
+    Nach dem Noclip hält ein Nachlauf von 30 s (txAdmin lässt den Ped unverwundbar fallen), nach Godmode und
+    Superjump 3 s. Teleports (Koordinaten, Wegpunkt, zu Spieler, Bring für den gebrachten Spieler) öffnen 8 s
+    `movement`, Heal 8 s `protection`, Fix 5 s `vehicle`. Bewusst zeit- statt zielgebunden: das Wegpunkt-Event
+    kommt 250 ms nach der Anfrage, bevor der Client springt, und txAdmin springt in zwei Schritten (erst Z=100).
+    Boost merkt sich netId und Modell des Fahrzeugs und entschuldigt nur `AntiVehicleModifications`, für jeden
+    Fahrer dieses Autos. Spectate endet über den Netz-Event `txsv:req:spectate:end` (ungeprüft, er engt nur ein),
+    sonst sobald der Server den Ped nach 30 s wieder sichtbar liest, spätestens nach 60 min; txAdmin hat einen
+    Pfad ohne Ende-Event. `healAll` loggt txAdmin mit festem `true`, deshalb zählt dafür nur
+    `txAdmin:events:playerHealed` mit `target == -1` aus `monitor`. Zustände sind an die Connection-Epoch
+    gebunden und enden beim Stopp von `monitor`.
+  * **Schalter:** `WailsSessionSecurityPrivate.ENFORCE_TXADMIN_BRIDGE` steht auf `true` (Owner-Freigabe). Auf
+    `false` loggt die Brücke nur `txAdmin bridge would excuse …`.
+  * **Grenzen.** `txsv:logger:menuEvent` ist ein internes txAdmin-Event (gelesen an txAdmin 8.1.1 und master,
+    2026-11-11); ändert ein Artifact es, greift die Brücke still nicht mehr und Staff braucht wieder die
+    Bypass-Gruppe. Die Kategorien sind breiter als eine Liste benannter Detections: ein Admin im Godmode ist
+    auch von den übrigen `protection`-Prüfungen ausgenommen. Ein Admin, dem das Recht mitten im Noclip entzogen
+    wird, behält den Halter bis `none` oder Disconnect. Nicht gebaut: „Fahrzeug löschen“ gegen
+    `AntiVehicleHijack` Lane 3, Freeze, ein Grant-Push an den Client für dessen Rücksetzer, und der Halter-Trail
+    aus dem Client (B0.2). Die Docs-Seite sagt dazu noch nichts (Panel-Text erst mit dem Resource-Release).
+  * **Prod-Zahlen als Begründung der Reihenfolge** (2026-11-11, 30 Tage): 210 Bans auf 17 Servern, 201
+    aufgehoben; Teleport 25, NoClip 18, AntiLuaMenu 18, AntiCodeInjection 14, AntiReplicatedPlayerFlags 14.
+  * Test: `scripts/test-txadmin-bridge.mjs` (ausgelieferte Blöcke in echter Lua-VM, 197 Fälle, 19 Mutationen).
+- **Client-Halter für Script-Zustände (Stand 2026-11-11, von Claude; Owner-Auftrag, Detection-Logik nach Regel
+  Nr. 2 mit Doppelbestätigung; Baustein B2 und der Textur-Halter aus B4 des Plans
+  [docs/installer-attribution-plan.md](docs/installer-attribution-plan.md); nur Lua-VM, nie auf einem FXServer
+  oder Client, nicht ausgerollt).** Setzt ein integriertes Script einen Zustand absichtlich, den eine Client-Lane
+  sonst meldet, urteilt die Lane für diesen Zustand nicht. Rein client-lokal: nichts geht zum Server, es entsteht
+  kein Grant, die Server-Lanes sind unberührt.
+  * **Hooks.** 18 Natives, die `shared.lua`/`shared.js` bisher nur serverseitig beobachteten (dort nie
+    aufgerufen, weil es Client-Natives sind), stehen jetzt in allen drei Listen (`provenanceCheckedNatives`,
+    `clientObservedNatives`, `Trusted.ProvenanceCheckedObservationNatives`) und sind damit im Client gehookt:
+    `SetEntityVisible`, `SetEntityAlpha`, `ResetEntityAlpha`, `SetPedCanRagdoll`, `NetworkSetInSpectatorMode(Extended)`,
+    `SetNightvision`, `SetSeethrough`, `ModifyVehicleTopSpeed`, `SetVehicleEnginePowerMultiplier`,
+    `SetVehicleCheatPowerIncrease`, `SetVehicleEngineTorqueMultiplier`, `SetVehicleHandlingFloat`,
+    `SetWeaponDamageModifier`, `N_0x4757f00bc6323cfe`, `MumbleSetTalkerProximity`, `NetworkSetTalkerProximity`,
+    `RequestStreamedTextureDict`. Ein Aufruf, den die Herkunftsprüfung nicht erklärt, bekommt keinen Halter
+    (`unmanaged`, vom Export verworfen). Die Liste der Client-Hooks ist damit 60 Natives lang; ältere Zahlen in
+    dieser Datei (26, 41) sind überholt.
+  * **Halter.** `Trusted.InstalledStateRules` (Native → Gruppe, Modus, Bindung) und
+    `trustedSessionState.installedStateHolders`, Schlüssel Resource, Gruppe und ggf. Scope. Der Export
+    `ObserveInstalledAction` ruft `Trusted.recordInstalledState` nach der Marker-6-Prüfung und **vor** dem
+    Kamera-Stempel (ein Nachtsicht-Schalter ist keine Kamera-Aktion und öffnet kein Freecam-Fenster). Die Modi
+    antworten wie `evaluateInstalledPersistentState` in `server.lua`; der Test vergleicht beide über dieselben
+    Werte. Gebunden an den Ped (`visibility`, `alpha`, `ragdoll`) bzw. an das gerade besetzte Fahrzeug (ein
+    Halter pro Fahrzeug), `weapon-damage` pro Waffen-Hash, `menu-texture` pro Dictionary. Gelöst durch den
+    Gegenwert derselben Resource oder ihren Stopp; die Frame-Natives `SetVehicleCheatPowerIncrease` und
+    `SetVehicleEngineTorqueMultiplier` verfallen 5 s nach dem letzten Aufruf. Höchstens 256 Halter; ist die
+    Grenze erreicht, fallen zuerst Halter gelöschter Fahrzeuge weg.
+  * **Wer fragt wen.** `Invisible` (V75): `visibility`, `alpha`, mit Strike-Reset wie die Szenen-Ausnahme.
+    `AntiNoRagdoll` (V84): `ragdoll`. `AntiSpectate` (V85): `spectator`. `AntiNightVisions` (V88): `nightvision`
+    und `seethrough` getrennt. `AntiWeaponDamagesModifier` nur V106: `weapon-damage` für die gehaltene Waffe.
+    `AntiVoiceExploits` (V119): `voice-range`. `AntiVehicleModifications` (V123, V124):
+    `Trusted.installedVehiclePowerHeld` behandelt Script-Power wie den Rocket-Boost (nicht beurteilt, solange
+    gehalten; danach bleibt die Top-Speed-Ausnahme, bis das Auto wieder unter der Grenze fährt). `AntiLuaMenu`
+    (V152): `menu-texture`.
+  * **Textur-Halter.** Nur die fünf Vanilla-Dictionaries (`Trusted.HoldableMenuTextures`: `commonmenu`,
+    `commonmenutu`, `mpleaderboard`, `mpinventory`, `mplobby`; dieselbe Liste in `shared.lua` und `shared.js`, der
+    Test hält sie gleich). Der Halter gilt, solange die Resource läuft; es gibt kein Lösen, weil eine
+    freigegebene Textur noch eine Weile geladen bleibt. `shared.lua` hat dafür einen eigenen Hook statt des
+    generischen: andere Namen kosten nur einen Tabellenzugriff, ein Name wird höchstens alle 30 s gemeldet, ein
+    injizierter Aufrufer frühestens nach 1 s erneut geprüft, und eine Anfrage vor der Antwort von Wails wird
+    gemerkt und nachgereicht (höchstens 5 min Warten, wie beim Tutorial-Hook). `shared.js` drosselt gleich,
+    reicht aber nichts nach. Anlass: 18 AntiLuaMenu-Bans in 30 Tagen, alle aufgehoben.
+  * **Zwei Hook-Details, die tragen.** (1) Im Client schickt `sendObservation` `detail ~= nil and detail or
+    target`; ein Detail `false` wurde so zum Ziel (Ped-Handle bzw. `true`) und hätte „aus“ wie „an“ aussehen
+    lassen. Die booleschen Natives schicken deshalb 1/0 (`hookArgument.toggle`, neu `hookArgument.flag`). Wer
+    einen weiteren booleschen Client-Hook baut, nimmt einen dieser beiden. (2) Die zwei Frame-Natives werden im
+    Client vor jedem Native-Read auf einen Blick pro 500 ms gedrosselt.
+  * **Schalter:** `Trusted.ENFORCE_INSTALLED_STATE_HOLDERS = true` (Owner-Freigabe). Auf `false` entschuldigt
+    kein neuer Halter mehr etwas; der Client schreibt dann nur `script state would excuse <Gruppe> set by
+    <Resource> (not enforced)` ins Dev-Log. Mit DevMode steht jedes Setzen und Lösen als `script state held:` bzw.
+    `released: <Gruppe> by <Resource>` im Dev-Log.
+  * **Abweichungen vom Plan.** Keine Höchstdauer pro Halter: jede endliche Frist wäre ein Fehlban nach Ablauf
+    (Nachtsicht-Item länger als die Frist getragen), und ein Fehlban ist teurer als eine verpasste Erkennung
+    (Regel Nr. 4). Die bestehenden Halter (Protection, Combat-Proofs, Recoil, Ammo, Tutorial) sind nicht
+    umgezogen. Fahrzeug-Halter entstehen nur für das besetzte Fahrzeug: ein Modifier, den ein Script vor dem
+    Einsteigen setzt, bekommt keinen.
+  * **Grenzen.** Code, der in einer integrierten Resource läuft, kann jeden dieser Halter setzen; JS-Resources
+    haben keine Herkunftsprüfung. Ein Script, das ohne Gegenwert abbricht, lässt seinen Halter bis zum
+    Resource-Stopp stehen (bei `visibility`/`alpha`/`ragdoll` bis zum Ped-Wechsel wirksam). Ein Menü, das
+    `commonmenu` lädt, bleibt unsichtbar, solange ein ehrliches Script dasselbe Dictionary angefragt hat (wie
+    schon bei Texturen, die beim Start geladen waren). Nicht abgedeckt: die Server-Lanes derselben Zustände
+    (V181, V184, V285, V286, V289 bannen weiter, das ist B3), V105 und V107 bis V112, `SetPedCanRagdollFromPlayerImpact`,
+    `SetVehicleGravityAmount`. Kosten: jeder dieser Natives läuft im Client jetzt durch einen Hook, in jeder
+    integrierten Resource; `bench:client` und `diff-shared-real-lua.mjs` sind dafür nicht gelaufen.
+  * Test: `scripts/test-installed-state-holders.mjs` (Halter-Block, Textur-Hook und Frame-Drossel in echter
+    Lua-VM, JS-Prädikat in node, 177 Fälle, 23 Mutationen), dazu Fälle in `test-invisible-scene.mjs` und
+    `test-server-authority.mjs`.
 - **Server-autoritative Waffenpfade an bestehenden Schaltern, kein neuer Config-Key** (Begründung
   `fc3fa28`, `8054a92`, `9f55ad9`; ein additiver Schlüssel wäre der Vier-Stellen-Vertrag ohne Gewinn;
   beide Trägerschalter starten deaktiviert). **Seit 2026-09-24 bannen alle drei** (Owner-Entscheidung
@@ -2723,7 +2856,7 @@ deployed/getestet.
   * **Client, zwei Samples.** Die erste unattributierte Sichtung nimmt nur die Munition
     (`state.suspectWeaponAmmo`, getrennt vom Settle-Disarm `disarmedWeaponAmmo`, weil dieser auf einem
     Timer und jener auf einem Ergebnis ausläuft); erst eine zweite innerhalb von
-    `weaponBaselineLimits.confirmWindowMs` meldet `Unattributed weapon appeared: <name>`. Die Waffe wird
+    `weaponBaselineLimits.confirmWindowMs` meldet `Player tried to use weapon spawner (V94): <name>`. Die Waffe wird
     dabei **nicht** entfernt — der Server urteilt. Verschwindet sie, werden Verdacht **und Strike**
     gelöscht (sonst Einzel-Sample-Ban auf dem Drop-and-Restore-Pfad). Dieselbe Waffe wird erst nach
     `weaponBaselineLimits.reportRepeatMs` erneut gemeldet; diese Zahl muss die Server-Gnadenfrist
@@ -2750,7 +2883,7 @@ deployed/getestet.
     nie.
   * **`arbitrateWeaponInventoryReport`** sitzt in beiden Report-Lanes (verschlüsselt und
     Heartbeat-Fallback) **vor** der Bypass-Prüfung, weil es die Ausnahmen selbst anwendet. Behandelt wird
-    nur `Unattributed weapon appeared: <name>` (`[^%z\r\n]+`, ≤ 64 Zeichen — nur Steuerbytes
+    nur `Player tried to use weapon spawner (V94): <name>` (`[^%z\r\n]+`, ≤ 64 Zeichen — nur Steuerbytes
     ausgeschlossen, damit ein freier `AddonWeapons`-Name nicht auf den alten Pfad fällt); jede andere
     AntiWeaponSpawner-Form läuft unverändert den alten Pfad. Reihenfolge: Attribution im Spiegel →
     Bypass-Gruppe/offenes Grant-Fenster → sonst Gnadenfrist `weaponArbitration.graceMs` = **5000 ms** auf
@@ -3089,8 +3222,8 @@ deployed/getestet.
   (echte Lua-VM), `test-shared-installer.mjs` (Injection-Guard), `test-legacy-detection-coverage.mjs`.
   - **Creator-Arbitrierung.** `entityCreating` merkt sich pro netId den Ersteller (60 s, max. 2048,
     nur solange `AntiSpawnIsolatedVehicles` oder `AntiMonitorInjection` an ist). Client-Reports, die
-    ein Entity per `netId=` benennen (`Vehicle without an owning script appeared at the player …`,
-    `Entity created by the txAdmin monitor resource …`), bannt der Server nur, wenn der Melder der
+    ein Entity per `netId` benennen (V139 `<model> / <netId>`, V140 `<model> / <netId>`, V143
+    `<type> / <model> / <netId>`), bannt der Server nur, wenn der Melder der
     aufgezeichnete Ersteller ist; kein Record, netId 0, Modell- oder Epoch-Abweichung heißt kein Ban.
     Grund: ein beim Opfer gespawntes Fahrzeug migriert zum Opfer, bevor dessen Client es sieht, und
     hat dort nie ein Script — vorher wurde das **Opfer** gebannt. Ersteller ist
@@ -4086,7 +4219,7 @@ deployed/getestet.
   erzeugt wurde, solange sie als `weaponDamageEvent` ankommt; der Wächter wird nur von Treffern gestartet. Die
   schnelle Grenze ist der Schutz vor einem angeschossenen Tank, der ein Auto legitim nach Sekunden sprengt.
   (3) *Client-Beweis mit Server-Urteil:* der Fahrzeug-Pool-Pass in `client.lua` meldet
-  `Vehicle collapsed under the reporter netId=N`, wenn ein Fahrzeug zwischen zwei Pässen von ≥ 800 auf ≤ 0 fällt,
+  `Player tried to explode vehicle (V136): <netId>`, wenn ein Fahrzeug zwischen zwei Pässen von ≥ 800 auf ≤ 0 fällt,
   der lokale Ped es beschädigt hat (`HasEntityBeenDamagedByEntity`, nirgends wird ein Schadens-Eintrag gelöscht)
   und er eine Kugelwaffe hält (`GetWeaponDamageType == 3`). `arbitrateVehicleCollapseReport` auf beiden
   Report-Pfaden lässt nur einen Ban durch, wenn der Server selbst einen Einbruch gesehen hat oder das Fahrzeug
@@ -4728,7 +4861,10 @@ wird und nie die aufrufende Resource.
   2026-10-27: `nvidia/nemotron-3.5-lightning-30b-a3b` (~11 s), `nvidia/nemotron-3.5-super-vl-120b-a12b`
   (~28 s). Bei einem Ausfall zuerst eine Mini-Anfrage pro Modell vom Bot-Host aus schicken (404 vs.
   Hängen unterscheiden), nicht am Prompt suchen. Der Bot laeuft auf dem Panel-Host unter
-  `/home/wails-bot`, in der tmux-Session `bot` (`npm run start`), nicht als Container.
+  `/home/wails-bot` als systemd-Dienst `wails-bot.service` (seit 2026-11-10, `enabled`, `Restart=always` mit
+  Backoff bis 15 min; Neustart und Log: `systemctl restart wails-bot`, `journalctl -u wails-bot -f`), nicht als
+  Container. Davor lief er in einer tmux-Session und blieb nach jedem Hoster-Neustart offline (VM-Poweroffs am
+  2026-11-10), weil nichts ihn wieder startete.
   Gemini (`https://generativelanguage.googleapis.com/v1beta/openai`, verworfen 2026-09-23) hat im
   Free-Tier nur 20 Anfragen pro Modell und ist sonst 20-80 s langsam bzw. 503. Nur `*.nvidia.com`
   bekommt `chat_template_kwargs` (Gemini lehnt das Feld mit HTTP 400 ab), alle anderen
@@ -6037,7 +6173,8 @@ Konstanten werden bei jedem Zugriff neu entschlüsselt (kein Klartext im Laufzei
 Flag), und die Ausgabe wird auf so wenig Zeilen wie der Lexer zulässt zusammengezogen (`--minify`,
 `passes/minify.rs`): kein Zeilenumbruch wird entfernt, der nicht durch echtes Re-Lexen als
 überflüssig bewiesen ist, jede Minify-Ausgabe wird vor der Rückgabe selbst noch einmal re-lext und
-gegen die identische Token-Folge des Originals geprüft. Grund für den eigenen Obfuscator statt
+gegen die identische Token-Folge des Originals geprüft. (Am 2026-11-06 vorübergehend entfernt und am
+selben Tag auf Owner-Wunsch wieder eingesetzt.) Grund für den eigenen Obfuscator statt
 Luraph bei genau diesen zwei Dateien: beide laufen in jeder bzw. jeder migrierten Kundenresource
 einzeln (`shared.lua` als Instrumentierung, `clientloader.lua` als Auto-Clientloader-Stub, siehe
 unten), und der Luraph-Prolog kostet ~81 ms pro Resource beim Laden (v14.9, Lua 5.4; v15 laut
@@ -6076,17 +6213,21 @@ bei shared.lua — der Anti-Hook-Check des Obfuscators biegt die Entschlüsselun
 das manipulierte `debug.getinfo` sieht, und jeder entschlüsselte Eventname wird zu Müll-Bytes statt
 zum echten `__cfx_internal:wails:...`-String. Kein unerwartetes Verhalten, derselbe dokumentierte
 Fail-Closed-Fall wie bei shared.lua, nur erstmals tatsächlich beobachtet statt nur angenommen.
-**Nicht verwendet:** `--vm`/`--max`: der VM-Build dieser Dateien lädt in Lua 5.4 nicht (`attempt to
-call a nil value` im Dispatcher), und ohne `--bind`/`--shield` warnt das Tool selbst, dass der
-VM-Schlüssel rekonstruierbar ist. **Für beide Dateien einzeln bestätigt, nicht nur angenommen**
-(Owner-Nachfrage 2026-11-06, ob `clientloader.lua` auch `--max` bekommen soll): derselbe Fehler, nur
-eine andere lokale Variable (`shared.lua`: Dispatcher-Lokal ungenannt geprüft; `clientloader.lua`:
-`local 'ZsI': attempt to call a nil value`) — der Chunk lädt gar nicht erst, 10/10 Szenarien der
-`diff-clientloader-real-lua.mjs`-Matrix weichen deshalb ab (`load-error`, nicht bloß ein anderer
-Ablauf). `--max` für `clientloader.lua` scharf zu schalten würde also keinen stärker obfuskierten
-Clientloader liefern, sondern jeden Join auf einer konvertierten Kundenresource sofort mit einem
-toten Clientloader-Script enden lassen. `test-shared-obfuscated.mjs` prüft seit 2026-11-06 dieselbe
-Regression für beide Dateien getrennt. Bekannte Kante: ersetzt eine Kundenresource `debug.getinfo` vor
+**Nicht verwendet:** `--vm`/`--max`/`--pack`, **aus Kostengründen, nicht wegen eines Ladefehlers
+(Korrektur 2026-11-06 abends).** Der frühere Befund „der VM-Build von `clientloader.lua` lädt nicht
+(`attempt to call a nil value`)“ war ein Fehler des Test-Treibers: er hielt die FiveM-Natives in einer
+privaten `_ENV`-Tabelle, die `load()` der VM-Runtime (Standard-Umgebung) nicht sieht; der unobfuskierte
+Quelltext fand sie trotzdem. Der Treiber legt sie jetzt in `_G` (wie FiveM), und `--max`, `--vm` und
+`--max --encstr --volatile-consts --rename` sind in der Matrix 10/10 identisch zum Quelltext. **Kosten**
+(Lua 5.4 dieses Rechners, Laden plus erster Lauf des Stubs): ausgelieferter Build ~0,2 ms (8 KB), `--pack`
+~345 ms (31 KB), `--vm` ~580 ms (48 KB), `--max` ~2,6 s (86 KB, so groß wie die Ausgabe der
+Web-Version). Der Stub liegt in **jeder** konvertierten Resource und lädt bei jedem Client beim
+Resource-Start, die Kosten multiplizieren sich also mit der Resource-Zahl (200 Resources mit `--max` wären
+rund 9 Minuten Ladezeit, mit `--vm` rund 2 Minuten); `test-shared-obfuscated.mjs` hält VM und Pack aus beiden
+Presets heraus. Ob LuaGLM in FiveM dieselbe Größenordnung hat, ist ungemessen. Für `shared.lua` ist die
+Aussage „`--max` lädt nicht“ ungeprüft weitergeführt (derselbe Treiber-Typ, offen). Ohne `--bind`/`--shield`
+warnt das Tool zudem, dass der VM-Schlüssel rekonstruierbar ist; `--bind` geht für eine ausgelieferte Datei
+nicht (das Secret läge beim Kunden). Bekannte Kante: ersetzt eine Kundenresource `debug.getinfo` vor
 dem Laden, scheitert der Anti-Hook-Check des Tools an den Strings, und die Wächter laufen in dieser
 Resource nicht.
   **Testfalle beim Bauen eines eigenen Verhaltens-Treibers:** ein Treiber, der `print` überschreibt,
@@ -6145,7 +6286,15 @@ Resource nicht.
   Runtime-Abhängigkeit übrig bleibt. Das Auslieferungsartefakt enthält deshalb bewusst kein
   ausführbares `node_modules` neben `ingress.js`; die MIT-Attribution bleibt separat in
   `THIRD-PARTY-NOTICES.txt` erhalten. `npm run build:resource:dev` bündelt denselben Runtime-Code,
-  lässt ihn aber bewusst unobfuskiert.
+  lässt ihn aber bewusst unobfuskiert. **Mehrzeilige Skripttexte in `ingress.js` (2026-11-06, nicht
+  ausgerollt):** js-confuser lässt mehrzeilige Template-Strings unberührt, die Worker-Probe und die beiden
+  Reparaturskripte (`WORKER_PERMISSION_PROBE_SOURCE`, `WINDOWS_`/`POSIX_WORKER_PERMISSION_REPAIR_SCRIPT`) blieben
+  deshalb als rund 100 lesbare Zeilen im Build. `foldScriptLiterals` (`build-resource.mjs`, nur Prod) macht sie vor
+  der Obfuskation zu normalen String-Literalen und beweist den identischen Wert per Auswertung vor und nach dem
+  Umbau; Interpolation, ein Template mit Escapes oder eine fehlende Konstante brechen den Build ab. Eine neue
+  mehrzeilige Skript-Konstante gehört in `FOLDED_SCRIPT_CONSTANTS`, sonst bleibt sie lesbar
+  (`test-resource-artifact.mjs` prüft: keine eingerückte Zeile, keine Zeilenumbrüche, kein
+  `ErrorActionPreference` im Klartext). Die gebaute `ingress.js` ist dadurch einzeilig, rund 0,8 MB (vorher 0,6 MB).
 - **`stuff/clientloader/clientloader.lua`: von Luraph zum Wails Obfuscator (Historie).** Bis
   2026-09-23 blieb der Stub absichtlich außerhalb jeder Obfuskation (eine pro Zielresource
   vervielfachte VM konnte den ersten Broker-Request verzögern oder verschlucken und

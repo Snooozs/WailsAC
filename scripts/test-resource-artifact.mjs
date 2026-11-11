@@ -536,6 +536,9 @@ const distSharedJs = fs.readFileSync(distSharedJsPath, "utf8");
 assert.equal(distBootstrap, sourceBootstrap, "the tiny Auto Clientloader bootstrap must stay verbatim");
 assert.doesNotMatch(distBootstrap, /\bLPH_[A-Z_]+\b/, "the per-resource bootstrap must not contain a Luraph VM");
 assert.ok(distIngress.length > 100_000, "obfuscated ingress.js must contain the bundled ws runtime");
+assert.doesNotMatch(distIngress, /^[ \t]+\S/m, "the multi-line script literals must be folded into encoded strings, not left as readable lines");
+assert.ok(!distIngress.includes("ErrorActionPreference"), "the Windows repair script must not stay readable in the built ingress.js");
+assert.ok(distIngress.split("\n").length <= 3, "the built ingress.js is a single obfuscated line apart from at most a trailing newline");
 assert.equal(fs.existsSync(path.join(distRoot, "node_modules")), false);
 assert.equal(fs.existsSync(path.join(distRoot, "web", "ui.html")), true);
 assert.match(

@@ -1166,12 +1166,12 @@ pedWorld({ released = true, pos = vec(3, 4, 0) })
 devLogs = {}
 check('a settled player is judged', handleUnattributedReleasedPed(400, 1), true)
 local reason = bans[1] and bans[1].reason or ''
-check('the ban reason still names the model', reason:find('released it immediately without a script: 1234', 1, true) ~= nil, true)
-check('the ban reason carries the distance', reason:find('dist=5.0m', 1, true) ~= nil, true)
-check('the ban reason carries the buckets', reason:find('bucket=0/0', 1, true) ~= nil, true)
-check('the ban reason carries the population type', reason:find('pop=5', 1, true) ~= nil, true)
-check('the ban reason carries the creating script', reason:find('script=nil', 1, true) ~= nil, true)
-check('the ban reason carries the arrival timings', reason:find('sinceBucket=400000ms', 1, true) ~= nil, true)
+check('the ban reason is the code and the model', reason, 'Player tried to spawn ped (V256): 1234')
+check('the player devlog carries the distance', devLogs[1]:find('dist=5.0m', 1, true) ~= nil, true)
+check('the player devlog carries the buckets', devLogs[1]:find('bucket=0/0', 1, true) ~= nil, true)
+check('the player devlog carries the population type', devLogs[1]:find('pop=5', 1, true) ~= nil, true)
+check('the player devlog carries the creating script', devLogs[1]:find('script=nil', 1, true) ~= nil, true)
+check('the player devlog carries the arrival timings', devLogs[1]:find('sinceBucket=400000ms', 1, true) ~= nil, true)
 check('the ban is written to the player devlog too', #devLogs, 1)
 
 pedWorld({ released = true })
@@ -1211,7 +1211,7 @@ serverLaneState.describeReleasedPed = function() error('boom') end
 check('a fault in the debug context never saves a ped', handleUnattributedReleasedPed(400, 1), true)
 serverLaneState.describeReleasedPed = realDescribe
 check('the ban is still issued', bans[1] and bans[1].detection, 'SpawnPed')
-check('the reason says the context is missing', bans[1].reason:find('(context unavailable)', 1, true) ~= nil, true)
+check('the devlog says the context is missing', devLogs[#devLogs]:find('context unavailable', 1, true) ~= nil, true)
 
 pedWorld({ released = true })
 entities[101].pos = vec(3000, 0, 0)
@@ -1306,12 +1306,12 @@ objectWorld({ pos = vec(3, 4, 0) })
 check('an unattributed object at the spawner is handled', judgeObject(), true)
 check('and cancelled', cancelled, 1)
 check('and banned as SpawnObject', bans[1] and bans[1].detection, 'SpawnObject')
-check('the reason keeps its prefix', bans[1].reason:find('Created an unattributed player-owned object: 4321', 1, true) == 1, true)
-check('the reason carries the distance', bans[1].reason:find('dist=5.0m', 1, true) ~= nil, true)
-check('the reason carries the buckets', bans[1].reason:find('bucket=0/0', 1, true) ~= nil, true)
-check('the reason carries the owners', bans[1].reason:find('owner=1/1', 1, true) ~= nil, true)
-check('the reason carries the attachment', bans[1].reason:find('attachedTo=0', 1, true) ~= nil, true)
-check('the reason says nobody else is around', bans[1].reason:find('nearestOther=n/a', 1, true) ~= nil, true)
+check('the reason is the code and the model', bans[1].reason, 'Player tried to spawn object (V255): 4321')
+check('the devlog carries the distance', devLogs[1]:find('dist=5.0m', 1, true) ~= nil, true)
+check('the devlog carries the buckets', devLogs[1]:find('bucket=0/0', 1, true) ~= nil, true)
+check('the devlog carries the owners', devLogs[1]:find('owner=1/1', 1, true) ~= nil, true)
+check('the devlog carries the attachment', devLogs[1]:find('attachedTo=0', 1, true) ~= nil, true)
+check('the devlog says nobody else is around', devLogs[1]:find('nearestOther=n/a', 1, true) ~= nil, true)
 check('the ban is written to the devlog too', #devLogs, 1)
 
 objectWorld({ pos = vec(14.5, 0, 0) })
@@ -1334,7 +1334,7 @@ check('the log names the player it appeared beside', devLogs[1]:find('nearestOth
 objectWorld({ pos = vec(3, 4, 0) })
 player(2, 102, { netId = 1002, pos = vec(8, 4, 0) })
 judgeObject()
-check('a ban names the nearest other player', bans[1].reason:find('nearestOther=2@5.0m', 1, true) ~= nil, true)
+check('the devlog names the nearest other player', devLogs[1]:find('nearestOther=2@5.0m', 1, true) ~= nil, true)
 
 objectWorld({ pos = vec(3, 4, 0) })
 intents[objectModel] = true
@@ -1362,7 +1362,7 @@ serverLaneState.describeObjectSpawn = function() error('boom') end
 check('a fault in the debug context never saves an object', judgeObject(), true)
 serverLaneState.describeObjectSpawn = realDescribeObject
 check('the ban is still issued', bans[1] and bans[1].detection, 'SpawnObject')
-check('the reason says the context is missing', bans[1].reason:find('(context unavailable)', 1, true) ~= nil, true)
+check('the devlog says the context is missing', devLogs[#devLogs]:find('context unavailable', 1, true) ~= nil, true)
 
 objectWorld({ pos = vec(300, 0, 0) })
 for _ = 1, 5 do judgeObject() end
@@ -1833,7 +1833,7 @@ check('a report for another shooter\\'s collapse never bans the reporter', serve
 -- The arbiter on the two report lanes.
 local acknowledged = 0
 local function ack() acknowledged = acknowledged + 1 end
-local REPORT = 'Vehicle collapsed under the reporter netId=9000'
+local REPORT = 'Player tried to explode vehicle (V136): 9000'
 vehicleWorld()
 check('another detection type is not arbitrated', WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(1, 'AimBot', REPORT, ack), false)
 check('another reason shape is not arbitrated', WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(1, 'AntiVehicleExplode', 'something else', ack), false)
@@ -2099,11 +2099,11 @@ local function ack() acked = acked + 1 end
 local rain = spawned(2, vec(502, 0, 20), { netId = 4242 })
 P.recordEntityCreator(rain, 1, 2)
 local model = tostring(PRIMO)
-local scriptless = 'Vehicle without an owning script appeared at the player model=' .. model .. ' netId=4242'
+local scriptless = 'Player tried to spawn isolated vehicles (V139): ' .. model .. ' / 4242'
 check('victim report is resolved', P.arbitrateEntityCreatorReport(2, 'AntiSpawnIsolatedVehicles', scriptless, ack), true)
 check('victim report is acknowledged without a ban', acked, 1)
 check('creator report takes the normal ban path', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles', scriptless, ack), false)
-local monitorReport = 'Entity created by the txAdmin monitor resource type=2 model=' .. model .. ' netId=4242'
+local monitorReport = 'Player tried to use monitor injection (V140): ' .. model .. ' / 4242'
 deleted = {}
 check('monitor report by a migrated-to player is resolved', P.arbitrateEntityCreatorReport(2, 'AntiMonitorInjection', monitorReport, ack), true)
 check('a monitor report by anyone but the creator never deletes', #deleted, 0)
@@ -2113,7 +2113,7 @@ check('the creator-confirmed monitor entity is deleted by the server', deleted[1
 deleted = {}
 local txAdminCar = spawned(2, vec(502, 0, 0), { netId = 4545 })
 check('a txAdmin server spawn is never banned', P.arbitrateEntityCreatorReport(1, 'AntiMonitorInjection',
-    'Entity created by the txAdmin monitor resource type=2 model=' .. model .. ' netId=4545', ack), true)
+    'Player tried to use monitor injection (V140): ' .. model .. ' / 4545', ack), true)
 check('a txAdmin server spawn is never deleted', #deleted, 0)
 -- A removed entity forgets its creator, so a reused netId never inherits a player's record.
 local reused = spawned(2, vec(502, 0, 0), { netId = 4646 })
@@ -2121,22 +2121,22 @@ P.recordEntityCreator(reused, 1, 2)
 P.forgetEntityCreator(reused)
 check('a removed entity leaves no creator for its netId', P.entityCreatorFor(4646, PRIMO), nil)
 check('a reused netId is never banned', P.arbitrateEntityCreatorReport(1, 'AntiMonitorInjection',
-    'Entity created by the txAdmin monitor resource type=2 model=' .. model .. ' netId=4646', ack), true)
+    'Player tried to use monitor injection (V140): ' .. model .. ' / 4646', ack), true)
 check('unknown netId is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
-    'Vehicle without an owning script appeared at the player model=' .. model .. ' netId=77', ack), true)
+    'Player tried to spawn isolated vehicles (V139): ' .. model .. ' / 77', ack), true)
 check('a never-networked vehicle is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
-    'Vehicle without an owning script appeared at the player model=' .. model .. ' netId=0', ack), true)
+    'Player tried to spawn isolated vehicles (V139): ' .. model .. ' / 0', ack), true)
 check('a model mismatch is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
-    'Vehicle without an owning script appeared at the player model=12345 netId=4242', ack), true)
+    'Player tried to spawn isolated vehicles (V139): 12345 / 4242', ack), true)
 check('the old reason without netId is never banned', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
-    'Vehicle without an owning script appeared at the player model=' .. model, ack), true)
+    'Player tried to spawn isolated vehicles (V139): ' .. model, ack), true)
 check('another AntiSpawnIsolatedVehicles reason keeps the normal path', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
     'Locally-owned isolated vehicle model=1 script=x', ack), false)
 check('another detection keeps the normal path', P.arbitrateEntityCreatorReport(1, 'AntiKill', scriptless, ack), false)
 local signed = spawned(2, vec(502, 0, 20), { netId = 4343, model = 3000000000 })
 P.recordEntityCreator(signed, 1, 2)
 check('a signed model from the client still matches', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles',
-    'Vehicle without an owning script appeared at the player model=-1294967296 netId=4343', ack), false)
+    'Player tried to spawn isolated vehicles (V139): -1294967296 / 4343', ack), false)
 P.connectionEpochs[1] = P.connectionEpochs[1] + 100
 check('a creator that reconnected is no longer the creator', P.arbitrateEntityCreatorReport(1, 'AntiSpawnIsolatedVehicles', scriptless, ack), true)
 P.connectionEpochs[1] = P.connectionEpochs[1] - 100
@@ -2185,7 +2185,7 @@ bagWorld()
 judgeBag('player:1', 'safeRun', funcRef())
 check('a function reference bans the writer', bans[1] and bans[1].src, 1)
 check('function reference ban type', bans[1] and bans[1].detection, 'AntiStateBagCrash')
-check('function reference ban wording', bans[1] and bans[1].reason:find('function reference', 1, true) ~= nil, true)
+check('function reference ban code', bans[1] and bans[1].reason, 'Player tried to use state bag crash (V176)')
 check('the reference is cleared', stateSets[1] and stateSets[1].key, 'safeRun')
 bagWorld()
 judgeBag('player:1', 'wrapped', { inner = funcRef() })
@@ -3056,7 +3056,7 @@ player(2, 102, { pos = vec(0, 0, 0) })
 entities[101].attachedTo = 102
 walkFor(serverLaneState.invisibleSpanMs + 2000, 0)
 check('invisible and riding another player bans', #bans, 1)
-check('riding reason names the attachment', bans[1] and bans[1].reason:find('attached to another player', 1, true) ~= nil, true)
+check('riding reason carries the attachment code', bans[1] and bans[1].reason, 'Player tried to use replicated invisible (V285)')
 stateWorld({})
 enabledSet.AntiReplicatedInvisible = true
 player(2, 102, { pos = vec(0, 0, 0) })
@@ -3646,7 +3646,7 @@ settle()
 clipIn(10)
 check('a teleported-in hard launch bans on the first one', pcBans(), 1)
 check('the hard launch bans the clipper', bans[1] and bans[1].src, 1)
-check('the hard launch ban says what happened', string.find(bans[1].reason, 'Teleported into player 2', 1, true) ~= nil, true)
+check('the hard launch ban carries the teleport-in code', bans[1].reason, 'Player tried to use ped clipping (V251)')
 check('the hard launch is an incident for the victim restore', #(P.cheatIncidents[1] or {}), 1)
 -- The same launch without the teleport (walked in) or below the hard rate still needs two.
 pcWorld()
@@ -3664,7 +3664,7 @@ check('the clipper is banned', bans[1] and bans[1].src, 1)
 check('never the thrown player', #bans, 1)
 check('both launches are there for the victim restore', #P.cheatIncidents[1], 2)
 check('the restore baseline sits before the launch', P.cheatIncidents[1][1].pos.x, 10)
-check('a soft launch is not called a teleport-in', string.find(bans[1].reason, 'Teleported', 1, true), nil)
+check('a soft launch is not called a teleport-in', bans[1].reason, 'Player tried to use ped clipping (V252)')
 -- A hard launch with a witnessed teleport is excused before it gets to the hard rule.
 pcWorld()
 settle()
@@ -3811,7 +3811,7 @@ entities[900].attachedTo = 102
 hjScan()
 check('a car hung on another player by who sat in it bans in one sample', bans[1] and bans[1].detection, 'AntiVehicleHijack')
 check('the one who sat in it is banned', bans[1] and bans[1].src, 1)
-check('the ban says what happened', string.find(bans[1].reason, 'Hung a vehicle they sat in', 1, true) ~= nil, true)
+check('the ban carries the hung-vehicle code', bans[1].reason, 'Player tried to hijack vehicle (V291)')
 check('the incident names the victim for the restore', P.cheatIncidents[1] and P.cheatIncidents[1][1].victim, 2)
 check('the victim is remembered for the report guard', serverLaneState.attachedVictims[2] ~= nil, true)
 check('restore off: the car is left alone', #deleted, 0)

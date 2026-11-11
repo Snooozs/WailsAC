@@ -1493,6 +1493,10 @@ function WailsSessionSecurityPrivate.pushResourceCatalog(target, catalog)
     return true
 end
 function WailsSessionSecurityPrivate.hasActionGrant(target, action)
+    local txStates = WailsSessionSecurityPrivate.txAdminStates
+    if txStates and txStates[target] ~= nil and WailsSessionSecurityPrivate.txAdminGrants(target, action) then
+        return true
+    end
     local state = WailsSessionSecurityPrivate.actionGrants[target]
     if not state
         or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[target]
@@ -1586,6 +1590,8 @@ function WailsSessionSecurityPrivate.recordInstalledPersistentState(target, nati
     else
         state.natives[nativeName] = nil
     end
+    pcall(WailsSessionSecurityPrivate.noteScriptAction, target, 'server-state', resource, nativeName,
+        rule.detection, active and 'held' or 'released')
     return true
 end
 function WailsSessionSecurityPrivate.currentPlayerVehicleNetworkId(target)
@@ -1623,6 +1629,19 @@ function WailsSessionSecurityPrivate.hasClientReportActionWindow(target, detecti
     end
     local categories = WailsSessionSecurityPrivate.clientReportActionCategories[detectionType]
     if type(categories) ~= 'table' then return false end
+    local txStates = WailsSessionSecurityPrivate.txAdminStates
+    if txStates then
+        if txStates[target] ~= nil then
+            for action in pairs(categories) do
+                if WailsSessionSecurityPrivate.txAdminGrants(target, action) then return true end
+            end
+        end
+        if detectionType == 'AntiVehicleModifications'
+            and WailsSessionSecurityPrivate.txAdminBoostedVehicle(target)
+        then
+            return true
+        end
+    end
     local windows = WailsSessionSecurityPrivate.clientReportActionWindows[target]
     if type(windows) ~= 'table' then return false end
     local now = GetGameTimer()
@@ -2192,6 +2211,339 @@ function WailsSessionSecurityPrivate.weaponAttributedFor(target, hash)
 end
 -- END weapon attribution mirror
 
+-- BEGIN script action trail
+WailsSessionSecurityPrivate.actionTrails = {}
+WailsSessionSecurityPrivate.actionTrailLimits = { entries = 32, contextMs = 15000, shown = 8, resources = 4 }
+function WailsSessionSecurityPrivate.cleanTrailText(value, limit)
+    if type(value) == 'number' then value = ('%.0f'):format(value) end
+    if type(value) ~= 'string' or value == '' then return '-' end
+    return (value:sub(1, limit):gsub('[^%w_.:%-]', '?'))
+end
+function WailsSessionSecurityPrivate.noteScriptAction(target, origin, resource, nativeName, category, outcome)
+    local P = WailsSessionSecurityPrivate
+    target = tonumber(target)
+    local epoch = target and P.connectionEpochs[target]
+    if not epoch then return false end
+    local trail = P.actionTrails[target]
+    if type(trail) ~= 'table' or trail.connectionEpoch ~= epoch then
+        trail = { connectionEpoch = epoch, entries = {}, cursor = 0 }
+        P.actionTrails[target] = trail
+    end
+    local now = GetGameTimer()
+    origin = P.cleanTrailText(origin, 16)
+    resource = P.cleanTrailText(resource, 64)
+    nativeName = P.cleanTrailText(nativeName, 64)
+    category = P.cleanTrailText(category, 32)
+    outcome = P.cleanTrailText(outcome, 32)
+    local newest = trail.entries[trail.cursor]
+    if newest and newest.origin == origin and newest.resource == resource and newest.native == nativeName
+        and newest.category == category and newest.outcome == outcome
+    then
+        newest.at = now
+        newest.count = newest.count + 1
+        return true
+    end
+    trail.cursor = trail.cursor % P.actionTrailLimits.entries + 1
+    trail.entries[trail.cursor] = {
+        at = now, origin = origin, resource = resource, native = nativeName,
+        category = category, outcome = outcome, count = 1,
+    }
+    return true
+end
+function WailsSessionSecurityPrivate.banScriptContext(src, detectionType)
+    local P = WailsSessionSecurityPrivate
+    local limits = P.actionTrailLimits
+    local now = GetGameTimer()
+    local categories = P.clientReportActionCategories[detectionType]
+    local details, resources, seen = {}, {}, {}
+    local trail = P.actionTrails[src]
+    if type(trail) == 'table' and trail.connectionEpoch == P.connectionEpochs[src] then
+        local index = trail.cursor
+        for _ = 1, limits.entries do
+            local entry = trail.entries[index]
+            if not entry then break end
+            local age = P.timerElapsed(now, entry.at)
+            if age > limits.contextMs then break end
+            if type(categories) ~= 'table' or categories[entry.category] == true or entry.origin == 'txadmin' then
+                if #details < limits.shown then
+                    details[#details + 1] = ('%.1fs %s %s %s %s %s x%d'):format(
+                        age / 1000, entry.origin, entry.resource, entry.native, entry.category,
+                        entry.outcome, entry.count
+                    )
+                end
+                local label = entry.origin == 'txadmin' and ('txAdmin (' .. entry.native .. ')')
+                    or (entry.resource .. ' (' .. entry.category .. ')')
+                if entry.resource ~= '-' and not seen[label] and #resources < limits.resources then
+                    seen[label] = true
+                    resources[#resources + 1] = label
+                end
+            end
+            index = index - 1
+            if index < 1 then index = limits.entries end
+        end
+    end
+    local txText = P.describeTxAdminState and P.describeTxAdminState(src, now) or nil
+    if #details == 0 and not txText then return nil, nil end
+    local detail = (#details > 0 and table.concat(details, '; ') or 'no script action')
+        .. (txText and (' | txadmin=' .. txText) or '')
+    return detail, #resources > 0 and table.concat(resources, ', ') or nil
+end
+function WailsSessionSecurityPrivate.logBanScriptContext(src, detectionType)
+    local P = WailsSessionSecurityPrivate
+    local detail, summary = P.banScriptContext(src, detectionType)
+    logPlayerDev(src, ('script context at ban: type=%s %s'):format(tostring(detectionType), detail or 'none'))
+    local trail = P.actionTrails[src]
+    local now = GetGameTimer()
+    if summary and type(trail) == 'table'
+        and (not trail.contextAt or P.timerElapsed(now, trail.contextAt) >= 10000)
+    then
+        trail.contextAt = now
+        P.emitPanelLog('info', 'Ban context', ('Before the %s action against %s, these scripts acted on the player: %s'):format(
+            P.cleanTrailText(detectionType, 48),
+            P.boundedPublicDiagnostic(GetPlayerName(src) or ('#' .. tostring(src)), 48),
+            summary
+        ))
+    end
+end
+-- END script action trail
+
+-- BEGIN txAdmin bridge
+WailsSessionSecurityPrivate.ENFORCE_TXADMIN_BRIDGE = true
+WailsSessionSecurityPrivate.txAdminStates = {}
+WailsSessionSecurityPrivate.txAdminBoostedVehicles = {}
+WailsSessionSecurityPrivate.txAdminBoostedCount = 0
+WailsSessionSecurityPrivate.txAdminUnknownActions = {}
+WailsSessionSecurityPrivate.txAdminLimits = {
+    fallTrailMs = 30000, modeTrailMs = 3000, teleportMs = 8000, healMs = 8000, repairMs = 5000,
+    spectateTrailMs = 8000, spectateSanityMs = 30000, spectateCheckMs = 2000, spectateMaxMs = 3600000,
+    maxBoosted = 256,
+}
+WailsSessionSecurityPrivate.txAdminModeActions = {
+    noclip = { movement = true, protection = true, appearance = true, camera = true, vehicle = true },
+    godmode = { protection = true },
+    superjump = { movement = true, stamina = true },
+    spectate = { movement = true, appearance = true, camera = true },
+    fall = { movement = true, protection = true, appearance = true, vehicle = true },
+}
+WailsSessionSecurityPrivate.txAdminKnownActions = {
+    playerModeChanged = true, teleportCoords = true, teleportWaypoint = true, teleportPlayer = true,
+    summonPlayer = true, healSelf = true, healPlayer = true, vehicleRepair = true, vehicleBoost = true,
+    spectatePlayer = true,
+    healAll = false, announcement = false, clearArea = false, showPlayerIDs = false, deleteVehicle = false,
+    freezePlayer = false, drunkEffect = false, setOnFire = false, wildAttack = false, spawnVehicle = false,
+}
+function WailsSessionSecurityPrivate.txAdminState(target)
+    local P = WailsSessionSecurityPrivate
+    local epoch = P.connectionEpochs[target]
+    if not epoch then return nil end
+    local state = P.txAdminStates[target]
+    if type(state) ~= 'table' or state.connectionEpoch ~= epoch then
+        state = { connectionEpoch = epoch, windows = {} }
+        P.txAdminStates[target] = state
+    end
+    return state
+end
+function WailsSessionSecurityPrivate.txAdminTrail(state, modeKey, durationMs, now)
+    local P = WailsSessionSecurityPrivate
+    local actions = {}
+    for action in pairs(P.txAdminModeActions[modeKey]) do actions[action] = true end
+    local untilAt = (now + durationMs) % P.timerModulus
+    if state.trailUntil and not P.timerReached(now, state.trailUntil) then
+        for action in pairs(state.trailActions) do actions[action] = true end
+        if P.timerDelta(state.trailUntil, untilAt) > 0 then untilAt = state.trailUntil end
+    end
+    state.trailActions = actions
+    state.trailUntil = untilAt
+end
+function WailsSessionSecurityPrivate.txAdminWindow(target, action, durationMs)
+    local P = WailsSessionSecurityPrivate
+    target = tonumber(target)
+    if not target or target ~= math.floor(target) or target <= 0 or GetPlayerName(target) == nil then return false end
+    local state = P.txAdminState(target)
+    if not state then return false end
+    state.windows[action] = (GetGameTimer() + durationMs) % P.timerModulus
+    return true
+end
+function WailsSessionSecurityPrivate.txAdminEndSpectate(target, reason)
+    local P = WailsSessionSecurityPrivate
+    local state = P.txAdminStates[target]
+    if type(state) ~= 'table' or not state.spectateSince then return false end
+    state.spectateSince = nil
+    state.spectateCheckedAt = nil
+    P.txAdminTrail(state, 'spectate', P.txAdminLimits.spectateTrailMs, GetGameTimer())
+    pcall(P.noteScriptAction, target, 'txadmin', 'monitor', 'spectateEnd', reason, 'released')
+    logPlayerDev(target, 'txAdmin spectate holder released: ' .. tostring(reason))
+    return true
+end
+function WailsSessionSecurityPrivate.txAdminGrants(target, action) LPH_ATTRIBUTES(PRESET(FAST))
+    local P = WailsSessionSecurityPrivate
+    local state = P.txAdminStates[target]
+    if state == nil then return false end
+    if state.connectionEpoch ~= P.connectionEpochs[target] then
+        P.txAdminStates[target] = nil
+        return false
+    end
+    local now = GetGameTimer()
+    local modes = P.txAdminModeActions
+    local granted = state.mode ~= nil and modes[state.mode][action] == true
+    if not granted and state.trailUntil then
+        if P.timerReached(now, state.trailUntil) then
+            state.trailUntil = nil
+            state.trailActions = nil
+        else
+            granted = state.trailActions[action] == true
+        end
+    end
+    if state.spectateSince then
+        local limits = P.txAdminLimits
+        local age = P.timerElapsed(now, state.spectateSince)
+        if age > limits.spectateMaxMs then
+            P.txAdminEndSpectate(target, 'timeout')
+        elseif age > limits.spectateSanityMs
+            and P.timerElapsed(now, state.spectateCheckedAt or state.spectateSince) >= limits.spectateCheckMs
+        then
+            state.spectateCheckedAt = now
+            local ped = GetPlayerPed(target)
+            local visibleOk, visible = pcall(IsEntityVisible, ped)
+            if visibleOk and (visible == true or visible == 1) then
+                P.txAdminEndSpectate(target, 'visible')
+            end
+        end
+        if not granted then
+            granted = state.spectateSince ~= nil and modes.spectate[action] == true
+                or state.trailUntil ~= nil and state.trailActions[action] == true
+        end
+    end
+    if not granted then
+        local untilAt = state.windows[action]
+        if untilAt then
+            if P.timerReached(now, untilAt) then
+                state.windows[action] = nil
+            else
+                granted = true
+            end
+        end
+    end
+    if granted and P.ENFORCE_TXADMIN_BRIDGE ~= true then
+        if not state.shadowLoggedAt or P.timerElapsed(now, state.shadowLoggedAt) >= 10000 then
+            state.shadowLoggedAt = now
+            logPlayerDev(target, ('txAdmin bridge would excuse %s (not enforced)'):format(tostring(action)))
+        end
+        return false
+    end
+    return granted
+end
+function WailsSessionSecurityPrivate.txAdminBoostedVehicle(target)
+    local P = WailsSessionSecurityPrivate
+    if P.txAdminBoostedCount < 1 or P.ENFORCE_TXADMIN_BRIDGE ~= true then return false end
+    local netId = P.currentPlayerVehicleNetworkId(target)
+    local model = netId and P.txAdminBoostedVehicles[netId]
+    if not model then return false end
+    local entityOk, entity = pcall(NetworkGetEntityFromNetworkId, netId)
+    local modelOk, current = pcall(GetEntityModel, entityOk and entity or 0)
+    if modelOk and current == model then return true end
+    P.txAdminBoostedVehicles[netId] = nil
+    P.txAdminBoostedCount = P.txAdminBoostedCount - 1
+    return false
+end
+function WailsSessionSecurityPrivate.describeTxAdminState(target, now)
+    local P = WailsSessionSecurityPrivate
+    local state = P.txAdminStates[target]
+    if type(state) ~= 'table' or state.connectionEpoch ~= P.connectionEpochs[target] then return nil end
+    local parts = {}
+    if state.mode then parts[#parts + 1] = 'mode:' .. state.mode end
+    if state.spectateSince then
+        parts[#parts + 1] = ('spectate:%.0fs'):format(P.timerElapsed(now, state.spectateSince) / 1000)
+    end
+    if state.trailUntil and not P.timerReached(now, state.trailUntil) then
+        parts[#parts + 1] = ('trail:%.0fs'):format(P.timerDelta(state.trailUntil, now) / 1000)
+    end
+    for action, untilAt in pairs(state.windows) do
+        if not P.timerReached(now, untilAt) then
+            parts[#parts + 1] = ('%s:%.0fs'):format(action, P.timerDelta(untilAt, now) / 1000)
+        end
+    end
+    table.sort(parts)
+    return #parts > 0 and table.concat(parts, ',') or nil
+end
+function WailsSessionSecurityPrivate.handleTxAdminMenuAction(target, action, allowed, data)
+    local P = WailsSessionSecurityPrivate
+    target = tonumber(target)
+    if not target or target ~= math.floor(target) or target <= 0 or GetPlayerName(target) == nil
+        or type(action) ~= 'string' or #action < 1 or #action > 32
+    then
+        return false
+    end
+    local acts = P.txAdminKnownActions[action]
+    local detail = (type(data) == 'string' or type(data) == 'number') and data or '-'
+    pcall(P.noteScriptAction, target, 'txadmin', 'monitor', action, detail, allowed == true and 'allowed' or 'denied')
+    if acts == nil then
+        if not P.txAdminUnknownActions[action] and P.cleanTrailText(action, 32) == action then
+            P.txAdminUnknownActions[action] = true
+            logPlayerDev(target, 'txAdmin bridge saw an unknown menu action: ' .. action)
+        end
+        return false
+    end
+    if acts ~= true or allowed ~= true then return false end
+    local limits = P.txAdminLimits
+    local now = GetGameTimer()
+    if action == 'playerModeChanged' then
+        if data ~= 'noclip' and data ~= 'godmode' and data ~= 'superjump' and data ~= 'none' then return false end
+        local state = P.txAdminState(target)
+        if not state then return false end
+        local previous = state.mode
+        if previous == 'noclip' and data ~= 'noclip' then
+            P.txAdminTrail(state, 'fall', limits.fallTrailMs, now)
+        elseif previous and previous ~= data then
+            P.txAdminTrail(state, previous, limits.modeTrailMs, now)
+        end
+        state.mode = data ~= 'none' and data or nil
+        logPlayerDev(target, ('txAdmin player mode %s -> %s'):format(tostring(previous or 'none'), data))
+    elseif action == 'teleportCoords' or action == 'teleportWaypoint' or action == 'teleportPlayer' then
+        P.txAdminWindow(target, 'movement', limits.teleportMs)
+    elseif action == 'summonPlayer' then
+        if P.txAdminWindow(data, 'movement', limits.teleportMs) then
+            pcall(P.noteScriptAction, data, 'txadmin', 'monitor', 'summoned', target, 'allowed')
+        end
+    elseif action == 'healSelf' then
+        P.txAdminWindow(target, 'protection', limits.healMs)
+    elseif action == 'healPlayer' then
+        if P.txAdminWindow(data, 'protection', limits.healMs) then
+            pcall(P.noteScriptAction, data, 'txadmin', 'monitor', 'healed', target, 'allowed')
+        end
+    elseif action == 'vehicleRepair' then
+        P.txAdminWindow(target, 'vehicle', limits.repairMs)
+    elseif action == 'vehicleBoost' then
+        local netId = P.currentPlayerVehicleNetworkId(target)
+        local entityOk, entity = pcall(NetworkGetEntityFromNetworkId, netId or 0)
+        local modelOk, model = pcall(GetEntityModel, entityOk and entity or 0)
+        if netId and modelOk and type(model) == 'number' and model ~= 0 then
+            if P.txAdminBoostedCount >= limits.maxBoosted then
+                P.txAdminBoostedVehicles = {}
+                P.txAdminBoostedCount = 0
+            end
+            if not P.txAdminBoostedVehicles[netId] then P.txAdminBoostedCount = P.txAdminBoostedCount + 1 end
+            P.txAdminBoostedVehicles[netId] = model
+        end
+    elseif action == 'spectatePlayer' then
+        local state = P.txAdminState(target)
+        if not state then return false end
+        state.spectateSince = now
+        state.spectateCheckedAt = now
+    end
+    return true
+end
+function WailsSessionSecurityPrivate.handleTxAdminHealAll()
+    local P = WailsSessionSecurityPrivate
+    for _, player in ipairs(GetPlayers()) do
+        P.txAdminWindow(player, 'protection', P.txAdminLimits.healMs)
+    end
+end
+function WailsSessionSecurityPrivate.clearTxAdminStates()
+    WailsSessionSecurityPrivate.txAdminStates = {}
+end
+-- END txAdmin bridge
+
 function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)
     return type(detectionType) == 'string'
         and WailsSessionSecurityPrivate.alwaysOnClientReportTypes[detectionType] == true
@@ -2231,10 +2583,13 @@ function WailsSessionSecurityPrivate.grantPlayerAction(target, action, durationM
         state.actions[action] = nil
         local reportWindows = WailsSessionSecurityPrivate.clientReportActionWindows[target]
         if reportWindows then reportWindows[action] = nil end
+        pcall(WailsSessionSecurityPrivate.noteScriptAction, target, 'grant', '-', '-', action, 'revoked')
     else
         scope = type(scope) == 'table' and scope or {}
         local remainingUses = tonumber(scope.remainingUses) or 1
         if remainingUses ~= math.floor(remainingUses) or remainingUses < 1 or remainingUses > 8 then return false end
+        pcall(WailsSessionSecurityPrivate.noteScriptAction, target, 'grant', scope.resource, scope.nativeName,
+            action, 'granted')
         local expiresAt = (GetGameTimer() + durationMs) % WailsSessionSecurityPrivate.timerModulus
         state.actions[action] = {
             expiresAt = expiresAt,
@@ -9172,6 +9527,8 @@ AddEventHandler('playerDropped', function()
     WailsSessionSecurityPrivate.heldWeaponClaims[src] = nil
     WailsSessionSecurityPrivate.pedIdentitySamples[src] = nil
     WailsSessionSecurityPrivate.installedPersistentStates[src] = nil
+    WailsSessionSecurityPrivate.actionTrails[src] = nil
+    WailsSessionSecurityPrivate.txAdminStates[src] = nil
     WailsSessionSecurityPrivate.deadPlayersByAttacker[src] = nil
     WailsSessionSecurityPrivate.victimHistory[src] = nil
     WailsSessionSecurityPrivate.cheatIncidents[src] = nil
@@ -9583,6 +9940,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
             tostring(detectionType),
             WailsSessionSecurityPrivate.boundedPublicDiagnostic(reason, 160)
         ))
+        pcall(WailsSessionSecurityPrivate.logBanScriptContext, src, detectionType)
         if type(onDurable) == 'function' then
             local callbackOk, callbackError = pcall(onDurable, { kickOnly = true })
             if not callbackOk then logDev('kick-only detection callback failed: ' .. tostring(callbackError)) end
@@ -9653,6 +10011,7 @@ local function reportAndBanPlayer(src, detectionType, reason, dropIfOffline, onD
         return ('%dms'):format(((to or GetGameTimer()) - from) % 4294967296)
     end
     pcall(WailsSessionSecurityPrivate.describeBanScene, src, detectionType)
+    pcall(WailsSessionSecurityPrivate.logBanScriptContext, src, detectionType)
     pushPlayerDevLog(src, 'warn', ('ban pipeline started: detectionType=%s'):format(tostring(detectionType)))
     flushPlayerDevLogBuffer(playerLicense)
 
@@ -10436,10 +10795,10 @@ end
 
 function WailsSessionSecurityPrivate.healthRefillReportKey(detectionType, reason)
     if detectionType ~= 'AntiInfiniteRefill' or type(reason) ~= 'string' or #reason > 128 then return nil end
-    local delta = tonumber(reason:match('^Repeated health increase by (%d+) in one second$')
-        or reason:match('^Repeated%?health%?increase%?by%?(%d+)%?in%?one%?second$'))
+    local delta = tonumber(reason:match('^Player tried to use infinite refill %(V80%): (%d+)$')
+        or reason:match('^Player%?tried%?to%?use%?infinite%?refill%?%(V80%):%?(%d+)$'))
     if not delta or delta ~= math.floor(delta) or delta < 40 or delta > 200 then return nil end
-    return ('Repeated health increase by %d in one second'):format(delta)
+    return ('health-refill:%d'):format(delta)
 end
 
 local function acknowledgeDurableDetectionReport(src, reportId, detectionType, reason, reportRevision)
@@ -10632,10 +10991,7 @@ WailsSessionSecurityPrivate.enforceAuthenticatedClientTamper = function(src, sum
     reportAndBanPlayer(
         src,
         'AntiCheatTamper',
-        ('Authenticated protected client runtime mutation (%s via %s)'):format(
-            evidence,
-            tostring(carrier)
-        ),
+        'Player tried to tamper the anticheat (V172)',
         true
     )
     return false
@@ -11798,10 +12154,13 @@ AddEventHandler('wails:installedActionObservation', function(
                 type(originResource) == 'string' and originResource:sub(1, 64):gsub('[^%w_.%-]', '?') or 'unknown'
             ))
         end
+        pcall(WailsSessionSecurityPrivate.noteScriptAction, src, 'client', originResource, nativeName,
+            WailsSessionSecurityPrivate.installedActionNativeCategories[nativeName], 'not-integrated')
         return
     end
     local action = WailsSessionSecurityPrivate.installedActionNativeCategories[nativeName]
     if type(action) ~= 'string' then return end
+    pcall(WailsSessionSecurityPrivate.noteScriptAction, src, 'client', originResource, nativeName, action, 'observed')
     if action == 'movement' then
         WailsSessionSecurityPrivate.recordClientMovementWitness(src, originResource, detail)
     elseif nativeName == 'SetRunSprintMultiplierForPlayer' or nativeName == 'SetSwimMultiplierForPlayer'
@@ -12746,7 +13105,7 @@ function WailsSessionSecurityPrivate.resolveWeaponSuspicionOnClient(src, hash)
 end
 function WailsSessionSecurityPrivate.arbitrateWeaponInventoryReport(src, detectionType, reason, acknowledge)
     if detectionType ~= 'AntiWeaponSpawner' or type(reason) ~= 'string' then return false end
-    local weaponName = reason:match('^Unattributed weapon appeared: ([^%z\r\n]+)$')
+    local weaponName = reason:match('^Player tried to use weapon spawner %(V94%): ([^%z\r\n]+)$')
     if weaponName == nil or #weaponName > 64 then return false end
     local hashOk, rawHash = pcall(GetHashKey, weaponName)
     local hash = hashOk and WailsSessionSecurityPrivate.normalizeWeaponHash(rawHash) or nil
@@ -12840,18 +13199,34 @@ function WailsSessionSecurityPrivate.entityCreatorFor(netId, model)
 end
 WailsSessionSecurityPrivate.entityCreatorReportShapes = {
     AntiSpawnIsolatedVehicles = {
-        prefix = 'Vehicle without an owning script appeared at the player ',
-        pattern = '^Vehicle without an owning script appeared at the player model=(%-?%d+) netId=(%d+)$',
+        {
+            prefix = '^Player tried to spawn isolated vehicles %(V139%)',
+            pattern = '^Player tried to spawn isolated vehicles %(V139%): (%-?%d+) / (%d+)$',
+        },
     },
     AntiMonitorInjection = {
-        prefix = 'Entity created by the txAdmin monitor resource ',
-        pattern = '^Entity created by the txAdmin monitor resource type=%d model=(%-?%d+) netId=(%d+)$',
+        {
+            prefix = '^Player tried to use monitor injection %(V140%)',
+            pattern = '^Player tried to use monitor injection %(V140%): (%-?%d+) / (%d+)$',
+        },
+        {
+            prefix = '^Player tried to use monitor injection %(V143%)',
+            pattern = '^Player tried to use monitor injection %(V143%): %d+ / (%-?%d+) / (%d+)$',
+        },
     },
 }
 function WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detectionType, reason, acknowledge)
     local P = WailsSessionSecurityPrivate
-    local shape = P.entityCreatorReportShapes[detectionType]
-    if not shape or type(reason) ~= 'string' or reason:sub(1, #shape.prefix) ~= shape.prefix then return false end
+    local shapes = P.entityCreatorReportShapes[detectionType]
+    if not shapes or type(reason) ~= 'string' then return false end
+    local shape = nil
+    for _, candidate in ipairs(shapes) do
+        if reason:find(candidate.prefix) then
+            shape = candidate
+            break
+        end
+    end
+    if not shape then return false end
     local modelText, netIdText = reason:match(shape.pattern)
     local model, netId = tonumber(modelText), tonumber(netIdText)
     if not model or not netId then
@@ -12890,7 +13265,7 @@ function WailsSessionSecurityPrivate.arbitrateEntityCreatorReport(src, detection
     end
     return false
 end
-WailsSessionSecurityPrivate.vehicleCollapseReportPattern = '^Vehicle collapsed under the reporter netId=(%d+)$'
+WailsSessionSecurityPrivate.vehicleCollapseReportPattern = '^Player tried to explode vehicle %(V136%): (%d+)$'
 function WailsSessionSecurityPrivate.arbitrateVehicleCollapseReport(src, detectionType, reason, acknowledge)
     local P = WailsSessionSecurityPrivate
     if detectionType ~= 'AntiVehicleExplode' or type(reason) ~= 'string' then return false end
@@ -12936,9 +13311,7 @@ function WailsSessionSecurityPrivate.decideWeaponSuspicion(src, hash, entry)
     reportAndBanPlayer(
         src,
         'AntiWeaponSpawner',
-        ('%s (server arbitration: no attribution on record after %dms)'):format(
-            entry.reason, P.weaponArbitration.graceMs
-        ),
+        ('Player tried to use weapon spawner (V279): %s'):format(entry.name),
         false,
         nil
     )
@@ -13061,9 +13434,7 @@ function WailsSessionSecurityPrivate.judgeHeldWeaponMismatch(src, mismatch, serv
     reportAndBanPlayer(
         src,
         'AntiWeaponSpawner',
-        ('Held weapon contradicts the client report: the client says %s, OneSync shows an unattributed %s held for %ds'):format(
-            tostring(mismatch.claimed), tostring(mismatch.replicated), math.floor(mismatch.persistedMs / 1000)
-        ),
+        ('Player tried to use weapon spawner (V173): %s'):format(tostring(mismatch.replicated)),
         false,
         nil
     )
@@ -13094,9 +13465,7 @@ function WailsSessionSecurityPrivate.judgeWeaponSpoof(src, mismatch, serverOnFoo
     reportAndBanPlayer(
         src,
         'AntiWeaponSpoof',
-        ('The client kept reporting empty hands while OneSync showed %s held for %ds'):format(
-            tostring(mismatch.replicated), math.floor(mismatch.persistedMs / 1000)
-        ),
+        ('Player tried to use weapon spoof (V174): %s'):format(tostring(mismatch.replicated)),
         false,
         nil
     )
@@ -13322,13 +13691,13 @@ local function handleSecureDetectionReport(src, body)
             acknowledgeDurableDetectionReport(src, reportId)
             return
         end
-        reason = ('%s (server-observed engine %.1f, body %.1f)'):format(
-            reason, observedEngine, observedBody
-        )
+        logPlayerDev(src, ('AntiVehicleGodmode corroborated by OneSync (engine %.1f, body %.1f)'):format(
+            observedEngine, observedBody
+        ))
     end
 
     if detectionType == 'NoClip' and type(reason) == 'string'
-        and reason:find('Legacy NoClip frozen height-above-ground', 1, true)
+        and reason:find('(V22)', 1, true)
     then
         local corroborated = false
         local observedDz = nil
@@ -13356,11 +13725,11 @@ local function handleSecureDetectionReport(src, body)
             acknowledgeDurableDetectionReport(src, reportId)
             return
         end
-        reason = ('%s (server-observed dz %.2f)'):format(reason, observedDz)
+        logPlayerDev(src, ('NoClip height freeze corroborated by OneSync (dz %.2f)'):format(observedDz))
     end
 
     if detectionType == 'NoClip' and type(reason) == 'string'
-        and reason:find('Occupied vehicle frozen height-above-ground', 1, true)
+        and reason:find('(V129)', 1, true)
     then
         local corroborated = false
         local observedDz = nil
@@ -13391,7 +13760,7 @@ local function handleSecureDetectionReport(src, body)
             acknowledgeDurableDetectionReport(src, reportId)
             return
         end
-        reason = ('%s (server-observed dz %.2f)'):format(reason, observedDz)
+        logPlayerDev(src, ('NoClip vehicle height freeze corroborated by OneSync (dz %.2f)'):format(observedDz))
     end
 
     reportAndBanPlayer(
@@ -13969,11 +14338,11 @@ exports('ReportInstalledEventViolation', function(serverId, violation, eventName
     if not targetId or GetPlayerName(targetId) == nil then return false, 'invalid_target' end
 
     local violations = {
-        plaintext_route = 'Triggered a protected server event on its unrouted plaintext name',
-        signature_missing = 'Triggered a protected server event without a routing signature',
-        signature_malformed = 'Triggered a protected server event with a malformed routing signature',
-        signature_replayed = 'Replayed a routing signature on a protected server event',
-        decoy_route = 'Triggered a protected server event on a decoy routing name',
+        plaintext_route = 'Player tried to trigger server event (V280)',
+        signature_missing = 'Player tried to trigger server event (V281)',
+        signature_malformed = 'Player tried to trigger server event (V282)',
+        signature_replayed = 'Player tried to trigger server event (V283)',
+        decoy_route = 'Player tried to trigger server event (V284)',
     }
     local reason = type(violation) == 'string' and violations[violation] or nil
     if reason == nil then return false, 'invalid_violation' end
@@ -14080,8 +14449,16 @@ end)
 AddEventHandler('txsv:logger:menuEvent', function(target, action, allowed, model)
     if trustedGetInvokingResource() ~= 'monitor'
         or GetResourceState('monitor') ~= 'started'
-        or action ~= 'spawnVehicle'
-        or allowed ~= true
+    then
+        return
+    end
+    if action ~= 'spawnVehicle' then
+        pcall(WailsSessionSecurityPrivate.handleTxAdminMenuAction, target, action, allowed, model)
+        return
+    end
+    pcall(WailsSessionSecurityPrivate.noteScriptAction, target, 'txadmin', 'monitor', 'spawnVehicle', model,
+        allowed == true and 'allowed' or 'denied')
+    if allowed ~= true
         or type(model) ~= 'string' or #model < 1 or #model > 96 or model:find('[%z\r\n]')
     then
         return
@@ -14107,6 +14484,17 @@ AddEventHandler('txsv:logger:menuEvent', function(target, action, allowed, model
             resource = 'monitor',
         }
     )
+end)
+AddEventHandler('txsv:req:spectate:end', function()
+    local src = tonumber(source)
+    if src then pcall(WailsSessionSecurityPrivate.txAdminEndSpectate, src, 'ended') end
+end)
+AddEventHandler('txAdmin:events:playerHealed', function(data)
+    if trustedGetInvokingResource() ~= 'monitor' or type(data) ~= 'table' or data.target ~= -1 then return end
+    pcall(WailsSessionSecurityPrivate.handleTxAdminHealAll)
+end)
+AddEventHandler('onResourceStop', function(stoppedResource)
+    if stoppedResource == 'monitor' then pcall(WailsSessionSecurityPrivate.clearTxAdminStates) end
 end)
 
 function WailsSessionSecurityPrivate.handleInstalledBackdoorFinding(invokingResource, kind, detail)
@@ -18620,9 +19008,7 @@ end)()
                 victim, laterDistance, count, lane.remoteSpawnStrikes
             ))
             if confirmed then
-                ban(sender, 'AntiRemoteSpawn', ('Spawned entities next to other players from %.0fm away in %d separate bursts (last model %.0f)'):format(
-                    laterDistance, count, model
-                ))
+                ban(sender, 'AntiRemoteSpawn', 'Player tried to spawn remotely (V175)')
             end
         end)
         return true
@@ -18694,14 +19080,10 @@ end)()
         end)
         local keyText = #key <= 64 and not key:find('[%z\r\n]') and key or 'unprintable'
         if what == 'function reference' then
-            ban(src, 'AntiStateBagCrash', ('Replicated state bag %s key %s carried a function reference'):format(
-                playerId and 'player' or 'entity', keyText
-            ))
+            ban(src, 'AntiStateBagCrash', 'Player tried to use state bag crash (V176)')
             return
         end
-        ban(src, 'AntiStateBagCrash', ('Replicated state bag %s key %s exceeded the %s limit'):format(
-            playerId and 'player' or 'entity', keyText, tostring(what)
-        ))
+        ban(src, 'AntiStateBagCrash', 'Player tried to use state bag crash (V177)')
     end
 
     function serverLaneState.syncStateBagWatch()
@@ -18870,9 +19252,7 @@ end)()
                         out.distance, P.timerElapsed(now, out.at), count, lane.blinkStrikes
                     ))
                     if confirmed then
-                        banned = ban(src, 'AntiBlinkTeleport', ('Warped %.0fm away and back within %.1fs, %d times'):format(
-                            out.distance, P.timerElapsed(now, out.at) / 1000, count
-                        )) ~= false
+                        banned = ban(src, 'AntiBlinkTeleport', 'Player tried to blink teleport (V178)') ~= false
                     end
                 end
             elseif not out then
@@ -18905,9 +19285,7 @@ end)()
         state.changes = kept
         if #kept >= lane.taskSpamChanges and not P.hasClientReportActionWindow(src, 'AntiTaskSpam') then
             state.changes = {}
-            ban(src, 'AntiTaskSpam', ('Switched scripted tasks %d times in %ds'):format(
-                #kept, math.floor(lane.taskSpamWindowMs / 1000)
-            ))
+            ban(src, 'AntiTaskSpam', 'Player tried to spam tasks (V179)')
         end
     end
 
@@ -18961,9 +19339,7 @@ end)()
             logPlayerDev(src, 'revive not judged: this server has shown no witnessed resurrect in 7 days')
             return
         end
-        ban(src, 'AntiSelfRevive', ('Came back to life without any revive (health %d) from a script, txAdmin or the server'):format(
-            math.floor(rawHealth)
-        ))
+        ban(src, 'AntiSelfRevive', 'Player tried to revive self (V180)')
     end
 
     function serverLaneState.recordTxAdminHeal(target)
@@ -19007,11 +19383,11 @@ end)()
             local invincible = alive and not parked and truthy(pcall(GetPlayerInvincible, src))
                 and not exempt('AntiInvincible')
             if P.observeTelemetryDivergence(src, 'replicated-invincible', invincible, now, lane.flagSpanMs) then
-                ban(src, 'AntiReplicatedPlayerFlags', 'Replicated player state stayed invincible')
+                ban(src, 'AntiReplicatedPlayerFlags', 'Player tried to use replicated player flags (V181)')
             end
             local superJump = alive and truthy(pcall(IsPlayerUsingSuperJump, src)) and not exempt('AntiSuperJump')
             if P.observeTelemetryDivergence(src, 'replicated-superjump', superJump, now, lane.flagSpanMs) then
-                ban(src, 'AntiReplicatedPlayerFlags', 'Replicated player state kept super jump enabled')
+                ban(src, 'AntiReplicatedPlayerFlags', 'Player tried to use replicated player flags (V182)')
             end
             local weaponOk, weaponModifier = pcall(GetPlayerWeaponDamageModifier, src)
             local meleeOk, meleeModifier = pcall(GetPlayerMeleeWeaponDamageModifier, src)
@@ -19021,7 +19397,7 @@ end)()
             )
             local boosted = modifier > lane.damageModifierCeiling and not exempt('AntiWeaponDamagesModifier')
             if P.observeTelemetryDivergence(src, 'replicated-damage-modifier', boosted, now, lane.flagSpanMs) then
-                ban(src, 'AntiReplicatedPlayerFlags', ('Replicated damage modifier stayed at %.2f'):format(modifier))
+                ban(src, 'AntiReplicatedPlayerFlags', 'Player tried to use replicated player flags (V183)')
             end
         end
 
@@ -19037,7 +19413,7 @@ end)()
                 and not exempt('AntiFreeCam') and not exempt('AntiSpectate')
                 and not serverLaneState.sceneHeld(ped, true)
             if P.observeTelemetryDivergence(src, 'replicated-freecam', away, now, lane.freeCamSpanMs) then
-                ban(src, 'AntiReplicatedFreeCam', ('Replicated free camera stayed %.0fm away from the player'):format(distance))
+                ban(src, 'AntiReplicatedFreeCam', 'Player tried to use replicated free cam (V184)')
             end
         end
 
@@ -19065,8 +19441,8 @@ end)()
                 and not exempt('Invisible')
             if P.observeTelemetryDivergence(src, 'replicated-invisible', different, now, lane.invisibleSpanMs) then
                 ban(src, 'AntiReplicatedInvisible', ridingPlayer
-                    and 'Replicated ped stayed invisible while attached to another player'
-                    or 'Replicated ped kept moving on foot while invisible')
+                    and 'Player tried to use replicated invisible (V285)'
+                    or 'Player tried to use replicated invisible (V286)')
             end
         elseif lane.invisiblePos[src] then
             lane.invisiblePos[src] = nil
@@ -19092,9 +19468,7 @@ end)()
                         claimed, count, lane.skipStrikes
                     ))
                     if confirmed then
-                        ban(src, 'AntiSkipStateSpoof', ('Hit peds with a hand weapon while reporting a %s, %d times'):format(
-                            claimed, count
-                        ))
+                        ban(src, 'AntiSkipStateSpoof', 'Player tried to use skip state spoof (V185)')
                     end
                 end
             end
@@ -19111,16 +19485,14 @@ end)()
             if activeFor(src, 'AntiVehicleStateSpoof', now) then
                 local different = fresh and skip.inVehicle == true and onFoot and alive
                 if P.observeTelemetryDivergence(src, 'vehicle-claim', different, now, lane.skipClaimSpanMs) then
-                    ban(src, 'AntiVehicleStateSpoof', 'Client kept reporting a vehicle while the replicated ped was on foot')
+                    ban(src, 'AntiVehicleStateSpoof', 'Player tried to use vehicle state spoof (V186)')
                 end
             end
             if activeFor(src, 'AntiDeathStateSpoof', now) then
                 local different = fresh and skip.dead == true and healthOk and type(rawHealth) == 'number'
                     and rawHealth > 101
                 if P.observeTelemetryDivergence(src, 'death-claim', different, now, lane.skipClaimSpanMs) then
-                    ban(src, 'AntiDeathStateSpoof', ('Client kept reporting a dead ped while the replicated ped had %d health'):format(
-                        math.floor(rawHealth)
-                    ))
+                    ban(src, 'AntiDeathStateSpoof', 'Player tried to use death state spoof (V187)')
                 end
             end
             if activeFor(src, 'AntiSwimStateSpoof', now) then
@@ -19128,7 +19500,7 @@ end)()
                 local different = fresh and skip.swimming == true and swimmingOk
                     and swimming ~= true and swimming ~= 1 and onFoot and alive
                 if P.observeTelemetryDivergence(src, 'swim-claim', different, now, lane.skipClaimSpanMs) then
-                    ban(src, 'AntiSwimStateSpoof', 'Client kept reporting swimming while the replicated ped was not')
+                    ban(src, 'AntiSwimStateSpoof', 'Player tried to use swim state spoof (V188)')
                 end
             end
             if activeFor(src, 'AntiModelStateSpoof', now) then
@@ -19139,16 +19511,14 @@ end)()
                 local serverModel = modelOk and type(model) == 'number' and model % 4294967296 or nil
                 local different = claimed ~= nil and serverModel ~= nil and serverModel ~= claimed and alive
                 if P.observeTelemetryDivergence(src, 'model-claim', different, now, lane.skipClaimSpanMs) then
-                    ban(src, 'AntiModelStateSpoof', ('Client kept reporting model %.0f while the replicated ped was %.0f'):format(
-                        claimed, serverModel
-                    ))
+                    ban(src, 'AntiModelStateSpoof', 'Player tried to use model state spoof (V189)')
                 end
             end
             if activeFor(src, 'AntiAttachStateSpoof', now) then
                 local parentOk, parent = pcall(GetEntityAttachedTo, ped)
                 local different = fresh and skip.attached == true and parentOk and parent == 0 and onFoot and alive
                 if P.observeTelemetryDivergence(src, 'attach-claim', different, now, lane.skipClaimSpanMs) then
-                    ban(src, 'AntiAttachStateSpoof', 'Client kept reporting an attached ped while the replicated ped was free')
+                    ban(src, 'AntiAttachStateSpoof', 'Player tried to use attach state spoof (V190)')
                 end
             end
         end
@@ -19194,9 +19564,7 @@ end)()
             and (angle(claim.z, serverHeading) > lane.cameraDivergenceDegrees
                 or math.abs(claim.x - serverPitch) > lane.cameraDivergenceDegrees)
         if P.observeTelemetryDivergence(src, 'camera-spoof', different, now, lane.cameraSpanMs) then
-            ban(src, 'AntiTelemetrySpoof', ('Reported camera heading %.0f/pitch %.0f contradicts replicated %.0f/%.0f'):format(
-                claim.z, claim.x, serverHeading, serverPitch
-            ))
+            ban(src, 'AntiTelemetrySpoof', 'Player tried to use telemetry spoof (V191)')
         end
     end
 
@@ -19427,10 +19795,7 @@ end)()
                                     evidence
                                 ))
                                 if confirmed then
-                                    ban(src, 'WeaponBlacklist', ('Server replicated blacklisted weapon %s held %d times'):format(
-                                        tostring(listedName or held),
-                                        evidence
-                                    ))
+                                    ban(src, 'WeaponBlacklist', ('Player tried to use blacklisted weapon (V192): %s'):format(tostring(listedName or held)))
                                 end
                             elseif weaponBlacklistStrikes[src] then
                                 weaponBlacklistStrikes[src]['held'] = nil
@@ -19490,10 +19855,7 @@ end)()
                                         tostring(serverNetId)
                                     ))
                                     if confirmed then
-                                        ban(src, 'AntiPedModelChange', ('Client reported networked ped %s while the server replicates ped %s'):format(
-                                            tostring(sample.netId),
-                                            tostring(serverNetId)
-                                        ))
+                                        ban(src, 'AntiPedModelChange', 'Player tried to change ped model (V193)')
                                     end
                                 elseif sample.model ~= serverModel then
                                     flags.identity = nil
@@ -19507,10 +19869,7 @@ end)()
                                         tostring(serverModel)
                                     ))
                                     if confirmed then
-                                        ban(src, 'AntiPedModelChange', ('Client reported ped model %s while the server replicates %s on the same ped'):format(
-                                            tostring(sample.model),
-                                            tostring(serverModel)
-                                        ))
+                                        ban(src, 'AntiPedModelChange', 'Player tried to change ped model (V194)')
                                     end
                                 else
                                     flags.identity = nil
@@ -19561,9 +19920,7 @@ end)()
                                             and serverLaneState.foreignVehicleVictim(vehicle, src, current.ped) or nil
                                         if victim then
                                             warpedIntoForeignVehicle = true
-                                            ban(src, 'Teleport', ('Warped %.0fm into a vehicle of player %s'):format(
-                                                warpDistance, tostring(victim)
-                                            ))
+                                            ban(src, 'Teleport', 'Player tried to teleport (V195)')
                                         end
                                     end
                                 end
@@ -19609,13 +19966,9 @@ end)()
                                                 previous.status, current.status, jump, speed, count, threshold
                                             ))
                                             if confirmed then
-                                                ban(src, 'Teleport', ('Server confirmed repeated %.1fm %s -> %s displacement'):format(
-                                                    jump, previous.status, current.status
-                                                ))
+                                                ban(src, 'Teleport', 'Player tried to teleport (V196)')
                                             elseif longConfirmed then
-                                                ban(src, 'Teleport', ('Server confirmed %d unexplained %s -> %s displacements within 120s (last %.1fm)'):format(
-                                                    longCount, previous.status, current.status, jump
-                                                ))
+                                                ban(src, 'Teleport', 'Player tried to teleport (V197)')
                                             end
                                         end
                                     end
@@ -19727,16 +20080,16 @@ end)()
                                             serverMovementStrikes, src, 'teleport-long', math.max(4, threshold + 1), 120000
                                         )
                                         if confirmed then
-                                            ban(src, 'Teleport', ('Server confirmed repeated %.1fm on-foot displacement'):format(distance))
+                                            ban(src, 'Teleport', 'Player tried to teleport (V198)')
                                         elseif longConfirmed then
-                                            ban(src, 'Teleport', ('Server confirmed %d unexplained %.1fm on-foot displacements within 120s'):format(longCount, distance))
+                                            ban(src, 'Teleport', 'Player tried to teleport (V199)')
                                         end
                                     end
                                 end
                                 if not granted and speedCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'speed', 4, 8000)
                                     if confirmed then
-                                        ban(src, 'SpeedHack', ('Server confirmed sustained on-foot speed %.2fm/s'):format(current.speed))
+                                        ban(src, 'SpeedHack', 'Player tried to use speed hack (V200)')
                                     end
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src].speed = nil
@@ -19748,7 +20101,7 @@ end)()
                                 elseif not granted and verticalNoClipCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'noclip', 3, 10000)
                                     if confirmed then
-                                        ban(src, 'NoClip', ('Server confirmed movement/replication mismatch %.2fm/s'):format(movementRate))
+                                        ban(src, 'NoClip', 'Player tried to use noclip (V201)')
                                     end
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src].noclip = nil
@@ -19757,9 +20110,7 @@ end)()
                                     local confirmed = strikeState(serverMovementStrikes, src, 'fast-run',
                                         serverLaneState.fastRunStrikes, serverLaneState.fastRunWindowMs)
                                     if confirmed then
-                                        ban(src, 'AntiReplicatedFastRun', ('Server confirmed on-foot rate %.2fm/s on %d consecutive samples'):format(
-                                            horizontalDistance / elapsed, serverLaneState.fastRunStrikes
-                                        ))
+                                        ban(src, 'AntiReplicatedFastRun', 'Player tried to use replicated fast run (V202)')
                                     end
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src]['fast-run'] = nil
@@ -19768,9 +20119,7 @@ end)()
                                     local confirmed = strikeState(serverMovementStrikes, src, 'slow-noclip',
                                         serverLaneState.slowNoClipStrikes, serverLaneState.slowNoClipWindowMs)
                                     if confirmed then
-                                        ban(src, 'NoClip', ('Server confirmed a %s ped moving %.2fm/s on %d consecutive samples'):format(
-                                            slowNoClipSignal, movementRate, serverLaneState.slowNoClipStrikes
-                                        ))
+                                        ban(src, 'NoClip', 'Player tried to use noclip (V203)')
                                     end
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src]['slow-noclip'] = nil
@@ -19778,7 +20127,7 @@ end)()
                                 if not granted and horizontalNoClipCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'noclip-horizontal', 3, 10000)
                                     if confirmed then
-                                        ban(src, 'NoClip', ('Server confirmed horizontal movement/replication mismatch %.2fm/s'):format(movementRate))
+                                        ban(src, 'NoClip', 'Player tried to use noclip (V204)')
                                     end
                                 elseif not granted and serverMovementStrikes[src] then
                                     serverMovementStrikes[src]['noclip-horizontal'] = nil
@@ -19820,7 +20169,7 @@ end)()
                                 elseif vehicleNoClipCandidate then
                                     local confirmed = strikeState(serverMovementStrikes, src, 'vehicle-noclip', 3, 10000)
                                     if confirmed then
-                                        ban(src, 'NoClip', ('Server confirmed vehicle movement/replication mismatch %.2fm/s (vehicle)'):format(vRate))
+                                        ban(src, 'NoClip', 'Player tried to use noclip (V205)')
                                     end
                                 elseif serverMovementStrikes[src] then
                                     serverMovementStrikes[src]['vehicle-noclip'] = nil
@@ -19839,9 +20188,7 @@ end)()
                                         and current.speed > 8.0 and live.speed < 2.0
                                         and not WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
                                     if WailsSessionSecurityPrivate.observeTelemetryDivergence(src, 'speed', speedDifferent, now) then
-                                        ban(src, 'SpeedHack', ('Client telemetry claims %.1fm/s while OneSync replicates %.1fm/s'):format(
-                                            live.speed, current.speed
-                                        ))
+                                        ban(src, 'SpeedHack', 'Player tried to use speed hack (V206)')
                                     end
                                     local vehicleSpeedDifferent = liveFresh and type(live.vehicle) == 'table'
                                         and type(live.vehicle.speed) == 'number'
@@ -19850,9 +20197,7 @@ end)()
                                         and current.vehicle.speed > 8.0 and live.vehicle.speed < 2.0
                                         and not WailsSessionSecurityPrivate.hasActionGrant(src, 'movement')
                                     if WailsSessionSecurityPrivate.observeTelemetryDivergence(src, 'vehicleSpeed', vehicleSpeedDifferent, now) then
-                                        ban(src, 'SpeedHack', ('Client telemetry claims vehicle speed %.1fm/s while OneSync replicates %.1fm/s (vehicle)'):format(
-                                            live.vehicle.speed, current.vehicle.speed
-                                        ))
+                                        ban(src, 'SpeedHack', 'Player tried to use speed hack (V207)')
                                     end
                                 end
                                 if activeFor(src, 'AntiNativeHookSpoof', now) then
@@ -19868,10 +20213,7 @@ end)()
                                     if WailsSessionSecurityPrivate.observeTelemetryDivergence(
                                         src, 'hookedSpeed', pedZero or vehicleZero, now, limits.spanMs
                                     ) then
-                                        ban(src, 'AntiNativeHookSpoof', ('Client speed stayed exactly 0.0 for %ds while OneSync replicates %.1fm/s'):format(
-                                            math.floor(limits.spanMs / 1000),
-                                            vehicleZero and current.vehicle.speed or current.speed
-                                        ))
+                                        ban(src, 'AntiNativeHookSpoof', 'Player tried to use native hook spoof (V208)')
                                     end
                                 end
                                 if teleportActive then
@@ -19886,7 +20228,7 @@ end)()
                                             return math.sqrt(dx * dx + dy * dy + dz * dz) > 40.0
                                         end)()
                                     if WailsSessionSecurityPrivate.observeTelemetryDivergence(src, 'position', positionDifferent, now) then
-                                        ban(src, 'Teleport', 'Client telemetry position persistently contradicts OneSync while the server shows the player stationary')
+                                        ban(src, 'Teleport', 'Player tried to teleport (V209)')
                                     end
                                 end
                                 if healthTelemetryActive then
@@ -19897,7 +20239,7 @@ end)()
                                         and current.health < 30 and liveHealthNormalized > 70
                                         and not WailsSessionSecurityPrivate.hasActionGrant(src, 'protection')
                                     if WailsSessionSecurityPrivate.observeTelemetryDivergence(src, 'health', healthDifferent, now) then
-                                        ban(src, 'AntiInfiniteRefill', ('Client telemetry claims healthy while OneSync shows %.0f%% health'):format(current.health))
+                                        ban(src, 'AntiInfiniteRefill', 'Player tried to use infinite refill (V210)')
                                     end
                                 end
                             end
@@ -19929,7 +20271,7 @@ end)()
         local owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
         CancelEvent()
-        ban(sender, 'AntiClearTasks', ('Attempted to clear player %s tasks'):format(tostring(owner)))
+        ban(sender, 'AntiClearTasks', 'Player tried to clear tasks (V211)')
     end)
 
     AddEventHandler('givePedScriptedTaskEvent', function(sender, data)
@@ -19947,9 +20289,7 @@ end)()
                 tostring(data.taskId), tostring(owner), count, limits.playerStrikes
             ))
             if confirmed then
-                ban(sender, 'AntiPedTaskHijack', ('Gave scripted task %s to player %s %d times'):format(
-                    tostring(data.taskId), tostring(owner), count
-                ))
+                ban(sender, 'AntiPedTaskHijack', 'Player tried to hijack ped tasks (V212)')
             end
             return
         end
@@ -19977,9 +20317,7 @@ end)()
         ))
         if window.count >= limits.npcDistinctPedsForBan then
             playerState.npcTask = nil
-            ban(sender, 'AntiPedTaskHijack', ('Gave aggression tasks to %d foreign NPCs within %dms'):format(
-                window.count, limits.windowMs
-            ))
+            ban(sender, 'AntiPedTaskHijack', 'Player tried to hijack ped tasks (V213)')
         end
     end)
 
@@ -19993,9 +20331,7 @@ end)()
         local confirmed, count = strikeState(foreignEntityEventStrikes, sender, 'vehicle-component', 3, 10000)
         logPlayerDev(sender, ('vehicle component request on behalf of player %s %d/3'):format(tostring(owner), count))
         if confirmed then
-            ban(sender, 'AntiForeignNetEvents', ('Requested vehicle components as player %s %d times'):format(
-                tostring(owner), count
-            ))
+            ban(sender, 'AntiForeignNetEvents', 'Player tried to trigger foreign net events (V214)')
         end
     end)
 
@@ -20008,15 +20344,13 @@ end)()
         if owner and WailsSessionSecurityPrivate.hasActionGrant(owner, 'weapon') then return end
         if owner == tonumber(sender) and activeFor(sender, 'AntiWeaponSpawner') then
             CancelEvent()
-            return ban(sender, 'AntiWeaponSpawner', 'Attempted to give a weapon to the sender ped: ' .. tostring(data.weaponType))
+            return ban(sender, 'AntiWeaponSpawner', 'Player tried to use weapon spawner (V215): ' .. tostring(data.weaponType))
         end
         if not activeFor(sender, 'GiveWeapon') then return end
         owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
         CancelEvent()
-        ban(sender, 'GiveWeapon', ('Attempted to give weapon %s to player %s'):format(
-            tostring(data.weaponType), tostring(owner)
-        ))
+        ban(sender, 'GiveWeapon', ('Player tried to give weapon (V216): %s'):format(tostring(data.weaponType)))
     end)
 
     local function handleRemoveWeapon(sender, data)
@@ -20026,7 +20360,7 @@ end)()
         local owner = foreignPlayerPed(sender, data.pedId)
         if not owner then return end
         CancelEvent()
-        ban(sender, 'AntiRemoveWeapons', ('Attempted to remove a weapon from player %s'):format(tostring(owner)))
+        ban(sender, 'AntiRemoveWeapons', 'Player tried to remove weapons (V217)')
     end
     AddEventHandler('removeWeaponEvent', handleRemoveWeapon)
     AddEventHandler('removeAllWeaponsEvent', handleRemoveWeapon)
@@ -20042,7 +20376,7 @@ end)()
         local projectileAllowed = policyHashContains('WhiteListedProjectiles', weaponHash)
         if projectileWhitelistActive and not projectileAllowed then
             CancelEvent()
-            return ban(sender, 'ProjectileWhitelist', 'Projectile weapon was not allowlisted: ' .. tostring(weaponHash))
+            return ban(sender, 'ProjectileWhitelist', 'Player tried to fire non-whitelisted projectile (V218): ' .. tostring(weaponHash))
         end
         if (projectileWhitelistActive or projectileLimiterActive or projectileOwnerActive)
             and aggregateRateExceeded(sender, 'projectile', 72)
@@ -20059,7 +20393,7 @@ end)()
             )
             if exceeded then
                 CancelEvent()
-                return ban(sender, 'ProjectileLimiter', ('Created %d projectiles in five seconds'):format(count))
+                return ban(sender, 'ProjectileLimiter', 'Player tried to exceed projectile limit (V219)')
             end
         end
         if projectileOwnerActive and type(weaponHash) == 'number'
@@ -20099,11 +20433,7 @@ end)()
                         )
                         if evidence >= projectileOwnerLimits.cancelStrikes then CancelEvent() end
                         if evidence >= projectileOwnerLimits.banStrikes then
-                            return ban(sender, 'AntiSpoofedBullets', ('Projectile carrier %s fired while the server replicates %s, %d times'):format(
-                                tostring(normalizedCarrier),
-                                tostring(normalizedSelected),
-                                evidence
-                            ))
+                            return ban(sender, 'AntiSpoofedBullets', 'Player tried to use spoofed bullets (V220)')
                         end
                         logPlayerDev(sender, ('projectile carrier mismatch %d/%d: payload %s, server %s'):format(
                             evidence,
@@ -20183,9 +20513,7 @@ end)()
             explosionType, victim, senderDistance, count, lane.detonationStrikes
         ))
         if confirmed then
-            ban(sender, 'AntiRemoteDetonation', ('Set off explosion type %d next to player %d from %.0fm without having thrown it there, %d times'):format(
-                explosionType, victim, senderDistance, count
-            ))
+            ban(sender, 'AntiRemoteDetonation', 'Player tried to detonate remotely (V221)')
         end
         return true
     end
@@ -20242,9 +20570,7 @@ end)()
             foreignEntityEventStrikes, src, 'framework-spawn', lane.frameworkSpawnStrikes, lane.frameworkSpawnWindowMs
         )
         if confirmed then
-            ban(src, 'AntiFrameworkSpawnAbuse', ('Requested %s vehicles next to other players from %.0fm away in %d separate bursts'):format(
-                tostring(callbackName), requesterDistance, count
-            ))
+            ban(src, 'AntiFrameworkSpawnAbuse', 'Player tried to abuse framework spawn (V222)')
         end
     end
 
@@ -20308,15 +20634,15 @@ end)()
         local blacklistedExplosion = policyListContains('BlackListedExplosions', explosionType)
         if explosionBlacklistActive and blacklistedExplosion then
             CancelEvent()
-            return ban(sender, 'ExplosionBlacklist', 'Blacklisted explosion type: ' .. tostring(explosionType))
+            return ban(sender, 'ExplosionBlacklist', 'Player tried to cause blacklisted explosion (V223): ' .. tostring(explosionType))
         end
         if invisibleExplosionActive and data.isInvisible == true then
             CancelEvent()
-            return ban(sender, 'InvisibleExplosion', 'Invisible explosion type: ' .. tostring(explosionType))
+            return ban(sender, 'InvisibleExplosion', 'Player tried to cause invisible explosion (V224): ' .. tostring(explosionType))
         end
         if inaudibleExplosionActive and data.isAudible == false then
             CancelEvent()
-            return ban(sender, 'InaudibleExplosion', 'Inaudible explosion type: ' .. tostring(explosionType))
+            return ban(sender, 'InaudibleExplosion', 'Player tried to cause inaudible explosion (V225): ' .. tostring(explosionType))
         end
         if (explosionBlacklistActive or invisibleExplosionActive or inaudibleExplosionActive
             or explosionLimiterActive or spawnExplosionActive or remoteExplosionActive)
@@ -20334,7 +20660,7 @@ end)()
             )
             if exceeded then
                 CancelEvent()
-                return ban(sender, 'ExplosionLimiter', ('Created %d explosions in five seconds'):format(count))
+                return ban(sender, 'ExplosionLimiter', 'Player tried to exceed explosion limit (V226)')
             end
         end
         local weaponHash = tonumber(data.f164) or 0
@@ -20373,9 +20699,7 @@ end)()
                         explosionType, victim, senderDistance, count
                     ))
                     if confirmed then
-                        return ban(sender, 'AntiRemoteExplosions', ('Exploded type %d next to player %d from %.0fm away %d times'):format(
-                            explosionType, victim, senderDistance, count
-                        ))
+                        return ban(sender, 'AntiRemoteExplosions', 'Player tried to cause remote explosions (V227)')
                     end
                     return
                 end
@@ -20396,7 +20720,7 @@ end)()
                 WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'explosion', explosionType)
             if not hasExplosionActionGrant and not hasInstalledExplosionIntent then
                 CancelEvent()
-                return ban(sender, 'SpawnExplosion', 'Created an unattributed explosion: ' .. tostring(explosionType))
+                return ban(sender, 'SpawnExplosion', 'Player tried to spawn explosion (V228): ' .. tostring(explosionType))
             end
         end
         if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogExplosionSpawnsToConsole == true then
@@ -20429,9 +20753,7 @@ end)()
         local confirmed, count = strikeState(burnPlayerStrikes, sender, 'burn', 3, 15000)
         logPlayerDev(sender, ('fire event ignited foreign player %s %d/3'):format(tostring(owner), count))
         if confirmed then
-            ban(sender, 'AntiBurnPlayer', ('Ignited player %s with a fire event %d times without owning that ped'):format(
-                tostring(owner), count
-            ))
+            ban(sender, 'AntiBurnPlayer', 'Player tried to burn players (V229)')
         end
     end)
 
@@ -20447,7 +20769,7 @@ end)()
             and not particleAllowed
         then
             CancelEvent()
-            return ban(sender, 'ParticleWhitelist', 'Particle was not allowlisted: ' .. tostring(data.effectHash))
+            return ban(sender, 'ParticleWhitelist', 'Player tried to spawn non-whitelisted particle (V230): ' .. tostring(data.effectHash))
         end
         if (particleWhitelistActive or attachedParticleActive or particleScaleActive
             or spawnParticleActive) and aggregateRateExceeded(sender, 'particle', 90)
@@ -20461,13 +20783,13 @@ end)()
                 and NetworkGetEntityOwner(entity) ~= sender
             then
                 CancelEvent()
-                return ban(sender, 'AttachedParticle', 'Particle was attached to an entity owned by another player')
+                return ban(sender, 'AttachedParticle', 'Player tried to spawn attached particle (V231)')
             end
         end
         local scale = tonumber(data.scale)
         if particleScaleActive and scale and scale > policyNumber('MaxParticleScale') then
             CancelEvent()
-            return ban(sender, 'ParticleScale', ('Particle scale exceeded limit: %.2f'):format(scale))
+            return ban(sender, 'ParticleScale', 'Player tried to use particle scale (V232)')
         end
         if spawnParticleActive and not particleAllowed then
             local hasParticleActionGrant = WailsSessionSecurityPrivate.hasActionGrant(sender, 'entity')
@@ -20475,7 +20797,7 @@ end)()
                 WailsSessionSecurityPrivate.consumeInstalledEntityIntent(sender, 'particle', data.effectHash)
             if not hasParticleActionGrant and not hasInstalledParticleIntent then
                 CancelEvent()
-                return ban(sender, 'SpawnParticle', 'Created an unattributed particle: ' .. tostring(data.effectHash))
+                return ban(sender, 'SpawnParticle', 'Player tried to spawn particle (V233): ' .. tostring(data.effectHash))
             end
         end
         if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogParticleSpawnsToConsole == true then
@@ -20501,7 +20823,7 @@ end)()
             local confirmed, count = strikeState(foreignEntityEventStrikes, sender, key, threshold, windowMs)
             logPlayerDev(sender, ('%s against player %d %d/%d'):format(detail, target, count, threshold))
             if confirmed then
-                ban(sender, 'AntiRemoteKill', ('%s against players, %d times'):format(detail, count))
+                ban(sender, 'AntiRemoteKill', 'Player tried to kill remotely (V234)')
             end
             return true
         end
@@ -20580,7 +20902,9 @@ end)()
             local confirmed, count = strikeState(foreignEntityEventStrikes, sender, key, threshold, windowMs)
             logPlayerDev(sender, ('%s (player %d, weapon %.0f) %d/%d'):format(detail, target, payload, count, threshold))
             if confirmed then
-                ban(sender, detection, ('%s (weapon %.0f), %d times'):format(detail, payload, count))
+                ban(sender, detection, detection == 'AntiAimlessHits'
+                    and 'Player tried to land aimless hits (V288)'
+                    or 'Player tried to land illegal hits (V287)')
             end
             return true
         end
@@ -20640,8 +20964,7 @@ end)()
                         logPlayerDev(sender, ('more than %d player hits within 1s (weapon %.0f) %d/%d'):format(
                             lane.rapidFireHitsPerSecond, payload, count, lane.rapidFireStrikes))
                         if confirmed then
-                            ban(sender, 'AntiIllegalHits', ('More than %d player hits per second with weapon %.0f, %d times'):format(
-                                lane.rapidFireHitsPerSecond, payload, count))
+                            ban(sender, 'AntiIllegalHits', 'Player tried to land illegal hits (V235)')
                         end
                     end
                     return true
@@ -20665,8 +20988,7 @@ end)()
                 if distinct >= lane.massKillVictims then
                     CancelEvent()
                     lane.massKills[sender] = nil
-                    ban(sender, 'AntiIllegalHits', ('Killed %d different players within %.0fms'):format(
-                        distinct, lane.massKillWindowMs))
+                    ban(sender, 'AntiIllegalHits', 'Player tried to land illegal hits (V236)')
                     return true
                 end
             end
@@ -20733,8 +21055,7 @@ end)()
                     if heads >= lane.headshotLimit then
                         CancelEvent()
                         lane.headshots[sender] = nil
-                        ban(sender, 'AntiAimlessHits', ('%d of the last %d player hits at %.0fm+ were headshots'):format(
-                            heads, #hits, lane.headshotMinDistance))
+                        ban(sender, 'AntiAimlessHits', 'Player tried to land aimless hits (V237)')
                         return true
                     end
                 end
@@ -20763,7 +21084,7 @@ end)()
             )
             logPlayerDev(sender, ('%s against a vehicle %d/%d'):format(detail, count, lane.vehicleHitStrikes))
             if confirmed then
-                ban(sender, 'AntiVehicleExplode', ('%s against vehicles, %d times'):format(detail, count))
+                ban(sender, 'AntiVehicleExplode', 'Player tried to explode vehicle (V238)')
             end
             return true
         end
@@ -20923,9 +21244,7 @@ end)()
             count, lane.collapseStrikes
         ))
         if confirmed and WailsSessionSecurityPrivate.connectionEpochs[watch.sender] == watch.epoch then
-            ban(watch.sender, 'AntiVehicleExplode', ('Vehicle fell from %.0f to %.0f health after %d hits, %d times'):format(
-                watch.body + watch.engine, (tonumber(body) or 0) + (tonumber(engine) or 0), watch.hits, count
-            ))
+            ban(watch.sender, 'AntiVehicleExplode', 'Player tried to explode vehicle (V239)')
         end
     end
 
@@ -21071,9 +21390,7 @@ end)()
             ))
         ) then
             CancelEvent()
-            return ban(sender, 'AntiKill', ('Illegal damage payload weapon=%s damage=%s flags=%s'):format(
-                tostring(weaponType), tostring(damage), tostring(flags)
-            ))
+            return ban(sender, 'AntiKill', 'Player tried to kill players (V240)')
         end
 
         if senderDamageAggregateCounted
@@ -21089,7 +21406,7 @@ end)()
             local exceeded = exceedsRate(sender, 'anti-kill:stealth', 3, 5000)
             if exceeded then
                 CancelEvent()
-                return ban(sender, 'AntiKill', 'Repeated legacy stealth-kill damage tuple')
+                return ban(sender, 'AntiKill', 'Player tried to kill players (V241)')
             end
         end
 
@@ -21118,7 +21435,7 @@ end)()
             local exceeded = exceedsRate(sender, 'anti-kill:punch-distance', 10, 2500)
             if exceeded then
                 CancelEvent()
-                return ban(sender, 'AntiKill', 'Repeated impossible-distance unarmed hits')
+                return ban(sender, 'AntiKill', 'Player tried to kill players (V242)')
             end
         end
         if antiKillActive and (damageType == 3 or damageType == 10) and not fists
@@ -21146,9 +21463,7 @@ end)()
                         payload, held % 4294967296, count
                     ))
                     if confirmed then
-                        return ban(sender, 'AntiKill', ('Hit players with weapon %.0f while holding %.0f, %d times'):format(
-                            payload, held % 4294967296, count
-                        ))
+                        return ban(sender, 'AntiKill', 'Player tried to kill players (V243)')
                     end
                     return
                 end
@@ -21189,7 +21504,7 @@ end)()
                 and hitLive and GetEntityType(hitEntity) == 2
             if impossiblePlayerPunch or impossibleVehiclePunch then
                 CancelEvent()
-                return ban(sender, 'AntiSuperPunch', 'Unarmed impact exceeded the legacy entity threshold: ' .. tostring(damage))
+                return ban(sender, 'AntiSuperPunch', 'Player tried to use super punch (V244)')
             end
         end
         if DEV and hitLive and GetEntityType(hitEntity) == 2 then
@@ -21237,9 +21552,7 @@ end)()
                         distance, tostring(weaponType), cap, count
                     ))
                     if confirmed then
-                        return ban(sender, 'AntiLongRangeHits', ('Hit players at %.0fm with a %.0fm weapon %d times'):format(
-                            distance, range, count
-                        ))
+                        return ban(sender, 'AntiLongRangeHits', 'Player tried to land long range hits (V245)')
                     end
                     return
                 end
@@ -21296,9 +21609,7 @@ end)()
                     then
                         lane.vehicleHits[driver] = nil
                         mayHaveYielded = true
-                        ban(driver, 'AntiReplicatedVehicleGodmode', ('Vehicle took %d hits from %d players without losing health'):format(
-                            window.hits, window.senderCount
-                        ))
+                        ban(driver, 'AntiReplicatedVehicleGodmode', 'Player tried to use replicated vehicle godmode (V246)')
                     end
                 end
             end
@@ -21382,9 +21693,7 @@ end)()
                         5000
                     )
                     if confirmed then
-                        return ban(sender, 'AntiSpoofedBullets', ('Owner-less shot without server free-aim, %d times'):format(
-                            evidenceCount
-                        ))
+                        return ban(sender, 'AntiSpoofedBullets', 'Player tried to use spoofed bullets (V247)')
                     end
                 end
             end
@@ -21474,11 +21783,12 @@ end)()
                             ban(
                                 target,
                                 'Anti-Invincible V2',
-                                ('Server observed four damaging events without a health/armour decrease (%d -> %d)'):format(
-                                    before,
-                                    after
-                                )
+                                'Player tried to use invincible (V289)'
                             )
+                            logPlayerDev(target, ('invincible: four damaging events without a health/armour decrease (%d -> %d)'):format(
+                                before,
+                                after
+                            ))
                         end
                     else
                         invincibleShots[target] = nil
@@ -21609,7 +21919,7 @@ end)()
                                         count, lane.remoteVehicleStrikes
                                     ))
                                     if confirmed then
-                                        ban(owner, 'AntiRemoteVehicleControl', ('Drove %d empty vehicles at other players from far away'):format(count))
+                                        ban(owner, 'AntiRemoteVehicleControl', 'Player tried to control vehicles remotely (V248)')
                                     end
                                 end
                             end
@@ -21873,18 +22183,14 @@ end)()
                         sample.speed, sample.gained, sample.elapsed, count, lane.telekinesisLaunchStrikes
                     ))
                     if confirmed then
-                        ban(owner, 'AntiVehicleTelekinesis', ('Launched %d empty vehicles faster than physics allows (last +%.0f m/s in %d ms)'):format(
-                            count, sample.gained, sample.elapsed
-                        ))
+                        ban(owner, 'AntiVehicleTelekinesis', 'Player tried to use vehicle telekinesis (V249)')
                     end
                 else
                     logPlayerDev(owner, ('returned empty vehicle dragged at %.1f m/s with zero velocity %d/%d'):format(
                         sample.rate, count, lane.telekinesisDragStrikes
                     ))
                     if confirmed then
-                        ban(owner, 'AntiVehicleTelekinesis', ('Dragged %d empty vehicles by position without velocity (last %.1f m/s)'):format(
-                            count, sample.rate
-                        ))
+                        ban(owner, 'AntiVehicleTelekinesis', 'Player tried to use vehicle telekinesis (V250)')
                     end
                 end
             end
@@ -22047,6 +22353,7 @@ end)()
                                 verdicts[#verdicts + 1] = {
                                     offender = src, victim = victim, vehicle = vehicle, pos = pos,
                                     reason = ('Warped %.0fm into a vehicle of player %s'):format(distance, tostring(victim)),
+                                    banReason = 'Player tried to hijack vehicle (V290)',
                                 }
                             end
                         end
@@ -22119,6 +22426,7 @@ end)()
                                     pos = record.snapshot and record.snapshot.pos or positions[victim],
                                     reason = ('Hung a vehicle they sat in %dms earlier on player %d'):format(
                                         P.timerElapsed(now, record.occupants[offender].at), victim),
+                                    banReason = 'Player tried to hijack vehicle (V291)',
                                 }
                             end
                         end
@@ -22159,6 +22467,9 @@ end)()
                         verdicts[#verdicts + 1] = {
                             offender = owner, victim = takeover.victim, vehicle = vehicle, pos = record.snapshot.pos,
                             takeover = true,
+                            banReason = takeover.kind == 'driver'
+                                and 'Player tried to hijack vehicle (V292)'
+                                or 'Player tried to hijack vehicle (V293)',
                             reason = takeover.kind == 'driver'
                                 and ('Held control of a vehicle player %s was driving for %dms'):format(
                                     tostring(takeover.victim), P.timerElapsed(now, held.since))
@@ -22200,7 +22511,7 @@ end)()
                 P.recordCheatIncident(offender, verdict.pos, verdict.victim)
                 logPlayerDev(offender, 'vehicle hijack: ' .. verdict.reason)
                 if verdict.attach and exists and details then pcall(DeleteEntity, verdict.vehicle) end
-                ban(offender, 'AntiVehicleHijack', verdict.reason)
+                ban(offender, 'AntiVehicleHijack', verdict.banReason)
             end
         end
     end
@@ -22245,7 +22556,7 @@ end)()
             tostring(victim), P.timerElapsed(now, satAt), distance
         )
         logPlayerDev(owner, 'vehicle hijack: ' .. reason)
-        return ban(owner, 'AntiVehicleHijack', reason)
+        return ban(owner, 'AntiVehicleHijack', 'Player tried to hijack vehicle (V294)')
     end
     CreateThread(function()
         while true do
@@ -22352,13 +22663,9 @@ end)()
         ))
         if not confirmed then return false end
         if hard then
-            return ban(attacker, 'AntiPedClipping', ('Teleported into player %d and threw them %.0fm at %.0fm/s'):format(
-                victim, jump, jump / elapsed * 1000
-            ))
+            return ban(attacker, 'AntiPedClipping', 'Player tried to use ped clipping (V251)')
         end
-        return ban(attacker, 'AntiPedClipping', ('Put their ped inside other players and threw them away (%d in %ds, last: player %d, %.0fm)'):format(
-            count, math.floor(lane.clipWindowMs / 1000), victim, jump
-        ))
+        return ban(attacker, 'AntiPedClipping', 'Player tried to use ped clipping (V252)')
     end
 
     function serverLaneState.scanPedClipping(now) LPH_ATTRIBUTES(PRESET(FAST))
@@ -22429,9 +22736,7 @@ end)()
         logPlayerDev(child, ('ped hung on player %d, who was thrown %.0fm at %.0fm/s'):format(
             victim, jump, jump / elapsed * 1000
         ))
-        return ban(child, 'AntiAttachToPlayer', ('Hung their ped on player %d, who was thrown %.0fm at %.0fm/s'):format(
-            victim, jump, jump / elapsed * 1000
-        ))
+        return ban(child, 'AntiAttachToPlayer', 'Player tried to attach to player (V253)')
     end
 
     function serverLaneState.scanPedAttachLaunch(now) LPH_ATTRIBUTES(PRESET(FAST))
@@ -22567,10 +22872,7 @@ end)()
                         for _, attached in ipairs(struck.entities) do
                             if DoesEntityExist(attached) then pcall(DeleteEntity, attached) end
                         end
-                        ban(creator, 'AntiAttachToPlayer', ('Attached %s created by the player to player %d (%d in %ds)'):format(
-                            vehicle and 'a vehicle' or 'entities', victim, #struck.entities,
-                            math.floor(P.timerElapsed(now, struck.at) / 1000)
-                        ))
+                        ban(creator, 'AntiAttachToPlayer', 'Player tried to attach to player (V254)')
                     end
                 end
             end
@@ -22768,9 +23070,7 @@ end)()
             return true
         end
         logPlayerDev(sender, ('unattributed object: model=%s %s'):format(tostring(model), detail))
-        ban(sender, 'SpawnObject', ('Created an unattributed player-owned object: %s (%s)'):format(
-            tostring(model), detail
-        ))
+        ban(sender, 'SpawnObject', ('Player tried to spawn object (V255): %s'):format(tostring(model)))
         return true
     end
     -- END SpawnObject proximity
@@ -22884,9 +23184,7 @@ end)()
         if not detailOk then detail = 'context unavailable' end
         CancelEvent()
         logPlayerDev(sender, ('released ped without a script: model=%s %s'):format(tostring(model), detail))
-        ban(sender, 'SpawnPed', ('Created a ped and released it immediately without a script: %s (%s)'):format(
-            tostring(model), detail
-        ))
+        ban(sender, 'SpawnPed', ('Player tried to spawn ped (V256): %s'):format(tostring(model)))
         return true
     end
 
@@ -22921,9 +23219,7 @@ end)()
         end
         if not DoesEntityExist(vehicle) or not entityRemainsAttributedToPlayer(vehicle, sender) then return false end
         CancelEvent()
-        ban(sender, 'SpawnVehicle', ('Created a vehicle and released it immediately without a script (%s): %s'):format(
-            tostring(evidenceKind), tostring(model)
-        ))
+        ban(sender, 'SpawnVehicle', ('Player tried to spawn vehicle (V257): %s'):format(tostring(model)))
         return true
     end
 
@@ -22940,9 +23236,7 @@ end)()
                 local blacklisted, blacklistedName = policyHashContains('BlackListedVehicles', model)
                 if blacklisted then
                     CancelEvent()
-                    return ban(sender, 'VehicleBlacklist', (
-                        'Blacklisted vehicle released immediately after creation: %s'
-                    ):format(tostring(blacklistedName)))
+                    return ban(sender, 'VehicleBlacklist', ('Player tried to spawn blacklisted vehicle (V258): %s'):format(tostring(blacklistedName)))
                 end
             end
             if throwActive then
@@ -22956,9 +23250,7 @@ end)()
                     CancelEvent()
                     WailsSessionSecurityPrivate.recordCheatIncident(sender, WailsSessionSecurityPrivate.entityPosition(vehicle))
                     pcall(DeleteEntity, vehicle)
-                    return ban(sender, 'AntiThrowVehicles', (
-                        'Vehicle was created empty and already moving at %.2fm/s'
-                    ):format(speed))
+                    return ban(sender, 'AntiThrowVehicles', 'Player tried to throw vehicles (V259)')
                 end
             end
             if spawnActive and banUnattributedReleasedVehicle(vehicle, sender, releasedOwnedKind) then return end
@@ -23135,7 +23427,7 @@ end)()
 
         if entityType == 0 and activeFor(sender, 'AntiPickupSpawn') then
             CancelEvent()
-            return ban(sender, 'AntiPickupSpawn', 'Requested a network pickup: ' .. tostring(model))
+            return ban(sender, 'AntiPickupSpawn', 'Player tried to spawn pickups (V260): ' .. tostring(model))
         end
 
         if entityType == 2 then
@@ -23144,11 +23436,11 @@ end)()
             if activeFor(sender, 'VehicleBlacklist') and vehicleBlacklisted and isPlayerOrScriptVehicle then
                 CancelEvent()
                 if hasInstalledEntityIntent() then return end
-                return ban(sender, 'VehicleBlacklist', 'Blacklisted vehicle: ' .. tostring(blacklistedVehicle))
+                return ban(sender, 'VehicleBlacklist', 'Player tried to spawn blacklisted vehicle (V261): ' .. tostring(blacklistedVehicle))
             end
             if activeFor(sender, 'VehicleWhitelist') and not vehicleAllowed then
                 CancelEvent()
-                return ban(sender, 'VehicleWhitelist', 'Vehicle was not present in the legacy whitelist: ' .. tostring(model))
+                return ban(sender, 'VehicleWhitelist', 'Player tried to spawn non-whitelisted vehicle (V262): ' .. tostring(model))
             end
             if vehicleLimiterApplies then
                 local exceeded, count = entityRateExceeded(
@@ -23160,7 +23452,7 @@ end)()
                 )
                 if exceeded then
                     CancelEvent()
-                    return ban(sender, 'VehicleLimiter', ('Created %d vehicles in five seconds'):format(count))
+                    return ban(sender, 'VehicleLimiter', 'Player tried to exceed vehicle limit (V263)')
                 end
             end
             if activeFor(sender, 'AntiThrowVehicles') and vehicleRemainsAttributedToPlayer(entity, sender)
@@ -23200,12 +23492,7 @@ end)()
                         then
                             WailsSessionSecurityPrivate.recordCheatIncident(sender, WailsSessionSecurityPrivate.entityPosition(entity))
                             DeleteEntity(entity)
-                            ban(sender, 'AntiThrowVehicles', (
-                                'Empty attributed vehicle repeatedly accelerated %.2fm/s -> %.2fm/s'
-                            ):format(
-                                speeds[1],
-                                speeds[4]
-                            ))
+                            ban(sender, 'AntiThrowVehicles', 'Player tried to throw vehicles (V264)')
                         end
                     end)
                 end
@@ -23214,7 +23501,7 @@ end)()
                 and not hasEntityProvenance()
             then
                 CancelEvent()
-                return ban(sender, 'SpawnVehicle', 'Created an unattributed player-owned vehicle: ' .. tostring(model))
+                return ban(sender, 'SpawnVehicle', 'Player tried to spawn vehicle (V265): ' .. tostring(model))
             end
             if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogVehicleSpawnsToConsole == true then
                 logDev(('legacy vehicle model=%s source=%s'):format(tostring(model), tostring(sender)))
@@ -23224,11 +23511,11 @@ end)()
             local pedAllowed = policyHashContains('WhiteListedPeds', model)
             if activeFor(sender, 'PedBlacklist') and pedBlacklisted and not pedAllowed then
                 CancelEvent()
-                return ban(sender, 'PedBlacklist', 'Blacklisted ped: ' .. tostring(blacklistedPed))
+                return ban(sender, 'PedBlacklist', 'Player tried to spawn blacklisted ped (V266): ' .. tostring(blacklistedPed))
             end
             if activeFor(sender, 'PedWhitelist') and not pedAllowed then
                 CancelEvent()
-                return ban(sender, 'PedWhitelist', 'Ped was not present in the legacy whitelist: ' .. tostring(model))
+                return ban(sender, 'PedWhitelist', 'Player tried to spawn non-whitelisted ped (V267): ' .. tostring(model))
             end
             if activeFor(sender, 'PedLimiter') then
                 local exceeded, count = entityRateExceeded(
@@ -23240,14 +23527,14 @@ end)()
                 )
                 if exceeded then
                     CancelEvent()
-                    return ban(sender, 'PedLimiter', ('Created %d peds in five seconds'):format(count))
+                    return ban(sender, 'PedLimiter', 'Player tried to exceed ped limit (V268)')
                 end
             end
             if activeFor(sender, 'SpawnPed') and (populationType == 6 or populationType == 7)
                 and not hasEntityProvenance()
             then
                 CancelEvent()
-                return ban(sender, 'SpawnPed', 'Created an unattributed player-owned ped: ' .. tostring(model))
+                return ban(sender, 'SpawnPed', 'Player tried to spawn ped (V269): ' .. tostring(model))
             end
             if WailsSessionSecurityPrivate.legacyDetectionPolicy.LogPedSpawnsToConsole == true then
                 logDev(('legacy ped model=%s source=%s'):format(tostring(model), tostring(sender)))
@@ -23257,11 +23544,11 @@ end)()
             local objectAllowed = policyHashContains('WhiteListedObjects', model)
             if activeFor(sender, 'ObjectBlacklist') and objectBlacklisted and not objectAllowed then
                 CancelEvent()
-                return ban(sender, 'ObjectBlacklist', 'Blacklisted object: ' .. tostring(blacklistedObject))
+                return ban(sender, 'ObjectBlacklist', 'Player tried to spawn blacklisted object (V270): ' .. tostring(blacklistedObject))
             end
             if activeFor(sender, 'ObjectWhitelist') and not objectAllowed then
                 CancelEvent()
-                return ban(sender, 'ObjectWhitelist', 'Object was not present in the legacy whitelist: ' .. tostring(model))
+                return ban(sender, 'ObjectWhitelist', 'Player tried to spawn non-whitelisted object (V271): ' .. tostring(model))
             end
             if activeFor(sender, 'ObjectLimiter') and not objectAllowed then
                 local exceeded, count = entityRateExceeded(
@@ -23273,7 +23560,7 @@ end)()
                 )
                 if exceeded then
                     CancelEvent()
-                    return ban(sender, 'ObjectLimiter', ('Created %d objects in five seconds'):format(count))
+                    return ban(sender, 'ObjectLimiter', 'Player tried to exceed object limit (V272)')
                 end
             end
             if activeFor(sender, 'SpawnObject')
@@ -23307,9 +23594,7 @@ end)()
             or exactBlacklistedCamera or broadCameraRange
         then
             CancelEvent()
-            return ban(sender, 'AntiRequestControl', ('Blacklisted synced scene animation=%s camera=%s'):format(
-                tostring(animation), tostring(camera)
-            ))
+            return ban(sender, 'AntiRequestControl', ('Player tried to request control (V273): %s / %s'):format(tostring(animation), tostring(camera)))
         end
 
         local attachBone = tonumber(data.attachEntityBone)
@@ -23380,7 +23665,7 @@ end)()
         local exceeded, count = exceedsRate(sender, 'sound', 20, 5000)
         if exceeded then
             CancelEvent()
-            ban(sender, 'AntiSoundExploits', ('Created %d networked sounds in five seconds'):format(count))
+            ban(sender, 'AntiSoundExploits', 'Player tried to use sound exploits (V274)')
         end
     end
     AddEventHandler('startNetworkedSoundEvent', handleSoundExploit)
@@ -23393,7 +23678,7 @@ end)()
         CancelEvent()
         local exceeded, count = exceedsRate(sender, 'bomb-vehicle', 2, 5000)
         if exceeded then
-            ban(sender, 'AntiBombVehicles', ('Repeated vehicle phone-explosion request %d times'):format(count))
+            ban(sender, 'AntiBombVehicles', 'Player tried to bomb vehicles (V275)')
         end
     end
     AddEventHandler('requestPhoneExplosionEvent', handleBombVehicle)
@@ -23406,7 +23691,7 @@ end)()
         CancelEvent()
         local exceeded, count = exceedsRate(sender, 'ragdoll-request', 2, 5000)
         if exceeded then
-            ban(sender, 'AntiRagdollExploit', ('Repeated remote ragdoll request %d times'):format(count))
+            ban(sender, 'AntiRagdollExploit', 'Player tried to use ragdoll exploit (V276)')
         end
     end
     AddEventHandler('ragdollRequestEvent', handleRagdollExploit)
@@ -23423,7 +23708,7 @@ end)()
         CancelEvent()
         local exceeded, count = exceedsRate(sender, 'exclusive-driver', 2, 5000)
         if exceeded then
-            ban(sender, 'AntiRequestControl', ('Repeated exclusive-driver state change %d times'):format(count))
+            ban(sender, 'AntiRequestControl', 'Player tried to request control (V277)')
         end
     end
     AddEventHandler('scriptEntityStateChangeEvent', handleEntityStateChange)
@@ -23440,7 +23725,7 @@ end)()
             if not lowered:find(string.lower(fragments[index]), 1, true) then return end
         end
         CancelEvent()
-        ban(sender, 'ChatCrashPayload', 'Legacy chat crash/XSS payload was blocked')
+        ban(sender, 'ChatCrashPayload', 'Player tried to send chat crash payload (V278)')
     end
     AddEventHandler('chatMessage', function(sender, _, message)
         checkChatCrashPayload(sender, message)
@@ -23473,7 +23758,7 @@ end)()
                 WailsSessionSecurityPrivate.stageDisconnectedBan(
                     snapshot,
                     'SuspiciousDropReason',
-                    'Legacy malicious disconnect reason: ' .. reason
+                    'Player tried to disconnect with suspicious reason (V295): ' .. reason
                 )
             end
         end

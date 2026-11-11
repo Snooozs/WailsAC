@@ -75,6 +75,11 @@ assert.match(build, /if \(!LEGACY_LURAPH\) \{[\s\S]{0,800}\[CLIENTLOADER_LUA_REL
 assert.deepEqual(DEFAULT_OBFUSCATOR_FLAGS, ["--target", "fivem", "--encstr", "--volatile-consts", "--minify"]);
 assert.ok(!DEFAULT_OBFUSCATOR_FLAGS.includes("--pack"), "--pack costs ~4.3 s per load; keep it out of the default");
 assert.deepEqual(CLIENTLOADER_OBFUSCATOR_FLAGS, [...DEFAULT_OBFUSCATOR_FLAGS, "--rename"]);
+for (const flags of [DEFAULT_OBFUSCATOR_FLAGS, CLIENTLOADER_OBFUSCATOR_FLAGS]) {
+  for (const heavy of ["--vm", "--vm2", "--max", "--production", "--pack"]) {
+    assert.ok(!flags.includes(heavy), `${heavy} costs seconds per load in every converted resource; keep it out of the shipped presets`);
+  }
+}
 
 // 6. Behaviour in real Lua.
 const bin = process.env.WAILS_OBFUSCATOR_BIN || defaultObfuscatorBin(root);
@@ -120,10 +125,9 @@ try {
     }
   }
 
-  // The VM preset must still break both matrices (its output does not load in Lua 5.4 today, for either
-  // file - confirmed 2026-11-06 for clientloader.lua too: same "attempt to call a nil value" dispatcher
-  // failure as shared.lua, just a different local name, 10/10 scenarios differ because the chunk never
-  // loads at all). If either ever works and matches the source, revisit DEFAULT_OBFUSCATOR_FLAGS.
+  // shared.lua's VM preset still breaks its matrix (its output does not load in Lua 5.4 today: "attempt to
+  // call a nil value" in the dispatcher). If it ever works and matches the source, revisit
+  // DEFAULT_OBFUSCATOR_FLAGS. Open: that driver may have the same rig artifact the clientloader one had.
   const sharedSource = read(FILES.shared.rel);
   const vm = path.join(work, "max.lua");
   fs.writeFileSync(vm, obfuscateWithWailsObfuscator(sharedSource, { bin, flags: ["--target", "fivem", "--max"], label: "shared.lua (--max probe)" }));
@@ -140,8 +144,12 @@ try {
     encoding: "utf8",
     maxBuffer: 64 * 1024 * 1024,
   });
-  assert.notEqual(clientloaderVmResult.status, 0, "--max now matches clientloader.lua's source: revisit DEFAULT_OBFUSCATOR_FLAGS");
+  // clientloader.lua's --max build behaves like the source: the earlier "load-error" was the test rig (the
+  // driver kept the natives in a private _ENV, which the VM runtime's own load() cannot see). It is not shipped
+  // for cost, not for behaviour: ~2.6 s per load in Lua 5.4 (--vm ~0.6 s, --pack ~0.35 s, shipped preset
+  // ~0.2 ms), paid once per converted resource on every client. The flag pin above keeps VM/pack out.
+  assert.equal(clientloaderVmResult.status, 0, `clientloader.lua --max diverges from the source:\n${(clientloaderVmResult.stdout + clientloaderVmResult.stderr).slice(0, 1500)}`);
 } finally {
   fs.rmSync(work, { recursive: true, force: true });
 }
-console.log("shared.lua/clientloader.lua obfuscation: PASS (Wails banner, build wiring, shipped preset identical in every real-Lua matrix, --max still breaks both files)");
+console.log("shared.lua/clientloader.lua obfuscation: PASS (Wails banner, build wiring, shipped preset identical in every real-Lua matrix, shared --max still breaks, clientloader --max matches but stays out for load cost)");

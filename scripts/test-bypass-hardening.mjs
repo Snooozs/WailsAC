@@ -554,7 +554,7 @@ const honeypotExpected = [
   "local-trigger-string-source=1/0",
   "local-trigger-no-source=1/0",
   "another-player-number=1/0",
-  "ban-text=AntiTriggerClientEvent:Triggered client honeypot event: antilynx8:crashuser",
+  "ban-text=AntiTriggerClientEvent:Player tried to trigger client event (V34)",
 ].join("\n");
 assert.equal(runLua(honeypotVector(honeypotBlock)), honeypotExpected, "the shipped honeypot handler must ignore server deliveries");
 {

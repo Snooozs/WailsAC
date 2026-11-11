@@ -3943,16 +3943,16 @@ for (const isServer of [false, true]) {
       events[#events + 1] = action .. ':' .. name .. ':' .. tostring(detail)
     end
     local function visible() events[#events + 1] = 'visible'; return 10 end
-    SetEntityVisible = visible
+    SetVehicleFixed = visible
     function SetPlayerModel() events[#events + 1] = 'model'; return 9 end
     ${rpcBlock('local hookArgument = {', '\nlocal provenanceCheckedNatives')}
     ${rpcBlock('local provenanceCheckedNatives = {', '\nlocal function sendObservation(action, nativeName, target, detail)')}
     ${rpcBlock('local function installHook(', '\nlocal function installEntityIntentHook(')}
     installHook('SetPlayerModel', 'appearance', nil)
-    installHook('SetEntityVisible', 'appearance', nil, hookArgument.second)
-    assert((SetEntityVisible == visible) == not isServer, 'an unconsumed native is wrapped on the server only')
-    assert(SetPlayerModel() == 9 and SetEntityVisible(1, false) == 10)
-    local expected = isServer and 'appearance:SetPlayerModel:nil|model|appearance:SetEntityVisible:false|visible'
+    installHook('SetVehicleFixed', 'appearance', nil, hookArgument.second)
+    assert((SetVehicleFixed == visible) == not isServer, 'an unconsumed native is wrapped on the server only')
+    assert(SetPlayerModel() == 9 and SetVehicleFixed(1, false) == 10)
+    local expected = isServer and 'appearance:SetPlayerModel:nil|model|appearance:SetVehicleFixed:false|visible'
       or 'appearance:SetPlayerModel:nil|model|visible'
     assert(table.concat(events, '|') == expected, table.concat(events, '|'))
   `, 0);
@@ -4200,7 +4200,7 @@ const runtime = {
   CreateVehicle(model) { return model; },
   SetEntityCoords(entity) { return entity; },
   SetVehicleFixed(vehicle) { fixedVehicle = vehicle; return "fixed"; },
-  SetVehicleEnginePowerMultiplier(_vehicle, value) { return value; },
+  SetVehicleGravityAmount(_vehicle, value) { return value; },
 };
 const clientVehicleFixed = runtime.SetVehicleFixed;
 const clientCreateVehicle = runtime.CreateVehicle;
@@ -4212,7 +4212,7 @@ assert.equal(runtime.SetVehicleFixed, clientVehicleFixed);
 assert.equal(runtime.CreateVehicle, clientCreateVehicle);
 assert.equal(runtime.SetVehicleFixed(77), "fixed");
 assert.equal(fixedVehicle, 77);
-assert.equal(runtime.SetVehicleEnginePowerMultiplier(77, 2.5), 2.5);
+assert.equal(runtime.SetVehicleGravityAmount(77, 2.5), 2.5);
 assert.equal(networkIdReads, 0);
 assert.equal(observations.length, 0);
 runtime.SetEntityCoords(12, 1, 2, 3);

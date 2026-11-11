@@ -164,7 +164,7 @@ input(-1.0, 0.0)
 flyForward(2)
 assert(#reports == 0, "two samples are not enough: " .. table.concat(reports, " | "))
 flyForward(1)
-assert(#reports == 1 and reports[1]:find('movement keys', 1, true), 'WASD-driven gameplay camera')
+assert(#reports == 1 and reports[1]:find('(V147)', 1, true), 'WASD-driven gameplay camera')
 
 -- 2. The same with mouse look input is an orbit, never judged.
 input(-1.0, 0.0, 0.4); flyForward(6)
@@ -229,7 +229,7 @@ assert(#reports == 4, 'look-away is not judged on a script camera while attribut
 world.GetResourceMetadata = function(_, key) return key == 'wails_shared_integration' and '6' or nil end
 tick(10001)
 for _ = 1, 3 do tick() end
-assert(#reports == 5 and reports[5]:find('faced away', 1, true), 'unattributed script camera facing away')
+assert(#reports == 5 and reports[5]:find('(V148)', 1, true), 'unattributed script camera facing away')
 
 -- 10. Back to the gameplay camera: the ease is settled for 2000ms before any judgement.
 world.GetRenderingCam = -1
@@ -238,7 +238,7 @@ world.IsEntityOnScreen = false
 for _ = 1, math.floor(2000 / POLL) - 1 do tick() end
 assert(#reports == 5, 'gameplay camera settling after a script camera')
 for _ = 1, 3 do tick() end
-assert(#reports == 6 and reports[6]:find('faced away', 1, true), 'gameplay camera facing away')
+assert(#reports == 6 and reports[6]:find('(V148)', 1, true), 'gameplay camera facing away')
 
 -- 11. Look-away exclusions: on screen, first person, cinematic, too close, driven vehicle's view mode 4.
 for _, setup in ipairs({

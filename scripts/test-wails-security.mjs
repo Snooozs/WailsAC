@@ -579,7 +579,7 @@ assert.ok(
 // If the delayed lane kept its own literal, the relation above would be pinning a number nothing
 // reads. Both lanes must resolve through the shared table.
 assert.doesNotMatch(
-  blockBetween(server, "local speeds = {}", "AntiThrowVehicles', ("),
+  blockBetween(server, "local speeds = {}", "ban(sender, 'AntiThrowVehicles', 'Player tried to throw vehicles"),
   /speeds\[4\] >= \d/,
   "the delayed throw lane must read its bar from releasedVehicleLimits, not a second literal",
 );
@@ -5037,7 +5037,7 @@ assert.match(legacyStateAuthorityBlock, /Trusted\.WailsCoroutines\[runningThread
 assert.match(legacyStateAuthorityBlock, /operation == 'seal-bootstrap'[\s\S]*bootstrapOpen = false/);
 assert.match(
   legacyClientDetectionSuite,
-  /if enabled\('AntiDevTools'\) then\s*\n\s*report\('AntiDevTools', 'NUI developer tools inspected a protected console probe'\)/,
+  /if enabled\('AntiDevTools'\) then\s*\n\s*report\('AntiDevTools', 'Player tried to use dev tools \(V\d+\)'\)/,
 );
 assert.doesNotMatch(legacyClientDetectionSuite, /devToolsReported/);
 const preexistingWailsDiagnostic = blockBetween(
@@ -9307,7 +9307,7 @@ const infiniteStaminaBlock = blockBetween(
   "if enabled('AntiInfiniteStamina')",
   "if enabled('AntiNightVisions')",
 );
-assert.match(infiniteStaminaBlock, /state\.stamina >= 6[\s\S]*Sprint stamina remained full for eight seconds/);
+assert.match(infiniteStaminaBlock, /state\.stamina >= 6[\s\S]*Player tried to use infinite stamina \(V\d+\)/);
 assert.doesNotMatch(infiniteStaminaBlock, /remained exhausted|staminaSampleValid|MP0_STAMINA/);
 
 const vehicleModificationsBlock = blockBetween(
@@ -9368,7 +9368,7 @@ assert.match(legacyClientDetectionSuite, /local previousModel = state\.lastModel
 assert.match(legacyClientDetectionSuite, /state\.pendingModelTransition = \{[\s\S]*from = previousModel,[\s\S]*to = nextModel/);
 assert.match(legacyClientDetectionSuite, /if not aliveReplacement and not resurrected then return end\s*\n\s*end\s*\n\s*local coords/);
 assert.match(legacyClientDetectionSuite, /if transitionAge < 500 then[\s\S]*elseif transitionStillValid then/);
-assert.match(legacyClientDetectionSuite, /Player ped generation changed model from %s to %s without an appearance grant/);
+assert.match(legacyClientDetectionSuite, /Player tried to change ped model \(V\d+\)/);
 assert.doesNotMatch(legacyRuntimeReset, /state\.weaponInventoryBaselineReady = false|state\.allowedWeapons = \{\}/);
 // Same invariant, second lever. The baseline deadline caps how long the latch can stay open while
 // waiting for the server's admission confirmation, so it has to run monotonically from the first
@@ -9412,7 +9412,7 @@ const legacyAmmoEvidenceBlock = blockBetween(
 assert.match(legacyAmmoEvidenceBlock, /sampleElapsed <= 15000/);
 assert.match(legacyAmmoEvidenceBlock, /infiniteCount = \(previous\.infiniteCount or 1\) \+ 1/);
 assert.match(legacyAmmoEvidenceBlock, /if infiniteCount >= 3 then/);
-assert.match(legacyAmmoEvidenceBlock, /Weapon ammo did not decrease across three shots/);
+assert.match(legacyAmmoEvidenceBlock, /Player tried to use infinite ammo \(V\d+\)/);
 assert.match(legacyClientDetectionSuite, /ped == suite\.states\.lastShotPed/);
 assert.match(legacyClientDetectionSuite, /suite\.states\.lastShotPed = ped/);
 const weaponInventoryBlock = blockBetween(
@@ -9512,7 +9512,7 @@ assert.match(spoofedBulletChallengeCapsuleBlock, /local challengeA, challengeB, 
 assert.match(spoofedBulletChallengeCapsuleBlock, /local confirmationsA, confirmationsB, confirmationsC = 0, 0, 0/);
 assert.match(spoofedBulletChallengeCapsuleBlock, /state\.spoofedBulletLastChallengeId == challenge/);
 assert.doesNotMatch(spoofedBulletClientBlock, /damageTime|GetNetworkTime|age > 500/);
-assert.match(spoofedBulletClientBlock, /Trusted\.string\.format\(/);
+assert.match(spoofedBulletClientBlock, /Player tried to use spoofed bullets \(V\d+\)/);
 assert.doesNotMatch(spoofedBulletClientBlock, /\)\:format\(/);
 assert.doesNotMatch(spoofedBulletClientBlock, /HasPedGotWeapon|currentWeapon ~= selectedServerWeapon and currentWeapon ~= spoofedWeapon/);
 const legacyGunshotWeaponBlock = blockBetween(
@@ -13397,7 +13397,7 @@ assert.doesNotMatch(
   "SpawnObject must reject the first unattributed object without a count or time threshold",
 );
 assert.match(spawnObjectJudge, /CancelEvent\(\)[\s\S]*?ban\(sender, 'SpawnObject'/);
-assert.match(spawnObjectJudge, /Created an unattributed player-owned object/);
+assert.match(spawnObjectJudge, /Player tried to spawn object \(V\d+\)/);
 assert.doesNotMatch(
   configurationPage,
   /\["(?:EnableScreenShots|EnableGameplayRecord|CommandPrefix)",/,
@@ -18093,7 +18093,7 @@ const ammoEvidenceVector = `
   sample(300, 12, 6)
   sample(900, 12, 6)
   assert(#reports == 1)
-  assert(string.find(reports[1], 'across three shots', 1, true) ~= nil)
+  assert(string.find(reports[1], 'infinite ammo (V', 1, true) ~= nil)
 
   -- Infinite ammo a managed script switched on for this ped and weapon is not evidence.
   reports = {}
@@ -18330,7 +18330,7 @@ assert.doesNotMatch(configurationPage, /LegacyDetectionSuite/);
 assert.doesNotMatch(configurationSectionsBlock, /IgnoredExecutionPatterns/);
 assert.doesNotMatch(legacyPolicyTypes, /LegacyDetectionSuite/);
 assert.match(client, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
-assert.match(client, /waitForGameplayDetection\('vanity', trustedSessionState\.sessionAdmittedAt == 0 and 1000 or 5000\)[\s\S]*trustedBanPlayer\('AntiVanity', 'Legacy Citizen\.Bongs executor marker was present'\)/);
+assert.match(client, /waitForGameplayDetection\('vanity', trustedSessionState\.sessionAdmittedAt == 0 and 1000 or 5000\)[\s\S]*trustedBanPlayer\('AntiVanity', 'Player tried to use vanity \(V\d+\)'\)/);
 assert.doesNotMatch(client, /enabled\('AntiVanity'\)/);
 assert.match(server, /key ~= 'AntiCheatTamper'[\s\S]*key ~= 'AntiVanity'[\s\S]*key ~= 'AntiSpoofer'/);
 assert.doesNotMatch(client, /clean\.AntiVanity\s*=/);

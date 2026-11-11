@@ -1,0 +1,8 @@
+subject=CN=wailsac.eu
+issuer=C=US, O=Google Trust Services, CN=WE1
+notBefore=Oct 11 23:26:39 2026 GMT
+notAfter=Jan 10 00:25:23 2027 GMT
+X509v3 Subject Alternative Name: 
+    DNS:wailsac.eu, DNS:*.wailsac.eu
+TLS_version: 1.1
+SSL_verify: 0

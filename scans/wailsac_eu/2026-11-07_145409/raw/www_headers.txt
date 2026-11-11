@@ -1,0 +1,11 @@
+HTTP/1.1 301 Moved Permanently
+Date: Sat, 07 Nov 2026 13:54:32 GMT
+Content-Type: text/html; charset=UTF-8
+Connection: keep-alive
+Location: https://wailsac.eu/
+Speculation-Rules: "/cdn-cgi/speculation"
+Report-To: {"group":"cf-nel","max_age":604800,"endpoints":[{"url":"https://a.nel.cloudflare.com/report/v4?s=evR0rFr62Np3Wd8sIcywzFkhgvccC46O%2B%2BrdmovVbe%2Be4BmSTHZnPGdrUowg6UHlZ5Dw27%2BPs6XsDm7%2FmjuYkM5cVLuhvlp4h6bCyPNBK8LCeGSJ%2BM5v1BFpAJnCPLfKDQ%3D%3D"}]}
+Nel: {"report_to":"cf-nel","success_fraction":0.0,"max_age":604800}
+Server: cloudflare
+CF-RAY: a56cd4992cf1d36a-FRA
+

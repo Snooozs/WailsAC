@@ -198,7 +198,7 @@ end
 local function report(src, weapon, counter)
     local acked = 0
     local handled = P.arbitrateWeaponInventoryReport(
-        src, 'AntiWeaponSpawner', 'Unattributed weapon appeared: ' .. weapon, function() acked = acked + 1 end
+        src, 'AntiWeaponSpawner', 'Player tried to use weapon spawner (V94): ' .. weapon, function() acked = acked + 1 end
     )
     return handled, acked
 end
@@ -352,9 +352,8 @@ clock = clock + 1
 P.processWeaponSuspicions()
 check('deferred: banned exactly at the deadline', #bans, 1)
 check('deferred: the detection type is unchanged', bans[1].detectionType, 'AntiWeaponSpawner')
-check('deferred: the original reason is kept as the prefix',
-    bans[1].reason:sub(1, 43), 'Unattributed weapon appeared: WEAPON_PISTOL')
-check('deferred: and the reason says the server decided', bans[1].reason:find('server arbitration', 1, true) ~= nil, true)
+check('deferred: the reason carries the arbitration code and the weapon',
+    bans[1].reason, 'Player tried to use weapon spawner (V279): WEAPON_PISTOL')
 check('deferred: the queue is empty afterwards', next(P.pendingWeaponSuspicions), nil)
 P.processWeaponSuspicions()
 check('deferred: never banned twice', #bans, 1)
@@ -427,24 +426,24 @@ check('unproven overflow: not acknowledged here', acked, 0)
 
 -- 2i. anything that is not exactly this reason keeps the existing path.
 reset(); join(7); proveAttributionWorks()
-check('other detection', (P.arbitrateWeaponInventoryReport(7, 'NoClip', 'Unattributed weapon appeared: WEAPON_PISTOL', function() end)), false)
-check('other AntiWeaponSpawner reason', (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Weapon state contradiction #2: held weapon is not owned', function() end)), false)
+check('other detection', (P.arbitrateWeaponInventoryReport(7, 'NoClip', 'Player tried to use weapon spawner (V94): WEAPON_PISTOL', function() end)), false)
+check('other AntiWeaponSpawner reason', (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Player tried to use weapon spawner (V168)', function() end)), false)
 -- A name with punctuation is a candidate now, not a reject: AddonWeapons is owner-curated free
 -- text (a space in a human-typed label is realistic), and rejecting it only meant reverting to
 -- the unconditional ban path this whole feature exists to avoid. It is not a bypass either -
 -- reports are always self-targeted (src is the reporter's own connection), the "name" is just
 -- hashed as one opaque string and judged like any other unattributed weapon.
 check('a name with punctuation is handled, not rejected',
-    (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Unattributed weapon appeared: WEAPON_PISTOL; drop table', function() end)), true)
-check('empty name', (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Unattributed weapon appeared: ', function() end)), false)
+    (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Player tried to use weapon spawner (V94): WEAPON_PISTOL; drop table', function() end)), true)
+check('empty name', (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Player tried to use weapon spawner (V94): ', function() end)), false)
 check('non-string reason', (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 5, function() end)), false)
-check('over-long name', (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Unattributed weapon appeared: ' .. string.rep('A', 65), function() end)), false)
+check('over-long name', (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Player tried to use weapon spawner (V94): ' .. string.rep('A', 65), function() end)), false)
 -- Control bytes are still excluded, the one thing the loosened charset must not admit: this name
 -- reaches log lines (noteUnprovenWeaponReport/logPlayerDev) verbatim.
 check('embedded newline rejected',
-    (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Unattributed weapon appeared: WEAPON_PISTOL\\nFAKE LOG LINE', function() end)), false)
+    (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Player tried to use weapon spawner (V94): WEAPON_PISTOL\\nFAKE LOG LINE', function() end)), false)
 check('embedded NUL rejected',
-    (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Unattributed weapon appeared: WEAPON_PISTOL\\000hidden', function() end)), false)
+    (P.arbitrateWeaponInventoryReport(7, 'AntiWeaponSpawner', 'Player tried to use weapon spawner (V94): WEAPON_PISTOL\\000hidden', function() end)), false)
 
 -- 2j. the 32-bit game timer wraps: a deadline that crosses the wrap is still honoured.
 reset(); join(7); proveAttributionWorks()
@@ -544,7 +543,7 @@ reset(); join(7)
 check('judge: bans even on a fresh, never-proven channel', P.judgeHeldWeaponMismatch(7, contradiction(), true, true), true)
 check('judge: one ban', #bans, 1)
 check('judge: under the weapon detection', bans[1].detectionType, 'AntiWeaponSpawner')
-check('judge: the reason names the contradiction', bans[1].reason:find('Held weapon contradicts the client report', 1, true) ~= nil, true)
+check('judge: the reason carries the contradiction code', bans[1].reason:find('(V173)', 1, true) ~= nil, true)
 check('judge: not a drop-if-offline ban', bans[1].dropIfOffline, false)
 
 reset(); join(7); proveAttributionWorks()
@@ -595,7 +594,7 @@ reportAndBanPlayer = function(...)
         -- Same shape arbitrateWeaponInventoryReport itself writes; simulates the concurrent insert.
         local pending = P.pendingWeaponSuspicions[7]
         pending.byHash[123456789] = {
-            name = 'INJECTED', reason = 'Unattributed weapon appeared: INJECTED', dueAt = clock,
+            name = 'INJECTED', reason = 'Player tried to use weapon spawner (V94): INJECTED', dueAt = clock,
         }
         pending.count = pending.count + 1
     end
@@ -622,7 +621,7 @@ reportAndBanPlayer = function(...)
         P.pendingWeaponSuspicions[10] = {
             connectionEpoch = P.connectionEpochs[10],
             byHash = { [987654321] = {
-                name = 'INJECTED', reason = 'Unattributed weapon appeared: INJECTED', dueAt = clock,
+                name = 'INJECTED', reason = 'Player tried to use weapon spawner (V94): INJECTED', dueAt = clock,
             } },
             count = 1,
         }

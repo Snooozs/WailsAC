@@ -268,18 +268,14 @@ const REFERENCE_TELEKINESIS_SCAN = String.raw`    function serverLaneState.scanV
                         sample.speed, sample.gained, sample.elapsed, count, lane.telekinesisLaunchStrikes
                     ))
                     if confirmed then
-                        ban(owner, 'AntiVehicleTelekinesis', ('Launched %d empty vehicles faster than physics allows (last +%.0f m/s in %d ms)'):format(
-                            count, sample.gained, sample.elapsed
-                        ))
+                        ban(owner, 'AntiVehicleTelekinesis', 'Player tried to use vehicle telekinesis (V249)')
                     end
                 else
                     logPlayerDev(owner, ('returned empty vehicle dragged at %.1f m/s with zero velocity %d/%d'):format(
                         sample.rate, count, lane.telekinesisDragStrikes
                     ))
                     if confirmed then
-                        ban(owner, 'AntiVehicleTelekinesis', ('Dragged %d empty vehicles by position without velocity (last %.1f m/s)'):format(
-                            count, sample.rate
-                        ))
+                        ban(owner, 'AntiVehicleTelekinesis', 'Player tried to use vehicle telekinesis (V250)')
                     end
                 end
             end

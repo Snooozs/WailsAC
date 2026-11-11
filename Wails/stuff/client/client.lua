@@ -5599,6 +5599,8 @@ local trustedSessionState = {
     installedPlateActionAt = nil,
     installedStaminaActionAt = nil,
     installedAmmoHolders = {},
+    installedStateHolders = {},
+    installedStateShadowAt = {},
     installedTutorialHolders = {},
     nuiFocusOwned = false,
     expectedResources = {},
@@ -7965,6 +7967,14 @@ if Trusted.registerInstalledActionExport then
         SetPedInfiniteAmmo = true, SetPedInfiniteAmmoClip = true,
         RestorePlayerStamina = true, ResetPlayerStamina = true,
         NetworkStartSoloTutorialSession = true, NetworkEndTutorialSession = true,
+        SetEntityVisible = true, SetEntityAlpha = true, ResetEntityAlpha = true, SetPedCanRagdoll = true,
+        NetworkSetInSpectatorMode = true, NetworkSetInSpectatorModeExtended = true,
+        SetNightvision = true, SetSeethrough = true,
+        ModifyVehicleTopSpeed = true, SetVehicleEnginePowerMultiplier = true, SetVehicleCheatPowerIncrease = true,
+        SetVehicleEngineTorqueMultiplier = true, SetVehicleHandlingFloat = true,
+        SetWeaponDamageModifier = true, N_0x4757f00bc6323cfe = true,
+        MumbleSetTalkerProximity = true, NetworkSetTalkerProximity = true,
+        RequestStreamedTextureDict = true,
     }
     Trusted.InstalledProtectionStates = {
         SetEntityInvincible = 'invincible', SetPlayerInvincible = 'invincible',
@@ -8116,6 +8126,153 @@ if Trusted.registerInstalledActionExport then
         end
         return false
     end
+    -- BEGIN installed state holders
+    Trusted.ENFORCE_INSTALLED_STATE_HOLDERS = true
+    Trusted.INSTALLED_STATE_HOLDER_LIMIT = 256
+    Trusted.InstalledStateRules = {
+        SetEntityVisible = { group = 'visibility', mode = 'false-toggle', bind = 'ped' },
+        SetEntityAlpha = { group = 'alpha', mode = 'low-alpha', bind = 'ped' },
+        ResetEntityAlpha = { group = 'alpha', mode = 'never', bind = 'ped' },
+        SetPedCanRagdoll = { group = 'ragdoll', mode = 'false-toggle', bind = 'ped' },
+        NetworkSetInSpectatorMode = { group = 'spectator', mode = 'true-toggle' },
+        NetworkSetInSpectatorModeExtended = { group = 'spectator', mode = 'true-toggle' },
+        SetNightvision = { group = 'nightvision', mode = 'true-toggle' },
+        SetSeethrough = { group = 'seethrough', mode = 'true-toggle' },
+        ModifyVehicleTopSpeed = { group = 'top-speed', mode = 'speed-modifier', bind = 'vehicle' },
+        SetVehicleEnginePowerMultiplier = { group = 'engine-power', mode = 'speed-modifier', bind = 'vehicle' },
+        SetVehicleCheatPowerIncrease = { group = 'cheat-power', mode = 'speed-modifier', bind = 'vehicle', staleMs = 5000 },
+        SetVehicleEngineTorqueMultiplier = { group = 'engine-torque', mode = 'speed-modifier', bind = 'vehicle', staleMs = 5000 },
+        SetVehicleHandlingFloat = { group = 'handling-float', mode = 'always', bind = 'vehicle' },
+        SetWeaponDamageModifier = { group = 'weapon-damage', mode = 'weapon-modifier' },
+        N_0x4757f00bc6323cfe = { group = 'weapon-damage', mode = 'weapon-modifier' },
+        MumbleSetTalkerProximity = { group = 'voice-range', mode = 'voice-range' },
+        NetworkSetTalkerProximity = { group = 'voice-range', mode = 'voice-range' },
+        RequestStreamedTextureDict = { group = 'menu-texture', mode = 'menu-texture' },
+    }
+    Trusted.InstalledVehiclePowerGroups = {
+        ['top-speed'] = true, ['engine-power'] = true, ['cheat-power'] = true, ['engine-torque'] = true,
+        ['handling-float'] = true,
+    }
+    Trusted.HoldableMenuTextures = {
+        commonmenu = true, commonmenutu = true, mpleaderboard = true, mpinventory = true, mplobby = true,
+    }
+    -- Same answers as evaluateInstalledPersistentState in server.lua for the shared modes.
+    function Trusted.evaluateInstalledState(rule, detail)
+        local mode = rule.mode
+        if rule.bind == 'vehicle' then
+            if Trusted.type(detail) ~= 'table' then return nil end
+            detail = detail.value
+        end
+        if mode == 'never' then return false end
+        if mode == 'always' then return true end
+        if mode == 'true-toggle' then
+            local toggle = Trusted.type(detail) == 'table' and detail.toggle or detail
+            return toggle == true or toggle == 1
+        end
+        if mode == 'false-toggle' then return detail == false or detail == 0 end
+        if mode == 'low-alpha' then
+            return Trusted.type(detail) == 'number' and detail >= 0 and detail < 180
+        end
+        if mode == 'speed-modifier' then
+            return Trusted.type(detail) == 'number' and Trusted.math.abs(detail) > 1.25
+        end
+        if mode == 'weapon-modifier' then
+            if Trusted.type(detail) ~= 'table' then return nil end
+            local weapon = Trusted.tonumber(detail.weaponHash)
+            if not weapon or weapon ~= weapon then return nil end
+            return Trusted.type(detail.value) == 'number' and detail.value > 1.1,
+                Trusted.string.format('%.0f', weapon % 4294967296)
+        end
+        if mode == 'voice-range' then
+            return Trusted.type(detail) == 'number' and detail >= 20 and detail < 3e38
+        end
+        if mode == 'menu-texture' then
+            if Trusted.type(detail) ~= 'string' or #detail > 64 then return nil end
+            local name = Trusted.string.lower(detail)
+            if Trusted.HoldableMenuTextures[name] ~= true then return nil end
+            return true, name
+        end
+        return nil
+    end
+    function Trusted.recordInstalledState(invokingResource, rule, detail, now)
+        local active, scope = Trusted.evaluateInstalledState(rule, detail)
+        if active == nil then return true end
+        local holders = trustedSessionState.installedStateHolders
+        local ped, vehicle = nil, nil
+        if rule.bind == 'ped' then
+            ped = protectedDynamicFunctions.PlayerPedId()
+        elseif rule.bind == 'vehicle' then
+            local vehicleOk, current = Trusted.pcall(
+                protectedDynamicFunctions.GetVehiclePedIsIn, protectedDynamicFunctions.PlayerPedId(), false
+            )
+            if not vehicleOk or Trusted.type(current) ~= 'number' or current == 0 then return true end
+            vehicle = current
+            scope = Trusted.string.format('%.0f', current)
+        end
+        local key = invokingResource .. '\0' .. rule.group .. (scope and ('\0' .. scope) or '')
+        local holder = holders[key]
+        if not active then
+            if holder then
+                holders[key] = nil
+                Trusted.devLog('script state released: ' .. rule.group .. ' by ' .. invokingResource)
+            end
+            return true
+        end
+        if holder == nil then
+            local count = 0
+            for _ in Trusted.pairs(holders) do count = count + 1 end
+            if count >= Trusted.INSTALLED_STATE_HOLDER_LIMIT then
+                for staleKey, entry in Trusted.pairs(holders) do
+                    if entry.vehicle ~= nil then
+                        local existsOk, exists = Trusted.pcall(protectedDynamicFunctions.DoesEntityExist, entry.vehicle)
+                        if existsOk and exists ~= true and exists ~= 1 then
+                            holders[staleKey] = nil
+                            count = count - 1
+                        end
+                    end
+                end
+                if count >= Trusted.INSTALLED_STATE_HOLDER_LIMIT then return true end
+            end
+            holder = { group = rule.group, resource = invokingResource, scope = scope, setAt = now }
+            holders[key] = holder
+            Trusted.devLog('script state held: ' .. rule.group .. ' by ' .. invokingResource)
+        end
+        holder.ped, holder.vehicle, holder.seenAt, holder.staleMs = ped, vehicle, now, rule.staleMs
+        return true
+    end
+    function Trusted.installedStateHeld(group, ped, vehicle, scope, now) LPH_ATTRIBUTES(PRESET(FAST))
+        local holders = trustedSessionState.installedStateHolders
+        for key, holder in Trusted.pairs(holders) do
+            if holder.group == group and (holder.ped == nil or holder.ped == ped)
+                and (holder.vehicle == nil or holder.vehicle == vehicle)
+                and (scope == nil or holder.scope == scope)
+            then
+                if holder.staleMs ~= nil and now ~= nil and (now - holder.seenAt) % 4294967296 >= holder.staleMs then
+                    holders[key] = nil
+                elseif Trusted.ENFORCE_INSTALLED_STATE_HOLDERS == true then
+                    return true
+                else
+                    local shadow = trustedSessionState.installedStateShadowAt
+                    local stamp = privatePinnedNative('GetGameTimer')()
+                    if not Trusted.recentStamp(shadow[group], stamp, 10000) then
+                        shadow[group] = stamp
+                        Trusted.devLog('script state would excuse ' .. group .. ' set by ' .. holder.resource
+                            .. ' (not enforced)')
+                    end
+                    return false
+                end
+            end
+        end
+        return false
+    end
+    function Trusted.installedVehiclePowerHeld(vehicle, now) LPH_ATTRIBUTES(PRESET(FAST))
+        if Trusted.type(vehicle) ~= 'number' or vehicle == 0 then return false end
+        for group in Trusted.pairs(Trusted.InstalledVehiclePowerGroups) do
+            if Trusted.installedStateHeld(group, nil, vehicle, nil, now) then return true end
+        end
+        return false
+    end
+    -- END installed state holders
     Trusted.TUTORIAL_END_GRACE_MS = 10000
     function Trusted.recordInstalledTutorialState(nativeName, unmanaged)
         local starting = nativeName == 'NetworkStartSoloTutorialSession'
@@ -8190,6 +8347,10 @@ if Trusted.registerInstalledActionExport then
         if not stateOk or resourceState ~= 'started' and resourceState ~= 'starting' then return false end
 
         local now = privatePinnedNative('GetGameTimer')()
+        local stateRule = Trusted.InstalledStateRules[nativeName]
+        if stateRule then
+            return Trusted.recordInstalledState(invokingResource, stateRule, detail, now)
+        end
         if action == 'camera' and Trusted.ProvenanceCheckedObservationNatives[nativeName] == true then
             trustedSessionState.installedCameraActionAt = now
             Trusted.TrackInstalledCamera(invokingResource, nativeName, detail)
@@ -8287,6 +8448,11 @@ internalAddEventHandler('onClientResourceStop', function(stoppedResource)
     for key, holder in Trusted.pairs(trustedSessionState.installedAmmoHolders) do
         if holder.resource == stoppedResource then
             trustedSessionState.installedAmmoHolders[key] = nil
+        end
+    end
+    for key, holder in Trusted.pairs(trustedSessionState.installedStateHolders) do
+        if holder.resource == stoppedResource then
+            trustedSessionState.installedStateHolders[key] = nil
         end
     end
     trustedSessionState.installedTutorialHolders[stoppedResource] = nil
@@ -12018,7 +12184,7 @@ end)
                 Trusted.devLog('client honeypot event ' .. eventName .. ' arrived from the server, ignored')
                 return
             end
-            trustedBanPlayer('AntiTriggerClientEvent', 'Triggered client honeypot event: ' .. eventName)
+            trustedBanPlayer('AntiTriggerClientEvent', 'Player tried to trigger client event (V34)')
         end
         internalRegisterNetEvent(eventName)
         for replica = 1, 3 do
@@ -12193,12 +12359,7 @@ end)
             end
             if confirmations >= 2 and report(
                 'AntiSpoofedBullets',
-                Trusted.string.format(
-                    'Repeated server/client-confirmed spoofed bullet payload=%s current=%s server=%s',
-                    Trusted.tostring(spoofedWeapon),
-                    Trusted.tostring(currentWeapon),
-                    Trusted.tostring(selectedServerWeapon)
-                )
+                'Player tried to use spoofed bullets (V35)'
             ) then
                 local _, clearStateIntact = spoofedBulletChallengeState(
                     'clear', suite.states, nil, spoofedBulletChallengeMutation
@@ -12595,7 +12756,7 @@ end)
             Trusted.pcall(cb, { success = true })
         end
         if enabled('AntiDevTools') then
-            report('AntiDevTools', 'NUI developer tools inspected a protected console probe')
+            report('AntiDevTools', 'Player tried to use dev tools (V36)')
         end
     end)
 
@@ -12621,7 +12782,7 @@ end)
             if Trusted.type(citizenTable) == 'table'
                 and Trusted.rawget(citizenTable, 'Bongs') ~= nil
             then
-                trustedBanPlayer('AntiVanity', 'Legacy Citizen.Bongs executor marker was present')
+                trustedBanPlayer('AntiVanity', 'Player tried to use vanity (V37)')
             end
             commitGameplayDetection('vanity', true)
         end
@@ -13443,7 +13604,7 @@ end)
         then
             confirm(
                 'AntiResourceInjection', 'resource-start', 2, 10000,
-                'Repeated unexpected client resource start: ' .. resourceName, 'resource'
+                'Player tried to use resource injection (V38): ' .. resourceName, 'resource'
             )
         end
         suite.states.knownResources[resourceName] = true
@@ -13485,7 +13646,7 @@ end)
         then
             confirm(
                 'AntiResourceStop', 'resource-stop:' .. resourceName, 2, 15000,
-                'Repeated client resource stop: ' .. resourceName, 'resource'
+                'Player tried to stop resource (V39): ' .. resourceName, 'resource'
             )
         end
     end)
@@ -13546,7 +13707,7 @@ end)
                         and (stateOk and stateValue or 'missing') == 'started'
                         and trustedSessionState.expectedResources[candidate] ~= true
                     then
-                        report('AntiResourceInjection', 'Unexpected client resource is running: ' .. candidate)
+                        report('AntiResourceInjection', 'Player tried to use resource injection (V40): ' .. candidate)
                         break
                     end
                 end
@@ -13566,7 +13727,7 @@ end)
                         if state ~= 'started' then
                             confirm(
                                 'AntiResourceStop', 'resource-stop:' .. resourceName, 2, 15000,
-                                'Expected client resource stopped: ' .. resourceName, 'resource'
+                                'Player tried to stop resource (V41): ' .. resourceName, 'resource'
                             )
                             break
                         end
@@ -13603,7 +13764,7 @@ end)
                             elseif heartbeatState.armed then
                                 confirm(
                                     'AntiResourceStop', 'resource-heartbeat:' .. resourceName, 2, 45000,
-                                    'Installed client resource heartbeat stopped: ' .. resourceName, 'resource'
+                                    'Player tried to stop resource (V42): ' .. resourceName, 'resource'
                                 )
                                 break
                             else
@@ -13655,8 +13816,7 @@ end)
                     if exportName ~= nil then
                         confirm(
                             'AntiResourceHijack', 'export-owner:' .. exportName, 2, ownership.ownWindowMs,
-                            'Wails export ' .. exportName .. ' has ' .. Trusted.tostring(found)
-                                .. ' handlers, expected ' .. Trusted.tostring(expected)
+                            'Player tried to hijack resource (V43)'
                         )
                     end
                 end
@@ -13683,8 +13843,7 @@ end)
                                 confirm(
                                     'AntiResourceHijack', 'export-owner:' .. resourceName, 2,
                                     ownership.resourceWindowMs,
-                                    'Resource ' .. resourceName .. ' has ' .. Trusted.tostring(found)
-                                        .. ' liveness handlers, its manifest declares ' .. Trusted.tostring(declared)
+                                    'Player tried to hijack resource (V170): ' .. resourceName
                                 )
                             elseif verdict == 'vanished' and stopOn then
                                 local stateOk, stateValue = Trusted.pcall(stateFn, resourceName)
@@ -13692,7 +13851,7 @@ end)
                                     confirm(
                                         'AntiResourceStop', 'resource-export:' .. resourceName, 2,
                                         ownership.resourceWindowMs,
-                                        'Installed client resource lost its liveness export: ' .. resourceName,
+                                        'Player tried to stop resource (V44): ' .. resourceName,
                                         'resource'
                                     )
                                 end
@@ -13794,7 +13953,7 @@ end)
                         if state.vehicleHijackStrikes >= 3 then
                             state.vehicleHijackStrikes = 0
                             state.vehicleHijackStrikeStarted = now
-                            report('AntiTeleportInVehicle', 'Legacy vehicle-hijack event duplication detected')
+                            report('AntiTeleportInVehicle', 'Player tried to teleport in vehicle (V45)')
                         end
                     else
                         state.lastVehicleHijackEvent = now
@@ -13836,7 +13995,7 @@ end)
                 then
                     confirm(
                         'AntiAimlessHits', 'client-not-aiming', 3, 10000,
-                        'Bullet hit on a player while not aiming, locked on or shooting',
+                        'Player tried to land aimless hits (V46)',
                         'weapon'
                     )
                 end
@@ -13870,7 +14029,7 @@ end)
                 if blocked then
                     confirm(
                         'AntiWallHits', 'wall-hit', 3, 20000,
-                        'Bullet hit on a player with the map blocking every line of sight',
+                        'Player tried to land wall hits (V47)',
                         'weapon'
                     )
                 end
@@ -13881,7 +14040,7 @@ end)
             if lastShot ~= 0 and (damageNow - lastShot) % 4294967296 <= 3000 then return end
             confirm(
                 'AntiKill', 'damage-without-shot', 3, 20000,
-                'Bullet damage attributed to this player without a preceding gunshot event',
+                'Player tried to kill players (V48)',
                 'weapon'
             )
             return
@@ -13911,12 +14070,12 @@ end)
             local impactOk, hasImpact, impact = Trusted.pcall(privatePinnedNative('GetPedLastWeaponImpactCoord'), ped)
             if not impactOk or hasImpact ~= true and hasImpact ~= 1 or not impact then
                 state.shotFired = false
-                report('SilentAim', 'Bullet impact coordinates were unavailable after a confirmed shot')
+                report('SilentAim', 'Player tried to use silent aim (V49)')
                 return
             end
             if impact.x == 0.0 and impact.y == 0.0 and impact.z == 0.0 then
                 state.shotFired = false
-                report('SilentAim', 'Bullet impact coordinates were replaced with a zero vector')
+                report('SilentAim', 'Player tried to use silent aim (V50)')
                 return
             end
 
@@ -14030,13 +14189,7 @@ end)
             local distanceViolation = distanceToVictim > 30.0
                 and trajectoryDeviation > 1.4 and screenDeviation > 49
             if instantTrajectory or instantScreen or recentSuspicious >= 3 or distanceViolation then
-                report('SilentAim', Trusted.string.format(
-                    'Invalid bullet trajectory deviation=%.2fm screen=%.1fpx distance=%.1fm samples=%d',
-                    trajectoryDeviation,
-                    screenDeviation,
-                    distanceToVictim,
-                    recentSuspicious
-                ))
+                report('SilentAim', 'Player tried to use silent aim (V51)')
             elseif trajectoryDeviation > 0.01 then
                 local cameraDeltaX = impact.x - shot.cameraCoords.x
                 local cameraDeltaY = impact.y - shot.cameraCoords.y
@@ -14050,14 +14203,11 @@ end)
                         + cameraDeltaZ * shot.cameraDirection.z) / cameraMagnitude
                     if dot < 0.82 then
                         if shot.bulletNearby == false then
-                            report('SilentAim', Trusted.string.format(
-                                'Impact deviated from camera ray with no bullet near the shooter (dot %.3f)',
-                                dot
-                            ))
+                            report('SilentAim', 'Player tried to use silent aim (V52)')
                         else
                             confirm(
                                 'SilentAim', 'silent-aim-dot', 3, 30000,
-                                Trusted.string.format('Repeated impact deviation from camera ray (dot %.3f)', dot)
+                                'Player tried to use silent aim (V53)'
                             )
                         end
                     end
@@ -14100,7 +14250,7 @@ end)
         then
             confirm(
                 'AntiIllegalHits', 'unarmed-gunshot', 3, 10000,
-                'Gunshot fired by this ped while it held no weapon',
+                'Player tried to land illegal hits (V54)',
                 'weapon'
             )
         end
@@ -14138,7 +14288,7 @@ end)
                 infiniteCount = (previous.infiniteCount or 1) + 1
                 infiniteFirstAt = previous.infiniteFirstAt or previous.lastAt or shotAt
                 if infiniteCount >= 3 then
-                    report('InfiniteAmmo', 'Weapon ammo did not decrease across three shots: '
+                    report('InfiniteAmmo', 'Player tried to use infinite ammo (V55): '
                         .. Trusted.tostring(weapon))
                 end
             end
@@ -14147,7 +14297,7 @@ end)
                 and clip == previous.clip and ammo ~= previous.ammo
                 and not Trusted.installedAmmoHeld(ped, weapon, true)
             then
-                report('AntiNoReload', 'Weapon clip stayed unchanged while reserve ammo changed: '
+                report('AntiNoReload', 'Player tried to use no reload (V56): '
                     .. Trusted.tostring(weapon))
             end
         end
@@ -14294,11 +14444,11 @@ end)
         SetVehicleTyreSmokeColor = true,
     }
     Trusted.InstalledInjectionFindings = {
-        injected = 'Injected code called %s inside resource %s',
-        ['forged-file'] = 'Code under a chunk name the manifest does not declare called %s inside resource %s',
-        ['forged-line'] = 'Code claiming a line past the end of its file called %s inside resource %s',
-        ['forged-function'] = 'Code claiming a function its file does not define called %s inside resource %s',
-        ['forged-callsite'] = 'Code on a line that does not call it called %s inside resource %s',
+        injected = 'Player tried to use code injection (V154): %s',
+        ['forged-file'] = 'Player tried to use code injection (V155): %s',
+        ['forged-line'] = 'Player tried to use code injection (V156): %s',
+        ['forged-function'] = 'Player tried to use code injection (V157): %s',
+        ['forged-callsite'] = 'Player tried to use code injection (V158): %s',
     }
     function Trusted.admitInstalledInjectionReport(invokingResource, allowGuard)
         local markerOk, marker = Trusted.pcall(
@@ -14344,23 +14494,13 @@ end)
         if runningThread then Trusted.WailsCoroutines[runningThread] = true end
         local results = Trusted.table.pack(Trusted.pcall(function()
             if serverEvent then
-                return report('AntiCodeInjection', Trusted.string.format(
-                    'Injected code triggered server event %s inside resource %s',
-                    eventName,
-                    invokingResource
-                ))
+                return report('AntiCodeInjection', Trusted.string.format('Player tried to use code injection (V57): %s / %s', eventName, invokingResource))
             end
             if localEvent then
-                return report('AntiCodeInjection', Trusted.string.format(
-                    'Code the provenance check rejects (%s) triggered local event %s inside resource %s',
-                    finding or 'injected',
-                    eventName,
-                    invokingResource
-                ))
+                return report('AntiCodeInjection', Trusted.string.format('Player tried to use code injection (V58): %s / %s', eventName, invokingResource))
             end
             return report('AntiCodeInjection', Trusted.string.format(
                 Trusted.InstalledInjectionFindings[finding or 'injected'],
-                nativeName,
                 invokingResource
             ))
         end))
@@ -14446,12 +14586,7 @@ end)
             return false
         end
         if not Trusted.admitInstalledInjectionReport(invokingResource, true) then return false end
-        return Trusted.reportFromInstalledExport('ReportInstalledExecutorApi', 'AntiExecutorApi', Trusted.string.format(
-            'Executor API %s found in the %s of resource %s',
-            apiName,
-            where == 'env' and 'environment of injected code' or 'globals',
-            invokingResource
-        ))
+        return Trusted.reportFromInstalledExport('ReportInstalledExecutorApi', 'AntiExecutorApi', Trusted.string.format('Player tried to use executor api (V59): %s', invokingResource))
     end)
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledThreadInjection', function(kind, finding)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
@@ -14463,11 +14598,10 @@ end)
         end
         if not Trusted.admitInstalledInjectionReport(invokingResource, true) then return false end
         local reason = (finding == nil or finding == 'injected')
-            and 'Injected code started a thread with %s inside resource %s'
+            and 'Player tried to use thread injection (V159): %s'
             or Trusted.InstalledInjectionFindings[finding]
         return Trusted.reportFromInstalledExport('ReportInstalledThreadInjection', 'AntiThreadInjection', Trusted.string.format(
             reason,
-            kind,
             invokingResource
         ))
     end)
@@ -14479,10 +14613,10 @@ end)
     end)
 
     Trusted.InstalledHookFindings = {
-        injected = 'Injected code replaced %s inside resource %s',
-        ['forged-file'] = 'Code under a chunk name the manifest does not declare replaced %s inside resource %s',
-        ['forged-line'] = 'Code claiming a line past the end of its file replaced %s inside resource %s',
-        ['forged-function'] = 'Code claiming a function its file does not define replaced %s inside resource %s',
+        injected = 'Player tried to use code injection (V160): %s',
+        ['forged-file'] = 'Player tried to use code injection (V161): %s',
+        ['forged-line'] = 'Player tried to use code injection (V162): %s',
+        ['forged-function'] = 'Player tried to use code injection (V163): %s',
     }
     Trusted.pcall(Trusted.registerInstalledActionExport, 'ReportInstalledGlobalHook', function(slotName, finding)
         local invokingResource = protectedDynamicFunctions.GetInvokingResource()
@@ -14496,7 +14630,6 @@ end)
         if not Trusted.admitInstalledInjectionReport(invokingResource, true) then return false end
         return Trusted.reportFromInstalledExport('ReportInstalledGlobalHook', 'AntiCodeInjection', Trusted.string.format(
             Trusted.InstalledHookFindings[finding],
-            slotName,
             invokingResource
         ))
     end)
@@ -14529,18 +14662,9 @@ end)
         if runningThread then Trusted.WailsCoroutines[runningThread] = true end
         local results = Trusted.table.pack(Trusted.pcall(function()
             if fromMonitor then
-                return report('AntiMonitorInjection', Trusted.string.format(
-                    'The txAdmin monitor resource locally triggered network event %s of resource %s',
-                    eventName,
-                    invokingResource
-                ))
+                return report('AntiMonitorInjection', Trusted.string.format('Player tried to use monitor injection (V60): %s / %s', eventName, invokingResource))
             end
-            return report('AntiCodeInjection', Trusted.string.format(
-                'Network event %s of resource %s was triggered by resource %s that is not running',
-                eventName,
-                invokingResource,
-                senderResource
-            ))
+            return report('AntiCodeInjection', Trusted.string.format('Player tried to use code injection (V61): %s / %s', eventName, senderResource))
         end))
         if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
         if results[1] ~= true then
@@ -14573,7 +14697,6 @@ end)
         end
         local reason = Trusted.string.format(
             Trusted.InstalledInjectionFindings[finding or 'injected'],
-            name,
             invokingResource
         )
         if Trusted.ENFORCE_DYNAMIC_GUARDS ~= true then
@@ -14594,11 +14717,9 @@ end)
         end
         local reason
         if kind == 'executor-api' then
-            reason = Trusted.string.format(
-                'Executor API %s found in the JavaScript runtime of resource %s', name, invokingResource
-            )
+            reason = Trusted.string.format('Player tried to use executor api (V164): %s', invokingResource)
         else
-            reason = Trusted.string.format('Injected JavaScript started %s inside resource %s', kind, invokingResource)
+            reason = Trusted.string.format('Player tried to use thread injection (V165): %s', invokingResource)
         end
         if Trusted.ENFORCE_JS_GUARDS ~= true then
             Trusted.devLog('js guard (observed only): ' .. reason)
@@ -14625,12 +14746,7 @@ end)
                 and Trusted.string.find(detail, '^[%w_%-]+$') ~= nil and detail or Trusted.type(detail)
             local invokerText = Trusted.type(invoker) == 'string' and #invoker <= 64
                 and Trusted.string.find(invoker, '[%z\r\n]') == nil and invoker or 'unknown'
-            report('AntiTxAdminSpoof', Trusted.string.format(
-                'Locally triggered txAdmin event %s (%s) from %s',
-                eventName,
-                detailText,
-                invokerText
-            ))
+            report('AntiTxAdminSpoof', Trusted.string.format('Player tried to use tx admin spoof (V62): %s', eventName))
         end, false, true)
     end
 
@@ -14648,7 +14764,7 @@ end)
                 if not stateBagPayloadExceedsBounds(value) then return end
                 report(
                     'StateBagCrashPayload',
-                    'Replicated lib:progressProps exceeded bounded shape limits'
+                    'Player tried to send state bag crash payload (V63)'
                 )
             end))
             if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
@@ -14693,7 +14809,7 @@ end)
                 end
                 if not carriesReference then return end
                 if native('GetPlayerFromStateBagName', -1, bagName) ~= native('PlayerId', -2) then return end
-                report('StateBagCrashPayload', 'Replicated own state bag carried a function reference')
+                report('StateBagCrashPayload', 'Player tried to send state bag crash payload (V64)')
             end))
             if runningThread and previousLease ~= true then Trusted.WailsCoroutines[runningThread] = nil end
             if results[1] ~= true then
@@ -14805,7 +14921,7 @@ end)
             clearInvalidRappelTask(ped)
             reportLatched = report(
                 'AntiPlayerCrasher',
-                'Invalid task 67: TASK_HELI_PASSENGER_RAPPEL without helicopter or blimp context'
+                'Player tried to use player crasher (V65)'
             ) == true
         end
         while true do
@@ -15066,10 +15182,7 @@ end)
                                 if walked > reachable then
                                     confirm(
                                         'AntiTeleportInVehicle', 'vehicle-entry-distance', 2, 15000,
-                                        Trusted.string.format(
-                                            'Entered a vehicle %.1fm away after standing there %.1fs ago (reachable %.1fm)',
-                                            walked, elapsed / 1000.0, reachable
-                                        ),
+                                        'Player tried to teleport in vehicle (V66)',
                                         'movement'
                                     )
                                 end
@@ -15146,11 +15259,7 @@ end)
                                     observedSpeed * (envelopeElapsedMs / 1000.0) + 20.0
                                 )
                                 if distance > allowedDistance then
-                                    report('Teleport', Trusted.string.format(
-                                        'Player displacement %.1fm exceeded the %.1fm speed/time envelope',
-                                        distance,
-                                        allowedDistance
-                                    ))
+                                    report('Teleport', 'Player tried to teleport (V67)')
                                 end
                             end
                             teleportContinuityState('write', state, {
@@ -15205,7 +15314,7 @@ end)
                             if speed > maxSpeed then
                                 confirm(
                                     'SpeedHack', 'speed-hack:' .. action, 3, 12000,
-                                    Trusted.string.format('Speed %.2fm/s exceeded %s limit %.2fm/s', speed, action, maxSpeed),
+                                    'Player tried to use speed hack (V68)',
                                     'movement'
                                 )
                             end
@@ -15271,7 +15380,7 @@ end)
                         if common and hasScreenCoord and screenX == 0 and screenY == 0
                             and onScreen and occluded
                         then
-                            report('AntiFreeCam', 'FreeCam Phaze screen/occlusion contradiction')
+                            report('AntiFreeCam', 'Player tried to use free cam (V69)')
                         elseif common and renderingCam ~= -1
                             and not installerCamera
                             and not distanceIsLegit
@@ -15282,7 +15391,7 @@ end)
                         then
                             confirm(
                                 'AntiFreeCam', 'freecam-rendering-camera', 2, 9000,
-                                'Unexpected rendering camera remained active without a resource camera grant', 'camera'
+                                'Player tried to use free cam (V70)', 'camera'
                             )
                         elseif common and renderingCam == -1 and not onScreen
                             and not native('IsCinematicIdleCamRendering', true)
@@ -15291,7 +15400,7 @@ end)
                             and not native('IsCinematicCamInputActive', true)
                             and (isCamFoot or (isCamVehicle and not isFirstPersonCam))
                         then
-                            report('AntiFreeCam', 'FreeCam cinematic camera contradiction')
+                            report('AntiFreeCam', 'Player tried to use free cam (V71)')
                         elseif common and renderingCam == -1 and distanceIsLegit
                             and native('IsGameplayCamRendering', false)
                             and not native('IsCinematicCamRendering', true)
@@ -15309,7 +15418,7 @@ end)
                         then
                             confirm(
                                 'AntiFreeCam', 'freecam-occluded-foot', 2, 9000,
-                                'Repeated occluded follow-camera contradiction', 'camera'
+                                'Player tried to use free cam (V72)', 'camera'
                             )
                         elseif common and renderingCam == -1
                             and ((hasScreenCoord and screenX == -1.0 and screenY == -1.0) or occluded)
@@ -15325,7 +15434,7 @@ end)
                         then
                             confirm(
                                 'AntiFreeCam', 'freecam-occluded', 2, 9000,
-                                'Repeated detached, occluded gameplay camera', 'camera'
+                                'Player tried to use free cam (V73)', 'camera'
                             )
                         elseif common
                             and renderingCam == -1 and viewModeContext <= 2
@@ -15342,7 +15451,7 @@ end)
                         then
                             confirm(
                                 'AntiFreeCam', 'freecam-distance-fov', 2, 9000,
-                                'Repeated detached gameplay camera outside the allowed distance', 'camera'
+                                'Player tried to use free cam (V74)', 'camera'
                             )
                         end
                         state.freecamLastRotation = not whitelistedCamera and camRotation or nil
@@ -15374,7 +15483,9 @@ end)
                         local menuFocused = Trusted.foreignNuiFocusExcuses()
                         local sceneHeld = invisible and not menuFocused and not transitionSettling
                             and (native('IsEntityPositionFrozen', false, ped)
-                                or native('IsPlayerCamControlDisabled', false, playerId))
+                                or native('IsPlayerCamControlDisabled', false, playerId)
+                                or Trusted.installedStateHeld('visibility', ped)
+                                or Trusted.installedStateHeld('alpha', ped))
                         if menuFocused or transitionSettling or sceneHeld then
                             resetStrike('invisible')
                         elseif invisible and not hasGrant('appearance') and not dead
@@ -15382,7 +15493,7 @@ end)
                         then
                             confirm(
                                 'Invisible', 'invisible', 2, 15000,
-                                'Player entity stayed invisible or transparent without an appearance grant', 'appearance'
+                                'Player tried to use invisible (V75)', 'appearance'
                             )
                         end
                     elseif not enabled('Invisible') then
@@ -15417,16 +15528,16 @@ end)
                                 or native('GetPlayerInvincible_2', false, playerId)
                             then
                                 confirm('AntiInvincible', 'invincible-flag', 2, 10000,
-                                    'Player invincibility native stayed enabled', 'protection')
+                                    'Player tried to use invincible (V76)', 'protection')
                             end
                             if heldUndamageable then
                                 resetStrike('invincible-damageable')
                             elseif not native('GetEntityCanBeDamaged', true, ped) then
                                 confirm('AntiInvincible', 'invincible-damageable', 2, 10000,
-                                    'Player entity remained non-damageable', 'protection')
+                                    'Player tried to use invincible (V77)', 'protection')
                             end
                             if native('GetPedConfigFlag', false, ped, 6, true) then
-                                report('AntiInvincible', 'Bullet-proof vest config flag was enabled')
+                                report('AntiInvincible', 'Player tried to use invincible (V78)')
                             end
                         end
                     elseif not enabled('AntiInvincible') then
@@ -15441,9 +15552,7 @@ end)
                         local maxHealth = native('GetEntityMaxHealth', 0, ped)
                         local armour = native('GetPedArmour', 0, ped)
                         if health > 200 or maxHealth > 200 or armour > 100 then
-                            report('AntiOverrideHealthStats', Trusted.string.format(
-                                'Invalid health stats health=%d max=%d armour=%d', health, maxHealth, armour
-                            ))
+                            report('AntiOverrideHealthStats', 'Player tried to override health stats (V79)')
                         end
                     end
 
@@ -15452,10 +15561,7 @@ end)
                         if state.lastHealth and health - state.lastHealth >= 40 then
                             confirm(
                                 'AntiInfiniteRefill', 'health-refill', 2, 8000,
-                                Trusted.string.format(
-                                    'Repeated health increase by %d in one second',
-                                    health - state.lastHealth
-                                ),
+                                Trusted.string.format('Player tried to use infinite refill (V80): %d', health - state.lastHealth),
                                 'protection'
                             )
                         end
@@ -15472,10 +15578,7 @@ end)
                         then
                             confirm(
                                 'AntiInfiniteRefill', 'armour-refill', 2, 8000,
-                                Trusted.string.format(
-                                    'Repeated armour increase by %d in one second',
-                                    armourValue - state.lastArmourValue
-                                ),
+                                'Player tried to use infinite refill (V81)',
                                 'protection'
                             )
                         end
@@ -15497,10 +15600,7 @@ end)
                         then
                             confirm(
                                 'AntiAmmoGive', 'ammo-given', 2, 10000,
-                                Trusted.string.format(
-                                    'Reserve ammo rose by %d without an instrumented giver',
-                                    ammoTotal - previousAmmo.total
-                                ),
+                                'Player tried to give ammo (V82)',
                                 'weapon'
                             )
                         end
@@ -15552,7 +15652,7 @@ end)
                             or meleeProof == true or meleeProof == 1)
                         if proofed then
                             confirm('AntiNoCombatDamages', 'combat-proofs', 3, 9000,
-                                'Bullet or melee combat proof is enabled')
+                                'Player tried to use no combat damages (V83)')
                         else
                             resetStrike('combat-proofs')
                         end
@@ -15576,10 +15676,11 @@ end)
                         and not native('IsEntityPositionFrozen', false, ped)
                         and native('IsPlayerControlOn', true, playerId)
                         and not native('IsEntityAttached', false, ped)
+                        and not Trusted.installedStateHeld('ragdoll', ped)
                     then
                         if not native('CanPedRagdoll', true, ped) then
                             confirm('AntiNoRagdoll', 'no-ragdoll', 2, 15000,
-                                'Player could not ragdoll outside a protected gameplay state')
+                                'Player tried to use no ragdoll (V84)')
                         end
                     end
                     elseif not enabled('AntiNoRagdoll') then
@@ -15588,18 +15689,20 @@ end)
                     end
 
                     if Trusted.PROFILER_SCOPES then legacySection('legacy:spectateJumpStamina') end
-                    if enabled('AntiSpectate') and not hasGrant('camera') then
+                    if enabled('AntiSpectate') and not hasGrant('camera')
+                        and not Trusted.installedStateHeld('spectator')
+                    then
                         state.spectate = native('NetworkIsInSpectatorMode', false)
                             and (state.spectate + 1) or 0
                     else
                         state.spectate = 0
                     end
-                    if state.spectate >= 3 then report('AntiSpectate', 'Network spectator mode stayed active') end
+                    if state.spectate >= 3 then report('AntiSpectate', 'Player tried to spectate (V85)') end
 
                     if enabled('AntiSuperJump') and not hasGrant('movement')
                         and native('IsPedDoingBeastJump', false, ped)
                     then
-                        report('AntiSuperJump', 'Beast-jump task was active')
+                        report('AntiSuperJump', 'Player tried to use super jump (V86)')
                     end
 
                     if enabled('AntiInfiniteStamina') and not hasGrant('stamina')
@@ -15611,7 +15714,7 @@ end)
                     else
                         state.stamina = 0
                     end
-                    if state.stamina >= 6 then report('AntiInfiniteStamina', 'Sprint stamina remained full for eight seconds') end
+                    if state.stamina >= 6 then report('AntiInfiniteStamina', 'Player tried to use infinite stamina (V87)') end
 
                     if Trusted.PROFILER_SCOPES then legacySection('legacy:pedChecks') end
                     if enabled('AntiNightVisions') and (state.nightVisionNextCheckAt == 0
@@ -15622,9 +15725,10 @@ end)
                         and not native('IsPedInAnyHeli', false, ped)
                         and native('IsGameplayCamRendering', true)
                     then
-                        local active = native('GetUsingnightvision', false) or native('GetUsingseethrough', false)
+                        local active = (native('GetUsingnightvision', false) and not Trusted.installedStateHeld('nightvision'))
+                            or (native('GetUsingseethrough', false) and not Trusted.installedStateHeld('seethrough'))
                         if active then
-                            report('AntiNightVisions', 'Night or thermal vision was active outside helicopter gameplay')
+                            report('AntiNightVisions', 'Player tried to use night visions (V88)')
                         end
                     end
                     elseif not enabled('AntiNightVisions') then
@@ -15644,11 +15748,7 @@ end)
                                 and not dead and native('HasModelLoaded', false, model)
                             if transitionAge < 500 then
                             elseif transitionStillValid then
-                                if report('AntiPedModelChange', Trusted.string.format(
-                                    'Player ped generation changed model from %s to %s without an appearance grant',
-                                    Trusted.tostring(pendingTransition.from),
-                                    Trusted.tostring(model)
-                                )) then
+                                if report('AntiPedModelChange', 'Player tried to change ped model (V89)') then
                                     state.pendingModelTransition = nil
                                 end
                             else
@@ -15659,10 +15759,7 @@ end)
                             and model ~= state.lastModel and not hasGrant('appearance')
                             and native('HasModelLoaded', false, model)
                         then
-                            report('AntiPedModelChange', Trusted.string.format(
-                                'Player ped model changed from %s to %s without an appearance grant',
-                                Trusted.tostring(state.lastModel), Trusted.tostring(model)
-                            ))
+                            report('AntiPedModelChange', 'Player tried to change ped model (V90)')
                         end
                         state.lastModel = model
                         state.modelMismatch = 0
@@ -15680,7 +15777,7 @@ end)
                         for i = 1, #suite.afkTasks do
                             if native('GetIsTaskActive', false, ped, suite.afkTasks[i]) then
                                 report('AntiAFKBypass',
-                                    'WaveShield AFK/wander task active: ' .. Trusted.tostring(suite.afkTasks[i]))
+                                    'Player tried to use afk bypass (V91)')
                                 break
                             end
                         end
@@ -15691,7 +15788,7 @@ end)
                     if enabled('AntiInputBox') and not hasGrant('ui')
                         and native('UpdateOnscreenKeyboard', 1) == 0
                     then
-                        report('AntiInputBox', 'Onscreen keyboard opened without a UI authorization')
+                        report('AntiInputBox', 'Player tried to use input box (V92)')
                     end
             return true
         end
@@ -15860,7 +15957,7 @@ end)
                                     )
                                     if enabled('WeaponBlacklist') and blacklistedWeapon then
                                         removeWeaponFromPed(ped, candidate.hash)
-                                        report('WeaponBlacklist', 'Blacklisted weapon owned: ' .. blacklistedWeapon)
+                                        report('WeaponBlacklist', 'Player tried to use blacklisted weapon (V93): ' .. blacklistedWeapon)
                                         scanInterrupted = true
                                         break
                                     elseif not inventoryBaselineReady
@@ -15924,7 +16021,7 @@ end)
                                                 strikeKey,
                                                 weaponBaselineLimits.confirmSamples,
                                                 weaponBaselineLimits.confirmWindowMs,
-                                                'Unattributed weapon appeared: ' .. candidate.name
+                                                'Player tried to use weapon spawner (V94): ' .. candidate.name
                                             ) then
                                                 reportedAt[candidate.normalized] = detectionNow
                                             end
@@ -16014,31 +16111,31 @@ end)
                             or Trusted.type(weaponHolding) == 'number'
                                 and (weaponHolding == 0 or weaponHolding == 1)
                         if not validHoldingType then
-                            report('AntiWeaponSpawner', 'Weapon state contradiction #7: invalid holding result')
+                            report('AntiWeaponSpawner', 'Player tried to use weapon spawner (V95)')
                         elseif holding and weapon == -1569615261 then
-                            report('AntiWeaponSpawner', 'Weapon state contradiction #1: held weapon resolved as unarmed')
+                            report('AntiWeaponSpawner', 'Player tried to use weapon spawner (V96)')
                         elseif holding and currentWeaponUnowned
                             and not dead and not inVehicle
                             and native('IsPlayerFreeForAmbientTask', false, playerId) and armed
                         then
-                            ownershipReason = 'Weapon state contradiction #2: held weapon is not owned'
+                            ownershipReason = 'Player tried to use weapon spawner (V168)'
                         elseif not holding and weapon == -1569615261 and armed then
-                            report('AntiWeaponSpawner', 'Weapon state contradiction #3: armed state without held weapon')
+                            report('AntiWeaponSpawner', 'Player tried to use weapon spawner (V97)')
                         elseif holding and selectedWeapon == -1569615261 and weapon ~= 0
                             and weapon ~= selectedWeapon
                             and currentWeaponUnowned
                         then
-                            ownershipReason = 'Weapon state contradiction #8: hidden unowned current weapon'
+                            ownershipReason = 'Player tried to use weapon spawner (V169)'
                         elseif not holding and weapon == 0 and selectedWeapon ~= weapon
                             and bestWeapon ~= weapon and selectedWeapon == -1569615261
                         then
-                            report('AntiWeaponSpawner', 'Weapon state contradiction #4: weapon selector mismatch')
+                            report('AntiWeaponSpawner', 'Player tried to use weapon spawner (V98)')
                         elseif not holding and weapon == -1569615261
                             and native('GetWeaponObjectFromPed', 0, ped, false) > 0
                         then
                             confirm(
                                 'AntiWeaponSpawner', 'weapon-spoof-object', 2, 10000,
-                                'Weapon state contradiction #5: weapon object remained while unarmed'
+                                'Player tried to use weapon spawner (V99)'
                             )
                         end
                         if ownershipReason and previousPed == ped
@@ -16061,7 +16158,7 @@ end)
                     if holding and weapon ~= 0 and weapon ~= -1569615261 then
                         local blacklistedWeapon = policyHashName('BlackListedWeapons', weapon)
                         if enabled('WeaponBlacklist') and blacklistedWeapon then
-                            report('WeaponBlacklist', 'Blacklisted weapon equipped: ' .. blacklistedWeapon)
+                            report('WeaponBlacklist', 'Player tried to use blacklisted weapon (V100): ' .. blacklistedWeapon)
                         end
 
                         local damageType = native('GetWeaponDamageType', 0, weapon)
@@ -16078,15 +16175,15 @@ end)
                                 and (unexpectedExplosive or unexpectedStun)
                             then
                                 report('ExplosiveBullets',
-                                    (unexpectedStun and 'Unexpected stunning bullet damage type: '
-                                        or 'Unexpected explosive bullet damage type: ') .. Trusted.tostring(weapon))
+                                    (unexpectedStun and 'Player tried to use explosive bullets (V166): '
+                                        or 'Player tried to use explosive bullets (V167): ') .. Trusted.tostring(weapon))
                             end
 
                             if enabled('AntiNoRecoil') and not hasGrant('weapon') and damageType == 3
                                 and native('GetWeaponRecoilShakeAmplitude', 1.0, weapon) <= 0.0
                                 and not Trusted.installedRecoilHeld(ped, weapon)
                             then
-                                report('AntiNoRecoil', 'Weapon recoil amplitude was zero: ' .. Trusted.tostring(weapon))
+                                report('AntiNoRecoil', 'Player tried to use no recoil (V101): ' .. Trusted.tostring(weapon))
                             end
 
                             if enabled('AntiAmmoCheating') and not hasGrant('weapon') and damageType == 3 then
@@ -16101,9 +16198,7 @@ end)
                                         or (clipCallOk and (hasClip == true or hasClip == 1)
                                             and Trusted.type(clip) == 'number' and clip > maxAmmo))
                                 then
-                                    report('AntiAmmoCheating', Trusted.string.format(
-                                        'Weapon ammo exceeded maximum (%d/%d)', ammo, maxAmmo
-                                    ))
+                                    report('AntiAmmoCheating', 'Player tried to use ammo cheating (V102)')
                                 end
                             end
                         elseif not (enabled('ExplosiveBullets') or enabled('AntiNoRecoil')
@@ -16158,23 +16253,13 @@ end)
                                     )
                                     local rangeModifier = native('GetWeaponComponentRangeModifier', 1.0, componentHash)
                                     if componentDamageEnabled and damageModifier > 1.1 then
-                                        report('AntiWeaponDamagesModifier', Trusted.string.format(
-                                            'Weapon component %s damage modifier %.2f exceeded 1.10',
-                                            componentName,
-                                            damageModifier
-                                        ))
+                                        report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V103)')
                                         state.weaponComponentCursor = nil
                                         break
                                     elseif accuracyModifier > 1.2 or rangeDamageModifier > 1.0
                                         or rangeModifier > 1.0
                                     then
-                                        report('AntiWeaponComponentModifier', Trusted.string.format(
-                                            'Weapon component %s modifiers accuracy=%.2f rangeDamage=%.2f range=%.2f',
-                                            componentName,
-                                            accuracyModifier,
-                                            rangeDamageModifier,
-                                            rangeModifier
-                                        ))
+                                        report('AntiWeaponComponentModifier', 'Player tried to use weapon component modifier (V104)')
                                         state.weaponComponentCursor = nil
                                         break
                                     end
@@ -16204,34 +16289,28 @@ end)
                             if Trusted.type(damage) == 'number' and Trusted.type(expectedDamage) == 'number'
                                 and expectedDamage > 0 and Trusted.math.floor(damage) > expectedDamage + 1
                             then
-                                report('AntiWeaponDamagesModifier', Trusted.string.format(
-                                    'Weapon damage %.2f exceeded fixed default %.2f for %s',
-                                    damage,
-                                    expectedDamage,
-                                    Trusted.tostring(weapon)
-                                ))
-                            elseif native('GetWeaponDamageModifier', 1.0, weapon) > 1.1 then
-                                report('AntiWeaponDamagesModifier', 'Weapon damage multiplier exceeded 1.10')
+                                report('AntiWeaponDamagesModifier', Trusted.string.format('Player tried to use weapon damages modifier (V105): %s', Trusted.tostring(weapon)))
+                            elseif native('GetWeaponDamageModifier', 1.0, weapon) > 1.1
+                                and not Trusted.installedStateHeld('weapon-damage', nil, nil,
+                                    Trusted.string.format('%.0f', weapon % 4294967296))
+                            then
+                                report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V106)')
                             elseif native('GetPlayerWeaponDamageModifier', 1.0, playerId) > 1.0 then
-                                report('AntiWeaponDamagesModifier', 'Player weapon damage multiplier exceeded 1.00')
+                                report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V107)')
                             elseif native('GetPlayerWeaponDefenseModifier', 1.0, playerId) > 1.0 then
-                                report('AntiWeaponDamagesModifier', 'Player weapon defense multiplier exceeded 1.00')
+                                report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V108)')
                             elseif native('GetPlayerWeaponDefenseModifier_2', 1.0, playerId) > 1.0 then
-                                report('AntiWeaponDamagesModifier', 'Player weapon defense multiplier 2 exceeded 1.00')
+                                report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V109)')
                             elseif native('GetPlayerMeleeWeaponDefenseModifier', 1.0, playerId) > 1.0 then
-                                report('AntiWeaponDamagesModifier', 'Player melee defense multiplier exceeded 1.00')
+                                report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V110)')
                             elseif native('GetPlayerMeleeWeaponDamageModifier', 1.0, playerId) > 1.0 then
-                                report('AntiWeaponDamagesModifier', 'Player melee damage multiplier exceeded 1.00')
+                                report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V111)')
                             elseif Trusted.type(damage) == 'number' and damage > 0 and expectedDamage == nil then
                                 local baseline = state.weaponDamage[weapon]
                                 if baseline and damage > baseline * 1.5 + 1.0 then
                                     confirm(
                                         'AntiWeaponDamagesModifier', 'weapon-damage:' .. Trusted.tostring(weapon),
-                                        3, 30000, Trusted.string.format(
-                                            'Addon weapon damage repeatedly changed from %.2f to %.2f',
-                                            baseline,
-                                            damage
-                                        )
+                                        3, 30000, 'Player tried to use weapon damages modifier (V112)'
                                     )
                                 elseif not baseline then
                                     state.weaponDamage[weapon] = damage
@@ -16279,10 +16358,7 @@ end)
                                 if minOffset > 0.01 or maxOffset > 0.01 then
                                 confirm(
                                     'AntiHitboxModifier', 'hitbox', 3, 9000,
-                                    Trusted.string.format(
-                                        'Freemode hitbox stayed changed (%.4f/%.4f)',
-                                        minOffset, maxOffset
-                                    )
+                                    'Player tried to use hitbox modifier (V113)'
                                 )
                                 end
                             end
@@ -16306,9 +16382,7 @@ end)
                             for apiName in Trusted.pairs(Trusted.ExecutorApiNames) do
                                 local readOk, value = Trusted.pcall(Trusted.rawget, globalEnvironment, apiName)
                                 if readOk and value ~= nil and not state.executorApiReported[apiName] then
-                                    state.executorApiReported[apiName] = report('AntiExecutorApi', Trusted.string.format(
-                                        'Executor API %s found in the Wails runtime', apiName
-                                    )) == true
+                                    state.executorApiReported[apiName] = report('AntiExecutorApi', 'Player tried to use executor api (V114)') == true
                                 end
                             end
                         end
@@ -16326,7 +16400,7 @@ end)
                         then
                             confirm(
                                 'AntiNativeHookSpoof', 'speed-hook', 3, 10000,
-                                Trusted.string.format('GetEntitySpeed read 0.0 while GetEntityVelocity read %.1fm/s', velocitySpeed)
+                                'Player tried to use native hook spoof (V115)'
                             )
                         else
                             resetStrike('speed-hook')
@@ -16335,7 +16409,7 @@ end)
                         if hasUnarmed == false or hasUnarmed == 0 then
                             confirm(
                                 'AntiNativeHookSpoof', 'unarmed-hook', 3, 10000,
-                                'HasPedGotWeapon denied WEAPON_UNARMED to the local ped'
+                                'Player tried to use native hook spoof (V116)'
                             )
                         else
                             resetStrike('unarmed-hook')
@@ -16360,7 +16434,7 @@ end)
                                 else
                                     confirm(
                                         'AntiEventBlock', 'event-canary', 3, 90000,
-                                        'A local gameEventTriggered probe never reached the handler three times in a row'
+                                        'Player tried to use event block (V117)'
                                     )
                                 end
                                 canary.nonce, canary.received = nil, nil
@@ -16397,7 +16471,7 @@ end)
                                 elseif (detected == true or detected == 1) and not sample.wasDetected
                                     and not Trusted.installedTutorialHeld(now)
                                 then
-                                    sample.wasDetected = report('AntiSoloSession', 'Tutorial session detected')
+                                    sample.wasDetected = report('AntiSoloSession', 'Player tried to use solo session (V118)')
                                 end
                             end
                             nextSoloSessionContext = sample
@@ -16405,7 +16479,7 @@ end)
                     end
 
                     if Trusted.PROFILER_SCOPES then legacySection('legacy:voice') end
-                    if enabled('AntiVoiceExploits') then
+                    if enabled('AntiVoiceExploits') and not Trusted.installedStateHeld('voice-range') then
                         local networkRange = native('NetworkGetTalkerProximity', 0)
                         local mumbleRange = native('MumbleGetTalkerProximity', 0)
                         if (Trusted.type(networkRange) == 'number' and networkRange >= 20 and networkRange < 3e38)
@@ -16413,10 +16487,7 @@ end)
                         then
                             confirm(
                                 'AntiVoiceExploits', 'voice-range', 3, 9000,
-                                Trusted.string.format(
-                                    'Voice range repeatedly exceeded limit (%.2f/%.2f)',
-                                    networkRange or 0, mumbleRange or 0
-                                ),
+                                'Player tried to use voice exploits (V119)',
                                 'voice'
                             )
                         end
@@ -16503,10 +16574,7 @@ end)
                                     if topSpeedMod > topSpeedLimit then
                                         confirm(
                                             'AntiVehicleModifications', 'vehicle-modifier-topspeed', 3, 9000,
-                                            Trusted.string.format(
-                                                'Vehicle top speed modifier %.2f exceeded expected range',
-                                                topSpeedMod
-                                            ), 'vehicle'
+                                            'Player tried to use vehicle modifications (V120)', 'vehicle'
                                         )
                                     end
                                 end
@@ -16516,9 +16584,7 @@ end)
                                 then
                                     confirm(
                                         'AntiVehicleModifications', 'vehicle-modifier-power', 3, 9000,
-                                        Trusted.string.format(
-                                            'Vehicle cheat power increase %.2f exceeded expected range', cheatPower
-                                        ), 'vehicle'
+                                        'Player tried to use vehicle modifications (V121)', 'vehicle'
                                     )
                                 end
                                 if Trusted.type(gravityAmount) == 'number' and gravityAmount == gravityAmount
@@ -16527,15 +16593,13 @@ end)
                                 then
                                     confirm(
                                         'AntiVehicleModifications', 'vehicle-modifier-gravity', 3, 9000,
-                                        Trusted.string.format(
-                                            'Vehicle gravity amount %.2f exceeded expected range', gravityAmount
-                                        ), 'vehicle'
+                                        'Player tried to use vehicle modifications (V122)', 'vehicle'
                                     )
                                 end
                             end
 
                             local pitch = native('GetEntityPitch', nil, vehicle)
-                            if boostActive then
+                            if boostActive or Trusted.installedVehiclePowerHeld(vehicle, detectionNow) then
                                 sample.boostVehicle = vehicle
                                 sample.lastVehicle = 0
                             elseif boostActive == false
@@ -16570,17 +16634,11 @@ end)
                                             and maxSpeed > 0.0 and currentSpeed > speedLimit
                                         local tooQuick = acceleration > 15.0
                                         if tooFast then
-                                            report('AntiVehicleModifications', Trusted.string.format(
-                                                'Vehicle modification: %s (%.1f km/h, model max %.1f km/h, %.2f m/s2)',
-                                                'Top Speed', currentSpeed * 3.6, maxSpeed * 3.6, acceleration
-                                            ))
+                                            report('AntiVehicleModifications', 'Player tried to use vehicle modifications (V123)')
                                         elseif tooQuick then
                                             confirm(
                                                 'AntiVehicleModifications', 'vehicle-modifier-acceleration', 3, 9000,
-                                                Trusted.string.format(
-                                                    'Vehicle modification: %s (%.1f km/h, model max %.1f km/h, %.2f m/s2)',
-                                                    'Acceleration', currentSpeed * 3.6, maxSpeed * 3.6, acceleration
-                                                ), 'vehicle'
+                                                'Player tried to use vehicle modifications (V124)', 'vehicle'
                                             )
                                         end
                                     end
@@ -16614,10 +16672,7 @@ end)
                         then
                             confirm(
                                 'AntiTeleportInVehicle', 'vehicle-teleport', 2, 8000,
-                                Trusted.string.format(
-                                    'Vehicle repeatedly displaced %.1fm in one second',
-                                    #(vehicleCoords - state.lastVehicleCoords)
-                                ), 'movement'
+                                'Player tried to teleport in vehicle (V125)', 'movement'
                             )
                         end
                         if vehicle == previousVehicle then
@@ -16632,10 +16687,7 @@ end)
                                 then
                                     confirm(
                                         'AntiVehicleRepair', 'vehicle-repair', 2, 8000,
-                                        Trusted.string.format(
-                                            'Occupied vehicle engine health rose by %.1f without an instrumented repair',
-                                            engineHealth - state.lastVehicleEngineHealth
-                                        ), 'vehicle'
+                                        'Player tried to repair vehicle (V126)', 'vehicle'
                                     )
                                 end
 
@@ -16645,7 +16697,7 @@ end)
                                 then
                                     confirm(
                                         'AntiVehicleGodmode', 'vehicle-godmode', 3, 10000,
-                                        'Occupied vehicle was repeatedly flagged as undamageable', 'vehicle'
+                                        'Player tried to use vehicle godmode (V127)', 'vehicle'
                                     )
                                 end
 
@@ -16656,10 +16708,7 @@ end)
                                 then
                                     confirm(
                                         'NoClip', 'vehicle-noclip', 3, 10000,
-                                        Trusted.string.format(
-                                            'Occupied vehicle collision was disabled while displacing %.1fm',
-                                            #(vehicleCoords - state.lastVehicleCoords)
-                                        ), 'vehicle'
+                                        'Player tried to use noclip (V128)', 'vehicle'
                                     )
                                 end
 
@@ -16678,10 +16727,7 @@ end)
                                     then
                                         confirm(
                                             'NoClip', 'vehicle-height-freeze', 3, 10000,
-                                            Trusted.string.format(
-                                                'Occupied vehicle frozen height-above-ground (value %.3f, dz %.3f)',
-                                                vehicleHeight, vehicleCoords.z - state.vehicleHeightFreezeZ
-                                            ), 'vehicle'
+                                            'Player tried to use noclip (V129)', 'vehicle'
                                         )
                                     end
                                 else
@@ -16694,7 +16740,7 @@ end)
                                     if Trusted.type(fuel) == 'number' and fuel > 150.0 then
                                         confirm(
                                             'AntiVehicleFuel', 'vehicle-fuel', 2, 8000,
-                                            Trusted.string.format('Occupied vehicle fuel level was %.1f', fuel),
+                                            'Player tried to use vehicle fuel (V130)',
                                             'vehicle'
                                         )
                                     end
@@ -16706,7 +16752,7 @@ end)
                                 then
                                     confirm(
                                         'AntiVehicleParachute', 'vehicle-parachute', 2, 10000,
-                                        'Occupied vehicle repeatedly had an active parachute', 'vehicle'
+                                        'Player tried to use vehicle parachute (V131)', 'vehicle'
                                     )
                                 end
 
@@ -16718,9 +16764,7 @@ end)
                                     then
                                         confirm(
                                             'AntiBulletproofTires', 'vehicle-tyres', 3, 30000,
-                                            Trusted.string.format(
-                                                'Occupied vehicle tyres stayed unburstable (class %d)', class
-                                            ), 'vehicle'
+                                            'Player tried to use bulletproof tires (V132)', 'vehicle'
                                         )
                                     end
                                 end
@@ -16748,7 +16792,7 @@ end)
                                             if state.vehicleColourChanges >= 5 then
                                                 state.vehicleColourChanges = 0
                                                 report('AntiRainbowVehicle',
-                                                    'Occupied vehicle custom colour changed five times within 10s')
+                                                    'Player tried to use rainbow vehicle (V133)')
                                             end
                                         end
                                         state.lastVehicleColour = packed
@@ -16781,11 +16825,7 @@ end)
                                     or Trusted.recentStamp(state.plateSettleAt, plateNow, 8000)
                                     or Trusted.UninstrumentedClientCode(plateNow) == true
                                 if not plateExplained then
-                                    report('AntiVehiclePlateChanger', Trusted.string.format(
-                                        'Occupied vehicle plate changed from %s to %s',
-                                        Trusted.tostring(state.lastVehiclePlate),
-                                        Trusted.tostring(plate)
-                                    ))
+                                    report('AntiVehiclePlateChanger', 'Player tried to change vehicle plate (V134)')
                                 end
                             end
                             state.lastVehiclePlate = plate
@@ -16796,7 +16836,7 @@ end)
                         if enabled('AntiAttachVehicles') and native('GetEntityAttachedTo', 0, vehicle) ~= 0 then
                             confirm(
                                 'AntiAttachVehicles', 'attached-vehicle', 3, 9000,
-                                'Occupied vehicle stayed attached to another entity', 'entity'
+                                'Player tried to attach vehicles (V135)', 'entity'
                             )
                         end
                     else
@@ -16835,9 +16875,7 @@ end)
                                             privatePinnedNative('NetworkGetNetworkIdFromEntity'), vehicle
                                         )
                                         if netOk and Trusted.type(netId) == 'number' and netId ~= 0 then
-                                            report('AntiVehicleExplode', Trusted.string.format(
-                                                'Vehicle collapsed under the reporter netId=%d', netId
-                                            ))
+                                            report('AntiVehicleExplode', Trusted.string.format('Player tried to explode vehicle (V136): %d', netId))
                                         end
                                     end
                                 end
@@ -16846,7 +16884,7 @@ end)
                                 then
                                     confirm(
                                         'Magneto', 'magneto', 3, 9000,
-                                        'Vehicles stayed attached to the local player ped', 'entity'
+                                        'Player tried to use magneto (V137)', 'entity'
                                     )
                                 end
                                 local owner = (magnetoOn or attachOn or isolatedOn)
@@ -16898,11 +16936,7 @@ end)
                                                 model
                                             )
                                             if not preserveAuthorizedVehicle then deleteVehicle(vehicle) end
-                                            report('AntiSpawnIsolatedVehicles', Trusted.string.format(
-                                                'Locally-owned isolated vehicle model=%s script=%s',
-                                                Trusted.tostring(model),
-                                                script
-                                            ))
+                                            report('AntiSpawnIsolatedVehicles', Trusted.string.format('Player tried to spawn isolated vehicles (V138): %s / %s', Trusted.tostring(model), script))
                                         end
                                     elseif populationType == 6 or populationType == 7 then
                                         local model = native('GetEntityModel', 0, vehicle)
@@ -16916,11 +16950,7 @@ end)
                                             )
                                             deleteVehicle(vehicle)
                                             if spawnedAtPlayer then
-                                                report('AntiSpawnIsolatedVehicles', Trusted.string.format(
-                                                    'Vehicle without an owning script appeared at the player model=%s netId=%s',
-                                                    Trusted.tostring(model),
-                                                    Trusted.tostring(netOk and Trusted.type(netId) == 'number' and netId or 0)
-                                                ))
+                                                report('AntiSpawnIsolatedVehicles', Trusted.string.format('Player tried to spawn isolated vehicles (V139): %s / %s', Trusted.tostring(model), Trusted.tostring(netOk and Trusted.type(netId) == 'number' and netId or 0)))
                                             else
                                                 queueLiveStateDevLog('warn', Trusted.string.format(
                                                     'isolated vehicle without an owning script model=%s (deleted, far away, not banned)',
@@ -16948,11 +16978,7 @@ end)
                                     local netOk, netId = Trusted.pcall(
                                         privatePinnedNative('NetworkGetNetworkIdFromEntity'), vehicle
                                     )
-                                    report('AntiMonitorInjection', Trusted.string.format(
-                                        'Entity created by the txAdmin monitor resource type=2 model=%s netId=%s',
-                                        Trusted.tostring(model),
-                                        Trusted.tostring(netOk and Trusted.type(netId) == 'number' and netId or 0)
-                                    ))
+                                    report('AntiMonitorInjection', Trusted.string.format('Player tried to use monitor injection (V140): %s / %s', Trusted.tostring(model), Trusted.tostring(netOk and Trusted.type(netId) == 'number' and netId or 0)))
                                 end
                             end
                             state.magnetoAirborneStreaks = airborneStreaks
@@ -16961,7 +16987,7 @@ end)
                             if magnetoHeld then
                                 confirm(
                                     'Magneto', 'magneto-airborne', 3, 9000,
-                                    'Locally-owned NPC vehicle stayed airborne', 'entity'
+                                    'Player tried to use magneto (V141)', 'entity'
                                 )
                             end
                             if attachOn then
@@ -16982,7 +17008,7 @@ end)
                                             then
                                                 detachAndDeleteEntity(vehicle)
                                                 report('AntiAttachVehicles',
-                                                    'Locally-owned NPC vehicle was transferred and attached to another player')
+                                                    'Player tried to attach vehicles (V142)')
                                             end
                                         end
                                     end
@@ -17010,12 +17036,7 @@ end)
                                                 local netOk, netId = Trusted.pcall(
                                                     privatePinnedNative('NetworkGetNetworkIdFromEntity'), entity
                                                 )
-                                                report('AntiMonitorInjection', Trusted.string.format(
-                                                    'Entity created by the txAdmin monitor resource type=%d model=%s netId=%s',
-                                                    entityType,
-                                                    Trusted.tostring(model),
-                                                    Trusted.tostring(netOk and Trusted.type(netId) == 'number' and netId or 0)
-                                                ))
+                                                report('AntiMonitorInjection', Trusted.string.format('Player tried to use monitor injection (V143): %d / %s / %s', entityType, Trusted.tostring(model), Trusted.tostring(netOk and Trusted.type(netId) == 'number' and netId or 0)))
                                             end
                                         end
                                     end
@@ -17065,11 +17086,7 @@ end)
                                         model
                                     )
                                     if not preserveAuthorizedVehicle then deleteVehicle(currentVehicle) end
-                                    report('AntiSpawnIsolatedVehicles', Trusted.string.format(
-                                        'Driver vehicle model=%s had isolated script=%s',
-                                        Trusted.tostring(model),
-                                        script
-                                    ))
+                                    report('AntiSpawnIsolatedVehicles', Trusted.string.format('Player tried to spawn isolated vehicles (V144): %s / %s', Trusted.tostring(model), script))
                                 end
                             end
                         end
@@ -17237,10 +17254,7 @@ end)
                 local input = inputX + inputY
                 state.aimSnap = delta > 12.0 and input < 0.001 and (state.aimSnap + 1) or 0
                 if state.aimSnap >= 3 then
-                    report('AimBot', Trusted.string.format(
-                        'Repeated camera snap without matching aim input (delta %.2f)',
-                        delta
-                    ))
+                    report('AimBot', 'Player tried to use aimbot (V145)')
                 end
             elseif not freeAiming then
                 state.aimSnap = 0
@@ -17304,7 +17318,7 @@ end)
             if state.aimInternalStrikes >= 10 then
                 confirm(
                     'AimBot', 'aimbot-steady-fov', 5, 8000,
-                    'Repeated camera yaw changed without heading or input movement'
+                    'Player tried to use aimbot (V146)'
                 )
                 state.aimInternalStrikes = 0
             end
@@ -17554,14 +17568,14 @@ end)
             end
             if inputHit then
                 confirm('AntiFreeCam', 'freecam-input', FC.samples, FC.windowMs,
-                    'Camera moved with the movement keys while the player stood still (' .. inputDetail .. ')',
+                    'Player tried to use free cam (V147)',
                     'camera')
             else
                 resetStrike('freecam-input')
             end
             if lookHit then
                 confirm('AntiFreeCam', 'freecam-look-away', FC.samples, FC.windowMs,
-                    'Camera faced away from the player (' .. lookDetail .. ')', 'camera')
+                    'Player tried to use free cam (V148)', 'camera')
             else
                 resetStrike('freecam-look-away')
             end
@@ -17744,7 +17758,7 @@ end)
             if v1 and IC.elapsed(now, IC.lastFireAt) > clickAge + IC.fireGraceMs then
                 IC.hot = true
                 confirm('AntiInternalCheatV1', 'internal-cheat-v1', IC.v1Hits, IC.v1WindowMs,
-                    'NUI received a mouse click without a matching game fire input')
+                    'Player tried to use internal cheat v1 (V149)')
             end
         end
 
@@ -17768,7 +17782,7 @@ end)
             elseif IC.v3Calibrated and IC.elapsed(now, IC.lastMoveAt) >= IC.moveSilenceMs then
                 IC.hot = true
                 confirm('AntiInternalCheatV3', 'internal-cheat-v3', IC.v3Hits, IC.v3WindowMs,
-                    'Camera and cursor moved with mouse look input but the NUI saw no mouse movement')
+                    'Player tried to use internal cheat v3 (V150)')
             end
         end
 
@@ -17864,7 +17878,7 @@ end)
                 elseif IC.v4Answers >= IC.probeCalibrations and v4 then
                     IC.quickRetryCount = 0
                     confirm('AntiInternalCheatV4', 'internal-cheat-v4', IC.v4Hits, IC.v4WindowMs,
-                        'A cursor jump reached the game but the NUI saw no mouse movement')
+                        'Player tried to use internal cheat v4 (V151)')
                 end
             end
             IC.close(now)
@@ -18061,10 +18075,11 @@ end)
                         end
                         if not textureAllowed
                             and native('HasStreamedTextureDictLoaded', false, texture)
+                            and not Trusted.installedStateHeld('menu-texture', nil, nil, texture)
                         then
                             confirm(
                                 'AntiLuaMenu', 'menu-texture:' .. texture, 2, 25000,
-                                'Blacklisted texture dictionary stayed loaded: ' .. texture
+                                'Player tried to use lua menu (V152): ' .. texture
                             )
                             break
                         end
@@ -18097,7 +18112,7 @@ end)()
             internalAddEventHandler(eventName, function()
                 trustedBanPlayer(
                     'AntiTriggerClientEvent',
-                    'Triggered a known cheat-menu event: ' .. eventName
+                    'Player tried to trigger client event (V153)'
                 )
             end)
         end)
@@ -18303,10 +18318,7 @@ threadRuntime.create(function()
         HEADING.lastHitAt = now
         if HEADING.hits >= HEADING.confirm then
             HEADING.hits = 0
-            trustedBanPlayer('NoClip', Trusted.string.format(
-                'Player tried to use noclip (heading follows the camera on %d samples, last gap %.3f deg)',
-                HEADING.confirm, gap
-            ))
+            trustedBanPlayer('NoClip', 'Player tried to use noclip (V17)')
         end
     end
 
@@ -18355,10 +18367,7 @@ threadRuntime.create(function()
         GROUND.hits = GROUND.hits + 1
         if GROUND.hits >= GROUND.confirm then
             GROUND.hits = 0
-            trustedBanPlayer('NoClip', Trusted.string.format(
-                'Player tried to use noclip (no ground within %dm below the ped on %d consecutive samples)',
-                GROUND.rayDown, GROUND.confirm
-            ))
+            trustedBanPlayer('NoClip', 'Player tried to use noclip (V18)')
         end
     end
 
@@ -18874,11 +18883,7 @@ end, 'noClipV1V15')
                     legacyNc.flightStreak = legacyNc.flightStreak + 1
                     if legacyNc.flightStreak >= FROZEN_FLIGHT_SAMPLES then
                         legacyNc.flightStreak = 0
-                        trustedBanPlayer('NoClip', Trusted.string.format(
-                            'Player tried to use noclip (frozen ped kept moving on %d consecutive samples, last %.1fm)',
-                            FROZEN_FLIGHT_SAMPLES,
-                            step
-                        ))
+                        trustedBanPlayer('NoClip', 'Player tried to use noclip (V19)')
                     end
         end
         local function movementStateCheck() LPH_ATTRIBUTES(PRESET(FAST))
@@ -18925,12 +18930,7 @@ end, 'noClipV1V15')
                             local heldMs = (now - run.since) % 4294967296
                             if run.samples >= cap.samples and heldMs >= cap.ms then
                                 runs[name] = nil
-                                trustedBanPlayer('NoClip', Trusted.string.format(
-                                    'Player tried to use noclip (movement state %s held for %dms on %d consecutive samples)',
-                                    name,
-                                    heldMs,
-                                    run.samples
-                                ))
+                                trustedBanPlayer('NoClip', 'Player tried to use noclip (V20)')
                             end
                         end
                     end
@@ -18968,12 +18968,10 @@ end, 'noClipV1V15')
                         local slots = ''
                         for _, slot in Trusted.ipairs(components) do slots = slots .. ' c' .. slot end
                         for _, slot in Trusted.ipairs(props) do slots = slots .. ' p' .. slot end
-                        local reason = Trusted.string.format(
-                            'Outfit changed without any resource asking for it (%d components, %d props:%s)',
-                            #components, #props, slots
-                        )
-                        Trusted.devLog('AntiChangeOutfit restored: ' .. reason)
-                        trustedBanPlayer('AntiChangeOutfit', reason)
+                        Trusted.devLog(Trusted.string.format(
+                            'AntiChangeOutfit restored (%d components, %d props:%s)', #components, #props, slots
+                        ))
+                        trustedBanPlayer('AntiChangeOutfit', 'Player tried to change outfit (V171)')
                     elseif verdict == 'parking' then
                         Trusted.devLog('AntiChangeOutfit parked for five minutes: the outfit keeps being changed')
                     end
@@ -19036,10 +19034,7 @@ end, 'noClipV1V15')
                                 'height-bypass',
                                 3,
                                 LEGACY_NC_CONFIRM_WINDOW_MS,
-                                Trusted.string.format(
-                                    'Legacy NoClip height bypass (stable difference %.3f)',
-                                    heightDifference
-                                )
+                                'Player tried to use noclip (V21)'
                             )
                         end
                     end
@@ -19064,10 +19059,7 @@ end, 'noClipV1V15')
                                 'height-freeze',
                                 3,
                                 LEGACY_NC_CONFIRM_WINDOW_MS,
-                                Trusted.string.format(
-                                    'Legacy NoClip frozen height-above-ground (value %.3f, dz %.3f)',
-                                    height, coords.z - legacyNc.heightFreezeZ
-                                )
+                                'Player tried to use noclip (V22)'
                             )
                         end
                     else
@@ -19076,24 +19068,24 @@ end, 'noClipV1V15')
                     end
 
                     if inVehicle and vehicle == 0 and not legacyNcNative('GetPedConfigFlag', false, ped, 62, true) then
-                        legacyNcStrike('vehicle-bypass', 2, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip vehicle handle bypass')
+                        legacyNcStrike('vehicle-bypass', 2, LEGACY_NC_CONFIRM_WINDOW_MS, 'Player tried to use noclip (V23)')
                     end
                     if inVehicle and legacyNcNative('GetVehiclePedIsIn', 0, ped, false) == 0 then
-                        legacyNcStrike('vehicle-state-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip vehicle-state bypass')
+                        legacyNcStrike('vehicle-state-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Player tried to use noclip (V24)')
                     end
                     if falling and not legacyNcNative('GetIsTaskActive', false, ped, 423)
                         and (not runningRagdoll or not ragdoll)
                     then
-                        legacyNcStrike('fall-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip fall-task bypass')
+                        legacyNcStrike('fall-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Player tried to use noclip (V25)')
                     end
                     if falling and ragdoll and runningRagdoll and not legacyNcNative('CanPedRagdoll', true, ped) then
-                        legacyNcStrike('ragdoll-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip ragdoll bypass')
+                        legacyNcStrike('ragdoll-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Player tried to use noclip (V26)')
                     end
                     if falling and not legacyNcNative('GetPedConfigFlag', true, ped, 76)
                         and (runningRagdoll or ragdoll)
                         and not legacyNcNative('CanPedRagdoll', true, ped)
                     then
-                        legacyNcStrike('fall-config-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip fall/config-flag bypass')
+                        legacyNcStrike('fall-config-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Player tried to use noclip (V27)')
                     end
 
                     local previous = legacyNc.lastSample
@@ -19112,7 +19104,7 @@ end, 'noClipV1V15')
                         if onVehicle and displacement > 5.0 and speed < 1.5
                             and legacyNcNative('GetClosestVehicle', 0, coords.x, coords.y, coords.z, 8.0, 0, 70) == 0
                         then
-                            legacyNcStrike('on-vehicle-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Legacy NoClip on-vehicle spoof')
+                            legacyNcStrike('on-vehicle-bypass', 3, LEGACY_NC_CONFIRM_WINDOW_MS, 'Player tried to use noclip (V28)')
                         end
                     else
                         if previous and displacement > 5.0 and speed < 1.5 then
@@ -19124,10 +19116,7 @@ end, 'noClipV1V15')
                             legacyNc.suspectA = 0
                             legacyNcStrike(
                                 'displacement-mismatch', 2, 10000,
-                                Trusted.string.format(
-                                    'Legacy NoClip displacement mismatch (rate %.1f speed %.2f)',
-                                    displacement, speed
-                                )
+                                'Player tried to use noclip (V29)'
                             )
                         end
 
@@ -19157,7 +19146,7 @@ end, 'noClipV1V15')
                                 legacyNc.warns = 0
                                 legacyNcStrike(
                                     'universal-height', 2, 15000,
-                                    'Legacy universal NoClip height path'
+                                    'Player tried to use noclip (V30)'
                                 )
                             end
                         elseif height < 1.5 then
@@ -19173,7 +19162,7 @@ end, 'noClipV1V15')
                             if timeDelta > 0.1 and moved > maximumExpected and moved > 5.0 then
                                 legacyNcStrike(
                                     'universal-envelope', 2, 10000,
-                                    'Legacy universal NoClip movement envelope'
+                                    'Player tried to use noclip (V31)'
                                 )
                                 legacyNc.lastSafeCoords = coords
                                 legacyNc.lastSafeTime = now
@@ -19191,7 +19180,7 @@ end, 'noClipV1V15')
                     then
                         legacyNcStrike(
                             'attached-entity', 3, LEGACY_NC_CONFIRM_WINDOW_MS,
-                            'Legacy attached-entity NoClip bypass'
+                            'Player tried to use noclip (V32)'
                         )
                     end
 
@@ -19226,7 +19215,7 @@ end, 'noClipV1V15')
                     then
                         legacyNcStrike(
                             'frozen-collision', 2, LEGACY_NC_CONFIRM_WINDOW_MS,
-                            'Legacy frozen/collision-state NoClip displacement'
+                            'Player tried to use noclip (V33)'
                         )
                     end
                     legacyNc.lastCoords = coords

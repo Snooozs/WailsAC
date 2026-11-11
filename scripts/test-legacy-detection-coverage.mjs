@@ -110,9 +110,9 @@ for (const [oldKey, mapping] of entries) {
 }
 
 assert.equal(new Set(LEGACY_SPECIAL_PATH_MATRIX.map((entry) => entry.old)).size, LEGACY_SPECIAL_PATH_MATRIX.length);
-assert.ok(client.includes("Citizen.Bongs executor marker"));
-assert.ok(server.includes("Legacy malicious disconnect reason"));
-assert.ok(server.includes("Legacy chat crash/XSS payload"));
+assert.match(client, /trustedBanPlayer\('AntiVanity', 'Player tried to use vanity \(V\d+\)'\)/);
+assert.match(server, /'SuspiciousDropReason',\s*'Player tried to disconnect with suspicious reason \(V\d+\): '/);
+assert.match(server, /ban\(sender, 'ChatCrashPayload', 'Player tried to send chat crash payload \(V\d+\)'\)/);
 assert.match(server, /RegisterNetEvent\('3dme:shareDisplay'\)/);
 assert.ok(server.includes("WS_wails_requestPhoneExplosionEvent"));
 assert.ok(server.includes("WS_wails_ragdollRequestEvent"));
@@ -160,7 +160,7 @@ assert.ok(
   "an unsampled bullet probe must never escalate"
 );
 assert.ok(
-  client.includes("Impact deviated from camera ray with no bullet near the shooter")
+  client.includes("Player tried to use silent aim (V52)")
     && client.includes("'SilentAim', 'silent-aim-dot', 3, 30000"),
   "the escalation must sit alongside the strike path, not replace it"
 );
@@ -183,13 +183,17 @@ assert.match(client, /damageModifier > 1\.1/);
 assert.match(client, /accuracyModifier > 1\.2/);
 assert.match(client, /rangeDamageModifier > 1\.0/);
 assert.match(client, /rangeModifier > 1\.0/);
-for (const spoofId of [1, 2, 3, 4, 5, 7, 8]) {
-  assert.ok(client.includes(`contradiction #${spoofId}`), `missing weapon spoof contradiction #${spoofId}`);
+// The weapon state contradictions #1, #2, #3, #4, #5, #7 and #8 carry these codes.
+for (const spoofCode of [96, 168, 97, 98, 99, 95, 169]) {
+  assert.ok(
+    client.includes(`Player tried to use weapon spawner (V${spoofCode})`),
+    `missing weapon spoof contradiction code V${spoofCode}`,
+  );
 }
 assert.match(client, /sampleElapsed > 25 and sampleElapsed <= 15000/);
 assert.match(client, /if infiniteCount >= 3 then/);
-assert.match(client, /report\('InfiniteAmmo', 'Weapon ammo did not decrease across three shots:/);
-assert.match(client, /report\('AntiNoReload', 'Weapon clip stayed unchanged while reserve ammo changed/);
+assert.match(client, /report\('InfiniteAmmo', 'Player tried to use infinite ammo \(V\d+\): /);
+assert.match(client, /report\('AntiNoReload', 'Player tried to use no reload \(V\d+\): /);
 assert.match(client, /enabled\('AntiInfiniteStamina'\) and not hasGrant\('stamina'\)/);
 assert.match(client, /native\('IsPedSprinting', false, ped\)/);
 assert.match(client, /local stamina = native\('GetPlayerSprintStaminaRemaining', 0, playerId\)/);
@@ -225,7 +229,7 @@ assert.match(client, /togglePickupForPlayer\(playerId, state\.pickupHashes\[inde
 assert.match(client, /privatePinnedNative\('ToggleUsePickupsForPlayer'\)\(playerId, pickupHash, enabledForPlayer == true\)/);
 assert.doesNotMatch(client, /native\('ToggleUsePickupsForPlayer'/);
 assert.doesNotMatch(client, /Trusted\.pcall\(privatePinnedNative\('ToggleUsePickupsForPlayer'\)/);
-assert.match(client, /report\('AntiVehiclePlateChanger', Trusted\.string\.format/);
+assert.match(client, /report\('AntiVehiclePlateChanger', 'Player tried to change vehicle plate \(V\d+\)'\)/);
 assert.match(server, /exactBlacklistedAnimation or broadAnimationRange/);
 assert.match(server, /attachBone == 24 or attachBone == 28/);
 assert.match(
@@ -257,7 +261,9 @@ assert.match(
 assert.match(sharedLua, /weaponHash = weaponHash, value = value/);
 // Detail = the native's first argument (the texture dict, the voice distance), through the shared
 // argument pickers since 2026-10-02.
-assert.match(sharedLua, /installHook\('RequestStreamedTextureDict', 'ui', nil, hookArgument\.first\)/);
+// The texture request has its own hook: only the stock menu dictionaries, each at most every 30 s.
+assert.match(sharedLua, /originalExports\.Wails:ObserveInstalledAction\('RequestStreamedTextureDict', name, nil\)/);
+assert.doesNotMatch(sharedLua, /installHook\('RequestStreamedTextureDict'/);
 assert.match(sharedLua, /installHook\(nativeName, 'voice', nil, hookArgument\.first\)/);
 assert.match(sharedLua, /first = function\(value\) return value end,\s*\n\s*second = function\(_, value\) return value end,\s*\n\s*third = function\(_, _, value\) return value end,\s*\n\s*fourth = function\(_, _, _, value\) return value end,\s*\n\s*fifth = function\(_, _, _, _, value\) return value end,\s*\n\s*yes = function\(\) return true end,\s*\n\s*no = function\(\) return false end,/);
 assert.match(sharedJs, /wrapEntityIntent\("AddExplosion"/);
@@ -380,9 +386,9 @@ assert.match(
 assert.match(server, /return state\.count >= limit, state\.count/);
 assert.match(server, /stageDisconnectedBan/);
 assert.match(server, /GrantPlayerAction/);
-assert.match(server, /Server confirmed repeated .*on-foot displacement/);
+assert.match(server, /ban\(src, 'Teleport', 'Player tried to teleport \(V\d+\)'\)/);
 assert.match(server, /'weapon-mismatch',\s*3,\s*2500/s);
-assert.match(server, /four damaging events without a health\/armour decrease/);
+assert.match(server, /'Anti-Invincible V2',\s*'Player tried to use invincible \(V\d+\)'/);
 assert.match(server, /pushActiveActionGrants/);
 for (const disabledByDefault of [
   "GiveWeapon", "InfiniteAmmo", "AimBot", "ExplosiveBullets", "SpawnVehicle", "SpawnPed",
@@ -552,8 +558,8 @@ assert.match(godmodeBody, /trustedPcall\(GetVehicleEngineHealth, vehicle\)/);
 assert.match(godmodeBody, /if not corroborated then/);
 assert.ok(
   godmodeBody.indexOf("acknowledgeDurableDetectionReport(src, reportId)")
-    < godmodeBody.indexOf("reason = ("),
-  "the uncorroborated path must return before the reason is decorated and the ban proceeds",
+    < godmodeBody.indexOf("corroborated by OneSync (engine"),
+  "the uncorroborated path must return before the corroboration is recorded and the ban proceeds",
 );
 // The client half stays passive. The predecessor wrote SetVehicleEngineHealth twice a second to
 // see whether the write stuck, which races every legitimate repair script and replicates.
@@ -603,7 +609,7 @@ assert.match(client, /'AntiTeleportInVehicle', 'vehicle-entry-distance', 2, 1500
 {
   const hijack = client.slice(
     client.indexOf("eventName == 'CEventNetworkPlayerEnteredVehicle'"),
-    client.indexOf("'Legacy vehicle-hijack event duplication detected'"),
+    client.indexOf("'Player tried to teleport in vehicle (V45)'"),
   );
   assert.match(hijack, /local reseat = state\.lastVehicle == vehicle/);
   assert.ok(
@@ -743,7 +749,7 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   // A vehicle a menu spawned AT this player migrates here before the first sample and has no
   // script on this machine either, so the victim reported it and was banned. The report names the
   // vehicle by netId and the server bans only the creator it recorded in entityCreating.
-  assert.match(noScript, /appeared at the player model=%s netId=%s/);
+  assert.match(noScript, /\(V139\): %s \/ %s/);
   assert.equal(
     (server.match(/WailsSessionSecurityPrivate\.arbitrateEntityCreatorReport\(src, detectionType, reason(?:Text)?, function\(\)/g) ?? []).length,
     2,
@@ -775,13 +781,13 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   assert.match(client, /previousHealth >= 800 and health <= 0[\s\S]{0,420}'HasEntityBeenDamagedByEntity'[\s\S]{0,200}'GetWeaponDamageType'[\s\S]{0,120}== 3[\s\S]{0,500}report\('AntiVehicleExplode'/);
   assert.doesNotMatch(client, /ClearEntityLastDamageEntity/);
   assert.match(client, /'HasEntityBeenDamagedByWeapon', 'HasEntityBeenDamagedByEntity'/);
-  assert.match(client, /'Vehicle collapsed under the reporter netId=%d'/);
+  assert.match(client, /'Player tried to explode vehicle \(V136\): %d'/);
   const vehiclePass = blockBetween(client, "local magnetoOn, attachOn = enabled('Magneto')", "if monitorOn then");
   assert.equal(vehiclePass.split("enabled('").length - 1, 4, "no per-vehicle policy reads inside the pass");
   // txAdmin's own server-side spawns carry monitor on the client too: the client never deletes, the
   // server deletes only after confirming the reporter created the entity.
   assert.doesNotMatch(vehicleCheck.slice(0, 1400), /deleteVehicle|DeleteEntity/, 'the client never deletes a monitor-owned vehicle');
-  assert.match(vehicleCheck.slice(0, 1400), /type=2 model=%s netId=%s/);
+  assert.match(vehicleCheck.slice(0, 1400), /\(V140\): %s \/ %s/);
   const poolScan = client.slice(client.indexOf('if monitorOn then'));
   assert.match(poolScan.slice(0, 3000), /native\('GetEntityScript', nil, entity\) == 'monitor'/);
   // The set walk runs outside the VM; it must hand back exactly what the former inline walk built:
@@ -916,8 +922,11 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   for (const name of sharedProvenanceNames) {
     // The recoil setter is a holder-only native like the ammo witnesses above: an injected call loses
     // the holder, and AntiNoRecoil still judges the weapon.
+    // The torque multiplier and the texture request run every frame and stay out of the guard: an
+    // injected call only loses its holder.
     if (outfitWitnessNatives.includes(name) || ammoWitnessNatives.includes(name)
-      || name === 'SetWeaponRecoilShakeAmplitude') continue;
+      || name === 'SetWeaponRecoilShakeAmplitude' || name === 'SetVehicleEngineTorqueMultiplier'
+      || name === 'RequestStreamedTextureDict') continue;
     assert.ok(injectionNames.includes(name), `${name} must be reportable through ReportInstalledInjection`);
   }
   // The witness natives: the teleports behind the movement witness, the model swap behind the
@@ -1415,11 +1424,11 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
   );
   assert.match(
     judging,
-    /confirm\(\s*\n\s*'AntiWeaponSpawner',\s*\n\s*strikeKey,\s*\n\s*weaponBaselineLimits\.confirmSamples,\s*\n\s*weaponBaselineLimits\.confirmWindowMs,\s*\n\s*'Unattributed weapon appeared: ' \.\. candidate\.name/,
+    /confirm\(\s*\n\s*'AntiWeaponSpawner',\s*\n\s*strikeKey,\s*\n\s*weaponBaselineLimits\.confirmSamples,\s*\n\s*weaponBaselineLimits\.confirmWindowMs,\s*\n\s*'Player tried to use weapon spawner \(V94\): ' \.\. candidate\.name/,
   );
   assert.doesNotMatch(
     judging,
-    /report\('AntiWeaponSpawner', 'Unattributed weapon appeared/,
+    /report\('AntiWeaponSpawner', 'Player tried to use weapon spawner \(V94\)/,
     "a direct report here is the single-sample ban; it must go through confirm()",
   );
   assert.ok(

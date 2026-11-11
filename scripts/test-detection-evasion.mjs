@@ -380,7 +380,7 @@ for (const [signature, guard] of [
   ["ban(sender, 'ExplosionBlacklist'", "aggregateRateExceeded(sender, 'explosion', 60)"],
   ["ban(sender, 'AntiKill'", "aggregateRateExceeded(sender, 'damage', 300)"],
   [
-    "ban(sender, 'AntiRequestControl', ('Blacklisted synced scene",
+    "ban(sender, 'AntiRequestControl', ('Player tried to request control (V273)",
     "aggregateRateExceeded(sender, 'control-request', 60)",
   ],
 ]) {
@@ -425,7 +425,7 @@ function blockBetween(source, start, end) {
   // banStrikes gate, which the limits check below keeps above cancelStrikes.
   assert.match(
     lane,
-    /if evidence >= projectileOwnerLimits\.banStrikes then\s*return ban\(sender, 'AntiSpoofedBullets', \('Projectile carrier/,
+    /if evidence >= projectileOwnerLimits\.banStrikes then\s*return ban\(sender, 'AntiSpoofedBullets', 'Player tried to use spoofed bullets \(V\d+\)'\)/,
   );
   // Throwables switch the ped back to the previous weapon immediately after the throw, so the
   // replicated weapon at judgment time is routinely the next one rather than the thrower.

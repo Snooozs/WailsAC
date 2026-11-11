@@ -72,7 +72,7 @@ const laneVector = (laneSource) => `
     if name == 'NetworkIsInTutorialSession' then return inSession end
   end
   local function report(kind, reason)
-    assert(kind == 'AntiSoloSession' and reason == 'Tutorial session detected')
+    assert(kind == 'AntiSoloSession' and reason == 'Player tried to use solo session (V118)')
     reports = reports + 1
     return true
   end

@@ -70,8 +70,8 @@ assert.match(headingFn, /PN\.IsPedSwimming\(ped\) and PN\.IsEntityInWater\(ped\)
 const extras = extract(worker, "    local HEADING = {", "    while true do", "extras");
 // Owner decision (2026-10-07): part of NoClip, so they report as NoClip and never under a type or
 // switch of their own; they bring no transport of their own either.
-assert.match(extras, /trustedBanPlayer\('NoClip', Trusted\.string\.format\(\s*'Player tried to use noclip \(heading follows the camera/);
-assert.match(extras, /trustedBanPlayer\('NoClip', Trusted\.string\.format\(\s*'Player tried to use noclip \(no ground within/);
+assert.match(extras, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V17\)'\)/);
+assert.match(extras, /trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V18\)'\)/);
 assert.doesNotMatch(extras, /reportTamper|secureSend|confirm\(|isDetectionEnabled/, "no transport and no switch of their own");
 assert.doesNotMatch(client, /AntiHeadingNoClip|AntiNoGround'|'AntiNoGround/, "no switch or report type of their own");
 // They run inside the NoClip branch, in their own pcall: a failing native in a check that has never
@@ -217,7 +217,7 @@ local function turn(delta, gap)
 end
 -- Only the two new checks are counted: the V1-V15 body of the same worker may ban for its own reasons.
 local function count(kind)
-    local needle = kind == 'heading' and 'heading follows the camera' or 'no ground within'
+    local needle = kind == 'heading' and '(V17)' or '(V18)'
     local n = 0
     for _, ban in ipairs(bans) do
         if ban.reason:find(needle, 1, true) then
@@ -239,7 +239,7 @@ turn(5.0) sample(1) turn(5.0) sample(1)
 check('two samples are not a confirmation', mine(), 0)
 turn(5.0) sample(1)
 check('three samples ban', count(H), 1)
-check('the reason names the gap', bans[1].reason:find('gap', 1, true) ~= nil, true)
+check('the reason carries its code', bans[1].reason:find('(V17)', 1, true) ~= nil, true)
 turn(5.0) sample(1)
 check('the series restarts after a ban', count(H), 1)
 
@@ -480,7 +480,7 @@ check('the ped itself is ignored', rays[1].ignore, 1)
 check('rays span 5m above to 20m below', rays[1].z1 - rays[1].z2, 25.0)
 sample(1)
 check('two samples ban', count(G), 1)
-check('the reason names the distance', bans[#bans].reason:find('20m', 1, true) ~= nil, true)
+check('the reason carries its code', bans[#bans].reason:find('(V18)', 1, true) ~= nil, true)
 
 reset()
 sample = install()

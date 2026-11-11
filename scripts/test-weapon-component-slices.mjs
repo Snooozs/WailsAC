@@ -80,22 +80,12 @@ const referenceSweep = `
                     )
                     local rangeModifier = native('GetWeaponComponentRangeModifier', 1.0, componentHash)
                     if componentDamageEnabled and damageModifier > 1.1 then
-                        report('AntiWeaponDamagesModifier', Trusted.string.format(
-                            'Weapon component %s damage modifier %.2f exceeded 1.10',
-                            componentName,
-                            damageModifier
-                        ))
+                        report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V103)')
                         break
                     elseif accuracyModifier > 1.2 or rangeDamageModifier > 1.0
                         or rangeModifier > 1.0
                     then
-                        report('AntiWeaponComponentModifier', Trusted.string.format(
-                            'Weapon component %s modifiers accuracy=%.2f rangeDamage=%.2f range=%.2f',
-                            componentName,
-                            accuracyModifier,
-                            rangeDamageModifier,
-                            rangeModifier
-                        ))
+                        report('AntiWeaponComponentModifier', 'Player tried to use weapon component modifier (V104)')
                         break
                     end
                 end

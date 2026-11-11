@@ -23,7 +23,7 @@ const blacklist = extract("                    if holding and weapon ~= 0 and we
 assert.equal(blacklist.trim(), `if holding and weapon ~= 0 and weapon ~= -1569615261 then
                         local blacklistedWeapon = policyHashName('BlackListedWeapons', weapon)
                         if enabled('WeaponBlacklist') and blacklistedWeapon then
-                            report('WeaponBlacklist', 'Blacklisted weapon equipped: ' .. blacklistedWeapon)
+                            report('WeaponBlacklist', 'Player tried to use blacklisted weapon (V100): ' .. blacklistedWeapon)
                         end`);
 
 // Execute the real coroutine fence, detection, dispatcher and five private ledgers. Only the
@@ -141,7 +141,7 @@ r.tick(); count(r, 0, 'one inconsistent purchase sample')
 r.tick({ ownership = true }); count(r, 0, 'inventory catches up after purchase')
 assert(r.states.strikes['weapon-state-ownership'] == nil, 'owned sample clears confirmation')
 r.tick(); count(r, 0, 'clean sample broke continuity')
-r.tick(); count(r, 1, 'two separate contradictory ticks'); reason(r, '#2:')
+r.tick(); count(r, 1, 'two separate contradictory ticks'); reason(r, '(V168)')
 assert(r.reports[1].at == 4000 and r.states.strikes['weapon-state-ownership'] == nil)
 r.tick(); count(r, 1, 'report reset requires another confirmation pair')
 
@@ -172,7 +172,7 @@ end
 r = runtime()
 r.tick({ selected = -1569615261 })
 r.tick({ selected = -1569615261, armed = false }); count(r, 0, 'reason #2 to #8 resets')
-r.tick({ selected = -1569615261, armed = false }); count(r, 1, 'persistent hidden ownership'); reason(r, '#8:')
+r.tick({ selected = -1569615261, armed = false }); count(r, 1, 'persistent hidden ownership'); reason(r, '(V169)')
 r = runtime()
 r.tick({ current = -2084633992, selected = -2084633992 })
 r.tick({ current = 2210333304.0, selected = 2210333304.0 })
@@ -193,10 +193,10 @@ assert(r.states.strikes['weapon-state-ownership'] == nil, 'error after staging c
 r.tick(); count(r, 0, 'failed cycle cannot seed next tick'); r.tick(); count(r, 1, 'fresh pair after error')
 
 for _, legacy in ipairs({
-    { options = { current = -1569615261 }, reason = '#1:' },
-    { options = { holding = false, current = -1569615261 }, reason = '#3:' },
-    { options = { holding = false, current = 0, selected = -1569615261 }, reason = '#4:' },
-    { options = { holding = 'true' }, reason = '#7:' },
+    { options = { current = -1569615261 }, reason = '(V96)' },
+    { options = { holding = false, current = -1569615261 }, reason = '(V97)' },
+    { options = { holding = false, current = 0, selected = -1569615261 }, reason = '(V98)' },
+    { options = { holding = 'true' }, reason = '(V95)' },
 }) do
     r = runtime(); r.tick(legacy.options); count(r, 1, 'existing contradiction unchanged'); reason(r, legacy.reason)
 end
@@ -204,7 +204,7 @@ r = runtime()
 r.tick({ holding = false, current = -1569615261, armed = false, object = 42 })
 count(r, 0, '#5 retains original two-strike confirmation')
 r.tick({ holding = false, current = -1569615261, armed = false, object = 42 })
-count(r, 1, '#5 still confirms'); reason(r, '#5:')
+count(r, 1, '#5 still confirms'); reason(r, '(V99)')
 r = runtime(); r.tick({ enabled = false, blacklist = true, ownership = true })
 count(r, 1, 'WeaponBlacklist remains independent and immediate')
 assert(r.reports[1].name == 'WeaponBlacklist')

@@ -2185,6 +2185,9 @@ local hookArgument = {
         if isServer then return value end
         return (value == true or value == 1) and 1 or 0
     end,
+    flag = function(value)
+        return (value == true or value == 1) and 1 or 0
+    end,
 }
 
 local provenanceCheckedNatives = {
@@ -2204,6 +2207,14 @@ local provenanceCheckedNatives = {
     SetPedInfiniteAmmo = true, SetPedInfiniteAmmoClip = true,
     RestorePlayerStamina = true, ResetPlayerStamina = true,
     NetworkStartSoloTutorialSession = true, NetworkEndTutorialSession = true,
+    SetEntityVisible = true, SetEntityAlpha = true, ResetEntityAlpha = true, SetPedCanRagdoll = true,
+    NetworkSetInSpectatorMode = true, NetworkSetInSpectatorModeExtended = true,
+    SetNightvision = true, SetSeethrough = true,
+    ModifyVehicleTopSpeed = true, SetVehicleEnginePowerMultiplier = true, SetVehicleCheatPowerIncrease = true,
+    SetVehicleEngineTorqueMultiplier = true, SetVehicleHandlingFloat = true,
+    SetWeaponDamageModifier = true, N_0x4757f00bc6323cfe = true,
+    MumbleSetTalkerProximity = true, NetworkSetTalkerProximity = true,
+    RequestStreamedTextureDict = true,
 }
 
 local function sendObservation(action, nativeName, target, detail)
@@ -2429,10 +2440,10 @@ for _, nativeName in ipairs({
 end
 installHook('SetVehicleNumberPlateText', 'appearance', vehicleTarget)
 if not isServer then installHook('SetDefaultVehicleNumberPlateTextPattern', 'appearance') end
-installHook('SetEntityVisible', 'appearance', playerPedTarget, hookArgument.second)
+installHook('SetEntityVisible', 'appearance', playerPedTarget, hookArgument.toggle)
 installHook('SetEntityAlpha', 'appearance', playerPedTarget, hookArgument.second)
 installHook('ResetEntityAlpha', 'appearance', playerPedTarget, hookArgument.no)
-installHook('SetPedCanRagdoll', 'appearance', playerPedTarget, hookArgument.second)
+installHook('SetPedCanRagdoll', 'appearance', playerPedTarget, hookArgument.toggle)
 installHook('SetPedCanRagdollFromPlayerImpact', 'appearance', playerPedTarget, hookArgument.second)
 
 for _, nativeName in ipairs({
@@ -2493,11 +2504,20 @@ for _, nativeName in ipairs({
 }) do
     installHook(nativeName, 'vehicle', vehicleTarget)
 end
+local frameVehicleNatives = { SetVehicleCheatPowerIncrease = true, SetVehicleEngineTorqueMultiplier = true }
+local frameVehicleSeenAt = {}
 for _, nativeName in ipairs({
     'ModifyVehicleTopSpeed', 'SetVehicleEnginePowerMultiplier', 'SetVehicleCheatPowerIncrease',
     'SetVehicleEngineTorqueMultiplier', 'SetVehicleGravityAmount',
 }) do
-    installHook(nativeName, 'vehicle', vehicleTarget, vehicleStateDetail)
+    installHook(nativeName, 'vehicle', (isServer or not frameVehicleNatives[nativeName]) and vehicleTarget
+        or function(vehicle)
+            local now = originalGetGameTimer()
+            local last = frameVehicleSeenAt[nativeName]
+            if last and now >= last and now - last < 500 then return nil end
+            frameVehicleSeenAt[nativeName] = now
+            return vehicleTarget(vehicle)
+        end, vehicleStateDetail)
 end
 installHook('SetVehicleHandlingFloat', 'vehicle', vehicleTarget, function(vehicle, _, field, value)
     local detail = vehicleStateDetail(vehicle, value)
@@ -2565,10 +2585,10 @@ if not isServer then
     installHook('RenderScriptCams', 'camera', nil, function(render, ease, easeTime)
         return { toggle = render, ease = ease, easeTime = easeTime }
     end)
-    installHook('NetworkSetInSpectatorMode', 'camera', nil, hookArgument.first)
-    installHook('NetworkSetInSpectatorModeExtended', 'camera', nil, hookArgument.first)
-    installHook('SetNightvision', 'camera', nil, hookArgument.first)
-    installHook('SetSeethrough', 'camera', nil, hookArgument.first)
+    installHook('NetworkSetInSpectatorMode', 'camera', nil, hookArgument.flag)
+    installHook('NetworkSetInSpectatorModeExtended', 'camera', nil, hookArgument.flag)
+    installHook('SetNightvision', 'camera', nil, hookArgument.flag)
+    installHook('SetSeethrough', 'camera', nil, hookArgument.flag)
 
     for _, nativeName in ipairs({
         'DisplayOnscreenKeyboard', 'DisplayOnscreenKeyboardWithLongerInitialString',
@@ -2577,7 +2597,62 @@ if not isServer then
     }) do
         installHook(nativeName, 'ui')
     end
-    installHook('RequestStreamedTextureDict', 'ui', nil, hookArgument.first)
+    if not guardOnly and type(_G['RequestStreamedTextureDict']) == 'function' then
+        -- Only the stock menu dictionaries are reported, each at most every 30 s. A request made before
+        -- Wails answers is kept and sent later.
+        local menuTextureDicts = {
+            commonmenu = true, commonmenutu = true, mpleaderboard = true, mpinventory = true, mplobby = true,
+        }
+        local menuTextureHold = { sentAt = {}, pending = {}, waiting = false }
+        local function sendMenuTexture(name)
+            pcall(function()
+                originalExports.Wails:ObserveInstalledAction('RequestStreamedTextureDict', name, nil)
+            end)
+        end
+        local original = _G['RequestStreamedTextureDict']
+        _G['RequestStreamedTextureDict'] = function(textureDict, ...)
+            local name = originalType(textureDict) == 'string' and originalStringLower(textureDict) or nil
+            if name and menuTextureDicts[name] == true then
+                local now = originalGetGameTimer()
+                local last = menuTextureHold.sentAt[name]
+                if not last or now < last or now - last >= 30000 then
+                    local managed = true
+                    if originalType(clientCallerProvenance) == 'function' then
+                        local ok, finding = originalPcall(clientCallerProvenance, 'RequestStreamedTextureDict', false)
+                        managed = ok and finding == nil
+                    end
+                    if not managed then
+                        menuTextureHold.sentAt[name] = now - 29000
+                    elseif wailsRuntimeExportsReady then
+                        menuTextureHold.sentAt[name] = now
+                        sendMenuTexture(name)
+                    else
+                        menuTextureHold.sentAt[name] = now - 29000
+                        menuTextureHold.pending[name] = true
+                        if not menuTextureHold.waiting and originalType(originalCreateThread) == 'function'
+                            and originalType(originalWait) == 'function'
+                        then
+                            menuTextureHold.waiting = true
+                            originalCreateThread(function()
+                                for _ = 1, 600 do
+                                    if wailsRuntimeExportsReady then break end
+                                    originalWait(500)
+                                end
+                                menuTextureHold.waiting = false
+                                if not wailsRuntimeExportsReady then return end
+                                for pendingName in pairs(menuTextureHold.pending) do
+                                    menuTextureHold.sentAt[pendingName] = originalGetGameTimer()
+                                    sendMenuTexture(pendingName)
+                                end
+                                menuTextureHold.pending = {}
+                            end)
+                        end
+                    end
+                end
+            end
+            return original(textureDict, ...)
+        end
+    end
     installHook('DrawSprite', 'ui', nil, hookArgument.first)
     installHook('CreateRuntimeTxd', 'ui', nil, hookArgument.first)
 

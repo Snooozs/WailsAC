@@ -57,7 +57,7 @@ assert.match(
 // Removed 2026-09-22: never verified against real GTA geometry and pulled before any customer
 // exposure. StartShapeTestCapsule, wallProbeRun and the V16 block no longer exist in client.lua
 // (GetShapeTestResult is back, but only for the AntiWallHits line-of-sight probe on a hit).
-assert.doesNotMatch(client, /StartShapeTestCapsule|wallProbeRun|V16/,
+assert.doesNotMatch(client, /StartShapeTestCapsule|wallProbeRun|\bV16\b/,
   "the geometry-aware wall-probe (V16) was removed and must not come back");
 
 // ---- Idea 3: vehicle NoClip ----------------------------------------------------------------------
@@ -175,13 +175,13 @@ assert.match(
 
 assert.match(
   server,
-  /if detectionType == 'NoClip' and type\(reason\) == 'string'\s*and reason:find\('Legacy NoClip frozen height-above-ground', 1, true\)\s*then/,
-  "the server must single out the ped frozen-height reason specifically (by its exact 'Legacy NoClip' prefix), not corroborate every 'NoClip' report or the vehicle sibling below - the other legacy NoClip signatures are unaffected by this gate",
+  /if detectionType == 'NoClip' and type\(reason\) == 'string'\s*and reason:find\('\(V22\)', 1, true\)\s*then/,
+  "the server must single out the ped frozen-height reason specifically (by its reason code V22), not corroborate every 'NoClip' report or the vehicle sibling below - the other legacy NoClip signatures are unaffected by this gate",
 );
 const heightFreezeCorroboration = extract(
   server,
   "if detectionType == 'NoClip' and type(reason) == 'string'",
-  "\n    end\n\n    if detectionType == 'NoClip' and type(reason) == 'string'\n        and reason:find('Occupied vehicle frozen height-above-ground', 1, true)",
+  "\n    end\n\n    if detectionType == 'NoClip' and type(reason) == 'string'\n        and reason:find('(V129)', 1, true)",
   "frozen-height corroboration branch",
 );
 assert.match(
@@ -273,12 +273,12 @@ assert.match(
 
 assert.match(
   server,
-  /if detectionType == 'NoClip' and type\(reason\) == 'string'\s*and reason:find\('Occupied vehicle frozen height-above-ground', 1, true\)\s*then/,
-  "the server must single out the vehicle frozen-height reason specifically, by its exact 'Occupied vehicle' prefix",
+  /if detectionType == 'NoClip' and type\(reason\) == 'string'\s*and reason:find\('\(V129\)', 1, true\)\s*then/,
+  "the server must single out the vehicle frozen-height reason specifically, by its reason code V129",
 );
 const vehicleHeightFreezeCorroboration = extract(
   server,
-  "if detectionType == 'NoClip' and type(reason) == 'string'\n        and reason:find('Occupied vehicle frozen height-above-ground', 1, true)",
+  "if detectionType == 'NoClip' and type(reason) == 'string'\n        and reason:find('(V129)', 1, true)",
   "\n    end\n\n    reportAndBanPlayer(\n        src,\n        detectionType,\n        reason,",
   "vehicle frozen-height corroboration branch",
 );

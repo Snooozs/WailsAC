@@ -1,0 +1,143 @@
+<!DOCTYPE html><html lang="de"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Pentest Report — wailsac.eu</title>
+<style>
+:root{--bg:#f4f6f9;--card:#fff;--ink:#1b2430;--muted:#5b6b7c;--line:#e2e8f0;--navy:#0f2540;--navy2:#16324f;--crit:#b3002d;--high:#e8590c;--med:#e0a800;--low:#2f7bd6;--info:#6c757d}*{box-sizing:border-box}html,body{margin:0;padding:0}body{background:var(--bg);color:var(--ink);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,Helvetica,Arial,sans-serif;line-height:1.55}.wrap{max-width:960px;margin:0 auto;padding:32px 24px 64px}code,pre{font-family:"SFMono-Regular",Consolas,Menlo,monospace;font-size:.86em}code{background:#eef1f4;padding:.1em .4em;border-radius:4px}.head{background:linear-gradient(135deg,var(--navy),var(--navy2));color:#fff;border-radius:14px;padding:28px 30px;box-shadow:0 8px 24px rgba(15,37,64,.18)}.head .kicker{letter-spacing:.14em;text-transform:uppercase;font-size:12px;opacity:.7;margin:0}.head h1{margin:6px 0 2px;font-size:26px}.head .target{font-size:16px;color:#9fd0ff;font-weight:600}.head .meta{margin-top:16px;display:flex;flex-wrap:wrap;gap:8px 22px;font-size:13px;opacity:.9}.head .meta b{color:#fff}.scope{margin:16px 0 26px;background:#eef7ee;border:1px solid #cfe8cf;color:#245b2b;border-radius:10px;padding:12px 16px;font-size:13px}h2{font-size:18px;margin:34px 0 12px;padding-bottom:8px;border-bottom:2px solid var(--line)}.stats{display:grid;grid-template-columns:repeat(6,1fr);gap:10px}.tile{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 10px;text-align:center}.tile .n{font-size:26px;font-weight:700;line-height:1}.tile .l{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-top:6px}.tile.total{background:var(--navy);color:#fff;border-color:var(--navy)}.tile.total .l{color:#c7d6e8}.tile.t-crit .n{color:var(--crit)}.tile.t-high .n{color:var(--high)}.tile.t-med .n{color:var(--med)}.tile.t-low .n{color:var(--low)}.tile.t-info .n{color:var(--info)}table{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:10px;overflow:hidden;font-size:14px}th,td{text-align:left;padding:10px 12px;border-bottom:1px solid var(--line);vertical-align:top}th{background:#f7f9fc;font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted)}tr:last-child td{border-bottom:none}.pill{display:inline-block;font-size:11px;font-weight:700;padding:2px 9px;border-radius:20px;color:#fff}.pill.sev-critical{background:var(--crit)}.pill.sev-high{background:var(--high)}.pill.sev-medium{background:var(--med);color:#3a2f00}.pill.sev-low{background:var(--low)}.pill.sev-info{background:var(--info)}.finding{background:var(--card);border:1px solid var(--line);border-left-width:6px;border-radius:10px;margin:14px 0;overflow:hidden}.finding.sev-critical{border-left-color:var(--crit)}.finding.sev-high{border-left-color:var(--high)}.finding.sev-medium{border-left-color:var(--med)}.finding.sev-low{border-left-color:var(--low)}.finding.sev-info{border-left-color:var(--info)}.finding-head{display:flex;align-items:center;gap:12px;padding:14px 18px;background:#fbfcfe;border-bottom:1px solid var(--line)}.finding-head h3{margin:0;font-size:16px;flex:1}.finding-head .fid{color:var(--muted);font-size:13px;font-weight:600}.badge{font-size:11px;font-weight:700;padding:3px 10px;border-radius:6px;color:#fff}.sev-critical .badge{background:var(--crit)}.sev-high .badge{background:var(--high)}.sev-medium .badge{background:var(--med);color:#3a2f00}.sev-low .badge{background:var(--low)}.sev-info .badge{background:var(--info)}.finding-body{margin:0;padding:6px 18px 16px;display:grid;grid-template-columns:130px 1fr;gap:2px 16px}.finding-body dt{font-weight:600;color:var(--muted);font-size:13px;padding-top:9px}.finding-body dd{margin:0;padding-top:9px}.finding-body pre{background:#0f2540;color:#e6edf5;padding:10px 12px;border-radius:8px;overflow-x:auto;margin:2px 0}footer{margin-top:40px;padding-top:18px;border-top:1px solid var(--line);color:var(--muted);font-size:12px}@media (max-width:640px){.stats{grid-template-columns:repeat(3,1fr)}.finding-body{grid-template-columns:1fr}}@media print{body{background:#fff}.head{box-shadow:none}}
+</style></head><body><div class="wrap">
+<header class="head"><p class="kicker">Penetration Test Report</p><h1>Sicherheitsanalyse</h1><div class="target">wailsac.eu</div>
+<div class="meta"><span><b>Datum:</b> 2026-11-07 14:54 UTC</span><span><b>Scope:</b> autorisierte, eigene Domain</span><span><b>Methode:</b> passiv / nicht-destruktiv</span><span><b>Findings:</b> 4</span></div></header>
+<div class="scope"><b>Autorisierung:</b> Test ausschließlich auf einer dem Auftraggeber gehörenden Domain (wailsac.eu, zugehörige Subdomains und der per MX verknüpfte Mailserver). Keine Exploits ausgeführt, keine Daten verändert, keine gefundenen Zugangsdaten verwendet.</div>
+
+<h2>Ziel &amp; Inhaberschaft</h2>
+<table><thead><tr><th>Attribut</th><th>Wert</th></tr></thead><tbody>
+<tr><td>Domain</td><td><code>wailsac.eu</code></td></tr>
+<tr><td>WHOIS / Registrar</td><td>.eu-TLD — Registrant-Daten laut EURid-Datenschutzrichtlinie nicht öffentlich einsehbar (keine Org/Registrar-Angabe über verfügbare WHOIS/RDAP-Tools erhältlich)</td></tr>
+<tr><td>Nameserver</td><td><code>kirk.ns.cloudflare.com</code>, <code>jewel.ns.cloudflare.com</code></td></tr>
+<tr><td>A / AAAA</td><td>188.114.96.3, 188.114.97.3 / 2a06:98c1:3120::3, 2a06:98c1:3121::3 (Cloudflare-Anycast — echte Origin-IP der Web-App verborgen)</td></tr>
+<tr><td>Hosting / ASN (Edge)</td><td>AS13335 Cloudflare, Inc. (USA) — Reverse-Proxy/WAF/DNS</td></tr>
+<tr><td>MX</td><td><code>mail.wailsac.eu</code> (Prio 10) → <code>5.175.192.21</code> (nicht Cloudflare-proxied — reale Origin-IP)</td></tr>
+<tr><td>Hosting / ASN (Mailserver)</td><td>AS211066 MagicHosting / Simon Mariacher, Kerkrade (NL)</td></tr>
+<tr><td>TLS-Zertifikat</td><td>CN=wailsac.eu, SAN=*.wailsac.eu, Aussteller Google Trust Services (WE1), gültig 2026-10-11 bis 2027-01-10; im CT-Log zusätzlich ein Let's-Encrypt-Zertifikat (YE2) parallel aktiv — normale Cloudflare-Universal-SSL-Rotation</td></tr>
+<tr><td>SPF</td><td><code>v=spf1 mx -all</code> (korrekt, restriktiv)</td></tr>
+<tr><td>DMARC</td><td><code>v=DMARC1; p=quarantine; sp=reject; adkim=s; aspf=s; rua=mailto:dmarc@wailsac.eu</code> (strikte Policy)</td></tr>
+<tr><td>CAA-Record</td><td>nicht vorhanden (siehe F-01)</td></tr>
+<tr><td>Weitere Hosts (crt.sh / DNS)</td><td><code>wailsac.eu</code>, <code>*.wailsac.eu</code>, <code>api.wailsac.eu</code>, <code>ingress.wailsac.eu</code>, <code>www.wailsac.eu</code>, <code>mail.wailsac.eu</code>, <code>obf.wailsac.eu</code> (alle außer dem Mailserver hinter Cloudflare)</td></tr>
+<tr><td>Öffentliche Profile (Seiten-Metadaten)</td><td>Discord <code>discord.gg/wails</code>, TikTok <code>@wailsac.eu</code></td></tr>
+</tbody></table>
+
+<h2>Zusammenfassung</h2><div class="stats">
+<div class="tile total"><div class="n">4</div><div class="l">Gesamt</div></div>
+<div class="tile t-crit"><div class="n">0</div><div class="l">Critical</div></div>
+<div class="tile t-high"><div class="n">0</div><div class="l">High</div></div>
+<div class="tile t-med"><div class="n">0</div><div class="l">Medium</div></div>
+<div class="tile t-low"><div class="n">2</div><div class="l">Low</div></div>
+<div class="tile t-info"><div class="n">2</div><div class="l">Info</div></div></div>
+
+<h2>Übersicht der Findings</h2>
+<table><thead><tr><th>ID</th><th>Schweregrad</th><th>Finding</th><th>Betroffen</th></tr></thead><tbody>
+<tr><td>F-01</td><td><span class="pill sev-low">LOW</span></td><td>Fehlender CAA-DNS-Record</td><td><code>wailsac.eu</code> (DNS-Zone)</td></tr>
+<tr><td>F-02</td><td><span class="pill sev-low">LOW</span></td><td>Geschützte Panel-Routen antworten unauthentifiziert mit HTTP 200 statt 401/Redirect</td><td><code>/dashboard/*</code></td></tr>
+<tr><td>F-03</td><td><span class="pill sev-info">INFO</span></td><td>Nicht-GET-Methoden (PUT) auf Seiten-Route ohne Einschränkung angenommen</td><td><code>/</code> (PUT)</td></tr>
+<tr><td>F-04</td><td><span class="pill sev-info">INFO</span></td><td>Reale Origin-IP des Mailservers per DNS offen, Dienste jedoch aktuell und gehärtet</td><td><code>mail.wailsac.eu</code> / 5.175.192.21</td></tr>
+</tbody></table>
+
+<h2>Detaillierte Findings</h2>
+
+<section class="finding sev-low" id="F-01">
+  <div class="finding-head"><span class="badge">LOW</span><h3>Fehlender CAA-DNS-Record</h3><span class="fid">F-01</span></div>
+  <dl class="finding-body">
+    <dt>Beschreibung</dt><dd>Für <code>wailsac.eu</code> existiert kein CAA-Resource-Record. Ohne CAA darf grundsätzlich jede öffentlich vertrauenswürdige Zertifizierungsstelle ein Zertifikat für die Domain ausstellen, ohne dass DNS dies einschränkt.</dd>
+    <dt>Betroffen</dt><dd>DNS-Zone <code>wailsac.eu</code></dd>
+    <dt>Nachweis</dt><dd><pre>DoH-Abfrage type=CAA liefert keinen Answer-Abschnitt,
+nur die SOA-Authority-Antwort von jewel.ns.cloudflare.com
+(curl -H "accept: application/dns-json"
+ "https://cloudflare-dns.com/dns-query?name=wailsac.eu&amp;type=CAA")</pre></dd>
+    <dt>Auswirkung</dt><dd>Geringes, theoretisches Risiko einer fehlgeleiteten Zertifikatsausstellung durch eine kompromittierte oder fehlerhaft arbeitende CA. Kein unmittelbares Risiko, da HTTPS bereits aktiv ist und über Cloudflares Universal-SSL verwaltet wird.</dd>
+    <dt>Empfehlung</dt><dd>CAA-Record setzen, beschränkt auf die tatsächlich genutzten CAs (<code>letsencrypt.org</code>, <code>pki.goog</code>), optional mit <code>iodef</code>-Tag für Fehlmeldungen.</dd>
+    <dt>Referenzen</dt><dd>RFC 8659, OWASP A05:2021 (Security Misconfiguration)</dd>
+  </dl>
+</section>
+
+<section class="finding sev-low" id="F-02">
+  <div class="finding-head"><span class="badge">LOW</span><h3>Geschützte Panel-Routen antworten unauthentifiziert mit HTTP 200</h3><span class="fid">F-02</span></div>
+  <dl class="finding-body">
+    <dt>Beschreibung</dt><dd>Mehrere geschützte Panel-Routen liefern ohne Session-Cookie HTTP 200 statt 401 oder einem Server-seitigen Redirect. Die React-Server-Component erkennt die fehlende Authentifizierung korrekt — der eingebettete RSC-Payload enthält den String <code>unauthorized</code> mehrfach, es werden keine echten Nutzdaten ausgeliefert — aber der HTTP-Status selbst bleibt 200 und die eigentliche Durchsetzung (Redirect auf <code>/login</code>) passiert erst clientseitig nach der Hydration.</dd>
+    <dt>Betroffen</dt><dd><code>https://wailsac.eu/dashboard</code>, <code>/dashboard/admin</code>, <code>/dashboard/admin/mail</code>, <code>/dashboard/admin/find-customer</code>, <code>/dashboard/admin/redemption-keys</code>, <code>/dashboard/shop</code></dd>
+    <dt>PoC / Nachweis</dt><dd><pre>curl -sS -D - -o dash.html https://wailsac.eu/dashboard/admin/mail
+→ HTTP/1.1 200 OK, Content-Length ~21 KB
+grep -c unauthorized dash.html → 4 Treffer im RSC-Stream
+grep -E "email|password|@gmail|mail_messages" dash.html → keine Treffer
+(kein Login/Brute-Force versucht, nur anonymer GET ohne Cookies)</pre></dd>
+    <dt>Repro (selbst prüfbar)</dt><dd>In einem Inkognito-Fenster ohne Login <code>https://wailsac.eu/dashboard/admin/mail</code> öffnen oder <code>curl -i https://wailsac.eu/dashboard/admin/mail</code> ausführen und den Statuscode prüfen — er sollte nach einer Härtung 401/302 statt 200 sein.</dd>
+    <dt>Auswirkung</dt><dd>Aktuell kein Datenleck nachweisbar — die eigentliche Autorisierungsprüfung im Server-Component-Fetch verweigert die Daten korrekt. Das Risiko ist struktureller Natur: Fällt die clientseitige Weiterleitung aus (JS-Fehler, deaktiviertes JavaScript, zukünftige Code-Änderung) fehlt ein HTTP-seitiges Sicherheitsnetz, das einen solchen Fehler auffangen würde.</dd>
+    <dt>Angriffskette / Chain</dt><dd>Keine verkettbare Ausnutzung gefunden. Die einzige weitere Infrastruktur-Beobachtung dieses Scans (F-04, offene Mailserver-Ports) ist vollständig gehärtet und liefert keine Zugangsdaten oder Schwachstelle, die sich mit diesem Finding kombinieren ließe. Kein selbst-auslösender Pfad zu einem echten Datenabfluss identifiziert; bestätigt: rein hypothetisches Restrisiko ohne aktuell beobachtete Vorbedingung.</dd>
+    <dt>Empfehlung</dt><dd>Zusätzliche serverseitige Durchsetzung (Next.js Middleware oder Route Handler), die bei fehlender/ungültiger Session konsequent mit 401 bzw. 307-Redirect auf <code>/login</code> antwortet, bevor die Seite überhaupt gerendert wird — als Defense-in-Depth-Schicht neben der bereits vorhandenen Server-Component-Prüfung.</dd>
+    <dt>Referenzen</dt><dd>OWASP A01:2021 (Broken Access Control)</dd>
+  </dl>
+</section>
+
+<section class="finding sev-info" id="F-03">
+  <div class="finding-head"><span class="badge">INFO</span><h3>Nicht-GET-Methode (PUT) auf Seiten-Route ohne Einschränkung angenommen</h3><span class="fid">F-03</span></div>
+  <dl class="finding-body">
+    <dt>Beschreibung</dt><dd><code>OPTIONS</code> liefert korrekt 400, <code>TRACE</code> wird korrekt mit 405 abgelehnt — <code>PUT</code> auf die Startseite liefert jedoch denselben 200-Inhalt wie ein normaler <code>GET</code>, da Next.js für reine Seiten-Routen standardmäßig keine Methodenprüfung vornimmt.</dd>
+    <dt>Betroffen</dt><dd><code>https://wailsac.eu/</code> (PUT)</dd>
+    <dt>Nachweis</dt><dd><pre>curl -X PUT -i https://wailsac.eu/
+→ HTTP/1.1 200 OK (identischer Body/CSP-Header wie GET)</pre></dd>
+    <dt>Auswirkung</dt><dd>Kein Zustandswechsel beobachtet — die Route ist eine reine GET-artige Darstellungsseite ohne Formular-Handler. Rein informativ, kein ausnutzbares Risiko.</dd>
+    <dt>Empfehlung</dt><dd>Auf Edge-Ebene (Cloudflare-Regel) oder in der Middleware nur <code>GET</code>/<code>HEAD</code> für reine Seiten-Routen zulassen, analog zur bereits bestehenden TRACE-Sperre.</dd>
+    <dt>Referenzen</dt><dd>OWASP A05:2021 (Security Misconfiguration)</dd>
+  </dl>
+</section>
+
+<section class="finding sev-info" id="F-04">
+  <div class="finding-head"><span class="badge">INFO</span><h3>Reale Origin-IP des Mailservers per DNS offen — Dienste aktuell und gehärtet</h3><span class="fid">F-04</span></div>
+  <dl class="finding-body">
+    <dt>Beschreibung</dt><dd>Während <code>wailsac.eu</code>, <code>api.wailsac.eu</code>, <code>ingress.wailsac.eu</code> und <code>obf.wailsac.eu</code> vollständig hinter Cloudflare liegen (Anycast-IPs, reale Origin verborgen), löst <code>mail.wailsac.eu</code> direkt auf eine reale, dedizierte Origin-IP auf. Das ist für den E-Mail-Betrieb (MX-Record) unvermeidbar und an sich kein Fehler.</dd>
+    <dt>Betroffen</dt><dd><code>mail.wailsac.eu</code> → <code>5.175.192.21</code> (AS211066, MagicHosting / Simon Mariacher, Kerkrade NL)</dd>
+    <dt>Nachweis</dt><dd><pre>nmap -sV -sC -p22,465,587,993 5.175.192.21
+22/tcp  open  ssh      OpenSSH 10.0p2 Debian 7+deb13u4 (aktuell, modernes Algorithmen-Set:
+                       curve25519/ed25519/chacha20-poly1305, keine Legacy-Algorithmen)
+465/tcp open  ssl/smtp Postfix smtpd  — TLSv1.2, nur A-bewertete Cipher, gültiges Let's-Encrypt-Zert.
+587/tcp open  smtp     Postfix smtpd  (Submission)
+993/tcp open  ssl/imap Dovecot imapd — TLSv1.2, nur A-bewertete Cipher
+→ kein HTTP/FTP/DB/RDP/Telnet erreichbar, Rest der Top-200-Ports gefiltert</pre></dd>
+    <dt>Auswirkung</dt><dd>Die Offenlegung der realen Origin-IP für den Mailserver ist strukturell notwendig. Die geprüften Dienste sind aktuell gepatcht, nutzen ausschließlich moderne TLS-Cipher und zeigen keine bekannten Schwachstellen oder Fehlkonfigurationen — reine Dokumentation, kein Härtungsbedarf erkennbar.</dd>
+    <dt>Empfehlung</dt><dd>Keine Änderung nötig. Host weiterhin im regulären Patch-/Monitoring-Zyklus halten, da er (anders als die übrige Infrastruktur) nicht durch Cloudflares WAF/Edge-Schutz abgeschirmt ist.</dd>
+    <dt>Referenzen</dt><dd>—</dd>
+  </dl>
+</section>
+
+<h2>Technologie-Inventar</h2>
+<table><thead><tr><th>Komponente</th><th>Version</th><th>Status / Hinweis</th></tr></thead><tbody>
+<tr><td>Next.js (App Router)</td><td>nicht offengelegt</td><td>Turbopack-Build erkannt (Chunk-Marker), Build-Hash/Version nicht aus dem Client ablesbar — keine Versions-Leak</td></tr>
+<tr><td>React</td><td>nicht offengelegt</td><td>Server-Components (RSC-Payload) im Einsatz, Version nicht aus dem Client ablesbar</td></tr>
+<tr><td>Cloudflare</td><td>—</td><td>Reverse-Proxy, WAF (JS-Challenge auf <code>ingress.wailsac.eu</code> beobachtet), DNS, Universal SSL</td></tr>
+<tr><td>Postfix</td><td>nicht offengelegt</td><td>Origin-Mailserver (SMTP/Submission), TLS1.2 A-bewertet</td></tr>
+<tr><td>Dovecot</td><td>nicht offengelegt</td><td>Origin-Mailserver (IMAPS), TLS1.2 A-bewertet</td></tr>
+<tr><td>OpenSSH</td><td>10.0p2 (Debian 7+deb13u4)</td><td>Aktuell, keine bekannte CVE für diese Version zum Testzeitpunkt</td></tr>
+</tbody></table>
+
+<h2>Netzwerk &amp; Endpunkte</h2>
+<table><thead><tr><th>Endpunkt / Host</th><th>Typ</th><th>Hinweis</th></tr></thead><tbody>
+<tr><td><code>wailsac.eu/_next/static/chunks/*.js,*.css</code></td><td>Statisch</td><td>16 Chunks geladen, ausschließlich Same-Origin; keine Source-Maps erreichbar (alle <code>.js.map</code>-Anfragen → 404); keine Secrets/Tokens per Gitleaks + Musterabgleich gefunden</td></tr>
+<tr><td><code>api.wailsac.eu/api/health</code></td><td>API</td><td>401 ohne Session, CSP <code>default-src 'none'</code>, CORS strikt auf <code>https://wailsac.eu</code> allowlisted (reflektiert <code>null</code> oder fremde Origins nicht) — korrekt konfiguriert</td></tr>
+<tr><td><code>ingress.wailsac.eu</code></td><td>API/WebSocket</td><td>Direkter Browser-GET wird von Cloudflares WAF mit 403 „Attention Required" geblockt — erwartetes Verhalten für einen reinen Maschine-zu-Maschine-Endpunkt</td></tr>
+<tr><td>Drittanbieter (CSP erlaubt, auf Startseite nicht geladen)</td><td>img-src/connect-src</td><td><code>cdn.discordapp.com</code>, <code>docs.fivem.net</code>, <code>basemaps.cartocdn.com</code>, <code>gibs.earthdata.nasa.gov</code> — keine dieser Quellen feuert beim initialen Laden der Startseite (Browser-Netzwerk-Trace bestätigt ausschließlich Same-Origin-Requests + Cloudflare-Challenge-Skript)</td></tr>
+<tr><td>Mixed Content</td><td>—</td><td>Keine <code>http://</code>-Ressourcenaufrufe gefunden; verbleibende <code>http://</code>-Strings in JS-Bundles sind ausschließlich XML/SVG-Namespace-URIs (<code>w3.org/2000/svg</code> u.ä.), keine Netzwerkanfragen</td></tr>
+</tbody></table>
+
+<h2>Offene Ports &amp; Dienste</h2>
+<table><thead><tr><th>Port</th><th>Dienst / Version</th><th>Status / Hinweis</th></tr></thead><tbody>
+<tr><td colspan="3"><em>wailsac.eu / api.wailsac.eu / ingress.wailsac.eu (188.114.96.3, 188.114.97.3, Cloudflare-Anycast)</em></td></tr>
+<tr><td>—</td><td>—</td><td>Nicht gescannt: gemeinsam genutzte Cloudflare-Edge-IP — ein Portscan träfe nur das CDN, nicht die reale, verborgene Origin</td></tr>
+<tr><td colspan="3"><em>mail.wailsac.eu (5.175.192.21, AS211066 MagicHosting — reale, nicht geproxte Origin-IP)</em></td></tr>
+<tr><td>22/tcp</td><td>OpenSSH 10.0p2 (Debian 7+deb13u4)</td><td>offen · moderne Algorithmen (curve25519-sha256, ed25519, chacha20-poly1305, keine Legacy-Ciphers/-KEX)</td></tr>
+<tr><td>465/tcp</td><td>Postfix smtpd (SMTPS)</td><td>offen · TLSv1.2, nur A-bewertete Cipher, gültiges Let's-Encrypt-Zertifikat für <code>mail.wailsac.eu</code></td></tr>
+<tr><td>587/tcp</td><td>Postfix smtpd (Submission)</td><td>offen · gleiche TLS-Konfiguration</td></tr>
+<tr><td>993/tcp</td><td>Dovecot imapd (IMAPS)</td><td>offen · TLSv1.2, nur A-bewertete Cipher, gültiges Zertifikat</td></tr>
+<tr><td>sonstige (Top-200)</td><td>—</td><td>gefiltert/geschlossen — kein HTTP(S), FTP, Datenbank-Port, RDP oder Telnet erreichbar; Port 25/tcp ebenfalls nicht offen</td></tr>
+</tbody></table>
+
+<h2>Methodik &amp; Scope</h2><p style="font-size:14px;color:var(--muted)">Geprüft: Inhaberschaft (RDAP/DNS/TLS-Cert/crt.sh), Frontend/Weiterleitungen, HTTP-Security-Header, Cookie-Flags, TLS, DNS/E-Mail-Records (SPF/DMARC/CAA), exponierte Dateien/Konfigurationen/Source-Maps (über 100 Pfade geprüft), Netzwerk-Trace per echtem Browser (geladene Requests, Drittanbieter-Datenflüsse, Konsole), Secrets/Tokens/DB-Zugangsdaten im Client-Code (Gitleaks + Musterabgleich über alle geladenen JS/CSS-Bundles), CORS-Konfiguration, HTTP-Methoden (OPTIONS/TRACE/PUT), eingesetzte Frameworks auf bekannte Schwachstellen; zusätzlich für die über DNS identifizierte, nicht per CDN geschützte Origin-IP des Mailservers: Portscan, Dienst-/Versions- und TLS-Cipher-Prüfung (nmap). Rein passiv/enumerierend und nicht-destruktiv — keine Exploits, kein Brute-Force, kein DoS, keine Login-Versuche. Nicht geprüft: authentifizierte Panel-Funktionen (kein Zugangsdaten-Besitz im Scope dieses Scans) und das CDN-geschützte Origin-Netzwerk des Web-Frontends.</p>
+<footer>Vertraulich — nur für den Auftraggeber. Automatisch erzeugt am 2026-11-07.</footer>
+</div></body></html>

@@ -62,6 +62,22 @@ local function fmt(value)
   return "<" .. kind .. ">"
 end
 
+-- The natives live in the real global table, like in FiveM. A VM build loads its own runtime through
+-- `load()` with the default environment, so natives that exist only in a custom _ENV table are
+-- invisible to it ("attempt to call a nil value"); the unobfuscated source resolves them either way.
+local INSTALLED = {}
+local function installGlobals(values)
+  for name, value in pairs(values) do
+    INSTALLED[#INSTALLED + 1] = name
+    rawset(_G, name, value)
+  end
+end
+local function clearGlobals()
+  for _, name in ipairs(INSTALLED) do rawset(_G, name, nil) end
+  INSTALLED = {}
+  rawset(_G, "WAILS_TEST_SIDE_EFFECTS", nil)
+end
+
 local LOG
 local function record(name, ...)
   local parts = {}
@@ -80,7 +96,7 @@ local function runScenario(name, setup)
   local threads = {}
   local invokingResource = "Wails"
 
-  local env = setmetatable({
+  local env = {
     GetGameTimer = function() return clock end,
     GetCurrentResourceName = function() return "test-resource" end,
     GetInvokingResource = function() return invokingResource end,
@@ -99,7 +115,7 @@ local function runScenario(name, setup)
     Wait = function(ms)
       coroutine.yield(ms or 0)
     end,
-  }, { __index = _G })
+  }
 
   local pollResult, pollError = nil, nil
   env.exports = { Wails = {
@@ -126,7 +142,8 @@ local function runScenario(name, setup)
   -- makes while loading. The poll/invoking config setters are read later still (only once the
   -- thread created by `CreateThread` actually resumes, during the pump loop below), so running
   -- them after load changes nothing for them.
-  local chunk = assert(loadfile(CLIENTLOADER, "bt", env))
+  installGlobals(env)
+  local chunk = assert(loadfile(CLIENTLOADER, "bt"))
   local ok, err = pcall(chunk)
   if not ok then record("load-error", tostring(err)) end
   setup(scenario)
@@ -147,6 +164,7 @@ local function runScenario(name, setup)
     if not any then break end
   end
 
+  clearGlobals()
   io.stderr:write(name, "\n")
   for _, line in ipairs(LOG) do io.stderr:write("  ", line, "\n") end
 end
@@ -155,14 +173,16 @@ end
 -- scenario below); this one needs it true, so it gets its own tiny env instead.
 do
   LOG = {}
-  local env = setmetatable({
+  installGlobals({
     IsDuplicityVersion = function() return true end,
+    GetGameTimer = function() return 0 end,
     GetCurrentResourceName = function() error("must not be reached") end,
     AddEventHandler = function() error("must not be reached") end,
     CreateThread = function() error("must not be reached") end,
-  }, { __index = _G })
-  local chunk = assert(loadfile(CLIENTLOADER, "bt", env))
+  })
+  local chunk = assert(loadfile(CLIENTLOADER, "bt"))
   local ok, err = pcall(chunk)
+  clearGlobals()
   if not ok then record("load-error", tostring(err)) end
   io.stderr:write("server-side returns immediately\n")
   for _, line in ipairs(LOG) do io.stderr:write("  ", line, "\n") end

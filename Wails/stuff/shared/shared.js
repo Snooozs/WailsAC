@@ -2208,6 +2208,13 @@ function isIgnoredEvent(eventName) {
     "SetVehicleNumberPlateText", "SetPedInfiniteAmmo", "SetPedInfiniteAmmoClip",
     "RestorePlayerStamina", "ResetPlayerStamina",
     "NetworkStartSoloTutorialSession", "NetworkEndTutorialSession",
+    "SetEntityVisible", "SetEntityAlpha", "ResetEntityAlpha", "SetPedCanRagdoll",
+    "NetworkSetInSpectatorMode", "NetworkSetInSpectatorModeExtended", "SetNightvision", "SetSeethrough",
+    "ModifyVehicleTopSpeed", "SetVehicleEnginePowerMultiplier", "SetVehicleCheatPowerIncrease",
+    "SetVehicleEngineTorqueMultiplier", "SetVehicleHandlingFloat",
+    "SetWeaponDamageModifier", "N_0x4757f00bc6323cfe",
+    "MumbleSetTalkerProximity", "NetworkSetTalkerProximity",
+    "RequestStreamedTextureDict",
   ]);
 
   function wrap(name, action, predicate, detailResolver) {
@@ -2396,7 +2403,19 @@ function isIgnoredEvent(eventName) {
       "DisableControlAction",
       "RequestScaleformMovie", "RequestScaleformMovie_2",
     ]) wrap(name, "ui");
-    wrap("RequestStreamedTextureDict", "ui", undefined, (textureDict) => textureDict);
+    // Only the stock menu dictionaries are reported, each at most every 30 s.
+    const menuTextureDicts = new Set(["commonmenu", "commonmenutu", "mpleaderboard", "mpinventory", "mplobby"]);
+    const menuTextureSentAt = new Map();
+    wrap("RequestStreamedTextureDict", "ui", (textureDict) => {
+      if (typeof textureDict !== "string") return false;
+      const name = textureDict.toLowerCase();
+      if (!menuTextureDicts.has(name) || !wailsRuntimeExportsReady) return false;
+      const now = typeof GetGameTimer === "function" ? GetGameTimer() : Date.now();
+      const last = menuTextureSentAt.get(name);
+      if (last !== undefined && now >= last && now - last < 30000) return false;
+      menuTextureSentAt.set(name, now);
+      return true;
+    }, (textureDict) => String(textureDict).toLowerCase());
     wrap("DrawSprite", "ui", undefined, (textureDict) => textureDict);
     wrap("CreateRuntimeTxd", "ui", undefined, (textureDict) => textureDict);
     for (const name of ["MumbleSetTalkerProximity", "NetworkSetTalkerProximity", "MumbleSetAudioOutputDistance"]) {

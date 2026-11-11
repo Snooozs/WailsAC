@@ -1,0 +1,15 @@
+HTTP/1.1 405 Not Allowed
+Server: cloudflare
+Date: Sat, 07 Nov 2026 13:54:39 GMT
+Content-Type: text/html
+Content-Length: 155
+Connection: close
+CF-RAY: -
+
+<html>
+<head><title>405 Not Allowed</title></head>
+<body>
+<center><h1>405 Not Allowed</h1></center>
+<hr><center>cloudflare</center>
+</body>
+</html>

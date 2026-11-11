@@ -1,0 +1,102 @@
+# Nmap 7.80 scan initiated Sat Nov 07 14:58:28 2026 as: "C:\\Program Files (x86)\\Nmap\\nmap.exe" -Pn -sT -sV -p22,465,587,993 --script ssh2-enum-algos,ssh-auth-methods,ssl-cert,ssl-enum-ciphers -T4 -oN C:\\Users\\x\\Documents\\GitHub\\WailsAC\\scans\\wailsac_eu\\2026-11-07_145409\\raw\\nmap_mailserver_detail.txt 5.175.192.21
+Nmap scan report for 5.175.192.21
+Host is up (0.041s latency).
+
+PORT    STATE SERVICE  VERSION
+22/tcp  open  ssh      OpenSSH 10.0p2 Debian 7+deb13u4 (protocol 2.0)
+|_ssh-auth-methods: ERROR: Script execution failed (use -d to debug)
+| ssh2-enum-algos: 
+|   kex_algorithms: (10)
+|       mlkem768x25519-sha256
+|       sntrup761x25519-sha512
+|       sntrup761x25519-sha512@openssh.com
+|       curve25519-sha256
+|       curve25519-sha256@libssh.org
+|       ecdh-sha2-nistp256
+|       ecdh-sha2-nistp384
+|       ecdh-sha2-nistp521
+|       ext-info-s
+|       kex-strict-s-v00@openssh.com
+|   server_host_key_algorithms: (4)
+|       rsa-sha2-512
+|       rsa-sha2-256
+|       ecdsa-sha2-nistp256
+|       ssh-ed25519
+|   encryption_algorithms: (6)
+|       chacha20-poly1305@openssh.com
+|       aes128-gcm@openssh.com
+|       aes256-gcm@openssh.com
+|       aes128-ctr
+|       aes192-ctr
+|       aes256-ctr
+|   mac_algorithms: (10)
+|       umac-64-etm@openssh.com
+|       umac-128-etm@openssh.com
+|       hmac-sha2-256-etm@openssh.com
+|       hmac-sha2-512-etm@openssh.com
+|       hmac-sha1-etm@openssh.com
+|       umac-64@openssh.com
+|       umac-128@openssh.com
+|       hmac-sha2-256
+|       hmac-sha2-512
+|       hmac-sha1
+|   compression_algorithms: (2)
+|       none
+|_      zlib@openssh.com
+465/tcp open  ssl/smtp Postfix smtpd
+| ssl-cert: Subject: commonName=mail.wailsac.eu
+| Subject Alternative Name: DNS:mail.wailsac.eu
+| Issuer: commonName=YR2/organizationName=Let's Encrypt/countryName=US
+| Public Key type: rsa
+| Public Key bits: 2048
+| Signature Algorithm: sha256WithRSAEncryption
+| Not valid before: 2026-10-26T22:48:29
+| Not valid after:  2027-01-24T22:48:28
+| MD5:   94c2 9290 ae98 80d4 0daa edbb e417 31c2
+|_SHA-1: 32cd 9df8 fa80 dcf7 61fd 0ccd 20b2 a96e bd59 519b
+| ssl-enum-ciphers: 
+|   TLSv1.2: 
+|     ciphers: 
+|       TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (ecdh_x25519) - A
+|       TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 (ecdh_x25519) - A
+|       TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 (ecdh_x25519) - A
+|     compressors: 
+|       NULL
+|     cipher preference: server
+|_  least strength: A
+587/tcp open  smtp     Postfix smtpd
+| ssl-enum-ciphers: 
+|   TLSv1.2: 
+|     ciphers: 
+|       TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (ecdh_x25519) - A
+|       TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 (ecdh_x25519) - A
+|       TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 (ecdh_x25519) - A
+|     compressors: 
+|       NULL
+|     cipher preference: server
+|_  least strength: A
+993/tcp open  ssl/imap Dovecot imapd
+| ssl-cert: Subject: commonName=mail.wailsac.eu
+| Subject Alternative Name: DNS:mail.wailsac.eu
+| Issuer: commonName=YR2/organizationName=Let's Encrypt/countryName=US
+| Public Key type: rsa
+| Public Key bits: 2048
+| Signature Algorithm: sha256WithRSAEncryption
+| Not valid before: 2026-10-26T22:48:29
+| Not valid after:  2027-01-24T22:48:28
+| MD5:   94c2 9290 ae98 80d4 0daa edbb e417 31c2
+|_SHA-1: 32cd 9df8 fa80 dcf7 61fd 0ccd 20b2 a96e bd59 519b
+| ssl-enum-ciphers: 
+|   TLSv1.2: 
+|     ciphers: 
+|       TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256 (ecdh_x25519) - A
+|       TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384 (ecdh_x25519) - A
+|       TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256 (ecdh_x25519) - A
+|     compressors: 
+|       NULL
+|     cipher preference: server
+|_  least strength: A
+Service Info: OS: Linux; CPE: cpe:/o:linux:linux_kernel
+
+Service detection performed. Please report any incorrect results at https://nmap.org/submit/ .
+# Nmap done at Sat Nov 07 14:59:22 2026 -- 1 IP address (1 host up) scanned in 53.87 seconds

@@ -43,7 +43,13 @@ end
 local state, detectionNow = { invisibleNextCheckAt = 0 }, 0
 local transitionSettling, dead, ped, playerId = false, false, 1, 1
 local world, confirms, resets, switchOn, reads = {}, {}, {}, true, {}
-local Trusted = { foreignNuiFocusExcuses = function() return world.nui == true end }
+local Trusted = {
+    foreignNuiFocusExcuses = function() return world.nui == true end,
+    installedStateHeld = function(group, ped)
+        assert(ped == 1 or ped == world.ped or ped ~= nil)
+        return world.held ~= nil and world.held[group] == true
+    end,
+}
 local defaults = {
     IsEntityVisibleToScript = true, IsEntityVisible = true, GetEntityAlpha = 255, IsEntityAttached = false,
     IsEntityPositionFrozen = false, IsPlayerCamControlDisabled = false,
@@ -113,6 +119,16 @@ check('foreign NUI focus still clears the strike', #confirms + #resets, 1)
 step({ IsEntityVisible = false, settling = true })
 check('a settling transition still clears the strike', #confirms + #resets, 1)
 
+step({ IsEntityVisible = false, held = { visibility = true } })
+check('a ped an integrated script hid is not judged', #confirms, 0)
+check('and its strike is cleared', #resets, 1)
+step({ GetEntityAlpha = 100, held = { alpha = true } })
+check('a ped an integrated script made transparent is not judged', #confirms, 0)
+step({ IsEntityVisible = false, held = { ragdoll = true } })
+check('a holder of another group excuses nothing', #confirms, 1)
+step({ held = { visibility = true } })
+check('a visible ped does not ask for a holder', #confirms + #resets, 0)
+
 switchOn = false
 step({ IsEntityVisible = false })
 check('with the switch off nothing is judged', #confirms, 0)
@@ -143,17 +159,27 @@ function mutate(label, from, to) {
 }
 mutate(
   "the frozen excuse is gone",
-  "(native('IsEntityPositionFrozen', false, ped)\n                                or native('IsPlayerCamControlDisabled', false, playerId))",
-  "native('IsPlayerCamControlDisabled', false, playerId)",
+  "(native('IsEntityPositionFrozen', false, ped)\n                                or native('IsPlayerCamControlDisabled', false, playerId)",
+  "(native('IsPlayerCamControlDisabled', false, playerId)",
 );
 mutate(
   "the camera excuse is gone",
-  "(native('IsEntityPositionFrozen', false, ped)\n                                or native('IsPlayerCamControlDisabled', false, playerId))",
-  "native('IsEntityPositionFrozen', false, ped)",
+  "(native('IsEntityPositionFrozen', false, ped)\n                                or native('IsPlayerCamControlDisabled', false, playerId)",
+  "(native('IsEntityPositionFrozen', false, ped)",
+);
+mutate(
+  "a script that hid the ped is judged anyway",
+  "\n                                or Trusted.installedStateHeld('visibility', ped)",
+  "",
+);
+mutate(
+  "a script that made the ped transparent is judged anyway",
+  "\n                                or Trusted.installedStateHeld('alpha', ped)",
+  "",
 );
 mutate("a held scene no longer clears the strike", "if menuFocused or transitionSettling or sceneHeld then", "if menuFocused or transitionSettling then");
 mutate("the scene excuses a visible ped too", "local sceneHeld = invisible and not menuFocused", "local sceneHeld = not menuFocused");
 mutate("the excuse swallows the appearance grant check", "elseif invisible and not hasGrant('appearance') and not dead", "elseif invisible and not dead");
 mutate("an unreadable flag counts as held", "native('IsEntityPositionFrozen', false, ped)\n                                or", "native('IsEntityPositionFrozen', true, ped)\n                                or");
 
-console.log(`Invisible scene excuses (real Lua VM): PASS (${baseline.cases} cases, 6 rejected mutations)`);
+console.log(`Invisible scene excuses (real Lua VM): PASS (${baseline.cases} cases, 8 rejected mutations)`);

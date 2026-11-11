@@ -893,7 +893,7 @@ const healthVector = `
     return P.recordClientHealthRefillWitness(1, 'framework', native)
   end
   local function spent() return P.clientHealthRefillWitnesses[1].spent end
-  local function reason(delta) return 'Repeated health increase by ' .. (delta or '40') .. ' in one second' end
+  local function reason(delta) return 'Player tried to use infinite refill (V80): ' .. (delta or '40') end
   local function deliver(carrier, id, text, revision, kind)
     id, text, revision, kind = id or '1', text or reason(), revision or 1, kind or 'AntiInfiniteRefill'
     if carrier == 'secure' then
@@ -962,12 +962,12 @@ const healthVector = `
     for _, sanitized in ipairs({ false, true }) do
       reset(); assert(record()); local text = reason(delta); if sanitized then text = text:gsub(' ', '?') end
       assert(suppress(1, 'AntiInfiniteRefill', text, '1', 1) and #acks == 1 and spent() == 1)
-      assert(receivedDetectionReportIds[1].healthRefillReports['1'].canonicalReason == reason(delta))
+      assert(receivedDetectionReportIds[1].healthRefillReports['1'].canonicalReason == 'health-refill:' .. delta)
     end
   end
   for _, text in ipairs({ false, 12, {}, '', reason('39'), reason('201'), reason('40.0'), reason('-40'),
       reason('+40'), reason('1e2'), reason() .. ' ', 'prefix ' .. reason(),
-      'Repeated?health increase by 40 in one second', 'Repeated armour increase by 40 in one second',
+      'Player?tried to use infinite refill (V80): 40', 'Player tried to use infinite refill (V81)',
       string.rep('a', 129) }) do
     reset(); assert(record()); assert(not suppress(1, 'AntiInfiniteRefill', text, '1', 1))
     assert(#acks == 0 and spent() == 0 and P.consumeClientHealthRefillWitness(1))
@@ -1000,7 +1000,7 @@ const healthVector = `
     end
     reset(); markReceivedDetectionReportId(1, '1'); assert(record()); deliver(first)
     assert(#bans == 1 and #acks == 0 and spent() == 0, 'foreign ACK ID cannot silence health report')
-    for _, text in ipairs({ reason(), 'Repeated armour increase by 40 in one second' }) do
+    for _, text in ipairs({ reason(), 'Player tried to use infinite refill (V81)' }) do
       reset(); if text ~= reason() then assert(record()) end
       deliver(first, '1', text); assert(#bans == 1 and #acks == 0)
       if text ~= reason() then assert(spent() == 0) end
@@ -1056,16 +1056,16 @@ const healthVector = `
       reset(); detectionConfig.AntiSoloSession = true
       P.hasInstalledPersistentDetection = function() return false end
       P.clientReportActionWindows = { [1] = { [action] = { connectionEpoch = 7, expiresAt = 3000 } } }
-      deliver(carrier, '1', 'Tutorial session detected', 1, 'AntiSoloSession')
+      deliver(carrier, '1', 'Player tried to use solo session (V118)', 1, 'AntiSoloSession')
       assert(#bans == (action == 'tutorial' and 0 or 1), 'only the tutorial grant suppresses Solo Session')
     end
     reset(); detectionConfig.AntiSoloSession = true; bypass = true
     P.hasInstalledPersistentDetection = function() return false end; P.clientReportActionWindows = {}
-    deliver(carrier, '1', 'Tutorial session detected', 1, 'AntiSoloSession')
+    deliver(carrier, '1', 'Player tried to use solo session (V118)', 1, 'AntiSoloSession')
     assert(#bans == 0 and #acks == 1, 'Solo Session respects Panel bypass')
     reset(); detectionConfig.AntiSoloSession = true
     P.hasInstalledPersistentDetection = function(_, name) return name == 'AntiSoloSession' end
-    deliver(carrier, '1', 'Tutorial session detected', 1, 'AntiSoloSession')
+    deliver(carrier, '1', 'Player tried to use solo session (V118)', 1, 'AntiSoloSession')
     assert(#bans == 0 and #acks == 1, 'Solo Session respects installed tutorial state')
   end
   for _, carrier in ipairs({ 'secure', 'heartbeat' }) do
@@ -1155,7 +1155,7 @@ local protectedDynamicFunctions = {
 }
 local function enabled(name) assert(name == 'AntiSoloSession'); return input.enabled ~= false end
 local function report(name, reason)
-  assert(name == 'AntiSoloSession' and reason == 'Tutorial session detected')
+  assert(name == 'AntiSoloSession' and reason == 'Player tried to use solo session (V118)')
   reports = reports + 1
   return input.accepted ~= false
 end
@@ -1222,7 +1222,11 @@ const vehicleVector = `
 local input, worker, reports, commits, detectionConfigRevision = {}, nil, {}, {}, 1
 local trustedSessionState = { legacyDetectionPolicy = {} }
 local nativeWatchExpectedEnabled, calls, logs = false, {}, {}
-local Trusted = { type = type, math = math, string = string, table = table, pcall = pcall, tostring = tostring }
+local Trusted = { type = type, math = math, string = string, table = table, pcall = pcall, tostring = tostring,
+  installedVehiclePowerHeld = function(vehicle, now)
+    assert(vehicle == input.vehicle)
+    return input.scriptPower == true
+  end }
 local LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 local function queueLiveStateDevLog(severity, message)
   if input.logError then error('diagnostic sink failed') end
@@ -1238,7 +1242,7 @@ local function commitGameplayDetection(name, ok) commits[#commits + 1] = ok end
 local function enabled(name) assert(name == 'AntiVehicleModifications'); return input.enabled end
 local function report(name, reason)
   assert(name == 'AntiVehicleModifications')
-  reports[#reports + 1] = reason:find('Top Speed', 1, true) and 'Top Speed' or 'Acceleration'
+  reports[#reports + 1] = reason:find('(V123)', 1, true) and 'Top Speed' or 'Acceleration'
   return input.accepted ~= false
 end
 -- Same contract as the shipped confirm: strikes count inside a window that opens at the first strike, a
@@ -1357,6 +1361,14 @@ assert(step({speed = 100}) == 0, 'rocket coast preserves top-speed exemption')
 assert(step({speed = 116}) == 0 and step({speed = 132}) == 0, 'acceleration needs three samples while coasting too')
 count, why = step({speed = 148}); assert(count == 1 and why == 'Acceleration')
 step({speed = 80}); count, why = step({speed = 100}); assert(count == 1 and why == 'Top Speed')
+-- Power an integrated script set on this vehicle is treated like the rocket boost: not judged while it
+-- is held, the coast keeps the top-speed exemption, and the limit applies again after the vehicle slowed.
+fresh(); step({speed = 100, scriptPower = true})
+assert(step({speed = 140, scriptPower = true}) == 0 and step({speed = 180, scriptPower = true}) == 0
+  and step({speed = 220, scriptPower = true}) == 0, 'a held script power state is never judged')
+assert(step({speed = 220}) == 0 and step({speed = 220}) == 0, 'the coast after it keeps the exemption')
+step({speed = 80}); count, why = step({speed = 100})
+assert(count == 1 and why == 'Top Speed', 'once the vehicle slowed, the limit applies again')
 for _, watch in ipairs({false, true}) do
   for _, inVehicle in ipairs({true, 1}) do
     for _, wheels in ipairs({true, 1}) do
