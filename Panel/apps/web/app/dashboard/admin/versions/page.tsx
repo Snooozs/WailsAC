@@ -45,6 +45,7 @@ import {
 } from "@/lib/queries";
 import {
   isLuraphObfuscatedLua,
+  isWailsObfuscatedLua,
   requiresLuaObfuscation,
   type Version,
 } from "@/lib/types";
@@ -66,7 +67,8 @@ async function findUnobfuscatedLuaFiles(files: QueuedFile[]) {
   const checks = await Promise.all(files.map(async (entry) => {
     if (!requiresLuaObfuscation(entry.path)) return null;
     try {
-      return isLuraphObfuscatedLua(await entry.file.text()) ? null : entry.path;
+      const source = await entry.file.text();
+      return isLuraphObfuscatedLua(source) || isWailsObfuscatedLua(entry.path, source) ? null : entry.path;
     } catch {
       return entry.path;
     }
@@ -83,8 +85,8 @@ function LuaObfuscationWarning({ files }: { files: string[] }) {
         <div className="min-w-0 space-y-1">
           <p className="text-sm font-medium">Upload blocked: Lua files are not Luraph-obfuscated.</p>
           <p className="text-xs">
-            Protect all Lua files except fxmanifest.lua and stuff/clientloader/clientloader.lua.
-            Keep the clientloader unchanged; it runs separately in each installed resource.
+            Protect all Lua files except fxmanifest.lua. shared.lua and clientloader.lua come out of the build
+            already protected; do not run them through Luraph.
           </p>
           <p className="break-all font-mono text-xs">{files.join(", ")}</p>
         </div>
