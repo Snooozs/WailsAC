@@ -484,6 +484,12 @@
       der Client-Resources vor und nach der Instrumentierung. (4) NUI-Prozess: Task-Manager-CPU und GPU des
       `FiveM_*Browser`-Prozesses mit `EVIDENCE_PREROLL_ENABLED` an und aus, jeweils 5 Minuten im Leerlauf. (5) `bench:client`
       und `bench:server` mit derselben Revision danach wiederholen, damit der Proxy zu den echten Zahlen kalibriert wird.
+      **Baseline am 2026-11-12 (Agent, Stand 113c471, Node 22):** `bench:client` unobf. ~0,096 ms/Frame bei 60 fps,
+      TOTAL self ~5765 µs/s; größter Frame der Heartbeat-Config-Fingerprint (`client.lua:7106`, ~47,5k Instr.), danach
+      ein wiederkehrendes Thread-Paar (`client.lua:4308` ~17,7k + `client.lua:3087` ~9,4k) und `legacyMain` ~26k; alle
+      Top-Funktionen tragen bereits `PRESET(FAST)`. `bench:server` 32 Spieler steady-state `virt=2187 jit=254750
+      novirt=67839 host=26329` (gewichtet ~2,16 Mio Instr./s), Lauf sauber (`incidents=0, gate=true, admitted=32`).
+      Beide Baselines liegen am dokumentierten verlustfreien Boden; die Live-Punkte (1)–(4) bleiben offen.
 
 - [ ] **Macho-Menü-Lanes live verifizieren (Stand 2026-09-27).** `AntiRemoteSpawn`, `AntiRemoteKill`,
       `AntiMonitorInjection`, `AntiCodeInjection` und die Creator-Arbitrierung von
@@ -664,6 +670,10 @@
       Alles steht auf `Trusted.ENFORCE_DYNAMIC_GUARDS = false` / `Trusted.ENFORCE_JS_GUARDS = false` (client.lua) und
       schreibt nur Dev-Log-Zeilen `dynamic guard (observed only): …` bzw. `js guard (observed only): …`. (1) **Zuerst
       `npm run test:security` und `npm run bench:client`/`bench:server` laufen lassen, nichts davon wurde ausgeführt.**
+      **Erledigt am 2026-11-12 (Agent-Session):** `test:security` (85 Skripte) grün unter Node 22; `bench:client`/
+      `bench:server`-Baselines erzeugt (Client ~0,096 ms/Frame unobf., Server 32 Spieler gewichtet ~2,16 Mio Instr./s —
+      beide decken sich mit dem dokumentierten Stand). Die Testbox-Beobachtung (2)–(6) und das Umlegen der Konstanten
+      bleiben Livetest.
       (2) Luraph-Build, DevMode an, ESX und QBCore mit ox_lib und Auto Clientloader, 24 h: jede Zeile sichern; eine Zeile
       bei ehrlichem Spiel ist ein Fehlbann-Fund. Besonders `WailsExports` (meldet der Guard den Clientloader-Stub oder
       `shared.lua` selbst?), `load` (ox_lib `require`, Clientloader-Chunks), `LoadResourceFile`, die neun Natives in
@@ -676,7 +686,8 @@
       (`blockerHasUpvalues`, siehe AGENTS.md), `setTimeout` in JS, Exports anderer Resources.
 - [ ] **Anti-Tamper-Review vom 2026-10-23 auf einer Testbox beobachten, danach erst Schalter umlegen.** Details und
       Begründungen stehen in AGENTS.md („Anti-Tamper-Review“). (1) **Zuerst `npm run test:security` laufen lassen:
-      nichts davon wurde ausgeführt**, nur Pins von Hand gelesen (`test-wails-security`, `test-interlock`,
+      nichts davon wurde ausgeführt** (am 2026-11-12 nachgeholt: `test:security` grün unter Node 22, inkl. aller
+      genannten Skripte), zuvor nur Pins von Hand gelesen (`test-wails-security`, `test-interlock`,
       `test-admission-loop`, `test-debug-tool-scan`, `test-tamper-enforcement`, `test-legacy-detection-coverage`).
       (2) DevMode an, Luraph-Build, 24 h mit ehrlichen Spielern, Dev-Log nach `[observe]` durchsuchen: jede Zeile bei
       sauberem Spiel ist ein Fund für die Schwellen (`post-ready-kicks`, `join-timeout`, `masked-tamper`, `cadence`,
@@ -692,7 +703,8 @@
       Heartbeat-Protokolländerung, Fence-/Bootstrap-/Ban-Pfade, Jitter der Watchdog-Takte, Toleranz der Einzel-Sample-Bans.
 - [ ] **esx_lib-Fehlban (xLib:cache:*) live prüfen, bevor die Resource ausgerollt wird (Stand 2026-10-23).**
       (1) **Zuerst `npm run test:security` bzw. `node scripts/test-shared-installer.mjs`: der Fix und seine neuen Vektoren
-      (esx_lib-Cache-Modul im TriggerEvent-Pfad, Konsumenten-Komposition) wurden nie ausgeführt.** (2) Testbox mit
+      (esx_lib-Cache-Modul im TriggerEvent-Pfad, Konsumenten-Komposition) wurden nie ausgeführt.** **Am 2026-11-12
+      nachgeholt: `test:security` inkl. `test-shared-installer.mjs` grün unter Node 22.** (2) Testbox mit
       ESX Legacy (`esx_lib` aus esx_core), Luraph-Build, AntiCodeInjection an, DevMode an: Waffe ziehen und wegstecken,
       ein- und aussteigen, Sitz wechseln, Charakter laden. Erwartung: keine Meldung `forged-file`/`forged-line`/
       `forged-function` für `xLib:cache:*`, in esx_lib und in es_extended. (3) Dieselbe Box mit einer älteren esx_lib-Version,
