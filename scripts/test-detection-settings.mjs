@@ -43,8 +43,10 @@ function luaValue(value) {
   return JSON.stringify(value);
 }
 const source = `
+LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 WailsSessionSecurityPrivate = {}
 local Trusted = { type = type, next = next, rawget = rawget, math = math, string = string, ipairs = ipairs, pcall = pcall }
+Trusted.installedStateHeld = function() return false end
 ${extract(server, "function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)", "function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible")}
 ${extract(client, "Trusted.sanitizeLegacyDetectionPolicy = function(policy)", "Trusted.legacyDetectionPolicyCompatible")}
 for _, validate in ipairs({WailsSessionSecurityPrivate.validateLegacyDetectionPolicy, Trusted.sanitizeLegacyDetectionPolicy}) do

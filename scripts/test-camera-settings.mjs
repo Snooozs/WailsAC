@@ -92,6 +92,7 @@ ${extract(sharedLua, "    for _, nativeName in ipairs({\n        'CreateCam',", 
 end
 WailsSessionSecurityPrivate = {}
 local Trusted = { type=type, next=next, rawget=rawget, math=math, string=string, ipairs=ipairs, pairs=pairs, pcall=pcall }
+Trusted.foreignNuiFocusExcuses = function() return false end
 ${extract(server, "function WailsSessionSecurityPrivate.validateRuntimeSettings(settings)", "function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)")}
 ${extract(server, "function WailsSessionSecurityPrivate.validateLegacyDetectionPolicy(policy)", "function WailsSessionSecurityPrivate.legacyDetectionPolicyCompatible")}
 ${extract(client, "Trusted.sanitizeLegacyDetectionPolicy = function(policy)", "Trusted.legacyDetectionPolicyCompatible")}

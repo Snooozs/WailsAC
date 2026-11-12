@@ -23,7 +23,7 @@ assert.equal(
   2,
   "both Teleport lanes feed the long series",
 );
-assert.match(server, /elseif longConfirmed then\s*ban\(src, 'Teleport', \('Server confirmed %d unexplained %s -> %s displacements within 120s/);
+assert.match(server, /elseif longConfirmed then\s*ban\(src, 'Teleport', 'Player tried to teleport \(V197\)'\)/);
 const settings = toRuntimeLicenseSettings({ TeleportDetectionThreshold: 5, BypassGroups: [{
   name: "Other detection", enabled: true, identifiers: ["license:test"], aceObjects: [],
   detections: ["NoClip"], allDetections: false,
@@ -41,6 +41,7 @@ for (const version of ["0.2.47", "0.2.48"]) {
   assert.equal(toLicensePolicySnapshot(fixture, version).runtimeSettings.TeleportDetectionThreshold, 5);
 }
 const source = `
+LPH_ATTRIBUTES, VM, PRESET, ERROR_HANDLING = function() end, function() end, function() end, function() end
 WailsSessionSecurityPrivate = {}
 ${validator}
 local input = ${luaValue(settings)}
