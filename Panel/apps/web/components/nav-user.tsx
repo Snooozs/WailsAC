@@ -1,17 +1,24 @@
 "use client";
 
-import { ChevronsUpDown, LogOut, Settings, Shield } from "lucide-react";
+import { ChevronsUpDown, Languages, LogOut, Settings, Shield } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 
 import { authClient } from "@/lib/auth-client";
+import { LANGUAGES, parsePreference } from "@/lib/i18n/languages";
+import { useLanguage } from "@/components/language-provider";
 import { UserAvatar } from "@/components/user-avatar";
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
+  DropdownMenuSub,
+  DropdownMenuSubContent,
+  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import {
@@ -28,6 +35,7 @@ export function NavUser({
 }) {
   const { isMobile } = useSidebar();
   const router = useRouter();
+  const { preference, setPreference } = useLanguage();
   const initials = user.username.slice(0, 2).toUpperCase();
 
   async function handleSignOut() {
@@ -73,6 +81,28 @@ export function NavUser({
               <Settings className="size-4" />
               Account
             </DropdownMenuItem>
+            <DropdownMenuSub>
+              <DropdownMenuSubTrigger>
+                <Languages className="size-4" />
+                Language
+              </DropdownMenuSubTrigger>
+              <DropdownMenuSubContent className="min-w-44">
+                <DropdownMenuRadioGroup
+                  value={preference}
+                  onValueChange={(value) => setPreference(parsePreference(value))}
+                >
+                  <DropdownMenuRadioItem value="auto">Automatic</DropdownMenuRadioItem>
+                  <DropdownMenuSeparator />
+                  {LANGUAGES.map((entry) => (
+                    <DropdownMenuRadioItem key={entry.code} value={entry.code}>
+                      <span translate="no" lang={entry.code}>
+                        {entry.name}
+                      </span>
+                    </DropdownMenuRadioItem>
+                  ))}
+                </DropdownMenuRadioGroup>
+              </DropdownMenuSubContent>
+            </DropdownMenuSub>
             {user.isAdmin && (
               <DropdownMenuItem render={<Link href="/dashboard/admin" />}>
                 <Shield className="size-4" />

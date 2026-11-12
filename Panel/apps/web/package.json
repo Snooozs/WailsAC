@@ -9,6 +9,8 @@
     "lint": "eslint",
     "type-check": "next typegen && tsc --noEmit",
     "test": "vitest run",
+    "i18n:extract": "node scripts/i18n/extract-strings.mjs",
+    "i18n:check": "node scripts/i18n/extract-strings.mjs --check && node scripts/i18n/dictionary-tools.mjs check",
     "e2e": "playwright test"
   },
   "dependencies": {
