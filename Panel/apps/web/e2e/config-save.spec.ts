@@ -19,7 +19,10 @@ test("toggling and saving a setting persists across a reload", async ({ page }) 
   await expect(toggle).toBeChecked({ checked: !wasChecked });
 
   await page.getByRole("button", { name: "Save changes" }).click();
-  await expect(page.getByText(/saved|updated/i)).toBeVisible();
+  // Match the success toast specifically: /saved|updated/i also matches the
+  // "No unsaved changes" status pill ("unsaved" contains "saved"), which trips
+  // Playwright strict mode with two results.
+  await expect(page.getByText("Configuration saved")).toBeVisible();
 
   await page.reload();
   await page.getByRole("tab", { name: "Settings" }).click();

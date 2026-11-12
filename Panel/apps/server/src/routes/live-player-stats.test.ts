@@ -252,7 +252,7 @@ describe("live-player stats", () => {
       resourceBootId: RESOURCE_BOOT_ID,
     });
     const response = await fetch(`${baseUrl}/licenses/license-1/live-players/42/stats?${query}`);
-    const body = await response.json();
+    const body = (await response.json()) as Record<string, any>;
 
     expect(response.status).toBe(200);
     expect(body.notes).toEqual([
@@ -291,7 +291,7 @@ describe("live-player stats", () => {
     });
     const response = await fetch(`${baseUrl}/licenses/license-1/live-players/42/stats?${query}`);
 
-    expect((await response.json()).canEditNote).toBe(false);
+    expect(((await response.json()) as Record<string, any>).canEditNote).toBe(false);
   });
 
   it("lists at most ten bans and keeps the count of all of them", async () => {
@@ -315,7 +315,7 @@ describe("live-player stats", () => {
       connectionEpoch: "7",
       resourceBootId: RESOURCE_BOOT_ID,
     });
-    const body = await (await fetch(`${baseUrl}/licenses/license-1/live-players/42/stats?${query}`)).json();
+    const body = (await (await fetch(`${baseUrl}/licenses/license-1/live-players/42/stats?${query}`)).json()) as Record<string, any>;
 
     expect(body.globalBanCount).toBe(14);
     expect(body.recentBans).toHaveLength(10);
