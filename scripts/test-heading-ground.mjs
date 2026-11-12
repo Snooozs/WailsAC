@@ -511,7 +511,7 @@ check('finished misses still ban after pending samples', count(G), 1)
 
 -- States in which being far from ground is normal, or in which collision is not there yet.
 local excuses = {
-    { 'falling' }, { 'swimming' }, { 'climbing' }, { 'attached' }, { 'frozen' }, { 'faded' }, { 'freefall' },
+    { 'ragdoll' }, { 'falling' }, { 'swimming' }, { 'climbing' }, { 'attached' }, { 'frozen' }, { 'faded' }, { 'freefall' },
     { 'parachute', 2 }, { 'collision', false }, { 'vehicle' }, { 'dead' },
 }
 for _, excuse in ipairs(excuses) do
@@ -554,6 +554,7 @@ mutate("a falling skip sneaks into the heading check", "            or PN.GetFol
 mutate("shooting is no longer excused", "            or PN.IsPedShooting(ped)\n", "\n");
 mutate("the combat grace is gone", "and (now - Trusted.ownShotAt) % 4294967296 <= HEADING.combatGraceMs)", "and false)");
 mutate("one sample bans the ground check", "        confirm = 2, rayUp", "        confirm = 1, rayUp");
+mutate("a launched (ragdolling) player is judged", "        if PN.IsPedRagdoll(ped) or PN.IsPedFalling(ped)", "        if PN.IsPedFalling(ped)");
 mutate("collision-not-loaded no longer excused", "            or not PN.HasCollisionLoadedAroundEntity(ped)\n", "\n");
 mutate("a one-sided turn resets the series", "<= HEADING.movedDeg then\n            return", "<= HEADING.movedDeg then\n            HEADING.hits = 0\n            return");
 mutate("the series never expires", "(now - HEADING.lastHitAt) % 4294967296 > HEADING.hitWindowMs", "false");
@@ -565,4 +566,4 @@ mutate("the wide band ships on", "wideBand = false", "wideBand = true");
 mutate("the dormant switch is ignored", "(not HEADING.wideBand\n                or ", "(false\n                or ");
 mutate("the checks run without the NoClip switch", "            resetNoClipExtras()\n        else", "            resetNoClipExtras()\n            Trusted.pcall(sampleNoClipExtras)\n        else");
 
-console.log(`Heading / no-ground NoClip checks (real Lua VM): PASS (${baseline.cases} cases, 17 rejected mutations)`);
+console.log(`Heading / no-ground NoClip checks (real Lua VM): PASS (${baseline.cases} cases, 18 rejected mutations)`);

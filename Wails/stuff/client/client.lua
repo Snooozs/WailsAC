@@ -12839,13 +12839,13 @@ end)
     end
 
     local weaponBaselineLimits = {
-        -- two legacyMain cycles of 1.5s. dont pick a value just above a multiple of the cycle
-        scanIntervalMs = 2500,
+        -- one legacyMain cycle of 1.5s. dont pick a value just above a multiple of the cycle
+        scanIntervalMs = 1000,
         admitGraceMs = 10000,
         deadlineMs = 90000,
-        confirmSamples = 2,
+        confirmSamples = 1,
         confirmWindowMs = 15000,
-        evictionMisses = 4,
+        evictionMisses = 6,
         -- has to stay above weaponArbitration.graceMs on the server
         reportRepeatMs = 20000,
     }
@@ -18613,7 +18613,7 @@ threadRuntime.create(function()
         if GROUND.ped ~= ped then
             GROUND.ped, GROUND.hits = ped, 0
         end
-        if PN.IsPedFalling(ped) or PN.IsPedSwimming(ped)
+        if PN.IsPedRagdoll(ped) or PN.IsPedFalling(ped) or PN.IsPedSwimming(ped)
             or PN.IsPedClimbing(ped) or PN.IsEntityAttached(ped)
             or PN.IsEntityPositionFrozen(ped) or PN.IsScreenFadedOut()
             or PN.IsPedInParachuteFreeFall(ped)

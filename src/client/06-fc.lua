@@ -981,7 +981,7 @@ threadRuntime.create(function()
         if GROUND.ped ~= ped then
             GROUND.ped, GROUND.hits = ped, 0
         end
-        if PN.IsPedFalling(ped) or PN.IsPedSwimming(ped)
+        if PN.IsPedRagdoll(ped) or PN.IsPedFalling(ped) or PN.IsPedSwimming(ped)
             or PN.IsPedClimbing(ped) or PN.IsEntityAttached(ped)
             or PN.IsEntityPositionFrozen(ped) or PN.IsScreenFadedOut()
             or PN.IsPedInParachuteFreeFall(ped)

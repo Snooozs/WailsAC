@@ -13742,8 +13742,8 @@ end)
 
 -- BEGIN weapon inventory arbitration
 WailsSessionSecurityPrivate.weaponArbitration = {
-    graceMs = 5000,
-    tickMs = 1000,
+    graceMs = 1000,
+    tickMs = 250,
     maxPending = 16,
 }
 WailsSessionSecurityPrivate.pendingWeaponSuspicions = {}

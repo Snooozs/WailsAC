@@ -1444,9 +1444,11 @@ assert.match(client, /elseif enabled\('AntiWeaponSpawner'\) and not transitionSe
     /report\('AntiWeaponSpawner', 'Player tried to use weapon spawner \(V94\)/,
     "a direct report here is the single-sample ban; it must go through confirm()",
   );
+  // Since 2026-11-12 (owner, rule 2) one sighting reports: the server's arbitration grace is the
+  // second look, and the client never removes the weapon itself. Zero would never report.
   assert.ok(
-    weaponBaselineLimits.confirmSamples >= 2,
-    "one sample is not a confirmation",
+    weaponBaselineLimits.confirmSamples >= 1,
+    "at least one sighting has to report",
   );
   // The window has to span several scans. Too short and a single skipped sample silently
   // drops the suspicion; that is the failure mode with no symptom. "Several" is two periods per

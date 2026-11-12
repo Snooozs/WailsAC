@@ -3128,6 +3128,16 @@ deployed/getestet.
 - **Inventory-Lane und Server-Arbitration — aktueller Ablauf** (Begründungen `12ed614`, `023cb6b`,
   `e14ae0f`, `04181c8`, `9991662`; nach Regel Nr. 2 vom Owner autorisiert; nur statisch/fengari
   verifiziert, nie auf einem FXServer):
+  * **Seit 2026-11-12: eine Sichtung, Scan jeden Zyklus, Server-Gnadenfrist 1 s (Owner-Freigabe nach Regel
+    Nr. 2, Owner: „max 2 s statt 10 s“; nie auf einem FXServer gelaufen, nicht ausgerollt).** Vorher dauerte es
+    vom Spawn bis zum Ban bis zu ~10 s (zwei Sichtungen im ~3-s-Scan, dann 5 s Gnadenfrist plus 1-s-Tick).
+    Jetzt: `scanIntervalMs` 1000 (ein `legacyMain`-Zyklus, ~1,5 s), `confirmSamples` 1 (die erste Sichtung nimmt
+    die Munition **und** meldet), `weaponArbitration.graceMs` 1000 und `tickMs` 250. Typisch ~2 s, schlimmstenfalls
+    ~3 s. `evictionMisses` 4 → 6, damit eine Waffe weiter mindestens ~8 s fehlen muss, bevor sie aus der
+    Basislinie fällt. **Risiko (vom Owner akzeptiert):** eine Waffe, die ein Script im Client vergibt, braucht
+    ihre Attribution jetzt innerhalb von ~1 s am Server; bei hohem Ping oder einem Hänger kommt sie zu spät und
+    der Spieler wird gebannt. Der Waffenkatalog wird doppelt so oft gelesen (Native-Last von `legacyMain`).
+    Die Absätze darunter beschreiben den Ablauf; ihre Zahlen (zwei Samples, ~3 s, 5000 ms) sind der alte Stand.
   * **Client, zwei Samples.** Die erste unattributierte Sichtung nimmt nur die Munition
     (`state.suspectWeaponAmmo`, getrennt vom Settle-Disarm `disarmedWeaponAmmo`, weil dieser auf einem
     Timer und jener auf einem Ergebnis ausläuft); erst eine zweite innerhalb von
@@ -4342,7 +4352,9 @@ deployed/getestet.
     Check 5 s still; Zielen ohne Schuss zwischen zwei Samples sieht er weiterhin nicht.
   * **Boden:** neun Rays (Mitte + acht Punkte auf 3 m) von 5 m über bis 20 m unter dem Ped, Flags
     `1 | 2 | 16` (Map, Fahrzeuge, Objekte: Boot, Zug und Custom-Props als Boden zählen); ein Treffer genügt
-    als Boden. Kein Boden auf 2 aufeinanderfolgenden Samples bannt. Ausgenommen: fallend, schwimmend,
+    als Boden. Kein Boden auf 2 aufeinanderfolgenden Samples bannt. Ausgenommen: ragdollend (seit 2026-11-12,
+    Owner-Freigabe nach Regel Nr. 2: ein weggeschleuderter Spieler wurde als V18 gebannt; nur `IsPedRagdoll`,
+    keine Nachlaufzeit, ein Noclip, der den Ped im Ragdoll hält, ist für V18 unsichtbar), fallend, schwimmend,
     kletternd, Fallschirm (Freifall oder Schirmzustand), angehängt/getragen, eingefroren, Bildschirm
     ausgeblendet und **Kollision um den Ped nicht geladen** (Spawn/Teleport). Das ist dieselbe Klasse wie
     das entfernte `AntiNoClipDescent` und der V16-Wall-Probe (beide vom Owner gestrichen); der Owner hat sie

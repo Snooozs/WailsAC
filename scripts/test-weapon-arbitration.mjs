@@ -447,12 +447,13 @@ check('embedded NUL rejected',
 
 -- 2j. the 32-bit game timer wraps: a deadline that crosses the wrap is still honoured.
 reset(); join(7); proveAttributionWorks()
-clock = 4294967296 - 3000
+local wrapStart = 4294967296 - grace // 2
+clock = wrapStart
 report(7, 'WEAPON_PISTOL')
 -- The deadline is already past the wrap while the clock is not: a raw comparison calls that "due".
-clock = clock + 1000; P.processWeaponSuspicions()
+clock = clock + grace // 4; P.processWeaponSuspicions()
 check('wrapped deadline: a tick before the wrap is not early', #bans, 0)
-clock = (4294967296 - 3000 + grace - 1) % 4294967296; P.processWeaponSuspicions()
+clock = (wrapStart + grace - 1) % 4294967296; P.processWeaponSuspicions()
 check('wrapped deadline: not early', #bans, 0)
 clock = (clock + 1) % 4294967296; P.processWeaponSuspicions()
 check('wrapped deadline: reached', #bans, 1)
