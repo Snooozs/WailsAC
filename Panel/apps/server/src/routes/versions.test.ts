@@ -16,7 +16,9 @@ vi.mock("../lib/license-access.js", () => ({
   hasActiveAccessibleLicense: hasActiveAccessibleLicenseMock,
 }));
 
-import { versionsRouter } from "./versions.js";
+import AdmZip from "adm-zip";
+
+import { DOWNLOAD_GUIDE_FILE, DOWNLOAD_RESOURCE_FOLDER, downloadGuideText, versionsRouter } from "./versions.js";
 
 let server: Server | null = null;
 afterEach(async () => {
@@ -131,6 +133,43 @@ describe("resource download entitlement", () => {
       },
       select: { id: true },
     });
+  });
+
+  it("packs every file into a Wails folder and adds the install guide next to it", async () => {
+    dbMock.license.findFirst.mockResolvedValue({ id: "license-1" });
+    dbMock.versionBundle.findUnique.mockResolvedValue({
+      files: [
+        { path: "fxmanifest.lua", contentBase64: Buffer.from("version '0.2.21'").toString("base64") },
+        { path: "stuff/server/server.lua", contentBase64: Buffer.from("server").toString("base64") },
+      ],
+    });
+    const response = await fetch(`${await startServer()}/versions/download`);
+    expect(response.status).toBe(200);
+    const zip = new AdmZip(Buffer.from(await response.arrayBuffer()));
+    const names = zip.getEntries().map((entry) => entry.entryName).sort();
+    expect(names).toEqual([DOWNLOAD_GUIDE_FILE, "Wails/fxmanifest.lua", "Wails/stuff/server/server.lua"].sort());
+    // Whatever the ZIP tool does (extract here, or into a folder named after the ZIP), a folder named
+    // Wails comes out. Nothing may sit loose next to it except the guide.
+    expect(names.filter((name) => !name.startsWith(`${DOWNLOAD_RESOURCE_FOLDER}/`))).toEqual([DOWNLOAD_GUIDE_FILE]);
+    expect(zip.readAsText("Wails/fxmanifest.lua")).toBe("version '0.2.21'");
+    expect(zip.readFile("Wails/stuff/server/server.lua")?.toString("utf8")).toBe("server");
+  });
+
+  it("writes a guide that carries the exact server.cfg lines in both languages", () => {
+    const guide = downloadGuideText("0.5.1");
+    expect(guide.startsWith("﻿Wails Anticheat v0.5.1 - installation")).toBe(true);
+    const cfg = [
+      "add_ace resource.Wails command allow",
+      'add_unsafe_child_process_permission "Wails"',
+      'add_unsafe_worker_permission "Wails"',
+      "ensure Wails",
+    ].map((line) => `   ${line}`).join("\r\n");
+    expect(guide.split(cfg)).toHaveLength(3);
+    expect(guide).toContain("resources/Wails/fxmanifest.lua");
+    expect(guide).toContain("wails status");
+    expect(guide).toContain("Deutsch");
+    expect(guide.replace(/\r\n/g, "")).not.toMatch(/[\r\n]/);
+    for (const line of guide.split("\r\n")) expect(line.length).toBeLessThanOrEqual(110);
   });
 
   it("refuses a stored release containing an archive traversal path", async () => {

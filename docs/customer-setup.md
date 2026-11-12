@@ -9,7 +9,8 @@ full guide is on the docs page of the website.
 ## Requirements
 
 - A FiveM server (FXServer artifact version **14317 or newer**).
-- **OneSync enabled** (`set onesync on` in `server.cfg`). Wails does not work without it.
+- **OneSync enabled** (`set onesync on` in `server.cfg`, or the OneSync setting in txAdmin).
+  FXServer does not start Wails without it.
 - A Wails account with a redeemed license (see “Redeem a license” below).
 
 ## 1. Redeem a license
@@ -32,8 +33,10 @@ of your FXServer must exactly match the IP stored on the license:
 
 ## 3. Install the resource
 
-1. Copy the `Wails` directory into your server's `resources/` directory. Keep the folder named
-   exactly `Wails`.
+1. The download ZIP contains a folder named `Wails` and a `READ-ME-FIRST.txt` with these same
+   steps. Copy the `Wails` folder into your server's `resources/` directory, so that
+   `resources/Wails/fxmanifest.lua` exists. Keep the folder named exactly `Wails` (capital W): not
+   `wails`, not `Wails-main`, not the name of the ZIP, and not a `Wails` folder inside another one.
 2. Add this to `server.cfg`, above `ensure Wails`:
    ```
    add_ace resource.Wails command allow
@@ -45,8 +48,13 @@ of your FXServer must exactly match the IP stored on the license:
 3. Restart FXServer completely. The permissions are applied when the server process starts, so
    restarting only the resource is not sufficient after adding them.
 
-When the connection succeeds, Wails prints its version and connection state to the console. If the
-resource does not connect, see **Troubleshooting** below.
+When the connection succeeds, Wails prints `Anticheat started successfully.` to the console. If
+something is missing, the console says what and how to fix it, and repeats that every few minutes
+until it is fixed.
+
+At any time, type `wails status` into the server console. It prints a checklist (folder name,
+`server.cfg` lines, license server, ban list, script integration) and the one next step. Paste that
+output into a support ticket if you need help.
 
 ## What happens automatically
 
@@ -64,12 +72,20 @@ resource does not connect, see **Troubleshooting** below.
 
 ## Troubleshooting
 
-- **`no_license_for_ip` / no connection:** The server IP is missing or incorrect in the panel.
-  Enter the IP printed in the console under **Server Details** for the license.
+- **Not sure what is wrong:** type `wails status` into the server console.
+- **FXServer cannot find the resource `Wails`:** there is no folder `resources/Wails` with
+  `fxmanifest.lua` directly inside. The folder has another name or sits inside a second `Wails`
+  folder. Wails itself cannot print anything in this case, because it never starts.
+- **FXServer reports a missing dependency of Wails (`/onesync` or `/server:14317`):** OneSync is
+  off, or the FXServer artifact is older than 14317. FXServer does not start Wails until that is
+  fixed.
+- **The console says the folder has the wrong name / the resource was renamed:** rename the folder
+  to exactly `Wails`, keep `ensure Wails`, and restart the server.
+- **`no_license_for_ip` / "not linked to a license":** The server IP is missing or incorrect in the
+  panel. Enter the IP printed in the console under **Server Details** for the license. Wails
+  connects by itself a few seconds after you save; no restart is needed.
 - **`Could not reach the license server`:** The server cannot reach the Wails backend. Allow
   outbound HTTPS and WebSocket connections to the Wails backend and give it a moment.
-- **Wails connects, but player data or the map remain empty:** OneSync is not enabled. Add
-  `set onesync on` to `server.cfg`.
 - **`required server.cfg permissions are missing`:** Add all three permission lines shown in
   step 3 before `ensure Wails`, then restart FXServer completely. Protection stays closed until
   they are in place.

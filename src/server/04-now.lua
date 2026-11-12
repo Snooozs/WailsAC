@@ -2224,6 +2224,7 @@ WailsSessionSecurityPrivate.printCommandHelp = function()
     return WailsSessionSecurityPrivate.writeCommandOutput({
         ('Wails Anticheat v%s'):format(WAILS_VERSION),
         'wails help',
+        'wails status',
         'wails version',
         'wails ban <serverId> [reason]',
         'wails unban <banId>',
@@ -2292,12 +2293,50 @@ WailsSessionSecurityPrivate.runManualBanCommand = function(args, usageCommand)
     return true
 end
 
+WailsSessionSecurityPrivate.printStatus = function()
+    local P = WailsSessionSecurityPrivate
+    local connectedOk, connected = pcall(function() return ingress():wailsIsConnected() end)
+    local enabledDetections = 0
+    for _, on in pairs(detectionConfig) do
+        if on == true then enabledDetections = enabledDetections + 1 end
+    end
+    local gateText = P.supportGateText(P.protectionGateReason)
+    if gateText == P.supportGateText('') then gateText = nil end
+    local lines, healthy = P.setupReport({
+        version = WAILS_VERSION,
+        resourceName = resourceName,
+        permissionsReady = P.requiredServerPermissionsReady == true,
+        connected = connectedOk and connected == true,
+        sessionMode = P.controlPlaneSessionMode,
+        blocker = P.setupState.blocker,
+        gateOpen = protectionGateOpen == true,
+        gateText = gateText,
+        banListLoaded = banListLoaded == true,
+        installerState = P.sharedInstallerAdmissionState,
+        updatePending = P.updatePending == true,
+        offline = OFFLINE_STATE.active == true,
+        enabledDetections = enabledDetections,
+        players = #GetPlayers(),
+    })
+    local severity = healthy and 'info' or 'warning'
+    for first = 1, #lines, 12 do
+        local chunk = {}
+        for index = first, math.min(first + 11, #lines) do chunk[#chunk + 1] = lines[index] end
+        P.writeCommandOutput(chunk, severity)
+    end
+    return healthy
+end
+
 RegisterCommand('wails', function(source, args)
     if source ~= 0 then return end
     args = type(args) == 'table' and args or {}
     local command = type(args[1]) == 'string' and args[1]:lower() or 'help'
     if command == '' or command == 'help' then
         WailsSessionSecurityPrivate.printCommandHelp()
+        return
+    end
+    if command == 'status' then
+        WailsSessionSecurityPrivate.printStatus()
         return
     end
     if command == 'version' then

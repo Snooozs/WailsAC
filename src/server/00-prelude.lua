@@ -53,7 +53,30 @@ do
 end
 
 if not trustedIsPrincipalAceAllowed('resource.Wails', 'command') then
-    print('[Wails] Wails is stopping: add_ace resource.Wails command allow must exist before "ensure Wails" in server.cfg.')
+    do
+        local reminders = 0
+        local function announce()
+            if resourceName ~= 'Wails' then
+                print(('[Wails] This folder is named "%s". Wails only runs from a folder named exactly "Wails" (capital W): rename it first.'):format(
+                    (tostring(resourceName):gsub('[%c"]', '?'):sub(1, 64))
+                ))
+            end
+            print('[Wails] Wails is stopping: add_ace resource.Wails command allow must exist before "ensure Wails" in server.cfg.')
+            print('[Wails] Put these three lines above "ensure Wails" in server.cfg:')
+            print('[Wails]   add_ace resource.Wails command allow')
+            print('[Wails]   add_unsafe_child_process_permission "Wails"')
+            print('[Wails]   add_unsafe_worker_permission "Wails"')
+            print('[Wails] Then restart the whole server (stop and start FXServer, or "Restart Server" in txAdmin). Restarting only the resource is not enough.')
+        end
+        local function remind()
+            reminders = reminders + 1
+            print('[Wails] Reminder: Wails is not protecting this server yet.')
+            announce()
+            Citizen.SetTimeout(reminders < 4 and 300000 or 1800000, remind)
+        end
+        announce()
+        Citizen.SetTimeout(60000, remind)
+    end
     AddEventHandler('playerConnecting', function(_, _, deferrals)
         deferrals.defer()
         Wait(0)

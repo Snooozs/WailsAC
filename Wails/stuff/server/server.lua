@@ -53,7 +53,30 @@ do
 end
 
 if not trustedIsPrincipalAceAllowed('resource.Wails', 'command') then
-    print('[Wails] Wails is stopping: add_ace resource.Wails command allow must exist before "ensure Wails" in server.cfg.')
+    do
+        local reminders = 0
+        local function announce()
+            if resourceName ~= 'Wails' then
+                print(('[Wails] This folder is named "%s". Wails only runs from a folder named exactly "Wails" (capital W): rename it first.'):format(
+                    (tostring(resourceName):gsub('[%c"]', '?'):sub(1, 64))
+                ))
+            end
+            print('[Wails] Wails is stopping: add_ace resource.Wails command allow must exist before "ensure Wails" in server.cfg.')
+            print('[Wails] Put these three lines above "ensure Wails" in server.cfg:')
+            print('[Wails]   add_ace resource.Wails command allow')
+            print('[Wails]   add_unsafe_child_process_permission "Wails"')
+            print('[Wails]   add_unsafe_worker_permission "Wails"')
+            print('[Wails] Then restart the whole server (stop and start FXServer, or "Restart Server" in txAdmin). Restarting only the resource is not enough.')
+        end
+        local function remind()
+            reminders = reminders + 1
+            print('[Wails] Reminder: Wails is not protecting this server yet.')
+            announce()
+            Citizen.SetTimeout(reminders < 4 and 300000 or 1800000, remind)
+        end
+        announce()
+        Citizen.SetTimeout(60000, remind)
+    end
     AddEventHandler('playerConnecting', function(_, _, deferrals)
         deferrals.defer()
         Wait(0)
@@ -4619,6 +4642,257 @@ function WailsSessionSecurityPrivate.emitSupportNotice(category, message)
     return WailsSessionSecurityPrivate.emitPanelLog('warning', category, message)
 end
 
+-- BEGIN setup guidance
+WailsSessionSecurityPrivate.setupState = { blocker = nil }
+WailsSessionSecurityPrivate.setupRemindDelaysMs = { 60000, 300000, 300000, 300000 }
+WailsSessionSecurityPrivate.setupRemindLaterMs = 1800000
+WailsSessionSecurityPrivate.setupRefusalCodes = {
+    no_license_for_ip = 'no_license_for_ip',
+    license_expired = 'license_expired',
+    license_banned = 'license_banned',
+    protocol_upgrade_required = 'resource_outdated',
+    policy_schema_upgrade_required = 'resource_outdated',
+    auth_protocol_malformed = 'resource_outdated',
+}
+WailsSessionSecurityPrivate.setupSessionCodes = {
+    no_license_for_ip = true,
+    license_expired = true,
+    license_banned = true,
+    resource_outdated = true,
+    license_server_unreachable = true,
+}
+WailsSessionSecurityPrivate.setupFullRestartLine =
+    'Restart the whole server (stop and start FXServer, or "Restart Server" in txAdmin). Restarting only the resource is not enough.'
+
+function WailsSessionSecurityPrivate.setupFolderLabel(name)
+    local label = tostring(name or ''):gsub('[%c"]', '?')
+    if #label > 64 then label = label:sub(1, 64) end
+    return label
+end
+
+function WailsSessionSecurityPrivate.setupLines(code, detail)
+    local P = WailsSessionSecurityPrivate
+    if code == 'folder_name' then
+        return {
+            ('This folder is named "%s". Wails only runs from a folder named exactly "Wails" (capital W).'):format(
+                P.setupFolderLabel(detail)
+            ),
+            '  1. Stop the server.',
+            '  2. Rename the folder to Wails, so that resources/Wails/fxmanifest.lua exists.',
+            '  3. Keep "ensure Wails" in server.cfg and start the server again.',
+        }
+    elseif code == 'permissions' then
+        local lines = { 'server.cfg is missing lines that Wails needs. Put them above "ensure Wails":' }
+        for line in tostring(detail or ''):gmatch('[^\n]+') do
+            if #lines < 4 then lines[#lines + 1] = '  ' .. line end
+        end
+        lines[#lines + 1] = 'Then: ' .. P.setupFullRestartLine
+        return lines
+    elseif code == 'restart_required' then
+        return {
+            'server.cfg is complete, but the new lines are not active yet.',
+            P.setupFullRestartLine,
+        }
+    elseif code == 'no_license_for_ip' then
+        return {
+            'This server is not linked to a Wails license yet.',
+            '  1. Open https://wailsac.eu and sign in.',
+            '  2. Open your server and go to Server Details.',
+            ('  3. Enter this as Server IP, without a port: %s'):format(tostring(detail or 'unknown')),
+            'Wails connects by itself a few seconds after you save. No restart needed.',
+        }
+    elseif code == 'license_expired' then
+        return {
+            'The Wails license of this server has expired. Players cannot join until it is active again.',
+            'Check the license at https://wailsac.eu or open a ticket on the Wails Discord.',
+            'Wails connects by itself once the license is active. No restart needed.',
+        }
+    elseif code == 'license_banned' then
+        return {
+            'The Wails license of this server is suspended. Players cannot join.',
+            'Only Wails support can lift a suspension: open a ticket on the Wails Discord.',
+        }
+    elseif code == 'resource_outdated' then
+        return {
+            'This copy of Wails is too old for the license server.',
+            'Wails tries to update itself. If this message keeps coming back, download the latest version',
+            'at https://wailsac.eu/dashboard/download and replace the Wails folder with it.',
+        }
+    elseif code == 'license_server_unreachable' then
+        return {
+            'Wails cannot reach its license server from this machine.',
+            'Check that this server may open outgoing HTTPS connections (firewall or hoster).',
+            'Wails keeps retrying by itself. No restart needed.',
+        }
+    end
+    return {}
+end
+
+function WailsSessionSecurityPrivate.setupNote(code, detail, announce)
+    local P = WailsSessionSecurityPrivate
+    if type(code) ~= 'string' then return false end
+    detail = detail ~= nil and tostring(detail) or nil
+    local current = P.setupState.blocker
+    if current and current.code == code and current.detail == detail then return false end
+    P.setupState.blocker = { code = code, detail = detail, since = GetGameTimer(), reminders = 0 }
+    if announce == true then
+        for _, line in ipairs(P.setupLines(code, detail)) do logWarn(line) end
+    end
+    return true
+end
+
+function WailsSessionSecurityPrivate.setupClear(code)
+    local P = WailsSessionSecurityPrivate
+    local blocker = P.setupState.blocker
+    if not blocker then return false end
+    if code == nil then
+        if not P.setupSessionCodes[blocker.code] then return false end
+    elseif blocker.code ~= code then
+        return false
+    end
+    P.setupState.blocker = nil
+    return true
+end
+
+function WailsSessionSecurityPrivate.setupRefusal(failure)
+    local P = WailsSessionSecurityPrivate
+    if type(failure) ~= 'table' then return false end
+    local code = P.setupRefusalCodes[tostring(failure.errorCode or '')]
+    if not code then return false end
+    local detail = nil
+    if code == 'no_license_for_ip' then
+        detail = tostring(failure.callerIp or '')
+        if #detail < 2 or #detail > 45 or detail:find('[^%x:%.]') then detail = 'unknown' end
+    end
+    P.setupNote(code, detail, true)
+    return true
+end
+
+function WailsSessionSecurityPrivate.setupRemind(now)
+    local P = WailsSessionSecurityPrivate
+    local blocker = P.setupState.blocker
+    if not blocker then return false end
+    local delay = P.setupRemindDelaysMs[blocker.reminders + 1] or P.setupRemindLaterMs
+    if P.timerElapsed(now, blocker.remindedAt or blocker.since) < delay then return false end
+    blocker.remindedAt = now
+    blocker.reminders = blocker.reminders + 1
+    logWarn('Reminder: Wails is not protecting this server yet. Type "wails status" for a checklist.')
+    for _, line in ipairs(P.setupLines(blocker.code, blocker.detail)) do logWarn(line) end
+    return true
+end
+
+function WailsSessionSecurityPrivate.setupJoinHint()
+    if WailsSessionSecurityPrivate.setupState.blocker == nil then return '' end
+    return '\nServer owner: type "wails status" in the server console.'
+end
+
+function WailsSessionSecurityPrivate.setupReport(facts)
+    local P = WailsSessionSecurityPrivate
+    facts = type(facts) == 'table' and facts or {}
+    local lines = { ('Wails Anticheat v%s - status'):format(tostring(facts.version or '?')) }
+    local steps = nil
+    local function add(mark, text) lines[#lines + 1] = ('[%s] %s'):format(mark, text) end
+    local blocker = type(facts.blocker) == 'table' and facts.blocker or nil
+    local blockerCode = blocker and blocker.code or nil
+    local folderOk = facts.resourceName == 'Wails'
+
+    if folderOk then
+        add('OK', 'Folder name is Wails')
+    else
+        add('!!', ('Folder is named "%s", it has to be "Wails"'):format(P.setupFolderLabel(facts.resourceName)))
+        steps = P.setupLines('folder_name', facts.resourceName)
+    end
+
+    if facts.permissionsReady == true then
+        add('OK', 'server.cfg lines are in place')
+    elseif blockerCode == 'permissions' then
+        add('!!', 'server.cfg is missing lines that Wails needs')
+        steps = steps or P.setupLines(blockerCode, blocker.detail)
+    elseif blockerCode == 'restart_required' then
+        add('!!', 'server.cfg is complete, but the server was not restarted fully yet')
+        steps = steps or P.setupLines(blockerCode, blocker.detail)
+    else
+        add('..', 'server.cfg lines: not checked yet')
+    end
+
+    local connected = facts.connected == true
+    if connected and facts.sessionMode == 'update_only' then
+        add('!!', 'Connected, but this copy of Wails is outdated and only receives its update')
+    elseif connected then
+        add('OK', 'Connected to the license server')
+    elseif blockerCode == 'no_license_for_ip' then
+        add('!!', ('Not linked to a license yet (this server\'s IP: %s)'):format(tostring(blocker.detail or 'unknown')))
+    elseif blockerCode == 'license_expired' then
+        add('!!', 'The license of this server has expired')
+    elseif blockerCode == 'license_banned' then
+        add('!!', 'The license of this server is suspended')
+    elseif blockerCode == 'resource_outdated' then
+        add('!!', 'This copy of Wails is too old for the license server')
+    elseif blockerCode == 'license_server_unreachable' then
+        add('!!', 'The license server cannot be reached from this machine')
+    elseif not folderOk or facts.permissionsReady ~= true then
+        add('..', 'License server: waits for the points above')
+    else
+        add('..', 'License server: connecting')
+    end
+    if not connected and blockerCode and P.setupSessionCodes[blockerCode] then
+        steps = steps or P.setupLines(blockerCode, blocker.detail)
+    end
+
+    local restartPending = false
+    if connected then
+        add(facts.banListLoaded == true and 'OK' or '..',
+            facts.banListLoaded == true and 'Ban list is loaded' or 'Ban list is loading')
+        local installerState = facts.installerState
+        if installerState == 'strict_ready' or installerState == 'compatibility_ready' then
+            add('OK', 'Script integration is ready')
+        elseif installerState == 'restart_pending' then
+            restartPending = true
+            add('!!', 'Script integration changed files; the server needs one full restart')
+        else
+            add('..', 'Script integration is being prepared')
+        end
+        if facts.updatePending == true then
+            restartPending = true
+            add('!!', 'An update was installed; the server needs one full restart')
+        end
+        if facts.sessionMode == 'full' and type(facts.enabledDetections) == 'number' then
+            if facts.enabledDetections < 1 then
+                add('!!', 'No detection is switched on. Open Configuration in the dashboard.')
+            else
+                add('OK', ('%d detection(s) switched on in the dashboard'):format(facts.enabledDetections))
+            end
+        end
+    end
+
+    if facts.gateOpen == true then
+        lines[#lines + 1] = ('Protection is ACTIVE. %d player(s) online.'):format(tonumber(facts.players) or 0)
+        if facts.offline == true then
+            lines[#lines + 1] = 'The connection to the license server is interrupted right now; Wails is reconnecting.'
+        end
+        return lines, true
+    end
+
+    lines[#lines + 1] = 'Protection is NOT active. Players cannot join until this is fixed.'
+    if not steps then
+        if restartPending then
+            steps = { P.setupFullRestartLine }
+        else
+            if type(facts.gateText) == 'string' and facts.gateText ~= '' then
+                lines[#lines + 1] = 'Reason: ' .. facts.gateText
+            end
+            steps = {
+                'Wait a minute and type "wails status" again.',
+                'If nothing changes, open a ticket on the Wails Discord and paste this output.',
+            }
+        end
+    end
+    lines[#lines + 1] = 'What to do:'
+    for _, line in ipairs(steps) do lines[#lines + 1] = line end
+    return lines, false
+end
+-- END setup guidance
+
 AddEventHandler(Wails.internalEvent('wails:internal:result'), function(capability, requestId, resultJson)
     if not isTrustedInternalEvent(capability) then
         logDev('blocked untrusted wails:internal:result event')
@@ -5977,12 +6251,14 @@ local function checkRequiredServerPermissions()
         logWarn('Protection remains closed until txAdmin completes the automatic FXServer restart.')
     elseif workerPermissionReadyAfterRestart then
         logWarn('The worker permission is written but is not active. Restart the complete FXServer process manually.')
+        pcall(WailsSessionSecurityPrivate.setupNote, 'restart_required', nil, false)
     else
         logWarn('Wails cannot start until these lines exist before "ensure Wails" in server.cfg:')
         for _, line in ipairs(missing) do
             logWarn('  ' .. line)
         end
         logWarn('Restart FXServer after updating server.cfg. A resource restart alone is not sufficient.')
+        pcall(WailsSessionSecurityPrivate.setupNote, 'permissions', table.concat(missing, '\n'), false)
     end
     return false
 end
@@ -6046,6 +6322,8 @@ local function connect()
     end, 12000, WAILS_VERSION)
 
     if not result.ok then
+        local setupOk, setupAnnounced = pcall(WailsSessionSecurityPrivate.setupRefusal, result)
+        if setupOk and setupAnnounced == true then result.setupAnnounced = true end
         local retryAfterMs = tonumber(result.retryAfterMs)
         if retryAfterMs
             and retryAfterMs >= 250
@@ -6121,6 +6399,7 @@ local function connect()
     WailsSessionSecurityPrivate.controlPlaneConnectionEpoch =
         WailsSessionSecurityPrivate.controlPlaneConnectionEpoch + 1
     WailsSessionSecurityPrivate.requestedReconnectDelayMs = 0
+    pcall(WailsSessionSecurityPrivate.setupClear)
 
     logDev('connected; policy contents were dumped by the accepted snapshot above')
     if not hasConnectedBefore then
@@ -6202,6 +6481,7 @@ end
 
 local function logInitialConnectFailure(failure)
     failure = type(failure) == 'table' and failure or {}
+    if failure.setupAnnounced == true then return end
     local errorCode = tostring(failure.errorCode or '')
 
     if errorCode == 'no_license_for_ip' then
@@ -8124,7 +8404,15 @@ local WailsTitle = [[
 end
 
 CreateThread(function()
+    while true do
+        Wait(15000)
+        pcall(WailsSessionSecurityPrivate.setupRemind, GetGameTimer())
+    end
+end)
+
+CreateThread(function()
     if resourceName ~= 'Wails' then
+        pcall(WailsSessionSecurityPrivate.setupNote, 'folder_name', resourceName, true)
         reportServerTamper('resource renamed to "' .. tostring(resourceName) .. '"')
         return
     end
@@ -8269,6 +8557,7 @@ CreateThread(function()
                     logWarn(('Still no answer from the license server after %d seconds - check the outbound network connection of this server.'):format(
                         math.floor(BOOT_TRANSPORT_GRACE_MS / 1000)
                     ))
+                    pcall(WailsSessionSecurityPrivate.setupNote, 'license_server_unreachable', nil, false)
                 end
                 local jitterMax = math.floor(recoveryBackoffMs / 4)
                 local requestedDelayMs =
@@ -9603,7 +9892,9 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
     Wait(0)
 
     if not WailsSessionSecurityPrivate.isProtectionReadyForAdmission(true) then
-        deferrals.done('[WailsAC] This server is temporarily unavailable because its protection service cannot be verified. Please try again shortly.')
+        local hintOk, hint = pcall(WailsSessionSecurityPrivate.setupJoinHint)
+        deferrals.done('[WailsAC] This server is temporarily unavailable because its protection service cannot be verified. Please try again shortly.'
+            .. ((hintOk and type(hint) == 'string') and hint or ''))
         return
     end
 
@@ -14411,6 +14702,7 @@ WailsSessionSecurityPrivate.printCommandHelp = function()
     return WailsSessionSecurityPrivate.writeCommandOutput({
         ('Wails Anticheat v%s'):format(WAILS_VERSION),
         'wails help',
+        'wails status',
         'wails version',
         'wails ban <serverId> [reason]',
         'wails unban <banId>',
@@ -14479,12 +14771,50 @@ WailsSessionSecurityPrivate.runManualBanCommand = function(args, usageCommand)
     return true
 end
 
+WailsSessionSecurityPrivate.printStatus = function()
+    local P = WailsSessionSecurityPrivate
+    local connectedOk, connected = pcall(function() return ingress():wailsIsConnected() end)
+    local enabledDetections = 0
+    for _, on in pairs(detectionConfig) do
+        if on == true then enabledDetections = enabledDetections + 1 end
+    end
+    local gateText = P.supportGateText(P.protectionGateReason)
+    if gateText == P.supportGateText('') then gateText = nil end
+    local lines, healthy = P.setupReport({
+        version = WAILS_VERSION,
+        resourceName = resourceName,
+        permissionsReady = P.requiredServerPermissionsReady == true,
+        connected = connectedOk and connected == true,
+        sessionMode = P.controlPlaneSessionMode,
+        blocker = P.setupState.blocker,
+        gateOpen = protectionGateOpen == true,
+        gateText = gateText,
+        banListLoaded = banListLoaded == true,
+        installerState = P.sharedInstallerAdmissionState,
+        updatePending = P.updatePending == true,
+        offline = OFFLINE_STATE.active == true,
+        enabledDetections = enabledDetections,
+        players = #GetPlayers(),
+    })
+    local severity = healthy and 'info' or 'warning'
+    for first = 1, #lines, 12 do
+        local chunk = {}
+        for index = first, math.min(first + 11, #lines) do chunk[#chunk + 1] = lines[index] end
+        P.writeCommandOutput(chunk, severity)
+    end
+    return healthy
+end
+
 RegisterCommand('wails', function(source, args)
     if source ~= 0 then return end
     args = type(args) == 'table' and args or {}
     local command = type(args[1]) == 'string' and args[1]:lower() or 'help'
     if command == '' or command == 'help' then
         WailsSessionSecurityPrivate.printCommandHelp()
+        return
+    end
+    if command == 'status' then
+        WailsSessionSecurityPrivate.printStatus()
         return
     end
     if command == 'version' then

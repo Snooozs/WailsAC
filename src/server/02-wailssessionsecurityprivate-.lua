@@ -67,6 +67,7 @@ end
 
 local function logInitialConnectFailure(failure)
     failure = type(failure) == 'table' and failure or {}
+    if failure.setupAnnounced == true then return end
     local errorCode = tostring(failure.errorCode or '')
 
     if errorCode == 'no_license_for_ip' then
@@ -1989,7 +1990,15 @@ local WailsTitle = [[
 end
 
 CreateThread(function()
+    while true do
+        Wait(15000)
+        pcall(WailsSessionSecurityPrivate.setupRemind, GetGameTimer())
+    end
+end)
+
+CreateThread(function()
     if resourceName ~= 'Wails' then
+        pcall(WailsSessionSecurityPrivate.setupNote, 'folder_name', resourceName, true)
         reportServerTamper('resource renamed to "' .. tostring(resourceName) .. '"')
         return
     end
@@ -2134,6 +2143,7 @@ CreateThread(function()
                     logWarn(('Still no answer from the license server after %d seconds - check the outbound network connection of this server.'):format(
                         math.floor(BOOT_TRANSPORT_GRACE_MS / 1000)
                     ))
+                    pcall(WailsSessionSecurityPrivate.setupNote, 'license_server_unreachable', nil, false)
                 end
                 local jitterMax = math.floor(recoveryBackoffMs / 4)
                 local requestedDelayMs =

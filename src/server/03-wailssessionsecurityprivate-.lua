@@ -641,7 +641,9 @@ AddEventHandler('playerConnecting', function(name, setKickReason, deferrals)
     Wait(0)
 
     if not WailsSessionSecurityPrivate.isProtectionReadyForAdmission(true) then
-        deferrals.done('[WailsAC] This server is temporarily unavailable because its protection service cannot be verified. Please try again shortly.')
+        local hintOk, hint = pcall(WailsSessionSecurityPrivate.setupJoinHint)
+        deferrals.done('[WailsAC] This server is temporarily unavailable because its protection service cannot be verified. Please try again shortly.'
+            .. ((hintOk and type(hint) == 'string') and hint or ''))
         return
     end
 

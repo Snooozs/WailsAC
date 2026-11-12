@@ -31,6 +31,7 @@ const DOCS_NAV = [
 
 const COMMANDS = [
   ["wails help", "Every command, plus the running resource version. Bare `wails` prints the same."],
+  ["wails status", "A checklist of this installation: what is in place, what is missing, and the one next step."],
   ["wails version", "The running resource version."],
   ["wails ban <serverId> [reason]", "Bans a connected player and returns the Ban ID."],
   ["wails unban <banId>", "Lifts a ban and refreshes the local ban cache immediately."],
@@ -168,9 +169,9 @@ export default function DocsPage() {
             <div className="g2">
               {[
                 ["1", "Redeem and pin the IP", "Redeem your license in the Panel, open Server Details and enter the exact public IP your FXServer connects from. This is what matches a running server to its license."],
-                ["2", "Download", "Download the latest release and extract it once as resources/Wails, so the manifest sits at resources/Wails/fxmanifest.lua."],
+                ["2", "Download", "Download the latest release. The ZIP contains a folder named Wails: copy that folder into resources, so the manifest sits at resources/Wails/fxmanifest.lua."],
                 ["3", "Configure", "Add the three lines below to server.cfg, above ensure Wails."],
-                ["4", "Start", "Start FXServer. Wails authenticates on boot and prints its version and connection state to the console."],
+                ["4", "Start", "Restart FXServer completely. Wails prints its version and connection state to the console, and says what to do if something is missing. Type wails status for a checklist."],
               ].map(([step, title, body]) => (
                 <div key={step} className="dcard">
                   <div className="top">
@@ -475,7 +476,10 @@ end`}</CodeBlock>
           >
             <div className="dlist t">
               {[
-                ["No license for this IP", "Put the caller IP that Wails printed on the right license under Server Details. A first request never binds itself to a license automatically."],
+                ["Not sure what is wrong", "Type wails status into the server console. It lists what is in place, what is missing and the next step. Paste its output into a support ticket."],
+                ["FXServer cannot find the resource Wails", "There is no folder resources/Wails with fxmanifest.lua directly inside it. Look for a different folder name (wails, Wails-v..., Wails-main) or a Wails folder inside another Wails folder, and fix the name. The folder has to be named exactly Wails."],
+                ["FXServer cannot find a dependency of Wails", "FXServer names /onesync or /server:14317 in that message and does not start Wails at all. Switch OneSync on (txAdmin settings, or set onesync on in server.cfg), or update the FXServer artifacts to build 14317 or newer."],
+                ["No license for this IP", "Put the caller IP that Wails printed on the right license under Server Details. A first request never binds itself to a license automatically. Wails connects by itself a few seconds after you save; no restart is needed."],
                 ["Protocol or policy upgrade required", "Install the latest release. Until the upgrade succeeds the server can only receive an update."],
                 ["License server unavailable", "Check outbound HTTPS and WebSocket connectivity and give it a moment. Repeated restarts run into the authentication rate limit and slow the recovery down. If the connection drops while players are online, Wails keeps them in the game for two minutes and queues any ban made in the meantime. If it has not come back by then, protection can no longer be verified and every player is removed with \"Server protection is temporarily unavailable\"; new joins wait until the connection and the ban list are back."],
                 ["Required permission missing", "Put all three capability lines above ensure Wails and restart the whole FXServer process."],
