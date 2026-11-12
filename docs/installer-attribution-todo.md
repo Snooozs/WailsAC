@@ -83,8 +83,11 @@ Fragen, an denen alles hängt:
    Erzeugungs-Witness zu spät (`creation witness arrived N ms late`)?
 5. Lädt der mit dem Wails Obfuscator gebaute `shared.lua` in jeder Kundenresource wie vorher?
 
-Gelaufen am 2026-11-12: `diff-shared-real-lua.mjs` (identisch, auch nach den neuen Hooks) und
-`trace-natives-diff.mjs`. Nicht messbar ohne Client: die Kosten der 22 neuen Hooks pro Resource.
+Gelaufen am 2026-11-12: `diff-shared-real-lua.mjs` (identisch, auch nach den neuen Hooks),
+`trace-natives-diff.mjs`, und `bench:client`/`bench:server` gegen den Stand vor B3 (`f912d56b`, 60 s, 32 Spieler
+am Server, kein Ban, kein Kick): virtualisierte Instruktionen pro Sekunde Client 36.724 → 36.923 (+0,5 %), Server
+258.315 → 257.927 (−0,2 %), beides im Rauschen. Der Bench sieht `shared.lua` im Client nicht: die Kosten der 22
+neuen Hooks und der zehn Ankündigungs-Wrapper pro Resource sind ohne echten Client nicht messbar.
 
 ### 2. Entscheidungen nach dem Livetest
 

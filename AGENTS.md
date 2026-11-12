@@ -2560,6 +2560,14 @@ deployed/getestet.
   `test-shared-installer.mjs` gleicht Lua, JS und Client ab. Serverseitige Instrumentierung ist
   unverändert. Entfernt wurden außerdem die nie gelesene Textur-Autorisierung
   (`UpdateInstalledTextureAuthorization`/`IsInstalledTextureAllowed`) und der tote Intent-Zweig.
+- **Zwei lesende Client-Kanäle seit 2026-11-12, keine Grants.** Der Halter-Spiegel (`installed_holder`) und die
+  angekündigten Intents (`installed_intent`) erzeugen weder Grant noch Persistent-State noch Entity-Intent und
+  zählen deshalb nicht zu den vier Ausnahmen des nächsten Eintrags. Sie sind aber Client-Aussagen, die ein
+  Server-Urteil entschuldigen (Spiegel) bzw. um 1,5 s aufschieben und zurückziehen (Fremdziel). Regeln, Grenzen und
+  Restrisiko stehen bei „Halter-Spiegel zum Server“ und „Angekündigte Client-Intents“. Wer einen dritten solchen
+  Kanal baut, bindet ihn genauso: Connection-Epoch, integrierte laufende Resource beim Schreiben und beim Lesen,
+  Obergrenze pro Spieler, Ablaufzeit, log-only bei Überlauf, eigener Schalter, und nie von Treffer-, Spawn- oder
+  Injection-Lanes gelesen.
 - **Client-Beobachtungen erzeugen weiterhin keinen Action-Grant — mit genau vier Ausnahmen, jede
   einzeln vom Owner freigegeben.** Nur eine serverseitige `ObserveInstalledAction`
   erzeugt einen Grant; der Client-Pfad (`wails:installedActionObservation`) bleibt Telemetrie und
