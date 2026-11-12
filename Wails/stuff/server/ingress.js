@@ -3885,6 +3885,9 @@ const WailsTransportV2 = (() => {
         // its ICE candidates in batches of up to eight). Over budget is a drop and a log line in
         // server.lua, never a session replacement for a staff member.
         ingame_admin: Object.freeze({ maxBytes: 96 * 1024, burst: 40 }),
+        // Holder mirror: one short record per set or release, coalesced once a second and capped at
+        // 30 per minute by client.lua. The burst must stay above that cap, an overflow replaces the session.
+        installed_holder: Object.freeze({ maxBytes: 2 * 1024, burst: 40 }),
     });
     const MAX_UINT64 = (1n << 64n) - 1n;
     // Keep carrier names within conservative lengths while retaining distinct lanes for selective
