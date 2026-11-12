@@ -1,5 +1,35 @@
 # TODO
 
+- [ ] **Panel-Sprachen im echten Dashboard ansehen (Stand 2026-11-12, vor dem Deploy).** Gesehen wurden nur `/login`
+      und `/docs` (Deutsch, Russisch, zurück auf Englisch) und das Account-Menü im Komponententest; das Dashboard
+      selbst nie mit Session und echten Daten. Eingeloggt prüfen, je einmal auf Deutsch und in einer Sprache mit
+      längeren Wörtern (Russisch, Polnisch): (1) Menü unten links → Language → Sprache wählen: schaltet die Seite
+      sofort um, bleibt die Wahl nach Neuladen, geht „Automatic“ zurück auf die Browsersprache? (2) Configuration,
+      Bans, Players (Live und History), Console, Logs, Multistream, Map, Globe, Admins, Bypass: laufen Texte aus
+      Knöpfen, Tabs oder Tabellenköpfen heraus? (3) **Daten bleiben unberührt:** Spielernamen, Konsolenzeilen,
+      Logtexte, Ban-Gründe, Notizen und Servernamen dürfen nie übersetzt erscheinen; ein Bereich, der doch getroffen
+      wird, bekommt `translate="no"`. (4) Speichern auf der Configuration-Seite in einer anderen Sprache: werden die
+      englischen Werte gespeichert (Listen, Ban-Nachricht), nicht die übersetzten Anzeigetexte? (5) Toasts und
+      Dialoge übersetzt? (6) Lange Sitzung auf Players-Live und Map: bleibt die Seite flüssig (der Observer läuft
+      bei jeder DOM-Änderung mit)? (7) Übersetzungen von einem Muttersprachler gegenlesen lassen, mindestens die
+      Configuration-Seite; holprige Satzteile und falsch verstandene Begriffe direkt im Wörterbuch ändern.
+
+- [ ] **Livetest Setup-Hilfe und neue Download-ZIP (Stand 2026-11-12, vor dem Release).** Nur in einer Lua-VM und
+      per Vitest geprüft (`test-setup-guidance.mjs`, `versions.test.ts`), nie auf einem FXServer. Auf der Testbox:
+      (1) Ordner in `wails` und in `Wails-v0.5.00` umbenennen, je mit und ohne die drei `server.cfg`-Zeilen: steht
+      der Umbenennen-Hinweis in der Konsole, kommt die Erinnerung nach einer Minute? (2) Nur die `add_ace`-Zeile
+      entfernen, dann nur die Worker-Zeile: richtige Zeilen genannt, Erinnerung läuft, nach dem Beheben still?
+      (3) IP der Lizenz im Panel leeren: Schritte mit der richtigen IP; IP eintragen **ohne** Neustart: verbindet
+      sich Wails wirklich von selbst, und wie lange dauert es (der Text verspricht „a few seconds“)? (4) Lizenz im
+      Panel sperren bzw. ablaufen lassen, während der Server läuft: erscheint die Erklärung in der Konsole?
+      (5) `wails status` in jedem dieser Zustände und im gesunden Zustand; taucht die Ausgabe in der Panel-Konsole
+      auf, und steht dort nie eine IP? (6) Als Spieler joinen, während ein Blocker besteht: Zusatzzeile für den
+      Owner sichtbar? (7) OneSync ausschalten und ein altes Artifact nehmen: genauen FXServer-Wortlaut notieren und
+      Docs, `customer-setup.md` und Bot-Wissen damit abgleichen. (8) Neue ZIP mit Windows-Explorer, 7-Zip und
+      WinRAR je auf „Hier entpacken“ und „Entpacken nach …“: kommt immer ein Ordner `Wails` heraus, und zeigt
+      Notepad auf einem alten Windows Server die Umlaute der Anleitung richtig? (9) Reihenfolge: erst Resource
+      veröffentlichen, dann `deploy.bat server web`, dann Bot neu starten.
+
 - [ ] **Livetest Halter-Spiegel, neue Hooks und angekündigte Intents (Stand 2026-11-12, vor dem Release zwingend).**
       B3, der Rest von B4, B6, B5 (nur Beobachtung) und der Rest von B1 sind gebaut und nur in einer Lua-VM geprüft
       (`test-holder-mirror.mjs`, `test-installed-state-holders.mjs`, `test-announced-intents.mjs`), nie auf einem

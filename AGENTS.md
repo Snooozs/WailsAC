@@ -832,6 +832,56 @@ Nav, Footer) stehen nur in `components/landing/copy.ts`. Wer einen englischen Te
 Für kundensichtbare Texte gilt dieselbe Grenze wie überall: nie erklären, wie erkannt wird. Search Console für die Domain
 `wailsac.eu` läuft im Google-Konto des Owners, die Sitemap ist dort seit 2026-10-29 eingereicht.
 
+**Panel in mehreren Sprachen (Stand 2026-11-12, von Claude; Owner-Auftrag; nur Panel-Web, committet, nicht
+deployt, nie mit echten Daten im Dashboard gesehen).** Das Panel zeigt sich in der Sprache des Browsers
+(`navigator.languages`, erster Treffer nach Hauptsprache, `pt-BR` ist `pt`; nichts Passendes heißt Englisch). Im
+Account-Menü unten links steht der Punkt „Language“ (Untermenü: „Automatic“ und die Sprachen in ihrer eigenen
+Schreibweise); die Wahl liegt in `localStorage` (`wails-language`), nicht am Konto, gilt also pro Browser.
+Sprachen: Englisch (Quelltext), Deutsch, Französisch, Spanisch, Portugiesisch (brasilianisch), Italienisch,
+Niederländisch, Polnisch, Türkisch, Russisch (`LANGUAGES` in `lib/i18n/languages.ts`).
+- **Die englischen Texte bleiben in den Komponenten.** Mehrere Tests lesen sie von dort (Bot-Wissen gegen die
+  Configuration-Seite, `test-wails-security.mjs` gegen die Docs-Seite, `/privacy`-Fristen). Deshalb gibt es kein
+  `t("key")`: `lib/i18n/dom-translator.ts` beobachtet die fertige Seite (`MutationObserver` auf `document.body`) und
+  ersetzt einen Text, einen `placeholder`, `title`, `aria-label` oder `alt`, wenn sein englischer Wortlaut ein
+  Schlüssel des Wörterbuchs ist. Was nicht im Wörterbuch steht, bleibt wie es ist: Spielernamen, Konsolenzeilen und
+  Ban-Gründe sind keine UI-Texte und treffen nie.
+- **Nur Zuweisungen, nie Umbau.** Die Schicht setzt `nodeValue` bzw. ein Attribut an Knoten, die React erzeugt hat; sie
+  fügt nichts ein, umhüllt nichts und entfernt nichts (das Umhüllen ist der Grund, warum Seiten unter
+  Browser-Übersetzern abstürzen). Schreibt React später einen neuen Text in den Knoten, sieht der Observer das und
+  übersetzt erneut. Pro Knoten merkt sie sich Quelle und angewandten Wert (`WeakMap`); ein Sprachwechsel übersetzt
+  immer vom englischen Wortlaut aus, Englisch stellt ihn wieder her.
+- **Nie übersetzt:** `script`, `style`, `textarea`, `code`, `pre`, `kbd`, `samp`, alles unter `translate="no"` oder
+  `.notranslate`. Ein Daten-Bereich, der doch einmal falsch getroffen wird, bekommt `translate="no"`.
+- **Muster.** Texte mit Einsetzung (`Showing the ${n} most recent.`) stehen als `Showing the {0} most recent.` im
+  Wörterbuch. Ein Muster mit nur einem festen Wort (`Kick {0}`, `Ban {0}`, `Until {0}`) gilt nur in Attributen und in
+  Bedienelementen (`button`, `a`, `label`, Überschriften, Menüpunkte, Toasts), nie in Fließtext: sonst würde eine
+  Logzeile „Kick requested by …“ zu „requested by … kicken“.
+- **Ausgenommene Seiten** (`isTranslatablePath`): `/` und `/de` (eigene Sprachfassungen in `copy.ts`), `/shop`,
+  `/tos`, `/privacy`, `/dashboard/tos` (Rechtstexte bleiben im geschriebenen Wortlaut). Dort stellt die Schicht alles
+  auf Englisch zurück.
+- **Wörterbücher:** `lib/i18n/dictionaries/<code>.json`, flach, Schlüssel = englischer Text. `lib/i18n/source.json`
+  ist die Liste aller englischen UI-Texte, erzeugt von `scripts/i18n/extract-strings.mjs` (TypeScript-AST: JSX-Text,
+  Fließtext-Literale außerhalb von `className`/`href`/Vergleichen/`cn()` usw., Template-Literale als Muster; ohne
+  Landingpage, Rechtstexte, Datendateien und Tests). **Wer einen sichtbaren Text ändert oder hinzufügt:**
+  `npm run i18n:extract` in `Panel/apps/web`, dann die neuen Schlüssel in jedem Wörterbuch ergänzen;
+  `lib/i18n/dictionaries.test.ts` schlägt fehl, solange `source.json` nicht zum Code passt, ein Wörterbuch einen
+  unbekannten Schlüssel hat oder Platzhalter fehlen. Ein nicht übersetzter Text ist kein Fehler, er bleibt englisch.
+  `scripts/i18n/dictionary-tools.mjs` (`split`, `merge`, `check`) teilt die Quelle für Übersetzer in Stücke und prüft.
+- **Für die Übersetzungen gilt dieselbe Grenze wie für jeden Kundentext:** nie mehr sagen als das Englische, nie
+  erklären, wie erkannt wird. Die Wörterbücher wurden maschinell von Hilfs-Agenten erstellt und stichprobenartig
+  gelesen, nicht von Muttersprachlern geprüft.
+- **Grenzen.** (1) Satzteile um Code oder Namen herum werden einzeln übersetzt; in Sprachen mit anderer Wortstellung
+  liest sich das stellenweise holprig. (2) Texte, die der Server liefert (API-Fehlermeldungen, Logzeilen), und die
+  Resource-Konsole bleiben englisch. (3) Öffentliche, serverseitig gerenderte Seiten (`/login`, `/docs`) erscheinen
+  kurz englisch, bis das Wörterbuch geladen ist; das Dashboard rendert erst nach der Session und zeigt den Sprung
+  kaum. (4) Datum und Zahlen folgen weiter `lib/format.ts`, nicht der gewählten Sprache. (5) Kein
+  Rechts-nach-links-Layout, deshalb weder Arabisch noch Hebräisch. (6) Die Wahl gilt pro Browser, nicht pro Konto.
+- **Discord-Profilbild:** `nav-user.tsx` bekam nur den Menüpunkt; `UserAvatar` und seine Aufrufe sind unverändert.
+- Tests: `lib/i18n/languages.test.ts`, `dom-translator.test.ts`, `dictionaries.test.ts`,
+  `components/nav-user.test.tsx` (Menüpunkt zwischen „Account“ und „Sign out“, Wahl wird gespeichert). Im Browser
+  gesehen: `/login` und `/docs` auf Deutsch und Russisch, Code-Blöcke bleiben unberührt, „Automatic“ stellt zurück.
+  Offen: das Dashboard mit Session (TODO.md).
+
 **Payments (Heleket, nicht Stripe):** Shop (`/dashboard/shop`) und API-Key-Upgrades laufen über
 Heleket, einen Krypto-only-Payment-Gateway – bewusste Entscheidung gegen Stripe/generische
 Anbieter (alte Vorgabe des Nutzers). `apps/server/src/lib/heleket.ts` übernimmt Signing
@@ -1083,7 +1133,7 @@ Overlay nichts Brauchbares zeichnet. Prototyp und Messungen kamen aus einem eige
   geprüft), Teil von `npm run test:security`.
 
 **Wails-Konsolenbefehle und Ban-IDs (2026-08-02):** `wails` ohne Argument ist identisch zu
-`wails help` und zeigt Resource-Version sowie `ban`, `unban`, `install` und `uninstall`. Die
+`wails help` und zeigt Resource-Version sowie `status` (seit 2026-11-12, siehe „Setup-Hilfe für Kunden“), `ban`, `unban`, `install` und `uninstall`. Die
 Antworten werden sowohl in die FXServer-Konsole geschrieben als auch über den authentifizierten
 Log-Pfad als Kategorie `Wails Command` in die Panel-Live-Konsole übertragen. `wails ban` nutzt
 ausschließlich `reportAndBanPlayer`; es existiert keine zweite Ban-Pipeline. Jeder neue
@@ -1091,6 +1141,63 @@ Resource-Ban erhält vor dem ersten lokalen A/B-Spool-Commit eine UUID, die Offl
 Postgres-ACK unverändert überleben muss. Vorhandene Panel-Bans behalten ihre Prisma-ID. `wails
 unban <banId>` ist lizenzgebunden, löscht gegebenenfalls das zugehörige Evidence-Verzeichnis,
 widerruft den Ban per Soft-Delete und aktualisiert danach den lokalen Ban-Cache.
+
+**Setup-Hilfe für Kunden (Stand 2026-11-12, von Claude; Owner-Auftrag „idiotenkompatibel“, keine Detection;
+committet, nicht ausgerollt, nie auf einem FXServer gelaufen).** Ziel: ein Kunde, der bei der Installation etwas falsch
+macht, liest in der Konsole, was fehlt und was er tun soll. Nichts davon entscheidet etwas: keine Meldung ändert Gate,
+Kick, Ban, Tamper-Reaktion oder Protokoll.
+- **Block `-- BEGIN setup guidance`** (`src/server/01-…`, hinter `emitSupportNotice`). `setupNote(code, detail, announce)`
+  merkt sich genau einen **Blocker**, den der Owner selbst beheben kann: `folder_name`, `permissions`,
+  `restart_required`, `no_license_for_ip`, `license_expired`, `license_banned`, `resource_outdated`,
+  `license_server_unreachable`. `setupLines` liefert den Konsolentext dazu (nummerierte Schritte, bei fehlender IP die
+  erkannte Adresse, nur `[0-9a-f:.]`, sonst `unknown`). `setupRefusal` bildet die Ablehnungscodes des Lizenzservers ab
+  und läuft in `connect()` **vor** `attemptSelfHealUpdate`; damit erscheint die Erklärung auch, wenn eine Lizenz erst
+  im laufenden Betrieb abläuft (vorher gab es sie nur beim ersten Verbindungsversuch nach dem Boot).
+  `logInitialConnectFailure` überspringt, was schon angekündigt wurde (`failure.setupAnnounced`). Vorübergehende Fehler
+  (`rate_limited`, Timeouts, `previous_session_active`) sind nie ein Blocker und lassen einen bestehenden stehen. Eine
+  erfolgreiche Lizenzsitzung (`setupClear()` am Ende von `connect()`) löscht nur die fünf Lizenz-Blocker, nie Ordner
+  oder `server.cfg`.
+- **Erinnerung:** ein eigener Thread (`src/server/02-…`, direkt vor dem Boot-Thread, alle 15 s) ruft `setupRemind`:
+  erste Wiederholung nach 60 s, dann dreimal alle 5 min, danach alle 30 min, solange der Blocker besteht. Die
+  Startmeldung scrollt sonst zwischen den Start-Zeilen der übrigen Resources weg. **Der Thread steht bewusst nicht im
+  Block:** `test-wails-security.mjs` führt den Bereich `supportGateRules` bis zum `wails:internal:result`-Handler in
+  einer VM ohne `CreateThread` aus.
+- **Fehlende `add_ace`-Zeile:** der Zweig im Prelude kehrt vor allem anderen zurück. Er druckt jetzt alle drei
+  `server.cfg`-Zeilen samt Neustart-Hinweis, bei falschem Ordnernamen zusätzlich den Umbenennen-Hinweis, und wiederholt
+  das über `Citizen.SetTimeout` im selben Takt (kein `CreateThread`: der Pin „ACE-Prüfung vor dem ersten Thread“ gilt
+  weiter).
+- **Falscher Ordnername:** vor dem unveränderten `reportServerTamper('resource renamed …')` stehen jetzt die
+  Umbenennen-Schritte. Die Reaktion selbst (harter Lock, Meldeversuch ans Panel) ist nicht angefasst. Der Meldeversuch
+  erreicht das Panel in diesem Fall ohnehin nicht, weil der Boot-Thread vor `connect()` endet.
+- **`wails status`** (`printStatus` vor `RegisterCommand('wails'`, Faktenbau dort, Text in `setupReport(facts)`):
+  Checkliste mit `[OK]`, `[!!]`, `[..]` für Ordnername, `server.cfg`, Lizenzserver, Ban-Liste, Script-Integration,
+  Zahl der eingeschalteten Detections, dann „ACTIVE“ oder „NOT active“ mit genau einem Satz Schritte. Der Gate-Grund
+  läuft durch `supportGateText`; die Auffang-Antwort (alles, was Tamper, Integrität oder Backdoor betrifft) wird
+  **gar nicht** gedruckt, der Owner bekommt dann nur „warten, sonst Ticket“. Eine IP steht nur in der Ausgabe, solange
+  der Server nicht verbunden ist, und geht damit nie über `writeCommandOutput` ins Panel. Ausgabe in Stücken zu
+  höchstens 12 Zeilen (Grenze von `writeCommandOutput`).
+- **Join-Meldung:** solange ein Blocker besteht, hängt die Ablehnung in `playerConnecting` die Zeile `Server owner: type
+  "wails status" in the server console.` an. Jeder Spieler sieht sie; sie nennt keinen Grund.
+- **Download-ZIP (Panel, `routes/versions.ts`):** alle Dateien liegen unter `Wails/`, daneben `READ-ME-FIRST.txt`
+  (Englisch und Deutsch, CRLF, mit BOM für alte Windows-Editoren). Vorher lagen die Dateien lose im ZIP
+  `Wails-v<Version>.zip`; „Entpacken nach …“ ergab den Ordner `Wails-v<Version>` und damit den Rename-Fall. Wer die
+  neue ZIP in ein bestehendes `resources/Wails` entpackt, bekommt `Wails/Wails`; die alten Dateien laufen weiter, es
+  geht nichts kaputt. Download-Seite: vier Schritte mit Kopier-Knopf für die `server.cfg`-Zeilen.
+- **Was Wails nicht selbst melden kann:** fehlt OneSync oder ist das Artifact älter als 14317, startet FXServer die
+  Resource wegen der Manifest-`dependencies` gar nicht; ebenso bei verschachteltem oder falsch benanntem Ordner, wenn
+  `ensure Wails` ins Leere läuft. Das steht jetzt in Docs-Seite, `docs/customer-setup.md` und Bot-Wissen. Der alte Satz
+  „ohne OneSync bleiben Spielerliste und Karte leer“ war falsch und ist entfernt. Den genauen FXServer-Wortlaut habe
+  ich nicht gegen einen Server geprüft; die Texte zitieren ihn deshalb nicht.
+- **Reihenfolge beim Ausrollen:** `printCommandHelp` → Docs-Seite → Bot-Wissen sind durch zwei Tests gekoppelt, deshalb
+  steht `wails status` schon überall. Erst die Resource veröffentlichen, dann `deploy.bat server web` und den Bot neu
+  starten (Regel Nr. 4). Bis dahin beantwortet eine alte Resource den Befehl mit „Unknown Wails command“; das Bot-Wissen
+  sagt das dazu.
+- **Bewusst nicht angefasst (Owner-Entscheidungen):** ein laufendes Analyse-Tool (Wireshark, Fiddler …) auf der
+  Server-Maschine sperrt weiter die Lizenz, auch auf einem Heim-PC (`ENFORCE_SOFT_ENVIRONMENT_TAMPER` bleibt `false`);
+  die drei `server.cfg`-Zeilen kann Wails nicht selbst eintragen, solange keine davon existiert; ein Einrichtungs-
+  Assistent im Dashboard für einen Server, der sich noch nie verbunden hat, ist nicht gebaut.
+- Tests: `scripts/test-setup-guidance.mjs` (ausgelieferte Blöcke in einer Lua-VM, 400 Fälle, 11 Mutationen; in
+  `test:security`), `routes/versions.test.ts` (ZIP-Aufbau und Anleitung).
 
 **Admin-Bereich:** Redemption-Key-Generierung (`/dashboard/admin/redemption-keys` — die
 „Lizenzen“-Seite des Altprojekts meinte Redemption-Keys, nicht License-Datensätze), Nutzer-Rollenwechsel +
