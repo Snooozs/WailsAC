@@ -81,7 +81,7 @@ Bypass (staff, testers, admins):
 - The Bypass page lists who is exempt from which detections. Add a player (single identifier) or a group (named list), choose the detections it covers or every gameplay detection, enable the entry and save. An entry starts disabled. Saving reaches running servers within seconds, no restart needed. An entry can also name ACE objects.
 - Matching uses the identifiers a player presents (license:, discord:, steam: and so on). wails bypass in the server console shows the exemption each connected player has and the identifiers to paste.
 - An entry for one detection changes nothing for other detections. Wails' own protection applies to everyone, including exempt players.
-- Staff tools such as noclip, spectate, freecam and godmode, also through txAdmin, look like cheating. Put the staff into a Bypass entry for the matching detections instead of switching detections off for everyone.
+- The txAdmin player modes (noclip, godmode, spectate, teleport, heal) are recognised when an admin uses them, and so are states that integrated scripts set on purpose. Other staff tools such as freecam menus look like cheating: put the staff into a Bypass entry for the matching detections instead of switching detections off for everyone. Do not explain how Wails recognises this.
 - If someone is still detected: run wails bypass, then check the identifier and that the entry is enabled and covers that detection.`;
 
 const CONFIGURATION_MAP = `Configuration page map (tabs and where to find things):

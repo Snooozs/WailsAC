@@ -347,6 +347,11 @@ ensure Wails`}</CodeBlock>
                   Saving reaches every connected server within seconds. Disabling an entry takes
                   effect just as quickly.
                 </InfoCard>
+                <InfoCard title="txAdmin and your own scripts">
+                  The txAdmin player modes (noclip, godmode, spectate, teleport, heal) are recognised when an admin uses
+                  them, and so are states that your integrated scripts set on purpose. Staff who use any other tool
+                  still belong in a Bypass entry for the matching detections.
+                </InfoCard>
                 <InfoCard title="Optional ACE objects">
                   An entry can also name FXServer ACE objects, and anyone passing <code>IsPlayerAceAllowed</code> for one
                   counts as a member. Useful when your roles already live in server.cfg.
