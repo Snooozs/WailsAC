@@ -857,6 +857,15 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
   const outfitWitnessNatives = ['SetPedComponentVariation', 'SetPedPropIndex', 'ClearPedProp', 'ClearAllPedProps',
     'SetPedRandomComponentVariation', 'SetPedRandomProps', 'SetPedDefaultComponentVariation'];
   const ammoWitnessNatives = ['SetPedInfiniteAmmo', 'SetPedInfiniteAmmoClip'];
+  // States a script holds for the client lanes (freeze, collision, player modifiers, armour, super jump,
+  // tyres, fuel, colour, detach). Scripts call them in loops; an injected call only gets no holder and the
+  // lane judges it as before. The enforcing injection guard keeps its list: FreezeEntityPosition,
+  // SetEntityCollision and the two player damage modifiers stay with the observe-only dynamic guard.
+  const stateHolderNatives = ['FreezeEntityPosition', 'SetEntityCollision', 'SetVehicleTyresCanBurst',
+    'SetPlayerWeaponDamageModifier', 'SetPlayerMeleeWeaponDamageModifier', 'SetPlayerWeaponDefenseModifier',
+    'SetPlayerWeaponDefenseModifier_2', 'SetPlayerMeleeWeaponDefenseModifier', 'SetPlayerMaxArmour',
+    'SetPedArmour', 'AddArmourToPed', 'SetPedMaxHealth', 'SetEntityMaxHealth', 'SetSuperJumpThisFrame',
+    'SetVehicleFuelLevel', 'SetVehicleCustomPrimaryColour', 'DetachEntity'];
   const sharedGuardStart = sharedLua.indexOf('local injectionGuardNatives = {');
   const sharedGuard = sharedLua.slice(sharedGuardStart, sharedLua.indexOf('\n    }\n', sharedGuardStart));
   const provenanceChecked = sharedLua.slice(sharedLua.indexOf('local provenanceCheckedNatives = {'));
@@ -897,6 +906,7 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     // Spawn-time ammo switches of arena servers: an injected call only loses the InfiniteAmmo/AntiNoReload
     // hold (client.lua's installedAmmoHolders); it is not reported as injection.
     ...ammoWitnessNatives,
+    ...stateHolderNatives,
     // The recoil setter's native hash is not verified yet, so it is not in the injection guard list. An
     // injected call still gets no holder (provenance-checked on both sides) and AntiNoRecoil judges it.
     'SetWeaponRecoilShakeAmplitude'];
@@ -924,7 +934,7 @@ assert.match(client, /native\('IsScreenFadedOut', false\) == true/);
     // the holder, and AntiNoRecoil still judges the weapon.
     // The torque multiplier and the texture request run every frame and stay out of the guard: an
     // injected call only loses its holder.
-    if (outfitWitnessNatives.includes(name) || ammoWitnessNatives.includes(name)
+    if (outfitWitnessNatives.includes(name) || ammoWitnessNatives.includes(name) || stateHolderNatives.includes(name)
       || name === 'SetWeaponRecoilShakeAmplitude' || name === 'SetVehicleEngineTorqueMultiplier'
       || name === 'RequestStreamedTextureDict') continue;
     assert.ok(injectionNames.includes(name), `${name} must be reportable through ReportInstalledInjection`);

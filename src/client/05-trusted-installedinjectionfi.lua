@@ -850,7 +850,9 @@
                             and native('GetPedType', 0, ped) ~= 28
                             and not native('NetworkIsInSpectatorMode', false)
                         ) or climbing
-                        if validSpeedState and not hasGrant('movement') then
+                        if validSpeedState and not hasGrant('movement')
+                            and not Trusted.installedStateHeld('velocity', ped, nil, nil, speedNow)
+                        then
                             local maxSpeed, action = 9.5, 'Default'
                             if native('IsEntityInAir', false, ped) then
                                 if native('IsPedFalling', false, ped)
@@ -1106,7 +1108,9 @@
                         local health = native('GetEntityHealth', 0, ped)
                         local maxHealth = native('GetEntityMaxHealth', 0, ped)
                         local armour = native('GetPedArmour', 0, ped)
-                        if health > 200 or maxHealth > 200 or armour > 100 then
+                        if (health > 200 or maxHealth > 200) and not Trusted.installedStateHeld('max-health', ped)
+                            or armour > 100 and not Trusted.installedStateHeld('max-armour')
+                        then
                             report('AntiOverrideHealthStats', 'Player tried to override health stats (V79)')
                         end
                     end
@@ -1130,6 +1134,7 @@
                         if Trusted.type(armourValue) == 'number'
                             and Trusted.type(state.lastArmourValue) == 'number'
                             and armourValue - state.lastArmourValue >= 40
+                            and not Trusted.installedStateHeld('armour', ped, nil, nil, detectionNow)
                         then
                             confirm(
                                 'AntiInfiniteRefill', 'armour-refill', 2, 8000,
@@ -1256,6 +1261,7 @@
 
                     if enabled('AntiSuperJump') and not hasGrant('movement')
                         and native('IsPedDoingBeastJump', false, ped)
+                        and not Trusted.installedStateHeld('superjump', nil, nil, nil, detectionNow)
                     then
                         report('AntiSuperJump', 'Player tried to use super jump (V86)')
                     end
@@ -1850,15 +1856,25 @@
                                     Trusted.string.format('%.0f', weapon % 4294967296))
                             then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V106)')
-                            elseif native('GetPlayerWeaponDamageModifier', 1.0, playerId) > 1.0 then
+                            elseif native('GetPlayerWeaponDamageModifier', 1.0, playerId) > 1.0
+                                and not Trusted.installedStateHeld('player-weapon-damage')
+                            then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V107)')
-                            elseif native('GetPlayerWeaponDefenseModifier', 1.0, playerId) > 1.0 then
+                            elseif native('GetPlayerWeaponDefenseModifier', 1.0, playerId) > 1.0
+                                and not Trusted.installedStateHeld('player-weapon-defense')
+                            then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V108)')
-                            elseif native('GetPlayerWeaponDefenseModifier_2', 1.0, playerId) > 1.0 then
+                            elseif native('GetPlayerWeaponDefenseModifier_2', 1.0, playerId) > 1.0
+                                and not Trusted.installedStateHeld('player-weapon-defense-2')
+                            then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V109)')
-                            elseif native('GetPlayerMeleeWeaponDefenseModifier', 1.0, playerId) > 1.0 then
+                            elseif native('GetPlayerMeleeWeaponDefenseModifier', 1.0, playerId) > 1.0
+                                and not Trusted.installedStateHeld('player-melee-defense')
+                            then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V110)')
-                            elseif native('GetPlayerMeleeWeaponDamageModifier', 1.0, playerId) > 1.0 then
+                            elseif native('GetPlayerMeleeWeaponDamageModifier', 1.0, playerId) > 1.0
+                                and not Trusted.installedStateHeld('player-melee-damage')
+                            then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V111)')
                             elseif Trusted.type(damage) == 'number' and damage > 0 and expectedDamage == nil then
                                 local baseline = state.weaponDamage[weapon]
@@ -2249,6 +2265,7 @@
                                 if enabled('AntiVehicleGodmode') and driver
                                     and not hasGrant('vehicle') and not hasGrant('protection')
                                     and native('GetEntityCanBeDamaged', true, vehicle) == false
+                                    and not Trusted.installedVehicleProtectionHeld(vehicle)
                                 then
                                     confirm(
                                         'AntiVehicleGodmode', 'vehicle-godmode', 3, 10000,
@@ -2258,6 +2275,7 @@
 
                                 if enabled('NoClip') and driver and not hasGrant('vehicle')
                                     and native('GetEntityCollisionDisabled', false, vehicle) == true
+                                    and not Trusted.installedStateHeld('vehicle-collision-off', nil, vehicle)
                                     and vehicleCoords and state.lastVehicleCoords
                                     and #(vehicleCoords - state.lastVehicleCoords) > 3.0
                                 then
@@ -2292,7 +2310,9 @@
 
                                 if enabled('AntiVehicleFuel') and driver and not hasGrant('vehicle') then
                                     local fuel = native('GetVehicleFuelLevel', -1.0, vehicle)
-                                    if Trusted.type(fuel) == 'number' and fuel > 150.0 then
+                                    if Trusted.type(fuel) == 'number' and fuel > 150.0
+                                        and not Trusted.installedStateHeld('fuel', nil, vehicle)
+                                    then
                                         confirm(
                                             'AntiVehicleFuel', 'vehicle-fuel', 2, 8000,
                                             'Player tried to use vehicle fuel (V130)',
@@ -2316,6 +2336,7 @@
                                     if class ~= 10 and class ~= 11 and class ~= 13 and class ~= 14
                                         and class ~= 15 and class ~= 16 and class ~= 19 and class ~= 21
                                         and native('GetVehicleTyresCanBurst', true, vehicle) == false
+                                        and not Trusted.installedStateHeld('tyres', nil, vehicle)
                                     then
                                         confirm(
                                             'AntiBulletproofTires', 'vehicle-tyres', 3, 30000,
@@ -2330,7 +2351,9 @@
                                     state.lastVehicleColour = nil
                                     state.vehicleColourChanges = 0
                                     state.vehicleColourWindowAt = detectionNow
-                                elseif not hasGrant('vehicle') and not hasGrant('appearance') then
+                                elseif not hasGrant('vehicle') and not hasGrant('appearance')
+                                    and not Trusted.installedStateHeld('vehicle-colour', nil, vehicle, nil, detectionNow)
+                                then
                                     local colourOk, red, green, blue = Trusted.pcall(
                                         privatePinnedNative('GetVehicleCustomPrimaryColour'), vehicle
                                     )
@@ -2388,7 +2411,9 @@
                         state.lastVehicle = vehicle
                         state.lastVehicleCoords = vehicleCoords
 
-                        if enabled('AntiAttachVehicles') and native('GetEntityAttachedTo', 0, vehicle) ~= 0 then
+                        if enabled('AntiAttachVehicles') and native('GetEntityAttachedTo', 0, vehicle) ~= 0
+                            and not Trusted.installedStateHeld('vehicle-attached', nil, vehicle)
+                        then
                             confirm(
                                 'AntiAttachVehicles', 'attached-vehicle', 3, 9000,
                                 'Player tried to attach vehicles (V135)', 'entity'

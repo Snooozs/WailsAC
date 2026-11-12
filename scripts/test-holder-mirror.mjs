@@ -510,8 +510,7 @@ cases = cases + 1
 
 -- Vehicle groups carry the network id of the vehicle the player sits in.
 reset()
-M.vehicleGroups['test-vehicle'] = true
-M.groups['test-vehicle'] = true
+M.vehicleGroups['test-vehicle'] = 'wire-vehicle'
 states['my_garage\0test-vehicle\000900'] = { group = 'test-vehicle', resource = 'my_garage', seenAt = clock, vehicle = 900 }
 tick()
 check('not in that vehicle, nothing sent', #sent, 0)
@@ -524,13 +523,51 @@ check('a network id out of range is not sent', #sent, 0)
 netIds[900] = 42
 tick()
 check('vehicle holder sent', #sent, 1)
+check('under its wire group', sent[1].group, 'wire-vehicle')
 check('with its network id', sent[1].netId, 42)
 netIds[901] = 43
 vehicle = 901
 tick()
 check('leaving the vehicle releases it', sent[2] and sent[2].active, false)
 check('release carries the network id', sent[2] and sent[2].netId, 42)
-M.vehicleGroups['test-vehicle'], M.groups['test-vehicle'] = nil, nil
+M.vehicleGroups['test-vehicle'] = nil
+
+-- Two client groups that mean the same thing to the server are one record.
+reset()
+states['arena\0player-weapon-damage'] = { group = 'player-weapon-damage', resource = 'arena', seenAt = clock }
+states['arena\0player-melee-damage'] = { group = 'player-melee-damage', resource = 'arena', seenAt = clock }
+tick()
+check('both damage holders are one record', #sent, 1)
+check('sent under the wire group', sent[1].group, 'player-damage')
+states['arena\0player-weapon-damage'] = nil
+tick()
+check('one of two holders left: nothing released', #sent, 1)
+states['arena\0player-melee-damage'] = nil
+tick()
+check('the last holder releases the record', sent[2] and sent[2].active, false)
+
+-- Movement and jump holders of the new hooks reach the server under their own names.
+reset()
+states['spawn\0frozen'] = { group = 'frozen', resource = 'spawn', ped = 100, seenAt = clock }
+states['spawn\0collision-off'] = { group = 'collision-off', resource = 'spawn', ped = 100, seenAt = clock }
+states['arena\0superjump'] = { group = 'superjump', resource = 'arena', seenAt = clock, staleMs = 5000 }
+tick()
+local wireSeen = {}
+for index = 1, #sent do wireSeen[sent[index].group] = sent[index].active end
+check('frozen is mirrored', wireSeen.frozen, true)
+check('collision-off is mirrored', wireSeen['collision-off'], true)
+check('superjump is mirrored', wireSeen.superjump, true)
+tick(5000)
+check('a super jump nobody refreshes is released', sent[#sent].group == 'superjump' and sent[#sent].active == false, true)
+
+-- Both vehicle protection groups are the server's vehicle-invincible, for the driven vehicle only.
+reset()
+vehicle, netIds[900] = 900, 42
+states['garage\0vehicle-undamageable\000900'] = { group = 'vehicle-undamageable', resource = 'garage', seenAt = clock, vehicle = 900 }
+tick()
+check('vehicle protection holder sent', #sent, 1)
+check('as vehicle-invincible', sent[1].group, 'vehicle-invincible')
+check('with the vehicle network id', sent[1].netId, 42)
 
 -- The thread waits a tick, reads the timer and survives a failing flush.
 reset()
@@ -652,11 +689,14 @@ const clientMutations = [
     "        if desired.count >= M.LIMIT or bridges[resource .. '\\0js'] ~= nil then return end",
     "        if bridges[resource .. '\\0js'] ~= nil then return end"],
   ["every group is mirrored",
-    "            if M.groups[holder.group] == true and (holder.ped == nil or holder.ped == ped) then\n                M.add(desired, bridges, holder.resource, holder.group, nil)",
-    "            if (holder.ped == nil or holder.ped == ped) then\n                M.add(desired, bridges, holder.resource, holder.group, nil)"],
+    "            local wire = M.groups[holder.group]\n            if wire ~= nil and (holder.ped == nil or holder.ped == ped) then",
+    "            local wire = M.groups[holder.group] or holder.group\n            if wire ~= nil and (holder.ped == nil or holder.ped == ped) then"],
   ["a holder of an old ped is mirrored",
-    "            if M.groups[holder.group] == true and (holder.ped == nil or holder.ped == ped) then\n                M.add(desired, bridges, holder.resource, holder.group, nil)",
-    "            if M.groups[holder.group] == true then\n                M.add(desired, bridges, holder.resource, holder.group, nil)"],
+    "            if wire ~= nil and (holder.ped == nil or holder.ped == ped) then",
+    "            if wire ~= nil then"],
+  ["a client group is sent under its own name",
+    "                    if holder.vehicle == nil then M.add(desired, bridges, holder.resource, wire, nil) end",
+    "                    if holder.vehicle == nil then M.add(desired, bridges, holder.resource, holder.group, nil) end"],
   ["a stale frame holder stays mirrored",
     "                and (holder.staleMs == nil or (now - holder.seenAt) % 4294967296 < holder.staleMs)\n",
     ""],
@@ -716,10 +756,15 @@ assert.ok(limit <= Number(serverLimits[1]), "the client never mirrors more than 
 
 // Every group the client mirrors is one the server knows, and every lane reads known groups only.
 const serverGroups = new Set([...between(serverBlock, "clientHolderGroups = {", "\n}").matchAll(/(?:\['([a-z-]+)'\]|\b([a-z]+)) = '/g)].map((m) => m[1] ?? m[2]));
-const clientGroups = [...between(clientBlock, "groups = {", "},").matchAll(/(?:\['([a-z-]+)'\]|\b([a-z]+)) = true/g)].map((m) => m[1] ?? m[2]);
-assert.ok(clientGroups.length >= 5, "the client mirrors its holder groups");
+const wireNames = (text) => [...text.matchAll(/ = '([a-z-]+)'/g)].map((m) => m[1]);
+const clientGroups = wireNames(between(clientBlock, "        groups = {", "        },"));
+assert.ok(clientGroups.length >= 10, "the client mirrors its holder groups");
 for (const group of [...clientGroups, "camera"]) assert.ok(serverGroups.has(group), `client group ${group} is unknown to the server`);
-const clientVehicleGroups = [...between(clientBlock, "vehicleGroups = {", "},").matchAll(/(?:\['([a-z-]+)'\]|\b([a-z]+)) = true/g)].map((m) => m[1] ?? m[2]);
+const clientVehicleGroups = wireNames(between(clientBlock, "        vehicleGroups = {", "        },"));
+assert.ok(clientVehicleGroups.length >= 2, "the client mirrors its vehicle holder groups");
+for (const group of serverGroups) {
+  assert.ok([...clientGroups, ...clientVehicleGroups, "camera"].includes(group), `no client holder is sent as ${group}`);
+}
 const serverVehicleGroups = new Set([...serverBlock.match(/clientHolderVehicleGroups = \{([^}]*)\}/)[1].matchAll(/\['([a-z-]+)'\] = true/g)].map((m) => m[1]));
 for (const group of clientVehicleGroups) assert.ok(serverVehicleGroups.has(group), `client vehicle group ${group} is not a vehicle group on the server`);
 const lanesBlock = between(serverBlock, "clientHolderLanes = {", "\n}\n");

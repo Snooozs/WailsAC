@@ -2843,7 +2843,7 @@ deployed/getestet.
     V285/V286 `replicated-invisible` (visibility, spectator), V203 getrennt nach Signal `slow-noclip-frozen` und
     `slow-noclip-collision`, V246 `vehicle-godmode` (nur für das Fahrzeug mit der gespiegelten Netzwerk-ID). Die
     Gruppen `frozen`, `collision-off`, `superjump`, `player-damage` und `vehicle-invincible` kennt der Server schon;
-    der Client sendet sie erst, wenn ihre Hooks stehen (B4).
+    der Client sendet sie seit den neuen Hooks vom selben Tag (nächster Eintrag).
   * **Zwei Plausibilitätsgrenzen.** Ein Unverwundbarkeits-Halter entschuldigt V181 und V289 nie für einen Spieler,
     der in den letzten 10 s selbst einen Spieler getroffen hat (gelesen aus `cheatIncidents`, das der
     `weaponDamageEvent`-Handler ohnehin für jeden Treffer auf einen Spieler füllt). Ein Unsichtbarkeits-Halter
@@ -2863,6 +2863,65 @@ deployed/getestet.
     bzw. mehreren Treffern).
   * Test: `scripts/test-holder-mirror.mjs` (beide Blöcke in echter Lua-VM, 188 Fälle, 32 Mutationen, Vertrag über
     alle drei Dateien), Fälle in `test-server-lanes.mjs` und `test-secure-transport.mjs`.
+- **Neue Hooks für Script-Zustände (Stand 2026-11-12, von Claude; Owner-Auftrag, Detection-Logik nach Regel Nr. 2,
+  Rest von Baustein B4 des Plans, Freigabe vom 2026-11-11 am 2026-11-12 erneut bestätigt; nur Lua-VM, nie auf einem
+  FXServer oder Client, nicht ausgerollt).** 20 Natives, die bisher gar nicht gehookt waren, melden ihren Zustand
+  jetzt an die Client-Halter; zwei schon gehookte bekommen eine Fahrzeug-Form. Alles **nur im Client**
+  (`if not isServer` in `shared.lua`, `!isServer` in `shared.js`): serverseitig entsteht dadurch kein Grant, und
+  keiner dieser Natives steht in der Server-Tabelle `installedActionNativeCategories` (der Test verbietet das).
+  * **Welche Natives, welche Gruppe, welche Lane.** `FreezeEntityPosition` (`frozen`: V19, V33; Server V203 über
+    den Spiegel) und `SetEntityCollision` (`collision-off`: V1, V4, V15, V33; Server V203), jeweils auch auf das
+    gefahrene Fahrzeug (`vehicle-frozen`, `vehicle-collision-off`: V33, V128). `SetPlayerWeaponDamageModifier`,
+    `SetPlayerMeleeWeaponDamageModifier`, `SetPlayerWeaponDefenseModifier`, `SetPlayerWeaponDefenseModifier_2`,
+    `SetPlayerMeleeWeaponDefenseModifier` (je eine eigene Gruppe: V107, V111, V108, V109, V110; die zwei
+    Schadens-Gruppen gehen als `player-damage` an den Server, V183). `SetPedArmour`, `AddArmourToPed` (`armour`, 5 s:
+    V81). `SetPedMaxHealth`, `SetEntityMaxHealth` (`max-health`, nur über 200) und `SetPlayerMaxArmour` (`max-armour`,
+    nur über 100): V79. `SetSuperJumpThisFrame` (`superjump`, 5 s: V86; Server V182). Fahrzeug: `SetEntityInvincible`
+    und `SetEntityCanBeDamaged` in der Fahrzeug-Form (`vehicle-invincible`, `vehicle-undamageable`: V127; Server
+    V246 mit Netzwerk-ID), `SetVehicleTyresCanBurst` (`tyres`: V132), `SetVehicleFuelLevel` (`fuel`, nur über 150:
+    V130), `SetVehicleCustomPrimaryColour` (`vehicle-colour`, 10 s: V133), `AttachEntityToEntity`/`DetachEntity`
+    auf das gefahrene Fahrzeug (`vehicle-attached`: V135). `SetEntityVelocity` (nur schneller als 9,5 m/s) und
+    `ApplyForceToEntity` auf den eigenen Ped (`velocity`, 3 s: V68).
+  * **Hook-Seite.** Ein gemeinsamer Vorfilter `steady(key, target, value)` in `shared.lua` und `shared.js`: nur
+    eigenes Ziel (eigener Ped, eigener Spieler, das gerade gefahrene Fahrzeug), nichts bevor Wails bereit ist, und
+    derselbe Wert für dasselbe Ziel wird innerhalb einer Sekunde nicht noch einmal gemeldet. Ein Wechsel geht
+    sofort durch. Das ist tragend für die Kosten: Scripts rufen Freeze, Kollision, Velocity, Fuel und Superjump in
+    Schleifen. Fuel meldet eine normale Füllung gar nicht (erst nachdem dieselbe Resource eine über 150 gemeldet
+    hat), Velocity unter der Schwelle liest nicht einmal den Ped. Attach und Detach teilen einen Schlüssel, damit
+    Attach, Detach, Attach in einer Sekunde nichts verschluckt. Kategorien: nie `movement` (der Export verlangt
+    dort Koordinaten), sondern `appearance`, `weapon`, `protection`, `stamina`, `vehicle`, `entity`.
+  * **Client.** 20 neue Zeilen in `Trusted.InstalledStateRules`, neuer Modus `above` (Zahl über `rule.above`).
+    `Trusted.InstalledVehicleVariantRules` ist die Fahrzeug-Form derselben Natives: der Hook schickt für ein
+    Fahrzeug eine Tabelle (`entityNetId`, `value`), für den Ped einen einfachen Wert; `recordInstalledState` wählt
+    danach (`rule.onVehicle`), und der Export hat für `SetEntityInvincible`/`SetEntityCanBeDamaged` einen Zweig
+    direkt vor den Ped-Haltern. `shared = true` (Freeze, Kollision): das ist ein einziges Engine-Flag, also beendet
+    das Lösen durch **irgendeine** integrierte Resource jeden Halter dieser Gruppe auf demselben Ped bzw. Fahrzeug.
+    `Trusted.installedVehicleProtectionHeld(vehicle)` fragt beide Fahrzeug-Schutzgruppen. 25 neue Lane-Abfragen,
+    jede hinter der billigen Native-Bedingung der Lane.
+  * **Spiegel.** `Trusted.HolderMirror.groups` bildet Client-Gruppen auf die Namen des Servers ab; neu gesendet
+    werden `frozen`, `collision-off`, `superjump`, `player-damage` und `vehicle-invincible` (mit Netzwerk-ID). Alle
+    übrigen neuen Gruppen bleiben client-lokal.
+  * **Bewusst nicht in der Injection-Guard-Liste.** 17 dieser Natives stehen weder in `injectionGuardNatives` noch
+    (bis auf die Farbe, die in der ruhenden Tuning-Liste steht) in `Trusted.InstalledInjectionNativeNames`: ein
+    injizierter Aufruf bekommt nur keinen Halter (`unmanaged`), die Lane urteilt wie vorher. Eine Aufnahme hätte
+    `AntiCodeInjection` bei Bestandskunden verbreitert. `FreezeEntityPosition`, `SetEntityCollision` und die zwei
+    Schadens-Modifier bleiben zusätzlich beim nur beobachtenden Dynamic Guard. `test-legacy-detection-coverage.mjs`
+    führt sie als `stateHolderNatives`.
+  * **Nicht gebaut.** V137 (Magneto: fremdes Fahrzeug am eigenen Ped): das Lösen bräuchte das Wissen, was getragen
+    wird; bleibt beim `entity`-Grant. Ein serverseitiger Hook für `SetPedArmour` (wäre ein neues
+    `protection`-Fenster pro Aufruf). Ein Nachreichen für Aufrufe, bevor Wails bereit ist: ein einmaliges Freeze
+    davor bekommt keinen Halter (wie bei allen Hooks außer Tutorial und Textur). `SetPlayerWeaponDefenseModifier_2`
+    ist der Name, den die Lane liest; heißt die Native auf einem Build anders, greift nur dieser eine Hook nicht.
+  * **Grenzen.** Wie bei B2: Code in einer integrierten Resource kann jeden Halter setzen, JS-Resources haben keine
+    Herkunftsprüfung. Ein Script, das den Ped jeden Frame per `SetEntityVelocity` über 9,5 m/s schiebt oder
+    `ApplyForceToEntity` ruft, legt die Client-Lane V68 für diesen Spieler still (die Server-Lanes für Tempo lesen
+    den Halter nie). Ein Script, das die Ped-Kollision dauerhaft abschaltet, nimmt V1, V4, V15, V33 und über den
+    Spiegel das Kollisions-Signal von V203 für diesen Spieler heraus; die Raten-Lanes des Servers bleiben. Kosten:
+    22 weitere Natives laufen im Client durch einen Hook, in jeder integrierten Resource; gemessen ist das nicht
+    (`bench:client` sieht `shared.lua` nicht).
+  * Test: `scripts/test-installed-state-holders.mjs` (414 Fälle, 36 Mutationen: Halter-Regeln, der Hook-Block von
+    `shared.lua` in echter Lua-VM, Gleichheit der Hook-Mengen von Lua und JS, 21 Lane-Pins),
+    `scripts/test-holder-mirror.mjs` (Abbildung auf die Server-Gruppen).
 - **Server-autoritative Waffenpfade an bestehenden Schaltern, kein neuer Config-Key** (Begründung
   `fc3fa28`, `8054a92`, `9f55ad9`; ein additiver Schlüssel wäre der Vier-Stellen-Vertrag ohne Gewinn;
   beide Trägerschalter starten deaktiviert). **Seit 2026-09-24 bannen alle drei** (Owner-Entscheidung

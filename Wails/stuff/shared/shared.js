@@ -2215,6 +2215,13 @@ function isIgnoredEvent(eventName) {
     "SetWeaponDamageModifier", "N_0x4757f00bc6323cfe",
     "MumbleSetTalkerProximity", "NetworkSetTalkerProximity",
     "RequestStreamedTextureDict",
+    "FreezeEntityPosition", "SetEntityCollision", "SetVehicleTyresCanBurst",
+    "SetPlayerWeaponDamageModifier", "SetPlayerMeleeWeaponDamageModifier",
+    "SetPlayerWeaponDefenseModifier", "SetPlayerWeaponDefenseModifier_2",
+    "SetPlayerMeleeWeaponDefenseModifier", "SetPlayerMaxArmour",
+    "SetPedArmour", "AddArmourToPed", "SetPedMaxHealth", "SetEntityMaxHealth",
+    "SetSuperJumpThisFrame", "SetVehicleFuelLevel", "SetVehicleCustomPrimaryColour",
+    "AttachEntityToEntity", "DetachEntity", "SetEntityVelocity", "ApplyForceToEntity",
   ]);
 
   function wrap(name, action, predicate, detailResolver) {
@@ -2421,6 +2428,65 @@ function isIgnoredEvent(eventName) {
     for (const name of ["MumbleSetTalkerProximity", "NetworkSetTalkerProximity", "MumbleSetAudioOutputDistance"]) {
       wrap(name, "voice", undefined, (distance) => distance);
     }
+
+    // States a script sets on the own ped, the own player or the vehicle it drives (see shared.lua). A
+    // repeat of the same value inside a second stops here: scripts call these in loops.
+    const steadySeen = new Map();
+    function steady(key, target, value) {
+      if (target === null || target === undefined || target === false) return null;
+      const now = typeof originalGetGameTimer === "function" ? originalGetGameTimer() : 0;
+      const seen = steadySeen.get(key);
+      if (seen && seen.target === target && seen.value === value && now >= seen.at && now - seen.at < 1000) return null;
+      steadySeen.set(key, { target, value, at: now });
+      return target;
+    }
+    const stateFlag = (toggle) => (toggle === true || toggle === 1 ? 1 : 0);
+    const vehicleFlagDetail = (vehicle, toggle) => vehicleStateDetail(vehicle, stateFlag(toggle));
+    const vehicleHeldDetail = (vehicle) => vehicleStateDetail(vehicle, 1);
+    for (const name of ["FreezeEntityPosition", "SetEntityCollision"]) {
+      wrap(name, "appearance", (entity, toggle) => steady(`${name}:ped`, playerPedTarget(entity), stateFlag(toggle)),
+        (_entity, toggle) => stateFlag(toggle));
+      wrap(name, "appearance", (entity, toggle) => steady(`${name}:vehicle`, vehicleTarget(entity), stateFlag(toggle)),
+        vehicleFlagDetail);
+    }
+    for (const name of ["SetEntityInvincible", "SetEntityCanBeDamaged"]) {
+      wrap(name, "protection", (entity, toggle) => steady(`${name}:vehicle`, vehicleTarget(entity), stateFlag(toggle)),
+        vehicleFlagDetail);
+    }
+    wrap("SetVehicleTyresCanBurst", "vehicle",
+      (vehicle, toggle) => steady("SetVehicleTyresCanBurst:vehicle", vehicleTarget(vehicle), stateFlag(toggle)),
+      vehicleFlagDetail);
+    for (const name of [
+      "SetPlayerWeaponDamageModifier", "SetPlayerMeleeWeaponDamageModifier", "SetPlayerWeaponDefenseModifier",
+      "SetPlayerWeaponDefenseModifier_2", "SetPlayerMeleeWeaponDefenseModifier",
+    ]) wrap(name, "weapon", (player, value) => steady(name, playerTarget(player), value), (_player, value) => value);
+    wrap("SetPlayerMaxArmour", "protection",
+      (player, value) => steady("SetPlayerMaxArmour", playerTarget(player), value), (_player, value) => value);
+    for (const name of ["SetPedArmour", "AddArmourToPed", "SetPedMaxHealth", "SetEntityMaxHealth"]) {
+      wrap(name, "protection", (entity, value) => steady(name, playerPedTarget(entity), value), (_entity, value) => value);
+    }
+    wrap("SetSuperJumpThisFrame", "stamina",
+      (player) => steady("SetSuperJumpThisFrame", playerTarget(player), 1), () => true);
+    let fuelHigh = false;
+    wrap("SetVehicleFuelLevel", "vehicle", (vehicle, level) => {
+      const high = typeof level === "number" && level > 150;
+      if (!high && !fuelHigh) return null;
+      const target = steady("SetVehicleFuelLevel", vehicleTarget(vehicle), high ? 1 : 0);
+      if (target) fuelHigh = high;
+      return target;
+    }, vehicleStateDetail);
+    wrap("SetVehicleCustomPrimaryColour", "vehicle",
+      (vehicle) => steady("SetVehicleCustomPrimaryColour", vehicleTarget(vehicle), 1), vehicleHeldDetail);
+    wrap("AttachEntityToEntity", "entity",
+      (vehicle) => steady("vehicle-attached", vehicleTarget(vehicle), 1), vehicleHeldDetail);
+    wrap("DetachEntity", "entity",
+      (vehicle) => steady("vehicle-attached", vehicleTarget(vehicle), 0), (vehicle) => vehicleStateDetail(vehicle, 0));
+    wrap("SetEntityVelocity", "stamina", (entity, x, y, z) => {
+      if (typeof x !== "number" || typeof y !== "number" || typeof z !== "number" || x * x + y * y + z * z <= 90.25) return null;
+      return steady("SetEntityVelocity", playerPedTarget(entity), 1);
+    }, () => true);
+    wrap("ApplyForceToEntity", "stamina",
+      (entity) => steady("ApplyForceToEntity", playerPedTarget(entity), 1), () => true);
 
     // JavaScript counterpart of shared.lua's executor and thread guards. Reports go to ReportInstalledJsGuard,
     // which only logs to the dev console until client.lua enforces them (Trusted.ENFORCE_JS_GUARDS).

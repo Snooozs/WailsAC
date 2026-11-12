@@ -312,10 +312,23 @@ check('released line', devLogs[2], 'script state released: visibility by garage'
 local samples = { true, false, 1, 0, -1, 99, 100, 179, 179.9, 180, 255, 1.0, 1.25, 1.26, -2.0, 19.99, 20, 25, 3e38,
     'x', { toggle = true }, { toggle = false }, { weaponHash = 1, value = 1.1 }, { weaponHash = 1, value = 1.11 },
     { weaponHash = 1 } }
-local compared = 0
+local clientOnly = {
+    RequestStreamedTextureDict = true, FreezeEntityPosition = true, SetEntityCollision = true,
+    SetPlayerWeaponDamageModifier = true, SetPlayerMeleeWeaponDamageModifier = true,
+    SetPlayerWeaponDefenseModifier = true, SetPlayerWeaponDefenseModifier_2 = true,
+    SetPlayerMeleeWeaponDefenseModifier = true, SetPlayerMaxArmour = true, SetPedArmour = true,
+    AddArmourToPed = true, SetPedMaxHealth = true, SetEntityMaxHealth = true, SetSuperJumpThisFrame = true,
+    SetVehicleTyresCanBurst = true, SetVehicleFuelLevel = true, SetVehicleCustomPrimaryColour = true,
+    AttachEntityToEntity = true, DetachEntity = true, SetEntityVelocity = true, ApplyForceToEntity = true,
+}
+local compared, clientOnlySeen = 0, 0
 for nativeName, rule in pairs(Trusted.InstalledStateRules) do
     local serverRule = WailsSessionSecurityPrivate.installedPersistentNativeRules[nativeName]
-    if nativeName ~= 'RequestStreamedTextureDict' then
+    if clientOnly[nativeName] then
+        -- Hooked on the client alone: a server rule of the same name would start granting a server window.
+        assert(serverRule == nil, nativeName .. ' must not have a server rule')
+        clientOnlySeen = clientOnlySeen + 1
+    else
         assert(serverRule, nativeName .. ' has no server rule')
         check(nativeName .. ' group', rule.group, serverRule.group)
         check(nativeName .. ' mode', rule.mode, serverRule.mode)
@@ -333,6 +346,154 @@ for nativeName, rule in pairs(Trusted.InstalledStateRules) do
     end
 end
 check('rules compared', compared > 300, true)
+check('client-only rules', clientOnlySeen, 21)
+
+-- ---- hooks added for states no native was hooked for ----
+-- frozen ped: one engine flag, so any integrated script that clears it ends every holder of it
+reset()
+observe('spawn', 'FreezeEntityPosition', 1)
+check('frozen by a script', held('frozen'), true)
+check('a frozen ped is not a frozen vehicle', held('vehicle-frozen'), false)
+observe('other', 'FreezeEntityPosition', 1)
+check('two scripts hold it', count(), 2)
+observe('third', 'FreezeEntityPosition', 0)
+check('any script unfreezing ends every holder', held('frozen'), false)
+check('no holder left', count(), 0)
+observe('spawn', 'FreezeEntityPosition', true)
+check('frozen, boolean detail', held('frozen'), true)
+ped = 12
+check('a new ped is not held frozen', held('frozen'), false)
+ped = 11
+observe('spawn', 'FreezeEntityPosition', false)
+check('unfrozen, boolean detail', held('frozen'), false)
+
+-- the same native on the driven vehicle arrives as a table and is its own group
+reset()
+observe('garage', 'FreezeEntityPosition', { entityNetId = 5, value = 1 })
+check('frozen vehicle held', held('vehicle-frozen'), true)
+check('a frozen vehicle is not a frozen ped', held('frozen'), false)
+vehicle = 701
+check('another vehicle is not held', held('vehicle-frozen'), false)
+vehicle = 700
+observe('spawn', 'FreezeEntityPosition', 1)
+observe('garage', 'FreezeEntityPosition', { entityNetId = 5, value = 0 })
+check('unfreezing the vehicle keeps the ped holder', held('frozen'), true)
+check('and ends the vehicle holder', held('vehicle-frozen'), false)
+
+-- collision: held by the off value
+reset()
+observe('spawn', 'SetEntityCollision', 0)
+check('collision off held', held('collision-off'), true)
+observe('spawn', 'SetEntityCollision', 1)
+check('collision on releases', held('collision-off'), false)
+observe('garage', 'SetEntityCollision', { entityNetId = 5, value = 0 })
+check('vehicle collision off held', held('vehicle-collision-off'), true)
+check('not as the ped group', held('collision-off'), false)
+observe('garage', 'SetEntityCollision', { entityNetId = 5, value = 1 })
+check('vehicle collision on releases', held('vehicle-collision-off'), false)
+
+-- player modifiers: only a value above the stock one is a state
+reset()
+for nativeName, group in pairs({
+    SetPlayerWeaponDamageModifier = 'player-weapon-damage', SetPlayerMeleeWeaponDamageModifier = 'player-melee-damage',
+    SetPlayerWeaponDefenseModifier = 'player-weapon-defense', SetPlayerWeaponDefenseModifier_2 = 'player-weapon-defense-2',
+    SetPlayerMeleeWeaponDefenseModifier = 'player-melee-defense',
+}) do
+    observe('arena', nativeName, 1.0)
+    check(nativeName .. ' at stock is no holder', held(group), false)
+    observe('arena', nativeName, 1.5)
+    check(nativeName .. ' above stock is held', held(group), true)
+    check(nativeName .. ' holds only its own group', count(), 1)
+    observe('arena', nativeName, 0.8)
+    check(nativeName .. ' below stock releases', held(group), false)
+    observe('arena', nativeName, 'x')
+    check(nativeName .. ' ignores a non-number', count(), 0)
+end
+
+-- armour and health ceilings
+reset()
+observe('vest', 'SetPlayerMaxArmour', 100)
+check('stock max armour is no holder', held('max-armour'), false)
+observe('vest', 'SetPlayerMaxArmour', 200)
+check('raised max armour held', held('max-armour'), true)
+observe('vest', 'SetPedMaxHealth', 200)
+check('stock max health is no holder', held('max-health'), false)
+observe('vest', 'SetPedMaxHealth', 300)
+check('raised max health held', held('max-health'), true)
+observe('vest', 'SetEntityMaxHealth', 200)
+check('either native lowers it again', held('max-health'), false)
+ped = 12
+observe('vest', 'SetEntityMaxHealth', 400)
+ped = 11
+check('max health of another ped is not this one', held('max-health'), false)
+
+-- armour refills and velocity pushes fade on their own
+reset()
+observe('vest', 'SetPedArmour', 100)
+check('armour refill held', held('armour'), true)
+clock = clock + 4999
+check('still inside the armour window', held('armour'), true)
+clock = clock + 1
+check('armour window over', held('armour'), false)
+observe('vest', 'AddArmourToPed', 50)
+check('added armour held', held('armour'), true)
+reset()
+observe('launchpad', 'SetEntityVelocity', true)
+check('velocity push held', held('velocity'), true)
+clock = clock + 3000
+check('velocity window over', held('velocity'), false)
+observe('launchpad', 'ApplyForceToEntity', true)
+check('force push held', held('velocity'), true)
+
+-- super jump is refreshed by the frame native and fades without it
+reset()
+observe('arena', 'SetSuperJumpThisFrame', true)
+check('super jump held', held('superjump'), true)
+clock = clock + 5000
+check('super jump fades', held('superjump'), false)
+
+-- vehicle states of the driven vehicle
+reset()
+observe('garage', 'SetVehicleTyresCanBurst', { entityNetId = 5, value = 0 })
+check('bulletproof tyres held', held('tyres'), true)
+observe('garage', 'SetVehicleTyresCanBurst', { entityNetId = 5, value = 1 })
+check('burstable tyres release', held('tyres'), false)
+observe('garage', 'SetVehicleFuelLevel', { entityNetId = 5, value = 150 })
+check('a stock tank is no holder', held('fuel'), false)
+observe('garage', 'SetVehicleFuelLevel', { entityNetId = 5, value = 151 })
+check('a larger tank is held', held('fuel'), true)
+observe('garage', 'SetVehicleFuelLevel', { entityNetId = 5, value = 60 })
+check('a normal level releases', held('fuel'), false)
+observe('paint', 'SetVehicleCustomPrimaryColour', { entityNetId = 5, value = 1 })
+check('script colour held', held('vehicle-colour'), true)
+clock = clock + 10000
+check('script colour fades', held('vehicle-colour'), false)
+observe('tow', 'AttachEntityToEntity', { entityNetId = 5, value = 1 })
+check('attached by a script', held('vehicle-attached'), true)
+observe('other', 'DetachEntity', { entityNetId = 5, value = 0 })
+check('another script detaching does not release', held('vehicle-attached'), true)
+observe('tow', 'DetachEntity', { entityNetId = 5, value = 0 })
+check('the same script detaching releases', held('vehicle-attached'), false)
+observe('tow', 'AttachEntityToEntity', 1)
+check('a vehicle rule ignores a plain value', count(), 0)
+
+-- vehicle protection: the two natives the ped holders already use, in their vehicle form
+reset()
+local variants = Trusted.InstalledVehicleVariantRules
+check('ped rules carry their vehicle form', Trusted.InstalledStateRules.FreezeEntityPosition.onVehicle, variants.FreezeEntityPosition)
+check('protection natives have no ped rule here', Trusted.InstalledStateRules.SetEntityInvincible, nil)
+Trusted.recordInstalledState('garage', variants.SetEntityInvincible, { entityNetId = 5, value = 1 }, clock)
+check('invincible vehicle held', Trusted.installedVehicleProtectionHeld(vehicle), true)
+check('not for another vehicle', Trusted.installedVehicleProtectionHeld(701), false)
+Trusted.recordInstalledState('garage', variants.SetEntityInvincible, { entityNetId = 5, value = 0 }, clock)
+check('vulnerable again', Trusted.installedVehicleProtectionHeld(vehicle), false)
+Trusted.recordInstalledState('garage', variants.SetEntityCanBeDamaged, { entityNetId = 5, value = 0 }, clock)
+check('undamageable vehicle held', Trusted.installedVehicleProtectionHeld(vehicle), true)
+Trusted.recordInstalledState('garage', variants.SetEntityCanBeDamaged, { entityNetId = 5, value = 1 }, clock)
+check('damageable again', Trusted.installedVehicleProtectionHeld(vehicle), false)
+Trusted.ENFORCE_INSTALLED_STATE_HOLDERS = false
+Trusted.recordInstalledState('garage', variants.SetEntityInvincible, { entityNetId = 5, value = 1 }, clock)
+check('not enforced: vehicle protection excuses nothing', Trusted.installedVehicleProtectionHeld(vehicle), false)
 
 return 'ok:' .. cases
 `;
@@ -343,6 +504,21 @@ assert.ok(baseline.ok, `shipped holder block failed: ${baseline.message}`);
 const holderCases = Number(baseline.message.slice(3));
 
 const holderMutations = [
+  ["a stock modifier counts as a state",
+    "return Trusted.type(detail) == 'number' and detail > rule.above",
+    "return Trusted.type(detail) == 'number' and detail >= rule.above"],
+  ["a vehicle call is recorded as the ped state",
+    "if rule.onVehicle ~= nil and Trusted.type(detail) == 'table' then rule = rule.onVehicle end",
+    ""],
+  ["a cleared engine flag keeps the other holders",
+    "if other.group == rule.group and other.ped == ped and other.vehicle == vehicle then",
+    "if false then"],
+  ["clearing the vehicle flag ends the ped holders too",
+    "if other.group == rule.group and other.ped == ped and other.vehicle == vehicle then",
+    "if other.ped == nil or other.ped ~= nil then"],
+  ["one protection group answers for no vehicle",
+    "        return Trusted.installedStateHeld('vehicle-invincible', nil, vehicle)\n            or Trusted.installedStateHeld('vehicle-undamageable', nil, vehicle)",
+    "        return Trusted.installedStateHeld('vehicle-invincible', nil, vehicle)\n            and Trusted.installedStateHeld('vehicle-undamageable', nil, vehicle)"],
   ["a holder covers every ped",
     "if holder.group == group and (holder.ped == nil or holder.ped == ped)",
     "if holder.group == group"],
@@ -581,6 +757,235 @@ for (const isServer of [false, true]) {
   caught += 1;
 }
 
+// ---- 3b. the state hooks of shared.lua: target, value and the one-second repeat filter ----
+function stateHookProgram(shared) {
+  const block = between(shared, "    local steadySeen = {}", "\n    local vehicleTuningGuardEnabled = false");
+  return String.raw`
+local clock = 1000
+local function originalGetGameTimer() return clock end
+local originalType = type
+local wailsRuntimeExportsReady = true
+local ownPed, ownPlayer, ownVehicle = 11, 3, 700
+local pedReads, vehicleReads = 0, 0
+local function clientPed(entity) pedReads = pedReads + 1; return entity == ownPed and entity or nil end
+local function clientPlayer(player) return player == ownPlayer and player or nil end
+local function vehicleTarget(vehicle) vehicleReads = vehicleReads + 1; return vehicle == ownVehicle and vehicle or nil end
+local function vehicleStateDetail(vehicle, value) return { entityNetId = vehicle + 1, value = value } end
+local hookArgument = {
+    second = function(_, value) return value end,
+    yes = function() return true end,
+    toggle = function(_, value) return (value == true or value == 1) and 1 or 0 end,
+    flag = function(value) return (value == true or value == 1) and 1 or 0 end,
+}
+local hooks = {}
+local function installHook(nativeName, action, predicate, detailResolver)
+    hooks[nativeName] = hooks[nativeName] or {}
+    table.insert(hooks[nativeName], { action = action, predicate = predicate, detail = detailResolver })
+end
+do
+${block}
+end
+local cases = 0
+local function check(label, actual, expected)
+    cases = cases + 1
+    if actual ~= expected then error(label .. ': expected ' .. tostring(expected) .. ', got ' .. tostring(actual), 2) end
+end
+local function hook(nativeName, index) return hooks[nativeName][index or 1] end
+local function count(nativeName) return hooks[nativeName] and #hooks[nativeName] or 0 end
+
+-- which natives are hooked, how often and under which category
+for nativeName, expected in pairs({
+    FreezeEntityPosition = 2, SetEntityCollision = 2, SetEntityInvincible = 1, SetEntityCanBeDamaged = 1,
+    SetVehicleTyresCanBurst = 1, SetPlayerWeaponDamageModifier = 1, SetPlayerMeleeWeaponDamageModifier = 1,
+    SetPlayerWeaponDefenseModifier = 1, SetPlayerWeaponDefenseModifier_2 = 1, SetPlayerMeleeWeaponDefenseModifier = 1,
+    SetPlayerMaxArmour = 1, SetPedArmour = 1, AddArmourToPed = 1, SetPedMaxHealth = 1, SetEntityMaxHealth = 1,
+    SetSuperJumpThisFrame = 1, SetVehicleFuelLevel = 1, SetVehicleCustomPrimaryColour = 1, AttachEntityToEntity = 1,
+    DetachEntity = 1, SetEntityVelocity = 1, ApplyForceToEntity = 1,
+}) do
+    check(nativeName .. ' hook count', count(nativeName), expected)
+end
+local total = 0
+for _ in pairs(hooks) do total = total + 1 end
+check('no other native is hooked here', total, 22)
+for nativeName, list in pairs(hooks) do
+    for _, entry in ipairs(list) do
+        if entry.action == 'movement' then error(nativeName .. ' must not be a movement observation') end
+    end
+end
+
+-- ped form of a toggle: own ped only, same value inside a second is dropped
+local freezePed, freezeVehicle = hook('FreezeEntityPosition', 1), hook('FreezeEntityPosition', 2)
+check('own ped frozen is seen', freezePed.predicate(11, true), 11)
+check('detail is 1/0', freezePed.detail(11, true), 1)
+check('a repeat is dropped', freezePed.predicate(11, true), nil)
+clock = clock + 999
+check('still dropped inside a second', freezePed.predicate(11, 1), nil)
+clock = clock + 1
+check('seen again after a second', freezePed.predicate(11, true), 11)
+check('a change is seen at once', freezePed.predicate(11, false), 11)
+check('unfreeze detail', freezePed.detail(11, false), 0)
+check('and back at once', freezePed.predicate(11, true), 11)
+check('a foreign ped is never seen', freezePed.predicate(12, true), nil)
+check('the vehicle form ignores the ped', freezeVehicle.predicate(11, true), nil)
+check('the ped form ignores the vehicle', freezePed.predicate(700, true), nil)
+check('own vehicle frozen is seen', freezeVehicle.predicate(700, true), 700)
+local detail = freezeVehicle.detail(700, true)
+check('vehicle detail carries the network id', detail.entityNetId, 701)
+check('vehicle detail carries 1/0', detail.value, 1)
+check('ped and vehicle are throttled apart', freezeVehicle.predicate(700, true), nil)
+check('a foreign vehicle is never seen', freezeVehicle.predicate(701, true), nil)
+
+-- before Wails answers nothing is looked at and nothing is remembered
+wailsRuntimeExportsReady = false
+local collisionPed = hook('SetEntityCollision', 1)
+check('not ready: nothing seen', collisionPed.predicate(11, false), nil)
+wailsRuntimeExportsReady = true
+check('ready: the same call is seen', collisionPed.predicate(11, false), 11)
+check('collision off detail', collisionPed.detail(11, false), 0)
+
+-- vehicle forms of the two protection natives and the tyres
+check('vehicle invincible seen', hook('SetEntityInvincible').predicate(700, true), 700)
+check('ped invincible is not this hook', hook('SetEntityInvincible').predicate(11, true), nil)
+check('vehicle undamageable seen', hook('SetEntityCanBeDamaged').predicate(700, false), 700)
+check('undamageable detail', hook('SetEntityCanBeDamaged').detail(700, false).value, 0)
+check('tyres seen', hook('SetVehicleTyresCanBurst').predicate(700, false), 700)
+check('tyres category', hook('SetVehicleTyresCanBurst').action, 'vehicle')
+
+-- player values
+local damage = hook('SetPlayerWeaponDamageModifier')
+check('own player modifier seen', damage.predicate(3, 2.0), 3)
+check('modifier detail is the value', damage.detail(3, 2.0), 2.0)
+check('same value dropped', damage.predicate(3, 2.0), nil)
+check('new value seen', damage.predicate(3, 1.0), 3)
+check('another player never seen', damage.predicate(4, 2.0), nil)
+check('modifier category', damage.action, 'weapon')
+check('player id 0 is a player', (function()
+    ownPlayer = 0
+    local seen = hook('SetPlayerMaxArmour').predicate(0, 200)
+    ownPlayer = 3
+    return seen
+end)(), 0)
+
+-- ped values
+check('armour seen', hook('SetPedArmour').predicate(11, 100), 11)
+check('armour detail', hook('SetPedArmour').detail(11, 100), 100)
+check('armour repeat dropped', hook('SetPedArmour').predicate(11, 100), nil)
+check('added armour is its own native', hook('AddArmourToPed').predicate(11, 100), 11)
+check('max health of a foreign ped never seen', hook('SetPedMaxHealth').predicate(12, 500), nil)
+
+-- super jump runs every frame
+local jump = hook('SetSuperJumpThisFrame')
+check('super jump seen', jump.predicate(3), 3)
+for _ = 1, 30 do clock = clock + 16; check('frame repeat dropped', jump.predicate(3), nil) end
+clock = clock + 600
+check('seen again after a second', jump.predicate(3), 3)
+check('super jump detail', jump.detail(3), true)
+
+-- fuel: a normal level is silent until this resource reported a high one
+local fuel = hook('SetVehicleFuelLevel')
+vehicleReads = 0
+for level = 100, 60, -1 do check('normal fuel is silent', fuel.predicate(700, level + 0.5), nil) end
+check('normal fuel never reads the vehicle', vehicleReads, 0)
+check('a high level is seen', fuel.predicate(700, 151), 700)
+check('fuel detail carries the level', fuel.detail(700, 151).value, 151)
+check('high repeat dropped', fuel.predicate(700, 180), nil)
+check('the drop back is seen once', fuel.predicate(700, 90), 700)
+check('then normal fuel is silent again', fuel.predicate(700, 89), nil)
+clock = clock + 2000
+check('a high level on a foreign vehicle is not seen', fuel.predicate(701, 200), nil)
+check('and does not open the normal path', fuel.predicate(700, 80), nil)
+check('a non-number is silent', fuel.predicate(700, 'full'), nil)
+
+-- attach and detach are one state: neither hides the other
+local attach, detach = hook('AttachEntityToEntity'), hook('DetachEntity')
+check('attach seen', attach.predicate(700, 55), 700)
+check('attach detail', attach.detail(700, 55).value, 1)
+check('detach right after is seen', detach.predicate(700), 700)
+check('detach detail', detach.detail(700).value, 0)
+check('attach right after is seen', attach.predicate(700, 55), 700)
+check('attach repeat dropped', attach.predicate(700, 55), nil)
+check('attaching another entity is not seen', attach.predicate(55, 700), nil)
+
+-- velocity: only a push above the on-foot ceiling, only on the own ped
+local velocity = hook('SetEntityVelocity')
+pedReads = 0
+check('a small velocity is silent', velocity.predicate(11, 3.0, 4.0, 0.0), nil)
+check('exactly the ceiling is silent', velocity.predicate(11, 9.5, 0.0, 0.0), nil)
+check('small velocities never read the ped', pedReads, 0)
+check('a push is seen', velocity.predicate(11, 20.0, 0.0, 5.0), 11)
+check('a push on another entity is not seen', velocity.predicate(12, 20.0, 0.0, 5.0), nil)
+check('a bad argument is silent', velocity.predicate(11, 'x', 0.0, 0.0), nil)
+check('velocity is a stamina observation', velocity.action, 'stamina')
+check('force on the own ped is seen', hook('ApplyForceToEntity').predicate(11), 11)
+check('force on another entity is not', hook('ApplyForceToEntity').predicate(700), nil)
+return 'ok:' .. cases
+`;
+}
+let stateHookCases = 0;
+{
+  const result = runLua(stateHookProgram(sharedLua));
+  assert.ok(result.ok, `state hooks failed: ${result.message}`);
+  stateHookCases = Number(result.message.slice(3));
+  for (const [label, from, to] of [
+    ["a repeat is never dropped",
+      "if seen and seen.target == target and seen.value == value and now >= seen.at and now - seen.at < 1000 then",
+      "if false then"],
+    ["a change is dropped like a repeat",
+      "if seen and seen.target == target and seen.value == value and now >= seen.at and now - seen.at < 1000 then",
+      "if seen and seen.target == target and now >= seen.at and now - seen.at < 1000 then"],
+    ["hooks run before Wails answers",
+      "if not target or not wailsRuntimeExportsReady then return nil end",
+      "if not target then return nil end"],
+    ["every fuel level is reported",
+      "if not high and not fuelHigh then return nil end",
+      ""],
+    ["a foreign vehicle opens the fuel path",
+      "if target then fuelHigh = high end",
+      "fuelHigh = high"],
+    ["every velocity is a push",
+      "            or x * x + y * y + z * z <= 90.25\n",
+      ""],
+    ["detach hides the next attach",
+      "return steady('vehicle-attached', vehicleTarget(vehicle), 0)",
+      "return steady('vehicle-attached', vehicleTarget(vehicle), 1)"],
+    ["the vehicle form sees the ped",
+      "return function(entity, toggle) return steady(key, vehicleTarget(entity), hookArgument.flag(toggle)) end",
+      "return function(entity, toggle) return steady(key, clientPed(entity) or vehicleTarget(entity), hookArgument.flag(toggle)) end"],
+  ]) {
+    assert.ok(sharedLua.includes(from), `mutation anchor missing: ${label}`);
+    assert.ok(!runLua(stateHookProgram(sharedLua.replace(from, to))).ok, `mutation survived: ${label}`);
+    caught += 1;
+  }
+}
+// The same hooks exist in shared.js, with the same targets and the same repeat filter.
+{
+  const jsBlock = between(sharedJs, "    const steadySeen = new Map();", "    // JavaScript counterpart of shared.lua's executor and thread guards.");
+  const luaBlock = between(sharedLua, "    local steadySeen = {}", "\n    local vehicleTuningGuardEnabled = false");
+  const luaHooked = new Set([...luaBlock.matchAll(/installHook\('(\w+)'/g)].map((match) => match[1]));
+  for (const list of luaBlock.matchAll(/for _, nativeName in ipairs\(\{([^}]*)\}\) do/g)) {
+    for (const match of list[1].matchAll(/'(\w+)'/g)) luaHooked.add(match[1]);
+  }
+  const jsHooked = new Set([...jsBlock.matchAll(/wrap\("(\w+)"/g)].map((match) => match[1]));
+  for (const list of jsBlock.matchAll(/for \(const name of \[([^\]]*)\]\)/g)) {
+    for (const match of list[1].matchAll(/"(\w+)"/g)) jsHooked.add(match[1]);
+  }
+  assert.equal(luaHooked.size, 22);
+  assert.deepEqual([...jsHooked].sort(), [...luaHooked].sort(), "shared.js hooks the same state natives as shared.lua");
+  assert.match(jsBlock, /if \(seen && seen\.target === target && seen\.value === value && now >= seen\.at && now - seen\.at < 1000\) return null;/);
+  assert.match(jsBlock, /if \(!high && !fuelHigh\) return null;/);
+  assert.match(jsBlock, /x \* x \+ y \* y \+ z \* z <= 90\.25\) return null;/);
+  assert.doesNotMatch(luaBlock, /'movement'/, "a state hook is never a movement observation");
+  assert.doesNotMatch(jsBlock, /"movement"/, "a state hook is never a movement observation");
+  // Client only: on the server these natives would start granting action windows.
+  const before = sharedLua.slice(0, sharedLua.indexOf("    local steadySeen = {}"));
+  assert.ok(before.lastIndexOf("\nif not isServer then\n") > before.lastIndexOf("\nend\n"), "the state hooks sit in the client-only block");
+  const serverCategories = between(server, "    installedActionNativeCategories = {", "\n    },");
+  for (const native of ["FreezeEntityPosition", "SetEntityCollision", "SetPlayerWeaponDamageModifier", "SetPedArmour",
+    "SetSuperJumpThisFrame", "SetVehicleFuelLevel", "DetachEntity", "SetVehicleTyresCanBurst"]) {
+    assert.doesNotMatch(serverCategories, new RegExp(`\\b${native} = '`), `${native} must not be a server observation`);
+  }
+}
+
 // ---- 4. the texture predicate of shared.js ----
 {
   const block = between(sharedJs, "    const menuTextureDicts = new Set(", '    wrap("DrawSprite"');
@@ -612,7 +1017,7 @@ for (const isServer of [false, true]) {
 // ---- 5. static contracts ----
 const rulesText = between(client, "    Trusted.InstalledStateRules = {", "\n    }\n");
 const ruleNatives = [...rulesText.matchAll(/^\s+(\w+) = \{ group = '/gm)].map((match) => match[1]);
-assert.equal(ruleNatives.length, 18, "holder rule list changed: update this test and the three hook lists");
+assert.equal(ruleNatives.length, 38, "holder rule list changed: update this test and the three hook lists");
 const clientProvenance = between(client, "Trusted.ProvenanceCheckedObservationNatives = {", "\n    }");
 const luaProvenance = between(sharedLua, "local provenanceCheckedNatives = {", "\n}");
 const jsObserved = between(sharedJs, "const clientObservedNatives = new Set([", "]);");
@@ -660,8 +1065,38 @@ const lanePins = [
   [/if not textureAllowed\s*and native\('HasStreamedTextureDictLoaded', false, texture\)\s*and not Trusted\.installedStateHeld\('menu-texture', nil, nil, texture\)\s*then\s*confirm\(\s*'AntiLuaMenu'/, "AntiLuaMenu"],
 ];
 for (const [pattern, lane] of lanePins) assert.match(client, pattern, `${lane} must consult its holder`);
-assert.equal([...client.matchAll(/Trusted\.installedStateHeld\(/g)].length, 11,
-  "a new holder consultation needs its own pin here (one definition, one in the vehicle helper, nine in lanes)");
+assert.equal([...client.matchAll(/Trusted\.installedStateHeld\(/g)].length, 36,
+  "a new holder consultation needs its own pin here (one definition, three in the vehicle helpers, 32 in lanes)");
+for (const [pattern, lane] of [
+  [/and PN\.GetEntityCollisionDisabled\(ped\)\s*and not Trusted\.installedStateHeld\('collision-off', ped\)\s*then\s*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V1\)'\)/, "NoClip V1"],
+  [/and not PN\.IsPedRunningRagdollTask\(ped\)\s*and not Trusted\.installedStateHeld\('collision-off', ped\)\s*then\s*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V4\)'\)/, "NoClip V4"],
+  [/and movement \/ \(movedForMs \/ 1000\.0\) >= 1\.0\s*and not Trusted\.installedStateHeld\('collision-off', ped\)\s*then\s*trustedBanPlayer\('NoClip', 'Player tried to use noclip \(V15 \/ Susano\)'\)/, "NoClip V15"],
+  [/local eligible = \(frozen == true or frozen == 1\)\s*and not Trusted\.installedStateHeld\('frozen', ped\)/, "NoClip V19"],
+  [/legacyNcNative\('IsEntityPositionFrozen', false, ped\)\s*and not Trusted\.installedStateHeld\('frozen', ped\)\s*or legacyNcNative\('GetEntityCollisionDisabled', false, ped\)\s*and not Trusted\.installedStateHeld\('collision-off', ped\)\s*or \(height > 4\.0 and speed < 1\)/, "NoClip V33 (ped)"],
+  [/legacyNcNative\('IsEntityPositionFrozen', false, vehicle\)\s*and not Trusted\.installedStateHeld\('vehicle-frozen', nil, vehicle\)\s*or legacyNcNative\('GetEntityCollisionDisabled', false, vehicle\)\s*and not Trusted\.installedStateHeld\('vehicle-collision-off', nil, vehicle\)/, "NoClip V33 (vehicle)"],
+  [/if validSpeedState and not hasGrant\('movement'\)\s*and not Trusted\.installedStateHeld\('velocity', ped, nil, nil, speedNow\)\s*then/, "SpeedHack V68"],
+  [/if \(health > 200 or maxHealth > 200\) and not Trusted\.installedStateHeld\('max-health', ped\)\s*or armour > 100 and not Trusted\.installedStateHeld\('max-armour'\)\s*then\s*report\('AntiOverrideHealthStats'/, "AntiOverrideHealthStats V79"],
+  [/and armourValue - state\.lastArmourValue >= 40\s*and not Trusted\.installedStateHeld\('armour', ped, nil, nil, detectionNow\)\s*then/, "AntiInfiniteRefill V81"],
+  [/and native\('IsPedDoingBeastJump', false, ped\)\s*and not Trusted\.installedStateHeld\('superjump', nil, nil, nil, detectionNow\)\s*then\s*report\('AntiSuperJump'/, "AntiSuperJump V86"],
+  [/GetPlayerWeaponDamageModifier', 1\.0, playerId\) > 1\.0\s*and not Trusted\.installedStateHeld\('player-weapon-damage'\)\s*then[^\n]*\n[^\n]*\(V107\)/, "V107"],
+  [/GetPlayerWeaponDefenseModifier', 1\.0, playerId\) > 1\.0\s*and not Trusted\.installedStateHeld\('player-weapon-defense'\)\s*then[^\n]*\n[^\n]*\(V108\)/, "V108"],
+  [/GetPlayerWeaponDefenseModifier_2', 1\.0, playerId\) > 1\.0\s*and not Trusted\.installedStateHeld\('player-weapon-defense-2'\)\s*then[^\n]*\n[^\n]*\(V109\)/, "V109"],
+  [/GetPlayerMeleeWeaponDefenseModifier', 1\.0, playerId\) > 1\.0\s*and not Trusted\.installedStateHeld\('player-melee-defense'\)\s*then[^\n]*\n[^\n]*\(V110\)/, "V110"],
+  [/GetPlayerMeleeWeaponDamageModifier', 1\.0, playerId\) > 1\.0\s*and not Trusted\.installedStateHeld\('player-melee-damage'\)\s*then[^\n]*\n[^\n]*\(V111\)/, "V111"],
+  [/native\('GetEntityCanBeDamaged', true, vehicle\) == false\s*and not Trusted\.installedVehicleProtectionHeld\(vehicle\)\s*then/, "AntiVehicleGodmode V127"],
+  [/native\('GetEntityCollisionDisabled', false, vehicle\) == true\s*and not Trusted\.installedStateHeld\('vehicle-collision-off', nil, vehicle\)/, "NoClip V128"],
+  [/fuel > 150\.0\s*and not Trusted\.installedStateHeld\('fuel', nil, vehicle\)\s*then/, "AntiVehicleFuel V130"],
+  [/native\('GetVehicleTyresCanBurst', true, vehicle\) == false\s*and not Trusted\.installedStateHeld\('tyres', nil, vehicle\)\s*then/, "AntiBulletproofTires V132"],
+  [/elseif not hasGrant\('vehicle'\) and not hasGrant\('appearance'\)\s*and not Trusted\.installedStateHeld\('vehicle-colour', nil, vehicle, nil, detectionNow\)\s*then/, "AntiRainbowVehicle V133"],
+  [/native\('GetEntityAttachedTo', 0, vehicle\) ~= 0\s*and not Trusted\.installedStateHeld\('vehicle-attached', nil, vehicle\)\s*then/, "AntiAttachVehicles V135"],
+]) assert.match(client, pattern, `${lane} must consult its holder`);
+
+// The vehicle form of the two protection natives is recorded ahead of the ped holders and only for a table.
+assert.match(exportBody, /if Trusted\.type\(detail\) == 'table' and Trusted\.InstalledVehicleVariantRules\[nativeName\] then\s*return Trusted\.recordInstalledState\(\s*invokingResource, Trusted\.InstalledVehicleVariantRules\[nativeName\], detail, now\s*\)\s*end\s*if Trusted\.InstalledProtectionStates\[nativeName\] then/);
+const variantRules = between(client, "    Trusted.InstalledVehicleVariantRules = {", "\n    }\n");
+assert.deepEqual([...variantRules.matchAll(/^\s+(\w+) = \{ group = '/gm)].map((match) => match[1]).sort(),
+  ["FreezeEntityPosition", "SetEntityCanBeDamaged", "SetEntityCollision", "SetEntityInvincible"]);
+for (const match of variantRules.matchAll(/bind = '(\w+)'/g)) assert.equal(match[1], "vehicle", "a vehicle form binds to the vehicle");
 
 // The holdable textures are the same five names in all three files, and all are judged by the lane.
 const holdable = [...between(client, "Trusted.HoldableMenuTextures = {", "}").matchAll(/(\w+) = true/g)].map((m) => m[1]).sort();
@@ -681,4 +1116,4 @@ for (const native of ["NetworkSetInSpectatorMode", "NetworkSetInSpectatorModeExt
 }
 assert.match(sharedLua, /flag = function\(value\)\s*return \(value == true or value == 1\) and 1 or 0\s*end,/);
 
-console.log(`Installed state holders (real Lua VM): PASS (${holderCases + textureCases + frameCases} cases, ${caught} mutations caught)`);
+console.log(`Installed state holders (real Lua VM): PASS (${holderCases + textureCases + frameCases + stateHookCases} cases, ${caught} mutations caught)`);

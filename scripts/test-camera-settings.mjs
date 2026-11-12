@@ -137,6 +137,7 @@ Trusted.installedActionNativeCategories = {CreateCam='camera', CreateCamera='cam
 Trusted.allowedActionGrants = {camera=true}
 Trusted.installedIntentNativeKinds, Trusted.InstalledPersistentObservationNatives = {}, {}
 Trusted.OutfitObservationNatives = {}
+Trusted.InstalledVehicleVariantRules = {}
 Trusted.ProvenanceCheckedObservationNatives = {CreateCam=true, CreateCamera=true, CreateCamWithParams=true, CreateCameraWithParams=true, DestroyCam=true, DestroyAllCams=true, RenderScriptCams=true}
 Trusted.InstalledProtectionStates = {}
 Trusted.InstalledStateRules = {}

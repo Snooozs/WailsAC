@@ -7451,6 +7451,15 @@ Trusted.installedActionNativeCategories = {
     ModifyVehicleTopSpeed = 'vehicle', SetVehicleEnginePowerMultiplier = 'vehicle',
     SetVehicleCheatPowerIncrease = 'vehicle', SetVehicleEngineTorqueMultiplier = 'vehicle',
     SetVehicleGravityAmount = 'vehicle', SetVehicleHandlingFloat = 'vehicle',
+    FreezeEntityPosition = 'appearance', SetEntityCollision = 'appearance',
+    SetPlayerWeaponDamageModifier = 'weapon', SetPlayerMeleeWeaponDamageModifier = 'weapon',
+    SetPlayerWeaponDefenseModifier = 'weapon', SetPlayerWeaponDefenseModifier_2 = 'weapon',
+    SetPlayerMeleeWeaponDefenseModifier = 'weapon', SetPlayerMaxArmour = 'protection',
+    SetPedArmour = 'protection', AddArmourToPed = 'protection',
+    SetPedMaxHealth = 'protection', SetEntityMaxHealth = 'protection',
+    SetSuperJumpThisFrame = 'stamina', SetEntityVelocity = 'stamina', ApplyForceToEntity = 'stamina',
+    SetVehicleTyresCanBurst = 'vehicle', SetVehicleFuelLevel = 'vehicle',
+    SetVehicleCustomPrimaryColour = 'vehicle', AttachEntityToEntity = 'entity', DetachEntity = 'entity',
     AddAmmoToPed = 'weapon', AddAmmoToPedByType = 'weapon', RefillAmmoInstantly = 'weapon',
     SetAmmoInClip = 'weapon', SetPedAmmo = 'weapon', SetPedAmmoByType = 'weapon',
     GiveWeaponToPed = 'weapon', GiveDelayedWeaponToPed = 'weapon',
@@ -7975,6 +7984,13 @@ if Trusted.registerInstalledActionExport then
         SetWeaponDamageModifier = true, N_0x4757f00bc6323cfe = true,
         MumbleSetTalkerProximity = true, NetworkSetTalkerProximity = true,
         RequestStreamedTextureDict = true,
+        FreezeEntityPosition = true, SetEntityCollision = true, SetVehicleTyresCanBurst = true,
+        SetPlayerWeaponDamageModifier = true, SetPlayerMeleeWeaponDamageModifier = true,
+        SetPlayerWeaponDefenseModifier = true, SetPlayerWeaponDefenseModifier_2 = true,
+        SetPlayerMeleeWeaponDefenseModifier = true, SetPlayerMaxArmour = true,
+        SetPedArmour = true, AddArmourToPed = true, SetPedMaxHealth = true, SetEntityMaxHealth = true,
+        SetSuperJumpThisFrame = true, SetVehicleFuelLevel = true, SetVehicleCustomPrimaryColour = true,
+        AttachEntityToEntity = true, DetachEntity = true, SetEntityVelocity = true, ApplyForceToEntity = true,
     }
     Trusted.InstalledProtectionStates = {
         SetEntityInvincible = 'invincible', SetPlayerInvincible = 'invincible',
@@ -8148,7 +8164,39 @@ if Trusted.registerInstalledActionExport then
         MumbleSetTalkerProximity = { group = 'voice-range', mode = 'voice-range' },
         NetworkSetTalkerProximity = { group = 'voice-range', mode = 'voice-range' },
         RequestStreamedTextureDict = { group = 'menu-texture', mode = 'menu-texture' },
+        FreezeEntityPosition = { group = 'frozen', mode = 'true-toggle', bind = 'ped', shared = true },
+        SetEntityCollision = { group = 'collision-off', mode = 'false-toggle', bind = 'ped', shared = true },
+        SetPlayerWeaponDamageModifier = { group = 'player-weapon-damage', mode = 'above', above = 1.0 },
+        SetPlayerMeleeWeaponDamageModifier = { group = 'player-melee-damage', mode = 'above', above = 1.0 },
+        SetPlayerWeaponDefenseModifier = { group = 'player-weapon-defense', mode = 'above', above = 1.0 },
+        SetPlayerWeaponDefenseModifier_2 = { group = 'player-weapon-defense-2', mode = 'above', above = 1.0 },
+        SetPlayerMeleeWeaponDefenseModifier = { group = 'player-melee-defense', mode = 'above', above = 1.0 },
+        SetPlayerMaxArmour = { group = 'max-armour', mode = 'above', above = 100 },
+        SetPedArmour = { group = 'armour', mode = 'always', bind = 'ped', staleMs = 5000 },
+        AddArmourToPed = { group = 'armour', mode = 'always', bind = 'ped', staleMs = 5000 },
+        SetPedMaxHealth = { group = 'max-health', mode = 'above', above = 200, bind = 'ped' },
+        SetEntityMaxHealth = { group = 'max-health', mode = 'above', above = 200, bind = 'ped' },
+        SetSuperJumpThisFrame = { group = 'superjump', mode = 'always', staleMs = 5000 },
+        SetVehicleTyresCanBurst = { group = 'tyres', mode = 'false-toggle', bind = 'vehicle' },
+        SetVehicleFuelLevel = { group = 'fuel', mode = 'above', above = 150, bind = 'vehicle' },
+        SetVehicleCustomPrimaryColour = { group = 'vehicle-colour', mode = 'always', bind = 'vehicle', staleMs = 10000 },
+        AttachEntityToEntity = { group = 'vehicle-attached', mode = 'always', bind = 'vehicle' },
+        DetachEntity = { group = 'vehicle-attached', mode = 'never', bind = 'vehicle' },
+        SetEntityVelocity = { group = 'velocity', mode = 'always', bind = 'ped', staleMs = 3000 },
+        ApplyForceToEntity = { group = 'velocity', mode = 'always', bind = 'ped', staleMs = 3000 },
     }
+    -- The same native on the vehicle the player drives: the hook sends a table, the ped form a plain value.
+    Trusted.InstalledVehicleVariantRules = {
+        FreezeEntityPosition = { group = 'vehicle-frozen', mode = 'true-toggle', bind = 'vehicle', shared = true },
+        SetEntityCollision = { group = 'vehicle-collision-off', mode = 'false-toggle', bind = 'vehicle', shared = true },
+        SetEntityInvincible = { group = 'vehicle-invincible', mode = 'true-toggle', bind = 'vehicle' },
+        SetEntityCanBeDamaged = { group = 'vehicle-undamageable', mode = 'false-toggle', bind = 'vehicle' },
+    }
+    for nativeName, vehicleRule in Trusted.pairs(Trusted.InstalledVehicleVariantRules) do
+        if Trusted.InstalledStateRules[nativeName] then
+            Trusted.InstalledStateRules[nativeName].onVehicle = vehicleRule
+        end
+    end
     Trusted.InstalledVehiclePowerGroups = {
         ['top-speed'] = true, ['engine-power'] = true, ['cheat-power'] = true, ['engine-torque'] = true,
         ['handling-float'] = true,
@@ -8176,6 +8224,9 @@ if Trusted.registerInstalledActionExport then
         if mode == 'speed-modifier' then
             return Trusted.type(detail) == 'number' and Trusted.math.abs(detail) > 1.25
         end
+        if mode == 'above' then
+            return Trusted.type(detail) == 'number' and detail > rule.above
+        end
         if mode == 'weapon-modifier' then
             if Trusted.type(detail) ~= 'table' then return nil end
             local weapon = Trusted.tonumber(detail.weaponHash)
@@ -8195,6 +8246,7 @@ if Trusted.registerInstalledActionExport then
         return nil
     end
     function Trusted.recordInstalledState(invokingResource, rule, detail, now)
+        if rule.onVehicle ~= nil and Trusted.type(detail) == 'table' then rule = rule.onVehicle end
         local active, scope = Trusted.evaluateInstalledState(rule, detail)
         if active == nil then return true end
         local holders = trustedSessionState.installedStateHolders
@@ -8215,6 +8267,14 @@ if Trusted.registerInstalledActionExport then
             if holder then
                 holders[key] = nil
                 Trusted.devLog('script state released: ' .. rule.group .. ' by ' .. invokingResource)
+            end
+            if rule.shared == true then
+                -- One engine flag: whichever integrated script clears it, nobody holds it any more.
+                for otherKey, other in Trusted.pairs(holders) do
+                    if other.group == rule.group and other.ped == ped and other.vehicle == vehicle then
+                        holders[otherKey] = nil
+                    end
+                end
             end
             return true
         end
@@ -8264,6 +8324,10 @@ if Trusted.registerInstalledActionExport then
             end
         end
         return false
+    end
+    function Trusted.installedVehicleProtectionHeld(vehicle) LPH_ATTRIBUTES(PRESET(FAST))
+        return Trusted.installedStateHeld('vehicle-invincible', nil, vehicle)
+            or Trusted.installedStateHeld('vehicle-undamageable', nil, vehicle)
     end
     function Trusted.installedVehiclePowerHeld(vehicle, now) LPH_ATTRIBUTES(PRESET(FAST))
         if Trusted.type(vehicle) ~= 'number' or vehicle == 0 then return false end
@@ -8361,6 +8425,11 @@ if Trusted.registerInstalledActionExport then
         if nativeName == 'SetEntityProofs' then
             return Trusted.recordInstalledCombatProofs(invokingResource, detail)
         end
+        if Trusted.type(detail) == 'table' and Trusted.InstalledVehicleVariantRules[nativeName] then
+            return Trusted.recordInstalledState(
+                invokingResource, Trusted.InstalledVehicleVariantRules[nativeName], detail, now
+            )
+        end
         if Trusted.InstalledProtectionStates[nativeName] then
             local on = detail == true or detail == 1
             if on or detail == false or detail == 0 then
@@ -8441,10 +8510,14 @@ end
 do
     local M = {
         groups = {
-            invincible = true, undamageable = true, ['combat-proofs'] = true,
-            visibility = true, spectator = true,
+            invincible = 'invincible', undamageable = 'undamageable', ['combat-proofs'] = 'combat-proofs',
+            visibility = 'visibility', spectator = 'spectator',
+            frozen = 'frozen', ['collision-off'] = 'collision-off', superjump = 'superjump',
+            ['player-weapon-damage'] = 'player-damage', ['player-melee-damage'] = 'player-damage',
         },
-        vehicleGroups = {},
+        vehicleGroups = {
+            ['vehicle-invincible'] = 'vehicle-invincible', ['vehicle-undamageable'] = 'vehicle-invincible',
+        },
         sent = {},
         budget = { startedAt = nil, count = 0 },
         BUDGET = 10, BUDGET_WINDOW_MS = 10000, REFRESH_MS = 60000, TICK_MS = 1000, LIMIT = 16,
@@ -8471,17 +8544,19 @@ do
         local bridges = trustedSessionState.installedEventBridges
         local ped = protectedDynamicFunctions.PlayerPedId()
         for _, holder in Trusted.pairs(protection) do
-            if M.groups[holder.group] == true and (holder.ped == nil or holder.ped == ped) then
-                M.add(desired, bridges, holder.resource, holder.group, nil)
+            local wire = M.groups[holder.group]
+            if wire ~= nil and (holder.ped == nil or holder.ped == ped) then
+                M.add(desired, bridges, holder.resource, wire, nil)
             end
         end
         local vehicle = nil
         for _, holder in Trusted.pairs(states) do
-            if M.groups[holder.group] == true and (holder.ped == nil or holder.ped == ped)
+            local wire, vehicleWire = M.groups[holder.group], M.vehicleGroups[holder.group]
+            if (wire ~= nil or vehicleWire ~= nil) and (holder.ped == nil or holder.ped == ped)
                 and (holder.staleMs == nil or (now - holder.seenAt) % 4294967296 < holder.staleMs)
             then
-                if M.vehicleGroups[holder.group] ~= true then
-                    if holder.vehicle == nil then M.add(desired, bridges, holder.resource, holder.group, nil) end
+                if vehicleWire == nil then
+                    if holder.vehicle == nil then M.add(desired, bridges, holder.resource, wire, nil) end
                 else
                     if vehicle == nil then
                         local vehicleOk, current = Trusted.pcall(protectedDynamicFunctions.GetVehiclePedIsIn, ped, false)
@@ -8490,7 +8565,7 @@ do
                     if vehicle ~= 0 and holder.vehicle == vehicle then
                         local netOk, netId = Trusted.pcall(protectedDynamicFunctions.NetworkGetNetworkIdFromEntity, vehicle)
                         if netOk and Trusted.type(netId) == 'number' and netId >= 1 and netId <= 65535 then
-                            M.add(desired, bridges, holder.resource, holder.group, netId)
+                            M.add(desired, bridges, holder.resource, vehicleWire, netId)
                         end
                     end
                 end
@@ -15411,7 +15486,9 @@ end)
                             and native('GetPedType', 0, ped) ~= 28
                             and not native('NetworkIsInSpectatorMode', false)
                         ) or climbing
-                        if validSpeedState and not hasGrant('movement') then
+                        if validSpeedState and not hasGrant('movement')
+                            and not Trusted.installedStateHeld('velocity', ped, nil, nil, speedNow)
+                        then
                             local maxSpeed, action = 9.5, 'Default'
                             if native('IsEntityInAir', false, ped) then
                                 if native('IsPedFalling', false, ped)
@@ -15667,7 +15744,9 @@ end)
                         local health = native('GetEntityHealth', 0, ped)
                         local maxHealth = native('GetEntityMaxHealth', 0, ped)
                         local armour = native('GetPedArmour', 0, ped)
-                        if health > 200 or maxHealth > 200 or armour > 100 then
+                        if (health > 200 or maxHealth > 200) and not Trusted.installedStateHeld('max-health', ped)
+                            or armour > 100 and not Trusted.installedStateHeld('max-armour')
+                        then
                             report('AntiOverrideHealthStats', 'Player tried to override health stats (V79)')
                         end
                     end
@@ -15691,6 +15770,7 @@ end)
                         if Trusted.type(armourValue) == 'number'
                             and Trusted.type(state.lastArmourValue) == 'number'
                             and armourValue - state.lastArmourValue >= 40
+                            and not Trusted.installedStateHeld('armour', ped, nil, nil, detectionNow)
                         then
                             confirm(
                                 'AntiInfiniteRefill', 'armour-refill', 2, 8000,
@@ -15817,6 +15897,7 @@ end)
 
                     if enabled('AntiSuperJump') and not hasGrant('movement')
                         and native('IsPedDoingBeastJump', false, ped)
+                        and not Trusted.installedStateHeld('superjump', nil, nil, nil, detectionNow)
                     then
                         report('AntiSuperJump', 'Player tried to use super jump (V86)')
                     end
@@ -16411,15 +16492,25 @@ end)
                                     Trusted.string.format('%.0f', weapon % 4294967296))
                             then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V106)')
-                            elseif native('GetPlayerWeaponDamageModifier', 1.0, playerId) > 1.0 then
+                            elseif native('GetPlayerWeaponDamageModifier', 1.0, playerId) > 1.0
+                                and not Trusted.installedStateHeld('player-weapon-damage')
+                            then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V107)')
-                            elseif native('GetPlayerWeaponDefenseModifier', 1.0, playerId) > 1.0 then
+                            elseif native('GetPlayerWeaponDefenseModifier', 1.0, playerId) > 1.0
+                                and not Trusted.installedStateHeld('player-weapon-defense')
+                            then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V108)')
-                            elseif native('GetPlayerWeaponDefenseModifier_2', 1.0, playerId) > 1.0 then
+                            elseif native('GetPlayerWeaponDefenseModifier_2', 1.0, playerId) > 1.0
+                                and not Trusted.installedStateHeld('player-weapon-defense-2')
+                            then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V109)')
-                            elseif native('GetPlayerMeleeWeaponDefenseModifier', 1.0, playerId) > 1.0 then
+                            elseif native('GetPlayerMeleeWeaponDefenseModifier', 1.0, playerId) > 1.0
+                                and not Trusted.installedStateHeld('player-melee-defense')
+                            then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V110)')
-                            elseif native('GetPlayerMeleeWeaponDamageModifier', 1.0, playerId) > 1.0 then
+                            elseif native('GetPlayerMeleeWeaponDamageModifier', 1.0, playerId) > 1.0
+                                and not Trusted.installedStateHeld('player-melee-damage')
+                            then
                                 report('AntiWeaponDamagesModifier', 'Player tried to use weapon damages modifier (V111)')
                             elseif Trusted.type(damage) == 'number' and damage > 0 and expectedDamage == nil then
                                 local baseline = state.weaponDamage[weapon]
@@ -16810,6 +16901,7 @@ end)
                                 if enabled('AntiVehicleGodmode') and driver
                                     and not hasGrant('vehicle') and not hasGrant('protection')
                                     and native('GetEntityCanBeDamaged', true, vehicle) == false
+                                    and not Trusted.installedVehicleProtectionHeld(vehicle)
                                 then
                                     confirm(
                                         'AntiVehicleGodmode', 'vehicle-godmode', 3, 10000,
@@ -16819,6 +16911,7 @@ end)
 
                                 if enabled('NoClip') and driver and not hasGrant('vehicle')
                                     and native('GetEntityCollisionDisabled', false, vehicle) == true
+                                    and not Trusted.installedStateHeld('vehicle-collision-off', nil, vehicle)
                                     and vehicleCoords and state.lastVehicleCoords
                                     and #(vehicleCoords - state.lastVehicleCoords) > 3.0
                                 then
@@ -16853,7 +16946,9 @@ end)
 
                                 if enabled('AntiVehicleFuel') and driver and not hasGrant('vehicle') then
                                     local fuel = native('GetVehicleFuelLevel', -1.0, vehicle)
-                                    if Trusted.type(fuel) == 'number' and fuel > 150.0 then
+                                    if Trusted.type(fuel) == 'number' and fuel > 150.0
+                                        and not Trusted.installedStateHeld('fuel', nil, vehicle)
+                                    then
                                         confirm(
                                             'AntiVehicleFuel', 'vehicle-fuel', 2, 8000,
                                             'Player tried to use vehicle fuel (V130)',
@@ -16877,6 +16972,7 @@ end)
                                     if class ~= 10 and class ~= 11 and class ~= 13 and class ~= 14
                                         and class ~= 15 and class ~= 16 and class ~= 19 and class ~= 21
                                         and native('GetVehicleTyresCanBurst', true, vehicle) == false
+                                        and not Trusted.installedStateHeld('tyres', nil, vehicle)
                                     then
                                         confirm(
                                             'AntiBulletproofTires', 'vehicle-tyres', 3, 30000,
@@ -16891,7 +16987,9 @@ end)
                                     state.lastVehicleColour = nil
                                     state.vehicleColourChanges = 0
                                     state.vehicleColourWindowAt = detectionNow
-                                elseif not hasGrant('vehicle') and not hasGrant('appearance') then
+                                elseif not hasGrant('vehicle') and not hasGrant('appearance')
+                                    and not Trusted.installedStateHeld('vehicle-colour', nil, vehicle, nil, detectionNow)
+                                then
                                     local colourOk, red, green, blue = Trusted.pcall(
                                         privatePinnedNative('GetVehicleCustomPrimaryColour'), vehicle
                                     )
@@ -16949,7 +17047,9 @@ end)
                         state.lastVehicle = vehicle
                         state.lastVehicleCoords = vehicleCoords
 
-                        if enabled('AntiAttachVehicles') and native('GetEntityAttachedTo', 0, vehicle) ~= 0 then
+                        if enabled('AntiAttachVehicles') and native('GetEntityAttachedTo', 0, vehicle) ~= 0
+                            and not Trusted.installedStateHeld('vehicle-attached', nil, vehicle)
+                        then
                             confirm(
                                 'AntiAttachVehicles', 'attached-vehicle', 3, 9000,
                                 'Player tried to attach vehicles (V135)', 'entity'
@@ -18565,6 +18665,7 @@ threadRuntime.create(function()
         if climbing
             and not PN.IsPlayerClimbing(playerId)
             and PN.GetEntityCollisionDisabled(ped)
+            and not Trusted.installedStateHeld('collision-off', ped)
         then
             trustedBanPlayer('NoClip', 'Player tried to use noclip (V1)')
         end
@@ -18581,6 +18682,7 @@ threadRuntime.create(function()
 
         if ragdoll and falling and PN.GetEntityCollisionDisabled(ped)
             and not PN.IsPedRunningRagdollTask(ped)
+            and not Trusted.installedStateHeld('collision-off', ped)
         then
             trustedBanPlayer('NoClip', 'Player tried to use noclip (V4)')
         end
@@ -18650,6 +18752,7 @@ threadRuntime.create(function()
             and PN.GetEntityCollisionDisabled(ped)
             and not legitimate
             and movement / (movedForMs / 1000.0) >= 1.0
+            and not Trusted.installedStateHeld('collision-off', ped)
         then
             trustedBanPlayer('NoClip', 'Player tried to use noclip (V15 / Susano)')
         end
@@ -18977,6 +19080,7 @@ end, 'noClipV1V15')
                     local coords = ped ~= 0 and legacyNcNative('GetEntityCoords', nil, ped) or nil
                     local frozen = coords and legacyNcNative('IsEntityPositionFrozen', false, ped)
                     local eligible = (frozen == true or frozen == 1)
+                        and not Trusted.installedStateHeld('frozen', ped)
                         and not legacyNcNative('IsPedInAnyVehicle', false, ped, false)
                         and not legacyNcNative('IsEntityAttached', false, ped)
                         and not legacyNcNative('IsPedDeadOrDying', false, ped, true)
@@ -19309,7 +19413,9 @@ end, 'noClipV1V15')
                             and (
                                 not legacyNcNative('IsVehicleOnAllWheels', true, vehicle)
                                 or legacyNcNative('IsEntityPositionFrozen', false, vehicle)
+                                    and not Trusted.installedStateHeld('vehicle-frozen', nil, vehicle)
                                 or legacyNcNative('GetEntityCollisionDisabled', false, vehicle)
+                                    and not Trusted.installedStateHeld('vehicle-collision-off', nil, vehicle)
                             )
                     end
                     local currentStateValid = vehicleStateValid
@@ -19319,7 +19425,9 @@ end, 'noClipV1V15')
                         and pedType ~= 28
                         and (
                             legacyNcNative('IsEntityPositionFrozen', false, ped)
+                                and not Trusted.installedStateHeld('frozen', ped)
                             or legacyNcNative('GetEntityCollisionDisabled', false, ped)
+                                and not Trusted.installedStateHeld('collision-off', ped)
                             or (height > 4.0 and speed < 1)
                         )
                         and enteringVehicle == 0

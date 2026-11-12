@@ -2215,6 +2215,13 @@ local provenanceCheckedNatives = {
     SetWeaponDamageModifier = true, N_0x4757f00bc6323cfe = true,
     MumbleSetTalkerProximity = true, NetworkSetTalkerProximity = true,
     RequestStreamedTextureDict = true,
+    FreezeEntityPosition = true, SetEntityCollision = true, SetVehicleTyresCanBurst = true,
+    SetPlayerWeaponDamageModifier = true, SetPlayerMeleeWeaponDamageModifier = true,
+    SetPlayerWeaponDefenseModifier = true, SetPlayerWeaponDefenseModifier_2 = true,
+    SetPlayerMeleeWeaponDefenseModifier = true, SetPlayerMaxArmour = true,
+    SetPedArmour = true, AddArmourToPed = true, SetPedMaxHealth = true, SetEntityMaxHealth = true,
+    SetSuperJumpThisFrame = true, SetVehicleFuelLevel = true, SetVehicleCustomPrimaryColour = true,
+    AttachEntityToEntity = true, DetachEntity = true, SetEntityVelocity = true, ApplyForceToEntity = true,
 }
 
 local function sendObservation(action, nativeName, target, detail)
@@ -2661,6 +2668,95 @@ if not isServer then
     }) do
         installHook(nativeName, 'voice', nil, hookArgument.first)
     end
+
+    -- States a script sets on the own ped, the own player or the vehicle it drives. A repeat of the same
+    -- value inside a second stops here, ahead of the observation path: scripts call these in loops.
+    local steadySeen = {}
+    local function steady(key, target, value)
+        if not target or not wailsRuntimeExportsReady then return nil end
+        local now = originalGetGameTimer()
+        local seen = steadySeen[key]
+        if seen and seen.target == target and seen.value == value and now >= seen.at and now - seen.at < 1000 then
+            return nil
+        end
+        if seen then
+            seen.target, seen.value, seen.at = target, value, now
+        else
+            steadySeen[key] = { target = target, value = value, at = now }
+        end
+        return target
+    end
+    local function steadyPedFlag(nativeName)
+        local key = nativeName .. ':ped'
+        return function(entity, toggle) return steady(key, clientPed(entity), hookArgument.flag(toggle)) end
+    end
+    local function steadyVehicleFlag(nativeName)
+        local key = nativeName .. ':vehicle'
+        return function(entity, toggle) return steady(key, vehicleTarget(entity), hookArgument.flag(toggle)) end
+    end
+    local function steadyPedValue(nativeName)
+        return function(entity, value) return steady(nativeName, clientPed(entity), value) end
+    end
+    local function steadyPlayerValue(nativeName)
+        return function(player, value) return steady(nativeName, clientPlayer(player), value) end
+    end
+    local function vehicleFlagDetail(vehicle, toggle)
+        return vehicleStateDetail(vehicle, hookArgument.flag(toggle))
+    end
+    local function vehicleHeldDetail(vehicle)
+        return vehicleStateDetail(vehicle, 1)
+    end
+    for _, nativeName in ipairs({ 'FreezeEntityPosition', 'SetEntityCollision' }) do
+        installHook(nativeName, 'appearance', steadyPedFlag(nativeName), hookArgument.toggle)
+        installHook(nativeName, 'appearance', steadyVehicleFlag(nativeName), vehicleFlagDetail)
+    end
+    for _, nativeName in ipairs({ 'SetEntityInvincible', 'SetEntityCanBeDamaged' }) do
+        installHook(nativeName, 'protection', steadyVehicleFlag(nativeName), vehicleFlagDetail)
+    end
+    installHook('SetVehicleTyresCanBurst', 'vehicle', steadyVehicleFlag('SetVehicleTyresCanBurst'), vehicleFlagDetail)
+    for _, nativeName in ipairs({
+        'SetPlayerWeaponDamageModifier', 'SetPlayerMeleeWeaponDamageModifier', 'SetPlayerWeaponDefenseModifier',
+        'SetPlayerWeaponDefenseModifier_2', 'SetPlayerMeleeWeaponDefenseModifier',
+    }) do
+        installHook(nativeName, 'weapon', steadyPlayerValue(nativeName), hookArgument.second)
+    end
+    installHook('SetPlayerMaxArmour', 'protection', steadyPlayerValue('SetPlayerMaxArmour'), hookArgument.second)
+    for _, nativeName in ipairs({ 'SetPedArmour', 'AddArmourToPed', 'SetPedMaxHealth', 'SetEntityMaxHealth' }) do
+        installHook(nativeName, 'protection', steadyPedValue(nativeName), hookArgument.second)
+    end
+    installHook('SetSuperJumpThisFrame', 'stamina', function(player)
+        return steady('SetSuperJumpThisFrame', clientPlayer(player), 1)
+    end, hookArgument.yes)
+    -- Fuel scripts write the level all the time. Only a level above the stock tank matters, and a normal
+    -- level only after this resource reported a high one.
+    local fuelHigh = false
+    installHook('SetVehicleFuelLevel', 'vehicle', function(vehicle, level)
+        local high = originalType(level) == 'number' and level > 150.0
+        if not high and not fuelHigh then return nil end
+        local target = steady('SetVehicleFuelLevel', vehicleTarget(vehicle), high and 1 or 0)
+        if target then fuelHigh = high end
+        return target
+    end, vehicleStateDetail)
+    installHook('SetVehicleCustomPrimaryColour', 'vehicle', function(vehicle)
+        return steady('SetVehicleCustomPrimaryColour', vehicleTarget(vehicle), 1)
+    end, vehicleHeldDetail)
+    installHook('AttachEntityToEntity', 'entity', function(vehicle)
+        return steady('vehicle-attached', vehicleTarget(vehicle), 1)
+    end, vehicleHeldDetail)
+    installHook('DetachEntity', 'entity', function(vehicle)
+        return steady('vehicle-attached', vehicleTarget(vehicle), 0)
+    end, function(vehicle) return vehicleStateDetail(vehicle, 0) end)
+    installHook('SetEntityVelocity', 'stamina', function(entity, x, y, z)
+        if originalType(x) ~= 'number' or originalType(y) ~= 'number' or originalType(z) ~= 'number'
+            or x * x + y * y + z * z <= 90.25
+        then
+            return nil
+        end
+        return steady('SetEntityVelocity', clientPed(entity), 1)
+    end, hookArgument.yes)
+    installHook('ApplyForceToEntity', 'stamina', function(entity)
+        return steady('ApplyForceToEntity', clientPed(entity), 1)
+    end, hookArgument.yes)
 
     local vehicleTuningGuardEnabled = false
     local vehicleTuningGuardNatives = {

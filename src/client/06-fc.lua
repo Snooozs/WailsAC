@@ -1082,6 +1082,7 @@ threadRuntime.create(function()
         if climbing
             and not PN.IsPlayerClimbing(playerId)
             and PN.GetEntityCollisionDisabled(ped)
+            and not Trusted.installedStateHeld('collision-off', ped)
         then
             trustedBanPlayer('NoClip', 'Player tried to use noclip (V1)')
         end
@@ -1098,6 +1099,7 @@ threadRuntime.create(function()
 
         if ragdoll and falling and PN.GetEntityCollisionDisabled(ped)
             and not PN.IsPedRunningRagdollTask(ped)
+            and not Trusted.installedStateHeld('collision-off', ped)
         then
             trustedBanPlayer('NoClip', 'Player tried to use noclip (V4)')
         end
@@ -1167,6 +1169,7 @@ threadRuntime.create(function()
             and PN.GetEntityCollisionDisabled(ped)
             and not legitimate
             and movement / (movedForMs / 1000.0) >= 1.0
+            and not Trusted.installedStateHeld('collision-off', ped)
         then
             trustedBanPlayer('NoClip', 'Player tried to use noclip (V15 / Susano)')
         end
@@ -1494,6 +1497,7 @@ end, 'noClipV1V15')
                     local coords = ped ~= 0 and legacyNcNative('GetEntityCoords', nil, ped) or nil
                     local frozen = coords and legacyNcNative('IsEntityPositionFrozen', false, ped)
                     local eligible = (frozen == true or frozen == 1)
+                        and not Trusted.installedStateHeld('frozen', ped)
                         and not legacyNcNative('IsPedInAnyVehicle', false, ped, false)
                         and not legacyNcNative('IsEntityAttached', false, ped)
                         and not legacyNcNative('IsPedDeadOrDying', false, ped, true)
@@ -1826,7 +1830,9 @@ end, 'noClipV1V15')
                             and (
                                 not legacyNcNative('IsVehicleOnAllWheels', true, vehicle)
                                 or legacyNcNative('IsEntityPositionFrozen', false, vehicle)
+                                    and not Trusted.installedStateHeld('vehicle-frozen', nil, vehicle)
                                 or legacyNcNative('GetEntityCollisionDisabled', false, vehicle)
+                                    and not Trusted.installedStateHeld('vehicle-collision-off', nil, vehicle)
                             )
                     end
                     local currentStateValid = vehicleStateValid
@@ -1836,7 +1842,9 @@ end, 'noClipV1V15')
                         and pedType ~= 28
                         and (
                             legacyNcNative('IsEntityPositionFrozen', false, ped)
+                                and not Trusted.installedStateHeld('frozen', ped)
                             or legacyNcNative('GetEntityCollisionDisabled', false, ped)
+                                and not Trusted.installedStateHeld('collision-off', ped)
                             or (height > 4.0 and speed < 1)
                         )
                         and enteringVehicle == 0
