@@ -1051,6 +1051,10 @@ secureMessageHandlers.installed_drop = function(src, body)
         WailsSessionSecurityPrivate.emitEventDropNotice(resource, body.event)
     end
 end
+secureMessageHandlers.installed_holder = function(src, body)
+    if not allowRequest(src, 'installedholder') or type(body) ~= 'table' then return end
+    WailsSessionSecurityPrivate.noteClientHolder(src, body)
+end
 
 secureMessageHandlers.ped_identity = function(src, body)
     if not allowRequest(src, 'pedidentity') or type(body) ~= 'table' then return end

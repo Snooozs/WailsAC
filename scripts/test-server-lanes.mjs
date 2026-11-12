@@ -170,6 +170,13 @@ WailsSessionSecurityPrivate = {
 function WailsSessionSecurityPrivate.hasClientReportActionWindow(src, detection)
     return WailsSessionSecurityPrivate.windows[detection] == true
 end
+holderLanes, holderQueries = {}, {}
+function WailsSessionSecurityPrivate.clientHolderExcuses(src, laneName, now, netId)
+    holderQueries[#holderQueries + 1] = { src = src, lane = laneName, netId = netId }
+    local held = holderLanes[laneName]
+    if type(held) == 'number' then return held == netId end
+    return held == true
+end
 
 ${timerHelpers}
 ${telemetryBlock}
@@ -364,6 +371,7 @@ local function reset()
     trustedMovement = {}
     grants = {}
     clientLiveState = {}
+    holderLanes, holderQueries = {}, {}
     clock = clock + 1000000
 end
 local PISTOL = GetHashKey('WEAPON_PISTOL')
@@ -444,6 +452,17 @@ check('an occupant hit does not count towards the two shooters', #bans, 0)
 vehicleWorld()
 for hit = 1, 8 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
 check('two outside shooters still ban', #bans, 1)
+-- A script that made this one vehicle invincible on the driver's client is mirrored with its network id.
+vehicleWorld()
+holderLanes['vehicle-godmode'] = 2000
+for hit = 1, 12 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('a mirrored vehicle holder exempts that vehicle', #bans, 0)
+check('the lane asks for the driver and the hit vehicle', holderQueries[#holderQueries].src == 2
+    and holderQueries[#holderQueries].lane == 'vehicle-godmode' and holderQueries[#holderQueries].netId == 2000, true)
+vehicleWorld()
+holderLanes['vehicle-godmode'] = 2001
+for hit = 1, 8 do clock = clock + 500 damageLane(hit % 2 == 0 and 1 or 3, { weaponType = PISTOL, weaponDamage = 30, hitGlobalId = 2000 }) end
+check('a holder for another vehicle never exempts', #bans, 1)
 -- Armored vanilla vehicles shrug off bullets by design: hits on them never build the godmode window.
 for _, name in ipairs(serverLaneState.armoredModelNames) do
     vehicleWorld()
@@ -535,6 +554,43 @@ stateWorld({ invincible = true, health = 100 })
 enabledSet.AntiReplicatedPlayerFlags = true
 tickFor(12000)
 check('a dead player is never judged', #bans, 0)
+-- A state an integrated script holds on the client is mirrored to the server and asked per lane.
+stateWorld({ invincible = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+holderLanes['replicated-invincible'] = true
+tickFor(30000)
+check('a mirrored invincibility holder exempts', #bans, 0)
+holderLanes['replicated-invincible'] = nil
+tickFor(serverLaneState.flagSpanMs - 1000)
+check('a released holder restarts the span', #bans, 0)
+tickFor(3000)
+check('and the flag bans once it holds for the span', #bans, 1)
+stateWorld({ invincible = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+holderLanes['replicated-freecam'], holderLanes['replicated-superjump'] = true, true
+holderLanes['replicated-damage-modifier'], holderLanes['replicated-invisible'] = true, true
+tickFor(serverLaneState.flagSpanMs + 2000)
+check('holders of other lanes never exempt invincibility', #bans, 1)
+stateWorld({ superJump = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+holderLanes['replicated-superjump'] = true
+tickFor(30000)
+check('a mirrored super jump holder exempts', #bans, 0)
+stateWorld({ superJump = true })
+enabledSet.AntiReplicatedPlayerFlags = true
+holderLanes['replicated-invincible'] = true
+tickFor(serverLaneState.flagSpanMs + 2000)
+check('an invincibility holder never exempts super jump', #bans, 1)
+stateWorld({ weaponModifier = 10.0 })
+enabledSet.AntiReplicatedPlayerFlags = true
+holderLanes['replicated-damage-modifier'] = true
+tickFor(30000)
+check('a mirrored damage modifier holder exempts', #bans, 0)
+stateWorld({ weaponModifier = 10.0 })
+enabledSet.AntiReplicatedPlayerFlags = true
+holderLanes['replicated-invincible'] = true
+tickFor(12000)
+check('an invincibility holder never exempts a damage modifier', #bans, 1)
 -- Login / character-creator stage: frozen and invisible and invincible is not judged ...
 stateWorld({ invincible = true, frozen = true, visible = false })
 enabledSet.AntiReplicatedPlayerFlags = true
@@ -616,6 +672,21 @@ enabledSet.AntiReplicatedFreeCam = true
 bypass.AntiSpectate = true
 tickFor(25000)
 check('AntiSpectate bypass exempts free cam', #bans, 0)
+stateWorld({ freeCam = true, focus = vec(200, 0, 0) })
+enabledSet.AntiReplicatedFreeCam = true
+holderLanes['replicated-freecam'] = true
+tickFor(30000)
+check('a mirrored script camera exempts free cam', #bans, 0)
+holderLanes['replicated-freecam'] = nil
+tickFor(serverLaneState.freeCamSpanMs - 1000)
+check('a released camera restarts the free cam span', #bans, 0)
+tickFor(3000)
+check('and the far camera bans once it holds for the span', #bans, 1)
+stateWorld({ freeCam = true, focus = vec(200, 0, 0) })
+enabledSet.AntiReplicatedFreeCam = true
+holderLanes['replicated-invincible'], holderLanes['replicated-invisible'] = true, true
+tickFor(serverLaneState.freeCamSpanMs + 2000)
+check('holders of other lanes never exempt free cam', #bans, 1)
 -- Spawn selector: the ped is frozen, hidden and empty-handed while a scripted camera sits far away.
 stateWorld({ freeCam = true, focus = vec(1316, 0, 0), frozen = true, visible = false })
 enabledSet.AntiReplicatedFreeCam = true
@@ -3021,6 +3092,21 @@ check('invisible walking under the span never bans', #bans, 0)
 walkFor(3000, 3)
 check('invisible walking for the span bans', #bans, 1)
 check('invisible ban type', bans[1] and bans[1].detection, 'AntiReplicatedInvisible')
+stateWorld({ visible = false })
+enabledSet.AntiReplicatedInvisible = true
+holderLanes['replicated-invisible'] = true
+walkFor(30000, 3)
+check('a mirrored visibility holder exempts walking invisible', #bans, 0)
+holderLanes['replicated-invisible'] = nil
+walkFor(serverLaneState.invisibleSpanMs - 1000, 3)
+check('a released visibility holder restarts the span', #bans, 0)
+walkFor(3000, 3)
+check('and invisible walking bans once it holds for the span', #bans, 1)
+stateWorld({ visible = false })
+enabledSet.AntiReplicatedInvisible = true
+holderLanes['replicated-invincible'], holderLanes['replicated-freecam'] = true, true
+walkFor(serverLaneState.invisibleSpanMs + 2000, 3)
+check('holders of other lanes never exempt invisibility', #bans, 1)
 stateWorld({ visible = false })
 enabledSet.AntiReplicatedInvisible = true
 walkFor(20000, 0)

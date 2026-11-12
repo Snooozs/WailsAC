@@ -350,6 +350,22 @@ const afterDroppedReport = transport.decryptClientFrame(
 );
 assert.equal(afterDroppedReport.ok, true, "the session keeps working after a dropped report");
 
+// The holder mirror is a comfort channel: a burst over its budget loses records, never the session.
+session.kindWindows.delete("installed_holder");
+let overBudgetHolder;
+for (let index = 0; index < 41; index += 1) {
+  overBudgetHolder = transport.decryptClientFrame(
+    42,
+    1,
+    await clientFrame("installed_holder", { resource: "esx_ambulancejob", group: "invincible", active: true }, 1),
+  );
+  if (index < 40) assert.equal(overBudgetHolder.ok, true, `holder record ${index + 1} is inside the budget`);
+}
+assert.equal(overBudgetHolder.ok, false);
+assert.equal(overBudgetHolder.error, "installed_holder_rate_exceeded");
+assert.equal(overBudgetHolder.authenticated, false);
+session.kindWindows.delete("installed_holder");
+
 const forgedKind = transport.decryptClientFrame(
   42,
   1,

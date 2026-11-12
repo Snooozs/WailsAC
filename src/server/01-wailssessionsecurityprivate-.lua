@@ -1057,6 +1057,7 @@ local RATE_LIMITS = {
     nativewatch = { burst = 60, window = 10000 },
     nativeinvariant = { burst = 12, window = 60000 },
     installeddrop = { burst = 30, window = 60000 },
+    installedholder = { burst = 90, window = 60000 },
     livestate = { burst = 12, window = 10000 },
     pedidentity = { burst = 8, window = 10000 },
     heartbeat = { burst = 15, window = 10000 },

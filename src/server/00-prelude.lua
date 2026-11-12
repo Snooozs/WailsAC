@@ -2548,6 +2548,162 @@ function WailsSessionSecurityPrivate.isAlwaysOnClientReport(detectionType)
     return type(detectionType) == 'string'
         and WailsSessionSecurityPrivate.alwaysOnClientReportTypes[detectionType] == true
 end
+
+-- BEGIN client holder mirror
+WailsSessionSecurityPrivate.ENFORCE_HOLDER_MIRROR = true
+WailsSessionSecurityPrivate.clientHolderMirror = {}
+WailsSessionSecurityPrivate.clientHolderLimits = {
+    entries = 24, ttlMs = 180000, trailMs = 3000, quietHandsMs = 10000, shadowLogMs = 10000,
+}
+WailsSessionSecurityPrivate.clientHolderGroups = {
+    invincible = 'protection', undamageable = 'protection', ['combat-proofs'] = 'protection',
+    visibility = 'appearance', spectator = 'camera', camera = 'camera',
+    frozen = 'movement', ['collision-off'] = 'movement', superjump = 'movement',
+    ['player-damage'] = 'weapon', ['vehicle-invincible'] = 'vehicle',
+}
+WailsSessionSecurityPrivate.clientHolderVehicleGroups = { ['vehicle-invincible'] = true }
+WailsSessionSecurityPrivate.clientHolderLanes = {
+    ['replicated-invincible'] = { groups = { invincible = true, undamageable = true }, quietHands = true },
+    ['invincible-v2'] = {
+        groups = { invincible = true, undamageable = true, ['combat-proofs'] = true }, quietHands = true,
+    },
+    ['replicated-superjump'] = { groups = { superjump = true } },
+    ['replicated-damage-modifier'] = { groups = { ['player-damage'] = true } },
+    ['replicated-freecam'] = { groups = { spectator = true, camera = true } },
+    ['replicated-invisible'] = { groups = { visibility = true, spectator = true }, unarmed = true },
+    ['slow-noclip-frozen'] = { groups = { frozen = true } },
+    ['slow-noclip-collision'] = { groups = { ['collision-off'] = true } },
+    ['vehicle-godmode'] = { groups = { ['vehicle-invincible'] = true }, vehicle = true },
+}
+
+function WailsSessionSecurityPrivate.clientHolderLive(entry, now)
+    local P = WailsSessionSecurityPrivate
+    local limits = P.clientHolderLimits
+    if entry.releasedAt ~= nil then
+        return P.timerElapsed(now, entry.releasedAt) <= limits.trailMs
+    end
+    return P.timerElapsed(now, entry.seenAt) <= limits.ttlMs
+end
+
+function WailsSessionSecurityPrivate.noteClientHolder(src, body)
+    local P = WailsSessionSecurityPrivate
+    local epoch = P.connectionEpochs[src]
+    if epoch == nil or type(body) ~= 'table' then return false end
+    local resource, group, active, netId = body.resource, body.group, body.active, body.netId
+    local category = type(group) == 'string' and P.clientHolderGroups[group] or nil
+    if type(resource) ~= 'string' or #resource < 1 or #resource > 64 or resource:find('[^%w_.%-]')
+        or category == nil or type(active) ~= 'boolean'
+    then
+        return false
+    end
+    if P.clientHolderVehicleGroups[group] == true then
+        if type(netId) ~= 'number' or netId ~= math.floor(netId) or netId < 1 or netId > 65535 then
+            return false
+        end
+    else
+        netId = 0
+    end
+    local now = GetGameTimer()
+    local mirror = P.clientHolderMirror[src]
+    if type(mirror) ~= 'table' or mirror.connectionEpoch ~= epoch then
+        mirror = { connectionEpoch = epoch, holders = {}, count = 0 }
+        P.clientHolderMirror[src] = mirror
+    end
+    local key = resource .. '\0' .. group .. '\0' .. ('%.0f'):format(netId)
+    local entry = mirror.holders[key]
+    if not active then
+        if entry ~= nil and entry.releasedAt == nil then
+            entry.releasedAt = now
+            pcall(P.noteScriptAction, src, 'client-holder', resource, group, category, 'released')
+            logPlayerDev(src, ('client holder released: %s by %s'):format(group, resource))
+        end
+        return true
+    end
+    if not P.isInstalledIntegrationResource(resource) then
+        pcall(P.noteScriptAction, src, 'client-holder', resource, group, category, 'not-integrated')
+        return false
+    end
+    if entry == nil then
+        if mirror.count >= P.clientHolderLimits.entries then
+            for staleKey, stale in pairs(mirror.holders) do
+                if not P.clientHolderLive(stale, now) then
+                    mirror.holders[staleKey] = nil
+                    mirror.count = mirror.count - 1
+                end
+            end
+            if mirror.count >= P.clientHolderLimits.entries then
+                pcall(P.noteScriptAction, src, 'client-holder', resource, group, category, 'budget')
+                return false
+            end
+        end
+        entry = { resource = resource, group = group, netId = netId }
+        mirror.holders[key] = entry
+        mirror.count = mirror.count + 1
+    end
+    if entry.seenAt == nil or entry.releasedAt ~= nil then
+        pcall(P.noteScriptAction, src, 'client-holder', resource, group, category, 'held')
+        logPlayerDev(src, ('client holder held: %s by %s'):format(group, resource))
+    end
+    entry.seenAt = now
+    entry.releasedAt = nil
+    return true
+end
+
+function WailsSessionSecurityPrivate.clientHolderExcuses(target, laneName, now, netId) LPH_ATTRIBUTES(PRESET(FAST))
+    local P = WailsSessionSecurityPrivate
+    local mirror = P.clientHolderMirror[target]
+    if mirror == nil then return false end
+    if mirror.connectionEpoch ~= P.connectionEpochs[target] then
+        P.clientHolderMirror[target] = nil
+        return false
+    end
+    local lane = P.clientHolderLanes[laneName]
+    if lane == nil then return false end
+    now = now or GetGameTimer()
+    local held = nil
+    for key, entry in pairs(mirror.holders) do
+        if not P.clientHolderLive(entry, now) then
+            mirror.holders[key] = nil
+            mirror.count = mirror.count - 1
+        elseif held == nil and lane.groups[entry.group] == true
+            and (lane.vehicle ~= true or entry.netId == netId)
+            and P.isInstalledIntegrationResource(entry.resource)
+        then
+            held = entry
+        end
+    end
+    if held == nil then return false end
+    if lane.quietHands == true then
+        local incidents = P.cheatIncidents[target]
+        if type(incidents) == 'table' then
+            local quietMs = P.clientHolderLimits.quietHandsMs
+            for index = 1, #incidents do
+                local incident = incidents[index]
+                if incident.victim ~= nil and P.timerElapsed(now, incident.at) <= quietMs then return false end
+            end
+        end
+    end
+    if lane.unarmed == true then
+        local weaponOk, weapon = pcall(GetSelectedPedWeapon, GetPlayerPed(target))
+        if weaponOk and type(weapon) == 'number' and weapon % 4294967296 ~= 0
+            and weapon % 4294967296 ~= P.unarmedWeaponHash
+        then
+            return false
+        end
+    end
+    if P.ENFORCE_HOLDER_MIRROR ~= true then
+        if not mirror.shadowLoggedAt or P.timerElapsed(now, mirror.shadowLoggedAt) >= P.clientHolderLimits.shadowLogMs then
+            mirror.shadowLoggedAt = now
+            logPlayerDev(target, ('holder mirror would excuse %s: %s held by %s (not enforced)'):format(
+                laneName, held.group, held.resource
+            ))
+        end
+        return false
+    end
+    return true
+end
+-- END client holder mirror
+
 function WailsSessionSecurityPrivate.pushActiveActionGrants(target)
     local state = WailsSessionSecurityPrivate.actionGrants[target]
     if not state or state.connectionEpoch ~= WailsSessionSecurityPrivate.connectionEpochs[target] then return end

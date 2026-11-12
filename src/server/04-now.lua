@@ -91,6 +91,7 @@ WailsSessionSecurityPrivate.logOnlyTransportFaults = {
     detection_report_rate_exceeded = true,
     screenshot_rate_exceeded = true,
     ingame_admin_rate_exceeded = true,
+    installed_holder_rate_exceeded = true,
 }
 
 AddEventHandler(Wails.internalEvent('wails:transport:v2:violation'), function(

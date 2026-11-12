@@ -1286,6 +1286,7 @@
         serverLaneState.jackSeats[src] = nil
         serverLaneState.clipJudged[src] = nil
         WailsSessionSecurityPrivate.clientSprintWitnesses[src] = nil
+        WailsSessionSecurityPrivate.clientHolderMirror[src] = nil
         spoofedBulletChallengeSequences[src] = nil
         weaponHistory[src] = nil
         trustedMovement[src] = nil
@@ -1783,10 +1784,12 @@
             local parked = serverLaneState.sceneHeld(ped, false)
             local invincible = alive and not parked and truthy(pcall(GetPlayerInvincible, src))
                 and not exempt('AntiInvincible')
+                and not P.clientHolderExcuses(src, 'replicated-invincible', now)
             if P.observeTelemetryDivergence(src, 'replicated-invincible', invincible, now, lane.flagSpanMs) then
                 ban(src, 'AntiReplicatedPlayerFlags', 'Player tried to use replicated player flags (V181)')
             end
             local superJump = alive and truthy(pcall(IsPlayerUsingSuperJump, src)) and not exempt('AntiSuperJump')
+                and not P.clientHolderExcuses(src, 'replicated-superjump', now)
             if P.observeTelemetryDivergence(src, 'replicated-superjump', superJump, now, lane.flagSpanMs) then
                 ban(src, 'AntiReplicatedPlayerFlags', 'Player tried to use replicated player flags (V182)')
             end
@@ -1797,6 +1800,7 @@
                 meleeOk and tonumber(meleeModifier) or 1.0
             )
             local boosted = modifier > lane.damageModifierCeiling and not exempt('AntiWeaponDamagesModifier')
+                and not P.clientHolderExcuses(src, 'replicated-damage-modifier', now)
             if P.observeTelemetryDivergence(src, 'replicated-damage-modifier', boosted, now, lane.flagSpanMs) then
                 ban(src, 'AntiReplicatedPlayerFlags', 'Player tried to use replicated player flags (V183)')
             end
@@ -1813,6 +1817,7 @@
             local away = alive and distance > lane.freeCamDistance
                 and not exempt('AntiFreeCam') and not exempt('AntiSpectate')
                 and not serverLaneState.sceneHeld(ped, true)
+                and not P.clientHolderExcuses(src, 'replicated-freecam', now)
             if P.observeTelemetryDivergence(src, 'replicated-freecam', away, now, lane.freeCamSpanMs) then
                 ban(src, 'AntiReplicatedFreeCam', 'Player tried to use replicated free cam (V184)')
             end
@@ -1840,6 +1845,7 @@
                 and IsPedAPlayer(parent)
             local different = invisible and alive and ((onFoot and moving) or ridingPlayer)
                 and not exempt('Invisible')
+                and not P.clientHolderExcuses(src, 'replicated-invisible', now)
             if P.observeTelemetryDivergence(src, 'replicated-invisible', different, now, lane.invisibleSpanMs) then
                 ban(src, 'AntiReplicatedInvisible', ridingPlayer
                     and 'Player tried to use replicated invisible (V285)'
@@ -2462,6 +2468,11 @@
                                             src, serverLaneState.slowNoClipWitnessMs, current.position
                                         ))
                                     then
+                                        slowNoClipSignal = nil
+                                    end
+                                    if slowNoClipSignal and WailsSessionSecurityPrivate.clientHolderExcuses(
+                                        src, slowNoClipSignal == 'frozen' and 'slow-noclip-frozen' or 'slow-noclip-collision', now
+                                    ) then
                                         slowNoClipSignal = nil
                                     end
                                 end

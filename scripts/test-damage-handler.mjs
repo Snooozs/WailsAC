@@ -167,6 +167,7 @@ local function build(source, devFlag)
         timerElapsed = function(later, earlier) local d = later - earlier if d < 0 then d = 0 end return d end,
         hasActionGrant = function(src, action) return world.grants[tostring(src) .. action] end,
         hasClientReportActionWindow = function() return false end,
+        clientHolderExcuses = function() return false end,
         recordCheatIncident = function(attacker, position, victim) L('incident', attacker, position, victim) end,
     }
     env.WailsSessionSecurityPrivate = P

@@ -2805,12 +2805,64 @@ deployed/getestet.
     Resource-Stopp stehen (bei `visibility`/`alpha`/`ragdoll` bis zum Ped-Wechsel wirksam). Ein Menü, das
     `commonmenu` lädt, bleibt unsichtbar, solange ein ehrliches Script dasselbe Dictionary angefragt hat (wie
     schon bei Texturen, die beim Start geladen waren). Nicht abgedeckt: die Server-Lanes derselben Zustände
-    (V181, V184, V285, V286, V289 bannen weiter, das ist B3), V105 und V107 bis V112, `SetPedCanRagdollFromPlayerImpact`,
+    (seit 2026-11-12 über den Halter-Spiegel abgedeckt, siehe nächster Eintrag), V105 und V107 bis V112, `SetPedCanRagdollFromPlayerImpact`,
     `SetVehicleGravityAmount`. Kosten: jeder dieser Natives läuft im Client jetzt durch einen Hook, in jeder
     integrierten Resource; `bench:client` und `diff-shared-real-lua.mjs` sind dafür nicht gelaufen.
   * Test: `scripts/test-installed-state-holders.mjs` (Halter-Block, Textur-Hook und Frame-Drossel in echter
     Lua-VM, JS-Prädikat in node, 177 Fälle, 23 Mutationen), dazu Fälle in `test-invisible-scene.mjs` und
     `test-server-authority.mjs`.
+- **Halter-Spiegel zum Server (Stand 2026-11-12, von Claude; Owner-Auftrag, Detection-Logik nach Regel Nr. 2,
+  Bausteine B3 und B0.2 des Plans, Freigabe vom 2026-11-11 am 2026-11-12 erneut bestätigt; nur Lua-VM, nie auf einem
+  FXServer oder Client, nicht ausgerollt).** Die Client-Halter helfen nur gegen Client-Reports; die Server-Lanes
+  derselben Zustände bannten weiter. Der Client meldet dem Server jetzt, welche Halter gerade gelten, und die
+  betroffenen Server-Lanes fragen danach. **Das ist eine neue Ausnahme vom Grundsatz „Client-Beobachtungen erzeugen
+  keine Freigabe“**: der Spiegel ist nur lesbar, nie ein Grant, kein Persistent-State und kein Intent, aber eine
+  Client-Aussage entschuldigt damit ein Server-Urteil.
+  * **Transport.** Neue verschlüsselte Nachrichtenart `installed_holder` (Vierstellenvertrag: genau ein
+    `secureSend('installed_holder')` in `client.lua`, `KIND_LIMITS` in `ingress.js` mit 2 KiB und Burst 40,
+    `secureMessageHandlers.installed_holder` und `RATE_LIMITS.installedholder` 90/60 s in `server.lua`). Ein Überlauf
+    heißt `installed_holder_rate_exceeded` und steht in `logOnlyTransportFaults`: nur Log, nie Session-Ersatz. Ein
+    verlorener Eintrag kostet eine Entschuldigung, nie einen Join.
+  * **Client** (`Trusted.HolderMirror`, Block `-- BEGIN holder mirror`): ein registrierter Thread gleicht jede
+    Sekunde den Soll-Stand mit dem zuletzt gesendeten ab und schickt nur Wechsel (Setzen, Lösen), höchstens 10 pro
+    10 s und 16 Halter, dazu alle 60 s eine Auffrischung. Ein abgelehntes Senden gilt nie als gesendet. Gespiegelt
+    werden die Gruppen `invincible`, `undamageable`, `combat-proofs` (aus `installedProtectionHolders`), `visibility`,
+    `spectator` (aus `installedStateHolders`) und `camera` (eine vom Installer zugeordnete Script-Kamera, solange sie
+    rendert). An einen alten Ped gebundene und abgelaufene Frame-Halter zählen nicht. **Eine Resource mit
+    JavaScript-Laufzeit wird nie gespiegelt** (`installedEventBridges[<Resource>\0js]`): JS hat keine
+    Herkunftsprüfung (Plan, Entscheidung 7.3). Die Lanes des Clients selbst lesen weiter die lokalen Halter.
+  * **Server** (Block `-- BEGIN client holder mirror`): `clientHolderMirror[src]`, an die Connection-Epoch
+    gebunden, höchstens 24 Einträge pro Spieler. Angenommen wird nur ein wohlgeformter Eintrag (Resource-Name
+    `[%w_.-]`, höchstens 64 Zeichen, bekannte Gruppe, boolesches `active`, bei Fahrzeug-Gruppen eine Netzwerk-ID
+    1 bis 65535) einer integrierten, laufenden Resource (`isInstalledIntegrationResource`, beim Setzen und bei jedem
+    Lesen). Ohne Auffrischung verfällt ein Eintrag nach 180 s, nach dem Lösen gilt er noch 3 s. Disconnect und
+    `clearPlayerState` löschen den Spiegel.
+  * **Wer fragt** (`clientHolderExcuses(target, lane, now, netId)`, Tabelle `clientHolderLanes`): V181
+    `replicated-invincible` (invincible, undamageable), V289 `invincible-v2` (dazu combat-proofs), V182
+    `replicated-superjump`, V183 `replicated-damage-modifier`, V184 `replicated-freecam` (spectator, camera),
+    V285/V286 `replicated-invisible` (visibility, spectator), V203 getrennt nach Signal `slow-noclip-frozen` und
+    `slow-noclip-collision`, V246 `vehicle-godmode` (nur für das Fahrzeug mit der gespiegelten Netzwerk-ID). Die
+    Gruppen `frozen`, `collision-off`, `superjump`, `player-damage` und `vehicle-invincible` kennt der Server schon;
+    der Client sendet sie erst, wenn ihre Hooks stehen (B4).
+  * **Zwei Plausibilitätsgrenzen.** Ein Unverwundbarkeits-Halter entschuldigt V181 und V289 nie für einen Spieler,
+    der in den letzten 10 s selbst einen Spieler getroffen hat (gelesen aus `cheatIncidents`, das der
+    `weaponDamageEvent`-Handler ohnehin für jeden Treffer auf einen Spieler füllt). Ein Unsichtbarkeits-Halter
+    entschuldigt V285/V286 nur ohne gehaltene Waffe; ein unlesbarer Waffen-Read urteilt nicht.
+  * **Trail (B0.2).** Jedes Setzen, Lösen und jede Ablehnung (`not-integrated`, `budget`) steht mit Herkunft
+    `client-holder` im Aktions-Trail und damit im Ban-Kontext; mit DevMode zusätzlich `client holder held:` bzw.
+    `released: <Gruppe> by <Resource>`.
+  * **Schalter:** `WailsSessionSecurityPrivate.ENFORCE_HOLDER_MIRROR = true`. Auf `false` entschuldigt der Spiegel
+    nichts und schreibt `holder mirror would excuse <Lane>: <Gruppe> held by <Resource> (not enforced)` ins Dev-Log
+    (höchstens einmal pro 10 s und Spieler).
+  * **Restrisiko.** Wer Frames auf dem Secure-Transport senden kann (Code in Wails' eigener Runtime oder über die
+    NUI-Seite) oder Code in einer integrierten Lua-Resource ausführt, kann sich einen Halter eintragen und damit die
+    genannten Server-Lanes für sich stilllegen, begrenzt durch die zwei Plausibilitätsgrenzen. Die Treffer-, Spawn-
+    und Injection-Lanes lesen den Spiegel nie. Eine Resource mit Lua und JS wird gar nicht gespiegelt, ihre Halter
+    helfen dort weiter nur gegen Client-Reports. Der Spiegel folgt dem Client mit bis zu 1 s Verzug: eine
+    Server-Lane, die kürzer als das urteilt, sieht den Halter zu spät (die betroffenen Lanes urteilen nach 5 s
+    bzw. mehreren Treffern).
+  * Test: `scripts/test-holder-mirror.mjs` (beide Blöcke in echter Lua-VM, 188 Fälle, 32 Mutationen, Vertrag über
+    alle drei Dateien), Fälle in `test-server-lanes.mjs` und `test-secure-transport.mjs`.
 - **Server-autoritative Waffenpfade an bestehenden Schaltern, kein neuer Config-Key** (Begründung
   `fc3fa28`, `8054a92`, `9f55ad9`; ein additiver Schlüssel wäre der Vier-Stellen-Vertrag ohne Gewinn;
   beide Trägerschalter starten deaktiviert). **Seit 2026-09-24 bannen alle drei** (Owner-Entscheidung

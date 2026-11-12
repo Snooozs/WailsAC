@@ -1129,6 +1129,7 @@ nd)
                 and activeFor(driver, 'AntiReplicatedVehicleGodmode')
                 and not bypassed(driver, 'AntiVehicleGodmode')
                 and not WailsSessionSecurityPrivate.hasClientReportActionWindow(driver, 'AntiVehicleGodmode')
+                and not WailsSessionSecurityPrivate.clientHolderExcuses(driver, 'vehicle-godmode', nil, data.hitGlobalId)
                 and #(GetEntityCoords(senderPed) - GetEntityCoords(hitEntity)) <= lane.vehicleShooterRadius
                 and not lane.armoredVehicle(hitEntity)
             then
@@ -1264,6 +1265,7 @@ nd)
             end
             if target and target ~= sender and plausibleHit and GetEntityHealth(targetPed) > 100
                 and activeFor(target, 'Anti-Invincible V2')
+                and not WailsSessionSecurityPrivate.clientHolderExcuses(target, 'invincible-v2')
                 and not WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
             then
                 if aggregateRateExceeded(
@@ -1300,6 +1302,7 @@ nd)
                         or GetPlayerName(target) == nil
                         or not DoesEntityExist(targetPed)
                         or GetEntityHealth(targetPed) <= 100
+                        or WailsSessionSecurityPrivate.clientHolderExcuses(target, 'invincible-v2')
                         or WailsSessionSecurityPrivate.hasActionGrant(target, 'protection')
                     then
                         return

@@ -3886,7 +3886,7 @@ const WailsTransportV2 = (() => {
         // server.lua, never a session replacement for a staff member.
         ingame_admin: Object.freeze({ maxBytes: 96 * 1024, burst: 40 }),
         // Holder mirror: one short record per set or release, coalesced once a second and capped at
-        // 30 per minute by client.lua. The burst must stay above that cap, an overflow replaces the session.
+        // 10 per 10 s by client.lua. An overflow is only logged: a lost record costs one excuse, never a join.
         installed_holder: Object.freeze({ maxBytes: 2 * 1024, burst: 40 }),
     });
     const MAX_UINT64 = (1n << 64n) - 1n;
@@ -4282,6 +4282,9 @@ const WailsTransportV2 = (() => {
         }
         if (!kindBudget.ok && kindBudget.error === 'message_kind_rate_exceeded' && message.t === 'ingame_admin') {
             return { ok: false, authenticated: false, error: 'ingame_admin_rate_exceeded' };
+        }
+        if (!kindBudget.ok && kindBudget.error === 'message_kind_rate_exceeded' && message.t === 'installed_holder') {
+            return { ok: false, authenticated: false, error: 'installed_holder_rate_exceeded' };
         }
         if (!kindBudget.ok) {
             // A valid peer can exceed a rate bucket because of queue retries or a rolling-deploy

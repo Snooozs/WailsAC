@@ -2784,6 +2784,122 @@ do
     threadRuntime.create(signalInstalledRuntimeReady)
 end
 
+-- BEGIN holder mirror
+do
+    local M = {
+        groups = {
+            invincible = true, undamageable = true, ['combat-proofs'] = true,
+            visibility = true, spectator = true,
+        },
+        vehicleGroups = {},
+        sent = {},
+        budget = { startedAt = nil, count = 0 },
+        BUDGET = 10, BUDGET_WINDOW_MS = 10000, REFRESH_MS = 60000, TICK_MS = 1000, LIMIT = 16,
+    }
+    Trusted.HolderMirror = M
+
+    function M.add(desired, bridges, resource, group, netId)
+        if desired.count >= M.LIMIT or bridges[resource .. '\0js'] ~= nil then return end
+        local key = resource .. '\0' .. group .. '\0' .. Trusted.string.format('%.0f', netId or 0)
+        if desired.keys[key] == nil then
+            desired.keys[key] = { resource = resource, group = group, netId = netId }
+            desired.count = desired.count + 1
+        end
+    end
+
+    function M.collect(now)
+        local desired = { keys = {}, count = 0 }
+        local protection = trustedSessionState.installedProtectionHolders
+        local states = trustedSessionState.installedStateHolders
+        local cameras = trustedSessionState.installedCameras
+        if Trusted.next(protection) == nil and Trusted.next(states) == nil and Trusted.next(cameras) == nil then
+            return desired
+        end
+        local bridges = trustedSessionState.installedEventBridges
+        local ped = protectedDynamicFunctions.PlayerPedId()
+        for _, holder in Trusted.pairs(protection) do
+            if M.groups[holder.group] == true and (holder.ped == nil or holder.ped == ped) then
+                M.add(desired, bridges, holder.resource, holder.group, nil)
+            end
+        end
+        local vehicle = nil
+        for _, holder in Trusted.pairs(states) do
+            if M.groups[holder.group] == true and (holder.ped == nil or holder.ped == ped)
+                and (holder.staleMs == nil or (now - holder.seenAt) % 4294967296 < holder.staleMs)
+            then
+                if M.vehicleGroups[holder.group] ~= true then
+                    if holder.vehicle == nil then M.add(desired, bridges, holder.resource, holder.group, nil) end
+                else
+                    if vehicle == nil then
+                        local vehicleOk, current = Trusted.pcall(protectedDynamicFunctions.GetVehiclePedIsIn, ped, false)
+                        vehicle = vehicleOk and Trusted.type(current) == 'number' and current or 0
+                    end
+                    if vehicle ~= 0 and holder.vehicle == vehicle then
+                        local netOk, netId = Trusted.pcall(protectedDynamicFunctions.NetworkGetNetworkIdFromEntity, vehicle)
+                        if netOk and Trusted.type(netId) == 'number' and netId >= 1 and netId <= 65535 then
+                            M.add(desired, bridges, holder.resource, holder.group, netId)
+                        end
+                    end
+                end
+            end
+        end
+        if Trusted.next(cameras) ~= nil then
+            local renderingOk, rendering = Trusted.pcall(privatePinnedNative('GetRenderingCam'))
+            if renderingOk and Trusted.type(rendering) == 'number' then
+                local camera = Trusted.GetInstalledRenderingCamera(rendering)
+                if camera then M.add(desired, bridges, camera.resource, 'camera', nil) end
+            end
+        end
+        return desired
+    end
+
+    function M.send(entry, active, now)
+        local budget = M.budget
+        if budget.startedAt == nil or (now - budget.startedAt) % 4294967296 >= M.BUDGET_WINDOW_MS then
+            budget.startedAt, budget.count = now, 0
+        end
+        if budget.count >= M.BUDGET then return false end
+        if secureSend('installed_holder', {
+            resource = entry.resource, group = entry.group, active = active, netId = entry.netId,
+        }, 'normal') ~= true then
+            return false
+        end
+        budget.count = budget.count + 1
+        return true
+    end
+
+    function M.flush(now)
+        local desired = M.collect(now)
+        if desired.count == 0 and Trusted.next(M.sent) == nil then return end
+        for key, entry in Trusted.pairs(desired.keys) do
+            local sent = M.sent[key]
+            if sent == nil or (now - sent.at) % 4294967296 >= M.REFRESH_MS then
+                if not M.send(entry, true, now) then return end
+                if sent == nil then
+                    Trusted.devLog('holder mirror: held ' .. entry.group .. ' by ' .. entry.resource)
+                end
+                entry.at = now
+                M.sent[key] = entry
+            end
+        end
+        for key, sent in Trusted.pairs(M.sent) do
+            if desired.keys[key] == nil then
+                if not M.send(sent, false, now) then return end
+                Trusted.devLog('holder mirror: released ' .. sent.group .. ' by ' .. sent.resource)
+                M.sent[key] = nil
+            end
+        end
+    end
+
+    threadRuntime.create(function()
+        while true do
+            Trusted.Citizen.Wait(M.TICK_MS)
+            Trusted.pcall(M.flush, privatePinnedNative('GetGameTimer')())
+        end
+    end)
+end
+-- END holder mirror
+
 internalAddEventHandler('onClientResourceStop', function(stoppedResource)
     if Trusted.type(stoppedResource) ~= 'string' or stoppedResource == '' then return end
     Trusted.TrackInstalledCamera(stoppedResource, 'DestroyAllCams')
