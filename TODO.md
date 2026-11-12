@@ -157,8 +157,19 @@
          dass der Drop wie bisher kommt; dann denselben Fall mit einem Client, der den Drop nicht
          annimmt (oder mit verzögertem Drop), und prüfen, dass nach ~5s `QuitGame` und nach ~7s das
          Einfrieren greift. Mit DevMode an darf nichts davon passieren.
-- [ ] `client.lua`/`server.lua` in einzelne Quelldateien aufteilen, die per Build-Schritt zu einem
-      Chunk zusammengefügt werden (Invoker-zuerst-Garantie bleibt, Datei bleibt aber wartbar).
+- [x] (Agent, 2026-11-12) `client.lua`/`server.lua` in einzelne Quelldateien aufteilen, die per
+      Build-Schritt zu einem Chunk zusammengefügt werden (Invoker-zuerst-Garantie bleibt, Datei bleibt
+      aber wartbar). Umgesetzt: `src/client/NN-*.lua` (7 Teile) und `src/server/NN-*.lua` (9 Teile),
+      Byte-exakte Scheiben an Top-Level-Statement-Grenzen (rekursiv in überdimensionierte IIFEs/do-Blöcke
+      geschnitten). `scripts/assemble-sources.mjs` fügt sie in Präfix-Reihenfolge **ohne Separator**
+      wieder zusammen → **byte-identisch** zum bisherigen Chunk (gleiche SHA-256 → gleicher Luraph-Input,
+      kein Runtime-/Detection-Change). `build:resource(:dev)` baut zuerst zusammen, `test:security` prüft
+      `assemble --check` als ersten Schritt (Drift-Guard), `npm run assemble` schreibt die Chunks neu.
+      Lexikalisches Scoping bleibt erhalten, weil konkateniert statt `require`. `src/README.md` erklärt den
+      Workflow (Teile editieren, nie die Chunks direkt). `scripts/split-sources.mjs --write` re-splittet
+      bei Bedarf. **Nicht nötig/offen:** kein Livetest — die ausgelieferte Datei ist byte-gleich; vor einem
+      Release trotzdem einmal `npm run build:resource` lokal, damit die Obfuskation die zusammengebaute
+      Datei nimmt (identisch zur bisherigen).
 - [x] Vitest-Tests für `Panel/apps/web` (`lib/format.ts`, `lib/map/coordinate-utils.ts`) — erster
       Schritt, läuft automatisch in CI mit.
 - [x] Playwright-E2E für `apps/web` (Session, Bans, Config-Save, Redeem gegen echten Stack mit
