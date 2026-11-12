@@ -223,6 +223,11 @@
         blink = {},
         hijackScanMs = 250,
         hijackWarpFloor = 10.0,
+        boardLookbackMs = 5000,
+        boardFrozenRadius = 1.0,
+        boardPairGapMs = 600,
+        boardReach = 10.0,
+        warpStallMs = 3000,
         hijackTrackMs = 10000,
         hijackTakeoverMs = 750,
         hijackOwnerDistance = 150.0,
@@ -1588,11 +1593,17 @@
         return true
     end
 
-    function serverLaneState.foreignVehicleVictim(vehicle, src, ped)
+    function serverLaneState.foreignVehicleVictim(vehicle, src, ped, ambientIsNobodys)
         if type(vehicle) ~= 'number' or vehicle == 0 then return nil end
         local firstOk, first = pcall(NetworkGetFirstEntityOwner, vehicle)
         local creator = firstOk and validPlayer(first) or nil
-        if creator and creator ~= src then return creator end
+        if creator and creator ~= src then
+            if ambientIsNobodys ~= true then return creator end
+            local populationOk, population = pcall(GetEntityPopulationType, vehicle)
+            if not populationOk or type(population) ~= 'number' or population < 1 or population > 5 then
+                return creator
+            end
+        end
         for seat = -1, 31 do
             local seatOk, occupant = pcall(GetPedInVehicleSeat, vehicle, seat)
             if seatOk and type(occupant) == 'number' and occupant ~= 0
@@ -1603,6 +1614,46 @@
             end
         end
         return nil
+    end
+
+    function serverLaneState.boardedNearVehicle(src, ped, vehicle, now)
+        local P = WailsSessionSecurityPrivate
+        local lane = serverLaneState
+        local own = P.victimHistory[src]
+        if type(own) ~= 'table' or type(vehicle) ~= 'number' or vehicle == 0 then return false end
+        local approach = {}
+        for index = own.last, own.first, -1 do
+            local sample = own.samples[index]
+            if P.timerElapsed(now, sample.at) > lane.boardLookbackMs then break end
+            if sample.onFoot == true and sample.ped == ped then
+                if #approach == 0 or #(sample.pos - approach[1].pos) <= lane.boardFrozenRadius then
+                    approach[#approach + 1] = sample
+                else
+                    break
+                end
+            elseif #approach > 0 then
+                break
+            end
+        end
+        if #approach == 0 then return false end
+        for other, history in pairs(P.victimHistory) do
+            if other ~= src and type(history) == 'table' and type(history.samples) == 'table' then
+                for index = history.last, history.first, -1 do
+                    local ride = history.samples[index]
+                    if P.timerElapsed(now, ride.at) > lane.boardLookbackMs + lane.boardPairGapMs then break end
+                    if ride.vehicle == vehicle then
+                        for _, sample in ipairs(approach) do
+                            if math.abs(P.timerDelta(ride.at, sample.at)) <= lane.boardPairGapMs
+                                and #(ride.pos - sample.pos) <= lane.boardReach
+                            then
+                                return true
+                            end
+                        end
+                    end
+                end
+            end
+        end
+        return false
     end
 
     function serverLaneState.sampleBlink(src, ped, now) LPH_ATTRIBUTES(PRESET(FAST))
@@ -2306,6 +2357,7 @@
                                 or previous.ped ~= current.ped or previous.status ~= 'ON_FOOT'
                             then
                                 local warpedIntoForeignVehicle = false
+                                local boardedNearby = false
                                 if current and previous and teleportActive
                                     and current.status == 'IN_VEHICLE' and previous.status == 'ON_FOOT'
                                     and previous.connectionEpoch == current.connectionEpoch
@@ -2325,14 +2377,30 @@
                                     then
                                         local vehicleOk, vehicle = pcall(GetVehiclePedIsIn, current.ped, false)
                                         local victim = vehicleOk
-                                            and serverLaneState.foreignVehicleVictim(vehicle, src, current.ped) or nil
+                                            and serverLaneState.foreignVehicleVictim(vehicle, src, current.ped, true) or nil
                                         if victim then
-                                            warpedIntoForeignVehicle = true
-                                            ban(src, 'Teleport', 'Player tried to teleport (V195)')
+                                            local boardedOk, boarded = pcall(
+                                                serverLaneState.boardedNearVehicle, src, current.ped, vehicle, now
+                                            )
+                                            local sampleGapMs = WailsSessionSecurityPrivate.timerElapsed(now, previous.sampledAt)
+                                            if boardedOk and boarded == true then
+                                                boardedNearby = true
+                                                logPlayerDev(src, ('boarded a moving vehicle of player %s, %.0fm since the last sample'):format(
+                                                    tostring(victim), warpDistance
+                                                ))
+                                            elseif not boardedOk or sampleGapMs > serverLaneState.warpStallMs then
+                                                logPlayerDev(src, ('vehicle warp of %.0fm not judged (%s)'):format(
+                                                    warpDistance, boardedOk and 'sample gap' or 'history unreadable'
+                                                ))
+                                            else
+                                                warpedIntoForeignVehicle = true
+                                                ban(src, 'Teleport', 'Player tried to teleport (V195)')
+                                            end
                                         end
                                     end
                                 end
                                 if current and previous and teleportActive and not warpedIntoForeignVehicle
+                                    and not boardedNearby
                                     and (current.status == 'IN_VEHICLE' or previous.status == 'IN_VEHICLE')
                                     and (current.status == 'IN_VEHICLE' or current.status == 'ON_FOOT')
                                     and (previous.status == 'IN_VEHICLE' or previous.status == 'ON_FOOT')

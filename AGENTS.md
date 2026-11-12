@@ -3487,6 +3487,28 @@ deployed/getestet.
   Ist das Fahrzeug von einem anderen verbundenen Spieler erzeugt (`NetworkGetFirstEntityOwner`) oder sitzt
   einer darin → sofort Ban unter `Teleport`. Nur ein serverseitiger `movement`-Grant entschuldigt das,
   bewusst **nicht** der Client-Movement-Witness. Warp ins eigene oder unbesessene Fahrzeug läuft über die Fahrzeug-Teleport-Hülle oben (Strike statt Sofort-Ban).
+  **Drei Ausnahmen vom Sofort-Ban V195 (2026-11-12, von Claude; Owner-Freigabe nach Regel Nr. 2 mit
+  Doppelbestätigung, ausdrücklich nur V195; nur Lua-VM, nie auf einem FXServer gelaufen, nicht ausgerollt).**
+  Anlass: Kick-only-Meldungen `Teleport (V195)` beim Rausziehen eines Fahrers und beim Einsteigen in ein
+  fahrendes Auto. Die Hülle rechnet mit dem Tempo des Autos im aktuellen Sample; ein Auto, das während der
+  Animation weiterfährt und danach langsamer ist, liegt darüber. Die Ursache am Livefall ist nicht aus einem
+  Log belegt. (1) **Ambient-Verkehr gehört niemandem:** `foreignVehicleVictim(vehicle, src, ped, true)` wertet
+  den Ersteller nur, wenn `GetEntityPopulationType` nicht 1 bis 5 liest (unlesbar = Ersteller zählt); ein
+  anderer Spieler im Auto zählt immer. Solche Warps laufen über die Strike-Hülle (V196/V197). (2)
+  **Zugestiegen statt gewarpt:** `victimHistory` merkt sich pro Sample das Fahrzeug (`vehicle`).
+  `serverLaneState.boardedNearVehicle` nimmt das jüngste Zu-Fuß-Sample des Spielers (höchstens
+  `boardLookbackMs` 5 s alt), dazu ältere nur, solange seine Position dabei nicht mehr als
+  `boardFrozenRadius` 1 m abweicht, und sucht im Verlauf **anderer** Spieler ein Sample in genau diesem
+  Fahrzeug, höchstens `boardPairGapMs` 600 ms daneben und höchstens `boardReach` 10 m entfernt. Trifft das
+  zu, gibt es weder V195 noch einen Strike. (3) **Hänger:** liegt das vorige Bewegungs-Sample mehr als
+  `warpStallMs` 3 s zurück oder ist der Verlauf nicht lesbar, urteilt V195 nicht (die Strike-Hülle schon).
+  **Lücken:** Wer zu Fuß neben einem Auto mit Insassen stand und sich bis zu 5 s später hineinwarpt, ohne
+  sich dazwischen zu bewegen, wird von V195 nicht gesehen; ein Warp in leeren Ambient-Verkehr ist nur noch
+  ein Strike. Ohne anderen Spieler im Verlauf des Autos (leeres oder NPC-gefahrenes Script-Fahrzeug eines
+  anderen) gilt die alte Hülle unverändert. **`AntiVehicleHijack` Lane 1 (V290) hat dieselbe Rechnung im
+  250-ms-Takt und ist bewusst nicht angefasst** (Owner-Entscheidung), dort ruft `foreignVehicleVictim` ohne
+  den vierten Parameter. Test: `test-server-lanes.mjs` (Abschnitt „V195“; 12 Mutationen von Hand abgelehnt, die
+  Lookback-Grenze ist doppelt gesichert und deshalb einzeln nicht prüfbar).
 - **Macho-Menü-Lanes (Stand 2026-09-27, von Claude; nach Regel Nr. 2 autorisiert, alle vier
   Schalter standardmäßig aus; nie auf einem FXServer gelaufen, Checkliste in TODO.md).** Grundlage
   ist die Analyse der geleakten Macho-Menüs (nicht im Repo). Die Menüs injizieren fast alles per

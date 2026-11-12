@@ -1019,6 +1019,7 @@ function WailsSessionSecurityPrivate.recordVictimHistory(src, ped, now) LPH_ATTR
     samples[history.last] = {
         at = now, pos = pos, health = health, ped = ped,
         onFoot = vehicleOk and vehicle == 0,
+        vehicle = vehicleOk and type(vehicle) == 'number' and vehicle ~= 0 and vehicle or nil,
         ragdoll = ragdollOk and (ragdoll == true or ragdoll == 1),
         attached = not parentOk or parent ~= 0,
         parent = parentOk and type(parent) == 'number' and parent ~= 0 and parent or nil,

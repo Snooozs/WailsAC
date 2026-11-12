@@ -1,5 +1,14 @@
 # TODO
 
+- [ ] **Livetest V195 nach dem Fix vom 2026-11-12 (Teleport, Warp in fremdes Fahrzeug).** Zu zweit auf der
+      Testbox, `Teleport` an, DevMode an: (1) Fahrer aus einem rollenden Auto ziehen (NPC und Mitspieler) und
+      als Beifahrer in ein langsam fahrendes Auto steigen: kein `Teleport (V195)`, im Dev-Log steht stattdessen
+      `boarded a moving vehicle of player …` oder nichts. (2) Gegentest: per Menü oder `SetPedIntoVehicle` aus
+      über 20 m in das Auto des Mitspielers warpen: V195 muss weiter kommen. (3) Steht im Dev-Log
+      `vehicle warp of …m not judged (sample gap)`, hing die Server-Schleife über 3 s: Ursache suchen.
+      (4) Kommt beim Einsteigen jetzt `Player tried to hijack vehicle (V290)`, hat `AntiVehicleHijack` denselben
+      Fehlalarm (dort bewusst nicht geändert) und braucht dieselbe Ausnahme.
+
 - [ ] **Panel-Sprachen im echten Dashboard ansehen (Stand 2026-11-12, vor dem Deploy).** Gesehen wurden nur `/login`
       und `/docs` (Deutsch, Russisch, zurück auf Englisch) und das Account-Menü im Komponententest; das Dashboard
       selbst nie mit Session und echten Daten. Eingeloggt prüfen, je einmal auf Deutsch und in einer Sprache mit

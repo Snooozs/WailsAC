@@ -63,7 +63,7 @@ const victimRestoreBlock = between("WailsSessionSecurityPrivate.victimRestore = 
 const creatorArbitration = between("WailsSessionSecurityPrivate.entityCreatorLimits = {", "function WailsSessionSecurityPrivate.decideWeaponSuspicion", "creator arbitration");
 const attachScan = between("    function serverLaneState.scanAttachedToPlayers(now)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.attachScanMs)", "attach scan");
 const sprintWitness = between("WailsSessionSecurityPrivate.clientSprintWitnesses = {}", "function WailsSessionSecurityPrivate.consumeClientMovementWitness(target, position)", "sprint witness");
-const foreignVehicle = between("    function serverLaneState.foreignVehicleVictim(vehicle, src, ped)", "    function serverLaneState.sampleBlink(src, ped, now)", "foreign vehicle helper");
+const foreignVehicle = between("    function serverLaneState.foreignVehicleVictim(vehicle, src, ped, ambientIsNobodys)", "    function serverLaneState.sampleBlink(src, ped, now)", "foreign vehicle helper");
 const hijackLanes = between("    function serverLaneState.readHijackSnapshot(", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.hijackScanMs)", "vehicle hijack lanes");
 const pedClippingLane = between("    function serverLaneState.findPedLaunch(history)", "    CreateThread(function()\n        while true do\n            Wait(serverLaneState.clipScanMs)", "ped clipping lane");
 const weaponSpoofJudge = between("WailsSessionSecurityPrivate.weaponSpoofIgnoredHeld = {", "-- END held weapon claim comparison", "weapon spoof judge");
@@ -1472,9 +1472,11 @@ local function warpWorld(vehicleFields)
     player(1, 101, { netId = 1001, pos = vec(0, 0, 0) })
     player(2, 102, { netId = 1002, pos = vec(300, 0, 0) })
     vehicleFields.type = 2
+    vehicleFields.popType = vehicleFields.popType or 7
     ped(500, vehicleFields)
     entities[101].vehicle = 500
     serverMovementStrikes, witnesses = {}, 0
+    WailsSessionSecurityPrivate.victimHistory = {}
 end
 local function warpState(x, sampledAt, status)
     return { status = status, connectionEpoch = 1, ped = 101, sampledAt = sampledAt, health = 100,
@@ -1510,6 +1512,113 @@ check('a server movement grant excuses the warp', #bans, 0)
 grants.movement = nil
 warp(300, false)
 check('Teleport off never judges the warp', #bans, 0)
+
+-- ---- V195: ambient traffic is nobody's vehicle, and boarding a moving car is not a warp ----
+warpWorld({ firstOwner = 2, owner = 1, popType = 5 })
+warp(300)
+check('a warp into ambient traffic another client spawned is a strike, not an instant ban', #bans, 0)
+warp(300)
+check('the second one bans on the strike path', bans[1] and bans[1].reason, 'Player tried to teleport (V196)')
+warpWorld({ firstOwner = 2, owner = 1, popType = 5, driver = 102 })
+warp(300)
+check('ambient traffic with another player inside still belongs to that player', bans[1] and bans[1].reason, 'Player tried to teleport (V195)')
+warpWorld({ firstOwner = 2, owner = 1, popType = 'x' })
+warp(300)
+check('an unreadable population type keeps the creator rule', #bans, 1)
+warpWorld({ firstOwner = 2, owner = 1, popType = 6 })
+warp(300)
+check('a script vehicle another player created still bans', #bans, 1)
+
+local function boardWorld()
+    warpWorld({ firstOwner = 2, owner = 2, driver = 102 })
+    entities[102].vehicle = 500
+    entities[101].vehicle = nil
+end
+local function ride(carX, pedX, seated, driverOut)
+    entities[500].pos = vec(carX, 0, 0)
+    entities[102].pos = driverOut and vec(carX - 40, 0, 0) or vec(carX, 0, 0)
+    entities[102].vehicle = not driverOut and 500 or nil
+    entities[500].driver = driverOut and (seated and 101 or 0) or 102
+    entities[101].pos = vec(seated and carX or pedX, 0, 0)
+    entities[101].vehicle = seated and 500 or nil
+    for src, p in pairs(players) do WailsSessionSecurityPrivate.recordVictimHistory(src, p.ped, clock) end
+end
+local function judgeBoarding(fromX, toX, gapMs)
+    warpLane(1, warpState(fromX, clock - (gapMs or 1000), 'ON_FOOT'), warpState(toX, clock, 'IN_VEHICLE'), true)
+end
+
+boardWorld()
+ride(0, 2, false) clock = clock + 500
+ride(12, 11, false) clock = clock + 500
+ride(24, 24, true)
+judgeBoarding(2, 24)
+check('boarding a car that keeps driving never bans', #bans, 0)
+
+boardWorld()
+for round = 1, 2 do
+    ride(0, 2, false) clock = clock + 500
+    ride(25, 2, false) clock = clock + 500
+    ride(50, 2, false) clock = clock + 500
+    ride(75, 2, false) clock = clock + 500
+    ride(100, 100, true)
+    judgeBoarding(2, 100)
+    entities[101].vehicle = nil
+    clock = clock + 500
+end
+check('a ped whose position stood still while the car carried it is never banned or struck', #bans, 0)
+
+boardWorld()
+ride(0, 2, false) clock = clock + 500
+ride(12, 11, false) clock = clock + 500
+ride(24, 24, true, true)
+judgeBoarding(2, 24)
+check('pulling the driver out of a moving car never bans', #bans, 0)
+
+boardWorld()
+ride(300, 0, false) clock = clock + 500
+ride(310, 0, false) clock = clock + 500
+ride(320, 320, true)
+judgeBoarding(0, 320)
+check('a warp into a car that was never near still bans', bans[1] and bans[1].reason, 'Player tried to teleport (V195)')
+
+boardWorld()
+ride(0, 2, false) clock = clock + 500
+ride(30, -5, false) clock = clock + 500
+ride(60, -10, false) clock = clock + 500
+ride(90, 90, true)
+judgeBoarding(-5, 90)
+check('standing next to the car seconds ago and walking off does not excuse a later warp', #bans, 1)
+
+boardWorld()
+ride(0, 2, false) clock = clock + 6000
+ride(300, 2, false) clock = clock + 500
+ride(310, 310, true)
+judgeBoarding(2, 310)
+check('a touch older than the lookback excuses nothing', #bans, 1)
+
+boardWorld()
+player(3, 103, { netId = 1003, pos = vec(2, 0, 0) })
+ped(501, { type = 2, popType = 7, firstOwner = 3, owner = 3, pos = vec(0, 0, 0), driver = 103 })
+entities[103].vehicle = 501
+ride(300, 2, false) clock = clock + 500
+ride(310, 2, false) clock = clock + 500
+ride(320, 320, true)
+judgeBoarding(2, 320)
+check('standing next to a different car excuses nothing', #bans, 1)
+
+boardWorld()
+ride(300, 0, false) clock = clock + 4000
+ride(700, 700, true)
+judgeBoarding(0, 700, 4000)
+check('a stalled sample is never an instant ban', #bans, 0)
+
+boardWorld()
+ride(300, 0, false) clock = clock + 1000
+ride(320, 320, true)
+WailsSessionSecurityPrivate.victimHistory[1] = { first = 1, last = 1 }
+judgeBoarding(0, 320)
+check('an unreadable history is never an instant ban', #bans, 0)
+WailsSessionSecurityPrivate.victimHistory = {}
 
 -- ---- Teleport with or out of a vehicle (strike path, threshold 2) ----
 local function hop(fromX, toX, fromStatus, toStatus, speed)
@@ -4186,7 +4295,26 @@ assert.match(client, /Trusted\.pcall\(protectedDynamicFunctions\.IsCutscenePlayi
 assert.match(server, /AddEventHandler\('entityRemoved', function\(entity\)[\s\S]{0,400}pcall\(serverLaneState\.judgeHijackRemoval, entity, GetGameTimer\(\)\)/);
 assert.match(server, /Wait\(serverLaneState\.hijackScanMs\)\s*local scanOk, scanError = pcall\(serverLaneState\.scanVehicleHijack, GetGameTimer\(\)\)/);
 assert.match(server, /serverLaneState\.hijackPlayers\[src\] = nil/);
-assert.match(warpBlock, /serverLaneState\.foreignVehicleVictim\(vehicle, src, current\.ped\)/);
+assert.match(warpBlock, /serverLaneState\.foreignVehicleVictim\(vehicle, src, current\.ped, true\)/);
+// V195 only: the hijack lane keeps treating an ambient car another client spawned as that player's.
+assert.match(server, /local victim = lane\.foreignVehicleVictim\(vehicle, src, ped\)\n/);
+// The boarding excuse is asked before the ban, an error or a stalled sample never bans, and a boarding
+// the history explains is not handed to the strike path either.
+assert.match(warpBlock, /pcall\(\s*serverLaneState\.boardedNearVehicle, src, current\.ped, vehicle, now\s*\)[\s\S]{0,900}elseif not boardedOk or sampleGapMs > serverLaneState\.warpStallMs then[\s\S]{0,400}else\s*warpedIntoForeignVehicle = true\s*ban\(src, 'Teleport', 'Player tried to teleport \(V195\)'\)/);
+assert.match(warpBlock, /not warpedIntoForeignVehicle\s*and not boardedNearby/);
+{
+  const num = (key) => Number(server.match(new RegExp("\\b" + key + " = ([\\d.]+),"))[1]);
+  const cadence = server.match(/nextMovementDelayMs = math\.random\((\d+), (\d+)\)/);
+  // the lookback must reach behind the previous movement sample (slowest cadence, rounded up to the
+  // 500ms loop) and stay inside the history the server keeps
+  assert.ok(num("boardLookbackMs") >= Number(cadence[2]) + 500 + 500, "boardLookbackMs must reach the previous sample");
+  assert.ok(num("boardLookbackMs") < num("historyMs"), "boardLookbackMs must stay inside the kept history");
+  assert.ok(num("boardPairGapMs") >= 500 && num("boardPairGapMs") < 1000, "boardPairGapMs pairs samples of one loop pass");
+  assert.ok(num("boardReach") <= num("hijackWarpFloor"), "boarding reach must not exceed the warp floor");
+  assert.ok(num("boardFrozenRadius") <= 1.0, "a frozen run means the ped did not move");
+  assert.ok(num("warpStallMs") > 2000, "the stall guard must sit above the 2s envelope cap");
+}
+assert.match(server, /onFoot = vehicleOk and vehicle == 0,\n\s*vehicle = vehicleOk and type\(vehicle\) == 'number' and vehicle ~= 0 and vehicle or nil,/);
 assert.doesNotMatch(warpBlock, /for seat = -1, 31 do/, "the warp-in check must use the shared helper");
 assert.equal(serverLaneStateHijackMs(), 250, "the hijack scan must sample every 250ms");
 function serverLaneStateHijackMs() {
